@@ -275,3 +275,18 @@ test('a warped recording follows the song tempo; trims stay in its own seconds',
   assert.equal(L.clipsOf(w, room.id).find((x) => x.id === a.id).len, 1);
   assert.equal(L.warpOf(a).bpm, 120, 'the recorded tempo is kept');
 });
+
+test('a tempo change keeps MIDI, warped clips and the loop on their bars', () => {
+  const { w, room, a } = song();
+  L.setTempo(w, room.id, { bpm: 120, startOffset: 0 });
+  L.setWarp(w, a.id, { on: true, bpm: 120 });
+  const at = a.at;
+  const m = L.addMidiClip(w, room.id, { lane: 1, at: 4, len: 2 });
+  L.setLoop(w, room.id, { start: 2, end: 6, on: true });
+  L.setTempo(w, room.id, { bpm: 60 });
+  assert.equal(a.at, at * 2);
+  const mc = L.midiClipsOf(w, room.id).find((c) => c.id === m.id);
+  assert.equal(mc.at, 8);
+  assert.equal(mc.len, 4);
+  assert.deepEqual(L.loopOf(room), { start: 4, end: 12, on: true });
+});

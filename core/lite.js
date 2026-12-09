@@ -45,8 +45,24 @@ export function tempoOf(room) {
 export function setTempo(world, roomId, changes) {
   const room = roomOf(world, roomId);
   if (!room) return null;
-  updateRoom(world, roomId, { tempo: tempoOf({ tempo: { ...tempoOf(room), ...changes } }) });
-  return tempoOf(room);
+  const was = tempoOf(room);
+  updateRoom(world, roomId, { tempo: tempoOf({ tempo: { ...was, ...changes } }) });
+  const now = tempoOf(room);
+  if (now.bpm !== was.bpm) keepBeats(world, room, was, now);
+  return now;
+}
+
+// What follows the tempo keeps its place in bars when the tempo changes, as in a DAW: MIDI
+// clips, warped recordings and the loop. Recordings that aren't warped stay where they are.
+function keepBeats(world, room, was, now) {
+  const k = was.bpm / now.bpm;
+  const at = (t) => ms(Math.max(0, was.startOffset + (t - was.startOffset) * k));
+  for (const item of itemsIn(world, room.id)) {
+    if (item.kind === 'memo' && item.at != null && warpOf(item).on) updateItem(world, item.id, { at: at(item.at) });
+  }
+  if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: ms(num(c.len, 0) * k) } : c)) });
+  const l = loopOf(room);
+  if (l.end > l.start) updateRoom(world, room.id, { loop: { start: at(l.start), end: at(l.end), on: l.on } });
 }
 
 // ---- Effects ----

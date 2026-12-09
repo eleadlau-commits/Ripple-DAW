@@ -107,6 +107,33 @@ export class Song {
     return this.audio.get(id);
   }
 
+  // The audio a clip plays: its recording, or, when warped, the recording stretched to the
+  // song's tempo (made once per length and kept). Waveforms stay those of the recording.
+  played(c) {
+    if (!c.stretch || Math.abs(c.stretch - 1) < 1e-4) return this.media(c.media);
+    const key = `${c.media}@${c.stretch.toFixed(4)}`;
+    if (!this.audio.has(key)) {
+      this.audio.set(key, (async () => {
+        const a = await this.media(c.media);
+        if (!a?.buffer) return null;
+        const b = a.buffer;
+        const right = b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0);
+        const out = await this.engine.stretch(b.getChannelData(0), right, c.stretch);
+        const buffer = await this.engine.bufferOf(out.left, out.right);
+        return { sample: await this.engine.addSample(buffer), peaks: a.peaks, seconds: buffer.duration, buffer };
+      })().catch(() => null));
+    }
+    return this.audio.get(key);
+  }
+
+  // The tempo of a clip's recording, in bpm, or null when it has no clear beat.
+  async detectTempo(c) {
+    const a = await this.media(c.media);
+    if (!a?.buffer) return null;
+    const b = a.buffer;
+    return this.engine.detectTempo(b.getChannelData(0), b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0));
+  }
+
   number(itemId) {
     if (!this.numbers.has(itemId)) this.numbers.set(itemId, this.nextNumber++);
     return this.numbers.get(itemId);
@@ -123,9 +150,9 @@ export class Song {
     const seen = new Set();
     for (const c of clips) {
       seen.add(c.id);
-      const a = await this.media(c.media);
+      const a = await this.played(c);
       if (!a) continue;
-      const key = [c.lane, c.offset, c.len, c.gain, c.fadeIn, c.fadeOut, c.media, a.sample].join('|');
+      const key = [c.lane, c.offset, c.len, c.gain, c.fadeIn, c.fadeOut, c.media, c.stretch, a.sample].join('|');
       const was = this.placed.get(c.id);
       const n = this.number(c.id);
       if (was && was.key === key) {
@@ -225,10 +252,17 @@ export class Song {
     this.files[id] = { mime: file.type || 'audio/wav', data: toBase64(bytes) };
     const a = await this.media(id);
     if (!a) { delete this.files[id]; this.audio.delete(id); throw new Error(`${file.name} isn't audio this browser can read.`); }
-    return this.change('Add audio', (w, roomId) => M.makeItem(w, roomId, {
-      kind: 'memo', media: id, mime: this.files[id].mime, seconds: Math.round(a.seconds * 1000) / 1000,
-      takeName: 'Take 1', text: file.name.replace(/\.[a-z0-9]+$/i, ''), at, lane,
-    }));
+    // A file with a clear beat warps to the song's tempo, like Ableton's auto-warp of loops.
+    const b = a.buffer;
+    const bpm = a.seconds <= 600 ? await this.engine.detectTempo(b.getChannelData(0), b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0)).catch(() => null) : null;
+    return this.change('Add audio', (w, roomId) => {
+      const item = M.makeItem(w, roomId, {
+        kind: 'memo', media: id, mime: this.files[id].mime, seconds: Math.round(a.seconds * 1000) / 1000,
+        takeName: 'Take 1', text: file.name.replace(/\.[a-z0-9]+$/i, ''), at, lane,
+      });
+      if (bpm) L.setWarp(w, item.id, { on: true, bpm });
+      return item;
+    });
   }
 
   // Adds recorded takes ({ track, start (frames), left, right }) as clips, one undo step.
@@ -247,10 +281,16 @@ export class Song {
     }
     if (!placed.length) return [];
     const count = this.audioClips().length;
-    return this.change(placed.length > 1 ? 'Record takes' : 'Record', (w, roomId) => placed.map((p, i) => M.makeItem(w, roomId, {
-      kind: 'memo', media: p.id, mime: 'audio/wav', seconds: Math.round(p.seconds * 1000) / 1000,
-      takeName: 'Take 1', text: `Recording ${count + i + 1}`, at: p.at, lane: p.lane,
-    })));
+    // Recordings are played in time with the song, so they warp at its tempo from the start.
+    const bpm = this.tempo().bpm;
+    return this.change(placed.length > 1 ? 'Record takes' : 'Record', (w, roomId) => placed.map((p, i) => {
+      const item = M.makeItem(w, roomId, {
+        kind: 'memo', media: p.id, mime: 'audio/wav', seconds: Math.round(p.seconds * 1000) / 1000,
+        takeName: 'Take 1', text: `Recording ${count + i + 1}`, at: p.at, lane: p.lane,
+      });
+      L.setWarp(w, item.id, { on: true, bpm });
+      return item;
+    }));
   }
 
   // What an export renders: every clip with its audio, the tracks' settings and the master,
@@ -260,15 +300,16 @@ export class Song {
     const index = new Map();
     const clips = [];
     for (const c of this.audioClips()) {
-      const a = await this.media(c.media);
+      const a = await this.played(c);
       if (!a?.buffer) continue;
-      if (!index.has(c.media)) {
-        index.set(c.media, samples.length);
+      const k = `${c.media}@${c.stretch}`;
+      if (!index.has(k)) {
+        index.set(k, samples.length);
         const b = a.buffer;
         samples.push({ left: b.getChannelData(0).slice(), right: (b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0)).slice() });
       }
       clips.push({
-        track: c.lane, sample: index.get(c.media), start: Math.round(c.at * RATE), offset: Math.round(c.offset * RATE),
+        track: c.lane, sample: index.get(k), start: Math.round(c.at * RATE), offset: Math.round(c.offset * RATE),
         len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
       });
     }

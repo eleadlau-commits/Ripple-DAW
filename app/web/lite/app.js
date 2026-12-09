@@ -58,6 +58,7 @@ song.onChange(() => {
 
 async function loadWaveforms() {
   for (const c of ui.clips) {
+    if (c.midi) continue;
     const a = await song.media(c.media);
     if (a) timeline.setPeaks(c.media, a.peaks);
   }
@@ -770,6 +771,12 @@ add({ id: 'instrument', name: 'Instrument track or audio track (selected track)'
 add({ id: 'computer-midi', name: 'Computer MIDI keyboard on or off', keys: ['Ctrl+Shift+K'], run: () => { midi.setComputer(!midi.state.computer); toast(midi.state.computer ? 'The computer keyboard plays notes: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity. Ctrl+Shift+K turns it off' : 'Computer keyboard off'); } });
 add({ id: 'piano-roll', name: 'Open the selected MIDI clip in the piano roll', keys: ['Ctrl+Shift+E'], when: () => ui.clips.some((c) => c.midi && ui.sel.has(c.id)), run: () => openRoll(ui.clips.find((c) => c.midi && ui.sel.has(c.id)).id) });
 add({ id: 'eq', name: 'EQ on or off (selected track)', keys: ['Ctrl+Alt+E'], run: () => toggleFx('eq', 'EQ on/off') });
+add({ id: 'warp', name: 'Warp on or off (selected audio clips)', keys: ['Ctrl+Alt+W'], when: () => ui.clips.some((c) => !c.midi && ui.sel.has(c.id)), run: () => {
+  const cs = ui.clips.filter((c) => !c.midi && ui.sel.has(c.id));
+  const on = !cs.every((c) => c.warp.on);
+  change(on ? 'Warp on' : 'Warp off', (w) => cs.forEach((c) => L.setWarp(w, c.id, { on })));
+  toast(on ? 'Warp on: follows the song tempo' : 'Warp off');
+} });
 add({ id: 'comp', name: 'Compressor on or off (selected track)', keys: ['Ctrl+Alt+C'], run: () => toggleFx('comp', 'Compressor on/off') });
 
 document.addEventListener('keydown', (e) => {

@@ -201,6 +201,21 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.engine.status.peaks[4] > 0.01, null, { timeout: 5000 });
     await page.keyboard.press('Space');
 
+    // Warp: a selected recording follows the tempo, stretched in the worker; the Clip device shows.
+    const warpId = await page.evaluate(() => { const c = ripple.song.audioClips()[0]; ripple.ui.sel = new Set([c.id]); return c.id; });
+    await page.waitForSelector('#devices .device.clip', { timeout: 5000 });
+    await page.keyboard.press('Control+Alt+W');
+    await page.waitForFunction((id) => ripple.song.audioClips().find((c) => c.id === id).warp.on, warpId);
+    const before = await page.evaluate((id) => { const c = ripple.song.audioClips().find((x) => x.id === id); return { len: c.len, at: c.at, bpm: ripple.song.tempo().bpm }; }, warpId);
+    await page.fill('#bpm', String(before.bpm / 2));
+    await page.press('#bpm', 'Enter');
+    await page.waitForFunction((id) => ripple.song.placed.get(id)?.key.includes('|2|'), warpId, { timeout: 15000 });
+    const after = await page.evaluate((id) => ripple.song.audioClips().find((x) => x.id === id), warpId);
+    assert.ok(Math.abs(after.len - before.len * 2) < 0.01, `twice as long at half the tempo: ${before.len} → ${after.len}`);
+    assert.ok(await page.evaluate(() => [...ripple.song.audio.keys()].some((k) => k.includes('@2.0000'))), 'stretched audio made');
+    await page.keyboard.press('Control+Z');
+    await page.waitForFunction((bpm) => ripple.song.tempo().bpm === bpm, before.bpm);
+
     // Export the whole song as 16-bit FLAC.
     const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');
