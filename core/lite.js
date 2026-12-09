@@ -14,6 +14,9 @@
 //                at and len in seconds like audio clips; offset, and each note's start t and
 //                length d, in beats of the song's tempo; p the MIDI note, v velocity 1..127
 //   track        instrument?: the built-in synth's settings (an instrument track)
+//   track        plugins?: [{ slot, path, cid, name, instrument, state }] VST3 plug-ins (desktop
+//                app): slot -1 plays the notes in place of the synth, 0..3 are effects in order;
+//                state is the plug-in's own settings, base64
 //   memo item    warp: { on, bpm } follows the song's tempo, recorded at `bpm` (time-stretched,
 //                same pitch); trim stays in the recording's own seconds
 //   memo item    trim: { start, end } (seconds into the take), fade: { in, out } (seconds), gain
@@ -136,6 +139,49 @@ export function synthOf(x) {
   };
 }
 
+// The effect slots a track has for plug-ins (after the instrument, before the EQ).
+export const INSERTS = 4;
+
+function pluginOf(p) {
+  if (!p || typeof p.path !== 'string' || !p.path) return null;
+  const slot = Number.isInteger(p.slot) && p.slot >= -1 && p.slot < INSERTS ? p.slot : null;
+  if (slot == null) return null;
+  return {
+    slot,
+    path: p.path,
+    cid: typeof p.cid === 'string' && /^[0-9a-f]{32}$/.test(p.cid) ? p.cid : null,
+    name: typeof p.name === 'string' && p.name ? p.name.slice(0, 80) : p.path.split(/[\\/]/).pop().replace(/\.vst3$/i, ''),
+    instrument: !!p.instrument,
+    state: typeof p.state === 'string' ? p.state : null,
+  };
+}
+
+const pluginsOf = (list) => {
+  const bySlot = new Map();
+  for (const p of Array.isArray(list) ? list : []) {
+    const q = pluginOf(p);
+    if (q) bySlot.set(q.slot, q);
+  }
+  return [...bySlot.values()].sort((a, b) => a.slot - b.slot);
+};
+
+// Puts a VST3 plug-in in a track's slot ({ path, cid, name, instrument, state? }), or empties it (null).
+export function setPlugin(world, roomId, lane, slot, plugin) {
+  const t = tracksOf(world, roomId)[lane];
+  if (!t) return null;
+  const rest = t.plugins.filter((p) => p.slot !== slot);
+  const next = plugin ? pluginOf({ ...plugin, slot }) : null;
+  return setTrack(world, roomId, lane, { plugins: next ? [...rest, next] : rest });
+}
+
+// Keeps a plug-in's settings (base64) in the song, without an undo step of its own.
+export function setPluginState(world, roomId, lane, slot, state) {
+  const t = tracksOf(world, roomId)[lane];
+  const p = t?.plugins.find((x) => x.slot === slot);
+  if (!p || p.state === state) return null;
+  return setTrack(world, roomId, lane, { plugins: t.plugins.map((x) => (x.slot === slot ? { ...x, state } : x)) });
+}
+
 const sendsOf = (s) => RETURNS.map((_, i) => clamp(num(Array.isArray(s) ? s[i] : 0, 0), 0, 1));
 
 function normTrack(saved, lane) {
@@ -151,6 +197,7 @@ function normTrack(saved, lane) {
     eq: eqOf(saved?.eq),
     comp: compOf(saved?.comp),
     instrument: saved?.instrument ? synthOf(saved.instrument) : null,
+    plugins: pluginsOf(saved?.plugins),
   };
 }
 
@@ -181,7 +228,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'instrument']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'instrument', 'plugins']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
