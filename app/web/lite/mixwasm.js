@@ -21,3 +21,23 @@ export function applyReturns(w, list) {
 
 // True if any track sends anything to a return: the export then keeps the effects' tail.
 export const usesReturns = (tracks, returns) => tracks.some((t) => !t.mute && t.sends?.some((s, i) => s > 0 && !returns[i]?.mute));
+
+const WAVE = { sine: 0, triangle: 1, saw: 2, square: 3 };
+
+// A track's instrument: synthOf(...) settings, or null for an audio track.
+export function applyInstrument(w, lane, x) {
+  if (!x) return w.rl_instrument_off(lane);
+  const p = new Float32Array(w.memory.buffer, w.rl_synth_ptr(), 20);
+  p.set([
+    WAVE[x.osc1] ?? 2, WAVE[x.osc2] ?? 2, x.semis, x.cents, x.mix, x.sub, x.cutoff, x.resonance, x.filterEnv, x.velocityFilter,
+    x.amp.attack, x.amp.decay, x.amp.sustain, x.amp.release, x.filter.attack, x.filter.decay, x.filter.sustain, x.filter.release, x.gain, 0,
+  ]);
+  return w.rl_instrument(lane);
+}
+
+// A MIDI clip. notes: [[start, len, pitch, velocity 0..1], ...], frames from the clip's start.
+export function addMidiClip(w, lane, id, start, len, notes) {
+  const buf = new Float64Array(w.memory.buffer, w.rl_notes_ptr(notes.length), notes.length * 4);
+  notes.forEach((n, i) => buf.set(n, i * 4));
+  return w.rl_midi_clip_add(lane, id, start, len);
+}

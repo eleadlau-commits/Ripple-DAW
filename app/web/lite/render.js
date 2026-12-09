@@ -5,21 +5,22 @@
 //   tracks:  [{ lane, gain, pan, mute, solo, sends?, eq?, comp? }],
 //   samples: [{ left: Float32Array, right: Float32Array }],
 //   clips:   [{ track, sample (index), start, offset, len, gain, fadeIn, fadeOut }]   frames
+//   midi:    [{ track, start, len, notes: [[start, len, pitch, velocity 0..1]] }]   frames (optional)
 //   master:  gain,
 //   returns: returnsOf(room) (optional), tempo: { bpm, beats, offset } (optional; the delay follows it),
 //   start, end: frames to render,
 // }
 
 import { flacEncode, quantise } from './flac.js';
-import { applyTrackFx, applyReturns } from './mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, addMidiClip } from './mixwasm.js';
 import { wavFloat32, wavPcm } from './wav.js';
 
 const BLOCK = 4096;
 
 export function render(wasm, job, progress = () => {}) {
   const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
-  const tracks = Math.max(1, ...job.tracks.map((t) => t.lane + 1), ...job.clips.map((c) => c.track + 1));
-  const perTrack = Math.max(1, ...countBy(job.clips.map((c) => c.track)));
+  const tracks = Math.max(1, ...job.tracks.map((t) => t.lane + 1), ...job.clips.map((c) => c.track + 1), ...(job.midi || []).map((c) => c.track + 1));
+  const perTrack = Math.max(1, ...countBy(job.clips.map((c) => c.track)), ...countBy((job.midi || []).map((c) => c.track)));
   w.rl_init(BLOCK, tracks, perTrack);
   const view = (ptr, n) => new Float32Array(w.memory.buffer, ptr, n);
   const drain = () => w.rl_process(0); // applies queued commands without making audio
@@ -40,7 +41,9 @@ export function render(wasm, job, progress = () => {}) {
     sendCmd(() => w.rl_track_mute(t.lane, t.mute ? 1 : 0));
     sendCmd(() => w.rl_track_solo(t.lane, t.solo ? 1 : 0));
     sendCmd(() => applyTrackFx(w, t.lane, t));
+    if (t.instrument) sendCmd(() => applyInstrument(w, t.lane, t.instrument));
   }
+  (job.midi || []).forEach((c, i) => sendCmd(() => addMidiClip(w, c.track, i + 1, c.start, c.len, c.notes)));
   if (job.returns) applyReturns(w, job.returns);
   if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.offset);
   w.rl_master_gain(job.master ?? 1);

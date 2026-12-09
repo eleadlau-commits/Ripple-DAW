@@ -102,6 +102,20 @@ export class EngineLink {
     this.send({ type: 'clip', track, clip, sample, start, offset, len, gain, fadeIn, fadeOut });
   }
   removeClip(track, clip) { this.send({ type: 'remove', track, clip }); }
+  // notes: [[start, len (frames from the clip's start), pitch, velocity 0..1], ...]
+  addMidi(track, clip, start, len, notes) { this.send({ type: 'midi', track, clip, start, len, notes }); }
+  removeMidi(track, clip) { this.send({ type: 'midiremove', track, clip }); }
+  moveMidi(track, clip, start) { this.send({ type: 'midimove', track, clip, start }); }
+  // The track's synth settings (core/lite.js synthOf), or null for an audio track.
+  instrument(track, synth) {
+    const key = JSON.stringify(synth);
+    this.instruments ||= new Map();
+    if (this.instruments.get(track) === key) return;
+    this.instruments.set(track, key);
+    this.send({ type: 'instrument', track, synth });
+  }
+  noteOn(track, pitch, velocity) { this.send({ type: 'note', track, pitch, velocity }); }
+  noteOff(track, pitch) { this.send({ type: 'note', track, pitch, velocity: 0 }); }
   moveClip(track, clip, start) { this.send({ type: 'move', track, clip, start }); }
   clear() { this.send({ type: 'clear' }); }
 

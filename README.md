@@ -4,7 +4,7 @@ A DAW built to Ableton's standard: a Rust audio engine that runs natively on Win
 WebAssembly in the browser, with Ripple Flowstate (the songwriting workspace in the `DAW` repo)
 sharing its song format.
 
-**Status: M5, sends, returns and effects.** Lite opens a Flowstate song (`.briktion`) as tracks on a time
+**Status: M6, MIDI tracks and the built-in synth.** Lite opens a Flowstate song (`.briktion`) as tracks on a time
 scale, drawn on the GPU, and plays it through the engine. Clips drag between tracks and along the
 beat grid; tracks mute and solo; everything undoes; Save writes a file Flowstate opens again.
 Every action has a key and is in the command palette (Ctrl+K).
@@ -62,6 +62,10 @@ from Flowstate or audio files onto the tracks. The M0 engine check page is `app/
 | Ctrl+O, Ctrl+S, Ctrl+I | Open, save, add audio |
 | Ctrl+Shift+R | Export audio: WAV (16/24/32-bit float), FLAC (16/24), MP3 (320/192) |
 | Shift+Tab | Show or hide the devices (the bottom panel) |
+| Ctrl+Shift+M | New MIDI clip (one bar) at the playhead; the track becomes an instrument track |
+| Ctrl+Shift+T | Instrument track or audio track |
+| Ctrl+Shift+E | Open the selected MIDI clip in the piano roll (or double-click it); Esc closes |
+| Ctrl+Shift+K | Computer MIDI keyboard: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity |
 | Ctrl+Alt+E, Ctrl+Alt+C | EQ, compressor on or off on the selected track |
 | Ctrl+K | All commands |
 
@@ -70,6 +74,13 @@ a bell, with its curve), a compressor (with its gain reduction) and sends to the
 the right are return A, a reverb, and return B, a delay that follows the tempo (1/16 to a bar,
 ping-pong). Sends are post-fader, like Ableton's. Exports run the same effects, and a whole-song
 export keeps 3 s after the last clip for their tails.
+
+Instrument tracks play MIDI clips and live notes (a USB MIDI keyboard, or the computer keyboard)
+through the built-in synth: two band-limited oscillators and a sub, a resonant low-pass with its
+own envelope, sixteen voices. Arm one (A) to play it; record (R) writes what you play into a
+MIDI clip. In the piano roll, click to draw a note and drag for its length, drag notes to move
+them and their right edge to resize, Alt+drag for velocity, double-click or Delete removes, arrows
+move the selection, Ctrl+D duplicates, Ctrl+1 / Ctrl+2 change the grid.
 
 Wheel scrolls, Shift+wheel scrolls sideways, Ctrl+wheel zooms; Alt while dragging turns off snapping.
 Drag a track's volume or pan box (or the master's, top right) up and down; Shift is finer and

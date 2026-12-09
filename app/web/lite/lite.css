@@ -123,3 +123,16 @@ button.dev-on.text.on { color: #031316; }
 .gr { height: 6px; background: #0d0f14; border-radius: 3px; overflow: hidden; margin-top: auto; }
 .gr i { display: block; height: 100%; width: 100%; background: #ffb547; transform-origin: left; transform: scaleX(0); }
 .device .meter { margin-top: auto; }
+
+.device.synth { width: 560px; }
+button.wave { padding: 1px 8px; font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; min-width: 64px; border-radius: 5px; background: #0d0f14; color: var(--text); text-transform: capitalize; }
+
+/* ---- Piano roll (replaces the devices while a MIDI clip is open) ---- */
+body.roll-open { --dev-h: 320px; }
+body.roll-open .devices { display: none; }
+.roll { position: absolute; left: 0; right: 0; bottom: 0; height: var(--dev-h); border-top: 1px solid var(--line); background: var(--panel); }
+.roll[hidden] { display: none; }
+.roll-canvas { display: block; }
+.head .kind { font-size: 10px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-left: 6px; }
+.midi-status { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+.midi-status.on { color: var(--accent); }

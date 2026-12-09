@@ -10,6 +10,10 @@
 //   room.tempo   { bpm, beats, startOffset }                           seconds stay the stored unit
 //   room.loop    { start, end, on }                                    seconds; the loop brace
 //   room.master  { gain }                                              linear, 0 to 4
+//   room.midi    [{ id, lane, at, len, offset, name, notes: [{ p, t, d, v }] }]   MIDI clips:
+//                at and len in seconds like audio clips; offset, and each note's start t and
+//                length d, in beats of the song's tempo; p the MIDI note, v velocity 1..127
+//   track        instrument?: the built-in synth's settings (an instrument track)
 //   memo item    trim: { start, end } (seconds into the take), fade: { in, out } (seconds), gain
 //
 // A Flowstate recording on the time scale (a memo with `at` set) is a clip; its `lane` is its
@@ -87,6 +91,33 @@ export const delayOf = (d) => ({
   tone: clamp(num(d?.tone, 6000), 200, 20000),
 });
 
+// The built-in synth (engine synth.rs). Waves: 'sine', 'triangle', 'saw', 'square'.
+export const WAVES = ['sine', 'triangle', 'saw', 'square'];
+const adsrOf = (a, d) => ({
+  attack: clamp(num(a?.attack, d.attack), 0.1, 10000),
+  decay: clamp(num(a?.decay, d.decay), 1, 20000),
+  sustain: clamp(num(a?.sustain, d.sustain), 0, 1),
+  release: clamp(num(a?.release, d.release), 1, 20000),
+});
+export function synthOf(x) {
+  const wave = (w, d) => (WAVES.includes(w) ? w : d);
+  return {
+    osc1: wave(x?.osc1, 'saw'),
+    osc2: wave(x?.osc2, 'saw'),
+    semis: clamp(Math.round(num(x?.semis, 0)), -24, 24),
+    cents: clamp(num(x?.cents, 7), -100, 100),
+    mix: clamp(num(x?.mix, 0.5), 0, 1),
+    sub: clamp(num(x?.sub, 0), 0, 1),
+    cutoff: clamp(num(x?.cutoff, 2400), 20, 20000),
+    resonance: clamp(num(x?.resonance, 0.2), 0, 0.98),
+    filterEnv: clamp(num(x?.filterEnv, 2), -8, 8),
+    velocityFilter: clamp(num(x?.velocityFilter, 1), 0, 4),
+    amp: adsrOf(x?.amp, { attack: 3, decay: 300, sustain: 0.7, release: 250 }),
+    filter: adsrOf(x?.filter, { attack: 2, decay: 400, sustain: 0.2, release: 300 }),
+    gain: clamp(num(x?.gain, -12), -48, 12),
+  };
+}
+
 const sendsOf = (s) => RETURNS.map((_, i) => clamp(num(Array.isArray(s) ? s[i] : 0, 0), 0, 1));
 
 function normTrack(saved, lane) {
@@ -101,6 +132,7 @@ function normTrack(saved, lane) {
     sends: sendsOf(saved?.sends),
     eq: eqOf(saved?.eq),
     comp: compOf(saved?.comp),
+    instrument: saved?.instrument ? synthOf(saved.instrument) : null,
   };
 }
 
@@ -111,7 +143,7 @@ export function tracksOf(world, roomId) {
   const room = roomOf(world, roomId);
   if (!room) return [];
   const saved = new Map((Array.isArray(room.tracks) ? room.tracks : []).filter((t) => Number.isInteger(t?.lane)).map((t) => [t.lane, t]));
-  const used = itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at != null).map((i) => i.lane || 0);
+  const used = [...itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at != null).map((i) => i.lane || 0), ...midiClipsOf(world, roomId).map((c) => c.lane)];
   const count = clamp(Math.max(MIN_TRACKS, ...used.map((l) => l + 1), ...[...saved.keys()].map((l) => l + 1)), MIN_TRACKS, MAX_TRACKS);
   return Array.from({ length: count }, (_, lane) => normTrack(saved.get(lane), lane));
 }
@@ -127,10 +159,11 @@ export function setTrack(world, roomId, lane, changes) {
   const now = normTrack(current, lane);
   if (changes.eq) merged.eq = { ...now.eq, ...changes.eq };
   if (changes.comp) merged.comp = { ...now.comp, ...changes.comp };
+  if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'instrument']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -168,6 +201,7 @@ export const clipsOf = (world, roomId) => itemsIn(world, roomId).filter((i) => !
 export const binOf = (world, roomId) => itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at == null && !i.binned && activeTake(i));
 
 export function moveClip(world, itemId, { at, lane }) {
+  if (midiFind(world, itemId)) return updateMidi(world, itemId, { at, lane });
   const changes = {};
   if (at != null) changes.at = Math.max(0, Math.round(num(at, 0) * 1000) / 1000);
   if (lane != null) changes.lane = clamp(Math.round(num(lane, 0)), 0, MAX_TRACKS - 1);
@@ -242,6 +276,16 @@ export const fromDb = (db) => (db <= -70 ? 0 : 10 ** (db / 20));
 
 // A copy of a clip placed at `at` on `lane` (both optional). It shares the original's audio.
 export function copyClip(world, itemId, { at, lane } = {}, now = Date.now()) {
+  const m = midiFind(world, itemId);
+  if (m) {
+    const c = JSON.parse(JSON.stringify(m.list[m.i]));
+    c.id = newId('x', now);
+    if (at != null) c.at = at;
+    if (lane != null) c.lane = lane;
+    m.list.push(normMidi(c));
+    updateRoom(world, m.room.id, { midi: m.list });
+    return m.list[m.list.length - 1];
+  }
   const src = itemOf(world, itemId);
   if (!src) return null;
   const copy = JSON.parse(JSON.stringify(src));
@@ -259,6 +303,16 @@ export function copyClip(world, itemId, { at, lane } = {}, now = Date.now()) {
 // Splits a clip at time `t` (seconds on the time scale). The left part keeps the item; the right
 // part is a new item. Returns it, or null when `t` isn't inside the clip.
 export function splitClip(world, itemId, t, now = Date.now()) {
+  const m = midiFind(world, itemId);
+  if (m) {
+    const c = m.list[m.i];
+    if (t <= c.at + 0.001 || t >= c.at + c.len - 0.001) return null;
+    const beats = (t - c.at) / beatOf(m.room);
+    const right = copyClip(world, itemId, { at: t }, now);
+    updateMidi(world, right.id, { len: c.at + c.len - t, offset: c.offset + beats });
+    updateMidi(world, itemId, { len: t - c.at });
+    return midiFind(world, right.id).list.find((x) => x.id === right.id);
+  }
   const c = clipOf(itemOf(world, itemId));
   if (!c || t <= c.at + 0.001 || t >= c.at + c.len - 0.001) return null;
   const cut = c.offset + (t - c.at);
@@ -272,6 +326,18 @@ export function splitClip(world, itemId, t, now = Date.now()) {
 // Drags one edge of a clip to time `t`. The left edge moves the clip's start and its trim
 // together, so the audio stays where it was on the time scale.
 export function resizeClip(world, itemId, edge, t) {
+  const m = midiFind(world, itemId);
+  if (m) {
+    const c = m.list[m.i];
+    const MIN = 0.05;
+    if (edge === 'start') {
+      // The notes stay where they are on the time scale; a MIDI clip can grow both ways.
+      const beat = beatOf(m.room);
+      const at = clamp(t, Math.max(0, c.at - c.offset * beat), c.at + c.len - MIN);
+      return updateMidi(world, itemId, { at, len: c.at + c.len - at, offset: c.offset + (at - c.at) / beat });
+    }
+    return updateMidi(world, itemId, { len: Math.max(MIN, t - c.at) });
+  }
   const c = clipOf(itemOf(world, itemId));
   if (!c) return null;
   const MIN = 0.01;
@@ -282,6 +348,86 @@ export function resizeClip(world, itemId, edge, t) {
   }
   const end = clamp(c.offset + (t - c.at), c.offset + MIN, c.length);
   return updateItem(world, itemId, { trim: { start: c.offset, end: ms(end) } });
+}
+
+// ---- MIDI clips ----
+
+const beatOf = (room) => 60 / tempoOf(room).bpm;
+
+export function noteOf(n) {
+  return {
+    p: clamp(Math.round(num(n?.p, 60)), 0, 127),
+    t: Math.max(0, num(n?.t, 0)),
+    d: Math.max(1 / 64, num(n?.d, 1)),
+    v: clamp(Math.round(num(n?.v, 100)), 1, 127),
+  };
+}
+
+function normMidi(c) {
+  return {
+    id: String(c.id),
+    lane: clamp(Math.round(num(c.lane, 0)), 0, MAX_TRACKS - 1),
+    at: Math.max(0, Math.round(num(c.at, 0) * 1000) / 1000),
+    len: Math.max(0.05, num(c.len, 2)),
+    offset: Math.max(0, num(c.offset, 0)),
+    name: typeof c.name === 'string' ? c.name.slice(0, 60) : 'MIDI',
+    notes: (Array.isArray(c.notes) ? c.notes : []).map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p),
+  };
+}
+
+export const midiClipsOf = (world, roomId) => (Array.isArray(roomOf(world, roomId)?.midi) ? roomOf(world, roomId).midi.filter((c) => c?.id).map(normMidi) : []);
+
+function midiFind(world, id) {
+  for (const room of world.rooms || []) {
+    if (!Array.isArray(room.midi)) continue;
+    const i = room.midi.findIndex((c) => c?.id === id);
+    if (i >= 0) return { room, list: room.midi.map(normMidi), i };
+  }
+  return null;
+}
+
+export const isMidi = (world, id) => !!midiFind(world, id);
+
+// A new MIDI clip (seconds for at and len). Returns it.
+export function addMidiClip(world, roomId, { lane = 0, at = 0, len, name = 'MIDI', notes = [], offset = 0 }, now = Date.now()) {
+  const room = roomOf(world, roomId);
+  if (!room) return null;
+  const clip = normMidi({ id: newId('x', now), lane, at, len: len ?? 4 * beatOf(room) * tempoOf(room).beats / 4, name, notes, offset });
+  updateRoom(world, roomId, { midi: [...midiClipsOf(world, roomId), clip] });
+  return clip;
+}
+
+// Changes a MIDI clip: any of lane, at, len, offset, name, notes.
+export function updateMidi(world, id, changes) {
+  const m = midiFind(world, id);
+  if (!m) return null;
+  const c = m.list[m.i];
+  const defined = Object.fromEntries(Object.entries(changes).filter(([, v]) => v != null));
+  m.list[m.i] = normMidi({ ...c, ...defined });
+  updateRoom(world, m.room.id, { midi: m.list });
+  return m.list[m.i];
+}
+
+// Takes a clip off the time scale: a recording goes to the bin, a MIDI clip is deleted.
+export function removeClip(world, id) {
+  const m = midiFind(world, id);
+  if (!m) return updateItem(world, id, { at: null });
+  m.list.splice(m.i, 1);
+  updateRoom(world, m.room.id, { midi: m.list });
+  return true;
+}
+
+// A MIDI clip as the timeline and the engine see it: notes in seconds from the clip's start,
+// only those that start inside it, cut at its end.
+export function midiView(c, tempo) {
+  const beat = 60 / tempo.bpm;
+  const notes = [];
+  for (const n of c.notes) {
+    const t = (n.t - c.offset) * beat;
+    if (t < 0 || t >= c.len) continue;
+    notes.push({ p: n.p, t, d: Math.min(n.d * beat, c.len - t), v: n.v });
+  }
+  return { id: c.id, lane: c.lane, at: c.at, len: c.len, name: c.name, midi: true, notes, offset: 0, fadeIn: 0, fadeOut: 0 };
 }
 
 // The song's end: the last clip's end, in seconds.

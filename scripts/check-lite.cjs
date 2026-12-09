@@ -178,6 +178,29 @@ const shot = process.argv[3];
     assert.ok(await page.evaluate(() => document.body.classList.contains('no-devices')), 'Shift+Tab hides');
     await page.keyboard.press('Shift+Tab');
 
+    // MIDI: a new clip on track 5 opens the piano roll; draw a note; it plays through the synth.
+    await page.click('.head >> nth=4 >> .name');
+    await page.waitForTimeout(100);
+    await page.keyboard.press('Control+Shift+M');
+    await page.waitForTimeout(200);
+    assert.ok(await page.evaluate(() => document.body.classList.contains('roll-open')), 'the piano roll opened');
+    assert.ok(await page.evaluate(() => !!ripple.song.tracks()[4].instrument), 'track 5 is an instrument track');
+    const rb = await page.locator('#roll canvas').boundingBox();
+    await page.mouse.move(rb.x + 80, rb.y + 80);
+    await page.mouse.down();
+    await page.mouse.move(rb.x + 700, rb.y + 80, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+    const notes = await page.evaluate(() => ripple.song.midiClips()[0].notes);
+    assert.equal(notes.length, 1, 'one note drawn');
+    assert.ok(notes[0].d > 0.5, `dragged long: ${notes[0].d}`);
+    await page.keyboard.press('Escape');
+    assert.ok(await page.evaluate(() => !document.body.classList.contains('roll-open')), 'Esc closes the roll');
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.engine.status.peaks[4] > 0.01, null, { timeout: 5000 });
+    await page.keyboard.press('Space');
+
     // Export the whole song as 16-bit FLAC.
     const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');

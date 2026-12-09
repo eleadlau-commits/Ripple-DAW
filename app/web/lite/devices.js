@@ -74,6 +74,8 @@ export function createDevices({ root, song, engine, change, ui }) {
     name.append(sw, h('span', 'name', t.name));
     out.push(name);
 
+    if (t.instrument) out.push(synthDevice(t));
+
     const eq = device('EQ', 'eq', t.eq.on, () => commit('EQ on/off', 'eq', 'on', !t.eq.on));
     const canvas = h('canvas', 'eq-curve');
     canvas.width = 240 * devicePixelRatio;
@@ -140,6 +142,57 @@ export function createDevices({ root, song, engine, change, ui }) {
     sends.append(srow);
     out.push(sends);
     return out;
+  }
+
+  // ---- The built-in synth (instrument tracks) ----
+
+  function synthDevice(t) {
+    const x = t.instrument;
+    const at = (path, v) => {
+      // A copy of the settings with one value changed; path is 'cutoff' or 'amp.attack'.
+      const [a, b] = path.split('.');
+      return b ? { ...x, [a]: { ...x[a], [b]: v } } : { ...x, [a]: v };
+    };
+    const get = (path) => path.split('.').reduce((o, k) => o[k], x);
+    const live = (path, v) => engine.instrument(t.lane, L.synthOf(at(path, v)));
+    const commit = (path, v) => {
+      const [a, b] = path.split('.');
+      change('Synth', (w, r) => L.setTrack(w, r, t.lane, { instrument: b ? { [a]: { ...x[a], [b]: v } } : { [a]: v } }));
+    };
+    const sp = (label, path, o) => param(label, { get: () => get(path), set: (v) => live(path, v), commit: (v) => commit(path, v), ...o });
+    const wave = (label, path) => {
+      const box = h('label', 'param');
+      box.append(h('small', null, label));
+      const b = h('button', 'wave', get(path));
+      b.title = `${label}: click for the next wave`;
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const next = L.WAVES[(L.WAVES.indexOf(get(path)) + 1) % L.WAVES.length];
+        commit(path, next);
+      };
+      box.append(b);
+      return box;
+    };
+    const d = device('Synth', 'synth');
+    const row = h('div', 'params');
+    row.append(
+      wave('Osc 1', 'osc1'),
+      wave('Osc 2', 'osc2'),
+      sp('Osc 2 pitch', 'semis', { min: -24, max: 24, step: 0.1, reset: 0, show: (v) => `${Math.round(v) > 0 ? '+' : ''}${Math.round(v)} st` }),
+      sp('Detune', 'cents', { min: -100, max: 100, step: 0.5, reset: 7, show: (v) => `${Math.round(v)} ct` }),
+      sp('Osc 2', 'mix', { min: 0, max: 1, step: 0.005, reset: 0.5, show: pct }),
+      sp('Sub', 'sub', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
+      sp('Cutoff', 'cutoff', { min: 20, max: 20000, step: 0.02, reset: 2400, show: hz, log: true }),
+      sp('Resonance', 'resonance', { min: 0, max: 0.98, step: 0.005, reset: 0.2, show: pct }),
+      sp('Filter env', 'filterEnv', { min: -8, max: 8, step: 0.02, reset: 2, show: (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} oct` }),
+      sp('Attack', 'amp.attack', { min: 0.1, max: 10000, step: 0.03, reset: 3, show: ms, log: true }),
+      sp('Decay', 'amp.decay', { min: 1, max: 20000, step: 0.03, reset: 300, show: ms, log: true }),
+      sp('Sustain', 'amp.sustain', { min: 0, max: 1, step: 0.005, reset: 0.7, show: pct }),
+      sp('Release', 'amp.release', { min: 1, max: 20000, step: 0.03, reset: 250, show: ms, log: true }),
+      sp('Volume', 'gain', { min: -48, max: 12, step: 0.2, reset: -12, show: db }),
+    );
+    d.append(row);
+    return d;
   }
 
   // ---- Returns ----
