@@ -19,7 +19,7 @@ anywhere and run `ripple-lite.exe`. It is the same app as the browser's, playing
 audio interface (ASIO, 128-frame buffer) with its inputs for recording, and it can host VST3
 plug-ins. Keep the `web` folder next to the exe. Plug-ins go on the selected track from the **Plug-ins** device in the
 bottom panel (+ on a slot: up to four effects, and an instrument on an instrument track); click a
-plug-in's name for its parameters. They are saved in the song with their settings; the browser app
+plug-in's name for its parameters, or **Edit** to open its own window. They are saved in the song with their settings; the browser app
 keeps them in the song but cannot play them.
 
 **Windows, through your audio interface (ASIO):** download `ripple-host.exe`, then in a terminal:

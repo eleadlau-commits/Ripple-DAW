@@ -357,3 +357,26 @@ impl IComponentHandlerTrait for Handler {
 pub(crate) unsafe fn com_ref<'a, I: vst3::Interface>(p: *mut I) -> Option<ComRef<'a, I>> {
     ComRef::from_raw(p)
 }
+
+/// Hears a plug-in's window ask for a new size.
+pub(crate) struct Frame {
+    pub on_resize: Box<dyn Fn(i32, i32)>,
+}
+
+impl Class for Frame {
+    type Interfaces = (IPlugFrame,);
+}
+
+impl IPlugFrameTrait for Frame {
+    unsafe fn resizeView(&self, view: *mut IPlugView, size: *mut ViewRect) -> tresult {
+        if size.is_null() {
+            return kInvalidArgument;
+        }
+        let r = *size;
+        (self.on_resize)(r.right - r.left, r.bottom - r.top);
+        if let Some(v) = ComRef::from_raw(view) {
+            v.onSize(size);
+        }
+        kResultOk
+    }
+}

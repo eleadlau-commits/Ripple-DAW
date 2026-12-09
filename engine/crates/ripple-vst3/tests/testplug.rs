@@ -96,6 +96,10 @@ fn hosts_the_test_plugin() {
     assert!(!classes[0].is_instrument());
 
     let (ctl, mut proc) = module.instantiate(&classes[0].cid, 256).expect("makes");
+    assert!(
+        !ctl.has_editor(),
+        "the test plug-in has no window of its own"
+    );
     let params = ctl.params();
     assert_eq!(params.len(), 1);
     assert_eq!(params[0].name, "Gain");

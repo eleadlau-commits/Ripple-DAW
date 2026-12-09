@@ -8,6 +8,7 @@
 //! never touches it.
 
 pub mod audio;
+pub use ripple_vst3;
 
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
@@ -741,6 +742,24 @@ impl Backend {
         Ok(
             json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument }),
         )
+    }
+
+    /// Opens a plug-in's own window inside `parent` (an HWND); returns it, its size and name.
+    ///
+    /// # Safety
+    /// `parent` must be a live window, on the UI thread.
+    pub unsafe fn open_editor(
+        &self,
+        track: usize,
+        slot: i32,
+        parent: *mut std::ffi::c_void,
+        on_resize: Box<dyn Fn(i32, i32)>,
+    ) -> Result<(ripple_vst3::Editor, (i32, i32), String), String> {
+        let p = self.plugins.get(&(track, slot)).ok_or("no plug-in there")?;
+        let (editor, size) = p
+            .open_editor(parent, on_resize)
+            .map_err(|e| e.to_string())?;
+        Ok((editor, size, p.info.name.clone()))
     }
 
     /// What the page shows: the worklet's `status` message.

@@ -1,12 +1,15 @@
 use ripple_native::{audio, config, Backend, Msg};
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tao::dpi::PhysicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::{Window, WindowBuilder, WindowId};
 use wry::http::{header, Request, Response, StatusCode};
 use wry::WebViewBuilder;
 
@@ -18,6 +21,18 @@ enum UserEvent {
     Tick,
     /// An answer for the page.
     Reply(Value),
+    /// Open a plug-in's own window: track, slot.
+    Editor(usize, i32),
+    /// A plug-in asked for its window to be this size.
+    Resize(WindowId, i32, i32),
+}
+
+/// A plug-in's window: the host window and the plug-in's view inside it.
+struct EditorWindow {
+    // The view goes before the window it lives in.
+    editor: ripple_native::ripple_vst3::Editor,
+    window: Window,
+    key: (usize, i32),
 }
 
 /// Shows a message box with what went wrong (there is no console).
@@ -195,6 +210,15 @@ pub fn run() -> Result<(), String> {
             }
         })
         .with_ipc_handler(move |req: Request<String>| {
+            // Plug-in windows are made on the event loop, which owns the windows.
+            if let Ok(v) = serde_json::from_str::<Value>(req.body()) {
+                if v["type"] == "editor" {
+                    let track = v["track"].as_u64().unwrap_or(0) as usize;
+                    let slot = v["slot"].as_i64().unwrap_or(0) as i32;
+                    let _ = reply.send_event(UserEvent::Editor(track, slot));
+                    return;
+                }
+            }
             let Ok(msg) = serde_json::from_str::<Msg>(req.body()) else {
                 return;
             };
@@ -214,9 +238,84 @@ pub fn run() -> Result<(), String> {
         }
     });
 
-    event_loop.run(move |event, _, flow| {
+    let main_hwnd = window.hwnd();
+    let resize = event_loop.create_proxy();
+    let mut editors: HashMap<WindowId, EditorWindow> = HashMap::new();
+    event_loop.run(move |event, target, flow| {
         *flow = ControlFlow::Wait;
         match event {
+            Event::UserEvent(UserEvent::Editor(track, slot)) => {
+                // One window per plug-in: a second click brings it to the front.
+                if let Some(e) = editors.values().find(|e| e.key == (track, slot)) {
+                    e.window.set_focus();
+                    return;
+                }
+                let made = WindowBuilder::new()
+                    .with_title("Plug-in")
+                    .with_resizable(false)
+                    .with_owner_window(main_hwnd)
+                    .with_inner_size(PhysicalSize::new(400, 300))
+                    .build(target);
+                let Ok(win) = made else { return };
+                let id = win.id();
+                let proxy = resize.clone();
+                let on_resize: Box<dyn Fn(i32, i32)> = Box::new(move |w, h| {
+                    let _ = proxy.send_event(UserEvent::Resize(id, w, h));
+                });
+                // SAFETY: the window is live and this is the UI thread.
+                let opened = unsafe {
+                    backend.lock().unwrap().open_editor(
+                        track,
+                        slot,
+                        win.hwnd() as *mut std::ffi::c_void,
+                        on_resize,
+                    )
+                };
+                match opened {
+                    Ok((editor, (w, h), name)) => {
+                        win.set_title(&name);
+                        win.set_resizable(editor.resizable());
+                        win.set_inner_size(PhysicalSize::new(w as u32, h as u32));
+                        editors.insert(
+                            id,
+                            EditorWindow {
+                                editor,
+                                window: win,
+                                key: (track, slot),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        drop(win);
+                        let _ = webview.evaluate_script(&format!(
+                            "window.__ripple && window.__ripple({})",
+                            json!({ "type": "error", "message": e })
+                        ));
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::Resize(id, w, h)) => {
+                if let Some(e) = editors.get(&id) {
+                    e.window
+                        .set_inner_size(PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(size),
+                ..
+            } if editors.contains_key(&window_id) => {
+                if let Some(e) = editors.get(&window_id) {
+                    e.editor.resized(size.width as i32, size.height as i32);
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } if editors.contains_key(&window_id) => {
+                editors.remove(&window_id); // the view is removed, then the window closes
+            }
             Event::UserEvent(UserEvent::Tick) => {
                 let status = {
                     let mut b = backend.lock().unwrap();

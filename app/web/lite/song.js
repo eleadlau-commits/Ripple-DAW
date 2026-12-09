@@ -41,6 +41,7 @@ export class Song {
     this.midiPlaced = new Map(); // MIDI clip id → { lane, key, at }
     this.pluginPlaced = new Map(); // `${lane}:${slot}` → `${path}|${cid}` as the engine holds it
     this.pluginErrors = new Map(); // `${lane}:${slot}` → why it couldn't load
+    this.pluginEditors = new Set(); // `${lane}:${slot}` whose plug-in has its own window
     this.undos = [];
     this.redos = [];
     this.listeners = new Set();
@@ -90,6 +91,7 @@ export class Song {
     }
     this.pluginPlaced = new Map();
     this.pluginErrors = new Map();
+    this.pluginEditors = new Set();
     this.undos = [];
     this.redos = [];
     this.dirty = false;
@@ -220,6 +222,7 @@ export class Song {
   // VST3 plug-ins (desktop app only; in the browser they stay in the song, silent).
   async syncPlugins() {
     const want = new Map();
+    let changed = false;
     for (const t of this.tracks()) for (const p of t.plugins) want.set(`${t.lane}:${p.slot}`, p);
     for (const [key, p] of want) {
       const id = `${p.path}|${p.cid || ''}`;
@@ -229,14 +232,21 @@ export class Song {
       const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, p.state ? fromBase64(p.state) : null);
       if (r?.error) this.pluginErrors.set(key, r.error);
       else this.pluginErrors.delete(key);
+      if (r?.editor) this.pluginEditors.add(key);
+      else this.pluginEditors.delete(key);
+      changed = true;
     }
     for (const key of [...this.pluginPlaced.keys()]) {
       if (want.has(key)) continue;
       const [lane, slot] = key.split(':').map(Number);
       this.pluginPlaced.delete(key);
       this.pluginErrors.delete(key);
+      this.pluginEditors.delete(key);
       await this.engine.setPlugin(lane, slot);
+      changed = true;
     }
+    // What the engine said (errors, editors) shows once it has answered.
+    if (changed) this.emit();
   }
 
   // Reads every plug-in's settings into the song (before saving).

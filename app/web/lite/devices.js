@@ -85,6 +85,12 @@ export function createDevices({ root, song, engine, change, ui }) {
       row.append(h('small', null, slot === -1 ? 'Inst' : String(slot + 1)), label);
       if (p) {
         label.onclick = (e) => { e.stopPropagation(); open = open === key ? null : key; render(); };
+        if (song.pluginEditors?.has(key)) {
+          const ed = h('button', 'dev-btn plug-edit', 'Edit');
+          ed.title = `Open ${p.name}'s window`;
+          ed.onclick = (e) => { e.stopPropagation(); engine.editor(t.lane, slot); };
+          row.append(ed);
+        }
         const x = h('button', 'dev-btn plug-remove', '×');
         x.title = `Remove ${p.name}`;
         x.onclick = (e) => { e.stopPropagation(); if (open === key) open = null; params.delete(key); change('Remove plug-in', (w, r) => L.setPlugin(w, r, t.lane, slot, null)); };
