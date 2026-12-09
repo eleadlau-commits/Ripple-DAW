@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  engine:
+    name: Engine tests and benchmark (Linux)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audio headers for the host crate
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests (including the no-allocation check)
+        run: cargo test --workspace
+      - name: Speed gate (release)
+        run: cargo test --release -p ripple-engine --test benchmark -- --nocapture
+      - name: Benchmark report
+        run: |
+          echo '## Engine benchmark (CI machine, not a real-time thread)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cargo run --release -p ripple-engine --example bench >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  web:
+    name: Browser build (WebAssembly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the engine for the browser
+        run: scripts/build-web.sh
+      - name: Worklet test
+        run: node app/web/worklet.test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ripple-lite-web
+          path: |
+            app/web/index.html
+            app/web/engine-worklet.js
+            app/web/ripple_wasm.wasm
+
+  windows:
+    name: Windows host (ASIO)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: engine
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: Engine tests
+        run: cargo test -p ripple-engine
+      - name: Speed gate (release)
+        run: cargo test --release -p ripple-engine --test benchmark -- --nocapture
+      - name: Fetch the ASIO SDK
+        # cpal's own download assumes a folder layout the current SDK zip doesn't have, so fetch
+        # it here and point CPAL_ASIO_DIR at whichever folder holds common/asio.h.
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'asiosdk.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'asiosdk'
+          Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $header = Get-ChildItem -Path $dir -Recurse -Filter asio.h | Where-Object { $_.Directory.Name -eq 'common' } | Select-Object -First 1
+          if (-not $header) { Get-ChildItem -Path $dir -Recurse | Select-Object -First 50 FullName; throw 'common/asio.h not found in the ASIO SDK' }
+          $root = $header.Directory.Parent.FullName
+          Write-Host "ASIO SDK at $root"
+          "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build ripple-host with ASIO
+        run: cargo build --release -p ripple-host --features asio
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ripple-host-windows
+          path: engine/target/release/ripple-host.exe

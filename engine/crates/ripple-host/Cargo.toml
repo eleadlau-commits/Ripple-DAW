@@ -1,0 +1,17 @@
+[package]
+name = "ripple-host"
+description = "Plays Ripple's engine through the audio interface: ASIO on Windows (the standard setup)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# The standard setup. Needs Windows, Visual Studio and LLVM (LIBCLANG_PATH); cpal fetches the
+# ASIO SDK itself. Without it the host falls back to the system's default driver, for
+# development only.
+asio = ["cpal/asio"]
+
+[dependencies]
+ripple-engine = { path = "../ripple-engine" }
+cpal = "0.18"
+hound = "3.5"
