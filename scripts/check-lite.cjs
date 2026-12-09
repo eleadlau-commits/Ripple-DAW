@@ -50,7 +50,7 @@ const shot = process.argv[3];
 
     // Record: pick track 4, arm it (A), record (R) for a second, stop (Space).
     await page.keyboard.press('Escape');
-    await page.locator('.head').nth(3).click({ position: { x: 30, y: 50 } });
+    await page.locator('.head').nth(3).click({ position: { x: 30, y: 14 } });
     await page.keyboard.press('Home');
     await page.keyboard.press('a');
     await page.waitForFunction(() => document.querySelectorAll('.head .arm.on').length === 1, null, { timeout: 5000 });
@@ -140,6 +140,27 @@ const shot = process.argv[3];
     await page.keyboard.press('Control+l');
     await page.waitForTimeout(100);
     assert.equal(await page.evaluate(() => ripple.song.loop().on), false, 'Ctrl+L turns it off');
+
+    // Mix: drag track 1's volume down 24 px (6 dB) and check the song and the label.
+    const vol = page.locator('.head').nth(0).locator('.vol');
+    const vb = await vol.boundingBox();
+    await page.mouse.move(vb.x + vb.width / 2, vb.y + vb.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(vb.x + vb.width / 2, vb.y + vb.height / 2 + 24, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.head').nth(0).locator('.vol').textContent(), '-6.0 dB');
+    assert.ok(Math.abs((await page.evaluate(() => ripple.song.tracks()[0].gain)) - 0.501) < 0.01);
+
+    // Export the whole song as 16-bit FLAC.
+    const download = page.waitForEvent('download');
+    await page.keyboard.press('Control+Shift+R');
+    await page.selectOption('#export-format', 'mp3-320');
+    await page.click('#export-go');
+    const file = await download;
+    assert.match(file.suggestedFilename(), /^Demo song\.mp3$/);
+    const ex = await page.evaluate(() => ripple.lastExport);
+    assert.ok(ex.bytes > 10000 && ex.peak > 0.05, JSON.stringify(ex));
     assert.deepEqual(errors, []);
     console.log('lite: ok');
   } finally {

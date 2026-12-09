@@ -44,6 +44,7 @@ song.onChange(() => {
   document.title = `${song.dirty ? '• ' : ''}${song.room?.title || 'Untitled'} · Ripple Lite`;
   renderHeads();
   renderBin();
+  $('master-vol').textContent = dbText(Math.max(-70, L.toDb(L.masterOf(song.room).gain)));
   loadWaveforms();
 });
 
@@ -77,7 +78,18 @@ function renderHeads() {
   for (const t of ui.tracks) {
     const row = document.createElement('div');
     row.className = `head${t.lane === ui.lane ? ' sel' : ''}`;
-    row.innerHTML = '<span class="swatch"></span><span class="name"></span><button class="arm" title="Arm for recording (A)">●</button><button class="mute" title="Mute (M)">M</button><button class="solo" title="Solo (S)">S</button><div class="meter"><i></i></div>';
+    row.innerHTML = '<span class="swatch"></span><span class="name"></span><button class="arm" title="Arm for recording (A)">●</button><button class="mute" title="Mute (M)">M</button><button class="solo" title="Solo (S)">S</button><div class="knobs"><span class="knob vol" title="Volume: drag up or down (Shift: finer), double-click for 0 dB"></span><span class="knob pan" title="Pan: drag left or right, double-click to centre"></span></div><div class="meter"><i></i></div>';
+    const vol = row.querySelector('.vol'), pan = row.querySelector('.pan');
+    knob(vol, {
+      get: () => L.toDb(t.gain), set: (db) => engine.track(t.lane, { ...t, gain: L.fromDb(db) }),
+      commit: (db) => change('Volume', (w, r) => L.setTrack(w, r, t.lane, { gain: L.fromDb(db) })),
+      min: -70, max: 12, step: 0.25, reset: 0, show: dbText,
+    });
+    knob(pan, {
+      get: () => t.pan * 50, set: (p) => engine.track(t.lane, { ...t, pan: p / 50 }),
+      commit: (p) => change('Pan', (w, r) => L.setTrack(w, r, t.lane, { pan: Math.round(p) / 50 })),
+      min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true,
+    });
     row.querySelector('.swatch').style.background = t.color;
     const name = row.querySelector('.name');
     name.textContent = t.name;
@@ -120,6 +132,42 @@ function selectLane(lane) {
   ui.lane = Math.max(0, Math.min(ui.tracks.length - 1, lane));
   [...$('head-rows').children].forEach((row, i) => row.classList.toggle('sel', i === ui.lane));
 }
+
+// ---- Volume and pan knobs ----
+
+const dbText = (db) => (db <= -70 ? '-inf dB' : `${db > 0 ? '+' : ''}${db.toFixed(1)} dB`);
+const panText = (p) => (Math.abs(p) < 0.5 ? 'C' : `${p < 0 ? 'L' : 'R'}${Math.round(Math.abs(p))}`);
+
+// A value you drag: up/down (or left/right) changes it live through set(), release commits one
+// undo step, Shift drags finer, double-click resets. Like Ableton's number boxes.
+function knob(el, { get, set, commit, min, max, step, reset, show, horizontal = false }) {
+  const clampV = (v) => Math.max(min, Math.min(max, v));
+  el.textContent = show(clampV(get()));
+  el.onpointerdown = (e) => {
+    e.stopPropagation();
+    el.setPointerCapture(e.pointerId);
+    const start = clampV(get());
+    const x0 = e.clientX, y0 = e.clientY;
+    let value = start;
+    el.onpointermove = (m) => {
+      const px = horizontal ? m.clientX - x0 : y0 - m.clientY;
+      value = clampV(start + px * step * (m.shiftKey ? 0.1 : 1));
+      el.textContent = show(value);
+      set(value);
+    };
+    el.onpointerup = () => {
+      el.onpointermove = el.onpointerup = null;
+      if (value !== start) commit(value);
+    };
+  };
+  el.ondblclick = (e) => { e.stopPropagation(); commit(reset); };
+}
+
+knob($('master-vol'), {
+  get: () => L.toDb(L.masterOf(song.room).gain), set: (db) => engine.master(L.fromDb(db)),
+  commit: (db) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: L.fromDb(db) })),
+  min: -70, max: 12, step: 0.25, reset: 0, show: dbText,
+});
 
 // ---- Bin ----
 
@@ -416,6 +464,61 @@ async function endRecording() {
   }
 }
 
+// ---- Export ----
+
+let exporting = null;
+function openExport() {
+  const l = song.loop();
+  $('export-range').querySelector('[value=loop]').disabled = !(l.end > l.start);
+  if (!(l.end > l.start)) $('export-range').value = 'song';
+  $('export-box').hidden = false;
+  $('export-box').querySelector('.progress').hidden = true;
+  $('export-go').disabled = false;
+  $('export-go').focus();
+}
+function closeExport() {
+  exporting?.terminate();
+  exporting = null;
+  $('export-box').hidden = true;
+}
+
+async function runExport() {
+  await engine.start();
+  const [kind, bits] = $('export-format').value.split('-');
+  const l = song.loop();
+  const [start, end] = $('export-range').value === 'loop' ? [l.start, l.end] : [0, L.endOf(ui.clips)];
+  if (!(end > start)) return toast('Nothing to export yet');
+  $('export-go').disabled = true;
+  const bar = $('export-box').querySelector('.progress');
+  bar.hidden = false;
+  bar.firstChild.style.width = '0%';
+  const job = await song.renderJob(start, end);
+  const transfer = job.samples.flatMap((x) => [x.left.buffer, x.right.buffer]);
+  const worker = new Worker(new URL('./export-worker.js', import.meta.url), { type: 'module' });
+  exporting = worker;
+  worker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'progress') bar.firstChild.style.width = `${Math.round(m.p * 100)}%`;
+    else if (m.type === 'error') { toast(`Export failed: ${m.message}`); closeExport(); }
+    else if (m.type === 'done') {
+      const name = `${(song.room?.title || 'Untitled').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Untitled'}.${m.ext}`;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([m.bytes], { type: m.mime }));
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      const over = m.peak > 1 ? ' (it clipped: turn the master down or normalize)' : '';
+      toast(`Exported ${name}${over}`);
+      window.ripple.lastExport = { name, bytes: m.bytes.byteLength, peak: m.peak };
+      closeExport();
+    }
+  };
+  worker.postMessage({ wasm: engine.wasm, job, format: { kind, bits: Number(bits) }, normalize: $('export-normalize').checked }, transfer);
+}
+$('export-go').onclick = runExport;
+$('export-cancel').onclick = closeExport;
+$('export-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') closeExport(); if (e.key === 'Enter' && !$('export-go').disabled) runExport(); });
+
 // ---- Open and save ----
 
 async function openText(text, name = '') {
@@ -585,10 +688,11 @@ add({ id: 'grid-narrow', name: 'Narrower grid', keys: ['Ctrl+1', 'Alt+1'], run: 
 add({ id: 'grid-wide', name: 'Wider grid', keys: ['Ctrl+2', 'Alt+2'], run: () => grid(2) });
 add({ id: 'snap', name: 'Snap to grid on or off', keys: ['Ctrl+4', 'Alt+4'], run: () => { ui.snap = !ui.snap; toast(ui.snap ? 'Snap on' : 'Snap off'); } });
 add({ id: 'palette', name: 'Show all commands', keys: ['Ctrl+K'], run: () => openPalette() });
+add({ id: 'export', name: 'Export audio…', keys: ['Ctrl+Shift+R'], run: openExport });
 
 document.addEventListener('keydown', (e) => {
   if (e.target.closest?.('input') && e.target !== $('palette-input')) return;
-  if (!$('palette').hidden) return;
+  if (!$('palette').hidden || !$('export-box').hidden) return;
   lastKey = e;
   if (commands.key(e)) e.preventDefault();
 });
@@ -603,6 +707,7 @@ $('open').onclick = () => commands.run('open');
 $('save').onclick = () => commands.run('save');
 $('add').onclick = () => commands.run('add-audio');
 $('palette-btn').onclick = () => commands.run('palette');
+$('export').onclick = () => commands.run('export');
 
 // ---- Command palette ----
 

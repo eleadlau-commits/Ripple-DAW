@@ -1,0 +1,58 @@
+// node --test app/web/lite/render.test.mjs (build the wasm first: scripts/build-web.sh)
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { render, encode, normalize, peakOf } from './render.js';
+
+const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
+const flat = (n, v) => ({ left: new Float32Array(n).fill(v), right: new Float32Array(n).fill(v) });
+
+test('renders clips at full level from the first frame, with mute and solo', () => {
+  const job = {
+    tracks: [{ lane: 0, gain: 1, pan: -1, mute: false, solo: false }, { lane: 1, gain: 0.5, pan: 1, mute: false, solo: false }],
+    samples: [flat(48000, 0.5)],
+    clips: [{ track: 0, sample: 0, start: 100, offset: 0, len: 1000, gain: 1, fadeIn: 0, fadeOut: 0 }, { track: 1, sample: 0, start: 0, offset: 0, len: 48000, gain: 1, fadeIn: 0, fadeOut: 0 }],
+    master: 1, start: 0, end: 20000,
+  };
+  const { left, right } = render(wasm, job);
+  assert.equal(left.length, 20000);
+  assert.ok(Math.abs(right[0] - 0.25) < 1e-6, `no fade-in: ${right[0]}`);
+  assert.equal(left[99], 0);
+  assert.ok(Math.abs(left[100] - 0.5) < 1e-6);
+  assert.ok(Math.abs(left[1099] - 0.5) < 1e-6);
+  assert.equal(left[1100], 0);
+  job.tracks[1].mute = true;
+  assert.equal(render(wasm, job).right[500], 0, 'muted');
+});
+
+test('a range renders from its start; normalize peaks at -0.3 dBFS', () => {
+  const job = { tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false }], samples: [flat(1000, 0.1)], clips: [{ track: 0, sample: 0, start: 5000, offset: 0, len: 1000, gain: 1, fadeIn: 0, fadeOut: 0 }], master: 1, start: 4500, end: 6500 };
+  const { left, right } = render(wasm, job);
+  assert.equal(left[499], 0);
+  assert.ok(left[500] > 0.07);
+  normalize(left, right);
+  assert.ok(Math.abs(peakOf(left, right) - 10 ** (-0.3 / 20)) < 1e-6);
+});
+
+test('encodes to each format', () => {
+  const l = new Float32Array(100).fill(0.25), r = new Float32Array(100).fill(-0.25);
+  assert.equal(encode(l, r, { kind: 'wav', bits: 32 }).bytes.length, 44 + 800);
+  assert.equal(encode(l, r, { kind: 'wav', bits: 24 }).bytes.length, 44 + 600);
+  assert.equal(encode(l, r, { kind: 'wav', bits: 16 }).bytes.length, 44 + 400);
+  const f = encode(l, r, { kind: 'flac', bits: 16 });
+  assert.equal(f.ext, 'flac');
+  assert.equal(String.fromCharCode(...f.bytes.slice(0, 4)), 'fLaC');
+});
+
+test('MP3 at 320 kbps through ripple_mp3.wasm', () => {
+  const mp3wasm = readFileSync(new URL('../ripple_mp3.wasm', import.meta.url));
+  const n = 48000;
+  const l = new Float32Array(n), r = new Float32Array(n);
+  for (let i = 0; i < n; i++) { l[i] = 0.5 * Math.sin(i * 0.05); r[i] = 0.3 * Math.sin(i * 0.07); }
+  const out = encode(l, r, { kind: 'mp3', bits: 320 }, mp3wasm);
+  assert.equal(out.ext, 'mp3');
+  assert.ok(out.bytes.length > 35000 && out.bytes.length < 45000, `${out.bytes.length} bytes`);
+  // Starts with an MPEG frame sync (the Info tag frame).
+  assert.equal(out.bytes[0], 0xff);
+  assert.equal(out.bytes[1] & 0xe0, 0xe0);
+});

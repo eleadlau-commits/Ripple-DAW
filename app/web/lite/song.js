@@ -93,7 +93,7 @@ export class Song {
         try {
           const buffer = await this.engine.decode(fromBase64(f.data));
           const sample = await this.engine.addSample(buffer);
-          return { sample, peaks: peaksOf(buffer), seconds: buffer.duration };
+          return { sample, peaks: peaksOf(buffer), seconds: buffer.duration, buffer };
         } catch {
           return null; // a file the browser can't decode stays in the song, silent here
         }
@@ -141,6 +141,7 @@ export class Song {
       }
     }
     for (const t of this.tracks()) this.engine.track(t.lane, t);
+    this.engine.master(L.masterOf(this.room).gain);
     const tempo = this.tempo();
     this.engine.tempo(tempo.bpm, tempo.beats, Math.round(tempo.startOffset * RATE));
     const loop = L.loopOf(this.room);
@@ -209,7 +210,7 @@ export class Song {
       this.files[id] = { mime: 'audio/wav', data: toBase64(wavFloat32(t.left, mono ? null : t.right)) };
       // The engine already has the audio's shape; hand it over without decoding the WAV again.
       const buffer = await this.engine.bufferOf(t.left, t.right);
-      this.audio.set(id, this.engine.addSample(buffer).then((sample) => ({ sample, peaks: peaksOf(buffer), seconds: buffer.duration })));
+      this.audio.set(id, this.engine.addSample(buffer).then((sample) => ({ sample, peaks: peaksOf(buffer), seconds: buffer.duration, buffer })));
       placed.push({ id, lane: t.track, at: Math.round((t.start / RATE) * 1000) / 1000, seconds: t.left.length / RATE });
     }
     if (!placed.length) return [];
@@ -218,6 +219,29 @@ export class Song {
       kind: 'memo', media: p.id, mime: 'audio/wav', seconds: Math.round(p.seconds * 1000) / 1000,
       takeName: 'Take 1', text: `Recording ${count + i + 1}`, at: p.at, lane: p.lane,
     })));
+  }
+
+  // What an export renders: every clip with its audio, the tracks' settings and the master,
+  // from `start` to `end` seconds. See render.js.
+  async renderJob(start, end) {
+    const samples = [];
+    const index = new Map();
+    const clips = [];
+    for (const c of this.clips()) {
+      const a = await this.media(c.media);
+      if (!a?.buffer) continue;
+      if (!index.has(c.media)) {
+        index.set(c.media, samples.length);
+        const b = a.buffer;
+        samples.push({ left: b.getChannelData(0).slice(), right: (b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0)).slice() });
+      }
+      clips.push({
+        track: c.lane, sample: index.get(c.media), start: Math.round(c.at * RATE), offset: Math.round(c.offset * RATE),
+        len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
+      });
+    }
+    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo }));
+    return { tracks, samples, clips, master: L.masterOf(this.room).gain, start: Math.round(start * RATE), end: Math.round(end * RATE) };
   }
 
   // The song as a .briktion file: what Flowstate opens.

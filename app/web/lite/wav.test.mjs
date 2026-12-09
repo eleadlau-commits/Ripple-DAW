@@ -31,3 +31,14 @@ test('same() spots a mono recording', () => {
   assert.equal(same(new Float32Array([1, 2]), new Float32Array([1, 2])), true);
   assert.equal(same(new Float32Array([1, 2]), new Float32Array([1, 3])), false);
 });
+
+test('16 and 24-bit PCM, little-endian, two channels', async () => {
+  const { wavPcm } = await import('./wav.js');
+  const b16 = wavPcm(new Int32Array([1, -2]), new Int32Array([3, 32767]), 16);
+  assert.equal(u16(b16, 20), 1);
+  assert.equal(u16(b16, 34), 16);
+  assert.deepEqual([...new Int16Array(b16.buffer, 44, 4)], [1, 3, -2, 32767]);
+  const b24 = wavPcm(new Int32Array([-1]), new Int32Array([0x123456]), 24);
+  assert.equal(b24.length, 44 + 6);
+  assert.deepEqual([...b24.slice(44)], [0xff, 0xff, 0xff, 0x56, 0x34, 0x12]);
+});
