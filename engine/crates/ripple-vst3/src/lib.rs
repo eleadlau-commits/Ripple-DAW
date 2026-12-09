@@ -1,0 +1,800 @@
+//! Hosts VST3 plug-ins as [`ripple_engine::Plugin`]s.
+//!
+//! [`Module::load`] opens a `.vst3` (a bundle folder or, on Windows, a single file) and
+//! [`Module::classes`] lists what it holds. [`Module::instantiate`] makes a plug-in and returns
+//! its two halves: a [`Vst3`] the control side keeps (parameters, state) and a [`Processor`]
+//! that goes to the engine with `Command::SetPlugin`. Everything the processor needs on the
+//! audio thread is sized when it is made; the plug-in's own code is the plug-in's business.
+
+// The VST3 enum and character types differ between Windows and other systems, so casts that
+// are no-ops on one are needed on the other.
+#![allow(clippy::unnecessary_cast)]
+
+mod host;
+
+use host::{read_cstring, read_wstring, Changes, Events, Handler, HostApp, Stream};
+use ripple_engine::{NoteEvent, Plugin, Transport, SAMPLE_RATE};
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use vst3::{ComPtr, ComWrapper, Interface, Steinberg::Vst::*, Steinberg::*};
+
+#[derive(Debug)]
+pub struct Error(pub String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
+    Err(Error(msg.into()))
+}
+
+/// What a module offers: one playable or effect class.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassInfo {
+    pub cid: [u8; 16],
+    pub name: String,
+    pub vendor: String,
+    /// VST3 sub-categories, such as `Instrument|Synth` or `Fx|Reverb`.
+    pub categories: String,
+}
+
+impl ClassInfo {
+    /// Whether it plays notes (an instrument) rather than changing audio.
+    pub fn is_instrument(&self) -> bool {
+        self.categories.split('|').any(|c| c == "Instrument")
+    }
+}
+
+/// The standard place for VST3 plug-ins.
+pub fn standard_folders() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        vec![PathBuf::from(r"C:\Program Files\Common Files\VST3")]
+    } else if cfg!(target_os = "macos") {
+        vec![PathBuf::from("/Library/Audio/Plug-Ins/VST3")]
+    } else {
+        let mut v = vec![
+            PathBuf::from("/usr/lib/vst3"),
+            PathBuf::from("/usr/local/lib/vst3"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            v.insert(0, Path::new(&home).join(".vst3"));
+        }
+        v
+    }
+}
+
+/// Every `.vst3` under the folders (not inside another `.vst3`), sorted.
+pub fn find(folders: &[PathBuf]) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("vst3"))
+            {
+                out.push(p);
+            } else if depth < 4 && p.is_dir() {
+                walk(&p, out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for f in folders {
+        walk(f, &mut out, 0);
+    }
+    out.sort();
+    out
+}
+
+/// The library inside a `.vst3` for this machine.
+pub fn binary_of(path: &Path) -> PathBuf {
+    if path.is_file() {
+        return path.to_path_buf(); // Windows' single-file form
+    }
+    let stem = path.file_stem().unwrap_or_default();
+    let (arch, ext) = if cfg!(windows) {
+        ("x86_64-win", "vst3")
+    } else if cfg!(target_os = "macos") {
+        ("MacOS", "")
+    } else {
+        ("x86_64-linux", "so")
+    };
+    let mut p = path.join("Contents").join(arch).join(stem);
+    if !ext.is_empty() {
+        p.set_extension(ext);
+    }
+    p
+}
+
+/// An open `.vst3`. Plug-ins made from it keep it open.
+pub struct Module {
+    // Always Some until dropped: the factory must go before the library holding its code.
+    factory: Option<ComPtr<IPluginFactory>>,
+    lib: Option<libloading::Library>,
+    pub path: PathBuf,
+}
+
+// SAFETY: a VST3 factory may be used from any thread the host makes plug-ins on.
+unsafe impl Send for Module {}
+unsafe impl Sync for Module {}
+
+impl Module {
+    pub fn load(path: &Path) -> Result<Arc<Module>, Error> {
+        let bin = binary_of(path);
+        // SAFETY: loading a plug-in runs its code; that is what hosting is.
+        let lib = unsafe { libloading::Library::new(&bin) }
+            .map_err(|e| Error(format!("{}: {e}", bin.display())))?;
+        unsafe {
+            if cfg!(windows) {
+                if let Ok(init) = lib.get::<unsafe extern "system" fn() -> bool>(b"InitDll") {
+                    init();
+                }
+            } else if let Ok(entry) =
+                lib.get::<unsafe extern "system" fn(*mut c_void) -> bool>(b"ModuleEntry")
+            {
+                if !entry(std::ptr::null_mut()) {
+                    return err(format!("{}: ModuleEntry failed", path.display()));
+                }
+            }
+            let get = lib
+                .get::<unsafe extern "system" fn() -> *mut IPluginFactory>(b"GetPluginFactory")
+                .map_err(|_| Error(format!("{}: not a VST3 plug-in", path.display())))?;
+            let Some(factory) = ComPtr::from_raw(get()) else {
+                return err(format!("{}: no plug-in factory", path.display()));
+            };
+            Ok(Arc::new(Module {
+                factory: Some(factory),
+                lib: Some(lib),
+                path: path.to_path_buf(),
+            }))
+        }
+    }
+
+    fn factory(&self) -> &ComPtr<IPluginFactory> {
+        self.factory
+            .as_ref()
+            .expect("the factory lives as long as the module")
+    }
+
+    /// The audio classes it holds: instruments and effects.
+    pub fn classes(&self) -> Vec<ClassInfo> {
+        let mut out = Vec::new();
+        let factory = self.factory();
+        unsafe {
+            let f2 = factory.cast::<IPluginFactory2>();
+            let mut vendor = String::new();
+            let mut fi: PFactoryInfo = std::mem::zeroed();
+            if factory.getFactoryInfo(&mut fi) == kResultOk {
+                vendor = read_cstring(&fi.vendor);
+            }
+            for i in 0..factory.countClasses() {
+                let mut info: PClassInfo = std::mem::zeroed();
+                if factory.getClassInfo(i, &mut info) != kResultOk {
+                    continue;
+                }
+                if read_cstring(&info.category) != "Audio Module Class" {
+                    continue;
+                }
+                let mut c = ClassInfo {
+                    cid: info.cid.map(|b| b as u8),
+                    name: read_cstring(&info.name),
+                    vendor: vendor.clone(),
+                    categories: String::from("Fx"),
+                };
+                if let Some(f2) = &f2 {
+                    let mut i2: PClassInfo2 = std::mem::zeroed();
+                    if f2.getClassInfo2(i, &mut i2) == kResultOk {
+                        c.categories = read_cstring(&i2.subCategories);
+                        let v = read_cstring(&i2.vendor);
+                        if !v.is_empty() {
+                            c.vendor = v;
+                        }
+                    }
+                }
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Makes a plug-in of class `cid`, ready to process up to `max_block` frames at a time.
+    pub fn instantiate(
+        self: &Arc<Self>,
+        cid: &[u8; 16],
+        max_block: usize,
+    ) -> Result<(Vst3, Processor), Error> {
+        unsafe { make(self, cid, max_block) }
+    }
+}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        // The factory goes before the library that holds its code.
+        self.factory = None;
+        unsafe {
+            if let Some(lib) = self.lib.take() {
+                if cfg!(windows) {
+                    if let Ok(exit) = lib.get::<unsafe extern "system" fn() -> bool>(b"ExitDll") {
+                        exit();
+                    }
+                } else if let Ok(exit) =
+                    lib.get::<unsafe extern "system" fn() -> bool>(b"ModuleExit")
+                {
+                    exit();
+                }
+                drop(lib);
+            }
+        }
+    }
+}
+
+/// The plug-in itself, shared by its two halves; torn down when both are gone.
+struct Core {
+    component: ComPtr<IComponent>,
+    controller: Option<ComPtr<IEditController>>,
+    /// Whether the controller is a separate object (initialised and connected by the host).
+    separate: bool,
+    _host: ComWrapper<HostApp>,
+    handler: ComWrapper<Handler>,
+    _module: Arc<Module>,
+}
+
+// SAFETY: VST3 lets the host call a plug-in's control methods from its UI thread and `process`
+// from its audio thread; the engine keeps the two apart.
+unsafe impl Send for Core {}
+unsafe impl Sync for Core {}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        unsafe {
+            self.component.setActive(0);
+            if let Some(ctl) = &self.controller {
+                if self.separate {
+                    if let (Some(a), Some(b)) = (
+                        self.component.cast::<IConnectionPoint>(),
+                        ctl.cast::<IConnectionPoint>(),
+                    ) {
+                        a.disconnect(b.as_ptr());
+                        b.disconnect(a.as_ptr());
+                    }
+                    ctl.setComponentHandler(std::ptr::null_mut());
+                    ctl.terminate();
+                }
+            }
+            self.component.terminate();
+        }
+    }
+}
+
+/// One of a plug-in's parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub id: u32,
+    pub name: String,
+    pub units: String,
+    /// 0 for continuous, else the number of steps.
+    pub steps: i32,
+    pub default: f64,
+    pub value: f64,
+}
+
+/// The control half of a plug-in: parameters and state. Keep it on the UI thread.
+pub struct Vst3 {
+    core: Arc<Core>,
+    pub info: ClassInfo,
+}
+
+impl Vst3 {
+    pub fn params(&self) -> Vec<Param> {
+        let Some(ctl) = &self.core.controller else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        unsafe {
+            for i in 0..ctl.getParameterCount() {
+                let mut p: ParameterInfo = std::mem::zeroed();
+                if ctl.getParameterInfo(i, &mut p) == kResultOk {
+                    out.push(Param {
+                        id: p.id,
+                        name: read_wstring(&p.title),
+                        units: read_wstring(&p.units),
+                        steps: p.stepCount,
+                        default: p.defaultNormalizedValue,
+                        value: ctl.getParamNormalized(p.id),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// How the plug-in shows a parameter's value (`0.5` → `-6.0 dB`).
+    pub fn param_text(&self, id: u32, value: f64) -> String {
+        let Some(ctl) = &self.core.controller else {
+            return format!("{value:.2}");
+        };
+        let mut s: String128 = [0; 128];
+        unsafe {
+            if ctl.getParamStringByValue(id, value, &mut s) == kResultOk {
+                return read_wstring(&s);
+            }
+        }
+        format!("{value:.2}")
+    }
+
+    /// Sets a parameter (0..1): the editor shows it and the sound has it from the next block.
+    pub fn set_param(&self, id: u32, value: f64) {
+        let value = value.clamp(0.0, 1.0);
+        unsafe {
+            if let Some(ctl) = &self.core.controller {
+                ctl.setParamNormalized(id, value);
+            }
+            self.core.handler.performEdit(id, value);
+        }
+    }
+
+    /// Everything the plug-in needs to come back as it is, for the song file.
+    pub fn state(&self) -> Vec<u8> {
+        let mut out = b"RV3S".to_vec();
+        let mut part = |save: &dyn Fn(*mut IBStream) -> tresult| {
+            let stream = ComWrapper::new(Stream::new(Vec::new()));
+            let ptr = stream.to_com_ptr::<IBStream>().expect("IBStream");
+            let ok = save(ptr.as_ptr()) == kResultOk;
+            let bytes = if ok {
+                stream.data.borrow().clone()
+            } else {
+                Vec::new()
+            };
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        };
+        unsafe {
+            part(&|s| self.core.component.getState(s));
+            match &self.core.controller {
+                Some(ctl) if self.core.separate => part(&|s| ctl.getState(s)),
+                _ => part(&|_| kResultFalse),
+            }
+        }
+        out
+    }
+
+    /// Brings back a state from [`Vst3::state`].
+    pub fn set_state(&self, bytes: &[u8]) -> Result<(), Error> {
+        let (component, controller) =
+            split_state(bytes).ok_or(Error("not a plug-in state".into()))?;
+        let stream = |b: &[u8]| {
+            let s = ComWrapper::new(Stream::new(b.to_vec()));
+            s.to_com_ptr::<IBStream>().expect("IBStream")
+        };
+        unsafe {
+            if !component.is_empty() {
+                if self.core.component.setState(stream(component).as_ptr()) != kResultOk {
+                    return err("the plug-in refused its state");
+                }
+                if let Some(ctl) = &self.core.controller {
+                    ctl.setComponentState(stream(component).as_ptr());
+                }
+            }
+            if let (Some(ctl), false) = (&self.core.controller, controller.is_empty()) {
+                ctl.setState(stream(controller).as_ptr());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The component and controller parts of a saved state.
+pub fn split_state(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = bytes.strip_prefix(b"RV3S")?;
+    let take = |b: &[u8]| -> Option<(usize, usize)> {
+        let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        (b.len() >= 4 + n).then_some((4, 4 + n))
+    };
+    let (a0, a1) = take(rest)?;
+    let comp = &rest[a0..a1];
+    let rest = &rest[a1..];
+    let (b0, b1) = take(rest)?;
+    Some((comp, &rest[b0..b1]))
+}
+
+/// One bus's channel buffers, and the pointers to them a plug-in reads.
+struct Bus {
+    data: Vec<Vec<f32>>,
+    ptrs: Vec<*mut f32>,
+}
+
+impl Bus {
+    fn new(channels: usize, frames: usize) -> Self {
+        let mut data: Vec<Vec<f32>> = (0..channels).map(|_| vec![0.0; frames]).collect();
+        let ptrs = data.iter_mut().map(|c| c.as_mut_ptr()).collect();
+        Self { data, ptrs }
+    }
+}
+
+/// The audio half of a plug-in, for the engine (`Command::SetPlugin`).
+pub struct Processor {
+    // Keeps the plug-in alive while the engine holds this half.
+    _core: Arc<Core>,
+    processor: ComPtr<IAudioProcessor>,
+    max_block: usize,
+    inputs: Vec<Bus>,
+    outputs: Vec<Bus>,
+    in_bufs: Vec<AudioBusBuffers>,
+    out_bufs: Vec<AudioBusBuffers>,
+    events: ComWrapper<Events>,
+    changes: ComWrapper<Changes>,
+    edits: rtrb::Consumer<(ParamID, ParamValue)>,
+    context: ProcessContext,
+    /// Notes the plug-in may still be holding, so `release_all` can let them go.
+    held: [bool; 128],
+    release: bool,
+}
+
+// SAFETY: the processor is used by one thread at a time (made and dropped on the control side,
+// processing on the audio side), as VST3 expects.
+unsafe impl Send for Processor {}
+
+impl Drop for Processor {
+    fn drop(&mut self) {
+        unsafe {
+            self.processor.setProcessing(0);
+        }
+    }
+}
+
+impl Plugin for Processor {
+    fn process(
+        &mut self,
+        transport: &Transport,
+        events: &[NoteEvent],
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        let n = left.len().min(right.len());
+        let mut done = 0;
+        let mut first = true;
+        while done < n {
+            let len = (n - done).min(self.max_block);
+            let (from, to) = (done, done + len);
+            // Notes for this piece, moved to its start.
+            self.events.clear();
+            if first && self.release {
+                self.release = false;
+                for pitch in 0..128u8 {
+                    if std::mem::take(&mut self.held[pitch as usize]) {
+                        self.events.push(note_event(0, false, pitch, 0.0));
+                    }
+                }
+            }
+            for e in events
+                .iter()
+                .filter(|e| (e.at as usize) >= from && (e.at as usize) < to)
+            {
+                if let Some(h) = self.held.get_mut(e.pitch as usize) {
+                    *h = e.on;
+                }
+                self.events.push(note_event(
+                    (e.at as usize - from) as i32,
+                    e.on,
+                    e.pitch,
+                    e.velocity,
+                ));
+            }
+            first = false;
+            let t = Transport {
+                position: transport.position + from as u64,
+                ..*transport
+            };
+            self.run(&t, &mut left[from..to], &mut right[from..to]);
+            done = to;
+        }
+    }
+
+    fn release_all(&mut self) {
+        self.release = true;
+    }
+}
+
+fn note_event(at: i32, on: bool, pitch: u8, velocity: f32) -> Event {
+    // SAFETY: Event is plain data.
+    let mut e: Event = unsafe { std::mem::zeroed() };
+    e.sampleOffset = at;
+    if on {
+        e.r#type = Event_::EventTypes_::kNoteOnEvent as u16;
+        e.__field0.noteOn = NoteOnEvent {
+            channel: 0,
+            pitch: pitch as i16,
+            tuning: 0.0,
+            velocity,
+            length: 0,
+            noteId: -1,
+        };
+    } else {
+        e.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
+        e.__field0.noteOff = NoteOffEvent {
+            channel: 0,
+            pitch: pitch as i16,
+            velocity,
+            noteId: -1,
+            tuning: 0.0,
+        };
+    }
+    e
+}
+
+impl Processor {
+    fn run(&mut self, t: &Transport, left: &mut [f32], right: &mut [f32]) {
+        let n = left.len();
+        if let Some(main) = self.inputs.first_mut() {
+            match main.data.len() {
+                0 => {}
+                1 => {
+                    for (o, (l, r)) in main.data[0][..n]
+                        .iter_mut()
+                        .zip(left.iter().zip(right.iter()))
+                    {
+                        *o = 0.5 * (l + r);
+                    }
+                }
+                _ => {
+                    main.data[0][..n].copy_from_slice(left);
+                    main.data[1][..n].copy_from_slice(right);
+                }
+            }
+        }
+        self.changes.clear();
+        while let Ok((id, v)) = self.edits.pop() {
+            self.changes.set(id, v);
+        }
+        let c = &mut self.context;
+        c.state = ProcessContext_::StatesAndFlags_::kTempoValid as u32
+            | ProcessContext_::StatesAndFlags_::kTimeSigValid as u32
+            | ProcessContext_::StatesAndFlags_::kProjectTimeMusicValid as u32
+            | ProcessContext_::StatesAndFlags_::kBarPositionValid as u32
+            | if t.playing {
+                ProcessContext_::StatesAndFlags_::kPlaying as u32
+            } else {
+                0
+            };
+        c.sampleRate = SAMPLE_RATE as f64;
+        c.projectTimeSamples = t.position as i64;
+        c.projectTimeMusic = t.quarters();
+        c.barPositionMusic = t.bar_start();
+        c.tempo = t.bpm;
+        c.timeSigNumerator = t.beats as i32;
+        c.timeSigDenominator = 4;
+        let events = self
+            .events
+            .as_com_ref::<IEventList>()
+            .map_or(std::ptr::null_mut(), |r| r.as_ptr());
+        let changes = if self.changes.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            self.changes
+                .as_com_ref::<IParameterChanges>()
+                .map_or(std::ptr::null_mut(), |r| r.as_ptr())
+        };
+        let mut data = ProcessData {
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            numSamples: n as i32,
+            numInputs: self.in_bufs.len() as i32,
+            numOutputs: self.out_bufs.len() as i32,
+            inputs: self.in_bufs.as_mut_ptr(),
+            outputs: self.out_bufs.as_mut_ptr(),
+            inputParameterChanges: changes,
+            outputParameterChanges: std::ptr::null_mut(),
+            inputEvents: events,
+            outputEvents: std::ptr::null_mut(),
+            processContext: &mut self.context,
+        };
+        let ok = unsafe { self.processor.process(&mut data) } == kResultOk;
+        let Some(out) = self.outputs.first() else {
+            return;
+        };
+        if !ok {
+            return; // leave the audio as it came
+        }
+        match out.data.len() {
+            0 => {}
+            1 => {
+                left.copy_from_slice(&out.data[0][..n]);
+                right.copy_from_slice(&out.data[0][..n]);
+            }
+            _ => {
+                left.copy_from_slice(&out.data[0][..n]);
+                right.copy_from_slice(&out.data[1][..n]);
+            }
+        }
+    }
+}
+
+unsafe fn make(
+    module: &Arc<Module>,
+    cid: &[u8; 16],
+    max_block: usize,
+) -> Result<(Vst3, Processor), Error> {
+    let factory = module.factory();
+    let info = module
+        .classes()
+        .into_iter()
+        .find(|c| &c.cid == cid)
+        .ok_or(Error("no such plug-in in this module".into()))?;
+    let tuid: TUID = cid.map(|b| b as std::ffi::c_char);
+    let mut obj: *mut c_void = std::ptr::null_mut();
+    if factory.createInstance(
+        tuid.as_ptr(),
+        IComponent::IID.as_ptr() as FIDString,
+        &mut obj,
+    ) != kResultOk
+    {
+        return err(format!("{}: could not be made", info.name));
+    }
+    let component = ComPtr::from_raw(obj as *mut IComponent).ok_or(Error("no component".into()))?;
+    let host = ComWrapper::new(HostApp);
+    let host_ptr = host.to_com_ptr::<FUnknown>().expect("FUnknown");
+    if component.initialize(host_ptr.as_ptr()) != kResultOk {
+        return err(format!("{}: did not start", info.name));
+    }
+    // The controller: the component itself, or a separate object the host makes and connects.
+    let mut separate = false;
+    let controller = match component.cast::<IEditController>() {
+        Some(c) => Some(c),
+        None => {
+            let mut ccid: TUID = [0; 16];
+            let mut obj: *mut c_void = std::ptr::null_mut();
+            if component.getControllerClassId(&mut ccid) == kResultOk
+                && factory.createInstance(
+                    ccid.as_ptr(),
+                    IEditController::IID.as_ptr() as FIDString,
+                    &mut obj,
+                ) == kResultOk
+            {
+                let c = ComPtr::from_raw(obj as *mut IEditController);
+                if let Some(c) = &c {
+                    c.initialize(host_ptr.as_ptr());
+                    separate = true;
+                    if let (Some(a), Some(b)) = (
+                        component.cast::<IConnectionPoint>(),
+                        c.cast::<IConnectionPoint>(),
+                    ) {
+                        a.connect(b.as_ptr());
+                        b.connect(a.as_ptr());
+                    }
+                }
+                c
+            } else {
+                None
+            }
+        }
+    };
+    let (tx, rx) = rtrb::RingBuffer::new(1024);
+    let handler = ComWrapper::new(Handler {
+        edits: std::sync::Mutex::new(tx),
+    });
+    if let Some(ctl) = &controller {
+        // The controller learns the component's starting state.
+        let stream = ComWrapper::new(Stream::new(Vec::new()));
+        let sp = stream.to_com_ptr::<IBStream>().expect("IBStream");
+        if component.getState(sp.as_ptr()) == kResultOk {
+            stream.pos.set(0);
+            ctl.setComponentState(sp.as_ptr());
+        }
+        ctl.setComponentHandler(
+            handler
+                .to_com_ptr::<IComponentHandler>()
+                .expect("handler")
+                .as_ptr(),
+        );
+    }
+    let core = Arc::new(Core {
+        component,
+        controller,
+        separate,
+        _host: host,
+        handler,
+        _module: module.clone(),
+    });
+    let component = &core.component;
+    let processor = component
+        .cast::<IAudioProcessor>()
+        .ok_or(Error(format!("{}: makes no audio", info.name)))?;
+
+    // Stereo in and out where the plug-in agrees; the main buses (and notes) on, the rest off.
+    let audio = MediaTypes_::kAudio as MediaType;
+    let ins = component
+        .getBusCount(audio, BusDirections_::kInput as BusDirection)
+        .max(0) as usize;
+    let outs = component
+        .getBusCount(audio, BusDirections_::kOutput as BusDirection)
+        .max(0) as usize;
+    let mut in_arr = vec![SpeakerArr::kStereo; ins];
+    let mut out_arr = vec![SpeakerArr::kStereo; outs];
+    processor.setBusArrangements(
+        in_arr.as_mut_ptr(),
+        ins as i32,
+        out_arr.as_mut_ptr(),
+        outs as i32,
+    );
+    for (dir, count) in [
+        (BusDirections_::kInput, ins),
+        (BusDirections_::kOutput, outs),
+    ] {
+        for i in 0..count {
+            component.activateBus(audio, dir as BusDirection, i as i32, (i == 0) as TBool);
+        }
+    }
+    let ev = MediaTypes_::kEvent as MediaType;
+    if component.getBusCount(ev, BusDirections_::kInput as BusDirection) > 0 {
+        component.activateBus(ev, BusDirections_::kInput as BusDirection, 0, 1);
+    }
+    let channels = |dir, i| {
+        let mut b: BusInfo = std::mem::zeroed();
+        if component.getBusInfo(audio, dir as BusDirection, i as i32, &mut b) == kResultOk {
+            b.channelCount.clamp(0, 32) as usize
+        } else {
+            2
+        }
+    };
+    let mut inputs: Vec<Bus> = (0..ins)
+        .map(|i| Bus::new(channels(BusDirections_::kInput, i), max_block))
+        .collect();
+    let mut outputs: Vec<Bus> = (0..outs)
+        .map(|i| Bus::new(channels(BusDirections_::kOutput, i), max_block))
+        .collect();
+    let buffers = |buses: &mut Vec<Bus>| -> Vec<AudioBusBuffers> {
+        buses
+            .iter_mut()
+            .map(|b| AudioBusBuffers {
+                numChannels: b.ptrs.len() as i32,
+                silenceFlags: 0,
+                __field0: AudioBusBuffers__type0 {
+                    channelBuffers32: b.ptrs.as_mut_ptr(),
+                },
+            })
+            .collect()
+    };
+    let in_bufs = buffers(&mut inputs);
+    let out_bufs = buffers(&mut outputs);
+
+    let mut setup = ProcessSetup {
+        processMode: ProcessModes_::kRealtime as i32,
+        symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+        maxSamplesPerBlock: max_block as i32,
+        sampleRate: SAMPLE_RATE as f64,
+    };
+    if processor.canProcessSampleSize(SymbolicSampleSizes_::kSample32 as i32) != kResultOk {
+        return err(format!("{}: needs 64-bit audio", info.name));
+    }
+    if processor.setupProcessing(&mut setup) != kResultOk {
+        return err(format!("{}: refused 48 kHz", info.name));
+    }
+    if component.setActive(1) != kResultOk {
+        return err(format!("{}: would not switch on", info.name));
+    }
+    processor.setProcessing(1);
+    let proc = Processor {
+        _core: core.clone(),
+        processor,
+        max_block,
+        inputs,
+        outputs,
+        in_bufs,
+        out_bufs,
+        events: ComWrapper::new(Events::new()),
+        changes: ComWrapper::new(Changes::new()),
+        edits: rx,
+        context: std::mem::zeroed(),
+        held: [false; 128],
+        release: false,
+    };
+    Ok((Vst3 { core, info }, proc))
+}

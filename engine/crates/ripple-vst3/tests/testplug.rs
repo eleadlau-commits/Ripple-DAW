@@ -1,0 +1,213 @@
+//! Hosts the test plug-in (crates/ripple-testplug) end to end: find it in a bundle, list it,
+//! make it, process audio and notes, change a parameter, save and bring back its state.
+
+use ripple_engine::{new, Clip, Command, Config, NoteEvent, Plugin, Sample, Slot, Transport};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::Arc;
+
+struct Counting;
+
+thread_local! {
+    static WATCHING: Cell<bool> = const { Cell::new(false) };
+    static CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn note() {
+    let _ = WATCHING.try_with(|w| {
+        if w.get() {
+            let _ = CALLS.try_with(|c| c.set(c.get() + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note();
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        note();
+        System.dealloc(ptr, layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        note();
+        System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+use ripple_vst3::{find, split_state, Module};
+use std::path::PathBuf;
+use std::process::Command as Run;
+
+/// Builds the test plug-in and lays it out as a .vst3 bundle; returns the folder holding it.
+fn bundle() -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let ok = Run::new(cargo)
+        .current_dir(&root)
+        .args(["build", "-q", "-p", "ripple-testplug"])
+        .status()
+        .expect("cargo runs")
+        .success();
+    assert!(ok, "the test plug-in builds");
+    let (lib, arch, ext) = if cfg!(windows) {
+        ("ripple_testplug.dll", "x86_64-win", "vst3")
+    } else if cfg!(target_os = "macos") {
+        ("libripple_testplug.dylib", "MacOS", "")
+    } else {
+        ("libripple_testplug.so", "x86_64-linux", "so")
+    };
+    let built = root.join("target/debug").join(lib);
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ripple-vst3-test-{}-{n}", std::process::id()));
+    let contents = dir.join("Test Gain.vst3/Contents").join(arch);
+    std::fs::create_dir_all(&contents).unwrap();
+    let mut dest = contents.join("Test Gain");
+    if !ext.is_empty() {
+        dest.set_extension(ext);
+    }
+    std::fs::copy(&built, &dest).unwrap();
+    dir
+}
+
+fn stopped() -> Transport {
+    Transport {
+        playing: false,
+        position: 0,
+        bpm: 120.0,
+        beats: 4,
+        offset: 0,
+    }
+}
+
+#[test]
+fn hosts_the_test_plugin() {
+    let dir = bundle();
+    let found = find(std::slice::from_ref(&dir));
+    assert_eq!(found.len(), 1, "{found:?}");
+    let module = Module::load(&found[0]).expect("loads");
+    let classes = module.classes();
+    assert_eq!(classes.len(), 1);
+    assert_eq!(classes[0].name, "Ripple Test Gain");
+    assert!(!classes[0].is_instrument());
+
+    let (ctl, mut proc) = module.instantiate(&classes[0].cid, 256).expect("makes");
+    let params = ctl.params();
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].name, "Gain");
+
+    // Gain 1: audio passes as it is; blocks larger than the plug-in's are split.
+    let t = stopped();
+    let mut l = vec![0.5f32; 600];
+    let mut r = vec![-0.5f32; 600];
+    proc.process(&t, &[], &mut l, &mut r);
+    assert!(l.iter().all(|x| (*x - 0.5).abs() < 1e-6) && r.iter().all(|x| (*x + 0.5).abs() < 1e-6));
+
+    // A parameter set on the control side is heard from the next block.
+    ctl.set_param(params[0].id, 0.5);
+    let mut l = vec![0.5f32; 128];
+    let mut r = vec![0.5f32; 128];
+    proc.process(&t, &[], &mut l, &mut r);
+    assert!((l[100] - 0.25).abs() < 1e-6, "{}", l[100]);
+    assert!((ctl.params()[0].value - 0.5).abs() < 1e-9);
+
+    // Notes arrive (the test plug-in adds 0.1 per note-on in a block).
+    let on = NoteEvent {
+        at: 10,
+        on: true,
+        pitch: 60,
+        velocity: 0.8,
+    };
+    let mut l = vec![0.0f32; 128];
+    let mut r = vec![0.0f32; 128];
+    proc.process(&t, &[on, NoteEvent { pitch: 64, ..on }], &mut l, &mut r);
+    assert!((l[0] - 0.2).abs() < 1e-6, "two note-ons: {}", l[0]);
+
+    // State: saved, changed, brought back.
+    let saved = ctl.state();
+    let (component, _) = split_state(&saved).unwrap();
+    assert_eq!(component, 0.5f64.to_le_bytes());
+    ctl.set_param(0, 1.0);
+    proc.process(&t, &[], &mut l, &mut r);
+    ctl.set_state(&saved).unwrap();
+    let mut l = vec![1.0f32; 64];
+    let mut r = vec![1.0f32; 64];
+    proc.process(&t, &[], &mut l, &mut r);
+    assert!((l[0] - 0.5).abs() < 1e-6, "gain back at 0.5: {}", l[0]);
+    assert!(ctl.set_state(b"nonsense").is_err());
+
+    // The halves can go in either order; the module closes after both.
+    drop(ctl);
+    drop(proc);
+    drop(module);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_engine_plays_through_a_vst3_without_allocating() {
+    let dir = bundle();
+    let module = Module::load(&find(std::slice::from_ref(&dir))[0]).unwrap();
+    let cid = module.classes()[0].cid;
+    let config = Config {
+        tracks: 2,
+        clips_per_track: 4,
+        max_block: 256,
+        ..Config::default()
+    };
+    let (mut engine, mut c) = new(config);
+    let (ctl, proc) = module.instantiate(&cid, 256).unwrap();
+    let sample = Arc::new(Sample::new(vec![0.5; 48_000], vec![0.5; 48_000]));
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, sample),
+    })
+    .unwrap();
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(Box::new(proc)),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    ctl.set_param(0, 0.5);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut calls = 0;
+    for _ in 0..20 {
+        WATCHING.with(|w| w.set(true));
+        engine.process(&mut l, &mut r);
+        WATCHING.with(|w| w.set(false));
+        calls += CALLS.with(|c| c.replace(0));
+        c.collect();
+    }
+    assert_eq!(calls, 0, "process touched the allocator {calls} times");
+    let centre = (0.5f32).sqrt();
+    assert!(
+        (l[200] - 0.25 * centre).abs() < 1e-3,
+        "half the clip through the centre pan: {}",
+        l[200]
+    );
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: None,
+    })
+    .unwrap();
+    engine.process(&mut l, &mut r);
+    assert_eq!(c.collect(), 1, "the processor came back to be freed here");
+    drop(ctl);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn split_state_reads_both_parts() {
+    let mut b = b"RV3S".to_vec();
+    b.extend_from_slice(&2u32.to_le_bytes());
+    b.extend_from_slice(&[7, 8]);
+    b.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(split_state(&b), Some((&[7u8, 8][..], &[][..])));
+    assert_eq!(split_state(&b[..7]), None);
+}

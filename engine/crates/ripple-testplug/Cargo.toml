@@ -1,0 +1,13 @@
+[package]
+name = "ripple-testplug"
+description = "A VST3 plug-in for testing ripple-vst3 (built from the vst3 crate's gain example). Not shipped."
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+vst3 = "0.3"

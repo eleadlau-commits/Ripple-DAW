@@ -1,11 +1,14 @@
 //! ripple-host: plays Ripple's engine through the audio interface.
 //!
 //!   ripple-host devices
+//!   ripple-host plugins [FOLDER...]       the VST3 plug-ins installed (or in the folders)
 //!   ripple-host play [--buffer 128] [--seconds 10] FILE.wav...   each file on its own track
 //!   ripple-host play [--buffer 128] --demo 32                    32 tracks of test tones
 //!   ripple-host record [--input 1|1-2] [--out takes] [--demo 4 | FILE.wav...]
 //!       plays the backing (if any) and records input 1 (or the pair 1-2) to a 48 kHz 32-bit
 //!       WAV in the out folder, lined up for the interface's latency
+//!   --fx NAME (play and record, any number of times): that VST3 effect on every track, found
+//!       by part of its name in the standard VST3 folder
 //!
 //! The standard setup is ASIO at 48 kHz (build with `--features asio`). Without the feature it
 //! uses the system's default driver, which is for development only.
@@ -39,9 +42,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("devices") => devices(),
+        Some("plugins") => plugins(&args[1..]),
         Some("play") => options(&args[1..], false).and_then(run),
         Some("record") => options(&args[1..], true).and_then(run),
-        _ => Err("usage: ripple-host devices | play [--device NAME] [--buffer N] [--seconds S] (--demo TRACKS | FILE.wav...) | record [--input 1|1-2] [--out DIR] [--buffer N] [--seconds S] [--demo TRACKS | FILE.wav...]".into()),
+        _ => Err("usage: ripple-host devices | play [--device NAME] [--buffer N] [--seconds S] (--demo TRACKS | FILE.wav...) | record [--input 1|1-2] [--out DIR] [--buffer N] [--seconds S] [--demo TRACKS | FILE.wav...] | plugins [FOLDER...]; play and record take --fx NAME".into()),
     };
     if let Err(e) = result {
         eprintln!("ripple-host: {e}");
@@ -54,6 +58,59 @@ type Res<T> = Result<T, String>;
 const NO_DRIVER: &str = "no ASIO driver found. Install your audio interface's own driver from its \
 maker's website (it includes ASIO), or ASIO4ALL (asio4all.org) for built-in sound, then run \
 `ripple-host devices` again";
+
+/// Lists the VST3 plug-ins in the standard folder (or the folders given).
+fn plugins(folders: &[String]) -> Res<()> {
+    let folders: Vec<std::path::PathBuf> = if folders.is_empty() {
+        ripple_vst3::standard_folders()
+    } else {
+        folders.iter().map(Into::into).collect()
+    };
+    let found = ripple_vst3::find(&folders);
+    if found.is_empty() {
+        println!("no VST3 plug-ins in {folders:?}");
+    }
+    for path in found {
+        match ripple_vst3::Module::load(&path) {
+            Ok(m) => {
+                for c in m.classes() {
+                    let kind = if c.is_instrument() {
+                        "instrument"
+                    } else {
+                        "effect"
+                    };
+                    println!(
+                        "{:<32} {:<20} {kind:<10} {}",
+                        c.name,
+                        c.vendor,
+                        path.display()
+                    );
+                }
+            }
+            Err(e) => println!("could not open: {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// Finds an installed VST3 effect by part of its name.
+fn find_fx(name: &str) -> Res<(Arc<ripple_vst3::Module>, ripple_vst3::ClassInfo)> {
+    for path in ripple_vst3::find(&ripple_vst3::standard_folders()) {
+        let Ok(m) = ripple_vst3::Module::load(&path) else {
+            continue;
+        };
+        if let Some(c) = m
+            .classes()
+            .into_iter()
+            .find(|c| !c.is_instrument() && c.name.to_lowercase().contains(name))
+        {
+            return Ok((m, c));
+        }
+    }
+    Err(format!(
+        "no installed VST3 effect named like '{name}' (see ripple-host plugins)"
+    ))
+}
 
 fn devices() -> Res<()> {
     let host = host();
@@ -93,6 +150,8 @@ struct Options {
     out: std::path::PathBuf,
     /// Part of a driver's name, to pick one when several are installed.
     device: Option<String>,
+    /// VST3 effects (part of their names) to put on every track.
+    fx: Vec<String>,
 }
 
 /// "1" is input 1 (mono), "1-2" the pair 1 and 2. Numbered from 1, like the interface's labels.
@@ -131,6 +190,7 @@ fn options(args: &[String], record: bool) -> Res<Options> {
         }),
         out: "takes".into(),
         device: None,
+        fx: vec![],
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -154,6 +214,7 @@ fn options(args: &[String], record: bool) -> Res<Options> {
                 )
             }
             "--device" => o.device = Some(value("--device")?.to_lowercase()),
+            "--fx" => o.fx.push(value("--fx")?.to_lowercase()),
             "--input" if record => o.record = Some(parse_input(value("--input")?)?),
             "--out" if record => o.out = value("--out")?.into(),
             f => o.files.push(f.to_string()),
@@ -279,7 +340,7 @@ fn run(o: Options) -> Res<()> {
         max_block: 4096,
         tracks: tracks.max(1),
         clips_per_track: 16,
-        queue: tracks * 4 + 16,
+        queue: tracks * (4 + ripple_engine::INSERTS) + 16,
         record_buffer: 16 * SAMPLE_RATE as usize,
     });
     for (t, s) in samples.drain(..).enumerate() {
@@ -306,6 +367,24 @@ fn run(o: Options) -> Res<()> {
             .map_err(|_| "queue full")?;
         ctl.send(Command::SetRecording(true))
             .map_err(|_| "queue full")?;
+    }
+    // VST3 effects: one of each on every track. The control halves stay here while it plays.
+    let mut fx_controls = Vec::new();
+    for (slot, name) in o.fx.iter().enumerate().take(ripple_engine::INSERTS) {
+        let (module, class) = find_fx(name)?;
+        println!("{} on every track", class.name);
+        for track in 0..tracks {
+            let (control, processor) = module
+                .instantiate(&class.cid, 4096)
+                .map_err(|e| e.to_string())?;
+            ctl.send(Command::SetPlugin {
+                track,
+                slot: ripple_engine::Slot::Insert(slot),
+                plugin: Some(Box::new(processor)),
+            })
+            .map_err(|_| "queue full")?;
+            fx_controls.push(control);
+        }
     }
     ctl.send(Command::Play).map_err(|_| "queue full")?;
 
