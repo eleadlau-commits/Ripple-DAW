@@ -315,6 +315,13 @@ export class Song {
   }
 
   // Adds an audio file as a new clip at `at` seconds on track `lane`.
+  // Keeps a file's bytes with the song (saved in the .ripple file); returns its media id.
+  async addFile(bytes, mime) {
+    const id = M.newId('m');
+    this.files[id] = { mime, data: toBase64(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)) };
+    return id;
+  }
+
   async importFile(file, lane, at) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const id = M.newId('m');

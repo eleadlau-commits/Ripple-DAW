@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { render, encode, normalize, peakOf } from './render.js';
+import { render, renderTo, analyse, encode, normalize, peakOf } from './render.js';
 
 const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
 const flat = (n, v) => ({ left: new Float32Array(n).fill(v), right: new Float32Array(n).fill(v) });
@@ -114,4 +114,24 @@ test('the export goes through the master chain: the limiter holds its ceiling', 
   const ceiling = 10 ** (-3 / 20);
   assert.ok(left.every((x) => Math.abs(x) <= ceiling + 1e-6), 'never over the ceiling');
   assert.ok(Math.abs(left[20000] - ceiling) < 1e-3, `held at the ceiling: ${left[20000]}`);
+});
+
+test('a LUFS target drives the limiter until the song measures it, true peak under -1 dBTP', async () => {
+  const { masterOf } = await import('../../../core/lite.js');
+  // Four seconds of a quiet tone: about -26 LUFS as mixed.
+  const n = 4 * 48000;
+  const tone = new Float32Array(n).map((_, i) => 0.05 * Math.sin((2 * Math.PI * 440 * i) / 48000));
+  const job = {
+    tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false }],
+    samples: [{ left: tone, right: tone }],
+    clips: [{ track: 0, sample: 0, start: 0, offset: 0, len: n, gain: 1, fadeIn: 0, fadeOut: 0 }],
+    master: 1, masterFx: masterOf(null), start: 0, end: n,
+  };
+  const before = analyse(wasm, ...Object.values(render(wasm, job)));
+  assert.ok(before.lufs < -20, `quiet to start: ${before.lufs}`);
+  const out = renderTo(wasm, job, { kind: 'lufs', lufs: -14, truePeak: -1 });
+  assert.ok(Math.abs(out.lufs + 14) < 0.3, `reached -14 LUFS: ${out.lufs} in ${out.passes} passes`);
+  assert.ok(20 * Math.log10(out.truePeak) <= -0.95, `true peak ${20 * Math.log10(out.truePeak)} dBTP`);
+  const asMixed = renderTo(wasm, job, { kind: 'none' });
+  assert.ok(Math.abs(asMixed.lufs - before.lufs) < 1e-3);
 });

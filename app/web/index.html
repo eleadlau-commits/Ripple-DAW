@@ -68,8 +68,19 @@
       <option value="loop">The loop</option>
     </select>
   </label>
-  <label class="check"><input id="export-normalize" type="checkbox"> Normalize to -0.3 dB</label>
-  <p class="hint">48 kHz, rendered by the same engine you hear, faster than real time.</p>
+  <label>Loudness
+    <select id="export-loudness">
+      <option value="none">As mixed</option>
+      <option value="-14">-14 LUFS: streaming (Spotify, YouTube, Apple Music)</option>
+      <option value="-11">-11 LUFS: loud</option>
+      <option value="-9">-9 LUFS: club</option>
+      <option value="-16">-16 LUFS: podcasts</option>
+      <option value="-23">-23 LUFS: broadcast (EBU R128)</option>
+      <option value="peak">Peak at -0.3 dB (normalize)</option>
+    </select>
+  </label>
+  <label class="check"><input id="export-draft" type="checkbox"> Make it the song's draft (Flowstate plays it on Home)</label>
+  <p class="hint">48 kHz, rendered by the same engine you hear, faster than real time. A LUFS target drives the master limiter and keeps true peak at or under -1 dBTP.</p>
   <div class="progress" hidden><i></i></div>
   <div class="row"><button id="export-cancel" class="ghost">Cancel</button><button id="export-go" class="on">Export</button></div>
 </div>

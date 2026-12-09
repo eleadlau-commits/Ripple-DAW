@@ -308,3 +308,61 @@ impl Loudness {
         }
     }
 }
+
+// ---- True peak ----
+
+/// Taps per phase of the 4x oversampling filter (BS.1770-4 Annex 2 asks for at least 4x).
+const TP_TAPS: usize = 12;
+
+/// The 4x polyphase interpolator: phase p (1..3) of a windowed sinc, `TP_TAPS` taps each.
+fn tp_phases() -> [[f32; TP_TAPS]; 3] {
+    let mut out = [[0.0f32; TP_TAPS]; 3];
+    let half = TP_TAPS as f64 / 2.0;
+    for (p, row) in out.iter_mut().enumerate() {
+        let frac = (p + 1) as f64 / 4.0;
+        for (k, tap) in row.iter_mut().enumerate() {
+            // Tap k weighs the input sample k - half + 1 frames from the current one.
+            let x = k as f64 - half + 1.0 - frac;
+            let sinc = if x.abs() < 1e-9 {
+                1.0
+            } else {
+                (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+            };
+            let w = 0.5 + 0.5 * (std::f64::consts::PI * x / (half + 1.0)).cos(); // Hann
+            *tap = (sinc * w) as f32;
+        }
+    }
+    out
+}
+
+/// The highest level between and on the samples of `left` and `right` (4x oversampled), as a
+/// gain. A file's true peak: what a player's converter can reach.
+pub fn true_peak(left: &[f32], right: &[f32]) -> f32 {
+    let phases = tp_phases();
+    let mut peak = 0.0f32;
+    for ch in [left, right] {
+        let n = ch.len();
+        for i in 0..n {
+            peak = peak.max(ch[i].abs());
+            // Between sample i and i + 1.
+            for row in &phases {
+                let mut acc = 0.0f32;
+                for (k, &tap) in row.iter().enumerate() {
+                    let j = i as isize + k as isize - TP_TAPS as isize / 2 + 1;
+                    if j >= 0 && (j as usize) < n {
+                        acc += tap * ch[j as usize];
+                    }
+                }
+                peak = peak.max(acc.abs());
+            }
+        }
+    }
+    peak
+}
+
+/// A whole render's integrated loudness (LUFS) and true peak (gain), for export targets.
+pub fn analyse(left: &[f32], right: &[f32]) -> (f32, f32) {
+    let mut m = Loudness::default();
+    m.process(left, right);
+    (m.integrated(), true_peak(left, right))
+}

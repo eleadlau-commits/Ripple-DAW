@@ -382,3 +382,11 @@ test('the master chain: EQ, glue compressor and limiter, merged and kept in rang
   L.setMaster(w, room.id, { gain: 0.5 });
   assert.equal(L.masterOf(room).limiter.on, true, 'the fader leaves the chain alone');
 });
+
+test('an export becomes the song\'s draft, which Flowstate plays and saves with the song', () => {
+  const { w, room } = song();
+  assert.equal(L.draftOf(room), null);
+  L.setDraft(w, room.id, { media: 'm9', mime: 'audio/mpeg', seconds: 61.5, name: 'Night bus.mp3' });
+  assert.deepEqual(L.draftOf(room), { media: 'm9', mime: 'audio/mpeg', seconds: 61.5, name: 'Night bus.mp3' });
+  assert.ok([...M.mediaOf(w, room.id)].includes('m9'), 'its audio goes in the saved file');
+});

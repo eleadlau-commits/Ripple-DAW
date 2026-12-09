@@ -84,6 +84,52 @@ export function peakOf(left, right) {
   return p;
 }
 
+// A render's integrated loudness (LUFS; -Infinity when too short or quiet) and true peak (a
+// gain, 4x oversampled), measured by the engine's own meter (BS.1770).
+export function analyse(wasm, left, right) {
+  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+  const n = left.length;
+  const at = w.rl_analyse_ptr(n); // may grow memory: take the buffer after
+  const buf = new Float32Array(w.memory.buffer, at, 2 * n);
+  buf.set(left, 0);
+  buf.set(right, n);
+  w.rl_analyse();
+  return { lufs: w.rl_analysed(0), truePeak: w.rl_analysed(1) };
+}
+
+const dbOf = (g) => (g > 0 ? 20 * Math.log10(g) : -Infinity);
+
+// Renders to a loudness target. target: { kind: 'none' } (as mixed), { kind: 'peak' } (peak
+// normalized to -0.3 dBFS), or { kind: 'lufs', lufs, truePeak } (dBTP). For a LUFS target the
+// master limiter is switched on (keeping its release, and its ceiling if lower) and its drive
+// is set, render by render, until the song measures within 0.3 LU of the target with its true
+// peak at or under the ceiling. Returns { left, right, lufs, truePeak, passes }.
+export function renderTo(wasm, job, target = { kind: 'none' }, progress = () => {}) {
+  if (target.kind !== 'lufs') {
+    const out = render(wasm, job, progress);
+    if (target.kind === 'peak') normalize(out.left, out.right);
+    return { ...out, ...analyse(wasm, out.left, out.right), passes: 1 };
+  }
+  const fx = job.masterFx || {};
+  const was = fx.limiter || { on: false, gain: 0, ceiling: -1, release: 100 };
+  let ceiling = Math.min(was.on ? was.ceiling : -1, target.truePeak ?? -1);
+  let drive = was.on ? was.gain : 0;
+  const PASSES = 5;
+  let out = null, a = null, pass = 0;
+  for (; pass < PASSES; pass++) {
+    const limiter = { on: true, gain: drive, ceiling, release: was.release ?? 100 };
+    out = render(wasm, { ...job, masterFx: { ...fx, limiter } }, (p) => progress((pass + p) / PASSES));
+    a = analyse(wasm, out.left, out.right);
+    if (!Number.isFinite(a.lufs)) break;
+    const short = target.lufs - a.lufs, over = dbOf(a.truePeak) - (target.truePeak ?? -1);
+    if (Math.abs(short) < 0.3 && over <= 0.05) break;
+    drive = Math.max(-24, Math.min(24, drive + short));
+    if (over > 0.05) ceiling -= over;
+  }
+  progress(1);
+  return { ...out, ...a, passes: Math.min(pass + 1, PASSES) };
+}
+
 // Scales to a peak of -0.3 dBFS.
 export function normalize(left, right) {
   const p = peakOf(left, right);

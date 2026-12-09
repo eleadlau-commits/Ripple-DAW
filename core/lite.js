@@ -77,6 +77,17 @@ function keepBeats(world, room, was, now) {
   if (l.end > l.start) updateRoom(world, room.id, { loop: { start: at(l.start), end: at(l.end), on: l.on } });
 }
 
+// ---- The draft (Flowstate's finished track: what its pane plays on Home) ----
+
+export const draftOf = (room) => (room?.finished?.media ? room.finished : null);
+
+// The song's draft from an export: { media, mime, seconds, name }.
+export function setDraft(world, roomId, { media, mime, seconds, name }) {
+  if (!roomOf(world, roomId) || !media) return null;
+  updateRoom(world, roomId, { finished: { media, mime: mime || 'audio/wav', seconds: Math.max(0, num(seconds, 0)), name: String(name || 'Draft').slice(0, 120) } });
+  return draftOf(roomOf(world, roomId));
+}
+
 // ---- Sections (Flowstate's markers on the time scale) ----
 
 export const sectionsOf = (room) => (Array.isArray(room?.markers) ? room.markers.filter((m) => m?.id && Number.isFinite(m.t)).slice().sort((a, b) => a.t - b.t) : []);
