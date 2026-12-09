@@ -65,6 +65,9 @@ fn every_message_the_page_sends_is_understood() {
         json!({ "type": "note", "track": 2, "pitch": 64, "velocity": 0 }),
         json!({ "type": "midiremove", "track": 2, "clip": 4 }),
         json!({ "type": "instrument", "track": 2, "synth": null }),
+        json!({ "type": "automation", "track": 0, "param": 0, "points": [[0, 0], [4800, 1]] }),
+        json!({ "type": "automation", "track": 0, "param": 3, "points": [[0, 0.5]] }),
+        json!({ "type": "automation", "track": 0, "param": 0, "points": [] }),
     ] {
         b.handle(msg(m));
     }

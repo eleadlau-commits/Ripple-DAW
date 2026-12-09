@@ -309,3 +309,36 @@ test('VST3 plug-ins sit in a track\'s slots and keep their settings', () => {
   assert.ok(!(room.tracks || []).some((x) => x.plugins), 'nothing stored once empty');
   assert.equal(L.setPlugin(w, room.id, 0, 7, verb).plugins.length, 0, 'no such slot');
 });
+
+test('automation: envelopes per track, kept in bars when the tempo changes', () => {
+  const { w, room } = song();
+  L.setAutomation(w, room.id, 2, 'gain', [[4, 1], [0, 0], [2, 9], ['x', 1]]);
+  let t = L.tracksOf(w, room.id)[2];
+  assert.deepEqual(t.automation.gain, [[0, 0], [2, 4], [4, 1]], 'sorted, clamped, bad points dropped');
+  assert.equal(L.valueAt(t.automation.gain, 1), 2);
+  assert.equal(L.valueAt(t.automation.gain, 3), 2.5);
+  assert.equal(L.valueAt(t.automation.gain, 99), 1);
+  assert.equal(L.valueAt([], 1), null);
+  L.setAutomation(w, room.id, 2, 'pan', [[1, -1]]);
+  L.setAutomation(w, room.id, 2, 'nope', [[1, 1]]);
+  assert.deepEqual(Object.keys(L.tracksOf(w, room.id)[2].automation), ['gain', 'pan']);
+  // Half the tempo: twice the seconds, same bars (the song's tempo starts at 0).
+  L.setTempo(w, room.id, { bpm: L.tempoOf(room).bpm / 2 });
+  t = L.tracksOf(w, room.id)[2];
+  assert.deepEqual(t.automation.gain.map((p) => p[0]), [0, 4, 8]);
+  assert.deepEqual(t.automation.pan, [[2, -1]]);
+  L.setAutomation(w, room.id, 2, 'gain', []);
+  L.setAutomation(w, room.id, 2, 'pan', null);
+  assert.deepEqual(L.tracksOf(w, room.id)[2].automation, {});
+  assert.ok(!(room.tracks || []).some((x) => x.automation), 'nothing stored once empty');
+});
+
+test('automation lanes draw volume in dB and the rest straight', () => {
+  for (const key of ['gain', 'pan', 'sendA']) {
+    for (const y of [0.1, 0.5, 0.9, 1]) assert.ok(Math.abs(L.autoY(key, L.autoValue(key, y)) - y) < 1e-9, `${key} ${y}`);
+  }
+  assert.equal(L.autoValue('gain', 0), 0);
+  assert.ok(Math.abs(L.autoY('gain', 1) - 60 / 66) < 1e-9, '0 dB');
+  assert.equal(L.autoValue('pan', 0.5), 0);
+  assert.equal(L.staticValue({ gain: 0.5, pan: 0, sends: [0.1, 0.2] }, 'sendB'), 0.2);
+});

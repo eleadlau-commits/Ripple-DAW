@@ -12,8 +12,8 @@
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
-    new, Clip, Command, Config, Controller, Engine, Input, MidiClip, Monitor, Note, Notes,
-    Recording, Sample, TrackInput,
+    new, Clip, Command, Config, Controller, Engine, Envelope, Input, MidiClip, Monitor, Note,
+    Notes, Param, Recording, Sample, TrackInput,
 };
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -37,6 +37,8 @@ struct State {
     takes: Vec<Recording>,
     /// Notes for the next `rl_midi_clip_add`: start, length (frames), pitch, velocity.
     notes: Vec<f64>,
+    /// Points for the next `rl_automation`: frame, value.
+    points: Vec<f64>,
     /// Settings for the next `rl_instrument`.
     synth: [f32; 20],
 }
@@ -79,6 +81,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             input: vec![0.0; 2 * max_block as usize],
             takes: Vec::new(),
             notes: Vec::new(),
+            points: Vec::new(),
             synth: [0.0; 20],
         })
     });
@@ -681,6 +684,45 @@ pub extern "C" fn rl_midi_clip_add(track: u32, clip: u32, start: f64, len: f64) 
     })
 }
 
+/// Room for `count` automation points, two f64 each (frame, value); JavaScript writes them,
+/// then calls `rl_automation`.
+#[no_mangle]
+pub extern "C" fn rl_points_ptr(count: u32) -> usize {
+    with(|st| {
+        st.points.clear();
+        st.points.resize(count as usize * 2, 0.0);
+        st.points.as_mut_ptr() as usize
+    })
+}
+
+/// Automates `param` of `track` (0 the fader, 1 pan, 2.. the sends) with the points just
+/// written at `rl_points_ptr`; none takes the automation off.
+#[no_mangle]
+pub extern "C" fn rl_automation(track: u32, param: u32) -> i32 {
+    with(|st| {
+        let param = match param {
+            0 => Param::Gain,
+            1 => Param::Pan,
+            s => Param::Send(s as usize - 2),
+        };
+        let (chunks, _) = st.points.as_chunks::<2>();
+        let points: Vec<(u64, f32)> = chunks
+            .iter()
+            .map(|p| (p[0].max(0.0) as u64, p[1] as f32))
+            .collect();
+        st.points.clear();
+        let envelope = (!points.is_empty()).then(|| Arc::new(Envelope::new(points)));
+        send(
+            st,
+            Command::SetAutomation {
+                track: track as usize,
+                param,
+                envelope,
+            },
+        )
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn rl_midi_clip_remove(track: u32, clip: u32) -> i32 {
     with(|st| {
@@ -919,6 +961,14 @@ mod tests {
         }
         assert!(rl_return_peak(0) > 0.0);
         assert!(rl_track_reduction(0) > 0.0);
+
+        // Automation: two points on track 0's fader, then taken off again.
+        // SAFETY: two points, two f64 each.
+        let pts = unsafe { std::slice::from_raw_parts_mut(rl_points_ptr(2) as *mut f64, 4) };
+        pts.copy_from_slice(&[0.0, 0.0, 4800.0, 1.0]);
+        assert_eq!(rl_automation(0, 0), 0);
+        rl_points_ptr(0);
+        assert_eq!(rl_automation(0, 0), 0);
 
         // An instrument track: a MIDI clip of one note through the synth.
         // SAFETY: 20 settings at rl_synth_ptr.

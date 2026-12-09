@@ -88,3 +88,16 @@ test('the export plays MIDI clips through the synth', async () => {
   assert.ok(peak(5000, 14000) > 0.05, 'the note');
   assert.ok(peak(40000, 48000) < 1e-3, 'released');
 });
+
+test('the export follows automation', () => {
+  const job = {
+    tracks: [{ lane: 0, gain: 0.25, pan: -1, mute: false, solo: false }],
+    samples: [flat(48000, 1)],
+    clips: [{ track: 0, sample: 0, start: 0, offset: 0, len: 48000, gain: 1, fadeIn: 0, fadeOut: 0 }],
+    automation: [{ track: 0, param: 0, points: [[0, 0], [24000, 1]] }],
+    master: 1, start: 0, end: 30000,
+  };
+  const { left } = render(wasm, job);
+  assert.ok(Math.abs(left[12000] - 0.5) < 1e-3, `half way up: ${left[12000]}`);
+  assert.ok(Math.abs(left[28000] - 1) < 1e-6, `then full, not the fader's 0.25: ${left[28000]}`);
+});

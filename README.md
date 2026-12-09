@@ -60,7 +60,14 @@ from Flowstate or audio files onto the tracks.
 in a worker, `engine/crates/ripple-engine/src/stretch.rs`). Dropped files with a clear beat warp
 on with their detected tempo; recordings warp at the tempo they were played to. Select one audio
 clip to see its Clip device: warp on/off, its tempo, Detect, and Song tempo (the song follows the
-clip). Changing the tempo keeps MIDI clips, warped clips and the loop on their bars. The M0 engine check page is `app/web/engine-check.html`.
+clip). Changing the tempo keeps MIDI clips, warped clips and the loop on their bars.
+
+**Automation:** Shift+A switches automation mode. Each track's lane shows one envelope (Volume,
+Pan, Send A or Send B, picked in its header). Click to add a point, drag a point (Shift: only
+its value, Alt: off the grid) or the line between two, and double-click a point to delete it.
+Automated knobs are marked and follow the envelope as it plays. The engine reads envelopes
+per block and ramps between them, with no allocation; exports follow them too. The M0 engine
+check page is `app/web/engine-check.html`.
 
 | Key | Does |
 | --- | --- |

@@ -141,6 +141,55 @@ impl Notes {
     }
 }
 
+/// What an envelope moves on a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Param {
+    /// The fader, as a linear gain.
+    Gain,
+    /// -1..1.
+    Pan,
+    /// A send to a return, as a gain.
+    Send(usize),
+}
+
+/// How many parameters of a track can be automated.
+pub const PARAMS: usize = 2 + RETURNS;
+
+impl Param {
+    fn index(self) -> Option<usize> {
+        match self {
+            Param::Gain => Some(0),
+            Param::Pan => Some(1),
+            Param::Send(s) if s < RETURNS => Some(2 + s),
+            Param::Send(_) => None,
+        }
+    }
+}
+
+/// Automation: a parameter's value over the timeline, as points (frame, value) joined by
+/// straight lines. Shared like notes: the engine hands it back to be freed.
+#[derive(Debug, Default)]
+pub struct Envelope {
+    points: Vec<(u64, f32)>,
+}
+
+impl Envelope {
+    pub fn new(mut points: Vec<(u64, f32)>) -> Self {
+        points.retain(|p| p.1.is_finite());
+        points.sort_by_key(|p| p.0);
+        Self { points }
+    }
+
+    pub fn points(&self) -> &[(u64, f32)] {
+        &self.points
+    }
+
+    /// The value at `frame`, or `None` if it has no points.
+    pub fn at(&self, frame: u64) -> Option<f32> {
+        dsp::envelope_at(&self.points, frame)
+    }
+}
+
 /// Notes placed on a track's timeline, played by the track's instrument.
 #[derive(Debug, Clone)]
 pub struct MidiClip {
@@ -161,6 +210,8 @@ enum Garbage {
     Notes(Arc<Notes>),
     #[allow(dead_code)]
     Plugin(Box<dyn Plugin>),
+    #[allow(dead_code)]
+    Envelope(Arc<Envelope>),
 }
 
 /// A note starting or ending inside a block.
@@ -425,6 +476,13 @@ pub enum Command {
     NoteOff {
         track: usize,
         pitch: u8,
+    },
+    /// Automates one of a track's parameters, or stops (`None`): while set, the envelope's
+    /// value at the playhead takes the place of the set value. The old envelope goes back.
+    SetAutomation {
+        track: usize,
+        param: Param,
+        envelope: Option<Arc<Envelope>>,
     },
 }
 
@@ -704,6 +762,8 @@ struct Track {
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
     /// Live notes for the player, heard at the start of the next block.
     live: Vec<NoteEvent>,
+    /// Automation, by `Param::index`.
+    auto: [Option<Arc<Envelope>>; PARAMS],
 }
 
 /// A return track: what the sends feed, through its effect, to the master.
@@ -794,6 +854,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             player: None,
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
+            auto: Default::default(),
         })
         .collect();
     let ret = Return {
@@ -1143,6 +1204,28 @@ impl Engine {
                         }
                     }
                 }
+                Command::SetAutomation {
+                    track,
+                    param,
+                    envelope,
+                } => {
+                    let place = param
+                        .index()
+                        .and_then(|i| Some(&mut self.tracks.get_mut(track)?.auto[i]));
+                    match place {
+                        Some(place) => {
+                            if let Some(old) = std::mem::replace(place, envelope) {
+                                self.discard(Garbage::Envelope(old));
+                            }
+                        }
+                        None => {
+                            self.refuse();
+                            if let Some(e) = envelope {
+                                self.discard(Garbage::Envelope(e));
+                            }
+                        }
+                    }
+                }
                 Command::RemoveAllClips => {
                     for t in 0..self.tracks.len() {
                         while let Some(clip) = self.tracks[t].clips.pop() {
@@ -1242,12 +1325,24 @@ impl Engine {
                     None => track.synth.active(),
                 };
             let audible = allowed && (rolling || monitoring || ringing);
+            // Automation, read where the block ends: the ramps below run from its value at the
+            // block's start, so a straight line is followed exactly.
+            let end = from + n as u64;
+            let auto = |i: usize| track.auto[i].as_ref().and_then(|e| e.at(end));
+            let gain = auto(0).map_or(track.gain, |g| g.max(0.0));
+            let pan = auto(1).map_or(track.pan, |p| p.clamp(-1.0, 1.0));
+            let mut sends = track.sends;
+            for (s, v) in sends.iter_mut().enumerate() {
+                if let Some(a) = auto(2 + s) {
+                    *v = a.max(0.0);
+                }
+            }
             let target = if audible {
-                pan_gains(track.gain, track.pan)
+                pan_gains(gain, pan)
             } else {
                 [0.0, 0.0]
             };
-            let send_target = if audible { track.sends } else { [0.0; RETURNS] };
+            let send_target = if audible { sends } else { [0.0; RETURNS] };
             if track.current == [0.0, 0.0] && target == [0.0, 0.0] {
                 track.send_current = send_target;
                 continue;

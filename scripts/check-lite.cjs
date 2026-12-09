@@ -216,6 +216,40 @@ const shot = process.argv[3];
     await page.keyboard.press('Control+Z');
     await page.waitForFunction((bpm) => ripple.song.tempo().bpm === bpm, before.bpm);
 
+    // Automation: Shift+A, click two points into track 1's volume lane, drag one, double-click
+    // one away; the engine is sent the envelope and the knob shows it's automated.
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Shift+A');
+    assert.ok(await page.evaluate(() => ripple.ui.auto && document.querySelector('.head select.auto-param') !== null), 'automation mode');
+    const spot = (t, lane, frac) => page.evaluate(([t, lane, frac]) => {
+      const r = document.getElementById('ink').getBoundingClientRect(), v = ripple.view;
+      return { x: r.left + v.x(t), y: r.top + v.y(lane) + 8 + (1 - frac) * (72 - 16) };
+    }, [t, lane, frac]);
+    await page.evaluate(() => { ripple.view.scrollX = 0; ripple.view.scrollY = 0; });
+    let pt = await spot(1, 1, 0.2);
+    await page.mouse.click(pt.x, pt.y);
+    await page.waitForFunction(() => ripple.song.tracks()[1].automation.gain?.length === 1);
+    pt = await spot(3, 1, 0.7);
+    await page.mouse.click(pt.x, pt.y, { modifiers: ['Alt'] }); // Alt: off the grid
+    await page.waitForFunction(() => ripple.song.tracks()[1].automation.gain?.length === 2);
+    await page.waitForFunction(() => ripple.song.autoPlaced.has('1:0'));
+    pt = await spot(1, 1, 0.2);
+    const q = await spot(1, 1, 0.6);
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await page.mouse.move(q.x, q.y, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForFunction(() => ripple.song.tracks()[1].automation.gain[0][1] > 0.05);
+    assert.ok(await page.evaluate(() => document.querySelectorAll('.head')[1].querySelector('.vol').classList.contains('auto')), 'knob marked automated');
+    pt = await spot(3, 1, 0.7);
+    await page.waitForTimeout(800);
+    await page.mouse.dblclick(pt.x, pt.y);
+    await page.waitForFunction(() => ripple.song.tracks()[1].automation.gain?.length === 1);
+    await page.keyboard.press('Control+Z');
+    await page.waitForFunction(() => ripple.song.tracks()[1].automation.gain?.length === 2);
+    assert.equal(await page.evaluate(() => ripple.song.renderJob(0, 1).then((j) => j.automation.length)), 1, 'export takes it');
+    await page.keyboard.press('Shift+A');
+
     // Export the whole song as 16-bit FLAC.
     const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');

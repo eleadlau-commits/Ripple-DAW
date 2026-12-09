@@ -41,3 +41,11 @@ export function addMidiClip(w, lane, id, start, len, notes) {
   notes.forEach((n, i) => buf.set(n, i * 4));
   return w.rl_midi_clip_add(lane, id, start, len);
 }
+
+// A track's automation. param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value], ...],
+// none to take it off.
+export function setAutomation(w, lane, param, points) {
+  const buf = new Float64Array(w.memory.buffer, w.rl_points_ptr(points.length), points.length * 2);
+  points.forEach((p, i) => buf.set(p, i * 2));
+  return w.rl_automation(lane, param);
+}

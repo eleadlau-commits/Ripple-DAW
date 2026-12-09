@@ -13,8 +13,8 @@ pub use ripple_vst3;
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
-    Clip, Command, Config, Controller, Engine, MidiClip, Monitor, Note, Notes, Recording, Sample,
-    Slot, TrackInput,
+    Clip, Command, Config, Controller, Engine, Envelope, MidiClip, Monitor, Note, Notes, Param,
+    Recording, Sample, Slot, TrackInput,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -267,6 +267,13 @@ pub enum Msg {
     Midiremove {
         track: usize,
         clip: u32,
+    },
+    /// A track's automation: param 0 the fader, 1 pan, 2.. the sends; points (frame, value),
+    /// none to take it off.
+    Automation {
+        track: usize,
+        param: usize,
+        points: Vec<[f64; 2]>,
     },
     Midimove {
         track: usize,
@@ -571,6 +578,25 @@ impl Backend {
                     notes: Arc::new(Notes::new(notes)),
                 };
                 self.send(Command::AddMidiClip { track, clip });
+            }
+            Msg::Automation {
+                track,
+                param,
+                points,
+            } => {
+                let param = match param {
+                    0 => Param::Gain,
+                    1 => Param::Pan,
+                    s => Param::Send(s - 2),
+                };
+                let points: Vec<(u64, f32)> =
+                    points.iter().map(|p| (frames(p[0]), p[1] as f32)).collect();
+                let envelope = (!points.is_empty()).then(|| Arc::new(Envelope::new(points)));
+                self.send(Command::SetAutomation {
+                    track,
+                    param,
+                    envelope,
+                });
             }
             Msg::Midiremove { track, clip } => {
                 self.send(Command::RemoveMidiClip { track, id: clip })

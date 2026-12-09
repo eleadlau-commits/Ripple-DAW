@@ -4,6 +4,8 @@
 // over it, which is cheap at the counts a song has.
 
 import { RULER_H, TRACK_H, LOOP_H, gridStep, barSeconds } from './view.js';
+import { pointY } from './automation.js';
+import * as L from '../../../core/lite.js';
 
 const VERT = `#version 300 es
 layout(location = 0) in vec2 corner;
@@ -54,7 +56,7 @@ const C = {
   playhead: rgb('#46d1e0'), select: rgb('#ffffff', 0.9), loopBg: rgb('#46d1e0', 0.06),
   rec: rgb('#ff4d5e', 0.28), recHead: rgb('#ff4d5e', 0.9), armed: rgb('#ff4d5e', 0.05),
   loop: rgb('#46d1e0', 0.55), loopOff: rgb('#8a90a0', 0.35), loopLane: rgb('#46d1e0', 0.035),
-  fade: rgb('#000000', 0.35), handle: rgb('#ffffff', 0.95), box: rgb('#46d1e0', 0.12), boxLine: rgb('#46d1e0', 0.8),
+  fade: rgb('#000000', 0.35), autoShade: rgb('#000000', 0.4), handle: rgb('#ffffff', 0.95), box: rgb('#46d1e0', 0.12), boxLine: rgb('#46d1e0', 0.8),
 };
 
 export class Timeline {
@@ -207,6 +209,15 @@ export class Timeline {
     for (const c of clips) if (!s.moving?.has(c.id)) this.drawClip(s, c, 1);
     for (const c of clips) if (s.moving?.has(c.id)) this.drawClip(s, c, 0.75);
 
+    // Automation mode: the clips step back so the envelopes read.
+    if (s.auto) {
+      for (const t of tracks) {
+        const y = v.y(t.lane);
+        if (y > H || y + TRACK_H < RULER_H) continue;
+        this.rect(0, y + 18, W, y + TRACK_H - 1, C.autoShade);
+      }
+    }
+
     // The take being recorded, growing behind the playhead on each armed track
     if (s.recording && s.playhead > s.recording.from) {
       const x0 = v.x(s.recording.from), x1 = v.x(s.playhead);
@@ -306,6 +317,52 @@ export class Timeline {
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.count);
   }
 
+  // Each track's envelope for the parameter its lane shows: a line through its points, or a
+  // dashed line at the set value when it has none. scene.auto: { key(lane), points(track), hot }.
+  drawAutomation(s) {
+    const g = this.text, v = s.view, a = s.auto;
+    g.font = '600 10px system-ui, sans-serif';
+    for (const t of s.tracks) {
+      const y = v.y(t.lane);
+      if (y + TRACK_H < RULER_H || y > v.height) continue;
+      const key = a.key(t.lane), pts = a.points(t);
+      const Y = (val) => pointY(v, t.lane, key, val);
+      g.save();
+      g.beginPath();
+      g.rect(0, Math.max(RULER_H, y), v.width, Math.min(TRACK_H, y + TRACK_H - RULER_H));
+      g.clip();
+      g.lineWidth = 1.5;
+      g.strokeStyle = '#ff5c6c';
+      g.beginPath();
+      if (!pts.length) {
+        g.setLineDash([4, 4]);
+        g.globalAlpha = 0.55;
+        const yy = Y(L.staticValue(t, key));
+        g.moveTo(0, yy);
+        g.lineTo(v.width, yy);
+        g.stroke();
+      } else {
+        g.moveTo(0, Y(pts[0][1]));
+        for (const [pt, pv] of pts) g.lineTo(v.x(pt), Y(pv));
+        g.lineTo(v.width, Y(pts[pts.length - 1][1]));
+        g.stroke();
+        g.fillStyle = '#ff5c6c';
+        pts.forEach(([pt, pv], i) => {
+          const x = v.x(pt);
+          if (x < -6 || x > v.width + 6) return;
+          const hot = a.hot && a.hot.lane === t.lane && a.hot.point === i;
+          g.beginPath();
+          g.arc(x, Y(pv), hot ? 4.5 : 3, 0, Math.PI * 2);
+          g.fill();
+        });
+      }
+      g.restore();
+      const info = L.AUTOMATABLE.find((x) => x.key === key);
+      g.fillStyle = 'rgba(255,140,150,0.8)';
+      g.fillText(info.name, 6, y + TRACK_H - 10);
+    }
+  }
+
   drawText(s, bars) {
     const g = this.text, v = s.view, d = this.dpr;
     g.setTransform(d, 0, 0, d, 0, 0);
@@ -336,7 +393,8 @@ export class Timeline {
       g.fillText(c.name, x0 + 6, y + 10);
       g.restore();
     }
-    if (!s.clips.length) {
+    if (s.auto) this.drawAutomation(s);
+    if (!s.clips.length && !s.auto) {
       g.fillStyle = '#5b6070';
       g.font = '14px system-ui, sans-serif';
       g.textAlign = 'center';

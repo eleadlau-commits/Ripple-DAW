@@ -6,16 +6,19 @@
 //   samples: [{ left: Float32Array, right: Float32Array }],
 //   clips:   [{ track, sample (index), start, offset, len, gain, fadeIn, fadeOut }]   frames
 //   midi:    [{ track, start, len, notes: [[start, len, pitch, velocity 0..1]] }]   frames (optional)
+//   automation: [{ track, param (0 fader, 1 pan, 2.. sends), points: [[frame, value]] }] (optional)
 //   master:  gain,
 //   returns: returnsOf(room) (optional), tempo: { bpm, beats, offset } (optional; the delay follows it),
 //   start, end: frames to render,
 // }
 
 import { flacEncode, quantise } from './flac.js';
-import { applyTrackFx, applyReturns, applyInstrument, addMidiClip } from './mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, addMidiClip, setAutomation } from './mixwasm.js';
 import { wavFloat32, wavPcm } from './wav.js';
 
 const BLOCK = 4096;
+// Automation is ramped block to block; shorter blocks follow its corners closely.
+const AUTO_BLOCK = 256;
 
 export function render(wasm, job, progress = () => {}) {
   const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
@@ -44,6 +47,7 @@ export function render(wasm, job, progress = () => {}) {
     if (t.instrument) sendCmd(() => applyInstrument(w, t.lane, t.instrument));
   }
   (job.midi || []).forEach((c, i) => sendCmd(() => addMidiClip(w, c.track, i + 1, c.start, c.len, c.notes)));
+  for (const a of job.automation || []) sendCmd(() => setAutomation(w, a.track, a.param, a.points));
   if (job.returns) applyReturns(w, job.returns);
   if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.offset);
   w.rl_master_gain(job.master ?? 1);
@@ -56,7 +60,7 @@ export function render(wasm, job, progress = () => {}) {
   // one-frame first block reaches full level on the very first frame: no fade-in on the export.
   let done = 0;
   while (done < total) {
-    const n = Math.min(done === 0 ? 1 : BLOCK, total - done);
+    const n = Math.min(done === 0 ? 1 : job.automation?.length ? AUTO_BLOCK : BLOCK, total - done);
     w.rl_process(n);
     left.set(view(w.rl_out_ptr(0), n), done);
     right.set(view(w.rl_out_ptr(1), n), done);

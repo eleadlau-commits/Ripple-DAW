@@ -8,6 +8,7 @@ import { View, RULER_H, LOOP_H, snap, barBeat, clock, grab, boxed, beatSeconds, 
 import { Commands } from './commands.js';
 import { knob, dbText, panText } from './knob.js';
 import { createDevices } from './devices.js';
+import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput } from './midi-input.js';
 import { usesReturns } from './mixwasm.js';
@@ -34,6 +35,7 @@ try {
 const ui = {
   sel: new Set(), lane: 0, drag: null, scrub: false, playing: false, tracks: [], clips: [],
   armed: new Set(), recording: null, gridPx: 14, snap: true, metronome: false, countIn: 0, clipboard: null,
+  auto: false, autoKeys: new Map(), // automation mode, and which parameter each lane shows
 };
 const selectOnly = (id) => { ui.sel = new Set(id ? [id] : []); };
 
@@ -129,10 +131,12 @@ layout();
 // ---- Track heads ----
 
 const meters = [];
+const heads = []; // lane → { vol, pan, t }: knobs that follow automation
 function renderHeads() {
   const rows = $('head-rows');
   rows.replaceChildren();
   meters.length = 0;
+  heads.length = 0;
   for (const t of ui.tracks) {
     const row = document.createElement('div');
     row.className = `head${t.lane === ui.lane ? ' sel' : ''}`;
@@ -148,6 +152,28 @@ function renderHeads() {
       commit: (p) => change('Pan', (w, r) => L.setTrack(w, r, t.lane, { pan: Math.round(p) / 50 })),
       min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true,
     });
+    for (const [el, key, label] of [[vol, 'gain', 'Volume'], [pan, 'pan', 'Pan']]) {
+      if (!t.automation[key]) continue;
+      // An automated knob shows the envelope's value as it plays; it is changed in the lane.
+      el.classList.add('auto');
+      el.title = `${label} is automated: edit it in automation mode (Shift+A)`;
+      el.onpointerdown = (e) => { e.stopPropagation(); toast(`${label} is automated: edit it in automation mode (Shift+A), or clear it from the palette`); };
+      el.ondblclick = null;
+    }
+    heads[t.lane] = { vol, pan, t };
+    if (ui.auto) {
+      const pick = document.createElement('select');
+      pick.className = 'auto-param';
+      pick.title = 'The parameter this lane\'s automation shows';
+      for (const a of L.AUTOMATABLE) {
+        const o = new Option(`${a.name}${t.automation[a.key] ? ' •' : ''}`, a.key);
+        pick.append(o);
+      }
+      pick.value = autoKey(t.lane);
+      pick.onpointerdown = (e) => e.stopPropagation();
+      pick.onchange = () => { ui.autoKeys.set(t.lane, pick.value); pick.blur(); };
+      row.append(pick);
+    }
     row.querySelector('.swatch').style.background = t.color;
     const name = row.querySelector('.name');
     name.textContent = t.name;
@@ -240,7 +266,19 @@ function frame() {
     playhead: pos, gridPx: ui.gridPx, audible: (lane) => L.audible(ui.tracks, lane),
     armed: ui.armed, recording: ui.recording, loop: d?.kind === 'loop' ? d.loop : song.loop(),
     box: d?.kind === 'box' && d.moved ? d.box : null,
+    auto: ui.auto ? {
+      key: autoKey,
+      points: (t) => (d?.kind === 'auto' && d.lane === t.lane ? d.points : t.automation[autoKey(t.lane)] || []),
+      hot: d?.kind === 'auto' && d.hot != null ? { lane: d.lane, point: d.hot } : ui.autoHot,
+    } : null,
   });
+  // Knobs follow their automation.
+  for (const h of heads) {
+    if (!h) continue;
+    const g = L.valueAt(h.t.automation.gain, pos), p = L.valueAt(h.t.automation.pan, pos);
+    if (g != null) h.vol.textContent = dbText(Math.max(-70, L.toDb(g)));
+    if (p != null) h.pan.textContent = panText(p * 50);
+  }
   $('stage').classList.toggle('counting', engine.status.counting > 0);
   $('barbeat').textContent = barBeat(pos, tempo);
   $('clock').textContent = clock(pos);
@@ -332,6 +370,55 @@ function startDrag(kind, c, x, y, e) {
   ui.drag = d;
 }
 
+// ---- Automation ----
+
+const autoKey = (lane) => ui.autoKeys.get(lane) || 'gain';
+
+// In automation mode, the lane whose envelope a press at (x, y) edits, or null: anywhere below
+// a clip's header band, and on a point or line even inside it (the band itself moves clips).
+function autoLane(x, y) {
+  const lane = view.lane(y);
+  if (!ui.auto || y < RULER_H || lane >= ui.tracks.length) return null;
+  if (y - view.y(lane) >= 18) return lane;
+  const key = autoKey(lane);
+  return grabAuto(ui.tracks[lane].automation[key] || [], view, lane, key, x, y) ? lane : null;
+}
+
+function toggleAutomation() {
+  ui.auto = !ui.auto;
+  document.body.classList.toggle('automation', ui.auto);
+  renderHeads();
+  toast(ui.auto ? 'Automation mode: click a lane to add points, drag to move, double-click to delete (Shift+A to leave)' : 'Automation mode off');
+}
+
+// A press on a lane's envelope: drags a point, the line between two, or adds a point there.
+function startAuto(lane, x, y, e) {
+  selectLane(lane);
+  roll.blur();
+  const key = autoKey(lane);
+  const base = ui.tracks[lane].automation[key] || [];
+  const g = grabAuto(base, view, lane, key, x, y);
+  const d = { kind: 'auto', lane, key, x0: x, y0: y, moved: false, points: base };
+  if (g?.segment != null) {
+    const { top, bottom } = band(view, lane);
+    d.update = (_x2, y2) => { d.points = moveSegment(base, g.segment, key, (y - y2) / (bottom - top)); };
+  } else {
+    let pts = base, i = g?.point;
+    if (i == null) {
+      [pts, i] = addPoint(base, snapped(view.time(x), e), valueAtY(view, lane, key, y));
+      d.points = pts;
+      d.added = true;
+    }
+    d.hot = i;
+    // Shift keeps the point's time and moves only its value.
+    d.update = (x2, y2, ev) => { d.points = movePoint(pts, i, ev.shiftKey ? pts[i][0] : snapped(view.time(x2), ev), valueAtY(view, lane, key, y2)); };
+  }
+  const commit = (label) => change(label, (w, r) => L.setAutomation(w, r, lane, key, d.points));
+  d.finish = () => commit('Automation');
+  d.click = () => { if (d.added) { ui.autoAdded = performance.now(); commit('Add automation point'); } };
+  ui.drag = d;
+}
+
 // A clip as it would be with one edge or fade dragged to time t (the same limits core/lite.js uses).
 function shape(k, part, t) {
   if (part === 'start') {
@@ -356,6 +443,9 @@ ink.addEventListener('pointerdown', (e) => {
     seek(snapped(view.time(x), e));
     return;
   }
+  // Automation mode: below a clip's header band, presses edit the lane's envelope.
+  const lane = autoLane(x, y);
+  if (lane != null) return startAuto(lane, x, y, e);
   const g = grab(ui.clips, view, x, y);
   if (!g) { roll.blur(); return startDrag('box', null, x, y, e); }
   const c = g.clip;
@@ -377,6 +467,14 @@ ink.addEventListener('pointerdown', (e) => {
 ink.addEventListener('dblclick', (e) => {
   const { x, y } = local(e);
   if (y < RULER_H) return;
+  if (autoLane(x, y) != null) {
+    // Double-click on a point removes it (not one the double-click's own first click just added).
+    if (performance.now() - (ui.autoAdded || -1e9) < 700) return;
+    const lane = view.lane(y), key = autoKey(lane), pts = ui.tracks[lane].automation[key] || [];
+    const g = grabAuto(pts, view, lane, key, x, y);
+    if (g?.point != null) change('Delete automation point', (w, r) => L.setAutomation(w, r, lane, key, pts.filter((_, i) => i !== g.point)));
+    return;
+  }
   const g = grab(ui.clips, view, x, y);
   if (g?.clip.midi) return openRoll(g.clip.id);
   if (g) return;
@@ -388,6 +486,14 @@ ink.addEventListener('pointermove', (e) => {
   const { x, y } = local(e);
   if (ui.scrub) return seek(snapped(view.time(x), e));
   const d = ui.drag;
+  if (!d && y >= RULER_H && autoLane(x, y) != null) {
+    const lane = view.lane(y), key = autoKey(lane);
+    const g = grabAuto(ui.tracks[lane].automation[key] || [], view, lane, key, x, y);
+    ui.autoHot = g?.point != null ? { lane, point: g.point } : null;
+    ink.style.cursor = g?.point != null ? 'move' : g ? 'ns-resize' : 'crosshair';
+    return;
+  }
+  ui.autoHot = null;
   if (!d) {
     // Show what a press would grab.
     const g = y >= RULER_H ? grab(ui.clips, view, x, y) : null;
@@ -749,6 +855,12 @@ add({ id: 'up', name: 'Track above', keys: ['ArrowUp'], run: () => shiftLane(-1)
 add({ id: 'down', name: 'Track below', keys: ['ArrowDown'], run: () => shiftLane(1) });
 add({ id: 'record', name: 'Record (again to punch out)', keys: ['R', 'F9'], run: record });
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
+add({ id: 'automation', name: 'Automation mode: draw volume, pan and sends', keys: ['Shift+A'], run: toggleAutomation });
+add({
+  id: 'clear-automation', name: 'Clear the selected track\'s automation (the parameter its lane shows)',
+  when: () => !!ui.tracks[ui.lane]?.automation[autoKey(ui.lane)],
+  run: () => change('Clear automation', (w, r) => L.setAutomation(w, r, ui.lane, autoKey(ui.lane), [])),
+});
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
 add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Delete clips', (w) => { for (const id of ids) L.removeClip(w, id); }); } });
