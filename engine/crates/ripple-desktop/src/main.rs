@@ -1,4 +1,4 @@
-//! Ripple Lite for Windows: the Lite page (app/web) in a WebView2 window, playing through the
+//! Ripple Workspace for Windows: the page (app/web) in a WebView2 window, playing through the
 //! native engine on the audio interface (ASIO at 48 kHz) with VST3 plug-ins.
 //!
 //! The page talks to the engine as it talks to the browser's AudioWorklet, through
@@ -21,7 +21,7 @@ fn main() {
 #[cfg(not(windows))]
 fn main() {
     eprintln!(
-        "Ripple Lite's desktop app runs on Windows (the standard setup); use the browser app here."
+        "Ripple Workspace's desktop app runs on Windows (the standard setup); use the browser app here."
     );
     std::process::exit(1);
 }

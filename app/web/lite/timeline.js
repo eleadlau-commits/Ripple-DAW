@@ -65,7 +65,7 @@ export class Timeline {
     this.overlay = overlay;
     this.text = overlay.getContext('2d');
     const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
-    if (!gl) throw new Error('This browser has no WebGL2: Ripple Lite needs a GPU with DirectX 12 support.');
+    if (!gl) throw new Error('This browser has no WebGL2: Ripple Workspace needs a GPU with DirectX 12 support.');
     this.gl = gl;
     this.program = this.link(VERT, FRAG);
     this.uView = gl.getUniformLocation(this.program, 'view');

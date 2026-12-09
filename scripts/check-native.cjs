@@ -1,4 +1,4 @@
-// Opens Ripple Lite as the desktop app would (window.__RIPPLE_NATIVE__ and window.ipc), with a
+// Opens Ripple Workspace as the desktop app would (window.__RIPPLE_NATIVE__ and window.ipc), with a
 // stand-in for the native engine, and checks the page drives it: the sample song's audio goes
 // up as raw samples, clips and play go out as messages, status comes back and moves the
 // playhead, takes come down, and plug-in requests get their answers.

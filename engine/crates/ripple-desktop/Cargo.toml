@@ -1,12 +1,12 @@
 [package]
 name = "ripple-desktop"
-description = "Ripple Lite as a Windows app: the Lite page in WebView2, playing through the native engine on the audio interface (ASIO), with VST3 plug-ins."
+description = "Ripple Workspace as a Windows app: the page in WebView2, playing through the native engine on the audio interface (ASIO), with VST3 plug-ins."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "ripple-lite"
+name = "ripple-workspace"
 path = "src/main.rs"
 
 [features]

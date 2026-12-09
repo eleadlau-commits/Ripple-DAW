@@ -1,6 +1,6 @@
 # core
 
-The song format shared by Ripple Lite and Ripple Flowstate (the `DAW` repo). This is the one home
+The song format shared by Ripple Workspace and Ripple Flowstate (the `DAW` repo). This is the one home
 of that format: Flowstate pins a tagged version of this folder and its tests fail if its copy
 differs.
 

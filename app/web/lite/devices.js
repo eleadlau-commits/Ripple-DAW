@@ -69,7 +69,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const native = !!engine.native;
     const d = device('Plug-ins', 'plugins');
     if (!native) {
-      d.append(h('small', 'dev-note', t.plugins.length ? 'Plug-ins play in the desktop app; they stay in the song here.' : 'VST3 plug-ins work in Ripple Lite for Windows.'));
+      d.append(h('small', 'dev-note', t.plugins.length ? 'Plug-ins play in the desktop app; they stay in the song here.' : 'VST3 plug-ins work in Ripple Workspace for Windows.'));
     }
     const slots = [...(t.instrument ? [-1] : []), ...Array.from({ length: L.INSERTS }, (_, i) => i)];
     const list = h('div', 'plug-slots');

@@ -1,4 +1,4 @@
-# Ripple Lite (Ripple-DAW)
+# Ripple Workspace (Ripple-DAW; formerly Ripple Lite)
 
 A DAW whose benchmark is Ableton: as efficient in workflow and performance, more polished than
 any other DAW. Work continues milestone by milestone until it meets Ableton in almost every
@@ -18,13 +18,17 @@ export WAV, FLAC, MP3.
   the browser as plain C exports. `ripple-host` plays it through the audio interface. `ripple-vst3` hosts VST3
   plug-ins as engine plug-ins (`Command::SetPlugin`); `ripple-testplug` is the plug-in its tests load.
   `ripple-native` is the desktop app's engine side (the page's engine messages, plug-ins, the audio
-  interface, shared with ripple-host); `ripple-desktop` is the Windows app (`ripple-lite.exe`: the
+  interface, shared with ripple-host); `ripple-desktop` is the Windows app (`ripple-workspace.exe`: the
   page in WebView2 on the native engine; `app/web/lite/native.js` is its side in the page).
-- `app/web/` the Lite app (`index.html`, `lite/`: song state, WebGL2 timeline, commands) and the
+- `app/web/` the Workspace app (`index.html`, `lite/`: song state, WebGL2 timeline, commands) and the
   engine's AudioWorklet. Served from the repo root so it can import `core/`.
 - `core/` the song format shared with Flowstate (the `DAW` repo). Never rename a field.
 
 ## Rules
+
+0. The app is called **Ripple Workspace** (logos in `app/web/brand/`). Internal names that say
+   `lite` (folders, `core/lite.js`, the `ripple-lite:` hand-off messages, `?from=flowstate`) stay:
+   renaming them would break saved songs and Flowstate's Open in Lite.
 
 1. **The audio thread never allocates, frees, locks or blocks.** Everything is sized in `Config`
    up front; changes arrive as `Command`s through the lock-free queue; audio the engine lets go

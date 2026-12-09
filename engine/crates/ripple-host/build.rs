@@ -5,15 +5,15 @@ fn main() {
         return;
     }
     let mut res = winresource::WindowsResource::new();
-    res.set("ProductName", "Ripple Lite")
-        .set("FileDescription", "Ripple Lite engine host (ASIO)")
+    res.set("ProductName", "Ripple Workspace")
+        .set("FileDescription", "Ripple Workspace engine host (ASIO)")
         .set("CompanyName", "Ripple")
         .set("LegalCopyright", "Ripple")
         .set("OriginalFilename", "ripple-host.exe")
         .set("InternalName", "ripple-host")
         .set_manifest(
             r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Ripple.Lite.Host" version="0.1.0.0"/>
+  <assemblyIdentity type="win32" name="Ripple.Workspace.Host" version="0.1.0.0"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security>
   </trustInfo>

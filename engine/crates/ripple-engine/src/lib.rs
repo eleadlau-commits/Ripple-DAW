@@ -1,4 +1,4 @@
-//! Ripple Lite's real-time audio engine.
+//! Ripple Workspace's real-time audio engine.
 //!
 //! The engine is split in two halves, made together by [`new`]:
 //!

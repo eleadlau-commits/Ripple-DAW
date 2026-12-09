@@ -12,8 +12,7 @@ button.ghost { background: transparent; color: var(--muted); }
 button.on { background: var(--accent); color: #031316; border-color: var(--accent); }
 
 .bar { height: var(--bar-h); display: flex; align-items: center; gap: 12px; padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
-.logo { font-weight: 500; letter-spacing: 0.02em; margin-right: 6px; }
-.logo b { color: var(--accent); font-weight: 600; }
+.logo { height: 44px; width: auto; margin-right: 6px; flex: none; user-select: none; -webkit-user-drag: none; }
 .transport { display: flex; gap: 6px; }
 button.icon { width: 34px; height: 32px; padding: 0; font-size: 14px; }
 button.play.on { box-shadow: 0 0 14px rgba(70, 209, 224, 0.35); }
