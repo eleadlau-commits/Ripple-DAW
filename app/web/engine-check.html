@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ripple Lite: engine check</title>
+<style>
+  :root { --bg: #0b0c10; --panel: #14161c; --line: #262a33; --text: #e8eaf0; --muted: #8a90a0; --accent: #46d1e0; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 15px; font-weight: 600; margin: 0 16px 0 0; }
+  button, label.file { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
+  button:hover, label.file:hover { border-color: var(--accent); }
+  button.on { background: var(--accent); color: #000; border-color: var(--accent); }
+  #time { font: 600 15px ui-monospace, monospace; min-width: 90px; }
+  .hint { color: var(--muted); padding: 16px 20px; max-width: 720px; }
+  #tracks { padding: 8px 20px; }
+  .track { display: grid; grid-template-columns: 220px 140px 120px 32px 32px 1fr; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
+  .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meter { height: 8px; background: var(--panel); border-radius: 4px; overflow: hidden; }
+  .meter i { display: block; height: 100%; width: 100%; background: var(--accent); transform-origin: left; transform: scaleX(0); }
+  #master { width: 160px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  input[type=file] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ripple Lite · engine check</h1>
+  <button id="play">Play</button>
+  <button id="home" title="Back to the start">⏮</button>
+  <span id="time">0:00.000</span>
+  <label class="file">Add audio files<input id="files" type="file" accept="audio/*" multiple></label>
+  <button id="demo">Add 32 test tracks</button>
+  <div class="meter" id="master"><i></i></div>
+</header>
+<p class="hint">The Rust engine compiled to WebAssembly, running on the browser's audio thread at 48 kHz.
+Files are converted to 48 kHz as they come in. Each file goes on its own track. This page checks the
+engine; the real Lite timeline comes in M1.</p>
+<div id="tracks"></div>
+<script type="module">
+const RATE = 48000, TRACKS = 64, CLIPS = 64;
+let ctx, node, nextTrack = 0, playing = false, refs = 0;
+const waiting = new Map();
+const rows = [];
+const $ = (id) => document.getElementById(id);
+
+async function start() {
+  if (ctx) return;
+  ctx = new AudioContext({ sampleRate: RATE, latencyHint: 'interactive' });
+  const [wasm] = await Promise.all([
+    fetch('ripple_wasm.wasm').then((r) => { if (!r.ok) throw new Error('Build the engine first: scripts/build-web.sh'); return r.arrayBuffer(); }),
+    ctx.audioWorklet.addModule('engine-worklet.js'),
+  ]);
+  node = new AudioWorkletNode(ctx, 'ripple-engine', { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { wasm, maxBlock: 1024, tracks: TRACKS, clipsPerTrack: CLIPS } });
+  node.connect(ctx.destination);
+  node.port.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'sample') { waiting.get(m.ref)?.(m.id); waiting.delete(m.ref); }
+    if (m.type === 'status') show(m);
+  };
+}
+
+const send = (m, transfer) => node.port.postMessage(m, transfer || []);
+
+function sendSample(left, right) {
+  const ref = ++refs;
+  return new Promise((resolve) => { waiting.set(ref, resolve); send({ type: 'sample', ref, left, right }, [left.buffer, right.buffer]); });
+}
+
+async function addTrack(name, left, right) {
+  if (nextTrack >= TRACKS) return;
+  const track = nextTrack++;
+  const len = left.length;
+  const id = await sendSample(left, right);
+  send({ type: 'clip', track, clip: 1, sample: id, start: 0, len, fadeIn: 48, fadeOut: 48 });
+  send({ type: 'free', sample: id });
+  const row = document.createElement('div');
+  row.className = 'track';
+  row.innerHTML = `<span class="name"></span><input type="range" min="0" max="1.5" step="0.01" value="1" title="Gain"><input type="range" min="-1" max="1" step="0.01" value="0" title="Pan"><button title="Mute">M</button><button title="Solo">S</button><div class="meter"><i></i></div>`;
+  row.querySelector('.name').textContent = name;
+  const [gain, pan] = row.querySelectorAll('input');
+  const [mute, solo] = row.querySelectorAll('button');
+  gain.oninput = () => send({ type: 'gain', track, gain: Number(gain.value) });
+  pan.oninput = () => send({ type: 'pan', track, pan: Number(pan.value) });
+  pan.ondblclick = () => { pan.value = 0; pan.oninput(); };
+  for (const [b, type] of [[mute, 'mute'], [solo, 'solo']]) b.onclick = () => { b.classList.toggle('on'); send({ type, track, on: b.classList.contains('on') }); };
+  rows[track] = row.querySelector('.meter i');
+  $('tracks').append(row);
+}
+
+function channels(buffer) {
+  const left = buffer.getChannelData(0).slice();
+  const right = (buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : buffer.getChannelData(0)).slice();
+  return [left, right];
+}
+
+$('files').onchange = async (e) => {
+  await start();
+  for (const f of e.target.files) {
+    // decodeAudioData converts to the context's rate: 48 kHz, the standard.
+    const buffer = await ctx.decodeAudioData(await f.arrayBuffer());
+    await addTrack(f.name, ...channels(buffer));
+  }
+  e.target.value = '';
+};
+
+$('demo').onclick = async () => {
+  await start();
+  for (let i = 0; i < 32; i++) {
+    const n = RATE * 20, f = 110 * (1 + i * 0.25), w = 2 * Math.PI * f / RATE;
+    const left = new Float32Array(n);
+    for (let k = 0; k < n; k++) left[k] = Math.sin(k * w) * 0.02;
+    await addTrack(`Test tone ${i + 1} (${f.toFixed(0)} Hz)`, left, left.slice());
+  }
+};
+
+$('play').onclick = async () => {
+  await start();
+  await ctx.resume();
+  playing = !playing;
+  send({ type: playing ? 'play' : 'stop' });
+  $('play').textContent = playing ? 'Stop' : 'Play';
+  $('play').classList.toggle('on', playing);
+};
+$('home').onclick = async () => { await start(); send({ type: 'seek', frame: 0 }); };
+document.addEventListener('keydown', (e) => { if (e.code === 'Space' && e.target.tagName !== 'INPUT') { e.preventDefault(); $('play').click(); } });
+
+const levels = [];
+function show(m) {
+  const s = m.position / RATE;
+  $('time').textContent = `${Math.floor(s / 60)}:${(s % 60).toFixed(3).padStart(6, '0')}`;
+  levels.master = Math.max(m.master[0], m.master[1]);
+  m.peaks.forEach((p, i) => { levels[i] = p; });
+}
+function draw() {
+  $('master').firstChild.style.transform = `scaleX(${Math.min(1, levels.master || 0)})`;
+  rows.forEach((bar, i) => { bar.style.transform = `scaleX(${Math.min(1, (levels[i] || 0) * 4)})`; });
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

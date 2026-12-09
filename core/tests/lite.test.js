@@ -1,0 +1,113 @@
+import { test, assert } from './testing.js';
+import * as M from '../model.js';
+import * as L from '../lite.js';
+
+function song() {
+  const w = M.emptyWorld();
+  const room = M.makeRoom(w, { title: 'Night bus' }, 1000);
+  const take = (media, seconds) => ({ kind: 'memo', media, seconds });
+  const a = M.makeItem(w, room.id, { ...take('m1', 10), at: 2, lane: 0, text: 'Vocal' });
+  const b = M.makeItem(w, room.id, { ...take('m2', 8), at: 0, lane: 9 });
+  const free = M.makeItem(w, room.id, { ...take('m3', 4), at: null });
+  return { w, room, a, b, free };
+}
+
+test('recordings on the time scale are clips on the track of their lane', () => {
+  const { w, room, a } = song();
+  const clips = L.clipsOf(w, room.id);
+  assert.equal(clips.length, 2);
+  const c = clips.find((x) => x.id === a.id);
+  assert.equal(c.lane, 0);
+  assert.equal(c.at, 2);
+  assert.equal(c.len, 10);
+  assert.equal(c.media, 'm1');
+  assert.equal(c.name, 'Vocal');
+});
+
+test('free recordings are the bin, not clips', () => {
+  const { w, room, free } = song();
+  assert.deepEqual(L.binOf(w, room.id).map((i) => i.id), [free.id]);
+});
+
+test('there are at least 8 tracks, and enough for every lane in use', () => {
+  const { w, room } = song();
+  const tracks = L.tracksOf(w, room.id);
+  assert.equal(tracks.length, 10, 'lane 9 is in use');
+  assert.equal(tracks[3].name, 'Track 4');
+  assert.equal(tracks[0].gain, 1);
+});
+
+test('track settings store only what differs from the defaults', () => {
+  const { w, room } = song();
+  L.setTrack(w, room.id, 2, { name: 'Bass', mute: true });
+  L.setTrack(w, room.id, 2, { gain: 1 });
+  assert.deepEqual(room.tracks, [{ lane: 2, name: 'Bass', mute: true }]);
+  L.setTrack(w, room.id, 2, { name: '', mute: false });
+  assert.deepEqual(room.tracks, [], 'back to defaults: nothing stored');
+  assert.equal(L.setTrack(w, room.id, 99, { mute: true }), null);
+});
+
+test('mute and solo decide which tracks sound', () => {
+  const { w, room } = song();
+  L.setTrack(w, room.id, 1, { solo: true });
+  L.setTrack(w, room.id, 3, { solo: true, mute: true });
+  const t = L.tracksOf(w, room.id);
+  assert.equal(L.audible(t, 0), false);
+  assert.equal(L.audible(t, 1), true);
+  assert.equal(L.audible(t, 3), false);
+});
+
+test('trim and fades are clamped to the take', () => {
+  const { w, room, a } = song();
+  L.trimClip(w, a.id, { start: 3, end: 50 });
+  L.fadeClip(w, a.id, { fadeIn: 1, fadeOut: 100 });
+  const c = L.clipsOf(w, room.id).find((x) => x.id === a.id);
+  assert.equal(c.offset, 3);
+  assert.equal(c.len, 7);
+  assert.equal(c.fadeIn, 1);
+  assert.equal(c.fadeOut, 7);
+});
+
+test('moving a clip changes only where it sits', () => {
+  const { w, room, a } = song();
+  L.moveClip(w, a.id, { at: 4.12345, lane: 3 });
+  const c = L.clipsOf(w, room.id).find((x) => x.id === a.id);
+  assert.equal(c.at, 4.123);
+  assert.equal(c.lane, 3);
+  assert.equal(c.len, 10);
+});
+
+test('tempo has defaults and limits', () => {
+  const { w, room } = song();
+  assert.deepEqual(L.tempoOf(room), { bpm: 120, beats: 4, startOffset: 0 });
+  L.setTempo(w, room.id, { bpm: 5000, beats: 3 });
+  assert.deepEqual(L.tempoOf(room), { bpm: 999, beats: 3, startOffset: 0 });
+});
+
+test("Lite's fields survive Flowstate's loader unchanged", () => {
+  const { w, room, a } = song();
+  L.setTrack(w, room.id, 0, { name: 'Lead' });
+  L.setTempo(w, room.id, { bpm: 90 });
+  L.trimClip(w, a.id, { start: 1, end: 5 });
+  const back = M.mend(JSON.parse(JSON.stringify(w)));
+  const r = back.rooms.find((x) => x.id === room.id);
+  assert.deepEqual(r.tracks, [{ lane: 0, name: 'Lead' }]);
+  assert.equal(r.tempo.bpm, 90);
+  assert.deepEqual(back.items.find((x) => x.id === a.id).trim, { start: 1, end: 5 });
+});
+
+test('the song ends where its last clip ends', () => {
+  const { w, room } = song();
+  assert.equal(L.endOf(L.clipsOf(w, room.id)), 12);
+});
+
+test('the sample song opens: three clips on lanes 0 to 2 and one recording in the bin', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { unpack } = await import('../bundle.js');
+  const b = unpack(readFileSync(new URL('../samples/demo.briktion', import.meta.url), 'utf8'));
+  const w = M.mend({ format: 2, rooms: [b.room], items: b.items, links: b.links, comments: b.comments });
+  const clips = L.clipsOf(w, b.room.id);
+  assert.deepEqual(clips.map((c) => c.lane).sort(), [0, 1, 2]);
+  assert.equal(L.binOf(w, b.room.id).length, 1);
+  for (const c of clips) assert.ok(b.files[c.media], `file for ${c.name}`);
+});

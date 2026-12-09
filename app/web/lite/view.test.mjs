@@ -1,0 +1,72 @@
+// node --test app/web/lite/*.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { View, RULER_H, TRACK_H, snap, gridStep, barBeat, clock, hit } from './view.js';
+import { Commands, keyName } from './commands.js';
+
+const tempo = { bpm: 120, beats: 4, startOffset: 0 };
+
+test('time and pixels convert both ways', () => {
+  const v = new View();
+  v.pps = 100;
+  v.scrollX = 2;
+  assert.equal(v.x(3), 100);
+  assert.equal(v.time(250), 4.5);
+});
+
+test('lanes and their y positions agree', () => {
+  const v = new View();
+  v.scrollY = 10;
+  assert.equal(v.y(2), RULER_H + 2 * TRACK_H - 10);
+  assert.equal(v.lane(v.y(3) + 5), 3);
+});
+
+test('zoom keeps the time under the pointer still', () => {
+  const v = new View();
+  v.pps = 50;
+  v.scrollX = 10;
+  const t = v.time(300);
+  v.zoom(2, 300);
+  assert.ok(Math.abs(v.time(300) - t) < 1e-9);
+  assert.equal(v.pps, 100);
+});
+
+test('the grid steps up from beats to bars as you zoom out', () => {
+  assert.equal(gridStep(tempo, 100), 0.5); // a beat is 50 px
+  assert.equal(gridStep(tempo, 10), 2); // a beat would be 5 px, a bar is 20 px
+  assert.equal(gridStep(tempo, 2), 8); // bars doubled until 14 px apart
+});
+
+test('snapping lands on the grid', () => {
+  assert.equal(snap(1.3, tempo, 100), 1.5);
+  assert.equal(snap(1.2, tempo, 100), 1.0);
+  assert.equal(snap(-3, tempo, 100), 0);
+});
+
+test('bar and beat read like a musician counts', () => {
+  assert.equal(barBeat(0, tempo), '1.1');
+  assert.equal(barBeat(0.5, tempo), '1.2');
+  assert.equal(barBeat(2, tempo), '2.1');
+  assert.equal(clock(61.25), '1:01.250');
+});
+
+test('hit finds the clip under the pointer', () => {
+  const v = new View();
+  v.pps = 100;
+  const clips = [{ id: 'a', lane: 1, at: 1, len: 2 }, { id: 'b', lane: 1, at: 2, len: 2 }];
+  assert.equal(hit(clips, v, 150, v.y(1) + 5)?.id, 'a');
+  assert.equal(hit(clips, v, 250, v.y(1) + 5)?.id, 'b', 'the later (top) clip wins');
+  assert.equal(hit(clips, v, 150, v.y(0) + 5), null);
+});
+
+test('commands run by key and list themselves for the palette', () => {
+  const ran = [];
+  const c = new Commands();
+  c.add({ id: 'play', name: 'Play or stop', keys: ['Space'], run: () => ran.push('play') });
+  c.add({ id: 'undo', name: 'Undo', keys: ['Ctrl+Z'], run: () => ran.push('undo'), when: () => false });
+  assert.equal(c.key({ key: ' ', code: 'Space', ctrlKey: false, metaKey: false, shiftKey: false, altKey: false }), true);
+  assert.equal(c.key({ key: 'z', code: 'KeyZ', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false }), false, 'not available now');
+  assert.deepEqual(ran, ['play']);
+  assert.deepEqual(c.search('pla').map((x) => x.id), ['play']);
+  assert.equal(keyName({ key: 'Z', code: 'KeyZ', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false }), 'Ctrl+Shift+Z');
+});

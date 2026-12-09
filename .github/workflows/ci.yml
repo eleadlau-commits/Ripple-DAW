@@ -55,13 +55,29 @@ jobs:
         run: scripts/build-web.sh
       - name: Worklet test
         run: node app/web/worklet.test.mjs
+      - name: Song format tests (core)
+        run: node --test core/tests/*.test.js
+      - name: Lite view tests
+        run: node --test app/web/lite/view.test.mjs
+      - name: Browser check (headless Chromium)
+        run: |
+          npm install --no-save --no-package-lock playwright@1
+          npx playwright install --with-deps chromium
+          python3 -m http.server 8765 >/dev/null 2>&1 &
+          sleep 1
+          node scripts/check-lite.cjs http://localhost:8765/app/web/ lite.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lite-screenshot
+          path: lite.png
       - uses: actions/upload-artifact@v4
         with:
           name: ripple-lite-web
           path: |
-            app/web/index.html
-            app/web/engine-worklet.js
-            app/web/ripple_wasm.wasm
+            app/web/
+            core/*.js
+            core/package.json
+            core/samples/
 
   windows:
     name: Windows host (ASIO)
@@ -101,3 +117,33 @@ jobs:
         with:
           name: ripple-host-windows
           path: engine/target/release/ripple-host.exe
+
+  release:
+    # Every merge to main publishes the newest build, so it is always at
+    # https://github.com/eleadlau-commits/Ripple-DAW/releases/latest
+    name: Publish the latest build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [engine, web, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Package
+        run: |
+          cd dist
+          (cd ripple-lite-web && zip -qr ../ripple-lite-web.zip .)
+          cp ripple-host-windows/ripple-host.exe ripple-host.exe
+          ls -l
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${{ github.run_number }}"
+          sha="${{ github.sha }}"
+          gh release create "$tag" dist/ripple-host.exe dist/ripple-lite-web.zip \
+            --repo "${{ github.repository }}" --target "$sha" --latest \
+            --title "Ripple Lite build ${{ github.run_number }}" \
+            --notes "Built from ${sha:0:7}. ripple-host.exe: the Windows engine host (ASIO). ripple-lite-web.zip: the browser app; serve the folder and open app/web/."

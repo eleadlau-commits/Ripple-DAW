@@ -32,6 +32,9 @@ class RippleEngine extends AudioWorkletProcessor {
       }
       case 'clip': w.rl_clip_add(m.track, m.clip, m.sample, m.start, m.offset || 0, m.len, m.gain ?? 1, m.fadeIn || 0, m.fadeOut || 0); break;
       case 'free': w.rl_sample_free(m.sample); break;
+      case 'remove': w.rl_clip_remove(m.track, m.clip); break;
+      case 'move': w.rl_clip_move(m.track, m.clip, m.start); break;
+      case 'clear': w.rl_clip_clear(); break;
       case 'play': w.rl_play(); break;
       case 'stop': w.rl_stop(); break;
       case 'seek': w.rl_seek(m.frame); break;
