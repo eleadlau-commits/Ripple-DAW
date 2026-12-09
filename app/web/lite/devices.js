@@ -1,5 +1,5 @@
 // The device panel along the bottom, like Ableton's detail view: the selected track's EQ,
-// compressor and sends on the left, the two return tracks (A reverb, B delay) on the right.
+// compressor and sends on the left (with the selected audio clip's warp settings first), the two return tracks (A reverb, B delay) on the right.
 // Every value is a number box you drag (knob.js): it sounds while you drag, and letting go makes
 // one undo step. Shift+Tab shows or hides the panel.
 
@@ -56,6 +56,46 @@ export function createDevices({ root, song, engine, change, ui }) {
     head.append(h('span', 'dev-title', title));
     d.append(head);
     return d;
+  }
+
+  // ---- The selected audio clip ----
+
+  // Warp: the clip follows the song's tempo, at the same pitch. Its tempo is the one it was
+  // recorded at; Detect finds it from the beat, and "Song tempo" makes the song follow the clip.
+  function clipDevice(c) {
+    const d = device('Clip', 'clip', c.warp.on, () => change(c.warp.on ? 'Warp off' : 'Warp on', (w) => L.setWarp(w, c.id, { on: !c.warp.on })));
+    d.title = `${c.name}: warp ${c.warp.on ? 'on' : 'off'} (Ctrl+Alt+W)`;
+    d.append(h('div', 'dev-clip-name', c.name));
+    const row = h('div', 'params');
+    row.append(param('Tempo', {
+      get: () => c.warp.bpm, set: () => {}, commit: (v) => change('Clip tempo', (w) => L.setWarp(w, c.id, { bpm: Math.round(v * 100) / 100 })),
+      min: 20, max: 999, step: 0.5, reset: song.tempo().bpm, show: (v) => `${v.toFixed(2)} bpm`,
+    }));
+    const detect = h('button', 'dev-btn', 'Detect');
+    detect.title = 'Find the clip’s tempo from its beat and warp it';
+    detect.onclick = async (e) => {
+      e.stopPropagation();
+      detect.disabled = true;
+      detect.textContent = '…';
+      const bpm = await song.detectTempo(c);
+      if (bpm) change('Detect tempo', (w) => L.setWarp(w, c.id, { on: true, bpm }));
+      else { detect.textContent = 'No beat'; detect.disabled = false; }
+    };
+    const follow = h('button', 'dev-btn', 'Song tempo');
+    follow.title = 'Set the song’s tempo to this clip’s';
+    follow.onclick = (e) => { e.stopPropagation(); change('Tempo from clip', (w, r) => { L.setWarp(w, c.id, { on: true }); L.setTempo(w, r, { bpm: c.warp.bpm }); }); };
+    const buttons = h('div', 'dev-buttons');
+    buttons.append(detect, follow);
+    row.append(buttons);
+    d.append(row);
+    return d;
+  }
+
+  // The one audio clip selected, if exactly one is.
+  function selectedClip() {
+    if (ui.sel?.size !== 1) return null;
+    const [id] = ui.sel;
+    return song.audioClips().find((c) => c.id === id) || null;
   }
 
   // ---- The selected track ----
@@ -243,12 +283,15 @@ export function createDevices({ root, song, engine, change, ui }) {
     return d;
   }
 
-  let shown = -1;
+  let shown = '';
+  const shownKey = () => `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}`;
   function render() {
     root.replaceChildren();
-    shown = ui.lane;
+    shown = shownKey();
     const t = ui.tracks[ui.lane];
     if (!t || !song.room) return;
+    const c = selectedClip();
+    if (c) root.append(clipDevice(c));
     root.append(...trackFx(t), h('div', 'spacer'));
     const list = L.returnsOf(song.room);
     list.forEach((r, i) => root.append(returnDevice(r, i, list)));
@@ -256,7 +299,7 @@ export function createDevices({ root, song, engine, change, ui }) {
 
   // Called every frame: follows the selected track however it was selected, and moves the meters.
   function meter(status) {
-    if (shown !== ui.lane) render();
+    if (shown !== shownKey()) render();
     if (grMeter) grMeter.style.transform = `scaleX(${Math.min(1, (status.reductions?.[ui.lane] || 0) / 24)})`;
     retMeters.forEach((m, i) => { if (m) m.style.transform = `scaleX(${Math.min(1, (status.returns?.[i] || 0) * 1.4)})`; });
   }

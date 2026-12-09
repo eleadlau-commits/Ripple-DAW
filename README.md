@@ -38,7 +38,13 @@ to `main` publishes it). In Flowstate, **Open in Lite** in a song's top bar open
 song's recordings as clips (`?from=flowstate`, see `app/web/lite/handoff.js`). To run it locally,
 `scripts/serve-web.sh`, then open
 http://localhost:8000/app/web/?demo in Chrome (`?demo` opens the sample song). Drop a `.briktion`
-from Flowstate or audio files onto the tracks. The M0 engine check page is `app/web/engine-check.html`.
+from Flowstate or audio files onto the tracks.
+
+**Warping:** an audio clip with warp on follows the song's tempo at the same pitch (time-stretched
+in a worker, `engine/crates/ripple-engine/src/stretch.rs`). Dropped files with a clear beat warp
+on with their detected tempo; recordings warp at the tempo they were played to. Select one audio
+clip to see its Clip device: warp on/off, its tempo, Detect, and Song tempo (the song follows the
+clip). Changing the tempo keeps MIDI clips, warped clips and the loop on their bars. The M0 engine check page is `app/web/engine-check.html`.
 
 | Key | Does |
 | --- | --- |
@@ -67,6 +73,7 @@ from Flowstate or audio files onto the tracks. The M0 engine check page is `app/
 | Ctrl+Shift+E | Open the selected MIDI clip in the piano roll (or double-click it); Esc closes |
 | Ctrl+Shift+K | Computer MIDI keyboard: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity |
 | Ctrl+Alt+E, Ctrl+Alt+C | EQ, compressor on or off on the selected track |
+| Ctrl+Alt+W | Warp on or off on the selected audio clips |
 | Ctrl+K | All commands |
 
 The devices along the bottom belong to the selected track: an EQ (low cut, low and high shelves,

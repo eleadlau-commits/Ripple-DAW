@@ -136,3 +136,7 @@ body.roll-open .devices { display: none; }
 .head .kind { font-size: 10px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-left: 6px; }
 .midi-status { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
 .midi-status.on { color: var(--accent); }
+.device.clip { min-width: 190px; border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); }
+.dev-clip-name { font-size: 12px; color: var(--text, #e8eaf0); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-buttons { display: flex; flex-direction: column; gap: 6px; justify-content: end; }
+button.dev-btn { padding: 3px 9px; border-radius: 6px; font-size: 11px; }

@@ -14,6 +14,8 @@
 //                at and len in seconds like audio clips; offset, and each note's start t and
 //                length d, in beats of the song's tempo; p the MIDI note, v velocity 1..127
 //   track        instrument?: the built-in synth's settings (an instrument track)
+//   memo item    warp: { on, bpm } follows the song's tempo, recorded at `bpm` (time-stretched,
+//                same pitch); trim stays in the recording's own seconds
 //   memo item    trim: { start, end } (seconds into the take), fade: { in, out } (seconds), gain
 //
 // A Flowstate recording on the time scale (a memo with `at` set) is a clip; its `lane` is its
@@ -43,8 +45,24 @@ export function tempoOf(room) {
 export function setTempo(world, roomId, changes) {
   const room = roomOf(world, roomId);
   if (!room) return null;
-  updateRoom(world, roomId, { tempo: tempoOf({ tempo: { ...tempoOf(room), ...changes } }) });
-  return tempoOf(room);
+  const was = tempoOf(room);
+  updateRoom(world, roomId, { tempo: tempoOf({ tempo: { ...was, ...changes } }) });
+  const now = tempoOf(room);
+  if (now.bpm !== was.bpm) keepBeats(world, room, was, now);
+  return now;
+}
+
+// What follows the tempo keeps its place in bars when the tempo changes, as in a DAW: MIDI
+// clips, warped recordings and the loop. Recordings that aren't warped stay where they are.
+function keepBeats(world, room, was, now) {
+  const k = was.bpm / now.bpm;
+  const at = (t) => ms(Math.max(0, was.startOffset + (t - was.startOffset) * k));
+  for (const item of itemsIn(world, room.id)) {
+    if (item.kind === 'memo' && item.at != null && warpOf(item).on) updateItem(world, item.id, { at: at(item.at) });
+  }
+  if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: ms(num(c.len, 0) * k) } : c)) });
+  const l = loopOf(room);
+  if (l.end > l.start) updateRoom(world, room.id, { loop: { start: at(l.start), end: at(l.end), on: l.on } });
 }
 
 // ---- Effects ----
@@ -171,13 +189,31 @@ export function setTrack(world, roomId, lane, changes) {
 }
 
 // A recording on the time scale as a clip, or null. Times in seconds.
-export function clipOf(item) {
+export const warpOf = (item) => ({ on: !!item?.warp?.on, bpm: clamp(num(item?.warp?.bpm, 120), 20, 999) });
+
+// How much longer a warped recording plays than it was recorded (1 when not warped).
+export function stretchOf(item, room) {
+  const w = warpOf(item);
+  return w.on && room ? w.bpm / tempoOf(room).bpm : 1;
+}
+
+export function setWarp(world, itemId, changes) {
+  const item = itemOf(world, itemId);
+  if (!item) return null;
+  const next = warpOf({ warp: { ...warpOf(item), ...changes } });
+  return updateItem(world, itemId, { warp: next });
+}
+
+// Times are on the time scale: a warped clip's offset, len and length are stretched.
+export function clipOf(item, room = null) {
   if (item?.kind !== 'memo' || item.at == null) return null;
   const take = activeTake(item);
   if (!take?.media) return null;
-  const length = Math.max(0, num(take.seconds, num(item.seconds, 0)));
-  const start = clamp(num(item.trim?.start, 0), 0, length);
-  const end = clamp(num(item.trim?.end, length), start, length);
+  const f = stretchOf(item, room);
+  const raw = Math.max(0, num(take.seconds, num(item.seconds, 0)));
+  const length = raw * f;
+  const start = clamp(num(item.trim?.start, 0), 0, raw) * f;
+  const end = clamp(num(item.trim?.end, raw), start / f, raw) * f;
   const len = end - start;
   return {
     id: item.id,
@@ -192,10 +228,17 @@ export function clipOf(item) {
     fadeIn: clamp(num(item.fade?.in, 0), 0, len),
     fadeOut: clamp(num(item.fade?.out, 0), 0, len),
     name: (item.text || take.name || 'Recording').slice(0, 80),
+    stretch: f,
+    warp: warpOf(item),
   };
 }
 
-export const clipsOf = (world, roomId) => itemsIn(world, roomId).filter((i) => !i.binned).map(clipOf).filter(Boolean);
+const clipOfId = (world, id) => { const item = itemOf(world, id); return clipOf(item, item ? roomOf(world, item.room) : null); };
+
+export const clipsOf = (world, roomId) => {
+  const room = roomOf(world, roomId);
+  return itemsIn(world, roomId).filter((i) => !i.binned).map((i) => clipOf(i, room)).filter(Boolean);
+};
 
 // Recordings not on the time scale: Lite's bin, ready to drag onto a track.
 export const binOf = (world, roomId) => itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at == null && !i.binned && activeTake(i));
@@ -313,13 +356,14 @@ export function splitClip(world, itemId, t, now = Date.now()) {
     updateMidi(world, itemId, { len: t - c.at });
     return midiFind(world, right.id).list.find((x) => x.id === right.id);
   }
-  const c = clipOf(itemOf(world, itemId));
+  const c = clipOfId(world, itemId);
   if (!c || t <= c.at + 0.001 || t >= c.at + c.len - 0.001) return null;
+  const f = c.stretch; // trims are kept in the recording's own seconds
   const cut = c.offset + (t - c.at);
   const right = copyClip(world, itemId, { at: t }, now);
-  right.trim = { start: ms(cut), end: ms(c.offset + c.len) };
+  right.trim = { start: ms(cut / f), end: ms((c.offset + c.len) / f) };
   right.fade = { in: 0, out: c.fadeOut };
-  updateItem(world, itemId, { trim: { start: c.offset, end: ms(cut) }, fade: { in: c.fadeIn, out: 0 } }, now);
+  updateItem(world, itemId, { trim: { start: ms(c.offset / f), end: ms(cut / f) }, fade: { in: c.fadeIn, out: 0 } }, now);
   return right;
 }
 
@@ -338,16 +382,17 @@ export function resizeClip(world, itemId, edge, t) {
     }
     return updateMidi(world, itemId, { len: Math.max(MIN, t - c.at) });
   }
-  const c = clipOf(itemOf(world, itemId));
+  const c = clipOfId(world, itemId);
   if (!c) return null;
   const MIN = 0.01;
+  const f = c.stretch;
   if (edge === 'start') {
     const at = clamp(t, c.at - c.offset, c.at + c.len - MIN);
     const start = c.offset + (at - c.at);
-    return updateItem(world, itemId, { at: ms(Math.max(0, at)), trim: { start: ms(start), end: ms(c.offset + c.len) } });
+    return updateItem(world, itemId, { at: ms(Math.max(0, at)), trim: { start: ms(start / f), end: ms((c.offset + c.len) / f) } });
   }
   const end = clamp(c.offset + (t - c.at), c.offset + MIN, c.length);
-  return updateItem(world, itemId, { trim: { start: c.offset, end: ms(end) } });
+  return updateItem(world, itemId, { trim: { start: ms(c.offset / f), end: ms(end / f) } });
 }
 
 // ---- MIDI clips ----

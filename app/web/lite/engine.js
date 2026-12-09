@@ -2,6 +2,7 @@
 // (engine-worklet.js + ripple_wasm.wasm). Everything here is asynchronous messages; the engine
 // never waits for the page.
 
+import { createWarper } from './warp.js';
 export const RATE = 48000;
 
 export class EngineLink {
@@ -86,6 +87,12 @@ export class EngineLink {
     b.copyToChannel(right, 1);
     return b;
   }
+
+  // Time-stretched audio (same pitch), `factor` times as long; and the tempo of some audio
+  // (bpm, or null without a clear beat). Both run in a worker.
+  async stretch(left, right, factor) { await this.start(); return this.warper().stretch(left, right, factor); }
+  async detectTempo(left, right) { await this.start(); return this.warper().detect(left, right); }
+  warper() { this.warp ||= createWarper(this.wasm); return this.warp; }
 
   // Hands decoded audio to the engine; resolves with its sample id.
   addSample(buffer) {
