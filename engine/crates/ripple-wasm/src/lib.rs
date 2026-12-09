@@ -654,9 +654,9 @@ pub extern "C" fn rl_notes_ptr(count: u32) -> usize {
 #[no_mangle]
 pub extern "C" fn rl_midi_clip_add(track: u32, clip: u32, start: f64, len: f64) -> i32 {
     with(|st| {
-        let notes = st
-            .notes
-            .chunks_exact(4)
+        let (chunks, _) = st.notes.as_chunks::<4>();
+        let notes = chunks
+            .iter()
             .map(|n| Note {
                 start: n[0].max(0.0) as u64,
                 len: n[1].max(0.0) as u64,
