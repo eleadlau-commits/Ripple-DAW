@@ -16,7 +16,8 @@ export WAV, FLAC, MP3.
 
 - `engine/` Rust workspace. `ripple-engine` is the engine (no I/O). `ripple-wasm` exposes it to
   the browser as plain C exports. `ripple-host` plays it through the audio interface.
-- `app/web/` the browser page and AudioWorklet; the real Lite UI grows here (GPU timeline in M1).
+- `app/web/` the Lite app (`index.html`, `lite/`: song state, WebGL2 timeline, commands) and the
+  engine's AudioWorklet. Served from the repo root so it can import `core/`.
 - `core/` the song format shared with Flowstate (the `DAW` repo). Never rename a field.
 
 ## Rules
@@ -30,6 +31,9 @@ export WAV, FLAC, MP3.
    the numbers in the PR.
 3. Pure arithmetic goes in small functions with tests (`dsp.rs`); the engine wires them up.
 4. `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test
-   --workspace` pass before handing over. For the browser: `scripts/build-web.sh` then
-   `node app/web/worklet.test.mjs`.
+   --workspace` pass before handing over. For the browser: `scripts/build-web.sh`, then
+   `node app/web/worklet.test.mjs`, `node --test core/tests/*.test.js app/web/lite/view.test.mjs`
+   and `node scripts/check-lite.cjs` (serve the repo root on :8765 first).
 5. Branches are `claude/<what>`; never push straight to `main`.
+6. `core/model.js` and `core/bundle.js` are Flowstate's own files, copied verbatim: change them in
+   the `DAW` repo and copy them over. Lite's own song fields and helpers live in `core/lite.js`.

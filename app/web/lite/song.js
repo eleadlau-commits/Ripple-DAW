@@ -1,0 +1,204 @@
+// The open song: the shared format (core/), the audio it uses, undo, and keeping the engine in
+// step with it. Every change goes through change(), which records undo and then re-syncs the
+// engine by comparing what it holds with what the song says.
+
+import * as M from '../../../core/model.js';
+import * as L from '../../../core/lite.js';
+import { pack, unpack, fromBase64, toBase64, fileName } from '../../../core/bundle.js';
+import { RATE } from './engine.js';
+
+const UNDO_LIMIT = 200;
+
+// A waveform overview: peak level per slice, at most 4096 slices per take.
+export function peaksOf(buffer, perSecond = 200, most = 4096) {
+  const n = Math.max(1, Math.min(most, Math.ceil(buffer.duration * perSecond)));
+  const chans = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
+  const len = chans[0].length;
+  const out = new Float32Array(n);
+  let top = 0;
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor((i * len) / n), b = Math.max(a + 1, Math.floor(((i + 1) * len) / n));
+    let p = 0;
+    for (const ch of chans) for (let j = a; j < b && j < len; j++) { const v = Math.abs(ch[j]); if (v > p) p = v; }
+    out[i] = p;
+    if (p > top) top = p;
+  }
+  if (top > 0) for (let i = 0; i < n; i++) out[i] = Math.min(1, out[i] / top);
+  return out;
+}
+
+export class Song {
+  constructor(engine) {
+    this.engine = engine;
+    this.world = M.emptyWorld();
+    this.roomId = null;
+    this.files = {};
+    this.audio = new Map(); // media id → Promise<{ sample, peaks, seconds } | null>
+    this.numbers = new Map(); // item id → the engine's clip number
+    this.nextNumber = 1;
+    this.placed = new Map(); // item id → { lane, key, at } as the engine holds it
+    this.undos = [];
+    this.redos = [];
+    this.listeners = new Set();
+    this.dirty = false;
+  }
+
+  onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+  emit() { for (const fn of this.listeners) fn(this); }
+
+  get room() { return M.roomOf(this.world, this.roomId); }
+  clips() { return this.roomId ? L.clipsOf(this.world, this.roomId) : []; }
+  tracks() { return this.roomId ? L.tracksOf(this.world, this.roomId) : []; }
+  bin() { return this.roomId ? L.binOf(this.world, this.roomId) : []; }
+  tempo() { return L.tempoOf(this.room); }
+
+  newSong(title = 'Untitled song') {
+    this.world = M.emptyWorld();
+    const room = M.makeRoom(this.world, { title });
+    this.roomId = room.id;
+    this.files = {};
+    this.reset();
+  }
+
+  // Opens a .briktion file (Flowstate's room file). Throws an Error with a message for people.
+  async open(text) {
+    const b = unpack(text);
+    this.world = M.mend({ format: b.format === 'briktion/1' ? 1 : 2, rooms: [b.room], items: b.items, links: b.links, comments: b.comments });
+    this.roomId = this.world.rooms[0]?.id;
+    if (!this.roomId) throw new Error('This file has no song in it.');
+    this.files = b.files;
+    this.reset();
+    await this.sync();
+  }
+
+  reset() {
+    this.audio = new Map();
+    this.numbers = new Map();
+    this.placed = new Map();
+    this.undos = [];
+    this.redos = [];
+    this.dirty = false;
+    this.engine.clear();
+    this.emit();
+  }
+
+  // The decoded audio for a media id, handed to the engine once.
+  media(id) {
+    if (!this.audio.has(id)) {
+      this.audio.set(id, (async () => {
+        const f = this.files[id];
+        if (!f?.data) return null;
+        try {
+          const buffer = await this.engine.decode(fromBase64(f.data));
+          const sample = await this.engine.addSample(buffer);
+          return { sample, peaks: peaksOf(buffer), seconds: buffer.duration };
+        } catch {
+          return null; // a file the browser can't decode stays in the song, silent here
+        }
+      })());
+    }
+    return this.audio.get(id);
+  }
+
+  number(itemId) {
+    if (!this.numbers.has(itemId)) this.numbers.set(itemId, this.nextNumber++);
+    return this.numbers.get(itemId);
+  }
+
+  // Brings the engine in line with the song. Calls queue up, so two never interleave.
+  sync() {
+    this.syncing = (this.syncing || Promise.resolve()).then(() => this.syncNow());
+    return this.syncing;
+  }
+
+  async syncNow() {
+    const clips = this.clips();
+    const seen = new Set();
+    for (const c of clips) {
+      seen.add(c.id);
+      const a = await this.media(c.media);
+      if (!a) continue;
+      const key = [c.lane, c.offset, c.len, c.gain, c.fadeIn, c.fadeOut, c.media, a.sample].join('|');
+      const was = this.placed.get(c.id);
+      const n = this.number(c.id);
+      if (was && was.key === key) {
+        if (was.at !== c.at) this.engine.moveClip(c.lane, n, Math.round(c.at * RATE));
+      } else {
+        if (was) this.engine.removeClip(was.lane, n);
+        this.engine.addClip(c.lane, n, a.sample, {
+          start: Math.round(c.at * RATE), offset: Math.round(c.offset * RATE), len: Math.round(c.len * RATE),
+          gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
+        });
+      }
+      this.placed.set(c.id, { lane: c.lane, key, at: c.at });
+    }
+    for (const [id, was] of this.placed) {
+      if (!seen.has(id)) {
+        this.engine.removeClip(was.lane, this.number(id));
+        this.placed.delete(id);
+      }
+    }
+    for (const t of this.tracks()) this.engine.track(t.lane, t);
+  }
+
+  snapshot() {
+    return JSON.stringify({ room: this.room, items: M.itemsIn(this.world, this.roomId) });
+  }
+
+  restore(text) {
+    const { room, items } = JSON.parse(text);
+    this.world.rooms = this.world.rooms.map((r) => (r.id === room.id ? room : r));
+    this.world.items = [...this.world.items.filter((i) => i.room !== room.id), ...items];
+  }
+
+  // Makes a change to the song as one undoable step.
+  async change(label, fn) {
+    const before = this.snapshot();
+    const result = fn(this.world, this.roomId);
+    if (this.snapshot() === before) return result;
+    this.undos.push({ label, state: before });
+    if (this.undos.length > UNDO_LIMIT) this.undos.shift();
+    this.redos = [];
+    this.dirty = true;
+    this.emit();
+    await this.sync();
+    return result;
+  }
+
+  async undo() { return this.step(this.undos, this.redos); }
+  async redo() { return this.step(this.redos, this.undos); }
+  async step(from, to) {
+    const s = from.pop();
+    if (!s) return null;
+    to.push({ label: s.label, state: this.snapshot() });
+    this.restore(s.state);
+    this.dirty = true;
+    this.emit();
+    await this.sync();
+    return s.label;
+  }
+
+  // Adds an audio file as a new clip at `at` seconds on track `lane`.
+  async importFile(file, lane, at) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const id = M.newId('m');
+    this.files[id] = { mime: file.type || 'audio/wav', data: toBase64(bytes) };
+    const a = await this.media(id);
+    if (!a) { delete this.files[id]; this.audio.delete(id); throw new Error(`${file.name} isn't audio this browser can read.`); }
+    return this.change('Add audio', (w, roomId) => M.makeItem(w, roomId, {
+      kind: 'memo', media: id, mime: this.files[id].mime, seconds: Math.round(a.seconds * 1000) / 1000,
+      takeName: 'Take 1', text: file.name.replace(/\.[a-z0-9]+$/i, ''), at, lane,
+    }));
+  }
+
+  // The song as a .briktion file: what Flowstate opens.
+  save() {
+    const items = M.itemsIn(this.world, this.roomId);
+    const used = new Set(M.mediaOf(this.world, this.roomId));
+    const files = Object.fromEntries(Object.entries(this.files).filter(([k]) => used.has(k)));
+    const text = pack({ room: this.room, items, links: M.linksIn(this.world, this.roomId), comments: M.commentsIn(this.world, this.roomId) }, files);
+    this.dirty = false;
+    this.emit();
+    return { name: fileName(this.room.title), text };
+  }
+}

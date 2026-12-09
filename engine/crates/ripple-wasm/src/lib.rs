@@ -24,6 +24,8 @@ struct State {
     ctl: Controller,
     samples: Vec<Slot>,
     out: [Vec<f32>; 2],
+    /// The right channel's peak, kept from the last `rl_master_peak(0)` (which takes both).
+    master_right: f32,
 }
 
 thread_local! {
@@ -58,6 +60,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             ctl,
             samples: Vec::new(),
             out,
+            master_right: 0.0,
         })
     });
     0
@@ -180,6 +183,12 @@ pub extern "C" fn rl_clip_move(track: u32, clip: u32, start: f64) -> i32 {
     })
 }
 
+/// Takes every clip off every track (samples stay staged and committed).
+#[no_mangle]
+pub extern "C" fn rl_clip_clear() -> i32 {
+    with(|st| send(st, Command::RemoveAllClips))
+}
+
 #[no_mangle]
 pub extern "C" fn rl_play() -> i32 {
     with(|st| send(st, Command::Play))
@@ -279,9 +288,19 @@ pub extern "C" fn rl_track_peak(track: u32) -> f32 {
     with(|st| st.ctl.status().take_track_peak(track as usize))
 }
 
+/// The master peak since the last read. Channel 0 takes both channels' peaks (resetting them),
+/// so read channel 0 first, then channel 1.
 #[no_mangle]
 pub extern "C" fn rl_master_peak(channel: u32) -> f32 {
-    with(|st| st.ctl.status().take_master_peak()[(channel as usize).min(1)])
+    with(|st| {
+        if channel == 0 {
+            let [l, r] = st.ctl.status().take_master_peak();
+            st.master_right = r;
+            l
+        } else {
+            std::mem::take(&mut st.master_right)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -306,14 +325,18 @@ mod tests {
         assert_eq!(rl_sample_commit(id), 0);
         assert_eq!(rl_clip_add(0, 1, id, 0.0, 0.0, 256.0, 1.0, 0, 0), 0);
         rl_sample_free(id);
-        rl_track_pan(0, -1.0);
         rl_play();
         rl_process(128);
         rl_process(128);
         // SAFETY: the output buffers hold max_block frames.
         let out = unsafe { std::slice::from_raw_parts(rl_out_ptr(0) as *const f32, 128) };
-        assert!((out[10] - 0.5).abs() < 1e-6);
+        // Centre pan is constant power: 0.5 · cos(π/4) on each side.
+        assert!((out[10] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
         assert_eq!(rl_position(), 256.0);
-        assert!(rl_track_peak(0) > 0.4);
+        assert!(rl_track_peak(0) > 0.3);
+        // Both master channels report, read in order 0 then 1.
+        assert!(rl_master_peak(0) > 0.3);
+        assert!(rl_master_peak(1) > 0.3);
+        assert_eq!(rl_master_peak(1), 0.0, "taken");
     }
 }

@@ -4,13 +4,17 @@ A DAW built to Ableton's standard: a Rust audio engine that runs natively on Win
 WebAssembly in the browser, with Ripple Flowstate (the songwriting workspace in the `DAW` repo)
 sharing its song format.
 
-**Status: M0, the engine spike.** The engine plays many tracks of clips with gain, pan, mute,
-solo, fades and meters, never touching the allocator on the audio thread.
+**Status: M1, the tracks view.** Lite opens a Flowstate song (`.briktion`) as tracks on a time
+scale, drawn on the GPU, and plays it through the engine. Clips drag between tracks and along the
+beat grid; tracks mute and solo; everything undoes; Save writes a file Flowstate opens again.
+Every action has a key and is in the command palette (Ctrl+K).
 
 ## Try it
 
-**Windows, through your audio interface (ASIO):** download `ripple-host-windows` from the latest
-CI run's artifacts, then in a terminal:
+**Downloads:** every merge to `main` publishes `ripple-host.exe` and the browser app to
+[the latest release](https://github.com/eleadlau-commits/Ripple-DAW/releases/latest).
+
+**Windows, through your audio interface (ASIO):** download `ripple-host.exe`, then in a terminal:
 
 ```
 ripple-host devices
@@ -20,7 +24,24 @@ ripple-host play --buffer 64 vocals.wav guitar.wav   48 kHz WAV files, one per t
 
 It prints the engine's share of each audio callback and any late callbacks once a second.
 
-**Browser:** `scripts/serve-web.sh`, then open http://localhost:8000 in Chrome.
+**Browser (the Lite app):** `scripts/serve-web.sh`, then open
+http://localhost:8000/app/web/?demo in Chrome (`?demo` opens the sample song). Drop a `.briktion`
+from Flowstate or audio files onto the tracks. The M0 engine check page is `app/web/engine-check.html`.
+
+| Key | Does |
+| --- | --- |
+| Space | Play or stop |
+| Home / Enter | Back to the start |
+| ← → | Nudge the clip a beat (Shift: a bar), or move the playhead |
+| ↑ ↓ | Move the clip to the track above or below, or pick a track |
+| M / S | Mute / solo the selected track |
+| Delete | Send the clip to the bin |
+| = / - / 0 | Zoom in / out / to fit |
+| Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
+| Ctrl+O, Ctrl+S, Ctrl+I | Open, save, add audio |
+| Ctrl+K | All commands |
+
+Wheel scrolls, Shift+wheel scrolls sideways, Ctrl+wheel zooms; Alt while dragging turns off snapping.
 
 ## Build
 
@@ -30,6 +51,10 @@ cargo test --workspace                       # includes the no-allocation check
 cargo test --release -p ripple-engine        # adds the speed gate
 cargo run --release -p ripple-engine --example bench
 cargo build --release -p ripple-host --features asio   # Windows; needs Visual Studio and LLVM
+cd ..
+scripts/build-web.sh && node app/web/worklet.test.mjs
+node --test core/tests/*.test.js app/web/lite/view.test.mjs
+node scripts/check-lite.cjs                  # headless browser check; serve the repo root on :8765 first
 ```
 
 See `CLAUDE.md` for the standard setup and the rules.
