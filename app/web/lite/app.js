@@ -5,6 +5,7 @@ import { Song } from './song.js';
 import { Timeline } from './timeline.js';
 import { View, RULER_H, LOOP_H, snap, barBeat, clock, grab, boxed, beatSeconds, barSeconds } from './view.js';
 import { Commands } from './commands.js';
+import * as handoff from './handoff.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 
@@ -765,4 +766,6 @@ view.fit(0);
 if (new URLSearchParams(location.search).has('demo')) {
   fetch('../../core/samples/demo.briktion').then((r) => r.text()).then((t) => openText(t, 'demo.briktion'));
 }
+// ?from=flowstate: Flowstate opened this window and hands its song over.
+handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 window.ripple = { song, engine, view, commands, ui }; // for the console and the browser test
