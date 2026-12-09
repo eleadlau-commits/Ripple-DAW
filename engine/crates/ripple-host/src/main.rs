@@ -44,10 +44,16 @@ fn main() {
 
 type Res<T> = Result<T, String>;
 
+const NO_DRIVER: &str = "no ASIO driver found. Install your audio interface's own driver from its \
+maker's website (it includes ASIO), or ASIO4ALL (asio4all.org) for built-in sound, then run \
+`ripple-host devices` again";
+
 fn devices() -> Res<()> {
     let host = host();
     println!("host: {:?}", host.id());
+    let mut found = false;
     for d in host.output_devices().map_err(|e| e.to_string())? {
+        found = true;
         let name = d
             .description()
             .map(|x| x.name().to_string())
@@ -63,6 +69,9 @@ fn devices() -> Res<()> {
             ),
             Err(e) => println!("  {name} [{id}]: {e}"),
         }
+    }
+    if !found {
+        return Err(NO_DRIVER.into());
     }
     Ok(())
 }
@@ -189,7 +198,10 @@ fn play(args: &[String]) -> Res<()> {
     ctl.send(Command::Play).map_err(|_| "queue full")?;
 
     let host = host();
-    let device = host.default_output_device().ok_or("no output device")?;
+    let device = host
+        .default_output_device()
+        .or_else(|| host.output_devices().ok()?.next())
+        .ok_or(NO_DRIVER)?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let config = StreamConfig {
         channels: supported.channels(),
