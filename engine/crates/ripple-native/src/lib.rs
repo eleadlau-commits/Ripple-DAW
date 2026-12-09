@@ -1,0 +1,768 @@
+//! The desktop app's engine side. The Lite page sends the same messages it sends the browser's
+//! AudioWorklet (`app/web/engine-worklet.js`); [`Backend::handle`] turns them into engine
+//! commands. Audio for clips arrives separately as raw samples ([`Backend::add_sample`]), and
+//! [`Backend::status`] is what the page shows (the worklet's `status` message). VST3 plug-ins
+//! go on tracks with the `plugin` messages. [`audio`] opens the interface.
+//!
+//! The engine half ([`ripple_engine::Engine`]) runs on the audio interface's thread; this side
+//! never touches it.
+
+pub mod audio;
+
+use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
+use ripple_engine::synth::{Adsr, SynthSettings, Wave};
+use ripple_engine::{
+    Clip, Command, Config, Controller, Engine, MidiClip, Monitor, Note, Notes, Recording, Sample,
+    Slot, TrackInput,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// The engine's size in the desktop app: as many tracks and clips as the browser's.
+pub fn config(max_block: usize) -> Config {
+    Config {
+        max_block,
+        tracks: 64,
+        clips_per_track: 256,
+        queue: 16_384,
+        record_buffer: 16 * 48_000,
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Eq {
+    pub on: bool,
+    pub cut: f32,
+    pub low_freq: f32,
+    pub low: f32,
+    pub mid_freq: f32,
+    pub mid: f32,
+    pub mid_q: f32,
+    pub high_freq: f32,
+    pub high: f32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct Comp {
+    pub on: bool,
+    pub threshold: f32,
+    pub ratio: f32,
+    pub attack: f32,
+    pub release: f32,
+    pub knee: f32,
+    pub makeup: f32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct Reverb {
+    pub size: f32,
+    pub damp: f32,
+    pub width: f32,
+    pub predelay: f32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Delay {
+    pub beats: f32,
+    pub feedback: f32,
+    pub ping_pong: bool,
+    pub tone: f32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct Return {
+    pub gain: f32,
+    pub pan: f32,
+    pub mute: bool,
+    pub reverb: Option<Reverb>,
+    pub delay: Option<Delay>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct Env {
+    pub attack: f32,
+    pub decay: f32,
+    pub sustain: f32,
+    pub release: f32,
+}
+
+/// core/lite.js synthOf.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct Synth {
+    pub osc1: String,
+    pub osc2: String,
+    pub semis: f32,
+    pub cents: f32,
+    pub mix: f32,
+    pub sub: f32,
+    pub cutoff: f32,
+    pub resonance: f32,
+    #[serde(rename = "filterEnv")]
+    pub filter_env: f32,
+    #[serde(rename = "velocityFilter")]
+    pub velocity_filter: f32,
+    pub amp: Env,
+    pub filter: Env,
+    pub gain: f32,
+}
+
+fn wave(name: &str) -> Wave {
+    Wave::from_index(match name {
+        "sine" => 0,
+        "triangle" => 1,
+        "square" => 3,
+        _ => 2,
+    })
+}
+
+fn adsr(e: &Env) -> Adsr {
+    Adsr {
+        attack_ms: e.attack,
+        decay_ms: e.decay,
+        sustain: e.sustain,
+        release_ms: e.release,
+    }
+}
+
+impl Synth {
+    pub fn settings(&self) -> SynthSettings {
+        SynthSettings {
+            osc1: wave(&self.osc1),
+            osc2: wave(&self.osc2),
+            osc2_semis: self.semis,
+            osc2_cents: self.cents,
+            osc2_mix: self.mix,
+            sub: self.sub,
+            cutoff: self.cutoff,
+            resonance: self.resonance,
+            filter_env: self.filter_env,
+            velocity_filter: self.velocity_filter,
+            amp: adsr(&self.amp),
+            filter: adsr(&self.filter),
+            gain_db: self.gain,
+        }
+    }
+}
+
+/// One message from the page: the worklet's protocol, plus plug-ins.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Msg {
+    Clip {
+        track: usize,
+        clip: u32,
+        sample: u32,
+        start: f64,
+        #[serde(default)]
+        offset: f64,
+        len: f64,
+        #[serde(default = "one")]
+        gain: f32,
+        #[serde(default, rename = "fadeIn")]
+        fade_in: f64,
+        #[serde(default, rename = "fadeOut")]
+        fade_out: f64,
+    },
+    Free {
+        sample: u32,
+    },
+    Remove {
+        track: usize,
+        clip: u32,
+    },
+    Move {
+        track: usize,
+        clip: u32,
+        start: f64,
+    },
+    Clear,
+    Play,
+    Stop,
+    Seek {
+        frame: f64,
+        #[serde(default)]
+        seq: u64,
+    },
+    Master {
+        gain: f32,
+    },
+    Gain {
+        track: usize,
+        gain: f32,
+    },
+    Pan {
+        track: usize,
+        pan: f32,
+    },
+    Mute {
+        track: usize,
+        on: bool,
+    },
+    Solo {
+        track: usize,
+        on: bool,
+    },
+    Input {
+        track: usize,
+        channel: Option<i32>,
+        #[serde(default)]
+        stereo: bool,
+    },
+    Arm {
+        track: usize,
+        on: bool,
+    },
+    Monitor {
+        track: usize,
+        mode: String,
+    },
+    Record {
+        on: bool,
+    },
+    Offset {
+        frames: f64,
+    },
+    Loop {
+        start: f64,
+        end: f64,
+    },
+    Tempo {
+        bpm: f32,
+        beats: u32,
+        offset: f64,
+    },
+    Metronome {
+        on: bool,
+    },
+    Countin {
+        frames: f64,
+    },
+    Fx {
+        track: usize,
+        sends: Option<Vec<f32>>,
+        eq: Option<Eq>,
+        comp: Option<Comp>,
+    },
+    Returns {
+        list: Vec<Return>,
+    },
+    Midi {
+        track: usize,
+        clip: u32,
+        start: f64,
+        len: f64,
+        notes: Vec<[f64; 4]>,
+    },
+    Midiremove {
+        track: usize,
+        clip: u32,
+    },
+    Midimove {
+        track: usize,
+        clip: u32,
+        start: f64,
+    },
+    Instrument {
+        track: usize,
+        synth: Option<Synth>,
+    },
+    Note {
+        track: usize,
+        pitch: u8,
+        velocity: f32,
+    },
+    Takes {
+        #[serde(rename = "ref")]
+        ref_: Option<u64>,
+    },
+    /// The installed VST3 plug-ins.
+    Plugins,
+    /// A VST3 plug-in in a track's slot (`slot` -1 for the instrument, 0..3 for effects), or
+    /// none (no `path`). `state` (base64-free byte array) brings back a saved setting.
+    Plugin {
+        track: usize,
+        slot: i32,
+        path: Option<String>,
+        cid: Option<String>,
+        state: Option<Vec<u8>>,
+    },
+    /// A plug-in's parameters, or one changed.
+    Params {
+        track: usize,
+        slot: i32,
+    },
+    Param {
+        track: usize,
+        slot: i32,
+        id: u32,
+        value: f64,
+    },
+    /// A plug-in's state for the song file.
+    State {
+        track: usize,
+        slot: i32,
+    },
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn frames(x: f64) -> u64 {
+    x.max(0.0) as u64
+}
+
+/// A cid as 32 hex digits.
+pub fn cid_hex(cid: &[u8; 16]) -> String {
+    cid.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn cid_of(hex: &str) -> Option<[u8; 16]> {
+    let mut out = [0u8; 16];
+    if hex.len() != 32 {
+        return None;
+    }
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn slot_of(slot: i32) -> Option<Slot> {
+    match slot {
+        -1 => Some(Slot::Instrument),
+        0.. if (slot as usize) < ripple_engine::INSERTS => Some(Slot::Insert(slot as usize)),
+        _ => None,
+    }
+}
+
+/// The page's engine, on the control side.
+pub struct Backend {
+    ctl: Controller,
+    samples: HashMap<u32, Arc<Sample>>,
+    next_sample: u32,
+    seq: u64,
+    tracks: usize,
+    /// Plug-ins on tracks, by (track, slot).
+    plugins: HashMap<(usize, i32), ripple_vst3::Vst3>,
+    modules: HashMap<PathBuf, Arc<ripple_vst3::Module>>,
+    max_block: usize,
+    /// Where plug-ins are looked for.
+    pub folders: Vec<PathBuf>,
+    takes: Vec<Recording>,
+}
+
+impl Backend {
+    /// The backend and the engine to run on the audio thread.
+    pub fn new(config: Config) -> (Backend, Engine) {
+        let tracks = config.tracks;
+        let max_block = config.max_block;
+        let (engine, ctl) = ripple_engine::new(config);
+        let b = Backend {
+            ctl,
+            samples: HashMap::new(),
+            next_sample: 1,
+            seq: 0,
+            tracks,
+            plugins: HashMap::new(),
+            modules: HashMap::new(),
+            max_block,
+            folders: ripple_vst3::standard_folders(),
+            takes: Vec::new(),
+        };
+        (b, engine)
+    }
+
+    fn send(&mut self, c: Command) {
+        // The queue holds 16k commands and is drained every block; if it is ever full, the
+        // command is dropped and counted, as the browser's engine does.
+        let _ = self.ctl.send(c);
+    }
+
+    /// Audio for clips; returns the id clips use.
+    pub fn add_sample(&mut self, left: Vec<f32>, right: Vec<f32>) -> u32 {
+        let id = self.next_sample;
+        self.next_sample += 1;
+        self.samples.insert(id, Arc::new(Sample::new(left, right)));
+        id
+    }
+
+    /// Frees what the engine has let go of. Call it often (every UI frame).
+    pub fn collect(&mut self) {
+        self.ctl.collect();
+    }
+
+    /// Handles one message from the page; some have an answer.
+    pub fn handle(&mut self, m: Msg) -> Option<Value> {
+        match m {
+            Msg::Clip {
+                track,
+                clip,
+                sample,
+                start,
+                offset,
+                len,
+                gain,
+                fade_in,
+                fade_out,
+            } => {
+                let s = self.samples.get(&sample).cloned()?;
+                self.send(Command::AddClip {
+                    track,
+                    clip: Clip {
+                        id: clip,
+                        start: frames(start),
+                        offset: frames(offset),
+                        len: frames(len),
+                        gain,
+                        fade_in: fade_in.max(0.0) as u32,
+                        fade_out: fade_out.max(0.0) as u32,
+                        sample: s,
+                    },
+                });
+            }
+            Msg::Free { sample } => {
+                self.samples.remove(&sample);
+            }
+            Msg::Remove { track, clip } => self.send(Command::RemoveClip { track, id: clip }),
+            Msg::Move { track, clip, start } => self.send(Command::MoveClip {
+                track,
+                id: clip,
+                start: frames(start),
+            }),
+            Msg::Clear => self.send(Command::RemoveAllClips),
+            Msg::Play => self.send(Command::Play),
+            Msg::Stop => self.send(Command::Stop),
+            Msg::Seek { frame, seq } => {
+                self.seq = seq;
+                self.send(Command::Seek(frames(frame)));
+            }
+            Msg::Master { gain } => self.send(Command::SetMasterGain(gain)),
+            Msg::Gain { track, gain } => self.send(Command::SetTrackGain { track, gain }),
+            Msg::Pan { track, pan } => self.send(Command::SetTrackPan { track, pan }),
+            Msg::Mute { track, on } => self.send(Command::SetTrackMute { track, mute: on }),
+            Msg::Solo { track, on } => self.send(Command::SetTrackSolo { track, solo: on }),
+            Msg::Input {
+                track,
+                channel,
+                stereo,
+            } => {
+                let input = channel.filter(|c| *c >= 0).map(|c| TrackInput {
+                    channel: c as u16,
+                    stereo,
+                });
+                self.send(Command::SetTrackInput { track, input });
+            }
+            Msg::Arm { track, on } => self.send(Command::SetTrackArm { track, arm: on }),
+            Msg::Monitor { track, mode } => {
+                let monitor = match mode.as_str() {
+                    "in" => Monitor::In,
+                    "off" => Monitor::Off,
+                    _ => Monitor::Auto,
+                };
+                self.send(Command::SetTrackMonitor { track, monitor });
+            }
+            Msg::Record { on } => self.send(Command::SetRecording(on)),
+            Msg::Offset { frames: f } => self.ctl.set_record_offset(frames(f)),
+            Msg::Loop { start, end } => self.send(Command::SetLoop(
+                (end > start).then_some((frames(start), frames(end))),
+            )),
+            Msg::Tempo { bpm, beats, offset } => self.send(Command::SetTempo {
+                bpm,
+                beats,
+                offset: frames(offset),
+            }),
+            Msg::Metronome { on } => self.send(Command::SetMetronome(on)),
+            Msg::Countin { frames: f } => self.send(Command::SetCountIn(frames(f))),
+            Msg::Fx {
+                track,
+                sends,
+                eq,
+                comp,
+            } => {
+                for (send, amount) in sends.unwrap_or_default().into_iter().enumerate() {
+                    self.send(Command::SetTrackSend {
+                        track,
+                        send,
+                        amount,
+                    });
+                }
+                if let Some(e) = eq {
+                    let eq = EqSettings {
+                        on: e.on,
+                        cut: e.cut,
+                        low_freq: e.low_freq,
+                        low_db: e.low,
+                        mid_freq: e.mid_freq,
+                        mid_db: e.mid,
+                        mid_q: e.mid_q,
+                        high_freq: e.high_freq,
+                        high_db: e.high,
+                    };
+                    self.send(Command::SetTrackEq { track, eq });
+                }
+                if let Some(c) = comp {
+                    let comp = CompSettings {
+                        on: c.on,
+                        threshold_db: c.threshold,
+                        ratio: c.ratio,
+                        attack_ms: c.attack,
+                        release_ms: c.release,
+                        knee_db: c.knee,
+                        makeup_db: c.makeup,
+                    };
+                    self.send(Command::SetTrackComp { track, comp });
+                }
+            }
+            Msg::Returns { list } => {
+                for (ret, r) in list.into_iter().enumerate() {
+                    self.send(Command::SetReturnGain { ret, gain: r.gain });
+                    self.send(Command::SetReturnPan { ret, pan: r.pan });
+                    self.send(Command::SetReturnMute { ret, mute: r.mute });
+                    if let Some(v) = r.reverb {
+                        self.send(Command::SetReverb(ReverbSettings {
+                            size: v.size,
+                            damp: v.damp,
+                            width: v.width,
+                            predelay_ms: v.predelay,
+                        }));
+                    }
+                    if let Some(d) = r.delay {
+                        self.send(Command::SetDelay(DelaySettings {
+                            beats: d.beats,
+                            feedback: d.feedback,
+                            ping_pong: d.ping_pong,
+                            tone: d.tone,
+                        }));
+                    }
+                }
+            }
+            Msg::Midi {
+                track,
+                clip,
+                start,
+                len,
+                notes,
+            } => {
+                let notes = notes
+                    .iter()
+                    .map(|n| Note {
+                        start: frames(n[0]),
+                        len: frames(n[1]),
+                        pitch: n[2].clamp(0.0, 127.0) as u8,
+                        velocity: n[3].clamp(0.0, 1.0) as f32,
+                    })
+                    .collect();
+                let clip = MidiClip {
+                    id: clip,
+                    start: frames(start),
+                    len: frames(len),
+                    notes: Arc::new(Notes::new(notes)),
+                };
+                self.send(Command::AddMidiClip { track, clip });
+            }
+            Msg::Midiremove { track, clip } => {
+                self.send(Command::RemoveMidiClip { track, id: clip })
+            }
+            Msg::Midimove { track, clip, start } => self.send(Command::MoveMidiClip {
+                track,
+                id: clip,
+                start: frames(start),
+            }),
+            Msg::Instrument { track, synth } => self.send(Command::SetInstrument {
+                track,
+                synth: synth.map(|s| s.settings()),
+            }),
+            Msg::Note {
+                track,
+                pitch,
+                velocity,
+            } => {
+                if velocity > 0.0 {
+                    self.send(Command::NoteOn {
+                        track,
+                        pitch,
+                        velocity,
+                    });
+                } else {
+                    self.send(Command::NoteOff { track, pitch });
+                }
+            }
+            Msg::Takes { ref_ } => {
+                let more = self.ctl.take_recordings();
+                self.takes.extend(more);
+                return Some(json!({ "type": "takes", "ref": ref_, "count": self.takes.len() }));
+            }
+            Msg::Plugins => return Some(json!({ "type": "plugins", "list": self.plugin_list() })),
+            Msg::Plugin {
+                track,
+                slot,
+                path,
+                cid,
+                state,
+            } => {
+                return Some(match self.set_plugin(track, slot, path, cid, state) {
+                    Ok(v) => v,
+                    Err(e) => json!({ "type": "plugin", "track": track, "slot": slot, "error": e }),
+                });
+            }
+            Msg::Params { track, slot } => {
+                let list: Vec<Value> = self.plugins.get(&(track, slot)).map_or(Vec::new(), |p| {
+                    p.params()
+                        .into_iter()
+                        .map(|q| json!({ "id": q.id, "name": q.name, "units": q.units, "steps": q.steps, "default": q.default, "value": q.value, "text": p.param_text(q.id, q.value) }))
+                        .collect()
+                });
+                return Some(
+                    json!({ "type": "params", "track": track, "slot": slot, "list": list }),
+                );
+            }
+            Msg::Param {
+                track,
+                slot,
+                id,
+                value,
+            } => {
+                if let Some(p) = self.plugins.get(&(track, slot)) {
+                    p.set_param(id, value);
+                    return Some(
+                        json!({ "type": "param", "track": track, "slot": slot, "id": id, "text": p.param_text(id, value) }),
+                    );
+                }
+            }
+            Msg::State { track, slot } => {
+                let state = self.plugins.get(&(track, slot)).map(|p| p.state());
+                return Some(
+                    json!({ "type": "state", "track": track, "slot": slot, "state": state }),
+                );
+            }
+        }
+        None
+    }
+
+    /// The finished takes (ending any in progress), handed over once.
+    pub fn take_takes(&mut self) -> Vec<Recording> {
+        let more = self.ctl.take_recordings();
+        self.takes.extend(more);
+        std::mem::take(&mut self.takes)
+    }
+
+    /// How far recordings move earlier: the interface's round trip, in frames.
+    pub fn set_record_offset(&mut self, frames: u64) {
+        self.ctl.set_record_offset(frames);
+    }
+
+    fn module(&mut self, path: &str) -> Result<Arc<ripple_vst3::Module>, String> {
+        let p = PathBuf::from(path);
+        if let Some(m) = self.modules.get(&p) {
+            return Ok(m.clone());
+        }
+        let m = ripple_vst3::Module::load(&p).map_err(|e| e.to_string())?;
+        self.modules.insert(p, m.clone());
+        Ok(m)
+    }
+
+    fn plugin_list(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for path in ripple_vst3::find(&self.folders) {
+            let Some(path) = path.to_str().map(String::from) else {
+                continue;
+            };
+            match self.module(&path) {
+                Ok(m) => {
+                    for c in m.classes() {
+                        out.push(json!({
+                            "path": path, "cid": cid_hex(&c.cid), "name": c.name, "vendor": c.vendor,
+                            "categories": c.categories, "instrument": c.is_instrument(),
+                        }));
+                    }
+                }
+                Err(e) => out.push(json!({ "path": path, "error": e })),
+            }
+        }
+        out
+    }
+
+    fn set_plugin(
+        &mut self,
+        track: usize,
+        slot: i32,
+        path: Option<String>,
+        cid: Option<String>,
+        state: Option<Vec<u8>>,
+    ) -> Result<Value, String> {
+        if track >= self.tracks {
+            return Err("no such track".into());
+        }
+        let s = slot_of(slot).ok_or("no such slot")?;
+        let Some(path) = path else {
+            self.send(Command::SetPlugin {
+                track,
+                slot: s,
+                plugin: None,
+            });
+            self.plugins.remove(&(track, slot));
+            return Ok(json!({ "type": "plugin", "track": track, "slot": slot, "name": null }));
+        };
+        let module = self.module(&path)?;
+        let cid = match cid.as_deref().and_then(cid_of) {
+            Some(c) => c,
+            None => module
+                .classes()
+                .first()
+                .map(|c| c.cid)
+                .ok_or("the plug-in file holds no plug-in")?,
+        };
+        let (control, processor) = module
+            .instantiate(&cid, self.max_block)
+            .map_err(|e| e.to_string())?;
+        if let Some(st) = state.filter(|s| !s.is_empty()) {
+            control.set_state(&st).map_err(|e| e.to_string())?;
+        }
+        let name = control.info.name.clone();
+        let instrument = control.info.is_instrument();
+        self.send(Command::SetPlugin {
+            track,
+            slot: s,
+            plugin: Some(Box::new(processor)),
+        });
+        // The old control half goes after the engine has let go of its processor (collect()).
+        self.plugins.insert((track, slot), control);
+        Ok(
+            json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument }),
+        )
+    }
+
+    /// What the page shows: the worklet's `status` message.
+    pub fn status(&self) -> Value {
+        let st = self.ctl.status();
+        let mut peaks = Vec::with_capacity(self.tracks);
+        let mut reductions = Vec::with_capacity(self.tracks);
+        for t in 0..self.tracks {
+            peaks.push(st.take_track_peak(t));
+            reductions.push(st.take_track_reduction(t));
+        }
+        let master = st.take_master_peak();
+        json!({
+            "type": "status",
+            "position": st.position(),
+            "playing": st.playing(),
+            "counting": st.counting(),
+            "seq": self.seq,
+            "master": [master[0], master[1]],
+            "peaks": peaks,
+            "reductions": reductions,
+            "returns": [st.take_return_peak(0), st.take_return_peak(1)],
+        })
+    }
+}

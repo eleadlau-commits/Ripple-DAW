@@ -1,0 +1,93 @@
+//! The page's messages drive the engine as they do in the browser.
+
+use ripple_native::{config, Backend, Msg};
+use serde_json::json;
+
+fn msg(v: serde_json::Value) -> Msg {
+    serde_json::from_value(v).expect("a message the page sends")
+}
+
+#[test]
+fn a_clip_plays_and_the_status_reports_it() {
+    let (mut b, mut engine) = Backend::new(config(256));
+    let id = b.add_sample(vec![0.5; 48_000], vec![0.5; 48_000]);
+    for m in [
+        json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 48000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+        json!({ "type": "gain", "track": 0, "gain": 1 }),
+        json!({ "type": "pan", "track": 0, "pan": 0 }),
+        json!({ "type": "mute", "track": 0, "on": false }),
+        json!({ "type": "tempo", "bpm": 120, "beats": 4, "offset": 0 }),
+        json!({ "type": "play" }),
+    ] {
+        assert!(b.handle(msg(m)).is_none());
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..4 {
+        engine.process(&mut l, &mut r);
+    }
+    assert!(l[200] > 0.3, "{}", l[200]);
+    let s = b.status();
+    assert_eq!(s["position"], 1024);
+    assert_eq!(s["playing"], true);
+    assert!(s["peaks"][0].as_f64().unwrap() > 0.3);
+    assert!(s["master"][0].as_f64().unwrap() > 0.3);
+    b.handle(msg(json!({ "type": "seek", "frame": 0, "seq": 3 })));
+    assert_eq!(b.status()["seq"], 3);
+}
+
+#[test]
+fn every_message_the_page_sends_is_understood() {
+    let (mut b, mut engine) = Backend::new(config(128));
+    let synth = json!({ "osc1": "saw", "osc2": "square", "semis": 0, "cents": 7, "mix": 0.5, "sub": 0, "cutoff": 2000, "resonance": 0.2, "filterEnv": 0.5, "velocityFilter": 0.3, "amp": { "attack": 5, "decay": 200, "sustain": 0.7, "release": 300 }, "filter": { "attack": 5, "decay": 300, "sustain": 0.3, "release": 300 }, "gain": -6 });
+    for m in [
+        json!({ "type": "free", "sample": 9 }),
+        json!({ "type": "remove", "track": 0, "clip": 1 }),
+        json!({ "type": "move", "track": 0, "clip": 1, "start": 10 }),
+        json!({ "type": "clear" }),
+        json!({ "type": "stop" }),
+        json!({ "type": "master", "gain": 0.8 }),
+        json!({ "type": "solo", "track": 1, "on": true }),
+        json!({ "type": "input", "track": 1, "channel": 0, "stereo": true }),
+        json!({ "type": "input", "track": 1, "channel": -1 }),
+        json!({ "type": "arm", "track": 1, "on": true }),
+        json!({ "type": "monitor", "track": 1, "mode": "in" }),
+        json!({ "type": "record", "on": false }),
+        json!({ "type": "offset", "frames": 240 }),
+        json!({ "type": "loop", "start": 0, "end": 96000 }),
+        json!({ "type": "metronome", "on": true }),
+        json!({ "type": "countin", "frames": 0 }),
+        json!({ "type": "fx", "track": 0, "sends": [0.5, 0], "eq": { "on": true, "cut": 80, "lowFreq": 120, "low": 2, "midFreq": 1000, "mid": -3, "midQ": 1, "highFreq": 8000, "high": 1 }, "comp": { "on": true, "threshold": -18, "ratio": 4, "attack": 10, "release": 100, "knee": 6, "makeup": 2 } }),
+        json!({ "type": "returns", "list": [{ "gain": 1, "pan": 0, "mute": false, "reverb": { "size": 0.5, "damp": 0.5, "width": 1, "predelay": 10 } }, { "gain": 1, "pan": 0, "mute": false, "delay": { "beats": 0.75, "feedback": 0.4, "pingPong": true, "tone": 0.5 } }] }),
+        json!({ "type": "instrument", "track": 2, "synth": synth }),
+        json!({ "type": "midi", "track": 2, "clip": 4, "start": 0, "len": 48000, "notes": [[0, 4800, 60, 0.8]] }),
+        json!({ "type": "midimove", "track": 2, "clip": 4, "start": 100 }),
+        json!({ "type": "note", "track": 2, "pitch": 64, "velocity": 0.7 }),
+        json!({ "type": "note", "track": 2, "pitch": 64, "velocity": 0 }),
+        json!({ "type": "midiremove", "track": 2, "clip": 4 }),
+        json!({ "type": "instrument", "track": 2, "synth": null }),
+    ] {
+        b.handle(msg(m));
+    }
+    let (mut l, mut r) = (vec![0.0f32; 128], vec![0.0f32; 128]);
+    engine.process(&mut l, &mut r);
+    b.collect();
+    let t = b.handle(msg(json!({ "type": "takes", "ref": 7 }))).unwrap();
+    assert_eq!(t["ref"], 7);
+    // A plug-in slot that doesn't exist, or a file that isn't there, is an answer, not a crash.
+    let p = b
+        .handle(msg(
+            json!({ "type": "plugin", "track": 0, "slot": 9, "path": "x.vst3" }),
+        ))
+        .unwrap();
+    assert!(p["error"].is_string());
+    let p = b
+        .handle(msg(
+            json!({ "type": "plugin", "track": 0, "slot": 0, "path": "/no/such.vst3" }),
+        ))
+        .unwrap();
+    assert!(p["error"].is_string());
+    let p = b
+        .handle(msg(json!({ "type": "params", "track": 0, "slot": 0 })))
+        .unwrap();
+    assert_eq!(p["list"], json!([]));
+}

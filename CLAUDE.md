@@ -17,6 +17,9 @@ export WAV, FLAC, MP3.
 - `engine/` Rust workspace. `ripple-engine` is the engine (no I/O). `ripple-wasm` exposes it to
   the browser as plain C exports. `ripple-host` plays it through the audio interface. `ripple-vst3` hosts VST3
   plug-ins as engine plug-ins (`Command::SetPlugin`); `ripple-testplug` is the plug-in its tests load.
+  `ripple-native` is the desktop app's engine side (the page's engine messages, plug-ins, the audio
+  interface, shared with ripple-host); `ripple-desktop` is the Windows app (`ripple-lite.exe`: the
+  page in WebView2 on the native engine; `app/web/lite/native.js` is its side in the page).
 - `app/web/` the Lite app (`index.html`, `lite/`: song state, WebGL2 timeline, commands) and the
   engine's AudioWorklet. Served from the repo root so it can import `core/`.
 - `core/` the song format shared with Flowstate (the `DAW` repo). Never rename a field.

@@ -16,27 +16,13 @@
 //! While it plays it prints, once a second, how much of each audio callback the engine used and
 //! how many callbacks the driver reported as late (dropouts) and how often it asked for a reset.
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig};
-use ripple_engine::{
-    new, Clip, Command, Config, Controller, Engine, Input, Sample, TrackInput, SAMPLE_RATE,
-};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use cpal::traits::{DeviceTrait, HostTrait};
+use ripple_engine::{new, Clip, Command, Config, Controller, Sample, TrackInput, SAMPLE_RATE};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn host() -> cpal::Host {
-    #[cfg(feature = "asio")]
-    {
-        cpal::host_from_id(cpal::HostId::Asio).expect("ASIO is not available on this computer")
-    }
-    #[cfg(not(feature = "asio"))]
-    {
-        eprintln!("note: built without ASIO; using the default driver (development only)");
-        cpal::default_host()
-    }
-}
+use ripple_native::audio::{host, Audio, NO_DRIVER};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -54,10 +40,6 @@ fn main() {
 }
 
 type Res<T> = Result<T, String>;
-
-const NO_DRIVER: &str = "no ASIO driver found. Install your audio interface's own driver from its \
-maker's website (it includes ASIO), or ASIO4ALL (asio4all.org) for built-in sound, then run \
-`ripple-host devices` again";
 
 /// Lists the VST3 plug-ins in the standard folder (or the folders given).
 fn plugins(folders: &[String]) -> Res<()> {
@@ -263,69 +245,6 @@ fn tone(freq: f32, seconds: f64) -> Sample {
     Sample::new(data.clone(), data)
 }
 
-/// What the audio callbacks and the control loop share. Atomics only.
-#[derive(Default)]
-struct Shared {
-    callbacks: AtomicU64,
-    busy_ns: AtomicU64,
-    worst_ns: AtomicU64,
-    /// Callbacks the driver reported as overloaded (an audible dropout).
-    late: AtomicU64,
-    /// Times the driver asked for the stream to be reopened (ASIO reset/resync requests).
-    resets: AtomicU64,
-    /// Set by a reset request; the control loop reopens the device.
-    reopen: AtomicBool,
-    /// Blocks where the input had not arrived in time (or overflowed) and silence was used.
-    input_gaps: AtomicU64,
-    /// The interface's latencies as the driver reports them, in nanoseconds.
-    in_latency_ns: AtomicU64,
-    out_latency_ns: AtomicU64,
-}
-
-impl Shared {
-    fn error(&self, e: cpal::Error) {
-        match e.kind() {
-            ErrorKind::StreamInvalidated => {
-                self.resets.fetch_add(1, Ordering::Relaxed);
-                self.reopen.store(true, Ordering::Relaxed);
-            }
-            _ => {
-                self.late.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        eprintln!("audio: {e}");
-    }
-
-    /// Input plus output latency in frames: how far recordings move earlier.
-    fn record_offset(&self) -> u64 {
-        let ns = self.in_latency_ns.load(Ordering::Relaxed)
-            + self.out_latency_ns.load(Ordering::Relaxed);
-        ns * SAMPLE_RATE as u64 / 1_000_000_000
-    }
-}
-
-/// Holds the engine inside the output callback. When the stream is dropped (to reopen the
-/// device) the callback is dropped with it, on the control thread, and this sends the engine
-/// back so playback carries on where it was.
-struct Returning {
-    engine: Option<Engine>,
-    back: mpsc::Sender<Engine>,
-}
-
-impl Drop for Returning {
-    fn drop(&mut self) {
-        if let Some(e) = self.engine.take() {
-            let _ = self.back.send(e);
-        }
-    }
-}
-
-/// The open device: output, and input when recording.
-struct Streams {
-    _output: cpal::Stream,
-    _input: Option<cpal::Stream>,
-}
-
 fn run(o: Options) -> Res<()> {
     let mut samples: Vec<Sample> = match o.demo {
         Some(n) => (0..n)
@@ -388,11 +307,15 @@ fn run(o: Options) -> Res<()> {
     }
     ctl.send(Command::Play).map_err(|_| "queue full")?;
 
-    let host = host();
-    let device = pick_device(&host, o.device.as_deref())?;
-    let shared = Arc::new(Shared::default());
-    let (back_tx, back_rx) = mpsc::channel();
-    let mut streams = Some(open(&device, &o, engine, &shared, &back_tx)?);
+    let mut audio = Audio::start(
+        o.device.as_deref(),
+        ripple_native::audio::Options {
+            buffer: o.buffer,
+            record: o.record.is_some(),
+        },
+        engine,
+    )?;
+    let shared = audio.shared.clone();
 
     let budget_ns = o.buffer as f64 / SAMPLE_RATE as f64 * 1e9;
     let start = Instant::now();
@@ -400,13 +323,8 @@ fn run(o: Options) -> Res<()> {
     while start.elapsed().as_secs_f64() < o.seconds {
         std::thread::sleep(Duration::from_millis(50));
         ctl.collect();
-        if shared.reopen.swap(false, Ordering::Relaxed) {
-            drop(streams.take()); // the engine comes back through back_rx
-            let engine = back_rx
-                .recv_timeout(Duration::from_secs(2))
-                .map_err(|_| "the driver kept the engine after a reset")?;
-            println!("driver asked for a reset: reopening");
-            streams = Some(open(&device, &o, engine, &shared, &back_tx)?);
+        if audio.poll()? {
+            println!("driver asked for a reset: reopened");
         }
         if Instant::now() >= next_report {
             next_report += Duration::from_secs(1);
@@ -436,7 +354,7 @@ fn run(o: Options) -> Res<()> {
     }
     ctl.send(Command::Stop).map_err(|_| "queue full")?;
     std::thread::sleep(Duration::from_millis(100));
-    drop(streams);
+    drop(audio.stop());
     if record_track.is_some() {
         ctl.set_record_offset(shared.record_offset());
         save_takes(&mut ctl, &o, shared.record_offset())?;
@@ -495,225 +413,6 @@ fn write_wav(path: &std::path::Path, s: &Sample, stereo: bool) -> Res<()> {
         }
     }
     w.finalize().map_err(err)
-}
-
-/// The driver named (by part of its name), else the default, else the first there is.
-fn pick_device(host: &cpal::Host, name: Option<&str>) -> Res<cpal::Device> {
-    let devices: Vec<cpal::Device> = host.output_devices().map_err(|e| e.to_string())?.collect();
-    if devices.is_empty() {
-        return Err(NO_DRIVER.into());
-    }
-    let name_of = |d: &cpal::Device| {
-        d.description()
-            .map(|x| x.name().to_string())
-            .unwrap_or_default()
-    };
-    match name {
-        Some(want) => devices
-            .into_iter()
-            .find(|d| name_of(d).to_lowercase().contains(want))
-            .ok_or_else(|| {
-                format!("no driver named like \"{want}\"; `ripple-host devices` lists them")
-            }),
-        None => Ok(host
-            .default_output_device()
-            .unwrap_or_else(|| devices.into_iter().next().expect("not empty"))),
-    }
-}
-
-/// Opens the output (and, when recording, the input) at the standard rate and the asked buffer.
-fn open(
-    device: &cpal::Device,
-    o: &Options,
-    engine: Engine,
-    shared: &Arc<Shared>,
-    back: &mpsc::Sender<Engine>,
-) -> Res<Streams> {
-    let out_cfg = device.default_output_config().map_err(|e| e.to_string())?;
-    let out = StreamConfig {
-        channels: out_cfg.channels(),
-        sample_rate: SAMPLE_RATE,
-        buffer_size: BufferSize::Fixed(o.buffer),
-    };
-    let name = device
-        .description()
-        .map(|d| d.name().to_string())
-        .unwrap_or_default();
-
-    // The input reaches the output callback through a lock-free ring.
-    let mut input_parts = None;
-    if o.record.is_some() {
-        let in_cfg = device
-            .default_input_config()
-            .map_err(|e| format!("{name} has no inputs to record from: {e}"))?;
-        let cfg = StreamConfig {
-            channels: in_cfg.channels(),
-            sample_rate: SAMPLE_RATE,
-            buffer_size: BufferSize::Fixed(o.buffer),
-        };
-        input_parts = Some((in_cfg.sample_format(), cfg));
-    }
-    let in_channels = input_parts.as_ref().map_or(0, |(_, c)| c.channels as usize);
-    let (ring_tx, ring_rx) =
-        rtrb::RingBuffer::<f32>::new((o.buffer as usize * 8).max(8192) * in_channels.max(1));
-
-    println!(
-        "{name}: {} out{} at {SAMPLE_RATE} Hz, {} frame buffer ({:.2} ms), {:?}",
-        out.channels,
-        if in_channels > 0 {
-            format!(", {in_channels} in")
-        } else {
-            String::new()
-        },
-        o.buffer,
-        o.buffer as f64 / SAMPLE_RATE as f64 * 1e3,
-        out_cfg.sample_format()
-    );
-
-    let holder = Returning {
-        engine: Some(engine),
-        back: back.clone(),
-    };
-    let output = match out_cfg.sample_format() {
-        SampleFormat::F32 => {
-            build_output::<f32>(device, &out, holder, in_channels, ring_rx, shared)
-        }
-        SampleFormat::I32 => {
-            build_output::<i32>(device, &out, holder, in_channels, ring_rx, shared)
-        }
-        SampleFormat::I16 => {
-            build_output::<i16>(device, &out, holder, in_channels, ring_rx, shared)
-        }
-        f => return Err(format!("unsupported sample format {f}")),
-    }?;
-    let input = match input_parts {
-        None => None,
-        Some((format, cfg)) => Some(match format {
-            SampleFormat::F32 => build_input::<f32>(device, &cfg, ring_tx, shared),
-            SampleFormat::I32 => build_input::<i32>(device, &cfg, ring_tx, shared),
-            SampleFormat::I16 => build_input::<i16>(device, &cfg, ring_tx, shared),
-            f => return Err(format!("unsupported input sample format {f}")),
-        }?),
-    };
-    if let Some(i) = &input {
-        i.play().map_err(|e| e.to_string())?;
-    }
-    output.play().map_err(|e| e.to_string())?;
-    Ok(Streams {
-        _output: output,
-        _input: input,
-    })
-}
-
-fn build_input<T>(
-    device: &cpal::Device,
-    config: &StreamConfig,
-    mut ring: rtrb::Producer<f32>,
-    shared: &Arc<Shared>,
-) -> Res<cpal::Stream>
-where
-    T: SizedSample,
-    f32: FromSample<T>,
-{
-    let s = shared.clone();
-    let e = shared.clone();
-    device
-        .build_input_stream::<T, _, _>(
-            *config,
-            move |data: &[T], info: &cpal::InputCallbackInfo| {
-                let ts = info.timestamp();
-                let lat = ts.callback.saturating_duration_since(ts.capture);
-                s.in_latency_ns
-                    .store(lat.as_nanos() as u64, Ordering::Relaxed);
-                if ring.slots() < data.len() {
-                    s.input_gaps.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                for &x in data {
-                    let _ = ring.push(<f32 as FromSample<T>>::from_sample_(x));
-                }
-            },
-            move |err| e.error(err),
-            None,
-        )
-        .map_err(|e| e.to_string())
-}
-
-fn build_output<T>(
-    device: &cpal::Device,
-    config: &StreamConfig,
-    mut holder: Returning,
-    in_channels: usize,
-    mut ring: rtrb::Consumer<f32>,
-    shared: &Arc<Shared>,
-) -> Res<cpal::Stream>
-where
-    T: SizedSample + FromSample<f32>,
-{
-    let channels = config.channels as usize;
-    // Allocated here, before audio starts; the callback only reuses them.
-    let max = holder
-        .engine
-        .as_ref()
-        .map_or(4096, |e| e.config().max_block)
-        * 4;
-    let mut left = vec![0.0f32; max];
-    let mut right = vec![0.0f32; max];
-    let mut planar = vec![0.0f32; max * in_channels.max(1)];
-    let s = shared.clone();
-    let e = shared.clone();
-    device
-        .build_output_stream::<T, _, _>(
-            *config,
-            move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
-                let start = Instant::now();
-                let ts = info.timestamp();
-                let lat = ts.playback.saturating_duration_since(ts.callback);
-                s.out_latency_ns
-                    .store(lat.as_nanos() as u64, Ordering::Relaxed);
-                let Some(engine) = holder.engine.as_mut() else {
-                    return;
-                };
-                let frames = (out.len() / channels).min(max);
-                // The input for this block, planar. Silence if it hasn't arrived.
-                let need = frames * in_channels;
-                let have = in_channels > 0 && ring.slots() >= need;
-                if in_channels > 0 {
-                    if have {
-                        for f in 0..frames {
-                            for c in 0..in_channels {
-                                planar[c * frames + f] = ring.pop().unwrap_or(0.0);
-                            }
-                        }
-                    } else {
-                        planar[..need].fill(0.0);
-                        s.input_gaps.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                let input = Input {
-                    data: &planar[..need],
-                    channels: in_channels,
-                    frames,
-                };
-                engine.process_with_input(input, &mut left[..frames], &mut right[..frames]);
-                for (i, frame) in out.chunks_mut(channels).take(frames).enumerate() {
-                    for (c, x) in frame.iter_mut().enumerate() {
-                        *x = T::from_sample(match c {
-                            0 => left[i],
-                            1 => right[i],
-                            _ => 0.0,
-                        });
-                    }
-                }
-                let ns = start.elapsed().as_nanos() as u64;
-                s.callbacks.fetch_add(1, Ordering::Relaxed);
-                s.busy_ns.fetch_add(ns, Ordering::Relaxed);
-                s.worst_ns.fetch_max(ns, Ordering::Relaxed);
-            },
-            move |err| e.error(err),
-            None,
-        )
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

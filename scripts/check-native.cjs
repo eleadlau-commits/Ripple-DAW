@@ -1,0 +1,90 @@
+// Opens Ripple Lite as the desktop app would (window.__RIPPLE_NATIVE__ and window.ipc), with a
+// stand-in for the native engine, and checks the page drives it: the sample song's audio goes
+// up as raw samples, clips and play go out as messages, status comes back and moves the
+// playhead, takes come down, and plug-in requests get their answers.
+// Usage: serve the repo root on :8765, then node scripts/check-native.cjs [url]
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+
+const url = process.argv[2] || 'http://localhost:8765/app/web/';
+
+(async () => {
+  const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => { if (m.type() === 'error' && !/GL Driver/.test(m.text())) errors.push(m.text()); });
+  let samples = 0;
+  await page.route('**/sample', async (route) => {
+    const body = route.request().postDataBuffer();
+    const frames = body.readUInt32LE(0);
+    assert.equal(body.length, 4 + 8 * frames, 'frames, left, right');
+    samples += 1;
+    await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ id: samples }) });
+  });
+  await page.route('**/takes', (route) => {
+    const n = 4800;
+    const b = Buffer.alloc(4 + 16 + 8 * n);
+    b.writeUInt32LE(1, 0);
+    b.writeUInt32LE(1, 4);
+    b.writeDoubleLE(48000, 8);
+    b.writeUInt32LE(n, 16);
+    for (let i = 0; i < 2 * n; i++) b.writeFloatLE(0.1 * Math.sin(i / 10), 20 + 4 * i);
+    return route.fulfill({ contentType: 'application/octet-stream', body: b });
+  });
+  await page.addInitScript(() => {
+    window.__RIPPLE_NATIVE__ = { buffer: 128 };
+    window.__sent = [];
+    let position = 0;
+    let playing = false;
+    // The stand-in engine: remembers messages, answers plug-in requests, sends status.
+    window.ipc = {
+      postMessage(text) {
+        const m = JSON.parse(text);
+        window.__sent.push(m);
+        if (m.type === 'play') playing = true;
+        if (m.type === 'stop') playing = false;
+        if (m.type === 'seek') { position = m.frame; window.__seq = m.seq; }
+        const answer = {
+          plugins: { type: 'plugins', list: [{ path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb', vendor: 'V', categories: 'Fx|Reverb', instrument: false }] },
+          plugin: { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb' },
+          params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
+        }[m.type];
+        if (answer) setTimeout(() => window.__ripple(answer), 5);
+      },
+    };
+    setInterval(() => {
+      if (playing) position += 1600;
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), returns: [0, 0] });
+    }, 33);
+  });
+  try {
+    await page.goto(`${url}?demo`);
+    await page.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
+    assert.equal(samples, 3, 'three recordings went up');
+    const sent = () => page.evaluate(() => window.__sent.map((m) => m.type));
+    assert.equal((await sent()).filter((t) => t === 'clip').length, 3);
+    assert.ok(await page.evaluate(() => ripple.engine.native), 'the native engine is in use');
+
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.engine.position() > 48000, null, { timeout: 5000 });
+    await page.keyboard.press('Space');
+    assert.ok((await sent()).includes('play') && (await sent()).includes('stop'));
+
+    const takes = await page.evaluate(() => ripple.engine.takes());
+    assert.equal(takes.takes[0].track, 1);
+    assert.equal(takes.takes[0].left.length, 4800);
+
+    const list = await page.evaluate(() => ripple.engine.plugins());
+    assert.equal(list[0].name, 'Verb');
+    const set = await page.evaluate(() => ripple.engine.setPlugin(0, 0, 'C:/x/Verb.vst3'));
+    assert.equal(set.name, 'Verb');
+    const params = await page.evaluate(() => ripple.engine.params(0, 0));
+    assert.equal(params[0].name, 'Mix');
+
+    assert.deepEqual(errors, []);
+    console.log('native: ok');
+  } finally {
+    await browser.close();
+  }
+})().catch((e) => { console.error(e); process.exit(1); });

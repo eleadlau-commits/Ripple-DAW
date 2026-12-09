@@ -68,6 +68,7 @@ jobs:
           python3 -m http.server 8765 >/dev/null 2>&1 &
           sleep 1
           node scripts/check-lite.cjs http://localhost:8765/app/web/ lite.png
+          node scripts/check-native.cjs http://localhost:8765/app/web/
       - uses: actions/upload-artifact@v4
         with:
           name: lite-screenshot
@@ -115,12 +116,14 @@ jobs:
           $root = $header.Directory.Parent.FullName
           Write-Host "ASIO SDK at $root"
           "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Build ripple-host with ASIO
-        run: cargo build --release -p ripple-host --features asio
+      - name: Build ripple-host and the desktop app with ASIO
+        run: cargo build --release -p ripple-host -p ripple-desktop --features ripple-host/asio,ripple-desktop/asio
       - uses: actions/upload-artifact@v4
         with:
           name: ripple-host-windows
-          path: engine/target/release/ripple-host.exe
+          path: |
+            engine/target/release/ripple-host.exe
+            engine/target/release/ripple-lite.exe
 
   release:
     # Every merge to main publishes the newest build, so it is always at
@@ -140,6 +143,11 @@ jobs:
           cd dist
           (cd ripple-lite-web && zip -qr ../ripple-lite-web.zip .)
           cp ripple-host-windows/ripple-host.exe ripple-host.exe
+          # The desktop app: ripple-lite.exe with the page beside it in web/.
+          mkdir -p ripple-lite-windows/web
+          cp ripple-host-windows/ripple-lite.exe ripple-lite-windows/
+          cp -r ripple-lite-web/. ripple-lite-windows/web/
+          (cd ripple-lite-windows && zip -qr ../ripple-lite-windows.zip .)
           ls -l
       - name: Release
         env:
@@ -148,10 +156,10 @@ jobs:
           tag="build-${{ github.run_number }}"
           hash=$(sha256sum dist/ripple-host.exe | cut -d' ' -f1)
           sha="${{ github.sha }}"
-          gh release create "$tag" dist/ripple-host.exe dist/ripple-lite-web.zip \
+          gh release create "$tag" dist/ripple-lite-windows.zip dist/ripple-host.exe dist/ripple-lite-web.zip \
             --repo "${{ github.repository }}" --target "$sha" --latest \
             --title "Ripple Lite build ${{ github.run_number }}" \
-            --notes "Built from ${sha:0:7}. ripple-host.exe: the Windows engine host (ASIO). ripple-lite-web.zip: the browser app; serve the folder and open app/web/. SHA-256 of ripple-host.exe: $hash"
+            --notes "Built from ${sha:0:7}. ripple-lite-windows.zip: Ripple Lite for Windows (unzip, run ripple-lite.exe; ASIO, VST3). ripple-host.exe: the Windows engine host (ASIO). ripple-lite-web.zip: the browser app; serve the folder and open app/web/. SHA-256 of ripple-host.exe: $hash"
 
   pages:
     # The browser app, live at https://eleadlau-commits.github.io/Ripple-DAW/ on every merge to

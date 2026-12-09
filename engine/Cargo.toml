@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ripple-engine", "crates/ripple-wasm", "crates/ripple-host", "crates/ripple-mp3", "crates/ripple-vst3", "crates/ripple-testplug"]
+members = ["crates/ripple-engine", "crates/ripple-wasm", "crates/ripple-host", "crates/ripple-mp3", "crates/ripple-vst3", "crates/ripple-testplug", "crates/ripple-native", "crates/ripple-desktop"]
 
 [workspace.package]
 version = "0.1.0"
