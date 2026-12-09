@@ -1319,3 +1319,17 @@ fn master_chain_limits_and_meters_the_output() {
     run(&mut e, 64);
     assert_eq!(c.status().loudness()[2], f32::NEG_INFINITY);
 }
+
+#[test]
+fn true_peak_finds_the_peak_between_samples() {
+    // A tone at a quarter of the sample rate, 45 degrees off: every sample sits at 0.707 of
+    // the wave's peak, which is 1.0 between them.
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let s: Vec<f32> = (0..48_000).map(|i| [h, h, -h, -h][i % 4]).collect();
+    let sample_peak = s.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!((sample_peak - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+    let tp = master::true_peak(&s, &s);
+    assert!((tp - 1.0).abs() < 0.03, "true peak {tp}");
+    let (lufs, tp2) = master::analyse(&s, &s);
+    assert!(lufs.is_finite() && (tp2 - tp).abs() < 1e-6);
+}

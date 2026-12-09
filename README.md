@@ -72,6 +72,13 @@ shows the master's EQ, glue compressor and limiter (look-ahead, brickwall at its
 the loudness of what leaves: momentary, short-term and integrated LUFS (ITU-R BS.1770 with
 gating, reset each time play starts) and the peak. Exports go through the same chain.
 
+**Export loudness:** pick a target in Export (-14 LUFS for streaming, -11 loud, -9 club, -16
+podcasts, -23 broadcast, or a -0.3 dB peak normalize). For a LUFS target Workspace switches the
+master limiter on and sets its drive, render by render, until the song measures the target with
+its true peak (4x oversampled) at or under -1 dBTP; the result is shown when it finishes. Tick
+"Make it the song's draft" and the export becomes the draft Flowstate plays on Home (saved
+with the song).
+
 **Sections:** Flowstate's sections (Intro, Verse...) show in the strip under the bar numbers.
 Click one to jump there, drag its mark to move it, double-click the strip to add one, and
 double-click a name to rename it (an empty name removes it). Tempo changes keep sections, and

@@ -291,11 +291,15 @@ const shot = process.argv[3];
     const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');
     await page.selectOption('#export-format', 'mp3-320');
+    await page.selectOption('#export-loudness', '-14');
+    await page.check('#export-draft');
     await page.click('#export-go');
     const file = await download;
     assert.match(file.suggestedFilename(), /^Demo song\.mp3$/);
     const ex = await page.evaluate(() => ripple.lastExport);
     assert.ok(ex.bytes > 10000 && ex.peak > 0.05, JSON.stringify(ex));
+    assert.ok(Math.abs(ex.lufs + 14) < 0.35 && 20 * Math.log10(ex.truePeak) <= -0.95, `mastered to -14 LUFS: ${JSON.stringify(ex)}`);
+    await page.waitForFunction(() => ripple.song.room.finished?.mime === 'audio/mpeg' && ripple.song.files[ripple.song.room.finished.media]);
 
     // A song handed over from Flowstate: a page on the same site opens Lite with ?from=flowstate
     // and answers its "ready" with the sample song's text.

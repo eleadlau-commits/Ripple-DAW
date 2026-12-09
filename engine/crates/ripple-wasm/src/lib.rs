@@ -50,6 +50,41 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    /// A finished render to measure (planar: left then right), and what was measured.
+    static ANALYSIS: RefCell<(Vec<f32>, [f32; 2])> = const { RefCell::new((Vec::new(), [0.0; 2])) };
+}
+
+/// Room for a render of `frames` to measure, planar (left, then right). Works without rl_init.
+#[no_mangle]
+pub extern "C" fn rl_analyse_ptr(frames: u32) -> usize {
+    ANALYSIS.with(|a| {
+        let mut a = a.borrow_mut();
+        a.0.clear();
+        a.0.resize(frames as usize * 2, 0.0);
+        a.0.as_mut_ptr() as usize
+    })
+}
+
+/// Measures the render written at `rl_analyse_ptr`: then `rl_analysed(0)` is its integrated
+/// loudness (LUFS, -inf if too quiet or short) and `rl_analysed(1)` its true peak (a gain).
+#[no_mangle]
+pub extern "C" fn rl_analyse() {
+    ANALYSIS.with(|a| {
+        let mut a = a.borrow_mut();
+        let n = a.0.len() / 2;
+        let (l, r) = a.0.split_at(n);
+        let (lufs, tp) = ripple_engine::master::analyse(l, r);
+        a.1 = [lufs, tp];
+        a.0 = Vec::new();
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_analysed(which: u32) -> f32 {
+    ANALYSIS.with(|a| a.borrow().1.get(which as usize).copied().unwrap_or(0.0))
+}
+
 fn with<R: Default>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| s.borrow_mut().as_mut().map(f).unwrap_or_default())
 }
@@ -1036,6 +1071,20 @@ mod tests {
         assert!(rl_loudness(2) <= 0.0 || rl_loudness(2).is_infinite());
         assert_eq!(rl_loudness_reset(), 0);
         assert_eq!(rl_limiter(0, 0.0, -1.0, 100.0), 0);
+
+        // Measuring a render: a second of a -20 dBFS tone in both channels is -20 LUFS.
+        let n = 48_000;
+        // SAFETY: room for n frames in each of two channels.
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(rl_analyse_ptr(n) as *mut f32, 2 * n as usize)
+        };
+        for (i, x) in buf.iter_mut().enumerate() {
+            let t = (i % n as usize) as f32 / 48_000.0;
+            *x = 0.1 * (std::f32::consts::TAU * 997.0 * t).sin();
+        }
+        rl_analyse();
+        assert!((rl_analysed(0) + 20.0).abs() < 0.2, "{}", rl_analysed(0));
+        assert!((rl_analysed(1) - 0.1).abs() < 0.01);
 
         // Automation: two points on track 0's fader, then taken off again.
         // SAFETY: two points, two f64 each.

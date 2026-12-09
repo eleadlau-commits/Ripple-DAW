@@ -755,14 +755,25 @@ async function runExport() {
       a.download = name;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-      const over = m.peak > 1 ? ' (it clipped: turn the master down or normalize)' : '';
-      toast(`Exported ${name}${over}`);
-      window.ripple.lastExport = { name, bytes: m.bytes.byteLength, peak: m.peak };
+      const over = m.peak > 1 ? ' (it clipped: turn the master down, or pick a loudness)' : '';
+      const loud = Number.isFinite(m.lufs) ? ` · ${m.lufs.toFixed(1)} LUFS, ${(20 * Math.log10(m.truePeak)).toFixed(1)} dBTP` : '';
+      toast(`Exported ${name}${loud}${over}`);
+      window.ripple.lastExport = { name, bytes: m.bytes.byteLength, peak: m.peak, lufs: m.lufs, truePeak: m.truePeak };
+      if (draft) makeDraft(m.bytes, m.mime, name, (end - start));
       closeExport();
     }
   };
-  worker.postMessage({ wasm: engine.wasm, job, format: { kind, bits: Number(bits) }, normalize: $('export-normalize').checked }, transfer);
+  const loudness = $('export-loudness').value;
+  const target = loudness === 'none' ? { kind: 'none' } : loudness === 'peak' ? { kind: 'peak' } : { kind: 'lufs', lufs: Number(loudness), truePeak: -1 };
+  const draft = $('export-draft').checked;
+  worker.postMessage({ wasm: engine.wasm, job, format: { kind, bits: Number(bits) }, target }, transfer);
 }
+// The export becomes the song's draft: Flowstate's "finished track", played from its pane on Home.
+async function makeDraft(bytes, mime, name, seconds) {
+  const media = await song.addFile(bytes, mime);
+  await change('Make the draft', (w, r) => L.setDraft(w, r, { media, mime, seconds, name }));
+}
+
 $('export-go').onclick = runExport;
 $('export-cancel').onclick = closeExport;
 $('export-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') closeExport(); if (e.key === 'Enter' && !$('export-go').disabled) runExport(); });
