@@ -1,0 +1,12 @@
+[package]
+name = "ripple-mp3"
+description = "MP3 export for the browser: rusty_mp3 (pure Rust, Apache-2.0) behind plain C exports."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rusty_mp3 = "1.2"

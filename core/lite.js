@@ -4,6 +4,7 @@
 //   room.tracks  [{ lane, name?, color?, gain?, pan?, mute?, solo? }]   only lanes someone changed
 //   room.tempo   { bpm, beats, startOffset }                           seconds stay the stored unit
 //   room.loop    { start, end, on }                                    seconds; the loop brace
+//   room.master  { gain }                                              linear, 0 to 4
 //   memo item    trim: { start, end } (seconds into the take), fade: { in, out } (seconds), gain
 //
 // A Flowstate recording on the time scale (a memo with `at` set) is a clip; its `lane` is its
@@ -139,6 +140,18 @@ export function setLoop(world, roomId, changes) {
   updateRoom(world, roomId, { loop: { start, end, on: !!next.on && end > start } });
   return loopOf(roomOf(world, roomId));
 }
+
+export const masterOf = (room) => ({ gain: clamp(num(room?.master?.gain, 1), 0, 4) });
+
+export function setMaster(world, roomId, { gain }) {
+  if (!roomOf(world, roomId)) return null;
+  updateRoom(world, roomId, { master: { gain: clamp(num(gain, 1), 0, 4) } });
+  return masterOf(roomOf(world, roomId));
+}
+
+// Gain in decibels and back. Silence is -Infinity dB.
+export const toDb = (g) => (g > 0 ? 20 * Math.log10(g) : -Infinity);
+export const fromDb = (db) => (db <= -70 ? 0 : 10 ** (db / 20));
 
 // A copy of a clip placed at `at` on `lane` (both optional). It shares the original's audio.
 export function copyClip(world, itemId, { at, lane } = {}, now = Date.now()) {

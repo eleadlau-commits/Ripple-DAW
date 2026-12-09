@@ -160,3 +160,15 @@ test('dragging an edge trims without moving the audio', () => {
   c = L.clipsOf(w, room.id).find((x) => x.id === a.id);
   assert.equal(c.len, 10);
 });
+
+test('master gain and decibels', () => {
+  const { w, room } = song();
+  assert.deepEqual(L.masterOf(M.roomOf(w, room.id)), { gain: 1 });
+  L.setMaster(w, room.id, { gain: 9 });
+  assert.deepEqual(L.masterOf(M.roomOf(w, room.id)), { gain: 4 }, 'at most +12 dB');
+  assert.equal(L.toDb(1), 0);
+  assert.equal(Math.round(L.toDb(0.5) * 100) / 100, -6.02);
+  assert.equal(L.toDb(0), -Infinity);
+  assert.equal(L.fromDb(-80), 0);
+  assert.ok(Math.abs(L.fromDb(6) - 1.995) < 1e-3);
+});

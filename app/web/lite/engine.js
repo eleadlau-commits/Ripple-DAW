@@ -28,6 +28,7 @@ export class EngineLink {
       }),
       this.ctx.audioWorklet.addModule(`${base}engine-worklet.js`),
     ]);
+    this.wasm = wasm; // kept for offline renders (exports)
     this.node = new AudioWorkletNode(this.ctx, 'ripple-engine', {
       numberOfInputs: 1,
       outputChannelCount: [2],
@@ -151,6 +152,7 @@ export class EngineLink {
   tempo(bpm, beats, offset) { this.send({ type: 'tempo', bpm, beats, offset }); }
   metronome(on) { this.send({ type: 'metronome', on }); }
   countIn(frames) { this.send({ type: 'countin', frames }); }
+  master(gain) { this.send({ type: 'master', gain }); }
   trackInput(lane, channel, stereo = false) { this.send({ type: 'input', track: lane, channel, stereo }); }
   arm(lane, on) { this.send({ type: 'arm', track: lane, on }); }
   monitor(lane, mode) { this.send({ type: 'monitor', track: lane, mode }); }

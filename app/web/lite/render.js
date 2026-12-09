@@ -1,0 +1,104 @@
+// Renders a song offline through the same engine that plays it (ripple_wasm), faster than real
+// time, then encodes it. Used by export-worker.js; plain functions so Node can test it.
+//
+// job = {
+//   tracks:  [{ lane, gain, pan, mute, solo }],
+//   samples: [{ left: Float32Array, right: Float32Array }],
+//   clips:   [{ track, sample (index), start, offset, len, gain, fadeIn, fadeOut }]   frames
+//   master:  gain,
+//   start, end: frames to render,
+// }
+
+import { flacEncode, quantise } from './flac.js';
+import { wavFloat32, wavPcm } from './wav.js';
+
+const BLOCK = 4096;
+
+export function render(wasm, job, progress = () => {}) {
+  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+  const tracks = Math.max(1, ...job.tracks.map((t) => t.lane + 1), ...job.clips.map((c) => c.track + 1));
+  const perTrack = Math.max(1, ...countBy(job.clips.map((c) => c.track)));
+  w.rl_init(BLOCK, tracks, perTrack);
+  const view = (ptr, n) => new Float32Array(w.memory.buffer, ptr, n);
+  const drain = () => w.rl_process(0); // applies queued commands without making audio
+
+  const ids = job.samples.map((s) => {
+    const id = w.rl_sample_new(s.left.length);
+    view(w.rl_sample_ptr(id, 0), s.left.length).set(s.left);
+    view(w.rl_sample_ptr(id, 1), s.right.length).set(s.right);
+    w.rl_sample_commit(id);
+    return id;
+  });
+  let sent = 0;
+  const sendCmd = (fn) => { fn(); if (++sent % 1000 === 0) drain(); };
+  job.clips.forEach((c, i) => sendCmd(() => w.rl_clip_add(c.track, i + 1, ids[c.sample], c.start, c.offset, c.len, c.gain, c.fadeIn, c.fadeOut)));
+  for (const t of job.tracks) {
+    sendCmd(() => w.rl_track_gain(t.lane, t.gain));
+    sendCmd(() => w.rl_track_pan(t.lane, t.pan));
+    sendCmd(() => w.rl_track_mute(t.lane, t.mute ? 1 : 0));
+    sendCmd(() => w.rl_track_solo(t.lane, t.solo ? 1 : 0));
+  }
+  w.rl_master_gain(job.master ?? 1);
+  w.rl_seek(job.start);
+  w.rl_play();
+
+  const total = Math.max(0, job.end - job.start);
+  const left = new Float32Array(total), right = new Float32Array(total);
+  // The engine ramps gains across a block when they change. Its gains start at zero, so a
+  // one-frame first block reaches full level on the very first frame: no fade-in on the export.
+  let done = 0;
+  while (done < total) {
+    const n = Math.min(done === 0 ? 1 : BLOCK, total - done);
+    w.rl_process(n);
+    left.set(view(w.rl_out_ptr(0), n), done);
+    right.set(view(w.rl_out_ptr(1), n), done);
+    done += n;
+    if (done % (BLOCK * 64) < BLOCK) progress(done / total);
+  }
+  progress(1);
+  return { left, right };
+}
+
+function countBy(list) {
+  const m = new Map();
+  for (const x of list) m.set(x, (m.get(x) || 0) + 1);
+  return [...m.values()];
+}
+
+export function peakOf(left, right) {
+  let p = 0;
+  for (let i = 0; i < left.length; i++) p = Math.max(p, Math.abs(left[i]), Math.abs(right[i]));
+  return p;
+}
+
+// Scales to a peak of -0.3 dBFS.
+export function normalize(left, right) {
+  const p = peakOf(left, right);
+  if (!p) return;
+  const g = 10 ** (-0.3 / 20) / p;
+  for (let i = 0; i < left.length; i++) { left[i] *= g; right[i] *= g; }
+}
+
+// MP3 through ripple_mp3.wasm (rusty_mp3, pure Rust, Apache-2.0): 48 kHz CBR at `kbps`.
+export function encodeMp3(mp3wasm, left, right, kbps) {
+  const m = new WebAssembly.Instance(new WebAssembly.Module(mp3wasm), {}).exports;
+  const n = left.length;
+  const at = m.mp3_input(n); // may grow memory: take the buffer after
+  const input = new Float32Array(m.memory.buffer, at, 2 * n);
+  for (let i = 0; i < n; i++) { input[2 * i] = left[i]; input[2 * i + 1] = right[i]; }
+  const len = m.mp3_encode(n, kbps);
+  if (len < 0) throw new Error('the MP3 encoder failed');
+  const bytes = new Uint8Array(m.memory.buffer, m.mp3_output(), len).slice();
+  m.mp3_free();
+  return bytes;
+}
+
+// format: { kind: 'wav' | 'flac' | 'mp3', bits: 16 | 24 | 32 (32 is float, WAV only), or kbps
+// for MP3 }. MP3 needs the encoder module's bytes.
+export function encode(left, right, format, mp3wasm) {
+  if (format.kind === 'mp3') return { bytes: encodeMp3(mp3wasm, left, right, format.bits), mime: 'audio/mpeg', ext: 'mp3' };
+  if (format.kind === 'wav' && format.bits === 32) return { bytes: wavFloat32(left, right), mime: 'audio/wav', ext: 'wav' };
+  const l = quantise(left, format.bits), r = quantise(right, format.bits);
+  if (format.kind === 'flac') return { bytes: flacEncode(l, r, format.bits), mime: 'audio/flac', ext: 'flac' };
+  return { bytes: wavPcm(l, r, format.bits), mime: 'audio/wav', ext: 'wav' };
+}

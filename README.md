@@ -4,7 +4,7 @@ A DAW built to Ableton's standard: a Rust audio engine that runs natively on Win
 WebAssembly in the browser, with Ripple Flowstate (the songwriting workspace in the `DAW` repo)
 sharing its song format.
 
-**Status: M3, editing.** Lite opens a Flowstate song (`.briktion`) as tracks on a time
+**Status: M4, mix and export.** Lite opens a Flowstate song (`.briktion`) as tracks on a time
 scale, drawn on the GPU, and plays it through the engine. Clips drag between tracks and along the
 beat grid; tracks mute and solo; everything undoes; Save writes a file Flowstate opens again.
 Every action has a key and is in the command palette (Ctrl+K).
@@ -57,10 +57,12 @@ from Flowstate or audio files onto the tracks. The M0 engine check page is `app/
 | = / - / 0 | Zoom in / out / to fit |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
 | Ctrl+O, Ctrl+S, Ctrl+I | Open, save, add audio |
+| Ctrl+Shift+R | Export audio: WAV (16/24/32-bit float), FLAC (16/24), MP3 (320/192) |
 | Ctrl+K | All commands |
 
 Wheel scrolls, Shift+wheel scrolls sideways, Ctrl+wheel zooms; Alt while dragging turns off snapping.
-Drag a clip's edges to trim it and the small squares at its top corners to fade it. Shift-click
+Drag a track's volume or pan box (or the master's, top right) up and down; Shift is finer and
+double-click resets. Drag a clip's edges to trim it and the small squares at its top corners to fade it. Shift-click
 or drag a box to select several; Alt+Shift-drag copies. Drag in the ruler's top strip to set the
 loop; click inside the loop to switch it on or off.
 
@@ -74,7 +76,7 @@ cargo run --release -p ripple-engine --example bench
 cargo build --release -p ripple-host --features asio   # Windows; needs Visual Studio and LLVM
 cd ..
 scripts/build-web.sh && node app/web/worklet.test.mjs
-node --test core/tests/*.test.js app/web/lite/view.test.mjs app/web/lite/wav.test.mjs
+node --test core/tests/*.test.js app/web/lite/*.test.mjs
 node scripts/check-lite.cjs                  # headless browser check; serve the repo root on :8765 first
 ```
 
