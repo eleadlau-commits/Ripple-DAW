@@ -8,10 +8,10 @@
 //! uses the system's default driver, which is for development only.
 //!
 //! While it plays it prints, once a second, how much of each audio callback the engine used and
-//! how many callbacks the driver reported as late.
+//! how many callbacks the driver reported as late (dropouts) and how often it asked for a reset.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig};
+use cpal::{BufferSize, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig};
 use ripple_engine::{new, Clip, Command, Config, Controller, Sample, SAMPLE_RATE};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -163,7 +163,11 @@ struct Timing {
     callbacks: AtomicU64,
     busy_ns: AtomicU64,
     worst_ns: AtomicU64,
+    /// Callbacks the driver reported as overloaded (an audible dropout).
     late: AtomicU64,
+    /// Times the driver asked for the stream to be reopened (ASIO reset/resync requests). Not a
+    /// dropout by itself; the app layer reopens the device on these.
+    resets: AtomicU64,
 }
 
 fn play(args: &[String]) -> Res<()> {
@@ -269,7 +273,10 @@ where
                 t.worst_ns.fetch_max(ns, Ordering::Relaxed);
             },
             move |e| {
-                timing.late.fetch_add(1, Ordering::Relaxed);
+                match e.kind() {
+                    ErrorKind::StreamInvalidated => timing.resets.fetch_add(1, Ordering::Relaxed),
+                    _ => timing.late.fetch_add(1, Ordering::Relaxed),
+                };
                 eprintln!("audio: {e}");
             },
             None,
@@ -288,11 +295,12 @@ fn report(ctl: &mut Controller, timing: &Timing, buffer: u32, seconds: f64) {
         let worst = timing.worst_ns.swap(0, Ordering::Relaxed) as f64;
         let [l, r] = ctl.status().take_master_peak();
         println!(
-            "{:>6.1}s  load {:>5.1}%  worst {:>5.1}%  late {}  peak L {:.2} R {:.2}",
+            "{:>6.1}s  load {:>5.1}%  worst {:>5.1}%  late {}  resets {}  peak L {:.2} R {:.2}",
             ctl.status().position() as f64 / SAMPLE_RATE as f64,
             mean / budget_ns * 100.0,
             worst / budget_ns * 100.0,
             timing.late.load(Ordering::Relaxed),
+            timing.resets.load(Ordering::Relaxed),
             l,
             r
         );
