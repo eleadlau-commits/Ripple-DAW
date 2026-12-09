@@ -33,6 +33,14 @@ ripple-host record --input 1-2 --demo 4 --seconds 30       stereo pair 1-2 over 
 
 Takes are saved as 48 kHz 32-bit float WAV, moved earlier by the interface's reported latency.
 
+```
+ripple-host plugins                                       the VST3 plug-ins installed
+ripple-host play --demo 8 --fx "valhalla"                 8 tracks, each through that effect
+```
+
+VST3 plug-ins are found in `C:\Program Files\Common Files\VST3`; `--fx` takes part of a name
+and can be given up to four times (one insert each).
+
 **Browser (the Lite app):** live at https://eleadlau-commits.github.io/Ripple-DAW/ (every merge
 to `main` publishes it). In Flowstate, **Open in Lite** in a song's top bar opens it here with the
 song's recordings as clips (`?from=flowstate`, see `app/web/lite/handoff.js`). To run it locally,

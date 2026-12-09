@@ -1,0 +1,12 @@
+[package]
+name = "ripple-vst3"
+description = "Hosts VST3 plug-ins (the standard setup's only plug-in format) as ripple-engine plug-ins."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ripple-engine = { path = "../ripple-engine" }
+vst3 = "0.3"
+libloading = "0.8"
+rtrb = "0.3"

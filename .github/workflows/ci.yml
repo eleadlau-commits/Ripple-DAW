@@ -97,6 +97,8 @@ jobs:
           workspaces: engine
       - name: Engine tests
         run: cargo test -p ripple-engine
+      - name: VST3 host tests (hosts the test plug-in as a Windows DLL)
+        run: cargo test -p ripple-vst3
       - name: Speed gate (release)
         run: cargo test --release -p ripple-engine --test benchmark -- --nocapture
       - name: Fetch the ASIO SDK

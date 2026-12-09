@@ -13,6 +13,7 @@ asio = ["cpal/asio"]
 
 [dependencies]
 ripple-engine = { path = "../ripple-engine" }
+ripple-vst3 = { path = "../ripple-vst3" }
 cpal = "0.18"
 hound = "3.5"
 rtrb = "0.3"
