@@ -946,3 +946,174 @@ fn notes_sort_and_drop_empty_ones() {
     let notes = Notes::new(vec![n(50, 10), n(10, 0), n(5, 3)]);
     assert_eq!(notes.as_slice(), &[n(5, 3), n(50, 10)]);
 }
+
+type Heard = Arc<std::sync::Mutex<Vec<(u64, NoteEvent)>>>;
+
+/// A plug-in for tests: adds `dc` to every frame, and records each note with its block's start.
+struct Probe {
+    dc: f32,
+    frame: u64,
+    notes: Heard,
+    released: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Plugin for Probe {
+    fn process(
+        &mut self,
+        _: &Transport,
+        events: &[NoteEvent],
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        for e in events {
+            self.notes
+                .lock()
+                .unwrap()
+                .push((self.frame + e.at as u64, *e));
+        }
+        for x in left.iter_mut().chain(right.iter_mut()) {
+            *x += self.dc;
+        }
+        self.frame += left.len() as u64;
+    }
+    fn release_all(&mut self) {
+        self.released.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn probe(dc: f32) -> (Box<dyn Plugin>, Heard, Arc<std::sync::atomic::AtomicU32>) {
+    let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let released = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let p = Probe {
+        dc,
+        frame: 0,
+        notes: notes.clone(),
+        released: released.clone(),
+    };
+    (Box::new(p), notes, released)
+}
+
+#[test]
+fn an_insert_changes_the_track_and_goes_back_when_replaced() {
+    let (mut e, mut c) = small();
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, constant(48_000, 0.25)),
+    })
+    .unwrap();
+    let (p, _, _) = probe(0.25);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(p),
+    })
+    .unwrap();
+    c.send(Command::SetTrackPan { track: 0, pan: 0.0 }).unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 2048);
+    let centre = pan_gains(1.0, 0.0)[0];
+    assert!(
+        approx(l[2000], 0.5 * centre),
+        "0.25 + 0.25 through the centre pan: {}",
+        l[2000]
+    );
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: None,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 512);
+    assert!(approx(l[500], 0.25 * centre));
+    assert_eq!(c.collect(), 1, "the plug-in came back to be freed");
+}
+
+#[test]
+fn a_player_gets_timeline_and_live_notes_in_place_of_the_synth() {
+    let (mut e, mut c) = small();
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    let (p, notes, released) = probe(0.0);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Instrument,
+        plugin: Some(p),
+    })
+    .unwrap();
+    let note = Note {
+        start: 100,
+        len: 1000,
+        pitch: 69,
+        velocity: 1.0,
+    };
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: midi_clip(1, 1000, 4000, vec![note]),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 4000);
+    assert!(l.iter().all(|x| *x == 0.0), "the synth stays quiet");
+    let got: Vec<(u64, bool, u8)> = notes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(t, n)| (*t, n.on, n.pitch))
+        .collect();
+    assert_eq!(got, vec![(1100, true, 69), (2100, false, 69)]);
+    c.send(Command::Stop).unwrap();
+    run(&mut e, 128);
+    assert!(released.load(Ordering::Relaxed) >= 1, "stop lets notes go");
+    // A live note on the armed track arrives at the start of the next block.
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: true,
+    })
+    .unwrap();
+    c.send(Command::NoteOn {
+        track: 0,
+        pitch: 60,
+        velocity: 0.5,
+    })
+    .unwrap();
+    run(&mut e, 128);
+    let last = *notes.lock().unwrap().last().unwrap();
+    assert_eq!((last.1.on, last.1.pitch, last.1.at), (true, 60, 0));
+}
+
+#[test]
+fn a_plugin_for_a_missing_slot_is_refused_and_handed_back() {
+    let (mut e, mut c) = small();
+    let (p, _, _) = probe(0.0);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(INSERTS),
+        plugin: Some(p),
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert_eq!(c.status().refused(), 1);
+    assert_eq!(c.collect(), 1);
+}
+
+#[test]
+fn transport_counts_quarter_notes_from_bar_one() {
+    let t = Transport {
+        playing: true,
+        position: 48_000 * 3,
+        bpm: 120.0,
+        beats: 4,
+        offset: 48_000,
+    };
+    assert!(
+        approx(t.quarters() as f32, 4.0),
+        "two seconds past bar one at 120 bpm"
+    );
+    assert!(approx(t.bar_start() as f32, 4.0));
+    let early = Transport { position: 0, ..t };
+    assert!(approx(early.quarters() as f32, -2.0));
+    assert!(approx(early.bar_start() as f32, -4.0));
+}

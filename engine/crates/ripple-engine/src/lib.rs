@@ -159,19 +159,93 @@ enum Garbage {
     Sample(Arc<Sample>),
     #[allow(dead_code)]
     Notes(Arc<Notes>),
+    #[allow(dead_code)]
+    Plugin(Box<dyn Plugin>),
 }
 
 /// A note starting or ending inside a block.
-#[derive(Debug, Clone, Copy)]
-struct NoteEvent {
-    at: u32,
-    on: bool,
-    pitch: u8,
-    velocity: f32,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoteEvent {
+    /// The frame inside the block.
+    pub at: u32,
+    pub on: bool,
+    pub pitch: u8,
+    /// 0..1.
+    pub velocity: f32,
+}
+
+/// Effects each track can hold after its instrument, before the built-in EQ and compressor.
+pub const INSERTS: usize = 4;
+
+/// A plug-in on a track: a VST3 in the desktop app, or anything else that makes or changes
+/// audio. It is made and dropped on the control side and handed over with
+/// [`Command::SetPlugin`]; [`Plugin::process`] runs on the audio thread, so it must not
+/// allocate, lock or block there (a plug-in the engine lets go of goes back to the controller).
+pub trait Plugin: Send {
+    /// Processes one block in place. `events` are the block's notes in time order (empty for an
+    /// effect).
+    fn process(
+        &mut self,
+        transport: &Transport,
+        events: &[NoteEvent],
+        left: &mut [f32],
+        right: &mut [f32],
+    );
+    /// Lets go of every held note (the transport stopped, jumped or looped).
+    fn release_all(&mut self) {}
+    /// Whether it may still sound with nothing coming in (a release, a reverb tail). An
+    /// instrument track keeps running while this is true.
+    fn sounding(&self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for dyn Plugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Plugin")
+    }
+}
+
+/// Where the song is, for plug-ins that follow it (tempo-synced delays, arpeggiators).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transport {
+    pub playing: bool,
+    /// The timeline frame at the block's start.
+    pub position: u64,
+    pub bpm: f64,
+    /// Beats in a bar (the time signature's top; the beat is a quarter note).
+    pub beats: u32,
+    /// The frame where bar one starts.
+    pub offset: u64,
+}
+
+impl Transport {
+    /// The position in quarter notes from bar one (negative before it).
+    pub fn quarters(&self) -> f64 {
+        (self.position as f64 - self.offset as f64) * self.bpm / (60.0 * SAMPLE_RATE as f64)
+    }
+
+    /// Where the current bar starts, in quarter notes from bar one.
+    pub fn bar_start(&self) -> f64 {
+        let beats = self.beats.max(1) as f64;
+        (self.quarters() / beats).floor() * beats
+    }
+}
+
+/// Where a plug-in goes on a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// Plays the track's notes in place of the built-in synth (the track must be an instrument
+    /// track).
+    Instrument,
+    /// One of the [`INSERTS`] effects, in order.
+    Insert(usize),
 }
 
 /// The most note events one track can have in one block.
 const EVENTS: usize = 1024;
+/// The most live notes one track can take between two blocks.
+const LIVE: usize = 128;
 
 /// A stretch of a sample placed on a track's timeline.
 #[derive(Debug, Clone)]
@@ -340,6 +414,13 @@ pub enum Command {
         track: usize,
         pitch: u8,
         velocity: f32,
+    },
+    /// Puts a plug-in in a slot of a track, or empties it (`None`). What was there goes back
+    /// to the controller.
+    SetPlugin {
+        track: usize,
+        slot: Slot,
+        plugin: Option<Box<dyn Plugin>>,
     },
     NoteOff {
         track: usize,
@@ -618,6 +699,11 @@ struct Track {
     midi: Vec<MidiClip>,
     instrument: bool,
     synth: synth::Synth,
+    /// A plug-in playing the notes in place of the synth.
+    player: Option<Box<dyn Plugin>>,
+    inserts: [Option<Box<dyn Plugin>>; INSERTS],
+    /// Live notes for the player, heard at the start of the next block.
+    live: Vec<NoteEvent>,
 }
 
 /// A return track: what the sends feed, through its effect, to the master.
@@ -705,6 +791,9 @@ pub fn new(config: Config) -> (Engine, Controller) {
             midi: Vec::with_capacity(config.clips_per_track),
             instrument: false,
             synth: synth::Synth::default(),
+            player: None,
+            inserts: Default::default(),
+            live: Vec::with_capacity(LIVE),
         })
         .collect();
     let ret = Return {
@@ -822,6 +911,12 @@ impl Engine {
         for t in &mut self.tracks {
             if t.instrument {
                 t.synth.release_all();
+                if let Some(p) = &mut t.player {
+                    p.release_all();
+                }
+            }
+            for p in t.inserts.iter_mut().flatten() {
+                p.release_all();
             }
         }
     }
@@ -1006,15 +1101,48 @@ impl Engine {
                     // Heard only on a track that is listening (armed, or monitoring In).
                     Some(t) if t.instrument && pitch < 128 => {
                         if t.monitoring() {
-                            t.synth.note_on(pitch, velocity);
+                            if t.player.is_some() {
+                                live_note(&mut t.live, pitch, true, velocity, &self.status);
+                            } else {
+                                t.synth.note_on(pitch, velocity);
+                            }
                         }
                     }
                     _ => self.refuse(),
                 },
                 Command::NoteOff { track, pitch } => match self.tracks.get_mut(track) {
-                    Some(t) if t.instrument => t.synth.note_off(pitch),
+                    Some(t) if t.instrument => {
+                        if t.player.is_some() {
+                            live_note(&mut t.live, pitch, false, 0.0, &self.status);
+                        } else {
+                            t.synth.note_off(pitch);
+                        }
+                    }
                     _ => self.refuse(),
                 },
+                Command::SetPlugin {
+                    track,
+                    slot,
+                    plugin,
+                } => {
+                    let place = self.tracks.get_mut(track).and_then(|t| match slot {
+                        Slot::Instrument => Some(&mut t.player),
+                        Slot::Insert(i) => t.inserts.get_mut(i),
+                    });
+                    match place {
+                        Some(place) => {
+                            if let Some(old) = std::mem::replace(place, plugin) {
+                                self.discard(Garbage::Plugin(old));
+                            }
+                        }
+                        None => {
+                            self.refuse();
+                            if let Some(p) = plugin {
+                                self.discard(Garbage::Plugin(p));
+                            }
+                        }
+                    }
+                }
                 Command::RemoveAllClips => {
                     for t in 0..self.tracks.len() {
                         while let Some(clip) = self.tracks[t].clips.pop() {
@@ -1097,10 +1225,22 @@ impl Engine {
             br[..n].fill(0.0);
         }
         let mut sent = [false; RETURNS];
+        let transport = Transport {
+            playing: rolling,
+            position: from,
+            bpm: 60.0 * SAMPLE_RATE as f64 / self.tempo.beat,
+            beats: self.tempo.beats,
+            offset: self.tempo.offset as u64,
+        };
         for (ti, track) in self.tracks.iter_mut().enumerate() {
             let allowed = !track.mute && (!any_solo || track.solo);
             let monitoring = track.monitoring();
-            let ringing = track.instrument && track.synth.active();
+            let plugged = track.player.is_some() || track.inserts.iter().any(Option::is_some);
+            let ringing = track.instrument
+                && match &track.player {
+                    Some(p) => p.sounding(),
+                    None => track.synth.active(),
+                };
             let audible = allowed && (rolling || monitoring || ringing);
             let target = if audible {
                 pan_gains(track.gain, track.pan)
@@ -1131,22 +1271,36 @@ impl Engine {
                         }
                     }
                 }
-                // In time order; at the same frame a note ends before one starts.
-                events.sort_unstable_by_key(|e| (e.at, e.on));
-                let mut pos = 0;
-                for e in events.iter() {
-                    let at = e.at as usize;
-                    if at > pos {
-                        any |= track.synth.process(&mut sl[pos..at], &mut sr[pos..at]);
-                        pos = at;
-                    }
-                    if e.on {
-                        track.synth.note_on(e.pitch, e.velocity);
-                    } else {
-                        track.synth.note_off(e.pitch);
+                if track.player.is_some() {
+                    // Live notes land at the block's start, before the timeline's.
+                    for e in track.live.drain(..) {
+                        if events.len() < EVENTS {
+                            events.push(e);
+                        }
                     }
                 }
-                any |= track.synth.process(&mut sl[pos..], &mut sr[pos..]);
+                // In time order; at the same frame a note ends before one starts.
+                events.sort_unstable_by_key(|e| (e.at, e.on));
+                if let Some(p) = &mut track.player {
+                    p.process(&transport, events, sl, sr);
+                    any = true;
+                }
+                let mut pos = 0;
+                if track.player.is_none() {
+                    for e in events.iter() {
+                        let at = e.at as usize;
+                        if at > pos {
+                            any |= track.synth.process(&mut sl[pos..at], &mut sr[pos..at]);
+                            pos = at;
+                        }
+                        if e.on {
+                            track.synth.note_on(e.pitch, e.velocity);
+                        } else {
+                            track.synth.note_off(e.pitch);
+                        }
+                    }
+                    any |= track.synth.process(&mut sl[pos..], &mut sr[pos..]);
+                }
             }
             if monitoring {
                 if let Some((l, r)) = track
@@ -1155,6 +1309,13 @@ impl Engine {
                 {
                     dsp::add(l, sl);
                     dsp::add(r, sr);
+                    any = true;
+                }
+            }
+            // Effects keep running while the track is heard, so their tails ring out.
+            if plugged {
+                for p in track.inserts.iter_mut().flatten() {
+                    p.process(&transport, &[], sl, sr);
                     any = true;
                 }
             }
@@ -1253,6 +1414,20 @@ impl Engine {
 
 /// Adds the note starts and ends of `clip` that fall in the block starting at timeline frame
 /// `from` (n frames). Returns false if some didn't fit.
+/// Queues a live note for a track's player; counts it as refused when the queue is full.
+fn live_note(live: &mut Vec<NoteEvent>, pitch: u8, on: bool, velocity: f32, status: &Status) {
+    if live.len() < LIVE {
+        live.push(NoteEvent {
+            at: 0,
+            on,
+            pitch,
+            velocity,
+        });
+    } else {
+        status.refused.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn note_events(clip: &MidiClip, from: u64, n: usize, events: &mut Vec<NoteEvent>) -> bool {
     let to = from + n as u64;
     if clip.start >= to || clip.start + clip.len <= from {
