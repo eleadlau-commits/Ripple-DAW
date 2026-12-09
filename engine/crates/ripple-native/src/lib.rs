@@ -650,9 +650,16 @@ impl Backend {
         None
     }
 
-    /// The finished takes, handed over once (see the `takes` message).
+    /// The finished takes (ending any in progress), handed over once.
     pub fn take_takes(&mut self) -> Vec<Recording> {
+        let more = self.ctl.take_recordings();
+        self.takes.extend(more);
         std::mem::take(&mut self.takes)
+    }
+
+    /// How far recordings move earlier: the interface's round trip, in frames.
+    pub fn set_record_offset(&mut self, frames: u64) {
+        self.ctl.set_record_offset(frames);
     }
 
     fn module(&mut self, path: &str) -> Result<Arc<ripple_vst3::Module>, String> {

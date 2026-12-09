@@ -1,0 +1,28 @@
+[package]
+name = "ripple-desktop"
+description = "Ripple Lite as a Windows app: the Lite page in WebView2, playing through the native engine on the audio interface (ASIO), with VST3 plug-ins."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ripple-lite"
+path = "src/main.rs"
+
+[features]
+# The standard setup: ASIO (see ripple-host's Cargo.toml for what building it needs).
+asio = ["ripple-native/asio"]
+
+[dependencies]
+ripple-native = { path = "../ripple-native" }
+ripple-engine = { path = "../ripple-engine" }
+serde_json = "1"
+
+# The window and its web view: Windows only (WebView2). Elsewhere the binary only says so, so
+# the workspace still builds and tests on Linux.
+[target.'cfg(windows)'.dependencies]
+wry = "0.58"
+tao = "0.38"
+
+[build-dependencies]
+winresource = "0.1"

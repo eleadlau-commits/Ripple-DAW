@@ -50,7 +50,7 @@ export class EngineLink {
       // A status sent before the engine saw our last seek still has the old position: skip it.
       if ((m.seq || 0) !== this.seq) return;
       this.status.position = m.position;
-      this.status.at = this.ctx.currentTime;
+      this.status.at = this.now();
       this.status.peaks = m.peaks;
       this.status.master = m.master;
       this.status.reductions = m.reductions;
@@ -60,6 +60,9 @@ export class EngineLink {
     }
   }
 
+  // The clock the playhead is smoothed with, in seconds: the audio clock.
+  now() { return this.ctx?.currentTime || 0; }
+
   send(m, transfer) {
     this.node?.port.postMessage(m, transfer || []);
   }
@@ -68,7 +71,7 @@ export class EngineLink {
   position() {
     const s = this.status;
     if (!s.playing || !this.ctx || s.counting > 0) return s.position;
-    const p = s.position + Math.max(0, this.ctx.currentTime - s.at) * RATE;
+    const p = s.position + Math.max(0, this.now() - s.at) * RATE;
     const l = this.loopRange;
     if (l && s.position < l[1] && p >= l[1]) return l[0] + ((p - l[0]) % (l[1] - l[0]));
     return p;
@@ -129,7 +132,7 @@ export class EngineLink {
   async play() {
     await this.start();
     await this.ctx.resume();
-    this.status.at = this.ctx.currentTime;
+    this.status.at = this.now();
     this.status.playing = true;
     this.send({ type: 'play' });
   }
@@ -140,7 +143,7 @@ export class EngineLink {
   }
   seek(frame) {
     this.status.position = Math.max(0, frame);
-    this.status.at = this.ctx?.currentTime || 0;
+    this.status.at = this.now();
     this.seq = (this.seq || 0) + 1;
     this.send({ type: 'seek', frame: Math.max(0, frame), seq: this.seq });
   }

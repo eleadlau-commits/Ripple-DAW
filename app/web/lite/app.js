@@ -1,6 +1,7 @@
 // Ripple Lite: wires the song, the engine, the GPU timeline and the commands together.
 
 import { EngineLink, RATE } from './engine.js';
+import { NativeLink, isNative } from './native.js';
 import { Song } from './song.js';
 import { Timeline } from './timeline.js';
 import { View, RULER_H, LOOP_H, snap, barBeat, clock, grab, boxed, beatSeconds, barSeconds } from './view.js';
@@ -15,7 +16,8 @@ import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 
 const $ = (id) => document.getElementById(id);
-const engine = new EngineLink({ tracks: L.MAX_TRACKS });
+// The browser's AudioWorklet, or the native engine (ASIO, VST3) inside the desktop app.
+const engine = isNative() ? new NativeLink({ tracks: L.MAX_TRACKS }) : new EngineLink({ tracks: L.MAX_TRACKS });
 const song = new Song(engine);
 const view = new View();
 const commands = new Commands();

@@ -1,0 +1,130 @@
+// The engine in Ripple Lite's desktop app (engine/crates/ripple-desktop): the native engine on
+// the audio interface (ASIO) instead of the browser's AudioWorklet. The page sends the same
+// messages; they go to the app with window.ipc.postMessage, and answers and status come back
+// through window.__ripple. Audio for clips goes up as raw floats (POST /sample) and finished
+// takes come down the same way (GET /takes). See engine.js for the shared part.
+
+import { EngineLink, RATE } from './engine.js';
+
+// True inside the desktop app.
+export const isNative = () => typeof window !== 'undefined' && !!window.__RIPPLE_NATIVE__ && !!window.ipc;
+
+// [frames: u32][left: f32 × frames][right: f32 × frames], little-endian.
+export function packSample(left, right) {
+  const n = left.length;
+  const buf = new ArrayBuffer(4 + 8 * n);
+  new DataView(buf).setUint32(0, n, true);
+  new Float32Array(buf, 4, n).set(left);
+  new Float32Array(buf, 4 + 4 * n, n).set(right);
+  return buf;
+}
+
+// [count: u32] then per take [track: u32][start: f64][frames: u32][left][right].
+export function unpackTakes(buf) {
+  const v = new DataView(buf);
+  const takes = [];
+  let at = 4;
+  for (let i = v.getUint32(0, true); i > 0; i--) {
+    const track = v.getUint32(at, true);
+    const start = v.getFloat64(at + 4, true);
+    const n = v.getUint32(at + 12, true);
+    at += 16;
+    const left = new Float32Array(buf.slice(at, at + 4 * n));
+    const right = new Float32Array(buf.slice(at + 4 * n, at + 8 * n));
+    at += 8 * n;
+    takes.push({ track, start, left, right });
+  }
+  return takes;
+}
+
+export class NativeLink extends EngineLink {
+  constructor(opts) {
+    super(opts);
+    this.native = true;
+    this.asks = new Map(); // answer type → queue of resolvers
+  }
+
+  async start(base = '') {
+    if (this.ctx) return;
+    // Only for decoding files and making buffers: the sound comes from the native engine, so no
+    // live audio device is opened here (it could fight the ASIO driver for the interface).
+    this.ctx = new OfflineAudioContext(2, 1, RATE);
+    window.__ripple = (m) => this.receive(m);
+    this.wasm = await fetch(`${base}ripple_wasm.wasm`).then((r) => r.arrayBuffer()); // exports and warping
+  }
+
+  now() { return performance.now() / 1000; }
+
+  send(m) {
+    window.ipc.postMessage(JSON.stringify(m));
+  }
+
+  // Sends a message and waits for the answer of type `type`.
+  ask(m, type = m.type) {
+    return new Promise((resolve) => {
+      if (!this.asks.has(type)) this.asks.set(type, []);
+      this.asks.get(type).push(resolve);
+      this.send(m);
+    });
+  }
+
+  receive(m) {
+    if (m.type === 'status') {
+      if ((m.seq || 0) !== this.seq) return;
+      this.status.position = m.position;
+      this.status.at = this.now();
+      this.status.peaks = m.peaks;
+      this.status.master = m.master;
+      this.status.reductions = m.reductions;
+      this.status.returns = m.returns;
+      this.status.counting = m.counting || 0;
+      for (const fn of this.listeners) fn(this.status);
+      return;
+    }
+    if (m.type === 'error') { console.error(m.message); return; }
+    const q = this.asks.get(m.type);
+    if (q?.length) q.shift()(m);
+  }
+
+  async addSample(buffer) {
+    await this.start();
+    const left = buffer.getChannelData(0);
+    const right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
+    const r = await fetch('/sample', { method: 'POST', body: packSample(left, right) });
+    return (await r.json()).id;
+  }
+
+  async play() {
+    await this.start();
+    this.status.at = this.now();
+    this.status.playing = true;
+    this.send({ type: 'play' });
+  }
+
+  // The interface's inputs are open already (ASIO), lined up for its latency by the app.
+  async openInput() {
+    await this.start();
+    this.input ||= { stream: null, channels: 2, latency: 0 };
+    return this.input;
+  }
+
+  async takes() {
+    const r = await fetch('/takes');
+    return { takes: unpackTakes(await r.arrayBuffer()), dropped: 0 };
+  }
+
+  // ---- VST3 plug-ins ----
+
+  // [{ path, cid, name, vendor, categories, instrument }]
+  async plugins() { return (await this.ask({ type: 'plugins' })).list; }
+  // slot: -1 the instrument, 0..3 effects. No path empties it. state: bytes from pluginState.
+  setPlugin(track, slot, path = null, cid = null, state = null) {
+    return this.ask({ type: 'plugin', track, slot, path, cid, state: state ? [...state] : null });
+  }
+  async params(track, slot) { return (await this.ask({ type: 'params', track, slot })).list; }
+  param(track, slot, id, value) { return this.ask({ type: 'param', track, slot, id, value }); }
+  async pluginState(track, slot) {
+    const s = (await this.ask({ type: 'state', track, slot })).state;
+    return s ? new Uint8Array(s) : null;
+  }
+}

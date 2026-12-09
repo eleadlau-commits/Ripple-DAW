@@ -14,6 +14,11 @@ Every action has a key and is in the command palette (Ctrl+K).
 **Downloads:** every merge to `main` publishes `ripple-host.exe` and the browser app to
 [the latest release](https://github.com/eleadlau-commits/Ripple-DAW/releases/latest).
 
+**Ripple Lite for Windows:** download `ripple-lite-windows.zip` from the latest release, unzip it
+anywhere and run `ripple-lite.exe`. It is the same app as the browser's, playing through your
+audio interface (ASIO, 128-frame buffer) with its inputs for recording, and it can host VST3
+plug-ins. Keep the `web` folder next to the exe.
+
 **Windows, through your audio interface (ASIO):** download `ripple-host.exe`, then in a terminal:
 
 ```
