@@ -1,0 +1,212 @@
+// The device panel along the bottom, like Ableton's detail view: the selected track's EQ,
+// compressor and sends on the left, the two return tracks (A reverb, B delay) on the right.
+// Every value is a number box you drag (knob.js): it sounds while you drag, and letting go makes
+// one undo step. Shift+Tab shows or hides the panel.
+
+import { knob, dbText, panText } from './knob.js';
+import { eqDb, freqAt, xOfFreq } from './eqcurve.js';
+import * as L from '../../../core/lite.js';
+
+const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
+const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
+const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
+const pct = (v) => `${Math.round(v * 100)}%`;
+const sendText = (g) => (g <= 0 ? '-inf' : dbText(L.toDb(g)));
+
+// Delay times, in beats of the song's tempo, as note lengths.
+export const DELAY_TIMES = [
+  [0.25, '1/16'], [0.5, '1/8'], [0.75, '1/8 dotted'], [1, '1/4'], [1.5, '1/4 dotted'],
+  [2, '1/2'], [3, '1/2 dotted'], [4, '1 bar'],
+];
+const timeIndex = (beats) => DELAY_TIMES.reduce((best, [b], i) => (Math.abs(b - beats) < Math.abs(DELAY_TIMES[best][0] - beats) ? i : best), 0);
+
+function h(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+export function createDevices({ root, song, engine, change, ui }) {
+  let grMeter = null;
+  const retMeters = [];
+
+  // A labelled number box. opts as knob.js takes them.
+  function param(label, opts) {
+    const box = h('label', 'param');
+    box.append(h('small', null, label));
+    const k = h('span', 'knob');
+    k.title = `${label}: drag up or down (Shift: finer), double-click to reset`;
+    knob(k, opts);
+    box.append(k);
+    return box;
+  }
+
+  function toggle(text, on, title, onClick) {
+    const b = h('button', `dev-on${on ? ' on' : ''}`, text);
+    b.title = title;
+    b.onclick = (e) => { e.stopPropagation(); onClick(); };
+    return b;
+  }
+
+  function device(title, cls, on, onToggle) {
+    const d = h('div', `device ${cls}${on === false ? ' off' : ''}`);
+    const head = h('div', 'dev-head');
+    if (on != null) head.append(toggle('', on, `${title} on or off`, onToggle));
+    head.append(h('span', 'dev-title', title));
+    d.append(head);
+    return d;
+  }
+
+  // ---- The selected track ----
+
+  function trackFx(t) {
+    // Live: what you hear while dragging. Commit: one undo step.
+    const live = (part, k, v) => engine.fx(t.lane, { ...t, [part]: part === 'sends' ? v : { ...t[part], [k]: v } });
+    const commit = (label, part, k, v) => change(label, (w, r) => L.setTrack(w, r, t.lane, { [part]: part === 'sends' ? v : { [k]: v } }));
+    const eqParam = (label, k, o) => param(label, { get: () => t.eq[k], set: (v) => { live('eq', k, v); drawEq({ ...t.eq, [k]: v }); }, commit: (v) => commit('EQ', 'eq', k, v), ...o });
+    const compParam = (label, k, o) => param(label, { get: () => t.comp[k], set: (v) => live('comp', k, v), commit: (v) => commit('Compressor', 'comp', k, v), ...o });
+    const out = [];
+
+    const name = h('div', 'dev-track');
+    const sw = h('span', 'swatch');
+    sw.style.background = t.color;
+    name.append(sw, h('span', 'name', t.name));
+    out.push(name);
+
+    const eq = device('EQ', 'eq', t.eq.on, () => commit('EQ on/off', 'eq', 'on', !t.eq.on));
+    const canvas = h('canvas', 'eq-curve');
+    canvas.width = 240 * devicePixelRatio;
+    canvas.height = 72 * devicePixelRatio;
+    eq.append(canvas);
+    const row = h('div', 'params');
+    row.append(
+      eqParam('Low cut', 'cut', { min: 0, max: 1000, step: 2, reset: 0, show: (v) => (v <= 0 ? 'Off' : hz(v)) }),
+      eqParam('Low', 'low', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
+      eqParam('Mid', 'mid', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
+      eqParam('Mid freq', 'midFreq', { min: 50, max: 18000, step: 0.02, reset: 1000, show: hz, log: true }),
+      eqParam('Width', 'midQ', { min: 0.1, max: 18, step: 0.02, reset: 0.9, show: (v) => `Q ${v.toFixed(2)}`, log: true }),
+      eqParam('High', 'high', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
+    );
+    eq.append(row);
+    out.push(eq);
+    const drawEq = (e) => {
+      const g = canvas.getContext('2d');
+      const W = canvas.width, H = canvas.height;
+      g.clearRect(0, 0, W, H);
+      g.strokeStyle = '#22262f';
+      g.lineWidth = 1;
+      for (const f of [100, 1000, 10000]) { const x = xOfFreq(f) * W; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+      g.beginPath(); g.moveTo(0, H / 2); g.lineTo(W, H / 2); g.stroke();
+      g.strokeStyle = e.on ? t.color : '#5b6070';
+      g.lineWidth = 2 * devicePixelRatio;
+      g.beginPath();
+      for (let x = 0; x <= W; x += 2) {
+        const y = H / 2 - (eqDb({ ...e, on: true }, freqAt(x / W)) / 24) * (H / 2);
+        if (x === 0) g.moveTo(x, y); else g.lineTo(x, y);
+      }
+      g.stroke();
+    };
+    drawEq(t.eq);
+
+    const comp = device('Compressor', 'comp', t.comp.on, () => commit('Compressor on/off', 'comp', 'on', !t.comp.on));
+    const crow = h('div', 'params');
+    crow.append(
+      compParam('Threshold', 'threshold', { min: -60, max: 0, step: 0.2, reset: -18, show: db }),
+      compParam('Ratio', 'ratio', { min: 1, max: 100, step: 0.01, reset: 4, show: (v) => (v >= 100 ? 'inf : 1' : `${v.toFixed(1)} : 1`), log: true }),
+      compParam('Attack', 'attack', { min: 0.1, max: 300, step: 0.03, reset: 10, show: ms, log: true }),
+      compParam('Release', 'release', { min: 5, max: 3000, step: 0.03, reset: 120, show: ms, log: true }),
+      compParam('Knee', 'knee', { min: 0, max: 24, step: 0.1, reset: 6, show: db }),
+      compParam('Makeup', 'makeup', { min: -12, max: 36, step: 0.1, reset: 0, show: db }),
+    );
+    comp.append(crow);
+    const gr = h('div', 'gr');
+    gr.title = 'Gain reduction';
+    gr.append(h('i'));
+    comp.append(gr);
+    grMeter = gr.firstChild;
+    out.push(comp);
+
+    const sends = device('Sends', 'sends');
+    const srow = h('div', 'params');
+    L.RETURNS.forEach((r, i) => {
+      const set = (v) => t.sends.map((s, j) => (j === i ? L.fromDb(v) : s));
+      srow.append(param(`${r.key} ${r.name}`, {
+        get: () => (t.sends[i] > 0 ? L.toDb(t.sends[i]) : -70), set: (v) => live('sends', null, set(v)),
+        commit: (v) => commit('Send', 'sends', null, set(v)), min: -70, max: 0, step: 0.25, reset: -70,
+        show: (v) => sendText(L.fromDb(v)),
+      }));
+    });
+    sends.append(srow);
+    out.push(sends);
+    return out;
+  }
+
+  // ---- Returns ----
+
+  function returnDevice(r, i, list) {
+    const part = i === 0 ? 'reverb' : 'delay';
+    const liveList = (changes) => list.map((x, j) => (j === i ? { ...x, ...changes } : x));
+    const live = (k, v) => engine.returns(liveList({ [part]: { ...r[part], [k]: v } }));
+    const commit = (label, changes) => change(label, (w, room) => L.setReturn(w, room, i, changes));
+    const p = (label, k, o) => param(label, { get: () => r[part][k], set: (v) => live(k, v), commit: (v) => commit(r.name, { [part]: { [k]: v } }), ...o });
+    const d = device(`${r.key} ${r.name}`, `ret ${part}`);
+    d.querySelector('.dev-head').append(toggle('M', r.mute, `Mute return ${r.key}`, () => commit('Mute return', { mute: !r.mute })));
+    d.querySelector('.dev-head .dev-on').classList.add('mute');
+    const row = h('div', 'params');
+    row.append(param('Volume', {
+      get: () => L.toDb(r.gain), set: (v) => engine.returns(liveList({ gain: L.fromDb(v) })),
+      commit: (v) => commit('Return volume', { gain: L.fromDb(v) }), min: -70, max: 6, step: 0.25, reset: 0, show: dbText,
+    }), param('Pan', {
+      get: () => r.pan * 50, set: (v) => engine.returns(liveList({ pan: v / 50 })),
+      commit: (v) => commit('Return pan', { pan: Math.round(v) / 50 }), min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true,
+    }));
+    if (part === 'reverb') {
+      row.append(
+        p('Size', 'size', { min: 0, max: 1, step: 0.005, reset: 0.7, show: pct }),
+        p('Damping', 'damp', { min: 0, max: 1, step: 0.005, reset: 0.4, show: pct }),
+        p('Pre-delay', 'predelay', { min: 0, max: 200, step: 0.5, reset: 20, show: ms }),
+        p('Width', 'width', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
+      );
+    } else {
+      row.append(
+        param('Time', {
+          get: () => timeIndex(r.delay.beats), set: (v) => live('beats', DELAY_TIMES[Math.round(v)][0]),
+          commit: (v) => commit('Delay time', { delay: { beats: DELAY_TIMES[Math.round(v)][0] } }),
+          min: 0, max: DELAY_TIMES.length - 1, step: 0.06, reset: 2, show: (v) => DELAY_TIMES[Math.round(v)][1],
+        }),
+        p('Feedback', 'feedback', { min: 0, max: 0.95, step: 0.005, reset: 0.35, show: pct }),
+        p('Tone', 'tone', { min: 200, max: 20000, step: 0.02, reset: 6000, show: (v) => (v >= 20000 ? 'Open' : hz(v)), log: true }),
+      );
+      const pp = toggle('Ping-pong', r.delay.pingPong, 'Echoes alternate left and right', () => commit('Ping-pong', { delay: { pingPong: !r.delay.pingPong } }));
+      pp.classList.add('text');
+      row.append(pp);
+    }
+    d.append(row);
+    const m = h('div', 'meter');
+    m.append(h('i'));
+    d.append(m);
+    retMeters[i] = m.firstChild;
+    return d;
+  }
+
+  let shown = -1;
+  function render() {
+    root.replaceChildren();
+    shown = ui.lane;
+    const t = ui.tracks[ui.lane];
+    if (!t || !song.room) return;
+    root.append(...trackFx(t), h('div', 'spacer'));
+    const list = L.returnsOf(song.room);
+    list.forEach((r, i) => root.append(returnDevice(r, i, list)));
+  }
+
+  // Called every frame: follows the selected track however it was selected, and moves the meters.
+  function meter(status) {
+    if (shown !== ui.lane) render();
+    if (grMeter) grMeter.style.transform = `scaleX(${Math.min(1, (status.reductions?.[ui.lane] || 0) / 24)})`;
+    retMeters.forEach((m, i) => { if (m) m.style.transform = `scaleX(${Math.min(1, (status.returns?.[i] || 0) * 1.4)})`; });
+  }
+
+  return { render, meter };
+}

@@ -56,3 +56,20 @@ test('MP3 at 320 kbps through ripple_mp3.wasm', () => {
   assert.equal(out.bytes[0], 0xff);
   assert.equal(out.bytes[1] & 0xe0, 0xe0);
 });
+
+test('the export runs the effects: a send to the delay echoes on the song tempo', async () => {
+  const { eqOf, compOf, returnsOf } = await import('../../../core/lite.js');
+  const returns = returnsOf({ returns: [{}, { delay: { beats: 0.5, feedback: 0, pingPong: false, tone: 20000 } }] });
+  const job = {
+    tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false, sends: [0, 1], eq: eqOf(null), comp: compOf(null) }],
+    samples: [flat(100, 0.5)],
+    clips: [{ track: 0, sample: 0, start: 0, offset: 0, len: 100, gain: 1, fadeIn: 0, fadeOut: 0 }],
+    master: 1, returns, tempo: { bpm: 120, beats: 4, offset: 0 }, start: 0, end: 20000,
+  };
+  const { left } = render(wasm, job);
+  // The dry hit, then its echo half a beat (12 000 frames at 120 bpm) later: through the track's
+  // and then the return's centre pan, -3 dB twice.
+  assert.ok(Math.abs(left[50] - 0.5 * Math.SQRT1_2) < 1e-5, `dry ${left[50]}`);
+  assert.equal(left[11_000], 0);
+  assert.ok(Math.abs(left[12_050] - 0.25) < 1e-3, `echo ${left[12_050]}`);
+});

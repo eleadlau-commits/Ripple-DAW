@@ -153,6 +153,31 @@ const shot = process.argv[3];
     assert.equal(await page.locator('.head').nth(0).locator('.vol').textContent(), '-6.0 dB');
     assert.ok(Math.abs((await page.evaluate(() => ripple.song.tracks()[0].gain)) - 0.501) < 0.01);
 
+    // Devices: send track 1 to the reverb, switch its EQ on, play, and hear the return.
+    await page.click('.head >> nth=0 >> .name');
+    await page.waitForTimeout(100);
+    const sendA = page.locator('.device.sends .knob').first();
+    const sb = await sendA.boundingBox();
+    await page.mouse.move(sb.x + sb.width / 2, sb.y + sb.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(sb.x + sb.width / 2, sb.y - 240, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    assert.ok((await page.evaluate(() => ripple.song.tracks()[0].sends[0])) > 0.3, 'send A up');
+    await page.click('.device.eq .dev-on');
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[0].eq.on), true, 'EQ on');
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.engine.status.returns?.[0] > 0.01, null, { timeout: 5000 });
+    await page.keyboard.press('Space');
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[0].eq.on), false, 'undo the EQ');
+    await page.keyboard.press('Shift+Tab');
+    assert.ok(await page.evaluate(() => document.body.classList.contains('no-devices')), 'Shift+Tab hides');
+    await page.keyboard.press('Shift+Tab');
+
     // Export the whole song as 16-bit FLAC.
     const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');

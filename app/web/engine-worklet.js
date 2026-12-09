@@ -1,3 +1,4 @@
+import { applyTrackFx, applyReturns } from './lite/mixwasm.js';
 // Ripple's engine on the browser's audio thread. The page passes the WebAssembly module's bytes
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
@@ -52,6 +53,8 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'tempo': w.rl_tempo(m.bpm, m.beats, m.offset); break;
       case 'metronome': w.rl_metronome(m.on ? 1 : 0); break;
       case 'countin': w.rl_count_in(m.frames); break;
+      case 'fx': applyTrackFx(w, m.track, m); break;
+      case 'returns': applyReturns(w, m.list); break;
       case 'takes': {
         // Hands the finished recordings to the page (copied out, then freed here).
         const takes = [];
@@ -90,8 +93,13 @@ class RippleEngine extends AudioWorkletProcessor {
     // Status for the page about 47 times a second (every 8 blocks of 128 frames).
     if (++this.blocks % 8 === 0) {
       const peaks = new Float32Array(this.tracks);
-      for (let t = 0; t < this.tracks; t++) peaks[t] = w.rl_track_peak(t);
-      this.port.postMessage({ type: 'status', position: w.rl_position(), master: [w.rl_master_peak(0), w.rl_master_peak(1)], counting: w.rl_counting(), seq: this.seq || 0, peaks }, [peaks.buffer]);
+      const reductions = new Float32Array(this.tracks);
+      for (let t = 0; t < this.tracks; t++) {
+        peaks[t] = w.rl_track_peak(t);
+        reductions[t] = w.rl_track_reduction(t);
+      }
+      const returns = [w.rl_return_peak(0), w.rl_return_peak(1)];
+      this.port.postMessage({ type: 'status', position: w.rl_position(), master: [w.rl_master_peak(0), w.rl_master_peak(1)], counting: w.rl_counting(), seq: this.seq || 0, peaks, reductions, returns }, [peaks.buffer, reductions.buffer]);
     }
     return true;
   }

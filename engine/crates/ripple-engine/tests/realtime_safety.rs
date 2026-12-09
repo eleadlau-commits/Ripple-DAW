@@ -1,6 +1,7 @@
 //! The audio thread must never touch the allocator. This test counts every allocation and free
 //! made while `process` runs, with commands of every kind arriving between blocks.
 
+use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::{new, Clip, Command, Config, Input, Monitor, Sample, TrackInput};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -152,6 +153,62 @@ fn process_never_allocates_or_frees() {
             ctl.send(Command::SetMetronome(round % 75 != 0)).unwrap();
             ctl.send(Command::SetCountIn(if round % 100 == 0 { 900 } else { 0 }))
                 .unwrap();
+            // Sends, returns and effects, switched on and off and moved.
+            let t = (round % 4) as usize;
+            let on = round % 7 != 0;
+            ctl.send(Command::SetTrackSend {
+                track: t,
+                send: (round % 2) as usize,
+                amount: if on { 0.5 } else { 0.0 },
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackSend {
+                track: t,
+                send: 9,
+                amount: 1.0,
+            })
+            .unwrap(); // refused
+            ctl.send(Command::SetTrackEq {
+                track: t,
+                eq: EqSettings {
+                    on,
+                    cut: 40.0,
+                    mid_db: round as f32 % 12.0 - 6.0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackComp {
+                track: t,
+                comp: CompSettings {
+                    on,
+                    threshold_db: -30.0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            ctl.send(Command::SetReturnGain {
+                ret: (round % 2) as usize,
+                gain: 0.8,
+            })
+            .unwrap();
+            ctl.send(Command::SetReturnPan { ret: 1, pan: -0.3 })
+                .unwrap();
+            ctl.send(Command::SetReturnMute {
+                ret: 0,
+                mute: round % 90 == 0,
+            })
+            .unwrap();
+            ctl.send(Command::SetReverb(ReverbSettings {
+                size: (round % 10) as f32 / 10.0,
+                ..Default::default()
+            }))
+            .unwrap();
+            ctl.send(Command::SetDelay(DelaySettings {
+                beats: 0.25 + (round % 4) as f32 * 0.25,
+                ..Default::default()
+            }))
+            .unwrap();
         }
         if round == 120 {
             ctl.send(Command::Stop).unwrap();

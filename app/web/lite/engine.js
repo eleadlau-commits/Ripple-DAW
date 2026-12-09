@@ -13,7 +13,7 @@ export class EngineLink {
     this.refs = 0;
     this.seq = 0;
     this.waiting = new Map();
-    this.status = { position: 0, at: 0, playing: false, peaks: new Float32Array(tracks), master: [0, 0] };
+    this.status = { position: 0, at: 0, playing: false, peaks: new Float32Array(tracks), reductions: new Float32Array(tracks), returns: [0, 0], master: [0, 0] };
     this.listeners = new Set();
   }
 
@@ -52,6 +52,8 @@ export class EngineLink {
       this.status.at = this.ctx.currentTime;
       this.status.peaks = m.peaks;
       this.status.master = m.master;
+      this.status.reductions = m.reductions;
+      this.status.returns = m.returns;
       this.status.counting = m.counting || 0;
       for (const fn of this.listeners) fn(this.status);
     }
@@ -127,6 +129,10 @@ export class EngineLink {
     this.send({ type: 'mute', track: lane, on: mute });
     this.send({ type: 'solo', track: lane, on: solo });
   }
+  // A track's sends, EQ and compressor.
+  fx(lane, { sends, eq, comp }) { this.send({ type: 'fx', track: lane, sends, eq, comp }); }
+  // The return tracks: returnsOf(room).
+  returns(list) { this.send({ type: 'returns', list }); }
   // Opens the audio input (the interface, or the computer's mic) and feeds it to the engine.
   // Browsers ask the person once. Processing that would change the sound is turned off.
   async openInput() {

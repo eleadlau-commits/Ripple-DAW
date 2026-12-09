@@ -587,3 +587,185 @@ fn count_in_clicks_first_then_rolls() {
     assert_eq!(recs[0].start, 500);
     assert_eq!(recs[0].sample.frames(), 8000);
 }
+
+// ---- Sends, returns and effects ----
+
+/// An impulse on track 0 at frame 128 (after the gains have ramped in).
+fn impulse_on_track_0(c: &mut Controller) {
+    let mut l = vec![0.0; 64];
+    l[0] = 1.0;
+    let s = Arc::new(Sample::new(l.clone(), l));
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 128, s),
+    })
+    .unwrap();
+}
+
+fn energy(x: &[f32]) -> f32 {
+    x.iter().map(|v| v * v).sum()
+}
+
+#[test]
+fn a_send_feeds_the_reverb_and_its_tail_rings_on_after_stop() {
+    let (mut e, mut c) = small();
+    impulse_on_track_0(&mut c);
+    c.send(Command::SetTrackSend {
+        track: 0,
+        send: 0,
+        amount: 1.0,
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (dry, _) = run(&mut e, 192);
+    assert!(dry[128] > 0.5, "the dry hit");
+    c.send(Command::Stop).unwrap();
+    let (l, _) = run(&mut e, 48_000);
+    assert!(
+        energy(&l) > 1e-4,
+        "the reverb's tail after stop: {}",
+        energy(&l)
+    );
+    assert!(c.status().take_return_peak(0) > 0.0);
+    assert_eq!(
+        c.status().take_return_peak(1),
+        0.0,
+        "nothing sent to the delay"
+    );
+}
+
+#[test]
+fn a_muted_track_sends_nothing_and_a_muted_return_is_silent() {
+    for case in 0..2 {
+        let (mut e, mut c) = small();
+        impulse_on_track_0(&mut c);
+        c.send(Command::SetTrackSend {
+            track: 0,
+            send: 0,
+            amount: 1.0,
+        })
+        .unwrap();
+        c.send(Command::SetTrackGain {
+            track: 0,
+            gain: 0.0,
+        })
+        .unwrap();
+        if case == 0 {
+            c.send(Command::SetTrackMute {
+                track: 0,
+                mute: true,
+            })
+            .unwrap();
+        } else {
+            c.send(Command::SetReturnMute { ret: 0, mute: true })
+                .unwrap();
+        }
+        c.send(Command::Play).unwrap();
+        let (l, r) = run(&mut e, 24_000);
+        assert_eq!(energy(&l) + energy(&r), 0.0, "case {case}");
+    }
+}
+
+#[test]
+fn the_delay_echoes_on_the_tempo() {
+    let (mut e, mut c) = small();
+    impulse_on_track_0(&mut c);
+    c.send(Command::SetTrackSend {
+        track: 0,
+        send: 1,
+        amount: 1.0,
+    })
+    .unwrap();
+    c.send(Command::SetTrackGain {
+        track: 0,
+        gain: 0.0,
+    })
+    .unwrap();
+    c.send(Command::SetDelay(fx::DelaySettings {
+        beats: 0.5,
+        feedback: 0.0,
+        ping_pong: false,
+        tone: 20_000.0,
+    }))
+    .unwrap();
+    c.send(Command::SetTempo {
+        bpm: 120.0,
+        beats: 4,
+        offset: 0,
+    })
+    .unwrap();
+    // Gain 0 means post-fader sends hear nothing: Ableton's sends are post-fader too.
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 24_000);
+    assert_eq!(energy(&l), 0.0);
+    // Fader up: half a beat at 120 bpm is 12 000 frames after the hit.
+    c.send(Command::SetTrackGain {
+        track: 0,
+        gain: 1.0,
+    })
+    .unwrap();
+    c.send(Command::Seek(0)).unwrap();
+    let (l, _) = run(&mut e, 13_000);
+    let g = pan_gains(1.0, 0.0)[0];
+    assert!(approx(l[128], g), "dry {}", l[128]);
+    // Through the track's centre pan and then the return's: -3 dB twice.
+    assert!(approx(l[12_128], g * g), "{} vs {}", l[12_128], g * g);
+}
+
+#[test]
+fn eq_and_compressor_shape_the_track() {
+    let (mut e, mut c) = small();
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, constant(48_000, 1.0)),
+    })
+    .unwrap();
+    c.send(Command::SetTrackComp {
+        track: 0,
+        comp: fx::CompSettings {
+            on: true,
+            threshold_db: -20.0,
+            ratio: 4.0,
+            knee_db: 0.0,
+            attack_ms: 1.0,
+            release_ms: 50.0,
+            makeup_db: 0.0,
+        },
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 24_000);
+    let want = fx::db_to_gain(-15.0) * pan_gains(1.0, 0.0)[0];
+    assert!((l[23_999] - want).abs() < 1e-3, "{} vs {want}", l[23_999]);
+    assert!((c.status().take_track_reduction(0) - 15.0).abs() < 0.1);
+    // A low cut removes DC entirely.
+    c.send(Command::SetTrackComp {
+        track: 0,
+        comp: fx::CompSettings::default(),
+    })
+    .unwrap();
+    c.send(Command::SetTrackEq {
+        track: 0,
+        eq: fx::EqSettings {
+            on: true,
+            cut: 80.0,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 20_000);
+    assert!(l[19_999].abs() < 1e-3, "{}", l[19_999]);
+}
+
+#[test]
+fn a_send_to_a_return_that_does_not_exist_is_refused() {
+    let (mut e, mut c) = small();
+    c.send(Command::SetTrackSend {
+        track: 0,
+        send: RETURNS,
+        amount: 1.0,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert_eq!(c.status().refused(), 1);
+}
