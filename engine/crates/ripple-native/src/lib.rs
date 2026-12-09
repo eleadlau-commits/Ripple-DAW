@@ -11,6 +11,7 @@ pub mod audio;
 pub use ripple_vst3;
 
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
+use ripple_engine::master::LimiterSettings;
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
     Clip, Command, Config, Controller, Engine, Envelope, MidiClip, Monitor, Note, Notes, Param,
@@ -57,6 +58,46 @@ pub struct Comp {
     pub release: f32,
     pub knee: f32,
     pub makeup: f32,
+}
+
+impl Eq {
+    fn settings(&self) -> EqSettings {
+        EqSettings {
+            on: self.on,
+            cut: self.cut,
+            low_freq: self.low_freq,
+            low_db: self.low,
+            mid_freq: self.mid_freq,
+            mid_db: self.mid,
+            mid_q: self.mid_q,
+            high_freq: self.high_freq,
+            high_db: self.high,
+        }
+    }
+}
+
+impl Comp {
+    fn settings(&self) -> CompSettings {
+        CompSettings {
+            on: self.on,
+            threshold_db: self.threshold,
+            ratio: self.ratio,
+            attack_ms: self.attack,
+            release_ms: self.release,
+            knee_db: self.knee,
+            makeup_db: self.makeup,
+        }
+    }
+}
+
+/// The master's limiter, as core/lite.js stores it.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct Limiter {
+    pub on: bool,
+    pub gain: f32,
+    pub ceiling: f32,
+    pub release: f32,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -197,6 +238,13 @@ pub enum Msg {
     Master {
         gain: f32,
     },
+    /// The master chain: EQ, glue compressor, limiter.
+    Masterfx {
+        eq: Option<Eq>,
+        comp: Option<Comp>,
+        limiter: Option<Limiter>,
+    },
+    Loudreset,
     Gain {
         track: usize,
         gain: f32,
@@ -506,32 +554,35 @@ impl Backend {
                     });
                 }
                 if let Some(e) = eq {
-                    let eq = EqSettings {
-                        on: e.on,
-                        cut: e.cut,
-                        low_freq: e.low_freq,
-                        low_db: e.low,
-                        mid_freq: e.mid_freq,
-                        mid_db: e.mid,
-                        mid_q: e.mid_q,
-                        high_freq: e.high_freq,
-                        high_db: e.high,
-                    };
-                    self.send(Command::SetTrackEq { track, eq });
+                    self.send(Command::SetTrackEq {
+                        track,
+                        eq: e.settings(),
+                    });
                 }
                 if let Some(c) = comp {
-                    let comp = CompSettings {
-                        on: c.on,
-                        threshold_db: c.threshold,
-                        ratio: c.ratio,
-                        attack_ms: c.attack,
-                        release_ms: c.release,
-                        knee_db: c.knee,
-                        makeup_db: c.makeup,
-                    };
-                    self.send(Command::SetTrackComp { track, comp });
+                    self.send(Command::SetTrackComp {
+                        track,
+                        comp: c.settings(),
+                    });
                 }
             }
+            Msg::Masterfx { eq, comp, limiter } => {
+                if let Some(e) = eq {
+                    self.send(Command::SetMasterEq(e.settings()));
+                }
+                if let Some(c) = comp {
+                    self.send(Command::SetMasterComp(c.settings()));
+                }
+                if let Some(l) = limiter {
+                    self.send(Command::SetLimiter(LimiterSettings {
+                        on: l.on,
+                        gain_db: l.gain,
+                        ceiling_db: l.ceiling,
+                        release_ms: l.release,
+                    }));
+                }
+            }
+            Msg::Loudreset => self.send(Command::ResetLoudness),
             Msg::Returns { list } => {
                 for (ret, r) in list.into_iter().enumerate() {
                     self.send(Command::SetReturnGain { ret, gain: r.gain });
@@ -798,6 +849,9 @@ impl Backend {
             reductions.push(st.take_track_reduction(t));
         }
         let master = st.take_master_peak();
+        let mr = st.take_master_reduction();
+        // JSON has no infinity: an unmeasured loudness goes as null.
+        let loud = st.loudness().map(|v| v.is_finite().then_some(v));
         json!({
             "type": "status",
             "position": st.position(),
@@ -808,6 +862,8 @@ impl Backend {
             "peaks": peaks,
             "reductions": reductions,
             "returns": [st.take_return_peak(0), st.take_return_peak(1)],
+            "masterReductions": [mr[0], mr[1]],
+            "loudness": loud,
         })
     }
 }

@@ -163,9 +163,9 @@ test('dragging an edge trims without moving the audio', () => {
 
 test('master gain and decibels', () => {
   const { w, room } = song();
-  assert.deepEqual(L.masterOf(M.roomOf(w, room.id)), { gain: 1 });
+  assert.equal(L.masterOf(M.roomOf(w, room.id)).gain, 1);
   L.setMaster(w, room.id, { gain: 9 });
-  assert.deepEqual(L.masterOf(M.roomOf(w, room.id)), { gain: 4 }, 'at most +12 dB');
+  assert.equal(L.masterOf(M.roomOf(w, room.id)).gain, 4, 'at most +12 dB');
   assert.equal(L.toDb(1), 0);
   assert.equal(Math.round(L.toDb(0.5) * 100) / 100, -6.02);
   assert.equal(L.toDb(0), -Infinity);
@@ -365,4 +365,20 @@ test('sections: add, move past the time scale, rename, and an empty name removes
   assert.deepEqual(L.sectionsOf(room).find((x) => x.id === s.id), { id: s.id, t: 12, name: 'Middle 8' });
   L.renameSection(w, room.id, s.id, '  ');
   assert.equal(L.sectionsOf(room).length, n);
+});
+
+test('the master chain: EQ, glue compressor and limiter, merged and kept in range', () => {
+  const { w, room } = song();
+  let m = L.masterOf(room);
+  assert.equal(m.comp.ratio, 2, 'a glue compressor to start with');
+  assert.deepEqual(m.limiter, { on: false, gain: 0, ceiling: -1, release: 100 });
+  L.setMaster(w, room.id, { limiter: { on: true, gain: 40 } });
+  L.setMaster(w, room.id, { comp: { on: true }, eq: { mid: 2 } });
+  m = L.masterOf(room);
+  assert.deepEqual(m.limiter, { on: true, gain: 24, ceiling: -1, release: 100 });
+  assert.equal(m.comp.on, true);
+  assert.equal(m.comp.threshold, -12);
+  assert.equal(m.eq.mid, 2);
+  L.setMaster(w, room.id, { gain: 0.5 });
+  assert.equal(L.masterOf(room).limiter.on, true, 'the fader leaves the chain alone');
 });

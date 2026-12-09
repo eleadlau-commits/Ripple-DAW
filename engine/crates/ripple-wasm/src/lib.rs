@@ -10,6 +10,7 @@
 //! usable by clips.
 
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
+use ripple_engine::master::LimiterSettings;
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
     new, Clip, Command, Config, Controller, Engine, Envelope, Input, MidiClip, Monitor, Note,
@@ -31,6 +32,8 @@ struct State {
     out: [Vec<f32>; 2],
     /// The right channel's peak, kept from the last `rl_master_peak(0)` (which takes both).
     master_right: f32,
+    /// The limiter's reduction, kept from the last `rl_master_reduction(0)`.
+    limiter_reduction: f32,
     /// The input for the next block, planar: two channels of max_block frames.
     input: Vec<f32>,
     /// Finished recordings, from `rl_takes`, until `rl_takes_clear`.
@@ -82,6 +85,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             takes: Vec::new(),
             notes: Vec::new(),
             points: Vec::new(),
+            limiter_reduction: 0.0,
             synth: [0.0; 20],
         })
     });
@@ -549,13 +553,65 @@ pub extern "C" fn rl_track_eq(
         high_db,
     };
     with(|st| {
-        send(
-            st,
+        let cmd = if track == MASTER {
+            Command::SetMasterEq(eq)
+        } else {
             Command::SetTrackEq {
                 track: track as usize,
                 eq,
-            },
-        )
+            }
+        };
+        send(st, cmd)
+    })
+}
+
+/// In place of a track number in `rl_track_eq` and `rl_track_comp`: the master's EQ and glue
+/// compressor.
+pub const MASTER: u32 = 0xffff;
+
+/// The master's limiter (after its EQ and compressor, before the fader).
+#[no_mangle]
+pub extern "C" fn rl_limiter(on: u32, gain_db: f32, ceiling_db: f32, release_ms: f32) -> i32 {
+    let l = LimiterSettings {
+        on: on != 0,
+        gain_db,
+        ceiling_db,
+        release_ms,
+    };
+    with(|st| send(st, Command::SetLimiter(l)))
+}
+
+/// The output's loudness, LUFS: 0 momentary, 1 short-term, 2 integrated (-inf until measured).
+#[no_mangle]
+pub extern "C" fn rl_loudness(which: u32) -> f32 {
+    with(|st| {
+        st.ctl
+            .status()
+            .loudness()
+            .get(which as usize)
+            .copied()
+            .unwrap_or(f32::NEG_INFINITY)
+    })
+}
+
+/// Starts the integrated loudness again.
+#[no_mangle]
+pub extern "C" fn rl_loudness_reset() -> i32 {
+    with(|st| send(st, Command::ResetLoudness))
+}
+
+/// The master glue compressor's (0) or limiter's (1) deepest reduction since read, dB. 0 takes
+/// both (resetting them), so read 0 first, then 1.
+#[no_mangle]
+pub extern "C" fn rl_master_reduction(which: u32) -> f32 {
+    with(|st| {
+        if which == 0 {
+            let [c, l] = st.ctl.status().take_master_reduction();
+            st.limiter_reduction = l;
+            c
+        } else {
+            std::mem::take(&mut st.limiter_reduction)
+        }
     })
 }
 
@@ -581,13 +637,15 @@ pub extern "C" fn rl_track_comp(
         makeup_db,
     };
     with(|st| {
-        send(
-            st,
+        let cmd = if track == MASTER {
+            Command::SetMasterComp(comp)
+        } else {
             Command::SetTrackComp {
                 track: track as usize,
                 comp,
-            },
-        )
+            }
+        };
+        send(st, cmd)
     })
 }
 
@@ -961,6 +1019,23 @@ mod tests {
         }
         assert!(rl_return_peak(0) > 0.0);
         assert!(rl_track_reduction(0) > 0.0);
+
+        // The master chain: EQ and glue compressor by the MASTER track number, the limiter, and
+        // the loudness readouts.
+        assert_eq!(
+            rl_track_eq(MASTER, 1, 0.0, 120.0, 1.0, 1000.0, 0.0, 0.9, 8000.0, 0.0),
+            0
+        );
+        assert_eq!(
+            rl_track_comp(MASTER, 1, -10.0, 2.0, 10.0, 100.0, 6.0, 0.0),
+            0
+        );
+        assert_eq!(rl_limiter(1, 3.0, -1.0, 100.0), 0);
+        rl_process(64);
+        assert!(rl_master_reduction(0) >= 0.0 && rl_master_reduction(1) >= 0.0);
+        assert!(rl_loudness(2) <= 0.0 || rl_loudness(2).is_infinite());
+        assert_eq!(rl_loudness_reset(), 0);
+        assert_eq!(rl_limiter(0, 0.0, -1.0, 100.0), 0);
 
         // Automation: two points on track 0's fader, then taken off again.
         // SAFETY: two points, two f64 each.

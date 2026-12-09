@@ -214,6 +214,8 @@ function toggle(lane, key) {
 }
 
 function selectLane(lane) {
+  ui.master = false;
+  document.body.classList.remove('master-shown');
   ui.lane = Math.max(0, Math.min(ui.tracks.length - 1, lane));
   [...$('head-rows').children].forEach((row, i) => row.classList.toggle('sel', i === ui.lane));
 }
@@ -227,7 +229,16 @@ function toggleFx(part, label) {
   if (t) change(label, (w, r) => L.setTrack(w, r, t.lane, { [part]: { on: !t[part].on } }));
 }
 
-// ---- Master volume ----
+// ---- Master volume and chain ----
+
+// The device panel shows the master chain in place of the selected track's (Ctrl+M).
+function showMaster(on = !ui.master) {
+  ui.master = on;
+  document.body.classList.toggle('master-shown', on);
+  if (on && document.body.classList.contains('no-devices')) toggleDevices();
+}
+$('master').onclick = () => showMaster(true);
+$('master').title = 'The master chain: EQ, glue compressor, limiter and loudness (Ctrl+M)';
 
 knob($('master-vol'), {
   get: () => L.toDb(L.masterOf(song.room).gain), set: (db) => engine.master(L.fromDb(db)),
@@ -909,6 +920,7 @@ add({ id: 'down', name: 'Track below', keys: ['ArrowDown'], run: () => shiftLane
 add({ id: 'record', name: 'Record (again to punch out)', keys: ['R', 'F9'], run: record });
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
 add({ id: 'add-section', name: 'Add a section at the playhead (Flowstate\'s sections; double-click the strip under the bar numbers)', run: () => addSection(snap(engine.position() / RATE, song.tempo(), view.pps, ui.gridPx)) });
+add({ id: 'master', name: 'Show the master chain (EQ, glue compressor, limiter, loudness)', keys: ['Ctrl+M'], run: () => showMaster() });
 add({ id: 'automation', name: 'Automation mode: draw volume, pan and sends', keys: ['Shift+A'], run: toggleAutomation });
 add({
   id: 'clear-automation', name: 'Clear the selected track\'s automation (the parameter its lane shows)',

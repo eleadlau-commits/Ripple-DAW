@@ -1,4 +1,4 @@
-import { applyTrackFx, applyReturns, applyInstrument, addMidiClip, setAutomation } from './lite/mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, addMidiClip, setAutomation, applyMaster } from './lite/mixwasm.js';
 // Ripple's engine on the browser's audio thread. The page passes the WebAssembly module's bytes
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
@@ -40,6 +40,8 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'stop': w.rl_stop(); break;
       case 'seek': w.rl_seek(m.frame); this.seq = m.seq || 0; break;
       case 'master': w.rl_master_gain(m.gain); break;
+      case 'masterfx': applyMaster(w, m); break;
+      case 'loudreset': w.rl_loudness_reset(); break;
       case 'gain': w.rl_track_gain(m.track, m.gain); break;
       case 'pan': w.rl_track_pan(m.track, m.pan); break;
       case 'mute': w.rl_track_mute(m.track, m.on ? 1 : 0); break;
@@ -105,7 +107,9 @@ class RippleEngine extends AudioWorkletProcessor {
         reductions[t] = w.rl_track_reduction(t);
       }
       const returns = [w.rl_return_peak(0), w.rl_return_peak(1)];
-      this.port.postMessage({ type: 'status', position: w.rl_position(), master: [w.rl_master_peak(0), w.rl_master_peak(1)], counting: w.rl_counting(), seq: this.seq || 0, peaks, reductions, returns }, [peaks.buffer, reductions.buffer]);
+      const masterReductions = [w.rl_master_reduction(0), w.rl_master_reduction(1)];
+      const loudness = [w.rl_loudness(0), w.rl_loudness(1), w.rl_loudness(2)];
+      this.port.postMessage({ type: 'status', position: w.rl_position(), master: [w.rl_master_peak(0), w.rl_master_peak(1)], counting: w.rl_counting(), seq: this.seq || 0, peaks, reductions, returns, masterReductions, loudness }, [peaks.buffer, reductions.buffer]);
     }
     return true;
   }

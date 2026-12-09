@@ -49,3 +49,13 @@ export function setAutomation(w, lane, param, points) {
   points.forEach((p, i) => buf.set(p, i * 2));
   return w.rl_automation(lane, param);
 }
+
+// The master chain (masterOf(room)): EQ and glue compressor by the MASTER track number, then the
+// limiter. The fader is separate (rl_master_gain).
+export const MASTER = 0xffff;
+export function applyMaster(w, m) {
+  const e = m.eq, c = m.comp, l = m.limiter;
+  if (e) w.rl_track_eq(MASTER, e.on ? 1 : 0, e.cut, e.lowFreq, e.low, e.midFreq, e.mid, e.midQ, e.highFreq, e.high);
+  if (c) w.rl_track_comp(MASTER, c.on ? 1 : 0, c.threshold, c.ratio, c.attack, c.release, c.knee, c.makeup);
+  if (l) w.rl_limiter(l.on ? 1 : 0, l.gain, l.ceiling, l.release);
+}

@@ -2,6 +2,7 @@
 //! made while `process` runs, with commands of every kind arriving between blocks.
 
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
+use ripple_engine::master::LimiterSettings;
 use ripple_engine::synth::SynthSettings;
 use ripple_engine::{
     new, Clip, Command, Config, Envelope, Input, MidiClip, Monitor, Note, NoteEvent, Notes, Param,
@@ -307,6 +308,32 @@ fn process_never_allocates_or_frees() {
                 plugin: Some(Box::new(Plug(0))),
             })
             .unwrap();
+        }
+        // The master chain switched on and off and moved; loudness reset now and then.
+        if round % 15 == 0 {
+            let on = round % 30 == 0;
+            ctl.send(Command::SetMasterEq(EqSettings {
+                on,
+                mid_db: 3.0,
+                ..Default::default()
+            }))
+            .unwrap();
+            ctl.send(Command::SetMasterComp(CompSettings {
+                on,
+                threshold_db: -20.0,
+                ..Default::default()
+            }))
+            .unwrap();
+            ctl.send(Command::SetLimiter(LimiterSettings {
+                on: round % 45 != 0,
+                gain_db: (round % 12) as f32,
+                ceiling_db: -1.0,
+                release_ms: 60.0,
+            }))
+            .unwrap();
+            if round % 60 == 0 {
+                ctl.send(Command::ResetLoudness).unwrap();
+            }
         }
         // Automation: the fader, pan and a send of track 1 come and go; a bad send is refused.
         if round % 20 == 0 {

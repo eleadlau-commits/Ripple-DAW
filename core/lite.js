@@ -443,12 +443,39 @@ export function setLoop(world, roomId, changes) {
   return loopOf(roomOf(world, roomId));
 }
 
-export const masterOf = (room) => ({ gain: clamp(num(room?.master?.gain, 1), 0, 4) });
+// The master: its chain (EQ, glue compressor, limiter, in that order) and fader.
+// A glue compressor's starting point: gentle, slow enough to keep the transients.
+const GLUE = { threshold: -12, ratio: 2, attack: 10, release: 200, knee: 6, makeup: 0 };
+export const limiterOf = (l) => ({
+  on: !!l?.on,
+  gain: clamp(num(l?.gain, 0), 0, 24),
+  ceiling: clamp(num(l?.ceiling, -1), -12, 0),
+  release: clamp(num(l?.release, 100), 1, 1000),
+});
+export const masterOf = (room) => {
+  const m = room?.master || {};
+  return {
+    gain: clamp(num(m.gain, 1), 0, 4),
+    eq: eqOf(m.eq),
+    comp: compOf({ ...GLUE, ...(m.comp || {}) }),
+    limiter: limiterOf(m.limiter),
+  };
+};
 
-export function setMaster(world, roomId, { gain }) {
-  if (!roomOf(world, roomId)) return null;
-  updateRoom(world, roomId, { master: { gain: clamp(num(gain, 1), 0, 4) } });
-  return masterOf(roomOf(world, roomId));
+// Changes the master: { gain?, eq?: {...}, comp?: {...}, limiter?: {...} }, each merged into
+// what is there.
+export function setMaster(world, roomId, changes) {
+  const room = roomOf(world, roomId);
+  if (!room) return null;
+  const now = masterOf(room);
+  const saved = room.master || {};
+  const next = { ...saved };
+  if (changes.gain != null) next.gain = clamp(num(changes.gain, 1), 0, 4);
+  if (changes.eq) next.eq = eqOf({ ...now.eq, ...changes.eq });
+  if (changes.comp) next.comp = compOf({ ...now.comp, ...changes.comp });
+  if (changes.limiter) next.limiter = limiterOf({ ...now.limiter, ...changes.limiter });
+  updateRoom(world, roomId, { master: next });
+  return masterOf(room);
 }
 
 // The two return tracks: A with the reverb, B with the delay.

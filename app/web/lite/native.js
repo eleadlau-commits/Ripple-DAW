@@ -77,6 +77,9 @@ export class NativeLink extends EngineLink {
       this.status.master = m.master;
       this.status.reductions = m.reductions;
       this.status.returns = m.returns;
+      this.status.masterReductions = m.masterReductions || [0, 0];
+      // Unmeasured loudness: -Infinity from the worklet, null from the desktop app.
+      this.status.loudness = (m.loudness || [null, null, null]).map((v) => (v == null ? -Infinity : v));
       this.status.counting = m.counting || 0;
       for (const fn of this.listeners) fn(this.status);
       return;

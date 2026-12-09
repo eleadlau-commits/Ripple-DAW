@@ -67,6 +67,11 @@ on with their detected tempo; recordings warp at the tempo they were played to. 
 clip to see its Clip device: warp on/off, its tempo, Detect, and Song tempo (the song follows the
 clip). Changing the tempo keeps MIDI clips, warped clips and the loop on their bars.
 
+**Master chain:** click the master meter (top right) or press Ctrl+M. The device panel then
+shows the master's EQ, glue compressor and limiter (look-ahead, brickwall at its ceiling), then
+the loudness of what leaves: momentary, short-term and integrated LUFS (ITU-R BS.1770 with
+gating, reset each time play starts) and the peak. Exports go through the same chain.
+
 **Sections:** Flowstate's sections (Intro, Verse...) show in the strip under the bar numbers.
 Click one to jump there, drag its mark to move it, double-click the strip to add one, and
 double-click a name to rename it (an empty name removes it). Tempo changes keep sections, and

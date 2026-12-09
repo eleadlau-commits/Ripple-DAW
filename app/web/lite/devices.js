@@ -204,8 +204,6 @@ export function createDevices({ root, song, engine, change, ui }) {
     // Live: what you hear while dragging. Commit: one undo step.
     const live = (part, k, v) => engine.fx(t.lane, { ...t, [part]: part === 'sends' ? v : { ...t[part], [k]: v } });
     const commit = (label, part, k, v) => change(label, (w, r) => L.setTrack(w, r, t.lane, { [part]: part === 'sends' ? v : { [k]: v } }));
-    const eqParam = (label, k, o) => param(label, { get: () => t.eq[k], set: (v) => { live('eq', k, v); drawEq({ ...t.eq, [k]: v }); }, commit: (v) => commit('EQ', 'eq', k, v), ...o });
-    const compParam = (label, k, o) => param(label, { get: () => t.comp[k], set: (v) => live('comp', k, v), commit: (v) => commit('Compressor', 'comp', k, v), ...o });
     const out = [];
 
     const name = h('div', 'dev-track');
@@ -217,58 +215,10 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (t.instrument) out.push(synthDevice(t));
     out.push(pluginsDevice(t));
 
-    const eq = device('EQ', 'eq', t.eq.on, () => commit('EQ on/off', 'eq', 'on', !t.eq.on));
-    const canvas = h('canvas', 'eq-curve');
-    canvas.width = 240 * devicePixelRatio;
-    canvas.height = 72 * devicePixelRatio;
-    eq.append(canvas);
-    const row = h('div', 'params');
-    row.append(
-      eqParam('Low cut', 'cut', { min: 0, max: 1000, step: 2, reset: 0, show: (v) => (v <= 0 ? 'Off' : hz(v)) }),
-      eqParam('Low', 'low', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
-      eqParam('Mid', 'mid', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
-      eqParam('Mid freq', 'midFreq', { min: 50, max: 18000, step: 0.02, reset: 1000, show: hz, log: true }),
-      eqParam('Width', 'midQ', { min: 0.1, max: 18, step: 0.02, reset: 0.9, show: (v) => `Q ${v.toFixed(2)}`, log: true }),
-      eqParam('High', 'high', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
-    );
-    eq.append(row);
-    out.push(eq);
-    const drawEq = (e) => {
-      const g = canvas.getContext('2d');
-      const W = canvas.width, H = canvas.height;
-      g.clearRect(0, 0, W, H);
-      g.strokeStyle = '#22262f';
-      g.lineWidth = 1;
-      for (const f of [100, 1000, 10000]) { const x = xOfFreq(f) * W; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
-      g.beginPath(); g.moveTo(0, H / 2); g.lineTo(W, H / 2); g.stroke();
-      g.strokeStyle = e.on ? t.color : '#5b6070';
-      g.lineWidth = 2 * devicePixelRatio;
-      g.beginPath();
-      for (let x = 0; x <= W; x += 2) {
-        const y = H / 2 - (eqDb({ ...e, on: true }, freqAt(x / W)) / 24) * (H / 2);
-        if (x === 0) g.moveTo(x, y); else g.lineTo(x, y);
-      }
-      g.stroke();
-    };
-    drawEq(t.eq);
-
-    const comp = device('Compressor', 'comp', t.comp.on, () => commit('Compressor on/off', 'comp', 'on', !t.comp.on));
-    const crow = h('div', 'params');
-    crow.append(
-      compParam('Threshold', 'threshold', { min: -60, max: 0, step: 0.2, reset: -18, show: db }),
-      compParam('Ratio', 'ratio', { min: 1, max: 100, step: 0.01, reset: 4, show: (v) => (v >= 100 ? 'inf : 1' : `${v.toFixed(1)} : 1`), log: true }),
-      compParam('Attack', 'attack', { min: 0.1, max: 300, step: 0.03, reset: 10, show: ms, log: true }),
-      compParam('Release', 'release', { min: 5, max: 3000, step: 0.03, reset: 120, show: ms, log: true }),
-      compParam('Knee', 'knee', { min: 0, max: 24, step: 0.1, reset: 6, show: db }),
-      compParam('Makeup', 'makeup', { min: -12, max: 36, step: 0.1, reset: 0, show: db }),
-    );
-    comp.append(crow);
-    const gr = h('div', 'gr');
-    gr.title = 'Gain reduction';
-    gr.append(h('i'));
-    comp.append(gr);
-    grMeter = gr.firstChild;
-    out.push(comp);
+    out.push(eqDevice(t.eq, t.color, (k, v) => live('eq', k, v), (label, k, v) => commit(label, 'eq', k, v)));
+    const comp = compDevice('Compressor', t.comp, (k, v) => live('comp', k, v), (label, k, v) => commit(label, 'comp', k, v));
+    grMeter = comp.gr;
+    out.push(comp.el);
 
     const sends = device('Sends', 'sends');
     const srow = h('div', 'params');
@@ -283,6 +233,67 @@ export function createDevices({ root, song, engine, change, ui }) {
     sends.append(srow);
     out.push(sends);
     return out;
+  }
+
+  // An EQ: its settings, a live preview and an undo step per change, and its curve in `color`.
+  function eqDevice(e0, color, live, commit) {
+    const eqParam = (label, k, o) => param(label, { get: () => e0[k], set: (v) => { live(k, v); drawEq({ ...e0, [k]: v }); }, commit: (v) => commit('EQ', k, v), ...o });
+    const eq = device('EQ', 'eq', e0.on, () => commit('EQ on/off', 'on', !e0.on));
+    const canvas = h('canvas', 'eq-curve');
+    canvas.width = 240 * devicePixelRatio;
+    canvas.height = 72 * devicePixelRatio;
+    eq.append(canvas);
+    const row = h('div', 'params');
+    row.append(
+      eqParam('Low cut', 'cut', { min: 0, max: 1000, step: 2, reset: 0, show: (v) => (v <= 0 ? 'Off' : hz(v)) }),
+      eqParam('Low', 'low', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
+      eqParam('Mid', 'mid', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
+      eqParam('Mid freq', 'midFreq', { min: 50, max: 18000, step: 0.02, reset: 1000, show: hz, log: true }),
+      eqParam('Width', 'midQ', { min: 0.1, max: 18, step: 0.02, reset: 0.9, show: (v) => `Q ${v.toFixed(2)}`, log: true }),
+      eqParam('High', 'high', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
+    );
+    eq.append(row);
+    const drawEq = (e) => {
+      const g = canvas.getContext('2d');
+      const W = canvas.width, H = canvas.height;
+      g.clearRect(0, 0, W, H);
+      g.strokeStyle = '#22262f';
+      g.lineWidth = 1;
+      for (const f of [100, 1000, 10000]) { const x = xOfFreq(f) * W; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+      g.beginPath(); g.moveTo(0, H / 2); g.lineTo(W, H / 2); g.stroke();
+      g.strokeStyle = e.on ? color : '#5b6070';
+      g.lineWidth = 2 * devicePixelRatio;
+      g.beginPath();
+      for (let x = 0; x <= W; x += 2) {
+        const y = H / 2 - (eqDb({ ...e, on: true }, freqAt(x / W)) / 24) * (H / 2);
+        if (x === 0) g.moveTo(x, y); else g.lineTo(x, y);
+      }
+      g.stroke();
+    };
+    drawEq(e0);
+    return eq;
+  }
+
+  // A compressor: its settings, a live preview and an undo step per change; .gr is its meter.
+  function compDevice(title, c0, live, commit) {
+    const compParam = (label, k, o) => param(label, { get: () => c0[k], set: (v) => live(k, v), commit: (v) => commit(title, k, v), ...o });
+
+    const comp = device(title, 'comp', c0.on, () => commit(`${title} on/off`, 'on', !c0.on));
+    const crow = h('div', 'params');
+    crow.append(
+      compParam('Threshold', 'threshold', { min: -60, max: 0, step: 0.2, reset: -18, show: db }),
+      compParam('Ratio', 'ratio', { min: 1, max: 100, step: 0.01, reset: 4, show: (v) => (v >= 100 ? 'inf : 1' : `${v.toFixed(1)} : 1`), log: true }),
+      compParam('Attack', 'attack', { min: 0.1, max: 300, step: 0.03, reset: 10, show: ms, log: true }),
+      compParam('Release', 'release', { min: 5, max: 3000, step: 0.03, reset: 120, show: ms, log: true }),
+      compParam('Knee', 'knee', { min: 0, max: 24, step: 0.1, reset: 6, show: db }),
+      compParam('Makeup', 'makeup', { min: -12, max: 36, step: 0.1, reset: 0, show: db }),
+    );
+    comp.append(crow);
+    const gr = h('div', 'gr');
+    gr.title = 'Gain reduction';
+    gr.append(h('i'));
+    comp.append(gr);
+    return { el: comp, gr: gr.firstChild };
   }
 
   // ---- The built-in synth (instrument tracks) ----
@@ -384,13 +395,80 @@ export function createDevices({ root, song, engine, change, ui }) {
     return d;
   }
 
+  // ---- The master: EQ, glue compressor, limiter, and the loudness of what leaves ----
+
+  const loudEls = {};
+  let masterGr = null, limiterGr = null;
+  let peakHold = 0, wasPlaying = false;
+  const lufsText = (v) => (Number.isFinite(v) ? `${v.toFixed(1)} LUFS` : '-inf');
+
+  function masterDevices() {
+    const m = L.masterOf(song.room);
+    const live = (part, k, v) => engine.masterFx({ ...m, [part]: { ...m[part], [k]: v } });
+    const commit = (part) => (label, k, v) => change(label, (w, r) => L.setMaster(w, r, { [part]: { [k]: v } }));
+    const out = [];
+    const name = h('div', 'dev-track master');
+    name.append(h('span', 'name', 'Master'));
+    name.title = 'The master chain: EQ, glue compressor, limiter, then the master fader (top right). Ctrl+M, or pick a track to go back.';
+    out.push(name);
+    out.push(eqDevice(m.eq, '#46d1e0', (k, v) => live('eq', k, v), commit('eq')));
+    const glue = compDevice('Glue compressor', m.comp, (k, v) => live('comp', k, v), commit('comp'));
+    masterGr = glue.gr;
+    out.push(glue.el);
+
+    const lim = device('Limiter', 'limiter', m.limiter.on, () => commit('limiter')('Limiter on/off', 'on', !m.limiter.on));
+    const lp = (label, k, o) => param(label, { get: () => m.limiter[k], set: (v) => live('limiter', k, v), commit: (v) => commit('limiter')('Limiter', k, v), ...o });
+    const lrow = h('div', 'params');
+    lrow.append(
+      lp('Gain', 'gain', { min: 0, max: 24, step: 0.05, reset: 0, show: db }),
+      lp('Ceiling', 'ceiling', { min: -12, max: 0, step: 0.02, reset: -1, show: db }),
+      lp('Release', 'release', { min: 1, max: 1000, step: 0.03, reset: 100, show: ms, log: true }),
+    );
+    lim.append(lrow);
+    const lgr = h('div', 'gr');
+    lgr.title = 'Gain reduction';
+    lgr.append(h('i'));
+    lim.append(lgr);
+    limiterGr = lgr.firstChild;
+    out.push(lim);
+
+    const loud = device('Loudness', 'loudness');
+    const reset = h('button', 'dev-btn', 'Reset');
+    reset.title = 'Start the integrated loudness again (playing from the start does too)';
+    reset.onclick = (e) => { e.stopPropagation(); engine.resetLoudness(); peakHold = 0; };
+    loud.querySelector('.dev-head').append(reset);
+    const grid = h('div', 'loud-grid');
+    for (const [k, label, title] of [
+      ['m', 'Momentary', 'The last 0.4 s'], ['s', 'Short-term', 'The last 3 s'],
+      ['i', 'Integrated', 'Since play started: what streaming services measure (most aim for -14 LUFS)'], ['p', 'Peak', 'The loudest sample since play started'],
+    ]) {
+      const cell = h('div', 'loud');
+      cell.title = title;
+      cell.append(h('small', null, label));
+      loudEls[k] = h('b', null, '-inf');
+      cell.append(loudEls[k]);
+      grid.append(cell);
+    }
+    loud.append(grid);
+    out.push(loud);
+    return out;
+  }
+
   let shown = '';
-  const shownKey = () => `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}`;
+  const shownKey = () => (ui.master ? 'master' : `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}`);
   function render() {
     root.replaceChildren();
     shown = shownKey();
+    masterGr = limiterGr = null;
+    if (!song.room) return;
+    if (ui.master) {
+      root.append(...masterDevices(), h('div', 'spacer'));
+      const list = L.returnsOf(song.room);
+      list.forEach((r, i) => root.append(returnDevice(r, i, list)));
+      return;
+    }
     const t = ui.tracks[ui.lane];
-    if (!t || !song.room) return;
+    if (!t) return;
     const c = selectedClip();
     if (c) root.append(clipDevice(c));
     root.append(...trackFx(t), h('div', 'spacer'));
@@ -403,6 +481,22 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (shown !== shownKey()) render();
     if (grMeter) grMeter.style.transform = `scaleX(${Math.min(1, (status.reductions?.[ui.lane] || 0) / 24)})`;
     retMeters.forEach((m, i) => { if (m) m.style.transform = `scaleX(${Math.min(1, (status.returns?.[i] || 0) * 1.4)})`; });
+    if (ui.master) {
+      const r = status.masterReductions || [0, 0];
+      if (masterGr) masterGr.style.transform = `scaleX(${Math.min(1, r[0] / 24)})`;
+      if (limiterGr) limiterGr.style.transform = `scaleX(${Math.min(1, r[1] / 24)})`;
+      const [mo, st, it] = status.loudness || [];
+      if (status.playing && !wasPlaying) peakHold = 0; // as the engine resets loudness on play
+      wasPlaying = status.playing;
+      peakHold = Math.max(peakHold, ...(status.master || [0, 0]));
+      if (loudEls.m) {
+        loudEls.m.textContent = lufsText(mo);
+        loudEls.s.textContent = lufsText(st);
+        loudEls.i.textContent = lufsText(it);
+        loudEls.p.textContent = peakHold > 0 ? dbText(Math.max(-70, L.toDb(peakHold))) : '-inf';
+        loudEls.p.classList.toggle('over', peakHold > 0.999);
+      }
+    }
   }
 
   return { render, meter };
