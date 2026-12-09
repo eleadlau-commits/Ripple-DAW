@@ -9,14 +9,14 @@ license.workspace = true
 # The standard setup. Needs Windows, Visual Studio and LLVM (LIBCLANG_PATH); cpal fetches the
 # ASIO SDK itself. Without it the host falls back to the system's default driver, for
 # development only.
-asio = ["cpal/asio"]
+asio = ["ripple-native/asio"]
 
 [dependencies]
 ripple-engine = { path = "../ripple-engine" }
 ripple-vst3 = { path = "../ripple-vst3" }
+ripple-native = { path = "../ripple-native" }
 cpal = "0.18"
 hound = "3.5"
-rtrb = "0.3"
 
 [build-dependencies]
 # Gives the Windows exe a version resource and manifest. Unsigned exes without them are what

@@ -1,0 +1,18 @@
+[package]
+name = "ripple-native"
+description = "The desktop app's engine side: the Lite page's engine messages (the same ones the AudioWorklet takes), VST3 plug-ins, and status, driving ripple-engine on the audio interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ripple-engine = { path = "../ripple-engine" }
+ripple-vst3 = { path = "../ripple-vst3" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cpal = "0.18"
+rtrb = "0.3"
+
+[features]
+# The standard setup: ASIO (see ripple-host's Cargo.toml for what building it needs).
+asio = ["cpal/asio"]
