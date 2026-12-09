@@ -1,6 +1,7 @@
 //! The benchmark project: many tracks of clips all sounding at once. Shared by the benchmark
 //! test (the CI gate) and the `bench` example (a readable report).
 
+use crate::fx::{CompSettings, EqSettings};
 use crate::{new, Clip, Command, Config, Engine, Sample, SAMPLE_RATE};
 use std::sync::Arc;
 use std::time::Instant;
@@ -31,11 +32,17 @@ impl Report {
 /// Builds `tracks` tracks with `clips` overlapping ten-second clips each (so every track is
 /// always sounding), plays `blocks` blocks of `block` frames, and times them.
 pub fn run(tracks: usize, clips: usize, block: usize, blocks: usize) -> Report {
+    run_with(tracks, clips, block, blocks, false)
+}
+
+/// As [`run`]; with `effects`, every track also has its EQ (all four bands) and compressor on
+/// and sends to both returns, so the reverb and the delay run too.
+pub fn run_with(tracks: usize, clips: usize, block: usize, blocks: usize, effects: bool) -> Report {
     let (mut engine, mut ctl) = new(Config {
         max_block: block,
         tracks,
         clips_per_track: clips,
-        queue: tracks * (clips + 1) + 16,
+        queue: tracks * (clips + 5) + 16,
         record_buffer: 4096,
     });
     let frames = SAMPLE_RATE as usize * 10;
@@ -63,6 +70,32 @@ pub fn run(tracks: usize, clips: usize, block: usize, blocks: usize) -> Report {
             pan: (t as f32 / tracks as f32) * 2.0 - 1.0,
         })
         .unwrap();
+        if effects {
+            let eq = EqSettings {
+                on: true,
+                cut: 40.0,
+                low_db: 2.0,
+                mid_db: -3.0,
+                high_db: 1.5,
+                ..Default::default()
+            };
+            let comp = CompSettings {
+                on: true,
+                threshold_db: -30.0,
+                ..Default::default()
+            };
+            ctl.send(Command::SetTrackEq { track: t, eq }).unwrap();
+            ctl.send(Command::SetTrackComp { track: t, comp }).unwrap();
+            for send in 0..crate::RETURNS {
+                let amount = 0.3;
+                ctl.send(Command::SetTrackSend {
+                    track: t,
+                    send,
+                    amount,
+                })
+                .unwrap();
+            }
+        }
     }
     ctl.send(Command::Play).unwrap();
     let mut left = vec![0.0; block];

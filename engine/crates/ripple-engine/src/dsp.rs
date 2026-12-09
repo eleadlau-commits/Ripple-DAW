@@ -105,6 +105,25 @@ pub(crate) fn ramp_in_place(left: &mut [f32], right: &mut [f32], from: f32, to: 
     peaks
 }
 
+/// Scales left and right by their own gains, each ramping from `from` to `to`. Returns the peak.
+pub(crate) fn ramp_pair_in_place(
+    left: &mut [f32],
+    right: &mut [f32],
+    from: [f32; 2],
+    to: [f32; 2],
+) -> f32 {
+    let n = left.len();
+    let step = [(to[0] - from[0]) / n as f32, (to[1] - from[1]) / n as f32];
+    let mut peak = 0.0f32;
+    for i in 0..n {
+        let k = (i + 1) as f32;
+        left[i] *= from[0] + step[0] * k;
+        right[i] *= from[1] + step[1] * k;
+        peak = peak.max(left[i].abs()).max(right[i].abs());
+    }
+    peak
+}
+
 /// The tempo grid, in frames.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Grid {

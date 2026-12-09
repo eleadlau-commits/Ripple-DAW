@@ -9,6 +9,7 @@
 //! the left and right channels at `rl_sample_ptr(id, 0|1)`, then `rl_sample_commit(id)` makes it
 //! usable by clips.
 
+use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::{
     new, Clip, Command, Config, Controller, Engine, Input, Monitor, Recording, Sample, TrackInput,
 };
@@ -495,6 +496,141 @@ pub extern "C" fn rl_master_peak(channel: u32) -> f32 {
     })
 }
 
+/// A track's send to return `to` (0 A, 1 B), as a gain.
+#[no_mangle]
+pub extern "C" fn rl_track_send(track: u32, to: u32, amount: f32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackSend {
+                track: track as usize,
+                send: to as usize,
+                amount,
+            },
+        )
+    })
+}
+
+/// A track's EQ: on, low cut (Hz, 0 off), low shelf, bell (with its width), high shelf.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rl_track_eq(
+    track: u32,
+    on: u32,
+    cut: f32,
+    low_freq: f32,
+    low_db: f32,
+    mid_freq: f32,
+    mid_db: f32,
+    mid_q: f32,
+    high_freq: f32,
+    high_db: f32,
+) -> i32 {
+    let eq = EqSettings {
+        on: on != 0,
+        cut,
+        low_freq,
+        low_db,
+        mid_freq,
+        mid_db,
+        mid_q,
+        high_freq,
+        high_db,
+    };
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackEq {
+                track: track as usize,
+                eq,
+            },
+        )
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rl_track_comp(
+    track: u32,
+    on: u32,
+    threshold_db: f32,
+    ratio: f32,
+    attack_ms: f32,
+    release_ms: f32,
+    knee_db: f32,
+    makeup_db: f32,
+) -> i32 {
+    let comp = CompSettings {
+        on: on != 0,
+        threshold_db,
+        ratio,
+        attack_ms,
+        release_ms,
+        knee_db,
+        makeup_db,
+    };
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackComp {
+                track: track as usize,
+                comp,
+            },
+        )
+    })
+}
+
+/// A return's gain, pan and mute.
+#[no_mangle]
+pub extern "C" fn rl_return(ret: u32, gain: f32, pan: f32, mute: u32) -> i32 {
+    with(|st| {
+        let ret = ret as usize;
+        let a = send(st, Command::SetReturnGain { ret, gain });
+        let b = send(st, Command::SetReturnPan { ret, pan });
+        let c = send(
+            st,
+            Command::SetReturnMute {
+                ret,
+                mute: mute != 0,
+            },
+        );
+        a.min(b).min(c)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_reverb(size: f32, damp: f32, width: f32, predelay_ms: f32) -> i32 {
+    let s = ReverbSettings {
+        size,
+        damp,
+        width,
+        predelay_ms,
+    };
+    with(|st| send(st, Command::SetReverb(s)))
+}
+
+#[no_mangle]
+pub extern "C" fn rl_delay(beats: f32, feedback: f32, ping_pong: u32, tone: f32) -> i32 {
+    let s = DelaySettings {
+        beats,
+        feedback,
+        ping_pong: ping_pong != 0,
+        tone,
+    };
+    with(|st| send(st, Command::SetDelay(s)))
+}
+
+#[no_mangle]
+pub extern "C" fn rl_return_peak(ret: u32) -> f32 {
+    with(|st| st.ctl.status().take_return_peak(ret as usize))
+}
+
+/// How far a track's compressor turned it down since this was last read, dB.
+#[no_mangle]
+pub extern "C" fn rl_track_reduction(track: u32) -> f32 {
+    with(|st| st.ctl.status().take_track_reduction(track as usize))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,5 +685,23 @@ mod tests {
         assert_eq!(take[63], 0.75);
         rl_takes_clear();
         assert_eq!(rl_takes(), 0);
+
+        // Effects: every export is accepted, and a send makes the reverb return sound.
+        assert_eq!(
+            rl_track_eq(0, 1, 30.0, 120.0, 2.0, 1000.0, -3.0, 0.9, 8000.0, 1.0),
+            0
+        );
+        assert_eq!(rl_track_comp(0, 1, -20.0, 4.0, 10.0, 100.0, 6.0, 0.0), 0);
+        assert_eq!(rl_track_send(0, 0, 1.0), 0);
+        assert_eq!(rl_return(0, 1.0, 0.0, 0), 0);
+        assert_eq!(rl_reverb(0.5, 0.5, 1.0, 0.0), 0);
+        assert_eq!(rl_delay(0.5, 0.3, 1, 5000.0), 0);
+        rl_seek(0.0);
+        // The reverb's shortest comb is about 1200 frames.
+        for _ in 0..16 {
+            rl_process(128);
+        }
+        assert!(rl_return_peak(0) > 0.0);
+        assert!(rl_track_reduction(0) > 0.0);
     }
 }

@@ -19,6 +19,7 @@
 
 pub mod bench;
 mod dsp;
+pub mod fx;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -80,6 +81,9 @@ pub struct Recording {
 
 /// Ripple's one sample rate. Audio at any other rate is converted on import.
 pub const SAMPLE_RATE: u32 = 48_000;
+
+/// Return tracks: A has the reverb, B the delay. Every track has a send to each.
+pub const RETURNS: usize = 2;
 
 /// Audio held in memory, planar stereo at [`SAMPLE_RATE`].
 #[derive(Debug, Default)]
@@ -220,6 +224,36 @@ pub enum Command {
     SetMetronome(bool),
     /// Frames of count-in (clicks only) before playback starts on the next `Play`. 0 for none.
     SetCountIn(u64),
+    /// How much of a track goes to a return (after its fader), as a gain.
+    SetTrackSend {
+        track: usize,
+        send: usize,
+        amount: f32,
+    },
+    SetTrackEq {
+        track: usize,
+        eq: fx::EqSettings,
+    },
+    SetTrackComp {
+        track: usize,
+        comp: fx::CompSettings,
+    },
+    SetReturnGain {
+        ret: usize,
+        gain: f32,
+    },
+    SetReturnPan {
+        ret: usize,
+        pan: f32,
+    },
+    SetReturnMute {
+        ret: usize,
+        mute: bool,
+    },
+    /// Return A's reverb.
+    SetReverb(fx::ReverbSettings),
+    /// Return B's delay.
+    SetDelay(fx::DelaySettings),
 }
 
 /// Sizes fixed when the engine is made. Nothing grows while audio runs.
@@ -256,6 +290,9 @@ pub struct Status {
     /// Peak level per track since it was last read, as f32 bits.
     track_peaks: Box<[AtomicU32]>,
     master_peak: [AtomicU32; 2],
+    return_peaks: [AtomicU32; RETURNS],
+    /// The deepest compressor gain reduction per track since it was last read, dB as f32 bits.
+    track_reduction: Box<[AtomicU32]>,
     /// Commands the engine had to refuse (a track's clips full, a track out of range).
     refused: AtomicU64,
     /// Audio the engine could not hand back because the return queue was full; leaked, never
@@ -274,6 +311,8 @@ impl Status {
             playing: AtomicBool::new(false),
             track_peaks: (0..tracks).map(|_| AtomicU32::new(0)).collect(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            return_peaks: [AtomicU32::new(0), AtomicU32::new(0)],
+            track_reduction: (0..tracks).map(|_| AtomicU32::new(0)).collect(),
             refused: AtomicU64::new(0),
             leaked: AtomicU64::new(0),
             recording: AtomicBool::new(false),
@@ -298,6 +337,20 @@ impl Status {
     pub fn take_master_peak(&self) -> [f32; 2] {
         [0, 1].map(|c| f32::from_bits(self.master_peak[c].swap(0, Ordering::Relaxed)))
     }
+    /// A return's peak level since it was last read.
+    pub fn take_return_peak(&self, ret: usize) -> f32 {
+        self.return_peaks
+            .get(ret)
+            .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
+    }
+
+    /// How far a track's compressor turned it down since this was last read, dB (positive).
+    pub fn take_track_reduction(&self, track: usize) -> f32 {
+        self.track_reduction
+            .get(track)
+            .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
+    }
+
     pub fn refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
     }
@@ -466,6 +519,22 @@ struct Track {
     input: Option<TrackInput>,
     arm: bool,
     monitor: Monitor,
+    eq: fx::Eq,
+    comp: fx::Compressor,
+    sends: [f32; RETURNS],
+    /// The send gains in use at the end of the last block.
+    send_current: [f32; RETURNS],
+}
+
+/// A return track: what the sends feed, through its effect, to the master.
+#[derive(Debug, Clone, Copy)]
+struct Return {
+    gain: f32,
+    pan: f32,
+    mute: bool,
+    current: [f32; 2],
+    /// Frames since anything was last sent to it; past its effect's tail it is skipped.
+    idle: u64,
 }
 
 impl Track {
@@ -487,6 +556,11 @@ pub struct Engine {
     status: Arc<Status>,
     tracks: Vec<Track>,
     scratch: [Vec<f32>; 2],
+    returns: [Return; RETURNS],
+    /// What the sends add up to, per return, for one block.
+    bus: [[Vec<f32>; 2]; RETURNS],
+    reverb: fx::Reverb,
+    delay: fx::Delay,
     master_gain: f32,
     master_current: f32,
     position: u64,
@@ -525,8 +599,20 @@ pub fn new(config: Config) -> (Engine, Controller) {
             input: None,
             arm: false,
             monitor: Monitor::Auto,
+            eq: fx::Eq::default(),
+            comp: fx::Compressor::default(),
+            sends: [0.0; RETURNS],
+            send_current: [0.0; RETURNS],
         })
         .collect();
+    let ret = Return {
+        gain: 1.0,
+        pan: 0.0,
+        mute: false,
+        current: [0.0, 0.0],
+        idle: u64::MAX / 2,
+    };
+    let bus = || [vec![0.0; config.max_block], vec![0.0; config.max_block]];
     let engine = Engine {
         config,
         commands: cmd_rx,
@@ -534,6 +620,10 @@ pub fn new(config: Config) -> (Engine, Controller) {
         status: status.clone(),
         tracks,
         scratch: [vec![0.0; config.max_block], vec![0.0; config.max_block]],
+        returns: [ret; RETURNS],
+        bus: [bus(), bus()],
+        reverb: fx::Reverb::new(),
+        delay: fx::Delay::new(),
         master_gain: 1.0,
         master_current: 0.0,
         position: 0,
@@ -710,6 +800,36 @@ impl Engine {
                 }
                 Command::SetMetronome(on) => self.metronome = on,
                 Command::SetCountIn(frames) => self.count_in = frames,
+                Command::SetTrackSend {
+                    track,
+                    send,
+                    amount,
+                } => match self.tracks.get_mut(track) {
+                    Some(t) if send < RETURNS => t.sends[send] = amount.max(0.0),
+                    _ => self.refuse(),
+                },
+                Command::SetTrackEq { track, eq } => match self.tracks.get_mut(track) {
+                    Some(t) => t.eq.set(&eq),
+                    None => self.refuse(),
+                },
+                Command::SetTrackComp { track, comp } => match self.tracks.get_mut(track) {
+                    Some(t) => t.comp.set(&comp),
+                    None => self.refuse(),
+                },
+                Command::SetReturnGain { ret, gain } => match self.returns.get_mut(ret) {
+                    Some(r) => r.gain = gain.max(0.0),
+                    None => self.refuse(),
+                },
+                Command::SetReturnPan { ret, pan } => match self.returns.get_mut(ret) {
+                    Some(r) => r.pan = pan.clamp(-1.0, 1.0),
+                    None => self.refuse(),
+                },
+                Command::SetReturnMute { ret, mute } => match self.returns.get_mut(ret) {
+                    Some(r) => r.mute = mute,
+                    None => self.refuse(),
+                },
+                Command::SetReverb(s) => self.reverb.set(&s),
+                Command::SetDelay(s) => self.delay.set(&s),
                 Command::RemoveAllClips => {
                     for t in 0..self.tracks.len() {
                         while let Some(clip) = self.tracks[t].clips.pop() {
@@ -780,6 +900,11 @@ impl Engine {
 
         let [sl, sr] = &mut self.scratch;
         let (sl, sr) = (&mut sl[..n], &mut sr[..n]);
+        for [bl, br] in self.bus.iter_mut() {
+            bl[..n].fill(0.0);
+            br[..n].fill(0.0);
+        }
+        let mut sent = [false; RETURNS];
         for (ti, track) in self.tracks.iter_mut().enumerate() {
             let allowed = !track.mute && (!any_solo || track.solo);
             let monitoring = track.monitoring();
@@ -789,7 +914,9 @@ impl Engine {
             } else {
                 [0.0, 0.0]
             };
+            let send_target = if audible { track.sends } else { [0.0; RETURNS] };
             if track.current == [0.0, 0.0] && target == [0.0, 0.0] {
+                track.send_current = send_target;
                 continue;
             }
             sl.fill(0.0);
@@ -812,12 +939,68 @@ impl Engine {
                 }
             }
             let peak = if any {
-                dsp::apply_ramp_add(sl, sr, track.current, target, left, right)
+                track.eq.process(sl, sr);
+                track.comp.process(sl, sr);
+                // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
+                raise_peak(&self.status.track_reduction[ti], 0.0 - track.comp.reduction);
+                let sending =
+                    (0..RETURNS).any(|r| track.send_current[r] != 0.0 || send_target[r] != 0.0);
+                if sending {
+                    // Post-fader sends: the faded signal goes to the master and to each send.
+                    let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
+                    dsp::add(sl, left);
+                    dsp::add(sr, right);
+                    for (r, [bl, br]) in self.bus.iter_mut().enumerate() {
+                        let (a, b) = (track.send_current[r], send_target[r]);
+                        if a != 0.0 || b != 0.0 {
+                            dsp::apply_ramp_add(sl, sr, [a, a], [b, b], &mut bl[..n], &mut br[..n]);
+                            sent[r] = true;
+                        }
+                    }
+                    p
+                } else {
+                    dsp::apply_ramp_add(sl, sr, track.current, target, left, right)
+                }
             } else {
                 0.0
             };
             track.current = target;
+            track.send_current = send_target;
             raise_peak(&self.status.track_peaks[ti], peak);
+        }
+
+        // Returns: each runs its effect while something is sent to it or its tail still sounds.
+        let beat = self.tempo.beat;
+        for (r, ret) in self.returns.iter_mut().enumerate() {
+            let target = if ret.mute {
+                [0.0, 0.0]
+            } else {
+                pan_gains(ret.gain, ret.pan)
+            };
+            ret.idle = if sent[r] {
+                0
+            } else {
+                ret.idle.saturating_add(n as u64)
+            };
+            let tail = if r == 0 {
+                self.reverb.tail()
+            } else {
+                self.delay.tail(beat)
+            };
+            if ret.idle > tail + n as u64 {
+                ret.current = target;
+                continue;
+            }
+            let [bl, br] = &mut self.bus[r];
+            let (bl, br) = (&mut bl[..n], &mut br[..n]);
+            if r == 0 {
+                self.reverb.process(bl, br);
+            } else {
+                self.delay.process(bl, br, beat);
+            }
+            let peak = dsp::apply_ramp_add(bl, br, ret.current, target, left, right);
+            ret.current = target;
+            raise_peak(&self.status.return_peaks[r], peak);
         }
 
         let mg = self.master_gain;

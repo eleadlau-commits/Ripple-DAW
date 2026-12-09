@@ -8,9 +8,23 @@ fn main() {
         "{:>7} {:>6} {:>10} {:>10} {:>8} {:>8}",
         "tracks", "block", "mean us", "worst us", "load", "worst"
     );
+    for effects in [false, true] {
+        println!(
+            "{}",
+            if effects {
+                "every track with EQ, compressor and both sends (reverb, delay):"
+            } else {
+                "clips only:"
+            }
+        );
+        report(effects);
+    }
+}
+
+fn report(effects: bool) {
     for &block in &[64, 128, 256] {
         for &tracks in &[8, 32, 64, 128] {
-            let r = bench::run(tracks, 4, block, 2000);
+            let r = bench::run_with(tracks, 4, block, 2000, effects);
             println!(
                 "{:>7} {:>6} {:>10.1} {:>10.1} {:>7.1}% {:>7.1}%",
                 r.tracks,
