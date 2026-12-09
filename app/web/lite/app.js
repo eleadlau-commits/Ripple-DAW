@@ -612,7 +612,8 @@ async function openText(text, name = '') {
   }
 }
 
-function saveFile() {
+async function saveFile() {
+  await song.keepPluginStates();
   const { name, text } = song.save();
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));

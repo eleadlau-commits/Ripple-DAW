@@ -58,6 +58,100 @@ export function createDevices({ root, song, engine, change, ui }) {
     return d;
   }
 
+  // ---- VST3 plug-ins (desktop app) ----
+
+  const params = new Map(); // `${lane}:${slot}` → the plug-in's parameters, once read
+  let open = null; // the slot whose parameters show: `${lane}:${slot}`
+  let picking = null; // the slot the plug-in list is open for
+
+  // The plug-ins a track holds, one row per slot; the open one shows its parameters as knobs.
+  function pluginsDevice(t) {
+    const native = !!engine.native;
+    const d = device('Plug-ins', 'plugins');
+    if (!native) {
+      d.append(h('small', 'dev-note', t.plugins.length ? 'Plug-ins play in the desktop app; they stay in the song here.' : 'VST3 plug-ins work in Ripple Lite for Windows.'));
+    }
+    const slots = [...(t.instrument ? [-1] : []), ...Array.from({ length: L.INSERTS }, (_, i) => i)];
+    const list = h('div', 'plug-slots');
+    for (const slot of slots) {
+      const p = t.plugins.find((x) => x.slot === slot);
+      const key = `${t.lane}:${slot}`;
+      const row = h('div', `plug-slot${open === key ? ' open' : ''}`);
+      row.dataset.slot = slot;
+      const label = h('span', 'plug-name', p ? p.name : slot === -1 ? 'Instrument: built-in synth' : 'Empty');
+      const err = song.pluginErrors?.get(key);
+      if (p) label.title = p.name;
+      if (err) { label.classList.add('error'); label.title = err; }
+      row.append(h('small', null, slot === -1 ? 'Inst' : String(slot + 1)), label);
+      if (p) {
+        label.onclick = (e) => { e.stopPropagation(); open = open === key ? null : key; render(); };
+        const x = h('button', 'dev-btn plug-remove', '×');
+        x.title = `Remove ${p.name}`;
+        x.onclick = (e) => { e.stopPropagation(); if (open === key) open = null; params.delete(key); change('Remove plug-in', (w, r) => L.setPlugin(w, r, t.lane, slot, null)); };
+        row.append(x);
+      } else if (native) {
+        const add = h('button', 'dev-btn plug-add', '+');
+        add.title = slot === -1 ? 'Play this track with a VST3 instrument' : 'Add a VST3 effect';
+        add.onclick = (e) => { e.stopPropagation(); picking = picking === key ? null : key; render(); };
+        row.append(add);
+      }
+      list.append(row);
+      if (picking === key) list.append(picker(t, slot));
+    }
+    // Slots on the left, the open plug-in's parameters beside them.
+    const body = h('div', 'plug-body');
+    body.append(list);
+    if (open && open.startsWith(`${t.lane}:`) && native) body.append(paramKnobs(t, Number(open.split(':')[1])));
+    d.append(body);
+    return d;
+  }
+
+  let available = null; // engine.plugins(), read once
+  function picker(t, slot) {
+    const box = h('div', 'plug-picker');
+    if (!available) {
+      box.append(h('small', null, 'Looking for plug-ins…'));
+      engine.plugins().then((l) => { available = l; render(); });
+      return box;
+    }
+    const fits = available.filter((p) => !p.error && (slot === -1 ? p.instrument : !p.instrument));
+    if (!fits.length) box.append(h('small', null, slot === -1 ? 'No VST3 instruments installed.' : 'No VST3 effects installed.'));
+    for (const p of fits) {
+      const b = h('button', 'plug-choice', p.name);
+      b.title = `${p.vendor} · ${p.categories}\n${p.path}`;
+      b.onclick = (e) => {
+        e.stopPropagation();
+        picking = null;
+        open = `${t.lane}:${slot}`;
+        change('Add plug-in', (w, r) => L.setPlugin(w, r, t.lane, slot, { path: p.path, cid: p.cid, name: p.name, instrument: p.instrument }));
+      };
+      box.append(b);
+    }
+    return box;
+  }
+
+  function paramKnobs(t, slot) {
+    const key = `${t.lane}:${slot}`;
+    const box = h('div', 'params plug-params');
+    const list = params.get(key);
+    if (!list) {
+      box.append(h('small', null, 'Reading parameters…'));
+      engine.params(t.lane, slot).then((l) => { params.set(key, l || []); render(); });
+      return box;
+    }
+    if (!list.length) box.append(h('small', null, 'This plug-in shows no parameters.'));
+    for (const q of list.slice(0, 16)) {
+      box.append(param(q.name.slice(0, 14), {
+        get: () => q.value,
+        set: (v) => { engine.param(t.lane, slot, q.id, v); },
+        commit: (v) => { q.value = v; song.dirty = true; engine.param(t.lane, slot, q.id, v).then((r) => { q.text = r?.text; }); },
+        min: 0, max: 1, step: q.steps > 0 ? 1 / q.steps : 0.005, reset: q.default,
+        show: (v) => (Math.abs(v - q.value) < 1e-9 && q.text ? q.text : `${Math.round(v * 100)}%`),
+      }));
+    }
+    return box;
+  }
+
   // ---- The selected audio clip ----
 
   // Warp: the clip follows the song's tempo, at the same pitch. Its tempo is the one it was
@@ -115,6 +209,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     out.push(name);
 
     if (t.instrument) out.push(synthDevice(t));
+    out.push(pluginsDevice(t));
 
     const eq = device('EQ', 'eq', t.eq.on, () => commit('EQ on/off', 'eq', 'on', !t.eq.on));
     const canvas = h('canvas', 'eq-curve');

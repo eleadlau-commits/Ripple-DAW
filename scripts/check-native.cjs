@@ -49,6 +49,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           plugins: { type: 'plugins', list: [{ path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb', vendor: 'V', categories: 'Fx|Reverb', instrument: false }] },
           plugin: { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb' },
           params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
+          param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
+          state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
         }[m.type];
         if (answer) setTimeout(() => window.__ripple(answer), 5);
       },
@@ -81,6 +83,20 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.equal(set.name, 'Verb');
     const params = await page.evaluate(() => ripple.engine.params(0, 0));
     assert.equal(params[0].name, 'Mix');
+
+    // The Plug-ins device: add an effect from the list, see its parameters, save keeps its state.
+    await page.evaluate(() => { ripple.ui.lane = 0; ripple.ui.sel = new Set(); });
+    await page.waitForSelector('#devices .device.plugins');
+    if (await page.evaluate(() => document.body.classList.contains('devices-hidden'))) await page.keyboard.press('Shift+Tab');
+    await page.click('#devices .plug-slot[data-slot="1"] .plug-add');
+    await page.click('#devices .plug-choice >> text=Verb');
+    await page.waitForFunction(() => ripple.song.tracks()[0].plugins.some((p) => p.slot === 1 && p.name === 'Verb'));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3'));
+    await page.waitForSelector('#devices .plug-params .param >> text=Mix');
+    await page.evaluate(() => ripple.song.keepPluginStates());
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).state), 'AQID', 'bytes 1 2 3');
+    await page.keyboard.press('Control+Z');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && !m.path), null, { timeout: 5000 });
 
     assert.deepEqual(errors, []);
     console.log('native: ok');

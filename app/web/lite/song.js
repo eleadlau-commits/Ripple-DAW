@@ -39,6 +39,8 @@ export class Song {
     this.nextNumber = 1;
     this.placed = new Map(); // item id → { lane, key, at } as the engine holds it
     this.midiPlaced = new Map(); // MIDI clip id → { lane, key, at }
+    this.pluginPlaced = new Map(); // `${lane}:${slot}` → `${path}|${cid}` as the engine holds it
+    this.pluginErrors = new Map(); // `${lane}:${slot}` → why it couldn't load
     this.undos = [];
     this.redos = [];
     this.listeners = new Set();
@@ -82,6 +84,12 @@ export class Song {
     this.numbers = new Map();
     this.placed = new Map();
     this.midiPlaced = new Map();
+    for (const key of this.pluginPlaced.keys()) {
+      const [lane, slot] = key.split(':').map(Number);
+      this.engine.setPlugin?.(lane, slot);
+    }
+    this.pluginPlaced = new Map();
+    this.pluginErrors = new Map();
     this.undos = [];
     this.redos = [];
     this.dirty = false;
@@ -199,6 +207,7 @@ export class Song {
       this.engine.fx(t.lane, t);
       this.engine.instrument(t.lane, t.instrument);
     }
+    if (this.engine.native) await this.syncPlugins();
     this.engine.returns(L.returnsOf(this.room));
     this.engine.master(L.masterOf(this.room).gain);
     const tempo = this.tempo();
@@ -206,6 +215,40 @@ export class Song {
     const loop = L.loopOf(this.room);
     if (loop.on) this.engine.loop(Math.round(loop.start * RATE), Math.round(loop.end * RATE));
     else this.engine.loop(0, 0);
+  }
+
+  // VST3 plug-ins (desktop app only; in the browser they stay in the song, silent).
+  async syncPlugins() {
+    const want = new Map();
+    for (const t of this.tracks()) for (const p of t.plugins) want.set(`${t.lane}:${p.slot}`, p);
+    for (const [key, p] of want) {
+      const id = `${p.path}|${p.cid || ''}`;
+      if (this.pluginPlaced.get(key) === id) continue;
+      const [lane, slot] = key.split(':').map(Number);
+      this.pluginPlaced.set(key, id);
+      const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, p.state ? fromBase64(p.state) : null);
+      if (r?.error) this.pluginErrors.set(key, r.error);
+      else this.pluginErrors.delete(key);
+    }
+    for (const key of [...this.pluginPlaced.keys()]) {
+      if (want.has(key)) continue;
+      const [lane, slot] = key.split(':').map(Number);
+      this.pluginPlaced.delete(key);
+      this.pluginErrors.delete(key);
+      await this.engine.setPlugin(lane, slot);
+    }
+  }
+
+  // Reads every plug-in's settings into the song (before saving).
+  async keepPluginStates() {
+    if (!this.engine.native) return;
+    for (const t of this.tracks()) {
+      for (const p of t.plugins) {
+        if (this.pluginErrors.has(`${t.lane}:${p.slot}`)) continue;
+        const bytes = await this.engine.pluginState(t.lane, p.slot);
+        if (bytes?.length) L.setPluginState(this.world, this.roomId, t.lane, p.slot, toBase64(bytes));
+      }
+    }
   }
 
   snapshot() {

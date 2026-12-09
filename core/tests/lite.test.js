@@ -290,3 +290,22 @@ test('a tempo change keeps MIDI, warped clips and the loop on their bars', () =>
   assert.equal(mc.len, 4);
   assert.deepEqual(L.loopOf(room), { start: 4, end: 12, on: true });
 });
+
+test('VST3 plug-ins sit in a track\'s slots and keep their settings', () => {
+  const { w, room } = song();
+  const verb = { path: 'C:\\VST3\\Big Verb.vst3', cid: 'ab'.repeat(16), name: 'Big Verb', instrument: false };
+  L.setPlugin(w, room.id, 0, 1, verb);
+  L.setPlugin(w, room.id, 0, -1, { path: 'C:\\VST3\\Keys.vst3', instrument: true });
+  let t = L.tracksOf(w, room.id)[0];
+  assert.deepEqual(t.plugins.map((p) => [p.slot, p.name]), [[-1, 'Keys'], [1, 'Big Verb']]);
+  L.setPluginState(w, room.id, 0, 1, 'AAEC');
+  t = L.tracksOf(w, room.id)[0];
+  assert.equal(t.plugins[1].state, 'AAEC');
+  L.setPlugin(w, room.id, 0, 1, { ...verb, name: 'Other' }); // replaces what was there
+  assert.equal(L.tracksOf(w, room.id)[0].plugins.length, 2);
+  L.setPlugin(w, room.id, 0, 1, null);
+  L.setPlugin(w, room.id, 0, -1, null);
+  assert.deepEqual(L.tracksOf(w, room.id)[0].plugins, []);
+  assert.ok(!(room.tracks || []).some((x) => x.plugins), 'nothing stored once empty');
+  assert.equal(L.setPlugin(w, room.id, 0, 7, verb).plugins.length, 0, 'no such slot');
+});
