@@ -111,3 +111,52 @@ test('the sample song opens: three clips on lanes 0 to 2 and one recording in th
   assert.equal(L.binOf(w, b.room.id).length, 1);
   for (const c of clips) assert.ok(b.files[c.media], `file for ${c.name}`);
 });
+
+test('the loop brace is off until set, and survives the loader', () => {
+  const { w, room } = song();
+  assert.deepEqual(L.loopOf(M.roomOf(w, room.id)), { start: 0, end: 0, on: false });
+  L.setLoop(w, room.id, { start: 4, end: 2, on: true });
+  assert.deepEqual(L.loopOf(M.roomOf(w, room.id)), { start: 4, end: 4, on: false }, 'an empty loop is off');
+  L.setLoop(w, room.id, { end: 8, on: true });
+  const back = M.mend(JSON.parse(JSON.stringify(w)));
+  assert.deepEqual(L.loopOf(back.rooms.find((r) => r.id === room.id)), { start: 4, end: 8, on: true });
+});
+
+test('splitting a clip makes two that play the same audio end to end', () => {
+  const { w, room, a } = song();
+  L.trimClip(w, a.id, { start: 1, end: 9 }); // plays 8 s from 2 s on the time scale
+  L.fadeClip(w, a.id, { fadeIn: 0.5, fadeOut: 0.25 });
+  assert.equal(L.splitClip(w, a.id, 2), null, 'not at the very edge');
+  const right = L.splitClip(w, a.id, 5);
+  const [l, r] = [a.id, right.id].map((id) => L.clipsOf(w, room.id).find((c) => c.id === id));
+  assert.deepEqual([l.at, l.offset, l.len, l.fadeIn, l.fadeOut], [2, 1, 3, 0.5, 0]);
+  assert.deepEqual([r.at, r.offset, r.len, r.fadeIn, r.fadeOut], [5, 4, 5, 0, 0.25]);
+  assert.equal(r.media, l.media);
+  assert.equal(r.lane, l.lane);
+});
+
+test('copies get a new id and the same audio', () => {
+  const { w, room, a } = song();
+  const c = L.copyClip(w, a.id, { at: 20, lane: 3 });
+  assert.ok(c.id !== a.id);
+  const clips = L.clipsOf(w, room.id);
+  assert.equal(clips.length, 3);
+  const cc = clips.find((x) => x.id === c.id);
+  assert.deepEqual([cc.at, cc.lane, cc.media, cc.len], [20, 3, 'm1', 10]);
+});
+
+test('dragging an edge trims without moving the audio', () => {
+  const { w, room, a } = song(); // at 2, 10 s long
+  L.resizeClip(w, a.id, 'start', 4);
+  let c = L.clipsOf(w, room.id).find((x) => x.id === a.id);
+  assert.deepEqual([c.at, c.offset, c.len], [4, 2, 8]);
+  L.resizeClip(w, a.id, 'start', -5); // can't go before the take's start
+  c = L.clipsOf(w, room.id).find((x) => x.id === a.id);
+  assert.deepEqual([c.at, c.offset, c.len], [2, 0, 10]);
+  L.resizeClip(w, a.id, 'end', 7);
+  c = L.clipsOf(w, room.id).find((x) => x.id === a.id);
+  assert.deepEqual([c.at, c.offset, c.len], [2, 0, 5]);
+  L.resizeClip(w, a.id, 'end', 50); // nor past its end
+  c = L.clipsOf(w, room.id).find((x) => x.id === a.id);
+  assert.equal(c.len, 10);
+});

@@ -208,6 +208,18 @@ pub enum Command {
     },
     /// The transport's record switch: armed tracks record while it is on and playing.
     SetRecording(bool),
+    /// Playback wraps from `end` back to `start` (frames) while set; `None` turns looping off.
+    SetLoop(Option<(u64, u64)>),
+    /// The tempo grid the metronome follows: beats per minute, beats per bar, and where beat
+    /// one of bar one falls (frames).
+    SetTempo {
+        bpm: f32,
+        beats: u32,
+        offset: u64,
+    },
+    SetMetronome(bool),
+    /// Frames of count-in (clicks only) before playback starts on the next `Play`. 0 for none.
+    SetCountIn(u64),
 }
 
 /// Sizes fixed when the engine is made. Nothing grows while audio runs.
@@ -250,6 +262,7 @@ pub struct Status {
     /// freed on the audio thread.
     leaked: AtomicU64,
     recording: AtomicBool,
+    counting: AtomicU64,
     /// Recorded blocks lost because the record ring was full (collect wasn't called in time).
     record_dropped: AtomicU64,
 }
@@ -264,6 +277,7 @@ impl Status {
             refused: AtomicU64::new(0),
             leaked: AtomicU64::new(0),
             recording: AtomicBool::new(false),
+            counting: AtomicU64::new(0),
             record_dropped: AtomicU64::new(0),
         }
     }
@@ -293,6 +307,10 @@ impl Status {
     /// Whether the record switch is on.
     pub fn recording(&self) -> bool {
         self.recording.load(Ordering::Relaxed)
+    }
+    /// Count-in frames still to play before the transport rolls.
+    pub fn counting(&self) -> u64 {
+        self.counting.load(Ordering::Relaxed)
     }
     /// Recorded blocks lost because the record ring was full. Should always be 0.
     pub fn record_dropped(&self) -> u64 {
@@ -474,6 +492,14 @@ pub struct Engine {
     position: u64,
     playing: bool,
     recording: bool,
+    loop_range: Option<(u64, u64)>,
+    tempo: dsp::Grid,
+    metronome: bool,
+    /// Frames since the click now sounding began, and whether it's a bar's first beat.
+    click: Option<(u32, bool)>,
+    count_in: u64,
+    /// Count-in frames still to play before the transport rolls.
+    counting: u64,
     rec_chunks: rtrb::Producer<RecordChunk>,
     rec_data: rtrb::Producer<f32>,
 }
@@ -513,6 +539,12 @@ pub fn new(config: Config) -> (Engine, Controller) {
         position: 0,
         playing: false,
         recording: false,
+        loop_range: None,
+        tempo: dsp::Grid::default(),
+        metronome: false,
+        click: None,
+        count_in: 0,
+        counting: 0,
         rec_chunks: chunk_tx,
         rec_data: data_tx,
     };
@@ -549,7 +581,15 @@ impl Engine {
         let n = left.len().min(right.len());
         let mut done = 0;
         while done < n {
-            let len = (n - done).min(self.config.max_block);
+            let mut len = (n - done).min(self.config.max_block);
+            // Split at the count-in's end and at the loop's end, so each wraps on its frame.
+            if self.playing && self.counting > 0 {
+                len = len.min(self.counting as usize);
+            } else if let (true, Some((_, b))) = (self.playing, self.loop_range) {
+                if self.position < b {
+                    len = len.min((b - self.position) as usize);
+                }
+            }
             self.process_block(
                 input,
                 done,
@@ -557,12 +597,18 @@ impl Engine {
                 &mut right[done..done + len],
             );
             done += len;
+            if let (true, Some((a, b))) = (self.playing && self.counting == 0, self.loop_range) {
+                if self.position == b {
+                    self.position = a;
+                }
+            }
         }
         self.status.position.store(self.position, Ordering::Relaxed);
         self.status.playing.store(self.playing, Ordering::Relaxed);
         self.status
             .recording
             .store(self.recording, Ordering::Relaxed);
+        self.status.counting.store(self.counting, Ordering::Relaxed);
     }
 
     fn give_back(&mut self, sample: Arc<Sample>) {
@@ -580,8 +626,16 @@ impl Engine {
     fn apply_commands(&mut self) {
         while let Ok(command) = self.commands.pop() {
             match command {
-                Command::Play => self.playing = true,
-                Command::Stop => self.playing = false,
+                Command::Play => {
+                    if !self.playing {
+                        self.counting = self.count_in;
+                    }
+                    self.playing = true;
+                }
+                Command::Stop => {
+                    self.playing = false;
+                    self.counting = 0;
+                }
                 Command::Seek(at) => self.position = at,
                 Command::SetMasterGain(g) => self.master_gain = g.max(0.0),
                 Command::SetTrackGain { track, gain } => match self.tracks.get_mut(track) {
@@ -648,6 +702,14 @@ impl Engine {
                     None => self.refuse(),
                 },
                 Command::SetRecording(on) => self.recording = on,
+                Command::SetLoop(range) => {
+                    self.loop_range = range.filter(|(a, b)| b > a);
+                }
+                Command::SetTempo { bpm, beats, offset } => {
+                    self.tempo = dsp::Grid::new(bpm, beats, offset);
+                }
+                Command::SetMetronome(on) => self.metronome = on,
+                Command::SetCountIn(frames) => self.count_in = frames,
                 Command::RemoveAllClips => {
                     for t in 0..self.tracks.len() {
                         while let Some(clip) = self.tracks[t].clips.pop() {
@@ -700,8 +762,11 @@ impl Engine {
         let n = left.len();
         let any_solo = self.tracks.iter().any(|t| t.solo);
         let from = self.position;
+        // Rolling: playing and past any count-in. Clips, recording and the playhead need it.
+        let counting = self.playing && self.counting > 0;
+        let rolling = self.playing && !counting;
 
-        if self.playing && self.recording {
+        if rolling && self.recording {
             for ti in 0..self.tracks.len() {
                 let t = &self.tracks[ti];
                 if !t.arm {
@@ -718,7 +783,7 @@ impl Engine {
         for (ti, track) in self.tracks.iter_mut().enumerate() {
             let allowed = !track.mute && (!any_solo || track.solo);
             let monitoring = track.monitoring();
-            let audible = allowed && (self.playing || monitoring);
+            let audible = allowed && (rolling || monitoring);
             let target = if audible {
                 pan_gains(track.gain, track.pan)
             } else {
@@ -731,7 +796,7 @@ impl Engine {
             sr.fill(0.0);
             let mut any = false;
             // Clips sound while playing, and for the one block a stopped track ramps out in.
-            if self.playing || !monitoring {
+            if rolling || !monitoring {
                 for clip in &track.clips {
                     any |= dsp::mix_clip(clip, from, sl, sr);
                 }
@@ -761,8 +826,24 @@ impl Engine {
         raise_peak(&self.status.master_peak[0], peaks[0]);
         raise_peak(&self.status.master_peak[1], peaks[1]);
 
-        if self.playing {
+        // The metronome goes straight to the output, after the master and its meters. During a
+        // count-in it counts its own bars from zero.
+        if self.metronome && self.playing {
+            let (t, grid) = if counting {
+                (self.count_in - self.counting, self.tempo.at_zero())
+            } else {
+                (from, self.tempo)
+            };
+            self.click = dsp::metronome(grid, t, self.click, left, right);
+        } else {
+            self.click = None;
+        }
+
+        if rolling {
             self.position += n as u64;
+        }
+        if counting {
+            self.counting -= n as u64;
         }
     }
 }

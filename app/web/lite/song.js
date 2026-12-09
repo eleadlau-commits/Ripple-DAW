@@ -52,6 +52,7 @@ export class Song {
   tracks() { return this.roomId ? L.tracksOf(this.world, this.roomId) : []; }
   bin() { return this.roomId ? L.binOf(this.world, this.roomId) : []; }
   tempo() { return L.tempoOf(this.room); }
+  loop() { return L.loopOf(this.room); }
 
   newSong(title = 'Untitled song') {
     this.world = M.emptyWorld();
@@ -140,6 +141,11 @@ export class Song {
       }
     }
     for (const t of this.tracks()) this.engine.track(t.lane, t);
+    const tempo = this.tempo();
+    this.engine.tempo(tempo.bpm, tempo.beats, Math.round(tempo.startOffset * RATE));
+    const loop = L.loopOf(this.room);
+    if (loop.on) this.engine.loop(Math.round(loop.start * RATE), Math.round(loop.end * RATE));
+    else this.engine.loop(0, 0);
   }
 
   snapshot() {

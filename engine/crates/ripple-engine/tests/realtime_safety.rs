@@ -136,6 +136,27 @@ fn process_never_allocates_or_frees() {
             monitor: [Monitor::Auto, Monitor::In, Monitor::Off][round as usize % 3],
         })
         .unwrap();
+        if round % 25 == 0 {
+            ctl.send(Command::SetLoop(if round % 50 == 0 {
+                Some((0, 700))
+            } else {
+                None
+            }))
+            .unwrap();
+            ctl.send(Command::SetTempo {
+                bpm: 90.0 + round as f32,
+                beats: 3 + round % 2,
+                offset: 10,
+            })
+            .unwrap();
+            ctl.send(Command::SetMetronome(round % 75 != 0)).unwrap();
+            ctl.send(Command::SetCountIn(if round % 100 == 0 { 900 } else { 0 }))
+                .unwrap();
+        }
+        if round == 120 {
+            ctl.send(Command::Stop).unwrap();
+            ctl.send(Command::Play).unwrap(); // with a count-in set
+        }
         if round % 30 == 0 {
             ctl.send(Command::SetTrackArm {
                 track: 3,

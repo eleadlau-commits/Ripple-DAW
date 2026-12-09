@@ -3,13 +3,14 @@
 //
 //   room.tracks  [{ lane, name?, color?, gain?, pan?, mute?, solo? }]   only lanes someone changed
 //   room.tempo   { bpm, beats, startOffset }                           seconds stay the stored unit
+//   room.loop    { start, end, on }                                    seconds; the loop brace
 //   memo item    trim: { start, end } (seconds into the take), fade: { in, out } (seconds), gain
 //
 // A Flowstate recording on the time scale (a memo with `at` set) is a clip; its `lane` is its
 // track. Recordings free on the canvas (`at` null) are Lite's bin. Flowstate ignores the fields it
 // doesn't know, so a song saved by Lite still opens there unchanged.
 
-import { activeTake, itemsIn, roomOf, updateItem, updateRoom } from './model.js';
+import { activeTake, itemOf, itemsIn, newId, roomOf, updateItem, updateRoom } from './model.js';
 
 export const RATE = 48000; // Ripple's one sample rate
 export const MIN_TRACKS = 8;
@@ -117,6 +118,70 @@ export function trimClip(world, itemId, { start, end }) {
 
 export function fadeClip(world, itemId, { fadeIn, fadeOut }) {
   return updateItem(world, itemId, { fade: { in: Math.max(0, num(fadeIn, 0)), out: Math.max(0, num(fadeOut, 0)) } });
+}
+
+const ms = (t) => Math.round(t * 1000) / 1000;
+
+// The loop brace. Off with no length until someone sets it.
+export function loopOf(room) {
+  const l = room?.loop || {};
+  const start = Math.max(0, num(l.start, 0));
+  const end = Math.max(start, num(l.end, start));
+  return { start, end, on: !!l.on && end > start };
+}
+
+export function setLoop(world, roomId, changes) {
+  const room = roomOf(world, roomId);
+  if (!room) return null;
+  const next = { ...loopOf(room), ...changes };
+  const start = ms(Math.max(0, num(next.start, 0)));
+  const end = ms(Math.max(start, num(next.end, start)));
+  updateRoom(world, roomId, { loop: { start, end, on: !!next.on && end > start } });
+  return loopOf(roomOf(world, roomId));
+}
+
+// A copy of a clip placed at `at` on `lane` (both optional). It shares the original's audio.
+export function copyClip(world, itemId, { at, lane } = {}, now = Date.now()) {
+  const src = itemOf(world, itemId);
+  if (!src) return null;
+  const copy = JSON.parse(JSON.stringify(src));
+  copy.id = newId('i', now);
+  copy.created = now;
+  copy.updated = now;
+  copy.x = num(src.x, 200) + 24;
+  copy.y = num(src.y, 160) + 24;
+  if (at != null) copy.at = ms(Math.max(0, num(at, 0)));
+  if (lane != null) copy.lane = clamp(Math.round(num(lane, 0)), 0, MAX_TRACKS - 1);
+  world.items.push(copy);
+  return copy;
+}
+
+// Splits a clip at time `t` (seconds on the time scale). The left part keeps the item; the right
+// part is a new item. Returns it, or null when `t` isn't inside the clip.
+export function splitClip(world, itemId, t, now = Date.now()) {
+  const c = clipOf(itemOf(world, itemId));
+  if (!c || t <= c.at + 0.001 || t >= c.at + c.len - 0.001) return null;
+  const cut = c.offset + (t - c.at);
+  const right = copyClip(world, itemId, { at: t }, now);
+  right.trim = { start: ms(cut), end: ms(c.offset + c.len) };
+  right.fade = { in: 0, out: c.fadeOut };
+  updateItem(world, itemId, { trim: { start: c.offset, end: ms(cut) }, fade: { in: c.fadeIn, out: 0 } }, now);
+  return right;
+}
+
+// Drags one edge of a clip to time `t`. The left edge moves the clip's start and its trim
+// together, so the audio stays where it was on the time scale.
+export function resizeClip(world, itemId, edge, t) {
+  const c = clipOf(itemOf(world, itemId));
+  if (!c) return null;
+  const MIN = 0.01;
+  if (edge === 'start') {
+    const at = clamp(t, c.at - c.offset, c.at + c.len - MIN);
+    const start = c.offset + (at - c.at);
+    return updateItem(world, itemId, { at: ms(Math.max(0, at)), trim: { start: ms(start), end: ms(c.offset + c.len) } });
+  }
+  const end = clamp(c.offset + (t - c.at), c.offset + MIN, c.length);
+  return updateItem(world, itemId, { trim: { start: c.offset, end: ms(end) } });
 }
 
 // The song's end: the last clip's end, in seconds.

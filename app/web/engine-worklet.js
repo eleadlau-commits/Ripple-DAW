@@ -37,7 +37,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'clear': w.rl_clip_clear(); break;
       case 'play': w.rl_play(); break;
       case 'stop': w.rl_stop(); break;
-      case 'seek': w.rl_seek(m.frame); break;
+      case 'seek': w.rl_seek(m.frame); this.seq = m.seq || 0; break;
       case 'master': w.rl_master_gain(m.gain); break;
       case 'gain': w.rl_track_gain(m.track, m.gain); break;
       case 'pan': w.rl_track_pan(m.track, m.pan); break;
@@ -48,6 +48,10 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'monitor': w.rl_track_monitor(m.track, { auto: 0, in: 1, off: 2 }[m.mode] ?? 0); break;
       case 'record': w.rl_recording(m.on ? 1 : 0); break;
       case 'offset': w.rl_record_offset(m.frames); break;
+      case 'loop': w.rl_loop(m.start, m.end); break;
+      case 'tempo': w.rl_tempo(m.bpm, m.beats, m.offset); break;
+      case 'metronome': w.rl_metronome(m.on ? 1 : 0); break;
+      case 'countin': w.rl_count_in(m.frames); break;
       case 'takes': {
         // Hands the finished recordings to the page (copied out, then freed here).
         const takes = [];
@@ -87,7 +91,7 @@ class RippleEngine extends AudioWorkletProcessor {
     if (++this.blocks % 8 === 0) {
       const peaks = new Float32Array(this.tracks);
       for (let t = 0; t < this.tracks; t++) peaks[t] = w.rl_track_peak(t);
-      this.port.postMessage({ type: 'status', position: w.rl_position(), master: [w.rl_master_peak(0), w.rl_master_peak(1)], peaks }, [peaks.buffer]);
+      this.port.postMessage({ type: 'status', position: w.rl_position(), master: [w.rl_master_peak(0), w.rl_master_peak(1)], counting: w.rl_counting(), seq: this.seq || 0, peaks }, [peaks.buffer]);
     }
     return true;
   }

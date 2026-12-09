@@ -1,7 +1,7 @@
 // node --test app/web/lite/*.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { View, RULER_H, TRACK_H, snap, gridStep, barBeat, clock, hit } from './view.js';
+import { View, RULER_H, TRACK_H, snap, gridStep, barBeat, clock, hit, grab, boxed } from './view.js';
 import { Commands, keyName } from './commands.js';
 
 const tempo = { bpm: 120, beats: 4, startOffset: 0 };
@@ -69,4 +69,38 @@ test('commands run by key and list themselves for the palette', () => {
   assert.deepEqual(ran, ['play']);
   assert.deepEqual(c.search('pla').map((x) => x.id), ['play']);
   assert.equal(keyName({ key: 'Z', code: 'KeyZ', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false }), 'Ctrl+Shift+Z');
+});
+
+test('zoomed in, the grid divides the beat, down to sixteenths of it', () => {
+  assert.equal(gridStep(tempo, 200), 0.25); // a beat is 100 px: eighth notes, 50 px apart
+  assert.equal(gridStep(tempo, 5000), 0.5 / 16);
+  assert.equal(gridStep(tempo, 200, 7), 0.125, 'a finer grid setting');
+  assert.equal(snap(0.3, tempo, 200), 0.25);
+});
+
+test('grab finds fade handles, edges and the body', () => {
+  const v = new View();
+  v.pps = 100;
+  v.width = 1000;
+  const clip = { id: 'a', lane: 0, at: 1, len: 4, fadeIn: 0, fadeOut: 1 };
+  const top = v.y(0) + 2;
+  const mid = v.y(0) + 40;
+  assert.equal(grab([clip], v, 300, mid).part, 'body');
+  assert.equal(grab([clip], v, 102, mid).part, 'start');
+  assert.equal(grab([clip], v, 498, mid).part, 'end');
+  assert.equal(grab([clip], v, 104, top + 3).part, 'fadeIn');
+  assert.equal(grab([clip], v, 400, top + 3).part, 'fadeOut', 'at the fade-out point');
+  assert.equal(grab([clip], v, 50, mid), null);
+});
+
+test('a box selects the clips it touches', () => {
+  const v = new View();
+  v.pps = 100;
+  const clips = [
+    { id: 'a', lane: 0, at: 0, len: 1 },
+    { id: 'b', lane: 1, at: 2, len: 1 },
+    { id: 'c', lane: 3, at: 0, len: 5 },
+  ];
+  const ids = boxed(clips, v, 50, v.y(0) + 5, 250, v.y(1) + 5).map((c) => c.id);
+  assert.deepEqual(ids, ['a', 'b']);
 });
