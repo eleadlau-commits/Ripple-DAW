@@ -81,6 +81,20 @@ jobs:
         run: cargo test -p ripple-engine
       - name: Speed gate (release)
         run: cargo test --release -p ripple-engine --test benchmark -- --nocapture
+      - name: Fetch the ASIO SDK
+        # cpal's own download assumes a folder layout the current SDK zip doesn't have, so fetch
+        # it here and point CPAL_ASIO_DIR at whichever folder holds common/asio.h.
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'asiosdk.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'asiosdk'
+          Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $header = Get-ChildItem -Path $dir -Recurse -Filter asio.h | Where-Object { $_.Directory.Name -eq 'common' } | Select-Object -First 1
+          if (-not $header) { Get-ChildItem -Path $dir -Recurse | Select-Object -First 50 FullName; throw 'common/asio.h not found in the ASIO SDK' }
+          $root = $header.Directory.Parent.FullName
+          Write-Host "ASIO SDK at $root"
+          "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build ripple-host with ASIO
         run: cargo build --release -p ripple-host --features asio
       - uses: actions/upload-artifact@v4
