@@ -52,6 +52,7 @@ const C = {
   lane: rgb('#101218'), laneAlt: rgb('#0d0f14'), laneSel: rgb('#161a22'), sep: rgb('#1d212b'),
   beat: rgb('#ffffff', 0.04), bar: rgb('#ffffff', 0.1), ruler: rgb('#0b0c10'), rulerLine: rgb('#262a33'),
   playhead: rgb('#46d1e0'), select: rgb('#ffffff', 0.9), loopBg: rgb('#46d1e0', 0.06),
+  rec: rgb('#ff4d5e', 0.28), recHead: rgb('#ff4d5e', 0.9), armed: rgb('#ff4d5e', 0.05),
 };
 
 export class Timeline {
@@ -166,7 +167,8 @@ export class Timeline {
     this.rect(x0, top + head, x1, bottom, wave ? col : rgb(color, alpha * 0.3), wave);
   }
 
-  // Draws one frame. scene: { view, tracks, clips, selected, selectedLane, playhead, tempo, drag, audible(lane) }
+  // Draws one frame. scene: { view, tracks, clips, selected, selectedLane, playhead, tempo, drag,
+  // audible(lane), armed (Set of lanes), recording ({ from } seconds, while recording) }
   draw(s) {
     const { view: v, tracks, clips, tempo } = s;
     const W = v.width, H = v.height;
@@ -177,6 +179,7 @@ export class Timeline {
       const y = v.y(t.lane);
       if (y > H || y + TRACK_H < RULER_H) continue;
       this.rect(0, y, W, y + TRACK_H, t.lane === s.selectedLane ? C.laneSel : t.lane % 2 ? C.laneAlt : C.lane);
+      if (s.armed?.has(t.lane)) this.rect(0, y, W, y + TRACK_H, C.armed);
       this.rect(0, y + TRACK_H - 1, W, y + TRACK_H, C.sep);
     }
 
@@ -200,6 +203,17 @@ export class Timeline {
     if (s.drag) {
       const c = clips.find((x) => x.id === s.drag.id);
       if (c) this.drawClip(s, c, s.drag.at, s.drag.lane, 0.75);
+    }
+
+    // The take being recorded, growing behind the playhead on each armed track
+    if (s.recording && s.playhead > s.recording.from) {
+      const x0 = v.x(s.recording.from), x1 = v.x(s.playhead);
+      for (const lane of s.armed || []) {
+        const y = v.y(lane);
+        if (y > H || y + TRACK_H < RULER_H) continue;
+        this.rect(x0, y + 2, x1, y + 18, C.recHead);
+        this.rect(x0, y + 18, x1, y + TRACK_H - 3, C.rec);
+      }
     }
 
     // Ruler and playhead

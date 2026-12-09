@@ -15,6 +15,7 @@ asio = ["cpal/asio"]
 ripple-engine = { path = "../ripple-engine" }
 cpal = "0.18"
 hound = "3.5"
+rtrb = "0.3"
 
 [build-dependencies]
 # Gives the Windows exe a version resource and manifest. Unsigned exes without them are what

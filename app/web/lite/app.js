@@ -21,7 +21,7 @@ try {
   throw e;
 }
 
-const ui = { selected: null, lane: 0, drag: null, scrub: false, playing: false, tracks: [], clips: [] };
+const ui = { selected: null, lane: 0, drag: null, scrub: false, playing: false, tracks: [], clips: [], armed: new Set(), recording: null };
 
 // ---- Song changes ----
 
@@ -67,13 +67,15 @@ function renderHeads() {
   for (const t of ui.tracks) {
     const row = document.createElement('div');
     row.className = `head${t.lane === ui.lane ? ' sel' : ''}`;
-    row.innerHTML = '<span class="swatch"></span><span class="name"></span><button class="mute" title="Mute (M)">M</button><button class="solo" title="Solo (S)">S</button><div class="meter"><i></i></div>';
+    row.innerHTML = '<span class="swatch"></span><span class="name"></span><button class="arm" title="Arm for recording (A)">●</button><button class="mute" title="Mute (M)">M</button><button class="solo" title="Solo (S)">S</button><div class="meter"><i></i></div>';
     row.querySelector('.swatch').style.background = t.color;
     const name = row.querySelector('.name');
     name.textContent = t.name;
     name.title = 'Double-click to rename';
     name.ondblclick = () => rename(t, name);
-    const [mute, solo] = row.querySelectorAll('button');
+    const [arm, mute, solo] = row.querySelectorAll('button');
+    arm.classList.toggle('on', ui.armed.has(t.lane));
+    arm.onclick = (e) => { e.stopPropagation(); toggleArm(t.lane); };
     mute.classList.toggle('on', t.mute);
     solo.classList.toggle('on', t.solo);
     mute.onclick = (e) => { e.stopPropagation(); toggle(t.lane, 'mute'); };
@@ -136,6 +138,7 @@ function frame() {
   timeline.draw({
     view, tempo, tracks: ui.tracks, clips: ui.clips, selected: ui.selected, selectedLane: ui.lane,
     playhead: pos, drag: ui.drag, audible: (lane) => L.audible(ui.tracks, lane),
+    armed: ui.armed, recording: ui.recording,
   });
   $('barbeat').textContent = barBeat(pos, tempo);
   $('clock').textContent = clock(pos);
@@ -246,12 +249,60 @@ async function playStop() {
   if (ui.playing) {
     engine.stop();
     ui.playing = false;
+    if (ui.recording) await endRecording();
   } else {
     try { await engine.play(); } catch (e) { return toast(e.message); }
     ui.playing = true;
   }
   $('play').classList.toggle('on', ui.playing);
   $('play').textContent = ui.playing ? '■' : '▶';
+}
+
+// ---- Recording ----
+
+// Arms or disarms a track. The first arm asks the browser for the audio input.
+async function toggleArm(lane) {
+  if (ui.armed.has(lane)) {
+    ui.armed.delete(lane);
+    engine.arm(lane, false);
+  } else {
+    try {
+      await engine.openInput();
+    } catch (e) {
+      return toast(`No audio input: ${e.message}`);
+    }
+    engine.trackInput(lane, 0, false); // input 1, mono: a mic or instrument
+    engine.arm(lane, true);
+    ui.armed.add(lane);
+  }
+  renderHeads();
+}
+
+async function record() {
+  if (ui.recording) {
+    // Punch out: playback carries on, the takes so far become clips.
+    await endRecording();
+    return;
+  }
+  if (!ui.armed.size) await toggleArm(ui.lane);
+  if (!ui.armed.size) return;
+  ui.recording = { from: engine.position() / RATE };
+  engine.record(true);
+  $('rec').classList.add('on');
+  if (!ui.playing) await playStop();
+}
+
+async function endRecording() {
+  engine.record(false);
+  ui.recording = null;
+  $('rec').classList.remove('on');
+  const { takes, dropped } = await engine.takes();
+  if (dropped) toast(`${dropped} blocks of the recording were lost`);
+  const items = await song.addRecordings(takes);
+  if (items?.length) {
+    ui.selected = items[items.length - 1].id;
+    toast(items.length > 1 ? `Recorded ${items.length} takes` : 'Recorded a take');
+  }
 }
 
 // ---- Open and save ----
@@ -324,6 +375,8 @@ add({ id: 'left', name: 'Nudge left a beat (Shift: a bar)', keys: ['ArrowLeft', 
 add({ id: 'right', name: 'Nudge right a beat (Shift: a bar)', keys: ['ArrowRight', 'Shift+ArrowRight'], run: () => nudge(1, lastKey) });
 add({ id: 'up', name: 'Track above', keys: ['ArrowUp'], run: () => shiftLane(-1) });
 add({ id: 'down', name: 'Track below', keys: ['ArrowDown'], run: () => shiftLane(1) });
+add({ id: 'record', name: 'Record (again to punch out)', keys: ['R', 'F9'], run: record });
+add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
 add({ id: 'bin', name: 'Send the clip to the bin', keys: ['Delete', 'Backspace'], when: hasSel, run: () => change('Send to bin', (w) => M.updateItem(w, ui.selected, { at: null })) });
@@ -338,6 +391,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 $('play').onclick = playStop;
+$('rec').onclick = () => commands.run('record');
 $('home').onclick = () => commands.run('home');
 $('open').onclick = () => commands.run('open');
 $('save').onclick = () => commands.run('save');

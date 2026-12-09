@@ -36,6 +36,7 @@ pub fn run(tracks: usize, clips: usize, block: usize, blocks: usize) -> Report {
         tracks,
         clips_per_track: clips,
         queue: tracks * (clips + 1) + 16,
+        record_buffer: 4096,
     });
     let frames = SAMPLE_RATE as usize * 10;
     // A cheap deterministic noise so nothing can be optimised away.

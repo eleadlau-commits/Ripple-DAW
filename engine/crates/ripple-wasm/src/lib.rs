@@ -9,7 +9,9 @@
 //! the left and right channels at `rl_sample_ptr(id, 0|1)`, then `rl_sample_commit(id)` makes it
 //! usable by clips.
 
-use ripple_engine::{new, Clip, Command, Config, Controller, Engine, Sample};
+use ripple_engine::{
+    new, Clip, Command, Config, Controller, Engine, Input, Monitor, Recording, Sample, TrackInput,
+};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -26,6 +28,10 @@ struct State {
     out: [Vec<f32>; 2],
     /// The right channel's peak, kept from the last `rl_master_peak(0)` (which takes both).
     master_right: f32,
+    /// The input for the next block, planar: two channels of max_block frames.
+    input: Vec<f32>,
+    /// Finished recordings, from `rl_takes`, until `rl_takes_clear`.
+    takes: Vec<Recording>,
 }
 
 thread_local! {
@@ -51,6 +57,8 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
         tracks: tracks as usize,
         clips_per_track: clips_per_track as usize,
         queue: 8192,
+        // Two seconds of eight tracks.
+        record_buffer: 16 * 48_000,
     };
     let (engine, ctl) = new(config);
     let out = [vec![0.0; max_block as usize], vec![0.0; max_block as usize]];
@@ -61,6 +69,8 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             samples: Vec::new(),
             out,
             master_right: 0.0,
+            input: vec![0.0; 2 * max_block as usize],
+            takes: Vec::new(),
         })
     });
     0
@@ -272,6 +282,149 @@ pub extern "C" fn rl_process(frames: u32) {
     })
 }
 
+/// Where to write the next block's input, channel 0 or 1 (`frames` floats each, laid out as
+/// `rl_process_in` is told).
+#[no_mangle]
+pub extern "C" fn rl_input_ptr() -> usize {
+    with(|st| st.input.as_mut_ptr() as usize)
+}
+
+/// Like `rl_process`, with `channels` (0 to 2) channels of input written at `rl_input_ptr`,
+/// planar: channel 1 starts `frames` floats after channel 0.
+#[no_mangle]
+pub extern "C" fn rl_process_in(frames: u32, channels: u32) {
+    with(|st| {
+        let n = (frames as usize).min(st.out[0].len());
+        let ch = (channels as usize).min(2);
+        let [l, r] = &mut st.out;
+        let input = Input {
+            data: &st.input[..ch * n],
+            channels: ch,
+            frames: n,
+        };
+        st.engine
+            .process_with_input(input, &mut l[..n], &mut r[..n]);
+        st.ctl.collect();
+    })
+}
+
+/// A track's input: `channel` from 0, or -1 for none; `stereo` takes `channel + 1` too.
+#[no_mangle]
+pub extern "C" fn rl_track_input(track: u32, channel: i32, stereo: u32) -> i32 {
+    with(|st| {
+        let input = (channel >= 0).then_some(TrackInput {
+            channel: channel as u16,
+            stereo: stereo != 0,
+        });
+        send(
+            st,
+            Command::SetTrackInput {
+                track: track as usize,
+                input,
+            },
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_track_arm(track: u32, arm: u32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackArm {
+                track: track as usize,
+                arm: arm != 0,
+            },
+        )
+    })
+}
+
+/// 0 auto (monitor while armed), 1 in, 2 off.
+#[no_mangle]
+pub extern "C" fn rl_track_monitor(track: u32, monitor: u32) -> i32 {
+    let monitor = match monitor {
+        1 => Monitor::In,
+        2 => Monitor::Off,
+        _ => Monitor::Auto,
+    };
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackMonitor {
+                track: track as usize,
+                monitor,
+            },
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_recording(on: u32) -> i32 {
+    with(|st| send(st, Command::SetRecording(on != 0)))
+}
+
+/// How far recordings move earlier for the round trip latency, in frames.
+#[no_mangle]
+pub extern "C" fn rl_record_offset(frames: f64) {
+    with(|st| st.ctl.set_record_offset(frames.max(0.0) as u64))
+}
+
+/// Ends the takes in progress and holds them for reading; returns how many there are.
+#[no_mangle]
+pub extern "C" fn rl_takes() -> u32 {
+    with(|st| {
+        let more = st.ctl.take_recordings();
+        st.takes.extend(more);
+        st.takes.len() as u32
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_take_track(i: u32) -> u32 {
+    with(|st| st.takes.get(i as usize).map_or(0, |t| t.track as u32))
+}
+
+#[no_mangle]
+pub extern "C" fn rl_take_start(i: u32) -> f64 {
+    with(|st| st.takes.get(i as usize).map_or(0.0, |t| t.start as f64))
+}
+
+#[no_mangle]
+pub extern "C" fn rl_take_frames(i: u32) -> u32 {
+    with(|st| {
+        st.takes
+            .get(i as usize)
+            .map_or(0, |t| t.sample.frames() as u32)
+    })
+}
+
+/// Where take `i`'s channel 0 (left) or 1 (right) is; 0 if there's no such take.
+#[no_mangle]
+pub extern "C" fn rl_take_ptr(i: u32, channel: u32) -> usize {
+    with(|st| {
+        st.takes.get(i as usize).map_or(0, |t| {
+            (if channel == 0 {
+                &t.sample.left
+            } else {
+                &t.sample.right
+            })
+            .as_ptr() as usize
+        })
+    })
+}
+
+/// Frees the takes read with `rl_takes`.
+#[no_mangle]
+pub extern "C" fn rl_takes_clear() {
+    with(|st| st.takes.clear())
+}
+
+/// Recorded blocks lost because the record ring was full. Should stay 0.
+#[no_mangle]
+pub extern "C" fn rl_record_dropped() -> f64 {
+    with(|st| st.ctl.status().record_dropped() as f64)
+}
+
 /// Where the last block's channel 0 (left) or 1 (right) is.
 #[no_mangle]
 pub extern "C" fn rl_out_ptr(channel: u32) -> usize {
@@ -338,5 +491,24 @@ mod tests {
         assert!(rl_master_peak(0) > 0.3);
         assert!(rl_master_peak(1) > 0.3);
         assert_eq!(rl_master_peak(1), 0.0, "taken");
+
+        // Recording: track 1 armed on input 0, record on, one block of input.
+        rl_track_input(1, 0, 0);
+        rl_track_arm(1, 1);
+        rl_track_monitor(1, 2);
+        rl_recording(1);
+        rl_process(16); // commands apply
+                        // SAFETY: the input buffer holds two channels of max_block frames.
+        unsafe { std::slice::from_raw_parts_mut(rl_input_ptr() as *mut f32, 64).fill(0.75) };
+        rl_process_in(64, 1);
+        assert_eq!(rl_takes(), 1);
+        assert_eq!(rl_take_track(0), 1);
+        assert_eq!(rl_take_frames(0), 64);
+        assert_eq!(rl_take_start(0), 256.0 + 16.0);
+        // SAFETY: take 0 has 64 frames.
+        let take = unsafe { std::slice::from_raw_parts(rl_take_ptr(0, 1) as *const f32, 64) };
+        assert_eq!(take[63], 0.75);
+        rl_takes_clear();
+        assert_eq!(rl_takes(), 0);
     }
 }

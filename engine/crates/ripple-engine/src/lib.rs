@@ -10,6 +10,12 @@
 //!   meters) without waiting.
 //!
 //! Everything runs at the standard rate, [`SAMPLE_RATE`] (48 kHz), in 32-bit float, stereo.
+//!
+//! **Recording.** [`Engine::process_with_input`] takes the interface's input channels. A track
+//! with an input ([`Command::SetTrackInput`]) and armed ([`Command::SetTrackArm`]) records while
+//! the transport plays with recording on ([`Command::SetRecording`]). The engine copies those
+//! frames into a preallocated lock-free ring; [`Controller::collect`] gathers them into takes on
+//! the control side and [`Controller::take_recordings`] hands finished takes out as [`Sample`]s.
 
 pub mod bench;
 mod dsp;
@@ -18,6 +24,59 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use dsp::pan_gains;
+
+/// Where a track takes its input from: the interface's input channel `channel` (from 0), and
+/// `channel + 1` too when `stereo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackInput {
+    pub channel: u16,
+    pub stereo: bool,
+}
+
+/// Whether a track plays its input through. `Auto` (the default) monitors while the track is
+/// armed, like Ableton's Auto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Monitor {
+    #[default]
+    Auto,
+    In,
+    Off,
+}
+
+/// The interface's input for one block: `channels` channels, planar, each `frames` long
+/// (channel `c` is `data[c * frames..(c + 1) * frames]`).
+#[derive(Debug, Clone, Copy)]
+pub struct Input<'a> {
+    pub data: &'a [f32],
+    pub channels: usize,
+    pub frames: usize,
+}
+
+impl<'a> Input<'a> {
+    /// No input at all.
+    pub const NONE: Input<'static> = Input {
+        data: &[],
+        channels: 0,
+        frames: 0,
+    };
+
+    fn channel(&self, c: usize, from: usize, len: usize) -> Option<&'a [f32]> {
+        if c >= self.channels || from + len > self.frames {
+            return None;
+        }
+        let base = c * self.frames + from;
+        self.data.get(base..base + len)
+    }
+}
+
+/// A finished recording, from [`Controller::take_recordings`].
+#[derive(Debug)]
+pub struct Recording {
+    pub track: usize,
+    /// Where it starts on the timeline, in frames, after latency compensation.
+    pub start: u64,
+    pub sample: Sample,
+}
 
 /// Ripple's one sample rate. Audio at any other rate is converted on import.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -134,6 +193,21 @@ pub enum Command {
         start: u64,
     },
     RemoveAllClips,
+    /// Which input channels a track listens to; `None` for none.
+    SetTrackInput {
+        track: usize,
+        input: Option<TrackInput>,
+    },
+    SetTrackArm {
+        track: usize,
+        arm: bool,
+    },
+    SetTrackMonitor {
+        track: usize,
+        monitor: Monitor,
+    },
+    /// The transport's record switch: armed tracks record while it is on and playing.
+    SetRecording(bool),
 }
 
 /// Sizes fixed when the engine is made. Nothing grows while audio runs.
@@ -145,6 +219,9 @@ pub struct Config {
     pub clips_per_track: usize,
     /// How many commands can wait between two blocks.
     pub queue: usize,
+    /// How many recorded stereo frames (summed over all recording tracks) can wait for
+    /// [`Controller::collect`]. Two seconds of eight tracks by default.
+    pub record_buffer: usize,
 }
 
 impl Default for Config {
@@ -154,6 +231,7 @@ impl Default for Config {
             tracks: 128,
             clips_per_track: 512,
             queue: 4096,
+            record_buffer: 8 * 2 * SAMPLE_RATE as usize,
         }
     }
 }
@@ -171,6 +249,9 @@ pub struct Status {
     /// Audio the engine could not hand back because the return queue was full; leaked, never
     /// freed on the audio thread.
     leaked: AtomicU64,
+    recording: AtomicBool,
+    /// Recorded blocks lost because the record ring was full (collect wasn't called in time).
+    record_dropped: AtomicU64,
 }
 
 impl Status {
@@ -182,6 +263,8 @@ impl Status {
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             refused: AtomicU64::new(0),
             leaked: AtomicU64::new(0),
+            recording: AtomicBool::new(false),
+            record_dropped: AtomicU64::new(0),
         }
     }
 
@@ -207,6 +290,37 @@ impl Status {
     pub fn leaked(&self) -> u64 {
         self.leaked.load(Ordering::Relaxed)
     }
+    /// Whether the record switch is on.
+    pub fn recording(&self) -> bool {
+        self.recording.load(Ordering::Relaxed)
+    }
+    /// Recorded blocks lost because the record ring was full. Should always be 0.
+    pub fn record_dropped(&self) -> u64 {
+        self.record_dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// The header of one block of recorded audio in the record ring; `frames` stereo frames
+/// (interleaved left, right) follow it in the data ring.
+#[derive(Debug, Clone, Copy)]
+struct RecordChunk {
+    track: usize,
+    start: u64,
+    frames: usize,
+}
+
+/// A recording in progress on the control side.
+struct Take {
+    track: usize,
+    start: u64,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+impl Take {
+    fn end(&self) -> u64 {
+        self.start + self.left.len() as u64
+    }
 }
 
 /// Peaks are never negative, so their f32 bit patterns order like the numbers.
@@ -219,6 +333,12 @@ pub struct Controller {
     commands: rtrb::Producer<Command>,
     returned: rtrb::Consumer<Arc<Sample>>,
     status: Arc<Status>,
+    rec_chunks: rtrb::Consumer<RecordChunk>,
+    rec_data: rtrb::Consumer<f32>,
+    /// The take in progress per track.
+    takes: Vec<Option<Take>>,
+    finished: Vec<Take>,
+    record_offset: u64,
 }
 
 /// A command the queue had no room for; try again after the next block.
@@ -239,13 +359,77 @@ impl Controller {
             .map_err(|rtrb::PushError::Full(c)| QueueFull(c))
     }
 
-    /// Frees the audio the engine has let go of. Call it regularly, e.g. on every UI frame.
+    /// Frees the audio the engine has let go of and gathers recorded audio. Call it regularly,
+    /// at least a few times a second while recording (e.g. on every UI frame).
     pub fn collect(&mut self) -> usize {
         let mut n = 0;
         while self.returned.pop().is_ok() {
             n += 1;
         }
+        self.gather_recorded();
         n
+    }
+
+    /// How far recorded audio is moved earlier to line up with what was playing: the
+    /// interface's input plus output latency, in frames.
+    pub fn set_record_offset(&mut self, frames: u64) {
+        self.record_offset = frames;
+    }
+
+    /// Whether any track has recorded audio not yet handed out.
+    pub fn has_recordings(&self) -> bool {
+        !self.finished.is_empty() || self.takes.iter().any(Option::is_some)
+    }
+
+    /// Ends every take and hands them out, latency compensated. Call after recording stops.
+    pub fn take_recordings(&mut self) -> Vec<Recording> {
+        self.gather_recorded();
+        for t in self.takes.iter_mut() {
+            if let Some(take) = t.take() {
+                self.finished.push(take);
+            }
+        }
+        let offset = self.record_offset;
+        self.finished
+            .drain(..)
+            .filter_map(|mut t| {
+                let (start, skip) = dsp::compensate(t.start, offset);
+                let skip = skip.min(t.left.len());
+                t.left.drain(..skip);
+                t.right.drain(..skip);
+                (!t.left.is_empty()).then(|| Recording {
+                    track: t.track,
+                    start,
+                    sample: Sample::new(t.left, t.right),
+                })
+            })
+            .collect()
+    }
+
+    fn gather_recorded(&mut self) {
+        while let Ok(chunk) = self.rec_chunks.pop() {
+            let take = match self.takes.get_mut(chunk.track) {
+                Some(t) => t,
+                None => continue,
+            };
+            // A gap (a seek, or a stop and start) begins a new take.
+            if take.as_ref().is_some_and(|t| t.end() != chunk.start) {
+                self.finished.extend(take.take());
+            }
+            let t = take.get_or_insert_with(|| Take {
+                track: chunk.track,
+                start: chunk.start,
+                left: Vec::new(),
+                right: Vec::new(),
+            });
+            t.left.reserve(chunk.frames);
+            t.right.reserve(chunk.frames);
+            for _ in 0..chunk.frames {
+                // The engine writes a chunk's header only after its frames, so they are there.
+                t.left.push(self.rec_data.pop().unwrap_or(0.0));
+                t.right.push(self.rec_data.pop().unwrap_or(0.0));
+            }
+        }
     }
 
     pub fn status(&self) -> &Arc<Status> {
@@ -261,6 +445,20 @@ struct Track {
     /// The left and right gains in use at the end of the last block, ramped towards the target.
     current: [f32; 2],
     clips: Vec<Clip>,
+    input: Option<TrackInput>,
+    arm: bool,
+    monitor: Monitor,
+}
+
+impl Track {
+    fn monitoring(&self) -> bool {
+        self.input.is_some()
+            && match self.monitor {
+                Monitor::Auto => self.arm,
+                Monitor::In => true,
+                Monitor::Off => false,
+            }
+    }
 }
 
 /// The audio-thread half.
@@ -275,6 +473,9 @@ pub struct Engine {
     master_current: f32,
     position: u64,
     playing: bool,
+    recording: bool,
+    rec_chunks: rtrb::Producer<RecordChunk>,
+    rec_data: rtrb::Producer<f32>,
 }
 
 /// Makes the two halves of an engine.
@@ -284,6 +485,9 @@ pub fn new(config: Config) -> (Engine, Controller) {
     let (ret_tx, ret_rx) =
         rtrb::RingBuffer::new(config.tracks * config.clips_per_track + config.queue);
     let status = Arc::new(Status::new(config.tracks));
+    let (chunk_tx, chunk_rx) =
+        rtrb::RingBuffer::new(config.record_buffer / config.max_block.max(1) + config.tracks * 4);
+    let (data_tx, data_rx) = rtrb::RingBuffer::new(config.record_buffer * 2);
     let tracks = (0..config.tracks)
         .map(|_| Track {
             gain: 1.0,
@@ -292,6 +496,9 @@ pub fn new(config: Config) -> (Engine, Controller) {
             solo: false,
             current: [0.0, 0.0],
             clips: Vec::with_capacity(config.clips_per_track),
+            input: None,
+            arm: false,
+            monitor: Monitor::Auto,
         })
         .collect();
     let engine = Engine {
@@ -305,6 +512,9 @@ pub fn new(config: Config) -> (Engine, Controller) {
         master_current: 0.0,
         position: 0,
         playing: false,
+        recording: false,
+        rec_chunks: chunk_tx,
+        rec_data: data_tx,
     };
     (
         engine,
@@ -312,6 +522,11 @@ pub fn new(config: Config) -> (Engine, Controller) {
             commands: cmd_tx,
             returned: ret_rx,
             status,
+            rec_chunks: chunk_rx,
+            rec_data: data_rx,
+            takes: (0..config.tracks).map(|_| None).collect(),
+            finished: Vec::new(),
+            record_offset: 0,
         },
     )
 }
@@ -323,17 +538,31 @@ impl Engine {
 
     /// Fills `left` and `right` (same length) with the next block of the mix. Real-time safe.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_with_input(Input::NONE, left, right);
+    }
+
+    /// Like [`Engine::process`], with the interface's input for the same block: armed tracks
+    /// record it and monitoring tracks play it through. Real-time safe.
+    pub fn process_with_input(&mut self, input: Input<'_>, left: &mut [f32], right: &mut [f32]) {
         debug_assert_eq!(left.len(), right.len());
         self.apply_commands();
         let n = left.len().min(right.len());
         let mut done = 0;
         while done < n {
             let len = (n - done).min(self.config.max_block);
-            self.process_block(&mut left[done..done + len], &mut right[done..done + len]);
+            self.process_block(
+                input,
+                done,
+                &mut left[done..done + len],
+                &mut right[done..done + len],
+            );
             done += len;
         }
         self.status.position.store(self.position, Ordering::Relaxed);
         self.status.playing.store(self.playing, Ordering::Relaxed);
+        self.status
+            .recording
+            .store(self.recording, Ordering::Relaxed);
     }
 
     fn give_back(&mut self, sample: Arc<Sample>) {
@@ -406,6 +635,19 @@ impl Engine {
                         None => self.refuse(),
                     }
                 }
+                Command::SetTrackInput { track, input } => match self.tracks.get_mut(track) {
+                    Some(t) => t.input = input,
+                    None => self.refuse(),
+                },
+                Command::SetTrackArm { track, arm } => match self.tracks.get_mut(track) {
+                    Some(t) => t.arm = arm,
+                    None => self.refuse(),
+                },
+                Command::SetTrackMonitor { track, monitor } => match self.tracks.get_mut(track) {
+                    Some(t) => t.monitor = monitor,
+                    None => self.refuse(),
+                },
+                Command::SetRecording(on) => self.recording = on,
                 Command::RemoveAllClips => {
                     for t in 0..self.tracks.len() {
                         while let Some(clip) = self.tracks[t].clips.pop() {
@@ -417,17 +659,66 @@ impl Engine {
         }
     }
 
-    fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+    /// The input channels a track hears for this block, or `None`.
+    fn track_input<'a>(
+        input: &Input<'a>,
+        ti: TrackInput,
+        from: usize,
+        len: usize,
+    ) -> Option<(&'a [f32], &'a [f32])> {
+        let c = ti.channel as usize;
+        let l = input.channel(c, from, len)?;
+        let r = if ti.stereo {
+            input.channel(c + 1, from, len)?
+        } else {
+            l
+        };
+        Some((l, r))
+    }
+
+    /// Copies one block of a track's input into the record ring, or counts it as dropped.
+    fn record(&mut self, track: usize, l: &[f32], r: &[f32]) {
+        let frames = l.len();
+        if self.rec_data.slots() < frames * 2 || self.rec_chunks.slots() == 0 {
+            self.status.record_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        for i in 0..frames {
+            let _ = self.rec_data.push(l[i]);
+            let _ = self.rec_data.push(r[i]);
+        }
+        let _ = self.rec_chunks.push(RecordChunk {
+            track,
+            start: self.position,
+            frames,
+        });
+    }
+
+    fn process_block(&mut self, input: Input<'_>, at: usize, left: &mut [f32], right: &mut [f32]) {
         left.fill(0.0);
         right.fill(0.0);
         let n = left.len();
         let any_solo = self.tracks.iter().any(|t| t.solo);
         let from = self.position;
+
+        if self.playing && self.recording {
+            for ti in 0..self.tracks.len() {
+                let t = &self.tracks[ti];
+                if !t.arm {
+                    continue;
+                }
+                if let Some((l, r)) = t.input.and_then(|i| Self::track_input(&input, i, at, n)) {
+                    self.record(ti, l, r);
+                }
+            }
+        }
+
         let [sl, sr] = &mut self.scratch;
         let (sl, sr) = (&mut sl[..n], &mut sr[..n]);
-
         for (ti, track) in self.tracks.iter_mut().enumerate() {
-            let audible = self.playing && !track.mute && (!any_solo || track.solo);
+            let allowed = !track.mute && (!any_solo || track.solo);
+            let monitoring = track.monitoring();
+            let audible = allowed && (self.playing || monitoring);
             let target = if audible {
                 pan_gains(track.gain, track.pan)
             } else {
@@ -439,8 +730,21 @@ impl Engine {
             sl.fill(0.0);
             sr.fill(0.0);
             let mut any = false;
-            for clip in &track.clips {
-                any |= dsp::mix_clip(clip, from, sl, sr);
+            // Clips sound while playing, and for the one block a stopped track ramps out in.
+            if self.playing || !monitoring {
+                for clip in &track.clips {
+                    any |= dsp::mix_clip(clip, from, sl, sr);
+                }
+            }
+            if monitoring {
+                if let Some((l, r)) = track
+                    .input
+                    .and_then(|i| Self::track_input(&input, i, at, n))
+                {
+                    dsp::add(l, sl);
+                    dsp::add(r, sr);
+                    any = true;
+                }
             }
             let peak = if any {
                 dsp::apply_ramp_add(sl, sr, track.current, target, left, right)
@@ -451,7 +755,7 @@ impl Engine {
             raise_peak(&self.status.track_peaks[ti], peak);
         }
 
-        let mg = if self.playing { self.master_gain } else { 0.0 };
+        let mg = self.master_gain;
         let peaks = dsp::ramp_in_place(left, right, self.master_current, mg);
         self.master_current = mg;
         raise_peak(&self.status.master_peak[0], peaks[0]);

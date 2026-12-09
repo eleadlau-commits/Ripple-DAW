@@ -1,7 +1,7 @@
 //! The audio thread must never touch the allocator. This test counts every allocation and free
 //! made while `process` runs, with commands of every kind arriving between blocks.
 
-use ripple_engine::{new, Clip, Command, Config, Sample};
+use ripple_engine::{new, Clip, Command, Config, Input, Monitor, Sample, TrackInput};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -55,8 +55,31 @@ fn process_never_allocates_or_frees() {
         tracks: 8,
         clips_per_track: 8,
         queue: 256,
+        record_buffer: 8192,
     });
     let sample = Arc::new(Sample::new(vec![0.25; 48_000], vec![0.25; 48_000]));
+    // Two input channels; tracks record and monitor them.
+    let input = vec![0.1f32; 2 * 512];
+    for track in 0..4 {
+        ctl.send(Command::SetTrackInput {
+            track,
+            input: Some(TrackInput {
+                channel: (track % 2) as u16,
+                stereo: track == 0,
+            }),
+        })
+        .unwrap();
+        ctl.send(Command::SetTrackArm { track, arm: true }).unwrap();
+    }
+    ctl.send(Command::SetTrackInput {
+        track: 5,
+        input: Some(TrackInput {
+            channel: 9,
+            stereo: true,
+        }),
+    })
+    .unwrap();
+    ctl.send(Command::SetRecording(true)).unwrap();
     let mut left = vec![0.0f32; 512];
     let mut right = vec![0.0f32; 512];
     let mut total = 0;
@@ -108,13 +131,40 @@ fn process_never_allocates_or_frees() {
         if round % 40 == 0 {
             ctl.send(Command::Seek(0)).unwrap();
         }
+        ctl.send(Command::SetTrackMonitor {
+            track,
+            monitor: [Monitor::Auto, Monitor::In, Monitor::Off][round as usize % 3],
+        })
+        .unwrap();
+        if round % 30 == 0 {
+            ctl.send(Command::SetTrackArm {
+                track: 3,
+                arm: round % 60 == 0,
+            })
+            .unwrap();
+            ctl.send(Command::SetRecording(round % 90 != 0)).unwrap();
+        }
         // Odd block sizes, including one larger than max_block.
         let n = [128, 64, 512, 1, 333][round as usize % 5];
-        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        let inp = Input {
+            data: &input[..2 * n],
+            channels: 2,
+            frames: n,
+        };
+        let ((), calls) = watched(|| {
+            if round % 4 == 0 {
+                engine.process(&mut left[..n], &mut right[..n])
+            } else {
+                engine.process_with_input(inp, &mut left[..n], &mut right[..n])
+            }
+        });
         total += calls;
         ctl.collect(); // freeing happens here, outside the watched call
     }
     assert_eq!(total, 0, "process touched the allocator {total} times");
     assert!(ctl.status().refused() > 0, "the refusal path was exercised");
     assert_eq!(ctl.status().leaked(), 0);
+    assert_eq!(ctl.status().record_dropped(), 0);
+    let recs = ctl.take_recordings();
+    assert!(!recs.is_empty(), "the recording path was exercised");
 }

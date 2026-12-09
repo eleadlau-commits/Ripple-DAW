@@ -28,7 +28,7 @@ export class EngineLink {
       this.ctx.audioWorklet.addModule(`${base}engine-worklet.js`),
     ]);
     this.node = new AudioWorkletNode(this.ctx, 'ripple-engine', {
-      numberOfInputs: 0,
+      numberOfInputs: 1,
       outputChannelCount: [2],
       processorOptions: { wasm, maxBlock: 1024, tracks: this.tracks, clipsPerTrack: this.clipsPerTrack },
     });
@@ -37,7 +37,10 @@ export class EngineLink {
   }
 
   receive(m) {
-    if (m.type === 'sample') {
+    if (m.type === 'takes') {
+      this.waiting.get(`t${m.ref}`)?.(m);
+      this.waiting.delete(`t${m.ref}`);
+    } else if (m.type === 'sample') {
       this.waiting.get(m.ref)?.(m.id);
       this.waiting.delete(m.ref);
     } else if (m.type === 'status') {
@@ -63,6 +66,15 @@ export class EngineLink {
   async decode(bytes) {
     await this.start();
     return this.ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+  }
+
+  // An AudioBuffer holding two channels of audio at the standard rate.
+  async bufferOf(left, right) {
+    await this.start();
+    const b = this.ctx.createBuffer(2, left.length, RATE);
+    b.copyToChannel(left, 0);
+    b.copyToChannel(right, 1);
+    return b;
   }
 
   // Hands decoded audio to the engine; resolves with its sample id.
@@ -106,6 +118,36 @@ export class EngineLink {
     this.send({ type: 'mute', track: lane, on: mute });
     this.send({ type: 'solo', track: lane, on: solo });
   }
+  // Opens the audio input (the interface, or the computer's mic) and feeds it to the engine.
+  // Browsers ask the person once. Processing that would change the sound is turned off.
+  async openInput() {
+    await this.start();
+    if (this.input) return this.input;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } },
+    });
+    const source = this.ctx.createMediaStreamSource(stream);
+    source.connect(this.node);
+    const settings = stream.getAudioTracks()[0]?.getSettings() || {};
+    // Round trip: what the input adds plus what the output adds, so takes line up.
+    const seconds = (settings.latency || 0) + (this.ctx.baseLatency || 0) + (this.ctx.outputLatency || 0);
+    this.send({ type: 'offset', frames: Math.round(seconds * RATE) });
+    this.input = { stream, channels: settings.channelCount || 1, latency: seconds };
+    return this.input;
+  }
+  trackInput(lane, channel, stereo = false) { this.send({ type: 'input', track: lane, channel, stereo }); }
+  arm(lane, on) { this.send({ type: 'arm', track: lane, on }); }
+  monitor(lane, mode) { this.send({ type: 'monitor', track: lane, mode }); }
+  record(on) { this.send({ type: 'record', on }); }
+  // The finished recordings: [{ track, start (frames), left, right }].
+  takes() {
+    const ref = ++this.refs;
+    return new Promise((resolve) => {
+      this.waiting.set(`t${ref}`, resolve);
+      this.send({ type: 'takes', ref });
+    });
+  }
+
   onStatus(fn) {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
