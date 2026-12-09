@@ -4,7 +4,7 @@ A DAW built to Ableton's standard: a Rust audio engine that runs natively on Win
 WebAssembly in the browser, with Ripple Flowstate (the songwriting workspace in the `DAW` repo)
 sharing its song format.
 
-**Status: M4, mix and export.** Lite opens a Flowstate song (`.briktion`) as tracks on a time
+**Status: M5, sends, returns and effects.** Lite opens a Flowstate song (`.briktion`) as tracks on a time
 scale, drawn on the GPU, and plays it through the engine. Clips drag between tracks and along the
 beat grid; tracks mute and solo; everything undoes; Save writes a file Flowstate opens again.
 Every action has a key and is in the command palette (Ctrl+K).
@@ -33,7 +33,10 @@ ripple-host record --input 1-2 --demo 4 --seconds 30       stereo pair 1-2 over 
 
 Takes are saved as 48 kHz 32-bit float WAV, moved earlier by the interface's reported latency.
 
-**Browser (the Lite app):** `scripts/serve-web.sh`, then open
+**Browser (the Lite app):** live at https://eleadlau-commits.github.io/Ripple-DAW/ (every merge
+to `main` publishes it). In Flowstate, **Open in Lite** in a song's top bar opens it here with the
+song's recordings as clips (`?from=flowstate`, see `app/web/lite/handoff.js`). To run it locally,
+`scripts/serve-web.sh`, then open
 http://localhost:8000/app/web/?demo in Chrome (`?demo` opens the sample song). Drop a `.briktion`
 from Flowstate or audio files onto the tracks. The M0 engine check page is `app/web/engine-check.html`.
 
@@ -58,7 +61,15 @@ from Flowstate or audio files onto the tracks. The M0 engine check page is `app/
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
 | Ctrl+O, Ctrl+S, Ctrl+I | Open, save, add audio |
 | Ctrl+Shift+R | Export audio: WAV (16/24/32-bit float), FLAC (16/24), MP3 (320/192) |
+| Shift+Tab | Show or hide the devices (the bottom panel) |
+| Ctrl+Alt+E, Ctrl+Alt+C | EQ, compressor on or off on the selected track |
 | Ctrl+K | All commands |
+
+The devices along the bottom belong to the selected track: an EQ (low cut, low and high shelves,
+a bell, with its curve), a compressor (with its gain reduction) and sends to the two returns. On
+the right are return A, a reverb, and return B, a delay that follows the tempo (1/16 to a bar,
+ping-pong). Sends are post-fader, like Ableton's. Exports run the same effects, and a whole-song
+export keeps 3 s after the last clip for their tails.
 
 Wheel scrolls, Shift+wheel scrolls sideways, Ctrl+wheel zooms; Alt while dragging turns off snapping.
 Drag a track's volume or pan box (or the master's, top right) up and down; Shift is finer and

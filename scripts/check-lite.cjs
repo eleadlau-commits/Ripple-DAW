@@ -1,6 +1,7 @@
 // Opens Ripple Lite in headless Chromium and checks the M1 basics end to end: the sample song
 // opens, plays through the engine, a clip drags to another track, undo puts it back, and a
-// recording from the (fake) microphone lands as a clip on the armed track.
+// recording from the (fake) microphone lands as a clip on the armed track, and a song handed
+// over from Flowstate opens.
 // Usage: serve the repo root (python3 -m http.server 8765), then
 //   node scripts/check-lite.cjs [http://localhost:8765/app/web/] [screenshot.png]
 const { chromium } = require('playwright');
@@ -186,6 +187,25 @@ const shot = process.argv[3];
     assert.match(file.suggestedFilename(), /^Demo song\.mp3$/);
     const ex = await page.evaluate(() => ripple.lastExport);
     assert.ok(ex.bytes > 10000 && ex.peak > 0.05, JSON.stringify(ex));
+
+    // A song handed over from Flowstate: a page on the same site opens Lite with ?from=flowstate
+    // and answers its "ready" with the sample song's text.
+    const opener = await browser.newPage();
+    await opener.goto(new URL('../../core/samples/', url).href);
+    const [lite] = await Promise.all([
+      opener.context().waitForEvent('page'),
+      opener.evaluate(async (target) => {
+        const text = await (await fetch('demo.briktion')).text();
+        const win = window.open(target, '_blank');
+        window.addEventListener('message', (e) => {
+          if (e.source === win && e.data?.type === 'ripple-lite:ready') win.postMessage({ type: 'ripple-lite:song', text, name: 'demo.briktion' }, '*');
+        });
+      }, `${url}?from=flowstate`),
+    ]);
+    lite.on('pageerror', (e) => errors.push(`handoff: ${e.message}`));
+    await lite.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
+    assert.equal(await lite.evaluate(() => ripple.song.room.title), 'Demo song');
+
     assert.deepEqual(errors, []);
     console.log('lite: ok');
   } finally {
