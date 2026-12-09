@@ -66,7 +66,7 @@ export class Song {
     this.reset();
   }
 
-  // Opens a .briktion file (Flowstate's room file). Throws an Error with a message for people.
+  // Opens a .ripple file (or an older .briktion) (Flowstate's room file). Throws an Error with a message for people.
   async open(text) {
     const b = unpack(text);
     this.world = M.mend({ format: b.format === 'briktion/1' ? 1 : 2, rooms: [b.room], items: b.items, links: b.links, comments: b.comments });
@@ -326,7 +326,7 @@ export class Song {
     };
   }
 
-  // The song as a .briktion file: what Flowstate opens.
+  // The song as a .ripple file: what Flowstate opens.
   save() {
     const items = M.itemsIn(this.world, this.roomId);
     const used = new Set(M.mediaOf(this.world, this.roomId));

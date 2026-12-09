@@ -435,7 +435,7 @@ stage.addEventListener('drop', async (e) => {
   const id = e.dataTransfer.getData('text/x-ripple-item');
   if (id) return change('Place recording', (w) => L.moveClip(w, id, { at, lane }));
   const files = [...e.dataTransfer.files];
-  const songFile = files.find((f) => /\.briktion$/i.test(f.name));
+  const songFile = files.find((f) => /\.(ripple|briktion)$/i.test(f.name));
   if (songFile) return openText(await songFile.text(), songFile.name);
   await addFiles(files, lane, at);
 });

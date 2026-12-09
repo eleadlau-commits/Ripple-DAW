@@ -58,5 +58,5 @@ test('a copy gets fresh ids that still point at each other', () => {
 test('base64 round trip and file names', () => {
   const bytes = new Uint8Array([0, 1, 2, 250, 255]);
   assert.deepEqual(Array.from(fromBase64(toBase64(bytes))), [0, 1, 2, 250, 255]);
-  assert.equal(fileName('Night bus / home!'), 'Night-bus-home.briktion');
+  assert.equal(fileName('Night bus / home!'), 'Night-bus-home.ripple');
 });
