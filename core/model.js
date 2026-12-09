@@ -14,8 +14,10 @@
 //                    at: seconds on the ruler | null (free on the canvas), lane: row under the ruler
 //     picture:       media, mime, text (caption)
 //   link    { id, room, from, to, kind: 'grew' }   `to` grew out of `from` (lineage)
-//   comment { id, room, target: itemId|'room'|'marker:<id>', at: null | { t, take? } | { version, start, end },
-//             layer, text, by, created }
+//   comment { id, room, target: itemId|'room'|'ruler'|'marker:<id>', at: null | { t, take? } | { version, start, end },
+//             layer, text, by, created, x?, y? }  (x, y: where the comment sits on the canvas, when placed;
+//             target 'room' = free on the canvas, 'ruler' = a moment { t } of the time scale)
+//   room.activeLayer?: the layer new comments go in (else the newest)
 //
 // Principles: material outlives method; history is first-class; anchors never silently drift or
 // vanish (when what a lyric hangs on goes, the lyric is re-hung where it stood); every item has a
@@ -32,6 +34,8 @@ export const UNSORTED = 'unsorted';
 export const PPS = 24; // ruler pixels per second at zoom 1
 export const LANE = 64; // height of a recording lane under the ruler
 export const LANE_TOP = 40; // space between the ruler line and the first lane
+// Room tints: quiet, washed-out colours for a song's pane and its room (room.color; null = clear glass).
+export const ROOM_TINTS = ['#8fa89a', '#7fa3ad', '#8d9bb8', '#a395b5', '#b48d9b', '#b8968a', '#b5a582', '#8a949e'];
 export const TAG_COLORS = ['#ff6b6b', '#ffb547', '#f5e663', '#5ee3a1', '#46d1e0', '#6f8cff', '#b77dff', '#ff7ac6'];
 
 export const emptyWorld = () => ({ format: 2, rooms: [], items: [], links: [], comments: [] });
@@ -334,11 +338,44 @@ export function setAnchor(world, itemId, anchor, now = Date.now()) {
       const rec = itemOf(world, anchor.to);
       if (!rec || rec.kind !== 'memo' || rec.room !== item.room) return null;
     }
+    const level = anchor.level !== undefined ? !!anchor.level : !!item.anchor?.level;
     item.anchor = { to: anchor.to, t: Math.max(0, finite(anchor.t, 0)), dx: finite(anchor.dx, 0), dy: finite(anchor.dy, -90) };
+    if (level) item.anchor.level = true;
   } else item.anchor = null;
   item.updated = now;
   touch(world, item.room, now);
   return item;
+}
+
+// Moves everything at or after song time `from` by `by` seconds (never before 0): words hung on the
+// time scale, and optionally sections and recordings on the time scale. Returns how many moved.
+export function shiftAfter(world, roomId, from, by, { anchors = true, markers = true, recordings = true } = {}) {
+  const room = roomOf(world, roomId);
+  if (!room || !Number.isFinite(from) || !Number.isFinite(by) || !by) return 0;
+  const move = (t) => Math.max(0, Math.round((t + by) * 100) / 100);
+  let n = 0;
+  for (const i of itemsIn(world, roomId)) {
+    if (anchors && i.anchor?.to === 'ruler' && i.anchor.t >= from - 1e-6) { i.anchor.t = move(i.anchor.t); n++; }
+    if (recordings && i.kind === 'memo' && i.at != null && i.at >= from - 1e-6) { i.at = move(i.at); n++; }
+  }
+  if (markers) { for (const m of room.markers) if (m.t >= from - 1e-6 && m.t > 0) { m.t = move(m.t); n++; } room.markers.sort((a, b) => a.t - b.t); }
+  if (n) touch(world, roomId);
+  return n;
+}
+
+// Snaps words hung on the time scale to the nearest section start within `reach` seconds.
+// ids: only these items (else every one). Returns how many moved.
+export function snapToSections(world, roomId, ids = null, reach = 4) {
+  const room = roomOf(world, roomId);
+  if (!room || !room.markers.length) return 0;
+  let n = 0;
+  for (const i of itemsIn(world, roomId)) {
+    if (i.anchor?.to !== 'ruler' || (ids && !ids.includes(i.id))) continue;
+    const near = room.markers.reduce((b, m) => (Math.abs(m.t - i.anchor.t) < Math.abs(b.t - i.anchor.t) ? m : b));
+    if (Math.abs(near.t - i.anchor.t) <= reach && near.t !== i.anchor.t) { i.anchor.t = near.t; n++; }
+  }
+  if (n) touch(world, roomId);
+  return n;
 }
 
 // ---- Lineage ----
@@ -439,16 +476,56 @@ export function addLayer(world, roomId, name, now = Date.now()) {
   return layer;
 }
 
-export const currentLayer = (room) => room?.layers?.[room.layers.length - 1] || null;
+export const currentLayer = (room) => room?.layers?.find((l) => l.id === room.activeLayer) || room?.layers?.[room.layers.length - 1] || null;
 
-export function addComment(world, roomId, { target, at = null, text, by = '' }, now = Date.now()) {
+// Each layer's colour, by its place in the room's list, so passes tell apart on the canvas.
+export const LAYER_COLOURS = ['#c98a3c', '#5d8d95', '#a0627a', '#6f7fb3', '#7c9a5e', '#9b7bb0'];
+export function layerColour(room, layerId) {
+  const i = (room?.layers || []).findIndex((l) => l.id === layerId);
+  return LAYER_COLOURS[(i < 0 ? 0 : i) % LAYER_COLOURS.length];
+}
+
+export function setActiveLayer(world, roomId, layerId) {
+  const room = roomOf(world, roomId);
+  if (!room || !room.layers.some((l) => l.id === layerId)) return null;
+  room.activeLayer = layerId;
+  return room;
+}
+
+export function renameLayer(world, roomId, layerId, name) {
+  const l = roomOf(world, roomId)?.layers.find((x) => x.id === layerId);
+  const n = tidy(name, 40);
+  if (!l || !n) return null;
+  l.name = n;
+  touch(world, roomId);
+  return l;
+}
+
+const validTarget = (world, roomId, target) => target === 'room' || target === 'ruler'
+  || (String(target).startsWith('marker:') && !!roomOf(world, roomId)?.markers.some((m) => `marker:${m.id}` === target))
+  || world.items.some((i) => i.id === target && i.room === roomId);
+
+export function addComment(world, roomId, { target, at = null, text, by = '', x, y }, now = Date.now()) {
   const room = roomOf(world, roomId);
   const body = String(text || '').trim();
   if (!room || !body || !target) return null;
   const layer = currentLayer(room) || addLayer(world, roomId, null, now);
   const c = { id: newId('c', now), room: roomId, target, at: at ? { ...at } : null, layer: layer.id, text: body.slice(0, 4000), by, created: now };
+  if (Number.isFinite(x) && Number.isFinite(y)) { c.x = Math.round(x); c.y = Math.round(y); }
   world.comments.push(c);
   touch(world, roomId, now);
+  return c;
+}
+
+// Moves, rewords, re-anchors or re-layers a comment. changes: { x, y, text, target, at, layer }.
+export function updateComment(world, id, changes = {}) {
+  const c = world.comments.find((x) => x.id === id);
+  if (!c) return null;
+  if (Number.isFinite(changes.x) && Number.isFinite(changes.y)) { c.x = Math.round(changes.x); c.y = Math.round(changes.y); }
+  if (changes.text != null) { const t = String(changes.text).trim(); if (t) c.text = t.slice(0, 4000); }
+  if (changes.target != null && validTarget(world, c.room, changes.target)) { c.target = changes.target; c.at = changes.at ? { ...changes.at } : null; }
+  if (changes.layer && roomOf(world, c.room)?.layers.some((l) => l.id === changes.layer)) c.layer = changes.layer;
+  touch(world, c.room);
   return c;
 }
 
@@ -463,6 +540,7 @@ export function removeLayer(world, roomId, layerId) {
   const room = roomOf(world, roomId);
   if (!room) return;
   room.layers = room.layers.filter((l) => l.id !== layerId);
+  if (room.activeLayer === layerId) delete room.activeLayer;
   world.comments = world.comments.filter((c) => !(c.room === roomId && c.layer === layerId));
   touch(world, roomId);
 }
@@ -562,7 +640,7 @@ export function mend(raw) {
   for (const i of w.items) if (i.anchor && i.anchor.to !== 'ruler' && !items.has(i.anchor.to)) i.anchor = null;
   w.links = (Array.isArray(raw.links) ? raw.links : []).filter((l) => l && items.has(l.from) && items.has(l.to));
   w.comments = (Array.isArray(raw.comments) ? raw.comments : []).filter((c) => c && c.id && rooms.has(c.room)
-    && (items.has(c.target) || c.target === 'room' || String(c.target).startsWith('marker:')));
+    && (items.has(c.target) || c.target === 'room' || c.target === 'ruler' || String(c.target).startsWith('marker:')));
   for (const c of w.comments) {
     const room = roomById.get(c.room);
     if (!room.layers.some((l) => l.id === c.layer)) {

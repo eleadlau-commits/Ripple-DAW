@@ -1,9 +1,10 @@
-// The .briktion file: one JSON object holding a room, its items, links and comments, and every
-// file it uses (takes, pictures, the finished track) as base64. Written as 'briktion/2'; files
-// from the first version ('briktion/1') still open and are brought up to date by Material.
+// The .ripple room file: one JSON object holding a room, its items, links and comments, and every
+// file it uses (takes, pictures, the finished track) as base64. Written as 'ripple/2' (the same shape
+// as 'briktion/2'). Older .briktion files ('briktion/1' and 'briktion/2', from before the app was
+// renamed) still open; version 1 is brought up to date by Material.
 
-export const FORMAT = 'briktion/2';
-const READS = new Set(['briktion/1', 'briktion/2']);
+export const FORMAT = 'ripple/2';
+const READS = new Set(['briktion/1', 'briktion/2', 'ripple/2']);
 
 export function toBase64(bytes) {
   let s = '';
@@ -27,8 +28,8 @@ export function pack(snapshot, files) {
 // Returns { format, room, items, links, comments, files } or throws an Error with a message for people.
 export function unpack(text) {
   let data;
-  try { data = JSON.parse(text); } catch { throw new Error('This isn\'t a Briktion room file.'); }
-  if (!data || !READS.has(data.format) || !data.room?.id) throw new Error('This isn\'t a Briktion room file.');
+  try { data = JSON.parse(text); } catch { throw new Error('This isn\'t a Ripple room file.'); }
+  if (!data || !READS.has(data.format) || !data.room?.id) throw new Error('This isn\'t a Ripple room file.');
   const list = (x) => (Array.isArray(x) ? x : []);
   return { format: data.format, room: data.room, items: list(data.items), links: list(data.links), comments: list(data.comments), files: data.files && typeof data.files === 'object' ? data.files : {} };
 }
@@ -71,4 +72,4 @@ export function renew(bundle, newId) {
   return { format: FORMAT, room, items, links, comments, files };
 }
 
-export const fileName = (title) => `${String(title || 'song').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').slice(0, 60) || 'song'}.briktion`;
+export const fileName = (title) => `${String(title || 'song').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').slice(0, 60) || 'song'}.ripple`;

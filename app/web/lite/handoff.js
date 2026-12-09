@@ -1,5 +1,5 @@
 // Songs handed over from Flowstate. Flowstate opens Lite with ?from=flowstate; Lite tells its
-// opener it is ready, and the opener answers with the song as .briktion text.
+// opener it is ready, and the opener answers with the song as .ripple text.
 //   Lite -> Flowstate  { type: 'ripple-lite:ready' }
 //   Flowstate -> Lite  { type: 'ripple-lite:song', text, name }
 // Only the window that opened Lite, on Flowstate's site or this machine, may hand a song over.
