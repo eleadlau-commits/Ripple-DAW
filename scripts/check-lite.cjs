@@ -250,6 +250,28 @@ const shot = process.argv[3];
     assert.equal(await page.evaluate(() => ripple.song.renderJob(0, 1).then((j) => j.automation.length)), 1, 'export takes it');
     await page.keyboard.press('Shift+A');
 
+    // Sections: Flowstate's markers show in the strip under the bar numbers; a click jumps to
+    // one, double-click on empty strip adds one and names it, dragging a mark moves it.
+    const secs = await page.evaluate(() => ripple.song.room.markers.length);
+    const strip = (t) => page.evaluate((t) => { const r = document.getElementById('ink').getBoundingClientRect(); return { x: r.left + ripple.view.x(t), y: r.top + 41 }; }, t);
+    let sp = await strip(2.5);
+    await page.mouse.dblclick(sp.x, sp.y);
+    await page.waitForSelector('input.section-name');
+    await page.keyboard.type('Hook');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction((n) => ripple.song.room.markers.length === n + 1 && ripple.song.room.markers.some((m) => m.name === 'Hook'), secs);
+    const hookT = await page.evaluate(() => ripple.song.room.markers.find((m) => m.name === 'Hook').t);
+    sp = await strip(hookT);
+    const sq = await strip(hookT + 2);
+    await page.mouse.move(sp.x, sp.y);
+    await page.mouse.down();
+    await page.mouse.move(sq.x, sq.y, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForFunction((t) => ripple.song.room.markers.find((m) => m.name === 'Hook').t > t + 1, hookT);
+    sp = await strip(hookT + 2.3);
+    await page.mouse.click(sp.x, sp.y);
+    await page.waitForFunction(() => Math.abs(ripple.engine.status.position / 48000 - ripple.song.room.markers.find((m) => m.name === 'Hook').t) < 0.01);
+
     // Export the whole song as 16-bit FLAC.
     const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');

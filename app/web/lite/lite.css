@@ -1,6 +1,6 @@
 :root {
   --bg: #0b0c10; --panel: #12141a; --panel-2: #181b23; --line: #22262f; --text: #e8eaf0; --muted: #8a90a0;
-  --accent: #46d1e0; --head-w: 208px; --bin-w: 220px; --bar-h: 52px; --track-h: 72px; --ruler-h: 32px; --dev-h: 190px;
+  --accent: #46d1e0; --head-w: 208px; --bin-w: 220px; --bar-h: 52px; --track-h: 72px; --ruler-h: 50px; --dev-h: 190px;
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; overflow: hidden; }
@@ -159,3 +159,6 @@ button.plug-choice { text-align: left; font-size: 12px; padding: 3px 8px; }
 .knob.auto::before { content: ''; display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: #ff5c6c; margin-right: 4px; vertical-align: 1px; }
 select.auto-param { position: absolute; right: 6px; bottom: 4px; font: 600 10px system-ui, sans-serif; color: #ff8c96; background: #0d0f14; border: 1px solid #5a2a31; border-radius: 4px; padding: 0 2px; }
 .automation .head { position: relative; }
+
+/* Sections strip */
+input.section-name { position: absolute; z-index: 5; width: 140px; font: 600 10px system-ui, sans-serif; padding: 0 4px; background: #0d0f14; color: var(--text); border: 1px solid #f5e663; border-radius: 3px; }

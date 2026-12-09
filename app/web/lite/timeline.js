@@ -3,7 +3,7 @@
 // of peak levels in the fragment shader. Text (bar numbers, clip names) goes on a 2D canvas laid
 // over it, which is cheap at the counts a song has.
 
-import { RULER_H, TRACK_H, LOOP_H, gridStep, barSeconds } from './view.js';
+import { RULER_H, TRACK_H, LOOP_H, SECTION_Y, BARS_H, gridStep, barSeconds } from './view.js';
 import { pointY } from './automation.js';
 import * as L from '../../../core/lite.js';
 
@@ -56,6 +56,7 @@ const C = {
   playhead: rgb('#46d1e0'), select: rgb('#ffffff', 0.9), loopBg: rgb('#46d1e0', 0.06),
   rec: rgb('#ff4d5e', 0.28), recHead: rgb('#ff4d5e', 0.9), armed: rgb('#ff4d5e', 0.05),
   loop: rgb('#46d1e0', 0.55), loopOff: rgb('#8a90a0', 0.35), loopLane: rgb('#46d1e0', 0.035),
+  section: rgb('#ffffff', 0.05), sectionAlt: rgb('#ffffff', 0.025), sectionMark: rgb('#f5e663', 0.9),
   fade: rgb('#000000', 0.35), autoShade: rgb('#000000', 0.4), handle: rgb('#ffffff', 0.95), box: rgb('#46d1e0', 0.12), boxLine: rgb('#46d1e0', 0.8),
 };
 
@@ -241,7 +242,16 @@ export class Timeline {
     this.rect(0, 0, W, RULER_H, C.ruler);
     this.rect(0, RULER_H - 1, W, RULER_H, C.rulerLine);
     if (lp && lp.end > lp.start) this.rect(v.x(lp.start), 2, v.x(lp.end), LOOP_H - 2, lp.on ? C.loop : C.loopOff);
-    for (const t of bars) { const x = Math.round(v.x(t)); this.rect(x, RULER_H - 10, x + 1, RULER_H, C.rulerLine); }
+    for (const t of bars) { const x = Math.round(v.x(t)); this.rect(x, BARS_H - 10, x + 1, BARS_H, C.rulerLine); }
+    // Sections (Flowstate's markers): a band each, from its mark to the next.
+    this.rect(0, SECTION_Y, W, SECTION_Y + 1, C.rulerLine);
+    const secs = s.sections || [];
+    secs.forEach((m, i) => {
+      const x0 = v.x(m.t), x1 = i + 1 < secs.length ? v.x(secs[i + 1].t) : W;
+      if (x1 < 0 || x0 > W) return;
+      this.rect(x0, SECTION_Y + 1, x1, RULER_H - 1, i % 2 ? C.sectionAlt : C.section);
+      this.rect(x0, SECTION_Y + 1, x0 + 2, RULER_H - 1, C.sectionMark);
+    });
     const px = Math.round(v.x(s.playhead));
     if (px >= -2 && px <= W + 2) this.rect(px - 1, 0, px + 1, H, C.playhead);
 
@@ -379,6 +389,20 @@ export class Timeline {
       g.fillText(String(Math.round((t - s.tempo.startOffset) / bar) + 1), x + 4, 22);
       lastX = x;
     }
+    // Section names in their bands.
+    const secs = s.sections || [];
+    g.font = '600 10px system-ui, sans-serif';
+    secs.forEach((m, i) => {
+      const x0 = v.x(m.t), x1 = i + 1 < secs.length ? v.x(secs[i + 1].t) : v.width;
+      if (x1 < 0 || x0 > v.width || x1 - x0 < 16) return;
+      g.save();
+      g.beginPath();
+      g.rect(Math.max(0, x0), SECTION_Y, x1 - Math.max(0, x0) - 2, RULER_H - SECTION_Y);
+      g.clip();
+      g.fillStyle = '#d8dbe4';
+      g.fillText(m.name, Math.max(0, x0) + 6, SECTION_Y + (RULER_H - SECTION_Y) / 2 + 0.5);
+      g.restore();
+    });
     // Clip names in their header bands.
     g.font = '600 11px system-ui, sans-serif';
     for (const c of s.clips) {

@@ -67,6 +67,11 @@ on with their detected tempo; recordings warp at the tempo they were played to. 
 clip to see its Clip device: warp on/off, its tempo, Detect, and Song tempo (the song follows the
 clip). Changing the tempo keeps MIDI clips, warped clips and the loop on their bars.
 
+**Sections:** Flowstate's sections (Intro, Verse...) show in the strip under the bar numbers.
+Click one to jump there, drag its mark to move it, double-click the strip to add one, and
+double-click a name to rename it (an empty name removes it). Tempo changes keep sections, and
+lyrics hung on the time scale, on their bars.
+
 **Automation:** Shift+A switches automation mode. Each track's lane shows one envelope (Volume,
 Pan, Send A or Send B, picked in its header). Click to add a point, drag a point (Shift: only
 its value, Alt: off the grid) or the line between two, and double-click a point to delete it.

@@ -1,8 +1,10 @@
 // Where things are on the timeline: time to pixels and back, lanes, the beat grid and snapping.
 // Plain numbers only, so it can be tested without a screen.
 
-export const RULER_H = 32; // the time ruler across the top, in CSS pixels
+export const RULER_H = 50; // the time ruler across the top, in CSS pixels
 export const LOOP_H = 12; // the loop brace's strip at the top of the ruler
+export const SECTION_Y = 32; // the sections strip: from here to the ruler's foot
+export const BARS_H = SECTION_Y; // the bar numbers' part of the ruler (loop strip included)
 export const TRACK_H = 72;
 export const MIN_PPS = 4; // pixels per second, zoomed out
 export const MAX_PPS = 2000;
