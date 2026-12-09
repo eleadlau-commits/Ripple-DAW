@@ -4,7 +4,7 @@ import { EngineLink, RATE } from './engine.js';
 import { NativeLink, isNative } from './native.js';
 import { Song } from './song.js';
 import { Timeline } from './timeline.js';
-import { View, RULER_H, LOOP_H, snap, barBeat, clock, grab, boxed, beatSeconds, barSeconds } from './view.js';
+import { View, RULER_H, LOOP_H, SECTION_Y, snap, barBeat, clock, grab, boxed, beatSeconds, barSeconds } from './view.js';
 import { Commands } from './commands.js';
 import { knob, dbText, panText } from './knob.js';
 import { createDevices } from './devices.js';
@@ -266,6 +266,7 @@ function frame() {
     playhead: pos, gridPx: ui.gridPx, audible: (lane) => L.audible(ui.tracks, lane),
     armed: ui.armed, recording: ui.recording, loop: d?.kind === 'loop' ? d.loop : song.loop(),
     box: d?.kind === 'box' && d.moved ? d.box : null,
+    sections: d?.kind === 'section' && d.moved ? L.sectionsOf(song.room).map((m) => (m.id === d.id ? { ...m, t: d.t } : m)).sort((a, b) => a.t - b.t) : L.sectionsOf(song.room),
     auto: ui.auto ? {
       key: autoKey,
       points: (t) => (d?.kind === 'auto' && d.lane === t.lane ? d.points : t.automation[autoKey(t.lane)] || []),
@@ -370,6 +371,51 @@ function startDrag(kind, c, x, y, e) {
   ui.drag = d;
 }
 
+// ---- Sections (Flowstate's markers) ----
+
+// The section whose band holds x, or null (before the first).
+function sectionAt(x) {
+  const t = view.time(x);
+  return L.sectionsOf(song.room).filter((m) => m.t <= t).pop() || null;
+}
+// The section whose mark is under x (within a few pixels), or null.
+const sectionMark = (x) => L.sectionsOf(song.room).find((m) => Math.abs(view.x(m.t) - x) <= 5) || null;
+
+// A press on the sections strip: drag a mark, or jump to the section's start.
+function startSection(x, y, e) {
+  const mark = sectionMark(x);
+  const d = { kind: 'section', x0: x, y0: y, moved: false, id: mark?.id, t: mark?.t };
+  d.update = (x2, _y, ev) => { if (mark) d.t = snapped(view.time(x2), ev); };
+  d.finish = () => { if (mark && d.t !== mark.t) change('Move section', (w, r) => L.moveSection(w, r, mark.id, d.t)); };
+  d.click = () => { const m = mark || sectionAt(x); if (m) seek(m.t); };
+  ui.drag = d;
+}
+
+async function addSection(t) {
+  const made = await change('Add section', (w, r) => L.addSection(w, r, t, 'Section'));
+  if (made) renameSection(made);
+}
+
+// Renames a section in place; an empty name removes it.
+function renameSection(m) {
+  const input = document.createElement('input');
+  input.className = 'section-name';
+  input.value = m.name;
+  input.style.left = `${Math.max(0, view.x(m.t)) + 2}px`;
+  input.style.top = `${SECTION_Y + 1}px`;
+  input.style.height = `${RULER_H - SECTION_Y - 2}px`;
+  $('stage').append(input);
+  input.focus();
+  input.select();
+  const done = (keep) => {
+    input.onblur = null;
+    input.remove();
+    if (keep && input.value !== m.name) change(input.value.trim() ? 'Rename section' : 'Delete section', (w, r) => L.renameSection(w, r, m.id, input.value));
+  };
+  input.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); };
+  input.onblur = () => done(true);
+}
+
 // ---- Automation ----
 
 const autoKey = (lane) => ui.autoKeys.get(lane) || 'gain';
@@ -438,6 +484,7 @@ ink.addEventListener('pointerdown', (e) => {
   const { x, y } = local(e);
   ink.setPointerCapture(e.pointerId);
   if (y < LOOP_H) return startDrag('loop', null, x, y, e);
+  if (y >= SECTION_Y && y < RULER_H) return startSection(x, y, e);
   if (y < RULER_H) {
     ui.scrub = true;
     seek(snapped(view.time(x), e));
@@ -466,6 +513,12 @@ ink.addEventListener('pointerdown', (e) => {
 // Double-click: a MIDI clip opens in the piano roll; empty space on an instrument track makes one.
 ink.addEventListener('dblclick', (e) => {
   const { x, y } = local(e);
+  if (y >= SECTION_Y && y < RULER_H) {
+    // On a section's name: rename it. Elsewhere on the strip: a new section there.
+    const m = sectionAt(x);
+    if (m && x - view.x(m.t) < 90) return renameSection(m);
+    return addSection(snapped(view.time(x), e));
+  }
   if (y < RULER_H) return;
   if (autoLane(x, y) != null) {
     // Double-click on a point removes it (not one the double-click's own first click just added).
@@ -497,7 +550,7 @@ ink.addEventListener('pointermove', (e) => {
   if (!d) {
     // Show what a press would grab.
     const g = y >= RULER_H ? grab(ui.clips, view, x, y) : null;
-    ink.style.cursor = y < LOOP_H ? 'ew-resize' : g ? CURSORS[g.part] : 'default';
+    ink.style.cursor = y < LOOP_H ? 'ew-resize' : y >= SECTION_Y && y < RULER_H ? (sectionMark(x) ? 'ew-resize' : 'pointer') : g ? CURSORS[g.part] : 'default';
     return;
   }
   if (!d.moved && Math.hypot(x - d.x0, y - d.y0) < 3) return;
@@ -855,6 +908,7 @@ add({ id: 'up', name: 'Track above', keys: ['ArrowUp'], run: () => shiftLane(-1)
 add({ id: 'down', name: 'Track below', keys: ['ArrowDown'], run: () => shiftLane(1) });
 add({ id: 'record', name: 'Record (again to punch out)', keys: ['R', 'F9'], run: record });
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
+add({ id: 'add-section', name: 'Add a section at the playhead (Flowstate\'s sections; double-click the strip under the bar numbers)', run: () => addSection(snap(engine.position() / RATE, song.tempo(), view.pps, ui.gridPx)) });
 add({ id: 'automation', name: 'Automation mode: draw volume, pan and sends', keys: ['Shift+A'], run: toggleAutomation });
 add({
   id: 'clear-automation', name: 'Clear the selected track\'s automation (the parameter its lane shows)',

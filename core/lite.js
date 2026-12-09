@@ -25,7 +25,7 @@
 // track. Recordings free on the canvas (`at` null) are Lite's bin. Flowstate ignores the fields it
 // doesn't know, so a song saved by Lite still opens there unchanged.
 
-import { activeTake, itemOf, itemsIn, newId, roomOf, updateItem, updateRoom } from './model.js';
+import { activeTake, addMarker, itemOf, itemsIn, newId, removeMarker, roomOf, updateItem, updateMarker, updateRoom } from './model.js';
 
 export const RATE = 48000; // Ripple's one sample rate
 export const MIN_TRACKS = 8;
@@ -56,13 +56,18 @@ export function setTempo(world, roomId, changes) {
 }
 
 // What follows the tempo keeps its place in bars when the tempo changes, as in a DAW: MIDI
-// clips, warped recordings and the loop. Recordings that aren't warped stay where they are.
+// clips, warped recordings, automation, sections, lyrics hung on the time scale and the loop.
+// Recordings that aren't warped stay where they are.
 function keepBeats(world, room, was, now) {
   const k = was.bpm / now.bpm;
   const at = (t) => ms(Math.max(0, was.startOffset + (t - was.startOffset) * k));
   for (const item of itemsIn(world, room.id)) {
     if (item.kind === 'memo' && item.at != null && warpOf(item).on) updateItem(world, item.id, { at: at(item.at) });
+    // Lyrics and notes hung on a moment of the song stay on that moment of the music.
+    if (item.anchor?.to === 'ruler') updateItem(world, item.id, { anchor: { ...item.anchor, t: at(num(item.anchor.t, 0)) } });
   }
+  // Flowstate's sections keep their bars too.
+  if (Array.isArray(room.markers) && room.markers.length) updateRoom(world, room.id, { markers: room.markers.map((m) => ({ ...m, t: at(num(m.t, 0)) })) });
   if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: ms(num(c.len, 0) * k) } : c)) });
   if (Array.isArray(room.tracks) && room.tracks.some((t) => t?.automation)) {
     const move = (a) => Object.fromEntries(Object.entries(a).map(([k, ps]) => [k, Array.isArray(ps) ? ps.map((p) => [at(num(p?.[0], 0)), p?.[1]]) : ps]));
@@ -70,6 +75,36 @@ function keepBeats(world, room, was, now) {
   }
   const l = loopOf(room);
   if (l.end > l.start) updateRoom(world, room.id, { loop: { start: at(l.start), end: at(l.end), on: l.on } });
+}
+
+// ---- Sections (Flowstate's markers on the time scale) ----
+
+export const sectionsOf = (room) => (Array.isArray(room?.markers) ? room.markers.filter((m) => m?.id && Number.isFinite(m.t)).slice().sort((a, b) => a.t - b.t) : []);
+
+// The time scale reaches past t (Flowstate keeps sections within its length).
+function reach(world, room, t) {
+  const r = room.ruler || {};
+  if (t > (r.seconds ?? 120) - 1) updateRoom(world, room.id, { ruler: { ...r, seconds: Math.min(3600, Math.ceil(t + 30)) } });
+}
+
+export function addSection(world, roomId, t, name = 'Section') {
+  const room = roomOf(world, roomId);
+  if (!room) return null;
+  reach(world, room, t);
+  return addMarker(world, roomId, Math.max(0, t), name);
+}
+
+export function moveSection(world, roomId, id, t) {
+  const room = roomOf(world, roomId);
+  if (!room) return null;
+  reach(world, room, t);
+  return updateMarker(world, roomId, id, { t: Math.max(0, t) });
+}
+
+// A new name; an empty one removes the section.
+export function renameSection(world, roomId, id, name) {
+  if (!String(name ?? '').trim()) return removeMarker(world, roomId, id);
+  return updateMarker(world, roomId, id, { name });
 }
 
 // ---- Automation ----

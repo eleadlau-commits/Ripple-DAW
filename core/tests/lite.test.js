@@ -342,3 +342,27 @@ test('automation lanes draw volume in dB and the rest straight', () => {
   assert.equal(L.autoValue('pan', 0.5), 0);
   assert.equal(L.staticValue({ gain: 0.5, pan: 0, sends: [0.1, 0.2] }, 'sendB'), 0.2);
 });
+
+test('sections and lyrics on the time scale keep their bars when the tempo changes', () => {
+  const { w, room } = song();
+  const lyric = M.makeItem(w, room.id, { kind: 'lyric', text: 'la', anchor: { to: 'ruler', t: 10, dx: 0, dy: -90 } });
+  const onTake = M.makeItem(w, room.id, { kind: 'lyric', text: 'la', anchor: { to: 'x', t: 3, dx: 0, dy: -90 } });
+  const before = room.markers.map((m) => m.t);
+  L.setTempo(w, room.id, { bpm: L.tempoOf(room).bpm / 2 });
+  assert.deepEqual(room.markers.map((m) => m.t), before.map((t) => t * 2));
+  assert.equal(M.itemOf(w, lyric.id).anchor.t, 20);
+  assert.equal(M.itemOf(w, onTake.id).anchor.t, 3, 'hung on a recording: moves with it, not here');
+});
+
+test('sections: add, move past the time scale, rename, and an empty name removes', () => {
+  const { w, room } = song();
+  const n = L.sectionsOf(room).length;
+  const s = L.addSection(w, room.id, 200, 'Bridge');
+  assert.equal(s.t, 200, 'the time scale grew to reach it');
+  assert.ok(room.ruler.seconds >= 200);
+  L.moveSection(w, room.id, s.id, 12);
+  L.renameSection(w, room.id, s.id, 'Middle 8');
+  assert.deepEqual(L.sectionsOf(room).find((x) => x.id === s.id), { id: s.id, t: 12, name: 'Middle 8' });
+  L.renameSection(w, room.id, s.id, '  ');
+  assert.equal(L.sectionsOf(room).length, n);
+});
