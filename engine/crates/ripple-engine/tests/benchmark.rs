@@ -44,3 +44,23 @@ fn thirty_two_tracks_with_effects_leave_headroom() {
         r.load() * 100.0
     );
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn thirty_two_synth_tracks_leave_headroom() {
+    // 32 instrument tracks, each holding an 8-note chord on the built-in synth: 256 voices.
+    let r = bench::run_synth(32, 8, 128, 2000);
+    println!(
+        "{r:?} load {:.1}% worst {:.1}%",
+        r.load() * 100.0,
+        r.worst_load() * 100.0
+    );
+    assert!(
+        r.load() < 0.25,
+        "256 synth voices use {:.1}% of the audio thread",
+        r.load() * 100.0
+    );
+}

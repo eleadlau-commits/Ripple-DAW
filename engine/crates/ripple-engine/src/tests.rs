@@ -769,3 +769,180 @@ fn a_send_to_a_return_that_does_not_exist_is_refused() {
     run(&mut e, 64);
     assert_eq!(c.status().refused(), 1);
 }
+
+// ---- MIDI and the synth ----
+
+fn sine_synth() -> synth::SynthSettings {
+    synth::SynthSettings {
+        osc1: synth::Wave::Sine,
+        osc2_mix: 0.0,
+        cutoff: 18_000.0,
+        filter_env: 0.0,
+        gain_db: 0.0,
+        amp: synth::Adsr {
+            attack_ms: 0.1,
+            decay_ms: 10.0,
+            sustain: 1.0,
+            release_ms: 5.0,
+        },
+        ..Default::default()
+    }
+}
+
+fn midi_clip(id: ClipId, start: u64, len: u64, notes: Vec<Note>) -> MidiClip {
+    MidiClip {
+        id,
+        start,
+        len,
+        notes: Arc::new(Notes::new(notes)),
+    }
+}
+
+#[test]
+fn a_midi_clip_plays_its_notes_on_their_frames() {
+    let (mut e, mut c) = small();
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    let note = Note {
+        start: 100,
+        len: 1000,
+        pitch: 69,
+        velocity: 1.0,
+    };
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: midi_clip(1, 1000, 4000, vec![note]),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 4000);
+    assert!(
+        l[..1100].iter().all(|x| *x == 0.0),
+        "silent before the note"
+    );
+    assert!(l[1110..2100].iter().any(|x| x.abs() > 0.2), "the note");
+    // Released at 2100 with a 5 ms release: quiet well before 2600.
+    assert!(l[2700..].iter().all(|x| x.abs() < 1e-3), "released");
+}
+
+#[test]
+fn notes_are_cut_at_the_clip_end_and_let_go_on_stop_and_seek() {
+    let (mut e, mut c) = small();
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    let long = Note {
+        start: 0,
+        len: 1_000_000,
+        pitch: 60,
+        velocity: 1.0,
+    };
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: midi_clip(1, 0, 2000, vec![long]),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 4000);
+    assert!(l[500..1900].iter().any(|x| x.abs() > 0.2));
+    assert!(
+        l[3000..].iter().all(|x| x.abs() < 1e-3),
+        "cut at the clip's end"
+    );
+    // A held live note on a stopped, armed track sounds; stop lets clip notes go.
+    c.send(Command::Seek(0)).unwrap();
+    run(&mut e, 600);
+    c.send(Command::Stop).unwrap();
+    let (l, _) = run(&mut e, 2000);
+    assert!(l[1500..].iter().all(|x| x.abs() < 1e-3), "stop released it");
+}
+
+#[test]
+fn live_notes_sound_on_an_armed_instrument_track_while_stopped() {
+    let (mut e, mut c) = small();
+    c.send(Command::SetInstrument {
+        track: 1,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    c.send(Command::NoteOn {
+        track: 1,
+        pitch: 64,
+        velocity: 0.9,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 1000);
+    assert!(l.iter().all(|x| *x == 0.0), "not armed: silent");
+    c.send(Command::NoteOff {
+        track: 1,
+        pitch: 64,
+    })
+    .unwrap();
+    c.send(Command::SetTrackArm {
+        track: 1,
+        arm: true,
+    })
+    .unwrap();
+    c.send(Command::NoteOn {
+        track: 1,
+        pitch: 64,
+        velocity: 0.9,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 2000);
+    assert!(l[1000..].iter().any(|x| x.abs() > 0.1));
+    // Notes to an audio track are refused.
+    c.send(Command::NoteOn {
+        track: 2,
+        pitch: 64,
+        velocity: 0.9,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert_eq!(c.status().refused(), 1);
+}
+
+#[test]
+fn removed_notes_are_freed_on_the_control_side() {
+    let (mut e, mut c) = small();
+    let notes = Arc::new(Notes::new(vec![Note {
+        start: 0,
+        len: 10,
+        pitch: 60,
+        velocity: 1.0,
+    }]));
+    let weak = Arc::downgrade(&notes);
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: MidiClip {
+            id: 7,
+            start: 0,
+            len: 100,
+            notes,
+        },
+    })
+    .unwrap();
+    run(&mut e, 64);
+    c.send(Command::RemoveMidiClip { track: 0, id: 7 }).unwrap();
+    run(&mut e, 64);
+    assert!(weak.upgrade().is_some(), "not freed on the audio thread");
+    assert_eq!(c.collect(), 1);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn notes_sort_and_drop_empty_ones() {
+    let n = |start, len| Note {
+        start,
+        len,
+        pitch: 60,
+        velocity: 1.0,
+    };
+    let notes = Notes::new(vec![n(50, 10), n(10, 0), n(5, 3)]);
+    assert_eq!(notes.as_slice(), &[n(5, 3), n(50, 10)]);
+}
