@@ -162,3 +162,13 @@ select.auto-param { position: absolute; right: 6px; bottom: 4px; font: 600 10px 
 
 /* Sections strip */
 input.section-name { position: absolute; z-index: 5; width: 140px; font: 600 10px system-ui, sans-serif; padding: 0 4px; background: #0d0f14; color: var(--text); border: 1px solid #f5e663; border-radius: 3px; }
+
+/* Master chain */
+.meter.master { cursor: pointer; }
+.master-shown .meter.master { outline: 1px solid var(--accent); outline-offset: 2px; }
+.dev-track.master .name { color: var(--accent); }
+.loud-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px 14px; padding: 4px 2px; }
+.loud small { display: block; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; }
+.loud b { font: 600 15px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); }
+.loud b.over { color: #ff4d5e; }
+.device.loudness { min-width: 240px; } .loud b { white-space: nowrap; }

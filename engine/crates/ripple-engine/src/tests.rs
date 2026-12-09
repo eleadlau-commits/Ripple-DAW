@@ -1195,3 +1195,127 @@ fn automation_moves_the_fader_and_pan() {
     assert!(approx(l[200], 0.25 * g), "{}", l[200]);
     assert_eq!(c.status().refused(), 1);
 }
+
+fn sine(frames: usize, freq: f32, amp: f32) -> Vec<f32> {
+    (0..frames)
+        .map(|i| amp * (std::f32::consts::TAU * freq * i as f32 / SAMPLE_RATE as f32).sin())
+        .collect()
+}
+
+#[test]
+fn limiter_holds_the_ceiling_and_lets_quiet_through() {
+    use master::{Limiter, LimiterSettings, LOOKAHEAD};
+    let mut lim = Limiter::default();
+    lim.set(&LimiterSettings {
+        on: true,
+        gain_db: 12.0,
+        ceiling_db: -1.0,
+        release_ms: 50.0,
+    });
+    let ceiling = fx::db_to_gain(-1.0);
+    // A loud tone with sudden spikes, in odd block sizes.
+    let mut l = sine(48_000, 220.0, 0.5);
+    for i in (1000..48_000).step_by(4801) {
+        l[i] = 1.0;
+    }
+    let mut r = l.clone();
+    let mut deepest = 0.0f32;
+    for (lb, rb) in l.chunks_mut(333).zip(r.chunks_mut(333)) {
+        lim.process(lb, rb);
+        deepest = deepest.min(lim.reduction);
+    }
+    let peak = l.iter().chain(&r).fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(peak <= ceiling + 1e-6, "peak {peak} over {ceiling}");
+    assert!(deepest < -6.0, "it limited: {deepest}");
+    // Quiet input passes untouched, just delayed by the look-ahead.
+    let mut quiet = Limiter::default();
+    quiet.set(&LimiterSettings {
+        on: true,
+        ..Default::default()
+    });
+    let src = sine(4096, 440.0, 0.1);
+    let (mut a, mut b) = (src.clone(), src.clone());
+    quiet.process(&mut a, &mut b);
+    for i in LOOKAHEAD..4096 {
+        assert!((a[i] - src[i - LOOKAHEAD]).abs() < 1e-6);
+    }
+    assert_eq!(quiet.reduction, 0.0);
+}
+
+#[test]
+fn loudness_matches_bs1770() {
+    use master::Loudness;
+    // A 997 Hz tone at -20 dBFS in both channels is -20 LUFS (0 dBFS in one channel is -3.01).
+    let mut m = Loudness::default();
+    let tone = sine(48_000 * 4, 997.0, fx::db_to_gain(-20.0));
+    for c in tone.chunks(128) {
+        m.process(c, c);
+    }
+    assert!(
+        (m.momentary() + 20.0).abs() < 0.1,
+        "momentary {}",
+        m.momentary()
+    );
+    assert!(
+        (m.short_term() + 20.0).abs() < 0.1,
+        "short {}",
+        m.short_term()
+    );
+    assert!(
+        (m.integrated() + 20.0).abs() < 0.1,
+        "integrated {}",
+        m.integrated()
+    );
+    // Ten quiet seconds at -40 fall under the relative gate: integrated stays near -20.
+    let quiet = sine(48_000 * 10, 997.0, fx::db_to_gain(-40.0));
+    for c in quiet.chunks(128) {
+        m.process(c, c);
+    }
+    assert!((m.momentary() + 40.0).abs() < 0.1);
+    assert!(
+        (m.integrated() + 20.0).abs() < 0.3,
+        "gated {}",
+        m.integrated()
+    );
+    m.reset();
+    assert_eq!(m.integrated(), f32::NEG_INFINITY);
+}
+
+#[test]
+fn master_chain_limits_and_meters_the_output() {
+    let (mut e, mut c) = small();
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(
+            1,
+            0,
+            Arc::new(Sample::new(
+                sine(96_000, 200.0, 1.0),
+                sine(96_000, 200.0, 1.0),
+            )),
+        ),
+    })
+    .unwrap();
+    c.send(Command::SetLimiter(master::LimiterSettings {
+        on: true,
+        gain_db: 6.0,
+        ceiling_db: -3.0,
+        release_ms: 80.0,
+    }))
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, r) = run(&mut e, 48_000);
+    let peak = l
+        .iter()
+        .chain(&r)
+        .skip(512)
+        .fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(peak <= fx::db_to_gain(-3.0) + 1e-5, "{peak}");
+    let red = c.status().take_master_reduction();
+    assert!(red[1] > 3.0, "{red:?}");
+    let [mo, _, int] = c.status().loudness();
+    assert!(mo.is_finite() && int.is_finite() && mo < 0.0, "{mo} {int}");
+    c.send(Command::ResetLoudness).unwrap();
+    run(&mut e, 64);
+    assert_eq!(c.status().loudness()[2], f32::NEG_INFINITY);
+}

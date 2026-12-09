@@ -272,6 +272,21 @@ const shot = process.argv[3];
     await page.mouse.click(sp.x, sp.y);
     await page.waitForFunction(() => Math.abs(ripple.engine.status.position / 48000 - ripple.song.room.markers.find((m) => m.name === 'Hook').t) < 0.01);
 
+    // The master chain: Ctrl+M shows it; the limiter switches on (one undo step), and playing
+    // measures the loudness of what leaves.
+    await page.keyboard.press('Control+m');
+    await page.waitForSelector('#devices .device.limiter');
+    await page.click('#devices .device.limiter .dev-on');
+    await page.waitForFunction(() => ripple.song.room.master?.limiter?.on === true);
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => Number.isFinite(ripple.engine.status.loudness[0]), null, { timeout: 5000 });
+    await page.waitForFunction(() => /LUFS/.test(document.querySelector('#devices .loud b').textContent));
+    await page.keyboard.press('Space');
+    assert.ok((await page.evaluate(() => ripple.song.renderJob(0, 1))).masterFx.limiter.on, 'export takes the chain');
+    await page.keyboard.press('Control+Z');
+    await page.waitForFunction(() => !ripple.song.room.master?.limiter?.on);
+
     // Export the whole song as 16-bit FLAC.
     const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');

@@ -31,6 +31,8 @@ fn a_clip_plays_and_the_status_reports_it() {
     assert_eq!(s["playing"], true);
     assert!(s["peaks"][0].as_f64().unwrap() > 0.3);
     assert!(s["master"][0].as_f64().unwrap() > 0.3);
+    // 1024 frames is too little for a loudness block: unmeasured goes as null, not infinity.
+    assert!(s["loudness"][0].is_null() && s["masterReductions"][1].is_number());
     b.handle(msg(json!({ "type": "seek", "frame": 0, "seq": 3 })));
     assert_eq!(b.status()["seq"], 3);
 }
@@ -68,6 +70,8 @@ fn every_message_the_page_sends_is_understood() {
         json!({ "type": "automation", "track": 0, "param": 0, "points": [[0, 0], [4800, 1]] }),
         json!({ "type": "automation", "track": 0, "param": 3, "points": [[0, 0.5]] }),
         json!({ "type": "automation", "track": 0, "param": 0, "points": [] }),
+        json!({ "type": "masterfx", "eq": { "on": true, "mid": 2 }, "comp": { "on": true, "threshold": -10, "ratio": 2, "attack": 10, "release": 100, "knee": 6, "makeup": 0 }, "limiter": { "on": true, "gain": 3, "ceiling": -1, "release": 100 } }),
+        json!({ "type": "loudreset" }),
     ] {
         b.handle(msg(m));
     }

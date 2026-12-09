@@ -7,13 +7,13 @@
 //   clips:   [{ track, sample (index), start, offset, len, gain, fadeIn, fadeOut }]   frames
 //   midi:    [{ track, start, len, notes: [[start, len, pitch, velocity 0..1]] }]   frames (optional)
 //   automation: [{ track, param (0 fader, 1 pan, 2.. sends), points: [[frame, value]] }] (optional)
-//   master:  gain,
+//   master:  gain, masterFx: masterOf(room) (optional: the master chain),
 //   returns: returnsOf(room) (optional), tempo: { bpm, beats, offset } (optional; the delay follows it),
 //   start, end: frames to render,
 // }
 
 import { flacEncode, quantise } from './flac.js';
-import { applyTrackFx, applyReturns, applyInstrument, addMidiClip, setAutomation } from './mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, addMidiClip, setAutomation, applyMaster } from './mixwasm.js';
 import { wavFloat32, wavPcm } from './wav.js';
 
 const BLOCK = 4096;
@@ -51,6 +51,7 @@ export function render(wasm, job, progress = () => {}) {
   if (job.returns) applyReturns(w, job.returns);
   if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.offset);
   w.rl_master_gain(job.master ?? 1);
+  if (job.masterFx) applyMaster(w, job.masterFx);
   w.rl_seek(job.start);
   w.rl_play();
 

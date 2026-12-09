@@ -225,7 +225,9 @@ export class Song {
     }
     if (this.engine.native) await this.syncPlugins();
     this.engine.returns(L.returnsOf(this.room));
-    this.engine.master(L.masterOf(this.room).gain);
+    const master = L.masterOf(this.room);
+    this.engine.master(master.gain);
+    this.engine.masterFx(master);
     const tempo = this.tempo();
     this.engine.tempo(tempo.bpm, tempo.beats, Math.round(tempo.startOffset * RATE));
     const loop = L.loopOf(this.room);
@@ -390,7 +392,7 @@ export class Song {
     })));
     const tempo = this.tempo();
     return {
-      tracks, samples, clips, midi, automation, master: L.masterOf(this.room).gain, returns: L.returnsOf(this.room),
+      tracks, samples, clips, midi, automation, master: L.masterOf(this.room).gain, masterFx: L.masterOf(this.room), returns: L.returnsOf(this.room),
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
       start: Math.round(start * RATE), end: Math.round(end * RATE),
     };

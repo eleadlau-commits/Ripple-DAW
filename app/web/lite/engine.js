@@ -14,7 +14,7 @@ export class EngineLink {
     this.refs = 0;
     this.seq = 0;
     this.waiting = new Map();
-    this.status = { position: 0, at: 0, playing: false, peaks: new Float32Array(tracks), reductions: new Float32Array(tracks), returns: [0, 0], master: [0, 0] };
+    this.status = { position: 0, at: 0, playing: false, peaks: new Float32Array(tracks), reductions: new Float32Array(tracks), returns: [0, 0], master: [0, 0], masterReductions: [0, 0], loudness: [-Infinity, -Infinity, -Infinity] };
     this.listeners = new Set();
   }
 
@@ -55,6 +55,9 @@ export class EngineLink {
       this.status.master = m.master;
       this.status.reductions = m.reductions;
       this.status.returns = m.returns;
+      this.status.masterReductions = m.masterReductions || [0, 0];
+      // Unmeasured loudness: -Infinity from the worklet, null from the desktop app.
+      this.status.loudness = (m.loudness || [null, null, null]).map((v) => (v == null ? -Infinity : v));
       this.status.counting = m.counting || 0;
       for (const fn of this.listeners) fn(this.status);
     }
@@ -185,6 +188,14 @@ export class EngineLink {
   metronome(on) { this.send({ type: 'metronome', on }); }
   countIn(frames) { this.send({ type: 'countin', frames }); }
   master(gain) { this.send({ type: 'master', gain }); }
+  // The master chain (masterOf(room)); sent only when it changes.
+  masterFx({ eq, comp, limiter }) {
+    const key = JSON.stringify([eq, comp, limiter]);
+    if (key === this.masterKey) return;
+    this.masterKey = key;
+    this.send({ type: 'masterfx', eq, comp, limiter });
+  }
+  resetLoudness() { this.send({ type: 'loudreset' }); }
   trackInput(lane, channel, stereo = false) { this.send({ type: 'input', track: lane, channel, stereo }); }
   arm(lane, on) { this.send({ type: 'arm', track: lane, on }); }
   monitor(lane, mode) { this.send({ type: 'monitor', track: lane, mode }); }

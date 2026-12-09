@@ -101,3 +101,17 @@ test('the export follows automation', () => {
   assert.ok(Math.abs(left[12000] - 0.5) < 1e-3, `half way up: ${left[12000]}`);
   assert.ok(Math.abs(left[28000] - 1) < 1e-6, `then full, not the fader's 0.25: ${left[28000]}`);
 });
+
+test('the export goes through the master chain: the limiter holds its ceiling', async () => {
+  const { masterOf } = await import('../../../core/lite.js');
+  const job = {
+    tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false }],
+    samples: [flat(48000, 0.9)],
+    clips: [{ track: 0, sample: 0, start: 0, offset: 0, len: 48000, gain: 1, fadeIn: 0, fadeOut: 0 }],
+    master: 1, masterFx: masterOf({ master: { limiter: { on: true, gain: 6, ceiling: -3 } } }), start: 0, end: 24000,
+  };
+  const { left } = render(wasm, job);
+  const ceiling = 10 ** (-3 / 20);
+  assert.ok(left.every((x) => Math.abs(x) <= ceiling + 1e-6), 'never over the ceiling');
+  assert.ok(Math.abs(left[20000] - ceiling) < 1e-3, `held at the ceiling: ${left[20000]}`);
+});

@@ -20,6 +20,7 @@
 pub mod bench;
 mod dsp;
 pub mod fx;
+pub mod master;
 pub mod stretch;
 pub mod synth;
 
@@ -477,6 +478,12 @@ pub enum Command {
         track: usize,
         pitch: u8,
     },
+    /// The master chain, in order: EQ, glue compressor, limiter, then the master fader.
+    SetMasterEq(fx::EqSettings),
+    SetMasterComp(fx::CompSettings),
+    SetLimiter(master::LimiterSettings),
+    /// Starts the integrated loudness again (playing from stopped does too).
+    ResetLoudness,
     /// Automates one of a track's parameters, or stops (`None`): while set, the envelope's
     /// value at the playhead takes the place of the set value. The old envelope goes back.
     SetAutomation {
@@ -532,6 +539,10 @@ pub struct Status {
     counting: AtomicU64,
     /// Recorded blocks lost because the record ring was full (collect wasn't called in time).
     record_dropped: AtomicU64,
+    /// The master's glue compressor and limiter: deepest reduction since last read, dB.
+    master_reduction: [AtomicU32; 2],
+    /// Momentary, short-term and integrated loudness of the output, LUFS as f32 bits.
+    loudness: [AtomicU32; 3],
 }
 
 impl Status {
@@ -548,7 +559,21 @@ impl Status {
             recording: AtomicBool::new(false),
             counting: AtomicU64::new(0),
             record_dropped: AtomicU64::new(0),
+            master_reduction: [AtomicU32::new(0), AtomicU32::new(0)],
+            loudness: [0, 1, 2].map(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
         }
+    }
+
+    /// The master glue compressor's [0] and limiter's [1] deepest reduction since the last
+    /// call (positive dB), and resets them.
+    pub fn take_master_reduction(&self) -> [f32; 2] {
+        [0, 1].map(|i| f32::from_bits(self.master_reduction[i].swap(0, Ordering::Relaxed)))
+    }
+
+    /// The output's loudness now: momentary, short-term and integrated (since play started or
+    /// the last `ResetLoudness`), LUFS; minus infinity before there is enough to measure.
+    pub fn loudness(&self) -> [f32; 3] {
+        [0, 1, 2].map(|i| f32::from_bits(self.loudness[i].load(Ordering::Relaxed)))
     }
 
     pub fn position(&self) -> u64 {
@@ -808,6 +833,10 @@ pub struct Engine {
     was_rolling: bool,
     master_gain: f32,
     master_current: f32,
+    master_eq: fx::Eq,
+    master_comp: fx::Compressor,
+    limiter: master::Limiter,
+    loudness: Box<master::Loudness>,
     position: u64,
     playing: bool,
     recording: bool,
@@ -880,6 +909,10 @@ pub fn new(config: Config) -> (Engine, Controller) {
         was_rolling: false,
         master_gain: 1.0,
         master_current: 0.0,
+        master_eq: fx::Eq::default(),
+        master_comp: fx::Compressor::default(),
+        limiter: master::Limiter::default(),
+        loudness: Box::default(),
         position: 0,
         playing: false,
         recording: false,
@@ -992,6 +1025,7 @@ impl Engine {
                 Command::Play => {
                     if !self.playing {
                         self.counting = self.count_in;
+                        self.loudness.reset();
                     }
                     self.playing = true;
                 }
@@ -1204,6 +1238,10 @@ impl Engine {
                         }
                     }
                 }
+                Command::SetMasterEq(eq) => self.master_eq.set(&eq),
+                Command::SetMasterComp(comp) => self.master_comp.set(&comp),
+                Command::SetLimiter(l) => self.limiter.set(&l),
+                Command::ResetLoudness => self.loudness.reset(),
                 Command::SetAutomation {
                     track,
                     param,
@@ -1479,11 +1517,33 @@ impl Engine {
             raise_peak(&self.status.return_peaks[r], peak);
         }
 
+        // The master chain, then the fader; the meters read what leaves.
+        self.master_eq.process(left, right);
+        self.master_comp.process(left, right);
+        raise_peak(
+            &self.status.master_reduction[0],
+            0.0 - self.master_comp.reduction,
+        );
+        self.limiter.process(left, right);
+        raise_peak(
+            &self.status.master_reduction[1],
+            0.0 - self.limiter.reduction,
+        );
         let mg = self.master_gain;
         let peaks = dsp::ramp_in_place(left, right, self.master_current, mg);
         self.master_current = mg;
         raise_peak(&self.status.master_peak[0], peaks[0]);
         raise_peak(&self.status.master_peak[1], peaks[1]);
+        self.loudness.process(left, right);
+        let ln = &self.loudness;
+        for (slot, v) in
+            self.status
+                .loudness
+                .iter()
+                .zip([ln.momentary(), ln.short_term(), ln.integrated()])
+        {
+            slot.store(v.to_bits(), Ordering::Relaxed);
+        }
 
         // The metronome goes straight to the output, after the master and its meters. During a
         // count-in it counts its own bars from zero.
