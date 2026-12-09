@@ -22,7 +22,16 @@ ripple-host play --demo 32 --buffer 128          32 tracks of test tones
 ripple-host play --buffer 64 vocals.wav guitar.wav   48 kHz WAV files, one per track
 ```
 
-It prints the engine's share of each audio callback and any late callbacks once a second.
+It prints the engine's share of each audio callback, dropouts (`late`) and driver reset requests
+once a second; on a reset it reopens the device and carries on. `--device NAME` picks a driver when
+several are installed.
+
+```
+ripple-host record --input 1 --out takes                   record input 1 for 10 s
+ripple-host record --input 1-2 --demo 4 --seconds 30       stereo pair 1-2 over a backing
+```
+
+Takes are saved as 48 kHz 32-bit float WAV, moved earlier by the interface's reported latency.
 
 **Browser (the Lite app):** `scripts/serve-web.sh`, then open
 http://localhost:8000/app/web/?demo in Chrome (`?demo` opens the sample song). Drop a `.briktion`
@@ -34,6 +43,8 @@ from Flowstate or audio files onto the tracks. The M0 engine check page is `app/
 | Home / Enter | Back to the start |
 | ← → | Nudge the clip a beat (Shift: a bar), or move the playhead |
 | ↑ ↓ | Move the clip to the track above or below, or pick a track |
+| A | Arm the selected track (input 1) |
+| R or F9 | Record from the playhead; again to punch out; Space stops |
 | M / S | Mute / solo the selected track |
 | Delete | Send the clip to the bin |
 | = / - / 0 | Zoom in / out / to fit |
@@ -53,7 +64,7 @@ cargo run --release -p ripple-engine --example bench
 cargo build --release -p ripple-host --features asio   # Windows; needs Visual Studio and LLVM
 cd ..
 scripts/build-web.sh && node app/web/worklet.test.mjs
-node --test core/tests/*.test.js app/web/lite/view.test.mjs
+node --test core/tests/*.test.js app/web/lite/view.test.mjs app/web/lite/wav.test.mjs
 node scripts/check-lite.cjs                  # headless browser check; serve the repo root on :8765 first
 ```
 

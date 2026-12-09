@@ -43,14 +43,44 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'pan': w.rl_track_pan(m.track, m.pan); break;
       case 'mute': w.rl_track_mute(m.track, m.on ? 1 : 0); break;
       case 'solo': w.rl_track_solo(m.track, m.on ? 1 : 0); break;
+      case 'input': w.rl_track_input(m.track, m.channel ?? -1, m.stereo ? 1 : 0); break;
+      case 'arm': w.rl_track_arm(m.track, m.on ? 1 : 0); break;
+      case 'monitor': w.rl_track_monitor(m.track, { auto: 0, in: 1, off: 2 }[m.mode] ?? 0); break;
+      case 'record': w.rl_recording(m.on ? 1 : 0); break;
+      case 'offset': w.rl_record_offset(m.frames); break;
+      case 'takes': {
+        // Hands the finished recordings to the page (copied out, then freed here).
+        const takes = [];
+        const transfer = [];
+        const count = w.rl_takes();
+        for (let i = 0; i < count; i++) {
+          const n = w.rl_take_frames(i);
+          const left = this.view(w.rl_take_ptr(i, 0), n).slice();
+          const right = this.view(w.rl_take_ptr(i, 1), n).slice();
+          takes.push({ track: w.rl_take_track(i), start: w.rl_take_start(i), left, right });
+          transfer.push(left.buffer, right.buffer);
+        }
+        w.rl_takes_clear();
+        this.port.postMessage({ type: 'takes', ref: m.ref, takes, dropped: w.rl_record_dropped() }, transfer);
+        break;
+      }
     }
   }
 
-  process(_inputs, outputs) {
+  process(inputs, outputs) {
     const out = outputs[0];
     const n = out[0].length;
     const w = this.w;
-    w.rl_process(n);
+    const input = inputs[0];
+    if (input && input.length) {
+      // The interface's input (up to two channels), planar, for armed and monitoring tracks.
+      const ch = Math.min(2, input.length);
+      const dst = this.view(w.rl_input_ptr(), ch * n);
+      for (let c = 0; c < ch; c++) dst.set(input[c], c * n);
+      w.rl_process_in(n, ch);
+    } else {
+      w.rl_process(n);
+    }
     out[0].set(this.view(w.rl_out_ptr(0), n));
     if (out[1]) out[1].set(this.view(w.rl_out_ptr(1), n));
     // Status for the page about 47 times a second (every 8 blocks of 128 frames).

@@ -32,7 +32,7 @@ export WAV, FLAC, MP3.
 3. Pure arithmetic goes in small functions with tests (`dsp.rs`); the engine wires them up.
 4. `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test
    --workspace` pass before handing over. For the browser: `scripts/build-web.sh`, then
-   `node app/web/worklet.test.mjs`, `node --test core/tests/*.test.js app/web/lite/view.test.mjs`
+   `node app/web/worklet.test.mjs`, `node --test core/tests/*.test.js app/web/lite/view.test.mjs app/web/lite/wav.test.mjs`
    and `node scripts/check-lite.cjs` (serve the repo root on :8765 first).
 5. Branches are `claude/<what>`; never push straight to `main`.
 6. `core/model.js` and `core/bundle.js` are Flowstate's own files, copied verbatim: change them in

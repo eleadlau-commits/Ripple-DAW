@@ -6,6 +6,7 @@ import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 import { pack, unpack, fromBase64, toBase64, fileName } from '../../../core/bundle.js';
 import { RATE } from './engine.js';
+import { wavFloat32, same } from './wav.js';
 
 const UNDO_LIMIT = 200;
 
@@ -189,6 +190,28 @@ export class Song {
       kind: 'memo', media: id, mime: this.files[id].mime, seconds: Math.round(a.seconds * 1000) / 1000,
       takeName: 'Take 1', text: file.name.replace(/\.[a-z0-9]+$/i, ''), at, lane,
     }));
+  }
+
+  // Adds recorded takes ({ track, start (frames), left, right }) as clips, one undo step.
+  // The audio is kept as 48 kHz 32-bit float WAV, the standard project format.
+  async addRecordings(takes) {
+    const placed = [];
+    for (const t of takes) {
+      if (!t.left.length) continue;
+      const mono = same(t.left, t.right);
+      const id = M.newId('m');
+      this.files[id] = { mime: 'audio/wav', data: toBase64(wavFloat32(t.left, mono ? null : t.right)) };
+      // The engine already has the audio's shape; hand it over without decoding the WAV again.
+      const buffer = await this.engine.bufferOf(t.left, t.right);
+      this.audio.set(id, this.engine.addSample(buffer).then((sample) => ({ sample, peaks: peaksOf(buffer), seconds: buffer.duration })));
+      placed.push({ id, lane: t.track, at: Math.round((t.start / RATE) * 1000) / 1000, seconds: t.left.length / RATE });
+    }
+    if (!placed.length) return [];
+    const count = this.clips().length;
+    return this.change(placed.length > 1 ? 'Record takes' : 'Record', (w, roomId) => placed.map((p, i) => M.makeItem(w, roomId, {
+      kind: 'memo', media: p.id, mime: 'audio/wav', seconds: Math.round(p.seconds * 1000) / 1000,
+      takeName: 'Take 1', text: `Recording ${count + i + 1}`, at: p.at, lane: p.lane,
+    })));
   }
 
   // The song as a .briktion file: what Flowstate opens.

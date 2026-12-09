@@ -58,7 +58,7 @@ jobs:
       - name: Song format tests (core)
         run: node --test core/tests/*.test.js
       - name: Lite view tests
-        run: node --test app/web/lite/view.test.mjs
+        run: node --test app/web/lite/view.test.mjs app/web/lite/wav.test.mjs
       - name: Browser check (headless Chromium)
         run: |
           npm install --no-save --no-package-lock playwright@1

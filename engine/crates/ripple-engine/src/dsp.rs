@@ -48,6 +48,24 @@ pub(crate) fn mix_clip(clip: &Clip, from: u64, left: &mut [f32], right: &mut [f3
     true
 }
 
+/// Adds `src` into `dst`.
+pub(crate) fn add(src: &[f32], dst: &mut [f32]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d += s;
+    }
+}
+
+/// Latency compensation for a recording that the engine saw start at timeline frame `start`:
+/// the audio really belongs `offset` frames earlier. Returns the corrected start and how many
+/// frames to drop from the front (when it would start before the timeline's zero).
+pub(crate) fn compensate(start: u64, offset: u64) -> (u64, usize) {
+    if start >= offset {
+        (start - offset, 0)
+    } else {
+        (0, (offset - start) as usize)
+    }
+}
+
 /// Adds `src` into `dst`, scaled by gains ramping linearly from `from` to `to` across the
 /// block (so gain, pan and mute changes never click). Returns the peak of what was added.
 pub(crate) fn apply_ramp_add(
