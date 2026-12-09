@@ -121,6 +121,8 @@ export class NativeLink extends EngineLink {
   setPlugin(track, slot, path = null, cid = null, state = null) {
     return this.ask({ type: 'plugin', track, slot, path, cid, state: state ? [...state] : null });
   }
+  // Opens the plug-in's own window (the app makes it; nothing comes back).
+  editor(track, slot) { this.send({ type: 'editor', track, slot }); }
   async params(track, slot) { return (await this.ask({ type: 'params', track, slot })).list; }
   param(track, slot, id, value) { return this.ask({ type: 'param', track, slot, id, value }); }
   async pluginState(track, slot) {

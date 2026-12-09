@@ -47,7 +47,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         if (m.type === 'seek') { position = m.frame; window.__seq = m.seq; }
         const answer = {
           plugins: { type: 'plugins', list: [{ path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb', vendor: 'V', categories: 'Fx|Reverb', instrument: false }] },
-          plugin: { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb' },
+          plugin: { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb', editor: true },
           params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
@@ -93,6 +93,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => ripple.song.tracks()[0].plugins.some((p) => p.slot === 1 && p.name === 'Verb'));
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3'));
     await page.waitForSelector('#devices .plug-params .param >> text=Mix');
+    await page.click('#devices .plug-slot[data-slot="1"] .plug-edit');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'editor' && m.track === 0 && m.slot === 1));
     await page.evaluate(() => ripple.song.keepPluginStates());
     assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).state), 'AQID', 'bytes 1 2 3');
     await page.keyboard.press('Control+Z');

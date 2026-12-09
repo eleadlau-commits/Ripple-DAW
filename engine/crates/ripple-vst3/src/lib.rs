@@ -391,6 +391,113 @@ impl Vst3 {
     }
 }
 
+/// A plug-in's own window, open inside a host window. Closing it is dropping it.
+pub struct Editor {
+    view: ComPtr<IPlugView>,
+    _frame: ComWrapper<host::Frame>,
+    _core: Arc<Core>,
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        unsafe {
+            self.view.setFrame(std::ptr::null_mut());
+            self.view.removed();
+        }
+    }
+}
+
+impl Editor {
+    /// Whether the person may resize it.
+    pub fn resizable(&self) -> bool {
+        unsafe { self.view.canResize() == kResultTrue }
+    }
+
+    /// Tells the plug-in its window is now about `width` × `height` (physical pixels); returns
+    /// the size it settled on.
+    pub fn resized(&self, width: i32, height: i32) -> (i32, i32) {
+        let mut r = ViewRect {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        unsafe {
+            self.view.checkSizeConstraint(&mut r);
+            self.view.onSize(&mut r);
+        }
+        (r.right - r.left, r.bottom - r.top)
+    }
+}
+
+impl Vst3 {
+    /// Whether the plug-in has its own window.
+    pub fn has_editor(&self) -> bool {
+        let Some(ctl) = &self.core.controller else {
+            return false;
+        };
+        unsafe {
+            match ComPtr::from_raw(ctl.createView(ViewType::kEditor)) {
+                Some(v) => v.isPlatformTypeSupported(platform()) == kResultTrue,
+                None => false,
+            }
+        }
+    }
+
+    /// Opens the plug-in's window inside `parent` (a Windows HWND) and gives its size in
+    /// physical pixels. `on_resize` hears the plug-in ask for a new size.
+    ///
+    /// # Safety
+    /// `parent` must be a live window of the platform's kind, on the thread that calls this.
+    pub unsafe fn open_editor(
+        &self,
+        parent: *mut c_void,
+        on_resize: Box<dyn Fn(i32, i32)>,
+    ) -> Result<(Editor, (i32, i32)), Error> {
+        let ctl = self
+            .core
+            .controller
+            .as_ref()
+            .ok_or(Error("this plug-in has no window".into()))?;
+        let view = ComPtr::from_raw(ctl.createView(ViewType::kEditor))
+            .ok_or(Error("this plug-in has no window".into()))?;
+        if view.isPlatformTypeSupported(platform()) != kResultTrue {
+            return err("this plug-in's window doesn't work here");
+        }
+        let frame = ComWrapper::new(host::Frame { on_resize });
+        view.setFrame(frame.to_com_ptr::<IPlugFrame>().expect("frame").as_ptr());
+        if view.attached(parent, platform()) != kResultOk {
+            return err("the plug-in's window would not open");
+        }
+        let mut r = ViewRect {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        view.getSize(&mut r);
+        let size = ((r.right - r.left).max(100), (r.bottom - r.top).max(60));
+        Ok((
+            Editor {
+                view,
+                _frame: frame,
+                _core: self.core.clone(),
+            },
+            size,
+        ))
+    }
+}
+
+fn platform() -> FIDString {
+    if cfg!(windows) {
+        kPlatformTypeHWND
+    } else if cfg!(target_os = "macos") {
+        kPlatformTypeNSView
+    } else {
+        kPlatformTypeX11EmbedWindowID
+    }
+}
+
 /// The component and controller parts of a saved state.
 pub fn split_state(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let rest = bytes.strip_prefix(b"RV3S")?;

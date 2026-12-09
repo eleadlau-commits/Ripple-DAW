@@ -144,11 +144,12 @@ button.dev-btn { padding: 3px 9px; border-radius: 6px; font-size: 11px; }
 .device.plugins { min-width: 240px; overflow: auto; }
 .plug-body { display: flex; gap: 12px; align-items: flex-start; }
 .plug-slots { width: 220px; flex: none; display: flex; flex-direction: column; gap: 3px; }
-.plug-slot { display: grid; grid-template-columns: 28px 1fr auto; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 6px; }
+.plug-slot { display: grid; grid-template-columns: 28px 1fr; grid-auto-flow: column; grid-auto-columns: auto; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 6px; }
 .plug-slot.open { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .plug-slot small { opacity: 0.6; }
 .plug-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
 .plug-name.error { color: #ff7a7a; }
+button.plug-edit { font-size: 11px; padding: 1px 6px; }
 .plug-picker { display: flex; flex-direction: column; gap: 2px; max-height: 160px; overflow: auto; padding: 4px; background: #0d0f14; border-radius: 6px; }
 button.plug-choice { text-align: left; font-size: 12px; padding: 3px 8px; }
 .dev-note { opacity: 0.65; max-width: 220px; }
