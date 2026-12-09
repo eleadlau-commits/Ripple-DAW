@@ -1,6 +1,6 @@
 :root {
   --bg: #0b0c10; --panel: #12141a; --panel-2: #181b23; --line: #22262f; --text: #e8eaf0; --muted: #8a90a0;
-  --accent: #46d1e0; --head-w: 208px; --bin-w: 220px; --bar-h: 52px; --track-h: 72px; --ruler-h: 32px;
+  --accent: #46d1e0; --head-w: 208px; --bin-w: 220px; --bar-h: 52px; --track-h: 72px; --ruler-h: 32px; --dev-h: 190px;
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; overflow: hidden; }
@@ -30,7 +30,7 @@ input:focus { outline: none; border-color: var(--accent); }
 .meter i { display: block; height: 100%; width: 100%; background: var(--accent); transform-origin: left; transform: scaleX(0); will-change: transform; }
 .meter.master { width: 120px; }
 
-main { position: absolute; top: var(--bar-h); bottom: 0; left: 0; right: 0; display: grid; grid-template-columns: var(--head-w) 1fr var(--bin-w); }
+main { position: absolute; top: var(--bar-h); bottom: var(--dev-h); left: 0; right: 0; display: grid; grid-template-columns: var(--head-w) 1fr var(--bin-w); }
 .heads { position: relative; overflow: hidden; border-right: 1px solid var(--line); background: var(--panel); }
 .heads-top { height: var(--ruler-h); border-bottom: 1px solid var(--line); }
 #head-rows { position: absolute; top: var(--ruler-h); left: 0; right: 0; will-change: transform; }
@@ -92,3 +92,34 @@ button.ghost.on { background: transparent; color: var(--accent); border-color: v
 .dialog .progress { height: 6px; background: #0d0f14; border-radius: 3px; overflow: hidden; }
 .dialog .progress i { display: block; height: 100%; width: 0; background: var(--accent); }
 .dialog[hidden], .progress[hidden] { display: none; }
+
+/* ---- Devices (the bottom panel) ---- */
+body.no-devices { --dev-h: 0px; }
+body.no-devices .devices { display: none; }
+.devices { position: absolute; left: 0; right: 0; bottom: 0; height: var(--dev-h); display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); background: var(--panel); overflow-x: auto; align-items: stretch; }
+.devices .spacer { flex: 1; min-width: 8px; }
+.dev-track { display: flex; flex-direction: column; gap: 6px; width: 110px; padding: 4px 2px; }
+.dev-track .swatch { width: 100%; height: 4px; border-radius: 2px; }
+.dev-track .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device { position: relative; display: flex; flex-direction: column; gap: 8px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; min-width: 150px; }
+.device.off .params, .device.off canvas { opacity: 0.45; }
+.dev-head { display: flex; align-items: center; gap: 8px; }
+.dev-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; flex: 1; }
+button.dev-on { width: 14px; height: 14px; padding: 0; border-radius: 50%; background: #0d0f14; }
+button.dev-on.on { background: var(--accent); border-color: var(--accent); }
+button.dev-on.mute { width: auto; height: auto; border-radius: 5px; padding: 1px 7px; font-size: 11px; }
+button.dev-on.mute.on { background: #ffb547; border-color: #ffb547; color: #1a1205; }
+button.dev-on.text { width: auto; height: auto; border-radius: 6px; padding: 3px 8px; font-size: 11px; align-self: end; }
+button.dev-on.text.on { color: #031316; }
+.params { display: flex; flex-wrap: wrap; gap: 8px 10px; align-content: flex-start; }
+.param { display: flex; flex-direction: column; gap: 3px; min-width: 64px; }
+.param small { color: var(--muted); font-size: 10px; letter-spacing: 0.03em; }
+.param .knob { min-width: 64px; }
+.device.eq { width: 460px; }
+.device.comp { width: 300px; }
+.device.ret { width: 300px; }
+.eq-curve { width: 240px; height: 72px; background: #0d0f14; border: 1px solid var(--line); border-radius: 6px; position: absolute; right: 10px; top: 8px; }
+.device.eq .params { margin-right: 250px; }
+.gr { height: 6px; background: #0d0f14; border-radius: 3px; overflow: hidden; margin-top: auto; }
+.gr i { display: block; height: 100%; width: 100%; background: #ffb547; transform-origin: left; transform: scaleX(0); }
+.device .meter { margin-top: auto; }

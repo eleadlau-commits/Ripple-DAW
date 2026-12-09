@@ -5,6 +5,9 @@ import { Song } from './song.js';
 import { Timeline } from './timeline.js';
 import { View, RULER_H, LOOP_H, snap, barBeat, clock, grab, boxed, beatSeconds, barSeconds } from './view.js';
 import { Commands } from './commands.js';
+import { knob, dbText, panText } from './knob.js';
+import { createDevices } from './devices.js';
+import { usesReturns } from './mixwasm.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 
@@ -43,6 +46,7 @@ song.onChange(() => {
   if (document.activeElement !== $('bpm')) $('bpm').value = song.tempo().bpm;
   document.title = `${song.dirty ? '• ' : ''}${song.room?.title || 'Untitled'} · Ripple Lite`;
   renderHeads();
+  devices.render();
   renderBin();
   $('master-vol').textContent = dbText(Math.max(-70, L.toDb(L.masterOf(song.room).gain)));
   loadWaveforms();
@@ -56,6 +60,7 @@ async function loadWaveforms() {
 }
 
 const change = (label, fn) => song.change(label, fn);
+const devices = createDevices({ root: $('devices'), song, engine, change, ui });
 
 // ---- Layout ----
 
@@ -133,35 +138,16 @@ function selectLane(lane) {
   [...$('head-rows').children].forEach((row, i) => row.classList.toggle('sel', i === ui.lane));
 }
 
-// ---- Volume and pan knobs ----
-
-const dbText = (db) => (db <= -70 ? '-inf dB' : `${db > 0 ? '+' : ''}${db.toFixed(1)} dB`);
-const panText = (p) => (Math.abs(p) < 0.5 ? 'C' : `${p < 0 ? 'L' : 'R'}${Math.round(Math.abs(p))}`);
-
-// A value you drag: up/down (or left/right) changes it live through set(), release commits one
-// undo step, Shift drags finer, double-click resets. Like Ableton's number boxes.
-function knob(el, { get, set, commit, min, max, step, reset, show, horizontal = false }) {
-  const clampV = (v) => Math.max(min, Math.min(max, v));
-  el.textContent = show(clampV(get()));
-  el.onpointerdown = (e) => {
-    e.stopPropagation();
-    el.setPointerCapture(e.pointerId);
-    const start = clampV(get());
-    const x0 = e.clientX, y0 = e.clientY;
-    let value = start;
-    el.onpointermove = (m) => {
-      const px = horizontal ? m.clientX - x0 : y0 - m.clientY;
-      value = clampV(start + px * step * (m.shiftKey ? 0.1 : 1));
-      el.textContent = show(value);
-      set(value);
-    };
-    el.onpointerup = () => {
-      el.onpointermove = el.onpointerup = null;
-      if (value !== start) commit(value);
-    };
-  };
-  el.ondblclick = (e) => { e.stopPropagation(); commit(reset); };
+function toggleDevices() {
+  document.body.classList.toggle('no-devices');
 }
+
+function toggleFx(part, label) {
+  const t = ui.tracks[ui.lane];
+  if (t) change(label, (w, r) => L.setTrack(w, r, t.lane, { [part]: { on: !t[part].on } }));
+}
+
+// ---- Master volume ----
 
 knob($('master-vol'), {
   get: () => L.toDb(L.masterOf(song.room).gain), set: (db) => engine.master(L.fromDb(db)),
@@ -207,6 +193,7 @@ function frame() {
   $('head-rows').style.transform = `translateY(${-view.scrollY}px)`;
   const s = engine.status;
   for (let i = 0; i < meters.length; i++) if (meters[i]) meters[i].style.transform = `scaleX(${Math.min(1, (s.peaks[i] || 0) * 1.4)})`;
+  devices.meter(s);
   $('master').firstChild.style.transform = `scaleX(${Math.min(1, Math.max(s.master[0], s.master[1]))})`;
   requestAnimationFrame(frame);
 }
@@ -486,7 +473,10 @@ async function runExport() {
   await engine.start();
   const [kind, bits] = $('export-format').value.split('-');
   const l = song.loop();
-  const [start, end] = $('export-range').value === 'loop' ? [l.start, l.end] : [0, L.endOf(ui.clips)];
+  // The whole song keeps 3 s after the last clip when anything is sent to a return: the
+  // reverb's and the delay's tails.
+  const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) ? 3 : 0;
+  const [start, end] = $('export-range').value === 'loop' ? [l.start, l.end] : [0, L.endOf(ui.clips) + tail];
   if (!(end > start)) return toast('Nothing to export yet');
   $('export-go').disabled = true;
   const bar = $('export-box').querySelector('.progress');
@@ -689,6 +679,9 @@ add({ id: 'grid-wide', name: 'Wider grid', keys: ['Ctrl+2', 'Alt+2'], run: () =>
 add({ id: 'snap', name: 'Snap to grid on or off', keys: ['Ctrl+4', 'Alt+4'], run: () => { ui.snap = !ui.snap; toast(ui.snap ? 'Snap on' : 'Snap off'); } });
 add({ id: 'palette', name: 'Show all commands', keys: ['Ctrl+K'], run: () => openPalette() });
 add({ id: 'export', name: 'Export audio…', keys: ['Ctrl+Shift+R'], run: openExport });
+add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run: toggleDevices });
+add({ id: 'eq', name: 'EQ on or off (selected track)', keys: ['Ctrl+Alt+E'], run: () => toggleFx('eq', 'EQ on/off') });
+add({ id: 'comp', name: 'Compressor on or off (selected track)', keys: ['Ctrl+Alt+C'], run: () => toggleFx('comp', 'Compressor on/off') });
 
 document.addEventListener('keydown', (e) => {
   if (e.target.closest?.('input') && e.target !== $('palette-input')) return;

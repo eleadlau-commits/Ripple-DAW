@@ -140,7 +140,11 @@ export class Song {
         this.placed.delete(id);
       }
     }
-    for (const t of this.tracks()) this.engine.track(t.lane, t);
+    for (const t of this.tracks()) {
+      this.engine.track(t.lane, t);
+      this.engine.fx(t.lane, t);
+    }
+    this.engine.returns(L.returnsOf(this.room));
     this.engine.master(L.masterOf(this.room).gain);
     const tempo = this.tempo();
     this.engine.tempo(tempo.bpm, tempo.beats, Math.round(tempo.startOffset * RATE));
@@ -240,8 +244,13 @@ export class Song {
         len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
       });
     }
-    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo }));
-    return { tracks, samples, clips, master: L.masterOf(this.room).gain, start: Math.round(start * RATE), end: Math.round(end * RATE) };
+    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, eq: t.eq, comp: t.comp }));
+    const tempo = this.tempo();
+    return {
+      tracks, samples, clips, master: L.masterOf(this.room).gain, returns: L.returnsOf(this.room),
+      tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
+      start: Math.round(start * RATE), end: Math.round(end * RATE),
+    };
   }
 
   // The song as a .briktion file: what Flowstate opens.

@@ -1,0 +1,50 @@
+// The EQ's response, for drawing: the same cookbook filters the engine runs (engine fx.rs),
+// evaluated at a frequency. Settings as core/lite.js eqOf gives them.
+
+const FS = 48000;
+
+function coefs(kind, freq, db, q) {
+  const f = Math.min(Math.max(freq, 10), FS * 0.49);
+  const w = (2 * Math.PI * f) / FS;
+  const c = Math.cos(w), s = Math.sin(w);
+  const a = 10 ** (db / 40);
+  let b, d;
+  if (kind === 'peak') {
+    const al = s / (2 * Math.max(q, 0.05));
+    b = [1 + al * a, -2 * c, 1 - al * a];
+    d = [1 + al / a, -2 * c, 1 - al / a];
+  } else if (kind === 'low' || kind === 'high') {
+    const k = 2 * Math.sqrt(a) * (s / 2) * Math.SQRT2;
+    const sg = kind === 'low' ? 1 : -1;
+    b = [a * ((a + 1) - sg * (a - 1) * c + k), sg * 2 * a * ((a - 1) - sg * (a + 1) * c), a * ((a + 1) - sg * (a - 1) * c - k)];
+    d = [(a + 1) + sg * (a - 1) * c + k, -sg * 2 * ((a - 1) + sg * (a + 1) * c), (a + 1) + sg * (a - 1) * c - k];
+  } else {
+    // 'cut': a Butterworth high-pass.
+    const al = s / Math.SQRT2;
+    b = [(1 + c) / 2, -(1 + c), (1 + c) / 2];
+    d = [1 + al, -2 * c, 1 - al];
+  }
+  return { b, d };
+}
+
+function magnitude({ b, d }, freq) {
+  const w = (2 * Math.PI * freq) / FS;
+  const re = (x) => x[0] + x[1] * Math.cos(w) + x[2] * Math.cos(2 * w);
+  const im = (x) => -(x[1] * Math.sin(w) + x[2] * Math.sin(2 * w));
+  return Math.hypot(re(b), im(b)) / Math.hypot(re(d), im(d));
+}
+
+// The EQ's gain at `freq`, in dB (0 when it's off).
+export function eqDb(eq, freq) {
+  if (!eq.on) return 0;
+  let g = 1;
+  if (eq.cut > 0) g *= magnitude(coefs('cut', eq.cut, 0, 0), freq);
+  if (eq.low) g *= magnitude(coefs('low', eq.lowFreq, eq.low), freq);
+  if (eq.mid) g *= magnitude(coefs('peak', eq.midFreq, eq.mid, eq.midQ), freq);
+  if (eq.high) g *= magnitude(coefs('high', eq.highFreq, eq.high), freq);
+  return 20 * Math.log10(Math.max(g, 1e-6));
+}
+
+// x in 0..1 across 20 Hz .. 20 kHz, logarithmic, and back.
+export const freqAt = (x) => 20 * 1000 ** x;
+export const xOfFreq = (f) => Math.log(f / 20) / Math.log(1000);

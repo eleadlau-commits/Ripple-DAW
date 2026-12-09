@@ -1,7 +1,12 @@
 // Ripple Lite's view of a song: tracks, clips and tempo, read from and written to the same song
 // format Flowstate uses (model.js, format 2). Lite only adds fields, never renames one:
 //
-//   room.tracks  [{ lane, name?, color?, gain?, pan?, mute?, solo? }]   only lanes someone changed
+//   room.tracks  [{ lane, name?, color?, gain?, pan?, mute?, solo?, sends?, eq?, comp? }]
+//                only lanes someone changed; sends [A, B] linear 0..1 (post-fader);
+//                eq { on, cut, lowFreq, low, midFreq, mid, midQ, highFreq, high } (Hz, dB);
+//                comp { on, threshold, ratio, attack, release, knee, makeup } (dB, ms)
+//   room.returns [{ gain, pan, mute, reverb }, { gain, pan, mute, delay }]   A and B
+//                reverb { size, damp, width, predelay (ms) }; delay { beats, feedback, pingPong, tone }
 //   room.tempo   { bpm, beats, startOffset }                           seconds stay the stored unit
 //   room.loop    { start, end, on }                                    seconds; the loop brace
 //   room.master  { gain }                                              linear, 0 to 4
@@ -38,6 +43,52 @@ export function setTempo(world, roomId, changes) {
   return tempoOf(room);
 }
 
+// ---- Effects ----
+
+export const RETURNS = [{ key: 'A', name: 'Reverb' }, { key: 'B', name: 'Delay' }];
+
+export function eqOf(e) {
+  return {
+    on: !!e?.on,
+    cut: clamp(num(e?.cut, 0), 0, 1000),
+    lowFreq: clamp(num(e?.lowFreq, 120), 20, 1000),
+    low: clamp(num(e?.low, 0), -24, 24),
+    midFreq: clamp(num(e?.midFreq, 1000), 50, 18000),
+    mid: clamp(num(e?.mid, 0), -24, 24),
+    midQ: clamp(num(e?.midQ, 0.9), 0.1, 18),
+    highFreq: clamp(num(e?.highFreq, 8000), 1000, 20000),
+    high: clamp(num(e?.high, 0), -24, 24),
+  };
+}
+
+export function compOf(c) {
+  return {
+    on: !!c?.on,
+    threshold: clamp(num(c?.threshold, -18), -60, 0),
+    ratio: clamp(num(c?.ratio, 4), 1, 100),
+    attack: clamp(num(c?.attack, 10), 0.1, 300),
+    release: clamp(num(c?.release, 120), 5, 3000),
+    knee: clamp(num(c?.knee, 6), 0, 24),
+    makeup: clamp(num(c?.makeup, 0), -12, 36),
+  };
+}
+
+export const reverbOf = (r) => ({
+  size: clamp(num(r?.size, 0.7), 0, 1),
+  damp: clamp(num(r?.damp, 0.4), 0, 1),
+  width: clamp(num(r?.width, 1), 0, 1),
+  predelay: clamp(num(r?.predelay, 20), 0, 200),
+});
+
+export const delayOf = (d) => ({
+  beats: clamp(num(d?.beats, 0.75), 1 / 16, 4),
+  feedback: clamp(num(d?.feedback, 0.35), 0, 0.95),
+  pingPong: d?.pingPong !== false,
+  tone: clamp(num(d?.tone, 6000), 200, 20000),
+});
+
+const sendsOf = (s) => RETURNS.map((_, i) => clamp(num(Array.isArray(s) ? s[i] : 0, 0), 0, 1));
+
 function normTrack(saved, lane) {
   return {
     lane,
@@ -47,8 +98,13 @@ function normTrack(saved, lane) {
     pan: clamp(num(saved?.pan, 0), -1, 1),
     mute: !!saved?.mute,
     solo: !!saved?.solo,
+    sends: sendsOf(saved?.sends),
+    eq: eqOf(saved?.eq),
+    comp: compOf(saved?.comp),
   };
 }
+
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // Every track the song shows: at least MIN_TRACKS, and enough for every lane in use.
 export function tracksOf(world, roomId) {
@@ -66,10 +122,15 @@ export function setTrack(world, roomId, lane, changes) {
   if (!room || !Number.isInteger(lane) || lane < 0 || lane >= MAX_TRACKS) return null;
   const list = Array.isArray(room.tracks) ? room.tracks.filter((t) => t?.lane !== lane) : [];
   const current = (Array.isArray(room.tracks) ? room.tracks : []).find((t) => t?.lane === lane) || {};
-  const next = normTrack({ ...current, ...changes }, lane);
+  const merged = { ...current, ...changes };
+  // EQ and compressor changes are merged into the settings already there.
+  const now = normTrack(current, lane);
+  if (changes.eq) merged.eq = { ...now.eq, ...changes.eq };
+  if (changes.comp) merged.comp = { ...now.comp, ...changes.comp };
+  const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo']) if (next[k] !== base[k]) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -147,6 +208,32 @@ export function setMaster(world, roomId, { gain }) {
   if (!roomOf(world, roomId)) return null;
   updateRoom(world, roomId, { master: { gain: clamp(num(gain, 1), 0, 4) } });
   return masterOf(roomOf(world, roomId));
+}
+
+// The two return tracks: A with the reverb, B with the delay.
+export function returnsOf(room) {
+  const saved = Array.isArray(room?.returns) ? room.returns : [];
+  return RETURNS.map((r, i) => {
+    const x = saved[i] || {};
+    const out = { ...r, gain: clamp(num(x.gain, 1), 0, 4), pan: clamp(num(x.pan, 0), -1, 1), mute: !!x.mute };
+    if (i === 0) out.reverb = reverbOf(x.reverb);
+    else out.delay = delayOf(x.delay);
+    return out;
+  });
+}
+
+// Changes one return's settings (reverb or delay changes are merged into what is there).
+export function setReturn(world, roomId, index, changes) {
+  const room = roomOf(world, roomId);
+  if (!room || !RETURNS[index]) return null;
+  const list = returnsOf(room).map(({ key, name, ...rest }) => rest);
+  const cur = list[index];
+  const next = { ...cur, ...changes };
+  if (changes.reverb) next.reverb = reverbOf({ ...cur.reverb, ...changes.reverb });
+  if (changes.delay) next.delay = delayOf({ ...cur.delay, ...changes.delay });
+  list[index] = next;
+  updateRoom(world, roomId, { returns: list });
+  return returnsOf(roomOf(world, roomId))[index];
 }
 
 // Gain in decibels and back. Silence is -Infinity dB.

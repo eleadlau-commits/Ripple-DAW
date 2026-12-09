@@ -172,3 +172,43 @@ test('master gain and decibels', () => {
   assert.equal(L.fromDb(-80), 0);
   assert.ok(Math.abs(L.fromDb(6) - 1.995) < 1e-3);
 });
+
+test('track effects: EQ and compressor changes merge, sends clamp, defaults store nothing', () => {
+  const { w, room } = song();
+  let t = L.tracksOf(w, room.id)[0];
+  assert.deepEqual(t.sends, [0, 0]);
+  assert.equal(t.eq.on, false);
+  assert.equal(t.comp.ratio, 4);
+  L.setTrack(w, room.id, 0, { eq: { on: true, mid: -3 } });
+  L.setTrack(w, room.id, 0, { eq: { midFreq: 2500 } });
+  L.setTrack(w, room.id, 0, { sends: [0.5, 7] });
+  t = L.tracksOf(w, room.id)[0];
+  assert.equal(t.eq.on, true);
+  assert.equal(t.eq.mid, -3);
+  assert.equal(t.eq.midFreq, 2500);
+  assert.deepEqual(t.sends, [0.5, 1]);
+  assert.equal(room.tracks[0].comp, undefined, 'an untouched compressor is not stored');
+  L.setTrack(w, room.id, 0, { comp: { on: true, threshold: -99 } });
+  assert.equal(L.tracksOf(w, room.id)[0].comp.threshold, -60);
+  L.setTrack(w, room.id, 0, { eq: L.eqOf(null), comp: L.compOf(null), sends: [0, 0] });
+  assert.deepEqual(room.tracks, []);
+});
+
+test('returns: A reverb and B delay, settings merged and kept in range', () => {
+  const { w, room } = song();
+  const [a, b] = L.returnsOf(room);
+  assert.equal(a.key, 'A');
+  assert.equal(a.reverb.size, 0.7);
+  assert.equal(b.delay.beats, 0.75);
+  assert.equal(b.delay.pingPong, true);
+  L.setReturn(w, room.id, 1, { delay: { feedback: 2 } });
+  L.setReturn(w, room.id, 1, { gain: 0.5, delay: { beats: 0.5 } });
+  L.setReturn(w, room.id, 0, { mute: true });
+  const [a2, b2] = L.returnsOf(room);
+  assert.equal(b2.delay.feedback, 0.95);
+  assert.equal(b2.delay.beats, 0.5);
+  assert.equal(b2.gain, 0.5);
+  assert.equal(a2.mute, true);
+  assert.equal(room.returns[0].key, undefined, 'names are not stored');
+  assert.equal(L.setReturn(w, room.id, 5, {}), null);
+});

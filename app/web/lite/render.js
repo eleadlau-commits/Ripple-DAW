@@ -2,14 +2,16 @@
 // time, then encodes it. Used by export-worker.js; plain functions so Node can test it.
 //
 // job = {
-//   tracks:  [{ lane, gain, pan, mute, solo }],
+//   tracks:  [{ lane, gain, pan, mute, solo, sends?, eq?, comp? }],
 //   samples: [{ left: Float32Array, right: Float32Array }],
 //   clips:   [{ track, sample (index), start, offset, len, gain, fadeIn, fadeOut }]   frames
 //   master:  gain,
+//   returns: returnsOf(room) (optional), tempo: { bpm, beats, offset } (optional; the delay follows it),
 //   start, end: frames to render,
 // }
 
 import { flacEncode, quantise } from './flac.js';
+import { applyTrackFx, applyReturns } from './mixwasm.js';
 import { wavFloat32, wavPcm } from './wav.js';
 
 const BLOCK = 4096;
@@ -37,7 +39,10 @@ export function render(wasm, job, progress = () => {}) {
     sendCmd(() => w.rl_track_pan(t.lane, t.pan));
     sendCmd(() => w.rl_track_mute(t.lane, t.mute ? 1 : 0));
     sendCmd(() => w.rl_track_solo(t.lane, t.solo ? 1 : 0));
+    sendCmd(() => applyTrackFx(w, t.lane, t));
   }
+  if (job.returns) applyReturns(w, job.returns);
+  if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.offset);
   w.rl_master_gain(job.master ?? 1);
   w.rl_seek(job.start);
   w.rl_play();
