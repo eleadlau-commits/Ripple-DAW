@@ -51,7 +51,7 @@ song.onChange(() => {
   if (ui.countIn) engine.countIn(Math.round(ui.countIn * barSeconds(song.tempo()) * RATE));
   if (document.activeElement !== $('title')) $('title').value = song.room?.title || '';
   if (document.activeElement !== $('bpm')) $('bpm').value = song.tempo().bpm;
-  document.title = `${song.dirty ? '• ' : ''}${song.room?.title || 'Untitled'} · Ripple Lite`;
+  document.title = `${song.dirty ? '• ' : ''}${song.room?.title || 'Untitled'} · Ripple Workspace`;
   renderHeads();
   devices.render();
   roll.refresh();

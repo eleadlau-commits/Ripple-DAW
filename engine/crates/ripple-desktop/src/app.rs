@@ -38,7 +38,7 @@ struct EditorWindow {
 /// Shows a message box with what went wrong (there is no console).
 pub fn fail(msg: &str) {
     let text: Vec<u16> = format!("{msg}\0").encode_utf16().collect();
-    let title: Vec<u16> = "Ripple Lite\0".encode_utf16().collect();
+    let title: Vec<u16> = "Ripple Workspace\0".encode_utf16().collect();
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(
@@ -68,7 +68,10 @@ fn web_root() -> Result<PathBuf, String> {
             }
         }
     }
-    Err("Ripple Lite's page is missing: keep the web folder next to ripple-lite.exe".into())
+    Err(
+        "Ripple Workspace's page is missing: keep the web folder next to ripple-workspace.exe"
+            .into(),
+    )
 }
 
 fn mime(path: &Path) -> &'static str {
@@ -155,7 +158,7 @@ pub fn run() -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
-        .with_title("Ripple Lite")
+        .with_title("Ripple Workspace")
         .with_inner_size(tao::dpi::LogicalSize::new(1600.0, 960.0))
         .with_maximized(true)
         .build(&event_loop)

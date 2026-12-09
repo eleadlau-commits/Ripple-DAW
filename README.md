@@ -1,10 +1,15 @@
-# Ripple Lite
+# Ripple Workspace
+
+<img src="app/web/brand/ripple-workspace-wordmark-dark.svg" alt="Ripple Workspace" width="320">
+
+(Formerly Ripple Lite. Code names such as `lite/`, `core/lite.js` and the `ripple-lite:` hand-off
+messages keep the old name, so songs and Flowstate keep working.)
 
 A DAW built to Ableton's standard: a Rust audio engine that runs natively on Windows (ASIO) and as
 WebAssembly in the browser, with Ripple Flowstate (the songwriting workspace in the `DAW` repo)
 sharing its song format.
 
-**Status: M6, MIDI tracks and the built-in synth.** Lite opens a Flowstate song (`.briktion`) as tracks on a time
+**Status: M9, automation.** Workspace opens a Flowstate song (`.briktion`) as tracks on a time
 scale, drawn on the GPU, and plays it through the engine. Clips drag between tracks and along the
 beat grid; tracks mute and solo; everything undoes; Save writes a file Flowstate opens again.
 Every action has a key and is in the command palette (Ctrl+K).
@@ -14,8 +19,8 @@ Every action has a key and is in the command palette (Ctrl+K).
 **Downloads:** every merge to `main` publishes `ripple-host.exe` and the browser app to
 [the latest release](https://github.com/eleadlau-commits/Ripple-DAW/releases/latest).
 
-**Ripple Lite for Windows:** download `ripple-lite-windows.zip` from the latest release, unzip it
-anywhere and run `ripple-lite.exe`. It is the same app as the browser's, playing through your
+**Ripple Workspace for Windows:** download `ripple-workspace-windows.zip` from the latest release, unzip it
+anywhere and run `ripple-workspace.exe`. It is the same app as the browser's, playing through your
 audio interface (ASIO, 128-frame buffer) with its inputs for recording, and it can host VST3
 plug-ins. Keep the `web` folder next to the exe. Plug-ins go on the selected track from the **Plug-ins** device in the
 bottom panel (+ on a slot: up to four effects, and an instrument on an instrument track); click a
@@ -49,7 +54,7 @@ ripple-host play --demo 8 --fx "valhalla"                 8 tracks, each through
 VST3 plug-ins are found in `C:\Program Files\Common Files\VST3`; `--fx` takes part of a name
 and can be given up to four times (one insert each).
 
-**Browser (the Lite app):** live at https://eleadlau-commits.github.io/Ripple-DAW/ (every merge
+**Browser (the Workspace app):** live at https://eleadlau-commits.github.io/Ripple-DAW/ (every merge
 to `main` publishes it). In Flowstate, **Open in Lite** in a song's top bar opens it here with the
 song's recordings as clips (`?from=flowstate`, see `app/web/lite/handoff.js`). To run it locally,
 `scripts/serve-web.sh`, then open

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-60 -741.642 1140 1140" xmlns:c2pa="http://c2pa.org/manifest"><style>.ink{fill:#272d36}@media (prefers-color-scheme:dark){.ink{fill:#e8eaf0}}</style><defs><clipPath id="mm"><rect x="-40" y="-582.6865671640993" width="230" height="652.6865671640993"/></clipPath><filter id="mbm"><feGaussianBlur stdDeviation="3"/></filter></defs>
+<g class="ink"><path d="M224 -0.0V-294.02985074622285H348V-0.0ZM448 70.89552238804866V-393.283582089491H572V70.89552238804866ZM672 328.35820895517276V-393.28358208949095H796V328.35820895517276ZM896 -0.0V-671.6417910446715H1020V-0.0Z"/><g clip-path="url(#mm)"><rect x="70" y="-512.6865671640993" width="124" height="512.6865671640993" opacity=".72" filter="url(#mbm)"/></g></g>
+<rect x="-40" y="-582.6865671640993" width="230" height="652.6865671640993" class="ink" fill-opacity=".035"/>
+<rect x="-40" y="-582.6865671640993" width="14" height="652.6865671640993" class="ink" fill-opacity=".6"/>
+<rect x="176" y="-582.6865671640993" width="10" height="652.6865671640993" class="ink" fill-opacity=".14"/></svg>

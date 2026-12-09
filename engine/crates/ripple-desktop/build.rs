@@ -1,19 +1,19 @@
-//! Embeds the Windows version resource and application manifest into ripple-lite.exe.
+//! Embeds the Windows version resource and application manifest into ripple-workspace.exe.
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let mut res = winresource::WindowsResource::new();
-    res.set("ProductName", "Ripple Lite")
-        .set("FileDescription", "Ripple Lite")
+    res.set("ProductName", "Ripple Workspace")
+        .set("FileDescription", "Ripple Workspace")
         .set("CompanyName", "Ripple")
         .set("LegalCopyright", "Ripple")
-        .set("OriginalFilename", "ripple-lite.exe")
-        .set("InternalName", "ripple-lite")
+        .set("OriginalFilename", "ripple-workspace.exe")
+        .set("InternalName", "ripple-workspace")
         .set_manifest(
             r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Ripple.Lite" version="0.1.0.0"/>
+  <assemblyIdentity type="win32" name="Ripple.Workspace" version="0.1.0.0"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security>
   </trustInfo>

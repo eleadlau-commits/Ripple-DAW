@@ -1,4 +1,4 @@
-// Opens Ripple Lite in headless Chromium and checks the M1 basics end to end: the sample song
+// Opens Ripple Workspace in headless Chromium and checks the M1 basics end to end: the sample song
 // opens, plays through the engine, a clip drags to another track, undo puts it back, and a
 // recording from the (fake) microphone lands as a clip on the armed track, and a song handed
 // over from Flowstate opens.

@@ -57,7 +57,7 @@ jobs:
         run: node app/web/worklet.test.mjs
       - name: Song format tests (core)
         run: node --test core/tests/*.test.js
-      - name: Lite tests (view, WAV, FLAC checked against ffmpeg, offline render, MP3)
+      - name: Workspace tests (view, WAV, FLAC checked against ffmpeg, offline render, MP3)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
           node --test app/web/lite/*.test.mjs
@@ -75,7 +75,7 @@ jobs:
           path: lite.png
       - uses: actions/upload-artifact@v4
         with:
-          name: ripple-lite-web
+          name: ripple-workspace-web
           path: |
             app/web/
             core/*.js
@@ -123,7 +123,7 @@ jobs:
           name: ripple-host-windows
           path: |
             engine/target/release/ripple-host.exe
-            engine/target/release/ripple-lite.exe
+            engine/target/release/ripple-workspace.exe
 
   release:
     # Every merge to main publishes the newest build, so it is always at
@@ -141,13 +141,13 @@ jobs:
       - name: Package
         run: |
           cd dist
-          (cd ripple-lite-web && zip -qr ../ripple-lite-web.zip .)
+          (cd ripple-workspace-web && zip -qr ../ripple-workspace-web.zip .)
           cp ripple-host-windows/ripple-host.exe ripple-host.exe
-          # The desktop app: ripple-lite.exe with the page beside it in web/.
-          mkdir -p ripple-lite-windows/web
-          cp ripple-host-windows/ripple-lite.exe ripple-lite-windows/
-          cp -r ripple-lite-web/. ripple-lite-windows/web/
-          (cd ripple-lite-windows && zip -qr ../ripple-lite-windows.zip .)
+          # The desktop app: ripple-workspace.exe with the page beside it in web/.
+          mkdir -p ripple-workspace-windows/web
+          cp ripple-host-windows/ripple-workspace.exe ripple-workspace-windows/
+          cp -r ripple-workspace-web/. ripple-workspace-windows/web/
+          (cd ripple-workspace-windows && zip -qr ../ripple-workspace-windows.zip .)
           ls -l
       - name: Release
         env:
@@ -156,15 +156,15 @@ jobs:
           tag="build-${{ github.run_number }}"
           hash=$(sha256sum dist/ripple-host.exe | cut -d' ' -f1)
           sha="${{ github.sha }}"
-          gh release create "$tag" dist/ripple-lite-windows.zip dist/ripple-host.exe dist/ripple-lite-web.zip \
+          gh release create "$tag" dist/ripple-workspace-windows.zip dist/ripple-host.exe dist/ripple-workspace-web.zip \
             --repo "${{ github.repository }}" --target "$sha" --latest \
-            --title "Ripple Lite build ${{ github.run_number }}" \
-            --notes "Built from ${sha:0:7}. ripple-lite-windows.zip: Ripple Lite for Windows (unzip, run ripple-lite.exe; ASIO, VST3). ripple-host.exe: the Windows engine host (ASIO). ripple-lite-web.zip: the browser app; serve the folder and open app/web/. SHA-256 of ripple-host.exe: $hash"
+            --title "Ripple Workspace build ${{ github.run_number }}" \
+            --notes "Built from ${sha:0:7}. ripple-workspace-windows.zip: Ripple Workspace for Windows (unzip, run ripple-workspace.exe; ASIO, VST3). ripple-host.exe: the Windows engine host (ASIO). ripple-workspace-web.zip: the browser app; serve the folder and open app/web/. SHA-256 of ripple-host.exe: $hash"
 
   pages:
     # The browser app, live at https://eleadlau-commits.github.io/Ripple-DAW/ on every merge to
     # main. Flowstate (https://eleadlau-commits.github.io/DAW/) opens songs in it.
-    name: Publish Lite to GitHub Pages
+    name: Publish Workspace to GitHub Pages
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [engine, web]
     runs-on: ubuntu-latest
@@ -177,14 +177,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: ripple-lite-web
+          name: ripple-workspace-web
           path: site
       - name: Front page
         run: |
           cat > site/index.html <<'HTML'
-          <!DOCTYPE html><meta charset="utf-8"><title>Ripple Lite</title>
+          <!DOCTYPE html><meta charset="utf-8"><title>Ripple Workspace</title>
           <script>location.replace('app/web/' + location.search + location.hash)</script>
-          <a href="app/web/">Open Ripple Lite</a>
+          <a href="app/web/">Open Ripple Workspace</a>
           HTML
           touch site/.nojekyll
       - uses: actions/configure-pages@v5
