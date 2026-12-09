@@ -38,6 +38,7 @@ export class Song {
     this.numbers = new Map(); // item id → the engine's clip number
     this.nextNumber = 1;
     this.placed = new Map(); // item id → { lane, key, at } as the engine holds it
+    this.midiPlaced = new Map(); // MIDI clip id → { lane, key, at }
     this.undos = [];
     this.redos = [];
     this.listeners = new Set();
@@ -48,7 +49,10 @@ export class Song {
   emit() { for (const fn of this.listeners) fn(this); }
 
   get room() { return M.roomOf(this.world, this.roomId); }
-  clips() { return this.roomId ? L.clipsOf(this.world, this.roomId) : []; }
+  // Every clip on the time scale, audio and MIDI (a MIDI clip has midi: true and its notes).
+  clips() { return [...this.audioClips(), ...this.midiClips()]; }
+  audioClips() { return this.roomId ? L.clipsOf(this.world, this.roomId) : []; }
+  midiClips() { const t = this.tempo(); return this.roomId ? L.midiClipsOf(this.world, this.roomId).map((c) => L.midiView(c, t)) : []; }
   tracks() { return this.roomId ? L.tracksOf(this.world, this.roomId) : []; }
   bin() { return this.roomId ? L.binOf(this.world, this.roomId) : []; }
   tempo() { return L.tempoOf(this.room); }
@@ -77,6 +81,7 @@ export class Song {
     this.audio = new Map();
     this.numbers = new Map();
     this.placed = new Map();
+    this.midiPlaced = new Map();
     this.undos = [];
     this.redos = [];
     this.dirty = false;
@@ -114,7 +119,7 @@ export class Song {
   }
 
   async syncNow() {
-    const clips = this.clips();
+    const clips = this.audioClips();
     const seen = new Set();
     for (const c of clips) {
       seen.add(c.id);
@@ -140,9 +145,32 @@ export class Song {
         this.placed.delete(id);
       }
     }
+    // MIDI clips: notes as frames from the clip's start.
+    const seenMidi = new Set();
+    for (const c of this.midiClips()) {
+      seenMidi.add(c.id);
+      const notes = c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]);
+      const key = JSON.stringify([c.lane, c.len, notes]);
+      const was = this.midiPlaced.get(c.id);
+      const n = this.number(c.id);
+      if (was && was.key === key) {
+        if (was.at !== c.at) this.engine.moveMidi(c.lane, n, Math.round(c.at * RATE));
+      } else {
+        if (was) this.engine.removeMidi(was.lane, n);
+        this.engine.addMidi(c.lane, n, Math.round(c.at * RATE), Math.round(c.len * RATE), notes);
+      }
+      this.midiPlaced.set(c.id, { lane: c.lane, key, at: c.at });
+    }
+    for (const [id, was] of this.midiPlaced) {
+      if (!seenMidi.has(id)) {
+        this.engine.removeMidi(was.lane, this.number(id));
+        this.midiPlaced.delete(id);
+      }
+    }
     for (const t of this.tracks()) {
       this.engine.track(t.lane, t);
       this.engine.fx(t.lane, t);
+      this.engine.instrument(t.lane, t.instrument);
     }
     this.engine.returns(L.returnsOf(this.room));
     this.engine.master(L.masterOf(this.room).gain);
@@ -218,7 +246,7 @@ export class Song {
       placed.push({ id, lane: t.track, at: Math.round((t.start / RATE) * 1000) / 1000, seconds: t.left.length / RATE });
     }
     if (!placed.length) return [];
-    const count = this.clips().length;
+    const count = this.audioClips().length;
     return this.change(placed.length > 1 ? 'Record takes' : 'Record', (w, roomId) => placed.map((p, i) => M.makeItem(w, roomId, {
       kind: 'memo', media: p.id, mime: 'audio/wav', seconds: Math.round(p.seconds * 1000) / 1000,
       takeName: 'Take 1', text: `Recording ${count + i + 1}`, at: p.at, lane: p.lane,
@@ -231,7 +259,7 @@ export class Song {
     const samples = [];
     const index = new Map();
     const clips = [];
-    for (const c of this.clips()) {
+    for (const c of this.audioClips()) {
       const a = await this.media(c.media);
       if (!a?.buffer) continue;
       if (!index.has(c.media)) {
@@ -244,10 +272,14 @@ export class Song {
         len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
       });
     }
-    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, eq: t.eq, comp: t.comp }));
+    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, eq: t.eq, comp: t.comp, instrument: t.instrument }));
+    const midi = this.midiClips().map((c) => ({
+      track: c.lane, start: Math.round(c.at * RATE), len: Math.round(c.len * RATE),
+      notes: c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]),
+    }));
     const tempo = this.tempo();
     return {
-      tracks, samples, clips, master: L.masterOf(this.room).gain, returns: L.returnsOf(this.room),
+      tracks, samples, clips, midi, master: L.masterOf(this.room).gain, returns: L.returnsOf(this.room),
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
       start: Math.round(start * RATE), end: Math.round(end * RATE),
     };

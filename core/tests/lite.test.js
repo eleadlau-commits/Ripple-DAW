@@ -212,3 +212,45 @@ test('returns: A reverb and B delay, settings merged and kept in range', () => {
   assert.equal(room.returns[0].key, undefined, 'names are not stored');
   assert.equal(L.setReturn(w, room.id, 5, {}), null);
 });
+
+test('MIDI clips: add, move, split, resize, copy and remove, notes in beats', () => {
+  const { w, room } = song();
+  L.setTempo(w, room.id, { bpm: 120 }); // a beat is 0.5 s
+  const c = L.addMidiClip(w, room.id, { lane: 3, at: 1, len: 2, notes: [{ p: 60, t: 0, d: 1 }, { p: 64, t: 2, d: 2, v: 90 }, { p: 200, t: -1 }] }, 5);
+  assert.equal(L.midiClipsOf(w, room.id).length, 1);
+  assert.deepEqual(c.notes.map((n) => [n.t, n.p]), [[0, 60], [0, 127], [2, 64]], 'kept in range, sorted');
+  assert.equal(L.tracksOf(w, room.id).length, 10, 'lane 9 is in use by an audio clip');
+  assert.ok(L.isMidi(w, c.id));
+  const v = L.midiView(c, L.tempoOf(room));
+  assert.equal(v.notes.length, 3);
+  assert.deepEqual(v.notes[2], { p: 64, t: 1, d: 1, v: 90 });
+  L.moveClip(w, c.id, { at: 3, lane: 4 });
+  assert.equal(L.midiClipsOf(w, room.id)[0].at, 3);
+  const right = L.splitClip(w, c.id, 4, 6);
+  assert.equal(right.offset, 2, 'one second in is two beats');
+  assert.equal(right.at, 4);
+  const [left] = L.midiClipsOf(w, room.id);
+  assert.equal(left.len, 1);
+  assert.deepEqual(L.midiView(right, L.tempoOf(room)).notes.map((n) => n.p), [64]);
+  L.resizeClip(w, right.id, 'start', 3.5);
+  const r2 = L.midiClipsOf(w, room.id).find((x) => x.id === right.id);
+  assert.equal(r2.at, 3.5);
+  assert.equal(r2.offset, 1);
+  const copy = L.copyClip(w, right.id, { at: 10 }, 7);
+  assert.ok(copy.id !== right.id);
+  assert.equal(L.midiClipsOf(w, room.id).length, 3);
+  L.removeClip(w, copy.id);
+  assert.equal(L.midiClipsOf(w, room.id).length, 2);
+});
+
+test('instrument tracks keep the synth settings that differ', () => {
+  const { w, room } = song();
+  assert.equal(L.tracksOf(w, room.id)[1].instrument, null);
+  L.setTrack(w, room.id, 1, { instrument: L.synthOf(null) });
+  L.setTrack(w, room.id, 1, { instrument: { cutoff: 900, osc1: 'square' } });
+  const t = L.tracksOf(w, room.id)[1];
+  assert.equal(t.instrument.cutoff, 900);
+  assert.equal(t.instrument.osc1, 'square');
+  assert.equal(t.instrument.amp.release, 250);
+  assert.equal(L.synthOf({ osc1: 'noise' }).osc1, 'saw');
+});

@@ -2,7 +2,10 @@
 //! made while `process` runs, with commands of every kind arriving between blocks.
 
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
-use ripple_engine::{new, Clip, Command, Config, Input, Monitor, Sample, TrackInput};
+use ripple_engine::synth::SynthSettings;
+use ripple_engine::{
+    new, Clip, Command, Config, Input, MidiClip, Monitor, Note, Notes, Sample, TrackInput,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -208,6 +211,58 @@ fn process_never_allocates_or_frees() {
                 beats: 0.25 + (round % 4) as f32 * 0.25,
                 ..Default::default()
             }))
+            .unwrap();
+        }
+        // MIDI: tracks 6 and 7 are instruments; clips come and go, live notes play.
+        if round % 10 == 0 {
+            let notes: Vec<Note> = (0..40)
+                .map(|i| Note {
+                    start: i * 300,
+                    len: 900,
+                    pitch: 40 + (i % 30) as u8,
+                    velocity: 0.8,
+                })
+                .collect();
+            for track in [6, 7] {
+                ctl.send(Command::SetInstrument {
+                    track,
+                    synth: Some(SynthSettings {
+                        cutoff: 500.0 + round as f32 * 10.0,
+                        ..Default::default()
+                    }),
+                })
+                .unwrap();
+                ctl.send(Command::SetTrackArm { track, arm: true }).unwrap();
+                ctl.send(Command::RemoveMidiClip { track, id: 1 }).unwrap();
+                ctl.send(Command::AddMidiClip {
+                    track,
+                    clip: MidiClip {
+                        id: 1,
+                        start: (round as u64 % 3) * 200,
+                        len: 12_000,
+                        notes: Arc::new(Notes::new(notes.clone())),
+                    },
+                })
+                .unwrap();
+            }
+            ctl.send(Command::MoveMidiClip {
+                track: 6,
+                id: 1,
+                start: 50,
+            })
+            .unwrap();
+        }
+        ctl.send(Command::NoteOn {
+            track: 7,
+            pitch: (round % 100) as u8,
+            velocity: 0.7,
+        })
+        .unwrap();
+        if round % 3 == 0 {
+            ctl.send(Command::NoteOff {
+                track: 7,
+                pitch: ((round + 97) % 100) as u8,
+            })
             .unwrap();
         }
         if round == 120 {

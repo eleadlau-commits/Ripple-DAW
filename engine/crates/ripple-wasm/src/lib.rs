@@ -10,8 +10,10 @@
 //! usable by clips.
 
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
+use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
-    new, Clip, Command, Config, Controller, Engine, Input, Monitor, Recording, Sample, TrackInput,
+    new, Clip, Command, Config, Controller, Engine, Input, MidiClip, Monitor, Note, Notes,
+    Recording, Sample, TrackInput,
 };
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -33,6 +35,10 @@ struct State {
     input: Vec<f32>,
     /// Finished recordings, from `rl_takes`, until `rl_takes_clear`.
     takes: Vec<Recording>,
+    /// Notes for the next `rl_midi_clip_add`: start, length (frames), pitch, velocity.
+    notes: Vec<f64>,
+    /// Settings for the next `rl_instrument`.
+    synth: [f32; 20],
 }
 
 thread_local! {
@@ -72,6 +78,8 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             master_right: 0.0,
             input: vec![0.0; 2 * max_block as usize],
             takes: Vec::new(),
+            notes: Vec::new(),
+            synth: [0.0; 20],
         })
     });
     0
@@ -631,6 +639,166 @@ pub extern "C" fn rl_track_reduction(track: u32) -> f32 {
     with(|st| st.ctl.status().take_track_reduction(track as usize))
 }
 
+/// Room for `count` notes, four f64 each (start and length in frames from the clip's start,
+/// pitch, velocity 0..1); JavaScript writes them, then calls `rl_midi_clip_add`.
+#[no_mangle]
+pub extern "C" fn rl_notes_ptr(count: u32) -> usize {
+    with(|st| {
+        st.notes.clear();
+        st.notes.resize(count as usize * 4, 0.0);
+        st.notes.as_mut_ptr() as usize
+    })
+}
+
+/// A MIDI clip on `track` from the notes just written at `rl_notes_ptr`.
+#[no_mangle]
+pub extern "C" fn rl_midi_clip_add(track: u32, clip: u32, start: f64, len: f64) -> i32 {
+    with(|st| {
+        let (chunks, _) = st.notes.as_chunks::<4>();
+        let notes = chunks
+            .iter()
+            .map(|n| Note {
+                start: n[0].max(0.0) as u64,
+                len: n[1].max(0.0) as u64,
+                pitch: n[2].clamp(0.0, 127.0) as u8,
+                velocity: n[3].clamp(0.0, 1.0) as f32,
+            })
+            .collect();
+        st.notes.clear();
+        let clip = MidiClip {
+            id: clip,
+            start: start.max(0.0) as u64,
+            len: len.max(0.0) as u64,
+            notes: Arc::new(Notes::new(notes)),
+        };
+        send(
+            st,
+            Command::AddMidiClip {
+                track: track as usize,
+                clip,
+            },
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_midi_clip_remove(track: u32, clip: u32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::RemoveMidiClip {
+                track: track as usize,
+                id: clip,
+            },
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_midi_clip_move(track: u32, clip: u32, start: f64) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::MoveMidiClip {
+                track: track as usize,
+                id: clip,
+                start: start.max(0.0) as u64,
+            },
+        )
+    })
+}
+
+/// Turns a track's instrument off (an audio track again).
+#[no_mangle]
+pub extern "C" fn rl_instrument_off(track: u32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::SetInstrument {
+                track: track as usize,
+                synth: None,
+            },
+        )
+    })
+}
+
+/// Makes a track an instrument track with the built-in synth. `p` points at 20 f32 settings,
+/// in this order: osc1 wave, osc2 wave (0 sine, 1 triangle, 2 saw, 3 square), osc2 semitones,
+/// osc2 cents, osc2 mix, sub, cutoff, resonance, filter env (octaves), velocity to filter,
+/// amp attack, decay, sustain, release, filter attack, decay, sustain, release, gain dB, unused.
+/// Write them at `rl_synth_ptr()`.
+#[no_mangle]
+pub extern "C" fn rl_instrument(track: u32) -> i32 {
+    with(|st| {
+        let p = st.synth;
+        let synth = SynthSettings {
+            osc1: Wave::from_index(p[0] as u32),
+            osc2: Wave::from_index(p[1] as u32),
+            osc2_semis: p[2],
+            osc2_cents: p[3],
+            osc2_mix: p[4],
+            sub: p[5],
+            cutoff: p[6],
+            resonance: p[7],
+            filter_env: p[8],
+            velocity_filter: p[9],
+            amp: Adsr {
+                attack_ms: p[10],
+                decay_ms: p[11],
+                sustain: p[12],
+                release_ms: p[13],
+            },
+            filter: Adsr {
+                attack_ms: p[14],
+                decay_ms: p[15],
+                sustain: p[16],
+                release_ms: p[17],
+            },
+            gain_db: p[18],
+        };
+        send(
+            st,
+            Command::SetInstrument {
+                track: track as usize,
+                synth: Some(synth),
+            },
+        )
+    })
+}
+
+/// Where to write the 20 synth settings for `rl_instrument`.
+#[no_mangle]
+pub extern "C" fn rl_synth_ptr() -> usize {
+    with(|st| st.synth.as_mut_ptr() as usize)
+}
+
+#[no_mangle]
+pub extern "C" fn rl_note_on(track: u32, pitch: u32, velocity: f32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::NoteOn {
+                track: track as usize,
+                pitch: pitch.min(127) as u8,
+                velocity,
+            },
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_note_off(track: u32, pitch: u32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::NoteOff {
+                track: track as usize,
+                pitch: pitch.min(127) as u8,
+            },
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,5 +871,28 @@ mod tests {
         }
         assert!(rl_return_peak(0) > 0.0);
         assert!(rl_track_reduction(0) > 0.0);
+
+        // An instrument track: a MIDI clip of one note through the synth.
+        // SAFETY: 20 settings at rl_synth_ptr.
+        let p = unsafe { std::slice::from_raw_parts_mut(rl_synth_ptr() as *mut f32, 20) };
+        p.copy_from_slice(&[
+            2.0, 2.0, 0.0, 7.0, 0.5, 0.0, 3000.0, 0.2, 1.0, 0.5, 2.0, 200.0, 0.8, 100.0, 2.0,
+            300.0, 0.3, 200.0, 0.0, 0.0,
+        ]);
+        assert_eq!(rl_instrument(2), 0);
+        // SAFETY: one note, four f64.
+        let n = unsafe { std::slice::from_raw_parts_mut(rl_notes_ptr(1) as *mut f64, 4) };
+        n.copy_from_slice(&[0.0, 4800.0, 60.0, 0.9]);
+        assert_eq!(rl_midi_clip_add(2, 1, 0.0, 9600.0), 0);
+        rl_seek(0.0);
+        for _ in 0..8 {
+            rl_process(128);
+        }
+        assert!(rl_track_peak(2) > 0.01, "the synth played");
+        assert_eq!(rl_midi_clip_move(2, 1, 100.0), 0);
+        assert_eq!(rl_midi_clip_remove(2, 1), 0);
+        assert_eq!(rl_instrument_off(2), 0);
+        assert_eq!(rl_note_on(2, 60, 1.0), 0);
+        assert_eq!(rl_note_off(2, 60), 0);
     }
 }

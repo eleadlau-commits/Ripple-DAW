@@ -20,6 +20,7 @@
 pub mod bench;
 mod dsp;
 pub mod fx;
+pub mod synth;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -110,6 +111,66 @@ impl Sample {
 
 /// A clip's id, unique within its track; chosen by the caller.
 pub type ClipId = u32;
+
+/// One note of a MIDI clip. Times in frames from the clip's start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Note {
+    pub start: u64,
+    pub len: u64,
+    pub pitch: u8,
+    /// 0..1
+    pub velocity: f32,
+}
+
+/// A MIDI clip's notes, sorted by start. Shared like audio: the engine hands it back to be freed.
+#[derive(Debug, Default)]
+pub struct Notes {
+    notes: Vec<Note>,
+}
+
+impl Notes {
+    pub fn new(mut notes: Vec<Note>) -> Self {
+        notes.retain(|n| n.len > 0 && n.pitch < 128);
+        notes.sort_by_key(|n| n.start);
+        Self { notes }
+    }
+
+    pub fn as_slice(&self) -> &[Note] {
+        &self.notes
+    }
+}
+
+/// Notes placed on a track's timeline, played by the track's instrument.
+#[derive(Debug, Clone)]
+pub struct MidiClip {
+    pub id: ClipId,
+    /// Where it starts on the timeline, in frames.
+    pub start: u64,
+    /// How long it plays; notes past it are cut off at its end.
+    pub len: u64,
+    pub notes: Arc<Notes>,
+}
+
+/// What the engine lets go of, sent back so the control side frees it.
+enum Garbage {
+    // Held only to be dropped on the control side.
+    #[allow(dead_code)]
+    Sample(Arc<Sample>),
+    #[allow(dead_code)]
+    Notes(Arc<Notes>),
+}
+
+/// A note starting or ending inside a block.
+#[derive(Debug, Clone, Copy)]
+struct NoteEvent {
+    at: u32,
+    on: bool,
+    pitch: u8,
+    velocity: f32,
+}
+
+/// The most note events one track can have in one block.
+const EVENTS: usize = 1024;
 
 /// A stretch of a sample placed on a track's timeline.
 #[derive(Debug, Clone)]
@@ -254,6 +315,35 @@ pub enum Command {
     SetReverb(fx::ReverbSettings),
     /// Return B's delay.
     SetDelay(fx::DelaySettings),
+    AddMidiClip {
+        track: usize,
+        clip: MidiClip,
+    },
+    RemoveMidiClip {
+        track: usize,
+        id: ClipId,
+    },
+    MoveMidiClip {
+        track: usize,
+        id: ClipId,
+        start: u64,
+    },
+    /// Makes the track an instrument track playing the built-in synth, or `None` for audio.
+    SetInstrument {
+        track: usize,
+        synth: Option<synth::SynthSettings>,
+    },
+    /// A note played live (a MIDI keyboard), heard from the next block on a track that is
+    /// listening (armed, or monitoring In).
+    NoteOn {
+        track: usize,
+        pitch: u8,
+        velocity: f32,
+    },
+    NoteOff {
+        track: usize,
+        pitch: u8,
+    },
 }
 
 /// Sizes fixed when the engine is made. Nothing grows while audio runs.
@@ -402,7 +492,7 @@ fn raise_peak(slot: &AtomicU32, value: f32) {
 /// The control-thread half.
 pub struct Controller {
     commands: rtrb::Producer<Command>,
-    returned: rtrb::Consumer<Arc<Sample>>,
+    returned: rtrb::Consumer<Garbage>,
     status: Arc<Status>,
     rec_chunks: rtrb::Consumer<RecordChunk>,
     rec_data: rtrb::Consumer<f32>,
@@ -524,6 +614,9 @@ struct Track {
     sends: [f32; RETURNS],
     /// The send gains in use at the end of the last block.
     send_current: [f32; RETURNS],
+    midi: Vec<MidiClip>,
+    instrument: bool,
+    synth: synth::Synth,
 }
 
 /// A return track: what the sends feed, through its effect, to the master.
@@ -539,7 +632,9 @@ struct Return {
 
 impl Track {
     fn monitoring(&self) -> bool {
-        self.input.is_some()
+        // An instrument track hears live notes when armed (or set to In); an audio track
+        // needs an input too.
+        (self.instrument || self.input.is_some())
             && match self.monitor {
                 Monitor::Auto => self.arm,
                 Monitor::In => true,
@@ -552,7 +647,7 @@ impl Track {
 pub struct Engine {
     config: Config,
     commands: rtrb::Consumer<Command>,
-    returned: rtrb::Producer<Arc<Sample>>,
+    returned: rtrb::Producer<Garbage>,
     status: Arc<Status>,
     tracks: Vec<Track>,
     scratch: [Vec<f32>; 2],
@@ -561,6 +656,9 @@ pub struct Engine {
     bus: [[Vec<f32>; 2]; RETURNS],
     reverb: fx::Reverb,
     delay: fx::Delay,
+    events: Vec<NoteEvent>,
+    /// Whether the last block rolled: when it stops, held notes are let go.
+    was_rolling: bool,
     master_gain: f32,
     master_current: f32,
     position: u64,
@@ -583,7 +681,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
     let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(config.queue);
     // Room for every clip the engine can hold, plus a queue's worth in flight.
     let (ret_tx, ret_rx) =
-        rtrb::RingBuffer::new(config.tracks * config.clips_per_track + config.queue);
+        rtrb::RingBuffer::new(2 * config.tracks * config.clips_per_track + config.queue);
     let status = Arc::new(Status::new(config.tracks));
     let (chunk_tx, chunk_rx) =
         rtrb::RingBuffer::new(config.record_buffer / config.max_block.max(1) + config.tracks * 4);
@@ -603,6 +701,9 @@ pub fn new(config: Config) -> (Engine, Controller) {
             comp: fx::Compressor::default(),
             sends: [0.0; RETURNS],
             send_current: [0.0; RETURNS],
+            midi: Vec::with_capacity(config.clips_per_track),
+            instrument: false,
+            synth: synth::Synth::default(),
         })
         .collect();
     let ret = Return {
@@ -624,6 +725,8 @@ pub fn new(config: Config) -> (Engine, Controller) {
         bus: [bus(), bus()],
         reverb: fx::Reverb::new(),
         delay: fx::Delay::new(),
+        events: Vec::with_capacity(EVENTS),
+        was_rolling: false,
         master_gain: 1.0,
         master_current: 0.0,
         position: 0,
@@ -690,6 +793,7 @@ impl Engine {
             if let (true, Some((a, b))) = (self.playing && self.counting == 0, self.loop_range) {
                 if self.position == b {
                     self.position = a;
+                    self.release_all_notes();
                 }
             }
         }
@@ -702,10 +806,22 @@ impl Engine {
     }
 
     fn give_back(&mut self, sample: Arc<Sample>) {
-        if let Err(rtrb::PushError::Full(sample)) = self.returned.push(sample) {
+        self.discard(Garbage::Sample(sample));
+    }
+
+    fn discard(&mut self, g: Garbage) {
+        if let Err(rtrb::PushError::Full(g)) = self.returned.push(g) {
             // Never free on the audio thread: leak instead, and say so.
-            std::mem::forget(sample);
+            std::mem::forget(g);
             self.status.leaked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn release_all_notes(&mut self) {
+        for t in &mut self.tracks {
+            if t.instrument {
+                t.synth.release_all();
+            }
         }
     }
 
@@ -726,7 +842,10 @@ impl Engine {
                     self.playing = false;
                     self.counting = 0;
                 }
-                Command::Seek(at) => self.position = at,
+                Command::Seek(at) => {
+                    self.position = at;
+                    self.release_all_notes();
+                }
                 Command::SetMasterGain(g) => self.master_gain = g.max(0.0),
                 Command::SetTrackGain { track, gain } => match self.tracks.get_mut(track) {
                     Some(t) => t.gain = gain.max(0.0),
@@ -830,10 +949,78 @@ impl Engine {
                 },
                 Command::SetReverb(s) => self.reverb.set(&s),
                 Command::SetDelay(s) => self.delay.set(&s),
+                Command::AddMidiClip { track, clip } => {
+                    let room = self
+                        .tracks
+                        .get(track)
+                        .is_some_and(|t| t.midi.len() < t.midi.capacity());
+                    if room {
+                        self.tracks[track].midi.push(clip); // within capacity
+                    } else {
+                        self.refuse();
+                        self.discard(Garbage::Notes(clip.notes));
+                    }
+                }
+                Command::RemoveMidiClip { track, id } => {
+                    let found = self
+                        .tracks
+                        .get(track)
+                        .and_then(|t| t.midi.iter().position(|c| c.id == id));
+                    match found {
+                        Some(i) => {
+                            let clip = self.tracks[track].midi.swap_remove(i);
+                            self.discard(Garbage::Notes(clip.notes));
+                        }
+                        None => self.refuse(),
+                    }
+                }
+                Command::MoveMidiClip { track, id, start } => {
+                    match self
+                        .tracks
+                        .get_mut(track)
+                        .and_then(|t| t.midi.iter_mut().find(|c| c.id == id))
+                    {
+                        Some(c) => c.start = start,
+                        None => self.refuse(),
+                    }
+                }
+                Command::SetInstrument { track, synth } => match self.tracks.get_mut(track) {
+                    Some(t) => match synth {
+                        Some(s) => {
+                            t.instrument = true;
+                            t.synth.set(&s);
+                        }
+                        None => {
+                            t.instrument = false;
+                            t.synth.release_all();
+                        }
+                    },
+                    None => self.refuse(),
+                },
+                Command::NoteOn {
+                    track,
+                    pitch,
+                    velocity,
+                } => match self.tracks.get_mut(track) {
+                    // Heard only on a track that is listening (armed, or monitoring In).
+                    Some(t) if t.instrument && pitch < 128 => {
+                        if t.monitoring() {
+                            t.synth.note_on(pitch, velocity);
+                        }
+                    }
+                    _ => self.refuse(),
+                },
+                Command::NoteOff { track, pitch } => match self.tracks.get_mut(track) {
+                    Some(t) if t.instrument => t.synth.note_off(pitch),
+                    _ => self.refuse(),
+                },
                 Command::RemoveAllClips => {
                     for t in 0..self.tracks.len() {
                         while let Some(clip) = self.tracks[t].clips.pop() {
                             self.give_back(clip.sample);
+                        }
+                        while let Some(clip) = self.tracks[t].midi.pop() {
+                            self.discard(Garbage::Notes(clip.notes));
                         }
                     }
                 }
@@ -885,6 +1072,10 @@ impl Engine {
         // Rolling: playing and past any count-in. Clips, recording and the playhead need it.
         let counting = self.playing && self.counting > 0;
         let rolling = self.playing && !counting;
+        if self.was_rolling && !rolling {
+            self.release_all_notes();
+        }
+        self.was_rolling = rolling;
 
         if rolling && self.recording {
             for ti in 0..self.tracks.len() {
@@ -908,7 +1099,8 @@ impl Engine {
         for (ti, track) in self.tracks.iter_mut().enumerate() {
             let allowed = !track.mute && (!any_solo || track.solo);
             let monitoring = track.monitoring();
-            let audible = allowed && (rolling || monitoring);
+            let ringing = track.instrument && track.synth.active();
+            let audible = allowed && (rolling || monitoring || ringing);
             let target = if audible {
                 pan_gains(track.gain, track.pan)
             } else {
@@ -927,6 +1119,33 @@ impl Engine {
                 for clip in &track.clips {
                     any |= dsp::mix_clip(clip, from, sl, sr);
                 }
+            }
+            if track.instrument {
+                let events = &mut self.events;
+                events.clear();
+                if rolling {
+                    for clip in &track.midi {
+                        if !note_events(clip, from, n, events) {
+                            self.status.refused.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                // In time order; at the same frame a note ends before one starts.
+                events.sort_unstable_by_key(|e| (e.at, e.on));
+                let mut pos = 0;
+                for e in events.iter() {
+                    let at = e.at as usize;
+                    if at > pos {
+                        any |= track.synth.process(&mut sl[pos..at], &mut sr[pos..at]);
+                        pos = at;
+                    }
+                    if e.on {
+                        track.synth.note_on(e.pitch, e.velocity);
+                    } else {
+                        track.synth.note_off(e.pitch);
+                    }
+                }
+                any |= track.synth.process(&mut sl[pos..], &mut sr[pos..]);
             }
             if monitoring {
                 if let Some((l, r)) = track
@@ -1029,6 +1248,37 @@ impl Engine {
             self.counting -= n as u64;
         }
     }
+}
+
+/// Adds the note starts and ends of `clip` that fall in the block starting at timeline frame
+/// `from` (n frames). Returns false if some didn't fit.
+fn note_events(clip: &MidiClip, from: u64, n: usize, events: &mut Vec<NoteEvent>) -> bool {
+    let to = from + n as u64;
+    if clip.start >= to || clip.start + clip.len <= from {
+        return true;
+    }
+    let end = clip.start + clip.len;
+    for note in clip.notes.as_slice() {
+        let on = clip.start + note.start;
+        if on >= end || on >= to {
+            break; // sorted by start: nothing later can start or end in this block
+        }
+        let off = (on + note.len).min(end);
+        for (t, is_on) in [(on, true), (off, false)] {
+            if t >= from && t < to {
+                if events.len() == events.capacity() {
+                    return false;
+                }
+                events.push(NoteEvent {
+                    at: (t - from) as u32,
+                    on: is_on,
+                    pitch: note.pitch,
+                    velocity: note.velocity,
+                });
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]

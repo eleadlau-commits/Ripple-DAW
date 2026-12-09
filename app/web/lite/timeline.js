@@ -166,7 +166,7 @@ export class Timeline {
     this.rect(x0, top, x1, top + head, col);
     const r = this.rows.get(c.media);
     const wave = r && c.length > 0 ? [r.row, c.offset / c.length, (c.offset + c.len) / c.length, r.count] : null;
-    this.rect(x0, top + head, x1, bottom, wave ? col : rgb(color, alpha * 0.3), wave);
+    this.rect(x0, top + head, x1, bottom, wave ? col : rgb(color, alpha * (c.midi ? 0.55 : 0.3)), wave);
   }
 
   // Draws one frame. scene: { view, tracks, clips (as they should look now, drags applied),
@@ -255,6 +255,7 @@ export class Timeline {
         this.rect(xa + (xb - xa) * i / steps, top, xa + (xb - xa) * (i + 1) / steps, top + h, C.fade);
       }
     };
+    if (c.midi) this.drawNotes(c, x0, x1, top, bottom, alpha * (on ? 1 : 0.35));
     if (c.fadeIn > 0) wedge(x0, v.x(c.at + c.fadeIn), true);
     if (c.fadeOut > 0) wedge(v.x(c.at + c.len - c.fadeOut), x1, false);
     if (s.selected?.has(c.id)) {
@@ -267,6 +268,25 @@ export class Timeline {
         this.rect(hi - 4, t, hi + 4, t + 8, C.handle);
         this.rect(ho - 4, t, ho + 4, t + 8, C.handle);
       }
+    }
+  }
+
+  // A MIDI clip's notes as small bars, its own pitch range filling the body.
+  drawNotes(c, x0, x1, top, bottom, alpha) {
+    if (!c.notes.length) return;
+    let lo = 127, hi = 0;
+    for (const n of c.notes) { lo = Math.min(lo, n.p); hi = Math.max(hi, n.p); }
+    const pad = Math.max(0, 12 - (hi - lo)) / 2;
+    lo -= pad; hi += pad;
+    const rows = hi - lo + 1;
+    const h = (bottom - top - 4) / rows;
+    const col = [0.02, 0.03, 0.05, 0.8 * alpha];
+    const px = (x1 - x0) / c.len;
+    for (const n of c.notes) {
+      const xa = x0 + n.t * px, xb = Math.max(xa + 2, x0 + (n.t + n.d) * px - 1);
+      if (xb < 0) continue;
+      const y = bottom - 2 - (n.p - lo + 1) * h;
+      this.rect(xa, y, Math.min(xb, x1), y + Math.max(2, h - 1), col);
     }
   }
 

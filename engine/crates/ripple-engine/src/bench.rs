@@ -2,7 +2,7 @@
 //! test (the CI gate) and the `bench` example (a readable report).
 
 use crate::fx::{CompSettings, EqSettings};
-use crate::{new, Clip, Command, Config, Engine, Sample, SAMPLE_RATE};
+use crate::{new, Clip, Command, Config, Engine, MidiClip, Note, Notes, Sample, SAMPLE_RATE};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -108,6 +108,77 @@ pub fn run_with(tracks: usize, clips: usize, block: usize, blocks: usize, effect
     for _ in 0..blocks {
         let t0 = Instant::now();
         engine.process(&mut left, &mut right);
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        total += us;
+        worst = worst.max(us);
+        sink += left[block / 2];
+    }
+    std::hint::black_box(sink);
+    Report {
+        tracks,
+        block,
+        mean_us: total / blocks as f64,
+        worst_us: worst,
+        budget_us: block as f64 / SAMPLE_RATE as f64 * 1e6,
+    }
+}
+
+/// Instrument tracks: each plays the built-in synth with `voices` notes held at once (a long
+/// chord, so every voice sounds the whole time), then times `blocks` blocks of `block` frames.
+pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> Report {
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 4 + 16,
+        record_buffer: 4096,
+    });
+    for t in 0..tracks {
+        let notes = (0..voices)
+            .map(|i| Note {
+                start: 0,
+                len: SAMPLE_RATE as u64 * 600,
+                pitch: 36 + (i * 5 % 48) as u8,
+                velocity: 0.8,
+            })
+            .collect();
+        ctl.send(Command::SetInstrument {
+            track: t,
+            synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::AddMidiClip {
+            track: t,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: SAMPLE_RATE as u64 * 600,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+fn time(
+    engine: &mut Engine,
+    tracks: usize,
+    block: usize,
+    blocks: usize,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> Report {
+    let mut total = 0.0;
+    let mut worst = 0.0f64;
+    let mut sink = 0.0f32;
+    for _ in 0..blocks {
+        let t0 = Instant::now();
+        engine.process(left, right);
         let us = t0.elapsed().as_secs_f64() * 1e6;
         total += us;
         worst = worst.max(us);

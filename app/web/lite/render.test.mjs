@@ -73,3 +73,18 @@ test('the export runs the effects: a send to the delay echoes on the song tempo'
   assert.equal(left[11_000], 0);
   assert.ok(Math.abs(left[12_050] - 0.25) < 1e-3, `echo ${left[12_050]}`);
 });
+
+test('the export plays MIDI clips through the synth', async () => {
+  const { synthOf } = await import('../../../core/lite.js');
+  const job = {
+    tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false, instrument: synthOf({ gain: 0 }) }],
+    samples: [], clips: [],
+    midi: [{ track: 0, start: 4800, len: 24000, notes: [[0, 9600, 57, 0.8]] }],
+    master: 1, start: 0, end: 48000,
+  };
+  const { left } = render(wasm, job);
+  const peak = (a, b) => left.subarray(a, b).reduce((m, x) => Math.max(m, Math.abs(x)), 0);
+  assert.equal(peak(0, 4800), 0, 'silent before the clip');
+  assert.ok(peak(5000, 14000) > 0.05, 'the note');
+  assert.ok(peak(40000, 48000) < 1e-3, 'released');
+});

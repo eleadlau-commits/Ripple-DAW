@@ -19,6 +19,24 @@ fn main() {
         );
         report(effects);
     }
+    println!("instrument tracks, the built-in synth with 8 voices each:");
+    for &block in &[64, 128, 256] {
+        for &tracks in &[8, 32, 64] {
+            print(bench::run_synth(tracks, 8, block, 1000));
+        }
+    }
+}
+
+fn print(r: bench::Report) {
+    println!(
+        "{:>7} {:>6} {:>10.1} {:>10.1} {:>7.1}% {:>7.1}%",
+        r.tracks,
+        r.block,
+        r.mean_us,
+        r.worst_us,
+        r.load() * 100.0,
+        r.worst_load() * 100.0
+    );
 }
 
 fn report(effects: bool) {

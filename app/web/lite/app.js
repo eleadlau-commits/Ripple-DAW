@@ -7,6 +7,8 @@ import { View, RULER_H, LOOP_H, snap, barBeat, clock, grab, boxed, beatSeconds, 
 import { Commands } from './commands.js';
 import { knob, dbText, panText } from './knob.js';
 import { createDevices } from './devices.js';
+import { createPianoRoll } from './pianoroll.js';
+import { createMidiInput } from './midi-input.js';
 import { usesReturns } from './mixwasm.js';
 import * as handoff from './handoff.js';
 import * as L from '../../../core/lite.js';
@@ -48,6 +50,7 @@ song.onChange(() => {
   document.title = `${song.dirty ? '• ' : ''}${song.room?.title || 'Untitled'} · Ripple Lite`;
   renderHeads();
   devices.render();
+  roll.refresh();
   renderBin();
   $('master-vol').textContent = dbText(Math.max(-70, L.toDb(L.masterOf(song.room).gain)));
   loadWaveforms();
@@ -62,6 +65,52 @@ async function loadWaveforms() {
 
 const change = (label, fn) => song.change(label, fn);
 const devices = createDevices({ root: $('devices'), song, engine, change, ui });
+const roll = createPianoRoll({ root: $('roll'), song, change, ui, onClose: closeRoll });
+new ResizeObserver(() => { if (roll.id) roll.resize(); }).observe($('roll'));
+const midi = createMidiInput({
+  engine,
+  // Live notes go to the armed instrument tracks, or else the selected one if it is an instrument.
+  targets: () => {
+    const armed = [...ui.armed].filter((l) => ui.tracks[l]?.instrument);
+    return armed.length ? armed : [];
+  },
+  now: () => engine.position() / RATE,
+  onChange: (m) => {
+    const el = $('midi-status');
+    el.textContent = m.computer ? `Keys C${Math.floor(m.octave / 12) - 1} · vel ${m.velocity}` : m.devices ? `MIDI ${m.devices}` : '';
+    el.classList.toggle('on', m.computer);
+  },
+});
+
+function openRoll(id) {
+  document.body.classList.add('roll-open');
+  $('roll').hidden = false;
+  roll.open(id);
+}
+
+function closeRoll() {
+  roll.close();
+  document.body.classList.remove('roll-open');
+  $('roll').hidden = true;
+}
+
+// A new MIDI clip of one bar at `t` on `lane`; the track becomes an instrument track if it isn't.
+async function newMidiClip(lane = ui.lane, t = engine.position() / RATE) {
+  const tempo = song.tempo();
+  const at = snap(t, tempo, view.pps, ui.gridPx);
+  const len = barSeconds(tempo);
+  const made = await change('New MIDI clip', (w, r) => {
+    if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
+    return L.addMidiClip(w, r, { lane, at: Math.max(0, at), len });
+  });
+  if (made) { selectOnly(made.id); openRoll(made.id); }
+}
+
+async function toggleInstrument(lane = ui.lane) {
+  const t = ui.tracks[lane];
+  if (!t) return;
+  await change(t.instrument ? 'Audio track' : 'Instrument track', (w, r) => L.setTrack(w, r, lane, { instrument: t.instrument ? null : L.synthOf(null) }));
+}
 
 // ---- Layout ----
 
@@ -99,6 +148,7 @@ function renderHeads() {
     row.querySelector('.swatch').style.background = t.color;
     const name = row.querySelector('.name');
     name.textContent = t.name;
+    if (t.instrument) { const k = document.createElement('span'); k.className = 'kind'; k.textContent = '♪'; k.title = 'Instrument track: the built-in synth'; name.append(k); }
     name.title = 'Double-click to rename';
     name.ondblclick = () => rename(t, name);
     const [arm, mute, solo] = row.querySelectorAll('button');
@@ -195,6 +245,8 @@ function frame() {
   const s = engine.status;
   for (let i = 0; i < meters.length; i++) if (meters[i]) meters[i].style.transform = `scaleX(${Math.min(1, (s.peaks[i] || 0) * 1.4)})`;
   devices.meter(s);
+  ui.playhead = pos;
+  if (roll.id && ui.playing) roll.draw();
   $('master').firstChild.style.transform = `scaleX(${Math.min(1, Math.max(s.master[0], s.master[1]))})`;
   requestAnimationFrame(frame);
 }
@@ -302,7 +354,7 @@ ink.addEventListener('pointerdown', (e) => {
     return;
   }
   const g = grab(ui.clips, view, x, y);
-  if (!g) return startDrag('box', null, x, y, e);
+  if (!g) { roll.blur(); return startDrag('box', null, x, y, e); }
   const c = g.clip;
   if (e.shiftKey && g.part === 'body' && !(e.altKey)) {
     // Shift-click adds or removes a clip from the selection.
@@ -312,7 +364,21 @@ ink.addEventListener('pointerdown', (e) => {
   }
   if (!ui.sel.has(c.id)) selectOnly(c.id);
   selectLane(c.lane);
-  startDrag(g.part === 'body' ? 'move' : g.part, c, x, y, e);
+  roll.blur();
+  // MIDI clips have no fades: their fade handles move the clip.
+  const part = c.midi && (g.part === 'fadeIn' || g.part === 'fadeOut') ? 'body' : g.part;
+  startDrag(part === 'body' ? 'move' : part, c, x, y, e);
+});
+
+// Double-click: a MIDI clip opens in the piano roll; empty space on an instrument track makes one.
+ink.addEventListener('dblclick', (e) => {
+  const { x, y } = local(e);
+  if (y < RULER_H) return;
+  const g = grab(ui.clips, view, x, y);
+  if (g?.clip.midi) return openRoll(g.clip.id);
+  if (g) return;
+  const lane = view.lane(y);
+  if (ui.tracks[lane]?.instrument) newMidiClip(lane, view.time(x));
 });
 
 ink.addEventListener('pointermove', (e) => {
@@ -412,6 +478,12 @@ async function toggleArm(lane) {
   if (ui.armed.has(lane)) {
     ui.armed.delete(lane);
     engine.arm(lane, false);
+  } else if (ui.tracks[lane]?.instrument) {
+    // An instrument track listens to the MIDI keyboard (and the computer keyboard, K).
+    await midi.connect();
+    engine.arm(lane, true);
+    ui.armed.add(lane);
+    if (!midi.state.devices && !midi.state.computer) toast('No MIDI keyboard found: Ctrl+Shift+K plays notes on the computer keyboard');
   } else {
     try {
       await engine.openInput();
@@ -434,6 +506,7 @@ async function record() {
   if (!ui.armed.size) await toggleArm(ui.lane);
   if (!ui.armed.size) return;
   ui.recording = { from: engine.position() / RATE };
+  midi.startRecording();
   engine.record(true);
   $('rec').classList.add('on');
   if (!ui.playing) await playStop();
@@ -441,7 +514,18 @@ async function record() {
 
 async function endRecording() {
   engine.record(false);
+  const from = ui.recording?.from ?? 0;
   ui.recording = null;
+  // Notes played on armed instrument tracks become a MIDI clip on each.
+  const to = engine.position() / RATE;
+  const played = midi.stopRecording(from, to);
+  const lanes = [...ui.armed].filter((l) => ui.tracks[l]?.instrument);
+  if (played.length && lanes.length && to > from) {
+    const beat = beatSeconds(song.tempo());
+    const notes = played.map((n) => ({ p: n.p, t: n.t / beat, d: n.d / beat, v: n.v }));
+    const made = await change('Record MIDI', (w, r) => lanes.map((lane) => L.addMidiClip(w, r, { lane, at: from, len: to - from, name: 'Recorded', notes })));
+    if (made?.length) { ui.sel = new Set(made.map((c) => c.id)); toast(`Recorded ${played.length} notes`); }
+  }
   $('rec').classList.remove('on');
   const { takes, dropped } = await engine.takes();
   if (dropped) toast(`${dropped} blocks of the recording were lost`);
@@ -476,7 +560,7 @@ async function runExport() {
   const l = song.loop();
   // The whole song keeps 3 s after the last clip when anything is sent to a return: the
   // reverb's and the delay's tails.
-  const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) ? 3 : 0;
+  const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) ? 3 : ui.tracks.some((t) => t.instrument) ? 1 : 0;
   const [start, end] = $('export-range').value === 'loop' ? [l.start, l.end] : [0, L.endOf(ui.clips) + tail];
   if (!(end > start)) return toast('Nothing to export yet');
   $('export-go').disabled = true;
@@ -663,7 +747,7 @@ add({ id: 'record', name: 'Record (again to punch out)', keys: ['R', 'F9'], run:
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
-add({ id: 'bin', name: 'Send the selected clips to the bin', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Send to bin', (w) => { for (const id of ids) M.updateItem(w, id, { at: null }); }); } });
+add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Delete clips', (w) => { for (const id of ids) L.removeClip(w, id); }); } });
 add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); } });
 add({ id: 'select-all', name: 'Select every clip', keys: ['Ctrl+A'], run: () => { ui.sel = new Set(ui.clips.map((c) => c.id)); } });
 add({ id: 'split', name: 'Split at the playhead', keys: ['Ctrl+E'], run: split });
@@ -681,6 +765,10 @@ add({ id: 'snap', name: 'Snap to grid on or off', keys: ['Ctrl+4', 'Alt+4'], run
 add({ id: 'palette', name: 'Show all commands', keys: ['Ctrl+K'], run: () => openPalette() });
 add({ id: 'export', name: 'Export audio…', keys: ['Ctrl+Shift+R'], run: openExport });
 add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run: toggleDevices });
+add({ id: 'midi-clip', name: 'New MIDI clip at the playhead (one bar)', keys: ['Ctrl+Shift+M'], run: () => newMidiClip() });
+add({ id: 'instrument', name: 'Instrument track or audio track (selected track)', keys: ['Ctrl+Shift+T'], run: () => toggleInstrument() });
+add({ id: 'computer-midi', name: 'Computer MIDI keyboard on or off', keys: ['Ctrl+Shift+K'], run: () => { midi.setComputer(!midi.state.computer); toast(midi.state.computer ? 'The computer keyboard plays notes: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity. Ctrl+Shift+K turns it off' : 'Computer keyboard off'); } });
+add({ id: 'piano-roll', name: 'Open the selected MIDI clip in the piano roll', keys: ['Ctrl+Shift+E'], when: () => ui.clips.some((c) => c.midi && ui.sel.has(c.id)), run: () => openRoll(ui.clips.find((c) => c.midi && ui.sel.has(c.id)).id) });
 add({ id: 'eq', name: 'EQ on or off (selected track)', keys: ['Ctrl+Alt+E'], run: () => toggleFx('eq', 'EQ on/off') });
 add({ id: 'comp', name: 'Compressor on or off (selected track)', keys: ['Ctrl+Alt+C'], run: () => toggleFx('comp', 'Compressor on/off') });
 
@@ -688,8 +776,11 @@ document.addEventListener('keydown', (e) => {
   if (e.target.closest?.('input') && e.target !== $('palette-input')) return;
   if (!$('palette').hidden || !$('export-box').hidden) return;
   lastKey = e;
+  if (roll.key(e)) { e.preventDefault(); return; }
+  if (midi.key(e, true)) { e.preventDefault(); return; }
   if (commands.key(e)) e.preventDefault();
 });
+document.addEventListener('keyup', (e) => { if (midi.key(e, false)) e.preventDefault(); });
 
 $('play').onclick = playStop;
 $('rec').onclick = () => commands.run('record');
