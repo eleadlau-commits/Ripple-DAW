@@ -799,6 +799,54 @@ pub extern "C" fn rl_note_off(track: u32, pitch: u32) -> i32 {
     })
 }
 
+// ---- Warping (in a worker, not on the audio thread; no rl_init needed) ----
+
+thread_local! {
+    /// Planar stereo in for rl_stretch / rl_detect_tempo, and the stretched result.
+    static WARP: RefCell<(Vec<f32>, [Vec<f32>; 2])> = const { RefCell::new((Vec::new(), [Vec::new(), Vec::new()])) };
+}
+
+/// Room for `frames` of planar stereo (left, then right) to stretch or measure.
+#[no_mangle]
+pub extern "C" fn rl_warp_in(frames: u32) -> usize {
+    WARP.with(|w| {
+        let mut w = w.borrow_mut();
+        w.0.clear();
+        w.0.resize(frames as usize * 2, 0.0);
+        w.0.as_mut_ptr() as usize
+    })
+}
+
+/// Stretches what was written at `rl_warp_in` by `factor`, keeping the pitch. Returns the new
+/// length in frames; read it at `rl_warp_out(0|1)`.
+#[no_mangle]
+pub extern "C" fn rl_stretch(factor: f64) -> u32 {
+    WARP.with(|w| {
+        let mut w = w.borrow_mut();
+        let n = w.0.len() / 2;
+        let (l, r) = ripple_engine::stretch::stretch(&w.0[..n], &w.0[n..], factor);
+        let frames = l.len() as u32;
+        w.1 = [l, r];
+        frames
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_warp_out(channel: u32) -> usize {
+    WARP.with(|w| w.borrow().1[channel.min(1) as usize].as_ptr() as usize)
+}
+
+/// The tempo of what was written at `rl_warp_in`, in bpm, or 0 when it has no clear beat.
+#[no_mangle]
+pub extern "C" fn rl_detect_tempo() -> f32 {
+    WARP.with(|w| {
+        let w = w.borrow();
+        let n = w.0.len() / 2;
+        ripple_engine::stretch::detect_tempo(&w.0[..n], &w.0[n..], ripple_engine::SAMPLE_RATE)
+            .unwrap_or(0.0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,5 +942,15 @@ mod tests {
         assert_eq!(rl_instrument_off(2), 0);
         assert_eq!(rl_note_on(2, 60, 1.0), 0);
         assert_eq!(rl_note_off(2, 60), 0);
+
+        // Warping: twice as long.
+        // SAFETY: rl_warp_in gives two channels of 4800 frames.
+        let p = unsafe { std::slice::from_raw_parts_mut(rl_warp_in(4800) as *mut f32, 9600) };
+        p.fill(0.25);
+        assert_eq!(rl_stretch(2.0), 9600);
+        // SAFETY: the result holds 9600 frames.
+        let out = unsafe { std::slice::from_raw_parts(rl_warp_out(1) as *const f32, 9600) };
+        assert!((out[4800] - 0.25).abs() < 1e-3);
+        assert_eq!(rl_detect_tempo(), 0.0, "too short");
     }
 }

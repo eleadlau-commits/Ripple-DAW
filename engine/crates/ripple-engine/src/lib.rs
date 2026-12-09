@@ -20,6 +20,7 @@
 pub mod bench;
 mod dsp;
 pub mod fx;
+pub mod stretch;
 pub mod synth;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

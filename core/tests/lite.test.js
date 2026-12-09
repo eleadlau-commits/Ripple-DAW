@@ -254,3 +254,24 @@ test('instrument tracks keep the synth settings that differ', () => {
   assert.equal(t.instrument.amp.release, 250);
   assert.equal(L.synthOf({ osc1: 'noise' }).osc1, 'saw');
 });
+
+test('a warped recording follows the song tempo; trims stay in its own seconds', () => {
+  const { w, room, a } = song();
+  L.setTempo(w, room.id, { bpm: 120 });
+  L.setWarp(w, a.id, { on: true, bpm: 120 });
+  let c = L.clipsOf(w, room.id).find((x) => x.id === a.id);
+  assert.equal(c.len, 10);
+  assert.equal(c.stretch, 1);
+  L.setTempo(w, room.id, { bpm: 60 }); // half the speed: twice as long
+  c = L.clipsOf(w, room.id).find((x) => x.id === a.id);
+  assert.equal(c.stretch, 2);
+  assert.equal(c.len, 20);
+  assert.equal(c.length, 20);
+  L.resizeClip(w, a.id, 'end', c.at + 8);
+  assert.deepEqual(a.trim, { start: 0, end: 4 }, 'eight seconds on the time scale are four of the recording');
+  const right = L.splitClip(w, a.id, c.at + 2, 9);
+  assert.deepEqual(right.trim, { start: 1, end: 4 });
+  L.setWarp(w, a.id, { on: false });
+  assert.equal(L.clipsOf(w, room.id).find((x) => x.id === a.id).len, 1);
+  assert.equal(L.warpOf(a).bpm, 120, 'the recorded tempo is kept');
+});
