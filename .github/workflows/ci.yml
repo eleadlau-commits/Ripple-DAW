@@ -142,8 +142,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="build-${{ github.run_number }}"
+          hash=$(sha256sum dist/ripple-host.exe | cut -d' ' -f1)
           sha="${{ github.sha }}"
           gh release create "$tag" dist/ripple-host.exe dist/ripple-lite-web.zip \
             --repo "${{ github.repository }}" --target "$sha" --latest \
             --title "Ripple Lite build ${{ github.run_number }}" \
-            --notes "Built from ${sha:0:7}. ripple-host.exe: the Windows engine host (ASIO). ripple-lite-web.zip: the browser app; serve the folder and open app/web/."
+            --notes "Built from ${sha:0:7}. ripple-host.exe: the Windows engine host (ASIO). ripple-lite-web.zip: the browser app; serve the folder and open app/web/. SHA-256 of ripple-host.exe: $hash"

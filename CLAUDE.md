@@ -34,6 +34,6 @@ export WAV, FLAC, MP3.
    --workspace` pass before handing over. For the browser: `scripts/build-web.sh`, then
    `node app/web/worklet.test.mjs`, `node --test core/tests/*.test.js app/web/lite/view.test.mjs`
    and `node scripts/check-lite.cjs` (serve the repo root on :8765 first).
+5. Branches are `claude/<what>`; never push straight to `main`.
 6. `core/model.js` and `core/bundle.js` are Flowstate's own files, copied verbatim: change them in
    the `DAW` repo and copy them over. Lite's own song fields and helpers live in `core/lite.js`.
-5. Branches are `claude/<what>`; never push straight to `main`.
