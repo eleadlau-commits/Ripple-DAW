@@ -1,0 +1,120 @@
+//! The audio thread must never touch the allocator. This test counts every allocation and free
+//! made while `process` runs, with commands of every kind arriving between blocks.
+
+use ripple_engine::{new, Clip, Command, Config, Sample};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::Arc;
+
+struct Counting;
+
+thread_local! {
+    static WATCHING: Cell<bool> = const { Cell::new(false) };
+    static CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn note() {
+    // try_with: the thread-locals may be gone while a thread shuts down.
+    let _ = WATCHING.try_with(|w| {
+        if w.get() {
+            let _ = CALLS.try_with(|c| c.set(c.get() + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note();
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        note();
+        System.dealloc(ptr, layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        note();
+        System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+fn watched<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    CALLS.with(|c| c.set(0));
+    WATCHING.with(|w| w.set(true));
+    let r = f();
+    WATCHING.with(|w| w.set(false));
+    (r, CALLS.with(|c| c.get()))
+}
+
+#[test]
+fn process_never_allocates_or_frees() {
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 8,
+        clips_per_track: 8,
+        queue: 256,
+    });
+    let sample = Arc::new(Sample::new(vec![0.25; 48_000], vec![0.25; 48_000]));
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut total = 0;
+
+    for round in 0..200u32 {
+        let track = (round % 8) as usize;
+        // Commands of every kind, including ones the engine must refuse.
+        ctl.send(Command::AddClip {
+            track,
+            clip: Clip::whole(round, (round as u64) * 100, sample.clone()),
+        })
+        .unwrap();
+        ctl.send(Command::MoveClip {
+            track,
+            id: round,
+            start: 50,
+        })
+        .unwrap();
+        ctl.send(Command::SetTrackGain {
+            track,
+            gain: 0.5 + (round % 3) as f32 * 0.25,
+        })
+        .unwrap();
+        ctl.send(Command::SetTrackPan { track, pan: -0.5 }).unwrap();
+        ctl.send(Command::SetTrackMute {
+            track,
+            mute: round % 5 == 0,
+        })
+        .unwrap();
+        ctl.send(Command::SetTrackSolo {
+            track,
+            solo: round % 7 == 0,
+        })
+        .unwrap();
+        ctl.send(Command::AddClip {
+            track: 1000,
+            clip: Clip::whole(0, 0, sample.clone()),
+        })
+        .unwrap();
+        if round % 3 == 0 {
+            ctl.send(Command::RemoveClip { track, id: round }).unwrap();
+        }
+        if round % 50 == 49 {
+            ctl.send(Command::RemoveAllClips).unwrap();
+        }
+        if round == 1 {
+            ctl.send(Command::Play).unwrap();
+        }
+        if round % 40 == 0 {
+            ctl.send(Command::Seek(0)).unwrap();
+        }
+        // Odd block sizes, including one larger than max_block.
+        let n = [128, 64, 512, 1, 333][round as usize % 5];
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        ctl.collect(); // freeing happens here, outside the watched call
+    }
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert!(ctl.status().refused() > 0, "the refusal path was exercised");
+    assert_eq!(ctl.status().leaked(), 0);
+}

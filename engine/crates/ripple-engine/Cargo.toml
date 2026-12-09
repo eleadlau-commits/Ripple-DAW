@@ -1,0 +1,9 @@
+[package]
+name = "ripple-engine"
+description = "Ripple Lite's real-time audio engine: tracks, clips, transport, mixing. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rtrb = "0.3"
