@@ -154,3 +154,9 @@ button.plug-edit { font-size: 11px; padding: 1px 6px; }
 button.plug-choice { text-align: left; font-size: 12px; padding: 3px 8px; }
 .dev-note { opacity: 0.65; max-width: 220px; }
 .plug-params { max-width: 420px; }
+
+/* Automation */
+.knob.auto { color: #ff8c96; border-color: #5a2a31; cursor: default; }
+.knob.auto::before { content: ''; display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: #ff5c6c; margin-right: 4px; vertical-align: 1px; }
+select.auto-param { position: absolute; right: 6px; bottom: 4px; font: 600 10px system-ui, sans-serif; color: #ff8c96; background: #0d0f14; border: 1px solid #5a2a31; border-radius: 4px; padding: 0 2px; }
+.automation .head { position: relative; }

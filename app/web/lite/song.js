@@ -42,6 +42,7 @@ export class Song {
     this.pluginPlaced = new Map(); // `${lane}:${slot}` → `${path}|${cid}` as the engine holds it
     this.pluginErrors = new Map(); // `${lane}:${slot}` → why it couldn't load
     this.pluginEditors = new Set(); // `${lane}:${slot}` whose plug-in has its own window
+    this.autoPlaced = new Map(); // `${lane}:${param}` → its points as the engine holds them (JSON)
     this.undos = [];
     this.redos = [];
     this.listeners = new Set();
@@ -92,6 +93,11 @@ export class Song {
     this.pluginPlaced = new Map();
     this.pluginErrors = new Map();
     this.pluginEditors = new Set();
+    for (const key of this.autoPlaced.keys()) {
+      const [lane, param] = key.split(':').map(Number);
+      this.engine.automation(lane, param, []);
+    }
+    this.autoPlaced = new Map();
     this.undos = [];
     this.redos = [];
     this.dirty = false;
@@ -208,6 +214,14 @@ export class Song {
       this.engine.track(t.lane, t);
       this.engine.fx(t.lane, t);
       this.engine.instrument(t.lane, t.instrument);
+      for (const a of L.AUTOMATABLE) {
+        const points = t.automation[a.key] || [];
+        const key = `${t.lane}:${a.param}`, sig = JSON.stringify(points);
+        if ((this.autoPlaced.get(key) ?? '[]') === sig) continue;
+        if (points.length) this.autoPlaced.set(key, sig);
+        else this.autoPlaced.delete(key);
+        this.engine.automation(t.lane, a.param, points.map(([s, v]) => [Math.round(s * RATE), v]));
+      }
     }
     if (this.engine.native) await this.syncPlugins();
     this.engine.returns(L.returnsOf(this.room));
@@ -371,9 +385,12 @@ export class Song {
       track: c.lane, start: Math.round(c.at * RATE), len: Math.round(c.len * RATE),
       notes: c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]),
     }));
+    const automation = this.tracks().flatMap((t) => L.AUTOMATABLE.filter((a) => t.automation[a.key]).map((a) => ({
+      track: t.lane, param: a.param, points: t.automation[a.key].map(([s, v]) => [Math.round(s * RATE), v]),
+    })));
     const tempo = this.tempo();
     return {
-      tracks, samples, clips, midi, master: L.masterOf(this.room).gain, returns: L.returnsOf(this.room),
+      tracks, samples, clips, midi, automation, master: L.masterOf(this.room).gain, returns: L.returnsOf(this.room),
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
       start: Math.round(start * RATE), end: Math.round(end * RATE),
     };

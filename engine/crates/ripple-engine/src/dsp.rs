@@ -18,6 +18,23 @@ pub fn pan_gains(gain: f32, pan: f32) -> [f32; 2] {
     [gain * theta.cos(), gain * theta.sin()]
 }
 
+/// An envelope's value at `frame`: straight lines between its points (sorted by frame), the
+/// first point's value before it and the last one's after. `None` with no points.
+pub fn envelope_at(points: &[(u64, f32)], frame: u64) -> Option<f32> {
+    let (first, last) = (points.first()?, points.last()?);
+    if frame <= first.0 {
+        return Some(first.1);
+    }
+    if frame >= last.0 {
+        return Some(last.1);
+    }
+    // The first point past `frame`; there is one before it, since frame > first.0.
+    let i = points.partition_point(|p| p.0 <= frame);
+    let (a, b) = (points[i - 1], points[i]);
+    let t = (frame - a.0) as f64 / (b.0 - a.0) as f64;
+    Some(a.1 + (b.1 - a.1) * t as f32)
+}
+
 /// Adds the part of `clip` that sounds in the block starting at timeline frame `from` into
 /// `left` and `right`. Returns whether anything sounded.
 pub(crate) fn mix_clip(clip: &Clip, from: u64, left: &mut [f32], right: &mut [f32]) -> bool {

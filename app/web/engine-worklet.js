@@ -1,4 +1,4 @@
-import { applyTrackFx, applyReturns, applyInstrument, addMidiClip } from './lite/mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, addMidiClip, setAutomation } from './lite/mixwasm.js';
 // Ripple's engine on the browser's audio thread. The page passes the WebAssembly module's bytes
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
@@ -57,6 +57,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'returns': applyReturns(w, m.list); break;
       case 'midi': addMidiClip(w, m.track, m.clip, m.start, m.len, m.notes); break;
       case 'midiremove': w.rl_midi_clip_remove(m.track, m.clip); break;
+      case 'automation': setAutomation(w, m.track, m.param, m.points); break;
       case 'midimove': w.rl_midi_clip_move(m.track, m.clip, m.start); break;
       case 'instrument': applyInstrument(w, m.track, m.synth); break;
       case 'note': if (m.velocity > 0) w.rl_note_on(m.track, m.pitch, m.velocity); else w.rl_note_off(m.track, m.pitch); break;

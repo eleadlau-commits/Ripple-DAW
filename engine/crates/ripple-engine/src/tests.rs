@@ -1117,3 +1117,81 @@ fn transport_counts_quarter_notes_from_bar_one() {
     assert!(approx(early.quarters() as f32, -2.0));
     assert!(approx(early.bar_start() as f32, -4.0));
 }
+
+#[test]
+fn envelope_joins_points_with_lines() {
+    let p = [(100, 0.0), (200, 1.0), (300, 0.5)];
+    assert_eq!(dsp::envelope_at(&[], 5), None);
+    assert_eq!(dsp::envelope_at(&p, 0), Some(0.0));
+    assert_eq!(dsp::envelope_at(&p, 150), Some(0.5));
+    assert_eq!(dsp::envelope_at(&p, 200), Some(1.0));
+    assert_eq!(dsp::envelope_at(&p, 250), Some(0.75));
+    assert_eq!(dsp::envelope_at(&p, 999), Some(0.5));
+    // Two points on one frame: a jump, the later value from there on.
+    let jump = [(0, 0.0), (100, 0.0), (100, 1.0), (200, 1.0)];
+    assert_eq!(dsp::envelope_at(&jump, 99), Some(0.0));
+    assert_eq!(dsp::envelope_at(&jump, 100), Some(1.0));
+    let e = Envelope::new(vec![(200, 1.0), (100, 0.0), (150, f32::NAN)]);
+    assert_eq!(e.points(), &[(100, 0.0), (200, 1.0)]);
+}
+
+#[test]
+fn automation_moves_the_fader_and_pan() {
+    let (mut e, mut c) = small();
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, constant(48_000, 1.0)),
+    })
+    .unwrap();
+    // The fader rises from silence at 0 to full at 6400; the set gain (0.25) is ignored.
+    c.send(Command::SetTrackGain {
+        track: 0,
+        gain: 0.25,
+    })
+    .unwrap();
+    c.send(Command::SetAutomation {
+        track: 0,
+        param: Param::Gain,
+        envelope: Some(Arc::new(Envelope::new(vec![(0, 0.0), (6400, 1.0)]))),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 8000);
+    let g = pan_gains(1.0, 0.0)[0];
+    // Ramped across each block to the value at its end: the line itself.
+    assert!((l[3200] - 0.5 * g).abs() < 1e-3, "{}", l[3200]);
+    assert!(approx(l[7000], g), "{}", l[7000]);
+    // Hard right by automation: nothing on the left.
+    c.send(Command::SetAutomation {
+        track: 0,
+        param: Param::Pan,
+        envelope: Some(Arc::new(Envelope::new(vec![(0, 1.0)]))),
+    })
+    .unwrap();
+    let (l, r) = run(&mut e, 256);
+    assert!(
+        approx(l[200], 0.0) && approx(r[200], 1.0),
+        "{} {}",
+        l[200],
+        r[200]
+    );
+    // Taken off, the set values come back.
+    for param in [Param::Gain, Param::Pan] {
+        c.send(Command::SetAutomation {
+            track: 0,
+            param,
+            envelope: None,
+        })
+        .unwrap();
+    }
+    // A send that doesn't exist is refused (and its envelope handed back).
+    c.send(Command::SetAutomation {
+        track: 0,
+        param: Param::Send(9),
+        envelope: Some(Arc::new(Envelope::new(vec![(0, 1.0)]))),
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 256);
+    assert!(approx(l[200], 0.25 * g), "{}", l[200]);
+    assert_eq!(c.status().refused(), 1);
+}

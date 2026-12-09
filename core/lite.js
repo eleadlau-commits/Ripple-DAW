@@ -64,8 +64,89 @@ function keepBeats(world, room, was, now) {
     if (item.kind === 'memo' && item.at != null && warpOf(item).on) updateItem(world, item.id, { at: at(item.at) });
   }
   if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: ms(num(c.len, 0) * k) } : c)) });
+  if (Array.isArray(room.tracks) && room.tracks.some((t) => t?.automation)) {
+    const move = (a) => Object.fromEntries(Object.entries(a).map(([k, ps]) => [k, Array.isArray(ps) ? ps.map((p) => [at(num(p?.[0], 0)), p?.[1]]) : ps]));
+    updateRoom(world, room.id, { tracks: room.tracks.map((t) => (t?.automation ? { ...t, automation: move(t.automation) } : t)) });
+  }
   const l = loopOf(room);
   if (l.end > l.start) updateRoom(world, room.id, { loop: { start: at(l.start), end: at(l.end), on: l.on } });
+}
+
+// ---- Automation ----
+
+// What a track's automation can move: its fader, pan and sends. `param` is the engine's number.
+export const AUTOMATABLE = [
+  { key: 'gain', name: 'Volume', param: 0, min: 0, max: 4 },
+  { key: 'pan', name: 'Pan', param: 1, min: -1, max: 1 },
+  { key: 'sendA', name: 'Send A', param: 2, min: 0, max: 1 },
+  { key: 'sendB', name: 'Send B', param: 3, min: 0, max: 1 },
+];
+const AUTO_POINTS = 4000; // per envelope
+const autoInfo = (key) => AUTOMATABLE.find((a) => a.key === key);
+
+// An envelope's points, [[seconds, value], ...]: valid, in range, in time order.
+export function pointsOf(list, key) {
+  const a = autoInfo(key);
+  if (!a || !Array.isArray(list)) return [];
+  return list
+    .filter((p) => Array.isArray(p) && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
+    .map((p) => [ms(Math.max(0, Number(p[0]))), clamp(Number(p[1]), a.min, a.max)])
+    .sort((x, y) => x[0] - y[0])
+    .slice(0, AUTO_POINTS);
+}
+
+// A track's automation: { gain?, pan?, sendA?, sendB? }, only envelopes that have points.
+export function automationOf(saved) {
+  const out = {};
+  for (const { key } of AUTOMATABLE) {
+    const p = pointsOf(saved?.[key], key);
+    if (p.length) out[key] = p;
+  }
+  return out;
+}
+
+// Replaces one envelope of a track (no points: no automation).
+export function setAutomation(world, roomId, lane, key, points) {
+  const t = tracksOf(world, roomId)[lane];
+  if (!t || !autoInfo(key)) return null;
+  const automation = { ...t.automation, [key]: pointsOf(points, key) };
+  if (!automation[key].length) delete automation[key];
+  return setTrack(world, roomId, lane, { automation });
+}
+
+// An envelope's value at time t: straight lines between points, flat before and after (as the
+// engine plays it). null without points.
+export function valueAt(points, t) {
+  if (!points?.length) return null;
+  if (t <= points[0][0]) return points[0][1];
+  const last = points[points.length - 1];
+  if (t >= last[0]) return last[1];
+  let i = 1;
+  while (points[i][0] <= t) i++;
+  const [ta, va] = points[i - 1], [tb, vb] = points[i];
+  return va + ((vb - va) * (t - ta)) / (tb - ta);
+}
+
+// Where a value sits in an automation lane, 0 (bottom) to 1 (top), and back. Volume is drawn
+// in dB, -60 to +6 dB (the bottom is silence); the others are linear.
+const DB_LO = -60, DB_HI = 6;
+export function autoY(key, v) {
+  const a = autoInfo(key);
+  if (key === 'gain') return v <= 0 ? 0 : clamp((20 * Math.log10(v) - DB_LO) / (DB_HI - DB_LO), 0, 1);
+  return clamp((v - a.min) / (a.max - a.min), 0, 1);
+}
+export function autoValue(key, y) {
+  const a = autoInfo(key);
+  y = clamp(y, 0, 1);
+  if (key === 'gain') return y <= 0.002 ? 0 : 10 ** ((DB_LO + y * (DB_HI - DB_LO)) / 20);
+  return a.min + y * (a.max - a.min);
+}
+
+// A track's value of `key` with no automation (the fader, pan or send as set).
+export function staticValue(t, key) {
+  if (key === 'gain') return t.gain;
+  if (key === 'pan') return t.pan;
+  return t.sends[key === 'sendA' ? 0 : 1];
 }
 
 // ---- Effects ----
@@ -198,6 +279,7 @@ function normTrack(saved, lane) {
     comp: compOf(saved?.comp),
     instrument: saved?.instrument ? synthOf(saved.instrument) : null,
     plugins: pluginsOf(saved?.plugins),
+    automation: automationOf(saved?.automation),
   };
 }
 
@@ -228,7 +310,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'instrument', 'plugins']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'instrument', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });

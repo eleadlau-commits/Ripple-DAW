@@ -4,8 +4,8 @@
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::synth::SynthSettings;
 use ripple_engine::{
-    new, Clip, Command, Config, Input, MidiClip, Monitor, Note, NoteEvent, Notes, Plugin, Sample,
-    Slot, TrackInput, Transport,
+    new, Clip, Command, Config, Envelope, Input, MidiClip, Monitor, Note, NoteEvent, Notes, Param,
+    Plugin, Sample, Slot, TrackInput, Transport,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -307,6 +307,19 @@ fn process_never_allocates_or_frees() {
                 plugin: Some(Box::new(Plug(0))),
             })
             .unwrap();
+        }
+        // Automation: the fader, pan and a send of track 1 come and go; a bad send is refused.
+        if round % 20 == 0 {
+            let on = round % 40 == 0;
+            for param in [Param::Gain, Param::Pan, Param::Send(1), Param::Send(5)] {
+                ctl.send(Command::SetAutomation {
+                    track: 1,
+                    param,
+                    envelope: on
+                        .then(|| Arc::new(Envelope::new(vec![(0, 0.0), (2000, 1.0), (4000, 0.2)]))),
+                })
+                .unwrap();
+            }
         }
         if round == 120 {
             ctl.send(Command::Stop).unwrap();

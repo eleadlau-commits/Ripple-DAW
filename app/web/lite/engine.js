@@ -116,6 +116,8 @@ export class EngineLink {
   addMidi(track, clip, start, len, notes) { this.send({ type: 'midi', track, clip, start, len, notes }); }
   removeMidi(track, clip) { this.send({ type: 'midiremove', track, clip }); }
   moveMidi(track, clip, start) { this.send({ type: 'midimove', track, clip, start }); }
+  // param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value], ...], none to stop.
+  automation(track, param, points) { this.send({ type: 'automation', track, param, points }); }
   // The track's synth settings (core/lite.js synthOf), or null for an audio track.
   instrument(track, synth) {
     const key = JSON.stringify(synth);
