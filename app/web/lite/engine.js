@@ -11,6 +11,7 @@ export class EngineLink {
     this.ctx = null;
     this.node = null;
     this.refs = 0;
+    this.seq = 0;
     this.waiting = new Map();
     this.status = { position: 0, at: 0, playing: false, peaks: new Float32Array(tracks), master: [0, 0] };
     this.listeners = new Set();
@@ -44,10 +45,13 @@ export class EngineLink {
       this.waiting.get(m.ref)?.(m.id);
       this.waiting.delete(m.ref);
     } else if (m.type === 'status') {
+      // A status sent before the engine saw our last seek still has the old position: skip it.
+      if ((m.seq || 0) !== this.seq) return;
       this.status.position = m.position;
       this.status.at = this.ctx.currentTime;
       this.status.peaks = m.peaks;
       this.status.master = m.master;
+      this.status.counting = m.counting || 0;
       for (const fn of this.listeners) fn(this.status);
     }
   }
@@ -59,8 +63,11 @@ export class EngineLink {
   // The playhead in frames, smoothed between status messages using the audio clock.
   position() {
     const s = this.status;
-    if (!s.playing || !this.ctx) return s.position;
-    return s.position + Math.max(0, this.ctx.currentTime - s.at) * RATE;
+    if (!s.playing || !this.ctx || s.counting > 0) return s.position;
+    const p = s.position + Math.max(0, this.ctx.currentTime - s.at) * RATE;
+    const l = this.loopRange;
+    if (l && s.position < l[1] && p >= l[1]) return l[0] + ((p - l[0]) % (l[1] - l[0]));
+    return p;
   }
 
   async decode(bytes) {
@@ -110,7 +117,8 @@ export class EngineLink {
   seek(frame) {
     this.status.position = Math.max(0, frame);
     this.status.at = this.ctx?.currentTime || 0;
-    this.send({ type: 'seek', frame: Math.max(0, frame) });
+    this.seq = (this.seq || 0) + 1;
+    this.send({ type: 'seek', frame: Math.max(0, frame), seq: this.seq });
   }
   track(lane, { gain, pan, mute, solo }) {
     this.send({ type: 'gain', track: lane, gain });
@@ -135,6 +143,14 @@ export class EngineLink {
     this.input = { stream, channels: settings.channelCount || 1, latency: seconds };
     return this.input;
   }
+  // Loop playback between two frames; equal frames turn it off.
+  loop(start, end) {
+    this.loopRange = end > start ? [start, end] : null;
+    this.send({ type: 'loop', start, end });
+  }
+  tempo(bpm, beats, offset) { this.send({ type: 'tempo', bpm, beats, offset }); }
+  metronome(on) { this.send({ type: 'metronome', on }); }
+  countIn(frames) { this.send({ type: 'countin', frames }); }
   trackInput(lane, channel, stereo = false) { this.send({ type: 'input', track: lane, channel, stereo }); }
   arm(lane, on) { this.send({ type: 'arm', track: lane, on }); }
   monitor(lane, mode) { this.send({ type: 'monitor', track: lane, mode }); }

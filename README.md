@@ -4,7 +4,7 @@ A DAW built to Ableton's standard: a Rust audio engine that runs natively on Win
 WebAssembly in the browser, with Ripple Flowstate (the songwriting workspace in the `DAW` repo)
 sharing its song format.
 
-**Status: M1, the tracks view.** Lite opens a Flowstate song (`.briktion`) as tracks on a time
+**Status: M3, editing.** Lite opens a Flowstate song (`.briktion`) as tracks on a time
 scale, drawn on the GPU, and plays it through the engine. Clips drag between tracks and along the
 beat grid; tracks mute and solo; everything undoes; Save writes a file Flowstate opens again.
 Every action has a key and is in the command palette (Ctrl+K).
@@ -43,6 +43,13 @@ from Flowstate or audio files onto the tracks. The M0 engine check page is `app/
 | Home / Enter | Back to the start |
 | ← → | Nudge the clip a beat (Shift: a bar), or move the playhead |
 | ↑ ↓ | Move the clip to the track above or below, or pick a track |
+| Ctrl+E | Split at the playhead |
+| Ctrl+D | Duplicate the selection after itself |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste at the playhead on the selected track |
+| Ctrl+A, Esc | Select all, deselect |
+| Ctrl+L, Ctrl+Shift+L | Loop on/off, loop the selection (or 4 bars) |
+| C, Shift+C | Metronome, count-in (none, 1 bar, 2 bars) |
+| Ctrl+1 / Ctrl+2 / Ctrl+4 (or Alt+) | Narrower grid, wider grid, snap on/off |
 | A | Arm the selected track (input 1) |
 | R or F9 | Record from the playhead; again to punch out; Space stops |
 | M / S | Mute / solo the selected track |
@@ -53,6 +60,9 @@ from Flowstate or audio files onto the tracks. The M0 engine check page is `app/
 | Ctrl+K | All commands |
 
 Wheel scrolls, Shift+wheel scrolls sideways, Ctrl+wheel zooms; Alt while dragging turns off snapping.
+Drag a clip's edges to trim it and the small squares at its top corners to fade it. Shift-click
+or drag a box to select several; Alt+Shift-drag copies. Drag in the ruler's top strip to set the
+loop; click inside the loop to switch it on or off.
 
 ## Build
 

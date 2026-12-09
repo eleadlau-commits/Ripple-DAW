@@ -70,6 +70,76 @@ const shot = process.argv[3];
     await page.keyboard.press('Control+z');
     await page.waitForTimeout(200);
     assert.equal(await page.evaluate(() => ripple.song.clips().length), 3, 'undo removes the take');
+
+    // Editing. Select Bass (track 2, 2 s to 6 s) by clicking it.
+    const box = await page.evaluate(() => {
+      const r = document.getElementById('ink').getBoundingClientRect();
+      const at = (t, lane, dy = 45) => ({ x: r.left + ripple.view.x(t), y: r.top + ripple.view.y(lane) + dy });
+      return { bass: at(3, 1), bassEnd: at(5.98, 1), empty: at(0.5, 6), ruler: at(1, 0, 0), r };
+    });
+    const clipsNow = () => page.evaluate(() => ripple.song.clips().map((c) => ({ name: c.name, lane: c.lane, at: c.at, len: c.len, offset: c.offset })).sort((a, b) => a.lane - b.lane || a.at - b.at));
+    await page.mouse.click(box.bass.x, box.bass.y);
+    // Split at 4 s (Ctrl+E): two clips play the same audio end to end.
+    await page.evaluate(() => ripple.engine.seek(4 * 48000));
+    await page.keyboard.press('Control+e');
+    await page.waitForTimeout(200);
+    let bass = (await clipsNow()).filter((c) => c.name === 'Bass');
+    assert.deepEqual(bass.map((c) => [c.at, c.len, c.offset]), [[2, 2, 0], [4, 2, 2]], 'split');
+    // Duplicate the right half (selected after the split): it lands right after itself.
+    await page.keyboard.press('Control+d');
+    await page.waitForTimeout(200);
+    bass = (await clipsNow()).filter((c) => c.name === 'Bass');
+    assert.deepEqual(bass.map((c) => c.at), [2, 4, 6], 'duplicate');
+    // Trim the first half's end back by dragging its right edge from 4 s to 3 s.
+    const edge = await page.evaluate(() => {
+      const r = document.getElementById('ink').getBoundingClientRect();
+      return { x: r.left + ripple.view.x(4) - 3, x2: r.left + ripple.view.x(3), y: r.top + ripple.view.y(1) + 45 };
+    });
+    await page.mouse.move(edge.x, edge.y);
+    await page.mouse.down();
+    await page.mouse.move(edge.x2, edge.y, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    bass = (await clipsNow()).filter((c) => c.name === 'Bass');
+    assert.deepEqual([bass[0].at, bass[0].len], [2, 1], 'trimmed by its edge');
+    // A box from empty space selects what it touches.
+    await page.keyboard.press('Escape');
+    const b2 = await page.evaluate(() => {
+      const r = document.getElementById('ink').getBoundingClientRect();
+      return { x0: r.left + ripple.view.x(1.5), y0: r.top + ripple.view.y(0) + 10, x1: r.left + ripple.view.x(4.5), y1: r.top + ripple.view.y(1) + 60 };
+    });
+    await page.mouse.move(b2.x1 + 300, b2.y0 + 200);
+    await page.mouse.move(b2.x0, b2.y1 + 72 * 4);
+    await page.mouse.down();
+    await page.mouse.move(b2.x1, b2.y0, { steps: 6 });
+    await page.mouse.up();
+    const picked = await page.evaluate(() => [...ripple.ui.sel].map((id) => ripple.song.clips().find((c) => c.id === id).name).sort());
+    assert.deepEqual(picked, ['Bass', 'Bass', 'Kick', 'Pad'], `box selection: ${picked}`);
+    // Loop: drag in the ruler's top strip from bar 2 to bar 3.
+    const lp = await page.evaluate(() => {
+      const r = document.getElementById('ink').getBoundingClientRect();
+      return { x0: r.left + ripple.view.x(2), x1: r.left + ripple.view.x(4), y: r.top + 6 };
+    });
+    await page.mouse.move(lp.x0, lp.y);
+    await page.mouse.down();
+    await page.mouse.move(lp.x1, lp.y, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    assert.deepEqual(await page.evaluate(() => ripple.song.loop()), { start: 2, end: 4, on: true }, 'loop set');
+    // Play from 3.5 s: after a second the playhead has wrapped back inside the loop.
+    await page.evaluate(() => ripple.engine.seek(3.5 * 48000));
+    await page.keyboard.press('c'); // metronome on
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(1000);
+    const p = await page.evaluate(() => ripple.engine.status.position / 48000);
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(100);
+    assert.deepEqual(await page.evaluate(() => [ripple.ui.playing, document.getElementById('play').className]), [false, 'icon play'], 'stopped');
+    assert.ok(p >= 2 && p < 4, `looped: ${p}`);
+    if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-editing.png') });
+    await page.keyboard.press('Control+l');
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => ripple.song.loop().on), false, 'Ctrl+L turns it off');
     assert.deepEqual(errors, []);
     console.log('lite: ok');
   } finally {

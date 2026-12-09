@@ -3,7 +3,7 @@
 // of peak levels in the fragment shader. Text (bar numbers, clip names) goes on a 2D canvas laid
 // over it, which is cheap at the counts a song has.
 
-import { RULER_H, TRACK_H, gridStep, barSeconds } from './view.js';
+import { RULER_H, TRACK_H, LOOP_H, gridStep, barSeconds } from './view.js';
 
 const VERT = `#version 300 es
 layout(location = 0) in vec2 corner;
@@ -53,6 +53,8 @@ const C = {
   beat: rgb('#ffffff', 0.04), bar: rgb('#ffffff', 0.1), ruler: rgb('#0b0c10'), rulerLine: rgb('#262a33'),
   playhead: rgb('#46d1e0'), select: rgb('#ffffff', 0.9), loopBg: rgb('#46d1e0', 0.06),
   rec: rgb('#ff4d5e', 0.28), recHead: rgb('#ff4d5e', 0.9), armed: rgb('#ff4d5e', 0.05),
+  loop: rgb('#46d1e0', 0.55), loopOff: rgb('#8a90a0', 0.35), loopLane: rgb('#46d1e0', 0.035),
+  fade: rgb('#000000', 0.35), handle: rgb('#ffffff', 0.95), box: rgb('#46d1e0', 0.12), boxLine: rgb('#46d1e0', 0.8),
 };
 
 export class Timeline {
@@ -167,8 +169,10 @@ export class Timeline {
     this.rect(x0, top + head, x1, bottom, wave ? col : rgb(color, alpha * 0.3), wave);
   }
 
-  // Draws one frame. scene: { view, tracks, clips, selected, selectedLane, playhead, tempo, drag,
-  // audible(lane), armed (Set of lanes), recording ({ from } seconds, while recording) }
+  // Draws one frame. scene: { view, tracks, clips (as they should look now, drags applied),
+  // selected (Set of ids), moving (Set of ids being dragged), selectedLane, playhead, tempo,
+  // gridPx, audible(lane), armed (Set of lanes), recording ({ from } seconds, while recording),
+  // loop ({ start, end, on }), box ({ x0, y0, x1, y1 } while dragging a selection box) }
   draw(s) {
     const { view: v, tracks, clips, tempo } = s;
     const W = v.width, H = v.height;
@@ -184,7 +188,7 @@ export class Timeline {
     }
 
     // Grid
-    const step = gridStep(tempo, v.pps);
+    const step = gridStep(tempo, v.pps, s.gridPx || 14);
     const bar = barSeconds(tempo);
     const first = Math.floor((v.scrollX - tempo.startOffset) / step) * step + tempo.startOffset;
     const bars = [];
@@ -195,15 +199,13 @@ export class Timeline {
       if (isBar) bars.push(t);
     }
 
-    // Clips (the one being dragged is drawn at its new place, on top)
-    for (const c of clips) {
-      if (s.drag && s.drag.id === c.id) continue;
-      this.drawClip(s, c, c.at, c.lane, 1);
-    }
-    if (s.drag) {
-      const c = clips.find((x) => x.id === s.drag.id);
-      if (c) this.drawClip(s, c, s.drag.at, s.drag.lane, 0.75);
-    }
+    // The loop's span, faintly, behind the clips
+    const lp = s.loop;
+    if (lp && lp.end > lp.start && lp.on) this.rect(v.x(lp.start), RULER_H, v.x(lp.end), H, C.loopLane);
+
+    // Clips (the ones being dragged on top)
+    for (const c of clips) if (!s.moving?.has(c.id)) this.drawClip(s, c, 1);
+    for (const c of clips) if (s.moving?.has(c.id)) this.drawClip(s, c, 0.75);
 
     // The take being recorded, growing behind the playhead on each armed track
     if (s.recording && s.playhead > s.recording.from) {
@@ -216,9 +218,18 @@ export class Timeline {
       }
     }
 
-    // Ruler and playhead
+    // A selection box
+    if (s.box) {
+      const b = s.box, x0 = Math.min(b.x0, b.x1), x1 = Math.max(b.x0, b.x1), y0 = Math.min(b.y0, b.y1), y1 = Math.max(b.y0, b.y1);
+      this.rect(x0, y0, x1, y1, C.box);
+      this.rect(x0, y0, x1, y0 + 1, C.boxLine); this.rect(x0, y1 - 1, x1, y1, C.boxLine);
+      this.rect(x0, y0, x0 + 1, y1, C.boxLine); this.rect(x1 - 1, y0, x1, y1, C.boxLine);
+    }
+
+    // Ruler (the loop brace sits in its top strip) and playhead
     this.rect(0, 0, W, RULER_H, C.ruler);
     this.rect(0, RULER_H - 1, W, RULER_H, C.rulerLine);
+    if (lp && lp.end > lp.start) this.rect(v.x(lp.start), 2, v.x(lp.end), LOOP_H - 2, lp.on ? C.loop : C.loopOff);
     for (const t of bars) { const x = Math.round(v.x(t)); this.rect(x, RULER_H - 10, x + 1, RULER_H, C.rulerLine); }
     const px = Math.round(v.x(s.playhead));
     if (px >= -2 && px <= W + 2) this.rect(px - 1, 0, px + 1, H, C.playhead);
@@ -227,17 +238,35 @@ export class Timeline {
     this.drawText(s, bars);
   }
 
-  drawClip(s, c, at, lane, alpha) {
+  drawClip(s, c, alpha) {
     const v = s.view;
-    const x0 = v.x(at), x1 = v.x(at + c.len), y = v.y(lane);
+    const x0 = v.x(c.at), x1 = v.x(c.at + c.len), y = v.y(c.lane);
     if (x1 < 0 || x0 > v.width || y > v.height || y + TRACK_H < RULER_H) return;
-    const track = s.tracks[lane];
-    const on = s.audible(lane);
+    const track = s.tracks[c.lane];
+    const on = s.audible(c.lane);
     this.clipRects(c, x0, y, Math.max(x0 + 2, x1), track?.color || '#46d1e0', alpha * (on ? 1 : 0.35));
-    if (s.selected === c.id) {
-      const t = y + 2, b = y + TRACK_H - 3, k = 2, col = C.select;
+    const top = y + 18, bottom = y + TRACK_H - 3;
+    // Fades: the part the fade quiets is shaded, a stepped wedge (cheap, and reads as a ramp).
+    const wedge = (xa, xb, rising) => {
+      const steps = Math.min(24, Math.max(1, Math.floor(Math.abs(xb - xa) / 3)));
+      for (let i = 0; i < steps; i++) {
+        const f = (i + 0.5) / steps;
+        const h = (bottom - top) * (rising ? 1 - f : f);
+        this.rect(xa + (xb - xa) * i / steps, top, xa + (xb - xa) * (i + 1) / steps, top + h, C.fade);
+      }
+    };
+    if (c.fadeIn > 0) wedge(x0, v.x(c.at + c.fadeIn), true);
+    if (c.fadeOut > 0) wedge(v.x(c.at + c.len - c.fadeOut), x1, false);
+    if (s.selected?.has(c.id)) {
+      const t = y + 2, b = bottom, k = 2, col = C.select;
       this.rect(x0, t, x1, t + k, col); this.rect(x0, b - k, x1, b, col);
       this.rect(x0, t, x0 + k, b, col); this.rect(x1 - k, t, x1, b, col);
+      // Fade handles at the top corners (or where the fades end).
+      if (x1 - x0 > 32) {
+        const hi = Math.max(x0 + 4, v.x(c.at + c.fadeIn)), ho = Math.min(x1 - 4, v.x(c.at + c.len - c.fadeOut));
+        this.rect(hi - 4, t, hi + 4, t + 8, C.handle);
+        this.rect(ho - 4, t, ho + 4, t + 8, C.handle);
+      }
     }
   }
 
@@ -270,14 +299,13 @@ export class Timeline {
     for (const t of bars) {
       const x = v.x(t);
       if (x - lastX < 36) continue;
-      g.fillText(String(Math.round((t - s.tempo.startOffset) / bar) + 1), x + 4, 12);
+      g.fillText(String(Math.round((t - s.tempo.startOffset) / bar) + 1), x + 4, 22);
       lastX = x;
     }
     // Clip names in their header bands.
     g.font = '600 11px system-ui, sans-serif';
     for (const c of s.clips) {
-      const dragging = s.drag?.id === c.id;
-      const at = dragging ? s.drag.at : c.at, lane = dragging ? s.drag.lane : c.lane;
+      const at = c.at, lane = c.lane;
       const x0 = Math.max(0, v.x(at)), x1 = v.x(at + c.len), y = v.y(lane);
       if (x1 - x0 < 24 || y + TRACK_H < RULER_H || y > v.height) continue;
       g.save();

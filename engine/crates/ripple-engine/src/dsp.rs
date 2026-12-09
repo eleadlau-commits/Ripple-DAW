@@ -104,3 +104,92 @@ pub(crate) fn ramp_in_place(left: &mut [f32], right: &mut [f32], from: f32, to: 
     }
     peaks
 }
+
+/// The tempo grid, in frames.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Grid {
+    /// Frames per beat.
+    pub beat: f64,
+    pub beats: u32,
+    /// Where beat one of bar one falls.
+    pub offset: f64,
+}
+
+impl Default for Grid {
+    fn default() -> Self {
+        Self::new(120.0, 4, 0)
+    }
+}
+
+impl Grid {
+    pub fn new(bpm: f32, beats: u32, offset: u64) -> Self {
+        let bpm = (bpm as f64).clamp(20.0, 999.0);
+        Self {
+            beat: crate::SAMPLE_RATE as f64 * 60.0 / bpm,
+            beats: beats.clamp(1, 32),
+            offset: offset as f64,
+        }
+    }
+
+    /// The same grid starting at frame 0 (for a count-in).
+    pub fn at_zero(self) -> Self {
+        Self {
+            offset: 0.0,
+            ..self
+        }
+    }
+
+    /// The first beat starting at or after frame `at`: its frame and its index (beat 0 is bar
+    /// one's first; beats before the offset have negative indexes).
+    pub fn next_beat(&self, at: u64) -> (u64, i64) {
+        let mut k = ((at as f64 - self.offset) / self.beat).ceil() as i64;
+        loop {
+            let f = (self.offset + k as f64 * self.beat).round();
+            if f >= at as f64 {
+                return (f as u64, k);
+            }
+            k += 1;
+        }
+    }
+
+    pub fn is_downbeat(&self, k: i64) -> bool {
+        k.rem_euclid(self.beats as i64) == 0
+    }
+}
+
+/// How long a click lasts, in frames (30 ms).
+pub(crate) const CLICK_LEN: u32 = 1440;
+
+/// One frame of a click, `i` frames after it starts: a short decaying tone, higher on a bar's
+/// first beat.
+pub(crate) fn click(i: u32, accent: bool) -> f32 {
+    let freq = if accent { 1568.0 } else { 1046.5 };
+    let t = i as f32 / crate::SAMPLE_RATE as f32;
+    (std::f32::consts::TAU * freq * t).sin() * (-t / 0.006).exp() * 0.5
+}
+
+/// Adds the metronome for the block starting at frame `from` into both channels. `sounding`
+/// carries a click that began in an earlier block; returns the one still sounding at the end.
+pub(crate) fn metronome(
+    grid: Grid,
+    from: u64,
+    mut sounding: Option<(u32, bool)>,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> Option<(u32, bool)> {
+    let n = left.len();
+    let (mut next, mut k) = grid.next_beat(from);
+    for o in 0..n {
+        if from + o as u64 == next {
+            sounding = Some((0, grid.is_downbeat(k)));
+            (next, k) = grid.next_beat(next + 1);
+        }
+        if let Some((i, accent)) = sounding {
+            let x = click(i, accent);
+            left[o] += x;
+            right[o] += x;
+            sounding = (i + 1 < CLICK_LEN).then_some((i + 1, accent));
+        }
+    }
+    sounding
+}

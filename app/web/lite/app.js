@@ -3,7 +3,7 @@
 import { EngineLink, RATE } from './engine.js';
 import { Song } from './song.js';
 import { Timeline } from './timeline.js';
-import { View, RULER_H, snap, barBeat, clock, hit, beatSeconds, barSeconds } from './view.js';
+import { View, RULER_H, LOOP_H, snap, barBeat, clock, grab, boxed, beatSeconds, barSeconds } from './view.js';
 import { Commands } from './commands.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
@@ -21,14 +21,24 @@ try {
   throw e;
 }
 
-const ui = { selected: null, lane: 0, drag: null, scrub: false, playing: false, tracks: [], clips: [], armed: new Set(), recording: null };
+// sel: the selected clips' ids. drag: what the pointer is doing (move, a trim, a fade, a box,
+// the loop brace). Drags change nothing until the pointer is released: one undo step each.
+const ui = {
+  sel: new Set(), lane: 0, drag: null, scrub: false, playing: false, tracks: [], clips: [],
+  armed: new Set(), recording: null, gridPx: 14, snap: true, metronome: false, countIn: 0, clipboard: null,
+};
+const selectOnly = (id) => { ui.sel = new Set(id ? [id] : []); };
 
 // ---- Song changes ----
 
 song.onChange(() => {
   ui.tracks = song.tracks();
   ui.clips = song.clips();
-  if (ui.selected && !ui.clips.some((c) => c.id === ui.selected)) ui.selected = null;
+  const ids = new Set(ui.clips.map((c) => c.id));
+  for (const id of ui.sel) if (!ids.has(id)) ui.sel.delete(id);
+  const loop = song.loop();
+  $('loop').classList.toggle('on', loop.on);
+  if (ui.countIn) engine.countIn(Math.round(ui.countIn * barSeconds(song.tempo()) * RATE));
   if (document.activeElement !== $('title')) $('title').value = song.room?.title || '';
   if (document.activeElement !== $('bpm')) $('bpm').value = song.tempo().bpm;
   document.title = `${song.dirty ? '• ' : ''}${song.room?.title || 'Untitled'} · Ripple Lite`;
@@ -135,11 +145,15 @@ function frame() {
   const pos = engine.position() / RATE;
   if (ui.playing && !ui.drag) view.follow(pos);
   const tempo = song.tempo();
+  const d = ui.drag;
   timeline.draw({
-    view, tempo, tracks: ui.tracks, clips: ui.clips, selected: ui.selected, selectedLane: ui.lane,
-    playhead: pos, drag: ui.drag, audible: (lane) => L.audible(ui.tracks, lane),
-    armed: ui.armed, recording: ui.recording,
+    view, tempo, tracks: ui.tracks, clips: d?.preview ? d.preview(ui.clips) : ui.clips,
+    selected: ui.sel, moving: d?.moved && d.kind === 'move' ? d.ids : null, selectedLane: ui.lane,
+    playhead: pos, gridPx: ui.gridPx, audible: (lane) => L.audible(ui.tracks, lane),
+    armed: ui.armed, recording: ui.recording, loop: d?.kind === 'loop' ? d.loop : song.loop(),
+    box: d?.kind === 'box' && d.moved ? d.box : null,
   });
+  $('stage').classList.toggle('counting', engine.status.counting > 0);
   $('barbeat').textContent = barBeat(pos, tempo);
   $('clock').textContent = clock(pos);
   $('head-rows').style.transform = `translateY(${-view.scrollY}px)`;
@@ -154,51 +168,148 @@ requestAnimationFrame(frame);
 
 const ink = $('ink');
 const local = (e) => { const r = ink.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
-const snapped = (t, e) => (e?.altKey ? Math.max(0, t) : snap(t, song.tempo(), view.pps));
+const snapped = (t, e) => (e?.altKey || !ui.snap ? Math.max(0, t) : snap(t, song.tempo(), view.pps, ui.gridPx));
+const laneAt = (y) => Math.max(0, Math.min(L.MAX_TRACKS - 1, view.lane(y)));
+const CURSORS = { start: 'ew-resize', end: 'ew-resize', fadeIn: 'col-resize', fadeOut: 'col-resize', body: 'grab' };
+
+// Each drag kind: how it previews (clips as they'd look) and what it changes on release.
+function startDrag(kind, c, x, y, e) {
+  const t0 = view.time(x);
+  const d = { kind, x0: x, y0: y, moved: false, t: t0 };
+  if (kind === 'move') {
+    // Alt-drag copies, as in Ableton (Ctrl is taken by the browser on some systems).
+    d.copy = e.altKey && e.shiftKey;
+    d.ids = new Set(ui.sel);
+    d.anchor = c;
+    d.dt = 0;
+    d.dl = 0;
+    d.preview = (clips) => clips.map((k) => (d.ids.has(k.id) ? { ...k, at: Math.max(0, k.at + d.dt), lane: Math.max(0, Math.min(L.MAX_TRACKS - 1, k.lane + d.dl)) } : k));
+    d.update = (x2, y2, ev) => {
+      d.dt = snapped(c.at + (view.time(x2) - t0), ev) - c.at;
+      d.dl = laneAt(y2) - c.lane;
+    };
+    d.finish = () => {
+      if (!d.dt && !d.dl) return;
+      const moved = ui.clips.filter((k) => d.ids.has(k.id));
+      change(d.ids.size > 1 ? 'Move clips' : 'Move clip', (w) => {
+        for (const k of moved) L.moveClip(w, k.id, { at: k.at + d.dt, lane: k.lane + d.dl });
+      });
+      selectLane(c.lane + d.dl);
+    };
+  } else if (kind === 'start' || kind === 'end' || kind === 'fadeIn' || kind === 'fadeOut') {
+    d.clip = c;
+    d.value = null;
+    d.preview = (clips) => clips.map((k) => (k.id === c.id && d.value != null ? shape(k, kind, d.value) : k));
+    d.update = (x2, _y, ev) => { d.value = kind.startsWith('fade') ? view.time(x2) : snapped(view.time(x2), ev); };
+    d.finish = () => {
+      if (d.value == null) return;
+      if (kind === 'start' || kind === 'end') change('Trim clip', (w) => L.resizeClip(w, c.id, kind, d.value));
+      else {
+        const k = shape(c, kind, d.value);
+        change('Fade', (w) => L.fadeClip(w, c.id, { fadeIn: k.fadeIn, fadeOut: k.fadeOut }));
+      }
+    };
+  } else if (kind === 'box') {
+    d.base = e.shiftKey ? new Set(ui.sel) : new Set();
+    d.box = { x0: x, y0: y, x1: x, y1: y };
+    d.update = (x2, y2) => {
+      d.box.x1 = x2;
+      d.box.y1 = y2;
+      ui.sel = new Set([...d.base, ...boxed(ui.clips, view, d.box.x0, d.box.y0, x2, y2).map((k) => k.id)]);
+    };
+    d.finish = () => {};
+    d.click = () => {
+      // A plain click on empty space: deselect, pick the track, move the playhead there.
+      ui.sel = d.base;
+      if (view.lane(y) < ui.tracks.length) selectLane(view.lane(y));
+      seek(snapped(t0, e));
+    };
+  } else if (kind === 'loop') {
+    const a = snapped(t0, e);
+    d.loop = { start: a, end: a, on: true };
+    d.update = (x2, _y, ev) => {
+      const b = snapped(view.time(x2), ev);
+      d.loop = { start: Math.min(a, b), end: Math.max(a, b), on: true };
+    };
+    d.finish = () => { if (d.loop.end > d.loop.start) change('Set loop', (w, r) => L.setLoop(w, r, d.loop)); };
+    d.click = () => {
+      // A click inside the brace switches the loop on or off.
+      const l = song.loop();
+      if (l.end > l.start && t0 >= l.start && t0 <= l.end) toggleLoop();
+    };
+  }
+  ui.drag = d;
+}
+
+// A clip as it would be with one edge or fade dragged to time t (the same limits core/lite.js uses).
+function shape(k, part, t) {
+  if (part === 'start') {
+    const at = Math.max(k.at - k.offset, Math.min(t, k.at + k.len - 0.01));
+    return { ...k, at, offset: k.offset + (at - k.at), len: k.len - (at - k.at), fadeIn: Math.min(k.fadeIn, k.len - (at - k.at)) };
+  }
+  if (part === 'end') {
+    const len = Math.max(0.01, Math.min(t - k.at, k.length - k.offset));
+    return { ...k, len, fadeOut: Math.min(k.fadeOut, len) };
+  }
+  if (part === 'fadeIn') return { ...k, fadeIn: Math.max(0, Math.min(t - k.at, k.len - k.fadeOut)) };
+  return { ...k, fadeOut: Math.max(0, Math.min(k.at + k.len - t, k.len - k.fadeIn)) };
+}
 
 ink.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
   const { x, y } = local(e);
   ink.setPointerCapture(e.pointerId);
+  if (y < LOOP_H) return startDrag('loop', null, x, y, e);
   if (y < RULER_H) {
     ui.scrub = true;
     seek(snapped(view.time(x), e));
     return;
   }
-  const c = hit(ui.clips, view, x, y);
-  if (c) {
-    ui.selected = c.id;
-    selectLane(c.lane);
-    ui.drag = { id: c.id, at: c.at, lane: c.lane, grab: view.time(x) - c.at, x0: x, y0: y, moved: false };
-  } else {
-    ui.selected = null;
-    const lane = view.lane(y);
-    if (lane >= 0 && lane < ui.tracks.length) selectLane(lane);
-    seek(snapped(view.time(x), e));
+  const g = grab(ui.clips, view, x, y);
+  if (!g) return startDrag('box', null, x, y, e);
+  const c = g.clip;
+  if (e.shiftKey && g.part === 'body' && !(e.altKey)) {
+    // Shift-click adds or removes a clip from the selection.
+    if (ui.sel.has(c.id)) ui.sel.delete(c.id);
+    else ui.sel.add(c.id);
+    return;
   }
+  if (!ui.sel.has(c.id)) selectOnly(c.id);
+  selectLane(c.lane);
+  startDrag(g.part === 'body' ? 'move' : g.part, c, x, y, e);
 });
 
 ink.addEventListener('pointermove', (e) => {
   const { x, y } = local(e);
   if (ui.scrub) return seek(snapped(view.time(x), e));
   const d = ui.drag;
-  if (!d) return;
+  if (!d) {
+    // Show what a press would grab.
+    const g = y >= RULER_H ? grab(ui.clips, view, x, y) : null;
+    ink.style.cursor = y < LOOP_H ? 'ew-resize' : g ? CURSORS[g.part] : 'default';
+    return;
+  }
   if (!d.moved && Math.hypot(x - d.x0, y - d.y0) < 3) return;
   d.moved = true;
-  $('stage').classList.add('dragging');
-  d.at = snapped(view.time(x) - d.grab, e);
-  d.lane = Math.max(0, Math.min(L.MAX_TRACKS - 1, view.lane(y)));
+  if (d.kind === 'move') $('stage').classList.add('dragging');
+  d.update(x, y, e);
 });
 
-ink.addEventListener('pointerup', () => {
+ink.addEventListener('pointerup', async () => {
   ui.scrub = false;
   const d = ui.drag;
   ui.drag = null;
   $('stage').classList.remove('dragging');
-  if (d?.moved) {
-    selectLane(d.lane);
-    change('Move clip', (w) => L.moveClip(w, d.id, { at: d.at, lane: d.lane }));
+  if (!d) return;
+  if (!d.moved) return d.click?.();
+  if (d.kind === 'move' && d.copy) {
+    // Alt+Shift-drag: copies land where the drag ended; the originals stay.
+    const src = ui.clips.filter((k) => d.ids.has(k.id));
+    const made = await change(src.length > 1 ? 'Copy clips' : 'Copy clip', (w) => src.map((k) => L.copyClip(w, k.id, { at: k.at + d.dt, lane: k.lane + d.dl })));
+    ui.sel = new Set((made || []).map((i) => i.id));
+    return;
   }
+  d.finish();
 });
 
 ink.addEventListener('wheel', (e) => {
@@ -231,7 +342,7 @@ async function addFiles(files, lane, at) {
     try {
       const item = await song.importFile(f, lane, at);
       const c = ui.clips.find((x) => x.id === item?.id);
-      ui.selected = item?.id || ui.selected;
+      if (item?.id) selectOnly(item.id);
       if (c) at = c.at + c.len;
     } catch (err) {
       toast(err.message);
@@ -300,7 +411,7 @@ async function endRecording() {
   if (dropped) toast(`${dropped} blocks of the recording were lost`);
   const items = await song.addRecordings(takes);
   if (items?.length) {
-    ui.selected = items[items.length - 1].id;
+    ui.sel = new Set(items.map((i) => i.id));
     toast(items.length > 1 ? `Recorded ${items.length} takes` : 'Recorded a take');
   }
 }
@@ -311,7 +422,7 @@ async function openText(text, name = '') {
   try {
     await engine.start();
     await song.open(text);
-    ui.selected = null;
+    ui.sel = new Set();
     view.fit(L.endOf(song.clips()));
     view.scrollY = 0;
     toast(`Opened ${song.room.title}${name ? ` (${name})` : ''}`);
@@ -338,23 +449,102 @@ for (const el of [$('title'), $('bpm')]) el.addEventListener('keydown', (e) => {
 
 // ---- Commands ----
 
-const sel = () => ui.clips.find((c) => c.id === ui.selected) || null;
-const hasSel = () => !!sel();
+const selected = () => ui.clips.filter((c) => ui.sel.has(c.id));
+const hasSel = () => ui.sel.size > 0;
+const now = () => engine.position() / RATE;
 function nudge(dir, e) {
   const tempo = song.tempo();
   const step = e?.shiftKey ? barSeconds(tempo) : beatSeconds(tempo);
-  const c = sel();
-  if (c) return change('Nudge clip', (w) => L.moveClip(w, c.id, { at: Math.max(0, c.at + dir * step) }));
-  seek(Math.max(0, engine.position() / RATE + dir * step));
+  const cs = selected();
+  if (cs.length) {
+    const dt = Math.max(dir * step, -Math.min(...cs.map((c) => c.at)));
+    return change('Nudge', (w) => { for (const c of cs) L.moveClip(w, c.id, { at: c.at + dt }); });
+  }
+  seek(Math.max(0, now() + dir * step));
 }
 function shiftLane(dir) {
-  const c = sel();
-  if (c) {
-    const lane = Math.max(0, Math.min(L.MAX_TRACKS - 1, c.lane + dir));
-    selectLane(lane);
-    return change('Move clip to track', (w) => L.moveClip(w, c.id, { lane }));
+  const cs = selected();
+  if (cs.length) {
+    const dl = Math.max(dir, -Math.min(...cs.map((c) => c.lane)));
+    selectLane(ui.lane + dl);
+    return change('Move to track', (w) => { for (const c of cs) L.moveClip(w, c.id, { lane: c.lane + dl }); });
   }
   selectLane(ui.lane + dir);
+}
+
+// Splits the selected clips at the playhead (or, with none selected, the clip under the
+// playhead on the selected track). Ableton's Ctrl+E.
+function split() {
+  const t = now();
+  let cs = selected().filter((c) => t > c.at && t < c.at + c.len);
+  if (!cs.length) cs = ui.clips.filter((c) => c.lane === ui.lane && t > c.at && t < c.at + c.len);
+  if (!cs.length) return toast('Nothing under the playhead to split');
+  change('Split', (w) => {
+    const right = cs.map((c) => L.splitClip(w, c.id, t)).filter(Boolean);
+    ui.sel = new Set(right.map((i) => i.id));
+  });
+}
+
+// Duplicates the selection right after itself, as a block (Ctrl+D).
+async function duplicate() {
+  const cs = selected();
+  if (!cs.length) return;
+  const from = Math.min(...cs.map((c) => c.at));
+  const span = Math.max(...cs.map((c) => c.at + c.len)) - from;
+  const made = await change('Duplicate', (w) => cs.map((c) => L.copyClip(w, c.id, { at: c.at + span })));
+  ui.sel = new Set(made.map((i) => i.id));
+}
+
+function copy() {
+  const cs = selected();
+  if (!cs.length) return;
+  const from = Math.min(...cs.map((c) => c.at));
+  const top = Math.min(...cs.map((c) => c.lane));
+  ui.clipboard = cs.map((c) => ({ id: c.id, dt: c.at - from, dl: c.lane - top }));
+  toast(cs.length > 1 ? `Copied ${cs.length} clips` : 'Copied a clip');
+}
+
+// Pastes at the playhead, the top clip on the selected track.
+async function paste() {
+  const clip = ui.clipboard?.filter((k) => ui.clips.some((c) => c.id === k.id) || song.world.items.some((i) => i.id === k.id));
+  if (!clip?.length) return;
+  const t = now();
+  const made = await change('Paste', (w) => clip.map((k) => L.copyClip(w, k.id, { at: t + k.dt, lane: ui.lane + k.dl })).filter(Boolean));
+  ui.sel = new Set(made.map((i) => i.id));
+}
+
+function toggleLoop() {
+  const l = song.loop();
+  if (l.end > l.start) return change(l.on ? 'Loop off' : 'Loop on', (w, r) => L.setLoop(w, r, { on: !l.on }));
+  loopSelection();
+}
+
+// Sets the loop around the selected clips, or the 4 bars from the playhead.
+function loopSelection() {
+  const cs = selected();
+  const tempo = song.tempo();
+  const bar = barSeconds(tempo);
+  const start = cs.length ? Math.min(...cs.map((c) => c.at)) : tempo.startOffset + Math.max(0, Math.floor((now() - tempo.startOffset) / bar)) * bar;
+  const end = cs.length ? Math.max(...cs.map((c) => c.at + c.len)) : start + 4 * barSeconds(tempo);
+  change('Set loop', (w, r) => L.setLoop(w, r, { start, end, on: true }));
+}
+
+function setMetronome(on) {
+  ui.metronome = on;
+  engine.metronome(on);
+  $('metro').classList.toggle('on', on);
+}
+
+function setCountIn(bars) {
+  ui.countIn = bars;
+  engine.countIn(Math.round(bars * barSeconds(song.tempo()) * RATE));
+  $('countin').textContent = bars ? `${bars} bar${bars > 1 ? 's' : ''}` : 'No count-in';
+  $('countin').classList.toggle('on', bars > 0);
+}
+
+function grid(factor) {
+  ui.gridPx = Math.max(3.5, Math.min(112, ui.gridPx * factor));
+  toast(`Grid ${factor < 1 ? 'narrower' : 'wider'}`);
 }
 
 let lastKey = null;
@@ -379,8 +569,21 @@ add({ id: 'record', name: 'Record (again to punch out)', keys: ['R', 'F9'], run:
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
-add({ id: 'bin', name: 'Send the clip to the bin', keys: ['Delete', 'Backspace'], when: hasSel, run: () => change('Send to bin', (w) => M.updateItem(w, ui.selected, { at: null })) });
-add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.selected = null; } });
+add({ id: 'bin', name: 'Send the selected clips to the bin', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Send to bin', (w) => { for (const id of ids) M.updateItem(w, id, { at: null }); }); } });
+add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); } });
+add({ id: 'select-all', name: 'Select every clip', keys: ['Ctrl+A'], run: () => { ui.sel = new Set(ui.clips.map((c) => c.id)); } });
+add({ id: 'split', name: 'Split at the playhead', keys: ['Ctrl+E'], run: split });
+add({ id: 'duplicate', name: 'Duplicate', keys: ['Ctrl+D'], when: hasSel, run: duplicate });
+add({ id: 'copy', name: 'Copy', keys: ['Ctrl+C'], when: hasSel, run: copy });
+add({ id: 'cut', name: 'Cut (copy, then send to the bin)', keys: ['Ctrl+X'], when: hasSel, run: () => { copy(); commands.run('bin'); } });
+add({ id: 'paste', name: 'Paste at the playhead', keys: ['Ctrl+V'], when: () => !!ui.clipboard, run: paste });
+add({ id: 'loop', name: 'Loop on or off', keys: ['Ctrl+L'], run: toggleLoop });
+add({ id: 'loop-sel', name: 'Loop the selection (or 4 bars)', keys: ['Ctrl+Shift+L'], run: loopSelection });
+add({ id: 'metronome', name: 'Metronome on or off', keys: ['C'], run: () => setMetronome(!ui.metronome) });
+add({ id: 'countin', name: 'Count-in: none, 1 bar, 2 bars', keys: ['Shift+C'], run: () => setCountIn((ui.countIn + 1) % 3) });
+add({ id: 'grid-narrow', name: 'Narrower grid', keys: ['Ctrl+1', 'Alt+1'], run: () => grid(0.5) });
+add({ id: 'grid-wide', name: 'Wider grid', keys: ['Ctrl+2', 'Alt+2'], run: () => grid(2) });
+add({ id: 'snap', name: 'Snap to grid on or off', keys: ['Ctrl+4', 'Alt+4'], run: () => { ui.snap = !ui.snap; toast(ui.snap ? 'Snap on' : 'Snap off'); } });
 add({ id: 'palette', name: 'Show all commands', keys: ['Ctrl+K'], run: () => openPalette() });
 
 document.addEventListener('keydown', (e) => {
@@ -392,6 +595,9 @@ document.addEventListener('keydown', (e) => {
 
 $('play').onclick = playStop;
 $('rec').onclick = () => commands.run('record');
+$('loop').onclick = () => commands.run('loop');
+$('metro').onclick = () => commands.run('metronome');
+$('countin').onclick = () => commands.run('countin');
 $('home').onclick = () => commands.run('home');
 $('open').onclick = () => commands.run('open');
 $('save').onclick = () => commands.run('save');
@@ -454,4 +660,4 @@ view.fit(0);
 if (new URLSearchParams(location.search).has('demo')) {
   fetch('../../core/samples/demo.briktion').then((r) => r.text()).then((t) => openText(t, 'demo.briktion'));
 }
-window.ripple = { song, engine, view, commands }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui }; // for the console and the browser test

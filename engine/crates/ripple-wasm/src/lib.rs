@@ -425,6 +425,45 @@ pub extern "C" fn rl_record_dropped() -> f64 {
     with(|st| st.ctl.status().record_dropped() as f64)
 }
 
+/// Loops playback from `start` to `end` (frames); `end <= start` turns looping off.
+#[no_mangle]
+pub extern "C" fn rl_loop(start: f64, end: f64) -> i32 {
+    let range = (end > start).then_some((start.max(0.0) as u64, end.max(0.0) as u64));
+    with(|st| send(st, Command::SetLoop(range)))
+}
+
+/// The tempo grid for the metronome: beats per minute, beats per bar, beat one's frame.
+#[no_mangle]
+pub extern "C" fn rl_tempo(bpm: f32, beats: u32, offset: f64) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::SetTempo {
+                bpm,
+                beats,
+                offset: offset.max(0.0) as u64,
+            },
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_metronome(on: u32) -> i32 {
+    with(|st| send(st, Command::SetMetronome(on != 0)))
+}
+
+/// Frames of count-in before the next play; 0 for none.
+#[no_mangle]
+pub extern "C" fn rl_count_in(frames: f64) -> i32 {
+    with(|st| send(st, Command::SetCountIn(frames.max(0.0) as u64)))
+}
+
+/// Count-in frames still to play (0 once the transport rolls).
+#[no_mangle]
+pub extern "C" fn rl_counting() -> f64 {
+    with(|st| st.ctl.status().counting() as f64)
+}
+
 /// Where the last block's channel 0 (left) or 1 (right) is.
 #[no_mangle]
 pub extern "C" fn rl_out_ptr(channel: u32) -> usize {

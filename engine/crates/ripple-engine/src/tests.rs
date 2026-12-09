@@ -449,3 +449,141 @@ fn an_input_channel_the_interface_lacks_is_silent() {
         assert!(l.iter().chain(&r).all(|x| *x == 0.0));
     }
 }
+
+#[test]
+fn grid_finds_beats_and_downbeats() {
+    let g = dsp::Grid::new(120.0, 4, 0); // 24000 frames a beat
+    assert_eq!(g.next_beat(0), (0, 0));
+    assert_eq!(g.next_beat(1), (24_000, 1));
+    assert_eq!(g.next_beat(24_000), (24_000, 1));
+    assert!(g.is_downbeat(0) && g.is_downbeat(4) && g.is_downbeat(-4));
+    assert!(!g.is_downbeat(1));
+    // An offset puts beat one later; beats before it count back from -1.
+    let g = dsp::Grid::new(120.0, 4, 1000);
+    assert_eq!(g.next_beat(0), (1000, 0));
+    assert_eq!(g.next_beat(1001), (25_000, 1));
+}
+
+#[test]
+fn playback_wraps_at_the_loop_end_on_the_frame() {
+    let (mut e, mut c) = small();
+    // A clip whose value is its frame index, so the output shows where the playhead read.
+    let ramp: Vec<f32> = (0..1000).map(|i| i as f32 / 1000.0).collect();
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, Arc::new(Sample::new(ramp.clone(), ramp))),
+    })
+    .unwrap();
+    c.send(Command::SetTrackPan {
+        track: 0,
+        pan: -1.0,
+    })
+    .unwrap();
+    c.send(Command::SetLoop(Some((100, 150)))).unwrap();
+    c.send(Command::Seek(100)).unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 64); // ramps in
+    let (l, _) = run(&mut e, 64);
+    // 64 frames played: 100..150 then 100..114; the next block starts at 114.
+    assert!(approx(l[0], 0.114), "{}", l[0]);
+    assert!(approx(l[35], 0.149));
+    assert!(approx(l[36], 0.100), "wrapped: {}", l[36]);
+    assert_eq!(c.status().position(), 128 % 50 + 100);
+    c.send(Command::SetLoop(None)).unwrap();
+    run(&mut e, 64);
+    assert_eq!(c.status().position(), 192);
+}
+
+#[test]
+fn loop_recording_makes_a_take_per_pass() {
+    let (mut e, mut c) = small();
+    arm(&mut c, 0, false);
+    c.send(Command::SetLoop(Some((0, 96)))).unwrap();
+    c.send(Command::SetRecording(true)).unwrap();
+    c.send(Command::Play).unwrap();
+    let inp = input_block(64, 0.0);
+    for _ in 0..3 {
+        run_in(&mut e, &inp, 64);
+        c.collect();
+    }
+    let recs = c.take_recordings();
+    // 192 frames over a 96-frame loop: two passes.
+    assert_eq!(recs.len(), 2);
+    assert!(recs.iter().all(|r| r.start == 0 && r.sample.frames() == 96));
+}
+
+#[test]
+fn metronome_clicks_on_beats_louder_on_the_bar() {
+    let (mut e, mut c) = new(Config {
+        max_block: 4096,
+        ..small_config()
+    });
+    // 960 bpm: a beat every 3000 frames, 4 to a bar.
+    c.send(Command::SetTempo {
+        bpm: 960.0,
+        beats: 4,
+        offset: 0,
+    })
+    .unwrap();
+    c.send(Command::SetMetronome(true)).unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, r) = run(&mut e, 12_000);
+    assert_eq!(l, r);
+    let peak = |a: usize| l[a..a + 200].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(peak(0) > 0.1 && peak(3000) > 0.1 && peak(9000) > 0.1);
+    assert!(
+        l[2000..2999].iter().all(|x| x.abs() < 1e-3),
+        "quiet between beats"
+    );
+    // The bar's first click is pitched higher: more zero crossings in its first 200 frames.
+    let crossings = |a: usize| {
+        l[a..a + 200]
+            .windows(2)
+            .filter(|w| w[0].signum() != w[1].signum())
+            .count()
+    };
+    assert!(crossings(0) > crossings(3000));
+    c.send(Command::SetMetronome(false)).unwrap();
+    let (l, _) = run(&mut e, 4000);
+    assert!(l.iter().all(|x| *x == 0.0));
+}
+
+#[test]
+fn count_in_clicks_first_then_rolls() {
+    let (mut e, mut c) = new(Config {
+        max_block: 4096,
+        record_buffer: 20_000,
+        ..small_config()
+    });
+    arm(&mut c, 0, false);
+    c.send(Command::SetTrackMonitor {
+        track: 0,
+        monitor: Monitor::Off,
+    })
+    .unwrap();
+    c.send(Command::SetRecording(true)).unwrap();
+    c.send(Command::SetTempo {
+        bpm: 960.0,
+        beats: 4,
+        offset: 0,
+    })
+    .unwrap();
+    c.send(Command::SetMetronome(true)).unwrap();
+    c.send(Command::SetCountIn(12_000)).unwrap(); // one bar
+    c.send(Command::Seek(500)).unwrap();
+    c.send(Command::Play).unwrap();
+    let inp = vec![0.2; 2 * 10_000];
+    run_in(&mut e, &inp, 10_000);
+    assert_eq!(c.status().position(), 500, "still counting in");
+    c.collect();
+    assert!(!c.has_recordings(), "nothing recorded during the count-in");
+    let (l, _) = run_in(&mut e, &inp, 10_000);
+    // The count-in ends 2000 frames into this block; then the transport rolls and records.
+    assert_eq!(c.status().position(), 500 + 8000);
+    // Rolling from frame 500, the next beat (3000) lands 2000 + 2500 frames into the block.
+    assert!(l[4500..4700].iter().any(|x| x.abs() > 0.1));
+    assert!(l[2100..4400].iter().all(|x| x.abs() < 1e-3));
+    let recs = c.take_recordings();
+    assert_eq!(recs[0].start, 500);
+    assert_eq!(recs[0].sample.frames(), 8000);
+}

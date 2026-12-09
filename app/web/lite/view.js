@@ -2,6 +2,7 @@
 // Plain numbers only, so it can be tested without a screen.
 
 export const RULER_H = 32; // the time ruler across the top, in CSS pixels
+export const LOOP_H = 12; // the loop brace's strip at the top of the ruler
 export const TRACK_H = 72;
 export const MIN_PPS = 4; // pixels per second, zoomed out
 export const MAX_PPS = 2000;
@@ -53,15 +54,20 @@ export const barSeconds = (tempo) => beatSeconds(tempo) * tempo.beats;
 export function gridStep(tempo, pps, minPx = 14) {
   const beat = beatSeconds(tempo);
   const bar = barSeconds(tempo);
-  if (beat * pps >= minPx) return beat;
+  if (beat * pps >= minPx) {
+    // Zoomed in: halve the beat (down to 1/16 of it) while lines stay comfortably apart.
+    let step = beat;
+    while (step / 2 * pps >= minPx * 2 && step > beat / 16) step /= 2;
+    return step;
+  }
   let step = bar;
   while (step * pps < minPx) step *= 2;
   return step;
 }
 
 // Snaps a time to the nearest grid line (beats at this zoom), measured from the song's start offset.
-export function snap(t, tempo, pps) {
-  const step = gridStep(tempo, pps);
+export function snap(t, tempo, pps, minPx = 14) {
+  const step = gridStep(tempo, pps, minPx);
   const o = tempo.startOffset;
   return Math.max(0, o + Math.round((t - o) / step) * step);
 }
@@ -87,4 +93,32 @@ export function hit(clips, view, x, y) {
     if (c.lane === lane && t >= c.at && t <= c.at + c.len) return c;
   }
   return null;
+}
+
+// What a pointer at (x, y) would grab on a clip: its fade handles (the small squares at the top
+// corners), its edges (trim), or its body. { clip, part: 'fadeIn' | 'fadeOut' | 'start' | 'end' | 'body' }
+export const EDGE_PX = 6;
+export const HANDLE_PX = 8;
+export function grab(clips, view, x, y) {
+  const c = hit(clips, view, x, y);
+  if (!c) return null;
+  const x0 = view.x(c.at), x1 = view.x(c.at + c.len);
+  const top = view.y(c.lane) + 2;
+  const fx0 = view.x(c.at + c.fadeIn), fx1 = view.x(c.at + c.len - c.fadeOut);
+  if (y - top < HANDLE_PX + 2 && x1 - x0 > 4 * HANDLE_PX) {
+    if (Math.abs(x - Math.max(x0 + HANDLE_PX / 2, fx0)) <= HANDLE_PX / 2 + 1) return { clip: c, part: 'fadeIn' };
+    if (Math.abs(x - Math.min(x1 - HANDLE_PX / 2, fx1)) <= HANDLE_PX / 2 + 1) return { clip: c, part: 'fadeOut' };
+  }
+  if (x1 - x0 > 3 * EDGE_PX) {
+    if (x - x0 <= EDGE_PX) return { clip: c, part: 'start' };
+    if (x1 - x <= EDGE_PX) return { clip: c, part: 'end' };
+  }
+  return { clip: c, part: 'body' };
+}
+
+// The clips a box from (x0, y0) to (x1, y1) touches.
+export function boxed(clips, view, x0, y0, x1, y1) {
+  const [ta, tb] = [view.time(Math.min(x0, x1)), view.time(Math.max(x0, x1))];
+  const [la, lb] = [view.lane(Math.min(y0, y1)), view.lane(Math.max(y0, y1))];
+  return clips.filter((c) => c.lane >= la && c.lane <= lb && c.at < tb && c.at + c.len > ta);
 }
