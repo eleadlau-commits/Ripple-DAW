@@ -51,7 +51,7 @@ function rgb(hex, a = 1) {
 }
 
 const C = {
-  lane: rgb('#101218'), laneAlt: rgb('#0d0f14'), laneSel: rgb('#161a22'), sep: rgb('#1d212b'),
+  lane: rgb('#101218'), laneAlt: rgb('#0d0f14'), laneGroup: rgb('#141822'), laneSel: rgb('#161a22'), sep: rgb('#1d212b'),
   beat: rgb('#ffffff', 0.04), bar: rgb('#ffffff', 0.1), ruler: rgb('#0b0c10'), rulerLine: rgb('#262a33'),
   playhead: rgb('#46d1e0'), select: rgb('#ffffff', 0.9), loopBg: rgb('#46d1e0', 0.06),
   rec: rgb('#ff4d5e', 0.28), recHead: rgb('#ff4d5e', 0.9), armed: rgb('#ff4d5e', 0.05),
@@ -185,8 +185,8 @@ export class Timeline {
     // Lanes
     for (const t of tracks) {
       const y = v.y(t.lane);
-      if (y > H || y + TRACK_H < RULER_H) continue;
-      this.rect(0, y, W, y + TRACK_H, t.lane === s.selectedLane ? C.laneSel : t.lane % 2 ? C.laneAlt : C.lane);
+      if (y > H || y + TRACK_H < RULER_H || v.hidden(t.lane)) continue;
+      this.rect(0, y, W, y + TRACK_H, t.lane === s.selectedLane ? C.laneSel : t.group ? C.laneGroup : t.lane % 2 ? C.laneAlt : C.lane);
       if (s.armed?.has(t.lane)) this.rect(0, y, W, y + TRACK_H, C.armed);
       this.rect(0, y + TRACK_H - 1, W, y + TRACK_H, C.sep);
     }
@@ -208,14 +208,14 @@ export class Timeline {
     if (lp && lp.end > lp.start && lp.on) this.rect(v.x(lp.start), RULER_H, v.x(lp.end), H, C.loopLane);
 
     // Clips (the ones being dragged on top)
-    for (const c of clips) if (!s.moving?.has(c.id)) this.drawClip(s, c, 1);
+    for (const c of clips) if (!s.moving?.has(c.id) && !v.hidden(c.lane)) this.drawClip(s, c, 1);
     for (const c of clips) if (s.moving?.has(c.id)) this.drawClip(s, c, 0.75);
 
     // Automation mode: the clips step back so the envelopes read.
     if (s.auto) {
       for (const t of tracks) {
         const y = v.y(t.lane);
-        if (y > H || y + TRACK_H < RULER_H) continue;
+        if (y > H || y + TRACK_H < RULER_H || v.hidden(t.lane)) continue;
         this.rect(0, y + 18, W, y + TRACK_H - 1, C.autoShade);
       }
     }
@@ -225,7 +225,7 @@ export class Timeline {
       const x0 = v.x(s.recording.from), x1 = v.x(s.playhead);
       for (const lane of s.armed || []) {
         const y = v.y(lane);
-        if (y > H || y + TRACK_H < RULER_H) continue;
+        if (y > H || y + TRACK_H < RULER_H || v.hidden(lane)) continue;
         this.rect(x0, y + 2, x1, y + 18, C.recHead);
         this.rect(x0, y + 18, x1, y + TRACK_H - 3, C.rec);
       }
@@ -335,7 +335,7 @@ export class Timeline {
     g.font = '600 10px system-ui, sans-serif';
     for (const t of s.tracks) {
       const y = v.y(t.lane);
-      if (y + TRACK_H < RULER_H || y > v.height) continue;
+      if (y + TRACK_H < RULER_H || y > v.height || v.hidden(t.lane)) continue;
       const key = a.key(t.lane), pts = a.points(t);
       const Y = (val) => pointY(v, t.lane, key, val);
       g.save();
@@ -409,7 +409,7 @@ export class Timeline {
     for (const c of s.clips) {
       const at = c.at, lane = c.lane;
       const x0 = Math.max(0, v.x(at)), x1 = v.x(at + c.len), y = v.y(lane);
-      if (x1 - x0 < 24 || y + TRACK_H < RULER_H || y > v.height) continue;
+      if (x1 - x0 < 24 || y + TRACK_H < RULER_H || y > v.height || v.hidden(lane)) continue;
       g.save();
       g.beginPath();
       g.rect(x0, Math.max(RULER_H, y), x1 - x0 - 4, 20);

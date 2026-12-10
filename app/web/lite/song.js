@@ -43,6 +43,7 @@ export class Song {
     this.pluginErrors = new Map(); // `${lane}:${slot}` → why it couldn't load
     this.pluginEditors = new Set(); // `${lane}:${slot}` whose plug-in has its own window
     this.autoPlaced = new Map(); // `${lane}:${param}` → its points as the engine holds them (JSON)
+    this.routePlaced = new Map(); // lane → its output and sidechain as the engine holds them (JSON)
     this.undos = [];
     this.redos = [];
     this.listeners = new Set();
@@ -98,6 +99,8 @@ export class Song {
       this.engine.automation(lane, param, []);
     }
     this.autoPlaced = new Map();
+    for (const lane of this.routePlaced?.keys() || []) this.engine.route(lane, null, null);
+    this.routePlaced = new Map();
     this.undos = [];
     this.redos = [];
     this.dirty = false;
@@ -210,7 +213,14 @@ export class Song {
         this.midiPlaced.delete(id);
       }
     }
-    for (const t of this.tracks()) {
+    // Routes: those that changed are first cleared, then all set, so a change that swaps two
+    // groups never looks like a loop to the engine half way through.
+    const tracks = this.tracks();
+    const routeKey = (t) => JSON.stringify([t.output, t.sidechain]);
+    const changedRoutes = tracks.filter((t) => this.routePlaced.get(t.lane) !== routeKey(t));
+    for (const t of changedRoutes) this.engine.route(t.lane, null, null);
+    for (const t of changedRoutes) { this.engine.route(t.lane, t.output, t.sidechain); this.routePlaced.set(t.lane, routeKey(t)); }
+    for (const t of tracks) {
       this.engine.track(t.lane, t);
       this.engine.fx(t.lane, t);
       this.engine.instrument(t.lane, t.instrument);
@@ -389,7 +399,7 @@ export class Song {
         len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
       });
     }
-    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, chain: t.chain, instrument: t.instrument }));
+    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument }));
     const midi = this.midiClips().map((c) => ({
       track: c.lane, start: Math.round(c.at * RATE), len: Math.round(c.len * RATE),
       notes: c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]),

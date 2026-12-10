@@ -210,6 +210,15 @@ export function createDevices({ root, song, engine, change, ui }) {
     const sw = h('span', 'swatch');
     sw.style.background = t.color;
     name.append(sw, h('span', 'name', t.name));
+    // Where its sound goes: the master, or a group (one that wouldn't make a loop).
+    const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && L.canRoute(ui.tracks, t.lane, { output: g.lane }));
+    if (groups.length || t.output != null) {
+      const to = routeSelect('Audio to', [[null, 'Master'], ...groups.map((g) => [g.lane, g.name])], t.output,
+        (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, { output: v })));
+      to.classList.add('audio-to');
+      name.append(to);
+    }
+    if (t.group) name.append(h('small', 'dev-note', `Group of ${ui.tracks.filter((x) => x.output === t.lane).length}`));
     out.push(name);
 
     if (t.instrument) out.push(synthDevice(t));
@@ -222,10 +231,15 @@ export function createDevices({ root, song, engine, change, ui }) {
       comp: () => {
         const comp = compDevice('Compressor', t.comp, (k, v) => live('comp', k, v), (label, k, v) => commit(label, 'comp', k, v));
         grMeter = comp.gr;
+        comp.el.querySelector('.params').append(sidechainSelect(t, 'comp'));
         return comp.el;
       },
       saturator: () => saturatorDevice(t.saturator, (k, v) => live('saturator', k, v), (label, k, v) => commit(label, 'saturator', k, v)),
-      gate: () => gateDevice(t.gate, (k, v) => live('gate', k, v), (label, k, v) => commit(label, 'gate', k, v)),
+      gate: () => {
+        const el = gateDevice(t.gate, (k, v) => live('gate', k, v), (label, k, v) => commit(label, 'gate', k, v));
+        el.querySelector('.params').append(sidechainSelect(t, 'gate'));
+        return el;
+      },
       utility: () => utilityDevice(t.utility, (k, v) => live('utility', k, v), (label, k, v) => commit(label, 'utility', k, v)),
     };
     const chain = t.chain.map((key) => {
@@ -249,6 +263,27 @@ export function createDevices({ root, song, engine, change, ui }) {
     sends.append(srow);
     out.push(sends);
     return out;
+  }
+
+  // A labelled select of [value, text] choices (value null for "none").
+  function routeSelect(label, choices, value, onChange) {
+    const box = h('label', 'param route');
+    box.append(h('small', null, label));
+    const sel = h('select');
+    choices.forEach(([v, text], i) => { const o = new Option(text, String(i)); o.selected = v === value; sel.append(o); });
+    sel.onpointerdown = (e) => e.stopPropagation();
+    sel.onkeydown = (e) => e.stopPropagation();
+    sel.onchange = () => { onChange(choices[Number(sel.value)][0]); sel.blur(); };
+    box.append(sel);
+    return box;
+  }
+
+  // A compressor's or gate's sidechain: which track it listens to.
+  function sidechainSelect(t, k) {
+    const choices = [[null, 'Itself'], ...ui.tracks.filter((x) => x.lane !== t.lane && L.canRoute(ui.tracks, t.lane, { sidechain: { [k]: x.lane } })).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
+    const box = routeSelect('Sidechain', choices, t.sidechain[k], (v) => change('Sidechain', (w, r) => L.setTrack(w, r, t.lane, { sidechain: { [k]: v } })));
+    box.title = 'What it listens to: its own sound, or another track’s (ducking under a kick, say)';
+    return box;
   }
 
   // A device's place in its track's chain: its title drags it along the chain, × removes it.

@@ -1384,3 +1384,163 @@ fn true_peak_finds_the_peak_between_samples() {
     let (lufs, tp2) = master::analyse(&s, &s);
     assert!(lufs.is_finite() && (tp2 - tp).abs() < 1e-6);
 }
+
+// ---- Groups and sidechains ----
+
+fn clip_on(c: &mut Controller, track: usize, value: f32) {
+    c.send(Command::AddClip {
+        track,
+        clip: Clip::whole(track as ClipId + 1, 0, constant(48_000, value)),
+    })
+    .unwrap();
+}
+
+fn route(c: &mut Controller, track: usize, output: Option<usize>) {
+    c.send(Command::SetTrackOutput { track, output }).unwrap();
+}
+
+#[test]
+fn a_group_plays_its_tracks_through_its_own_fader_in_the_same_block() {
+    let (mut e, mut c) = small();
+    // Tracks 1 and 3 into group 0 (a group above its tracks, so it runs after them).
+    clip_on(&mut c, 1, 0.5);
+    // Track 3's clip starts mid-block: it must reach the master on that very frame.
+    c.send(Command::AddClip {
+        track: 3,
+        clip: Clip::whole(4, 300, constant(48_000, 0.25)),
+    })
+    .unwrap();
+    route(&mut c, 1, Some(0));
+    route(&mut c, 3, Some(0));
+    c.send(Command::SetTrackGain {
+        track: 0,
+        gain: 0.5,
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let centre = pan_gains(1.0, 0.0)[0];
+    let (l, _) = run(&mut e, 512);
+    let alone = 0.5 * centre * 0.5 * centre;
+    let both = (0.5 + 0.25) * centre * 0.5 * centre;
+    assert!((l[299] - alone).abs() < 1e-5, "{} vs {alone}", l[299]);
+    assert!((l[300] - both).abs() < 1e-5, "{} vs {both}", l[300]);
+    assert!((l[511] - both).abs() < 1e-5);
+    assert!(c.status().take_track_peak(0) > 0.15, "the group meters");
+    // Muting the group silences its tracks.
+    c.send(Command::SetTrackMute {
+        track: 0,
+        mute: true,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    let (l, _) = run(&mut e, 64);
+    assert!(l.iter().all(|v| v.abs() < 1e-7));
+}
+
+#[test]
+fn soloing_a_track_keeps_its_group_and_soloing_a_group_keeps_its_tracks() {
+    let (mut e, mut c) = small();
+    clip_on(&mut c, 1, 0.5);
+    clip_on(&mut c, 2, 0.25);
+    clip_on(&mut c, 3, 0.125); // straight to the master
+    route(&mut c, 1, Some(0));
+    route(&mut c, 2, Some(0));
+    let centre = pan_gains(1.0, 0.0)[0];
+    c.send(Command::SetTrackSolo {
+        track: 1,
+        solo: true,
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 64);
+    let (l, _) = run(&mut e, 64);
+    assert!(
+        (l[63] - 0.5 * centre * centre).abs() < 1e-5,
+        "only track 1, through the group"
+    );
+    c.send(Command::SetTrackSolo {
+        track: 1,
+        solo: false,
+    })
+    .unwrap();
+    c.send(Command::SetTrackSolo {
+        track: 0,
+        solo: true,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    let (l, _) = run(&mut e, 64);
+    assert!(
+        (l[63] - 0.75 * centre * centre).abs() < 1e-5,
+        "the group and both its tracks"
+    );
+}
+
+#[test]
+fn a_route_that_makes_a_loop_is_refused() {
+    let (mut e, mut c) = small();
+    route(&mut c, 1, Some(0));
+    route(&mut c, 0, Some(1)); // loop
+    route(&mut c, 2, Some(2)); // itself
+    route(&mut c, 2, Some(9)); // no such track
+    c.send(Command::SetSidechain {
+        track: 1,
+        device: devices::Device::Comp,
+        source: Some(0), // 0 hears 1 (its group), so 1 can't hear 0
+    })
+    .unwrap();
+    c.send(Command::SetSidechain {
+        track: 1,
+        device: devices::Device::Eq, // not a device with a sidechain
+        source: Some(2),
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert_eq!(c.status().refused(), 5);
+    // Track 1 still reaches the master through group 0.
+    clip_on(&mut c, 1, 0.5);
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 64);
+    assert!(l[63] > 0.2);
+}
+
+#[test]
+fn a_sidechain_ducks_a_track_by_another_tracks_sound() {
+    let (mut e, mut c) = small();
+    clip_on(&mut c, 0, 0.1); // a quiet pad, well under the threshold on its own
+    clip_on(&mut c, 1, 1.0); // a loud key...
+    route(&mut c, 1, Some(2));
+    c.send(Command::SetTrackMute {
+        track: 2,
+        mute: true,
+    })
+    .unwrap(); // ...heard only through a muted group
+    c.send(Command::SetTrackComp {
+        track: 0,
+        comp: fx::CompSettings {
+            on: true,
+            threshold_db: -20.0,
+            ratio: 100.0,
+            knee_db: 0.0,
+            attack_ms: 0.1,
+            release_ms: 50.0,
+            makeup_db: 0.0,
+        },
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let centre = pan_gains(1.0, 0.0)[0];
+    let (l, _) = run(&mut e, 4096);
+    assert!((l[4095] - 0.1 * centre).abs() < 1e-4, "no key: untouched");
+    c.send(Command::SetSidechain {
+        track: 0,
+        device: devices::Device::Comp,
+        source: Some(1),
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 4096);
+    // The key is at -3 dB after track 1's centre pan, 17 dB over: turned down by about 17 dB.
+    let want = 0.1 * centre * fx::db_to_gain(-(fx::gain_to_db(centre) + 20.0) * 0.99);
+    assert!((l[4095] - want).abs() < 2e-3, "{} vs {want}", l[4095]);
+    assert!(c.status().refused() == 0);
+}

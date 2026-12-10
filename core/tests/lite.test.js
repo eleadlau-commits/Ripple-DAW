@@ -224,6 +224,61 @@ test('device chains: add, move and remove devices; each kind once; plug-ins alwa
   assert.equal(L.gateOf({ threshold: 5 }).threshold, 0);
 });
 
+test('groups: Ctrl+G makes a group above the tracks, shifting everything below; ungroup undoes it', () => {
+  const { w, room, a, b } = song(); // a on lane 0, b on lane 9
+  L.setTrack(w, room.id, 2, { name: 'Bass', sidechain: { comp: 9 } });
+  const midi = L.addMidiClip(w, room.id, { lane: 3, at: 0, len: 1 });
+  const g = L.groupTracks(w, room.id, [3, 2]);
+  assert.equal(g, 2, 'above the first picked track');
+  let t = L.tracksOf(w, room.id);
+  assert.equal(t[2].group, true);
+  assert.equal(t[2].name, 'Group');
+  assert.equal(t[3].name, 'Bass');
+  assert.equal(t[3].output, 2);
+  assert.equal(t[4].output, 2);
+  assert.equal(t[3].sidechain.comp, 10, 'routes follow the shift');
+  assert.equal(M.itemOf(w, b.id).lane, 10);
+  assert.equal(M.itemOf(w, a.id).lane, 0);
+  assert.equal(L.midiClipsOf(w, room.id).find((c) => c.id === midi.id).lane, 4);
+  // A clip can't go onto a group track.
+  L.moveClip(w, a.id, { lane: 2, at: 1 });
+  assert.equal(M.itemOf(w, a.id).lane, 0);
+  assert.equal(M.itemOf(w, a.id).at, 1);
+  // Folding hides the group's tracks; groups nest.
+  L.setTrack(w, room.id, 2, { folded: true });
+  assert.deepEqual([...L.hiddenLanes(L.tracksOf(w, room.id))], [3, 4]);
+  const outer = L.groupTracks(w, room.id, [2]);
+  t = L.tracksOf(w, room.id);
+  assert.equal(outer, 2);
+  assert.equal(t[3].output, 2);
+  assert.deepEqual(L.groupsOf(t, 5), [3, 2]);
+  // Ungroup: the inner group's tracks go to the outer group.
+  assert.ok(L.ungroup(w, room.id, 3));
+  t = L.tracksOf(w, room.id);
+  assert.equal(t[3].name, 'Bass');
+  assert.equal(t[3].output, 2);
+  assert.equal(M.itemOf(w, b.id).lane, 10);
+  assert.ok(L.ungroup(w, room.id, 2));
+  t = L.tracksOf(w, room.id);
+  assert.equal(t[2].name, 'Bass');
+  assert.equal(t[2].output, null);
+  assert.equal(t[2].sidechain.comp, 9);
+  assert.equal(M.itemOf(w, b.id).lane, 9);
+});
+
+test('routes that cannot be are taken back to the master', () => {
+  const { w, room } = song();
+  L.setTrack(w, room.id, 1, { output: 2 }); // 2 is not a group
+  L.setTrack(w, room.id, 3, { group: true, output: 4 });
+  L.setTrack(w, room.id, 4, { group: true, output: 3 }); // a loop
+  L.setTrack(w, room.id, 5, { sidechain: { comp: 5, gate: 60 } });
+  const t = L.tracksOf(w, room.id);
+  assert.equal(t[1].output, null);
+  assert.ok(t[3].output == null || t[4].output == null, 'the loop is broken');
+  assert.equal(t[5].sidechain.comp, null);
+  assert.equal(t[5].sidechain.gate, null);
+});
+
 test('returns: A reverb and B delay, settings merged and kept in range', () => {
   const { w, room } = song();
   const [a, b] = L.returnsOf(room);

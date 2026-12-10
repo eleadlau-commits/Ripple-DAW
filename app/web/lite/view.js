@@ -20,8 +20,33 @@ export class View {
 
   x(t) { return (t - this.scrollX) * this.pps; }
   time(x) { return this.scrollX + x / this.pps; }
-  y(lane) { return RULER_H + lane * TRACK_H - this.scrollY; }
-  lane(y) { return Math.floor((y - RULER_H + this.scrollY) / TRACK_H); }
+  y(lane) { return RULER_H + this.row(lane) * TRACK_H - this.scrollY; }
+  lane(y) {
+    const row = Math.floor((y - RULER_H + this.scrollY) / TRACK_H);
+    const rows = this.lanes;
+    if (!rows || row < 0) return row;
+    return row < rows.length ? rows[row] : rows[rows.length - 1] + 1 + (row - rows.length);
+  }
+
+  // Lanes folded away inside a group: they take no row. `count` is how many tracks there are.
+  setHidden(hidden, count) {
+    if (!hidden?.size) { this.lanes = this.rowOf = this.hiddenSet = null; return; }
+    this.hiddenSet = hidden;
+    this.lanes = [];
+    this.rowOf = [];
+    for (let l = 0; l < count; l++) {
+      // A hidden lane sits on the row of the visible lane above it (its folded group).
+      if (!hidden.has(l)) this.lanes.push(l);
+      this.rowOf[l] = Math.max(0, this.lanes.length - 1);
+    }
+  }
+  row(lane) {
+    if (!this.rowOf) return lane;
+    return lane < this.rowOf.length ? this.rowOf[lane] : this.lanes.length + (lane - this.rowOf.length);
+  }
+  hidden(lane) { return !!this.hiddenSet?.has(lane); }
+  // How many rows the tracks take.
+  rows(count) { return this.lanes ? this.lanes.length + Math.max(0, count - this.rowOf.length) : count; }
 
   // Zoom by `factor`, keeping the time under pixel x where it is.
   zoom(factor, x = this.width / 2) {
@@ -92,7 +117,7 @@ export function hit(clips, view, x, y) {
   const t = view.time(x);
   for (let i = clips.length - 1; i >= 0; i--) {
     const c = clips[i];
-    if (c.lane === lane && t >= c.at && t <= c.at + c.len) return c;
+    if (c.lane === lane && !view.hidden(lane) && t >= c.at && t <= c.at + c.len) return c;
   }
   return null;
 }
@@ -122,5 +147,5 @@ export function grab(clips, view, x, y) {
 export function boxed(clips, view, x0, y0, x1, y1) {
   const [ta, tb] = [view.time(Math.min(x0, x1)), view.time(Math.max(x0, x1))];
   const [la, lb] = [view.lane(Math.min(y0, y1)), view.lane(Math.max(y0, y1))];
-  return clips.filter((c) => c.lane >= la && c.lane <= lb && c.at < tb && c.at + c.len > ta);
+  return clips.filter((c) => c.lane >= la && c.lane <= lb && !view.hidden(c.lane) && c.at < tb && c.at + c.len > ta);
 }

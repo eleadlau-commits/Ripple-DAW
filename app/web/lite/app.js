@@ -33,7 +33,7 @@ try {
 // sel: the selected clips' ids. drag: what the pointer is doing (move, a trim, a fade, a box,
 // the loop brace). Drags change nothing until the pointer is released: one undo step each.
 const ui = {
-  sel: new Set(), lane: 0, drag: null, scrub: false, playing: false, tracks: [], clips: [],
+  sel: new Set(), lane: 0, lanes: new Set([0]), drag: null, scrub: false, playing: false, tracks: [], clips: [],
   armed: new Set(), recording: null, gridPx: 14, snap: true, metronome: false, countIn: 0, clipboard: null,
   auto: false, autoKeys: new Map(), // automation mode, and which parameter each lane shows
 };
@@ -44,6 +44,8 @@ const selectOnly = (id) => { ui.sel = new Set(id ? [id] : []); };
 song.onChange(() => {
   ui.tracks = song.tracks();
   ui.clips = song.clips();
+  view.setHidden(L.hiddenLanes(ui.tracks), ui.tracks.length);
+  for (const l of ui.lanes) if (!ui.tracks[l]) ui.lanes.delete(l);
   const ids = new Set(ui.clips.map((c) => c.id));
   for (const id of ui.sel) if (!ids.has(id)) ui.sel.delete(id);
   const loop = song.loop();
@@ -139,7 +141,11 @@ function renderHeads() {
   heads.length = 0;
   for (const t of ui.tracks) {
     const row = document.createElement('div');
-    row.className = `head${t.lane === ui.lane ? ' sel' : ''}`;
+    row.className = `head${ui.lanes.has(t.lane) || t.lane === ui.lane ? ' sel' : ''}${t.group ? ' group' : ''}`;
+    // Inside groups: indented, with the group's colour down the left; folded away: no row.
+    const depth = L.groupsOf(ui.tracks, t.lane).length;
+    if (depth) { row.style.paddingLeft = `${depth * 12}px`; row.style.setProperty('--group', ui.tracks[t.output].color); row.classList.add('in-group'); }
+    if (view.hidden(t.lane)) row.hidden = true;
     row.innerHTML = '<span class="swatch"></span><span class="name"></span><button class="arm" title="Arm for recording (A)">●</button><button class="mute" title="Mute (M)">M</button><button class="solo" title="Solo (S)">S</button><div class="knobs"><span class="knob vol" title="Volume: drag up or down (Shift: finer), double-click for 0 dB"></span><span class="knob pan" title="Pan: drag left or right, double-click to centre"></span></div><div class="meter"><i></i></div>';
     const vol = row.querySelector('.vol'), pan = row.querySelector('.pan');
     knob(vol, {
@@ -178,16 +184,26 @@ function renderHeads() {
     const name = row.querySelector('.name');
     name.textContent = t.name;
     if (t.instrument) { const k = document.createElement('span'); k.className = 'kind'; k.textContent = '♪'; k.title = 'Instrument track: the built-in synth'; name.append(k); }
+    if (t.group) {
+      const fold = document.createElement('button');
+      fold.className = 'fold';
+      fold.textContent = t.folded ? '▸' : '▾';
+      fold.title = t.folded ? 'Show the group\'s tracks' : 'Fold the group\'s tracks away';
+      fold.onpointerdown = (e) => e.stopPropagation();
+      fold.onclick = (e) => { e.stopPropagation(); change(t.folded ? 'Unfold group' : 'Fold group', (w, r) => L.setTrack(w, r, t.lane, { folded: !t.folded })); };
+      name.prepend(fold);
+    }
     name.title = 'Double-click to rename';
     name.ondblclick = () => rename(t, name);
-    const [arm, mute, solo] = row.querySelectorAll('button');
+    const [arm, mute, solo] = row.querySelectorAll('button:not(.fold)');
+    if (t.group) arm.style.visibility = 'hidden'; // a group records nothing
     arm.classList.toggle('on', ui.armed.has(t.lane));
     arm.onclick = (e) => { e.stopPropagation(); toggleArm(t.lane); };
     mute.classList.toggle('on', t.mute);
     solo.classList.toggle('on', t.solo);
     mute.onclick = (e) => { e.stopPropagation(); toggle(t.lane, 'mute'); };
     solo.onclick = (e) => { e.stopPropagation(); toggle(t.lane, 'solo'); };
-    row.onpointerdown = () => selectLane(t.lane);
+    row.onpointerdown = (e) => selectLane(t.lane, e.shiftKey || e.ctrlKey || e.metaKey);
     meters[t.lane] = row.querySelector('.meter i');
     rows.append(row);
   }
@@ -213,11 +229,44 @@ function toggle(lane, key) {
   if (t) change(key === 'mute' ? 'Mute' : 'Solo', (w, r) => L.setTrack(w, r, lane, { [key]: !t[key] }));
 }
 
-function selectLane(lane) {
+// Selects a track; with `add` (Shift or Ctrl) adds it to the tracks selected, or takes it out.
+function selectLane(lane, add = false) {
   ui.master = false;
   document.body.classList.remove('master-shown');
-  ui.lane = Math.max(0, Math.min(ui.tracks.length - 1, lane));
-  [...$('head-rows').children].forEach((row, i) => row.classList.toggle('sel', i === ui.lane));
+  lane = Math.max(0, Math.min(ui.tracks.length - 1, lane));
+  if (add && ui.lanes.has(lane) && ui.lanes.size > 1) {
+    ui.lanes.delete(lane);
+    if (ui.lane === lane) ui.lane = [...ui.lanes][0];
+  } else {
+    if (!add) ui.lanes.clear();
+    ui.lanes.add(lane);
+    ui.lane = lane;
+  }
+  [...$('head-rows').children].forEach((row, i) => row.classList.toggle('sel', ui.lanes.has(i)));
+}
+
+// Ctrl+G: the selected tracks into a new group; Ctrl+Shift+G takes the selected group away.
+function groupSelected() {
+  const lanes = ui.lanes.size ? [...ui.lanes] : [ui.lane];
+  let made = null;
+  change('Group tracks', (w, r) => { made = L.groupTracks(w, r, lanes); });
+  if (made == null) { toast('No room for another track'); return; }
+  // Lanes below the group moved down one: disarm (the engine's inputs are per lane) and keep
+  // each lane's automation choice with its track.
+  disarmAll();
+  const shift = (l) => (l >= made ? l + 1 : l);
+  for (const [l, k] of [...ui.autoKeys]) { ui.autoKeys.delete(l); ui.autoKeys.set(shift(l), k); }
+  selectLane(made);
+  toast(`Grouped ${lanes.length} track${lanes.length === 1 ? '' : 's'} (Ctrl+Shift+G to ungroup)`);
+}
+function ungroupSelected() {
+  const lane = ui.lane;
+  if (!ui.tracks[lane]?.group) { toast('Select a group track to ungroup'); return; }
+  change('Ungroup', (w, r) => L.ungroup(w, r, lane));
+  disarmAll();
+  const shift = (l) => (l > lane ? l - 1 : l);
+  for (const [l, k] of [...ui.autoKeys]) { ui.autoKeys.delete(l); if (l !== lane) ui.autoKeys.set(shift(l), k); }
+  selectLane(Math.min(lane, ui.tracks.length - 1));
 }
 
 function toggleDevices() {
@@ -615,8 +664,8 @@ ink.addEventListener('wheel', (e) => {
   e.preventDefault();
   const { x } = local(e);
   if (e.ctrlKey || e.metaKey) view.zoom(Math.exp(-e.deltaY * 0.002), x);
-  else if (e.shiftKey) view.scrollBy(e.deltaY, 0, ui.tracks.length);
-  else view.scrollBy(e.deltaX, e.deltaY, ui.tracks.length);
+  else if (e.shiftKey) view.scrollBy(e.deltaY, 0, view.rows(ui.tracks.length));
+  else view.scrollBy(e.deltaX, e.deltaY, view.rows(ui.tracks.length));
 }, { passive: false });
 
 // ---- Dropping files and bin recordings ----
@@ -671,6 +720,11 @@ async function playStop() {
 // ---- Recording ----
 
 // Arms or disarms a track. The first arm asks the browser for the audio input.
+function disarmAll() {
+  for (const l of ui.armed) engine.arm(l, false);
+  ui.armed.clear();
+}
+
 async function toggleArm(lane) {
   if (ui.armed.has(lane)) {
     ui.armed.delete(lane);
@@ -967,6 +1021,12 @@ add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggl
 add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Delete clips', (w) => { for (const id of ids) L.removeClip(w, id); }); } });
 add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); } });
 add({ id: 'select-all', name: 'Select every clip', keys: ['Ctrl+A'], run: () => { ui.sel = new Set(ui.clips.map((c) => c.id)); } });
+add({ id: 'group', name: 'Group the selected tracks', keys: ['Ctrl+G'], run: groupSelected });
+add({ id: 'ungroup', name: 'Ungroup', keys: ['Ctrl+Shift+G'], run: ungroupSelected });
+add({ id: 'fold', name: 'Fold or unfold the selected group', keys: ['Alt+Enter'], run: () => {
+  const t = ui.tracks[ui.lane];
+  if (t?.group) change(t.folded ? 'Unfold group' : 'Fold group', (w, r) => L.setTrack(w, r, t.lane, { folded: !t.folded }));
+} });
 add({ id: 'split', name: 'Split at the playhead', keys: ['Ctrl+E'], run: split });
 add({ id: 'duplicate', name: 'Duplicate', keys: ['Ctrl+D'], when: hasSel, run: duplicate });
 add({ id: 'copy', name: 'Copy', keys: ['Ctrl+C'], when: hasSel, run: copy });

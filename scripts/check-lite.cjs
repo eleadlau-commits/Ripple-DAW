@@ -302,6 +302,31 @@ const shot = process.argv[3];
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => !ripple.song.room.master?.limiter?.on);
 
+    // Groups: pick tracks 1 and 2 (click, Shift+click), Ctrl+G; the group plays them; fold it;
+    // a compressor listens to another track; undo it all.
+    await page.keyboard.press('Escape');
+    await page.click('.head >> nth=0 >> .name');
+    await page.click('.head >> nth=1 >> .name', { modifiers: ['Shift'] });
+    const lanesBefore = await page.evaluate(() => ripple.song.clips().map((c) => [c.id, c.lane]));
+    await page.keyboard.press('Control+g');
+    await page.waitForFunction(() => ripple.song.tracks()[0].group === true);
+    assert.deepEqual(await page.evaluate(() => [1, 2].map((l) => ripple.song.tracks()[l].output)), [0, 0]);
+    assert.deepEqual(await page.evaluate(() => ripple.song.clips().map((c) => [c.id, c.lane])), lanesBefore.map(([id, l]) => [id, l + 1]), 'clips moved down with their tracks');
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.engine.status.peaks?.[0] > 0.01, null, { timeout: 5000 });
+    await page.keyboard.press('Space');
+    await page.click('.head.group .fold');
+    await page.waitForFunction(() => document.querySelectorAll('#head-rows .head[hidden]').length === 2);
+    await page.click('#head-rows .head:not([hidden]) >> nth=1 >> .name'); // lane 3, under the folded group
+    await page.waitForFunction(() => ripple.ui.lane === 3);
+    await page.waitForSelector('#devices .device.comp .route select');
+    await page.locator('#devices .device.comp .route select').selectOption({ label: '2 ' + (await page.evaluate(() => ripple.song.tracks()[1].name)) });
+    await page.waitForFunction(() => ripple.song.tracks()[3].sidechain.comp === 1);
+    for (let i = 0; i < 3; i++) await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.tracks()[0].group);
+    assert.deepEqual(await page.evaluate(() => ripple.song.clips().map((c) => [c.id, c.lane])), lanesBefore);
+
     // Export the whole song as 16-bit FLAC.
     const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');
