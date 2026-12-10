@@ -1125,6 +1125,40 @@ impl Engine {
     }
 
     /// Fills `left` and `right` (same length) with the next block of the mix. Real-time safe.
+    /// The master chain, then the fader; the meters read what leaves.
+    fn master_chain(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool) {
+        self.master_eq.process(left, right);
+        self.master_comp.process(left, right);
+        raise_peak(
+            &self.status.master_reduction[0],
+            0.0 - self.master_comp.reduction,
+        );
+        self.limiter.process(left, right, lookahead);
+        raise_peak(
+            &self.status.master_reduction[1],
+            0.0 - self.limiter.reduction,
+        );
+        let mg = self.master_gain;
+        let peaks = dsp::ramp_in_place(left, right, self.master_current, mg);
+        self.master_current = mg;
+        raise_peak(&self.status.master_peak[0], peaks[0]);
+        raise_peak(&self.status.master_peak[1], peaks[1]);
+    }
+
+    /// Runs a finished pre-master render (the song with the master chain off and its fader
+    /// at one) through the master chain and fader, in place, as playing would. An export that
+    /// tries several master settings renders the song once and only this again. Applies
+    /// queued commands first. Offline only: the master's state carries on from wherever it
+    /// was, so use a fresh engine for each pass.
+    pub fn master_offline(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.apply_commands();
+        self.master_current = self.master_gain;
+        let b = self.config.max_block.max(1);
+        for (l, r) in left.chunks_mut(b).zip(right.chunks_mut(b)) {
+            self.master_chain(l, r, true);
+        }
+    }
+
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.process_with_input(Input::NONE, left, right);
     }
@@ -1914,25 +1948,9 @@ impl Engine {
             raise_peak(&self.status.return_peaks[r], peak);
         }
 
-        // The master chain, then the fader; the meters read what leaves.
-        self.master_eq.process(left, right);
-        self.master_comp.process(left, right);
-        raise_peak(
-            &self.status.master_reduction[0],
-            0.0 - self.master_comp.reduction,
-        );
         // Reduced latency while anything monitors: no look-ahead delay on what's heard live.
         let monitoring = self.tracks.iter().any(Track::monitoring);
-        self.limiter.process(left, right, !monitoring);
-        raise_peak(
-            &self.status.master_reduction[1],
-            0.0 - self.limiter.reduction,
-        );
-        let mg = self.master_gain;
-        let peaks = dsp::ramp_in_place(left, right, self.master_current, mg);
-        self.master_current = mg;
-        raise_peak(&self.status.master_peak[0], peaks[0]);
-        raise_peak(&self.status.master_peak[1], peaks[1]);
+        self.master_chain(left, right, !monitoring);
         self.loudness.process(left, right);
         let at = self.status.scope_at.load(Ordering::Relaxed);
         for i in 0..n {

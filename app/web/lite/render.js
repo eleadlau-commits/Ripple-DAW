@@ -102,16 +102,42 @@ const dbOf = (g) => (g > 0 ? 20 * Math.log10(g) : -Infinity);
 // Renders to a loudness target. target: { kind: 'none' } (as mixed), { kind: 'peak' } (peak
 // normalized to -0.3 dBFS), or { kind: 'lufs', lufs, truePeak } (dBTP). For a LUFS target the
 // master limiter is switched on (keeping its release, and its ceiling if lower) and its drive
-// is set, render by render, until the song measures within 0.3 LU of the target with its true
-// peak at or under the ceiling. Returns { left, right, lufs, truePeak, passes }.
+// is set, pass by pass, until the song measures within 0.3 LU of the target with its true
+// peak at or under the ceiling. The song is rendered once, before the master; each pass runs
+// only the master chain again. Returns { left, right, lufs, truePeak, passes }.
 export function renderTo(wasm, job, target = { kind: 'none' }, progress = () => {}) {
-  return toTarget((masterFx, p) => render(wasm, { ...job, masterFx }, p), wasm, job.masterFx, target, progress);
+  const renderWith = (masterFx, p, gain) => render(wasm, { ...job, masterFx, master: gain ?? job.master }, p);
+  return toTarget(renderWith, wasm, job.masterFx, target, progress, job.master ?? 1);
 }
 
-// The same, through any renderer: `renderWith(masterFx, progress)` renders the song with that
-// master chain and returns (or resolves with) { left, right } — the desktop engine does it with
-// the plug-ins. Returns a promise when the renderer does.
-export function toTarget(renderWith, wasm, masterFx, target = { kind: 'none' }, progress = () => {}) {
+// The master chain switched off: what a pre-master render uses.
+export const masterOff = (fx = {}) => ({
+  eq: { ...(fx.eq || {}), on: false }, comp: { ...(fx.comp || {}), on: false }, limiter: { ...(fx.limiter || { gain: 0, ceiling: -1, release: 100 }), on: false },
+});
+
+// Runs a pre-master render through the master chain `fx` and fader `gain`, in the engine's
+// own code, and measures it. Returns { left, right, lufs, truePeak }; `pre` is left as it was.
+export function masterPass(wasm, pre, fx, gain = 1) {
+  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+  w.rl_init(BLOCK, 1, 1);
+  applyMaster(w, fx);
+  w.rl_master_gain(gain);
+  const n = pre.left.length;
+  const at = w.rl_analyse_ptr(n); // may grow memory: take the buffer after
+  new Float32Array(w.memory.buffer, at, n).set(pre.left);
+  new Float32Array(w.memory.buffer, at + 4 * n, n).set(pre.right);
+  w.rl_master_apply();
+  const left = new Float32Array(w.memory.buffer, at, n).slice();
+  const right = new Float32Array(w.memory.buffer, at + 4 * n, n).slice();
+  w.rl_analyse();
+  return { left, right, lufs: w.rl_analysed(0), truePeak: w.rl_analysed(1) };
+}
+
+// The same, through any renderer: `renderWith(masterFx, progress, gain)` renders the song with
+// that master chain and master fader (gain undefined: the song's own) and returns (or resolves
+// with) { left, right } — the desktop engine does it with the plug-ins. Returns a promise when
+// the renderer does.
+export function toTarget(renderWith, wasm, masterFx, target = { kind: 'none' }, progress = () => {}, gain = 1) {
   const then = (x, f) => (x && typeof x.then === 'function' ? x.then(f) : f(x));
   if (target.kind !== 'lufs') {
     return then(renderWith(masterFx, progress), (out) => {
@@ -123,21 +149,20 @@ export function toTarget(renderWith, wasm, masterFx, target = { kind: 'none' }, 
   const was = fx.limiter || { on: false, gain: 0, ceiling: -1, release: 100 };
   let ceiling = Math.min(was.on ? was.ceiling : -1, target.truePeak ?? -1);
   let drive = was.on ? was.gain : 0;
-  const PASSES = 5;
-  const pass = (k) => {
-    const limiter = { on: true, gain: drive, ceiling, release: was.release ?? 100 };
-    return then(renderWith({ ...fx, limiter }, (p) => progress((k + p) / PASSES)), (out) => {
-      const a = analyse(wasm, out.left, out.right);
-      const done = () => { progress(1); return { ...out, ...a, passes: k + 1 }; };
-      if (!Number.isFinite(a.lufs) || k + 1 >= PASSES) return done();
-      const short = target.lufs - a.lufs, over = dbOf(a.truePeak) - (target.truePeak ?? -1);
-      if (Math.abs(short) < 0.3 && over <= 0.05) return done();
+  const PASSES = 5, SONG = 0.85; // the render's share of the progress bar
+  return then(renderWith(masterOff(fx), (p) => progress(p * SONG), 1), (pre) => {
+    for (let k = 0; ; k++) {
+      const limiter = { on: true, gain: drive, ceiling, release: was.release ?? 100 };
+      const out = masterPass(wasm, pre, { ...fx, limiter }, gain);
+      progress(SONG + ((1 - SONG) * (k + 1)) / PASSES);
+      const finish = () => { progress(1); return { ...out, passes: k + 1 }; };
+      if (!Number.isFinite(out.lufs) || k + 1 >= PASSES) return finish();
+      const short = target.lufs - out.lufs, over = dbOf(out.truePeak) - (target.truePeak ?? -1);
+      if (Math.abs(short) < 0.3 && over <= 0.05) return finish();
       drive = Math.max(-24, Math.min(24, drive + short));
       if (over > 0.05) ceiling -= over;
-      return pass(k + 1);
-    });
-  };
-  return pass(0);
+    }
+  });
 }
 
 // Scales to a peak of -0.3 dBFS.

@@ -1782,3 +1782,70 @@ fn the_scope_keeps_the_last_frames_of_the_output() {
         assert!((v - 0.5 * (l[32 + i] + r[32 + i])).abs() < 1e-7);
     }
 }
+
+#[test]
+fn the_master_on_a_premaster_render_matches_a_full_render() {
+    let song = |c: &mut Controller, master: bool| {
+        let s = Arc::new(Sample::new(
+            sine(24_000, 200.0, 0.9),
+            sine(24_000, 310.0, 0.8),
+        ));
+        c.send(Command::AddClip {
+            track: 0,
+            clip: Clip::whole(1, 0, s),
+        })
+        .unwrap();
+        if master {
+            c.send(Command::SetMasterGain(0.7)).unwrap();
+            c.send(Command::SetMasterEq(fx::EqSettings {
+                on: true,
+                cut: 40.0,
+                low_freq: 120.0,
+                low_db: 3.0,
+                mid_freq: 1000.0,
+                mid_db: -2.0,
+                mid_q: 1.0,
+                high_freq: 8000.0,
+                high_db: 1.5,
+            }))
+            .unwrap();
+            c.send(Command::SetMasterComp(fx::CompSettings {
+                on: true,
+                threshold_db: -18.0,
+                ..Default::default()
+            }))
+            .unwrap();
+            c.send(Command::SetLimiter(master::LimiterSettings {
+                on: true,
+                gain_db: 8.0,
+                ceiling_db: -1.0,
+                release_ms: 80.0,
+            }))
+            .unwrap();
+        }
+        c.send(Command::Play).unwrap();
+    };
+    // As exports render: one frame first (so the faders start at full level), then blocks.
+    let render = |e: &mut Engine| {
+        let (mut l, mut r) = (vec![0.0; 24_000], vec![0.0; 24_000]);
+        e.process(&mut l[..1], &mut r[..1]);
+        e.process(&mut l[1..], &mut r[1..]);
+        (l, r)
+    };
+    let (mut e, mut c) = small();
+    song(&mut c, true);
+    let (fl, fr) = render(&mut e);
+    let (mut e, mut c) = small();
+    song(&mut c, false);
+    let (mut pl, mut pr) = render(&mut e);
+    let (mut m, mut mc) = small();
+    song(&mut mc, true);
+    m.master_offline(&mut pl, &mut pr);
+    let worst = fl
+        .iter()
+        .zip(&pl)
+        .chain(fr.iter().zip(&pr))
+        .fold(0.0f32, |w, (a, b)| w.max((a - b).abs()));
+    assert!(worst < 1e-5, "{worst}");
+    assert!(fl.iter().any(|x| x.abs() > 0.5), "the song is there");
+}

@@ -63,7 +63,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           buffer: m.type === 'buffer' ? { type: 'buffer', frames: (buffer = m.frames), error: null } : null,
           render: { type: 'render', frames: m.frames },
         }[m.type];
-        if (m.type === 'render') { window.__render = m; setTimeout(() => window.__ripple({ type: 'renderprogress', p: 0.5 }), 2); }
+        if (m.type === 'render') { window.__render = { ...m, renders: (window.__render?.renders || 0) + 1 }; setTimeout(() => window.__ripple({ type: 'renderprogress', p: 0.5 }), 2); }
         if (answer) setTimeout(() => window.__ripple(answer), 5);
       },
     };
@@ -138,8 +138,11 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.ok(r.frames > 48000 && r.start === 0, `frames ${r.frames}`);
     assert.ok(r.messages.some((m) => m.type === 'clip') && r.messages.some((m) => m.type === 'tempo'), 'the song goes with it');
     assert.ok(!r.messages.some((m) => m.type === 'loop' || m.type === 'play'), 'nothing live');
-    assert.equal(r.messages.at(-1).type, 'masterfx');
-    assert.ok(r.messages.at(-1).limiter.on, 'the loudness pass drives the limiter');
+    // A loudness target renders the song once before the master (chain off, fader at 1); the
+    // limiter passes then run in the page.
+    assert.deepEqual(r.messages.slice(-2).map((m) => m.type), ['masterfx', 'master']);
+    assert.ok(!r.messages.at(-2).limiter.on && r.messages.at(-1).gain === 1, 'rendered before the master');
+    assert.equal(r.renders, 1, 'rendered once');
     const ex = await page.evaluate(() => ripple.lastExport);
     assert.ok(ex.bytes > 48000 * 4, JSON.stringify(ex));
 

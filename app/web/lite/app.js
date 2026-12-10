@@ -883,7 +883,8 @@ async function runExport() {
     const messages = await song.offlineMessages();
     const frames = job.end - job.start;
     const progress = (p) => { bar.firstChild.style.width = `${Math.round(p * 100)}%`; };
-    rendering = toTarget((masterFx, p) => engine.render([...messages, { type: 'masterfx', ...masterFx }], job.start, frames, p), engine.wasm, job.masterFx, target, progress);
+    const renderWith = (masterFx, p, gain) => engine.render([...messages, { type: 'masterfx', ...masterFx }, ...(gain == null ? [] : [{ type: 'master', gain }])], job.start, frames, p);
+    rendering = toTarget(renderWith, engine.wasm, job.masterFx, target, progress, job.master ?? 1);
     const out = await rendering.finally(() => { rendering = null; if (!$('export-box').hidden) $('export-go').disabled = false; });
     if (exporting !== worker) return; // cancelled while it rendered
     worker.postMessage({ format, target, rendered: out }, [out.left.buffer, out.right.buffer]);

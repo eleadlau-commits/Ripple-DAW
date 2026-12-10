@@ -129,6 +129,20 @@ pub extern "C" fn rl_analyse() {
     })
 }
 
+/// Runs the render written at `rl_analyse_ptr` (a pre-master render: the song with the master
+/// chain off and its fader at 1) through this engine's master chain and fader, in place: an
+/// export tries several limiter settings on one render of the song. Then read it back, and
+/// `rl_analyse` measures it. Use a fresh instance for each pass.
+#[no_mangle]
+pub extern "C" fn rl_master_apply() {
+    ANALYSIS.with(|a| {
+        let mut a = a.borrow_mut();
+        let n = a.0.len() / 2;
+        let (l, r) = a.0.split_at_mut(n);
+        with(|st| st.engine.master_offline(l, r));
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn rl_analysed(which: u32) -> f32 {
     ANALYSIS.with(|a| a.borrow().1.get(which as usize).copied().unwrap_or(0.0))
