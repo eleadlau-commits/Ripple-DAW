@@ -129,6 +129,55 @@ pub fn run_with(tracks: usize, clips: usize, block: usize, blocks: usize, effect
 /// warm saturator, EQ, a compressor keyed by track 0 (before its fader on every other track),
 /// a utility with bass mono, both sends; the master glue compressor and limiter on.
 pub fn run_mix(tracks: usize, block: usize, blocks: usize) -> Report {
+    run_mix_auto(tracks, block, blocks, &[], false)
+}
+
+/// A plug-in for the benchmark: a gain whose parameter 0 automation sets (it ramps across
+/// each block when it is given a start and an end point), standing in for a VST3.
+#[derive(Debug, Default)]
+pub struct BenchGain {
+    gain: f32,
+    target: f32,
+    at: u32,
+}
+
+impl crate::Plugin for BenchGain {
+    fn process(
+        &mut self,
+        _transport: &crate::Transport,
+        _events: &[crate::NoteEvent],
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        let n = left.len();
+        let end = (self.at as usize).min(n.saturating_sub(1));
+        let step = (self.target - self.gain) / (end + 1) as f32;
+        for i in 0..n {
+            if i <= end {
+                self.gain += step;
+            }
+            left[i] *= self.gain;
+            right[i] *= self.gain;
+        }
+        self.gain = self.target;
+        self.at = 0;
+    }
+
+    fn set_param(&mut self, _id: u32, value: f64) {
+        self.target = value as f32;
+    }
+}
+
+/// The whole mix of [`run_mix`] with every track automating `autos` device parameters (slow
+/// ramps, so the value moves every block) and, with `plugin`, a [`BenchGain`] insert on every
+/// track with its gain automated the same way.
+pub fn run_mix_auto(
+    tracks: usize,
+    block: usize,
+    blocks: usize,
+    autos: &[crate::params::DeviceParam],
+    plugin: bool,
+) -> Report {
     use crate::devices::{Device, GateSettings, SaturatorSettings, UtilitySettings};
     let groups = tracks.div_ceil(8);
     let all = tracks + groups;
@@ -136,7 +185,7 @@ pub fn run_mix(tracks: usize, block: usize, blocks: usize) -> Report {
         max_block: block,
         tracks: all,
         clips_per_track: 2,
-        queue: all * 16 + 16,
+        queue: all * (16 + autos.len() + 2) + 16,
         record_buffer: 4096,
         max_latency: 0,
     });
@@ -224,6 +273,38 @@ pub fn run_mix(tracks: usize, block: usize, blocks: usize) -> Report {
                 track: t,
                 send,
                 amount: 0.2,
+            })
+            .unwrap();
+        }
+    }
+    let ramp = |a: f32, b: f32| {
+        Some(Arc::new(crate::Envelope::new(vec![
+            (0, a),
+            (SAMPLE_RATE as u64 * 120, b),
+        ])))
+    };
+    for t in 0..tracks {
+        for &p in autos {
+            let (lo, hi) = p.range();
+            ctl.send(Command::SetAutomation {
+                track: t,
+                param: crate::Param::Device(p),
+                envelope: ramp(lo + (hi - lo) * 0.3, lo + (hi - lo) * 0.6),
+            })
+            .unwrap();
+        }
+        if plugin {
+            ctl.send(Command::SetPlugin {
+                track: t,
+                slot: crate::Slot::Insert(0),
+                plugin: Some(Box::new(BenchGain::default())),
+            })
+            .unwrap();
+            ctl.send(Command::SetPluginAutomation {
+                track: t,
+                slot: crate::Slot::Insert(0),
+                id: 0,
+                envelope: ramp(0.5, 1.0),
             })
             .unwrap();
         }
