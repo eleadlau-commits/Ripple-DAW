@@ -1849,3 +1849,63 @@ fn the_master_on_a_premaster_render_matches_a_full_render() {
     assert!(worst < 1e-5, "{worst}");
     assert!(fl.iter().any(|x| x.abs() > 0.5), "the song is there");
 }
+
+#[test]
+fn routes_sent_together_are_refused_exactly_as_one_by_one() {
+    // Random outputs and sidechains, some making loops: all in one block, or a block each,
+    // the same ones are refused and the routing ends the same.
+    let config = Config {
+        max_block: 32,
+        tracks: 12,
+        clips_per_track: 1,
+        queue: 512,
+        record_buffer: 1024,
+    };
+    let mut seed = 0x2545_f491_u64;
+    let mut rand = |m: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % m as u64) as usize
+    };
+    let mut refused = 0;
+    for _ in 0..40 {
+        // (output?, track, to, pre)
+        let cmds: Vec<(bool, usize, Option<usize>, bool)> = (0..60)
+            .map(|_| {
+                (
+                    rand(2) == 0,
+                    rand(12),
+                    (rand(13) < 12).then(|| rand(12)),
+                    rand(2) == 0,
+                )
+            })
+            .collect();
+        let cmd = |&(output, track, to, pre): &(bool, usize, Option<usize>, bool)| {
+            if output {
+                Command::SetTrackOutput { track, output: to }
+            } else {
+                Command::SetSidechain {
+                    track,
+                    device: devices::Device::Comp,
+                    source: to,
+                    pre,
+                }
+            }
+        };
+        let (mut a, mut ca) = new(config);
+        let (mut b, mut cb) = new(config);
+        for c in &cmds {
+            ca.send(cmd(c)).unwrap();
+            cb.send(cmd(c)).unwrap();
+            run(&mut b, 1);
+        }
+        run(&mut a, 1);
+        assert_eq!(ca.status().refused(), cb.status().refused());
+        refused += ca.status().refused();
+        assert_eq!(a.routing.outputs, b.routing.outputs);
+        assert_eq!(a.routing.keys, b.routing.keys);
+        assert_eq!(a.routing.order, b.routing.order);
+    }
+    assert!(refused > 40, "loops were tried: {refused}");
+}

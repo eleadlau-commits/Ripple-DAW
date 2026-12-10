@@ -1280,13 +1280,13 @@ impl Engine {
                     let fits = track < n && output.is_none_or(|g| g < n && g != track);
                     let was = self.routing.outputs.get(track).copied();
                     match (fits, was) {
-                        (true, Some(was)) => {
-                            self.routing.outputs[track] = output;
-                            if self.routing.reorder() {
-                                self.update_solo();
-                            } else {
-                                self.routing.outputs[track] = was;
+                        (true, Some(_)) => {
+                            // track -> g closes a loop when g already reaches track.
+                            if output.is_some_and(|g| self.routing.reaches(g, track)) {
                                 self.refuse();
+                            } else {
+                                self.routing.outputs[track] = output;
+                                self.routing.dirty = true;
                             }
                         }
                         _ => self.refuse(),
@@ -1307,13 +1307,13 @@ impl Engine {
                     let fits = track < n && source.is_none_or(|s| s < n && s != track);
                     match (slot, fits) {
                         (Some(k), true) => {
-                            let was = (self.routing.keys[track][k], self.routing.pre[track][k]);
-                            self.routing.keys[track][k] = source;
-                            self.routing.pre[track][k] = pre;
-                            if !self.routing.reorder() {
-                                (self.routing.keys[track][k], self.routing.pre[track][k]) = was;
-                                self.routing.reorder();
+                            // source -> track closes a loop when track already reaches source.
+                            if source.is_some_and(|s| self.routing.reaches(track, s)) {
                                 self.refuse();
+                            } else {
+                                self.routing.keys[track][k] = source;
+                                self.routing.pre[track][k] = pre;
+                                self.routing.dirty = true;
                             }
                         }
                         _ => self.refuse(),
@@ -1643,6 +1643,12 @@ impl Engine {
                     }
                 }
             }
+        }
+        if self.routing.dirty {
+            self.routing.dirty = false;
+            let ok = self.routing.reorder();
+            debug_assert!(ok, "a loop got past the check");
+            self.update_solo();
         }
     }
 

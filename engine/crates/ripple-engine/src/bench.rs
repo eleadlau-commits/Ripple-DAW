@@ -375,3 +375,42 @@ fn warm_up(engine: &mut Engine, left: &mut [f32], right: &mut [f32]) {
         engine.process(left, right);
     }
 }
+
+/// The worst block for routing: every track routed into a group of 8 and every other track's
+/// compressor keyed by track 0, all arriving in one block (opening a big song). Returns the
+/// best of `tries` such blocks, µs, at 32 frames.
+pub fn run_routing_burst(tracks: usize, tries: usize) -> f64 {
+    let mut best = f64::MAX;
+    for _ in 0..tries {
+        let (mut e, mut c) = new(Config {
+            max_block: 32,
+            tracks,
+            clips_per_track: 1,
+            queue: 4096,
+            record_buffer: 1024,
+        });
+        let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
+        e.process(&mut l, &mut r);
+        let groups = tracks / 8;
+        for t in 0..tracks - groups {
+            c.send(Command::SetTrackOutput {
+                track: t,
+                output: Some(tracks - groups + t / 8),
+            })
+            .unwrap();
+        }
+        for t in 1..tracks {
+            c.send(Command::SetSidechain {
+                track: t,
+                device: crate::devices::Device::Comp,
+                source: Some(0),
+                pre: false,
+            })
+            .unwrap();
+        }
+        let t0 = Instant::now();
+        e.process(&mut l, &mut r);
+        best = best.min(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    best
+}
