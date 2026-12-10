@@ -107,3 +107,30 @@ fn every_message_the_page_sends_is_understood() {
         .unwrap();
     assert_eq!(p["list"], json!([]));
 }
+
+#[test]
+fn an_offline_engine_renders_the_song_it_was_given() {
+    let (mut b, _live) = Backend::new(config(256));
+    let id = b.add_sample(vec![0.5; 48_000], vec![0.5; 48_000]);
+    let messages = vec![
+        msg(
+            json!({ "type": "clip", "track": 3, "clip": 1, "sample": id, "start": 1000, "offset": 0, "len": 4000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+        ),
+        msg(json!({ "type": "pan", "track": 3, "pan": -1 })),
+        msg(
+            json!({ "type": "automation", "track": 3, "param": 0, "points": [[0, 1], [2000, 1], [2001, 0.5]] }),
+        ),
+    ];
+    let (_song, mut engine) = b.offline(messages, 500);
+    let mut seen = Vec::new();
+    let (l, r) = ripple_native::render(&mut engine, 6000, |p| seen.push(p));
+    assert_eq!(l.len(), 6000);
+    assert_eq!(l[400], 0.0, "before the clip (frame 900)");
+    assert!((l[1000] - 0.5).abs() < 1e-6, "{}", l[1000]); // frame 1500, hard left
+    assert_eq!(r[1000], 0.0);
+    assert!((l[3000] - 0.25).abs() < 1e-3, "{}", l[3000]); // frame 3500, the fader at half
+    assert_eq!(l[5000], 0.0, "after it (frame 5500)");
+    assert_eq!(seen.last(), Some(&1.0));
+    // The live engine heard none of it.
+    assert_eq!(b.status()["position"], 0);
+}

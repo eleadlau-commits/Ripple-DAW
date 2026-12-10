@@ -12,6 +12,7 @@ import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band } from './au
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput } from './midi-input.js';
 import { usesReturns } from './mixwasm.js';
+import { toTarget } from './render.js';
 import * as handoff from './handoff.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
@@ -871,7 +872,19 @@ async function runExport() {
   const loudness = $('export-loudness').value;
   const target = loudness === 'none' ? { kind: 'none' } : loudness === 'peak' ? { kind: 'peak' } : { kind: 'lufs', lufs: Number(loudness), truePeak: -1 };
   const draft = $('export-draft').checked;
-  worker.postMessage({ wasm: engine.wasm, job, format: { kind, bits: Number(bits) }, target }, transfer);
+  const format = { kind, bits: Number(bits) };
+  if (!engine.native) return worker.postMessage({ wasm: engine.wasm, job, format, target }, transfer);
+  // The desktop app renders through its own engine, with the plug-ins; the worker encodes.
+  try {
+    const messages = await song.offlineMessages();
+    const frames = job.end - job.start;
+    const progress = (p) => { bar.firstChild.style.width = `${Math.round(p * 100)}%`; };
+    const out = await toTarget((masterFx, p) => engine.render([...messages, { type: 'masterfx', ...masterFx }], job.start, frames, p), engine.wasm, job.masterFx, target, progress);
+    worker.postMessage({ format, target, rendered: out }, [out.left.buffer, out.right.buffer]);
+  } catch (err) {
+    toast(`Export failed: ${err.message}`);
+    closeExport();
+  }
 }
 // The export becomes the song's draft: Flowstate's "finished track", played from its pane on Home.
 async function makeDraft(bytes, mime, name, seconds) {

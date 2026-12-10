@@ -64,6 +64,8 @@ enum UserEvent {
     Resize(WindowId, i32, i32),
     /// The page asked for another buffer size.
     Buffer(u32),
+    /// An export finished rendering: its frames (left then right) wait at GET /render.
+    Rendered(usize),
 }
 
 /// A plug-in's window: the host window and the plug-in's view inside it.
@@ -210,6 +212,13 @@ pub fn run() -> Result<(), String> {
     let b_proto = backend.clone();
     let b_ipc = backend.clone();
     let reply = proxy.clone();
+    // An export: the offline song (its plug-ins' control halves stay on this thread until the
+    // render is done) and the rendered audio waiting for the page.
+    let offline: std::rc::Rc<std::cell::RefCell<Option<Backend>>> = Default::default();
+    let offline_ipc = offline.clone();
+    let rendered: Arc<Mutex<Vec<u8>>> = Default::default();
+    let rendered_proto = rendered.clone();
+    let rendered_ipc = rendered.clone();
     let webview = WebViewBuilder::new()
         .with_initialization_script(format!(
             "window.__RIPPLE_NATIVE__ = {};",
@@ -233,6 +242,11 @@ pub fn run() -> Result<(), String> {
                         b"bad sample".to_vec(),
                     ),
                 },
+                ("GET", "/render") => respond(
+                    StatusCode::OK,
+                    "application/octet-stream",
+                    std::mem::take(&mut *rendered_proto.lock().unwrap()),
+                ),
                 ("GET", "/takes") => {
                     let takes = b_proto.lock().unwrap().take_takes();
                     respond(
@@ -265,6 +279,39 @@ pub fn run() -> Result<(), String> {
                     if BUFFERS.contains(&frames) {
                         let _ = reply.send_event(UserEvent::Buffer(frames));
                     }
+                    return;
+                }
+                if v["type"] == "render" {
+                    // An export through this engine (with the plug-ins): built here, rendered
+                    // on its own thread, then fetched from /render.
+                    let frames = v["frames"].as_u64().unwrap_or(0);
+                    let messages: Vec<Msg> = v["messages"]
+                        .as_array()
+                        .map(|l| {
+                            l.iter()
+                                .filter_map(|m| serde_json::from_value(m.clone()).ok())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let start = v["start"].as_u64().unwrap_or(0);
+                    let (song, mut engine) = b_ipc.lock().unwrap().offline(messages, start);
+                    *offline_ipc.borrow_mut() = Some(song);
+                    let (proxy, out) = (reply.clone(), rendered_ipc.clone());
+                    std::thread::spawn(move || {
+                        let (l, r) = ripple_native::render(&mut engine, frames, |p| {
+                            let _ = proxy.send_event(UserEvent::Reply(
+                                json!({ "type": "renderprogress", "p": p }),
+                            ));
+                        });
+                        let mut bytes = Vec::with_capacity(4 + 8 * l.len());
+                        bytes.extend_from_slice(&(l.len() as u32).to_le_bytes());
+                        for x in l.iter().chain(&r) {
+                            bytes.extend_from_slice(&x.to_le_bytes());
+                        }
+                        *out.lock().unwrap() = bytes;
+                        drop(engine); // its plug-ins' audio halves, before their control halves
+                        let _ = proxy.send_event(UserEvent::Rendered(l.len()));
+                    });
                     return;
                 }
                 if v["type"] == "editor" {
@@ -409,6 +456,12 @@ pub fn run() -> Result<(), String> {
                 }
                 let _ = webview
                     .evaluate_script(&format!("window.__ripple && window.__ripple({status})"));
+            }
+            Event::UserEvent(UserEvent::Rendered(frames)) => {
+                offline.borrow_mut().take(); // the export's plug-ins, now their audio is gone
+                let v = json!({ "type": "render", "frames": frames });
+                let _ =
+                    webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
             }
             Event::UserEvent(UserEvent::Reply(v)) => {
                 let _ =

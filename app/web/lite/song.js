@@ -6,6 +6,7 @@ import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 import { pack, unpack, fromBase64, toBase64, fileName } from '../../../core/bundle.js';
 import { RATE } from './engine.js';
+import { MessageRecorder } from './native.js';
 import { wavFloat32, same } from './wav.js';
 
 const UNDO_LIMIT = 200;
@@ -293,6 +294,23 @@ export class Song {
     }
     // What the engine said (errors, editors) shows once it has answered.
     if (changed) this.emit();
+  }
+
+  // The messages that give a fresh desktop engine this song, for an export through it (with
+  // the plug-ins): a full sync into a recorder, leaving out what belongs to playing live (the
+  // loop, the metronome, recording, inputs). Plug-ins go with their settings as they are now.
+  async offlineMessages() {
+    await this.sync(); // every sample is in the live engine, which the offline one shares
+    await this.keepPluginStates();
+    const rec = new MessageRecorder(this.engine);
+    const s = Object.assign(Object.create(Object.getPrototypeOf(this)), this, {
+      engine: rec, syncing: null, emit: () => {},
+      placed: new Map(), midiPlaced: new Map(), pluginPlaced: new Map(), pluginErrors: new Map(),
+      pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(),
+    });
+    await s.syncNow();
+    const live = new Set(['loop', 'metronome', 'countin', 'record', 'offset', 'arm', 'monitor', 'input', 'seek', 'play', 'stop', 'spectrum', 'editor', 'note']);
+    return rec.messages.filter((m) => !live.has(m.type));
   }
 
   // Reads every plug-in's settings into the song (before saving).

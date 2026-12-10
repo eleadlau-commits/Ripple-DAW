@@ -22,6 +22,14 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     samples += 1;
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ id: samples }) });
   });
+  // An export rendered by the stand-in engine: a quiet tone of the frames asked for.
+  await page.route('**/render', async (route) => {
+    const n = await page.evaluate(() => window.__render.frames);
+    const b = Buffer.alloc(4 + 8 * n);
+    b.writeUInt32LE(n, 0);
+    for (let i = 0; i < 2 * n; i++) b.writeFloatLE(0.1 * Math.sin(((i % n) * 2 * Math.PI * 440) / 48000), 4 + 4 * i);
+    return route.fulfill({ contentType: 'application/octet-stream', body: b });
+  });
   await page.route('**/takes', (route) => {
     const n = 4800;
     const b = Buffer.alloc(4 + 16 + 8 * n);
@@ -52,8 +60,10 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
-          buffer: { type: 'buffer', frames: (buffer = m.frames), error: null },
+          buffer: m.type === 'buffer' ? { type: 'buffer', frames: (buffer = m.frames), error: null } : null,
+          render: { type: 'render', frames: m.frames },
         }[m.type];
+        if (m.type === 'render') { window.__render = m; setTimeout(() => window.__ripple({ type: 'renderprogress', p: 0.5 }), 2); }
         if (answer) setTimeout(() => window.__ripple(answer), 5);
       },
     };
@@ -115,6 +125,23 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).state), 'AQID', 'bytes 1 2 3');
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && !m.path), null, { timeout: 5000 });
+
+    // Export: rendered by the desktop engine from the song's messages (no loop, plug-ins with
+    // their states), passes for the loudness target, then encoded on the page.
+    const download = page.waitForEvent('download');
+    await page.keyboard.press('Control+Shift+R');
+    await page.selectOption('#export-format', 'wav-16');
+    await page.selectOption('#export-loudness', '-14');
+    await page.click('#export-go');
+    await download;
+    const r = await page.evaluate(() => window.__render);
+    assert.ok(r.frames > 48000 && r.start === 0, `frames ${r.frames}`);
+    assert.ok(r.messages.some((m) => m.type === 'clip') && r.messages.some((m) => m.type === 'tempo'), 'the song goes with it');
+    assert.ok(!r.messages.some((m) => m.type === 'loop' || m.type === 'play'), 'nothing live');
+    assert.equal(r.messages.at(-1).type, 'masterfx');
+    assert.ok(r.messages.at(-1).limiter.on, 'the loudness pass drives the limiter');
+    const ex = await page.evaluate(() => ripple.lastExport);
+    assert.ok(ex.bytes > 48000 * 4, JSON.stringify(ex));
 
     // Audio: the header shows the latency; the dialog changes the buffer size.
     await page.waitForFunction(() => document.querySelector('#audio').textContent === '6.1 ms');
