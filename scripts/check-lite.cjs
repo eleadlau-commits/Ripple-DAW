@@ -263,6 +263,20 @@ const shot = process.argv[3];
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => ripple.song.tracks()[1].automation.gain?.length === 2);
     assert.equal(await page.evaluate(() => ripple.song.renderJob(0, 1).then((j) => j.automation.length)), 1, 'export takes it');
+    // A device setting: the lane's picker lists the chain's devices; right-clicking the EQ's
+    // knob shows its lane; a point there reaches the engine as the device's parameter.
+    assert.ok(await page.evaluate(() => [...document.querySelectorAll('.head')[1].querySelectorAll('select.auto-param optgroup')].some((g) => g.label === 'EQ')), 'devices in the picker');
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('ripple:show-automation', { detail: { lane: 1, key: 'eqMid' } })));
+    assert.equal(await page.evaluate(() => ripple.ui.autoKeys.get(1)), 'eqMid');
+    pt = await spot(2, 1, 0.75);
+    await page.waitForTimeout(600);
+    await page.mouse.click(pt.x, pt.y);
+    await page.waitForFunction(() => ripple.song.tracks()[1].automation.eqMid?.length === 1);
+    const mid = await page.evaluate(() => ripple.song.tracks()[1].automation.eqMid[0][1]);
+    assert.ok(mid > 6 && mid < 18, `three quarters up the EQ mid lane (${mid} dB)`);
+    await page.waitForFunction(() => ripple.song.autoPlaced.has('1:8'));
+    await page.keyboard.press('Control+Z');
+    await page.waitForFunction(() => !ripple.song.tracks()[1].automation.eqMid);
     await page.keyboard.press('Shift+A');
 
     // Sections: Flowstate's markers show in the strip under the bar numbers; a click jumps to
@@ -326,8 +340,13 @@ const shot = process.argv[3];
     await page.waitForFunction(() => document.querySelectorAll('#head-rows .head[hidden]').length === 2);
     await page.click('#head-rows .head:not([hidden]) >> nth=1 >> .name'); // lane 3, under the folded group
     await page.waitForFunction(() => ripple.ui.lane === 3);
-    await page.waitForSelector('#devices .device.comp .route select');
-    await page.locator('#devices .device.comp .route select').selectOption({ label: '2 ' + (await page.evaluate(() => ripple.song.tracks()[1].name)) });
+    // The panel may draw itself again while the choice is made: choose until it holds.
+    const keyName = '2 ' + (await page.evaluate(() => ripple.song.tracks()[1].name));
+    for (let i = 0; i < 10 && !(await page.evaluate(() => ripple.song.tracks()[3].sidechain.comp === 1)); i++) {
+      await page.waitForSelector('#devices .device.comp .route select');
+      await page.locator('#devices .device.comp .route select').first().selectOption({ label: keyName }).catch(() => {});
+      await page.waitForTimeout(300);
+    }
     await page.waitForFunction(() => ripple.song.tracks()[3].sidechain.comp === 1);
     // Undo the sidechain, the fold and the group, one step at a time (each lands before the next).
     for (const done of [() => ripple.song.tracks()[3].sidechain.comp == null, () => !ripple.song.tracks()[0].folded, () => !ripple.song.tracks()[0].group]) {

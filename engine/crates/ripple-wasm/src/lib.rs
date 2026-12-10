@@ -1002,15 +1002,15 @@ pub extern "C" fn rl_points_ptr(count: u32) -> usize {
     })
 }
 
-/// Automates `param` of `track` (0 the fader, 1 pan, 2.. the sends) with the points just
+/// Automates `param` of `track` (0 the fader, 1 pan, 2.. the sends, then the devices'
+/// parameters in `DeviceParam::ALL` order) with the points just
 /// written at `rl_points_ptr`; none takes the automation off.
 #[no_mangle]
 pub extern "C" fn rl_automation(track: u32, param: u32) -> i32 {
     with(|st| {
-        let param = match param {
-            0 => Param::Gain,
-            1 => Param::Pan,
-            s => Param::Send(s as usize - 2),
+        let Some(param) = Param::from_index(param as usize) else {
+            st.points.clear();
+            return -2;
         };
         let (chunks, _) = st.points.as_chunks::<2>();
         let points: Vec<(u64, f32)> = chunks

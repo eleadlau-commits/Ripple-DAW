@@ -43,6 +43,7 @@ export class Song {
     this.pluginErrors = new Map(); // `${lane}:${slot}` → why it couldn't load
     this.pluginEditors = new Set(); // `${lane}:${slot}` whose plug-in has its own window
     this.autoPlaced = new Map(); // `${lane}:${param}` → its points as the engine holds them (JSON)
+    this.plugAutoPlaced = new Map(); // `${lane}|plug:${slot}:${id}` → the same, for plug-ins
     this.routePlaced = new Map(); // lane → its output and sidechain as the engine holds them (JSON)
     this.undos = [];
     this.redos = [];
@@ -99,6 +100,12 @@ export class Song {
       this.engine.automation(lane, param, []);
     }
     this.autoPlaced = new Map();
+    for (const key of this.plugAutoPlaced?.keys() || []) {
+      const [lane, k] = key.split('|');
+      const { slot, id } = L.plugOfKey(k);
+      this.engine.pluginAutomation?.(Number(lane), slot, id, []);
+    }
+    this.plugAutoPlaced = new Map();
     for (const lane of this.routePlaced?.keys() || []) this.engine.route(lane, null, null);
     this.routePlaced = new Map();
     this.undos = [];
@@ -231,6 +238,19 @@ export class Song {
         if (points.length) this.autoPlaced.set(key, sig);
         else this.autoPlaced.delete(key);
         this.engine.automation(t.lane, a.param, points.map(([s, v]) => [Math.round(s * RATE), v]));
+      }
+      // Plug-in parameters (the desktop app plays plug-ins; the browser keeps them in the song).
+      if (this.engine.pluginAutomation) {
+        const keys = new Set([...Object.keys(t.automation).filter((k) => L.plugOfKey(k)), ...[...this.plugAutoPlaced.keys()].filter((k) => k.startsWith(`${t.lane}|`)).map((k) => k.split('|')[1])]);
+        for (const k of keys) {
+          const points = t.automation[k] || [];
+          const placed = `${t.lane}|${k}`, sig = JSON.stringify(points);
+          if ((this.plugAutoPlaced.get(placed) ?? '[]') === sig) continue;
+          if (points.length) this.plugAutoPlaced.set(placed, sig);
+          else this.plugAutoPlaced.delete(placed);
+          const { slot, id } = L.plugOfKey(k);
+          this.engine.pluginAutomation(t.lane, slot, id, points.map(([s, v]) => [Math.round(s * RATE), v]));
+        }
       }
     }
     if (this.engine.native) await this.syncPlugins();

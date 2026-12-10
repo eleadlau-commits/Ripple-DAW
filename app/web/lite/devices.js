@@ -31,7 +31,12 @@ export function createDevices({ root, song, engine, change, ui }) {
   let grMeter = null;
   const retMeters = [];
 
-  // A labelled number box. opts as knob.js takes them.
+  // While a track's device is being built: the track and the device, so its knobs know what
+  // automation can move them.
+  let autoCtx = null;
+
+  // A labelled number box. opts as knob.js takes them; opts.field names the device setting it
+  // shows, for automation (right-click: show its automation; automated: shows it's locked).
   function param(label, opts) {
     const box = h('label', 'param');
     box.append(h('small', null, label));
@@ -39,6 +44,20 @@ export function createDevices({ root, song, engine, change, ui }) {
     k.title = `${label}: drag up or down (Shift: finer), double-click to reset`;
     knob(k, opts);
     box.append(k);
+    const a = autoCtx && opts.field && L.AUTOMATABLE.find((x) => x.device === autoCtx.device && x.field === opts.field);
+    if (a) {
+      const t = autoCtx.track;
+      const show = () => window.dispatchEvent(new CustomEvent('ripple:show-automation', { detail: { lane: t.lane, key: a.key } }));
+      k.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); show(); };
+      if (t.automation[a.key]) {
+        k.classList.add('auto');
+        k.title = `${label} is automated: edit it in its automation lane (right-click to show it)`;
+        k.onpointerdown = (e) => { e.stopPropagation(); e.preventDefault(); show(); };
+        k.ondblclick = null;
+      } else {
+        k.title += '; right-click to automate it';
+      }
+    }
     return box;
   }
 
@@ -147,15 +166,37 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
     if (!list.length) box.append(h('small', null, 'This plug-in shows no parameters.'));
     for (const q of list.slice(0, 16)) {
-      box.append(param(q.name.slice(0, 14), {
+      const el = param(q.name.slice(0, 14), {
         get: () => q.value,
         set: (v) => { engine.param(t.lane, slot, q.id, v); },
         commit: (v) => { q.value = v; song.dirty = true; engine.param(t.lane, slot, q.id, v).then((r) => { q.text = r?.text; }); },
         min: 0, max: 1, step: q.steps > 0 ? 1 / q.steps : 0.005, reset: q.default,
         show: (v) => (Math.abs(v - q.value) < 1e-9 && q.text ? q.text : `${Math.round(v * 100)}%`),
-      }));
+      });
+      plugAuto(el.querySelector('.knob'), t, slot, q);
+      box.append(el);
     }
     return box;
+  }
+
+  // A plug-in knob's automation: right-click shows its lane (remembering the parameter's name
+  // and value for it); an automated knob says so and is moved in the lane.
+  function plugAuto(k, t, slot, q) {
+    const key = L.plugKey(slot, q.id);
+    const show = () => {
+      const p = t.plugins.find((x) => x.slot === slot);
+      if (p?.names?.[q.id] !== q.name) change('Automate plug-in parameter', (w, r) => L.nameParam(w, r, t.lane, slot, q.id, q.name, q.value));
+      window.dispatchEvent(new CustomEvent('ripple:show-automation', { detail: { lane: t.lane, key } }));
+    };
+    k.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); show(); };
+    if (t.automation[key]) {
+      k.classList.add('auto');
+      k.title = `${q.name} is automated: edit it in its automation lane (right-click to show it)`;
+      k.onpointerdown = (e) => { e.stopPropagation(); e.preventDefault(); show(); };
+      k.ondblclick = null;
+    } else {
+      k.title += '; right-click to automate it';
+    }
   }
 
   // ---- The selected audio clip ----
@@ -243,7 +284,9 @@ export function createDevices({ root, song, engine, change, ui }) {
       utility: () => utilityDevice(t.utility, (k, v) => live('utility', k, v), (label, k, v) => commit(label, 'utility', k, v)),
     };
     const chain = t.chain.map((key) => {
+      autoCtx = { track: t, device: key };
       const el = make[key]();
+      autoCtx = null;
       el.dataset.device = key;
       chainControls(t, el, key);
       return el;
@@ -372,7 +415,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   // ---- Saturator, gate, utility ----
 
   function saturatorDevice(x, live, commit) {
-    const sp = (label, k, o) => param(label, { get: () => x[k], set: (v) => { live(k, v); draw({ ...x, [k]: v }); }, commit: (v) => commit('Saturator', k, v), ...o });
+    const sp = (label, k, o) => param(label, { get: () => x[k], set: (v) => { live(k, v); draw({ ...x, [k]: v }); }, commit: (v) => commit('Saturator', k, v), field: k, ...o });
     const d = device('Saturator', 'saturator', x.on, () => commit('Saturator on/off', 'on', !x.on));
     const canvas = h('canvas', 'sat-curve');
     canvas.width = 72 * devicePixelRatio;
@@ -421,7 +464,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   }
 
   function gateDevice(x, live, commit) {
-    const gp = (label, k, o) => param(label, { get: () => x[k], set: (v) => live(k, v), commit: (v) => commit('Gate', k, v), ...o });
+    const gp = (label, k, o) => param(label, { get: () => x[k], set: (v) => live(k, v), commit: (v) => commit('Gate', k, v), field: k, ...o });
     const d = device('Gate', 'gate', x.on, () => commit('Gate on/off', 'on', !x.on));
     const row = h('div', 'params');
     row.append(
@@ -437,7 +480,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   }
 
   function utilityDevice(x, live, commit) {
-    const up = (label, k, o) => param(label, { get: () => x[k], set: (v) => live(k, v), commit: (v) => commit('Utility', k, v), ...o });
+    const up = (label, k, o) => param(label, { get: () => x[k], set: (v) => live(k, v), commit: (v) => commit('Utility', k, v), field: k, ...o });
     const d = device('Utility', 'utility', x.on, () => commit('Utility on/off', 'on', !x.on));
     const row = h('div', 'params');
     const flag = (text, k, title) => {
@@ -463,7 +506,7 @@ export function createDevices({ root, song, engine, change, ui }) {
 
   // An EQ: its settings, a live preview and an undo step per change, and its curve in `color`.
   function eqDevice(e0, color, live, commit) {
-    const eqParam = (label, k, o) => param(label, { get: () => e0[k], set: (v) => { live(k, v); drawEq({ ...e0, [k]: v }); }, commit: (v) => commit('EQ', k, v), ...o });
+    const eqParam = (label, k, o) => param(label, { get: () => e0[k], set: (v) => { live(k, v); drawEq({ ...e0, [k]: v }); }, commit: (v) => commit('EQ', k, v), field: k, ...o });
     const eq = device('EQ', 'eq', e0.on, () => commit('EQ on/off', 'on', !e0.on));
     const canvas = h('canvas', 'eq-curve');
     canvas.width = 240 * devicePixelRatio;
@@ -502,7 +545,7 @@ export function createDevices({ root, song, engine, change, ui }) {
 
   // A compressor: its settings, a live preview and an undo step per change; .gr is its meter.
   function compDevice(title, c0, live, commit) {
-    const compParam = (label, k, o) => param(label, { get: () => c0[k], set: (v) => live(k, v), commit: (v) => commit(title, k, v), ...o });
+    const compParam = (label, k, o) => param(label, { get: () => c0[k], set: (v) => live(k, v), commit: (v) => commit(title, k, v), field: k, ...o });
 
     const comp = device(title, 'comp', c0.on, () => commit(`${title} on/off`, 'on', !c0.on));
     const crow = h('div', 'params');

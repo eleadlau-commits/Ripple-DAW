@@ -432,6 +432,32 @@ test('VST3 plug-ins sit in a track\'s slots and keep their settings', () => {
   assert.equal(L.setPlugin(w, room.id, 0, 7, verb).plugins.length, 0, 'no such slot');
 });
 
+test('automation reaches the devices: engine numbers, ranges, lanes and set values', () => {
+  const { w, room } = song();
+  // The engine's numbers: 0 fader, 1 pan, 2-3 sends, then DeviceParam::ALL in order (22).
+  assert.deepEqual(L.AUTOMATABLE.map((a) => a.param), L.AUTOMATABLE.map((_, i) => i));
+  assert.equal(L.AUTOMATABLE.length, 4 + 22);
+  assert.equal(L.AUTOMATABLE[4].key, 'eqCut');
+  assert.equal(L.AUTOMATABLE.at(-1).key, 'utilityWidth');
+  // Every device parameter's range is the setting's own.
+  for (const a of L.AUTOMATABLE.filter((x) => x.device)) {
+    for (const y of [0, 0.25, 0.5, 1]) {
+      const v = L.autoValue(a.key, y);
+      assert.ok(v >= a.min - 1e-9 && v <= a.max + 1e-9, `${a.key} ${v}`);
+      assert.ok(Math.abs(L.autoY(a.key, v) - y) < 1e-6 || (y === 0 && L.autoY(a.key, v) === 0), `${a.key} at ${y}`);
+    }
+  }
+  L.setTrack(w, room.id, 1, { comp: { threshold: -30 } });
+  L.setAutomation(w, room.id, 1, 'compThreshold', [[0, -10], [1, -99]]);
+  const t = L.tracksOf(w, room.id)[1];
+  assert.equal(L.staticValue(t, 'compThreshold'), -30);
+  assert.deepEqual(t.automation.compThreshold, [[0, -10], [1, -60]], 'held to the range');
+  assert.equal(L.autoText('eqMidFreq', 1200), '1.20 kHz');
+  assert.equal(L.autoText('compRatio', 4), '4.0:1');
+  // Frequencies on a log scale: 4.47 kHz sits halfway between 1 kHz and 20 kHz.
+  assert.ok(Math.abs(L.autoY('eqHighFreq', Math.sqrt(1000 * 20000)) - 0.5) < 1e-9);
+});
+
 test('automation: envelopes per track, kept in bars when the tempo changes', () => {
   const { w, room } = song();
   L.setAutomation(w, room.id, 2, 'gain', [[4, 1], [0, 0], [2, 9], ['x', 1]]);

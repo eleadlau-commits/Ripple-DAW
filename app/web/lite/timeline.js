@@ -367,9 +367,8 @@ export class Timeline {
         });
       }
       g.restore();
-      const info = L.AUTOMATABLE.find((x) => x.key === key);
       g.fillStyle = 'rgba(255,140,150,0.8)';
-      g.fillText(info.name, 6, y + TRACK_H - 10);
+      g.fillText(L.autoName(t, key), 6, y + TRACK_H - 10);
     }
   }
 

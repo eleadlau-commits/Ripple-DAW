@@ -1030,6 +1030,12 @@ impl Plugin for Probe {
     fn release_all(&mut self) {
         self.released.fetch_add(1, Ordering::Relaxed);
     }
+    // Parameter 7 is the offset.
+    fn set_param(&mut self, id: u32, value: f64) {
+        if id == 7 {
+            self.dc = value as f32;
+        }
+    }
 }
 
 fn probe(dc: f32) -> (Box<dyn Plugin>, Heard, Arc<std::sync::atomic::AtomicU32>) {
@@ -1244,6 +1250,124 @@ fn automation_moves_the_fader_and_pan() {
     .unwrap();
     let (l, _) = run(&mut e, 256);
     assert!(approx(l[200], 0.25 * g), "{}", l[200]);
+    assert_eq!(c.status().refused(), 1);
+}
+
+#[test]
+fn automation_moves_a_device_parameter_and_lets_go_of_it() {
+    use params::DeviceParam;
+    let (mut e, mut c) = small();
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, constant(48_000, 0.5)),
+    })
+    .unwrap();
+    // The utility on at +6 dB; automation takes its gain down to -6 dB.
+    c.send(Command::SetTrackUtility {
+        track: 0,
+        utility: devices::UtilitySettings {
+            on: true,
+            gain_db: 6.0206,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    c.send(Command::SetTrackChain {
+        track: 0,
+        chain: devices::Chain::new(&[devices::Device::Utility]).unwrap(),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let g = pan_gains(1.0, 0.0)[0];
+    let (l, _) = run(&mut e, 2048);
+    assert!(approx(l[2000], 1.0 * g), "set: {}", l[2000]);
+    c.send(Command::SetAutomation {
+        track: 0,
+        param: Param::Device(DeviceParam::UtilGain),
+        envelope: Some(Arc::new(Envelope::new(vec![(0, -6.0206)]))),
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 2048);
+    assert!(approx(l[2000], 0.25 * g), "automated: {}", l[2000]);
+    // Changing the set value while automated changes nothing heard.
+    c.send(Command::SetTrackUtility {
+        track: 0,
+        utility: devices::UtilitySettings {
+            on: true,
+            gain_db: 0.0,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 2048);
+    assert!(approx(l[2000], 0.25 * g), "still automated: {}", l[2000]);
+    // Taken off: the set value (now 0 dB) comes back.
+    c.send(Command::SetAutomation {
+        track: 0,
+        param: Param::Device(DeviceParam::UtilGain),
+        envelope: None,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 2048);
+    assert!(approx(l[2000], 0.5 * g), "let go: {}", l[2000]);
+    // Codes round-trip.
+    for i in 0..PARAMS {
+        assert_eq!(Param::from_index(i).and_then(Param::index), Some(i));
+    }
+    assert_eq!(Param::from_index(PARAMS), None);
+}
+
+#[test]
+fn automation_moves_a_plug_in_parameter() {
+    let (mut e, mut c) = small();
+    let (p, _, _) = probe(0.0);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(p),
+    })
+    .unwrap();
+    c.send(Command::SetPluginAutomation {
+        track: 0,
+        slot: Slot::Insert(0),
+        id: 7,
+        envelope: Some(Arc::new(Envelope::new(vec![(0, 0.0), (4800, 0.5)]))),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let g = pan_gains(1.0, 0.0)[0];
+    let (l, _) = run(&mut e, 6400);
+    // Set once per block from the value at its end: by 4800 it holds 0.5.
+    assert!(l[2400] > 0.1 * g && l[2400] < 0.4 * g, "{}", l[2400]);
+    assert!(approx(l[6000], 0.5 * g), "{}", l[6000]);
+    // Too many automated parameters on one track: the 33rd is refused, its envelope handed back.
+    for id in 100..100 + PLUGIN_AUTOS as u32 {
+        c.send(Command::SetPluginAutomation {
+            track: 0,
+            slot: Slot::Insert(1),
+            id,
+            envelope: Some(Arc::new(Envelope::new(vec![(0, 0.1)]))),
+        })
+        .unwrap();
+    }
+    run(&mut e, 64);
+    assert_eq!(c.status().refused(), 1);
+    // Stopping one that isn't automated is nothing; stopping one frees its place.
+    c.send(Command::SetPluginAutomation {
+        track: 0,
+        slot: Slot::Insert(0),
+        id: 7,
+        envelope: None,
+    })
+    .unwrap();
+    c.send(Command::SetPluginAutomation {
+        track: 0,
+        slot: Slot::Insert(3),
+        id: 1,
+        envelope: Some(Arc::new(Envelope::new(vec![(0, 0.1)]))),
+    })
+    .unwrap();
+    run(&mut e, 64);
     assert_eq!(c.status().refused(), 1);
 }
 

@@ -408,10 +408,16 @@ fn process_never_allocates_or_frees() {
                 ctl.send(Command::ResetLoudness).unwrap();
             }
         }
-        // Automation: the fader, pan and a send of track 1 come and go; a bad send is refused.
+        // Automation: the fader, pan, a send and every device parameter of track 1 come and go;
+        // a bad send is refused.
         if round % 20 == 0 {
             let on = round % 40 == 0;
-            for param in [Param::Gain, Param::Pan, Param::Send(1), Param::Send(5)] {
+            use ripple_engine::params::DeviceParam;
+            let devices = DeviceParam::ALL.map(Param::Device);
+            for param in [Param::Gain, Param::Pan, Param::Send(1), Param::Send(5)]
+                .into_iter()
+                .chain(devices)
+            {
                 ctl.send(Command::SetAutomation {
                     track: 1,
                     param,
@@ -420,6 +426,17 @@ fn process_never_allocates_or_frees() {
                 })
                 .unwrap();
             }
+        }
+        // Plug-in automation comes and goes (no plug-in there: nothing is set).
+        if round % 25 == 0 {
+            ctl.send(Command::SetPluginAutomation {
+                track: 2,
+                slot: ripple_engine::Slot::Insert(0),
+                id: round % 3,
+                envelope: (round % 50 == 0)
+                    .then(|| Arc::new(Envelope::new(vec![(0, 0.0), (4000, 1.0)]))),
+            })
+            .unwrap();
         }
         if round == 120 {
             ctl.send(Command::Stop).unwrap();
