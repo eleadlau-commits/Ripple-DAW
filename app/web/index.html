@@ -21,6 +21,7 @@
   <div class="readout"><span id="barbeat">1.1</span><span id="clock">0:00.000</span></div>
   <label class="tempo" title="Tempo (beats per minute)"><input id="bpm" type="number" min="20" max="999" step="1" value="120"><span>bpm</span></label>
   <input id="title" class="title" value="" placeholder="Untitled song" spellcheck="false" aria-label="Song title">
+  <button id="session-btn" class="ghost small" title="Session View: launch clips and scenes (Tab)">Session</button>
   <div class="spacer"></div>
   <button id="open" title="Open a song (Ctrl+O)">Open</button>
   <button id="save" title="Save the song (Ctrl+S)">Save</button>
@@ -32,6 +33,7 @@
   <span id="master-vol" class="knob" title="Master volume: drag up or down, double-click for 0 dB">0.0 dB</span>
   <div class="meter master" id="master"><i></i></div>
 </header>
+<section id="session" class="session" aria-label="Session View (Tab)" hidden></section>
 <main>
   <aside id="heads" class="heads"><div class="heads-top"></div><div id="head-rows"></div></aside>
   <section id="stage" class="stage">

@@ -88,7 +88,18 @@ lyrics hung on the time scale, on their bars.
 Pan, Send A or Send B, picked in its header). Click to add a point, drag a point (Shift: only
 its value, Alt: off the grid) or the line between two, and double-click a point to delete it.
 Automated knobs are marked and follow the envelope as it plays. The engine reads envelopes
-per block and ramps between them, with no allocation; exports follow them too. The M0 engine
+per block and ramps between them, with no allocation; exports follow them too.
+
+**Session View:** Tab (or **Session** in the header) opens Ableton's clip-launch grid above the
+arrangement: a column per track, a row per scene, scene launch buttons on the right. Drag a clip
+from the arrangement onto a slot to copy it in (it loops its length; MIDI clips need an
+instrument track); double-click an empty slot on an instrument track for a new one-bar MIDI clip
+in the piano roll. Click a slot's ▶ or press Enter to launch it on the next bar (when stopped,
+it starts the transport); a scene launches its whole row, and its empty slots stop their tracks.
+Playing slots show their progress, waiting ones blink. 0 stops the track, Delete clears a slot,
+Ctrl+D duplicates a scene, Ctrl+I inserts one, double-click (or F2) renames it, drag a slot to
+move it (Ctrl: copy). A track that launched or stopped leaves the arrangement until **Back to
+Arrangement**, which lights while any track is in the session. Exports render the arrangement. The M0 engine
 check page is `app/web/engine-check.html`.
 
 | Key | Does |
@@ -113,6 +124,7 @@ check page is `app/web/engine-check.html`.
 | Ctrl+O, Ctrl+S, Ctrl+I | Open, save, add audio |
 | Ctrl+Shift+R | Export audio: WAV (16/24/32-bit float), FLAC (16/24), MP3 (320/192) |
 | Shift+Tab | Show or hide the devices (the bottom panel) |
+| Tab | Session View (the clip-launch grid) or back to the arrangement |
 | Ctrl+Shift+M | New MIDI clip (one bar) at the playhead; the track becomes an instrument track |
 | Ctrl+Shift+T | Instrument track or audio track |
 | Ctrl+Shift+E | Open the selected MIDI clip in the piano roll (or double-click it); Esc closes |

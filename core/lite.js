@@ -22,6 +22,14 @@
 //   memo item    warp: { on, bpm } follows the song's tempo, recorded at `bpm` (time-stretched,
 //                same pitch); trim stays in the recording's own seconds
 //   memo item    trim: { start, end } (seconds into the take), fade: { in, out } (seconds), gain
+//   room.session { scenes: [{ id, name }], slots: { [lane]: { [sceneId]: slot } } }   the Session
+//                view's clip grid. A track is its lane (tracks have no other id), so slots move
+//                with lanes as clips do. An audio slot { kind: 'audio', media, name, offset,
+//                len, seconds, gain, fadeIn, fadeOut, warp, loop } references a recording like a
+//                clip does (offset, len, fades in the recording's own seconds, warp { on, bpm });
+//                a MIDI slot { kind: 'midi', name, notes: [{ p, t, d, v }], loop } holds notes
+//                in beats like room.midi. `loop` is the loop's length in beats. Absent: 8
+//                empty scenes.
 //
 // A Flowstate recording on the time scale (a memo with `at` set) is a clip; its `lane` is its
 // track. Recordings free on the canvas (`at` null) are Lite's bin. Flowstate ignores the fields it
@@ -560,7 +568,7 @@ export function tracksOf(world, roomId) {
   const room = roomOf(world, roomId);
   if (!room) return [];
   const saved = new Map((Array.isArray(room.tracks) ? room.tracks : []).filter((t) => Number.isInteger(t?.lane)).map((t) => [t.lane, t]));
-  const used = [...itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at != null).map((i) => i.lane || 0), ...midiClipsOf(world, roomId).map((c) => c.lane)];
+  const used = [...itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at != null).map((i) => i.lane || 0), ...midiClipsOf(world, roomId).map((c) => c.lane), ...sessionLanes(room)];
   const count = clamp(Math.max(MIN_TRACKS, ...used.map((l) => l + 1), ...[...saved.keys()].map((l) => l + 1)), MIN_TRACKS, MAX_TRACKS);
   return fixRoutes(Array.from({ length: count }, (_, lane) => normTrack(saved.get(lane), lane)));
 }
@@ -604,6 +612,17 @@ function shiftLanes(world, roomId, at, by) {
     return n;
   });
   updateRoom(world, roomId, { tracks, ...(midi ? { midi } : {}) });
+  if (room.session?.slots) {
+    const ses = sessionOf(room);
+    const slots = {};
+    for (const [lane, row] of Object.entries(ses.slots)) {
+      const l = Number(lane);
+      if (by < 0 && l === at + by) continue; // the lane that was taken away
+      const to = move(l);
+      if (to >= 0 && to < MAX_TRACKS) slots[to] = row;
+    }
+    updateRoom(world, roomId, { session: { ...ses, slots } });
+  }
 }
 
 // Puts tracks into a new group track, made just above the first of them (Ctrl+G). Returns the
@@ -1038,4 +1057,222 @@ export function audible(tracks, lane) {
   const anySolo = tracks.some((t) => t.solo);
   const t = tracks[lane];
   return !!t && !t.mute && (!anySolo || t.solo);
+}
+
+// ---- Session view (Ableton's clip-launch grid) ----
+
+export const SCENES = 8; // a new song's scenes
+const MAX_SCENES = 256;
+const defaultScenes = () => Array.from({ length: SCENES }, (_, i) => ({ id: `scene-${i + 1}`, name: '' }));
+const beats16 = (b) => Math.round(b * 16) / 16;
+export const loopBeats = (b) => clamp(beats16(num(b, 4)), 1 / 4, 4096);
+
+// A slot as saved, made valid; null if it holds nothing playable.
+export function slotOf(x) {
+  if (x?.kind === 'midi') {
+    return {
+      kind: 'midi',
+      name: typeof x.name === 'string' ? x.name.slice(0, 60) : 'MIDI',
+      notes: (Array.isArray(x.notes) ? x.notes : []).map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p),
+      loop: loopBeats(x.loop),
+    };
+  }
+  if (x?.kind === 'audio' && typeof x.media === 'string' && x.media) {
+    const seconds = Math.max(0, num(x.seconds, num(x.offset, 0) + num(x.len, 0)));
+    const offset = clamp(num(x.offset, 0), 0, seconds);
+    const len = clamp(num(x.len, seconds - offset), 0, seconds - offset);
+    return {
+      kind: 'audio',
+      media: x.media,
+      name: typeof x.name === 'string' ? x.name.slice(0, 80) : 'Recording',
+      offset: ms(offset),
+      len: ms(len),
+      seconds: ms(seconds),
+      gain: clamp(num(x.gain, 1), 0, 4),
+      fadeIn: ms(clamp(num(x.fadeIn, 0), 0, len)),
+      fadeOut: ms(clamp(num(x.fadeOut, 0), 0, len)),
+      warp: warpOf(x),
+      loop: loopBeats(x.loop),
+    };
+  }
+  return null;
+}
+
+// The song's session: scenes in order, and the slots that hold a clip, by lane then scene.
+export function sessionOf(room) {
+  const saved = room?.session;
+  const seen = new Set();
+  const scenes = (Array.isArray(saved?.scenes) ? saved.scenes : defaultScenes())
+    .filter((sc) => typeof sc?.id === 'string' && sc.id && !seen.has(sc.id) && seen.add(sc.id))
+    .slice(0, MAX_SCENES)
+    .map((sc) => ({ id: sc.id, name: typeof sc.name === 'string' ? sc.name.slice(0, 60) : '' }));
+  if (!scenes.length) scenes.push(...defaultScenes().slice(0, 1));
+  const ids = new Set(scenes.map((sc) => sc.id));
+  const slots = {};
+  for (const [lane, row] of Object.entries(saved?.slots && typeof saved.slots === 'object' ? saved.slots : {})) {
+    const l = Number(lane);
+    if (!Number.isInteger(l) || l < 0 || l >= MAX_TRACKS || !row || typeof row !== 'object') continue;
+    for (const [id, x] of Object.entries(row)) {
+      const slot = ids.has(id) ? slotOf(x) : null;
+      if (slot) (slots[l] ||= {})[id] = slot;
+    }
+  }
+  return { scenes, slots };
+}
+
+// The slot of a lane in a scene, or null.
+export const sessionSlot = (room, lane, sceneId) => sessionOf(room).slots[lane]?.[sceneId] || null;
+// Lanes with a clip in a slot.
+const sessionLanes = (room) => (room?.session ? Object.keys(sessionOf(room).slots).map(Number) : []);
+// The recordings session slots play (kept with the song when saved).
+export const sessionMedia = (room) => new Set(Object.values(sessionOf(room).slots).flatMap((row) => Object.values(row)).filter((x) => x.kind === 'audio').map((x) => x.media));
+
+function writeSession(world, roomId, fn) {
+  const room = roomOf(world, roomId);
+  if (!room) return null;
+  const ses = sessionOf(room);
+  const out = fn(ses);
+  if (out === null) return null;
+  updateRoom(world, roomId, { session: ses });
+  return out;
+}
+
+// A new scene at `index` (the end if not given). Returns it.
+export function addScene(world, roomId, { index, name = '' } = {}, now = Date.now()) {
+  return writeSession(world, roomId, (ses) => {
+    if (ses.scenes.length >= MAX_SCENES) return null;
+    const scene = { id: newId('sc', now), name: String(name).slice(0, 60) };
+    const at = clamp(Math.round(num(index, ses.scenes.length)), 0, ses.scenes.length);
+    ses.scenes.splice(at, 0, scene);
+    return scene;
+  });
+}
+
+export function renameScene(world, roomId, id, name) {
+  return writeSession(world, roomId, (ses) => {
+    const sc = ses.scenes.find((x) => x.id === id);
+    if (!sc) return null;
+    sc.name = String(name ?? '').trim().slice(0, 60);
+    return sc;
+  });
+}
+
+// Removes a scene and its slots (the last scene stays).
+export function deleteScene(world, roomId, id) {
+  return writeSession(world, roomId, (ses) => {
+    const i = ses.scenes.findIndex((x) => x.id === id);
+    if (i < 0 || ses.scenes.length <= 1) return null;
+    ses.scenes.splice(i, 1);
+    for (const row of Object.values(ses.slots)) delete row[id];
+    return true;
+  });
+}
+
+// A copy of a scene and its slots, just below it (Ctrl+D). Returns the new scene.
+export function duplicateScene(world, roomId, id, now = Date.now()) {
+  return writeSession(world, roomId, (ses) => {
+    const i = ses.scenes.findIndex((x) => x.id === id);
+    if (i < 0 || ses.scenes.length >= MAX_SCENES) return null;
+    const scene = { id: newId('sc', now), name: ses.scenes[i].name };
+    ses.scenes.splice(i + 1, 0, scene);
+    for (const row of Object.values(ses.slots)) if (row[id]) row[scene.id] = JSON.parse(JSON.stringify(row[id]));
+    return scene;
+  });
+}
+
+// Puts a clip in a slot (replacing what was there). Returns it as stored.
+export function setSlot(world, roomId, lane, sceneId, slot) {
+  const x = slotOf(slot);
+  if (!x || !Number.isInteger(lane) || lane < 0 || lane >= MAX_TRACKS) return null;
+  return writeSession(world, roomId, (ses) => {
+    if (!ses.scenes.some((sc) => sc.id === sceneId)) return null;
+    (ses.slots[lane] ||= {})[sceneId] = x;
+    return x;
+  });
+}
+
+export function clearSlot(world, roomId, lane, sceneId) {
+  return writeSession(world, roomId, (ses) => {
+    if (!ses.slots[lane]?.[sceneId]) return null;
+    delete ses.slots[lane][sceneId];
+    if (!Object.keys(ses.slots[lane]).length) delete ses.slots[lane];
+    return true;
+  });
+}
+
+// Copies the clip in slot `from` ({ lane, scene }) to slot `to`; with `move`, `from` is emptied.
+export function copySlot(world, roomId, from, to, move = false) {
+  const room = roomOf(world, roomId);
+  const x = room && sessionSlot(room, from.lane, from.scene);
+  if (!x || (from.lane === to.lane && from.scene === to.scene)) return null;
+  if (!fitsTrack(tracksOf(world, roomId)[to.lane], x)) return null;
+  const made = setSlot(world, roomId, to.lane, to.scene, x);
+  if (made && move) clearSlot(world, roomId, from.lane, from.scene);
+  return made;
+}
+export const moveSlot = (world, roomId, from, to) => copySlot(world, roomId, from, to, true);
+
+// Whether a track can hold the clip: notes on an instrument track, audio on any other (and
+// nothing on a group track).
+export const fitsTrack = (track, slot) => !!track && !track.group && (slot.kind === 'midi') === !!track.instrument;
+
+// An arrangement clip (a recording or a MIDI clip on the time scale) as a slot, looping its
+// length; null if there is no such clip.
+export function slotFromClip(world, clipId) {
+  const m = midiFind(world, clipId);
+  if (m) {
+    const c = m.list[m.i];
+    const beat = beatOf(m.room);
+    const len = c.len / beat;
+    const notes = c.notes
+      .map((n) => ({ ...n, t: n.t - c.offset }))
+      .filter((n) => n.t >= -1e-9 && n.t < len)
+      .map((n) => ({ ...n, t: Math.max(0, n.t), d: Math.min(n.d, len - Math.max(0, n.t)) }));
+    return slotOf({ kind: 'midi', name: c.name, notes, loop: len });
+  }
+  const item = itemOf(world, clipId);
+  const room = item ? roomOf(world, item.room) : null;
+  const c = clipOf(item, room);
+  if (!c) return null;
+  const f = c.stretch;
+  return slotOf({
+    kind: 'audio', media: c.media, name: c.name, offset: c.offset / f, len: c.len / f, seconds: c.length / f,
+    gain: c.gain, fadeIn: c.fadeIn / f, fadeOut: c.fadeOut / f, warp: c.warp, loop: c.len / beatOf(room),
+  });
+}
+
+// Copies an arrangement clip into a slot. Returns the slot, or null (no such clip, or it
+// doesn't fit the track: notes need an instrument track).
+export function clipToSlot(world, roomId, clipId, lane, sceneId) {
+  const x = slotFromClip(world, clipId);
+  if (!x || !fitsTrack(tracksOf(world, roomId)[lane], x)) return null;
+  return setSlot(world, roomId, lane, sceneId, x);
+}
+
+// An empty MIDI clip of one bar, for a slot on an instrument track.
+export function emptyMidiSlot(room, name = 'MIDI') {
+  return slotOf({ kind: 'midi', name, notes: [], loop: tempoOf(room).beats });
+}
+
+// A slot's notes, its name, or its loop: { notes?, name?, loop? }.
+export function updateSlot(world, roomId, lane, sceneId, changes) {
+  const room = roomOf(world, roomId);
+  const x = room && sessionSlot(room, lane, sceneId);
+  if (!x) return null;
+  const defined = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v != null && ['notes', 'name', 'loop', 'gain'].includes(k)));
+  return setSlot(world, roomId, lane, sceneId, { ...x, ...defined });
+}
+
+// A slot's loop length in seconds, and an audio slot's place in its recording as the engine
+// plays it (seconds on the time scale: stretched when warped), at the song's tempo.
+export function slotTiming(slot, tempo) {
+  const beat = 60 / tempo.bpm;
+  const out = { loop: slot.loop * beat };
+  if (slot.kind === 'audio') {
+    const f = slot.warp.on ? slot.warp.bpm / tempo.bpm : 1;
+    Object.assign(out, { stretch: f, offset: slot.offset * f, len: slot.len * f, fadeIn: slot.fadeIn * f, fadeOut: slot.fadeOut * f });
+  } else {
+    out.notes = slot.notes.filter((n) => n.t < slot.loop).map((n) => ({ p: n.p, t: n.t * beat, d: Math.min(n.d, slot.loop - n.t) * beat, v: n.v }));
+  }
+  return out;
 }

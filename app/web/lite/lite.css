@@ -226,3 +226,60 @@ input.section-name { position: absolute; z-index: 5; width: 140px; font: 600 10p
 
 #audio { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .device.limiter { width: 240px; }
+
+/* ---- Session View (Tab): the clip-launch grid above the arrangement ---- */
+body.session-open { --ses-h: calc((100vh - var(--bar-h) - var(--dev-h)) * 0.6); }
+body.session-open main { top: calc(var(--bar-h) + var(--ses-h)); border-top: 1px solid var(--line); }
+.session { position: absolute; top: var(--bar-h); left: 0; right: 0; height: var(--ses-h); display: flex; flex-direction: column; background: var(--bg); }
+.session[hidden] { display: none; }
+.ses-top { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.ses-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; margin-right: 4px; }
+.ses-top button { font-size: 12px; padding: 4px 10px; }
+.ses-hint { color: #5b6070; font-size: 12px; margin-left: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+button.ses-back.lit { background: #ffb547; border-color: #ffb547; color: #1a1205; box-shadow: 0 0 12px rgba(255, 181, 71, 0.35); }
+.ses-scroll { flex: 1; overflow: auto; }
+.ses-grid { display: grid; grid-auto-rows: 30px; gap: 2px; padding: 0 2px 8px 0; min-width: min-content; }
+.ses-head { position: sticky; top: 0; z-index: 2; height: 30px; display: flex; align-items: center; gap: 6px; padding: 0 8px; background: var(--panel); border-bottom: 1px solid var(--line); font-weight: 600; overflow: hidden; cursor: default; }
+.ses-head .sw { width: 4px; align-self: stretch; margin: 6px 0; border-radius: 2px; background: var(--c); flex: none; }
+.ses-head .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.ses-head .state { font: 600 9px system-ui, sans-serif; text-transform: uppercase; letter-spacing: 0.06em; color: #ffb547; }
+.ses-head.stopped .n { color: var(--muted); }
+.ses-head.group { background: #12151d; }
+.ses-head.scenes, .scene, .ses-foot.scenes { position: sticky; right: 0; z-index: 1; }
+.ses-head.scenes { z-index: 3; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; }
+
+.slot { position: relative; display: flex; align-items: center; gap: 6px; padding: 0 8px 0 4px; border-radius: 5px; background: #111319; border: 1px solid transparent; overflow: hidden; cursor: default; transition: background 0.12s, border-color 0.12s; }
+.slot:hover { border-color: #2a2f3a; }
+.slot.full { background: color-mix(in srgb, var(--c) 22%, #12141a); border-color: color-mix(in srgb, var(--c) 32%, transparent); }
+.slot.full:hover { background: color-mix(in srgb, var(--c) 30%, #12141a); }
+.slot.group.full { background: color-mix(in srgb, var(--c) 12%, #12141a); }
+.slot.sel { border-color: var(--text); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25); }
+.slot.drop { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, #12141a); }
+.slot .clip-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.slot.midi .clip-name::before { content: '♪ '; color: var(--muted); }
+.slot button.go { width: 20px; height: 20px; padding: 0; flex: none; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 10px; line-height: 20px; }
+.slot.empty button.go { opacity: 0; font-size: 8px; }
+.slot.empty:hover button.go, .slot.empty.sel button.go { opacity: 0.6; }
+.slot.full button.go { color: var(--text); }
+.slot button.go:hover { background: rgba(255, 255, 255, 0.08); }
+.slot .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: #5ee3a1; transform-origin: left; transform: scaleX(0); opacity: 0; will-change: transform; }
+.slot.playing { border-color: #5ee3a1; }
+.slot.playing .bar { opacity: 1; }
+.slot.playing button.go { color: #5ee3a1; text-shadow: 0 0 8px rgba(94, 227, 161, 0.6); }
+.slot.queued button.go, .scene button.go.queued, button.ses-stop.queued { animation: ses-blink 0.36s steps(2, jump-none) infinite alternate; }
+.slot.queued { border-color: color-mix(in srgb, #5ee3a1 55%, transparent); }
+.slot.stopped.full { filter: saturate(0.45) brightness(0.85); }
+@keyframes ses-blink { from { color: #5ee3a1; background: rgba(94, 227, 161, 0.18); } to { color: var(--muted); background: transparent; } }
+.session.dragging .slot { cursor: copy; }
+
+.scene { display: flex; align-items: center; gap: 6px; padding: 0 4px 0 10px; background: var(--panel); border-left: 1px solid var(--line); border-radius: 0; }
+.scene.sel { box-shadow: inset 0 0 0 1px var(--text); }
+.scene .scene-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: 12px; }
+.scene .scene-name input { width: 100%; padding: 2px 4px; font-size: 12px; }
+.scene button.go { width: 26px; height: 22px; padding: 0; font-size: 10px; border-radius: 5px; }
+.scene button.go.playing { color: #5ee3a1; border-color: #2c6e52; }
+
+.ses-foot { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: center; justify-content: center; background: var(--panel); border-top: 1px solid var(--line); }
+.ses-foot.scenes { z-index: 3; border-left: 1px solid var(--line); }
+button.ses-stop { height: 22px; padding: 0 10px; font-size: 10px; color: var(--muted); border-radius: 5px; }
+button.ses-stop.live { color: var(--text); border-color: #3a4050; }

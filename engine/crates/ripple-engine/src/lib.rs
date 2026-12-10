@@ -858,6 +858,17 @@ impl Controller {
                 track,
                 clip: clip.clamped(),
             },
+            // A session clip's audio is kept inside its sample the same way.
+            Command::Launch {
+                track,
+                mut clip,
+                at,
+            } => {
+                if let Some(c) = clip.as_deref_mut() {
+                    c.audio = c.audio.take().map(Clip::clamped);
+                }
+                Command::Launch { track, clip, at }
+            }
             other => other,
         };
         self.commands

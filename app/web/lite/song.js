@@ -113,6 +113,7 @@ export class Song {
     this.redos = [];
     this.dirty = false;
     this.engine.clear();
+    this.engine.backToArrangement?.();
     this.emit();
   }
 
@@ -151,6 +152,26 @@ export class Song {
       })().catch(() => null));
     }
     return this.audio.get(key);
+  }
+
+  // What the engine plays for a session slot (engine.js launch), at the song's tempo, or null
+  // when its audio can't be read.
+  async sessionClip(slot) {
+    const t = L.slotTiming(slot, this.tempo());
+    const len = Math.max(1, Math.round(t.loop * RATE));
+    if (slot.kind === 'midi') {
+      const notes = t.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]);
+      return { len, midi: { len, notes } };
+    }
+    const a = await this.played({ media: slot.media, stretch: t.stretch });
+    if (!a) return null;
+    return {
+      len,
+      audio: {
+        sample: a.sample, offset: Math.round(t.offset * RATE), len: Math.round(t.len * RATE), gain: slot.gain,
+        fadeIn: Math.round(t.fadeIn * RATE), fadeOut: Math.round(t.fadeOut * RATE),
+      },
+    };
   }
 
   // The tempo of a clip's recording, in bpm, or null when it has no clear beat.
@@ -457,7 +478,8 @@ export class Song {
   // The song as a .ripple file: what Flowstate opens.
   save() {
     const items = M.itemsIn(this.world, this.roomId);
-    const used = new Set(M.mediaOf(this.world, this.roomId));
+    // Recordings only the session's slots play are kept too.
+    const used = new Set([...M.mediaOf(this.world, this.roomId), ...L.sessionMedia(this.room)]);
     const files = Object.fromEntries(Object.entries(this.files).filter(([k]) => used.has(k)));
     const text = pack({ room: this.room, items, links: M.linksIn(this.world, this.roomId), comments: M.commentsIn(this.world, this.roomId) }, files);
     this.dirty = false;

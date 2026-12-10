@@ -413,6 +413,52 @@ const shot = process.argv[3];
     }
     assert.deepEqual(await page.evaluate(() => ripple.song.clips().map((c) => [c.id, c.lane])), lanesBefore);
 
+    // Session View: Tab opens the grid; an arrangement clip dragged onto a slot is copied in;
+    // Enter launches it (the transport starts), 0 stops it at the next bar, and Back to
+    // Arrangement gives the track back to the arrangement.
+    if (await page.evaluate(() => ripple.ui.playing)) await page.keyboard.press('Space');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Tab');
+    await page.waitForSelector('#session:not([hidden]) .slot');
+    assert.equal(await page.locator('.ses-head:not(.scenes)').count(), await page.evaluate(() => ripple.ui.tracks.length), 'a column per track');
+    assert.equal(await page.locator('.scene').count(), 8, 'eight scenes');
+    const drag = await page.evaluate(() => {
+      const c = ripple.song.clips().find((k) => !k.midi && !ripple.ui.tracks[k.lane].instrument);
+      ripple.view.scrollX = Math.max(0, c.at - 0.2);
+      ripple.view.scrollY = Math.max(0, ripple.view.y(c.lane) + ripple.view.scrollY - 60);
+      const r = document.getElementById('ink').getBoundingClientRect();
+      const scene = ripple.song.room.session?.scenes?.[0]?.id || 'scene-1';
+      const slot = document.querySelector(`.slot[data-lane="${c.lane}"][data-scene="${scene}"]`).getBoundingClientRect();
+      return { id: c.id, lane: c.lane, scene, media: c.media, from: { x: r.left + ripple.view.x(c.at) + 12, y: r.top + ripple.view.y(c.lane) + 30 }, to: { x: slot.left + slot.width / 2, y: slot.top + slot.height / 2 } };
+    });
+    await page.waitForTimeout(100);
+    await page.mouse.move(drag.from.x, drag.from.y);
+    await page.mouse.down();
+    await page.mouse.move(drag.to.x, drag.to.y, { steps: 12 });
+    await page.mouse.up();
+    await page.waitForFunction(({ lane, scene }) => !!ripple.song.room.session?.slots?.[lane]?.[scene], drag, { timeout: 5000 });
+    const slotSaved = await page.evaluate(({ lane, scene }) => ripple.song.room.session.slots[lane][scene], drag);
+    assert.equal(slotSaved.media, drag.media, 'the slot plays the clip\'s recording');
+    assert.ok(await page.evaluate(({ id }) => ripple.song.clips().some((c) => c.id === id), drag), 'the clip stays in the arrangement');
+    const slotSel = `.slot[data-lane="${drag.lane}"][data-scene="${drag.scene}"]`;
+    await page.waitForSelector(`${slotSel}.full.sel`);
+    await page.keyboard.press('Enter');
+    await page.waitForSelector(`${slotSel}.playing`, { timeout: 5000 });
+    assert.ok(await page.evaluate(() => ripple.ui.playing), 'launching starts the transport');
+    await page.waitForTimeout(800);
+    const progress = await page.evaluate((sel) => document.querySelector(`${sel} .bar`).style.transform, slotSel);
+    assert.match(progress, /scaleX\(0\.[0-9]*[1-9]/, `it shows its progress (${progress})`);
+    assert.ok(await page.evaluate((lane) => ripple.engine.status.peaks[lane] > 0, drag.lane), 'it sounds');
+    assert.ok(await page.locator('.ses-back.lit').count(), 'Back to Arrangement lights');
+    await page.keyboard.press('0');
+    await page.waitForFunction((sel) => !document.querySelector(`${sel}.playing`), slotSel, { timeout: 6000 });
+    assert.ok(await page.locator(`.ses-head.stopped`).count(), 'the track looks stopped');
+    await page.click('.ses-back');
+    assert.equal(await page.locator('.ses-back.lit').count(), 0, 'back to the arrangement');
+    await page.keyboard.press('Space');
+    await page.keyboard.press('Tab');
+    assert.ok(await page.evaluate(() => document.getElementById('session').hidden), 'Tab closes the grid');
+
     // Export the whole song as 16-bit FLAC.
     const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');

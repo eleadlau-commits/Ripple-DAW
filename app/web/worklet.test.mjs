@@ -66,4 +66,38 @@ assert.equal(t.dropped, 0);
   assert.ok(Math.abs(out[0][0][3] - ((150003 % 7) / 10)) < 1e-5, `got ${out[0][0][3]}`);
 }
 
+// Session view: a launched clip loops in the output from its frame until it stops, and the
+// arrangement comes back with Back to Arrangement.
+{
+  const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 4, clipsPerTrack: 4 } });
+  const ramp = new Float32Array(100).map((_, i) => (i + 1) / 1000);
+  q.port.onmessage({ data: { type: 'sample', ref: 1, left: ramp, right: ramp.slice() } });
+  const sid = q.port.posted.find((m) => m.type === 'sample').id;
+  q.port.onmessage({ data: { type: 'pan', track: 0, pan: -1 } });
+  q.port.onmessage({ data: { type: 'play' } });
+  const o = [[new Float32Array(128), new Float32Array(128)]];
+  q.process([], o); // frames 0..128: the track fades in
+  // 50 frames of the ramp every 80 frames, from frame 256.
+  q.port.onmessage({ data: { type: 'launch', track: 0, at: 256, clip: { len: 80, audio: { sample: sid, offset: 0, len: 50, gain: 1 } } } });
+  const heard = [];
+  for (let i = 0; i < 4; i++) { q.process([], o); heard.push(...o[0][0]); }
+  // heard[0] is frame 128.
+  for (let f = 128; f < 640; f++) {
+    const into = (f - 256) % 80;
+    const want = f < 256 || into >= 50 ? 0 : (into + 1) / 1000;
+    assert.ok(Math.abs(heard[f - 128] - want) < 1e-6, `frame ${f}: ${heard[f - 128]} not ${want}`);
+  }
+  // Stopped from the next block on.
+  q.port.onmessage({ data: { type: 'launch', track: 0, at: 0, clip: null } });
+  q.process([], o);
+  assert.ok(o[0][0].every((x) => x === 0), 'stopped');
+  // A loop of notes on an instrument track is understood too.
+  q.port.onmessage({ data: { type: 'instrument', track: 1, synth: { osc1: 'saw', osc2: 'square', semis: 0, cents: 7, mix: 0.5, sub: 0, cutoff: 2000, resonance: 0.2, filterEnv: 0.5, velocityFilter: 0.3, amp: { attack: 5, decay: 200, sustain: 0.7, release: 300 }, filter: { attack: 5, decay: 300, sustain: 0.3, release: 300 }, gain: -6 } } });
+  q.port.onmessage({ data: { type: 'launch', track: 1, at: 0, clip: { len: 4800, midi: { len: 4800, notes: [[0, 2400, 60, 0.9]] } } } });
+  for (let i = 0; i < 8; i++) q.process([], o);
+  assert.ok(o[0][0].some((x) => Math.abs(x) > 1e-4), 'the notes played');
+  q.port.onmessage({ data: { type: 'arrangement' } });
+  q.process([], o);
+}
+
 console.log('worklet: ok');

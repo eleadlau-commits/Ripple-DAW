@@ -17,7 +17,7 @@ use ripple_engine::master::LimiterSettings;
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
     new, Clip, Command, Config, Controller, Engine, Envelope, Input, MidiClip, Monitor, Note,
-    Notes, Param, Recording, Sample, TrackInput,
+    Notes, Param, Recording, Sample, SessionClip, TrackInput,
 };
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -979,17 +979,7 @@ pub extern "C" fn rl_notes_ptr(count: u32) -> usize {
 #[no_mangle]
 pub extern "C" fn rl_midi_clip_add(track: u32, clip: u32, start: f64, len: f64) -> i32 {
     with(|st| {
-        let (chunks, _) = st.notes.as_chunks::<4>();
-        let notes = chunks
-            .iter()
-            .map(|n| Note {
-                start: n[0].max(0.0) as u64,
-                len: n[1].max(0.0) as u64,
-                pitch: n[2].clamp(0.0, 127.0) as u8,
-                velocity: n[3].clamp(0.0, 1.0) as f32,
-            })
-            .collect();
-        st.notes.clear();
+        let notes = take_notes(st);
         let clip = MidiClip {
             id: clip,
             start: start.max(0.0) as u64,
@@ -1004,6 +994,106 @@ pub extern "C" fn rl_midi_clip_add(track: u32, clip: u32, start: f64, len: f64) 
             },
         )
     })
+}
+
+/// Session view: plays a sample on `track` on a loop, `len` frames of it from `offset` (with its
+/// gain and fades) every `loop_len` frames, from timeline frame `at` (now, if that has passed;
+/// the transport must be rolling). The track leaves the arrangement until
+/// `rl_back_to_arrangement`. Returns 0, -1 if the queue is full, -2 if the sample isn't ready.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rl_launch_audio(
+    track: u32,
+    sample: u32,
+    offset: f64,
+    len: f64,
+    gain: f32,
+    fade_in: u32,
+    fade_out: u32,
+    loop_len: f64,
+    at: f64,
+) -> i32 {
+    with(|st| {
+        let Some(Slot::Ready(s)) = st.samples.get(sample as usize) else {
+            return -2;
+        };
+        let audio = Clip {
+            id: 0,
+            start: 0,
+            offset: offset.max(0.0) as u64,
+            len: len.max(0.0) as u64,
+            gain,
+            fade_in,
+            fade_out,
+            sample: s.clone(),
+        };
+        let clip = SessionClip {
+            audio: Some(audio),
+            midi: None,
+            len: loop_len.max(0.0) as u64,
+        };
+        launch(st, track, Some(clip), at)
+    })
+}
+
+/// Session view: plays the notes just written at `rl_notes_ptr` on `track` on a loop, cut off
+/// at `len` frames, every `loop_len` frames, from timeline frame `at`. As `rl_launch_audio`.
+#[no_mangle]
+pub extern "C" fn rl_launch_midi(track: u32, len: f64, loop_len: f64, at: f64) -> i32 {
+    with(|st| {
+        let notes = take_notes(st);
+        let midi = MidiClip {
+            id: 0,
+            start: 0,
+            len: len.max(0.0) as u64,
+            notes: Arc::new(Notes::new(notes)),
+        };
+        let clip = SessionClip {
+            audio: None,
+            midi: Some(midi),
+            len: loop_len.max(0.0) as u64,
+        };
+        launch(st, track, Some(clip), at)
+    })
+}
+
+/// Session view: stops `track`'s clip at timeline frame `at` (it stays out of the arrangement).
+#[no_mangle]
+pub extern "C" fn rl_launch_stop(track: u32, at: f64) -> i32 {
+    with(|st| launch(st, track, None, at))
+}
+
+/// Session view: every track stops its clip and plays the arrangement again.
+#[no_mangle]
+pub extern "C" fn rl_back_to_arrangement() -> i32 {
+    with(|st| send(st, Command::BackToArrangement))
+}
+
+fn launch(st: &mut State, track: u32, clip: Option<SessionClip>, at: f64) -> i32 {
+    send(
+        st,
+        Command::Launch {
+            track: track as usize,
+            clip: clip.map(Box::new),
+            at: at.max(0.0) as u64,
+        },
+    )
+}
+
+/// The notes written at `rl_notes_ptr`, taken.
+fn take_notes(st: &mut State) -> Vec<Note> {
+    let (chunks, _) = st.notes.as_chunks::<4>();
+    let notes = chunks
+        .iter()
+        .map(|n| Note {
+            start: n[0].max(0.0) as u64,
+            len: n[1].max(0.0) as u64,
+            pitch: n[2].clamp(0.0, 127.0) as u8,
+            velocity: n[3].clamp(0.0, 1.0) as f32,
+        })
+        .collect();
+    st.notes.clear();
+    notes
 }
 
 /// Room for `count` automation points, two f64 each (frame, value); JavaScript writes them,
@@ -1345,6 +1435,30 @@ mod tests {
         assert_eq!(rl_instrument_off(2), 0);
         assert_eq!(rl_note_on(2, 60, 1.0), 0);
         assert_eq!(rl_note_off(2, 60), 0);
+
+        // Session view: a sample looped on track 3, a loop of notes on track 2, a stop, and
+        // back to the arrangement.
+        let id = rl_sample_new(64);
+        for ch in 0..2 {
+            // SAFETY: the staging buffer has 64 frames.
+            unsafe {
+                std::slice::from_raw_parts_mut(rl_sample_ptr(id, ch) as *mut f32, 64).fill(0.5)
+            };
+        }
+        rl_sample_commit(id);
+        assert_eq!(rl_launch_audio(3, 99, 0.0, 32.0, 1.0, 0, 0, 64.0, 0.0), -2);
+        assert_eq!(rl_launch_audio(3, id, 0.0, 32.0, 1.0, 0, 0, 64.0, 0.0), 0);
+        // SAFETY: one note, four f64.
+        let n = unsafe { std::slice::from_raw_parts_mut(rl_notes_ptr(1) as *mut f64, 4) };
+        n.copy_from_slice(&[0.0, 100.0, 64.0, 0.9]);
+        assert_eq!(rl_launch_midi(2, 4800.0, 4800.0, 0.0), 0);
+        for _ in 0..4 {
+            rl_process(128);
+        }
+        assert!(rl_track_peak(3) > 0.3, "the loop played");
+        assert_eq!(rl_launch_stop(3, 0.0), 0);
+        assert_eq!(rl_back_to_arrangement(), 0);
+        rl_process(128);
 
         // Warping: twice as long.
         // SAFETY: rl_warp_in gives two channels of 4800 frames.

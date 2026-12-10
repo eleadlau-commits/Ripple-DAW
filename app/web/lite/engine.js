@@ -140,6 +140,12 @@ export class EngineLink {
   }
   noteOn(track, pitch, velocity) { this.send({ type: 'note', track, pitch, velocity }); }
   noteOff(track, pitch) { this.send({ type: 'note', track, pitch, velocity: 0 }); }
+  // Session view: plays `clip` on a loop on a track from timeline frame `at`, or stops it there
+  // (null). clip = { len (the loop, frames), audio?: { sample, offset, len, gain, fadeIn,
+  // fadeOut }, midi?: { len, notes: [[start, len, pitch, velocity 0..1]] } } (frames). The track
+  // leaves the arrangement until backToArrangement().
+  launch(track, clip, at) { this.send({ type: 'launch', track, at: Math.max(0, Math.round(at)), clip: clip || null }); }
+  backToArrangement() { this.send({ type: 'arrangement' }); }
   moveClip(track, clip, start) { this.send({ type: 'move', track, clip, start }); }
   clear() { this.send({ type: 'clear' }); }
 

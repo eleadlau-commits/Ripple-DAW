@@ -2395,3 +2395,28 @@ fn a_session_loop_keeps_its_place_when_the_playhead_jumps() {
     assert!((l[0] - 29.0 / 1000.0 * g).abs() < 1e-6, "{}", l[0]);
     assert!((l[63] - 92.0 / 1000.0 * g).abs() < 1e-6, "{}", l[63]);
 }
+
+#[test]
+fn a_session_clip_longer_than_its_sample_is_kept_inside_it() {
+    let (mut e, mut c) = small();
+    c.send(Command::Play).unwrap();
+    let mut audio = Clip::whole(1, 0, ramp_sample(100));
+    audio.offset = 60;
+    audio.len = 1000;
+    c.send(Command::Launch {
+        track: 0,
+        clip: Some(Box::new(SessionClip {
+            audio: Some(audio),
+            midi: None,
+            len: 128,
+        })),
+        at: 0,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 256);
+    let g = pan_gains(1.0, 0.0)[0];
+    // 40 frames of the sample (60..100), then silence, each 128 frames.
+    assert!((l[128] - 61.0 / 1000.0 * g).abs() < 1e-6, "{}", l[128]);
+    assert!((l[167] - 100.0 / 1000.0 * g).abs() < 1e-6);
+    assert_eq!(l[168], 0.0);
+}
