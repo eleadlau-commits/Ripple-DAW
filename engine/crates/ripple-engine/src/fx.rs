@@ -413,16 +413,48 @@ pub fn gain_reduction(x_db: f32, threshold: f32, ratio: f32, knee: f32) -> f32 {
 }
 
 /// A stereo-linked feed-forward compressor; the detector follows the louder channel.
+///
+/// New settings glide in across the next block, as the EQ's coefficients do: the makeup gain
+/// (applied straight to the sound) and the threshold, ratio and knee (so a fast attack doesn't
+/// turn a jump into a click). A block whose settings didn't change runs the plain loop.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Compressor {
+    /// The settings it is going to (the threshold, ratio, knee and makeup glide there).
     s: CompSettings,
     attack: f32,
     release: f32,
+    /// The makeup gain in use and the one it glides to.
     makeup: f32,
+    makeup_to: f32,
+    /// The threshold, ratio and knee in use (their targets are in `s`).
+    curve: Curve,
     /// The gain reduction in use, dB.
     env: f32,
     /// The deepest reduction in the last block, dB (for the meter).
     pub reduction: f32,
+}
+
+/// A compressor's static curve: threshold and knee in dB, and the ratio.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Curve {
+    threshold: f32,
+    ratio: f32,
+    knee: f32,
+}
+
+impl Curve {
+    fn of(s: &CompSettings) -> Self {
+        Self {
+            threshold: s.threshold_db,
+            ratio: s.ratio,
+            knee: s.knee_db,
+        }
+    }
+
+    /// The level below which nothing is turned down.
+    fn quiet_db(&self) -> f32 {
+        self.threshold - self.knee.max(0.0) / 2.0
+    }
 }
 
 /// The one-pole smoothing coefficient for a time constant of `ms`.
@@ -435,15 +467,28 @@ fn coef(ms: f32) -> f32 {
     (-1.0 / frames).exp()
 }
 
+/// The per-frame step that takes `from` to `to` over `n` frames, reaching it on the last.
+pub fn glide_step(from: f32, to: f32, n: usize) -> f32 {
+    if n == 0 {
+        0.0
+    } else {
+        (to - from) / n as f32
+    }
+}
+
 impl Compressor {
     pub fn set(&mut self, s: &CompSettings) {
         if s.on && !self.s.on {
+            // Switched on: nothing is turned down yet, the curve starts where it is set, and
+            // the makeup rises from unity.
             self.env = 0.0;
+            self.makeup = 1.0;
+            self.curve = Curve::of(s);
         }
         self.s = *s;
         self.attack = coef(s.attack_ms);
         self.release = coef(s.release_ms);
-        self.makeup = db_to_gain(s.makeup_db);
+        self.makeup_to = db_to_gain(s.makeup_db);
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -462,12 +507,51 @@ impl Compressor {
         if !self.s.on {
             return;
         }
-        let s = self.s;
+        let to = Curve::of(&self.s);
+        if self.makeup == self.makeup_to && self.curve == to {
+            self.run::<false>(left, right, key, to);
+        } else {
+            self.run::<true>(left, right, key, to);
+        }
+        self.makeup = self.makeup_to;
+        self.curve = to;
+    }
+
+    /// The compressor's loop; with `GLIDE` the curve and the makeup move from where they are
+    /// to `to` and `makeup_to` across the block.
+    #[inline(always)]
+    fn run<const GLIDE: bool>(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        key: Option<(&[f32], &[f32])>,
+        to: Curve,
+    ) {
+        let n = left.len();
+        let from = self.curve;
+        let (mut threshold, mut ratio, mut knee) = (from.threshold, from.ratio, from.knee);
+        let mut makeup = if GLIDE { self.makeup } else { self.makeup_to };
+        let (dt, dr, dk, dm) = if GLIDE {
+            (
+                glide_step(from.threshold, to.threshold, n),
+                glide_step(from.ratio, to.ratio, n),
+                glide_step(from.knee, to.knee, n),
+                glide_step(self.makeup, self.makeup_to, n),
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
         let mut env = self.env;
         let mut deepest = 0.0f32;
         // Below the knee nothing is turned down: skip the logarithms there.
-        let quiet = db_to_gain(s.threshold_db - s.knee_db.max(0.0) / 2.0);
-        for i in 0..left.len() {
+        let quiet = db_to_gain(from.quiet_db().min(to.quiet_db()));
+        for i in 0..n {
+            if GLIDE {
+                threshold += dt;
+                ratio += dr;
+                knee += dk;
+                makeup += dm;
+            }
             let x = match key {
                 Some((kl, kr)) => kl[i].abs().max(kr[i].abs()),
                 None => left[i].abs().max(right[i].abs()),
@@ -475,7 +559,7 @@ impl Compressor {
             let target = if x < quiet {
                 0.0
             } else {
-                gain_reduction(fast_db(x), s.threshold_db, s.ratio, s.knee_db)
+                gain_reduction(fast_db(x), threshold, ratio, knee)
             };
             let a = if target < env {
                 self.attack
@@ -488,9 +572,9 @@ impl Compressor {
             }
             deepest = deepest.min(env);
             let g = if env == 0.0 {
-                self.makeup
+                makeup
             } else {
-                fast_gain(env) * self.makeup
+                fast_gain(env) * makeup
             };
             left[i] *= g;
             right[i] *= g;
@@ -917,6 +1001,102 @@ mod tests {
         let mut r = l.clone();
         c.process(&mut l, &mut r);
         assert_eq!(l[63], 1.0);
+    }
+
+    #[test]
+    fn glide_step_reaches_the_target_on_the_last_frame() {
+        assert_eq!(glide_step(1.0, 3.0, 4), 0.5);
+        assert_eq!(glide_step(1.0, 3.0, 0), 0.0);
+        let mut x = -12.0f32;
+        let d = glide_step(-12.0, 6.0, 64);
+        for _ in 0..64 {
+            x += d;
+        }
+        assert!(close(x, 6.0, 1e-4));
+    }
+
+    #[test]
+    fn compressor_makeup_glides_across_a_block() {
+        // Quiet input, so nothing is turned down: the output is the input times the makeup.
+        let s = CompSettings {
+            on: true,
+            ..Default::default()
+        };
+        let mut c = Compressor::default();
+        c.set(&s);
+        let x = 0.01f32;
+        let n = 128;
+        let mut l = vec![x; n];
+        let mut r = l.clone();
+        c.process(&mut l, &mut r);
+        assert!(close(l[n - 1], x, 1e-6));
+        // +24 dB at once: the gain rises across the block, never by more than its share of
+        // the change per frame, and arrives on the block's last frame.
+        c.set(&CompSettings {
+            makeup_db: 24.0,
+            ..s
+        });
+        let mut l = vec![x; n];
+        let mut r = l.clone();
+        c.process(&mut l, &mut r);
+        let total = x * db_to_gain(24.0) - x;
+        let bound = total / n as f32 * 1.001;
+        assert!(l[0] - x <= bound, "first step {}", l[0] - x);
+        for w in l.windows(2) {
+            let step = w[1] - w[0];
+            assert!(step >= 0.0 && step <= bound, "step {step} > {bound}");
+        }
+        assert!(close(l[n - 1], x * db_to_gain(24.0), 1e-5), "{}", l[n - 1]);
+        // Unchanged: it stays put (the plain loop).
+        let mut l = vec![x; n];
+        let mut r = l.clone();
+        c.process(&mut l, &mut r);
+        assert!(l.iter().all(|v| close(*v, x * db_to_gain(24.0), 1e-5)));
+        // Switched on with makeup already set, the makeup rises from unity rather than jumping.
+        let mut c = Compressor::default();
+        c.set(&CompSettings {
+            makeup_db: 24.0,
+            ..s
+        });
+        let mut l = vec![x; n];
+        let mut r = l.clone();
+        c.process(&mut l, &mut r);
+        assert!(l[0] < x * 1.2, "{}", l[0]);
+        assert!(close(l[n - 1], x * db_to_gain(24.0), 1e-5));
+    }
+
+    #[test]
+    fn compressor_threshold_glides_with_a_fast_attack() {
+        // A loud steady tone and an instant attack: lowering the threshold 30 dB turns the
+        // sound down gradually across the block, not in one step.
+        let s = CompSettings {
+            on: true,
+            threshold_db: 0.0,
+            ratio: 20.0,
+            attack_ms: 0.01,
+            knee_db: 0.0,
+            ..Default::default()
+        };
+        let mut c = Compressor::default();
+        c.set(&s);
+        let n = 256;
+        let mut l = vec![0.5f32; n];
+        let mut r = l.clone();
+        c.process(&mut l, &mut r);
+        assert!(close(l[n - 1], 0.5, 1e-4));
+        c.set(&CompSettings {
+            threshold_db: -30.0,
+            ..s
+        });
+        let mut l = vec![0.5f32; n];
+        let mut r = l.clone();
+        c.process(&mut l, &mut r);
+        let biggest = l
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(biggest < 0.01, "biggest step {biggest}");
+        assert!(l[n - 1] < 0.05, "turned down by the end: {}", l[n - 1]);
     }
 
     #[test]
