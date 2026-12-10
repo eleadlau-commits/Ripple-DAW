@@ -9,7 +9,7 @@ use ripple_engine::master::LimiterSettings;
 use ripple_engine::synth::SynthSettings;
 use ripple_engine::{
     new, Clip, Command, Config, Envelope, Input, LiveNote, MidiClip, Monitor, Note, NoteEvent,
-    Notes, Param, Plugin, Sample, Slot, TrackInput, Transport,
+    Notes, Param, Plugin, Sample, SessionClip, Slot, TrackInput, Transport,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -389,6 +389,57 @@ fn process_never_allocates_or_frees() {
                 plugin: Some(Box::new(Plug(0, 0))),
             })
             .unwrap();
+        }
+        // Session clips: audio on track 1, notes on track 7, launched, stopped and left.
+        if round % 20 == 5 {
+            let mut audio = Clip::whole(round, 0, sample.clone());
+            audio.len = 3000;
+            let clip = SessionClip {
+                audio: Some(audio),
+                midi: None,
+                len: 4800,
+            };
+            ctl.send(Command::Launch {
+                track: 1,
+                clip: Some(Box::new(clip)),
+                at: 0,
+            })
+            .unwrap();
+            let notes = (0..8)
+                .map(|i| Note {
+                    start: i * 500,
+                    len: 900,
+                    pitch: 60 + i as u8,
+                    velocity: 0.8,
+                })
+                .collect();
+            let clip = SessionClip {
+                audio: None,
+                midi: Some(MidiClip {
+                    id: round,
+                    start: 0,
+                    len: 4000,
+                    notes: Arc::new(Notes::new(notes)),
+                }),
+                len: 2400,
+            };
+            ctl.send(Command::Launch {
+                track: 7,
+                clip: Some(Box::new(clip)),
+                at: round as u64 * 512 + 700,
+            })
+            .unwrap();
+        }
+        if round % 20 == 13 {
+            ctl.send(Command::Launch {
+                track: 1,
+                clip: None,
+                at: 0,
+            })
+            .unwrap();
+        }
+        if round % 60 == 37 {
+            ctl.send(Command::BackToArrangement).unwrap();
         }
         // The master chain switched on and off and moved; loudness reset now and then.
         if round % 15 == 0 {

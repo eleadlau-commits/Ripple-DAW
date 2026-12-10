@@ -11,6 +11,7 @@ import { createDevices } from './devices.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput } from './midi-input.js';
+import { createSession } from './session.js';
 import { usesReturns } from './mixwasm.js';
 import { toTarget } from './render.js';
 import * as handoff from './handoff.js';
@@ -58,6 +59,7 @@ song.onChange(() => {
   renderHeads();
   devices.render();
   roll.refresh();
+  session.render();
   renderBin();
   $('master-vol').textContent = dbText(Math.max(-70, L.toDb(L.masterOf(song.room).gain)));
   loadWaveforms();
@@ -75,6 +77,18 @@ const change = (label, fn) => song.change(label, fn);
 const devices = createDevices({ root: $('devices'), song, engine, change, ui });
 const roll = createPianoRoll({ root: $('roll'), song, change, ui, onClose: closeRoll });
 new ResizeObserver(() => { if (roll.id) roll.resize(); }).observe($('roll'));
+const session = createSession({
+  root: $('session'), song, engine, change, ui, toast: (t) => toast(t), openRoll: (id, src) => openRoll(id, src),
+  play: async () => { if (!ui.playing) await playStop(); },
+});
+function toggleSession() {
+  session.setOpen(!session.open);
+  $('session-btn').classList.toggle('on', session.open);
+  if (session.open) roll.blur();
+}
+// A press in the arrangement takes the keys back from the grid.
+for (const el of [$('stage'), $('heads')]) el.addEventListener('pointerdown', () => session.blur(), true);
+$('roll').addEventListener('pointerdown', () => session.blur(), true);
 const midi = createMidiInput({
   engine,
   // Live notes go to the armed instrument tracks, or else the selected one if it is an instrument.
@@ -96,10 +110,11 @@ if (engine.native) {
   engine.onStatus(() => midi.syncTargets());
 }
 
-function openRoll(id) {
+function openRoll(id, src) {
   document.body.classList.add('roll-open');
   $('roll').hidden = false;
-  roll.open(id);
+  session.blur();
+  roll.open(id, src);
 }
 
 function closeRoll() {
@@ -399,6 +414,7 @@ function frame() {
   ui.playhead = pos;
   if (roll.id && ui.playing) roll.draw();
   setTransform($('master').firstChild, `scaleX(${Math.min(1, Math.max(s.master[0], s.master[1]))})`);
+  session.frame();
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
@@ -673,6 +689,8 @@ ink.addEventListener('pointermove', (e) => {
   if (!d.moved && Math.hypot(x - d.x0, y - d.y0) < 3) return;
   d.moved = true;
   if (d.kind === 'move') $('stage').classList.add('dragging');
+  // Over the Session View's grid: the clip would be copied into the slot under the pointer.
+  if (d.kind === 'move') d.slot = session.open ? session.hover(e.clientX, e.clientY) : null;
   d.update(x, y, e);
 });
 
@@ -683,6 +701,12 @@ ink.addEventListener('pointerup', async () => {
   $('stage').classList.remove('dragging');
   if (!d) return;
   if (!d.moved) return d.click?.();
+  if (d.kind === 'move' && d.slot) {
+    // Dropped on a slot of the Session View: a copy of the clip goes in; the clip stays put.
+    session.hover(null);
+    if (await session.dropClip(d.anchor.id, d.slot.lane, d.slot.scene)) session.focus();
+    return;
+  }
   if (d.kind === 'move' && d.copy) {
     // Alt+Shift-drag: copies land where the drag ended; the originals stay.
     const src = ui.clips.filter((k) => d.ids.has(k.id));
@@ -741,6 +765,7 @@ async function playStop() {
   if (ui.playing) {
     engine.stop();
     ui.playing = false;
+    session.stopped();
     if (ui.recording) await endRecording();
   } else {
     try { await engine.play(); } catch (e) { return toast(e.message); }
@@ -1096,6 +1121,11 @@ add({ id: 'snap', name: 'Snap to grid on or off', keys: ['Ctrl+4', 'Alt+4'], run
 add({ id: 'palette', name: 'Show all commands', keys: ['Ctrl+K'], run: () => openPalette() });
 add({ id: 'export', name: 'Export audio…', keys: ['Ctrl+Shift+R'], run: openExport });
 add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run: toggleDevices });
+add({ id: 'session', name: 'Session View: the clip-launch grid, or back to the arrangement', keys: ['Tab'], run: toggleSession });
+add({ id: 'stop-all', name: 'Stop all clips (Session View)', run: () => session.stopAllClips() });
+add({ id: 'back-to-arrangement', name: 'Back to Arrangement: every track plays the arrangement again', run: () => session.backToArrangement() });
+add({ id: 'launch-scene', name: 'Launch the selected scene (Session View)', when: () => session.open, run: () => session.launchScene() });
+add({ id: 'insert-scene', name: 'Insert a scene (Session View)', when: () => session.open, run: () => session.insertScene() });
 add({ id: 'midi-clip', name: 'New MIDI clip at the playhead (one bar)', keys: ['Ctrl+Shift+M'], run: () => newMidiClip() });
 add({ id: 'instrument', name: 'Instrument track or audio track (selected track)', keys: ['Ctrl+Shift+T'], run: () => toggleInstrument() });
 add({ id: 'computer-midi', name: 'Computer MIDI keyboard on or off', keys: ['Ctrl+Shift+K'], run: () => { midi.setComputer(!midi.state.computer); toast(midi.state.computer ? 'The computer keyboard plays notes: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity. Ctrl+Shift+K turns it off' : 'Computer keyboard off'); } });
@@ -1116,6 +1146,7 @@ document.addEventListener('keydown', (e) => {
   if (!$('palette').hidden || !$('export-box').hidden || !$('audio-box').hidden) return;
   lastKey = e;
   if (roll.key(e)) { e.preventDefault(); return; }
+  if (session.key(e)) { e.preventDefault(); return; }
   if (midi.key(e, true)) { e.preventDefault(); return; }
   if (commands.key(e)) e.preventDefault();
 });
@@ -1132,6 +1163,7 @@ $('save').onclick = () => commands.run('save');
 $('add').onclick = () => commands.run('add-audio');
 $('palette-btn').onclick = () => commands.run('palette');
 $('export').onclick = () => commands.run('export');
+$('session-btn').onclick = () => commands.run('session');
 
 // ---- Audio: latency, and the buffer size in the desktop app ----
 
@@ -1235,4 +1267,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 }
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
-window.ripple = { song, engine, view, commands, ui, roll }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui, roll, session }; // for the console and the browser test

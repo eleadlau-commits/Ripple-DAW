@@ -178,6 +178,23 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.keyboard.press('a');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'miditargets' && m.tracks.length === 0), null, { timeout: 5000 });
 
+    // Session View: a clip copied into a slot and launched goes to the native engine as a
+    // launch message (its sample, loop and frame), a stop as a launch with no clip, and Back to
+    // Arrangement as its own message.
+    await page.keyboard.press('Tab');
+    await page.waitForSelector('#session:not([hidden]) .slot');
+    const c0 = await page.evaluate(() => { const c = ripple.song.clips()[0]; return { id: c.id, lane: c.lane }; });
+    assert.ok(await page.evaluate(({ id, lane }) => ripple.session.dropClip(id, lane, 'scene-1'), c0));
+    await page.keyboard.press('Enter');
+    await page.waitForFunction((lane) => window.__sent.some((m) => m.type === 'launch' && m.track === lane && m.clip?.audio?.sample > 0 && m.clip.len > 0 && m.clip.audio.len > 0), c0.lane, { timeout: 5000 });
+    await page.waitForSelector('.slot.playing');
+    await page.keyboard.press('0');
+    await page.waitForFunction((lane) => window.__sent.some((m) => m.type === 'launch' && m.track === lane && m.clip === null && m.at > 0), c0.lane);
+    await page.click('.ses-back');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'arrangement'));
+    await page.keyboard.press('Space');
+    await page.keyboard.press('Tab');
+
     // Audio: the header shows the latency; the dialog changes the buffer size.
     await page.waitForFunction(() => document.querySelector('#audio').textContent === '6.1 ms');
     await page.click('#audio');

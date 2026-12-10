@@ -67,7 +67,10 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
 
   const st = { id: null, notes: [], sel: new Set(), grid: 0.25, scroll: 40, drag: null, focus: false, lastLen: 0.25, draw: false, fold: null, hint: null };
 
-  const clip = () => L.midiClipsOf(song.world, song.roomId).find((c) => c.id === st.id);
+  // open(id, src) edits something other than an arrangement clip (a Session View slot): src =
+  // { clip() → { lane, at, offset, len, name, notes } | null, commit(label, notes), beat() →
+  // where its playhead is, in beats, or null }.
+  const clip = () => (st.src ? st.src.clip() : L.midiClipsOf(song.world, song.roomId).find((c) => c.id === st.id));
   const beat = () => 60 / song.tempo().bpm;
   const scale = () => L.scaleOf(clip()?.scale);
   const rows = () => N.rowsOf(st.notes, st.fold, scale());
@@ -118,8 +121,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     clampScroll(k);
   }
 
-  function open(id) {
+  function open(id, src = null) {
     st.id = id;
+    st.src = src;
     st.sel.clear();
     const c = clip();
     if (!c) return;
@@ -148,7 +152,8 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
 
   function commit(label) {
     const notes = st.notes.map((n) => ({ ...n }));
-    change(label, (w) => L.updateMidi(w, st.id, { notes }));
+    if (st.src) st.src.commit(label, notes);
+    else change(label, (w) => L.updateMidi(w, st.id, { notes }));
   }
 
   // Applies a pure edit to the selection (all notes when nothing is selected) as one undo step.
@@ -163,6 +168,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
 
   function setScale(changes) {
     const s = { ...scale(), ...changes };
+    if (st.src) return; // a slot keeps no scale of its own yet
     change(s.on !== scale().on ? (s.on ? 'Scale on' : 'Scale off') : 'Scale', (w) => L.updateMidi(w, st.id, { scale: s }));
   }
 
@@ -312,7 +318,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     }
     // The playhead, when it is inside the clip.
     if (c) {
-      const t = c.offset + ((ui.playhead ?? 0) - c.at) / beat();
+      const t = st.src ? st.src.beat?.() ?? -1 : c.offset + ((ui.playhead ?? 0) - c.at) / beat();
       if (t >= k.from && t <= k.from + k.beats) { g.fillStyle = '#46d1e0'; g.fillRect(Math.round(k.x(t)), 0, 1.5, k.H); }
     }
     // A readout while dragging (velocity, or the note under a moved note).
@@ -661,7 +667,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     resize: () => { size(); clampScroll(); draw(); },
     get id() { return st.id; },
     get selection() { return [...st.sel]; },
-    close() { st.id = null; st.focus = false; closePop(); },
+    close() { st.id = null; st.src = null; st.focus = false; closePop(); },
     blur() { st.focus = false; },
   };
 }

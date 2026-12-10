@@ -308,3 +308,38 @@ fn native_midi_plays_the_armed_tracks_on_its_frames() {
     assert_eq!(heard.lock().unwrap().len(), 2);
     assert_eq!(heard.lock().unwrap()[1].1, 0);
 }
+
+#[test]
+fn a_launched_clip_loops_until_back_to_arrangement() {
+    let (mut b, mut engine) = Backend::new(config(128));
+    let id = b.add_sample(vec![0.5; 4800], vec![0.5; 4800]);
+    for m in [
+        json!({ "type": "pan", "track": 1, "pan": -1 }),
+        json!({ "type": "play" }),
+        // 50 frames of the sample every 100 frames, from frame 128.
+        json!({ "type": "launch", "track": 1, "at": 128, "clip": { "len": 100, "audio": { "sample": id, "offset": 0, "len": 50, "gain": 1, "fadeIn": 0, "fadeOut": 0 } } }),
+        // Notes on a track with no instrument are understood (and silent).
+        json!({ "type": "launch", "track": 2, "at": 0, "clip": { "len": 4800, "midi": { "len": 4800, "notes": [[0, 100, 60, 0.8]] } } }),
+    ] {
+        assert!(b.handle(msg(m)).is_none());
+    }
+    let (mut l, mut r) = (vec![0.0f32; 128], vec![0.0f32; 128]);
+    engine.process(&mut l, &mut r);
+    assert!(l.iter().all(|&x| x == 0.0), "not yet");
+    let mut out = Vec::new();
+    for _ in 0..4 {
+        engine.process(&mut l, &mut r);
+        out.extend_from_slice(&l);
+    }
+    // out[0] is frame 128: sound for 50 frames of every 100.
+    for (i, &x) in out.iter().enumerate().skip(1) {
+        assert_eq!(x > 0.1, i % 100 < 50, "frame {}: {x}", 128 + i);
+    }
+    // A stop, then back to the arrangement.
+    b.handle(msg(json!({ "type": "launch", "track": 1, "at": 0 })));
+    engine.process(&mut l, &mut r);
+    assert!(l.iter().all(|&x| x == 0.0), "stopped");
+    b.handle(msg(json!({ "type": "arrangement" })));
+    engine.process(&mut l, &mut r);
+    b.collect();
+}

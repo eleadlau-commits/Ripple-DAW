@@ -38,9 +38,24 @@ pub fn envelope_at(points: &[(u64, f32)], frame: u64) -> Option<f32> {
 /// Adds the part of `clip` that sounds in the block starting at timeline frame `from` into
 /// `left` and `right`. Returns whether anything sounded.
 pub(crate) fn mix_clip(clip: &Clip, from: u64, left: &mut [f32], right: &mut [f32]) -> bool {
+    mix_clip_at(clip, clip.start, clip.len, from, left, right)
+}
+
+/// The same, with the clip placed at `start` and playing `len` frames (at most its own): a
+/// session clip's loop places it again each time round.
+pub(crate) fn mix_clip_at(
+    clip: &Clip,
+    start: u64,
+    len: u64,
+    from: u64,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> bool {
+    let len = len.min(clip.len);
+    let end = start + len;
     let n = left.len() as u64;
-    let a = from.max(clip.start);
-    let b = (from + n).min(clip.end());
+    let a = from.max(start);
+    let b = (from + n).min(end);
     if a >= b {
         return false;
     }
@@ -52,7 +67,7 @@ pub(crate) fn mix_clip(clip: &Clip, from: u64, left: &mut [f32], right: &mut [f3
         if into < fade_in {
             g *= into as f32 / fade_in as f32;
         }
-        let left_over = clip.len - into;
+        let left_over = len - into;
         if left_over < fade_out {
             g *= left_over as f32 / fade_out as f32;
         }
@@ -60,10 +75,10 @@ pub(crate) fn mix_clip(clip: &Clip, from: u64, left: &mut [f32], right: &mut [f3
     };
     // Only the fades pay for a gain per frame; the body between them is a plain scaled add,
     // which the compiler turns into SIMD.
-    let body_a = (clip.start + fade_in).clamp(a, b);
-    let body_b = clip.end().saturating_sub(fade_out).clamp(body_a, b);
+    let body_a = (start + fade_in).clamp(a, b);
+    let body_b = end.saturating_sub(fade_out).clamp(body_a, b);
     for t in (a..body_a).chain(body_b..b) {
-        let into = t - clip.start;
+        let into = t - start;
         let g = gain_at(into);
         let s = (clip.offset + into) as usize;
         let o = (t - from) as usize;
@@ -73,7 +88,7 @@ pub(crate) fn mix_clip(clip: &Clip, from: u64, left: &mut [f32], right: &mut [f3
     if body_b > body_a {
         let g = clip.gain;
         let len = (body_b - body_a) as usize;
-        let s = (clip.offset + body_a - clip.start) as usize;
+        let s = (clip.offset + body_a - start) as usize;
         let o = (body_a - from) as usize;
         scaled_add(&src.left[s..s + len], g, &mut left[o..o + len]);
         scaled_add(&src.right[s..s + len], g, &mut right[o..o + len]);
@@ -336,7 +351,7 @@ mod tests {
 
     /// The clip's frame `t` of the timeline, one frame at a time, as mix_clip was first written.
     fn reference(clip: &Clip, t: u64) -> (f32, f32) {
-        if t < clip.start || t >= clip.end() {
+        if t < clip.start || t >= clip.start + clip.len {
             return (0.0, 0.0);
         }
         let into = t - clip.start;

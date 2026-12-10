@@ -19,7 +19,7 @@ use ripple_engine::master::LimiterSettings;
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
     Clip, Command, Config, Controller, Engine, Envelope, MidiClip, Monitor, Note, Notes, Param,
-    Recording, Sample, Slot, TrackInput,
+    Recording, Sample, SessionClip, Slot, TrackInput,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -351,6 +351,39 @@ impl Synth {
     }
 }
 
+/// A clip launched in the session view (`launch`): audio, notes, or both, looped every `len`
+/// frames.
+#[derive(Debug, Deserialize)]
+pub struct LaunchClip {
+    pub len: f64,
+    #[serde(default)]
+    pub audio: Option<LaunchAudio>,
+    #[serde(default)]
+    pub midi: Option<LaunchMidi>,
+}
+
+/// A session clip's audio: as a `clip` message, without a start.
+#[derive(Debug, Deserialize)]
+pub struct LaunchAudio {
+    pub sample: u32,
+    #[serde(default)]
+    pub offset: f64,
+    pub len: f64,
+    #[serde(default = "one")]
+    pub gain: f32,
+    #[serde(default, rename = "fadeIn")]
+    pub fade_in: f64,
+    #[serde(default, rename = "fadeOut")]
+    pub fade_out: f64,
+}
+
+/// A session clip's notes: frames from the loop's start, cut off at `len`.
+#[derive(Debug, Deserialize)]
+pub struct LaunchMidi {
+    pub len: f64,
+    pub notes: Vec<[f64; 4]>,
+}
+
 /// One message from the page: the worklet's protocol, plus plug-ins.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -511,6 +544,16 @@ pub enum Msg {
         pitch: u8,
         velocity: f32,
     },
+    /// Session view: plays `clip` on a loop on a track from timeline frame `at`, or stops the
+    /// track there (no clip).
+    Launch {
+        track: usize,
+        at: f64,
+        #[serde(default)]
+        clip: Option<LaunchClip>,
+    },
+    /// Session view: every track back to the arrangement.
+    Arrangement,
     Takes {
         #[serde(rename = "ref")]
         ref_: Option<u64>,
@@ -561,6 +604,19 @@ fn one() -> f32 {
 
 fn frames(x: f64) -> u64 {
     x.max(0.0) as u64
+}
+
+/// The page's notes: [start, length (frames), pitch, velocity 0..1].
+fn notes_of(notes: &[[f64; 4]]) -> Vec<Note> {
+    notes
+        .iter()
+        .map(|n| Note {
+            start: frames(n[0]),
+            len: frames(n[1]),
+            pitch: n[2].clamp(0.0, 127.0) as u8,
+            velocity: n[3].clamp(0.0, 1.0) as f32,
+        })
+        .collect()
 }
 
 /// A cid as 32 hex digits.
@@ -864,15 +920,7 @@ impl Backend {
                 len,
                 notes,
             } => {
-                let notes = notes
-                    .iter()
-                    .map(|n| Note {
-                        start: frames(n[0]),
-                        len: frames(n[1]),
-                        pitch: n[2].clamp(0.0, 127.0) as u8,
-                        velocity: n[3].clamp(0.0, 1.0) as f32,
-                    })
-                    .collect();
+                let notes = notes_of(&notes);
                 let clip = MidiClip {
                     id: clip,
                     start: frames(start),
@@ -896,6 +944,43 @@ impl Backend {
                     envelope,
                 });
             }
+            Msg::Launch { track, at, clip } => {
+                let clip = match clip {
+                    Some(c) => {
+                        let audio = match c.audio {
+                            Some(a) => Some(Clip {
+                                id: 0,
+                                start: 0,
+                                offset: frames(a.offset),
+                                len: frames(a.len),
+                                gain: a.gain,
+                                fade_in: a.fade_in.max(0.0) as u32,
+                                fade_out: a.fade_out.max(0.0) as u32,
+                                sample: self.samples.get(&a.sample).cloned()?,
+                            }),
+                            None => None,
+                        };
+                        let midi = c.midi.map(|m| MidiClip {
+                            id: 0,
+                            start: 0,
+                            len: frames(m.len),
+                            notes: Arc::new(Notes::new(notes_of(&m.notes))),
+                        });
+                        Some(Box::new(SessionClip {
+                            audio,
+                            midi,
+                            len: frames(c.len),
+                        }))
+                    }
+                    None => None,
+                };
+                self.send(Command::Launch {
+                    track,
+                    clip,
+                    at: frames(at),
+                });
+            }
+            Msg::Arrangement => self.send(Command::BackToArrangement),
             Msg::Midiremove { track, clip } => {
                 self.send(Command::RemoveMidiClip { track, id: clip })
             }

@@ -64,6 +64,17 @@ export function addMidiClip(w, lane, id, start, len, notes) {
   return w.rl_midi_clip_add(lane, id, start, len);
 }
 
+// Session view: a clip launched on a loop (engine.js launch), or a stop (no clip).
+export function launchClip(w, lane, clip, at) {
+  if (!clip) return w.rl_launch_stop(lane, at);
+  const a = clip.audio;
+  if (a) return w.rl_launch_audio(lane, a.sample, a.offset || 0, a.len, a.gain ?? 1, a.fadeIn || 0, a.fadeOut || 0, clip.len, at);
+  const notes = clip.midi?.notes || [];
+  const buf = new Float64Array(w.memory.buffer, w.rl_notes_ptr(notes.length), notes.length * 4);
+  notes.forEach((n, i) => buf.set(n, i * 4));
+  return w.rl_launch_midi(lane, clip.midi?.len ?? clip.len, clip.len, at);
+}
+
 // A track's automation. param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value], ...],
 // none to take it off.
 export function setAutomation(w, lane, param, points) {

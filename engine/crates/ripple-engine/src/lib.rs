@@ -22,6 +22,8 @@ pub mod devices;
 mod dsp;
 pub mod fx;
 pub mod master;
+pub mod session;
+pub use session::SessionClip;
 pub mod params;
 pub mod routing;
 pub mod stretch;
@@ -233,6 +235,8 @@ enum Garbage {
     Plugin(Box<dyn Plugin>),
     #[allow(dead_code)]
     Envelope(Arc<Envelope>),
+    #[allow(dead_code)]
+    Session(Box<SessionClip>),
 }
 
 /// A note starting or ending inside a block.
@@ -423,10 +427,6 @@ impl Clip {
         }
     }
 
-    fn end(&self) -> u64 {
-        self.start + self.len
-    }
-
     /// Clamp offset and length so the clip never reads past its sample.
     fn clamped(mut self) -> Self {
         let frames = self.sample.frames();
@@ -589,6 +589,16 @@ pub enum Command {
         pitch: u8,
         velocity: f32,
     },
+    /// Session view: plays `clip` on a loop on a track from timeline frame `at` (now, if that
+    /// has passed), or stops it there (`None`); the transport must be rolling. From then on
+    /// the track's arrangement is not heard, until [`Command::BackToArrangement`].
+    Launch {
+        track: usize,
+        clip: Option<Box<SessionClip>>,
+        at: u64,
+    },
+    /// Every track stops its session clip and plays the arrangement again.
+    BackToArrangement,
     /// Automates parameter `id` (normalised 0..1) of the plug-in in `slot` of a track, or stops
     /// (`None`). Refused when the track already automates [`PLUGIN_AUTOS`] plug-in parameters.
     SetPluginAutomation {
@@ -848,6 +858,17 @@ impl Controller {
                 track,
                 clip: clip.clamped(),
             },
+            // A session clip's audio is kept inside its sample the same way.
+            Command::Launch {
+                track,
+                mut clip,
+                at,
+            } => {
+                if let Some(c) = clip.as_deref_mut() {
+                    c.audio = c.audio.take().map(Clip::clamped);
+                }
+                Command::Launch { track, clip, at }
+            }
             other => other,
         };
         self.commands
@@ -963,6 +984,8 @@ struct Track {
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
     /// Holds its sound back so it lines up with later paths (plug-in delay compensation).
     pdc: dsp::Delay,
+    /// Its clip in the session view.
+    session: session::Session,
     /// Live notes for the player, heard at the start of the next block.
     live: Vec<NoteEvent>,
     /// Timed live notes ([`LiveNote`]): the engine clock's frame each is heard on.
@@ -1206,6 +1229,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             plugin_autos: Default::default(),
             plugin_auto_count: 0,
             pdc: dsp::Delay::new(config.max_latency),
+            session: Default::default(),
         })
         .collect();
     let ret = Return {
@@ -1806,6 +1830,36 @@ impl Engine {
                         }
                     }
                 }
+                Command::Launch { track, clip, at } => match self.tracks.get_mut(track) {
+                    Some(t) => {
+                        if let Some(old) = t.session.launch(clip, at) {
+                            self.discard(Garbage::Session(old));
+                        }
+                    }
+                    None => {
+                        self.refuse();
+                        if let Some(c) = clip {
+                            self.discard(Garbage::Session(c));
+                        }
+                    }
+                },
+                Command::BackToArrangement => {
+                    for t in 0..self.tracks.len() {
+                        let track = &mut self.tracks[t];
+                        let was = track.session.active || track.session.playing();
+                        let [a, b] = track.session.leave();
+                        if was && track.instrument {
+                            // Its notes stop with it.
+                            track.synth.release_all();
+                            if let Some(p) = &mut track.player {
+                                p.release_all();
+                            }
+                        }
+                        for c in [a, b].into_iter().flatten() {
+                            self.discard(Garbage::Session(c));
+                        }
+                    }
+                }
                 Command::SetMasterEq(eq) => self.master_eq.set(&eq),
                 Command::SetMasterComp(comp) => self.master_comp.set(&comp),
                 Command::SetLimiter(l) => self.limiter.set(&l),
@@ -2003,19 +2057,35 @@ impl Engine {
             let mut any = false;
             // Clips sound while playing, and for the one block a stopped track ramps out in.
             if rolling || !monitoring {
-                for clip in &track.clips {
-                    any |= dsp::mix_clip(clip, from, sl, sr);
+                if !track.session.active {
+                    // Up to the frame the session takes over, if it does this block.
+                    let upto = if rolling {
+                        track.session.switch(from, n)
+                    } else {
+                        None
+                    };
+                    let upto = upto.unwrap_or(n);
+                    for clip in &track.clips {
+                        any |= dsp::mix_clip(clip, from, &mut sl[..upto], &mut sr[..upto]);
+                    }
+                }
+                if rolling && track.session.busy(from, n) {
+                    any |= track.session.mix(from, sl, sr);
                 }
             }
             if track.instrument {
                 let events = &mut self.events;
                 events.clear();
-                if rolling {
+                if rolling && !track.session.active {
+                    let upto = track.session.switch(from, n).unwrap_or(n);
                     for clip in &track.midi {
-                        if !note_events(clip, from, n, events) {
+                        if !note_events(clip, from, upto, events) {
                             self.status.refused.fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                }
+                if rolling && track.session.busy(from, n) && !track.session.notes(from, n, events) {
+                    self.status.refused.fetch_add(1, Ordering::Relaxed);
                 }
                 if track.player.is_some() {
                     // Live notes land at the block's start, before the timeline's.
@@ -2149,6 +2219,25 @@ impl Engine {
             raise_peak(&self.status.track_peaks[ti], peak);
         }
 
+        // Session clips launched or stopped this block take over from here.
+        if rolling {
+            for t in 0..self.tracks.len() {
+                let track = &mut self.tracks[t];
+                let was = track.session.active;
+                let old = track.session.advance(from, n);
+                if !was && track.session.active && track.instrument {
+                    // The arrangement's notes stop where the session takes over.
+                    track.synth.release_all();
+                    if let Some(p) = &mut track.player {
+                        p.release_all();
+                    }
+                }
+                if let Some(old) = old {
+                    self.discard(Garbage::Session(old));
+                }
+            }
+        }
+
         // Returns: each runs its effect while something is sent to it or its tail still sounds.
         let beat = self.tempo.beat;
         for (r, ret) in self.returns.iter_mut().enumerate() {
@@ -2267,17 +2356,40 @@ fn live_note(live: &mut Vec<NoteEvent>, pitch: u8, on: bool, velocity: f32, stat
 }
 
 fn note_events(clip: &MidiClip, from: u64, n: usize, events: &mut Vec<NoteEvent>) -> bool {
-    let to = from + n as u64;
-    if clip.start >= to || clip.start + clip.len <= from {
+    note_events_at(
+        &clip.notes,
+        clip.start,
+        clip.len,
+        from,
+        from,
+        from + n as u64,
+        events,
+    )
+}
+
+/// The same for notes placed at `start` and cut off at `start + len`, over the frames
+/// `[from, to)`, events counted from `block` (the block's first frame): a session clip's loop
+/// places its notes again each time round, and ends them where it stops. A note cut off at
+/// the end ends on that frame, which can be the next block's first.
+fn note_events_at(
+    notes: &Notes,
+    start: u64,
+    len: u64,
+    block: u64,
+    from: u64,
+    to: u64,
+    events: &mut Vec<NoteEvent>,
+) -> bool {
+    if start >= to || start + len < from {
         return true;
     }
-    let end = clip.start + clip.len;
+    let end = start + len;
     // Notes starting before this can't sound in the block: skip them in log time.
-    let skip_to = from.saturating_sub(clip.start + clip.notes.longest);
-    let all = clip.notes.as_slice();
+    let skip_to = from.saturating_sub(start + notes.longest);
+    let all = notes.as_slice();
     let first = all.partition_point(|n| n.start < skip_to);
     for note in &all[first..] {
-        let on = clip.start + note.start;
+        let on = start + note.start;
         if on >= end || on >= to {
             break; // sorted by start: nothing later can start or end in this block
         }
@@ -2288,7 +2400,7 @@ fn note_events(clip: &MidiClip, from: u64, n: usize, events: &mut Vec<NoteEvent>
                     return false;
                 }
                 events.push(NoteEvent {
-                    at: (t - from) as u32,
+                    at: (t - block) as u32,
                     on: is_on,
                     pitch: note.pitch,
                     velocity: note.velocity,
