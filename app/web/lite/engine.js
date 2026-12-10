@@ -17,7 +17,7 @@ export class EngineLink {
     this.refs = 0;
     this.seq = 0;
     this.waiting = new Map();
-    this.status = { position: 0, at: 0, playing: false, peaks: new Float32Array(tracks), reductions: new Float32Array(tracks), returns: [0, 0], master: [0, 0], masterReductions: [0, 0], loudness: [-Infinity, -Infinity, -Infinity] };
+    this.status = { position: 0, at: 0, playing: false, peaks: new Float32Array(tracks), reductions: new Float32Array(tracks), pads: new Uint32Array(tracks), padsAt: 0, returns: [0, 0], master: [0, 0], masterReductions: [0, 0], loudness: [-Infinity, -Infinity, -Infinity] };
     this.listeners = new Set();
   }
 
@@ -63,6 +63,7 @@ export class EngineLink {
       this.status.peaks = st.peaks;
       this.status.master = st.master;
       this.status.reductions = st.reductions;
+      this.status.pads = keepPads(this.status, st.pads);
       this.status.returns = st.returns;
       this.status.masterReductions = st.masterReductions;
       this.status.loudness = st.loudness; // unmeasured: -Infinity
@@ -130,13 +131,36 @@ export class EngineLink {
   moveMidi(track, clip, start) { this.send({ type: 'midimove', track, clip, start }); }
   // param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value], ...], none to stop.
   automation(track, param, points) { this.send({ type: 'automation', track, param, points }); }
-  // The track's synth settings (core/lite.js synthOf), or null for an audio track.
-  instrument(track, synth) {
-    const key = JSON.stringify(synth);
+  // The track's synth settings (core/lite.js synthOf), or null for an audio track, and which
+  // built-in instrument plays its notes ('synth', 'sampler', 'drums').
+  instrument(track, synth, kind = 'synth') {
+    const key = JSON.stringify([synth, kind]);
     this.instruments ||= new Map();
     if (this.instruments.get(track) === key) return;
     this.instruments.set(track, key);
-    this.send({ type: 'instrument', track, synth });
+    this.send({ type: 'instrument', track, synth, kind });
+  }
+  // A track's Sampler: its sample (an id from addSample, or null) and settings (samplerOf).
+  // Only what changed is sent.
+  sampler(track, sample, settings) { this.sendSampled('sampler', `${track}`, { track }, sample, settings); }
+  // One Drum Rack pad (0..15): its sample and settings (padOf).
+  pad(track, pad, sample, settings) { this.sendSampled('pad', `${track}:${pad}`, { track, pad }, sample, settings); }
+  sendSampled(type, at, base, sample, settings) {
+    this.sampled ||= new Map();
+    const was = this.sampled.get(`${type}${at}`) || {};
+    const key = JSON.stringify(settings);
+    const m = { type, ...base };
+    if (was.key !== key) m.settings = settings;
+    if (was.sample !== (sample ?? -1)) m.sample = sample ?? -1;
+    if (!m.settings && m.sample === undefined) return;
+    this.sampled.set(`${type}${at}`, { key, sample: sample ?? -1 });
+    this.send(m);
+  }
+  // Plays a note on a track's instrument now, armed or not (a click on a pad); velocity 0
+  // lets it go.
+  async audition(track, pitch, velocity) {
+    if (velocity > 0) { await this.start(); await this.ctx.resume?.(); }
+    this.send({ type: 'audition', track, pitch, velocity });
   }
   noteOn(track, pitch, velocity) { this.send({ type: 'note', track, pitch, velocity }); }
   noteOff(track, pitch) { this.send({ type: 'note', track, pitch, velocity: 0 }); }
@@ -270,12 +294,22 @@ export class EngineLink {
 
 // Unpacks the worklet's status (see postStatus in engine-worklet.js). Copies out of `s`, which
 // goes back to the worklet.
+// The pads that played since the panel last looked (statuses can come faster than frames):
+// they add up until it reads them and sets padsRead.
+export function keepPads(status, pads) {
+  if (!status.padsRead && status.pads) for (let i = 0; i < pads.length; i++) pads[i] |= status.pads[i] || 0;
+  status.padsRead = false;
+  status.padsAt = (status.padsAt || 0) + 1;
+  return pads;
+}
+
 export function readStatus(s) {
-  const t = (s.length - 12) / 2;
+  const t = (s.length - 12) / 3;
   return {
     position: s[0], master: [s[1], s[2]], counting: s[3], seq: s[4],
     returns: [s[5], s[6]], masterReductions: [s[7], s[8]], loudness: [s[9], s[10], s[11]],
     peaks: Float32Array.from(s.subarray(12, 12 + t)),
     reductions: Float32Array.from(s.subarray(12 + t, 12 + 2 * t)),
+    pads: Uint32Array.from(s.subarray(12 + 2 * t, 12 + 3 * t)),
   };
 }

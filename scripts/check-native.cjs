@@ -70,7 +70,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     };
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), returns: [0, 0], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0 }, midi: { devices: 1 } });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0 }, midi: { devices: 1 } });
     }, 33);
   });
   try {
@@ -127,6 +127,37 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && !m.path), null, { timeout: 5000 });
 
+    // A Drum Rack on track 7: the pick, a pad loaded from a dropped file (its audio goes up as a
+    // raw sample), a click auditions it, and the status lights the pad.
+    await page.click('.head >> nth=6 >> .name');
+    await page.waitForFunction(() => ripple.ui.lane === 6);
+    await page.click('#devices .inst-choice[data-kind="drums"]');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'instrument' && m.track === 6 && m.kind === 'drums' && m.synth));
+    const before = samples;
+    await page.evaluate(() => {
+      const n = 4800, buf = new ArrayBuffer(44 + 2 * n), v = new DataView(buf);
+      const str = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+      str(0, 'RIFF'); v.setUint32(4, 36 + 2 * n, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+      v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 48000, true); v.setUint32(28, 96000, true);
+      v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, 2 * n, true);
+      for (let i = 0; i < n; i++) v.setInt16(44 + 2 * i, Math.round(Math.sin(i / 20) * 20000), true);
+      const dt = new DataTransfer();
+      dt.items.add(new File([buf], 'Snare.wav', { type: 'audio/wav' }));
+      document.querySelector('#devices .pad[data-pad="2"]').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pad' && m.track === 6 && m.pad === 2 && m.sample > 0 && m.settings?.oneShot === true), null, { timeout: 10000 });
+    assert.equal(samples, before + 1, 'the pad\'s audio went up');
+    await page.click('#devices .pad[data-pad="2"]');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'audition' && m.track === 6 && m.pitch === 38 && m.velocity > 0) && window.__sent.some((m) => m.type === 'audition' && m.pitch === 38 && m.velocity === 0));
+    await page.evaluate(() => { window.__padBits = 4; });
+    await page.waitForSelector('#devices .pad[data-pad="2"].hit', { timeout: 5000 });
+    await page.evaluate(() => { window.__padBits = 0; });
+    // The Sampler's settings go out when a knob moves.
+    await page.click('#devices .inst-choice[data-kind="sampler"]');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'instrument' && m.track === 6 && m.kind === 'sampler') && window.__sent.some((m) => m.type === 'sampler' && m.track === 6 && m.settings?.root === 60));
+    await page.click('#devices .inst-choice[data-kind="drums"]');
+    await page.waitForFunction(() => ripple.song.tracks()[6].instrumentKind === 'drums');
+
     // Export: rendered by the desktop engine from the song's messages (no loop, plug-ins with
     // their states), passes for the loudness target, then encoded on the page.
     const download = page.waitForEvent('download');
@@ -139,6 +170,9 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.ok(r.frames > 48000 && r.start === 0, `frames ${r.frames}`);
     assert.ok(r.messages.some((m) => m.type === 'clip') && r.messages.some((m) => m.type === 'tempo'), 'the song goes with it');
     assert.ok(!r.messages.some((m) => m.type === 'loop' || m.type === 'play'), 'nothing live');
+    assert.ok(r.messages.some((m) => m.type === 'pad' && m.track === 6 && m.pad === 2 && m.sample > 0), 'the Drum Rack goes with it');
+    assert.ok(r.messages.some((m) => m.type === 'instrument' && m.track === 6 && m.kind === 'drums'));
+    assert.ok(!r.messages.some((m) => m.type === 'audition'), 'auditions are live only');
     // A loudness target renders the song once before the master (chain off, fader at 1); the
     // limiter passes then run in the page.
     assert.deepEqual(r.messages.slice(-2).map((m) => m.type), ['masterfx', 'master']);
@@ -167,9 +201,9 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       window.__ripple({ type: 'midiin', pitch: 64, velocity: 100, t });
       window.__ripple({ type: 'midiin', pitch: 64, velocity: 0, t: t + 0.25 });
     });
-    const before = await page.evaluate(() => ripple.song.midiClips().length);
+    const clipsBefore = await page.evaluate(() => ripple.song.midiClips().length);
     await page.keyboard.press('Space');
-    await page.waitForFunction((n) => ripple.song.midiClips().length === n + 1, before, { timeout: 5000 });
+    await page.waitForFunction((n) => ripple.song.midiClips().length === n + 1, clipsBefore, { timeout: 5000 });
     const recorded = await page.evaluate(() => ripple.song.midiClips().find((c) => c.name === 'Recorded').notes);
     assert.equal(recorded.length, 1, 'the note played was recorded');
     assert.equal(recorded[0].p, 64);

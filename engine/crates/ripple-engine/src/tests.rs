@@ -2420,3 +2420,155 @@ fn a_session_clip_longer_than_its_sample_is_kept_inside_it() {
     assert!((l[167] - 100.0 / 1000.0 * g).abs() < 1e-6);
     assert_eq!(l[168], 0.0);
 }
+
+fn drum_track(c: &mut Controller, track: usize) {
+    c.send(Command::SetInstrument {
+        track,
+        synth: Some(synth::SynthSettings::default()),
+    })
+    .unwrap();
+    c.send(Command::SetInstrumentKind {
+        track,
+        kind: sampler::Kind::Drums,
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_drum_rack_plays_its_pads_from_a_midi_clip_and_lights_them() {
+    let (mut e, mut c) = small();
+    drum_track(&mut c, 1);
+    c.send(Command::SetDrumPadSample {
+        track: 1,
+        pad: 2,
+        sample: Some(constant(4800, 0.5)),
+    })
+    .unwrap();
+    let note = |start, pitch| Note {
+        start,
+        len: 100,
+        pitch,
+        velocity: 1.0,
+    };
+    c.send(Command::AddMidiClip {
+        track: 1,
+        clip: MidiClip {
+            id: 1,
+            start: 0,
+            len: 48_000,
+            // Pad 2 (note 38), and pad 0, which has no sample.
+            notes: Arc::new(Notes::new(vec![note(10, 38), note(20, 36)])),
+        },
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 1024);
+    assert!(l[..10].iter().all(|x| *x == 0.0));
+    assert!(
+        l[200..1000].iter().any(|x| x.abs() > 0.2),
+        "the pad sounded"
+    );
+    assert!(c.status().take_track_peak(1) > 0.2);
+    assert_eq!(
+        c.status().take_track_pads(1),
+        0b100,
+        "only the pad with a sample"
+    );
+    assert_eq!(c.status().take_track_pads(1), 0);
+    // A new sample on the pad: the old one goes back to be freed.
+    c.send(Command::SetDrumPadSample {
+        track: 1,
+        pad: 2,
+        sample: None,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert_eq!(c.collect(), 1);
+    // No such pad or track: refused, and the sample still comes back.
+    c.send(Command::SetDrumPadSample {
+        track: 1,
+        pad: 16,
+        sample: Some(constant(10, 0.1)),
+    })
+    .unwrap();
+    c.send(Command::SetSamplerSample {
+        track: 9,
+        sample: Some(constant(10, 0.1)),
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert_eq!(c.status().refused(), 2);
+    assert_eq!(c.collect(), 2);
+}
+
+#[test]
+fn audition_plays_unarmed_and_the_sampler_follows_the_keyboard() {
+    let (mut e, mut c) = small();
+    drum_track(&mut c, 0);
+    c.send(Command::SetInstrumentKind {
+        track: 0,
+        kind: sampler::Kind::Sampler,
+    })
+    .unwrap();
+    let sine: Vec<f32> = (0..48_000)
+        .map(|i| (i as f32 * 480.0 / 48_000.0 * std::f32::consts::TAU).sin())
+        .collect();
+    c.send(Command::SetSamplerSample {
+        track: 0,
+        sample: Some(Arc::new(Sample::new(sine.clone(), sine))),
+    })
+    .unwrap();
+    c.send(Command::SetSampler {
+        track: 0,
+        settings: sampler::SamplerSettings {
+            root: 60,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    // Not armed: a live note is not heard, an audition is.
+    c.send(Command::NoteOn {
+        track: 0,
+        pitch: 72,
+        velocity: 1.0,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 512);
+    assert!(l.iter().all(|x| *x == 0.0));
+    c.send(Command::Audition {
+        track: 0,
+        pitch: 72,
+        velocity: 1.0,
+    })
+    .unwrap();
+    let mut out = Vec::new();
+    for _ in 0..40 {
+        out.extend(run(&mut e, 600).0);
+    }
+    let crossings = out[2400..]
+        .windows(2)
+        .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+        .count() as f32;
+    let hz = crossings * 48_000.0 / (out.len() - 2400) as f32;
+    assert!((hz - 960.0).abs() < 8.0, "an octave up: {hz}");
+    c.send(Command::Audition {
+        track: 0,
+        pitch: 72,
+        velocity: 0.0,
+    })
+    .unwrap();
+    for _ in 0..40 {
+        run(&mut e, 600);
+    }
+    let (l, _) = run(&mut e, 600);
+    assert!(l.iter().all(|x| *x == 0.0), "let go, it stops");
+    // An audio track can't audition.
+    c.send(Command::Audition {
+        track: 3,
+        pitch: 60,
+        velocity: 1.0,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert_eq!(c.status().refused(), 1);
+}

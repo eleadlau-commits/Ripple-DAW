@@ -6,6 +6,7 @@ use ripple_engine::devices::{
 };
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::master::LimiterSettings;
+use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings};
 use ripple_engine::synth::SynthSettings;
 use ripple_engine::{
     new, Clip, Command, Config, Envelope, Input, LiveNote, MidiClip, Monitor, Note, NoteEvent,
@@ -353,6 +354,61 @@ fn process_never_allocates_or_frees() {
             })
             .unwrap();
         }
+        // The Sampler and the Drum Rack: track 6 cycles synth, sampler, drums; samples and
+        // settings come and go (the old samples go back to be freed), pads choke, auditions.
+        if round % 10 == 5 {
+            let kind = ripple_engine::sampler::Kind::from_index((round / 10) % 3);
+            ctl.send(Command::SetInstrumentKind { track: 6, kind })
+                .unwrap();
+            ctl.send(Command::SetSamplerSample {
+                track: 6,
+                sample: Some(sample.clone()),
+            })
+            .unwrap();
+            ctl.send(Command::SetSampler {
+                track: 6,
+                settings: SamplerSettings {
+                    loop_on: round % 20 == 5,
+                    loop_start: 0.25,
+                    filter: FilterKind::from_index(round % 3),
+                    transpose: (round % 7) as f32,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            for pad in 0..16 {
+                ctl.send(Command::SetDrumPadSample {
+                    track: 6,
+                    pad,
+                    sample: (!(pad + round as usize).is_multiple_of(3)).then(|| sample.clone()),
+                })
+                .unwrap();
+                ctl.send(Command::SetDrumPad {
+                    track: 6,
+                    pad,
+                    settings: PadSettings {
+                        choke: (pad % 4 == 0) as u8,
+                        one_shot: pad % 5 != 0,
+                        tune: pad as f32 - 8.0,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            }
+            ctl.send(Command::SetDrumPadSample {
+                track: 6,
+                pad: 99, // no such pad: refused, and handed back
+                sample: Some(sample.clone()),
+            })
+            .unwrap();
+        }
+        ctl.send(Command::Audition {
+            track: 6,
+            pitch: 36 + (round % 20) as u8,
+            velocity: if round % 4 == 3 { 0.0 } else { 0.9 },
+        })
+        .unwrap();
+        let _ = ctl.status().take_track_pads(6);
         ctl.send(Command::NoteOn {
             track: 7,
             pitch: (round % 100) as u8,

@@ -1,4 +1,4 @@
-import { applyTrackFx, applyReturns, applyInstrument, addMidiClip, setAutomation, applyMaster, launchClip } from './lite/mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip } from './lite/mixwasm.js';
 // Ripple's engine on the browser's audio thread. The page passes the WebAssembly module's bytes
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
@@ -66,7 +66,7 @@ class RippleEngine extends AudioWorkletProcessor {
         // blocks to copy in).
         if (m.left.length <= CHUNK || m.now) while (this.imports.length) this.importSlice();
         break;
-      case 'status-back': if (m.s?.length === 12 + 2 * this.tracks && (this.statusPool ||= []).length < 4) this.statusPool.push(m.s); break;
+      case 'status-back': if (m.s?.length === 12 + 3 * this.tracks && (this.statusPool ||= []).length < 4) this.statusPool.push(m.s); break;
       case 'scope': {
         // The page's own buffer comes and goes back, so this makes no garbage.
         m.buf.set(this.view(w.rl_scope_ptr(), m.buf.length));
@@ -105,7 +105,10 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'midimove': w.rl_midi_clip_move(m.track, m.clip, m.start); break;
       case 'launch': launchClip(w, m.track, m.clip, m.at); break;
       case 'arrangement': w.rl_back_to_arrangement(); break;
-      case 'instrument': applyInstrument(w, m.track, m.synth); break;
+      case 'instrument': applyInstrument(w, m.track, m.synth, m.kind); break;
+      case 'sampler': applySampler(w, m.track, m); break;
+      case 'pad': applyPad(w, m.track, m.pad, m); break;
+      case 'audition': w.rl_audition(m.track, m.pitch, m.velocity); break;
       case 'note': if (m.velocity > 0) w.rl_note_on(m.track, m.pitch, m.velocity); else w.rl_note_off(m.track, m.pitch); break;
       case 'takes': {
         // Hands the finished recordings to the page (copied out, then freed here).
@@ -152,10 +155,11 @@ class RippleEngine extends AudioWorkletProcessor {
 
 // The status, packed in one Float64Array the page hands back ('status-back'), so the audio
 // thread makes no arrays: [position, master L, master R, counting, seq, return A, return B,
-// glue reduction, limiter reduction, momentary, short-term, integrated, peaks…, reductions…].
+// glue reduction, limiter reduction, momentary, short-term, integrated, peaks…, reductions…,
+// Drum Rack pads hit (bits)…].
 RippleEngine.prototype.postStatus = function (w) {
   const t = this.tracks;
-  const s = (this.statusPool ||= []).pop() || new Float64Array(12 + 2 * t);
+  const s = (this.statusPool ||= []).pop() || new Float64Array(12 + 3 * t);
   s[0] = w.rl_position(); s[1] = w.rl_master_peak(0); s[2] = w.rl_master_peak(1);
   s[3] = w.rl_counting(); s[4] = this.seq || 0;
   s[5] = w.rl_return_peak(0); s[6] = w.rl_return_peak(1);
@@ -164,6 +168,7 @@ RippleEngine.prototype.postStatus = function (w) {
   for (let i = 0; i < t; i++) {
     s[12 + i] = w.rl_track_peak(i);
     s[12 + t + i] = w.rl_track_reduction(i);
+    s[12 + 2 * t + i] = w.rl_track_pads(i);
   }
   this.port.postMessage({ type: 'status', s }, [s.buffer]);
 };

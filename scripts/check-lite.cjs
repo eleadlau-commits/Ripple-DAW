@@ -268,6 +268,69 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.engine.status.peaks[4] > 0.01, null, { timeout: 5000 });
     await page.keyboard.press('Space');
 
+    // Drum Rack: track 6 picks it, a generated WAV dropped on its first pad loads, a click on
+    // the pad plays it (the track's meter moves, the pad lights), and undo takes it back.
+    await page.click('.head >> nth=5 >> .name');
+    await page.waitForFunction(() => ripple.ui.lane === 5);
+    await page.click('#devices .inst-choice[data-kind="drums"]');
+    await page.waitForSelector('#devices .device.drums .pad[data-pad="0"]', { timeout: 5000 });
+    assert.deepEqual(await page.evaluate(() => [ripple.song.tracks()[5].instrumentKind, !!ripple.song.tracks()[5].instrument]), ['drums', true]);
+    await page.evaluate(() => {
+      // A 0.3 s decaying 110 Hz tone as a 16-bit WAV.
+      const n = 14400, buf = new ArrayBuffer(44 + 2 * n), v = new DataView(buf);
+      const str = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+      str(0, 'RIFF'); v.setUint32(4, 36 + 2 * n, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+      v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 48000, true); v.setUint32(28, 96000, true);
+      v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, 2 * n, true);
+      for (let i = 0; i < n; i++) v.setInt16(44 + 2 * i, Math.round(Math.sin(i * 2 * Math.PI * 110 / 48000) * Math.exp(-i / 4000) * 30000), true);
+      const dt = new DataTransfer();
+      dt.items.add(new File([buf], 'Kick.wav', { type: 'audio/wav' }));
+      document.querySelector('#devices .pad[data-pad="0"]').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForFunction(() => ripple.song.tracks()[5].drums.pads[0].media && ripple.engine.sampled?.get('pad5:0')?.sample >= 0, null, { timeout: 10000 });
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[5].drums.pads[0].name), 'Kick');
+    await page.waitForSelector('#devices .pad[data-pad="0"].full');
+    await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
+    const pad = await page.locator('#devices .pad[data-pad="0"]').boundingBox();
+    await page.mouse.move(pad.x + pad.width / 2, pad.y + pad.height / 2);
+    await page.mouse.down();
+    await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.05, null, { timeout: 5000 });
+    // The pad lit (it may have flashed and been redrawn already on a slow machine).
+    await page.waitForFunction(() => ripple.padsLit?.lane === 5 && ripple.padsLit.bits & 1, null, { timeout: 5000 });
+    await page.mouse.up();
+    if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-drums.png') });
+    // The Sampler on the same track: an arrangement clip dragged onto it loads its recording;
+    // the clip stays where it was.
+    await page.click('#devices .inst-choice[data-kind="sampler"]');
+    await page.waitForSelector('#devices .device.sampler canvas.wave-view', { timeout: 5000 });
+    const kick = await page.evaluate(() => { const c = ripple.song.clips().find((x) => x.name === 'Kick'); const r = document.getElementById('ink').getBoundingClientRect(); return { media: c.media, at: c.at, lane: c.lane, x: r.left + ripple.view.x(c.at) + 30, y: r.top + ripple.view.y(c.lane) + 40 }; });
+    const wave = await page.locator('#devices .device.sampler canvas.wave-view').boundingBox();
+    await page.mouse.move(kick.x, kick.y);
+    await page.mouse.down();
+    await page.mouse.move(wave.x + wave.width / 2, wave.y + wave.height / 2, { steps: 10 });
+    await page.mouse.up();
+    await page.waitForFunction((m) => ripple.song.tracks()[5].sampler.media === m && ripple.engine.sampled?.get('sampler5')?.sample >= 0, kick.media, { timeout: 5000 });
+    assert.deepEqual(await page.evaluate(() => { const c = ripple.song.clips().find((x) => x.name === 'Kick'); return [c.at, c.lane]; }), [kick.at, kick.lane], 'the clip stayed');
+    await page.click('#devices .smp-flags [data-flag="loop"]');
+    await page.waitForFunction(() => ripple.song.tracks()[5].sampler.loop);
+    await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
+    const play = await page.locator('#devices .smp-play').boundingBox();
+    await page.mouse.move(play.x + 5, play.y + 5);
+    await page.mouse.down();
+    await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+    await page.mouse.up();
+    if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-sampler.png') });
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.tracks()[5].sampler.loop);
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.tracks()[5].sampler.media);
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => ripple.song.tracks()[5].instrumentKind === 'drums');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.tracks()[5].drums.pads[0].media);
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+
     // Warp: a selected recording follows the tempo, stretched in the worker; the Clip device shows.
     const warpId = await page.evaluate(() => { const c = ripple.song.audioClips()[0]; ripple.ui.sel = new Set([c.id]); return c.id; });
     await page.waitForSelector('#devices .device.clip', { timeout: 5000 });

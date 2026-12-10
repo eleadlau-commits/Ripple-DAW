@@ -434,6 +434,95 @@ pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> R
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
 
+/// Drum Rack tracks with busy MIDI: every pad holds its own half-second sample, and three pads
+/// are hit every 1/16 s (a 32nd note at 120 bpm), so all sixteen voices sound and the oldest is
+/// stolen all the time; every fourth pad is in a choke group.
+pub fn run_drums(tracks: usize, block: usize, blocks: usize) -> Report {
+    use crate::sampler::{Kind, PadSettings, FIRST_PAD, PADS};
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * (4 + 2 * PADS) + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+    });
+    let mut x: u32 = 0x2545_f491;
+    let mut noise = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x as f32 / u32::MAX as f32) * 0.2 - 0.1
+    };
+    let samples: Vec<Arc<Sample>> = (0..PADS)
+        .map(|_| {
+            let n = SAMPLE_RATE as usize / 2;
+            Arc::new(Sample::new(
+                (0..n).map(|_| noise()).collect(),
+                (0..n).map(|_| noise()).collect(),
+            ))
+        })
+        .collect();
+    let step = SAMPLE_RATE as u64 / 16;
+    let steps = 16 * 600; // ten minutes
+    for t in 0..tracks {
+        ctl.send(Command::SetInstrument {
+            track: t,
+            synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::SetInstrumentKind {
+            track: t,
+            kind: Kind::Drums,
+        })
+        .unwrap();
+        for (pad, s) in samples.iter().enumerate() {
+            ctl.send(Command::SetDrumPadSample {
+                track: t,
+                pad,
+                sample: Some(s.clone()),
+            })
+            .unwrap();
+            ctl.send(Command::SetDrumPad {
+                track: t,
+                pad,
+                settings: PadSettings {
+                    tune: (pad as f32 - 8.0) * 0.5,
+                    pan: pad as f32 / 8.0 - 1.0,
+                    choke: (pad % 4 == 3) as u8,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        }
+        let notes = (0..steps)
+            .flat_map(|i| {
+                (0..3).map(move |k| Note {
+                    start: i as u64 * step,
+                    len: step / 2,
+                    pitch: FIRST_PAD + ((i * 5 + k * 7 + t) % PADS) as u8,
+                    velocity: 0.5 + 0.1 * k as f32,
+                })
+            })
+            .collect();
+        ctl.send(Command::AddMidiClip {
+            track: t,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: steps as u64 * step,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
 fn time(
     engine: &mut Engine,
     tracks: usize,

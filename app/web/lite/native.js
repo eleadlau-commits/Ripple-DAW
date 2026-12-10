@@ -4,7 +4,7 @@
 // through window.__ripple. Audio for clips goes up as raw floats (POST /sample) and finished
 // takes come down the same way (GET /takes). See engine.js for the shared part.
 
-import { EngineLink, RATE } from './engine.js';
+import { EngineLink, RATE, keepPads } from './engine.js';
 
 // True inside the desktop app.
 export const isNative = () => typeof window !== 'undefined' && !!window.__RIPPLE_NATIVE__ && !!window.ipc;
@@ -105,6 +105,7 @@ export class NativeLink extends EngineLink {
       this.status.peaks = m.peaks;
       this.status.master = m.master;
       this.status.reductions = m.reductions;
+      this.status.pads = keepPads(this.status, m.pads || []);
       this.status.returns = m.returns;
       this.status.masterReductions = m.masterReductions || [0, 0];
       this.status.pdc = m.pdc || 0; // frames the plug-ins' compensated delays add
@@ -140,6 +141,9 @@ export class NativeLink extends EngineLink {
     this.status.playing = true;
     this.send({ type: 'play' });
   }
+
+  // The interface is always running: no audio context to wake.
+  audition(track, pitch, velocity) { this.send({ type: 'audition', track, pitch, velocity }); }
 
   // The interface's inputs are open already (ASIO), lined up for its latency by the app.
   async openInput() {

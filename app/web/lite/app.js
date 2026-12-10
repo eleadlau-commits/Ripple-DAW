@@ -217,7 +217,14 @@ function renderHeads() {
     row.querySelector('.swatch').style.background = t.color;
     const name = row.querySelector('.name');
     name.textContent = t.name;
-    if (t.instrument) { const k = document.createElement('span'); k.className = 'kind'; k.textContent = '♪'; k.title = 'Instrument track: the built-in synth'; name.append(k); }
+    if (t.instrument) {
+      const k = document.createElement('span');
+      k.className = 'kind';
+      const vst = t.plugins.find((p) => p.slot === -1);
+      k.textContent = !vst && t.instrumentKind === 'drums' ? '▦' : '♪';
+      k.title = `Instrument track: ${vst ? vst.name : { sampler: 'the Sampler', drums: 'the Drum Rack' }[t.instrumentKind] || 'the built-in synth'}`;
+      name.append(k);
+    }
     if (t.group) {
       const fold = document.createElement('button');
       fold.className = 'fold';
@@ -444,7 +451,7 @@ function startDrag(kind, c, x, y, e) {
       d.dl = laneAt(y2) - c.lane;
     };
     d.finish = () => {
-      if (!d.dt && !d.dl) return;
+      if (!d.dt && !d.dl) return selectLane(c.lane);
       const moved = ui.clips.filter((k) => d.ids.has(k.id));
       change(d.ids.size > 1 ? 'Move clips' : 'Move clip', (w) => {
         for (const k of moved) L.moveClip(w, k.id, { at: k.at + d.dt, lane: k.lane + d.dl });
@@ -636,10 +643,12 @@ ink.addEventListener('pointerdown', (e) => {
     return;
   }
   if (!ui.sel.has(c.id)) selectOnly(c.id);
-  selectLane(c.lane);
-  roll.blur();
   // MIDI clips have no fades: their fade handles move the clip.
   const part = c.midi && (g.part === 'fadeIn' || g.part === 'fadeOut') ? 'body' : g.part;
+  // A clip that's moved picks its track when it lands (or on a click): so the device panel
+  // stays put while it's dragged, onto a Sampler or a pad say.
+  if (part !== 'body') selectLane(c.lane);
+  roll.blur();
   startDrag(part === 'body' ? 'move' : part, c, x, y, e);
 });
 
@@ -692,19 +701,41 @@ ink.addEventListener('pointermove', (e) => {
   // Over the Session View's grid: the clip would be copied into the slot under the pointer.
   if (d.kind === 'move') d.slot = session.open ? session.hover(e.clientX, e.clientY) : null;
   d.update(x, y, e);
+  if (d.kind === 'move') hotDrop(sampleTarget(d, e));
 });
 
-ink.addEventListener('pointerup', async () => {
+// An audio clip dragged out of the arrangement onto a Sampler or a Drum Rack pad loads there
+// (devices.js listens for 'ripple:clip-drop'); the clip itself stays where it was.
+let hot = null;
+const sampleTarget = (d, e) => (d.kind === 'move' && d.anchor && !d.anchor.midi && !d.copy ? document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-sample-drop]') || null : null);
+function hotDrop(el) {
+  if (hot === el) return;
+  hot?.classList.remove('drop-hot');
+  hot = el;
+  hot?.classList.add('drop-hot');
+}
+
+ink.addEventListener('pointerup', async (e) => {
   ui.scrub = false;
   const d = ui.drag;
   ui.drag = null;
   $('stage').classList.remove('dragging');
+  hotDrop(null);
   if (!d) return;
-  if (!d.moved) return d.click?.();
+  if (!d.moved) {
+    if (d.kind === 'move') selectLane(d.anchor.lane);
+    return d.click?.();
+  }
   if (d.kind === 'move' && d.slot) {
     // Dropped on a slot of the Session View: a copy of the clip goes in; the clip stays put.
     session.hover(null);
     if (await session.dropClip(d.anchor.id, d.slot.lane, d.slot.scene)) session.focus();
+    return;
+  }
+  const target = sampleTarget(d, e);
+  if (target) {
+    timeline.dirty = true;
+    target.dispatchEvent(new CustomEvent('ripple:clip-drop', { detail: { clip: d.anchor } }));
     return;
   }
   if (d.kind === 'move' && d.copy) {
@@ -1128,6 +1159,8 @@ add({ id: 'launch-scene', name: 'Launch the selected scene (Session View)', when
 add({ id: 'insert-scene', name: 'Insert a scene (Session View)', when: () => session.open, run: () => session.insertScene() });
 add({ id: 'midi-clip', name: 'New MIDI clip at the playhead (one bar)', keys: ['Ctrl+Shift+M'], run: () => newMidiClip() });
 add({ id: 'instrument', name: 'Instrument track or audio track (selected track)', keys: ['Ctrl+Shift+T'], run: () => toggleInstrument() });
+add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => change('Sampler', (w, r) => L.setInstrument(w, r, ui.lane, 'sampler')) });
+add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => change('Drum Rack', (w, r) => L.setInstrument(w, r, ui.lane, 'drums')) });
 add({ id: 'computer-midi', name: 'Computer MIDI keyboard on or off', keys: ['Ctrl+Shift+K'], run: () => { midi.setComputer(!midi.state.computer); toast(midi.state.computer ? 'The computer keyboard plays notes: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity. Ctrl+Shift+K turns it off' : 'Computer keyboard off'); } });
 add({ id: 'piano-roll', name: 'Open the selected MIDI clip in the piano roll', keys: ['Ctrl+Shift+E'], when: () => ui.clips.some((c) => c.midi && ui.sel.has(c.id)), run: () => openRoll(ui.clips.find((c) => c.midi && ui.sel.has(c.id)).id) });
 add({ id: 'eq', name: 'EQ on or off (selected track)', keys: ['Ctrl+Alt+E'], run: () => toggleFx('eq', 'EQ on/off') });
@@ -1247,6 +1280,7 @@ $('palette-input').onblur = closePalette;
 // ---- Messages ----
 
 let toastTimer;
+window.addEventListener('ripple:toast', (e) => toast(e.detail));
 function toast(text) {
   const t = $('toast');
   t.textContent = text;

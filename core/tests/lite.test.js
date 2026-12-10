@@ -550,3 +550,53 @@ test('an export becomes the song\'s draft, which Flowstate plays and saves with 
   assert.deepEqual(L.draftOf(room), { media: 'm9', mime: 'audio/mpeg', seconds: 61.5, name: 'Night bus.mp3' });
   assert.ok([...M.mediaOf(w, room.id)].includes('m9'), 'its audio goes in the saved file');
 });
+
+test('a track can play the Sampler or the Drum Rack, keeping only what differs', () => {
+  const { w, room } = song();
+  const t0 = L.tracksOf(w, room.id)[2];
+  assert.equal(t0.instrumentKind, 'synth');
+  assert.equal(t0.sampler.media, null);
+  assert.equal(t0.drums.pads.length, 16);
+  assert.equal(t0.drums.pads[0].oneShot, true, 'pads are one-shot by default');
+  L.setInstrument(w, room.id, 2, 'drums');
+  L.setPad(w, room.id, 2, 3, { media: 'm9', name: 'Snare', tune: -2, choke: 1, amp: { decay: 300 } });
+  let t = L.tracksOf(w, room.id)[2];
+  assert.ok(t.instrument, 'an instrument track');
+  assert.equal(t.instrumentKind, 'drums');
+  assert.equal(t.drums.pads[3].media, 'm9');
+  assert.equal(t.drums.pads[3].tune, -2);
+  assert.equal(t.drums.pads[3].amp.decay, 300);
+  assert.equal(t.drums.pads[3].amp.release, 60, 'the rest of its envelope kept');
+  const saved = room.tracks.find((x) => x.lane === 2);
+  assert.equal(saved.instrumentKind, 'drums');
+  assert.equal(saved.sampler, undefined, 'an untouched sampler is not stored');
+  assert.deepEqual(L.instrumentMedia(w, room.id), ['m9']);
+
+  // The Sampler: settings merge; nonsense is brought back inside its limits.
+  L.setInstrument(w, room.id, 2, 'sampler');
+  L.setTrack(w, room.id, 2, { sampler: { media: 'm7', root: 48, loop: true, loopStart: 0.4, amp: { attack: 20 }, filter: 'lowpass' } });
+  t = L.tracksOf(w, room.id)[2];
+  assert.equal(t.instrumentKind, 'sampler');
+  assert.equal(t.sampler.root, 48);
+  assert.equal(t.sampler.amp.attack, 20);
+  assert.equal(t.sampler.amp.release, 200);
+  assert.equal(t.sampler.filter, 'lowpass');
+  assert.equal(t.drums.pads[3].media, 'm9', 'the pads stay while the sampler plays');
+  assert.deepEqual(L.instrumentMedia(w, room.id).sort(), ['m7', 'm9']);
+  const odd = L.samplerOf({ start: 0.9, end: 0.2, root: 300, filter: 'comb', loopStart: 2 });
+  assert.ok(odd.end > odd.start);
+  assert.equal(odd.root, 127);
+  assert.equal(odd.filter, 'off');
+  assert.equal(odd.loopStart, 1);
+  assert.equal(L.padOf({ choke: 40, oneShot: false }).choke, 16);
+  assert.equal(L.padOf({ oneShot: false }).oneShot, false);
+  assert.equal(L.setPad(w, room.id, 2, 16, {}), null);
+
+  // An audio track again: the instrument goes, the sample settings stay for later.
+  L.setInstrument(w, room.id, 2, null);
+  t = L.tracksOf(w, room.id)[2];
+  assert.equal(t.instrument, null);
+  assert.equal(t.sampler.media, 'm7');
+  assert.equal(L.noteName(36), 'C1');
+  assert.equal(L.noteName(51), 'D#2');
+});

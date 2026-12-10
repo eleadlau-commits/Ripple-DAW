@@ -6,6 +6,7 @@
 import { knob, dbText, panText } from './knob.js';
 import { eqDb, freqAt, xOfFreq } from './eqcurve.js';
 import * as L from '../../../core/lite.js';
+import * as M from '../../../core/model.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -97,7 +98,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       const key = `${t.lane}:${slot}`;
       const row = h('div', `plug-slot${open === key ? ' open' : ''}`);
       row.dataset.slot = slot;
-      const label = h('span', 'plug-name', p ? p.name : slot === -1 ? 'Instrument: built-in synth' : 'Empty');
+      const label = h('span', 'plug-name', p ? p.name : slot === -1 ? `Instrument: ${{ sampler: 'Sampler', drums: 'Drum Rack' }[t.instrumentKind] || 'built-in synth'}` : 'Empty');
       const err = song.pluginErrors?.get(key);
       if (p) label.title = p.name;
       if (err) { label.classList.add('error'); label.title = err; }
@@ -260,9 +261,15 @@ export function createDevices({ root, song, engine, change, ui }) {
       name.append(to);
     }
     if (t.group) name.append(h('small', 'dev-note', `Group of ${ui.tracks.filter((x) => x.output === t.lane).length}`));
+    else name.append(instrumentPicker(t));
     out.push(name);
 
-    if (t.instrument) out.push(synthDevice(t));
+    padEls = null;
+    if (t.instrument && !t.plugins.some((p) => p.slot === -1)) {
+      if (t.instrumentKind === 'sampler') out.push(samplerDevice(t));
+      else if (t.instrumentKind === 'drums') out.push(drumDevice(t));
+      else out.push(synthDevice(t));
+    }
 
     // The chain, in the order it runs: drag a device's title to move it, × takes it out.
     grMeter = null;
@@ -575,7 +582,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       return b ? { ...x, [a]: { ...x[a], [b]: v } } : { ...x, [a]: v };
     };
     const get = (path) => path.split('.').reduce((o, k) => o[k], x);
-    const live = (path, v) => engine.instrument(t.lane, L.synthOf(at(path, v)));
+    const live = (path, v) => engine.instrument(t.lane, L.synthOf(at(path, v)), t.instrumentKind);
     const commit = (path, v) => {
       const [a, b] = path.split('.');
       change('Synth', (w, r) => L.setTrack(w, r, t.lane, { instrument: b ? { [a]: { ...x[a], [b]: v } } : { [a]: v } }));
@@ -614,6 +621,388 @@ export function createDevices({ root, song, engine, change, ui }) {
     );
     d.append(row);
     return d;
+  }
+
+  // ---- What plays the track: audio, the synth, the Sampler, the Drum Rack or a VST3 ----
+
+  function instrumentPicker(t) {
+    const box = h('div', 'inst-pick');
+    box.setAttribute('role', 'radiogroup');
+    box.title = 'What this track plays (Ctrl+Shift+T switches audio and instrument)';
+    const vst = t.plugins.find((p) => p.slot === -1);
+    const now = !t.instrument ? 'audio' : vst ? 'vst3' : t.instrumentKind;
+    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['vst3', 'VST3']];
+    for (const [k, text] of choices) {
+      const b = h('button', `inst-choice${now === k ? ' on' : ''}`, text);
+      b.dataset.kind = k;
+      b.setAttribute('role', 'radio');
+      b.setAttribute('aria-checked', String(now === k));
+      if (k === 'vst3' && !engine.native) {
+        b.disabled = true;
+        b.title = 'VST3 instruments play in Ripple Workspace for Windows';
+      }
+      b.onpointerdown = (e) => e.stopPropagation();
+      b.onclick = (e) => {
+        e.stopPropagation();
+        if (k === now) return;
+        if (k === 'vst3') {
+          // An instrument track with its instrument slot open for a plug-in.
+          picking = `${t.lane}:-1`;
+          if (!t.instrument) change('Instrument track', (w, r) => L.setInstrument(w, r, t.lane, 'synth'));
+          else render();
+          return;
+        }
+        const label = { audio: 'Audio track', synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack' }[k];
+        change(label, (w, r) => {
+          if (vst) L.setPlugin(w, r, t.lane, -1, null);
+          return L.setInstrument(w, r, t.lane, k === 'audio' ? null : k);
+        });
+      };
+      box.append(b);
+    }
+    return box;
+  }
+
+  // ---- Samples for the Sampler and the pads ----
+
+  // Where a sample can come from: a dropped audio file, a recording from the bin, or an
+  // arrangement clip dragged here (app.js sends 'ripple:clip-drop'). `load` gets
+  // { media, name, start?, end? } (start and end: shares of the file, from a clip's trim).
+  function sampleDrop(el, load) {
+    el.dataset.sampleDrop = '';
+    el.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'copy'; el.classList.add('drop-hot'); });
+    el.addEventListener('dragleave', () => el.classList.remove('drop-hot'));
+    el.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      el.classList.remove('drop-hot');
+      const id = e.dataTransfer.getData('text/x-ripple-item');
+      if (id) {
+        const item = song.bin().find((i) => i.id === id);
+        const take = item ? M.activeTake(item) : null;
+        const media = take?.media;
+        if (media) load({ media, name: (item.text || take?.name || 'Recording').slice(0, 80) });
+        return;
+      }
+      const file = [...e.dataTransfer.files].find((f) => /^audio\//.test(f.type) || /\.(wav|aiff?|flac|mp3|ogg|m4a)$/i.test(f.name));
+      if (!file) return;
+      try { load(await song.addSampleFile(file)); } catch (err) { window.dispatchEvent(new CustomEvent('ripple:toast', { detail: err.message })); }
+    });
+    el.addEventListener('ripple:clip-drop', (e) => {
+      const c = e.detail.clip;
+      if (!c?.media) return;
+      // The clip's trim, as shares of its recording (a warped clip's times are stretched).
+      const raw = c.length / (c.stretch || 1);
+      const start = raw > 0 ? c.offset / (c.stretch || 1) / raw : 0;
+      const end = raw > 0 ? (c.offset + c.len) / (c.stretch || 1) / raw : 1;
+      load({ media: c.media, name: c.name, start, end });
+    });
+  }
+
+  // A file picker for a sample.
+  function loadButton(text, title, load) {
+    const b = h('button', 'dev-btn', text);
+    b.title = title;
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'audio/*,.wav,.aif,.aiff,.flac,.mp3';
+      input.onchange = async () => {
+        const f = input.files?.[0];
+        if (!f) return;
+        try { load(await song.addSampleFile(f)); } catch (err) { window.dispatchEvent(new CustomEvent('ripple:toast', { detail: err.message })); }
+      };
+      input.click();
+    };
+    return b;
+  }
+
+  // A waveform with draggable markers: marks = [{ key, value (0..1), color, label }], and a
+  // shaded `region` [key, key] between two of them (the loop). onMove(key, v) while dragging,
+  // onDone(key, v) on release.
+  function waveform(media, w, hgt, marks, region, onMove, onDone) {
+    const c = h('canvas', 'wave-view');
+    c.width = w * devicePixelRatio;
+    c.height = hgt * devicePixelRatio;
+    c.style.width = `${w}px`;
+    c.style.height = `${hgt}px`;
+    let peaks = null;
+    const vals = Object.fromEntries(marks.map((m) => [m.key, m.value]));
+    const draw = () => {
+      const g = c.getContext('2d');
+      const W = c.width, H = c.height, dpr = devicePixelRatio;
+      g.clearRect(0, 0, W, H);
+      if (region && vals[region[0]] != null) {
+        g.fillStyle = 'rgba(255, 181, 71, 0.12)';
+        g.fillRect(vals[region[0]] * W, 0, (vals[region[1]] - vals[region[0]]) * W, H);
+      }
+      // Outside start..end is dimmed.
+      const a = (vals.start ?? 0) * W, b = (vals.end ?? 1) * W;
+      if (peaks) {
+        for (let x = 0; x < W; x += dpr) {
+          const i = Math.floor((x / W) * peaks.length);
+          const v = peaks[Math.min(peaks.length - 1, i)] * (H / 2 - 2);
+          g.fillStyle = x >= a && x <= b ? '#46d1e0' : '#2a3a44';
+          g.fillRect(x, H / 2 - v, dpr, Math.max(dpr, 2 * v));
+        }
+      } else {
+        g.fillStyle = '#5b6070';
+        g.font = `${11 * dpr}px system-ui, sans-serif`;
+        g.textAlign = 'center';
+        g.fillText(media ? 'Loading…' : 'Drop audio or drag a clip here', W / 2, H / 2 + 4 * dpr);
+      }
+      for (const m of media ? marks : []) {
+        const x = Math.round(vals[m.key] * (W - dpr));
+        g.fillStyle = m.color;
+        g.fillRect(x, 0, 1.5 * dpr, H);
+        // A tab to grab, at the top for start/end, the bottom for the loop's.
+        const top = !m.bottom;
+        g.beginPath();
+        g.moveTo(x, top ? 0 : H);
+        g.lineTo(x + (m.key.endsWith('nd') || m.key === 'end' ? -7 : 7) * dpr, top ? 0 : H);
+        g.lineTo(x, top ? 8 * dpr : H - 8 * dpr);
+        g.fill();
+      }
+    };
+    if (media) song.media(media).then((a) => { peaks = a?.peaks || null; draw(); });
+    draw();
+    c.onpointerdown = (e) => {
+      e.stopPropagation();
+      if (!media) return;
+      const r = c.getBoundingClientRect();
+      const at = (ev) => Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+      const x0 = at(e);
+      // The nearest marker within 8 px, the loop's ones by the lower half.
+      const lower = e.clientY - r.top > r.height / 2;
+      let best = null, bd = 8 / r.width;
+      for (const m of marks) {
+        const d = Math.abs(vals[m.key] - x0) - (!!m.bottom === lower ? 0.5 / r.width : 0);
+        if (d < bd) { bd = d; best = m.key; }
+      }
+      if (!best) return;
+      c.setPointerCapture(e.pointerId);
+      const lo = { end: 'start', loopEnd: 'loopStart' }[best], hi = { start: 'end', loopStart: 'loopEnd' }[best];
+      c.onpointermove = (ev) => {
+        let v = at(ev);
+        if (lo) v = Math.max(v, vals[lo] + 0.001);
+        if (hi) v = Math.min(v, vals[hi] - 0.001);
+        vals[best] = v;
+        draw();
+        onMove(best, v);
+      };
+      c.onpointerup = () => {
+        c.onpointermove = c.onpointerup = null;
+        onDone(best, vals[best]);
+      };
+    };
+    c.title = 'Drag the markers: start and end at the top, the loop’s at the bottom';
+    return c;
+  }
+
+  const semis = (v) => `${Math.round(v) > 0 ? '+' : ''}${Math.round(v)} st`;
+  const cents = (v) => `${v > 0 ? '+' : ''}${Math.round(v)} ct`;
+  const octs = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} oct`;
+
+  // Holds a note while the pointer is down: the audition.
+  function holdNote(el, lane, pitch, then) {
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      el.setPointerCapture?.(e.pointerId);
+      engine.audition(lane, pitch(), 0.9);
+      el.classList.add('held');
+      const up = () => { el.classList.remove('held'); engine.audition(lane, pitch(), 0); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', up); then?.(); };
+      el.addEventListener('pointerup', up);
+      el.addEventListener('pointercancel', up);
+    });
+  }
+
+  // ---- The Sampler ----
+
+  function samplerDevice(t) {
+    const x = t.sampler;
+    const withValue = (path, v) => {
+      const [a, b] = path.split('.');
+      return b ? { ...x, [a]: { ...x[a], [b]: v } } : { ...x, [a]: v };
+    };
+    const get = (path) => path.split('.').reduce((o, k) => o[k], x);
+    const sampleId = async () => (x.media ? (await song.media(x.media))?.sample ?? null : null);
+    const live = async (next) => engine.sampler(t.lane, await sampleId(), L.samplerOf(next));
+    const commit = (label, changes) => change(label, (w, r) => L.setTrack(w, r, t.lane, { sampler: changes }));
+    const sp = (label, path, o) => param(label, {
+      get: () => get(path), set: (v) => live(withValue(path, v)),
+      commit: (v) => { const [a, b] = path.split('.'); commit('Sampler', b ? { [a]: { [b]: v } } : { [a]: v }); }, ...o,
+    });
+    const load = (m) => commit('Load sample', { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1, loopStart: 0, loopEnd: 1 });
+
+    const d = device('Sampler', 'sampler');
+    const head = d.querySelector('.dev-head');
+    const name = h('span', 'smp-name', x.media ? x.name || 'Sample' : 'No sample');
+    name.title = x.media ? `${x.name}: drop another file or clip to replace it` : 'Drop an audio file, a recording from the bin, or drag a clip from the arrangement';
+    const play = h('button', 'dev-btn smp-play', '▶');
+    play.title = 'Hold to hear it at its root note';
+    holdNote(play, t.lane, () => x.root);
+    head.append(name, play, loadButton('Load…', 'Load an audio file', load));
+
+    const body = h('div', 'smp-body');
+    const left = h('div', 'smp-left');
+    const marks = [
+      { key: 'start', value: x.start, color: '#e8eaf0' },
+      { key: 'end', value: x.end, color: '#e8eaf0' },
+      ...(x.loop && !x.oneShot ? [{ key: 'loopStart', value: x.loopStart, color: '#ffb547', bottom: true }, { key: 'loopEnd', value: x.loopEnd, color: '#ffb547', bottom: true }] : []),
+    ];
+    const moved = {};
+    const wave = waveform(x.media, 300, 78, marks, x.loop && !x.oneShot ? ['loopStart', 'loopEnd'] : null,
+      (k, v) => { moved[k] = v; live({ ...x, ...moved }); },
+      (k, v) => commit(k.startsWith('loop') ? 'Loop' : 'Sample start/end', { [k]: v }));
+    left.append(wave);
+    const flags = h('div', 'dev-buttons smp-flags');
+    const flag = (text, on, title, fn) => { const b = toggle(text, on, title, fn); b.classList.add('text'); return b; };
+    const mode = flag(x.oneShot ? 'One-shot' : 'Gate', x.oneShot, 'One-shot plays the whole sample; Gate stops it when the note ends', () => commit('Sampler mode', { oneShot: !x.oneShot }));
+    mode.dataset.flag = 'mode';
+    const loop = flag('Loop', x.loop && !x.oneShot, x.oneShot ? 'Loops in Gate mode' : 'Loop while the note is held', () => commit('Loop', { loop: !x.loop, oneShot: false }));
+    loop.dataset.flag = 'loop';
+    const filt = flag({ off: 'Filter off', lowpass: 'Low-pass', highpass: 'High-pass' }[x.filter], x.filter !== 'off', 'Filter: off, low-pass or high-pass. Click for the next',
+      () => commit('Filter', { filter: L.FILTERS[(L.FILTERS.indexOf(x.filter) + 1) % L.FILTERS.length] }));
+    filt.dataset.flag = 'filter';
+    flags.append(mode, loop, filt);
+    left.append(flags);
+    sampleDrop(left, load);
+
+    const row = h('div', 'params');
+    row.append(
+      sp('Root', 'root', { min: 0, max: 127, step: 0.15, reset: 60, show: (v) => L.noteName(Math.round(v)) }),
+      sp('Transpose', 'transpose', { min: -48, max: 48, step: 0.1, reset: 0, show: semis }),
+      sp('Fine', 'fine', { min: -100, max: 100, step: 0.5, reset: 0, show: cents }),
+      sp('Volume', 'gain', { min: -48, max: 12, step: 0.2, reset: 0, show: db }),
+      sp('Pan', 'pan', { min: -1, max: 1, step: 0.01, reset: 0, show: (v) => panText(v * 50), horizontal: true }),
+      sp('Velocity', 'velocity', { min: 0, max: 1, step: 0.005, reset: 0.6, show: pct }),
+      sp('Attack', 'amp.attack', { min: 0.1, max: 10000, step: 0.03, reset: 1, show: ms, log: true }),
+      sp('Decay', 'amp.decay', { min: 1, max: 20000, step: 0.03, reset: 500, show: ms, log: true }),
+      sp('Sustain', 'amp.sustain', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
+      sp('Release', 'amp.release', { min: 1, max: 20000, step: 0.03, reset: 200, show: ms, log: true }),
+    );
+    if (x.filter !== 'off') {
+      row.append(
+        sp('Cutoff', 'cutoff', { min: 20, max: 20000, step: 0.02, reset: 8000, show: hz, log: true }),
+        sp('Resonance', 'resonance', { min: 0, max: 0.98, step: 0.005, reset: 0.2, show: pct }),
+        sp('Filter env', 'filterEnv', { min: -8, max: 8, step: 0.02, reset: 0, show: octs }),
+        sp('Env decay', 'filterAmp.decay', { min: 1, max: 20000, step: 0.03, reset: 400, show: ms, log: true }),
+      );
+    }
+    body.append(left, row);
+    d.append(body);
+    return d;
+  }
+
+  // ---- The Drum Rack ----
+
+  const selPads = new Map(); // lane → the pad whose settings show
+  let padEls = null; // the shown rack's pad buttons, for lighting them
+  let padsSeen = -1;
+  let lit = { lane: -1, bits: 0, at: 0 }; // the last pads lit, so a redraw keeps them lit
+
+  function drumDevice(t) {
+    const pads = t.drums.pads;
+    const sel = selPads.get(t.lane) ?? 0;
+    const p = pads[sel];
+    const loadPad = (i) => (m) => {
+      selPads.set(t.lane, i);
+      change('Load pad', (w, r) => L.setPad(w, r, t.lane, i, { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 }));
+    };
+    const d = device('Drum Rack', 'drums');
+    const body = h('div', 'drum-body');
+    const grid = h('div', 'pad-grid');
+    padEls = [];
+    // Ableton's layout: the first pad (C1) bottom left, rows going up.
+    for (let row = 3; row >= 0; row--) {
+      for (let col = 0; col < 4; col++) {
+        const i = row * 4 + col;
+        const q = pads[i];
+        const note = L.FIRST_PAD + i;
+        const recent = lit.lane === t.lane && lit.bits & (1 << i) && performance.now() - lit.at < 400;
+        const b = h('button', `pad${i === sel ? ' sel' : ''}${q.media ? ' full' : ''}${recent ? ' hit' : ''}`);
+        b.dataset.pad = i;
+        b.append(h('span', 'pad-name', q.media ? q.name || 'Sample' : ''), h('small', 'pad-note', L.noteName(note)));
+        b.title = `${q.media ? q.name : 'Empty'} (${L.noteName(note)}): click to hear it and show its settings; drop audio or a clip to load it`;
+        holdNote(b, t.lane, () => note, () => { if ((selPads.get(t.lane) ?? 0) !== i) { selPads.set(t.lane, i); render(); } });
+        sampleDrop(b, loadPad(i));
+        padEls[i] = b;
+        grid.append(b);
+      }
+    }
+    body.append(grid);
+
+    // The selected pad: its note, name and start/end on one line, its settings below.
+    const side = h('div', 'pad-side');
+    const sampleId = async (q) => (q.media ? (await song.media(q.media))?.sample ?? null : null);
+    const withValue = (path, v) => {
+      const [a, b] = path.split('.');
+      return b ? { ...p, [a]: { ...p[a], [b]: v } } : { ...p, [a]: v };
+    };
+    const live = async (next) => engine.pad(t.lane, sel, await sampleId(next), L.padOf(next));
+    const commit = (label, changes) => change(label, (w, r) => L.setPad(w, r, t.lane, sel, changes));
+    const pp = (label, path, o) => param(label, {
+      get: () => path.split('.').reduce((o2, k) => o2[k], p), set: (v) => live(withValue(path, v)),
+      commit: (v) => { const [a, b] = path.split('.'); commit('Pad', b ? { [a]: { [b]: v } } : { [a]: v }); }, ...o,
+    });
+    const head = h('div', 'pad-head');
+    const label = h('span', 'smp-name', p.media ? p.name || 'Sample' : 'Empty pad');
+    label.title = p.media ? p.name : 'Drop audio or a clip on a pad to load it';
+    head.append(h('b', null, `${L.noteName(L.FIRST_PAD + sel)}`), label);
+    const moved = {};
+    if (p.media) {
+      head.append(waveform(p.media, 150, 26, [{ key: 'start', value: p.start, color: '#e8eaf0' }, { key: 'end', value: p.end, color: '#e8eaf0' }], null,
+        (k, v) => { moved[k] = v; live({ ...p, ...moved }); }, (k, v) => commit('Pad start/end', { [k]: v })));
+    }
+    head.append(loadButton('Load…', 'Load an audio file onto this pad', loadPad(sel)));
+    if (p.media) {
+      const x = h('button', 'dev-btn', '×');
+      x.title = 'Empty this pad';
+      x.onclick = (e) => { e.stopPropagation(); change('Clear pad', (w, r) => L.setPad(w, r, t.lane, sel, { media: null, name: '' })); };
+      head.append(x);
+    }
+    side.append(head);
+    const row = h('div', 'params');
+    const shot = toggle(p.oneShot ? 'One-shot' : 'Gate', p.oneShot, 'One-shot plays the whole sample; Gate stops it when the note ends', () => commit('Pad mode', { oneShot: !p.oneShot }));
+    shot.classList.add('text');
+    row.append(
+      pp('Volume', 'gain', { min: -48, max: 12, step: 0.2, reset: 0, show: db }),
+      pp('Pan', 'pan', { min: -1, max: 1, step: 0.01, reset: 0, show: (v) => panText(v * 50), horizontal: true }),
+      pp('Tune', 'tune', { min: -48, max: 48, step: 0.05, reset: 0, show: (v) => `${v > 0 ? '+' : ''}${v.toFixed(Math.abs(v - Math.round(v)) < 0.01 ? 0 : 2)} st` }),
+      pp('Attack', 'amp.attack', { min: 0.1, max: 2000, step: 0.03, reset: 0.1, show: ms, log: true }),
+      pp('Decay', 'amp.decay', { min: 1, max: 20000, step: 0.03, reset: 1000, show: ms, log: true }),
+      pp('Sustain', 'amp.sustain', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
+      pp('Release', 'amp.release', { min: 1, max: 5000, step: 0.03, reset: 60, show: ms, log: true }),
+      pp('Velocity', 'velocity', { min: 0, max: 1, step: 0.005, reset: 0.6, show: pct }),
+      pp('Choke', 'choke', { min: 0, max: 16, step: 0.08, reset: 0, show: (v) => (Math.round(v) ? `Group ${Math.round(v)}` : 'None') }),
+      shot,
+    );
+    side.append(row);
+    body.append(side);
+    d.append(body);
+    return d;
+  }
+
+  // Lights the pads the engine says played since the last status.
+  function lightPads(status) {
+    if (status.padsAt === padsSeen) return;
+    padsSeen = status.padsAt;
+    status.padsRead = true;
+    const bits = status.pads?.[ui.lane] || 0;
+    if (!bits) return;
+    // Kept even while the panel is being rebuilt, so the new one lights them.
+    lit = { lane: ui.lane, bits, at: performance.now() };
+    if (window.ripple) window.ripple.padsLit = lit; // for the browser test
+    if (!padEls) return;
+    for (let i = 0; i < padEls.length; i++) {
+      if (!(bits & (1 << i)) || !padEls[i]) continue;
+      const el = padEls[i];
+      el.classList.remove('hit');
+      void el.offsetWidth; // start the flash again
+      el.classList.add('hit');
+    }
   }
 
   // ---- Returns ----
@@ -772,6 +1161,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   const shownKey = () => (ui.master ? 'master' : `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}`);
   function render() {
     root.replaceChildren();
+    padEls = null;
     shown = shownKey();
     masterGr = limiterGr = null;
     if (!song.room) return;
@@ -793,7 +1183,9 @@ export function createDevices({ root, song, engine, change, ui }) {
   // Called every frame: follows the selected track however it was selected, and moves the meters.
   let specIdle = 0;
   function meter(status) {
-    if (shown !== shownKey()) render();
+    // Not while a clip is dragged: it may be on its way to a Sampler or a pad here.
+    if (shown !== shownKey() && ui.drag?.kind !== 'move') render();
+    lightPads(status);
     if (grMeter) grMeter.style.transform = `scaleX(${Math.min(1, (status.reductions?.[ui.lane] || 0) / 24)})`;
     retMeters.forEach((m, i) => { if (m) m.style.transform = `scaleX(${Math.min(1, (status.returns?.[i] || 0) * 1.4)})`; });
     // Only while there's sound, plus a second to fall to silence: no FFT for a quiet song.

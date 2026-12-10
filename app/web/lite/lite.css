@@ -283,3 +283,36 @@ button.ses-back.lit { background: #ffb547; border-color: #ffb547; color: #1a1205
 .ses-foot.scenes { z-index: 3; border-left: 1px solid var(--line); }
 button.ses-stop { height: 22px; padding: 0 10px; font-size: 10px; color: var(--muted); border-radius: 5px; }
 button.ses-stop.live { color: var(--text); border-color: #3a4050; }
+/* ---- What a track plays; the Sampler and the Drum Rack ---- */
+.inst-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; margin-top: 2px; }
+button.inst-choice { padding: 2px 3px; font-size: 10px; white-space: nowrap; text-align: center; border-radius: 5px; background: #0d0f14; color: var(--muted); border-color: transparent; }
+button.inst-choice:hover:not(:disabled) { color: var(--text); border-color: var(--line); }
+button.inst-choice.on { background: var(--accent); color: #031316; border-color: var(--accent); font-weight: 600; }
+button.inst-choice:disabled { opacity: 0.35; cursor: default; }
+.smp-name { font-size: 12px; color: var(--text); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.smp-play { padding: 1px 8px; font-size: 10px; }
+button.held, .pad.held { border-color: var(--accent); }
+.device.sampler { width: 760px; }
+.smp-body { display: flex; gap: 12px; min-height: 0; }
+.smp-left { display: flex; flex-direction: column; gap: 6px; border-radius: 8px; padding: 2px; transition: box-shadow 0.12s; }
+.dev-buttons.smp-flags { flex-direction: row; gap: 6px; justify-content: start; }
+.smp-flags button.dev-on.text { align-self: auto; }
+.smp-body .params { flex: 1; }
+.wave-view { display: block; background: #0d0f14; border: 1px solid var(--line); border-radius: 6px; cursor: ew-resize; }
+[data-sample-drop].drop-hot { box-shadow: 0 0 0 2px var(--accent); }
+.device.drums { width: 640px; }
+.drum-body { display: flex; gap: 12px; min-height: 0; }
+.pad-grid { display: grid; grid-template-columns: repeat(4, 58px); grid-auto-rows: 30px; gap: 4px; flex: none; }
+.pad { position: relative; padding: 3px 5px; border-radius: 5px; background: #0d0f14; border: 1px solid var(--line); text-align: left; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; transition: border-color 0.12s, background 0.4s; }
+.pad.full { background: #18232a; }
+.pad.sel { border-color: var(--accent); }
+.pad-name { font-size: 10px; line-height: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.pad-note { font: 9px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+.pad.hit { animation: pad-hit 0.35s ease-out; }
+@keyframes pad-hit { from { background: var(--accent); box-shadow: 0 0 10px rgba(70, 209, 224, 0.55); } to { box-shadow: none; } }
+.pad-side { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0; }
+.pad-head { display: flex; align-items: center; gap: 8px; }
+.pad-head .smp-name { max-width: 110px; }
+.pad-head b { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--accent); }
+.pad-side .params { gap: 6px 8px; }
+.pad-side .param, .pad-side .param .knob { min-width: 56px; }
