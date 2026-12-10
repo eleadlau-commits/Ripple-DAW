@@ -1145,6 +1145,113 @@ fn a_player_gets_timeline_and_live_notes_in_place_of_the_synth() {
 }
 
 #[test]
+fn timed_live_notes_land_on_their_frames() {
+    let (mut e, mut c) = small();
+    let mut live = c.live_input().expect("a live input");
+    assert!(c.live_input().is_none(), "handed out once");
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    let (p, notes, _) = probe(0.0);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Instrument,
+        plugin: Some(p),
+    })
+    .unwrap();
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: true,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert_eq!(e.clock(), 64);
+    let note = |pitch, velocity, at| LiveNote {
+        track: 0,
+        pitch,
+        velocity,
+        at,
+    };
+    // Two blocks ahead, on their frames; one already late lands at the next block's start.
+    assert!(live.send(note(60, 0.5, 164)));
+    assert!(live.send(note(60, 0.0, 214)));
+    assert!(live.send(note(61, 0.7, 10)));
+    for _ in 0..4 {
+        run(&mut e, 64);
+    }
+    let got: Vec<(u64, bool, u8)> = notes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(t, n)| (*t, n.on, n.pitch))
+        .collect();
+    assert_eq!(got, vec![(64, true, 61), (164, true, 60), (214, false, 60)]);
+    // The clock runs while the transport is stopped, and on through blocks of any size.
+    assert_eq!(e.clock(), 320);
+    run(&mut e, 100);
+    assert_eq!(e.clock(), 420);
+    // Not listening: a note-on is dropped, a note-off still arrives. An audio track refuses.
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: false,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    notes.lock().unwrap().clear();
+    live.send(note(62, 0.5, 500));
+    live.send(note(61, 0.0, 500));
+    live.send(LiveNote {
+        track: 2,
+        ..note(62, 0.5, 500)
+    });
+    run(&mut e, 128);
+    let got: Vec<(u64, bool, u8)> = notes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(t, n)| (*t, n.on, n.pitch))
+        .collect();
+    assert_eq!(got, vec![(500, false, 61)]);
+    assert_eq!(c.status().refused(), 1);
+}
+
+#[test]
+fn the_synth_starts_a_timed_live_note_on_its_frame() {
+    let (mut e, mut c) = small();
+    let mut live = c.live_input().unwrap();
+    c.send(Command::SetInstrument {
+        track: 1,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    c.send(Command::SetTrackArm {
+        track: 1,
+        arm: true,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    live.send(LiveNote {
+        track: 1,
+        pitch: 69,
+        velocity: 1.0,
+        at: 64 + 40,
+    });
+    let (l, _) = run(&mut e, 64);
+    assert!(l[..40].iter().all(|x| *x == 0.0), "silent before its frame");
+    assert!(l[41..].iter().any(|x| x.abs() > 1e-4), "sounding after it");
+}
+
+#[test]
+fn live_offsets() {
+    assert_eq!(live_offset(110, 100, 64), Some(10));
+    assert_eq!(live_offset(90, 100, 64), Some(0), "late: at the start");
+    assert_eq!(live_offset(163, 100, 64), Some(63));
+    assert_eq!(live_offset(164, 100, 64), None, "the next block's");
+}
+
+#[test]
 fn a_plugin_for_a_missing_slot_is_refused_and_handed_back() {
     let (mut e, mut c) = small();
     let (p, _, _) = probe(0.0);
@@ -1340,7 +1447,8 @@ fn automation_moves_a_plug_in_parameter() {
     c.send(Command::Play).unwrap();
     let g = pan_gains(1.0, 0.0)[0];
     let (l, _) = run(&mut e, 6400);
-    // Set once per block from the value at its end: by 4800 it holds 0.5.
+    // A plug-in that ignores offsets keeps the last value it is given (the block's last
+    // frame's): by 4800 it holds 0.5.
     assert!(l[2400] > 0.1 * g && l[2400] < 0.4 * g, "{}", l[2400]);
     assert!(approx(l[6000], 0.5 * g), "{}", l[6000]);
     // Too many automated parameters on one track: the 33rd is refused, its envelope handed back.
@@ -1372,6 +1480,116 @@ fn automation_moves_a_plug_in_parameter() {
     .unwrap();
     run(&mut e, 64);
     assert_eq!(c.status().refused(), 1);
+}
+
+type Points = Arc<std::sync::Mutex<Vec<(u64, u32, u32, f64)>>>;
+
+/// A plug-in for tests that records each parameter point it is given: (the timeline frame of
+/// the block it lands in, the parameter, the offset, the value).
+struct Recorder {
+    frame: u64,
+    points: Points,
+}
+
+impl Plugin for Recorder {
+    fn process(&mut self, t: &Transport, _: &[NoteEvent], l: &mut [f32], _: &mut [f32]) {
+        // Points come before the block they land in, which starts where this one ends.
+        self.frame = t.position + l.len() as u64;
+    }
+    fn set_param_at(&mut self, id: u32, offset: u32, value: f64) {
+        self.points
+            .lock()
+            .unwrap()
+            .push((self.frame, id, offset, value));
+    }
+}
+
+#[test]
+fn plug_in_automation_lands_on_its_frames() {
+    let (mut e, mut c) = small();
+    let points: Points = Default::default();
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(Box::new(Recorder {
+            frame: 0,
+            points: points.clone(),
+        })),
+    })
+    .unwrap();
+    // 0 to 1 across 6400 frames, then held.
+    c.send(Command::SetPluginAutomation {
+        track: 0,
+        slot: Slot::Insert(0),
+        id: 3,
+        envelope: Some(Arc::new(Envelope::new(vec![(0, 0.0), (6400, 1.0)]))),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    // The first block only sets things up (the recorder learns where blocks start from it).
+    run(&mut e, 64);
+    points.lock().unwrap().clear();
+    for _ in 0..120 {
+        run(&mut e, 64);
+    }
+    let got = points.lock().unwrap().clone();
+    let at = |f: u64| f.min(6400) as f64 / 6400.0;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    // While it ramps, each block gets its first frame's value at offset 0 and its last
+    // frame's at offset 63: the plug-in follows the line exactly, not a block early.
+    let ramp: Vec<_> = got.iter().filter(|p| p.0 + 64 <= 6400).collect();
+    assert_eq!(ramp.len(), 2 * (6400 / 64 - 1), "{:?}", &got[..4]);
+    for pair in ramp.chunks(2) {
+        let block = pair[0].0;
+        let (a, b) = (pair[0], pair[1]);
+        assert!(
+            a.0 == block && a.1 == 3 && a.2 == 0 && near(a.3, at(block)),
+            "{a:?}"
+        );
+        assert!(
+            b.0 == block && b.1 == 3 && b.2 == 63 && near(b.3, at(block + 63)),
+            "{b:?}"
+        );
+    }
+    // Where it starts to hold, the block gets its value at offset 0; then nothing more.
+    assert_eq!(*got.last().unwrap(), (6400, 3, 0, 1.0));
+    assert_eq!(got.len(), ramp.len() + 1);
+    // A jump: a point at offset 0 alone (the value holds across the block).
+    c.send(Command::SetPluginAutomation {
+        track: 0,
+        slot: Slot::Insert(0),
+        id: 3,
+        envelope: Some(Arc::new(Envelope::new(vec![(0, 0.25)]))),
+    })
+    .unwrap();
+    points.lock().unwrap().clear();
+    run(&mut e, 64);
+    run(&mut e, 64);
+    let got = points.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!((got[0].1, got[0].2, got[0].3), (3, 0, 0.25));
+}
+
+#[test]
+fn plugin_points_are_the_block_ends() {
+    let env = Envelope::new(vec![(0, 0.0), (100, 1.0), (200, 1.0), (300, 2.0)]);
+    let nan = f32::NAN;
+    // Nothing given yet: both ends.
+    assert_eq!(plugin_points(&env, 0, 11, nan), [Some(0.0), Some(0.1)]);
+    // Continuing a ramp: the start differs from the last block's end by one frame.
+    assert_eq!(plugin_points(&env, 50, 11, 0.49), [Some(0.5), Some(0.6)]);
+    // Held: nothing; the start is already there: the end only.
+    assert_eq!(plugin_points(&env, 150, 10, 1.0), [None, None]);
+    assert_eq!(plugin_points(&env, 95, 6, 0.95), [None, Some(1.0)]);
+    // A step at the start that holds: offset 0 only. One frame: offset 0 only.
+    assert_eq!(plugin_points(&env, 150, 10, 0.3), [Some(1.0), None]);
+    assert_eq!(plugin_points(&env, 50, 1, nan), [Some(0.5), None]);
+    // Clamped to 0..1.
+    assert_eq!(plugin_points(&env, 250, 10, 1.0), [None, None]);
+    assert_eq!(
+        plugin_points(&Envelope::default(), 0, 10, nan),
+        [None, None]
+    );
 }
 
 fn sine(frames: usize, freq: f32, amp: f32) -> Vec<f32> {

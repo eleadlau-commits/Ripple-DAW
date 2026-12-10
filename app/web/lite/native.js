@@ -70,6 +70,17 @@ export class NativeLink extends EngineLink {
   }
   async spectrum() { return this.status.spectrum ? Float32Array.from(this.status.spectrum) : null; }
 
+  // Whether the app opens the MIDI keyboards itself (so the page's Web MIDI stays out of it).
+  nativeMidi() { return this.status.midi != null; }
+
+  // The tracks the app's MIDI input plays (the armed instrument tracks); sent when it changes.
+  midiTargets(tracks) {
+    const key = tracks.join(',');
+    if (key === this.midiKey) return;
+    this.midiKey = key;
+    this.send({ type: 'miditargets', tracks });
+  }
+
   // Opens the interface again with another buffer size; resolves with { frames, error }.
   setBuffer(frames) { return this.ask({ type: 'buffer', frames }); }
 
@@ -102,11 +113,15 @@ export class NativeLink extends EngineLink {
       this.status.counting = m.counting || 0;
       if (m.audio) this.status.audio = m.audio;
       this.status.spectrum = m.spectrum || null;
+      // Native MIDI input ({ devices }), or null where the app has none (Web MIDI then).
+      this.status.midi = m.midi ?? null;
       for (const fn of this.listeners) fn(this.status);
       return;
     }
     if (m.type === 'error') { console.error(m.message); return; }
     if (m.type === 'renderprogress') { this.onRenderProgress?.(m.p); return; }
+    // A note from a MIDI keyboard the app opened itself: already playing; told for recording.
+    if (m.type === 'midiin') { this.onMidiIn?.(m); return; }
     const q = this.asks.get(m.type);
     if (q?.length) q.shift()(m);
   }

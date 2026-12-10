@@ -8,6 +8,7 @@
 //! never touches it.
 
 pub mod audio;
+pub mod midi;
 pub use ripple_vst3;
 
 use ripple_engine::devices::{
@@ -548,6 +549,10 @@ pub enum Msg {
         id: u32,
         points: Vec<[f64; 2]>,
     },
+    /// The tracks a MIDI keyboard plays (the armed instrument tracks), for native MIDI input.
+    Miditargets {
+        tracks: Vec<usize>,
+    },
 }
 
 fn one() -> f32 {
@@ -593,6 +598,10 @@ pub struct Backend {
     plugins: HashMap<(usize, i32), ripple_vst3::Vst3>,
     modules: HashMap<PathBuf, Arc<ripple_vst3::Module>>,
     max_block: usize,
+    /// How its plug-ins run: in real time, or offline for an export's engine.
+    mode: ripple_vst3::Mode,
+    /// The tracks native MIDI input plays, one bit each ([`midi::targets_mask`]).
+    midi_targets: Arc<std::sync::atomic::AtomicU64>,
     /// Where plug-ins are looked for.
     pub folders: Vec<PathBuf>,
     takes: Vec<Recording>,
@@ -616,6 +625,8 @@ impl Backend {
             plugins: HashMap::new(),
             modules: HashMap::new(),
             max_block,
+            mode: ripple_vst3::Mode::Realtime,
+            midi_targets: Default::default(),
             folders: ripple_vst3::standard_folders(),
             takes: Vec::new(),
             spectrum: None,
@@ -971,6 +982,10 @@ impl Backend {
                     envelope,
                 });
             }
+            Msg::Miditargets { tracks } => self.midi_targets.store(
+                midi::targets_mask(&tracks),
+                std::sync::atomic::Ordering::Relaxed,
+            ),
             Msg::State { track, slot } => {
                 let state = self.plugins.get(&(track, slot)).map(|p| p.state());
                 return Some(
@@ -1055,7 +1070,7 @@ impl Backend {
                 .ok_or("the plug-in file holds no plug-in")?,
         };
         let (control, processor) = module
-            .instantiate(&cid, self.max_block)
+            .instantiate_in(&cid, self.max_block, self.mode)
             .map_err(|e| e.to_string())?;
         if let Some(st) = state.filter(|s| !s.is_empty()) {
             control.set_state(&st).map_err(|e| e.to_string())?;
@@ -1094,7 +1109,8 @@ impl Backend {
 
     /// A second engine holding the song the page describes in `messages` (the same messages it
     /// sends live, from a fresh start), for an export: it shares this backend's audio and
-    /// plug-in files, and loads its own plug-ins from their saved states. Messages that ask for
+    /// plug-in files, and loads its own plug-ins from their saved states, in VST3's offline
+    /// mode (they may take their time for better quality). Messages that ask for
     /// an answer have it dropped. Render with [`render`] (on any thread); drop the backend on
     /// this one afterwards (it holds the plug-ins' control halves).
     pub fn offline(&mut self, messages: Vec<Msg>, start: u64) -> (Backend, Engine) {
@@ -1103,6 +1119,7 @@ impl Backend {
         b.next_sample = self.next_sample;
         b.modules = self.modules.clone();
         b.folders = self.folders.clone();
+        b.mode = ripple_vst3::Mode::Offline;
         let (mut l, mut r) = ([0.0f32; 0], [0.0f32; 0]);
         for (i, m) in messages.into_iter().enumerate() {
             b.handle(m);
@@ -1117,6 +1134,21 @@ impl Backend {
         engine.process(&mut l, &mut r);
         b.collect();
         (b, engine)
+    }
+
+    /// The engine's timed live-note input, for native MIDI ([`midi::MidiInputs`]); once.
+    pub fn live_input(&mut self) -> Option<ripple_engine::LiveInput> {
+        self.ctl.live_input()
+    }
+
+    /// The tracks native MIDI plays, as the page last said (`miditargets`).
+    pub fn midi_targets(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.midi_targets.clone()
+    }
+
+    /// How its plug-ins run: offline for an export's engine ([`Backend::offline`]).
+    pub fn mode(&self) -> ripple_vst3::Mode {
+        self.mode
     }
 
     /// What the page shows: the worklet's `status` message.

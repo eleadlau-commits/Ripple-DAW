@@ -1,4 +1,4 @@
-use ripple_native::{audio, config, Backend, Msg};
+use ripple_native::{audio, config, midi, Backend, Msg};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -201,6 +201,30 @@ pub fn run() -> Result<(), String> {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+
+    // MIDI keyboards, straight into the engine with their timestamps (the page says which
+    // tracks hear them, and is told each note for recording). If there is no MIDI here, the
+    // page's Web MIDI takes over.
+    let mut midi_in = {
+        let mut b = backend.lock().unwrap();
+        let targets = b.midi_targets();
+        let clock = audio.lock().unwrap().shared.clone();
+        let notes = proxy.clone();
+        b.live_input().map(|live| {
+            midi::MidiInputs::new(
+                live,
+                targets,
+                clock,
+                Box::new(move |pitch, velocity, t| {
+                    let _ = notes.send_event(UserEvent::Reply(json!({
+                        "type": "midiin", "pitch": pitch, "velocity": velocity, "t": t
+                    })));
+                }),
+            )
+        })
+    };
+    let mut midi_ok = midi_in.as_mut().is_some_and(|m| m.refresh().is_ok());
+    let mut ticks: u64 = 0;
     let window = WindowBuilder::new()
         .with_title("Ripple Workspace")
         .with_inner_size(tao::dpi::LogicalSize::new(1600.0, 960.0))
@@ -442,6 +466,18 @@ pub fn run() -> Result<(), String> {
                     b.collect();
                     b.status()
                 };
+                // Keyboards plugged in or out: looked for every two seconds.
+                ticks += 1;
+                if let Some(m) = midi_in.as_mut() {
+                    if ticks.is_multiple_of(60) {
+                        midi_ok = m.refresh().is_ok();
+                    }
+                    status["midi"] = if midi_ok {
+                        json!({ "devices": m.count() })
+                    } else {
+                        Value::Null
+                    };
+                }
                 if let Ok(mut a) = audio.lock() {
                     let sh = &a.shared;
                     let ms = |ns: u64| ns as f64 / 1e6;

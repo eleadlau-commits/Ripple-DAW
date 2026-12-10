@@ -195,11 +195,93 @@ impl IEventListTrait for Events {
 
 /// The most parameters that change in one block.
 pub(crate) const PARAMS: usize = 64;
+/// The most points one parameter has in one block (automation gives two: its ends).
+pub(crate) const POINTS: usize = 8;
 
-/// One parameter's new value for a block, at its start.
+/// A parameter point: (frame offset, normalised value).
+pub(crate) type Point = (i32, ParamValue);
+
+/// Adds `p` to the first `n` of `points` (sorted by offset; one per offset, the later value
+/// winning) and returns the new count. When full, the last point gives way.
+pub(crate) fn add_point(points: &mut [Point], n: usize, p: Point) -> usize {
+    let n = n.min(points.len());
+    let at = points[..n].partition_point(|q| q.0 < p.0);
+    if at < n && points[at].0 == p.0 {
+        points[at].1 = p.1;
+        return n;
+    }
+    if points.is_empty() {
+        return 0;
+    }
+    let n2 = (n + 1).min(points.len());
+    let at = at.min(n2 - 1);
+    points.copy_within(at..n2 - 1, at + 1);
+    points[at] = p;
+    n2
+}
+
+/// The points of a block (`points`, sorted, offsets from the block's start) that fall in the
+/// piece of `len` frames starting at `from`, moved to the piece's start, into `out`; returns
+/// how many. A plug-in ramps between points and holds after the last, so when the line goes
+/// on past the piece it also gets the line's value at the piece's last frame.
+pub(crate) fn window(points: &[Point], from: i32, len: i32, out: &mut [Point]) -> usize {
+    let to = from + len;
+    let mut n = 0;
+    for p in points.iter().filter(|p| p.0 >= from && p.0 < to) {
+        if n < out.len() {
+            out[n] = (p.0 - from, p.1);
+            n += 1;
+        }
+    }
+    let next = points.iter().find(|p| p.0 >= to);
+    let prev = points.iter().rev().find(|p| p.0 < to);
+    if let (Some(&(b, vb)), Some(&(a, va))) = (next, prev) {
+        let end = len - 1;
+        if a - from != end && n < out.len() {
+            let t = (to - 1 - a) as f64 / (b - a) as f64;
+            out[n] = (end, va + (vb - va) * t);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// One parameter's points for a block (offsets from the block's start), and those of the
+/// piece of it the plug-in is processing now, which is what the plug-in reads.
 pub(crate) struct Queue {
     id: Cell<ParamID>,
-    value: Cell<ParamValue>,
+    points: Cell<[Point; POINTS]>,
+    count: Cell<usize>,
+    view: Cell<[Point; POINTS + 1]>,
+    view_count: Cell<usize>,
+}
+
+impl Queue {
+    fn new() -> Self {
+        Self {
+            id: Cell::new(0),
+            points: Cell::new([(0, 0.0); POINTS]),
+            count: Cell::new(0),
+            view: Cell::new([(0, 0.0); POINTS + 1]),
+            view_count: Cell::new(0),
+        }
+    }
+
+    fn add(&self, offset: i32, value: ParamValue) {
+        let mut pts = self.points.get();
+        let n = add_point(&mut pts, self.count.get(), (offset.max(0), value));
+        self.points.set(pts);
+        self.count.set(n);
+    }
+
+    fn window(&self, from: i32, len: i32) -> usize {
+        let pts = self.points.get();
+        let mut view = [(0, 0.0); POINTS + 1];
+        let n = window(&pts[..self.count.get()], from, len, &mut view);
+        self.view.set(view);
+        self.view_count.set(n);
+        n
+    }
 }
 
 impl Class for Queue {
@@ -212,31 +294,48 @@ impl IParamValueQueueTrait for Queue {
     }
 
     unsafe fn getPointCount(&self) -> int32 {
-        1
+        self.view_count.get() as int32
     }
 
     unsafe fn getPoint(&self, index: int32, offset: *mut int32, value: *mut ParamValue) -> tresult {
-        if index != 0 {
+        if index < 0
+            || index as usize >= self.view_count.get()
+            || offset.is_null()
+            || value.is_null()
+        {
             return kInvalidArgument;
         }
-        *offset = 0;
-        *value = self.value.get();
+        let (o, v) = self.view.get()[index as usize];
+        *offset = o;
+        *value = v;
         kResultOk
     }
 
-    unsafe fn addPoint(&self, _offset: int32, value: ParamValue, index: *mut int32) -> tresult {
-        self.value.set(value);
+    unsafe fn addPoint(&self, offset: int32, value: ParamValue, index: *mut int32) -> tresult {
+        // Only for output changes, which this host doesn't ask for; kept to the piece.
+        let mut view = self.view.get();
+        let n = add_point(&mut view, self.view_count.get(), (offset.max(0), value));
+        self.view.set(view);
+        self.view_count.set(n);
         if !index.is_null() {
-            *index = 0;
+            *index = view[..n]
+                .iter()
+                .position(|p| p.0 == offset.max(0))
+                .unwrap_or(0) as int32;
         }
         kResultOk
     }
 }
 
-/// A block's parameter changes, one point each.
+/// A block's parameter changes: up to [`POINTS`] points each, at their frames. A block the
+/// plug-in processes in pieces shows each piece its own points ([`Changes::window`]).
 pub(crate) struct Changes {
     queues: Vec<vst3::ComWrapper<Queue>>,
+    /// Queues in use this block.
     count: Cell<usize>,
+    /// The queues with points in the current piece, in order: what the plug-in reads.
+    shown: Cell<[u8; PARAMS]>,
+    shown_count: Cell<usize>,
 }
 
 // SAFETY: only the audio thread touches it, one block at a time.
@@ -246,41 +345,69 @@ unsafe impl Sync for Changes {}
 impl Changes {
     pub fn new() -> Self {
         let queues = (0..PARAMS)
-            .map(|_| {
-                vst3::ComWrapper::new(Queue {
-                    id: Cell::new(0),
-                    value: Cell::new(0.0),
-                })
-            })
+            .map(|_| vst3::ComWrapper::new(Queue::new()))
             .collect();
         Self {
             queues,
             count: Cell::new(0),
+            shown: Cell::new([0; PARAMS]),
+            shown_count: Cell::new(0),
         }
     }
 
+    /// Forgets the block's changes.
     pub fn clear(&self) {
         self.count.set(0);
+        self.shown_count.set(0);
     }
 
+    /// Whether the current piece has no changes.
     pub fn is_empty(&self) -> bool {
-        self.count.get() == 0
+        self.shown_count.get() == 0
     }
 
-    /// Sets a parameter for this block; a later value for the same one wins.
-    pub fn set(&self, id: ParamID, value: ParamValue) -> bool {
+    fn queue(&self, id: ParamID) -> Option<&Queue> {
         let n = self.count.get();
         if let Some(q) = self.queues[..n].iter().find(|q| q.id.get() == id) {
-            q.value.set(value);
-            return true;
+            return Some(q);
         }
-        if n >= PARAMS {
-            return false;
-        }
-        self.queues[n].id.set(id);
-        self.queues[n].value.set(value);
+        let q = self.queues.get(n)?;
+        q.id.set(id);
+        q.count.set(0);
+        q.view_count.set(0);
         self.count.set(n + 1);
-        true
+        Some(q)
+    }
+
+    /// Sets a parameter at the block's start; a later value for the same one wins.
+    pub fn set(&self, id: ParamID, value: ParamValue) -> bool {
+        self.set_at(id, 0, value)
+    }
+
+    /// Sets a parameter at frame `offset` of the block; a later value at the same frame wins.
+    pub fn set_at(&self, id: ParamID, offset: i32, value: ParamValue) -> bool {
+        match self.queue(id) {
+            Some(q) => {
+                q.add(offset, value);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Shows the plug-in the points that fall in the piece of the block from frame `from`,
+    /// `len` frames long (the whole block when it is processed in one go).
+    pub fn window(&self, from: usize, len: usize) {
+        let mut shown = [0u8; PARAMS];
+        let mut n = 0;
+        for (i, q) in self.queues[..self.count.get()].iter().enumerate() {
+            if q.window(from as i32, len as i32) > 0 {
+                shown[n] = i as u8;
+                n += 1;
+            }
+        }
+        self.shown.set(shown);
+        self.shown_count.set(n);
     }
 }
 
@@ -290,15 +417,19 @@ impl Class for Changes {
 
 impl IParameterChangesTrait for Changes {
     unsafe fn getParameterCount(&self) -> int32 {
-        self.count.get() as int32
+        self.shown_count.get() as int32
     }
 
     unsafe fn getParameterData(&self, index: int32) -> *mut IParamValueQueue {
-        match self.queues.get(index as usize) {
-            Some(q) if (index as usize) < self.count.get() => q
+        if index < 0 || index as usize >= self.shown_count.get() {
+            return std::ptr::null_mut();
+        }
+        let q = self.shown.get()[index as usize] as usize;
+        match self.queues.get(q) {
+            Some(q) => q
                 .as_com_ref::<IParamValueQueue>()
                 .map_or(std::ptr::null_mut(), |r| r.as_ptr()),
-            _ => std::ptr::null_mut(),
+            None => std::ptr::null_mut(),
         }
     }
 
@@ -307,18 +438,20 @@ impl IParameterChangesTrait for Changes {
         id: *const ParamID,
         index: *mut int32,
     ) -> *mut IParamValueQueue {
-        let n = self.count.get();
-        if id.is_null() || !self.set(*id, 0.0) {
+        // Only for output changes, which this host doesn't ask for.
+        if id.is_null() || self.queue(*id).is_none() {
             return std::ptr::null_mut();
         }
         let i = self.queues[..self.count.get()]
             .iter()
             .position(|q| q.id.get() == *id)
-            .unwrap_or(n);
+            .unwrap_or(0);
         if !index.is_null() {
             *index = i as int32;
         }
-        self.getParameterData(i as int32)
+        self.queues[i]
+            .as_com_ref::<IParamValueQueue>()
+            .map_or(std::ptr::null_mut(), |r| r.as_ptr())
     }
 }
 
@@ -378,5 +511,51 @@ impl IPlugFrameTrait for Frame {
             v.onSize(size);
         }
         kResultOk
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn points_stay_sorted_one_per_frame() {
+        let mut p = [(0, 0.0); 3];
+        let mut n = 0;
+        n = add_point(&mut p, n, (63, 1.0));
+        n = add_point(&mut p, n, (0, 0.5));
+        n = add_point(&mut p, n, (0, 0.25)); // the later value wins
+        assert_eq!(&p[..n], &[(0, 0.25), (63, 1.0)]);
+        n = add_point(&mut p, n, (10, 0.1));
+        assert_eq!(&p[..n], &[(0, 0.25), (10, 0.1), (63, 1.0)]);
+        // Full: the last point gives way.
+        n = add_point(&mut p, n, (5, 0.3));
+        assert_eq!(&p[..n], &[(0, 0.25), (5, 0.3), (10, 0.1)]);
+        n = add_point(&mut p, n, (99, 0.3));
+        assert_eq!(&p[..n], &[(0, 0.25), (5, 0.3), (99, 0.3)]);
+    }
+
+    #[test]
+    fn a_piece_sees_its_points_and_where_the_line_is_at_its_end() {
+        // A ramp across a 512-frame block, processed in pieces of 128.
+        let pts = [(0, 0.0), (511, 1.0)];
+        let mut out = [(0, 0.0); POINTS + 1];
+        let n = window(&pts, 0, 128, &mut out);
+        assert_eq!(n, 2);
+        assert_eq!(out[0], (0, 0.0));
+        assert_eq!(out[1].0, 127);
+        assert!((out[1].1 - 127.0 / 511.0).abs() < 1e-12);
+        let n = window(&pts, 128, 128, &mut out);
+        assert_eq!(n, 1);
+        assert_eq!(out[0].0, 127);
+        assert!((out[0].1 - 255.0 / 511.0).abs() < 1e-12);
+        let n = window(&pts, 384, 128, &mut out);
+        assert_eq!(&out[..n], &[(127, 1.0)]);
+        // The whole block at once: the points as they are.
+        let n = window(&pts, 0, 512, &mut out);
+        assert_eq!(&out[..n], &pts);
+        // Nothing before a later point: nothing to say yet.
+        let n = window(&[(300, 0.5)], 0, 128, &mut out);
+        assert_eq!(n, 0);
     }
 }

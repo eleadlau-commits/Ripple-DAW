@@ -36,3 +36,36 @@ test('live notes go to the target tracks and are recorded', () => {
   m.setComputer(false);
   assert.equal(m.key({ key: 'a' }, true), false);
 });
+
+test('desktop app: its own MIDI input plays; the page says where and records what it hears', async () => {
+  const sent = [];
+  const targetsSent = [];
+  let native = true;
+  const engine = {
+    status: { midi: { devices: 2 } },
+    nativeMidi: () => native,
+    midiTargets: (t) => targetsSent.push(t),
+    noteOn: (l, p) => sent.push(['on', l, p]),
+    noteOff: (l, p) => sent.push(['off', l, p]),
+  };
+  let lanes = [1];
+  const changes = [];
+  const m = createMidiInput({ engine, targets: () => lanes, now: () => 0, onChange: (s) => changes.push(s.devices) });
+  // Web MIDI is never asked for while the app has the keyboards.
+  assert.equal(await m.connect(), null);
+  assert.deepEqual(targetsSent, [[1]]);
+  assert.deepEqual(changes, [2], 'its keyboards are shown');
+  lanes = [1, 4];
+  m.syncTargets();
+  assert.deepEqual(targetsSent.at(-1), [1, 4]);
+  // Notes it played are written down where they landed; nothing is sent back to the engine.
+  m.startRecording();
+  m.nativeNote(60, 100, 2.25);
+  m.nativeNote(60, 0, 2.75);
+  assert.deepEqual(m.stopRecording(2, 3), [{ p: 60, t: 0.25, d: 0.5, v: 100 }]);
+  assert.deepEqual(sent, []);
+  // Without the app's MIDI (the browser), nothing is sent to it.
+  native = false;
+  m.syncTargets();
+  assert.equal(targetsSent.length, 2);
+});

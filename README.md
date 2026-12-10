@@ -130,7 +130,9 @@ export keeps 3 s after the last clip for their tails.
 Instrument tracks play MIDI clips and live notes (a USB MIDI keyboard, or the computer keyboard)
 through the built-in synth: two band-limited oscillators and a sub, a resonant low-pass with its
 own envelope, sixteen voices. Arm one (A) to play it; record (R) writes what you play into a
-MIDI clip. In the piano roll, click to draw a note and drag for its length, drag notes to move
+MIDI clip. In the desktop app MIDI keyboards are opened by the app itself and go straight into
+the engine, each note on its own frame a block after it was played (from the message's
+timestamp), whatever the page is doing; the browser uses Web MIDI. In the piano roll, click to draw a note and drag for its length, drag notes to move
 them and their right edge to resize, Alt+drag for velocity, double-click or Delete removes, arrows
 move the selection, Ctrl+D duplicates, Ctrl+1 / Ctrl+2 change the grid.
 

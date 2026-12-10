@@ -31,6 +31,24 @@ fn main() {
             print(bench::run_mix(tracks, block, 1000));
         }
     }
+    {
+        use ripple_engine::params::DeviceParam::*;
+        let sets: [(&str, &[ripple_engine::params::DeviceParam], bool); 3] = [
+            (
+                "the compressor's threshold and makeup",
+                &[CompThreshold, CompMakeup],
+                false,
+            ),
+            ("EQ mid frequency and gain", &[EqMidFreq, EqMid], false),
+            ("a plug-in's gain (a plug-in on every track)", &[], true),
+        ];
+        for (name, set, plugin) in sets {
+            println!("the whole mix, every track automating {name}:");
+            for &block in &[32, 128] {
+                print(bench::run_mix_auto(64, block, 1000, set, plugin));
+            }
+        }
+    }
     println!("routing a whole song in one block (groups of 8, every compressor keyed by track 0), 32 frames:");
     for tracks in [64, 128] {
         let us = bench::run_routing_burst(tracks, 20);

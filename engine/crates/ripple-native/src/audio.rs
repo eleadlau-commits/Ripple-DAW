@@ -8,9 +8,9 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig};
 use ripple_engine::{Engine, Input, SAMPLE_RATE};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 pub type Res<T> = Result<T, String>;
@@ -50,6 +50,7 @@ pub struct Audio {
 impl Audio {
     /// Opens the device named like `name` (or the default) and starts `engine` on it.
     pub fn start(name: Option<&str>, options: Options, engine: Engine) -> Res<Audio> {
+        epoch(); // the clocks start before the first callback
         let host = host();
         let device = pick_device(&host, name.map(str::to_lowercase).as_deref())?;
         let shared = Arc::new(Shared::default());
@@ -154,6 +155,81 @@ pub const NO_DRIVER: &str =
     "no ASIO driver found. Install your audio interface's own driver from its \
 maker's website (it includes ASIO), or ASIO4ALL (asio4all.org) for built-in sound, then try again";
 
+/// The moment every clock here counts from: [`now_ns`].
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// Nanoseconds since the app's clock started (the same clock on every thread).
+pub fn now_ns() -> u64 {
+    epoch().elapsed().as_nanos() as u64
+}
+
+/// Where the engine's clock stood when an audio callback began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClockPoint {
+    /// The engine clock's frame the callback's block starts on ([`Engine::clock`]).
+    pub frame: u64,
+    /// When the callback began ([`now_ns`]).
+    pub ns: u64,
+    /// The callback's frames.
+    pub block: u32,
+    /// The timeline frame the block starts on, and whether the transport rolls.
+    pub position: u64,
+    pub rolling: bool,
+}
+
+/// The engine's clock against the system's, published by each audio callback, so another
+/// thread (a MIDI input) can tell which engine frame a moment falls on. A sequence lock:
+/// one writer that never waits, readers that retry.
+#[derive(Default)]
+pub struct AudioClock {
+    seq: AtomicU64,
+    frame: AtomicU64,
+    ns: AtomicU64,
+    block: AtomicU64,
+    position: AtomicU64,
+}
+
+impl AudioClock {
+    /// From the audio callback (the one writer). Never blocks.
+    pub fn publish(&self, p: ClockPoint) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.frame.store(p.frame, Ordering::Relaxed);
+        self.ns.store(p.ns, Ordering::Relaxed);
+        self.block.store(p.block as u64, Ordering::Relaxed);
+        self.position
+            .store(p.position | (p.rolling as u64) << 63, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// The last point published, or `None` before the first callback.
+    pub fn read(&self) -> Option<ClockPoint> {
+        for _ in 0..64 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 % 2 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let p = ClockPoint {
+                frame: self.frame.load(Ordering::Relaxed),
+                ns: self.ns.load(Ordering::Relaxed),
+                block: self.block.load(Ordering::Relaxed) as u32,
+                position: self.position.load(Ordering::Relaxed) & !(1 << 63),
+                rolling: self.position.load(Ordering::Relaxed) >> 63 == 1,
+            };
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s1 {
+                return (s1 != 0).then_some(p);
+            }
+        }
+        None
+    }
+}
+
 /// What the audio callbacks and the control loop share. Atomics only.
 #[derive(Default)]
 pub struct Shared {
@@ -171,6 +247,8 @@ pub struct Shared {
     /// The interface's latencies as the driver reports them, in nanoseconds.
     pub in_latency_ns: AtomicU64,
     pub out_latency_ns: AtomicU64,
+    /// The engine's clock as of the last callback, for MIDI timestamps.
+    pub clock: AudioClock,
 }
 
 impl Shared {
@@ -425,6 +503,13 @@ where
                     channels: in_channels,
                     frames,
                 };
+                s.clock.publish(ClockPoint {
+                    frame: engine.clock(),
+                    ns: start.saturating_duration_since(epoch()).as_nanos() as u64,
+                    block: frames as u32,
+                    position: engine.position(),
+                    rolling: engine.rolling(),
+                });
                 engine.process_with_input(input, &mut left[..frames], &mut right[..frames]);
                 for (i, frame) in out.chunks_mut(channels).take(frames).enumerate() {
                     for (c, x) in frame.iter_mut().enumerate() {
@@ -458,5 +543,33 @@ fn flush_denormals() {
     unsafe {
         use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
         _mm_setcsr(_mm_getcsr() | 0x8040);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_reads_back_what_was_published() {
+        let c = AudioClock::default();
+        assert_eq!(c.read(), None, "nothing before the first callback");
+        let p = ClockPoint {
+            frame: 4800,
+            ns: 123_456_789,
+            block: 128,
+            position: 96_000,
+            rolling: true,
+        };
+        c.publish(p);
+        assert_eq!(c.read(), Some(p));
+        let q = ClockPoint {
+            rolling: false,
+            frame: 4928,
+            ..p
+        };
+        c.publish(q);
+        assert_eq!(c.read(), Some(q));
+        assert!(now_ns() < now_ns() + 1);
     }
 }

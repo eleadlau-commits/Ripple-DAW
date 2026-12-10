@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { packSample, unpackTakes, isNative } from './native.js';
+import { packSample, unpackTakes, isNative, NativeLink } from './native.js';
 
 test('a sample goes up as frames, then left, then right', () => {
   const buf = packSample(new Float32Array([0.5, -0.5]), new Float32Array([0.25, 1]));
@@ -28,4 +28,23 @@ test('takes come down with their track and start', () => {
 
 test('outside the desktop app the browser engine is used', () => {
   assert.equal(isNative(), false);
+});
+
+test("the app's own MIDI input: targets sent once per change, notes handed on, no MIDI is null", () => {
+  const link = new NativeLink({ tracks: 4 });
+  const out = [];
+  link.send = (m) => out.push(m);
+  link.seq = 0;
+  link.receive({ type: 'status', seq: 0, position: 0, peaks: [], master: [0, 0], reductions: [], returns: [0, 0] });
+  assert.equal(link.nativeMidi(), false, 'no MIDI in the app: Web MIDI');
+  link.receive({ type: 'status', seq: 0, position: 0, peaks: [], master: [0, 0], reductions: [], returns: [0, 0], midi: { devices: 1 } });
+  assert.equal(link.nativeMidi(), true);
+  link.midiTargets([2]);
+  link.midiTargets([2]);
+  link.midiTargets([]);
+  assert.deepEqual(out, [{ type: 'miditargets', tracks: [2] }, { type: 'miditargets', tracks: [] }]);
+  const heard = [];
+  link.onMidiIn = (m) => heard.push(m.pitch);
+  link.receive({ type: 'midiin', pitch: 64, velocity: 90, t: 1.5 });
+  assert.deepEqual(heard, [64]);
 });
