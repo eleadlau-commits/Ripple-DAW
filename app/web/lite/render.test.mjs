@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { render, renderTo, analyse, encode, normalize, peakOf } from './render.js';
+import { render, renderTo, toTarget, analyse, encode, normalize, peakOf } from './render.js';
 
 const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
 const flat = (n, v) => ({ left: new Float32Array(n).fill(v), right: new Float32Array(n).fill(v) });
@@ -134,4 +134,8 @@ test('a LUFS target drives the limiter until the song measures it, true peak und
   assert.ok(20 * Math.log10(out.truePeak) <= -0.95, `true peak ${20 * Math.log10(out.truePeak)} dBTP`);
   const asMixed = renderTo(wasm, job, { kind: 'none' });
   assert.ok(Math.abs(asMixed.lufs - before.lufs) < 1e-3);
+  // Through another renderer that answers later (the desktop engine): the same passes.
+  const later = await toTarget((masterFx) => new Promise((ok) => setTimeout(() => ok(render(wasm, { ...job, masterFx })), 1)), wasm, job.masterFx, { kind: 'lufs', lufs: -14, truePeak: -1 });
+  assert.equal(later.passes, out.passes);
+  assert.ok(Math.abs(later.lufs - out.lufs) < 1e-6);
 });

@@ -105,29 +105,39 @@ const dbOf = (g) => (g > 0 ? 20 * Math.log10(g) : -Infinity);
 // is set, render by render, until the song measures within 0.3 LU of the target with its true
 // peak at or under the ceiling. Returns { left, right, lufs, truePeak, passes }.
 export function renderTo(wasm, job, target = { kind: 'none' }, progress = () => {}) {
+  return toTarget((masterFx, p) => render(wasm, { ...job, masterFx }, p), wasm, job.masterFx, target, progress);
+}
+
+// The same, through any renderer: `renderWith(masterFx, progress)` renders the song with that
+// master chain and returns (or resolves with) { left, right } — the desktop engine does it with
+// the plug-ins. Returns a promise when the renderer does.
+export function toTarget(renderWith, wasm, masterFx, target = { kind: 'none' }, progress = () => {}) {
+  const then = (x, f) => (x && typeof x.then === 'function' ? x.then(f) : f(x));
   if (target.kind !== 'lufs') {
-    const out = render(wasm, job, progress);
-    if (target.kind === 'peak') normalize(out.left, out.right);
-    return { ...out, ...analyse(wasm, out.left, out.right), passes: 1 };
+    return then(renderWith(masterFx, progress), (out) => {
+      if (target.kind === 'peak') normalize(out.left, out.right);
+      return { ...out, ...analyse(wasm, out.left, out.right), passes: 1 };
+    });
   }
-  const fx = job.masterFx || {};
+  const fx = masterFx || {};
   const was = fx.limiter || { on: false, gain: 0, ceiling: -1, release: 100 };
   let ceiling = Math.min(was.on ? was.ceiling : -1, target.truePeak ?? -1);
   let drive = was.on ? was.gain : 0;
   const PASSES = 5;
-  let out = null, a = null, pass = 0;
-  for (; pass < PASSES; pass++) {
+  const pass = (k) => {
     const limiter = { on: true, gain: drive, ceiling, release: was.release ?? 100 };
-    out = render(wasm, { ...job, masterFx: { ...fx, limiter } }, (p) => progress((pass + p) / PASSES));
-    a = analyse(wasm, out.left, out.right);
-    if (!Number.isFinite(a.lufs)) break;
-    const short = target.lufs - a.lufs, over = dbOf(a.truePeak) - (target.truePeak ?? -1);
-    if (Math.abs(short) < 0.3 && over <= 0.05) break;
-    drive = Math.max(-24, Math.min(24, drive + short));
-    if (over > 0.05) ceiling -= over;
-  }
-  progress(1);
-  return { ...out, ...a, passes: Math.min(pass + 1, PASSES) };
+    return then(renderWith({ ...fx, limiter }, (p) => progress((k + p) / PASSES)), (out) => {
+      const a = analyse(wasm, out.left, out.right);
+      const done = () => { progress(1); return { ...out, ...a, passes: k + 1 }; };
+      if (!Number.isFinite(a.lufs) || k + 1 >= PASSES) return done();
+      const short = target.lufs - a.lufs, over = dbOf(a.truePeak) - (target.truePeak ?? -1);
+      if (Math.abs(short) < 0.3 && over <= 0.05) return done();
+      drive = Math.max(-24, Math.min(24, drive + short));
+      if (over > 0.05) ceiling -= over;
+      return pass(k + 1);
+    });
+  };
+  return pass(0);
 }
 
 // Scales to a peak of -0.3 dBFS.

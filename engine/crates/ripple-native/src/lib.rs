@@ -26,6 +26,38 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Frames per block in an offline render: short, so automation is followed closely (it is
+/// ramped from block to block), as the browser's export does.
+pub const RENDER_BLOCK: usize = 256;
+
+/// Renders `frames` frames of an offline engine (from [`Backend::offline`], which put it at the
+/// start), calling `progress` with 0..1 now and then. The first block is one frame long: the engine's gains
+/// start at zero and reach their level on its only frame, so the export doesn't fade in.
+pub fn render(
+    engine: &mut Engine,
+    frames: u64,
+    mut progress: impl FnMut(f32),
+) -> (Vec<f32>, Vec<f32>) {
+    let total = frames as usize;
+    let mut left = vec![0.0f32; total];
+    let mut right = vec![0.0f32; total];
+    let mut done = 0;
+    while done < total {
+        let n = if done == 0 {
+            1
+        } else {
+            RENDER_BLOCK.min(total - done)
+        };
+        engine.process(&mut left[done..done + n], &mut right[done..done + n]);
+        done += n;
+        if done % (RENDER_BLOCK * 512) < RENDER_BLOCK {
+            progress(done as f32 / total as f32);
+        }
+    }
+    progress(1.0);
+    (left, right)
+}
+
 /// The engine's size in the desktop app: as many tracks and clips as the browser's.
 pub fn config(max_block: usize) -> Config {
     Config {
@@ -1041,6 +1073,33 @@ impl Backend {
             .open_editor(parent, on_resize)
             .map_err(|e| e.to_string())?;
         Ok((editor, size, p.info.name.clone()))
+    }
+
+    /// A second engine holding the song the page describes in `messages` (the same messages it
+    /// sends live, from a fresh start), for an export: it shares this backend's audio and
+    /// plug-in files, and loads its own plug-ins from their saved states. Messages that ask for
+    /// an answer have it dropped. Render with [`render`] (on any thread); drop the backend on
+    /// this one afterwards (it holds the plug-ins' control halves).
+    pub fn offline(&mut self, messages: Vec<Msg>, start: u64) -> (Backend, Engine) {
+        let (mut b, mut engine) = Backend::new(config(RENDER_BLOCK));
+        b.samples = self.samples.clone();
+        b.next_sample = self.next_sample;
+        b.modules = self.modules.clone();
+        b.folders = self.folders.clone();
+        let (mut l, mut r) = ([0.0f32; 0], [0.0f32; 0]);
+        for (i, m) in messages.into_iter().enumerate() {
+            b.handle(m);
+            // The queue holds 16k commands: let the engine take them now and then.
+            if i % 4096 == 4095 {
+                engine.process(&mut l, &mut r);
+                b.collect();
+            }
+        }
+        b.send(Command::Seek(start));
+        b.send(Command::Play);
+        engine.process(&mut l, &mut r);
+        b.collect();
+        (b, engine)
     }
 
     /// What the page shows: the worklet's `status` message.

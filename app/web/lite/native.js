@@ -105,6 +105,7 @@ export class NativeLink extends EngineLink {
       return;
     }
     if (m.type === 'error') { console.error(m.message); return; }
+    if (m.type === 'renderprogress') { this.onRenderProgress?.(m.p); return; }
     const q = this.asks.get(m.type);
     if (q?.length) q.shift()(m);
   }
@@ -136,6 +137,19 @@ export class NativeLink extends EngineLink {
     return { takes: unpackTakes(await r.arrayBuffer()), dropped: 0 };
   }
 
+  // An export through this engine, plug-ins and all: `messages` describe the song from a fresh
+  // start (song.offlineMessages), rendered from frame `start` for `frames` frames on the app's
+  // own thread. Resolves with { left, right }.
+  async render(messages, start, frames, progress = () => {}) {
+    this.onRenderProgress = progress;
+    const done = await this.ask({ type: 'render', messages, start, frames });
+    this.onRenderProgress = null;
+    if (done.error) throw new Error(done.error);
+    const buf = await (await fetch('/render')).arrayBuffer();
+    const n = new DataView(buf).getUint32(0, true);
+    return { left: new Float32Array(buf.slice(4, 4 + 4 * n)), right: new Float32Array(buf.slice(4 + 4 * n, 4 + 8 * n)) };
+  }
+
   // ---- VST3 plug-ins ----
 
   // [{ path, cid, name, vendor, categories, instrument }]
@@ -154,4 +168,21 @@ export class NativeLink extends EngineLink {
     const s = (await this.ask({ type: 'state', track, slot })).state;
     return s ? new Uint8Array(s) : null;
   }
+}
+
+// Collects the messages a NativeLink would send, for an offline engine (an export): what
+// needs an answer is answered at once with nothing.
+export class MessageRecorder extends NativeLink {
+  constructor(live) {
+    super({});
+    this.messages = [];
+    this.live = live;
+  }
+  send(m) { this.messages.push(m); }
+  ask(m) { this.messages.push(m); return Promise.resolve({}); }
+  // Audio is the live engine's: the offline one shares it.
+  addSample(buffer) { return this.live.addSample(buffer); }
+  stretch(...a) { return this.live.stretch(...a); }
+  bufferOf(...a) { return this.live.bufferOf(...a); }
+  async start() {}
 }
