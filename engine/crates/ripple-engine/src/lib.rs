@@ -273,6 +273,16 @@ pub trait Plugin: Send {
     /// Sets parameter `id` to `value` (0..1, the plug-in's normalised value) from the next
     /// block on: automation. On the audio thread, so it must not allocate, lock or block.
     fn set_param(&mut self, _id: u32, _value: f64) {}
+    /// Sets parameter `id` to `value` at frame `offset` of the next block it processes, so a
+    /// change lands on its frame and the plug-in can ramp between points (VST3's
+    /// sample-accurate parameter changes). Automation gives each block the value at its first
+    /// frame (offset 0, when it moved) and at its last (offset n-1). Points for one parameter
+    /// come in order. Same rules as [`Plugin::set_param`]; by default the offset is ignored and
+    /// the last value wins.
+    fn set_param_at(&mut self, id: u32, offset: u32, value: f64) {
+        let _ = offset;
+        self.set_param(id, value);
+    }
     /// The frames of delay it adds (a look-ahead, a linear-phase filter), for delay
     /// compensation. Read on the audio thread when it is installed: keep it a plain getter.
     fn latency(&self) -> u32 {
@@ -980,11 +990,14 @@ impl Track {
     }
 
     /// Device automation: the set values with the automated ones in their place (a device is
-    /// given its settings only when they changed); then each automated plug-in parameter whose
-    /// value at `end` (the block's end) moved.
+    /// given its settings only when they changed), read at the block's end (`from + n`; the
+    /// devices glide there across the block). Then each automated plug-in parameter that
+    /// moves: its value at the block's first frame (when that differs from what the plug-in
+    /// last got) and at its last frame, at their offsets, so the plug-in can ramp between them.
     #[inline(never)]
     #[cold]
-    fn automate_devices(&mut self, end: u64) {
+    fn automate_devices(&mut self, from: u64, n: usize) {
+        let end = from + n as u64;
         if self.device_autos > 0 || self.devices_dirty {
             let mut d = *self.base;
             for (p, e) in params::DeviceParam::ALL.iter().zip(self.device_auto.iter()) {
@@ -995,13 +1008,13 @@ impl Track {
             self.devices_dirty = false;
             self.apply_devices(&d);
         }
+        let last_frame = n.saturating_sub(1) as u32;
         for a in self.plugin_autos.iter_mut() {
             let (Some(slot), Some(env)) = (a.slot, &a.envelope) else {
                 continue;
             };
-            let Some(v) = env.at(end) else { continue };
-            let v = v.clamp(0.0, 1.0);
-            if v == a.last {
+            let points = plugin_points(env, from, n, a.last);
+            if points == [None, None] {
                 continue;
             }
             let plugin = match slot {
@@ -1009,8 +1022,12 @@ impl Track {
                 Slot::Insert(i) => self.inserts.get_mut(i).and_then(Option::as_mut),
             };
             if let Some(p) = plugin {
-                p.set_param(a.id, v as f64);
-                a.last = v;
+                for (v, at) in points.into_iter().zip([0, last_frame]) {
+                    if let Some(v) = v {
+                        p.set_param_at(a.id, at, v as f64);
+                        a.last = v;
+                    }
+                }
             }
         }
     }
@@ -1854,7 +1871,7 @@ impl Engine {
             }
             // Device and plug-in automation, out of line: most tracks have none.
             if track.device_autos > 0 || track.devices_dirty || track.plugin_auto_count > 0 {
-                track.automate_devices(end);
+                track.automate_devices(from, n);
             }
             let target = if audible {
                 pan_gains(gain, pan)
@@ -2088,6 +2105,20 @@ impl Engine {
 
 /// Adds the note starts and ends of `clip` that fall in the block starting at timeline frame
 /// `from` (n frames). Returns false if some didn't fit.
+/// The points a plug-in parameter automated by `env` is given for the block of `n` frames from
+/// timeline frame `from`, when the plug-in last got `last` (NaN: nothing yet), clamped to
+/// 0..1: at offset 0 the value at the block's first frame, if it differs from `last`; at
+/// offset n-1 the value at its last frame, if that differs from what the plug-in then has.
+fn plugin_points(env: &Envelope, from: u64, n: usize, last: f32) -> [Option<f32>; 2] {
+    let (Some(start), Some(end)) = (env.at(from), env.at(from + n.max(1) as u64 - 1)) else {
+        return [None, None];
+    };
+    let (start, end) = (start.clamp(0.0, 1.0), end.clamp(0.0, 1.0));
+    let first = (start != last).then_some(start);
+    let tail = (n > 1 && end != first.unwrap_or(last)).then_some(end);
+    [first, tail]
+}
+
 /// Queues a live note for a track's player; counts it as refused when the queue is full.
 fn live_note(live: &mut Vec<NoteEvent>, pitch: u8, on: bool, velocity: f32, status: &Status) {
     if live.len() < LIVE {

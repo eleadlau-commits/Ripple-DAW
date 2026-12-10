@@ -37,6 +37,10 @@ impl Plugin for Plug {
     fn latency(&self) -> u32 {
         self.1
     }
+    // Automation reaches it: counted, without allocating.
+    fn set_param_at(&mut self, id: u32, offset: u32, value: f64) {
+        self.0 += (id + offset) as u64 + value as u64;
+    }
 }
 
 thread_local! {
@@ -432,8 +436,17 @@ fn process_never_allocates_or_frees() {
                 .unwrap();
             }
         }
-        // Plug-in automation comes and goes (no plug-in there: nothing is set).
+        // Plug-in automation comes and goes (track 2 has no plug-in: nothing is set; track 0's
+        // first insert has one, which is given points at their offsets).
         if round % 25 == 0 {
+            ctl.send(Command::SetPluginAutomation {
+                track: 0,
+                slot: ripple_engine::Slot::Insert(0),
+                id: 1,
+                envelope: (round % 75 != 0)
+                    .then(|| Arc::new(Envelope::new(vec![(0, 0.0), (3000, 1.0), (6000, 0.3)]))),
+            })
+            .unwrap();
             ctl.send(Command::SetPluginAutomation {
                 track: 2,
                 slot: ripple_engine::Slot::Insert(0),

@@ -166,6 +166,14 @@ impl crate::Plugin for BenchGain {
     fn set_param(&mut self, _id: u32, value: f64) {
         self.target = value as f32;
     }
+
+    fn set_param_at(&mut self, _id: u32, offset: u32, value: f64) {
+        if offset == 0 {
+            self.gain = value as f32;
+        }
+        self.target = value as f32;
+        self.at = offset;
+    }
 }
 
 /// The whole mix of [`run_mix`] with every track automating `autos` device parameters (slow

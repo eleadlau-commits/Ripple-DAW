@@ -1,5 +1,6 @@
 //! A VST3 plug-in for testing Ripple's host, built from the `vst3` crate's gain example
-//! (MIT or Apache-2.0, coupler-rs/vst3-rs). It multiplies its input by its Gain parameter, adds
+//! (MIT or Apache-2.0, coupler-rs/vst3-rs). It multiplies its input by its Gain parameter (ramping
+//! through each block's points, sample-accurately, as hosts expect), adds
 //! 0.1 for every note-on in a block (so tests can hear notes arrive), and keeps the gain as its
 //! state. Not shipped.
 
@@ -288,6 +289,10 @@ impl IAudioProcessorTrait for GainProcessor {
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let process_data = &*data;
 
+        // The gain's points this block (offset, value): it ramps from where it was through
+        // them and holds after the last, as VST3 plug-ins do (sample-accurate automation).
+        let mut points = [(0i32, 0.0f64); 16];
+        let mut count = 0;
         if let Some(param_changes) = ComRef::from_raw(process_data.inputParameterChanges) {
             let param_count = param_changes.getParameterCount();
             for param_index in 0..param_count {
@@ -299,16 +304,15 @@ impl IAudioProcessorTrait for GainProcessor {
 
                     match param_id {
                         0 => {
-                            let mut sample_offset = 0;
-                            let mut value = 0.0;
-                            let result = param_queue.getPoint(
-                                point_count - 1,
-                                &mut sample_offset,
-                                &mut value,
-                            );
-
-                            if result == kResultTrue {
-                                self.gain.store(value.to_bits(), Ordering::Relaxed);
+                            for i in 0..point_count.min(16) {
+                                let mut sample_offset = 0;
+                                let mut value = 0.0;
+                                if param_queue.getPoint(i, &mut sample_offset, &mut value)
+                                    == kResultTrue
+                                {
+                                    points[count] = (sample_offset, value);
+                                    count += 1;
+                                }
                             }
                         }
                         _ => {}
@@ -316,8 +320,24 @@ impl IAudioProcessorTrait for GainProcessor {
                 }
             }
         }
+        let start = f64::from_bits(self.gain.load(Ordering::Relaxed));
+        if count > 0 {
+            self.gain
+                .store(points[count - 1].1.to_bits(), Ordering::Relaxed);
+        }
+        // The gain at frame i: a line from (-1, start) through the points.
+        let gain_at = |i: usize| -> f32 {
+            let mut prev = (-1i32, start);
+            for &(o, v) in &points[..count] {
+                if (i as i32) <= o {
+                    let span = (o - prev.0).max(1) as f64;
+                    return (prev.1 + (v - prev.1) * (i as i32 - prev.0) as f64 / span) as f32;
+                }
+                prev = (o, v);
+            }
+            prev.1 as f32
+        };
 
-        let gain = f64::from_bits(self.gain.load(Ordering::Relaxed)) as f32;
         let mut dc = 0.0f32;
         if let Some(events) = ComRef::from_raw(process_data.inputEvents) {
             for i in 0..events.getEventCount() {
@@ -360,6 +380,7 @@ impl IAudioProcessorTrait for GainProcessor {
         let output_r = slice::from_raw_parts_mut(output_channels[1], num_samples);
 
         for i in 0..num_samples {
+            let gain = gain_at(i);
             output_l[i] = gain * input_l[i] + dc;
             output_r[i] = gain * input_r[i] + dc;
         }

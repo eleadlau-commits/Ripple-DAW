@@ -1,7 +1,9 @@
 //! Hosts the test plug-in (crates/ripple-testplug) end to end: find it in a bundle, list it,
 //! make it, process audio and notes, change a parameter, save and bring back its state.
 
-use ripple_engine::{new, Clip, Command, Config, NoteEvent, Plugin, Sample, Slot, Transport};
+use ripple_engine::{
+    new, Clip, Command, Config, Envelope, NoteEvent, Plugin, Sample, Slot, Transport,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -203,6 +205,87 @@ fn the_engine_plays_through_a_vst3_without_allocating() {
     .unwrap();
     engine.process(&mut l, &mut r);
     assert_eq!(c.collect(), 1, "the processor came back to be freed here");
+    drop(ctl);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn automation_ramps_inside_blocks_without_allocating() {
+    let dir = bundle();
+    let module = Module::load(&find(std::slice::from_ref(&dir))[0]).unwrap();
+    let cid = module.classes()[0].cid;
+    // On its own: a ramp across a 128-frame block, which it processes in two pieces of 64.
+    let (ctl, mut proc) = module.instantiate(&cid, 64).unwrap();
+    proc.set_param_at(0, 0, 0.0);
+    proc.set_param_at(0, 127, 1.0);
+    let (mut l, mut r) = (vec![1.0f32; 128], vec![1.0f32; 128]);
+    proc.process(&stopped(), &[], &mut l, &mut r);
+    for (i, x) in l.iter().enumerate() {
+        assert!((x - i as f32 / 127.0).abs() < 1e-5, "frame {i}: {x}");
+    }
+    let (mut l, mut r) = (vec![1.0f32; 64], vec![1.0f32; 64]);
+    proc.process(&stopped(), &[], &mut l, &mut r);
+    assert!(l.iter().all(|x| (x - 1.0).abs() < 1e-6), "then it holds");
+    drop((ctl, proc));
+
+    // Through the engine: an envelope from 0 to 1 over 4800 frames moves the gain smoothly,
+    // frame by frame, on time.
+    let config = Config {
+        tracks: 1,
+        clips_per_track: 1,
+        max_block: 256,
+        ..Config::default()
+    };
+    let (mut engine, mut c) = new(config);
+    let (ctl, proc) = module.instantiate(&cid, 256).unwrap();
+    let sample = Arc::new(Sample::new(vec![0.5; 48_000], vec![0.5; 48_000]));
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, sample),
+    })
+    .unwrap();
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(Box::new(proc)),
+    })
+    .unwrap();
+    c.send(Command::SetPluginAutomation {
+        track: 0,
+        slot: Slot::Insert(0),
+        id: 0,
+        envelope: Some(Arc::new(Envelope::new(vec![(0, 0.0), (4800, 1.0)]))),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let mut out = Vec::new();
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut calls = 0;
+    for _ in 0..24 {
+        WATCHING.with(|w| w.set(true));
+        engine.process(&mut l, &mut r);
+        WATCHING.with(|w| w.set(false));
+        calls += CALLS.with(|c| c.replace(0));
+        out.extend_from_slice(&l);
+        c.collect();
+    }
+    assert_eq!(calls, 0, "process touched the allocator {calls} times");
+    // On the frames the envelope says (the plug-in's reported delay is compensated on other
+    // tracks; this one, the latest, plays as it comes).
+    let centre = 0.5f32.sqrt();
+    for f in (300..4700).step_by(37) {
+        let want = 0.5 * centre * f as f32 / 4800.0;
+        assert!(
+            (out[f] - want).abs() < 2e-3,
+            "frame {f}: {} not {want}",
+            out[f]
+        );
+    }
+    let biggest = out[300..4700]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(biggest < 1e-3, "no steps: the biggest is {biggest}");
     drop(ctl);
     let _ = std::fs::remove_dir_all(dir);
 }

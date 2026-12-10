@@ -568,6 +568,10 @@ impl Plugin for Processor {
         right: &mut [f32],
     ) {
         let n = left.len().min(right.len());
+        // The editor's own edits land at the block's start, after (so over) automation.
+        while let Ok((id, v)) = self.edits.pop() {
+            self.changes.set(id, v);
+        }
         let mut done = 0;
         let mut first = true;
         while done < n {
@@ -602,13 +606,21 @@ impl Plugin for Processor {
                 position: transport.position + from as u64,
                 ..*transport
             };
+            // This piece's parameter points (automation's, at their frames).
+            self.changes.window(from, len);
             self.run(&t, &mut left[from..to], &mut right[from..to]);
             done = to;
         }
+        self.changes.clear();
     }
 
     fn set_param(&mut self, id: u32, value: f64) {
         self.changes.set(id, value.clamp(0.0, 1.0));
+    }
+
+    fn set_param_at(&mut self, id: u32, offset: u32, value: f64) {
+        let at = offset.min(i32::MAX as u32) as i32;
+        self.changes.set_at(id, at, value.clamp(0.0, 1.0));
     }
 
     fn release_all(&mut self) {
@@ -667,11 +679,6 @@ impl Processor {
                 }
             }
         }
-        // This block's changes: automation set since the last block (set_param), then the
-        // editor's own edits.
-        while let Ok((id, v)) = self.edits.pop() {
-            self.changes.set(id, v);
-        }
         let c = &mut self.context;
         c.state = ProcessContext_::StatesAndFlags_::kTempoValid as u32
             | ProcessContext_::StatesAndFlags_::kTimeSigValid as u32
@@ -715,7 +722,6 @@ impl Processor {
             processContext: &mut self.context,
         };
         let ok = unsafe { self.processor.process(&mut data) } == kResultOk;
-        self.changes.clear();
         let Some(out) = self.outputs.first() else {
             return;
         };
