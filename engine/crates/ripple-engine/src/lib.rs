@@ -130,13 +130,16 @@ pub struct Note {
 #[derive(Debug, Default)]
 pub struct Notes {
     notes: Vec<Note>,
+    /// The longest note, so a block can binary-search past notes that ended before it.
+    longest: u64,
 }
 
 impl Notes {
     pub fn new(mut notes: Vec<Note>) -> Self {
         notes.retain(|n| n.len > 0 && n.pitch < 128);
         notes.sort_by_key(|n| n.start);
-        Self { notes }
+        let longest = notes.iter().map(|n| n.len).max().unwrap_or(0);
+        Self { notes, longest }
     }
 
     pub fn as_slice(&self) -> &[Note] {
@@ -447,11 +450,13 @@ pub enum Command {
         output: Option<usize>,
     },
     /// What a track's compressor or gate listens to: another track's sound as it leaves that
-    /// track (after its fader), or its own (`None`). Refused if it would make a loop.
+    /// track (after its fader), or with `pre` after its devices but before its fader and mute
+    /// (so a muted "ghost" track can key), or its own (`None`). Refused if it would make a loop.
     SetSidechain {
         track: usize,
         device: devices::Device,
         source: Option<usize>,
+        pre: bool,
     },
     /// The order a track's devices run in; a device left out is not run.
     SetTrackChain {
@@ -1142,6 +1147,7 @@ impl Engine {
                     track,
                     device,
                     source,
+                    pre,
                 } => {
                     let n = self.tracks.len();
                     let slot = match device {
@@ -1152,10 +1158,12 @@ impl Engine {
                     let fits = track < n && source.is_none_or(|s| s < n && s != track);
                     match (slot, fits) {
                         (Some(k), true) => {
-                            let was = self.routing.keys[track][k];
+                            let was = (self.routing.keys[track][k], self.routing.pre[track][k]);
                             self.routing.keys[track][k] = source;
+                            self.routing.pre[track][k] = pre;
                             if !self.routing.reorder() {
-                                self.routing.keys[track][k] = was;
+                                (self.routing.keys[track][k], self.routing.pre[track][k]) = was;
+                                self.routing.reorder();
                                 self.refuse();
                             }
                         }
@@ -1474,6 +1482,7 @@ impl Engine {
         let rt = &mut self.routing;
         rt.fed.fill(false);
         rt.tapped.fill(false);
+        rt.tapped_pre.fill(false);
         let transport = Transport {
             playing: rolling,
             position: from,
@@ -1512,7 +1521,9 @@ impl Engine {
                 [0.0, 0.0]
             };
             let send_target = if audible { sends } else { [0.0; RETURNS] };
-            if track.current == [0.0, 0.0] && target == [0.0, 0.0] {
+            // A track that keys another before its fader still runs while muted or soloed away.
+            let pre_keying = rt.keyed_pre[ti] > 0 && (rolling || monitoring || ringing || fed);
+            if track.current == [0.0, 0.0] && target == [0.0, 0.0] && !pre_keying {
                 track.send_current = send_target;
                 continue;
             }
@@ -1587,17 +1598,8 @@ impl Engine {
             any |= track.chain.has(devices::Device::Plugins)
                 && track.inserts.iter().any(Option::is_some);
             // A sidechain hears its source's sound this block, or silence if it made none.
-            let keys = rt.keys[ti];
-            let key_of = |k: Option<usize>| {
-                k.map(|s| {
-                    if rt.tapped[s] {
-                        let (l, r) = rt.tap(s, n);
-                        (l, r)
-                    } else {
-                        (&rt.zeros[..n], &rt.zeros[..n])
-                    }
-                })
-            };
+            let (keys, pre) = (rt.keys[ti], rt.pre[ti]);
+            let key_of = |d: usize| keys[d].map(|s| rt.tap(s, n, pre[d]));
             let peak = if any {
                 for d in track.chain.devices() {
                     match d {
@@ -1607,14 +1609,17 @@ impl Engine {
                             }
                         }
                         devices::Device::Eq => track.eq.process(sl, sr),
-                        devices::Device::Comp => track.comp.process_keyed(sl, sr, key_of(keys[0])),
+                        devices::Device::Comp => track.comp.process_keyed(sl, sr, key_of(0)),
                         devices::Device::Saturator => track.saturator.process(sl, sr),
-                        devices::Device::Gate => track.gate.process(sl, sr, key_of(keys[1])),
+                        devices::Device::Gate => track.gate.process(sl, sr, key_of(1)),
                         devices::Device::Utility => track.utility.process(sl, sr),
                     }
                 }
                 if !track.chain.has(devices::Device::Comp) {
                     track.comp.reduction = 0.0;
+                }
+                if pre_keying {
+                    rt.set_tap(ti, sl, sr, true);
                 }
                 // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
                 raise_peak(&self.status.track_reduction[ti], 0.0 - track.comp.reduction);
@@ -1636,10 +1641,7 @@ impl Engine {
                     // Post-fader sends: the faded signal goes to the output and to each send.
                     let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
                     if keying {
-                        let (tl, tr) = rt.tap_mut(ti, n);
-                        tl.copy_from_slice(sl);
-                        tr.copy_from_slice(sr);
-                        rt.tapped[ti] = true;
+                        rt.set_tap(ti, sl, sr, false);
                     }
                     match output {
                         Some(g) => {
@@ -1715,7 +1717,9 @@ impl Engine {
             &self.status.master_reduction[0],
             0.0 - self.master_comp.reduction,
         );
-        self.limiter.process(left, right);
+        // Reduced latency while anything monitors: no look-ahead delay on what's heard live.
+        let monitoring = self.tracks.iter().any(Track::monitoring);
+        self.limiter.process(left, right, !monitoring);
         raise_peak(
             &self.status.master_reduction[1],
             0.0 - self.limiter.reduction,
@@ -1787,7 +1791,11 @@ fn note_events(clip: &MidiClip, from: u64, n: usize, events: &mut Vec<NoteEvent>
         return true;
     }
     let end = clip.start + clip.len;
-    for note in clip.notes.as_slice() {
+    // Notes starting before this can't sound in the block: skip them in log time.
+    let skip_to = from.saturating_sub(clip.start + clip.notes.longest);
+    let all = clip.notes.as_slice();
+    let first = all.partition_point(|n| n.start < skip_to);
+    for note in &all[first..] {
         let on = clip.start + note.start;
         if on >= end || on >= to {
             break; // sorted by start: nothing later can start or end in this block

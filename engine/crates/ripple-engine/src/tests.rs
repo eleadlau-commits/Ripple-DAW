@@ -1272,7 +1272,7 @@ fn limiter_holds_the_ceiling_and_lets_quiet_through() {
     let mut r = l.clone();
     let mut deepest = 0.0f32;
     for (lb, rb) in l.chunks_mut(333).zip(r.chunks_mut(333)) {
-        lim.process(lb, rb);
+        lim.process(lb, rb, true);
         deepest = deepest.min(lim.reduction);
     }
     let peak = l.iter().chain(&r).fold(0.0f32, |m, x| m.max(x.abs()));
@@ -1286,11 +1286,66 @@ fn limiter_holds_the_ceiling_and_lets_quiet_through() {
     });
     let src = sine(4096, 440.0, 0.1);
     let (mut a, mut b) = (src.clone(), src.clone());
-    quiet.process(&mut a, &mut b);
+    quiet.process(&mut a, &mut b, true);
     for i in LOOKAHEAD..4096 {
         assert!((a[i] - src[i - LOOKAHEAD]).abs() < 1e-6);
     }
     assert_eq!(quiet.reduction, 0.0);
+}
+
+#[test]
+fn while_monitoring_the_limiter_adds_no_delay_and_still_holds_the_ceiling() {
+    use master::{Limiter, LimiterSettings};
+    let mut lim = Limiter::default();
+    lim.set(&LimiterSettings {
+        on: true,
+        gain_db: 12.0,
+        ceiling_db: -1.0,
+        release_ms: 50.0,
+    });
+    let ceiling = fx::db_to_gain(-1.0);
+    let mut l = sine(9600, 220.0, 0.5);
+    l[3000] = 1.0;
+    let mut r = l.clone();
+    for (k, (lb, rb)) in l.chunks_mut(128).zip(r.chunks_mut(128)).enumerate() {
+        // Switch modes part way, both ways.
+        lim.process(lb, rb, (20..50).contains(&k));
+    }
+    let peak = l.iter().chain(&r).fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(peak <= ceiling + 1e-6, "peak {peak}");
+    // Quiet input comes straight through, undelayed.
+    let mut quiet = Limiter::default();
+    quiet.set(&LimiterSettings {
+        on: true,
+        ..Default::default()
+    });
+    let src = sine(512, 440.0, 0.1);
+    let (mut a, mut b) = (src.clone(), src.clone());
+    quiet.process(&mut a, &mut b, false);
+    assert!(a.iter().zip(&src).all(|(x, y)| (x - y).abs() < 1e-6));
+}
+
+#[test]
+fn an_armed_track_takes_the_limiter_look_ahead_out_of_what_is_heard() {
+    // When the monitored input first sounds, with the limiter off and on.
+    let first_sound = |limit: bool| {
+        let (mut e, mut c) = small();
+        c.send(Command::SetLimiter(master::LimiterSettings {
+            on: limit,
+            ..Default::default()
+        }))
+        .unwrap();
+        arm(&mut c, 0, false);
+        let silence = vec![0.0f32; 512];
+        let quiet: Vec<f32> = (0..256).flat_map(|_| [0.1f32, 0.0]).collect();
+        let mut out = Vec::new();
+        for block in 0..6 {
+            let input = if block < 3 { &silence } else { &quiet };
+            out.extend(run_in(&mut e, input, 256).0);
+        }
+        out.iter().position(|x| x.abs() > 1e-4).unwrap()
+    };
+    assert_eq!(first_sound(true), first_sound(false));
 }
 
 #[test]
@@ -1487,12 +1542,14 @@ fn a_route_that_makes_a_loop_is_refused() {
         track: 1,
         device: devices::Device::Comp,
         source: Some(0), // 0 hears 1 (its group), so 1 can't hear 0
+        pre: false,
     })
     .unwrap();
     c.send(Command::SetSidechain {
         track: 1,
         device: devices::Device::Eq, // not a device with a sidechain
         source: Some(2),
+        pre: false,
     })
     .unwrap();
     run(&mut e, 64);
@@ -1536,6 +1593,7 @@ fn a_sidechain_ducks_a_track_by_another_tracks_sound() {
         track: 0,
         device: devices::Device::Comp,
         source: Some(1),
+        pre: false,
     })
     .unwrap();
     let (l, _) = run(&mut e, 4096);
@@ -1543,6 +1601,48 @@ fn a_sidechain_ducks_a_track_by_another_tracks_sound() {
     let want = 0.1 * centre * fx::db_to_gain(-(fx::gain_to_db(centre) + 20.0) * 0.99);
     assert!((l[4095] - want).abs() < 2e-3, "{} vs {want}", l[4095]);
     assert!(c.status().refused() == 0);
+}
+
+#[test]
+fn a_muted_ghost_track_keys_a_sidechain_listening_before_its_fader() {
+    let comp = fx::CompSettings {
+        on: true,
+        threshold_db: -20.0,
+        ratio: 100.0,
+        knee_db: 0.0,
+        attack_ms: 0.1,
+        release_ms: 50.0,
+        makeup_db: 0.0,
+    };
+    // The pad's level at the end, with the ghost kick muted, listening after or before its fader.
+    let pad_level = |pre: bool| {
+        let (mut e, mut c) = small();
+        clip_on(&mut c, 0, 0.1);
+        clip_on(&mut c, 1, 1.0);
+        c.send(Command::SetTrackMute {
+            track: 1,
+            mute: true,
+        })
+        .unwrap();
+        c.send(Command::SetTrackComp { track: 0, comp }).unwrap();
+        c.send(Command::SetSidechain {
+            track: 0,
+            device: devices::Device::Comp,
+            source: Some(1),
+            pre,
+        })
+        .unwrap();
+        c.send(Command::Play).unwrap();
+        let (l, _) = run(&mut e, 4096);
+        l[4095]
+    };
+    let centre = pan_gains(1.0, 0.0)[0];
+    assert!(
+        (pad_level(false) - 0.1 * centre).abs() < 1e-4,
+        "post-fader: a muted key is silent"
+    );
+    assert!(pad_level(true) < 0.1 * centre * 0.2, "pre-fader: it ducks");
+    // (Only the ducked pad is heard: the muted kick itself stays silent.)
 }
 
 #[test]

@@ -401,6 +401,14 @@ where
                 let need = frames * in_channels;
                 let have = in_channels > 0 && ring.slots() >= need;
                 if in_channels > 0 {
+                    // A block behind (an earlier block found no input and its frames came in
+                    // late): drop the oldest, so the input doesn't stay a block late for good.
+                    let extra = ring.slots().saturating_sub(need);
+                    if have && extra >= need {
+                        if let Ok(old) = ring.read_chunk(extra - extra % in_channels) {
+                            old.commit_all();
+                        }
+                    }
                     if have {
                         for f in 0..frames {
                             for c in 0..in_channels {

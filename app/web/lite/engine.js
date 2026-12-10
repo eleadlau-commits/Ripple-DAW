@@ -54,18 +54,19 @@ export class EngineLink {
       this.waiting.get(m.ref)?.(m.id);
       this.waiting.delete(m.ref);
     } else if (m.type === 'status') {
+      const st = readStatus(m.s);
+      this.send({ type: 'status-back', s: m.s }, [m.s.buffer]);
       // A status sent before the engine saw our last seek still has the old position: skip it.
-      if ((m.seq || 0) !== this.seq) return;
-      this.status.position = m.position;
+      if (st.seq !== this.seq) return;
+      this.status.position = st.position;
       this.status.at = this.now();
-      this.status.peaks = m.peaks;
-      this.status.master = m.master;
-      this.status.reductions = m.reductions;
-      this.status.returns = m.returns;
-      this.status.masterReductions = m.masterReductions || [0, 0];
-      // Unmeasured loudness: -Infinity from the worklet, null from the desktop app.
-      this.status.loudness = (m.loudness || [null, null, null]).map((v) => (v == null ? -Infinity : v));
-      this.status.counting = m.counting || 0;
+      this.status.peaks = st.peaks;
+      this.status.master = st.master;
+      this.status.reductions = st.reductions;
+      this.status.returns = st.returns;
+      this.status.masterReductions = st.masterReductions;
+      this.status.loudness = st.loudness; // unmeasured: -Infinity
+      this.status.counting = st.counting;
       for (const fn of this.listeners) fn(this.status);
     }
   }
@@ -173,7 +174,7 @@ export class EngineLink {
   // Where a track's sound goes (a group's lane, or null: the master) and what its compressor
   // and gate listen to ({ comp, gate }: lanes or null).
   route(lane, output, sidechain) {
-    this.send({ type: 'fx', track: lane, output: output ?? -1, sidechain: { comp: sidechain?.comp ?? -1, gate: sidechain?.gate ?? -1 } });
+    this.send({ type: 'fx', track: lane, output: output ?? -1, sidechain: { comp: sidechain?.comp ?? -1, gate: sidechain?.gate ?? -1, compPre: !!sidechain?.compPre, gatePre: !!sidechain?.gatePre } });
   }
   // The return tracks: returnsOf(room).
   returns(list) { this.send({ type: 'returns', list }); }
@@ -183,7 +184,7 @@ export class EngineLink {
     await this.start();
     if (this.input) return this.input;
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 }, latency: { ideal: 0 } },
     });
     const source = this.ctx.createMediaStreamSource(stream);
     source.connect(this.node);
@@ -259,4 +260,16 @@ export class EngineLink {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
+}
+
+// Unpacks the worklet's status (see postStatus in engine-worklet.js). Copies out of `s`, which
+// goes back to the worklet.
+export function readStatus(s) {
+  const t = (s.length - 12) / 2;
+  return {
+    position: s[0], master: [s[1], s[2]], counting: s[3], seq: s[4],
+    returns: [s[5], s[6]], masterReductions: [s[7], s[8]], loudness: [s[9], s[10], s[11]],
+    peaks: Float32Array.from(s.subarray(12, 12 + t)),
+    reductions: Float32Array.from(s.subarray(12 + t, 12 + 2 * t)),
+  };
 }

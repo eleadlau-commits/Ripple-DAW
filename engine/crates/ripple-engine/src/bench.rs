@@ -123,6 +123,182 @@ pub fn run_with(tracks: usize, clips: usize, block: usize, blocks: usize, effect
     }
 }
 
+/// A whole mix, the way a dense song uses the engine: `tracks` tracks of clips in groups of
+/// eight (each group a track of its own), every track with a gate (closed, on quiet noise), a
+/// warm saturator, EQ, a compressor keyed by track 0 (before its fader on every other track),
+/// a utility with bass mono, both sends; the master glue compressor and limiter on.
+pub fn run_mix(tracks: usize, block: usize, blocks: usize) -> Report {
+    use crate::devices::{Device, GateSettings, SaturatorSettings, UtilitySettings};
+    let groups = tracks.div_ceil(8);
+    let all = tracks + groups;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks: all,
+        clips_per_track: 2,
+        queue: all * 16 + 16,
+        record_buffer: 4096,
+    });
+    let frames = SAMPLE_RATE as usize * 40; // still sounding after the 12 s warm-up
+    let mut x: u32 = 0x9e37_79b9;
+    let mut noise = |amp: f32| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x as f32 / u32::MAX as f32 - 0.5) * amp
+    };
+    let loud = Arc::new(Sample::new(
+        (0..frames).map(|_| noise(0.4)).collect(),
+        (0..frames).map(|_| noise(0.4)).collect(),
+    ));
+    let quiet = Arc::new(Sample::new(
+        (0..frames).map(|_| noise(0.002)).collect(),
+        (0..frames).map(|_| noise(0.002)).collect(),
+    ));
+    for t in 0..tracks {
+        // Every fourth track is quiet, so its gate closes and stays closed.
+        let sample = if t % 4 == 3 { &quiet } else { &loud };
+        ctl.send(Command::AddClip {
+            track: t,
+            clip: Clip::whole(0, 0, sample.clone()),
+        })
+        .unwrap();
+        ctl.send(Command::SetTrackOutput {
+            track: t,
+            output: Some(tracks + t / 8),
+        })
+        .unwrap();
+        ctl.send(Command::SetTrackGate {
+            track: t,
+            gate: GateSettings {
+                on: true,
+                threshold_db: -40.0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        ctl.send(Command::SetTrackSaturator {
+            track: t,
+            saturator: SaturatorSettings {
+                on: true,
+                drive_db: 6.0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        ctl.send(Command::SetTrackUtility {
+            track: t,
+            utility: UtilitySettings {
+                on: true,
+                width: 1.2,
+                bass_mono_hz: 120.0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let eq = EqSettings {
+            on: true,
+            cut: 40.0,
+            mid_db: -3.0,
+            ..Default::default()
+        };
+        let comp = CompSettings {
+            on: true,
+            threshold_db: -30.0,
+            ..Default::default()
+        };
+        ctl.send(Command::SetTrackEq { track: t, eq }).unwrap();
+        ctl.send(Command::SetTrackComp { track: t, comp }).unwrap();
+        if t > 0 {
+            ctl.send(Command::SetSidechain {
+                track: t,
+                device: Device::Comp,
+                source: Some(0),
+                pre: t % 2 == 0,
+            })
+            .unwrap();
+        }
+        for send in 0..crate::RETURNS {
+            ctl.send(Command::SetTrackSend {
+                track: t,
+                send,
+                amount: 0.2,
+            })
+            .unwrap();
+        }
+    }
+    ctl.send(Command::SetMasterComp(CompSettings {
+        on: true,
+        threshold_db: -20.0,
+        ..Default::default()
+    }))
+    .unwrap();
+    ctl.send(Command::SetLimiter(crate::master::LimiterSettings {
+        on: true,
+        gain_db: 6.0,
+        ..Default::default()
+    }))
+    .unwrap();
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    // Long enough for the quiet tracks' gates to close and settle (about 12 s).
+    for _ in 0..(SAMPLE_RATE as usize * 12 / block) {
+        engine.process(&mut left, &mut right);
+    }
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// Instrument tracks with long MIDI clips (`notes` short notes each, one every eighth of a
+/// second), timed from `at_s` seconds into the song: the note lookup must not grow with it.
+pub fn run_long_midi(
+    tracks: usize,
+    notes: usize,
+    block: usize,
+    blocks: usize,
+    at_s: f64,
+) -> Report {
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 4 + 16,
+        record_buffer: 4096,
+    });
+    let step = SAMPLE_RATE as u64 / 8;
+    for t in 0..tracks {
+        let list = (0..notes)
+            .map(|i| Note {
+                start: i as u64 * step,
+                len: step / 2,
+                pitch: 48 + (i % 24) as u8,
+                velocity: 0.7,
+            })
+            .collect();
+        ctl.send(Command::SetInstrument {
+            track: t,
+            synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::AddMidiClip {
+            track: t,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: notes as u64 * step,
+                notes: Arc::new(Notes::new(list)),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Seek((at_s * SAMPLE_RATE as f64) as u64))
+        .unwrap();
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
 /// Instrument tracks: each plays the built-in synth with `voices` notes held at once (a long
 /// chord, so every voice sounds the whole time), then times `blocks` blocks of `block` frames.
 pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> Report {

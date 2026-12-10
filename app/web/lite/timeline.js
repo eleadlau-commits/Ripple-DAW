@@ -253,8 +253,7 @@ export class Timeline {
       this.rect(x0, SECTION_Y + 1, x1, RULER_H - 1, i % 2 ? C.sectionAlt : C.section);
       this.rect(x0, SECTION_Y + 1, x0 + 2, RULER_H - 1, C.sectionMark);
     });
-    const px = Math.round(v.x(s.playhead));
-    if (px >= -2 && px <= W + 2) this.rect(px - 1, 0, px + 1, H, C.playhead);
+    // The playhead itself is a layer of its own (#playhead), so playback doesn't redraw this.
 
     this.flush(W, H);
     this.drawText(s, bars);

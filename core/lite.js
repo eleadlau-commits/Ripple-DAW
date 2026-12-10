@@ -387,7 +387,11 @@ function normTrack(saved, lane) {
     group: !!saved?.group,
     folded: !!saved?.folded,
     output: laneOrNull(saved?.output),
-    sidechain: { comp: laneOrNull(saved?.sidechain?.comp), gate: laneOrNull(saved?.sidechain?.gate) },
+    // compPre/gatePre: it listens before the source's fader and mute (a muted ghost kick keys).
+    sidechain: {
+      comp: laneOrNull(saved?.sidechain?.comp), gate: laneOrNull(saved?.sidechain?.gate),
+      compPre: !!saved?.sidechain?.compPre, gatePre: !!saved?.sidechain?.gatePre,
+    },
     instrument: saved?.instrument ? synthOf(saved.instrument) : null,
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
@@ -411,10 +415,18 @@ function fixRoutes(tracks) {
       seen.add(g);
     }
   }
-  // A sidechain that would loop (it listens to a track that plays after it) is let go.
-  for (const t of tracks) {
-    if (!routesLoop(tracks)) break;
-    t.sidechain = { comp: null, gate: null };
+  // A sidechain that would loop (it listens to a track that plays after it) is let go, and only
+  // that one: with every sidechain off, each is put back in turn and kept if it makes no loop.
+  if (routesLoop(tracks)) {
+    const wanted = tracks.map((t) => ({ ...t.sidechain }));
+    for (const t of tracks) t.sidechain = { ...t.sidechain, comp: null, gate: null };
+    tracks.forEach((t, i) => {
+      for (const k of ['comp', 'gate']) {
+        if (wanted[i][k] == null) continue;
+        t.sidechain[k] = wanted[i][k];
+        if (routesLoop(tracks)) t.sidechain[k] = null;
+      }
+    });
   }
   return tracks;
 }
@@ -423,7 +435,7 @@ function fixRoutes(tracks) {
 // group's tracks and after the tracks its sidechains listen to.
 export function routesLoop(tracks) {
   const n = tracks.length;
-  const after = (t) => Object.values(t.sidechain || {}).filter((k) => k != null);
+  const after = (t) => [t.sidechain?.comp, t.sidechain?.gate].filter((k) => k != null);
   const indeg = new Array(n).fill(0);
   const edges = Array.from({ length: n }, () => []); // from → to: from runs first
   for (const t of tracks) {
@@ -499,20 +511,19 @@ function shiftLanes(world, roomId, at, by) {
   const tracks = (Array.isArray(room.tracks) ? room.tracks : []).map((t) => {
     const n = { ...t, lane: move(t.lane) };
     if ('output' in t) n.output = move(t.output);
-    if (t.sidechain) n.sidechain = { comp: move(t.sidechain.comp), gate: move(t.sidechain.gate) };
+    if (t.sidechain) n.sidechain = { ...t.sidechain, comp: move(t.sidechain.comp), gate: move(t.sidechain.gate) };
     return n;
   });
   updateRoom(world, roomId, { tracks, ...(midi ? { midi } : {}) });
 }
-
-const inUse = (world, roomId, lane) => itemsIn(world, roomId).some((i) => i.lane === lane && i.at != null) || midiClipsOf(world, roomId).some((c) => c.lane === lane);
 
 // Puts tracks into a new group track, made just above the first of them (Ctrl+G). Returns the
 // group's lane, or null if there's no room for another track.
 export function groupTracks(world, roomId, lanes, name = 'Group') {
   const before = tracksOf(world, roomId);
   const picked = [...new Set(lanes)].filter((l) => before[l]).sort((a, b) => a - b);
-  if (!picked.length || before.length >= MAX_TRACKS && inUse(world, roomId, MAX_TRACKS - 1)) return null;
+  // At the cap the last track has clips or settings (that's why it exists): shifting would lose it.
+  if (!picked.length || before.length >= MAX_TRACKS) return null;
   const at = picked[0];
   // The new group goes where the picked tracks went (if they all went to the same place).
   const outs = new Set(picked.map((l) => before[l].output));
@@ -623,10 +634,23 @@ export const binOf = (world, roomId) => itemsIn(world, roomId).filter((i) => i.k
 // Group tracks hold no clips: a clip moved onto one stays on its own track.
 const isGroupLane = (world, roomId, lane) => !!tracksOf(world, roomId)[lane]?.group;
 
+// Where a new clip aimed at `lane` goes: the lane itself, or for a group, its first track (or
+// failing that the first ordinary track below it); null if there is none.
+export function clipLane(tracks, lane) {
+  if (!tracks[lane]?.group) return lane;
+  const child = tracks.find((t) => t.output === lane && !t.group);
+  if (child) return child.lane;
+  return tracks.find((t) => t.lane > lane && !t.group)?.lane ?? null;
+}
+
 export function moveClip(world, itemId, { at, lane }) {
   const m = midiFind(world, itemId);
   const roomId = m ? m.room.id : itemOf(world, itemId)?.room;
-  if (lane != null && isGroupLane(world, roomId, Math.round(num(lane, 0)))) lane = null;
+  if (lane != null && isGroupLane(world, roomId, Math.round(num(lane, 0)))) {
+    // A clip already on a track stays there; one from the bin goes to the group's first track.
+    const placed = m ? true : itemOf(world, itemId)?.at != null;
+    lane = placed ? null : clipLane(tracksOf(world, roomId), Math.round(num(lane, 0)));
+  }
   if (m) return updateMidi(world, itemId, { at, lane });
   const changes = {};
   if (at != null) changes.at = Math.max(0, Math.round(num(at, 0) * 1000) / 1000);
@@ -735,6 +759,7 @@ export function copyClip(world, itemId, { at, lane } = {}, now = Date.now()) {
     c.id = newId('x', now);
     if (at != null) c.at = at;
     if (lane != null) c.lane = lane;
+    c.lane = clipLane(tracksOf(world, m.room.id), c.lane) ?? m.list[m.i].lane;
     m.list.push(normMidi(c));
     updateRoom(world, m.room.id, { midi: m.list });
     return m.list[m.list.length - 1];
@@ -749,6 +774,7 @@ export function copyClip(world, itemId, { at, lane } = {}, now = Date.now()) {
   copy.y = num(src.y, 160) + 24;
   if (at != null) copy.at = ms(Math.max(0, num(at, 0)));
   if (lane != null) copy.lane = clamp(Math.round(num(lane, 0)), 0, MAX_TRACKS - 1);
+  if (copy.lane != null) copy.lane = clipLane(tracksOf(world, src.room), copy.lane) ?? src.lane;
   world.items.push(copy);
   return copy;
 }
@@ -847,6 +873,8 @@ export const isMidi = (world, id) => !!midiFind(world, id);
 export function addMidiClip(world, roomId, { lane = 0, at = 0, len, name = 'MIDI', notes = [], offset = 0 }, now = Date.now()) {
   const room = roomOf(world, roomId);
   if (!room) return null;
+  lane = clipLane(tracksOf(world, roomId), lane);
+  if (lane == null) return null;
   const clip = normMidi({ id: newId('x', now), lane, at, len: len ?? 4 * beatOf(room) * tempoOf(room).beats / 4, name, notes, offset });
   updateRoom(world, roomId, { midi: [...midiClipsOf(world, roomId), clip] });
   return clip;
@@ -857,6 +885,7 @@ export function updateMidi(world, id, changes) {
   const m = midiFind(world, id);
   if (!m) return null;
   const c = m.list[m.i];
+  if (changes.lane != null && isGroupLane(world, m.room.id, changes.lane)) changes = { ...changes, lane: null };
   const defined = Object.fromEntries(Object.entries(changes).filter(([, v]) => v != null));
   m.list[m.i] = normMidi({ ...c, ...defined });
   updateRoom(world, m.room.id, { midi: m.list });

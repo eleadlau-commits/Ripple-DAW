@@ -141,8 +141,10 @@ pub fn read_sample(body: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
     let n = u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize;
     let floats = body.get(4..4 + 8 * n)?;
     let f = |b: &[u8]| {
-        b.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect::<Vec<f32>>()
     };
     Some((f(&floats[..4 * n]), f(&floats[4 * n..])))

@@ -283,6 +283,16 @@ export function createDevices({ root, song, engine, change, ui }) {
     const choices = [[null, 'Itself'], ...ui.tracks.filter((x) => x.lane !== t.lane && L.canRoute(ui.tracks, t.lane, { sidechain: { [k]: x.lane } })).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
     const box = routeSelect('Sidechain', choices, t.sidechain[k], (v) => change('Sidechain', (w, r) => L.setTrack(w, r, t.lane, { sidechain: { [k]: v } })));
     box.title = 'What it listens to: its own sound, or another track’s (ducking under a kick, say)';
+    if (t.sidechain[k] != null) {
+      // Where it listens on that track: after its fader (the default), or before the fader and
+      // mute, so a muted "ghost" track can still key it.
+      const pk = `${k}Pre`;
+      const pre = h('button', 'toggle sc-pre' + (t.sidechain[pk] ? ' on' : ''), 'Pre');
+      pre.title = 'Listen before that track’s fader and mute (a muted ghost kick still ducks)';
+      pre.onpointerdown = (e) => e.stopPropagation();
+      pre.onclick = () => change('Sidechain', (w, r) => L.setTrack(w, r, t.lane, { sidechain: { [pk]: !t.sidechain[pk] } }));
+      box.append(pre);
+    }
     return box;
   }
 
@@ -738,12 +748,17 @@ export function createDevices({ root, song, engine, change, ui }) {
   }
 
   // Called every frame: follows the selected track however it was selected, and moves the meters.
+  let specIdle = 0;
   function meter(status) {
     if (shown !== shownKey()) render();
     if (grMeter) grMeter.style.transform = `scaleX(${Math.min(1, (status.reductions?.[ui.lane] || 0) / 24)})`;
     retMeters.forEach((m, i) => { if (m) m.style.transform = `scaleX(${Math.min(1, (status.returns?.[i] || 0) * 1.4)})`; });
-    engine.showSpectrum?.(!!ui.master);
-    if (ui.master && specCanvas && !specBusy) {
+    // Only while there's sound, plus a second to fall to silence: no FFT for a quiet song.
+    const sounding = (status.master?.[0] || 0) + (status.master?.[1] || 0) > 0;
+    specIdle = sounding ? 0 : specIdle + 1;
+    const wanted = !!ui.master && specIdle < 60;
+    engine.showSpectrum?.(wanted);
+    if (wanted && specCanvas && !specBusy) {
       specBusy = true;
       engine.spectrum().then((b) => { specBusy = false; if (b) drawSpectrum(b); }, () => { specBusy = false; });
     }

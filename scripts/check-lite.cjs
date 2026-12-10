@@ -329,8 +329,12 @@ const shot = process.argv[3];
     await page.waitForSelector('#devices .device.comp .route select');
     await page.locator('#devices .device.comp .route select').selectOption({ label: '2 ' + (await page.evaluate(() => ripple.song.tracks()[1].name)) });
     await page.waitForFunction(() => ripple.song.tracks()[3].sidechain.comp === 1);
-    for (let i = 0; i < 3; i++) await page.keyboard.press('Control+z');
-    await page.waitForFunction(() => !ripple.song.tracks()[0].group);
+    // Undo the sidechain, the fold and the group, one step at a time (each lands before the next).
+    for (const done of [() => ripple.song.tracks()[3].sidechain.comp == null, () => !ripple.song.tracks()[0].folded, () => !ripple.song.tracks()[0].group]) {
+      await page.waitForTimeout(300); // let the last change settle (slow CI machines)
+      await page.keyboard.press('Control+z');
+      await page.waitForFunction(done);
+    }
     assert.deepEqual(await page.evaluate(() => ripple.song.clips().map((c) => [c.id, c.lane])), lanesBefore);
 
     // Export the whole song as 16-bit FLAC.
