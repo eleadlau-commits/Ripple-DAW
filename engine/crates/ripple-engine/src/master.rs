@@ -110,9 +110,10 @@ impl Limiter {
             // `p`) up to this one: every gain averaged into that frame's output covers it.
             // Eight independent lanes (and a plain compare, not f32::min) so it vectorises.
             let mut m = [need; 8];
-            for c in self.need.chunks_exact(8) {
-                for k in 0..8 {
-                    m[k] = if c[k] < m[k] { c[k] } else { m[k] };
+            let (lanes, _) = self.need.as_chunks::<8>();
+            for c in lanes {
+                for (mk, &ck) in m.iter_mut().zip(c) {
+                    *mk = if ck < *mk { ck } else { *mk };
                 }
             }
             let low = m.iter().fold(need, |a, &b| if b < a { b } else { a });

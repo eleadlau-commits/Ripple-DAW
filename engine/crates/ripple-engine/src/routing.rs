@@ -373,8 +373,8 @@ mod tests {
                 let solo: Vec<bool> = (0..n).map(|_| rng(&mut seed).is_multiple_of(4)).collect();
                 r.update_solo(|t| solo[t]);
                 let any = solo.iter().any(|&s| s);
-                for t in 0..n {
-                    assert_eq!(r.solo_ok[t], !any || solo_reaches(t, &outputs, &solo));
+                for (t, &ok) in r.solo_ok.iter().enumerate() {
+                    assert_eq!(ok, !any || solo_reaches(t, &outputs, &solo));
                 }
             } else {
                 // A loop: some track must sit on a cycle of feeds or keys. Brute force:
