@@ -350,9 +350,14 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.song.tracks()[3].sidechain.comp === 1);
     // Undo the sidechain, the fold and the group, one step at a time (each lands before the next).
     for (const done of [() => ripple.song.tracks()[3].sidechain.comp == null, () => !ripple.song.tracks()[0].folded, () => !ripple.song.tracks()[0].group]) {
-      await page.waitForTimeout(300); // let the last change settle (slow CI machines)
-      await page.keyboard.press('Control+z');
-      await page.waitForFunction(done);
+      // Undo until this step is gone: a retried choice can leave an extra step.
+      await page.evaluate(() => document.activeElement?.blur()); // a select keeps its keys
+      for (let tries = 0; ; tries++) {
+        await page.waitForTimeout(300); // let the last change settle (slow CI machines)
+        await page.keyboard.press('Control+z');
+        try { await page.waitForFunction(done, null, { timeout: 2000 }); break; }
+        catch (e) { if (tries >= 3) throw e; }
+      }
     }
     assert.deepEqual(await page.evaluate(() => ripple.song.clips().map((c) => [c.id, c.lane])), lanesBefore);
 
