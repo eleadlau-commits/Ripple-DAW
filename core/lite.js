@@ -16,6 +16,12 @@
 //                scale? { on, root 0..11 (C..B), mode (a key of SCALES) }: the clip's key, which
 //                the piano roll highlights, folds to and snaps new notes to while `on`
 //   track        instrument?: the built-in synth's settings (an instrument track)
+//   track        instrumentKind?: 'sampler' | 'drums' (absent: the synth) plays an instrument
+//                track's notes; sampler?: { media, name, root, transpose, fine, start, end, loop,
+//                loopStart, loopEnd, oneShot, amp, velocity, filter, cutoff, resonance, filterEnv,
+//                filterAmp, gain, pan } (positions 0..1 of the sample); drums?: { pads: [16 ×
+//                { media, name, gain, pan, tune, amp, oneShot, choke, velocity, start, end }] }
+//                on notes 36..51. `media` names a file of the song, as a take's does.
 //   track        plugins?: [{ slot, path, cid, name, instrument, state }] VST3 plug-ins (desktop
 //                app): slot -1 plays the notes in place of the synth, 0..3 are effects in order;
 //                state is the plug-in's own settings, base64
@@ -400,6 +406,92 @@ export function synthOf(x) {
   };
 }
 
+// ---- The Sampler and the Drum Rack (engine sampler.rs) ----
+
+export const INSTRUMENT_KINDS = ['synth', 'sampler', 'drums'];
+export const FILTERS = ['off', 'lowpass', 'highpass'];
+export const PADS = 16;
+export const FIRST_PAD = 36; // the first pad's note (C1)
+const mediaOf = (m) => (typeof m === 'string' && m ? m : null);
+const nameOf = (n) => (typeof n === 'string' ? n.slice(0, 80) : '');
+const share = (v, d) => clamp(num(v, d), 0, 1);
+
+export function samplerOf(x) {
+  const start = share(x?.start, 0);
+  const loopStart = share(x?.loopStart, 0);
+  return {
+    media: mediaOf(x?.media),
+    name: nameOf(x?.name),
+    root: clamp(Math.round(num(x?.root, 60)), 0, 127),
+    transpose: clamp(Math.round(num(x?.transpose, 0)), -48, 48),
+    fine: clamp(num(x?.fine, 0), -100, 100),
+    start,
+    end: Math.max(start + 0.001, share(x?.end, 1)),
+    loop: !!x?.loop,
+    loopStart,
+    loopEnd: Math.max(loopStart + 0.001, share(x?.loopEnd, 1)),
+    oneShot: !!x?.oneShot,
+    amp: adsrOf(x?.amp, { attack: 1, decay: 500, sustain: 1, release: 200 }),
+    velocity: share(x?.velocity, 0.6),
+    filter: FILTERS.includes(x?.filter) ? x.filter : 'off',
+    cutoff: clamp(num(x?.cutoff, 8000), 20, 20000),
+    resonance: clamp(num(x?.resonance, 0.2), 0, 0.98),
+    filterEnv: clamp(num(x?.filterEnv, 0), -8, 8),
+    filterAmp: adsrOf(x?.filterAmp, { attack: 1, decay: 400, sustain: 0, release: 300 }),
+    gain: clamp(num(x?.gain, 0), -48, 12),
+    pan: clamp(num(x?.pan, 0), -1, 1),
+  };
+}
+
+export function padOf(x) {
+  const start = share(x?.start, 0);
+  return {
+    media: mediaOf(x?.media),
+    name: nameOf(x?.name),
+    gain: clamp(num(x?.gain, 0), -48, 12),
+    pan: clamp(num(x?.pan, 0), -1, 1),
+    tune: clamp(num(x?.tune, 0), -48, 48),
+    amp: adsrOf(x?.amp, { attack: 0.1, decay: 1000, sustain: 1, release: 60 }),
+    oneShot: x?.oneShot !== false,
+    choke: clamp(Math.round(num(x?.choke, 0)), 0, 16),
+    velocity: share(x?.velocity, 0.6),
+    start,
+    end: Math.max(start + 0.001, share(x?.end, 1)),
+  };
+}
+
+export const drumsOf = (x) => ({ pads: Array.from({ length: PADS }, (_, i) => padOf(Array.isArray(x?.pads) ? x.pads[i] : null)) });
+
+// A pad's note name, as Ableton names them (36 is C1).
+export const noteName = (n) => `${['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'][n % 12]}${Math.floor(n / 12) - 2}`;
+
+// Makes a track play `kind` ('synth', 'sampler' or 'drums'), or an audio track (null). Its
+// sampler and pads are kept either way, so switching back finds them.
+export function setInstrument(world, roomId, lane, kind) {
+  const t = tracksOf(world, roomId)[lane];
+  if (!t) return null;
+  if (!kind) return setTrack(world, roomId, lane, { instrument: null });
+  return setTrack(world, roomId, lane, { instrument: t.instrument || synthOf(null), instrumentKind: INSTRUMENT_KINDS.includes(kind) ? kind : 'synth' });
+}
+
+// Changes one Drum Rack pad (0..15).
+export function setPad(world, roomId, lane, pad, changes) {
+  const t = tracksOf(world, roomId)[lane];
+  if (!t || !Number.isInteger(pad) || pad < 0 || pad >= PADS) return null;
+  const pads = t.drums.pads.map((p, i) => (i === pad ? padOf({ ...p, ...changes, amp: { ...p.amp, ...(changes.amp || {}) } }) : p));
+  return setTrack(world, roomId, lane, { drums: { pads } });
+}
+
+// The files the tracks' samplers and pads play: they belong to the song like its takes.
+export function instrumentMedia(world, roomId) {
+  const out = new Set();
+  for (const t of tracksOf(world, roomId)) {
+    if (t.sampler.media) out.add(t.sampler.media);
+    for (const p of t.drums.pads) if (p.media) out.add(p.media);
+  }
+  return [...out];
+}
+
 // The effect slots a track has for plug-ins (after the instrument, before the EQ).
 export const INSERTS = 4;
 
@@ -490,6 +582,9 @@ function normTrack(saved, lane) {
       compPre: !!saved?.sidechain?.compPre, gatePre: !!saved?.sidechain?.gatePre,
     },
     instrument: saved?.instrument ? synthOf(saved.instrument) : null,
+    instrumentKind: INSTRUMENT_KINDS.includes(saved?.instrumentKind) ? saved.instrumentKind : 'synth',
+    sampler: samplerOf(saved?.sampler),
+    drums: drumsOf(saved?.drums),
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
   };
@@ -585,11 +680,12 @@ export function setTrack(world, roomId, lane, changes) {
   if (changes.eq) merged.eq = { ...now.eq, ...changes.eq };
   for (const k of ['comp', 'saturator', 'gate', 'utility']) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
+  if (changes.sampler) merged.sampler = { ...now.sampler, ...changes.sampler, amp: { ...now.sampler.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.sampler.filterAmp, ...(changes.sampler.filterAmp || {}) } };
   if (changes.sidechain) merged.sidechain = { ...now.sidechain, ...changes.sidechain };
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'saturator', 'gate', 'utility', 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'saturator', 'gate', 'utility', 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });

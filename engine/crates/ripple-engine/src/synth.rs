@@ -135,7 +135,7 @@ fn osc(wave: Wave, t: f32, dt: f32, tri: &mut f32) -> f32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Stage {
+pub(crate) enum Stage {
     Idle,
     Attack,
     Decay,
@@ -144,18 +144,18 @@ enum Stage {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Env {
-    stage: Stage,
-    level: f32,
+pub(crate) struct Env {
+    pub(crate) stage: Stage,
+    pub(crate) level: f32,
 }
 
 /// Rates for one envelope, per sample.
 #[derive(Debug, Clone, Copy, Default)]
-struct Rates {
-    attack: f32,
-    decay: f32,
-    release: f32,
-    sustain: f32,
+pub(crate) struct Rates {
+    pub(crate) attack: f32,
+    pub(crate) decay: f32,
+    pub(crate) release: f32,
+    pub(crate) sustain: f32,
 }
 
 fn pole(ms: f32) -> f32 {
@@ -165,7 +165,7 @@ fn pole(ms: f32) -> f32 {
 }
 
 impl Rates {
-    fn of(a: &Adsr) -> Rates {
+    pub(crate) fn of(a: &Adsr) -> Rates {
         Rates {
             attack: 1.0 / (a.attack_ms.max(0.1) * 0.001 * FS),
             decay: pole(a.decay_ms),
@@ -176,13 +176,13 @@ impl Rates {
 }
 
 impl Env {
-    const IDLE: Env = Env {
+    pub(crate) const IDLE: Env = Env {
         stage: Stage::Idle,
         level: 0.0,
     };
 
     #[inline]
-    fn next(&mut self, r: &Rates) -> f32 {
+    pub(crate) fn next(&mut self, r: &Rates) -> f32 {
         match self.stage {
             Stage::Idle => {}
             Stage::Attack => {

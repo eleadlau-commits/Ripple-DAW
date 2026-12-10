@@ -252,7 +252,18 @@ export class Song {
     for (const t of tracks) {
       this.engine.track(t.lane, t);
       this.engine.fx(t.lane, t);
-      this.engine.instrument(t.lane, t.instrument);
+      this.engine.instrument(t.lane, t.instrument, t.instrumentKind);
+      // The Sampler's and the Drum Rack's samples are the song's files, handed over like clips'.
+      if (t.instrument && t.instrumentKind === 'sampler') {
+        const a = t.sampler.media ? await this.media(t.sampler.media) : null;
+        this.engine.sampler(t.lane, a?.sample ?? null, t.sampler);
+      } else if (t.instrument && t.instrumentKind === 'drums') {
+        for (let i = 0; i < L.PADS; i++) {
+          const p = t.drums.pads[i];
+          const a = p.media ? await this.media(p.media) : null;
+          this.engine.pad(t.lane, i, a?.sample ?? null, p);
+        }
+      }
       for (const a of L.AUTOMATABLE) {
         const points = t.automation[a.key] || [];
         const key = `${t.lane}:${a.param}`, sig = JSON.stringify(points);
@@ -330,7 +341,7 @@ export class Song {
       pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(),
     });
     await s.syncNow();
-    const live = new Set(['loop', 'metronome', 'countin', 'record', 'offset', 'arm', 'monitor', 'input', 'seek', 'play', 'stop', 'spectrum', 'editor', 'note']);
+    const live = new Set(['loop', 'metronome', 'countin', 'record', 'offset', 'arm', 'monitor', 'input', 'seek', 'play', 'stop', 'spectrum', 'editor', 'note', 'audition']);
     return rec.messages.filter((m) => !live.has(m.type));
   }
 
@@ -391,6 +402,17 @@ export class Song {
     return id;
   }
 
+  // Keeps an audio file with the song for a Sampler or a pad: its media id and name, or an
+  // Error's message for people if it isn't audio.
+  async addSampleFile(file) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const id = M.newId('m');
+    this.files[id] = { mime: file.type || 'audio/wav', data: toBase64(bytes) };
+    const a = await this.media(id);
+    if (!a) { delete this.files[id]; this.audio.delete(id); throw new Error(`${file.name} isn't audio this browser can read.`); }
+    return { media: id, name: file.name.replace(/\.[a-z0-9]+$/i, '').slice(0, 80) };
+  }
+
   async importFile(file, lane, at) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const id = M.newId('m');
@@ -445,21 +467,39 @@ export class Song {
     const samples = [];
     const index = new Map();
     const clips = [];
+    const keep = (k, b) => {
+      if (!index.has(k)) {
+        index.set(k, samples.length);
+        samples.push({ left: b.getChannelData(0).slice(), right: (b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0)).slice() });
+      }
+      return index.get(k);
+    };
     for (const c of this.audioClips()) {
       const a = await this.played(c);
       if (!a?.buffer) continue;
       const k = `${c.media}@${c.stretch}`;
-      if (!index.has(k)) {
-        index.set(k, samples.length);
-        const b = a.buffer;
-        samples.push({ left: b.getChannelData(0).slice(), right: (b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0)).slice() });
-      }
+      keep(k, a.buffer);
       clips.push({
         track: c.lane, sample: index.get(k), start: Math.round(c.at * RATE), offset: Math.round(c.offset * RATE),
         len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
       });
     }
-    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument }));
+    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
+    // The Sampler's and the pads' samples, by their index in `samples`.
+    const samplers = [], pads = [];
+    for (const t of this.tracks()) {
+      if (!t.instrument) continue;
+      if (t.instrumentKind === 'sampler' && t.sampler.media) {
+        const a = await this.media(t.sampler.media);
+        if (a?.buffer) samplers.push({ track: t.lane, sample: keep(`${t.sampler.media}@1`, a.buffer), settings: t.sampler });
+      } else if (t.instrumentKind === 'drums') {
+        for (let i = 0; i < L.PADS; i++) {
+          const p = t.drums.pads[i];
+          const a = p.media ? await this.media(p.media) : null;
+          if (a?.buffer) pads.push({ track: t.lane, pad: i, sample: keep(`${p.media}@1`, a.buffer), settings: p });
+        }
+      }
+    }
     const midi = this.midiClips().map((c) => ({
       track: c.lane, start: Math.round(c.at * RATE), len: Math.round(c.len * RATE),
       notes: c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]),
@@ -469,7 +509,7 @@ export class Song {
     })));
     const tempo = this.tempo();
     return {
-      tracks, samples, clips, midi, automation, master: L.masterOf(this.room).gain, masterFx: L.masterOf(this.room), returns: L.returnsOf(this.room),
+      tracks, samples, clips, midi, automation, samplers, pads, master: L.masterOf(this.room).gain, masterFx: L.masterOf(this.room), returns: L.returnsOf(this.room),
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
       start: Math.round(start * RATE), end: Math.round(end * RATE),
     };
@@ -478,8 +518,8 @@ export class Song {
   // The song as a .ripple file: what Flowstate opens.
   save() {
     const items = M.itemsIn(this.world, this.roomId);
-    // Recordings only the session's slots play are kept too.
-    const used = new Set([...M.mediaOf(this.world, this.roomId), ...L.sessionMedia(this.room)]);
+    // Recordings only the session's slots or the instruments play are kept too.
+    const used = new Set([...M.mediaOf(this.world, this.roomId), ...L.sessionMedia(this.room), ...L.instrumentMedia(this.world, this.roomId)]);
     const files = Object.fromEntries(Object.entries(this.files).filter(([k]) => used.has(k)));
     const text = pack({ room: this.room, items, links: M.linksIn(this.world, this.roomId), comments: M.commentsIn(this.world, this.roomId) }, files);
     this.dirty = false;

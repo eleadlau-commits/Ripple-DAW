@@ -103,3 +103,23 @@ fn long_midi_clips_cost_the_same_late_in_a_song() {
         early.mean_us
     );
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn sixteen_drum_rack_tracks_with_busy_midi_leave_headroom() {
+    // 16 Drum Racks, three hits every 1/16 s each: 256 sample voices, stealing all the time.
+    let r = bench::run_drums(16, 128, 2000);
+    println!(
+        "{r:?} load {:.1}% worst {:.1}%",
+        r.load() * 100.0,
+        r.worst_load() * 100.0
+    );
+    assert!(
+        r.load() < 0.25,
+        "16 drum racks use {:.1}% of the audio thread",
+        r.load() * 100.0
+    );
+}

@@ -162,3 +162,28 @@ test('the master chain on a pre-master render matches a full render', async () =
   assert.ok(worst < 1e-5, `differs by ${worst}`);
   assert.ok(Math.abs(analyse(wasm, full.left, full.right).lufs - out.lufs) < 1e-3);
 });
+
+test('the export plays a Drum Rack and a Sampler from their samples', async () => {
+  const { synthOf, padOf, samplerOf } = await import('../../../core/lite.js');
+  const hit = flat(2400, 0.5);
+  const job = {
+    tracks: [
+      { lane: 0, gain: 1, pan: -1, mute: false, solo: false, instrument: synthOf(null), instrumentKind: 'drums' },
+      { lane: 1, gain: 1, pan: 1, mute: false, solo: false, instrument: synthOf(null), instrumentKind: 'sampler' },
+    ],
+    samples: [hit], clips: [],
+    pads: [{ track: 0, pad: 2, sample: 0, settings: padOf({ velocity: 0 }) }],
+    samplers: [{ track: 1, sample: 0, settings: samplerOf({ velocity: 0, oneShot: true }) }],
+    midi: [
+      { track: 0, start: 4800, len: 24000, notes: [[0, 100, 38, 1], [9600, 100, 36, 1]] },
+      { track: 1, start: 24000, len: 24000, notes: [[0, 100, 60, 1]] },
+    ],
+    master: 1, start: 0, end: 48000,
+  };
+  const { left, right } = render(wasm, job);
+  const peak = (x, a, b) => x.subarray(a, b).reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  assert.equal(peak(left, 0, 4800), 0, 'silent before the hit');
+  assert.ok(peak(left, 4900, 7000) > 0.3, 'pad 2 (note 38), one-shot past its note');
+  assert.ok(peak(left, 7300, 14000) < 1e-6, 'it ended with its sample; pad 0 is empty');
+  assert.ok(peak(right, 24100, 26000) > 0.3, 'the sampler');
+});

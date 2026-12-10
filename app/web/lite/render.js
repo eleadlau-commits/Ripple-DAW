@@ -6,6 +6,8 @@
 //   samples: [{ left: Float32Array, right: Float32Array }],
 //   clips:   [{ track, sample (index), start, offset, len, gain, fadeIn, fadeOut }]   frames
 //   midi:    [{ track, start, len, notes: [[start, len, pitch, velocity 0..1]] }]   frames (optional)
+//   samplers: [{ track, sample (index), settings: samplerOf }], pads: [{ track, pad, sample, settings: padOf }]
+//            (optional; tracks then carry instrumentKind)
 //   automation: [{ track, param (0 fader, 1 pan, 2.. sends), points: [[frame, value]] }] (optional)
 //   master:  gain, masterFx: masterOf(room) (optional: the master chain),
 //   returns: returnsOf(room) (optional), tempo: { bpm, beats, offset } (optional; the delay follows it),
@@ -13,7 +15,7 @@
 // }
 
 import { flacEncode, quantise } from './flac.js';
-import { applyTrackFx, applyReturns, applyInstrument, addMidiClip, setAutomation, applyMaster } from './mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster } from './mixwasm.js';
 import { wavFloat32, wavPcm } from './wav.js';
 
 const BLOCK = 4096;
@@ -44,8 +46,10 @@ export function render(wasm, job, progress = () => {}) {
     sendCmd(() => w.rl_track_mute(t.lane, t.mute ? 1 : 0));
     sendCmd(() => w.rl_track_solo(t.lane, t.solo ? 1 : 0));
     sendCmd(() => applyTrackFx(w, t.lane, t));
-    if (t.instrument) sendCmd(() => applyInstrument(w, t.lane, t.instrument));
+    if (t.instrument) sendCmd(() => applyInstrument(w, t.lane, t.instrument, t.instrumentKind));
   }
+  for (const x of job.samplers || []) sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));
+  for (const x of job.pads || []) sendCmd(() => applyPad(w, x.track, x.pad, { sample: ids[x.sample], settings: x.settings }));
   (job.midi || []).forEach((c, i) => sendCmd(() => addMidiClip(w, c.track, i + 1, c.start, c.len, c.notes)));
   for (const a of job.automation || []) sendCmd(() => setAutomation(w, a.track, a.param, a.points));
   if (job.returns) applyReturns(w, job.returns);

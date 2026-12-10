@@ -26,6 +26,7 @@ pub mod session;
 pub use session::SessionClip;
 pub mod params;
 pub mod routing;
+pub mod sampler;
 pub mod stretch;
 pub mod synth;
 
@@ -618,6 +619,40 @@ pub enum Command {
         track: usize,
         pitch: u8,
     },
+    /// Which built-in instrument plays an instrument track's notes (when no plug-in does): the
+    /// synth, the Sampler or the Drum Rack. Held notes of the one it leaves are let go.
+    SetInstrumentKind {
+        track: usize,
+        kind: sampler::Kind,
+    },
+    SetSampler {
+        track: usize,
+        settings: sampler::SamplerSettings,
+    },
+    /// The Sampler's sample, or none. The one it held goes back to the controller.
+    SetSamplerSample {
+        track: usize,
+        sample: Option<Arc<Sample>>,
+    },
+    /// One Drum Rack pad's settings (`pad` 0..16, on notes 36..52).
+    SetDrumPad {
+        track: usize,
+        pad: usize,
+        settings: sampler::PadSettings,
+    },
+    /// One Drum Rack pad's sample, or none. The one it held goes back to the controller.
+    SetDrumPadSample {
+        track: usize,
+        pad: usize,
+        sample: Option<Arc<Sample>>,
+    },
+    /// Plays (velocity above 0) or lets go of a note on an instrument track's built-in
+    /// instrument at once, armed or not: clicking a Drum Rack pad, or a key of the Sampler.
+    Audition {
+        track: usize,
+        pitch: u8,
+        velocity: f32,
+    },
     /// The master chain, in order: EQ, glue compressor, limiter, then the master fader.
     SetMasterEq(fx::EqSettings),
     SetMasterComp(fx::CompSettings),
@@ -674,6 +709,8 @@ pub struct Status {
     return_peaks: [AtomicU32; RETURNS],
     /// The deepest compressor gain reduction per track since it was last read, dB as f32 bits.
     track_reduction: Box<[AtomicU32]>,
+    /// The Drum Rack pads each track started since it was last read, one bit a pad.
+    track_pads: Box<[AtomicU32]>,
     /// Commands the engine had to refuse (a track's clips full, a track out of range).
     refused: AtomicU64,
     /// How late the master hears the song for the plug-ins' delays, frames.
@@ -715,6 +752,7 @@ impl Status {
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             return_peaks: [AtomicU32::new(0), AtomicU32::new(0)],
             track_reduction: (0..tracks).map(|_| AtomicU32::new(0)).collect(),
+            track_pads: (0..tracks).map(|_| AtomicU32::new(0)).collect(),
             refused: AtomicU64::new(0),
             latency: AtomicU32::new(0),
             leaked: AtomicU64::new(0),
@@ -768,6 +806,14 @@ impl Status {
         self.track_reduction
             .get(track)
             .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
+    }
+
+    /// The Drum Rack pads a track started since the last call (bit 0 the first pad, note 36),
+    /// and resets them: for lighting the pads.
+    pub fn take_track_pads(&self, track: usize) -> u32 {
+        self.track_pads
+            .get(track)
+            .map_or(0, |p| p.swap(0, Ordering::Relaxed))
     }
 
     /// How late the master hears the song, frames: the longest path of plug-in delays, which
@@ -979,6 +1025,11 @@ struct Track {
     midi: Vec<MidiClip>,
     instrument: bool,
     synth: synth::Synth,
+    /// Which built-in instrument plays the notes; the Sampler and Drum Rack (boxed: big, and
+    /// only one of the three runs).
+    kind: sampler::Kind,
+    sampler: Box<sampler::Sampler>,
+    drums: Box<sampler::DrumRack>,
     /// A plug-in playing the notes in place of the synth.
     player: Option<Box<dyn Plugin>>,
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
@@ -1127,6 +1178,44 @@ impl Track {
         *self.applied = *d;
     }
 
+    /// Whether its built-in instrument still sounds.
+    fn builtin_active(&self) -> bool {
+        match self.kind {
+            sampler::Kind::Synth => self.synth.active(),
+            sampler::Kind::Sampler => self.sampler.active(),
+            sampler::Kind::Drums => self.drums.active(),
+        }
+    }
+
+    /// A note on (velocity above 0) or off for its built-in instrument.
+    fn builtin_note(&mut self, on: bool, pitch: u8, velocity: f32) {
+        match (self.kind, on) {
+            (sampler::Kind::Synth, true) => self.synth.note_on(pitch, velocity),
+            (sampler::Kind::Synth, false) => self.synth.note_off(pitch),
+            (sampler::Kind::Sampler, true) => self.sampler.note_on(pitch, velocity),
+            (sampler::Kind::Sampler, false) => self.sampler.note_off(pitch),
+            (sampler::Kind::Drums, true) => self.drums.note_on(pitch, velocity),
+            (sampler::Kind::Drums, false) => self.drums.note_off(pitch),
+        }
+    }
+
+    fn builtin_release_all(&mut self) {
+        match self.kind {
+            sampler::Kind::Synth => self.synth.release_all(),
+            sampler::Kind::Sampler => self.sampler.release_all(),
+            sampler::Kind::Drums => self.drums.release_all(),
+        }
+    }
+
+    /// Adds its built-in instrument's sound for one stretch of the block.
+    fn builtin_process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        match self.kind {
+            sampler::Kind::Synth => self.synth.process(left, right),
+            sampler::Kind::Sampler => self.sampler.process(left, right),
+            sampler::Kind::Drums => self.drums.process(left, right),
+        }
+    }
+
     fn monitoring(&self) -> bool {
         // An instrument track hears live notes when armed (or set to In); an audio track
         // needs an input too.
@@ -1216,6 +1305,9 @@ pub fn new(config: Config) -> (Engine, Controller) {
             midi: Vec::with_capacity(config.clips_per_track),
             instrument: false,
             synth: synth::Synth::default(),
+            kind: sampler::Kind::Synth,
+            sampler: Box::default(),
+            drums: Box::default(),
             player: None,
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
@@ -1443,7 +1535,7 @@ impl Engine {
     fn release_all_notes(&mut self) {
         for t in &mut self.tracks {
             if t.instrument {
-                t.synth.release_all();
+                t.builtin_release_all();
                 if let Some(p) = &mut t.player {
                     p.release_all();
                 }
@@ -1722,7 +1814,7 @@ impl Engine {
                             }
                             None => {
                                 t.instrument = false;
-                                t.synth.release_all();
+                                t.builtin_release_all();
                             }
                         }
                         self.pdc_dirty = true;
@@ -1740,7 +1832,7 @@ impl Engine {
                             if t.player.is_some() {
                                 live_note(&mut t.live, pitch, true, velocity, &self.status);
                             } else {
-                                t.synth.note_on(pitch, velocity);
+                                t.builtin_note(true, pitch, velocity);
                             }
                         }
                     }
@@ -1751,7 +1843,7 @@ impl Engine {
                         if t.player.is_some() {
                             live_note(&mut t.live, pitch, false, 0.0, &self.status);
                         } else {
-                            t.synth.note_off(pitch);
+                            t.builtin_note(false, pitch, 0.0);
                         }
                     }
                     _ => self.refuse(),
@@ -1860,6 +1952,71 @@ impl Engine {
                         }
                     }
                 }
+                Command::SetInstrumentKind { track, kind } => match self.tracks.get_mut(track) {
+                    Some(t) => {
+                        if t.kind != kind {
+                            t.builtin_release_all();
+                            t.kind = kind;
+                        }
+                    }
+                    None => self.refuse(),
+                },
+                Command::SetSampler { track, settings } => match self.tracks.get_mut(track) {
+                    Some(t) => t.sampler.set(&settings),
+                    None => self.refuse(),
+                },
+                Command::SetSamplerSample { track, sample } => {
+                    let old = match self.tracks.get_mut(track) {
+                        Some(t) => t.sampler.set_sample(sample),
+                        None => {
+                            self.refuse();
+                            sample
+                        }
+                    };
+                    if let Some(old) = old {
+                        self.give_back(old);
+                    }
+                }
+                Command::SetDrumPad {
+                    track,
+                    pad,
+                    settings,
+                } => {
+                    let ok = self
+                        .tracks
+                        .get_mut(track)
+                        .is_some_and(|t| t.drums.set_pad(pad, &settings));
+                    if !ok {
+                        self.refuse();
+                    }
+                }
+                Command::SetDrumPadSample { track, pad, sample } => {
+                    let old = match self.tracks.get_mut(track) {
+                        Some(t) => t.drums.set_sample(pad, sample),
+                        None => Err(sample),
+                    };
+                    let old = old.unwrap_or_else(|s| {
+                        self.refuse();
+                        s
+                    });
+                    if let Some(old) = old {
+                        self.give_back(old);
+                    }
+                }
+                Command::Audition {
+                    track,
+                    pitch,
+                    velocity,
+                } => match self.tracks.get_mut(track) {
+                    Some(t) if t.instrument && pitch < 128 => {
+                        if t.player.is_some() {
+                            live_note(&mut t.live, pitch, velocity > 0.0, velocity, &self.status);
+                        } else {
+                            t.builtin_note(velocity > 0.0, pitch, velocity);
+                        }
+                    }
+                    _ => self.refuse(),
+                },
                 Command::SetMasterEq(eq) => self.master_eq.set(&eq),
                 Command::SetMasterComp(comp) => self.master_comp.set(&comp),
                 Command::SetLimiter(l) => self.limiter.set(&l),
@@ -2018,7 +2175,7 @@ impl Engine {
             let ringing = track.instrument
                 && match &track.player {
                     Some(p) => p.sounding(),
-                    None => track.synth.active(),
+                    None => track.builtin_active(),
                 };
             let audible = allowed && (rolling || monitoring || ringing || fed);
             // Automation, read where the block ends: the ramps below run from its value at the
@@ -2119,16 +2276,18 @@ impl Engine {
                     for e in events.iter() {
                         let at = e.at as usize;
                         if at > pos {
-                            any |= track.synth.process(&mut sl[pos..at], &mut sr[pos..at]);
+                            any |= track.builtin_process(&mut sl[pos..at], &mut sr[pos..at]);
                             pos = at;
                         }
-                        if e.on {
-                            track.synth.note_on(e.pitch, e.velocity);
-                        } else {
-                            track.synth.note_off(e.pitch);
+                        track.builtin_note(e.on, e.pitch, e.velocity);
+                    }
+                    any |= track.builtin_process(&mut sl[pos..], &mut sr[pos..]);
+                    if track.kind == sampler::Kind::Drums {
+                        let hits = track.drums.take_hits();
+                        if hits != 0 {
+                            self.status.track_pads[ti].fetch_or(hits, Ordering::Relaxed);
                         }
                     }
-                    any |= track.synth.process(&mut sl[pos..], &mut sr[pos..]);
                 }
             }
             if monitoring {

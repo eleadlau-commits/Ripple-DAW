@@ -63,6 +63,14 @@ fn main() {
             print(bench::run_long_midi(16, 4800, block, 1000, at));
         }
     }
+    println!(
+        "Drum Rack tracks, 16 pads each, three hits every 1/16 s (all 16 voices busy, stealing):"
+    );
+    for &block in &[32, 128] {
+        for &tracks in &[16, 32] {
+            print(bench::run_drums(tracks, block, 1000));
+        }
+    }
 }
 
 fn print(r: bench::Report) {

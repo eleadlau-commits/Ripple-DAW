@@ -105,6 +105,8 @@ export class NativeLink extends EngineLink {
       this.status.peaks = m.peaks;
       this.status.master = m.master;
       this.status.reductions = m.reductions;
+      this.status.pads = m.pads || [];
+      this.status.padsAt = (this.status.padsAt || 0) + 1;
       this.status.returns = m.returns;
       this.status.masterReductions = m.masterReductions || [0, 0];
       this.status.pdc = m.pdc || 0; // frames the plug-ins' compensated delays add
@@ -140,6 +142,9 @@ export class NativeLink extends EngineLink {
     this.status.playing = true;
     this.send({ type: 'play' });
   }
+
+  // The interface is always running: no audio context to wake.
+  audition(track, pitch, velocity) { this.send({ type: 'audition', track, pitch, velocity }); }
 
   // The interface's inputs are open already (ASIO), lined up for its latency by the app.
   async openInput() {

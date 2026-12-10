@@ -16,6 +16,7 @@ use ripple_engine::devices::{
 };
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::master::LimiterSettings;
+use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
     Clip, Command, Config, Controller, Engine, Envelope, MidiClip, Monitor, Note, Notes, Param,
@@ -384,6 +385,95 @@ pub struct LaunchMidi {
     pub notes: Vec<[f64; 4]>,
 }
 
+/// core/lite.js samplerOf (the media reference stays in the page).
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SamplerJson {
+    pub root: f32,
+    pub transpose: f32,
+    pub fine: f32,
+    pub start: f32,
+    pub end: f32,
+    #[serde(rename = "loop")]
+    pub loop_on: bool,
+    pub loop_start: f32,
+    pub loop_end: f32,
+    pub one_shot: bool,
+    pub amp: Env,
+    pub velocity: f32,
+    pub filter: String,
+    pub cutoff: f32,
+    pub resonance: f32,
+    pub filter_env: f32,
+    pub filter_amp: Env,
+    pub gain: f32,
+    pub pan: f32,
+}
+
+fn filter_kind(name: &str) -> FilterKind {
+    match name {
+        "lowpass" => FilterKind::LowPass,
+        "highpass" => FilterKind::HighPass,
+        _ => FilterKind::Off,
+    }
+}
+
+impl SamplerJson {
+    pub fn settings(&self) -> SamplerSettings {
+        SamplerSettings {
+            root: self.root.clamp(0.0, 127.0) as u8,
+            transpose: self.transpose,
+            fine: self.fine,
+            start: self.start,
+            end: self.end,
+            loop_on: self.loop_on,
+            loop_start: self.loop_start,
+            loop_end: self.loop_end,
+            one_shot: self.one_shot,
+            amp: adsr(&self.amp),
+            velocity: self.velocity,
+            filter: filter_kind(&self.filter),
+            cutoff: self.cutoff,
+            resonance: self.resonance,
+            filter_env: self.filter_env,
+            filter_adsr: adsr(&self.filter_amp),
+            gain_db: self.gain,
+            pan: self.pan,
+        }
+    }
+}
+
+/// One pad of core/lite.js drumsOf.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PadJson {
+    pub gain: f32,
+    pub pan: f32,
+    pub tune: f32,
+    pub amp: Env,
+    pub one_shot: bool,
+    pub choke: u8,
+    pub velocity: f32,
+    pub start: f32,
+    pub end: f32,
+}
+
+impl PadJson {
+    pub fn settings(&self) -> PadSettings {
+        PadSettings {
+            gain_db: self.gain,
+            pan: self.pan,
+            tune: self.tune,
+            amp: adsr(&self.amp),
+            one_shot: self.one_shot,
+            choke: self.choke.min(16),
+            velocity: self.velocity,
+            start: self.start,
+            end: self.end,
+        }
+    }
+}
+
 /// One message from the page: the worklet's protocol, plus plug-ins.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -538,6 +628,33 @@ pub enum Msg {
     Instrument {
         track: usize,
         synth: Option<Synth>,
+        /// Which built-in instrument plays: "synth" (or none), "sampler" or "drums".
+        #[serde(default)]
+        kind: Option<String>,
+    },
+    /// A track's Sampler: its settings, and its sample when that changed (an id from POST
+    /// /sample; -1 for none; left out: keep the one it has).
+    Sampler {
+        track: usize,
+        #[serde(default)]
+        sample: Option<i64>,
+        #[serde(default)]
+        settings: Option<SamplerJson>,
+    },
+    /// One Drum Rack pad (0..16), as `sampler`.
+    Pad {
+        track: usize,
+        pad: usize,
+        #[serde(default)]
+        sample: Option<i64>,
+        #[serde(default)]
+        settings: Option<PadJson>,
+    },
+    /// Plays a note at once, armed or not (velocity 0 lets it go): a click on a pad.
+    Audition {
+        track: usize,
+        pitch: u8,
+        velocity: f32,
     },
     Note {
         track: usize,
@@ -702,6 +819,13 @@ impl Backend {
         self.next_sample += 1;
         self.samples.insert(id, Arc::new(Sample::new(left, right)));
         id
+    }
+
+    /// The audio with id `id` (from [`Backend::add_sample`]); none for -1 or an unknown id.
+    fn sample_of(&self, id: i64) -> Option<Arc<Sample>> {
+        u32::try_from(id)
+            .ok()
+            .and_then(|id| self.samples.get(&id).cloned())
     }
 
     /// Frees what the engine has let go of. Call it often (every UI frame).
@@ -989,9 +1113,63 @@ impl Backend {
                 id: clip,
                 start: frames(start),
             }),
-            Msg::Instrument { track, synth } => self.send(Command::SetInstrument {
+            Msg::Instrument { track, synth, kind } => {
+                let on = synth.is_some();
+                self.send(Command::SetInstrument {
+                    track,
+                    synth: synth.map(|s| s.settings()),
+                });
+                if on {
+                    let kind = match kind.as_deref() {
+                        Some("sampler") => Kind::Sampler,
+                        Some("drums") => Kind::Drums,
+                        _ => Kind::Synth,
+                    };
+                    self.send(Command::SetInstrumentKind { track, kind });
+                }
+            }
+            Msg::Sampler {
                 track,
-                synth: synth.map(|s| s.settings()),
+                sample,
+                settings,
+            } => {
+                if let Some(s) = settings {
+                    self.send(Command::SetSampler {
+                        track,
+                        settings: s.settings(),
+                    });
+                }
+                if let Some(id) = sample {
+                    let sample = self.sample_of(id);
+                    self.send(Command::SetSamplerSample { track, sample });
+                }
+            }
+            Msg::Pad {
+                track,
+                pad,
+                sample,
+                settings,
+            } => {
+                if let Some(s) = settings {
+                    self.send(Command::SetDrumPad {
+                        track,
+                        pad,
+                        settings: s.settings(),
+                    });
+                }
+                if let Some(id) = sample {
+                    let sample = self.sample_of(id);
+                    self.send(Command::SetDrumPadSample { track, pad, sample });
+                }
+            }
+            Msg::Audition {
+                track,
+                pitch,
+                velocity,
+            } => self.send(Command::Audition {
+                track,
+                pitch: pitch.min(127),
+                velocity,
             }),
             Msg::Note {
                 track,
@@ -1241,9 +1419,11 @@ impl Backend {
         let st = self.ctl.status();
         let mut peaks = Vec::with_capacity(self.tracks);
         let mut reductions = Vec::with_capacity(self.tracks);
+        let mut pads = Vec::with_capacity(self.tracks);
         for t in 0..self.tracks {
             peaks.push(st.take_track_peak(t));
             reductions.push(st.take_track_reduction(t));
+            pads.push(st.take_track_pads(t));
         }
         let master = st.take_master_peak();
         let mr = st.take_master_reduction();
@@ -1267,6 +1447,7 @@ impl Backend {
             "master": [master[0], master[1]],
             "peaks": peaks,
             "reductions": reductions,
+            "pads": pads,
             "returns": [st.take_return_peak(0), st.take_return_peak(1)],
             "masterReductions": [mr[0], mr[1]],
             "pdc": st.latency(),

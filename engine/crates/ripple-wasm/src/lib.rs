@@ -14,6 +14,7 @@ use ripple_engine::devices::{
 };
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::master::LimiterSettings;
+use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
     new, Clip, Command, Config, Controller, Engine, Envelope, Input, MidiClip, Monitor, Note,
@@ -52,7 +53,14 @@ struct State {
     scope: Vec<f32>,
     /// Settings for the next `rl_instrument`.
     synth: [f32; 20],
+    /// Settings for the next `rl_sampler` and `rl_pad`.
+    sampler: [f32; SAMPLER_SETTINGS],
+    pad: [f32; PAD_SETTINGS],
 }
+
+/// How many f32 settings `rl_sampler` and `rl_pad` read.
+const SAMPLER_SETTINGS: usize = 24;
+const PAD_SETTINGS: usize = 12;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -187,6 +195,8 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             scope: vec![0.0; ripple_engine::master::SCOPE],
             limiter_reduction: 0.0,
             synth: [0.0; 20],
+            sampler: [0.0; SAMPLER_SETTINGS],
+            pad: [0.0; PAD_SETTINGS],
         })
     });
     0
@@ -1253,6 +1263,178 @@ pub extern "C" fn rl_note_off(track: u32, pitch: u32) -> i32 {
     })
 }
 
+// ---- The Sampler and the Drum Rack ----
+
+/// Which built-in instrument plays a track's notes: 0 the synth, 1 the Sampler, 2 the Drum
+/// Rack (the track must be an instrument track, `rl_instrument`).
+#[no_mangle]
+pub extern "C" fn rl_instrument_kind(track: u32, kind: u32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::SetInstrumentKind {
+                track: track as usize,
+                kind: Kind::from_index(kind),
+            },
+        )
+    })
+}
+
+/// The sample a staging id holds once committed (`Err` with -2 if it isn't ready); -1 for none.
+fn ready(st: &State, sample: i32) -> Result<Option<Arc<Sample>>, i32> {
+    if sample < 0 {
+        return Ok(None);
+    }
+    match st.samples.get(sample as usize) {
+        Some(Slot::Ready(s)) => Ok(Some(s.clone())),
+        _ => Err(-2),
+    }
+}
+
+fn adsr_at(p: &[f32]) -> Adsr {
+    Adsr {
+        attack_ms: p[0],
+        decay_ms: p[1],
+        sustain: p[2],
+        release_ms: p[3],
+    }
+}
+
+/// Where to write the 24 Sampler settings for `rl_sampler`, in this order: root note,
+/// transpose (semitones), fine (cents), start, end (0..1 of the sample), loop on (0/1), loop
+/// start, loop end, one-shot (0/1), amp attack, decay (ms), sustain (0..1), release (ms),
+/// velocity to volume (0..1), filter (0 off, 1 low-pass, 2 high-pass), cutoff (Hz),
+/// resonance, filter envelope (octaves), filter attack, decay, sustain, release, gain (dB), pan.
+#[no_mangle]
+pub extern "C" fn rl_sampler_ptr() -> usize {
+    with(|st| st.sampler.as_mut_ptr() as usize)
+}
+
+/// Gives a track's Sampler the settings written at `rl_sampler_ptr`.
+#[no_mangle]
+pub extern "C" fn rl_sampler(track: u32) -> i32 {
+    with(|st| {
+        let p = st.sampler;
+        let settings = SamplerSettings {
+            root: p[0].clamp(0.0, 127.0) as u8,
+            transpose: p[1],
+            fine: p[2],
+            start: p[3],
+            end: p[4],
+            loop_on: p[5] != 0.0,
+            loop_start: p[6],
+            loop_end: p[7],
+            one_shot: p[8] != 0.0,
+            amp: adsr_at(&p[9..13]),
+            velocity: p[13],
+            filter: FilterKind::from_index(p[14] as u32),
+            cutoff: p[15],
+            resonance: p[16],
+            filter_env: p[17],
+            filter_adsr: adsr_at(&p[18..22]),
+            gain_db: p[22],
+            pan: p[23],
+        };
+        send(
+            st,
+            Command::SetSampler {
+                track: track as usize,
+                settings,
+            },
+        )
+    })
+}
+
+/// Loads a committed sample (an id from `rl_sample_new`) into a track's Sampler, or empties it
+/// (-1). Returns 0, -1 if the queue is full, -2 if the sample isn't ready.
+#[no_mangle]
+pub extern "C" fn rl_sampler_sample(track: u32, sample: i32) -> i32 {
+    with(|st| match ready(st, sample) {
+        Ok(sample) => send(
+            st,
+            Command::SetSamplerSample {
+                track: track as usize,
+                sample,
+            },
+        ),
+        Err(e) => e,
+    })
+}
+
+/// Where to write the 12 pad settings for `rl_pad`, in this order: gain (dB), pan, tune
+/// (semitones), attack, decay (ms), sustain (0..1), release (ms), one-shot (0/1), choke group
+/// (0 none, 1..16), velocity to volume (0..1), start, end (0..1 of the sample).
+#[no_mangle]
+pub extern "C" fn rl_pad_ptr() -> usize {
+    with(|st| st.pad.as_mut_ptr() as usize)
+}
+
+/// Gives Drum Rack pad `pad` (0..16, notes 36..52) of a track the settings at `rl_pad_ptr`.
+#[no_mangle]
+pub extern "C" fn rl_pad(track: u32, pad: u32) -> i32 {
+    with(|st| {
+        let p = st.pad;
+        let settings = PadSettings {
+            gain_db: p[0],
+            pan: p[1],
+            tune: p[2],
+            amp: adsr_at(&p[3..7]),
+            one_shot: p[7] != 0.0,
+            choke: p[8].clamp(0.0, 16.0) as u8,
+            velocity: p[9],
+            start: p[10],
+            end: p[11],
+        };
+        send(
+            st,
+            Command::SetDrumPad {
+                track: track as usize,
+                pad: pad as usize,
+                settings,
+            },
+        )
+    })
+}
+
+/// Loads a committed sample into a Drum Rack pad, or empties it (-1). Returns as
+/// `rl_sampler_sample`.
+#[no_mangle]
+pub extern "C" fn rl_pad_sample(track: u32, pad: u32, sample: i32) -> i32 {
+    with(|st| match ready(st, sample) {
+        Ok(sample) => send(
+            st,
+            Command::SetDrumPadSample {
+                track: track as usize,
+                pad: pad as usize,
+                sample,
+            },
+        ),
+        Err(e) => e,
+    })
+}
+
+/// Plays a note on a track's instrument at once, armed or not (velocity 0 lets it go): a click
+/// on a pad.
+#[no_mangle]
+pub extern "C" fn rl_audition(track: u32, pitch: u32, velocity: f32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::Audition {
+                track: track as usize,
+                pitch: pitch.min(127) as u8,
+                velocity,
+            },
+        )
+    })
+}
+
+/// The Drum Rack pads a track started since the last read, one bit a pad (bit 0: note 36).
+#[no_mangle]
+pub extern "C" fn rl_track_pads(track: u32) -> u32 {
+    with(|st| st.ctl.status().take_track_pads(track as usize))
+}
+
 // ---- Warping (in a worker, not on the audio thread; no rl_init needed) ----
 
 thread_local! {
@@ -1459,6 +1641,47 @@ mod tests {
         assert_eq!(rl_launch_stop(3, 0.0), 0);
         assert_eq!(rl_back_to_arrangement(), 0);
         rl_process(128);
+        // A Drum Rack on track 3: a pad from a staged sample, auditioned; it lights.
+        assert_eq!(rl_instrument(3), 0);
+        assert_eq!(rl_instrument_kind(3, 2), 0);
+        let kick = rl_sample_new(4800);
+        assert_eq!(rl_pad_sample(3, 0, kick as i32), -2, "not committed yet");
+        for ch in 0..2 {
+            // SAFETY: the staging buffer has 4800 frames.
+            unsafe { std::slice::from_raw_parts_mut(rl_sample_ptr(kick, ch) as *mut f32, 4800) }
+                .fill(0.5);
+        }
+        assert_eq!(rl_sample_commit(kick), 0);
+        assert_eq!(rl_pad_sample(3, 0, kick as i32), 0);
+        // SAFETY: 12 settings at rl_pad_ptr.
+        let p = unsafe { std::slice::from_raw_parts_mut(rl_pad_ptr() as *mut f32, 12) };
+        p.copy_from_slice(&[
+            0.0, 0.0, 0.0, 0.1, 1000.0, 1.0, 60.0, 1.0, 0.0, 0.5, 0.0, 1.0,
+        ]);
+        assert_eq!(rl_pad(3, 0), 0);
+        rl_stop();
+        rl_track_peak(3);
+        assert_eq!(rl_audition(3, 36, 1.0), 0);
+        rl_process(128);
+        rl_process(128);
+        assert!(rl_track_peak(3) > 0.1, "the pad played");
+        assert_eq!(rl_track_pads(3), 1);
+        // The Sampler on the same track.
+        assert_eq!(rl_instrument_kind(3, 1), 0);
+        // SAFETY: 24 settings at rl_sampler_ptr.
+        let p = unsafe { std::slice::from_raw_parts_mut(rl_sampler_ptr() as *mut f32, 24) };
+        p.copy_from_slice(&[
+            60.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 500.0, 1.0, 200.0, 0.5, 1.0, 8000.0,
+            0.2, 0.0, 1.0, 400.0, 0.0, 300.0, 0.0, 0.0,
+        ]);
+        assert_eq!(rl_sampler(3), 0);
+        assert_eq!(rl_sampler_sample(3, kick as i32), 0);
+        assert_eq!(rl_audition(3, 67, 1.0), 0);
+        rl_process(128);
+        rl_process(128);
+        assert!(rl_track_peak(3) > 0.1, "the sampler played");
+        assert_eq!(rl_sampler_sample(3, -1), 0);
+        assert_eq!(rl_pad_sample(3, 0, -1), 0);
 
         // Warping: twice as long.
         // SAFETY: rl_warp_in gives two channels of 4800 frames.

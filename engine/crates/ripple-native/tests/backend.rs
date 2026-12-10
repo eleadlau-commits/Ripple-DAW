@@ -343,3 +343,51 @@ fn a_launched_clip_loops_until_back_to_arrangement() {
     engine.process(&mut l, &mut r);
     b.collect();
 }
+
+#[test]
+fn a_drum_rack_and_a_sampler_play_from_the_pages_messages() {
+    let (mut b, mut engine) = Backend::new(config(256));
+    let id = b.add_sample(vec![0.5; 4800], vec![0.5; 4800]);
+    let synth = json!({ "osc1": "saw", "osc2": "saw", "cutoff": 2000, "amp": { "attack": 5, "decay": 200, "sustain": 0.7, "release": 300 }, "filter": { "attack": 5, "decay": 300, "sustain": 0.3, "release": 300 }, "gain": -6 });
+    let pad = json!({ "media": "m1", "name": "Kick", "gain": 0, "pan": 0, "tune": 0, "amp": { "attack": 0.1, "decay": 1000, "sustain": 1, "release": 60 }, "oneShot": true, "choke": 0, "velocity": 0.5, "start": 0, "end": 1 });
+    for m in [
+        json!({ "type": "instrument", "track": 1, "synth": synth, "kind": "drums" }),
+        json!({ "type": "pad", "track": 1, "pad": 0, "sample": id, "settings": pad }),
+        json!({ "type": "pad", "track": 1, "pad": 3, "settings": pad }),
+        json!({ "type": "pad", "track": 1, "pad": 99, "sample": id }),
+        json!({ "type": "audition", "track": 1, "pitch": 36, "velocity": 1 }),
+    ] {
+        assert!(b.handle(msg(m)).is_none());
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    // The track's fader ramps up over the first block.
+    engine.process(&mut l, &mut r);
+    engine.process(&mut l, &mut r);
+    assert!(l[100] > 0.1, "the pad played: {}", l[100]);
+    let s = b.status();
+    assert_eq!(s["pads"][1], 1, "pad 1 lit");
+    assert!(s["peaks"][1].as_f64().unwrap() > 0.1);
+    // The Sampler: settings, a sample, a key an octave up; then emptied.
+    let sampler = json!({ "media": "m1", "root": 60, "transpose": 0, "fine": 0, "start": 0, "end": 1, "loop": false, "loopStart": 0, "loopEnd": 1, "oneShot": false, "amp": { "attack": 1, "decay": 500, "sustain": 1, "release": 200 }, "velocity": 0.5, "filter": "lowpass", "cutoff": 8000, "resonance": 0.2, "filterEnv": 1, "filterAmp": { "attack": 1, "decay": 400, "sustain": 0, "release": 300 }, "gain": 0, "pan": 0 });
+    for m in [
+        json!({ "type": "instrument", "track": 1, "synth": synth, "kind": "sampler" }),
+        json!({ "type": "sampler", "track": 1, "sample": id, "settings": sampler }),
+        json!({ "type": "audition", "track": 1, "pitch": 72, "velocity": 1 }),
+    ] {
+        b.handle(msg(m));
+    }
+    engine.process(&mut l, &mut r);
+    assert!(
+        b.status()["peaks"][1].as_f64().unwrap() > 0.1,
+        "the sampler played"
+    );
+    b.handle(msg(
+        json!({ "type": "audition", "track": 1, "pitch": 72, "velocity": 0 }),
+    ));
+    b.handle(msg(json!({ "type": "sampler", "track": 1, "sample": -1 })));
+    b.handle(msg(
+        json!({ "type": "pad", "track": 1, "pad": 0, "sample": -1 }),
+    ));
+    engine.process(&mut l, &mut r);
+    b.collect();
+}

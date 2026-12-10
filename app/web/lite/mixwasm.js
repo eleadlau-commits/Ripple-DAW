@@ -46,15 +46,48 @@ export const usesReturns = (tracks, returns) => tracks.some((t) => !t.mute && t.
 
 const WAVE = { sine: 0, triangle: 1, saw: 2, square: 3 };
 
-// A track's instrument: synthOf(...) settings, or null for an audio track.
-export function applyInstrument(w, lane, x) {
+// A track's instrument: synthOf(...) settings, or null for an audio track; `kind` picks which
+// built-in instrument plays its notes ('synth', 'sampler' or 'drums').
+const KIND = { synth: 0, sampler: 1, drums: 2 };
+export function applyInstrument(w, lane, x, kind = 'synth') {
   if (!x) return w.rl_instrument_off(lane);
   const p = new Float32Array(w.memory.buffer, w.rl_synth_ptr(), 20);
   p.set([
     WAVE[x.osc1] ?? 2, WAVE[x.osc2] ?? 2, x.semis, x.cents, x.mix, x.sub, x.cutoff, x.resonance, x.filterEnv, x.velocityFilter,
     x.amp.attack, x.amp.decay, x.amp.sustain, x.amp.release, x.filter.attack, x.filter.decay, x.filter.sustain, x.filter.release, x.gain, 0,
   ]);
-  return w.rl_instrument(lane);
+  const r = w.rl_instrument(lane);
+  w.rl_instrument_kind(lane, KIND[kind] ?? 0);
+  return r;
+}
+
+const FILTER = { off: 0, lowpass: 1, highpass: 2 };
+const adsr = (a) => [a.attack, a.decay, a.sustain, a.release];
+
+// A track's Sampler: m = { settings?: samplerOf(...), sample?: the engine's sample id, or -1
+// for none }; what's left out stays as it is.
+export function applySampler(w, lane, m) {
+  const x = m.settings;
+  if (x) {
+    new Float32Array(w.memory.buffer, w.rl_sampler_ptr(), 24).set([
+      x.root, x.transpose, x.fine, x.start, x.end, x.loop ? 1 : 0, x.loopStart, x.loopEnd, x.oneShot ? 1 : 0,
+      ...adsr(x.amp), x.velocity, FILTER[x.filter] ?? 0, x.cutoff, x.resonance, x.filterEnv, ...adsr(x.filterAmp), x.gain, x.pan,
+    ]);
+    w.rl_sampler(lane);
+  }
+  if (m.sample !== undefined) w.rl_sampler_sample(lane, m.sample ?? -1);
+}
+
+// One Drum Rack pad (0..15): m = { settings?: padOf(...), sample? } as applySampler.
+export function applyPad(w, lane, pad, m) {
+  const x = m.settings;
+  if (x) {
+    new Float32Array(w.memory.buffer, w.rl_pad_ptr(), 12).set([
+      x.gain, x.pan, x.tune, ...adsr(x.amp), x.oneShot ? 1 : 0, x.choke, x.velocity, x.start, x.end,
+    ]);
+    w.rl_pad(lane, pad);
+  }
+  if (m.sample !== undefined) w.rl_pad_sample(lane, pad, m.sample ?? -1);
 }
 
 // A MIDI clip. notes: [[start, len, pitch, velocity 0..1], ...], frames from the clip's start.

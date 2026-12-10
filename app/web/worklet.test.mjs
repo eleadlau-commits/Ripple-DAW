@@ -100,4 +100,43 @@ assert.equal(t.dropped, 0);
   q.process([], o);
 }
 
+// A Drum Rack on track 3: a pad from a sample, hit by a MIDI clip and by an audition; the
+// status says which pads played.
+{
+  const kick = new Float32Array(4800).map((_, i) => Math.sin(i / 10) * Math.exp(-i / 1500));
+  p.port.onmessage({ data: { type: 'sample', ref: 11, left: kick, right: kick.slice() } });
+  const kid = p.port.posted.find((m) => m.type === 'sample' && m.ref === 11).id;
+  p.port.onmessage({ data: { type: 'clear' } });
+  const synth = { osc1: 'saw', osc2: 'saw', semis: 0, cents: 7, mix: 0.5, sub: 0, cutoff: 2400, resonance: 0.2, filterEnv: 2, velocityFilter: 1, amp: { attack: 3, decay: 300, sustain: 0.7, release: 250 }, filter: { attack: 2, decay: 400, sustain: 0.2, release: 300 }, gain: -12 };
+  const pad = { gain: 0, pan: 0, tune: 0, amp: { attack: 0.1, decay: 1000, sustain: 1, release: 60 }, oneShot: true, choke: 0, velocity: 0.6, start: 0, end: 1 };
+  p.port.onmessage({ data: { type: 'instrument', track: 3, synth, kind: 'drums' } });
+  p.port.onmessage({ data: { type: 'pad', track: 3, pad: 1, sample: kid, settings: pad } });
+  p.port.onmessage({ data: { type: 'midi', track: 3, clip: 9, start: 0, len: 48000, notes: [[64, 4800, 37, 1]] } });
+  p.port.onmessage({ data: { type: 'seek', frame: 0 } });
+  const from = p.port.posted.length;
+  let peak = 0;
+  for (let i = 0; i < 8; i++) { p.process([], out); for (const x of out[0][0]) peak = Math.max(peak, Math.abs(x)); }
+  assert.ok(peak > 0.2, `the drum hit rendered: ${peak}`);
+  const st = p.port.posted.slice(from).find((m) => m.type === 'status').s;
+  const tracks = (st.length - 12) / 3;
+  assert.equal(tracks, 4);
+  assert.ok(st[12 + 3] > 0.2, 'track 3 metered');
+  assert.equal(st[12 + 2 * tracks + 3], 2, 'pad 1 lit');
+  p.port.onmessage({ data: { type: 'stop' } });
+  for (let i = 0; i < 40; i++) p.process([], out);
+  p.port.onmessage({ data: { type: 'audition', track: 3, pitch: 37, velocity: 1 } });
+  peak = 0;
+  for (let i = 0; i < 4; i++) { p.process([], out); for (const x of out[0][0]) peak = Math.max(peak, Math.abs(x)); }
+  assert.ok(peak > 0.2, `an audition plays while stopped: ${peak}`);
+  // The Sampler on the same track.
+  const sampler = { root: 60, transpose: 0, fine: 0, start: 0, end: 1, loop: false, loopStart: 0, loopEnd: 1, oneShot: true, amp: { attack: 1, decay: 500, sustain: 1, release: 200 }, velocity: 0, filter: 'off', cutoff: 8000, resonance: 0.2, filterEnv: 0, filterAmp: { attack: 1, decay: 400, sustain: 0, release: 300 }, gain: 0, pan: 0 };
+  p.port.onmessage({ data: { type: 'instrument', track: 3, synth, kind: 'sampler' } });
+  p.port.onmessage({ data: { type: 'sampler', track: 3, sample: kid, settings: sampler } });
+  for (let i = 0; i < 40; i++) p.process([], out);
+  p.port.onmessage({ data: { type: 'audition', track: 3, pitch: 72, velocity: 1 } });
+  peak = 0;
+  for (let i = 0; i < 4; i++) { p.process([], out); for (const x of out[0][0]) peak = Math.max(peak, Math.abs(x)); }
+  assert.ok(peak > 0.2, `the sampler plays: ${peak}`);
+}
+
 console.log('worklet: ok');
