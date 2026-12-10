@@ -340,8 +340,13 @@ const shot = process.argv[3];
     await page.waitForFunction(() => document.querySelectorAll('#head-rows .head[hidden]').length === 2);
     await page.click('#head-rows .head:not([hidden]) >> nth=1 >> .name'); // lane 3, under the folded group
     await page.waitForFunction(() => ripple.ui.lane === 3);
-    await page.waitForSelector('#devices .device.comp .route select');
-    await page.locator('#devices .device.comp .route select').selectOption({ label: '2 ' + (await page.evaluate(() => ripple.song.tracks()[1].name)) });
+    // The panel may draw itself again while the choice is made: choose until it holds.
+    const keyName = '2 ' + (await page.evaluate(() => ripple.song.tracks()[1].name));
+    for (let i = 0; i < 10 && !(await page.evaluate(() => ripple.song.tracks()[3].sidechain.comp === 1)); i++) {
+      await page.waitForSelector('#devices .device.comp .route select');
+      await page.locator('#devices .device.comp .route select').first().selectOption({ label: keyName }).catch(() => {});
+      await page.waitForTimeout(300);
+    }
     await page.waitForFunction(() => ripple.song.tracks()[3].sidechain.comp === 1);
     // Undo the sidechain, the fold and the group, one step at a time (each lands before the next).
     for (const done of [() => ripple.song.tracks()[3].sidechain.comp == null, () => !ripple.song.tracks()[0].folded, () => !ripple.song.tracks()[0].group]) {
