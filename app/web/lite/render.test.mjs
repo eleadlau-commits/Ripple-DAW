@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { render, renderTo, toTarget, analyse, encode, normalize, peakOf } from './render.js';
+import { render, renderTo, toTarget, masterPass, masterOff, analyse, encode, normalize, peakOf } from './render.js';
 
 const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
 const flat = (n, v) => ({ left: new Float32Array(n).fill(v), right: new Float32Array(n).fill(v) });
@@ -135,7 +135,30 @@ test('a LUFS target drives the limiter until the song measures it, true peak und
   const asMixed = renderTo(wasm, job, { kind: 'none' });
   assert.ok(Math.abs(asMixed.lufs - before.lufs) < 1e-3);
   // Through another renderer that answers later (the desktop engine): the same passes.
-  const later = await toTarget((masterFx) => new Promise((ok) => setTimeout(() => ok(render(wasm, { ...job, masterFx })), 1)), wasm, job.masterFx, { kind: 'lufs', lufs: -14, truePeak: -1 });
+  let renders = 0;
+  const later = await toTarget((masterFx, p, gain) => { renders++; return new Promise((ok) => setTimeout(() => ok(render(wasm, { ...job, masterFx, master: gain ?? job.master })), 1)); }, wasm, job.masterFx, { kind: 'lufs', lufs: -14, truePeak: -1 });
   assert.equal(later.passes, out.passes);
+  assert.ok(out.passes > 1, 'took more than one pass');
+  assert.equal(renders, 1, 'the song is rendered once, whatever the passes');
   assert.ok(Math.abs(later.lufs - out.lufs) < 1e-6);
+});
+
+test('the master chain on a pre-master render matches a full render', async () => {
+  const { masterOf } = await import('../../../core/lite.js');
+  const n = 48000;
+  const tone = new Float32Array(n).map((_, i) => 0.6 * Math.sin((2 * Math.PI * 220 * i) / 48000));
+  const masterFx = masterOf({ master: { comp: { on: true, threshold: -20 }, limiter: { on: true, gain: 6, ceiling: -2 } } });
+  const job = {
+    tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false }],
+    samples: [{ left: tone, right: tone }],
+    clips: [{ track: 0, sample: 0, start: 0, offset: 0, len: n, gain: 1, fadeIn: 0, fadeOut: 0 }],
+    master: 0.8, masterFx, start: 0, end: n,
+  };
+  const full = render(wasm, job);
+  const pre = render(wasm, { ...job, masterFx: masterOff(masterFx), master: 1 });
+  const out = masterPass(wasm, pre, masterFx, 0.8);
+  let worst = 0;
+  for (let i = 0; i < n; i++) worst = Math.max(worst, Math.abs(full.left[i] - out.left[i]), Math.abs(full.right[i] - out.right[i]));
+  assert.ok(worst < 1e-5, `differs by ${worst}`);
+  assert.ok(Math.abs(analyse(wasm, full.left, full.right).lufs - out.lufs) < 1e-3);
 });
