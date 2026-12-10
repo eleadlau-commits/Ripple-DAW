@@ -1,7 +1,8 @@
 // Opens Ripple Workspace as the desktop app would (window.__RIPPLE_NATIVE__ and window.ipc), with a
 // stand-in for the native engine, and checks the page drives it: the sample song's audio goes
 // up as raw samples, clips and play go out as messages, status comes back and moves the
-// playhead, takes come down, and plug-in requests get their answers.
+// playhead, takes come down, plug-in requests get their answers, and the app's own MIDI input
+// is told which tracks to play and its notes are recorded (Web MIDI staying out of it).
 // Usage: serve the repo root on :8765, then node scripts/check-native.cjs [url]
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
@@ -69,7 +70,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     };
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), returns: [0, 0], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0 } });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), returns: [0, 0], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0 }, midi: { devices: 1 } });
     }, 33);
   });
   try {
@@ -145,6 +146,37 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.equal(r.renders, 1, 'rendered once');
     const ex = await page.evaluate(() => ripple.lastExport);
     assert.ok(ex.bytes > 48000 * 4, JSON.stringify(ex));
+
+    // MIDI: the app opens the keyboards itself. Arming an instrument track tells it which
+    // tracks they play (Web MIDI is never asked for); notes it played come back and recording
+    // writes them into a clip where they landed.
+    await page.evaluate(() => { window.__midiAsked = 0; navigator.requestMIDIAccess = async () => { window.__midiAsked++; throw new Error('no'); }; });
+    await page.keyboard.press('Escape');
+    await page.click('.head >> nth=4 >> .name');
+    await page.keyboard.press('Control+Shift+M');
+    await page.waitForFunction(() => !!ripple.song.tracks()[4].instrument);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Home');
+    await page.keyboard.press('a');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'miditargets' && m.tracks.join() === '4'), null, { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector('#midi-status').textContent === 'MIDI 1');
+    await page.keyboard.press('r');
+    await page.waitForFunction(() => ripple.engine.position() > 24000, null, { timeout: 5000 });
+    await page.evaluate(() => {
+      const t = ripple.engine.position() / 48000;
+      window.__ripple({ type: 'midiin', pitch: 64, velocity: 100, t });
+      window.__ripple({ type: 'midiin', pitch: 64, velocity: 0, t: t + 0.25 });
+    });
+    const before = await page.evaluate(() => ripple.song.midiClips().length);
+    await page.keyboard.press('Space');
+    await page.waitForFunction((n) => ripple.song.midiClips().length === n + 1, before, { timeout: 5000 });
+    const recorded = await page.evaluate(() => ripple.song.midiClips().find((c) => c.name === 'Recorded').notes);
+    assert.equal(recorded.length, 1, 'the note played was recorded');
+    assert.equal(recorded[0].p, 64);
+    assert.equal(await page.evaluate(() => window.__midiAsked), 0, 'Web MIDI stays out of it');
+    assert.ok(!(await page.evaluate(() => window.__sent.some((m) => m.type === 'note' && m.pitch === 64))), 'nothing doubled through the page');
+    await page.keyboard.press('a');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'miditargets' && m.tracks.length === 0), null, { timeout: 5000 });
 
     // Audio: the header shows the latency; the dialog changes the buffer size.
     await page.waitForFunction(() => document.querySelector('#audio').textContent === '6.1 ms');

@@ -90,6 +90,12 @@ const midi = createMidiInput({
   },
 });
 
+// Desktop app: its own MIDI input plays the armed instrument tracks; notes come back for recording.
+if (engine.native) {
+  engine.onMidiIn = (m) => midi.nativeNote(m.pitch, m.velocity, m.t);
+  engine.onStatus(() => midi.syncTargets());
+}
+
 function openRoll(id) {
   document.body.classList.add('roll-open');
   $('roll').hidden = false;

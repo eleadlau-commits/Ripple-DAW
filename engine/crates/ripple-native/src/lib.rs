@@ -8,6 +8,7 @@
 //! never touches it.
 
 pub mod audio;
+pub mod midi;
 pub use ripple_vst3;
 
 use ripple_engine::devices::{
@@ -548,6 +549,10 @@ pub enum Msg {
         id: u32,
         points: Vec<[f64; 2]>,
     },
+    /// The tracks a MIDI keyboard plays (the armed instrument tracks), for native MIDI input.
+    Miditargets {
+        tracks: Vec<usize>,
+    },
 }
 
 fn one() -> f32 {
@@ -595,6 +600,8 @@ pub struct Backend {
     max_block: usize,
     /// How its plug-ins run: in real time, or offline for an export's engine.
     mode: ripple_vst3::Mode,
+    /// The tracks native MIDI input plays, one bit each ([`midi::targets_mask`]).
+    midi_targets: Arc<std::sync::atomic::AtomicU64>,
     /// Where plug-ins are looked for.
     pub folders: Vec<PathBuf>,
     takes: Vec<Recording>,
@@ -619,6 +626,7 @@ impl Backend {
             modules: HashMap::new(),
             max_block,
             mode: ripple_vst3::Mode::Realtime,
+            midi_targets: Default::default(),
             folders: ripple_vst3::standard_folders(),
             takes: Vec::new(),
             spectrum: None,
@@ -974,6 +982,10 @@ impl Backend {
                     envelope,
                 });
             }
+            Msg::Miditargets { tracks } => self.midi_targets.store(
+                midi::targets_mask(&tracks),
+                std::sync::atomic::Ordering::Relaxed,
+            ),
             Msg::State { track, slot } => {
                 let state = self.plugins.get(&(track, slot)).map(|p| p.state());
                 return Some(
@@ -1122,6 +1134,16 @@ impl Backend {
         engine.process(&mut l, &mut r);
         b.collect();
         (b, engine)
+    }
+
+    /// The engine's timed live-note input, for native MIDI ([`midi::MidiInputs`]); once.
+    pub fn live_input(&mut self) -> Option<ripple_engine::LiveInput> {
+        self.ctl.live_input()
+    }
+
+    /// The tracks native MIDI plays, as the page last said (`miditargets`).
+    pub fn midi_targets(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.midi_targets.clone()
     }
 
     /// How its plug-ins run: offline for an export's engine ([`Backend::offline`]).

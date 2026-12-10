@@ -1145,6 +1145,113 @@ fn a_player_gets_timeline_and_live_notes_in_place_of_the_synth() {
 }
 
 #[test]
+fn timed_live_notes_land_on_their_frames() {
+    let (mut e, mut c) = small();
+    let mut live = c.live_input().expect("a live input");
+    assert!(c.live_input().is_none(), "handed out once");
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    let (p, notes, _) = probe(0.0);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Instrument,
+        plugin: Some(p),
+    })
+    .unwrap();
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: true,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert_eq!(e.clock(), 64);
+    let note = |pitch, velocity, at| LiveNote {
+        track: 0,
+        pitch,
+        velocity,
+        at,
+    };
+    // Two blocks ahead, on their frames; one already late lands at the next block's start.
+    assert!(live.send(note(60, 0.5, 164)));
+    assert!(live.send(note(60, 0.0, 214)));
+    assert!(live.send(note(61, 0.7, 10)));
+    for _ in 0..4 {
+        run(&mut e, 64);
+    }
+    let got: Vec<(u64, bool, u8)> = notes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(t, n)| (*t, n.on, n.pitch))
+        .collect();
+    assert_eq!(got, vec![(64, true, 61), (164, true, 60), (214, false, 60)]);
+    // The clock runs while the transport is stopped, and on through blocks of any size.
+    assert_eq!(e.clock(), 320);
+    run(&mut e, 100);
+    assert_eq!(e.clock(), 420);
+    // Not listening: a note-on is dropped, a note-off still arrives. An audio track refuses.
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: false,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    notes.lock().unwrap().clear();
+    live.send(note(62, 0.5, 500));
+    live.send(note(61, 0.0, 500));
+    live.send(LiveNote {
+        track: 2,
+        ..note(62, 0.5, 500)
+    });
+    run(&mut e, 128);
+    let got: Vec<(u64, bool, u8)> = notes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(t, n)| (*t, n.on, n.pitch))
+        .collect();
+    assert_eq!(got, vec![(500, false, 61)]);
+    assert_eq!(c.status().refused(), 1);
+}
+
+#[test]
+fn the_synth_starts_a_timed_live_note_on_its_frame() {
+    let (mut e, mut c) = small();
+    let mut live = c.live_input().unwrap();
+    c.send(Command::SetInstrument {
+        track: 1,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    c.send(Command::SetTrackArm {
+        track: 1,
+        arm: true,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    live.send(LiveNote {
+        track: 1,
+        pitch: 69,
+        velocity: 1.0,
+        at: 64 + 40,
+    });
+    let (l, _) = run(&mut e, 64);
+    assert!(l[..40].iter().all(|x| *x == 0.0), "silent before its frame");
+    assert!(l[41..].iter().any(|x| x.abs() > 1e-4), "sounding after it");
+}
+
+#[test]
+fn live_offsets() {
+    assert_eq!(live_offset(110, 100, 64), Some(10));
+    assert_eq!(live_offset(90, 100, 64), Some(0), "late: at the start");
+    assert_eq!(live_offset(163, 100, 64), Some(63));
+    assert_eq!(live_offset(164, 100, 64), None, "the next block's");
+}
+
+#[test]
 fn a_plugin_for_a_missing_slot_is_refused_and_handed_back() {
     let (mut e, mut c) = small();
     let (p, _, _) = probe(0.0);

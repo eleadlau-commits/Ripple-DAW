@@ -349,6 +349,45 @@ pub enum Slot {
 const EVENTS: usize = 1024;
 /// The most live notes one track can take between two blocks.
 const LIVE: usize = 128;
+/// The most timed live notes ([`LiveInput`]) waiting between two blocks, all tracks together.
+pub const LIVE_QUEUE: usize = 1024;
+
+/// A note played live on another thread (a native MIDI input), stamped with the frame of the
+/// engine's clock ([`Engine::clock`]) it is to be heard on. One already past is heard at the
+/// start of the next block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveNote {
+    pub track: usize,
+    pub pitch: u8,
+    /// 0..1; zero ends the note.
+    pub velocity: f32,
+    pub at: u64,
+}
+
+/// Sends timed live notes to the engine from a thread of their own (a MIDI input), through a
+/// queue of their own, so they never wait on the controller. From [`Controller::live_input`].
+pub struct LiveInput {
+    tx: rtrb::Producer<LiveNote>,
+    status: Arc<Status>,
+}
+
+impl LiveInput {
+    /// Queues a note; false (and counted as refused) when the queue is full.
+    pub fn send(&mut self, note: LiveNote) -> bool {
+        if self.tx.push(note).is_ok() {
+            true
+        } else {
+            self.status.refused.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+impl std::fmt::Debug for LiveInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveInput")
+    }
+}
 
 /// A stretch of a sample placed on a track's timeline.
 #[derive(Debug, Clone)]
@@ -785,6 +824,8 @@ pub struct Controller {
     takes: Vec<Option<Take>>,
     finished: Vec<Take>,
     record_offset: u64,
+    /// The live-note queue's sending half, until [`Controller::live_input`] hands it out.
+    live: Option<rtrb::Producer<LiveNote>>,
 }
 
 /// A command the queue had no room for; try again after the next block.
@@ -792,6 +833,15 @@ pub struct Controller {
 pub struct QueueFull(pub Command);
 
 impl Controller {
+    /// The sender for timed live notes (a native MIDI input on its own thread); handed out
+    /// once.
+    pub fn live_input(&mut self) -> Option<LiveInput> {
+        Some(LiveInput {
+            tx: self.live.take()?,
+            status: self.status.clone(),
+        })
+    }
+
     pub fn send(&mut self, command: Command) -> Result<(), QueueFull> {
         let command = match command {
             Command::AddClip { track, clip } => Command::AddClip {
@@ -915,6 +965,8 @@ struct Track {
     pdc: dsp::Delay,
     /// Live notes for the player, heard at the start of the next block.
     live: Vec<NoteEvent>,
+    /// Timed live notes ([`LiveNote`]): the engine clock's frame each is heard on.
+    timed: Vec<(u64, NoteEvent)>,
     /// Automation, by `Param::index`.
     auto: [Option<Arc<Envelope>>; 2 + RETURNS],
     /// The devices' automation, by `DeviceParam::code` (boxed: cold).
@@ -1102,6 +1154,10 @@ pub struct Engine {
     counting: u64,
     rec_chunks: rtrb::Producer<RecordChunk>,
     rec_data: rtrb::Producer<f32>,
+    /// Timed live notes from a [`LiveInput`].
+    live_in: rtrb::Consumer<LiveNote>,
+    /// Frames made since the engine started (see [`Engine::clock`]).
+    clock: u64,
 }
 
 /// Makes the two halves of an engine.
@@ -1114,6 +1170,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
     let (chunk_tx, chunk_rx) =
         rtrb::RingBuffer::new(config.record_buffer / config.max_block.max(1) + config.tracks * 4);
     let (data_tx, data_rx) = rtrb::RingBuffer::new(config.record_buffer * 2);
+    let (live_tx, live_rx) = rtrb::RingBuffer::new(LIVE_QUEUE);
     let tracks = (0..config.tracks)
         .map(|_| Track {
             gain: 1.0,
@@ -1139,6 +1196,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             player: None,
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
+            timed: Vec::with_capacity(LIVE),
             auto: Default::default(),
             device_auto: Default::default(),
             base: Default::default(),
@@ -1190,6 +1248,8 @@ pub fn new(config: Config) -> (Engine, Controller) {
         counting: 0,
         rec_chunks: chunk_tx,
         rec_data: data_tx,
+        live_in: live_rx,
+        clock: 0,
     };
     (
         engine,
@@ -1202,6 +1262,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             takes: (0..config.tracks).map(|_| None).collect(),
             finished: Vec::new(),
             record_offset: 0,
+            live: Some(live_tx),
         },
     )
 }
@@ -1209,6 +1270,22 @@ pub fn new(config: Config) -> (Engine, Controller) {
 impl Engine {
     pub fn config(&self) -> Config {
         self.config
+    }
+
+    /// Frames made since the engine started, whatever the transport does: the clock
+    /// [`LiveNote`]s are stamped with. The next block starts on this frame.
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// Where the transport is on the timeline, frames (as of the last block).
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Whether the transport rolls: playing, past any count-in.
+    pub fn rolling(&self) -> bool {
+        self.playing && self.counting == 0
     }
 
     /// Fills `left` and `right` (same length) with the next block of the mix. Real-time safe.
@@ -1279,6 +1356,7 @@ impl Engine {
                 &mut left[done..done + len],
                 &mut right[done..done + len],
             );
+            self.clock += len as u64;
             done += len;
             if let (true, Some((a, b))) = (self.playing && self.counting == 0, self.loop_range) {
                 if self.position == b {
@@ -1307,6 +1385,37 @@ impl Engine {
         }
     }
 
+    /// Files the timed live notes that came in under their tracks. A note-on is heard only on
+    /// a track that is listening, as with [`Command::NoteOn`].
+    fn take_live_notes(&mut self) {
+        while let Ok(n) = self.live_in.pop() {
+            match self.tracks.get_mut(n.track) {
+                Some(t) if t.instrument && n.pitch < 128 => {
+                    let on = n.velocity > 0.0;
+                    if on && !t.monitoring() {
+                        continue;
+                    }
+                    if t.timed.len() < LIVE {
+                        t.timed.push((
+                            n.at,
+                            NoteEvent {
+                                at: 0,
+                                on,
+                                pitch: n.pitch,
+                                velocity: if on { n.velocity.min(1.0) } else { 0.0 },
+                            },
+                        ));
+                    } else {
+                        self.status.refused.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                _ => {
+                    self.status.refused.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     fn release_all_notes(&mut self) {
         for t in &mut self.tracks {
             if t.instrument {
@@ -1331,6 +1440,7 @@ impl Engine {
     }
 
     fn apply_commands(&mut self) {
+        self.take_live_notes();
         while let Ok(command) = self.commands.pop() {
             match command {
                 Command::Play => {
@@ -1915,6 +2025,19 @@ impl Engine {
                         }
                     }
                 }
+                // Timed live notes due in this block, on their frames (late ones at its start).
+                if !track.timed.is_empty() {
+                    let clock = self.clock;
+                    track.timed.retain(|&(at, e)| {
+                        let Some(offset) = live_offset(at, clock, n) else {
+                            return true;
+                        };
+                        if events.len() < EVENTS {
+                            events.push(NoteEvent { at: offset, ..e });
+                        }
+                        false
+                    });
+                }
                 // In time order; at the same frame a note ends before one starts.
                 events.sort_unstable_by_key(|e| (e.at, e.on));
                 if let Some(p) = &mut track.player {
@@ -2117,6 +2240,16 @@ fn plugin_points(env: &Envelope, from: u64, n: usize, last: f32) -> [Option<f32>
     let first = (start != last).then_some(start);
     let tail = (n > 1 && end != first.unwrap_or(last)).then_some(end);
     [first, tail]
+}
+
+/// Where in the block of `n` frames starting on clock frame `clock` a live note stamped `at`
+/// lands: its offset, 0 if it is late, or `None` if it is for a later block.
+fn live_offset(at: u64, clock: u64, n: usize) -> Option<u32> {
+    if at >= clock + n as u64 {
+        None
+    } else {
+        Some(at.saturating_sub(clock) as u32)
+    }
 }
 
 /// Queues a live note for a track's player; counts it as refused when the queue is full.

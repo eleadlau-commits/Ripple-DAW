@@ -8,8 +8,8 @@ use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings}
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::synth::SynthSettings;
 use ripple_engine::{
-    new, Clip, Command, Config, Envelope, Input, MidiClip, Monitor, Note, NoteEvent, Notes, Param,
-    Plugin, Sample, Slot, TrackInput, Transport,
+    new, Clip, Command, Config, Envelope, Input, LiveNote, MidiClip, Monitor, Note, NoteEvent,
+    Notes, Param, Plugin, Sample, Slot, TrackInput, Transport,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -119,6 +119,7 @@ fn process_never_allocates_or_frees() {
     let mut left = vec![0.0f32; 512];
     let mut right = vec![0.0f32; 512];
     let mut total = 0;
+    let mut live = ctl.live_input().unwrap();
 
     for round in 0..200u32 {
         let track = (round % 8) as usize;
@@ -467,6 +468,17 @@ fn process_never_allocates_or_frees() {
             })
             .unwrap();
             ctl.send(Command::SetRecording(round % 90 != 0)).unwrap();
+        }
+        // Timed live notes (a native MIDI input): ahead, late, on synth and player tracks, to a
+        // missing track; enough some rounds to fill a track's queue.
+        let clock = engine.clock();
+        for i in 0..[2u64, 3, 150][round as usize % 3] {
+            live.send(LiveNote {
+                track: [6, 7, 9][(round as usize + i as usize) % 3],
+                pitch: ((round as u64 + i) % 90) as u8,
+                velocity: if i % 2 == 0 { 0.6 } else { 0.0 },
+                at: (clock + i * 37).saturating_sub(100),
+            });
         }
         // Odd block sizes, including one larger than max_block.
         let n = [128, 64, 512, 1, 333][round as usize % 5];

@@ -1,6 +1,9 @@
 // Notes played live: a MIDI keyboard (Web MIDI) or the computer keyboard (Ctrl+Shift+K turns it
 // on; laid out like Ableton's: A W S E D F T G Y H U J K O L P are the keys from C, Z and X shift the octave, C and V
 // the velocity). Notes go to every armed instrument track, and are written down while recording.
+// In the desktop app the app opens MIDI keyboards itself and plays them straight into the engine
+// on their frames (engine.nativeMidi()): the page then only says which tracks hear them
+// (syncTargets) and writes down the notes it is told of (nativeNote); Web MIDI stays out of it.
 
 export const COMPUTER_KEYS = 'AWSEDFTGYHUJKOLP';
 
@@ -35,6 +38,7 @@ export function createMidiInput({ engine, targets, now, onChange = () => {} }) {
   const state = { computer: false, octave: 60, velocity: 100, devices: 0 };
   const held = new Map(); // pitch → lanes it was sent to
   let recording = null; // { events: [] }
+  const nativeMidi = () => !!engine.nativeMidi?.();
 
   function on(p, v) {
     if (held.has(p)) off(p);
@@ -54,6 +58,7 @@ export function createMidiInput({ engine, targets, now, onChange = () => {} }) {
 
   let access = null;
   async function connect() {
+    if (nativeMidi()) { syncTargets(); return null; }
     if (access || !navigator.requestMIDIAccess) return access;
     try {
       access = await navigator.requestMIDIAccess();
@@ -65,6 +70,7 @@ export function createMidiInput({ engine, targets, now, onChange = () => {} }) {
       for (const input of access.inputs.values()) {
         n++;
         input.onmidimessage = (m) => {
+          if (nativeMidi()) return; // the app plays the keyboard itself: don't double it
           const [status, d1, d2] = m.data;
           const kind = status & 0xf0;
           if (kind === 0x90 && d2 > 0) on(d1, d2);
@@ -95,9 +101,26 @@ export function createMidiInput({ engine, targets, now, onChange = () => {} }) {
     return true;
   }
 
+  // Desktop app: tells it which tracks its MIDI input plays, and shows its keyboards. Cheap;
+  // call it with each status.
+  function syncTargets() {
+    if (!nativeMidi()) return;
+    engine.midiTargets(targets());
+    const n = engine.status?.midi?.devices || 0;
+    if (n !== state.devices) { state.devices = n; onChange(state); }
+  }
+
+  // A note the app played from its own MIDI input (velocity 0..127, 0 an off; t: seconds on
+  // the time scale where it landed): written down while recording.
+  function nativeNote(p, v, t) {
+    recording?.events.push({ p, v, t });
+  }
+
   return {
     state,
     connect,
+    syncTargets,
+    nativeNote,
     key,
     noteOn: on,
     noteOff: off,

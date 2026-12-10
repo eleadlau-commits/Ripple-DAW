@@ -259,3 +259,52 @@ fn an_export_runs_its_plug_ins_offline() {
     drop(b);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_midi_plays_the_armed_tracks_on_its_frames() {
+    use ripple_native::audio::{ClockPoint, Shared};
+    use ripple_native::midi::{MidiInputs, StampMap};
+    use std::sync::{Arc, Mutex};
+    let (mut b, mut engine) = Backend::new(config(256));
+    let synth = json!({ "osc1": "saw", "osc2": "square", "semis": 0, "cents": 7, "mix": 0.5, "sub": 0, "cutoff": 2000, "resonance": 0.2, "filterEnv": 0.5, "velocityFilter": 0.3, "amp": { "attack": 1, "decay": 200, "sustain": 0.7, "release": 300 }, "filter": { "attack": 5, "decay": 300, "sustain": 0.3, "release": 300 }, "gain": -6 });
+    b.handle(msg(
+        json!({ "type": "instrument", "track": 2, "synth": synth }),
+    ));
+    b.handle(msg(json!({ "type": "arm", "track": 2, "on": true })));
+    // The page says which tracks hear the keyboard; this message is in the list it may send.
+    b.handle(msg(json!({ "type": "miditargets", "tracks": [2] })));
+    let clock = Arc::new(Shared::default());
+    let heard: Arc<Mutex<Vec<(u8, u8, f64)>>> = Default::default();
+    let h = heard.clone();
+    let inputs = MidiInputs::new(
+        b.live_input().expect("the live input"),
+        b.midi_targets(),
+        clock.clone(),
+        Box::new(move |p, v, t| h.lock().unwrap().push((p, v, t))),
+    );
+    assert!(b.live_input().is_none(), "handed out once");
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    engine.process(&mut l, &mut r);
+    // The callback for the block at engine frame 256 began at 1 s.
+    clock.clock.publish(ClockPoint {
+        frame: engine.clock(),
+        ns: 1_000_000_000,
+        block: 256,
+        position: 0,
+        rolling: false,
+    });
+    // A note played 2 ms into that block (96 frames): heard a block later, 96 frames into it.
+    let mut map = StampMap::default();
+    inputs.feed(&mut map, 2_000, 1_002_000_000, &[0x90, 69, 127]);
+    engine.process(&mut l, &mut r);
+    assert!(l.iter().all(|x| *x == 0.0), "not yet");
+    engine.process(&mut l, &mut r);
+    assert!(l[..96].iter().all(|x| *x == 0.0), "silent before its frame");
+    assert!(l[100..].iter().any(|x| x.abs() > 1e-4), "sounding after it");
+    assert_eq!(heard.lock().unwrap()[0].0, 69);
+    // A controller is not a note; an off ends it.
+    inputs.feed(&mut map, 3_000, 1_003_000_000, &[0xb0, 1, 2]);
+    inputs.feed(&mut map, 4_000, 1_004_000_000, &[0x80, 69, 0]);
+    assert_eq!(heard.lock().unwrap().len(), 2);
+    assert_eq!(heard.lock().unwrap()[1].1, 0);
+}
