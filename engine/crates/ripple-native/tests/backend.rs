@@ -186,3 +186,76 @@ fn an_offline_render_starts_on_time_whatever_the_plugins_delay() {
     let hits: Vec<usize> = (0..l.len()).filter(|&i| l[i].abs() > 1e-6).collect();
     assert_eq!(hits, [500]);
 }
+
+/// Builds the test plug-in (crates/ripple-testplug) as a .vst3 bundle; returns its path.
+fn test_plugin() -> (std::path::PathBuf, String) {
+    use std::path::PathBuf;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let ok = std::process::Command::new(cargo)
+        .current_dir(&root)
+        .args(["build", "-q", "-p", "ripple-testplug"])
+        .status()
+        .expect("cargo runs")
+        .success();
+    assert!(ok, "the test plug-in builds");
+    let (lib, arch, ext) = if cfg!(windows) {
+        ("ripple_testplug.dll", "x86_64-win", "vst3")
+    } else if cfg!(target_os = "macos") {
+        ("libripple_testplug.dylib", "MacOS", "")
+    } else {
+        ("libripple_testplug.so", "x86_64-linux", "so")
+    };
+    let built = root.join("target/debug").join(lib);
+    let dir = std::env::temp_dir().join(format!("ripple-native-test-{}", std::process::id()));
+    let contents = dir.join("Test Gain.vst3/Contents").join(arch);
+    std::fs::create_dir_all(&contents).unwrap();
+    let mut dest = contents.join("Test Gain");
+    if !ext.is_empty() {
+        dest.set_extension(ext);
+    }
+    std::fs::copy(&built, &dest).unwrap();
+    let found = ripple_native::ripple_vst3::find(std::slice::from_ref(&dir));
+    let path = found[0].to_str().unwrap().to_string();
+    (dir, path)
+}
+
+#[test]
+fn an_export_runs_its_plug_ins_offline() {
+    let (dir, path) = test_plugin();
+    let (mut b, mut live) = Backend::new(config(256));
+    assert_eq!(b.mode(), ripple_native::ripple_vst3::Mode::Realtime);
+    let id = b.add_sample(vec![0.5; 48_000], vec![0.5; 48_000]);
+    let song = || {
+        vec![
+            msg(
+                json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 48_000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+            ),
+            msg(json!({ "type": "plugin", "track": 0, "slot": 0, "path": path })),
+        ]
+    };
+    for m in song() {
+        b.handle(m);
+    }
+    b.handle(msg(json!({ "type": "play" })));
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..4 {
+        live.process(&mut l, &mut r);
+    }
+    let centre = 0.5f32.sqrt();
+    assert!((l[100] - 0.5 * centre).abs() < 1e-4, "live: {}", l[100]);
+    // The export's engine: the test plug-in adds 1 when it runs offline.
+    let (export, mut engine) = b.offline(song(), 0);
+    assert_eq!(export.mode(), ripple_native::ripple_vst3::Mode::Offline);
+    let (l, _) = ripple_native::render(&mut engine, 2048, |_| {});
+    assert!(
+        (l[1000] - (0.5 + 1.0) * centre).abs() < 1e-4,
+        "offline: {}",
+        l[1000]
+    );
+    drop(engine);
+    drop(export);
+    drop(live);
+    drop(b);
+    let _ = std::fs::remove_dir_all(dir);
+}

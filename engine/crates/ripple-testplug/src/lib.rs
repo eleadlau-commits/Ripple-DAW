@@ -1,8 +1,8 @@
 //! A VST3 plug-in for testing Ripple's host, built from the `vst3` crate's gain example
 //! (MIT or Apache-2.0, coupler-rs/vst3-rs). It multiplies its input by its Gain parameter (ramping
 //! through each block's points, sample-accurately, as hosts expect), adds
-//! 0.1 for every note-on in a block (so tests can hear notes arrive), and keeps the gain as its
-//! state. Not shipped.
+//! 0.1 for every note-on in a block (so tests can hear notes arrive), adds 1 when it is run
+//! offline (so tests can hear the process mode), and keeps the gain as its state. Not shipped.
 
 #![allow(non_upper_case_globals)]
 // The VST3 enum types differ between Windows and other systems, so casts that are no-ops here
@@ -350,6 +350,9 @@ impl IAudioProcessorTrait for GainProcessor {
             }
         }
 
+        if process_data.processMode == ProcessModes_::kOffline as i32 {
+            dc += 1.0;
+        }
         let num_samples = process_data.numSamples as usize;
 
         if process_data.numInputs != 1 || process_data.numOutputs != 1 {

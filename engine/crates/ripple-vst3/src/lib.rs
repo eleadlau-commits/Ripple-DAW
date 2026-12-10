@@ -205,13 +205,26 @@ impl Module {
         out
     }
 
-    /// Makes a plug-in of class `cid`, ready to process up to `max_block` frames at a time.
+    /// Makes a plug-in of class `cid`, ready to process up to `max_block` frames at a time,
+    /// in real time (playing live).
     pub fn instantiate(
         self: &Arc<Self>,
         cid: &[u8; 16],
         max_block: usize,
     ) -> Result<(Vst3, Processor), Error> {
-        unsafe { make(self, cid, max_block) }
+        self.instantiate_in(cid, max_block, Mode::Realtime)
+    }
+
+    /// As [`Module::instantiate`], in `mode`: [`Mode::Offline`] for an export, so plug-ins
+    /// that render better given the time (oversampling, finer reverbs, samplers that stream
+    /// from disk) do.
+    pub fn instantiate_in(
+        self: &Arc<Self>,
+        cid: &[u8; 16],
+        max_block: usize,
+        mode: Mode,
+    ) -> Result<(Vst3, Processor), Error> {
+        unsafe { make(self, cid, max_block, mode) }
     }
 }
 
@@ -232,6 +245,24 @@ impl Drop for Module {
                 }
                 drop(lib);
             }
+        }
+    }
+}
+
+/// How a plug-in is run: as the song plays, or rendered as fast as it goes (an export).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Realtime,
+    Offline,
+}
+
+impl Mode {
+    /// VST3's process mode.
+    fn vst3(self) -> i32 {
+        match self {
+            Mode::Realtime => ProcessModes_::kRealtime as i32,
+            Mode::Offline => ProcessModes_::kOffline as i32,
         }
     }
 }
@@ -545,6 +576,8 @@ pub struct Processor {
     release: bool,
     /// The delay it reports adding, frames: read once, when it switches on.
     latency: u32,
+    /// VST3's process mode, as it was set up.
+    mode: i32,
 }
 
 // SAFETY: the processor is used by one thread at a time (made and dropped on the control side,
@@ -708,7 +741,7 @@ impl Processor {
                 .map_or(std::ptr::null_mut(), |r| r.as_ptr())
         };
         let mut data = ProcessData {
-            processMode: ProcessModes_::kRealtime as i32,
+            processMode: self.mode,
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
             numSamples: n as i32,
             numInputs: self.in_bufs.len() as i32,
@@ -746,6 +779,7 @@ unsafe fn make(
     module: &Arc<Module>,
     cid: &[u8; 16],
     max_block: usize,
+    mode: Mode,
 ) -> Result<(Vst3, Processor), Error> {
     let factory = module.factory();
     let info = module
@@ -891,7 +925,7 @@ unsafe fn make(
     let out_bufs = buffers(&mut outputs);
 
     let mut setup = ProcessSetup {
-        processMode: ProcessModes_::kRealtime as i32,
+        processMode: mode.vst3(),
         symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
         maxSamplesPerBlock: max_block as i32,
         sampleRate: SAMPLE_RATE as f64,
@@ -922,6 +956,7 @@ unsafe fn make(
         held: [false; 128],
         release: false,
         latency,
+        mode: mode.vst3(),
     };
     Ok((Vst3 { core, info }, proc))
 }

@@ -40,7 +40,7 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static A: Counting = Counting;
-use ripple_vst3::{find, split_state, Module};
+use ripple_vst3::{find, split_state, Mode, Module};
 use std::path::PathBuf;
 use std::process::Command as Run;
 
@@ -287,6 +287,22 @@ fn automation_ramps_inside_blocks_without_allocating() {
         .fold(0.0f32, f32::max);
     assert!(biggest < 1e-3, "no steps: the biggest is {biggest}");
     drop(ctl);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_export_runs_plug_ins_offline() {
+    let dir = bundle();
+    let module = Module::load(&find(std::slice::from_ref(&dir))[0]).unwrap();
+    let cid = module.classes()[0].cid;
+    // The test plug-in adds 1 when it runs offline.
+    for (mode, add) in [(Mode::Realtime, 0.0), (Mode::Offline, 1.0)] {
+        let (ctl, mut proc) = module.instantiate_in(&cid, 64, mode).unwrap();
+        let (mut l, mut r) = (vec![0.25f32; 64], vec![0.25f32; 64]);
+        proc.process(&stopped(), &[], &mut l, &mut r);
+        assert!((l[10] - (0.25 + add)).abs() < 1e-6, "{mode:?}: {}", l[10]);
+        drop((ctl, proc));
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
