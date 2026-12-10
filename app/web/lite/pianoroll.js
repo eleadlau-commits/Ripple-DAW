@@ -1,40 +1,79 @@
 // The piano roll: edits one MIDI clip's notes in the bottom panel (double-click a MIDI clip; Esc
-// goes back to the devices). Click empty space to draw a note and drag to set its length; drag a
-// note to move it, its right edge to resize it; double-click or Delete removes. Arrow keys move
-// the selection (a semitone or a grid step; Shift: an octave or a beat), Ctrl+A selects all,
-// Ctrl+D duplicates, Alt+drag up or down sets velocity. Every edit is one undo step.
+// goes back to the devices). Laid out like Ableton's: a bar of tools on top, the keys and notes,
+// and the velocity lane underneath.
+//
+// Mouse: drag empty space to select with a box (Shift adds), double-click it to add a note, or
+// turn on Draw (B) to draw notes and drag their length. Drag a note to move it, its right edge to
+// resize, Alt+drag up and down for velocity; Shift-click adds to the selection; in Draw mode a
+// click on a note removes it. Drag a bar in the
+// velocity lane to change that note, or the whole selection by the same amount.
+//
+// Keys (also in the command palette): arrows move the selection (up and down a semitone, or a
+// scale degree in scale mode; Shift an octave; left and right a grid step; Shift+left and right
+// change the length), Alt+up and down velocity, Ctrl+U quantise (Ctrl+Shift+U its settings),
+// Ctrl+D duplicate, Ctrl+L legato, Ctrl+E split at the grid, Ctrl+J join, Alt+R reverse, Alt+I
+// invert, Alt+F fold, Alt+Shift+F fold to scale, Alt+K scale mode, Ctrl+A select all, Delete.
+// Every edit is one undo step; the maths is in notes.js.
 
 import * as L from '../../../core/lite.js';
+import * as N from './notes.js';
+import { Commands, keyName } from './commands.js';
 
 const KEYS_W = 52;
 const RULER = 18;
 const ROW = 11;
 const EDGE = 6;
+const VEL_H = 64;
 const BLACK = new Set([1, 3, 6, 8, 10]);
 const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const GRIDS = [4, 2, 1, 0.5, 0.25, 0.125, 0.0625, 1 / 3, 1 / 6, 1 / 12];
+const Q_KEY = 'ripple-lite:quantize';
 
 export const noteName = (p) => `${NAMES[p % 12]}${Math.floor(p / 12) - 1}`;
+export { snapBeat, shift } from './notes.js';
 
-// Pure helpers, tested on their own.
-export const snapBeat = (t, grid) => Math.round(t / grid) * grid;
+// "1/16", "1/8T", "1 bar" for a grid in beats.
+export function gridName(g) {
+  if (g >= 4) return `${g / 4} bar`;
+  const n = Math.round(4 / g);
+  if ((n & (n - 1)) === 0) return `1/${n}`;
+  return `1/${(n / 3) * 2}T`;
+}
 
-// Notes moved by dt beats and dp semitones, kept on the keyboard and after zero.
-export function shift(notes, ids, dt, dp) {
-  return notes.map((n, i) => (ids.has(i) ? { ...n, t: Math.max(0, n.t + dt), p: Math.max(0, Math.min(127, n.p + dp)) } : n));
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function options(select, list) {
+  select.replaceChildren(...list.map(([value, label]) => { const o = el('option', null, label); o.value = String(value); return o; }));
 }
 
 export function createPianoRoll({ root, song, change, ui, onClose }) {
-  const canvas = document.createElement('canvas');
-  canvas.className = 'roll-canvas';
-  root.replaceChildren(canvas);
+  // ---- The panel: tool bar, canvas, quantise settings ----
+  const bar = el('div', 'roll-bar');
+  const body = el('div', 'roll-body');
+  const canvas = el('canvas', 'roll-canvas');
+  body.append(canvas);
+  const pop = el('div', 'roll-pop');
+  pop.hidden = true;
+  root.replaceChildren(bar, body, pop);
   const g = canvas.getContext('2d');
-  const st = { id: null, notes: [], sel: new Set(), grid: 0.25, top: 84, drag: null, focus: false, lastLen: 0.25 };
+
+  let q = { grid: 0, amount: 100, start: true, end: false }; // grid 0: the roll's grid
+  try { q = { ...q, ...JSON.parse(localStorage.getItem(Q_KEY) || '{}') }; } catch { /* defaults */ }
+
+  const st = { id: null, notes: [], sel: new Set(), grid: 0.25, scroll: 40, drag: null, focus: false, lastLen: 0.25, draw: false, fold: null, hint: null };
 
   const clip = () => L.midiClipsOf(song.world, song.roomId).find((c) => c.id === st.id);
   const beat = () => 60 / song.tempo().bpm;
+  const scale = () => L.scaleOf(clip()?.scale);
+  const rows = () => N.rowsOf(st.notes, st.fold, scale());
 
   function size() {
-    const r = root.getBoundingClientRect();
+    const r = body.getBoundingClientRect();
     const d = devicePixelRatio;
     canvas.width = Math.max(1, r.width * d);
     canvas.height = Math.max(1, r.height * d);
@@ -43,20 +82,40 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     return r;
   }
 
-  // Geometry: the clip's span in beats, from its offset, fills the width.
-  function geo() {
+  // Geometry: the clip's span in beats, from its offset, fills the width; the rows (all of them,
+  // or folded) fill the height above the velocity lane.
+  function geo(list = rows()) {
     const c = clip();
     const W = canvas.width / devicePixelRatio, H = canvas.height / devicePixelRatio;
     const beats = c ? c.len / beat() : 4;
     const from = c ? c.offset : 0;
     const ppb = (W - KEYS_W - 8) / Math.max(1, beats);
+    const bottom = Math.max(RULER + ROW, H - VEL_H);
+    const index = new Map(list.map((p, i) => [p, i]));
+    const row = (y) => Math.max(0, Math.min(list.length - 1, Math.floor((y - RULER) / ROW) + st.scroll));
     return {
-      W, H, from, beats, ppb,
+      W, H, from, beats, ppb, bottom, rows: list, index, row,
       x: (t) => KEYS_W + (t - from) * ppb,
       t: (x) => from + (x - KEYS_W) / ppb,
-      y: (p) => RULER + (st.top - p) * ROW,
-      p: (y) => Math.floor(st.top - (y - RULER) / ROW) + 1,
+      y: (p) => (index.has(p) ? RULER + (index.get(p) - st.scroll) * ROW : null),
+      p: (y) => list[row(y)],
     };
+  }
+
+  function clampScroll(k = geo()) {
+    const visible = Math.floor((k.bottom - RULER) / ROW);
+    st.scroll = Math.max(0, Math.min(Math.max(0, k.rows.length - visible), st.scroll));
+  }
+
+  // Scrolls the notes (or middle C) into view: centred when they fit, else the highest near the top.
+  function home() {
+    const k = geo();
+    const ps = st.notes.length ? st.notes.map((n) => n.p) : [60, 72];
+    const row = (p) => { const i = k.rows.findIndex((r) => r <= p); return i < 0 ? k.rows.length - 1 : i; };
+    const top = row(Math.max(...ps)), low = row(Math.min(...ps));
+    const visible = Math.floor((k.bottom - RULER) / ROW);
+    st.scroll = low - top + 1 <= visible ? Math.round((top + low - visible + 1) / 2) : top - 2;
+    clampScroll(k);
   }
 
   function open(id) {
@@ -65,11 +124,10 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     const c = clip();
     if (!c) return;
     st.notes = c.notes.map((n) => ({ ...n }));
-    // Show the notes, or middle C, a little below the top.
-    const hi = st.notes.length ? Math.max(...st.notes.map((n) => n.p)) : 72;
-    st.top = Math.min(127, hi + 4);
     st.focus = true;
     size();
+    home();
+    syncBar();
     draw();
   }
 
@@ -82,8 +140,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       const picked = [...st.sel].map((i) => st.notes[i]).filter(Boolean);
       st.notes = c.notes.map((n) => ({ ...n }));
       const same = (a, b) => a.p === b.p && Math.abs(a.t - b.t) < 1e-9;
-      st.sel = new Set(st.notes.map((n, i) => (picked.some((q) => same(n, q)) ? i : -1)).filter((i) => i >= 0));
+      st.sel = new Set(st.notes.map((n, i) => (picked.some((x) => same(n, x)) ? i : -1)).filter((i) => i >= 0));
     }
+    syncBar();
     draw();
   }
 
@@ -92,101 +151,235 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     change(label, (w) => L.updateMidi(w, st.id, { notes }));
   }
 
+  // Applies a pure edit to the selection (all notes when nothing is selected) as one undo step.
+  function edit(label, f) {
+    if (!st.notes.length) return;
+    const out = f(st.notes, st.sel);
+    if (Array.isArray(out)) st.notes = out;
+    else { st.notes = out.notes; st.sel = out.ids; }
+    commit(label);
+    draw();
+  }
+
+  function setScale(changes) {
+    const s = { ...scale(), ...changes };
+    change(s.on !== scale().on ? (s.on ? 'Scale on' : 'Scale off') : 'Scale', (w) => L.updateMidi(w, st.id, { scale: s }));
+  }
+
+  function setFold(f) {
+    st.fold = st.fold === f ? null : f;
+    if (st.fold === 'scale' && !scale().on) setScale({ on: true });
+    home();
+    syncBar();
+    draw();
+  }
+
+  const qGrid = () => q.grid || st.grid;
+  function quantise() {
+    edit('Quantise', (n, s) => N.quantize(n, s, { grid: qGrid(), amount: q.amount / 100, start: q.start, end: q.end }));
+  }
+
   function hit(x, y) {
     const k = geo();
+    if (y >= k.bottom) return null;
     for (let i = st.notes.length - 1; i >= 0; i--) {
       const n = st.notes[i];
-      const x0 = k.x(n.t), x1 = k.x(n.t + n.d), y0 = k.y(n.p);
+      const y0 = k.y(n.p);
+      if (y0 == null) continue;
+      const x0 = k.x(n.t), x1 = k.x(n.t + n.d);
       if (x >= x0 && x <= x1 && y >= y0 && y < y0 + ROW) return { i, edge: x1 - x <= EDGE && x1 - x0 > EDGE * 1.5 };
     }
     return null;
   }
 
+  // The velocity bar under x (a selected one first), or null.
+  function hitVel(x) {
+    const k = geo();
+    let best = null;
+    st.notes.forEach((n, i) => {
+      const x0 = k.x(n.t);
+      if (x < x0 - 3 || x > x0 + 6) return;
+      const score = (st.sel.has(i) ? 0 : 100) + Math.abs(x - x0);
+      if (!best || score < best.score) best = { i, score };
+    });
+    return best?.i ?? null;
+  }
+
+  const velFromY = (y, k) => N.clampVel(1 + (126 * (k.H - 6 - y)) / (VEL_H - 14));
+
   function draw() {
     const c = clip();
     const k = geo();
     const d = devicePixelRatio;
+    const sc = scale();
     g.setTransform(d, 0, 0, d, 0, 0);
     g.clearRect(0, 0, k.W, k.H);
     g.fillStyle = '#0d0f14';
     g.fillRect(0, 0, k.W, k.H);
     const color = ui.tracks[c?.lane]?.color || '#46d1e0';
-    // Rows
-    for (let p = st.top; k.y(p) < k.H; p--) {
-      if (p < 0) break;
-      const y = k.y(p);
-      g.fillStyle = BLACK.has(p % 12) ? '#0b0c10' : '#12141a';
+    const folded = !!st.fold;
+    g.save();
+    g.beginPath();
+    g.rect(0, RULER, k.W, k.bottom - RULER);
+    g.clip();
+    // Rows: in scale mode the scale's rows are lit and its root is marked.
+    for (let i = st.scroll; i < k.rows.length; i++) {
+      const p = k.rows[i];
+      const y = RULER + (i - st.scroll) * ROW;
+      if (y > k.bottom) break;
+      const black = BLACK.has(p % 12);
+      const inS = sc.on && N.inScale(p, sc);
+      g.fillStyle = sc.on ? (inS ? '#151922' : '#0a0b0e') : black ? '#0b0c10' : '#12141a';
       g.fillRect(KEYS_W, y, k.W - KEYS_W, ROW);
-      if (p % 12 === 0) { g.fillStyle = '#22262f'; g.fillRect(KEYS_W, y + ROW - 1, k.W - KEYS_W, 1); }
+      if (sc.on && p % 12 === sc.root) { g.fillStyle = 'rgba(70,209,224,0.07)'; g.fillRect(KEYS_W, y, k.W - KEYS_W, ROW); }
+      if (p % 12 === 0 || folded) { g.fillStyle = folded ? '#1a1d25' : '#22262f'; g.fillRect(KEYS_W, y + ROW - 1, k.W - KEYS_W, 1); }
       // Keyboard
-      g.fillStyle = BLACK.has(p % 12) ? '#1d212b' : '#d8dbe3';
+      g.fillStyle = black ? '#1d212b' : '#d8dbe3';
       g.fillRect(0, y, KEYS_W - 2, ROW - 1);
-      if (p % 12 === 0) { g.fillStyle = '#5b6070'; g.font = '9px system-ui'; g.textBaseline = 'middle'; g.fillText(noteName(p), 4, y + ROW / 2); }
+      if (inS) { g.fillStyle = p % 12 === sc.root ? '#46d1e0' : 'rgba(70,209,224,0.55)'; g.fillRect(KEYS_W - 5, y, 3, ROW - 1); }
+      if (p % 12 === 0 || folded) {
+        g.fillStyle = black ? '#9aa0b0' : '#5b6070';
+        g.font = '9px system-ui';
+        g.textBaseline = 'middle';
+        g.fillText(noteName(p), 4, y + ROW / 2);
+      }
     }
     // Grid
     const tempo = song.tempo();
-    for (let t = Math.ceil(k.from / st.grid) * st.grid; t <= k.from + k.beats + 1e-9; t += st.grid) {
+    for (let t = Math.ceil(k.from / st.grid - 1e-9) * st.grid; t <= k.from + k.beats + 1e-9; t += st.grid) {
       const x = Math.round(k.x(t));
       const onBar = Math.abs(t / tempo.beats - Math.round(t / tempo.beats)) < 1e-6;
       const onBeat = Math.abs(t - Math.round(t)) < 1e-6;
       g.fillStyle = onBar ? 'rgba(255,255,255,0.16)' : onBeat ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.03)';
-      g.fillRect(x, RULER, 1, k.H - RULER);
-      if (onBar) { g.fillStyle = '#8a90a0'; g.font = '600 10px system-ui'; g.textBaseline = 'middle'; g.fillText(String(Math.round(t / tempo.beats) + 1), x + 3, RULER / 2); }
+      g.fillRect(x, RULER, 1, k.bottom - RULER);
     }
+    // Notes
+    st.notes.forEach((n, i) => {
+      const y = k.y(n.p);
+      if (y == null || y + ROW < RULER || y > k.bottom) return;
+      const x0 = k.x(n.t), x1 = Math.max(x0 + 3, k.x(n.t + n.d));
+      const out = sc.on && !N.inScale(n.p, sc);
+      g.globalAlpha = 0.45 + 0.55 * (n.v / 127);
+      g.fillStyle = out ? '#ffb547' : color;
+      g.fillRect(x0 + 0.5, y + 0.5, x1 - x0 - 1, ROW - 1);
+      g.globalAlpha = 1;
+      if (st.sel.has(i)) { g.strokeStyle = '#ffffff'; g.lineWidth = 1.5; g.strokeRect(x0 + 0.75, y + 0.75, x1 - x0 - 1.5, ROW - 1.5); }
+    });
+    // The selection box.
+    const m = st.drag?.kind === 'box' && st.drag.moved ? st.drag : null;
+    if (m) {
+      g.fillStyle = 'rgba(70,209,224,0.10)';
+      g.strokeStyle = 'rgba(70,209,224,0.8)';
+      g.lineWidth = 1;
+      const x = Math.min(m.x0, m.x), y = Math.min(m.y0, m.y);
+      g.fillRect(x, y, Math.abs(m.x - m.x0), Math.abs(m.y - m.y0));
+      g.strokeRect(x + 0.5, y + 0.5, Math.abs(m.x - m.x0), Math.abs(m.y - m.y0));
+    }
+    g.restore();
+    // Ruler
     g.fillStyle = '#0b0c10';
-    g.fillRect(KEYS_W, 0, k.W - KEYS_W, RULER);
+    g.fillRect(0, 0, k.W, RULER);
     for (let t = Math.ceil(k.from); t <= k.from + k.beats; t += 1) {
       const x = Math.round(k.x(t));
       g.fillStyle = t % tempo.beats === 0 ? '#8a90a0' : '#3a4050';
       g.fillRect(x, RULER - (t % tempo.beats === 0 ? 8 : 4), 1, 8);
       if (t % tempo.beats === 0) { g.font = '600 10px system-ui'; g.textBaseline = 'middle'; g.fillText(String(t / tempo.beats + 1), x + 3, RULER / 2 - 1); }
     }
-    // Notes
-    st.notes.forEach((n, i) => {
-      const x0 = k.x(n.t), x1 = Math.max(x0 + 3, k.x(n.t + n.d)), y = k.y(n.p);
-      if (y + ROW < RULER || y > k.H) return;
-      g.globalAlpha = 0.45 + 0.55 * (n.v / 127);
-      g.fillStyle = color;
-      g.fillRect(x0 + 0.5, y + 0.5, x1 - x0 - 1, ROW - 1);
+    // Velocity lane
+    const top = k.bottom;
+    g.fillStyle = '#0b0c10';
+    g.fillRect(0, top, k.W, k.H - top);
+    g.fillStyle = '#22262f';
+    g.fillRect(0, top, k.W, 1);
+    g.fillStyle = 'rgba(255,255,255,0.04)';
+    for (const v of [32, 64, 96]) g.fillRect(KEYS_W, Math.round(k.H - 6 - ((v - 1) * (VEL_H - 14)) / 126), k.W - KEYS_W, 1);
+    g.fillStyle = '#5b6070';
+    g.font = '600 9px system-ui';
+    g.textBaseline = 'middle';
+    g.fillText('VELOCITY', 6, top + 12);
+    const order = st.notes.map((_, i) => i).sort((a, b) => Number(st.sel.has(a)) - Number(st.sel.has(b)));
+    for (const i of order) {
+      const n = st.notes[i];
+      const x = Math.round(k.x(n.t));
+      if (x < KEYS_W - 2 || x > k.W) continue;
+      const h = 1 + ((n.v - 1) * (VEL_H - 14)) / 126;
+      const on = st.sel.has(i);
+      g.fillStyle = on ? '#ffffff' : color;
+      g.globalAlpha = on ? 0.95 : 0.7;
+      g.fillRect(x, k.H - 6 - h, 2, h);
+      g.fillRect(x - 1, k.H - 6 - h - 1, 5, 3);
       g.globalAlpha = 1;
-      if (st.sel.has(i)) { g.strokeStyle = '#ffffff'; g.lineWidth = 1.5; g.strokeRect(x0 + 0.75, y + 0.75, x1 - x0 - 1.5, ROW - 1.5); }
-    });
+    }
     // The playhead, when it is inside the clip.
     if (c) {
-      const pos = (ui.playhead ?? 0);
-      const t = c.offset + (pos - c.at) / beat();
+      const t = c.offset + ((ui.playhead ?? 0) - c.at) / beat();
       if (t >= k.from && t <= k.from + k.beats) { g.fillStyle = '#46d1e0'; g.fillRect(Math.round(k.x(t)), 0, 1.5, k.H); }
     }
-    g.fillStyle = '#8a90a0';
-    g.font = '600 11px system-ui';
-    g.textBaseline = 'middle';
-    g.textAlign = 'right';
-    g.fillText(c ? `${c.name} · grid 1/${Math.round(4 / st.grid)} · Esc closes` : '', k.W - 8, RULER / 2);
-    g.textAlign = 'start';
+    // A readout while dragging (velocity, or the note under a moved note).
+    if (st.hint) {
+      g.font = '600 10px ui-monospace, Consolas, monospace';
+      const w = g.measureText(st.hint.text).width + 10;
+      const x = Math.min(k.W - w - 4, st.hint.x + 12), y = Math.max(RULER + 2, st.hint.y - 22);
+      g.fillStyle = 'rgba(29,33,43,0.95)';
+      g.fillRect(x, y, w, 16);
+      g.fillStyle = '#e8eaf0';
+      g.fillText(st.hint.text, x + 5, y + 8);
+    }
+    syncVelocity();
   }
 
   const local = (e) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
 
+  // A new note at (x, y): on the grid, on the scale in scale mode.
+  function noteAt(x, y) {
+    const k = geo();
+    const sc = scale();
+    let p = k.p(y);
+    if (sc.on) p = N.snapToScale(p, sc);
+    return { p, t: Math.max(k.from, N.snapBeat(k.t(x) - st.grid / 2, st.grid)), d: st.lastLen, v: 100 };
+  }
+
+  // Moves the started notes by dt beats and `drow` rows: semitones, or rows of the fold.
+  function moveBy(start, dt, drow, list) {
+    if (!st.fold) return N.shift(start, st.sel, dt, -drow);
+    const index = new Map(list.map((p, i) => [p, i]));
+    const idx = [...st.sel].map((i) => index.get(start[i].p)).filter((i) => i != null);
+    const r = idx.length ? Math.max(-Math.min(...idx), Math.min(list.length - 1 - Math.max(...idx), drow)) : 0;
+    const moved = N.shift(start, st.sel, dt, 0);
+    return moved.map((n, i) => (st.sel.has(i) && index.has(start[i].p) ? { ...n, p: list[index.get(start[i].p) + r] } : n));
+  }
+
   canvas.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || !clip()) return;
     st.focus = true;
+    closePop();
     const { x, y } = local(e);
     if (x < KEYS_W || y < RULER) return;
     canvas.setPointerCapture(e.pointerId);
     const k = geo();
+    const start = st.notes.map((n) => ({ ...n }));
+    if (y >= k.bottom) {
+      // The velocity lane: one bar, or the selection relatively.
+      const i = hitVel(x);
+      if (i == null) return;
+      if (!st.sel.has(i)) st.sel = new Set([i]);
+      st.drag = { kind: 'vel-lane', x0: x, y0: y, start, i, moved: false, relative: st.sel.size > 1 };
+      draw();
+      return;
+    }
     const h = hit(x, y);
     if (h) {
-      if (e.shiftKey) { if (st.sel.has(h.i)) st.sel.delete(h.i); else st.sel.add(h.i); draw(); return; }
+      if (e.shiftKey && !e.altKey) { if (st.sel.has(h.i)) st.sel.delete(h.i); else st.sel.add(h.i); draw(); return; }
       if (!st.sel.has(h.i)) st.sel = new Set([h.i]);
-      const start = st.notes.map((n) => ({ ...n }));
-      st.drag = { kind: e.altKey ? 'velocity' : h.edge ? 'resize' : 'move', x0: x, y0: y, start, i: h.i, moved: false };
-    } else {
+      st.drag = { kind: e.altKey ? 'velocity' : h.edge ? 'resize' : 'move', x0: x, y0: y, start, i: h.i, moved: false, rows: k.rows, erase: st.draw };
+    } else if (st.draw) {
       // Draw a note, then drag to set its length.
-      const t = Math.max(k.from, snapBeat(k.t(x) - st.grid / 2, st.grid));
-      const n = { p: Math.max(0, Math.min(127, k.p(y))), t, d: st.lastLen, v: 100 };
-      st.notes.push(n);
+      st.notes.push(noteAt(x, y));
       st.sel = new Set([st.notes.length - 1]);
       st.drag = { kind: 'resize', x0: x, y0: y, start: st.notes.map((m) => ({ ...m })), i: st.notes.length - 1, moved: true, made: true };
+    } else {
+      st.drag = { kind: 'box', x0: x, y0: y, x, y, base: e.shiftKey ? new Set(st.sel) : new Set(), moved: false };
+      if (!e.shiftKey) st.sel = new Set();
     }
     draw();
   });
@@ -195,27 +388,45 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     const { x, y } = local(e);
     const d = st.drag;
     if (!d) {
+      const k = geo();
       const h = x >= KEYS_W && y >= RULER ? hit(x, y) : null;
-      canvas.style.cursor = h ? (h.edge ? 'ew-resize' : 'grab') : 'crosshair';
+      const lane = y >= k.bottom && x >= KEYS_W;
+      canvas.style.cursor = lane ? (hitVel(x) != null ? 'ns-resize' : 'default') : h ? (h.edge ? 'ew-resize' : 'grab') : st.draw ? 'crosshair' : 'default';
       return;
     }
     if (!d.moved && Math.hypot(x - d.x0, y - d.y0) < 3) return;
     d.moved = true;
-    const k = geo();
+    const k = geo(d.rows);
     const grid = e.altKey && d.kind !== 'velocity' ? 1 / 64 : st.grid;
-    if (d.kind === 'move') {
-      const dt = snapBeat((x - d.x0) / k.ppb, grid);
-      const dp = Math.round(-(y - d.y0) / ROW);
-      st.notes = shift(d.start, st.sel, dt, dp);
+    st.hint = null;
+    if (d.kind === 'box') {
+      d.x = x;
+      d.y = y;
+      const kk = geo();
+      const t0 = kk.t(d.x0), t1 = kk.t(x);
+      const r0 = kk.row(d.y0), r1 = kk.row(Math.min(y, kk.bottom - 1));
+      const lo = Math.min(r0, r1), hi = Math.max(r0, r1);
+      const pitches = new Set(kk.rows.slice(lo, hi + 1));
+      const box = N.inBox(st.notes, t0, t1, 0, 127);
+      st.sel = new Set([...d.base, ...[...box].filter((i) => pitches.has(st.notes[i].p))]);
+    } else if (d.kind === 'move') {
+      const dt = N.snapBeat((x - d.x0) / k.ppb, grid);
+      const drow = Math.round((y - d.y0) / ROW);
+      st.notes = moveBy(d.start, dt, drow, d.rows);
+      st.hint = { x, y, text: noteName(st.notes[d.i].p) };
     } else if (d.kind === 'resize') {
       const base = d.start[d.i];
-      const end = Math.max(base.t + grid, snapBeat(k.t(x), grid));
+      const end = Math.max(base.t + grid, N.snapBeat(k.t(x), grid));
       const dd = end - (base.t + base.d);
       st.notes = d.start.map((n, i) => (st.sel.has(i) ? { ...n, d: Math.max(grid, n.d + dd) } : n));
       if (d.made) st.notes[d.i].d = Math.max(grid, end - base.t);
+    } else if (d.kind === 'velocity' || (d.kind === 'vel-lane' && d.relative)) {
+      const dv = Math.round(-(y - d.y0) / (d.kind === 'velocity' ? 2 : (VEL_H - 14) / 126));
+      st.notes = N.addVelocity(d.start, st.sel, dv);
+      st.hint = { x, y, text: `vel ${st.notes[d.i].v}` };
     } else {
-      const dv = Math.round(-(y - d.y0) / 2);
-      st.notes = d.start.map((n, i) => (st.sel.has(i) ? { ...n, v: Math.max(1, Math.min(127, n.v + dv)) } : n));
+      st.notes = N.setVelocity(d.start, new Set([d.i]), velFromY(y, k));
+      st.hint = { x, y, text: `vel ${st.notes[d.i].v}` };
     }
     draw();
   });
@@ -223,61 +434,221 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   canvas.addEventListener('pointerup', () => {
     const d = st.drag;
     st.drag = null;
+    st.hint = null;
     if (!d) return;
+    if (d.kind === 'box') { draw(); return; }
     if (d.made) st.lastLen = st.notes[d.i].d;
     if (d.kind === 'resize' && !d.made && d.moved) st.lastLen = st.notes[d.i].d;
     if (d.moved) commit(d.made ? 'Add note' : d.kind === 'move' ? 'Move notes' : d.kind === 'resize' ? 'Note length' : 'Velocity');
+    else if (d.erase) {
+      // Draw mode: a click on a note takes it away.
+      st.notes.splice(d.i, 1);
+      st.sel.clear();
+      commit('Delete note');
+    } else draw();
   });
 
   canvas.addEventListener('dblclick', (e) => {
     const { x, y } = local(e);
+    if (x < KEYS_W || y < RULER || y >= geo().bottom || st.draw) return; // Draw mode: clicks do it
     const h = hit(x, y);
-    if (!h) return;
-    st.notes.splice(h.i, 1);
-    st.sel.clear();
-    commit('Delete note');
+    if (h) {
+      st.notes.splice(h.i, 1);
+      st.sel.clear();
+      commit('Delete note');
+      return;
+    }
+    st.notes.push(noteAt(x, y));
+    st.sel = new Set([st.notes.length - 1]);
+    commit('Add note');
   });
 
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
-    st.top = Math.max(10, Math.min(127, st.top + Math.sign(e.deltaY) * -3));
+    st.scroll += Math.sign(e.deltaY) * 3;
+    clampScroll();
     draw();
   }, { passive: false });
 
+  // ---- The tool bar ----
+
+  const btn = (label, title, onclick, cls = '') => {
+    const b = el('button', `roll-btn ${cls}`, label);
+    b.title = title;
+    b.onclick = () => { onclick(); st.focus = true; };
+    return b;
+  };
+  const name = el('span', 'roll-name');
+  const drawBtn = btn('Draw', 'Draw notes with a click (B)', () => toggleDraw());
+  const gridSel = el('select', 'roll-select');
+  options(gridSel, GRIDS.map((x) => [x, gridName(x)]));
+  gridSel.title = 'Grid (Ctrl+1 narrower, Ctrl+2 wider)';
+  gridSel.onchange = () => { st.grid = Number(gridSel.value); gridSel.blur(); draw(); };
+  const scaleBtn = btn('Scale', 'Scale mode: highlight the scale, snap new notes to it (Alt+K)', () => setScale({ on: !scale().on }));
+  const rootSel = el('select', 'roll-select');
+  options(rootSel, NAMES.map((n, i) => [i, n]));
+  rootSel.title = 'Root';
+  rootSel.onchange = () => { setScale({ root: Number(rootSel.value) }); rootSel.blur(); };
+  const modeSel = el('select', 'roll-select');
+  options(modeSel, Object.entries(L.SCALES).map(([id, s]) => [id, s.name]));
+  modeSel.title = 'Scale';
+  modeSel.onchange = () => { setScale({ mode: modeSel.value }); modeSel.blur(); };
+  const foldBtn = btn('Fold', 'Show only rows with notes (Alt+F)', () => setFold('notes'));
+  const foldScaleBtn = btn('Fold to scale', 'Show only the scale\'s rows (Alt+Shift+F)', () => setFold('scale'));
+  const qBtn = btn('Quantise', 'Quantise the selection, or the whole clip (Ctrl+U)', () => quantise());
+  const qMore = btn('▾', 'Quantise settings (Ctrl+Shift+U)', () => (pop.hidden ? openPop() : closePop()), 'roll-more');
+  const legatoBtn = btn('Legato', 'Each note lasts until the next (Ctrl+L)', () => run('legato'));
+  const revBtn = btn('Reverse', 'Reverse in time (Alt+R)', () => run('reverse'));
+  const invBtn = btn('Invert', 'Turn upside down (Alt+I)', () => run('invert'));
+  const vel = el('input', 'roll-vel');
+  vel.type = 'number';
+  vel.min = '1';
+  vel.max = '127';
+  vel.title = 'The selection\'s velocity (Alt+V); Enter sets it';
+  const velLabel = el('label', 'roll-label', 'Vel');
+  velLabel.append(vel);
+  const group = (...xs) => { const s = el('span', 'roll-group'); s.append(...xs); return s; };
+  bar.append(name, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(legatoBtn, revBtn, invBtn), el('span', 'spacer'), velLabel, el('span', 'roll-hint', 'Esc closes'));
+
+  // Keys typed in the bar's fields stay there; Esc hands the keys back to the roll.
+  bar.addEventListener('keydown', (e) => {
+    if (!e.target.matches('select, input')) return;
+    e.stopPropagation();
+    if (e.key === 'Escape') { e.target.blur(); st.focus = true; }
+  });
+  root.addEventListener('pointerdown', () => { st.focus = true; });
+
+  vel.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const v = Number(vel.value);
+    if (Number.isFinite(v) && vel.value !== '' && st.sel.size) edit('Velocity', (n, s) => N.setVelocity(n, s, v));
+    vel.blur();
+    st.focus = true;
+  });
+
+  function syncVelocity() {
+    if (document.activeElement === vel) return;
+    const v = st.sel.size ? N.velocityOf(st.notes, st.sel) : null;
+    vel.value = v && v.lo === v.hi ? String(v.lo) : '';
+    vel.placeholder = v ? `${v.lo}–${v.hi}` : '—';
+    vel.disabled = !st.sel.size;
+  }
+
+  function syncBar() {
+    const c = clip();
+    const sc = scale();
+    name.textContent = c?.name || '';
+    drawBtn.classList.toggle('on', st.draw);
+    if (!GRIDS.includes(st.grid)) options(gridSel, [...GRIDS, st.grid].sort((a, b) => b - a).map((x) => [x, gridName(x)]));
+    gridSel.value = String(st.grid);
+    scaleBtn.classList.toggle('on', sc.on);
+    rootSel.value = String(sc.root);
+    modeSel.value = sc.mode;
+    rootSel.disabled = modeSel.disabled = !sc.on;
+    foldBtn.classList.toggle('on', st.fold === 'notes');
+    foldScaleBtn.classList.toggle('on', st.fold === 'scale');
+  }
+
+  function toggleDraw() { st.draw = !st.draw; syncBar(); draw(); }
+
+  // ---- Quantise settings ----
+
+  const qGridSel = el('select', 'roll-select');
+  options(qGridSel, [[0, 'Roll grid'], ...[1, 0.5, 0.25, 0.125, 1 / 3, 1 / 6].map((x) => [x, gridName(x)])]);
+  const amount = el('input', 'roll-amount');
+  amount.type = 'range';
+  amount.min = '0';
+  amount.max = '100';
+  amount.step = '5';
+  const amountOut = el('output', 'roll-out');
+  const check = (label) => { const l = el('label', 'roll-check'); const c = el('input'); c.type = 'checkbox'; l.append(c, label); return [l, c]; };
+  const [startL, startC] = check('Start');
+  const [endL, endC] = check('End');
+  const apply = el('button', 'on', 'Quantise');
+  const row = (label, ...xs) => { const r = el('div', 'roll-pop-row'); r.append(el('span', 'roll-label', label), ...xs); return r; };
+  pop.append(el('div', 'roll-pop-title', 'Quantise'), row('Grid', qGridSel), row('Amount', amount, amountOut), row('Moves', startL, endL), apply);
+
+  function readPop() {
+    q = { grid: Number(qGridSel.value), amount: Number(amount.value), start: startC.checked, end: endC.checked };
+    if (!q.start && !q.end) { q.start = true; startC.checked = true; }
+    amountOut.textContent = `${q.amount}%`;
+    try { localStorage.setItem(Q_KEY, JSON.stringify(q)); } catch { /* private mode */ }
+  }
+  for (const x of [qGridSel, amount, startC, endC]) x.addEventListener('input', readPop);
+  function openPop() {
+    qGridSel.value = String(q.grid);
+    amount.value = String(q.amount);
+    amountOut.textContent = `${q.amount}%`;
+    startC.checked = q.start;
+    endC.checked = q.end;
+    const r = qMore.getBoundingClientRect(), rr = root.getBoundingClientRect();
+    pop.style.left = `${Math.max(8, r.right - rr.left - 230)}px`;
+    pop.hidden = false;
+    qGridSel.focus();
+  }
+  function closePop() {
+    if (pop.hidden) return;
+    pop.hidden = true;
+    st.focus = true;
+    if (pop.contains(document.activeElement)) document.activeElement.blur();
+  }
+  apply.onclick = () => { readPop(); closePop(); quantise(); };
+  pop.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') { e.preventDefault(); closePop(); }
+    if (e.key === 'Enter') { e.preventDefault(); readPop(); closePop(); quantise(); }
+  });
+
+  // ---- Commands ----
+
+  const has = () => st.sel.size > 0;
+  const cmds = new Commands();
+  const add = (id, name, keys, run, when) => cmds.add({ id, name, keys, run, when });
+  const arrow = (dir, octave) => {
+    const sc = scale();
+    if (!octave && sc.on) edit('Transpose', (n, s) => N.transposeInScale(n, s, dir, sc));
+    else edit('Transpose', (n, s) => N.transpose(n, s, dir * (octave ? 12 : 1)));
+  };
+  add('up', 'Transpose up (a scale degree in scale mode)', ['ArrowUp'], () => arrow(1, false), has);
+  add('down', 'Transpose down', ['ArrowDown'], () => arrow(-1, false), has);
+  add('octave-up', 'Up an octave', ['Shift+ArrowUp'], () => arrow(1, true), has);
+  add('octave-down', 'Down an octave', ['Shift+ArrowDown'], () => arrow(-1, true), has);
+  add('right', 'Move later by the grid', ['ArrowRight'], () => edit('Move notes', (n, s) => N.shift(n, s, st.grid, 0)), has);
+  add('left', 'Move earlier by the grid', ['ArrowLeft'], () => edit('Move notes', (n, s) => N.shift(n, s, -st.grid, 0)), has);
+  add('longer', 'Longer by the grid', ['Shift+ArrowRight'], () => edit('Note length', (n, s) => N.stretchLength(n, s, st.grid, Math.min(st.grid, N.MIN_LEN * 4))), has);
+  add('shorter', 'Shorter by the grid', ['Shift+ArrowLeft'], () => edit('Note length', (n, s) => N.stretchLength(n, s, -st.grid, Math.min(st.grid, N.MIN_LEN * 4))), has);
+  add('vel-up', 'Velocity up', ['Alt+ArrowUp'], () => edit('Velocity', (n, s) => N.addVelocity(n, s, 8)), has);
+  add('vel-down', 'Velocity down', ['Alt+ArrowDown'], () => edit('Velocity', (n, s) => N.addVelocity(n, s, -8)), has);
+  add('vel-field', 'Type the selection\'s velocity', ['Alt+V'], () => { vel.focus(); vel.select(); }, has);
+  add('quantize', 'Quantise the selection, or the whole clip', ['Ctrl+U'], quantise);
+  add('quantize-settings', 'Quantise settings', ['Ctrl+Shift+U'], openPop);
+  add('duplicate', 'Duplicate notes after the selection', ['Ctrl+D'], () => edit('Duplicate notes', (n, s) => N.duplicate(n, s, st.grid)), has);
+  add('legato', 'Legato: each note lasts until the next', ['Ctrl+L'], () => edit('Legato', N.legato));
+  add('reverse', 'Reverse notes in time', ['Alt+R'], () => edit('Reverse', N.reverse));
+  add('invert', 'Invert notes (upside down)', ['Alt+I'], () => edit('Invert', N.invert));
+  add('split', 'Split notes at the grid', ['Ctrl+E'], () => edit('Split notes', (n, s) => N.split(n, s, st.grid)), has);
+  add('join', 'Join notes of the same pitch', ['Ctrl+J'], () => edit('Join notes', N.join), has);
+  add('select-all', 'Select all notes', ['Ctrl+A'], () => { st.sel = new Set(st.notes.map((_, i) => i)); draw(); });
+  add('delete', 'Delete the selected notes', ['Delete', 'Backspace'], () => edit('Delete notes', (n, s) => ({ notes: n.filter((_, i) => !s.has(i)), ids: new Set() })), has);
+  add('draw-mode', 'Draw mode on or off', ['B'], toggleDraw);
+  add('fold', 'Fold: only rows with notes', ['Alt+F'], () => setFold('notes'));
+  add('fold-scale', 'Fold to scale', ['Alt+Shift+F'], () => setFold('scale'));
+  add('scale', 'Scale mode on or off', ['Alt+K'], () => setScale({ on: !scale().on }));
+  add('grid-narrow', 'Narrower grid', ['Ctrl+1', 'Alt+1'], () => { st.grid = Math.max(1 / 16, st.grid / 2); syncBar(); draw(); });
+  add('grid-wide', 'Wider grid', ['Ctrl+2', 'Alt+2'], () => { st.grid = Math.min(4, st.grid * 2); syncBar(); draw(); });
+  add('close', 'Close the piano roll', ['Escape'], () => onClose());
+
+  function run(id) { if (st.id) cmds.run(id); }
+
   // Keys while the roll has focus; true if used.
   function key(e) {
-    if (!st.id || !st.focus) return false;
-    const k = e.key;
-    if (k === 'Escape') { onClose(); return true; }
-    if ((k === 'Delete' || k === 'Backspace') && st.sel.size) {
-      st.notes = st.notes.filter((_, i) => !st.sel.has(i));
-      st.sel.clear();
-      commit('Delete notes');
-      return true;
-    }
-    if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === 'a') { st.sel = new Set(st.notes.map((_, i) => i)); draw(); return true; }
-    if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === 'd' && st.sel.size) {
-      const picked = st.notes.filter((_, i) => st.sel.has(i));
-      const span = Math.max(...picked.map((n) => n.t + n.d)) - Math.min(...picked.map((n) => n.t));
-      const copies = picked.map((n) => ({ ...n, t: n.t + span }));
-      st.sel = new Set(copies.map((_, i) => st.notes.length + i));
-      st.notes = [...st.notes, ...copies];
-      commit('Duplicate notes');
-      return true;
-    }
-    const arrows = { ArrowUp: [0, 1], ArrowDown: [0, -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
-    if (arrows[k] && st.sel.size && !e.ctrlKey && !e.metaKey) {
-      const [dx, dy] = arrows[k];
-      st.notes = shift(st.notes, st.sel, dx * (e.shiftKey ? 1 : st.grid), dy * (e.shiftKey ? 12 : 1));
-      commit('Move notes');
-      return true;
-    }
-    if ((e.ctrlKey || e.altKey) && (k === '1' || k === '2')) {
-      st.grid = Math.max(1 / 16, Math.min(4, st.grid * (k === '1' ? 0.5 : 2)));
-      draw();
-      return true;
-    }
-    return false;
+    if (!st.id || !st.focus || !pop.hidden) return false;
+    // The roll's own keys stay in the roll even when they do nothing (no selection), so an arrow
+    // or Delete never reaches the clip behind it on the time scale.
+    const c = cmds.byKey.get(keyName(e));
+    if (!c) return false;
+    if (cmds.available(c)) c.run();
+    return true;
   }
 
   return {
@@ -285,9 +656,12 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     refresh,
     draw,
     key,
-    resize: () => { size(); draw(); },
+    run,
+    commands: cmds.list,
+    resize: () => { size(); clampScroll(); draw(); },
     get id() { return st.id; },
-    close() { st.id = null; st.focus = false; },
+    get selection() { return [...st.sel]; },
+    close() { st.id = null; st.focus = false; closePop(); },
     blur() { st.focus = false; },
   };
 }

@@ -12,7 +12,9 @@
 //   room.master  { gain }                                              linear, 0 to 4
 //   room.midi    [{ id, lane, at, len, offset, name, notes: [{ p, t, d, v }] }]   MIDI clips:
 //                at and len in seconds like audio clips; offset, and each note's start t and
-//                length d, in beats of the song's tempo; p the MIDI note, v velocity 1..127
+//                length d, in beats of the song's tempo; p the MIDI note, v velocity 1..127;
+//                scale? { on, root 0..11 (C..B), mode (a key of SCALES) }: the clip's key, which
+//                the piano roll highlights, folds to and snaps new notes to while `on`
 //   track        instrument?: the built-in synth's settings (an instrument track)
 //   track        plugins?: [{ slot, path, cid, name, instrument, state }] VST3 plug-ins (desktop
 //                app): slot -1 plays the notes in place of the synth, 0..3 are effects in order;
@@ -931,8 +933,35 @@ export function noteOf(n) {
   };
 }
 
+// The scales a MIDI clip can be in: steps above the root.
+export const SCALES = {
+  major: { name: 'Major', steps: [0, 2, 4, 5, 7, 9, 11] },
+  minor: { name: 'Minor', steps: [0, 2, 3, 5, 7, 8, 10] },
+  dorian: { name: 'Dorian', steps: [0, 2, 3, 5, 7, 9, 10] },
+  phrygian: { name: 'Phrygian', steps: [0, 1, 3, 5, 7, 8, 10] },
+  lydian: { name: 'Lydian', steps: [0, 2, 4, 6, 7, 9, 11] },
+  mixolydian: { name: 'Mixolydian', steps: [0, 2, 4, 5, 7, 9, 10] },
+  locrian: { name: 'Locrian', steps: [0, 1, 3, 5, 6, 8, 10] },
+  'harmonic-minor': { name: 'Harmonic Minor', steps: [0, 2, 3, 5, 7, 8, 11] },
+  'melodic-minor': { name: 'Melodic Minor', steps: [0, 2, 3, 5, 7, 9, 11] },
+  'major-pentatonic': { name: 'Major Pentatonic', steps: [0, 2, 4, 7, 9] },
+  'minor-pentatonic': { name: 'Minor Pentatonic', steps: [0, 3, 5, 7, 10] },
+  blues: { name: 'Minor Blues', steps: [0, 3, 5, 6, 7, 10] },
+  'whole-tone': { name: 'Whole Tone', steps: [0, 2, 4, 6, 8, 10] },
+  diminished: { name: 'Half-Whole Diminished', steps: [0, 1, 3, 4, 6, 7, 9, 10] },
+};
+
+export function scaleOf(s) {
+  return {
+    on: !!s?.on,
+    root: clamp(Math.round(num(s?.root, 0)), 0, 11),
+    mode: Object.hasOwn(SCALES, s?.mode) ? s.mode : 'major',
+  };
+}
+
 function normMidi(c) {
   return {
+    ...(c.scale ? { scale: scaleOf(c.scale) } : {}),
     id: String(c.id),
     lane: clamp(Math.round(num(c.lane, 0)), 0, MAX_TRACKS - 1),
     at: Math.max(0, Math.round(num(c.at, 0) * 1000) / 1000),
@@ -967,7 +996,7 @@ export function addMidiClip(world, roomId, { lane = 0, at = 0, len, name = 'MIDI
   return clip;
 }
 
-// Changes a MIDI clip: any of lane, at, len, offset, name, notes.
+// Changes a MIDI clip: any of lane, at, len, offset, name, notes, scale.
 export function updateMidi(world, id, changes) {
   const m = midiFind(world, id);
   if (!m) return null;

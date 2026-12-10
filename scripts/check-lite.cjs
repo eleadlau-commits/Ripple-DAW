@@ -201,6 +201,7 @@ const shot = process.argv[3];
     assert.ok(await page.evaluate(() => document.body.classList.contains('roll-open')), 'the piano roll opened');
     assert.ok(await page.evaluate(() => !!ripple.song.tracks()[4].instrument), 'track 5 is an instrument track');
     const rb = await page.locator('#roll canvas').boundingBox();
+    await page.keyboard.press('b'); // Draw mode: a click draws, as in Ableton
     await page.mouse.move(rb.x + 80, rb.y + 80);
     await page.mouse.down();
     await page.mouse.move(rb.x + 700, rb.y + 80, { steps: 4 });
@@ -209,6 +210,57 @@ const shot = process.argv[3];
     const notes = await page.evaluate(() => ripple.song.midiClips()[0].notes);
     assert.equal(notes.length, 1, 'one note drawn');
     assert.ok(notes[0].d > 0.5, `dragged long: ${notes[0].d}`);
+    await page.keyboard.press('b');
+
+    // MIDI editing: quantise (one undo step), transpose with the arrows, velocity from the field
+    // and the velocity lane, scale mode; all checked in the song.
+    const raw = () => page.evaluate(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id));
+    await page.evaluate(async () => {
+      const L = await import('../../core/lite.js');
+      await ripple.song.change('Test notes', (w) => L.updateMidi(w, ripple.roll.id, { notes: [{ p: 60, t: 0.1, d: 0.5, v: 100 }, { p: 64, t: 1.05, d: 0.5, v: 90 }, { p: 67, t: 2.2, d: 0.5, v: 80 }] }));
+    });
+    await page.mouse.click(rb.x + rb.width - 20, rb.y + 30); // empty space: focus, nothing selected
+    await page.keyboard.press('Control+u');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes[0].t === 0);
+    assert.deepEqual((await raw()).notes.map((n) => [n.t, n.d]), [[0, 0.5], [1, 0.5], [2.25, 0.5]], 'quantised to 1/16, lengths kept');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes[0].t === 0.1);
+    await page.keyboard.press('Control+Shift+Z');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes[0].t === 0);
+    await page.keyboard.press('Control+Shift+U');
+    assert.ok(await page.isVisible('#roll .roll-pop'), 'quantise settings open');
+    await page.keyboard.press('Escape');
+    assert.ok(await page.isHidden('#roll .roll-pop'), 'Esc closes them, not the roll');
+    assert.ok(await page.evaluate(() => document.body.classList.contains('roll-open')));
+    await page.keyboard.press('Control+a');
+    await page.keyboard.press('ArrowUp');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes[0].p === 61);
+    await page.keyboard.press('Shift+ArrowDown');
+    await page.keyboard.press('ArrowRight');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes[0].t === 0.25);
+    assert.deepEqual((await raw()).notes.map((n) => [n.p, n.t]), [[49, 0.25], [53, 1.25], [56, 2.5]], 'up a semitone, down an octave, a grid step later');
+    await page.keyboard.press('Alt+v');
+    await page.keyboard.type('64');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes.every((n) => n.v === 64));
+    // Drag the first note's bar in the velocity lane up to the top: only that note changes.
+    const lane = await page.evaluate(() => {
+      const r = document.querySelector('#roll canvas').getBoundingClientRect();
+      const c = ripple.song.room.midi.find((x) => x.id === ripple.roll.id);
+      const beats = c.len / (60 / ripple.song.tempo().bpm);
+      return { x: r.left + 52 + (c.notes[0].t - c.offset) * ((r.width - 60) / beats) + 1, y: r.bottom - 20, top: r.bottom - 64 };
+    });
+    await page.mouse.click(rb.x + rb.width - 20, rb.y + 30); // deselect: one bar, set outright
+    await page.mouse.move(lane.x, lane.y);
+    await page.mouse.down();
+    await page.mouse.move(lane.x, lane.top, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes[0].v === 127);
+    assert.deepEqual((await raw()).notes.map((n) => n.v), [127, 64, 64], 'the velocity lane sets one bar');
+    await page.keyboard.press('Alt+k');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).scale?.on === true);
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.room.midi.find((c) => c.id === ripple.roll.id).scale?.on);
     await page.keyboard.press('Escape');
     assert.ok(await page.evaluate(() => !document.body.classList.contains('roll-open')), 'Esc closes the roll');
     await page.keyboard.press('Home');

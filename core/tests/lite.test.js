@@ -365,6 +365,18 @@ test('MIDI clips: add, move, split, resize, copy and remove, notes in beats', ()
   assert.equal(L.midiClipsOf(w, room.id).length, 2);
 });
 
+test('a MIDI clip keeps its scale, checked, and only when it has one', () => {
+  const { w, room } = song();
+  const c = L.addMidiClip(w, room.id, { lane: 3, at: 0, len: 2 });
+  assert.equal('scale' in c, false, 'no scale field until one is set');
+  const s = L.updateMidi(w, c.id, { scale: { on: true, root: 14, mode: 'nope' } }).scale;
+  assert.deepEqual(s, { on: true, root: 11, mode: 'major' });
+  L.updateMidi(w, c.id, { scale: { on: true, root: 9, mode: 'minor' } });
+  const copy = L.copyClip(w, c.id, { at: 4 }, 9);
+  assert.deepEqual(copy.scale, { on: true, root: 9, mode: 'minor' }, 'copies keep it');
+  assert.ok(Object.values(L.SCALES).every((x) => x.steps[0] === 0 && x.steps.every((v, i, a) => i === 0 || v > a[i - 1])));
+});
+
 test('instrument tracks keep the synth settings that differ', () => {
   const { w, room } = song();
   assert.equal(L.tracksOf(w, room.id)[1].instrument, null);
