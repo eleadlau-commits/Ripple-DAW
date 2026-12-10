@@ -22,6 +22,7 @@ pub mod devices;
 mod dsp;
 pub mod fx;
 pub mod master;
+pub mod params;
 pub mod routing;
 pub mod stretch;
 pub mod synth;
@@ -156,18 +157,32 @@ pub enum Param {
     Pan,
     /// A send to a return, as a gain.
     Send(usize),
+    /// A built-in device's parameter, in its own unit.
+    Device(params::DeviceParam),
 }
 
 /// How many parameters of a track can be automated.
-pub const PARAMS: usize = 2 + RETURNS;
+pub const PARAMS: usize = 2 + RETURNS + params::DEVICE_PARAMS;
 
 impl Param {
-    fn index(self) -> Option<usize> {
+    /// Its place in a track's automation, which is also its code across the engine's
+    /// boundaries (wasm, the desktop's messages): 0 fader, 1 pan, 2.. sends, then devices.
+    pub fn index(self) -> Option<usize> {
         match self {
             Param::Gain => Some(0),
             Param::Pan => Some(1),
             Param::Send(s) if s < RETURNS => Some(2 + s),
             Param::Send(_) => None,
+            Param::Device(p) => Some(2 + RETURNS + p.code()),
+        }
+    }
+
+    pub fn from_index(i: usize) -> Option<Self> {
+        match i {
+            0 => Some(Param::Gain),
+            1 => Some(Param::Pan),
+            s if s < 2 + RETURNS => Some(Param::Send(s - 2)),
+            d => params::DeviceParam::from_code(d - 2 - RETURNS).map(Param::Device),
         }
     }
 }
@@ -255,6 +270,22 @@ pub trait Plugin: Send {
     fn sounding(&self) -> bool {
         true
     }
+    /// Sets parameter `id` to `value` (0..1, the plug-in's normalised value) from the next
+    /// block on: automation. On the audio thread, so it must not allocate, lock or block.
+    fn set_param(&mut self, _id: u32, _value: f64) {}
+}
+
+/// How many plug-in parameters one track can automate at once.
+pub const PLUGIN_AUTOS: usize = 32;
+
+/// One automated plug-in parameter on a track.
+#[derive(Debug, Default, Clone)]
+struct PluginAuto {
+    slot: Option<Slot>,
+    id: u32,
+    envelope: Option<Arc<Envelope>>,
+    /// The value last given to the plug-in (NaN: none yet).
+    last: f32,
 }
 
 impl std::fmt::Debug for dyn Plugin {
@@ -503,6 +534,14 @@ pub enum Command {
         track: usize,
         pitch: u8,
         velocity: f32,
+    },
+    /// Automates parameter `id` (normalised 0..1) of the plug-in in `slot` of a track, or stops
+    /// (`None`). Refused when the track already automates [`PLUGIN_AUTOS`] plug-in parameters.
+    SetPluginAutomation {
+        track: usize,
+        slot: Slot,
+        id: u32,
+        envelope: Option<Arc<Envelope>>,
     },
     /// Puts a plug-in in a slot of a track, or empties it (`None`). What was there goes back
     /// to the controller.
@@ -846,7 +885,20 @@ struct Track {
     /// Live notes for the player, heard at the start of the next block.
     live: Vec<NoteEvent>,
     /// Automation, by `Param::index`.
-    auto: [Option<Arc<Envelope>>; PARAMS],
+    auto: [Option<Arc<Envelope>>; 2 + RETURNS],
+    /// The devices' automation, by `DeviceParam::code` (boxed: cold).
+    device_auto: Box<[Option<Arc<Envelope>>; params::DEVICE_PARAMS]>,
+    /// The built-in devices' settings as set, and as last given to the devices (with
+    /// automation); how many device parameters are automated, and whether the devices need
+    /// their settings again (automation was taken off).
+    base: Box<params::DeviceSettings>,
+    applied: Box<params::DeviceSettings>,
+    device_autos: u32,
+    devices_dirty: bool,
+    /// Boxed: rarely touched, and kept out of the track's hot fields.
+    plugin_autos: Box<[PluginAuto; PLUGIN_AUTOS]>,
+    /// How many of those are in use, so a track without any skips them.
+    plugin_auto_count: u32,
 }
 
 /// A return track: what the sends feed, through its effect, to the master.
@@ -861,6 +913,62 @@ struct Return {
 }
 
 impl Track {
+    /// Device automation: the set values with the automated ones in their place (a device is
+    /// given its settings only when they changed); then each automated plug-in parameter whose
+    /// value at `end` (the block's end) moved.
+    #[inline(never)]
+    #[cold]
+    fn automate_devices(&mut self, end: u64) {
+        if self.device_autos > 0 || self.devices_dirty {
+            let mut d = *self.base;
+            for (p, e) in params::DeviceParam::ALL.iter().zip(self.device_auto.iter()) {
+                if let Some(v) = e.as_ref().and_then(|e| e.at(end)) {
+                    p.apply(&mut d, v);
+                }
+            }
+            self.devices_dirty = false;
+            self.apply_devices(&d);
+        }
+        for a in self.plugin_autos.iter_mut() {
+            let (Some(slot), Some(env)) = (a.slot, &a.envelope) else {
+                continue;
+            };
+            let Some(v) = env.at(end) else { continue };
+            let v = v.clamp(0.0, 1.0);
+            if v == a.last {
+                continue;
+            }
+            let plugin = match slot {
+                Slot::Instrument => self.player.as_mut(),
+                Slot::Insert(i) => self.inserts.get_mut(i).and_then(Option::as_mut),
+            };
+            if let Some(p) = plugin {
+                p.set_param(a.id, v as f64);
+                a.last = v;
+            }
+        }
+    }
+
+    /// Gives each built-in device its settings if they differ from what it has.
+    fn apply_devices(&mut self, d: &params::DeviceSettings) {
+        if d.eq != self.applied.eq {
+            self.eq.set(&d.eq);
+        }
+        if d.comp != self.applied.comp {
+            self.comp.set(&d.comp);
+        }
+        if d.saturator != self.applied.saturator {
+            self.saturator.set(&d.saturator);
+        }
+        if d.gate != self.applied.gate {
+            self.gate.set(&d.gate);
+        }
+        if d.utility != self.applied.utility {
+            self.utility.set(&d.utility);
+        }
+        *self.applied = *d;
+    }
+
     fn monitoring(&self) -> bool {
         // An instrument track hears live notes when armed (or set to In); an audio track
         // needs an input too.
@@ -947,6 +1055,13 @@ pub fn new(config: Config) -> (Engine, Controller) {
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
             auto: Default::default(),
+            device_auto: Default::default(),
+            base: Default::default(),
+            applied: Default::default(),
+            device_autos: 0,
+            devices_dirty: false,
+            plugin_autos: Default::default(),
+            plugin_auto_count: 0,
         })
         .collect();
     let ret = Return {
@@ -1235,25 +1350,50 @@ impl Engine {
                     _ => self.refuse(),
                 },
                 Command::SetTrackEq { track, eq } => match self.tracks.get_mut(track) {
-                    Some(t) => t.eq.set(&eq),
+                    Some(t) => {
+                        t.base.eq = eq;
+                        t.applied.eq = eq;
+                        t.eq.set(&eq);
+                        t.devices_dirty |= t.device_autos > 0;
+                    }
                     None => self.refuse(),
                 },
                 Command::SetTrackComp { track, comp } => match self.tracks.get_mut(track) {
-                    Some(t) => t.comp.set(&comp),
+                    Some(t) => {
+                        t.base.comp = comp;
+                        t.applied.comp = comp;
+                        t.comp.set(&comp);
+                        t.devices_dirty |= t.device_autos > 0;
+                    }
                     None => self.refuse(),
                 },
                 Command::SetTrackSaturator { track, saturator } => {
                     match self.tracks.get_mut(track) {
-                        Some(t) => t.saturator.set(&saturator),
+                        Some(t) => {
+                            t.base.saturator = saturator;
+                            t.applied.saturator = saturator;
+                            t.saturator.set(&saturator);
+                            t.devices_dirty |= t.device_autos > 0;
+                        }
                         None => self.refuse(),
                     }
                 }
                 Command::SetTrackGate { track, gate } => match self.tracks.get_mut(track) {
-                    Some(t) => t.gate.set(&gate),
+                    Some(t) => {
+                        t.base.gate = gate;
+                        t.applied.gate = gate;
+                        t.gate.set(&gate);
+                        t.devices_dirty |= t.device_autos > 0;
+                    }
                     None => self.refuse(),
                 },
                 Command::SetTrackUtility { track, utility } => match self.tracks.get_mut(track) {
-                    Some(t) => t.utility.set(&utility),
+                    Some(t) => {
+                        t.base.utility = utility;
+                        t.applied.utility = utility;
+                        t.utility.set(&utility);
+                        t.devices_dirty |= t.device_autos > 0;
+                    }
                     None => self.refuse(),
                 },
                 Command::SetTrackChain { track, chain } => match self.tracks.get_mut(track) {
@@ -1349,11 +1489,61 @@ impl Engine {
                     }
                     _ => self.refuse(),
                 },
+                Command::SetPluginAutomation {
+                    track,
+                    slot,
+                    id,
+                    envelope,
+                } => {
+                    let Some(t) = self.tracks.get_mut(track) else {
+                        self.refuse();
+                        if let Some(e) = envelope {
+                            self.discard(Garbage::Envelope(e));
+                        }
+                        continue;
+                    };
+                    let autos = &mut t.plugin_autos;
+                    let at = autos
+                        .iter()
+                        .position(|a| a.slot == Some(slot) && a.id == id && a.envelope.is_some())
+                        .or_else(|| {
+                            envelope
+                                .as_ref()
+                                .and(autos.iter().position(|a| a.envelope.is_none()))
+                        });
+                    match at {
+                        Some(i) => {
+                            let a = &mut autos[i];
+                            let old = std::mem::replace(&mut a.envelope, envelope);
+                            a.slot = a.envelope.as_ref().map(|_| slot);
+                            a.id = id;
+                            a.last = f32::NAN;
+                            t.plugin_auto_count =
+                                autos.iter().filter(|a| a.envelope.is_some()).count() as u32;
+                            if let Some(old) = old {
+                                self.discard(Garbage::Envelope(old));
+                            }
+                        }
+                        None => {
+                            // Nothing to stop, or no room.
+                            if let Some(e) = envelope {
+                                self.refuse();
+                                self.discard(Garbage::Envelope(e));
+                            }
+                        }
+                    }
+                }
                 Command::SetPlugin {
                     track,
                     slot,
                     plugin,
                 } => {
+                    if let Some(t) = self.tracks.get_mut(track) {
+                        // A new plug-in in the slot is given its automated values afresh.
+                        for a in t.plugin_autos.iter_mut().filter(|a| a.slot == Some(slot)) {
+                            a.last = f32::NAN;
+                        }
+                    }
                     let place = self.tracks.get_mut(track).and_then(|t| match slot {
                         Slot::Instrument => Some(&mut t.player),
                         Slot::Insert(i) => t.inserts.get_mut(i),
@@ -1383,10 +1573,20 @@ impl Engine {
                 } => {
                     let place = param
                         .index()
-                        .and_then(|i| Some(&mut self.tracks.get_mut(track)?.auto[i]));
+                        .and_then(|i| Some((self.tracks.get_mut(track)?, i)));
                     match place {
-                        Some(place) => {
-                            if let Some(old) = std::mem::replace(place, envelope) {
+                        Some((t, i)) => {
+                            let place = match i.checked_sub(2 + RETURNS) {
+                                Some(d) => &mut t.device_auto[d],
+                                None => &mut t.auto[i],
+                            };
+                            let old = std::mem::replace(place, envelope);
+                            if matches!(param, Param::Device(_)) {
+                                t.device_autos =
+                                    t.device_auto.iter().filter(|a| a.is_some()).count() as u32;
+                                t.devices_dirty = true;
+                            }
+                            if let Some(old) = old {
                                 self.discard(Garbage::Envelope(old));
                             }
                         }
@@ -1514,6 +1714,10 @@ impl Engine {
                 if let Some(a) = auto(2 + s) {
                     *v = a.max(0.0);
                 }
+            }
+            // Device and plug-in automation, out of line: most tracks have none.
+            if track.device_autos > 0 || track.devices_dirty || track.plugin_auto_count > 0 {
+                track.automate_devices(end);
             }
             let target = if audible {
                 pan_gains(gain, pan)

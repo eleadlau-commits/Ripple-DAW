@@ -605,6 +605,10 @@ impl Plugin for Processor {
         }
     }
 
+    fn set_param(&mut self, id: u32, value: f64) {
+        self.changes.set(id, value.clamp(0.0, 1.0));
+    }
+
     fn release_all(&mut self) {
         self.release = true;
     }
@@ -657,7 +661,8 @@ impl Processor {
                 }
             }
         }
-        self.changes.clear();
+        // This block's changes: automation set since the last block (set_param), then the
+        // editor's own edits.
         while let Ok((id, v)) = self.edits.pop() {
             self.changes.set(id, v);
         }
@@ -704,6 +709,7 @@ impl Processor {
             processContext: &mut self.context,
         };
         let ok = unsafe { self.processor.process(&mut data) } == kResultOk;
+        self.changes.clear();
         let Some(out) = self.outputs.first() else {
             return;
         };

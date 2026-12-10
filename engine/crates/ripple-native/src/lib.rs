@@ -440,8 +440,8 @@ pub enum Msg {
         track: usize,
         clip: u32,
     },
-    /// A track's automation: param 0 the fader, 1 pan, 2.. the sends; points (frame, value),
-    /// none to take it off.
+    /// A track's automation: param 0 the fader, 1 pan, 2.. the sends, then the devices'
+    /// parameters (`Param::index`); points (frame, value), none to take it off.
     Automation {
         track: usize,
         param: usize,
@@ -491,6 +491,13 @@ pub enum Msg {
     State {
         track: usize,
         slot: i32,
+    },
+    /// Automation of a plug-in's parameter: points (frame, normalised value), none to stop.
+    Pluginauto {
+        track: usize,
+        slot: i32,
+        id: u32,
+        points: Vec<[f64; 2]>,
     },
 }
 
@@ -819,11 +826,7 @@ impl Backend {
                 param,
                 points,
             } => {
-                let param = match param {
-                    0 => Param::Gain,
-                    1 => Param::Pan,
-                    s => Param::Send(s - 2),
-                };
+                let param = Param::from_index(param)?;
                 let points: Vec<(u64, f32)> =
                     points.iter().map(|p| (frames(p[0]), p[1] as f32)).collect();
                 let envelope = (!points.is_empty()).then(|| Arc::new(Envelope::new(points)));
@@ -901,6 +904,23 @@ impl Backend {
                         json!({ "type": "param", "track": track, "slot": slot, "id": id, "text": p.param_text(id, value) }),
                     );
                 }
+            }
+            Msg::Pluginauto {
+                track,
+                slot,
+                id,
+                points,
+            } => {
+                let slot = slot_of(slot)?;
+                let points: Vec<(u64, f32)> =
+                    points.iter().map(|p| (frames(p[0]), p[1] as f32)).collect();
+                let envelope = (!points.is_empty()).then(|| Arc::new(Envelope::new(points)));
+                self.send(Command::SetPluginAutomation {
+                    track,
+                    slot,
+                    id,
+                    envelope,
+                });
             }
             Msg::State { track, slot } => {
                 let state = self.plugins.get(&(track, slot)).map(|p| p.state());

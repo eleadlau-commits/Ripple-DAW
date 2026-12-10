@@ -95,6 +95,20 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => ripple.song.tracks()[0].plugins.some((p) => p.slot === 1 && p.name === 'Verb'));
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3'));
     await page.waitForSelector('#devices .plug-params .param >> text=Mix');
+    // Right-click the plug-in's knob: its automation lane, named after it; a point there goes to
+    // the engine as plug-in automation.
+    await page.click('#devices .plug-params .param:has-text("Mix") .knob', { button: 'right' });
+    await page.waitForFunction(() => ripple.ui.auto && ripple.ui.autoKeys.get(0) === 'plug:1:1');
+    await page.waitForFunction(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).names['1'] === 'Mix');
+    await page.evaluate(() => { ripple.view.scrollX = 0; ripple.view.scrollY = 0; });
+    const lanePt = await page.evaluate(() => { const r = document.getElementById('ink').getBoundingClientRect(), v = ripple.view; return { x: r.left + v.x(1), y: r.top + v.y(0) + 30 }; });
+    await page.waitForTimeout(600);
+    await page.mouse.click(lanePt.x, lanePt.y);
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pluginauto' && m.track === 0 && m.slot === 1 && m.id === 1 && m.points.length === 1));
+    await page.keyboard.press('Control+Z'); // the point
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pluginauto' && m.slot === 1 && m.points.length === 0));
+    await page.keyboard.press('Control+Z'); // the name
+    await page.keyboard.press('Shift+A');
     await page.click('#devices .plug-slot[data-slot="1"] .plug-edit');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'editor' && m.track === 0 && m.slot === 1));
     await page.evaluate(() => ripple.song.keepPluginStates());

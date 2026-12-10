@@ -171,13 +171,25 @@ function renderHeads() {
       const pick = document.createElement('select');
       pick.className = 'auto-param';
       pick.title = 'The parameter this lane\'s automation shows';
-      for (const a of L.AUTOMATABLE) {
-        const o = new Option(`${a.name}${t.automation[a.key] ? ' •' : ''}`, a.key);
-        pick.append(o);
+      // The mixer's own first, then each device in the chain (and any automated device that has
+      // since left the chain, so its envelope can still be found).
+      const groups = [['Mixer', L.AUTOMATABLE.filter((a) => !a.device)]];
+      for (const d of L.DEVICES) {
+        const list = L.AUTOMATABLE.filter((a) => a.device === d.key);
+        if (list.length && (t.chain.includes(d.key) || list.some((a) => t.automation[a.key]))) groups.push([d.name, list]);
+      }
+      // Plug-in parameters that are automated, or picked from a knob (right-click).
+      const plugKeys = [...new Set([...Object.keys(t.automation), autoKey(t.lane)])].filter((k) => L.plugOfKey(k));
+      if (plugKeys.length) groups.push(['Plug-ins', plugKeys.map((k) => ({ key: k, name: L.autoName(t, k) }))]);
+      for (const [label, list] of groups) {
+        const og = document.createElement('optgroup');
+        og.label = label;
+        for (const a of list) og.append(new Option(`${a.name}${t.automation[a.key] ? ' •' : ''}`, a.key));
+        pick.append(og);
       }
       pick.value = autoKey(t.lane);
       pick.onpointerdown = (e) => e.stopPropagation();
-      pick.onchange = () => { ui.autoKeys.set(t.lane, pick.value); pick.blur(); };
+      pick.onchange = () => { ui.autoKeys.set(t.lane, pick.value); timeline.dirty = true; renderHeads(); pick.blur(); };
       row.append(pick);
     }
     row.querySelector('.swatch').style.background = t.color;
@@ -509,6 +521,14 @@ function renameSection(m) {
 // ---- Automation ----
 
 const autoKey = (lane) => ui.autoKeys.get(lane) || 'gain';
+// A device knob's right-click: its automation lane, in automation mode.
+window.addEventListener('ripple:show-automation', (e) => {
+  const { lane, key } = e.detail;
+  ui.autoKeys.set(lane, key);
+  timeline.dirty = true;
+  if (!ui.auto) toggleAutomation();
+  else renderHeads();
+});
 
 // In automation mode, the lane whose envelope a press at (x, y) edits, or null: anywhere below
 // a clip's header band, and on a point or line even inside it (the band itself moves clips).
@@ -1017,7 +1037,7 @@ add({ id: 'record', name: 'Record (again to punch out)', keys: ['R', 'F9'], run:
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
 add({ id: 'add-section', name: 'Add a section at the playhead (Flowstate\'s sections; double-click the strip under the bar numbers)', run: () => addSection(snap(engine.position() / RATE, song.tempo(), view.pps, ui.gridPx)) });
 add({ id: 'master', name: 'Show the master chain (EQ, glue compressor, limiter, loudness)', keys: ['Ctrl+M'], run: () => showMaster() });
-add({ id: 'automation', name: 'Automation mode: draw volume, pan and sends', keys: ['Shift+A'], run: toggleAutomation });
+add({ id: 'automation', name: 'Automation mode: draw volume, pan, sends and device settings (right-click a device knob to automate it)', keys: ['Shift+A'], run: toggleAutomation });
 add({
   id: 'clear-automation', name: 'Clear the selected track\'s automation (the parameter its lane shows)',
   when: () => !!ui.tracks[ui.lane]?.automation[autoKey(ui.lane)],

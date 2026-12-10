@@ -263,6 +263,20 @@ const shot = process.argv[3];
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => ripple.song.tracks()[1].automation.gain?.length === 2);
     assert.equal(await page.evaluate(() => ripple.song.renderJob(0, 1).then((j) => j.automation.length)), 1, 'export takes it');
+    // A device setting: the lane's picker lists the chain's devices; right-clicking the EQ's
+    // knob shows its lane; a point there reaches the engine as the device's parameter.
+    assert.ok(await page.evaluate(() => [...document.querySelectorAll('.head')[1].querySelectorAll('select.auto-param optgroup')].some((g) => g.label === 'EQ')), 'devices in the picker');
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('ripple:show-automation', { detail: { lane: 1, key: 'eqMid' } })));
+    assert.equal(await page.evaluate(() => ripple.ui.autoKeys.get(1)), 'eqMid');
+    pt = await spot(2, 1, 0.75);
+    await page.waitForTimeout(600);
+    await page.mouse.click(pt.x, pt.y);
+    await page.waitForFunction(() => ripple.song.tracks()[1].automation.eqMid?.length === 1);
+    const mid = await page.evaluate(() => ripple.song.tracks()[1].automation.eqMid[0][1]);
+    assert.ok(mid > 6 && mid < 18, `three quarters up the EQ mid lane (${mid} dB)`);
+    await page.waitForFunction(() => ripple.song.autoPlaced.has('1:8'));
+    await page.keyboard.press('Control+Z');
+    await page.waitForFunction(() => !ripple.song.tracks()[1].automation.eqMid);
     await page.keyboard.press('Shift+A');
 
     // Sections: Flowstate's markers show in the strip under the bar numbers; a click jumps to

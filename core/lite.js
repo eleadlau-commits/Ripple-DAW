@@ -120,15 +120,55 @@ export function renameSection(world, roomId, id, name) {
 
 // ---- Automation ----
 
-// What a track's automation can move: its fader, pan and sends. `param` is the engine's number.
+// What a track's automation can move: its fader, pan and sends, then its built-in devices'
+// parameters. `param` is the engine's number (Param::index: the devices follow DeviceParam::ALL,
+// and their ranges match its). `device` and `field` say where the set value lives on the track;
+// `log` draws the lane on a log scale (frequencies, times), `unit` labels the value.
+const dev = (device, field, name, min, max, unit, log = false) => ({ key: device + field[0].toUpperCase() + field.slice(1), name, device, field, min, max, unit, log });
 export const AUTOMATABLE = [
-  { key: 'gain', name: 'Volume', param: 0, min: 0, max: 4 },
-  { key: 'pan', name: 'Pan', param: 1, min: -1, max: 1 },
-  { key: 'sendA', name: 'Send A', param: 2, min: 0, max: 1 },
-  { key: 'sendB', name: 'Send B', param: 3, min: 0, max: 1 },
-];
+  { key: 'gain', name: 'Volume', min: 0, max: 4 },
+  { key: 'pan', name: 'Pan', min: -1, max: 1 },
+  { key: 'sendA', name: 'Send A', min: 0, max: 1 },
+  { key: 'sendB', name: 'Send B', min: 0, max: 1 },
+  dev('eq', 'cut', 'EQ low cut', 0, 1000, 'Hz', true),
+  dev('eq', 'lowFreq', 'EQ low frequency', 20, 1000, 'Hz', true),
+  dev('eq', 'low', 'EQ low', -24, 24, 'dB'),
+  dev('eq', 'midFreq', 'EQ mid frequency', 50, 18000, 'Hz', true),
+  dev('eq', 'mid', 'EQ mid', -24, 24, 'dB'),
+  dev('eq', 'midQ', 'EQ mid Q', 0.1, 18, '', true),
+  dev('eq', 'highFreq', 'EQ high frequency', 1000, 20000, 'Hz', true),
+  dev('eq', 'high', 'EQ high', -24, 24, 'dB'),
+  dev('comp', 'threshold', 'Compressor threshold', -60, 0, 'dB'),
+  dev('comp', 'ratio', 'Compressor ratio', 1, 100, ':1', true),
+  dev('comp', 'attack', 'Compressor attack', 0.1, 300, 'ms', true),
+  dev('comp', 'release', 'Compressor release', 5, 3000, 'ms', true),
+  dev('comp', 'makeup', 'Compressor makeup', -12, 36, 'dB'),
+  dev('saturator', 'drive', 'Saturator drive', 0, 36, 'dB'),
+  dev('saturator', 'tone', 'Saturator tone', -12, 12, 'dB'),
+  dev('saturator', 'mix', 'Saturator dry/wet', 0, 1, ''),
+  dev('saturator', 'output', 'Saturator output', -24, 12, 'dB'),
+  dev('gate', 'threshold', 'Gate threshold', -80, 0, 'dB'),
+  dev('gate', 'range', 'Gate range', -80, 0, 'dB'),
+  dev('gate', 'release', 'Gate release', 1, 3000, 'ms', true),
+  dev('utility', 'gain', 'Utility gain', -36, 36, 'dB'),
+  dev('utility', 'width', 'Utility width', 0, 4, ''),
+].map((a, param) => ({ ...a, param }));
 const AUTO_POINTS = 4000; // per envelope
-const autoInfo = (key) => AUTOMATABLE.find((a) => a.key === key);
+// A plug-in's parameter: `plug:<slot>:<id>` (slot -1 the instrument), normalised 0..1.
+const PLUG_KEY = /^plug:(-1|\d):(\d+)$/;
+export const plugKey = (slot, id) => `plug:${slot}:${id}`;
+export function plugOfKey(key) {
+  const m = PLUG_KEY.exec(key);
+  return m ? { slot: Number(m[1]), id: Number(m[2]) } : null;
+}
+const autoInfo = (key) => AUTOMATABLE.find((a) => a.key === key) || (plugOfKey(key) ? { key, name: 'Plug-in', min: 0, max: 1, plugin: plugOfKey(key) } : null);
+// What a lane's parameter is called: a plug-in's own name for it, kept when it was automated.
+export function autoName(t, key) {
+  const p = plugOfKey(key);
+  if (!p) return autoInfo(key)?.name ?? key;
+  const plug = t.plugins.find((x) => x.slot === p.slot);
+  return `${plug?.name || 'Plug-in'}: ${plug?.names?.[p.id] || `#${p.id}`}`;
+}
 
 // An envelope's points, [[seconds, value], ...]: valid, in range, in time order.
 export function pointsOf(list, key) {
@@ -144,7 +184,8 @@ export function pointsOf(list, key) {
 // A track's automation: { gain?, pan?, sendA?, sendB? }, only envelopes that have points.
 export function automationOf(saved) {
   const out = {};
-  for (const { key } of AUTOMATABLE) {
+  const keys = [...AUTOMATABLE.map((a) => a.key), ...Object.keys(saved || {}).filter((k) => PLUG_KEY.test(k))];
+  for (const key of keys) {
     const p = pointsOf(saved?.[key], key);
     if (p.length) out[key] = p;
   }
@@ -174,25 +215,53 @@ export function valueAt(points, t) {
 }
 
 // Where a value sits in an automation lane, 0 (bottom) to 1 (top), and back. Volume is drawn
-// in dB, -60 to +6 dB (the bottom is silence); the others are linear.
-const DB_LO = -60, DB_HI = 6;
+// in dB, -60 to +6 dB (the bottom is silence); frequencies and times on a log scale (a range from
+// 0, the low cut's "off", is logarithmic from 20 Hz with 0 at the bottom); the rest linearly.
+const DB_LO = -60, DB_HI = 6, LOG_FLOOR = 20;
 export function autoY(key, v) {
   const a = autoInfo(key);
   if (key === 'gain') return v <= 0 ? 0 : clamp((20 * Math.log10(v) - DB_LO) / (DB_HI - DB_LO), 0, 1);
+  if (a.log) {
+    const lo = a.min > 0 ? a.min : LOG_FLOOR;
+    if (v < lo) return 0;
+    return clamp(Math.log(v / lo) / Math.log(a.max / lo), 0, 1);
+  }
   return clamp((v - a.min) / (a.max - a.min), 0, 1);
 }
 export function autoValue(key, y) {
   const a = autoInfo(key);
   y = clamp(y, 0, 1);
   if (key === 'gain') return y <= 0.002 ? 0 : 10 ** ((DB_LO + y * (DB_HI - DB_LO)) / 20);
+  if (a.log) {
+    const lo = a.min > 0 ? a.min : LOG_FLOOR;
+    if (a.min <= 0 && y <= 0.002) return a.min;
+    return lo * (a.max / lo) ** y;
+  }
   return a.min + y * (a.max - a.min);
 }
 
-// A track's value of `key` with no automation (the fader, pan or send as set).
+// A track's value of `key` with no automation (the fader, pan, send or device setting as set).
 export function staticValue(t, key) {
   if (key === 'gain') return t.gain;
   if (key === 'pan') return t.pan;
-  return t.sends[key === 'sendA' ? 0 : 1];
+  if (key === 'sendA' || key === 'sendB') return t.sends[key === 'sendA' ? 0 : 1];
+  const pk = plugOfKey(key);
+  if (pk) return t.plugins.find((x) => x.slot === pk.slot)?.values?.[pk.id] ?? 0.5;
+  const a = autoInfo(key);
+  return a ? t[a.device]?.[a.field] ?? a.min : 0;
+}
+
+// What a lane's value reads as: "-6.0 dB", "1.20 kHz", "4.0:1", "35%".
+export function autoText(key, v) {
+  const a = autoInfo(key);
+  if (!a?.device) return null;
+  if (a.unit === 'Hz') return v >= 1000 ? `${(v / 1000).toFixed(2)} kHz` : `${Math.round(v)} Hz`;
+  if (a.unit === 'dB') return `${v.toFixed(1)} dB`;
+  if (a.unit === 'ms') return `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`;
+  if (a.unit === ':1') return `${v.toFixed(1)}:1`;
+  if (a.field === 'mix') return `${Math.round(v * 100)}%`;
+  if (a.field === 'width') return `${Math.round(v * 100)}%`;
+  return v.toFixed(2);
 }
 
 // ---- Effects ----
@@ -335,7 +404,21 @@ function pluginOf(p) {
     name: typeof p.name === 'string' && p.name ? p.name.slice(0, 80) : p.path.split(/[\\/]/).pop().replace(/\.vst3$/i, ''),
     instrument: !!p.instrument,
     state: typeof p.state === 'string' ? p.state : null,
+    // The names of its automated parameters, and their values as last set (0..1), by id.
+    names: idMap(p.names, (v) => (typeof v === 'string' ? v.slice(0, 60) : null)),
+    values: idMap(p.values, (v) => (Number.isFinite(Number(v)) ? clamp(Number(v), 0, 1) : null)),
   };
+}
+
+const idMap = (o, f) => Object.fromEntries(Object.entries(o && typeof o === 'object' ? o : {}).filter(([k]) => /^\d+$/.test(k)).map(([k, v]) => [k, f(v)]).filter(([, v]) => v != null));
+
+// Remembers a plug-in parameter's name (and its value now) for its automation lane.
+export function nameParam(world, roomId, lane, slot, id, name, value) {
+  const t = tracksOf(world, roomId)[lane];
+  const p = t?.plugins.find((x) => x.slot === slot);
+  if (!p) return null;
+  const next = { ...p, names: { ...p.names, [id]: name }, values: value == null ? p.values : { ...p.values, [id]: value } };
+  return setTrack(world, roomId, lane, { plugins: t.plugins.map((x) => (x.slot === slot ? next : x)) });
 }
 
 const pluginsOf = (list) => {
@@ -352,8 +435,12 @@ export function setPlugin(world, roomId, lane, slot, plugin) {
   const t = tracksOf(world, roomId)[lane];
   if (!t) return null;
   const rest = t.plugins.filter((p) => p.slot !== slot);
+  const was = t.plugins.find((p) => p.slot === slot);
   const next = plugin ? pluginOf({ ...plugin, slot }) : null;
-  return setTrack(world, roomId, lane, { plugins: next ? [...rest, next] : rest });
+  // A different plug-in (or none) there: the old one's automation goes with it.
+  const same = was && next && was.path === next.path && was.cid === next.cid;
+  const automation = same ? t.automation : Object.fromEntries(Object.entries(t.automation).filter(([k]) => plugOfKey(k)?.slot !== slot));
+  return setTrack(world, roomId, lane, { plugins: next ? [...rest, same ? { ...next, names: was.names, values: was.values } : next] : rest, automation });
 }
 
 // Keeps a plug-in's settings (base64) in the song, without an undo step of its own.

@@ -148,6 +148,8 @@ export class NativeLink extends EngineLink {
   editor(track, slot) { this.send({ type: 'editor', track, slot }); }
   async params(track, slot) { return (await this.ask({ type: 'params', track, slot })).list; }
   param(track, slot, id, value) { return this.ask({ type: 'param', track, slot, id, value }); }
+  // Automates a plug-in's parameter: points [[frame, 0..1], ...], none to stop.
+  pluginAutomation(track, slot, id, points) { this.send({ type: 'pluginauto', track, slot, id, points }); }
   async pluginState(track, slot) {
     const s = (await this.ask({ type: 'state', track, slot })).state;
     return s ? new Uint8Array(s) : null;
