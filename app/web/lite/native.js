@@ -4,7 +4,7 @@
 // through window.__ripple. Audio for clips goes up as raw floats (POST /sample) and finished
 // takes come down the same way (GET /takes). See engine.js for the shared part.
 
-import { EngineLink, RATE } from './engine.js';
+import { EngineLink, RATE, keepPads } from './engine.js';
 
 // True inside the desktop app.
 export const isNative = () => typeof window !== 'undefined' && !!window.__RIPPLE_NATIVE__ && !!window.ipc;
@@ -105,8 +105,7 @@ export class NativeLink extends EngineLink {
       this.status.peaks = m.peaks;
       this.status.master = m.master;
       this.status.reductions = m.reductions;
-      this.status.pads = m.pads || [];
-      this.status.padsAt = (this.status.padsAt || 0) + 1;
+      this.status.pads = keepPads(this.status, m.pads || []);
       this.status.returns = m.returns;
       this.status.masterReductions = m.masterReductions || [0, 0];
       this.status.pdc = m.pdc || 0; // frames the plug-ins' compensated delays add

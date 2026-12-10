@@ -63,8 +63,7 @@ export class EngineLink {
       this.status.peaks = st.peaks;
       this.status.master = st.master;
       this.status.reductions = st.reductions;
-      this.status.pads = st.pads;
-      this.status.padsAt++;
+      this.status.pads = keepPads(this.status, st.pads);
       this.status.returns = st.returns;
       this.status.masterReductions = st.masterReductions;
       this.status.loudness = st.loudness; // unmeasured: -Infinity
@@ -295,6 +294,15 @@ export class EngineLink {
 
 // Unpacks the worklet's status (see postStatus in engine-worklet.js). Copies out of `s`, which
 // goes back to the worklet.
+// The pads that played since the panel last looked (statuses can come faster than frames):
+// they add up until it reads them and sets padsRead.
+export function keepPads(status, pads) {
+  if (!status.padsRead && status.pads) for (let i = 0; i < pads.length; i++) pads[i] |= status.pads[i] || 0;
+  status.padsRead = false;
+  status.padsAt = (status.padsAt || 0) + 1;
+  return pads;
+}
+
 export function readStatus(s) {
   const t = (s.length - 12) / 3;
   return {

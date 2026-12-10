@@ -987,11 +987,15 @@ export function createDevices({ root, song, engine, change, ui }) {
 
   // Lights the pads the engine says played since the last status.
   function lightPads(status) {
-    if (!padEls || status.padsAt === padsSeen) return;
+    if (status.padsAt === padsSeen) return;
     padsSeen = status.padsAt;
+    status.padsRead = true;
     const bits = status.pads?.[ui.lane] || 0;
     if (!bits) return;
+    // Kept even while the panel is being rebuilt, so the new one lights them.
     lit = { lane: ui.lane, bits, at: performance.now() };
+    if (window.ripple) window.ripple.padsLit = lit; // for the browser test
+    if (!padEls) return;
     for (let i = 0; i < padEls.length; i++) {
       if (!(bits & (1 << i)) || !padEls[i]) continue;
       const el = padEls[i];

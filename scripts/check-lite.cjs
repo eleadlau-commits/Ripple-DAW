@@ -295,7 +295,8 @@ const shot = process.argv[3];
     await page.mouse.move(pad.x + pad.width / 2, pad.y + pad.height / 2);
     await page.mouse.down();
     await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.05, null, { timeout: 5000 });
-    await page.waitForSelector('#devices .pad[data-pad="0"].hit', { timeout: 5000 });
+    // The pad lit (it may have flashed and been redrawn already on a slow machine).
+    await page.waitForFunction(() => ripple.padsLit?.lane === 5 && ripple.padsLit.bits & 1, null, { timeout: 5000 });
     await page.mouse.up();
     if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-drums.png') });
     // The Sampler on the same track: an arrangement clip dragged onto it loads its recording;
