@@ -1108,6 +1108,8 @@ add({ id: 'warp', name: 'Warp on or off (selected audio clips)', keys: ['Ctrl+Al
   toast(on ? 'Warp on: follows the song tempo' : 'Warp off');
 } });
 add({ id: 'comp', name: 'Compressor on or off (selected track)', keys: ['Ctrl+Alt+C'], run: () => toggleFx('comp', 'Compressor on/off') });
+// The piano roll's own commands, in the palette while it is open (its keys work while it has focus).
+for (const c of roll.commands) add({ id: `roll-${c.id}`, name: `Piano roll: ${c.name}`, hint: c.keys[0], when: () => !!roll.id && (!c.when || c.when()), run: () => roll.run(c.id) });
 
 document.addEventListener('keydown', (e) => {
   if (e.target.closest?.('input') && e.target !== $('palette-input')) return;
@@ -1195,7 +1197,7 @@ function fillPalette() {
     li.className = `${i === paletteIndex ? 'on' : ''} ${commands.available(c) ? '' : 'off'}`;
     li.innerHTML = '<span></span><kbd></kbd>';
     li.firstChild.textContent = c.name;
-    li.lastChild.textContent = (c.keys || [])[0] || '';
+    li.lastChild.textContent = c.hint || (c.keys || [])[0] || '';
     li.onpointerdown = (e) => { e.preventDefault(); closePalette(); commands.run(c.id); };
     return li;
   }));
@@ -1233,4 +1235,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 }
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
-window.ripple = { song, engine, view, commands, ui }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui, roll }; // for the console and the browser test

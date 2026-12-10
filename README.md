@@ -132,9 +132,26 @@ through the built-in synth: two band-limited oscillators and a sub, a resonant l
 own envelope, sixteen voices. Arm one (A) to play it; record (R) writes what you play into a
 MIDI clip. In the desktop app MIDI keyboards are opened by the app itself and go straight into
 the engine, each note on its own frame a block after it was played (from the message's
-timestamp), whatever the page is doing; the browser uses Web MIDI. In the piano roll, click to draw a note and drag for its length, drag notes to move
-them and their right edge to resize, Alt+drag for velocity, double-click or Delete removes, arrows
-move the selection, Ctrl+D duplicates, Ctrl+1 / Ctrl+2 change the grid.
+timestamp), whatever the page is doing; the browser uses Web MIDI.
+
+The piano roll works like Ableton's. Drag empty space to select with a box (Shift adds), Ctrl+A
+selects all, Shift-click adds a note; double-click adds or removes a note, or turn on Draw (B) to
+draw with a click and drag the length. Drag notes to move them, their right edge to resize,
+Alt+drag for velocity; the velocity lane underneath edits one bar, or the whole selection by the
+same amount, and the Vel field (Alt+V) types it. With nothing selected, edits apply to the clip.
+
+| Key (piano roll) | Does |
+| --- | --- |
+| ↑ ↓, Shift+↑ ↓ | Transpose a semitone (a scale degree in scale mode), an octave |
+| ← →, Shift+← → | Move by the grid; longer or shorter by the grid |
+| Alt+↑ ↓ | Velocity up or down |
+| Ctrl+U, Ctrl+Shift+U | Quantise; its settings (grid, amount %, start and/or end) |
+| Ctrl+D, Ctrl+L | Duplicate after the selection; legato |
+| Ctrl+E, Ctrl+J | Split at the grid; join notes of a pitch |
+| Alt+R, Alt+I | Reverse; invert |
+| Alt+K | Scale mode: the clip's root and scale are lit, new notes snap to it |
+| Alt+F, Alt+Shift+F | Fold to the rows with notes; fold to the scale |
+| Ctrl+1 / Ctrl+2 | Narrower or wider grid |
 
 Wheel scrolls, Shift+wheel scrolls sideways, Ctrl+wheel zooms; Alt while dragging turns off snapping.
 Drag a track's volume or pan box (or the master's, top right) up and down; Shift is finer and

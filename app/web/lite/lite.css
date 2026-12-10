@@ -154,11 +154,35 @@ canvas.spec { width: 420px; height: 120px; background: #0d0f14; border: 1px soli
 .device.utility .dev-buttons { flex-direction: row; flex-wrap: wrap; }
 
 /* ---- Piano roll (replaces the devices while a MIDI clip is open) ---- */
-body.roll-open { --dev-h: 320px; }
+body.roll-open { --dev-h: 354px; }
 body.roll-open .devices { display: none; }
-.roll { position: absolute; left: 0; right: 0; bottom: 0; height: var(--dev-h); border-top: 1px solid var(--line); background: var(--panel); }
+.roll { position: absolute; left: 0; right: 0; bottom: 0; height: var(--dev-h); border-top: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; }
 .roll[hidden] { display: none; }
+.roll-body { flex: 1; min-height: 0; position: relative; overflow: hidden; }
 .roll-canvas { display: block; }
+.roll-bar { height: 34px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; }
+.roll-name { font-weight: 600; font-size: 12px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.roll-group { display: flex; align-items: center; gap: 4px; padding-left: 10px; border-left: 1px solid var(--line); }
+button.roll-btn { padding: 3px 9px; border-radius: 6px; font-size: 11px; }
+button.roll-btn.roll-more { padding: 3px 6px; margin-left: -2px; }
+.roll-select { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; font: 500 11px system-ui, sans-serif; height: 23px; }
+.roll-select:focus { outline: none; border-color: var(--accent); }
+.roll-select:disabled { opacity: 0.45; }
+select.roll-select { max-width: 132px; }
+.roll-label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; }
+input.roll-vel { width: 68px; padding: 2px 6px; font: 600 11px ui-monospace, Consolas, monospace; height: 23px; }
+input.roll-vel:disabled { opacity: 0.45; }
+.roll-hint { color: var(--muted); font-size: 11px; opacity: 0.7; }
+.roll-pop { position: absolute; top: 38px; width: 230px; z-index: 6; background: var(--panel); border: 1px solid #333949; border-radius: 10px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55); padding: 12px 14px; display: grid; gap: 10px; }
+.roll-pop[hidden] { display: none; }
+.roll-pop-title { font-weight: 600; font-size: 12px; }
+.roll-pop-row { display: grid; grid-template-columns: 58px 1fr auto; align-items: center; gap: 8px; }
+.roll-pop-row .roll-check + .roll-check { justify-self: start; }
+.roll-amount { width: 100%; accent-color: var(--accent); padding: 0; }
+.roll-out { font: 600 11px ui-monospace, Consolas, monospace; color: var(--text); min-width: 34px; text-align: right; }
+.roll-check { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text); }
+.roll-check input { accent-color: var(--accent); margin: 0; }
+.roll-pop button.on { padding: 5px 10px; font-size: 12px; font-weight: 600; }
 .head .kind { font-size: 10px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-left: 6px; }
 .midi-status { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
 .midi-status.on { color: var(--accent); }
