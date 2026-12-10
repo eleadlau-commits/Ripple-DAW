@@ -1,0 +1,4 @@
+# Every current browser runs WebAssembly SIMD; the engine's plain loops (clip bodies, gains,
+# sums) compile to 128-bit vector code with it.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

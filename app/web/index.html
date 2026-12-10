@@ -26,6 +26,7 @@
   <button id="save" title="Save the song (Ctrl+S)">Save</button>
   <button id="add" title="Add audio files at the playhead (Ctrl+I)">Add audio</button>
   <button id="export" title="Export audio: WAV, FLAC or MP3 (Ctrl+Shift+R)">Export</button>
+  <button id="audio" class="ghost small" title="Audio: latency and buffer size">Audio</button>
   <button id="palette-btn" class="ghost" title="All commands (Ctrl+K)">Ctrl+K</button>
   <span id="midi-status" class="midi-status" title="Computer MIDI keyboard (Ctrl+Shift+K)"></span>
   <span id="master-vol" class="knob" title="Master volume: drag up or down, double-click for 0 dB">0.0 dB</span>
@@ -83,6 +84,15 @@
   <p class="hint">48 kHz, rendered by the same engine you hear, faster than real time. A LUFS target drives the master limiter and keeps true peak at or under -1 dBTP.</p>
   <div class="progress" hidden><i></i></div>
   <div class="row"><button id="export-cancel" class="ghost">Cancel</button><button id="export-go" class="on">Export</button></div>
+</div>
+<div id="audio-box" class="dialog" hidden>
+  <h2>Audio</h2>
+  <label id="audio-buffer-row">Buffer size
+    <select id="audio-buffer"></select>
+  </label>
+  <p id="audio-info" class="hint"></p>
+  <p id="audio-note" class="hint"></p>
+  <div class="row"><button id="audio-close" class="on">Done</button></div>
 </div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <input id="open-file" type="file" accept=".ripple,.briktion,application/json" hidden>

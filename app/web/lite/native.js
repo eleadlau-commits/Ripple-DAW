@@ -55,6 +55,16 @@ export class NativeLink extends EngineLink {
 
   now() { return performance.now() / 1000; }
 
+  // The interface's latency as its driver reports it, and the buffer size.
+  latency() {
+    const a = this.status.audio;
+    const buffer = a?.buffer ?? window.__RIPPLE_NATIVE__?.buffer;
+    return { outMs: a?.outMs ?? null, inMs: a?.inMs ?? null, buffer, buffers: window.__RIPPLE_NATIVE__?.buffers || [], late: a?.late || 0 };
+  }
+
+  // Opens the interface again with another buffer size; resolves with { frames, error }.
+  setBuffer(frames) { return this.ask({ type: 'buffer', frames }); }
+
   send(m) {
     window.ipc.postMessage(JSON.stringify(m));
   }
@@ -81,6 +91,7 @@ export class NativeLink extends EngineLink {
       // Unmeasured loudness: -Infinity from the worklet, null from the desktop app.
       this.status.loudness = (m.loudness || [null, null, null]).map((v) => (v == null ? -Infinity : v));
       this.status.counting = m.counting || 0;
+      if (m.audio) this.status.audio = m.audio;
       for (const fn of this.listeners) fn(this.status);
       return;
     }

@@ -47,8 +47,7 @@ pub(crate) fn mix_clip(clip: &Clip, from: u64, left: &mut [f32], right: &mut [f3
     let src = &clip.sample;
     let fade_in = clip.fade_in as u64;
     let fade_out = clip.fade_out as u64;
-    for t in a..b {
-        let into = t - clip.start; // frames into the clip
+    let gain_at = |into: u64| {
         let mut g = clip.gain;
         if into < fade_in {
             g *= into as f32 / fade_in as f32;
@@ -57,12 +56,36 @@ pub(crate) fn mix_clip(clip: &Clip, from: u64, left: &mut [f32], right: &mut [f3
         if left_over < fade_out {
             g *= left_over as f32 / fade_out as f32;
         }
+        g
+    };
+    // Only the fades pay for a gain per frame; the body between them is a plain scaled add,
+    // which the compiler turns into SIMD.
+    let body_a = (clip.start + fade_in).clamp(a, b);
+    let body_b = clip.end().saturating_sub(fade_out).clamp(body_a, b);
+    for t in (a..body_a).chain(body_b..b) {
+        let into = t - clip.start;
+        let g = gain_at(into);
         let s = (clip.offset + into) as usize;
         let o = (t - from) as usize;
         left[o] += src.left[s] * g;
         right[o] += src.right[s] * g;
     }
+    if body_b > body_a {
+        let g = clip.gain;
+        let len = (body_b - body_a) as usize;
+        let s = (clip.offset + body_a - clip.start) as usize;
+        let o = (body_a - from) as usize;
+        scaled_add(&src.left[s..s + len], g, &mut left[o..o + len]);
+        scaled_add(&src.right[s..s + len], g, &mut right[o..o + len]);
+    }
     true
+}
+
+/// Adds `src` times `g` into `dst` (the same length).
+fn scaled_add(src: &[f32], g: f32, dst: &mut [f32]) {
+    for (d, x) in dst.iter_mut().zip(src) {
+        *d += x * g;
+    }
 }
 
 /// Adds `src` into `dst`.
@@ -228,4 +251,63 @@ pub(crate) fn metronome(
         }
     }
     sounding
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Sample;
+    use std::sync::Arc;
+
+    /// The clip's frame `t` of the timeline, one frame at a time, as mix_clip was first written.
+    fn reference(clip: &Clip, t: u64) -> (f32, f32) {
+        if t < clip.start || t >= clip.end() {
+            return (0.0, 0.0);
+        }
+        let into = t - clip.start;
+        let mut g = clip.gain;
+        if into < clip.fade_in as u64 {
+            g *= into as f32 / clip.fade_in as f32;
+        }
+        let left_over = clip.len - into;
+        if left_over < clip.fade_out as u64 {
+            g *= left_over as f32 / clip.fade_out as f32;
+        }
+        let s = (clip.offset + into) as usize;
+        (clip.sample.left[s] * g, clip.sample.right[s] * g)
+    }
+
+    #[test]
+    fn clips_mix_the_same_in_any_block_with_any_fades() {
+        let left: Vec<f32> = (0..500)
+            .map(|i| ((i * 7919) % 101) as f32 / 50.0 - 1.0)
+            .collect();
+        let right: Vec<f32> = left.iter().map(|v| -v * 0.5).collect();
+        let sample = Arc::new(Sample::new(left, right));
+        // Fades shorter than, overlapping and longer than the clip.
+        for (fade_in, fade_out) in [(0, 0), (10, 20), (150, 120), (400, 30), (0, 300)] {
+            let clip = Clip {
+                id: 1,
+                start: 37,
+                offset: 13,
+                len: 250,
+                gain: 0.8,
+                fade_in,
+                fade_out,
+                sample: sample.clone(),
+            };
+            for block in [1usize, 16, 64, 100] {
+                let mut from = 0;
+                while from < 340 {
+                    let (mut l, mut r) = (vec![0.0; block], vec![0.0; block]);
+                    mix_clip(&clip, from, &mut l, &mut r);
+                    for i in 0..block {
+                        let (a, b) = reference(&clip, from + i as u64);
+                        assert!((l[i] - a).abs() < 1e-6 && (r[i] - b).abs() < 1e-6);
+                    }
+                    from += block as u64;
+                }
+            }
+        }
+    }
 }

@@ -15,6 +15,34 @@ pub fn gain_to_db(g: f32) -> f32 {
     20.0 * g.max(1e-8).log10()
 }
 
+/// 20 log10(x) for x > 0 (silence as -160 dB), within 0.01 dB: a polynomial for log2 of the
+/// mantissa, so the compressor's detector needs no library logarithm per frame (which in
+/// WebAssembly is software).
+#[inline]
+pub fn fast_db(x: f32) -> f32 {
+    let bits = x.max(1e-8).to_bits();
+    let e = ((bits >> 23) & 0xff) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000) - 1.0; // 0..1
+                                                                      // log2(1 + m), degree 6.
+    let p = m
+        * (std::f32::consts::LOG2_E
+            + m * (-0.721_347_5
+                + m * (0.479_381_6 + m * (-0.340_271_3 + m * (0.194_607_6 + m * -0.054_062_2)))));
+    6.020_6 * (e as f32 + p)
+}
+
+/// 10^(db / 20), within 0.1% relative: 2^y as an exponent and a polynomial.
+#[inline]
+pub fn fast_gain(db: f32) -> f32 {
+    let y = (db * 0.166_096_4).max(-126.0); // log2 of the gain
+    let i = y.floor();
+    let f = y - i;
+    let p = 1.0
+        + f * (std::f32::consts::LN_2
+            + f * (0.240_226_5 + f * (0.055_504_1 + f * (0.009_618_1 + f * 0.001_333_4))));
+    f32::from_bits(((i as i32 + 127) as u32) << 23) * p
+}
+
 // ---- Biquad filters (Robert Bristow-Johnson's cookbook) ----
 
 /// The coefficients of one second-order section, normalised so a0 = 1.
@@ -447,7 +475,7 @@ impl Compressor {
             let target = if x < quiet {
                 0.0
             } else {
-                gain_reduction(gain_to_db(x), s.threshold_db, s.ratio, s.knee_db)
+                gain_reduction(fast_db(x), s.threshold_db, s.ratio, s.knee_db)
             };
             let a = if target < env {
                 self.attack
@@ -462,7 +490,7 @@ impl Compressor {
             let g = if env == 0.0 {
                 self.makeup
             } else {
-                db_to_gain(env) * self.makeup
+                fast_gain(env) * self.makeup
             };
             left[i] *= g;
             right[i] *= g;
@@ -783,6 +811,25 @@ impl Reverb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_decibels_match_the_library() {
+        let mut worst_db = 0.0f32;
+        let mut x = 1e-6f32;
+        while x < 8.0 {
+            worst_db = worst_db.max((fast_db(x) - gain_to_db(x)).abs());
+            x *= 1.0007;
+        }
+        let mut worst_gain = 0.0f32;
+        let mut d = -120.0f32;
+        while d < 24.0 {
+            let a = db_to_gain(d);
+            worst_gain = worst_gain.max(((fast_gain(d) - a) / a).abs());
+            d += 0.013;
+        }
+        assert!(worst_db < 0.01, "{worst_db} dB");
+        assert!(worst_gain < 1e-3, "{worst_gain}");
+    }
 
     fn close(a: f32, b: f32, tol: f32) -> bool {
         (a - b).abs() <= tol

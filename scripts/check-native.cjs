@@ -33,7 +33,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     return route.fulfill({ contentType: 'application/octet-stream', body: b });
   });
   await page.addInitScript(() => {
-    window.__RIPPLE_NATIVE__ = { buffer: 128 };
+    window.__RIPPLE_NATIVE__ = { buffer: 128, buffers: [32, 64, 128, 256, 512] };
+    let buffer = 128;
     window.__sent = [];
     let position = 0;
     let playing = false;
@@ -51,13 +52,14 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
+          buffer: { type: 'buffer', frames: (buffer = m.frames), error: null },
         }[m.type];
         if (answer) setTimeout(() => window.__ripple(answer), 5);
       },
     };
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), returns: [0, 0] });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), returns: [0, 0], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0 } });
     }, 33);
   });
   try {
@@ -99,6 +101,14 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).state), 'AQID', 'bytes 1 2 3');
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && !m.path), null, { timeout: 5000 });
+
+    // Audio: the header shows the latency; the dialog changes the buffer size.
+    await page.waitForFunction(() => document.querySelector('#audio').textContent === '6.1 ms');
+    await page.click('#audio');
+    await page.selectOption('#audio-buffer', '64');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'buffer' && m.frames === 64));
+    await page.waitForFunction(() => document.querySelector('#audio').textContent === '4.7 ms');
+    await page.click('#audio-close');
 
     assert.deepEqual(errors, []);
     console.log('native: ok');

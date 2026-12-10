@@ -107,7 +107,8 @@ export class EngineLink {
     const ref = ++this.refs;
     return new Promise((resolve) => {
       this.waiting.set(ref, resolve);
-      this.send({ type: 'sample', ref, left, right }, [left.buffer, right.buffer]);
+      // A running context copies it in a slice per block; otherwise there's no audio to spare.
+      this.send({ type: 'sample', ref, left, right, now: this.ctx?.state !== 'running' }, [left.buffer, right.buffer]);
     });
   }
 
@@ -209,6 +210,14 @@ export class EngineLink {
       this.waiting.set(`t${ref}`, resolve);
       this.send({ type: 'takes', ref });
     });
+  }
+
+  // What the browser adds between the engine and the speakers, in ms (no buffer to choose:
+  // the browser and the system set it).
+  latency() {
+    const c = this.ctx;
+    const outMs = c && c.state === 'running' ? ((c.baseLatency || 0) + (c.outputLatency || 0)) * 1000 : null;
+    return { outMs, inMs: this.input ? this.input.latency * 1000 - (outMs || 0) : null, buffer: null, buffers: [] };
   }
 
   onStatus(fn) {
