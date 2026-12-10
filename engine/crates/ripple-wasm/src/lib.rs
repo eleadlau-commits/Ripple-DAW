@@ -23,7 +23,10 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 enum Slot {
-    Staging(Vec<f32>, Vec<f32>),
+    /// Being written from JavaScript: room for `frames` frames per channel, set as written
+    /// (its length) on commit. Not filled with zeros first: on the audio thread that would
+    /// cost as much as the copy.
+    Staging(Vec<f32>, Vec<f32>, usize),
     Ready(Arc<Sample>),
     Empty,
 }
@@ -134,7 +137,8 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
 #[no_mangle]
 pub extern "C" fn rl_sample_new(frames: u32) -> u32 {
     with(|st| {
-        let slot = Slot::Staging(vec![0.0; frames as usize], vec![0.0; frames as usize]);
+        let n = frames as usize;
+        let slot = Slot::Staging(Vec::with_capacity(n), Vec::with_capacity(n), n);
         match st.samples.iter().position(|s| matches!(s, Slot::Empty)) {
             Some(i) => {
                 st.samples[i] = slot;
@@ -152,17 +156,25 @@ pub extern "C" fn rl_sample_new(frames: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn rl_sample_ptr(id: u32, channel: u32) -> usize {
     with(|st| match st.samples.get_mut(id as usize) {
-        Some(Slot::Staging(l, r)) => (if channel == 0 { l } else { r }).as_mut_ptr() as usize,
+        Some(Slot::Staging(l, r, _)) => (if channel == 0 { l } else { r }).as_mut_ptr() as usize,
         _ => 0,
     })
 }
 
-/// Makes a written staging buffer usable by clips. Returns 0, or -1 if `id` isn't staging.
+/// Makes a written staging buffer usable by clips; every frame of both channels must have been
+/// written. Returns 0, or -1 if `id` isn't staging.
 #[no_mangle]
 pub extern "C" fn rl_sample_commit(id: u32) -> i32 {
     with(|st| match st.samples.get_mut(id as usize) {
         Some(slot @ Slot::Staging(..)) => {
-            if let Slot::Staging(l, r) = std::mem::replace(slot, Slot::Empty) {
+            if let Slot::Staging(mut l, mut r, n) = std::mem::replace(slot, Slot::Empty) {
+                // SAFETY: both have room for n frames (with_capacity), and the caller has
+                // written all of them through rl_sample_ptr before committing; WebAssembly
+                // memory holds no invalid bit patterns for f32 in any case.
+                unsafe {
+                    l.set_len(n);
+                    r.set_len(n);
+                }
                 *slot = Slot::Ready(Arc::new(Sample::new(l, r)));
             }
             0

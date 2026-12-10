@@ -85,6 +85,50 @@ impl Audio {
         Ok(true)
     }
 
+    /// Opens the device again with `frames` frames per callback. If the driver refuses, the
+    /// old size is opened again and the error returned.
+    pub fn set_buffer(&mut self, frames: u32) -> Res<()> {
+        if frames == self.options.buffer {
+            return Ok(());
+        }
+        drop(self.streams.take()); // the engine comes back through back_rx
+        let engine = self
+            .back_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "the driver kept the engine")?;
+        let old = self.options.buffer;
+        self.options.buffer = frames;
+        // If `open` fails, the engine's holder is dropped with the half-made stream and sends
+        // it back through back_rx, so the old size can be opened again.
+        match open(
+            &self.device,
+            &self.options,
+            engine,
+            &self.shared,
+            &self.back_tx,
+        ) {
+            Ok(st) => {
+                self.streams = Some(st);
+                Ok(())
+            }
+            Err(e) => {
+                self.options.buffer = old;
+                let engine = self
+                    .back_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| format!("{e}; and the engine was lost"))?;
+                self.streams = Some(open(
+                    &self.device,
+                    &self.options,
+                    engine,
+                    &self.shared,
+                    &self.back_tx,
+                )?);
+                Err(e)
+            }
+        }
+    }
+
     /// Stops the device; the engine is handed back.
     pub fn stop(mut self) -> Option<Engine> {
         drop(self.streams.take());
@@ -248,6 +292,18 @@ pub fn open(
         engine: Some(engine),
         back: back.clone(),
     };
+    // The input first: cpal's ASIO runs the streams' callbacks in the order they were made, each
+    // buffer switch, so this way the output's block finds this same switch's input waiting
+    // instead of the one before it (a whole buffer of monitoring latency).
+    let input = match input_parts {
+        None => None,
+        Some((format, cfg)) => Some(match format {
+            SampleFormat::F32 => build_input::<f32>(device, &cfg, ring_tx, shared),
+            SampleFormat::I32 => build_input::<i32>(device, &cfg, ring_tx, shared),
+            SampleFormat::I16 => build_input::<i16>(device, &cfg, ring_tx, shared),
+            f => return Err(format!("unsupported input sample format {f}")),
+        }?),
+    };
     let output = match out_cfg.sample_format() {
         SampleFormat::F32 => {
             build_output::<f32>(device, &out, holder, in_channels, ring_rx, shared)
@@ -260,15 +316,6 @@ pub fn open(
         }
         f => return Err(format!("unsupported sample format {f}")),
     }?;
-    let input = match input_parts {
-        None => None,
-        Some((format, cfg)) => Some(match format {
-            SampleFormat::F32 => build_input::<f32>(device, &cfg, ring_tx, shared),
-            SampleFormat::I32 => build_input::<i32>(device, &cfg, ring_tx, shared),
-            SampleFormat::I16 => build_input::<i16>(device, &cfg, ring_tx, shared),
-            f => return Err(format!("unsupported input sample format {f}")),
-        }?),
-    };
     if let Some(i) = &input {
         i.play().map_err(|e| e.to_string())?;
     }
@@ -341,6 +388,7 @@ where
             *config,
             move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
                 let start = Instant::now();
+                flush_denormals();
                 let ts = info.timestamp();
                 let lat = ts.playback.saturating_duration_since(ts.callback);
                 s.out_latency_ns
@@ -388,4 +436,19 @@ where
             None,
         )
         .map_err(|e| e.to_string())
+}
+
+/// Treats tiny numbers as zero on this thread (flush-to-zero and denormals-are-zero), as
+/// every DAW does on its audio thread: a decaying filter or a plug-in's reverb tail then never
+/// slows to a crawl on denormal arithmetic. Cheap enough to do each callback, which also covers
+/// a driver that changes threads.
+#[inline]
+fn flush_denormals() {
+    #[cfg(target_arch = "x86_64")]
+    #[allow(deprecated)]
+    // SAFETY: only sets the FTZ (bit 15) and DAZ (bit 6) flags of this thread's MXCSR.
+    unsafe {
+        use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+        _mm_setcsr(_mm_getcsr() | 0x8040);
+    }
 }

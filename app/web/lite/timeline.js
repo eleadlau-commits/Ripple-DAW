@@ -117,6 +117,7 @@ export class Timeline {
 
   // Gives a take's waveform a row in the peak texture.
   setPeaks(media, peaks) {
+    this.dirty = true; // draw again even if nothing else changed
     if (this.rows.has(media)) return;
     const row = this.rowData.length;
     const data = peaks.subarray(0, PEAK_W);

@@ -3,6 +3,9 @@ import { applyTrackFx, applyReturns, applyInstrument, addMidiClip, setAutomation
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
 
+// Frames of each channel an import copies per block: about 0.2 ms of work.
+const CHUNK = 65536;
+
 class RippleEngine extends AudioWorkletProcessor {
   constructor(options) {
     super();
@@ -11,26 +14,58 @@ class RippleEngine extends AudioWorkletProcessor {
     this.w.rl_init(maxBlock, tracks, clipsPerTrack);
     this.tracks = tracks;
     this.blocks = 0;
+    this.imports = []; // samples being copied in, a slice per block
     this.port.onmessage = (e) => this.message(e.data);
   }
 
-  // A view into the module's memory. Made fresh each time: memory can grow, which detaches old views.
+  // A view into the module's memory. Memory can grow, which detaches old views.
   view(ptr, n) {
     return new Float32Array(this.w.memory.buffer, ptr, n);
+  }
+
+  // The views process() uses every block, made again only when memory has grown, so the audio
+  // thread makes no garbage for the collector in the steady state.
+  views(n) {
+    const buf = this.w.memory.buffer;
+    if (this.cache?.buf !== buf || this.cache.n !== n) {
+      const w = this.w;
+      this.cache = {
+        buf, n,
+        out: [this.view(w.rl_out_ptr(0), n), this.view(w.rl_out_ptr(1), n)],
+        input: [this.view(w.rl_input_ptr(), n), this.view(w.rl_input_ptr() + n * 4, n)],
+      };
+    }
+    return this.cache;
+  }
+
+  // Copies the next slice of the oldest import (CHUNK frames of each channel) and commits it
+  // when it is all there: a long file arrives over many blocks instead of stalling one.
+  importSlice() {
+    const job = this.imports[0];
+    if (!job) return;
+    const w = this.w;
+    const n = job.left.length;
+    if (job.id == null) job.id = w.rl_sample_new(n);
+    const end = Math.min(n, job.at + CHUNK);
+    this.view(w.rl_sample_ptr(job.id, 0) + job.at * 4, end - job.at).set(job.left.subarray(job.at, end));
+    this.view(w.rl_sample_ptr(job.id, 1) + job.at * 4, end - job.at).set(job.right.subarray(job.at, end));
+    job.at = end;
+    if (end === n) {
+      w.rl_sample_commit(job.id);
+      this.imports.shift();
+      this.port.postMessage({ type: 'sample', ref: job.ref, id: job.id });
+    }
   }
 
   message(m) {
     const w = this.w;
     switch (m.type) {
-      case 'sample': {
-        const n = m.left.length;
-        const id = w.rl_sample_new(n);
-        this.view(w.rl_sample_ptr(id, 0), n).set(m.left);
-        this.view(w.rl_sample_ptr(id, 1), n).set(m.right);
-        w.rl_sample_commit(id);
-        this.port.postMessage({ type: 'sample', ref: m.ref, id });
+      case 'sample':
+        this.imports.push({ ref: m.ref, left: m.left, right: m.right, at: 0, id: null });
+        // Short ones at once, and everything while nothing plays (a suspended context runs no
+        // blocks to copy in).
+        if (m.left.length <= CHUNK || m.now) while (this.imports.length) this.importSlice();
         break;
-      }
       case 'clip': w.rl_clip_add(m.track, m.clip, m.sample, m.start, m.offset || 0, m.len, m.gain ?? 1, m.fadeIn || 0, m.fadeOut || 0); break;
       case 'free': w.rl_sample_free(m.sample); break;
       case 'remove': w.rl_clip_remove(m.track, m.clip); break;
@@ -90,14 +125,16 @@ class RippleEngine extends AudioWorkletProcessor {
     if (input && input.length) {
       // The interface's input (up to two channels), planar, for armed and monitoring tracks.
       const ch = Math.min(2, input.length);
-      const dst = this.view(w.rl_input_ptr(), ch * n);
-      for (let c = 0; c < ch; c++) dst.set(input[c], c * n);
+      const v = this.views(n);
+      for (let c = 0; c < ch; c++) v.input[c].set(input[c]);
       w.rl_process_in(n, ch);
     } else {
       w.rl_process(n);
     }
-    out[0].set(this.view(w.rl_out_ptr(0), n));
-    if (out[1]) out[1].set(this.view(w.rl_out_ptr(1), n));
+    const v = this.views(n); // again: processing never grows memory, but be sure
+    out[0].set(v.out[0]);
+    if (out[1]) out[1].set(v.out[1]);
+    if (this.imports.length) this.importSlice();
     // Status for the page about 47 times a second (every 8 blocks of 128 frames).
     if (++this.blocks % 8 === 0) {
       const peaks = new Float32Array(this.tracks);

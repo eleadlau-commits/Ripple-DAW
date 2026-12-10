@@ -13,8 +13,45 @@ use tao::window::{Window, WindowBuilder, WindowId};
 use wry::http::{header, Request, Response, StatusCode};
 use wry::WebViewBuilder;
 
-/// Frames per audio callback: the standard setup's buffer.
+/// Frames per audio callback unless the person chose another size.
 const BUFFER: u32 = 128;
+/// The sizes the page offers; the driver may refuse some.
+const BUFFERS: [u32; 5] = [32, 64, 128, 256, 512];
+
+/// Where the app keeps its own settings: %APPDATA%\Ripple Workspace\settings.json.
+fn settings_path() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("APPDATA")?)
+            .join("Ripple Workspace")
+            .join("settings.json"),
+    )
+}
+
+fn read_settings() -> Value {
+    settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn write_setting(key: &str, value: Value) {
+    let Some(path) = settings_path() else { return };
+    let mut s = read_settings();
+    s[key] = value;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, s.to_string());
+}
+
+/// The buffer size saved last time, if it is one we offer.
+fn saved_buffer() -> u32 {
+    read_settings()["buffer"]
+        .as_u64()
+        .map(|b| b as u32)
+        .filter(|b| BUFFERS.contains(b))
+        .unwrap_or(BUFFER)
+}
 
 enum UserEvent {
     /// About 30 times a second: status to the page, freeing, driver resets.
@@ -25,6 +62,8 @@ enum UserEvent {
     Editor(usize, i32),
     /// A plug-in asked for its window to be this size.
     Resize(WindowId, i32, i32),
+    /// The page asked for another buffer size.
+    Buffer(u32),
 }
 
 /// A plug-in's window: the host window and the plug-in's view inside it.
@@ -130,12 +169,13 @@ pub fn run() -> Result<(), String> {
     let root = web_root()?;
     let (backend, engine) = Backend::new(config(4096));
     let backend = Arc::new(Mutex::new(backend));
+    let buffer = saved_buffer();
 
     // The interface: inputs too where there are any.
     let audio = audio::Audio::start(
         None,
         audio::Options {
-            buffer: BUFFER,
+            buffer,
             record: true,
         },
         engine,
@@ -146,7 +186,7 @@ pub fn run() -> Result<(), String> {
         audio::Audio::start(
             None,
             audio::Options {
-                buffer: BUFFER,
+                buffer,
                 record: false,
             },
             e,
@@ -169,7 +209,10 @@ pub fn run() -> Result<(), String> {
     let b_ipc = backend.clone();
     let reply = proxy.clone();
     let webview = WebViewBuilder::new()
-        .with_initialization_script("window.__RIPPLE_NATIVE__ = { buffer: 128 };")
+        .with_initialization_script(format!(
+            "window.__RIPPLE_NATIVE__ = {};",
+            json!({ "buffer": buffer, "buffers": BUFFERS })
+        ))
         .with_custom_protocol("ripple".into(), move |_id, req: Request<Vec<u8>>| {
             let path = req.uri().path().to_string();
             match (req.method().as_str(), path.as_str()) {
@@ -215,6 +258,13 @@ pub fn run() -> Result<(), String> {
         .with_ipc_handler(move |req: Request<String>| {
             // Plug-in windows are made on the event loop, which owns the windows.
             if let Ok(v) = serde_json::from_str::<Value>(req.body()) {
+                if v["type"] == "buffer" {
+                    let frames = v["frames"].as_u64().unwrap_or(0) as u32;
+                    if BUFFERS.contains(&frames) {
+                        let _ = reply.send_event(UserEvent::Buffer(frames));
+                    }
+                    return;
+                }
                 if v["type"] == "editor" {
                     let track = v["track"].as_u64().unwrap_or(0) as usize;
                     let slot = v["slot"].as_i64().unwrap_or(0) as i32;
@@ -297,6 +347,16 @@ pub fn run() -> Result<(), String> {
                     }
                 }
             }
+            Event::UserEvent(UserEvent::Buffer(frames)) => {
+                let result = audio.lock().unwrap().set_buffer(frames);
+                let now = audio.lock().unwrap().options.buffer;
+                if result.is_ok() {
+                    write_setting("buffer", json!(frames));
+                }
+                let answer = json!({ "type": "buffer", "frames": now, "error": result.err() });
+                let _ = webview
+                    .evaluate_script(&format!("window.__ripple && window.__ripple({answer})"));
+            }
             Event::UserEvent(UserEvent::Resize(id, w, h)) => {
                 if let Some(e) = editors.get(&id) {
                     e.window
@@ -320,12 +380,20 @@ pub fn run() -> Result<(), String> {
                 editors.remove(&window_id); // the view is removed, then the window closes
             }
             Event::UserEvent(UserEvent::Tick) => {
-                let status = {
+                let mut status = {
                     let mut b = backend.lock().unwrap();
                     b.collect();
                     b.status()
                 };
                 if let Ok(mut a) = audio.lock() {
+                    let sh = &a.shared;
+                    let ms = |ns: u64| ns as f64 / 1e6;
+                    status["audio"] = json!({
+                        "buffer": a.options.buffer,
+                        "inMs": ms(sh.in_latency_ns.load(std::sync::atomic::Ordering::Relaxed)),
+                        "outMs": ms(sh.out_latency_ns.load(std::sync::atomic::Ordering::Relaxed)),
+                        "late": sh.late.load(std::sync::atomic::Ordering::Relaxed),
+                    });
                     backend
                         .lock()
                         .unwrap()

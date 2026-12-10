@@ -266,18 +266,42 @@ function renderBin() {
 
 // ---- Frame loop ----
 
+// What the timeline shows, as a string: while it stays the same (nothing playing, nothing
+// dragged, nothing changed) the frame skips drawing, so an idle page costs next to nothing and
+// leaves the main thread to MIDI and the engine's messages.
+let drawn = '';
+const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+const setTransform = (el, t) => { if (el.style.transform !== t) el.style.transform = t; };
+function timelineKey(pos, tempo, loop, sections) {
+  return [
+    view.scrollX, view.scrollY, view.pps, view.width, view.height, devicePixelRatio, pos,
+    tempo.bpm, tempo.beats, tempo.startOffset, ui.gridPx, ui.lane, ui.recording, ui.auto,
+    ui.autoHot?.lane, ui.autoHot?.point, [...ui.sel].join(), [...ui.armed].join(),
+    loop.on, loop.start, loop.end, sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
+  ].join('|');
+}
+let lastClips = null, lastTracks = null;
+
 function frame() {
   const pos = engine.position() / RATE;
   if (ui.playing && !ui.drag) view.follow(pos);
   const tempo = song.tempo();
   const d = ui.drag;
-  timeline.draw({
+  const loop = song.loop();
+  const sections = L.sectionsOf(song.room);
+  const key = timelineKey(pos, tempo, loop, sections);
+  const changed = d || timeline.dirty || key !== drawn || ui.clips !== lastClips || ui.tracks !== lastTracks;
+  timeline.dirty = false;
+  drawn = key;
+  lastClips = ui.clips;
+  lastTracks = ui.tracks;
+  if (changed) timeline.draw({
     view, tempo, tracks: ui.tracks, clips: d?.preview ? d.preview(ui.clips) : ui.clips,
     selected: ui.sel, moving: d?.moved && d.kind === 'move' ? d.ids : null, selectedLane: ui.lane,
     playhead: pos, gridPx: ui.gridPx, audible: (lane) => L.audible(ui.tracks, lane),
-    armed: ui.armed, recording: ui.recording, loop: d?.kind === 'loop' ? d.loop : song.loop(),
+    armed: ui.armed, recording: ui.recording, loop: d?.kind === 'loop' ? d.loop : loop,
     box: d?.kind === 'box' && d.moved ? d.box : null,
-    sections: d?.kind === 'section' && d.moved ? L.sectionsOf(song.room).map((m) => (m.id === d.id ? { ...m, t: d.t } : m)).sort((a, b) => a.t - b.t) : L.sectionsOf(song.room),
+    sections: d?.kind === 'section' && d.moved ? sections.map((m) => (m.id === d.id ? { ...m, t: d.t } : m)).sort((a, b) => a.t - b.t) : sections,
     auto: ui.auto ? {
       key: autoKey,
       points: (t) => (d?.kind === 'auto' && d.lane === t.lane ? d.points : t.automation[autoKey(t.lane)] || []),
@@ -288,19 +312,19 @@ function frame() {
   for (const h of heads) {
     if (!h) continue;
     const g = L.valueAt(h.t.automation.gain, pos), p = L.valueAt(h.t.automation.pan, pos);
-    if (g != null) h.vol.textContent = dbText(Math.max(-70, L.toDb(g)));
-    if (p != null) h.pan.textContent = panText(p * 50);
+    if (g != null) setText(h.vol, dbText(Math.max(-70, L.toDb(g))));
+    if (p != null) setText(h.pan, panText(p * 50));
   }
   $('stage').classList.toggle('counting', engine.status.counting > 0);
-  $('barbeat').textContent = barBeat(pos, tempo);
-  $('clock').textContent = clock(pos);
-  $('head-rows').style.transform = `translateY(${-view.scrollY}px)`;
+  setText($('barbeat'), barBeat(pos, tempo));
+  setText($('clock'), clock(pos));
+  setTransform($('head-rows'), `translateY(${-view.scrollY}px)`);
   const s = engine.status;
-  for (let i = 0; i < meters.length; i++) if (meters[i]) meters[i].style.transform = `scaleX(${Math.min(1, (s.peaks[i] || 0) * 1.4)})`;
+  for (let i = 0; i < meters.length; i++) if (meters[i]) setTransform(meters[i], `scaleX(${Math.min(1, (s.peaks[i] || 0) * 1.4)})`);
   devices.meter(s);
   ui.playhead = pos;
   if (roll.id && ui.playing) roll.draw();
-  $('master').firstChild.style.transform = `scaleX(${Math.min(1, Math.max(s.master[0], s.master[1]))})`;
+  setTransform($('master').firstChild, `scaleX(${Math.min(1, Math.max(s.master[0], s.master[1]))})`);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
@@ -973,7 +997,7 @@ add({ id: 'comp', name: 'Compressor on or off (selected track)', keys: ['Ctrl+Al
 
 document.addEventListener('keydown', (e) => {
   if (e.target.closest?.('input') && e.target !== $('palette-input')) return;
-  if (!$('palette').hidden || !$('export-box').hidden) return;
+  if (!$('palette').hidden || !$('export-box').hidden || !$('audio-box').hidden) return;
   lastKey = e;
   if (roll.key(e)) { e.preventDefault(); return; }
   if (midi.key(e, true)) { e.preventDefault(); return; }
@@ -992,6 +1016,49 @@ $('save').onclick = () => commands.run('save');
 $('add').onclick = () => commands.run('add-audio');
 $('palette-btn').onclick = () => commands.run('palette');
 $('export').onclick = () => commands.run('export');
+
+// ---- Audio: latency, and the buffer size in the desktop app ----
+
+const msText = (v) => (v == null ? '…' : `${v.toFixed(1)} ms`);
+function audioText() {
+  const l = engine.latency();
+  const own = l.buffer ? (l.buffer / RATE) * 1000 : 0;
+  // What you hear a key or a knob after: the buffer plus what the output adds.
+  return l.outMs == null && !own ? 'Audio' : msText((l.outMs || 0) + own);
+}
+function showAudio() {
+  const l = engine.latency();
+  const row = $('audio-buffer-row'), sel = $('audio-buffer');
+  row.hidden = !l.buffers.length;
+  if (l.buffers.length) {
+    sel.replaceChildren(...l.buffers.map((b) => {
+      const o = document.createElement('option');
+      o.value = b;
+      o.textContent = `${b} frames (${((b / RATE) * 1000).toFixed(2)} ms)`;
+      o.selected = b === l.buffer;
+      return o;
+    }));
+  }
+  const parts = [];
+  if (l.outMs != null) parts.push(`Output ${msText(l.outMs)}`);
+  if (l.inMs != null) parts.push(`input ${msText(l.inMs)}`);
+  if (l.late) parts.push(`${l.late} dropout${l.late === 1 ? '' : 's'} so far`);
+  $('audio-info').textContent = parts.length ? `${parts.join(', ')}, as the ${engine.native ? 'driver' : 'browser'} reports it.` : 'Play something to measure the latency.';
+  $('audio-note').textContent = engine.native
+    ? 'Smaller buffers answer sooner but need more of the computer: if you hear crackles, pick a bigger one.'
+    : 'The browser and the system set this latency. For the lowest, use Ripple Workspace for Windows with your interface’s ASIO driver.';
+}
+$('audio').onclick = () => { showAudio(); $('audio-box').hidden = false; $('audio-close').focus(); };
+$('audio-close').onclick = () => { $('audio-box').hidden = true; };
+$('audio-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') $('audio-box').hidden = true; });
+$('audio-buffer').onchange = async (e) => {
+  const frames = Number(e.target.value);
+  const r = await engine.setBuffer(frames);
+  if (r?.error) toast(`The driver refused ${frames} frames: ${r.error}`);
+  else toast(`Buffer: ${r?.frames ?? frames} frames`);
+  showAudio();
+};
+setInterval(() => { const t = audioText(); if ($('audio').textContent !== t) $('audio').textContent = t; }, 1000);
 
 // ---- Command palette ----
 

@@ -41,4 +41,24 @@ assert.equal(t.takes[0].start, 1024 - 28, 'moved earlier by the offset');
 assert.equal(t.takes[0].left.length, 4 * 128);
 assert.ok(Math.abs(t.takes[0].right[100] - 0.3) < 1e-6);
 assert.equal(t.dropped, 0);
+// A long import while playing arrives a slice per block, never all in one; then it plays.
+{
+  const long = 200000; // over three slices
+  const left = new Float32Array(long).map((_, i) => (i % 7) / 10), right = left.slice();
+  const before = p.port.posted.length;
+  p.port.onmessage({ data: { type: 'sample', ref: 9, left, right } });
+  assert.ok(!p.port.posted.slice(before).some((m) => m.ref === 9), 'not copied in one go');
+  let blocks = 0;
+  while (!p.port.posted.some((m) => m.type === 'sample' && m.ref === 9)) { p.process([], out); blocks++; }
+  assert.equal(blocks, 4);
+  const id9 = p.port.posted.find((m) => m.type === 'sample' && m.ref === 9).id;
+  p.port.onmessage({ data: { type: 'clear' } });
+  p.port.onmessage({ data: { type: 'clip', track: 2, clip: 5, sample: id9, start: 0, offset: 150000, len: 1000 } });
+  p.port.onmessage({ data: { type: 'pan', track: 2, pan: -1 } });
+  p.port.onmessage({ data: { type: 'seek', frame: 0 } });
+  p.process([], out);
+  // The last slice landed where it belongs: frame 150003 of the file is (150003 % 7) / 10.
+  assert.ok(Math.abs(out[0][0][3] - ((150003 % 7) / 10)) < 1e-5, `got ${out[0][0][3]}`);
+}
+
 console.log('worklet: ok');
