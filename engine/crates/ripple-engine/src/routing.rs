@@ -142,6 +142,10 @@ pub(crate) struct Routing {
     soloed: Vec<bool>,
     pub zeros: Vec<f32>,
     pub max_block: usize,
+    /// A route changed since the order was last made: reorder once, after this block's commands.
+    pub dirty: bool,
+    stack: Vec<usize>,
+    seen: Vec<bool>,
 }
 
 impl Routing {
@@ -166,9 +170,44 @@ impl Routing {
             soloed: vec![false; tracks],
             zeros: vec![0.0; max_block],
             max_block,
+            dirty: false,
+            stack: Vec::with_capacity(tracks),
+            seen: vec![false; tracks],
         };
         r.order.extend(0..tracks);
         r
+    }
+
+    /// Whether `to` hears `from` (at any depth): following what `from` feeds (its group) and
+    /// what it keys. A new edge `a -> b` makes a loop exactly when `reaches(b, a)`. Visits only
+    /// what lies downstream of `from`; never allocates.
+    pub fn reaches(&mut self, from: usize, to: usize) -> bool {
+        let n = self.outputs.len();
+        if from >= n || to >= n {
+            return false;
+        }
+        self.seen[..n].fill(false);
+        self.stack.clear();
+        self.stack.push(from);
+        self.seen[from] = true;
+        while let Some(v) = self.stack.pop() {
+            if v == to {
+                return true;
+            }
+            if let Some(g) = self.outputs[v] {
+                if g < n && !self.seen[g] {
+                    self.seen[g] = true;
+                    self.stack.push(g);
+                }
+            }
+            for t in 0..n {
+                if !self.seen[t] && self.keys[t].contains(&Some(v)) {
+                    self.seen[t] = true;
+                    self.stack.push(t);
+                }
+            }
+        }
+        false
     }
 
     /// Recomputes the order after a change to `outputs` or `keys`; false (and nothing changed

@@ -31,6 +31,14 @@ fn main() {
             print(bench::run_mix(tracks, block, 1000));
         }
     }
+    println!("routing a whole song in one block (groups of 8, every compressor keyed by track 0), 32 frames:");
+    for tracks in [64, 128] {
+        let us = bench::run_routing_burst(tracks, 20);
+        println!(
+            "  {tracks:5} tracks  {us:8.1} us  {:5.1}% of the block",
+            us / (32.0 / 48.0 * 1000.0) * 100.0
+        );
+    }
     println!("16 instrument tracks with 4,800-note clips, at 0 s and at 590 s:");
     for &block in &[32, 128] {
         for at in [0.0, 590.0] {
