@@ -245,6 +245,27 @@ fn process_never_allocates_or_frees() {
                 },
             })
             .unwrap();
+            // Groups and sidechains come and go; some are loops, refused.
+            ctl.send(Command::SetTrackOutput {
+                track: t,
+                output: if round % 3 == 0 { None } else { Some(5) },
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackOutput {
+                track: 5,
+                output: if round % 11 == 0 { Some(t) } else { None },
+            })
+            .unwrap();
+            ctl.send(Command::SetSidechain {
+                track: 4,
+                device: if round % 2 == 0 {
+                    Device::Comp
+                } else {
+                    Device::Gate
+                },
+                source: if round % 5 == 0 { None } else { Some(t) },
+            })
+            .unwrap();
             let order = [
                 Device::Utility,
                 Device::Comp,

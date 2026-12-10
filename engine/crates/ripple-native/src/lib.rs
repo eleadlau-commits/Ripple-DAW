@@ -176,6 +176,14 @@ impl Utility {
     }
 }
 
+/// Which tracks a track's compressor and gate listen to.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct Sidechain {
+    pub comp: Option<i64>,
+    pub gate: Option<i64>,
+}
+
 /// A chain from the page's device names; names it doesn't know are skipped.
 fn chain_of(names: &[String]) -> Option<Chain> {
     let list: Vec<Device> = names.iter().filter_map(|n| Device::from_name(n)).collect();
@@ -402,6 +410,12 @@ pub enum Msg {
         /// The devices' order, by name; those left out don't run.
         #[serde(default)]
         chain: Option<Vec<String>>,
+        /// The group track it sends into (-1 or none: the master).
+        #[serde(default)]
+        output: Option<i64>,
+        /// What its compressor and gate listen to (-1 or none: itself).
+        #[serde(default)]
+        sidechain: Option<Sidechain>,
     },
     Returns {
         list: Vec<Return>,
@@ -650,6 +664,8 @@ impl Backend {
                 gate,
                 utility,
                 chain,
+                output,
+                sidechain,
             } => {
                 if let Some(x) = saturator {
                     self.send(Command::SetTrackSaturator {
@@ -671,6 +687,21 @@ impl Backend {
                 }
                 if let Some(chain) = chain.as_deref().and_then(chain_of) {
                     self.send(Command::SetTrackChain { track, chain });
+                }
+                if let Some(o) = output {
+                    self.send(Command::SetTrackOutput {
+                        track,
+                        output: usize::try_from(o).ok(),
+                    });
+                }
+                if let Some(k) = sidechain {
+                    for (device, source) in [(Device::Comp, k.comp), (Device::Gate, k.gate)] {
+                        self.send(Command::SetSidechain {
+                            track,
+                            device,
+                            source: source.and_then(|s| usize::try_from(s).ok()),
+                        });
+                    }
                 }
                 for (send, amount) in sends.unwrap_or_default().into_iter().enumerate() {
                     self.send(Command::SetTrackSend {

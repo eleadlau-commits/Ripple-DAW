@@ -22,6 +22,7 @@ pub mod devices;
 mod dsp;
 pub mod fx;
 pub mod master;
+pub mod routing;
 pub mod stretch;
 pub mod synth;
 
@@ -439,6 +440,19 @@ pub enum Command {
         track: usize,
         utility: devices::UtilitySettings,
     },
+    /// Sends a track's sound into a group track (another track, which then plays what its
+    /// tracks send it), or to the master (`None`). Refused if it would make a loop.
+    SetTrackOutput {
+        track: usize,
+        output: Option<usize>,
+    },
+    /// What a track's compressor or gate listens to: another track's sound as it leaves that
+    /// track (after its fader), or its own (`None`). Refused if it would make a loop.
+    SetSidechain {
+        track: usize,
+        device: devices::Device,
+        source: Option<usize>,
+    },
     /// The order a track's devices run in; a device left out is not run.
     SetTrackChain {
         track: usize,
@@ -844,6 +858,7 @@ pub struct Engine {
     returned: rtrb::Producer<Garbage>,
     status: Arc<Status>,
     tracks: Vec<Track>,
+    routing: routing::Routing,
     scratch: [Vec<f32>; 2],
     returns: [Return; RETURNS],
     /// What the sends add up to, per return, for one block.
@@ -926,6 +941,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         returned: ret_tx,
         status: status.clone(),
         tracks,
+        routing: routing::Routing::new(config.tracks, config.max_block),
         scratch: [vec![0.0; config.max_block], vec![0.0; config.max_block]],
         returns: [ret; RETURNS],
         bus: [bus(), bus()],
@@ -1041,6 +1057,11 @@ impl Engine {
         }
     }
 
+    fn update_solo(&mut self) {
+        let tracks = &self.tracks;
+        self.routing.update_solo(|t| tracks[t].solo);
+    }
+
     fn refuse(&self) {
         self.status.refused.fetch_add(1, Ordering::Relaxed);
     }
@@ -1077,9 +1098,53 @@ impl Engine {
                     None => self.refuse(),
                 },
                 Command::SetTrackSolo { track, solo } => match self.tracks.get_mut(track) {
-                    Some(t) => t.solo = solo,
+                    Some(t) => {
+                        t.solo = solo;
+                        self.update_solo();
+                    }
                     None => self.refuse(),
                 },
+                Command::SetTrackOutput { track, output } => {
+                    let n = self.tracks.len();
+                    let fits = track < n && output.is_none_or(|g| g < n && g != track);
+                    let was = self.routing.outputs.get(track).copied();
+                    match (fits, was) {
+                        (true, Some(was)) => {
+                            self.routing.outputs[track] = output;
+                            if self.routing.reorder() {
+                                self.update_solo();
+                            } else {
+                                self.routing.outputs[track] = was;
+                                self.refuse();
+                            }
+                        }
+                        _ => self.refuse(),
+                    }
+                }
+                Command::SetSidechain {
+                    track,
+                    device,
+                    source,
+                } => {
+                    let n = self.tracks.len();
+                    let slot = match device {
+                        devices::Device::Comp => Some(0),
+                        devices::Device::Gate => Some(1),
+                        _ => None,
+                    };
+                    let fits = track < n && source.is_none_or(|s| s < n && s != track);
+                    match (slot, fits) {
+                        (Some(k), true) => {
+                            let was = self.routing.keys[track][k];
+                            self.routing.keys[track][k] = source;
+                            if !self.routing.reorder() {
+                                self.routing.keys[track][k] = was;
+                                self.refuse();
+                            }
+                        }
+                        _ => self.refuse(),
+                    }
+                }
                 Command::AddClip { track, clip } => {
                     let room = self
                         .tracks
@@ -1361,7 +1426,6 @@ impl Engine {
         left.fill(0.0);
         right.fill(0.0);
         let n = left.len();
-        let any_solo = self.tracks.iter().any(|t| t.solo);
         let from = self.position;
         // Rolling: playing and past any count-in. Clips, recording and the playhead need it.
         let counting = self.playing && self.counting > 0;
@@ -1390,6 +1454,9 @@ impl Engine {
             br[..n].fill(0.0);
         }
         let mut sent = [false; RETURNS];
+        let rt = &mut self.routing;
+        rt.fed.fill(false);
+        rt.tapped.fill(false);
         let transport = Transport {
             playing: rolling,
             position: from,
@@ -1397,15 +1464,19 @@ impl Engine {
             beats: self.tempo.beats,
             offset: self.tempo.offset as u64,
         };
-        for (ti, track) in self.tracks.iter_mut().enumerate() {
-            let allowed = !track.mute && (!any_solo || track.solo);
+        for oi in 0..rt.order.len() {
+            let ti = rt.order[oi];
+            let track = &mut self.tracks[ti];
+            let allowed = !track.mute && rt.solo_ok[ti];
+            let group = rt.children[ti] > 0;
+            let fed = group && rt.fed[ti];
             let monitoring = track.monitoring();
             let ringing = track.instrument
                 && match &track.player {
                     Some(p) => p.sounding(),
                     None => track.synth.active(),
                 };
-            let audible = allowed && (rolling || monitoring || ringing);
+            let audible = allowed && (rolling || monitoring || ringing || fed);
             // Automation, read where the block ends: the ramps below run from its value at the
             // block's start, so a straight line is followed exactly.
             let end = from + n as u64;
@@ -1488,9 +1559,28 @@ impl Engine {
                     any = true;
                 }
             }
+            // A group plays what its tracks sent it.
+            if fed {
+                let (bl, br) = rt.bus_mut(ti, n);
+                dsp::add(bl, sl);
+                dsp::add(br, sr);
+                any = true;
+            }
             // Effects keep running while the track is heard, so their tails ring out.
             any |= track.chain.has(devices::Device::Plugins)
                 && track.inserts.iter().any(Option::is_some);
+            // A sidechain hears its source's sound this block, or silence if it made none.
+            let keys = rt.keys[ti];
+            let key_of = |k: Option<usize>| {
+                k.map(|s| {
+                    if rt.tapped[s] {
+                        let (l, r) = rt.tap(s, n);
+                        (l, r)
+                    } else {
+                        (&rt.zeros[..n], &rt.zeros[..n])
+                    }
+                })
+            };
             let peak = if any {
                 for d in track.chain.devices() {
                     match d {
@@ -1500,9 +1590,9 @@ impl Engine {
                             }
                         }
                         devices::Device::Eq => track.eq.process(sl, sr),
-                        devices::Device::Comp => track.comp.process(sl, sr),
+                        devices::Device::Comp => track.comp.process_keyed(sl, sr, key_of(keys[0])),
                         devices::Device::Saturator => track.saturator.process(sl, sr),
-                        devices::Device::Gate => track.gate.process(sl, sr, None),
+                        devices::Device::Gate => track.gate.process(sl, sr, key_of(keys[1])),
                         devices::Device::Utility => track.utility.process(sl, sr),
                     }
                 }
@@ -1513,11 +1603,38 @@ impl Engine {
                 raise_peak(&self.status.track_reduction[ti], 0.0 - track.comp.reduction);
                 let sending =
                     (0..RETURNS).any(|r| track.send_current[r] != 0.0 || send_target[r] != 0.0);
-                if sending {
-                    // Post-fader sends: the faded signal goes to the master and to each send.
+                let keying = rt.keyed[ti] > 0;
+                // Where it goes: its group's bus, or the master.
+                let output = rt.outputs[ti];
+                if let Some(g) = output {
+                    if !rt.fed[g] {
+                        // The first track into this group this block: start from silence.
+                        let (bl, br) = rt.bus_mut(g, n);
+                        bl.fill(0.0);
+                        br.fill(0.0);
+                        rt.fed[g] = true;
+                    }
+                }
+                if sending || keying {
+                    // Post-fader sends: the faded signal goes to the output and to each send.
                     let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
-                    dsp::add(sl, left);
-                    dsp::add(sr, right);
+                    if keying {
+                        let (tl, tr) = rt.tap_mut(ti, n);
+                        tl.copy_from_slice(sl);
+                        tr.copy_from_slice(sr);
+                        rt.tapped[ti] = true;
+                    }
+                    match output {
+                        Some(g) => {
+                            let (bl, br) = rt.bus_mut(g, n);
+                            dsp::add(sl, bl);
+                            dsp::add(sr, br);
+                        }
+                        None => {
+                            dsp::add(sl, left);
+                            dsp::add(sr, right);
+                        }
+                    }
                     for (r, [bl, br]) in self.bus.iter_mut().enumerate() {
                         let (a, b) = (track.send_current[r], send_target[r]);
                         if a != 0.0 || b != 0.0 {
@@ -1526,6 +1643,9 @@ impl Engine {
                         }
                     }
                     p
+                } else if let Some(g) = output {
+                    let (bl, br) = rt.bus_mut(g, n);
+                    dsp::apply_ramp_add(sl, sr, track.current, target, bl, br)
                 } else {
                     dsp::apply_ramp_add(sl, sr, track.current, target, left, right)
                 }

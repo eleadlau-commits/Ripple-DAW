@@ -382,6 +382,12 @@ function normTrack(saved, lane) {
     gate: gateOf(saved?.gate),
     utility: utilityOf(saved?.utility),
     chain: chainOf(saved?.chain),
+    // Groups: a group track plays what its tracks send it; `output` is the group a track sends
+    // into (null: the master). `sidechain` is the track a compressor or gate listens to.
+    group: !!saved?.group,
+    folded: !!saved?.folded,
+    output: laneOrNull(saved?.output),
+    sidechain: { comp: laneOrNull(saved?.sidechain?.comp), gate: laneOrNull(saved?.sidechain?.gate) },
     instrument: saved?.instrument ? synthOf(saved.instrument) : null,
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
@@ -389,6 +395,64 @@ function normTrack(saved, lane) {
 }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const laneOrNull = (v) => (Number.isInteger(v) && v >= 0 && v < MAX_TRACKS ? v : null);
+
+// Routes that can't be: a track sending into something that isn't a group, or round in a loop,
+// goes to the master; a sidechain from itself or a track that isn't there listens to itself.
+function fixRoutes(tracks) {
+  for (const t of tracks) {
+    if (t.output != null && (t.output === t.lane || !tracks[t.output]?.group)) t.output = null;
+    for (const k of ['comp', 'gate']) if (t.sidechain[k] != null && (t.sidechain[k] === t.lane || !tracks[t.sidechain[k]])) t.sidechain[k] = null;
+  }
+  for (const t of tracks) {
+    const seen = new Set([t.lane]);
+    for (let g = t.output; g != null; g = tracks[g].output) {
+      if (seen.has(g)) { t.output = null; break; }
+      seen.add(g);
+    }
+  }
+  // A sidechain that would loop (it listens to a track that plays after it) is let go.
+  for (const t of tracks) {
+    if (!routesLoop(tracks)) break;
+    t.sidechain = { comp: null, gate: null };
+  }
+  return tracks;
+}
+
+// Whether the tracks' routes make a loop the engine would refuse: a track has to play after its
+// group's tracks and after the tracks its sidechains listen to.
+export function routesLoop(tracks) {
+  const n = tracks.length;
+  const after = (t) => Object.values(t.sidechain || {}).filter((k) => k != null);
+  const indeg = new Array(n).fill(0);
+  const edges = Array.from({ length: n }, () => []); // from → to: from runs first
+  for (const t of tracks) {
+    if (t.output != null && t.output < n) { edges[t.lane].push(t.output); indeg[t.output]++; }
+    for (const k of after(t)) if (k < n) { edges[k].push(t.lane); indeg[t.lane]++; }
+  }
+  const queue = indeg.flatMap((d, i) => (d === 0 ? [i] : []));
+  for (let i = 0; i < queue.length; i++) for (const to of edges[queue[i]]) if (--indeg[to] === 0) queue.push(to);
+  return queue.length < n;
+}
+
+// Whether a track could take these route changes ({ output } or { sidechain: { comp } }) without
+// a loop.
+export function canRoute(tracks, lane, changes) {
+  const next = tracks.map((t) => (t.lane === lane ? { ...t, ...changes, sidechain: { ...t.sidechain, ...changes.sidechain } } : t));
+  return !routesLoop(next);
+}
+
+// The group a track sends into, then that group's group, and so on.
+export function groupsOf(tracks, lane) {
+  const out = [];
+  for (let g = tracks[lane]?.output; g != null && !out.includes(g); g = tracks[g]?.output) out.push(g);
+  return out;
+}
+
+// Lanes folded out of sight: every track inside a folded group.
+export function hiddenLanes(tracks) {
+  return new Set(tracks.filter((t) => groupsOf(tracks, t.lane).some((g) => tracks[g].folded)).map((t) => t.lane));
+}
 
 // Every track the song shows: at least MIN_TRACKS, and enough for every lane in use.
 export function tracksOf(world, roomId) {
@@ -397,7 +461,7 @@ export function tracksOf(world, roomId) {
   const saved = new Map((Array.isArray(room.tracks) ? room.tracks : []).filter((t) => Number.isInteger(t?.lane)).map((t) => [t.lane, t]));
   const used = [...itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at != null).map((i) => i.lane || 0), ...midiClipsOf(world, roomId).map((c) => c.lane)];
   const count = clamp(Math.max(MIN_TRACKS, ...used.map((l) => l + 1), ...[...saved.keys()].map((l) => l + 1)), MIN_TRACKS, MAX_TRACKS);
-  return Array.from({ length: count }, (_, lane) => normTrack(saved.get(lane), lane));
+  return fixRoutes(Array.from({ length: count }, (_, lane) => normTrack(saved.get(lane), lane)));
 }
 
 // Changes one track's settings; only what differs from the defaults is stored.
@@ -412,14 +476,64 @@ export function setTrack(world, roomId, lane, changes) {
   if (changes.eq) merged.eq = { ...now.eq, ...changes.eq };
   for (const k of ['comp', 'saturator', 'gate', 'utility']) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
+  if (changes.sidechain) merged.sidechain = { ...now.sidechain, ...changes.sidechain };
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'saturator', 'gate', 'utility', 'chain', 'instrument', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'saturator', 'gate', 'utility', 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
   return next;
+}
+
+// ---- Group tracks ----
+
+// Shifts every lane at or past `at` by `by` (+1 makes room for a track there, -1 closes the gap
+// a removed track leaves): clips, MIDI clips, track settings, and routes that name lanes.
+function shiftLanes(world, roomId, at, by) {
+  const room = roomOf(world, roomId);
+  const move = (l) => (Number.isInteger(l) && l >= at ? l + by : l);
+  for (const i of itemsIn(world, roomId)) if (Number.isInteger(i.lane) && i.lane >= at) updateItem(world, i.id, { lane: i.lane + by });
+  const midi = Array.isArray(room.midi) ? room.midi.map((c) => (c && c.lane >= at ? { ...c, lane: c.lane + by } : c)) : room.midi;
+  const tracks = (Array.isArray(room.tracks) ? room.tracks : []).map((t) => {
+    const n = { ...t, lane: move(t.lane) };
+    if ('output' in t) n.output = move(t.output);
+    if (t.sidechain) n.sidechain = { comp: move(t.sidechain.comp), gate: move(t.sidechain.gate) };
+    return n;
+  });
+  updateRoom(world, roomId, { tracks, ...(midi ? { midi } : {}) });
+}
+
+const inUse = (world, roomId, lane) => itemsIn(world, roomId).some((i) => i.lane === lane && i.at != null) || midiClipsOf(world, roomId).some((c) => c.lane === lane);
+
+// Puts tracks into a new group track, made just above the first of them (Ctrl+G). Returns the
+// group's lane, or null if there's no room for another track.
+export function groupTracks(world, roomId, lanes, name = 'Group') {
+  const before = tracksOf(world, roomId);
+  const picked = [...new Set(lanes)].filter((l) => before[l]).sort((a, b) => a - b);
+  if (!picked.length || before.length >= MAX_TRACKS && inUse(world, roomId, MAX_TRACKS - 1)) return null;
+  const at = picked[0];
+  // The new group goes where the picked tracks went (if they all went to the same place).
+  const outs = new Set(picked.map((l) => before[l].output));
+  const parent = outs.size === 1 ? [...outs][0] : null;
+  shiftLanes(world, roomId, at, 1);
+  setTrack(world, roomId, at, { name, color: before[at].color, group: true, output: parent != null && parent >= at ? parent + 1 : parent });
+  for (const l of picked) setTrack(world, roomId, l + 1, { output: at });
+  return at;
+}
+
+// Takes a group track away: its tracks go where it went (Ctrl+Shift+G).
+export function ungroup(world, roomId, lane) {
+  const tracks = tracksOf(world, roomId);
+  const g = tracks[lane];
+  if (!g?.group) return false;
+  for (const t of tracks) if (t.output === lane) setTrack(world, roomId, t.lane, { output: g.output });
+  for (const t of tracks) for (const k of ['comp', 'gate']) if (t.sidechain[k] === lane) setTrack(world, roomId, t.lane, { sidechain: { [k]: null } });
+  const room = roomOf(world, roomId);
+  updateRoom(world, roomId, { tracks: (room.tracks || []).filter((t) => t?.lane !== lane) });
+  shiftLanes(world, roomId, lane + 1, -1);
+  return true;
 }
 
 // Adds a device to a track's chain at `index` (the end if left out), switched on and at its
@@ -506,8 +620,14 @@ export const clipsOf = (world, roomId) => {
 // Recordings not on the time scale: Lite's bin, ready to drag onto a track.
 export const binOf = (world, roomId) => itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at == null && !i.binned && activeTake(i));
 
+// Group tracks hold no clips: a clip moved onto one stays on its own track.
+const isGroupLane = (world, roomId, lane) => !!tracksOf(world, roomId)[lane]?.group;
+
 export function moveClip(world, itemId, { at, lane }) {
-  if (midiFind(world, itemId)) return updateMidi(world, itemId, { at, lane });
+  const m = midiFind(world, itemId);
+  const roomId = m ? m.room.id : itemOf(world, itemId)?.room;
+  if (lane != null && isGroupLane(world, roomId, Math.round(num(lane, 0)))) lane = null;
+  if (m) return updateMidi(world, itemId, { at, lane });
   const changes = {};
   if (at != null) changes.at = Math.max(0, Math.round(num(at, 0) * 1000) / 1000);
   if (lane != null) changes.lane = clamp(Math.round(num(lane, 0)), 0, MAX_TRACKS - 1);

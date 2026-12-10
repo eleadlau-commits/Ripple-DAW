@@ -818,6 +818,41 @@ pub extern "C" fn rl_track_chain(track: u32, packed: u32, count: u32) -> i32 {
     })
 }
 
+/// Sends a track into group track `output`, or to the master (-1). -2 if refused (a loop).
+#[no_mangle]
+pub extern "C" fn rl_track_output(track: u32, output: i32) -> i32 {
+    let output = usize::try_from(output).ok();
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackOutput {
+                track: track as usize,
+                output,
+            },
+        )
+    })
+}
+
+/// What a track's compressor (device 2) or gate (device 4) listens to: track `source`, or its
+/// own sound (-1).
+#[no_mangle]
+pub extern "C" fn rl_sidechain(track: u32, device: u32, source: i32) -> i32 {
+    let Some(device) = Device::from_code(device) else {
+        return -2;
+    };
+    let source = usize::try_from(source).ok();
+    with(|st| {
+        send(
+            st,
+            Command::SetSidechain {
+                track: track as usize,
+                device,
+                source,
+            },
+        )
+    })
+}
+
 /// A return's gain, pan and mute.
 #[no_mangle]
 pub extern "C" fn rl_return(ret: u32, gain: f32, pan: f32, mute: u32) -> i32 {

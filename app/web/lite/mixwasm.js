@@ -1,7 +1,8 @@
 // Track effects and returns, from the song's settings (core/lite.js) to the engine's exports.
 // Shared by the AudioWorklet (what you hear) and the export worker (what you render).
 
-// t: { sends, eq, comp, saturator, gate, utility, chain } as tracksOf gives them.
+// t: { sends, eq, comp, saturator, gate, utility, chain, output, sidechain } as tracksOf gives
+// them; any part left out is left as it is.
 export function applyTrackFx(w, lane, t) {
   if (t.sends) t.sends.forEach((amount, i) => w.rl_track_send(lane, i, amount));
   const e = t.eq;
@@ -14,6 +15,11 @@ export function applyTrackFx(w, lane, t) {
   if (g) w.rl_track_gate(lane, g.on ? 1 : 0, g.threshold, g.return, g.range, g.attack, g.hold, g.release);
   const u = t.utility;
   if (u) w.rl_track_utility(lane, u.on ? 1 : 0, u.gain, u.width, u.bassMono, (u.mono ? 1 : 0) | (u.invertLeft ? 2 : 0) | (u.invertRight ? 4 : 0));
+  if (t.output !== undefined) w.rl_track_output(lane, t.output ?? -1);
+  if (t.sidechain) {
+    w.rl_sidechain(lane, DEVICE_CODE.comp, t.sidechain.comp ?? -1);
+    w.rl_sidechain(lane, DEVICE_CODE.gate, t.sidechain.gate ?? -1);
+  }
   if (t.chain) {
     const codes = t.chain.map((k) => DEVICE_CODE[k]).filter((x) => x != null);
     w.rl_track_chain(lane, packChain(codes), codes.length);

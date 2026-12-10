@@ -70,7 +70,7 @@ fn every_message_the_page_sends_is_understood() {
         json!({ "type": "automation", "track": 0, "param": 0, "points": [[0, 0], [4800, 1]] }),
         json!({ "type": "automation", "track": 0, "param": 3, "points": [[0, 0.5]] }),
         json!({ "type": "automation", "track": 0, "param": 0, "points": [] }),
-        json!({ "type": "fx", "track": 1, "saturator": { "on": true, "curve": "soft", "drive": 12, "tone": -2, "mix": 0.8, "output": -3 }, "gate": { "on": true, "threshold": -40, "return": 3, "range": -80, "attack": 0.5, "hold": 20, "release": 100 }, "utility": { "on": true, "gain": -3, "width": 1.4, "mono": false, "bassMono": 120, "invertLeft": true, "invertRight": false }, "chain": ["gate", "plugins", "eq", "comp", "saturator", "utility"] }),
+        json!({ "type": "fx", "track": 1, "saturator": { "on": true, "curve": "soft", "drive": 12, "tone": -2, "mix": 0.8, "output": -3 }, "gate": { "on": true, "threshold": -40, "return": 3, "range": -80, "attack": 0.5, "hold": 20, "release": 100 }, "utility": { "on": true, "gain": -3, "width": 1.4, "mono": false, "bassMono": 120, "invertLeft": true, "invertRight": false }, "chain": ["gate", "plugins", "eq", "comp", "saturator", "utility"], "output": 3, "sidechain": { "comp": 0, "gate": null } }),
         json!({ "type": "masterfx", "eq": { "on": true, "mid": 2 }, "comp": { "on": true, "threshold": -10, "ratio": 2, "attack": 10, "release": 100, "knee": 6, "makeup": 0 }, "limiter": { "on": true, "gain": 3, "ceiling": -1, "release": 100 } }),
         json!({ "type": "loudreset" }),
     ] {
