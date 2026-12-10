@@ -2232,3 +2232,166 @@ fn plugin_delays_are_compensated_through_groups_to_the_master() {
     let hits: Vec<usize> = (0..l.len()).filter(|&i| l[i].abs() > 1e-6).collect();
     assert_eq!(hits, [100]);
 }
+
+fn ramp_sample(frames: usize) -> Arc<Sample> {
+    let v: Vec<f32> = (0..frames).map(|i| (i + 1) as f32 / 1000.0).collect();
+    Arc::new(Sample::new(v.clone(), v))
+}
+
+#[test]
+fn a_session_clip_loops_from_its_launch_until_stopped_then_the_arrangement_returns() {
+    let (mut e, mut c) = small();
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, constant(48_000, 0.25)),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    // Plays 50 frames of a 100-frame sample, every 80 frames, from frame 128 to frame 400.
+    let mut audio = Clip::whole(9, 0, ramp_sample(100));
+    audio.len = 50;
+    let clip = SessionClip {
+        audio: Some(audio),
+        midi: None,
+        len: 80,
+    };
+    c.send(Command::Launch {
+        track: 0,
+        clip: Some(Box::new(clip)),
+        at: 128,
+    })
+    .unwrap();
+    let g = pan_gains(1.0, 0.0)[0];
+    let (l, _) = run(&mut e, 128);
+    // (The first block fades the track in.)
+    assert!(
+        l[64..].iter().all(|&x| (x - 0.25 * g).abs() < 1e-6),
+        "the arrangement"
+    );
+    // One request waits at a time (a stop sent now would call the launch off): this one is
+    // sent once the launch has happened.
+    let (mut l, _) = run(&mut e, 64);
+    c.send(Command::Launch {
+        track: 0,
+        clip: None,
+        at: 400,
+    })
+    .unwrap();
+    l.extend(run(&mut e, 448).0);
+    // l[0] is frame 128.
+    for (i, &x) in l.iter().enumerate().take(272) {
+        let into = i % 80;
+        let want = if into < 50 {
+            (into + 1) as f32 / 1000.0 * g
+        } else {
+            0.0
+        };
+        assert!((x - want).abs() < 1e-6, "frame {}: {x} not {want}", 128 + i);
+    }
+    assert!(
+        l[272..].iter().all(|&x| x == 0.0),
+        "stopped at 400, arrangement still off"
+    );
+    c.send(Command::BackToArrangement).unwrap();
+    let (l, _) = run(&mut e, 64);
+    assert!(
+        l.iter().all(|&x| (x - 0.25 * g).abs() < 1e-6),
+        "the arrangement again"
+    );
+}
+
+#[test]
+fn session_notes_loop_and_end_on_the_loop_and_where_they_stop() {
+    let (mut e, mut c) = small();
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    let (p, notes, released) = probe(0.0);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Instrument,
+        plugin: Some(p),
+    })
+    .unwrap();
+    let note = |start, len| Note {
+        start,
+        len,
+        pitch: 60,
+        velocity: 1.0,
+    };
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: midi_clip(1, 0, 4000, vec![note(0, 1000)]),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    // A note longer than the 100-frame loop: cut off at each loop's end.
+    let clip = SessionClip {
+        audio: None,
+        midi: Some(midi_clip(2, 0, 100, vec![note(10, 200)])),
+        len: 100,
+    };
+    c.send(Command::Launch {
+        track: 0,
+        clip: Some(Box::new(clip)),
+        at: 70,
+    })
+    .unwrap();
+    run(&mut e, 128);
+    assert_eq!(
+        released.load(Ordering::Relaxed),
+        1,
+        "the arrangement's note let go"
+    );
+    c.send(Command::Launch {
+        track: 0,
+        clip: None,
+        at: 300,
+    })
+    .unwrap();
+    run(&mut e, 512);
+    let heard: Vec<(u64, bool)> = notes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(f, n)| (*f, n.on))
+        .collect();
+    assert_eq!(
+        heard,
+        [
+            (0, true),
+            (80, true),
+            (170, false),
+            (180, true),
+            (270, false),
+            (280, true),
+            (300, false)
+        ]
+    );
+}
+
+#[test]
+fn a_session_loop_keeps_its_place_when_the_playhead_jumps() {
+    let (mut e, mut c) = small();
+    c.send(Command::Play).unwrap();
+    let clip = SessionClip {
+        audio: Some(Clip::whole(1, 0, ramp_sample(100))),
+        midi: None,
+        len: 100,
+    };
+    c.send(Command::Launch {
+        track: 0,
+        clip: Some(Box::new(clip)),
+        at: 0,
+    })
+    .unwrap();
+    run(&mut e, 128);
+    // 128 frames in: 28 into the loop. Back to the start of the song: it carries on from 28.
+    c.send(Command::Seek(0)).unwrap();
+    let (l, _) = run(&mut e, 64);
+    let g = pan_gains(1.0, 0.0)[0];
+    assert!((l[0] - 29.0 / 1000.0 * g).abs() < 1e-6, "{}", l[0]);
+    assert!((l[63] - 92.0 / 1000.0 * g).abs() < 1e-6, "{}", l[63]);
+}
