@@ -158,8 +158,10 @@ export class EngineLink {
     this.send({ type: 'mute', track: lane, on: mute });
     this.send({ type: 'solo', track: lane, on: solo });
   }
-  // A track's sends, EQ and compressor.
-  fx(lane, { sends, eq, comp }) { this.send({ type: 'fx', track: lane, sends, eq, comp }); }
+  // A track's sends and devices, and the order the devices run in.
+  fx(lane, { sends, eq, comp, saturator, gate, utility, chain }) {
+    this.send({ type: 'fx', track: lane, sends, eq, comp, saturator, gate, utility, chain });
+  }
   // The return tracks: returnsOf(room).
   returns(list) { this.send({ type: 'returns', list }); }
   // Opens the audio input (the interface, or the computer's mic) and feeds it to the engine.

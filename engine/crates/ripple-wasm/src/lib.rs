@@ -9,6 +9,9 @@
 //! the left and right channels at `rl_sample_ptr(id, 0|1)`, then `rl_sample_commit(id)` makes it
 //! usable by clips.
 
+use ripple_engine::devices::{
+    Chain, Curve, Device, GateSettings, SaturatorSettings, UtilitySettings, DEVICES,
+};
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
@@ -681,6 +684,125 @@ pub extern "C" fn rl_track_comp(
             }
         };
         send(st, cmd)
+    })
+}
+
+/// A track's saturator. curve: 0 warm, 1 soft, 2 hard.
+#[no_mangle]
+pub extern "C" fn rl_track_saturator(
+    track: u32,
+    on: u32,
+    curve: u32,
+    drive_db: f32,
+    tone_db: f32,
+    mix: f32,
+    output_db: f32,
+) -> i32 {
+    let saturator = SaturatorSettings {
+        on: on != 0,
+        curve: Curve::from_index(curve),
+        drive_db,
+        tone_db,
+        mix,
+        output_db,
+    };
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackSaturator {
+                track: track as usize,
+                saturator,
+            },
+        )
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rl_track_gate(
+    track: u32,
+    on: u32,
+    threshold_db: f32,
+    return_db: f32,
+    range_db: f32,
+    attack_ms: f32,
+    hold_ms: f32,
+    release_ms: f32,
+) -> i32 {
+    let gate = GateSettings {
+        on: on != 0,
+        threshold_db,
+        return_db,
+        range_db,
+        attack_ms,
+        hold_ms,
+        release_ms,
+    };
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackGate {
+                track: track as usize,
+                gate,
+            },
+        )
+    })
+}
+
+/// A track's utility. flags: 1 mono, 2 invert left, 4 invert right.
+#[no_mangle]
+pub extern "C" fn rl_track_utility(
+    track: u32,
+    on: u32,
+    gain_db: f32,
+    width: f32,
+    bass_mono_hz: f32,
+    flags: u32,
+) -> i32 {
+    let utility = UtilitySettings {
+        on: on != 0,
+        gain_db,
+        width,
+        mono: flags & 1 != 0,
+        bass_mono_hz,
+        invert_left: flags & 2 != 0,
+        invert_right: flags & 4 != 0,
+    };
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackUtility {
+                track: track as usize,
+                utility,
+            },
+        )
+    })
+}
+
+/// The order of a track's devices: up to six device codes (0 plug-ins, 1 EQ, 2 compressor,
+/// 3 saturator, 4 gate, 5 utility), packed four bits each from the lowest, `count` of them.
+/// Returns -2 for a code that doesn't exist or appears twice.
+#[no_mangle]
+pub extern "C" fn rl_track_chain(track: u32, packed: u32, count: u32) -> i32 {
+    let mut list = [Device::Plugins; DEVICES];
+    let count = (count as usize).min(DEVICES);
+    for (i, d) in list.iter_mut().enumerate().take(count) {
+        match Device::from_code((packed >> (4 * i)) & 0xf) {
+            Some(x) => *d = x,
+            None => return -2,
+        }
+    }
+    let Some(chain) = Chain::new(&list[..count]) else {
+        return -2;
+    };
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackChain {
+                track: track as usize,
+                chain,
+            },
+        )
     })
 }
 

@@ -213,12 +213,28 @@ export function createDevices({ root, song, engine, change, ui }) {
     out.push(name);
 
     if (t.instrument) out.push(synthDevice(t));
-    out.push(pluginsDevice(t));
 
-    out.push(eqDevice(t.eq, t.color, (k, v) => live('eq', k, v), (label, k, v) => commit(label, 'eq', k, v)));
-    const comp = compDevice('Compressor', t.comp, (k, v) => live('comp', k, v), (label, k, v) => commit(label, 'comp', k, v));
-    grMeter = comp.gr;
-    out.push(comp.el);
+    // The chain, in the order it runs: drag a device's title to move it, × takes it out.
+    grMeter = null;
+    const make = {
+      plugins: () => pluginsDevice(t),
+      eq: () => eqDevice(t.eq, t.color, (k, v) => live('eq', k, v), (label, k, v) => commit(label, 'eq', k, v)),
+      comp: () => {
+        const comp = compDevice('Compressor', t.comp, (k, v) => live('comp', k, v), (label, k, v) => commit(label, 'comp', k, v));
+        grMeter = comp.gr;
+        return comp.el;
+      },
+      saturator: () => saturatorDevice(t.saturator, (k, v) => live('saturator', k, v), (label, k, v) => commit(label, 'saturator', k, v)),
+      gate: () => gateDevice(t.gate, (k, v) => live('gate', k, v), (label, k, v) => commit(label, 'gate', k, v)),
+      utility: () => utilityDevice(t.utility, (k, v) => live('utility', k, v), (label, k, v) => commit(label, 'utility', k, v)),
+    };
+    const chain = t.chain.map((key) => {
+      const el = make[key]();
+      el.dataset.device = key;
+      chainControls(t, el, key);
+      return el;
+    });
+    out.push(...chain, addDeviceButton(t));
 
     const sends = device('Sends', 'sends');
     const srow = h('div', 'params');
@@ -233,6 +249,171 @@ export function createDevices({ root, song, engine, change, ui }) {
     sends.append(srow);
     out.push(sends);
     return out;
+  }
+
+  // A device's place in its track's chain: its title drags it along the chain, × removes it.
+  function chainControls(t, el, key) {
+    const head = el.querySelector('.dev-head');
+    const title = head.querySelector('.dev-title');
+    title.classList.add('grab');
+    title.title = 'Drag to move this device along the chain';
+    title.onpointerdown = (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const devs = [...root.querySelectorAll('.device[data-device]')];
+      const from = devs.indexOf(el);
+      let to = from;
+      const mark = h('div', 'chain-mark');
+      el.classList.add('moving');
+      const place = (x) => {
+        // The gap nearest the pointer, between devices of this chain.
+        let best = 0, bestD = Infinity;
+        devs.forEach((d, i) => {
+          const r = d.getBoundingClientRect();
+          for (const [gap, gx] of [[i, r.left], [i + 1, r.right]]) {
+            const dist = Math.abs(x - gx);
+            if (dist < bestD) { bestD = dist; best = gap; }
+          }
+        });
+        to = best > from ? best - 1 : best;
+        const ref = devs[best] || devs[devs.length - 1];
+        const r = ref.getBoundingClientRect(), pr = root.getBoundingClientRect();
+        mark.style.left = `${(best < devs.length ? r.left - 4 : r.right + 2) - pr.left + root.scrollLeft}px`;
+        if (!mark.isConnected) root.append(mark);
+      };
+      const move = (ev) => place(ev.clientX);
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        mark.remove();
+        el.classList.remove('moving');
+        if (to !== from) change('Move device', (w, r) => L.moveDevice(w, r, t.lane, key, to));
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+    };
+    if (key !== 'plugins') {
+      const x = h('button', 'dev-btn dev-remove', '×');
+      x.title = `Remove the ${L.DEVICES.find((d) => d.key === key).name.toLowerCase()} from this track`;
+      x.onclick = (e) => { e.stopPropagation(); change('Remove device', (w, r) => L.removeDevice(w, r, t.lane, key)); };
+      head.append(x);
+    }
+  }
+
+  // "+": the devices this track doesn't have yet.
+  let adding = false;
+  function addDeviceButton(t) {
+    const box = h('div', 'add-device');
+    const missing = L.DEVICES.filter((d) => !t.chain.includes(d.key));
+    if (!missing.length) return box;
+    const b = h('button', 'dev-btn add-device-btn', '+');
+    b.title = 'Add a device to this track';
+    b.onclick = (e) => { e.stopPropagation(); adding = !adding; render(); };
+    box.append(b);
+    if (adding) {
+      const menu = h('div', 'add-device-menu');
+      for (const d of missing) {
+        const c = h('button', 'plug-choice', d.name);
+        c.dataset.add = d.key;
+        c.onclick = (e) => { e.stopPropagation(); adding = false; change(`Add ${d.name}`, (w, r) => L.addDevice(w, r, t.lane, d.key)); };
+        menu.append(c);
+      }
+      box.append(menu);
+    }
+    return box;
+  }
+
+  // ---- Saturator, gate, utility ----
+
+  function saturatorDevice(x, live, commit) {
+    const sp = (label, k, o) => param(label, { get: () => x[k], set: (v) => { live(k, v); draw({ ...x, [k]: v }); }, commit: (v) => commit('Saturator', k, v), ...o });
+    const d = device('Saturator', 'saturator', x.on, () => commit('Saturator on/off', 'on', !x.on));
+    const canvas = h('canvas', 'sat-curve');
+    canvas.width = 72 * devicePixelRatio;
+    canvas.height = 72 * devicePixelRatio;
+    const row = h('div', 'params');
+    const curve = h('label', 'param');
+    curve.append(h('small', null, 'Curve'));
+    const cb = h('button', 'wave', x.curve);
+    cb.title = 'Curve: warm (smooth, analogue), soft (gentle, then flat), hard (clipping). Click for the next';
+    cb.onclick = (e) => { e.stopPropagation(); commit('Saturator curve', 'curve', L.CURVES[(L.CURVES.indexOf(x.curve) + 1) % L.CURVES.length]); };
+    curve.append(cb);
+    row.append(
+      curve,
+      sp('Drive', 'drive', { min: 0, max: 36, step: 0.1, reset: 6, show: db }),
+      sp('Tone', 'tone', { min: -12, max: 12, step: 0.1, reset: 0, show: db }),
+      sp('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
+      sp('Output', 'output', { min: -24, max: 12, step: 0.1, reset: 0, show: db }),
+    );
+    const body = h('div', 'plug-body');
+    body.append(canvas, row);
+    d.append(body);
+    // The curve at this drive, levelled as the engine levels it (a -12 dB peak stays put).
+    const shape = { warm: Math.tanh, soft: (v) => (Math.abs(v) >= 1 ? Math.sign(v) : 1.5 * (v - v ** 3 / 3)), hard: (v) => Math.max(-1, Math.min(1, v)) };
+    const draw = (s) => {
+      const g = canvas.getContext('2d');
+      const W = canvas.width, H = canvas.height;
+      const f = shape[s.curve] || Math.tanh, drive = 10 ** (s.drive / 20);
+      const makeup = 0.25 / Math.max(1e-6, Math.abs(f(0.25 * drive)));
+      g.clearRect(0, 0, W, H);
+      g.strokeStyle = '#22262f';
+      g.lineWidth = 1;
+      g.beginPath(); g.moveTo(0, H / 2); g.lineTo(W, H / 2); g.moveTo(W / 2, 0); g.lineTo(W / 2, H); g.stroke();
+      g.strokeStyle = s.on ? '#ffb547' : '#5b6070';
+      g.lineWidth = 2 * devicePixelRatio;
+      g.beginPath();
+      for (let px = 0; px <= W; px += 2) {
+        const v = (px / W) * 2 - 1;
+        const y = Math.max(-1, Math.min(1, s.mix * makeup * f(v * drive) + (1 - s.mix) * v));
+        const py = H / 2 - y * (H / 2 - 2);
+        if (px === 0) g.moveTo(px, py); else g.lineTo(px, py);
+      }
+      g.stroke();
+    };
+    draw(x);
+    return d;
+  }
+
+  function gateDevice(x, live, commit) {
+    const gp = (label, k, o) => param(label, { get: () => x[k], set: (v) => live(k, v), commit: (v) => commit('Gate', k, v), ...o });
+    const d = device('Gate', 'gate', x.on, () => commit('Gate on/off', 'on', !x.on));
+    const row = h('div', 'params');
+    row.append(
+      gp('Threshold', 'threshold', { min: -80, max: 0, step: 0.2, reset: -40, show: db }),
+      gp('Return', 'return', { min: 0, max: 24, step: 0.1, reset: 3, show: db }),
+      gp('Floor', 'range', { min: -80, max: 0, step: 0.2, reset: -80, show: (v) => (v <= -80 ? '-inf' : db(v)) }),
+      gp('Attack', 'attack', { min: 0.02, max: 100, step: 0.03, reset: 0.5, show: ms, log: true }),
+      gp('Hold', 'hold', { min: 0, max: 1000, step: 0.5, reset: 20, show: ms }),
+      gp('Release', 'release', { min: 1, max: 3000, step: 0.03, reset: 100, show: ms, log: true }),
+    );
+    d.append(row);
+    return d;
+  }
+
+  function utilityDevice(x, live, commit) {
+    const up = (label, k, o) => param(label, { get: () => x[k], set: (v) => live(k, v), commit: (v) => commit('Utility', k, v), ...o });
+    const d = device('Utility', 'utility', x.on, () => commit('Utility on/off', 'on', !x.on));
+    const row = h('div', 'params');
+    const flag = (text, k, title) => {
+      const b = toggle(text, x[k], title, () => commit('Utility', k, !x[k]));
+      b.classList.add('text');
+      return b;
+    };
+    const flags = h('div', 'dev-buttons');
+    flags.append(
+      flag('Mono', 'mono', 'Sum to mono'),
+      flag('Ø L', 'invertLeft', 'Flip the left channel’s phase'),
+      flag('Ø R', 'invertRight', 'Flip the right channel’s phase'),
+    );
+    row.append(
+      up('Gain', 'gain', { min: -36, max: 36, step: 0.1, reset: 0, show: db }),
+      up('Width', 'width', { min: 0, max: 4, step: 0.005, reset: 1, show: pct }),
+      up('Bass mono', 'bassMono', { min: 0, max: 500, step: 1, reset: 0, show: (v) => (v <= 0 ? 'Off' : hz(v)) }),
+      flags,
+    );
+    d.append(row);
+    return d;
   }
 
   // An EQ: its settings, a live preview and an undo step per change, and its curve in `color`.

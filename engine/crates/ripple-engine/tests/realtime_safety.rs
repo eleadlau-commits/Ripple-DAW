@@ -1,6 +1,9 @@
 //! The audio thread must never touch the allocator. This test counts every allocation and free
 //! made while `process` runs, with commands of every kind arriving between blocks.
 
+use ripple_engine::devices::{
+    Chain, Curve, Device, GateSettings, SaturatorSettings, UtilitySettings,
+};
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::synth::SynthSettings;
@@ -208,6 +211,52 @@ fn process_never_allocates_or_frees() {
                     threshold_db: -30.0,
                     ..Default::default()
                 },
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackSaturator {
+                track: t,
+                saturator: SaturatorSettings {
+                    on,
+                    curve: Curve::from_index(round % 3),
+                    drive_db: 12.0,
+                    tone_db: -3.0,
+                    mix: 0.7,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackGate {
+                track: t,
+                gate: GateSettings {
+                    on,
+                    threshold_db: -20.0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackUtility {
+                track: t,
+                utility: UtilitySettings {
+                    on,
+                    width: 1.5,
+                    bass_mono_hz: if round % 3 == 0 { 0.0 } else { 120.0 },
+                    invert_left: round % 5 == 0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            let order = [
+                Device::Utility,
+                Device::Comp,
+                Device::Saturator,
+                Device::Gate,
+                Device::Eq,
+                Device::Plugins,
+            ];
+            let k = (round % 6) as usize;
+            ctl.send(Command::SetTrackChain {
+                track: t,
+                chain: Chain::new(&order[k..]).unwrap(),
             })
             .unwrap();
             ctl.send(Command::SetReturnGain {

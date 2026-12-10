@@ -758,6 +758,57 @@ fn eq_and_compressor_shape_the_track() {
 }
 
 #[test]
+fn the_chain_runs_devices_in_its_order_and_skips_what_it_leaves_out() {
+    use devices::{Chain, Curve, Device, SaturatorSettings, UtilitySettings};
+    let (mut e, mut c) = small();
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, constant(48_000, 0.5)),
+    })
+    .unwrap();
+    // Utility: +12 dB. Saturator: hard clip at full level, no drive.
+    c.send(Command::SetTrackUtility {
+        track: 0,
+        utility: UtilitySettings {
+            on: true,
+            gain_db: 12.041,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    c.send(Command::SetTrackSaturator {
+        track: 0,
+        saturator: SaturatorSettings {
+            on: true,
+            curve: Curve::Hard,
+            drive_db: 0.0,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let centre = pan_gains(1.0, 0.0)[0];
+    let level = |e: &mut Engine, c: &mut Controller, order: &[Device]| {
+        c.send(Command::SetTrackChain {
+            track: 0,
+            chain: Chain::new(order).unwrap(),
+        })
+        .unwrap();
+        let (l, _) = run(e, 4096);
+        l[4095] / centre
+    };
+    c.send(Command::Play).unwrap();
+    // Louder first, then clipped: full level.
+    let a = level(&mut e, &mut c, &[Device::Utility, Device::Saturator]);
+    assert!((a - 1.0).abs() < 1e-3, "{a}");
+    // Clipped first (nothing to clip), then louder.
+    let b = level(&mut e, &mut c, &[Device::Saturator, Device::Utility]);
+    assert!((b - 2.0).abs() < 1e-3, "{b}");
+    // Neither: as it is.
+    let n = level(&mut e, &mut c, &[Device::Eq]);
+    assert!((n - 0.5).abs() < 1e-3, "{n}");
+}
+
+#[test]
 fn a_send_to_a_return_that_does_not_exist_is_refused() {
     let (mut e, mut c) = small();
     c.send(Command::SetTrackSend {
