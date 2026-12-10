@@ -146,6 +146,7 @@ button.add-device-btn { width: 30px; height: 30px; font-size: 16px; border-radiu
 .device.spectrum { width: 440px; }
 canvas.spec { width: 420px; height: 120px; background: #0d0f14; border: 1px solid var(--line); border-radius: 6px; }
 .param.route select { font-size: 11px; max-width: 140px; padding: 2px 4px; background: #0d0f14; color: var(--text); border: 1px solid var(--line); border-radius: 5px; }
+.param.route .sc-pre { margin-top: 3px; font-size: 10px; padding: 1px 6px; align-self: flex-start; }
 .dev-track .audio-to { margin-top: 6px; }
 .sat-curve { width: 72px; height: 72px; flex: none; background: #0d0f14; border: 1px solid var(--line); border-radius: 6px; }
 .device.gate { width: 300px; }
