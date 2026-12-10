@@ -294,6 +294,14 @@ pub fn run() -> Result<(), String> {
                         })
                         .unwrap_or_default();
                     let start = v["start"].as_u64().unwrap_or(0);
+                    if offline_ipc.borrow().is_some() {
+                        // One at a time: replacing a render's song would drop its plug-ins'
+                        // control halves while their audio halves still run.
+                        let _ = reply.send_event(UserEvent::Reply(
+                            json!({ "type": "render", "error": "an export is already rendering" }),
+                        ));
+                        return;
+                    }
                     let (song, mut engine) = b_ipc.lock().unwrap().offline(messages, start);
                     *offline_ipc.borrow_mut() = Some(song);
                     let (proxy, out) = (reply.clone(), rendered_ipc.clone());

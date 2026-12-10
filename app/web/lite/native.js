@@ -142,8 +142,9 @@ export class NativeLink extends EngineLink {
   // own thread. Resolves with { left, right }.
   async render(messages, start, frames, progress = () => {}) {
     this.onRenderProgress = progress;
-    await this.ask({ type: 'render', messages, start, frames });
+    const done = await this.ask({ type: 'render', messages, start, frames });
     this.onRenderProgress = null;
+    if (done.error) throw new Error(done.error);
     const buf = await (await fetch('/render')).arrayBuffer();
     const n = new DataView(buf).getUint32(0, true);
     return { left: new Float32Array(buf.slice(4, 4 + 4 * n)), right: new Float32Array(buf.slice(4 + 4 * n, 4 + 8 * n)) };

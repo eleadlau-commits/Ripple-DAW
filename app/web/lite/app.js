@@ -824,9 +824,12 @@ function openExport() {
   if (!(l.end > l.start)) $('export-range').value = 'song';
   $('export-box').hidden = false;
   $('export-box').querySelector('.progress').hidden = true;
-  $('export-go').disabled = false;
+  // One desktop render at a time: one still running (even after Cancel) holds the button.
+  $('export-go').disabled = !!rendering;
+  if (rendering) toast('The last export is still rendering');
   $('export-go').focus();
 }
+let rendering = null; // the desktop engine's render in progress
 function closeExport() {
   exporting?.terminate();
   exporting = null;
@@ -839,7 +842,8 @@ async function runExport() {
   const l = song.loop();
   // The whole song keeps 3 s after the last clip when anything is sent to a return: the
   // reverb's and the delay's tails.
-  const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) ? 3 : ui.tracks.some((t) => t.instrument) ? 1 : 0;
+  // Plug-ins (a reverb or delay among them) get the same 3 s.
+  const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) || ui.tracks.some((t) => t.plugins.length) ? 3 : ui.tracks.some((t) => t.instrument) ? 1 : 0;
   const [start, end] = $('export-range').value === 'loop' ? [l.start, l.end] : [0, L.endOf(ui.clips) + tail];
   if (!(end > start)) return toast('Nothing to export yet');
   $('export-go').disabled = true;
@@ -879,9 +883,12 @@ async function runExport() {
     const messages = await song.offlineMessages();
     const frames = job.end - job.start;
     const progress = (p) => { bar.firstChild.style.width = `${Math.round(p * 100)}%`; };
-    const out = await toTarget((masterFx, p) => engine.render([...messages, { type: 'masterfx', ...masterFx }], job.start, frames, p), engine.wasm, job.masterFx, target, progress);
+    rendering = toTarget((masterFx, p) => engine.render([...messages, { type: 'masterfx', ...masterFx }], job.start, frames, p), engine.wasm, job.masterFx, target, progress);
+    const out = await rendering.finally(() => { rendering = null; if (!$('export-box').hidden) $('export-go').disabled = false; });
+    if (exporting !== worker) return; // cancelled while it rendered
     worker.postMessage({ format, target, rendered: out }, [out.left.buffer, out.right.buffer]);
   } catch (err) {
+    if (exporting !== worker) return;
     toast(`Export failed: ${err.message}`);
     closeExport();
   }
