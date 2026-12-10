@@ -429,6 +429,40 @@ fn index(j: isize, looping: Option<(usize, usize)>, len: usize) -> usize {
     j.min(len - 1)
 }
 
+/// Adds `left.len()` frames read from `sl`/`sr` from `pos` on, `rate` frames a frame, scaled by
+/// `gain(frame)`, into `left` and `right`; returns where it got to. Every frame read must lie
+/// inside the sample (the caller works out how far that holds).
+#[inline(always)]
+fn read_run(
+    sl: &[f32],
+    sr: &[f32],
+    mut pos: f64,
+    rate: f64,
+    left: &mut [f32],
+    right: &mut [f32],
+    mut gain: impl FnMut(usize) -> [f32; 2],
+) -> f64 {
+    // Whole frames and the fraction stepped apart: no float-to-integer conversion a frame.
+    let mut at = pos as usize;
+    let mut t = (pos - at as f64) as f32;
+    let step = rate as usize;
+    let dt = (rate - step as f64) as f32;
+    for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+        let g = gain(i);
+        let (a, b) = (&sl[at - 1..at + 3], &sr[at - 1..at + 3]);
+        *l += hermite(a[0], a[1], a[2], a[3], t) * g[0];
+        *r += hermite(b[0], b[1], b[2], b[3], t) * g[1];
+        t += dt;
+        at += step;
+        if t >= 1.0 {
+            t -= 1.0;
+            at += 1;
+        }
+    }
+    pos = at as f64 + t as f64;
+    pos
+}
+
 /// Adds one voice into `left` and `right`, `rate` frames of the sample per frame.
 fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], right: &mut [f32]) {
     let (sl, sr) = (&s.left[..], &s.right[..]);
@@ -459,7 +493,37 @@ fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], righ
             a2 = g * a1;
             a3 = g * a2;
         }
-        for j in i..stop {
+        let mut j = i;
+        while j < stop {
+            // The common case, in a tight loop: unfiltered, not choked, and far enough from the
+            // sample's (or the loop's) end that four frames can be read straight and nothing
+            // ends or wraps.
+            if !filtered && v.fade == 1.0 && v.pos >= 1.0 {
+                // A frame of slack below the last straight read: the run steps its fraction in
+                // f32, which may land a hair later than f64 would.
+                let bound = ((limit as f64) - 3.0).min(end);
+                let run = (((bound - v.pos) / rate).ceil().max(0.0) as usize).min(stop - j);
+                if run > 0 {
+                    let (l, r) = (&mut left[j..j + run], &mut right[j..j + run]);
+                    v.pos = if v.amp.stage == Stage::Sustain {
+                        // Held at its sustain level: no envelope to step.
+                        let g = [gain[0] * v.amp.level, gain[1] * v.amp.level];
+                        read_run(sl, sr, v.pos, rate, l, r, |_| g)
+                    } else {
+                        let (env, rates) = (&mut v.amp, &z.amp);
+                        read_run(sl, sr, v.pos, rate, l, r, |_| {
+                            let a = env.next(rates);
+                            [gain[0] * a, gain[1] * a]
+                        })
+                    };
+                    j += run;
+                    if !v.active() || (v.amp.stage == Stage::Sustain && z.amp.sustain <= 0.0) {
+                        *v = Voice::IDLE;
+                        return;
+                    }
+                    continue;
+                }
+            }
             let amp = v.amp.next(&z.amp);
             let at = v.pos as usize;
             let t = (v.pos - at as f64) as f32;
@@ -515,6 +579,7 @@ fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], righ
                 *v = Voice::IDLE;
                 return;
             }
+            j += 1;
         }
         i = stop;
     }

@@ -901,6 +901,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   const selPads = new Map(); // lane → the pad whose settings show
   let padEls = null; // the shown rack's pad buttons, for lighting them
   let padsSeen = -1;
+  let lit = { lane: -1, bits: 0, at: 0 }; // the last pads lit, so a redraw keeps them lit
 
   function drumDevice(t) {
     const pads = t.drums.pads;
@@ -920,7 +921,8 @@ export function createDevices({ root, song, engine, change, ui }) {
         const i = row * 4 + col;
         const q = pads[i];
         const note = L.FIRST_PAD + i;
-        const b = h('button', `pad${i === sel ? ' sel' : ''}${q.media ? ' full' : ''}`);
+        const recent = lit.lane === t.lane && lit.bits & (1 << i) && performance.now() - lit.at < 400;
+        const b = h('button', `pad${i === sel ? ' sel' : ''}${q.media ? ' full' : ''}${recent ? ' hit' : ''}`);
         b.dataset.pad = i;
         b.append(h('span', 'pad-name', q.media ? q.name || 'Sample' : ''), h('small', 'pad-note', L.noteName(note)));
         b.title = `${q.media ? q.name : 'Empty'} (${L.noteName(note)}): click to hear it and show its settings; drop audio or a clip to load it`;
@@ -989,6 +991,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     padsSeen = status.padsAt;
     const bits = status.pads?.[ui.lane] || 0;
     if (!bits) return;
+    lit = { lane: ui.lane, bits, at: performance.now() };
     for (let i = 0; i < padEls.length; i++) {
       if (!(bits & (1 << i)) || !padEls[i]) continue;
       const el = padEls[i];
