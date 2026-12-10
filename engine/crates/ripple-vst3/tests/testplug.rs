@@ -103,6 +103,7 @@ fn hosts_the_test_plugin() {
     let params = ctl.params();
     assert_eq!(params.len(), 1);
     assert_eq!(params[0].name, "Gain");
+    assert_eq!(proc.latency(), 32, "its delay, for compensation");
 
     // Gain 1: audio passes as it is; blocks larger than the plug-in's are split.
     let t = stopped();

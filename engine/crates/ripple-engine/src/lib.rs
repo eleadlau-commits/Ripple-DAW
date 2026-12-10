@@ -273,6 +273,11 @@ pub trait Plugin: Send {
     /// Sets parameter `id` to `value` (0..1, the plug-in's normalised value) from the next
     /// block on: automation. On the audio thread, so it must not allocate, lock or block.
     fn set_param(&mut self, _id: u32, _value: f64) {}
+    /// The frames of delay it adds (a look-ahead, a linear-phase filter), for delay
+    /// compensation. Read on the audio thread when it is installed: keep it a plain getter.
+    fn latency(&self) -> u32 {
+        0
+    }
 }
 
 /// How many plug-in parameters one track can automate at once.
@@ -581,6 +586,9 @@ pub struct Config {
     /// How many recorded stereo frames (summed over all recording tracks) can wait for
     /// [`Controller::collect`]. Two seconds of eight tracks by default.
     pub record_buffer: usize,
+    /// The most delay compensation one track can add, frames: plug-ins that add more than
+    /// this in all stay that much late. Zero (the browser: no plug-ins) keeps no room for it.
+    pub max_latency: usize,
 }
 
 impl Default for Config {
@@ -591,6 +599,7 @@ impl Default for Config {
             clips_per_track: 512,
             queue: 4096,
             record_buffer: 8 * 2 * SAMPLE_RATE as usize,
+            max_latency: 0,
         }
     }
 }
@@ -608,6 +617,8 @@ pub struct Status {
     track_reduction: Box<[AtomicU32]>,
     /// Commands the engine had to refuse (a track's clips full, a track out of range).
     refused: AtomicU64,
+    /// How late the master hears the song for the plug-ins' delays, frames.
+    latency: AtomicU32,
     /// Audio the engine could not hand back because the return queue was full; leaked, never
     /// freed on the audio thread.
     leaked: AtomicU64,
@@ -646,6 +657,7 @@ impl Status {
             return_peaks: [AtomicU32::new(0), AtomicU32::new(0)],
             track_reduction: (0..tracks).map(|_| AtomicU32::new(0)).collect(),
             refused: AtomicU64::new(0),
+            latency: AtomicU32::new(0),
             leaked: AtomicU64::new(0),
             recording: AtomicBool::new(false),
             counting: AtomicU64::new(0),
@@ -699,6 +711,11 @@ impl Status {
             .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
     }
 
+    /// How late the master hears the song, frames: the longest path of plug-in delays, which
+    /// every other path is held back to meet.
+    pub fn latency(&self) -> u32 {
+        self.latency.load(Ordering::Relaxed)
+    }
     pub fn refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
     }
@@ -790,7 +807,8 @@ impl Controller {
     }
 
     /// How far recorded audio is moved earlier to line up with what was playing: the
-    /// interface's input plus output latency, in frames.
+    /// interface's input plus output latency, in frames. The plug-ins' compensated delay
+    /// ([`Status::latency`]) is added to it.
     pub fn set_record_offset(&mut self, frames: u64) {
         self.record_offset = frames;
     }
@@ -808,7 +826,8 @@ impl Controller {
                 self.finished.push(take);
             }
         }
-        let offset = self.record_offset;
+        // The player heard the song late by the plug-ins' compensated delay too.
+        let offset = self.record_offset + self.status.latency() as u64;
         self.finished
             .drain(..)
             .filter_map(|mut t| {
@@ -882,6 +901,8 @@ struct Track {
     /// A plug-in playing the notes in place of the synth.
     player: Option<Box<dyn Plugin>>,
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
+    /// Holds its sound back so it lines up with later paths (plug-in delay compensation).
+    pdc: dsp::Delay,
     /// Live notes for the player, heard at the start of the next block.
     live: Vec<NoteEvent>,
     /// Automation, by `Param::index`.
@@ -913,6 +934,51 @@ struct Return {
 }
 
 impl Track {
+    /// Runs its devices, in the chain's order, over its sound; `comp_key` and `gate_key` are
+    /// what their sidechains hear this block.
+    #[inline]
+    fn run_chain(
+        &mut self,
+        transport: &Transport,
+        sl: &mut [f32],
+        sr: &mut [f32],
+        comp_key: Option<(&[f32], &[f32])>,
+        gate_key: Option<(&[f32], &[f32])>,
+    ) {
+        for d in self.chain.devices() {
+            match d {
+                devices::Device::Plugins => {
+                    for p in self.inserts.iter_mut().flatten() {
+                        p.process(transport, &[], sl, sr);
+                    }
+                }
+                devices::Device::Eq => self.eq.process(sl, sr),
+                devices::Device::Comp => self.comp.process_keyed(sl, sr, comp_key),
+                devices::Device::Saturator => self.saturator.process(sl, sr),
+                devices::Device::Gate => self.gate.process(sl, sr, gate_key),
+                devices::Device::Utility => self.utility.process(sl, sr),
+            }
+        }
+        if !self.chain.has(devices::Device::Comp) {
+            self.comp.reduction = 0.0;
+        }
+    }
+
+    /// The frames its own plug-ins add: its instrument's and, while the chain runs them,
+    /// its inserts'.
+    fn latency(&self) -> u32 {
+        let instrument = match (&self.player, self.instrument) {
+            (Some(p), true) => p.latency(),
+            _ => 0,
+        };
+        let inserts = if self.chain.has(devices::Device::Plugins) {
+            self.inserts.iter().flatten().map(|p| p.latency()).sum()
+        } else {
+            0
+        };
+        instrument.saturating_add(inserts)
+    }
+
     /// Device automation: the set values with the automated ones in their place (a device is
     /// given its settings only when they changed); then each automated plug-in parameter whose
     /// value at `end` (the block's end) moved.
@@ -998,6 +1064,8 @@ pub struct Engine {
     events: Vec<NoteEvent>,
     /// Whether the last block rolled: when it stops, held notes are let go.
     was_rolling: bool,
+    /// A track's own latency or the routing changed: compensate again after the commands.
+    pdc_dirty: bool,
     master_gain: f32,
     master_current: f32,
     master_eq: fx::Eq,
@@ -1062,6 +1130,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             devices_dirty: false,
             plugin_autos: Default::default(),
             plugin_auto_count: 0,
+            pdc: dsp::Delay::new(config.max_latency),
         })
         .collect();
     let ret = Return {
@@ -1086,6 +1155,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         delay: fx::Delay::new(),
         events: Vec::with_capacity(EVENTS),
         was_rolling: false,
+        pdc_dirty: false,
         master_gain: 1.0,
         master_current: 0.0,
         master_eq: fx::Eq::default(),
@@ -1125,6 +1195,12 @@ impl Engine {
     }
 
     /// Fills `left` and `right` (same length) with the next block of the mix. Real-time safe.
+    /// How late the master hears the song for the plug-ins' delays, frames (as of the last
+    /// block): an offline render skips this much first so the song starts on time.
+    pub fn latency(&self) -> u32 {
+        self.routing.latency
+    }
+
     /// The master chain, then the fader; the meters read what leaves.
     fn master_chain(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool) {
         self.master_eq.process(left, right);
@@ -1431,7 +1507,10 @@ impl Engine {
                     None => self.refuse(),
                 },
                 Command::SetTrackChain { track, chain } => match self.tracks.get_mut(track) {
-                    Some(t) => t.chain = chain,
+                    Some(t) => {
+                        t.chain = chain;
+                        self.pdc_dirty = true;
+                    }
                     None => self.refuse(),
                 },
                 Command::SetReturnGain { ret, gain } => match self.returns.get_mut(ret) {
@@ -1484,16 +1563,19 @@ impl Engine {
                     }
                 }
                 Command::SetInstrument { track, synth } => match self.tracks.get_mut(track) {
-                    Some(t) => match synth {
-                        Some(s) => {
-                            t.instrument = true;
-                            t.synth.set(&s);
+                    Some(t) => {
+                        match synth {
+                            Some(s) => {
+                                t.instrument = true;
+                                t.synth.set(&s);
+                            }
+                            None => {
+                                t.instrument = false;
+                                t.synth.release_all();
+                            }
                         }
-                        None => {
-                            t.instrument = false;
-                            t.synth.release_all();
-                        }
-                    },
+                        self.pdc_dirty = true;
+                    }
                     None => self.refuse(),
                 },
                 Command::NoteOn {
@@ -1587,6 +1669,7 @@ impl Engine {
                             if let Some(old) = std::mem::replace(place, plugin) {
                                 self.discard(Garbage::Plugin(old));
                             }
+                            self.pdc_dirty = true;
                         }
                         None => {
                             self.refuse();
@@ -1649,6 +1732,20 @@ impl Engine {
             let ok = self.routing.reorder();
             debug_assert!(ok, "a loop got past the check");
             self.update_solo();
+            self.pdc_dirty = true;
+        }
+        if self.pdc_dirty {
+            self.pdc_dirty = false;
+            for (t, track) in self.tracks.iter().enumerate() {
+                self.routing.own[t] = track.latency();
+            }
+            self.routing.compensate();
+            for (t, track) in self.tracks.iter_mut().enumerate() {
+                track.pdc.set(self.routing.comp[t] as usize);
+            }
+            self.status
+                .latency
+                .store(self.routing.latency, Ordering::Relaxed);
         }
     }
 
@@ -1769,6 +1866,9 @@ impl Engine {
             let pre_keying = rt.keyed_pre[ti] > 0 && (rolling || monitoring || ringing || fed);
             if track.current == [0.0, 0.0] && target == [0.0, 0.0] && !pre_keying {
                 track.send_current = send_target;
+                if track.pdc.ringing() {
+                    track.pdc.forget(); // its held-back tail is not to be heard later
+                }
                 continue;
             }
             sl.fill(0.0);
@@ -1844,29 +1944,18 @@ impl Engine {
             // A sidechain hears its source's sound this block, or silence if it made none.
             let (keys, pre) = (rt.keys[ti], rt.pre[ti]);
             let key_of = |d: usize| keys[d].map(|s| rt.tap(s, n, pre[d]));
-            let peak = if any {
-                for d in track.chain.devices() {
-                    match d {
-                        devices::Device::Plugins => {
-                            for p in track.inserts.iter_mut().flatten() {
-                                p.process(&transport, &[], sl, sr);
-                            }
-                        }
-                        devices::Device::Eq => track.eq.process(sl, sr),
-                        devices::Device::Comp => track.comp.process_keyed(sl, sr, key_of(0)),
-                        devices::Device::Saturator => track.saturator.process(sl, sr),
-                        devices::Device::Gate => track.gate.process(sl, sr, key_of(1)),
-                        devices::Device::Utility => track.utility.process(sl, sr),
-                    }
+            // What it holds back for delay compensation still comes out after its sound stops.
+            let flushing = !any && track.pdc.ringing();
+            let peak = if any || flushing {
+                if any {
+                    track.run_chain(&transport, sl, sr, key_of(0), key_of(1));
+                    // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
+                    raise_peak(&self.status.track_reduction[ti], 0.0 - track.comp.reduction);
                 }
-                if !track.chain.has(devices::Device::Comp) {
-                    track.comp.reduction = 0.0;
-                }
+                track.pdc.process(sl, sr, any);
                 if pre_keying {
                     rt.set_tap(ti, sl, sr, true);
                 }
-                // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
-                raise_peak(&self.status.track_reduction[ti], 0.0 - track.comp.reduction);
                 let sending =
                     (0..RETURNS).any(|r| track.send_current[r] != 0.0 || send_target[r] != 0.0);
                 let keying = rt.keyed[ti] > 0;

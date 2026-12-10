@@ -17,8 +17,9 @@ use std::sync::Arc;
 
 struct Counting;
 
-/// A plug-in that changes the sound and counts notes, without allocating.
-struct Plug(u64);
+/// A plug-in that changes the sound and counts notes, without allocating, and says it adds a
+/// delay (for compensation).
+struct Plug(u64, u32);
 
 impl Plugin for Plug {
     fn process(
@@ -32,6 +33,9 @@ impl Plugin for Plug {
         for x in left.iter_mut().chain(right.iter_mut()) {
             *x = 0.5 * *x + 0.01;
         }
+    }
+    fn latency(&self) -> u32 {
+        self.1
     }
 }
 
@@ -83,6 +87,7 @@ fn process_never_allocates_or_frees() {
         clips_per_track: 8,
         queue: 256,
         record_buffer: 8192,
+        max_latency: 2048,
     });
     let sample = Arc::new(Sample::new(vec![0.25; 48_000], vec![0.25; 48_000]));
     // Two input channels; tracks record and monitor them.
@@ -362,21 +367,21 @@ fn process_never_allocates_or_frees() {
             ctl.send(Command::SetPlugin {
                 track: 7,
                 slot: Slot::Instrument,
-                plugin: (round % 50 == 0).then(|| Box::new(Plug(0)) as Box<dyn Plugin>),
+                plugin: (round % 50 == 0).then(|| Box::new(Plug(0, 64)) as Box<dyn Plugin>),
             })
             .unwrap();
             for (track, slot) in [(0, 0), (7, 3)] {
                 ctl.send(Command::SetPlugin {
                     track,
                     slot: Slot::Insert(slot),
-                    plugin: Some(Box::new(Plug(0))),
+                    plugin: Some(Box::new(Plug(0, 300 * (round % 4)))),
                 })
                 .unwrap();
             }
             ctl.send(Command::SetPlugin {
                 track: 0,
                 slot: Slot::Insert(9), // no such slot: refused, and handed back
-                plugin: Some(Box::new(Plug(0))),
+                plugin: Some(Box::new(Plug(0, 0))),
             })
             .unwrap();
         }

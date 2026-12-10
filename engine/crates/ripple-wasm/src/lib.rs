@@ -169,6 +169,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
         queue: 8192,
         // Two seconds of eight tracks.
         record_buffer: 16 * 48_000,
+        max_latency: 0,
     };
     let (engine, ctl) = new(config);
     let out = [vec![0.0; max_block as usize], vec![0.0; max_block as usize]];

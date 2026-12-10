@@ -273,7 +273,8 @@ impl IAudioProcessorTrait for GainProcessor {
     }
 
     unsafe fn getLatencySamples(&self) -> u32 {
-        0
+        // Says it adds a delay (it doesn't), so hosts' delay compensation can be tested.
+        32
     }
 
     unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {

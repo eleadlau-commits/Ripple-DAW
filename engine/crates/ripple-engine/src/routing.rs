@@ -146,6 +146,12 @@ pub(crate) struct Routing {
     pub dirty: bool,
     stack: Vec<usize>,
     seen: Vec<bool>,
+    /// Plug-in delay compensation: the frames each track's own plug-ins add, how far each must
+    /// hold its sound back, and how late the master hears the song (see `compensate`).
+    pub own: Vec<u32>,
+    pub comp: Vec<u32>,
+    pub latency: u32,
+    arrive: Vec<u32>,
 }
 
 impl Routing {
@@ -173,6 +179,10 @@ impl Routing {
             dirty: false,
             stack: Vec::with_capacity(tracks),
             seen: vec![false; tracks],
+            own: vec![0; tracks],
+            comp: vec![0; tracks],
+            latency: 0,
+            arrive: vec![0; tracks],
         };
         r.order.extend(0..tracks);
         r
@@ -208,6 +218,30 @@ impl Routing {
             }
         }
         false
+    }
+
+    /// Plug-in delay compensation, after a change to the order or to a track's own latency
+    /// (`own`): how many frames each track must hold its sound back (`comp`) so that everything
+    /// meeting at a group or at the master lines up, and how late the master hears the song
+    /// (`latency`). A group hears its tracks as late as the latest of them, then adds its own.
+    /// Linear in the tracks; never allocates.
+    pub fn compensate(&mut self) {
+        self.arrive.fill(0);
+        let mut master = 0;
+        // The order runs every track before the group it feeds.
+        for &t in &self.order {
+            let out = self.arrive[t] + self.own[t];
+            match self.outputs[t] {
+                Some(g) => self.arrive[g] = self.arrive[g].max(out),
+                None => master = master.max(out),
+            }
+        }
+        for &t in &self.order {
+            let out = self.arrive[t] + self.own[t];
+            let meet = self.outputs[t].map_or(master, |g| self.arrive[g]);
+            self.comp[t] = meet - out;
+        }
+        self.latency = master;
     }
 
     /// Recomputes the order after a change to `outputs` or `keys`; false (and nothing changed
@@ -436,5 +470,34 @@ mod tests {
                 assert!(alive.iter().any(|&a| a));
             }
         }
+    }
+
+    #[test]
+    fn compensation_lines_up_every_path_at_its_group_and_the_master() {
+        // 0 and 1 feed group 4 (0 adds 100, the group 30); 2 adds 50 to the master; 3 is dry.
+        let mut r = Routing::new(5, 8);
+        r.outputs[0] = Some(4);
+        r.outputs[1] = Some(4);
+        assert!(r.reorder());
+        r.own[0] = 100;
+        r.own[2] = 50;
+        r.own[4] = 30;
+        r.compensate();
+        assert_eq!(r.latency, 130);
+        assert_eq!(r.comp[..], [0, 100, 80, 130, 0]);
+        // Through each path to the master: its own latencies plus its compensation, all equal.
+        let path = |t: usize| {
+            let mut sum = r.own[t] + r.comp[t];
+            let mut at = t;
+            while let Some(g) = r.outputs[at] {
+                sum += r.own[g] + r.comp[g];
+                at = g;
+            }
+            sum
+        };
+        assert!((0..4).all(|t| path(t) == 130));
+        r.own = vec![0; 5];
+        r.compensate();
+        assert_eq!((r.latency, r.comp.iter().sum::<u32>()), (0, 0));
     }
 }

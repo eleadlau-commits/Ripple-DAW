@@ -253,6 +253,81 @@ pub(crate) fn metronome(
     sounding
 }
 
+/// A delay of a whole number of frames, up to the room it was made with: plug-in delay
+/// compensation. Changing the delay clears it.
+#[derive(Debug, Clone)]
+pub struct Delay {
+    buf: [Box<[f32]>; 2],
+    pos: usize,
+    len: usize,
+    /// Frames until what last went in has all come out: zero when it holds only silence.
+    ring: usize,
+    stale: bool,
+}
+
+impl Delay {
+    pub fn new(room: usize) -> Self {
+        Self {
+            buf: [vec![0.0; room].into(), vec![0.0; room].into()],
+            pos: 0,
+            len: 0,
+            ring: 0,
+            stale: false,
+        }
+    }
+
+    /// Sets the delay (clamped to the room); a change starts it from silence.
+    pub fn set(&mut self, frames: usize) {
+        let frames = frames.min(self.buf[0].len());
+        if frames != self.len {
+            self.len = frames;
+            self.forget();
+        }
+    }
+
+    /// Whether sound that went in is still to come out.
+    pub fn ringing(&self) -> bool {
+        self.ring > 0
+    }
+
+    /// Drops what it holds (cleared before it is next used).
+    pub fn forget(&mut self) {
+        self.stale = true;
+        self.ring = 0;
+    }
+
+    /// Delays the block in place. `sound` false says the block is silence (to let the tail out).
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32], sound: bool) {
+        let len = self.len;
+        if len == 0 {
+            return;
+        }
+        let [bl, br] = &mut self.buf;
+        let (bl, br) = (&mut bl[..len], &mut br[..len]);
+        if self.stale {
+            bl.fill(0.0);
+            br.fill(0.0);
+            self.pos = 0;
+            self.stale = false;
+        }
+        let mut p = self.pos;
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            (*l, bl[p]) = (bl[p], *l);
+            (*r, br[p]) = (br[p], *r);
+            p += 1;
+            if p == len {
+                p = 0;
+            }
+        }
+        self.pos = p;
+        self.ring = if sound {
+            len
+        } else {
+            self.ring.saturating_sub(left.len())
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +384,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_delay_holds_back_by_its_frames_and_lets_its_tail_out() {
+        let mut d = Delay::new(100);
+        d.set(5);
+        let mut l: Vec<f32> = (1..=8).map(|x| x as f32).collect();
+        let mut r: Vec<f32> = l.iter().map(|x| -x).collect();
+        d.process(&mut l[..3], &mut r[..3], true);
+        d.process(&mut l[3..], &mut r[3..], true);
+        assert_eq!(l, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(r[7], -3.0);
+        assert!(d.ringing());
+        let (mut z, mut zr) = ([0.0; 4], [0.0; 4]);
+        d.process(&mut z, &mut zr, false);
+        assert_eq!(z, [4.0, 5.0, 6.0, 7.0]);
+        assert!(d.ringing());
+        d.process(&mut z, &mut zr, false);
+        assert_eq!(z[0], 8.0);
+        assert!(!d.ringing(), "all out");
+        // A change, or forgetting, starts from silence; the room bounds it.
+        d.forget();
+        let (mut a, mut b) = ([9.0; 6], [9.0; 6]);
+        d.process(&mut a, &mut b, true);
+        assert_eq!(a, [0.0, 0.0, 0.0, 0.0, 0.0, 9.0]);
+        d.set(1000);
+        assert_eq!(d.len, 100);
+        d.set(0);
+        let (mut a, mut b) = ([7.0; 2], [7.0; 2]);
+        d.process(&mut a, &mut b, true);
+        assert_eq!(a, [7.0; 2], "no delay: untouched");
     }
 }

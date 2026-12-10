@@ -59,7 +59,7 @@ export class NativeLink extends EngineLink {
   latency() {
     const a = this.status.audio;
     const buffer = a?.buffer ?? window.__RIPPLE_NATIVE__?.buffer;
-    return { outMs: a?.outMs ?? null, inMs: a?.inMs ?? null, buffer, buffers: window.__RIPPLE_NATIVE__?.buffers || [], late: a?.late || 0 };
+    return { outMs: a?.outMs ?? null, inMs: a?.inMs ?? null, buffer, buffers: window.__RIPPLE_NATIVE__?.buffers || [], late: a?.late || 0, pdc: this.status.pdc || 0 };
   }
 
   // The spectrum comes with the status while the analyser shows.
@@ -96,6 +96,7 @@ export class NativeLink extends EngineLink {
       this.status.reductions = m.reductions;
       this.status.returns = m.returns;
       this.status.masterReductions = m.masterReductions || [0, 0];
+      this.status.pdc = m.pdc || 0; // frames the plug-ins' compensated delays add
       // Unmeasured loudness: -Infinity from the worklet, null from the desktop app.
       this.status.loudness = (m.loudness || [null, null, null]).map((v) => (v == null ? -Infinity : v));
       this.status.counting = m.counting || 0;

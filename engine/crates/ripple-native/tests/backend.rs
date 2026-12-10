@@ -134,3 +134,55 @@ fn an_offline_engine_renders_the_song_it_was_given() {
     // The live engine heard none of it.
     assert_eq!(b.status()["position"], 0);
 }
+
+/// An insert that delays its sound by 300 frames, and says so.
+struct Late([Vec<f32>; 2], usize);
+
+impl ripple_engine::Plugin for Late {
+    fn process(
+        &mut self,
+        _: &ripple_engine::Transport,
+        _: &[ripple_engine::NoteEvent],
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        for i in 0..left.len() {
+            let p = self.1;
+            (left[i], self.0[0][p]) = (self.0[0][p], left[i]);
+            (right[i], self.0[1][p]) = (self.0[1][p], right[i]);
+            self.1 = (p + 1) % 300;
+        }
+    }
+    fn latency(&self) -> u32 {
+        300
+    }
+}
+
+#[test]
+fn an_offline_render_starts_on_time_whatever_the_plugins_delay() {
+    use ripple_engine::{Clip, Command, Sample, Slot};
+    use std::sync::Arc;
+    let (mut engine, mut ctl) = ripple_engine::new(config(256));
+    let mut click = vec![0.0; 100];
+    click[0] = 1.0;
+    let click = Arc::new(Sample::new(click.clone(), click));
+    for t in 0..2 {
+        let clip = Clip::whole(1 + t as u32, 1000, click.clone());
+        ctl.send(Command::AddClip { track: t, clip }).unwrap();
+    }
+    let plugin: Box<dyn ripple_engine::Plugin> =
+        Box::new(Late([vec![0.0; 300], vec![0.0; 300]], 0));
+    ctl.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(plugin),
+    })
+    .unwrap();
+    ctl.send(Command::Seek(500)).unwrap();
+    ctl.send(Command::Play).unwrap();
+    engine.process(&mut [], &mut []);
+    let (l, _) = ripple_native::render(&mut engine, 2000, |_| {});
+    // Both clicks (one through the plug-in, one held back to meet it) at frame 1000.
+    let hits: Vec<usize> = (0..l.len()).filter(|&i| l[i].abs() > 1e-6).collect();
+    assert_eq!(hits, [500]);
+}
