@@ -225,6 +225,61 @@ export function compOf(c) {
   };
 }
 
+export const CURVES = ['warm', 'soft', 'hard'];
+export function saturatorOf(x) {
+  return {
+    on: !!x?.on,
+    curve: CURVES.includes(x?.curve) ? x.curve : 'warm',
+    drive: clamp(num(x?.drive, 6), 0, 36),
+    tone: clamp(num(x?.tone, 0), -12, 12),
+    mix: clamp(num(x?.mix, 1), 0, 1),
+    output: clamp(num(x?.output, 0), -24, 12),
+  };
+}
+
+export function gateOf(g) {
+  return {
+    on: !!g?.on,
+    threshold: clamp(num(g?.threshold, -40), -80, 0),
+    return: clamp(num(g?.return, 3), 0, 24),
+    range: clamp(num(g?.range, -80), -80, 0),
+    attack: clamp(num(g?.attack, 0.5), 0.02, 100),
+    hold: clamp(num(g?.hold, 20), 0, 1000),
+    release: clamp(num(g?.release, 100), 1, 3000),
+  };
+}
+
+export function utilityOf(u) {
+  return {
+    on: !!u?.on,
+    gain: clamp(num(u?.gain, 0), -36, 36),
+    width: clamp(num(u?.width, 1), 0, 4),
+    mono: !!u?.mono,
+    bassMono: clamp(num(u?.bassMono, 0), 0, 500),
+    invertLeft: !!u?.invertLeft,
+    invertRight: !!u?.invertRight,
+  };
+}
+
+// A track's devices, in the order they run. Each kind once; the plug-in slots are one device.
+export const DEVICES = [
+  { key: 'plugins', name: 'Plug-ins' },
+  { key: 'eq', name: 'EQ' },
+  { key: 'comp', name: 'Compressor' },
+  { key: 'saturator', name: 'Saturator' },
+  { key: 'gate', name: 'Gate' },
+  { key: 'utility', name: 'Utility' },
+];
+const DEVICE_KEYS = DEVICES.map((d) => d.key);
+export const DEFAULT_CHAIN = ['plugins', 'eq', 'comp'];
+export function chainOf(c) {
+  if (!Array.isArray(c)) return DEFAULT_CHAIN.slice();
+  const out = [];
+  for (const k of c) if (DEVICE_KEYS.includes(k) && !out.includes(k)) out.push(k);
+  if (!out.includes('plugins')) out.unshift('plugins'); // always there: it holds the VST3 slots
+  return out;
+}
+
 export const reverbOf = (r) => ({
   size: clamp(num(r?.size, 0.7), 0, 1),
   damp: clamp(num(r?.damp, 0.4), 0, 1),
@@ -323,6 +378,10 @@ function normTrack(saved, lane) {
     sends: sendsOf(saved?.sends),
     eq: eqOf(saved?.eq),
     comp: compOf(saved?.comp),
+    saturator: saturatorOf(saved?.saturator),
+    gate: gateOf(saved?.gate),
+    utility: utilityOf(saved?.utility),
+    chain: chainOf(saved?.chain),
     instrument: saved?.instrument ? synthOf(saved.instrument) : null,
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
@@ -351,16 +410,45 @@ export function setTrack(world, roomId, lane, changes) {
   // EQ and compressor changes are merged into the settings already there.
   const now = normTrack(current, lane);
   if (changes.eq) merged.eq = { ...now.eq, ...changes.eq };
-  if (changes.comp) merged.comp = { ...now.comp, ...changes.comp };
+  for (const k of ['comp', 'saturator', 'gate', 'utility']) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'instrument', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'saturator', 'gate', 'utility', 'chain', 'instrument', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
   return next;
+}
+
+// Adds a device to a track's chain at `index` (the end if left out), switched on and at its
+// defaults. One of each: a device already there just moves.
+export function addDevice(world, roomId, lane, key, index) {
+  const t = tracksOf(world, roomId)[lane];
+  if (!t || !DEVICE_KEYS.includes(key)) return null;
+  const chain = t.chain.filter((k) => k !== key);
+  chain.splice(index == null ? chain.length : clamp(index, 0, chain.length), 0, key);
+  const changes = { chain };
+  if (!t.chain.includes(key) && key !== 'plugins') {
+    const fresh = { eq: eqOf, comp: compOf, saturator: saturatorOf, gate: gateOf, utility: utilityOf }[key];
+    changes[key] = { ...fresh(null), on: true };
+  }
+  return setTrack(world, roomId, lane, changes);
+}
+
+// Takes a device out of a track's chain (the plug-in slots stay).
+export function removeDevice(world, roomId, lane, key) {
+  const t = tracksOf(world, roomId)[lane];
+  if (!t || key === 'plugins') return null;
+  return setTrack(world, roomId, lane, { chain: t.chain.filter((k) => k !== key) });
+}
+
+// Moves a device to `index` in its track's chain.
+export function moveDevice(world, roomId, lane, key, index) {
+  const t = tracksOf(world, roomId)[lane];
+  if (!t || !t.chain.includes(key)) return null;
+  return addDevice(world, roomId, lane, key, index);
 }
 
 // A recording on the time scale as a clip, or null. Times in seconds.

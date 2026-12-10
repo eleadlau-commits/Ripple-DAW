@@ -194,6 +194,36 @@ test('track effects: EQ and compressor changes merge, sends clamp, defaults stor
   assert.deepEqual(room.tracks, []);
 });
 
+test('device chains: add, move and remove devices; each kind once; plug-ins always there', () => {
+  const { w, room } = song();
+  let t = L.tracksOf(w, room.id)[0];
+  assert.deepEqual(t.chain, ['plugins', 'eq', 'comp']);
+  assert.equal(room.tracks?.[0]?.chain, undefined, 'the default chain is not stored');
+  L.addDevice(w, room.id, 0, 'saturator');
+  t = L.tracksOf(w, room.id)[0];
+  assert.deepEqual(t.chain, ['plugins', 'eq', 'comp', 'saturator']);
+  assert.equal(t.saturator.on, true, 'a new device starts switched on');
+  L.setTrack(w, room.id, 0, { saturator: { drive: 99, curve: 'nope' } });
+  t = L.tracksOf(w, room.id)[0];
+  assert.equal(t.saturator.drive, 36);
+  assert.equal(t.saturator.curve, 'warm');
+  assert.equal(t.saturator.on, true, 'settings merge');
+  L.moveDevice(w, room.id, 0, 'saturator', 0);
+  L.addDevice(w, room.id, 0, 'gate', 0);
+  assert.deepEqual(L.tracksOf(w, room.id)[0].chain, ['gate', 'saturator', 'plugins', 'eq', 'comp']);
+  L.addDevice(w, room.id, 0, 'gate', 3); // already there: moves
+  assert.deepEqual(L.tracksOf(w, room.id)[0].chain, ['saturator', 'plugins', 'eq', 'gate', 'comp']);
+  assert.equal(L.removeDevice(w, room.id, 0, 'plugins'), null, 'the plug-in slots stay');
+  L.removeDevice(w, room.id, 0, 'eq');
+  assert.deepEqual(L.tracksOf(w, room.id)[0].chain, ['saturator', 'plugins', 'gate', 'comp']);
+  assert.deepEqual(L.chainOf(['eq', 'eq', 'bogus']), ['plugins', 'eq']);
+  const u = L.utilityOf({ width: 9, bassMono: -4, mono: 1 });
+  assert.equal(u.width, 4);
+  assert.equal(u.bassMono, 0);
+  assert.equal(u.mono, true);
+  assert.equal(L.gateOf({ threshold: 5 }).threshold, 0);
+});
+
 test('returns: A reverb and B delay, settings merged and kept in range', () => {
   const { w, room } = song();
   const [a, b] = L.returnsOf(room);

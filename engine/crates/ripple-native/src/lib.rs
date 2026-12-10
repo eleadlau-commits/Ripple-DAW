@@ -10,6 +10,9 @@
 pub mod audio;
 pub use ripple_vst3;
 
+use ripple_engine::devices::{
+    Chain, Curve, Device, GateSettings, SaturatorSettings, UtilitySettings,
+};
 use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
@@ -88,6 +91,95 @@ impl Comp {
             makeup_db: self.makeup,
         }
     }
+}
+
+/// A track's saturator, as core/lite.js stores it.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct Saturator {
+    pub on: bool,
+    pub curve: String,
+    pub drive: f32,
+    pub tone: f32,
+    pub mix: f32,
+    pub output: f32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Gate {
+    pub on: bool,
+    pub threshold: f32,
+    #[serde(rename = "return")]
+    pub ret: f32,
+    pub range: f32,
+    pub attack: f32,
+    pub hold: f32,
+    pub release: f32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Utility {
+    pub on: bool,
+    pub gain: f32,
+    pub width: f32,
+    pub mono: bool,
+    pub bass_mono: f32,
+    pub invert_left: bool,
+    pub invert_right: bool,
+}
+
+impl Saturator {
+    fn settings(&self) -> SaturatorSettings {
+        let curve = match self.curve.as_str() {
+            "soft" => Curve::Soft,
+            "hard" => Curve::Hard,
+            _ => Curve::Warm,
+        };
+        SaturatorSettings {
+            on: self.on,
+            curve,
+            drive_db: self.drive,
+            tone_db: self.tone,
+            mix: self.mix,
+            output_db: self.output,
+        }
+    }
+}
+
+impl Gate {
+    fn settings(&self) -> GateSettings {
+        GateSettings {
+            on: self.on,
+            threshold_db: self.threshold,
+            return_db: self.ret,
+            range_db: self.range,
+            attack_ms: self.attack,
+            hold_ms: self.hold,
+            release_ms: self.release,
+        }
+    }
+}
+
+impl Utility {
+    fn settings(&self) -> UtilitySettings {
+        UtilitySettings {
+            on: self.on,
+            gain_db: self.gain,
+            width: self.width,
+            mono: self.mono,
+            bass_mono_hz: self.bass_mono,
+            invert_left: self.invert_left,
+            invert_right: self.invert_right,
+        }
+    }
+}
+
+/// A chain from the page's device names; names it doesn't know are skipped.
+fn chain_of(names: &[String]) -> Option<Chain> {
+    let list: Vec<Device> = names.iter().filter_map(|n| Device::from_name(n)).collect();
+    Chain::new(&list)
 }
 
 /// The master's limiter, as core/lite.js stores it.
@@ -301,6 +393,15 @@ pub enum Msg {
         sends: Option<Vec<f32>>,
         eq: Option<Eq>,
         comp: Option<Comp>,
+        #[serde(default)]
+        saturator: Option<Saturator>,
+        #[serde(default)]
+        gate: Option<Gate>,
+        #[serde(default)]
+        utility: Option<Utility>,
+        /// The devices' order, by name; those left out don't run.
+        #[serde(default)]
+        chain: Option<Vec<String>>,
     },
     Returns {
         list: Vec<Return>,
@@ -545,7 +646,32 @@ impl Backend {
                 sends,
                 eq,
                 comp,
+                saturator,
+                gate,
+                utility,
+                chain,
             } => {
+                if let Some(x) = saturator {
+                    self.send(Command::SetTrackSaturator {
+                        track,
+                        saturator: x.settings(),
+                    });
+                }
+                if let Some(x) = gate {
+                    self.send(Command::SetTrackGate {
+                        track,
+                        gate: x.settings(),
+                    });
+                }
+                if let Some(x) = utility {
+                    self.send(Command::SetTrackUtility {
+                        track,
+                        utility: x.settings(),
+                    });
+                }
+                if let Some(chain) = chain.as_deref().and_then(chain_of) {
+                    self.send(Command::SetTrackChain { track, chain });
+                }
                 for (send, amount) in sends.unwrap_or_default().into_iter().enumerate() {
                     self.send(Command::SetTrackSend {
                         track,

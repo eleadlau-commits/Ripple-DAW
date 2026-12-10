@@ -126,6 +126,20 @@ button.dev-on.text.on { color: #031316; }
 .device.synth { width: 560px; }
 button.wave { padding: 1px 8px; font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; min-width: 64px; border-radius: 5px; background: #0d0f14; color: var(--text); text-transform: capitalize; }
 
+.dev-title.grab { cursor: grab; user-select: none; }
+.device.moving { opacity: 0.55; }
+.chain-mark { position: absolute; top: 10px; bottom: 10px; width: 3px; border-radius: 2px; background: var(--accent); pointer-events: none; }
+button.dev-remove { padding: 0 6px; font-size: 13px; line-height: 16px; opacity: 0.6; }
+button.dev-remove:hover { opacity: 1; }
+.add-device { display: flex; flex-direction: column; gap: 6px; align-self: flex-start; }
+button.add-device-btn { width: 30px; height: 30px; font-size: 16px; border-radius: 8px; }
+.add-device-menu { display: flex; flex-direction: column; gap: 2px; padding: 4px; background: #0d0f14; border-radius: 6px; }
+.device.saturator { width: 420px; }
+.sat-curve { width: 72px; height: 72px; flex: none; background: #0d0f14; border: 1px solid var(--line); border-radius: 6px; }
+.device.gate { width: 300px; }
+.device.utility { width: 300px; }
+.device.utility .dev-buttons { flex-direction: row; flex-wrap: wrap; }
+
 /* ---- Piano roll (replaces the devices while a MIDI clip is open) ---- */
 body.roll-open { --dev-h: 320px; }
 body.roll-open .devices { display: none; }

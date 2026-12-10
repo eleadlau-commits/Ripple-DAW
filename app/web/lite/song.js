@@ -389,7 +389,7 @@ export class Song {
         len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
       });
     }
-    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, eq: t.eq, comp: t.comp, instrument: t.instrument }));
+    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, chain: t.chain, instrument: t.instrument }));
     const midi = this.midiClips().map((c) => ({
       track: c.lane, start: Math.round(c.at * RATE), len: Math.round(c.len * RATE),
       notes: c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]),

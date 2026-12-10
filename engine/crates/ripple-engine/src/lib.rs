@@ -18,6 +18,7 @@
 //! the control side and [`Controller::take_recordings`] hands finished takes out as [`Sample`]s.
 
 pub mod bench;
+pub mod devices;
 mod dsp;
 pub mod fx;
 pub mod master;
@@ -426,6 +427,23 @@ pub enum Command {
         track: usize,
         comp: fx::CompSettings,
     },
+    SetTrackSaturator {
+        track: usize,
+        saturator: devices::SaturatorSettings,
+    },
+    SetTrackGate {
+        track: usize,
+        gate: devices::GateSettings,
+    },
+    SetTrackUtility {
+        track: usize,
+        utility: devices::UtilitySettings,
+    },
+    /// The order a track's devices run in; a device left out is not run.
+    SetTrackChain {
+        track: usize,
+        chain: devices::Chain,
+    },
     SetReturnGain {
         ret: usize,
         gain: f32,
@@ -776,6 +794,10 @@ struct Track {
     monitor: Monitor,
     eq: fx::Eq,
     comp: fx::Compressor,
+    saturator: devices::Saturator,
+    gate: devices::Gate,
+    utility: devices::Utility,
+    chain: devices::Chain,
     sends: [f32; RETURNS],
     /// The send gains in use at the end of the last block.
     send_current: [f32; RETURNS],
@@ -875,6 +897,10 @@ pub fn new(config: Config) -> (Engine, Controller) {
             monitor: Monitor::Auto,
             eq: fx::Eq::default(),
             comp: fx::Compressor::default(),
+            saturator: devices::Saturator::default(),
+            gate: devices::Gate::default(),
+            utility: devices::Utility::default(),
+            chain: devices::Chain::default(),
             sends: [0.0; RETURNS],
             send_current: [0.0; RETURNS],
             midi: Vec::with_capacity(config.clips_per_track),
@@ -1126,6 +1152,24 @@ impl Engine {
                     Some(t) => t.comp.set(&comp),
                     None => self.refuse(),
                 },
+                Command::SetTrackSaturator { track, saturator } => {
+                    match self.tracks.get_mut(track) {
+                        Some(t) => t.saturator.set(&saturator),
+                        None => self.refuse(),
+                    }
+                }
+                Command::SetTrackGate { track, gate } => match self.tracks.get_mut(track) {
+                    Some(t) => t.gate.set(&gate),
+                    None => self.refuse(),
+                },
+                Command::SetTrackUtility { track, utility } => match self.tracks.get_mut(track) {
+                    Some(t) => t.utility.set(&utility),
+                    None => self.refuse(),
+                },
+                Command::SetTrackChain { track, chain } => match self.tracks.get_mut(track) {
+                    Some(t) => t.chain = chain,
+                    None => self.refuse(),
+                },
                 Command::SetReturnGain { ret, gain } => match self.returns.get_mut(ret) {
                     Some(r) => r.gain = gain.max(0.0),
                     None => self.refuse(),
@@ -1356,7 +1400,6 @@ impl Engine {
         for (ti, track) in self.tracks.iter_mut().enumerate() {
             let allowed = !track.mute && (!any_solo || track.solo);
             let monitoring = track.monitoring();
-            let plugged = track.player.is_some() || track.inserts.iter().any(Option::is_some);
             let ringing = track.instrument
                 && match &track.player {
                     Some(p) => p.sounding(),
@@ -1446,15 +1489,26 @@ impl Engine {
                 }
             }
             // Effects keep running while the track is heard, so their tails ring out.
-            if plugged {
-                for p in track.inserts.iter_mut().flatten() {
-                    p.process(&transport, &[], sl, sr);
-                    any = true;
-                }
-            }
+            any |= track.chain.has(devices::Device::Plugins)
+                && track.inserts.iter().any(Option::is_some);
             let peak = if any {
-                track.eq.process(sl, sr);
-                track.comp.process(sl, sr);
+                for d in track.chain.devices() {
+                    match d {
+                        devices::Device::Plugins => {
+                            for p in track.inserts.iter_mut().flatten() {
+                                p.process(&transport, &[], sl, sr);
+                            }
+                        }
+                        devices::Device::Eq => track.eq.process(sl, sr),
+                        devices::Device::Comp => track.comp.process(sl, sr),
+                        devices::Device::Saturator => track.saturator.process(sl, sr),
+                        devices::Device::Gate => track.gate.process(sl, sr, None),
+                        devices::Device::Utility => track.utility.process(sl, sr),
+                    }
+                }
+                if !track.chain.has(devices::Device::Comp) {
+                    track.comp.reduction = 0.0;
+                }
                 // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
                 raise_peak(&self.status.track_reduction[ti], 0.0 - track.comp.reduction);
                 let sending =

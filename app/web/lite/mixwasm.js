@@ -1,14 +1,30 @@
 // Track effects and returns, from the song's settings (core/lite.js) to the engine's exports.
 // Shared by the AudioWorklet (what you hear) and the export worker (what you render).
 
-// t: { sends, eq, comp } as tracksOf gives them.
+// t: { sends, eq, comp, saturator, gate, utility, chain } as tracksOf gives them.
 export function applyTrackFx(w, lane, t) {
   if (t.sends) t.sends.forEach((amount, i) => w.rl_track_send(lane, i, amount));
   const e = t.eq;
   if (e) w.rl_track_eq(lane, e.on ? 1 : 0, e.cut, e.lowFreq, e.low, e.midFreq, e.mid, e.midQ, e.highFreq, e.high);
   const c = t.comp;
   if (c) w.rl_track_comp(lane, c.on ? 1 : 0, c.threshold, c.ratio, c.attack, c.release, c.knee, c.makeup);
+  const s = t.saturator;
+  if (s) w.rl_track_saturator(lane, s.on ? 1 : 0, CURVE[s.curve] ?? 0, s.drive, s.tone, s.mix, s.output);
+  const g = t.gate;
+  if (g) w.rl_track_gate(lane, g.on ? 1 : 0, g.threshold, g.return, g.range, g.attack, g.hold, g.release);
+  const u = t.utility;
+  if (u) w.rl_track_utility(lane, u.on ? 1 : 0, u.gain, u.width, u.bassMono, (u.mono ? 1 : 0) | (u.invertLeft ? 2 : 0) | (u.invertRight ? 4 : 0));
+  if (t.chain) {
+    const codes = t.chain.map((k) => DEVICE_CODE[k]).filter((x) => x != null);
+    w.rl_track_chain(lane, packChain(codes), codes.length);
+  }
 }
+
+const CURVE = { warm: 0, soft: 1, hard: 2 };
+// The engine's device codes, in the order of core/lite.js DEVICES.
+const DEVICE_CODE = { plugins: 0, eq: 1, comp: 2, saturator: 3, gate: 4, utility: 5 };
+// Up to six codes, four bits each from the lowest.
+export const packChain = (codes) => codes.reduce((p, c, i) => p + c * 16 ** i, 0);
 
 // list: returnsOf(room).
 export function applyReturns(w, list) {

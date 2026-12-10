@@ -199,6 +199,36 @@ impl Biquad {
         y
     }
 
+    /// Filters one channel (the left half of the state); the glide is the same as `process`.
+    pub fn process_mono(&mut self, x: &mut [f32]) {
+        if self.is_identity() {
+            return;
+        }
+        let n = x.len();
+        let from = self.c;
+        let to = self.target;
+        let z = &mut self.z[0];
+        let mut i = 0;
+        while i < n {
+            let end = (i + 16).min(n);
+            let c = if from == to {
+                to
+            } else {
+                from.lerp(&to, end as f32 / n as f32)
+            };
+            for v in &mut x[i..end] {
+                *v = Self::tick(&c, z, *v);
+            }
+            i = end;
+        }
+        self.c = to;
+        for z in self.z[0].iter_mut() {
+            if !z.is_finite() || z.abs() < 1e-20 {
+                *z = 0.0;
+            }
+        }
+    }
+
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         if self.is_identity() {
             return;
@@ -367,6 +397,11 @@ pub struct Compressor {
     pub reduction: f32,
 }
 
+/// The one-pole smoothing coefficient for a time constant of `ms`.
+pub fn coef_ms(ms: f32) -> f32 {
+    coef(ms)
+}
+
 fn coef(ms: f32) -> f32 {
     let frames = (ms.max(0.01) * 0.001 * SAMPLE_RATE as f32).max(1.0);
     (-1.0 / frames).exp()
@@ -384,6 +419,17 @@ impl Compressor {
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_keyed(left, right, None);
+    }
+
+    /// Compresses the block; `key` (the same length) is what the detector listens to in place
+    /// of the sound itself, for a sidechain.
+    pub fn process_keyed(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        key: Option<(&[f32], &[f32])>,
+    ) {
         self.reduction = 0.0;
         if !self.s.on {
             return;
@@ -394,7 +440,10 @@ impl Compressor {
         // Below the knee nothing is turned down: skip the logarithms there.
         let quiet = db_to_gain(s.threshold_db - s.knee_db.max(0.0) / 2.0);
         for i in 0..left.len() {
-            let x = left[i].abs().max(right[i].abs());
+            let x = match key {
+                Some((kl, kr)) => kl[i].abs().max(kr[i].abs()),
+                None => left[i].abs().max(right[i].abs()),
+            };
             let target = if x < quiet {
                 0.0
             } else {
