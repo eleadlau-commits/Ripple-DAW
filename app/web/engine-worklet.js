@@ -66,6 +66,12 @@ class RippleEngine extends AudioWorkletProcessor {
         // blocks to copy in).
         if (m.left.length <= CHUNK || m.now) while (this.imports.length) this.importSlice();
         break;
+      case 'scope': {
+        // The page's own buffer comes and goes back, so this makes no garbage.
+        m.buf.set(this.view(w.rl_scope_ptr(), m.buf.length));
+        this.port.postMessage({ type: 'scope', buf: m.buf }, [m.buf.buffer]);
+        break;
+      }
       case 'clip': w.rl_clip_add(m.track, m.clip, m.sample, m.start, m.offset || 0, m.len, m.gain ?? 1, m.fadeIn || 0, m.fadeOut || 0); break;
       case 'free': w.rl_sample_free(m.sample); break;
       case 'remove': w.rl_clip_remove(m.track, m.clip); break;

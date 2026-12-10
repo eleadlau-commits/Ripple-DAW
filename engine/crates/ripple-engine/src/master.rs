@@ -366,3 +366,164 @@ pub fn analyse(left: &[f32], right: &[f32]) -> (f32, f32) {
     m.process(left, right);
     (m.integrated(), true_peak(left, right))
 }
+
+// ---- Spectrum ----
+
+/// Frames the output keeps for the analyser, and the FFT's size.
+pub const SCOPE: usize = 4096;
+/// The spectrum's bands: log-spaced from 20 Hz to 20 kHz.
+pub const BANDS: usize = 96;
+
+/// A spectrum analyser: a Hann-windowed FFT of [`SCOPE`] frames, summed into [`BANDS`] bands.
+/// For the control side; made once, then it allocates nothing.
+pub struct Spectrum {
+    window: Vec<f32>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+    /// Per band: its first and one-past-last FFT bin.
+    edges: Vec<(usize, usize)>,
+}
+
+impl Default for Spectrum {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The centre frequency of band `b` of [`BANDS`].
+pub fn band_freq(b: usize) -> f32 {
+    20.0 * 1000f32.powf((b as f32 + 0.5) / BANDS as f32)
+}
+
+impl Spectrum {
+    pub fn new() -> Self {
+        let n = SCOPE;
+        let window = (0..n)
+            .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
+            .collect();
+        let bin_hz = crate::SAMPLE_RATE as f32 / n as f32;
+        let edges = (0..BANDS)
+            .map(|b| {
+                let lo = 20.0 * 1000f32.powf(b as f32 / BANDS as f32);
+                let hi = 20.0 * 1000f32.powf((b + 1) as f32 / BANDS as f32);
+                let a = (lo / bin_hz).round() as usize;
+                let z = ((hi / bin_hz).round() as usize).max(a + 1);
+                (a.clamp(1, n / 2 - 1), z.clamp(2, n / 2))
+            })
+            .collect();
+        Spectrum {
+            window,
+            re: vec![0.0; n],
+            im: vec![0.0; n],
+            edges,
+        }
+    }
+
+    /// The level of each band in dB (a full-scale sine reads about 0 dB in its band), from
+    /// [`SCOPE`] frames of audio.
+    pub fn analyse(&mut self, frames: &[f32], bands: &mut [f32]) {
+        let n = SCOPE;
+        for i in 0..n {
+            self.re[i] = frames.get(i).copied().unwrap_or(0.0) * self.window[i];
+            self.im[i] = 0.0;
+        }
+        fft(&mut self.re, &mut self.im);
+        // A Hann window halves a sine's amplitude; one side of the spectrum holds half of it.
+        let scale = 4.0 / n as f32;
+        for (b, out) in bands.iter_mut().enumerate().take(BANDS) {
+            let (a, z) = self.edges[b];
+            let mut peak = 0.0f32;
+            for k in a..z {
+                peak = peak.max(self.re[k] * self.re[k] + self.im[k] * self.im[k]);
+            }
+            *out = 10.0 * (peak * scale * scale).max(1e-12).log10();
+        }
+    }
+}
+
+/// An in-place radix-2 FFT (the length a power of two).
+pub fn fft(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let ang = -std::f64::consts::TAU / len as f64;
+        let (wr, wi) = (ang.cos(), ang.sin());
+        for start in (0..n).step_by(len) {
+            let (mut cr, mut ci) = (1.0f64, 0.0f64);
+            for k in 0..len / 2 {
+                let (a, b) = (start + k, start + k + len / 2);
+                let (xr, xi) = (
+                    re[b] as f64 * cr - im[b] as f64 * ci,
+                    re[b] as f64 * ci + im[b] as f64 * cr,
+                );
+                re[b] = (re[a] as f64 - xr) as f32;
+                im[b] = (im[a] as f64 - xi) as f32;
+                re[a] = (re[a] as f64 + xr) as f32;
+                im[a] = (im[a] as f64 + xi) as f32;
+                let t = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = t;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+#[cfg(test)]
+mod spectrum_tests {
+    use super::*;
+
+    #[test]
+    fn fft_matches_a_plain_dft() {
+        let n = 64;
+        let x: Vec<f32> = (0..n).map(|i| ((i * 37) % 11) as f32 / 5.0 - 1.0).collect();
+        let (mut re, mut im) = (x.clone(), vec![0.0; n]);
+        fft(&mut re, &mut im);
+        for k in 0..n {
+            let (mut r, mut i) = (0.0f64, 0.0f64);
+            for (t, v) in x.iter().enumerate() {
+                let a = -std::f64::consts::TAU * (k * t) as f64 / n as f64;
+                r += *v as f64 * a.cos();
+                i += *v as f64 * a.sin();
+            }
+            assert!((re[k] as f64 - r).abs() < 1e-3 && (im[k] as f64 - i).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_sine_shows_in_its_band_at_its_level() {
+        let mut s = Spectrum::new();
+        let mut bands = [0.0; BANDS];
+        let tone: Vec<f32> = (0..SCOPE)
+            .map(|i| (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        s.analyse(&tone, &mut bands);
+        let b = (0..BANDS)
+            .max_by(|&a, &b| bands[a].total_cmp(&bands[b]))
+            .unwrap();
+        assert!(
+            (band_freq(b) / 1000.0 - 1.0).abs() < 0.08,
+            "peak at {} Hz",
+            band_freq(b)
+        );
+        assert!(bands[b].abs() < 1.5, "{} dB", bands[b]);
+        assert!(bands[10] < -60.0 && bands[BANDS - 5] < -60.0);
+        // Silence reads very low.
+        s.analyse(&[0.0; SCOPE], &mut bands);
+        assert!(bands.iter().all(|&v| v < -100.0));
+    }
+}

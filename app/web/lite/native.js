@@ -62,6 +62,14 @@ export class NativeLink extends EngineLink {
     return { outMs: a?.outMs ?? null, inMs: a?.inMs ?? null, buffer, buffers: window.__RIPPLE_NATIVE__?.buffers || [], late: a?.late || 0 };
   }
 
+  // The spectrum comes with the status while the analyser shows.
+  showSpectrum(on) {
+    if (this.spectrumOn === on) return;
+    this.spectrumOn = on;
+    this.send({ type: 'spectrum', on });
+  }
+  async spectrum() { return this.status.spectrum ? Float32Array.from(this.status.spectrum) : null; }
+
   // Opens the interface again with another buffer size; resolves with { frames, error }.
   setBuffer(frames) { return this.ask({ type: 'buffer', frames }); }
 
@@ -92,6 +100,7 @@ export class NativeLink extends EngineLink {
       this.status.loudness = (m.loudness || [null, null, null]).map((v) => (v == null ? -Infinity : v));
       this.status.counting = m.counting || 0;
       if (m.audio) this.status.audio = m.audio;
+      this.status.spectrum = m.spectrum || null;
       for (const fn of this.listeners) fn(this.status);
       return;
     }

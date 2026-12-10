@@ -4,6 +4,9 @@
 
 import { createWarper } from './warp.js';
 export const RATE = 48000;
+// The analyser: frames it looks at, and bands it gives (as engine/…/master.rs SCOPE and BANDS).
+export const SCOPE = 4096;
+export const BANDS = 96;
 
 export class EngineLink {
   constructor({ tracks = 64, clipsPerTrack = 256 } = {}) {
@@ -43,6 +46,10 @@ export class EngineLink {
     if (m.type === 'takes') {
       this.waiting.get(`t${m.ref}`)?.(m);
       this.waiting.delete(`t${m.ref}`);
+    } else if (m.type === 'scope') {
+      this.scopeBuf = m.buf;
+      this.scopeWait?.(m.buf);
+      this.scopeWait = null;
     } else if (m.type === 'sample') {
       this.waiting.get(m.ref)?.(m.id);
       this.waiting.delete(m.ref);
@@ -224,6 +231,29 @@ export class EngineLink {
     const outMs = c && c.state === 'running' ? ((c.baseLatency || 0) + (c.outputLatency || 0)) * 1000 : null;
     return { outMs, inMs: this.input ? this.input.latency * 1000 - (outMs || 0) : null, buffer: null, buffers: [] };
   }
+
+  // The output's spectrum: BANDS levels in dB, log-spaced from 20 Hz to 20 kHz, or null. The
+  // engine hands over its last frames; this page's own copy of the engine analyses them, off
+  // the audio thread.
+  spectrum() {
+    if (!this.ctx || !this.wasm) return Promise.resolve(null);
+    this.scopePending ||= this.readSpectrum().finally(() => { this.scopePending = null; });
+    return this.scopePending;
+  }
+  async readSpectrum() {
+    this.scopeBuf ||= new Float32Array(SCOPE);
+    const buf = this.scopeBuf;
+    this.scopeBuf = null;
+    const frames = await new Promise((resolve) => {
+      this.scopeWait = resolve;
+      this.node.port.postMessage({ type: 'scope', buf }, [buf.buffer]);
+    });
+    this.analyser ||= new WebAssembly.Instance(new WebAssembly.Module(this.wasm), {}).exports;
+    const a = this.analyser;
+    new Float32Array(a.memory.buffer, a.rl_spectrum_in_ptr(), SCOPE).set(frames);
+    return new Float32Array(a.memory.buffer, a.rl_spectrum(), BANDS).slice();
+  }
+  showSpectrum() {}
 
   onStatus(fn) {
     this.listeners.add(fn);

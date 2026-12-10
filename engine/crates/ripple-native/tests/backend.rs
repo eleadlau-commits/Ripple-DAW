@@ -33,6 +33,10 @@ fn a_clip_plays_and_the_status_reports_it() {
     assert!(s["master"][0].as_f64().unwrap() > 0.3);
     // 1024 frames is too little for a loudness block: unmeasured goes as null, not infinity.
     assert!(s["loudness"][0].is_null() && s["masterReductions"][1].is_number());
+    assert!(s["spectrum"].is_null(), "no spectrum unless asked");
+    b.handle(msg(json!({ "type": "spectrum", "on": true })));
+    let bands = b.status()["spectrum"].as_array().unwrap().len();
+    assert_eq!(bands, ripple_engine::master::BANDS);
     b.handle(msg(json!({ "type": "seek", "frame": 0, "seq": 3 })));
     assert_eq!(b.status()["seq"], 3);
 }
