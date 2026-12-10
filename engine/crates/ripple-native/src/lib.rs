@@ -41,13 +41,28 @@ pub fn render(
     let total = frames as usize;
     let mut left = vec![0.0f32; total];
     let mut right = vec![0.0f32; total];
+    // The plug-ins' delays, compensated, make the whole song that late: render it and throw it
+    // away, so the export starts on its first frame. (The first block is one frame, so the
+    // faders start at full level.)
+    let mut skip = engine.latency() as usize;
+    if skip > 0 {
+        let (mut sl, mut sr) = (vec![0.0f32; RENDER_BLOCK], vec![0.0f32; RENDER_BLOCK]);
+        engine.process(&mut sl[..1], &mut sr[..1]);
+        skip -= 1;
+        while skip > 0 {
+            let n = skip.min(RENDER_BLOCK);
+            engine.process(&mut sl[..n], &mut sr[..n]);
+            skip -= n;
+        }
+    }
+    let first = if engine.latency() > 0 {
+        RENDER_BLOCK
+    } else {
+        1
+    };
     let mut done = 0;
     while done < total {
-        let n = if done == 0 {
-            1
-        } else {
-            RENDER_BLOCK.min(total - done)
-        };
+        let n = if done == 0 { first } else { RENDER_BLOCK }.min(total - done);
         engine.process(&mut left[done..done + n], &mut right[done..done + n]);
         done += n;
         if done % (RENDER_BLOCK * 512) < RENDER_BLOCK {
@@ -66,6 +81,8 @@ pub fn config(max_block: usize) -> Config {
         clips_per_track: 256,
         queue: 16_384,
         record_buffer: 16 * 48_000,
+        // Plug-in delay compensation up to a third of a second a track (64 tracks: 8 MB).
+        max_latency: 16_384,
     }
 }
 
@@ -1135,6 +1152,7 @@ impl Backend {
             "reductions": reductions,
             "returns": [st.take_return_peak(0), st.take_return_peak(1)],
             "masterReductions": [mr[0], mr[1]],
+            "pdc": st.latency(),
             "loudness": loud,
         })
     }

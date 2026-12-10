@@ -543,6 +543,8 @@ pub struct Processor {
     /// Notes the plug-in may still be holding, so `release_all` can let them go.
     held: [bool; 128],
     release: bool,
+    /// The delay it reports adding, frames: read once, when it switches on.
+    latency: u32,
 }
 
 // SAFETY: the processor is used by one thread at a time (made and dropped on the control side,
@@ -611,6 +613,10 @@ impl Plugin for Processor {
 
     fn release_all(&mut self) {
         self.release = true;
+    }
+
+    fn latency(&self) -> u32 {
+        self.latency
     }
 }
 
@@ -894,6 +900,7 @@ unsafe fn make(
         return err(format!("{}: would not switch on", info.name));
     }
     processor.setProcessing(1);
+    let latency = processor.getLatencySamples();
     let proc = Processor {
         _core: core.clone(),
         processor,
@@ -908,6 +915,7 @@ unsafe fn make(
         context: std::mem::zeroed(),
         held: [false; 128],
         release: false,
+        latency,
     };
     Ok((Vst3 { core, info }, proc))
 }

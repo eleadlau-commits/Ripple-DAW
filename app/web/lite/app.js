@@ -1150,6 +1150,7 @@ function showAudio() {
   const parts = [];
   if (l.outMs != null) parts.push(`Output ${msText(l.outMs)}`);
   if (l.inMs != null) parts.push(`input ${msText(l.inMs)}`);
+  if (l.pdc) parts.push(`plug-in delay compensation ${msText((l.pdc / RATE) * 1000)}`);
   if (l.late) parts.push(`${l.late} dropout${l.late === 1 ? '' : 's'} so far`);
   $('audio-info').textContent = parts.length ? `${parts.join(', ')}, as the ${engine.native ? 'driver' : 'browser'} reports it.` : 'Play something to measure the latency.';
   $('audio-note').textContent = engine.native

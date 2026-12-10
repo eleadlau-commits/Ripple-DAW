@@ -261,6 +261,7 @@ fn run(o: Options) -> Res<()> {
         clips_per_track: 16,
         queue: tracks * (4 + ripple_engine::INSERTS) + 16,
         record_buffer: 16 * SAMPLE_RATE as usize,
+        max_latency: 0,
     });
     for (t, s) in samples.drain(..).enumerate() {
         ctl.send(Command::AddClip {

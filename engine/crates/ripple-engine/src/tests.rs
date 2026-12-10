@@ -7,6 +7,7 @@ fn small_config() -> Config {
         clips_per_track: 4,
         queue: 64,
         record_buffer: 4096,
+        max_latency: 0,
     }
 }
 
@@ -382,6 +383,7 @@ fn a_seek_while_recording_starts_a_new_take() {
 fn a_full_record_ring_drops_and_says_so() {
     let (mut e, mut c) = new(Config {
         record_buffer: 64,
+        max_latency: 0,
         ..small_config()
     });
     arm(&mut c, 0, false);
@@ -553,6 +555,7 @@ fn count_in_clicks_first_then_rolls() {
     let (mut e, mut c) = new(Config {
         max_block: 4096,
         record_buffer: 20_000,
+        max_latency: 0,
         ..small_config()
     });
     arm(&mut c, 0, false);
@@ -1860,6 +1863,7 @@ fn routes_sent_together_are_refused_exactly_as_one_by_one() {
         clips_per_track: 1,
         queue: 512,
         record_buffer: 1024,
+        max_latency: 0,
     };
     let mut seed = 0x2545_f491_u64;
     let mut rand = |m: usize| {
@@ -1908,4 +1912,105 @@ fn routes_sent_together_are_refused_exactly_as_one_by_one() {
         assert_eq!(a.routing.order, b.routing.order);
     }
     assert!(refused > 40, "loops were tried: {refused}");
+}
+
+/// An insert that delays its sound by `frames` and says so.
+struct Late {
+    d: dsp::Delay,
+    frames: u32,
+}
+
+impl Late {
+    fn boxed(frames: usize) -> Box<dyn Plugin> {
+        let mut d = dsp::Delay::new(frames);
+        d.set(frames);
+        Box::new(Late {
+            d,
+            frames: frames as u32,
+        })
+    }
+}
+
+impl Plugin for Late {
+    fn process(&mut self, _: &Transport, _: &[NoteEvent], left: &mut [f32], right: &mut [f32]) {
+        self.d.process(left, right, true);
+    }
+    fn latency(&self) -> u32 {
+        self.frames
+    }
+}
+
+#[test]
+fn plugin_delays_are_compensated_through_groups_to_the_master() {
+    let config = Config {
+        max_block: 64,
+        tracks: 4,
+        clips_per_track: 2,
+        queue: 64,
+        record_buffer: 1024,
+        max_latency: 4096,
+    };
+    let (mut e, mut c) = new(config);
+    // A click at frame 100 on tracks 0, 1 and 2. Track 0 has a 300-frame plug-in, both feed
+    // group 3, which has a 200-frame one; track 2 goes straight to the master.
+    let mut click = vec![0.0; 200];
+    click[0] = 1.0;
+    let click = Arc::new(Sample::new(click.clone(), click));
+    for t in 0..3 {
+        c.send(Command::AddClip {
+            track: t,
+            clip: Clip::whole(1 + t as u32, 100, click.clone()),
+        })
+        .unwrap();
+        c.send(Command::SetTrackChain {
+            track: t,
+            chain: devices::Chain::default(),
+        })
+        .unwrap();
+    }
+    c.send(Command::SetTrackOutput {
+        track: 0,
+        output: Some(3),
+    })
+    .unwrap();
+    c.send(Command::SetTrackOutput {
+        track: 1,
+        output: Some(3),
+    })
+    .unwrap();
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(Late::boxed(300)),
+    })
+    .unwrap();
+    c.send(Command::SetPlugin {
+        track: 3,
+        slot: Slot::Insert(0),
+        plugin: Some(Late::boxed(200)),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 2048);
+    assert_eq!(c.status().latency(), 500);
+    // All three clicks land together, 500 frames late (the two in the group through its fader
+    // as well as their own).
+    let hits: Vec<usize> = (0..l.len()).filter(|&i| l[i].abs() > 1e-6).collect();
+    assert_eq!(hits, [600]);
+    let g = pan_gains(1.0, 0.0)[0];
+    assert!((l[600] - (2.0 * g * g + g)).abs() < 1e-5, "{}", l[600]);
+    // Taking the plug-ins out lines everything up on time again.
+    for t in [0, 3] {
+        c.send(Command::SetPlugin {
+            track: t,
+            slot: Slot::Insert(0),
+            plugin: None,
+        })
+        .unwrap();
+    }
+    c.send(Command::Seek(0)).unwrap();
+    let (l, _) = run(&mut e, 1024);
+    assert_eq!(c.status().latency(), 0);
+    let hits: Vec<usize> = (0..l.len()).filter(|&i| l[i].abs() > 1e-6).collect();
+    assert_eq!(hits, [100]);
 }
