@@ -323,7 +323,8 @@ const setText = (el, text) => { if (el.textContent !== text) el.textContent = te
 const setTransform = (el, t) => { if (el.style.transform !== t) el.style.transform = t; };
 function timelineKey(pos, tempo, loop, sections) {
   return [
-    view.scrollX, view.scrollY, view.pps, view.width, view.height, devicePixelRatio, pos,
+    // The position only matters while a take grows behind it; the playhead is its own layer.
+    view.scrollX, view.scrollY, view.pps, view.width, view.height, devicePixelRatio, ui.recording ? pos : 0,
     tempo.bpm, tempo.beats, tempo.startOffset, ui.gridPx, ui.lane, ui.recording, ui.auto,
     ui.autoHot?.lane, ui.autoHot?.point, [...ui.sel].join(), [...ui.armed].join(),
     loop.on, loop.start, loop.end, sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
@@ -365,6 +366,11 @@ function frame() {
     if (p != null) setText(h.pan, panText(p * 50));
   }
   $('stage').classList.toggle('counting', engine.status.counting > 0);
+  const px = Math.round(view.x(pos));
+  const ph = $('playhead');
+  setTransform(ph, `translateX(${px}px)`);
+  const showPh = px >= -2 && px <= view.width + 2;
+  if (ph.hidden === showPh) ph.hidden = !showPh;
   setText($('barbeat'), barBeat(pos, tempo));
   setText($('clock'), clock(pos));
   setTransform($('head-rows'), `translateY(${-view.scrollY}px)`);
@@ -726,6 +732,7 @@ function disarmAll() {
 }
 
 async function toggleArm(lane) {
+  if (ui.tracks[lane]?.group && !ui.armed.has(lane)) return toast('A group track records nothing: arm one of its tracks');
   if (ui.armed.has(lane)) {
     ui.armed.delete(lane);
     engine.arm(lane, false);

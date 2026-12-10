@@ -55,6 +55,8 @@ button.rec.on { box-shadow: 0 0 14px rgba(255, 77, 94, 0.4); }
 .stage { position: relative; overflow: hidden; }
 .stage canvas { position: absolute; top: 0; left: 0; display: block; }
 #ink { cursor: default; }
+/* Its own layer: moving it never redraws the timeline. */
+#playhead { position: absolute; top: 0; bottom: 0; left: -1px; width: 2px; background: #46d1e0; pointer-events: none; will-change: transform; }
 .stage.dragging #ink { cursor: grabbing; }
 
 .bin { border-left: 1px solid var(--line); background: var(--panel); padding: 12px; overflow: auto; }

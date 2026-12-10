@@ -64,3 +64,42 @@ fn thirty_two_synth_tracks_leave_headroom() {
         r.load() * 100.0
     );
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn a_whole_mix_of_32_tracks_at_64_frames_leaves_headroom() {
+    // Groups, gates (some closed for long enough to go denormal if they could), saturators,
+    // sidechained compressors, utilities, sends, the master glue and limiter.
+    let r = bench::run_mix(32, 64, 2000);
+    println!(
+        "{r:?} load {:.1}% worst {:.1}%",
+        r.load() * 100.0,
+        r.worst_load() * 100.0
+    );
+    assert!(
+        r.load() < 0.35,
+        "a 32-track mix uses {:.1}% of the audio thread",
+        r.load() * 100.0
+    );
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn long_midi_clips_cost_the_same_late_in_a_song() {
+    let early = bench::run_long_midi(16, 4800, 32, 2000, 0.0);
+    let late = bench::run_long_midi(16, 4800, 32, 2000, 590.0);
+    println!("early {early:?}\nlate {late:?}");
+    // The voices differ a little from moment to moment; the lookup must not add up.
+    assert!(
+        late.mean_us < early.mean_us * 2.0 + 5.0,
+        "late {:.1} us vs early {:.1} us",
+        late.mean_us,
+        early.mean_us
+    );
+}

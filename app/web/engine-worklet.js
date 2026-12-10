@@ -4,7 +4,7 @@ import { applyTrackFx, applyReturns, applyInstrument, addMidiClip, setAutomation
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
 
 // Frames of each channel an import copies per block: about 0.2 ms of work.
-const CHUNK = 65536;
+const CHUNK = 16384;
 
 class RippleEngine extends AudioWorkletProcessor {
   constructor(options) {
@@ -66,6 +66,7 @@ class RippleEngine extends AudioWorkletProcessor {
         // blocks to copy in).
         if (m.left.length <= CHUNK || m.now) while (this.imports.length) this.importSlice();
         break;
+      case 'status-back': if (m.s?.length === 12 + 2 * this.tracks && (this.statusPool ||= []).length < 4) this.statusPool.push(m.s); break;
       case 'scope': {
         // The page's own buffer comes and goes back, so this makes no garbage.
         m.buf.set(this.view(w.rl_scope_ptr(), m.buf.length));
@@ -142,20 +143,27 @@ class RippleEngine extends AudioWorkletProcessor {
     if (out[1]) out[1].set(v.out[1]);
     if (this.imports.length) this.importSlice();
     // Status for the page about 47 times a second (every 8 blocks of 128 frames).
-    if (++this.blocks % 8 === 0) {
-      const peaks = new Float32Array(this.tracks);
-      const reductions = new Float32Array(this.tracks);
-      for (let t = 0; t < this.tracks; t++) {
-        peaks[t] = w.rl_track_peak(t);
-        reductions[t] = w.rl_track_reduction(t);
-      }
-      const returns = [w.rl_return_peak(0), w.rl_return_peak(1)];
-      const masterReductions = [w.rl_master_reduction(0), w.rl_master_reduction(1)];
-      const loudness = [w.rl_loudness(0), w.rl_loudness(1), w.rl_loudness(2)];
-      this.port.postMessage({ type: 'status', position: w.rl_position(), master: [w.rl_master_peak(0), w.rl_master_peak(1)], counting: w.rl_counting(), seq: this.seq || 0, peaks, reductions, returns, masterReductions, loudness }, [peaks.buffer, reductions.buffer]);
-    }
+    if (++this.blocks % 8 === 0) this.postStatus(w);
     return true;
   }
 }
+
+// The status, packed in one Float64Array the page hands back ('status-back'), so the audio
+// thread makes no arrays: [position, master L, master R, counting, seq, return A, return B,
+// glue reduction, limiter reduction, momentary, short-term, integrated, peaks…, reductions…].
+RippleEngine.prototype.postStatus = function (w) {
+  const t = this.tracks;
+  const s = (this.statusPool ||= []).pop() || new Float64Array(12 + 2 * t);
+  s[0] = w.rl_position(); s[1] = w.rl_master_peak(0); s[2] = w.rl_master_peak(1);
+  s[3] = w.rl_counting(); s[4] = this.seq || 0;
+  s[5] = w.rl_return_peak(0); s[6] = w.rl_return_peak(1);
+  s[7] = w.rl_master_reduction(0); s[8] = w.rl_master_reduction(1);
+  s[9] = w.rl_loudness(0); s[10] = w.rl_loudness(1); s[11] = w.rl_loudness(2);
+  for (let i = 0; i < t; i++) {
+    s[12 + i] = w.rl_track_peak(i);
+    s[12 + t + i] = w.rl_track_reduction(i);
+  }
+  this.port.postMessage({ type: 'status', s }, [s.buffer]);
+};
 
 registerProcessor('ripple-engine', RippleEngine);

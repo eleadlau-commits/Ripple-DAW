@@ -182,6 +182,11 @@ impl Utility {
 pub struct Sidechain {
     pub comp: Option<i64>,
     pub gate: Option<i64>,
+    /// Listen before the source's fader and mute.
+    #[serde(rename = "compPre")]
+    pub comp_pre: bool,
+    #[serde(rename = "gatePre")]
+    pub gate_pre: bool,
 }
 
 /// A chain from the page's device names; names it doesn't know are skipped.
@@ -703,11 +708,15 @@ impl Backend {
                     });
                 }
                 if let Some(k) = sidechain {
-                    for (device, source) in [(Device::Comp, k.comp), (Device::Gate, k.gate)] {
+                    for (device, source, pre) in [
+                        (Device::Comp, k.comp, k.comp_pre),
+                        (Device::Gate, k.gate, k.gate_pre),
+                    ] {
                         self.send(Command::SetSidechain {
                             track,
                             device,
                             source: source.and_then(|s| usize::try_from(s).ok()),
+                            pre,
                         });
                     }
                 }

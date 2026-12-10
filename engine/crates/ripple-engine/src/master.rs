@@ -84,10 +84,17 @@ impl Limiter {
         self.s.on
     }
 
-    pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+    /// Limits the block. With `lookahead` false (reduced latency while a track monitors, as
+    /// Ableton does) the sound is not delayed: each frame's gain comes down at once to what that
+    /// frame needs, so the ceiling still holds, at the cost of harder limiting on peaks. The
+    /// look-ahead state keeps running, so switching back is clean after one look-ahead.
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool) {
         self.reduction = 0.0;
         if !self.s.on {
             return;
+        }
+        if !lookahead {
+            return self.process_now(left, right);
         }
         let mut lowest = 1.0f32;
         for i in 0..left.len() {
@@ -101,10 +108,14 @@ impl Limiter {
             let p = self.pos;
             // The lowest need from the frame about to leave (written LOOKAHEAD frames ago, at
             // `p`) up to this one: every gain averaged into that frame's output covers it.
-            let mut low = need;
-            for &x in &self.need {
-                low = low.min(x);
+            // Eight independent lanes (and a plain compare, not f32::min) so it vectorises.
+            let mut m = [need; 8];
+            for c in self.need.chunks_exact(8) {
+                for k in 0..8 {
+                    m[k] = if c[k] < m[k] { c[k] } else { m[k] };
+                }
             }
+            let low = m.iter().fold(need, |a, &b| if b < a { b } else { a });
             self.need[p] = need;
             // Down at once, back up at the release rate.
             self.held = if low < self.held {
@@ -125,6 +136,37 @@ impl Limiter {
             lowest = lowest.min(g);
         }
         // The running sum drifts slowly in f32; re-add it now and then.
+        self.sum = self.avg.iter().sum();
+        self.reduction = gain_to_db(lowest).min(0.0);
+    }
+
+    fn process_now(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let mut lowest = 1.0f32;
+        for i in 0..left.len() {
+            let (l, r) = (left[i] * self.drive, right[i] * self.drive);
+            let peak = l.abs().max(r.abs());
+            let need = if peak > self.ceiling {
+                self.ceiling / peak
+            } else {
+                1.0
+            };
+            self.held = if need < self.held {
+                need
+            } else {
+                self.held + (need - self.held) * self.release
+            };
+            let p = self.pos;
+            self.need[p] = need;
+            self.sum += self.held - self.avg[p];
+            self.avg[p] = self.held;
+            self.delay[0][p] = l;
+            self.delay[1][p] = r;
+            self.pos = (p + 1) % LOOKAHEAD;
+            let g = self.held.min(1.0);
+            left[i] = (l * g).clamp(-self.ceiling, self.ceiling);
+            right[i] = (r * g).clamp(-self.ceiling, self.ceiling);
+            lowest = lowest.min(g);
+        }
         self.sum = self.avg.iter().sum();
         self.reduction = gain_to_db(lowest).min(0.0);
     }
@@ -191,6 +233,8 @@ pub struct Loudness {
     /// Gating histogram of 400 ms blocks: how many fell in each 0.1 LU bin, and their power.
     hist_n: [u32; BINS],
     hist_p: [f64; BINS],
+    /// integrated(), recomputed when the histogram changes.
+    integ: f32,
 }
 
 impl Default for Loudness {
@@ -204,6 +248,7 @@ impl Default for Loudness {
             at: 0,
             hist_n: [0; BINS],
             hist_p: [0.0; BINS],
+            integ: f32::NEG_INFINITY,
         }
     }
 }
@@ -215,6 +260,7 @@ impl Loudness {
         self.filled = 0;
         self.hist_n = [0; BINS];
         self.hist_p = [0.0; BINS];
+        self.integ = f32::NEG_INFINITY;
     }
 
     pub fn process(&mut self, left: &[f32], right: &[f32]) {
@@ -249,6 +295,7 @@ impl Loudness {
                 let b = (((l + 70.0) / BIN_LU) as usize).min(BINS - 1);
                 self.hist_n[b] += 1;
                 self.hist_p[b] += p;
+                self.integ = self.compute_integrated();
             }
         }
     }
@@ -286,6 +333,10 @@ impl Loudness {
     /// Since the last reset, gated as BS.1770 says (absolute -70 LUFS, then 10 LU under the
     /// absolutely gated loudness), LUFS.
     pub fn integrated(&self) -> f32 {
+        self.integ
+    }
+
+    fn compute_integrated(&self) -> f32 {
         let (mut n, mut p) = (0u64, 0.0f64);
         for b in 0..BINS {
             n += self.hist_n[b] as u64;

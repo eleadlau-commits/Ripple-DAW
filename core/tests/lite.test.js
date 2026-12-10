@@ -266,6 +266,43 @@ test('groups: Ctrl+G makes a group above the tracks, shifting everything below; 
   assert.equal(M.itemOf(w, b.id).lane, 9);
 });
 
+test('nothing lands on a group track: new, copied, imported or from the bin', () => {
+  const { w, room, a } = song(); // a on lane 0
+  const g = L.groupTracks(w, room.id, [1, 2]); // group on 1, tracks 2 and 3
+  assert.equal(g, 1);
+  const t = L.tracksOf(w, room.id);
+  assert.equal(L.clipLane(t, 1), 2, 'the group\'s first track');
+  assert.equal(L.clipLane(t, 0), 0);
+  assert.equal(L.addMidiClip(w, room.id, { lane: 1, at: 0, len: 1 }).lane, 2);
+  assert.equal(L.copyClip(w, a.id, { lane: 1 }).lane, 2);
+  const x = L.addMidiClip(w, room.id, { lane: 3, at: 2, len: 1 });
+  assert.equal(L.updateMidi(w, x.id, { lane: 1 }).lane, 3);
+  // From the bin onto the group: its first track.
+  L.removeClip(w, a.id);
+  L.moveClip(w, a.id, { lane: 1, at: 4 });
+  assert.equal(M.itemOf(w, a.id).lane, 2);
+});
+
+test('grouping at 64 tracks is refused rather than losing the last track', () => {
+  const { w, room } = song();
+  L.setTrack(w, room.id, 63, { name: 'Last' });
+  assert.equal(L.groupTracks(w, room.id, [5]), null);
+  assert.equal(L.tracksOf(w, room.id)[63].name, 'Last');
+});
+
+test('only the sidechain that makes a loop is let go', () => {
+  const { w, room } = song();
+  L.setTrack(w, room.id, 2, { group: true });
+  L.setTrack(w, room.id, 3, { output: 2 });
+  L.setTrack(w, room.id, 4, { sidechain: { comp: 0 } }); // fine
+  L.setTrack(w, room.id, 3, { sidechain: { gate: 2 } }); // 3 feeds 2, so 3 can't listen to 2
+  L.setTrack(w, room.id, 1, { sidechain: { comp: 0 } }); // fine, and before 3
+  const t = L.tracksOf(w, room.id);
+  assert.equal(t[3].sidechain.gate, null);
+  assert.equal(t[4].sidechain.comp, 0);
+  assert.equal(t[1].sidechain.comp, 0);
+});
+
 test('routes that cannot be are taken back to the master', () => {
   const { w, room } = song();
   L.setTrack(w, room.id, 1, { output: 2 }); // 2 is not a group

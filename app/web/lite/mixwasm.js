@@ -17,8 +17,8 @@ export function applyTrackFx(w, lane, t) {
   if (u) w.rl_track_utility(lane, u.on ? 1 : 0, u.gain, u.width, u.bassMono, (u.mono ? 1 : 0) | (u.invertLeft ? 2 : 0) | (u.invertRight ? 4 : 0));
   if (t.output !== undefined) w.rl_track_output(lane, t.output ?? -1);
   if (t.sidechain) {
-    w.rl_sidechain(lane, DEVICE_CODE.comp, t.sidechain.comp ?? -1);
-    w.rl_sidechain(lane, DEVICE_CODE.gate, t.sidechain.gate ?? -1);
+    w.rl_sidechain(lane, DEVICE_CODE.comp, t.sidechain.comp ?? -1, t.sidechain.compPre ? 1 : 0);
+    w.rl_sidechain(lane, DEVICE_CODE.gate, t.sidechain.gate ?? -1, t.sidechain.gatePre ? 1 : 0);
   }
   if (t.chain) {
     const codes = t.chain.map((k) => DEVICE_CODE[k]).filter((x) => x != null);

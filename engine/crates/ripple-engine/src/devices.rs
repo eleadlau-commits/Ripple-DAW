@@ -245,12 +245,20 @@ impl Saturator {
         let curve = self.s.curve;
         for (c, ch) in [&mut *left, &mut *right].into_iter().enumerate() {
             let mut x0 = self.last[c];
+            let mut i0 = curve.integral(x0);
             for (i, v) in ch.iter_mut().enumerate() {
                 let t = (i + 1) as f32 / n as f32;
                 let g = |k: usize| from[k] + (to[k] - from[k]) * t;
                 let x1 = *v * g(0);
-                let y = curve.step(x0, x1);
+                let i1 = curve.integral(x1);
+                let d = x1 - x0;
+                let y = if d.abs() < 1e-4 {
+                    curve.shape(0.5 * (x0 + x1))
+                } else {
+                    (i1 - i0) / d
+                };
                 x0 = x1;
+                i0 = i1;
                 *v = y * g(1) + *v * g(2);
             }
             self.last[c] = if x0.is_finite() { x0 } else { 0.0 };
@@ -367,7 +375,10 @@ impl Gate {
             } else {
                 self.release
             };
-            env = target + a * (env - target);
+            // Within a hair (-100 dB) of the target, land on it: the gap would otherwise stall
+            // a rounding step away, or shrink into denormals.
+            let d = env - target;
+            env = target + if d.abs() < 1e-5 { 0.0 } else { a * d };
             lowest = lowest.min(env);
             left[i] *= env;
             right[i] *= env;
@@ -632,6 +643,29 @@ mod tests {
         assert!(peak(&l[..240]) > 0.004, "held open first");
         assert!(peak(&l[2400..]) < 1e-5);
         assert!(g.reduction < -60.0);
+    }
+
+    #[test]
+    fn a_closed_gate_settles_exactly_so_its_gain_never_goes_denormal() {
+        for range_db in [-80.0, -40.0] {
+            let mut g = Gate::default();
+            g.set(&GateSettings {
+                on: true,
+                threshold_db: -30.0,
+                hold_ms: 0.0,
+                release_ms: 50.0,
+                range_db,
+                ..Default::default()
+            });
+            let (mut l, mut r) = (vec![1e-4f32; 128], vec![1e-4f32; 128]);
+            for _ in 0..4000 {
+                g.process(&mut l, &mut r, None);
+                l.fill(1e-4);
+                r.fill(1e-4);
+            }
+            assert_eq!(g.env, g.closed_gain, "range {range_db}");
+            assert!(g.env == 0.0 || g.env.is_normal());
+        }
     }
 
     #[test]

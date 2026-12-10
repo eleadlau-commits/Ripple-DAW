@@ -342,6 +342,7 @@ export class Song {
     const b = a.buffer;
     const bpm = a.seconds <= 600 ? await this.engine.detectTempo(b.getChannelData(0), b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0)).catch(() => null) : null;
     return this.change('Add audio', (w, roomId) => {
+      lane = L.clipLane(L.tracksOf(w, roomId), lane) ?? lane; // never onto a group track
       const item = M.makeItem(w, roomId, {
         kind: 'memo', media: id, mime: this.files[id].mime, seconds: Math.round(a.seconds * 1000) / 1000,
         takeName: 'Take 1', text: file.name.replace(/\.[a-z0-9]+$/i, ''), at, lane,

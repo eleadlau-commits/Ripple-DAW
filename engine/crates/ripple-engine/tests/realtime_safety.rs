@@ -264,6 +264,7 @@ fn process_never_allocates_or_frees() {
                     Device::Gate
                 },
                 source: if round % 5 == 0 { None } else { Some(t) },
+                pre: round % 3 == 0,
             })
             .unwrap();
             let order = [
@@ -401,6 +402,8 @@ fn process_never_allocates_or_frees() {
                 release_ms: 60.0,
             }))
             .unwrap();
+            ctl.send(Command::SetMasterGain(0.5 + (round % 4) as f32 * 0.25))
+                .unwrap();
             if round % 60 == 0 {
                 ctl.send(Command::ResetLoudness).unwrap();
             }

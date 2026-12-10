@@ -25,6 +25,18 @@ fn main() {
             print(bench::run_synth(tracks, 8, block, 1000));
         }
     }
+    println!("a whole mix: groups of 8, gate, saturator, EQ, sidechained compressor, utility, sends, master glue and limiter:");
+    for &block in &[32, 64, 128] {
+        for &tracks in &[16, 32, 64] {
+            print(bench::run_mix(tracks, block, 1000));
+        }
+    }
+    println!("16 instrument tracks with 4,800-note clips, at 0 s and at 590 s:");
+    for &block in &[32, 128] {
+        for at in [0.0, 590.0] {
+            print(bench::run_long_midi(16, 4800, block, 1000, at));
+        }
+    }
 }
 
 fn print(r: bench::Report) {
@@ -40,7 +52,7 @@ fn print(r: bench::Report) {
 }
 
 fn report(effects: bool) {
-    for &block in &[64, 128, 256] {
+    for &block in &[32, 64, 128, 256] {
         for &tracks in &[8, 32, 64, 128] {
             let r = bench::run_with(tracks, 4, block, 2000, effects);
             println!(

@@ -878,9 +878,9 @@ pub extern "C" fn rl_track_output(track: u32, output: i32) -> i32 {
 }
 
 /// What a track's compressor (device 2) or gate (device 4) listens to: track `source`, or its
-/// own sound (-1).
+/// own sound (-1); `pre` 1 listens before the source's fader and mute.
 #[no_mangle]
-pub extern "C" fn rl_sidechain(track: u32, device: u32, source: i32) -> i32 {
+pub extern "C" fn rl_sidechain(track: u32, device: u32, source: i32, pre: u32) -> i32 {
     let Some(device) = Device::from_code(device) else {
         return -2;
     };
@@ -892,6 +892,7 @@ pub extern "C" fn rl_sidechain(track: u32, device: u32, source: i32) -> i32 {
                 track: track as usize,
                 device,
                 source,
+                pre: pre != 0,
             },
         )
     })

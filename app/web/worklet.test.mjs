@@ -21,8 +21,13 @@ const out = [[new Float32Array(128), new Float32Array(128)]];
 for (let i = 0; i < 8; i++) assert.equal(p.process([], out), true);
 assert.ok(Math.abs(out[0][0][5] - 0.5) < 1e-6, `left ${out[0][0][5]}`);
 assert.equal(out[0][1][5], 0, 'hard left pan leaves the right side silent');
-const status = p.port.posted.find((m) => m.type === 'status');
+const packed = p.port.posted.find((m) => m.type === 'status').s;
+const status = { position: packed[0], peaks: packed.subarray(12) };
 assert.equal(status.position, 1024);
+// Handed back, it is used again: no new arrays on the audio thread.
+p.port.onmessage({ data: { type: 'status-back', s: packed } });
+for (let i = 0; i < 8; i++) p.process([], out);
+assert.equal(p.port.posted.filter((m) => m.type === 'status').at(-1).s, packed);
 assert.ok(status.peaks[0] > 0.4);
 
 // Recording: track 1 records input 1 while playing with record on.
@@ -37,20 +42,20 @@ p.port.onmessage({ data: { type: 'takes', ref: 7 } });
 const t = p.port.posted.find((m) => m.type === 'takes' && m.ref === 7);
 assert.equal(t.takes.length, 1);
 assert.equal(t.takes[0].track, 1);
-assert.equal(t.takes[0].start, 1024 - 28, 'moved earlier by the offset');
+assert.equal(t.takes[0].start, 2048 - 28, 'moved earlier by the offset');
 assert.equal(t.takes[0].left.length, 4 * 128);
 assert.ok(Math.abs(t.takes[0].right[100] - 0.3) < 1e-6);
 assert.equal(t.dropped, 0);
 // A long import while playing arrives a slice per block, never all in one; then it plays.
 {
-  const long = 200000; // over three slices
+  const long = 200000; // a dozen slices
   const left = new Float32Array(long).map((_, i) => (i % 7) / 10), right = left.slice();
   const before = p.port.posted.length;
   p.port.onmessage({ data: { type: 'sample', ref: 9, left, right } });
   assert.ok(!p.port.posted.slice(before).some((m) => m.ref === 9), 'not copied in one go');
   let blocks = 0;
   while (!p.port.posted.some((m) => m.type === 'sample' && m.ref === 9)) { p.process([], out); blocks++; }
-  assert.equal(blocks, 4);
+  assert.equal(blocks, Math.ceil(long / 16384));
   const id9 = p.port.posted.find((m) => m.type === 'sample' && m.ref === 9).id;
   p.port.onmessage({ data: { type: 'clear' } });
   p.port.onmessage({ data: { type: 'clip', track: 2, clip: 5, sample: id9, start: 0, offset: 150000, len: 1000 } });
