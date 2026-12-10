@@ -575,9 +575,24 @@ pub struct Status {
     master_reduction: [AtomicU32; 2],
     /// Momentary, short-term and integrated loudness of the output, LUFS as f32 bits.
     loudness: [AtomicU32; 3],
+    /// The last [`master::SCOPE`] frames of the output (left and right averaged), as f32 bits,
+    /// a ring; `scope_at` counts every frame written. For the spectrum analyser.
+    scope: Box<[AtomicU32]>,
+    scope_at: AtomicU64,
 }
 
 impl Status {
+    /// Copies the last `out.len()` frames of the output (up to [`master::SCOPE`]), oldest
+    /// first. Lock-free: a frame written while copying may be newer than its neighbours.
+    pub fn scope(&self, out: &mut [f32]) {
+        let n = out.len().min(master::SCOPE);
+        let end = self.scope_at.load(Ordering::Acquire) as usize;
+        for (i, o) in out[..n].iter_mut().enumerate() {
+            let at = (end + master::SCOPE - n + i) % master::SCOPE;
+            *o = f32::from_bits(self.scope[at].load(Ordering::Relaxed));
+        }
+    }
+
     fn new(tracks: usize) -> Self {
         Self {
             position: AtomicU64::new(0),
@@ -593,6 +608,8 @@ impl Status {
             record_dropped: AtomicU64::new(0),
             master_reduction: [AtomicU32::new(0), AtomicU32::new(0)],
             loudness: [0, 1, 2].map(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
+            scope: (0..master::SCOPE).map(|_| AtomicU32::new(0)).collect(),
+            scope_at: AtomicU64::new(0),
         }
     }
 
@@ -1709,6 +1726,13 @@ impl Engine {
         raise_peak(&self.status.master_peak[0], peaks[0]);
         raise_peak(&self.status.master_peak[1], peaks[1]);
         self.loudness.process(left, right);
+        let at = self.status.scope_at.load(Ordering::Relaxed);
+        for i in 0..n {
+            let slot = (at as usize + i) % master::SCOPE;
+            let mono = 0.5 * (left[i] + right[i]);
+            self.status.scope[slot].store(mono.to_bits(), Ordering::Relaxed);
+        }
+        self.status.scope_at.store(at + n as u64, Ordering::Release);
         let ln = &self.loudness;
         for (slot, v) in
             self.status

@@ -667,7 +667,52 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
     loud.append(grid);
     out.push(loud);
+    out.push(spectrumDevice());
     return out;
+  }
+
+  // ---- The spectrum of what leaves ----
+
+  let specCanvas = null, specShown = null, specBusy = false;
+  function spectrumDevice() {
+    const d = device('Spectrum', 'spectrum');
+    specCanvas = h('canvas', 'spec');
+    specCanvas.width = 420 * devicePixelRatio;
+    specCanvas.height = 120 * devicePixelRatio;
+    specCanvas.title = 'The master output, 20 Hz to 20 kHz, -90 to 0 dB';
+    d.append(specCanvas);
+    specShown = null;
+    return d;
+  }
+
+  const SPEC_LO = -90;
+  function drawSpectrum(bands) {
+    const c = specCanvas;
+    if (!c?.isConnected) return;
+    // Rises at once, falls back gently, as a meter does.
+    if (!specShown || specShown.length !== bands.length) specShown = Float32Array.from(bands, () => SPEC_LO);
+    for (let i = 0; i < bands.length; i++) specShown[i] = Math.max(bands[i], specShown[i] - 1.5);
+    const g = c.getContext('2d');
+    const W = c.width, H = c.height, n = specShown.length;
+    g.clearRect(0, 0, W, H);
+    g.strokeStyle = '#22262f';
+    g.lineWidth = 1;
+    // Grid: 100 Hz, 1 kHz, 10 kHz across (20 Hz..20 kHz is three decades); every 20 dB down.
+    for (const f of [100, 1000, 10000]) { const x = (Math.log10(f / 20) / 3) * W; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+    for (let db = -20; db > SPEC_LO; db -= 20) { const y = (db / SPEC_LO) * H; g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
+    const y = (v) => Math.min(H, Math.max(0, (Math.max(SPEC_LO, v) / SPEC_LO) * H));
+    g.beginPath();
+    g.moveTo(0, H);
+    for (let i = 0; i < n; i++) g.lineTo(((i + 0.5) / n) * W, y(specShown[i]));
+    g.lineTo(W, H);
+    g.closePath();
+    g.fillStyle = 'rgba(70, 209, 224, 0.18)';
+    g.fill();
+    g.beginPath();
+    for (let i = 0; i < n; i++) g[i ? 'lineTo' : 'moveTo'](((i + 0.5) / n) * W, y(specShown[i]));
+    g.strokeStyle = '#46d1e0';
+    g.lineWidth = 1.5 * devicePixelRatio;
+    g.stroke();
   }
 
   let shown = '';
@@ -697,6 +742,11 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (shown !== shownKey()) render();
     if (grMeter) grMeter.style.transform = `scaleX(${Math.min(1, (status.reductions?.[ui.lane] || 0) / 24)})`;
     retMeters.forEach((m, i) => { if (m) m.style.transform = `scaleX(${Math.min(1, (status.returns?.[i] || 0) * 1.4)})`; });
+    engine.showSpectrum?.(!!ui.master);
+    if (ui.master && specCanvas && !specBusy) {
+      specBusy = true;
+      engine.spectrum().then((b) => { specBusy = false; if (b) drawSpectrum(b); }, () => { specBusy = false; });
+    }
     if (ui.master) {
       const r = status.masterReductions || [0, 0];
       if (masterGr) masterGr.style.transform = `scaleX(${Math.min(1, r[0] / 24)})`;

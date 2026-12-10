@@ -48,12 +48,55 @@ struct State {
     notes: Vec<f64>,
     /// Points for the next `rl_automation`: frame, value.
     points: Vec<f64>,
+    /// The output's last frames, copied out by `rl_scope_ptr`.
+    scope: Vec<f32>,
     /// Settings for the next `rl_instrument`.
     synth: [f32; 20],
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// Copies the output's last `master::SCOPE` frames (mono, oldest first) and says where they are.
+#[no_mangle]
+pub extern "C" fn rl_scope_ptr() -> usize {
+    with(|st| {
+        st.ctl.status().scope(&mut st.scope);
+        st.scope.as_ptr() as usize
+    })
+}
+
+/// The analyser and its frames in and bands out.
+type Analyser = (ripple_engine::master::Spectrum, Vec<f32>, Vec<f32>);
+
+thread_local! {
+    /// The analyser, for a page's own instance (no engine needed).
+    static SPECTRUM: RefCell<Option<Analyser>> = const { RefCell::new(None) };
+}
+
+fn with_spectrum<R>(f: impl FnOnce(&mut Analyser) -> R) -> R {
+    use ripple_engine::master::{Spectrum, BANDS, SCOPE};
+    SPECTRUM.with(|s| {
+        let mut s = s.borrow_mut();
+        f(s.get_or_insert_with(|| (Spectrum::new(), vec![0.0; SCOPE], vec![0.0; BANDS])))
+    })
+}
+
+/// Where to write `master::SCOPE` frames for `rl_spectrum`.
+#[no_mangle]
+pub extern "C" fn rl_spectrum_in_ptr() -> usize {
+    with_spectrum(|s| s.1.as_mut_ptr() as usize)
+}
+
+/// Analyses the frames written at `rl_spectrum_in_ptr`; returns where the `master::BANDS`
+/// band levels (dB) are.
+#[no_mangle]
+pub extern "C" fn rl_spectrum() -> usize {
+    with_spectrum(|(sp, frames, bands)| {
+        sp.analyse(frames, bands);
+        bands.as_ptr() as usize
+    })
 }
 
 thread_local! {
@@ -126,6 +169,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             takes: Vec::new(),
             notes: Vec::new(),
             points: Vec::new(),
+            scope: vec![0.0; ripple_engine::master::SCOPE],
             limiter_reduction: 0.0,
             synth: [0.0; 20],
         })

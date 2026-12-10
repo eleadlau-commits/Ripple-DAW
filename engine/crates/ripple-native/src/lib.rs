@@ -345,6 +345,10 @@ pub enum Msg {
         limiter: Option<Limiter>,
     },
     Loudreset,
+    /// Whether the status carries the output's spectrum (while the analyser shows).
+    Spectrum {
+        on: bool,
+    },
     Gain {
         track: usize,
         gain: f32,
@@ -531,6 +535,9 @@ pub struct Backend {
     /// Where plug-ins are looked for.
     pub folders: Vec<PathBuf>,
     takes: Vec<Recording>,
+    /// The analyser while the page shows it: frames in, bands out.
+    #[allow(clippy::type_complexity)]
+    spectrum: Option<(Box<ripple_engine::master::Spectrum>, Vec<f32>, Vec<f32>)>,
 }
 
 impl Backend {
@@ -550,6 +557,7 @@ impl Backend {
             max_block,
             folders: ripple_vst3::standard_folders(),
             takes: Vec::new(),
+            spectrum: None,
         };
         (b, engine)
     }
@@ -740,6 +748,16 @@ impl Backend {
                 }
             }
             Msg::Loudreset => self.send(Command::ResetLoudness),
+            Msg::Spectrum { on } => {
+                self.spectrum = on.then(|| {
+                    use ripple_engine::master::{Spectrum, BANDS, SCOPE};
+                    (
+                        Box::new(Spectrum::new()),
+                        vec![0.0; SCOPE],
+                        vec![0.0; BANDS],
+                    )
+                });
+            }
             Msg::Returns { list } => {
                 for (ret, r) in list.into_iter().enumerate() {
                     self.send(Command::SetReturnGain { ret, gain: r.gain });
@@ -997,7 +1015,7 @@ impl Backend {
     }
 
     /// What the page shows: the worklet's `status` message.
-    pub fn status(&self) -> Value {
+    pub fn status(&mut self) -> Value {
         let st = self.ctl.status();
         let mut peaks = Vec::with_capacity(self.tracks);
         let mut reductions = Vec::with_capacity(self.tracks);
@@ -1009,7 +1027,16 @@ impl Backend {
         let mr = st.take_master_reduction();
         // JSON has no infinity: an unmeasured loudness goes as null.
         let loud = st.loudness().map(|v| v.is_finite().then_some(v));
+        let spectrum = self.spectrum.as_mut().map(|(sp, frames, bands)| {
+            st.scope(frames);
+            sp.analyse(frames, bands);
+            bands
+                .iter()
+                .map(|v| (v * 10.0).round() / 10.0)
+                .collect::<Vec<f32>>()
+        });
         json!({
+            "spectrum": spectrum,
             "type": "status",
             "position": st.position(),
             "playing": st.playing(),

@@ -297,6 +297,12 @@ const shot = process.argv[3];
     await page.keyboard.press('Space');
     await page.waitForFunction(() => Number.isFinite(ripple.engine.status.loudness[0]), null, { timeout: 5000 });
     await page.waitForFunction(() => /LUFS/.test(document.querySelector('#devices .loud b').textContent));
+    // The spectrum of what leaves: 96 bands, something above the floor while it plays.
+    await page.waitForFunction(async () => {
+      const b = await ripple.engine.spectrum();
+      return b?.length === 96 && Math.max(...b) > -70;
+    }, null, { timeout: 5000, polling: 100 });
+    assert.ok(await page.locator('#devices canvas.spec').isVisible());
     await page.keyboard.press('Space');
     assert.ok((await page.evaluate(() => ripple.song.renderJob(0, 1))).masterFx.limiter.on, 'export takes the chain');
     await page.keyboard.press('Control+Z');

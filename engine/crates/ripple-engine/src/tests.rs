@@ -1544,3 +1544,17 @@ fn a_sidechain_ducks_a_track_by_another_tracks_sound() {
     assert!((l[4095] - want).abs() < 2e-3, "{} vs {want}", l[4095]);
     assert!(c.status().refused() == 0);
 }
+
+#[test]
+fn the_scope_keeps_the_last_frames_of_the_output() {
+    let (mut e, mut c) = small();
+    clip_on(&mut c, 0, 0.5);
+    c.send(Command::Play).unwrap();
+    run(&mut e, 64);
+    let (l, r) = run(&mut e, 64);
+    let mut out = vec![0.0; 32];
+    c.status().scope(&mut out);
+    for (i, v) in out.iter().enumerate() {
+        assert!((v - 0.5 * (l[32 + i] + r[32 + i])).abs() < 1e-7);
+    }
+}
