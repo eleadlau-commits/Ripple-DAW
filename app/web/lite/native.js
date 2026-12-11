@@ -179,9 +179,11 @@ export class NativeLink extends EngineLink {
   // An export through this engine, plug-ins and all: `messages` describe the song from a fresh
   // start (song.offlineMessages), rendered from frame `start` for `frames` frames on the app's
   // own thread and kept there (render.js toTargetNative). Resolves with the frames.
-  async renderKeep(messages, start, frames, progress = () => {}) {
+  // With `stems` (tracks; return r as RETURN_LANE + r) each is tapped after its fader in the
+  // same pass, to fetch with stem(i).
+  async renderKeep(messages, start, frames, progress = () => {}, stems = []) {
     this.onRenderProgress = progress;
-    const done = await this.ask({ type: 'render', messages, start, frames });
+    const done = await this.ask({ type: 'render', messages, start, frames, ...(stems.length ? { stems } : {}) });
     this.onRenderProgress = null;
     if (done.error) throw new Error(done.error);
     return done.frames;
@@ -201,6 +203,13 @@ export class NativeLink extends EngineLink {
   // `buffer` to a worker as it is).
   async rendered() {
     const buffer = await (await fetch('/render')).arrayBuffer();
+    const n = new DataView(buffer).getUint32(0, true);
+    return { left: new Float32Array(buffer, 4, n), right: new Float32Array(buffer, 4 + 4 * n, n), buffer };
+  }
+
+  // Stem i of the kept render (renderKeep's `stems`), fetched once, as rendered() is.
+  async stem(i) {
+    const buffer = await (await fetch(`/stem?i=${i}`)).arrayBuffer();
     const n = new DataView(buffer).getUint32(0, true);
     return { left: new Float32Array(buffer, 4, n), right: new Float32Array(buffer, 4 + 4 * n, n), buffer };
   }

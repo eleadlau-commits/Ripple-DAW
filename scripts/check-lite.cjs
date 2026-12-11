@@ -58,6 +58,71 @@ const shot = process.argv[3];
     await page.waitForTimeout(300);
     assert.deepEqual((await clips())[0], ['Kick', 0, 0], 'undo puts it back');
 
+    // Arrangement editing: drag across empty space for a time selection; Insert Time (Ctrl+I)
+    // opens it on every track, Delete Time (Ctrl+Shift+Delete) closes it again; Consolidate
+    // (Ctrl+J) makes the two halves of the cut kick one new recording; a clip volume envelope
+    // drawn in the clip view (Alt+E) is heard in a render. All undone after.
+    const inkAt = (t, lane, dy = 40) => page.evaluate(([t, lane, dy]) => {
+      const r = document.getElementById('ink').getBoundingClientRect();
+      return { x: r.left + ripple.view.x(t), y: r.top + ripple.view.y(lane) + dy };
+    }, [t, lane, dy]);
+    await page.keyboard.press('Escape');
+    const r0 = await inkAt(1, 3), r1 = await inkAt(2, 3);
+    await page.mouse.move(r0.x, r0.y);
+    await page.mouse.down();
+    await page.mouse.move(r1.x, r1.y, { steps: 6 });
+    await page.mouse.up();
+    const sel = await page.evaluate(() => ripple.ui.range && { start: ripple.ui.range.start, end: ripple.ui.range.end, lanes: [...ripple.ui.range.lanes] });
+    assert.ok(sel && Math.abs(sel.start - 1) < 0.01 && Math.abs(sel.end - 2) < 0.01, `a time selection 1..2 s: ${JSON.stringify(sel)}`);
+    assert.deepEqual(sel.lanes, [3]);
+    await page.keyboard.press('Control+i');
+    await page.waitForFunction(() => ripple.song.clips().find((c) => c.name === 'Bass')?.at === 3);
+    const opened = await page.evaluate(() => ripple.song.clips().map((c) => [c.name, c.lane, Math.round(c.at * 1000) / 1000, Math.round(c.len * 1000) / 1000]).sort((a, b) => a[1] - b[1] || a[2] - b[2]));
+    assert.deepEqual(opened, [['Kick', 0, 0, 1], ['Kick', 0, 2, 3], ['Bass', 1, 3, 4], ['Pad', 2, 5, 4]], 'a second of silence at 1 s, the kick cut there');
+    await page.keyboard.press('Control+Shift+Delete');
+    await page.waitForFunction(() => ripple.song.clips().find((c) => c.name === 'Bass')?.at === 2);
+    const closed = await page.evaluate(() => ripple.song.clips().map((c) => [c.name, c.lane, Math.round(c.at * 1000) / 1000]).sort((a, b) => a[1] - b[1] || a[2] - b[2]));
+    assert.deepEqual(closed, [['Kick', 0, 0], ['Kick', 0, 1], ['Bass', 1, 2], ['Pad', 2, 4]], 'and closed again');
+    const kickPeak = await page.evaluate(async () => (await ripple.song.media(ripple.song.clips()[0].media)).peaks.reduce((m, x) => Math.max(m, x), 0));
+    await page.evaluate(() => { ripple.ui.range = null; ripple.ui.sel = new Set(ripple.song.clips().filter((c) => c.name === 'Kick').map((c) => c.id)); });
+    await page.keyboard.press('Control+j');
+    await page.waitForFunction(() => ripple.song.clips().filter((c) => c.lane === 0).length === 1);
+    const one = await page.evaluate(() => { const c = ripple.song.clips().find((x) => x.lane === 0); return { at: c.at, len: c.len, media: c.media, name: c.name, binned: ripple.song.bin().length }; });
+    assert.ok(Math.abs(one.at) < 1e-3 && Math.abs(one.len - 4) < 1e-3, `one clip 0..4 s: ${JSON.stringify(one)}`);
+    assert.notEqual(one.media, 'm-kick', 'a new recording');
+    assert.equal(one.binned, 3, 'the two halves went to the bin');
+    const newPeak = await page.evaluate(async () => { const c = ripple.song.clips().find((x) => x.lane === 0); const a = await ripple.song.media(c.media); let p = 0; for (const x of a.buffer.getChannelData(0)) p = Math.max(p, Math.abs(x)); return p; });
+    assert.ok(newPeak > 0.05, `it has the kick in it: ${newPeak} (${kickPeak})`);
+    // A volume envelope on the bass, from full to silence across it.
+    await page.evaluate(() => { ripple.ui.sel = new Set([ripple.song.clips().find((c) => c.name === 'Bass').id]); });
+    await page.keyboard.press('Alt+e');
+    await page.waitForSelector('#clipenv:not([hidden]) canvas');
+    await page.waitForTimeout(100);
+    for (const [fx, fy] of [[0, 1], [1, 0]]) {
+      const pt = await page.evaluate(([fx, fy]) => { const r = document.querySelector('#clipenv canvas').getBoundingClientRect(); const p = ripple.clipenv.pointAt(fx, fy); return { x: r.left + p.x, y: r.top + p.y }; }, [fx, fy]);
+      await page.mouse.click(pt.x, pt.y);
+      await page.waitForTimeout(150);
+    }
+    const env = await page.evaluate(() => ripple.song.clips().find((c) => c.name === 'Bass').envelopes.gain);
+    assert.equal(env.length, 2, JSON.stringify(env));
+    assert.ok(env[0][1] > 0.95 && env[1][1] === 0, `full to silence: ${JSON.stringify(env)}`);
+    const levels = await page.evaluate(async () => {
+      const { render } = await import('./lite/render.js');
+      const job = await ripple.song.renderJob(2, 6);
+      for (const t of job.tracks) t.mute = t.lane !== 1;
+      const out = render(ripple.engine.wasm, job);
+      const rms = (a, b) => { let s = 0; for (let i = a; i < b; i++) s += out.left[i] ** 2; return Math.sqrt(s / (b - a)); };
+      const q = out.left.length / 4;
+      return [rms(0, q), rms(3 * q, 4 * q)];
+    });
+    assert.ok(levels[0] > 0.01 && levels[1] < levels[0] * 0.25, `the envelope is heard: ${levels}`);
+    await page.keyboard.press('Escape');
+    assert.ok(await page.evaluate(() => document.getElementById('clipenv').hidden), 'Esc closes the clip view');
+    for (let i = 0; i < 5; i++) { await page.keyboard.press('Control+z'); await page.waitForTimeout(120); }
+    await page.waitForFunction(() => ripple.song.clips().length === 3 && !ripple.song.clips().some((c) => c.envelopes?.gain));
+    assert.deepEqual(await clips(), [['Kick', 0, 0], ['Bass', 1, 2], ['Pad', 2, 4]], 'all undone');
+    await page.keyboard.press('Escape');
+
     // Record: pick track 4, arm it (A), record (R) for a second, stop (Space).
     await page.keyboard.press('Escape');
     await page.locator('.head').nth(3).click({ position: { x: 30, y: 14 } });
@@ -1186,6 +1251,31 @@ const shot = process.argv[3];
     assert.ok(ex.bytes > 10000 && ex.peak > 0.05, JSON.stringify(ex));
     assert.ok(Math.abs(ex.lufs + 14) < 0.35 && 20 * Math.log10(ex.truePeak) <= -0.95, `mastered to -14 LUFS: ${JSON.stringify(ex)}`);
     await page.waitForFunction(() => ripple.song.room.finished?.mime === 'audio/mpeg' && ripple.song.files[ripple.song.room.finished.media]);
+
+    // Stems: every track with clips, each its own 32-bit float WAV, in one .zip, rendered in one
+    // pass tapped after the faders; each has its track's sound.
+    const zipped = page.waitForEvent('download');
+    await page.keyboard.press('Control+Shift+R');
+    await page.selectOption('#export-format', 'wav-32');
+    await page.selectOption('#export-track', 'all');
+    await page.fill('#export-name', '{song} - {track}');
+    await page.click('#export-go');
+    const zipFile = await zipped;
+    assert.match(zipFile.suggestedFilename(), /^Demo song stems\.zip$/);
+    const { unzip } = await import(require('node:url').pathToFileURL(require('node:path').join(__dirname, '../app/web/lite/zip.js')).href);
+    const stems = unzip(new Uint8Array(require('node:fs').readFileSync(await zipFile.path())));
+    const expected = await page.evaluate(() => [
+      ...[...new Set(ripple.song.clips().map((c) => c.lane))].sort((a, b) => a - b).map((l) => `Demo song - ${ripple.song.tracks()[l].name}.wav`),
+      ...ripple.song.returns().filter((r, i) => ripple.song.tracks().some((t) => !t.mute && t.sends[i] > 0)).map((r) => `Demo song - ${r.key} ${r.name}.wav`),
+    ]);
+    assert.deepEqual(stems.map((f) => f.name), expected, 'a file a track with clips, and a return something is sent to');
+    for (const f of stems) {
+      const dv = new DataView(f.bytes.buffer, f.bytes.byteOffset, f.bytes.byteLength);
+      let peak = 0;
+      for (let i = 44; i + 4 <= f.bytes.length; i += 4) peak = Math.max(peak, Math.abs(dv.getFloat32(i, true)));
+      assert.ok(peak > 0.01 && peak < 4, `${f.name} sounds: ${peak}`);
+    }
+    await page.evaluate(() => { document.getElementById('export-track').value = 'master'; });
 
     // The browser (Ctrl+Alt+B): search "Bass" finds the synth preset first; Enter loads it on the
     // selected track; a sample dragged onto the timeline lands as a clip; the factory kit loads

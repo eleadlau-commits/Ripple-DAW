@@ -135,8 +135,10 @@ export class EngineLink {
     });
   }
 
-  addClip(track, clip, sample, { start, offset, len, gain = 1, fadeIn = 0, fadeOut = 0 }) {
-    this.send({ type: 'clip', track, clip, sample, start, offset, len, gain, fadeIn, fadeOut });
+  // powerIn/powerOut: equal-power fades (a crossfade); gainEnv, panEnv: clip envelopes,
+  // [[frame from the clip's start, value]] (gain linear, pan -1..1).
+  addClip(track, clip, sample, { start, offset, len, gain = 1, fadeIn = 0, fadeOut = 0, ...shape }) {
+    this.send({ type: 'clip', track, clip, sample, start, offset, len, gain, fadeIn, fadeOut, ...clipShapeOf(shape) });
   }
   removeClip(track, clip) { this.send({ type: 'remove', track, clip }); }
   // notes: [[start, len (frames from the clip's start), pitch, velocity 0..1], ...]; controls:
@@ -391,4 +393,14 @@ export function readStatus(s) {
     reductions: Float32Array.from(s.subarray(HEAD + t, HEAD + 2 * t)),
     pads: Uint32Array.from(s.subarray(HEAD + 2 * t, HEAD + 3 * t)),
   };
+}
+
+// Only what a clip's shape has, so a plain clip's message stays as it was.
+export function clipShapeOf({ powerIn, powerOut, gainEnv, panEnv } = {}) {
+  const m = {};
+  if (powerIn) m.powerIn = true;
+  if (powerOut) m.powerOut = true;
+  if (gainEnv?.length) m.gainEnv = gainEnv;
+  if (panEnv?.length) m.panEnv = panEnv;
+  return m;
 }

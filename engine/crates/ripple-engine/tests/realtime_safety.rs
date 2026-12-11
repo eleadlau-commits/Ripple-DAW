@@ -10,9 +10,10 @@ use ripple_engine::master::LimiterSettings;
 use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings};
 use ripple_engine::synth::SynthSettings;
 use ripple_engine::{
-    new, Clip, Command, Config, Control, Envelope, EventKind, Follow, FollowAction, Input,
-    LiveNote, MidiClip, Monitor, Note, NoteEvent, Notes, Param, Plugin, Quant, Sample, SessionClip,
-    Slot, SlotEntry, SlotInfo, TempoMap, TrackInput, Transport, RETURNS, RETURN_LANE,
+    new, Clip, ClipShape, Command, Config, Control, Envelope, EventKind, Follow, FollowAction,
+    Input, LiveNote, MidiClip, Monitor, Note, NoteEvent, Notes, Param, Plugin, Quant, Sample,
+    SessionClip, Slot, SlotEntry, SlotInfo, Taps, TempoMap, TrackInput, Transport, RETURNS,
+    RETURN_LANE,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -160,6 +161,38 @@ fn process_never_allocates_or_frees() {
             clip: Clip::whole(0, 0, sample.clone()),
         })
         .unwrap();
+        // A clip with envelopes and equal-power fades (a crossfade), refused too on a full
+        // track: its shape goes back with it.
+        let mut shaped = Clip::whole(10_000 + round, (round as u64) * 64, sample.clone());
+        shaped.fade_in = 256;
+        shaped.fade_out = 256;
+        shaped.shape = ClipShape::make(
+            true,
+            round % 2 == 0,
+            vec![(0, 0.0), (4000, 1.0)],
+            vec![(0, -1.0), (8000, 1.0)],
+        );
+        ctl.send(Command::AddClip {
+            track,
+            clip: shaped,
+        })
+        .unwrap();
+        if round % 4 == 0 {
+            ctl.send(Command::RemoveClip {
+                track,
+                id: 10_000 + round,
+            })
+            .unwrap();
+        }
+        // Stems tapped after the faders (an export's), and taken off again.
+        if round % 10 == 3 {
+            let lanes = [0, 1, 2, 3, 4, 5, 6, 7, RETURN_LANE];
+            ctl.send(Command::SetTaps(Some(Box::new(Taps::new(&lanes, 512)))))
+                .unwrap();
+        }
+        if round % 10 == 8 {
+            ctl.send(Command::SetTaps(None)).unwrap();
+        }
         if round % 3 == 0 {
             ctl.send(Command::RemoveClip { track, id: round }).unwrap();
         }

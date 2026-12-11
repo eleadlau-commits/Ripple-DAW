@@ -61,6 +61,14 @@
 //                [{ s, b }]: warp markers, the recording's second s pinned to beat b of it.
 //                trim stays in the recording's own seconds
 //   memo item    trim: { start, end } (seconds into the take), fade: { in, out } (seconds), gain
+//   memo item    xfade?: seconds — a crossfade with the clip it meets (or overlaps) at its start on
+//                its track, centred on its start, both sides equal-power (Ableton's arrangement
+//                crossfades); envelopes?: { gain?, pan? } its clip envelopes, [[s, v], ...] at
+//                seconds s of the recording (as trim): gain linear 0..1 times the clip's gain, pan
+//                -1..1 (a balance). See core/arrange.js
+//   room.midi[]  envelopes?: { [automation key]: [[b, v], ...] } MIDI clip envelopes for the
+//                track's device parameters, at beats b of the clip (as its notes); within the clip
+//                they take the place of the track's automation
 //   memo item    takeGroup?: id — loop recording's take lanes (Ableton 12): the item's takes
 //                (model.js) are the passes, one per pass, every one starting at the loop's start.
 //                The comp in the main lane is one or more segments, each a copy of that item (so
@@ -1537,6 +1545,8 @@ export function clipOf(item, room = null) {
     fadeIn: clamp(num(item.fade?.in, 0), 0, len),
     fadeOut: clamp(num(item.fade?.out, 0), 0, len),
     name: (item.text || take.name || 'Recording').slice(0, 80),
+    xfade: clamp(num(item.xfade, 0), 0, 60),
+    envelopes: clipEnvelopesOf(item.envelopes),
     stretch: raw > 0 ? length / raw : 1,
     warp: w,
     map,
@@ -1873,7 +1883,28 @@ function normMidi(c) {
     name: typeof c.name === 'string' ? c.name.slice(0, 60) : 'MIDI',
     notes: (Array.isArray(c.notes) ? c.notes : []).map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p),
     ...withLanes(c.cc),
+    ...withEnvelopes(c.envelopes),
   };
+}
+
+// A clip's envelopes as saved, made valid: { [key]: [[t, v], ...] } in time order, empty lanes
+// left out. Audio clips have gain and pan (their own seconds); MIDI clips any automation key
+// (beats). Extra entries in a point (a curve, say) are kept.
+const ENV_POINTS = 2000;
+export function clipEnvelopesOf(e) {
+  const out = {};
+  if (!e || typeof e !== 'object') return out;
+  for (const [key, list] of Object.entries(e)) {
+    if (!Array.isArray(list) || !/^[a-zA-Z0-9:-]{1,40}$/.test(key)) continue;
+    const pts = list.filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+      .map((p) => [Math.max(0, p[0]), p[1], ...p.slice(2)]).sort((a, b) => a[0] - b[0]).slice(0, ENV_POINTS);
+    if (pts.length) out[key] = pts;
+  }
+  return out;
+}
+function withEnvelopes(e) {
+  const out = clipEnvelopesOf(e);
+  return Object.keys(out).length ? { envelopes: out } : {};
 }
 
 export const midiClipsOf = (world, roomId) => (Array.isArray(roomOf(world, roomId)?.midi) ? roomOf(world, roomId).midi.filter((c) => c?.id).map(normMidi) : []);
@@ -1956,7 +1987,7 @@ export function midiView(c, tempo, pool = null) {
     controls = controlSteps(c.cc, c.offset, beatAt(map, c.at + c.len) - a0, 1)
       .map(([b, kind, number, value]) => [Math.max(0, timeAt(map, a0 + b) - c.at), kind, number, value]);
   }
-  return { id: c.id, lane: c.lane, at: c.at, len: c.len, name: c.name, midi: true, notes, controls, offset: 0, fadeIn: 0, fadeOut: 0 };
+  return { id: c.id, lane: c.lane, at: c.at, len: c.len, name: c.name, midi: true, notes, controls, offset: 0, fadeIn: 0, fadeOut: 0, beatOffset: c.offset, envelopes: c.envelopes || {} };
 }
 
 // ---- Controller lanes (pitch bend, CCs, pressure) in MIDI clips ----

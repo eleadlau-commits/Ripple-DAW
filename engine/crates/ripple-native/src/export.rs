@@ -8,7 +8,8 @@
 
 use crate::{Backend, Msg};
 use ripple_engine::master::{Loudness, TruePeak};
-use ripple_engine::{Config, Engine};
+use ripple_engine::{Command, Config, Engine, Taps};
+use std::path::{Path, PathBuf};
 
 /// Frames a master pass reads at a time.
 const PASS_BLOCK: usize = 4096;
@@ -173,13 +174,80 @@ fn pass_config() -> Config {
 /// Renders `frames` frames of an offline engine (from [`Backend::offline`] or
 /// [`OfflineBuild`]) straight into an export. See [`crate::render`].
 pub fn render_export(engine: &mut Engine, frames: u64, progress: impl FnMut(f32)) -> Rendered {
+    render_export_stems(engine, frames, progress).0
+}
+
+/// The same, with the stems its engine taps ([`OfflineBuild::with_stems`]) in one pass: the
+/// master's render, then each stem's, in the order the stems were asked for.
+pub fn render_export_stems(
+    engine: &mut Engine,
+    frames: u64,
+    progress: impl FnMut(f32),
+) -> (Rendered, Vec<Rendered>) {
     let total = frames as usize;
     let mut out = Rendered::with_frames(total);
-    crate::render_blocks(engine, frames, progress, |at, bl, br| {
+    let mut stems: Vec<Rendered> = (0..engine.taps().map_or(0, Taps::len))
+        .map(|_| Rendered::with_frames(total))
+        .collect();
+    crate::render_blocks(engine, frames, progress, |at, bl, br, taps| {
         out.write(0, at, bl);
         out.write(1, at, br);
+        if let Some(taps) = taps {
+            for (i, s) in stems.iter_mut().enumerate() {
+                s.write(0, at, taps.channel(i, 0));
+                s.write(1, at, taps.channel(i, 1));
+            }
+        }
     });
-    out
+    (out, stems)
+}
+
+/// Where an export's files go on the desktop: the song's own folder (`base`, the app's
+/// projects folder, then the song's title), in its Exports folder; the file's name made safe
+/// for Windows. None for a name with nothing left in it.
+pub fn export_path(base: &Path, song: &str, name: &str) -> Option<PathBuf> {
+    let song = safe_name(song).unwrap_or_else(|| "Untitled".into());
+    let name = safe_name(name)?;
+    Some(base.join(song).join("Exports").join(name))
+}
+
+/// A file or folder name with what Windows refuses taken out (and no way up or across).
+fn safe_name(s: &str) -> Option<String> {
+    let clean: String = s
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let clean = clean.trim().trim_end_matches('.').trim().to_string();
+    (!clean.is_empty() && clean != "." && clean != "..").then_some(clean)
+}
+
+/// Writes an export's bytes to `path` (making its folders); a name already there gets " 2",
+/// " 3"... rather than being replaced. Returns where it went.
+pub fn write_export(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let mut at = path.to_path_buf();
+    let mut n = 2;
+    while at.exists() {
+        at = path.with_file_name(if ext.is_empty() {
+            format!("{stem} {n}")
+        } else {
+            format!("{stem} {n}.{ext}")
+        });
+        n += 1;
+    }
+    std::fs::write(&at, bytes)?;
+    Ok(at)
 }
 
 /// Building an export's song a little at a time, so the window's event loop keeps running
@@ -191,6 +259,7 @@ pub struct OfflineBuild {
     messages: std::vec::IntoIter<Msg>,
     handled: usize,
     start: u64,
+    stems: Vec<usize>,
 }
 
 impl OfflineBuild {
@@ -202,7 +271,15 @@ impl OfflineBuild {
             messages: messages.into_iter(),
             handled: 0,
             start,
+            stems: Vec::new(),
         }
+    }
+
+    /// Taps these tracks (return r as `RETURN_LANE + r`) after their faders while it renders:
+    /// stems in one pass ([`render_export_stems`]).
+    pub fn with_stems(mut self, stems: Vec<usize>) -> Self {
+        self.stems = stems;
+        self
     }
 
     /// Handles messages for about `budget` (at least one; a plug-in loading takes what it
@@ -234,8 +311,13 @@ impl OfflineBuild {
             mut backend,
             mut engine,
             start,
+            stems,
             ..
         } = self;
+        if !stems.is_empty() {
+            let taps = Taps::new(&stems, crate::RENDER_BLOCK);
+            backend.send_command(Command::SetTaps(Some(Box::new(taps))));
+        }
         backend.start_offline(&mut engine, start);
         (backend, engine)
     }

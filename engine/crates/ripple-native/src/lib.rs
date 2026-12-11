@@ -22,8 +22,8 @@ use ripple_engine::master::LimiterSettings;
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
-    Clip, Command, Config, Control, Controller, Engine, Envelope, EventKind, MidiClip, Monitor,
-    Note, Notes, Param, Recording, Sample, SessionClip, Slot, TrackInput,
+    Clip, ClipShape, Command, Config, Control, Controller, Engine, Envelope, EventKind, MidiClip,
+    Monitor, Note, Notes, Param, Recording, Sample, SessionClip, Slot, TrackInput,
 };
 use ripple_engine::{Follow, FollowAction, Quant, SlotEntry, SlotInfo};
 use serde::Deserialize;
@@ -43,7 +43,7 @@ pub fn render(engine: &mut Engine, frames: u64, progress: impl FnMut(f32)) -> (V
     let total = frames as usize;
     let mut left = vec![0.0f32; total];
     let mut right = vec![0.0f32; total];
-    render_blocks(engine, frames, progress, |at, l, r| {
+    render_blocks(engine, frames, progress, |at, l, r, _| {
         left[at..at + l.len()].copy_from_slice(l);
         right[at..at + r.len()].copy_from_slice(r);
     });
@@ -55,7 +55,7 @@ pub(crate) fn render_blocks(
     engine: &mut Engine,
     frames: u64,
     mut progress: impl FnMut(f32),
-    mut sink: impl FnMut(usize, &[f32], &[f32]),
+    mut sink: impl FnMut(usize, &[f32], &[f32], Option<&ripple_engine::Taps>),
 ) {
     // Denormals flushed on this thread too, as on the audio thread (put back afterwards).
     let _flush = audio::FlushDenormals::new();
@@ -83,7 +83,7 @@ pub(crate) fn render_blocks(
     while done < total {
         let n = if done == 0 { first } else { RENDER_BLOCK }.min(total - done);
         engine.process(&mut sl[..n], &mut sr[..n]);
-        sink(done, &sl[..n], &sr[..n]);
+        sink(done, &sl[..n], &sr[..n], engine.taps());
         done += n;
         if done % (RENDER_BLOCK * 512) < RENDER_BLOCK {
             progress(done as f32 / total as f32);
@@ -553,6 +553,16 @@ pub enum Msg {
         fade_in: f64,
         #[serde(default, rename = "fadeOut")]
         fade_out: f64,
+        /// Equal-power fades (a crossfade), and clip envelopes: (frame from the clip's
+        /// start, value) for gain and pan.
+        #[serde(default, rename = "powerIn")]
+        power_in: bool,
+        #[serde(default, rename = "powerOut")]
+        power_out: bool,
+        #[serde(default, rename = "gainEnv")]
+        gain_env: Vec<(f64, f32)>,
+        #[serde(default, rename = "panEnv")]
+        pan_env: Vec<(f64, f32)>,
     },
     Free {
         sample: u32,
@@ -1012,6 +1022,11 @@ impl Backend {
         (b, engine)
     }
 
+    /// Sends the engine a command of its own (an export's taps, say).
+    pub fn send_command(&mut self, c: Command) {
+        self.send(c);
+    }
+
     fn send(&mut self, c: Command) {
         // The queue holds 16k commands and is drained every block; if it is ever full, the
         // command is dropped and counted, as the browser's engine does.
@@ -1103,6 +1118,7 @@ impl Backend {
                 fade_in: a.fade_in.max(0.0) as u32,
                 fade_out: a.fade_out.max(0.0) as u32,
                 sample: self.samples.get(&a.sample).cloned()?,
+                shape: None,
             }),
             None => None,
         };
@@ -1135,8 +1151,14 @@ impl Backend {
                 gain,
                 fade_in,
                 fade_out,
+                power_in,
+                power_out,
+                gain_env,
+                pan_env,
             } => {
                 let s = self.samples.get(&sample).cloned()?;
+                let pts = |p: Vec<(f64, f32)>| p.into_iter().map(|(f, v)| (frames(f), v)).collect();
+                let shape = ClipShape::make(power_in, power_out, pts(gain_env), pts(pan_env));
                 self.send(Command::AddClip {
                     track,
                     clip: Clip {
@@ -1148,6 +1170,7 @@ impl Backend {
                         fade_in: fade_in.max(0.0) as u32,
                         fade_out: fade_out.max(0.0) as u32,
                         sample: s,
+                        shape,
                     },
                 });
             }

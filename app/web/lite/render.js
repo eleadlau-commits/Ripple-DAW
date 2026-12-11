@@ -4,7 +4,9 @@
 // job = {
 //   tracks:  [{ lane, gain, pan, mute, solo, sends?, sendsPre?, eq?, comp? }],
 //   samples: [{ left: Float32Array, right: Float32Array }],
-//   clips:   [{ track, sample (index), start, offset, len, gain, fadeIn, fadeOut }]   frames
+//   clips:   [{ track, sample (index), start, offset, len, gain, fadeIn, fadeOut, powerIn?, powerOut?,
+//             gainEnv?, panEnv? }]   frames; equal-power fades (a crossfade) and clip envelopes
+//             ([[frame from the clip's start, value]]), as mixwasm.js clipShape
 //   midi:    [{ track, start, len, notes: [[start, len, pitch, velocity 0..1]] }]   frames (optional)
 //   samplers: [{ track, sample (index), settings: samplerOf }], pads: [{ track, pad, sample, settings: padOf }]
 //            (optional; tracks then carry instrumentKind)
@@ -13,10 +15,12 @@
 //   returns: returnsOf(room) (optional: every return track, as tracks are), tempo: { bpm, beats, offset } (optional; the delay follows it),
 //   tempoMap: { points, meters, offset } (optional: the tempo as it changes, engine.js tempoMap),
 //   start, end: frames to render,
+//   stems: [lane] (optional): tracks, groups and returns (RETURN_LANE + r) tapped after their
+//          faders in the same pass; the result's `stems` holds each one's { lane, left, right }
 // }
 
 import { flacEncode, quantise } from './flac.js';
-import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap } from './mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps } from './mixwasm.js';
 import { wavFloat32, wavPcm } from './wav.js';
 
 const BLOCK = 4096;
@@ -40,7 +44,7 @@ export function render(wasm, job, progress = () => {}) {
   });
   let sent = 0;
   const sendCmd = (fn) => { fn(); if (++sent % 1000 === 0) drain(); };
-  job.clips.forEach((c, i) => sendCmd(() => w.rl_clip_add(c.track, i + 1, ids[c.sample], c.start, c.offset, c.len, c.gain, c.fadeIn, c.fadeOut)));
+  job.clips.forEach((c, i) => sendCmd(() => { clipShape(w, c); w.rl_clip_add(c.track, i + 1, ids[c.sample], c.start, c.offset, c.len, c.gain, c.fadeIn, c.fadeOut); }));
   for (const t of job.tracks) {
     sendCmd(() => w.rl_track_gain(t.lane, t.gain));
     sendCmd(() => w.rl_track_pan(t.lane, t.pan));
@@ -58,24 +62,32 @@ export function render(wasm, job, progress = () => {}) {
   if (job.tempoMap?.points?.length) sendCmd(() => setTempoMap(w, job.tempoMap.points, job.tempoMap.meters, job.tempoMap.offset));
   w.rl_master_gain(job.master ?? 1);
   if (job.masterFx) applyMaster(w, job.masterFx);
+  const stems = (job.stems || []).map((lane) => ({ lane }));
+  if (stems.length) setTaps(w, job.stems);
   w.rl_seek(job.start);
   w.rl_play();
 
   const total = Math.max(0, job.end - job.start);
   const left = new Float32Array(total), right = new Float32Array(total);
+  for (const s of stems) { s.left = new Float32Array(total); s.right = new Float32Array(total); }
+  const shaped = job.clips.some((c) => c.gainEnv?.length || c.panEnv?.length);
   // The engine ramps gains across a block when they change. Its gains start at zero, so a
   // one-frame first block reaches full level on the very first frame: no fade-in on the export.
   let done = 0;
   while (done < total) {
-    const n = Math.min(done === 0 ? 1 : job.automation?.length ? AUTO_BLOCK : BLOCK, total - done);
+    const n = Math.min(done === 0 ? 1 : job.automation?.length || shaped ? AUTO_BLOCK : BLOCK, total - done);
     w.rl_process(n);
     left.set(view(w.rl_out_ptr(0), n), done);
     right.set(view(w.rl_out_ptr(1), n), done);
+    stems.forEach((s, i) => {
+      s.left.set(view(w.rl_tap_ptr(i, 0), n), done);
+      s.right.set(view(w.rl_tap_ptr(i, 1), n), done);
+    });
     done += n;
     if (done % (BLOCK * 64) < BLOCK) progress(done / total);
   }
   progress(1);
-  return { left, right };
+  return stems.length ? { left, right, stems } : { left, right };
 }
 
 function countBy(list) {

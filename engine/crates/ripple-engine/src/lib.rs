@@ -33,6 +33,8 @@ pub mod routing;
 pub mod sampler;
 pub mod stretch;
 pub mod synth;
+pub mod taps;
+pub use taps::Taps;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -342,6 +344,10 @@ enum Garbage {
     Memory(effects::Memory),
     #[allow(dead_code)]
     TempoMap(Arc<TempoMap>),
+    #[allow(dead_code)]
+    Shape(Arc<ClipShape>),
+    #[allow(dead_code)]
+    Taps(Box<Taps>),
 }
 
 /// What a [`NoteEvent`] is: a note, or a MIDI controller moving.
@@ -602,6 +608,47 @@ pub struct Clip {
     pub fade_in: u32,
     pub fade_out: u32,
     pub sample: Arc<Sample>,
+    /// Its clip envelopes and the curve of its fades, if it has either: made on the control
+    /// side and handed back with the clip. `None` plays straight fades at a steady level.
+    pub shape: Option<Arc<ClipShape>>,
+}
+
+/// How a clip's level and pan move over its length (Ableton's clip volume and pan envelopes)
+/// and the curve of its fades (equal-power where it crossfades with the clip it meets).
+#[derive(Debug, Default)]
+pub struct ClipShape {
+    /// Equal-power fades in place of straight ones, at its start and at its end.
+    pub power_in: bool,
+    pub power_out: bool,
+    /// Gain (linear, times the clip's gain) and pan (balance, -1..1) over the clip, as points
+    /// at frames from where it starts playing. A session clip's start again each loop.
+    pub gain: Option<Envelope>,
+    pub pan: Option<Envelope>,
+}
+
+impl ClipShape {
+    /// Whether it changes anything (else a clip plays without one).
+    pub fn is_plain(&self) -> bool {
+        !self.power_in && !self.power_out && self.gain.is_none() && self.pan.is_none()
+    }
+
+    /// A clip's shape from its fade curves and envelope points (frames from its start; none:
+    /// no envelope), or `None` when it would change nothing.
+    pub fn make(
+        power_in: bool,
+        power_out: bool,
+        gain: Vec<(u64, f32)>,
+        pan: Vec<(u64, f32)>,
+    ) -> Option<Arc<Self>> {
+        let env = |p: Vec<(u64, f32)>| (!p.is_empty()).then(|| Envelope::new(p));
+        let shape = Self {
+            power_in,
+            power_out,
+            gain: env(gain),
+            pan: env(pan),
+        };
+        (!shape.is_plain()).then(|| Arc::new(shape))
+    }
 }
 
 impl Clip {
@@ -617,6 +664,7 @@ impl Clip {
             fade_in: 0,
             fade_out: 0,
             sample,
+            shape: None,
         }
     }
 
@@ -696,6 +744,9 @@ pub enum Command {
     /// [`Command::SetTempo`]'s grid for the metronome and for what follows the tempo; `None`
     /// goes back to that grid. The old map goes back to be freed.
     SetTempoMap(Option<Arc<TempoMap>>),
+    /// Taps on tracks, groups and returns after their faders (stems in one pass, for an
+    /// export); `None` takes them off. The old taps go back to be freed.
+    SetTaps(Option<Box<Taps>>),
     SetMetronome(bool),
     /// Frames of count-in (clicks only) before playback starts on the next `Play`. 0 for none.
     SetCountIn(u64),
@@ -1302,6 +1353,10 @@ impl Controller {
                 track,
                 clip: clip.clamped(),
             },
+            Command::SetTaps(Some(mut taps)) => {
+                taps.place(self.tracks + self.returns, |l| self.lane(l));
+                Command::SetTaps(Some(taps))
+            }
             // A session clip's audio is kept inside its sample the same way.
             Command::Launch {
                 track,
@@ -1944,6 +1999,8 @@ pub struct Engine {
     /// A tempo change waiting for its frame ([`Command::Retime`] with `at`): the frame, the
     /// grid, the map, and whether the music keeps its place.
     retime_at: Option<(u64, dsp::Grid, Option<Arc<TempoMap>>, bool)>,
+    /// Stems being tapped (an export), if any.
+    taps: Option<Box<Taps>>,
 }
 
 /// Makes the two halves of an engine.
@@ -2082,6 +2139,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         clock: 0,
         rng: clock::Rng::default(),
         retime_at: None,
+        taps: None,
     };
     (
         engine,
@@ -2153,6 +2211,12 @@ impl Engine {
         raise_peak(&self.status.master_peak[1], peaks[1]);
     }
 
+    /// The stems being tapped ([`Command::SetTaps`]): each holds the last call to
+    /// [`Engine::process`].
+    pub fn taps(&self) -> Option<&Taps> {
+        self.taps.as_deref()
+    }
+
     /// Runs a finished pre-master render (the song with the master chain off and its fader
     /// at one) through the master chain and fader, in place, as playing would. An export that
     /// tries several master settings renders the song once and only this again. Applies
@@ -2177,6 +2241,9 @@ impl Engine {
         debug_assert_eq!(left.len(), right.len());
         self.apply_commands();
         let n = left.len().min(right.len());
+        if let Some(t) = self.taps.as_deref_mut() {
+            t.begin(n);
+        }
         let mut done = 0;
         while done < n {
             // A scene's tempo on its frame.
@@ -2246,6 +2313,14 @@ impl Engine {
 
     fn give_back(&mut self, sample: Arc<Sample>) {
         self.discard(Garbage::Sample(sample));
+    }
+
+    /// Hands back everything a clip holds.
+    fn give_back_clip(&mut self, clip: Clip) {
+        self.discard(Garbage::Sample(clip.sample));
+        if let Some(shape) = clip.shape {
+            self.discard(Garbage::Shape(shape));
+        }
     }
 
     fn discard(&mut self, g: Garbage) {
@@ -2461,7 +2536,7 @@ impl Engine {
                         self.tracks[track].clips.push(clip); // within capacity: no allocation
                     } else {
                         self.refuse();
-                        self.give_back(clip.sample);
+                        self.give_back_clip(clip);
                     }
                 }
                 Command::RemoveClip { track, id } => {
@@ -2472,7 +2547,7 @@ impl Engine {
                     match found {
                         Some(i) => {
                             let clip = self.tracks[track].clips.swap_remove(i);
-                            self.give_back(clip.sample);
+                            self.give_back_clip(clip);
                         }
                         None => self.refuse(),
                     }
@@ -2509,6 +2584,11 @@ impl Engine {
                 Command::SetTempoMap(map) => {
                     if let Some(old) = std::mem::replace(&mut self.tempo_map, map) {
                         self.discard(Garbage::TempoMap(old));
+                    }
+                }
+                Command::SetTaps(taps) => {
+                    if let Some(old) = std::mem::replace(&mut self.taps, taps) {
+                        self.discard(Garbage::Taps(old));
                     }
                 }
                 Command::SetMetronome(on) => self.metronome = on,
@@ -3051,7 +3131,7 @@ impl Engine {
                 Command::RemoveAllClips => {
                     for t in 0..self.tracks.len() {
                         while let Some(clip) = self.tracks[t].clips.pop() {
-                            self.give_back(clip.sample);
+                            self.give_back_clip(clip);
                         }
                         while let Some(clip) = self.tracks[t].midi.pop() {
                             self.discard(Garbage::Notes(clip.notes));
@@ -3139,6 +3219,9 @@ impl Engine {
         left.fill(0.0);
         right.fill(0.0);
         let n = left.len();
+        if let Some(t) = self.taps.as_deref_mut() {
+            t.clear(at, n);
+        }
         let from = self.position;
         // Rolling: playing and past any count-in. Clips, recording and the playhead need it.
         let counting = self.playing && self.counting > 0;
@@ -3557,6 +3640,20 @@ impl Engine {
                     }
                     None => dsp::apply_ramp_add(sl, sr, track.current, target, left, right),
                 };
+                // A stem: what it just sent on, after its fader.
+                if let Some((taps, k)) = self
+                    .taps
+                    .as_deref_mut()
+                    .and_then(|t| t.of(ti).map(|k| (t, k)))
+                {
+                    let (tl, tr) = taps.block_mut(k, at, n);
+                    let m = tl.len();
+                    tl.copy_from_slice(&sl[..m]);
+                    tr.copy_from_slice(&sr[..m]);
+                    if !from_dry {
+                        dsp::ramp_pair_in_place(tl, tr, track.current, target);
+                    }
+                }
                 if post_sends && !from_dry {
                     pbl.copy_from_slice(sbl);
                     pbr.copy_from_slice(sbr);

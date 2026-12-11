@@ -1,4 +1,6 @@
-use ripple_native::export::{render_export, OfflineBuild, Rendered};
+use ripple_native::export::{
+    export_path, render_export_stems, write_export, OfflineBuild, Rendered,
+};
 use ripple_native::{audio, config, files as places, midi, Backend, Msg};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -43,6 +45,15 @@ fn write_setting(key: &str, value: Value) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(path, s.to_string());
+}
+
+/// Where songs keep their files on this computer: Documents\Ripple Workspace, each song in a
+/// folder of its own (its exports in its Exports folder).
+fn projects_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(|h| PathBuf::from(h).join("Documents"))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Ripple Workspace")
 }
 
 /// The browser's Places: the folders the person added, as saved.
@@ -353,6 +364,11 @@ pub fn run() -> Result<(), String> {
     let offline: std::rc::Rc<std::cell::RefCell<Option<Backend>>> = Default::default();
     let offline_ipc = offline.clone();
     let rendered: Arc<Mutex<Option<Rendered>>> = Default::default();
+    // An export's stems, rendered with it in one pass, each fetched once (GET /stem?i=k).
+    let stems: Arc<Mutex<Vec<Option<Rendered>>>> = Default::default();
+    let stems_proto = stems.clone();
+    let stems_loop = stems.clone();
+    let stems_ipc = stems.clone();
     let rendered_proto = rendered.clone();
     let rendered_ipc = rendered.clone();
     let rendered_loop = rendered.clone();
@@ -389,6 +405,39 @@ pub fn run() -> Result<(), String> {
                         .map(Rendered::into_bytes)
                         .unwrap_or_default(),
                 ),
+                ("GET", "/stem") => {
+                    let i = req
+                        .uri()
+                        .query()
+                        .and_then(|q| places::query_param(q, "i"))
+                        .and_then(|i| i.parse::<usize>().ok())
+                        .unwrap_or(usize::MAX);
+                    let bytes = stems_proto
+                        .lock()
+                        .unwrap()
+                        .get_mut(i)
+                        .and_then(Option::take)
+                        .map(Rendered::into_bytes)
+                        .unwrap_or_default();
+                    respond(StatusCode::OK, "application/octet-stream", bytes)
+                }
+                ("POST", "/export") => {
+                    // An export's encoded file, written into the song's Exports folder.
+                    let q = req.uri().query().unwrap_or("");
+                    let song = places::query_param(q, "song").unwrap_or_default();
+                    let name = places::query_param(q, "name").unwrap_or_default();
+                    let written = export_path(&projects_dir(), &song, &name)
+                        .ok_or_else(|| "a file name is needed".to_string())
+                        .and_then(|p| write_export(&p, req.body()).map_err(|e| e.to_string()));
+                    match written {
+                        Ok(p) => respond(
+                            StatusCode::OK,
+                            "application/json",
+                            json!({ "path": p.to_string_lossy() }).to_string().into_bytes(),
+                        ),
+                        Err(e) => respond(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", e.into_bytes()),
+                    }
+                }
                 ("GET", "/file") => {
                     // A file from one of the browser's Places, for importing (copied into the
                     // song) or previewing.
@@ -480,6 +529,10 @@ pub fn run() -> Result<(), String> {
                         })
                         .unwrap_or_default();
                     let start = v["start"].as_u64().unwrap_or(0);
+                    let stem_lanes: Vec<usize> = v["stems"]
+                        .as_array()
+                        .map(|l| l.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect())
+                        .unwrap_or_default();
                     if offline_ipc.borrow().is_some() || building_ipc.borrow().is_some() {
                         // One at a time: replacing a render's song would drop its plug-ins'
                         // control halves while their audio halves still run.
@@ -492,8 +545,9 @@ pub fn run() -> Result<(), String> {
                     // audio, by reference): not while the plug-ins load.
                     let parts = b_ipc.lock().unwrap().offline_parts();
                     *rendered_ipc.lock().unwrap() = None;
+                    stems_ipc.lock().unwrap().clear();
                     *building_ipc.borrow_mut() =
-                        Some((OfflineBuild::new(parts, messages, start), frames));
+                        Some((OfflineBuild::new(parts, messages, start).with_stems(stem_lanes), frames));
                     let _ = reply.send_event(UserEvent::OfflineStep);
                     return;
                 }
@@ -713,15 +767,17 @@ pub fn run() -> Result<(), String> {
                 };
                 let (song, mut engine) = build.finish();
                 *offline.borrow_mut() = Some(song);
-                let (proxy, out) = (steps.clone(), rendered_loop.clone());
+                let (proxy, out, stem_out) =
+                    (steps.clone(), rendered_loop.clone(), stems_loop.clone());
                 std::thread::spawn(move || {
-                    let r = render_export(&mut engine, frames, |p| {
+                    let (r, s) = render_export_stems(&mut engine, frames, |p| {
                         let _ = proxy.send_event(UserEvent::Reply(
                             json!({ "type": "renderprogress", "p": p }),
                         ));
                     });
                     let n = r.frames();
                     *out.lock().unwrap() = Some(r);
+                    *stem_out.lock().unwrap() = s.into_iter().map(Some).collect();
                     drop(engine); // its plug-ins' audio halves, before their control halves
                     let _ = proxy.send_event(UserEvent::Rendered(n));
                 });

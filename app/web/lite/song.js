@@ -10,6 +10,7 @@ import { MessageRecorder } from './native.js';
 import { wavFloat32, same } from './wav.js';
 import { splitPasses } from './takes.js';
 import { changedRegion, splice } from './warp.js';
+import * as A from '../../../core/arrange.js';
 
 // How often a throttled live change redraws the page (Song.live).
 const LIVE_EMIT_MS = 50;
@@ -49,6 +50,25 @@ export function needsRender(c) {
 export function timingMessage(tempo) {
   const tm = tempoMapMessage(tempo);
   return { bpm: tempo.bpm, beats: tempo.beats, offset: tm.offset, points: tm.points, meters: tm.meters };
+}
+
+// What the engine plays for each audio clip: its place, trim and fades with its crossfades
+// (core/arrange.js crossfaded), equal-power where it crossfades, and its clip envelopes in
+// frames from where the engine's clip starts. [{ c, start, offset, len, gain, fadeIn, fadeOut,
+// powerIn?, powerOut?, gainEnv?, panEnv? }], times in frames.
+export function engineClips(clips) {
+  const xf = A.crossfaded(clips);
+  return clips.filter((c) => !c.midi).map((c) => {
+    const e = xf.get(c.id) || c;
+    const f = (x) => Math.round(x * RATE);
+    const out = { c, start: f(e.at), offset: f(e.offset), len: f(e.len), gain: c.gain, fadeIn: f(e.fadeIn), fadeOut: f(e.fadeOut) };
+    if (e.powerIn) out.powerIn = true;
+    if (e.powerOut) out.powerOut = true;
+    const g = A.clipEnvelopeFrames(c, 'gain', RATE, c.at - e.at), p = A.clipEnvelopeFrames(c, 'pan', RATE, c.at - e.at);
+    if (g) out.gainEnv = g;
+    if (p) out.panEnv = p;
+    return out;
+  });
 }
 
 // The tempo map as the engine takes it (engine.js tempoMap): nothing for one steady tempo.
@@ -336,24 +356,23 @@ export class Song {
     const clips = this.audioClips();
     const seen = new Set();
     const renders = new Set();
-    for (const c of clips) {
+    for (const e of engineClips(clips)) {
+      const c = e.c;
       seen.add(c.id);
       const a = await this.played(c);
       if (a?.warped) renders.add(this.renderKey(c));
       if (!a) continue;
-      const key = [c.lane, c.offset, c.len, c.gain, c.fadeIn, c.fadeOut, c.media, c.stretch, a.sample].join('|');
+      const key = [c.lane, e.offset, e.len, c.gain, e.fadeIn, e.fadeOut, c.media, c.stretch, a.sample, e.powerIn, e.powerOut, JSON.stringify(e.gainEnv), JSON.stringify(e.panEnv)].join('|');
       const was = this.placed.get(c.id);
       const n = this.number(c.id);
       if (was && was.key === key) {
-        if (was.at !== c.at) this.engine.moveClip(c.lane, n, Math.round(c.at * RATE));
+        if (was.at !== e.start) this.engine.moveClip(c.lane, n, e.start);
       } else {
         if (was) this.engine.removeClip(was.lane, n);
-        this.engine.addClip(c.lane, n, a.sample, {
-          start: Math.round(c.at * RATE), offset: Math.round(c.offset * RATE), len: Math.round(c.len * RATE),
-          gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
-        });
+        const { c: _, ...clip } = e;
+        this.engine.addClip(c.lane, n, a.sample, clip);
       }
-      this.placed.set(c.id, { lane: c.lane, key, at: c.at });
+      this.placed.set(c.id, { lane: c.lane, key, at: e.start });
     }
     for (const [id, was] of this.placed) {
       if (!seen.has(id)) {
@@ -389,6 +408,7 @@ export class Song {
     // Routes: those that changed are first cleared, then all set, so a change that swaps two
     // groups never looks like a loop to the engine half way through.
     const tracks = this.tracks();
+    const midi = this.midiClips(), tempoNow = this.tempo();
     const routeKey = (t) => JSON.stringify([t.output, t.sidechain]);
     const changedRoutes = tracks.filter((t) => this.routePlaced.get(t.lane) !== routeKey(t));
     for (const t of changedRoutes) this.engine.route(t.lane, null, null);
@@ -408,9 +428,11 @@ export class Song {
           this.engine.pad(t.lane, i, a?.sample ?? null, p);
         }
       }
+      const laneMidi = midi.filter((c) => c.lane === t.lane);
       for (const a of L.AUTOMATABLE) {
-        // An envelope overridden by hand, or being written over, isn't played (autorec.js).
-        const points = this.autoMuted(t.lane, a.key) ? [] : t.automation[a.key] || [];
+        // An envelope overridden by hand, or being written over, isn't played (autorec.js); MIDI
+        // clips' envelopes take the track's place while they play.
+        const points = this.autoMuted(t.lane, a.key) ? [] : A.playedAutomation(t.automation[a.key], a.key, laneMidi, tempoNow);
         const key = `${t.lane}:${a.param}`, sig = JSON.stringify(points);
         if ((this.autoPlaced.get(key) ?? '[]') === sig) continue;
         if (points.length) this.autoPlaced.set(key, sig);
@@ -419,9 +441,9 @@ export class Song {
       }
       // Plug-in parameters (the desktop app plays plug-ins; the browser keeps them in the song).
       if (this.engine.pluginAutomation) {
-        const keys = new Set([...Object.keys(t.automation).filter((k) => L.plugOfKey(k)), ...[...this.plugAutoPlaced.keys()].filter((k) => k.startsWith(`${t.lane}|`)).map((k) => k.split('|')[1])]);
+        const keys = new Set([...Object.keys(t.automation).filter((k) => L.plugOfKey(k)), ...laneMidi.flatMap((c) => Object.keys(c.envelopes || {})).filter((k) => L.plugOfKey(k)), ...[...this.plugAutoPlaced.keys()].filter((k) => k.startsWith(`${t.lane}|`)).map((k) => k.split('|')[1])]);
         for (const k of keys) {
-          const points = this.autoMuted(t.lane, k) ? [] : t.automation[k] || [];
+          const points = this.autoMuted(t.lane, k) ? [] : A.playedAutomation(t.automation[k], k, laneMidi, tempoNow);
           const placed = `${t.lane}|${k}`, sig = JSON.stringify(points);
           if ((this.plugAutoPlaced.get(placed) ?? '[]') === sig) continue;
           if (points.length) this.plugAutoPlaced.set(placed, sig);
@@ -723,15 +745,14 @@ export class Song {
       }
       return index.get(k);
     };
-    for (const c of this.audioClips()) {
+    for (const e of engineClips(this.audioClips())) {
+      const c = e.c;
       const a = await this.played(c);
       if (!a?.buffer) continue;
       const k = needsRender(c) ? this.renderKey(c) : `${c.media}@1`;
       keep(k, a.buffer);
-      clips.push({
-        track: c.lane, sample: index.get(k), start: Math.round(c.at * RATE), offset: Math.round(c.offset * RATE),
-        len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
-      });
+      const { c: _, start: at, ...rest } = e;
+      clips.push({ track: c.lane, sample: index.get(k), start: at, ...rest, lane: c.lane, id: c.id });
     }
     const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
     // The Sampler's and the pads' samples, by their index in `samples`.
@@ -754,10 +775,12 @@ export class Song {
       notes: c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]),
       controls: controlFrames(c.controls),
     }));
-    const automation = this.tracks().flatMap((t) => L.AUTOMATABLE.filter((a) => t.automation[a.key]).map((a) => ({
-      track: t.lane, param: a.param, points: t.automation[a.key].map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]),
-    })));
     const tempo = this.tempo();
+    const midiClips = this.midiClips();
+    const automation = this.tracks().flatMap((t) => L.AUTOMATABLE.map((a) => ({ a, points: A.playedAutomation(t.automation[a.key], a.key, midiClips.filter((c) => c.lane === t.lane), tempo) }))
+      .filter(({ points }) => points.length).map(({ a, points }) => ({
+        track: t.lane, param: a.param, points: points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]),
+      })));
     return {
       tracks, samples, clips, midi, automation, samplers, pads, master: L.masterOf(this.room).gain, masterFx: L.masterOf(this.room), returns: L.returnsOf(this.room),
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },

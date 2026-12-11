@@ -19,9 +19,9 @@ use ripple_engine::midifx::{MidiFxSettings, MIDIFX_FLOATS};
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
-    new, Clip, Command, Config, Control, Controller, Engine, Envelope, EventKind, Follow,
-    FollowAction, Input, MidiClip, Monitor, Note, Notes, Param, Quant, Recording, Sample,
-    SessionClip, SlotEntry, SlotInfo, TrackInput,
+    new, Clip, ClipShape, Command, Config, Control, Controller, Engine, Envelope, EventKind,
+    Follow, FollowAction, Input, MidiClip, Monitor, Note, Notes, Param, Quant, Recording, Sample,
+    SessionClip, SlotEntry, SlotInfo, Taps, TrackInput,
 };
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -34,6 +34,9 @@ enum Slot {
     Ready(Arc<Sample>),
     Empty,
 }
+
+/// The next clip's shape: equal-power fades in and out, gain and pan envelope points.
+type NextShape = (bool, bool, Vec<(u64, f32)>, Vec<(u64, f32)>);
 
 struct State {
     engine: Engine,
@@ -70,6 +73,11 @@ struct State {
     session: Vec<f64>,
     /// Settings for the next `rl_track_midifx`.
     midifx: [f32; MIDIFX_FLOATS],
+    /// The next clip's shape (`rl_clip_fades`, `rl_clip_env`), taken by `rl_clip_add` or
+    /// `rl_launch_audio`: equal-power fades in and out, gain and pan envelope points.
+    shape: NextShape,
+    /// Stems being tapped (`rl_taps`): pointers to read, as the engine's taps were made.
+    taps: Vec<[usize; 2]>,
 }
 
 /// How many numbers `rl_session_ptr` gives a track.
@@ -220,6 +228,8 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             slot_info: SlotInfo::default(),
             session: Vec::new(),
             midifx: [0.0; MIDIFX_FLOATS],
+            shape: Default::default(),
+            taps: Vec::new(),
         })
     });
     0
@@ -304,6 +314,7 @@ pub extern "C" fn rl_clip_add(
         let Some(Slot::Ready(s)) = st.samples.get(sample as usize) else {
             return -2;
         };
+        let sample = s.clone();
         let c = Clip {
             id: clip,
             start: start.max(0.0) as u64,
@@ -312,7 +323,8 @@ pub extern "C" fn rl_clip_add(
             gain,
             fade_in,
             fade_out,
-            sample: s.clone(),
+            sample,
+            shape: take_shape(st),
         };
         send(
             st,
@@ -1185,6 +1197,7 @@ pub extern "C" fn rl_launch_audio(
         let Some(Slot::Ready(s)) = st.samples.get(sample as usize) else {
             return -2;
         };
+        let sample = s.clone();
         let audio = Clip {
             id: 0,
             start: 0,
@@ -1193,7 +1206,8 @@ pub extern "C" fn rl_launch_audio(
             gain,
             fade_in,
             fade_out,
-            sample: s.clone(),
+            sample,
+            shape: take_shape(st),
         };
         let clip = SessionClip {
             audio: Some(audio),
@@ -1289,6 +1303,8 @@ pub extern "C" fn rl_slot_audio(
     loop_len: f64,
 ) -> i32 {
     with(|st| {
+        // A slot's clip envelopes, if the page sent any (`rl_clip_env`).
+        let shape = take_shape(st);
         let Some(Slot::Ready(s)) = st.samples.get(sample as usize) else {
             return -2;
         };
@@ -1301,6 +1317,7 @@ pub extern "C" fn rl_slot_audio(
             fade_in,
             fade_out,
             sample: s.clone(),
+            shape,
         };
         let clip = SessionClip {
             audio: Some(audio),
@@ -1535,6 +1552,71 @@ pub extern "C" fn rl_auto_points_ptr(count: u32) -> usize {
         st.points.clear();
         st.points.resize(count as usize * 3, 0.0);
         st.points.as_mut_ptr() as usize
+    })
+}
+
+/// The next clip (`rl_clip_add`, `rl_launch_audio`) fades in and out with equal power (a
+/// crossfade) when `power_in` / `power_out` is 1.
+#[no_mangle]
+pub extern "C" fn rl_clip_fades(power_in: u32, power_out: u32) {
+    with(|st| {
+        st.shape.0 = power_in != 0;
+        st.shape.1 = power_out != 0;
+    })
+}
+
+/// The next clip's envelope `kind` (0 gain, linear; 1 pan, -1..1) from the points just written
+/// at `rl_points_ptr`: frames from the clip's start, value.
+#[no_mangle]
+pub extern "C" fn rl_clip_env(kind: u32) {
+    with(|st| {
+        let (chunks, _) = st.points.as_chunks::<2>();
+        let points: Vec<(u64, f32)> = chunks
+            .iter()
+            .map(|p| (p[0].max(0.0) as u64, p[1] as f32))
+            .collect();
+        st.points.clear();
+        if kind == 0 {
+            st.shape.2 = points;
+        } else {
+            st.shape.3 = points;
+        }
+    })
+}
+
+fn take_shape(st: &mut State) -> Option<Arc<ClipShape>> {
+    let (a, b, g, p) = std::mem::take(&mut st.shape);
+    ClipShape::make(a, b, g, p)
+}
+
+/// Taps the tracks just written at `rl_points_ptr` (the first number of each pair: a track,
+/// return r as 0x1000 + r) after their faders, for stems in one pass: after each
+/// `rl_process`, `rl_tap_ptr(i, ch)` holds tap i's block. None takes the taps off.
+#[no_mangle]
+pub extern "C" fn rl_taps() -> i32 {
+    with(|st| {
+        let (chunks, _) = st.points.as_chunks::<2>();
+        let lanes: Vec<usize> = chunks.iter().map(|p| p[0].max(0.0) as usize).collect();
+        st.points.clear();
+        if lanes.is_empty() {
+            st.taps.clear();
+            return send(st, Command::SetTaps(None));
+        }
+        let taps = Taps::new(&lanes, st.out[0].len());
+        st.taps = (0..taps.len())
+            .map(|i| [taps.ptr(i, 0) as usize, taps.ptr(i, 1) as usize])
+            .collect();
+        send(st, Command::SetTaps(Some(Box::new(taps))))
+    })
+}
+
+/// Where tap `i`'s channel `ch` (0 left, 1 right) is: the last `rl_process` block's frames.
+#[no_mangle]
+pub extern "C" fn rl_tap_ptr(i: u32, ch: u32) -> usize {
+    with(|st| {
+        st.taps
+            .get(i as usize)
+            .map_or(0, |p| p[(ch as usize).min(1)])
     })
 }
 

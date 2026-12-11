@@ -18,8 +18,10 @@ import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
 import { createMixer, createReturnRows } from './mixer.js';
 import { createBrowser, DRAG_TYPE } from './browser.js';
-import { usesReturns } from './mixwasm.js';
-import { toTargetNative } from './render.js';
+import { createArrange } from './arrange-ui.js';
+import { createClipEnv } from './clipenv.js';
+import { createExporter } from './exporter.js';
+import * as A from '../../../core/arrange.js';
 import { Autosave, idbStore, memoryStore, holdSession, when } from './autosave.js';
 import { pack } from '../../../core/bundle.js';
 import * as handoff from './handoff.js';
@@ -53,6 +55,7 @@ const ui = {
   takeSel: null, // a range selected on a take lane: { lane, group, take (index), from, to }
   tempoLane: false, tempoSel: null, tempoHot: null, // the tempo lane, its selected and hovered change (index; 0 the first tempo)
   warpSel: null, warpHot: null, // a warp marker selected or under the pointer: { clip, i }
+  range: null, // the time selection, dragged across empty space: { start, end, lanes: Set }
 };
 const selectOnly = (id) => { ui.sel = new Set(id ? [id] : []); };
 let midimap = null; // MIDI mapping (made below, once the controls it moves exist)
@@ -123,6 +126,8 @@ song.onChange(() => {
   mixer.render();
   devices.render();
   roll.refresh();
+  clipenv.refresh();
+  if (ui.range && !ui.range.lanes) ui.range = null;
   session.render();
   renderBin();
   $('master-vol').textContent = dbText(Math.max(-70, L.toDb(L.masterOf(song.room).gain)));
@@ -158,6 +163,22 @@ const returnRows = createReturnRows({ root: $('returns'), song, engine, change, 
 const mixer = createMixer({ root: $('mixer'), song, engine, change, ui, actions: mixActions });
 const roll = createPianoRoll({ root: $('roll'), song, change, ui, onClose: closeRoll });
 new ResizeObserver(() => { if (roll.id) roll.resize(); }).observe($('roll'));
+// Clip envelopes in the clip view (Alt+E), and the arrangement's editing commands.
+const clipenv = createClipEnv({ root: $('clipenv'), song, change, ui, onClose: () => closeClipEnv() });
+new ResizeObserver(() => { if (clipenv.id) clipenv.resize(); }).observe($('clipenv'));
+const arrange = createArrange({ song, engine, change, ui, toast: (t) => toast(t), now: () => engine.position() / RATE });
+function openClipEnv(id = [...ui.sel][0]) {
+  if (!ui.clips.some((c) => c.id === id)) return toast('Select a clip to edit its envelopes');
+  if (roll.id) closeRoll();
+  document.body.classList.add('roll-open');
+  $('clipenv').hidden = false;
+  clipenv.open(id);
+}
+function closeClipEnv() {
+  clipenv.close();
+  $('clipenv').hidden = true;
+  if (!roll.id) document.body.classList.remove('roll-open');
+}
 const session = createSession({
   root: $('session'), song, engine, change, ui, toast: (t) => toast(t), openRoll: (id, src) => openRoll(id, src),
   play: async () => { if (!ui.playing) await playStop(); },
@@ -630,11 +651,26 @@ function timelineKey(pos, tempo, loop, sections) {
     JSON.stringify(tempo), ui.gridPx, ui.lane, ui.recording, ui.auto, ui.tempoLane, ui.tempoSel, ui.tempoHot,
     ui.warpSel ? `${ui.warpSel.clip}:${ui.warpSel.i}` : '', ui.warpHot ? `${ui.warpHot.clip}:${ui.warpHot.i}` : '',
     ui.autoHot?.lane, ui.autoHot?.point, [...ui.sel].join(), [...ui.armed].join(),
-    loop.on, loop.start, loop.end, sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
+    loop.on, loop.start, loop.end, ui.range ? `${ui.range.start}-${ui.range.end}:${[...ui.range.lanes].join()}` : '', sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
     ui.takeSel ? JSON.stringify(ui.takeSel) : '',
   ].join('|');
 }
 let lastClips = null, lastTracks = null;
+
+// Where clips crossfade, for the timeline: [{ lane, from, to }].
+let xfCache = null;
+function crossfadeRegions(clips) {
+  if (xfCache?.clips === clips) return xfCache.regions;
+  const regions = [];
+  if (clips.some((c) => c.xfade > 0)) {
+    for (const [id, e] of A.crossfaded(clips)) {
+      const c = clips.find((k) => k.id === id);
+      if (e.powerIn) regions.push({ lane: c.lane, from: e.at, to: e.at + e.fadeIn, id });
+    }
+  }
+  xfCache = { clips, regions };
+  return regions;
+}
 
 function frame() {
   const pos = engine.position() / RATE;
@@ -655,6 +691,8 @@ function frame() {
     playhead: pos, gridPx: ui.gridPx, audible: (lane) => L.audible(ui.tracks, lane),
     armed: ui.armed, recording: ui.recording, loop: d?.kind === 'loop' ? d.loop : loop,
     box: d?.kind === 'box' && d.moved ? d.box : null,
+    range: ui.range,
+    crossfades: crossfadeRegions(d?.preview ? d.preview(ui.clips) : ui.clips),
     takes: ui.takeLanes, takeSel: ui.takeSel,
     tempoLane: ui.tempoLane ? { points: L.tempoPoints({ tempo }), sel: ui.tempoSel, hot: ui.tempoHot } : null,
     warp: { hits: (c) => song.hitsNow(c.media), sel: ui.warpSel, hot: ui.warpHot, hitPps: HIT_PPS },
@@ -708,6 +746,15 @@ const snapped = (t, e) => (e?.altKey || !ui.snap ? Math.max(0, t) : snap(t, song
 const laneAt = (y) => Math.max(0, Math.min(L.MAX_TRACKS - 1, view.lane(y)));
 const CURSORS = { start: 'ew-resize', end: 'ew-resize', fadeIn: 'col-resize', fadeOut: 'col-resize', body: 'grab' };
 
+// The clip whose crossfade a fade handle of `c` drags: c itself at its start when a clip meets
+// it there, or at its end the clip it meets; null when nothing meets it there.
+function xfadeTarget(c, part) {
+  if (c.midi) return null;
+  const n = A.crossfadeNeighbours(ui.clips);
+  if (part === 'fadeIn') return n.has(c.id) ? c : null;
+  return ui.clips.find((k) => n.get(k.id)?.id === c.id && Math.abs(k.at - (c.at + c.len)) < 0.0015 + (k.xfade || 0)) || null;
+}
+
 // Each drag kind: how it previews (clips as they'd look) and what it changes on release.
 function startDrag(kind, c, x, y, e) {
   const t0 = view.time(x);
@@ -732,6 +779,15 @@ function startDrag(kind, c, x, y, e) {
       });
       selectLane(c.lane + d.dl);
     };
+  } else if ((kind === 'fadeIn' || kind === 'fadeOut') && xfadeTarget(c, kind)) {
+    // Where two audio clips meet, a fade handle drags their crossfade (both sides at once),
+    // centred on the edit, as Ableton's arrangement crossfades.
+    const b = xfadeTarget(c, kind);
+    const most = A.maxCrossfade(ui.clips, b);
+    d.value = null;
+    d.preview = (clips) => clips.map((k) => (k.id === b.id && d.value != null ? { ...k, xfade: d.value } : k));
+    d.update = (x2) => { d.value = Math.max(0, Math.min(most, 2 * Math.abs(view.time(x2) - b.at))); };
+    d.finish = () => { if (d.value != null) change('Crossfade', (w) => A.setCrossfade(w, b.id, d.value)); };
   } else if (kind === 'start' || kind === 'end' || kind === 'fadeIn' || kind === 'fadeOut') {
     d.clip = c;
     d.value = null;
@@ -748,14 +804,19 @@ function startDrag(kind, c, x, y, e) {
   } else if (kind === 'box') {
     d.base = e.shiftKey ? new Set(ui.sel) : new Set();
     d.box = { x0: x, y0: y, x1: x, y1: y };
-    d.update = (x2, y2) => {
+    d.update = (x2, y2, ev) => {
       d.box.x1 = x2;
       d.box.y1 = y2;
       ui.sel = new Set([...d.base, ...boxed(ui.clips, view, d.box.x0, d.box.y0, x2, y2).map((k) => k.id)]);
+      // The time selection it makes (Ableton's): the range across, on the tracks it covers.
+      const a = snapped(view.time(Math.min(d.box.x0, x2)), ev), b = snapped(view.time(Math.max(d.box.x0, x2)), ev);
+      const l0 = laneAt(Math.min(d.box.y0, y2)), l1 = laneAt(Math.max(d.box.y0, y2));
+      ui.range = b > a ? { start: a, end: b, lanes: new Set(Array.from({ length: l1 - l0 + 1 }, (_, i) => l0 + i)) } : null;
     };
     d.finish = () => {};
     d.click = () => {
       // A plain click on empty space: deselect, pick the track, move the playhead there.
+      ui.range = null;
       ui.sel = d.base;
       if (view.lane(y) < ui.tracks.length) selectLane(view.lane(y));
       seek(snapped(t0, e));
@@ -1580,94 +1641,17 @@ function onsetsGap(ons) {
   return gaps.length ? gaps[Math.floor(gaps.length / 2)] : 0.5;
 }
 
-// ---- Export ----
+// ---- Export (exporter.js) ----
 
-let exporting = null;
-function openExport() {
-  const l = song.loop();
-  $('export-range').querySelector('[value=loop]').disabled = !(l.end > l.start);
-  if (!(l.end > l.start)) $('export-range').value = 'song';
-  $('export-box').hidden = false;
-  $('export-box').querySelector('.progress').hidden = true;
-  // One desktop render at a time: one still running (even after Cancel) holds the button.
-  $('export-go').disabled = !!rendering;
-  if (rendering) toast('The last export is still rendering');
-  $('export-go').focus();
-}
-let rendering = null; // the desktop engine's render in progress
-function closeExport() {
-  exporting?.terminate();
-  exporting = null;
-  $('export-box').hidden = true;
-}
+const exporter = createExporter({ $, song, engine, ui, toast: (t) => toast(t), range: () => arrange.range(), makeDraft: (...a) => makeDraft(...a) });
+const openExport = () => exporter.open();
 
-async function runExport() {
-  await engine.start();
-  const [kind, bits] = $('export-format').value.split('-');
-  const l = song.loop();
-  // The whole song keeps 3 s after the last clip when anything is sent to a return: the
-  // reverb's and the delay's tails.
-  // Plug-ins (a reverb or delay among them) get the same 3 s.
-  // So do a Reverb or Delay among a track's own devices.
-  const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) || ui.tracks.some((t) => t.plugins.length || ['reverb', 'delay'].some((k) => t.chain.includes(k) && t[k].on)) ? 3 : ui.tracks.some((t) => t.instrument) ? 1 : 0;
-  const [start, end] = $('export-range').value === 'loop' ? [l.start, l.end] : [0, L.endOf(ui.clips) + tail];
-  if (!(end > start)) return toast('Nothing to export yet');
-  $('export-go').disabled = true;
-  const bar = $('export-box').querySelector('.progress');
-  bar.hidden = false;
-  bar.firstChild.style.width = '0%';
-  const job = await song.renderJob(start, end);
-  const transfer = job.samples.flatMap((x) => [x.left.buffer, x.right.buffer]);
-  const worker = new Worker(new URL('./export-worker.js', import.meta.url), { type: 'module' });
-  exporting = worker;
-  worker.onmessage = (e) => {
-    const m = e.data;
-    if (m.type === 'progress') bar.firstChild.style.width = `${Math.round(m.p * 100)}%`;
-    else if (m.type === 'error') { toast(`Export failed: ${m.message}`); closeExport(); }
-    else if (m.type === 'done') {
-      const name = `${(song.room?.title || 'Untitled').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Untitled'}.${m.ext}`;
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([m.bytes], { type: m.mime }));
-      a.download = name;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-      const over = m.peak > 1 ? ' (it clipped: turn the master down, or pick a loudness)' : '';
-      const loud = Number.isFinite(m.lufs) ? ` · ${m.lufs.toFixed(1)} LUFS, ${(20 * Math.log10(m.truePeak)).toFixed(1)} dBTP` : '';
-      toast(`Exported ${name}${loud}${over}`);
-      window.ripple.lastExport = { name, bytes: m.bytes.byteLength, peak: m.peak, lufs: m.lufs, truePeak: m.truePeak };
-      if (draft) makeDraft(m.bytes, m.mime, name, (end - start));
-      closeExport();
-    }
-  };
-  const loudness = $('export-loudness').value;
-  const target = loudness === 'none' ? { kind: 'none' } : loudness === 'peak' ? { kind: 'peak' } : { kind: 'lufs', lufs: Number(loudness), truePeak: -1 };
-  const draft = $('export-draft').checked;
-  const format = { kind, bits: Number(bits) };
-  if (!engine.native) return worker.postMessage({ wasm: engine.wasm, job, format, target }, transfer);
-  // The desktop app renders through its own engine, with the plug-ins, and runs a loudness
-  // target's passes there too; the page only fetches the result, and the worker encodes it.
-  try {
-    const messages = await song.offlineMessages();
-    const progress = (p) => { bar.firstChild.style.width = `${Math.round(p * 100)}%`; };
-    rendering = toTargetNative(engine, messages, job, target, progress);
-    const out = await rendering.finally(() => { rendering = null; if (!$('export-box').hidden) $('export-go').disabled = false; });
-    if (exporting !== worker) return; // cancelled while it rendered
-    worker.postMessage({ format, target, rendered: out }, [out.buffer]);
-  } catch (err) {
-    if (exporting !== worker) return;
-    toast(`Export failed: ${err.message}`);
-    closeExport();
-  }
-}
 // The export becomes the song's draft: Flowstate's "finished track", played from its pane on Home.
 async function makeDraft(bytes, mime, name, seconds) {
   const media = await song.addFile(bytes, mime);
   await change('Make the draft', (w, r) => L.setDraft(w, r, { media, mime, seconds, name }));
 }
 
-$('export-go').onclick = runExport;
-$('export-cancel').onclick = closeExport;
-$('export-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') closeExport(); if (e.key === 'Enter' && !$('export-go').disabled) runExport(); });
 
 // ---- Open and save ----
 
@@ -1856,7 +1840,7 @@ add({
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
 add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Delete clips', (w) => { for (const id of ids) L.removeClip(w, id); }); } });
-add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); ui.takeSel = null; ui.warpSel = null; ui.tempoSel = null; } });
+add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); ui.range = null; ui.takeSel = null; ui.warpSel = null; ui.tempoSel = null; } });
 add({ id: 'select-all', name: 'Select every clip', keys: ['Ctrl+A'], run: () => { ui.sel = new Set(ui.clips.map((c) => c.id)); } });
 add({ id: 'group', name: 'Group the selected tracks', keys: ['Ctrl+G'], run: groupSelected });
 add({ id: 'ungroup', name: 'Ungroup', keys: ['Ctrl+Shift+G'], run: ungroupSelected });
@@ -1977,6 +1961,10 @@ function moveTempoSel(dir) {
   if (p) change('Move tempo change', (w, r) => L.moveTempoPoint(w, r, i, { b: p.b + dir }));
 }
 
+// Arrangement editing (arrange-ui.js): time edits, consolidate, crossfades, reverse, crop.
+for (const c of arrange.commands) add({ ...c, when: c.id === 'insert-time' ? () => !!ui.range && !session.open : c.when });
+add({ id: 'clip-envelopes', name: 'Clip envelopes: volume and pan (audio) or device parameters (MIDI) of the selected clip', keys: ['Alt+E'], when: hasSel, run: () => openClipEnv() });
+
 // The piano roll's own commands, in the palette while it is open (its keys work while it has focus).
 for (const c of roll.commands) add({ id: `roll-${c.id}`, name: `Piano roll: ${c.name}`, hint: c.keys[0], when: () => !!roll.id && (!c.when || c.when()), run: () => roll.run(c.id) });
 
@@ -1987,6 +1975,7 @@ document.addEventListener('keydown', (e) => {
   if (midimap.key(e)) { e.preventDefault(); return; }
   if (browser.key(e)) { e.preventDefault(); return; }
   if (roll.key(e)) { e.preventDefault(); return; }
+  if (clipenv.key(e)) { e.preventDefault(); return; }
   if (session.key(e)) { e.preventDefault(); return; }
   if (midi.key(e, true)) { e.preventDefault(); return; }
   if (commands.key(e)) e.preventDefault();
@@ -2163,4 +2152,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap, browser, autorec, timeline, L }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap, browser, autorec, timeline, L, clipenv, arrange }; // for the console and the browser test
