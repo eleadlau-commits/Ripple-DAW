@@ -61,6 +61,9 @@ export class Song {
   audioClips() { return this.roomId ? L.clipsOf(this.world, this.roomId) : []; }
   midiClips() { const t = this.tempo(); return this.roomId ? L.midiClipsOf(this.world, this.roomId).map((c) => L.midiView(c, t)) : []; }
   tracks() { return this.roomId ? L.tracksOf(this.world, this.roomId) : []; }
+  returns() { return this.room ? L.returnsOf(this.room) : []; }
+  // The tracks, then the return tracks (lanes RETURN_LANE + r): everything with a device chain.
+  owners() { return [...this.tracks(), ...this.returns()]; }
   bin() { return this.roomId ? L.binOf(this.world, this.roomId) : []; }
   tempo() { return L.tempoOf(this.room); }
   loop() { return L.loopOf(this.room); }
@@ -302,7 +305,7 @@ export class Song {
   async syncPlugins() {
     const want = new Map();
     let changed = false;
-    for (const t of this.tracks()) for (const p of t.plugins) want.set(`${t.lane}:${p.slot}`, p);
+    for (const t of this.owners()) for (const p of t.plugins) want.set(`${t.lane}:${p.slot}`, p);
     for (const [key, p] of want) {
       const id = `${p.path}|${p.cid || ''}`;
       if (this.pluginPlaced.get(key) === id) continue;
@@ -348,7 +351,7 @@ export class Song {
   // Reads every plug-in's settings into the song (before saving).
   async keepPluginStates() {
     if (!this.engine.native) return;
-    for (const t of this.tracks()) {
+    for (const t of this.owners()) {
       for (const p of t.plugins) {
         if (this.pluginErrors.has(`${t.lane}:${p.slot}`)) continue;
         const bytes = await this.engine.pluginState(t.lane, p.slot);
@@ -484,7 +487,7 @@ export class Song {
         len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
       });
     }
-    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
+    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
     // The Sampler's and the pads' samples, by their index in `samples`.
     const samplers = [], pads = [];
     for (const t of this.tracks()) {

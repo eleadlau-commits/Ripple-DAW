@@ -1,0 +1,393 @@
+// The mixer (Ctrl+Alt+M or Alt+M), like Ableton's: every track, group, return and the master as
+// a channel strip: input and output, sends (each before or after the fader), pan, the fader
+// with its meter, and mute, solo and arm. And the return tracks' rows under the arrangement.
+//
+// Strips are built when the song changes (and the mixer is open); the meters, the faders of
+// automated tracks and the selection move in the app's one animation frame, by transform only,
+// so nothing is laid out again while it plays.
+
+import { knob, dbText, panText } from './knob.js';
+import { faderPos, faderDb, meterPos } from './fader.js';
+import * as L from '../../../core/lite.js';
+
+function h(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+const sendShort = (db) => (db <= -70 ? '-inf' : db.toFixed(1));
+const stop = (e) => e.stopPropagation();
+const setTransform = (el, t) => { if (el.style.transform !== t) el.style.transform = t; };
+const setText = (el, t) => { if (el.textContent !== t) el.textContent = t; };
+
+// A vertical fader with its meter beside it, `travel` pixels long. get/set/commit in dB, as
+// knob.js takes them. Returns the parts the frame moves.
+function fader({ get, set, commit, title, stereo, travel: TRAVEL }) {
+  const box = h('div', 'fader');
+  box.style.setProperty('--travel', `${TRAVEL}px`);
+  const scale = h('div', 'fader-scale');
+  for (const db of [6, 0, -6, -12, -24, -48]) {
+    const tick = h('span', null, db > 0 ? `+${db}` : String(db));
+    tick.style.top = `${(1 - faderPos(db)) * TRAVEL + 8}px`;
+    scale.append(tick);
+  }
+  const track = h('div', 'fader-track');
+  track.title = title;
+  const meters = h('div', `meter-v${stereo ? ' stereo' : ''}`);
+  // Each bar is the whole gradient, uncovered from the bottom: a cover above it shrinks.
+  const bars = (stereo ? [0, 1] : [0]).map(() => { const bar = h('span'); const cover = h('i'); bar.append(cover); meters.append(bar); return cover; });
+  const groove = h('div', 'groove');
+  const zero = h('div', 'zero');
+  zero.style.top = `${(1 - faderPos(0)) * TRAVEL + 8}px`;
+  const thumb = h('div', 'thumb');
+  track.append(groove, zero, meters, thumb);
+  box.append(scale, track);
+  const place = (db) => setTransform(thumb, `translateY(${Math.round((1 - faderPos(db)) * TRAVEL)}px)`);
+  place(get());
+  track.onpointerdown = (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    track.setPointerCapture(e.pointerId);
+    track.classList.add('held');
+    const start = faderPos(get());
+    const y0 = e.clientY;
+    let db = get();
+    const startDb = db;
+    track.onpointermove = (m) => {
+      const d = ((y0 - m.clientY) / TRAVEL) * (m.shiftKey ? 0.1 : 1);
+      db = faderDb(start + d);
+      place(db);
+      set(db);
+    };
+    track.onpointerup = () => {
+      track.onpointermove = track.onpointerup = null;
+      track.classList.remove('held');
+      if (db !== startDb) commit(db);
+    };
+  };
+  track.ondblclick = (e) => { e.stopPropagation(); commit(0); };
+  return { el: box, bars, place };
+}
+
+export function createMixer({ root, song, engine, change, ui, actions }) {
+  let open = false;
+  let built = false;
+  // What the frame moves: per strip { bars, place, vol, lane, auto, peak() } and the selection.
+  let strips = [];
+  let selKey = '';
+  let travel = 150;
+
+  function strip(kind, o) {
+    const s = h('div', `strip ${kind}`);
+    s.style.setProperty('--c', o.color);
+    const name = h('div', 'strip-name');
+    name.append(h('span', 'swatch'), h('span', 'label', o.name));
+    name.title = `${o.name}: click to show its devices`;
+    s.append(name);
+    s.onpointerdown = (e) => { if (e.button === 0) o.select(); };
+
+    // Input and output.
+    const io = h('div', 'strip-io');
+    const inRow = h('label', 'io');
+    inRow.append(h('small', null, 'In'), h('span', 'io-val', o.input));
+    inRow.title = o.inputTitle || o.input;
+    const outRow = h('label', 'io');
+    outRow.append(h('small', null, 'Out'));
+    if (o.outputs?.length > 1 || (o.outputs && o.output != null)) {
+      const sel = h('select');
+      o.outputs.forEach(([v, text], i) => { const op = new Option(text, String(i)); op.selected = v === o.output; sel.append(op); });
+      sel.onpointerdown = stop;
+      sel.onkeydown = stop;
+      sel.onchange = () => { o.setOutput(o.outputs[Number(sel.value)][0]); sel.blur(); };
+      sel.title = 'Where its sound goes: the master, or a group';
+      outRow.append(sel);
+    } else {
+      outRow.append(h('span', 'io-val', o.outputText || 'Master'));
+    }
+    io.append(inRow, outRow);
+    s.append(io);
+
+    // Sends: a row per return, so the rows line up across strips.
+    const sends = h('div', 'strip-sends');
+    for (const r of o.returns) {
+      const row = h('div', 'msend');
+      if (!o.sends || (o.ret && r.index <= o.index)) { row.classList.add('none'); sends.append(row); continue; }
+      const i = r.index;
+      row.append(h('small', null, r.key));
+      const k = h('span', 'knob');
+      const value = () => (o.sends[i] > 0 ? Math.max(-70, L.toDb(o.sends[i])) : -70);
+      const set = (db) => o.sends.map((v, j) => (j === i ? L.fromDb(db) : v));
+      knob(k, {
+        get: value, set: (db) => o.liveSends(set(db)), commit: (db) => o.setSends(set(db)),
+        min: -70, max: 0, step: 0.25, reset: -70, show: sendShort,
+      });
+      k.title = `Send to ${r.key} ${r.name}: drag up or down, double-click for none`;
+      if (o.autoSend?.(i)) { k.classList.add('auto'); k.onpointerdown = (e) => { e.stopPropagation(); }; k.title = `Send ${r.key} is automated: edit it in its automation lane`; }
+      const pre = h('button', `pre${o.sendsPre[i] ? ' on' : ''}`, 'P');
+      pre.title = o.sendsPre[i] ? `Send ${r.key} before the fader (click for after)` : `Send ${r.key} after the fader (click for before)`;
+      pre.onpointerdown = stop;
+      pre.onclick = () => o.setSendsPre(o.sendsPre.map((p, j) => (j === i ? !p : p)));
+      row.append(k, pre);
+      sends.append(row);
+    }
+    s.append(sends);
+
+    // Pan.
+    const pan = h('span', 'knob pan');
+    if (o.pan != null) {
+      knob(pan, { get: () => o.pan * 50, set: (p) => o.live({ pan: p / 50 }), commit: (p) => o.set({ pan: Math.round(p) / 50 }), min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true });
+      pan.title = 'Pan: drag left or right, double-click to centre';
+      if (o.autoPan) { pan.classList.add('auto'); pan.onpointerdown = stop; }
+    } else pan.style.visibility = 'hidden';
+    s.append(pan);
+
+    // Fader and meter.
+    const f = fader({
+      get: () => Math.max(-70, L.toDb(o.gain)), set: (db) => { o.live({ gain: L.fromDb(db) }); setText(vol, dbText(db)); },
+      commit: (db) => o.set({ gain: L.fromDb(db) }), title: 'Volume: drag (Shift: finer), double-click for 0 dB', stereo: kind === 'master', travel,
+    });
+    if (o.autoGain) f.el.classList.add('auto');
+    s.append(f.el);
+    const vol = h('span', 'knob vol');
+    knob(vol, {
+      get: () => Math.max(-70, L.toDb(o.gain)), set: (db) => { o.live({ gain: L.fromDb(db) }); f.place(db); },
+      commit: (db) => o.set({ gain: L.fromDb(db) }), min: -70, max: 6, step: 0.25, reset: 0, show: dbText,
+    });
+    vol.title = 'Volume: drag up or down, double-click for 0 dB';
+    if (o.autoGain) {
+      // Automated: the envelope moves it; it is changed in the automation lane.
+      for (const el of [vol, f.el.querySelector('.fader-track')]) { el.onpointerdown = stop; el.ondblclick = null; }
+      f.el.title = vol.title = 'Volume is automated: edit it in automation mode (Shift+A)';
+    }
+    s.append(vol);
+
+    // Mute, solo, arm.
+    const btns = h('div', 'strip-btns');
+    let arm = null;
+    if (o.mute != null) {
+      const m = h('button', `mute${o.mute ? ' on' : ''}`, o.ret ? o.key : String(o.number));
+      m.title = 'Track on or off (mute)';
+      m.onpointerdown = stop;
+      m.onclick = () => o.set({ mute: !o.mute });
+      const so = h('button', `solo${o.solo ? ' on' : ''}`, 'S');
+      so.title = 'Solo';
+      so.onpointerdown = stop;
+      so.onclick = () => o.set({ solo: !o.solo });
+      btns.append(m, so);
+      if (o.arm) {
+        arm = h('button', 'arm', '●');
+        arm.title = 'Arm for recording';
+        arm.onpointerdown = stop;
+        arm.onclick = o.arm;
+        btns.append(arm);
+      }
+    }
+    s.append(btns);
+    strips.push({ el: s, bars: f.bars, place: f.place, vol, arm, lane: o.lane, sel: o.selKey, peak: o.peak, gainAuto: o.gainAuto });
+    return s;
+  }
+
+  function trackStrip(t, returns, hidden) {
+    const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && L.canRoute(ui.tracks, t.lane, { output: g.lane }));
+    const s = strip(t.group ? 'group' : 'track', {
+      name: t.name, color: t.color, lane: t.lane, number: t.lane + 1,
+      input: t.group ? 'Its tracks' : t.instrument ? 'MIDI' : 'Audio in',
+      inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'Notes from every MIDI input and the computer keyboard, when armed' : 'The audio interface’s input, when armed',
+      outputs: [[null, 'Master'], ...groups.map((g) => [g.lane, g.name])], output: t.output,
+      setOutput: (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, { output: v })),
+      returns, sends: t.sends, sendsPre: t.sendsPre,
+      liveSends: (sends) => engine.fx(t.lane, { ...t, sends }),
+      setSends: (sends) => change('Send', (w, r) => L.setTrack(w, r, t.lane, { sends })),
+      setSendsPre: (sendsPre) => change('Send pre/post', (w, r) => L.setTrack(w, r, t.lane, { sendsPre })),
+      autoSend: (i) => { const a = L.AUTOMATABLE.find((x) => x.send === i); return a && t.automation[a.key]; },
+      gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, autoGain: !!t.automation.gain, autoPan: !!t.automation.pan,
+      gainAuto: t.automation.gain || null,
+      live: (c) => engine.track(t.lane, { ...t, ...c }),
+      set: (c) => change(c.gain != null ? 'Volume' : c.pan != null ? 'Pan' : c.mute != null ? 'Mute' : 'Solo', (w, r) => L.setTrack(w, r, t.lane, c)),
+      arm: t.group ? null : () => actions.toggleArm(t.lane),
+      select: () => actions.selectLane(t.lane), selKey: `t${t.lane}`,
+      peak: (st) => st.peaks[t.lane] || 0,
+    });
+    if (hidden.has(t.lane)) s.hidden = true;
+    const depth = L.groupsOf(ui.tracks, t.lane).length;
+    if (depth) { s.classList.add('in-group'); s.style.setProperty('--group', ui.tracks[t.output].color); }
+    return s;
+  }
+
+  function returnStrip(r, returns) {
+    return strip('ret', {
+      name: `${r.key} ${r.name}`, color: r.color, lane: r.lane, ret: true, index: r.index, key: r.key,
+      input: 'Sends', inputTitle: 'What the tracks (and earlier returns) send it', outputText: 'Master',
+      returns, sends: r.sends, sendsPre: r.sendsPre,
+      liveSends: (sends) => engine.fx(r.lane, { ...r, sends }),
+      setSends: (sends) => change('Send', (w, room) => L.setReturn(w, room, r.index, { sends })),
+      setSendsPre: (sendsPre) => change('Send pre/post', (w, room) => L.setReturn(w, room, r.index, { sendsPre })),
+      gain: r.gain, pan: r.pan, mute: r.mute, solo: r.solo,
+      live: (c) => engine.track(r.lane, { ...r, ...c }),
+      set: (c) => change(c.gain != null ? 'Return volume' : c.pan != null ? 'Return pan' : c.mute != null ? 'Mute return' : 'Solo return', (w, room) => L.setReturn(w, room, r.index, c)),
+      select: () => actions.selectReturn(r.index), selKey: `r${r.index}`,
+      peak: (st) => st.returns?.[r.index] || 0,
+    });
+  }
+
+  function masterStrip(returns) {
+    const m = L.masterOf(song.room);
+    return strip('master', {
+      name: 'Master', color: '#46d1e0', input: 'Mix', outputText: 'Out 1/2', returns, sends: null,
+      gain: m.gain, pan: null, mute: null,
+      live: (c) => engine.master(c.gain),
+      set: (c) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: c.gain })),
+      select: () => actions.showMaster(), selKey: 'm',
+      peak: (st, ch) => st.master?.[ch] || 0,
+    });
+  }
+
+  function render() {
+    built = false;
+    if (!open) return;
+    built = true;
+    strips = [];
+    selKey = '';
+    const returns = song.room ? L.returnsOf(song.room) : [];
+    // The faders take the height the rest of the strip leaves (one read, when the strips are built).
+    travel = Math.max(110, Math.min(420, root.clientHeight - 300 - returns.length * 22));
+    const hidden = L.hiddenLanes(ui.tracks);
+    const lane = h('div', 'mix-tracks');
+    for (const t of ui.tracks) lane.append(trackStrip(t, returns, hidden));
+    const rets = h('div', 'mix-returns');
+    for (const r of returns) rets.append(returnStrip(r, returns));
+    if (returns.length < L.MAX_RETURNS) {
+      const add = h('button', 'mix-add', '+');
+      add.title = 'Add a return track (Ctrl+Alt+T)';
+      add.onclick = () => actions.addReturn();
+      rets.append(add);
+    }
+    root.style.setProperty('--sends', String(returns.length));
+    root.replaceChildren(lane, rets, h('div', 'spacer'), masterStrip(returns));
+  }
+
+  function setOpen(on = !open) {
+    open = on;
+    root.hidden = !on;
+    document.body.classList.toggle('mixer-open', on);
+    if (on) render();
+  }
+
+  // Every frame while open: the meters, automated faders and the selection.
+  function frame(status, pos) {
+    if (!open) return;
+    if (!built) render();
+    const key = `${ui.master ? 'm' : ui.ret != null ? `r${ui.ret}` : `t${ui.lane}`}|${[...ui.armed].join()}`;
+    const selChanged = key !== selKey;
+    selKey = key;
+    const now = key.split('|')[0];
+    for (const s of strips) {
+      if (selChanged) {
+        s.el.classList.toggle('sel', s.sel === now);
+        if (s.arm) s.arm.classList.toggle('on', ui.armed.has(s.lane));
+      }
+      if (s.el.hidden) continue;
+      s.bars.forEach((b, ch) => setTransform(b, `scaleY(${(1 - meterPos(s.peak(status, ch))).toFixed(3)})`));
+      if (s.gainAuto) {
+        const g = L.valueAt(s.gainAuto, pos);
+        if (g != null) { const db = Math.max(-70, L.toDb(g)); s.place(db); setText(s.vol, dbText(db)); }
+      }
+    }
+  }
+
+  return { get open() { return open; }, setOpen, render, frame };
+}
+
+// The return tracks under the arrangement, as Ableton has them: a row each (click: its devices
+// show below; M, S, volume, pan, and its meter), and a button to add one.
+export function createReturnRows({ root, song, engine, change, ui, actions }) {
+  const meters = [];
+  let selKey = '';
+  const rowEls = [];
+
+  function render() {
+    meters.length = 0;
+    rowEls.length = 0;
+    selKey = '';
+    const list = song.room ? L.returnsOf(song.room) : [];
+    const rows = list.map((r) => {
+      const row = h('div', 'ret-row');
+      row.style.setProperty('--c', r.color);
+      row.dataset.ret = r.index;
+      const head = h('div', 'ret-head');
+      const name = h('span', 'name', `${r.key} ${r.name}`);
+      name.title = 'Double-click to rename';
+      name.ondblclick = (e) => {
+        e.stopPropagation();
+        const input = h('input');
+        input.value = r.name;
+        name.replaceChildren(input);
+        input.focus();
+        input.select();
+        const done = (keep) => {
+          input.onblur = null;
+          if (keep && input.value.trim() && input.value.trim() !== r.name) change('Rename return', (w, room) => L.setReturn(w, room, r.index, { name: input.value.trim() }));
+          else render();
+        };
+        input.onkeydown = (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') done(true); if (ev.key === 'Escape') done(false); };
+        input.onblur = () => done(true);
+      };
+      const set = (label, c) => change(label, (w, room) => L.setReturn(w, room, r.index, c));
+      const mute = h('button', `mute${r.mute ? ' on' : ''}`, 'M');
+      mute.title = `Mute return ${r.key}`;
+      mute.onpointerdown = stop;
+      mute.onclick = () => set('Mute return', { mute: !r.mute });
+      const solo = h('button', `solo${r.solo ? ' on' : ''}`, 'S');
+      solo.title = `Solo return ${r.key} (its tracks keep feeding it)`;
+      solo.onpointerdown = stop;
+      solo.onclick = () => set('Solo return', { solo: !r.solo });
+      const vol = h('span', 'knob vol');
+      knob(vol, {
+        get: () => L.toDb(r.gain), set: (db) => engine.track(r.lane, { ...r, gain: L.fromDb(db) }),
+        commit: (db) => set('Return volume', { gain: L.fromDb(db) }), min: -70, max: 6, step: 0.25, reset: 0, show: dbText,
+      });
+      vol.title = 'Volume: drag up or down, double-click for 0 dB';
+      const pan = h('span', 'knob pan');
+      knob(pan, {
+        get: () => r.pan * 50, set: (p) => engine.track(r.lane, { ...r, pan: p / 50 }),
+        commit: (p) => set('Return pan', { pan: Math.round(p) / 50 }), min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true,
+      });
+      pan.title = 'Pan: drag left or right, double-click to centre';
+      const meter = h('div', 'meter');
+      meter.append(h('i'));
+      meters[r.index] = meter.firstChild;
+      const knobs = h('div', 'knobs');
+      knobs.append(vol, pan);
+      head.append(h('span', 'swatch'), name, mute, solo, knobs, meter);
+      const lane = h('div', 'ret-lane');
+      lane.append(h('span', null, r.chain.filter((k) => k !== 'plugins' || r.plugins.length).map((k) => (k === 'plugins' ? r.plugins.map((p) => p.name).join(', ') : L.RETURN_DEVICES.find((d) => d.key === k).name)).join(' → ') || 'No devices'));
+      row.append(head, lane);
+      row.onpointerdown = (e) => { if (e.button === 0) actions.selectReturn(r.index); };
+      rowEls[r.index] = row;
+      return row;
+    });
+    const foot = h('div', 'ret-foot');
+    if (list.length < L.MAX_RETURNS) {
+      const add = h('button', 'ghost small ret-add', '+ Return track');
+      add.title = 'Add a return track (Ctrl+Alt+T)';
+      add.onclick = () => actions.addReturn();
+      foot.append(add);
+    }
+    foot.append(h('span', 'hint', list.length ? 'Return tracks: send to them from a track’s Sends, or in the mixer (Ctrl+Alt+M)' : 'No return tracks'));
+    root.replaceChildren(...rows, foot);
+  }
+
+  function frame(status) {
+    const key = ui.ret != null && !ui.master ? String(ui.ret) : '';
+    if (key !== selKey) {
+      selKey = key;
+      rowEls.forEach((el, i) => el?.classList.toggle('sel', String(i) === key));
+    }
+    for (let i = 0; i < meters.length; i++) if (meters[i]) setTransform(meters[i], `scaleX(${Math.min(1, (status.returns?.[i] || 0) * 1.4).toFixed(3)})`);
+  }
+
+  return { render, frame };
+}

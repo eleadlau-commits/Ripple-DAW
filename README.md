@@ -131,13 +131,26 @@ check page is `app/web/engine-check.html`.
 | Ctrl+Shift+K | Computer MIDI keyboard: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity |
 | Ctrl+Alt+E, Ctrl+Alt+C | EQ, compressor on or off on the selected track |
 | Ctrl+Alt+W | Warp on or off on the selected audio clips |
+| Ctrl+Alt+M, Alt+M | Mixer |
+| Ctrl+Alt+T | Insert a return track |
 | Ctrl+K | All commands |
 
 The devices along the bottom belong to the selected track: an EQ (low cut, low and high shelves,
-a bell, with its curve), a compressor (with its gain reduction) and sends to the two returns. On
-the right are return A, a reverb, and return B, a delay that follows the tempo (1/16 to a bar,
-ping-pong). Sends are post-fader, like Ableton's. Exports run the same effects, and a whole-song
-export keeps 3 s after the last clip for their tails.
+a bell, with its curve), a compressor (with its gain reduction) and a send to each return track,
+after the fader (like Ableton's) or, with Pre, before it.
+
+**Return tracks** sit under the arrangement, as in Ableton: up to eight (Ctrl+Alt+T adds one; a
+song starts with A, a reverb, and B, a delay that follows the tempo). Click one to see its chain
+in the device panel: the reverb or delay as devices, with EQ, compressor, saturator, gate,
+utility and VST3 plug-ins beside them. A return can send to the returns after it, never back.
+Delay compensation lines sends up at the returns and the returns up at the master, and taps
+sidechain keys so they line up with the track they key; a plug-in that changes its latency is
+compensated again. Exports run the same returns, and a whole-song export keeps 3 s after the
+last clip for their tails.
+
+**Mixer:** Ctrl+Alt+M (or Alt+M) shows every track, group, return and the master as channel
+strips: input and output, a send per return with its pre/post switch, pan, the fader with its
+meter, and track on/off, solo and arm.
 
 Instrument tracks play MIDI clips and live notes (a USB MIDI keyboard, or the computer keyboard)
 through the built-in synth: two band-limited oscillators and a sub, a resonant low-pass with its

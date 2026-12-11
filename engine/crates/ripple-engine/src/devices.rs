@@ -15,6 +15,9 @@ pub enum Device {
     Saturator,
     Gate,
     Utility,
+    /// The built-in reverb and delay, all wet: return tracks hold them (elsewhere they don't run).
+    Reverb,
+    Delay,
 }
 
 impl Device {
@@ -26,6 +29,8 @@ impl Device {
         (Device::Saturator, "saturator"),
         (Device::Gate, "gate"),
         (Device::Utility, "utility"),
+        (Device::Reverb, "reverb"),
+        (Device::Delay, "delay"),
     ];
 
     pub fn from_code(code: u32) -> Option<Device> {
@@ -38,7 +43,7 @@ impl Device {
 }
 
 /// How many kinds of device a track can hold, one of each.
-pub const DEVICES: usize = 6;
+pub const DEVICES: usize = 8;
 
 /// The devices a track runs, in order. A device left out is not run, whatever its settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -511,10 +516,12 @@ mod tests {
         let c = Chain::new(&[Device::Utility, Device::Eq]).unwrap();
         assert_eq!(c.devices(), &[Device::Utility, Device::Eq]);
         assert!(!c.has(Device::Comp));
-        assert_eq!(Chain::default().devices().len(), DEVICES);
+        // Every device but the returns' reverb and delay.
+        assert_eq!(Chain::default().devices().len(), DEVICES - 2);
         assert_eq!(Device::from_name("saturator"), Some(Device::Saturator));
         assert_eq!(Device::from_code(5), Some(Device::Utility));
-        assert_eq!(Device::from_code(6), None);
+        assert_eq!(Device::from_code(7), Some(Device::Delay));
+        assert_eq!(Device::from_code(8), None);
     }
 
     #[test]

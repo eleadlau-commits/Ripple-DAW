@@ -176,7 +176,7 @@ test('master gain and decibels', () => {
 test('track effects: EQ and compressor changes merge, sends clamp, defaults store nothing', () => {
   const { w, room } = song();
   let t = L.tracksOf(w, room.id)[0];
-  assert.deepEqual(t.sends, [0, 0]);
+  assert.deepEqual(t.sends, [0, 0, 0, 0, 0, 0, 0, 0]);
   assert.equal(t.eq.on, false);
   assert.equal(t.comp.ratio, 4);
   L.setTrack(w, room.id, 0, { eq: { on: true, mid: -3 } });
@@ -186,7 +186,7 @@ test('track effects: EQ and compressor changes merge, sends clamp, defaults stor
   assert.equal(t.eq.on, true);
   assert.equal(t.eq.mid, -3);
   assert.equal(t.eq.midFreq, 2500);
-  assert.deepEqual(t.sends, [0.5, 1]);
+  assert.deepEqual(t.sends, [0.5, 1, 0, 0, 0, 0, 0, 0]);
   assert.equal(room.tracks[0].comp, undefined, 'an untouched compressor is not stored');
   L.setTrack(w, room.id, 0, { comp: { on: true, threshold: -99 } });
   assert.equal(L.tracksOf(w, room.id)[0].comp.threshold, -60);
@@ -335,6 +335,74 @@ test('returns: A reverb and B delay, settings merged and kept in range', () => {
   assert.equal(L.setReturn(w, room.id, 5, {}), null);
 });
 
+test('returns: an older song reads as A with the reverb and B with the delay, sounding the same', () => {
+  const { w, room } = song();
+  // As M13 saved them: two entries, no chain; and track sends of two.
+  M.updateRoom(w, room.id, {
+    returns: [{ gain: 0.8, pan: -0.2, mute: false, reverb: { size: 0.9, damp: 0.1, width: 1, predelay: 40 } }, { gain: 1, pan: 0, mute: true, delay: { beats: 0.5, feedback: 0.2, pingPong: false, tone: 3000 } }],
+    tracks: [{ lane: 0, sends: [0.5, 0.25] }],
+  });
+  const [a, b, ...more] = L.returnsOf(room);
+  assert.equal(more.length, 0);
+  assert.deepEqual(a.chain, ['plugins', 'reverb']);
+  assert.deepEqual(b.chain, ['plugins', 'delay']);
+  assert.deepEqual([a.name, b.name, a.lane, b.lane], ['Reverb', 'Delay', L.RETURN_LANE, L.RETURN_LANE + 1]);
+  assert.equal(a.reverb.size, 0.9);
+  assert.equal(b.delay.tone, 3000);
+  assert.equal(b.mute, true);
+  assert.equal(a.gain, 0.8);
+  const t = L.tracksOf(w, room.id)[0];
+  assert.deepEqual(t.sends, [0.5, 0.25, 0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(t.sendsPre, new Array(8).fill(false), 'older sends are after the fader');
+  // Written back, the old fields are still there, with the new ones beside them.
+  L.setReturn(w, room.id, 0, { pan: 0 });
+  assert.equal(room.returns[0].reverb.size, 0.9);
+  assert.equal(room.returns[1].delay.beats, 0.5);
+  assert.deepEqual(room.returns[1].chain, ['plugins', 'delay']);
+});
+
+test('returns: add up to eight, each a track with a chain; sends go forward only', () => {
+  const { w, room } = song();
+  assert.equal(L.returnsOf(room).length, 2, 'a new song has A and B');
+  for (let i = 2; i < L.MAX_RETURNS; i++) assert.equal(L.addReturn(w, room.id, i === 3 ? 'delay' : 'reverb'), i);
+  assert.equal(L.addReturn(w, room.id), null, 'eight at most');
+  const list = L.returnsOf(room);
+  assert.deepEqual(list.map((r) => r.key).join(''), 'ABCDEFGH');
+  assert.deepEqual(list[3].chain, ['plugins', 'delay']);
+  // setTrack on a return's lane changes the return; devices add as on tracks, reverb included.
+  L.setTrack(w, room.id, L.RETURN_LANE + 2, { gain: 0.5, sends: [1, 1, 1, 0.5, 0, 0, 0, 0], sendsPre: [false, false, false, true] });
+  assert.ok(L.addDevice(w, room.id, L.RETURN_LANE + 2, 'eq', 1));
+  assert.ok(L.addDevice(w, room.id, L.RETURN_LANE + 2, 'delay'));
+  assert.equal(L.addDevice(w, room.id, 0, 'reverb'), null, 'tracks have no reverb device');
+  const c = L.ownerOf(w, room.id, L.RETURN_LANE + 2);
+  assert.deepEqual(c.chain, ['plugins', 'eq', 'reverb', 'delay']);
+  assert.equal(c.eq.on, true);
+  assert.equal(c.gain, 0.5);
+  assert.deepEqual(c.sends, [0, 0, 0, 0.5, 0, 0, 0, 0], 'only to later returns');
+  assert.equal(c.sendsPre[3], true);
+});
+
+test('returns: taking one away moves the sends to later ones up a letter', () => {
+  const { w, room } = song();
+  L.addReturn(w, room.id);
+  L.addReturn(w, room.id, 'delay');
+  L.setTrack(w, room.id, 1, { sends: [0.1, 0.2, 0.3, 0.4], sendsPre: [false, true, false, true] });
+  L.setAutomation(w, room.id, 1, 'sendC', [[0, 0.3], [1, 0.6]]);
+  L.setAutomation(w, room.id, 1, 'sendB', [[0, 0.2]]);
+  L.setReturn(w, room.id, 0, { sends: [0, 0.5, 0.7, 0.9] });
+  L.setReturn(w, room.id, 2, { name: 'Plate' });
+  assert.ok(L.removeReturn(w, room.id, 1));
+  const list = L.returnsOf(room);
+  assert.deepEqual(list.map((r) => r.name), ['Reverb', 'Plate', 'Delay']);
+  const t = L.tracksOf(w, room.id)[1];
+  assert.deepEqual(t.sends.slice(0, 4), [0.1, 0.3, 0.4, 0]);
+  assert.deepEqual(t.sendsPre.slice(0, 4), [false, false, true, false]);
+  assert.deepEqual(Object.keys(t.automation).sort(), ['sendB']);
+  assert.deepEqual(t.automation.sendB, [[0, 0.3], [1, 0.6]], 'C\'s automation is now B\'s');
+  assert.deepEqual(list[0].sends.slice(0, 3), [0, 0.7, 0.9]);
+  assert.equal(L.removeReturn(w, room.id, 7), false);
+});
+
 test('MIDI clips: add, move, split, resize, copy and remove, notes in beats', () => {
   const { w, room } = song();
   L.setTempo(w, room.id, { bpm: 120 }); // a beat is 0.5 s
@@ -446,11 +514,15 @@ test('VST3 plug-ins sit in a track\'s slots and keep their settings', () => {
 
 test('automation reaches the devices: engine numbers, ranges, lanes and set values', () => {
   const { w, room } = song();
-  // The engine's numbers: 0 fader, 1 pan, 2-3 sends, then DeviceParam::ALL in order (22).
-  assert.deepEqual(L.AUTOMATABLE.map((a) => a.param), L.AUTOMATABLE.map((_, i) => i));
-  assert.equal(L.AUTOMATABLE.length, 4 + 22);
+  // The engine's numbers: 0 fader, 1 pan, 2-3 sends A and B, then DeviceParam::ALL in order
+  // (22), then sends C to H from 128 (Param::index), so older songs keep their numbers.
+  const base = L.AUTOMATABLE.filter((a) => a.param < L.MORE_SENDS_AT);
+  assert.deepEqual(base.map((a) => a.param), base.map((_, i) => i));
+  assert.equal(base.length, 4 + 22);
   assert.equal(L.AUTOMATABLE[4].key, 'eqCut');
-  assert.equal(L.AUTOMATABLE.at(-1).key, 'utilityWidth');
+  assert.equal(base.at(-1).key, 'utilityWidth');
+  const more = L.AUTOMATABLE.filter((a) => a.param >= L.MORE_SENDS_AT);
+  assert.deepEqual(more.map((a) => [a.key, a.param, a.send]), 'CDEFGH'.split('').map((k, i) => [`send${k}`, 128 + i, 2 + i]));
   // Every device parameter's range is the setting's own.
   for (const a of L.AUTOMATABLE.filter((x) => x.device)) {
     for (const y of [0, 0.25, 0.5, 1]) {

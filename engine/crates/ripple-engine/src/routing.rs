@@ -111,14 +111,18 @@ pub fn solo_reaches(t: usize, outputs: &[Option<usize>], solo: &[bool]) -> bool 
     up(Some(t), &|x| solo[x]) || (0..n).any(|s| s != t && solo[s] && up(outputs[s], &|x| x == t))
 }
 
-/// The engine's routing state and the buffers it needs, made once.
+/// The engine's routing state and the buffers it needs, made once. It covers the tracks and,
+/// after them, the return tracks (track `tracks + r` is return `r`): returns hear the tracks'
+/// sends and earlier returns' sends, and always run after every track, in their own order.
 pub(crate) struct Routing {
     pub outputs: Vec<Option<usize>>,
     pub keys: Vec<Keys>,
-    /// Tracks in the order they run.
+    /// Tracks in the order they run, then the returns.
     pub order: Vec<usize>,
     scratch: Vec<usize>,
     graph: OrderScratch,
+    /// How many of them are tracks; the rest are returns.
+    pub tracks: usize,
     /// How many tracks feed each track (a group has some).
     pub children: Vec<u32>,
     /// Per track and device: whether its sidechain listens before its source's fader (and
@@ -127,7 +131,8 @@ pub(crate) struct Routing {
     /// How many sidechains listen to each track after its fader, and before it.
     pub keyed: Vec<u32>,
     pub keyed_pre: Vec<u32>,
-    /// Per track and channel, max_block frames: what its children add up to.
+    /// Per track and channel, max_block frames: what its children (or, for a return, its
+    /// sends) add up to.
     pub bus: Vec<f32>,
     /// Per track and channel: its sound as it leaves (after its fader), for the tracks it keys.
     pub taps: Vec<f32>,
@@ -137,8 +142,10 @@ pub(crate) struct Routing {
     pub fed: Vec<bool>,
     pub tapped: Vec<bool>,
     pub tapped_pre: Vec<bool>,
-    /// Whether each track may sound under the current solos (recomputed when solos change).
+    /// Whether each track may sound under the current solos (recomputed when solos change),
+    /// and whether its sends may: soloing only returns leaves the tracks feeding them.
     pub solo_ok: Vec<bool>,
+    pub send_ok: Vec<bool>,
     soloed: Vec<bool>,
     pub zeros: Vec<f32>,
     pub max_block: usize,
@@ -152,40 +159,62 @@ pub(crate) struct Routing {
     pub comp: Vec<u32>,
     pub latency: u32,
     arrive: Vec<u32>,
+    /// Per return: which later returns it sends to (an edge for compensation).
+    pub rsend: Vec<[bool; crate::RETURNS]>,
+    /// How long each track's sends wait so they all reach the returns together.
+    pub sdelay: Vec<u32>,
+    /// How long each track's sidechain keys wait so they line up with what it hears.
+    pub kdelay: Vec<[u32; 2]>,
+    /// Per return: how long the tracks' sends wait at its input (to meet earlier returns'
+    /// sends), and how long its own send to each later return waits.
+    pub in_delay: Vec<u32>,
+    pub pair: Vec<[u32; crate::RETURNS]>,
 }
 
 impl Routing {
-    pub fn new(tracks: usize, max_block: usize) -> Self {
+    pub fn new(tracks: usize, returns: usize, max_block: usize) -> Self {
+        let all = tracks + returns;
         let mut r = Routing {
-            outputs: vec![None; tracks],
-            keys: vec![[None; 2]; tracks],
-            order: Vec::with_capacity(tracks),
-            scratch: Vec::with_capacity(tracks),
-            graph: OrderScratch::new(tracks),
-            children: vec![0; tracks],
-            pre: vec![[false; 2]; tracks],
-            keyed: vec![0; tracks],
-            keyed_pre: vec![0; tracks],
-            bus: vec![0.0; tracks * 2 * max_block],
-            taps: vec![0.0; tracks * 2 * max_block],
-            taps_pre: vec![0.0; tracks * 2 * max_block],
-            fed: vec![false; tracks],
-            tapped: vec![false; tracks],
-            tapped_pre: vec![false; tracks],
-            solo_ok: vec![true; tracks],
-            soloed: vec![false; tracks],
+            outputs: vec![None; all],
+            keys: vec![[None; 2]; all],
+            order: Vec::with_capacity(all),
+            scratch: Vec::with_capacity(all),
+            graph: OrderScratch::new(all),
+            tracks,
+            children: vec![0; all],
+            pre: vec![[false; 2]; all],
+            keyed: vec![0; all],
+            keyed_pre: vec![0; all],
+            bus: vec![0.0; all * 2 * max_block],
+            taps: vec![0.0; all * 2 * max_block],
+            taps_pre: vec![0.0; all * 2 * max_block],
+            fed: vec![false; all],
+            tapped: vec![false; all],
+            tapped_pre: vec![false; all],
+            solo_ok: vec![true; all],
+            send_ok: vec![true; all],
+            soloed: vec![false; all],
             zeros: vec![0.0; max_block],
             max_block,
             dirty: false,
-            stack: Vec::with_capacity(tracks),
-            seen: vec![false; tracks],
-            own: vec![0; tracks],
-            comp: vec![0; tracks],
+            stack: Vec::with_capacity(all),
+            seen: vec![false; all],
+            own: vec![0; all],
+            comp: vec![0; all],
             latency: 0,
-            arrive: vec![0; tracks],
+            arrive: vec![0; all],
+            rsend: vec![[false; crate::RETURNS]; returns],
+            sdelay: vec![0; all],
+            kdelay: vec![[0; 2]; all],
+            in_delay: vec![0; returns],
+            pair: vec![[0; crate::RETURNS]; returns],
         };
-        r.order.extend(0..tracks);
+        r.order.extend(0..all);
         r
+    }
+
+    fn returns(&self) -> usize {
+        self.outputs.len() - self.tracks
     }
 
     /// Whether `to` hears `from` (at any depth): following what `from` feeds (its group) and
@@ -220,26 +249,64 @@ impl Routing {
         false
     }
 
-    /// Plug-in delay compensation, after a change to the order or to a track's own latency
-    /// (`own`): how many frames each track must hold its sound back (`comp`) so that everything
-    /// meeting at a group or at the master lines up, and how late the master hears the song
-    /// (`latency`). A group hears its tracks as late as the latest of them, then adds its own.
-    /// Linear in the tracks; never allocates.
+    /// Plug-in delay compensation, after a change to the order, to a track's own latency
+    /// (`own`) or to which returns feed which (`rsend`): how many frames each track must hold
+    /// its sound back (`comp`) so that everything meeting at a group or at the master lines up,
+    /// and how late the master hears the song (`latency`). A group hears its tracks as late as
+    /// the latest of them, then adds its own. Sends leave a track after its devices, before its
+    /// compensation, and wait (`sdelay`) to reach the returns together; a return hears earlier
+    /// returns' sends as late as the latest of them (the tracks' sends wait for that at its
+    /// input, `in_delay`, and earlier returns' sends in `pair`), then adds its own, and the
+    /// master waits for the latest return too. A sidechain key waits (`kdelay`) until the track
+    /// it keys hears its own input. Linear in the tracks; never allocates.
     pub fn compensate(&mut self) {
+        let t = self.tracks;
         self.arrive.fill(0);
         let mut master = 0;
         // The order runs every track before the group it feeds.
-        for &t in &self.order {
-            let out = self.arrive[t] + self.own[t];
-            match self.outputs[t] {
+        for &v in &self.order[..t] {
+            let out = self.arrive[v] + self.own[v];
+            match self.outputs[v] {
                 Some(g) => self.arrive[g] = self.arrive[g].max(out),
                 None => master = master.max(out),
             }
         }
-        for &t in &self.order {
-            let out = self.arrive[t] + self.own[t];
-            let meet = self.outputs[t].map_or(master, |g| self.arrive[g]);
-            self.comp[t] = meet - out;
+        let sends = (0..t)
+            .map(|v| self.arrive[v] + self.own[v])
+            .max()
+            .unwrap_or(0);
+        for r in 0..self.returns() {
+            let mut at = sends;
+            for q in 0..r {
+                if self.rsend[q][r] {
+                    at = at.max(self.arrive[t + q] + self.own[t + q]);
+                }
+            }
+            self.arrive[t + r] = at;
+            self.in_delay[r] = at - sends;
+            master = master.max(at + self.own[t + r]);
+        }
+        for &v in &self.order[..t] {
+            let out = self.arrive[v] + self.own[v];
+            let meet = self.outputs[v].map_or(master, |g| self.arrive[g]);
+            self.comp[v] = meet - out;
+            self.sdelay[v] = sends - out;
+            for d in 0..2 {
+                self.kdelay[v][d] = self.keys[v][d].map_or(0, |s| {
+                    self.arrive[v].saturating_sub(self.arrive[s] + self.own[s])
+                });
+            }
+        }
+        for r in 0..self.returns() {
+            let out = self.arrive[t + r] + self.own[t + r];
+            self.comp[t + r] = master - out;
+            for q in 0..crate::RETURNS {
+                self.pair[r][q] = if q > r && q < self.returns() && self.rsend[r][q] {
+                    self.arrive[t + q] - out
+                } else {
+                    0
+                };
+            }
         }
         self.latency = master;
     }
@@ -247,14 +314,17 @@ impl Routing {
     /// Recomputes the order after a change to `outputs` or `keys`; false (and nothing changed
     /// but those) if the change made a loop.
     pub fn reorder(&mut self) -> bool {
+        let t = self.tracks;
         if !order(
-            &self.outputs,
-            &self.keys,
+            &self.outputs[..t],
+            &self.keys[..t],
             &mut self.graph,
             &mut self.scratch,
         ) {
             return false;
         }
+        // The returns come after every track, in their own order (each feeds only later ones).
+        self.scratch.extend(t..self.outputs.len());
         std::mem::swap(&mut self.order, &mut self.scratch);
         self.children.fill(0);
         self.keyed.fill(0);
@@ -277,18 +347,26 @@ impl Routing {
     }
 
     /// Recomputes who may sound from each track's solo switch: the same answer as
-    /// [`solo_reaches`] for every track, in time linear in tracks times group depth.
+    /// [`solo_reaches`] for every track, in time linear in tracks times group depth. Returns
+    /// play on while tracks are soloed (solo in place); soloing returns silences the other
+    /// returns and every track's own sound, but the tracks still feed the returns.
     pub fn update_solo(&mut self, solo: impl Fn(usize) -> bool) {
-        let n = self.soloed.len();
+        let n = self.tracks;
         for (t, s) in self.soloed.iter_mut().enumerate() {
             *s = solo(t);
         }
-        if !self.soloed.iter().any(|&s| s) {
+        let any_track = self.soloed[..n].iter().any(|&s| s);
+        let any_return = self.soloed[n..].iter().any(|&s| s);
+        if !any_track && !any_return {
             self.solo_ok.fill(true);
+            self.send_ok.fill(true);
             return;
         }
         self.solo_ok.fill(false);
         for t in 0..n {
+            if !any_track {
+                break;
+            }
             // Itself or one of its groups soloed (bounded, in case of a loop).
             let mut at = Some(t);
             for _ in 0..=n {
@@ -314,6 +392,13 @@ impl Routing {
                     }
                 }
             }
+        }
+        for t in 0..n {
+            self.send_ok[t] = !any_track || self.solo_ok[t];
+        }
+        for r in n..self.outputs.len() {
+            self.solo_ok[r] = !any_return || self.soloed[r];
+            self.send_ok[r] = true;
         }
     }
 
@@ -358,6 +443,33 @@ impl Routing {
     pub fn bus_mut(&mut self, t: usize, n: usize) -> (&mut [f32], &mut [f32]) {
         let a = self.at(t, 0);
         let (l, r) = self.bus[a..a + 2 * self.max_block].split_at_mut(self.max_block);
+        (&mut l[..n], &mut r[..n])
+    }
+
+    /// Track g's bus to add to, n frames: silence first if nothing went in yet this block.
+    pub fn feed(&mut self, g: usize, n: usize) -> (&mut [f32], &mut [f32]) {
+        let first = !self.fed[g];
+        self.fed[g] = true;
+        let (l, r) = self.bus_mut(g, n);
+        if first {
+            l.fill(0.0);
+            r.fill(0.0);
+        }
+        (l, r)
+    }
+
+    /// Track t's tap to write (before its fader if `pre`), n frames; counted as written.
+    pub fn tap_mut(&mut self, t: usize, n: usize, pre: bool) -> (&mut [f32], &mut [f32]) {
+        let a = self.at(t, 0);
+        let m = self.max_block;
+        let taps = if pre {
+            self.tapped_pre[t] = true;
+            &mut self.taps_pre
+        } else {
+            self.tapped[t] = true;
+            &mut self.taps
+        };
+        let (l, r) = taps[a..a + 2 * m].split_at_mut(m);
         (&mut l[..n], &mut r[..n])
     }
 }
@@ -439,7 +551,7 @@ mod tests {
                         assert!(at(k) < at(t));
                     }
                 }
-                let mut r = Routing::new(n, 4);
+                let mut r = Routing::new(n, 0, 4);
                 r.outputs.copy_from_slice(&outputs);
                 r.keys.copy_from_slice(&keys);
                 assert!(r.reorder());
@@ -475,7 +587,7 @@ mod tests {
     #[test]
     fn compensation_lines_up_every_path_at_its_group_and_the_master() {
         // 0 and 1 feed group 4 (0 adds 100, the group 30); 2 adds 50 to the master; 3 is dry.
-        let mut r = Routing::new(5, 8);
+        let mut r = Routing::new(5, 0, 8);
         r.outputs[0] = Some(4);
         r.outputs[1] = Some(4);
         assert!(r.reorder());
@@ -499,5 +611,41 @@ mod tests {
         r.own = vec![0; 5];
         r.compensate();
         assert_eq!((r.latency, r.comp.iter().sum::<u32>()), (0, 0));
+    }
+
+    #[test]
+    fn returns_meet_their_sends_and_the_master_meets_the_latest_return() {
+        // Tracks 0 and 1, then returns A (2) and B (3). Track 0 adds 40 and goes into group 1,
+        // which adds 10; A adds 100 and feeds B; B adds 5.
+        let mut r = Routing::new(2, 2, 8);
+        r.outputs[0] = Some(1);
+        assert!(r.reorder());
+        assert_eq!(&r.order[2..], [2, 3], "the returns run last, in order");
+        r.own = vec![40, 10, 100, 5];
+        r.rsend[0][1] = true;
+        r.compensate();
+        // Sends leave after each track's devices: 0 at 40, the group at 50; they meet at 50.
+        assert_eq!(r.sdelay[..2], [10, 0]);
+        // A hears them at 50 and leaves at 150; B waits for A: the tracks' sends 100 more.
+        assert_eq!(r.in_delay, [0, 100]);
+        assert_eq!(r.pair[0][1], 0);
+        // The master meets B at 155: the group's sound waits 105, A's 5.
+        assert_eq!(r.latency, 155);
+        assert_eq!(r.comp, [0, 105, 5, 0]);
+        // A sidechain on the group keyed by track 0 waits until the group hears its input.
+        r.keys[1] = [Some(0), None];
+        r.compensate();
+        assert_eq!(r.kdelay[1], [0, 0]);
+        r.own[0] = 0;
+        r.outputs[0] = None;
+        r.keys[1] = [None, None];
+        r.keys[0] = [Some(1), None];
+        assert!(r.reorder());
+        r.compensate();
+        assert_eq!(
+            r.kdelay[0],
+            [0, 0],
+            "a plain track hears its key as soon as it is made"
+        );
     }
 }

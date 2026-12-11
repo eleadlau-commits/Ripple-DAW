@@ -300,6 +300,11 @@ impl Delay {
         }
     }
 
+    /// The delay in use, frames.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
     /// Whether sound that went in is still to come out.
     pub fn ringing(&self) -> bool {
         self.ring > 0

@@ -178,6 +178,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
         // Two seconds of eight tracks.
         record_buffer: 16 * 48_000,
         max_latency: 0,
+        returns: ripple_engine::RETURNS,
     };
     let (engine, ctl) = new(config);
     let out = [vec![0.0; max_block as usize], vec![0.0; max_block as usize]];
@@ -630,7 +631,9 @@ pub extern "C" fn rl_master_peak(channel: u32) -> f32 {
     })
 }
 
-/// A track's send to return `to` (0 A, 1 B), as a gain.
+/// A track's send to return `to` (0 A, 1 B, ... up to 7), as a gain. Return r is track
+/// `RETURN_LANE + r` (0x1000 + r) here and in every export that takes a track; a return
+/// sends only to later returns.
 #[no_mangle]
 pub extern "C" fn rl_track_send(track: u32, to: u32, amount: f32) -> i32 {
     with(|st| {
@@ -961,6 +964,73 @@ pub extern "C" fn rl_delay(beats: f32, feedback: f32, ping_pong: u32, tone: f32)
         tone,
     };
     with(|st| send(st, Command::SetDelay(s)))
+}
+
+/// Whether a track's send to return `to` is taken before its fader (1) or after it (0).
+#[no_mangle]
+pub extern "C" fn rl_send_pre(track: u32, to: u32, pre: u32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::SetSendPre {
+                track: track as usize,
+                send: to as usize,
+                pre: pre != 0,
+            },
+        )
+    })
+}
+
+/// A return track's reverb device (track `RETURN_LANE + r`).
+#[no_mangle]
+pub extern "C" fn rl_track_reverb(
+    track: u32,
+    size: f32,
+    damp: f32,
+    width: f32,
+    predelay_ms: f32,
+) -> i32 {
+    let reverb = ReverbSettings {
+        size,
+        damp,
+        width,
+        predelay_ms,
+    };
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackReverb {
+                track: track as usize,
+                reverb,
+            },
+        )
+    })
+}
+
+/// A return track's delay device.
+#[no_mangle]
+pub extern "C" fn rl_track_delay(
+    track: u32,
+    beats: f32,
+    feedback: f32,
+    ping_pong: u32,
+    tone: f32,
+) -> i32 {
+    let delay = DelaySettings {
+        beats,
+        feedback,
+        ping_pong: ping_pong != 0,
+        tone,
+    };
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackDelay {
+                track: track as usize,
+                delay,
+            },
+        )
+    })
 }
 
 #[no_mangle]
@@ -1555,6 +1625,23 @@ mod tests {
         }
         assert!(rl_return_peak(0) > 0.0);
         assert!(rl_track_reduction(0) > 0.0);
+
+        // Return tracks by their track numbers: a pre-fader send to return F, which runs an
+        // EQ and its reverb; a return sends only forward.
+        let f = 0x1000 + 5;
+        assert_eq!(rl_track_send(0, 5, 1.0), 0);
+        assert_eq!(rl_send_pre(0, 5, 1), 0);
+        assert_eq!(rl_track_chain(f, 1 | (6 << 4), 2), 0);
+        assert_eq!(rl_track_reverb(f, 0.5, 0.5, 1.0, 0.0), 0);
+        assert_eq!(rl_track_delay(f, 0.5, 0.3, 0, 5000.0), 0);
+        assert_eq!(rl_track_gain(f, 0.8), 0);
+        assert_eq!(rl_track_send(f, 6, 0.5), 0);
+        rl_seek(0.0);
+        for _ in 0..16 {
+            rl_process(128);
+        }
+        // Its meter, read as the track it is (rl_return_peak(5) reads the same one).
+        assert!(rl_track_peak(f) > 0.0);
 
         // The master chain: EQ and glue compressor by the MASTER track number, the limiter, and
         // the loudness readouts.

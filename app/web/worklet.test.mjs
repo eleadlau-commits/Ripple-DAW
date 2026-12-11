@@ -22,7 +22,8 @@ for (let i = 0; i < 8; i++) assert.equal(p.process([], out), true);
 assert.ok(Math.abs(out[0][0][5] - 0.5) < 1e-6, `left ${out[0][0][5]}`);
 assert.equal(out[0][1][5], 0, 'hard left pan leaves the right side silent');
 const packed = p.port.posted.find((m) => m.type === 'status').s;
-const status = { position: packed[0], peaks: packed.subarray(12) };
+const HEAD = 12 + 8; // then the eight returns' meters
+const status = { position: packed[0], peaks: packed.subarray(HEAD) };
 assert.equal(status.position, 1024);
 // Handed back, it is used again: no new arrays on the audio thread.
 p.port.onmessage({ data: { type: 'status-back', s: packed } });
@@ -118,10 +119,10 @@ assert.equal(t.dropped, 0);
   for (let i = 0; i < 8; i++) { p.process([], out); for (const x of out[0][0]) peak = Math.max(peak, Math.abs(x)); }
   assert.ok(peak > 0.2, `the drum hit rendered: ${peak}`);
   const st = p.port.posted.slice(from).find((m) => m.type === 'status').s;
-  const tracks = (st.length - 12) / 3;
+  const tracks = (st.length - HEAD) / 3;
   assert.equal(tracks, 4);
-  assert.ok(st[12 + 3] > 0.2, 'track 3 metered');
-  assert.equal(st[12 + 2 * tracks + 3], 2, 'pad 1 lit');
+  assert.ok(st[HEAD + 3] > 0.2, 'track 3 metered');
+  assert.equal(st[HEAD + 2 * tracks + 3], 2, 'pad 1 lit');
   p.port.onmessage({ data: { type: 'stop' } });
   for (let i = 0; i < 40; i++) p.process([], out);
   p.port.onmessage({ data: { type: 'audition', track: 3, pitch: 37, velocity: 1 } });
@@ -137,6 +138,32 @@ assert.equal(t.dropped, 0);
   peak = 0;
   for (let i = 0; i < 4; i++) { p.process([], out); for (const x of out[0][0]) peak = Math.max(peak, Math.abs(x)); }
   assert.ok(peak > 0.2, `the sampler plays: ${peak}`);
+}
+
+// Return tracks: track 0 is silent itself but sends before its fader to return F (lane
+// 0x1000 + 5), which plays it through untouched, and after its fader to G (which hears nothing);
+// F's meter is in the status.
+{
+  const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 4, clipsPerTrack: 4 } });
+  const one = new Float32Array(48000).fill(0.5);
+  q.port.onmessage({ data: { type: 'sample', ref: 1, left: one, right: one.slice(), now: true } });
+  const sid = q.port.posted.find((m) => m.type === 'sample').id;
+  q.port.onmessage({ data: { type: 'clip', track: 0, clip: 1, sample: sid, start: 0, len: 48000 } });
+  q.port.onmessage({ data: { type: 'gain', track: 0, gain: 0 } });
+  const sends = [0, 0, 0, 0, 0, 1, 1, 0], sendsPre = [false, false, false, false, false, true, false, false];
+  q.port.onmessage({ data: { type: 'fx', track: 0, sends, sendsPre } });
+  for (const r of [5, 6]) {
+    q.port.onmessage({ data: { type: 'fx', track: 0x1000 + r, chain: [], reverb: { size: 0.5, damp: 0.5, width: 1, predelay: 0 }, delay: { beats: 1, feedback: 0, pingPong: false, tone: 8000 } } });
+    q.port.onmessage({ data: { type: 'pan', track: 0x1000 + r, pan: -1 } });
+  }
+  q.port.onmessage({ data: { type: 'play' } });
+  const o = [[new Float32Array(128), new Float32Array(128)]];
+  for (let i = 0; i < 8; i++) q.process([], o);
+  assert.ok(Math.abs(o[0][0][64] - 0.5) < 1e-6, `return F plays the pre-fader send: ${o[0][0][64]}`);
+  assert.equal(o[0][1][64], 0, 'panned hard left by the return');
+  const st = q.port.posted.filter((m) => m.type === 'status').at(-1).s;
+  assert.ok(st[12 + 5] > 0.4, 'return F metered');
+  assert.equal(st[12 + 6], 0, 'return G heard nothing: its send is after a silent fader');
 }
 
 console.log('worklet: ok');

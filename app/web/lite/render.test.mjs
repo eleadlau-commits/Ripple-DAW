@@ -74,6 +74,23 @@ test('the export runs the effects: a send to the delay echoes on the song tempo'
   assert.ok(Math.abs(left[12_050] - 0.25) < 1e-3, `echo ${left[12_050]}`);
 });
 
+test('the export renders every return as it plays: pre-fader sends, chains, returns feeding returns', async () => {
+  const { eqOf, compOf, returnsOf } = await import('../../../core/lite.js');
+  // Return C passes its sends through untouched (no devices) and sends before its fader to E,
+  // which does the same; C itself is silent. The track is silent too, sending before its fader.
+  const returns = returnsOf({ returns: [{}, {}, { chain: [], gain: 0, sends: [0, 0, 0, 0, 1], sendsPre: [false, false, false, false, true] }, { chain: [] }, { chain: [], pan: -1 }] });
+  const job = {
+    tracks: [{ lane: 0, gain: 0, pan: 0, mute: false, solo: false, sends: [0, 0, 1], sendsPre: [false, false, true], eq: eqOf(null), comp: compOf(null) }],
+    samples: [flat(100, 0.5)],
+    clips: [{ track: 0, sample: 0, start: 0, offset: 0, len: 100, gain: 1, fadeIn: 0, fadeOut: 0 }],
+    master: 1, returns, start: 0, end: 200,
+  };
+  const { left, right } = render(wasm, job);
+  assert.ok(Math.abs(left[50] - 0.5) < 1e-6, `through C into E: ${left[50]}`);
+  assert.equal(right[50], 0, 'E is panned hard left');
+  assert.equal(left[150], 0);
+});
+
 test('the export plays MIDI clips through the synth', async () => {
   const { synthOf } = await import('../../../core/lite.js');
   const job = {

@@ -2,7 +2,7 @@
 // time, then encodes it. Used by export-worker.js; plain functions so Node can test it.
 //
 // job = {
-//   tracks:  [{ lane, gain, pan, mute, solo, sends?, eq?, comp? }],
+//   tracks:  [{ lane, gain, pan, mute, solo, sends?, sendsPre?, eq?, comp? }],
 //   samples: [{ left: Float32Array, right: Float32Array }],
 //   clips:   [{ track, sample (index), start, offset, len, gain, fadeIn, fadeOut }]   frames
 //   midi:    [{ track, start, len, notes: [[start, len, pitch, velocity 0..1]] }]   frames (optional)
@@ -10,7 +10,7 @@
 //            (optional; tracks then carry instrumentKind)
 //   automation: [{ track, param (0 fader, 1 pan, 2.. sends), points: [[frame, value]] }] (optional)
 //   master:  gain, masterFx: masterOf(room) (optional: the master chain),
-//   returns: returnsOf(room) (optional), tempo: { bpm, beats, offset } (optional; the delay follows it),
+//   returns: returnsOf(room) (optional: every return track, as tracks are), tempo: { bpm, beats, offset } (optional; the delay follows it),
 //   start, end: frames to render,
 // }
 

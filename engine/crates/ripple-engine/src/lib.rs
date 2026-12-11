@@ -91,8 +91,20 @@ pub struct Recording {
 /// Ripple's one sample rate. Audio at any other rate is converted on import.
 pub const SAMPLE_RATE: u32 = 48_000;
 
-/// Return tracks: A has the reverb, B the delay. Every track has a send to each.
-pub const RETURNS: usize = 2;
+/// The most return tracks an engine has ([`Config::returns`]). Every track has a send to each,
+/// before or after its fader; a return can send to the returns after it. Return A starts with
+/// the reverb and B with the delay, as the two fixed returns of older songs had.
+pub const RETURNS: usize = 8;
+
+/// Return `r` is addressed as track `RETURN_LANE + r` in every command that names a track
+/// (its gain, pan, mute, solo, sends, devices and plug-ins), and in [`Status`].
+pub const RETURN_LANE: usize = 0x1000;
+
+/// The sends that always existed (A and B): their automation codes follow pan.
+const FIRST_SENDS: usize = 2;
+
+/// Where the automation codes of sends C onwards start: after the devices', with room for more.
+pub const MORE_SENDS_AT: usize = 128;
 
 /// Audio held in memory, planar stereo at [`SAMPLE_RATE`].
 #[derive(Debug, Default)]
@@ -164,19 +176,23 @@ pub enum Param {
     Device(params::DeviceParam),
 }
 
-/// How many parameters of a track can be automated.
-pub const PARAMS: usize = 2 + RETURNS + params::DEVICE_PARAMS;
+/// Every automation code is below this (see [`Param::index`]).
+pub const PARAMS: usize = MORE_SENDS_AT + RETURNS - FIRST_SENDS;
+
+const _: () = assert!(2 + FIRST_SENDS + params::DEVICE_PARAMS <= MORE_SENDS_AT);
 
 impl Param {
-    /// Its place in a track's automation, which is also its code across the engine's
-    /// boundaries (wasm, the desktop's messages): 0 fader, 1 pan, 2.. sends, then devices.
+    /// Its code across the engine's boundaries (wasm, the desktop's messages, saved songs):
+    /// 0 fader, 1 pan, 2 and 3 sends A and B, then the devices' parameters, then sends C
+    /// onwards from [`MORE_SENDS_AT`]. Songs saved with two returns keep their codes.
     pub fn index(self) -> Option<usize> {
         match self {
             Param::Gain => Some(0),
             Param::Pan => Some(1),
-            Param::Send(s) if s < RETURNS => Some(2 + s),
+            Param::Send(s) if s < FIRST_SENDS => Some(2 + s),
+            Param::Send(s) if s < RETURNS => Some(MORE_SENDS_AT + s - FIRST_SENDS),
             Param::Send(_) => None,
-            Param::Device(p) => Some(2 + RETURNS + p.code()),
+            Param::Device(p) => Some(2 + FIRST_SENDS + p.code()),
         }
     }
 
@@ -184,8 +200,21 @@ impl Param {
         match i {
             0 => Some(Param::Gain),
             1 => Some(Param::Pan),
-            s if s < 2 + RETURNS => Some(Param::Send(s - 2)),
-            d => params::DeviceParam::from_code(d - 2 - RETURNS).map(Param::Device),
+            s if s < 2 + FIRST_SENDS => Some(Param::Send(s - 2)),
+            s if (MORE_SENDS_AT..PARAMS).contains(&s) => {
+                Some(Param::Send(s - MORE_SENDS_AT + FIRST_SENDS))
+            }
+            d => params::DeviceParam::from_code(d - 2 - FIRST_SENDS).map(Param::Device),
+        }
+    }
+
+    /// Its place in a track's own automation slots (fader, pan, sends); devices have theirs.
+    fn slot(self) -> Option<usize> {
+        match self {
+            Param::Gain => Some(0),
+            Param::Pan => Some(1),
+            Param::Send(s) if s < RETURNS => Some(2 + s),
+            _ => None,
         }
     }
 }
@@ -289,7 +318,8 @@ pub trait Plugin: Send {
         self.set_param(id, value);
     }
     /// The frames of delay it adds (a look-ahead, a linear-phase filter), for delay
-    /// compensation. Read on the audio thread when it is installed: keep it a plain getter.
+    /// compensation. Read on the audio thread when it is installed and after
+    /// [`Command::LatencyChanged`]: keep it a plain getter.
     fn latency(&self) -> u32 {
         0
     }
@@ -503,11 +533,18 @@ pub enum Command {
     SetMetronome(bool),
     /// Frames of count-in (clicks only) before playback starts on the next `Play`. 0 for none.
     SetCountIn(u64),
-    /// How much of a track goes to a return (after its fader), as a gain.
+    /// How much of a track goes to a return, as a gain. A return sends only to later returns.
     SetTrackSend {
         track: usize,
         send: usize,
         amount: f32,
+    },
+    /// Whether a send is taken before the track's fader and pan (`pre`) or after them (the
+    /// default). Both are after its devices and its mute.
+    SetSendPre {
+        track: usize,
+        send: usize,
+        pre: bool,
     },
     SetTrackEq {
         track: usize,
@@ -561,10 +598,21 @@ pub enum Command {
         ret: usize,
         mute: bool,
     },
-    /// Return A's reverb.
+    /// Return A's reverb (as `SetTrackReverb` on it).
     SetReverb(fx::ReverbSettings),
-    /// Return B's delay.
+    /// Return B's delay (as `SetTrackDelay` on it).
     SetDelay(fx::DelaySettings),
+    /// A return track's reverb and delay devices (refused on other tracks).
+    SetTrackReverb {
+        track: usize,
+        reverb: fx::ReverbSettings,
+    },
+    SetTrackDelay {
+        track: usize,
+        delay: fx::DelaySettings,
+    },
+    /// A plug-in's latency changed (VST3's restartComponent): compensate again.
+    LatencyChanged,
     AddMidiClip {
         track: usize,
         clip: MidiClip,
@@ -683,6 +731,8 @@ pub struct Config {
     /// The most delay compensation one track can add, frames: plug-ins that add more than
     /// this in all stay that much late. Zero (the browser: no plug-ins) keeps no room for it.
     pub max_latency: usize,
+    /// How many return tracks there are (up to [`RETURNS`]); each keeps its reverb and delay.
+    pub returns: usize,
 }
 
 impl Default for Config {
@@ -694,6 +744,7 @@ impl Default for Config {
             queue: 4096,
             record_buffer: 8 * 2 * SAMPLE_RATE as usize,
             max_latency: 0,
+            returns: RETURNS,
         }
     }
 }
@@ -706,7 +757,8 @@ pub struct Status {
     /// Peak level per track since it was last read, as f32 bits.
     track_peaks: Box<[AtomicU32]>,
     master_peak: [AtomicU32; 2],
-    return_peaks: [AtomicU32; RETURNS],
+    /// How many of the track slots are tracks; return r's meters follow at `tracks + r`.
+    tracks: usize,
     /// The deepest compressor gain reduction per track since it was last read, dB as f32 bits.
     track_reduction: Box<[AtomicU32]>,
     /// The Drum Rack pads each track started since it was last read, one bit a pad.
@@ -744,15 +796,16 @@ impl Status {
         }
     }
 
-    fn new(tracks: usize) -> Self {
+    fn new(tracks: usize, returns: usize) -> Self {
+        let all = tracks + returns;
         Self {
             position: AtomicU64::new(0),
             playing: AtomicBool::new(false),
-            track_peaks: (0..tracks).map(|_| AtomicU32::new(0)).collect(),
+            track_peaks: (0..all).map(|_| AtomicU32::new(0)).collect(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
-            return_peaks: [AtomicU32::new(0), AtomicU32::new(0)],
-            track_reduction: (0..tracks).map(|_| AtomicU32::new(0)).collect(),
-            track_pads: (0..tracks).map(|_| AtomicU32::new(0)).collect(),
+            tracks,
+            track_reduction: (0..all).map(|_| AtomicU32::new(0)).collect(),
+            track_pads: (0..all).map(|_| AtomicU32::new(0)).collect(),
             refused: AtomicU64::new(0),
             latency: AtomicU32::new(0),
             leaked: AtomicU64::new(0),
@@ -784,10 +837,20 @@ impl Status {
     pub fn playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed)
     }
-    /// The track's peak level since the last call, and resets it.
+    /// Where a track's meters are: return r (`RETURN_LANE + r`) after the tracks.
+    fn slot(&self, track: usize) -> usize {
+        match track.checked_sub(RETURN_LANE) {
+            Some(r) => self.tracks + r,
+            None if track < self.tracks => track,
+            None => usize::MAX,
+        }
+    }
+
+    /// The track's peak level since the last call, and resets it (a return's at
+    /// `RETURN_LANE + r`).
     pub fn take_track_peak(&self, track: usize) -> f32 {
         self.track_peaks
-            .get(track)
+            .get(self.slot(track))
             .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
     }
     /// The master's left and right peaks since the last call, and resets them.
@@ -796,15 +859,15 @@ impl Status {
     }
     /// A return's peak level since it was last read.
     pub fn take_return_peak(&self, ret: usize) -> f32 {
-        self.return_peaks
-            .get(ret)
+        self.track_peaks
+            .get(self.tracks + ret)
             .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
     }
 
     /// How far a track's compressor turned it down since this was last read, dB (positive).
     pub fn take_track_reduction(&self, track: usize) -> f32 {
         self.track_reduction
-            .get(track)
+            .get(self.slot(track))
             .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
     }
 
@@ -812,7 +875,7 @@ impl Status {
     /// and resets them: for lighting the pads.
     pub fn take_track_pads(&self, track: usize) -> u32 {
         self.track_pads
-            .get(track)
+            .get(self.slot(track))
             .map_or(0, |p| p.swap(0, Ordering::Relaxed))
     }
 
@@ -882,6 +945,9 @@ pub struct Controller {
     record_offset: u64,
     /// The live-note queue's sending half, until [`Controller::live_input`] hands it out.
     live: Option<rtrb::Producer<LiveNote>>,
+    /// How many tracks and returns the engine has, to place `RETURN_LANE + r` after the tracks.
+    tracks: usize,
+    returns: usize,
 }
 
 /// A command the queue had no room for; try again after the next block.
@@ -917,9 +983,67 @@ impl Controller {
             }
             other => other,
         };
+        let command = self.place_returns(command);
         self.commands
             .push(command)
             .map_err(|rtrb::PushError::Full(c)| QueueFull(c))
+    }
+
+    /// Where a track named in a command is inside the engine: return r (`RETURN_LANE + r`)
+    /// after the tracks; a number past the tracks that isn't a return names nothing.
+    fn lane(&self, track: usize) -> usize {
+        match track.checked_sub(RETURN_LANE) {
+            Some(r) if r < self.returns => self.tracks + r,
+            Some(_) => usize::MAX,
+            None if track < self.tracks => track,
+            None => usize::MAX,
+        }
+    }
+
+    fn place_returns(&self, mut command: Command) -> Command {
+        use Command as C;
+        match &mut command {
+            C::SetTrackGain { track, .. }
+            | C::SetTrackPan { track, .. }
+            | C::SetTrackMute { track, .. }
+            | C::SetTrackSolo { track, .. }
+            | C::AddClip { track, .. }
+            | C::RemoveClip { track, .. }
+            | C::MoveClip { track, .. }
+            | C::SetTrackInput { track, .. }
+            | C::SetTrackArm { track, .. }
+            | C::SetTrackMonitor { track, .. }
+            | C::SetTrackSend { track, .. }
+            | C::SetSendPre { track, .. }
+            | C::SetTrackEq { track, .. }
+            | C::SetTrackComp { track, .. }
+            | C::SetTrackSaturator { track, .. }
+            | C::SetTrackGate { track, .. }
+            | C::SetTrackUtility { track, .. }
+            | C::SetTrackOutput { track, .. }
+            | C::SetSidechain { track, .. }
+            | C::SetTrackChain { track, .. }
+            | C::SetTrackReverb { track, .. }
+            | C::SetTrackDelay { track, .. }
+            | C::AddMidiClip { track, .. }
+            | C::RemoveMidiClip { track, .. }
+            | C::MoveMidiClip { track, .. }
+            | C::SetInstrument { track, .. }
+            | C::NoteOn { track, .. }
+            | C::Launch { track, .. }
+            | C::SetPluginAutomation { track, .. }
+            | C::SetPlugin { track, .. }
+            | C::NoteOff { track, .. }
+            | C::SetInstrumentKind { track, .. }
+            | C::SetSampler { track, .. }
+            | C::SetSamplerSample { track, .. }
+            | C::SetDrumPad { track, .. }
+            | C::SetDrumPadSample { track, .. }
+            | C::Audition { track, .. }
+            | C::SetAutomation { track, .. } => *track = self.lane(*track),
+            _ => {}
+        }
+        command
     }
 
     /// Frees the audio the engine has let go of and gathers recorded audio. Call it regularly,
@@ -1022,6 +1146,22 @@ struct Track {
     sends: [f32; RETURNS],
     /// The send gains in use at the end of the last block.
     send_current: [f32; RETURNS],
+    /// Which sends are taken before the fader.
+    send_pre: [bool; RETURNS],
+    /// One past the highest send ever turned up or automated: the block looks no further.
+    /// It only grows, so a send turned down still ramps out.
+    send_hi: usize,
+    /// The fader's left and right gains as post-fader sends last used them (the same as
+    /// `current` unless a soloed return silences the track's own sound).
+    fader_current: [f32; 2],
+    /// Holds its sends back so they reach the returns with every other track's.
+    send_delay: dsp::Delay,
+    /// Holds its sidechain keys back to line up with what it hears.
+    key_delay: [dsp::Delay; 2],
+    /// A return track's reverb, delay and input delays (boxed: big, and only returns have one).
+    fx: Option<Box<ReturnFx>>,
+    /// A return: frames since anything was last sent to it; past its effects' tails it rests.
+    idle: u64,
     midi: Vec<MidiClip>,
     instrument: bool,
     synth: synth::Synth,
@@ -1041,7 +1181,7 @@ struct Track {
     live: Vec<NoteEvent>,
     /// Timed live notes ([`LiveNote`]): the engine clock's frame each is heard on.
     timed: Vec<(u64, NoteEvent)>,
-    /// Automation, by `Param::index`.
+    /// Automation of the fader, pan and sends, by `Param::slot`.
     auto: [Option<Arc<Envelope>>; 2 + RETURNS],
     /// The devices' automation, by `DeviceParam::code` (boxed: cold).
     device_auto: Box<[Option<Arc<Envelope>>; params::DEVICE_PARAMS]>,
@@ -1058,24 +1198,37 @@ struct Track {
     plugin_auto_count: u32,
 }
 
-/// A return track: what the sends feed, through its effect, to the master.
-#[derive(Debug, Clone, Copy)]
-struct Return {
-    gain: f32,
-    pan: f32,
-    mute: bool,
-    current: [f32; 2],
-    /// Frames since anything was last sent to it; past its effect's tail it is skipped.
-    idle: u64,
+/// What a return track has that other tracks don't: the built-in reverb and delay, and the
+/// delays that line up what reaches it from tracks and from earlier returns.
+struct ReturnFx {
+    reverb: fx::Reverb,
+    delay: fx::Delay,
+    /// Holds the tracks' sends back to meet earlier returns' sends.
+    input: dsp::Delay,
+    /// Holds its own send to each later return back.
+    pair: [dsp::Delay; RETURNS],
+}
+
+impl ReturnFx {
+    fn new(max_latency: usize) -> Self {
+        Self {
+            reverb: fx::Reverb::new(),
+            delay: fx::Delay::new(),
+            input: dsp::Delay::new(max_latency),
+            pair: std::array::from_fn(|_| dsp::Delay::new(max_latency)),
+        }
+    }
 }
 
 impl Track {
     /// Runs its devices, in the chain's order, over its sound; `comp_key` and `gate_key` are
     /// what their sidechains hear this block.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn run_chain(
         &mut self,
         transport: &Transport,
+        beat: f64,
         sl: &mut [f32],
         sr: &mut [f32],
         comp_key: Option<(&[f32], &[f32])>,
@@ -1093,11 +1246,34 @@ impl Track {
                 devices::Device::Saturator => self.saturator.process(sl, sr),
                 devices::Device::Gate => self.gate.process(sl, sr, gate_key),
                 devices::Device::Utility => self.utility.process(sl, sr),
+                devices::Device::Reverb => {
+                    if let Some(fx) = &mut self.fx {
+                        fx.reverb.process(sl, sr);
+                    }
+                }
+                devices::Device::Delay => {
+                    if let Some(fx) = &mut self.fx {
+                        fx.delay.process(sl, sr, beat);
+                    }
+                }
             }
         }
         if !self.chain.has(devices::Device::Comp) {
             self.comp.reduction = 0.0;
         }
+    }
+
+    /// A return: whether its reverb or delay still rings, `n` frames into a block (`idle`
+    /// counts the frames since anything was sent to it).
+    fn fx_ringing(&self, beat: f64, n: usize) -> bool {
+        let Some(fx) = &self.fx else {
+            return false;
+        };
+        let rings = |d: devices::Device, tail: u64| {
+            self.chain.has(d) && self.idle <= tail.saturating_add(n as u64)
+        };
+        rings(devices::Device::Reverb, fx.reverb.tail())
+            || rings(devices::Device::Delay, fx.delay.tail(beat))
     }
 
     /// The frames its own plug-ins add: its instrument's and, while the chain runs them,
@@ -1237,11 +1413,11 @@ pub struct Engine {
     tracks: Vec<Track>,
     routing: routing::Routing,
     scratch: [Vec<f32>; 2],
-    returns: [Return; RETURNS],
-    /// What the sends add up to, per return, for one block.
-    bus: [[Vec<f32>; 2]; RETURNS],
-    reverb: fx::Reverb,
-    delay: fx::Delay,
+    /// A track's sound for its sends (before its fader), and the same after its fader.
+    send_buf: [Vec<f32>; 2],
+    post_buf: [Vec<f32>; 2],
+    /// A track's sidechain keys while they are held back.
+    key_buf: [[Vec<f32>; 2]; 2],
     events: Vec<NoteEvent>,
     /// Whether the last block rolled: when it stops, held notes are let go.
     was_rolling: bool,
@@ -1278,13 +1454,18 @@ pub fn new(config: Config) -> (Engine, Controller) {
     // Room for every clip the engine can hold, plus a queue's worth in flight.
     let (ret_tx, ret_rx) =
         rtrb::RingBuffer::new(2 * config.tracks * config.clips_per_track + config.queue);
-    let status = Arc::new(Status::new(config.tracks));
+    let config = Config {
+        returns: config.returns.min(RETURNS),
+        ..config
+    };
+    let all = config.tracks + config.returns;
+    let status = Arc::new(Status::new(config.tracks, config.returns));
     let (chunk_tx, chunk_rx) =
         rtrb::RingBuffer::new(config.record_buffer / config.max_block.max(1) + config.tracks * 4);
     let (data_tx, data_rx) = rtrb::RingBuffer::new(config.record_buffer * 2);
     let (live_tx, live_rx) = rtrb::RingBuffer::new(LIVE_QUEUE);
-    let tracks = (0..config.tracks)
-        .map(|_| Track {
+    let tracks = (0..all)
+        .map(|i| Track {
             gain: 1.0,
             pan: 0.0,
             mute: false,
@@ -1299,9 +1480,31 @@ pub fn new(config: Config) -> (Engine, Controller) {
             saturator: devices::Saturator::default(),
             gate: devices::Gate::default(),
             utility: devices::Utility::default(),
-            chain: devices::Chain::default(),
+            chain: match i.checked_sub(config.tracks) {
+                // Returns A, B, C...: reverb, delay, reverb..., as the two fixed returns were.
+                Some(r) => devices::Chain::new(&[
+                    devices::Device::Plugins,
+                    if r % 2 == 0 {
+                        devices::Device::Reverb
+                    } else {
+                        devices::Device::Delay
+                    },
+                ])
+                .expect("a valid chain"),
+                None => devices::Chain::default(),
+            },
             sends: [0.0; RETURNS],
             send_current: [0.0; RETURNS],
+            send_hi: 0,
+            send_pre: [false; RETURNS],
+            fader_current: [0.0; 2],
+            send_delay: dsp::Delay::new(config.max_latency),
+            key_delay: [
+                dsp::Delay::new(config.max_latency),
+                dsp::Delay::new(config.max_latency),
+            ],
+            fx: (i >= config.tracks).then(|| Box::new(ReturnFx::new(config.max_latency))),
+            idle: u64::MAX / 2,
             midi: Vec::with_capacity(config.clips_per_track),
             instrument: false,
             synth: synth::Synth::default(),
@@ -1324,26 +1527,18 @@ pub fn new(config: Config) -> (Engine, Controller) {
             session: Default::default(),
         })
         .collect();
-    let ret = Return {
-        gain: 1.0,
-        pan: 0.0,
-        mute: false,
-        current: [0.0, 0.0],
-        idle: u64::MAX / 2,
-    };
-    let bus = || [vec![0.0; config.max_block], vec![0.0; config.max_block]];
+    let buf = || [vec![0.0; config.max_block], vec![0.0; config.max_block]];
     let engine = Engine {
         config,
         commands: cmd_rx,
         returned: ret_tx,
         status: status.clone(),
         tracks,
-        routing: routing::Routing::new(config.tracks, config.max_block),
-        scratch: [vec![0.0; config.max_block], vec![0.0; config.max_block]],
-        returns: [ret; RETURNS],
-        bus: [bus(), bus()],
-        reverb: fx::Reverb::new(),
-        delay: fx::Delay::new(),
+        routing: routing::Routing::new(config.tracks, config.returns, config.max_block),
+        scratch: buf(),
+        send_buf: buf(),
+        post_buf: buf(),
+        key_buf: [buf(), buf()],
         events: Vec::with_capacity(EVENTS),
         was_rolling: false,
         pdc_dirty: false,
@@ -1379,6 +1574,8 @@ pub fn new(config: Config) -> (Engine, Controller) {
             finished: Vec::new(),
             record_offset: 0,
             live: Some(live_tx),
+            tracks: config.tracks,
+            returns: config.returns,
         },
     )
 }
@@ -1551,6 +1748,15 @@ impl Engine {
         self.routing.update_solo(|t| tracks[t].solo);
     }
 
+    /// Return `r`'s track.
+    fn return_mut(&mut self, r: usize) -> Option<&mut Track> {
+        if r < self.config.returns {
+            self.tracks.get_mut(self.config.tracks + r)
+        } else {
+            None
+        }
+    }
+
     fn refuse(&self) {
         self.status.refused.fetch_add(1, Ordering::Relaxed);
     }
@@ -1595,7 +1801,8 @@ impl Engine {
                     None => self.refuse(),
                 },
                 Command::SetTrackOutput { track, output } => {
-                    let n = self.tracks.len();
+                    // Only tracks route; returns go to the master.
+                    let n = self.config.tracks;
                     let fits = track < n && output.is_none_or(|g| g < n && g != track);
                     let was = self.routing.outputs.get(track).copied();
                     match (fits, was) {
@@ -1617,7 +1824,7 @@ impl Engine {
                     source,
                     pre,
                 } => {
-                    let n = self.tracks.len();
+                    let n = self.config.tracks;
                     let slot = match device {
                         devices::Device::Comp => Some(0),
                         devices::Device::Gate => Some(1),
@@ -1698,8 +1905,30 @@ impl Engine {
                     track,
                     send,
                     amount,
-                } => match self.tracks.get_mut(track) {
-                    Some(t) if send < RETURNS => t.sends[send] = amount.max(0.0),
+                } => {
+                    let returns = self.config.returns;
+                    // A return sends only to the returns after it.
+                    let is_return = track >= self.config.tracks;
+                    let first = if is_return {
+                        track - self.config.tracks + 1
+                    } else {
+                        0
+                    };
+                    match self.tracks.get_mut(track) {
+                        Some(t) if send < returns && (!is_return || send >= first) => {
+                            let amount = amount.max(0.0);
+                            // A return feeding another changes what compensation must meet.
+                            self.pdc_dirty |= is_return && (t.sends[send] > 0.0) != (amount > 0.0);
+                            t.sends[send] = amount;
+                            if amount > 0.0 {
+                                t.send_hi = t.send_hi.max(send + 1);
+                            }
+                        }
+                        _ => self.refuse(),
+                    }
+                }
+                Command::SetSendPre { track, send, pre } => match self.tracks.get_mut(track) {
+                    Some(t) if send < self.config.returns => t.send_pre[send] = pre,
                     _ => self.refuse(),
                 },
                 Command::SetTrackEq { track, eq } => match self.tracks.get_mut(track) {
@@ -1756,20 +1985,39 @@ impl Engine {
                     }
                     None => self.refuse(),
                 },
-                Command::SetReturnGain { ret, gain } => match self.returns.get_mut(ret) {
+                Command::SetReturnGain { ret, gain } => match self.return_mut(ret) {
                     Some(r) => r.gain = gain.max(0.0),
                     None => self.refuse(),
                 },
-                Command::SetReturnPan { ret, pan } => match self.returns.get_mut(ret) {
+                Command::SetReturnPan { ret, pan } => match self.return_mut(ret) {
                     Some(r) => r.pan = pan.clamp(-1.0, 1.0),
                     None => self.refuse(),
                 },
-                Command::SetReturnMute { ret, mute } => match self.returns.get_mut(ret) {
+                Command::SetReturnMute { ret, mute } => match self.return_mut(ret) {
                     Some(r) => r.mute = mute,
                     None => self.refuse(),
                 },
-                Command::SetReverb(s) => self.reverb.set(&s),
-                Command::SetDelay(s) => self.delay.set(&s),
+                Command::SetReverb(s) => match self.return_mut(0).and_then(|t| t.fx.as_mut()) {
+                    Some(fx) => fx.reverb.set(&s),
+                    None => self.refuse(),
+                },
+                Command::SetDelay(s) => match self.return_mut(1).and_then(|t| t.fx.as_mut()) {
+                    Some(fx) => fx.delay.set(&s),
+                    None => self.refuse(),
+                },
+                Command::SetTrackReverb { track, reverb } => {
+                    match self.tracks.get_mut(track).and_then(|t| t.fx.as_mut()) {
+                        Some(fx) => fx.reverb.set(&reverb),
+                        None => self.refuse(),
+                    }
+                }
+                Command::SetTrackDelay { track, delay } => {
+                    match self.tracks.get_mut(track).and_then(|t| t.fx.as_mut()) {
+                        Some(fx) => fx.delay.set(&delay),
+                        None => self.refuse(),
+                    }
+                }
+                Command::LatencyChanged => self.pdc_dirty = true,
                 Command::AddMidiClip { track, clip } => {
                     let room = self
                         .tracks
@@ -2026,15 +2274,26 @@ impl Engine {
                     param,
                     envelope,
                 } => {
-                    let place = param
-                        .index()
-                        .and_then(|i| Some((self.tracks.get_mut(track)?, i)));
+                    let returns = self.config.returns;
+                    let is_return = track >= self.config.tracks;
+                    let exists = match param {
+                        Param::Send(s) => s < returns,
+                        _ => param.index().is_some(),
+                    };
+                    let place = self.tracks.get_mut(track).filter(|_| exists);
                     match place {
-                        Some((t, i)) => {
-                            let place = match i.checked_sub(2 + RETURNS) {
-                                Some(d) => &mut t.device_auto[d],
-                                None => &mut t.auto[i],
+                        Some(t) => {
+                            let place = match param {
+                                Param::Device(d) => &mut t.device_auto[d.code()],
+                                p => &mut t.auto[p.slot().unwrap_or(0)],
                             };
+                            // A return's automated send may feed a later return.
+                            if let Param::Send(s) = param {
+                                self.pdc_dirty |= is_return;
+                                if envelope.is_some() {
+                                    t.send_hi = t.send_hi.max(s + 1);
+                                }
+                            }
                             let old = std::mem::replace(place, envelope);
                             if matches!(param, Param::Device(_)) {
                                 t.device_autos =
@@ -2074,12 +2333,30 @@ impl Engine {
         }
         if self.pdc_dirty {
             self.pdc_dirty = false;
+            let nt = self.config.tracks;
+            let rt = &mut self.routing;
             for (t, track) in self.tracks.iter().enumerate() {
-                self.routing.own[t] = track.latency();
+                rt.own[t] = track.latency();
             }
-            self.routing.compensate();
+            for (q, edges) in rt.rsend.iter_mut().enumerate() {
+                let ret = &self.tracks[nt + q];
+                for (r, e) in edges.iter_mut().enumerate() {
+                    *e = r > q && (ret.sends[r] > 0.0 || ret.auto[2 + r].is_some());
+                }
+            }
+            rt.compensate();
             for (t, track) in self.tracks.iter_mut().enumerate() {
-                track.pdc.set(self.routing.comp[t] as usize);
+                track.pdc.set(rt.comp[t] as usize);
+                track.send_delay.set(rt.sdelay[t] as usize);
+                for d in 0..2 {
+                    track.key_delay[d].set(rt.kdelay[t][d] as usize);
+                }
+                if let (Some(fx), Some(r)) = (&mut track.fx, t.checked_sub(nt)) {
+                    fx.input.set(rt.in_delay[r] as usize);
+                    for (q, delay) in fx.pair.iter_mut().enumerate() {
+                        delay.set(rt.pair[r][q] as usize);
+                    }
+                }
             }
             self.status
                 .latency
@@ -2149,11 +2426,13 @@ impl Engine {
 
         let [sl, sr] = &mut self.scratch;
         let (sl, sr) = (&mut sl[..n], &mut sr[..n]);
-        for [bl, br] in self.bus.iter_mut() {
-            bl[..n].fill(0.0);
-            br[..n].fill(0.0);
-        }
-        let mut sent = [false; RETURNS];
+        let [sbl, sbr] = &mut self.send_buf;
+        let (sbl, sbr) = (&mut sbl[..n], &mut sbr[..n]);
+        let [pbl, pbr] = &mut self.post_buf;
+        let (pbl, pbr) = (&mut pbl[..n], &mut pbr[..n]);
+        let nt = self.config.tracks;
+        let returns = self.config.returns;
+        let beat = self.tempo.beat;
         let rt = &mut self.routing;
         rt.fed.fill(false);
         rt.tapped.fill(false);
@@ -2167,9 +2446,25 @@ impl Engine {
         };
         for oi in 0..rt.order.len() {
             let ti = rt.order[oi];
+            let ret = ti.checked_sub(nt);
+            if oi == nt {
+                // Every track has run: the tracks' sends wait at each return's input to meet
+                // earlier returns' sends (delay compensation).
+                for r in 0..returns {
+                    let Some(fx) = self.tracks[nt + r].fx.as_deref_mut() else {
+                        continue;
+                    };
+                    let fed = rt.fed[nt + r];
+                    if fx.input.len() > 0 && (fed || fx.input.ringing()) {
+                        let (bl, br) = rt.feed(nt + r, n);
+                        fx.input.process(bl, br, fed);
+                    }
+                }
+            }
             let track = &mut self.tracks[ti];
-            let allowed = !track.mute && rt.solo_ok[ti];
-            let group = rt.children[ti] > 0;
+            let dry_ok = !track.mute && rt.solo_ok[ti];
+            let send_ok = !track.mute && rt.send_ok[ti];
+            let group = rt.children[ti] > 0 || ret.is_some();
             let fed = group && rt.fed[ti];
             let monitoring = track.monitoring();
             let ringing = track.instrument
@@ -2177,35 +2472,80 @@ impl Engine {
                     Some(p) => p.sounding(),
                     None => track.builtin_active(),
                 };
-            let audible = allowed && (rolling || monitoring || ringing || fed);
+            // A return's reverb and delay ring on after what was sent to it stops.
+            let tail = match ret {
+                Some(_) => {
+                    track.idle = if fed {
+                        0
+                    } else {
+                        track.idle.saturating_add(n as u64)
+                    };
+                    track.fx_ringing(beat, n)
+                }
+                None => false,
+            };
+            // A return is always there to be heard; a track while it plays or sounds.
+            let active = ret.is_some() || rolling || monitoring || ringing || fed;
             // Automation, read where the block ends: the ramps below run from its value at the
             // block's start, so a straight line is followed exactly.
             let end = from + n as u64;
             let auto = |i: usize| track.auto[i].as_ref().and_then(|e| e.at(end));
             let gain = auto(0).map_or(track.gain, |g| g.max(0.0));
             let pan = auto(1).map_or(track.pan, |p| p.clamp(-1.0, 1.0));
-            let mut sends = track.sends;
-            for (s, v) in sends.iter_mut().enumerate() {
-                if let Some(a) = auto(2 + s) {
-                    *v = a.max(0.0);
+            let fader = if active && (dry_ok || send_ok) {
+                pan_gains(gain, pan)
+            } else {
+                [0.0, 0.0]
+            };
+            let target = if dry_ok { fader } else { [0.0, 0.0] };
+            let send_fader = if send_ok { fader } else { [0.0, 0.0] };
+            let hi = track.send_hi.min(returns);
+            let mut send_target = [0.0; RETURNS];
+            let mut sending = false;
+            if send_ok && active {
+                // A return sends only to later returns.
+                for s in ret.map_or(0, |r| r + 1)..hi {
+                    let v = auto(2 + s).map_or(track.sends[s], |a| a.max(0.0));
+                    send_target[s] = v;
+                    sending |= v != 0.0;
                 }
+            }
+            sending |= track.send_current[..hi].iter().any(|&v| v != 0.0);
+            // A return nothing reaches, with no tail, no plug-ins and nothing held back, rests
+            // at once, its fader and sends where they will start from when it next sounds.
+            if ret.is_some()
+                && !fed
+                && !tail
+                && !track.pdc.ringing()
+                && !track.inserts.iter().any(Option::is_some)
+            {
+                track.current = target;
+                track.fader_current = send_fader;
+                track.send_current = send_target;
+                continue;
             }
             // Device and plug-in automation, out of line: most tracks have none.
             if track.device_autos > 0 || track.devices_dirty || track.plugin_auto_count > 0 {
                 track.automate_devices(from, n);
             }
-            let target = if audible {
-                pan_gains(gain, pan)
-            } else {
-                [0.0, 0.0]
-            };
-            let send_target = if audible { sends } else { [0.0; RETURNS] };
             // A track that keys another before its fader still runs while muted or soloed away.
             let pre_keying = rt.keyed_pre[ti] > 0 && (rolling || monitoring || ringing || fed);
-            if track.current == [0.0, 0.0] && target == [0.0, 0.0] && !pre_keying {
+            let inserts = track.chain.has(devices::Device::Plugins)
+                && track.inserts.iter().any(Option::is_some);
+            let holding = track.pdc.ringing() || track.send_delay.ringing();
+            let resting = match ret {
+                // A return with nothing coming in, no tail and no plug-ins has nothing to make.
+                Some(_) => !fed && !tail && !inserts && !holding,
+                None => track.current == [0.0, 0.0] && target == [0.0, 0.0] && !sending,
+            };
+            if resting && !pre_keying {
+                track.current = target;
+                track.fader_current = send_fader;
                 track.send_current = send_target;
-                if track.pdc.ringing() {
-                    track.pdc.forget(); // its held-back tail is not to be heard later
+                if holding {
+                    // Its held-back tail is not to be heard later.
+                    track.pdc.forget();
+                    track.send_delay.forget();
                 }
                 continue;
             }
@@ -2213,7 +2553,7 @@ impl Engine {
             sr.fill(0.0);
             let mut any = false;
             // Clips sound while playing, and for the one block a stopped track ramps out in.
-            if rolling || !monitoring {
+            if ret.is_none() && (rolling || !monitoring) {
                 if !track.session.active {
                     // Up to the frame the session takes over, if it does this block.
                     let upto = if rolling {
@@ -2300,7 +2640,7 @@ impl Engine {
                     any = true;
                 }
             }
-            // A group plays what its tracks sent it.
+            // A group plays what its tracks sent it, a return what was sent to it.
             if fed {
                 let (bl, br) = rt.bus_mut(ti, n);
                 dsp::add(bl, sl);
@@ -2308,72 +2648,140 @@ impl Engine {
                 any = true;
             }
             // Effects keep running while the track is heard, so their tails ring out.
-            any |= track.chain.has(devices::Device::Plugins)
-                && track.inserts.iter().any(Option::is_some);
-            // A sidechain hears its source's sound this block, or silence if it made none.
-            let (keys, pre) = (rt.keys[ti], rt.pre[ti]);
-            let key_of = |d: usize| keys[d].map(|s| rt.tap(s, n, pre[d]));
+            any |= inserts || tail;
             // What it holds back for delay compensation still comes out after its sound stops.
-            let flushing = !any && track.pdc.ringing();
+            let flushing = !any && holding;
             let peak = if any || flushing {
                 if any {
-                    track.run_chain(&transport, sl, sr, key_of(0), key_of(1));
+                    // A sidechain hears its source's sound this block (silence if it made
+                    // none), held back to line up with what this track hears.
+                    let (keys, pre, kd) = (rt.keys[ti], rt.pre[ti], rt.kdelay[ti]);
+                    let mut key = [None, None];
+                    for (d, (kb, delay)) in self
+                        .key_buf
+                        .iter_mut()
+                        .zip(track.key_delay.iter_mut())
+                        .enumerate()
+                    {
+                        let Some(s) = keys[d] else { continue };
+                        let (l, r) = rt.tap(s, n, pre[d]);
+                        key[d] = Some(if kd[d] == 0 {
+                            (l, r)
+                        } else {
+                            let [kl, kr] = kb;
+                            kl[..n].copy_from_slice(l);
+                            kr[..n].copy_from_slice(r);
+                            delay.process(&mut kl[..n], &mut kr[..n], true);
+                            (&kl[..n], &kr[..n])
+                        });
+                    }
+                    track.run_chain(&transport, beat, sl, sr, key[0], key[1]);
                     // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
                     raise_peak(&self.status.track_reduction[ti], 0.0 - track.comp.reduction);
                 }
-                track.pdc.process(sl, sr, any);
+                // Taps for the tracks it keys: after its devices, before its compensation
+                // delay, so they reach the keyed tracks on time.
                 if pre_keying {
                     rt.set_tap(ti, sl, sr, true);
                 }
-                let sending =
-                    (0..RETURNS).any(|r| track.send_current[r] != 0.0 || send_target[r] != 0.0);
-                let keying = rt.keyed[ti] > 0;
-                // Where it goes: its group's bus, or the master.
-                let output = rt.outputs[ti];
-                if let Some(g) = output {
-                    if !rt.fed[g] {
-                        // The first track into this group this block: start from silence.
-                        let (bl, br) = rt.bus_mut(g, n);
-                        bl.fill(0.0);
-                        br.fill(0.0);
-                        rt.fed[g] = true;
+                if rt.keyed[ti] > 0 {
+                    let (kl, kr) = rt.tap_mut(ti, n, false);
+                    kl.copy_from_slice(sl);
+                    kr.copy_from_slice(sr);
+                    dsp::ramp_pair_in_place(kl, kr, track.current, target);
+                }
+                // Sends: a return's go to later returns; a track's wait to meet every other
+                // track's at the returns, which is often just what its own compensation does.
+                let split = sending && (ret.is_some() || rt.sdelay[ti] != rt.comp[ti]);
+                if split {
+                    sbl.copy_from_slice(sl);
+                    sbr.copy_from_slice(sr);
+                    if ret.is_none() {
+                        track.send_delay.process(sbl, sbr, any);
                     }
                 }
-                if sending || keying {
-                    // Post-fader sends: the faded signal goes to the output and to each send.
-                    let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
-                    if keying {
-                        rt.set_tap(ti, sl, sr, false);
+                track.pdc.process(sl, sr, any);
+                let used = |s: usize| track.send_current[s] != 0.0 || send_target[s] != 0.0;
+                let pre_sends = sending && (0..hi).any(|s| track.send_pre[s] && used(s));
+                let post_sends = sending && (0..hi).any(|s| !track.send_pre[s] && used(s));
+                let same_fader = target == send_fader && track.current == track.fader_current;
+                let copied = sending && !split && (pre_sends || !same_fader);
+                if copied {
+                    sbl.copy_from_slice(sl);
+                    sbr.copy_from_slice(sr);
+                }
+                // Post-fader sends straight from its faded sound, when that is what they need.
+                let from_dry = sending && !split && !copied;
+                // Where it goes: its group's bus, or the master.
+                let p = match rt.outputs[ti] {
+                    Some(g) if from_dry => {
+                        let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
+                        let (bl, br) = rt.feed(g, n);
+                        dsp::add(sl, bl);
+                        dsp::add(sr, br);
+                        p
                     }
-                    match output {
-                        Some(g) => {
-                            let (bl, br) = rt.bus_mut(g, n);
-                            dsp::add(sl, bl);
-                            dsp::add(sr, br);
+                    Some(g) => {
+                        let (bl, br) = rt.feed(g, n);
+                        dsp::apply_ramp_add(sl, sr, track.current, target, bl, br)
+                    }
+                    None if from_dry => {
+                        let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
+                        dsp::add(sl, left);
+                        dsp::add(sr, right);
+                        p
+                    }
+                    None => dsp::apply_ramp_add(sl, sr, track.current, target, left, right),
+                };
+                if post_sends && !from_dry {
+                    pbl.copy_from_slice(sbl);
+                    pbr.copy_from_slice(sbr);
+                    dsp::ramp_pair_in_place(pbl, pbr, track.fader_current, send_fader);
+                }
+                for s in 0..hi {
+                    if !sending {
+                        break;
+                    }
+                    let (a, b) = (track.send_current[s], send_target[s]);
+                    if a == 0.0 && b == 0.0 {
+                        continue;
+                    }
+                    let (srl, srr): (&[f32], &[f32]) = if track.send_pre[s] {
+                        (sbl, sbr)
+                    } else if from_dry {
+                        (sl, sr)
+                    } else {
+                        (pbl, pbr)
+                    };
+                    let delayed = match (ret, &mut track.fx) {
+                        (Some(r), Some(fx)) if rt.pair[r][s] > 0 => Some(&mut fx.pair[s]),
+                        _ => None,
+                    };
+                    match delayed {
+                        Some(delay) => {
+                            // A return's send waits to meet the later return's input.
+                            let [kl, kr] = &mut self.key_buf[0];
+                            let (kl, kr) = (&mut kl[..n], &mut kr[..n]);
+                            kl.fill(0.0);
+                            kr.fill(0.0);
+                            dsp::apply_ramp_add(srl, srr, [a, a], [b, b], kl, kr);
+                            delay.process(kl, kr, true);
+                            let (bl, br) = rt.feed(nt + s, n);
+                            dsp::add(kl, bl);
+                            dsp::add(kr, br);
                         }
                         None => {
-                            dsp::add(sl, left);
-                            dsp::add(sr, right);
+                            let (bl, br) = rt.feed(nt + s, n);
+                            dsp::apply_ramp_add(srl, srr, [a, a], [b, b], bl, br);
                         }
                     }
-                    for (r, [bl, br]) in self.bus.iter_mut().enumerate() {
-                        let (a, b) = (track.send_current[r], send_target[r]);
-                        if a != 0.0 || b != 0.0 {
-                            dsp::apply_ramp_add(sl, sr, [a, a], [b, b], &mut bl[..n], &mut br[..n]);
-                            sent[r] = true;
-                        }
-                    }
-                    p
-                } else if let Some(g) = output {
-                    let (bl, br) = rt.bus_mut(g, n);
-                    dsp::apply_ramp_add(sl, sr, track.current, target, bl, br)
-                } else {
-                    dsp::apply_ramp_add(sl, sr, track.current, target, left, right)
                 }
+                p
             } else {
                 0.0
             };
             track.current = target;
+            track.fader_current = send_fader;
             track.send_current = send_target;
             raise_peak(&self.status.track_peaks[ti], peak);
         }
@@ -2395,40 +2803,6 @@ impl Engine {
                     self.discard(Garbage::Session(old));
                 }
             }
-        }
-
-        // Returns: each runs its effect while something is sent to it or its tail still sounds.
-        let beat = self.tempo.beat;
-        for (r, ret) in self.returns.iter_mut().enumerate() {
-            let target = if ret.mute {
-                [0.0, 0.0]
-            } else {
-                pan_gains(ret.gain, ret.pan)
-            };
-            ret.idle = if sent[r] {
-                0
-            } else {
-                ret.idle.saturating_add(n as u64)
-            };
-            let tail = if r == 0 {
-                self.reverb.tail()
-            } else {
-                self.delay.tail(beat)
-            };
-            if ret.idle > tail + n as u64 {
-                ret.current = target;
-                continue;
-            }
-            let [bl, br] = &mut self.bus[r];
-            let (bl, br) = (&mut bl[..n], &mut br[..n]);
-            if r == 0 {
-                self.reverb.process(bl, br);
-            } else {
-                self.delay.process(bl, br, beat);
-            }
-            let peak = dsp::apply_ramp_add(bl, br, ret.current, target, left, right);
-            ret.current = target;
-            raise_peak(&self.status.return_peaks[r], peak);
         }
 
         // Reduced latency while anything monitors: no look-ahead delay on what's heard live.

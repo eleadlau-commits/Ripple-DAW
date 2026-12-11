@@ -66,7 +66,7 @@ class RippleEngine extends AudioWorkletProcessor {
         // blocks to copy in).
         if (m.left.length <= CHUNK || m.now) while (this.imports.length) this.importSlice();
         break;
-      case 'status-back': if (m.s?.length === 12 + 3 * this.tracks && (this.statusPool ||= []).length < 4) this.statusPool.push(m.s); break;
+      case 'status-back': if (m.s?.length === HEAD + 3 * this.tracks && (this.statusPool ||= []).length < 4) this.statusPool.push(m.s); break;
       case 'scope': {
         // The page's own buffer comes and goes back, so this makes no garbage.
         m.buf.set(this.view(w.rl_scope_ptr(), m.buf.length));
@@ -154,21 +154,23 @@ class RippleEngine extends AudioWorkletProcessor {
 }
 
 // The status, packed in one Float64Array the page hands back ('status-back'), so the audio
-// thread makes no arrays: [position, master L, master R, counting, seq, return A, return B,
-// glue reduction, limiter reduction, momentary, short-term, integrated, peaks…, reductions…,
-// Drum Rack pads hit (bits)…].
+// thread makes no arrays: [position, master L, master R, counting, seq, (unused), (unused),
+// glue reduction, limiter reduction, momentary, short-term, integrated, the RETURNS returns'
+// peaks…, peaks…, reductions…, Drum Rack pads hit (bits)…] (engine.js readStatus).
+const RETURNS = 8;
+const HEAD = 12 + RETURNS;
 RippleEngine.prototype.postStatus = function (w) {
   const t = this.tracks;
-  const s = (this.statusPool ||= []).pop() || new Float64Array(12 + 3 * t);
+  const s = (this.statusPool ||= []).pop() || new Float64Array(HEAD + 3 * t);
   s[0] = w.rl_position(); s[1] = w.rl_master_peak(0); s[2] = w.rl_master_peak(1);
   s[3] = w.rl_counting(); s[4] = this.seq || 0;
-  s[5] = w.rl_return_peak(0); s[6] = w.rl_return_peak(1);
   s[7] = w.rl_master_reduction(0); s[8] = w.rl_master_reduction(1);
   s[9] = w.rl_loudness(0); s[10] = w.rl_loudness(1); s[11] = w.rl_loudness(2);
+  for (let r = 0; r < RETURNS; r++) s[12 + r] = w.rl_return_peak(r);
   for (let i = 0; i < t; i++) {
-    s[12 + i] = w.rl_track_peak(i);
-    s[12 + t + i] = w.rl_track_reduction(i);
-    s[12 + 2 * t + i] = w.rl_track_pads(i);
+    s[HEAD + i] = w.rl_track_peak(i);
+    s[HEAD + t + i] = w.rl_track_reduction(i);
+    s[HEAD + 2 * t + i] = w.rl_track_pads(i);
   }
   this.port.postMessage({ type: 'status', s }, [s.buffer]);
 };

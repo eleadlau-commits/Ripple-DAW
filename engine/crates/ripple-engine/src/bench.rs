@@ -45,6 +45,7 @@ pub fn run_with(tracks: usize, clips: usize, block: usize, blocks: usize, effect
         queue: tracks * (clips + 5) + 16,
         record_buffer: 4096,
         max_latency: 0,
+        returns: crate::RETURNS,
     });
     let frames = SAMPLE_RATE as usize * 10;
     // A cheap deterministic noise so nothing can be optimised away.
@@ -87,7 +88,7 @@ pub fn run_with(tracks: usize, clips: usize, block: usize, blocks: usize, effect
             };
             ctl.send(Command::SetTrackEq { track: t, eq }).unwrap();
             ctl.send(Command::SetTrackComp { track: t, comp }).unwrap();
-            for send in 0..crate::RETURNS {
+            for send in 0..2 {
                 let amount = 0.3;
                 ctl.send(Command::SetTrackSend {
                     track: t,
@@ -196,6 +197,7 @@ pub fn run_mix_auto(
         queue: all * (16 + autos.len() + 2) + 16,
         record_buffer: 4096,
         max_latency: 0,
+        returns: crate::RETURNS,
     });
     let frames = SAMPLE_RATE as usize * 40; // still sounding after the 12 s warm-up
     let mut x: u32 = 0x9e37_79b9;
@@ -276,7 +278,7 @@ pub fn run_mix_auto(
             })
             .unwrap();
         }
-        for send in 0..crate::RETURNS {
+        for send in 0..2 {
             ctl.send(Command::SetTrackSend {
                 track: t,
                 send,
@@ -355,6 +357,7 @@ pub fn run_long_midi(
         queue: tracks * 4 + 16,
         record_buffer: 4096,
         max_latency: 0,
+        returns: crate::RETURNS,
     });
     let step = SAMPLE_RATE as u64 / 8;
     for t in 0..tracks {
@@ -401,6 +404,7 @@ pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> R
         queue: tracks * 4 + 16,
         record_buffer: 4096,
         max_latency: 0,
+        returns: crate::RETURNS,
     });
     for t in 0..tracks {
         let notes = (0..voices)
@@ -446,6 +450,7 @@ pub fn run_drums(tracks: usize, block: usize, blocks: usize) -> Report {
         queue: tracks * (4 + 2 * PADS) + 16,
         record_buffer: 4096,
         max_latency: 0,
+        returns: crate::RETURNS,
     });
     let mut x: u32 = 0x2545_f491;
     let mut noise = || {
@@ -571,6 +576,7 @@ pub fn run_routing_burst(tracks: usize, tries: usize) -> f64 {
             queue: 4096,
             record_buffer: 1024,
             max_latency: 0,
+            returns: crate::RETURNS,
         });
         let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
         e.process(&mut l, &mut r);
