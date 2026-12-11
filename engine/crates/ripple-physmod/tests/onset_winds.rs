@@ -182,7 +182,7 @@ fn speaks_in_tune(w: Which, pitches: &[f32]) {
                 // On its fundamental: the second harmonic not far over the first, in 25 ms
                 // windows (as when a reed jumps the octave).
                 let (mut h1, mut h2) = (0.0, 0.0);
-                for w in steady.chunks_exact(1200) {
+                for w in steady.as_chunks::<1200>().0 {
                     h1 += level_at(w, f[k]);
                     h2 += level_at(w, 2.0 * f[k]);
                 }
