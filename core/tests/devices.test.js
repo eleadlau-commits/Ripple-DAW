@@ -119,11 +119,11 @@ test('racks: chains of devices, macros mapped with ranges, copies keep their own
   const m = L.devicesMessage(t.devices, slots);
   assert.deepEqual(m.order, [slots.slot('rack'), slots.slot('comp')]);
   assert.deepEqual(m.racks[0].chains, [[slots.slot('eq'), slots.slot('utility')], [slots.slot('reverb')]]);
-  assert.deepEqual(m.racks[0].maps[0], [0, slots.slot('eq'), L.layoutIndex('eq', 'mid'), -6, 6, 0]);
+  assert.deepEqual(m.racks[0].maps[0], [0, slots.slot('eq'), L.layoutIndex('eq', 'mid'), -6, 6, 0, 0, 0]);
   const rackUnit = m.units.find((u) => u.slot === slots.slot('rack'));
   assert.equal(rackUnit.code, 64);
   assert.deepEqual(rackUnit.floats.slice(0, 2), [0.25, 0]);
-  assert.deepEqual(rackUnit.floats.slice(8, 16), [1, 0, 0, 0, 0.5, 0, 0, 1]);
+  assert.deepEqual(rackUnit.floats.slice(L.MACROS, L.MACROS + 8), [1, 0, 0, 0, 0.5, 0, 0, 1]);
   // Duplicating a rack copies what it holds, and its macros move the copies.
   const copy = L.duplicateDevice(w, room.id, 0, 'rack');
   const c = L.findDevice(L.tracksOf(w, room.id)[0].devices, copy.id);

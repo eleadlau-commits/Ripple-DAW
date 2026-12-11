@@ -60,7 +60,7 @@ test('the engine message puts the instrument\'s holder past the devices, and rac
   assert.equal(s2.slot('fm'), L.DEVICE_SLOTS + 1);
   assert.equal(s2.slot('drift'), L.DEVICE_SLOTS + 2);
   const map = m2.racks[0].maps[0];
-  assert.deepEqual(map, [0, L.DEVICE_SLOTS + 2, L.kindParams('drift').findIndex((p) => p.field === 'cutoff'), 100, 5000, 1]);
+  assert.deepEqual(map, [0, L.DEVICE_SLOTS + 2, L.kindParams('drift').findIndex((p) => p.field === 'cutoff'), 100, 5000, 1, 0, 0]);
   // The chains' entries hold their effects, never a holder.
   assert.ok(!m2.chains[0].floats.includes(L.DEVICE_SLOTS + 1));
   assert.deepEqual(m2.order, [s2.slot('instrumentRack')]);

@@ -460,6 +460,7 @@ fn a_rack_macro_moves_a_plugin_parameter() {
             min: 0.0,
             max: 1.0,
             log: false,
+            ..Default::default()
         };
         maps.map_count = 1;
         c.send(Command::SetRackLayout {

@@ -523,7 +523,7 @@ function surfaceDevice() {
   if (!owner?.devices) return null;
   const d = (ui.device && L.findDevice(owner.devices, ui.device.id)) || L.flatDevices(owner.devices)[0];
   if (!d) return null;
-  return { lane, id: `${lane}:${d.id}`, name: d.name || L.DEVICE_KINDS[d.kind]?.name || d.kind, params: L.kindParams(d.kind).map((p) => ({ name: p.name, target: `track:${lane}:${L.devKey(d.id, p.field)}` })) };
+  return { lane, id: `${lane}:${d.id}`, name: d.name || L.DEVICE_KINDS[d.kind]?.name || d.kind, params: L.deviceParams(d).map((p) => ({ name: p.name, target: `track:${lane}:${L.devKey(d.id, p.field)}` })) };
 }
 gridCtl = createSurfaces({
   session,
@@ -758,7 +758,7 @@ function fillHead(row, t) {
       // since left the chain, so its envelope can still be found).
       const groups = [['Mixer', L.AUTOMATABLE.filter((a) => !a.device)]];
       for (const d of L.flatDevices(t.devices)) {
-        const list = L.kindParams(d.kind).map((p) => L.devKey(d.id, p.field)).map((key) => ({ key, name: L.autoName(t, key) }));
+        const list = L.deviceParams(d).map((p) => L.devKey(d.id, p.field)).map((key) => ({ key, name: L.autoName(t, key) }));
         if (list.length) groups.push([L.deviceName(d), list]);
       }
       // Automated devices that have since left the chain, so their envelopes can still be found.

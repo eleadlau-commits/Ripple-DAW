@@ -125,3 +125,29 @@ test('a VST3 instrument plays an Instrument Rack chain in place of its built-in 
   assert.deepEqual(L.chainPlugins(t), []);
   assert.equal(L.topInstrument(t.devices).chains[1].plugin, undefined);
 });
+
+test('Round Robin plays three chains in turn in the browser engine', () => {
+  const w = M.emptyWorld();
+  const room = M.makeRoom(w, { title: 'Round Robin' }, 1000);
+  M.updateRoom(w, room.id, { tracks: [{ lane: 0, instrument: {} }] });
+  L.setInstrument(w, room.id, 0, 'instrumentRack');
+  let r = L.topInstrument(L.tracksOf(w, room.id)[0].devices);
+  for (const c of [1, 2]) {
+    L.addRackChain(w, room.id, 0, r.id);
+    r = L.topInstrument(L.tracksOf(w, room.id)[0].devices);
+    L.insertDevice(w, room.id, 0, 'synth', { into: { rack: r.id, chain: c } });
+  }
+  [-1, 1, 0].forEach((pan, c) => L.setRackChain(w, room.id, 0, r.id, c, { pan }));
+  L.setDevice(w, room.id, 0, r.id, { roundRobin: true });
+  const t = L.tracksOf(w, room.id)[0];
+  const job = newJob(t, [], () => null);
+  job.end = 48000;
+  job.midi = [{ track: 0, start: 0, len: 48000, notes: [0, 1, 2, 3].map((k) => [k * 12000, 4000, 60, 1]) }];
+  const out = render(wasm, job);
+  const side = (k) => {
+    const a = k * 12000 + 500, b = a + 3000;
+    const l = peak(out.left.slice(a, b)), rr = peak(out.right.slice(a, b));
+    return l > 0.01 && rr > 0.01 ? 'both' : l > 0.01 ? 'left' : rr > 0.01 ? 'right' : 'none';
+  };
+  assert.deepEqual([0, 1, 2, 3].map(side), ['left', 'right', 'both', 'left'], 'chains 1, 2, 3, 1');
+});

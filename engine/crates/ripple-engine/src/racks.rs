@@ -21,6 +21,10 @@
 //! much quieter it is); a chain-select fade scales the chain's volume, so moving the selector
 //! crossfades chains.
 //!
+//! **Round Robin** ([`ChainLayout::round_robin`], Live 13): in place of the chain selector, each
+//! note-on goes to one chain, the next in turn among those whose key and velocity zones take
+//! it ([`round_robin`]), so repeated notes cycle through the chains (1, 2, 3, 1, ...).
+//!
 //! **Limits.** [`CHAINS`] chains a rack (128: one per note, for a Drum Rack; the page lets an
 //! Instrument or MIDI Effect Rack have 16), [`RETURNS`] return chains a Drum Rack, and the
 //! effects inside take the owner's free-chain slots ([`crate::chain::SLOTS`]). Everything is
@@ -172,6 +176,9 @@ pub struct ChainLayout {
     pub count: usize,
     pub returns: [ReturnSpec; RETURNS],
     pub return_count: usize,
+    /// Each note-on goes to the next chain in turn that takes it, and the chain selector is
+    /// left out ([`round_robin`]).
+    pub round_robin: bool,
 }
 
 impl Default for ChainLayout {
@@ -181,6 +188,7 @@ impl Default for ChainLayout {
             count: 0,
             returns: [ReturnSpec::default(); RETURNS],
             return_count: 0,
+            round_robin: false,
         }
     }
 }
@@ -223,14 +231,15 @@ pub fn chain_gains(volume: f32, pan: f32) -> [f32; 2] {
 pub const CHAIN_FIELDS: usize = 12 + 6 + RETURNS + 1;
 /// Numbers per return chain before its entries: volume, pan, mute, the count of entries.
 pub const RETURN_FIELDS: usize = 4;
-/// The most numbers a layout takes.
+/// The most numbers a layout takes (the last says whether it plays Round Robin).
 pub const LAYOUT_FLOATS: usize =
-    CHAINS * (CHAIN_FIELDS + ORDER) + RETURNS * (RETURN_FIELDS + ORDER);
+    CHAINS * (CHAIN_FIELDS + ORDER) + RETURNS * (RETURN_FIELDS + ORDER) + 1;
 
 impl ChainLayout {
     /// A layout from the page's numbers (core/lite.js `chainLayoutFloats`): `chains` chains
     /// then `returns` return chains, each its fields then its entries ([`CHAIN_FIELDS`],
-    /// [`RETURN_FIELDS`]). What runs short reads as nothing.
+    /// [`RETURN_FIELDS`]), then 1 for [`ChainLayout::round_robin`] (absent: 0). What runs
+    /// short reads as nothing.
     pub fn from_floats(v: &[f32], chains: usize, returns: usize) -> Self {
         let mut l = Self::default();
         let g = |i: usize| v.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
@@ -273,6 +282,7 @@ impl ChainLayout {
             entries(at + RETURN_FIELDS, n, &mut s.order);
             at += RETURN_FIELDS + n.min(ORDER);
         }
+        l.round_robin = g(at) != 0.0;
         l
     }
 }
@@ -281,6 +291,53 @@ impl ChainLayout {
 /// zones' gains (0: it doesn't get it).
 pub fn note_gain(spec: &ChainSpec, pitch: u8, velocity: f32) -> f32 {
     zone_gain(&spec.key, pitch as f32) * zone_gain(&spec.vel, (velocity * 127.0).round())
+}
+
+/// Round Robin: the chain a note-on goes to among `takers` (a bit per chain that would take
+/// it), the first at or after `next` and round to the start; `None` when no chain takes it.
+/// The caller's next turn starts one past it.
+pub fn round_robin(next: usize, takers: u128) -> Option<usize> {
+    if takers == 0 {
+        return None;
+    }
+    let from = if next >= 128 {
+        0
+    } else {
+        takers >> next << next
+    };
+    Some(if from != 0 { from } else { takers }.trailing_zeros() as usize)
+}
+
+/// For a Round Robin layout, the chain each of the block's note-ons goes to, as a bit per
+/// event in `picks` (0 for anything else): among the first `count` chains that are `heard`,
+/// that `can` play, and whose key and velocity zones take the note, in turn from `next`.
+#[allow(clippy::too_many_arguments)]
+fn choose(
+    layout: &ChainLayout,
+    next: &mut usize,
+    picks: &mut Vec<u128>,
+    events: &[NoteEvent],
+    count: usize,
+    heard: u128,
+    can: impl Fn(usize) -> bool,
+) {
+    picks.clear();
+    for e in events.iter().take(EVENTS) {
+        let mut bit = 0;
+        if e.is_note() && e.on {
+            let mut takers = 0u128;
+            for (c, spec) in layout.chains()[..count].iter().enumerate() {
+                if heard & (1 << c) != 0 && can(c) && note_gain(spec, e.pitch, e.velocity) > 0.0 {
+                    takers |= 1 << c;
+                }
+            }
+            if let Some(c) = round_robin(*next, takers) {
+                bit = 1u128 << c;
+                *next = c + 1;
+            }
+        }
+        picks.push(bit);
+    }
 }
 
 /// Delay compensation inside a rack: chains whose effects add less delay than the slowest
@@ -436,6 +493,65 @@ pub fn order_latency(
     t
 }
 
+/// Each chain's delay, and the slowest's: kept until a device, its settings or the layout
+/// change ([`RackChains::latency_moved`]), and worked out every block only while a VST3 plug-in
+/// (whose latency can change under it) plays in a chain.
+struct Latencies {
+    per: [u32; CHAINS],
+    most: usize,
+    stale: bool,
+    plugins: bool,
+}
+
+impl Default for Latencies {
+    fn default() -> Self {
+        Self {
+            per: [0; CHAINS],
+            most: 0,
+            stale: true,
+            plugins: false,
+        }
+    }
+}
+
+impl Latencies {
+    /// The slowest of the first `count` chains' delays, each chain's in `per`.
+    fn of(
+        &mut self,
+        layout: &ChainLayout,
+        pool: &[Option<Box<Instance>>],
+        inserts: &[Option<Box<dyn Plugin>>],
+        players: &[Option<Box<dyn Plugin>>],
+        count: usize,
+    ) -> usize {
+        let playing = players.iter().take(count).any(Option::is_some);
+        if !self.stale && !self.plugins && !playing {
+            return self.most;
+        }
+        let mut most = 0;
+        let mut plugins = playing;
+        for c in 0..count {
+            let fx = layout.chains[c].order.entries();
+            plugins |= fx.iter().any(|&e| e >= chain::INSERT_BASE);
+            let mut l = if fx.is_empty() {
+                0
+            } else {
+                order_latency(pool, inserts, fx, 1)
+            };
+            // A VST3 instrument's own delay (its notes sound that late).
+            if let Some(pl) = players.get(c).and_then(Option::as_ref) {
+                l += pl.latency() as usize;
+            }
+            self.per[c] = l as u32;
+            most = most.max(l);
+        }
+        self.most = most;
+        self.plugins = plugins;
+        self.stale = false;
+        most
+    }
+}
+
 /// A rack's running state (made with its device, on the control side).
 pub struct RackChains {
     pub layout: Box<ChainLayout>,
@@ -456,9 +572,12 @@ pub struct RackChains {
     /// A MIDI Effect Rack's events: one chain's, and every chain's merged.
     ev_chain: Vec<NoteEvent>,
     ev_out: Vec<NoteEvent>,
-    /// Each chain's effects' delay this block, and the compensation that lines them up.
-    lat: [u32; CHAINS],
+    /// Each chain's effects' delay, and the compensation that lines them up.
+    lat: Latencies,
     pub pdc: Pdc,
+    /// Round Robin: the chain whose turn is next, and each event's chosen chain this block.
+    rr_next: usize,
+    picks: Vec<u128>,
 }
 
 impl RackChains {
@@ -477,13 +596,25 @@ impl RackChains {
             groups: Vec::with_capacity(EVENTS),
             ev_chain: Vec::with_capacity(EVENTS),
             ev_out: Vec::with_capacity(EVENTS),
-            lat: [0; CHAINS],
+            lat: Latencies::default(),
             pdc: Pdc::new(max_block),
+            rr_next: 0,
+            picks: Vec::with_capacity(EVENTS),
         }
+    }
+
+    /// A device in the owner's chain, its settings or its latency changed: the chains' delays
+    /// are worked out again at the next block.
+    pub fn latency_moved(&mut self) {
+        self.lat.stale = true;
     }
 
     /// A new layout; the old one comes back.
     pub fn set_layout(&mut self, layout: Box<ChainLayout>) -> Box<ChainLayout> {
+        self.lat.stale = true;
+        if self.rr_next >= layout.count {
+            self.rr_next = 0;
+        }
         std::mem::replace(&mut self.layout, layout)
     }
 
@@ -568,22 +699,23 @@ pub fn play(
             st.groups.push(g);
         }
     }
-    // Each chain's delay, and the slowest's: the others are held back to it.
-    let mut most = 0;
-    for c in 0..count {
-        let fx = layout.chains[c].order.entries();
-        let mut l = if fx.is_empty() {
-            0
-        } else {
-            order_latency(pool, p.inserts, fx, 1)
-        };
-        // A VST3 instrument's own delay (its notes sound that late).
-        if let Some(pl) = p.players.get(c).and_then(Option::as_ref) {
-            l += pl.latency() as usize;
-        }
-        st.lat[c] = l as u32;
-        most = most.max(l);
+    // Round Robin: which chain each note-on goes to.
+    let rr = layout.round_robin;
+    if rr {
+        let players = &*p.players;
+        let can = |c: usize| insts[c].is_some() || players.get(c).is_some_and(Option::is_some);
+        choose(
+            layout,
+            &mut st.rr_next,
+            &mut st.picks,
+            events,
+            count,
+            heard,
+            can,
+        );
     }
+    // Each chain's delay, and the slowest's: the others are held back to it.
+    let most = st.lat.of(layout, pool, p.inserts, p.players, count);
     st.pdc.begin();
     let mut any = false;
     let mut sent = [false; RETURNS];
@@ -593,7 +725,11 @@ pub fn play(
         if insts[c].is_none() && !has_player {
             continue;
         }
-        let sel = zone_gain(&spec.sel, selector);
+        let sel = if rr {
+            1.0
+        } else {
+            zone_gain(&spec.sel, selector)
+        };
         let open = heard & (1 << c) != 0 && sel > 0.0;
         let target = if open {
             let g = chain_gains(spec.volume, spec.pan);
@@ -602,12 +738,15 @@ pub fn play(
             [0.0, 0.0]
         };
         let bit = 1u128 << c;
-        let takes = |e: &NoteEvent, held: &[u128; 128]| -> bool {
+        // Event `i` reaches this chain (in Round Robin, a note-on only on its turn).
+        let picks = &st.picks;
+        let takes = |i: usize, e: &NoteEvent, held: &[u128; 128]| -> bool {
             if !e.is_note() {
                 return true;
             }
             if e.on {
                 open && note_gain(&spec, e.pitch, e.velocity) > 0.0
+                    && (!rr || picks.get(i).is_some_and(|m| m & bit != 0))
             } else {
                 held[e.pitch as usize & 127] & bit != 0
             }
@@ -642,7 +781,7 @@ pub fn play(
                 if st.ev_chain.len() >= EVENTS {
                     break;
                 }
-                if !takes(e, &st.held) {
+                if !takes(i, e, &st.held) {
                     choked |= e.is_note() && e.on && chokes(i);
                     continue;
                 }
@@ -693,7 +832,7 @@ pub fn play(
                 || st.ring[c] > 0
                 || p.cut.is_some()
                 || events.iter().enumerate().any(|(i, e)| {
-                    (e.is_note() && takes(e, &st.held)) || (e.is_note() && e.on && chokes(i))
+                    (e.is_note() && takes(i, e, &st.held)) || (e.is_note() && e.on && chokes(i))
                 });
             if !busy {
                 st.current[c] = target;
@@ -730,7 +869,7 @@ pub fn play(
                     }
                     cut = None;
                 }
-                let mine = takes(e, &st.held);
+                let mine = takes(i, e, &st.held);
                 let choke = e.is_note() && e.on && !mine && chokes(i);
                 if !mine && !choke {
                     continue;
@@ -784,7 +923,7 @@ pub fn play(
         };
         let from = st.current[c];
         st.current[c] = target;
-        match st.pdc.bus(most - st.lat[c] as usize, n) {
+        match st.pdc.bus(most - st.lat.per[c] as usize, n) {
             Some((bl, br)) => dsp::apply_ramp_add(wl, wr, from, target, bl, br),
             None => dsp::apply_ramp_add(wl, wr, from, target, &mut left[..n], &mut right[..n]),
         };
@@ -876,13 +1015,30 @@ pub fn midi(
 ) {
     let layout = &*st.layout;
     let heard = layout.heard();
+    let rr = layout.round_robin;
+    if rr {
+        let count = layout.chains().len();
+        choose(
+            layout,
+            &mut st.rr_next,
+            &mut st.picks,
+            events,
+            count,
+            heard,
+            |_| true,
+        );
+    }
     st.ev_out.clear();
     for (c, spec) in layout.chains().iter().enumerate() {
         let bit = 1u128 << c;
-        let sel = zone_gain(&spec.sel, selector);
+        let sel = if rr {
+            1.0
+        } else {
+            zone_gain(&spec.sel, selector)
+        };
         let open = heard & bit != 0 && sel > 0.0;
         st.ev_chain.clear();
-        for e in events.iter() {
+        for (i, e) in events.iter().enumerate() {
             if st.ev_chain.len() >= EVENTS {
                 break;
             }
@@ -893,7 +1049,8 @@ pub fn midi(
                 }
             } else if e.on {
                 let g = note_gain(spec, e.pitch, e.velocity) * sel;
-                if open && g > 0.0 {
+                let turn = !rr || st.picks.get(i).is_some_and(|m| m & bit != 0);
+                if open && g > 0.0 && turn {
                     st.ev_chain.push(NoteEvent {
                         velocity: (e.velocity * g).max(1.0 / 127.0),
                         ..*e
@@ -939,6 +1096,41 @@ pub fn order(entries: &[u16]) -> Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_robin_takes_the_chains_in_turn() {
+        // Three chains that all take the note: 0, 1, 2, 0, ...
+        let mut next = 0;
+        let mut got = vec![];
+        for _ in 0..5 {
+            let c = round_robin(next, 0b111).unwrap();
+            got.push(c);
+            next = c + 1;
+        }
+        assert_eq!(got, [0, 1, 2, 0, 1]);
+        // Chains that don't take it are passed over; none takes it: no chain.
+        assert_eq!(round_robin(1, 0b101), Some(2));
+        assert_eq!(round_robin(3, 0b101), Some(0));
+        assert_eq!(round_robin(0, 0), None);
+        assert_eq!(round_robin(128, 1 << 127), Some(127));
+        assert_eq!(round_robin(127, 1 << 127), Some(127));
+    }
+
+    #[test]
+    fn a_layout_says_round_robin_after_its_returns() {
+        let mut v = vec![
+            0.0, 127.0, 0.0, 0.0, 0.0, 127.0, 0.0, 0.0, 0.0, 127.0, 0.0, 0.0,
+        ];
+        v.extend([
+            1.0, 0.0, 0.0, 0.0, 0.0, 255.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ]);
+        assert!(
+            !ChainLayout::from_floats(&v, 1, 0).round_robin,
+            "absent: off"
+        );
+        v.push(1.0);
+        assert!(ChainLayout::from_floats(&v, 1, 0).round_robin);
+    }
 
     #[test]
     fn zones_fade_inside_their_ends() {

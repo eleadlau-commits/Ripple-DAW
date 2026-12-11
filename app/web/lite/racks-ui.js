@@ -1,11 +1,13 @@
 // Racks of chains' cards (core/lite.js "Racks of chains"): the Instrument Rack (chains of an
 // instrument and its effects, played by key, velocity and chain-select zones), the Drum Rack
 // (a pad per note, each a chain with its own instrument, effects, choke group and sends to the
-// rack's returns) and the MIDI Effect Rack (parallel MIDI effect chains, merged). Each has eight
-// macros with Map, Randomize and variations (Live 12's macro snapshots), and a chain's devices
-// show beside its list (drag a device, or drop a browser row, into them).
+// rack's returns) and the MIDI Effect Rack (parallel MIDI effect chains, merged). Each has up to
+// 32 macros (macros-ui.js) with Map, Randomize and variations (Live 12's macro snapshots), and a
+// chain's devices show beside its list (drag a device, or drop a browser row, into them). An
+// Instrument or MIDI Effect Rack can play Round Robin (each note to the next chain in turn).
 
 import * as L from '../../../core/lite.js';
+import { macroPanel } from './macros-ui.js';
 
 // kit: devices.js's pieces (h, device, param, toggle, change, engine, song, ui, render, root,
 // addDeviceButton(t, into), instrumentCard(t, d, lane, into, ck), midiCards(t, devices, ck,
@@ -42,26 +44,7 @@ export function rackCards(kit) {
 
   function macros(t, r, ck) {
     const box = h('div', 'rack-macro-area');
-    const row = h('div', 'params rack-macros');
-    const now = mapping.get();
-    r.macros.forEach((m, i) => {
-      const set = (v) => r.macros.map((x, j) => (j === i ? { ...x, value: v } : x));
-      const cell = h('div', 'rack-macro');
-      const k = ck.withAuto(r, () => param(m.name, {
-        get: () => m.value, set: (v) => ck.live(r.id, 'macros', set(v)), commit: (v) => change(m.name, (w, rr) => L.setMacro(w, rr, t.lane, r.id, i, { value: v })),
-        min: 0, max: 1, step: 0.005, reset: 0, show: fmt.pct, field: `macro${i}`,
-      }));
-      k.querySelector('.knob').dataset.macro = i;
-      const on = now?.rack === r.id && now.macro === i;
-      const map = h('button', `toggle macro-map${on ? ' on' : ''}${m.maps.length ? ' mapped' : ''}`, m.maps.length ? `Map ${m.maps.length}` : 'Map');
-      map.dataset.macroMap = i;
-      map.title = on ? 'Click knobs inside the rack (a plug-in’s too) to map them to this macro; click Map again when done' : 'Map this macro to parameters inside the rack';
-      map.onpointerdown = (e) => e.stopPropagation();
-      map.onclick = (e) => { e.stopPropagation(); mapping.set(on ? null : { lane: t.lane, rack: r.id, macro: i, chained: true }); render(); };
-      cell.append(k, map);
-      row.append(cell);
-    });
-    box.append(row);
+    box.append(macroPanel({ h, param, change }, ck, mapping, t, r, { chained: true, render }));
     // Randomize the mapped macros; store, recall and delete variations.
     const tools = h('div', 'dev-buttons rack-vars');
     const rand = h('button', 'dev-btn rack-rand', 'Rand');
@@ -76,7 +59,7 @@ export function rackCards(kit) {
       const chip = h('span', 'rack-var');
       const b = h('button', 'dev-btn rack-var-recall', v.name);
       b.dataset.variation = i;
-      b.title = `Recall ${v.name} (${v.values.map((x) => Math.round(x * 100)).join(' · ')})`;
+      b.title = `Recall ${v.name} (${v.values.slice(0, L.macroCountOf(r)).map((x) => Math.round(x * 100)).join(' · ')})`;
       b.onclick = (e) => { e.stopPropagation(); change(`Recall ${v.name}`, (w, rr) => L.recallVariation(w, rr, t.lane, r.id, i)); };
       const x = h('button', 'dev-btn rack-var-delete', '×');
       x.title = `Delete ${v.name}`;
@@ -92,6 +75,7 @@ export function rackCards(kit) {
   function markMapped(el, r) {
     for (const [mi, m] of r.macros.entries()) {
       for (const p of m.maps) {
+        if (p.device === r.id) continue; // a modulation of another macro: macros-ui.js marks it
         const k = el.querySelector(`.knob[data-dev="${CSS.escape(p.device)}"][data-field="${CSS.escape(p.field)}"]`);
         if (k) { k.classList.add('macro-mapped'); k.title = `${m.name} moves this (${p.min} to ${p.max})`; k.dataset.mappedBy = mi; }
       }
@@ -161,6 +145,11 @@ export function rackCards(kit) {
       b.dataset.zoneTab = k;
       tabs.append(b);
     }
+    // Round Robin (Live 13): each note to the next chain in turn, the selector left out.
+    const rr = toggle('RR', !!r.roundRobin, r.roundRobin ? 'Round Robin: each note goes to the next chain in turn that takes it (click for the chain selector)' : 'Round Robin: play each note on the next chain in turn, in place of the chain selector', () => change('Round Robin', (w, rr2) => L.setDevice(w, rr2, t.lane, r.id, { roundRobin: !r.roundRobin })));
+    rr.classList.add('text', 'rack-round-robin');
+    rr.dataset.roundRobin = r.roundRobin ? 'on' : 'off';
+    tabs.append(rr);
     box.append(tabs);
     const live = (ci, changes) => ck.live(r.id, 'chains', r.chains.map((c, j) => (j === ci ? { ...c, ...changes } : c)));
     const set = (ci, label, changes) => change(label, (w, rr) => L.setRackChain(w, rr, t.lane, r.id, ci, changes));

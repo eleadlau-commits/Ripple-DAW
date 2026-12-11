@@ -61,7 +61,7 @@ test('a modulator maps to any device parameter of its owner through the macro pa
   const m = L.devicesMessage(t.devices, slots);
   const lfo = m.racks.find((r) => r.slot === slots.slot('lfo'));
   assert.deepEqual(lfo.chains, []);
-  assert.deepEqual(lfo.maps, [[0, slots.slot('autoFilter'), L.layoutIndex('autoFilter', 'cutoff'), 200, 8000, 1]], 'a map to nothing is left out');
+  assert.deepEqual(lfo.maps, [[0, slots.slot('autoFilter'), L.layoutIndex('autoFilter', 'cutoff'), 200, 8000, 1, 0, 0]], 'a map to nothing is left out');
   assert.ok(m.racks.some((r) => r.slot === slots.slot('rack')), 'racks still go');
   // Saved as written; dropped maps are only those that aren't maps at all.
   assert.equal(L.findDevice(t.devices, 'lfo').maps.length, 2);

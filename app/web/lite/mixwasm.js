@@ -423,12 +423,12 @@ export function setTempoMap(w, points, meters, offset) {
 // what changed: a device whose kind changed (or new) is made again; one whose settings changed
 // gets them; slots no longer used are emptied; racks' layouts and the order when they changed.
 const deviceState = new WeakMap();
-const DEVICE_STAGE = 456; // ripple-wasm devices.rs STAGE
+const DEVICE_STAGE = 776; // ripple-wasm devices.rs STAGE
 function stage(w, list) {
   new Float32Array(w.memory.buffer, w.rl_device_ptr(), DEVICE_STAGE).set(list.slice(0, DEVICE_STAGE));
 }
 // m: { units: [{ slot, code, on, floats }], order: [entries], racks: [{ slot, chains: [[entries]],
-// maps: [[macro, slot, index, min, max, log]]] }; lane: a track, RETURN_LANE + r, or MASTER.
+// maps: [[macro, slot, index, min, max, log, curve, sCurve]]] }; lane: a track, RETURN_LANE + r, or MASTER.
 export function applyDevices(w, lane, m) {
   if (!w.rl_device) return;
   let all = deviceState.get(w);

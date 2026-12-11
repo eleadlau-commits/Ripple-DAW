@@ -113,7 +113,7 @@ test('an Instrument Rack: chains with zones, the layout the engine reads, legacy
   assert.equal(c.floats[24], 0);
   const second = c.floats.slice(25);
   assert.deepEqual(second.slice(0, 4), [60, 127, 0, 0]);
-  assert.deepEqual(second.slice(24), [1, slots.slot(r.chains[1].devices[1].id)], 'the reverb runs in chain 2');
+  assert.deepEqual(second.slice(24), [1, slots.slot(r.chains[1].devices[1].id), 0], 'the reverb runs in chain 2, and no Round Robin');
   // The chains play on their lanes.
   const targets = L.instrumentTargets(t);
   assert.deepEqual(targets.map((x) => x.kind), ['synth', 'synth', 'wavetable']);
@@ -184,9 +184,9 @@ test('macros map plug-in parameters, and variations store, recall and randomise'
   const slots = new L.DeviceSlots();
   const m = L.devicesMessage(t.devices, slots);
   const maps = m.racks.find((x) => x.slot === slots.slot(r.id)).maps;
-  assert.deepEqual(maps, [[0, L.INSERT_BASE + 0, 7, 0.2, 0.9, 0]]);
+  assert.deepEqual(maps, [[0, L.INSERT_BASE + 0, 7, 0.2, 0.9, 0, 0, 0]]);
   const chain = m.chains[0].floats;
-  assert.deepEqual(chain.slice(24), [1, L.INSERT_BASE], 'the plug-in runs in the chain');
+  assert.deepEqual(chain.slice(24), [1, L.INSERT_BASE, 0], 'the plug-in runs in the chain');
   // Variations.
   L.setMacro(w, room.id, 0, r.id, 0, { value: 0.25 });
   L.storeVariation(w, room.id, 0, r.id, 'Soft');

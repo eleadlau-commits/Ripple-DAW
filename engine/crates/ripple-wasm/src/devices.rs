@@ -10,8 +10,11 @@ use ripple_engine::chain::{
 use ripple_engine::Command;
 use std::cell::RefCell;
 
-/// Room for a rack's layout: per chain a count and its entries, then the mappings, six each.
-const STAGE: usize = RACK_CHAINS * (ORDER + 1) + MACRO_MAPS * 6;
+/// Room for a rack's layout: per chain a count and its entries, then the mappings, eight each.
+const STAGE: usize = RACK_CHAINS * (ORDER + 1) + MACRO_MAPS * MAP_FLOATS;
+/// A mapping's numbers: macro, target slot, float index or plug-in parameter id, min, max,
+/// log, curve (-1..1), S-curve.
+const MAP_FLOATS: usize = 8;
 
 thread_local! {
     static STAGED: RefCell<[f32; STAGE]> = const { RefCell::new([0.0; STAGE]) };
@@ -109,8 +112,8 @@ fn entries(v: &[f32]) -> Order {
 }
 
 /// A rack's layout, from `rl_device_ptr`: for each of `chains` chains its count of entries and
-/// the entries, then `maps` mappings of six numbers (macro, target slot, float index or plug-in
-/// parameter id, min, max, log).
+/// the entries, then `maps` mappings of [`MAP_FLOATS`] numbers (macro, target slot, float index
+/// or plug-in parameter id, min, max, log, curve, S-curve).
 #[no_mangle]
 pub extern "C" fn rl_rack_layout(track: u32, slot: u32, chains: u32, maps: u32) -> i32 {
     let layout = staged(|s| {
@@ -125,7 +128,7 @@ pub extern "C" fn rl_rack_layout(track: u32, slot: u32, chains: u32, maps: u32) 
         l.count = chains as u8;
         let maps = (maps as usize).min(MACRO_MAPS);
         for m in 0..maps {
-            let v = &s[at + 6 * m..at + 6 * m + 6];
+            let v = &s[at + MAP_FLOATS * m..at + MAP_FLOATS * (m + 1)];
             l.maps[m] = MacroMap {
                 macro_index: v[0].max(0.0) as u8,
                 target: v[1].max(0.0) as u16,
@@ -133,6 +136,12 @@ pub extern "C" fn rl_rack_layout(track: u32, slot: u32, chains: u32, maps: u32) 
                 min: v[3],
                 max: v[4],
                 log: v[5] != 0.0,
+                curve: if v[6].is_finite() {
+                    v[6].clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                },
+                s_curve: v[7] != 0.0,
             };
         }
         l.map_count = maps as u8;

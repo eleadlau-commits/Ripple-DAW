@@ -93,7 +93,7 @@ test('an Audio Effect Rack splits into bands or mid and side, chains named and n
   assert.equal(r.chains[0].name, 'Low < 120');
   assert.equal(r.split.bands, 3);
   const floats = L.devicesMessage(L.tracksOf(w, room.id)[0].devices, new L.DeviceSlots()).units.find((u) => u.code === 64).floats;
-  assert.deepEqual(floats.slice(40, 45), [1, 3, 120, 2500, 8000]);
+  assert.deepEqual(floats.slice(L.MACROS + 32, L.MACROS + 37), [1, 3, 120, 2500, 8000]);
   L.setRackSplit(w, room.id, 0, id, { kind: 'midSide' });
   r = L.tracksOf(w, room.id)[0].devices.find((d) => d.id === id);
   assert.deepEqual(r.chains.map((c) => c.name), ['Mid', 'Side', 'High > 2.5k']);

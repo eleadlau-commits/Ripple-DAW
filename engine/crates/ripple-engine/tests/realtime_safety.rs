@@ -1501,6 +1501,7 @@ fn check(workers: usize) {
                 min: -12.0,
                 max: 0.0,
                 log: false,
+                ..Default::default()
             };
             layout.maps[1] = MacroMap {
                 macro_index: 1,
@@ -1509,6 +1510,7 @@ fn check(workers: usize) {
                 min: 0.0,
                 max: 1.0,
                 log: false,
+                ..Default::default()
             };
             ctl.send(Command::SetRackLayout {
                 track: 1,
@@ -1983,6 +1985,7 @@ fn racks_check(workers: usize) {
         min: -12.0,
         max: 6.0,
         log: false,
+        ..Default::default()
     };
     maps.maps[1] = MacroMap {
         macro_index: 0,
@@ -1991,6 +1994,7 @@ fn racks_check(workers: usize) {
         min: 0.0,
         max: 1.0,
         log: false,
+        ..Default::default()
     };
     // M19: the rack's first macro also moves chain 0's instrument's first parameter (its
     // holder in the first parameter slot past the devices' and one).
@@ -2002,8 +2006,36 @@ fn racks_check(workers: usize) {
         min: 200.0,
         max: 8000.0,
         log: true,
+        ..Default::default()
     };
-    maps.map_count = 3;
+    // M21: the 32nd macro moves the utility's pan on a power curve, the first modulates the
+    // 32nd, and the second moves the plug-in on an S-curve.
+    maps.maps[3] = MacroMap {
+        macro_index: 31,
+        target: 2,
+        param: 3,
+        min: -1.0,
+        max: 1.0,
+        curve: 0.6,
+        ..Default::default()
+    };
+    maps.maps[4] = MacroMap {
+        macro_index: 0,
+        target: 0,
+        param: 31,
+        min: -0.5,
+        max: 0.5,
+        ..Default::default()
+    };
+    maps.maps[5] = MacroMap {
+        macro_index: 1,
+        target: INSERT_BASE,
+        param: 8,
+        curve: -0.4,
+        s_curve: true,
+        ..Default::default()
+    };
+    maps.map_count = 6;
     ctl.send(Command::SetRackLayout {
         track: 0,
         slot: 0,
@@ -2157,8 +2189,11 @@ fn racks_check(workers: usize) {
         // Layouts change: zones, mix, choke groups, sends, returns.
         if round % 7 == 0 {
             let x = (round % 13) as f32;
+            // M21: every other layout plays Round Robin.
+            let rr = round % 14 == 7;
             let mut l = ChainLayout {
                 count: 4,
+                round_robin: rr,
                 ..Default::default()
             };
             for (c, spec) in l.chains.iter_mut().take(4).enumerate() {
@@ -2208,6 +2243,7 @@ fn racks_check(workers: usize) {
             .unwrap();
             let mut m = ChainLayout {
                 count: 3,
+                round_robin: rr,
                 ..Default::default()
             };
             m.chains[0].order = Order::new(&[1]);
@@ -2823,6 +2859,7 @@ fn sound_round_four_never_allocates() {
                             min: 0.0,
                             max: 1.0,
                             log: false,
+                            ..Default::default()
                         };
                     }
                     layout.map_count = 2;

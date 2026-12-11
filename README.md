@@ -494,8 +494,12 @@ Every track, return and the master holds a free chain: `devices: [{ id, kind, on
 (core/lite.js). Any kind can appear any number of times; MIDI effects come before the instrument,
 audio effects after it, and VST3 inserts sit in the same list as `{ kind: 'plugin', slot }`. An
 Audio Effect Rack (`kind: 'rack'`) holds up to 8 parallel chains (volume, pan, mute, solo, each
-with its own devices), summed, and 8 macros, each mapped to any parameters inside it between a min
-and a max. Drag a device's title to move it (into a rack's chain too), click it and press Ctrl+D to
+with its own devices), summed, and up to 32 macros (Live 13's; − and + show 1 to 32, songs from
+before show their 8), each mapped to any parameters inside it between a min and a max on a
+mapping curve (a power or an S-curve, `ripple_engine::dsp::macro_curve`). Drag a macro's grip onto
+another to reorder them (their automation, clip envelopes, MIDI mappings and variations follow).
+A macro mapped to another macro of the same rack modulates it: it adds its range to that macro's
+value before that macro's own mappings read it. Drag a device's title to move it (into a rack's chain too), click it and press Ctrl+D to
 duplicate or Delete to remove it, and Save keeps its settings (a rack with everything in it) as a
 preset.
 
@@ -522,8 +526,13 @@ Drum Rack's 16 pads become a pad chain each on notes 36 to 51).
 - **MIDI Effect Rack** (`midiRack`): up to 16 chains of MIDI effects, with zones; what they play
   is merged for the instrument.
 
-Each has 8 macros (mapped to any parameter inside, a plug-in's `param:<id>` too), a chain selector
-(0..127), Randomize (the mapped macros) and up to 16 stored variations of the macros (Live 12's).
+Each has up to 32 macros, as an Audio Effect Rack's (mapped to any parameter inside, a plug-in's
+`param:<id>` too, with curves, reordering and macro-to-macro modulation), a chain selector
+(0..127), Randomize (the mapped macros) and up to 16 stored variations of the macros (Live 12's;
+one from before keeps its 8 values, and recalling it leaves the other macros). An Instrument or
+MIDI Effect Rack can play **Round Robin** (RR beside its zone tabs, Live 13's): each note-on goes
+to the next chain in turn among those whose key and velocity zones take it, in place of the
+chain selector.
 A chain's instrument plays on the engine lane `racks::chain_lane(track, chain)`
 (`0x2000 + track * 128 + chain`), so every per-kind instrument command reaches it; the rack's
 layout comes by `Command::SetChainLayout` (`racks::ChainLayout::from_floats`, page side
