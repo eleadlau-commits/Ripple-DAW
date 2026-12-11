@@ -200,6 +200,29 @@ pub fn hop_turn(k: usize, before: f32, now: f32) -> f32 {
     expected + dev
 }
 
+// The hop is a quarter of the frame, so a bin's expected turn over a hop is a whole number of
+// quarter turns: [`hop_rotor`] relies on it.
+const _: () = assert!(N == 4 * HOP);
+
+/// The unit rotor (cos, sin) of [`hop_turn`]`(k, arg before, arg now)`, made without atan2, sin
+/// or cos: the expected turn is a whole number of quarter turns (HOP = N/4) and the deviation is
+/// wrapped by whole turns, so the turn is the phase difference itself, mod 2π; its rotor is
+/// `now · conj(before)`, both made unit. A zero (or not finite) value counts as phase 0, as
+/// atan2 gives for zero.
+#[inline]
+pub fn hop_rotor(before: [f32; 2], now: [f32; 2]) -> [f32; 2] {
+    let unit = |[re, im]: [f32; 2]| {
+        let m = (re * re + im * im).sqrt();
+        if m > 0.0 && m.is_finite() {
+            [re / m, im / m]
+        } else {
+            [1.0, 0.0]
+        }
+    };
+    let ([a, b], [c, d]) = (unit(now), unit(before));
+    [a * c + b * d, b * c - a * d]
+}
+
 /// A fixed pseudo-random value 0..1 for bin `k` (a hash: the same every time).
 fn bin_random(k: usize, seed: u32) -> f32 {
     let mut x = (k as u32).wrapping_mul(0x9e37_79b9) ^ seed;
@@ -481,15 +504,9 @@ impl SpectralTime {
         }
         let s = self.s;
         let hops = self.delay_frames(clock.frames_per_beat) / HOP as f32;
+        // The per-bin delays are read only at a hop: worked out there, once for what this block
+        // asks, not on every block a setting moves (automation moves one every block).
         let key = (hops, s.tilt, s.spray, s.mask, s.stereo);
-        if key != self.for_delay {
-            self.for_delay = key;
-            for (side, d) in self.m.delay.iter_mut().enumerate() {
-                for (k, v) in d.iter_mut().enumerate() {
-                    *v = bin_delay(&s, hops, k, side);
-                }
-            }
-        }
         self.hops = hops;
         let fade_step = if s.fade_ms <= 0.0 {
             1.0
@@ -523,7 +540,16 @@ impl SpectralTime {
             let cycle = &mut self.cycle;
             let since = &mut self.since;
             let at = &mut self.at;
+            let for_delay = &mut self.for_delay;
             stft.run(l, r, &mut dry[..len], spec, |sp, i| {
+                if s.delay && key != *for_delay {
+                    *for_delay = key;
+                    for (side, d) in delay.iter_mut().enumerate() {
+                        for (k, v) in d.iter_mut().enumerate() {
+                            *v = bin_delay(&s, hops, k, side);
+                        }
+                    }
+                }
                 // Refreezing on the beat.
                 if s.freeze && s.retrigger && clock.playing {
                     let beat = clock.quarters + (done + i) as f64 / fpb;
@@ -535,13 +561,15 @@ impl SpectralTime {
                 }
                 if s.freeze && !*captured {
                     for c in 0..2 {
+                        // The rotors without atan2, sin or cos ([`hop_rotor`]): every
+                        // instance refreezing on the same beat lands in the same few blocks.
                         for k in 0..BINS {
                             let (a, b) = (sp.re[c][k], sp.im[c][k]);
-                            let turn = hop_turn(k, last_im[c][k].atan2(last_re[c][k]), b.atan2(a));
+                            let [p, q] = hop_rotor([last_re[c][k], last_im[c][k]], [a, b]);
                             frozen_re[c][k] = a;
                             frozen_im[c][k] = b;
-                            rot_re[c][k] = turn.cos();
-                            rot_im[c][k] = turn.sin();
+                            rot_re[c][k] = p;
+                            rot_im[c][k] = q;
                         }
                     }
                     *captured = true;
@@ -763,6 +791,9 @@ pub struct SpectralResonator {
     s: SpectralResonatorSettings,
     m: Box<ResonatorMemory>,
     since: u32,
+    /// The comb is out of date: made again at the next hop (where it is read), so a setting
+    /// moved on every block (automation, a macro) costs one comb a hop, not one a block.
+    stale: bool,
 }
 
 impl std::fmt::Debug for SpectralResonator {
@@ -780,13 +811,15 @@ impl Default for SpectralResonator {
 impl SpectralResonator {
     /// A new Spectral Resonator with its buffers (allocates: control side).
     pub fn new() -> Self {
-        let mut r = Self {
-            s: SpectralResonatorSettings::default(),
-            m: Box::default(),
+        let mut m = Box::<ResonatorMemory>::default();
+        let s = SpectralResonatorSettings::default();
+        make_comb(&s, &mut m.comb, &mut m.rot_re, &mut m.rot_im);
+        Self {
+            s,
+            m,
             since: 0,
-        };
-        r.comb(&SpectralResonatorSettings::default());
-        r
+            stale: false,
+        }
     }
 
     pub fn on(&self) -> bool {
@@ -828,57 +861,8 @@ impl SpectralResonator {
             self.s.detune,
         );
         self.s = *s;
-        if comb_changed {
-            self.comb(s);
-        }
+        self.stale |= comb_changed;
     }
-
-    /// Works out the comb and each bin's partial (no allocation).
-    fn comb(&mut self, s: &SpectralResonatorSettings) {
-        let m = &mut *self.m;
-        m.comb.fill(0.0);
-        // Each bin keeps the partial whose peak weighs it most.
-        let f0 = crate::fx2::note_hz(s.pitch);
-        let bin_w = FS / N as f32;
-        // The peak's half width in bins: 3 (wide) .. 0.6 (narrow).
-        let width = 3.0 - 2.4 * s.sharpness;
-        let voices = s.unison as usize;
-        let mut best = [0.0f32; BINS];
-        let mut freq = [0.0f32; BINS];
-        for v in 0..voices {
-            let cents = if voices > 1 {
-                s.detune * (2.0 * v as f32 / (voices - 1) as f32 - 1.0)
-            } else {
-                0.0
-            };
-            let fv = f0 * (cents / 1200.0).exp2();
-            for h in 1..=s.harmonics as usize {
-                let f = fv * partial_ratio(h, s.stretch);
-                if f > 0.45 * FS {
-                    break;
-                }
-                let level = (h as f32).powf(1.5 * s.tilt) / (voices as f32).sqrt();
-                let centre = f / bin_w;
-                let lo = (centre - 3.0 * width).floor().max(1.0) as usize;
-                let hi = ((centre + 3.0 * width).ceil() as usize).min(BINS - 1);
-                for k in lo..=hi {
-                    let d = (k as f32 - centre) / width;
-                    let g = level * (-0.5 * d * d).exp();
-                    if g > best[k] {
-                        best[k] = g;
-                        freq[k] = f;
-                    }
-                }
-            }
-        }
-        for k in 0..BINS {
-            m.comb[k] = best[k];
-            let turn = std::f32::consts::TAU * freq[k] * HOP as f32 / FS;
-            m.rot_re[k] = turn.cos();
-            m.rot_im[k] = turn.sin();
-        }
-    }
-
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         if !self.s.on {
             return;
@@ -904,7 +888,12 @@ impl SpectralResonator {
                 dry,
             } = &mut *self.m;
             let since = &mut self.since;
+            let stale = &mut self.stale;
             stft.run(l, r, &mut dry[..len], spec, |sp, _| {
+                if *stale {
+                    make_comb(&s, comb, rot_re, rot_im);
+                    *stale = false;
+                }
                 *since += 1;
                 // The phases turn on a hop (shared by both sides); now and then set to unit.
                 let renorm = (*since).is_multiple_of(64);
@@ -954,6 +943,58 @@ impl SpectralResonator {
             done += len;
         }
     }
+}
+
+/// Works out the Spectral Resonator's comb and each bin's rotor (the turn a hop of the partial
+/// it belongs to; none for a bin no partial weighs). No allocation.
+fn make_comb(
+    s: &SpectralResonatorSettings,
+    comb: &mut [f32],
+    rot_re: &mut [f32],
+    rot_im: &mut [f32],
+) {
+    // A bin no partial weighs keeps the rotor of a turn of 0.
+    rot_re.fill(1.0);
+    rot_im.fill(0.0);
+    // Each bin keeps the partial whose peak weighs it most.
+    let f0 = crate::fx2::note_hz(s.pitch);
+    let bin_w = FS / N as f32;
+    // The peak's half width in bins: 3 (wide) .. 0.6 (narrow).
+    let width = 3.0 - 2.4 * s.sharpness;
+    let voices = s.unison as usize;
+    let mut best = [0.0f32; BINS];
+    for v in 0..voices {
+        let cents = if voices > 1 {
+            s.detune * (2.0 * v as f32 / (voices - 1) as f32 - 1.0)
+        } else {
+            0.0
+        };
+        let fv = f0 * (cents / 1200.0).exp2();
+        for h in 1..=s.harmonics as usize {
+            let f = fv * partial_ratio(h, s.stretch);
+            if f > 0.45 * FS {
+                break;
+            }
+            let level = (h as f32).powf(1.5 * s.tilt) / (voices as f32).sqrt();
+            // The partial's rotor, once for the bins it wins (the same numbers a bin's
+            // own cos and sin of this turn give).
+            let turn = std::f32::consts::TAU * f * HOP as f32 / FS;
+            let (sin, cos) = (turn.sin(), turn.cos());
+            let centre = f / bin_w;
+            let lo = (centre - 3.0 * width).floor().max(1.0) as usize;
+            let hi = ((centre + 3.0 * width).ceil() as usize).min(BINS - 1);
+            for k in lo..=hi {
+                let d = (k as f32 - centre) / width;
+                let g = level * (-0.5 * d * d).exp();
+                if g > best[k] {
+                    best[k] = g;
+                    rot_re[k] = cos;
+                    rot_im[k] = sin;
+                }
+            }
+        }
+    }
+    comb.copy_from_slice(&best[..comb.len()]);
 }
 
 #[cfg(test)]
@@ -1176,5 +1217,193 @@ mod tests {
             SpectralResonatorSettings::from_floats(&r.to_floats()),
             Some(r)
         );
+    }
+
+    fn noise(frames: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        (0..frames)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x as f32 / u32::MAX as f32) - 0.5
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hop_rotors_turn_as_the_phase_vocoders_turns_do() {
+        let mut x = 0x2545_f491u32;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as f32 / u32::MAX as f32
+        };
+        for _ in 0..20_000 {
+            let k = (rnd() * (BINS - 1) as f32) as usize;
+            let before = [rnd() - 0.5, rnd() - 0.5];
+            let now = [rnd() - 0.5, rnd() - 0.5];
+            let turn = hop_turn(k, before[1].atan2(before[0]), now[1].atan2(now[0]));
+            let [p, q] = hop_rotor(before, now);
+            // hop_turn's own rounding grows with k (its expected turn reaches 1,600 rad).
+            assert!((p - turn.cos()).abs() < 2e-4, "{k}: {p} {}", turn.cos());
+            assert!((q - turn.sin()).abs() < 2e-4, "{k}: {q} {}", turn.sin());
+            assert!((p * p + q * q - 1.0).abs() < 1e-5);
+        }
+        // Zero is phase 0, as atan2 has it.
+        let turn = hop_turn(3, 0.0, 0.7f32.atan2(0.2));
+        let [p, q] = hop_rotor([0.0, 0.0], [0.2, 0.7]);
+        assert!((p - turn.cos()).abs() < 1e-5 && (q - turn.sin()).abs() < 1e-5);
+        assert_eq!(hop_rotor([0.0, 0.0], [0.0, 0.0]), [1.0, 0.0]);
+        assert_eq!(hop_rotor([f32::NAN, 0.0], [0.0, 0.0]), [1.0, 0.0]);
+    }
+
+    /// The comb as it was made before (each bin's rotor from its own cos and sin).
+    fn comb_bin_by_bin(s: &SpectralResonatorSettings) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let f0 = crate::fx2::note_hz(s.pitch);
+        let bin_w = FS / N as f32;
+        let width = 3.0 - 2.4 * s.sharpness;
+        let voices = s.unison as usize;
+        let (mut best, mut freq) = (vec![0.0f32; BINS], vec![0.0f32; BINS]);
+        for v in 0..voices {
+            let cents = if voices > 1 {
+                s.detune * (2.0 * v as f32 / (voices - 1) as f32 - 1.0)
+            } else {
+                0.0
+            };
+            let fv = f0 * (cents / 1200.0).exp2();
+            for h in 1..=s.harmonics as usize {
+                let f = fv * partial_ratio(h, s.stretch);
+                if f > 0.45 * FS {
+                    break;
+                }
+                let level = (h as f32).powf(1.5 * s.tilt) / (voices as f32).sqrt();
+                let centre = f / bin_w;
+                let lo = (centre - 3.0 * width).floor().max(1.0) as usize;
+                let hi = ((centre + 3.0 * width).ceil() as usize).min(BINS - 1);
+                for k in lo..=hi {
+                    let d = (k as f32 - centre) / width;
+                    let g = level * (-0.5 * d * d).exp();
+                    if g > best[k] {
+                        best[k] = g;
+                        freq[k] = f;
+                    }
+                }
+            }
+        }
+        let turn = |k: usize| std::f32::consts::TAU * freq[k] * HOP as f32 / FS;
+        let re = (0..BINS).map(|k| turn(k).cos()).collect();
+        let im = (0..BINS).map(|k| turn(k).sin()).collect();
+        (best, re, im)
+    }
+
+    #[test]
+    fn the_comb_made_partial_by_partial_is_the_one_made_bin_by_bin() {
+        for (pitch, harmonics, stretch, unison, sharpness) in [
+            (48.0, 24.0, 0.0, 1.0, 0.6),
+            (30.0, 64.0, 0.7, 4.0, 0.0),
+            (100.0, 64.0, -1.0, 3.0, 1.0),
+            (61.3, 7.0, 0.2, 2.0, 0.4),
+        ] {
+            let s = SpectralResonatorSettings {
+                on: true,
+                pitch,
+                harmonics,
+                stretch,
+                unison,
+                sharpness,
+                detune: 30.0,
+                tilt: 0.4,
+                ..Default::default()
+            };
+            let (mut comb, mut re, mut im) = (vec![0.0; BINS], vec![0.0; BINS], vec![0.0; BINS]);
+            make_comb(&s, &mut comb, &mut re, &mut im);
+            let (c0, re0, im0) = comb_bin_by_bin(&s);
+            assert_eq!(comb, c0);
+            assert_eq!(re, re0);
+            assert_eq!(im, im0);
+        }
+    }
+
+    #[test]
+    fn a_comb_made_at_the_hop_sounds_as_one_made_at_once() {
+        // The pitch moves every block (automation); one resonator makes its comb as each setting
+        // comes, the other at the next hop: the same output, bit for bit.
+        let (mut lazy, mut eager) = (SpectralResonator::new(), SpectralResonator::new());
+        // In step (each new transform starts its hop elsewhere).
+        eager.m.stft.count = lazy.m.stft.count;
+        let mut s = SpectralResonatorSettings {
+            on: true,
+            unison: 4.0,
+            mix: 0.7,
+            ..Default::default()
+        };
+        let input = noise(48_000, 0x1234_5678);
+        let (mut a, mut b) = (input.clone(), input.clone());
+        let (mut ar, mut br) = (input.clone(), input);
+        let mut at = 0;
+        for (i, block) in [32usize, 128, 7, 64, 300].iter().cycle().enumerate() {
+            if at >= a.len() {
+                break;
+            }
+            let end = (at + block).min(a.len());
+            s.pitch = 40.0 + (i % 50) as f32 * 0.37;
+            lazy.set(&s);
+            eager.set(&s);
+            let m = &mut *eager.m;
+            make_comb(&s, &mut m.comb, &mut m.rot_re, &mut m.rot_im);
+            eager.stale = false;
+            lazy.process(&mut a[at..end], &mut ar[at..end]);
+            eager.process(&mut b[at..end], &mut br[at..end]);
+            at = end;
+        }
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        assert!(ar.iter().zip(&br).all(|(x, y)| x.to_bits() == y.to_bits()));
+        assert!(rms(&a[24_000..]) > 1e-3);
+    }
+
+    #[test]
+    fn delays_worked_out_at_the_hop_sound_as_ones_worked_out_each_block() {
+        // Spray and tilt move every block; one Spectral Time works its delays out as they come
+        // (as it did), the other at the next hop: the same output, bit for bit.
+        let (mut lazy, mut eager) = (SpectralTime::new(), SpectralTime::new());
+        eager.m.stft.count = lazy.m.stft.count;
+        let mut s = SpectralTimeSettings {
+            on: true,
+            delay: true,
+            feedback: 0.5,
+            shift: 30.0,
+            mix: 1.0,
+            ..Default::default()
+        };
+        let input = noise(48_000, 0x0bad_f00d);
+        let (mut a, mut b) = (input.clone(), input.clone());
+        let (mut ar, mut br) = (input.clone(), input);
+        let clock = Clock::STOPPED;
+        let mut at = 0;
+        for (i, block) in [32usize, 128, 7, 64, 300].iter().cycle().enumerate() {
+            if at >= a.len() {
+                break;
+            }
+            let end = (at + block).min(a.len());
+            s.spray = (i % 40) as f32 / 40.0;
+            s.tilt = ((i % 13) as f32 / 6.0) - 1.0;
+            lazy.set(&s);
+            eager.set(&s);
+            let hops = eager.delay_frames(clock.frames_per_beat) / HOP as f32;
+            for (side, d) in eager.m.delay.iter_mut().enumerate() {
+                for (k, v) in d.iter_mut().enumerate() {
+                    *v = bin_delay(&s, hops, k, side);
+                }
+            }
+            eager.for_delay = (hops, s.tilt, s.spray, s.mask, s.stereo);
+            lazy.process(&mut a[at..end], &mut ar[at..end], &clock);
+            eager.process(&mut b[at..end], &mut br[at..end], &clock);
+            at = end;
+        }
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        assert!(ar.iter().zip(&br).all(|(x, y)| x.to_bits() == y.to_bits()));
+        assert!(rms(&a[24_000..]) > 1e-3);
     }
 }

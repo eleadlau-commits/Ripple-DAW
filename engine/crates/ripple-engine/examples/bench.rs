@@ -302,6 +302,28 @@ fn multicore() {
             one.mean_us / many.mean_us
         );
     }
+    // The same, with each block followed by the rest of its length (as the interface calls):
+    // the workers sleep between blocks, so waking them is in the time.
+    println!("the same, paced as the interface calls (one block every 2.67 ms; best of 3):");
+    for (what, run) in bench::MULTICORE_ROWS {
+        let best = |w: usize| {
+            (0..3)
+                .map(|_| bench::paced(|| bench::with_workers(w, || run(600))))
+                .min_by(|a, b| a.mean_us.total_cmp(&b.mean_us))
+                .unwrap()
+        };
+        let (one, many) = (best(0), best(workers));
+        println!(
+            "  {what}: {:.0} us ({:.0}%, worst {:.0}) -> {:.0} us ({:.0}%, worst {:.0}), {:.2}x",
+            one.mean_us,
+            one.load() * 100.0,
+            one.worst_us,
+            many.mean_us,
+            many.load() * 100.0,
+            many.worst_us,
+            one.mean_us / many.mean_us
+        );
+    }
 }
 
 /// Effects round two and instruments round three, 64 tracks.
@@ -326,5 +348,18 @@ fn round3() {
     for (which, (what, _, _)) in bench::fx3_rows().iter().enumerate() {
         println!("tracks each with a {what}:");
         print(bench::run_fx3(64, 128, 1000, which));
+    }
+    // Moving a setting the spectral effects work out per bin: every block, as automation does.
+    let rows = bench::fx3_rows();
+    for (which, index, from, to, what) in [
+        (6, 1, 40.0, 60.0, "Spectral Resonator, its pitch automated"),
+        (7, 11, 0.0, 1.0, "Spectral Time, its spray automated"),
+    ] {
+        println!("tracks each with a {what}:");
+        let (_, code, effect) = &rows[which];
+        for block in [32, 128] {
+            let auto = Some((index, from, to));
+            print(bench::run_device_auto(64, block, 1000, *code, effect, auto));
+        }
     }
 }

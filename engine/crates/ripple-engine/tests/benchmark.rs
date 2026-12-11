@@ -271,6 +271,37 @@ fn an_fm_voice_costs_at_most_four_built_in_synth_voices() {
     debug_assertions,
     ignore = "timings need a release build: cargo test --release"
 )]
+fn moving_a_spectral_setting_every_block_costs_little_more_than_holding_it() {
+    let _turn = turn();
+    // Spectral Resonator's comb and Spectral Time's per-bin delays are read only at a hop
+    // (every 512 frames). Worked out on every block a setting moved (automation, a macro), at
+    // 32 frames they cost about 6 times the effect itself; worked out at the hop, about 1.6.
+    let rows = bench::fx3_rows();
+    for (which, index, from, to) in [(6, 1, 40.0, 60.0), (7, 11, 0.0, 1.0)] {
+        let (what, code, effect) = &rows[which];
+        let still = best_of(3, || {
+            bench::run_device_auto(16, 32, 1500, *code, effect, None)
+        });
+        let auto = Some((index, from, to));
+        let moving = best_of(3, || {
+            bench::run_device_auto(16, 32, 1500, *code, effect, auto)
+        });
+        println!("{what}: still {still:?}\nmoving {moving:?}");
+        assert!(
+            moving.mean_us < 3.0 * still.mean_us,
+            "{what}: {:.1} us moving against {:.1} us still ({:.1} times)",
+            moving.mean_us,
+            still.mean_us,
+            moving.mean_us / still.mean_us
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
 fn routing_a_song_in_one_block_grows_about_linearly_with_the_tracks() {
     let _turn = turn();
     // Each route the commands set checks for a loop. That check scanned every track for each
