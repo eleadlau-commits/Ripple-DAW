@@ -9,6 +9,7 @@
 
 pub mod body;
 pub mod bowed;
+pub mod bowing;
 pub mod breath;
 pub mod flute;
 pub mod friction;

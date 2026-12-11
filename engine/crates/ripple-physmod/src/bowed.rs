@@ -101,7 +101,8 @@ pub struct StringSpec {
     /// How fast friction heat softens the rosin (0 turns heat off), and how fast it cools.
     pub heat_gain: f32,
     pub heat_cool: f32,
-    /// Bow-hair noise, heard while the string slips (after the loop: it doesn't drive it).
+    /// Bow-hair hiss (after the loop: it doesn't drive it), as loud as the slipping and a little
+    /// with the bow's speed, growing with the force and nearer the bridge.
     pub hair_noise: f32,
 }
 
@@ -259,6 +260,14 @@ pub fn touch_place(touch: f32, beta: f32) -> f32 {
     let t = touch.clamp(0.0, 1.0);
     let t = if t < beta + 0.01 { 1.0 - t } else { t };
     t.clamp(beta + 0.01, 1.0)
+}
+
+/// One white noise sample in ±1 from the xorshift `state`.
+pub fn white(state: &mut u32) -> f32 {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    (*state as f32 / u32::MAX as f32) * 2.0 - 1.0
 }
 
 /// The raised-cosine rise of a pluck's push, 0 to 1 over `len` samples.
@@ -430,14 +439,14 @@ impl Bowed {
                 self.near_out.write(from_bridge + delta);
                 self.bridge.write(from_nut + delta);
 
-                // Hair noise: white noise, high-passed, as loud as the slipping.
-                self.noise ^= self.noise << 13;
-                self.noise ^= self.noise >> 17;
-                self.noise ^= self.noise << 5;
-                let white = (self.noise as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                let hiss = white - self.hp;
+                // Hair noise: white noise, high-passed, as loud as the slipping (and a little
+                // with the bow's own speed: hairs rub while the string sticks too), with the
+                // weight, and louder nearer the bridge, where less string lies between.
+                let hiss = white(&mut self.noise) - self.hp;
                 self.hp += 0.1 * hiss;
-                sum += from_bridge + spec.hair_noise * hiss * c.slip * force.sqrt();
+                let rub = c.slip + 0.25 * n.bow_speed.abs();
+                let near = (0.12 / beta).sqrt();
+                sum += from_bridge + spec.hair_noise * hiss * rub * force.sqrt() * near;
 
                 slip_sum += c.slip;
                 stuck += (c.slip == 0.0) as usize;
