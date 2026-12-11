@@ -6,8 +6,11 @@
 //! **Adding an instrument.** Implement [`Instrument`] (notes in, sound out) in a file of its own
 //! under `src/kinds/`, give it an [`InstrumentInfo`] (its code across the engine's boundaries,
 //! its name, how many numbers its settings take and how to make one), and list the file in the
-//! device registry ([`crate::kinds`]). Every [`Builtin`] makes one of each registered instrument
-//! up front; [`Kind::Unit`] plays one, through one call per stretch of a block. Its settings
+//! device registry ([`crate::kinds`]). A [`Builtin`] holds a place for each registered
+//! instrument, filled on the control side the first time a track asks for it
+//! ([`crate::Command::SetUnitInstrument`], sent by the [`crate::Controller`] on its own; M20: a
+//! Tension alone is about 250 KB, and 512 tracks each holding one of every kind took 146 MB);
+//! [`Kind::Unit`] plays one, through one call per stretch of a block. Its settings
 //! arrive as numbers ([`crate::Command::SetSynth3`], the page's `rl_synth3`). This file doesn't
 //! change. See `docs/devices.md`.
 
@@ -69,6 +72,12 @@ pub fn instrument_index(code: u8) -> Option<u8> {
     instruments().position(|i| i.code == code).map(|i| i as u8)
 }
 
+impl std::fmt::Debug for dyn Instrument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Instrument")
+    }
+}
+
 /// Every built-in instrument kind, and which one plays.
 pub struct Builtin {
     pub kind: Kind,
@@ -79,8 +88,12 @@ pub struct Builtin {
     pub wavetable: Box<WavetableSynth>,
     pub drift: Box<drift::Drift>,
     pub fm: Box<fm::Fm>,
-    /// One of each registered instrument ([`instruments`]), in their order.
-    pub units: Box<[Box<dyn Instrument>]>,
+    /// A place for each registered instrument ([`instruments`]), in their order: empty until
+    /// the control side makes the one asked for ([`Builtin::put_unit`]).
+    units: Box<[Option<Box<dyn Instrument>>]>,
+    /// Which registered instruments were given settings ([`Builtin::set_synth3`]) or
+    /// parameters, so one made later starts from them.
+    unit_given: Box<[bool]>,
     /// Each registered instrument's settings as last given, before its parameters are laid
     /// over them, and its parameters' holder's code (0: none;
     /// [`crate::chain::KindInfo::instrument_params`]).
@@ -120,7 +133,8 @@ impl Builtin {
             wavetable: Box::new(WavetableSynth::with_tables(voices, [table.clone(), table])),
             drift: Box::new(drift::Drift::new(voices)),
             fm: Box::new(fm::Fm::new(voices)),
-            units: instruments().map(|i| (i.make)(voices)).collect(),
+            units: instruments().map(|_| None).collect(),
+            unit_given: instruments().map(|_| false).collect(),
             unit_base: instruments()
                 .map(|i| {
                     let holder = crate::chain::kinds().find(|k| k.params_for == Some(i.code));
@@ -291,7 +305,10 @@ impl Builtin {
                 }
             }
         }
-        if let Some(u) = self.units.get_mut(i) {
+        if let Some(g) = self.unit_given.get_mut(i) {
+            *g = true;
+        }
+        if let Some(u) = self.units.get_mut(i).and_then(|u| u.as_deref_mut()) {
             u.set(&v);
         }
     }
@@ -316,8 +333,11 @@ impl Builtin {
         b.0[..n].copy_from_slice(&v[..n]);
         if b.1 != 0 && b.1 == self.params.0 {
             self.apply_unit(i);
-        } else if let Some(u) = self.units.get_mut(i) {
-            u.set(v);
+        } else {
+            self.unit_given[i] = true;
+            if let Some(u) = self.units[i].as_deref_mut() {
+                u.set(v);
+            }
         }
         true
     }
@@ -331,15 +351,46 @@ impl Builtin {
         code: u8,
         sample: Option<Arc<crate::Sample>>,
     ) -> Result<Option<Arc<crate::Sample>>, Option<Arc<crate::Sample>>> {
-        match instrument_index(code).and_then(|i| self.units.get_mut(i as usize)) {
+        match instrument_index(code).and_then(|i| self.units.get_mut(i as usize)?.as_deref_mut()) {
             Some(u) => Ok(u.set_sample(sample)),
             None => Err(sample),
         }
     }
 
-    /// The registered instrument [`Kind::Unit`] `i` plays.
-    fn unit(&mut self, i: u8) -> Option<&mut Box<dyn Instrument>> {
-        self.units.get_mut(i as usize)
+    /// Whether registered instrument `i` ([`instruments`]) has been made here.
+    pub fn has_unit(&self, i: u8) -> bool {
+        self.units.get(i as usize).is_some_and(Option::is_some)
+    }
+
+    /// Makes registered instrument `i` here if it isn't yet: control side only (it allocates).
+    pub fn make_unit(&mut self, i: u8, voices: usize) {
+        if let Some(info) = instruments().nth(i as usize) {
+            if !self.has_unit(i) {
+                let _ = self.put_unit(i, (info.make)(voices));
+            }
+        }
+    }
+
+    /// Puts registered instrument `i`, made on the control side, in its place, with the
+    /// settings and parameters it was given so far. Gives it back (to be freed off the audio
+    /// thread) if the place is taken or there is none. Real-time safe.
+    pub fn put_unit(&mut self, i: u8, unit: Box<dyn Instrument>) -> Option<Box<dyn Instrument>> {
+        let i = i as usize;
+        match self.units.get_mut(i) {
+            Some(place @ None) => {
+                *place = Some(unit);
+                if self.unit_given[i] {
+                    self.apply_unit(i);
+                }
+                None
+            }
+            _ => Some(unit),
+        }
+    }
+
+    /// The registered instrument [`Kind::Unit`] `i` plays, once made.
+    fn unit(&mut self, i: u8) -> Option<&mut (dyn Instrument + 'static)> {
+        self.units.get_mut(i as usize)?.as_deref_mut()
     }
 
     /// Plays `kind` from now on; what the one it leaves held is let go of.
@@ -359,7 +410,11 @@ impl Builtin {
             Kind::Wavetable => self.wavetable.active(),
             Kind::Drift => self.drift.active(),
             Kind::Fm => self.fm.active(),
-            Kind::Unit(i) => self.units.get(i as usize).is_some_and(|u| u.active()),
+            Kind::Unit(i) => self
+                .units
+                .get(i as usize)
+                .and_then(|u| u.as_deref())
+                .is_some_and(|u| u.active()),
         }
     }
 
@@ -424,7 +479,7 @@ impl Builtin {
         self.wavetable.reset_controls();
         self.drift.reset_controls();
         self.fm.reset_controls();
-        for u in self.units.iter_mut() {
+        for u in self.units.iter_mut().flatten() {
             u.reset_controls();
         }
     }
@@ -501,9 +556,93 @@ mod tests {
         l.iter().fold(0.0f32, |m, x| m.max(x.abs()))
     }
 
+    /// One played for a while: its first channel's samples, as bits.
+    fn played(b: &mut Builtin) -> Vec<u32> {
+        let (mut l, mut r) = (vec![0.0f32; 3000], vec![0.0f32; 3000]);
+        b.note(true, 57, 0.8);
+        b.note(true, 64, 0.6);
+        b.process(&mut l[..1000], &mut r[..1000]);
+        b.note(false, 57, 0.0);
+        b.process(&mut l[1000..], &mut r[1000..]);
+        l.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn an_instrument_made_when_first_asked_for_sounds_as_one_made_up_front() {
+        for (i, info) in instruments().enumerate() {
+            let i = i as u8;
+            let mut v = [0.0f32; SYNTH3_FLOATS];
+            for (k, x) in v.iter_mut().enumerate().take(info.floats) {
+                *x = 0.3 + 0.05 * (k % 7) as f32;
+            }
+            let holder = crate::chain::kinds().find(|k| k.params_for == Some(info.code));
+            let mut moved = [f32::NAN; ip::MOST];
+            moved[0] = v[0] + 0.1;
+            // Made first, then given its settings and parameters (as when made up front)...
+            let mut early = Builtin::new(4, None);
+            early.make_unit(i, 4);
+            early.set_synth3(info.code, &v);
+            if let Some(h) = holder {
+                early.set_params(h.code, &moved);
+            }
+            early.set_kind(Kind::Unit(i));
+            // ...and given them first, made later.
+            let mut late = Builtin::new(4, None);
+            late.set_synth3(info.code, &v);
+            if let Some(h) = holder {
+                late.set_params(h.code, &moved);
+            }
+            assert!(!late.has_unit(i));
+            late.make_unit(i, 4);
+            late.set_kind(Kind::Unit(i));
+            let heard = played(&mut early);
+            assert!(heard == played(&mut late), "{info:?}");
+            // Every one sounds but the Granulator, which has no sample here.
+            let loud = heard.iter().any(|&x| f32::from_bits(x).abs() > 1e-6);
+            assert!(loud || info.name == "granulator", "{info:?} was silent");
+            // One never given settings starts as made.
+            let mut fresh = Builtin::new(4, None);
+            fresh.make_unit(i, 4);
+            fresh.set_kind(Kind::Unit(i));
+            let mut plain = (info.make)(4);
+            let (mut l, mut r) = (vec![0.0f32; 3000], vec![0.0f32; 3000]);
+            plain.note_on(57, 0.8);
+            plain.note_on(64, 0.6);
+            plain.process(&mut l[..1000], &mut r[..1000]);
+            plain.note_off(57);
+            plain.process(&mut l[1000..], &mut r[1000..]);
+            let plain: Vec<u32> = l.iter().map(|x| x.to_bits()).collect();
+            assert!(played(&mut fresh) == plain, "{info:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_made_until_asked_for() {
+        let mut b = Builtin::new(4, None);
+        let i = instrument_index(CODE).unwrap();
+        assert!(instruments().enumerate().all(|(k, _)| !b.has_unit(k as u8)));
+        // Unmade: it plays nothing, and a sample for it is handed straight back as refused.
+        b.set_kind(Kind::Unit(i));
+        let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+        b.note(true, 60, 1.0);
+        assert!(!b.process(&mut l, &mut r));
+        assert!(!b.active());
+        assert!(b.set_unit_sample(CODE, None).is_err());
+        b.make_unit(i, 4);
+        assert!(b.has_unit(i));
+        // A second one for a taken place goes back.
+        assert!(b
+            .put_unit(i, (instruments().nth(i as usize).unwrap().make)(4))
+            .is_some());
+        assert!(b
+            .put_unit(250, (instruments().nth(i as usize).unwrap().make)(4))
+            .is_some());
+    }
+
     #[test]
     fn a_registered_instruments_parameters_lie_over_its_settings() {
         let mut b = Builtin::new(4, None);
+        b.make_unit(instrument_index(CODE).unwrap(), 4);
         b.set_kind(Kind::Unit(instrument_index(CODE).unwrap()));
         let quiet = DrumSettings {
             gain_db: -40.0,

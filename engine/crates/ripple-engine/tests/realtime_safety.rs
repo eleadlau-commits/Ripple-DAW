@@ -3610,3 +3610,114 @@ fn tension_and_split_racks_never_allocate() {
     assert_eq!(ctl.status().leaked(), 0);
     drop(engine);
 }
+
+/// Registered instruments are made on the control side the first time a lane asks for one
+/// (`SetUnitInstrument`, sent by the controller ahead of `SetInstrumentKind`, `SetSynth3` or
+/// `SetInstrumentSample`): a track and a rack chain switch between every kind while notes
+/// play, one sent again where one is already (it goes back), one to a lane with no instrument
+/// (refused, back), and a chain whose instrument goes and comes back (made again).
+#[test]
+fn instruments_made_when_first_asked_for_never_allocate() {
+    use ripple_engine::instrument::{instruments, Instrument, SYNTH3_FLOATS};
+    use ripple_engine::racks;
+    use ripple_engine::sampler::Kind;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 2,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: RETURNS,
+        voices: 4,
+        workers: 0,
+    });
+    let count = instruments().count() as u8;
+    let chain = racks::chain_lane(1, 0);
+    for track in [0, chain] {
+        ctl.send(Command::SetTrackArm { track, arm: true }).unwrap();
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+    }
+    let unit = |i: u8| -> Box<dyn Instrument> { (instruments().nth(i as usize).unwrap().make)(4) };
+    let (mut left, mut right) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut total = 0;
+    let mut heard = 0;
+    for round in 0..240u32 {
+        if round.is_multiple_of(20) {
+            let i = (round / 20) as u8 % count;
+            // Track 0 plays each kind in turn; its settings come first for odd ones.
+            if i % 2 == 1 {
+                ctl.send(Command::SetSynth3 {
+                    track: 0,
+                    kind: instruments().nth(i as usize).unwrap().code,
+                    floats: Box::new([0.5; SYNTH3_FLOATS]),
+                })
+                .unwrap();
+            }
+            ctl.send(Command::SetInstrumentKind {
+                track: 0,
+                kind: Kind::Unit(i),
+            })
+            .unwrap();
+            ctl.send(Command::SetInstrumentKind {
+                track: chain,
+                kind: Kind::Unit((i + 1) % count),
+            })
+            .unwrap();
+            // One again where one is (back), one to no such track (refused, back).
+            ctl.send(Command::SetUnitInstrument {
+                track: 0,
+                index: i,
+                unit: unit(i),
+            })
+            .unwrap();
+            ctl.send(Command::SetUnitInstrument {
+                track: 99,
+                index: i,
+                unit: unit(i),
+            })
+            .unwrap();
+        }
+        if round == 130 {
+            // The chain's instrument goes and comes back: its kinds are made again.
+            ctl.send(Command::SetInstrument {
+                track: chain,
+                synth: None,
+            })
+            .unwrap();
+            ctl.send(Command::SetInstrument {
+                track: chain,
+                synth: Some(SynthSettings::default()),
+            })
+            .unwrap();
+        }
+        let pitch = 48 + (round % 12) as u8;
+        ctl.send(Command::NoteOn {
+            track: 0,
+            pitch,
+            velocity: 0.9,
+        })
+        .unwrap();
+        if round % 2 == 1 {
+            ctl.send(Command::NoteOff {
+                track: 0,
+                pitch: pitch - 1,
+            })
+            .unwrap();
+        }
+        let n = [128, 64, 256, 1][round as usize % 4];
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        heard += left[..n].iter().any(|x| x.abs() > 1e-5) as u32;
+        ctl.collect();
+    }
+    assert!(heard > 60, "the instruments sounded in {heard} blocks");
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert_eq!(ctl.status().leaked(), 0);
+    drop(engine);
+}

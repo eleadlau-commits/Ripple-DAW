@@ -240,20 +240,32 @@ impl Notes {
 
     /// Notes with their chances and velocity ranges (`odds[i]` is note `i`'s; missing ones are
     /// sure) and controller lanes.
-    pub fn with_odds(notes: Vec<Note>, odds: Vec<odds::Odds>, mut controls: Vec<Control>) -> Self {
-        let mut both: Vec<(Note, odds::Odds)> = notes
-            .into_iter()
-            .enumerate()
-            .map(|(i, n)| (n, odds.get(i).copied().unwrap_or_default()))
-            .filter(|(n, _)| n.len > 0 && n.pitch < 128)
-            .collect();
-        both.sort_by_key(|(n, _)| n.start);
-        let odds: Vec<odds::Odds> = if both.iter().all(|(_, o)| o.is_sure()) {
-            Vec::new()
+    pub fn with_odds(
+        mut notes: Vec<Note>,
+        odds: Vec<odds::Odds>,
+        mut controls: Vec<Control>,
+    ) -> Self {
+        let (notes, odds) = if odds.iter().all(odds::Odds::is_sure) {
+            // Every note sure (nearly every clip): sorted in place, as before chances came
+            // (the browser makes these on its audio thread; the pairs cost 6 times as much).
+            notes.retain(|n| n.len > 0 && n.pitch < 128);
+            notes.sort_by_key(|n| n.start);
+            (notes, Vec::new())
         } else {
-            both.iter().map(|(_, o)| *o).collect()
+            let mut both: Vec<(Note, odds::Odds)> = notes
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| (n, odds.get(i).copied().unwrap_or_default()))
+                .filter(|(n, _)| n.len > 0 && n.pitch < 128)
+                .collect();
+            both.sort_by_key(|(n, _)| n.start);
+            let odds: Vec<odds::Odds> = if both.iter().all(|(_, o)| o.is_sure()) {
+                Vec::new()
+            } else {
+                both.iter().map(|(_, o)| *o).collect()
+            };
+            (both.into_iter().map(|(n, _)| n).collect(), odds)
         };
-        let notes: Vec<Note> = both.into_iter().map(|(n, _)| n).collect();
         let longest = notes.iter().map(|n| n.len).max().unwrap_or(0);
         controls.retain(|c| c.kind != EventKind::Note && c.number < 128 && c.value.is_finite());
         for c in &mut controls {
@@ -465,6 +477,8 @@ enum Garbage {
     /// device's buffers).
     #[allow(dead_code)]
     Any(Box<dyn std::any::Any + Send>),
+    #[allow(dead_code)]
+    Instrument(Box<dyn instrument::Instrument>),
 }
 
 impl From<chain::Freed> for Garbage {
@@ -1234,6 +1248,16 @@ pub enum Command {
         track: usize,
         inst: Option<Box<instrument::Builtin>>,
     },
+    /// A registered instrument ([`instrument::instruments`], at `index`) for a track's or a
+    /// rack chain's built-in instrument, made on the control side. Sent by the [`Controller`]
+    /// on its own ahead of the first command that needs it ([`Command::SetInstrumentKind`],
+    /// [`Command::SetSynth3`], [`Command::SetInstrumentSample`]), so a track holds only the
+    /// kinds it has played. One already there, or one with no place, goes back.
+    SetUnitInstrument {
+        track: usize,
+        index: u8,
+        unit: Box<dyn instrument::Instrument>,
+    },
     SetRackLayout {
         track: usize,
         slot: usize,
@@ -1737,6 +1761,9 @@ pub struct Controller {
     renewals: std::collections::HashMap<(usize, usize), (u16, u64)>,
     /// The rack chain lanes whose instruments have been made ([`Command::SetChainInstrument`]).
     chain_made: std::collections::HashSet<usize>,
+    /// The registered instruments made for each lane's built-in instrument, by lane and place
+    /// ([`Command::SetUnitInstrument`]).
+    units_made: std::collections::HashSet<(usize, u8)>,
     /// Voices per instrument, for the chains' instruments.
     voices: usize,
 }
@@ -1761,6 +1788,32 @@ impl Controller {
         })
     }
 
+    /// The lane and registered instrument a command needs made first, if not made yet: a
+    /// track's or a return's own, or a rack chain's whose instrument is made.
+    fn unit_needed(&self, command: &Command) -> Option<(usize, u8)> {
+        let (track, index) = match command {
+            Command::SetInstrumentKind {
+                track,
+                kind: sampler::Kind::Unit(i),
+            } => (*track, *i),
+            Command::SetSynth3 { track, kind, .. } => {
+                (*track, instrument::instrument_index(*kind)?)
+            }
+            Command::SetInstrumentSample { track, code, .. } => {
+                (*track, instrument::instrument_index(*code)?)
+            }
+            _ => return None,
+        };
+        let has_builtin = match racks::chain_of(track) {
+            Some(_) => self.chain_made.contains(&track),
+            None => track < self.tracks + self.returns,
+        };
+        (has_builtin
+            && (index as usize) < instrument::instruments().count()
+            && !self.units_made.contains(&(track, index)))
+        .then_some((track, index))
+    }
+
     pub fn device(&self, code: u16, on: bool, floats: &[f32]) -> Option<Box<chain::Instance>> {
         chain::make(code, on, floats, &self.make)
     }
@@ -1778,13 +1831,29 @@ impl Controller {
     // big as the largest command (the Wavetable's settings).
     #[allow(clippy::result_large_err)]
     pub fn send(&mut self, command: Command) -> Result<(), QueueFull> {
-        let command = match self.place_returns(command) {
+        let command = self.place_returns(command);
+        // A registered instrument a lane plays or is given settings for: made here the first
+        // time, and sent ahead.
+        if let Some((track, index)) = self.unit_needed(&command) {
+            if self.commands.slots() < 2 {
+                return Err(QueueFull(command));
+            }
+            if let Some(info) = instrument::instruments().nth(index as usize) {
+                let unit = (info.make)(self.voices);
+                let _ = self
+                    .commands
+                    .push(Command::SetUnitInstrument { track, index, unit });
+                self.units_made.insert((track, index));
+            }
+        }
+        let command = match command {
             // A rack chain's instrument: made here the first time it is set, and handed back
             // (in place of switching it off) when it goes.
             Command::SetInstrument { track, synth } if racks::chain_of(track).is_some() => {
                 match synth {
                     None => {
                         self.chain_made.remove(&track);
+                        self.units_made.retain(|&(lane, _)| lane != track);
                         Command::SetChainInstrument { track, inst: None }
                     }
                     Some(s) => {
@@ -2009,6 +2078,7 @@ impl Controller {
             | C::SetRackLayout { track, .. }
             | C::SetChainLayout { track, .. }
             | C::SetChainInstrument { track, .. }
+            | C::SetUnitInstrument { track, .. }
             | C::SetDeviceMemory { track, .. }
             | C::SetAutomation { track, .. }
             | C::SetSidechainSource { track, .. }
@@ -2169,6 +2239,9 @@ struct Track {
     /// Its racks' chains' VST3 instruments ([`Command::SetPlugin`] with [`Slot::Instrument`]
     /// on a chain's lane), each playing in place of its chain's built-in instrument.
     chain_players: Box<[Option<Box<dyn Plugin>>]>,
+    /// How many of `chain_players` there are, so a rack without any skips looking through
+    /// them every block.
+    chain_player_count: u8,
     /// A plug-in playing the notes in place of the synth.
     player: Option<Box<dyn Plugin>>,
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
@@ -2919,6 +2992,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             inst: instrument::Builtin::new(config.voices, basic_table.clone()),
             chain_insts: (0..racks::CHAINS).map(|_| None).collect(),
             chain_players: (0..racks::CHAINS).map(|_| None).collect(),
+            chain_player_count: 0,
             player: None,
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
@@ -3014,6 +3088,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
                 .collect(),
             renewals: std::collections::HashMap::new(),
             chain_made: std::collections::HashSet::new(),
+            units_made: std::collections::HashSet::new(),
             voices: config.voices,
             finished: Vec::new(),
             record_offset: 0,
@@ -4271,6 +4346,18 @@ impl Engine {
                         self.discard(Garbage::Any(old));
                     }
                 }
+                Command::SetUnitInstrument { track, index, unit } => {
+                    let back = match self.builtin_mut(track) {
+                        Some(b) => b.put_unit(index, unit),
+                        None => {
+                            self.refuse();
+                            Some(unit)
+                        }
+                    };
+                    if let Some(u) = back {
+                        self.discard(Garbage::Instrument(u));
+                    }
+                }
                 Command::SetInstrument { track, synth } => match self.tracks.get_mut(track) {
                     Some(t) => {
                         match synth {
@@ -4386,11 +4473,17 @@ impl Engine {
                     plugin,
                 } if racks::chain_of(track).is_some() => {
                     // A VST3 instrument for a rack's chain.
-                    let place = racks::chain_of(track)
-                        .and_then(|(t, c)| self.tracks.get_mut(t)?.chain_players.get_mut(c));
+                    let place = racks::chain_of(track).and_then(|(t, c)| {
+                        let t = self.tracks.get_mut(t)?;
+                        t.chain_players.get(c)?;
+                        Some((t, c))
+                    });
                     match place {
-                        Some(place) => {
-                            if let Some(old) = std::mem::replace(place, plugin) {
+                        Some((t, c)) => {
+                            let old = std::mem::replace(&mut t.chain_players[c], plugin);
+                            t.chain_player_count =
+                                t.chain_players.iter().flatten().count().min(255) as u8;
+                            if let Some(old) = old {
                                 self.discard(Garbage::Plugin(old));
                             }
                         }
@@ -5247,7 +5340,8 @@ fn render_track(
             // A rack's live notes wait in `live` until its block plays them.
             (Some(slot), _) => {
                 track.units.rack_ringing(slot, &track.chain_insts)
-                    || track.chain_players.iter().flatten().any(|p| p.sounding())
+                    || (track.chain_player_count > 0
+                        && track.chain_players.iter().flatten().any(|p| p.sounding()))
                     || !track.live.is_empty()
             }
             (None, Some(p)) => p.sounding(),

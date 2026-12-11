@@ -125,8 +125,10 @@ impl Instrument for MySynth {
 }
 ```
 
-Every track's `Builtin` makes one of each registered instrument up front (voices from
-`Config::voices`); the page picks it with `rl_instrument_kind(track, code)` (desktop:
+A track's `Builtin` holds a place for each registered instrument; the `Controller` makes one
+(voices from `Config::voices`) the first time a track asks for it, by its kind, its settings or
+its sample, and sends it ahead (`Command::SetUnitInstrument`), so a track holds only the kinds
+it plays and `make` may allocate freely. The page picks it with `rl_instrument_kind(track, code)` (desktop:
 `Msg::Instrument { kind: "mySynth" }`) and sends its settings with `rl_synth3(track, code)`
 (desktop: `Msg::Synth3`). `analog.rs` and `electric.rs` are the examples. Instrument codes
 taken: 0..7 (the built-in kinds and `analog.rs`, `electric.rs`), 8 (`kinds/tension.rs`),

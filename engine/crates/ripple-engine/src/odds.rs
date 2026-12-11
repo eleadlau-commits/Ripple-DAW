@@ -152,6 +152,42 @@ mod tests {
     }
 
     #[test]
+    fn sure_notes_are_sorted_the_same_either_way() {
+        use crate::{Note, Notes};
+        // Out of order, with ties (kept in the order given), dropped notes and odd pitches.
+        let notes: Vec<Note> = (0..200u64)
+            .map(|i| Note {
+                start: (i * 7919) % 50 * 10,
+                len: if i % 17 == 0 { 0 } else { 100 + i },
+                pitch: if i % 23 == 0 { 200 } else { (i % 90) as u8 },
+                velocity: i as f32 / 200.0,
+            })
+            .collect();
+        let bits = |n: &Notes| -> Vec<(u64, u64, u8, u32)> {
+            n.as_slice()
+                .iter()
+                .map(|x| (x.start, x.len, x.pitch, x.velocity.to_bits()))
+                .collect()
+        };
+        let plain = Notes::with_odds(notes.clone(), Vec::new(), Vec::new());
+        let sure = Notes::with_odds(notes.clone(), vec![Odds::SURE; 200], Vec::new());
+        // Only a dropped note (length 0) has a chance: the pairs' way, all sure once dropped.
+        let mut odds = vec![Odds::SURE; 200];
+        odds[17] = Odds {
+            chance: 0.5,
+            range: 0.0,
+        };
+        let paired = Notes::with_odds(notes, odds, Vec::new());
+        assert_eq!(bits(&plain), bits(&paired));
+        assert_eq!(bits(&sure), bits(&paired));
+        assert!(paired.odds.is_empty() && plain.odds.is_empty());
+        assert!(plain
+            .as_slice()
+            .windows(2)
+            .all(|w| w[0].start <= w[1].start));
+    }
+
+    #[test]
     fn a_skipped_note_sends_neither_on_nor_off_whatever_the_blocks() {
         use crate::{note_events_at, Note, NoteEvent, Notes};
         let notes: Vec<Note> = (0..64)
