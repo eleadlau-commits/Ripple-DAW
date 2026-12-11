@@ -1144,6 +1144,14 @@ pub enum Command {
         osc: usize,
         table: Option<Arc<wavetable::Wavetable>>,
     },
+    /// A registered instrument's sample (the Granulator's: `code` its
+    /// [`instrument::InstrumentInfo`] code), or none. The one it held goes back to the
+    /// controller.
+    SetInstrumentSample {
+        track: usize,
+        code: u8,
+        sample: Option<Arc<Sample>>,
+    },
     /// The Sampler's sample, or none. The one it held goes back to the controller.
     SetSamplerSample {
         track: usize,
@@ -1988,6 +1996,7 @@ impl Controller {
             | C::SetFm { track, .. }
             | C::SetSynth3 { track, .. }
             | C::SetSamplerSample { track, .. }
+            | C::SetInstrumentSample { track, .. }
             | C::SetDrumPad { track, .. }
             | C::SetDrumPadSample { track, .. }
             | C::Audition { track, .. }
@@ -4592,6 +4601,28 @@ impl Engine {
                     };
                     if let Some(old) = old {
                         self.discard(Garbage::Wavetable(old));
+                    }
+                }
+                Command::SetInstrumentSample {
+                    track,
+                    code,
+                    sample,
+                } => {
+                    // What comes back (the old sample, or the one given when nothing takes
+                    // it) is freed on the control side, never here.
+                    let back = match self.builtin_mut(track) {
+                        Some(t) => t.set_unit_sample(code, sample),
+                        None => Err(sample),
+                    };
+                    let old = match back {
+                        Ok(old) => old,
+                        Err(given) => {
+                            self.refuse();
+                            given
+                        }
+                    };
+                    if let Some(old) = old {
+                        self.give_back(old);
                     }
                 }
                 Command::SetSamplerSample { track, sample } => {

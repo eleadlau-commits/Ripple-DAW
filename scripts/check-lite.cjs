@@ -1125,6 +1125,43 @@ const shot = process.argv[3];
       for (let i = 0; i < undos; i++) await page.keyboard.press('Control+z');
       await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
     }
+    // The Granulator: picked, a sample loaded from its card (kept in the song as 48 kHz float
+    // WAV, sent to the engine as the instrument's sample), held notes sound as grains, a setting
+    // and Freeze reach the engine, a factory preset keeps the sample; undo goes back to audio.
+    {
+      await page.click('#devices .inst-choice[data-kind="granulator"]');
+      await page.waitForSelector('#devices .device.granulator canvas.fx-scope', { timeout: 5000 });
+      assert.equal(await page.evaluate(() => ripple.song.tracks()[5].instrumentKind), 'granulator');
+      await page.waitForFunction(() => ripple.engine.synth3s?.get(5)?.startsWith('granulator:'), null, { timeout: 5000 });
+      const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#devices .device.granulator [data-granular-load]')]);
+      const n = 44100, buf = Buffer.alloc(44 + 2 * n);
+      buf.write('RIFF', 0); buf.writeUInt32LE(36 + 2 * n, 4); buf.write('WAVEfmt ', 8); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+      buf.writeUInt32LE(44100, 24); buf.writeUInt32LE(88200, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34); buf.write('data', 36); buf.writeUInt32LE(2 * n, 40);
+      for (let i = 0; i < n; i++) buf.writeInt16LE(Math.round(Math.sin((i * 2 * Math.PI * 220) / 44100) * 20000), 44 + 2 * i);
+      await chooser.setFiles({ name: 'Choir.wav', mimeType: 'audio/wav', buffer: buf });
+      await page.waitForFunction(() => ripple.song.tracks()[5].granulator.media, null, { timeout: 10000 });
+      await page.waitForFunction(() => /^10:\d+$/.test(ripple.engine.instSamples?.get(5) || '') && !ripple.engine.instSamples.get(5).endsWith(':-1'), null, { timeout: 10000 });
+      const got = await page.evaluate(() => {
+        const g = ripple.song.tracks()[5].granulator;
+        const bytes = Uint8Array.from(atob(ripple.song.files[g.media].data.slice(0, 64)), (c) => c.charCodeAt(0));
+        const v = new DataView(bytes.buffer);
+        return { name: g.name, rate: v.getUint32(24, true), format: v.getUint16(20, true), bits: v.getUint16(34, true), shown: document.querySelector('#devices .device.granulator [data-granular-sample]').textContent };
+      });
+      assert.deepEqual(got, { name: 'Choir', rate: 48000, format: 3, bits: 32, shown: 'Choir' }, 'kept as 48 kHz float, named on the card');
+      await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0.9); });
+      await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+      await page.click('#devices .device.granulator [data-flag="freeze"]');
+      await page.waitForFunction(() => ripple.song.tracks()[5].granulator.freeze && ripple.engine.synth3s.get(5).split(',')[9] === '1', null, { timeout: 5000 });
+      await page.click('#devices .device.granulator [data-choice="mode"]');
+      await page.waitForFunction(() => ripple.song.tracks()[5].granulator.mode === 'cloud' && ripple.engine.synth3s.get(5).startsWith('granulator:1,'), null, { timeout: 5000 });
+      await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
+      await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-granulator.png') });
+      await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
+      for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
+      await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+      assert.deepEqual(errors, [], 'no errors from the Granulator');
+    }
     await page.click('#devices .inst-choice[data-kind="sampler"]');
     await page.waitForSelector('#devices .device.sampler [data-simpler-mode="slice"]', { timeout: 5000 });
     await page.click('#devices .device.sampler [data-simpler-mode="slice"]');

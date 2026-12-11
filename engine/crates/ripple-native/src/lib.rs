@@ -932,6 +932,13 @@ pub enum Msg {
         kind: u8,
         floats: Vec<f32>,
     },
+    /// A registered instrument's sample (the Granulator's; `code` its instrument code): an id
+    /// from POST /sample, -1 for none.
+    Instsample {
+        track: usize,
+        code: u8,
+        sample: i64,
+    },
     /// A Hybrid Reverb's own impulse response: the sample `sample` to the device in `slot`.
     Deviceir {
         track: usize,
@@ -1823,6 +1830,18 @@ impl Backend {
                     track,
                     kind,
                     floats: v,
+                });
+            }
+            Msg::Instsample {
+                track,
+                code,
+                sample,
+            } => {
+                let sample = self.sample_of(sample);
+                self.send(Command::SetInstrumentSample {
+                    track,
+                    code,
+                    sample,
                 });
             }
             Msg::Deviceir {

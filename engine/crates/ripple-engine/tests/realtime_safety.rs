@@ -3005,3 +3005,216 @@ fn every_registered_device_never_allocates() {
     assert_eq!(ctl.status().leaked(), 0);
     drop(engine);
 }
+
+/// M20: the Granulator (a registered instrument that plays a sample, given by
+/// `SetInstrumentSample`) playing notes with per-note expression and its settings changing,
+/// and the Clipper, Transient Shaper and Tape at settings that reach all their code
+/// (oversampling 1x/2x/4x, every curve, lookahead on and off). Replaced samples, and samples
+/// sent to an instrument code nothing has, go back to the controller.
+#[test]
+fn granulator_and_its_effects_never_allocate() {
+    use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::kinds::clipper::{self, ClipCurve, ClipperSettings};
+    use ripple_engine::kinds::granulator::{self, GranulatorSettings, GRANULATOR_FLOATS};
+    use ripple_engine::kinds::tape::{self, TapeSettings};
+    use ripple_engine::kinds::transient_shaper::{self, TransientSettings};
+    use ripple_engine::sampler::Kind;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 2,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    let sample = |freq: f32| {
+        let x: Vec<f32> = (0..24_000)
+            .map(|i| (i as f32 * freq * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        Some(Arc::new(Sample::new(x.clone(), x)))
+    };
+    for track in 0..2 {
+        // Armed: live notes and controllers are heard.
+        ctl.send(Command::SetTrackArm { track, arm: true }).unwrap();
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::SetInstrumentKind {
+            track,
+            kind: Kind::from_index(granulator::CODE as u32),
+        })
+        .unwrap();
+        ctl.send(Command::SetInstrumentSample {
+            track,
+            code: granulator::CODE,
+            sample: sample(220.0),
+        })
+        .unwrap();
+    }
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut total = 0;
+    let mut heard = 0;
+    for round in 0..300u32 {
+        if round.is_multiple_of(30) {
+            let g = GranulatorSettings {
+                mode: round / 30 % 2,
+                density: [20.0, 120.0, 200.0][round as usize / 30 % 3],
+                size_ms: [30.0, 200.0, 1000.0][round as usize / 30 % 3],
+                spray_ms: 400.0,
+                variation: 3.0,
+                scan: if round % 60 == 0 { 1.5 } else { -0.5 },
+                freeze: round % 90 == 0,
+                reverse: 0.3,
+                shape: (round / 30 % 5) as f32 / 4.0,
+                ..Default::default()
+            };
+            for track in 0..2 {
+                let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
+                floats[..GRANULATOR_FLOATS].copy_from_slice(&g.to_floats());
+                ctl.send(Command::SetSynth3 {
+                    track,
+                    kind: granulator::CODE,
+                    floats,
+                })
+                .unwrap();
+                // A new sample for the one track (the old goes back), none for a moment on the
+                // other, and one to a code nothing has (refused, handed back).
+                ctl.send(Command::SetInstrumentSample {
+                    track,
+                    code: granulator::CODE,
+                    sample: if track == 0 || round % 60 == 0 {
+                        sample(110.0 + round as f32)
+                    } else {
+                        None
+                    },
+                })
+                .unwrap();
+                ctl.send(Command::SetInstrumentSample {
+                    track,
+                    code: 250,
+                    sample: sample(55.0),
+                })
+                .unwrap();
+            }
+            ctl.send(Command::SetInstrumentSample {
+                track: 99, // no such track: refused, and handed back
+                code: granulator::CODE,
+                sample: sample(55.0),
+            })
+            .unwrap();
+            // The effects, on both tracks' chains.
+            let os = [1, 2, 4][round as usize / 30 % 3];
+            let curve = round / 30 % 3;
+            let fx: [(u16, Vec<f32>); 3] = [
+                (
+                    clipper::CODE,
+                    ClipperSettings {
+                        curve: ClipCurve::from_index(curve),
+                        oversample: os,
+                        input_db: 18.0,
+                        mix: 0.7,
+                        ..Default::default()
+                    }
+                    .to_floats()
+                    .to_vec(),
+                ),
+                (
+                    transient_shaper::CODE,
+                    TransientSettings {
+                        attack: 0.8,
+                        sustain: -0.5,
+                        lookahead: round % 60 == 0,
+                        mix: 0.8,
+                        ..Default::default()
+                    }
+                    .to_floats()
+                    .to_vec(),
+                ),
+                (
+                    tape::CODE,
+                    TapeSettings {
+                        slam_db: 9.0,
+                        bump: 1.0,
+                        mix: 0.9,
+                        ..Default::default()
+                    }
+                    .to_floats()
+                    .to_vec(),
+                ),
+            ];
+            for track in 0..2 {
+                for (slot, (code, v)) in fx.iter().enumerate() {
+                    let device = ctl.device(*code, true, v);
+                    assert!(device.is_some(), "kind {code}");
+                    ctl.send(Command::SetDevice {
+                        track,
+                        slot,
+                        device,
+                    })
+                    .unwrap();
+                }
+                ctl.send(Command::SetDeviceOrder {
+                    track,
+                    order: ripple_engine::chain::Order::new(&[0, 1, 2]),
+                })
+                .unwrap();
+            }
+        }
+        for track in 0..2 {
+            let pitch = 48 + (round % 24) as u8;
+            ctl.send(Command::NoteOn {
+                track,
+                pitch,
+                velocity: 0.8,
+            })
+            .unwrap();
+            for (kind, value) in [
+                (EventKind::NoteBend, (round % 7) as f32 - 3.0),
+                (EventKind::NoteSlide, (round % 5) as f32 / 4.0),
+                (EventKind::NotePressure, (round % 3) as f32 / 2.0),
+                (EventKind::Bend, 0.25),
+                (EventKind::Cc, 1.0),
+            ] {
+                ctl.send(Command::Control {
+                    track,
+                    kind,
+                    number: if kind == EventKind::Cc { 64 } else { pitch },
+                    value,
+                })
+                .unwrap();
+            }
+            if round % 3 == 0 {
+                ctl.send(Command::NoteOff {
+                    track,
+                    pitch: 48 + ((round + 13) % 24) as u8,
+                })
+                .unwrap();
+            }
+            if round % 17 == 0 {
+                ctl.send(Command::Control {
+                    track,
+                    kind: EventKind::Cc,
+                    number: 64,
+                    value: 0.0,
+                })
+                .unwrap();
+            }
+        }
+        let n = [128, 64, 256, 1, 333][round as usize % 5].min(256);
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        heard += left[..n].iter().any(|x| x.abs() > 1e-4) as u32;
+        ctl.collect();
+    }
+    assert!(heard > 100, "the Granulator sounded in {heard} blocks");
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert_eq!(ctl.status().leaked(), 0);
+    drop(engine);
+}

@@ -2790,7 +2790,8 @@ pub fn run_modulator(tracks: usize, block: usize, blocks: usize, which: usize) -
 }
 
 /// Round four's instruments: Analog (`kind` 6: both filters in series, both LFOs), Electric
-/// (7), or the Sampler in Slice mode (1: 16 slices of a noise sample, poly), each track
+/// (7), the Granulator (its code: a cloud of 120 ms grains, 30 a second, from a noise sample,
+/// scanning), or the Sampler in Slice mode (1: 16 slices of a noise sample, poly), each track
 /// holding `voices` notes (Slice: retriggered every 1/16 at 120 bpm).
 pub fn run_synth3(tracks: usize, voices: usize, block: usize, blocks: usize, kind: u8) -> Report {
     use crate::instrument::SYNTH3_FLOATS;
@@ -2821,6 +2822,17 @@ pub fn run_synth3(tracks: usize, voices: usize, block: usize, blocks: usize, kin
         7 => crate::electric::ElectricSettings::default()
             .to_floats()
             .to_vec(),
+        crate::kinds::granulator::CODE => crate::kinds::granulator::GranulatorSettings {
+            mode: 1,
+            density: 30.0,
+            size_ms: 120.0,
+            spray_ms: 200.0,
+            spread: 0.6,
+            scan: 0.25,
+            ..Default::default()
+        }
+        .to_floats()
+        .to_vec(),
         _ => {
             let mut s = crate::sampler::SimplerSettings {
                 mode: crate::sampler::SimplerMode::Slice,
@@ -2841,12 +2853,21 @@ pub fn run_synth3(tracks: usize, voices: usize, block: usize, blocks: usize, kin
             synth: Some(crate::synth::SynthSettings::default()),
         })
         .unwrap();
+        let granular = kind == crate::kinds::granulator::CODE;
         let k = match kind {
-            6 | 7 => Kind::from_index(kind as u32),
-            _ => Kind::Sampler,
+            1 => Kind::Sampler,
+            _ => Kind::from_index(kind as u32),
         };
         ctl.send(Command::SetInstrumentKind { track: t, kind: k })
             .unwrap();
+        if granular {
+            ctl.send(Command::SetInstrumentSample {
+                track: t,
+                code: kind,
+                sample: Some(sample.clone()),
+            })
+            .unwrap();
+        }
         if kind == 1 {
             ctl.send(Command::SetSamplerSample {
                 track: t,

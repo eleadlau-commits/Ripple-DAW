@@ -3,6 +3,8 @@
 Ripple Workspace contains no third-party code in its engine or app beyond the Rust crates and
 npm packages its manifests list (each under its own licence), and the machine-learning models
 and the code around them listed under "Stem separation and audio to MIDI" at the end. The DSP below was written for
+npm packages its manifests list (each under its own licence) and the MIT-licensed DSP translated
+into Rust that the sections below name, with its licence text. The DSP below was written for
 Ripple from published descriptions: papers, books and articles that explain the methods. No
 code was copied from them, and nothing comes from GPL, LGPL or AGPL projects or from any
 commercial product. Each is also credited in a comment where it is used.
@@ -198,11 +200,55 @@ in `app/web/lite/models/` with its licence and notice beside it.
 | Convert Drums (`tomidi.js`): band-wise spectral flux, peak picking against a moving median | J. P. Bello, L. Daudet, S. Abdallah, C. Duxbury, M. Davies and M. B. Sandler, "A Tutorial on Onset Detection in Music Signals", IEEE Trans. Speech and Audio Processing 13(5), 2005; O. Gillet and G. Richard, "Automatic transcription of drum loops", ICASSP 2004 (our own code) |
 
 Demucs's licence:
+## Granulator, Clipper, Transient Shaper, Tape (M20: `engine/crates/ripple-engine/src/kinds/granulator.rs`, `clipper.rs`, `transient_shaper.rs`, `tape.rs`; `core/granular.js`, `core/devices/clipper.js`, `transient-shaper.js`, `tape.js`, `app/web/lite/granular-cards.js`)
+
+Two of these are translations into Rust of MIT-licensed code (licence texts below); the others
+were written for Ripple from published descriptions. Nothing was taken from Ableton's devices
+or any other commercial product; the device names and controls follow the common vocabulary
+of DAW effects and instruments and Ableton's public manual.
+
+| What | Source |
+|---|---|
+| Granulator's grains: the window (a folded phase sharpened into a trapezoid or blended towards a raised cosine), the random stereo gains, the steady and random grain timing, the level normalised by the square root of the grains that overlap | Ported from Mutable Instruments Clouds, `clouds/dsp/grain.h` and `clouds/dsp/granular_sample_player.h`, Copyright 2014 Emilie Gillet, MIT licence, <https://github.com/pichenettes/eurorack> |
+| Granular synthesis in general | C. Roads, *Microsound* (MIT Press, 2001) |
+| Granulator's random grain timing as exponential gaps (a Poisson process) | Any probability text (the exponential distribution of the gaps of a Poisson process) |
+| Tape: UnBox, Soften, the Spiral curve, the head bump, ADClip, the interleaved filter sets | Ported from Airwindows "Tape", `plugins/LinuxVST/src/Tape/TapeProc.cpp`, Copyright (c) 2018 Chris Johnson, MIT licence, <https://github.com/airwindows/airwindows> |
+| Clipper's oversampling | The Saturator's halfband filters (see Inserts above) |
+| Clipper's soft knee (linear, then a tanh into the ceiling) | U. Zölzer (ed.), *DAFX*, 2nd ed. (Wiley, 2011), ch. 4 "Nonlinear processing" |
+| Clipper's analog curve (biased tanh, even harmonics) and its DC blocker | D. T. Yeh, J. S. Abel and J. O. Smith, "Simplified, physically-informed models of distortion and overdrive guitar effects pedals", DAFx-07, 2007; J. O. Smith, *Introduction to Digital Filters* (CCRMA), "DC blocker" |
+| Transient Shaper's differential envelopes (fast against slow followers for the attack, slow-falling against fast-falling for the sustain, the gain from their gap in dB) | The method of the SPL Transient Designer as its published manual describes it; J. D. Reiss and A. P. McPherson, *Audio Effects: Theory, Implementation and Application* (CRC Press, 2014), ch. 6; U. Zölzer (ed.), *DAFX*, ch. 4, on envelope followers |
+
+### Mutable Instruments Clouds (MIT)
+
+```
+Copyright 2014 Emilie Gillet.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+### Airwindows (MIT)
 
 ```
 MIT License
 
 Copyright (c) Meta Platforms, Inc. and affiliates.
+Copyright (c) 2018 Chris Johnson
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

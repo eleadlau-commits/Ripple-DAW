@@ -7,7 +7,7 @@
 // Rules (tree, keys, search, the virtual window) are in browser-index.js, with their tests.
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
-import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_ANALOG, FACTORY_ELECTRIC, FACTORY_DEVICES } from './presets.js';
+import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_ANALOG, FACTORY_ELECTRIC, FACTORY_GRANULATOR, FACTORY_DEVICES } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -104,6 +104,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     for (const p of FACTORY_ANALOG) add({ id: `fpa-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-analog', tags: 'analog synth preset' });
     add({ id: 'inst-electric', name: 'Electric', kind: 'instrument', inst: 'electric', parent: 'instruments', children: [], tags: 'instrument electric piano tines physical model' });
     for (const p of FACTORY_ELECTRIC) add({ id: `fpe-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-electric', tags: 'electric piano preset' });
+    add({ id: 'inst-granulator', name: 'Granulator', kind: 'instrument', inst: 'granulator', parent: 'instruments', children: [], tags: 'instrument granular granulator grains sample cloud texture' });
+    for (const p of FACTORY_GRANULATOR) add({ id: `fpg-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-granulator', tags: 'granulator granular preset' });
     add({ id: 'inst-sampler', name: 'Sampler', kind: 'instrument', inst: 'sampler', parent: 'instruments', children: [], tags: 'instrument' });
     add({ id: 'inst-drums', name: 'Drum Rack', kind: 'instrument', inst: 'drums', parent: 'instruments', children: [], tags: 'instrument kit drums' });
     add({ id: 'fp-kit', name: FACTORY_KIT.name, kind: 'preset', preset: FACTORY_KIT, parent: 'inst-drums', tags: 'drum kit' });
