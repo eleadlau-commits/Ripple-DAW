@@ -1508,6 +1508,78 @@ pub fn run_shaped_clips(tracks: usize, block: usize, blocks: usize, shaped: bool
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
 
+/// Warped clips: one a track, 10 s of a recording at 100 bpm in a song at 120, warped as they
+/// play (`mode`: Tones or Re-Pitch), or (`None`) a render of the same played as a plain clip.
+/// The song's tempo moves a little every 50 blocks, which a warp in the engine follows at once.
+pub fn run_warped(
+    tracks: usize,
+    block: usize,
+    blocks: usize,
+    mode: Option<crate::stretch::Mode>,
+) -> Report {
+    use crate::stretch::ClipWarp;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 4 + 64,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let sample = noise_sample(0x3c6e_f372, 0.2);
+    let beats = 16.0;
+    for t in 0..tracks {
+        let clip = Clip::whole(1, 0, sample.clone());
+        match mode {
+            Some(m) => {
+                // Each track's recording starts a little later, so their windows don't all
+                // fall on the same block.
+                let b0 = t as f64 * 0.013;
+                let pts = [(0.0, 0.0), (beats, beats * 28_800.0)];
+                let warp = Box::new(ClipWarp::live(m, b0, &pts, b0, b0 + beats));
+                ctl.send(Command::AddWarpedClip {
+                    track: t,
+                    clip,
+                    warp,
+                })
+                .unwrap();
+            }
+            None => ctl.send(Command::AddClip { track: t, clip }).unwrap(),
+        }
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    let (mut sum, mut worst) = (0.0, 0.0f64);
+    let rounds = (blocks / 50).max(1);
+    for i in 0..rounds {
+        if mode.is_some() {
+            ctl.send(Command::Retime {
+                bpm: 118.0 + (i % 5) as f32,
+                beats: 4,
+                offset: 0,
+                map: None,
+                keep: true,
+                at: None,
+            })
+            .unwrap();
+        }
+        let r = time(&mut engine, tracks, block, 50, &mut left, &mut right);
+        sum += r.mean_us;
+        worst = worst.max(r.worst_us);
+    }
+    Report {
+        tracks,
+        block,
+        mean_us: sum / rounds as f64,
+        worst_us: worst,
+        budget_us: block as f64 / SAMPLE_RATE as f64 * 1e6,
+    }
+}
+
 /// The mix of [`run_with`] (EQ, compressor and both sends on every track), with a stem tap on
 /// every track and every return when `tapped` (an export of stems in one pass).
 pub fn run_taps(tracks: usize, block: usize, blocks: usize, tapped: bool) -> Report {

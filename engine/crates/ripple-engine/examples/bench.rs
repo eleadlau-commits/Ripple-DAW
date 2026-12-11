@@ -179,6 +179,22 @@ fn main() {
         print(bench::run_taps(64, block, 2000, false));
         print(bench::run_taps(64, block, 2000, true));
     }
+    println!("warped tracks (a recording at 100 bpm in a song near 120, the tempo moving every 50 blocks): a render played plainly, then warped in the engine as it plays, Tones, then Re-Pitch:");
+    for &block in &[64, 128] {
+        print(bench::run_warped(64, block, 2000, None));
+        print(bench::run_warped(
+            64,
+            block,
+            2000,
+            Some(ripple_engine::stretch::Mode::Tones),
+        ));
+        print(bench::run_warped(
+            64,
+            block,
+            2000,
+            Some(ripple_engine::stretch::Mode::Repitch),
+        ));
+    }
 }
 
 fn print(r: bench::Report) {

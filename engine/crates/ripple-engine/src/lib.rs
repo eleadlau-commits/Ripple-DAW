@@ -354,6 +354,9 @@ enum Garbage {
     Wavetable(Arc<wavetable::Wavetable>),
     #[allow(dead_code)]
     Settings(Box<wavetable::WavetableSettings>),
+    /// A warped clip's warp (and the windows of one warped as it plays).
+    #[allow(dead_code)]
+    Warp(Box<stretch::ClipWarp>),
 }
 
 /// What a [`NoteEvent`] is: a note, or a MIDI controller moving.
@@ -711,6 +714,15 @@ pub enum Command {
     AddClip {
         track: usize,
         clip: Clip,
+    },
+    /// A warped clip: [`Command::AddClip`] with how its warp follows the tempo. A render
+    /// ([`stretch::ClipWarp::rendered`]) moves with its beat when the tempo changes; one warped
+    /// as it plays ([`stretch::ClipWarp::live`]) plays its sample (the recording) placed by
+    /// beats, so the tempo is heard at once. Its warp goes back with the clip.
+    AddWarpedClip {
+        track: usize,
+        clip: Clip,
+        warp: Box<stretch::ClipWarp>,
     },
     RemoveClip {
         track: usize,
@@ -1391,6 +1403,11 @@ impl Controller {
                 track,
                 clip: clip.clamped(),
             },
+            Command::AddWarpedClip { track, clip, warp } => Command::AddWarpedClip {
+                track,
+                clip: clip.clamped(),
+                warp,
+            },
             Command::SetTaps(Some(mut taps)) => {
                 taps.place(self.tracks + self.returns, |l| self.lane(l));
                 Command::SetTaps(Some(taps))
@@ -1601,7 +1618,7 @@ struct Track {
     solo: bool,
     /// The left and right gains in use at the end of the last block, ramped towards the target.
     current: [f32; 2],
-    clips: Vec<Clip>,
+    clips: Vec<ArrClip>,
     input: Option<TrackInput>,
     arm: bool,
     monitor: Monitor,
@@ -1638,7 +1655,7 @@ struct Track {
     ret_in: Option<Box<ReturnIn>>,
     /// A return: frames since anything was last sent to it; past its effects' tails it rests.
     idle: u64,
-    midi: Vec<MidiClip>,
+    midi: Vec<ArrMidi>,
     instrument: bool,
     synth: synth::Synth,
     /// Which built-in instrument plays the notes; the Sampler and Drum Rack (boxed: big, and
@@ -1680,6 +1697,96 @@ struct Track {
     plugin_autos: Box<[PluginAuto; PLUGIN_AUTOS]>,
     /// How many of those are in use, so a track without any skips them.
     plugin_auto_count: u32,
+}
+
+/// An arrangement audio clip as its track holds it: warped ones with their warp.
+struct ArrClip {
+    clip: Clip,
+    warp: Option<Box<stretch::ClipWarp>>,
+    /// A render swapping in or out on a bar line (see [`stretch::ClipWarp::swapping`]).
+    swap: Swap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Swap {
+    None,
+    /// Comes in from this frame (crossfading), silent before it.
+    In(u64),
+    /// Goes out from this frame (crossfading), then is let go of.
+    Out(u64),
+}
+
+impl ArrClip {
+    fn new(clip: Clip, warp: Option<Box<stretch::ClipWarp>>) -> Self {
+        Self {
+            clip,
+            warp,
+            swap: Swap::None,
+        }
+    }
+
+    /// Adds what it plays in the block starting at timeline frame `from`.
+    fn mix(
+        &mut self,
+        tl: &clock::Timeline,
+        from: u64,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        let (at, out) = match self.swap {
+            Swap::None => return self.mix_plain(tl, from, left, right),
+            Swap::In(at) => (at, false),
+            Swap::Out(at) => (at, true),
+        };
+        let n = left.len().min(right.len());
+        if (!out && from + n as u64 <= at) || (out && from >= at + dsp::SWAP) {
+            return false;
+        }
+        // Through a buffer on the stack, a gain a frame across the crossfade.
+        const K: usize = 256;
+        let mut buf = [[0.0f32; K]; 2];
+        let mut any = false;
+        let mut o = 0;
+        while o < n {
+            let k = (n - o).min(K);
+            let [bl, br] = &mut buf;
+            let (bl, br) = (&mut bl[..k], &mut br[..k]);
+            bl.fill(0.0);
+            br.fill(0.0);
+            let f = from + o as u64;
+            if self.mix_plain(tl, f, bl, br) {
+                any = true;
+                for i in 0..k {
+                    let g = dsp::swap_gain(f + i as u64, at, out);
+                    left[o + i] += bl[i] * g;
+                    right[o + i] += br[i] * g;
+                }
+            }
+            o += k;
+        }
+        any
+    }
+
+    fn mix_plain(
+        &mut self,
+        tl: &clock::Timeline,
+        from: u64,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        match &mut self.warp {
+            Some(w) if w.is_live() => w.mix(&self.clip, tl, from, left, right),
+            _ => dsp::mix_clip(&self.clip, from, left, right),
+        }
+    }
+}
+
+/// An arrangement MIDI clip as its track holds it: with the tempo its frames were worked out
+/// under, when that is not the tempo playing now (it changed, and the page has not sent the
+/// clip again), so it plays by its beats.
+struct ArrMidi {
+    clip: MidiClip,
+    base: Option<clock::Base>,
 }
 
 /// What a return track has that other tracks don't: the delays that line up what reaches it
@@ -2073,6 +2180,8 @@ pub struct Engine {
     /// A tempo change waiting for its frame ([`Command::Retime`] with `at`): the frame, the
     /// grid, the map, and whether the music keeps its place.
     retime_at: Option<(u64, dsp::Grid, Option<Arc<TempoMap>>, bool)>,
+    /// Renders crossfading with the ones they replace ([`Swap`]): how many are under way.
+    swapping: usize,
     /// Stems being tapped (an export), if any.
     taps: Option<Box<Taps>>,
 }
@@ -2227,6 +2336,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         clock: 0,
         rng: clock::Rng::default(),
         retime_at: None,
+        swapping: 0,
         taps: None,
     };
     (
@@ -2338,8 +2448,8 @@ impl Engine {
             if self.playing && self.counting == 0 {
                 if let Some(at) = self.retime_at.as_ref().map(|r| r.0) {
                     if self.position >= at {
-                        if let Some((_, grid, map, keep)) = self.retime_at.take() {
-                            self.retime(grid, map, keep);
+                        if let Some((at, grid, map, keep)) = self.retime_at.take() {
+                            self.retime_landing(grid, map, keep, Some(at));
                             self.status.retimed.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -2403,6 +2513,22 @@ impl Engine {
         self.discard(Garbage::Sample(sample));
     }
 
+    /// Hands back an arrangement clip and its warp.
+    fn give_back_arr(&mut self, c: ArrClip) {
+        if let Some(w) = c.warp {
+            self.discard(Garbage::Warp(w));
+        }
+        self.give_back_clip(c.clip);
+    }
+
+    /// Hands back an arrangement MIDI clip and the tempo it keeps.
+    fn give_back_midi(&mut self, c: ArrMidi) {
+        self.discard(Garbage::Notes(c.clip.notes));
+        if let Some(map) = c.base.and_then(|b| b.map) {
+            self.discard(Garbage::TempoMap(map));
+        }
+    }
+
     /// Hands back everything a clip holds.
     fn give_back_clip(&mut self, clip: Clip) {
         self.discard(Garbage::Sample(clip.sample));
@@ -2422,6 +2548,18 @@ impl Engine {
     /// The tempo becomes `grid` and `map`; with `keep`, everything that runs on the timeline
     /// keeps its beat (see [`Command::Retime`]).
     fn retime(&mut self, grid: dsp::Grid, map: Option<Arc<TempoMap>>, keep: bool) {
+        self.retime_landing(grid, map, keep, None);
+    }
+
+    /// [`Engine::retime`]; `landing`: the frame a scene's tempo was waiting for (clips launched
+    /// for that frame were made at the new tempo already).
+    fn retime_landing(
+        &mut self,
+        grid: dsp::Grid,
+        map: Option<Arc<TempoMap>>,
+        keep: bool,
+        landing: Option<u64>,
+    ) {
         let old_grid = std::mem::replace(&mut self.tempo, grid);
         let old_map = std::mem::replace(&mut self.tempo_map, map);
         let mut moved = false;
@@ -2429,23 +2567,65 @@ impl Engine {
             let old = clock::Timeline::new(old_grid, old_map.as_deref());
             let new = clock::Timeline::new(self.tempo, self.tempo_map.as_deref());
             if !old.same(&new) {
-                let to = |f: u64| clock::keep_beat(&old, &new, f as f64).round().max(0.0) as u64;
-                let p = to(self.position);
-                moved = p != self.position;
+                let to = |f: u64| clock::remap(&old, &new, f);
+                let was = self.position;
+                let p = to(was);
+                moved = p != was;
                 self.position = p;
                 self.loop_range = self
                     .loop_range
                     .map(|(a, b)| (to(a), to(b)))
                     .filter(|(a, b)| b > a);
+                let (returned, status) = (&mut self.returned, &self.status);
                 for t in &mut self.tracks {
-                    t.session.retime(&old, &new);
+                    t.session.retime(&old, &new, landing);
+                    // MIDI clips play by their beats until the page sends them again.
+                    for c in &mut t.midi {
+                        let back = match &c.base {
+                            None => true,
+                            Some(b) => b.timeline().same(&new),
+                        };
+                        if c.base.is_none() {
+                            c.base = Some(clock::Base {
+                                grid: old_grid,
+                                map: old_map.clone(),
+                            });
+                        } else if back {
+                            // Back to the tempo they were made at.
+                            if let Some(map) = c.base.take().and_then(|b| b.map) {
+                                give_back(returned, status, Garbage::TempoMap(map));
+                            }
+                        }
+                    }
+                    // Rendered warped clips keep their beat; the one under the playhead carries
+                    // on from where it is (its audio is still the old tempo's), so it doesn't
+                    // jump. Clips warped as they play are placed by beats already; unwarped
+                    // audio stays where it is in time.
+                    for c in &mut t.clips {
+                        c.swap = match c.swap {
+                            Swap::In(at) => Swap::In(to(at)),
+                            Swap::Out(at) => Swap::Out(to(at)),
+                            Swap::None => Swap::None,
+                        };
+                        if let Some(w) = c.warp.as_deref_mut().filter(|w| w.is_live()) {
+                            w.shift(p as i64 - was as i64);
+                            continue;
+                        }
+                        if c.warp.is_some() {
+                            let (s, e) = (c.clip.start, c.clip.start + c.clip.len);
+                            c.clip.start = if s <= was && was < e {
+                                (s + p).saturating_sub(was)
+                            } else {
+                                to(s)
+                            };
+                        }
+                    }
                 }
             }
         }
         if moved && self.playing && self.counting == 0 {
-            // As a seek: the notes sounding end (their clips come again at the new tempo).
-            self.release_all_notes();
-            // The clips' audio jumps with the playhead: bend over it.
+            // The notes sounding carry on (they end on their beats, above), as in Live. What
+            // the clips' audio jumps by is bent over.
             for t in &mut self.tracks {
                 t.declick.jump();
             }
@@ -2520,7 +2700,35 @@ impl Engine {
         self.status.refused.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Ends the swaps whose crossfade is over: the old render goes, the new one plays on.
+    fn end_swaps(&mut self) {
+        let now = self.position;
+        let mut left = 0;
+        for ti in 0..self.tracks.len() {
+            let mut i = 0;
+            while i < self.tracks[ti].clips.len() {
+                match self.tracks[ti].clips[i].swap {
+                    Swap::Out(at) if now >= at + dsp::SWAP => {
+                        let gone = self.tracks[ti].clips.swap_remove(i);
+                        self.give_back_arr(gone);
+                        continue;
+                    }
+                    Swap::In(at) if now >= at + dsp::SWAP => {
+                        self.tracks[ti].clips[i].swap = Swap::None;
+                    }
+                    Swap::In(_) | Swap::Out(_) => left += 1,
+                    Swap::None => {}
+                }
+                i += 1;
+            }
+        }
+        self.swapping = left;
+    }
+
     fn apply_commands(&mut self) {
+        if self.swapping > 0 {
+            self.end_swaps();
+        }
         self.take_live_notes();
         while let Ok(command) = self.commands.pop() {
             match command {
@@ -2625,32 +2833,77 @@ impl Engine {
                         .get(track)
                         .is_some_and(|t| t.clips.len() < t.clips.capacity());
                     if room {
-                        self.tracks[track].clips.push(clip); // within capacity: no allocation
+                        // within capacity: no allocation
+                        self.tracks[track].clips.push(ArrClip::new(clip, None));
                     } else {
                         self.refuse();
                         self.give_back_clip(clip);
                     }
                 }
-                Command::RemoveClip { track, id } => {
-                    let found = self
+                Command::AddWarpedClip { track, clip, warp } => {
+                    let room = self
                         .tracks
                         .get(track)
-                        .and_then(|t| t.clips.iter().position(|c| c.id == id));
-                    match found {
-                        Some(i) => {
-                            let clip = self.tracks[track].clips.swap_remove(i);
-                            self.give_back_clip(clip);
+                        .is_some_and(|t| t.clips.len() < t.clips.capacity());
+                    if room {
+                        let swap = warp.swaps();
+                        let mut c = ArrClip::new(clip, Some(warp));
+                        // A new render of a clip playing: the two crossfade on the next bar.
+                        let rolling = self.playing && self.counting == 0;
+                        let id = c.clip.id;
+                        let tl = clock::Timeline::new(self.tempo, self.tempo_map.as_deref());
+                        let bar = clock::next_line(&tl, self.position + 1, Quant::Bars(1));
+                        let old = self.tracks[track]
+                            .clips
+                            .iter_mut()
+                            .find(|o| o.clip.id == id && o.swap == Swap::None);
+                        match (swap && rolling, old, bar) {
+                            (true, Some(old), Some(at)) => {
+                                old.swap = Swap::Out(at);
+                                c.swap = Swap::In(at);
+                                self.swapping += 1;
+                            }
+                            _ => {
+                                // At once: the old one goes.
+                                if let Some(i) = self.tracks[track]
+                                    .clips
+                                    .iter()
+                                    .position(|o| o.clip.id == id && swap)
+                                {
+                                    let gone = self.tracks[track].clips.swap_remove(i);
+                                    self.give_back_arr(gone);
+                                }
+                            }
                         }
-                        None => self.refuse(),
+                        self.tracks[track].clips.push(c);
+                    } else {
+                        self.refuse();
+                        self.give_back_arr(ArrClip::new(clip, Some(warp)));
+                    }
+                }
+                Command::RemoveClip { track, id } => {
+                    // Both halves of a swap under way, if it is in one.
+                    let mut found = false;
+                    while let Some(i) = self
+                        .tracks
+                        .get(track)
+                        .and_then(|t| t.clips.iter().position(|c| c.clip.id == id))
+                    {
+                        let clip = self.tracks[track].clips.swap_remove(i);
+                        self.give_back_arr(clip);
+                        found = true;
+                    }
+                    if !found {
+                        self.refuse();
                     }
                 }
                 Command::MoveClip { track, id, start } => {
-                    match self
-                        .tracks
-                        .get_mut(track)
-                        .and_then(|t| t.clips.iter_mut().find(|c| c.id == id))
-                    {
-                        Some(c) => c.start = start,
+                    match self.tracks.get_mut(track).and_then(|t| {
+                        t.clips
+                            .iter_mut()
+                            .find(|c| c.clip.id == id && !matches!(c.swap, Swap::Out(_)))
+                    }) {
+                        Some(c) => c.clip.start = start,
                         None => self.refuse(),
                     }
                 }
@@ -2866,7 +3119,8 @@ impl Engine {
                         .get(track)
                         .is_some_and(|t| t.midi.len() < t.midi.capacity());
                     if room {
-                        self.tracks[track].midi.push(clip); // within capacity
+                        // within capacity
+                        self.tracks[track].midi.push(ArrMidi { clip, base: None });
                     } else {
                         self.refuse();
                         self.discard(Garbage::Notes(clip.notes));
@@ -2876,11 +3130,11 @@ impl Engine {
                     let found = self
                         .tracks
                         .get(track)
-                        .and_then(|t| t.midi.iter().position(|c| c.id == id));
+                        .and_then(|t| t.midi.iter().position(|c| c.clip.id == id));
                     match found {
                         Some(i) => {
                             let clip = self.tracks[track].midi.swap_remove(i);
-                            self.discard(Garbage::Notes(clip.notes));
+                            self.give_back_midi(clip);
                         }
                         None => self.refuse(),
                     }
@@ -2889,9 +3143,20 @@ impl Engine {
                     match self
                         .tracks
                         .get_mut(track)
-                        .and_then(|t| t.midi.iter_mut().find(|c| c.id == id))
+                        .and_then(|t| t.midi.iter_mut().find(|c| c.clip.id == id))
                     {
-                        Some(c) => c.start = start,
+                        // Moved by the page, under the tempo playing now: a clip still
+                        // playing by an earlier tempo's frames is placed in those.
+                        Some(c) => {
+                            c.clip.start = match &c.base {
+                                Some(b) => {
+                                    let now =
+                                        clock::Timeline::new(self.tempo, self.tempo_map.as_deref());
+                                    clock::remap(&now, &b.timeline(), start)
+                                }
+                                None => start,
+                            }
+                        }
                         None => self.refuse(),
                     }
                 }
@@ -3297,10 +3562,10 @@ impl Engine {
                 Command::RemoveAllClips => {
                     for t in 0..self.tracks.len() {
                         while let Some(clip) = self.tracks[t].clips.pop() {
-                            self.give_back_clip(clip);
+                            self.give_back_arr(clip);
                         }
                         while let Some(clip) = self.tracks[t].midi.pop() {
-                            self.discard(Garbage::Notes(clip.notes));
+                            self.give_back_midi(clip);
                         }
                     }
                 }
@@ -3569,8 +3834,8 @@ impl Engine {
                         None
                     };
                     let upto = upto.unwrap_or(n);
-                    for clip in &track.clips {
-                        any |= dsp::mix_clip(clip, from, &mut sl[..upto], &mut sr[..upto]);
+                    for c in &mut track.clips {
+                        any |= c.mix(&tl, from, &mut sl[..upto], &mut sr[..upto]);
                     }
                 }
                 if rolling && track.session.busy(from, n) {
@@ -3593,12 +3858,22 @@ impl Engine {
                     // After a jump, the lanes of the clips under the playhead send where they
                     // stand first.
                     if std::mem::take(&mut track.chase) {
-                        for clip in &track.midi {
-                            chase_controls(clip, from, events);
+                        for c in &track.midi {
+                            let at = match &c.base {
+                                Some(b) => clock::remap(&tl, &b.timeline(), from),
+                                None => from,
+                            };
+                            chase_controls(&c.clip, at, events);
                         }
                     }
-                    for clip in &track.midi {
-                        if !note_events(clip, from, upto, events) {
+                    for c in &track.midi {
+                        let ok = match &c.base {
+                            None => note_events(&c.clip, from, upto, events),
+                            Some(b) => {
+                                note_events_based(&c.clip, &b.timeline(), &tl, from, upto, events)
+                            }
+                        };
+                        if !ok {
                             self.status.refused.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -4021,6 +4296,31 @@ fn note_events(clip: &MidiClip, from: u64, n: usize, events: &mut Vec<NoteEvent>
     )
 }
 
+/// [`note_events`] for a clip whose frames were worked out under `old`, heard under `new`.
+fn note_events_based(
+    clip: &MidiClip,
+    old: &clock::Timeline,
+    new: &clock::Timeline,
+    from: u64,
+    n: usize,
+    events: &mut Vec<NoteEvent>,
+) -> bool {
+    let at = |r: u64| clock::remap(old, new, clip.start + r);
+    let rel = |f: u64| clock::keep_beat(new, old, f as f64) - clip.start as f64;
+    let to = from + n as u64;
+    note_events_remapped(
+        &clip.notes,
+        at,
+        rel,
+        at(clip.len),
+        from,
+        from,
+        from,
+        to,
+        events,
+    )
+}
+
 /// The same for notes placed at `start` and cut off at `start + len`, over the frames
 /// `[from, to)`, events counted from `block` (the block's first frame): a session clip's loop
 /// places its notes again each time round, and ends them where it stops. A note cut off at
@@ -4083,6 +4383,89 @@ fn note_events_at(
             let t = start + c.at;
             if t >= hi {
                 break;
+            }
+            if events.len() == events.capacity() {
+                return false;
+            }
+            events.push(NoteEvent::control(
+                (t - block) as u32,
+                c.kind,
+                c.number,
+                c.value,
+            ));
+        }
+    }
+    true
+}
+
+/// [`note_events_at`] for notes whose frames were worked out under another tempo than the
+/// one playing now (the tempo changed and the page has not sent them again): `at` turns a
+/// frame of theirs (from where they are placed) into a timeline frame now, `rel` the other
+/// way (fractional). Both keep the beat, so a note that sounds when the tempo changes ends on
+/// its beat, and none sounds twice or not at all. Notes end at `end` (a timeline frame now).
+/// A note never ends before it starts, however short the new tempo makes it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn note_events_remapped(
+    notes: &Notes,
+    at: impl Fn(u64) -> u64,
+    rel: impl Fn(u64) -> f64,
+    end: u64,
+    block: u64,
+    since: u64,
+    from: u64,
+    to: u64,
+    events: &mut Vec<NoteEvent>,
+) -> bool {
+    let since = since.min(from);
+    let start = at(0);
+    if start >= to || end < from {
+        return true;
+    }
+    // Their frames that can land in [since, to), with a frame to spare each side for rounding.
+    let lo = rel(since.saturating_sub(1)).floor() - 1.0;
+    let hi = rel(to + 1).ceil() + 1.0;
+    let lo_frame = if lo > 0.0 { lo as u64 } else { 0 };
+    let all = notes.as_slice();
+    let first = all.partition_point(|n| n.start < lo_frame.saturating_sub(notes.longest));
+    for note in &all[first..] {
+        if note.start as f64 > hi {
+            break;
+        }
+        let on = at(note.start);
+        if on >= end || on >= to {
+            break;
+        }
+        let off = at(note.start + note.len).max(on + 1).min(end);
+        let on = if on >= since && on < from && off > from {
+            from
+        } else {
+            on
+        };
+        for (t, is_on) in [(on, true), (off, false)] {
+            if t >= from && t < to {
+                if events.len() == events.capacity() {
+                    return false;
+                }
+                events.push(NoteEvent::note(
+                    (t - block) as u32,
+                    is_on,
+                    note.pitch,
+                    note.velocity,
+                ));
+            }
+        }
+    }
+    let controls = notes.controls();
+    let (lo_t, hi_t) = (from.max(start), to.min(end));
+    if !controls.is_empty() && lo_t < hi_t {
+        let first = controls.partition_point(|c| (c.at as f64) < lo);
+        for c in &controls[first..] {
+            if c.at as f64 > hi {
+                break;
+            }
+            let t = at(c.at);
+            if t < lo_t || t >= hi_t {
+                continue;
             }
             if events.len() == events.capacity() {
                 return false;

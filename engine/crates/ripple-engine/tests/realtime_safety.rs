@@ -188,6 +188,46 @@ fn process_never_allocates_or_frees() {
             })
             .unwrap();
         }
+        // Warped clips: warped as they play (Tones, Re-Pitch with a shape), and a render that
+        // moves with its beat; some refused on a full track, their warps going back.
+        {
+            use ripple_engine::stretch::{ClipWarp, Mode};
+            let mode = [Mode::Tones, Mode::Repitch, Mode::Beats][round as usize % 3];
+            let warp = if mode == Mode::Beats {
+                ClipWarp::rendered()
+            } else {
+                let b0 = (round % 4) as f64;
+                ClipWarp::live(mode, b0, &[(0.0, 0.0), (8.0, 40_000.0)], b0, b0 + 6.0)
+            };
+            let mut clip = Clip::whole(20_000 + round, (round as u64) * 32, sample.clone());
+            if mode == Mode::Repitch {
+                clip.fade_in = 128;
+                clip.shape = ClipShape::make(true, false, vec![(0, 0.5), (9000, 1.0)], vec![]);
+            }
+            ctl.send(Command::AddWarpedClip {
+                track: (track + 1) % 8,
+                clip,
+                warp: Box::new(warp),
+            })
+            .unwrap();
+            if round % 3 == 1 {
+                ctl.send(Command::RemoveClip {
+                    track: (track + 1) % 8,
+                    id: 20_000 + round - 1,
+                })
+                .unwrap();
+            }
+            // A new render of a rendered one swaps in on the next bar (the old goes back once
+            // the crossfade is over, in a later block).
+            if round % 3 == 2 && round >= 3 {
+                ctl.send(Command::AddWarpedClip {
+                    track: (track + 1) % 8,
+                    clip: Clip::whole(20_000 + round, 0, sample.clone()),
+                    warp: Box::new(ClipWarp::rendered().swapping()),
+                })
+                .unwrap();
+            }
+        }
         // Stems tapped after the faders (an export's), and taken off again.
         if round % 10 == 3 {
             let lanes = [0, 1, 2, 3, 4, 5, 6, 7, RETURN_LANE];
