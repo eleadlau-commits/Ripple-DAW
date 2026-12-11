@@ -406,7 +406,7 @@ export function applyDevices(w, lane, m) {
   let all = deviceState.get(w);
   if (!all) deviceState.set(w, (all = new Map()));
   let st = all.get(lane);
-  if (!st) all.set(lane, (st = { units: new Map(), racks: new Map(), order: null }));
+  if (!st) all.set(lane, (st = { units: new Map(), racks: new Map(), chains: new Map(), order: null }));
   const seen = new Set();
   for (const u of m.units || []) {
     seen.add(u.slot);
@@ -415,6 +415,7 @@ export function applyDevices(w, lane, m) {
       stage(w, u.floats);
       w.rl_device(lane, u.slot, u.code, u.on ? 1 : 0);
       st.racks.delete(u.slot);
+      st.chains.delete(u.slot);
     } else if (prev.key !== key) {
       stage(w, u.floats);
       w.rl_device_params(lane, u.slot, u.on ? 1 : 0);
@@ -428,6 +429,16 @@ export function applyDevices(w, lane, m) {
     w.rl_rack_layout(lane, r.slot, r.chains.length, r.maps.length);
     st.racks.set(r.slot, key);
   }
+  // Instrument, Drum and MIDI Effect Racks' chains (ripple_engine::racks::ChainLayout::from_floats).
+  for (const c of m.chains || []) {
+    if (!w.rl_chain_layout) break;
+    const key = JSON.stringify([c.chains, c.returns, c.floats]);
+    if (st.chains.get(c.slot) === key) continue;
+    const at = w.rl_chain_ptr(); // first: making the staging room may grow the memory
+    new Float32Array(w.memory.buffer, at, c.floats.length).set(c.floats);
+    w.rl_chain_layout(lane, c.slot, c.chains, c.returns);
+    st.chains.set(c.slot, key);
+  }
   const order = JSON.stringify(m.order || []);
   if (st.order !== order) {
     stage(w, m.order || []);
@@ -439,5 +450,6 @@ export function applyDevices(w, lane, m) {
     w.rl_device_clear(lane, slot);
     st.units.delete(slot);
     st.racks.delete(slot);
+    st.chains.delete(slot);
   }
 }

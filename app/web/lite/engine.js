@@ -4,7 +4,7 @@
 
 import { createWarper } from './warp.js';
 import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats } from './mixwasm.js';
-import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES } from '../../../core/lite.js';
+import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE } from '../../../core/lite.js';
 
 // The master, in the device and automation messages and as an Audio From
 // (ripple_engine::MASTER_TRACK): the song's MASTER_LANE.
@@ -163,6 +163,12 @@ export class EngineLink {
     if (this.instruments.get(track) === key) return;
     this.instruments.set(track, key);
     this.send({ type: 'instrument', track, synth, kind });
+    // A rack chain's instrument let go of is made anew next time: what it was sent goes too.
+    if (!synth && track >= CHAIN_LANE) {
+      for (const k of [...(this.sampled?.keys() || [])]) if (/^[a-z]+(\d+)/.exec(k)?.[1] === String(track)) this.sampled.delete(k);
+      this.wavetables?.delete(track);
+      this.synth2s?.delete(track);
+    }
   }
   // A track's Sampler: its sample (an id from addSample, or null) and settings (samplerOf).
   // Only what changed is sent.

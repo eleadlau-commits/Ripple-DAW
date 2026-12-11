@@ -285,6 +285,48 @@ export class Song {
     return this.audio.get(id);
   }
 
+  // A track's instruments to the engine: its own (or, playing a rack, a silent one) and its
+  // rack's chains', each on its lane; chain lanes it no longer plays let go of theirs.
+  async syncInstruments(t) {
+    const targets = L.instrumentTargets(t);
+    if (!targets.length) this.engine.instrument(t.lane, null);
+    const lanes = new Set();
+    for (const x of targets) {
+      lanes.add(x.lane);
+      if (x.off) { this.engine.instrument(x.lane, null); continue; }
+      this.engine.instrument(x.lane, x.synth, x.kind);
+      await this.syncTarget(x);
+    }
+    this.chainLanes ||= new Map();
+    for (const l of this.chainLanes.get(t.lane) || []) if (!lanes.has(l)) this.engine.instrument(l, null);
+    this.chainLanes.set(t.lane, [...lanes].filter((l) => l !== t.lane));
+  }
+  // One instrument's settings and samples (the Sampler's and pads' samples are the song's files,
+  // handed over like clips').
+  async syncTarget(x) {
+    if (x.kind === 'sampler') {
+      const s = x.settings;
+      const a = s.media ? await this.media(s.media) : null;
+      this.engine.sampler(x.lane, a?.sample ?? null, s);
+      for (let i = 0; i < L.ZONES; i++) {
+        const z = s.zones[i];
+        const za = z ? await this.media(z.media) : null;
+        this.engine.zone(x.lane, i, za?.sample ?? null, z ?? null);
+      }
+    } else if (x.kind === 'drums') {
+      for (let i = 0; i < x.pads.length; i++) {
+        const p = x.pads[i];
+        const a = p.media ? await this.media(p.media) : null;
+        this.engine.pad(x.lane, i, a?.sample ?? null, p);
+      }
+    } else if (x.kind === 'wavetable') {
+      const ids = [];
+      for (const o of x.settings.osc) ids.push(o.table === 'user' && o.media ? (await this.wavetableMedia(o.media))?.sample ?? null : null);
+      this.engine.wavetable(x.lane, x.settings, ids);
+    } else if (x.kind === 'drift' || x.kind === 'fm') {
+      this.engine.synth2(x.lane, x.kind, x.settings);
+    }
+  }
   // A wavetable WAV of the song for the Wavetable synth: its cycles as written (not resampled,
   // so each stays 2048 samples), handed to the engine. { sample, data } or null.
   wavetableMedia(id) {
@@ -622,29 +664,9 @@ export class Song {
     for (const t of tracks) {
       this.engine.track(t.lane, t);
       this.engine.fx(t.lane, this.withMidiFx(t));
-      this.engine.instrument(t.lane, t.instrument, t.instrumentKind);
-      // The Sampler's and the Drum Rack's samples are the song's files, handed over like clips'.
-      if (t.instrument && t.instrumentKind === 'sampler') {
-        const a = t.sampler.media ? await this.media(t.sampler.media) : null;
-        this.engine.sampler(t.lane, a?.sample ?? null, t.sampler);
-        for (let i = 0; i < L.ZONES; i++) {
-          const z = t.sampler.zones[i];
-          const za = z ? await this.media(z.media) : null;
-          this.engine.zone(t.lane, i, za?.sample ?? null, z ?? null);
-        }
-      } else if (t.instrument && t.instrumentKind === 'drums') {
-        for (let i = 0; i < L.PADS; i++) {
-          const p = t.drums.pads[i];
-          const a = p.media ? await this.media(p.media) : null;
-          this.engine.pad(t.lane, i, a?.sample ?? null, p);
-        }
-      } else if (t.instrument && t.instrumentKind === 'wavetable') {
-        const ids = [];
-        for (const o of t.wavetable.osc) ids.push(o.table === 'user' && o.media ? (await this.wavetableMedia(o.media))?.sample ?? null : null);
-        this.engine.wavetable(t.lane, t.wavetable, ids);
-      } else if (t.instrument && (t.instrumentKind === 'drift' || t.instrumentKind === 'fm')) {
-        this.engine.synth2(t.lane, t.instrumentKind, t[t.instrumentKind]);
-      }
+      // What plays its notes: its instrument, or its Instrument or Drum Rack's chains'
+      // instruments on their chain lanes (core/lite.js instrumentTargets).
+      await this.syncInstruments(t);
       const laneMidi = midi.filter((c) => c.lane === t.lane);
       // Clip envelopes saved under a device's old key move the device that key names now.
       const envMidi = laneMidi.map((c) => (c.envelopes ? { ...c, envelopes: Object.fromEntries(Object.entries(c.envelopes).map(([k, v]) => [L.resolveKey(t, k), v])) } : c));
@@ -994,33 +1016,34 @@ export class Song {
     }
     const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, drift: t.drift, fm: t.fm, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
     // The Sampler's and the pads' samples, by their index in `samples`.
-    const samplers = [], pads = [], wavetables = [], zones = [];
+    const samplers = [], pads = [], wavetables = [], zones = [], instruments = [];
     for (const t of this.tracks()) {
-      if (!t.instrument) continue;
-      if (t.instrumentKind === 'wavetable') {
-        const idx = [];
-        for (const o of t.wavetable.osc) {
-          const a = o.table === 'user' && o.media ? await this.wavetableMedia(o.media) : null;
-          idx.push(a ? keep(`wt:${o.media}`, { numberOfChannels: 1, getChannelData: () => a.data }) : null);
-        }
-        wavetables.push({ track: t.lane, settings: t.wavetable, samples: idx });
-      }
-      if (t.instrumentKind === 'sampler' && t.sampler.media) {
-        const a = await this.media(t.sampler.media);
-        if (a?.buffer) samplers.push({ track: t.lane, sample: keep(`${t.sampler.media}@1`, a.buffer), settings: t.sampler });
-      }
-      if (t.instrumentKind === 'sampler') {
-        if (!t.sampler.media) samplers.push({ track: t.lane, sample: null, settings: t.sampler });
-        for (let i = 0; i < t.sampler.zones.length; i++) {
-          const z = t.sampler.zones[i];
-          const a = await this.media(z.media);
-          if (a?.buffer) zones.push({ track: t.lane, zone: i, sample: keep(`${z.media}@1`, a.buffer), settings: z });
-        }
-      } else if (t.instrumentKind === 'drums') {
-        for (let i = 0; i < L.PADS; i++) {
-          const p = t.drums.pads[i];
-          const a = p.media ? await this.media(p.media) : null;
-          if (a?.buffer) pads.push({ track: t.lane, pad: i, sample: keep(`${p.media}@1`, a.buffer), settings: p });
+      for (const x of L.instrumentTargets(t)) {
+        if (x.off) continue;
+        instruments.push({ track: x.lane, synth: x.synth, kind: x.kind, settings: x.settings });
+        if (x.kind === 'wavetable') {
+          const idx = [];
+          for (const o of x.settings.osc) {
+            const a = o.table === 'user' && o.media ? await this.wavetableMedia(o.media) : null;
+            idx.push(a ? keep(`wt:${o.media}`, { numberOfChannels: 1, getChannelData: () => a.data }) : null);
+          }
+          wavetables.push({ track: x.lane, settings: x.settings, samples: idx });
+        } else if (x.kind === 'sampler') {
+          const s = x.settings;
+          const a = s.media ? await this.media(s.media) : null;
+          if (a?.buffer) samplers.push({ track: x.lane, sample: keep(`${s.media}@1`, a.buffer), settings: s });
+          else samplers.push({ track: x.lane, sample: null, settings: s });
+          for (let i = 0; i < s.zones.length; i++) {
+            const z = s.zones[i];
+            const za = await this.media(z.media);
+            if (za?.buffer) zones.push({ track: x.lane, zone: i, sample: keep(`${z.media}@1`, za.buffer), settings: z });
+          }
+        } else if (x.kind === 'drums') {
+          for (let i = 0; i < x.pads.length; i++) {
+            const p = x.pads[i];
+            const a = p.media ? await this.media(p.media) : null;
+            if (a?.buffer) pads.push({ track: x.lane, pad: i, sample: keep(`${p.media}@1`, a.buffer), settings: p });
+          }
         }
       }
     }
@@ -1057,7 +1080,7 @@ export class Song {
       autoAt: Math.round(start * RATE),
     };
     return {
-      tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, master: master.gain, crossfader: master.crossfader, masterFx, returns,
+      tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, instruments, master: master.gain, crossfader: master.crossfader, masterFx, returns,
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
       tempoMap: tempoMapMessage(tempo),
       start: Math.round(start * RATE), end: Math.round(end * RATE),

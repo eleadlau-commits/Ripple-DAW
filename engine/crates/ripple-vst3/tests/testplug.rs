@@ -390,3 +390,111 @@ fn split_state_reads_both_parts() {
     assert_eq!(split_state(&b), Some((&[7u8, 8][..], &[][..])));
     assert_eq!(split_state(&b[..7]), None);
 }
+
+/// An Instrument Rack's macro moves a VST3 parameter: the plug-in sits in a chain of the rack
+/// (an insert slot in the chain's order) and the macro is mapped to its gain.
+#[test]
+fn a_rack_macro_moves_a_plugin_parameter() {
+    use ripple_engine::chain::{
+        MacroMap, Order, RackLayout, CHAIN_RACK_FLOATS, INSERT_BASE, INSTRUMENT_RACK,
+    };
+    use ripple_engine::racks::{chain_lane, ChainLayout};
+    use ripple_engine::synth::SynthSettings;
+    let dir = bundle();
+    let module = Module::load(&find(std::slice::from_ref(&dir))[0]).unwrap();
+    let cid = module.classes()[0].cid;
+    let level = |macro0: f32| {
+        let (mut engine, mut c) = new(Config {
+            tracks: 2,
+            clips_per_track: 4,
+            max_block: 256,
+            ..Config::default()
+        });
+        let (_ctl, proc) = module.instantiate(&cid, 256).unwrap();
+        c.send(Command::SetInstrument {
+            track: 0,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        c.send(Command::SetTrackArm {
+            track: 0,
+            arm: true,
+        })
+        .unwrap();
+        c.send(Command::SetPlugin {
+            track: 0,
+            slot: Slot::Insert(0),
+            plugin: Some(Box::new(proc)),
+        })
+        .unwrap();
+        let mut floats = [0.0; CHAIN_RACK_FLOATS];
+        floats[0] = macro0;
+        let rack = c.device(INSTRUMENT_RACK, true, &floats);
+        c.send(Command::SetDevice {
+            track: 0,
+            slot: 0,
+            device: rack,
+        })
+        .unwrap();
+        c.send(Command::SetDeviceOrder {
+            track: 0,
+            order: Order::new(&[0]),
+        })
+        .unwrap();
+        let mut l = ChainLayout {
+            count: 1,
+            ..Default::default()
+        };
+        l.chains[0].order = Order::new(&[INSERT_BASE]);
+        c.send(Command::SetChainLayout {
+            track: 0,
+            slot: 0,
+            layout: Box::new(l),
+        })
+        .unwrap();
+        let mut maps = RackLayout::default();
+        maps.maps[0] = MacroMap {
+            macro_index: 0,
+            target: INSERT_BASE,
+            param: 0,
+            min: 0.0,
+            max: 1.0,
+            log: false,
+        };
+        maps.map_count = 1;
+        c.send(Command::SetRackLayout {
+            track: 0,
+            slot: 0,
+            layout: Box::new(maps),
+        })
+        .unwrap();
+        c.send(Command::SetInstrument {
+            track: chain_lane(0, 0),
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        c.send(Command::NoteOn {
+            track: 0,
+            pitch: 60,
+            velocity: 1.0,
+        })
+        .unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut sum = 0.0f32;
+        for i in 0..40 {
+            engine.process(&mut l, &mut r);
+            if i >= 20 {
+                sum += l.iter().map(|x| x * x).sum::<f32>();
+            }
+            c.collect();
+        }
+        sum.sqrt()
+    };
+    let (quiet, loud) = (level(0.25), level(1.0));
+    assert!(loud > 0.01, "the rack plays through the plug-in: {loud}");
+    assert!(
+        (loud / quiet - 4.0).abs() < 0.4,
+        "the macro sets the plug-in's gain: {quiet} {loud}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

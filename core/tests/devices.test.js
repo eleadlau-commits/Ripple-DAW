@@ -24,8 +24,8 @@ test('an older song reads as devices in the order it ran, with ids of their kind
   const { w, room } = song([OLD]);
   const before = JSON.stringify(room.tracks);
   const t = L.tracksOf(w, room.id)[0];
-  assert.deepEqual(t.devices.map((d) => d.id), ['midiChord', 'midiArp', 'gate', 'plug1', 'eq', 'comp', 'reverb']);
-  assert.deepEqual(t.devices.map((d) => d.on), [true, true, true, true, true, false, true]);
+  assert.deepEqual(t.devices.map((d) => d.id), ['midiChord', 'midiArp', 'synth', 'gate', 'plug1', 'eq', 'comp', 'reverb']);
+  assert.deepEqual(t.devices.map((d) => d.on), [true, true, true, true, true, true, false, true]);
   assert.equal(t.devices.find((d) => d.id === 'eq').mid, 4);
   assert.equal(t.devices.find((d) => d.id === 'reverb').mix, 0.2);
   assert.equal(t.devices.find((d) => d.id === 'plug1').slot, 1);
@@ -45,7 +45,7 @@ test('saving writes devices[] and the old fields from the first device of each k
   L.addDevice(w, room.id, 0, 'eq'); // a second EQ, at the end
   L.setDevice(w, room.id, 0, 'eq-2', { mid: -6 });
   const saved = M.roomOf(w, room.id).tracks.find((x) => x.lane === 0);
-  assert.deepEqual(saved.devices.map((d) => d.id), ['midiChord', 'midiArp', 'gate', 'plug1', 'eq', 'comp', 'reverb', 'eq-2']);
+  assert.deepEqual(saved.devices.map((d) => d.id), ['midiChord', 'midiArp', 'synth', 'gate', 'plug1', 'eq', 'comp', 'reverb', 'eq-2']);
   assert.equal(saved.eq.mid, 4, 'eq: the first EQ, for older versions');
   assert.deepEqual(saved.chain, ['gate', 'plugins', 'eq', 'comp', 'reverb']);
   assert.ok(saved.automation['dev:eq:mid'], 'automation saved under its new key');

@@ -33,8 +33,10 @@ pub mod fx;
 pub mod fx2;
 pub mod hybrid;
 pub mod inserts;
+pub mod instrument;
 pub mod master;
 pub mod midifx;
+pub mod racks;
 pub mod session;
 pub mod shifter;
 pub use clock::{Follow, FollowAction, Quant};
@@ -1123,6 +1125,21 @@ pub enum Command {
         memory: Box<dyn std::any::Any + Send>,
     },
     /// A rack's chains and macro mappings; the old layout goes back.
+    /// The chains of an Instrument Rack, a Drum Rack or a MIDI Effect Rack in slot `slot`:
+    /// what each runs, its zones, mix, choke group and sends, and a Drum Rack's return chains
+    /// ([`racks::ChainLayout`]). The old layout goes back to be freed.
+    SetChainLayout {
+        track: usize,
+        slot: usize,
+        layout: Box<racks::ChainLayout>,
+    },
+    /// The built-in instruments of a rack's chain (`track` is a chain lane,
+    /// [`racks::chain_lane`]), or none. Sent by the [`Controller`] on its own ahead of the first
+    /// [`Command::SetInstrument`] for a chain lane, and in place of turning one off.
+    SetChainInstrument {
+        track: usize,
+        inst: Option<Box<instrument::Builtin>>,
+    },
     SetRackLayout {
         track: usize,
         slot: usize,
@@ -1608,6 +1625,10 @@ pub struct Controller {
     /// The devices in free-chain slots whose buffers follow their settings (a Hybrid Reverb's
     /// impulse response), by owner and slot: their kind and what their buffers were made for.
     renewals: std::collections::HashMap<(usize, usize), (u16, u64)>,
+    /// The rack chain lanes whose instruments have been made ([`Command::SetChainInstrument`]).
+    chain_made: std::collections::HashSet<usize>,
+    /// Voices per instrument, for the chains' instruments.
+    voices: usize,
 }
 
 /// A command the queue had no room for; try again after the next block.
@@ -1635,6 +1656,39 @@ impl Controller {
     #[allow(clippy::result_large_err)]
     pub fn send(&mut self, command: Command) -> Result<(), QueueFull> {
         let command = match self.place_returns(command) {
+            // A rack chain's instrument: made here the first time it is set, and handed back
+            // (in place of switching it off) when it goes.
+            Command::SetInstrument { track, synth } if racks::chain_of(track).is_some() => {
+                match synth {
+                    None => {
+                        self.chain_made.remove(&track);
+                        Command::SetChainInstrument { track, inst: None }
+                    }
+                    Some(s) => {
+                        if !self.chain_made.contains(&track) {
+                            if self.commands.slots() < 2 {
+                                return Err(QueueFull(Command::SetInstrument {
+                                    track,
+                                    synth: Some(s),
+                                }));
+                            }
+                            let inst = instrument::Builtin::new(
+                                self.voices,
+                                wavetable::Wavetable::shared(0),
+                            );
+                            let _ = self.commands.push(Command::SetChainInstrument {
+                                track,
+                                inst: Some(Box::new(inst)),
+                            });
+                            self.chain_made.insert(track);
+                        }
+                        Command::SetInstrument {
+                            track,
+                            synth: Some(s),
+                        }
+                    }
+                }
+            }
             Command::AddClip { track, clip } => Command::AddClip {
                 track,
                 clip: clip.clamped(),
@@ -1762,6 +1816,10 @@ impl Controller {
         if track == MASTER_TRACK {
             return MASTER_SLOT;
         }
+        // A rack chain's lane stays one, of a track the engine has.
+        if let Some((t, _)) = racks::chain_of(track) {
+            return if t < self.tracks { track } else { usize::MAX };
+        }
         match track.checked_sub(RETURN_LANE) {
             Some(r) if r < self.returns => self.tracks + r,
             Some(_) => usize::MAX,
@@ -1824,6 +1882,8 @@ impl Controller {
             | C::SetDeviceParams { track, .. }
             | C::SetDeviceOrder { track, .. }
             | C::SetRackLayout { track, .. }
+            | C::SetChainLayout { track, .. }
+            | C::SetChainInstrument { track, .. }
             | C::SetDeviceMemory { track, .. }
             | C::SetAutomation { track, .. }
             | C::SetSidechainSource { track, .. }
@@ -1973,16 +2033,11 @@ struct Track {
     idle: u64,
     midi: Vec<ArrMidi>,
     instrument: bool,
-    synth: synth::Synth,
-    /// Which built-in instrument plays the notes; the Sampler and Drum Rack (boxed: big, and
-    /// only one of the three runs).
-    kind: sampler::Kind,
-    sampler: Box<sampler::Sampler>,
-    drums: Box<sampler::DrumRack>,
-    wavetable: Box<wavetable::WavetableSynth>,
-    /// Instruments round three (boxed: cold unless chosen).
-    drift: Box<drift::Drift>,
-    fm: Box<fm::Fm>,
+    /// The built-in instruments, and which one plays the notes.
+    inst: instrument::Builtin,
+    /// The built-in instruments of its Instrument Rack's or Drum Rack's chains, by chain
+    /// ([`racks::CHAINS`]; made on the control side, by [`Command::SetChainInstrument`]).
+    chain_insts: Box<[Option<Box<instrument::Builtin>>]>,
     /// A plug-in playing the notes in place of the synth.
     player: Option<Box<dyn Plugin>>,
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
@@ -2132,6 +2187,42 @@ impl ReturnIn {
 }
 
 impl Track {
+    /// Plays its Instrument or Drum Rack (in free-chain slot `slot`) over the block's events,
+    /// adding its sound; whether it made any, and the pads hit. Its chains' effects hear no
+    /// sidechains.
+    #[allow(clippy::too_many_arguments)]
+    fn play_rack(
+        &mut self,
+        slot: usize,
+        transport: &Transport,
+        beat: f64,
+        events: &[NoteEvent],
+        cut: Option<usize>,
+        sl: &mut [f32],
+        sr: &mut [f32],
+    ) -> (bool, u32) {
+        let ctx = chain::Ctx {
+            clock: effects::Clock {
+                playing: transport.playing,
+                quarters: transport.quarters(),
+                frames_per_beat: beat,
+            },
+            keys: [None; routing::SIDECHAINS],
+            lookahead: self.fx.limiter.lookahead,
+        };
+        let mut play = racks::Play {
+            inserts: &mut self.inserts,
+            transport,
+            ctx: &ctx,
+            cut,
+            hits: 0,
+        };
+        let made = self
+            .units
+            .play_rack(slot, &mut self.chain_insts, events, &mut play, sl, sr);
+        (made, play.hits)
+    }
+
     /// Runs its devices, in the chain's order, over its sound; `keys` are what its sidechains
     /// hear this block (the fixed chain's compressor hears the first, its gate the second).
     #[inline]
@@ -2362,85 +2453,60 @@ impl Track {
 
     /// Whether its built-in instrument still sounds.
     fn builtin_active(&self) -> bool {
-        match self.kind {
-            sampler::Kind::Synth => self.synth.active(),
-            sampler::Kind::Sampler => self.sampler.active(),
-            sampler::Kind::Drums => self.drums.active(),
-            sampler::Kind::Wavetable => self.wavetable.active(),
-            sampler::Kind::Drift => self.drift.active(),
-            sampler::Kind::Fm => self.fm.active(),
-        }
+        self.inst.active()
     }
 
     /// A note on (velocity above 0) or off for its built-in instrument.
     fn builtin_note(&mut self, on: bool, pitch: u8, velocity: f32) {
-        match (self.kind, on) {
-            (sampler::Kind::Synth, true) => self.synth.note_on(pitch, velocity),
-            (sampler::Kind::Synth, false) => self.synth.note_off(pitch),
-            (sampler::Kind::Sampler, true) => self.sampler.note_on(pitch, velocity),
-            (sampler::Kind::Sampler, false) => self.sampler.note_off(pitch),
-            (sampler::Kind::Drums, true) => self.drums.note_on(pitch, velocity),
-            (sampler::Kind::Drums, false) => self.drums.note_off(pitch),
-            (sampler::Kind::Wavetable, true) => self.wavetable.note_on(pitch, velocity),
-            (sampler::Kind::Wavetable, false) => self.wavetable.note_off(pitch),
-            (sampler::Kind::Drift, true) => self.drift.note_on(pitch, velocity),
-            (sampler::Kind::Drift, false) => self.drift.note_off(pitch),
-            (sampler::Kind::Fm, true) => self.fm.note_on(pitch, velocity),
-            (sampler::Kind::Fm, false) => self.fm.note_off(pitch),
-        }
+        self.inst.note(on, pitch, velocity);
     }
 
     /// A controller for its built-in instrument (the Drum Rack takes none).
     fn builtin_control(&mut self, kind: EventKind, number: u8, value: f32) {
-        match self.kind {
-            sampler::Kind::Synth => self.synth.control(kind, number, value),
-            sampler::Kind::Sampler => self.sampler.control(kind, number, value),
-            sampler::Kind::Drums => {}
-            sampler::Kind::Wavetable => self.wavetable.control(kind, number, value),
-            sampler::Kind::Drift => self.drift.control(kind, number, value),
-            sampler::Kind::Fm => self.fm.control(kind, number, value),
-        }
+        self.inst.control(kind, number, value);
     }
 
     /// One event for its built-in instrument.
     fn builtin_event(&mut self, e: &NoteEvent) {
-        if e.is_note() {
-            self.builtin_note(e.on, e.pitch, e.velocity);
-        } else {
-            self.builtin_control(e.kind, e.pitch, e.velocity);
+        self.inst.event(e);
+    }
+
+    /// Pitch bend, mod wheel and pedal back to rest, on every built-in instrument (its racks'
+    /// chains' too).
+    fn builtin_reset_controls(&mut self) {
+        self.inst.reset_controls();
+        for b in self.chain_insts.iter_mut().flatten() {
+            b.reset_controls();
         }
     }
 
-    /// Pitch bend, mod wheel and pedal back to rest, on both instruments that take them.
-    fn builtin_reset_controls(&mut self) {
-        self.synth.reset_controls();
-        self.sampler.reset_controls();
-        self.wavetable.reset_controls();
-        self.drift.reset_controls();
-        self.fm.reset_controls();
-    }
-
+    /// Lets every held note go, on its instrument and its racks' chains.
     fn builtin_release_all(&mut self) {
-        match self.kind {
-            sampler::Kind::Synth => self.synth.release_all(),
-            sampler::Kind::Sampler => self.sampler.release_all(),
-            sampler::Kind::Drums => self.drums.release_all(),
-            sampler::Kind::Wavetable => self.wavetable.release_all(),
-            sampler::Kind::Drift => self.drift.release_all(),
-            sampler::Kind::Fm => self.fm.release_all(),
+        self.inst.release_all();
+        for b in self.chain_insts.iter_mut().flatten() {
+            b.release_all();
         }
     }
 
     /// Adds its built-in instrument's sound for one stretch of the block.
     fn builtin_process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
-        match self.kind {
-            sampler::Kind::Synth => self.synth.process(left, right),
-            sampler::Kind::Sampler => self.sampler.process(left, right),
-            sampler::Kind::Drums => self.drums.process(left, right),
-            sampler::Kind::Wavetable => self.wavetable.process(left, right),
-            sampler::Kind::Drift => self.drift.process(left, right),
-            sampler::Kind::Fm => self.fm.process(left, right),
+        self.inst.process(left, right)
+    }
+
+    /// The Instrument Rack or Drum Rack that plays its notes in place of the built-in
+    /// instrument and a plug-in, if its free chain has one.
+    fn rack(&self) -> Option<usize> {
+        if self.units.on {
+            self.units.instrument_rack()
+        } else {
+            None
         }
+    }
+
+    /// Whether its notes go through the block's events (MIDI effects, a plug-in or a rack
+    /// hear them there) rather than straight to the built-in instrument.
+    fn queued(&self) -> bool {
+        self.player.is_some() || self.midi_active() || self.rack().is_some()
     }
 
     /// A block it isn't heard in (muted, or soloed away): live notes played meanwhile are
@@ -2466,13 +2532,13 @@ impl Track {
                 true // for a later block
             } else if !e.is_note() {
                 // A built-in instrument takes its controllers now (a pedal let go lets go).
-                if self.player.is_none() {
+                if self.player.is_none() && self.rack().is_none() {
                     self.builtin_control(e.kind, e.pitch, e.velocity);
                 }
                 false
             } else if e.on {
                 false
-            } else if self.player.is_none() {
+            } else if self.player.is_none() && self.rack().is_none() {
                 self.builtin_note(false, e.pitch, 0.0);
                 false
             } else if waiting[p] {
@@ -2673,16 +2739,8 @@ pub fn new(config: Config) -> (Engine, Controller) {
             idle: u64::MAX / 2,
             midi: Vec::with_capacity(config.clips_per_track),
             instrument: false,
-            synth: synth::Synth::default(),
-            kind: sampler::Kind::Synth,
-            sampler: Box::default(),
-            drums: Box::default(),
-            wavetable: Box::new(wavetable::WavetableSynth::with_tables(
-                config.voices,
-                [basic_table.clone(), basic_table.clone()],
-            )),
-            drift: Box::new(drift::Drift::new(config.voices)),
-            fm: Box::new(fm::Fm::new(config.voices)),
+            inst: instrument::Builtin::new(config.voices, basic_table.clone()),
+            chain_insts: (0..racks::CHAINS).map(|_| None).collect(),
             player: None,
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
@@ -2765,6 +2823,8 @@ pub fn new(config: Config) -> (Engine, Controller) {
                 .map(|i| if i < config.tracks { 0 } else { 3 })
                 .collect(),
             renewals: std::collections::HashMap::new(),
+            chain_made: std::collections::HashSet::new(),
+            voices: config.voices,
             finished: Vec::new(),
             record_offset: 0,
             live: Some(live_tx),
@@ -3052,6 +3112,15 @@ impl Engine {
         give_back(&mut self.returned, &self.status, g);
     }
 
+    /// The built-in instrument a command names: a track's, or (at [`racks::CHAIN_LANE`] and
+    /// past) one of its rack's chains'.
+    fn builtin_mut(&mut self, track: usize) -> Option<&mut instrument::Builtin> {
+        match racks::chain_of(track) {
+            Some((t, c)) => self.tracks.get_mut(t)?.chain_insts[c].as_deref_mut(),
+            None => self.tracks.get_mut(track).map(|t| &mut t.inst),
+        }
+    }
+
     /// The free chain of a track, a return or the master ([`MASTER_SLOT`]).
     fn units_mut(&mut self, track: usize) -> Option<&mut chain::FreeChain> {
         if track == MASTER_SLOT {
@@ -3150,6 +3219,26 @@ impl Engine {
                     }
                     Err(l) => {
                         self.discard(Garbage::Layout(l));
+                        self.refuse();
+                    }
+                }
+            }
+            Command::SetChainLayout {
+                track,
+                slot,
+                layout,
+            } => {
+                let r = match self.units_mut(track) {
+                    Some(u) => u.set_chain_layout(slot, layout),
+                    None => Err(layout),
+                };
+                match r {
+                    Ok(old) => {
+                        self.discard(Garbage::Any(old));
+                        self.pdc_dirty = true;
+                    }
+                    Err(l) => {
+                        self.discard(Garbage::Any(l));
                         self.refuse();
                     }
                 }
@@ -3891,12 +3980,33 @@ impl Engine {
                         None => self.refuse(),
                     }
                 }
+                Command::SetInstrument { track, synth } if track >= racks::CHAIN_LANE => {
+                    match (self.builtin_mut(track), synth) {
+                        (Some(b), Some(s)) => b.synth.set(&s),
+                        (Some(b), None) => b.release_all(),
+                        _ => self.refuse(),
+                    }
+                }
+                Command::SetChainInstrument { track, inst } => {
+                    let old = match racks::chain_of(track)
+                        .and_then(|(t, c)| Some((self.tracks.get_mut(t)?, c)))
+                    {
+                        Some((t, c)) => std::mem::replace(&mut t.chain_insts[c], inst),
+                        None => {
+                            self.refuse();
+                            inst
+                        }
+                    };
+                    if let Some(old) = old {
+                        self.discard(Garbage::Any(old));
+                    }
+                }
                 Command::SetInstrument { track, synth } => match self.tracks.get_mut(track) {
                     Some(t) => {
                         match synth {
                             Some(s) => {
                                 t.instrument = true;
-                                t.synth.set(&s);
+                                t.inst.synth.set(&s);
                             }
                             None => {
                                 t.instrument = false;
@@ -3915,7 +4025,7 @@ impl Engine {
                     // Heard only on a track that is listening (armed, or monitoring In).
                     Some(t) if t.instrument && pitch < 128 => {
                         if t.monitoring() {
-                            if t.player.is_some() || t.midi_active() {
+                            if t.queued() {
                                 live_note(&mut t.live, pitch, true, velocity, &self.status);
                             } else {
                                 t.builtin_note(true, pitch, velocity);
@@ -3926,7 +4036,7 @@ impl Engine {
                 },
                 Command::NoteOff { track, pitch } => match self.tracks.get_mut(track) {
                     Some(t) if t.instrument => {
-                        if t.player.is_some() || t.midi_active() {
+                        if t.queued() {
                             live_note(&mut t.live, pitch, false, 0.0, &self.status);
                         } else {
                             t.builtin_note(false, pitch, 0.0);
@@ -3943,7 +4053,7 @@ impl Engine {
                     Some(t) if t.instrument && number < 128 && kind != EventKind::Note => {
                         let value = kind.clamp(value);
                         if hears_control(t.monitoring(), kind, number, value) {
-                            if t.player.is_some() || t.midi_active() {
+                            if t.queued() {
                                 live_event(
                                     &mut t.live,
                                     NoteEvent::control(0, kind, number, value),
@@ -4115,16 +4225,11 @@ impl Engine {
                     None => self.refuse(),
                 },
                 Command::SeedSession(seed) => self.rng = clock::Rng::new(seed),
-                Command::SetInstrumentKind { track, kind } => match self.tracks.get_mut(track) {
-                    Some(t) => {
-                        if t.kind != kind {
-                            t.builtin_release_all();
-                            t.kind = kind;
-                        }
-                    }
+                Command::SetInstrumentKind { track, kind } => match self.builtin_mut(track) {
+                    Some(b) => b.set_kind(kind),
                     None => self.refuse(),
                 },
-                Command::SetSampler { track, settings } => match self.tracks.get_mut(track) {
+                Command::SetSampler { track, settings } => match self.builtin_mut(track) {
                     Some(t) => t.sampler.set(&settings),
                     None => self.refuse(),
                 },
@@ -4134,8 +4239,7 @@ impl Engine {
                     settings,
                 } => {
                     let ok = self
-                        .tracks
-                        .get_mut(track)
+                        .builtin_mut(track)
                         .is_some_and(|t| t.sampler.set_zone(zone, &settings));
                     if !ok {
                         self.refuse();
@@ -4146,7 +4250,7 @@ impl Engine {
                     zone,
                     sample,
                 } => {
-                    let old = match self.tracks.get_mut(track) {
+                    let old = match self.builtin_mut(track) {
                         Some(t) => match t.sampler.set_zone_sample(zone, sample) {
                             Ok(old) => old,
                             Err(back) => {
@@ -4164,28 +4268,28 @@ impl Engine {
                     }
                 }
                 Command::SetWavetable { track, settings } => {
-                    match self.tracks.get_mut(track) {
+                    match self.builtin_mut(track) {
                         Some(t) => t.wavetable.set(&settings),
                         None => self.refuse(),
                     }
                     self.discard(Garbage::Settings(settings));
                 }
                 Command::SetDrift { track, settings } => {
-                    match self.tracks.get_mut(track) {
+                    match self.builtin_mut(track) {
                         Some(t) => t.drift.set(&settings),
                         None => self.refuse(),
                     }
                     self.discard(Garbage::Any(settings));
                 }
                 Command::SetFm { track, settings } => {
-                    match self.tracks.get_mut(track) {
+                    match self.builtin_mut(track) {
                         Some(t) => t.fm.set(&settings),
                         None => self.refuse(),
                     }
                     self.discard(Garbage::Any(settings));
                 }
                 Command::SetWavetableTable { track, osc, table } => {
-                    let old = match self.tracks.get_mut(track) {
+                    let old = match self.builtin_mut(track) {
                         Some(t) if osc < 2 => t.wavetable.set_table(osc, table),
                         _ => {
                             self.refuse();
@@ -4197,7 +4301,7 @@ impl Engine {
                     }
                 }
                 Command::SetSamplerSample { track, sample } => {
-                    let old = match self.tracks.get_mut(track) {
+                    let old = match self.builtin_mut(track) {
                         Some(t) => t.sampler.set_sample(sample),
                         None => {
                             self.refuse();
@@ -4214,15 +4318,14 @@ impl Engine {
                     settings,
                 } => {
                     let ok = self
-                        .tracks
-                        .get_mut(track)
+                        .builtin_mut(track)
                         .is_some_and(|t| t.drums.set_pad(pad, &settings));
                     if !ok {
                         self.refuse();
                     }
                 }
                 Command::SetDrumPadSample { track, pad, sample } => {
-                    let old = match self.tracks.get_mut(track) {
+                    let old = match self.builtin_mut(track) {
                         Some(t) => t.drums.set_sample(pad, sample),
                         None => Err(sample),
                     };
@@ -4249,7 +4352,7 @@ impl Engine {
                     velocity,
                 } => match self.tracks.get_mut(track) {
                     Some(t) if t.instrument && pitch < 128 => {
-                        if t.player.is_some() {
+                        if t.player.is_some() || t.rack().is_some() {
                             live_note(&mut t.live, pitch, velocity > 0.0, velocity, &self.status);
                         } else {
                             t.builtin_note(velocity > 0.0, pitch, velocity);
@@ -4261,6 +4364,7 @@ impl Engine {
                 | Command::SetDeviceParams { .. }
                 | Command::SetDeviceOrder { .. }
                 | Command::SetRackLayout { .. }
+                | Command::SetChainLayout { .. }
                 | Command::SetDeviceMemory { .. }
                 | Command::SetAutomation {
                     param: Param::Unit { .. },
@@ -4480,9 +4584,10 @@ impl Engine {
             let fed = group && rt.fed[ti];
             let monitoring = track.monitoring();
             let ringing = track.instrument
-                && (match &track.player {
-                    Some(p) => p.sounding(),
-                    None => track.builtin_active(),
+                && (match (track.rack(), &track.player) {
+                    (Some(slot), _) => track.units.rack_ringing(slot, &track.chain_insts),
+                    (None, Some(p)) => p.sounding(),
+                    (None, None) => track.builtin_active(),
                 } || track.midifx.busy()
                     || track.units.midi_busy());
             // A return's reverb and delay ring on after what was sent to it stops.
@@ -4758,7 +4863,14 @@ impl Engine {
                 if rt.midi_to[ti].is_some() {
                     events.clear();
                 }
-                if let Some(p) = &mut track.player {
+                if let Some(slot) = track.rack() {
+                    let (made, hits) =
+                        track.play_rack(slot, &transport, beat, events, takeover, sl, sr);
+                    any |= made;
+                    if hits != 0 {
+                        self.status.track_pads[ti].fetch_or(hits, Ordering::Relaxed);
+                    }
+                } else if let Some(p) = &mut track.player {
                     if takeover.is_some() {
                         p.release_all(); // at the block's start: a plug-in takes no frame for it
                     }
@@ -4766,7 +4878,7 @@ impl Engine {
                     any = true;
                 }
                 let mut pos = 0;
-                if track.player.is_none() {
+                if track.player.is_none() && track.rack().is_none() {
                     let mut cut = takeover;
                     for e in events.iter() {
                         let at = e.at as usize;
@@ -4792,8 +4904,8 @@ impl Engine {
                         track.builtin_release_all();
                     }
                     any |= track.builtin_process(&mut sl[pos..], &mut sr[pos..]);
-                    if track.kind == sampler::Kind::Drums {
-                        let hits = track.drums.take_hits();
+                    if track.inst.kind == sampler::Kind::Drums {
+                        let hits = track.inst.drums.take_hits();
                         if hits != 0 {
                             self.status.track_pads[ti].fetch_or(hits, Ordering::Relaxed);
                         }

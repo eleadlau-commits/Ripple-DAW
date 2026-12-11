@@ -10,6 +10,8 @@
 //   midi:    [{ track, start, len, notes: [[start, len, pitch, velocity 0..1]] }]   frames (optional)
 //   samplers: [{ track, sample (index), settings: samplerOf }], pads: [{ track, pad, sample, settings: padOf }]
 //   tracks may carry instrumentKind 'drift' | 'fm' with drift (driftOf) or fm (fmOf)
+//   instruments: [{ track (a lane, or a rack chain's lane), synth, kind, settings? }] (optional, in
+//            place of the tracks' instrument fields: core/lite.js instrumentTargets)
 //   wavetables: [{ track, settings: wavetableOf, samples: [per oscillator: index of its user table's cycles, or null] }]
 //            (optional; tracks then carry instrumentKind)
 //   automation: [{ track, param (0 fader, 1 pan, 2.. sends), points: [[frame, value]] }] (optional)
@@ -90,10 +92,16 @@ export function render(wasm, job, progress = () => {}) {
     sendCmd(() => applyTrackFx(w, t.lane, t));
     const dm = devicesOf(t);
     if (dm) sendCmd(() => applyDevices(w, t.lane, dm));
+    if (job.instruments) continue; // given lane by lane, below
     if (t.instrument) sendCmd(() => applyInstrument(w, t.lane, t.instrument, t.instrumentKind));
     // The Drift and FM synths' settings ride on the track (drift, fm).
     if (t.instrument && t.instrumentKind === 'drift' && t.drift) sendCmd(() => applySynth2(w, t.lane, 'drift', driftFloats(t.drift)));
     if (t.instrument && t.instrumentKind === 'fm' && t.fm) sendCmd(() => applySynth2(w, t.lane, 'fm', fmFloats(t.fm)));
+  }
+  // Instruments lane by lane: each track's, and its rack's chains' on their chain lanes.
+  for (const x of job.instruments || []) {
+    sendCmd(() => applyInstrument(w, x.track, x.synth, x.kind));
+    if (x.kind === 'drift' || x.kind === 'fm') sendCmd(() => applySynth2(w, x.track, x.kind, x.kind === 'fm' ? fmFloats(x.settings) : driftFloats(x.settings)));
   }
   for (const x of job.samplers || []) sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));
   for (const x of job.wavetables || []) sendCmd(() => applyWavetable(w, x.track, { floats: wavetableFloats(x.settings), tables: wavetableTables(x.settings, x.samples.map((i) => (i == null ? null : ids[i]))) }));

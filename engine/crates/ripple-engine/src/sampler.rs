@@ -1148,6 +1148,14 @@ impl DrumRack {
         }
     }
 
+    /// Cuts every pad off quickly, as a pad of the same choke group does (a Drum Rack's
+    /// pad chain choked by another chain's pad).
+    pub fn choke_all(&mut self) {
+        for v in self.voices.iter_mut().filter(|v| v.active()) {
+            v.choke();
+        }
+    }
+
     /// Lets every held note go; one-shot pads play on.
     pub fn release_all(&mut self) {
         for v in self.voices.iter_mut().filter(|v| v.active()) {
