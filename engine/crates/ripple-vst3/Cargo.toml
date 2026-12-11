@@ -10,3 +10,4 @@ ripple-engine = { path = "../ripple-engine" }
 vst3 = "0.3"
 libloading = "0.8"
 rtrb = "0.3"
+ripple-ara = { path = "../ripple-ara" }

@@ -19,6 +19,7 @@ import { granulatorCards } from './granular-cards.js';
 import { drumSynthCards } from './drumsynth-ui.js';
 import { tensionCard } from './devices-tension.js';
 import { splitStrip } from './racks-split-ui.js';
+import { araLanes } from './ara.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -115,6 +116,8 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
     const slots = [...(t.instrument ? [-1] : []), ...Array.from({ length: L.INSERTS }, (_, i) => i)];
     const list = h('div', 'plug-slots');
+    // ARA (ara.js): the slot whose plug-in plays this track's clips.
+    const ara = araLanes([t], song.pluginAra).get(t.lane);
     for (const slot of slots) {
       const p = t.plugins.find((x) => x.slot === slot);
       const key = `${t.lane}:${slot}`;
@@ -127,6 +130,14 @@ export function createDevices({ root, song, engine, change, ui }) {
       const crashed = p && song.pluginCrashed?.has(key);
       if (crashed) { row.classList.add('crashed'); label.title = `${p.name} crashed in its sandbox; the rest played on`; }
       row.append(h('small', null, slot === -1 ? 'Inst' : String(slot + 1)), label);
+      if (p && song.pluginAra?.has(key)) {
+        const plays = ara?.slot === slot;
+        const badge = h('span', `plug-ara${plays ? ' plays' : ''}`, 'ARA');
+        badge.title = plays
+          ? `${p.name} plays this track's clips (ARA): edit them in its window; the edits are saved with the song. Session clips and the input pass through it`
+          : `${p.name} speaks ARA, but ${t.plugins.find((x) => x.slot === ara?.slot)?.name || 'an earlier plug-in'} plays this track's clips`;
+        row.append(badge);
+      }
       if (crashed) {
         const re = h('button', 'dev-btn plug-crashed', 'crashed: reload');
         re.title = `Load ${p.name} again, with its last settings`;

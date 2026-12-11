@@ -1,0 +1,9 @@
+[package]
+name = "ripple-ara"
+description = "ARA 2 (Celemony's Audio Random Access) for Ripple: the C API generated from ARAInterface.h and the VST3 interfaces that carry it."
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+
+[dependencies]
+vst3 = "0.3"

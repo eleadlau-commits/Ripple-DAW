@@ -118,6 +118,10 @@
 //   room.midi[]  groove?: the id of a groove from GROOVES, applied as the clip plays
 //   room.midi[] and MIDI slots  seq?: the clip's step pattern (Live 13's Step Sequencer), which
 //                writes ordinary notes into it; see core/steps.js
+//   room.ara?    [{ factory, name, archive, file }] ARA plug-ins' edits (desktop app): one per
+//                document controller (ARA factory `factory`, the plug-in `name`), its archive
+//                (written by a plug-in whose archive ID is `archive`) kept as `file` in the
+//                song's own ARA folder (one folder per project). See araArchivesOf
 //   room.groove  { amount 0..1.3, grooves: { [id]: { timing, random, velocity } } } the groove
 //                pool: its global amount and each groove's amounts (0..1)
 //   room.session { scenes: [{ id, name }], slots: { [lane]: { [sceneId]: slot } } }   the Session
@@ -2819,6 +2823,7 @@ export function clipOf(item, room = null) {
     map,
     beat0,
     raw,
+    src: [trimStart, trimEnd], // what of the recording it plays, its own seconds (ARA)
   };
 }
 
@@ -5809,4 +5814,42 @@ export function masterDevices(m, off = false) {
     else if (k === 'limiter' && m.limiter.on) list = [...list, { ...trackLimiterOf(m.limiter), id: newDeviceId(list, 'limiter'), kind: 'limiter' }];
   }
   return off ? mapDevices(list, (d) => ({ ...d, on: false })) : list;
+}
+
+// ---- ARA (desktop app): plug-ins such as Melodyne that edit the song's clips ----
+
+// The song's ARA archives (room.ara): [{ factory, name, archive, file }], each a document
+// controller's edits kept as a file of the song's ARA folder. Unknown entries are left out.
+export function araArchivesOf(room) {
+  const list = Array.isArray(room?.ara) ? room.ara : [];
+  const str = (v, n = 200) => (typeof v === 'string' ? v.slice(0, n) : '');
+  const out = [];
+  for (const a of list) {
+    const factory = str(a?.factory);
+    const file = str(a?.file);
+    // A file of the song's folder: a plain name, nothing that climbs out of it.
+    if (!factory || !file || /[\\/]|^\.\.?$/.test(file) || out.some((x) => x.factory === factory)) continue;
+    out.push({ factory, name: str(a?.name, 80) || factory, archive: str(a?.archive), file });
+  }
+  return out;
+}
+
+// Keeps the song's ARA archives (no undo step of its own: as a plug-in's settings). Null when
+// nothing changed.
+export function setAraArchives(world, roomId, list) {
+  const room = roomOf(world, roomId);
+  if (!room) return null;
+  const next = araArchivesOf({ ara: list });
+  if (JSON.stringify(next) === JSON.stringify(araArchivesOf(room))) return null;
+  updateRoom(world, roomId, next.length ? { ara: next } : { ara: undefined });
+  return next;
+}
+
+// An archive's file name in the ARA folder: its factory's ID made safe, then a hash of its
+// bytes, so a version keeps the file it was saved with and the same edits are one file.
+export function araFileName(factory, bytes) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0;
+  const safe = String(factory).replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 60) || 'ara';
+  return `${safe}-${h.toString(16).padStart(8, '0')}.araarchive`;
 }

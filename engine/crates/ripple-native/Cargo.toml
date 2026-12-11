@@ -23,6 +23,8 @@ sim = []
 [dev-dependencies]
 # The simulated hardware tests (tests/sim_*.rs) use the `sim` module.
 ripple-native = { path = ".", features = ["sim"] }
+# The ARA test plug-in's hooks (tests/ara.rs).
+libloading = "0.8"
 
 # MIDI keyboards straight into the engine (WinMM), not through the page.
 [target.'cfg(windows)'.dependencies]

@@ -202,6 +202,13 @@ fn exports_go_into_the_songs_folder_without_replacing_a_file() {
         project_path(&base, "My Song", "Stems", "Song (Vocals).wav").unwrap(),
         base.join("My Song").join("Stems").join("Song (Vocals).wav")
     );
+    // ARA plug-ins' edits (their archives) go into its ARA folder.
+    assert_eq!(
+        project_path(&base, "My Song", "ARA", "org.x-1a2b.araarchive").unwrap(),
+        base.join("My Song")
+            .join("ARA")
+            .join("org.x-1a2b.araarchive")
+    );
     assert!(project_path(&base, "My Song", "..", "x.wav").is_none());
     assert!(project_path(&base, "My Song", "Samples", "x.wav").is_none());
     let _ = std::fs::remove_dir_all(&base);

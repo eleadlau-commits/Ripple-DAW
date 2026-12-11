@@ -371,6 +371,10 @@ if (engine.native) {
     song.setCrashed(list);
     if (song.pluginCrashed.size > before) toast('A plug-in crashed in its sandbox and went silent; the song plays on. Reload it from its slot (Plug-ins)');
   };
+  // ARA plug-ins (ara.js): their edits are the song's, kept in its ARA folder when it is saved.
+  song.araFolder = () => projectFolder(song.room?.title, 'ARA');
+  engine.onAraEdits = () => { song.dirty = true; song.emit(); };
+  song.onAraMissing = (a) => toast(a.error ? `${a.name}'s edits could not be written to the song's ARA folder` : `${a.name}'s edits (${a.file}) are missing from the song's ARA folder: it starts afresh`);
   // Plug-in sandboxes (crash isolation): opt-in, kept on this computer.
   engine.sandbox(localStorage.getItem('ripple-lite:sandbox') === '1');
   engine.onStatus(() => midi.syncTargets());
@@ -2071,6 +2075,7 @@ async function openText(text, name = '') {
 
 async function saveFile() {
   await song.keepPluginStates();
+  await song.keepAraArchives();
   const { name, text } = song.save();
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
@@ -2652,6 +2657,7 @@ async function openVersions() {
 }
 async function saveVersion(name = $('version-name').value) {
   await song.keepPluginStates();
+  await song.keepAraArchives();
   const v = await autosave.saveVersion(name);
   if (!v) return toast('Nothing to keep yet');
   $('version-name').value = '';

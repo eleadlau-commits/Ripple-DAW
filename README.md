@@ -27,6 +27,15 @@ bottom panel (+ on a slot: up to four effects, and an instrument on an instrumen
 plug-in's name for its parameters, or **Edit** to open its own window. They are saved in the song with their settings; the browser app
 keeps them in the song but cannot play them.
 
+**ARA plug-ins** (Melodyne and others that speak ARA 2) work on audio tracks in the desktop app:
+put one in an effect slot and it plays that track's arrangement clips itself (the slot shows
+**ARA**), reading their recordings through ARA and letting you edit them in its window (**Edit**).
+Its edits are saved with the song, as a file in the song's `ARA` folder that the song refers to,
+and come back when it opens. Each ARA plug-in in a song has its own document, so several can be
+used at once; exports and Freeze play the edits too. Session clips and the track's input pass
+through the plug-in unedited. ARA plug-ins always run in the app's own process (not in a
+sandbox). `crates/ripple-testara` is the small ARA plug-in the tests host on Linux and Windows.
+
 The desktop app spreads the mix over every core but one: tracks that don't hear each other render
 side by side on a pool of audio workers (made at start; they wait without locks), then are summed
 in the same order as on one core, so the mix is bit-for-bit the same (`tests/multicore.rs`). The

@@ -1,0 +1,14 @@
+[package]
+name = "ripple-testara"
+description = "An ARA 2 VST3 plug-in for testing Ripple's ARA host (reads audio, reports analysis, renders with a gain). Not shipped."
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+vst3 = "0.3"
+ripple-ara = { path = "../ripple-ara" }
