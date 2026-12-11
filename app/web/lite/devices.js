@@ -1656,12 +1656,13 @@ export function createDevices({ root, song, engine, change, ui }) {
     const vst = t.plugins.find((p) => p.slot === -1);
     const top = t.instrument ? L.topInstrument(t.devices) : null;
     const now = !t.instrument ? 'audio' : vst ? 'vst3' : top?.kind === 'instrumentRack' ? 'instrumentRack' : t.instrumentKind;
-    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['drift', 'Drift'], ['fm', 'FM'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['instrumentRack', 'Instrument Rack'], ['vst3', 'VST3']];
+    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['drift', 'Drift'], ['fm', 'FM'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['instrumentRack', 'Inst Rack'], ['vst3', 'VST3']];
     for (const [k, text] of choices) {
       const b = h('button', `inst-choice${now === k ? ' on' : ''}`, text);
       b.dataset.kind = k;
       b.setAttribute('role', 'radio');
       b.setAttribute('aria-checked', String(now === k));
+      if (k === 'instrumentRack') b.title = 'Instrument Rack: chains of instruments, split or layered by key, velocity and chain select';
       if (k === 'vst3' && !engine.native) {
         b.disabled = true;
         b.title = 'VST3 instruments play in Ripple Workspace for Windows';
