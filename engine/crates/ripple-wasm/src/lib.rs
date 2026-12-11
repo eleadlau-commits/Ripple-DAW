@@ -18,6 +18,7 @@ use ripple_engine::effects::{Effect, EFFECT_FLOATS};
 use ripple_engine::fx::{CompSettings, EqSettings};
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::midifx::{MidiFxSettings, MIDIFX_FLOATS};
+use ripple_engine::odds::{unpack as unpack_odds, Odds};
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings, ZoneSettings};
 use ripple_engine::session::{SlotEnv, SLOT_ENV_PARAMS};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
@@ -1240,13 +1241,13 @@ pub extern "C" fn rl_control(track: u32, kind: u32, number: u32, value: f32) -> 
 #[no_mangle]
 pub extern "C" fn rl_midi_clip_add(track: u32, clip: u32, start: f64, len: f64) -> i32 {
     with(|st| {
-        let notes = take_notes(st);
+        let (notes, odds) = take_notes(st);
         let controls = take_controls(st);
         let clip = MidiClip {
             id: clip,
             start: start.max(0.0) as u64,
             len: len.max(0.0) as u64,
-            notes: Arc::new(Notes::with_controls(notes, controls)),
+            notes: Arc::new(Notes::with_odds(notes, odds, controls)),
         };
         send(
             st,
@@ -1308,13 +1309,13 @@ pub extern "C" fn rl_launch_audio(
 #[no_mangle]
 pub extern "C" fn rl_launch_midi(track: u32, len: f64, loop_len: f64, at: f64, origin: f64) -> i32 {
     with(|st| {
-        let notes = take_notes(st);
+        let (notes, odds) = take_notes(st);
         let controls = take_controls(st);
         let midi = MidiClip {
             id: 0,
             start: 0,
             len: len.max(0.0) as u64,
-            notes: Arc::new(Notes::with_controls(notes, controls)),
+            notes: Arc::new(Notes::with_odds(notes, odds, controls)),
         };
         let clip = SessionClip {
             audio: None,
@@ -1418,7 +1419,7 @@ pub extern "C" fn rl_slot_audio(
 #[no_mangle]
 pub extern "C" fn rl_slot_midi(track: u32, scene: u32, len: f64, loop_len: f64) -> i32 {
     with(|st| {
-        let notes = take_notes(st);
+        let (notes, odds) = take_notes(st);
         let controls = take_controls(st);
         let clip = SessionClip {
             audio: None,
@@ -1426,7 +1427,7 @@ pub extern "C" fn rl_slot_midi(track: u32, scene: u32, len: f64, loop_len: f64) 
                 id: 0,
                 start: 0,
                 len: len.max(0.0) as u64,
-                notes: Arc::new(Notes::with_controls(notes, controls)),
+                notes: Arc::new(Notes::with_odds(notes, odds, controls)),
             }),
             len: loop_len.max(0.0) as u64,
             origin: None,
@@ -1614,20 +1615,25 @@ fn launch(st: &mut State, track: u32, clip: Option<SessionClip>, at: f64) -> i32
     )
 }
 
-/// The notes written at `rl_notes_ptr`, taken.
-fn take_notes(st: &mut State) -> Vec<Note> {
+/// The notes written at `rl_notes_ptr`, taken, with their chances and velocity ranges (packed
+/// into the pitch numbers: [`ripple_engine::odds`]).
+fn take_notes(st: &mut State) -> (Vec<Note>, Vec<Odds>) {
     let (chunks, _) = st.notes.as_chunks::<4>();
-    let notes = chunks
+    let (notes, odds) = chunks
         .iter()
-        .map(|n| Note {
-            start: n[0].max(0.0) as u64,
-            len: n[1].max(0.0) as u64,
-            pitch: n[2].clamp(0.0, 127.0) as u8,
-            velocity: n[3].clamp(0.0, 1.0) as f32,
+        .map(|n| {
+            let (pitch, odds) = unpack_odds(n[2]);
+            let note = Note {
+                start: n[0].max(0.0) as u64,
+                len: n[1].max(0.0) as u64,
+                pitch,
+                velocity: n[3].clamp(0.0, 1.0) as f32,
+            };
+            (note, odds)
         })
-        .collect();
+        .unzip();
     st.notes.clear();
-    notes
+    (notes, odds)
 }
 
 /// The controller steps written at `rl_controls_ptr`, taken.

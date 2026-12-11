@@ -544,7 +544,10 @@ export function createDevices({ root, song, engine, change, ui }) {
       const settings = { synth: L.synthOf, sampler: L.samplerOf, wavetable: L.wavetableOf, drift: L.driftOf, fm: L.fmOf, analog: L.analogOf, electric: L.electricOf }[d.kind](d);
       const field = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric' }[d.kind];
       const p = into ? { ...t, __dev: d.id, engineLane: lane, instrumentKind: d.kind, [field]: settings, instrument: d.kind === 'synth' ? settings : t.instrument } : t;
-      el = d.kind === 'sampler' ? samplerDevice(p) : d.kind === 'wavetable' ? wavetableDevice(p) : d.kind === 'drift' ? synth2().driftDevice(p) : d.kind === 'fm' ? synth2().fmDevice(p) : d.kind === 'analog' ? synth4().analogDevice(p) : d.kind === 'electric' ? synth4().electricDevice(p) : synthDevice(p);
+      // Built as the device's knobs (M19): right-click automates a parameter, a rack's macro
+      // maps it, a controller learns it.
+      const build = () => (d.kind === 'sampler' ? samplerDevice(p) : d.kind === 'wavetable' ? wavetableDevice(p) : d.kind === 'drift' ? synth2().driftDevice(p) : d.kind === 'fm' ? synth2().fmDevice(p) : d.kind === 'analog' ? synth4().analogDevice(p) : d.kind === 'electric' ? synth4().electricDevice(p) : synthDevice(p));
+      el = kit?.withAuto ? kit.withAuto(d, build) : build();
     }
     el.dataset.device = d.id;
     el.dataset.kind = d.kind;
@@ -1429,7 +1432,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       const [a, b] = path.split('.');
       change('Synth', (w, r) => setInst(w, r, t, { instrument: b ? { [a]: { ...x[a], [b]: v } } : { [a]: v } }));
     };
-    const sp = (label, path, o) => param(label, { get: () => get(path), set: (v) => live(path, v), commit: (v) => commit(path, v), ...o });
+    const sp = (label, path, o) => param(label, { get: () => get(path), set: (v) => live(path, v), commit: (v) => commit(path, v), field: path, ...o });
     const wave = (label, path) => {
       const box = h('label', 'param');
       box.append(h('small', null, label));
@@ -1518,7 +1521,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const kp = (label, path, o) => param(label, {
       get: () => getPath(x, path),
       set: (v) => { const next = setPath(x, path, v); live(next); for (const f of redraws) f(next); },
-      commit: (v) => commit('Wavetable', setPath(x, path, v)), ...o,
+      commit: (v) => commit('Wavetable', setPath(x, path, v)), field: path, ...o,
     });
     const cycle = (label, path, list, names, hint) => {
       const box = h('label', 'param');
@@ -1904,7 +1907,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const commit = (label, changes) => change(label, (w, r) => setInst(w, r, t, { sampler: changes }));
     const sp = (label, path, o) => param(label, {
       get: () => get(path), set: (v) => live(withValue(path, v)),
-      commit: (v) => { const [a, b] = path.split('.'); commit('Sampler', b ? { [a]: { [b]: v } } : { [a]: v }); }, ...o,
+      commit: (v) => { const [a, b] = path.split('.'); commit('Sampler', b ? { [a]: { [b]: v } } : { [a]: v }); }, field: path, ...o,
     });
     const load = (m) => commit('Load sample', { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1, loopStart: 0, loopEnd: 1 });
 

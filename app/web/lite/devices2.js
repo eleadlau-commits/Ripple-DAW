@@ -359,7 +359,7 @@ export function synthCards(kit) {
     const x = t[kind];
     const live = (next) => { engine.synth2(laneOf(t), kind, of(next)); redraw(next); };
     const commit = (next) => change(title, (w, r) => setInst(w, r, t, { [kind]: next }));
-    const num = (label, path, o) => param(label, { get: () => get(x, path), set: (v) => live(setPath(x, path, o.whole ? Math.round(v) : v)), commit: (v) => commit(setPath(x, path, o.whole ? Math.round(v) : v)), ...o });
+    const num = (label, path, o) => param(label, { get: () => get(x, path), set: (v) => live(setPath(x, path, o.whole ? Math.round(v) : v)), commit: (v) => commit(setPath(x, path, o.whole ? Math.round(v) : v)), field: path, ...o });
     const choice = (label, path, list, names, hint) => {
       const box = h('label', 'param');
       box.append(h('small', null, label));

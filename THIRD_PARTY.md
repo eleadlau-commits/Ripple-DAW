@@ -167,3 +167,13 @@ file, converted to the project's 48 kHz float WAV and kept in the song.
 | Electric's pickup (asymmetric saturating function of the tine's displacement) | M. Shear, "Electric piano modelling", MSc thesis, UC Santa Barbara, 2011; F. Pfeifle and R. Bader, "Real-time finite-difference physical models of musical instruments on a FPGA", DAFx-12, 2012 |
 | The Sampler's slices at a song tempo (each slice cut to its length at the song's tempo, with a short fade) | the "beats" style of slice-based time stretching, e.g. U. Zölzer (ed.), *DAFX*, ch. 7 "Time-segment processing" |
 | Hybrid Reverb's user impulse response (energy-normalised, played by our own partitioned convolution) | W. G. Gardner, "Efficient convolution without input-output delay", JAES 43(3), 1995 (as for the convolution reverb) |
+
+## Notes and expression (M19 W2: `engine/crates/ripple-engine/src/odds.rs`, `mpe.rs`, `fm.rs`, `simd.rs`; `app/web/lite/notegen.js`)
+
+| What | Source |
+|---|---|
+| The hash a note's chance and velocity range roll from | SplitMix64's finaliser: G. L. Steele, D. Lea and C. H. Flood, "Fast splittable pseudorandom number generators", OOPSLA 2014 (constants public domain) |
+| Seed's generator | Mulberry32 by Tommy Ettinger (public domain) |
+| Euclidean rhythms | G. Toussaint, "The Euclidean algorithm generates traditional musical rhythms", BRIDGES 2005 (the even spreading Bjorklund's algorithm gives, written as a modular test) |
+| Per-note expression | MMA RP-053, "MIDI Polyphonic Expression" (2018); VST3 note expression as Steinberg's VST 3 SDK documentation describes it (tuning, brightness, polyphonic pressure), through the `vst3` crate's bindings (MIT/Apache-2.0) |
+| FM's four and eight lanes | Plain SSE/AVX and WebAssembly SIMD through Rust's `core::arch` intrinsics; no outside code |

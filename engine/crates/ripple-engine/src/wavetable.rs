@@ -885,6 +885,8 @@ struct Voice {
     /// The last stretch's (octaves, resonance) per filter and the coefficients they gave.
     filter_key: [[f32; 2]; 2],
     filter_a: [[f32; 8]; 2],
+    /// The note's own expression (MPE).
+    x: crate::mpe::Expr,
 }
 
 impl Voice {
@@ -904,6 +906,7 @@ impl Voice {
         pitch_ratio: [1.0; 2],
         filter_key: [[f32::NAN; 2]; 2],
         filter_a: [[0.0; 8]; 2],
+        x: crate::mpe::Expr::REST,
     };
 
     fn active(&self) -> bool {
@@ -1188,6 +1191,7 @@ impl WavetableSynth {
         v.age = self.clock;
         v.noise = xorshift(&mut seed) | 1;
         v.random = bipolar(xorshift(&mut seed));
+        v.x = crate::mpe::Expr::REST;
         for e in v.env.iter_mut() {
             e.stage = Stage::Attack;
         }
@@ -1209,6 +1213,12 @@ impl WavetableSynth {
     /// Pitch bend, the mod wheel, the pedal (as the other synths), and channel pressure (a
     /// source in the matrix).
     pub fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
+        if crate::mpe::per_note(kind) {
+            for v in self.voices.iter_mut().filter(|v| v.note == number) {
+                v.x.set(kind, value);
+            }
+            return;
+        }
         match kind {
             crate::EventKind::Pressure => self.pressure = value.clamp(0.0, 1.0),
             crate::EventKind::Cc if number == 121 => self.pressure = 0.0,
@@ -1973,10 +1983,18 @@ fn mod_sums(s: &WavetableSettings, v: &Voice, lfo: [f32; 2], wheel: f32, pressur
             ModSource::Velocity => v.velocity,
             ModSource::Key => (v.note as f32 - 60.0) / 60.0,
             ModSource::ModWheel => wheel,
-            ModSource::Pressure => pressure,
+            ModSource::Pressure => pressure.max(v.x.pressure),
             ModSource::Random => v.random,
         };
         m[slot.dest as usize] += x * slot.amount;
+    }
+    // The note's own expression (MPE): its bend moves the pitch (12 semitones a unit), its
+    // slide opens both filters (6 octaves a unit), its pressure makes it louder.
+    if v.x != crate::mpe::Expr::REST {
+        m[ModDest::Pitch as usize] += v.x.bend / 12.0;
+        m[ModDest::Cutoff1 as usize] += v.x.octaves() / 6.0;
+        m[ModDest::Cutoff2 as usize] += v.x.octaves() / 6.0;
+        m[ModDest::Volume as usize] += v.x.gain() - 1.0;
     }
     m
 }

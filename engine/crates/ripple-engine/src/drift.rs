@@ -337,6 +337,8 @@ struct Voice {
     drift: [f32; 2],
     bend: f32,
     pressure: f32,
+    /// The note's own expression (MPE), laid over the track's.
+    x: crate::mpe::Expr,
     noise: Noise,
 }
 
@@ -359,6 +361,7 @@ impl Voice {
         drift: [0.0; 2],
         bend: 0.0,
         pressure: 0.0,
+        x: crate::mpe::Expr::REST,
         noise: Noise(0x2545_f491),
     };
 
@@ -479,6 +482,7 @@ impl Drift {
         v.gate = true;
         v.pedal = false;
         v.age = self.clock;
+        v.x = crate::mpe::Expr::REST;
         v.pan = pan;
         v.offset = offset;
         v.amp.stage = Stage::Attack;
@@ -552,6 +556,16 @@ impl Drift {
     }
 
     pub fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
+        if crate::mpe::per_note(kind) {
+            for v in self
+                .voices
+                .iter_mut()
+                .filter(|v| v.active() && v.note == number)
+            {
+                v.x.set(kind, value);
+            }
+            return;
+        }
         match kind {
             crate::EventKind::Pressure => self.pressure = value.clamp(0.0, 1.0),
             crate::EventKind::Cc if number == 121 => self.pressure = 0.0,
@@ -600,8 +614,8 @@ impl Drift {
                 self.lfo_held = self.noise.sample();
             }
             for v in self.voices.iter_mut().filter(|v| v.active()) {
-                v.bend = bend;
-                v.pressure = self.pressure;
+                v.bend = bend + v.x.bend;
+                v.pressure = self.pressure.max(v.x.pressure);
                 v.pitch += (v.target - v.pitch) * glide;
                 for d in &mut v.drift {
                     *d += drift_a * (v.noise.sample() - *d);
@@ -628,11 +642,12 @@ impl Drift {
                     + 0.08 * s.drift * v.drift[0] * 6.0;
                 let shape = (s.shape + at(2, 2, 1.0)).clamp(0.0, 1.0);
                 let level2 = (s.level2 + if s.mod_dest == 3 { src } else { 0.0 }).clamp(0.0, 1.0);
-                let amp_mod = (1.0 + at(4, 3, 1.0)).clamp(0.0, 2.0);
+                let amp_mod = (1.0 + at(4, 3, 1.0)).clamp(0.0, 2.0) * v.x.gain();
                 let octaves = s.key * (v.pitch - 60.0) / 12.0
                     + s.env_amount * 5.0 * v.env2.level
                     + at(1, 1, 3.0) * 1.0
-                    + 0.25 * s.drift * v.drift[1] * 4.0;
+                    + 0.25 * s.drift * v.drift[1] * 4.0
+                    + v.x.octaves();
                 let cutoff = (s.cutoff * octaves.exp2()).clamp(20.0, 0.45 * FS);
                 let coefs = if s.ladder {
                     ladder_coefs(cutoff, s.res)

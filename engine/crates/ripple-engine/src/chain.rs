@@ -86,6 +86,10 @@ pub enum Role {
     Instrument,
     /// A MIDI Effect Rack: parallel chains of MIDI effects, merged.
     MidiRack,
+    /// A built-in instrument's parameters ([`crate::instparams`]): it runs nothing; the owner
+    /// lays its numbers over the instrument it stands for. It lives in the slots past the
+    /// devices' ([`FreeChain::params_slot`]).
+    Params,
 }
 
 /// What a block gives the devices.
@@ -530,6 +534,54 @@ pub const KINDS: &[KindInfo] = &[
         role: Role::MidiRack,
         make: |_| Box::new(Passthrough),
     },
+    // A built-in instrument's parameters (M19).
+    KindInfo {
+        code: crate::instparams::SYNTH,
+        name: "synthParams",
+        floats: crate::instparams::SYNTH_FIELDS.len(),
+        role: Role::Params,
+        make: |_| Box::new(Passthrough),
+    },
+    // A built-in instrument's parameters (M19).
+    KindInfo {
+        code: crate::instparams::SAMPLER,
+        name: "samplerParams",
+        floats: crate::instparams::SAMPLER_FIELDS.len(),
+        role: Role::Params,
+        make: |_| Box::new(Passthrough),
+    },
+    // A built-in instrument's parameters (M19).
+    KindInfo {
+        code: crate::instparams::WAVETABLE,
+        name: "wavetableParams",
+        floats: crate::instparams::WAVETABLE_FIELDS.len(),
+        role: Role::Params,
+        make: |_| Box::new(Passthrough),
+    },
+    // A built-in instrument's parameters (M19).
+    KindInfo {
+        code: crate::instparams::DRIFT,
+        name: "driftParams",
+        floats: crate::instparams::DRIFT_FIELDS.len(),
+        role: Role::Params,
+        make: |_| Box::new(Passthrough),
+    },
+    // A built-in instrument's parameters (M19).
+    KindInfo {
+        code: crate::instparams::FM,
+        name: "fmParams",
+        floats: crate::instparams::FM_FIELDS.len(),
+        role: Role::Params,
+        make: |_| Box::new(Passthrough),
+    },
+    // A built-in instrument's parameters (M19).
+    KindInfo {
+        code: crate::instparams::DRUM_SAMPLER,
+        name: "drumSamplerParams",
+        floats: crate::instparams::DRUM_SAMPLER_FIELDS.len(),
+        role: Role::Params,
+        make: |_| Box::new(Passthrough),
+    },
 ];
 
 /// The Instrument Rack's, the Drum Rack's and the MIDI Effect Rack's codes.
@@ -583,6 +635,7 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
         eff: floats,
         over: [f32::NAN; FLOATS],
         driven: false,
+        fresh: info.role == Role::Params,
         unit,
         // Racks of every kind map macros (a rack of chains keeps no audio in its RackState).
         rack: match info.role {
@@ -617,6 +670,9 @@ pub struct Instance {
     over: [f32; FLOATS],
     /// Automation or a macro moves it: its settings are worked out each block.
     driven: bool,
+    /// An instrument's parameters ([`Role::Params`]) that changed since the owner last took
+    /// them ([`FreeChain::take_params`]).
+    fresh: bool,
     unit: Box<dyn Unit>,
     rack: Option<Box<RackState>>,
     /// An Instrument, Drum or MIDI Effect Rack's chains.
@@ -866,13 +922,24 @@ pub struct FreeChain {
     macros: bool,
     /// Settings must be worked out again at the next block (automation was taken off).
     dirty: bool,
+    /// Where the instruments' parameter slots start (the devices' count).
+    params_at: usize,
+    /// Some instrument's parameters changed ([`FreeChain::take_params`]).
+    params_fresh: bool,
 }
 
+/// The instruments' parameter slots past the devices': the owner's instrument, then each of
+/// its rack's chains' ([`crate::racks::CHAINS`]).
+pub const PARAM_SLOTS: usize = 1 + crate::racks::CHAINS;
+
 impl FreeChain {
+    /// `slots` device slots, then [`PARAM_SLOTS`] for instruments' parameters.
     pub fn new(slots: usize) -> Self {
         Self {
             on: false,
-            pool: (0..slots).map(|_| None).collect(),
+            params_at: slots,
+            params_fresh: false,
+            pool: (0..slots + PARAM_SLOTS).map(|_| None).collect(),
             order: Order::default(),
             autos: vec![UnitAuto::default(); UNIT_AUTOS].into_boxed_slice(),
             auto_count: 0,
@@ -881,8 +948,31 @@ impl FreeChain {
         }
     }
 
+    /// The device slots (the instruments' parameter slots come after).
     pub fn slots(&self) -> usize {
-        self.pool.len()
+        self.params_at
+    }
+
+    /// The slot of the parameters of the owner's instrument (`None`) or of its rack's chain
+    /// `Some(c)`'s.
+    pub fn params_slot(&self, chain: Option<usize>) -> usize {
+        self.params_at + chain.map_or(0, |c| c + 1)
+    }
+
+    /// Each instrument's parameters that changed since the last call: `f(None, ..)` for the
+    /// owner's instrument, `f(Some(c), ..)` for its rack's chain `c`'s, with the holder's kind
+    /// and its numbers as automation and macros leave them, and as set. Cheap when none did.
+    pub fn take_params(&mut self, mut f: impl FnMut(Option<usize>, u16, &[f32], &[f32])) {
+        if !std::mem::take(&mut self.params_fresh) {
+            return;
+        }
+        let at = self.params_at;
+        for (i, s) in self.pool[at..].iter_mut().enumerate() {
+            if let Some(inst) = s.as_deref_mut().filter(|x| x.fresh) {
+                inst.fresh = false;
+                f(i.checked_sub(1), inst.kind, &inst.eff, &inst.base);
+            }
+        }
     }
 
     pub fn order(&self) -> &Order {
@@ -902,12 +992,19 @@ impl FreeChain {
         device: Option<Box<Instance>>,
         mut free: impl FnMut(Freed),
     ) -> bool {
-        let Some(place) = self.pool.get_mut(slot) else {
+        // Instruments' parameters go past the devices' slots, devices before them.
+        let fits = device
+            .as_deref()
+            .is_none_or(|d| (d.role == Role::Params) == (slot >= self.params_at));
+        let Some(place) = self.pool.get_mut(slot).filter(|_| fits) else {
             if let Some(d) = device {
                 free(Freed::Instance(d));
             }
             return false;
         };
+        if device.as_deref().is_some_and(|d| d.role == Role::Params) {
+            self.params_fresh = true;
+        }
         if let Some(old) = std::mem::replace(place, device) {
             free(Freed::Instance(old));
         }
@@ -938,6 +1035,10 @@ impl FreeChain {
         if !inst.driven {
             inst.eff = p.floats;
             inst.unit.set(&inst.eff);
+            if inst.role == Role::Params {
+                inst.fresh = true;
+                self.params_fresh = true;
+            }
         } else {
             self.dirty = true;
         }
@@ -1250,6 +1351,10 @@ impl FreeChain {
             if next != inst.eff {
                 inst.eff = next;
                 inst.unit.set(&inst.eff);
+                if inst.role == Role::Params {
+                    inst.fresh = true;
+                    self.params_fresh = true;
+                }
             }
         }
     }

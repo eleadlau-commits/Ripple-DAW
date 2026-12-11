@@ -15,6 +15,9 @@
 
 use crate::drift::pick_voice;
 use crate::fx2::{flush, note_hz};
+#[cfg(target_arch = "x86_64")]
+use crate::simd::F8x;
+use crate::simd::F8;
 use crate::synth::{Adsr, Controls, Env, Rates, Stage};
 #[cfg(test)]
 use crate::wavetable::svf_tick;
@@ -256,38 +259,71 @@ pub fn op_freq(op: &Operator, note_hz: f32) -> f32 {
 /// Voices run side by side in [`Fm::process`].
 const LANES: usize = 8;
 
-/// `floor(p)` for |p| < 2^22 without an integer conversion (whose saturating form does not
-/// vectorise on SSE2): adding and taking away 1.5 * 2^23 rounds to the nearest whole number.
+/// The nearest whole number to `p` (|p| < 2^22) without an integer conversion (whose
+/// saturating form does not vectorise on SSE2): adding and taking away 1.5 * 2^23 rounds.
 #[inline(always)]
-fn lane_floor(p: f32) -> f32 {
+#[cfg_attr(not(test), allow(dead_code))]
+fn lane_round(p: f32) -> f32 {
     const BIG: f32 = 12_582_912.0;
-    let r = (p + BIG) - BIG;
-    if r > p {
-        r - 1.0
-    } else {
-        r
-    }
+    (p + BIG) - BIG
 }
 
-/// [`sine`] in a form that vectorises, to the bit: `p - floor(p)` is exactly the remainder
-/// `rem_euclid` gives, and 2r - 1, with r in whole 2^-32ths, is the position `fast_sine`
-/// works from.
+/// One sine of `p` cycles, in a form that vectorises with no branch or select: `p` less its
+/// nearest whole number is r in -0.5..0.5, and sin(2 pi r) = sin(pi x) for x = 2r is
+/// Bhaskara-style parabola 4x(1 - |x|) with the usual correction toward a sine (within about
+/// 0.1% of full scale). M19 halved FM's cost with this and [`phase_step`]: it used to take
+/// the floor, then quantise to `fast_sine`'s 2^-32 steps, to match that function to the bit.
 // Not `clamp`: that keeps a NaN, and a NaN must read as the bottom of the range here.
 #[allow(clippy::manual_clamp)]
 #[inline(always)]
-fn lane_sine(p: f32) -> f32 {
-    // Far beyond any phase an operator reaches; NaN becomes -2^22 (and so a 0, as in `sine`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn lane_sine(p: f32) -> f32 {
+    // Far beyond any phase an operator reaches; NaN becomes -2^22 (and so a 0).
     let p = p.max(-4_194_304.0).min(4_194_304.0);
-    let r = p - lane_floor(p);
-    // `fast_sine` takes whole 2^-32ths of a cycle: below 2^-9, r has finer steps than that.
-    let r = if r < 1.0 / 512.0 {
-        lane_floor(r * 4_294_967_296.0) * (1.0 / 4_294_967_296.0)
-    } else {
-        r
-    };
-    let x = (r * 2.0 - 1.0).min(1.0);
+    let x = 2.0 * (p - lane_round(p));
     let y = 4.0 * x * (1.0 - x.abs());
-    -(y * (0.775 + 0.225 * y.abs()))
+    y * (0.775 + 0.225 * y.abs())
+}
+
+/// A phase (0..1) moved on by `dt` (0..1, see [`step_of`]), wrapped back below 1.
+#[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn phase_step(ph: f32, dt: f32) -> f32 {
+    let q = ph + dt;
+    if q >= 1.0 {
+        q - 1.0
+    } else {
+        q
+    }
+}
+
+/// A frequency as a phase step per frame, wrapped into 0..1 (a step of more than a cycle
+/// lands where its fraction does), so [`phase_step`] needs one subtraction.
+#[inline]
+fn step_of(hz: f32) -> f32 {
+    let d = hz / FS;
+    d - d.floor()
+}
+
+/// The filter's coefficients for a voice whose filter envelope is at `level`.
+#[inline]
+fn filter_coefs(s: &FmSettings, level: f32) -> [f32; 8] {
+    let oct = s.filter_env * 5.0 * level;
+    svf_coefs((s.cutoff * oct.exp2()).clamp(20.0, 0.45 * FS), s.res * 0.95)
+}
+
+/// `m` steps of [`Env::next`], with nothing to do while it holds (sustain or idle).
+#[inline]
+fn env_skip(e: &mut Env, r: &Rates, m: usize) {
+    match e.stage {
+        Stage::Idle => {}
+        Stage::Sustain => e.level = r.sustain,
+        _ => {
+            for _ in 0..m {
+                e.next(r);
+            }
+        }
+    }
 }
 
 /// Steps an envelope through `out.len()` frames into lane `l`, as [`Env::next`] frame by frame
@@ -343,10 +379,6 @@ struct FmLanes {
     fb: [[f32; LANES]; 2],
     filt: [[f32; LANES]; 4],
     co: [[f32; LANES]; 4],
-    /// Scratch: each operator's output, what modulates the one running, what is heard.
-    out: [[[f32; LANES]; CONTROL]; OPS],
-    pm: [[f32; LANES]; CONTROL],
-    heard: [[f32; LANES]; CONTROL],
 }
 
 impl Default for FmLanes {
@@ -359,40 +391,209 @@ impl Default for FmLanes {
             fb: [[0.0; LANES]; 2],
             filt: [[0.0; LANES]; 4],
             co: [[0.0; LANES]; 4],
-            out: [[[0.0; LANES]; CONTROL]; OPS],
-            pm: [[0.0; LANES]; CONTROL],
-            heard: [[0.0; LANES]; CONTROL],
         }
     }
 }
 
-/// The state-variable filter ([`svf_tick`]'s arithmetic) on every lane, frame by frame.
-#[inline(always)]
-fn svf_lanes<const MODE: u8>(
-    s1: &mut [f32; LANES],
-    s2: &mut [f32; LANES],
-    co: &[[f32; LANES]; 4],
-    x: &mut [[f32; LANES]],
-) {
-    let [a0, a1, a2, a3] = co;
-    for xs in x.iter_mut() {
-        for l in 0..LANES {
-            let x = xs[l];
-            let (z1, z2) = (s1[l], s2[l]);
-            let v3 = x - z2;
-            let v1 = a0[l] * z1 + a1[l] * v3;
-            let v2 = z2 + a1[l] * z1 + a2[l] * v3;
-            s1[l] = 2.0 * v1 - z1;
-            s2[l] = 2.0 * v2 - z2;
-            xs[l] = match MODE {
-                0 => v2,
-                1 => x - a3[l] * v1 - v2,
-                2 => v1,
-                _ => x - a3[l] * v1,
-            };
-        }
-    }
+/// How a batch's operator envelope runs: one level for every voice, every voice decaying
+/// together in registers, or worked out voice by voice ahead of the frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvMode {
+    Held,
+    Steady,
+    Ahead,
 }
+
+/// What a batch's frames need (see [`Fm::batch`]).
+struct Frames {
+    mode: [EnvMode; OPS],
+    sus: [f32; OPS],
+    dec: [f32; OPS],
+    on: [bool; OPS],
+    mods: [u8; OPS],
+    carriers: u8,
+    fb_amt: f32,
+    filter: u32,
+    m: usize,
+    used: usize,
+    gain: f32,
+}
+
+/// `[e(0), e(1), e(2), e(3)]`, written out (no closure, so AVX code stays AVX).
+macro_rules! ops4 {
+    ($k:ident => $e:expr) => {
+        [
+            {
+                let $k = 0;
+                $e
+            },
+            {
+                let $k = 1;
+                $e
+            },
+            {
+                let $k = 2;
+                $e
+            },
+            {
+                let $k = 3;
+                $e
+            },
+        ]
+    };
+}
+
+/// [`lane_sine`] on every lane, the same arithmetic in the same order.
+macro_rules! sine_v {
+    ($V:ident, $p:expr) => {{
+        let p = $p.max($V::splat(-4_194_304.0)).min($V::splat(4_194_304.0));
+        let big = $V::splat(12_582_912.0);
+        let r = p.add(big).sub(big);
+        let x = $V::splat(2.0).mul(p.sub(r));
+        let y = $V::splat(4.0).mul(x).mul($V::splat(1.0).sub(x.abs()));
+        y.mul($V::splat(0.775).add($V::splat(0.225).mul(y.abs())))
+    }};
+}
+
+/// [`phase_step`] on every lane.
+macro_rules! phase_v {
+    ($V:ident, $ph:expr, $dt:expr) => {{
+        let q = $ph.add($dt);
+        let one = $V::splat(1.0);
+        q.ge_select(one, q.sub(one), q)
+    }};
+}
+
+/// One frame of the state-variable filter ([`svf_tick`]'s arithmetic) on every lane; mode 0
+/// low pass, 1 high pass, 2 band pass, 3 notch.
+macro_rules! svf_v {
+    ($V:ident, $s1:ident, $s2:ident, $co:ident, $x:expr, $mode:expr) => {{
+        let x = $x;
+        let [a0, a1, a2, a3] = $co;
+        let (z1, z2) = ($s1, $s2);
+        let v3 = x.sub(z2);
+        let v1 = a0.mul(z1).add(a1.mul(v3));
+        let v2 = z2.add(a1.mul(z1)).add(a2.mul(v3));
+        let two = $V::splat(2.0);
+        $s1 = two.mul(v1).sub(z1);
+        $s2 = two.mul(v2).sub(z2);
+        match $mode {
+            0 => v2,
+            1 => x.sub(a3.mul(v1)).sub(v2),
+            2 => v1,
+            _ => x.sub(a3.mul(v1)),
+        }
+    }};
+}
+
+/// A batch's frames, every voice a lane of `$V` ([`crate::simd::F8`], or with AVX `F8x`):
+/// operator by operator from 4 down to 1 (modulators always have higher numbers, so everything
+/// an operator hears is done before it), in registers; then the filter; then the voices added
+/// to the output in voice order.
+macro_rules! frames_fn {
+    ($(#[$attr:meta])* $name:ident, $V:ident) => {
+        $(#[$attr])*
+        // Operator 1's output is set like the others' and heard by none.
+        #[allow(unused_assignments)]
+        fn $name(
+            a: &Frames,
+            evs: &mut [[f32; LANES]; OPS],
+            b: &mut FmLanes,
+            left: &mut [f32],
+            right: &mut [f32],
+        ) {
+            type V = $V;
+            let sus: [V; OPS] = ops4!(k => V::splat(a.sus[k]));
+            let dec: [V; OPS] = ops4!(k => V::splat(a.dec[k]));
+            let eps = V::splat(1e-4);
+            let mut ev: [V; OPS] = ops4!(k => V::load(&evs[k]));
+            // Frame by frame, every operator in registers, from 4 down to 1 (modulators always
+            // have higher numbers, so everything an operator hears is done before it).
+            let mut ph: [V; OPS] = ops4!(k => V::load(&b.phase[k]));
+            let dt: [V; OPS] = ops4!(k => V::load(&b.dt[k]));
+            let lvl: [V; OPS] = ops4!(k => V::load(&b.lvl[k]));
+            let (mut f0, mut f1) = (V::load(&b.fb[0]), V::load(&b.fb[1]));
+            let (mut s1, mut s2) = (V::load(&b.filt[0]), V::load(&b.filt[1]));
+            let co: [V; 4] = ops4!(q => V::load(&b.co[q]));
+            let (depth, fb, zero) = (V::splat(DEPTH), V::splat(a.fb_amt), V::splat(0.0));
+            let fed = a.fb_amt > 0.0;
+            let (used, gain, m) = (a.used, a.gain, a.m);
+            let mut h = [0.0f32; LANES];
+            for i in 0..m {
+                let mut out = [zero; OPS];
+                let mut heard = zero;
+                // Unrolled, so each operator's numbers stay in registers.
+                macro_rules! operator {
+                    ($k:expr) => {{
+                        let k: usize = $k;
+                        let e = match a.mode[k] {
+                            EnvMode::Held => ev[k],
+                            EnvMode::Steady => {
+                                let y = sus[k].add(ev[k].sub(sus[k]).mul(dec[k]));
+                                ev[k] = y.sub(sus[k]).abs().lt_select(eps, sus[k], y);
+                                ev[k]
+                            }
+                            EnvMode::Ahead => V::load(&b.env[k][i]),
+                        };
+                        if a.on[k] {
+                            let mut pm = zero;
+                            for (j, o) in out.iter().enumerate() {
+                                if a.mods[k] & (1 << j) != 0 {
+                                    pm = pm.add(*o);
+                                }
+                            }
+                            if k == OPS - 1 && fed {
+                                pm = pm.add(fb.mul(f0.add(f1)));
+                            }
+                            let y = sine_v!(V, ph[k].add(depth.mul(pm))).mul(e).mul(lvl[k]);
+                            ph[k] = phase_v!(V, ph[k], dt[k]);
+                            if k == OPS - 1 {
+                                f1 = f0;
+                                f0 = y;
+                            }
+                            out[k] = y;
+                            if a.carriers & (1 << k) != 0 {
+                                heard = heard.add(y);
+                            }
+                        }
+                    }};
+                }
+                operator!(3);
+                operator!(2);
+                operator!(1);
+                operator!(0);
+                if a.filter > 0 {
+                    heard = svf_v!(V, s1, s2, co, heard, a.filter - 1);
+                }
+                heard.store(&mut h);
+                let (mut sl, mut sr) = (left[i], right[i]);
+                for v in &h[..used] {
+                    let y = v * gain;
+                    sl += y;
+                    sr += y;
+                }
+                left[i] = sl;
+                right[i] = sr;
+            }
+            for k in 0..OPS {
+                ph[k].store(&mut b.phase[k]);
+                ev[k].store(&mut evs[k]);
+            }
+            f0.store(&mut b.fb[0]);
+            f1.store(&mut b.fb[1]);
+            s1.store(&mut b.filt[0]);
+            s2.store(&mut b.filt[1]);
+        }
+    };
+}
+
+frames_fn!(frames_sse, F8);
+#[cfg(target_arch = "x86_64")]
+frames_fn!(
+    #[target_feature(enable = "avx")]
+    frames_avx,
+    F8x
+);
 
 #[inline]
 fn sine(p: f32) -> f32 {
@@ -413,6 +614,17 @@ struct Voice {
     fenv: Env,
     fb: [f32; 2],
     filt: [f32; 4],
+    /// What the last control stretch worked out, kept while what it came from holds still
+    /// (M19: the pitch and the filter's cutoff rarely move, and exp2 and tan are dear): the
+    /// pitch it was for and each operator's phase step and level; the filter envelope's level
+    /// it was for and the filter's coefficients. NaN keys: work them out.
+    key: f32,
+    dt: [f32; OPS],
+    lvl: [f32; OPS],
+    fkey: f32,
+    co: [f32; 4],
+    /// The note's own expression (MPE): its bend moves the pitch.
+    x: crate::mpe::Expr,
 }
 
 impl Voice {
@@ -429,6 +641,12 @@ impl Voice {
         fenv: Env::IDLE,
         fb: [0.0; 2],
         filt: [0.0; 4],
+        key: f32::NAN,
+        dt: [0.0; OPS],
+        lvl: [0.0; OPS],
+        fkey: f32::NAN,
+        co: [0.0; 4],
+        x: crate::mpe::Expr::REST,
     };
 
     /// Sounding while any heard operator's envelope runs.
@@ -460,6 +678,8 @@ pub struct Fm {
     lfo: f32,
     last: f32,
     lanes: FmLanes,
+    /// This machine runs AVX: the voices' frames run eight lanes to a register.
+    avx: bool,
 }
 
 impl Default for Fm {
@@ -481,12 +701,18 @@ impl Fm {
             lfo: 0.0,
             last: f32::NAN,
             lanes: FmLanes::default(),
+            avx: crate::simd::avx(),
         };
         f.set(&FmSettings::default());
         f
     }
 
     pub fn set(&mut self, s: &FmSettings) {
+        // What the voices kept from the old settings is worked out again.
+        for v in self.voices.iter_mut() {
+            v.key = f32::NAN;
+            v.fkey = f32::NAN;
+        }
         self.s = *s;
         self.s.algorithm = s.algorithm.min(ALGORITHMS - 1);
         for (r, op) in self.rates.iter_mut().zip(&s.ops) {
@@ -538,6 +764,7 @@ impl Fm {
         v.gate = true;
         v.pedal = false;
         v.age = self.clock;
+        v.x = crate::mpe::Expr::REST;
         for e in &mut v.env {
             e.stage = Stage::Attack;
         }
@@ -559,6 +786,12 @@ impl Fm {
     }
 
     pub fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
+        if crate::mpe::per_note(kind) {
+            for v in self.voices.iter_mut().filter(|v| v.note == number) {
+                v.x.set(kind, value);
+            }
+            return;
+        }
         if self.controls.set(kind, number, value) {
             for v in self.voices.iter_mut().filter(|v| v.gate && v.pedal) {
                 v.release();
@@ -653,6 +886,7 @@ impl Fm {
             voices,
             rates,
             frates,
+            avx,
             ..
         } = self;
         // Whether each operator runs: one whose level is 0 and is not heard is skipped (its
@@ -675,42 +909,58 @@ impl Fm {
         for (l, &vi) in idx.iter().enumerate() {
             let v = &mut voices[vi as usize];
             v.pitch += (v.target - v.pitch) * glide;
-            let hz = note_hz(v.pitch + shift[0] + shift[1]);
+            let key = v.pitch + v.x.bend + shift[0] + shift[1];
+            // Not `!=`: a NaN key (just set, or a new voice) never matches.
+            if !(key == v.key) {
+                let hz = note_hz(key);
+                for k in 0..OPS {
+                    let op = &s.ops[k];
+                    v.lvl[k] = op.level * (1.0 - op.velocity + op.velocity * v.velocity);
+                    v.dt[k] = step_of(op_freq(op, hz));
+                }
+                v.key = key;
+            }
             for k in 0..OPS {
-                let op = &s.ops[k];
-                b.lvl[k][l] = op.level * (1.0 - op.velocity + op.velocity * v.velocity);
-                b.dt[k][l] = op_freq(op, hz) / FS;
+                b.lvl[k][l] = v.lvl[k];
+                b.dt[k][l] = v.dt[k];
                 b.phase[k][l] = v.phase[k];
             }
             if s.filter > 0 {
-                let oct = s.filter_env * 5.0 * v.fenv.level;
-                let c = svf_coefs((s.cutoff * oct.exp2()).clamp(20.0, 0.45 * FS), s.res * 0.95);
-                for (q, cq) in b.co.iter_mut().zip(c) {
+                if !(v.fenv.level == v.fkey) {
+                    let c = filter_coefs(&s, v.fenv.level);
+                    v.co.copy_from_slice(&c[..4]);
+                    v.fkey = v.fenv.level;
+                }
+                for (q, cq) in b.co.iter_mut().zip(v.co) {
                     q[l] = cq;
                 }
             }
-            for _ in 0..m {
-                v.fenv.next(frates);
-            }
+            env_skip(&mut v.fenv, frates, m);
             b.fb[0][l] = v.fb[0];
             b.fb[1][l] = v.fb[1];
             for (q, f) in b.filt.iter_mut().zip(v.filt) {
                 q[l] = f;
             }
         }
-        // The envelopes. While every voice's is decaying or holding (most of the time), all
-        // lanes step together: a held level is the sustain, which the decay step leaves as it
-        // is, so both are one formula, and the step that settles snaps to the sustain as
-        // `Env::next` does. Otherwise voice by voice.
+        // The envelopes. While every voice's is holding its sustain (most of the time) the
+        // level is one number; while every voice's is decaying or holding, all lanes step
+        // together (a held level is the sustain, which the decay step leaves as it is, so both
+        // are one formula, and the step that settles snaps to the sustain as `Env::next`
+        // does). Otherwise voice by voice, ahead, into `b.env`.
+        let mut mode = [EnvMode::Held; OPS];
+        let mut ev = [F8::splat(0.0); OPS];
         for k in 0..OPS {
             let r = &rates[k];
-            let steady = idx.iter().all(|&vi| {
-                matches!(
-                    voices[vi as usize].env[k].stage,
-                    Stage::Decay | Stage::Sustain
-                )
-            });
-            if steady {
+            let stage = |vi: &u16| voices[*vi as usize].env[k].stage;
+            if idx.iter().all(|vi| stage(vi) == Stage::Sustain) {
+                ev[k] = F8::splat(r.sustain);
+                for &vi in idx {
+                    voices[vi as usize].env[k].level = r.sustain;
+                }
+            } else if idx
+                .iter()
+                .all(|vi| matches!(stage(vi), Stage::Decay | Stage::Sustain))
+            {
                 let mut lv = [r.sustain; LANES];
                 for (l, &vi) in idx.iter().enumerate() {
                     let e = &voices[vi as usize].env[k];
@@ -719,111 +969,52 @@ impl Fm {
                         lv[l] = e.level;
                     }
                 }
-                let (sus, dec) = (r.sustain, r.decay);
-                for f in b.env[k][..m].iter_mut() {
-                    for v in lv.iter_mut() {
-                        let y = sus + (*v - sus) * dec;
-                        *v = if (y - sus).abs() < 1e-4 { sus } else { y };
-                    }
-                    *f = lv;
-                }
-                for (l, &vi) in idx.iter().enumerate() {
-                    let e = &mut voices[vi as usize].env[k];
-                    e.level = lv[l];
-                    if lv[l] == sus {
-                        e.stage = Stage::Sustain;
-                    }
-                }
+                mode[k] = EnvMode::Steady;
+                ev[k] = F8::load(&lv);
             } else {
+                mode[k] = EnvMode::Ahead;
                 for (l, &vi) in idx.iter().enumerate() {
                     env_run(&mut voices[vi as usize].env[k], r, &mut b.env[k][..m], l);
                 }
             }
         }
-        // Operator by operator, from 4 down to 1 (modulators always have higher numbers, so
-        // everything an operator hears is done before it), each over the whole stretch.
-        let heard = &mut b.heard[..m];
-        heard.fill([0.0; LANES]);
-        for k in (0..OPS).rev() {
-            if !on[k] {
-                b.out[k][..m].fill([0.0; LANES]);
-                continue;
-            }
-            let pm = &mut b.pm[..m];
-            pm.fill([0.0; LANES]);
-            for (j, out) in b.out.iter().enumerate() {
-                if mods[k] & (1 << j) != 0 {
-                    for (p, o) in pm.iter_mut().zip(&out[..m]) {
-                        for l in 0..LANES {
-                            p[l] += o[l];
-                        }
-                    }
-                }
-            }
-            let (mut ph, dt, lvl) = (b.phase[k], b.dt[k], b.lvl[k]);
-            let (env, out) = (&b.env[k][..m], &mut b.out[k][..m]);
-            if k == OPS - 1 && fb_amt > 0.0 {
-                let [mut f0, mut f1] = b.fb;
-                for ((o, p), e) in out.iter_mut().zip(pm.iter()).zip(env) {
-                    let mut y = [0.0f32; LANES];
-                    for l in 0..LANES {
-                        let pm = p[l] + fb_amt * (f0[l] + f1[l]);
-                        y[l] = lane_sine(ph[l] + DEPTH * pm) * e[l] * lvl[l];
-                        let q = ph[l] + dt[l];
-                        ph[l] = if q >= 1.0 { q - lane_floor(q) } else { q };
-                    }
-                    f1 = f0;
-                    f0 = y;
-                    *o = y;
-                }
-                b.fb = [f0, f1];
-            } else {
-                for ((o, p), e) in out.iter_mut().zip(pm.iter()).zip(env) {
-                    for l in 0..LANES {
-                        o[l] = lane_sine(ph[l] + DEPTH * p[l]) * e[l] * lvl[l];
-                        let q = ph[l] + dt[l];
-                        ph[l] = if q >= 1.0 { q - lane_floor(q) } else { q };
-                    }
-                }
-                if k == OPS - 1 {
-                    let [f0, f1] = &mut b.fb;
-                    if let (Some(a), Some(z)) = (out.last(), out.len().checked_sub(2)) {
-                        *f1 = out[z];
-                        *f0 = *a;
-                    } else if let Some(a) = out.last() {
-                        *f1 = *f0;
-                        *f0 = *a;
-                    }
-                }
-            }
-            b.phase[k] = ph;
-            if carriers & (1 << k) != 0 {
-                for (h, o) in heard.iter_mut().zip(out.iter()) {
-                    for l in 0..LANES {
-                        h[l] += o[l];
-                    }
-                }
-            }
+        let mut evs = [[0.0f32; LANES]; OPS];
+        for k in 0..OPS {
+            ev[k].store(&mut evs[k]);
         }
-        if s.filter > 0 {
-            let [s1, s2, _, _] = &mut b.filt;
-            match s.filter - 1 {
-                0 => svf_lanes::<0>(s1, s2, &b.co, heard),
-                1 => svf_lanes::<1>(s1, s2, &b.co, heard),
-                2 => svf_lanes::<2>(s1, s2, &b.co, heard),
-                _ => svf_lanes::<3>(s1, s2, &b.co, heard),
-            }
+        let args = Frames {
+            mode,
+            sus: std::array::from_fn(|k| rates[k].sustain),
+            dec: std::array::from_fn(|k| rates[k].decay),
+            on,
+            mods,
+            carriers,
+            fb_amt,
+            filter: s.filter,
+            m,
+            used: idx.len(),
+            gain,
+        };
+        #[cfg(target_arch = "x86_64")]
+        if *avx {
+            // SAFETY: `avx` is true only where this machine runs AVX (crate::simd::avx).
+            unsafe { frames_avx(&args, &mut evs, b, left, right) };
+        } else {
+            frames_sse(&args, &mut evs, b, left, right);
         }
-        let used = idx.len();
-        for ((h, l), r) in heard.iter().zip(left.iter_mut()).zip(right.iter_mut()) {
-            let (mut sl, mut sr) = (*l, *r);
-            for v in &h[..used] {
-                let y = v * gain;
-                sl += y;
-                sr += y;
+        #[cfg(not(target_arch = "x86_64"))]
+        frames_sse(&args, &mut evs, b, left, right);
+        for k in 0..OPS {
+            if mode[k] == EnvMode::Steady {
+                let lv = evs[k];
+                for (l, &vi) in idx.iter().enumerate() {
+                    let e = &mut voices[vi as usize].env[k];
+                    e.level = lv[l];
+                    if lv[l] == rates[k].sustain {
+                        e.stage = Stage::Sustain;
+                    }
+                }
             }
-            *l = sl;
-            *r = sr;
         }
         for (l, &vi) in idx.iter().enumerate() {
             let v = &mut voices[vi as usize];
@@ -866,20 +1057,16 @@ impl Fm {
             self.lfo = (self.lfo + m as f32 * s.lfo_rate / FS).fract();
             for v in self.voices.iter_mut().filter(|v| v.active_for(carriers)) {
                 v.pitch += (v.target - v.pitch) * glide;
-                let hz = note_hz(v.pitch + bend + vib);
+                let hz = note_hz(v.pitch + v.x.bend + bend + vib);
                 let mut dt = [0.0f32; OPS];
                 let mut lvl = [0.0f32; OPS];
                 for k in 0..OPS {
                     let op = &s.ops[k];
-                    dt[k] = op_freq(op, hz) / FS;
+                    dt[k] = step_of(op_freq(op, hz));
                     lvl[k] = op.level * (1.0 - op.velocity + op.velocity * v.velocity);
                 }
                 let filter = if s.filter > 0 {
-                    let oct = s.filter_env * 5.0 * v.fenv.level;
-                    Some(svf_coefs(
-                        (s.cutoff * oct.exp2()).clamp(20.0, 0.45 * FS),
-                        s.res * 0.95,
-                    ))
+                    Some(filter_coefs(&s, v.fenv.level))
                 } else {
                     None
                 };
@@ -903,7 +1090,7 @@ impl Fm {
                         if k == OPS - 1 && fb_amt > 0.0 {
                             pm += fb_amt * (v.fb[0] + v.fb[1]);
                         }
-                        let y = sine(v.phase[k] + DEPTH * pm) * e * lvl[k];
+                        let y = lane_sine(v.phase[k] + DEPTH * pm) * e * lvl[k];
                         if k == OPS - 1 {
                             v.fb = [y, v.fb[0]];
                         }
@@ -911,10 +1098,7 @@ impl Fm {
                         if carriers & (1 << k) != 0 {
                             heard += y;
                         }
-                        v.phase[k] += dt[k];
-                        if v.phase[k] >= 1.0 {
-                            v.phase[k] -= v.phase[k].floor();
-                        }
+                        v.phase[k] = phase_step(v.phase[k], dt[k]);
                     }
                     v.fenv.next(&self.frates);
                     if let Some(c) = &filter {
@@ -1080,8 +1264,12 @@ mod tests {
         change: Option<(usize, FmSettings)>,
     ) -> (f32, f32) {
         let (mut a, mut b) = (Fm::new(voices), Fm::new(voices));
+        // A third copy runs the batched loop on SSE whatever this machine has.
+        let mut cc = Fm::new(voices);
+        cc.avx = false;
         a.set(&s);
         b.set(&s);
+        cc.set(&s);
         let blocks = [128usize, 37, 64, 1, 200, 16, 17, 96];
         let (mut worst, mut peak) = (0.0f32, 0.0f32);
         let mut t = 0;
@@ -1089,7 +1277,7 @@ mod tests {
             let n = blocks[k % blocks.len()];
             for &(at, note, vel) in notes {
                 if at >= t && at < t + n {
-                    for f in [&mut a, &mut b] {
+                    for f in [&mut a, &mut b, &mut cc] {
                         if vel > 0.0 {
                             f.note_on(note, vel);
                         } else {
@@ -1102,10 +1290,11 @@ mod tests {
                 if at >= t && at < t + n {
                     a.set(&c);
                     b.set(&c);
+                    cc.set(&c);
                 }
             }
             if k == 150 {
-                for f in [&mut a, &mut b] {
+                for f in [&mut a, &mut b, &mut cc] {
                     f.control(crate::EventKind::Bend, 0, 0.4);
                     f.control(crate::EventKind::Cc, 1, 0.7);
                 }
@@ -1114,9 +1303,13 @@ mod tests {
             let (mut lb, mut rb) = (la.clone(), ra.clone());
             let sa = a.process(&mut la, &mut ra);
             let sb = b.process_reference(&mut lb, &mut rb);
+            let (mut lc, mut rc) = (vec![0.01f32; n], vec![-0.02f32; n]);
+            let sc = cc.process(&mut lc, &mut rc);
             assert_eq!(sa, sb, "sounding at block {k}");
+            assert_eq!(sc, sb, "sounding at block {k}");
             for i in 0..n {
                 worst = worst.max((la[i] - lb[i]).abs()).max((ra[i] - rb[i]).abs());
+                worst = worst.max((lc[i] - lb[i]).abs()).max((rc[i] - rb[i]).abs());
                 peak = peak.max(lb[i].abs());
             }
             t += n;

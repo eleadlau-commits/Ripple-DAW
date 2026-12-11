@@ -27,6 +27,7 @@ use ripple_engine::devices::{
 use ripple_engine::effects::Effect;
 use ripple_engine::fx::{CompSettings, EqSettings};
 use ripple_engine::master::LimiterSettings;
+use ripple_engine::odds::{unpack as unpack_odds, Odds};
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings, ZoneSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::wavetable::{Wavetable, WavetableSettings};
@@ -1148,17 +1149,22 @@ fn envelope_of(points: &[Vec<f64>]) -> Option<Arc<Envelope>> {
 /// How often at most a plug-in's window is shown its automation's value, ms (UI thread).
 const FOLLOW_MS: u128 = 33;
 
-/// The page's notes: [start, length (frames), pitch, velocity 0..1].
-fn notes_of(notes: &[[f64; 4]]) -> Vec<Note> {
+/// The page's notes: [start, length (frames), pitch, velocity 0..1], the pitch carrying the
+/// note's chance and velocity range ([`ripple_engine::odds`]).
+fn notes_of(notes: &[[f64; 4]]) -> (Vec<Note>, Vec<Odds>) {
     notes
         .iter()
-        .map(|n| Note {
-            start: frames(n[0]),
-            len: frames(n[1]),
-            pitch: n[2].clamp(0.0, 127.0) as u8,
-            velocity: n[3].clamp(0.0, 1.0) as f32,
+        .map(|n| {
+            let (pitch, odds) = unpack_odds(n[2]);
+            let note = Note {
+                start: frames(n[0]),
+                len: frames(n[1]),
+                pitch,
+                velocity: n[3].clamp(0.0, 1.0) as f32,
+            };
+            (note, odds)
         })
-        .collect()
+        .unzip()
 }
 
 /// The page's controller steps: [frame, kind, number, value].
@@ -1391,10 +1397,10 @@ impl Backend {
             id: 0,
             start: 0,
             len: frames(m.len),
-            notes: Arc::new(Notes::with_controls(
-                notes_of(&m.notes),
-                controls_of(&m.controls),
-            )),
+            notes: {
+                let (notes, odds) = notes_of(&m.notes);
+                Arc::new(Notes::with_odds(notes, odds, controls_of(&m.controls)))
+            },
         });
         Some(Box::new(SessionClip {
             audio,
@@ -1651,12 +1657,12 @@ impl Backend {
                 notes,
                 controls,
             } => {
-                let notes = notes_of(&notes);
+                let (notes, odds) = notes_of(&notes);
                 let clip = MidiClip {
                     id: clip,
                     start: frames(start),
                     len: frames(len),
-                    notes: Arc::new(Notes::with_controls(notes, controls_of(&controls))),
+                    notes: Arc::new(Notes::with_odds(notes, odds, controls_of(&controls))),
                 };
                 self.send(Command::AddMidiClip { track, clip });
             }

@@ -741,7 +741,7 @@ export function staticValue(t, key) {
   if (a?.devId) {
     const d = findDevice(t.devices, a.devId);
     if (d?.kind === 'rack') return d.macros[Number(a.field.slice(5))]?.value ?? 0;
-    return d?.[a.field] ?? a.min;
+    return (d && getPath(d, a.field)) ?? a.min;
   }
   return a ? t[a.device]?.[a.field] ?? a.min : 0;
 }
@@ -3092,8 +3092,87 @@ export function noteOf(n) {
     t: Math.max(0, num(n?.t, 0)),
     d: Math.max(1 / 64, num(n?.d, 1)),
     v: clamp(Math.round(num(n?.v, 100)), 1, 127),
+    ...noteOdds(n),
+    ...noteExpr(n),
   };
 }
+
+// A note's own expression (MPE), each optional and kept only when it has points: `bend`
+// [[t, semitones ±48]], `slide` [[t, 0..1]] (MPE's timbre) and `pressure` [[t, 0..1]], t in
+// beats from the note's start, in time order. The engine hears them as per-note events; a VST3
+// plug-in as note expression.
+export const NOTE_EXPR = {
+  bend: { code: 3, min: -48, max: 48, name: 'Bend' },
+  slide: { code: 4, min: 0, max: 1, name: 'Slide' },
+  pressure: { code: 5, min: 0, max: 1, name: 'Pressure' },
+};
+const EXPR_POINTS = 512; // per note and kind
+export function noteExpr(n) {
+  const out = {};
+  for (const [key, a] of Object.entries(NOTE_EXPR)) {
+    const list = n?.[key];
+    if (!Array.isArray(list)) continue;
+    const pts = list
+      .filter((p) => Array.isArray(p) && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
+      .map((p) => [Math.max(0, Math.round(Number(p[0]) * 10000) / 10000), clamp(Math.round(Number(p[1]) * 1000) / 1000, a.min, a.max)])
+      .sort((x, y) => x[0] - y[0])
+      .slice(0, EXPR_POINTS);
+    if (pts.length) out[key] = pts;
+  }
+  return out;
+}
+
+// The notes' expression as engine steps [t (beats from `offset`, times `beat`), kind code,
+// pitch, value], ramps between points in steps of about STEP_S, inside the notes and the span
+// [0, len) beats.
+export function noteExprSteps(notes, offset, len, beat) {
+  const out = [];
+  for (const n of notes) {
+    for (const [key, a] of Object.entries(NOTE_EXPR)) {
+      const pts = n[key];
+      if (!pts?.length) continue;
+      const push = (t, v) => {
+        const b = n.t + Math.min(t, n.d) - offset;
+        if (b >= 0 && b < len && t <= n.d) out.push([b * beat, a.code, n.p, v]);
+      };
+      for (let i = 0; i < pts.length; i++) {
+        const [t, v] = pts[i];
+        push(t, v);
+        const next = pts[i + 1];
+        if (!next || next[1] === v || next[0] <= t) continue;
+        const steps = Math.min(64, Math.max(1, Math.round(((next[0] - t) * beat) / STEP_S)));
+        for (let k = 1; k < steps; k++) push(t + ((next[0] - t) * k) / steps, v + ((next[1] - v) * k) / steps);
+      }
+    }
+  }
+  return out;
+}
+
+// A note's chance and velocity range (Live 12's probability and velocity deviation), both
+// optional and kept only when they say something: `chance` 0..1 (in steps of 1%), the share of
+// passes it plays in; `velRange` -127..127, how far its velocity can stray (up, or down if
+// negative) each time it plays. The engine rolls both as the note comes round.
+export function noteOdds(n) {
+  const out = {};
+  const c = Number(n?.chance);
+  if (Number.isFinite(c) && c < 1) out.chance = clamp(Math.round(c * 100), 0, 100) / 100;
+  const r = Math.round(Number(n?.velRange));
+  if (Number.isFinite(r) && r !== 0) out.velRange = clamp(r, -127, 127);
+  return out;
+}
+
+// The engine's number for a note's pitch: its chance and velocity range ride above the pitch
+// (`ripple_engine::odds`): pitch + 128 * (lost + 101 * zigzag(range)), lost = 100 - chance %.
+export function notePitchCode(n) {
+  const lost = n.chance == null ? 0 : 100 - clamp(Math.round(n.chance * 100), 0, 100);
+  const r = clamp(Math.round(n.velRange || 0), -127, 127);
+  const zz = r >= 0 ? 2 * r : -2 * r - 1;
+  return n.p + 128 * (lost + 101 * zz);
+}
+
+// A note (start and length in seconds) as the engine takes it: [start, length (frames), pitch
+// code, velocity 0..1].
+export const noteFrames = (n, rate) => [Math.round(n.t * rate), Math.max(1, Math.round(n.d * rate)), notePitchCode(n), n.v / 127];
 
 // The scales a MIDI clip can be in: steps above the root.
 export const SCALES = {
@@ -3218,7 +3297,7 @@ export function midiView(c, tempo, pool = null) {
     for (const n of c.notes) {
       const t = (n.t - c.offset) * beat;
       if (t < 0 || t >= c.len) continue;
-      notes.push({ p: n.p, t, d: Math.min(n.d * beat, c.len - t), v: n.v });
+      notes.push({ p: n.p, t, d: Math.min(n.d * beat, c.len - t), v: n.v, ...noteOdds(n) });
     }
   } else {
     const b0 = beatAt(map, c.at) - c.offset;
@@ -3226,7 +3305,7 @@ export function midiView(c, tempo, pool = null) {
       const t = timeAt(map, b0 + n.t) - c.at;
       if (n.t < c.offset || t >= c.len) continue;
       const d = timeAt(map, b0 + n.t + n.d) - c.at - t;
-      notes.push({ p: n.p, t: Math.max(0, t), d: Math.min(d, c.len - t), v: n.v });
+      notes.push({ p: n.p, t: Math.max(0, t), d: Math.min(d, c.len - t), v: n.v, ...noteOdds(n) });
     }
   }
   // Controller steps in beats from the clip's start, then into seconds through the map.
@@ -3234,9 +3313,13 @@ export function midiView(c, tempo, pool = null) {
   if (map.steady) {
     const beat = 60 / tempo.bpm;
     controls = controlSteps(c.cc, c.offset, c.len / beat, beat);
+    const expr = noteExprSteps(c.notes, c.offset, c.len / beat, beat);
+    if (expr.length) controls = [...controls, ...expr].sort((x, y) => x[0] - y[0]);
   } else {
     const a0 = beatAt(map, c.at);
-    controls = controlSteps(c.cc, c.offset, beatAt(map, c.at + c.len) - a0, 1)
+    const span = beatAt(map, c.at + c.len) - a0;
+    controls = [...controlSteps(c.cc, c.offset, span, 1), ...noteExprSteps(c.notes, c.offset, span, 1)]
+      .sort((x, y) => x[0] - y[0])
       .map(([b, kind, number, value]) => [Math.max(0, timeAt(map, a0 + b) - c.at), kind, number, value]);
   }
   return { id: c.id, lane: c.lane, at: c.at, len: c.len, name: c.name, midi: true, notes, controls, offset: 0, fadeIn: 0, fadeOut: 0, beatOffset: c.offset, envelopes: c.envelopes || {}, ...(c.envLoop ? { envLoop: c.envLoop } : {}) };
@@ -3580,7 +3663,7 @@ export function setStaticValue(world, roomId, lane, key, v) {
     const d = findDevice(ownerOf(world, roomId, lane)?.devices, a.devId);
     if (!d) return null;
     if (d.kind === 'rack') return setMacro(world, roomId, lane, a.devId, Number(a.field.slice(5)), { value: clamp(v, 0, 1) });
-    return setDevice(world, roomId, lane, a.devId, { [a.field]: clamp(v, a.min, a.max) });
+    return setDevice(world, roomId, lane, a.devId, pathChange(d, a.field, clamp(v, a.min, a.max)));
   }
   return setTrack(world, roomId, lane, { [a.device]: { [a.field]: clamp(v, a.min, a.max) } });
 }
@@ -3952,8 +4035,10 @@ export function slotTiming(slot, tempo) {
     const f = slot.warp.on ? slot.warp.bpm / tempo.bpm : 1;
     Object.assign(out, { stretch: f, offset: slot.offset * f, len: slot.len * f, fadeIn: slot.fadeIn * f, fadeOut: slot.fadeOut * f });
   } else {
-    out.notes = slot.notes.filter((n) => n.t < slot.loop).map((n) => ({ p: n.p, t: n.t * beat, d: Math.min(n.d, slot.loop - n.t) * beat, v: n.v }));
+    out.notes = slot.notes.filter((n) => n.t < slot.loop).map((n) => ({ p: n.p, t: n.t * beat, d: Math.min(n.d, slot.loop - n.t) * beat, v: n.v, ...noteOdds(n) }));
     out.controls = controlSteps(slot.cc, 0, slot.loop, beat);
+    const expr = noteExprSteps(slot.notes, 0, slot.loop, beat);
+    if (expr.length) out.controls = [...out.controls, ...expr].sort((x, y) => x[0] - y[0]);
   }
   return out;
 }
@@ -4415,6 +4500,63 @@ const meterKind = (code, name) => ({ code, name, role: 'audio', settings: (x) =>
 const RES_FIELDS = [0, 1, 2, 3].flatMap((i) => [`res.${i}.on`, `res.${i}.semis`, `res.${i}.cents`, `res.${i}.gain`]);
 const MOD_PARAMS = (name) => [kp('rate', `${name} rate`, 0.01, 40, 'Hz', true), kp('amount', `${name} amount`, 0, 1), kp('offset', `${name} offset`, 0, 1)];
 
+// ---- The built-in instruments' parameters (M19, referee gap G1) ----
+//
+// What automation, rack macros, clip envelopes and knob surfaces move on the built-in
+// instruments. Each instrument has a holder of these numbers in its owner's engine chain
+// (ripple_engine::instparams: the same fields in the same order, checked by
+// core/tests/instparams.test.js) in a slot of its own past the devices' (instrumentSlots); the
+// engine lays them over the instrument's settings.
+const adsrParams = (path, label) => [
+  kp(`${path}.attack`, `${label} attack`, 0.1, 10000, 'ms', true), kp(`${path}.decay`, `${label} decay`, 1, 20000, 'ms', true),
+  kp(`${path}.sustain`, `${label} sustain`, 0, 1), kp(`${path}.release`, `${label} release`, 1, 20000, 'ms', true),
+];
+const INST_PARAMS = {
+  synth: [
+    kp('cutoff', 'Synth cutoff', 20, 20000, 'Hz', true), kp('resonance', 'Synth resonance', 0, 0.98), kp('filterEnv', 'Synth filter envelope', -8, 8, 'oct'),
+    kp('mix', 'Synth osc 2', 0, 1), kp('sub', 'Synth sub', 0, 1), kp('cents', 'Synth detune', -100, 100, 'ct'),
+    ...adsrParams('amp', 'Synth amp'), kp('filter.attack', 'Synth filter attack', 0.1, 10000, 'ms', true), kp('filter.decay', 'Synth filter decay', 1, 20000, 'ms', true),
+    kp('gain', 'Synth volume', -48, 12, 'dB'),
+  ],
+  sampler: [
+    kp('transpose', 'Sampler transpose', -48, 48, 'st'), kp('fine', 'Sampler fine', -100, 100, 'ct'), kp('start', 'Sampler start', 0, 1),
+    kp('cutoff', 'Sampler cutoff', 20, 20000, 'Hz', true), kp('resonance', 'Sampler resonance', 0, 0.98), kp('filterEnv', 'Sampler filter envelope', -8, 8, 'oct'),
+    ...adsrParams('amp', 'Sampler amp'), kp('gain', 'Sampler volume', -48, 12, 'dB'), kp('pan', 'Sampler pan', -1, 1),
+  ],
+  wavetable: [
+    kp('osc.0.position', 'Wavetable osc 1 position', 0, 1), kp('osc.1.position', 'Wavetable osc 2 position', 0, 1),
+    kp('osc.0.level', 'Wavetable osc 1 level', 0, 1), kp('osc.1.level', 'Wavetable osc 2 level', 0, 1), kp('osc.0.detune', 'Wavetable unison detune', 0, 1),
+    kp('sub', 'Wavetable sub', 0, 1), kp('noise', 'Wavetable noise', 0, 1),
+    kp('filter.0.cutoff', 'Wavetable filter 1 cutoff', 20, 20000, 'Hz', true), kp('filter.0.resonance', 'Wavetable filter 1 resonance', 0, 1),
+    kp('filter.0.env', 'Wavetable filter 1 envelope', -8, 8, 'oct'), kp('filter.0.drive', 'Wavetable filter 1 drive', 0, 24, 'dB'),
+    kp('filter.1.cutoff', 'Wavetable filter 2 cutoff', 20, 20000, 'Hz', true), kp('filter.1.resonance', 'Wavetable filter 2 resonance', 0, 1),
+    ...adsrParams('env.0', 'Wavetable amp'), kp('lfo.0.rate', 'Wavetable LFO 1 rate', 0.01, 40, 'Hz', true), kp('lfo.1.rate', 'Wavetable LFO 2 rate', 0.01, 40, 'Hz', true),
+    kp('mods.0.amount', 'Wavetable mod 1 amount', -1, 1), kp('mods.1.amount', 'Wavetable mod 2 amount', -1, 1), kp('gain', 'Wavetable volume', -48, 12, 'dB'),
+  ],
+  drift: [
+    kp('shape', 'Drift shape', 0, 1), kp('detune', 'Drift osc 2 detune', -12, 12, 'st'), kp('level1', 'Drift osc 1 level', 0, 1), kp('level2', 'Drift osc 2 level', 0, 1),
+    kp('noise', 'Drift noise', 0, 1), kp('cutoff', 'Drift cutoff', 20, 20000, 'Hz', true), kp('resonance', 'Drift resonance', 0, 1), kp('hp', 'Drift high pass', 10, 2000, 'Hz', true),
+    kp('envAmount', 'Drift filter envelope', -1, 1), kp('drift', 'Drift drift', 0, 1), kp('lfoRate', 'Drift LFO rate', 0.01, 40, 'Hz', true), kp('lfoAmount', 'Drift LFO amount', 0, 1),
+    kp('modAmount', 'Drift mod amount', -1, 1), ...adsrParams('amp', 'Drift amp'), kp('glide', 'Drift glide', 0, 5000, 'ms'), kp('spread', 'Drift spread', 0, 1),
+    kp('gain', 'Drift volume', -60, 12, 'dB'),
+  ],
+  fm: [
+    ...[0, 1, 2, 3].map((k) => kp(`ops.${k}.level`, `FM operator ${k + 1} level`, 0, 1)),
+    ...[1, 2, 3].map((k) => kp(`ops.${k}.ratio`, `FM operator ${k + 1} ratio`, 0.5, 48, '', true)),
+    kp('feedback', 'FM feedback', 0, 1), kp('cutoff', 'FM cutoff', 20, 20000, 'Hz', true), kp('resonance', 'FM resonance', 0, 1),
+    kp('filterEnv', 'FM filter envelope', -1, 1), kp('lfoRate', 'FM vibrato rate', 0.01, 40, 'Hz', true), kp('vibrato', 'FM vibrato', 0, 2, 'st'),
+    kp('glide', 'FM glide', 0, 5000, 'ms'), kp('gain', 'FM volume', -60, 12, 'dB'),
+  ],
+  drumSampler: [
+    kp('tune', 'Drum Sampler tune', -48, 48, 'st'), kp('gain', 'Drum Sampler volume', -48, 12, 'dB'), kp('pan', 'Drum Sampler pan', -1, 1),
+    kp('start', 'Drum Sampler start', 0, 1), ...adsrParams('amp', 'Drum Sampler amp'),
+  ],
+};
+// A built-in instrument's kind: its holder's code, and its parameters as its layout.
+function instrumentKind(code, name, settings, params) {
+  return { code, name, role: 'instrument', settings, layout: params.map((p) => p.field), params };
+}
+
 export const DEVICE_KINDS = {
   eq: { code: 1, name: 'EQ', role: 'audio', settings: (x) => eqOf(x), layout: ['on', 'cut', 'lowFreq', 'low', 'midFreq', 'mid', 'midQ', 'highFreq', 'high'] },
   // A compressor's and a gate's last number is the track sidechain it hears (1 + its index in
@@ -4587,16 +4729,17 @@ export const DEVICE_KINDS = {
   drumRack: chainRackKind(66, 'Drum Rack', 'instrumentRack'),
   midiRack: chainRackKind(67, 'MIDI Effect Rack', 'midiRack'),
   // The built-in instruments as devices (an instrument track's instrument, or one in a rack's
-  // chain). They have no engine code: the engine plays them as the track's instrument or a chain
-  // lane's (instrumentTargets), with their per-kind settings.
-  synth: { code: null, name: 'Synth', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...synthOf(x) }), layout: [] },
-  sampler: { code: null, name: 'Sampler', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...samplerOf(x) }), layout: [] },
-  wavetable: { code: null, name: 'Wavetable', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...wavetableOf(x) }), layout: [] },
-  drift: { code: null, name: 'Drift', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...driftOf(x) }), layout: [] },
-  fm: { code: null, name: 'FM', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...fmOf(x) }), layout: [] },
+  // chain). The engine plays them as the track's instrument or a chain lane's
+  // (instrumentTargets), with their per-kind settings; their code is their parameters' holder
+  // (instrumentKind).
+  synth: instrumentKind(96, 'Synth', (x) => ({ on: x?.on !== false, ...synthOf(x) }), INST_PARAMS.synth),
+  sampler: instrumentKind(97, 'Sampler', (x) => ({ on: x?.on !== false, ...samplerOf(x) }), INST_PARAMS.sampler),
+  wavetable: instrumentKind(98, 'Wavetable', (x) => ({ on: x?.on !== false, ...wavetableOf(x) }), INST_PARAMS.wavetable),
+  drift: instrumentKind(99, 'Drift', (x) => ({ on: x?.on !== false, ...driftOf(x) }), INST_PARAMS.drift),
+  fm: instrumentKind(100, 'FM', (x) => ({ on: x?.on !== false, ...fmOf(x) }), INST_PARAMS.fm),
   analog: { code: null, name: 'Analog', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...S4.analogOf(x) }), layout: [] },
   electric: { code: null, name: 'Electric', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...S4.electricOf(x) }), layout: [] },
-  drumSampler: { code: null, name: 'Drum Sampler', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...drumSamplerOf(x) }), layout: [] },
+  drumSampler: instrumentKind(101, 'Drum Sampler', (x) => ({ on: x?.on !== false, ...drumSamplerOf(x) }), INST_PARAMS.drumSampler),
   plugin: { code: null, name: 'Plug-in', role: 'plugin', settings: (x) => ({ on: x?.on !== false }), layout: [] },
 };
 export const isMidiKind = (kind) => DEVICE_KINDS[kind]?.role === 'midi';
@@ -4624,6 +4767,19 @@ const getPath = (o, path) => {
   }
   return a;
 };
+// The change to a device that sets the setting at a dotted path ('cutoff', 'amp.attack',
+// 'ops.1.level') to v: its top key with what is under it copied (setDevice merges top keys).
+export function pathChange(d, path, v) {
+  const [k, ...rest] = path.split('.');
+  if (!rest.length) return { [k]: v };
+  const inner = (o, parts) => {
+    if (!parts.length) return v;
+    const [h, ...t] = parts;
+    if (Array.isArray(o)) return o.map((x, i) => (String(i) === h ? inner(x, t) : x));
+    return { ...(o || {}), [h]: inner(o?.[h], t) };
+  };
+  return { [k]: inner(d?.[k], rest) };
+}
 // A device's automatable parameters: { field, name, min, max, unit, log }.
 export function kindParams(kind) {
   const k = DEVICE_KINDS[kind];
@@ -5410,10 +5566,12 @@ function legacyChanges(now, changes, merged, wet) {
 // each rack's macro mappings as [macro, target slot, float index, min, max, log]. ctx as
 // deviceFloats takes it, with automated: Map of id → Set of fields.
 export function devicesMessage(devices, slots, ctx = {}) {
-  // Instruments have no engine slot (they play as the track's or a chain lane's instrument).
+  // A built-in instrument's parameters' holder sits past the devices' slots (instrumentSlots);
+  // it runs nothing, so it is in no order.
   const flat = flatDevices(devices).filter((d) => DEVICE_KINDS[d.kind].code != null);
-  slots.keep(flat.map((d) => d.id));
-  const entry = (d) => (d.kind === 'plugin' ? (d.on ? INSERT_BASE + d.slot : null) : DEVICE_KINDS[d.kind]?.code == null ? null : slots.slot(d.id));
+  slots.keep(flat.filter((d) => !isPlainInstrument(d.kind)).map((d) => d.id));
+  slots.pin(instrumentSlots(devices));
+  const entry = (d) => (d.kind === 'plugin' ? (d.on ? INSERT_BASE + d.slot : null) : DEVICE_KINDS[d.kind]?.code == null || isPlainInstrument(d.kind) ? null : slots.slot(d.id));
   const order = (l) => l.map(entry).filter((x) => x != null);
   const keyed = ctx.sidechains === false ? [] : sidechainsOf(devices).map((d) => d.id);
   // Spectrum and Tuner meters each get a probe of the engine's to write what they hear to.
@@ -5459,7 +5617,9 @@ export function devicesMessage(devices, slots, ctx = {}) {
 // Which engine slot each device of one owner has: kept while the device lives, so a device keeps
 // its state (a reverb's tail) when the chain changes around it.
 export class DeviceSlots {
-  constructor(size = DEVICE_SLOTS) { this.size = size; this.map = new Map(); }
+  constructor(size = DEVICE_SLOTS) { this.size = size; this.map = new Map(); this.pinned = new Map(); }
+  // The instruments' holders' slots (instrumentSlots), worked out afresh each time.
+  pin(map) { this.pinned = map; }
   // Lets go of the slots of devices that are gone; gives new ones the lowest free slots.
   keep(ids) {
     const live = new Set(ids);
@@ -5474,7 +5634,20 @@ export class DeviceSlots {
       used.add(s);
     }
   }
-  slot(id) { return this.map.get(id) ?? null; }
+  slot(id) { return this.map.get(id) ?? this.pinned.get(id) ?? null; }
+}
+
+// Where each built-in instrument's parameters' holder sits in its owner's engine chain
+// (ripple_engine::chain::FreeChain::params_slot): the owner's own instrument at DEVICE_SLOTS,
+// its Instrument or Drum Rack's chain c's at DEVICE_SLOTS + 1 + c. Map of id -> slot.
+export function instrumentSlots(devices) {
+  const out = new Map();
+  const top = topInstrument(devices);
+  if (top && isPlainInstrument(top.kind)) out.set(top.id, DEVICE_SLOTS);
+  else if (top && isChainRack(top.kind)) {
+    top.chains.forEach((c, i) => { const d = chainInstrument(c); if (d && i < CHAINS_PER_TRACK) out.set(d.id, DEVICE_SLOTS + 1 + i); });
+  }
+  return out;
 }
 
 // The automation code of a device parameter, for the engine (Param::Unit).

@@ -926,8 +926,9 @@ fn notes_loop(
                 continue;
             }
             let hi = to.min(end + 1);
-            ok &=
-                crate::note_events_remapped(&m.notes, at, rel, end, block, since, from, hi, events);
+            ok &= crate::note_events_remapped(
+                &m.notes, s, at, rel, end, block, since, from, hi, events,
+            );
             continue;
         }
         // Each time round ends its notes at the loop's end (or where the clip stops).

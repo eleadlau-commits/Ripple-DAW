@@ -727,8 +727,20 @@ impl Plugin for Processor {
             }
             for e in events
                 .iter()
-                .filter(|e| e.is_note() && (e.at as usize) >= from && (e.at as usize) < to)
+                .filter(|e| e.is_note() || ripple_engine::mpe::per_note(e.kind))
+                .filter(|e| (e.at as usize) >= from && (e.at as usize) < to)
             {
+                if !e.is_note() {
+                    // A note's own expression (MPE): VST3 note expression, to the note
+                    // whose id is its pitch.
+                    self.events.push(expression_event(
+                        (e.at as usize - from) as i32,
+                        e.kind,
+                        e.pitch,
+                        e.velocity,
+                    ));
+                    continue;
+                }
                 if let Some(h) = self.held.get_mut(e.pitch as usize) {
                     *h = e.on;
                 }
@@ -842,7 +854,8 @@ fn note_event(at: i32, on: bool, pitch: u8, velocity: f32) -> Event {
             tuning: 0.0,
             velocity,
             length: 0,
-            noteId: -1,
+            // The pitch is the note's id, so its note expression can find it.
+            noteId: pitch as i32,
         };
     } else {
         e.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
@@ -850,8 +863,38 @@ fn note_event(at: i32, on: bool, pitch: u8, velocity: f32) -> Event {
             channel: 0,
             pitch: pitch as i16,
             velocity,
-            noteId: -1,
+            noteId: pitch as i32,
             tuning: 0.0,
+        };
+    }
+    e
+}
+
+/// A note's own expression as a VST3 event: its bend as tuning, its slide as brightness
+/// (MPE's timbre), its pressure as polyphonic pressure; the note's id is its pitch.
+fn expression_event(at: i32, kind: EventKind, pitch: u8, value: f32) -> Event {
+    // SAFETY: Event is plain data.
+    let mut e: Event = unsafe { std::mem::zeroed() };
+    e.sampleOffset = at;
+    let v = ripple_engine::mpe::vst3_value(kind, value);
+    if kind == EventKind::NotePressure {
+        e.r#type = Event_::EventTypes_::kPolyPressureEvent as u16;
+        e.__field0.polyPressure = PolyPressureEvent {
+            channel: 0,
+            pitch: pitch as i16,
+            pressure: v as f32,
+            noteId: pitch as i32,
+        };
+    } else {
+        e.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as u16;
+        e.__field0.noteExpressionValue = NoteExpressionValueEvent {
+            typeId: if kind == EventKind::NoteBend {
+                NoteExpressionTypeIDs_::kTuningTypeID
+            } else {
+                NoteExpressionTypeIDs_::kBrightnessTypeID
+            },
+            noteId: pitch as i32,
+            value: v,
         };
     }
     e
@@ -1174,5 +1217,36 @@ mod tests {
             asked > MIDI_MAP * 15,
             "each controller is asked on each channel until found"
         );
+    }
+
+    #[test]
+    fn a_notes_expression_goes_to_its_note() {
+        // SAFETY: reading the union field each event's type says it holds.
+        unsafe {
+            let on = note_event(5, true, 64, 0.8);
+            assert_eq!(on.__field0.noteOn.noteId, 64);
+            let bend = expression_event(9, EventKind::NoteBend, 64, 12.0);
+            assert_eq!(
+                bend.r#type,
+                Event_::EventTypes_::kNoteExpressionValueEvent as u16
+            );
+            let x = bend.__field0.noteExpressionValue;
+            assert_eq!(x.typeId, NoteExpressionTypeIDs_::kTuningTypeID);
+            assert_eq!((x.noteId, bend.sampleOffset), (64, 9));
+            assert!((x.value - 0.55).abs() < 1e-9);
+            let slide = expression_event(0, EventKind::NoteSlide, 64, 0.25);
+            let x = slide.__field0.noteExpressionValue;
+            assert_eq!(x.typeId, NoteExpressionTypeIDs_::kBrightnessTypeID);
+            assert_eq!(x.value, 0.25);
+            let p = expression_event(0, EventKind::NotePressure, 61, 0.5);
+            assert_eq!(p.r#type, Event_::EventTypes_::kPolyPressureEvent as u16);
+            assert_eq!(
+                (
+                    p.__field0.polyPressure.pitch,
+                    p.__field0.polyPressure.pressure
+                ),
+                (61, 0.5)
+            );
+        }
     }
 }

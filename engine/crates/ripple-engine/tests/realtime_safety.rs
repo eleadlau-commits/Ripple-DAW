@@ -601,17 +601,21 @@ fn check(workers: usize) {
                     velocity: 0.8,
                 })
                 .collect();
-            // Controller lanes: pitch bend, the mod wheel and the sustain pedal, stepping along.
-            let controls: Vec<Control> = (0..60)
+            // Controller lanes: pitch bend, the mod wheel and the sustain pedal, stepping along;
+            // and notes' own bend, slide and pressure (MPE) on the pitches playing.
+            let controls: Vec<Control> = (0..84)
                 .map(|i| Control {
-                    at: i * 200,
+                    at: i * 140,
                     kind: [
                         EventKind::Bend,
                         EventKind::Cc,
                         EventKind::Cc,
                         EventKind::Pressure,
-                    ][i as usize % 4],
-                    number: [0, 1, 64, 0][i as usize % 4],
+                        EventKind::NoteBend,
+                        EventKind::NoteSlide,
+                        EventKind::NotePressure,
+                    ][i as usize % 7],
+                    number: [0, 1, 64, 0, 40 + (i % 30) as u8, 41, 42][i as usize % 7],
                     value: (i % 3) as f32 * 0.5 - 0.25,
                 })
                 .collect();
@@ -632,7 +636,18 @@ fn check(workers: usize) {
                         id: 1,
                         start: (round as u64 % 3) * 200,
                         len: 12_000,
-                        notes: Arc::new(Notes::with_controls(notes.clone(), controls.clone())),
+                        // Track 7's notes have chances and velocity ranges.
+                        notes: Arc::new(if track == 7 {
+                            let odds = (0..notes.len())
+                                .map(|i| ripple_engine::odds::Odds {
+                                    chance: (i % 4) as f32 * 0.3,
+                                    range: (i % 3) as f32 * 0.2 - 0.2,
+                                })
+                                .collect();
+                            Notes::with_odds(notes.clone(), odds, controls.clone())
+                        } else {
+                            Notes::with_controls(notes.clone(), controls.clone())
+                        }),
                     },
                 })
                 .unwrap();
@@ -1114,7 +1129,17 @@ fn check(workers: usize) {
                         id: round,
                         start: 0,
                         len: 2400,
-                        notes: Arc::new(Notes::new(notes)),
+                        notes: Arc::new(Notes::with_odds(
+                            notes,
+                            vec![
+                                ripple_engine::odds::Odds {
+                                    chance: 0.5,
+                                    range: 0.25
+                                };
+                                3
+                            ],
+                            Vec::new(),
+                        )),
                     }),
                     len: 2400,
                     origin: None,
@@ -1967,13 +1992,43 @@ fn racks_check(workers: usize) {
         max: 1.0,
         log: false,
     };
-    maps.map_count = 2;
+    // M19: the rack's first macro also moves chain 0's instrument's first parameter (its
+    // holder in the first parameter slot past the devices' and one).
+    let params_at = ripple_engine::chain::SLOTS;
+    maps.maps[2] = MacroMap {
+        macro_index: 0,
+        target: (params_at + 1) as u16,
+        param: 0,
+        min: 200.0,
+        max: 8000.0,
+        log: true,
+    };
+    maps.map_count = 3;
     ctl.send(Command::SetRackLayout {
         track: 0,
         slot: 0,
         layout: Box::new(maps),
     })
     .unwrap();
+    // Chain 1's instrument's first parameter automated.
+    ctl.send(Command::SetAutomation {
+        track: 0,
+        param: Param::Unit {
+            slot: (params_at + 2) as u16,
+            index: 0,
+        },
+        envelope: Some(Arc::new(Envelope::new(vec![(0, 0.1), (96_000, 0.9)]))),
+    })
+    .unwrap();
+    use ripple_engine::instparams as ip;
+    let holders = [
+        ip::SYNTH,
+        ip::DRUM_SAMPLER,
+        ip::WAVETABLE,
+        ip::DRIFT,
+        ip::FM,
+        ip::SAMPLER,
+    ];
     // The selector automated.
     let sel = Arc::new(Envelope::new(vec![(0, 0.0), (48_000, 127.0)]));
     ctl.send(Command::SetAutomation {
@@ -2057,6 +2112,47 @@ fn racks_check(workers: usize) {
                 })
                 .unwrap();
             }
+        }
+        // M19: the chains' instruments' parameter holders come, change kind, take numbers and
+        // go; the track's own and its pads' too.
+        if round % 10 == 5 {
+            for chain in 0..4usize {
+                let code = holders[(chain + round as usize / 10) % holders.len()];
+                let v = [0.5f32; ip::MOST];
+                let device = if round % 30 == 25 && chain == 3 {
+                    None
+                } else {
+                    ctl.device(code, true, &v)
+                };
+                ctl.send(Command::SetDevice {
+                    track: 0,
+                    slot: params_at + 1 + chain,
+                    device,
+                })
+                .unwrap();
+            }
+            for (track, slot, code) in [
+                (1, params_at + 1, ip::DRUM_SAMPLER),
+                (1, params_at + 4, ip::DRUM_SAMPLER),
+                (2, params_at, ip::SYNTH),
+            ] {
+                let device = ctl.device(code, true, &[0.3; ip::MOST]);
+                ctl.send(Command::SetDevice {
+                    track,
+                    slot,
+                    device,
+                })
+                .unwrap();
+            }
+        }
+        if round % 5 == 1 {
+            let v = [(round % 17) as f32 / 17.0; ip::MOST];
+            ctl.send(Command::SetDeviceParams {
+                track: 0,
+                slot: params_at + 3,
+                params: Box::new(ripple_engine::chain::DeviceParams::new(true, &v)),
+            })
+            .unwrap();
         }
         // Layouts change: zones, mix, choke groups, sends, returns.
         if round % 7 == 0 {

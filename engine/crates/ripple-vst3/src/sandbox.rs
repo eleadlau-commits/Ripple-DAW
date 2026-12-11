@@ -157,6 +157,9 @@ fn kind_code(k: EventKind) -> u32 {
         EventKind::Cc => 1,
         EventKind::Bend => 2,
         EventKind::Pressure => 3,
+        EventKind::NoteBend => 4,
+        EventKind::NoteSlide => 5,
+        EventKind::NotePressure => 6,
     }
 }
 
@@ -165,6 +168,9 @@ fn kind_of(c: u32) -> EventKind {
         1 => EventKind::Cc,
         2 => EventKind::Bend,
         3 => EventKind::Pressure,
+        4 => EventKind::NoteBend,
+        5 => EventKind::NoteSlide,
+        6 => EventKind::NotePressure,
         _ => EventKind::Note,
     }
 }
