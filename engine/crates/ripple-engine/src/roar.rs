@@ -313,7 +313,8 @@ struct Lane {
 }
 
 impl Lane {
-    #[inline]
+    /// One frame through stage `k` (what [`Lane::stage_buf`] does to a buffer).
+    #[cfg(test)]
     fn stage(&mut self, k: usize, r: &StageRun, x: f32) -> f32 {
         let y = r.shape.at(x * r.drive + r.bias);
         let y = dc_block(&mut self.dc[k], y);
@@ -322,6 +323,55 @@ impl Lane {
             None => y,
         };
         y * r.level
+    }
+
+    /// [`Lane::stage`] over a whole buffer, one step at a time (the curve, the DC blocker, the
+    /// filter, the level), each step's choice made once: every frame gets the same arithmetic
+    /// in the same order, so the result is the same to the bit, and the curve's loop has no
+    /// branch on the shape in it.
+    fn stage_buf(&mut self, k: usize, r: &StageRun, b: &mut [f32]) {
+        let (drive, bias) = (r.drive, r.bias);
+        macro_rules! curve {
+            ($shape:expr) => {
+                for v in b.iter_mut() {
+                    *v = $shape.at(*v * drive + bias);
+                }
+            };
+        }
+        match r.shape {
+            Shape::Soft => curve!(Shape::Soft),
+            Shape::Tube => curve!(Shape::Tube),
+            Shape::Diode => curve!(Shape::Diode),
+            Shape::Hard => curve!(Shape::Hard),
+            Shape::Fold => curve!(Shape::Fold),
+            Shape::TriFold => curve!(Shape::TriFold),
+            Shape::Rectify => curve!(Shape::Rectify),
+            Shape::Fractal => curve!(Shape::Fractal),
+            Shape::Crush => curve!(Shape::Crush),
+        }
+        let z = &mut self.dc[k];
+        for v in b.iter_mut() {
+            *v = dc_block(z, *v);
+        }
+        if let Some(kind) = r.kind {
+            let (f, c) = (&mut self.svf[k], &r.coefs);
+            macro_rules! filter {
+                ($kind:expr) => {
+                    for v in b.iter_mut() {
+                        *v = f.tick(c, $kind, *v);
+                    }
+                };
+            }
+            match kind {
+                FilterKind::LowPass => filter!(FilterKind::LowPass),
+                FilterKind::HighPass => filter!(FilterKind::HighPass),
+                FilterKind::BandPass => filter!(FilterKind::BandPass),
+                FilterKind::Notch => filter!(FilterKind::Notch),
+            }
+        }
+        for v in b.iter_mut() {
+            *v *= r.level;
+        }
     }
 
     fn flush(&mut self) {
@@ -492,21 +542,23 @@ impl Roar {
                 let lane = &mut self.lanes[li];
                 let routing = s.routing;
                 let mut run = |b: &mut [f32]| match routing {
-                    Routing::Single => {
-                        for v in b.iter_mut() {
-                            *v = lane.stage(0, &runs[0], *v);
-                        }
-                    }
+                    Routing::Single => lane.stage_buf(0, &runs[0], b),
                     Routing::Parallel => {
-                        for v in b.iter_mut() {
-                            let x = *v;
-                            let mut sum = 0.0;
-                            for (k, r) in runs.iter().enumerate() {
-                                if r.on {
-                                    sum += lane.stage(k, r, x);
+                        let mut sum = [0.0f32; 4 * OS_BLOCK];
+                        let sum = &mut sum[..b.len()];
+                        for (k, r) in runs.iter().enumerate() {
+                            if r.on {
+                                let mut y = [0.0f32; 4 * OS_BLOCK];
+                                let y = &mut y[..b.len()];
+                                y.copy_from_slice(b);
+                                lane.stage_buf(k, r, y);
+                                for (s, y) in sum.iter_mut().zip(y.iter()) {
+                                    *s += y;
                                 }
                             }
-                            *v = sum / parallel_count;
+                        }
+                        for (v, s) in b.iter_mut().zip(sum.iter()) {
+                            *v = s / parallel_count;
                         }
                     }
                     Routing::MidSide | Routing::Multiband => {
@@ -516,21 +568,15 @@ impl Roar {
                             li / 2
                         };
                         if runs[k].on {
-                            for v in b.iter_mut() {
-                                *v = lane.stage(k, &runs[k], *v);
-                            }
+                            lane.stage_buf(k, &runs[k], b);
                         }
                     }
                     Routing::Serial => {
                         debug_assert!(serial);
-                        for v in b.iter_mut() {
-                            let mut x = *v;
-                            for (k, r) in runs.iter().enumerate() {
-                                if r.on {
-                                    x = lane.stage(k, r, x);
-                                }
+                        for (k, r) in runs.iter().enumerate() {
+                            if r.on {
+                                lane.stage_buf(k, r, b);
                             }
-                            *v = x;
                         }
                     }
                 };
@@ -622,6 +668,44 @@ mod tests {
             s1 = s0;
         }
         (s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2) / x.len() as f32
+    }
+
+    #[test]
+    fn a_stage_run_over_a_buffer_matches_it_run_frame_by_frame() {
+        let x: Vec<f32> = (0..256)
+            .map(|i| 1.3 * (i as f32 * 0.37).sin() + 0.2 * (i as f32 * 2.1).cos())
+            .collect();
+        for shape in Shape::ALL {
+            for filter in 0..5 {
+                for factor in [1, 4] {
+                    let st = Stage {
+                        shape,
+                        filter,
+                        bias: 0.3,
+                        drive_db: 9.0,
+                        freq: 3000.0,
+                        res: 0.7,
+                        level_db: -2.0,
+                        ..Stage::default()
+                    };
+                    let r = StageRun::new(&st, factor);
+                    let (mut a, mut b) = (Lane::default(), Lane::default());
+                    let mut buf = x.clone();
+                    // Twice, so the states carry over between buffers too.
+                    for _ in 0..2 {
+                        let want: Vec<f32> = x.iter().map(|v| a.stage(1, &r, *v)).collect();
+                        buf.copy_from_slice(&x);
+                        b.stage_buf(1, &r, &mut buf);
+                        for (i, (g, w)) in buf.iter().zip(&want).enumerate() {
+                            assert!(
+                                g.to_bits() == w.to_bits(),
+                                "{shape:?} {filter} at {i}: {g} vs {w}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

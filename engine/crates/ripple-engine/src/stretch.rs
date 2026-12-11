@@ -1009,7 +1009,18 @@ struct Search {
     best_score: f32,
     /// Its nominal place must be worked out again (just begun, or the tempo changed).
     fresh: bool,
+    /// Whether `tgt` and `near` hold this search's frames yet (taken on its first run).
+    taken: bool,
+    /// The frames a score reads, left plus right (0 outside the recording): the target's every
+    /// 2 [`STEP`]th, and every [`STEP`]th from the first candidate on (candidate `q`'s `j`th
+    /// frame is `near[q + 2 j]`), so the scores read them without bounds checks.
+    tgt: [f32; POINTS],
+    near: [f32; NEAR],
 }
+
+/// The frames a line-up score adds up, and how many [`Search::near`] holds.
+const POINTS: usize = HS / (2 * STEP);
+const NEAR: usize = CANDIDATES + 2 * POINTS;
 
 impl Search {
     fn idle() -> Self {
@@ -1020,18 +1031,20 @@ impl Search {
             best: 0,
             best_score: f32::NEG_INFINITY,
             fresh: true,
+            taken: false,
+            tgt: [0.0; POINTS],
+            near: [0.0; NEAR],
         }
     }
 
     fn begin(&mut self, target: isize, nominal: isize) {
-        *self = Self {
-            target,
-            nominal,
-            cand: (nominal - SEEK as isize).max(0),
-            best: nominal,
-            best_score: f32::NEG_INFINITY,
-            fresh: false,
-        };
+        self.target = target;
+        self.nominal = nominal;
+        self.cand = (nominal - SEEK as isize).max(0);
+        self.best = nominal;
+        self.best_score = f32::NEG_INFINITY;
+        self.fresh = false;
+        self.taken = false;
     }
 
     fn done(&self) -> bool {
@@ -1048,18 +1061,31 @@ impl Search {
                 left[i as usize] + right[i as usize]
             }
         };
+        if self.done() {
+            return;
+        }
+        if !self.taken {
+            // From here on `cand` only moves by STEP, so every frame a score will read is one
+            // of these (the same sums as `line_up`'s, read from here instead of the clip).
+            for (j, t) in self.tgt.iter_mut().enumerate() {
+                *t = mono(self.target + (j * 2 * STEP) as isize);
+            }
+            for (q, v) in self.near.iter_mut().enumerate() {
+                *v = mono(self.cand + (q * STEP) as isize);
+            }
+            self.taken = true;
+        }
+        let first = (self.nominal - SEEK as isize).max(0);
         for _ in 0..count {
             if self.done() {
                 return;
             }
+            let q = ((self.cand - first) / STEP as isize) as usize;
+            let near = &self.near[q..q + 2 * POINTS];
             let (mut xy, mut yy) = (0.0f32, 1e-9f32);
-            let mut j = 0;
-            while j < HS {
-                let a = mono(self.target + j as isize);
-                let b = mono(self.cand + j as isize);
+            for (a, b) in self.tgt.iter().zip(near.iter().step_by(2)) {
                 xy += a * b;
                 yy += b * b;
-                j += STEP * 2;
             }
             let score = xy / yy.sqrt();
             if score > self.best_score {
@@ -1271,6 +1297,33 @@ mod tests {
         a.iter()
             .zip(b)
             .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    #[test]
+    fn a_search_spread_over_blocks_finds_what_line_up_finds() {
+        let (l, r) = music(48_000);
+        let len = l.len() as isize;
+        for (target, nominal) in [
+            (5_000isize, 6_100isize),
+            (0, 100),
+            (20_000, 19_000),
+            (len - 900, len - 300),
+            (len - 2_000, len + 200),
+            (37_123, 36_000),
+        ] {
+            let mut s = Search::idle();
+            s.begin(target, nominal);
+            let mut k = 0;
+            while !s.done() {
+                s.run(&l, &r, [1, 7, 30, 3][k % 4]);
+                k += 1;
+            }
+            assert_eq!(
+                s.best,
+                line_up(&l, &r, target, nominal),
+                "{target} {nominal}"
+            );
+        }
     }
 
     #[test]

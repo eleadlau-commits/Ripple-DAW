@@ -230,8 +230,9 @@ fn sixteen_tracks_of_each_round_two_effect_leave_headroom() {
 )]
 fn sixteen_drift_and_fm_tracks_leave_headroom() {
     let _turn = turn();
-    // 16 tracks of 8 voices each: Drift about 12% of a fast desktop core, FM about 30%. The
-    // gates run side by side on shared CI machines: the quietest of three runs is the measure.
+    // 16 tracks of 8 voices each: Drift about 12% of a fast desktop core, FM about 10% (30%
+    // before M17's batched voices). The gates run side by side on shared CI machines: the
+    // quietest of three runs is the measure.
     for fm in [false, true] {
         let r = best_of(3, || bench::run_synth2(16, 8, 128, 600, fm));
         let name = if fm { "FM" } else { "Drift" };
@@ -242,6 +243,51 @@ fn sixteen_drift_and_fm_tracks_leave_headroom() {
             r.load() * 100.0
         );
     }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn an_fm_voice_costs_at_most_four_built_in_synth_voices() {
+    let _turn = turn();
+    // Against the built-in synth on the same machine, so it holds on slow runners too. Voice by
+    // voice FM took about 7 times the synth's time; with its voices side by side (M17) about 2.
+    let synth = best_of(3, || bench::run_synth(16, 8, 128, 600));
+    let fm = best_of(3, || bench::run_synth2(16, 8, 128, 600, true));
+    println!("synth {synth:?}\nfm {fm:?}");
+    assert!(
+        fm.mean_us < 4.0 * synth.mean_us,
+        "FM {:.1} us against the built-in synth's {:.1} us ({:.1} times)",
+        fm.mean_us,
+        synth.mean_us,
+        fm.mean_us / synth.mean_us
+    );
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn routing_a_song_in_one_block_grows_about_linearly_with_the_tracks() {
+    let _turn = turn();
+    // Each route the commands set checks for a loop. That check scanned every track for each
+    // track it passed (quadratic: 128 tracks took 3.3 times 64's); it now skips tracks nothing
+    // listens to, so twice the tracks takes about twice the time (1.7 times measured).
+    let small = (0..3)
+        .map(|_| bench::run_routing_burst(64, 20))
+        .fold(f64::MAX, f64::min);
+    let big = (0..3)
+        .map(|_| bench::run_routing_burst(128, 20))
+        .fold(f64::MAX, f64::min);
+    println!("64 tracks {small:.1} us, 128 tracks {big:.1} us");
+    assert!(
+        big < 2.6 * small,
+        "routing 128 tracks took {big:.1} us against 64 tracks' {small:.1} us ({:.1} times)",
+        big / small
+    );
 }
 
 /// The run with the lowest load of `n` (other tests and machines only ever add time).

@@ -3350,7 +3350,7 @@ impl Engine {
             self.refuse();
         } else {
             let k = key * routing::KEY_SOURCES + index;
-            self.routing.keys[track][k] = source;
+            self.routing.hearing(track, |r| r.keys[track][k] = source);
             self.routing.key_tap[track][k] = tap;
             self.routing.dirty = true;
         }
@@ -3501,7 +3501,7 @@ impl Engine {
                     if !fits || loops {
                         self.refuse();
                     } else {
-                        self.routing.from[track] = source;
+                        self.routing.hearing(track, |r| r.from[track] = source);
                         self.tracks[track].routed = source.is_some();
                         self.routing.dirty = true;
                     }
@@ -3517,7 +3517,7 @@ impl Engine {
                     if !fits || full || from.is_some_and(|s| self.routing.reaches(track, s)) {
                         self.refuse();
                     } else {
-                        self.routing.midi_from[track] = from;
+                        self.routing.hearing(track, |r| r.midi_from[track] = from);
                         self.routing.dirty = true;
                     }
                 }

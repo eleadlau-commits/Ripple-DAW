@@ -83,6 +83,23 @@ const HALFBAND_B: [f32; 12] = [
 /// The most frames [`Oversampler::run`] takes at once.
 pub const OS_BLOCK: usize = 64;
 
+/// out[i] += Σ taps[j] s[i + h - 1 - j] (h taps, an even number), using the taps' symmetry
+/// (taps[j] = taps[h - 1 - j]): each pair of inputs a tap shares is added first, so half the
+/// multiplies and half the passes over `out`. Tap by tap across the block, so the inner loop
+/// vectorises.
+#[inline]
+fn fold(taps: &[f32], s: &[f32], out: &mut [f32]) {
+    let (h, n) = (taps.len(), out.len());
+    debug_assert!(h % 2 == 0);
+    for j in 0..h / 2 {
+        let t = taps[j];
+        let (a, b) = (&s[h - 1 - j..h - 1 - j + n], &s[j..j + n]);
+        for ((y, x), z) in out.iter_mut().zip(a).zip(b) {
+            *y += t * (x + z);
+        }
+    }
+}
+
 /// Doubles the rate of `x` into `out` (twice as long) through a halfband of `taps.len()` even
 /// taps; `hist` holds the last `taps.len() - 1` inputs between calls. The filtered (even)
 /// outputs are worked out tap by tap across the whole block, so the inner loop vectorises;
@@ -94,12 +111,7 @@ fn up(taps: &[f32], hist: &mut [f32], x: &[f32], out: &mut [f32]) {
     s[h - 1..h - 1 + n].copy_from_slice(x);
     let mut even = [0.0f32; 2 * OS_BLOCK];
     let even = &mut even[..n];
-    for (j, &t) in taps.iter().enumerate() {
-        let from = &s[h - 1 - j..h - 1 - j + n];
-        for (e, v) in even.iter_mut().zip(from) {
-            *e += t * v;
-        }
-    }
+    fold(taps, &s, even);
     let centre = &s[h - 1 - (h - 2) / 2..];
     for i in 0..n {
         out[2 * i] = 2.0 * even[i];
@@ -123,12 +135,7 @@ fn down(taps: &[f32], even: &mut [f32], odd: &mut [f32], v: &[f32], out: &mut [f
     for (y, x) in out.iter_mut().zip(&o[..n]) {
         *y = 0.5 * x;
     }
-    for (j, &t) in taps.iter().enumerate() {
-        let from = &e[h - 1 - j..h - 1 - j + n];
-        for (y, x) in out.iter_mut().zip(from) {
-            *y += t * x;
-        }
-    }
+    fold(taps, &e, out);
     even.copy_from_slice(&e[n..n + h - 1]);
     odd.copy_from_slice(&o[n..n + h / 2]);
 }
@@ -660,6 +667,31 @@ mod tests {
             f(a, b);
         }
         (l, r)
+    }
+
+    #[test]
+    fn the_folded_halfbands_match_the_tap_by_tap_sums() {
+        for taps in [&HALFBAND_A[..], &HALFBAND_B[..]] {
+            let h = taps.len();
+            for j in 0..h {
+                assert_eq!(taps[j], taps[h - 1 - j], "the taps are symmetric");
+            }
+            let n = 2 * OS_BLOCK;
+            let x: Vec<f32> = (0..n + h)
+                .map(|i| (i as f32 * 0.731).sin() * 0.9 + (i as f32 * 2.3).cos() * 0.3)
+                .collect();
+            let mut want = vec![0.25f32; n];
+            for (j, &t) in taps.iter().enumerate() {
+                for (i, y) in want.iter_mut().enumerate() {
+                    *y += t * x[i + h - 1 - j];
+                }
+            }
+            let mut got = vec![0.25f32; n];
+            fold(taps, &x, &mut got);
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-6, "{g} vs {w}");
+            }
+        }
     }
 
     #[test]

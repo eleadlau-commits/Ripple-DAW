@@ -271,6 +271,10 @@ pub(crate) struct Routing {
     pub dirty: bool,
     stack: Vec<usize>,
     seen: Vec<bool>,
+    /// How many of the tracks' sources (sidechain keys, MIDI From, Audio From heard in the
+    /// same block) name each lane, kept by [`Routing::hearing`]: [`Routing::reaches`] scans
+    /// for a lane's listeners only when it has any.
+    listeners: Vec<u32>,
     /// Plug-in delay compensation: the frames each track's own plug-ins add, how far each must
     /// hold its sound back, and how late the master hears the song (see `compensate`).
     pub own: Vec<u32>,
@@ -333,6 +337,7 @@ impl Routing {
             dirty: false,
             stack: Vec::with_capacity(all),
             seen: vec![false; all],
+            listeners: vec![0; all],
             own: vec![0; all],
             comp: vec![0; all],
             latency: 0,
@@ -360,6 +365,24 @@ impl Routing {
         }
     }
 
+    /// Changes what track `t` listens to (its sidechain keys, MIDI From or Audio From) through
+    /// `change`, keeping the count of each lane's listeners that [`Routing::reaches`] uses.
+    pub fn hearing(&mut self, t: usize, change: impl FnOnce(&mut Self)) {
+        self.count_sources(t, false);
+        change(self);
+        self.count_sources(t, true);
+    }
+
+    fn count_sources(&mut self, t: usize, add: bool) {
+        let early = self.early_from(t);
+        let sources = self.keys[t].into_iter().chain([self.midi_from[t], early]);
+        for v in sources.flatten() {
+            if let Some(h) = self.listeners.get_mut(v) {
+                *h = if add { *h + 1 } else { *h - 1 };
+            }
+        }
+    }
+
     /// Whether `to` hears `from` (at any depth): following what `from` feeds (its group, its
     /// MIDI To) and the tracks that listen to it (sidechains, Audio and MIDI From). A new edge
     /// `a -> b` makes a loop exactly when `reaches(b, a)`. Visits only what lies downstream of
@@ -382,6 +405,9 @@ impl Routing {
                     self.seen[g] = true;
                     self.stack.push(g);
                 }
+            }
+            if self.listeners[v] == 0 {
+                continue;
             }
             for t in 0..n {
                 let hears = self.keys[t].contains(&Some(v))
@@ -867,6 +893,95 @@ mod tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*seed >> 33) as usize
+    }
+
+    /// The search `reaches` made before M17's referee pass: every track scanned for each
+    /// lane visited, whether anything listens to it or not.
+    fn reaches_by_scanning(r: &Routing, from: usize, to: usize) -> bool {
+        let n = r.outputs.len();
+        let mut seen = vec![false; n];
+        let mut stack = vec![from];
+        seen[from] = true;
+        while let Some(v) = stack.pop() {
+            if v == to {
+                return true;
+            }
+            for g in [r.outputs[v], r.midi_to[v]].into_iter().flatten() {
+                if g < n && !seen[g] {
+                    seen[g] = true;
+                    stack.push(g);
+                }
+            }
+            for t in 0..n {
+                let hears = r.keys[t].contains(&Some(v))
+                    || r.midi_from[t] == Some(v)
+                    || r.early_from(t) == Some(v);
+                if !seen[t] && hears {
+                    seen[t] = true;
+                    stack.push(t);
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn reaching_with_listener_counts_agrees_with_scanning_every_track() {
+        let mut seed = 17u64;
+        for round in 0..100 {
+            let (tracks, returns) = (1 + round % 12, round % 4);
+            let mut r = Routing::new(tracks, returns, 16);
+            let n = tracks + returns;
+            let pick = |seed: &mut u64, odds: usize| {
+                rng(seed).is_multiple_of(odds).then(|| rng(seed) % (n + 2))
+            };
+            for step in 0..60 {
+                // Change one route, as the commands do (listening through `hearing`).
+                let t = rng(&mut seed) % n;
+                match rng(&mut seed) % 5 {
+                    0 => r.outputs[t] = pick(&mut seed, 2),
+                    1 => r.midi_to[t] = pick(&mut seed, 2),
+                    2 => {
+                        let v = pick(&mut seed, 2);
+                        r.hearing(t, |r| r.midi_from[t] = v);
+                    }
+                    3 => {
+                        let (k, v) = (rng(&mut seed) % KEYS, pick(&mut seed, 2));
+                        r.hearing(t, |r| r.keys[t][k] = v);
+                    }
+                    _ => {
+                        let v = match rng(&mut seed) % 3 {
+                            0 => Some((Source::Lane(rng(&mut seed) % (n + 2)), Tap::PostFx)),
+                            1 => Some((Source::Master, Tap::PreFx)),
+                            _ => None,
+                        };
+                        r.hearing(t, |r| r.from[t] = v);
+                    }
+                }
+                for v in 0..n {
+                    let count = (0..n)
+                        .map(|t| {
+                            let early = r.early_from(t);
+                            r.keys[t]
+                                .iter()
+                                .chain([&r.midi_from[t], &early])
+                                .filter(|&&s| s == Some(v))
+                                .count()
+                        })
+                        .sum::<usize>();
+                    assert_eq!(r.listeners[v] as usize, count, "round {round} step {step}");
+                }
+                for a in 0..n {
+                    for b in 0..n {
+                        assert_eq!(
+                            r.reaches(a, b),
+                            reaches_by_scanning(&r, a, b),
+                            "round {round} step {step}: {a} -> {b}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
