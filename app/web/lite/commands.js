@@ -17,12 +17,17 @@ export class Commands {
   constructor() {
     this.list = [];
     this.byKey = new Map();
+    this.allByKey = new Map(); // key → every command on it; the last added that is available runs
   }
 
   // { id, name, keys: ['Ctrl+Z'], run(), when?() }
   add(c) {
     this.list.push(c);
-    for (const k of c.keys || []) this.byKey.set(k, c);
+    for (const k of c.keys || []) {
+      this.byKey.set(k, c);
+      if (!this.allByKey.has(k)) this.allByKey.set(k, []);
+      this.allByKey.get(k).push(c);
+    }
   }
 
   available(c) {
@@ -37,8 +42,8 @@ export class Commands {
 
   // Handles a keydown; true if a command ran (the caller then stops the browser's own action).
   key(e) {
-    const c = this.byKey.get(keyName(e));
-    if (!c || !this.available(c)) return false;
+    const c = (this.allByKey.get(keyName(e)) || []).findLast((x) => this.available(x));
+    if (!c) return false;
     c.run();
     return true;
   }

@@ -8,6 +8,7 @@ import { pack, unpack, fromBase64, toBase64, fileName } from '../../../core/bund
 import { RATE } from './engine.js';
 import { MessageRecorder } from './native.js';
 import { wavFloat32, same } from './wav.js';
+import { splitPasses } from './takes.js';
 
 const UNDO_LIMIT = 200;
 
@@ -64,6 +65,8 @@ export class Song {
   returns() { return this.room ? L.returnsOf(this.room) : []; }
   // The tracks, then the return tracks (lanes RETURN_LANE + r): everything with a device chain.
   owners() { return [...this.tracks(), ...this.returns()]; }
+  // Loop recordings' takes (take lanes), see core/lite.js takeGroupsOf.
+  takeGroups() { return this.roomId ? L.takeGroupsOf(this.world, this.roomId) : []; }
   bin() { return this.roomId ? L.binOf(this.world, this.roomId) : []; }
   tempo() { return L.tempoOf(this.room); }
   loop() { return L.loopOf(this.room); }
@@ -437,31 +440,50 @@ export class Song {
   }
 
   // Adds recorded takes ({ track, start (frames), left, right }) as clips, one undo step.
-  // The audio is kept as 48 kHz 32-bit float WAV, the standard project format.
-  async addRecordings(takes) {
-    const placed = [];
-    for (const t of takes) {
-      if (!t.left.length) continue;
-      const mono = same(t.left, t.right);
+  // The audio is kept as 48 kHz 32-bit float WAV, the standard project format. With `loop`
+  // ({ start, end } frames: the loop was on while recording), a track that recorded two passes
+  // or more gets one recording with a take per pass (take lanes, shown), playing the last.
+  async addRecordings(takes, loop = null) {
+    const { groups, plain } = loop ? splitPasses(takes, loop) : { groups: [], plain: takes };
+    const keep = async (left, right) => {
+      const mono = same(left, right);
       const id = M.newId('m');
-      this.files[id] = { mime: 'audio/wav', data: toBase64(wavFloat32(t.left, mono ? null : t.right)) };
+      this.files[id] = { mime: 'audio/wav', data: toBase64(wavFloat32(left, mono ? null : right)) };
       // The engine already has the audio's shape; hand it over without decoding the WAV again.
-      const buffer = await this.engine.bufferOf(t.left, t.right);
+      const buffer = await this.engine.bufferOf(left, right);
       this.audio.set(id, this.engine.addSample(buffer).then((sample) => ({ sample, peaks: peaksOf(buffer), seconds: buffer.duration, buffer })));
-      placed.push({ id, lane: t.track, at: Math.round((t.start / RATE) * 1000) / 1000, seconds: t.left.length / RATE });
+      return { media: id, mime: 'audio/wav', seconds: Math.round((left.length / RATE) * 1000) / 1000 };
+    };
+    const placed = [];
+    for (const t of plain) {
+      if (!t.left.length) continue;
+      placed.push({ ...(await keep(t.left, t.right)), lane: t.track, at: Math.round((t.start / RATE) * 1000) / 1000 });
     }
-    if (!placed.length) return [];
+    const looped = [];
+    for (const g of groups) {
+      const list = [];
+      for (const [i, t] of g.takes.entries()) list.push({ ...(await keep(t.left, t.right)), name: `Take ${i + 1}` });
+      looped.push({ lane: g.track, at: g.at / RATE, takes: list });
+    }
+    if (!placed.length && !looped.length) return [];
     const count = this.audioClips().length;
     // Recordings are played in time with the song, so they warp at its tempo from the start.
     const bpm = this.tempo().bpm;
-    return this.change(placed.length > 1 ? 'Record takes' : 'Record', (w, roomId) => placed.map((p, i) => {
-      const item = M.makeItem(w, roomId, {
-        kind: 'memo', media: p.id, mime: 'audio/wav', seconds: Math.round(p.seconds * 1000) / 1000,
-        takeName: 'Take 1', text: `Recording ${count + i + 1}`, at: p.at, lane: p.lane,
-      });
-      L.setWarp(w, item.id, { on: true, bpm });
-      return item;
-    }));
+    const many = placed.length + looped.length > 1;
+    return this.change(looped.length ? 'Loop record' : many ? 'Record takes' : 'Record', (w, roomId) => [
+      ...placed.map((p, i) => {
+        const item = M.makeItem(w, roomId, {
+          kind: 'memo', media: p.media, mime: p.mime, seconds: p.seconds,
+          takeName: 'Take 1', text: `Recording ${count + i + 1}`, at: p.at, lane: p.lane,
+        });
+        L.setWarp(w, item.id, { on: true, bpm });
+        return item;
+      }),
+      ...looped.map((g, i) => {
+        L.setTrack(w, roomId, g.lane, { takeLanes: true });
+        return L.addTakeGroup(w, roomId, { lane: g.lane, at: g.at, takes: g.takes, text: `Recording ${count + placed.length + i + 1}`, bpm });
+      }),
+    ]);
   }
 
   // What an export renders: every clip with its audio, the tracks' settings and the master,
@@ -518,11 +540,25 @@ export class Song {
     };
   }
 
+  // Every file the song uses: its recordings, and those only the session's slots or the
+  // instruments play.
+  usedMedia() {
+    return new Set([...M.mediaOf(this.world, this.roomId), ...L.sessionMedia(this.room), ...L.instrumentMedia(this.world, this.roomId)]);
+  }
+
+  // What autosave.js keeps: the song as a .ripple file holds it, its files by id.
+  autosaveState() {
+    return {
+      title: this.room?.title || 'Untitled', room: this.room, items: M.itemsIn(this.world, this.roomId),
+      links: M.linksIn(this.world, this.roomId), comments: M.commentsIn(this.world, this.roomId),
+      media: [...this.usedMedia()].filter((id) => this.files[id]),
+    };
+  }
+
   // The song as a .ripple file: what Flowstate opens.
   save() {
     const items = M.itemsIn(this.world, this.roomId);
-    // Recordings only the session's slots or the instruments play are kept too.
-    const used = new Set([...M.mediaOf(this.world, this.roomId), ...L.sessionMedia(this.room), ...L.instrumentMedia(this.world, this.roomId)]);
+    const used = this.usedMedia();
     const files = Object.fromEntries(Object.entries(this.files).filter(([k]) => used.has(k)));
     const text = pack({ room: this.room, items, links: M.linksIn(this.world, this.roomId), comments: M.commentsIn(this.world, this.roomId) }, files);
     this.dirty = false;

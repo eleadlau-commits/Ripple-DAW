@@ -100,6 +100,10 @@
   <p id="audio-note" class="hint"></p>
   <div class="row"><button id="audio-close" class="on">Done</button></div>
 </div>
+<div id="recover" class="recover" role="alertdialog" aria-labelledby="recover-text" hidden>
+  <span id="recover-text"></span>
+  <button id="recover-discard" class="ghost">Discard</button><button id="recover-go" class="on">Recover</button>
+</div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <input id="open-file" type="file" accept=".ripple,.briktion,application/json" hidden>
 <input id="add-file" type="file" accept="audio/*" multiple hidden>

@@ -8,6 +8,7 @@
 //! never touches it.
 
 pub mod audio;
+pub mod export;
 pub mod midi;
 pub use ripple_vst3;
 
@@ -36,22 +37,33 @@ pub const RENDER_BLOCK: usize = 256;
 /// Renders `frames` frames of an offline engine (from [`Backend::offline`], which put it at the
 /// start), calling `progress` with 0..1 now and then. The first block is one frame long: the engine's gains
 /// start at zero and reach their level on its only frame, so the export doesn't fade in.
-pub fn render(
-    engine: &mut Engine,
-    frames: u64,
-    mut progress: impl FnMut(f32),
-) -> (Vec<f32>, Vec<f32>) {
-    // Denormals flushed on this thread too, as on the audio thread (put back afterwards).
-    let _flush = audio::FlushDenormals::new();
+pub fn render(engine: &mut Engine, frames: u64, progress: impl FnMut(f32)) -> (Vec<f32>, Vec<f32>) {
     let total = frames as usize;
     let mut left = vec![0.0f32; total];
     let mut right = vec![0.0f32; total];
+    render_blocks(engine, frames, progress, |at, l, r| {
+        left[at..at + l.len()].copy_from_slice(l);
+        right[at..at + r.len()].copy_from_slice(r);
+    });
+    (left, right)
+}
+
+/// [`render`]'s loop: each block goes to `sink(first frame, left, right)`.
+pub(crate) fn render_blocks(
+    engine: &mut Engine,
+    frames: u64,
+    mut progress: impl FnMut(f32),
+    mut sink: impl FnMut(usize, &[f32], &[f32]),
+) {
+    // Denormals flushed on this thread too, as on the audio thread (put back afterwards).
+    let _flush = audio::FlushDenormals::new();
+    let total = frames as usize;
+    let (mut sl, mut sr) = (vec![0.0f32; RENDER_BLOCK], vec![0.0f32; RENDER_BLOCK]);
     // The plug-ins' delays, compensated, make the whole song that late: render it and throw it
     // away, so the export starts on its first frame. (The first block is one frame, so the
     // faders start at full level.)
     let mut skip = engine.latency() as usize;
     if skip > 0 {
-        let (mut sl, mut sr) = (vec![0.0f32; RENDER_BLOCK], vec![0.0f32; RENDER_BLOCK]);
         engine.process(&mut sl[..1], &mut sr[..1]);
         skip -= 1;
         while skip > 0 {
@@ -68,14 +80,14 @@ pub fn render(
     let mut done = 0;
     while done < total {
         let n = if done == 0 { first } else { RENDER_BLOCK }.min(total - done);
-        engine.process(&mut left[done..done + n], &mut right[done..done + n]);
+        engine.process(&mut sl[..n], &mut sr[..n]);
+        sink(done, &sl[..n], &sr[..n]);
         done += n;
         if done % (RENDER_BLOCK * 512) < RENDER_BLOCK {
             progress(done as f32 / total as f32);
         }
     }
     progress(1.0);
-    (left, right)
 }
 
 /// The engine's size in the desktop app: as many tracks and clips as the browser's.
@@ -755,6 +767,14 @@ fn slot_of(slot: i32) -> Option<Slot> {
 }
 
 /// The page's engine, on the control side.
+/// What an export's engine shares with the live backend ([`Backend::offline_parts`]).
+pub struct OfflineParts {
+    samples: HashMap<u32, Arc<Sample>>,
+    next_sample: u32,
+    modules: HashMap<PathBuf, Arc<ripple_vst3::Module>>,
+    folders: Vec<PathBuf>,
+}
+
 pub struct Backend {
     ctl: Controller,
     samples: HashMap<u32, Arc<Sample>>,
@@ -1386,26 +1406,40 @@ impl Backend {
     /// an answer have it dropped. Render with [`render`] (on any thread); drop the backend on
     /// this one afterwards (it holds the plug-ins' control halves).
     pub fn offline(&mut self, messages: Vec<Msg>, start: u64) -> (Backend, Engine) {
-        let (mut b, mut engine) = Backend::new(config(RENDER_BLOCK));
-        b.samples = self.samples.clone();
-        b.next_sample = self.next_sample;
-        b.modules = self.modules.clone();
-        b.folders = self.folders.clone();
-        b.mode = ripple_vst3::Mode::Offline;
-        let (mut l, mut r) = ([0.0f32; 0], [0.0f32; 0]);
-        for (i, m) in messages.into_iter().enumerate() {
-            b.handle(m);
-            // The queue holds 16k commands: let the engine take them now and then.
-            if i % 4096 == 4095 {
-                engine.process(&mut l, &mut r);
-                b.collect();
-            }
+        export::OfflineBuild::new(self.offline_parts(), messages, start).finish()
+    }
+
+    /// What an export's engine shares with this backend: its audio and plug-in files. Cheap
+    /// (the audio is shared, not copied), so a lock on this backend is held only for this.
+    pub fn offline_parts(&self) -> OfflineParts {
+        OfflineParts {
+            samples: self.samples.clone(),
+            next_sample: self.next_sample,
+            modules: self.modules.clone(),
+            folders: self.folders.clone(),
         }
-        b.send(Command::Seek(start));
-        b.send(Command::Play);
-        engine.process(&mut l, &mut r);
-        b.collect();
+    }
+
+    /// A fresh offline backend (VST3's offline mode) and engine from [`Backend::offline_parts`].
+    pub(crate) fn from_parts(parts: OfflineParts) -> (Backend, Engine) {
+        let (mut b, engine) = Backend::new(config(RENDER_BLOCK));
+        b.samples = parts.samples;
+        b.next_sample = parts.next_sample;
+        b.modules = parts.modules;
+        b.folders = parts.folders;
+        b.mode = ripple_vst3::Mode::Offline;
         (b, engine)
+    }
+
+    /// Puts an offline engine at `start`, playing.
+    pub(crate) fn start_offline(&mut self, engine: &mut Engine, start: u64) {
+        let (mut l, mut r) = ([0.0f32; 0], [0.0f32; 0]);
+        engine.process(&mut l, &mut r);
+        self.collect();
+        self.send(Command::Seek(start));
+        self.send(Command::Play);
+        engine.process(&mut l, &mut r);
+        self.collect();
     }
 
     /// The engine's timed live-note input, for native MIDI ([`midi::MidiInputs`]); once.

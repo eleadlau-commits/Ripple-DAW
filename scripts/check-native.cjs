@@ -64,6 +64,13 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           buffer: m.type === 'buffer' ? { type: 'buffer', frames: (buffer = m.frames), error: null } : null,
           render: { type: 'render', frames: m.frames },
         }[m.type];
+        // A master pass over the kept render: the stand-in's loudness follows the limiter's
+        // drive, so the page's search settles in a few passes.
+        if (m.type === 'masterpass') {
+          (window.__passes ||= []).push(m);
+          const drive = m.chain.find((x) => x.type === 'masterfx')?.limiter?.gain ?? 0;
+          setTimeout(() => window.__ripple({ type: 'masterpass', lufs: m.chain.length ? -20 + drive * 0.8 : null, truePeak: 0.5, peak: 0.45 }), 3);
+        }
         if (m.type === 'render') { window.__render = { ...m, renders: (window.__render?.renders || 0) + 1 }; setTimeout(() => window.__ripple({ type: 'renderprogress', p: 0.5 }), 2); }
         if (answer) setTimeout(() => window.__ripple(answer), 5);
       },
@@ -191,12 +198,18 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.ok(!r.messages.some((m) => m.type === 'audition'), 'auditions are live only');
     assert.ok(r.messages.some((m) => m.type === 'fx' && m.track === 0 && m.effects?.delay?.[0] === 1), 'the Delay insert goes with it');
     // A loudness target renders the song once before the master (chain off, fader at 1); the
-    // limiter passes then run in the page.
+    // limiter passes run in the app on the render it keeps, and only the last is kept.
     assert.deepEqual(r.messages.slice(-2).map((m) => m.type), ['masterfx', 'master']);
     assert.ok(!r.messages.at(-2).limiter.on && r.messages.at(-1).gain === 1, 'rendered before the master');
     assert.equal(r.renders, 1, 'rendered once');
+    const passes = await page.evaluate(() => window.__passes);
+    assert.ok(passes.length >= 3, `passes: ${passes.length}`);
+    assert.ok(passes.slice(0, -1).every((m) => !m.keep) && passes.at(-1).keep, 'only the chosen pass is kept');
+    assert.deepEqual(passes.at(-1).chain, passes.at(-2).chain, 'and it is the one that measured right');
+    assert.ok(passes.every((m) => m.chain[0].limiter.on && m.chain[1].type === 'master'), 'each with the limiter on');
     const ex = await page.evaluate(() => ripple.lastExport);
     assert.ok(ex.bytes > 48000 * 4, JSON.stringify(ex));
+    assert.ok(Math.abs(ex.lufs + 14) < 0.3, `the measure comes from the app: ${JSON.stringify(ex)}`);
 
     // MIDI: the app opens the keyboards itself. Arming an instrument track tells it which
     // tracks they play (Web MIDI is never asked for); notes it played come back and recording

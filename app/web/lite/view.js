@@ -6,6 +6,7 @@ export const LOOP_H = 12; // the loop brace's strip at the top of the ruler
 export const SECTION_Y = 32; // the sections strip: from here to the ruler's foot
 export const BARS_H = SECTION_Y; // the bar numbers' part of the ruler (loop strip included)
 export const TRACK_H = 72;
+export const TAKE_H = 30; // a take lane under its track
 export const MIN_PPS = 4; // pixels per second, zoomed out
 export const MAX_PPS = 2000;
 
@@ -20,13 +21,58 @@ export class View {
 
   x(t) { return (t - this.scrollX) * this.pps; }
   time(x) { return this.scrollX + x / this.pps; }
-  y(lane) { return RULER_H + this.row(lane) * TRACK_H - this.scrollY; }
+  y(lane) { return RULER_H + this.top(this.row(lane)) - this.scrollY; }
   lane(y) {
-    const row = Math.floor((y - RULER_H + this.scrollY) / TRACK_H);
+    const row = this.rowAt(y - RULER_H + this.scrollY);
+    return this.laneOfRow(row);
+  }
+  laneOfRow(row) {
     const rows = this.lanes;
     if (!rows || row < 0) return row;
     return row < rows.length ? rows[row] : rows[rows.length - 1] + 1 + (row - rows.length);
   }
+
+  // Take lanes: `takes` maps a lane to how many take lanes show under it (TAKE_H each).
+  setTakes(takes) {
+    this.tops = null;
+    this.takeRows = takes?.size ? takes : null;
+    if (!this.takeRows) return;
+    // The top of each row (from the first track's top), and of the row past the last lane.
+    const last = Math.max(...this.takeRows.keys());
+    const rows = this.row(last) + 1;
+    this.tops = new Array(rows + 1);
+    let y = 0;
+    for (let r = 0; r <= rows; r++) {
+      this.tops[r] = y;
+      y += TRACK_H + (r < rows ? this.takesOf(this.laneOfRow(r)) * TAKE_H : 0);
+    }
+  }
+  takesOf(lane) { return this.hidden(lane) ? 0 : this.takeRows?.get(lane) || 0; }
+  // The top of a row in pixels from the first track's top.
+  top(row) {
+    const t = this.tops;
+    if (!t || row < 0) return row * TRACK_H;
+    return row < t.length ? t[row] : t[t.length - 1] + (row - t.length + 1) * TRACK_H;
+  }
+  rowAt(py) {
+    const t = this.tops;
+    if (!t || py < 0) return Math.floor(py / TRACK_H);
+    if (py >= t[t.length - 1]) return t.length - 1 + Math.floor((py - t[t.length - 1]) / TRACK_H);
+    let lo = 0, hi = t.length - 1; // t[lo] <= py < t[hi]
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (t[m] <= py) lo = m; else hi = m; }
+    return lo;
+  }
+  // The take lane under y: { lane, take (0-based) }, or null on a track's own row.
+  takeAt(y) {
+    const lane = this.lane(y);
+    const dy = y - this.y(lane) - TRACK_H;
+    const n = this.takesOf(lane);
+    if (dy < 0 || !n) return null;
+    const take = Math.floor(dy / TAKE_H);
+    return take < n ? { lane, take } : null;
+  }
+  // Pixels the take lanes add to the tracks' height.
+  extra() { return this.takeRows ? [...this.takeRows.keys()].reduce((s, l) => s + this.takesOf(l) * TAKE_H, 0) : 0; }
 
   // Lanes folded away inside a group: they take no row. `count` is how many tracks there are.
   setHidden(hidden, count) {
@@ -63,7 +109,7 @@ export class View {
 
   scrollBy(dx, dy, lanes) {
     this.scrollX = Math.max(0, this.scrollX + dx / this.pps);
-    const most = Math.max(0, RULER_H + lanes * TRACK_H - this.height + 24);
+    const most = Math.max(0, RULER_H + lanes * TRACK_H + this.extra() - this.height + 24);
     this.scrollY = Math.max(0, Math.min(most, this.scrollY + dy));
   }
 
@@ -117,7 +163,7 @@ export function hit(clips, view, x, y) {
   const t = view.time(x);
   for (let i = clips.length - 1; i >= 0; i--) {
     const c = clips[i];
-    if (c.lane === lane && !view.hidden(lane) && t >= c.at && t <= c.at + c.len) return c;
+    if (c.lane === lane && !view.hidden(lane) && t >= c.at && t <= c.at + c.len && y - view.y(lane) < TRACK_H) return c;
   }
   return null;
 }
