@@ -883,7 +883,10 @@ const shot = process.argv[3];
     assert.ok(Math.abs(dragged.m[2].s - handle.s) < 1e-4, 'the marker keeps its place in the recording');
     assert.ok(Math.abs(dragged.len - handle.len) < 1e-3, `outside its neighbours nothing moved: the length holds ${JSON.stringify([dragged, handle])}`);
     assert.ok(dragged.map >= 5, 'the clip plays through its markers');
-    await page.waitForFunction(() => ripple.song.lastRegion && ripple.song.lastRegion.from > 0, null, { timeout: 20000 });
+    await page.waitForFunction(() => ripple.song.lastRegion && ripple.song.lastRegion.from > 0, null, { timeout: 20000 }).catch(async (e) => {
+      const st = await page.evaluate((id) => ({ last: ripple.song.lastRegion, inflight: [...ripple.song.inflight], ready: [...ripple.song.ready.keys()].map((k) => k.slice(0, 80)), rendering: [...ripple.song.rendering], placed: ripple.song.placed.get(id), pending: ripple.engine.warp?.pending?.() }), warpId);
+      throw new Error(`no partial render: ${JSON.stringify(st)}; ${e.message}`);
+    });
     const region = await page.evaluate(() => ripple.song.lastRegion);
     const total = await page.evaluate((id) => Math.round(ripple.song.audioClips().find((x) => x.id === id).length * 48000), warpId);
     assert.ok(region.to - region.from < total, `only the changed part rendered: ${JSON.stringify(region)} of ${total}`);
