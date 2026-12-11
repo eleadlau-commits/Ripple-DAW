@@ -73,11 +73,37 @@ impl Rendered {
         self.bytes
     }
 
+    /// Reads like [`Rendered::read`], with silence past the end.
+    fn read_padded(&self, ch: usize, frame: usize, out: &mut [f32]) {
+        let have = self.frames().saturating_sub(frame).min(out.len());
+        if have > 0 {
+            self.read(ch, frame, &mut out[..have]);
+        }
+        out[have..].fill(0.0);
+    }
+
     /// Runs every block through `f` (which may change it), measuring what `f` leaves; with
     /// `keep` the result is written back. The measuring (loudness and true peak, about as
     /// much work as a master chain) runs on a second thread alongside, a few blocks behind.
-    fn stream(&mut self, keep: bool, mut f: impl FnMut(&mut [f32], &mut [f32])) -> Measure {
+    /// `ahead`: frames `f` makes the sound late (a look-ahead limiter's): `f` hears that much
+    /// first, unmeasured, and then reads that far ahead (silence past the end), so what comes
+    /// out lines up with the render (export delay compensation).
+    fn stream(
+        &mut self,
+        keep: bool,
+        ahead: usize,
+        mut f: impl FnMut(&mut [f32], &mut [f32]),
+    ) -> Measure {
         let n = self.frames();
+        let mut primed = 0;
+        while primed < ahead {
+            let k = PASS_BLOCK.min(ahead - primed);
+            let (mut l, mut r) = (vec![0.0f32; k], vec![0.0f32; k]);
+            self.read_padded(0, primed, &mut l);
+            self.read_padded(1, primed, &mut r);
+            f(&mut l, &mut r);
+            primed += k;
+        }
         let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<f32>, Vec<f32>)>(8);
         let (back_tx, back_rx) = std::sync::mpsc::channel::<(Vec<f32>, Vec<f32>)>();
         std::thread::scope(|s| {
@@ -107,8 +133,8 @@ impl Rendered {
                     .unwrap_or_else(|_| (vec![0.0f32; PASS_BLOCK], vec![0.0f32; PASS_BLOCK]));
                 l.resize(k, 0.0);
                 r.resize(k, 0.0);
-                self.read(0, done, &mut l);
-                self.read(1, done, &mut r);
+                self.read_padded(0, done + ahead, &mut l);
+                self.read_padded(1, done + ahead, &mut r);
                 f(&mut l, &mut r);
                 if keep {
                     self.write(0, done, &l);
@@ -126,18 +152,21 @@ impl Rendered {
 
     /// Measures the render as it is.
     pub fn measure(&mut self) -> Measure {
-        self.stream(false, |_, _| {})
+        self.stream(false, 0, |_, _| {})
     }
 
     /// One master pass: the render (a pre-master render: the song with the master chain off and
     /// its fader at 1) through a fresh master chain set by `chain` (the page's `masterfx` and
-    /// `master` messages), measured. With `keep` the result replaces the render.
+    /// `master` messages), measured. With `keep` the result replaces the render. The chain
+    /// looks ahead as it does live; its delay is taken off, so the result lines up.
     pub fn master_pass(&mut self, chain: Vec<Msg>, keep: bool) -> Measure {
         let (mut b, mut engine) = Backend::new(pass_config());
         for m in chain {
             b.handle(m);
         }
-        let m = self.stream(keep, |l, r| engine.master_offline(l, r));
+        engine.master_offline(&mut [], &mut []); // takes the chain in
+        let ahead = engine.master_latency() as usize;
+        let m = self.stream(keep, ahead, |l, r| engine.master_offline(l, r));
         drop(engine);
         b.collect();
         m
@@ -150,7 +179,7 @@ impl Rendered {
             return m;
         }
         let g = 10f32.powf(-0.3 / 20.0) / m.peak;
-        self.stream(true, |l, r| {
+        self.stream(true, 0, |l, r| {
             for x in l.iter_mut().chain(r.iter_mut()) {
                 *x *= g;
             }
@@ -158,7 +187,8 @@ impl Rendered {
     }
 }
 
-/// An engine with nothing but a master: what a pass needs.
+/// An engine with nothing but a master: what a pass needs. Room for delay compensation as
+/// the live engine has ([`crate::config`]), so the master's devices look ahead as they do live.
 fn pass_config() -> Config {
     Config {
         max_block: PASS_BLOCK,
@@ -166,7 +196,7 @@ fn pass_config() -> Config {
         clips_per_track: 1,
         queue: 64,
         record_buffer: 0,
-        max_latency: 0,
+        max_latency: crate::config(PASS_BLOCK).max_latency,
         returns: 0,
         voices: 16,
         workers: 0,
@@ -191,15 +221,13 @@ pub fn render_export_stems(
     let mut stems: Vec<Rendered> = (0..engine.taps().map_or(0, Taps::len))
         .map(|_| Rendered::with_frames(total))
         .collect();
-    crate::render_blocks(engine, frames, progress, |at, bl, br, taps| {
-        out.write(0, at, bl);
-        out.write(1, at, br);
-        if let Some(taps) = taps {
-            for (i, s) in stems.iter_mut().enumerate() {
-                s.write(0, at, taps.channel(i, 0));
-                s.write(1, at, taps.channel(i, 1));
-            }
-        }
+    crate::render_blocks(engine, frames, progress, |part, at, l, r| {
+        let to = match part {
+            None => &mut out,
+            Some(i) => &mut stems[i],
+        };
+        to.write(0, at, l);
+        to.write(1, at, r);
     });
     (out, stems)
 }

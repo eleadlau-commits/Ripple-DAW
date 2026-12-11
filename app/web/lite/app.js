@@ -25,6 +25,7 @@ import { createBrowser, DRAG_TYPE } from './browser.js';
 import { createArrange } from './arrange-ui.js';
 import { createClipEnv } from './clipenv.js';
 import { createExporter } from './exporter.js';
+import { importMidi, exportMidi, isMidiFile } from './midifile.js';
 import { monitorSwitch, canMonitor } from './monitor.js';
 import { createRetLanes } from './retlanes.js';
 import { createChainNav } from './chainnav.js';
@@ -1741,6 +1742,7 @@ stage.addEventListener('drop', async (e) => {
 async function addFiles(files, lane, at) {
   for (const f of files) {
     try {
+      if (isMidiFile(f)) { await addMidiFile(f, lane); continue; }
       const item = await song.importFile(f, lane, at);
       const c = ui.clips.find((x) => x.id === item?.id);
       if (item?.id) selectOnly(item.id);
@@ -1749,6 +1751,25 @@ async function addFiles(files, lane, at) {
       toast(err.message);
     }
   }
+}
+
+// A MIDI file: its parts as MIDI tracks from `lane` on, with its tempo map (midifile.js).
+async function addMidiFile(f, lane = ui.lane) {
+  const r = await importMidi(song, new Uint8Array(await f.arrayBuffer()), f.name, lane);
+  toast(`Imported ${f.name}: ${r.tracks} MIDI track${r.tracks === 1 ? '' : 's'}, ${r.notes} notes${r.tempo ? ', its tempo map and time signatures' : ''}${r.warnings.length ? ` (${r.warnings.join('; ')})` : ''}`);
+  window.ripple.lastMidiImport = r;
+}
+
+// Writes the selected MIDI clip, the selected track or the song as a MIDI file (type 1, with
+// the tempo map): a download, or the song's Exports folder in the desktop app.
+async function saveMidi(kind) {
+  const clip = kind === 'clip' ? ui.clips.find((c) => c.midi && ui.sel.has(c.id)) : null;
+  const what = kind === 'clip' ? { kind, id: clip?.id } : kind === 'track' ? { kind, lane: ui.lane } : { kind };
+  const out = kind === 'clip' && !clip ? null : exportMidi(song, ui.tracks, what);
+  if (!out) return toast(kind === 'clip' ? 'Select a MIDI clip first' : kind === 'track' ? 'The selected track has no MIDI clips' : 'The song has no MIDI clips');
+  const where = await exporter.deliver(out.name, out.bytes, 'audio/midi');
+  window.ripple.lastMidiExport = { name: out.name, path: where, bytes: out.bytes.byteLength, tracks: out.tracks };
+  toast(`Exported ${where}`);
 }
 
 // ---- Transport ----
@@ -2062,6 +2083,7 @@ async function saveFile() {
 
 $('open-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await openText(await f.text(), f.name); e.target.value = ''; };
 $('add-file').onchange = async (e) => { await addFiles([...e.target.files], ui.lane, engine.position() / RATE); e.target.value = ''; };
+$('midi-file').onchange = async (e) => { const f = e.target.files[0]; if (f) { try { await addMidiFile(f); } catch (err) { toast(err.message); } } e.target.value = ''; };
 $('title').onchange = (e) => change('Rename song', (w, r) => M.updateRoom(w, r, { title: e.target.value }));
 $('bpm').onchange = (e) => change('Tempo', (w, r) => L.setTempo(w, r, { bpm: Number(e.target.value) }));
 for (const el of [$('title'), $('bpm')]) el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') el.blur(); e.stopPropagation(); });
@@ -2279,6 +2301,10 @@ add({ id: 'grid-wide', name: 'Wider grid', keys: ['Ctrl+2', 'Alt+2'], run: () =>
 add({ id: 'snap', name: 'Snap to grid on or off', keys: ['Ctrl+4', 'Alt+4'], run: () => { ui.snap = !ui.snap; toast(ui.snap ? 'Snap on' : 'Snap off'); } });
 add({ id: 'palette', name: 'Show all commands', keys: ['Ctrl+K'], run: () => openPalette() });
 add({ id: 'export', name: 'Export audio…', keys: ['Ctrl+Shift+R'], run: openExport });
+add({ id: 'import-midi', name: 'Import a MIDI file…', run: () => $('midi-file').click() });
+add({ id: 'export-midi-clip', name: 'Export the selected MIDI clip as a MIDI file', run: () => saveMidi('clip') });
+add({ id: 'export-midi-track', name: 'Export the selected track as a MIDI file', run: () => saveMidi('track') });
+add({ id: 'export-midi-song', name: 'Export the song as a MIDI file', keys: ['Ctrl+Alt+Shift+M'], run: () => saveMidi('song') });
 add({ id: 'save-version', name: 'Save a version of the project (a named snapshot you can go back to)', keys: ['Ctrl+Alt+S'], run: () => saveVersion('') });
 add({ id: 'versions', name: 'Project versions: save, list and restore named snapshots…', keys: ['Ctrl+Alt+V'], run: () => openVersions() });
 add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run: toggleDevices });

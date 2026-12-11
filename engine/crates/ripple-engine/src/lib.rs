@@ -40,6 +40,7 @@ pub mod master;
 pub mod midifx;
 pub mod mpe;
 pub mod odds;
+mod offline;
 pub mod racks;
 pub mod session;
 pub mod shifter;

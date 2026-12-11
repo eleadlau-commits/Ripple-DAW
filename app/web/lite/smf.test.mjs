@@ -1,0 +1,149 @@
+// node --test app/web/lite/smf.test.mjs
+// Standard MIDI Files: type 0 and 1 read (running status, note-on velocity 0, SMPTE refused
+// nothing), type 1 written with the tempo map, and back again.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseSmf, smfToSong, partClip, writeSmf, tempoEvents, controllerSteps, clipPart, midiExport, PPQ } from './smf.js';
+import * as L from '../../../core/lite.js';
+
+const vlq = (v) => { const o = [v & 0x7f]; while ((v >>= 7) > 0) o.unshift((v & 0x7f) | 0x80); return o; };
+const chunk = (id, body) => [...id].map((c) => c.charCodeAt(0)).concat([(body.length >>> 24) & 255, (body.length >>> 16) & 255, (body.length >>> 8) & 255, body.length & 255], body);
+const file = (format, division, tracks) => new Uint8Array([...chunk('MThd', [0, format, 0, tracks.length, division >> 8, division & 255]), ...tracks.flatMap((t) => chunk('MTrk', t))]);
+
+// A type 0 file at 96 ticks a beat: 100 bpm, 3/4, two channels in one track with running status.
+const type0 = () => file(0, 96, [[
+  0, 0xff, 0x03, 4, ...[...'Riff'].map((c) => c.charCodeAt(0)),
+  0, 0xff, 0x51, 3, 0x09, 0x27, 0xc0, // 600000 µs: 100 bpm
+  0, 0xff, 0x58, 4, 3, 2, 24, 8, // 3/4
+  0, 0x90, 60, 100, // C4 on, channel 1
+  0, 64, 90, // running status: E4 on
+  0, 0x99, 36, 120, // kick on channel 10
+  ...vlq(48), 0x89, 36, 0, // kick off
+  ...vlq(48), 0x90, 60, 0, // C4 off by velocity 0
+  0, 64, 0, // E4 off (running status)
+  0, 0xb0, 1, 64, // mod wheel
+  ...vlq(96), 0xe0, 0, 0x60, // bend up
+  ...vlq(192), 0xff, 0x51, 3, 0x07, 0xa1, 0x20, // 500000 µs: 120 bpm at beat 4
+  0, 0xff, 0x2f, 0,
+]]);
+
+test('a type 0 file: its channels become tracks, with its tempo and time signature', () => {
+  const smf = parseSmf(type0());
+  assert.equal(smf.format, 0);
+  assert.equal(smf.ppq, 96);
+  const s = smfToSong(smf, 'riff');
+  assert.deepEqual(s.tempo, { bpm: 100, beats: 3, ramp: false, points: [{ b: 4, bpm: 120 }], sigs: [] });
+  assert.equal(s.tracks.length, 2);
+  assert.equal(s.tracks[0].name, 'Riff 1');
+  assert.equal(s.tracks[1].name, 'Riff 10');
+  assert.deepEqual(s.tracks[0].notes, [{ p: 60, t: 0, d: 1, v: 100 }, { p: 64, t: 0, d: 1, v: 90 }]);
+  assert.deepEqual(s.tracks[1].notes, [{ p: 36, t: 0, d: 0.5, v: 120 }]);
+  assert.equal(s.tracks[1].channel, 9);
+  assert.deepEqual(s.tracks[0].cc.cc1, [[1, 64]]);
+  assert.deepEqual(s.tracks[0].cc.bend, [[2, (0x60 << 7) - 8192]]);
+  assert.equal(s.notes, 3);
+});
+
+test('a type 1 file round-trips through writing: notes, controllers, tempo steps and meters', () => {
+  const tempo = L.tempoOf({ tempo: { bpm: 97, beats: 4, points: [{ b: 16, bpm: 133.5 }], sigs: [{ bar: 5, beats: 3 }, { bar: 7, beats: 4 }] } });
+  const notes = [{ p: 60, t: 0, d: 0.5, v: 100 }, { p: 67, t: 17.25, d: 2, v: 1 }, { p: 72, t: 17.25, d: 0.125, v: 127 }];
+  const bytes = writeSmf({ name: 'Song', tempo, tracks: [{ name: 'Keys', channel: 0, notes, cc: { cc74: [[0, 10], [0.5, 10]], press: [[1, 50]] } }, { name: 'Drums', channel: 9, notes: [{ p: 36, t: 3, d: 0.25, v: 110 }] }] });
+  const smf = parseSmf(bytes);
+  assert.equal(smf.format, 1);
+  assert.equal(smf.ppq, PPQ);
+  assert.equal(smf.tracks.length, 3, 'a conductor track, then a track a part');
+  const s = smfToSong(smf);
+  assert.deepEqual(s.tempo, { bpm: 97, beats: 4, ramp: false, points: [{ b: 16, bpm: 133.5 }], sigs: [{ bar: 5, beats: 3 }, { bar: 7, beats: 4 }] });
+  assert.deepEqual(s.tracks.map((t) => t.name), ['Keys', 'Drums']);
+  assert.deepEqual(s.tracks[0].notes, [...notes].sort((a, b) => a.t - b.t || a.p - b.p));
+  assert.deepEqual(s.tracks[0].cc.cc74, [[0, 10]]);
+  assert.deepEqual(s.tracks[0].cc.press, [[1, 50]]);
+  assert.equal(s.tracks[1].channel, 9);
+});
+
+test('an imported part lands on its bars', () => {
+  const map = L.tempoMap(L.tempoOf({ tempo: { bpm: 120, beats: 4 } }));
+  const c = partClip({ notes: [{ p: 60, t: 5, d: 4, v: 90 }], cc: { cc1: [[4, 3], [6, 9]] }, first: 5, last: 9 }, map);
+  assert.equal(c.at, 2, 'bar 2');
+  assert.equal(c.len, 4, 'to the end of bar 3');
+  assert.deepEqual(c.notes, [{ p: 60, t: 1, d: 4, v: 90 }]);
+  assert.deepEqual(c.cc.cc1, [[0, 3], [2, 9]]);
+});
+
+test('a ramp is written as steps that land where the ramp puts each beat', () => {
+  const tempo = L.tempoOf({ tempo: { bpm: 90, beats: 4, ramp: true, points: [{ b: 64, bpm: 140 }, { b: 128, bpm: 140, ramp: true }, { b: 256, bpm: 100 }] } });
+  const map = L.tempoMap(tempo);
+  const ev = tempoEvents(tempo, 300);
+  assert.ok(ev.length > 1000 && ev.length < 4000, `${ev.length} steps`);
+  // The file's own time of beat b: the sum of its steps.
+  const fileTime = (b) => {
+    let t = 0;
+    ev.forEach((e, i) => { const end = Math.min(b, ev[i + 1]?.b ?? Infinity); if (end > e.b) t += ((end - e.b) * e.uspq) / 1e6; });
+    return t;
+  };
+  for (const b of [16, 64, 100, 128, 200, 256, 300]) assert.ok(Math.abs(fileTime(b) - L.timeAt(map, b)) < 2e-6, `beat ${b}: ${fileTime(b)} against ${L.timeAt(map, b)}`);
+  // And back: a file read in lands every bar within a sample of where the song had it.
+  const back = smfToSong(parseSmf(writeSmf({ tempo, tracks: [{ name: 'x', channel: 0, notes: [{ p: 60, t: 0, d: 1, v: 99 }] }] })));
+  assert.deepEqual({ bpm: back.tempo.bpm, ramp: back.tempo.ramp, points: back.tempo.points }, { bpm: tempo.bpm, ramp: true, points: tempo.points }, 'its ramps come back as ramps');
+  const map2 = L.tempoMap(L.tempoOf({ tempo: back.tempo }));
+  for (const b of [64, 128, 256]) assert.ok(Math.abs(L.timeAt(map2, b) - L.timeAt(map, b)) * 48000 < 1, `bar at beat ${b}`);
+});
+
+test('controller lines become values every 1/32 beat where they change', () => {
+  assert.deepEqual(controllerSteps([[0, 0], [1, 0]]), [[0, 0]], 'a held value is sent once');
+  const s = controllerSteps([[0, 0], [1, 127]]);
+  assert.equal(s[0][1], 0);
+  assert.equal(s.at(-1)[1], 127);
+  assert.ok(s.length >= 32 && s.length <= 34);
+});
+
+test('the song, a track and a clip export with their notes on the right beats', () => {
+  const room = { title: 'Demo', tempo: { bpm: 120, beats: 4 } };
+  const clip = { id: 'x', lane: 1, at: 2, len: 2, offset: 1, name: 'Hook', notes: [{ p: 60, t: 0, d: 1, v: 100 }, { p: 62, t: 1, d: 8, v: 100 }, { p: 64, t: 4, d: 1, v: 100 }], cc: {} };
+  assert.deepEqual(clipPart(clip, L.tempoMap(L.tempoOf(room))).notes, [{ p: 62, t: 4, d: 4, v: 100 }, { p: 64, t: 7, d: 1, v: 100 }], 'from its offset, cut at its end');
+  const tracks = [{ name: 'A' }, { name: 'Lead', instrumentKind: 'drums' }];
+  const song = midiExport({ kind: 'song' }, { room, clips: [clip], tracks });
+  assert.equal(song.tracks[0].name, 'Lead');
+  assert.equal(song.tracks[0].channel, 9);
+  const one = midiExport({ kind: 'clip', clip }, { room, clips: [clip], tracks });
+  assert.deepEqual(one.tracks[0].notes, [{ p: 62, t: 0, d: 4, v: 100 }, { p: 64, t: 3, d: 1, v: 100 }]);
+  assert.equal(midiExport({ kind: 'track', lane: 0 }, { room, clips: [clip], tracks }), null, 'nothing on track A');
+  const bytes = writeSmf(song);
+  assert.equal(smfToSong(parseSmf(bytes)).tracks[0].notes[0].t, 4);
+});
+
+test('what isn\'t a MIDI file says so', () => {
+  assert.throws(() => parseSmf(new Uint8Array([1, 2, 3])), /not a MIDI file/);
+  assert.throws(() => parseSmf(file(2, 96, [[0, 0xff, 0x2f, 0]])), /type 2/);
+});
+
+test('importing a file adds its parts as MIDI tracks on free lanes, with its tempo map; exporting gives it back', async () => {
+  const M = await import('../../../core/model.js');
+  const { importMidi, exportMidi, freeLanes } = await import('./midifile.js');
+  const world = M.emptyWorld();
+  const room = M.makeRoom(world, { title: 'Imported' }, 1000);
+  M.makeItem(world, room.id, { kind: 'memo', media: 'm1', seconds: 4, at: 0, lane: 0 });
+  const song = { world, roomId: room.id, get room() { return M.roomOf(world, room.id); }, change: async (label, fn) => fn(world, room.id) };
+  const tempo = L.tempoOf({ tempo: { bpm: 100, beats: 3, ramp: true, points: [{ b: 12, bpm: 130 }] } });
+  const bytes = writeSmf({ tempo, tracks: [{ name: 'Bass', channel: 0, notes: [{ p: 40, t: 3, d: 1, v: 90 }], cc: { cc1: [[3, 20]] } }, { name: 'Kit', channel: 9, notes: [{ p: 36, t: 0, d: 0.5, v: 100 }] }] });
+  const r = await importMidi(song, bytes, 'groove.mid', 0);
+  assert.deepEqual(r, { tracks: 2, notes: 2, tempo: true, warnings: [] });
+  const t = L.tempoOf(song.room);
+  assert.deepEqual([t.bpm, t.beats, t.ramp, t.points], [100, 3, true, [{ b: 12, bpm: 130 }]]);
+  const tracks = L.tracksOf(world, room.id);
+  assert.equal(tracks[1].name, 'Bass', 'lane 0 has audio: the parts start on lane 1');
+  assert.ok(tracks[1].instrument && tracks[2].instrument);
+  const clips = L.midiClipsOf(world, room.id);
+  const bass = clips.find((c) => c.lane === 1);
+  assert.ok(Math.abs(bass.at - L.timeAt(L.tempoMapOf(song.room), 3)) <= 0.0005, 'on bar 2 (3/4; clips keep their place to the millisecond)');
+  assert.deepEqual(bass.notes.map((n) => [n.p, n.t, n.d]), [[40, 0, 1]]);
+  assert.deepEqual(bass.cc.cc1, [[0, 20]]);
+  const out = exportMidi(song, tracks, { kind: 'song' });
+  assert.equal(out.name, 'Imported.mid');
+  const again = smfToSong(parseSmf(out.bytes));
+  assert.deepEqual(again.tracks.map((x) => [x.name, x.notes[0].t]), [['Bass', 3], ['Kit', 0]]);
+  assert.deepEqual(again.tempo.points, [{ b: 12, bpm: 130 }]);
+  assert.equal(exportMidi(song, tracks, { kind: 'clip', id: bass.id }).name, 'Bass.mid');
+  assert.equal(exportMidi(song, tracks, { kind: 'track', lane: 0 }), null, 'no MIDI on the audio track');
+  assert.deepEqual(freeLanes([{}, { group: true }, {}], [{ lane: 0 }], 0, 2), [2, 3]);
+});

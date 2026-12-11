@@ -166,6 +166,23 @@ which stays responsive. Only the finished audio comes to the page, once. Tick
 "Make it the song's draft" and the export becomes the draft Flowstate plays on Home (saved
 with the song).
 
+**Render matrix:** tick "Render matrix" in Export and pick any ranges (the whole song, the loop,
+the time selection, every section) and any tracks (the master, all individual tracks, any track,
+group or return): every range × track file renders in one go, each range in one pass where it
+can (the stems tapped while the master renders), named by the pattern (`{range}`, `{track}`,
+`{n}`, `{song}`, `{date}`), as one .zip in the browser or into the song's Exports folder on the
+desktop. What was ticked is kept with the song. **Exports line up with the timeline:** the delay
+compensation the devices and plug-ins need (and the master limiter's look-ahead) is rendered and
+skipped, so a click on beat one of the song is on the export's first beat, sample for sample.
+
+**MIDI files:** drop a Standard MIDI File (type 0 or 1) on the timeline, or *Import a MIDI file*
+from the palette: each part becomes a MIDI track (a type 0 file's channels each their own), with
+its notes and controllers, and the file's tempo map and time signatures (one undo takes it all
+back). *Export the selected MIDI clip / track / the song as a MIDI file* writes type 1 with the
+tempo map; tempo ramps go out as 1/16-beat steps that keep every beat where the song has it, and
+come back in as ramps. Tempo ramps are worked out in closed form, so bar 100 of a four-minute
+song full of ramps plays on the sample the arithmetic gives (`tests/tempo_ramps.rs`).
+
 **Sections:** Flowstate's sections (Intro, Verse...) show in the strip under the bar numbers.
 Click one to jump there, drag its mark to move it, double-click the strip to add one, and
 double-click a name to rename it (an empty name removes it). Tempo changes keep sections, and
@@ -279,7 +296,8 @@ check page is `app/web/engine-check.html`.
 | = / - / 0 | Zoom in / out / to fit |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
 | Ctrl+O, Ctrl+S, Ctrl+I | Open, save, add audio |
-| Ctrl+Shift+R | Export audio: WAV (16/24/32-bit float), FLAC (16/24), MP3 (320/192) |
+| Ctrl+Shift+R | Export audio: WAV (16/24/32-bit float), FLAC (16/24), MP3 (320/192); the render matrix |
+| Ctrl+Alt+Shift+M | Export the song as a MIDI file |
 | Shift+Tab | Show or hide the devices (the bottom panel) |
 | Tab | Session View (the clip-launch grid) or back to the arrangement |
 | Ctrl+Shift+M | New MIDI clip (one bar) at the playhead; the track becomes an instrument track |

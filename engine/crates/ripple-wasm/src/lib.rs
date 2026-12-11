@@ -1791,6 +1791,19 @@ pub extern "C" fn rl_tap_ptr(i: u32, ch: u32) -> usize {
     })
 }
 
+/// How late the master's output is against the timeline, frames: the tracks' compensated
+/// delays and the master chain's own (`which` 0), the master chain's alone (1), or how late a
+/// stem tapped on track `lane` is (2: where it meets the mix). An export renders that much
+/// longer and skips it, so it starts on time. Read once the song's commands are in.
+#[no_mangle]
+pub extern "C" fn rl_render_latency(which: u32, lane: u32) -> u32 {
+    with(|st| match which {
+        0 => st.engine.render_latency(),
+        1 => st.engine.master_latency(),
+        _ => st.engine.tap_latency(lane as usize),
+    })
+}
+
 /// Automates `param` of `track` (0 the fader, 1 pan, 2.. the sends, then the devices'
 /// parameters in `DeviceParam::ALL` order) with the points just
 /// written at `rl_auto_points_ptr`; none takes the automation off.

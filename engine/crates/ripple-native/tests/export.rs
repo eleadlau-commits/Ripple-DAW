@@ -81,14 +81,16 @@ fn a_master_pass_streams_and_measures_as_the_whole_render_would() {
     let (mut l, mut r) = (vec![0.0f32; 100_000], vec![0.0f32; 100_000]);
     out.read(0, 0, &mut l);
     out.read(1, 0, &mut r);
-    // The browser's way: the whole render through a fresh master, then measured whole.
+    // The browser's way: the whole render through a fresh master, then measured whole. The
+    // limiter looks ahead (64 frames late): the render runs on that long and its start is
+    // taken off, so the result lines up with the render.
     let (mut mb, mut me) = Backend::new(ripple_engine::Config {
         max_block: 4096,
         tracks: 1,
         clips_per_track: 1,
         queue: 64,
         record_buffer: 0,
-        max_latency: 0,
+        max_latency: 16_384,
         returns: 0,
         voices: 16,
         workers: 0,
@@ -96,8 +98,13 @@ fn a_master_pass_streams_and_measures_as_the_whole_render_would() {
     for m in chain(6.0) {
         mb.handle(m);
     }
+    let lead = ripple_engine::master::LOOKAHEAD;
     let (mut wl, mut wr) = (l.clone(), r.clone());
+    wl.resize(100_000 + lead, 0.0);
+    wr.resize(100_000 + lead, 0.0);
     me.master_offline(&mut wl, &mut wr);
+    assert_eq!(me.master_latency() as usize, lead);
+    let (wl, wr) = (wl[lead..].to_vec(), wr[lead..].to_vec());
     let (lufs, tp) = ripple_engine::master::analyse(&wl, &wr);
     // Measured only: the render stays as it was.
     let m = out.master_pass(chain(6.0), false);
@@ -234,4 +241,73 @@ fn versions_live_in_the_song_folder_and_travel_with_it() {
     let back = project_path(&other, "Night Bus", "Versions", "1 Before.version.json").unwrap();
     assert_eq!(std::fs::read(back).unwrap(), b"{\"name\":\"Before\"}");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A click at frame 1000 and another 10 frames before the end on track 0; with `late`, track 1
+/// has Spectral Time (2048 frames late, compensated) and the master's limiter looks ahead (64
+/// frames), neither touching the click.
+fn clicks(late: bool, frames: usize) -> (Backend, Vec<Msg>) {
+    let (mut b, _live) = Backend::new(config(256));
+    let mut x = vec![0.0f32; frames];
+    x[1000] = 0.5;
+    x[frames - 10] = -0.25;
+    let id = b.add_sample(x.clone(), x);
+    let mut messages = vec![msg(
+        json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": frames, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+    )];
+    if late {
+        messages.push(msg(
+            json!({ "type": "devices", "track": 1, "units": [{ "slot": 0, "code": 29, "on": true, "floats": [1, 0, 0, 1, 100, 1, 0, 0.5, 300, 0.5, 0, 0, 0, 0, 0, 0.5, 0.5] }], "order": [0] }),
+        ));
+        messages.push(msg(
+            json!({ "type": "masterfx", "limiter": { "on": true, "gain": 0, "ceiling": 0, "release": 100 } }),
+        ));
+    }
+    (b, messages)
+}
+
+#[test]
+fn exports_line_up_with_the_timeline_whatever_the_delays() {
+    let frames = 20_000;
+    let render = |late: bool| {
+        let (b, messages) = clicks(late, frames);
+        let mut build = OfflineBuild::new(b.offline_parts(), messages, 0).with_stems(vec![0, 1]);
+        while !build.step(std::time::Duration::from_secs(1)) {}
+        let (_s, mut e) = build.finish();
+        if late {
+            assert_eq!(e.latency(), 2048, "track 0 waits for track 1");
+            assert_eq!(e.render_latency(), 2048 + 64, "and the master's look-ahead");
+        }
+        let (master, stems) = render_export_stems(&mut e, frames as u64, |_| {});
+        let read = |x: &Rendered| {
+            let mut v = vec![0.0f32; frames];
+            x.read(0, 0, &mut v);
+            v
+        };
+        (read(&master), read(&stems[0]), read(&stems[1]))
+    };
+    let (plain, plain_stem, _) = render(false);
+    let (late, late_stem, silent) = render(true);
+    let at = |v: &[f32]| v.iter().position(|x| x.abs() > 0.1);
+    assert_eq!(at(&plain), Some(1000));
+    // The null test: the delays compensated, the export is the plain one, sample for sample,
+    // to its last frame; and so is the click's stem.
+    assert_eq!(late, plain, "the master lines up");
+    assert_eq!(late_stem, plain_stem, "the stem lines up");
+    assert!(late[frames - 10].abs() > 0.1, "nothing cut off the end");
+    assert!(silent.iter().all(|&x| x == 0.0));
+}
+
+#[test]
+fn a_block_lands_where_its_lag_says() {
+    use ripple_native::lined_up;
+    assert_eq!(lined_up(0, 1, 0, 100), Some((0, 0, 1)));
+    assert_eq!(lined_up(0, 1, 5, 100), None, "all of it before the start");
+    assert_eq!(
+        lined_up(1, 256, 5, 100),
+        Some((4, 0, 100)),
+        "from its lead on, cut at the end"
+    );
+    assert_eq!(lined_up(257, 256, 5, 100), None, "after the end");
+    assert_eq!(lined_up(90, 20, 0, 100), Some((0, 90, 10)));
 }
