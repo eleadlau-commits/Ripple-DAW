@@ -13,11 +13,13 @@ import { KIT_PADS, SOUND_NAMES, mediaId } from './kit.js';
 export const FORMAT = 'ripple-preset';
 export const VERSION = 1;
 export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable'];
-// Devices whose settings a preset can hold (every built-in device but the plug-in slots).
-export const DEVICE_KINDS = Object.keys(L.DEVICE_SETTINGS);
+// Devices whose settings a preset can hold: every kind of the chain (core/lite.js DEVICE_KINDS:
+// audio and MIDI effects, and the Audio Effect Rack with all it holds), not the plug-ins.
+export const DEVICE_KINDS = [...new Set([...Object.keys(L.DEVICE_SETTINGS), ...L.AUDIO_KINDS, ...L.MIDI_KINDS, 'rack'])];
 export const KIND_NAMES = {
   synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable',
   ...Object.fromEntries(L.DEVICES.map((d) => [d.key, d.name])),
+  ...Object.fromEntries(DEVICE_KINDS.filter((k) => !L.DEVICE_SETTINGS[k]).map((k) => [k, L.DEVICE_KINDS[k].name])),
 };
 
 export const isKind = (k) => INSTRUMENTS.includes(k) || DEVICE_KINDS.includes(k);
@@ -28,7 +30,13 @@ export function settingsOf(kind, x) {
   if (kind === 'sampler') return L.samplerOf(x);
   if (kind === 'drums') return L.drumsOf(x);
   if (kind === 'wavetable') return L.wavetableOf(x);
-  if (DEVICE_KINDS.includes(kind)) return { ...L.DEVICE_SETTINGS[kind](x), on: true };
+  if (kind === 'rack') {
+    // A rack as it would sit on a track, without its own id (each load gets fresh ids).
+    const { id, kind: _k, ...rest } = L.deviceOf({ ...(x || {}), id: 'rack', kind: 'rack' }) || {};
+    return { ...rest, on: true };
+  }
+  if (L.DEVICE_SETTINGS[kind]) return { ...L.DEVICE_SETTINGS[kind](x), on: true };
+  if (DEVICE_KINDS.includes(kind)) return { ...L.DEVICE_KINDS[kind].settings(x || null, false), on: true };
   throw new Error(`Not a preset kind: ${kind}`);
 }
 
@@ -66,16 +74,18 @@ export function decodePreset(text) {
   return makePreset(x.kind, x.name, x.settings, x.samples || {});
 }
 
-// A track's settings for `kind` as a preset (samples: the song's files, by media id).
-export function capture(track, kind, name, files = {}) {
-  const settings = kind === 'synth' ? track.instrument : kind === 'sampler' ? track.sampler : kind === 'drums' ? track.drums : kind === 'wavetable' ? track.wavetable : track[kind];
+// A track's settings for `kind` as a preset (samples: the song's files, by media id): device
+// `id`'s when given (each device has its own Save), else the first of that kind.
+export function capture(track, kind, name, files = {}, id = null) {
+  const dev = id ? L.findDevice(track.devices, id) : DEVICE_KINDS.includes(kind) ? L.flatDevices(track.devices).find((d) => d.kind === kind) : null;
+  const settings = dev || (kind === 'synth' ? track.instrument : kind === 'sampler' ? track.sampler : kind === 'drums' ? track.drums : kind === 'wavetable' ? track.wavetable : track[kind]);
   if (!settings) throw new Error(`This track has no ${KIND_NAMES[kind] || kind}.`);
   return makePreset(kind, name, settings, files);
 }
 
 // Loads a preset onto a track (one undo step's worth of changes): an instrument becomes what
-// the track plays (a VST3 instrument there makes way); a device is added to the chain if it
-// isn't there and takes the preset's settings. Returns the track, or null (no such track, or a
+// the track plays (a VST3 instrument there makes way); a device preset adds a new device with
+// its settings (any kind can be there more than once). Returns the track, or null (no such track, or a
 // group track, which plays nothing). The preset's samples must already be in the song.
 export function applyPreset(world, roomId, lane, p) {
   const t = L.ownerOf(world, roomId, lane);
@@ -87,8 +97,8 @@ export function applyPreset(world, roomId, lane, p) {
     const key = p.kind === 'synth' ? 'instrument' : p.kind;
     return L.setTrack(world, roomId, lane, { [key]: structuredClone(p.settings) });
   }
-  if (!t.chain.includes(p.kind)) L.addDevice(world, roomId, lane, p.kind);
-  return L.setTrack(world, roomId, lane, { [p.kind]: structuredClone(p.settings) });
+  // A device preset comes in as a new device at the end of the chain (racks with fresh ids).
+  return L.insertDevice(world, roomId, lane, p.kind, { settings: structuredClone(p.settings) })?.track ?? null;
 }
 
 // ---- Factory presets ----

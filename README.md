@@ -296,6 +296,47 @@ double-click resets. Drag a clip's edges to trim it and the small squares at its
 or drag a box to select several; Alt+Shift-drag copies. Drag in the ruler's top strip to set the
 loop; click inside the loop to switch it on or off.
 
+## Device chains
+
+Every track, return and the master holds a free chain: `devices: [{ id, kind, on, ...settings }]`
+(core/lite.js). Any kind can appear any number of times; MIDI effects come before the instrument,
+audio effects after it, and VST3 inserts sit in the same list as `{ kind: 'plugin', slot }`. An
+Audio Effect Rack (`kind: 'rack'`) holds up to 8 parallel chains (volume, pan, mute, solo, each
+with its own devices), summed, and 8 macros, each mapped to any parameters inside it between a min
+and a max. Drag a device's title to move it (into a rack's chain too), click it and press Ctrl+D to
+duplicate or Delete to remove it, and Save keeps its settings (a rack with everything in it) as a
+preset.
+
+Ids start with the kind (`comp`, `comp-2`, ...). Automation and MIDI mapping address one device
+by `dev:<id>:<field>` (a rack's macro n is `dev:<rack>:macro<n>`). Songs from before keep loading:
+their per-kind fields (`eq`, `comp`, ..., `chain`, `midiChain`) become `devices[]` on read and old
+automation keys move to the new form; on save the per-kind fields are still written, from the
+first device of each kind, so older readers and Flowstate keep working. No saved field is renamed
+or removed.
+
+The engine gives each owner 32 preallocated slots (`ripple_engine::chain`), each holding any kind,
+set by `Command::SetDevice` and run in the order of `Command::SetDeviceOrder`; a rack's layout comes
+by `Command::SetRackLayout`. What a command replaces goes back to the controller to be freed. The
+page assigns slots (`DeviceSlots`) and sends one `devices` message per owner
+(`core/lite.js devicesMessage`), which the worklet (`mixwasm.js applyDevices`) and the desktop
+engine (`ripple-native/src/devices.rs`) turn into those commands, sending only what changed.
+
+### Adding a device kind
+
+1. **Engine.** Write a `Unit` (`ripple_engine::chain::Unit`: `set` reads its numbers, `process`
+   runs a block in place, and `tail`, `latency`, `reduction` where it has them; nothing in them
+   may allocate, free, lock or block) and add a `KindInfo { code, name, floats, role, make }` to
+   `chain::KINDS`. Codes 16 to 31 are free for audio kinds, 38 to 63 for MIDI kinds. Add the kind
+   to the free-chain block of `tests/realtime_safety.rs`.
+2. **Song format.** Add an entry to `DEVICE_KINDS` in core/lite.js: `{ code, name, role,
+   settings(x, wet) (the defaults, made valid), layout: [fields in the order the engine reads
+   them] }`, and `params` (or `AUTOMATABLE` rows) for what can be automated and mapped. The
+   `layout` is the float layout: the n-th field is the n-th number `set` gets (`[field, list]`
+   sends a choice as its index).
+3. **Card.** Add a function `kind(x, live, commit, t)` to `EFFECT_CARDS` in
+   app/web/lite/devices.js. Until there is one, the kind gets a plain card with a knob per
+   parameter, so it already works from "+", the browser, presets, automation and macros.
+
 ## Build
 
 ```

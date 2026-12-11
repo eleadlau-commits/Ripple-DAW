@@ -331,3 +331,56 @@ export function setTempoMap(w, points, meters, offset) {
   for (let i = 0; i < m; i++) v.set([meters[i][0], meters[i][1]], p * 3 + i * 2);
   return w.rl_tempo_map(p, m, offset || 0);
 }
+
+// ---- Free device chains (core/lite.js devicesMessage) ----
+
+// What each engine (by its exports) last got for each owner's chain, so a message only sends
+// what changed: a device whose kind changed (or new) is made again; one whose settings changed
+// gets them; slots no longer used are emptied; racks' layouts and the order when they changed.
+const deviceState = new WeakMap();
+const DEVICE_STAGE = 456; // ripple-wasm devices.rs STAGE
+function stage(w, list) {
+  new Float32Array(w.memory.buffer, w.rl_device_ptr(), DEVICE_STAGE).set(list.slice(0, DEVICE_STAGE));
+}
+// m: { units: [{ slot, code, on, floats }], order: [entries], racks: [{ slot, chains: [[entries]],
+// maps: [[macro, slot, index, min, max, log]]] }; lane: a track, RETURN_LANE + r, or MASTER.
+export function applyDevices(w, lane, m) {
+  if (!w.rl_device) return;
+  let all = deviceState.get(w);
+  if (!all) deviceState.set(w, (all = new Map()));
+  let st = all.get(lane);
+  if (!st) all.set(lane, (st = { units: new Map(), racks: new Map(), order: null }));
+  const seen = new Set();
+  for (const u of m.units || []) {
+    seen.add(u.slot);
+    const prev = st.units.get(u.slot), key = JSON.stringify([u.on, u.floats]);
+    if (!prev || prev.code !== u.code) {
+      stage(w, u.floats);
+      w.rl_device(lane, u.slot, u.code, u.on ? 1 : 0);
+      st.racks.delete(u.slot);
+    } else if (prev.key !== key) {
+      stage(w, u.floats);
+      w.rl_device_params(lane, u.slot, u.on ? 1 : 0);
+    }
+    st.units.set(u.slot, { code: u.code, key });
+  }
+  for (const r of m.racks || []) {
+    const key = JSON.stringify([r.chains, r.maps]);
+    if (st.racks.get(r.slot) === key) continue;
+    stage(w, [...r.chains.flatMap((c) => [c.length, ...c]), ...r.maps.flat()]);
+    w.rl_rack_layout(lane, r.slot, r.chains.length, r.maps.length);
+    st.racks.set(r.slot, key);
+  }
+  const order = JSON.stringify(m.order || []);
+  if (st.order !== order) {
+    stage(w, m.order || []);
+    w.rl_device_order(lane, (m.order || []).length);
+    st.order = order;
+  }
+  for (const slot of [...st.units.keys()]) {
+    if (seen.has(slot)) continue;
+    w.rl_device_clear(lane, slot);
+    st.units.delete(slot);
+    st.racks.delete(slot);
+  }
+}

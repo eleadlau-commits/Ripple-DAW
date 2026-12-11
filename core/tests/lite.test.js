@@ -194,7 +194,7 @@ test('track effects: EQ and compressor changes merge, sends clamp, defaults stor
   assert.deepEqual(room.tracks, []);
 });
 
-test('device chains: add, move and remove devices; each kind once; plug-ins always there', () => {
+test('device chains: add, move and remove devices; any kind again; plug-ins kept', () => {
   const { w, room } = song();
   let t = L.tracksOf(w, room.id)[0];
   assert.deepEqual(t.chain, ['plugins', 'eq', 'comp']);
@@ -210,12 +210,14 @@ test('device chains: add, move and remove devices; each kind once; plug-ins alwa
   assert.equal(t.saturator.on, true, 'settings merge');
   L.moveDevice(w, room.id, 0, 'saturator', 0);
   L.addDevice(w, room.id, 0, 'gate', 0);
-  assert.deepEqual(L.tracksOf(w, room.id)[0].chain, ['gate', 'saturator', 'plugins', 'eq', 'comp']);
-  L.addDevice(w, room.id, 0, 'gate', 3); // already there: moves
-  assert.deepEqual(L.tracksOf(w, room.id)[0].chain, ['saturator', 'plugins', 'eq', 'gate', 'comp']);
+  assert.deepEqual(L.tracksOf(w, room.id)[0].devices.map((d) => d.id), ['gate', 'saturator', 'eq', 'comp']);
+  L.addDevice(w, room.id, 0, 'gate', 3); // a second gate
+  assert.deepEqual(L.tracksOf(w, room.id)[0].devices.map((d) => d.id), ['gate', 'saturator', 'eq', 'gate-2', 'comp']);
+  assert.deepEqual(L.tracksOf(w, room.id)[0].chain, ['plugins', 'gate', 'saturator', 'eq', 'comp'], 'the old field: each kind once');
   assert.equal(L.removeDevice(w, room.id, 0, 'plugins'), null, 'the plug-in slots stay');
   L.removeDevice(w, room.id, 0, 'eq');
-  assert.deepEqual(L.tracksOf(w, room.id)[0].chain, ['saturator', 'plugins', 'gate', 'comp']);
+  L.removeDevice(w, room.id, 0, 'gate');
+  assert.deepEqual(L.tracksOf(w, room.id)[0].devices.map((d) => d.id), ['saturator', 'gate-2', 'comp']);
   assert.deepEqual(L.chainOf(['eq', 'eq', 'bogus']), ['plugins', 'eq']);
   const u = L.utilityOf({ width: 9, bassMono: -4, mono: 1 });
   assert.equal(u.width, 4);
@@ -402,13 +404,14 @@ test('returns: add up to eight, each a track with a chain; sends go forward only
   assert.deepEqual(list[3].chain, ['plugins', 'delay']);
   // setTrack on a return's lane changes the return; devices add as on tracks, reverb included.
   L.setTrack(w, room.id, L.RETURN_LANE + 2, { gain: 0.5, sends: [1, 1, 1, 0.5, 0, 0, 0, 0], sendsPre: [false, false, false, true] });
-  assert.ok(L.addDevice(w, room.id, L.RETURN_LANE + 2, 'eq', 1));
+  assert.ok(L.addDevice(w, room.id, L.RETURN_LANE + 2, 'eq', 0));
   assert.ok(L.addDevice(w, room.id, L.RETURN_LANE + 2, 'delay'));
   assert.ok(L.addDevice(w, room.id, L.RETURN_LANE + 2, 'chorus'), 'returns take every effect');
   assert.ok(L.addDevice(w, room.id, 0, 'reverb'), 'tracks have the same reverb');
   assert.equal(L.tracksOf(w, room.id)[0].reverb.mix, 0.3);
   const c = L.ownerOf(w, room.id, L.RETURN_LANE + 2);
   assert.deepEqual(c.chain, ['plugins', 'eq', 'reverb', 'delay', 'chorus']);
+  assert.deepEqual(c.devices.map((d) => d.id), ['eq', 'reverb', 'delay', 'chorus']);
   assert.deepEqual([c.delay.on, c.delay.mix, c.chorus.on], [true, 1, true], "a return's delay arrives all wet");
   L.setTrack(w, room.id, L.RETURN_LANE + 2, { reverb: { mix: 0.4 } });
   assert.equal(L.ownerOf(w, room.id, L.RETURN_LANE + 2).reverb.mix, 0.4);
@@ -582,7 +585,9 @@ test('automation reaches the devices: engine numbers, ranges, lanes and set valu
   L.setAutomation(w, room.id, 1, 'compThreshold', [[0, -10], [1, -99]]);
   const t = L.tracksOf(w, room.id)[1];
   assert.equal(L.staticValue(t, 'compThreshold'), -30);
-  assert.deepEqual(t.automation.compThreshold, [[0, -10], [1, -60]], 'held to the range');
+  assert.deepEqual(t.automation['dev:comp:threshold'], [[0, -10], [1, -60]], 'held to the range, on the device it moves');
+  assert.equal(L.resolveKey(t, 'compThreshold'), 'dev:comp:threshold');
+  assert.equal(L.staticValue(t, 'dev:comp:threshold'), -30);
   assert.equal(L.autoText('eqMidFreq', 1200), '1.20 kHz');
   assert.equal(L.autoText('compRatio', 4), '4.0:1');
   // Frequencies on a log scale: 4.47 kHz sits halfway between 1 kHz and 20 kHz.

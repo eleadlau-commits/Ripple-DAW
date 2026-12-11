@@ -209,7 +209,7 @@ const browser = createBrowser({
   },
 });
 window.addEventListener('ripple:browser', (e) => $('browser-btn').classList.toggle('on', e.detail));
-window.addEventListener('ripple:save-preset', (e) => browser.savePreset(e.detail.kind, e.detail.lane));
+window.addEventListener('ripple:save-preset', (e) => browser.savePreset(e.detail.kind, e.detail.lane, e.detail.id));
 // Rows dragged from the browser: onto a track's head, a Session slot, or the device chain.
 browser.target($('heads'), (e) => {
   const row = e.target.closest?.('.head');
@@ -432,10 +432,13 @@ function renderHeads() {
       // The mixer's own first, then each device in the chain (and any automated device that has
       // since left the chain, so its envelope can still be found).
       const groups = [['Mixer', L.AUTOMATABLE.filter((a) => !a.device)]];
-      for (const d of L.DEVICES) {
-        const list = L.AUTOMATABLE.filter((a) => a.device === d.key);
-        if (list.length && (t.chain.includes(d.key) || list.some((a) => t.automation[a.key]))) groups.push([d.name, list]);
+      for (const d of L.flatDevices(t.devices)) {
+        const list = L.kindParams(d.kind).map((p) => L.devKey(d.id, p.field)).map((key) => ({ key, name: L.autoName(t, key) }));
+        if (list.length) groups.push([L.deviceName(d), list]);
       }
+      // Automated devices that have since left the chain, so their envelopes can still be found.
+      const gone = Object.keys(t.automation).filter((k) => L.devOfKey(k) && !L.findDevice(t.devices, L.devOfKey(k).id));
+      if (gone.length) groups.push(['Removed devices', gone.map((key) => ({ key, name: L.autoName(t, key) }))]);
       // Plug-in parameters that are automated, or picked from a knob (right-click).
       const plugKeys = [...new Set([...Object.keys(t.automation), autoKey(t.lane)])].filter((k) => L.plugOfKey(k));
       if (plugKeys.length) groups.push(['Plug-ins', plugKeys.map((k) => ({ key: k, name: L.autoName(t, k) }))]);
@@ -1964,6 +1967,16 @@ function moveTempoSel(dir) {
 
 // Arrangement editing (arrange-ui.js): time edits, consolidate, crossfades, reverse, crop.
 for (const c of arrange.commands) add({ ...c, when: c.id === 'insert-time' ? () => !!ui.range && !session.open : c.when });
+// The device last clicked in the device panel (devices.js ui.device): Ctrl+D duplicates it,
+// Delete takes it out (added after the clips' commands, so they win while a device is picked).
+const pickedDevice = () => {
+  const p = ui.device;
+  if (!p) return null;
+  const owner = p.lane === L.MASTER_LANE ? L.masterOf(song.room) : ownerOf(p.lane);
+  return owner && L.findDevice(owner.devices, p.id) ? p : null;
+};
+add({ id: 'device-duplicate', name: 'Duplicate the picked device', keys: ['Ctrl+D'], when: () => !!pickedDevice(), run: async () => { const p = pickedDevice(); const made = await change('Duplicate device', (w, r) => L.duplicateDevice(w, r, p.lane, p.id)?.track); if (made) ui.device = null; } });
+add({ id: 'device-delete', name: 'Delete the picked device', keys: ['Delete', 'Backspace'], when: () => !!pickedDevice(), run: () => { const p = pickedDevice(); ui.device = null; change('Remove device', (w, r) => L.deleteDevice(w, r, p.lane, p.id)); } });
 add({ id: 'clip-envelopes', name: 'Clip envelopes: volume and pan (audio) or device parameters (MIDI) of the selected clip', keys: ['Alt+E'], when: hasSel, run: () => openClipEnv() });
 
 // The piano roll's own commands, in the palette while it is open (its keys work while it has focus).

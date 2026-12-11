@@ -57,7 +57,9 @@ export function createDevices({ root, song, engine, change, ui }) {
     k.title = `${label}: drag up or down (Shift: finer), double-click to reset`;
     knob(k, opts);
     box.append(k);
-    const a = autoCtx && opts.field && L.AUTOMATABLE.find((x) => x.device === autoCtx.device && x.field === opts.field);
+    const c = autoCtx;
+    if (c && opts.field) { k.dataset.field = opts.field; k.dataset.dev = c.id; }
+    const a = c?.auto && opts.field && L.kindParams(c.kind).some((p) => p.field === opts.field) ? { key: L.devKey(c.id, opts.field) } : null;
     if (a) {
       const t = autoCtx.track;
       k.dataset.map = `track:${t.lane}:${a.key}`; // MIDI mapping (midimap.js)
@@ -315,14 +317,11 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (!t.ret) out.push(name);
 
     padEls = null;
+    grMeter = null;
+    const kit = chainKit(t);
     // The MIDI effects, before the instrument.
     if (t.instrument && !t.ret && !t.group) {
-      const liveMidi = (key, k, v) => {
-        const next = { ...t, [key]: { ...t[key], [k]: v } };
-        engine.fx(t.lane, { ...next, midifx: L.midiFxFloats(next, L.clipScaleOf(song.world, song.roomId, t.lane)) });
-      };
-      const withAuto = (key, fn) => { autoCtx = { track: t, device: key }; try { return fn(); } finally { autoCtx = null; } };
-      out.push(...midiFxCards(t, { h, param, device, toggle, withAuto }, liveMidi, commit, change));
+      out.push(...midiFxCards(t, { h, param, device, toggle, withAuto: kit.withAuto, controls: (el, d) => kit.controls(el, d, null) }, kit.live, kit.commit));
     }
     if (t.instrument && !t.plugins.some((p) => p.slot === -1)) {
       if (t.instrumentKind === 'sampler') out.push(samplerDevice(t));
@@ -331,36 +330,24 @@ export function createDevices({ root, song, engine, change, ui }) {
       else out.push(synthDevice(t));
     }
 
-    // The chain, in the order it runs: drag a device's title to move it, × takes it out.
-    grMeter = null;
-    const make = {
-      plugins: () => pluginsDevice(t),
-      eq: () => eqDevice(t.eq, t.color, (k, v) => live('eq', k, v), (label, k, v) => commit(label, 'eq', k, v)),
-      comp: () => {
-        const comp = compDevice('Compressor', t.comp, (k, v) => live('comp', k, v), (label, k, v) => commit(label, 'comp', k, v));
-        grMeter = comp.gr;
-        comp.el.querySelector('.params').append(sidechainSelect(t, 'comp'));
-        return comp.el;
-      },
-      saturator: () => saturatorDevice(t.saturator, (k, v) => live('saturator', k, v), (label, k, v) => commit(label, 'saturator', k, v)),
-      gate: () => {
-        const el = gateDevice(t.gate, (k, v) => live('gate', k, v), (label, k, v) => commit(label, 'gate', k, v));
-        el.querySelector('.params').append(sidechainSelect(t, 'gate'));
-        return el;
-      },
-      utility: () => utilityDevice(t.utility, (k, v) => live('utility', k, v), (label, k, v) => commit(label, 'utility', k, v)),
-      ...Object.fromEntries(Object.entries(EFFECT_CARDS).map(([key, card]) => [key, () => card(t[key], (k, v) => live(key, k, v), (label, k, v) => commit(label, key, k, v), t)])),
-    };
-    const chain = t.chain.map((key) => {
-      // A return's settings aren't automated (yet): its knobs are plain.
-      autoCtx = t.ret ? null : { track: t, device: key };
-      const el = make[key]();
-      autoCtx = null;
-      el.dataset.device = key;
-      chainControls(t, el, key);
-      return el;
-    });
-    out.push(...chain, addDeviceButton(t));
+    // The audio devices, in the order they run: drag a device's title to move it (into a rack's
+    // chain too), Ctrl+D duplicates the one clicked, × takes it out. The plug-ins' card sits
+    // where the first plug-in runs (at the end while there is none).
+    const audio = t.devices.filter((d) => !L.isMidiKind(d.kind));
+    const firstPlug = audio.find((d) => d.kind === 'plugin');
+    const audioAt = out.length;
+    for (const d of audio) {
+      if (d.kind === 'plugin') {
+        if (d !== firstPlug) continue;
+        const el = pluginsDevice(t);
+        el.dataset.device = d.id;
+        el.dataset.kind = 'plugin';
+        kit.controls(el, d, null);
+        out.push(el);
+      } else out.push(kit.card(d, null));
+    }
+    if (!firstPlug) out.splice(audioAt, 0, pluginsDevice(t));
+    out.push(addDeviceButton(t, null));
 
     // One knob per return it can feed (a return feeds only those after it), each after the
     // fader or, with Pre, before it.
@@ -436,95 +423,270 @@ export function createDevices({ root, song, engine, change, ui }) {
   }
 
   // Saves the device's (or instrument's) settings as a preset in the browser (browser.js).
-  function saveButton(kind, lane) {
+  function saveButton(kind, lane, id = null) {
     const b = h('button', 'dev-btn dev-save', 'Save');
     b.title = 'Save these settings as a preset (in the browser, Ctrl+Alt+B)';
     b.onpointerdown = (e) => e.stopPropagation();
-    b.onclick = (e) => { e.stopPropagation(); window.dispatchEvent(new CustomEvent('ripple:save-preset', { detail: { kind, lane } })); };
+    b.onclick = (e) => { e.stopPropagation(); window.dispatchEvent(new CustomEvent('ripple:save-preset', { detail: { kind, lane, id } })); };
     return b;
   }
 
-  // A device's place in its track's chain: its title drags it along the chain, × removes it.
-  function chainControls(t, el, key) {
+  // ---- The chain's devices (core/lite.js devices[]) ----
+
+  // What builds and edits one owner's devices: card(d, into) a device's card (a rack's with its
+  // chains), controls(el, d, into) its head's drag, save and remove, live/commit a setting of
+  // one device by id, withAuto(d, fn) builds fn's knobs as d's (automation, MIDI mapping).
+  function chainKit(t) {
+    const auto = !t.ret && !t.master;
+    const with_ = (devices) => song.withMidiFx({ ...t, devices });
+    const sound = (devices) => (t.master ? engine.devices(0xffff, devices) : engine.fx(t.lane, with_(devices)));
+    const kit = {
+      live: (id, k, v) => sound(L.mapDevices(t.devices, (d) => (d.id === id ? { ...d, [k]: v } : d))),
+      commit: (label, id, k, v) => change(label, (w, r) => L.setDevice(w, r, t.lane, id, { [k]: v })),
+      withAuto: (d, fn) => { const was = autoCtx; autoCtx = { track: t, id: d.id, kind: d.kind, auto }; try { return fn(); } finally { autoCtx = was; } },
+      controls: (el, d, into) => chainControls(t, el, d, into),
+      card: (d, into) => {
+        const lv = (k, v) => kit.live(d.id, k, v), cm = (label, k, v) => kit.commit(label, d.id, k, v);
+        const el = d.kind === 'rack' ? rackCard(t, d, kit) : kit.withAuto(d, () => {
+          switch (d.kind) {
+            case 'eq': return eqDevice(d, t.color, lv, cm);
+            case 'comp': {
+              const comp = compDevice('Compressor', d, lv, cm);
+              grMeter ||= comp.gr;
+              if (!t.master) comp.el.querySelector('.params').append(sidechainSelect(t, 'comp'));
+              return comp.el;
+            }
+            case 'saturator': return saturatorDevice(d, lv, cm);
+            case 'gate': {
+              const el = gateDevice(d, lv, cm);
+              if (!t.master) el.querySelector('.params').append(sidechainSelect(t, 'gate'));
+              return el;
+            }
+            case 'utility': return utilityDevice(d, lv, cm);
+            default: return EFFECT_CARDS[d.kind] ? EFFECT_CARDS[d.kind](d, lv, cm, t) : genericCard(d, lv, cm);
+          }
+        });
+        const title = el.querySelector('.dev-head .dev-title');
+        if (title && d.kind !== 'rack') title.textContent = L.deviceName(d);
+        el.dataset.device = d.id;
+        el.dataset.kind = d.kind;
+        kit.controls(el, d, into);
+        return el;
+      },
+    };
+    return kit;
+  }
+
+  // A kind without a card of its own (one just registered in core/lite.js DEVICE_KINDS): a knob
+  // per parameter it lists.
+  function genericCard(d, live, commit) {
+    const el = device(L.deviceName(d), `generic ${d.kind}`, d.on, () => commit(`${L.deviceName(d)} on/off`, 'on', !d.on));
+    const row = h('div', 'params');
+    for (const p of L.kindParams(d.kind)) {
+      const span = p.max - p.min;
+      row.append(param(p.name.replace(new RegExp(`^${L.DEVICE_KINDS[d.kind].name} `), ''), {
+        get: () => d[p.field] ?? p.min, set: (v) => live(p.field, v), commit: (v) => commit(L.deviceName(d), p.field, v),
+        min: p.min, max: p.max, step: span / 400, log: !!p.log, reset: d[p.field] ?? p.min, field: p.field,
+        show: (v) => `${Math.abs(v) >= 100 ? Math.round(v) : v.toFixed(2)}${p.unit ? ` ${p.unit}` : ''}`,
+      }));
+    }
+    el.append(row);
+    return el;
+  }
+
+  // The device last clicked (Ctrl+D duplicates it, Delete takes it out): { lane, id }.
+  root.addEventListener('pointerdown', (e) => {
+    const el = e.target.closest?.('.device[data-device]');
+    const lane = ui.master ? L.MASTER_LANE : ui.ret != null ? L.RETURN_LANE + ui.ret : ui.lane;
+    ui.device = el && el.dataset.kind !== 'plugin' && !el.classList.contains('plugins') ? { lane, id: el.dataset.device } : null;
+    root.querySelectorAll('.device.picked').forEach((x) => x.classList.remove('picked'));
+    if (ui.device) el.classList.add('picked');
+  }, true);
+  window.addEventListener('pointerdown', (e) => { if (!root.contains(e.target)) { ui.device = null; root.querySelectorAll('.device.picked').forEach((x) => x.classList.remove('picked')); } }, true);
+
+  // A device's place in its chain: its title drags it (along the chain, or into a rack's chain),
+  // Save keeps its settings as a preset, × takes it out.
+  function chainControls(t, el, d, into) {
     const head = el.querySelector('.dev-head');
-    if (key !== 'plugins' && L.DEVICE_SETTINGS[key]) head.append(saveButton(key, t.lane));
+    const plug = d.kind === 'plugin';
+    if (!plug) head.append(saveButton(d.kind, t.lane, d.id));
     const title = head.querySelector('.dev-title');
     title.classList.add('grab');
-    title.title = 'Drag to move this device along the chain';
+    title.title = 'Drag to move this device along the chain (or into a rack’s chain)';
     title.onpointerdown = (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
-      const devs = [...root.querySelectorAll('.device[data-device]')];
-      const from = devs.indexOf(el);
-      let to = from;
-      const mark = h('div', 'chain-mark');
       el.classList.add('moving');
-      const place = (x) => {
-        // The gap nearest the pointer, between devices of this chain.
+      const mark = h('div', 'chain-mark');
+      let drop = null; // { list: the container, before: the device element or null (the end) }
+      const place = (x, y) => {
+        // The chain under the pointer (a rack's, or the top), and the gap in it nearest x.
+        const under = document.elementFromPoint(x, y);
+        const box = under?.closest?.('.rack-chain-devices') || root;
+        if (box !== root && (el.contains(box) || plug || L.isMidiKind(d.kind))) { mark.remove(); drop = null; return; }
+        const devs = [...box.children].filter((c) => c.matches('.device[data-device]') && L.isMidiKind(c.dataset.kind) === L.isMidiKind(d.kind));
+        if (!devs.length) { drop = { box, before: null }; mark.remove(); return; }
         let best = 0, bestD = Infinity;
-        devs.forEach((d, i) => {
-          const r = d.getBoundingClientRect();
+        devs.forEach((c, i) => {
+          const r = c.getBoundingClientRect();
           for (const [gap, gx] of [[i, r.left], [i + 1, r.right]]) {
             const dist = Math.abs(x - gx);
             if (dist < bestD) { bestD = dist; best = gap; }
           }
         });
-        to = best > from ? best - 1 : best;
+        drop = { box, before: devs[best] || null, after: devs[devs.length - 1] };
         const ref = devs[best] || devs[devs.length - 1];
         const r = ref.getBoundingClientRect(), pr = root.getBoundingClientRect();
         mark.style.left = `${(best < devs.length ? r.left - 4 : r.right + 2) - pr.left + root.scrollLeft}px`;
         if (!mark.isConnected) root.append(mark);
       };
-      const move = (ev) => place(ev.clientX);
+      const move = (ev) => place(ev.clientX, ev.clientY);
       const up = () => {
         window.removeEventListener('pointermove', move);
         window.removeEventListener('pointerup', up);
         mark.remove();
         el.classList.remove('moving');
-        if (to !== from) change('Move device', (w, r) => L.moveDevice(w, r, t.lane, key, to));
+        if (!drop || drop.before === el) return;
+        const target = drop.box === root ? null : { rack: drop.box.dataset.rack, chain: Number(drop.box.dataset.chain) };
+        const list = target ? L.findDevice(t.devices, target.rack).chains[target.chain].devices : t.devices;
+        let index = drop.before ? list.findIndex((x) => x.id === drop.before.dataset.device) : drop.after ? list.findIndex((x) => x.id === drop.after.dataset.device) + 1 : list.length;
+        const from = list.findIndex((x) => x.id === d.id);
+        if (from >= 0 && from < index) index--;
+        if (from === index && (target?.rack ?? null) === (into?.rack ?? null) && (target?.chain ?? 0) === (into?.chain ?? 0)) return;
+        change('Move device', (w, r) => L.placeDevice(w, r, t.lane, d.id, index, target));
       };
       window.addEventListener('pointermove', move);
       window.addEventListener('pointerup', up);
     };
-    if (key !== 'plugins') {
+    if (!plug) {
       const x = h('button', 'dev-btn dev-remove', '×');
-      x.title = `Remove the ${L.DEVICES.find((d) => d.key === key).name.toLowerCase()} from this ${t.ret ? 'return' : 'track'}`;
-      x.onclick = (e) => { e.stopPropagation(); change('Remove device', (w, r) => L.removeDevice(w, r, t.lane, key)); };
+      x.title = `Remove the ${L.deviceName(d).toLowerCase()} from this ${t.master ? 'master' : t.ret ? 'return' : 'track'}`;
+      x.onclick = (e) => { e.stopPropagation(); change('Remove device', (w, r) => L.deleteDevice(w, r, t.lane, d.id)); };
       head.append(x);
     }
   }
 
-  // "+": the devices this track doesn't have yet.
-  let adding = false;
-  function addDeviceButton(t) {
+  // "+": any device, any number of times (into a rack's chain: `into`), or an Audio Effect Rack.
+  let adding = null; // the "+" whose menu is open: 'top' or `${rack}:${chain}`
+  function addDeviceButton(t, into) {
     const box = h('div', 'add-device');
-    const missing = L.DEVICES.filter((d) => !t.chain.includes(d.key));
-    // An instrument track takes MIDI effects too (they go before its instrument).
-    const midiMissing = t.instrument && !t.ret && !t.group ? L.MIDI_FX.filter((d) => !t.midiChain.includes(d.key)) : [];
-    if (!missing.length && !midiMissing.length) return box;
+    const here = into ? `${into.rack}:${into.chain}` : 'top';
     const b = h('button', 'dev-btn add-device-btn', '+');
-    b.title = 'Add a device to this track';
-    b.onclick = (e) => { e.stopPropagation(); adding = !adding; render(); };
+    b.title = into ? 'Add a device to this chain' : `Add a device to this ${t.master ? 'master' : t.ret ? 'return' : 'track'}`;
+    b.onclick = (e) => { e.stopPropagation(); adding = adding === here ? null : here; render(); };
     box.append(b);
-    if (adding) {
+    if (adding === here) {
       const menu = h('div', 'add-device-menu');
-      for (const d of missing) {
-        const c = h('button', 'plug-choice', d.name);
-        c.dataset.add = d.key;
-        c.onclick = (e) => { e.stopPropagation(); adding = false; change(`Add ${d.name}`, (w, r) => L.addDevice(w, r, t.lane, d.key)); };
+      const add = (kind, name, data) => {
+        const c = h('button', 'plug-choice', name);
+        Object.assign(c.dataset, data);
+        c.onclick = (e) => { e.stopPropagation(); adding = null; change(`Add ${name}`, (w, r) => L.insertDevice(w, r, t.lane, kind, { into })?.track); };
         menu.append(c);
-      }
-      if (midiMissing.length) menu.append(h('small', 'dev-note', 'MIDI effects'));
-      for (const d of midiMissing) {
-        const c = h('button', 'plug-choice', d.name);
-        c.dataset.addMidi = d.key;
-        c.onclick = (e) => { e.stopPropagation(); adding = false; change(`Add ${d.name}`, (w, r) => L.addMidiFx(w, r, t.lane, d.key)); };
-        menu.append(c);
+      };
+      for (const k of L.AUDIO_KINDS) add(k, L.DEVICE_KINDS[k].name, { add: k });
+      add('rack', 'Audio Effect Rack', { add: 'rack' });
+      // An instrument track takes MIDI effects too (they go before its instrument).
+      if (!into && t.instrument && !t.ret && !t.group && !t.master) {
+        menu.append(h('small', 'dev-note', 'MIDI effects'));
+        for (const k of L.MIDI_KINDS) add(k, L.DEVICE_KINDS[k].name, { addMidi: k });
       }
       box.append(menu);
     }
     return box;
+  }
+
+  // An Audio Effect Rack: its chains side by side in parallel (each with volume, pan, mute, solo
+  // and its own devices), summed; eight macros, each moving any parameters inside between a min
+  // and a max (Map: click the macro's Map, then the knobs it should move).
+  let mapping = null; // { lane, rack, macro } while a macro's Map is on
+  function rackCard(t, r, kit) {
+    const el = device(r.name, 'rack', r.on, () => change('Rack on/off', (w, rr) => L.setDevice(w, rr, t.lane, r.id, { on: !r.on })));
+    // Macros.
+    const macros = h('div', 'params rack-macros');
+    r.macros.forEach((m, i) => {
+      const set = (v) => r.macros.map((x, j) => (j === i ? { ...x, value: v } : x));
+      const cell = h('div', 'rack-macro');
+      const box = kit.withAuto(r, () => param(m.name, {
+        get: () => m.value, set: (v) => kit.live(r.id, 'macros', set(v)), commit: (v) => change(m.name, (w, rr) => L.setMacro(w, rr, t.lane, r.id, i, { value: v })),
+        min: 0, max: 1, step: 0.005, reset: 0, show: (v) => `${Math.round(v * 100)}%`, field: `macro${i}`,
+      }));
+      box.querySelector('.knob').dataset.macro = i;
+      const on = mapping && mapping.rack === r.id && mapping.macro === i;
+      const map = h('button', `toggle macro-map${on ? ' on' : ''}${m.maps.length ? ' mapped' : ''}`, m.maps.length ? `Map ${m.maps.length}` : 'Map');
+      map.title = on ? 'Click knobs inside the rack to map them to this macro; click Map again when done' : `Map this macro to parameters inside the rack${m.maps.length ? ` (moves ${m.maps.map((p) => L.autoName(t, L.devKey(p.device, p.field))).join(', ')})` : ''}`;
+      map.dataset.macroMap = i;
+      map.onpointerdown = (e) => e.stopPropagation();
+      map.onclick = (e) => { e.stopPropagation(); mapping = on ? null : { lane: t.lane, rack: r.id, macro: i }; render(); };
+      cell.append(box, map);
+      macros.append(cell);
+    });
+    el.append(macros);
+    // Chains, side by side.
+    const chains = h('div', 'rack-chains');
+    r.chains.forEach((c, ci) => {
+      const row = h('div', 'rack-chain');
+      row.dataset.chain = ci;
+      const head = h('div', 'rack-chain-head');
+      const set = (changes) => change('Rack chain', (w, rr) => L.setRackChain(w, rr, t.lane, r.id, ci, changes));
+      const chainsWith = (changes) => r.chains.map((x, j) => (j === ci ? { ...x, ...changes } : x));
+      head.append(h('span', 'rack-chain-name', c.name));
+      head.append(param('Vol', {
+        get: () => L.toDb(Math.max(1e-4, c.volume)), set: (v) => kit.live(r.id, 'chains', chainsWith({ volume: L.fromDb(v) })), commit: (v) => set({ volume: L.fromDb(v) }),
+        min: -70, max: 6, step: 0.1, reset: 0, show: (v) => (v <= -70 ? '-inf' : db(v)),
+      }));
+      head.append(param('Pan', {
+        get: () => c.pan, set: (v) => kit.live(r.id, 'chains', chainsWith({ pan: v })), commit: (v) => set({ pan: v }),
+        min: -1, max: 1, step: 0.01, reset: 0, show: (v) => (Math.abs(v) < 0.005 ? 'C' : `${Math.round(Math.abs(v) * 50)}${v < 0 ? 'L' : 'R'}`),
+      }));
+      const mute = toggle('M', !c.mute, c.mute ? 'This chain is muted: click to hear it' : 'Mute this chain', () => set({ mute: !c.mute }));
+      mute.classList.add('text', 'rack-mute');
+      const solo = toggle('S', c.solo, 'Solo this chain (only soloed chains are heard)', () => set({ solo: !c.solo }));
+      solo.classList.add('text', 'rack-solo');
+      head.append(mute, solo);
+      if (r.chains.length > 1) {
+        const x = h('button', 'dev-btn rack-chain-remove', '×');
+        x.title = `Remove ${c.name} and its devices`;
+        x.onclick = (e) => { e.stopPropagation(); change('Remove chain', (w, rr) => L.removeRackChain(w, rr, t.lane, r.id, ci)); };
+        head.append(x);
+      }
+      const devs = h('div', 'rack-chain-devices');
+      devs.dataset.rack = r.id;
+      devs.dataset.chain = ci;
+      for (const d of c.devices) devs.append(kit.card(d, { rack: r.id, chain: ci }));
+      devs.append(addDeviceButton(t, { rack: r.id, chain: ci }));
+      row.append(head, devs);
+      chains.append(row);
+    });
+    if (r.chains.length < L.RACK_CHAINS) {
+      const add = h('button', 'dev-btn rack-add-chain', '+ Chain');
+      add.title = 'Add a chain that runs beside the others (up to eight)';
+      add.onclick = (e) => { e.stopPropagation(); change('Add chain', (w, rr) => L.addRackChain(w, rr, t.lane, r.id)); };
+      chains.append(add);
+    }
+    el.append(chains);
+    // While mapping: a click on a knob inside maps it to the macro (again: unmaps it).
+    if (mapping?.rack === r.id) {
+      el.classList.add('mapping');
+      chains.addEventListener('pointerdown', (e) => {
+        const k = e.target.closest?.('.knob[data-field][data-dev]');
+        if (!k) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const m = r.macros[mapping.macro];
+        const has = m.maps.some((p) => p.device === k.dataset.dev && p.field === k.dataset.field);
+        const macro = mapping.macro;
+        change(has ? 'Unmap macro' : 'Map macro', (w, rr) => (has ? L.unmapMacro(w, rr, t.lane, r.id, macro, k.dataset.dev, k.dataset.field) : L.mapMacro(w, rr, t.lane, r.id, macro, k.dataset.dev, k.dataset.field)));
+      }, true);
+    }
+    // Parameters a macro moves show it.
+    for (const [mi, m] of r.macros.entries()) {
+      for (const p of m.maps) {
+        const k = chains.querySelector(`.device[data-device="${CSS.escape(p.device)}"] .knob[data-field="${CSS.escape(p.field)}"]`);
+        if (k) { k.classList.add('macro-mapped'); k.title = `${m.name} moves this (${p.min} to ${p.max})`; k.dataset.mappedBy = mi; }
+      }
+    }
+    return el;
   }
 
   // ---- Saturator, gate, utility ----
@@ -1858,33 +2020,24 @@ export function createDevices({ root, song, engine, change, ui }) {
 
   function masterDevices() {
     const m = L.masterOf(song.room);
-    const live = (part, k, v) => engine.masterFx({ ...m, [part]: { ...m[part], [k]: v } });
-    const commit = (part) => (label, k, v) => change(label, (w, r) => L.setMaster(w, r, { [part]: { [k]: v } }));
     const out = [];
     const name = h('div', 'dev-track master');
     name.append(h('span', 'name', 'Master'));
-    name.title = 'The master chain: EQ, glue compressor, limiter, then the master fader (top right). Ctrl+M, or pick a track to go back.';
+    name.title = 'The master chain: its devices in order (an EQ, a glue compressor and a limiter to start with), then the master fader (top right). Ctrl+M, or pick a track to go back.';
     out.push(name);
-    out.push(eqDevice(m.eq, '#46d1e0', (k, v) => live('eq', k, v), commit('eq')));
-    const glue = compDevice('Glue compressor', m.comp, (k, v) => live('comp', k, v), commit('comp'));
-    masterGr = glue.gr;
-    out.push(glue.el);
-
-    const lim = device('Limiter', 'limiter', m.limiter.on, () => commit('limiter')('Limiter on/off', 'on', !m.limiter.on));
-    const lp = (label, k, o) => param(label, { get: () => m.limiter[k], set: (v) => live('limiter', k, v), commit: (v) => commit('limiter')('Limiter', k, v), ...o });
-    const lrow = h('div', 'params');
-    lrow.append(
-      lp('Gain', 'gain', { min: 0, max: 24, step: 0.05, reset: 0, show: db }),
-      lp('Ceiling', 'ceiling', { min: -12, max: 0, step: 0.02, reset: -1, show: db }),
-      lp('Release', 'release', { min: 1, max: 1000, step: 0.03, reset: 100, show: ms, log: true }),
-    );
-    lim.append(lrow);
-    const lgr = h('div', 'gr');
-    lgr.title = 'Gain reduction';
-    lgr.append(h('i'));
-    lim.append(lgr);
-    limiterGr = lgr.firstChild;
-    out.push(lim);
+    // The master's devices: any kind, any number of times, in any order (EQ, glue compressor
+    // and limiter to start with).
+    const kit = chainKit(m);
+    grMeter = null;
+    for (const d of m.devices) {
+      if (d.kind === 'plugin') continue;
+      const el = kit.card(d, null);
+      if (d.kind === 'comp' && !masterGr) masterGr = el.querySelector('.gr i');
+      if (d.kind === 'limiter' && !limiterGr) limiterGr = el.querySelector('.gr i');
+      out.push(el);
+    }
+    grMeter = null;
+    out.push(addDeviceButton(m, null));
 
     const loud = device('Loudness', 'loudness');
     const reset = h('button', 'dev-btn', 'Reset');

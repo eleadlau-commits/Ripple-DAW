@@ -90,12 +90,13 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     add({ id: 'inst-vst', name: 'VST3 Instruments', kind: 'folder', parent: 'instruments', children: [], unsearchable: true });
 
     add({ id: 'fx', name: 'Audio Effects', kind: 'cat', parent: null, children: [], unsearchable: true });
-    for (const d of L.DEVICES) if (d.key !== 'plugins') add({ id: `dev-${d.key}`, name: d.name, kind: 'device', device: d.key, parent: 'fx', children: [], tags: 'audio effect device' });
+    // Every audio kind of the chain (core/lite.js DEVICE_KINDS), then the Audio Effect Rack.
+    for (const k of [...L.AUDIO_KINDS, 'rack']) add({ id: `dev-${k}`, name: L.DEVICE_KINDS[k].name, kind: 'device', device: k, parent: 'fx', children: [], tags: k === 'rack' ? 'audio effect rack chains macros' : 'audio effect device' });
     add({ id: 'fx-vst', name: 'VST3 Effects', kind: 'folder', parent: 'fx', children: [], unsearchable: true });
 
     // MIDI effects go before an instrument track's instrument (core/lite.js MIDI_FX).
     add({ id: 'midifx', name: 'MIDI Effects', kind: 'cat', parent: null, children: [], unsearchable: true });
-    for (const d of L.MIDI_FX) add({ id: `mfx-${d.key}`, name: d.name, kind: 'midifx', device: d.key, parent: 'midifx', tags: 'midi effect device' });
+    for (const d of L.MIDI_FX) add({ id: `mfx-${d.key}`, name: d.name, kind: 'midifx', device: d.key, parent: 'midifx', children: [], tags: 'midi effect device' });
 
     add({ id: 'plugins', name: 'Plug-ins', kind: 'cat', parent: null, children: [], unsearchable: true });
     add({ id: 'plug-inst', name: 'Instruments', kind: 'folder', parent: 'plugins', children: [], unsearchable: true });
@@ -121,7 +122,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   }
 
   // The user's presets under their device (or instrument).
-  const presetFolder = (kind) => (INSTRUMENTS.includes(kind) ? `inst-${kind}` : `dev-${kind}`);
+  const presetFolder = (kind) => (INSTRUMENTS.includes(kind) ? `inst-${kind}` : L.isMidiKind(kind) ? `mfx-${kind}` : `dev-${kind}`);
   function fillPresets() {
     for (const n of [...tree.nodes.values()]) if (n.user && n.kind === 'preset') tree.remove(n.id);
     for (const r of [...userPresets.values()].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -377,7 +378,6 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
         const lane = target.lane;
         const t = L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : ui.tracks[lane];
         if (!t) return false;
-        if (t.chain.includes(n.device)) { toast(`${t.name} has a ${n.name} already`); return false; }
         await change(`Add ${n.name}`, (w, r) => L.addDevice(w, r, lane, n.device));
         return true;
       }
@@ -385,7 +385,6 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
         const lane = target.lane;
         const t = ui.tracks[lane];
         if (!t || L.isReturnLane(lane) || t.group) { toast('MIDI effects go on an instrument track'); return false; }
-        if (t.midiChain.includes(n.device)) { toast(`${t.name} has a ${n.name} already`); return false; }
         await change(`Add ${n.name}`, (w, r) => {
           if (!t.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
           return L.addMidiFx(w, r, lane, n.device);
@@ -511,12 +510,12 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   // ---- Saving presets and clips ----
 
   // Saves a track's device or instrument as a user preset and shows it, named, ready to rename.
-  async function savePreset(kind, lane = chainLane()) {
-    const t = L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : ui.tracks[lane];
+  async function savePreset(kind, lane = chainLane(), deviceId = null) {
+    const t = lane === L.MASTER_LANE ? L.masterOf(song.room) : L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : ui.tracks[lane];
     if (!t) return null;
     const n = [...userPresets.values()].filter((r) => r.kind === kind).length + 1;
     let p;
-    try { p = capture(t, kind, `${KIND_NAMES[kind]} ${n}`, song.files); } catch (e) { toast(e.message); return null; }
+    try { p = capture(t, kind, `${KIND_NAMES[kind]} ${n}`, song.files, deviceId); } catch (e) { toast(e.message); return null; }
     const rec = { key: M.newId('p'), ...p, saved: Date.now() };
     await lib.put('presets', rec);
     userPresets.set(rec.key, rec);

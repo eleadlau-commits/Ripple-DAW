@@ -1286,6 +1286,133 @@ fn process_never_allocates_or_frees() {
                 },
             });
         }
+        // Free device chains: devices put in and taken out of slots, new settings, orders with
+        // racks and plug-in inserts, macros, automation by instance, MIDI effects, the master.
+        if round % 7 == 0 {
+            use ripple_engine::chain::{
+                MacroMap, Order, RackLayout, INSERT_BASE, RACK, RACK_FLOATS,
+            };
+            let k = (round / 7) as usize;
+            let util = [1.0, -3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            for (track, slot, code) in [
+                (1, k % 5, [1u16, 2, 6, 7, 11, 13, 14][k % 7]),
+                (6, 4, 32 + (k % 6) as u16),
+            ] {
+                let device = (k % 4 != 3).then(|| ctl.device(code, k % 3 != 1, &[]).unwrap());
+                ctl.send(Command::SetDevice {
+                    track,
+                    slot,
+                    device,
+                })
+                .unwrap();
+            }
+            let rack = ctl.device(RACK, true, &[0.5; RACK_FLOATS]);
+            ctl.send(Command::SetDevice {
+                track: 1,
+                slot: 10,
+                device: rack,
+            })
+            .unwrap();
+            for s in 11..13 {
+                let d = ctl.device(5, true, &util);
+                ctl.send(Command::SetDevice {
+                    track: 1,
+                    slot: s,
+                    device: d,
+                })
+                .unwrap();
+            }
+            let mut layout = RackLayout {
+                count: 2,
+                map_count: 2,
+                ..Default::default()
+            };
+            layout.chains[0] = Order::new(&[11, INSERT_BASE]);
+            layout.chains[1] = Order::new(&[12, 10]); // itself: never reached
+            layout.maps[0] = MacroMap {
+                macro_index: 0,
+                target: 11,
+                param: 1,
+                min: -12.0,
+                max: 0.0,
+                log: false,
+            };
+            layout.maps[1] = MacroMap {
+                macro_index: 1,
+                target: INSERT_BASE,
+                param: 2,
+                min: 0.0,
+                max: 1.0,
+                log: false,
+            };
+            ctl.send(Command::SetRackLayout {
+                track: 1,
+                slot: 10,
+                layout: Box::new(layout),
+            })
+            .unwrap();
+            ctl.send(Command::SetDeviceParams {
+                track: 1,
+                slot: 11,
+                params: Box::new(ripple_engine::chain::DeviceParams::new(
+                    k.is_multiple_of(2),
+                    &util,
+                )),
+            })
+            .unwrap();
+            ctl.send(Command::SetDeviceOrder {
+                track: 1,
+                order: Order::new(&[0, 1, 2, 10, 3, 4, INSERT_BASE + 1]),
+            })
+            .unwrap();
+            ctl.send(Command::SetDeviceOrder {
+                track: 6,
+                order: Order::new(&[4]),
+            })
+            .unwrap();
+            ctl.send(Command::SetAutomation {
+                track: 1,
+                param: Param::Unit { slot: 10, index: 0 },
+                envelope: (k % 3 != 2)
+                    .then(|| Arc::new(Envelope::new(vec![(0, 0.0), (9000, 1.0)]))),
+            })
+            .unwrap();
+            ctl.send(Command::SetAutomation {
+                track: 1,
+                param: Param::Unit {
+                    slot: (k % 5) as u16,
+                    index: 1,
+                },
+                envelope: Some(Arc::new(Envelope::new(vec![(0, 0.0), (5000, 1.0)]))),
+            })
+            .unwrap();
+            let d = ctl.device(13, true, &[1.0, 6.0, -1.0, 50.0]);
+            ctl.send(Command::SetDevice {
+                track: ripple_engine::MASTER_TRACK,
+                slot: 0,
+                device: d,
+            })
+            .unwrap();
+            ctl.send(Command::SetDeviceOrder {
+                track: ripple_engine::MASTER_TRACK,
+                order: Order::new(&[0, 1]),
+            })
+            .unwrap();
+            // Refused: a slot past the pool, a layout on a slot without a rack.
+            let d = ctl.device(5, true, &util);
+            ctl.send(Command::SetDevice {
+                track: 1,
+                slot: 999,
+                device: d,
+            })
+            .unwrap();
+            ctl.send(Command::SetRackLayout {
+                track: 1,
+                slot: 31,
+                layout: Box::default(),
+            })
+            .unwrap();
+        }
         // Odd block sizes, including one larger than max_block.
         let n = [128, 64, 512, 1, 333][round as usize % 5];
         let inp = Input {

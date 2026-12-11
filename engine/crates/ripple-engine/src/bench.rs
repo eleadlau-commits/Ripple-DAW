@@ -38,11 +38,29 @@ pub fn run(tracks: usize, clips: usize, block: usize, blocks: usize) -> Report {
 /// As [`run`]; with `effects`, every track also has its EQ (all four bands) and compressor on
 /// and sends to both returns, so the reverb and the delay run too.
 pub fn run_with(tracks: usize, clips: usize, block: usize, blocks: usize, effects: bool) -> Report {
+    run_chain(tracks, clips, block, blocks, effects, false)
+}
+
+/// The same with the EQ and compressor as devices of each track's free chain
+/// ([`crate::chain`]), the way the page sends every chain: what the free chains cost against
+/// the fixed devices.
+pub fn run_free(tracks: usize, clips: usize, block: usize, blocks: usize) -> Report {
+    run_chain(tracks, clips, block, blocks, true, true)
+}
+
+fn run_chain(
+    tracks: usize,
+    clips: usize,
+    block: usize,
+    blocks: usize,
+    effects: bool,
+    free: bool,
+) -> Report {
     let (mut engine, mut ctl) = new(Config {
         max_block: block,
         tracks,
         clips_per_track: clips,
-        queue: tracks * (clips + 5) + 16,
+        queue: tracks * (clips + 8) + 16,
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
@@ -87,8 +105,36 @@ pub fn run_with(tracks: usize, clips: usize, block: usize, blocks: usize, effect
                 threshold_db: -30.0,
                 ..Default::default()
             };
-            ctl.send(Command::SetTrackEq { track: t, eq }).unwrap();
-            ctl.send(Command::SetTrackComp { track: t, comp }).unwrap();
+            if free {
+                // The same settings as the kinds' numbers (core/lite.js DEVICE_KINDS layouts).
+                let eq = [1.0, 40.0, 120.0, 2.0, 1000.0, -3.0, 0.9, 8000.0, 1.5];
+                let comp = [
+                    1.0,
+                    comp.threshold_db,
+                    comp.ratio,
+                    comp.attack_ms,
+                    comp.release_ms,
+                    comp.knee_db,
+                    comp.makeup_db,
+                ];
+                for (slot, code, floats) in [(0, 1, &eq[..]), (1, 2, &comp[..])] {
+                    let device = ctl.device(code, true, floats);
+                    ctl.send(Command::SetDevice {
+                        track: t,
+                        slot,
+                        device,
+                    })
+                    .unwrap();
+                }
+                ctl.send(Command::SetDeviceOrder {
+                    track: t,
+                    order: crate::chain::Order::new(&[0, 1]),
+                })
+                .unwrap();
+            } else {
+                ctl.send(Command::SetTrackEq { track: t, eq }).unwrap();
+                ctl.send(Command::SetTrackComp { track: t, comp }).unwrap();
+            }
             for send in 0..2 {
                 let amount = 0.3;
                 ctl.send(Command::SetTrackSend {

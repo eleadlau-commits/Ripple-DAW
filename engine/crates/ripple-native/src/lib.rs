@@ -8,6 +8,7 @@
 //! never touches it.
 
 pub mod audio;
+pub mod devices;
 pub mod export;
 pub mod files;
 pub mod midi;
@@ -780,6 +781,17 @@ pub enum Msg {
     Returns {
         list: Vec<Return>,
     },
+    /// An owner's free device chain (core/lite.js devicesMessage): track, `RETURN_LANE + r` or
+    /// the master (0xffff).
+    Devices {
+        track: usize,
+        #[serde(default)]
+        units: Vec<devices::UnitJson>,
+        #[serde(default)]
+        order: Vec<f64>,
+        #[serde(default)]
+        racks: Vec<devices::RackJson>,
+    },
     Midi {
         track: usize,
         clip: u32,
@@ -1099,6 +1111,8 @@ pub struct Backend {
     /// The analyser while the page shows it: frames in, bands out.
     #[allow(clippy::type_complexity)]
     spectrum: Option<(Box<ripple_engine::master::Spectrum>, Vec<f32>, Vec<f32>)>,
+    /// The free device chains as last sent.
+    devices: devices::Devices,
 }
 
 impl Backend {
@@ -1125,6 +1139,7 @@ impl Backend {
             folders: ripple_vst3::standard_folders(),
             takes: Vec::new(),
             spectrum: None,
+            devices: Default::default(),
         };
         (b, engine)
     }
@@ -1496,6 +1511,19 @@ impl Backend {
                     notes: Arc::new(Notes::with_controls(notes, controls_of(&controls))),
                 };
                 self.send(Command::AddMidiClip { track, clip });
+            }
+            Msg::Devices {
+                track,
+                units,
+                order,
+                racks,
+            } => {
+                let mut out = Vec::new();
+                self.devices
+                    .apply(&self.ctl, track, units, order, racks, |c| out.push(c));
+                for c in out {
+                    self.send(c);
+                }
             }
             Msg::Automation {
                 track,

@@ -157,8 +157,31 @@ export class Song {
   // Grooves from the pool move the notes as the clips play.
   midiClips() { const t = this.tempo(), pool = L.groovePoolOf(this.room); return this.roomId ? L.midiClipsOf(this.world, this.roomId).map((c) => L.midiView(c, t, pool)) : []; }
   // A track with its MIDI effects as the engine's numbers (a following Scale takes its clips' key).
-  withMidiFx(t) { return t.instrument ? { ...t, midifx: L.midiFxFloats(t, L.clipScaleOf(this.world, this.roomId, t.lane)) } : t; }
+  // With devCtx, what its devices' numbers need: the clip scale a following Scale takes, and
+  // which of their parameters are automated (an automated delay time leaves the tempo).
+  withMidiFx(t) {
+    const automated = new Map();
+    for (const k of Object.keys(t.automation || {})) {
+      const d = L.devOfKey(k);
+      if (d) automated.set(d.id, (automated.get(d.id) || new Set()).add(d.field));
+    }
+    const clipScale = t.instrument ? L.clipScaleOf(this.world, this.roomId, t.lane) : null;
+    return { ...t, devCtx: { clipScale, automated }, ...(t.instrument ? { midifx: L.midiFxFloats(t, clipScale) } : {}) };
+  }
   tracks() { return this.roomId ? L.tracksOf(this.world, this.roomId) : []; }
+  // What a track's automation moves in the engine: { key, param } for its fader, pan and sends,
+  // and for each device parameter that has an envelope (its own, or a MIDI clip's), by the
+  // device's slot (engine.unitParam). The engine must have the devices first (engine.fx).
+  autoTargets(t, clips = []) {
+    const out = L.AUTOMATABLE.filter((a) => !a.device).map((a) => ({ key: a.key, param: a.param }));
+    const keys = new Set([...Object.keys(t.automation || {}), ...clips.flatMap((c) => Object.keys(c.envelopes || {}))]);
+    for (const k of keys) {
+      const d = L.devOfKey(k);
+      const param = d && this.engine.unitParam?.(t.lane, d.id, d.field);
+      if (param != null) out.push({ key: k, param });
+    }
+    return out;
+  }
   returns() { return this.room ? L.returnsOf(this.room) : []; }
   // The tracks, then the return tracks (lanes RETURN_LANE + r): everything with a device chain.
   owners() { return [...this.tracks(), ...this.returns()]; }
@@ -210,6 +233,7 @@ export class Song {
       this.engine.automation(lane, param, []);
     }
     this.autoPlaced = new Map();
+    this.engine.clearDevices?.();
     for (const key of this.plugAutoPlaced?.keys() || []) {
       const [lane, k] = key.split('|');
       const { slot, id } = L.plugOfKey(k);
@@ -573,15 +597,25 @@ export class Song {
         this.engine.wavetable(t.lane, t.wavetable, ids);
       }
       const laneMidi = midi.filter((c) => c.lane === t.lane);
-      for (const a of L.AUTOMATABLE) {
+      // Clip envelopes saved under a device's old key move the device that key names now.
+      const envMidi = laneMidi.map((c) => (c.envelopes ? { ...c, envelopes: Object.fromEntries(Object.entries(c.envelopes).map(([k, v]) => [L.resolveKey(t, k), v])) } : c));
+      for (const { key: k, param } of this.autoTargets(t, envMidi)) {
         // An envelope overridden by hand, or being written over, isn't played (autorec.js); MIDI
         // clips' envelopes take the track's place while they play.
-        const points = this.autoMuted(t.lane, a.key) ? [] : A.playedAutomation(t.automation[a.key], a.key, laneMidi, tempoNow);
-        const key = `${t.lane}:${a.param}`, sig = JSON.stringify(points);
+        const points = this.autoMuted(t.lane, k) ? [] : A.playedAutomation(t.automation[k], k, envMidi, tempoNow);
+        const key = `${t.lane}:${param}`, sig = JSON.stringify(points);
         if ((this.autoPlaced.get(key) ?? '[]') === sig) continue;
         if (points.length) this.autoPlaced.set(key, sig);
         else this.autoPlaced.delete(key);
-        this.engine.automation(t.lane, a.param, points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]));
+        this.engine.automation(t.lane, param, points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]));
+      }
+      // Devices' envelopes placed before whose device (or slot) is gone: taken off.
+      const live = new Set(this.autoTargets(t, envMidi).map((x) => `${t.lane}:${x.param}`));
+      for (const key of [...this.autoPlaced.keys()]) {
+        const [lane, param] = key.split(':').map(Number);
+        if (lane !== t.lane || param < L.UNIT_PARAMS_AT || live.has(key)) continue;
+        this.autoPlaced.delete(key);
+        this.engine.automation(lane, param, []);
       }
       // Plug-in parameters (the desktop app plays plug-ins; the browser keeps them in the song).
       if (this.engine.pluginAutomation) {
@@ -898,7 +932,7 @@ export class Song {
       const { c: _, start: at, ...rest } = e;
       clips.push({ track: c.lane, sample: index.get(k), start: at, ...rest, lane: c.lane, id: c.id });
     }
-    const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
+    const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
     // The Sampler's and the pads' samples, by their index in `samples`.
     const samplers = [], pads = [], wavetables = [], zones = [];
     for (const t of this.tracks()) {
@@ -937,10 +971,13 @@ export class Song {
     }));
     const tempo = this.tempo();
     const midiClips = this.midiClips();
-    const automation = this.tracks().flatMap((t) => L.AUTOMATABLE.map((a) => ({ a, points: A.playedAutomation(t.automation[a.key], a.key, midiClips.filter((c) => c.lane === t.lane), tempo) }))
-      .filter(({ points }) => points.length).map(({ a, points }) => ({
-        track: t.lane, param: a.param, points: points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]),
-      })));
+    const automation = this.tracks().flatMap((t) => {
+      const clips = midiClips.filter((c) => c.lane === t.lane).map((c) => (c.envelopes ? { ...c, envelopes: Object.fromEntries(Object.entries(c.envelopes).map(([k, v]) => [L.resolveKey(t, k), v])) } : c));
+      return this.autoTargets(t, clips).map(({ key, param }) => ({ param, points: A.playedAutomation(t.automation[key], key, clips, tempo) }))
+        .filter(({ points }) => points.length).map(({ param, points }) => ({
+          track: t.lane, param, points: points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]),
+        }));
+    });
     return {
       tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, master: L.masterOf(this.room).gain, masterFx: L.masterOf(this.room), returns: L.returnsOf(this.room),
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },

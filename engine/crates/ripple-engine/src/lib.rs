@@ -18,6 +18,7 @@
 //! the control side and [`Controller::take_recordings`] hands finished takes out as [`Sample`]s.
 
 pub mod bench;
+pub mod chain;
 pub mod clock;
 pub mod devices;
 mod dsp;
@@ -108,6 +109,12 @@ pub const RETURNS: usize = 8;
 /// Return `r` is addressed as track `RETURN_LANE + r` in every command that names a track
 /// (its gain, pan, mute, solo, sends, devices and plug-ins), and in [`Status`].
 pub const RETURN_LANE: usize = 0x1000;
+
+/// The master, in the commands that set a free chain ([`Command::SetDevice`] and the rest) and
+/// in [`Command::SetAutomation`] of its devices' parameters.
+pub const MASTER_TRACK: usize = 0xffff;
+/// Where [`MASTER_TRACK`] lands inside the engine.
+const MASTER_SLOT: usize = usize::MAX - 1;
 
 /// The sends that always existed (A and B): their automation codes follow pan.
 const FIRST_SENDS: usize = 2;
@@ -217,7 +224,14 @@ pub enum Param {
     Send(usize),
     /// A built-in device's parameter, in its own unit.
     Device(params::DeviceParam),
+    /// Float `index` of the device in slot `slot` of the free chain ([`chain::FreeChain`]), in
+    /// its own unit.
+    Unit { slot: u16, index: u16 },
 }
+
+/// Where the free chain's parameters start among the automation codes: slot `s`, float `i`
+/// is `UNIT_PARAMS_AT + s * chain::FLOATS + i`.
+pub const UNIT_PARAMS_AT: usize = 0x10000;
 
 /// Every automation code is below this (see [`Param::index`]).
 pub const PARAMS: usize = MORE_SENDS_AT + RETURNS - FIRST_SENDS;
@@ -236,6 +250,10 @@ impl Param {
             Param::Send(s) if s < RETURNS => Some(MORE_SENDS_AT + s - FIRST_SENDS),
             Param::Send(_) => None,
             Param::Device(p) => Some(2 + FIRST_SENDS + p.code()),
+            Param::Unit { slot, index } if (index as usize) < chain::FLOATS => {
+                Some(UNIT_PARAMS_AT + slot as usize * chain::FLOATS + index as usize)
+            }
+            Param::Unit { .. } => None,
         }
     }
 
@@ -246,6 +264,13 @@ impl Param {
             s if s < 2 + FIRST_SENDS => Some(Param::Send(s - 2)),
             s if (MORE_SENDS_AT..PARAMS).contains(&s) => {
                 Some(Param::Send(s - MORE_SENDS_AT + FIRST_SENDS))
+            }
+            u if u >= UNIT_PARAMS_AT => {
+                let k = u - UNIT_PARAMS_AT;
+                Some(Param::Unit {
+                    slot: u16::try_from(k / chain::FLOATS).ok()?,
+                    index: (k % chain::FLOATS) as u16,
+                })
             }
             d => params::DeviceParam::from_code(d - 2 - FIRST_SENDS).map(Param::Device),
         }
@@ -357,6 +382,23 @@ enum Garbage {
     /// A warped clip's warp (and the windows of one warped as it plays).
     #[allow(dead_code)]
     Warp(Box<stretch::ClipWarp>),
+    #[allow(dead_code)]
+    Device(Box<chain::Instance>),
+    #[allow(dead_code)]
+    DeviceParams(Box<chain::DeviceParams>),
+    #[allow(dead_code)]
+    Layout(Box<chain::RackLayout>),
+}
+
+impl From<chain::Freed> for Garbage {
+    fn from(f: chain::Freed) -> Self {
+        match f {
+            chain::Freed::Instance(i) => Garbage::Device(i),
+            chain::Freed::Params(p) => Garbage::DeviceParams(p),
+            chain::Freed::Layout(l) => Garbage::Layout(l),
+            chain::Freed::Envelope(e) => Garbage::Envelope(e),
+        }
+    }
 }
 
 /// What a [`NoteEvent`] is: a note, or a MIDI controller moving.
@@ -1023,6 +1065,32 @@ pub enum Command {
     SetLimiter(master::LimiterSettings),
     /// Starts the integrated loudness again (playing from stopped does too).
     ResetLoudness,
+    /// Puts a device in slot `slot` of a track's (a return's, the master's: track
+    /// [`MASTER_TRACK`]) free chain, or empties it. Make one with [`Controller::device`]. What was
+    /// there goes back to be freed.
+    SetDevice {
+        track: usize,
+        slot: usize,
+        device: Option<Box<chain::Instance>>,
+    },
+    /// New settings for the device in a slot (on, and its numbers); the box goes back.
+    SetDeviceParams {
+        track: usize,
+        slot: usize,
+        params: Box<chain::DeviceParams>,
+    },
+    /// The order the top of a free chain runs in. The first one makes the owner run its free
+    /// chain in place of its fixed devices.
+    SetDeviceOrder {
+        track: usize,
+        order: chain::Order,
+    },
+    /// A rack's chains and macro mappings; the old layout goes back.
+    SetRackLayout {
+        track: usize,
+        slot: usize,
+        layout: Box<chain::RackLayout>,
+    },
     /// Automates one of a track's parameters, or stops (`None`): while set, the envelope's
     /// value at the playhead takes the place of the set value. The old envelope goes back.
     SetAutomation {
@@ -1378,6 +1446,8 @@ pub struct Controller {
     returns: usize,
     /// Per track and return, the insert buffers handed over: 1 the Reverb's, 2 the Delay's.
     fx_memory: Vec<u8>,
+    /// What a free chain's devices are made with.
+    make: chain::MakeCtx,
 }
 
 /// A command the queue had no room for; try again after the next block.
@@ -1385,6 +1455,12 @@ pub struct Controller {
 pub struct QueueFull(pub Command);
 
 impl Controller {
+    /// A device of kind `code` ([`chain::KINDS`]) with these settings, on or bypassed, for
+    /// [`Command::SetDevice`]: made here, with its buffers. `None` for a code that is no kind.
+    pub fn device(&self, code: u16, on: bool, floats: &[f32]) -> Option<Box<chain::Instance>> {
+        chain::make(code, on, floats, &self.make)
+    }
+
     /// The sender for timed live notes (a native MIDI input on its own thread); handed out
     /// once.
     pub fn live_input(&mut self) -> Option<LiveInput> {
@@ -1469,6 +1545,9 @@ impl Controller {
     /// Where a track named in a command is inside the engine: return r (`RETURN_LANE + r`)
     /// after the tracks; a number past the tracks that isn't a return names nothing.
     fn lane(&self, track: usize) -> usize {
+        if track == MASTER_TRACK {
+            return MASTER_SLOT;
+        }
         match track.checked_sub(RETURN_LANE) {
             Some(r) if r < self.returns => self.tracks + r,
             Some(_) => usize::MAX,
@@ -1525,6 +1604,10 @@ impl Controller {
             | C::SetDrumPadSample { track, .. }
             | C::Audition { track, .. }
             | C::SetMidiFx { track, .. }
+            | C::SetDevice { track, .. }
+            | C::SetDeviceParams { track, .. }
+            | C::SetDeviceOrder { track, .. }
+            | C::SetRackLayout { track, .. }
             | C::SetAutomation { track, .. } => *track = self.lane(*track),
             _ => {}
         }
@@ -1697,6 +1780,9 @@ struct Track {
     plugin_autos: Box<[PluginAuto; PLUGIN_AUTOS]>,
     /// How many of those are in use, so a track without any skips them.
     plugin_auto_count: u32,
+    /// Its free device chain (boxed: cold until used), run in place of the fixed devices once
+    /// it has an order.
+    units: Box<chain::FreeChain>,
 }
 
 /// An arrangement audio clip as its track holds it: warped ones with their warp.
@@ -1821,6 +1907,23 @@ impl Track {
         comp_key: Option<(&[f32], &[f32])>,
         gate_key: Option<(&[f32], &[f32])>,
     ) {
+        if self.units.on {
+            let ctx = chain::Ctx {
+                clock: effects::Clock {
+                    playing: transport.playing,
+                    quarters: transport.quarters(),
+                    frames_per_beat: beat,
+                },
+                comp_key,
+                gate_key,
+                lookahead: self.fx.limiter.lookahead,
+            };
+            self.units
+                .process(&mut self.inserts, transport, sl, sr, &ctx);
+            // The meter shows the deepest reduction of its compressors (and the like).
+            self.comp.reduction = self.units.reduction(false);
+            return;
+        }
         for d in self.chain.devices() {
             match d {
                 devices::Device::Plugins => {
@@ -1855,6 +1958,10 @@ impl Track {
     /// A return: whether its devices still ring, `n` frames into a block (`idle` counts the
     /// frames since anything was sent to it).
     fn fx_ringing(&self, beat: f64, n: usize) -> bool {
+        if self.units.on {
+            return self.units.any_on()
+                && self.idle <= self.units.tail(beat).saturating_add(n as u64);
+        }
         self.fx_on != 0 && self.idle <= self.fx.tail(&self.chain, beat).saturating_add(n as u64)
     }
 
@@ -1865,6 +1972,20 @@ impl Track {
             (Some(p), true) => p.latency(),
             _ => 0,
         };
+        if self.units.on {
+            let order = *self.units.order();
+            let inserts: u32 = order
+                .entries()
+                .iter()
+                .filter(|&&e| e >= chain::INSERT_BASE)
+                .filter_map(|&e| self.inserts.get((e - chain::INSERT_BASE) as usize))
+                .flatten()
+                .map(|p| p.latency())
+                .sum();
+            return instrument
+                .saturating_add(inserts)
+                .saturating_add(self.units.latency() as u32);
+        }
         let inserts = if self.chain.has(devices::Device::Plugins) {
             self.inserts.iter().flatten().map(|p| p.latency()).sum()
         } else {
@@ -1892,6 +2013,9 @@ impl Track {
     #[cold]
     fn automate_devices(&mut self, from: u64, n: usize) {
         let end = from + n as u64;
+        if self.units.moving() {
+            self.units.drive(end, &mut self.inserts);
+        }
         if self.device_autos > 0 || self.devices_dirty {
             let mut d = *self.base;
             for (p, e) in params::DeviceParam::ALL.iter().zip(self.device_auto.iter()) {
@@ -1978,6 +2102,15 @@ impl Track {
         }
         self.fx_on = d.effects_on();
         *self.applied = *d;
+    }
+
+    /// Whether its MIDI effects (fixed or free) have anything to do this block.
+    fn midi_active(&self) -> bool {
+        if self.units.on {
+            self.units.midi_active()
+        } else {
+            self.midifx.active()
+        }
     }
 
     /// Whether its built-in instrument still sounds.
@@ -2157,6 +2290,9 @@ pub struct Engine {
     master_comp: fx::Compressor,
     limiter: master::Limiter,
     loudness: Box<master::Loudness>,
+    /// The master's free chain, run in place of its EQ, compressor and limiter once it has an
+    /// order.
+    master_units: Box<chain::FreeChain>,
     position: u64,
     playing: bool,
     recording: bool,
@@ -2292,6 +2428,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             devices_dirty: false,
             plugin_autos: Default::default(),
             plugin_auto_count: 0,
+            units: Box::new(chain::FreeChain::new(chain::SLOTS)),
             pdc: dsp::Delay::new(config.max_latency),
             declick: Default::default(),
             session: Default::default(),
@@ -2320,6 +2457,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         master_comp: fx::Compressor::default(),
         limiter: master::Limiter::default(),
         loudness: Box::default(),
+        master_units: Box::new(chain::FreeChain::new(chain::SLOTS)),
         position: 0,
         playing: false,
         recording: false,
@@ -2357,6 +2495,10 @@ pub fn new(config: Config) -> (Engine, Controller) {
             live: Some(live_tx),
             tracks: config.tracks,
             returns: config.returns,
+            make: chain::MakeCtx {
+                max_block: config.max_block,
+                lookahead: config.max_latency >= master::LOOKAHEAD,
+            },
         },
     )
 }
@@ -2391,6 +2533,10 @@ impl Engine {
 
     /// The master chain, then the fader; the meters read what leaves.
     fn master_chain(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool) {
+        if self.master_units.on {
+            self.master_free(left, right, lookahead);
+            return;
+        }
         self.master_eq.process(left, right);
         self.master_comp.process(left, right);
         raise_peak(
@@ -2413,6 +2559,66 @@ impl Engine {
     /// [`Engine::process`].
     pub fn taps(&self) -> Option<&Taps> {
         self.taps.as_deref()
+    }
+
+    /// Where the song is at timeline frame `from`, for the devices and plug-ins.
+    fn transport_at(&self, rolling: bool, from: u64) -> Transport {
+        match self.tempo_map.as_deref() {
+            None => Transport::steady(
+                rolling,
+                from,
+                60.0 * SAMPLE_RATE as f64 / self.tempo.beat,
+                self.tempo.beats,
+                self.tempo.offset as u64,
+            ),
+            Some(map) => {
+                let (_, bar_from, beats) = map.bar_at(map.beat_at(from as f64));
+                Transport {
+                    playing: rolling,
+                    position: from,
+                    bpm: map.bpm_at(from as f64),
+                    beats,
+                    offset: map.frame_at(0.0).max(0.0) as u64,
+                    anchor: (from, map.beat_at(from as f64)),
+                    bar_from,
+                }
+            }
+        }
+    }
+
+    /// The master's free chain, then the fader (out of line: most songs use the fixed one).
+    #[inline(never)]
+    fn master_free(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool) {
+        let transport = self.transport_at(self.rolling(), self.position);
+        let beat = 60.0 * SAMPLE_RATE as f64 / transport.bpm.max(1.0);
+        let units = &mut self.master_units;
+        if units.moving() {
+            units.drive(self.position + left.len() as u64, &mut []);
+        }
+        let ctx = chain::Ctx {
+            clock: effects::Clock {
+                playing: transport.playing,
+                quarters: transport.quarters(),
+                frames_per_beat: beat,
+            },
+            comp_key: None,
+            gate_key: None,
+            lookahead,
+        };
+        units.process(&mut [], &transport, left, right, &ctx);
+        raise_peak(
+            &self.status.master_reduction[0],
+            0.0 - units.reduction(false),
+        );
+        raise_peak(
+            &self.status.master_reduction[1],
+            0.0 - units.reduction(true),
+        );
+        let mg = self.master_gain;
+        let peaks = dsp::ramp_in_place(left, right, self.master_current, mg);
+        self.master_current = mg;
+        raise_peak(&self.status.master_peak[0], peaks[0]);
+        raise_peak(&self.status.master_peak[1], peaks[1]);
     }
 
     /// Runs a finished pre-master render (the song with the master chain off and its fader
@@ -2539,6 +2745,114 @@ impl Engine {
 
     fn discard(&mut self, g: Garbage) {
         give_back(&mut self.returned, &self.status, g);
+    }
+
+    /// The free chain of a track, a return or the master ([`MASTER_SLOT`]).
+    fn units_mut(&mut self, track: usize) -> Option<&mut chain::FreeChain> {
+        if track == MASTER_SLOT {
+            return Some(&mut self.master_units);
+        }
+        self.tracks.get_mut(track).map(|t| &mut *t.units)
+    }
+
+    /// The device commands, on any owner's free chain.
+    fn device_command(&mut self, c: Command) {
+        match c {
+            Command::SetDevice {
+                track,
+                slot,
+                device,
+            } => {
+                let returned = &mut self.returned;
+                let status = &self.status;
+                let mut free = |f: chain::Freed| give_back(returned, status, f.into());
+                let ok = if track == MASTER_SLOT {
+                    self.master_units.set(slot, device, free)
+                } else if let Some(t) = self.tracks.get_mut(track) {
+                    t.units.set(slot, device, free)
+                } else {
+                    if let Some(d) = device {
+                        free(chain::Freed::Instance(d));
+                    }
+                    false
+                };
+                if ok {
+                    self.pdc_dirty = true;
+                } else {
+                    self.refuse();
+                }
+            }
+            Command::SetDeviceParams {
+                track,
+                slot,
+                params,
+            } => {
+                let done = match self.units_mut(track) {
+                    Some(u) => {
+                        let was = u.latency();
+                        let ok = u.set_params(slot, &params);
+                        (ok, was != u.latency())
+                    }
+                    None => (false, false),
+                };
+                self.pdc_dirty |= done.1;
+                self.discard(Garbage::DeviceParams(params));
+                if !done.0 {
+                    self.refuse();
+                }
+            }
+            Command::SetDeviceOrder { track, order } => match self.units_mut(track) {
+                Some(u) => {
+                    u.set_order(order);
+                    self.pdc_dirty = true;
+                }
+                None => self.refuse(),
+            },
+            Command::SetRackLayout {
+                track,
+                slot,
+                layout,
+            } => {
+                let r = match self.units_mut(track) {
+                    Some(u) => u.set_layout(slot, layout),
+                    None => Err(layout),
+                };
+                match r {
+                    Ok(old) => {
+                        self.discard(Garbage::Layout(old));
+                        self.pdc_dirty = true;
+                    }
+                    Err(l) => {
+                        self.discard(Garbage::Layout(l));
+                        self.refuse();
+                    }
+                }
+            }
+            Command::SetAutomation {
+                track,
+                param: Param::Unit { slot, index },
+                envelope,
+            } => {
+                let r = match self.units_mut(track) {
+                    Some(u) => u.set_auto(slot, index, envelope),
+                    None => Err(envelope),
+                };
+                match r {
+                    Ok(old) => {
+                        if let Some(old) = old {
+                            self.discard(Garbage::Envelope(old));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(e) = e {
+                            self.discard(Garbage::Envelope(e));
+                        }
+                        self.refuse();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn discard_held(&mut self, h: session::Held) {
@@ -2670,6 +2984,7 @@ impl Engine {
         for t in &mut self.tracks {
             t.chase = true;
             t.midifx.reset();
+            t.units.midi_reset();
             if t.instrument {
                 t.builtin_release_all();
                 if let Some(p) = &mut t.player {
@@ -3184,7 +3499,7 @@ impl Engine {
                     // Heard only on a track that is listening (armed, or monitoring In).
                     Some(t) if t.instrument && pitch < 128 => {
                         if t.monitoring() {
-                            if t.player.is_some() || t.midifx.active() {
+                            if t.player.is_some() || t.midi_active() {
                                 live_note(&mut t.live, pitch, true, velocity, &self.status);
                             } else {
                                 t.builtin_note(true, pitch, velocity);
@@ -3195,7 +3510,7 @@ impl Engine {
                 },
                 Command::NoteOff { track, pitch } => match self.tracks.get_mut(track) {
                     Some(t) if t.instrument => {
-                        if t.player.is_some() || t.midifx.active() {
+                        if t.player.is_some() || t.midi_active() {
                             live_note(&mut t.live, pitch, false, 0.0, &self.status);
                         } else {
                             t.builtin_note(false, pitch, 0.0);
@@ -3212,7 +3527,7 @@ impl Engine {
                     Some(t) if t.instrument && number < 128 && kind != EventKind::Note => {
                         let value = kind.clamp(value);
                         if hears_control(t.monitoring(), kind, number, value) {
-                            if t.player.is_some() || t.midifx.active() {
+                            if t.player.is_some() || t.midi_active() {
                                 live_event(
                                     &mut t.live,
                                     NoteEvent::control(0, kind, number, value),
@@ -3512,6 +3827,14 @@ impl Engine {
                     }
                     _ => self.refuse(),
                 },
+                c @ (Command::SetDevice { .. }
+                | Command::SetDeviceParams { .. }
+                | Command::SetDeviceOrder { .. }
+                | Command::SetRackLayout { .. }
+                | Command::SetAutomation {
+                    param: Param::Unit { .. },
+                    ..
+                }) => self.device_command(c),
                 Command::SetMasterEq(eq) => self.master_eq.set(&eq),
                 Command::SetMasterComp(comp) => self.master_comp.set(&comp),
                 Command::SetLimiter(l) => self.limiter.set(&l),
@@ -3674,6 +3997,7 @@ impl Engine {
             }
         }
 
+        let transport = self.transport_at(rolling, from);
         let [sl, sr] = &mut self.scratch;
         let (sl, sr) = (&mut sl[..n], &mut sr[..n]);
         let [sbl, sbr] = &mut self.send_buf;
@@ -3682,27 +4006,6 @@ impl Engine {
         let (pbl, pbr) = (&mut pbl[..n], &mut pbr[..n]);
         let nt = self.config.tracks;
         let returns = self.config.returns;
-        let transport = match self.tempo_map.as_deref() {
-            None => Transport::steady(
-                rolling,
-                from,
-                60.0 * SAMPLE_RATE as f64 / self.tempo.beat,
-                self.tempo.beats,
-                self.tempo.offset as u64,
-            ),
-            Some(map) => {
-                let (_, bar_from, beats) = map.bar_at(map.beat_at(from as f64));
-                Transport {
-                    playing: rolling,
-                    position: from,
-                    bpm: map.bpm_at(from as f64),
-                    beats,
-                    offset: map.frame_at(0.0).max(0.0) as u64,
-                    anchor: (from, map.beat_at(from as f64)),
-                    bar_from,
-                }
-            }
-        };
         // Frames a beat, at the tempo where the block starts (the grid's own without a map).
         let beat = match self.tempo_map {
             None => self.tempo.beat,
@@ -3741,7 +4044,8 @@ impl Engine {
                 && (match &track.player {
                     Some(p) => p.sounding(),
                     None => track.builtin_active(),
-                } || track.midifx.busy());
+                } || track.midifx.busy()
+                    || track.units.midi_busy());
             // A return's reverb and delay ring on after what was sent to it stops.
             let tail = match ret {
                 Some(_) => {
@@ -3795,13 +4099,21 @@ impl Engine {
                 continue;
             }
             // Device and plug-in automation, out of line: most tracks have none.
-            if track.device_autos > 0 || track.devices_dirty || track.plugin_auto_count > 0 {
+            if track.device_autos > 0
+                || track.devices_dirty
+                || track.plugin_auto_count > 0
+                || track.units.moving()
+            {
                 track.automate_devices(from, n);
             }
             // A track that keys another before its fader still runs while muted or soloed away.
             let pre_keying = rt.keyed_pre[ti] > 0 && (rolling || monitoring || ringing || fed);
-            let inserts = track.chain.has(devices::Device::Plugins)
-                && track.inserts.iter().any(Option::is_some);
+            let inserts = if track.units.on {
+                track.units.has_inserts() && track.inserts.iter().any(Option::is_some)
+            } else {
+                track.chain.has(devices::Device::Plugins)
+                    && track.inserts.iter().any(Option::is_some)
+            };
             let holding = track.pdc.ringing() || track.send_delay.ringing();
             let resting = match ret {
                 // A return with nothing coming in, no tail and no plug-ins has nothing to make.
@@ -3908,7 +4220,7 @@ impl Engine {
                 // the unstable one could swap a chased value with the step on the same frame).
                 dsp::sort_stable_by_key(events, &mut self.event_scratch, |e| (e.at, e.on));
                 // The MIDI effects change them before the instrument hears them.
-                if track.midifx.active() {
+                if track.midi_active() {
                     let clock = midifx::FxClock {
                         clock: self.clock,
                         quarters: if rolling {
@@ -3920,12 +4232,21 @@ impl Engine {
                         rolling,
                         frames: n,
                     };
-                    track.midifx.process(
-                        events,
-                        &mut self.fx_events,
-                        &mut self.event_scratch,
-                        &clock,
-                    );
+                    if track.units.on {
+                        track.units.midi(
+                            events,
+                            &mut self.fx_events,
+                            &mut self.event_scratch,
+                            &clock,
+                        );
+                    } else {
+                        track.midifx.process(
+                            events,
+                            &mut self.fx_events,
+                            &mut self.event_scratch,
+                            &clock,
+                        );
+                    }
                 }
                 if let Some(p) = &mut track.player {
                     if takeover.is_some() {
@@ -3990,9 +4311,18 @@ impl Engine {
             any |= inserts || tail;
             // A track's reverb, delay and modulation ring on for their tails, then stop (a
             // return's are `tail`).
-            if ret.is_none() && (track.fx_on != 0 || track.fx_tail != 0) {
-                track.fx_tail = if any && track.fx_on != 0 {
-                    track.fx.tail(&track.chain, beat)
+            let fx_on = if track.units.on {
+                track.units.any_on()
+            } else {
+                track.fx_on != 0
+            };
+            if ret.is_none() && (fx_on || track.fx_tail != 0) {
+                track.fx_tail = if any && fx_on {
+                    if track.units.on {
+                        track.units.tail(beat)
+                    } else {
+                        track.fx.tail(&track.chain, beat)
+                    }
                 } else {
                     track.fx_tail.saturating_sub(n as u64)
                 };
