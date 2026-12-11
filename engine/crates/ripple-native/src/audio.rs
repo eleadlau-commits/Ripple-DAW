@@ -546,9 +546,55 @@ fn flush_denormals() {
     }
 }
 
+/// Flushes denormals on this thread while it lives (an offline render), then puts the
+/// thread's floating-point flags back as they were.
+pub struct FlushDenormals {
+    #[cfg(target_arch = "x86_64")]
+    was: u32,
+}
+
+impl FlushDenormals {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        #[allow(deprecated)]
+        // SAFETY: reads this thread's MXCSR; flush_denormals only sets FTZ and DAZ.
+        let was = unsafe { std::arch::x86_64::_mm_getcsr() };
+        flush_denormals();
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            was,
+        }
+    }
+}
+
+impl Drop for FlushDenormals {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        #[allow(deprecated)]
+        // SAFETY: restores the flags this thread had when the guard was made.
+        unsafe {
+            std::arch::x86_64::_mm_setcsr(self.was);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denormals_flush_while_the_guard_lives_and_come_back_after() {
+        let tiny = std::hint::black_box(1e-39f32); // a denormal
+        let half = |x: f32| std::hint::black_box(x) * std::hint::black_box(0.5);
+        assert!(half(tiny) > 0.0);
+        {
+            let _g = FlushDenormals::new();
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(half(tiny), 0.0, "flushed");
+        }
+        assert!(half(tiny) > 0.0, "back as it was");
+    }
 
     #[test]
     fn the_clock_reads_back_what_was_published() {

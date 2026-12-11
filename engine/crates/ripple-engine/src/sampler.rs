@@ -21,6 +21,13 @@ pub const FIRST_PAD: u8 = 36;
 const CONTROL: usize = 16;
 /// How fast a choked voice fades: about 5 ms to -80 dB.
 const CHOKE_POLE: f32 = 0.9622;
+/// How fast a stolen voice, or a pad's last hit cut by its next, fades: about 2.5 ms to -80 dB,
+/// short enough not to smear the new hit and long enough not to click.
+const CUT_POLE: f32 = 0.9262;
+/// Room for voices fading out after being stolen or cut, on top of the [`VOICES`] that sound.
+const FADING: usize = 4;
+/// Voice slots: those that sound, and those fading out.
+const SLOTS: usize = VOICES + FADING;
 
 /// Which built-in instrument plays an instrument track's notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -348,8 +355,10 @@ struct Voice {
     filt: Env,
     /// Filter states, two per channel.
     ic: [f32; 4],
-    /// Below 1 while it is being choked away.
+    /// Below 1 while it is being choked (or cut) away.
     fade: f32,
+    /// What `fade` is multiplied by each frame while below 1.
+    pole: f32,
 }
 
 impl Voice {
@@ -364,6 +373,7 @@ impl Voice {
         filt: Env::IDLE,
         ic: [0.0; 4],
         fade: 1.0,
+        pole: 1.0,
     };
 
     fn active(&self) -> bool {
@@ -388,7 +398,13 @@ impl Voice {
             },
             ic: [0.0; 4],
             fade: 1.0,
+            pole: 1.0,
         };
+    }
+
+    /// Playing and not on its way out: one of the [`VOICES`] notes that sound.
+    fn sounding(&self) -> bool {
+        self.active() && self.fade == 1.0
     }
 
     fn release(&mut self) {
@@ -401,18 +417,43 @@ impl Voice {
 
     /// Starts a quick fade (a choke).
     fn choke(&mut self) {
+        self.fade_out(CHOKE_POLE);
+    }
+
+    /// Starts a very quick fade: stolen, or cut by its pad's next hit.
+    fn cut(&mut self) {
+        self.fade_out(CUT_POLE);
+    }
+
+    fn fade_out(&mut self, pole: f32) {
         self.gate = false;
         self.fade = self.fade.min(0.999);
+        self.pole = self.pole.min(pole);
     }
 }
 
-/// The voice to start a note on: a free one, else the oldest.
-fn free_voice(voices: &[Voice; VOICES]) -> usize {
+/// The slot to start a note on. With all [`VOICES`] sounding, one is stolen first: the oldest
+/// of those already let go, else the oldest; it fades out (no click) in a slot of its own
+/// while the new note starts in a free one. Only if every slot is busy does the voice nearest
+/// to silence give way at once.
+fn take_voice(voices: &mut [Voice; SLOTS]) -> usize {
+    if voices.iter().filter(|v| v.sounding()).count() >= VOICES {
+        let victim = voices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.sounding())
+            .min_by_key(|(_, v)| (v.amp.stage != Stage::Release, v.age))
+            .map(|(i, _)| i);
+        if let Some(i) = victim {
+            voices[i].cut();
+        }
+    }
     voices.iter().position(|v| !v.active()).unwrap_or_else(|| {
         voices
             .iter()
             .enumerate()
-            .min_by_key(|(_, v)| v.age)
+            .filter(|(_, v)| !v.sounding())
+            .min_by(|(_, a), (_, b)| a.fade.total_cmp(&b.fade))
             .map_or(0, |(i, _)| i)
     })
 }
@@ -429,38 +470,63 @@ fn index(j: isize, looping: Option<(usize, usize)>, len: usize) -> usize {
     j.min(len - 1)
 }
 
-/// Adds `left.len()` frames read from `sl`/`sr` from `pos` on, `rate` frames a frame, scaled by
-/// `gain(frame)`, into `left` and `right`; returns where it got to. Every frame read must lie
-/// inside the sample (the caller works out how far that holds).
+/// Reads `n` frames from `sl`/`sr` from `pos` on, `rate` frames a frame, handing each to
+/// `put(frame, left, right)`; returns where it got to. Every frame read must lie inside the
+/// sample (the caller works out how far that holds).
 #[inline(always)]
 fn read_run(
     sl: &[f32],
     sr: &[f32],
-    mut pos: f64,
+    pos: f64,
     rate: f64,
-    left: &mut [f32],
-    right: &mut [f32],
-    mut gain: impl FnMut(usize) -> [f32; 2],
+    n: usize,
+    mut put: impl FnMut(usize, f32, f32),
 ) -> f64 {
-    // Whole frames and the fraction stepped apart: no float-to-integer conversion a frame.
-    let mut at = pos as usize;
-    let mut t = (pos - at as f64) as f32;
-    let step = rate as usize;
-    let dt = (rate - step as f64) as f32;
-    for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
-        let g = gain(i);
-        let (a, b) = (&sl[at - 1..at + 3], &sr[at - 1..at + 3]);
-        *l += hermite(a[0], a[1], a[2], a[3], t) * g[0];
-        *r += hermite(b[0], b[1], b[2], b[3], t) * g[1];
-        t += dt;
-        at += step;
-        if t >= 1.0 {
-            t -= 1.0;
-            at += 1;
+    let at = pos as usize;
+    let frac = pos - at as f64;
+    if rate == 1.0 && frac == 0.0 {
+        // On a whole frame at the sample's own speed (an untuned pad, a note at the root):
+        // the curve passes through the frames themselves, so read them straight.
+        let (a, b) = (&sl[at..at + n], &sr[at..at + n]);
+        for i in 0..n {
+            put(i, a[i], b[i]);
         }
+        return pos + n as f64;
     }
-    pos = at as f64 + t as f64;
-    pos
+    // Fixed point, 32.32: each frame's place is worked out from the run's start, not from the
+    // frame before, so frames don't wait on each other (and nothing drifts).
+    const ONE: f64 = 4_294_967_296.0;
+    let start = (frac * ONE) as u64;
+    let step = (rate * ONE) as u64;
+    for i in 0..n {
+        let p = start + i as u64 * step;
+        let j = at + (p >> 32) as usize;
+        let t = (p as u32) as f32 * (1.0 / ONE as f32);
+        let (a, b) = (&sl[j - 1..j + 3], &sr[j - 1..j + 3]);
+        put(
+            i,
+            hermite(a[0], a[1], a[2], a[3], t),
+            hermite(b[0], b[1], b[2], b[3], t),
+        );
+    }
+    pos + n as f64 * rate
+}
+
+/// One step of channel `c`'s state-variable filter (states in `ic`, two a channel): low-pass,
+/// or high-pass when `hp`.
+#[inline(always)]
+fn svf(ic: &mut [f32; 4], c: usize, x: f32, [a1, a2, a3]: [f32; 3], k: f32, hp: bool) -> f32 {
+    let (s1, s2) = (ic[2 * c], ic[2 * c + 1]);
+    let v3 = x - s2;
+    let v1 = a1 * s1 + a2 * v3;
+    let v2 = s2 + a2 * s1 + a3 * v3;
+    ic[2 * c] = 2.0 * v1 - s1;
+    ic[2 * c + 1] = 2.0 * v2 - s2;
+    if hp {
+        x - k * v1 - v2
+    } else {
+        v2
+    }
 }
 
 /// Adds one voice into `left` and `right`, `rate` frames of the sample per frame.
@@ -485,6 +551,14 @@ fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], righ
         let stop = (i + CONTROL).min(n);
         let (mut a1, mut a2, mut a3) = (0.0, 0.0, 0.0);
         if filtered {
+            // Filter states decaying on silent input (a silent loop, a sustain past the
+            // sound) would shrink into denormals, which are slow where nothing flushes them
+            // (WebAssembly, the export thread): snap them to zero well before.
+            for s in v.ic.iter_mut() {
+                if s.abs() < 1e-15 {
+                    *s = 0.0;
+                }
+            }
             let fc = (base + z.filter_env * v.filt.level * std::f32::consts::LN_2)
                 .exp()
                 .clamp(20.0, FS * 0.45);
@@ -495,25 +569,39 @@ fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], righ
         }
         let mut j = i;
         while j < stop {
-            // The common case, in a tight loop: unfiltered, not choked, and far enough from the
-            // sample's (or the loop's) end that four frames can be read straight and nothing
-            // ends or wraps.
-            if !filtered && v.fade == 1.0 && v.pos >= 1.0 {
-                // A frame of slack below the last straight read: the run steps its fraction in
-                // f32, which may land a hair later than f64 would.
+            // The common case, in a tight loop: not choked, and far enough from the sample's
+            // (or the loop's) end that four frames can be read straight and nothing ends or
+            // wraps.
+            if v.fade == 1.0 && v.pos >= 1.0 {
+                // A frame of slack below the last straight read.
                 let bound = ((limit as f64) - 3.0).min(end);
                 let run = (((bound - v.pos) / rate).ceil().max(0.0) as usize).min(stop - j);
                 if run > 0 {
                     let (l, r) = (&mut left[j..j + run], &mut right[j..j + run]);
-                    v.pos = if v.amp.stage == Stage::Sustain {
+                    let (amp, rates) = (&mut v.amp, &z.amp);
+                    v.pos = if filtered {
+                        let (filt, ic) = (&mut v.filt, &mut v.ic);
+                        let hp = z.filter == FilterKind::HighPass;
+                        read_run(sl, sr, v.pos, rate, run, |i, x0, x1| {
+                            let a = amp.next(rates);
+                            filt.next(&z.filt);
+                            let y0 = svf(ic, 0, x0, [a1, a2, a3], k, hp);
+                            let y1 = svf(ic, 1, x1, [a1, a2, a3], k, hp);
+                            l[i] += y0 * a * gain[0];
+                            r[i] += y1 * a * gain[1];
+                        })
+                    } else if amp.stage == Stage::Sustain {
                         // Held at its sustain level: no envelope to step.
-                        let g = [gain[0] * v.amp.level, gain[1] * v.amp.level];
-                        read_run(sl, sr, v.pos, rate, l, r, |_| g)
+                        let g = [gain[0] * amp.level, gain[1] * amp.level];
+                        read_run(sl, sr, v.pos, rate, run, |i, x0, x1| {
+                            l[i] += x0 * g[0];
+                            r[i] += x1 * g[1];
+                        })
                     } else {
-                        let (env, rates) = (&mut v.amp, &z.amp);
-                        read_run(sl, sr, v.pos, rate, l, r, |_| {
-                            let a = env.next(rates);
-                            [gain[0] * a, gain[1] * a]
+                        read_run(sl, sr, v.pos, rate, run, |i, x0, x1| {
+                            let a = amp.next(rates);
+                            l[i] += x0 * a * gain[0];
+                            r[i] += x1 * a * gain[1];
                         })
                     };
                     j += run;
@@ -545,15 +633,8 @@ fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], righ
             if filtered {
                 v.filt.next(&z.filt);
                 let hp = z.filter == FilterKind::HighPass;
-                for (c, x) in [&mut x0, &mut x1].into_iter().enumerate() {
-                    let (s1, s2) = (v.ic[2 * c], v.ic[2 * c + 1]);
-                    let v3 = *x - s2;
-                    let v1 = a1 * s1 + a2 * v3;
-                    let v2 = s2 + a2 * s1 + a3 * v3;
-                    v.ic[2 * c] = 2.0 * v1 - s1;
-                    v.ic[2 * c + 1] = 2.0 * v2 - s2;
-                    *x = if hp { *x - k * v1 - v2 } else { v2 };
-                }
+                x0 = svf(&mut v.ic, 0, x0, [a1, a2, a3], k, hp);
+                x1 = svf(&mut v.ic, 1, x1, [a1, a2, a3], k, hp);
             }
             let g = amp * v.fade;
             left[j] += x0 * g * gain[0];
@@ -568,7 +649,7 @@ fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], righ
                 return;
             }
             if v.fade < 1.0 {
-                v.fade *= CHOKE_POLE;
+                v.fade *= v.pole;
                 if v.fade < 1e-4 {
                     *v = Voice::IDLE;
                     return;
@@ -596,7 +677,7 @@ pub struct Sampler {
     settings: SamplerSettings,
     sample: Option<Arc<Sample>>,
     zone: Zone,
-    voices: [Voice; VOICES],
+    voices: [Voice; SLOTS],
     clock: u64,
 }
 
@@ -606,7 +687,7 @@ impl Default for Sampler {
             settings: SamplerSettings::default(),
             sample: None,
             zone: Zone::EMPTY,
-            voices: [Voice::IDLE; VOICES],
+            voices: [Voice::IDLE; SLOTS],
             clock: 0,
         }
     }
@@ -624,7 +705,7 @@ impl Sampler {
 
     /// Loads a sample (or none), handing back the one it held. Sounding notes stop.
     pub fn set_sample(&mut self, sample: Option<Arc<Sample>>) -> Option<Arc<Sample>> {
-        self.voices = [Voice::IDLE; VOICES];
+        self.voices = [Voice::IDLE; SLOTS];
         let old = std::mem::replace(&mut self.sample, sample);
         self.prepare();
         old
@@ -653,7 +734,7 @@ impl Sampler {
             }
         }
         self.clock += 1;
-        let i = free_voice(&self.voices);
+        let i = take_voice(&mut self.voices);
         self.voices[i].start(0, note, velocity, self.clock, &self.zone);
     }
 
@@ -706,7 +787,7 @@ pub struct DrumRack {
     pads: [PadSettings; PADS],
     samples: [Option<Arc<Sample>>; PADS],
     zones: [Zone; PADS],
-    voices: [Voice; VOICES],
+    voices: [Voice; SLOTS],
     clock: u64,
     /// Pads started since [`DrumRack::take_hits`], one bit each.
     hits: u32,
@@ -718,7 +799,7 @@ impl Default for DrumRack {
             pads: [PadSettings::default(); PADS],
             samples: Default::default(),
             zones: [Zone::EMPTY; PADS],
-            voices: [Voice::IDLE; VOICES],
+            voices: [Voice::IDLE; SLOTS],
             clock: 0,
             hits: 0,
         }
@@ -793,8 +874,15 @@ impl DrumRack {
                 }
             }
         }
+        // Its own last hit is cut, quickly but not with a click (Live's Drum Rack does the
+        // same): a pad never stacks up hits of itself.
+        for v in self.voices.iter_mut().filter(|v| v.sounding()) {
+            if v.pad as usize == pad {
+                v.cut();
+            }
+        }
         self.clock += 1;
-        let i = free_voice(&self.voices);
+        let i = take_voice(&mut self.voices);
         let z = self.zones[pad];
         self.voices[i].start(pad as u8, note, velocity, self.clock, &z);
     }
@@ -864,6 +952,48 @@ mod tests {
             f(a, b);
         }
         l
+    }
+
+    /// A straight run reads what the frame-by-frame Hermite curve reads: exactly, on whole
+    /// frames at rate 1, and to float rounding at any other rate.
+    #[test]
+    fn a_run_reads_the_curve_frame_by_frame_reads() {
+        let x: Vec<f32> = (0..4000)
+            .map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5)
+            .collect();
+        let reference = |pos: f64| {
+            let at = pos as usize;
+            let t = (pos - at as f64) as f32;
+            hermite(x[at - 1], x[at], x[at + 1], x[at + 2], t)
+        };
+        for (pos, rate) in [
+            (10.0, 1.0),
+            (10.25, 1.0),
+            (10.0, 0.7123),
+            (3.5, 1.4983),
+            (7.0, 2.0),
+        ] {
+            let n = 1000;
+            let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+            let end = read_run(&x, &x, pos, rate, n, |i, a, b| {
+                l[i] = a;
+                r[i] = b;
+            });
+            assert!((end - (pos + n as f64 * rate)).abs() < 1e-9);
+            for i in 0..n {
+                let want = reference(pos + i as f64 * rate);
+                if rate == 1.0 && pos.fract() == 0.0 {
+                    assert_eq!(l[i], want, "rate 1, frame {i}");
+                } else {
+                    assert!(
+                        (l[i] - want).abs() < 1e-5,
+                        "{pos} {rate} frame {i}: {} {want}",
+                        l[i]
+                    );
+                }
+                assert_eq!(l[i], r[i]);
+            }
+        }
     }
 
     #[test]
@@ -992,6 +1122,29 @@ mod tests {
         assert!(out[12_100..].iter().all(|x| *x == 0.0), "a quarter of it");
     }
 
+    /// A filtered voice held on silence (a silent loop) lets its filter states fall to zero,
+    /// not into denormals (which WebAssembly doesn't flush).
+    #[test]
+    fn a_filter_on_silence_settles_to_zero() {
+        let mut x = vec![0.0f32; 48_000];
+        x[..200].fill(0.9);
+        let mut s = Sampler::default();
+        s.set_sample(Some(Arc::new(Sample::new(x.clone(), x))));
+        s.set(&SamplerSettings {
+            filter: FilterKind::LowPass,
+            cutoff: 200.0,
+            resonance: 0.0,
+            loop_on: true,
+            loop_start: 0.5,
+            loop_end: 1.0,
+            ..Default::default()
+        });
+        s.note_on(60, 1.0);
+        run(&mut |l, r| s.process(l, r), 96_000);
+        let v = s.voices.iter().find(|v| v.active()).expect("still held");
+        assert!(v.ic.iter().all(|x| *x == 0.0), "{:?}", v.ic);
+    }
+
     #[test]
     fn the_filter_darkens_and_brightens() {
         let energy = |filter: FilterKind| {
@@ -1037,9 +1190,21 @@ mod tests {
         }
         assert_eq!(s.voices.iter().filter(|v| v.active()).count(), VOICES);
         s.note_on(100, 0.8);
-        assert!(s.voices.iter().any(|v| v.note == 100));
-        assert!(!s.voices.iter().any(|v| v.note == 40), "the oldest went");
-        assert!(s.voices.iter().any(|v| v.note == 41));
+        let sounding = |s: &Sampler, n: u8| s.voices.iter().any(|v| v.sounding() && v.note == n);
+        assert!(sounding(&s, 100));
+        assert!(!sounding(&s, 40), "the oldest went");
+        assert!(
+            s.voices.iter().any(|v| v.note == 40 && v.active()),
+            "fading out, not cut dead"
+        );
+        assert!(sounding(&s, 41));
+        run(&mut |l, r| s.process(l, r), 480);
+        assert!(!s.voices.iter().any(|v| v.note == 40 && v.active()));
+        assert_eq!(s.voices.iter().filter(|v| v.active()).count(), VOICES);
+        // A note already let go is stolen before an older one still held.
+        s.note_off(45);
+        s.note_on(101, 0.8);
+        assert!(!sounding(&s, 45) && sounding(&s, 41) && sounding(&s, 101));
         // With no sample nothing starts.
         let mut e = Sampler::default();
         e.note_on(60, 1.0);
@@ -1132,15 +1297,68 @@ mod tests {
         assert!(d.set_sample(16, None).is_err());
     }
 
+    /// Each pad sounds once at most (a hit cuts its own last one), so sixteen pads never run
+    /// out of voices: nothing is stolen from another pad.
     #[test]
-    fn the_rack_steals_the_oldest_voice() {
+    fn the_rack_never_steals_from_another_pad() {
         let mut d = rack();
-        for _ in 0..VOICES {
-            d.note_on(FIRST_PAD, 1.0);
+        for p in 4..PADS {
+            d.set_sample(p, Some(sine(100.0, 48_000))).unwrap();
         }
-        let first = d.voices.iter().map(|v| v.age).min().unwrap();
-        d.note_on(FIRST_PAD + 1, 1.0);
-        assert!(d.voices.iter().all(|v| v.age != first), "the oldest went");
-        assert_eq!(d.voices.iter().filter(|v| v.pad == 1).count(), 1);
+        for p in 0..PADS as u8 {
+            d.note_on(FIRST_PAD + p, 1.0);
+        }
+        let first = d.voices.iter().filter(|v| v.active()).map(|v| v.age).min();
+        let first = first.unwrap();
+        for _ in 0..8 {
+            d.note_on(FIRST_PAD + 1, 1.0);
+            d.note_on(FIRST_PAD + 7, 1.0);
+            run(&mut |l, r| d.process(l, r), 64);
+        }
+        assert_eq!(d.voices.iter().filter(|v| v.sounding()).count(), VOICES);
+        assert!(d.voices.iter().any(|v| v.age == first && v.sounding()));
+    }
+
+    /// Hitting a pad again cuts its last hit with a short fade: hits of one pad never stack
+    /// up, however fast the roll.
+    #[test]
+    fn a_pad_cuts_its_own_last_hit() {
+        let mut d = rack();
+        for _ in 0..40 {
+            d.note_on(FIRST_PAD, 1.0);
+            run(&mut |l, r| d.process(l, r), 64);
+            assert!(d.voices.iter().filter(|v| v.active()).count() <= 2);
+        }
+        run(&mut |l, r| d.process(l, r), 240);
+        assert_eq!(d.voices.iter().filter(|v| v.active()).count(), 1);
+    }
+
+    /// A stolen voice fades out over a few milliseconds instead of stopping dead.
+    #[test]
+    fn a_stolen_voice_fades_without_a_click() {
+        let mut s = Sampler::default();
+        s.set_sample(Some(Arc::new(Sample {
+            left: vec![0.25; 96_000],
+            right: vec![0.25; 96_000],
+        })));
+        for n in 0..VOICES as u8 {
+            s.note_on(40 + n, 1.0);
+        }
+        let before = run(&mut |l, r| s.process(l, r), 9600);
+        let level = *before.last().unwrap();
+        s.note_on(100, 1.0);
+        let after = run(&mut |l, r| s.process(l, r), 960);
+        let step = std::iter::once(level)
+            .chain(after.iter().copied())
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        let one = level / VOICES as f32;
+        assert!(one > 0.01, "each voice is heard ({one})");
+        assert!(
+            step < one * 0.1,
+            "no click: largest step {step}, a voice {one}"
+        );
     }
 }

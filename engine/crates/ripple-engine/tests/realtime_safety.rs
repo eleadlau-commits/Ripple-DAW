@@ -486,6 +486,34 @@ fn process_never_allocates_or_frees() {
             })
             .unwrap();
         }
+        // A seek with the launches still waiting (they move with it), and one late launch
+        // (its frame long past: it catches up on its notes).
+        if round % 20 == 6 {
+            ctl.send(Command::Seek(round as u64 * 300)).unwrap();
+            let notes = (0..4)
+                .map(|i| Note {
+                    start: i * 100,
+                    len: 2000,
+                    pitch: 50 + i as u8,
+                    velocity: 0.8,
+                })
+                .collect();
+            ctl.send(Command::Launch {
+                track: 6,
+                clip: Some(Box::new(SessionClip {
+                    audio: None,
+                    midi: Some(MidiClip {
+                        id: round,
+                        start: 0,
+                        len: 2400,
+                        notes: Arc::new(Notes::new(notes)),
+                    }),
+                    len: 2400,
+                })),
+                at: 1,
+            })
+            .unwrap();
+        }
         if round % 20 == 13 {
             ctl.send(Command::Launch {
                 track: 1,
@@ -493,6 +521,18 @@ fn process_never_allocates_or_frees() {
                 at: 0,
             })
             .unwrap();
+        }
+        // More notes than voices on track 6 (the Sampler steals, with a fade; the Drum Rack
+        // cuts each pad's last hit).
+        if round % 7 == 2 {
+            for i in 0..24u8 {
+                ctl.send(Command::Audition {
+                    track: 6,
+                    pitch: 36 + i % 16 + (round % 2) as u8 * 20,
+                    velocity: 0.9,
+                })
+                .unwrap();
+            }
         }
         if round % 60 == 37 {
             ctl.send(Command::BackToArrangement).unwrap();

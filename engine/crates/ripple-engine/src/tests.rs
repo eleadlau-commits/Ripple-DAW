@@ -1144,6 +1144,55 @@ fn a_player_gets_timeline_and_live_notes_in_place_of_the_synth() {
     assert_eq!((last.1.on, last.1.pitch, last.1.at), (true, 60, 0));
 }
 
+/// Notes played into a muted (or soloed-away) armed track don't pile up and all start
+/// together when it is heard again; their note-offs still arrive.
+#[test]
+fn live_notes_on_a_muted_track_dont_pile_up() {
+    let (mut e, mut c) = small();
+    let mut live = c.live_input().unwrap();
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: true,
+    })
+    .unwrap();
+    c.send(Command::SetTrackMute {
+        track: 0,
+        mute: true,
+    })
+    .unwrap();
+    run(&mut e, 128);
+    // More notes than the queue holds: their note-offs must not fill it either.
+    for i in 0..300u64 {
+        let at = e.clock();
+        for (velocity, d) in [(0.8, 0), (0.0, 30)] {
+            live.send(LiveNote {
+                track: 0,
+                pitch: 40 + (i % 40) as u8,
+                velocity,
+                at: at + d,
+            });
+        }
+        run(&mut e, 64);
+    }
+    assert_eq!(
+        c.status().refused(),
+        0,
+        "nothing piled up into a full queue"
+    );
+    c.send(Command::SetTrackMute {
+        track: 0,
+        mute: false,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 256);
+    assert!(l.iter().all(|x| *x == 0.0), "no burst of old notes");
+}
+
 #[test]
 fn timed_live_notes_land_on_their_frames() {
     let (mut e, mut c) = small();
@@ -2372,9 +2421,13 @@ fn session_notes_loop_and_end_on_the_loop_and_where_they_stop() {
     );
 }
 
+/// A jump of the playhead keeps session loops on the song's bars: the loop plays what it
+/// would have played had it run there all along, counted from the frame it was launched on
+/// (backwards too, for a jump to before it).
 #[test]
-fn a_session_loop_keeps_its_place_when_the_playhead_jumps() {
+fn a_session_loop_keeps_its_place_on_the_song_when_the_playhead_jumps() {
     let (mut e, mut c) = small();
+    c.send(Command::Seek(1000)).unwrap();
     c.send(Command::Play).unwrap();
     let clip = SessionClip {
         audio: Some(Clip::whole(1, 0, ramp_sample(100))),
@@ -2384,16 +2437,135 @@ fn a_session_loop_keeps_its_place_when_the_playhead_jumps() {
     c.send(Command::Launch {
         track: 0,
         clip: Some(Box::new(clip)),
-        at: 0,
+        at: 1000,
     })
     .unwrap();
     run(&mut e, 128);
-    // 128 frames in: 28 into the loop. Back to the start of the song: it carries on from 28.
+    let g = pan_gains(1.0, 0.0)[0];
+    let first = |e: &mut Engine| run(e, 64).0[0] / g * 1000.0;
+    // Forward to 1250: 50 into the loop (not 28 + 0, where it had got to).
+    c.send(Command::Seek(1250)).unwrap();
+    assert!((first(&mut e) - 51.0).abs() < 1e-3);
+    // Back before the launch, to 930: the loop counted back from 1000, so 30 in.
+    c.send(Command::Seek(930)).unwrap();
+    assert!((first(&mut e) - 31.0).abs() < 1e-3);
+    // The start of the song: 0 in.
     c.send(Command::Seek(0)).unwrap();
+    assert!((first(&mut e) - 1.0).abs() < 1e-3);
+}
+
+/// A launch that reaches the engine after its frame starts at once, but in the place in its
+/// loop it would have reached had it started on time: it stays on the bar grid.
+#[test]
+fn a_late_launch_keeps_the_phase_it_was_asked_for() {
+    let (mut e, mut c) = small();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 256);
+    c.send(Command::Launch {
+        track: 0,
+        clip: Some(Box::new(SessionClip {
+            audio: Some(Clip::whole(1, 0, ramp_sample(100))),
+            midi: None,
+            len: 100,
+        })),
+        at: 200, // 56 frames ago
+    })
+    .unwrap();
     let (l, _) = run(&mut e, 64);
     let g = pan_gains(1.0, 0.0)[0];
-    assert!((l[0] - 29.0 / 1000.0 * g).abs() < 1e-6, "{}", l[0]);
-    assert!((l[63] - 92.0 / 1000.0 * g).abs() < 1e-6, "{}", l[63]);
+    let at = |i: usize| l[i] / g * 1000.0;
+    assert!((at(0) - 57.0).abs() < 1e-3, "56 frames in: {}", at(0));
+    assert!((at(43) - 100.0).abs() < 1e-3);
+    assert!(
+        (at(44) - 1.0).abs() < 1e-3,
+        "round again on frame 300, on the grid"
+    );
+}
+
+/// A late MIDI launch: a note it missed that still sounds starts at once; one that already
+/// ended is skipped; later notes keep their frames on the grid.
+#[test]
+fn a_late_midi_launch_catches_up_on_held_notes() {
+    let (mut e, mut c) = small();
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    let (p, notes, _) = probe(0.0);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Instrument,
+        plugin: Some(p),
+    })
+    .unwrap();
+    let note = |start, len, pitch| Note {
+        start,
+        len,
+        pitch,
+        velocity: 1.0,
+    };
+    c.send(Command::Play).unwrap();
+    run(&mut e, 256);
+    let clip = SessionClip {
+        audio: None,
+        midi: Some(midi_clip(
+            2,
+            0,
+            100,
+            vec![note(0, 80, 60), note(10, 30, 61), note(90, 5, 62)],
+        )),
+        len: 100,
+    };
+    c.send(Command::Launch {
+        track: 0,
+        clip: Some(Box::new(clip)),
+        at: 200, // 56 frames ago
+    })
+    .unwrap();
+    run(&mut e, 64);
+    let heard: Vec<(u64, bool, u8)> = notes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(f, n)| (*f, n.on, n.pitch))
+        .collect();
+    assert_eq!(
+        heard,
+        [
+            (256, true, 60),
+            (280, false, 60),
+            (290, true, 62),
+            (295, false, 62),
+            (300, true, 60),
+            (310, true, 61)
+        ]
+    );
+}
+
+/// A request still waiting when the playhead jumps keeps its distance from the playhead: it
+/// neither waits for its old frame to come round nor fires at once.
+#[test]
+fn a_waiting_launch_moves_with_a_seek() {
+    for to in [5000u64, 0] {
+        let (mut e, mut c) = small();
+        c.send(Command::Play).unwrap();
+        c.send(Command::Launch {
+            track: 0,
+            clip: Some(Box::new(SessionClip {
+                audio: Some(Clip::whole(1, 0, constant(1000, 0.5))),
+                midi: None,
+                len: 1000,
+            })),
+            at: 1000,
+        })
+        .unwrap();
+        run(&mut e, 128);
+        c.send(Command::Seek(to)).unwrap();
+        let (l, _) = run(&mut e, 1024);
+        let first = l.iter().position(|x| *x != 0.0);
+        assert_eq!(first, Some(872), "seek to {to}");
+    }
 }
 
 #[test]
@@ -2499,6 +2671,106 @@ fn a_drum_rack_plays_its_pads_from_a_midi_clip_and_lights_them() {
     run(&mut e, 64);
     assert_eq!(c.status().refused(), 2);
     assert_eq!(c.collect(), 2);
+}
+
+/// A launched clip's first note, on the frame the session takes the track over, keeps
+/// sounding: only the arrangement's notes are let go there.
+#[test]
+fn a_launched_clips_first_note_survives_the_takeover() {
+    let (mut e, mut c) = small();
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+    let s = SessionClip {
+        audio: None,
+        midi: Some(midi_clip(
+            2,
+            0,
+            48_000,
+            vec![Note {
+                start: 0,
+                len: 40_000,
+                pitch: 69,
+                velocity: 1.0,
+            }],
+        )),
+        len: 48_000,
+    };
+    c.send(Command::Launch {
+        track: 0,
+        clip: Some(Box::new(s)),
+        at: 100,
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 9600);
+    assert!(
+        l[4800..].iter().any(|x| x.abs() > 0.1),
+        "the note still sounds 100 ms on"
+    );
+}
+
+/// The session taking a Sampler track over (or giving it back) lets the notes it was playing
+/// go, as it does the synth's: a held arrangement note doesn't hang on.
+#[test]
+fn the_session_taking_over_lets_a_samplers_notes_go() {
+    for back in [false, true] {
+        let (mut e, mut c) = small();
+        drum_track(&mut c, 0);
+        c.send(Command::SetInstrumentKind {
+            track: 0,
+            kind: sampler::Kind::Sampler,
+        })
+        .unwrap();
+        c.send(Command::SetSamplerSample {
+            track: 0,
+            sample: Some(constant(480_000, 0.5)),
+        })
+        .unwrap();
+        let held = vec![Note {
+            start: 0,
+            len: 400_000,
+            pitch: 60,
+            velocity: 1.0,
+        }];
+        let clip = midi_clip(1, 0, 400_000, held.clone());
+        if back {
+            // The note is the session clip's; then the track goes back to an empty arrangement.
+            let s = SessionClip {
+                audio: None,
+                midi: Some(midi_clip(2, 0, 400_000, held)),
+                len: 400_000,
+            };
+            c.send(Command::Launch {
+                track: 0,
+                clip: Some(Box::new(s)),
+                at: 0,
+            })
+            .unwrap();
+        } else {
+            c.send(Command::AddMidiClip { track: 0, clip }).unwrap();
+        }
+        c.send(Command::Play).unwrap();
+        let (l, _) = run(&mut e, 4800);
+        assert!(l[4000..].iter().any(|x| x.abs() > 0.1), "it plays");
+        if back {
+            c.send(Command::BackToArrangement).unwrap();
+        } else {
+            c.send(Command::Launch {
+                track: 0,
+                clip: None,
+                at: 4800,
+            })
+            .unwrap();
+        }
+        for _ in 0..20 {
+            run(&mut e, 4800); // two seconds: well past the 200 ms release
+        }
+        let (l, _) = run(&mut e, 4800);
+        assert!(l.iter().all(|x| x.abs() < 1e-4), "let go (back: {back})");
+    }
 }
 
 #[test]
