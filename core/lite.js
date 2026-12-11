@@ -1542,6 +1542,22 @@ export function setInstrument(world, roomId, lane, kind) {
   const t = ownerOf(world, roomId, lane);
   if (!t) return null;
   if (!kind) return setTrack(world, roomId, lane, { instrument: null });
+  // An Instrument Rack: the instrument it plays now becomes its first chain (Live's Group).
+  if (kind === 'instrumentRack') {
+    if (!t.instrument) setTrack(world, roomId, lane, { instrument: synthOf(null) });
+    const now = ownerOf(world, roomId, lane);
+    const top = topInstrument(now.devices);
+    if (top?.kind === 'instrumentRack') return now;
+    const inner = top && isPlainInstrument(top.kind) && top.kind !== 'drumSampler' ? [top] : [{ id: newDeviceId(now.devices, 'synth'), kind: 'synth', on: true, ...synthOf(now.instrument) }];
+    const rack = { id: newDeviceId(now.devices, 'instrumentRack'), kind: 'instrumentRack', on: true, chains: [{ id: 'chain1', name: 'Chain 1', devices: inner }] };
+    return setTrack(world, roomId, lane, { devices: now.devices.map((d) => (d === top ? rack : d)).concat(top ? [] : [rack]) });
+  }
+  // From an Instrument Rack (or a Drum Rack to another kind): the rack makes way for the instrument.
+  const top = t.instrument ? topInstrument(t.devices) : null;
+  if (top && isChainRack(top.kind) && (top.kind === 'instrumentRack' || kind !== 'drums') && (INSTRUMENT_KINDS.includes(kind) || kind === 'drumRack')) {
+    return insertDevice(world, roomId, lane, kind === 'drums' ? 'drumRack' : kind)?.track ?? null;
+  }
+  if (kind === 'drumRack') kind = 'drums';
   return setTrack(world, roomId, lane, { instrument: t.instrument || synthOf(null), instrumentKind: INSTRUMENT_KINDS.includes(kind) ? kind : 'synth' });
 }
 
@@ -1561,6 +1577,12 @@ export function instrumentMedia(world, roomId) {
     for (const z of t.sampler.zones) out.add(z.media);
     for (const p of t.drums.pads) if (p.media) out.add(p.media);
     for (const o of t.wavetable.osc) if (o.table === 'user' && o.media) out.add(o.media);
+    // Instruments in racks' chains.
+    for (const d of flatDevices(t.devices)) {
+      if ((d.kind === 'sampler' || d.kind === 'drumSampler') && d.media) out.add(d.media);
+      if (d.kind === 'sampler') for (const z of d.zones) out.add(z.media);
+      if (d.kind === 'wavetable') for (const o of d.osc) if (o.table === 'user' && o.media) out.add(o.media);
+    }
   }
   return [...out];
 }
@@ -1635,6 +1657,7 @@ function normTrack(saved, lane) {
   // fields again from them.
   t.devices = devicesOf(saved, { midi: !!t.instrument && !t.group, plugins: t.plugins });
   Object.assign(t, legacyOf(t.devices, saved, false));
+  instrumentFix(t);
   t.automation = migrateAutomation(t.automation, t.devices);
   return syncSidechains(t);
 }
@@ -3825,13 +3848,71 @@ const EQ8_FIELDS = Array.from({ length: EQ8_BANDS }, (_, i) => [`bands.${i}.on`,
 // The engine's numbers for the free chain (ripple_engine::chain): floats per device, slots per
 // owner, where device parameters' automation codes start, and racks' sizes.
 export const DEVICE_FLOATS = 96;
-export const DEVICE_SLOTS = 32;
+export const DEVICE_SLOTS = 64;
 export const UNIT_PARAMS_AT = 0x10000;
 export const RACK_CHAINS = 8;
 export const MACROS = 8;
 export const MACRO_MAPS = 32;
 export const INSERT_BASE = 0x8000;
 const RACK_DEPTH = 3;
+
+// ---- Racks of chains: Instrument Racks, Drum Racks, MIDI Effect Racks (Live's) ----
+//
+//   devices[]    { id, kind: 'synth' | 'sampler' | 'wavetable' | 'drift' | 'fm', on, ...settings }
+//                an instrument track's instrument as a device (synthOf, samplerOf, wavetableOf,
+//                driftOf, fmOf, flat on it), after the MIDI effects and before the audio ones.
+//                Its per-kind track fields (instrument, instrumentKind, sampler, wavetable, drift,
+//                fm, drums) are still written from it, so older versions play it; a song without
+//                one gets it from those fields on read.
+//                { id, kind: 'instrumentRack', on, name, chains: [{ id, name, volume (gain 0..4),
+//                pan, mute, solo, key, vel, sel: zones { lo, hi, fadeLo, fadeHi } (0..127; a fade
+//                is how many steps in from its end the level takes to reach full), devices:
+//                [an instrument, ...audio devices] }] (up to INST_CHAINS), macros (as a rack's),
+//                selector 0..127, variations: [{ name, values: [8 macro values] }] } in the
+//                instrument's place: a note plays every chain whose key and velocity zones it falls
+//                in and whose chain-select zone holds the selector.
+//                { id, kind: 'drumRack', on, name, chains (pads): [{ id, name, note (the note it
+//                receives), choke 0..16, volume, pan, mute, solo, sends: [DRUM_RETURNS × 0..1],
+//                devices: [an instrument (a 'drumSampler': padOf's settings), ...audio] }] (up to
+//                DRUM_CHAINS), returns: [{ id, name, volume, pan, mute, devices }] (up to
+//                DRUM_RETURNS), macros, selector, variations }; a pad plays its instrument at C1 (a
+//                Drum Sampler) or C3 (any other). Songs from before (instrumentKind 'drums', the
+//                16 pads of `drums`) read as one, a pad chain per loaded pad on notes 36..51.
+//                { id, kind: 'midiRack', on, name, chains: [{ id, name, mute, solo, key, vel, sel,
+//                devices: [MIDI effects] }], macros, selector, variations } among the MIDI effects.
+//                A plug-in entry ({ kind: 'plugin', slot }) may sit in an Instrument or Drum Rack's
+//                chain; a macro maps one of its parameters as field `param:<id>` (0..1).
+
+export const INST_CHAINS = 16;
+export const MIDI_CHAINS = 16;
+export const DRUM_CHAINS = 128;
+export const DRUM_RETURNS = 6;
+export const MAX_VARIATIONS = 16;
+// Where the engine's lanes for racks' chains start (ripple_engine::racks::CHAIN_LANE): chain c of
+// track `lane`'s Instrument or Drum Rack plays as the instrument of lane chainLane(lane, c).
+export const CHAIN_LANE = 0x2000;
+export const CHAINS_PER_TRACK = 128;
+export const chainLane = (lane, c) => CHAIN_LANE + lane * CHAINS_PER_TRACK + c;
+const CHAIN_RACKS = ['instrumentRack', 'drumRack', 'midiRack'];
+export const RACK_KINDS = ['rack', ...CHAIN_RACKS];
+export const isRackKind = (kind) => RACK_KINDS.includes(kind);
+export const isChainRack = (kind) => CHAIN_RACKS.includes(kind);
+// The built-in instruments a chain (or an instrument track) can hold, as device kinds.
+export const INSTRUMENT_DEVICES = ['synth', 'sampler', 'wavetable', 'drift', 'fm', 'drumSampler'];
+export const isPlainInstrument = (kind) => INSTRUMENT_DEVICES.includes(kind);
+// What plays an instrument track's notes: a built-in instrument, an Instrument Rack or a Drum Rack.
+export const isInstrumentKind = (kind) => isPlainInstrument(kind) || kind === 'instrumentRack' || kind === 'drumRack';
+// What runs before the instrument: MIDI effects, MIDI Effect Racks.
+export const isMidiSide = (kind) => DEVICE_KINDS[kind]?.role === 'midi' || kind === 'midiRack';
+
+// A rack of chains' kind: macros and the chain selector are its parameters.
+function chainRackKind(code, name, role) {
+  return {
+    code, name, role, settings: (x) => ({ on: x?.on !== false }), layout: [],
+    params: [...Array.from({ length: MACROS }, (_, i) => ({ field: `macro${i}`, name: `Macro ${i + 1}`, min: 0, max: 1, unit: '' })), { field: 'selector', name: 'Chain Selector', min: 0, max: 127, unit: '' }],
+    floats: (x) => [...x.macros.map((m) => m.value), x.selector],
+  };
+}
 
 // An automatable parameter of a kind (DEVICE_KINDS `params`).
 const kp = (field, name, min, max, unit = '', log = false) => ({ field, name, min, max, unit, log });
@@ -3921,13 +4002,27 @@ export const DEVICE_KINDS = {
       ...Array.from({ length: RACK_CHAINS }, (_, i) => { const c = x.chains[i]; return c ? [c.volume, c.pan, c.mute ? 1 : 0, c.solo ? 1 : 0] : [1, 0, 0, 0]; }).flat(),
     ],
   },
+  // Racks of chains (core/lite.js "Racks of chains"; ripple_engine::racks): their numbers are
+  // the macros, then the chain selector (ripple_engine::chain::CHAIN_RACK_FLOATS).
+  instrumentRack: chainRackKind(65, 'Instrument Rack', 'instrumentRack'),
+  drumRack: chainRackKind(66, 'Drum Rack', 'instrumentRack'),
+  midiRack: chainRackKind(67, 'MIDI Effect Rack', 'midiRack'),
+  // The built-in instruments as devices (an instrument track's instrument, or one in a rack's
+  // chain). They have no engine code: the engine plays them as the track's instrument or a chain
+  // lane's (instrumentTargets), with their per-kind settings.
+  synth: { code: null, name: 'Synth', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...synthOf(x) }), layout: [] },
+  sampler: { code: null, name: 'Sampler', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...samplerOf(x) }), layout: [] },
+  wavetable: { code: null, name: 'Wavetable', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...wavetableOf(x) }), layout: [] },
+  drift: { code: null, name: 'Drift', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...driftOf(x) }), layout: [] },
+  fm: { code: null, name: 'FM', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...fmOf(x) }), layout: [] },
+  drumSampler: { code: null, name: 'Drum Sampler', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...drumSamplerOf(x) }), layout: [] },
   plugin: { code: null, name: 'Plug-in', role: 'plugin', settings: (x) => ({ on: x?.on !== false }), layout: [] },
 };
 export const isMidiKind = (kind) => DEVICE_KINDS[kind]?.role === 'midi';
 // What a device is called on its card: a rack its name, others their kind's ("Compressor 2"
 // for a second one, by its id).
 export function deviceName(d) {
-  if (d?.kind === 'rack') return d.name || DEVICE_KINDS.rack.name;
+  if (isRackKind(d?.kind)) return d.name || DEVICE_KINDS[d.kind].name;
   const base = DEVICE_KINDS[d?.kind]?.name || 'Device';
   const n = /-(\d+)$/.exec(d?.id || '');
   return n ? `${base} ${n[1]}` : base;
@@ -3956,7 +4051,8 @@ export function kindParams(kind) {
 }
 // Where a setting sits in its kind's numbers (-1 if it isn't one); a rack's macro n is n.
 export function layoutIndex(kind, field) {
-  if (kind === 'rack') { const m = /^macro(\d)$/.exec(field); return m ? Number(m[1]) : -1; }
+  if (CHAIN_RACKS.includes(kind) && field === 'selector') return MACROS;
+  if (isRackKind(kind)) { const m = /^macro(\d)$/.exec(field); return m ? Number(m[1]) : -1; }
   return (DEVICE_KINDS[kind]?.layout || []).findIndex((e) => (Array.isArray(e) ? e[0] : e) === field);
 }
 // A device's settings as the numbers the engine reads (ripple_engine::chain::KINDS). ctx:
@@ -4017,6 +4113,7 @@ export function deviceOf(d, wet = false, ids = new Set(), depth = 0) {
   if (!k || typeof d.id !== 'string' || !ID.test(d.id) || ids.has(d.id)) return null;
   ids.add(d.id);
   if (d.kind === 'plugin') return { id: d.id, kind: 'plugin', on: d.on !== false, slot: clamp(Math.round(num(d.slot, 0)), 0, INSERTS - 1) };
+  if (CHAIN_RACKS.includes(d.kind)) return chainRackOf(d, wet, ids, depth);
   if (d.kind === 'rack') {
     if (depth >= RACK_DEPTH) return null;
     const chains = (Array.isArray(d.chains) ? d.chains : []).slice(0, RACK_CHAINS).map((c, i) => rackChainOf(c, i, wet, ids, depth));
@@ -4033,15 +4130,263 @@ function listOf(list, wet, ids, depth = 0) {
   return (Array.isArray(list) ? list : []).map((d) => deviceOf(d, wet, ids, depth)).filter(Boolean);
 }
 
+// A rack's chains (a Drum Rack's return chains after its pads), and a rack with them replaced.
+export const subChains = (d) => (d.kind === 'drumRack' ? [...d.chains, ...(d.returns || [])] : d.chains || []);
+export function withSubChains(d, list) {
+  if (d.kind !== 'drumRack') return { ...d, chains: list };
+  const n = d.chains.length;
+  return { ...d, chains: list.slice(0, n), returns: list.slice(n) };
+}
+// Every plug-in entry of a chain, inside racks too.
+export function allPlugins(list) {
+  const out = [];
+  const walk = (l) => { for (const d of l || []) { if (d.kind === 'plugin') out.push(d); else if (isRackKind(d.kind)) for (const c of subChains(d)) walk(c.devices); } };
+  walk(list);
+  return out;
+}
+
+// A Drum Sampler's settings: a pad's (padOf), without the choke group (its chain has that).
+export function drumSamplerOf(x) {
+  const { choke, ...p } = padOf(x);
+  return p;
+}
+// A zone (0..127): lo..hi, with fades inside its ends that fit it.
+export function zoneRangeOf(z, lo = 0, hi = 127) {
+  const k = (v, d) => clamp(Math.round(num(v, d)), 0, 127);
+  const a = k(z?.lo, lo), b = Math.max(a, k(z?.hi, hi));
+  return { lo: a, hi: b, fadeLo: clamp(Math.round(num(z?.fadeLo, 0)), 0, b - a), fadeHi: clamp(Math.round(num(z?.fadeHi, 0)), 0, b - a) };
+}
+function variationsOf(v) {
+  return (Array.isArray(v) ? v : []).slice(0, MAX_VARIATIONS).map((x, i) => ({
+    name: nameOf(x?.name) || `Variation ${i + 1}`,
+    values: Array.from({ length: MACROS }, (_, k) => clamp(num(Array.isArray(x?.values) ? x.values[k] : 0, 0), 0, 1)),
+  }));
+}
+const chainIdOf = (c, i) => (typeof c?.id === 'string' && ID.test(c.id) ? c.id : `chain${i + 1}`);
+// One chain of an Instrument, Drum or MIDI Effect Rack, made valid.
+function rackChainOfKind(kind, c, i, wet, ids) {
+  const base = {
+    id: chainIdOf(c, i), name: nameOf(c?.name) || (kind === 'drumRack' ? noteName(clamp(Math.round(num(c?.note, 36 + i)), 0, 127)) : `Chain ${i + 1}`),
+    volume: clamp(num(c?.volume, 1), 0, 4), pan: clamp(num(c?.pan, 0), -1, 1), mute: !!c?.mute, solo: !!c?.solo,
+  };
+  const all = listOf(c?.devices, wet, ids, 1);
+  if (kind === 'midiRack') return { ...base, key: zoneRangeOf(c?.key), vel: zoneRangeOf(c?.vel, 1), sel: zoneRangeOf(c?.sel), devices: all.filter((d) => isMidiKind(d.kind)) };
+  const inst = all.find((d) => isPlainInstrument(d.kind) && (kind === 'drumRack' || d.kind !== 'drumSampler'));
+  const fx = all.filter((d) => ['audio', 'rack', 'plugin'].includes(DEVICE_KINDS[d.kind]?.role));
+  const devices = inst ? [inst, ...fx] : fx;
+  if (kind === 'drumRack') {
+    return {
+      ...base, note: clamp(Math.round(num(c?.note, 36 + i)), 0, 127), choke: clamp(Math.round(num(c?.choke, 0)), 0, 16),
+      sends: Array.from({ length: DRUM_RETURNS }, (_, r) => share(Array.isArray(c?.sends) ? c.sends[r] : 0, 0)), devices,
+    };
+  }
+  return { ...base, key: zoneRangeOf(c?.key), vel: zoneRangeOf(c?.vel, 1), sel: zoneRangeOf(c?.sel), devices };
+}
+// An Instrument, Drum or MIDI Effect Rack as saved, made valid (only at the top of a chain).
+function chainRackOf(d, wet, ids, depth) {
+  if (depth > 0) return null;
+  const max = d.kind === 'drumRack' ? DRUM_CHAINS : d.kind === 'midiRack' ? MIDI_CHAINS : INST_CHAINS;
+  const chains = (Array.isArray(d.chains) ? d.chains : []).slice(0, max).map((c, i) => rackChainOfKind(d.kind, c, i, wet, ids));
+  const out = {
+    id: d.id, kind: d.kind, on: d.on !== false, name: nameOf(d.name) || DEVICE_KINDS[d.kind].name, chains,
+    macros: Array.from({ length: MACROS }, (_, i) => macroOf(Array.isArray(d.macros) ? d.macros[i] : null, i)),
+    selector: clamp(Math.round(num(d.selector, 0)), 0, 127),
+    variations: variationsOf(d.variations),
+  };
+  if (d.kind === 'drumRack') {
+    out.returns = (Array.isArray(d.returns) ? d.returns : []).slice(0, DRUM_RETURNS).map((r, i) => ({
+      id: typeof r?.id === 'string' && ID.test(r.id) ? r.id : `return${i + 1}`, name: nameOf(r?.name) || `Return ${RETURN_KEYS[i]}`,
+      volume: clamp(num(r?.volume, 1), 0, 4), pan: clamp(num(r?.pan, 0), -1, 1), mute: !!r?.mute,
+      devices: listOf(r?.devices, wet, ids, 1).filter((x) => ['audio', 'rack', 'plugin'].includes(DEVICE_KINDS[x.kind]?.role)),
+    }));
+  }
+  return out;
+}
+
+// The instrument (or Instrument or Drum Rack) at the top of a track's devices, or null.
+export const topInstrument = (devices) => (devices || []).find((d) => isInstrumentKind(d.kind) && d.kind !== 'drumSampler') || null;
+// A chain's instrument (its first device, when that is one), or null.
+export const chainInstrument = (c) => (c?.devices?.[0] && isPlainInstrument(c.devices[0].kind) ? c.devices[0] : null);
+
+// A Drum Rack holding these pads (drumsOf's): one chain per loaded pad, on its note, with a Drum
+// Sampler and the pad's choke group. Given `rack`, its chains on those notes take the pads'
+// settings (keeping their effects and sends), and new pads become chains.
+export function drumRackFromPads(pads, rack = null, ids = null) {
+  const used = ids || new Set();
+  const fresh = (kind) => { let id = kind; for (let n = 2; used.has(id); n++) id = `${kind}-${n}`; used.add(id); return id; };
+  if (rack) for (const x of flatDevices([rack])) used.add(x.id);
+  if (rack) for (const c of subChains(rack)) used.add(c.id);
+  let chains = rack ? rack.chains.slice() : [];
+  pads.forEach((p, i) => {
+    const note = FIRST_PAD + i;
+    const at = chains.findIndex((c) => c.note === note);
+    const was = at >= 0 ? chains[at] : null;
+    if (!p.media && !(was && chainInstrument(was)?.kind === 'drumSampler')) return;
+    const inst = chainInstrument(was);
+    const sampler = { id: inst?.kind === 'drumSampler' ? inst.id : fresh('drumSampler'), kind: 'drumSampler', on: inst?.on ?? true, ...drumSamplerOf(p) };
+    const c = { ...(was || { id: fresh('pad'), name: p.name || noteName(note), note, volume: 1, pan: 0, mute: false, solo: false, sends: Array(DRUM_RETURNS).fill(0), devices: [] }), choke: p.choke };
+    if (!was && p.name) c.name = p.name;
+    c.devices = [sampler, ...(c.devices || []).filter((d) => !isPlainInstrument(d.kind))];
+    if (at >= 0) chains[at] = c;
+    else chains.push(c);
+  });
+  chains = chains.slice(0, DRUM_CHAINS);
+  const base = rack || { id: fresh('drumRack'), kind: 'drumRack', on: true, name: 'Drum Rack', macros: [], returns: [], selector: 0, variations: [] };
+  return { ...base, chains };
+}
+// The 16 pads of `drums` (older versions' Drum Rack) from a Drum Rack's chains on notes 36..51
+// that hold a Drum Sampler.
+export function drumsFromRack(rack) {
+  const pads = Array.from({ length: PADS }, () => padOf(null));
+  for (const c of rack?.chains || []) {
+    const i = c.note - FIRST_PAD, inst = chainInstrument(c);
+    if (i >= 0 && i < PADS && inst?.kind === 'drumSampler' && !pads[i].media) pads[i] = padOf({ ...inst, choke: c.choke });
+  }
+  return { pads };
+}
+const INST_FIELD = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm' };
+const INST_SETTINGS = { synth: synthOf, sampler: samplerOf, wavetable: wavetableOf, drift: driftOf, fm: fmOf };
+// The per-kind track fields an instrument device writes (for older versions).
+function instrumentFields(d) {
+  if (!d) return {};
+  if (d.kind === 'drumRack') return { instrumentKind: 'drums', drums: drumsFromRack(d) };
+  if (d.kind === 'instrumentRack') return instrumentFields(d.chains.map(chainInstrument).find((x) => x && x.kind !== 'drumSampler') || null);
+  if (!INST_FIELD[d.kind]) return {};
+  return { instrumentKind: d.kind, [INST_FIELD[d.kind]]: INST_SETTINGS[d.kind](d) };
+}
+// The instrument device a track had before devices held it, from its per-kind fields.
+function legacyInstrument(t, list) {
+  const kind = t.instrumentKind;
+  const ids = allIds(list);
+  if (kind === 'drums') return drumRackFromPads(t.drums.pads, null, ids);
+  const k = INST_FIELD[kind] ? kind : 'synth';
+  return { id: newDeviceId(list, k), kind: k, on: true, ...INST_SETTINGS[k](t[INST_FIELD[k]]) };
+}
+// An instrument track's devices with its instrument in them (from its per-kind fields if they
+// have none), and those fields written again from it. Changes `t` in place.
+function instrumentFix(t) {
+  if (!t.instrument || t.group) return t;
+  let inst = topInstrument(t.devices);
+  if (!inst) {
+    inst = legacyInstrument(t, t.devices);
+    const midiEnd = t.devices.filter((d) => isMidiSide(d.kind)).length;
+    t.devices = [...t.devices.slice(0, midiEnd), inst, ...t.devices.slice(midiEnd)];
+  }
+  const f = instrumentFields(inst);
+  // The synth's settings are also what marks an instrument track: kept unless it plays the synth.
+  Object.assign(t, f, f.instrument ? {} : { instrument: t.instrument });
+  return t;
+}
+// Changes in the per-kind form (instrument, instrumentKind, sampler, wavetable, drift, fm,
+// drums) as changes to an instrument track's instrument device.
+function legacyInstrumentChanges(devs, changes, merged) {
+  const i = devs.findIndex((d) => isInstrumentKind(d.kind) && d.kind !== 'drumSampler');
+  if (i < 0 || !merged.instrument) return devs;
+  let d = devs[i];
+  const kind = changes.instrumentKind;
+  const now = instrumentFields(d).instrumentKind;
+  if (kind && kind !== now && INSTRUMENT_KINDS.includes(kind)) {
+    if (kind === 'drums') d = drumRackFromPads(drumsOf(merged.drums).pads, null, allIds(devs));
+    else d = { id: newDeviceId(devs.filter((x) => x !== d), kind), kind, on: true, ...INST_SETTINGS[kind](merged[INST_FIELD[kind]]) };
+  } else {
+    for (const [k, field] of Object.entries(INST_FIELD)) if (changes[field] && d.kind === k) d = { ...d, ...INST_SETTINGS[k](merged[field]) };
+    if (changes.drums && d.kind === 'drumRack') d = drumRackFromPads(drumsOf(merged.drums).pads, d);
+  }
+  return d === devs[i] ? devs : devs.map((x, j) => (j === i ? d : x));
+}
+
+// One instrument device of a track (its top one, or one in a rack's chain) changed in the
+// per-kind form a card edits ({ instrument }, { sampler }, { wavetable }, { drift }, { fm }, or
+// for a Drum Sampler { pad }), merged as setTrack merges those fields.
+export function setInstrumentDevice(world, roomId, lane, id, changes) {
+  const t = ownerOf(world, roomId, lane);
+  const d = t && findDevice(t.devices, id);
+  if (!d || !isPlainInstrument(d.kind)) return null;
+  let next = d;
+  if (d.kind === 'synth' && changes.instrument) next = { ...d, ...synthOf({ ...synthOf(d), ...changes.instrument }) };
+  if (d.kind === 'sampler' && changes.sampler) { const now = samplerOf(d); next = { ...d, ...samplerOf({ ...now, ...changes.sampler, amp: { ...now.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.filterAmp, ...(changes.sampler.filterAmp || {}) } }) }; }
+  for (const k of ['wavetable', 'drift', 'fm']) if (d.kind === k && changes[k]) next = { ...d, ...INST_SETTINGS[k]({ ...INST_SETTINGS[k](d), ...changes[k] }) };
+  if (d.kind === 'drumSampler' && changes.pad) { const now = drumSamplerOf(d); next = { ...d, ...drumSamplerOf({ ...now, ...changes.pad, amp: { ...now.amp, ...(changes.pad.amp || {}) } }) }; }
+  return setDevice(world, roomId, lane, id, next);
+}
+
+// What the engine plays an instrument track's notes with, lane by lane: { lane, kind (the
+// engine's: 'synth' | 'sampler' | 'drums' | 'wavetable' | 'drift' | 'fm'), synth, settings, pads? }
+// for the track's own instrument (its lane) or, when an Instrument or Drum Rack plays, the track
+// as a silent instrument and each chain's instrument on its chain lane ({ lane, off: true } for a
+// chain without one, so what it held goes).
+export function instrumentTargets(t) {
+  if (!t?.instrument || t.group) return [];
+  const one = (lane, d, chain = true) => {
+    if (!d || (chain && !d.on)) return { lane, off: true };
+    // A Drum Sampler: pad 0 of a Drum Rack on its chain's lane (its chain chokes, not the pad).
+    if (d.kind === 'drumSampler') return { lane, kind: 'drums', synth: synthOf(null), pads: [{ ...drumSamplerOf(d), choke: 0 }] };
+    return { lane, kind: d.kind, synth: d.kind === 'synth' ? synthOf(d) : synthOf(t.instrument), settings: INST_SETTINGS[d.kind](d) };
+  };
+  const top = topInstrument(t.devices);
+  if (top && (top.kind === 'instrumentRack' || top.kind === 'drumRack')) {
+    return [{ lane: t.lane, kind: 'synth', synth: synthOf(t.instrument), rack: true }, ...top.chains.map((c, i) => one(chainLane(t.lane, i), chainInstrument(c)))];
+  }
+  return [one(t.lane, top || legacyInstrument(t, t.devices), false)];
+}
+
+// A rack of chains' layout as the engine's numbers (ripple_engine::racks::ChainLayout::from_floats):
+// per chain its key, velocity and select zones, volume, pan, mute, solo, choke, play note (255:
+// as it came), sends, then its effects' entries; then a Drum Rack's returns.
+const ZONE_FLOATS = (z) => [z.lo, z.hi, z.fadeLo, z.fadeHi];
+export function chainLayoutFloats(d, entries) {
+  const out = [];
+  const all = { lo: 0, hi: 127, fadeLo: 0, fadeHi: 0 };
+  for (const c of d.chains) {
+    const drum = d.kind === 'drumRack';
+    const key = drum ? { lo: c.note, hi: c.note, fadeLo: 0, fadeHi: 0 } : c.key;
+    const inst = chainInstrument(c);
+    const play = drum ? (inst?.kind === 'drumSampler' ? FIRST_PAD : 60) : 255;
+    const fx = entries(c.devices);
+    out.push(...ZONE_FLOATS(key), ...ZONE_FLOATS(c.vel || all), ...ZONE_FLOATS(c.sel || all), c.volume, c.pan, c.mute ? 1 : 0, c.solo ? 1 : 0, drum ? c.choke : 0, play,
+      ...Array.from({ length: DRUM_RETURNS }, (_, r) => (drum ? c.sends[r] : 0)), fx.length, ...fx);
+  }
+  for (const r of d.returns || []) {
+    const fx = entries(r.devices);
+    out.push(r.volume, r.pan, r.mute ? 1 : 0, fx.length, ...fx);
+  }
+  return out;
+}
+
+// Macro variations (Live 12): store the macros' values as a variation, recall one, take one
+// away; randomise the macros that move something.
+export function storeVariation(world, roomId, lane, rackId, name) {
+  const r = findDevice(ownerOf(world, roomId, lane)?.devices, rackId);
+  if (!isRackKind(r?.kind) || (r.variations || []).length >= MAX_VARIATIONS) return null;
+  const list = r.variations || [];
+  return setDevice(world, roomId, lane, rackId, { variations: [...list, { name: name || `Variation ${list.length + 1}`, values: r.macros.map((m) => m.value) }] });
+}
+export function recallVariation(world, roomId, lane, rackId, index) {
+  const r = findDevice(ownerOf(world, roomId, lane)?.devices, rackId);
+  const v = r?.variations?.[index];
+  if (!v) return null;
+  return setDevice(world, roomId, lane, rackId, { macros: r.macros.map((m, i) => ({ ...m, value: v.values[i] ?? m.value })) });
+}
+export function deleteVariation(world, roomId, lane, rackId, index) {
+  const r = findDevice(ownerOf(world, roomId, lane)?.devices, rackId);
+  if (!r?.variations?.[index]) return null;
+  return setDevice(world, roomId, lane, rackId, { variations: r.variations.filter((_, i) => i !== index) });
+}
+export function randomizeMacros(world, roomId, lane, rackId, random = Math.random) {
+  const r = findDevice(ownerOf(world, roomId, lane)?.devices, rackId);
+  if (!isRackKind(r?.kind)) return null;
+  return setDevice(world, roomId, lane, rackId, { macros: r.macros.map((m) => (m.maps.length ? { ...m, value: Math.round(random() * 1000) / 1000 } : m)) });
+}
+
 // Every device of a chain, racks' too (each rack before what it holds), plug-ins left out.
 export function flatDevices(list) {
   const out = [];
-  const walk = (l) => { for (const d of l || []) { if (d.kind === 'plugin') continue; out.push(d); if (d.kind === 'rack') for (const c of d.chains) walk(c.devices); } };
+  const walk = (l) => { for (const d of l || []) { if (d.kind === 'plugin') continue; out.push(d); if (isRackKind(d.kind)) for (const c of subChains(d)) walk(c.devices); } };
   walk(list);
   return out;
 }
 export const findDevice = (list, id) => flatDevices(list).find((d) => d.id === id) || (list || []).find((d) => d.id === id) || null;
-const allIds = (list) => new Set([...flatDevices(list).map((d) => d.id), ...(list || []).filter((d) => d.kind === 'plugin').map((d) => d.id), ...flatDevices(list).filter((d) => d.kind === 'rack').flatMap((r) => r.chains.map((c) => c.id))]);
+const allIds = (list) => new Set([...flatDevices(list).map((d) => d.id), ...allPlugins(list).map((d) => d.id), ...flatDevices(list).filter((d) => isRackKind(d.kind)).flatMap((r) => subChains(r).map((c) => c.id))]);
 // An id for a new device of `kind` that the chain doesn't use: the kind itself, then kind-2...
 export function newDeviceId(list, kind) {
   const used = allIds(list);
@@ -4052,11 +4397,18 @@ export function newDeviceId(list, kind) {
 // A chain made valid: MIDI effects first (only on instrument tracks), at most DEVICE_SLOTS devices
 // for the engine, and one entry per plug-in in a slot (`plugins`), added at the end if missing.
 function chainFix(list, { midi = false, plugins = [] } = {}) {
-  let out = list.filter((d) => (isMidiKind(d.kind) ? midi : true));
-  out = [...out.filter((d) => isMidiKind(d.kind)), ...out.filter((d) => !isMidiKind(d.kind))];
+  // MIDI effects (and MIDI Effect Racks) and the instrument only on instrument tracks: the MIDI
+  // side first, then one instrument (or Instrument or Drum Rack), then the audio devices.
+  let out = list.filter((d) => (isMidiSide(d.kind) || isInstrumentKind(d.kind) ? midi : true));
+  const inst = out.find((d) => isInstrumentKind(d.kind) && d.kind !== 'drumSampler');
+  out = [...out.filter((d) => isMidiSide(d.kind)), ...(inst ? [inst] : []), ...out.filter((d) => !isMidiSide(d.kind) && !isInstrumentKind(d.kind))];
   const slots = new Set(plugins.filter((p) => p.slot >= 0).map((p) => p.slot));
   const seen = new Set();
-  out = out.filter((d) => d.kind !== 'plugin' || (slots.has(d.slot) && !seen.has(d.slot) && seen.add(d.slot)));
+  // A plug-in may sit in an Instrument or Drum Rack's chain (a macro can then move it); each
+  // slot is run once.
+  const keepPlug = (d) => slots.has(d.slot) && !seen.has(d.slot) && seen.add(d.slot);
+  const nest = (l) => l.filter((d) => d.kind !== 'plugin' || keepPlug(d)).map((d) => (CHAIN_RACKS.includes(d.kind) ? withSubChains(d, subChains(d).map((c) => ({ ...c, devices: nest(c.devices) }))) : d));
+  out = nest(out);
   for (const s of [...slots].sort((a, b) => a - b)) if (!seen.has(s)) out.push({ id: newDeviceId(out, `plug${s}`), kind: 'plugin', on: true, slot: s });
   // The engine's slots: what doesn't fit is dropped from the end.
   let n = 0;
@@ -4064,7 +4416,7 @@ function chainFix(list, { midi = false, plugins = [] } = {}) {
     if (d.kind === 'plugin') return true;
     if (n >= DEVICE_SLOTS) return false;
     n++;
-    if (d.kind === 'rack') d.chains.forEach((c) => { c.devices = fit(c.devices); });
+    if (isRackKind(d.kind)) subChains(d).forEach((c) => { c.devices = fit(c.devices); });
     return true;
   });
   return fit(out);
@@ -4087,7 +4439,7 @@ export function devicesOf(saved, { wet = false, midi = false, legacyChain = null
 // The per-kind fields a track had before devices[], from its devices: each kind's first device
 // at the top (or what was saved, for a kind it doesn't run), `chain` and `midiChain`.
 function legacyOf(devices, saved, wet) {
-  const top = devices.filter((d) => d.kind !== 'rack');
+  const top = devices.filter((d) => !isRackKind(d.kind) && !isInstrumentKind(d.kind));
   const out = {};
   for (const k of Object.keys(DEVICE_SETTINGS)) {
     const d = top.find((x) => x.kind === k);
@@ -4132,7 +4484,7 @@ export function mapDevices(list, f) {
   const walk = (l) => l.flatMap((d) => {
     const n = f(d);
     if (!n) return [];
-    if (n.kind === 'rack') return [{ ...n, chains: n.chains.map((c) => ({ ...c, devices: walk(c.devices || []) })) }];
+    if (isRackKind(n.kind)) return [withSubChains(n, subChains(n).map((c) => ({ ...c, devices: walk(c.devices || []) })))];
     return [n];
   });
   return walk(list);
@@ -4143,7 +4495,7 @@ export function placeOf(list, id) {
   const walk = (l, rack, chain) => {
     const i = l.findIndex((d) => d.id === id);
     if (i >= 0) return { list: l, index: i, rack, chain };
-    for (const d of l) if (d.kind === 'rack') for (let c = 0; c < d.chains.length; c++) { const r = walk(d.chains[c].devices, d.id, c); if (r) return r; }
+    for (const d of l) if (isRackKind(d.kind)) { const sub = subChains(d); for (let c = 0; c < sub.length; c++) { const r = walk(sub[c].devices, d.id, c); if (r) return r; } }
     return null;
   };
   return walk(list || [], null, null);
@@ -4152,7 +4504,7 @@ export function placeOf(list, id) {
 // Replaces the list at a place (the top, or rack `rack`'s chain `chain`) in a chain.
 function withList(list, rack, chain, f) {
   if (rack == null) return f(list);
-  return mapDevices(list, (d) => (d.id === rack ? { ...d, chains: d.chains.map((c, i) => (i === chain ? { ...c, devices: f(c.devices) } : c)) } : d));
+  return mapDevices(list, (d) => (d.id === rack ? withSubChains(d, subChains(d).map((c, i) => (i === chain ? { ...c, devices: f(c.devices) } : c))) : d));
 }
 
 const ownerDevices = (world, roomId, lane) => ownerOf(world, roomId, lane)?.devices || null;
@@ -4165,22 +4517,41 @@ export function insertDevice(world, roomId, lane, kind, { index, into, settings,
   const t = ownerOf(world, roomId, lane);
   const k = DEVICE_KINDS[kind];
   if (!t || !k || kind === 'plugin') return null;
-  if (k.role === 'midi' && (!t.instrument || into)) return null;
+  const host = into ? findDevice(t.devices, into.rack) : null;
+  if (into && !isRackKind(host?.kind)) return null;
+  const instTrack = !!t.instrument && !t.group && !t.ret && !t.master;
+  // What may go where: MIDI effects before an instrument (or into a MIDI Effect Rack's chain),
+  // an instrument in an instrument track's place (or a chain's of an Instrument or Drum Rack),
+  // audio devices after it (or into any rack's chain but a MIDI Effect Rack's).
+  if (host?.kind === 'midiRack' ? k.role !== 'midi' : host && (k.role === 'midi' || isChainRack(kind) || (isPlainInstrument(kind) && host.kind === 'rack'))) return null;
+  if (!host && (isMidiSide(kind) || isInstrumentKind(kind)) && !instTrack) return null;
+  if (!host && kind === 'drumSampler') return null;
+  if (host?.kind === 'instrumentRack' && kind === 'drumSampler') return null;
   if (flatDevices(t.devices).length >= DEVICE_SLOTS) return null;
   const id = wantId && !allIds(t.devices).has(wantId) && kindOfId(wantId) === kind ? wantId : newDeviceId(t.devices, kind);
   // A rack's chains and devices (a preset's, say) get ids of their own on this track.
-  const fresh = kind === 'rack' && settings?.chains ? copyDevice({ ...settings, id, kind: 'rack', chains: settings.chains.map((c) => ({ ...c, devices: c.devices || [] })) }, [...t.devices, { id, kind: 'plugin' }]) : null;
-  const base = kind === 'rack'
-    ? { ...settings, id, kind, on: true, chains: fresh?.chains || [{ name: 'Chain 1' }], macros: fresh?.macros ?? settings?.macros }
+  const fresh = isRackKind(kind) && settings?.chains ? copyDevice({ ...settings, id, kind, chains: settings.chains.map((c) => ({ ...c, devices: c.devices || [] })), returns: (settings.returns || []).map((c) => ({ ...c, devices: c.devices || [] })) }, [...t.devices, { id, kind: 'plugin' }]) : null;
+  const firstChain = kind === 'instrumentRack' ? [{ name: 'Chain 1', devices: [{ id: newDeviceId([...t.devices, { id, kind: 'plugin' }], 'synth'), kind: 'synth', on: true, ...synthOf(null) }] }] : kind === 'drumRack' ? [] : [{ name: 'Chain 1' }];
+  const base = isRackKind(kind)
+    ? { ...settings, id, kind, on: true, chains: fresh?.chains || firstChain, returns: fresh?.returns || [], macros: fresh?.macros ?? settings?.macros }
     : { ...k.settings(settings || null, !!t.ret), ...(settings || {}), id, kind, on: true, ...(KEYED_KINDS.includes(kind) && !t.ret && !t.master ? { sidechain: sidechainOf(settings?.sidechain) } : {}) };
   const d = deviceOf(base, !!t.ret, allIds(t.devices));
   if (!d) return null;
-  const devices = withList(t.devices, into?.rack ?? null, into?.chain ?? 0, (l) => {
-    const midiEnd = l.filter((x) => isMidiKind(x.kind)).length;
-    const [lo, hi] = k.role === 'midi' ? [0, midiEnd] : [into ? 0 : midiEnd, l.length];
-    const at = clamp(index == null ? hi : index, lo, hi);
-    return [...l.slice(0, at), d, ...l.slice(at)];
-  });
+  let devices;
+  if (!host && isInstrumentKind(kind)) {
+    // The instrument is swapped.
+    const top = topInstrument(t.devices);
+    devices = top ? t.devices.map((x) => (x === top ? d : x)) : [...t.devices.filter((x) => isMidiSide(x.kind)), d, ...t.devices.filter((x) => !isMidiSide(x.kind))];
+  } else {
+    devices = withList(t.devices, into?.rack ?? null, into?.chain ?? 0, (l) => {
+      if (isPlainInstrument(kind)) return [d, ...l.filter((x) => !isPlainInstrument(x.kind))];
+      const midiEnd = l.filter((x) => isMidiSide(x.kind) || isInstrumentKind(x.kind)).length;
+      const instEnd = l.filter((x) => isPlainInstrument(x.kind)).length;
+      const [lo, hi] = isMidiSide(kind) ? [0, l.filter((x) => isMidiSide(x.kind)).length] : [into ? instEnd : midiEnd, l.length];
+      const at = clamp(index == null ? hi : index, lo, hi);
+      return [...l.slice(0, at), d, ...l.slice(at)];
+    });
+  }
   const track = setDevices(world, roomId, lane, devices);
   return track ? { track, id } : null;
 }
@@ -4190,8 +4561,10 @@ export function deleteDevice(world, roomId, lane, id) {
   const t = ownerOf(world, roomId, lane);
   const d = t && findDevice(t.devices, id);
   if (!d || d.kind === 'plugin') return null;
-  const gone = new Set([id, ...flatDevices(d.kind === 'rack' ? d.chains.flatMap((c) => c.devices) : []).map((x) => x.id)]);
-  const devices = mapDevices(t.devices, (x) => (gone.has(x.id) ? null : x.kind === 'rack' ? { ...x, macros: x.macros.map((m) => ({ ...m, maps: m.maps.filter((p) => !gone.has(p.device)) })) } : x));
+  // The instrument of an instrument track is swapped, not taken out.
+  if (!t.ret && !t.master && topInstrument(t.devices)?.id === id) return null;
+  const gone = new Set([id, ...flatDevices(isRackKind(d.kind) ? subChains(d).flatMap((c) => c.devices) : []).map((x) => x.id)]);
+  const devices = mapDevices(t.devices, (x) => (gone.has(x.id) ? null : isRackKind(x.kind) ? { ...x, macros: x.macros.map((m) => ({ ...m, maps: m.maps.filter((p) => !gone.has(p.device)) })) } : x));
   const automation = Object.fromEntries(Object.entries(t.automation || {}).filter(([k]) => !gone.has(devOfKey(k)?.id)));
   return setDevices(world, roomId, lane, devices, t.ret || t.master ? {} : { automation });
 }
@@ -4211,12 +4584,12 @@ function copyDevice(d, list) {
   const walk = (x) => {
     const id = fresh(x.kind === 'plugin' ? 'plug' : x.kind);
     map.set(x.id, id);
-    if (x.kind !== 'rack') return { ...x, id };
-    return { ...x, id, chains: x.chains.map((c) => ({ ...c, id: fresh('chain'), devices: c.devices.map(walk) })) };
+    if (!isRackKind(x.kind)) return { ...x, id };
+    return withSubChains({ ...x, id }, subChains(x).map((c) => ({ ...c, id: fresh('chain'), devices: c.devices.map(walk) })));
   };
   const out = walk(d);
   // Its macros now move the copies.
-  return mapDevices([out], (x) => (x.kind === 'rack' && x.macros ? { ...x, macros: x.macros.map((m) => ({ ...m, maps: (m.maps || []).map((p) => ({ ...p, device: map.get(p.device) || p.device })) })) } : x))[0];
+  return mapDevices([out], (x) => (isRackKind(x.kind) && x.macros ? { ...x, macros: x.macros.map((m) => ({ ...m, maps: (m.maps || []).map((p) => ({ ...p, device: map.get(p.device) || p.device })) })) } : x))[0];
 }
 
 // Duplicates a device right after itself (Ctrl+D). Returns { track, id } or null.
@@ -4238,7 +4611,19 @@ export function placeDevice(world, roomId, lane, id, index, into = null) {
   const at = t && placeOf(t.devices, id);
   if (!at) return null;
   const d = at.list[at.index];
-  if (into && (isMidiKind(d.kind) || d.kind === 'plugin' || d.id === into.rack || (d.kind === 'rack' && findDevice([d], into.rack)))) return null;
+  const host = into ? findDevice(t.devices, into.rack) : null;
+  if (into && (!host || d.id === into.rack || (isRackKind(d.kind) && findDevice([d], into.rack)))) return null;
+  // MIDI effects into MIDI Effect Racks only; instruments and racks of chains stay where they
+  // can play (an instrument into an Instrument or Drum Rack's chain, in its first place); a
+  // plug-in into an Instrument or Drum Rack's chain only.
+  if (host?.kind === 'midiRack' ? !isMidiKind(d.kind) : host && (isMidiSide(d.kind) || isChainRack(d.kind) || (d.kind === 'plugin' && host.kind === 'rack') || (isPlainInstrument(d.kind) && host.kind === 'rack'))) return null;
+  if (!into && at.rack != null && (isMidiKind(d.kind) || isPlainInstrument(d.kind))) return null;
+  if (topInstrument(t.devices)?.id === id && into) return null;
+  if (isPlainInstrument(d.kind) && into) {
+    const target = subChains(host)[into.chain];
+    if (!target || (chainInstrument(target) && chainInstrument(target).id !== id)) return null;
+    index = 0;
+  }
   let devices = withList(t.devices, at.rack, at.chain, (l) => l.filter((x) => x.id !== id));
   const same = (at.rack ?? null) === (into?.rack ?? null) && (at.chain ?? 0) === (into?.chain ?? 0);
   devices = withList(devices, into?.rack ?? null, into?.chain ?? 0, (l) => {
@@ -4269,23 +4654,68 @@ export function groupDevices(world, roomId, lane, ids) {
 export function addRackChain(world, roomId, lane, rackId, chain = {}) {
   const t = ownerOf(world, roomId, lane);
   const r = t && findDevice(t.devices, rackId);
-  if (r?.kind !== 'rack' || r.chains.length >= RACK_CHAINS) return null;
+  const max = { rack: RACK_CHAINS, instrumentRack: INST_CHAINS, midiRack: MIDI_CHAINS, drumRack: DRUM_CHAINS }[r?.kind];
+  if (!isRackKind(r?.kind) || r.chains.length >= max) return null;
   const n = r.chains.length + 1;
   const used = allIds(t.devices);
   let cid = `chain${n}`;
   for (let k = n + 1; used.has(cid); k++) cid = `chain${k}`;
   return setDevice(world, roomId, lane, rackId, { chains: [...r.chains, { name: `Chain ${n}`, ...chain, id: cid }] });
 }
+// A Drum Rack's pad on `note`: its chain's Drum Sampler takes these settings (padOf's: a sample
+// loaded on the pad, say); a pad with no chain gets one. Returns the track.
+export function setDrumPad(world, roomId, lane, rackId, note, changes) {
+  const t = ownerOf(world, roomId, lane);
+  const r = t && findDevice(t.devices, rackId);
+  if (r?.kind !== 'drumRack' || !Number.isInteger(note) || note < 0 || note > 127) return null;
+  const at = r.chains.findIndex((c) => c.note === note);
+  const used = allIds(t.devices);
+  const fresh = (kind) => { let id = kind; for (let n = 2; used.has(id); n++) id = `${kind}-${n}`; used.add(id); return id; };
+  let chains = r.chains;
+  if (at < 0) {
+    if (r.chains.length >= DRUM_CHAINS) return null;
+    chains = [...r.chains, { id: fresh('pad'), name: changes.name || noteName(note), note, devices: [{ id: fresh('drumSampler'), kind: 'drumSampler', on: true, ...drumSamplerOf(changes) }] }];
+  } else {
+    const c = r.chains[at], inst = chainInstrument(c);
+    const sampler = inst?.kind === 'drumSampler' ? { ...inst, ...drumSamplerOf({ ...inst, ...changes, amp: { ...inst.amp, ...(changes.amp || {}) } }) } : { id: fresh('drumSampler'), kind: 'drumSampler', on: true, ...drumSamplerOf(changes) };
+    chains = r.chains.map((x, i) => (i === at ? { ...x, ...(changes.name && inst?.kind === 'drumSampler' ? { name: changes.name } : {}), devices: [sampler, ...x.devices.filter((d) => !isPlainInstrument(d.kind))] } : x));
+  }
+  return setDevice(world, roomId, lane, rackId, { chains });
+}
+// A Drum Rack's return chains: add one, change one, take one out (pads' sends to it go too).
+export function addDrumReturn(world, roomId, lane, rackId) {
+  const r = findDevice(ownerOf(world, roomId, lane)?.devices, rackId);
+  if (r?.kind !== 'drumRack' || r.returns.length >= DRUM_RETURNS) return null;
+  const used = allIds(ownerOf(world, roomId, lane).devices);
+  let id = `return${r.returns.length + 1}`;
+  for (let n = r.returns.length + 2; used.has(id); n++) id = `return${n}`;
+  return setDevice(world, roomId, lane, rackId, { returns: [...r.returns, { id, name: `Return ${RETURN_KEYS[r.returns.length]}`, devices: [] }] });
+}
+export function setDrumReturn(world, roomId, lane, rackId, index, changes) {
+  const r = findDevice(ownerOf(world, roomId, lane)?.devices, rackId);
+  if (r?.kind !== 'drumRack' || !r.returns[index]) return null;
+  return setDevice(world, roomId, lane, rackId, { returns: r.returns.map((x, i) => (i === index ? { ...x, ...changes } : x)) });
+}
+export function removeDrumReturn(world, roomId, lane, rackId, index) {
+  const r = findDevice(ownerOf(world, roomId, lane)?.devices, rackId);
+  if (r?.kind !== 'drumRack' || !r.returns[index]) return null;
+  const gone = new Set(flatDevices(r.returns[index].devices).map((d) => d.id));
+  return setDevice(world, roomId, lane, rackId, {
+    returns: r.returns.filter((_, i) => i !== index),
+    chains: r.chains.map((c) => ({ ...c, sends: [...c.sends.slice(0, index), ...c.sends.slice(index + 1), 0] })),
+    macros: r.macros.map((m) => ({ ...m, maps: m.maps.filter((p) => !gone.has(p.device)) })),
+  });
+}
 export function setRackChain(world, roomId, lane, rackId, index, changes) {
   const t = ownerOf(world, roomId, lane);
   const r = t && findDevice(t.devices, rackId);
-  if (r?.kind !== 'rack' || !r.chains[index]) return null;
+  if (!isRackKind(r?.kind) || !r.chains[index]) return null;
   return setDevice(world, roomId, lane, rackId, { chains: r.chains.map((c, i) => (i === index ? { ...c, ...changes } : c)) });
 }
 export function removeRackChain(world, roomId, lane, rackId, index) {
   const t = ownerOf(world, roomId, lane);
   const r = t && findDevice(t.devices, rackId);
-  if (r?.kind !== 'rack' || !r.chains[index]) return null;
+  if (!isRackKind(r?.kind) || !r.chains[index]) return null;
   const gone = new Set(flatDevices(r.chains[index].devices).map((d) => d.id));
   const macros = r.macros.map((m) => ({ ...m, maps: m.maps.filter((p) => !gone.has(p.device)) }));
   return setDevice(world, roomId, lane, rackId, { chains: r.chains.filter((_, i) => i !== index), macros });
@@ -4295,14 +4725,18 @@ export function removeRackChain(world, roomId, lane, rackId, index) {
 export function setMacro(world, roomId, lane, rackId, m, changes) {
   const t = ownerOf(world, roomId, lane);
   const r = t && findDevice(t.devices, rackId);
-  if (r?.kind !== 'rack' || !r.macros[m]) return null;
+  if (!isRackKind(r?.kind) || !r.macros[m]) return null;
   return setDevice(world, roomId, lane, rackId, { macros: r.macros.map((x, i) => (i === m ? { ...x, ...changes } : x)) });
 }
 export function mapMacro(world, roomId, lane, rackId, m, device, field, range = null) {
   const t = ownerOf(world, roomId, lane);
   const r = t && findDevice(t.devices, rackId);
-  const target = r?.kind === 'rack' && findDevice(r.chains.flatMap((c) => c.devices), device);
-  const p = target && kindParams(target.kind).find((x) => x.field === field);
+  const inside = isRackKind(r?.kind) ? subChains(r).flatMap((c) => c.devices) : [];
+  // A VST3 plug-in's parameter (`param:<id>`, normalised 0..1): one in the rack's chains, or any
+  // of the track's plug-in inserts.
+  const plug = /^param:\d+$/.test(field) && (allPlugins(inside).find((x) => x.id === device) || allPlugins(t.devices).find((x) => x.id === device));
+  const target = plug || (isRackKind(r?.kind) && findDevice(inside, device));
+  const p = plug ? { min: 0, max: 1 } : target && kindParams(target.kind).find((x) => x.field === field);
   if (!p || !r.macros[m]) return null;
   const maps = [...r.macros[m].maps.filter((x) => !(x.device === device && x.field === field)), { device, field, min: range?.min ?? p.min, max: range?.max ?? p.max }];
   // A parameter follows one macro.
@@ -4312,7 +4746,7 @@ export function mapMacro(world, roomId, lane, rackId, m, device, field, range = 
 export function unmapMacro(world, roomId, lane, rackId, m, device, field) {
   const t = ownerOf(world, roomId, lane);
   const r = t && findDevice(t.devices, rackId);
-  if (r?.kind !== 'rack' || !r.macros[m]) return null;
+  if (!isRackKind(r?.kind) || !r.macros[m]) return null;
   return setMacro(world, roomId, lane, rackId, m, { maps: r.macros[m].maps.filter((x) => !(x.device === device && x.field === field)) });
 }
 
@@ -4337,7 +4771,7 @@ function legacyChanges(now, changes, merged, wet) {
     if (i >= 0) devs = devs.map((d, j) => (j === i ? { ...d, ...changes[k], id: d.id, kind: k } : d));
   }
   const rebuild = (keys, isMidi) => {
-    const keep = devs.filter((d) => isMidiKind(d.kind) !== isMidi);
+    const keep = devs.filter((d) => (isMidiKind(d.kind) || d.kind === 'midiRack') !== isMidi);
     const out = [];
     for (const k of keys) {
       if (k === 'plugins') { out.push(...devs.filter((d) => d.kind === 'plugin')); continue; }
@@ -4346,10 +4780,12 @@ function legacyChanges(now, changes, merged, wet) {
       else out.push({ id: newDeviceId(devs, k), kind: k, ...(isMidi ? MIDI_FX_SETTINGS[k](merged[k]) : DEVICE_SETTINGS[k](merged[k], wet)) });
     }
     if (!isMidi) out.push(...devs.filter((d) => d.kind === 'rack'));
+    else out.push(...devs.filter((d) => d.kind === 'midiRack'));
     return isMidi ? [...out, ...keep] : [...keep, ...out];
   };
   if (changes.chain) devs = rebuild(chainOf(changes.chain), false);
   if (changes.midiChain) devs = rebuild(midiChainOf(changes.midiChain), true);
+  if (!wet) devs = legacyInstrumentChanges(devs, changes, merged);
   return devs;
 }
 
@@ -4359,23 +4795,37 @@ function legacyChanges(now, changes, merged, wet) {
 // each rack's macro mappings as [macro, target slot, float index, min, max, log]. ctx as
 // deviceFloats takes it, with automated: Map of id → Set of fields.
 export function devicesMessage(devices, slots, ctx = {}) {
-  const flat = flatDevices(devices);
+  // Instruments have no engine slot (they play as the track's or a chain lane's instrument).
+  const flat = flatDevices(devices).filter((d) => DEVICE_KINDS[d.kind].code != null);
   slots.keep(flat.map((d) => d.id));
-  const entry = (d) => (d.kind === 'plugin' ? (d.on ? INSERT_BASE + d.slot : null) : slots.slot(d.id));
+  const entry = (d) => (d.kind === 'plugin' ? (d.on ? INSERT_BASE + d.slot : null) : DEVICE_KINDS[d.kind]?.code == null ? null : slots.slot(d.id));
   const order = (l) => l.map(entry).filter((x) => x != null);
   const keyed = ctx.sidechains === false ? [] : sidechainsOf(devices).map((d) => d.id);
-  const units = flat.map((d) => ({ slot: slots.slot(d.id), code: DEVICE_KINDS[d.kind].code, on: !!d.on, floats: deviceFloats(d, { ...ctx, automated: ctx.automated?.get(d.id), key: keyed.indexOf(d.id) + 1 }) }));
-  const racks = flat.filter((d) => d.kind === 'rack').map((r) => ({
+  const units = flat.filter((d) => slots.slot(d.id) != null).map((d) => ({ slot: slots.slot(d.id), code: DEVICE_KINDS[d.kind].code, on: !!d.on, floats: deviceFloats(d, { ...ctx, automated: ctx.automated?.get(d.id), key: keyed.indexOf(d.id) + 1 }) }));
+  const plugs = allPlugins(devices);
+  const racks = flat.filter((d) => isRackKind(d.kind)).map((r) => ({
     slot: slots.slot(r.id),
-    chains: r.chains.map((c) => order(c.devices)),
+    chains: r.kind === 'rack' ? r.chains.map((c) => order(c.devices)) : [],
     maps: r.macros.flatMap((m, mi) => m.maps.map((p) => {
-      const target = findDevice(r.chains.flatMap((c) => c.devices), p.device);
+      const inside = subChains(r).flatMap((c) => c.devices);
+      // A plug-in's parameter (`param:<id>`, 0..1) by its insert slot.
+      const pm = /^param:(\d+)$/.exec(p.field);
+      if (pm) {
+        const plug = plugs.find((x) => x.id === p.device) || inside.find((x) => x.id === p.device && x.kind === 'plugin');
+        return plug ? [mi, INSERT_BASE + plug.slot, Number(pm[1]), clamp(p.min, 0, 1), clamp(p.max, 0, 1), 0] : null;
+      }
+      const target = findDevice(inside, p.device);
       const index = target ? layoutIndex(target.kind, p.field) : -1;
       const log = !!kindParams(target?.kind).find((x) => x.field === p.field)?.log;
-      return index < 0 ? null : [mi, slots.slot(target.id), index, p.min, p.max, log ? 1 : 0];
+      const slot = target ? slots.slot(target.id) : null;
+      return index < 0 || slot == null ? null : [mi, slot, index, p.min, p.max, log ? 1 : 0];
     }).filter(Boolean)).slice(0, MACRO_MAPS),
   }));
-  return { units, order: order(devices), racks };
+  // Instrument, Drum and MIDI Effect Racks' chains (ripple_engine::racks::ChainLayout).
+  const chains = flat.filter((d) => isChainRack(d.kind) && slots.slot(d.id) != null).map((r) => ({
+    slot: slots.slot(r.id), chains: r.chains.length, returns: (r.returns || []).length, floats: chainLayoutFloats(r, order),
+  }));
+  return { units, order: order(devices), racks, chains };
 }
 
 // Which engine slot each device of one owner has: kept while the device lives, so a device keeps

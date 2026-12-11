@@ -15,7 +15,10 @@ export const VERSION = 1;
 export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm'];
 // Devices whose settings a preset can hold: every kind of the chain (core/lite.js DEVICE_KINDS:
 // audio and MIDI effects, and the Audio Effect Rack with all it holds), not the plug-ins.
-export const DEVICE_KINDS = [...new Set([...Object.keys(L.DEVICE_SETTINGS), ...L.AUDIO_KINDS, ...L.MIDI_KINDS, 'rack'])];
+// Instrument, Drum and MIDI Effect Racks are presets too (rack presets: chains, zones, macros,
+// variations and every device inside, with the samples they play).
+export const RACK_PRESETS = ['instrumentRack', 'drumRack', 'midiRack'];
+export const DEVICE_KINDS = [...new Set([...Object.keys(L.DEVICE_SETTINGS), ...L.AUDIO_KINDS, ...L.MIDI_KINDS, 'rack', ...RACK_PRESETS])];
 export const KIND_NAMES = {
   synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM',
   ...Object.fromEntries(L.DEVICES.map((d) => [d.key, d.name])),
@@ -32,9 +35,9 @@ export function settingsOf(kind, x) {
   if (kind === 'wavetable') return L.wavetableOf(x);
   if (kind === 'drift') return L.driftOf(x);
   if (kind === 'fm') return L.fmOf(x);
-  if (kind === 'rack') {
+  if (L.isRackKind(kind)) {
     // A rack as it would sit on a track, without its own id (each load gets fresh ids).
-    const { id, kind: _k, ...rest } = L.deviceOf({ ...(x || {}), id: 'rack', kind: 'rack' }) || {};
+    const { id, kind: _k, ...rest } = L.deviceOf({ ...(x || {}), id: kind, kind }) || {};
     return { ...rest, on: true };
   }
   if (L.DEVICE_SETTINGS[kind]) return { ...L.DEVICE_SETTINGS[kind](x), on: true };
@@ -47,6 +50,12 @@ export function mediaOf(kind, settings) {
   if (kind === 'sampler') return settings.media ? [settings.media] : [];
   if (kind === 'drums') return [...new Set(settings.pads.map((p) => p.media).filter(Boolean))];
   if (kind === 'wavetable') return [...new Set(settings.osc.filter((o) => o.table === 'user' && o.media).map((o) => o.media))];
+  if (RACK_PRESETS.includes(kind)) {
+    // Every instrument inside, by what it plays.
+    const inside = L.flatDevices(L.subChains(settings).flatMap((c) => c.devices));
+    const of = (d) => (d.kind === 'drumSampler' ? (d.media ? [d.media] : []) : ['sampler', 'wavetable'].includes(d.kind) ? mediaOf(d.kind, d) : []);
+    return [...new Set(inside.flatMap(of))];
+  }
   return [];
 }
 
@@ -99,8 +108,24 @@ export function applyPreset(world, roomId, lane, p) {
     const key = p.kind === 'synth' ? 'instrument' : p.kind;
     return L.setTrack(world, roomId, lane, { [key]: structuredClone(p.settings) });
   }
+  // An Instrument or Drum Rack becomes what the track plays; a MIDI Effect Rack goes with its
+  // MIDI effects (both make an audio track an instrument track).
+  if (RACK_PRESETS.includes(p.kind)) {
+    if (t.ret || t.master) return null;
+    if (!t.instrument) L.setInstrument(world, roomId, lane, 'synth');
+    if (p.kind !== 'midiRack' && L.ownerOf(world, roomId, lane).plugins.some((x) => x.slot === -1)) L.setPlugin(world, roomId, lane, -1, null);
+  }
   // A device preset comes in as a new device at the end of the chain (racks with fresh ids).
   return L.insertDevice(world, roomId, lane, p.kind, { settings: structuredClone(p.settings) })?.track ?? null;
+}
+
+// Loads a preset into a rack's chain (`into`: { rack, chain }): a device preset as a new device
+// at the chain's end, an instrument preset (not a kit) as the chain's instrument. Returns the
+// track, or null when it can't go there.
+export function applyPresetInto(world, roomId, lane, p, into) {
+  const kind = { synth: 'synth', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm' }[p.kind] || (INSTRUMENTS.includes(p.kind) ? null : p.kind);
+  if (!kind) return null;
+  return L.insertDevice(world, roomId, lane, kind, { into, settings: structuredClone(p.settings) })?.track ?? null;
 }
 
 // ---- Factory presets ----

@@ -149,3 +149,37 @@ pub extern "C" fn rl_rack_layout(track: u32, slot: u32, chains: u32, maps: u32) 
         )
     })
 }
+
+thread_local! {
+    static CHAIN_STAGED: RefCell<Vec<f32>> =
+        RefCell::new(vec![0.0; ripple_engine::racks::LAYOUT_FLOATS]);
+}
+
+/// Where to write a rack's chains for `rl_chain_layout` (up to `racks::LAYOUT_FLOATS` floats).
+#[no_mangle]
+pub extern "C" fn rl_chain_ptr() -> usize {
+    CHAIN_STAGED.with(|s| s.borrow_mut().as_mut_ptr() as usize)
+}
+
+/// The chains of the Instrument, Drum or MIDI Effect Rack in slot `slot`, from `rl_chain_ptr`
+/// (`chains` chains and `returns` return chains, as `racks::ChainLayout::from_floats` reads).
+#[no_mangle]
+pub extern "C" fn rl_chain_layout(track: u32, slot: u32, chains: u32, returns: u32) -> i32 {
+    let layout = CHAIN_STAGED.with(|s| {
+        Box::new(ripple_engine::racks::ChainLayout::from_floats(
+            &s.borrow(),
+            chains as usize,
+            returns as usize,
+        ))
+    });
+    with(|st| {
+        send(
+            st,
+            Command::SetChainLayout {
+                track: track as usize,
+                slot: slot as usize,
+                layout,
+            },
+        )
+    })
+}

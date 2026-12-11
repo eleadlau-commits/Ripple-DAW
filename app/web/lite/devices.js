@@ -11,6 +11,7 @@ import * as M from '../../../core/model.js';
 import { midiFxCards } from './midifx-ui.js';
 import { builtinFrame, userFrame, framesIn, BUILTIN_FRAMES } from './wavetables.js';
 import { soundCards, synthCards } from './devices2.js';
+import { rackCards } from './racks-ui.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -189,6 +190,9 @@ export function createDevices({ root, song, engine, change, ui }) {
         show: (v) => (Math.abs(v - q.value) < 1e-9 && q.text ? q.text : `${Math.round(v * 100)}%`),
       });
       plugAuto(el.querySelector('.knob'), t, slot, q);
+      // A rack's macro can map it (Map, then this knob).
+      const entry = L.allPlugins(t.devices).find((x) => x.slot === slot);
+      if (entry) { el.querySelector('.knob').dataset.dev = entry.id; el.querySelector('.knob').dataset.field = `param:${q.id}`; }
       box.append(el);
     }
     return box;
@@ -322,10 +326,16 @@ export function createDevices({ root, song, engine, change, ui }) {
     const kit = chainKit(t);
     // The MIDI effects, before the instrument.
     if (t.instrument && !t.ret && !t.group) {
-      out.push(...midiFxCards(t, { h, param, device, toggle, withAuto: kit.withAuto, controls: (el, d) => kit.controls(el, d, null) }, kit.live, kit.commit));
+      // MIDI effects and MIDI Effect Racks, in their order.
+      for (const d of t.devices.filter((x) => L.isMidiSide(x.kind))) {
+        if (d.kind === 'midiRack') out.push(kit.card(d, null));
+        else out.push(...midiCards(t, [d], kit, null));
+      }
     }
+    const top = t.instrument && !t.group ? L.topInstrument(t.devices) : null;
     if (t.instrument && !t.plugins.some((p) => p.slot === -1)) {
-      if (t.instrumentKind === 'sampler') out.push(samplerDevice(t));
+      if (top && L.isChainRack(top.kind)) out.push(kit.card(top, null));
+      else if (t.instrumentKind === 'sampler') out.push(samplerDevice(t));
       else if (t.instrumentKind === 'drums') out.push(drumDevice(t));
       else if (t.instrumentKind === 'wavetable') out.push(wavetableDevice(t));
       else if (t.instrumentKind === 'drift') out.push(synth2().driftDevice(t));
@@ -336,7 +346,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     // The audio devices, in the order they run: drag a device's title to move it (into a rack's
     // chain too), Ctrl+D duplicates the one clicked, × takes it out. The plug-ins' card sits
     // where the first plug-in runs (at the end while there is none).
-    const audio = t.devices.filter((d) => !L.isMidiKind(d.kind));
+    const audio = t.devices.filter((d) => !L.isMidiSide(d.kind) && !L.isInstrumentKind(d.kind));
     const firstPlug = audio.find((d) => d.kind === 'plugin');
     const audioAt = out.length;
     for (const d of audio) {
@@ -464,7 +474,9 @@ export function createDevices({ root, song, engine, change, ui }) {
       controls: (el, d, into) => chainControls(t, el, d, into),
       card: (d, into) => {
         const lv = (k, v) => kit.live(d.id, k, v), cm = (label, k, v) => kit.commit(label, d.id, k, v);
-        const el = d.kind === 'rack' ? rackCard(t, d, kit) : kit.withAuto(d, () => {
+        if (L.isPlainInstrument(d.kind)) return instrumentCard(t, d, t.lane, into, kit);
+        if (d.kind === 'plugin') return pluginCard(t, d, into, kit);
+        const el = d.kind === 'rack' ? rackCard(t, d, kit) : L.isChainRack(d.kind) ? racksUi().card(t, d, kit) : kit.withAuto(d, () => {
           switch (d.kind) {
             case 'eq': return eqDevice(d, t.color, lv, cm);
             case 'comp': {
@@ -484,7 +496,7 @@ export function createDevices({ root, song, engine, change, ui }) {
           }
         });
         const title = el.querySelector('.dev-head .dev-title');
-        if (title && d.kind !== 'rack') title.textContent = L.deviceName(d);
+        if (title && !L.isRackKind(d.kind)) title.textContent = L.deviceName(d);
         el.dataset.device = d.id;
         el.dataset.kind = d.kind;
         kit.controls(el, d, into);
@@ -493,6 +505,49 @@ export function createDevices({ root, song, engine, change, ui }) {
     };
     return kit;
   }
+
+  // A built-in instrument as a device: the track's own (its card as before) or one in an
+  // Instrument or Drum Rack's chain (the same card on a proxy of the track that edits that
+  // device and sounds on the chain's engine lane).
+  function instrumentCard(t, d, lane, into, kit) {
+    let el;
+    if (d.kind === 'drumSampler') el = racksUi().drumSampler(t, d, lane);
+    else {
+      const settings = { synth: L.synthOf, sampler: L.samplerOf, wavetable: L.wavetableOf, drift: L.driftOf, fm: L.fmOf }[d.kind](d);
+      const field = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm' }[d.kind];
+      const p = into ? { ...t, __dev: d.id, engineLane: lane, instrumentKind: d.kind, [field]: settings, instrument: d.kind === 'synth' ? settings : t.instrument } : t;
+      el = d.kind === 'sampler' ? samplerDevice(p) : d.kind === 'wavetable' ? wavetableDevice(p) : d.kind === 'drift' ? synth2().driftDevice(p) : d.kind === 'fm' ? synth2().fmDevice(p) : synthDevice(p);
+    }
+    el.dataset.device = d.id;
+    el.dataset.kind = d.kind;
+    if (into) kit.controls(el, d, into);
+    return el;
+  }
+
+  // A plug-in in a rack's chain: its name, and its parameters (a macro can map them).
+  function pluginCard(t, d, into, kit) {
+    const p = t.plugins.find((x) => x.slot === d.slot);
+    const el = device(p?.name || `Plug-in ${d.slot + 1}`, 'plugin-entry');
+    el.dataset.device = d.id;
+    el.dataset.kind = 'plugin';
+    el.dataset.slot = d.slot;
+    if (engine.native && p) el.append(paramKnobs(t, d.slot));
+    else el.append(h('small', 'dev-note', engine.native ? 'Empty slot' : 'Plug-ins play in the desktop app; they stay in the song here.'));
+    kit.controls(el, d, into);
+    return el;
+  }
+
+  // MIDI effects' cards for `devices` (the top's, or a MIDI Effect Rack chain's).
+  function midiCards(t, devices, kit, into) {
+    return midiFxCards({ ...t, devices }, { h, param, device, toggle, withAuto: kit.withAuto, controls: (el, d) => kit.controls(el, d, into) }, kit.live, kit.commit);
+  }
+
+  let racks = null;
+  const racksUi = () => (racks ||= rackCards({
+    h, device, param, toggle, change, engine, song, ui, root, render, addDeviceButton, instrumentCard, midiCards, pluginCard,
+    sampleDrop, loadButton, holdNote, waveform, saveButton, setPadEls: (els) => { padEls = els; },
+    mapping: { get: () => mapping, set: (v) => { mapping = v; } }, fmt: { db, pct, ms },
+  }));
 
   // A kind without a card of its own (one just registered in core/lite.js DEVICE_KINDS): a knob
   // per parameter it lists.
@@ -526,7 +581,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   function chainControls(t, el, d, into) {
     const head = el.querySelector('.dev-head');
     const plug = d.kind === 'plugin';
-    if (!plug) head.append(saveButton(d.kind, t.lane, d.id));
+    if (!plug && !head.querySelector('.dev-save') && d.kind !== 'drumSampler') head.append(saveButton(d.kind, t.lane, d.id));
     const title = head.querySelector('.dev-title');
     title.classList.add('grab');
     title.title = 'Drag to move this device along the chain (or into a rack’s chain)';
@@ -541,7 +596,11 @@ export function createDevices({ root, song, engine, change, ui }) {
         // The chain under the pointer (a rack's, or the top), and the gap in it nearest x.
         const under = document.elementFromPoint(x, y);
         const box = under?.closest?.('.rack-chain-devices') || root;
-        if (box !== root && (el.contains(box) || plug || L.isMidiKind(d.kind))) { mark.remove(); drop = null; return; }
+        // MIDI effects go into MIDI Effect Racks' chains only; plug-ins and instruments into
+        // Instrument and Drum Racks' chains only; nothing into itself.
+        const host = box !== root ? L.findDevice(t.devices, box.dataset.rack) : null;
+        const fits = !host || (host.kind === 'midiRack' ? L.isMidiKind(d.kind) : !L.isMidiSide(d.kind) && !L.isChainRack(d.kind) && (host.kind !== 'rack' || (!plug && !L.isPlainInstrument(d.kind))));
+        if (box !== root && (el.contains(box) || !fits)) { mark.remove(); drop = null; return; }
         const devs = [...box.children].filter((c) => c.matches('.device[data-device]') && L.isMidiKind(c.dataset.kind) === L.isMidiKind(d.kind));
         if (!devs.length) { drop = { box, before: null }; mark.remove(); return; }
         let best = 0, bestD = Infinity;
@@ -566,7 +625,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         el.classList.remove('moving');
         if (!drop || drop.before === el) return;
         const target = drop.box === root ? null : { rack: drop.box.dataset.rack, chain: Number(drop.box.dataset.chain) };
-        const list = target ? L.findDevice(t.devices, target.rack).chains[target.chain].devices : t.devices;
+        const list = target ? L.subChains(L.findDevice(t.devices, target.rack))[target.chain].devices : t.devices;
         let index = drop.before ? list.findIndex((x) => x.id === drop.before.dataset.device) : drop.after ? list.findIndex((x) => x.id === drop.after.dataset.device) + 1 : list.length;
         const from = list.findIndex((x) => x.id === d.id);
         if (from >= 0 && from < index) index--;
@@ -576,7 +635,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       window.addEventListener('pointermove', move);
       window.addEventListener('pointerup', up);
     };
-    if (!plug) {
+    if (!plug && L.topInstrument(t.devices)?.id !== d.id) {
       const x = h('button', 'dev-btn dev-remove', '×');
       x.title = `Remove the ${L.deviceName(d).toLowerCase()} from this ${t.master ? 'master' : t.ret ? 'return' : 'track'}`;
       x.onclick = (e) => { e.stopPropagation(); change('Remove device', (w, r) => L.deleteDevice(w, r, t.lane, d.id)); };
@@ -601,12 +660,37 @@ export function createDevices({ root, song, engine, change, ui }) {
         c.onclick = (e) => { e.stopPropagation(); adding = null; change(`Add ${name}`, (w, r) => L.insertDevice(w, r, t.lane, kind, { into })?.track); };
         menu.append(c);
       };
-      for (const k of L.AUDIO_KINDS) add(k, L.DEVICE_KINDS[k].name, { add: k });
-      add('rack', 'Audio Effect Rack', { add: 'rack' });
+      const host = into ? L.findDevice(t.devices, into.rack) : null;
+      const chain = host ? L.subChains(host)[into.chain] : null;
+      if (host?.kind === 'midiRack') {
+        for (const k of L.MIDI_KINDS) add(k, L.DEVICE_KINDS[k].name, { addMidi: k });
+      } else {
+        // An Instrument or Drum Rack's chain takes an instrument first (a return takes none).
+        const isReturn = host?.kind === 'drumRack' && into.chain >= host.chains.length;
+        if (host && L.isChainRack(host.kind) && !isReturn && !L.chainInstrument(chain)) {
+          menu.append(h('small', 'dev-note', 'Instrument'));
+          for (const k of L.INSTRUMENT_DEVICES) if (k !== 'drumSampler' || host.kind === 'drumRack') add(k, L.DEVICE_KINDS[k].name, { addInst: k });
+          menu.append(h('small', 'dev-note', 'Audio effects'));
+        }
+        for (const k of L.AUDIO_KINDS) add(k, L.DEVICE_KINDS[k].name, { add: k });
+        add('rack', 'Audio Effect Rack', { add: 'rack' });
+        // The track's plug-ins can go into an Instrument or Drum Rack's chain (a macro can then move them).
+        if (host && L.isChainRack(host.kind)) {
+          for (const p of L.allPlugins(t.devices)) {
+            if (L.placeOf(t.devices, p.id)?.rack != null) continue;
+            const name = t.plugins.find((x) => x.slot === p.slot)?.name || `Plug-in ${p.slot + 1}`;
+            const c = h('button', 'plug-choice', name);
+            c.dataset.addPlug = p.slot;
+            c.onclick = (e) => { e.stopPropagation(); adding = null; change('Move plug-in', (w, r) => L.placeDevice(w, r, t.lane, p.id, chain.devices.length, into)); };
+            menu.append(c);
+          }
+        }
+      }
       // An instrument track takes MIDI effects too (they go before its instrument).
       if (!into && t.instrument && !t.ret && !t.group && !t.master) {
         menu.append(h('small', 'dev-note', 'MIDI effects'));
         for (const k of L.MIDI_KINDS) add(k, L.DEVICE_KINDS[k].name, { addMidi: k });
+        add('midiRack', 'MIDI Effect Rack', { addMidi: 'midiRack' });
       }
       box.append(menu);
     }
@@ -881,8 +965,13 @@ export function createDevices({ root, song, engine, change, ui }) {
     line(g, W, (x) => lfoAt(shape, 2 * x), y, on && amount > 0 ? '#c58cff' : '#5b6070');
   }
 
+  // An instrument card edits the track's own instrument, or (a proxy track from racks-ui.js,
+  // with __dev and engineLane) one in a rack's chain: changes go to that device, and what you
+  // hear while dragging to the chain's engine lane.
+  const setInst = (w, r, t, changes) => (t.__dev ? L.setInstrumentDevice(w, r, t.lane, t.__dev, changes) : L.setTrack(w, r, t.lane, changes));
+  const laneOf = (t) => t.engineLane ?? t.lane;
   // Round two's cards (devices2.js), from this panel's pieces.
-  const kit2 = () => ({ h, device, fxKit, param, scope, grid, line, sidechainSelect, xOfFreq, engine, change, saveButton });
+  const kit2 = () => ({ h, device, fxKit, param, scope, grid, line, sidechainSelect, xOfFreq, engine, change, saveButton, setInst, laneOf });
   let synths2 = null;
   const synth2 = () => (synths2 ||= synthCards(kit2()));
   const EFFECT_CARDS = {
@@ -1301,10 +1390,10 @@ export function createDevices({ root, song, engine, change, ui }) {
       return b ? { ...x, [a]: { ...x[a], [b]: v } } : { ...x, [a]: v };
     };
     const get = (path) => path.split('.').reduce((o, k) => o[k], x);
-    const live = (path, v) => engine.instrument(t.lane, L.synthOf(at(path, v)), t.instrumentKind);
+    const live = (path, v) => engine.instrument(laneOf(t), L.synthOf(at(path, v)), t.instrumentKind);
     const commit = (path, v) => {
       const [a, b] = path.split('.');
-      change('Synth', (w, r) => L.setTrack(w, r, t.lane, { instrument: b ? { [a]: { ...x[a], [b]: v } } : { [a]: v } }));
+      change('Synth', (w, r) => setInst(w, r, t, { instrument: b ? { [a]: { ...x[a], [b]: v } } : { [a]: v } }));
     };
     const sp = (label, path, o) => param(label, { get: () => get(path), set: (v) => live(path, v), commit: (v) => commit(path, v), ...o });
     const wave = (label, path) => {
@@ -1321,7 +1410,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       return box;
     };
     const d = device('Synth', 'synth');
-    d.querySelector('.dev-head').append(saveButton('synth', t.lane));
+    d.querySelector('.dev-head').append(saveButton('synth', t.lane, t.__dev ?? null));
     const row = h('div', 'params');
     row.append(
       wave('Osc 1', 'osc1'),
@@ -1389,8 +1478,8 @@ export function createDevices({ root, song, engine, change, ui }) {
   function wavetableDevice(t) {
     const x = t.wavetable;
     const ids = async (next) => Promise.all(next.osc.map(async (o) => (o.table === 'user' && o.media ? (await song.wavetableMedia(o.media))?.sample ?? null : null)));
-    const live = async (next) => engine.wavetable(t.lane, L.wavetableOf(next), await ids(next));
-    const commit = (label, next) => change(label, (w, r) => L.setTrack(w, r, t.lane, { wavetable: next }));
+    const live = async (next) => engine.wavetable(laneOf(t), L.wavetableOf(next), await ids(next));
+    const commit = (label, next) => change(label, (w, r) => setInst(w, r, t, { wavetable: next }));
     const redraws = [];
     const kp = (label, path, o) => param(label, {
       get: () => getPath(x, path),
@@ -1410,7 +1499,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const section = (title, cls) => { const el = h('div', `wt-sec ${cls || ''}`); el.append(h('div', 'wt-sec-title', title)); return el; };
 
     const d = device('Wavetable', 'wavetable');
-    d.querySelector('.dev-head').append(saveButton('wavetable', t.lane));
+    d.querySelector('.dev-head').append(saveButton('wavetable', t.lane, t.__dev ?? null));
     const body = h('div', 'wt-body');
 
     // The two oscillators: the table's picture (drag it to move through the table), the
@@ -1565,13 +1654,15 @@ export function createDevices({ root, song, engine, change, ui }) {
     box.setAttribute('role', 'radiogroup');
     box.title = 'What this track plays (Ctrl+Alt+I switches audio and instrument)';
     const vst = t.plugins.find((p) => p.slot === -1);
-    const now = !t.instrument ? 'audio' : vst ? 'vst3' : t.instrumentKind;
-    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['drift', 'Drift'], ['fm', 'FM'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['vst3', 'VST3']];
+    const top = t.instrument ? L.topInstrument(t.devices) : null;
+    const now = !t.instrument ? 'audio' : vst ? 'vst3' : top?.kind === 'instrumentRack' ? 'instrumentRack' : t.instrumentKind;
+    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['drift', 'Drift'], ['fm', 'FM'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['instrumentRack', 'Inst Rack'], ['vst3', 'VST3']];
     for (const [k, text] of choices) {
       const b = h('button', `inst-choice${now === k ? ' on' : ''}`, text);
       b.dataset.kind = k;
       b.setAttribute('role', 'radio');
       b.setAttribute('aria-checked', String(now === k));
+      if (k === 'instrumentRack') b.title = 'Instrument Rack: chains of instruments, split or layered by key, velocity and chain select';
       if (k === 'vst3' && !engine.native) {
         b.disabled = true;
         b.title = 'VST3 instruments play in Ripple Workspace for Windows';
@@ -1587,7 +1678,7 @@ export function createDevices({ root, song, engine, change, ui }) {
           else render();
           return;
         }
-        const label = { audio: 'Audio track', synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM' }[k];
+        const label = { audio: 'Audio track', synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', instrumentRack: 'Instrument Rack' }[k];
         change(label, (w, r) => {
           if (vst) L.setPlugin(w, r, t.lane, -1, null);
           return L.setInstrument(w, r, t.lane, k === 'audio' ? null : k);
@@ -1613,7 +1704,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       e.stopPropagation();
       el.classList.remove('drop-hot');
       const row = e.dataTransfer.getData('text/x-ripple-browser');
-      if (row) { window.dispatchEvent(new CustomEvent('ripple:browser-sample', { detail: { id: row, ...at } })); return; }
+      if (row) { window.dispatchEvent(new CustomEvent('ripple:browser-sample', { detail: at ? { id: row, ...at } : { id: row, take: load } })); return; }
       const id = e.dataTransfer.getData('text/x-ripple-item');
       if (id) {
         const item = song.bin().find((i) => i.id === id);
@@ -1775,8 +1866,8 @@ export function createDevices({ root, song, engine, change, ui }) {
     };
     const get = (path) => path.split('.').reduce((o, k) => o[k], x);
     const sampleId = async () => (x.media ? (await song.media(x.media))?.sample ?? null : null);
-    const live = async (next) => engine.sampler(t.lane, await sampleId(), L.samplerOf(next));
-    const commit = (label, changes) => change(label, (w, r) => L.setTrack(w, r, t.lane, { sampler: changes }));
+    const live = async (next) => engine.sampler(laneOf(t), await sampleId(), L.samplerOf(next));
+    const commit = (label, changes) => change(label, (w, r) => setInst(w, r, t, { sampler: changes }));
     const sp = (label, path, o) => param(label, {
       get: () => get(path), set: (v) => live(withValue(path, v)),
       commit: (v) => { const [a, b] = path.split('.'); commit('Sampler', b ? { [a]: { [b]: v } } : { [a]: v }); }, ...o,
@@ -1790,7 +1881,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const play = h('button', 'dev-btn smp-play', '▶');
     play.title = 'Hold to hear it at its root note';
     holdNote(play, t.lane, () => x.root);
-    head.append(name, play, loadButton('Load…', 'Load an audio file', load), saveButton('sampler', t.lane));
+    head.append(name, play, loadButton('Load…', 'Load an audio file', load), saveButton('sampler', t.lane, t.__dev ?? null));
 
     const body = h('div', 'smp-body');
     const left = h('div', 'smp-left');
@@ -1897,14 +1988,14 @@ export function createDevices({ root, song, engine, change, ui }) {
     clear.title = 'Take the zones away (the Sampler plays its sample again)';
     clear.disabled = !zones.length;
     clear.onclick = (e) => { e.stopPropagation(); commit('Clear zones', { zones: [] }); };
-    tools.append(slice, rack, clear);
+    tools.append(slice, ...(t.__dev ? [] : [rack]), clear);
     wrap.append(bar, tools);
     const z = zones[sel];
     if (z) {
       const set = (k, v) => zones.map((q, i) => (i === sel ? { ...q, [k]: v } : q));
       const zp = (label, k, o) => param(label, {
         get: () => z[k],
-        set: async (v) => { const q = L.zoneOf({ ...z, [k]: v }); engine.zone(t.lane, sel, (await song.media(q.media))?.sample ?? null, q); },
+        set: async (v) => { const q = L.zoneOf({ ...z, [k]: v }); engine.zone(laneOf(t), sel, (await song.media(q.media))?.sample ?? null, q); },
         commit: (v) => commit('Zone', { zones: set(k, v) }), ...o,
       });
       const knobs = h('div', 'params zone-params');

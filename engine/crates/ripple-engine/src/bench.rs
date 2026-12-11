@@ -1986,6 +1986,247 @@ pub fn run_rack(tracks: usize, block: usize, blocks: usize, chains: usize) -> Re
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
 
+// ---- Racks of chains (M18): Instrument Racks and Drum Racks ----
+
+/// Instrument tracks each playing an 8-note chord through an Instrument Rack of `chains`
+/// chains, each a built-in synth (with an EQ after it when `fx`), split by key so each chain
+/// plays one note of the chord (the same voices as [`run_synth`] with 8, through the rack).
+pub fn run_instrument_rack(
+    tracks: usize,
+    block: usize,
+    blocks: usize,
+    chains: usize,
+    fx: bool,
+) -> Report {
+    use crate::chain::{Order, INSTRUMENT_RACK};
+    use crate::racks::{chain_lane, ChainLayout, Zone};
+    let chains = chains.clamp(1, 16);
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: 16 * chains + 64,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let eq = [1.0, 40.0, 120.0, 2.0, 1000.0, -3.0, 0.9, 8000.0, 1.5];
+    for t in 0..tracks {
+        ctl.send(Command::SetInstrument {
+            track: t,
+            synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        let device = ctl.device(INSTRUMENT_RACK, true, &[]);
+        ctl.send(Command::SetDevice {
+            track: t,
+            slot: 0,
+            device,
+        })
+        .unwrap();
+        let mut layout = ChainLayout {
+            count: chains,
+            ..Default::default()
+        };
+        for (c, spec) in layout.chains.iter_mut().take(chains).enumerate() {
+            ctl.send(Command::SetInstrument {
+                track: chain_lane(t, c),
+                synth: Some(crate::synth::SynthSettings::default()),
+            })
+            .unwrap();
+            let device = ctl.device(1, true, &eq);
+            ctl.send(Command::SetDevice {
+                track: t,
+                slot: 1 + c,
+                device,
+            })
+            .unwrap();
+            let lo = (36 + c * 6) as f32;
+            spec.key = Zone::new(lo, lo + 5.0, 0.0, 0.0);
+            if fx {
+                spec.order = Order::new(&[1 + c as u16]);
+            }
+            spec.pan = c as f32 / chains as f32 - 0.5;
+        }
+        ctl.send(Command::SetChainLayout {
+            track: t,
+            slot: 0,
+            layout: Box::new(layout),
+        })
+        .unwrap();
+        ctl.send(Command::SetDeviceOrder {
+            track: t,
+            order: Order::new(&[0]),
+        })
+        .unwrap();
+        let notes = (0..8)
+            .map(|i| Note {
+                start: 0,
+                len: SAMPLE_RATE as u64 * 600,
+                pitch: 36 + (i * 6 % 48) as u8,
+                velocity: 0.8,
+            })
+            .collect();
+        ctl.send(Command::AddMidiClip {
+            track: t,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: SAMPLE_RATE as u64 * 600,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+        let (mut l, mut r) = (vec![0.0; block], vec![0.0; block]);
+        engine.process(&mut l, &mut r);
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// [`run_drums`]'s pattern on a Drum Rack of 16 pad chains: each pad its own Drum Sampler,
+/// choke groups as there; with `fx`, an EQ on every pad and every pad sending to a return chain
+/// with an EQ of its own.
+pub fn run_drum_rack(tracks: usize, block: usize, blocks: usize, fx: bool) -> Report {
+    use crate::chain::{Order, DRUM_RACK};
+    use crate::racks::{chain_lane, ChainLayout, Zone};
+    use crate::sampler::{Kind, PadSettings, FIRST_PAD, PADS};
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: 8 * PADS + 64,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let samples: Vec<Arc<Sample>> = (0..PADS as u32)
+        .map(|i| noise_sample(0x2545_f491 ^ (i * 77_777), 0.2))
+        .collect();
+    let eq = [1.0, 40.0, 120.0, 2.0, 1000.0, -3.0, 0.9, 8000.0, 1.5];
+    let step = SAMPLE_RATE as u64 / 16;
+    let steps = 16 * 600;
+    for t in 0..tracks {
+        ctl.send(Command::SetInstrument {
+            track: t,
+            synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        let device = ctl.device(DRUM_RACK, true, &[]);
+        ctl.send(Command::SetDevice {
+            track: t,
+            slot: 0,
+            device,
+        })
+        .unwrap();
+        let mut layout = ChainLayout {
+            count: PADS,
+            return_count: fx as usize,
+            ..Default::default()
+        };
+        for (pad, s) in samples.iter().enumerate() {
+            let lane = chain_lane(t, pad);
+            ctl.send(Command::SetInstrument {
+                track: lane,
+                synth: Some(crate::synth::SynthSettings::default()),
+            })
+            .unwrap();
+            ctl.send(Command::SetInstrumentKind {
+                track: lane,
+                kind: Kind::Drums,
+            })
+            .unwrap();
+            ctl.send(Command::SetDrumPadSample {
+                track: lane,
+                pad: 0,
+                sample: Some(s.clone()),
+            })
+            .unwrap();
+            ctl.send(Command::SetDrumPad {
+                track: lane,
+                pad: 0,
+                settings: PadSettings {
+                    tune: (pad as f32 - 8.0) * 0.5,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            let device = ctl.device(1, true, &eq);
+            ctl.send(Command::SetDevice {
+                track: t,
+                slot: 1 + pad,
+                device,
+            })
+            .unwrap();
+            let spec = &mut layout.chains[pad];
+            let note = (FIRST_PAD as usize + pad) as f32;
+            spec.key = Zone::new(note, note, 0.0, 0.0);
+            spec.play = FIRST_PAD;
+            spec.pan = pad as f32 / 8.0 - 1.0;
+            spec.choke = (pad % 4 == 3) as u8;
+            if fx {
+                spec.sends[0] = 0.3;
+                spec.order = Order::new(&[1 + pad as u16]);
+            }
+            if pad % 4 == 3 {
+                let (mut l, mut r) = (vec![0.0; block], vec![0.0; block]);
+                engine.process(&mut l, &mut r);
+            }
+        }
+        let device = ctl.device(1, true, &eq);
+        ctl.send(Command::SetDevice {
+            track: t,
+            slot: 1 + PADS,
+            device,
+        })
+        .unwrap();
+        layout.returns[0].order = Order::new(&[1 + PADS as u16]);
+        ctl.send(Command::SetChainLayout {
+            track: t,
+            slot: 0,
+            layout: Box::new(layout),
+        })
+        .unwrap();
+        ctl.send(Command::SetDeviceOrder {
+            track: t,
+            order: Order::new(&[0]),
+        })
+        .unwrap();
+        let notes = (0..steps)
+            .flat_map(|i| {
+                (0..3).map(move |k| Note {
+                    start: i as u64 * step,
+                    len: step / 2,
+                    pitch: FIRST_PAD + ((i * 5 + k * 7 + t) % PADS) as u8,
+                    velocity: 0.5 + 0.1 * k as f32,
+                })
+            })
+            .collect();
+        ctl.send(Command::AddMidiClip {
+            track: t,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: steps as u64 * step,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+        let (mut l, mut r) = (vec![0.0; block], vec![0.0; block]);
+        engine.process(&mut l, &mut r);
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
 /// The mix of [`run_taps`] (EQ and a send on every track) with the cue bus playing a preview
 /// when `cue` (a browser preview while the song plays).
 pub fn run_cue(tracks: usize, block: usize, blocks: usize, cue: bool) -> Report {

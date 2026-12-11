@@ -833,6 +833,9 @@ pub enum Msg {
         order: Vec<f64>,
         #[serde(default)]
         racks: Vec<devices::RackJson>,
+        /// Instrument, Drum and MIDI Effect Racks' chains.
+        #[serde(default)]
+        chains: Vec<devices::ChainsJson>,
     },
     Midi {
         track: usize,
@@ -1585,10 +1588,13 @@ impl Backend {
                 units,
                 order,
                 racks,
+                chains,
             } => {
                 let mut out = Vec::new();
                 self.devices
-                    .apply(&self.ctl, track, units, order, racks, |c| out.push(c));
+                    .apply(&self.ctl, track, units, order, racks, chains, |c| {
+                        out.push(c)
+                    });
                 for c in out {
                     self.send(c);
                 }

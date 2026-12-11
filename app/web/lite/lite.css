@@ -112,7 +112,7 @@ body.no-devices { --dev-h: 0px; }
 body.no-devices .devices { display: none; }
 .devices { position: absolute; left: 0; right: 0; bottom: 0; height: var(--dev-h); display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); background: var(--panel); overflow-x: auto; align-items: stretch; }
 .devices .spacer { flex: 1; min-width: 8px; }
-.dev-track { display: flex; flex-direction: column; gap: 6px; width: 110px; padding: 4px 2px; }
+.dev-track { display: flex; flex-direction: column; gap: 6px; width: 110px; flex: none; padding: 4px 2px; }
 .dev-track .swatch { width: 100%; height: 4px; border-radius: 2px; }
 .dev-track .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device { flex: none; position: relative; display: flex; flex-direction: column; gap: 8px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; min-width: 150px; }
@@ -348,8 +348,8 @@ button.ses-rec.on, button.ses-arr-rec.on { background: #ff4d5e; border-color: #f
 .pp-field, .pp-check { display: flex; align-items: center; gap: 4px; color: var(--muted); }
 .pp-check input { accent-color: var(--accent); margin: 0; }
 /* ---- What a track plays; the Sampler and the Drum Rack ---- */
-.inst-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; margin-top: 2px; }
-button.inst-choice { padding: 2px 3px; font-size: 10px; white-space: nowrap; text-align: center; border-radius: 5px; background: #0d0f14; color: var(--muted); border-color: transparent; }
+.inst-pick { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3px; margin-top: 2px; }
+button.inst-choice { padding: 2px 3px; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; text-align: center; border-radius: 5px; background: #0d0f14; color: var(--muted); border-color: transparent; }
 button.inst-choice:hover:not(:disabled) { color: var(--text); border-color: var(--line); }
 button.inst-choice.on { background: var(--accent); color: #031316; border-color: var(--accent); font-weight: 600; }
 button.inst-choice:disabled { opacity: 0.35; cursor: default; }
@@ -641,3 +641,40 @@ button.dev-save:hover { color: var(--text); }
 .device:is(.drift, .fm) .plug-body > .params:has(> .param:nth-of-type(9)) { grid-template-columns: repeat(4, minmax(52px, auto)); max-width: 250px; }
 .dev-group { grid-column: 1 / -1; width: 100%; font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.55; border-bottom: 1px solid var(--line); padding-bottom: 2px; }
 .device.drumbuss .params, .device.shifter .params { max-width: 460px; }
+
+/* Instrument, Drum and MIDI Effect Racks: macros on top, the chain list (or pads) on the left,
+   the selected chain's devices beside it. */
+.device.chain-rack { width: auto; min-width: 520px; gap: 8px; }
+.rack-macro-area { display: flex; flex-direction: column; gap: 4px; flex: none; }
+.chain-rack .rack-macros { display: grid; grid-template-columns: repeat(4, auto); gap: 4px 6px; }
+.chain-rack .rack-macro .param, .chain-rack .rack-macro .param .knob { min-width: 48px; }
+.rack-vars { max-width: 230px; flex-direction: row; }
+.rack-vars { flex-wrap: wrap; gap: 4px; align-items: center; }
+.rack-var { display: inline-flex; gap: 1px; }
+.rack-var button { font-size: 10px; padding: 1px 6px; }
+.chain-rack-body { display: flex; gap: 10px; align-items: flex-start; }
+.chain-list { display: flex; flex-direction: column; gap: 3px; width: 430px; flex: none; max-height: 150px; overflow-y: auto; }
+.chain-row { display: flex; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 6px; border: 1px solid transparent; cursor: pointer; }
+.chain-row.sel { border-color: var(--accent); background: #12151d; }
+.chain-row.muted .chain-name { opacity: 0.5; }
+.chain-row .param, .chain-row .param .knob { min-width: 40px; }
+.chain-row .param small { display: none; }
+.chain-name { width: 80px; font-size: 11px; font-weight: 600; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
+.zone-bar { position: relative; flex: 1; height: 16px; background: #0d0f14; border: 1px solid var(--line); border-radius: 4px; cursor: ew-resize; min-width: 140px; }
+.zone-fill { position: absolute; top: 1px; bottom: 1px; border-radius: 3px; }
+.zone-selector { position: absolute; top: -2px; bottom: -2px; width: 2px; background: #ffb547; pointer-events: none; }
+.dev-buttons.zone-tabs { flex-direction: row; justify-content: start; gap: 4px; }
+.zone-tabs button { font-size: 10px; padding: 1px 8px; }
+.chain-list .dev-buttons { flex-direction: row; justify-content: start; }
+.zone-knobs { gap: 6px; }
+.chain-rack .rack-chain-devices { min-width: 200px; flex-wrap: nowrap; }
+.chain-empty { align-self: center; max-width: 160px; }
+.drum-pads { display: flex; flex-direction: column; gap: 4px; flex: none; }
+.drum-bank { align-items: center; gap: 4px; }
+.pad.muted { opacity: 0.5; }
+.drum-pad-chain { display: flex; flex-direction: column; gap: 6px; flex: 1; }
+.drum-chain-head { align-items: center; gap: 6px; }
+.drum-returns { display: flex; flex-direction: column; gap: 6px; flex: none; }
+.device.chain-rack.mapping .rack-chain-devices .knob[data-field] { outline: 1px dashed #c58cff; cursor: copy; }
+.device.drum-sampler { min-width: 320px; }
+.device.plugin-entry { min-width: 180px; }

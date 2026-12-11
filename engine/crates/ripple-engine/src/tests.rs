@@ -3730,7 +3730,7 @@ fn a_clips_bend_lane_bends_the_synth_and_a_seek_chases_it() {
     let (l, _) = run(&mut e, 24_000);
     // The note itself started before the seek, so it is not heard: only a lane is chased.
     assert!(l.iter().all(|x| x.abs() < 1e-6), "notes aren't chased");
-    let s = e.tracks[0].synth.controls();
+    let s = e.tracks[0].inst.synth.controls();
     assert_eq!(s.bend, 1.0, "the bend chased");
 }
 
@@ -3820,7 +3820,7 @@ fn live_controllers_bend_a_listening_track() {
     })
     .unwrap();
     run(&mut e, 64);
-    let s = *e.tracks[0].synth.controls();
+    let s = *e.tracks[0].inst.synth.controls();
     assert_eq!(s.bend, -1.0, "unheard");
     assert!(!s.sustain, "the pedal going down is not heard either");
     // An audio track refuses controllers.
@@ -3982,7 +3982,7 @@ fn chased_and_stepped(notes_in_block: u64, lanes: u8) -> Vec<f32> {
     c.send(Command::Seek(1000)).unwrap();
     c.send(Command::Play).unwrap();
     run(&mut e, 1024);
-    vec![e.tracks[0].synth.controls().modulation]
+    vec![e.tracks[0].inst.synth.controls().modulation]
 }
 
 #[test]
@@ -4022,13 +4022,13 @@ fn the_loop_coming_round_lets_the_sustain_pedal_up() {
     c.send(Command::Play).unwrap();
     run(&mut e, 900);
     assert!(
-        e.tracks[0].synth.controls().sustain,
+        e.tracks[0].inst.synth.controls().sustain,
         "pressed in the first pass"
     );
     // Round again: before 500 the pedal is up, so the note at 100 ends on time.
     run(&mut e, 400);
     assert!(
-        !e.tracks[0].synth.controls().sustain,
+        !e.tracks[0].inst.synth.controls().sustain,
         "up after the loop came round"
     );
 }

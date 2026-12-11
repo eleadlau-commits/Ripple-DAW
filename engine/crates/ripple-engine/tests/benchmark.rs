@@ -291,6 +291,32 @@ fn routing_a_song_in_one_block_grows_about_linearly_with_the_tracks() {
 }
 
 /// The run with the lowest load of `n` (other tests and machines only ever add time).
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn instrument_and_drum_racks_leave_headroom() {
+    let _turn = turn();
+    // 32 tracks of an 8-chain Instrument Rack (an 8-note chord split over the chains, an EQ in
+    // each) about 26% of a fast desktop core; 32 Drum Racks of 16 pad chains, each with an EQ,
+    // and a return, about 38%. The quietest of three runs is the measure.
+    let r = best_of(3, || bench::run_instrument_rack(32, 128, 600, 8, true));
+    println!("Instrument Rack: load {:.1}%", r.load() * 100.0);
+    assert!(
+        r.load() < 0.75,
+        "32 Instrument Racks of 8 chains use {:.1}% of the audio thread",
+        r.load() * 100.0
+    );
+    let r = best_of(3, || bench::run_drum_rack(32, 128, 600, true));
+    println!("Drum Rack: load {:.1}%", r.load() * 100.0);
+    assert!(
+        r.load() < 0.9,
+        "32 Drum Racks of 16 pad chains use {:.1}% of the audio thread",
+        r.load() * 100.0
+    );
+}
+
 fn best_of(n: usize, mut run: impl FnMut() -> bench::Report) -> bench::Report {
     (0..n)
         .map(|_| run())

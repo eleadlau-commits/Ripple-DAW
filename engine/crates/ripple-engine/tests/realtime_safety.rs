@@ -1785,3 +1785,306 @@ fn process_never_allocates_or_frees() {
     let recs = ctl.take_recordings();
     assert!(!recs.is_empty(), "the recording path was exercised");
 }
+
+/// Instrument Racks, Drum Racks and MIDI Effect Racks never touch the allocator either: chains'
+/// instruments made, switched and taken away, layouts changing, notes through every zone,
+/// pads choking and sending to returns with effects in them, macros moving a chain's device and
+/// a plug-in, the selector automated, MIDI Effect Rack chains merging an arpeggio and chords.
+#[test]
+fn racks_never_allocate() {
+    use ripple_engine::chain::{
+        MacroMap, Order, RackLayout, CHAIN_RACK_FLOATS, DRUM_RACK, INSERT_BASE, INSTRUMENT_RACK,
+        MIDI_RACK, SELECTOR,
+    };
+    use ripple_engine::racks::{chain_lane, ChainLayout, Zone, CHAINS, RETURNS as DR_RETURNS};
+    use ripple_engine::sampler::Kind;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 4,
+        clips_per_track: 4,
+        queue: 1024,
+        voices: 16,
+        ..Config::default()
+    });
+    let hit = Arc::new(Sample::new(vec![0.25; 4800], vec![0.25; 4800]));
+    let (mut left, mut right) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+    let mut total = 0;
+    let mut loud = 0.0f32;
+    // Track 0: an Instrument Rack (slot 0) with a reverb (slot 1) in its second chain and a
+    // utility (slot 2) in its third; a plug-in in insert slot 0 in the first chain.
+    // Track 1: a Drum Rack (slot 0), a delay in its first return (slot 1), a utility in pad 3
+    // (slot 2). Track 2: a MIDI Effect Rack (slot 0) with an arpeggiator (slot 1) and a chord
+    // (slot 2) in its chains, then an Instrument Rack (slot 3).
+    for track in 0..3 {
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::SetTrackArm { track, arm: true }).unwrap();
+    }
+    ctl.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(Box::new(Plug(0, 0))),
+    })
+    .unwrap();
+    let put = |ctl: &mut ripple_engine::Controller, track, slot, code, floats: &[f32]| {
+        let device = ctl.device(code, true, floats);
+        ctl.send(Command::SetDevice {
+            track,
+            slot,
+            device,
+        })
+        .unwrap();
+    };
+    put(&mut ctl, 0, 0, INSTRUMENT_RACK, &[0.3; CHAIN_RACK_FLOATS]);
+    put(&mut ctl, 0, 1, 6, &[1.0, 0.5, 0.5, 1.0, 10.0, 0.5]);
+    put(&mut ctl, 0, 2, 5, &[1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    put(&mut ctl, 1, 0, DRUM_RACK, &[]);
+    put(
+        &mut ctl,
+        1,
+        1,
+        7,
+        &[1.0, 1.0, 0.5, 250.0, 0.4, 0.0, 0.5, 0.5],
+    );
+    put(
+        &mut ctl,
+        1,
+        2,
+        5,
+        &[1.0, -6.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    );
+    put(&mut ctl, 2, 0, MIDI_RACK, &[]);
+    put(&mut ctl, 2, 1, 32, &[1.0, 0.0, 0.125, 0.5, 2.0, 0.0]);
+    put(&mut ctl, 2, 2, 33, &[1.0, 4.0, 7.0, 0.0, 0.0, 0.0, 0.0]);
+    put(&mut ctl, 2, 3, INSTRUMENT_RACK, &[]);
+    for (track, order) in [(0, vec![0]), (1, vec![0]), (2, vec![0, 3])] {
+        ctl.send(Command::SetDeviceOrder {
+            track,
+            order: Order::new(&order),
+        })
+        .unwrap();
+    }
+    // Macros: the instrument rack's first moves the utility's gain and the plug-in.
+    let mut maps = RackLayout::default();
+    maps.maps[0] = MacroMap {
+        macro_index: 0,
+        target: 2,
+        param: 1,
+        min: -12.0,
+        max: 6.0,
+        log: false,
+    };
+    maps.maps[1] = MacroMap {
+        macro_index: 0,
+        target: INSERT_BASE,
+        param: 7,
+        min: 0.0,
+        max: 1.0,
+        log: false,
+    };
+    maps.map_count = 2;
+    ctl.send(Command::SetRackLayout {
+        track: 0,
+        slot: 0,
+        layout: Box::new(maps),
+    })
+    .unwrap();
+    // The selector automated.
+    let sel = Arc::new(Envelope::new(vec![(0, 0.0), (48_000, 127.0)]));
+    ctl.send(Command::SetAutomation {
+        track: 0,
+        param: Param::Unit {
+            slot: 0,
+            index: SELECTOR as u16,
+        },
+        envelope: Some(sel),
+    })
+    .unwrap();
+    let kinds = [
+        Kind::Synth,
+        Kind::Drums,
+        Kind::Wavetable,
+        Kind::Drift,
+        Kind::Fm,
+        Kind::Sampler,
+    ];
+    ctl.send(Command::Play).unwrap();
+    for round in 0..160u32 {
+        // Chains' instruments come and go, switch kinds, and take settings and samples.
+        if round % 10 == 0 {
+            for chain in 0..4 {
+                let track = chain_lane(0, chain);
+                if round % 50 == 40 && chain == 3 {
+                    ctl.send(Command::SetInstrument { track, synth: None })
+                        .unwrap();
+                    continue;
+                }
+                ctl.send(Command::SetInstrument {
+                    track,
+                    synth: Some(SynthSettings::default()),
+                })
+                .unwrap();
+                ctl.send(Command::SetInstrumentKind {
+                    track,
+                    kind: kinds[(chain + round as usize / 10) % kinds.len()],
+                })
+                .unwrap();
+                ctl.send(Command::SetDrumPad {
+                    track,
+                    pad: 0,
+                    settings: PadSettings::default(),
+                })
+                .unwrap();
+                ctl.send(Command::SetDrumPadSample {
+                    track,
+                    pad: 0,
+                    sample: Some(hit.clone()),
+                })
+                .unwrap();
+            }
+            for pad in 0..16 {
+                let track = chain_lane(1, pad);
+                ctl.send(Command::SetInstrument {
+                    track,
+                    synth: Some(SynthSettings::default()),
+                })
+                .unwrap();
+                ctl.send(Command::SetInstrumentKind {
+                    track,
+                    kind: if pad % 4 == 3 {
+                        Kind::Synth
+                    } else {
+                        Kind::Drums
+                    },
+                })
+                .unwrap();
+                ctl.send(Command::SetDrumPadSample {
+                    track,
+                    pad: 0,
+                    sample: Some(hit.clone()),
+                })
+                .unwrap();
+            }
+            for chain in 0..2 {
+                ctl.send(Command::SetInstrument {
+                    track: chain_lane(2, chain),
+                    synth: Some(SynthSettings::default()),
+                })
+                .unwrap();
+            }
+        }
+        // Layouts change: zones, mix, choke groups, sends, returns.
+        if round % 7 == 0 {
+            let x = (round % 13) as f32;
+            let mut l = ChainLayout {
+                count: 4,
+                ..Default::default()
+            };
+            for (c, spec) in l.chains.iter_mut().take(4).enumerate() {
+                spec.key = Zone::new(c as f32 * 30.0, c as f32 * 30.0 + 40.0, x, 3.0);
+                spec.vel = Zone::new(0.0, 127.0, x * 2.0, 0.0);
+                spec.sel = Zone::new(c as f32 * 32.0, c as f32 * 32.0 + 40.0, 4.0, 4.0);
+                spec.pan = 0.5 - c as f32 * 0.3;
+                spec.mute = round % 21 == 0 && c == 2;
+                spec.solo = round % 35 == 0 && c == 1;
+            }
+            l.chains[0].order = Order::new(&[INSERT_BASE]);
+            l.chains[1].order = Order::new(&[1]);
+            l.chains[2].order = Order::new(&[2]);
+            ctl.send(Command::SetChainLayout {
+                track: 0,
+                slot: 0,
+                layout: Box::new(l),
+            })
+            .unwrap();
+            let mut d = ChainLayout {
+                count: 16,
+                return_count: 2,
+                ..Default::default()
+            };
+            for (p, spec) in d.chains.iter_mut().take(16).enumerate() {
+                let n = 36.0 + p as f32;
+                spec.key = Zone::new(n, n, 0.0, 0.0);
+                spec.play = 36;
+                spec.choke = if p % 3 == 0 { 1 } else { 0 };
+                spec.sends = [x / 13.0; DR_RETURNS];
+            }
+            d.chains[3].order = Order::new(&[2]);
+            d.returns[0].order = Order::new(&[1]);
+            ctl.send(Command::SetChainLayout {
+                track: 1,
+                slot: 0,
+                layout: Box::new(d),
+            })
+            .unwrap();
+            let mut m = ChainLayout {
+                count: 3,
+                ..Default::default()
+            };
+            m.chains[0].order = Order::new(&[1]);
+            m.chains[1].order = Order::new(&[2]);
+            m.chains[1].key = Zone::new(60.0, 127.0, x, 0.0);
+            m.chains[2].vel = Zone::new(0.0, 90.0, 0.0, 20.0);
+            ctl.send(Command::SetChainLayout {
+                track: 2,
+                slot: 0,
+                layout: Box::new(m),
+            })
+            .unwrap();
+            ctl.send(Command::SetChainLayout {
+                track: 2,
+                slot: 3,
+                layout: Box::new(ChainLayout {
+                    count: 2,
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+            // A layout for a slot without a rack is refused and comes back.
+            ctl.send(Command::SetChainLayout {
+                track: 3,
+                slot: 9,
+                layout: Box::default(),
+            })
+            .unwrap();
+            // A chain lane past the chains a track has names nothing.
+            ctl.send(Command::SetSampler {
+                track: chain_lane(3, CHAINS - 1),
+                settings: SamplerSettings::default(),
+            })
+            .unwrap();
+        }
+        // Notes across the zones, pads, and the MIDI rack.
+        for track in 0..3 {
+            let p = [36u8, 40, 48, 60, 72, 90, 37, 39][(round as usize + track) % 8];
+            let v = ((round * 37) % 127) as f32 / 127.0;
+            if round % 3 == 0 {
+                ctl.send(Command::NoteOn {
+                    track,
+                    pitch: p,
+                    velocity: v.max(0.1),
+                })
+                .unwrap();
+            } else if round % 3 == 2 {
+                ctl.send(Command::NoteOff { track, pitch: p }).unwrap();
+            }
+        }
+        if round % 40 == 39 {
+            // The transport stops and starts: everything held is let go.
+            ctl.send(Command::Stop).unwrap();
+            ctl.send(Command::Play).unwrap();
+        }
+        let n = [128, 64, 512, 1, 333][round as usize % 5];
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        loud = left[..n].iter().fold(loud, |m, x| m.max(x.abs()));
+        ctl.collect();
+    }
+    assert!(loud > 0.01, "the racks played");
+    assert_eq!(total, 0, "racks touched the allocator {total} times");
+    assert!(ctl.status().refused() > 0);
+    assert_eq!(ctl.status().leaked(), 0);
+}

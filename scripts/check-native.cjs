@@ -213,12 +213,14 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'devices' && m.track === 0 && m.units.find((u) => u.code === 8)?.floats[2] > 2000), null, { timeout: 5000 });
     assert.equal((await page.evaluate(() => window.__sent.findLast((m) => m.type === 'devices' && m.track === 0)?.units.find((u) => u.code === 8).floats.length)), 15, 'every setting\'s number, in the engine\'s order');
 
-    // A Drum Rack on track 7: the pick, a pad loaded from a dropped file (its audio goes up as a
-    // raw sample), a click auditions it, and the status lights the pad.
+    // A Drum Rack on track 7: the pick (the rack a device of the track), a pad loaded from a
+    // dropped file (its chain's Drum Sampler on the chain's lane, its audio up as a raw sample), a
+    // click auditions it, and the status lights the pad (its chain's bit).
     await page.click('.head >> nth=6 >> .name');
     await page.waitForFunction(() => ripple.ui.lane === 6);
     await page.click('#devices .inst-choice[data-kind="drums"]');
-    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'instrument' && m.track === 6 && m.kind === 'drums' && m.synth));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'devices' && m.track === 6 && m.units.some((u) => u.code === 66) && m.chains?.length === 1));
+    const padLane = 0x2000 + 6 * 128;
     const before = samples;
     await page.evaluate(() => {
       const n = 4800, buf = new ArrayBuffer(44 + 2 * n), v = new DataView(buf);
@@ -229,14 +231,15 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       for (let i = 0; i < n; i++) v.setInt16(44 + 2 * i, Math.round(Math.sin(i / 20) * 20000), true);
       const dt = new DataTransfer();
       dt.items.add(new File([buf], 'Snare.wav', { type: 'audio/wav' }));
-      document.querySelector('#devices .pad[data-pad="2"]').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+      document.querySelector('#devices .pad[data-note="38"]').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
     });
-    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pad' && m.track === 6 && m.pad === 2 && m.sample > 0 && m.settings?.oneShot === true), null, { timeout: 10000 });
+    await page.waitForFunction((lane) => window.__sent.some((m) => m.type === 'instrument' && m.track === lane && m.kind === 'drums' && m.synth)
+      && window.__sent.some((m) => m.type === 'pad' && m.track === lane && m.pad === 0 && m.sample > 0 && m.settings?.oneShot === true && m.settings.choke === 0), padLane, { timeout: 10000 });
     assert.equal(samples, before + 1, 'the pad\'s audio went up');
-    await page.click('#devices .pad[data-pad="2"]');
+    await page.click('#devices .pad[data-note="38"]');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'audition' && m.track === 6 && m.pitch === 38 && m.velocity > 0) && window.__sent.some((m) => m.type === 'audition' && m.pitch === 38 && m.velocity === 0));
-    await page.evaluate(() => { window.__padBits = 4; });
-    await page.waitForSelector('#devices .pad[data-pad="2"].hit', { timeout: 5000 });
+    await page.evaluate(() => { window.__padBits = 1; });
+    await page.waitForSelector('#devices .pad[data-note="38"].hit', { timeout: 5000 });
     await page.evaluate(() => { window.__padBits = 0; });
     // The Sampler's settings go out when a knob moves.
     await page.click('#devices .inst-choice[data-kind="sampler"]');
@@ -260,9 +263,10 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.ok(r.frames > 48000 && r.start === 0, `frames ${r.frames}`);
     assert.ok(r.messages.some((m) => m.type === 'clip') && r.messages.some((m) => m.type === 'timing'), 'the song goes with it');
     assert.ok(!r.messages.some((m) => m.type === 'loop' || m.type === 'play'), 'nothing live');
-    assert.ok(r.messages.some((m) => m.type === 'pad' && m.track === 6 && m.pad === 2 && m.sample > 0), 'the Drum Rack goes with it');
-    assert.ok(r.messages.some((m) => m.type === 'instrument' && m.track === 6 && m.kind === 'drums'));
+    assert.ok(r.messages.some((m) => m.type === 'pad' && m.track === padLane && m.pad === 0 && m.sample > 0), 'the Drum Rack goes with it');
+    assert.ok(r.messages.some((m) => m.type === 'instrument' && m.track === padLane && m.kind === 'drums'));
     assert.ok(!r.messages.some((m) => m.type === 'audition'), 'auditions are live only');
+    assert.ok(r.messages.some((m) => m.type === 'devices' && m.track === 6 && m.chains?.[0]?.chains === 1), 'the Drum Rack\'s pad chains go with it');
     assert.ok(r.messages.some((m) => m.type === 'devices' && m.track === 0 && m.units.some((u) => u.code === 7 && u.on)), 'the Delay insert goes with it');
     // A loudness target renders the song once before the master (chain off, fader at 1); the
     // limiter passes run in the app on the render it keeps, and only the last is kept.

@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 /// Device slots per track, return and the master (made with the engine; a rack's devices take
 /// slots too).
-pub const SLOTS: usize = 32;
+pub const SLOTS: usize = 64;
 /// The most numbers a device's settings take.
 pub const FLOATS: usize = 96;
 /// The most entries one order (the top level, or one of a rack's chains) holds.
@@ -78,6 +78,11 @@ pub enum Role {
     Midi,
     /// An Audio Effect Rack: parallel chains of audio devices, summed.
     Rack,
+    /// An Instrument Rack or a Drum Rack ([`crate::racks`]): plays the track's notes in place
+    /// of its instrument; its chains' instruments are the track's.
+    Instrument,
+    /// A MIDI Effect Rack: parallel chains of MIDI effects, merged.
+    MidiRack,
 }
 
 /// What a block gives the devices.
@@ -371,7 +376,37 @@ pub const KINDS: &[KindInfo] = &[
         role: Role::Rack,
         make: |_| Box::new(Passthrough),
     },
+    KindInfo {
+        code: INSTRUMENT_RACK,
+        name: "instrumentRack",
+        floats: CHAIN_RACK_FLOATS,
+        role: Role::Instrument,
+        make: |_| Box::new(Passthrough),
+    },
+    KindInfo {
+        code: DRUM_RACK,
+        name: "drumRack",
+        floats: CHAIN_RACK_FLOATS,
+        role: Role::Instrument,
+        make: |_| Box::new(Passthrough),
+    },
+    KindInfo {
+        code: MIDI_RACK,
+        name: "midiRack",
+        floats: CHAIN_RACK_FLOATS,
+        role: Role::MidiRack,
+        make: |_| Box::new(Passthrough),
+    },
 ];
+
+/// The Instrument Rack's, the Drum Rack's and the MIDI Effect Rack's codes.
+pub const INSTRUMENT_RACK: u16 = 65;
+pub const DRUM_RACK: u16 = 66;
+pub const MIDI_RACK: u16 = 67;
+/// Their numbers: the macros (0..1), then the chain selector (0..127).
+pub const CHAIN_RACK_FLOATS: usize = MACROS + 1;
+/// Where the chain selector is in their numbers.
+pub const SELECTOR: usize = MACROS;
 
 /// The Audio Effect Rack's code.
 pub const RACK: u16 = 64;
@@ -399,6 +434,7 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
             rack_defaults(&mut floats);
         }
     }
+    let chained = matches!(info.role, Role::Instrument | Role::MidiRack);
     let mut unit = (info.make)(m);
     unit.set(&floats);
     // Buffers that follow its settings (a Hybrid Reverb's impulse response) come with it.
@@ -414,7 +450,13 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
         over: [f32::NAN; FLOATS],
         driven: false,
         unit,
-        rack: (info.role == Role::Rack).then(|| Box::new(RackState::new(m.max_block))),
+        // Racks of every kind map macros (a rack of chains keeps no audio in its RackState).
+        rack: match info.role {
+            Role::Rack => Some(Box::new(RackState::new(m.max_block))),
+            _ if chained => Some(Box::new(RackState::new(0))),
+            _ => None,
+        },
+        chains: chained.then(|| Box::new(crate::racks::RackChains::new(m.max_block))),
     }))
 }
 
@@ -441,6 +483,8 @@ pub struct Instance {
     driven: bool,
     unit: Box<dyn Unit>,
     rack: Option<Box<RackState>>,
+    /// An Instrument, Drum or MIDI Effect Rack's chains.
+    chains: Option<Box<crate::racks::RackChains>>,
 }
 
 impl std::fmt::Debug for Instance {
@@ -465,6 +509,29 @@ impl Instance {
         } else {
             0.0
         }
+    }
+
+    /// A MIDI effect: runs the events, if it is on and has anything to do.
+    pub(crate) fn run_midi(
+        &mut self,
+        events: &mut Vec<NoteEvent>,
+        spare: &mut Vec<NoteEvent>,
+        scratch: &mut [NoteEvent],
+        clock: &FxClock,
+    ) {
+        if self.role == Role::Midi && self.on && self.unit.midi_active() {
+            self.unit.midi(events, spare, scratch, clock);
+        }
+    }
+
+    /// A MIDI effect that may still make notes with nothing coming in.
+    pub(crate) fn midi_busy(&self) -> bool {
+        self.role == Role::Midi && self.on && self.unit.midi_busy()
+    }
+
+    /// The chain selector of a rack of chains (0..127).
+    pub fn selector(&self) -> f32 {
+        self.eff[SELECTOR]
     }
 }
 
@@ -771,6 +838,88 @@ impl FreeChain {
         Ok(old)
     }
 
+    /// A rack of chains' new layout ([`crate::racks::ChainLayout`]); the old one comes back.
+    /// `Err` gives the new one back when the slot holds no such rack.
+    #[allow(clippy::type_complexity)]
+    pub fn set_chain_layout(
+        &mut self,
+        slot: usize,
+        layout: Box<crate::racks::ChainLayout>,
+    ) -> Result<Box<crate::racks::ChainLayout>, Box<crate::racks::ChainLayout>> {
+        match self
+            .pool
+            .get_mut(slot)
+            .and_then(|s| s.as_deref_mut())
+            .and_then(|i| i.chains.as_deref_mut())
+        {
+            Some(c) => Ok(c.set_layout(layout)),
+            None => Err(layout),
+        }
+    }
+
+    /// The slot of the Instrument or Drum Rack that plays the owner's notes: the first at the
+    /// top of the order.
+    pub fn instrument_rack(&self) -> Option<usize> {
+        self.order.entries().iter().copied().find_map(|e| {
+            let i = self.pool.get(e as usize)?.as_deref()?;
+            (i.role == Role::Instrument).then_some(e as usize)
+        })
+    }
+
+    /// Plays the Instrument or Drum Rack in `slot` over a block ([`crate::racks::play`]): its
+    /// chains' instruments are `insts`. Whether it made any sound.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_rack(
+        &mut self,
+        slot: usize,
+        insts: &mut [Option<Box<crate::instrument::Builtin>>],
+        events: &[NoteEvent],
+        play: &mut crate::racks::Play,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        let Some(mut inst) = self.pool.get_mut(slot).and_then(Option::take) else {
+            return false;
+        };
+        let selector = inst.selector();
+        let on = inst.on;
+        let made = match inst.chains.as_deref_mut() {
+            Some(st) if on => crate::racks::play(
+                st,
+                selector,
+                &mut self.pool,
+                insts,
+                events,
+                play,
+                left,
+                right,
+            ),
+            _ => false,
+        };
+        self.pool[slot] = Some(inst);
+        made
+    }
+
+    /// Whether the rack in `slot`'s chains still sound or ring.
+    pub fn rack_ringing(
+        &self,
+        slot: usize,
+        insts: &[Option<Box<crate::instrument::Builtin>>],
+    ) -> bool {
+        self.get(slot)
+            .and_then(|i| i.chains.as_deref())
+            .is_some_and(|c| c.ringing(insts))
+    }
+
+    /// Every rack of chains forgets which notes its chains hold (all were let go).
+    pub fn forget_notes(&mut self) {
+        for inst in self.pool.iter_mut().flatten() {
+            if let Some(c) = inst.chains.as_deref_mut() {
+                c.forget_notes();
+            }
+        }
+    }
+
     pub fn set_order(&mut self, order: Order) {
         self.order = order;
         self.on = true;
@@ -986,11 +1135,34 @@ impl FreeChain {
         scratch: &mut [NoteEvent],
         clock: &FxClock,
     ) {
-        for &e in self.order.entries() {
-            if let Some(inst) = self.pool.get_mut(e as usize).and_then(|s| s.as_deref_mut()) {
-                if inst.role == Role::Midi && inst.on && inst.unit.midi_active() {
-                    inst.unit.midi(events, spare, scratch, clock);
+        let order = self.order;
+        for &e in order.entries() {
+            let Some(place) = self.pool.get_mut(e as usize) else {
+                continue;
+            };
+            match place.as_deref_mut() {
+                Some(inst) if inst.role == Role::MidiRack => {
+                    if !inst.on {
+                        continue;
+                    }
+                    // It steps out of the pool while its chains run the slots around it.
+                    let mut inst = place.take().expect("a MIDI Effect Rack");
+                    let selector = inst.selector();
+                    if let Some(st) = inst.chains.as_deref_mut() {
+                        crate::racks::midi(
+                            st,
+                            selector,
+                            &mut self.pool,
+                            events,
+                            spare,
+                            scratch,
+                            clock,
+                        );
+                    }
+                    self.pool[e as usize] = Some(inst);
                 }
+                Some(inst) => inst.run_midi(events, spare, scratch, clock),
+                None => {}
             }
         }
     }
@@ -1004,13 +1176,25 @@ impl FreeChain {
 
     /// Whether any MIDI effect at the top has anything to do.
     pub fn midi_active(&self) -> bool {
-        self.top()
-            .any(|i| i.role == Role::Midi && i.on && i.unit.midi_active())
+        self.top().any(|i| {
+            (i.role == Role::Midi && i.on && i.unit.midi_active())
+                || (i.role == Role::MidiRack
+                    && i.on
+                    && i.chains.as_deref().is_some_and(|c| c.layout.count > 0))
+        })
     }
 
     pub fn midi_busy(&self) -> bool {
-        self.top()
-            .any(|i| i.role == Role::Midi && i.on && i.unit.midi_busy())
+        self.top().any(|i| match i.role {
+            Role::Midi => i.midi_busy(),
+            Role::MidiRack => {
+                i.on && i
+                    .chains
+                    .as_deref()
+                    .is_some_and(|c| crate::racks::midi_busy(c, &self.pool))
+            }
+            _ => false,
+        })
     }
 
     pub fn midi_reset(&mut self) {
@@ -1026,7 +1210,8 @@ impl FreeChain {
 
     /// Whether any audio device it runs is on.
     pub fn any_on(&self) -> bool {
-        self.top().any(|i| i.on && i.role != Role::Midi)
+        self.top()
+            .any(|i| i.on && matches!(i.role, Role::Audio | Role::Rack))
     }
 
     /// How long what it runs rings on once its input stops.
@@ -1074,7 +1259,7 @@ impl FreeChain {
 pub const LIMITER: u16 = 13;
 
 #[allow(clippy::too_many_arguments)]
-fn run_list(
+pub(crate) fn run_list(
     pool: &mut [Option<Box<Instance>>],
     inserts: &mut [Option<Box<dyn Plugin>>],
     transport: &Transport,
@@ -1098,7 +1283,7 @@ fn run_list(
             continue;
         };
         match place.as_deref_mut() {
-            Some(inst) if !inst.on || inst.role == Role::Midi => {}
+            Some(inst) if !inst.on || !matches!(inst.role, Role::Audio | Role::Rack) => {}
             Some(inst) if inst.rack.is_none() => inst.unit.process(left, right, ctx),
             Some(_) if depth < DEPTH => {
                 // A rack runs its chains over the slots around it: it steps out of the pool
@@ -1170,7 +1355,12 @@ fn run_rack(
     right[..n].copy_from_slice(&sr[..n]);
 }
 
-fn tail_of(pool: &[Option<Box<Instance>>], list: &[u16], beat: f64, depth: usize) -> u64 {
+pub(crate) fn tail_of(
+    pool: &[Option<Box<Instance>>],
+    list: &[u16],
+    beat: f64,
+    depth: usize,
+) -> u64 {
     let mut t = 0u64;
     for &e in list {
         let Some(inst) = pool.get(e as usize).and_then(|s| s.as_deref()) else {
@@ -1195,13 +1385,19 @@ fn tail_of(pool: &[Option<Box<Instance>>], list: &[u16], beat: f64, depth: usize
     t
 }
 
-fn latency_of(pool: &[Option<Box<Instance>>], list: &[u16], depth: usize) -> usize {
+pub(crate) fn latency_of(pool: &[Option<Box<Instance>>], list: &[u16], depth: usize) -> usize {
     let mut t = 0;
     for &e in list {
         let Some(inst) = pool.get(e as usize).and_then(|s| s.as_deref()) else {
             continue;
         };
         if !inst.on {
+            continue;
+        }
+        if let Some(c) = inst.chains.as_deref() {
+            if inst.role == Role::Instrument && depth < DEPTH {
+                t += c.latency(pool, depth);
+            }
             continue;
         }
         t += match &inst.rack {

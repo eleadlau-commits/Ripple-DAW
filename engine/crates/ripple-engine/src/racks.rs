@@ -1,0 +1,769 @@
+//! Instrument Racks, Drum Racks and MIDI Effect Racks: parallel chains chosen per note.
+//!
+//! An **Instrument Rack** sits where a track's instrument does. Each of its chains holds a
+//! built-in instrument ([`crate::instrument::Builtin`], one per chain, kept on the track) and
+//! its own audio effects (slots of the track's free chain, in an [`Order`]). A note goes to every
+//! chain whose key and velocity zones it falls in and whose chain-select zone holds the rack's
+//! selector; the chains are summed with their volume, pan, mute and solo.
+//!
+//! A **Drum Rack** is the same, with a chain per pad: a pad's key zone is the one note it
+//! receives, it plays its instrument at its own note ([`ChainSpec::play`]), pads of a choke
+//! group cut each other off, and each pad sends to the rack's return chains ([`RETURNS`]),
+//! which are summed with the pads (Live's Drum Rack return chains).
+//!
+//! A **MIDI Effect Rack** sits among a track's MIDI effects: each chain hears the notes in its
+//! zones, runs its MIDI effects over them, and what all chains make is merged.
+//!
+//! **Zones** ([`Zone`]): a range `lo..=hi` (notes, velocities or the selector's 0..127) with a
+//! fade at each end, inside the range: across `fade_lo` steps up from `lo` (and down from `hi`)
+//! a note's level rises from nearly nothing to full. A key or velocity fade scales the note's
+//! velocity (as Live's MIDI Effect Racks do; the instruments' velocity sensitivity then sets how
+//! much quieter it is); a chain-select fade scales the chain's volume, so moving the selector
+//! crossfades chains.
+//!
+//! **Limits.** [`CHAINS`] chains a rack (128: one per note, for a Drum Rack; the page lets an
+//! Instrument or MIDI Effect Rack have 16), [`RETURNS`] return chains a Drum Rack, and the
+//! effects inside take the owner's free-chain slots ([`crate::chain::SLOTS`]). Everything is
+//! made on the control side ([`ChainLayout`] by [`crate::Command::SetChainLayout`], the state
+//! with the rack's device): the audio thread only reads them.
+
+use crate::chain::{self, Ctx, Instance, Order, ORDER};
+use crate::instrument::Builtin;
+use crate::{dsp, NoteEvent, Plugin, Transport};
+
+/// Chains a rack holds: a Drum Rack's pads, or an Instrument or MIDI Effect Rack's chains.
+pub const CHAINS: usize = 128;
+/// A Drum Rack's return chains (Live's six).
+pub const RETURNS: usize = 6;
+/// Choke groups (1..=16; 0 is none).
+pub const CHOKE_GROUPS: u8 = 16;
+/// Events one block can hold in a MIDI Effect Rack (as the engine's block).
+pub const EVENTS: usize = 1024;
+/// Where rack chains' lanes start: a command for a built-in instrument naming
+/// `CHAIN_LANE + track * CHAINS + chain` sets the instrument of chain `chain` of that track's
+/// Instrument or Drum Rack (`RETURN_LANE` for returns is below it, the master above).
+pub const CHAIN_LANE: usize = 0x2000;
+/// Tracks whose chains have lanes.
+pub const CHAIN_TRACKS: usize = 96;
+/// A [`ChainSpec::play`] that plays the note as it came.
+pub const PLAY_AS_IS: u8 = 255;
+
+/// The lane of chain `chain` of `track`'s rack.
+pub fn chain_lane(track: usize, chain: usize) -> usize {
+    CHAIN_LANE + track * CHAINS + chain
+}
+
+/// The track and chain a chain lane names.
+pub fn chain_of(lane: usize) -> Option<(usize, usize)> {
+    let x = lane.checked_sub(CHAIN_LANE)?;
+    (x < CHAIN_TRACKS * CHAINS).then_some((x / CHAINS, x % CHAINS))
+}
+
+/// A key, velocity or chain-select zone: `lo..=hi` (0..127) with fades inside each end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Zone {
+    pub lo: f32,
+    pub hi: f32,
+    pub fade_lo: f32,
+    pub fade_hi: f32,
+}
+
+impl Default for Zone {
+    fn default() -> Self {
+        Self {
+            lo: 0.0,
+            hi: 127.0,
+            fade_lo: 0.0,
+            fade_hi: 0.0,
+        }
+    }
+}
+
+impl Zone {
+    pub fn new(lo: f32, hi: f32, fade_lo: f32, fade_hi: f32) -> Self {
+        Self {
+            lo,
+            hi,
+            fade_lo,
+            fade_hi,
+        }
+    }
+}
+
+/// How loud a zone lets value `v` through: 0 outside it, 1 inside its fades, and across a fade
+/// rising in equal steps to full (at `lo` itself `1 / (fade_lo + 1)`).
+pub fn zone_gain(z: &Zone, v: f32) -> f32 {
+    if !(v >= z.lo && v <= z.hi) {
+        return 0.0;
+    }
+    let mut g = 1.0f32;
+    if z.fade_lo > 0.0 {
+        g = g.min((v - z.lo + 1.0) / (z.fade_lo + 1.0));
+    }
+    if z.fade_hi > 0.0 {
+        g = g.min((z.hi - v + 1.0) / (z.fade_hi + 1.0));
+    }
+    g.clamp(0.0, 1.0)
+}
+
+/// One chain of a rack.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChainSpec {
+    /// Its effects (slots of the owner's free chain, or VST3 insert slots).
+    pub order: Order,
+    pub key: Zone,
+    pub vel: Zone,
+    pub sel: Zone,
+    /// Volume as a gain (0..4), pan -1..1.
+    pub volume: f32,
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+    /// Its choke group, 1..=[`CHOKE_GROUPS`], or 0 for none (Drum Rack pads).
+    pub choke: u8,
+    /// The note its instrument hears, or [`PLAY_AS_IS`] (Drum Rack pads play theirs).
+    pub play: u8,
+    /// How much it sends to each return chain (gains 0..1, after its volume and pan).
+    pub sends: [f32; RETURNS],
+}
+
+impl Default for ChainSpec {
+    fn default() -> Self {
+        Self {
+            order: Order::default(),
+            key: Zone::default(),
+            vel: Zone::default(),
+            sel: Zone::default(),
+            volume: 1.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            choke: 0,
+            play: PLAY_AS_IS,
+            sends: [0.0; RETURNS],
+        }
+    }
+}
+
+/// One of a Drum Rack's return chains.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReturnSpec {
+    pub order: Order,
+    pub volume: f32,
+    pub pan: f32,
+    pub mute: bool,
+}
+
+impl Default for ReturnSpec {
+    fn default() -> Self {
+        Self {
+            order: Order::default(),
+            volume: 1.0,
+            pan: 0.0,
+            mute: false,
+        }
+    }
+}
+
+/// A rack's chains and return chains ([`crate::Command::SetChainLayout`]; boxed, given back).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChainLayout {
+    pub chains: [ChainSpec; CHAINS],
+    pub count: usize,
+    pub returns: [ReturnSpec; RETURNS],
+    pub return_count: usize,
+}
+
+impl Default for ChainLayout {
+    fn default() -> Self {
+        Self {
+            chains: [ChainSpec::default(); CHAINS],
+            count: 0,
+            returns: [ReturnSpec::default(); RETURNS],
+            return_count: 0,
+        }
+    }
+}
+
+impl ChainLayout {
+    pub fn chains(&self) -> &[ChainSpec] {
+        &self.chains[..self.count.min(CHAINS)]
+    }
+
+    pub fn returns(&self) -> &[ReturnSpec] {
+        &self.returns[..self.return_count.min(RETURNS)]
+    }
+
+    /// Which chains are heard: those not muted, or only the soloed ones when any is.
+    pub fn heard(&self) -> u128 {
+        let chains = self.chains();
+        let solo = chains.iter().any(|c| c.solo);
+        chains.iter().enumerate().fold(0, |m, (i, c)| {
+            let on = if solo { c.solo } else { !c.mute };
+            m | ((on as u128) << i)
+        })
+    }
+}
+
+/// A chain's volume and pan as left and right gains: a balance, so a centred chain at 0 dB
+/// passes its instrument's sound unchanged (as the track's own instrument plays it).
+pub fn chain_gains(volume: f32, pan: f32) -> [f32; 2] {
+    let v = volume.max(0.0);
+    let p = if pan.is_finite() {
+        pan.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    [v * (1.0 - p).min(1.0), v * (1.0 + p).min(1.0)]
+}
+
+/// Numbers per chain in [`ChainLayout::from_floats`] before its entries: key, velocity and
+/// chain-select zones (lo, hi, fade lo, fade hi each), volume, pan, mute, solo, choke group,
+/// play note (or [`PLAY_AS_IS`]), the sends, then the count of entries.
+pub const CHAIN_FIELDS: usize = 12 + 6 + RETURNS + 1;
+/// Numbers per return chain before its entries: volume, pan, mute, the count of entries.
+pub const RETURN_FIELDS: usize = 4;
+/// The most numbers a layout takes.
+pub const LAYOUT_FLOATS: usize =
+    CHAINS * (CHAIN_FIELDS + ORDER) + RETURNS * (RETURN_FIELDS + ORDER);
+
+impl ChainLayout {
+    /// A layout from the page's numbers (core/lite.js `chainLayoutFloats`): `chains` chains
+    /// then `returns` return chains, each its fields then its entries ([`CHAIN_FIELDS`],
+    /// [`RETURN_FIELDS`]). What runs short reads as nothing.
+    pub fn from_floats(v: &[f32], chains: usize, returns: usize) -> Self {
+        let mut l = Self::default();
+        let g = |i: usize| v.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+        let zone = |i: usize| Zone::new(g(i), g(i + 1), g(i + 2).max(0.0), g(i + 3).max(0.0));
+        let entries = |at: usize, n: usize, out: &mut Order| {
+            let mut list = [0u16; ORDER];
+            let n = n.min(ORDER);
+            for (k, e) in list.iter_mut().take(n).enumerate() {
+                *e = g(at + k).clamp(0.0, u16::MAX as f32) as u16;
+            }
+            *out = Order::new(&list[..n]);
+        };
+        let mut at = 0;
+        l.count = chains.min(CHAINS);
+        for c in 0..l.count {
+            let s = &mut l.chains[c];
+            s.key = zone(at);
+            s.vel = zone(at + 4);
+            s.sel = zone(at + 8);
+            s.volume = g(at + 12).clamp(0.0, 4.0);
+            s.pan = g(at + 13).clamp(-1.0, 1.0);
+            s.mute = g(at + 14) != 0.0;
+            s.solo = g(at + 15) != 0.0;
+            s.choke = g(at + 16).clamp(0.0, CHOKE_GROUPS as f32) as u8;
+            s.play = g(at + 17).clamp(0.0, 255.0) as u8;
+            for (r, x) in s.sends.iter_mut().enumerate() {
+                *x = g(at + 18 + r).clamp(0.0, 1.0);
+            }
+            let n = g(at + CHAIN_FIELDS - 1).max(0.0) as usize;
+            entries(at + CHAIN_FIELDS, n, &mut s.order);
+            at += CHAIN_FIELDS + n.min(ORDER);
+        }
+        l.return_count = returns.min(RETURNS);
+        for r in 0..l.return_count {
+            let s = &mut l.returns[r];
+            s.volume = g(at).clamp(0.0, 4.0);
+            s.pan = g(at + 1).clamp(-1.0, 1.0);
+            s.mute = g(at + 2) != 0.0;
+            let n = g(at + 3).max(0.0) as usize;
+            entries(at + RETURN_FIELDS, n, &mut s.order);
+            at += RETURN_FIELDS + n.min(ORDER);
+        }
+        l
+    }
+}
+
+/// How loud chain `c` plays a note-on of `pitch` at `velocity` (0..1): its key and velocity
+/// zones' gains (0: it doesn't get it).
+pub fn note_gain(spec: &ChainSpec, pitch: u8, velocity: f32) -> f32 {
+    zone_gain(&spec.key, pitch as f32) * zone_gain(&spec.vel, (velocity * 127.0).round())
+}
+
+/// A rack's running state (made with its device, on the control side).
+pub struct RackChains {
+    pub layout: Box<ChainLayout>,
+    /// Per note, the chains a note-on of it went to (so its note-off follows, whatever the
+    /// zones or the selector do meanwhile).
+    held: [u128; 128],
+    /// Each chain's left and right gains at the end of the last block, and its sends'.
+    current: [[f32; 2]; CHAINS],
+    send_current: [[f32; RETURNS]; CHAINS],
+    ret_current: [[f32; 2]; RETURNS],
+    /// Frames each chain's effects (and each return's) still ring for.
+    ring: [u64; CHAINS],
+    ret_ring: [u64; RETURNS],
+    work: [Vec<f32>; 2],
+    rets: [[Vec<f32>; 2]; RETURNS],
+    /// Per event of the block, the choke groups its note-on hits (Drum Racks).
+    groups: Vec<u32>,
+    /// A MIDI Effect Rack's events: one chain's, and every chain's merged.
+    ev_chain: Vec<NoteEvent>,
+    ev_out: Vec<NoteEvent>,
+}
+
+impl RackChains {
+    pub fn new(max_block: usize) -> Self {
+        let buf = || [vec![0.0; max_block], vec![0.0; max_block]];
+        Self {
+            layout: Box::default(),
+            held: [0; 128],
+            current: [[0.0; 2]; CHAINS],
+            send_current: [[0.0; RETURNS]; CHAINS],
+            ret_current: [[0.0; 2]; RETURNS],
+            ring: [0; CHAINS],
+            ret_ring: [0; RETURNS],
+            work: buf(),
+            rets: std::array::from_fn(|_| buf()),
+            groups: Vec::with_capacity(EVENTS),
+            ev_chain: Vec::with_capacity(EVENTS),
+            ev_out: Vec::with_capacity(EVENTS),
+        }
+    }
+
+    /// A new layout; the old one comes back.
+    pub fn set_layout(&mut self, layout: Box<ChainLayout>) -> Box<ChainLayout> {
+        std::mem::replace(&mut self.layout, layout)
+    }
+
+    /// Whether any chain still sounds or rings.
+    pub fn ringing(&self, insts: &[Option<Box<Builtin>>]) -> bool {
+        let n = self.layout.count.min(CHAINS);
+        (0..n).any(|c| {
+            self.ring[c] > 0
+                || insts
+                    .get(c)
+                    .and_then(|i| i.as_deref())
+                    .is_some_and(Builtin::active)
+        }) || self.ret_ring.iter().any(|&r| r > 0)
+    }
+
+    /// Forgets which chains hold which notes (everything was let go).
+    pub fn forget_notes(&mut self) {
+        self.held = [0; 128];
+    }
+
+    /// The longest delay its chains' effects add (no compensation between chains).
+    pub fn latency(&self, pool: &[Option<Box<Instance>>], depth: usize) -> usize {
+        self.layout
+            .chains()
+            .iter()
+            .map(|c| chain::latency_of(pool, c.order.entries(), depth + 1))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// What an Instrument or Drum Rack plays with.
+pub struct Play<'a> {
+    pub inserts: &'a mut [Option<Box<dyn Plugin>>],
+    pub transport: &'a Transport,
+    pub ctx: &'a Ctx<'a>,
+    /// The frame everything held is let go on (the session took the track over), if any.
+    pub cut: Option<usize>,
+    /// Pads (chains below 32) that started a note, one bit each.
+    pub hits: u32,
+}
+
+/// Plays an Instrument or Drum Rack over a block: the block's events (in time order) go to its
+/// chains, each chain's instrument and effects run, and the chains (and return chains) are
+/// added to `left` and `right`. Whether it made any sound.
+#[allow(clippy::too_many_arguments)]
+pub fn play(
+    st: &mut RackChains,
+    selector: f32,
+    pool: &mut [Option<Box<Instance>>],
+    insts: &mut [Option<Box<Builtin>>],
+    events: &[NoteEvent],
+    p: &mut Play,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> bool {
+    let n = left.len().min(st.work[0].len());
+    let layout = &*st.layout;
+    let count = layout.count.min(CHAINS).min(insts.len());
+    let heard = layout.heard();
+    let beat = 60.0 * crate::SAMPLE_RATE as f64 / p.transport.bpm.max(1.0);
+    // The choke groups each note-on hits (on the chains that take it).
+    st.groups.clear();
+    let choking = layout.chains()[..count].iter().any(|c| c.choke > 0);
+    if choking {
+        for e in events.iter().take(EVENTS) {
+            let mut g = 0u32;
+            if e.is_note() && e.on {
+                for (c, spec) in layout.chains()[..count].iter().enumerate() {
+                    if spec.choke > 0
+                        && heard & (1 << c) != 0
+                        && note_gain(spec, e.pitch, e.velocity) > 0.0
+                    {
+                        g |= 1 << spec.choke.min(CHOKE_GROUPS);
+                    }
+                }
+            }
+            st.groups.push(g);
+        }
+    }
+    let mut any = false;
+    let mut sent = [false; RETURNS];
+    for c in 0..count {
+        let spec = layout.chains[c];
+        let Some(inst) = insts[c].as_deref_mut() else {
+            continue;
+        };
+        let sel = zone_gain(&spec.sel, selector);
+        let open = heard & (1 << c) != 0 && sel > 0.0;
+        let target = if open {
+            let g = chain_gains(spec.volume, spec.pan);
+            [g[0] * sel, g[1] * sel]
+        } else {
+            [0.0, 0.0]
+        };
+        let bit = 1u128 << c;
+        let takes = |e: &NoteEvent, held: &[u128; 128]| -> bool {
+            if !e.is_note() {
+                return true;
+            }
+            if e.on {
+                open && note_gain(&spec, e.pitch, e.velocity) > 0.0
+            } else {
+                held[e.pitch as usize & 127] & bit != 0
+            }
+        };
+        let chokes = |i: usize| {
+            spec.choke > 0
+                && st
+                    .groups
+                    .get(i)
+                    .is_some_and(|g| g & (1 << spec.choke.min(CHOKE_GROUPS)) != 0)
+        };
+        let busy = inst.active()
+            || st.ring[c] > 0
+            || p.cut.is_some()
+            || events.iter().enumerate().any(|(i, e)| {
+                (e.is_note() && takes(e, &st.held)) || (e.is_note() && e.on && chokes(i))
+            });
+        if !busy {
+            st.current[c] = target;
+            st.send_current[c] = [0.0; RETURNS];
+            continue;
+        }
+        // A chain coming in from silence starts at its gains (it has no sound to ramp).
+        if !inst.active() && st.ring[c] == 0 {
+            st.current[c] = target;
+        }
+        let [wl, wr] = &mut st.work;
+        let (wl, wr) = (&mut wl[..n], &mut wr[..n]);
+        wl.fill(0.0);
+        wr.fill(0.0);
+        let mut made = false;
+        let mut pos = 0;
+        let mut cut = p.cut;
+        let play_note = |pitch: u8| {
+            if spec.play == PLAY_AS_IS {
+                pitch
+            } else {
+                spec.play.min(127)
+            }
+        };
+        for (i, e) in events.iter().enumerate() {
+            let at = (e.at as usize).min(n);
+            if let Some(k) = cut.filter(|&k| at >= k) {
+                if k > pos {
+                    made |= inst.process(&mut wl[pos..k], &mut wr[pos..k]);
+                    pos = k;
+                }
+                inst.release_all();
+                for h in st.held.iter_mut() {
+                    *h &= !bit;
+                }
+                cut = None;
+            }
+            let mine = takes(e, &st.held);
+            let choke = e.is_note() && e.on && !mine && chokes(i);
+            if !mine && !choke {
+                continue;
+            }
+            if at > pos {
+                made |= inst.process(&mut wl[pos..at], &mut wr[pos..at]);
+                pos = at;
+            }
+            if choke {
+                inst.choke();
+            } else if !e.is_note() {
+                inst.control(e.kind, e.pitch, e.velocity);
+            } else if e.on {
+                let g = note_gain(&spec, e.pitch, e.velocity);
+                inst.note(true, play_note(e.pitch), (e.velocity * g).max(1.0 / 127.0));
+                st.held[e.pitch as usize & 127] |= bit;
+            } else {
+                inst.note(false, play_note(e.pitch), 0.0);
+                st.held[e.pitch as usize & 127] &= !bit;
+            }
+        }
+        if let Some(k) = cut {
+            let k = k.min(n);
+            if k > pos {
+                made |= inst.process(&mut wl[pos..k], &mut wr[pos..k]);
+                pos = k;
+            }
+            inst.release_all();
+            for h in st.held.iter_mut() {
+                *h &= !bit;
+            }
+        }
+        if pos < n {
+            made |= inst.process(&mut wl[pos..], &mut wr[pos..]);
+        }
+        let hits = inst.take_hits();
+        if hits != 0 && c < 32 {
+            p.hits |= 1 << c;
+        }
+        let fx = spec.order.entries();
+        if !fx.is_empty() {
+            chain::run_list(pool, p.inserts, p.transport, fx, wl, wr, p.ctx, 1);
+        }
+        st.ring[c] = if made {
+            chain::tail_of(pool, fx, beat, 1)
+        } else {
+            st.ring[c].saturating_sub(n as u64)
+        };
+        let from = st.current[c];
+        st.current[c] = target;
+        dsp::apply_ramp_add(wl, wr, from, target, &mut left[..n], &mut right[..n]);
+        any = true;
+        // Its sends: after its volume (and the selector), before its pan.
+        let level = if open {
+            spec.volume.max(0.0) * sel
+        } else {
+            0.0
+        };
+        for r in 0..layout.returns().len() {
+            let s0 = st.send_current[c][r];
+            let s1 = level * spec.sends[r].clamp(0.0, 1.0);
+            st.send_current[c][r] = s1;
+            if s0 == 0.0 && s1 == 0.0 {
+                continue;
+            }
+            let [rl, rr] = &mut st.rets[r];
+            if !sent[r] {
+                rl[..n].fill(0.0);
+                rr[..n].fill(0.0);
+                sent[r] = true;
+            }
+            dsp::apply_ramp_add(wl, wr, [s0, s0], [s1, s1], &mut rl[..n], &mut rr[..n]);
+        }
+    }
+    // The return chains: what the pads sent them, through their effects, added in.
+    for (r, ret) in layout.returns().iter().enumerate() {
+        if !sent[r] && st.ret_ring[r] == 0 {
+            st.ret_current[r] = [0.0, 0.0];
+            continue;
+        }
+        let [rl, rr] = &mut st.rets[r];
+        if !sent[r] {
+            rl[..n].fill(0.0);
+            rr[..n].fill(0.0);
+        }
+        let fx = ret.order.entries();
+        if !fx.is_empty() {
+            chain::run_list(
+                pool,
+                p.inserts,
+                p.transport,
+                fx,
+                &mut rl[..n],
+                &mut rr[..n],
+                p.ctx,
+                1,
+            );
+        }
+        st.ret_ring[r] = if sent[r] {
+            chain::tail_of(pool, fx, beat, 1).max(n as u64)
+        } else {
+            st.ret_ring[r].saturating_sub(n as u64)
+        };
+        let target = if ret.mute {
+            [0.0, 0.0]
+        } else {
+            chain_gains(ret.volume, ret.pan)
+        };
+        let from = st.ret_current[r];
+        st.ret_current[r] = target;
+        dsp::apply_ramp_add(
+            &rl[..n],
+            &rr[..n],
+            from,
+            target,
+            &mut left[..n],
+            &mut right[..n],
+        );
+        any = true;
+    }
+    any
+}
+
+/// Runs a MIDI Effect Rack over the block's events (in time order) in place: each chain gets
+/// the notes in its zones (a fade scales their velocity), runs its MIDI effects, and every
+/// chain's notes are merged, in time order.
+#[allow(clippy::too_many_arguments)]
+pub fn midi(
+    st: &mut RackChains,
+    selector: f32,
+    pool: &mut [Option<Box<Instance>>],
+    events: &mut Vec<NoteEvent>,
+    spare: &mut Vec<NoteEvent>,
+    scratch: &mut [NoteEvent],
+    clock: &crate::midifx::FxClock,
+) {
+    let layout = &*st.layout;
+    let heard = layout.heard();
+    st.ev_out.clear();
+    for (c, spec) in layout.chains().iter().enumerate() {
+        let bit = 1u128 << c;
+        let sel = zone_gain(&spec.sel, selector);
+        let open = heard & bit != 0 && sel > 0.0;
+        st.ev_chain.clear();
+        for e in events.iter() {
+            if st.ev_chain.len() >= EVENTS {
+                break;
+            }
+            let p = e.pitch as usize & 127;
+            if !e.is_note() {
+                if open {
+                    st.ev_chain.push(*e);
+                }
+            } else if e.on {
+                let g = note_gain(spec, e.pitch, e.velocity) * sel;
+                if open && g > 0.0 {
+                    st.ev_chain.push(NoteEvent {
+                        velocity: (e.velocity * g).max(1.0 / 127.0),
+                        ..*e
+                    });
+                    st.held[p] |= bit;
+                }
+            } else if st.held[p] & bit != 0 {
+                st.ev_chain.push(*e);
+                st.held[p] &= !bit;
+            }
+        }
+        for &s in spec.order.entries() {
+            if let Some(inst) = pool.get_mut(s as usize).and_then(|x| x.as_deref_mut()) {
+                inst.run_midi(&mut st.ev_chain, spare, scratch, clock);
+            }
+        }
+        let room = EVENTS.saturating_sub(st.ev_out.len());
+        let k = st.ev_chain.len().min(room);
+        st.ev_out.extend_from_slice(&st.ev_chain[..k]);
+    }
+    events.clear();
+    let k = st.ev_out.len().min(events.capacity());
+    events.extend_from_slice(&st.ev_out[..k]);
+    dsp::sort_stable_by_key(events, scratch, |e| (e.at, e.on));
+}
+
+/// Whether any MIDI effect in a MIDI Effect Rack's chains may still make notes.
+pub fn midi_busy(st: &RackChains, pool: &[Option<Box<Instance>>]) -> bool {
+    st.layout.chains().iter().any(|c| {
+        c.order.entries().iter().any(|&s| {
+            pool.get(s as usize)
+                .and_then(|x| x.as_deref())
+                .is_some_and(Instance::midi_busy)
+        })
+    })
+}
+
+/// A chain's order from up to [`ORDER`] entries.
+pub fn order(entries: &[u16]) -> Order {
+    Order::new(&entries[..entries.len().min(ORDER)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zones_fade_inside_their_ends() {
+        let z = Zone::new(60.0, 72.0, 3.0, 0.0);
+        assert_eq!(zone_gain(&z, 59.0), 0.0);
+        assert_eq!(zone_gain(&z, 73.0), 0.0);
+        assert!((zone_gain(&z, 60.0) - 0.25).abs() < 1e-6);
+        assert!((zone_gain(&z, 61.0) - 0.5).abs() < 1e-6);
+        assert_eq!(zone_gain(&z, 63.0), 1.0);
+        assert_eq!(zone_gain(&z, 72.0), 1.0);
+        let all = Zone::default();
+        assert_eq!(zone_gain(&all, 0.0), 1.0);
+        assert_eq!(zone_gain(&all, 127.0), 1.0);
+        assert_eq!(zone_gain(&all, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn layouts_read_from_numbers() {
+        let mut v = vec![
+            60.0, 72.0, 2.0, 0.0, 0.0, 127.0, 0.0, 0.0, 0.0, 127.0, 0.0, 0.0,
+        ];
+        v.extend([
+            0.5, -1.0, 0.0, 1.0, 3.0, 36.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 32768.0,
+        ]);
+        v.extend([2.0, 0.5, 1.0, 1.0, 7.0]);
+        let l = ChainLayout::from_floats(&v, 1, 1);
+        let c = &l.chains[0];
+        assert_eq!(c.key, Zone::new(60.0, 72.0, 2.0, 0.0));
+        assert_eq!((c.volume, c.pan, c.mute, c.solo), (0.5, -1.0, false, true));
+        assert_eq!((c.choke, c.play, c.sends[0]), (3, 36, 0.25));
+        assert_eq!(c.order.entries(), &[4, 0x8000]);
+        assert_eq!(l.returns[0].order.entries(), &[7]);
+        assert!(l.returns[0].mute && l.returns[0].volume == 2.0);
+        // Short numbers read as nothing.
+        let l = ChainLayout::from_floats(&[], 2, 0);
+        assert_eq!(l.chains[1].order.entries(), &[] as &[u16]);
+    }
+
+    #[test]
+    fn a_centred_chain_passes_its_sound_unchanged() {
+        assert_eq!(chain_gains(1.0, 0.0), [1.0, 1.0]);
+        assert_eq!(chain_gains(2.0, -1.0), [2.0, 0.0]);
+        assert_eq!(chain_gains(1.0, 0.5), [0.5, 1.0]);
+    }
+
+    #[test]
+    fn chain_lanes_round_trip() {
+        assert_eq!(chain_of(chain_lane(3, 17)), Some((3, 17)));
+        assert_eq!(chain_of(0x1000), None);
+        assert_eq!(chain_of(0xffff), None);
+        assert_eq!(chain_of(5), None);
+    }
+
+    #[test]
+    fn solo_and_mute_pick_the_chains_heard() {
+        let mut l = ChainLayout {
+            count: 3,
+            ..Default::default()
+        };
+        assert_eq!(l.heard(), 0b111);
+        l.chains[1].mute = true;
+        assert_eq!(l.heard(), 0b101);
+        l.chains[2].solo = true;
+        assert_eq!(l.heard(), 0b100);
+    }
+
+    #[test]
+    fn velocity_zones_cross_over() {
+        let a = ChainSpec {
+            vel: Zone::new(0.0, 100.0, 0.0, 40.0),
+            ..Default::default()
+        };
+        let b = ChainSpec {
+            vel: Zone::new(60.0, 127.0, 40.0, 0.0),
+            ..Default::default()
+        };
+        let soft = 50.0 / 127.0;
+        assert_eq!(note_gain(&a, 60, soft), 1.0);
+        assert_eq!(note_gain(&b, 60, soft), 0.0);
+        let mid = 80.0 / 127.0;
+        let (ga, gb) = (note_gain(&a, 60, mid), note_gain(&b, 60, mid));
+        assert!(ga > 0.4 && ga < 0.6 && gb > 0.4 && gb < 0.6, "{ga} {gb}");
+    }
+}

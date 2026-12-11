@@ -228,7 +228,13 @@ browser.target($('session'), (e) => {
   const slot = e.target.closest?.('.slot:not(.group)');
   return slot ? { type: 'slot', lane: Number(slot.dataset.lane), scene: slot.dataset.scene } : null;
 });
-browser.target($('devices'), () => (ui.master ? null : { type: 'chain', lane: ui.ret != null ? L.RETURN_LANE + ui.ret : ui.lane }));
+browser.target($('devices'), (e) => {
+  if (ui.master) return null;
+  // Over a rack's chain (its devices): into that chain.
+  const box = e.target.closest?.('.rack-chain-devices[data-rack]');
+  const into = box ? { rack: box.dataset.rack, chain: Number(box.dataset.chain) } : null;
+  return { type: 'chain', lane: ui.ret != null ? L.RETURN_LANE + ui.ret : ui.lane, ...(into ? { into } : {}) };
+});
 
 function toggleSession() {
   session.setOpen(!session.open);

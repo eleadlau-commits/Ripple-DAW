@@ -3,6 +3,7 @@
 //! `applyDevices` does for the browser's engine).
 
 use ripple_engine::chain::{DeviceParams, MacroMap, Order, RackLayout, MACRO_MAPS, RACK_CHAINS};
+use ripple_engine::racks::ChainLayout;
 use ripple_engine::{Command, Controller};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -27,6 +28,18 @@ pub struct RackJson {
     pub maps: Vec<[f64; 6]>,
 }
 
+/// The chains of an Instrument, Drum or MIDI Effect Rack (core/lite.js `chainLayoutFloats`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ChainsJson {
+    pub slot: usize,
+    #[serde(default)]
+    pub chains: usize,
+    #[serde(default)]
+    pub returns: usize,
+    #[serde(default)]
+    pub floats: Vec<f32>,
+}
+
 /// A rack's layout as last sent: its chains' entries and its macro mappings.
 type Layout = (Vec<Vec<f64>>, Vec<[f64; 6]>);
 
@@ -34,6 +47,7 @@ type Layout = (Vec<Vec<f64>>, Vec<[f64; 6]>);
 struct Owner {
     units: HashMap<usize, (u16, bool, Vec<f32>)>,
     racks: HashMap<usize, Layout>,
+    chains: HashMap<usize, ChainsJson>,
     order: Option<Vec<f64>>,
 }
 
@@ -73,6 +87,7 @@ pub fn layout(chains: &[Vec<f64>], maps: &[[f64; 6]]) -> RackLayout {
 
 impl Devices {
     /// The commands that bring `track`'s chain to this, sent through `send`.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         ctl: &Controller,
@@ -80,6 +95,7 @@ impl Devices {
         units: Vec<UnitJson>,
         order: Vec<f64>,
         racks: Vec<RackJson>,
+        chains: Vec<ChainsJson>,
         mut send: impl FnMut(Command),
     ) {
         let st = self.owners.entry(track).or_default();
@@ -105,6 +121,7 @@ impl Devices {
                         });
                     }
                     st.racks.remove(&u.slot);
+                    st.chains.remove(&u.slot);
                 }
             }
             st.units.insert(u.slot, (u.code, u.on, u.floats));
@@ -120,6 +137,17 @@ impl Devices {
                 layout: Box::new(layout(&key.0, &key.1)),
             });
             st.racks.insert(r.slot, key);
+        }
+        for c in chains {
+            if st.chains.get(&c.slot) == Some(&c) {
+                continue;
+            }
+            send(Command::SetChainLayout {
+                track,
+                slot: c.slot,
+                layout: Box::new(ChainLayout::from_floats(&c.floats, c.chains, c.returns)),
+            });
+            st.chains.insert(c.slot, c);
         }
         if st.order.as_ref() != Some(&order) {
             send(Command::SetDeviceOrder {
@@ -142,6 +170,7 @@ impl Devices {
             });
             st.units.remove(&slot);
             st.racks.remove(&slot);
+            st.chains.remove(&slot);
         }
     }
 }
@@ -170,6 +199,7 @@ mod tests {
             vec![unit(0, 1, true, 2.0), unit(1, 2, true, -10.0)],
             vec![0.0, 1.0],
             vec![],
+            vec![],
             |c| sent.push(format!("{c:?}")),
         );
         assert_eq!(sent.len(), 3, "{sent:?}"); // two devices, the order
@@ -179,6 +209,7 @@ mod tests {
             0,
             vec![unit(0, 1, true, 3.0), unit(1, 2, true, -10.0)],
             vec![0.0, 1.0],
+            vec![],
             vec![],
             |c| sent.push(format!("{c:?}")),
         );
@@ -190,6 +221,7 @@ mod tests {
             0,
             vec![unit(1, 2, true, -10.0)],
             vec![1.0],
+            vec![],
             vec![],
             |c| sent.push(format!("{c:?}")),
         );
@@ -204,5 +236,32 @@ mod tests {
         assert_eq!(l.chains().len(), 2);
         assert_eq!(l.chains[1].entries(), &[0x8000]);
         assert_eq!(l.maps()[0].min, -6.0);
+        // A rack's chains go once, and again only when they change.
+        sent.clear();
+        let rack = |vol: f32| ChainsJson {
+            slot: 1,
+            chains: 1,
+            returns: 0,
+            floats: vec![
+                0.0, 127.0, 0.0, 0.0, 0.0, 127.0, 0.0, 0.0, 0.0, 127.0, 0.0, 0.0, vol,
+            ],
+        };
+        for v in [1.0, 1.0, 0.5] {
+            d.apply(
+                &ctl,
+                0,
+                vec![unit(1, 2, true, -10.0)],
+                vec![1.0],
+                vec![],
+                vec![rack(v)],
+                |c| sent.push(format!("{c:?}")),
+            );
+        }
+        assert_eq!(
+            sent.iter()
+                .filter(|c| c.starts_with("SetChainLayout"))
+                .count(),
+            2
+        );
     }
 }
