@@ -22,6 +22,7 @@ fn a4(t: f32) -> Gesture {
         bow_position: 0.12,
         vibrato_hz: 5.5,
         vibrato_cents: 0.0,
+        ..Default::default()
     }
 }
 
@@ -42,6 +43,7 @@ fn phrase(t: f32) -> Gesture {
         bow_position: 0.11,
         vibrato_hz: 5.8,
         vibrato_cents: 18.0 * ((local - 0.2) / 0.3).clamp(0.0, 1.0),
+        ..Default::default()
     }
 }
 
