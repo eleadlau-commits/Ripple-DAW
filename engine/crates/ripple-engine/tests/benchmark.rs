@@ -123,3 +123,23 @@ fn sixteen_drum_rack_tracks_with_busy_midi_leave_headroom() {
         r.load() * 100.0
     );
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn sixteen_tracks_of_auto_filter_chorus_and_multiband_leave_headroom() {
+    // Three of the heavier devices on every track (about 0.5% of the thread each track).
+    let r = bench::run_modulation(16, 128, 2000, false);
+    println!(
+        "{r:?} load {:.1}% worst {:.1}%",
+        r.load() * 100.0,
+        r.worst_load() * 100.0
+    );
+    assert!(
+        r.load() < 0.25,
+        "16 tracks of modulation and multiband use {:.1}% of the audio thread",
+        r.load() * 100.0
+    );
+}

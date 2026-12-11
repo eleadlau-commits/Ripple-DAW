@@ -14,7 +14,8 @@ pub use ripple_vst3;
 use ripple_engine::devices::{
     Chain, Curve, Device, GateSettings, SaturatorSettings, UtilitySettings,
 };
-use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
+use ripple_engine::effects::Effect;
+use ripple_engine::fx::{CompSettings, EqSettings};
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
@@ -261,52 +262,10 @@ pub struct Limiter {
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
-pub struct Reverb {
-    pub size: f32,
-    pub damp: f32,
-    pub width: f32,
-    pub predelay: f32,
-}
-
-impl Reverb {
-    fn settings(&self) -> ReverbSettings {
-        ReverbSettings {
-            size: self.size,
-            damp: self.damp,
-            width: self.width,
-            predelay_ms: self.predelay,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Delay {
-    pub beats: f32,
-    pub feedback: f32,
-    pub ping_pong: bool,
-    pub tone: f32,
-}
-
-impl Delay {
-    fn settings(&self) -> DelaySettings {
-        DelaySettings {
-            beats: self.beats,
-            feedback: self.feedback,
-            ping_pong: self.ping_pong,
-            tone: self.tone,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(default)]
 pub struct Return {
     pub gain: f32,
     pub pan: f32,
     pub mute: bool,
-    pub reverb: Option<Reverb>,
-    pub delay: Option<Delay>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -611,10 +570,6 @@ pub enum Msg {
         #[serde(default, rename = "sendsPre")]
         sends_pre: Option<Vec<bool>>,
         /// A return's reverb and delay devices.
-        #[serde(default)]
-        reverb: Option<Reverb>,
-        #[serde(default)]
-        delay: Option<Delay>,
         eq: Option<Eq>,
         comp: Option<Comp>,
         #[serde(default)]
@@ -626,6 +581,11 @@ pub enum Msg {
         /// The devices' order, by name; those left out don't run.
         #[serde(default)]
         chain: Option<Vec<String>>,
+        /// The Reverb's, Delay's, Auto Filter's, Chorus's, Phaser's and Multiband's settings, by
+        /// device name, as numbers in `Effect::from_floats`'s order (mixwasm.js effectFloats); a
+        /// return's reverb and delay too.
+        #[serde(default)]
+        effects: Option<HashMap<String, Vec<f32>>>,
         /// The group track it sends into (-1 or none: the master).
         #[serde(default)]
         output: Option<i64>,
@@ -961,17 +921,22 @@ impl Backend {
                 track,
                 sends,
                 sends_pre,
-                reverb,
-                delay,
                 eq,
                 comp,
                 saturator,
                 gate,
                 utility,
                 chain,
+                effects,
                 output,
                 sidechain,
             } => {
+                for (name, v) in effects.unwrap_or_default() {
+                    let effect = Device::from_name(&name).and_then(|d| Effect::from_floats(d, &v));
+                    if let Some(effect) = effect {
+                        self.send(Command::SetTrackEffect { track, effect });
+                    }
+                }
                 if let Some(x) = saturator {
                     self.send(Command::SetTrackSaturator {
                         track,
@@ -1031,18 +996,6 @@ impl Backend {
                         self.send(Command::SetSendPre { track, send, pre });
                     }
                 }
-                if let Some(v) = reverb {
-                    self.send(Command::SetTrackReverb {
-                        track,
-                        reverb: v.settings(),
-                    });
-                }
-                if let Some(d) = delay {
-                    self.send(Command::SetTrackDelay {
-                        track,
-                        delay: d.settings(),
-                    });
-                }
                 if let Some(e) = eq {
                     self.send(Command::SetTrackEq {
                         track,
@@ -1088,19 +1041,6 @@ impl Backend {
                     self.send(Command::SetReturnGain { ret, gain: r.gain });
                     self.send(Command::SetReturnPan { ret, pan: r.pan });
                     self.send(Command::SetReturnMute { ret, mute: r.mute });
-                    let track = ripple_engine::RETURN_LANE + ret;
-                    if let Some(v) = r.reverb {
-                        self.send(Command::SetTrackReverb {
-                            track,
-                            reverb: v.settings(),
-                        });
-                    }
-                    if let Some(d) = r.delay {
-                        self.send(Command::SetTrackDelay {
-                            track,
-                            delay: d.settings(),
-                        });
-                    }
                 }
             }
             Msg::Midi {

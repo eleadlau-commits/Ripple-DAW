@@ -142,28 +142,61 @@ assert.equal(t.dropped, 0);
 
 // Return tracks: track 0 is silent itself but sends before its fader to return F (lane
 // 0x1000 + 5), which plays it through untouched, and after its fader to G (which hears nothing);
-// F's meter is in the status.
+// F's meter is in the status. Return H runs its delay (the same device a track has) half wet:
+// half the sound comes straight through until the echo, a beat later.
 {
+  const { effectsOf } = await import('./lite/mixwasm.js');
+  const L = await import('../../core/lite.js');
   const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 4, clipsPerTrack: 4 } });
   const one = new Float32Array(48000).fill(0.5);
   q.port.onmessage({ data: { type: 'sample', ref: 1, left: one, right: one.slice(), now: true } });
   const sid = q.port.posted.find((m) => m.type === 'sample').id;
   q.port.onmessage({ data: { type: 'clip', track: 0, clip: 1, sample: sid, start: 0, len: 48000 } });
   q.port.onmessage({ data: { type: 'gain', track: 0, gain: 0 } });
-  const sends = [0, 0, 0, 0, 0, 1, 1, 0], sendsPre = [false, false, false, false, false, true, false, false];
+  const sends = [0, 0, 0, 0, 0, 1, 1, 1], sendsPre = [false, false, false, false, false, true, false, true];
   q.port.onmessage({ data: { type: 'fx', track: 0, sends, sendsPre } });
   for (const r of [5, 6]) {
-    q.port.onmessage({ data: { type: 'fx', track: 0x1000 + r, chain: [], reverb: { size: 0.5, damp: 0.5, width: 1, predelay: 0 }, delay: { beats: 1, feedback: 0, pingPong: false, tone: 8000 } } });
+    q.port.onmessage({ data: { type: 'fx', track: 0x1000 + r, chain: [], effects: effectsOf({ reverb: L.reverbOf({ size: 0.5 }, true), delay: L.delayOf({ beats: 1 }, true) }) } });
     q.port.onmessage({ data: { type: 'pan', track: 0x1000 + r, pan: -1 } });
   }
+  q.port.onmessage({ data: { type: 'fx', track: 0x1007, chain: ['delay'], effects: effectsOf({ delay: L.delayOf({ beats: 1, mix: 0.5, feedback: 0, pingPong: false }, true) }) } });
+  q.port.onmessage({ data: { type: 'pan', track: 0x1007, pan: 1 } });
   q.port.onmessage({ data: { type: 'play' } });
   const o = [[new Float32Array(128), new Float32Array(128)]];
   for (let i = 0; i < 8; i++) q.process([], o);
   assert.ok(Math.abs(o[0][0][64] - 0.5) < 1e-6, `return F plays the pre-fader send: ${o[0][0][64]}`);
-  assert.equal(o[0][1][64], 0, 'panned hard left by the return');
+  assert.ok(Math.abs(o[0][1][64] - 0.25) < 1e-4, `return H: half dry, panned right; F and G panned left: ${o[0][1][64]}`);
   const st = q.port.posted.filter((m) => m.type === 'status').at(-1).s;
   assert.ok(st[12 + 5] > 0.4, 'return F metered');
   assert.equal(st[12 + 6], 0, 'return G heard nothing: its send is after a silent fader');
+}
+
+// The newer devices: an Auto Filter (high pass) takes a constant away; all six in a chain keep
+// it sounding and finite, the Reverb and Delay with buffers the engine was given.
+{
+  const { effectsOf } = await import('./lite/mixwasm.js');
+  const L = await import('../../core/lite.js');
+  const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 2, clipsPerTrack: 2 } });
+  const len = 48000;
+  q.port.onmessage({ data: { type: 'sample', ref: 1, left: new Float32Array(len).fill(0.5), right: new Float32Array(len).fill(0.5) } });
+  const o = [[new Float32Array(128), new Float32Array(128)]];
+  for (let i = 0; i < 4; i++) q.process([], o); // the import arrives over blocks
+  const sid = q.port.posted.find((m) => m.type === 'sample' && m.ref === 1).id;
+  q.port.onmessage({ data: { type: 'clip', track: 0, clip: 1, sample: sid, start: 0, len } });
+  const t = { autoFilter: { ...L.autoFilterOf(null), on: true, type: 'highpass', cutoff: 300 } };
+  q.port.onmessage({ data: { type: 'fx', track: 0, effects: effectsOf(t), chain: ['autoFilter'] } });
+  q.port.onmessage({ data: { type: 'play' } });
+  for (let i = 0; i < 40; i++) q.process([], o);
+  assert.ok(Math.abs(o[0][0][127]) < 1e-3, `the high pass took the constant away: ${o[0][0][127]}`);
+  const all = Object.fromEntries(L.EFFECT_KEYS.map((k) => [k, { ...L.DEVICE_SETTINGS[k](null), on: true }]));
+  all.autoFilter.cutoff = 20000;
+  q.port.onmessage({ data: { type: 'fx', track: 0, effects: effectsOf(all), chain: L.EFFECT_KEYS } });
+  let peak = 0;
+  for (let i = 0; i < 40; i++) {
+    q.process([], o);
+    for (const x of o[0][0]) { assert.ok(Number.isFinite(x)); peak = Math.max(peak, Math.abs(x)); }
+  }
+  assert.ok(peak > 0.1, `all six devices keep it sounding: ${peak}`);
 }
 
 console.log('worklet: ok');

@@ -5,7 +5,7 @@
 // one undo step. Shift+Tab shows or hides the panel.
 
 import { knob, dbText, panText } from './knob.js';
-import { eqDb, freqAt, xOfFreq } from './eqcurve.js';
+import { eqDb, freqAt, xOfFreq, filterDb, lfoAt, bandsAt } from './eqcurve.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 
@@ -20,6 +20,14 @@ export const DELAY_TIMES = [
   [0.25, '1/16'], [0.5, '1/8'], [0.75, '1/8 dotted'], [1, '1/4'], [1.5, '1/4 dotted'],
   [2, '1/2'], [3, '1/2 dotted'], [4, '1 bar'],
 ];
+// Synced LFO lengths, in beats, as note values (T triplet, . dotted).
+export const LFO_TIMES = [
+  [0.125, '1/32'], [0.25, '1/16'], [1 / 3, '1/8T'], [0.5, '1/8'], [2 / 3, '1/4T'], [0.75, '1/8.'],
+  [1, '1/4'], [1.5, '1/4.'], [2, '1/2'], [4, '1 bar'], [8, '2 bars'], [16, '4 bars'],
+];
+const nearest = (list, beats) => list.reduce((best, [b], i) => (Math.abs(b - beats) < Math.abs(list[best][0] - beats) ? i : best), 0);
+const SHAPE_NAMES = { sine: 'Sine', triangle: 'Triangle', sawUp: 'Saw up', sawDown: 'Saw down', square: 'Square', random: 'Random' };
+const TYPE_NAMES = { lowpass: 'Low pass', highpass: 'High pass', bandpass: 'Band pass', notch: 'Notch' };
 const timeIndex = (beats) => DELAY_TIMES.reduce((best, [b], i) => (Math.abs(b - beats) < Math.abs(DELAY_TIMES[best][0] - beats) ? i : best), 0);
 
 function h(tag, cls, text) {
@@ -300,8 +308,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         return el;
       },
       utility: () => utilityDevice(t.utility, (k, v) => live('utility', k, v), (label, k, v) => commit(label, 'utility', k, v)),
-      reverb: () => reverbDevice(t.reverb, (k, v) => live('reverb', k, v), (label, k, v) => commit(label, 'reverb', k, v)),
-      delay: () => delayDevice(t.delay, (k, v) => live('delay', k, v), (label, k, v) => commit(label, 'delay', k, v)),
+      ...Object.fromEntries(Object.entries(EFFECT_CARDS).map(([key, card]) => [key, () => card(t[key], (k, v) => live(key, k, v), (label, k, v) => commit(label, key, k, v), t)])),
     };
     const chain = t.chain.map((key) => {
       // A return's settings aren't automated (yet): its knobs are plain.
@@ -431,7 +438,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     };
     if (key !== 'plugins') {
       const x = h('button', 'dev-btn dev-remove', '×');
-      x.title = `Remove the ${L.devicesFor(t).find((d) => d.key === key).name.toLowerCase()} from this ${t.ret ? 'return' : 'track'}`;
+      x.title = `Remove the ${L.DEVICES.find((d) => d.key === key).name.toLowerCase()} from this ${t.ret ? 'return' : 'track'}`;
       x.onclick = (e) => { e.stopPropagation(); change('Remove device', (w, r) => L.removeDevice(w, r, t.lane, key)); };
       head.append(x);
     }
@@ -441,7 +448,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   let adding = false;
   function addDeviceButton(t) {
     const box = h('div', 'add-device');
-    const missing = L.devicesFor(t).filter((d) => !t.chain.includes(d.key));
+    const missing = L.DEVICES.filter((d) => !t.chain.includes(d.key));
     if (!missing.length) return box;
     const b = h('button', 'dev-btn add-device-btn', '+');
     b.title = 'Add a device to this track';
@@ -551,6 +558,266 @@ export function createDevices({ root, song, engine, change, ui }) {
     d.append(row);
     return d;
   }
+
+  // ---- Auto Filter, Chorus, Phaser, Reverb, Delay, Multiband ----
+
+  // A card's controls: `fx(x, live, commit, title)` gives a number box for setting k (redrawing
+  // the card's pictures as it moves), a button that steps through choices, and a switch.
+  function fxKit(x, live, commit, title, redraw = () => {}) {
+    const num = (label, k, o) => param(label, {
+      get: () => x[k], set: (v) => { live(k, v); redraw({ ...x, [k]: v }); }, commit: (v) => commit(title, k, v), field: k, ...o,
+    });
+    const choice = (label, k, list, names, hint) => {
+      const box = h('label', 'param');
+      box.append(h('small', null, label));
+      const b = h('button', 'wave', names[x[k]] ?? String(x[k]));
+      b.dataset.choice = k;
+      b.title = `${hint}. Click for the next`;
+      b.onclick = (e) => { e.stopPropagation(); commit(`${title} ${label.toLowerCase()}`, k, list[(list.indexOf(x[k]) + 1) % list.length]); };
+      box.append(b);
+      return box;
+    };
+    const flag = (text, k, hint) => {
+      const b = toggle(text, x[k], hint, () => commit(title, k, !x[k]));
+      b.classList.add('text');
+      b.dataset.flag = k;
+      return b;
+    };
+    // A rate: Hz, or a note value of the tempo when synced (no automation then).
+    const rate = (label, hzKey, beatsKey, synced, o) => (synced
+      ? param(label, {
+        get: () => nearest(LFO_TIMES, x[beatsKey]), set: (v) => live(beatsKey, LFO_TIMES[Math.round(v)][0]),
+        commit: (v) => commit(title, beatsKey, LFO_TIMES[Math.round(v)][0]), min: 0, max: LFO_TIMES.length - 1, step: 0.05,
+        reset: nearest(LFO_TIMES, 1), show: (v) => LFO_TIMES[Math.round(v)][1],
+      })
+      : num(label, hzKey, { min: 0.01, max: 40, step: 0.02, reset: 1, show: (v) => `${v < 10 ? v.toFixed(2) : v.toFixed(1)} Hz`, log: true, ...o }));
+    return { num, choice, flag, rate };
+  }
+
+  // A small dark canvas, sized for the screen.
+  function scope(cls, w, hgt) {
+    const c = h('canvas', `fx-scope ${cls}`);
+    c.width = w * devicePixelRatio;
+    c.height = hgt * devicePixelRatio;
+    c.style.width = `${w}px`;
+    c.style.height = `${hgt}px`;
+    return c;
+  }
+  const grid = (g, W, H, freqs = true) => {
+    g.clearRect(0, 0, W, H);
+    g.strokeStyle = '#22262f';
+    g.lineWidth = 1;
+    if (freqs) for (const f of [100, 1000, 10000]) { const px = xOfFreq(f) * W; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, H); g.stroke(); }
+    g.beginPath(); g.moveTo(0, H / 2); g.lineTo(W, H / 2); g.stroke();
+  };
+  const line = (g, W, f, y, color, width = 2) => {
+    g.strokeStyle = color;
+    g.lineWidth = width * devicePixelRatio;
+    g.beginPath();
+    for (let px = 0; px <= W; px += 2) { const py = y(f(px / W)); if (px === 0) g.moveTo(px, py); else g.lineTo(px, py); }
+    g.stroke();
+  };
+
+  // The LFO's wave over two cycles: the left channel solid, the right (its stereo offset) faint.
+  function drawLfo(canvas, shape, stereo, amount, on) {
+    const g = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+    grid(g, W, H, false);
+    // Its shape at full height; dim while it moves nothing.
+    const y = (v) => H / 2 - v * (H / 2 - 3);
+    if (stereo > 0) line(g, W, (x) => lfoAt(shape, 2 * x + stereo / 360), y, '#3b4a5c', 1.5);
+    line(g, W, (x) => lfoAt(shape, 2 * x), y, on && amount > 0 ? '#c58cff' : '#5b6070');
+  }
+
+  const EFFECT_CARDS = {
+    autoFilter(x, live, commit) {
+      const d = device('Auto Filter', 'autofilter', x.on, () => commit('Auto Filter on/off', 'on', !x.on));
+      const curve = scope('filter-curve', 200, 72);
+      const wave = scope('lfo-wave', 200, 40);
+      curve.title = 'The filter’s response; the shaded band is where the LFO and envelope sweep it';
+      wave.title = 'The LFO’s wave (the right channel faint, when it runs ahead)';
+      const draw = (s) => {
+        const g = curve.getContext('2d');
+        const W = curve.width, H = curve.height;
+        grid(g, W, H);
+        const y = (db) => H * 0.42 - (db / 24) * (H * 0.42);
+        // The sweep: as far as the LFO and envelope reach, in octaves.
+        const reach = s.lfoAmount * 4 + Math.abs(s.envAmount) * 4;
+        if (reach > 0) {
+          const lo = xOfFreq(Math.max(20, s.cutoff / 2 ** (s.lfoAmount * 4 + Math.max(0, -s.envAmount) * 4))) * W;
+          const hi = xOfFreq(Math.min(20000, s.cutoff * 2 ** (s.lfoAmount * 4 + Math.max(0, s.envAmount) * 4))) * W;
+          g.fillStyle = 'rgba(197, 140, 255, 0.10)';
+          g.fillRect(lo, 0, hi - lo, H);
+        }
+        line(g, W, (fx) => Math.max(-30, filterDb(s.type, s.cutoff, s.resonance, freqAt(fx))), y, s.on ? '#c58cff' : '#5b6070');
+        drawLfo(wave, s.lfoShape, s.lfoStereo, s.lfoAmount, s.on);
+      };
+      const { num, choice, flag, rate } = fxKit(x, live, commit, 'Auto Filter', draw);
+      const row = h('div', 'params');
+      const sync = h('div', 'dev-buttons');
+      sync.append(flag('Sync', 'lfoSync', 'Follow the song’s tempo: the rate is a note value'));
+      row.append(
+        choice('Type', 'type', L.FILTER_TYPES, TYPE_NAMES, 'Low pass, high pass, band pass or notch'),
+        num('Freq', 'cutoff', { min: 20, max: 20000, step: 0.02, reset: 2000, show: hz, log: true }),
+        num('Res', 'resonance', { min: 0, max: 1, step: 0.005, reset: 0.3, show: pct }),
+        num('Drive', 'drive', { min: 0, max: 24, step: 0.1, reset: 0, show: db }),
+        num('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
+        num('LFO', 'lfoAmount', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
+        rate('Rate', 'lfoRate', 'lfoBeats', x.lfoSync),
+        choice('Shape', 'lfoShape', L.LFO_SHAPES, SHAPE_NAMES, 'The LFO’s wave'),
+        num('Stereo', 'lfoStereo', { min: 0, max: 360, step: 1, reset: 0, show: (v) => `${Math.round(v)}°` }),
+        sync,
+        num('Envelope', 'envAmount', { min: -1, max: 1, step: 0.005, reset: 0, show: (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%` }),
+        num('Attack', 'envAttack', { min: 0.1, max: 1000, step: 0.03, reset: 5, show: ms, log: true }),
+        num('Release', 'envRelease', { min: 1, max: 3000, step: 0.03, reset: 200, show: ms, log: true }),
+      );
+      const pics = h('div', 'fx-pics');
+      pics.append(curve, wave);
+      const body = h('div', 'plug-body');
+      body.append(pics, row);
+      d.append(body);
+      draw(x);
+      return d;
+    },
+
+    chorus(x, live, commit) {
+      const d = device('Chorus', 'chorus', x.on, () => commit('Chorus on/off', 'on', !x.on));
+      const { num, flag } = fxKit(x, live, commit, 'Chorus');
+      const row = h('div', 'params');
+      const mode = h('div', 'dev-buttons');
+      mode.append(flag('Ensemble', 'ensemble', 'Three voices a side, 120° apart: thicker, like a string ensemble'));
+      row.append(
+        num('Rate', 'rate', { min: 0.01, max: 20, step: 0.02, reset: 0.8, show: (v) => `${v.toFixed(2)} Hz`, log: true }),
+        num('Depth', 'depth', { min: 0, max: 1, step: 0.005, reset: 0.5, show: pct }),
+        num('Feedback', 'feedback', { min: -0.9, max: 0.9, step: 0.005, reset: 0, show: pct }),
+        num('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 0.5, show: pct }),
+        mode,
+      );
+      d.append(row);
+      return d;
+    },
+
+    phaser(x, live, commit) {
+      const d = device('Phaser', 'phaser', x.on, () => commit('Phaser on/off', 'on', !x.on));
+      const { num, flag, rate } = fxKit(x, live, commit, 'Phaser');
+      const row = h('div', 'params');
+      const sync = h('div', 'dev-buttons');
+      sync.append(flag('Sync', 'sync', 'Follow the song’s tempo: the rate is a note value'));
+      row.append(
+        param('Poles', {
+          get: () => x.poles, set: (v) => live('poles', 2 * Math.round(v / 2)), commit: (v) => commit('Phaser', 'poles', 2 * Math.round(v / 2)),
+          min: 2, max: 12, step: 0.05, reset: 4, show: (v) => String(2 * Math.round(v / 2)),
+        }),
+        num('Freq', 'freq', { min: 20, max: 18000, step: 0.02, reset: 800, show: hz, log: true }),
+        rate('Rate', 'rate', 'beats', x.sync, { reset: 0.5 }),
+        sync,
+        num('Depth', 'depth', { min: 0, max: 1, step: 0.005, reset: 0.6, show: pct }),
+        num('Feedback', 'feedback', { min: -0.95, max: 0.95, step: 0.005, reset: 0.3, show: pct }),
+        num('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 0.5, show: pct }),
+      );
+      d.append(row);
+      return d;
+    },
+
+    // The reverb and delay are the same on a track and a return; a return's start all wet.
+    reverb(x, live, commit, t) {
+      const d = device('Reverb', 'reverb-fx', x.on, () => commit('Reverb on/off', 'on', !x.on));
+      const { num } = fxKit(x, live, commit, 'Reverb');
+      const row = h('div', 'params');
+      row.append(
+        num('Size', 'size', { min: 0, max: 1, step: 0.005, reset: 0.7, show: pct }),
+        num('Damping', 'damp', { min: 0, max: 1, step: 0.005, reset: 0.4, show: pct }),
+        num('Width', 'width', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
+        num('Pre-delay', 'predelay', { min: 0, max: 200, step: 0.5, reset: 20, show: ms }),
+        num('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: t?.ret ? 1 : 0.3, show: pct }),
+      );
+      d.append(row);
+      return d;
+    },
+
+    delay(x, live, commit, t) {
+      const d = device('Delay', 'delay-fx', x.on, () => commit('Delay on/off', 'on', !x.on));
+      const { num, flag } = fxKit(x, live, commit, 'Delay');
+      const row = h('div', 'params');
+      const flags = h('div', 'dev-buttons');
+      flags.append(
+        flag('Sync', 'sync', 'Follow the song’s tempo: the time is a note value'),
+        flag('Ping-pong', 'pingPong', 'Echoes cross from side to side'),
+      );
+      row.append(
+        x.sync
+          ? param('Time', {
+            get: () => timeIndex(x.beats), set: (v) => live('beats', DELAY_TIMES[Math.round(v)][0]),
+            commit: (v) => commit('Delay', 'beats', DELAY_TIMES[Math.round(v)][0]), min: 0, max: DELAY_TIMES.length - 1, step: 0.05,
+            reset: 2, show: (v) => DELAY_TIMES[Math.round(v)][1],
+          })
+          : num('Time', 'time', { min: 1, max: 4000, step: 0.02, reset: 375, show: ms, log: true }),
+        num('Feedback', 'feedback', { min: 0, max: 0.95, step: 0.005, reset: 0.35, show: pct }),
+        num('Tone', 'tone', { min: 200, max: 20000, step: 0.02, reset: 6000, show: (v) => (v >= 20000 ? 'Open' : hz(v)), log: true }),
+        num('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: t?.ret ? 1 : 0.3, show: pct }),
+        flags,
+      );
+      d.append(row);
+      return d;
+    },
+
+    multiband(x, live, commit) {
+      const d = device('Multiband', 'multiband', x.on, () => commit('Multiband on/off', 'on', !x.on));
+      const curve = scope('band-curve', 250, 60);
+      curve.title = 'The three bands and their gains';
+      const colors = ['#ff9f5a', '#ffd166', '#46d1e0'];
+      const draw = (s) => {
+        const g = curve.getContext('2d');
+        const W = curve.width, H = curve.height;
+        grid(g, W, H);
+        const y = (dbv) => H / 2 - (dbv / 24) * (H / 2 - 2);
+        L.BANDS.forEach((b, i) => {
+          const gain = s[`${b}Gain`];
+          line(g, W, (fx) => Math.max(-24, 20 * Math.log10(Math.max(1e-4, bandsAt(s.lowFreq, s.highFreq, freqAt(fx))[i])) + gain), y, s.on ? colors[i] : '#5b6070', 1.5);
+        });
+      };
+      const { num } = fxKit(x, live, commit, 'Multiband', draw);
+      const top = h('div', 'params');
+      top.append(
+        num('Low/Mid', 'lowFreq', { min: 30, max: 2000, step: 0.02, reset: 200, show: hz, log: true }),
+        num('Mid/High', 'highFreq', { min: 400, max: 16000, step: 0.02, reset: 2500, show: hz, log: true }),
+        num('Amount', 'amount', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
+        num('Output', 'output', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
+      );
+      const left = h('div', 'fx-pics');
+      left.append(curve, top);
+      // A table: a row per band, a column per setting (named once, at the top).
+      const table = h('div', 'mb-table');
+      const cols = [
+        ['Above', 'Above', { min: -60, max: 0, step: 0.2, reset: -18, show: db }],
+        ['Ratio', 'Ratio', { min: 1, max: 100, step: 0.01, reset: 3, show: (v) => (v >= 100 ? 'inf:1' : `${v.toFixed(1)}:1`), log: true }],
+        ['Below', 'Below', { min: -80, max: 0, step: 0.2, reset: -40, show: db }],
+        ['Up', 'Up', { min: 1, max: 10, step: 0.01, reset: 1, show: (v) => (v <= 1.001 ? 'Off' : `1:${v.toFixed(1)}`), log: true }],
+        ['Attack', 'Attack', { min: 0.1, max: 300, step: 0.03, show: ms, log: true }],
+        ['Release', 'Release', { min: 5, max: 3000, step: 0.03, show: ms, log: true }],
+        ['Gain', 'Gain', { min: -24, max: 24, step: 0.1, reset: 0, show: db }],
+      ];
+      table.append(h('span'), ...cols.map(([label]) => h('small', null, label)));
+      const defaults = L.multibandOf(null);
+      L.BANDS.forEach((b, i) => {
+        const name = h('small', 'mb-band', b[0].toUpperCase() + b.slice(1));
+        name.style.color = colors[i];
+        table.append(name);
+        for (const [label, suffix, o] of cols) {
+          const k = `${b}${suffix}`;
+          const el = num(`${name.textContent} ${label.toLowerCase()}`, k, { reset: defaults[k], ...o });
+          el.querySelector('small').remove(); // the column says it
+          el.title = `${name.textContent} band: ${label.toLowerCase()}`;
+          table.append(el);
+        }
+      });
+      const body = h('div', 'plug-body');
+      body.append(left, table);
+      d.append(body);
+      draw(x);
+      return d;
+    },
+  };
 
   // An EQ: its settings, a live preview and an undo step per change, and its curve in `color`.
   function eqDevice(e0, color, live, commit) {
@@ -1044,42 +1311,6 @@ export function createDevices({ root, song, engine, change, ui }) {
       void el.offsetWidth; // start the flash again
       el.classList.add('hit');
     }
-  }
-
-  // ---- The built-in reverb and delay (devices on return tracks) ----
-
-  function reverbDevice(x, live, commit) {
-    const d = device('Reverb', 'reverb');
-    const p = (label, k, o) => param(label, { get: () => x[k], set: (v) => live(k, v), commit: (v) => commit('Reverb', k, v), ...o });
-    const row = h('div', 'params');
-    row.append(
-      p('Size', 'size', { min: 0, max: 1, step: 0.005, reset: 0.7, show: pct }),
-      p('Damping', 'damp', { min: 0, max: 1, step: 0.005, reset: 0.4, show: pct }),
-      p('Pre-delay', 'predelay', { min: 0, max: 200, step: 0.5, reset: 20, show: ms }),
-      p('Width', 'width', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
-    );
-    d.append(row);
-    return d;
-  }
-
-  function delayDevice(x, live, commit) {
-    const d = device('Delay', 'delay');
-    const p = (label, k, o) => param(label, { get: () => x[k], set: (v) => live(k, v), commit: (v) => commit('Delay', k, v), ...o });
-    const row = h('div', 'params');
-    row.append(
-      param('Time', {
-        get: () => timeIndex(x.beats), set: (v) => live('beats', DELAY_TIMES[Math.round(v)][0]),
-        commit: (v) => commit('Delay time', 'beats', DELAY_TIMES[Math.round(v)][0]),
-        min: 0, max: DELAY_TIMES.length - 1, step: 0.06, reset: 2, show: (v) => DELAY_TIMES[Math.round(v)][1],
-      }),
-      p('Feedback', 'feedback', { min: 0, max: 0.95, step: 0.005, reset: 0.35, show: pct }),
-      p('Tone', 'tone', { min: 200, max: 20000, step: 0.02, reset: 6000, show: (v) => (v >= 20000 ? 'Open' : hz(v)), log: true }),
-    );
-    const pp = toggle('Ping-pong', x.pingPong, 'Echoes alternate left and right', () => commit('Ping-pong', 'pingPong', !x.pingPong));
-    pp.classList.add('text');
-    row.append(pp);
-    d.append(row);
-    return d;
   }
 
   // ---- The master: EQ, glue compressor, limiter, and the loudness of what leaves ----

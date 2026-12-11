@@ -64,6 +64,20 @@ fn main() {
         }
     }
     println!(
+        "tracks each with an Auto Filter (LFO and envelope), Chorus (ensemble) and Multiband:"
+    );
+    for &block in &[32, 128] {
+        for &tracks in &[16, 32, 64] {
+            print(bench::run_modulation(tracks, block, 1000, false));
+        }
+    }
+    println!("the same, with a Reverb and a Delay insert on every track too:");
+    for &block in &[32, 128] {
+        for &tracks in &[32, 64] {
+            print(bench::run_modulation(tracks, block, 1000, true));
+        }
+    }
+    println!(
         "Drum Rack tracks, 16 pads each, three hits every 1/16 s (all 16 voices busy, stealing):"
     );
     for &block in &[32, 128] {

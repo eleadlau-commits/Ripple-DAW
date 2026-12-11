@@ -137,12 +137,13 @@ check page is `app/web/engine-check.html`.
 
 The devices along the bottom belong to the selected track: an EQ (low cut, low and high shelves,
 a bell, with its curve), a compressor (with its gain reduction) and a send to each return track,
-after the fader (like Ableton's) or, with Pre, before it.
+after the fader (like Ableton's) or, with Pre, before it. "+" adds a saturator, gate, utility,
+Auto Filter, Chorus, Phaser, Reverb, Delay (each with dry/wet) or Multiband Dynamics.
 
 **Return tracks** sit under the arrangement, as in Ableton: up to eight (Ctrl+Alt+T adds one; a
 song starts with A, a reverb, and B, a delay that follows the tempo). Click one to see its chain
-in the device panel: the reverb or delay as devices, with EQ, compressor, saturator, gate,
-utility and VST3 plug-ins beside them. A return can send to the returns after it, never back.
+in the device panel: the reverb or delay (the same devices a track has, all wet on a return),
+with any other device and VST3 plug-ins beside them. A return can send to the returns after it, never back.
 Delay compensation lines sends up at the returns and the returns up at the master, and taps
 sidechain keys so they line up with the track they key; a plug-in that changes its latency is
 compensated again. Exports run the same returns, and a whole-song export keeps 3 s after the

@@ -8,11 +8,14 @@
 //                comp { on, threshold, ratio, attack, release, knee, makeup } (dB, ms)
 //   room.returns [{ gain, pan, mute, reverb }, { gain, pan, mute, delay }]   A and B, as older
 //                songs have them; a return may also have name, color, solo, sends, sendsPre (to
-//                later returns only), eq, comp, saturator, gate, utility, reverb, delay, chain
-//                (its devices in order, with 'reverb' and 'delay') and plugins, as a track's.
-//                Up to MAX_RETURNS; none saved: A (reverb) and B (delay). An entry without a
-//                chain is an older song's: A runs the reverb, B the delay.
-//                reverb { size, damp, width, predelay (ms) }; delay { beats, feedback, pingPong, tone }
+//                later returns only), eq, comp, saturator, gate, utility, reverb, delay,
+//                autoFilter, chorus, phaser, multiband, chain (its devices in order) and plugins,
+//                as a track's. Up to MAX_RETURNS; none saved: A (reverb) and B (delay). An entry
+//                without a chain is an older song's: A runs the reverb, B the delay.
+//   track and return  reverb { on, size, damp, width, predelay (ms), mix }; delay { on, sync,
+//                beats, time (ms), feedback, pingPong, tone, mix }: the same devices everywhere. A
+//                return's without `on` or `mix` (all saved before they had them) is on and all
+//                wet; a track's is off, 30% wet.
 //   room.tempo   { bpm, beats, startOffset }                           seconds stay the stored unit
 //   room.loop    { start, end, on }                                    seconds; the loop brace
 //   room.master  { gain }                                              linear, 0 to 4
@@ -176,6 +179,37 @@ export const AUTOMATABLE = [
   dev('gate', 'release', 'Gate release', 1, 3000, 'ms', true),
   dev('utility', 'gain', 'Utility gain', -36, 36, 'dB'),
   dev('utility', 'width', 'Utility width', 0, 4, ''),
+  // Added later, at the end so saved automation keeps its numbers (DeviceParam::FilterCutoff on).
+  dev('autoFilter', 'cutoff', 'Auto Filter cutoff', 20, 20000, 'Hz', true),
+  dev('autoFilter', 'resonance', 'Auto Filter resonance', 0, 1, ''),
+  dev('autoFilter', 'drive', 'Auto Filter drive', 0, 24, 'dB'),
+  dev('autoFilter', 'lfoAmount', 'Auto Filter LFO amount', 0, 1, ''),
+  dev('autoFilter', 'lfoRate', 'Auto Filter LFO rate', 0.01, 40, 'Hz', true),
+  dev('autoFilter', 'envAmount', 'Auto Filter envelope', -1, 1, ''),
+  dev('autoFilter', 'mix', 'Auto Filter dry/wet', 0, 1, ''),
+  dev('chorus', 'rate', 'Chorus rate', 0.01, 20, 'Hz', true),
+  dev('chorus', 'depth', 'Chorus depth', 0, 1, ''),
+  dev('chorus', 'feedback', 'Chorus feedback', -0.9, 0.9, ''),
+  dev('chorus', 'mix', 'Chorus dry/wet', 0, 1, ''),
+  dev('phaser', 'freq', 'Phaser frequency', 20, 18000, 'Hz', true),
+  dev('phaser', 'rate', 'Phaser rate', 0.01, 40, 'Hz', true),
+  dev('phaser', 'depth', 'Phaser depth', 0, 1, ''),
+  dev('phaser', 'feedback', 'Phaser feedback', -0.95, 0.95, ''),
+  dev('phaser', 'mix', 'Phaser dry/wet', 0, 1, ''),
+  dev('reverb', 'size', 'Reverb size', 0, 1, ''),
+  dev('reverb', 'damp', 'Reverb damping', 0, 1, ''),
+  dev('reverb', 'mix', 'Reverb dry/wet', 0, 1, ''),
+  dev('delay', 'time', 'Delay time', 1, 4000, 'ms', true),
+  dev('delay', 'feedback', 'Delay feedback', 0, 0.95, ''),
+  dev('delay', 'tone', 'Delay tone', 200, 20000, 'Hz', true),
+  dev('delay', 'mix', 'Delay dry/wet', 0, 1, ''),
+  dev('multiband', 'lowFreq', 'Multiband low crossover', 30, 2000, 'Hz', true),
+  dev('multiband', 'highFreq', 'Multiband high crossover', 400, 16000, 'Hz', true),
+  dev('multiband', 'amount', 'Multiband amount', 0, 1, ''),
+  dev('multiband', 'lowGain', 'Multiband low gain', -24, 24, 'dB'),
+  dev('multiband', 'midGain', 'Multiband mid gain', -24, 24, 'dB'),
+  dev('multiband', 'highGain', 'Multiband high gain', -24, 24, 'dB'),
+  dev('multiband', 'output', 'Multiband output', -24, 24, 'dB'),
   // Sends C onwards came later: their engine numbers start at MORE_SENDS_AT (Param::index), so
   // older songs' numbers stay the same. The rest are numbered in order.
   ...'CDEFGH'.split('').map((k, i) => ({ key: `send${k}`, name: `Send ${k}`, min: 0, max: 1, send: i + 2, param: MORE_SENDS_AT + i })),
@@ -282,11 +316,11 @@ export function staticValue(t, key) {
 export function autoText(key, v) {
   const a = autoInfo(key);
   if (!a?.device) return null;
-  if (a.unit === 'Hz') return v >= 1000 ? `${(v / 1000).toFixed(2)} kHz` : `${Math.round(v)} Hz`;
+  if (a.unit === 'Hz') return v >= 1000 ? `${(v / 1000).toFixed(2)} kHz` : v > 0 && v < 20 ? `${v.toFixed(2)} Hz` : `${Math.round(v)} Hz`;
   if (a.unit === 'dB') return `${v.toFixed(1)} dB`;
   if (a.unit === 'ms') return `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`;
   if (a.unit === ':1') return `${v.toFixed(1)}:1`;
-  if (a.field === 'mix') return `${Math.round(v * 100)}%`;
+  if (['mix', 'depth', 'amount', 'lfoAmount', 'feedback', 'envAmount', 'size', 'damp', 'resonance'].includes(a.field)) return `${Math.round(v * 100)}%`;
   if (a.field === 'width') return `${Math.round(v * 100)}%`;
   return v.toFixed(2);
 }
@@ -365,7 +399,121 @@ export function utilityOf(u) {
   };
 }
 
-// A track's devices, in the order they run. Each kind once; the plug-in slots are one device.
+// Auto Filter: a state-variable filter whose cutoff an LFO (free in Hz, or synced to the tempo:
+// one cycle every `lfoBeats` beats) and the sound's own level move, in octaves.
+export const FILTER_TYPES = ['lowpass', 'highpass', 'bandpass', 'notch'];
+export const LFO_SHAPES = ['sine', 'triangle', 'sawUp', 'sawDown', 'square', 'random'];
+const pick = (list, v, d) => (list.includes(v) ? v : d);
+export function autoFilterOf(x) {
+  return {
+    on: !!x?.on,
+    type: pick(FILTER_TYPES, x?.type, 'lowpass'),
+    cutoff: clamp(num(x?.cutoff, 2000), 20, 20000),
+    resonance: clamp(num(x?.resonance, 0.3), 0, 1),
+    drive: clamp(num(x?.drive, 0), 0, 24),
+    lfoAmount: clamp(num(x?.lfoAmount, 0), 0, 1),
+    lfoShape: pick(LFO_SHAPES, x?.lfoShape, 'sine'),
+    lfoSync: !!x?.lfoSync,
+    lfoRate: clamp(num(x?.lfoRate, 1), 0.01, 40),
+    lfoBeats: clamp(num(x?.lfoBeats, 1), 1 / 16, 16),
+    lfoStereo: clamp(num(x?.lfoStereo, 0), 0, 360),
+    envAmount: clamp(num(x?.envAmount, 0), -1, 1),
+    envAttack: clamp(num(x?.envAttack, 5), 0.1, 1000),
+    envRelease: clamp(num(x?.envRelease, 200), 1, 3000),
+    mix: clamp(num(x?.mix, 1), 0, 1),
+  };
+}
+
+export function chorusOf(x) {
+  return {
+    on: !!x?.on,
+    ensemble: !!x?.ensemble,
+    rate: clamp(num(x?.rate, 0.8), 0.01, 20),
+    depth: clamp(num(x?.depth, 0.5), 0, 1),
+    feedback: clamp(num(x?.feedback, 0), -0.9, 0.9),
+    mix: clamp(num(x?.mix, 0.5), 0, 1),
+  };
+}
+
+export const PHASER_POLES = [2, 4, 6, 8, 10, 12];
+export function phaserOf(x) {
+  return {
+    on: !!x?.on,
+    poles: pick(PHASER_POLES, num(x?.poles, 4), 4),
+    freq: clamp(num(x?.freq, 800), 20, 18000),
+    rate: clamp(num(x?.rate, 0.5), 0.01, 40),
+    sync: !!x?.sync,
+    beats: clamp(num(x?.beats, 4), 1 / 16, 16),
+    depth: clamp(num(x?.depth, 0.6), 0, 1),
+    feedback: clamp(num(x?.feedback, 0.3), -0.95, 0.95),
+    mix: clamp(num(x?.mix, 0.5), 0, 1),
+  };
+}
+
+// The Reverb and Delay: one device each, on tracks, groups and returns. `wet` gives a return's
+// defaults: on and all wet (`mix` 1), which is how older songs' returns A and B sounded (they
+// saved no `on` or `mix`); a track's start off at 30%. The rest as those returns had them.
+export function reverbOf(x, wet = false) {
+  return {
+    on: x?.on == null ? wet : !!x.on,
+    size: clamp(num(x?.size, 0.7), 0, 1),
+    damp: clamp(num(x?.damp, 0.4), 0, 1),
+    width: clamp(num(x?.width, 1), 0, 1),
+    predelay: clamp(num(x?.predelay, 20), 0, 200),
+    mix: clamp(num(x?.mix, wet ? 1 : 0.3), 0, 1),
+  };
+}
+
+// `sync`: the time is `beats` of the tempo (all older songs' returns had); otherwise `time` ms.
+export function delayOf(x, wet = false) {
+  return {
+    on: x?.on == null ? wet : !!x.on,
+    sync: x?.sync !== false,
+    beats: clamp(num(x?.beats, 0.75), 1 / 16, 4),
+    time: clamp(num(x?.time, 375), 1, 4000),
+    feedback: clamp(num(x?.feedback, 0.35), 0, 0.95),
+    pingPong: x?.pingPong !== false,
+    tone: clamp(num(x?.tone, 6000), 200, 20000),
+    mix: clamp(num(x?.mix, wet ? 1 : 0.3), 0, 1),
+  };
+}
+
+// Multiband Dynamics: three bands split at `lowFreq` and `highFreq`; per band (low, mid, high)
+// turned down above `<band>Above` by `<band>Ratio` and brought up below `<band>Below` by
+// `<band>Up` (1: not at all), then `<band>Gain`. `amount` scales the dynamics, like OTT's depth.
+export const BANDS = ['low', 'mid', 'high'];
+const BAND_TIMES = { low: [20, 150], mid: [10, 100], high: [5, 80] };
+export function multibandOf(x) {
+  const out = {
+    on: !!x?.on,
+    lowFreq: clamp(num(x?.lowFreq, 200), 30, 2000),
+    highFreq: clamp(num(x?.highFreq, 2500), 400, 16000),
+    amount: clamp(num(x?.amount, 1), 0, 1),
+    output: clamp(num(x?.output, 0), -24, 24),
+  };
+  for (const b of BANDS) {
+    out[`${b}Above`] = clamp(num(x?.[`${b}Above`], -18), -60, 0);
+    out[`${b}Ratio`] = clamp(num(x?.[`${b}Ratio`], 3), 1, 100);
+    out[`${b}Below`] = clamp(num(x?.[`${b}Below`], -40), -80, 0);
+    out[`${b}Up`] = clamp(num(x?.[`${b}Up`], 1), 1, 10);
+    out[`${b}Attack`] = clamp(num(x?.[`${b}Attack`], BAND_TIMES[b][0]), 0.1, 300);
+    out[`${b}Release`] = clamp(num(x?.[`${b}Release`], BAND_TIMES[b][1]), 5, 3000);
+    out[`${b}Gain`] = clamp(num(x?.[`${b}Gain`], 0), -24, 24);
+  }
+  return out;
+}
+
+// The settings maker for each built-in device a track holds (by its key); `wet`: a return's.
+export const DEVICE_SETTINGS = {
+  eq: (x) => eqOf(x), comp: (x) => compOf(x), saturator: (x) => saturatorOf(x), gate: (x) => gateOf(x), utility: (x) => utilityOf(x),
+  autoFilter: (x) => autoFilterOf(x), chorus: (x) => chorusOf(x), phaser: (x) => phaserOf(x), multiband: (x) => multibandOf(x),
+  reverb: (x, wet) => reverbOf(x, wet), delay: (x, wet) => delayOf(x, wet),
+};
+// The ones the engine takes as numbers (mixwasm.js effectFloats).
+export const EFFECT_KEYS = ['autoFilter', 'chorus', 'phaser', 'reverb', 'delay', 'multiband'];
+
+// A track's devices, in the order they run (a return's and a group's too). Each kind once; the
+// plug-in slots are one device.
 export const DEVICES = [
   { key: 'plugins', name: 'Plug-ins' },
   { key: 'eq', name: 'EQ' },
@@ -373,18 +521,20 @@ export const DEVICES = [
   { key: 'saturator', name: 'Saturator' },
   { key: 'gate', name: 'Gate' },
   { key: 'utility', name: 'Utility' },
+  { key: 'autoFilter', name: 'Auto Filter' },
+  { key: 'chorus', name: 'Chorus' },
+  { key: 'phaser', name: 'Phaser' },
+  { key: 'reverb', name: 'Reverb' },
+  { key: 'delay', name: 'Delay' },
+  { key: 'multiband', name: 'Multiband' },
 ];
 const DEVICE_KEYS = DEVICES.map((d) => d.key);
 export const DEFAULT_CHAIN = ['plugins', 'eq', 'comp'];
-// A return track holds the same devices, and the built-in reverb and delay (all wet).
-export const RETURN_DEVICES = [...DEVICES, { key: 'reverb', name: 'Reverb' }, { key: 'delay', name: 'Delay' }];
-const RETURN_DEVICE_KEYS = RETURN_DEVICES.map((d) => d.key);
-export const devicesFor = (t) => (t?.ret ? RETURN_DEVICES : DEVICES);
 function returnChainOf(c, index) {
   // An older song's return: A ran the reverb, B the delay.
   if (!Array.isArray(c)) return ['plugins', index % 2 === 0 ? 'reverb' : 'delay'];
   const out = [];
-  for (const k of c) if (RETURN_DEVICE_KEYS.includes(k) && !out.includes(k)) out.push(k);
+  for (const k of c) if (DEVICE_KEYS.includes(k) && !out.includes(k)) out.push(k);
   if (!out.includes('plugins')) out.unshift('plugins');
   return out;
 }
@@ -395,20 +545,6 @@ export function chainOf(c) {
   if (!out.includes('plugins')) out.unshift('plugins'); // always there: it holds the VST3 slots
   return out;
 }
-
-export const reverbOf = (r) => ({
-  size: clamp(num(r?.size, 0.7), 0, 1),
-  damp: clamp(num(r?.damp, 0.4), 0, 1),
-  width: clamp(num(r?.width, 1), 0, 1),
-  predelay: clamp(num(r?.predelay, 20), 0, 200),
-});
-
-export const delayOf = (d) => ({
-  beats: clamp(num(d?.beats, 0.75), 1 / 16, 4),
-  feedback: clamp(num(d?.feedback, 0.35), 0, 0.95),
-  pingPong: d?.pingPong !== false,
-  tone: clamp(num(d?.tone, 6000), 200, 20000),
-});
 
 // The built-in synth (engine synth.rs). Waves: 'sine', 'triangle', 'saw', 'square'.
 export const WAVES = ['sine', 'triangle', 'saw', 'square'];
@@ -603,6 +739,12 @@ function normTrack(saved, lane) {
     saturator: saturatorOf(saved?.saturator),
     gate: gateOf(saved?.gate),
     utility: utilityOf(saved?.utility),
+    autoFilter: autoFilterOf(saved?.autoFilter),
+    chorus: chorusOf(saved?.chorus),
+    phaser: phaserOf(saved?.phaser),
+    reverb: reverbOf(saved?.reverb),
+    delay: delayOf(saved?.delay),
+    multiband: multibandOf(saved?.multiband),
     chain: chainOf(saved?.chain),
     // Groups: a group track plays what its tracks send it; `output` is the group a track sends
     // into (null: the master). `sidechain` is the track a compressor or gate listens to.
@@ -718,14 +860,14 @@ export function setTrack(world, roomId, lane, changes) {
   // EQ and compressor changes are merged into the settings already there.
   const now = normTrack(current, lane);
   if (changes.eq) merged.eq = { ...now.eq, ...changes.eq };
-  for (const k of ['comp', 'saturator', 'gate', 'utility']) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
+  for (const k of ['comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS]) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
   if (changes.sampler) merged.sampler = { ...now.sampler, ...changes.sampler, amp: { ...now.sampler.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.sampler.filterAmp, ...(changes.sampler.filterAmp || {}) } };
   if (changes.sidechain) merged.sidechain = { ...now.sidechain, ...changes.sidechain };
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -795,12 +937,14 @@ export function ungroup(world, roomId, lane) {
 // defaults. One of each: a device already there just moves.
 export function addDevice(world, roomId, lane, key, index) {
   const t = ownerOf(world, roomId, lane);
-  if (!t || !devicesFor(t).some((d) => d.key === key)) return null;
+  if (!t || !DEVICE_KEYS.includes(key)) return null;
   const chain = t.chain.filter((k) => k !== key);
   chain.splice(index == null ? chain.length : clamp(index, 0, chain.length), 0, key);
   const changes = { chain };
-  const fresh = { eq: eqOf, comp: compOf, saturator: saturatorOf, gate: gateOf, utility: utilityOf }[key];
-  if (!t.chain.includes(key) && fresh) changes[key] = { ...fresh(null), on: true };
+  if (!t.chain.includes(key) && key !== 'plugins') {
+    // A return's reverb and delay start all wet; everything else as on a track.
+    changes[key] = { ...DEVICE_SETTINGS[key](null, !!t.ret), on: true };
+  }
   return setTrack(world, roomId, lane, changes);
 }
 
@@ -965,7 +1109,8 @@ export function setMaster(world, roomId, changes) {
 
 // The return tracks, as tracks are: { index, key 'A'.., lane (RETURN_LANE + index), ret: true,
 // name, color, gain, pan, mute, solo, sends and sendsPre (to later returns only), eq, comp,
-// saturator, gate, utility, reverb, delay, chain, plugins, automation (none yet) }.
+// saturator, gate, utility, reverb, delay (on and all wet unless saved otherwise), autoFilter,
+// chorus, phaser, multiband, chain, plugins, automation (none yet) }.
 export function returnsOf(room) {
   const saved = Array.isArray(room?.returns) ? room.returns.slice(0, MAX_RETURNS) : [{}, {}];
   return saved.map((x, i) => normReturn(x, i));
@@ -982,7 +1127,8 @@ function normReturn(x, i) {
     gain: clamp(num(x?.gain, 1), 0, 4), pan: clamp(num(x?.pan, 0), -1, 1), mute: !!x?.mute, solo: !!x?.solo,
     sends, sendsPre: presOf(x?.sendsPre),
     eq: eqOf(x?.eq), comp: compOf(x?.comp), saturator: saturatorOf(x?.saturator), gate: gateOf(x?.gate), utility: utilityOf(x?.utility),
-    reverb: reverbOf(x?.reverb), delay: delayOf(x?.delay),
+    reverb: reverbOf(x?.reverb, true), delay: delayOf(x?.delay, true),
+    autoFilter: autoFilterOf(x?.autoFilter), chorus: chorusOf(x?.chorus), phaser: phaserOf(x?.phaser), multiband: multibandOf(x?.multiband),
     chain, plugins: pluginsOf(x?.plugins), automation: {},
     // What a track has that a return doesn't, so code for tracks can take either.
     output: null, sidechain: { comp: null, gate: null, compPre: false, gatePre: false }, instrument: null, group: false,
@@ -990,8 +1136,10 @@ function normReturn(x, i) {
 }
 
 // What a return keeps in the song: everything it is, but what is worked out from its place.
+// The devices that came after returns are kept only once changed.
 function storedReturn(r) {
   const { index, key, lane, ret, automation, output, sidechain, instrument, group, ...rest } = r;
+  for (const k of ['autoFilter', 'chorus', 'phaser', 'multiband']) if (same(rest[k], DEVICE_SETTINGS[k](null))) delete rest[k];
   return rest;
 }
 
@@ -1006,7 +1154,7 @@ export function setReturn(world, roomId, index, changes) {
   const cur = list[index];
   if (!room || !cur) return null;
   const next = { ...cur, ...changes };
-  for (const k of ['eq', 'comp', 'saturator', 'gate', 'utility', 'reverb', 'delay']) if (changes[k]) next[k] = { ...cur[k], ...changes[k] };
+  for (const k of ['eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS]) if (changes[k]) next[k] = { ...cur[k], ...changes[k] };
   list[index] = next;
   writeReturns(world, roomId, list);
   return returnsOf(roomOf(world, roomId))[index];

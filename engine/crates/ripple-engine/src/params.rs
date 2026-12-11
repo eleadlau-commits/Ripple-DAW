@@ -4,6 +4,10 @@
 //! settings changed. The devices glide their own coefficients across a block, so a ramp is smooth.
 
 use crate::devices::{Device, GateSettings, SaturatorSettings, UtilitySettings};
+use crate::effects::{
+    AutoFilterSettings, ChorusSettings, DelayFxSettings, MultibandSettings, PhaserSettings,
+    ReverbFxSettings,
+};
 use crate::fx::{CompSettings, EqSettings};
 
 /// Every built-in device's settings on a track, as set (before automation) or as applied.
@@ -14,6 +18,30 @@ pub struct DeviceSettings {
     pub saturator: SaturatorSettings,
     pub gate: GateSettings,
     pub utility: UtilitySettings,
+    pub auto_filter: AutoFilterSettings,
+    pub chorus: ChorusSettings,
+    pub phaser: PhaserSettings,
+    pub reverb: ReverbFxSettings,
+    pub delay: DelayFxSettings,
+    pub multiband: MultibandSettings,
+}
+
+impl DeviceSettings {
+    /// Which of the Reverb, Delay, Auto Filter, Chorus, Phaser and Multiband are on, a bit each
+    /// in that order (bit `code - 6` of [`Device`]), so a track can skip the rest cheaply.
+    pub fn effects_on(&self) -> u8 {
+        [
+            self.reverb.on,
+            self.delay.on,
+            self.auto_filter.on,
+            self.chorus.on,
+            self.phaser.on,
+            self.multiband.on,
+        ]
+        .iter()
+        .enumerate()
+        .fold(0, |m, (i, on)| m | ((*on as u8) << i))
+    }
 }
 
 /// One automatable parameter of a built-in device. Switches (on, curve, mono) aren't here:
@@ -42,10 +70,41 @@ pub enum DeviceParam {
     GateRelease,
     UtilGain,
     UtilWidth,
+    // Added later: new codes go at the end, so saved automation keeps its meaning.
+    FilterCutoff,
+    FilterResonance,
+    FilterDrive,
+    FilterLfoAmount,
+    FilterLfoRate,
+    FilterEnvAmount,
+    FilterMix,
+    ChorusRate,
+    ChorusDepth,
+    ChorusFeedback,
+    ChorusMix,
+    PhaserFreq,
+    PhaserRate,
+    PhaserDepth,
+    PhaserFeedback,
+    PhaserMix,
+    ReverbSize,
+    ReverbDamp,
+    ReverbMix,
+    DelayTime,
+    DelayFeedback,
+    DelayTone,
+    DelayMix,
+    MbLowFreq,
+    MbHighFreq,
+    MbAmount,
+    MbLowGain,
+    MbMidGain,
+    MbHighGain,
+    MbOutput,
 }
 
 /// How many there are; their codes are 0..DEVICE_PARAMS in the order of [`DeviceParam::ALL`].
-pub const DEVICE_PARAMS: usize = 22;
+pub const DEVICE_PARAMS: usize = 52;
 
 impl DeviceParam {
     pub const ALL: [DeviceParam; DEVICE_PARAMS] = {
@@ -73,6 +132,36 @@ impl DeviceParam {
             GateRelease,
             UtilGain,
             UtilWidth,
+            FilterCutoff,
+            FilterResonance,
+            FilterDrive,
+            FilterLfoAmount,
+            FilterLfoRate,
+            FilterEnvAmount,
+            FilterMix,
+            ChorusRate,
+            ChorusDepth,
+            ChorusFeedback,
+            ChorusMix,
+            PhaserFreq,
+            PhaserRate,
+            PhaserDepth,
+            PhaserFeedback,
+            PhaserMix,
+            ReverbSize,
+            ReverbDamp,
+            ReverbMix,
+            DelayTime,
+            DelayFeedback,
+            DelayTone,
+            DelayMix,
+            MbLowFreq,
+            MbHighFreq,
+            MbAmount,
+            MbLowGain,
+            MbMidGain,
+            MbHighGain,
+            MbOutput,
         ]
     };
 
@@ -95,6 +184,15 @@ impl DeviceParam {
             SatDrive | SatTone | SatMix | SatOutput => Device::Saturator,
             GateThreshold | GateRange | GateRelease => Device::Gate,
             UtilGain | UtilWidth => Device::Utility,
+            FilterCutoff | FilterResonance | FilterDrive | FilterLfoAmount | FilterLfoRate
+            | FilterEnvAmount | FilterMix => Device::AutoFilter,
+            ChorusRate | ChorusDepth | ChorusFeedback | ChorusMix => Device::Chorus,
+            PhaserFreq | PhaserRate | PhaserDepth | PhaserFeedback | PhaserMix => Device::Phaser,
+            ReverbSize | ReverbDamp | ReverbMix => Device::Reverb,
+            DelayTime | DelayFeedback | DelayTone | DelayMix => Device::Delay,
+            MbLowFreq | MbHighFreq | MbAmount | MbLowGain | MbMidGain | MbHighGain | MbOutput => {
+                Device::Multiband
+            }
         }
     }
 
@@ -123,6 +221,25 @@ impl DeviceParam {
             GateRelease => (1.0, 3000.0),
             UtilGain => (-36.0, 36.0),
             UtilWidth => (0.0, 4.0),
+            FilterCutoff => (20.0, 20_000.0),
+            FilterResonance => (0.0, 1.0),
+            FilterDrive => (0.0, 24.0),
+            FilterLfoAmount => (0.0, 1.0),
+            FilterLfoRate => (0.01, 40.0),
+            FilterEnvAmount => (-1.0, 1.0),
+            FilterMix | ChorusDepth | ChorusMix | PhaserDepth | PhaserMix => (0.0, 1.0),
+            ChorusRate => (0.01, 20.0),
+            ChorusFeedback => (-0.9, 0.9),
+            PhaserFreq => (20.0, 18_000.0),
+            PhaserRate => (0.01, 40.0),
+            PhaserFeedback => (-0.95, 0.95),
+            ReverbSize | ReverbDamp | ReverbMix | DelayMix | MbAmount => (0.0, 1.0),
+            DelayTime => (1.0, 4000.0),
+            DelayFeedback => (0.0, 0.95),
+            DelayTone => (200.0, 20_000.0),
+            MbLowFreq => (30.0, 2000.0),
+            MbHighFreq => (400.0, 16_000.0),
+            MbLowGain | MbMidGain | MbHighGain | MbOutput => (-24.0, 24.0),
         }
     }
 
@@ -158,6 +275,40 @@ impl DeviceParam {
             GateRelease => s.gate.release_ms = v,
             UtilGain => s.utility.gain_db = v,
             UtilWidth => s.utility.width = v,
+            FilterCutoff => s.auto_filter.cutoff = v,
+            FilterResonance => s.auto_filter.resonance = v,
+            FilterDrive => s.auto_filter.drive_db = v,
+            FilterLfoAmount => s.auto_filter.lfo_amount = v,
+            FilterLfoRate => s.auto_filter.lfo_rate = v,
+            FilterEnvAmount => s.auto_filter.env_amount = v,
+            FilterMix => s.auto_filter.mix = v,
+            ChorusRate => s.chorus.rate = v,
+            ChorusDepth => s.chorus.depth = v,
+            ChorusFeedback => s.chorus.feedback = v,
+            ChorusMix => s.chorus.mix = v,
+            PhaserFreq => s.phaser.freq = v,
+            PhaserRate => s.phaser.rate = v,
+            PhaserDepth => s.phaser.depth = v,
+            PhaserFeedback => s.phaser.feedback = v,
+            PhaserMix => s.phaser.mix = v,
+            ReverbSize => s.reverb.size = v,
+            ReverbDamp => s.reverb.damp = v,
+            ReverbMix => s.reverb.mix = v,
+            // Automating the time takes it off the tempo: it is in ms.
+            DelayTime => {
+                s.delay.ms = v;
+                s.delay.sync = false;
+            }
+            DelayFeedback => s.delay.feedback = v,
+            DelayTone => s.delay.tone = v,
+            DelayMix => s.delay.mix = v,
+            MbLowFreq => s.multiband.low_freq = v,
+            MbHighFreq => s.multiband.high_freq = v,
+            MbAmount => s.multiband.amount = v,
+            MbLowGain => s.multiband.bands[0].gain_db = v,
+            MbMidGain => s.multiband.bands[1].gain_db = v,
+            MbHighGain => s.multiband.bands[2].gain_db = v,
+            MbOutput => s.multiband.output_db = v,
         }
     }
 }
@@ -184,5 +335,18 @@ mod tests {
         assert_eq!(s.eq.mid_db, 3.5);
         assert_eq!(DeviceParam::EqMid.device(), Device::Eq);
         assert_eq!(DeviceParam::GateRange.device(), Device::Gate);
+        // Codes saved before these devices keep their meaning; the new ones follow.
+        assert_eq!(DeviceParam::UtilWidth.code(), 21);
+        assert_eq!(DeviceParam::FilterCutoff.code(), 22);
+        assert_eq!(DeviceParam::MbOutput.code(), DEVICE_PARAMS - 1);
+        DeviceParam::MbHighGain.apply(&mut s, 3.0);
+        assert_eq!(s.multiband.bands[2].gain_db, 3.0);
+        DeviceParam::DelayTime.apply(&mut s, 250.0);
+        assert!(!s.delay.sync && s.delay.ms == 250.0);
+        assert_eq!(DeviceParam::ChorusMix.device(), Device::Chorus);
+        assert_eq!(s.effects_on(), 0);
+        s.chorus.on = true;
+        s.multiband.on = true;
+        assert_eq!(s.effects_on(), 0b101000);
     }
 }

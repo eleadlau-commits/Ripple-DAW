@@ -20,6 +20,7 @@
 pub mod bench;
 pub mod devices;
 mod dsp;
+pub mod effects;
 pub mod fx;
 pub mod master;
 pub mod session;
@@ -267,6 +268,8 @@ enum Garbage {
     Envelope(Arc<Envelope>),
     #[allow(dead_code)]
     Session(Box<SessionClip>),
+    #[allow(dead_code)]
+    Memory(effects::Memory),
 }
 
 /// A note starting or ending inside a block.
@@ -581,6 +584,19 @@ pub enum Command {
         source: Option<usize>,
         pre: bool,
     },
+    /// One of a track's (a group's, a return's) Reverb, Delay, Auto Filter, Chorus, Phaser or
+    /// Multiband settings. [`Controller::send`] hands a track's Reverb or Delay buffers over
+    /// first, the first time one is switched on (a return has them from the start).
+    SetTrackEffect {
+        track: usize,
+        effect: effects::Effect,
+    },
+    /// Buffers for a track's Reverb or Delay, made on the control side (sent by
+    /// [`Controller::send`]; any it had go back to be freed).
+    SetTrackEffectMemory {
+        track: usize,
+        memory: effects::Memory,
+    },
     /// The order a track's devices run in; a device left out is not run.
     SetTrackChain {
         track: usize,
@@ -597,19 +613,6 @@ pub enum Command {
     SetReturnMute {
         ret: usize,
         mute: bool,
-    },
-    /// Return A's reverb (as `SetTrackReverb` on it).
-    SetReverb(fx::ReverbSettings),
-    /// Return B's delay (as `SetTrackDelay` on it).
-    SetDelay(fx::DelaySettings),
-    /// A return track's reverb and delay devices (refused on other tracks).
-    SetTrackReverb {
-        track: usize,
-        reverb: fx::ReverbSettings,
-    },
-    SetTrackDelay {
-        track: usize,
-        delay: fx::DelaySettings,
     },
     /// A plug-in's latency changed (VST3's restartComponent): compensate again.
     LatencyChanged,
@@ -948,6 +951,8 @@ pub struct Controller {
     /// How many tracks and returns the engine has, to place `RETURN_LANE + r` after the tracks.
     tracks: usize,
     returns: usize,
+    /// Per track and return, the insert buffers handed over: 1 the Reverb's, 2 the Delay's.
+    fx_memory: Vec<u8>,
 }
 
 /// A command the queue had no room for; try again after the next block.
@@ -965,7 +970,7 @@ impl Controller {
     }
 
     pub fn send(&mut self, command: Command) -> Result<(), QueueFull> {
-        let command = match command {
+        let command = match self.place_returns(command) {
             Command::AddClip { track, clip } => Command::AddClip {
                 track,
                 clip: clip.clamped(),
@@ -981,9 +986,34 @@ impl Controller {
                 }
                 Command::Launch { track, clip, at }
             }
+            Command::SetTrackEffect { track, effect } => {
+                // A Reverb or Delay switched on for the first time needs its buffers: they are
+                // made here, and go ahead of the settings.
+                let need = match effect {
+                    effects::Effect::Reverb(r) if r.on => 1,
+                    effects::Effect::Delay(d) if d.on => 2,
+                    _ => 0,
+                };
+                if let Some(given) = self.fx_memory.get_mut(track).filter(|g| need & **g == 0) {
+                    if need != 0 {
+                        let memory = if need == 1 {
+                            effects::Memory::reverb()
+                        } else {
+                            effects::Memory::delay()
+                        };
+                        if self.commands.slots() < 2 {
+                            return Err(QueueFull(Command::SetTrackEffect { track, effect }));
+                        }
+                        let _ = self
+                            .commands
+                            .push(Command::SetTrackEffectMemory { track, memory });
+                        *given |= need;
+                    }
+                }
+                Command::SetTrackEffect { track, effect }
+            }
             other => other,
         };
-        let command = self.place_returns(command);
         self.commands
             .push(command)
             .map_err(|rtrb::PushError::Full(c)| QueueFull(c))
@@ -1023,8 +1053,8 @@ impl Controller {
             | C::SetTrackOutput { track, .. }
             | C::SetSidechain { track, .. }
             | C::SetTrackChain { track, .. }
-            | C::SetTrackReverb { track, .. }
-            | C::SetTrackDelay { track, .. }
+            | C::SetTrackEffect { track, .. }
+            | C::SetTrackEffectMemory { track, .. }
             | C::AddMidiClip { track, .. }
             | C::RemoveMidiClip { track, .. }
             | C::MoveMidiClip { track, .. }
@@ -1143,6 +1173,14 @@ struct Track {
     gate: devices::Gate,
     utility: devices::Utility,
     chain: devices::Chain,
+    /// The Reverb, Delay, Auto Filter, Chorus, Phaser and Multiband (boxed: cold, and
+    /// the chorus's lines are 16 kB).
+    fx: Box<effects::Effects>,
+    /// Frames its devices still ring after its sound stopped (their tails keep it running).
+    fx_tail: u64,
+    /// Which of those devices are on ([`params::DeviceSettings::effects_on`]): the rest are
+    /// skipped without touching their (cold) state.
+    fx_on: u8,
     sends: [f32; RETURNS],
     /// The send gains in use at the end of the last block.
     send_current: [f32; RETURNS],
@@ -1158,8 +1196,8 @@ struct Track {
     send_delay: dsp::Delay,
     /// Holds its sidechain keys back to line up with what it hears.
     key_delay: [dsp::Delay; 2],
-    /// A return track's reverb, delay and input delays (boxed: big, and only returns have one).
-    fx: Option<Box<ReturnFx>>,
+    /// A return track's input delays (boxed: only returns have them).
+    ret_in: Option<Box<ReturnIn>>,
     /// A return: frames since anything was last sent to it; past its effects' tails it rests.
     idle: u64,
     midi: Vec<MidiClip>,
@@ -1198,22 +1236,18 @@ struct Track {
     plugin_auto_count: u32,
 }
 
-/// What a return track has that other tracks don't: the built-in reverb and delay, and the
-/// delays that line up what reaches it from tracks and from earlier returns.
-struct ReturnFx {
-    reverb: fx::Reverb,
-    delay: fx::Delay,
+/// What a return track has that other tracks don't: the delays that line up what reaches it
+/// from tracks and from earlier returns. (Its reverb and delay are the tracks' devices.)
+struct ReturnIn {
     /// Holds the tracks' sends back to meet earlier returns' sends.
     input: dsp::Delay,
     /// Holds its own send to each later return back.
     pair: [dsp::Delay; RETURNS],
 }
 
-impl ReturnFx {
+impl ReturnIn {
     fn new(max_latency: usize) -> Self {
         Self {
-            reverb: fx::Reverb::new(),
-            delay: fx::Delay::new(),
             input: dsp::Delay::new(max_latency),
             pair: std::array::from_fn(|_| dsp::Delay::new(max_latency)),
         }
@@ -1246,15 +1280,17 @@ impl Track {
                 devices::Device::Saturator => self.saturator.process(sl, sr),
                 devices::Device::Gate => self.gate.process(sl, sr, gate_key),
                 devices::Device::Utility => self.utility.process(sl, sr),
-                devices::Device::Reverb => {
-                    if let Some(fx) = &mut self.fx {
-                        fx.reverb.process(sl, sr);
+                d => {
+                    let bit = (*d as u8).wrapping_sub(devices::Device::Reverb as u8);
+                    if self.fx_on & (1 << bit.min(7)) == 0 {
+                        continue;
                     }
-                }
-                devices::Device::Delay => {
-                    if let Some(fx) = &mut self.fx {
-                        fx.delay.process(sl, sr, beat);
-                    }
+                    let clock = effects::Clock {
+                        playing: transport.playing,
+                        quarters: transport.quarters(),
+                        frames_per_beat: beat,
+                    };
+                    self.fx.run(*d, sl, sr, &clock);
                 }
             }
         }
@@ -1263,17 +1299,10 @@ impl Track {
         }
     }
 
-    /// A return: whether its reverb or delay still rings, `n` frames into a block (`idle`
-    /// counts the frames since anything was sent to it).
+    /// A return: whether its devices still ring, `n` frames into a block (`idle` counts the
+    /// frames since anything was sent to it).
     fn fx_ringing(&self, beat: f64, n: usize) -> bool {
-        let Some(fx) = &self.fx else {
-            return false;
-        };
-        let rings = |d: devices::Device, tail: u64| {
-            self.chain.has(d) && self.idle <= tail.saturating_add(n as u64)
-        };
-        rings(devices::Device::Reverb, fx.reverb.tail())
-            || rings(devices::Device::Delay, fx.delay.tail(beat))
+        self.fx_on != 0 && self.idle <= self.fx.tail(&self.chain, beat).saturating_add(n as u64)
     }
 
     /// The frames its own plug-ins add: its instrument's and, while the chain runs them,
@@ -1351,6 +1380,25 @@ impl Track {
         if d.utility != self.applied.utility {
             self.utility.set(&d.utility);
         }
+        if d.auto_filter != self.applied.auto_filter {
+            self.fx.auto_filter.set(&d.auto_filter);
+        }
+        if d.chorus != self.applied.chorus {
+            self.fx.chorus.set(&d.chorus);
+        }
+        if d.phaser != self.applied.phaser {
+            self.fx.phaser.set(&d.phaser);
+        }
+        if d.reverb != self.applied.reverb {
+            self.fx.reverb.set(&d.reverb);
+        }
+        if d.delay != self.applied.delay {
+            self.fx.delay.set(&d.delay);
+        }
+        if d.multiband != self.applied.multiband {
+            self.fx.multiband.set(&d.multiband);
+        }
+        self.fx_on = d.effects_on();
         *self.applied = *d;
     }
 
@@ -1509,6 +1557,15 @@ pub fn new(config: Config) -> (Engine, Controller) {
         rtrb::RingBuffer::new(config.record_buffer / config.max_block.max(1) + config.tracks * 4);
     let (data_tx, data_rx) = rtrb::RingBuffer::new(config.record_buffer * 2);
     let (live_tx, live_rx) = rtrb::RingBuffer::new(LIVE_QUEUE);
+    // A return's reverb and delay start on and all wet.
+    let settings = |i: usize| {
+        let mut d = params::DeviceSettings::default();
+        if i >= config.tracks {
+            d.reverb = effects::ReverbFxSettings::send();
+            d.delay = effects::DelayFxSettings::send();
+        }
+        d
+    };
     let tracks = (0..all)
         .map(|i| Track {
             gain: 1.0,
@@ -1538,6 +1595,13 @@ pub fn new(config: Config) -> (Engine, Controller) {
                 .expect("a valid chain"),
                 None => devices::Chain::default(),
             },
+            fx: Box::new(match i.checked_sub(config.tracks) {
+                // A return's reverb and delay are all wet, and have their buffers from the start.
+                Some(_) => effects::Effects::send(),
+                None => effects::Effects::default(),
+            }),
+            fx_tail: 0,
+            fx_on: settings(i).effects_on(),
             sends: [0.0; RETURNS],
             send_current: [0.0; RETURNS],
             send_hi: 0,
@@ -1548,7 +1612,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
                 dsp::Delay::new(config.max_latency),
                 dsp::Delay::new(config.max_latency),
             ],
-            fx: (i >= config.tracks).then(|| Box::new(ReturnFx::new(config.max_latency))),
+            ret_in: (i >= config.tracks).then(|| Box::new(ReturnIn::new(config.max_latency))),
             idle: u64::MAX / 2,
             midi: Vec::with_capacity(config.clips_per_track),
             instrument: false,
@@ -1561,9 +1625,9 @@ pub fn new(config: Config) -> (Engine, Controller) {
             live: Vec::with_capacity(LIVE),
             timed: Vec::with_capacity(LIVE),
             auto: Default::default(),
-            device_auto: Default::default(),
-            base: Default::default(),
-            applied: Default::default(),
+            device_auto: Box::new(std::array::from_fn(|_| None)),
+            base: Box::new(settings(i)),
+            applied: Box::new(settings(i)),
             device_autos: 0,
             devices_dirty: false,
             plugin_autos: Default::default(),
@@ -1616,6 +1680,10 @@ pub fn new(config: Config) -> (Engine, Controller) {
             rec_chunks: chunk_rx,
             rec_data: data_rx,
             takes: (0..config.tracks).map(|_| None).collect(),
+            // A return's reverb and delay have theirs from the start.
+            fx_memory: (0..all)
+                .map(|i| if i < config.tracks { 0 } else { 3 })
+                .collect(),
             finished: Vec::new(),
             record_offset: 0,
             live: Some(live_tx),
@@ -2026,6 +2094,64 @@ impl Engine {
                     }
                     None => self.refuse(),
                 },
+                Command::SetTrackEffect { track, effect } => match self.tracks.get_mut(track) {
+                    Some(t) => {
+                        use effects::Effect as E;
+                        let (b, a, fx) = (&mut *t.base, &mut *t.applied, &mut *t.fx);
+                        match effect {
+                            E::AutoFilter(s) => {
+                                (b.auto_filter, a.auto_filter) = (s, s);
+                                fx.auto_filter.set(&s);
+                            }
+                            E::Chorus(s) => {
+                                (b.chorus, a.chorus) = (s, s);
+                                fx.chorus.set(&s);
+                            }
+                            E::Phaser(s) => {
+                                (b.phaser, a.phaser) = (s, s);
+                                fx.phaser.set(&s);
+                            }
+                            E::Reverb(s) => {
+                                (b.reverb, a.reverb) = (s, s);
+                                fx.reverb.set(&s);
+                            }
+                            E::Delay(s) => {
+                                (b.delay, a.delay) = (s, s);
+                                fx.delay.set(&s);
+                            }
+                            E::Multiband(s) => {
+                                (b.multiband, a.multiband) = (s, s);
+                                fx.multiband.set(&s);
+                            }
+                        }
+                        t.fx_on = t.applied.effects_on();
+                        if t.device_autos > 0 {
+                            t.devices_dirty = true;
+                        }
+                    }
+                    None => self.refuse(),
+                },
+                Command::SetTrackEffectMemory { track, memory } => {
+                    match self.tracks.get_mut(track) {
+                        Some(t) => {
+                            let old = match memory {
+                                effects::Memory::Reverb(m) => {
+                                    t.fx.reverb.give(m).map(effects::Memory::Reverb)
+                                }
+                                effects::Memory::Delay(m) => {
+                                    t.fx.delay.give(m).map(effects::Memory::Delay)
+                                }
+                            };
+                            if let Some(old) = old {
+                                self.discard(Garbage::Memory(old));
+                            }
+                        }
+                        None => {
+                            self.discard(Garbage::Memory(memory));
+                            self.refuse();
+                        }
+                    }
+                }
                 Command::SetTrackChain { track, chain } => match self.tracks.get_mut(track) {
                     Some(t) => {
                         t.chain = chain;
@@ -2045,26 +2171,6 @@ impl Engine {
                     Some(r) => r.mute = mute,
                     None => self.refuse(),
                 },
-                Command::SetReverb(s) => match self.return_mut(0).and_then(|t| t.fx.as_mut()) {
-                    Some(fx) => fx.reverb.set(&s),
-                    None => self.refuse(),
-                },
-                Command::SetDelay(s) => match self.return_mut(1).and_then(|t| t.fx.as_mut()) {
-                    Some(fx) => fx.delay.set(&s),
-                    None => self.refuse(),
-                },
-                Command::SetTrackReverb { track, reverb } => {
-                    match self.tracks.get_mut(track).and_then(|t| t.fx.as_mut()) {
-                        Some(fx) => fx.reverb.set(&reverb),
-                        None => self.refuse(),
-                    }
-                }
-                Command::SetTrackDelay { track, delay } => {
-                    match self.tracks.get_mut(track).and_then(|t| t.fx.as_mut()) {
-                        Some(fx) => fx.delay.set(&delay),
-                        None => self.refuse(),
-                    }
-                }
                 Command::LatencyChanged => self.pdc_dirty = true,
                 Command::AddMidiClip { track, clip } => {
                     let room = self
@@ -2399,7 +2505,7 @@ impl Engine {
                 for d in 0..2 {
                     track.key_delay[d].set(rt.kdelay[t][d] as usize);
                 }
-                if let (Some(fx), Some(r)) = (&mut track.fx, t.checked_sub(nt)) {
+                if let (Some(fx), Some(r)) = (&mut track.ret_in, t.checked_sub(nt)) {
                     fx.input.set(rt.in_delay[r] as usize);
                     for (q, delay) in fx.pair.iter_mut().enumerate() {
                         delay.set(rt.pair[r][q] as usize);
@@ -2499,7 +2605,7 @@ impl Engine {
                 // Every track has run: the tracks' sends wait at each return's input to meet
                 // earlier returns' sends (delay compensation).
                 for r in 0..returns {
-                    let Some(fx) = self.tracks[nt + r].fx.as_deref_mut() else {
+                    let Some(fx) = self.tracks[nt + r].ret_in.as_deref_mut() else {
                         continue;
                     };
                     let fed = rt.fed[nt + r];
@@ -2726,6 +2832,16 @@ impl Engine {
             }
             // Effects keep running while the track is heard, so their tails ring out.
             any |= inserts || tail;
+            // A track's reverb, delay and modulation ring on for their tails, then stop (a
+            // return's are `tail`).
+            if ret.is_none() && (track.fx_on != 0 || track.fx_tail != 0) {
+                track.fx_tail = if any && track.fx_on != 0 {
+                    track.fx.tail(&track.chain, beat)
+                } else {
+                    track.fx_tail.saturating_sub(n as u64)
+                };
+                any |= track.fx_tail > 0;
+            }
             // What it holds back for delay compensation still comes out after its sound stops.
             let flushing = !any && holding;
             let peak = if any || flushing {
@@ -2830,7 +2946,7 @@ impl Engine {
                     } else {
                         (pbl, pbr)
                     };
-                    let delayed = match (ret, &mut track.fx) {
+                    let delayed = match (ret, &mut track.ret_in) {
                         (Some(r), Some(fx)) if rt.pair[r][s] > 0 => Some(&mut fx.pair[s]),
                         _ => None,
                     };

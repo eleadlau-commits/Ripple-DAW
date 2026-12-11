@@ -944,7 +944,8 @@ async function runExport() {
   // The whole song keeps 3 s after the last clip when anything is sent to a return: the
   // reverb's and the delay's tails.
   // Plug-ins (a reverb or delay among them) get the same 3 s.
-  const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) || ui.tracks.some((t) => t.plugins.length) ? 3 : ui.tracks.some((t) => t.instrument) ? 1 : 0;
+  // So do a Reverb or Delay among a track's own devices.
+  const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) || ui.tracks.some((t) => t.plugins.length || ['reverb', 'delay'].some((k) => t.chain.includes(k) && t[k].on)) ? 3 : ui.tracks.some((t) => t.instrument) ? 1 : 0;
   const [start, end] = $('export-range').value === 'loop' ? [l.start, l.end] : [0, L.endOf(ui.clips) + tail];
   if (!(end > start)) return toast('Nothing to export yet');
   $('export-go').disabled = true;

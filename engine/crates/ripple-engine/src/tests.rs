@@ -687,12 +687,16 @@ fn the_delay_echoes_on_the_tempo() {
         gain: 0.0,
     })
     .unwrap();
-    c.send(Command::SetDelay(fx::DelaySettings {
-        beats: 0.5,
-        feedback: 0.0,
-        ping_pong: false,
-        tone: 20_000.0,
-    }))
+    c.send(Command::SetTrackEffect {
+        track: RETURN_LANE + 1,
+        effect: effects::Effect::Delay(effects::DelayFxSettings {
+            beats: 0.5,
+            feedback: 0.0,
+            ping_pong: false,
+            tone: 20_000.0,
+            ..effects::DelayFxSettings::send()
+        }),
+    })
     .unwrap();
     c.send(Command::SetTempo {
         bpm: 120.0,
@@ -812,6 +816,86 @@ fn the_chain_runs_devices_in_its_order_and_skips_what_it_leaves_out() {
     // Neither: as it is.
     let n = level(&mut e, &mut c, &[Device::Eq]);
     assert!((n - 0.5).abs() < 1e-3, "{n}");
+}
+
+#[test]
+fn a_reverb_insert_gets_its_buffers_from_the_controller_and_rings_on_after_its_clip() {
+    use effects::{Effect, ReverbFxSettings};
+    let (mut e, mut c) = small();
+    // A short burst at the start, then nothing.
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, constant(256, 0.5)),
+    })
+    .unwrap();
+    let chain = devices::Chain::new(&[devices::Device::Reverb]).unwrap();
+    c.send(Command::SetTrackChain { track: 0, chain }).unwrap();
+    // Off: no buffers yet.
+    let reverb = |on| {
+        Effect::Reverb(ReverbFxSettings {
+            on,
+            mix: 1.0,
+            ..Default::default()
+        })
+    };
+    c.send(Command::SetTrackEffect {
+        track: 0,
+        effect: reverb(false),
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert!(!e.tracks[0].fx.reverb.has_memory());
+    // On: the controller sends them first, once.
+    for _ in 0..3 {
+        c.send(Command::SetTrackEffect {
+            track: 0,
+            effect: reverb(true),
+        })
+        .unwrap();
+    }
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 24_000);
+    assert!(e.tracks[0].fx.reverb.has_memory());
+    assert_eq!(c.collect(), 0, "the buffers were sent once and kept");
+    // Long after the clip's 256 frames, the tail is still heard.
+    let tail = l[12_000..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(tail > 1e-4, "{tail}");
+    assert_eq!(c.status().refused(), 0);
+}
+
+#[test]
+fn an_auto_filter_in_the_chain_filters_the_track() {
+    use effects::{AutoFilterSettings, Effect, FilterKind};
+    let (mut e, mut c) = small();
+    c.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, constant(48_000, 0.5)),
+    })
+    .unwrap();
+    let chain = devices::Chain::new(&[devices::Device::AutoFilter]).unwrap();
+    c.send(Command::SetTrackChain { track: 0, chain }).unwrap();
+    // A high pass takes the constant (DC) away.
+    c.send(Command::SetTrackEffect {
+        track: 0,
+        effect: Effect::AutoFilter(AutoFilterSettings {
+            on: true,
+            kind: FilterKind::HighPass,
+            cutoff: 200.0,
+            ..Default::default()
+        }),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 9600);
+    assert!(l[9599].abs() < 1e-3, "{}", l[9599]);
+    // Taken out of the chain, it no longer runs.
+    c.send(Command::SetTrackChain {
+        track: 0,
+        chain: devices::Chain::new(&[]).unwrap(),
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 64);
+    assert!(l[63] > 0.3);
 }
 
 #[test]
@@ -3048,12 +3132,16 @@ fn an_old_song_still_hears_reverb_on_a_and_delay_on_b() {
         amount: 1.0,
     })
     .unwrap();
-    c.send(Command::SetDelay(fx::DelaySettings {
-        beats: 0.25,
-        feedback: 0.0,
-        ping_pong: false,
-        tone: 20_000.0,
-    }))
+    c.send(Command::SetTrackEffect {
+        track: RETURN_LANE + 1,
+        effect: effects::Effect::Delay(effects::DelayFxSettings {
+            beats: 0.25,
+            feedback: 0.0,
+            ping_pong: false,
+            tone: 20_000.0,
+            ..effects::DelayFxSettings::send()
+        }),
+    })
     .unwrap();
     c.send(Command::SetTempo {
         bpm: 120.0,
@@ -3067,6 +3155,76 @@ fn an_old_song_still_hears_reverb_on_a_and_delay_on_b() {
     assert!(l[128] > 0.4);
     assert!(l[6128..6140].iter().any(|x| x.abs() > 0.05), "the echo");
     assert_eq!(c.status().take_return_peak(0), 0.0, "nothing went to A");
+}
+
+#[test]
+fn a_returns_delay_has_dry_wet_and_its_automation_like_a_tracks() {
+    // Track 0 sends a steady 0.5 to B before its (closed) fader; B's delay, the same device a
+    // track has, is half wet: half the sound at once, and from a sixteenth (6000 frames) on half
+    // the echo too. Automating its dry/wet to 0 leaves only the sound itself.
+    let g = pan_gains(1.0, 0.0)[0];
+    for automated in [false, true] {
+        let (mut e, mut c) = small();
+        let mut cmds = vec![
+            Command::AddClip {
+                track: 0,
+                clip: Clip::whole(1, 0, constant(12_288, 0.5)),
+            },
+            Command::SetTrackGain {
+                track: 0,
+                gain: 0.0,
+            },
+            Command::SetTrackSend {
+                track: 0,
+                send: 1,
+                amount: 1.0,
+            },
+            Command::SetSendPre {
+                track: 0,
+                send: 1,
+                pre: true,
+            },
+            Command::SetTrackEffect {
+                track: RETURN_LANE + 1,
+                effect: effects::Effect::Delay(effects::DelayFxSettings {
+                    beats: 0.25,
+                    feedback: 0.0,
+                    ping_pong: false,
+                    tone: 20_000.0,
+                    mix: 0.5,
+                    ..effects::DelayFxSettings::send()
+                }),
+            },
+            Command::SetTempo {
+                bpm: 120.0,
+                beats: 4,
+                offset: 0,
+            },
+            Command::Play,
+        ];
+        if automated {
+            cmds.push(Command::SetAutomation {
+                track: RETURN_LANE + 1,
+                param: Param::Device(params::DeviceParam::DelayMix),
+                envelope: Some(Arc::new(Envelope::new(vec![(0, 0.0)]))),
+            });
+        }
+        for cmd in cmds {
+            c.send(cmd).unwrap();
+        }
+        let (l, _) = run(&mut e, 12_288);
+        let (before, after) = if automated { (1.0, 1.0) } else { (0.5, 1.0) };
+        assert!(
+            (l[3000] - 0.5 * before * g).abs() < 1e-3,
+            "{automated}: {}",
+            l[3000]
+        );
+        assert!(
+            (l[9000] - 0.5 * after * g).abs() < 1e-2,
+            "{automated}: {}",
+            l[9000]
+        );
+    }
 }
 
 fn pdc_config() -> Config {

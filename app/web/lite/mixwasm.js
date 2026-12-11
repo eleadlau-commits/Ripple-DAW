@@ -4,17 +4,21 @@
 // Return r is track RETURN_LANE + r in every engine export (core/lite.js RETURN_LANE).
 export const RETURN_LANE = 0x1000;
 
-// t: { sends, sendsPre, eq, comp, saturator, gate, utility, chain, output, sidechain } as
-// tracksOf gives them, or a return's (returnsOf: with reverb and delay, on lane RETURN_LANE + r);
-// any part left out is left as it is.
+// t: { sends, sendsPre, eq, comp, saturator, gate, utility, autoFilter, chorus, phaser, reverb,
+// delay, multiband, chain, output, sidechain } as tracksOf gives them, or a return's (returnsOf,
+// on lane RETURN_LANE + r), or `effects` for the last six as effectsOf makes them; any part left
+// out is left as it is.
 export function applyTrackFx(w, lane, t) {
+  const fx = t.effects || effectsOf(t);
+  for (const [key, v] of Object.entries(fx)) {
+    if (DEVICE_CODE[key] == null || !w.rl_track_effect) continue;
+    new Float32Array(w.memory.buffer, w.rl_effect_ptr(), v.length).set(v);
+    w.rl_track_effect(lane, DEVICE_CODE[key]);
+  }
   // A return sends only to the returns after it.
   const first = lane >= RETURN_LANE ? lane - RETURN_LANE + 1 : 0;
   if (t.sends) t.sends.forEach((amount, i) => { if (i >= first) w.rl_track_send(lane, i, amount); });
   if (t.sendsPre) t.sendsPre.forEach((pre, i) => { if (i >= first) w.rl_send_pre(lane, i, pre ? 1 : 0); });
-  const rv = t.reverb, dl = t.delay;
-  if (rv && lane >= RETURN_LANE) w.rl_track_reverb(lane, rv.size, rv.damp, rv.width, rv.predelay);
-  if (dl && lane >= RETURN_LANE) w.rl_track_delay(lane, dl.beats, dl.feedback, dl.pingPong ? 1 : 0, dl.tone);
   const e = t.eq;
   if (e) w.rl_track_eq(lane, e.on ? 1 : 0, e.cut, e.lowFreq, e.low, e.midFreq, e.mid, e.midQ, e.highFreq, e.high);
   const c = t.comp;
@@ -37,9 +41,35 @@ export function applyTrackFx(w, lane, t) {
 }
 
 const CURVE = { warm: 0, soft: 1, hard: 2 };
-// The engine's device codes, in the order of core/lite.js RETURN_DEVICES (tracks have the first six).
-const DEVICE_CODE = { plugins: 0, eq: 1, comp: 2, saturator: 3, gate: 4, utility: 5, reverb: 6, delay: 7 };
-// Up to eight codes, four bits each from the lowest.
+// The engine's device codes (ripple_engine::devices::Device::ALL; the page keeps names).
+const DEVICE_CODE = { plugins: 0, eq: 1, comp: 2, saturator: 3, gate: 4, utility: 5, reverb: 6, delay: 7, autoFilter: 8, chorus: 9, phaser: 10, multiband: 11 };
+
+const FILTER_TYPE = { lowpass: 0, highpass: 1, bandpass: 2, notch: 3 };
+const LFO_SHAPE = { sine: 0, triangle: 1, sawUp: 2, sawDown: 3, square: 4, random: 5 };
+const b = (v) => (v ? 1 : 0);
+// A device's settings (core/lite.js autoFilterOf and the rest) as the numbers the engine reads,
+// in ripple_engine::effects::Effect::from_floats's order.
+export function effectFloats(key, x) {
+  switch (key) {
+    case 'autoFilter': return [b(x.on), FILTER_TYPE[x.type] ?? 0, x.cutoff, x.resonance, x.drive, x.lfoAmount, LFO_SHAPE[x.lfoShape] ?? 0, b(x.lfoSync), x.lfoRate, x.lfoBeats, x.lfoStereo, x.envAmount, x.envAttack, x.envRelease, x.mix];
+    case 'chorus': return [b(x.on), b(x.ensemble), x.rate, x.depth, x.feedback, x.mix];
+    case 'phaser': return [b(x.on), x.poles, x.freq, x.rate, b(x.sync), x.beats, x.depth, x.feedback, x.mix];
+    case 'reverb': return [b(x.on), x.size, x.damp, x.width, x.predelay, x.mix];
+    case 'delay': return [b(x.on), b(x.sync), x.beats, x.time, x.feedback, b(x.pingPong), x.tone, x.mix];
+    case 'multiband': return [b(x.on), x.lowFreq, x.highFreq, x.amount, x.output,
+      ...['low', 'mid', 'high'].flatMap((k) => [x[`${k}Above`], x[`${k}Ratio`], x[`${k}Below`], x[`${k}Up`], x[`${k}Attack`], x[`${k}Release`], x[`${k}Gain`]])];
+    default: return null;
+  }
+}
+const EFFECT_KEYS = ['autoFilter', 'chorus', 'phaser', 'reverb', 'delay', 'multiband'];
+// A track's Auto Filter, Chorus, Phaser, Reverb, Delay and Multiband as numbers, by key (those
+// it has settings for).
+export function effectsOf(t) {
+  const out = {};
+  for (const k of EFFECT_KEYS) if (t[k]) out[k] = effectFloats(k, t[k]);
+  return out;
+}
+// Up to twelve codes, four bits each from the lowest.
 export const packChain = (codes) => codes.reduce((p, c, i) => p + c * 16 ** i, 0);
 
 // list: returnsOf(room): each return as the track it is (gain, pan, mute, solo, sends, devices).

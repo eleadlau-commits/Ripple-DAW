@@ -63,7 +63,9 @@ fn every_message_the_page_sends_is_understood() {
         json!({ "type": "metronome", "on": true }),
         json!({ "type": "countin", "frames": 0 }),
         json!({ "type": "fx", "track": 0, "sends": [0.5, 0], "eq": { "on": true, "cut": 80, "lowFreq": 120, "low": 2, "midFreq": 1000, "mid": -3, "midQ": 1, "highFreq": 8000, "high": 1 }, "comp": { "on": true, "threshold": -18, "ratio": 4, "attack": 10, "release": 100, "knee": 6, "makeup": 2 } }),
-        json!({ "type": "returns", "list": [{ "gain": 1, "pan": 0, "mute": false, "reverb": { "size": 0.5, "damp": 0.5, "width": 1, "predelay": 10 } }, { "gain": 1, "pan": 0, "mute": false, "delay": { "beats": 0.75, "feedback": 0.4, "pingPong": true, "tone": 0.5 } }] }),
+        json!({ "type": "returns", "list": [{ "gain": 1, "pan": 0, "mute": false }, { "gain": 1, "pan": 0, "mute": false }] }),
+        json!({ "type": "fx", "track": 0x1000, "effects": { "reverb": [1, 0.5, 0.5, 1, 10, 1] } }),
+        json!({ "type": "fx", "track": 0x1001, "effects": { "delay": [1, 1, 0.75, 375, 0.4, 1, 6000, 0.5] } }),
         json!({ "type": "instrument", "track": 2, "synth": synth }),
         json!({ "type": "midi", "track": 2, "clip": 4, "start": 0, "len": 48000, "notes": [[0, 4800, 60, 0.8]] }),
         json!({ "type": "midimove", "track": 2, "clip": 4, "start": 100 }),
@@ -79,6 +81,7 @@ fn every_message_the_page_sends_is_understood() {
         json!({ "type": "pluginauto", "track": 0, "slot": 1, "id": 7, "points": [[0, 0.2], [4800, 0.9]] }),
         json!({ "type": "pluginauto", "track": 0, "slot": -1, "id": 3, "points": [] }),
         json!({ "type": "fx", "track": 1, "saturator": { "on": true, "curve": "soft", "drive": 12, "tone": -2, "mix": 0.8, "output": -3 }, "gate": { "on": true, "threshold": -40, "return": 3, "range": -80, "attack": 0.5, "hold": 20, "release": 100 }, "utility": { "on": true, "gain": -3, "width": 1.4, "mono": false, "bassMono": 120, "invertLeft": true, "invertRight": false }, "chain": ["gate", "plugins", "eq", "comp", "saturator", "utility"], "output": 3, "sidechain": { "comp": 0, "gate": null } }),
+        json!({ "type": "fx", "track": 1, "effects": { "autoFilter": [1, 1, 800, 0.4, 3, 0.5, 2, 1, 1, 0.5, 90, 0.2, 5, 200, 1], "chorus": [1, 1, 0.8, 0.5, 0.2, 0.5], "phaser": [1, 6, 800, 0.5, 0, 4, 0.6, 0.3, 0.5], "reverb": [1, 0.6, 0.4, 1, 10, 0.3], "delay": [1, 1, 0.75, 375, 0.35, 0, 6000, 0.3], "multiband": [1, 200, 2500, 1, 0, -18, 3, -40, 1, 20, 150, 0, -18, 3, -40, 1, 10, 100, 0, -18, 3, -40, 2, 5, 80, 0], "eq": [1, 2] }, "chain": ["autoFilter", "chorus", "phaser", "reverb", "delay", "multiband", "plugins"] }),
         json!({ "type": "masterfx", "eq": { "on": true, "mid": 2 }, "comp": { "on": true, "threshold": -10, "ratio": 2, "attack": 10, "release": 100, "knee": 6, "makeup": 0 }, "limiter": { "on": true, "gain": 3, "ceiling": -1, "release": 100 } }),
         json!({ "type": "loudreset" }),
     ] {
@@ -404,7 +407,7 @@ fn return_tracks_play_from_the_pages_messages() {
         json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 48000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
         json!({ "type": "gain", "track": 0, "gain": 0 }),
         json!({ "type": "fx", "track": 0, "sends": [0, 0, 1, 0, 0, 0, 0, 0], "sendsPre": [false, false, true, false, false, false, false, false] }),
-        json!({ "type": "fx", "track": c, "sends": [1, 1, 0, 0, 0, 0, 0, 0], "sendsPre": [true, true, false, false, false, false, false, false], "chain": ["plugins"], "reverb": { "size": 0.5, "damp": 0.5, "width": 1, "predelay": 0 }, "delay": { "beats": 1, "feedback": 0, "pingPong": false, "tone": 8000 } }),
+        json!({ "type": "fx", "track": c, "sends": [1, 1, 0, 0, 0, 0, 0, 0], "sendsPre": [true, true, false, false, false, false, false, false], "chain": ["plugins"], "effects": { "reverb": [1, 0.5, 0.5, 1, 0, 1], "delay": [1, 1, 1, 375, 0, 0, 8000, 1] } }),
         json!({ "type": "pan", "track": c, "pan": -1 }),
         json!({ "type": "play" }),
     ] {
