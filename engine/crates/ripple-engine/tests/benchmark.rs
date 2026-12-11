@@ -507,7 +507,13 @@ fn sixteen_tracks_of_each_round_four_device_leave_headroom() {
             r.load() * 100.0
         );
     }
-    for kind in [6u8, 7, ripple_engine::kinds::granulator::CODE, 1] {
+    for kind in [
+        6u8,
+        7,
+        ripple_engine::kinds::granulator::CODE,
+        ripple_engine::kinds::looplet::CODE,
+        1,
+    ] {
         let r = best_of(3, || bench::run_synth3(16, 8, 128, 600, kind));
         println!("instrument {kind}: load {:.1}%", r.load() * 100.0);
         assert!(

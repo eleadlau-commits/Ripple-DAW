@@ -469,6 +469,10 @@ fn round4() {
             "Granulator (8 notes held each, clouds of 120 ms grains, 30 a second)",
         ),
         (
+            ripple_engine::kinds::looplet::CODE,
+            "Looplet (8 notes held each, four heads: two tape, two grains)",
+        ),
+        (
             1,
             "Sampler in Slice mode (16 warped slices, a hit every 1/8)",
         ),

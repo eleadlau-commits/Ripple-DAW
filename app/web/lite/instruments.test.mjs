@@ -95,3 +95,36 @@ test('a parameter automated on a registered instrument moves what it plays', () 
   assert.ok(loud > 0.05, `plays: ${loud}`);
   assert.ok(quiet < loud / 100, `automated to -60 dB: ${quiet} against ${loud}`);
 });
+
+test('Looplet plays its sample with each head where it is set', () => {
+  // A sample whose first half is a 220 Hz tone and second half silence: a head looping the
+  // second half is silent, one on the first half sounds; tape at speed 2 is an octave up.
+  const n = 48000;
+  const left = new Float32Array(n).map((_, i) => (i < n / 2 ? 0.5 * Math.sin((2 * Math.PI * 220 * i) / 48000) : 0));
+  const play1 = (head) => {
+    const w = M.emptyWorld();
+    const room = M.makeRoom(w, { title: 'Looplet' }, 1000);
+    M.updateRoom(w, room.id, { tracks: [{ lane: 0, instrument: {} }] });
+    L.setInstrument(w, room.id, 0, 'looplet');
+    L.setTrack(w, room.id, 0, { looplet: { media: 'm1', name: 'Tone', attack: 0, heads: [{ on: true, ...head }, { on: false }, { on: false }, { on: false }] } });
+    const t = L.tracksOf(w, room.id)[0];
+    const job = {
+      tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false, devicesMsg: L.devicesMessage(t.devices, new L.DeviceSlots()) }],
+      clips: [], midi: [{ track: 0, start: 0, len: 24000, notes: [[0, 24000, 60, 1]] }],
+      master: 1, start: 0, end: 24000, samples: [{ left, right: left }], instruments: [], pads: [], samplers: [],
+    };
+    for (const x of L.instrumentTargets(t)) if (!x.off) job.instruments.push({ track: x.lane, synth: x.synth, kind: x.kind, settings: x.settings, sample: 0 });
+    return render(wasm, job).left.slice(4800);
+  };
+  const rms = (a) => Math.sqrt(a.reduce((s, x) => s + x * x, 0) / a.length);
+  assert.ok(rms(play1({ start: 0, length: 0.5 })) > 0.1, 'the tone half sounds');
+  assert.ok(rms(play1({ start: 0.5, length: 0.5 })) < 1e-4, 'the silent half is silent');
+  // Zero crossings count the pitch: tape at speed 2 is twice as many as at speed 1.
+  const crossings = (a) => a.reduce((c, x, i) => c + (i && (a[i - 1] < 0) !== (x < 0) ? 1 : 0), 0);
+  const one = crossings(play1({ start: 0, length: 0.5 }));
+  const two = crossings(play1({ start: 0, length: 0.5, speed: 2 }));
+  assert.ok(Math.abs(two / one - 2) < 0.1, `${one} -> ${two}`);
+  // Grains at speed 2 keep the pitch.
+  const grain = crossings(play1({ start: 0, length: 0.5, speed: 2, mode: 'grain' }));
+  assert.ok(Math.abs(grain / one - 1) < 0.1, `${one} -> ${grain}`);
+});

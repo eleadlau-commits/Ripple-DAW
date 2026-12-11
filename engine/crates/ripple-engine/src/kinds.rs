@@ -54,6 +54,9 @@ registry! {
         dynamic_tube,
         auto_shift,
         midi_shaper,
+        looplet,
+        collision,
+        meld,
     ],
 }
 

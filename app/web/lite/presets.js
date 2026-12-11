@@ -108,10 +108,11 @@ export function applyPreset(world, roomId, lane, p) {
     if (t.ret) return null; // a return track plays no instrument
     if (t.plugins.some((x) => x.slot === -1)) L.setPlugin(world, roomId, lane, -1, null);
     L.setInstrument(world, roomId, lane, p.kind);
-    const key = p.kind === 'synth' ? 'instrument' : p.kind;
+    const key = L.INSTRUMENTS[p.kind].field;
     const settings = structuredClone(p.settings);
-    // A Granulator preset without a sample of its own (the factory ones) keeps the one playing.
-    if (p.kind === 'granulator' && !settings.media) Object.assign(settings, { media: t.granulator?.media ?? null, name: t.granulator?.name ?? '' });
+    // A preset of an instrument that plays a sample (the Granulator, Looplet) without a sample
+    // of its own (the factory ones) keeps the one playing.
+    if (L.INSTRUMENTS[p.kind].media && !settings.media) Object.assign(settings, { media: t[key]?.media ?? null, name: t[key]?.name ?? '' });
     return L.setTrack(world, roomId, lane, { [key]: settings });
   }
   // An Instrument or Drum Rack becomes what the track plays; a MIDI Effect Rack goes with its

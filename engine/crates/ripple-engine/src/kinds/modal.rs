@@ -560,7 +560,7 @@ impl MalletSettings {
 
 /// A bank's eight numbers from `v[at..]`: kind, inharmonicity, material, brightness, decay,
 /// position, spread, modes.
-fn bank_from(v: &[f32], at: usize) -> BankSettings {
+pub(crate) fn bank_from(v: &[f32], at: usize) -> BankSettings {
     let x = |i: usize| {
         v.get(at + i)
             .copied()
