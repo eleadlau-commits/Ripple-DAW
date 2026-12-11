@@ -29,7 +29,7 @@ fn main() {
     let per_block = took / blocks as f64 * 1e6;
     let budget = BLOCK as f64 / SAMPLE_RATE as f64 * 1e6;
     println!(
-        "bowed violin (string ×{OVERSAMPLE} oversampled + 10-mode body), {seconds} s of audio"
+        "bowed violin (string ×{OVERSAMPLE} oversampled + 30-mode body), {seconds} s of audio"
     );
     println!(
         "  {:.2} µs per {BLOCK}-sample block ({:.0} µs budget)",

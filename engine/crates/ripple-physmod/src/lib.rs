@@ -14,6 +14,7 @@ pub mod friction;
 pub mod oboe;
 pub mod reed;
 pub mod sax;
+pub mod section;
 pub mod wav;
 pub mod waveguide;
 
