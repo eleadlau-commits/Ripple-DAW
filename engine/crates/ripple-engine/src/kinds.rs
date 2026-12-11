@@ -1,0 +1,82 @@
+//! The device registry: every kind of device the engine can make (audio effects, MIDI effects,
+//! modulators, racks, instruments' parameters) and every registered instrument, by module.
+//!
+//! **Adding a device** is a file of its own in `src/kinds/` (see [`auto_pan`], the reference)
+//! with `pub const KINDS: &[KindInfo]` and `pub const INSTRUMENTS: &[InstrumentInfo]` (either
+//! may be empty), and one line in `devices` below. Nothing else in the engine changes; see
+//! `docs/devices.md`.
+//!
+//! The registry is read on the control side only ([`crate::chain::make`],
+//! [`crate::instrument::Builtin::new`], [`crate::sampler::Kind::from_index`]): the audio thread
+//! runs what was made, a [`crate::chain::Unit`] through the one call per block it always had, or
+//! an [`crate::instrument::Instrument`] through one call per stretch of a block.
+
+use crate::chain::KindInfo;
+use crate::instrument::InstrumentInfo;
+
+macro_rules! registry {
+    (
+        kinds: [$($k:ident),* $(,)?],
+        instruments: [$($i:ident),* $(,)?],
+        devices: [$($d:ident),* $(,)?] $(,)?
+    ) => {
+        $(pub mod $d;)*
+
+        /// Every kind, by module (look one up with [`crate::chain::kind`]).
+        pub const KINDS: &[&[KindInfo]] = &[$(crate::$k::KINDS,)* $($d::KINDS,)*];
+
+        /// Every registered instrument, by module, in the order [`crate::sampler::Kind::Unit`]
+        /// counts them.
+        pub const INSTRUMENTS: &[&[InstrumentInfo]] =
+            &[$(crate::$i::INSTRUMENTS,)* $($d::INSTRUMENTS,)*];
+    };
+}
+
+registry! {
+    // Kinds in the shared files they were first written in (each has `pub const KINDS`).
+    kinds: [chain, units, fx2, fx3, fx4, modulators, instparams],
+    // Instruments in files of their own at the crate root (each has `pub const INSTRUMENTS`).
+    instruments: [analog, electric],
+    // Devices in files of their own under src/kinds/: one line each.
+    devices: [
+        auto_pan,
+    ],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::{kinds, FLOATS};
+    use crate::instrument::{instruments, SYNTH3_FLOATS};
+
+    #[test]
+    fn codes_and_names_are_unique() {
+        let all: Vec<_> = kinds().collect();
+        for (i, k) in all.iter().enumerate() {
+            assert!(
+                all[..i]
+                    .iter()
+                    .all(|o| o.code != k.code && o.name != k.name),
+                "{k:?}"
+            );
+            assert!(k.floats <= FLOATS, "{k:?}");
+        }
+        let all: Vec<_> = instruments().collect();
+        for (i, k) in all.iter().enumerate() {
+            assert!(
+                all[..i]
+                    .iter()
+                    .all(|o| o.code != k.code && o.name != k.name),
+                "{k:?}"
+            );
+            // 0..5 are the fixed kinds (sampler::Kind), 1 also the Sampler's modes.
+            assert!(k.code > 5, "{k:?}");
+            assert!(k.floats <= SYNTH3_FLOATS, "{k:?}");
+            let mut u = (k.make)(4);
+            let v = vec![0.0; SYNTH3_FLOATS];
+            u.set(&v);
+            assert!(!u.active());
+        }
+        assert!(INSTRUMENTS.iter().map(|m| m.len()).sum::<usize>() < 256);
+    }
+}

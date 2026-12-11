@@ -1003,6 +1003,28 @@ export function createDevices({ root, song, engine, change, ui }) {
   const laneOf = (t) => t.engineLane ?? t.lane;
   // Round two's cards (devices2.js), from this panel's pieces.
   const kit2 = () => ({ h, device, fxKit, param, scope, grid, line, sidechainSelect, xOfFreq, engine, change, saveButton, setInst, laneOf, song });
+  // What a device module's card is made from (core/devices/*.js card(kit)): kit2's pieces and
+  // the layout helpers every effect card uses.
+  const cardKit = () => {
+    const group = (title, ...els) => {
+      const g = h('div', 'params');
+      if (title) g.append(h('small', 'dev-group', title));
+      g.append(...els.filter(Boolean));
+      return g;
+    };
+    const buttons = (...els) => { const b = h('div', 'dev-buttons'); b.append(...els); return b; };
+    // The card's body: its pictures (pic and the first group side by side), then the rest.
+    const card = (d, pic, first, ...rest) => {
+      const pics = h('div', 'fx-pics');
+      pics.append(pic, first);
+      const body = h('div', 'plug-body');
+      body.append(pics, ...rest);
+      d.append(body);
+      return d;
+    };
+    const on = (s, a, b = '#5b6070') => (s.on ? a : b);
+    return { ...kit2(), group, buttons, card, on, L };
+  };
   let synths4 = null;
   const synth4 = () => (synths4 ||= instrumentCards4(kit2()));
   let synths2 = null;
@@ -1352,6 +1374,8 @@ export function createDevices({ root, song, engine, change, ui }) {
   };
   // A Hybrid Reverb in space 'User' plays an impulse response of the person's own (devices4.js).
   EFFECT_CARDS.hybrid = withUserIr(EFFECT_CARDS.hybrid, kit2());
+  // Devices in modules of their own (core/devices/, docs/devices.md): each module's card(kit).
+  for (const [k, m] of Object.entries(L.DEVICE_MODULES)) if (m.card) EFFECT_CARDS[k] = m.card(cardKit());
   const EQ8_NAMES = { lowCut48: 'Cut 48', lowCut12: 'Cut 12', lowShelf: 'Low shelf', bell: 'Bell', notch: 'Notch', highShelf: 'High shelf', highCut12: 'Hi cut 12', highCut48: 'Hi cut 48' };
   const eq8Sel = new Map(); // lane → the band whose knobs show
   let eq8Spec = null; // the EQ Eight card on show: its canvas, and where the spectrum goes

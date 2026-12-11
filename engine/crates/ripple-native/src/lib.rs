@@ -925,7 +925,8 @@ pub enum Msg {
         floats: Vec<f32>,
     },
     /// Round four's instrument settings as numbers (mixwasm.js `synth3Floats`;
-    /// `Builtin::set_synth3`): `kind` 1 the Sampler's mode, 6 Analog, 7 Electric.
+    /// `Builtin::set_synth3`): `kind` 1 the Sampler's mode, or a registered instrument's code (6
+    /// Analog, 7 Electric).
     Synth3 {
         track: usize,
         kind: u8,
@@ -1788,16 +1789,8 @@ impl Backend {
                     synth: synth.map(|s| s.settings()),
                 });
                 if on {
-                    let kind = match kind.as_deref() {
-                        Some("sampler") => Kind::Sampler,
-                        Some("drums") => Kind::Drums,
-                        Some("wavetable") => Kind::Wavetable,
-                        Some("drift") => Kind::Drift,
-                        Some("fm") => Kind::Fm,
-                        Some("analog") => Kind::Analog,
-                        Some("electric") => Kind::Electric,
-                        _ => Kind::Synth,
-                    };
+                    // The fixed kinds, or a registered instrument by name (ripple_engine::kinds).
+                    let kind = Kind::named(kind.as_deref().unwrap_or("synth"));
                     self.send(Command::SetInstrumentKind { track, kind });
                 }
             }

@@ -393,6 +393,45 @@ impl Electric {
     }
 }
 
+// ---- In the device registry ----
+
+/// The Electric as a registered instrument ([`crate::kinds`]): code 7 (the page's
+/// `rl_instrument_kind` and `rl_synth3` kind), named "electric".
+pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
+    &[crate::instrument::InstrumentInfo {
+        code: 7,
+        name: "electric",
+        floats: ELECTRIC_FLOATS,
+        make: |voices| Box::new(Electric::new(voices)),
+    }];
+
+impl crate::instrument::Instrument for Electric {
+    fn set(&mut self, v: &[f32]) {
+        Electric::set(self, &ElectricSettings::from_floats(v));
+    }
+    fn note_on(&mut self, pitch: u8, velocity: f32) {
+        Electric::note_on(self, pitch, velocity);
+    }
+    fn note_off(&mut self, pitch: u8) {
+        Electric::note_off(self, pitch);
+    }
+    fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
+        Electric::control(self, kind, number, value);
+    }
+    fn reset_controls(&mut self) {
+        Electric::reset_controls(self);
+    }
+    fn release_all(&mut self) {
+        Electric::release_all(self);
+    }
+    fn active(&self) -> bool {
+        Electric::active(self)
+    }
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        Electric::process(self, left, right)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

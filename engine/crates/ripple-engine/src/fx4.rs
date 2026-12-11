@@ -29,7 +29,7 @@
 //! * The Tuner finds the pitch with YIN: A. de Cheveigné and H. Kawahara, "YIN, a fundamental
 //!   frequency estimator for speech and music", JASA 111(4), 2002.
 
-use crate::chain::{Ctx, Unit};
+use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{svf_g, svf_k, FilterKind, Svf, SvfCoefs};
 use crate::fx::{db_to_gain, Biquad, Coefs};
 use crate::fx2::{one_pole, Noise};
@@ -54,6 +54,29 @@ pub const RESONATORS_N: usize = 28;
 pub const PROBE_N: usize = 2;
 
 /// The kind's numbers, made finite (a missing or broken one reads 0).
+/// The kinds this file makes (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[
+    // Effects round four (crate::fx4), codes 78..83.
+    KindInfo::new(PEDAL, "pedal", PEDAL_N, Role::Audio, |_| {
+        Box::<PedalUnit>::default()
+    }),
+    KindInfo::new(EROSION, "erosion", EROSION_N, Role::Audio, |_| {
+        Box::<ErosionUnit>::default()
+    }),
+    KindInfo::new(VINYL, "vinyl", VINYL_N, Role::Audio, |_| {
+        Box::<VinylUnit>::default()
+    }),
+    KindInfo::new(RESONATORS, "resonators", RESONATORS_N, Role::Audio, |_| {
+        resonators_unit()
+    }),
+    KindInfo::new(SPECTRUM, "spectrum", PROBE_N, Role::Audio, |_| {
+        Box::<ProbeUnit>::default()
+    }),
+    KindInfo::new(TUNER, "tuner", PROBE_N, Role::Audio, |_| {
+        Box::<ProbeUnit>::default()
+    }),
+];
+
 fn clean<const N: usize>(v: &[f32]) -> [f32; N] {
     let mut out = [0.0; N];
     for (o, x) in out.iter_mut().zip(v) {

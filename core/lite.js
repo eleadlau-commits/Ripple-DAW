@@ -146,6 +146,12 @@
 // doesn't know, so a song saved by Lite still opens there unchanged.
 
 import * as S4 from './sound4.js';
+// The device registry: devices in modules of their own (core/devices/, docs/devices.md).
+import { DEVICE_KINDS, DEVICE_MODULES } from './devices/index.js';
+import { LFO_SHAPES } from './devices/registry.js';
+export { DEVICE_KINDS, DEVICE_MODULES };
+export { registerDevice } from './devices/registry.js';
+export { autoPanOf } from './devices/auto-pan.js';
 export * from './sound4.js';
 import { activeTake, addMarker, addTake, chooseTake, itemOf, itemsIn, makeItem, newId, removeItem, removeMarker, roomOf, updateItem, updateMarker, updateRoom } from './model.js';
 
@@ -950,7 +956,7 @@ export function reduxOf(x) {
 // Auto Filter: a state-variable filter whose cutoff an LFO (free in Hz, or synced to the tempo:
 // one cycle every `lfoBeats` beats) and the sound's own level move, in octaves.
 export const FILTER_TYPES = ['lowpass', 'highpass', 'bandpass', 'notch'];
-export const LFO_SHAPES = ['sine', 'triangle', 'sawUp', 'sawDown', 'square', 'random'];
+export { LFO_SHAPES };
 const pick = (list, v, d) => (list.includes(v) ? v : d);
 export function autoFilterOf(x) {
   return {
@@ -1209,21 +1215,6 @@ export function hybridOf(x) {
 // Resonator, Spectral Time ----
 // (engine autopan.rs, beatrepeat.rs, graindelay.rs, amp.rs, corpus.rs, spectral.rs; their
 // layouts below are each from_floats order.) Every one starts off, at its defaults.
-
-export function autoPanOf(x) {
-  return {
-    on: !!x?.on,
-    amount: clamp(num(x?.amount, 0.5), 0, 1),
-    shape: pick(LFO_SHAPES, x?.shape, 'sine'),
-    sync: x?.sync !== false,
-    rate: clamp(num(x?.rate, 1), 0.01, 40),
-    beats: clamp(num(x?.beats, 1), 1 / 32, 16),
-    phase: clamp(num(x?.phase, 180), 0, 360),
-    offset: clamp(num(x?.offset, 0), 0, 360),
-    push: clamp(num(x?.push, 0), 0, 1),
-    invert: !!x?.invert,
-  };
-}
 
 export const REPEAT_MIXES = ['mix', 'insert', 'gate'];
 export function beatRepeatOf(x) {
@@ -4557,7 +4548,8 @@ function instrumentKind(code, name, settings, params) {
   return { code, name, role: 'instrument', settings, layout: params.map((p) => p.field), params };
 }
 
-export const DEVICE_KINDS = {
+// The built-in kinds (a device in a module of its own registers itself: core/devices/).
+Object.assign(DEVICE_KINDS, {
   eq: { code: 1, name: 'EQ', role: 'audio', settings: (x) => eqOf(x), layout: ['on', 'cut', 'lowFreq', 'low', 'midFreq', 'mid', 'midQ', 'highFreq', 'high'] },
   // A compressor's and a gate's last number is the track sidechain it hears (1 + its index in
   // sidechainsOf), 0 for its own sound.
@@ -4624,11 +4616,7 @@ export const DEVICE_KINDS = {
     params: [kp('predelay', 'Hybrid pre-delay', 0, 300, 'ms'), kp('blend', 'Hybrid blend', 0, 1), kp('mix', 'Hybrid dry/wet', 0, 1)],
   },
   // Effects round three (ripple_engine::fx3, codes 22..29).
-  autoPan: {
-    code: 22, name: 'Auto Pan', role: 'audio', settings: (x) => autoPanOf(x),
-    layout: ['on', 'amount', ['shape', LFO_SHAPES], 'sync', 'rate', 'beats', 'phase', 'offset', 'push', 'invert'],
-    params: [kp('amount', 'Auto Pan amount', 0, 1), kp('rate', 'Auto Pan rate', 0.01, 40, 'Hz', true), kp('phase', 'Auto Pan phase', 0, 360, '°'), kp('offset', 'Auto Pan offset', 0, 360, '°'), kp('push', 'Auto Pan shape', 0, 1)],
-  },
+  // autoPan: core/devices/auto-pan.js (the reference device module).
   beatRepeat: {
     code: 23, name: 'Beat Repeat', role: 'audio', settings: (x) => beatRepeatOf(x),
     layout: ['on', 'interval', 'offset', 'grid', 'variation', 'auto', 'chance', 'gate', 'pitch', 'pitchDecay', 'filter', 'freq', 'width', 'volume', 'decay', ['mixMode', REPEAT_MIXES], 'repeat'],
@@ -4741,7 +4729,7 @@ export const DEVICE_KINDS = {
   electric: { code: null, name: 'Electric', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...S4.electricOf(x) }), layout: [] },
   drumSampler: instrumentKind(101, 'Drum Sampler', (x) => ({ on: x?.on !== false, ...drumSamplerOf(x) }), INST_PARAMS.drumSampler),
   plugin: { code: null, name: 'Plug-in', role: 'plugin', settings: (x) => ({ on: x?.on !== false }), layout: [] },
-};
+});
 export const isMidiKind = (kind) => DEVICE_KINDS[kind]?.role === 'midi';
 // What a device is called on its card: a rack its name, others their kind's ("Compressor 2"
 // for a second one, by its id).
@@ -4752,8 +4740,10 @@ export function deviceName(d) {
   return n ? `${base} ${n[1]}` : base;
 }
 // The kinds a person adds from the "+" menu: audio effects, then MIDI effects.
-export const AUDIO_KINDS = Object.keys(DEVICE_KINDS).filter((k) => DEVICE_KINDS[k].role === 'audio');
-export const MIDI_KINDS = Object.keys(DEVICE_KINDS).filter((k) => DEVICE_KINDS[k].role === 'midi');
+// In code order (the order they were made in), wherever their kind was registered.
+const byCode = (role) => Object.keys(DEVICE_KINDS).filter((k) => DEVICE_KINDS[k].role === role).sort((a, b) => DEVICE_KINDS[a].code - DEVICE_KINDS[b].code);
+export const AUDIO_KINDS = byCode('audio');
+export const MIDI_KINDS = byCode('midi');
 
 // A dotted path's parts, split once (deviceFloats reads every device's layout on each sync).
 const PATH_PARTS = new Map();

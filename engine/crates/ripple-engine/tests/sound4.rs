@@ -167,7 +167,11 @@ fn a_hybrid_reverb_plays_its_own_impulse_response() {
 
 #[test]
 fn the_new_instruments_play_from_a_clip() {
-    for (kind, k) in [(6u8, Kind::Analog), (7, Kind::Electric), (1, Kind::Sampler)] {
+    for (kind, k) in [
+        (6u8, Kind::named("analog")),
+        (7, Kind::named("electric")),
+        (1, Kind::Sampler),
+    ] {
         let (mut engine, mut ctl) = engine();
         ctl.send(Command::SetInstrument {
             track: 0,

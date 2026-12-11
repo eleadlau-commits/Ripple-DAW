@@ -25,6 +25,8 @@ export WAV, FLAC, MP3.
 - `app/web/` the Workspace app (`index.html`, `lite/`: song state, WebGL2 timeline, commands) and the
   engine's AudioWorklet. Served from the repo root so it can import `core/`.
 - `core/` the song format shared with Flowstate (the `DAW` repo). Never rename a field.
+- Devices: one engine file (`src/kinds/<name>.rs`) and one page module (`core/devices/<name>.js`),
+  each registered by one line (`src/kinds.rs`, `core/devices/index.js`). See `docs/devices.md`.
 
 ## Rules
 

@@ -9,9 +9,62 @@
 //! Computer Music Tutorial*, MIT Press 1996, "Spatialization"). The LFO is worked out every
 //! [`STEP`] frames and drawn straight between (it moves at most 40 times a second), and the
 //! levels glide over about a millisecond so square and random waves don't click.
+//!
+//! **The reference device.** Everything the engine knows of Auto Pan is in this file: the DSP,
+//! its [`Unit`] (how the free chain runs it) and its [`KINDS`] entry, listed in the device
+//! registry ([`crate::kinds`]) by one line. The page's side is one module too
+//! (`core/devices/auto-pan.js`). `docs/devices.md` walks through it.
 
+use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::effects::{lfo_step, synced_phase, Clock, Shape};
+use crate::instrument::InstrumentInfo;
 use crate::SAMPLE_RATE;
+
+// ---- The device as the registry sees it ----
+
+/// Its code: saved by the page in songs (`core/devices/auto-pan.js` has the same). Never
+/// change it.
+pub const CODE: u16 = 22;
+/// How many numbers its settings take (the page's `layout`, in [`AutoPanSettings::from_floats`]
+/// order).
+pub const FLOATS: usize = AUTO_PAN_FLOATS;
+
+/// Its kind: code, the page's `kind` name, numbers, role, and how to make one (control side).
+/// With its row in the bench and the speed gate.
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoPan", FLOATS, Role::Audio, |_| {
+    Box::<AutoPanUnit>::default()
+})
+.bench("Auto Pan (synced square, pushed)", || {
+    AutoPanSettings {
+        on: true,
+        amount: 1.0,
+        shape: Shape::Square,
+        push: 0.5,
+        ..Default::default()
+    }
+    .to_floats()
+    .to_vec()
+})];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// How the free chain runs it: `set` reads the numbers (made finite), `process` runs a block in
+/// place. Nothing here allocates, locks or blocks.
+#[derive(Default)]
+pub struct AutoPanUnit(AutoPan);
+
+impl Unit for AutoPanUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = AutoPanSettings::from_floats(&clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
+        self.0.process(l, r, &ctx.clock);
+    }
+}
+
+// ---- The DSP ----
 
 const FS: f32 = SAMPLE_RATE as f32;
 /// How many numbers [`AutoPanSettings::from_floats`] reads.

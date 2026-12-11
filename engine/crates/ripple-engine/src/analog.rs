@@ -628,6 +628,45 @@ impl Analog {
     }
 }
 
+// ---- In the device registry ----
+
+/// The Analog as a registered instrument ([`crate::kinds`]): code 6 (the page's
+/// `rl_instrument_kind` and `rl_synth3` kind), named "analog".
+pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
+    &[crate::instrument::InstrumentInfo {
+        code: 6,
+        name: "analog",
+        floats: ANALOG_FLOATS,
+        make: |voices| Box::new(Analog::new(voices)),
+    }];
+
+impl crate::instrument::Instrument for Analog {
+    fn set(&mut self, v: &[f32]) {
+        Analog::set(self, &AnalogSettings::from_floats(v));
+    }
+    fn note_on(&mut self, pitch: u8, velocity: f32) {
+        Analog::note_on(self, pitch, velocity);
+    }
+    fn note_off(&mut self, pitch: u8) {
+        Analog::note_off(self, pitch);
+    }
+    fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
+        Analog::control(self, kind, number, value);
+    }
+    fn reset_controls(&mut self) {
+        Analog::reset_controls(self);
+    }
+    fn release_all(&mut self) {
+        Analog::release_all(self);
+    }
+    fn active(&self) -> bool {
+        Analog::active(self)
+    }
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        Analog::process(self, left, right)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

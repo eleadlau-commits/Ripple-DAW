@@ -18,6 +18,11 @@ fn main() {
         browser_latency();
         return;
     }
+    // `-- devices`: only the rows of devices in the registry that have one (KindInfo::bench).
+    if std::env::args().nth(1).as_deref() == Some("devices") {
+        devices();
+        return;
+    }
     // `-- round4`: only round four's rows (effects, modulators, instruments).
     if std::env::args().nth(1).as_deref() == Some("round4") {
         round4();
@@ -32,6 +37,7 @@ fn main() {
     if !only_round3 {
         round2();
     }
+    devices();
     round3();
     round4();
     if only_round2 || only_round3 {
@@ -386,6 +392,15 @@ fn round4() {
 }
 
 /// Effects round three, 64 tracks.
+/// The registry's bench rows (each device's KindInfo::bench: Auto Pan, and every device in a
+/// file of its own that has one).
+fn devices() {
+    for (what, code, effect) in bench::device_rows() {
+        println!("tracks each with a {what}:");
+        print(bench::run_device(64, 128, 1000, code, &effect));
+    }
+}
+
 fn round3() {
     for (which, (what, _, _)) in bench::fx3_rows().iter().enumerate() {
         println!("tracks each with a {what}:");
@@ -394,8 +409,8 @@ fn round3() {
     // Moving a setting the spectral effects work out per bin: every block, as automation does.
     let rows = bench::fx3_rows();
     for (which, index, from, to, what) in [
-        (6, 1, 40.0, 60.0, "Spectral Resonator, its pitch automated"),
-        (7, 11, 0.0, 1.0, "Spectral Time, its spray automated"),
+        (5, 1, 40.0, 60.0, "Spectral Resonator, its pitch automated"),
+        (6, 11, 0.0, 1.0, "Spectral Time, its spray automated"),
     ] {
         println!("tracks each with a {what}:");
         let (_, code, effect) = &rows[which];

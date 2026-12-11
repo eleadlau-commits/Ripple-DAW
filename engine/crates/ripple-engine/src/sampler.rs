@@ -41,15 +41,14 @@ pub enum Kind {
     /// Instruments round three: the Drift analogue synth (`drift.rs`) and the FM synth (`fm.rs`).
     Drift,
     Fm,
-    /// Instruments round four: the Analog synth (`analog.rs`) and the Electric piano
-    /// (`electric.rs`).
-    Analog,
-    Electric,
+    /// A registered instrument ([`crate::kinds`], e.g. the Analog synth and the Electric
+    /// piano): its place in [`crate::instrument::instruments`].
+    Unit(u8),
 }
 
 impl Kind {
-    /// 0 synth, 1 sampler, 2 drums, 3 wavetable, 4 drift, 5 FM, 6 analog, 7 electric (the code
-    /// across the engine's boundaries).
+    /// 0 synth, 1 sampler, 2 drums, 3 wavetable, 4 drift, 5 FM, or a registered instrument's
+    /// code (6 analog, 7 electric; the code across the engine's boundaries). Control side.
     pub fn from_index(i: u32) -> Kind {
         match i {
             1 => Kind::Sampler,
@@ -57,9 +56,25 @@ impl Kind {
             3 => Kind::Wavetable,
             4 => Kind::Drift,
             5 => Kind::Fm,
-            6 => Kind::Analog,
-            7 => Kind::Electric,
-            _ => Kind::Synth,
+            _ => u8::try_from(i)
+                .ok()
+                .and_then(crate::instrument::instrument_index)
+                .map_or(Kind::Synth, Kind::Unit),
+        }
+    }
+
+    /// The kind the page calls `name` ('synth', 'sampler', 'drums', ..., or a registered
+    /// instrument's name); the synth for any other. Control side.
+    pub fn named(name: &str) -> Kind {
+        match name {
+            "sampler" => Kind::Sampler,
+            "drums" => Kind::Drums,
+            "wavetable" => Kind::Wavetable,
+            "drift" => Kind::Drift,
+            "fm" => Kind::Fm,
+            _ => crate::instrument::instruments()
+                .position(|i| i.name == name)
+                .map_or(Kind::Synth, |i| Kind::Unit(i as u8)),
         }
     }
 }

@@ -260,12 +260,14 @@ export const FACTORY_FX = [
   fx('hybrid', 'Gated Drums', { space: 'gated', decay: 1, size: 0.5, mix: 0.4 }),
 ];
 
-// Round three effects' factory presets (each starts from the device's defaults).
+// The factory presets of devices in modules of their own (core/devices/, each module's
+// `presets`), in their kinds' order.
+export const FACTORY_DEVICES = Object.values(L.DEVICE_MODULES).sort((a, b) => (a.kind.code ?? 1e9) - (b.kind.code ?? 1e9))
+  .flatMap((m) => (m.presets || []).map(([name, x]) => fx(m.key, name, x)));
+
+// Round three effects' factory presets (each starts from the device's defaults; Auto Pan's are
+// in its module).
 export const FACTORY_FX3 = [
-  fx('autoPan', 'Eighth Note Pan', { beats: 0.5, amount: 0.8 }),
-  fx('autoPan', 'Slow Wide Pan', { sync: false, rate: 0.25, amount: 1 }),
-  fx('autoPan', 'Tremolo Sixteenths', { beats: 0.25, phase: 0, shape: 'square', push: 0.3, amount: 0.7 }),
-  fx('autoPan', 'Random Pan', { beats: 0.25, shape: 'random', amount: 0.6 }),
   fx('beatRepeat', 'Stutter Fill', { interval: 4, offset: 12, grid: 0.125, gate: 4, mixMode: 'insert' }),
   fx('beatRepeat', 'Halftime Repeats', { grid: 0.5, pitch: -12, pitchDecay: 0.3, gate: 8, mixMode: 'insert' }),
   fx('beatRepeat', 'Glitch Variation', { interval: 1, offset: 2, chance: 0.4, variation: 6, auto: true, gate: 2, mixMode: 'insert' }),

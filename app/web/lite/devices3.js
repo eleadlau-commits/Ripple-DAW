@@ -1,5 +1,6 @@
-// Round three devices' cards: Auto Pan, Beat Repeat, Grain Delay, Amp, Cabinet, Corpus, Spectral
-// Resonator and Spectral Time (spread into devices.js EFFECT_CARDS). Built from devices.js's own
+// Round three devices' cards: Beat Repeat, Grain Delay, Amp, Cabinet, Corpus, Spectral
+// Resonator and Spectral Time (spread into devices.js EFFECT_CARDS; Auto Pan's is in its own module,
+// core/devices/auto-pan.js). Built from devices.js's own
 // pieces (kit) like devices2.js, so they look and behave like the rest: every value is a number
 // box you drag, which sounds while you drag and makes one undo step when let go. Each card has a
 // picture of what it does, worked out by fx3curves.js from the engine's own arithmetic.
@@ -7,7 +8,7 @@
 import * as L from '../../../core/lite.js';
 import { freqAt } from './eqcurve.js';
 import {
-  autoPanGains, repeatSlices, repeatTriggers, stackDb, cabinetSections, cabinetDb, corpusModes, corpusT60,
+  repeatSlices, repeatTriggers, stackDb, cabinetSections, cabinetDb, corpusModes, corpusT60,
   resonatorPartials, spectralDelayAt,
 } from './fx3curves.js';
 
@@ -17,7 +18,6 @@ const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFi
 const pct = (v) => `${Math.round(v * 100)}%`;
 const st = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} st`;
 const signed = (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`;
-const deg = (v) => `${Math.round(v)}°`;
 const NOTE = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const noteName = (n) => { const r = Math.round(n); const c = Math.round((n - r) * 100); return `${NOTE[((r % 12) + 12) % 12]}${Math.floor(r / 12) - 2}${c ? ` ${c > 0 ? '+' : ''}${c}c` : ''}`; };
 // A length in sixteenths: bars, beats or sixteenths, whichever is whole.
@@ -32,7 +32,6 @@ export const SPECTRAL_TIMES = [...GRAIN_TIMES, [3, '1/2.'], [4, '1 bar']];
 export const FREEZE_TIMES = [[0.25, '1/16'], [0.5, '1/8'], [1, '1/4'], [2, '1/2'], [4, '1 bar'], [8, '2 bars'], [16, '4 bars']];
 const nearest = (list, beats) => list.reduce((best, [b], i) => (Math.abs(b - beats) < Math.abs(list[best][0] - beats) ? i : best), 0);
 
-const SHAPE_NAMES = { sine: 'Sine', triangle: 'Triangle', sawUp: 'Saw up', sawDown: 'Saw down', square: 'Square', random: 'Random' };
 const MIX_NAMES = { mix: 'Mix', insert: 'Insert', gate: 'Gate' };
 const MODEL_NAMES = { clean: 'Clean', boost: 'Boost', blues: 'Blues', rock: 'Rock', lead: 'Lead', heavy: 'Heavy', bass: 'Bass' };
 const SPEAKER_NAMES = { '1x12': '1x12', '2x12': '2x12', '4x12': '4x12', '4x10': '4x10', '4x10bass': '4x10 Bass' };
@@ -81,36 +80,6 @@ export function soundCards3(kit) {
   const on = (s, a, b = '#5b6070') => (s.on ? a : b);
 
   return {
-    // Auto Pan: the left and right levels over two cycles.
-    autoPan(x, live, commit) {
-      const d = device('Auto Pan', 'autopan', x.on, () => commit('Auto Pan on/off', 'on', !x.on));
-      const pic = scope('autopan-wave', 200, 56);
-      pic.title = 'The left (bright) and right (faint) levels over two cycles';
-      const draw = (s) => {
-        const g = pic.getContext('2d');
-        const W = pic.width, H = pic.height;
-        grid(g, W, H, false);
-        const y = (v) => H - 3 - v * (H - 6);
-        line(g, W, (fx) => autoPanGains(s, 2 * fx)[1], y, on(s, '#3b6c8f'), 1.5);
-        line(g, W, (fx) => autoPanGains(s, 2 * fx)[0], y, on(s, '#5ee3a1'));
-      };
-      const { num, choice, flag, rate } = fxKit(x, live, commit, 'Auto Pan', draw);
-      const lfo = group('LFO',
-        num('Amount', 'amount', { min: 0, max: 1, step: 0.005, reset: 0.5, show: pct }),
-        rate('Rate', 'rate', 'beats', x.sync),
-        choice('Shape', 'shape', L.LFO_SHAPES, SHAPE_NAMES, 'The LFO’s wave'),
-        num('Push', 'push', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
-        buttons(flag('Sync', 'sync', 'Follow the song’s tempo: the rate is a note value'), flag('Invert', 'invert', 'Turn the wave upside down')),
-      );
-      const stereo = group('Stereo',
-        num('Phase', 'phase', { min: 0, max: 360, step: 0.5, reset: 180, show: deg }),
-        num('Offset', 'offset', { min: 0, max: 360, step: 0.5, reset: 0, show: deg }),
-      );
-      card(d, pic, lfo, stereo);
-      draw(x);
-      return d;
-    },
-
     // Beat Repeat: a span of the song with its triggers, and one trigger's slices.
     beatRepeat(x, live, commit) {
       const d = device('Beat Repeat', 'beatrepeat', x.on, () => commit('Beat Repeat on/off', 'on', !x.on));

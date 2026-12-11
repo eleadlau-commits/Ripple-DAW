@@ -2414,22 +2414,18 @@ fn mix_with_sends(tracks: usize, block: usize, seed: u32) -> (Engine, crate::Con
 // ---- Effects round three (crate::fx3) ----
 
 /// What [`run_fx3`] puts on every track, by `which`, with its kind and numbers.
+/// Every registered kind that has a bench row ([`crate::chain::KindInfo::bench`]): what it is
+/// doing, its code and its numbers. Auto Pan's and every device's in a file of its own are
+/// here (the others are in the rounds' rows below).
+pub fn device_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
+    crate::chain::kinds()
+        .filter_map(|k| k.bench.map(|(what, floats)| (what, k.code, floats())))
+        .collect()
+}
+
 pub fn fx3_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
     use crate::fx3;
     vec![
-        (
-            "Auto Pan (synced square, pushed)",
-            fx3::AUTO_PAN,
-            crate::autopan::AutoPanSettings {
-                on: true,
-                amount: 1.0,
-                shape: crate::effects::Shape::Square,
-                push: 0.5,
-                ..Default::default()
-            }
-            .to_floats()
-            .to_vec(),
-        ),
         (
             "Beat Repeat (every beat, 1/16 grid, variation, pitch decay, filter)",
             fx3::BEAT_REPEAT,
@@ -2846,8 +2842,7 @@ pub fn run_synth3(tracks: usize, voices: usize, block: usize, blocks: usize, kin
         })
         .unwrap();
         let k = match kind {
-            6 => Kind::Analog,
-            7 => Kind::Electric,
+            6 | 7 => Kind::from_index(kind as u32),
             _ => Kind::Sampler,
         };
         ctl.send(Command::SetInstrumentKind { track: t, kind: k })

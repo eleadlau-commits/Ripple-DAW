@@ -530,7 +530,6 @@ const shot = process.argv[3];
     // Round three (free-chain kinds, devices3.js cards): each comes in from "+" with its card and
     // picture, on and last; set to be heard it changes the level; then it goes again.
     const hard3 = {
-      autoPan: { amount: 1, sync: false, rate: 0.01, offset: 270, phase: 0 },
       beatRepeat: { interval: 0.25, offset: 0, grid: 0.125, gate: 1, mixMode: 'gate', volume: -24 },
       grainDelay: { mix: 1, time: 2000, feedback: 0 },
       amp: { model: 'heavy', gain: 1, output: -24 },
@@ -553,6 +552,33 @@ const shot = process.argv[3];
       const level = await levelOf();
       const change = 20 * Math.log10(Math.max(level, 1e-6) / plain);
       assert.ok(Math.abs(change) > 3, `${key} changes the level: ${plain} → ${level}`);
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${key}.png`) });
+      await page.click(`#devices .device.${cls} .dev-remove`);
+      await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
+    }
+    // Devices in modules of their own (core/devices/, docs/devices.md): each audio effect comes in
+    // from "+" with its card, on and last; its module's `check.heard` settings change the level;
+    // then it goes again. A new module is checked here without editing this file.
+    const modules = await page.evaluate(async () => {
+      const L = await import('/core/lite.js');
+      return Object.values(L.DEVICE_MODULES).filter((m) => m.kind.role === 'audio').map((m) => [m.key, m.check?.card || m.key.toLowerCase(), m.check?.heard || null]);
+    });
+    assert.ok(modules.some(([k]) => k === 'autoPan'), 'Auto Pan is a device module');
+    for (const [key, cls, heard] of modules) {
+      await page.click('#devices .add-device-btn');
+      await page.click(`#devices .add-device-menu [data-add="${key}"]`);
+      await page.waitForSelector(`#devices .device.${cls}`);
+      const id = await page.evaluate((k) => { const d = ripple.song.tracks()[0].devices.at(-1); return d.kind === k && d.on ? d.id : null; }, key);
+      assert.ok(id, `${key} on, last`);
+      if (heard) {
+        await page.evaluate(async ([i, x]) => {
+          const L = await import('/core/lite.js');
+          await ripple.song.change('Device', (w, r) => L.setDevice(w, r, 0, i, x));
+        }, [id, heard]);
+        const level = await levelOf();
+        const change = 20 * Math.log10(Math.max(level, 1e-6) / plain);
+        assert.ok(Math.abs(change) > 3, `${key} changes the level: ${plain} → ${level}`);
+      }
       if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${key}.png`) });
       await page.click(`#devices .device.${cls} .dev-remove`);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
