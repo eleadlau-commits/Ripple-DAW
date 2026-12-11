@@ -2,11 +2,13 @@
 //! voice's analysis (made outside the crate; see the project's physmod notes) arrives as two
 //! CSV files: `notes.csv` (`midi,onset,end,db`: each note snapped to the score's pitch, with
 //! the singer's own onset and end, s) and `env.csv` (`t,db`: the voice's loudness every 10 ms).
-//! The violin keeps the singer's timing (rubato, held notes, breaths become bow lifts) and
-//! dynamics: each note's level comes from the voice's loudness as the note begins, and within
-//! the note the bow's speed follows the voice's swells and fades (half as far, in dB), the
-//! weight with it so the bow stays at the same spot in Schelleng's window. The bow is
-//! distributed over the strokes ([`distribute`]); `bowing` in the file names the strokes.
+//! The violin keeps the singer's timing (rubato, held notes; breaths become bow lifts that
+//! taper) and dynamics: the voice's loudness, smoothed and at full strength, scales the bow's
+//! speed and weight together as one continuous curve, so nothing steps at a note's start;
+//! the string's uneven answer across pitches is corrected by measuring and re-rendering, with
+//! the corrections gliding too. The finger glides between notes (a fretless string), with
+//! portamento on upward leaps, expressive intonation and a vibrato that carries across notes.
+//! The bow is distributed over the strokes ([`distribute`]).
 //! `cargo run --release -p ripple-physmod --example voice_guide -- <folder with the CSVs>
 //! <out.wav> [bowing]`, where `bowing` is a string of `E` (enter), `L` (bow change) and `S`
 //! (slur), one per note (default: a new bow on every note).
@@ -23,15 +25,8 @@ use std::path::Path;
 const LEAD: f32 = 0.3;
 /// A gap in the voice at least this long, s, is a breath: the bow lifts.
 const BREATH: f32 = 0.15;
-/// How far the bow follows the voice's swells within a note: this share of the dB.
-const FOLLOW: f32 = 0.5;
-/// The voice's note levels, dB, mapped to the violin's 0 to 1.
-const QUIET: f32 = -32.0;
-const LOUD: f32 = -13.0;
-const SOFTEST: f32 = 0.18;
-/// How much of the voice's note-to-note dB the violin keeps.
-const SPREAD: f32 = 0.7;
-const LOUDEST: f32 = 0.75;
+/// How far the bow follows the voice's dynamics: this share of its dB, about its mean.
+const FOLLOW: f32 = 1.0;
 
 fn rows(path: &Path) -> Vec<Vec<f32>> {
     std::fs::read_to_string(path)
@@ -54,20 +49,6 @@ fn db_at(env: &[(f32, f32)], t: f32) -> f32 {
     }
 }
 
-/// The mean dB over `a..b`.
-fn mean_db(env: &[(f32, f32)], a: f32, b: f32) -> f32 {
-    let v: Vec<f32> = env
-        .iter()
-        .filter(|e| e.0 >= a && e.0 < b)
-        .map(|e| e.1)
-        .collect();
-    if v.is_empty() {
-        db_at(env, 0.5 * (a + b))
-    } else {
-        v.iter().sum::<f32>() / v.len() as f32
-    }
-}
-
 /// A violin with a soloist's range, pianissimo to forte, and a gentle vibrato.
 fn soloist() -> BowSpec {
     BowSpec {
@@ -79,8 +60,114 @@ fn soloist() -> BowSpec {
     }
 }
 
-/// Plays `part` with the voice's swells on the bow: speed and weight together.
-fn render(arm: &Bowing, part: &[BowNote], env: &[(f32, f32)], levels: &[f32], t0: f32) -> Vec<f32> {
+/// Curves on a 5 ms grid, read with linear interpolation.
+struct Curve {
+    v: Vec<f32>,
+}
+
+const GRID: f32 = 0.005;
+
+impl Curve {
+    fn new(seconds: f32, f: impl Fn(f32) -> f32) -> Self {
+        let n = (seconds / GRID) as usize + 2;
+        Self {
+            v: (0..n).map(|k| f(k as f32 * GRID)).collect(),
+        }
+    }
+
+    fn at(&self, t: f32) -> f32 {
+        let x = (t / GRID).max(0.0);
+        let k = (x as usize).min(self.v.len() - 2);
+        let u = (x - k as f32).min(1.0);
+        self.v[k] + (self.v[k + 1] - self.v[k]) * u
+    }
+
+    /// The curve smoothed by a moving average `width` s wide.
+    fn smoothed(&self, width: f32) -> Self {
+        let h = ((0.5 * width / GRID) as usize).max(1);
+        let n = self.v.len();
+        Self {
+            v: (0..n)
+                .map(|k| {
+                    let (a, b) = (k.saturating_sub(h), (k + h + 1).min(n));
+                    self.v[a..b].iter().sum::<f32>() / (b - a) as f32
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Smoothstep.
+fn ease(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Expressive intonation, cents, for `midi` in F major: the leading tone (E) a little high
+/// as it leans on F, the fourth (B flat) a little low as it leans down to A.
+fn intonation(midi: f32) -> f32 {
+    match (midi as i32).rem_euclid(12) {
+        4 => 8.0,
+        10 => -5.0,
+        _ => 0.0,
+    }
+}
+
+/// The left hand: the pitch in cents (MIDI × 100) at `t`. A fretless string: within a phrase
+/// the finger moves between notes rather than stepping, a few tens of milliseconds for a
+/// step, longer for a leap, and an audible portamento (a shift, timed across the change) for
+/// a leap of a fourth or more upwards. Each new bow settles a few cents in.
+fn finger(part: &[BowNote], midis: &[f32], t: f32) -> f32 {
+    let i = Bowing::note_at(part, t);
+    let here = 100.0 * midis[i] + intonation(midis[i]);
+    let local = t - part[i].start;
+    let mut c = here;
+    // Into this note from the last one (not across a lift).
+    if i > 0 && !part[i - 1].lift {
+        let prev = 100.0 * midis[i - 1] + intonation(midis[i - 1]);
+        let (len, early) = glide(midis[i] - midis[i - 1]);
+        let x = (local + early) / len;
+        if x < 1.0 {
+            c = prev + (here - prev) * ease(x);
+        }
+    }
+    // Out of this note into the next: the glide starts a little before it.
+    if let Some(m) = part.get(i + 1) {
+        if !part[i].lift {
+            let next = 100.0 * midis[i + 1] + intonation(midis[i + 1]);
+            let (len, early) = glide(midis[i + 1] - midis[i]);
+            let x = (t - (m.start - early)) / len;
+            if x > 0.0 {
+                c = here + (next - here) * ease(x);
+            }
+        }
+    }
+    // A new bow: the finger settles from a few cents under.
+    if part[i].how != Articulation::Slur {
+        c -= 6.0 * (-local.max(0.0) / 0.06).exp();
+    }
+    c
+}
+
+/// A finger's move over `semis`: how long it takes, s, and how much of it falls before the
+/// next note's start.
+fn glide(semis: f32) -> (f32, f32) {
+    let d = semis.abs();
+    if semis >= 5.0 {
+        // An expressive shift: heard as portamento, mostly before the arrival.
+        (0.13 + 0.01 * d, 0.09)
+    } else {
+        (
+            (0.02 + 0.01 * d).min(0.08),
+            0.4 * (0.02 + 0.01 * d).min(0.08),
+        )
+    }
+}
+
+/// Plays `part` with the bow's speed and weight scaled together by `gain` (dB), the finger
+/// on `pitch` (cents) and the vibrato's depth on `vib` (cents): continuous curves across the
+/// notes, so nothing steps at a note's start.
+fn render(arm: &Bowing, part: &[BowNote], gain: &Curve, pitch: &Curve, vib: &Curve) -> Vec<f32> {
     let player = Player::new(11);
     let v = Violin::default();
     let (mut string, mut body): (Bowed, _) = (v.string, v.body);
@@ -90,17 +177,13 @@ fn render(arm: &Bowing, part: &[BowNote], env: &[(f32, f32)], levels: &[f32], t0
     for (j, block) in x.chunks_mut(STEP).enumerate() {
         let t = (j * STEP) as f32 / SAMPLE_RATE;
         let mut g = arm.play(part, &player, t);
-        let i = Bowing::note_at(part, t);
-        let n = part[i];
-        let local = t - n.start;
-        if local > 0.0 && local < n.len {
-            // Inside the note (clear of the voice's own consonants and joins at its ends).
-            let edge = (local.min(n.len - local) / 0.08).clamp(0.0, 1.0);
-            let swell = FOLLOW * (db_at(env, t + t0) - levels[i]) * edge;
-            let gain = 10f32.powf(swell / 20.0).clamp(0.55, 1.6);
-            g.bow_speed *= gain;
-            g.bow_force *= gain;
-        }
+        let k = 10f32.powf(gain.at(t) / 20.0);
+        g.bow_speed *= k;
+        g.bow_force *= k;
+        g.pitch_hz = 440.0 * ((pitch.at(t) / 100.0 - 69.0) / 12.0).exp2();
+        g.vibrato_cents = vib.at(t);
+        // The vibrato's rate breathes slowly, never resetting at a note.
+        g.vibrato_hz = 5.4 + 0.25 * (0.7 * t).sin();
         string.process(&g, block);
         body.process(block);
     }
@@ -119,31 +202,26 @@ fn main() -> std::io::Result<()> {
         .collect();
     let t0 = notes[0][1] - LEAD;
 
-    // The notes as the bowing arm reads them, levels from the voice as each note begins.
+    // The notes as the bowing arm reads them, all at one level: the dynamics are a curve.
     let mut part: Vec<BowNote> = Vec::new();
-    let mut levels = Vec::new();
+    let mut midis = Vec::new();
     for (i, r) in notes.iter().enumerate() {
         let (midi, onset, end) = (r[0], r[1], r[2]);
         let next = notes.get(i + 1).map_or(f32::INFINITY, |n| n[1]);
         let lift = next - end >= BREATH || i + 1 == notes.len();
         let len = if lift { end - onset } else { next - onset };
-        let begin = onset + 0.04;
-        let db = mean_db(&env, begin, begin + (0.4 * len).max(0.12));
-        // Intimate: the voice's range kept, pianissimo to a little past mezzo-forte.
-        let x = ((db - QUIET) / (LOUD - QUIET)).clamp(0.0, 1.0);
-        let level = SOFTEST + (LOUDEST - SOFTEST) * x;
         let after_lift = i > 0 && part[i - 1].lift;
         let how = match bowing.get(i) {
             _ if i == 0 || after_lift => Articulation::Enter,
             Some('S') => Articulation::Slur,
             _ => Articulation::Legato,
         };
-        levels.push(db);
+        midis.push(midi);
         part.push(BowNote {
             pitch_hz: 440.0 * ((midi - 69.0) / 12.0).exp2(),
             start: onset - t0,
             len,
-            level,
+            level: 0.5,
             how,
             lift,
             plan: None,
@@ -151,49 +229,71 @@ fn main() -> std::io::Result<()> {
     }
     let arm = Bowing::new(soloist(), 11);
     distribute(&arm, &mut part);
-    for (n, db) in part.iter().zip(&levels) {
-        println!(
-            "  {:7.2} Hz at {:5.2} s for {:4.2} s  voice {:6.1} dB  level {:.2}  {:?}{}",
-            n.pitch_hz,
-            n.start,
-            n.len,
-            db,
-            n.level,
-            n.how,
-            if n.lift { " lift" } else { "" }
-        );
-    }
+    let last = part.last().unwrap();
+    let seconds = last.start + last.len + 1.5;
 
+    // The dynamics: the voice's loudness while it sings (held through its breaths), smoothed
+    // over 150 ms, at full strength about its mean.
+    let sung: Vec<(f32, f32)> = env.iter().filter(|e| e.1 > -45.0).copied().collect();
+    let mean = sung.iter().map(|e| e.1).sum::<f32>() / sung.len() as f32;
+    let voice = Curve::new(seconds, |t| {
+        (FOLLOW * (db_at(&sung, t + t0) - mean)).clamp(-14.0, 7.0)
+    })
+    .smoothed(0.15);
     // The string and body don't answer every pitch alike (a low C on the G string speaks
-    // louder than a high F), so the levels are tuned by ear's proxy: render, measure each
-    // note's start against the voice's (relative to their means), correct, twice.
+    // louder than a high F): render, measure each note against the voice, and correct with a
+    // smooth curve (the corrections glide across the note changes), three times.
     let measure = |x: &[f32], n: &BowNote| {
         let a = ((n.start + 0.06) * SAMPLE_RATE) as usize;
         let b = ((n.start + n.len.min(0.45)) * SAMPLE_RATE) as usize;
         let s = &x[a..b.max(a + 1)];
         10.0 * (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32 + 1e-12).log10()
     };
-    let mut x = render(&arm, &part, &env, &levels, t0);
+    let want: Vec<f32> = part
+        .iter()
+        .map(|n| {
+            let m = Curve::new(n.len.min(0.45) - 0.06, |u| voice.at(n.start + 0.06 + u));
+            m.v.iter().sum::<f32>() / m.v.len() as f32
+        })
+        .collect();
+    let pitch = Curve::new(seconds, |t| finger(&part, &midis, t));
+    // Vibrato: deeper on the long notes, lighter through quick ones, carried across.
+    let vib = Curve::new(seconds, |t| {
+        let n = part[Bowing::note_at(&part, t)];
+        if n.len > 0.6 {
+            18.0
+        } else {
+            9.0
+        }
+    })
+    .smoothed(0.3);
+    let mut fix = vec![0f32; part.len()];
+    let gain_of = |fix: &[f32]| {
+        Curve::new(seconds, |t| voice.at(t) + fix[Bowing::note_at(&part, t)]).smoothed(0.12)
+    };
+    let mut x = render(&arm, &part, &gain_of(&fix), &pitch, &vib);
     for round in 0..3 {
         let got: Vec<f32> = part.iter().map(|n| measure(&x, n)).collect();
         let mg = got.iter().sum::<f32>() / got.len() as f32;
-        let mv = levels.iter().sum::<f32>() / levels.len() as f32;
+        let mw = want.iter().sum::<f32>() / want.len() as f32;
         let mut worst = 0f32;
-        for (i, n) in part.iter_mut().enumerate() {
-            let want = SPREAD * (levels[i] - mv);
-            let miss = want - (got[i] - mg);
+        for i in 0..part.len() {
+            let miss = (want[i] - mw) - (got[i] - mg);
             worst = worst.max(miss.abs());
-            n.level = (n.level + 0.025 * miss).clamp(SOFTEST * 0.6, 1.0);
+            fix[i] = (fix[i] + 0.8 * miss).clamp(-9.0, 9.0);
         }
         println!("  levels round {round}: worst miss {worst:.1} dB");
-        distribute(&arm, &mut part);
-        x = render(&arm, &part, &env, &levels, t0);
+        x = render(&arm, &part, &gain_of(&fix), &pitch, &vib);
     }
-    for (n, db) in part.iter().zip(&levels) {
+    for (i, n) in part.iter().enumerate() {
         println!(
-            "  {:7.2} Hz  voice {db:6.1} dB  level {:.2}  played {:6.1} dB",
+            "  {:7.2} Hz at {:5.2} s for {:4.2} s {:?}{}  wanted {:6.1} dB  played {:6.1} dB",
             n.pitch_hz,
-            n.level,
+            n.start,
+            n.len,
+            n.how,
+            if n.lift { " lift" } else { "" },
+            want[i],
             measure(&x, n)
         );
     }

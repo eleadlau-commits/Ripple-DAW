@@ -255,6 +255,14 @@ pub fn bounce(t: f32, hz: f32, tau: f32) -> f32 {
     (-t / tau).exp() * (std::f32::consts::TAU * hz * t).sin()
 }
 
+/// How long a release tapers, s: 80 ms on a short note, growing with the note's length to
+/// 250 ms, a little longer for a player who lifts slowly ([`NoteBow::lift`]). Never more than
+/// 60 % of the note.
+pub fn taper(len: f32, h: &NoteBow) -> f32 {
+    let t = (0.08 + 0.1 * len).min(0.25) * (0.8 + 4.0 * h.lift).min(1.3);
+    t.min(0.6 * len).max(0.01)
+}
+
 /// A bump 0 → 1 → 0 over `width` s centred on 0 (raised cosine).
 pub fn bump(t: f32, width: f32) -> f32 {
     let x = t / width.max(1e-4);
@@ -435,11 +443,16 @@ impl Bowing {
         }
     }
 
-    /// The bow leaving the string `before` s ahead of a lift (`(speed share, force share)`):
-    /// slowing, then the weight off while it still moves.
-    pub fn release(h: &NoteBow, before: f32) -> (f32, f32) {
-        let v = 1.0 - h.slow * (1.0 - smooth(before / (3.0 * h.lift)));
-        (v, smooth(before / h.lift))
+    /// The bow leaving the string `before` s ahead of a lift on a note `len` s long (`(speed
+    /// share, force share)`): a player tapers, they don't stop dead. The bow eases its speed
+    /// down over [`taper`] (the sound fades with it), and the weight comes off over the taper's
+    /// last part while the bow still moves, so the string rings on.
+    pub fn release(h: &NoteBow, before: f32, len: f32) -> (f32, f32) {
+        let span = taper(len, h);
+        let x = (before / span).clamp(0.0, 1.0);
+        let v = 1.0 - (0.45 + h.slow) * (1.0 - smooth(x));
+        let off = (h.lift / span).clamp(0.2, 0.6) + 0.15;
+        (v.max(0.1), smooth(x / off))
     }
 
     /// The gesture at `t` for the part `notes` (in time order, not overlapping). Before the
@@ -541,7 +554,7 @@ impl Bowing {
         let mut force = force * h.force;
         // Into the next note.
         if ends {
-            let (rv, rf) = Self::release(&h, n.len - local);
+            let (rv, rf) = Self::release(&h, n.len - local, n.len);
             v *= rv;
             f *= rf;
         } else if let (Some(m), Some(hn)) = (next, hn) {
