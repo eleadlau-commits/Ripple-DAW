@@ -8,6 +8,7 @@ fn small_config() -> Config {
         queue: 64,
         record_buffer: 4096,
         max_latency: 0,
+        returns: crate::RETURNS,
     }
 }
 
@@ -384,6 +385,7 @@ fn a_full_record_ring_drops_and_says_so() {
     let (mut e, mut c) = new(Config {
         record_buffer: 64,
         max_latency: 0,
+        returns: crate::RETURNS,
         ..small_config()
     });
     arm(&mut c, 0, false);
@@ -556,6 +558,7 @@ fn count_in_clicks_first_then_rolls() {
         max_block: 4096,
         record_buffer: 20_000,
         max_latency: 0,
+        returns: crate::RETURNS,
         ..small_config()
     });
     arm(&mut c, 0, false);
@@ -1469,10 +1472,17 @@ fn automation_moves_a_device_parameter_and_lets_go_of_it() {
     .unwrap();
     let (l, _) = run(&mut e, 2048);
     assert!(approx(l[2000], 0.5 * g), "let go: {}", l[2000]);
-    // Codes round-trip.
-    for i in 0..PARAMS {
+    // Codes round-trip: fader, pan, sends A and B, the devices, then sends C onwards (songs
+    // saved with two returns keep their codes).
+    let codes: Vec<usize> = (0..4 + params::DEVICE_PARAMS)
+        .chain(MORE_SENDS_AT..PARAMS)
+        .collect();
+    for &i in &codes {
         assert_eq!(Param::from_index(i).and_then(Param::index), Some(i));
     }
+    assert_eq!(Param::Send(1).index(), Some(3));
+    assert_eq!(Param::Send(2).index(), Some(MORE_SENDS_AT));
+    assert_eq!(Param::from_index(4 + params::DEVICE_PARAMS), None);
     assert_eq!(Param::from_index(PARAMS), None);
 }
 
@@ -2131,6 +2141,7 @@ fn routes_sent_together_are_refused_exactly_as_one_by_one() {
         queue: 512,
         record_buffer: 1024,
         max_latency: 0,
+        returns: crate::RETURNS,
     };
     let mut seed = 0x2545_f491_u64;
     let mut rand = |m: usize| {
@@ -2216,6 +2227,7 @@ fn plugin_delays_are_compensated_through_groups_to_the_master() {
         queue: 64,
         record_buffer: 1024,
         max_latency: 4096,
+        returns: crate::RETURNS,
     };
     let (mut e, mut c) = new(config);
     // A click at frame 100 on tracks 0, 1 and 2. Track 0 has a 300-frame plug-in, both feed
@@ -2843,4 +2855,414 @@ fn audition_plays_unarmed_and_the_sampler_follows_the_keyboard() {
     .unwrap();
     run(&mut e, 64);
     assert_eq!(c.status().refused(), 1);
+}
+
+// ---- Return tracks ----
+
+/// A click at `at` on `track`, `frames` long sample.
+fn click_on(c: &mut Controller, track: usize, id: u32, at: u64) {
+    let mut click = vec![0.0; 200];
+    click[0] = 1.0;
+    c.send(Command::AddClip {
+        track,
+        clip: Clip::whole(id, at, Arc::new(Sample::new(click.clone(), click))),
+    })
+    .unwrap();
+}
+
+/// Return `r` passes what it is sent straight through (no devices).
+fn plain_return(c: &mut Controller, r: usize) {
+    c.send(Command::SetTrackChain {
+        track: RETURN_LANE + r,
+        chain: devices::Chain::new(&[]).unwrap(),
+    })
+    .unwrap();
+}
+
+fn hits(l: &[f32]) -> Vec<usize> {
+    (0..l.len()).filter(|&i| l[i].abs() > 1e-6).collect()
+}
+
+#[test]
+fn eight_returns_each_hear_their_sends_before_or_after_the_fader() {
+    let (mut e, mut c) = small();
+    assert_eq!(RETURNS, 8);
+    let g = pan_gains(1.0, 0.0)[0];
+    for r in 0..RETURNS {
+        plain_return(&mut c, r);
+    }
+    click_on(&mut c, 0, 1, 100);
+    // The track's own sound is silent (fader at zero): a post-fader send hears nothing, a
+    // pre-fader one hears the click.
+    c.send(Command::SetTrackGain {
+        track: 0,
+        gain: 0.0,
+    })
+    .unwrap();
+    for (send, pre) in [(5, true), (7, false)] {
+        c.send(Command::SetTrackSend {
+            track: 0,
+            send,
+            amount: 0.5,
+        })
+        .unwrap();
+        c.send(Command::SetSendPre {
+            track: 0,
+            send,
+            pre,
+        })
+        .unwrap();
+    }
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 256);
+    assert_eq!(hits(&l), [100]);
+    // Pre-fader: before the pan too, so the return's own centre pan is all that applies.
+    assert!(approx(l[100], 0.5 * g), "{}", l[100]);
+    assert!(c.status().take_track_peak(RETURN_LANE + 5) > 0.0);
+    assert_eq!(c.status().take_return_peak(7), 0.0, "post-fader: silent");
+    // With the fader up, the post-fader send hears the faded, panned sound.
+    c.send(Command::SetTrackGain {
+        track: 0,
+        gain: 1.0,
+    })
+    .unwrap();
+    c.send(Command::SetSendPre {
+        track: 0,
+        send: 5,
+        pre: false,
+    })
+    .unwrap();
+    c.send(Command::Seek(0)).unwrap();
+    run(&mut e, 64);
+    let (l, _) = run(&mut e, 192);
+    // Dry g, plus two post-fader sends of g * 0.5 each through a centred return.
+    assert!(approx(l[36], g + 2.0 * 0.5 * g * g), "{}", l[36]);
+    assert!(c.status().take_return_peak(7) > 0.0);
+}
+
+#[test]
+fn returns_send_only_to_later_returns() {
+    let (mut e, mut c) = small();
+    let g = pan_gains(1.0, 0.0)[0];
+    for r in 0..RETURNS {
+        plain_return(&mut c, r);
+    }
+    click_on(&mut c, 0, 1, 100);
+    c.send(Command::SetTrackGain {
+        track: 0,
+        gain: 0.0,
+    })
+    .unwrap();
+    c.send(Command::SetTrackSend {
+        track: 0,
+        send: 2,
+        amount: 1.0,
+    })
+    .unwrap();
+    c.send(Command::SetSendPre {
+        track: 0,
+        send: 2,
+        pre: true,
+    })
+    .unwrap();
+    // C is silent itself but sends everything, before its fader, to F.
+    c.send(Command::SetTrackGain {
+        track: RETURN_LANE + 2,
+        gain: 0.0,
+    })
+    .unwrap();
+    for (from, to, refused) in [(2, 5, 0), (5, 2, 1), (5, 5, 2)] {
+        c.send(Command::SetTrackSend {
+            track: RETURN_LANE + from,
+            send: to,
+            amount: 1.0,
+        })
+        .unwrap();
+        c.send(Command::SetSendPre {
+            track: RETURN_LANE + from,
+            send: to,
+            pre: true,
+        })
+        .unwrap();
+        run(&mut e, 1);
+        assert_eq!(c.status().refused(), refused, "{from} -> {to}");
+    }
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 256);
+    assert_eq!(hits(&l), [100], "through C into F, and no further");
+    assert!(approx(l[100], g), "{}", l[100]);
+    assert_eq!(c.status().take_return_peak(2), 0.0);
+    assert!(c.status().take_return_peak(5) > 0.0);
+}
+
+#[test]
+fn soloing_a_return_keeps_its_tracks_feeding_it() {
+    let (mut e, mut c) = small();
+    let g = pan_gains(1.0, 0.0)[0];
+    plain_return(&mut c, 0);
+    plain_return(&mut c, 1);
+    click_on(&mut c, 0, 1, 100);
+    for send in [0, 1] {
+        c.send(Command::SetTrackSend {
+            track: 0,
+            send,
+            amount: 1.0,
+        })
+        .unwrap();
+    }
+    c.send(Command::SetTrackSolo {
+        track: RETURN_LANE,
+        solo: true,
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 64);
+    let (l, _) = run(&mut e, 64);
+    // Only return A: the track's own sound and return B are silent, its send still goes.
+    assert!(approx(l[36], g * g), "{}", l[36]);
+    // Soloing a track leaves the returns playing (solo in place).
+    c.send(Command::SetTrackSolo {
+        track: RETURN_LANE,
+        solo: false,
+    })
+    .unwrap();
+    c.send(Command::SetTrackSolo {
+        track: 0,
+        solo: true,
+    })
+    .unwrap();
+    c.send(Command::Seek(0)).unwrap();
+    run(&mut e, 64);
+    let (l, _) = run(&mut e, 64);
+    assert!(approx(l[36], g + 2.0 * g * g), "{}", l[36]);
+}
+
+#[test]
+fn an_old_song_still_hears_reverb_on_a_and_delay_on_b() {
+    // The defaults: A is the reverb, B the delay, as the two fixed returns were.
+    let (mut e, mut c) = small();
+    impulse_on_track_0(&mut c);
+    c.send(Command::SetTrackSend {
+        track: 0,
+        send: 1,
+        amount: 1.0,
+    })
+    .unwrap();
+    c.send(Command::SetDelay(fx::DelaySettings {
+        beats: 0.25,
+        feedback: 0.0,
+        ping_pong: false,
+        tone: 20_000.0,
+    }))
+    .unwrap();
+    c.send(Command::SetTempo {
+        bpm: 120.0,
+        beats: 4,
+        offset: 0,
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 12_288);
+    // Dry at 128, one echo a sixteenth (6000 frames) later.
+    assert!(l[128] > 0.4);
+    assert!(l[6128..6140].iter().any(|x| x.abs() > 0.05), "the echo");
+    assert_eq!(c.status().take_return_peak(0), 0.0, "nothing went to A");
+}
+
+fn pdc_config() -> Config {
+    Config {
+        max_block: 64,
+        tracks: 4,
+        clips_per_track: 2,
+        queue: 128,
+        record_buffer: 1024,
+        max_latency: 4096,
+        returns: crate::RETURNS,
+    }
+}
+
+#[test]
+fn sends_from_a_delayed_group_reach_the_returns_with_the_dry_sound() {
+    let (mut e, mut c) = new(pdc_config());
+    let g = pan_gains(1.0, 0.0)[0];
+    plain_return(&mut c, 0);
+    // Track 0 is in group 3, which has a 200-frame plug-in; track 0 sends to A.
+    click_on(&mut c, 0, 1, 100);
+    c.send(Command::SetTrackOutput {
+        track: 0,
+        output: Some(3),
+    })
+    .unwrap();
+    c.send(Command::SetPlugin {
+        track: 3,
+        slot: Slot::Insert(0),
+        plugin: Some(Late::boxed(200)),
+    })
+    .unwrap();
+    c.send(Command::SetTrackSend {
+        track: 0,
+        send: 0,
+        amount: 1.0,
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 1024);
+    assert_eq!(c.status().latency(), 200);
+    // The dry click (through the group) and the return's land together.
+    assert_eq!(hits(&l), [300]);
+    assert!(approx(l[300], 2.0 * g * g), "{}", l[300]);
+}
+
+#[test]
+fn a_delayed_return_holds_the_song_back_to_meet_it_and_feeds_later_returns_in_time() {
+    let (mut e, mut c) = new(pdc_config());
+    let g = pan_gains(1.0, 0.0)[0];
+    // A has a 100-frame plug-in and feeds B (before its fader); the track feeds both.
+    c.send(Command::SetTrackChain {
+        track: RETURN_LANE,
+        chain: devices::Chain::new(&[devices::Device::Plugins]).unwrap(),
+    })
+    .unwrap();
+    c.send(Command::SetPlugin {
+        track: RETURN_LANE,
+        slot: Slot::Insert(0),
+        plugin: Some(Late::boxed(100)),
+    })
+    .unwrap();
+    plain_return(&mut c, 1);
+    click_on(&mut c, 0, 1, 100);
+    for send in [0, 1] {
+        c.send(Command::SetTrackSend {
+            track: 0,
+            send,
+            amount: 1.0,
+        })
+        .unwrap();
+    }
+    c.send(Command::SetTrackSend {
+        track: RETURN_LANE,
+        send: 1,
+        amount: 1.0,
+    })
+    .unwrap();
+    c.send(Command::SetSendPre {
+        track: RETURN_LANE,
+        send: 1,
+        pre: true,
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 1024);
+    assert_eq!(c.status().latency(), 100);
+    // Dry g; A's g * g; B hears the track (g) and A's sound (g): 2g * g. All at once.
+    assert_eq!(hits(&l), [200]);
+    assert!(approx(l[200], g + 3.0 * g * g), "{}", l[200]);
+}
+
+/// A tone on track 1 ducked by a compressor keyed from a muted click on track 0 (before its
+/// fader); with `late`, track 2 has a plug-in of that many frames. Track 1's output.
+fn ducked(late: usize) -> Vec<f32> {
+    let (mut e, mut c) = new(pdc_config());
+    click_on(&mut c, 0, 1, 300);
+    c.send(Command::SetTrackMute {
+        track: 0,
+        mute: true,
+    })
+    .unwrap();
+    c.send(Command::AddClip {
+        track: 1,
+        clip: Clip::whole(2, 0, constant(4096, 0.25)),
+    })
+    .unwrap();
+    c.send(Command::SetTrackComp {
+        track: 1,
+        comp: fx::CompSettings {
+            on: true,
+            threshold_db: -40.0,
+            ratio: 20.0,
+            attack_ms: 0.1,
+            release_ms: 20.0,
+            knee_db: 0.0,
+            makeup_db: 0.0,
+        },
+    })
+    .unwrap();
+    c.send(Command::SetSidechain {
+        track: 1,
+        device: devices::Device::Comp,
+        source: Some(0),
+        pre: true,
+    })
+    .unwrap();
+    if late > 0 {
+        c.send(Command::SetPlugin {
+            track: 2,
+            slot: Slot::Insert(0),
+            plugin: Some(Late::boxed(late)),
+        })
+        .unwrap();
+    }
+    c.send(Command::Play).unwrap();
+    run(&mut e, 2048 + late).0[late..].to_vec()
+}
+
+#[test]
+fn sidechain_keys_line_up_with_the_track_they_key_whatever_the_latency() {
+    let on_time = ducked(0);
+    let dip = on_time[300..400].iter().fold(1.0f32, |m, &x| m.min(x));
+    assert!(dip < 0.5 * on_time[200], "the click ducks the tone: {dip}");
+    // A latent plug-in elsewhere delays the whole song, the ducking with it, by exactly that.
+    // (Past the first block, where the faders come up from silence.)
+    let late = ducked(700);
+    let worst = on_time[64..]
+        .iter()
+        .zip(&late[64..])
+        .fold(0.0f32, |w, (a, b)| w.max((a - b).abs()));
+    assert!(worst < 1e-6, "{worst}");
+}
+
+/// An insert whose latency can change while it plays, as a VST3 tells its host.
+struct Shifty {
+    d: dsp::Delay,
+    frames: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Plugin for Shifty {
+    fn process(&mut self, _: &Transport, _: &[NoteEvent], left: &mut [f32], right: &mut [f32]) {
+        self.d.set(self.frames.load(Ordering::Relaxed) as usize);
+        self.d.process(left, right, true);
+    }
+    fn latency(&self) -> u32 {
+        self.frames.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn a_latency_change_is_compensated_again() {
+    let (mut e, mut c) = new(pdc_config());
+    let frames = Arc::new(std::sync::atomic::AtomicU32::new(50));
+    let mut d = dsp::Delay::new(4096);
+    d.set(50);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(Box::new(Shifty {
+            d,
+            frames: frames.clone(),
+        })),
+    })
+    .unwrap();
+    click_on(&mut c, 0, 1, 100);
+    click_on(&mut c, 1, 2, 100);
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 512);
+    assert_eq!(c.status().latency(), 50);
+    assert_eq!(hits(&l), [150]);
+    // The plug-in now adds 400 frames: until told, the tracks part; then they meet again.
+    frames.store(400, Ordering::Relaxed);
+    c.send(Command::LatencyChanged).unwrap();
+    c.send(Command::Seek(0)).unwrap();
+    let (l, _) = run(&mut e, 1024);
+    assert_eq!(c.status().latency(), 400);
+    assert_eq!(hits(&l), [500]);
 }

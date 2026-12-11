@@ -87,6 +87,7 @@ pub fn config(max_block: usize) -> Config {
         record_buffer: 16 * 48_000,
         // Plug-in delay compensation up to a third of a second a track (64 tracks: 8 MB).
         max_latency: 16_384,
+        returns: ripple_engine::RETURNS,
     }
 }
 
@@ -267,6 +268,17 @@ pub struct Reverb {
     pub predelay: f32,
 }
 
+impl Reverb {
+    fn settings(&self) -> ReverbSettings {
+        ReverbSettings {
+            size: self.size,
+            damp: self.damp,
+            width: self.width,
+            predelay_ms: self.predelay,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Delay {
@@ -274,6 +286,17 @@ pub struct Delay {
     pub feedback: f32,
     pub ping_pong: bool,
     pub tone: f32,
+}
+
+impl Delay {
+    fn settings(&self) -> DelaySettings {
+        DelaySettings {
+            beats: self.beats,
+            feedback: self.feedback,
+            ping_pong: self.ping_pong,
+            tone: self.tone,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -580,9 +603,18 @@ pub enum Msg {
     Countin {
         frames: f64,
     },
+    /// A track's (or a return's, track `RETURN_LANE + r`) sends and devices.
     Fx {
         track: usize,
         sends: Option<Vec<f32>>,
+        /// Which sends are taken before the fader.
+        #[serde(default, rename = "sendsPre")]
+        sends_pre: Option<Vec<bool>>,
+        /// A return's reverb and delay devices.
+        #[serde(default)]
+        reverb: Option<Reverb>,
+        #[serde(default)]
+        delay: Option<Delay>,
         eq: Option<Eq>,
         comp: Option<Comp>,
         #[serde(default)]
@@ -830,9 +862,17 @@ impl Backend {
             .and_then(|id| self.samples.get(&id).cloned())
     }
 
-    /// Frees what the engine has let go of. Call it often (every UI frame).
+    /// Frees what the engine has let go of, and hears plug-ins that changed their latency
+    /// (the engine then compensates again). Call it often (every UI frame).
     pub fn collect(&mut self) {
         self.ctl.collect();
+        let mut changed = false;
+        for p in self.plugins.values() {
+            changed |= p.refresh_latency().is_some();
+        }
+        if changed {
+            self.send(Command::LatencyChanged);
+        }
     }
 
     /// Handles one message from the page; some have an answer.
@@ -920,6 +960,9 @@ impl Backend {
             Msg::Fx {
                 track,
                 sends,
+                sends_pre,
+                reverb,
+                delay,
                 eq,
                 comp,
                 saturator,
@@ -969,11 +1012,35 @@ impl Backend {
                         });
                     }
                 }
+                // A return sends only to the returns after it.
+                let first = track
+                    .checked_sub(ripple_engine::RETURN_LANE)
+                    .map_or(0, |r| r + 1);
                 for (send, amount) in sends.unwrap_or_default().into_iter().enumerate() {
+                    if send < first {
+                        continue;
+                    }
                     self.send(Command::SetTrackSend {
                         track,
                         send,
                         amount,
+                    });
+                }
+                for (send, pre) in sends_pre.unwrap_or_default().into_iter().enumerate() {
+                    if send >= first {
+                        self.send(Command::SetSendPre { track, send, pre });
+                    }
+                }
+                if let Some(v) = reverb {
+                    self.send(Command::SetTrackReverb {
+                        track,
+                        reverb: v.settings(),
+                    });
+                }
+                if let Some(d) = delay {
+                    self.send(Command::SetTrackDelay {
+                        track,
+                        delay: d.settings(),
                     });
                 }
                 if let Some(e) = eq {
@@ -1021,21 +1088,18 @@ impl Backend {
                     self.send(Command::SetReturnGain { ret, gain: r.gain });
                     self.send(Command::SetReturnPan { ret, pan: r.pan });
                     self.send(Command::SetReturnMute { ret, mute: r.mute });
+                    let track = ripple_engine::RETURN_LANE + ret;
                     if let Some(v) = r.reverb {
-                        self.send(Command::SetReverb(ReverbSettings {
-                            size: v.size,
-                            damp: v.damp,
-                            width: v.width,
-                            predelay_ms: v.predelay,
-                        }));
+                        self.send(Command::SetTrackReverb {
+                            track,
+                            reverb: v.settings(),
+                        });
                     }
                     if let Some(d) = r.delay {
-                        self.send(Command::SetDelay(DelaySettings {
-                            beats: d.beats,
-                            feedback: d.feedback,
-                            ping_pong: d.ping_pong,
-                            tone: d.tone,
-                        }));
+                        self.send(Command::SetTrackDelay {
+                            track,
+                            delay: d.settings(),
+                        });
                     }
                 }
             }
@@ -1312,7 +1376,10 @@ impl Backend {
         cid: Option<String>,
         state: Option<Vec<u8>>,
     ) -> Result<Value, String> {
-        if track >= self.tracks {
+        let is_return = track
+            .checked_sub(ripple_engine::RETURN_LANE)
+            .is_some_and(|r| r < ripple_engine::RETURNS);
+        if track >= self.tracks && !is_return {
             return Err("no such track".into());
         }
         let s = slot_of(slot).ok_or("no such slot")?;
@@ -1450,7 +1517,7 @@ impl Backend {
             "peaks": peaks,
             "reductions": reductions,
             "pads": pads,
-            "returns": [st.take_return_peak(0), st.take_return_peak(1)],
+            "returns": (0..ripple_engine::RETURNS).map(|r| st.take_return_peak(r)).collect::<Vec<f32>>(),
             "masterReductions": [mr[0], mr[1]],
             "pdc": st.latency(),
             "loudness": loud,

@@ -7,6 +7,9 @@ export const RATE = 48000;
 // The analyser: frames it looks at, and bands it gives (as engine/…/master.rs SCOPE and BANDS).
 export const SCOPE = 4096;
 export const BANDS = 96;
+// Return tracks the engine has (engine RETURNS), and the meters' place in the status.
+export const RETURNS = 8;
+const HEAD = 12 + RETURNS;
 
 export class EngineLink {
   constructor({ tracks = 64, clipsPerTrack = 256 } = {}) {
@@ -17,7 +20,7 @@ export class EngineLink {
     this.refs = 0;
     this.seq = 0;
     this.waiting = new Map();
-    this.status = { position: 0, at: 0, playing: false, peaks: new Float32Array(tracks), reductions: new Float32Array(tracks), pads: new Uint32Array(tracks), padsAt: 0, returns: [0, 0], master: [0, 0], masterReductions: [0, 0], loudness: [-Infinity, -Infinity, -Infinity] };
+    this.status = { position: 0, at: 0, playing: false, peaks: new Float32Array(tracks), reductions: new Float32Array(tracks), pads: new Uint32Array(tracks), padsAt: 0, returns: new Float32Array(RETURNS), master: [0, 0], masterReductions: [0, 0], loudness: [-Infinity, -Infinity, -Infinity] };
     this.listeners = new Set();
   }
 
@@ -171,7 +174,7 @@ export class EngineLink {
   launch(track, clip, at) { this.send({ type: 'launch', track, at: Math.max(0, Math.round(at)), clip: clip || null }); }
   backToArrangement() { this.send({ type: 'arrangement' }); }
   moveClip(track, clip, start) { this.send({ type: 'move', track, clip, start }); }
-  clear() { this.send({ type: 'clear' }); }
+  clear() { this.returnKeys = []; this.send({ type: 'clear' }); }
 
   async play() {
     await this.start();
@@ -197,17 +200,33 @@ export class EngineLink {
     this.send({ type: 'mute', track: lane, on: mute });
     this.send({ type: 'solo', track: lane, on: solo });
   }
-  // A track's sends and devices, and the order the devices run in.
-  fx(lane, { sends, eq, comp, saturator, gate, utility, chain }) {
-    this.send({ type: 'fx', track: lane, sends, eq, comp, saturator, gate, utility, chain });
+  // A track's sends and devices, and the order the devices run in; a return's (lane
+  // RETURN_LANE + r) with its reverb and delay.
+  fx(lane, { sends, sendsPre, eq, comp, saturator, gate, utility, chain, reverb, delay, ret }) {
+    const m = { type: 'fx', track: lane, sends, sendsPre, eq, comp, saturator, gate, utility, chain };
+    if (ret) { m.reverb = reverb; m.delay = delay; }
+    this.send(m);
   }
   // Where a track's sound goes (a group's lane, or null: the master) and what its compressor
   // and gate listen to ({ comp, gate }: lanes or null).
   route(lane, output, sidechain) {
     this.send({ type: 'fx', track: lane, output: output ?? -1, sidechain: { comp: sidechain?.comp ?? -1, gate: sidechain?.gate ?? -1, compPre: !!sidechain?.compPre, gatePre: !!sidechain?.gatePre } });
   }
-  // The return tracks: returnsOf(room).
-  returns(list) { this.send({ type: 'returns', list }); }
+  // The return tracks: returnsOf(room), each as the track it is (lane RETURN_LANE + r). Sent
+  // only when a return changed.
+  returns(list) {
+    this.returnKeys ||= [];
+    list.forEach((r, i) => {
+      const key = JSON.stringify(r);
+      if (this.returnKeys[i] === key) return;
+      this.returnKeys[i] = key;
+      this.track(r.lane, r);
+      this.fx(r.lane, r);
+    });
+    // A return taken away stays in the engine with nothing sent to it: silent, and not soloed.
+    for (let i = list.length; i < this.returnKeys.length; i++) this.track(0x1000 + i, { gain: 1, pan: 0, mute: true, solo: false });
+    this.returnKeys.length = list.length;
+  }
   // Opens the audio input (the interface, or the computer's mic) and feeds it to the engine.
   // Browsers ask the person once. Processing that would change the sound is turned off.
   async openInput() {
@@ -304,12 +323,13 @@ export function keepPads(status, pads) {
 }
 
 export function readStatus(s) {
-  const t = (s.length - 12) / 3;
+  const t = (s.length - HEAD) / 3;
   return {
     position: s[0], master: [s[1], s[2]], counting: s[3], seq: s[4],
-    returns: [s[5], s[6]], masterReductions: [s[7], s[8]], loudness: [s[9], s[10], s[11]],
-    peaks: Float32Array.from(s.subarray(12, 12 + t)),
-    reductions: Float32Array.from(s.subarray(12 + t, 12 + 2 * t)),
-    pads: Uint32Array.from(s.subarray(12 + 2 * t, 12 + 3 * t)),
+    masterReductions: [s[7], s[8]], loudness: [s[9], s[10], s[11]],
+    returns: Float32Array.from(s.subarray(12, HEAD)),
+    peaks: Float32Array.from(s.subarray(HEAD, HEAD + t)),
+    reductions: Float32Array.from(s.subarray(HEAD + t, HEAD + 2 * t)),
+    pads: Uint32Array.from(s.subarray(HEAD + 2 * t, HEAD + 3 * t)),
   };
 }

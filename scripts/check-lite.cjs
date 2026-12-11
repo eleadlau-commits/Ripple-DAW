@@ -174,6 +174,53 @@ const shot = process.argv[3];
     await page.keyboard.press('Control+z');
     await page.waitForTimeout(100);
     assert.equal(await page.evaluate(() => ripple.song.tracks()[0].eq.on), false, 'undo the EQ');
+    // Return tracks: add one (C) under the arrangement, send track 1 to it, and hear it.
+    await page.click('#returns .ret-add');
+    await page.waitForSelector('#devices .dev-track.ret');
+    assert.equal(await page.evaluate(() => ripple.song.room.returns.length), 3, 'a third return');
+    assert.equal(await page.locator('#returns .ret-row').count(), 3);
+    await page.click('.head >> nth=0 >> .name');
+    await page.waitForTimeout(100);
+    const sendC = page.locator('.device.sends .send .knob').nth(2);
+    const cb = await sendC.boundingBox();
+    await page.mouse.move(cb.x + cb.width / 2, cb.y + cb.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(cb.x + cb.width / 2, cb.y - 240, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    assert.ok((await page.evaluate(() => ripple.song.tracks()[0].sends[2])) > 0.3, 'send C up');
+    await page.click('.device.sends .send-pre >> nth=2');
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[0].sendsPre[2]), true, 'send C before the fader');
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.engine.status.returns?.[2] > 0.01, null, { timeout: 5000 });
+    await page.keyboard.press('Space');
+    // The mixer: a strip for every track, return and the master; drag track 1's fader down.
+    await page.keyboard.press('Control+Alt+m');
+    await page.waitForSelector('#mixer .strip');
+    const strips = await page.evaluate(() => [document.querySelectorAll('#mixer .strip').length, ripple.song.tracks().length]);
+    assert.equal(strips[0], strips[1] + 3 + 1, 'tracks, returns and the master');
+    assert.equal(await page.locator('#mixer .strip.track >> nth=0 >> .msend .knob').count(), 3, 'a send knob per return');
+    const gainBefore = await page.evaluate(() => ripple.song.tracks()[0].gain);
+    const thumb = await page.locator('#mixer .strip >> nth=0 >> .thumb').boundingBox();
+    await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + thumb.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + thumb.height / 2 + 40, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+    const gainAfter = await page.evaluate(() => ripple.song.tracks()[0].gain);
+    assert.ok(gainAfter < gainBefore * 0.7, `fader down: ${gainBefore} to ${gainAfter}`);
+    assert.match(await page.locator('#mixer .strip >> nth=0 >> .knob.vol').textContent(), /^-\d+\.\d dB$/);
+    // Meters move in the frame: play, and the return's meter rises.
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => /scaleY\(0\.[0-8]/.test(document.querySelector('#mixer .strip.ret:nth-child(3) .meter-v i')?.style.transform || ''), null, { timeout: 5000 });
+    await page.keyboard.press('Space');
+    await page.keyboard.press('Alt+m');
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator('#mixer').isHidden(), true, 'Alt+M closes the mixer');
+    for (let i = 0; i < 4; i++) { await page.keyboard.press('Control+z'); await page.waitForTimeout(60); }
+    assert.equal(await page.evaluate(() => ripple.song.returns().length), 2, 'undo back to two returns');
     // The chain: add a saturator from "+", drag it to the front, take it out again.
     await page.click('#devices .add-device-btn');
     await page.click('#devices .add-device-menu [data-add="saturator"]');

@@ -106,6 +106,15 @@ fn hosts_the_test_plugin() {
     assert_eq!(params.len(), 1);
     assert_eq!(params[0].name, "Gain");
     assert_eq!(proc.latency(), 32, "its delay, for compensation");
+    // It changes its delay and says so (restartComponent, kLatencyChanged): the host reads it
+    // again on the UI thread, and the audio half reports the new one.
+    assert_eq!(ctl.refresh_latency(), None, "nothing changed yet");
+    ctl.set_param(1, 0.5);
+    assert_eq!(ctl.refresh_latency(), Some(500));
+    assert_eq!(proc.latency(), 500);
+    assert_eq!(ctl.refresh_latency(), None, "heard once");
+    ctl.set_param(1, 0.032);
+    assert_eq!(ctl.refresh_latency(), Some(32));
 
     // Gain 1: audio passes as it is; blocks larger than the plug-in's are split.
     let t = stopped();

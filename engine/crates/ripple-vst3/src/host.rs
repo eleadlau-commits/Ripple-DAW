@@ -458,6 +458,9 @@ impl IParameterChangesTrait for Changes {
 /// Hears the plug-in's own editor change a parameter and passes it to the audio side.
 pub(crate) struct Handler {
     pub edits: std::sync::Mutex<rtrb::Producer<(ParamID, ParamValue)>>,
+    /// The plug-in said its latency changed (restartComponent with kLatencyChanged); the host
+    /// reads it again on the UI thread.
+    pub latency_changed: std::sync::atomic::AtomicBool,
 }
 
 impl Class for Handler {
@@ -480,7 +483,11 @@ impl IComponentHandlerTrait for Handler {
         kResultOk
     }
 
-    unsafe fn restartComponent(&self, _flags: int32) -> tresult {
+    unsafe fn restartComponent(&self, flags: int32) -> tresult {
+        if flags & RestartFlags_::kLatencyChanged as int32 != 0 {
+            self.latency_changed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         kResultOk
     }
 }

@@ -391,3 +391,36 @@ fn a_drum_rack_and_a_sampler_play_from_the_pages_messages() {
     engine.process(&mut l, &mut r);
     b.collect();
 }
+
+#[test]
+fn return_tracks_play_from_the_pages_messages() {
+    // Track 0 is silent itself and sends before its fader to return C (track 0x1000 + 2), which
+    // plays it straight through, panned left; the status meters C. C's sends back to A and B
+    // are skipped (a return feeds only later ones).
+    let (mut b, mut engine) = Backend::new(config(256));
+    let id = b.add_sample(vec![0.5; 48_000], vec![0.5; 48_000]);
+    let c = ripple_engine::RETURN_LANE + 2;
+    for m in [
+        json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 48000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+        json!({ "type": "gain", "track": 0, "gain": 0 }),
+        json!({ "type": "fx", "track": 0, "sends": [0, 0, 1, 0, 0, 0, 0, 0], "sendsPre": [false, false, true, false, false, false, false, false] }),
+        json!({ "type": "fx", "track": c, "sends": [1, 1, 0, 0, 0, 0, 0, 0], "sendsPre": [true, true, false, false, false, false, false, false], "chain": ["plugins"], "reverb": { "size": 0.5, "damp": 0.5, "width": 1, "predelay": 0 }, "delay": { "beats": 1, "feedback": 0, "pingPong": false, "tone": 8000 } }),
+        json!({ "type": "pan", "track": c, "pan": -1 }),
+        json!({ "type": "play" }),
+    ] {
+        assert!(b.handle(msg(m)).is_none());
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..4 {
+        engine.process(&mut l, &mut r);
+    }
+    assert!((l[200] - 0.5).abs() < 1e-6, "{}", l[200]);
+    assert_eq!(r[200], 0.0);
+    let s = b.status();
+    assert_eq!(
+        s["returns"].as_array().unwrap().len(),
+        ripple_engine::RETURNS
+    );
+    assert!(s["returns"][2].as_f64().unwrap() > 0.4);
+    assert_eq!(b.status()["pdc"], 0);
+}

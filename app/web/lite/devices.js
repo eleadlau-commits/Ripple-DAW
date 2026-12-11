@@ -1,5 +1,6 @@
 // The device panel along the bottom, like Ableton's detail view: the selected track's EQ,
-// compressor and sends on the left (with the selected audio clip's warp settings first), the two return tracks (A reverb, B delay) on the right.
+// compressor and sends (with the selected audio clip's warp settings first), or a return track's
+// chain (its reverb or delay, and any other device or plug-in) when a return is selected.
 // Every value is a number box you drag (knob.js): it sounds while you drag, and letting go makes
 // one undo step. Shift+Tab shows or hides the panel.
 
@@ -30,7 +31,6 @@ function h(tag, cls, text) {
 
 export function createDevices({ root, song, engine, change, ui }) {
   let grMeter = null;
-  const retMeters = [];
 
   // While a track's device is being built: the track and the device, so its knobs know what
   // automation can move them.
@@ -244,25 +244,36 @@ export function createDevices({ root, song, engine, change, ui }) {
 
   function trackFx(t) {
     // Live: what you hear while dragging. Commit: one undo step.
-    const live = (part, k, v) => engine.fx(t.lane, { ...t, [part]: part === 'sends' ? v : { ...t[part], [k]: v } });
-    const commit = (label, part, k, v) => change(label, (w, r) => L.setTrack(w, r, t.lane, { [part]: part === 'sends' ? v : { [k]: v } }));
+    const whole = (part) => part === 'sends' || part === 'sendsPre';
+    const live = (part, k, v) => engine.fx(t.lane, { ...t, [part]: whole(part) ? v : { ...t[part], [k]: v } });
+    const commit = (label, part, k, v) => change(label, (w, r) => L.setTrack(w, r, t.lane, { [part]: whole(part) ? v : { [k]: v } }));
     const out = [];
+    const returns = L.returnsOf(song.room);
 
     const name = h('div', 'dev-track');
     const sw = h('span', 'swatch');
     sw.style.background = t.color;
-    name.append(sw, h('span', 'name', t.name));
+    name.append(sw, h('span', 'name', t.ret ? `${t.key} ${t.name}` : t.name));
+    if (t.ret) {
+      name.classList.add('ret');
+      name.append(h('small', 'dev-note', `Return ${t.key}: what the tracks send it, then to the master`));
+      const x = h('button', 'dev-btn remove-return', 'Remove');
+      x.title = `Take return ${t.key} away (the sends to it go too; Ctrl+Z brings it back)`;
+      x.onclick = (e) => { e.stopPropagation(); ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, t.index)); };
+      name.append(x);
+      out.push(name);
+    }
     // Where its sound goes: the master, or a group (one that wouldn't make a loop).
     const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && L.canRoute(ui.tracks, t.lane, { output: g.lane }));
-    if (groups.length || t.output != null) {
+    if (t.ret) { /* a return goes to the master */ } else if (groups.length || t.output != null) {
       const to = routeSelect('Audio to', [[null, 'Master'], ...groups.map((g) => [g.lane, g.name])], t.output,
         (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, { output: v })));
       to.classList.add('audio-to');
       name.append(to);
     }
-    if (t.group) name.append(h('small', 'dev-note', `Group of ${ui.tracks.filter((x) => x.output === t.lane).length}`));
+    if (t.ret) { /* pushed above */ } else if (t.group) name.append(h('small', 'dev-note', `Group of ${ui.tracks.filter((x) => x.output === t.lane).length}`));
     else name.append(instrumentPicker(t));
-    out.push(name);
+    if (!t.ret) out.push(name);
 
     padEls = null;
     if (t.instrument && !t.plugins.some((p) => p.slot === -1)) {
@@ -289,9 +300,12 @@ export function createDevices({ root, song, engine, change, ui }) {
         return el;
       },
       utility: () => utilityDevice(t.utility, (k, v) => live('utility', k, v), (label, k, v) => commit(label, 'utility', k, v)),
+      reverb: () => reverbDevice(t.reverb, (k, v) => live('reverb', k, v), (label, k, v) => commit(label, 'reverb', k, v)),
+      delay: () => delayDevice(t.delay, (k, v) => live('delay', k, v), (label, k, v) => commit(label, 'delay', k, v)),
     };
     const chain = t.chain.map((key) => {
-      autoCtx = { track: t, device: key };
+      // A return's settings aren't automated (yet): its knobs are plain.
+      autoCtx = t.ret ? null : { track: t, device: key };
       const el = make[key]();
       autoCtx = null;
       el.dataset.device = key;
@@ -300,18 +314,45 @@ export function createDevices({ root, song, engine, change, ui }) {
     });
     out.push(...chain, addDeviceButton(t));
 
-    const sends = device('Sends', 'sends');
-    const srow = h('div', 'params');
-    L.RETURNS.forEach((r, i) => {
-      const set = (v) => t.sends.map((s, j) => (j === i ? L.fromDb(v) : s));
-      srow.append(param(`${r.key} ${r.name}`, {
-        get: () => (t.sends[i] > 0 ? L.toDb(t.sends[i]) : -70), set: (v) => live('sends', null, set(v)),
-        commit: (v) => commit('Send', 'sends', null, set(v)), min: -70, max: 0, step: 0.25, reset: -70,
-        show: (v) => sendText(L.fromDb(v)),
-      }));
-    });
-    sends.append(srow);
-    out.push(sends);
+    // One knob per return it can feed (a return feeds only those after it), each after the
+    // fader or, with Pre, before it.
+    const targets = returns.filter((r) => !t.ret || r.index > t.index);
+    if (targets.length) {
+      const sends = device('Sends', 'sends');
+      const srow = h('div', 'params');
+      for (const r of targets) {
+        const i = r.index;
+        const set = (v) => t.sends.map((s, j) => (j === i ? L.fromDb(v) : s));
+        const cell = h('div', 'send');
+        const box = param(`${r.key} ${r.name}`, {
+          get: () => (t.sends[i] > 0 ? L.toDb(t.sends[i]) : -70), set: (v) => live('sends', null, set(v)),
+          commit: (v) => commit('Send', 'sends', null, set(v)), min: -70, max: 0, step: 0.25, reset: -70,
+          show: (v) => sendText(L.fromDb(v)),
+        });
+        // A track's send is automatable: right-click shows its lane; automated, the lane moves it.
+        const a = !t.ret && L.AUTOMATABLE.find((x) => x.send === i);
+        if (a) {
+          const k = box.querySelector('.knob');
+          const show = () => window.dispatchEvent(new CustomEvent('ripple:show-automation', { detail: { lane: t.lane, key: a.key } }));
+          k.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); show(); };
+          if (t.automation[a.key]) {
+            k.classList.add('auto');
+            k.title = `Send ${r.key} is automated: edit it in its automation lane (right-click to show it)`;
+            k.onpointerdown = (e) => { e.stopPropagation(); e.preventDefault(); show(); };
+            k.ondblclick = null;
+          }
+        }
+        cell.append(box);
+        const pre = h('button', `toggle send-pre${t.sendsPre[i] ? ' on' : ''}`, 'Pre');
+        pre.title = t.sendsPre[i] ? `Send ${r.key} is taken before the fader: click to take it after` : `Send ${r.key} is taken after the fader: click to take it before (the fader and mute don't change it)`;
+        pre.onpointerdown = (e) => e.stopPropagation();
+        pre.onclick = () => commit('Send pre/post', 'sendsPre', null, t.sendsPre.map((p, j) => (j === i ? !p : p)));
+        cell.append(pre);
+        srow.append(cell);
+      }
+      sends.append(srow);
+      out.push(sends);
+    }
     return out;
   }
 
@@ -390,7 +431,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     };
     if (key !== 'plugins') {
       const x = h('button', 'dev-btn dev-remove', '×');
-      x.title = `Remove the ${L.DEVICES.find((d) => d.key === key).name.toLowerCase()} from this track`;
+      x.title = `Remove the ${L.devicesFor(t).find((d) => d.key === key).name.toLowerCase()} from this ${t.ret ? 'return' : 'track'}`;
       x.onclick = (e) => { e.stopPropagation(); change('Remove device', (w, r) => L.removeDevice(w, r, t.lane, key)); };
       head.append(x);
     }
@@ -400,7 +441,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   let adding = false;
   function addDeviceButton(t) {
     const box = h('div', 'add-device');
-    const missing = L.DEVICES.filter((d) => !t.chain.includes(d.key));
+    const missing = L.devicesFor(t).filter((d) => !t.chain.includes(d.key));
     if (!missing.length) return box;
     const b = h('button', 'dev-btn add-device-btn', '+');
     b.title = 'Add a device to this track';
@@ -1005,51 +1046,39 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
   }
 
-  // ---- Returns ----
+  // ---- The built-in reverb and delay (devices on return tracks) ----
 
-  function returnDevice(r, i, list) {
-    const part = i === 0 ? 'reverb' : 'delay';
-    const liveList = (changes) => list.map((x, j) => (j === i ? { ...x, ...changes } : x));
-    const live = (k, v) => engine.returns(liveList({ [part]: { ...r[part], [k]: v } }));
-    const commit = (label, changes) => change(label, (w, room) => L.setReturn(w, room, i, changes));
-    const p = (label, k, o) => param(label, { get: () => r[part][k], set: (v) => live(k, v), commit: (v) => commit(r.name, { [part]: { [k]: v } }), ...o });
-    const d = device(`${r.key} ${r.name}`, `ret ${part}`);
-    d.querySelector('.dev-head').append(toggle('M', r.mute, `Mute return ${r.key}`, () => commit('Mute return', { mute: !r.mute })));
-    d.querySelector('.dev-head .dev-on').classList.add('mute');
+  function reverbDevice(x, live, commit) {
+    const d = device('Reverb', 'reverb');
+    const p = (label, k, o) => param(label, { get: () => x[k], set: (v) => live(k, v), commit: (v) => commit('Reverb', k, v), ...o });
     const row = h('div', 'params');
-    row.append(param('Volume', {
-      get: () => L.toDb(r.gain), set: (v) => engine.returns(liveList({ gain: L.fromDb(v) })),
-      commit: (v) => commit('Return volume', { gain: L.fromDb(v) }), min: -70, max: 6, step: 0.25, reset: 0, show: dbText,
-    }), param('Pan', {
-      get: () => r.pan * 50, set: (v) => engine.returns(liveList({ pan: v / 50 })),
-      commit: (v) => commit('Return pan', { pan: Math.round(v) / 50 }), min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true,
-    }));
-    if (part === 'reverb') {
-      row.append(
-        p('Size', 'size', { min: 0, max: 1, step: 0.005, reset: 0.7, show: pct }),
-        p('Damping', 'damp', { min: 0, max: 1, step: 0.005, reset: 0.4, show: pct }),
-        p('Pre-delay', 'predelay', { min: 0, max: 200, step: 0.5, reset: 20, show: ms }),
-        p('Width', 'width', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
-      );
-    } else {
-      row.append(
-        param('Time', {
-          get: () => timeIndex(r.delay.beats), set: (v) => live('beats', DELAY_TIMES[Math.round(v)][0]),
-          commit: (v) => commit('Delay time', { delay: { beats: DELAY_TIMES[Math.round(v)][0] } }),
-          min: 0, max: DELAY_TIMES.length - 1, step: 0.06, reset: 2, show: (v) => DELAY_TIMES[Math.round(v)][1],
-        }),
-        p('Feedback', 'feedback', { min: 0, max: 0.95, step: 0.005, reset: 0.35, show: pct }),
-        p('Tone', 'tone', { min: 200, max: 20000, step: 0.02, reset: 6000, show: (v) => (v >= 20000 ? 'Open' : hz(v)), log: true }),
-      );
-      const pp = toggle('Ping-pong', r.delay.pingPong, 'Echoes alternate left and right', () => commit('Ping-pong', { delay: { pingPong: !r.delay.pingPong } }));
-      pp.classList.add('text');
-      row.append(pp);
-    }
+    row.append(
+      p('Size', 'size', { min: 0, max: 1, step: 0.005, reset: 0.7, show: pct }),
+      p('Damping', 'damp', { min: 0, max: 1, step: 0.005, reset: 0.4, show: pct }),
+      p('Pre-delay', 'predelay', { min: 0, max: 200, step: 0.5, reset: 20, show: ms }),
+      p('Width', 'width', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
+    );
     d.append(row);
-    const m = h('div', 'meter');
-    m.append(h('i'));
-    d.append(m);
-    retMeters[i] = m.firstChild;
+    return d;
+  }
+
+  function delayDevice(x, live, commit) {
+    const d = device('Delay', 'delay');
+    const p = (label, k, o) => param(label, { get: () => x[k], set: (v) => live(k, v), commit: (v) => commit('Delay', k, v), ...o });
+    const row = h('div', 'params');
+    row.append(
+      param('Time', {
+        get: () => timeIndex(x.beats), set: (v) => live('beats', DELAY_TIMES[Math.round(v)][0]),
+        commit: (v) => commit('Delay time', 'beats', DELAY_TIMES[Math.round(v)][0]),
+        min: 0, max: DELAY_TIMES.length - 1, step: 0.06, reset: 2, show: (v) => DELAY_TIMES[Math.round(v)][1],
+      }),
+      p('Feedback', 'feedback', { min: 0, max: 0.95, step: 0.005, reset: 0.35, show: pct }),
+      p('Tone', 'tone', { min: 200, max: 20000, step: 0.02, reset: 6000, show: (v) => (v >= 20000 ? 'Open' : hz(v)), log: true }),
+    );
+    const pp = toggle('Ping-pong', x.pingPong, 'Echoes alternate left and right', () => commit('Ping-pong', 'pingPong', !x.pingPong));
+    pp.classList.add('text');
+    row.append(pp);
+    d.append(row);
     return d;
   }
 
@@ -1158,7 +1187,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   }
 
   let shown = '';
-  const shownKey = () => (ui.master ? 'master' : `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}`);
+  const shownKey = () => (ui.master ? 'master' : ui.ret != null ? `ret${ui.ret}` : `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}`);
   function render() {
     root.replaceChildren();
     padEls = null;
@@ -1167,17 +1196,19 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (!song.room) return;
     if (ui.master) {
       root.append(...masterDevices(), h('div', 'spacer'));
-      const list = L.returnsOf(song.room);
-      list.forEach((r, i) => root.append(returnDevice(r, i, list)));
       return;
+    }
+    if (ui.ret != null) {
+      const r = L.returnsOf(song.room)[ui.ret];
+      if (r) { root.append(...trackFx(r), h('div', 'spacer')); return; }
+      ui.ret = null;
+      shown = shownKey();
     }
     const t = ui.tracks[ui.lane];
     if (!t) return;
     const c = selectedClip();
     if (c) root.append(clipDevice(c));
     root.append(...trackFx(t), h('div', 'spacer'));
-    const list = L.returnsOf(song.room);
-    list.forEach((r, i) => root.append(returnDevice(r, i, list)));
   }
 
   // Called every frame: follows the selected track however it was selected, and moves the meters.
@@ -1186,8 +1217,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     // Not while a clip is dragged: it may be on its way to a Sampler or a pad here.
     if (shown !== shownKey() && ui.drag?.kind !== 'move') render();
     lightPads(status);
-    if (grMeter) grMeter.style.transform = `scaleX(${Math.min(1, (status.reductions?.[ui.lane] || 0) / 24)})`;
-    retMeters.forEach((m, i) => { if (m) m.style.transform = `scaleX(${Math.min(1, (status.returns?.[i] || 0) * 1.4)})`; });
+    if (grMeter) grMeter.style.transform = `scaleX(${Math.min(1, (ui.ret != null ? 0 : status.reductions?.[ui.lane] || 0) / 24)})`;
     // Only while there's sound, plus a second to fall to silence: no FFT for a quiet song.
     const sounding = (status.master?.[0] || 0) + (status.master?.[1] || 0) > 0;
     specIdle = sounding ? 0 : specIdle + 1;

@@ -10,7 +10,7 @@ use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings};
 use ripple_engine::synth::SynthSettings;
 use ripple_engine::{
     new, Clip, Command, Config, Envelope, Input, LiveNote, MidiClip, Monitor, Note, NoteEvent,
-    Notes, Param, Plugin, Sample, SessionClip, Slot, TrackInput, Transport,
+    Notes, Param, Plugin, Sample, SessionClip, Slot, TrackInput, Transport, RETURNS, RETURN_LANE,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -93,6 +93,7 @@ fn process_never_allocates_or_frees() {
         queue: 256,
         record_buffer: 8192,
         max_latency: 2048,
+        returns: ripple_engine::RETURNS,
     });
     let sample = Arc::new(Sample::new(vec![0.25; 48_000], vec![0.25; 48_000]));
     // Two input channels; tracks record and monitor them.
@@ -445,6 +446,109 @@ fn process_never_allocates_or_frees() {
                 plugin: Some(Box::new(Plug(0, 0))),
             })
             .unwrap();
+        }
+        // Return tracks: chains of every device, plug-ins with delays, sends of every kind
+        // (pre and post, automated, from returns to later returns and refused backwards),
+        // solos and mutes, the reverb and delay, and latency changes.
+        if round % 15 == 3 {
+            let devs = [
+                Device::Reverb,
+                Device::Plugins,
+                Device::Eq,
+                Device::Delay,
+                Device::Comp,
+                Device::Gate,
+                Device::Saturator,
+                Device::Utility,
+            ];
+            for r in 0..RETURNS {
+                let k = (round as usize + r) % devs.len();
+                ctl.send(Command::SetTrackChain {
+                    track: RETURN_LANE + r,
+                    chain: Chain::new(&devs[k..]).unwrap(),
+                })
+                .unwrap();
+                ctl.send(Command::SetTrackReverb {
+                    track: RETURN_LANE + r,
+                    reverb: ReverbSettings {
+                        size: (round % 7) as f32 / 7.0,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+                ctl.send(Command::SetTrackDelay {
+                    track: RETURN_LANE + r,
+                    delay: DelaySettings {
+                        beats: 0.25,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+                for t in 0..4 {
+                    ctl.send(Command::SetTrackSend {
+                        track: t,
+                        send: r,
+                        amount: if (round as usize + t).is_multiple_of(3) {
+                            0.0
+                        } else {
+                            0.3
+                        },
+                    })
+                    .unwrap();
+                    ctl.send(Command::SetSendPre {
+                        track: t,
+                        send: r,
+                        pre: (round as usize + t + r).is_multiple_of(2),
+                    })
+                    .unwrap();
+                }
+            }
+            // Return C feeds F (before its fader) and G; F feeding C is refused.
+            for (from, to, pre) in [(2, 5, true), (2, 6, false), (5, 2, false)] {
+                ctl.send(Command::SetTrackSend {
+                    track: RETURN_LANE + from,
+                    send: to,
+                    amount: if round % 30 == 3 { 0.5 } else { 0.0 },
+                })
+                .unwrap();
+                ctl.send(Command::SetSendPre {
+                    track: RETURN_LANE + from,
+                    send: to,
+                    pre,
+                })
+                .unwrap();
+            }
+            ctl.send(Command::SetPlugin {
+                track: RETURN_LANE + 2,
+                slot: Slot::Insert(1),
+                plugin: Some(Box::new(Plug(0, 100 * (round % 3)))),
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackSolo {
+                track: RETURN_LANE + 1,
+                solo: round % 45 == 3,
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackMute {
+                track: RETURN_LANE + 4,
+                mute: round % 60 == 3,
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackGain {
+                track: RETURN_LANE + 6,
+                gain: 0.7,
+            })
+            .unwrap();
+            for (track, param) in [(2, Param::Send(6)), (RETURN_LANE + 1, Param::Send(7))] {
+                ctl.send(Command::SetAutomation {
+                    track,
+                    param,
+                    envelope: (round % 30 == 3)
+                        .then(|| Arc::new(Envelope::new(vec![(0, 0.0), (5000, 1.0)]))),
+                })
+                .unwrap();
+            }
+            ctl.send(Command::LatencyChanged).unwrap();
         }
         // Session clips: audio on track 1, notes on track 7, launched, stopped and left.
         if round % 20 == 5 {

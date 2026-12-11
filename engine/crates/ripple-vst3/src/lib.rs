@@ -276,6 +276,9 @@ struct Core {
     _host: ComWrapper<HostApp>,
     handler: ComWrapper<Handler>,
     _module: Arc<Module>,
+    /// The delay it reports adding, frames: read when it switches on and again when it says
+    /// the delay changed ([`Vst3::refresh_latency`]); the audio half reads it.
+    latency: std::sync::atomic::AtomicU32,
 }
 
 // SAFETY: VST3 lets the host call a plug-in's control methods from its UI thread and `process`
@@ -370,6 +373,25 @@ impl Vst3 {
             }
             self.core.handler.performEdit(id, value);
         }
+    }
+
+    /// If the plug-in said its latency changed since the last call, reads it again and
+    /// returns it; then tell the engine ([`ripple_engine::Command::LatencyChanged`]). Call it
+    /// on the UI thread now and then (every frame is cheap: one atomic swap).
+    pub fn refresh_latency(&self) -> Option<u32> {
+        use std::sync::atomic::Ordering;
+        if !self
+            .core
+            .handler
+            .latency_changed
+            .swap(false, Ordering::AcqRel)
+        {
+            return None;
+        }
+        let processor = self.core.component.cast::<IAudioProcessor>()?;
+        let latency = unsafe { processor.getLatencySamples() };
+        self.core.latency.store(latency, Ordering::Relaxed);
+        Some(latency)
     }
 
     /// Everything the plug-in needs to come back as it is, for the song file.
@@ -574,8 +596,6 @@ pub struct Processor {
     /// Notes the plug-in may still be holding, so `release_all` can let them go.
     held: [bool; 128],
     release: bool,
-    /// The delay it reports adding, frames: read once, when it switches on.
-    latency: u32,
     /// VST3's process mode, as it was set up.
     mode: i32,
 }
@@ -661,7 +681,9 @@ impl Plugin for Processor {
     }
 
     fn latency(&self) -> u32 {
-        self.latency
+        self._core
+            .latency
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -838,6 +860,7 @@ unsafe fn make(
     let (tx, rx) = rtrb::RingBuffer::new(1024);
     let handler = ComWrapper::new(Handler {
         edits: std::sync::Mutex::new(tx),
+        latency_changed: Default::default(),
     });
     if let Some(ctl) = &controller {
         // The controller learns the component's starting state.
@@ -861,6 +884,7 @@ unsafe fn make(
         _host: host,
         handler,
         _module: module.clone(),
+        latency: Default::default(),
     });
     let component = &core.component;
     let processor = component
@@ -940,7 +964,10 @@ unsafe fn make(
         return err(format!("{}: would not switch on", info.name));
     }
     processor.setProcessing(1);
-    let latency = processor.getLatencySamples();
+    core.latency.store(
+        processor.getLatencySamples(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let proc = Processor {
         _core: core.clone(),
         processor,
@@ -955,7 +982,6 @@ unsafe fn make(
         context: std::mem::zeroed(),
         held: [false; 128],
         release: false,
-        latency,
         mode: mode.vst3(),
     };
     Ok((Vst3 { core, info }, proc))

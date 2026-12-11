@@ -274,8 +274,9 @@ impl IAudioProcessorTrait for GainProcessor {
     }
 
     unsafe fn getLatencySamples(&self) -> u32 {
-        // Says it adds a delay (it doesn't), so hosts' delay compensation can be tested.
-        32
+        // Says it adds a delay (it doesn't), so hosts' delay compensation can be tested; a
+        // hidden parameter (id 1) changes it, as a look-ahead switch would.
+        LATENCY.load(Ordering::Relaxed)
     }
 
     unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
@@ -402,8 +403,12 @@ impl IProcessContextRequirementsTrait for GainProcessor {
     }
 }
 
+/// The delay it says it adds, frames.
+static LATENCY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
+
 struct GainController {
     gain: Cell<f64>,
+    handler: Cell<*mut IComponentHandler>,
 }
 
 impl Class for GainController {
@@ -416,6 +421,7 @@ impl GainController {
     fn new() -> GainController {
         GainController {
             gain: Cell::new(1.0),
+            handler: Cell::new(ptr::null_mut()),
         }
     }
 }
@@ -535,11 +541,20 @@ impl IEditControllerTrait for GainController {
                 self.gain.set(value);
                 kResultOk
             }
+            // Hidden: its latency, value * 1000 frames; it tells the host to read it again.
+            1 => {
+                LATENCY.store((value * 1000.0).round() as u32, Ordering::Relaxed);
+                if let Some(h) = ComRef::from_raw(self.handler.get()) {
+                    h.restartComponent(RestartFlags_::kLatencyChanged as i32);
+                }
+                kResultOk
+            }
             _ => kInvalidArgument,
         }
     }
 
-    unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+    unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        self.handler.set(handler);
         kResultOk
     }
 

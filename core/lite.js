@@ -1,11 +1,17 @@
 // Ripple Lite's view of a song: tracks, clips and tempo, read from and written to the same song
 // format Flowstate uses (model.js, format 2). Lite only adds fields, never renames one:
 //
-//   room.tracks  [{ lane, name?, color?, gain?, pan?, mute?, solo?, sends?, eq?, comp? }]
-//                only lanes someone changed; sends [A, B] linear 0..1 (post-fader);
+//   room.tracks  [{ lane, name?, color?, gain?, pan?, mute?, solo?, sends?, sendsPre?, eq?, comp? }]
+//                only lanes someone changed; sends [A, B, ...] linear 0..1, one per return (up
+//                to MAX_RETURNS); sendsPre [bool, ...]: that send is before the fader (else after);
 //                eq { on, cut, lowFreq, low, midFreq, mid, midQ, highFreq, high } (Hz, dB);
 //                comp { on, threshold, ratio, attack, release, knee, makeup } (dB, ms)
-//   room.returns [{ gain, pan, mute, reverb }, { gain, pan, mute, delay }]   A and B
+//   room.returns [{ gain, pan, mute, reverb }, { gain, pan, mute, delay }]   A and B, as older
+//                songs have them; a return may also have name, color, solo, sends, sendsPre (to
+//                later returns only), eq, comp, saturator, gate, utility, reverb, delay, chain
+//                (its devices in order, with 'reverb' and 'delay') and plugins, as a track's.
+//                Up to MAX_RETURNS; none saved: A (reverb) and B (delay). An entry without a
+//                chain is an older song's: A runs the reverb, B the delay.
 //                reverb { size, damp, width, predelay (ms) }; delay { beats, feedback, pingPong, tone }
 //   room.tempo   { bpm, beats, startOffset }                           seconds stay the stored unit
 //   room.loop    { start, end, on }                                    seconds; the loop brace
@@ -140,12 +146,14 @@ export function renameSection(world, roomId, id, name) {
 // parameters. `param` is the engine's number (Param::index: the devices follow DeviceParam::ALL,
 // and their ranges match its). `device` and `field` say where the set value lives on the track;
 // `log` draws the lane on a log scale (frequencies, times), `unit` labels the value.
+// Where the engine numbers sends C onwards (engine MORE_SENDS_AT).
+export const MORE_SENDS_AT = 128;
 const dev = (device, field, name, min, max, unit, log = false) => ({ key: device + field[0].toUpperCase() + field.slice(1), name, device, field, min, max, unit, log });
 export const AUTOMATABLE = [
   { key: 'gain', name: 'Volume', min: 0, max: 4 },
   { key: 'pan', name: 'Pan', min: -1, max: 1 },
-  { key: 'sendA', name: 'Send A', min: 0, max: 1 },
-  { key: 'sendB', name: 'Send B', min: 0, max: 1 },
+  { key: 'sendA', name: 'Send A', min: 0, max: 1, send: 0 },
+  { key: 'sendB', name: 'Send B', min: 0, max: 1, send: 1 },
   dev('eq', 'cut', 'EQ low cut', 0, 1000, 'Hz', true),
   dev('eq', 'lowFreq', 'EQ low frequency', 20, 1000, 'Hz', true),
   dev('eq', 'low', 'EQ low', -24, 24, 'dB'),
@@ -168,7 +176,10 @@ export const AUTOMATABLE = [
   dev('gate', 'release', 'Gate release', 1, 3000, 'ms', true),
   dev('utility', 'gain', 'Utility gain', -36, 36, 'dB'),
   dev('utility', 'width', 'Utility width', 0, 4, ''),
-].map((a, param) => ({ ...a, param }));
+  // Sends C onwards came later: their engine numbers start at MORE_SENDS_AT (Param::index), so
+  // older songs' numbers stay the same. The rest are numbered in order.
+  ...'CDEFGH'.split('').map((k, i) => ({ key: `send${k}`, name: `Send ${k}`, min: 0, max: 1, send: i + 2, param: MORE_SENDS_AT + i })),
+].map(((n) => (a) => (a.param != null ? a : { ...a, param: n++ }))(0));
 const AUTO_POINTS = 4000; // per envelope
 // A plug-in's parameter: `plug:<slot>:<id>` (slot -1 the instrument), normalised 0..1.
 const PLUG_KEY = /^plug:(-1|\d):(\d+)$/;
@@ -210,7 +221,7 @@ export function automationOf(saved) {
 
 // Replaces one envelope of a track (no points: no automation).
 export function setAutomation(world, roomId, lane, key, points) {
-  const t = tracksOf(world, roomId)[lane];
+  const t = ownerOf(world, roomId, lane);
   if (!t || !autoInfo(key)) return null;
   const automation = { ...t.automation, [key]: pointsOf(points, key) };
   if (!automation[key].length) delete automation[key];
@@ -260,10 +271,10 @@ export function autoValue(key, y) {
 export function staticValue(t, key) {
   if (key === 'gain') return t.gain;
   if (key === 'pan') return t.pan;
-  if (key === 'sendA' || key === 'sendB') return t.sends[key === 'sendA' ? 0 : 1];
   const pk = plugOfKey(key);
   if (pk) return t.plugins.find((x) => x.slot === pk.slot)?.values?.[pk.id] ?? 0.5;
   const a = autoInfo(key);
+  if (a?.send != null) return t.sends[a.send] ?? 0;
   return a ? t[a.device]?.[a.field] ?? a.min : 0;
 }
 
@@ -282,7 +293,15 @@ export function autoText(key, v) {
 
 // ---- Effects ----
 
+// The two returns every song starts with (and all that older songs have).
 export const RETURNS = [{ key: 'A', name: 'Reverb' }, { key: 'B', name: 'Delay' }];
+// Return tracks: up to MAX_RETURNS, A to H. The engine and the page name return r as track
+// RETURN_LANE + r (engine RETURN_LANE).
+export const MAX_RETURNS = 8;
+export const RETURN_LANE = 0x1000;
+export const RETURN_KEYS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+export const isReturnLane = (lane) => Number.isInteger(lane) && lane >= RETURN_LANE && lane < RETURN_LANE + MAX_RETURNS;
+const RETURN_COLORS = ['#7d8cff', '#5ee3a1', '#ffb547', '#ff7ac6', '#46d1e0', '#b77dff', '#ff6b6b', '#f5e663'];
 
 export function eqOf(e) {
   return {
@@ -357,6 +376,18 @@ export const DEVICES = [
 ];
 const DEVICE_KEYS = DEVICES.map((d) => d.key);
 export const DEFAULT_CHAIN = ['plugins', 'eq', 'comp'];
+// A return track holds the same devices, and the built-in reverb and delay (all wet).
+export const RETURN_DEVICES = [...DEVICES, { key: 'reverb', name: 'Reverb' }, { key: 'delay', name: 'Delay' }];
+const RETURN_DEVICE_KEYS = RETURN_DEVICES.map((d) => d.key);
+export const devicesFor = (t) => (t?.ret ? RETURN_DEVICES : DEVICES);
+function returnChainOf(c, index) {
+  // An older song's return: A ran the reverb, B the delay.
+  if (!Array.isArray(c)) return ['plugins', index % 2 === 0 ? 'reverb' : 'delay'];
+  const out = [];
+  for (const k of c) if (RETURN_DEVICE_KEYS.includes(k) && !out.includes(k)) out.push(k);
+  if (!out.includes('plugins')) out.unshift('plugins');
+  return out;
+}
 export function chainOf(c) {
   if (!Array.isArray(c)) return DEFAULT_CHAIN.slice();
   const out = [];
@@ -468,7 +499,7 @@ export const noteName = (n) => `${['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G
 // Makes a track play `kind` ('synth', 'sampler' or 'drums'), or an audio track (null). Its
 // sampler and pads are kept either way, so switching back finds them.
 export function setInstrument(world, roomId, lane, kind) {
-  const t = tracksOf(world, roomId)[lane];
+  const t = ownerOf(world, roomId, lane);
   if (!t) return null;
   if (!kind) return setTrack(world, roomId, lane, { instrument: null });
   return setTrack(world, roomId, lane, { instrument: t.instrument || synthOf(null), instrumentKind: INSTRUMENT_KINDS.includes(kind) ? kind : 'synth' });
@@ -476,7 +507,7 @@ export function setInstrument(world, roomId, lane, kind) {
 
 // Changes one Drum Rack pad (0..15).
 export function setPad(world, roomId, lane, pad, changes) {
-  const t = tracksOf(world, roomId)[lane];
+  const t = ownerOf(world, roomId, lane);
   if (!t || !Number.isInteger(pad) || pad < 0 || pad >= PADS) return null;
   const pads = t.drums.pads.map((p, i) => (i === pad ? padOf({ ...p, ...changes, amp: { ...p.amp, ...(changes.amp || {}) } }) : p));
   return setTrack(world, roomId, lane, { drums: { pads } });
@@ -516,7 +547,7 @@ const idMap = (o, f) => Object.fromEntries(Object.entries(o && typeof o === 'obj
 
 // Remembers a plug-in parameter's name (and its value now) for its automation lane.
 export function nameParam(world, roomId, lane, slot, id, name, value) {
-  const t = tracksOf(world, roomId)[lane];
+  const t = ownerOf(world, roomId, lane);
   const p = t?.plugins.find((x) => x.slot === slot);
   if (!p) return null;
   const next = { ...p, names: { ...p.names, [id]: name }, values: value == null ? p.values : { ...p.values, [id]: value } };
@@ -534,7 +565,7 @@ const pluginsOf = (list) => {
 
 // Puts a VST3 plug-in in a track's slot ({ path, cid, name, instrument, state? }), or empties it (null).
 export function setPlugin(world, roomId, lane, slot, plugin) {
-  const t = tracksOf(world, roomId)[lane];
+  const t = ownerOf(world, roomId, lane);
   if (!t) return null;
   const rest = t.plugins.filter((p) => p.slot !== slot);
   const was = t.plugins.find((p) => p.slot === slot);
@@ -547,13 +578,14 @@ export function setPlugin(world, roomId, lane, slot, plugin) {
 
 // Keeps a plug-in's settings (base64) in the song, without an undo step of its own.
 export function setPluginState(world, roomId, lane, slot, state) {
-  const t = tracksOf(world, roomId)[lane];
+  const t = ownerOf(world, roomId, lane);
   const p = t?.plugins.find((x) => x.slot === slot);
   if (!p || p.state === state) return null;
   return setTrack(world, roomId, lane, { plugins: t.plugins.map((x) => (x.slot === slot ? { ...x, state } : x)) });
 }
 
-const sendsOf = (s) => RETURNS.map((_, i) => clamp(num(Array.isArray(s) ? s[i] : 0, 0), 0, 1));
+const sendsOf = (s) => RETURN_KEYS.map((_, i) => clamp(num(Array.isArray(s) ? s[i] : 0, 0), 0, 1));
+const presOf = (s) => RETURN_KEYS.map((_, i) => !!(Array.isArray(s) && s[i]));
 
 function normTrack(saved, lane) {
   return {
@@ -565,6 +597,7 @@ function normTrack(saved, lane) {
     mute: !!saved?.mute,
     solo: !!saved?.solo,
     sends: sendsOf(saved?.sends),
+    sendsPre: presOf(saved?.sendsPre),
     eq: eqOf(saved?.eq),
     comp: compOf(saved?.comp),
     saturator: saturatorOf(saved?.saturator),
@@ -658,6 +691,12 @@ export function hiddenLanes(tracks) {
   return new Set(tracks.filter((t) => groupsOf(tracks, t.lane).some((g) => tracks[g].folded)).map((t) => t.lane));
 }
 
+// The track on `lane`, or the return on RETURN_LANE + r.
+export function ownerOf(world, roomId, lane) {
+  if (isReturnLane(lane)) return returnsOf(roomOf(world, roomId))[lane - RETURN_LANE] || null;
+  return tracksOf(world, roomId)[lane] || null;
+}
+
 // Every track the song shows: at least MIN_TRACKS, and enough for every lane in use.
 export function tracksOf(world, roomId) {
   const room = roomOf(world, roomId);
@@ -670,6 +709,7 @@ export function tracksOf(world, roomId) {
 
 // Changes one track's settings; only what differs from the defaults is stored.
 export function setTrack(world, roomId, lane, changes) {
+  if (isReturnLane(lane)) return setReturn(world, roomId, lane - RETURN_LANE, changes);
   const room = roomOf(world, roomId);
   if (!room || !Number.isInteger(lane) || lane < 0 || lane >= MAX_TRACKS) return null;
   const list = Array.isArray(room.tracks) ? room.tracks.filter((t) => t?.lane !== lane) : [];
@@ -685,7 +725,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'eq', 'comp', 'saturator', 'gate', 'utility', 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -754,28 +794,26 @@ export function ungroup(world, roomId, lane) {
 // Adds a device to a track's chain at `index` (the end if left out), switched on and at its
 // defaults. One of each: a device already there just moves.
 export function addDevice(world, roomId, lane, key, index) {
-  const t = tracksOf(world, roomId)[lane];
-  if (!t || !DEVICE_KEYS.includes(key)) return null;
+  const t = ownerOf(world, roomId, lane);
+  if (!t || !devicesFor(t).some((d) => d.key === key)) return null;
   const chain = t.chain.filter((k) => k !== key);
   chain.splice(index == null ? chain.length : clamp(index, 0, chain.length), 0, key);
   const changes = { chain };
-  if (!t.chain.includes(key) && key !== 'plugins') {
-    const fresh = { eq: eqOf, comp: compOf, saturator: saturatorOf, gate: gateOf, utility: utilityOf }[key];
-    changes[key] = { ...fresh(null), on: true };
-  }
+  const fresh = { eq: eqOf, comp: compOf, saturator: saturatorOf, gate: gateOf, utility: utilityOf }[key];
+  if (!t.chain.includes(key) && fresh) changes[key] = { ...fresh(null), on: true };
   return setTrack(world, roomId, lane, changes);
 }
 
 // Takes a device out of a track's chain (the plug-in slots stay).
 export function removeDevice(world, roomId, lane, key) {
-  const t = tracksOf(world, roomId)[lane];
+  const t = ownerOf(world, roomId, lane);
   if (!t || key === 'plugins') return null;
   return setTrack(world, roomId, lane, { chain: t.chain.filter((k) => k !== key) });
 }
 
 // Moves a device to `index` in its track's chain.
 export function moveDevice(world, roomId, lane, key, index) {
-  const t = tracksOf(world, roomId)[lane];
+  const t = ownerOf(world, roomId, lane);
   if (!t || !t.chain.includes(key)) return null;
   return addDevice(world, roomId, lane, key, index);
 }
@@ -925,30 +963,92 @@ export function setMaster(world, roomId, changes) {
   return masterOf(room);
 }
 
-// The two return tracks: A with the reverb, B with the delay.
+// The return tracks, as tracks are: { index, key 'A'.., lane (RETURN_LANE + index), ret: true,
+// name, color, gain, pan, mute, solo, sends and sendsPre (to later returns only), eq, comp,
+// saturator, gate, utility, reverb, delay, chain, plugins, automation (none yet) }.
 export function returnsOf(room) {
-  const saved = Array.isArray(room?.returns) ? room.returns : [];
-  return RETURNS.map((r, i) => {
-    const x = saved[i] || {};
-    const out = { ...r, gain: clamp(num(x.gain, 1), 0, 4), pan: clamp(num(x.pan, 0), -1, 1), mute: !!x.mute };
-    if (i === 0) out.reverb = reverbOf(x.reverb);
-    else out.delay = delayOf(x.delay);
-    return out;
-  });
+  const saved = Array.isArray(room?.returns) ? room.returns.slice(0, MAX_RETURNS) : [{}, {}];
+  return saved.map((x, i) => normReturn(x, i));
 }
 
-// Changes one return's settings (reverb or delay changes are merged into what is there).
+const FX_NAMES = { reverb: 'Reverb', delay: 'Delay' };
+function normReturn(x, i) {
+  const chain = returnChainOf(x?.chain, i);
+  const sends = sendsOf(x?.sends).map((v, j) => (j > i ? v : 0));
+  return {
+    index: i, key: RETURN_KEYS[i], lane: RETURN_LANE + i, ret: true,
+    name: typeof x?.name === 'string' && x.name.trim() ? x.name.trim().slice(0, 60) : FX_NAMES[chain.find((k) => FX_NAMES[k])] || 'Return',
+    color: typeof x?.color === 'string' && x.color ? x.color : RETURN_COLORS[i % RETURN_COLORS.length],
+    gain: clamp(num(x?.gain, 1), 0, 4), pan: clamp(num(x?.pan, 0), -1, 1), mute: !!x?.mute, solo: !!x?.solo,
+    sends, sendsPre: presOf(x?.sendsPre),
+    eq: eqOf(x?.eq), comp: compOf(x?.comp), saturator: saturatorOf(x?.saturator), gate: gateOf(x?.gate), utility: utilityOf(x?.utility),
+    reverb: reverbOf(x?.reverb), delay: delayOf(x?.delay),
+    chain, plugins: pluginsOf(x?.plugins), automation: {},
+    // What a track has that a return doesn't, so code for tracks can take either.
+    output: null, sidechain: { comp: null, gate: null, compPre: false, gatePre: false }, instrument: null, group: false,
+  };
+}
+
+// What a return keeps in the song: everything it is, but what is worked out from its place.
+function storedReturn(r) {
+  const { index, key, lane, ret, automation, output, sidechain, instrument, group, ...rest } = r;
+  return rest;
+}
+
+function writeReturns(world, roomId, list) {
+  updateRoom(world, roomId, { returns: list.map((r, i) => storedReturn(normReturn(r, i))) });
+}
+
+// Changes one return's settings; device changes are merged into what is there.
 export function setReturn(world, roomId, index, changes) {
   const room = roomOf(world, roomId);
-  if (!room || !RETURNS[index]) return null;
-  const list = returnsOf(room).map(({ key, name, ...rest }) => rest);
+  const list = returnsOf(room);
   const cur = list[index];
+  if (!room || !cur) return null;
   const next = { ...cur, ...changes };
-  if (changes.reverb) next.reverb = reverbOf({ ...cur.reverb, ...changes.reverb });
-  if (changes.delay) next.delay = delayOf({ ...cur.delay, ...changes.delay });
+  for (const k of ['eq', 'comp', 'saturator', 'gate', 'utility', 'reverb', 'delay']) if (changes[k]) next[k] = { ...cur[k], ...changes[k] };
   list[index] = next;
-  updateRoom(world, roomId, { returns: list });
+  writeReturns(world, roomId, list);
   return returnsOf(roomOf(world, roomId))[index];
+}
+
+// Adds a return track at the end (Ctrl+Alt+T), with the reverb or the delay. Returns its
+// index, or null when there are MAX_RETURNS already.
+export function addReturn(world, roomId, kind = 'reverb') {
+  const room = roomOf(world, roomId);
+  const list = returnsOf(room);
+  if (!room || list.length >= MAX_RETURNS) return null;
+  const fx = FX_NAMES[kind] ? kind : 'reverb';
+  list.push({ chain: ['plugins', fx], name: FX_NAMES[fx] });
+  writeReturns(world, roomId, list);
+  return list.length - 1;
+}
+
+// Takes a return track away: the sends to it go, and those to later returns move up a letter
+// (their automation too).
+export function removeReturn(world, roomId, index) {
+  const room = roomOf(world, roomId);
+  const list = returnsOf(room);
+  if (!room || !list[index]) return false;
+  const drop = (a) => a.filter((_, j) => j !== index).concat([a[0] === true || a[0] === false ? false : 0]);
+  const keys = AUTOMATABLE.filter((a) => a.send != null);
+  const moveAuto = (auto) => {
+    const out = {};
+    for (const [k, v] of Object.entries(auto || {})) {
+      const a = keys.find((x) => x.key === k);
+      if (!a) out[k] = v;
+      else if (a.send > index) out[keys[a.send - 1].key] = v;
+      else if (a.send < index) out[k] = v;
+    }
+    return out;
+  };
+  for (const t of tracksOf(world, roomId)) {
+    if (!t.sends.some((v) => v > 0) && !t.sendsPre.some(Boolean) && !keys.some((a) => t.automation[a.key])) continue;
+    setTrack(world, roomId, t.lane, { sends: drop(t.sends), sendsPre: drop(t.sendsPre), automation: moveAuto(t.automation) });
+  }
+  const rest = list.filter((_, j) => j !== index).map((r) => ({ ...r, sends: drop(r.sends), sendsPre: drop(r.sendsPre) }));
+  writeReturns(world, roomId, rest);
+  return true;
 }
 
 // Gain in decibels and back. Silence is -Infinity dB.

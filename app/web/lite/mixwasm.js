@@ -1,10 +1,20 @@
 // Track effects and returns, from the song's settings (core/lite.js) to the engine's exports.
 // Shared by the AudioWorklet (what you hear) and the export worker (what you render).
 
-// t: { sends, eq, comp, saturator, gate, utility, chain, output, sidechain } as tracksOf gives
-// them; any part left out is left as it is.
+// Return r is track RETURN_LANE + r in every engine export (core/lite.js RETURN_LANE).
+export const RETURN_LANE = 0x1000;
+
+// t: { sends, sendsPre, eq, comp, saturator, gate, utility, chain, output, sidechain } as
+// tracksOf gives them, or a return's (returnsOf: with reverb and delay, on lane RETURN_LANE + r);
+// any part left out is left as it is.
 export function applyTrackFx(w, lane, t) {
-  if (t.sends) t.sends.forEach((amount, i) => w.rl_track_send(lane, i, amount));
+  // A return sends only to the returns after it.
+  const first = lane >= RETURN_LANE ? lane - RETURN_LANE + 1 : 0;
+  if (t.sends) t.sends.forEach((amount, i) => { if (i >= first) w.rl_track_send(lane, i, amount); });
+  if (t.sendsPre) t.sendsPre.forEach((pre, i) => { if (i >= first) w.rl_send_pre(lane, i, pre ? 1 : 0); });
+  const rv = t.reverb, dl = t.delay;
+  if (rv && lane >= RETURN_LANE) w.rl_track_reverb(lane, rv.size, rv.damp, rv.width, rv.predelay);
+  if (dl && lane >= RETURN_LANE) w.rl_track_delay(lane, dl.beats, dl.feedback, dl.pingPong ? 1 : 0, dl.tone);
   const e = t.eq;
   if (e) w.rl_track_eq(lane, e.on ? 1 : 0, e.cut, e.lowFreq, e.low, e.midFreq, e.mid, e.midQ, e.highFreq, e.high);
   const c = t.comp;
@@ -27,22 +37,25 @@ export function applyTrackFx(w, lane, t) {
 }
 
 const CURVE = { warm: 0, soft: 1, hard: 2 };
-// The engine's device codes, in the order of core/lite.js DEVICES.
-const DEVICE_CODE = { plugins: 0, eq: 1, comp: 2, saturator: 3, gate: 4, utility: 5 };
-// Up to six codes, four bits each from the lowest.
+// The engine's device codes, in the order of core/lite.js RETURN_DEVICES (tracks have the first six).
+const DEVICE_CODE = { plugins: 0, eq: 1, comp: 2, saturator: 3, gate: 4, utility: 5, reverb: 6, delay: 7 };
+// Up to eight codes, four bits each from the lowest.
 export const packChain = (codes) => codes.reduce((p, c, i) => p + c * 16 ** i, 0);
 
-// list: returnsOf(room).
+// list: returnsOf(room): each return as the track it is (gain, pan, mute, solo, sends, devices).
 export function applyReturns(w, list) {
   list.forEach((r, i) => {
-    w.rl_return(i, r.gain, r.pan, r.mute ? 1 : 0);
-    if (r.reverb) w.rl_reverb(r.reverb.size, r.reverb.damp, r.reverb.width, r.reverb.predelay);
-    if (r.delay) w.rl_delay(r.delay.beats, r.delay.feedback, r.delay.pingPong ? 1 : 0, r.delay.tone);
+    const lane = RETURN_LANE + i;
+    w.rl_track_gain(lane, r.gain);
+    w.rl_track_pan(lane, r.pan);
+    w.rl_track_mute(lane, r.mute ? 1 : 0);
+    w.rl_track_solo(lane, r.solo ? 1 : 0);
+    applyTrackFx(w, lane, r);
   });
 }
 
 // True if any track sends anything to a return: the export then keeps the effects' tail.
-export const usesReturns = (tracks, returns) => tracks.some((t) => !t.mute && t.sends?.some((s, i) => s > 0 && !returns[i]?.mute));
+export const usesReturns = (tracks, returns) => tracks.some((t) => !t.mute && t.sends?.some((s, i) => s > 0 && returns[i] && !returns[i].mute));
 
 const WAVE = { sine: 0, triangle: 1, saw: 2, square: 3 };
 

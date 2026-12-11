@@ -22,6 +22,7 @@
   <label class="tempo" title="Tempo (beats per minute)"><input id="bpm" type="number" min="20" max="999" step="1" value="120"><span>bpm</span></label>
   <input id="title" class="title" value="" placeholder="Untitled song" spellcheck="false" aria-label="Song title">
   <button id="session-btn" class="ghost small" title="Session View: launch clips and scenes (Tab)">Session</button>
+  <button id="mixer-btn" class="ghost small" title="Mixer: every track, return and the master as channel strips (Ctrl+Alt+M)">Mixer</button>
   <div class="spacer"></div>
   <button id="open" title="Open a song (Ctrl+O)">Open</button>
   <button id="save" title="Save the song (Ctrl+S)">Save</button>
@@ -41,12 +42,14 @@
     <canvas id="ink"></canvas>
     <div id="playhead"></div>
   </section>
+  <section id="returns" class="returns" aria-label="Return tracks"></section>
   <aside class="bin">
     <h2>Bin</h2>
     <p class="hint">Recordings from Flowstate that aren't on the time scale yet. Drag one onto a track.</p>
     <ul id="bin"></ul>
   </aside>
 </main>
+<section id="mixer" class="mixer" aria-label="Mixer (Ctrl+Alt+M)" hidden></section>
 <section id="devices" class="devices" aria-label="Devices (Shift+Tab)"></section>
 <section id="roll" class="roll" aria-label="Piano roll (Esc closes)" hidden></section>
 <div id="palette" class="palette" hidden>

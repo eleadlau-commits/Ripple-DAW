@@ -12,6 +12,7 @@ import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band } from './au
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput } from './midi-input.js';
 import { createSession } from './session.js';
+import { createMixer, createReturnRows } from './mixer.js';
 import { usesReturns } from './mixwasm.js';
 import { toTarget } from './render.js';
 import * as handoff from './handoff.js';
@@ -57,6 +58,8 @@ song.onChange(() => {
   if (document.activeElement !== $('bpm')) $('bpm').value = song.tempo().bpm;
   document.title = `${song.dirty ? '• ' : ''}${song.room?.title || 'Untitled'} · Ripple Workspace`;
   renderHeads();
+  returnRows.render();
+  mixer.render();
   devices.render();
   roll.refresh();
   session.render();
@@ -75,6 +78,16 @@ async function loadWaveforms() {
 
 const change = (label, fn) => song.change(label, fn);
 const devices = createDevices({ root: $('devices'), song, engine, change, ui });
+// The return tracks under the arrangement, and the mixer (Ctrl+Alt+M).
+const mixActions = {
+  selectLane: (lane) => selectLane(lane),
+  selectReturn: (i) => selectReturn(i),
+  showMaster: () => showMaster(true),
+  toggleArm: (lane) => toggleArm(lane),
+  addReturn: () => addReturn(),
+};
+const returnRows = createReturnRows({ root: $('returns'), song, engine, change, ui, actions: mixActions });
+const mixer = createMixer({ root: $('mixer'), song, engine, change, ui, actions: mixActions });
 const roll = createPianoRoll({ root: $('roll'), song, change, ui, onClose: closeRoll });
 new ResizeObserver(() => { if (roll.id) roll.resize(); }).observe($('roll'));
 const session = createSession({
@@ -273,6 +286,7 @@ function toggle(lane, key) {
 // Selects a track; with `add` (Shift or Ctrl) adds it to the tracks selected, or takes it out.
 function selectLane(lane, add = false) {
   ui.master = false;
+  ui.ret = null;
   document.body.classList.remove('master-shown');
   lane = Math.max(0, Math.min(ui.tracks.length - 1, lane));
   if (add && ui.lanes.has(lane) && ui.lanes.size > 1) {
@@ -324,10 +338,32 @@ function toggleFx(part, label) {
 // The device panel shows the master chain in place of the selected track's (Ctrl+M).
 function showMaster(on = !ui.master) {
   ui.master = on;
+  if (on) ui.ret = null;
   document.body.classList.toggle('master-shown', on);
   if (on && document.body.classList.contains('no-devices')) toggleDevices();
 }
 $('master').onclick = () => showMaster(true);
+
+// ---- Return tracks ----
+
+// Shows a return track's chain in the device panel.
+function selectReturn(i) {
+  ui.master = false;
+  document.body.classList.remove('master-shown');
+  ui.ret = i;
+  if (document.body.classList.contains('no-devices')) toggleDevices();
+}
+async function addReturn(kind = 'reverb') {
+  let made = null;
+  await change('Add return track', (w, r) => { made = L.addReturn(w, r, kind); });
+  if (made == null) { toast(`${L.MAX_RETURNS} return tracks is the most`); return; }
+  selectReturn(made);
+  toast(`Return ${L.RETURN_KEYS[made]} added: turn up its send on a track`);
+}
+function toggleMixer() {
+  mixer.setOpen(!mixer.open);
+  $('mixer-btn').classList.toggle('on', mixer.open);
+}
 $('master').title = 'The master chain: EQ, glue compressor, limiter and loudness (Ctrl+M)';
 
 knob($('master-vol'), {
@@ -418,6 +454,8 @@ function frame() {
   const s = engine.status;
   for (let i = 0; i < meters.length; i++) if (meters[i]) setTransform(meters[i], `scaleX(${Math.min(1, (s.peaks[i] || 0) * 1.4)})`);
   devices.meter(s);
+  returnRows.frame(s);
+  mixer.frame(s, pos);
   ui.playhead = pos;
   if (roll.id && ui.playing) roll.draw();
   setTransform($('master').firstChild, `scaleX(${Math.min(1, Math.max(s.master[0], s.master[1]))})`);
@@ -1121,6 +1159,10 @@ add({ id: 'record', name: 'Record (again to punch out)', keys: ['R', 'F9'], run:
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
 add({ id: 'add-section', name: 'Add a section at the playhead (Flowstate\'s sections; double-click the strip under the bar numbers)', run: () => addSection(snap(engine.position() / RATE, song.tempo(), view.pps, ui.gridPx)) });
 add({ id: 'master', name: 'Show the master chain (EQ, glue compressor, limiter, loudness)', keys: ['Ctrl+M'], run: () => showMaster() });
+add({ id: 'mixer', name: 'Mixer: every track, group, return and the master as channel strips', keys: ['Ctrl+Alt+M', 'Alt+M'], run: toggleMixer });
+add({ id: 'add-return', name: 'Insert a return track (reverb)', keys: ['Ctrl+Alt+T'], when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('reverb') });
+add({ id: 'add-return-delay', name: 'Insert a return track (delay)', when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('delay') });
+add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, i)); } });
 add({ id: 'automation', name: 'Automation mode: draw volume, pan, sends and device settings (right-click a device knob to automate it)', keys: ['Shift+A'], run: toggleAutomation });
 add({
   id: 'clear-automation', name: 'Clear the selected track\'s automation (the parameter its lane shows)',
@@ -1198,6 +1240,7 @@ $('add').onclick = () => commands.run('add-audio');
 $('palette-btn').onclick = () => commands.run('palette');
 $('export').onclick = () => commands.run('export');
 $('session-btn').onclick = () => commands.run('session');
+$('mixer-btn').onclick = () => commands.run('mixer');
 
 // ---- Audio: latency, and the buffer size in the desktop app ----
 
@@ -1302,4 +1345,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 }
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
-window.ripple = { song, engine, view, commands, ui, roll, session }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui, roll, session, mixer }; // for the console and the browser test
