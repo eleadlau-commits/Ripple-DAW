@@ -45,3 +45,28 @@ commercial product. Each is also credited in a comment where it is used.
   D. Douglas and T. Peucker, "Algorithms for the reduction of the number of points required to
   represent a digitized line or its caricature", The Canadian Cartographer 10 (1973). An
   algorithm from the literature, written here from its description.
+
+## Ableton Link (`engine/crates/ripple-native/src/link.rs`)
+
+Ableton's own Link library is GPL-2.0 (or a commercial licence), and the Rust crates found for
+Link (`rusty_link`, which wraps it, and `ableton-link-rs`, GPL-3.0) are GPL too, so none of
+them is used. Ripple's Link peer was written from a public clean-room protocol description:
+
+| What | Source |
+|---|---|
+| Wire format, discovery (Alive, Response, ByeBye on 224.76.78.75:20808), ping/pong measurement, session election, timeline and start/stop rules | structuresound, "link-wire-spec" v0.5.1, chapters 0 to 2, <https://github.com/structuresound/link-wire-spec>. Specification text under the Creative Commons Attribution 4.0 International licence, <https://creativecommons.org/licenses/by/4.0/legalcode>. Not affiliated with or endorsed by Ableton. No code from that repository was used (it holds none beyond MIT test tooling), only the facts its text documents |
+| The design: ghost time, the median filter over ping/pong offsets, the older session winning | F. Goltz, "Ableton Link: A technology to synchronize music software", Proceedings of the Linux Audio Conference 2018, <https://lac.linuxaudio.org/2018/pdf/24-paper.pdf> |
+
+"Ableton" and "Link" are Ableton AG's trademarks; Ripple names them only to say what it
+works with.
+
+## MIDI clock (`engine/crates/ripple-native/src/clock.rs`, `app/web/lite/midiclock.js`)
+
+Timing clock (24 a quarter note), Start, Continue, Stop and Song Position Pointer as the MIDI
+1.0 Detailed Specification (MIDI Association) defines them.
+
+## Grid controllers (`app/web/lite/grid.js`)
+
+The Launchpad's programmer-mode note and controller layout and its LED colour palette, from
+Novation's published programmer's reference manuals for the Launchpad X and Launchpad Mini
+MK3 (public documentation).

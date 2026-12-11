@@ -92,6 +92,13 @@ export class NativeLink extends EngineLink {
     this.send(maps ? { type: 'midimapped', ccs, notes, maps } : { type: 'midimapped', ccs, notes });
   }
 
+  // One message to the MIDI output named `device` (a grid controller's lights).
+  midiOut(device, data) { this.send({ type: 'midiout', device, data: [...data] }); }
+  // Sync: the outputs that get MIDI clock (names; none: off), and Link on or off.
+  sync(settings) { this.send({ type: 'sync', ...settings }); }
+  // The song's tempo for Link's session.
+  linkTempo(bpm) { this.send({ type: 'linktempo', bpm }); }
+
   // Opens the interface again with another buffer size; resolves with { frames, error }.
   setBuffer(frames) { return this.ask({ type: 'buffer', frames }); }
 
@@ -133,6 +140,8 @@ export class NativeLink extends EngineLink {
       this.status.spectrum = m.spectrum || null;
       // Native MIDI input ({ devices }), or null where the app has none (Web MIDI then).
       this.status.midi = m.midi ?? null;
+      // MIDI outputs, whether clock goes out, and Link ({ enabled, peers, bpm }).
+      this.status.sync = m.sync ?? null;
       for (const fn of this.listeners) fn(this.status);
       return;
     }
@@ -142,6 +151,10 @@ export class NativeLink extends EngineLink {
     if (m.type === 'midiin') { this.onMidiIn?.(m); return; }
     // A controller from the app's MIDI input (played already, unless mapped): for mapping.
     if (m.type === 'midicc') { this.onMidiControl?.(m); return; }
+    // MIDI clock from the app's inputs ({ device, data, t }), to follow (midiclock.js).
+    if (m.type === 'midiclock') { this.onMidiClock?.(m); return; }
+    // Link moved the tempo or the transport ({ bpm?, playing? }).
+    if (m.type === 'link') { this.onLink?.(m); return; }
     const q = this.asks.get(m.type);
     if (q?.length) q.shift()(m);
   }

@@ -105,6 +105,7 @@ export function render(wasm, job, progress = () => {}) {
   if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.offset);
   if (job.tempoMap?.points?.length) sendCmd(() => setTempoMap(w, job.tempoMap.points, job.tempoMap.meters, job.tempoMap.offset));
   w.rl_master_gain(job.master ?? 1);
+  if (job.crossfader && w.rl_crossfader) w.rl_crossfader(job.crossfader);
   if (job.masterFx) applyMasterFx(w, job.masterFx);
   const stems = (job.stems || []).map((lane) => ({ lane }));
   if (stems.length) setTaps(w, job.stems);

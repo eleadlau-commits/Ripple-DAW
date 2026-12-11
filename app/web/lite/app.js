@@ -14,6 +14,8 @@ import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom } from './midi-input.js';
 import { detectTempo, barsOf, passesOf, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
+import { createGrid, gridPress } from './grid.js';
+import { createClockIn } from './midiclock.js';
 import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
 import { createMixer, createReturnRows } from './mixer.js';
@@ -122,6 +124,8 @@ song.onChange(() => {
   if (ui.tempoSel != null && ui.tempoSel >= L.tempoPoints(song.room).length) ui.tempoSel = null;
   const loop = song.loop();
   $('loop').classList.toggle('on', loop.on);
+  $('punch-in').classList.toggle('on', !!loop.punchIn);
+  $('punch-out').classList.toggle('on', !!loop.punchOut);
   if (ui.countIn) engine.countIn(Math.round(ui.countIn * L.barLength(L.tempoMapOf(song.room), engine.position() / RATE) * RATE));
   if (document.activeElement !== $('title')) $('title').value = song.room?.title || '';
   if (document.activeElement !== $('bpm')) $('bpm').value = song.tempo().bpm;
@@ -243,8 +247,9 @@ const midi = createMidiInput({
   },
   now: () => engine.position() / RATE,
   playing: () => ui.playing,
-  // Every note and CC is first offered to MIDI mapping.
-  onMessage: (m) => midimap.handle(m),
+  // Every note and CC is first offered to the grid controller, then to MIDI mapping.
+  onMessage: (m) => gridCtl?.handle(m) || midimap.handle(m),
+  onClock: (data, device, t) => { if (sync.clockIn) clockIn.feed(data, t); },
   onChange: (m) => {
     const el = $('midi-status');
     el.textContent = m.computer ? `Keys C${Math.floor(m.octave / 12) - 1} · vel ${m.velocity}` : m.devices ? `MIDI ${m.devices}` : '';
@@ -299,6 +304,7 @@ midimap = createMidiMap({
     get(target) {
       const p = L.targetParts(target);
       if (p?.kind !== 'continuous') return null;
+      if (p.master && p.key === 'crossfader') return (L.masterOf(song.room).crossfader + 1) / 2;
       if (p.master) return faderPos(L.toDb(L.masterOf(song.room).gain));
       const t = ownerOf(p.lane);
       return t ? posOf(p.key, L.staticValue(t, p.key)) : null;
@@ -309,6 +315,11 @@ midimap = createMidiMap({
       const p = L.targetParts(target);
       if (p?.kind !== 'continuous') return;
       const label = `MIDI: ${L.targetName(target, song.room)}`;
+      if (p.master && p.key === 'crossfader') {
+        const crossfader = pos * 2 - 1;
+        song.live(label, (w, r) => L.setMaster(w, r, { crossfader }), () => engine.crossfader(crossfader), !last);
+        return;
+      }
       if (p.master) {
         const gain = valueOf('gain', pos);
         song.live(label, (w, r) => L.setMaster(w, r, { gain }), () => engine.master(gain), !last);
@@ -335,6 +346,7 @@ midimap = createMidiMap({
     settle: () => song.settle(),
     text(target, pos) {
       const p = L.targetParts(target);
+      if (p?.master && p.key === 'crossfader') return `${Math.round(pos * 200 - 100)}`;
       if (p?.master || p?.key === 'gain') return dbText(faderDb(pos));
       if (!p?.key) return null;
       if (p.key === 'pan') return panText(valueOf('pan', pos) * 50);
@@ -342,10 +354,53 @@ midimap = createMidiMap({
       return L.autoText(p.key, valueOf(p.key, pos));
     },
     connect: () => midi.connect(),
-    mapped: (ccs, notes, maps) => engine.midiMapped(ccs, notes, maps),
+    mapped: (ccs, notes, maps) => { lastMapped = [ccs, notes, maps]; sendMapped(); },
   },
 });
 $('midimap-btn').onclick = () => midimap.toggle();
+
+// The grid controller (grid.js): its lights go to its MIDI output (the app's own in the desktop
+// app), and in the desktop app its pads and buttons are swallowed like mapped messages.
+// Sync, as Live's: following MIDI clock (any input), sending it (the desktop app, to every MIDI
+// output), and Ableton Link (the desktop app). Not saved with the song.
+const sync = { clockIn: false, clockOut: false, link: false, linkBpm: null };
+// A tempo from outside (MIDI clock, Link) becomes the song's, one step each time it moves.
+function followTempo(bpm, from) {
+  if (!(bpm > 0) || Math.abs(song.tempo().bpm - bpm) < 0.05) return;
+  sync.linkBpm = from === 'link' ? bpm : sync.linkBpm;
+  change(`Tempo (${from})`, (w, r) => L.setTempo(w, r, { bpm: Math.round(bpm * 100) / 100 }));
+}
+const clockIn = createClockIn({
+  tempo: (bpm) => followTempo(bpm, 'MIDI clock'),
+  start: () => { seek(0); if (!ui.playing) playStop(); },
+  continue: () => { if (!ui.playing) playStop(); },
+  stop: () => { if (ui.playing) playStop(); },
+  position: (beat) => { if (!ui.playing) seek(L.timeAt(L.tempoMapOf(song.room), beat)); },
+});
+engine.onMidiClock = (m) => { if (sync.clockIn) clockIn.feed(m.data, m.t / 1e9); };
+engine.onLink = (m) => {
+  if (!sync.link) return;
+  if (m.bpm) followTempo(m.bpm, 'link');
+  if (m.playing != null && m.playing !== ui.playing) playStop();
+};
+function sendSync() {
+  engine.sync?.({ clockOut: sync.clockOut ? engine.status.sync?.outputs || [] : [], link: sync.link });
+  $('link-btn')?.classList.toggle('on', sync.link);
+}
+let lastMapped = [[], [], null];
+let gridCtl = null;
+function sendMapped() {
+  const [ccs, notes, maps] = lastMapped;
+  const dev = gridCtl?.state.device;
+  const extra = dev ? [...Array(100).keys()].flatMap((n) => [['note', n], ['cc', n]]).filter(([t, n]) => gridPress(t, n)).map(([type, number]) => ({ type, number, channel: -1, device: dev })) : [];
+  engine.midiMapped(ccs, notes, extra.length ? [...(maps || []), ...extra] : maps);
+}
+gridCtl = createGrid({
+  session,
+  send: (device, data) => (engine.midiOut ? engine.midiOut(device, data) : midi.send(device, data)),
+  toast: (t) => { toast(t); sendMapped(); },
+});
+
 // A song that maps controllers opens the MIDI inputs at once where the browser already allows it.
 navigator.permissions?.query({ name: 'midi' }).then((p) => { if (p.state === 'granted') midi.connect(); }).catch(() => {});
 
@@ -740,6 +795,15 @@ function frame() {
   setTransform($('master').firstChild, `scaleX(${Math.min(1, Math.max(s.master[0], s.master[1]))})`);
   session.frame();
   autorec.tick();
+  gridCtl.refresh();
+  if (sync.link && song.room && song.tempo().bpm !== sync.sentBpm) { sync.sentBpm = song.tempo().bpm; engine.linkTempo?.(sync.sentBpm); }
+  if (engine.native) {
+    const lb = $('link-btn');
+    lb.hidden = false;
+    const peers = engine.status.sync?.link?.peers || 0;
+    const text = sync.link ? `Link ${peers}` : 'Link';
+    if (lb.textContent !== text) lb.textContent = text;
+  }
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
@@ -1504,6 +1568,10 @@ async function toggleArm(lane) {
     engine.arm(lane, true);
     ui.armed.add(lane);
     if (!midi.state.devices && !midi.state.computer) toast('No MIDI keyboard found: Ctrl+Shift+K plays notes on the computer keyboard');
+  } else if (ui.tracks[lane]?.input?.from != null) {
+    // Audio From another track, a return or the master: no audio input needed.
+    engine.arm(lane, true);
+    ui.armed.add(lane);
   } else {
     try {
       await engine.openInput();
@@ -1528,7 +1596,10 @@ async function record() {
   if (!ui.armed.size && !autorec.armed) await toggleArm(ui.lane);
   if (!ui.armed.size && !autorec.armed) return;
   const lp = song.loop();
-  ui.recording = { from: engine.position() / RATE, loop: lp.on ? { start: Math.round(lp.start * RATE), end: Math.round(lp.end * RATE) } : null };
+  ui.recording = {
+    from: engine.position() / RATE, loop: lp.on ? { start: Math.round(lp.start * RATE), end: Math.round(lp.end * RATE) } : null,
+    punch: [lp.punchIn ? lp.start : -Infinity, lp.punchOut ? lp.end : Infinity],
+  };
   midi.startRecording();
   engine.record(true);
   $('rec').classList.add('on');
@@ -1540,12 +1611,13 @@ async function endRecording() {
   engine.record(false);
   const from = ui.recording?.from ?? 0;
   const loop = ui.recording?.loop ?? null;
+  const punch = ui.recording?.punch ?? [-Infinity, Infinity];
   ui.recording = null;
   // Notes played on armed instrument tracks become a MIDI clip on each, or go into the clip
   // under them with overdub on; loop passes all go into one clip over the loop.
   const to = engine.position() / RATE;
   midi.stopRecording(from, to);
-  await recordMidi(from, to, loop);
+  await recordMidi(from, to, loop, punch);
   $('rec').classList.remove('on');
   const { takes, dropped } = await engine.takes();
   if (dropped) toast(`${dropped} blocks of the recording were lost`);
@@ -1559,7 +1631,7 @@ async function endRecording() {
 
 // MIDI recorded from `from` to `to` (song seconds; with `loop` in frames, the playhead
 // jumped back at each wrap) into clips on the armed instrument tracks.
-async function recordMidi(from, to, loop) {
+async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
   const events = midi.recordedEvents();
   const lanes = [...ui.armed].filter((l) => ui.tracks[l]?.instrument);
   if (!lanes.length || !events.length) return;
@@ -1568,8 +1640,10 @@ async function recordMidi(from, to, loop) {
   const S = loop ? loop.start / RATE : 0, E = loop ? loop.end / RATE : 0;
   const passes = passesOf(events, loop ? E : to, to, loop ? E - S : 0);
   const looped = !!loop && passes.length > 1;
-  const notes = passes.flat();
-  const range = looped ? [Math.min(from, S), E] : [from, to];
+  // The punch locators keep only what was played between them.
+  const notes = L.punchNotes(passes.flat(), punch);
+  let range = looped ? [Math.min(from, S), E] : [from, to];
+  range = [Math.max(range[0], punch[0]), Math.min(range[1], punch[1])];
   // Controllers, unless the loop wrapped (their times would fold).
   const b0 = L.beatAt(tm, range[0]);
   const cc = looped ? {} : midi.recordedLanes(range[0], (t) => L.beatAt(tm, t) - b0);
@@ -1921,6 +1995,37 @@ add({ id: 'copy', name: 'Copy', keys: ['Ctrl+C'], when: hasSel, run: copy });
 add({ id: 'cut', name: 'Cut (copy, then send to the bin)', keys: ['Ctrl+X'], when: hasSel, run: () => { copy(); commands.run('bin'); } });
 add({ id: 'paste', name: 'Paste at the playhead', keys: ['Ctrl+V'], when: () => !!ui.clipboard, run: paste });
 add({ id: 'loop', name: 'Loop on or off', keys: ['Ctrl+L'], run: toggleLoop });
+// Punch-In and Punch-Out, as Live's: the loop brace's ends limit arrangement recording.
+function togglePunch(key) {
+  const l = song.loop();
+  if (!(l.end > l.start)) return toast('Set the loop brace first: its ends are the punch locators');
+  const name = key === 'punchIn' ? 'Punch-In' : 'Punch-Out';
+  change(`${name} ${l[key] ? 'off' : 'on'}`, (w, r) => L.setLoop(w, r, { [key]: !l[key] }));
+}
+for (const dir of ['up', 'down', 'left', 'right']) {
+  add({ id: `box${dir}`, name: `Session box ${dir} (grid controller)`, run: () => gridCtl.move(dir) });
+}
+add({ id: 'grid-controller', name: 'Grid controller on or off', run: () => { gridCtl.setOn(!gridCtl.state.on); toast(gridCtl.state.on ? 'Grid controller on: press a pad on a Launchpad-style controller' : 'Grid controller off'); } });
+add({ id: 'midi-clock-in', name: 'Follow MIDI clock (tempo, start, stop and position from a MIDI input)', run: async () => {
+  sync.clockIn = !sync.clockIn;
+  if (sync.clockIn) await midi.connect();
+  toast(sync.clockIn ? 'Following MIDI clock: the tempo and transport follow the clock coming in' : 'Not following MIDI clock');
+} });
+add({ id: 'midi-clock-out', name: 'Send MIDI clock to every MIDI output (desktop app)', run: () => {
+  if (!engine.native) return toast('Sending MIDI clock needs the desktop app');
+  sync.clockOut = !sync.clockOut;
+  sendSync();
+  toast(sync.clockOut ? 'Sending MIDI clock, with song position, to every MIDI output' : 'MIDI clock off');
+} });
+add({ id: 'link', name: 'Ableton Link on or off (desktop app)', run: () => {
+  if (!engine.native) return toast('Link needs the desktop app');
+  sync.link = !sync.link;
+  if (sync.link) engine.linkTempo?.(song.tempo().bpm);
+  sendSync();
+  toast(sync.link ? 'Link on: tempo and start/stop shared with the apps on this network' : 'Link off');
+} });
+add({ id: 'punchin', name: 'Punch-In on or off (record from the loop start)', run: () => togglePunch('punchIn') });
+add({ id: 'punchout', name: 'Punch-Out on or off (stop recording at the loop end)', run: () => togglePunch('punchOut') });
 add({ id: 'loop-sel', name: 'Loop the selection (or 4 bars)', keys: ['Ctrl+Shift+L'], run: loopSelection });
 add({ id: 'metronome', name: 'Metronome on or off', keys: ['C'], run: () => setMetronome(!ui.metronome) });
 add({ id: 'countin', name: 'Count-in: none, 1 bar, 2 bars', keys: ['Shift+C'], run: () => setCountIn((ui.countIn + 1) % 3) });
@@ -2076,6 +2181,9 @@ $('overdub').onclick = () => setOverdub(!ui.overdub);
 for (const [name] of L.REC_QUANTS) $('rec-quant').append(new Option(name === 'none' ? 'No quantise' : `Rec ${name}`, name));
 $('rec-quant').onchange = () => { ui.recQuant = $('rec-quant').value; $('rec-quant').blur(); };
 $('loop').onclick = () => commands.run('loop');
+$('punch-in').onclick = () => commands.run('punchin');
+$('link-btn').onclick = () => commands.run('link');
+$('punch-out').onclick = () => commands.run('punchout');
 $('metro').onclick = () => commands.run('metronome');
 $('countin').onclick = () => commands.run('countin');
 $('auto-arm').onclick = () => commands.run('automation-arm');

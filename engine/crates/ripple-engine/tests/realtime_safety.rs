@@ -15,8 +15,8 @@ use ripple_engine::wavetable::{
 use ripple_engine::{
     new, Clip, ClipShape, Command, Config, Control, Envelope, EventKind, Follow, FollowAction,
     Input, LiveNote, MidiClip, Monitor, Note, NoteEvent, Notes, Param, Plugin, Quant, Sample,
-    SessionClip, Slot, SlotEntry, SlotInfo, Taps, TempoMap, TrackInput, Transport, RETURNS,
-    RETURN_LANE,
+    SessionClip, Side, Slot, SlotEntry, SlotInfo, Tap, Taps, TempoMap, TrackInput, Transport,
+    RETURNS, RETURN_LANE,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -1475,6 +1475,83 @@ fn process_never_allocates_or_frees() {
                 track: 1,
                 slot: 31,
                 layout: Box::default(),
+            })
+            .unwrap();
+        }
+        // Routing: Audio From at every tap (tracks, a return, resampling), MIDI From and To,
+        // several sidechain sources, the crossfader, the punch locators and the cue bus; some
+        // loops or missing tracks, refused.
+        if round % 6 == 1 {
+            let tap = [Tap::PreFx, Tap::PostFx, Tap::PostMixer][round as usize % 3];
+            let from = [
+                Some((2, tap)),
+                Some((RETURN_LANE, tap)),
+                Some((ripple_engine::MASTER_TRACK, tap)),
+                None,
+                Some((7, tap)),
+                Some((99, tap)),
+            ][(round / 6) as usize % 6];
+            ctl.send(Command::SetAudioFrom { track: 6, from }).unwrap();
+            ctl.send(Command::SetAudioFrom {
+                track: 2,
+                from: (round % 4 == 1).then_some((6, Tap::PostMixer)),
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackArm {
+                track: 6,
+                arm: round % 12 != 7,
+            })
+            .unwrap();
+            ctl.send(Command::SetMidiFrom {
+                track: 7,
+                from: (round % 5 != 0).then_some(6),
+            })
+            .unwrap();
+            ctl.send(Command::SetMidiTo {
+                track: [6, 1, 7][round as usize % 3],
+                to: (round % 3 != 0).then_some(7),
+            })
+            .unwrap();
+            // Each sidechain of a track (key 4 is past them: refused), and free-chain
+            // compressors and gates that each hear their own (or none, or one past the last).
+            ctl.send(Command::SetSidechainSource {
+                track: 4,
+                key: (round as usize / 6) % 5,
+                index: (round as usize / 6) % 4,
+                source: (round % 7 != 0).then_some((round as usize / 6) % 8),
+                tap,
+            })
+            .unwrap();
+            for (slot, code) in [(20usize, 2u16), (21, 4), (22, 2)] {
+                let key = ((round as usize / 6 + slot) % 6) as f32;
+                let d = ctl.device(code, true, &[1.0, -30.0, 4.0, 5.0, 50.0, 0.0, 0.0, key]);
+                ctl.send(Command::SetDevice {
+                    track: 4,
+                    slot,
+                    device: d,
+                })
+                .unwrap();
+            }
+            ctl.send(Command::SetDeviceOrder {
+                track: 4,
+                order: ripple_engine::chain::Order::new(&[20, 21, 22]),
+            })
+            .unwrap();
+            ctl.send(Command::SetCrossfade {
+                track: [0, 3, RETURN_LANE][round as usize % 3],
+                side: [None, Some(Side::A), Some(Side::B)][(round as usize / 6) % 3],
+            })
+            .unwrap();
+            ctl.send(Command::SetCrossfader(((round % 9) as f32 - 4.0) / 4.0))
+                .unwrap();
+            ctl.send(Command::SetPunch {
+                start: (round % 4 == 1).then_some(round as u64 * 200),
+                end: (round % 8 == 1).then_some(round as u64 * 400),
+            })
+            .unwrap();
+            ctl.send(Command::SetCue {
+                sample: (round % 12 != 7).then(|| sample.clone()),
+                gain: 0.5,
             })
             .unwrap();
         }

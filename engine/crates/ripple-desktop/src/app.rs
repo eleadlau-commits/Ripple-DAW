@@ -1,7 +1,7 @@
 use ripple_native::export::{
     export_path, render_export_stems, write_export, OfflineBuild, Rendered,
 };
-use ripple_native::{audio, config, files as places, midi, Backend, Msg};
+use ripple_native::{audio, config, files as places, midi, sync, Backend, Msg};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -337,6 +337,26 @@ pub fn run() -> Result<(), String> {
         })
     };
     let mut midi_ok = midi_in.as_mut().is_some_and(|m| m.refresh().is_ok());
+    // MIDI clock in: to the page, which follows it (midiclock.js).
+    if let Some(m) = midi_in.as_mut() {
+        let clock = proxy.clone();
+        m.on_clock(Box::new(move |device, data, t| {
+            let _ = clock.send_event(UserEvent::Reply(json!({
+                "type": "midiclock", "device": device, "data": data, "t": t
+            })));
+        }));
+    }
+    // MIDI outputs (a grid controller's lights, MIDI clock out) and Ableton Link.
+    let sync = {
+        let status = backend.lock().unwrap().engine_status();
+        let shared = audio.lock().unwrap().shared.clone();
+        Arc::new(Mutex::new(sync::Sync::start(
+            status,
+            shared,
+            midi::MidiOutputs::default(),
+        )))
+    };
+    let sync_ipc = sync.clone();
     let mut ticks: u64 = 0;
     let window = WindowBuilder::new()
         .with_title("Ripple Workspace")
@@ -479,6 +499,9 @@ pub fn run() -> Result<(), String> {
         .with_ipc_handler(move |req: Request<String>| {
             // Plug-in windows are made on the event loop, which owns the windows.
             if let Ok(v) = serde_json::from_str::<Value>(req.body()) {
+                if sync_ipc.lock().is_ok_and(|mut s| s.handle(&v)) {
+                    return;
+                }
                 if v["type"] == "buffer" {
                     let frames = v["frames"].as_u64().unwrap_or(0) as u32;
                     if BUFFERS.contains(&frames) {
@@ -746,6 +769,16 @@ pub fn run() -> Result<(), String> {
                             "window.__ripple && window.__ripple({})",
                             json!({ "type": "error", "message": e })
                         ));
+                    }
+                }
+                if let Ok(mut s) = sync.lock() {
+                    if ticks.is_multiple_of(60) {
+                        s.refresh();
+                    }
+                    status["sync"] = s.status();
+                    for e in s.take_events() {
+                        let _ = webview
+                            .evaluate_script(&format!("window.__ripple && window.__ripple({e})"));
                     }
                 }
                 let _ = webview

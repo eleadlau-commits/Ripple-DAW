@@ -404,22 +404,33 @@ export function createDevices({ root, song, engine, change, ui }) {
     return box;
   }
 
-  // A compressor's or gate's sidechain: which track it listens to.
-  function sidechainSelect(t, k) {
-    const choices = [[null, 'Itself'], ...ui.tracks.filter((x) => x.lane !== t.lane && L.canRoute(ui.tracks, t.lane, { sidechain: { [k]: x.lane } })).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
-    const box = routeSelect('Sidechain', choices, t.sidechain[k], (v) => change('Sidechain', (w, r) => L.setTrack(w, r, t.lane, { sidechain: { [k]: v } })));
-    box.title = 'What it listens to: its own sound, or another track’s (ducking under a kick, say)';
-    if (t.sidechain[k] != null) {
-      // Where it listens on that track: after its fader (the default), or before the fader and
-      // mute, so a muted "ghost" track can still key it.
-      const pk = `${k}Pre`;
-      const pre = h('button', 'toggle sc-pre' + (t.sidechain[pk] ? ' on' : ''), 'Pre');
-      pre.title = 'Listen before that track’s fader and mute (a muted ghost kick still ducks)';
-      pre.onpointerdown = (e) => e.stopPropagation();
-      pre.onclick = () => change('Sidechain', (w, r) => L.setTrack(w, r, t.lane, { sidechain: { [pk]: !t.sidechain[pk] } }));
-      box.append(pre);
+  // A compressor's or gate's own sidechain (its `sidechain` in devices[]): up to
+  // L.KEY_SOURCES tracks it listens to, summed, each picked in a select (one more appears while
+  // there is room), and whether it listens before their faders.
+  function sidechainSelect(t, d) {
+    const sc = d.sidechain || { from: [], pre: false };
+    const withFrom = (from) => L.mapDevices(t.devices, (x) => (x.id === d.id ? { ...x, sidechain: { ...sc, from } } : x));
+    const set = (from) => change('Sidechain', (w, r) => L.setDevice(w, r, t.lane, d.id, { sidechain: { ...sc, from } }));
+    const wrap = h('div', 'sc-sources');
+    const n = Math.min(sc.from.length + 1, L.KEY_SOURCES);
+    for (let i = 0; i < n; i++) {
+      const others = sc.from.filter((_, j) => j !== i);
+      const fits = (lane) => L.canRoute(ui.tracks, t.lane, { devices: withFrom([...others.slice(0, i), lane, ...others.slice(i)]) });
+      const choices = [[null, i === 0 ? 'Itself' : 'None'], ...ui.tracks.filter((x) => x.lane !== t.lane && !others.includes(x.lane) && fits(x.lane)).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
+      const box = routeSelect(i === 0 ? 'Sidechain' : 'And', choices, sc.from[i] ?? null, (v) => set(v == null ? others : [...others.slice(0, i), v, ...others.slice(i)]));
+      box.title = i === 0 ? 'What it listens to: its own sound, or other tracks’ (ducking under a kick, say)' : 'Another track it listens to, summed with the others';
+      wrap.append(box);
     }
-    return box;
+    if (sc.from.length) {
+      // Where it listens on those tracks: after their faders (the default), or before the fader
+      // and mute, so a muted "ghost" track can still key it.
+      const pre = h('button', 'toggle sc-pre' + (sc.pre ? ' on' : ''), 'Pre');
+      pre.title = 'Listen before those tracks’ faders and mutes (a muted ghost kick still ducks)';
+      pre.onpointerdown = (e) => e.stopPropagation();
+      pre.onclick = () => change('Sidechain', (w, r) => L.setDevice(w, r, t.lane, d.id, { sidechain: { ...sc, pre: !sc.pre } }));
+      wrap.append(pre);
+    }
+    return wrap;
   }
 
   // Saves the device's (or instrument's) settings as a preset in the browser (browser.js).
@@ -454,13 +465,13 @@ export function createDevices({ root, song, engine, change, ui }) {
             case 'comp': {
               const comp = compDevice('Compressor', d, lv, cm);
               grMeter ||= comp.gr;
-              if (!t.master) comp.el.querySelector('.params').append(sidechainSelect(t, 'comp'));
+              if (!t.master && !t.ret) comp.el.querySelector('.params').append(sidechainSelect(t, d));
               return comp.el;
             }
             case 'saturator': return saturatorDevice(d, lv, cm);
             case 'gate': {
               const el = gateDevice(d, lv, cm);
-              if (!t.master) el.querySelector('.params').append(sidechainSelect(t, 'gate'));
+              if (!t.master && !t.ret) el.querySelector('.params').append(sidechainSelect(t, d));
               return el;
             }
             case 'utility': return utilityDevice(d, lv, cm);

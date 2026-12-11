@@ -73,7 +73,7 @@ const HISTORY_S = 600; // seconds
 
 // playing(): whether the transport runs; clock(): seconds on a steady clock (the phrase's own
 // timing when the transport is stopped).
-export function createMidiInput({ engine, targets, now, playing = () => false, clock = () => performance.now() / 1000, onChange = () => {}, onMessage = () => false }) {
+export function createMidiInput({ engine, targets, now, playing = () => false, clock = () => performance.now() / 1000, onChange = () => {}, onMessage = () => false, onClock = () => {} }) {
   const state = { computer: false, octave: 60, velocity: 100, devices: 0 };
   const held = new Map(); // pitch → lanes it was sent to
   let pedal = new Set(); // the lanes the sustain pedal went down on
@@ -106,8 +106,10 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
   }
 
   // One Web MIDI message: [status, data1, data2], from the input named `device`.
-  function message(data, device) {
+  function message(data, device, stamp = performance.now()) {
     const [status, d1 = 0, d2 = 0] = data;
+    // MIDI clock (ticks, start, stop, song position): to follow, not to play.
+    if (status >= 0xf0) { onClock(data, device, stamp / 1000); return; }
     const kind = status & 0xf0, channel = status & 0x0f;
     if (kind === 0x90 || kind === 0x80) {
       const v = kind === 0x90 ? d2 : 0;
@@ -157,7 +159,7 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
         n++;
         input.onmidimessage = (m) => {
           if (nativeMidi()) return; // the app plays the keyboard itself: don't double it
-          message(m.data, input.name || input.id);
+          message(m.data, input.name || input.id, m.timeStamp || performance.now());
         };
       }
       state.devices = n;
@@ -210,9 +212,21 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
     recording?.controls.push({ kind: m.kind, number: m.number || 0, value: m.value, t: now() });
   }
 
+  // Sends one message to the Web MIDI output named `device` (a grid controller's lights, MIDI
+  // clock): false if there is none.
+  function send(device, data) {
+    if (!access) return false;
+    for (const out of access.outputs.values()) {
+      if ((out.name || out.id) === device) { out.send(data); return true; }
+    }
+    return false;
+  }
+
   return {
     state,
     connect,
+    send,
+    outputs: () => (access ? [...access.outputs.values()].map((o) => o.name || o.id) : []),
     syncTargets,
     nativeNote,
     nativeControl,

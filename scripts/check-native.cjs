@@ -85,7 +85,9 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         window.__sent.push(m);
         if (m.type === 'play') playing = true;
         if (m.type === 'stop') playing = false;
-        if (m.type === 'seek') { position = m.frame; window.__seq = m.seq; }
+        if (m.type === 'seek') position = m.frame;
+        // A seek, or a tempo change that moves the playhead: statuses from before are skipped.
+        if (m.seq != null) window.__seq = m.seq;
         const answer = {
           plugins: { type: 'plugins', list: [{ path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb', vendor: 'V', categories: 'Fx|Reverb', instrument: false }] },
           plugin: { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb', editor: true },
@@ -113,7 +115,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     };
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0 }, midi: { devices: 1 } });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0 }, midi: { devices: 1 }, sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120 } } });
     }, 33);
   });
   try {
@@ -415,6 +417,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.keyboard.press('ArrowDown');
     await page.waitForFunction(() => ripple.browser.preview.state.name === 'deep kick');
     assert.deepEqual(read, ['C:\\Samples\\Drums\\deep kick.wav']);
+    // The preview plays on the native engine's cue bus (through the interface), not the page's.
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'cue' && m.sample > 0 && m.gain > 0), null, { timeout: 5000 });
     // Enter: a clip on the selected track (its audio sent up to the engine), kept in the song.
     await page.evaluate(() => { ripple.ui.lane = 3; });
     const up = samples;
@@ -426,6 +430,32 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.click('.br-cat[data-cat="plugins"]');
     await page.waitForFunction(() => [...ripple.browser.tree.nodes.values()].some((n) => n.kind === 'plugin' && n.name === 'Verb'));
     await page.keyboard.press('Control+Alt+b');
+
+    // Sync (M17): MIDI clock out to the app's outputs; MIDI clock in from its inputs moves the
+    // tempo and starts the transport; Link sends the song's tempo and follows the session's.
+    await page.evaluate(() => { window.__sent.length = 0; if (ripple.ui.playing) ripple.commands.run('play'); });
+    await page.evaluate(() => ripple.commands.run('midi-clock-out'));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.clockOut?.join() === 'Synth' && m.link === false));
+    await page.evaluate(() => ripple.commands.run('midi-clock-in'));
+    await page.evaluate(() => {
+      const t0 = 5e9;
+      const at = (i) => t0 + i * 25e6; // 100 bpm: a tick every 25 ms
+      window.__ripple({ type: 'midiclock', device: 'Drum machine', data: [0xF2, 0, 0], t: t0 - 1e6 });
+      window.__ripple({ type: 'midiclock', device: 'Drum machine', data: [0xFA], t: t0 - 5e5 });
+      for (let i = 0; i < 96; i++) window.__ripple({ type: 'midiclock', device: 'Drum machine', data: [0xF8], t: at(i) });
+    });
+    await page.waitForFunction(() => Math.abs(ripple.song.tempo().bpm - 100) < 0.5, null, { timeout: 5000 });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'play'), null, { timeout: 5000 });
+    await page.evaluate(() => window.__ripple({ type: 'midiclock', device: 'Drum machine', data: [0xFC], t: 9e9 }));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'stop'), null, { timeout: 5000 });
+    await page.evaluate(() => { ripple.commands.run('midi-clock-in'); ripple.commands.run('midi-clock-out'); window.__sent.length = 0; window.__linkPeers = 2; });
+    await page.evaluate(() => ripple.commands.run('link'));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'linktempo' && Math.abs(m.bpm - 100) < 0.5) && window.__sent.some((m) => m.type === 'sync' && m.link === true));
+    await page.waitForFunction(() => document.getElementById('link-btn').textContent === 'Link 2', null, { timeout: 5000 });
+    await page.evaluate(() => window.__ripple({ type: 'link', bpm: 133 }));
+    await page.waitForFunction(() => ripple.song.tempo().bpm === 133, null, { timeout: 5000 });
+    await page.evaluate(() => ripple.commands.run('link'));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.link === false));
 
     // Audio: the header shows the latency; the dialog changes the buffer size.
     await page.waitForFunction(() => document.querySelector('#audio').textContent === '6.1 ms');

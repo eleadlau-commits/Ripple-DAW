@@ -2,16 +2,112 @@
 //! track's compressor or gate (sidechains), and the order that makes every track run after
 //! everything it hears. Sized for every track up front; changing a route never allocates.
 
-/// A track's sidechain inputs, by device: [compressor, gate].
-pub type Keys = [Option<usize>; 2];
+/// How many tracks one sidechain can listen to at once; what they make is summed into its key.
+pub const KEY_SOURCES: usize = 3;
+/// A track's sidechains: each is a key (up to [`KEY_SOURCES`] tracks, summed) that any of its
+/// compressors and gates can hear. The fixed chain's compressor hears sidechain 0 and its gate
+/// sidechain 1 ([`crate::Command::SetSidechain`]); a free chain's compressor or gate names the
+/// one it hears in its settings (`chain::KEY_FLOAT`), so each device can have its own.
+pub const SIDECHAINS: usize = 4;
+/// A track's sidechain slots: sidechain `d`, source `j` is slot `d * KEY_SOURCES + j`.
+pub const KEYS: usize = SIDECHAINS * KEY_SOURCES;
+/// A track's sidechain inputs, by slot (see [`KEYS`]).
+pub type Keys = [Option<usize>; KEYS];
+/// Everything a track hears from other tracks, for the order: its sidechain keys, its Audio
+/// From (when that track runs first) and its MIDI From.
+pub const HEARS: usize = KEYS + 2;
+pub type Hears = [Option<usize>; HEARS];
+/// Where a track's sound and its MIDI go: its group (or none: the master), and its MIDI To.
+pub type Feeds = [Option<usize>; 2];
+/// The most tracks one track hears MIDI from: its MIDI From and the tracks whose MIDI To is it.
+pub const MIDI_INS: usize = 4;
+/// Room for each track's MIDI as another track hears it, per block.
+pub const MIDI_ROOM: usize = 256;
+
+/// Left and right of one block.
+pub type Stereo<'a> = (&'a [f32], &'a [f32]);
+
+/// Where on a track another track listens (Audio From, a sidechain), as in Live: before its
+/// devices (`PreFx`: its clips, instrument or input), after them (`PostFx`, before its fader
+/// and mute), or as it leaves (`PostMixer`: after the fader, pan, mute and solo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tap {
+    PreFx,
+    PostFx,
+    #[default]
+    PostMixer,
+}
+
+/// The three taps.
+pub const TAPS: usize = 3;
+
+impl Tap {
+    pub fn index(self) -> usize {
+        self as usize
+    }
+    /// 0 pre FX, 1 post FX, 2 post mixer; anything else post mixer.
+    pub fn from_code(code: u32) -> Tap {
+        match code {
+            0 => Tap::PreFx,
+            1 => Tap::PostFx,
+            _ => Tap::PostMixer,
+        }
+    }
+}
+
+/// What a track records and monitors in place of the interface's input: another track (a
+/// group, or a return), or the master (resampling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Lane(usize),
+    Master,
+}
+
+/// A track's side of the crossfader: A fades out as it moves to B, and B as it moves to A.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    A,
+    B,
+}
+
+/// The gain the crossfader at `pos` (-1 all A, 0 the middle, 1 all B) gives a track on
+/// `side`. Both sides play at full level in the middle; each fades out with an equal-power
+/// (quarter-cosine) curve over the far half, as a DJ mixer's constant curve does.
+pub fn crossfade_gain(side: Option<Side>, pos: f32) -> f32 {
+    let p = pos.clamp(-1.0, 1.0);
+    let away = match side {
+        None => return 1.0,
+        Some(Side::A) => p,
+        Some(Side::B) => -p,
+    };
+    if away <= 0.0 {
+        1.0
+    } else {
+        (away * std::f32::consts::FRAC_PI_2).cos().max(0.0)
+    }
+}
+
+/// The part of a block of `n` frames starting at timeline frame `from` that the punch-in
+/// (`start`) and punch-out (`end`) locators let a recording keep: (offset, frames), or `None`
+/// if none of it. Either locator may be off.
+pub fn punch_span(
+    from: u64,
+    n: usize,
+    start: Option<u64>,
+    end: Option<u64>,
+) -> Option<(usize, usize)> {
+    let a = start.map_or(from, |s| s.max(from));
+    let b = end.map_or(from + n as u64, |e| e.min(from + n as u64));
+    (b > a).then(|| ((a - from) as usize, (b - a) as usize))
+}
 
 /// Room for [`order`]'s working state, sized for `tracks` up front.
 pub struct OrderScratch {
     indeg: Vec<u32>,
-    /// For each track, where its list of keyed tracks starts in `keyed` (CSR, one past the
-    /// end at `tracks`).
+    /// For each track, where its list of listening tracks starts in `heard` (CSR, one past
+    /// the end at `tracks`).
     start: Vec<u32>,
-    keyed: Vec<u32>,
+    heard: Vec<u32>,
 }
 
 impl OrderScratch {
@@ -19,33 +115,29 @@ impl OrderScratch {
         OrderScratch {
             indeg: vec![0; tracks],
             start: vec![0; tracks + 1],
-            keyed: vec![0; tracks * 2],
+            heard: vec![0; tracks * HEARS],
         }
     }
 }
 
-/// Puts in `out` an order of the `outputs.len()` tracks in which each track comes after every
-/// track that feeds it (its group's children) and every track that keys it. False if there is
-/// no such order (a loop), and `out` is then incomplete. Linear in the number of tracks;
-/// `s` and `out` need room for every track, so nothing here allocates.
-pub fn order(
-    outputs: &[Option<usize>],
-    keys: &[Keys],
-    s: &mut OrderScratch,
-    out: &mut Vec<usize>,
-) -> bool {
-    let n = outputs.len();
-    let (indeg, start, keyed) = (&mut s.indeg, &mut s.start, &mut s.keyed);
+/// Puts in `out` an order of the `feeds.len()` tracks in which each track comes after every
+/// track that feeds it (its group's children, the tracks whose MIDI goes to it) and every
+/// track it hears (its sidechains' sources, its Audio and MIDI From). False if there is no
+/// such order (a loop), and `out` is then incomplete. Linear in the number of tracks; `s` and
+/// `out` need room for every track, so nothing here allocates.
+pub fn order(feeds: &[Feeds], hears: &[Hears], s: &mut OrderScratch, out: &mut Vec<usize>) -> bool {
+    let n = feeds.len();
+    let (indeg, start, heard) = (&mut s.indeg, &mut s.start, &mut s.heard);
     indeg[..n].fill(0);
     start[..=n].fill(0);
     for t in 0..n {
-        if let Some(g) = outputs[t] {
+        for &g in feeds[t].iter().flatten() {
             if g >= n {
                 return false;
             }
             indeg[g] += 1;
         }
-        for &k in keys[t].iter().flatten() {
+        for &k in hears[t].iter().flatten() {
             if k >= n {
                 return false;
             }
@@ -57,9 +149,9 @@ pub fn order(
         start[v + 1] += start[v];
     }
     // Fill each source's list, using `start[v]` as a cursor, then shift the starts back.
-    for (t, ks) in keys.iter().enumerate().take(n) {
+    for (t, ks) in hears.iter().enumerate().take(n) {
         for &k in ks.iter().flatten() {
-            keyed[start[k] as usize] = t as u32;
+            heard[start[k] as usize] = t as u32;
             start[k] += 1;
         }
     }
@@ -73,13 +165,13 @@ pub fn order(
     while i < out.len() {
         let v = out[i];
         i += 1;
-        if let Some(g) = outputs[v] {
+        for &g in feeds[v].iter().flatten() {
             indeg[g] -= 1;
             if indeg[g] == 0 {
                 out.push(g);
             }
         }
-        for &t in &keyed[start[v] as usize..start[v + 1] as usize] {
+        for &t in &heard[start[v] as usize..start[v + 1] as usize] {
             let t = t as usize;
             indeg[t] -= 1;
             if indeg[t] == 0 {
@@ -117,31 +209,57 @@ pub fn solo_reaches(t: usize, outputs: &[Option<usize>], solo: &[bool]) -> bool 
 pub(crate) struct Routing {
     pub outputs: Vec<Option<usize>>,
     pub keys: Vec<Keys>,
+    /// Per track and sidechain slot: where on its source the key listens.
+    pub key_tap: Vec<[Tap; KEYS]>,
+    /// Per track: what it records and monitors in place of the interface's input (Audio From).
+    pub from: Vec<Option<(Source, Tap)>>,
+    /// Per track: the track whose MIDI it plays (MIDI From), and the track its MIDI goes to in
+    /// place of its own instrument (MIDI To).
+    pub midi_from: Vec<Option<usize>>,
+    pub midi_to: Vec<Option<usize>>,
+    /// Per track: every track it hears MIDI from (both of the above, made by `reorder`).
+    pub midi_ins: Vec<[Option<usize>; MIDI_INS]>,
+    /// Per track: its crossfader side, and where the crossfader is.
+    pub side: Vec<Option<Side>>,
+    pub crossfader: f32,
     /// Tracks in the order they run, then the returns.
     pub order: Vec<usize>,
     scratch: Vec<usize>,
     graph: OrderScratch,
+    feeds: Vec<Feeds>,
+    hears: Vec<Hears>,
     /// How many of them are tracks; the rest are returns.
     pub tracks: usize,
     /// How many tracks feed each track (a group has some).
     pub children: Vec<u32>,
-    /// Per track and device: whether its sidechain listens before its source's fader (and
-    /// mute), not after.
-    pub pre: Vec<[bool; 2]>,
-    /// How many sidechains listen to each track after its fader, and before it.
-    pub keyed: Vec<u32>,
-    pub keyed_pre: Vec<u32>,
+    /// How many tracks listen to each track at each tap (sidechains and Audio From), and to
+    /// its MIDI.
+    pub heard: Vec<[u32; TAPS]>,
+    pub midi_heard: Vec<u32>,
+    /// Per return, then the master (index `returns`): which taps a track listens to. Those
+    /// run after the tracks, so a track hears what they made in the block before.
+    pub late_heard: Vec<[bool; TAPS]>,
     /// Per track and channel, max_block frames: what its children (or, for a return, its
     /// sends) add up to.
     pub bus: Vec<f32>,
-    /// Per track and channel: its sound as it leaves (after its fader), for the tracks it keys.
-    pub taps: Vec<f32>,
-    /// The same, after its devices but before its fader and mute.
-    pub taps_pre: Vec<f32>,
-    /// This block: whether the track's bus got anything, and whether its tap was written.
+    /// Per tap, track and channel: its sound at that tap, for the tracks that listen to it.
+    taps: [Vec<f32>; TAPS],
+    /// The returns' and the master's taps from the last block (late sources), by
+    /// `late_slot`, with whether each was written then.
+    late: Vec<f32>,
+    pub late_ok: Vec<bool>,
+    /// Where the last block started on the timeline, how long it was, and whether it rolled:
+    /// what a recording of a late source places its audio by.
+    pub last_from: u64,
+    pub last_n: usize,
+    pub last_rolled: bool,
+    /// Per track, the MIDI it played this block (after its MIDI effects), for the tracks that
+    /// hear it, and whether it was made this block.
+    pub midi_out: Vec<Vec<crate::NoteEvent>>,
+    pub midi_made: Vec<bool>,
+    /// This block: whether the track's bus got anything, and whether each tap was written.
     pub fed: Vec<bool>,
-    pub tapped: Vec<bool>,
-    pub tapped_pre: Vec<bool>,
+    tapped: [Vec<bool>; TAPS],
     /// Whether each track may sound under the current solos (recomputed when solos change),
     /// and whether its sends may: soloing only returns leaves the tracks feeding them.
     pub solo_ok: Vec<bool>,
@@ -163,8 +281,9 @@ pub(crate) struct Routing {
     pub rsend: Vec<[bool; crate::RETURNS]>,
     /// How long each track's sends wait so they all reach the returns together.
     pub sdelay: Vec<u32>,
-    /// How long each track's sidechain keys wait so they line up with what it hears.
-    pub kdelay: Vec<[u32; 2]>,
+    /// How long each track's sidechain keys (per device) wait so they line up with what it
+    /// hears: for the latest of a key's sources.
+    pub kdelay: Vec<[u32; SIDECHAINS]>,
     /// Per return: how long the tracks' sends wait at its input (to meet earlier returns'
     /// sends), and how long its own send to each later return waits.
     pub in_delay: Vec<u32>,
@@ -174,23 +293,38 @@ pub(crate) struct Routing {
 impl Routing {
     pub fn new(tracks: usize, returns: usize, max_block: usize) -> Self {
         let all = tracks + returns;
+        let tap_buf = || vec![0.0; all * 2 * max_block];
         let mut r = Routing {
             outputs: vec![None; all],
-            keys: vec![[None; 2]; all],
+            keys: vec![[None; KEYS]; all],
+            key_tap: vec![[Tap::PostMixer; KEYS]; all],
+            from: vec![None; all],
+            midi_from: vec![None; all],
+            midi_to: vec![None; all],
+            midi_ins: vec![[None; MIDI_INS]; all],
+            side: vec![None; all],
+            crossfader: 0.0,
             order: Vec::with_capacity(all),
             scratch: Vec::with_capacity(all),
             graph: OrderScratch::new(all),
+            feeds: vec![[None; 2]; all],
+            hears: vec![[None; HEARS]; all],
             tracks,
             children: vec![0; all],
-            pre: vec![[false; 2]; all],
-            keyed: vec![0; all],
-            keyed_pre: vec![0; all],
-            bus: vec![0.0; all * 2 * max_block],
-            taps: vec![0.0; all * 2 * max_block],
-            taps_pre: vec![0.0; all * 2 * max_block],
+            heard: vec![[0; TAPS]; all],
+            midi_heard: vec![0; all],
+            late_heard: vec![[false; TAPS]; returns + 1],
+            bus: tap_buf(),
+            taps: [tap_buf(), tap_buf(), tap_buf()],
+            late: vec![0.0; (returns + 1) * TAPS * 2 * max_block],
+            late_ok: vec![false; (returns + 1) * TAPS],
+            last_from: 0,
+            last_n: 0,
+            last_rolled: false,
+            midi_out: (0..all).map(|_| Vec::with_capacity(MIDI_ROOM)).collect(),
+            midi_made: vec![false; all],
             fed: vec![false; all],
-            tapped: vec![false; all],
-            tapped_pre: vec![false; all],
+            tapped: [vec![false; all], vec![false; all], vec![false; all]],
             solo_ok: vec![true; all],
             send_ok: vec![true; all],
             soloed: vec![false; all],
@@ -205,7 +339,7 @@ impl Routing {
             arrive: vec![0; all],
             rsend: vec![[false; crate::RETURNS]; returns],
             sdelay: vec![0; all],
-            kdelay: vec![[0; 2]; all],
+            kdelay: vec![[0; SIDECHAINS]; all],
             in_delay: vec![0; returns],
             pair: vec![[0; crate::RETURNS]; returns],
         };
@@ -217,9 +351,19 @@ impl Routing {
         self.outputs.len() - self.tracks
     }
 
-    /// Whether `to` hears `from` (at any depth): following what `from` feeds (its group) and
-    /// what it keys. A new edge `a -> b` makes a loop exactly when `reaches(b, a)`. Visits only
-    /// what lies downstream of `from`; never allocates.
+    /// The track a track's Audio From hears in the same block (a track or group, which runs
+    /// first), if that is what it hears.
+    fn early_from(&self, t: usize) -> Option<usize> {
+        match self.from[t] {
+            Some((Source::Lane(s), _)) if s < self.tracks => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Whether `to` hears `from` (at any depth): following what `from` feeds (its group, its
+    /// MIDI To) and the tracks that listen to it (sidechains, Audio and MIDI From). A new edge
+    /// `a -> b` makes a loop exactly when `reaches(b, a)`. Visits only what lies downstream of
+    /// `from`; never allocates.
     pub fn reaches(&mut self, from: usize, to: usize) -> bool {
         let n = self.outputs.len();
         if from >= n || to >= n {
@@ -233,20 +377,30 @@ impl Routing {
             if v == to {
                 return true;
             }
-            if let Some(g) = self.outputs[v] {
+            for g in [self.outputs[v], self.midi_to[v]].into_iter().flatten() {
                 if g < n && !self.seen[g] {
                     self.seen[g] = true;
                     self.stack.push(g);
                 }
             }
             for t in 0..n {
-                if !self.seen[t] && self.keys[t].contains(&Some(v)) {
+                let hears = self.keys[t].contains(&Some(v))
+                    || self.midi_from[t] == Some(v)
+                    || self.early_from(t) == Some(v);
+                if !self.seen[t] && hears {
                     self.seen[t] = true;
                     self.stack.push(t);
                 }
             }
         }
         false
+    }
+
+    /// How many tracks would hear `d`'s MIDI with `midi_from` and `midi_to` as they are.
+    pub fn midi_sources(&self, d: usize) -> usize {
+        let n = self.outputs.len();
+        self.midi_from[d].is_some() as usize
+            + (0..n).filter(|&t| self.midi_to[t] == Some(d)).count()
     }
 
     /// Plug-in delay compensation, after a change to the order, to a track's own latency
@@ -291,10 +445,16 @@ impl Routing {
             let meet = self.outputs[v].map_or(master, |g| self.arrive[g]);
             self.comp[v] = meet - out;
             self.sdelay[v] = sends - out;
-            for d in 0..2 {
-                self.kdelay[v][d] = self.keys[v][d].map_or(0, |s| {
-                    self.arrive[v].saturating_sub(self.arrive[s] + self.own[s])
-                });
+            for d in 0..SIDECHAINS {
+                let mut late = 0;
+                for j in 0..KEY_SOURCES {
+                    let k = d * KEY_SOURCES + j;
+                    if let Some(s) = self.keys[v][k] {
+                        let heard = self.lateness(s, self.key_tap[v][k]);
+                        late = late.max(self.arrive[v].saturating_sub(heard));
+                    }
+                }
+                self.kdelay[v][d] = late;
             }
         }
         for r in 0..self.returns() {
@@ -311,13 +471,28 @@ impl Routing {
         self.latency = master;
     }
 
-    /// Recomputes the order after a change to `outputs` or `keys`; false (and nothing changed
-    /// but those) if the change made a loop.
+    /// How late (frames, for the plug-ins' delays) track `s`'s sound is at a tap, against the
+    /// timeline: what reaches it, plus its own plug-ins after its devices.
+    pub fn lateness(&self, s: usize, tap: Tap) -> u32 {
+        let own = if tap == Tap::PreFx { 0 } else { self.own[s] };
+        self.arrive[s] + own
+    }
+
+    /// Recomputes the order after a change to the routes; false (and nothing changed but
+    /// those) if the change made a loop.
     pub fn reorder(&mut self) -> bool {
         let t = self.tracks;
+        for v in 0..t {
+            self.feeds[v] = [self.outputs[v], self.midi_to[v]];
+            let mut h = [None; HEARS];
+            h[..KEYS].copy_from_slice(&self.keys[v]);
+            h[KEYS] = self.early_from(v);
+            h[KEYS + 1] = self.midi_from[v];
+            self.hears[v] = h;
+        }
         if !order(
-            &self.outputs[..t],
-            &self.keys[..t],
+            &self.feeds[..t],
+            &self.hears[..t],
             &mut self.graph,
             &mut self.scratch,
         ) {
@@ -327,20 +502,41 @@ impl Routing {
         self.scratch.extend(t..self.outputs.len());
         std::mem::swap(&mut self.order, &mut self.scratch);
         self.children.fill(0);
-        self.keyed.fill(0);
-        self.keyed_pre.fill(0);
-        for t in 0..self.outputs.len() {
-            if let Some(g) = self.outputs[t] {
+        self.heard.fill([0; TAPS]);
+        self.midi_heard.fill(0);
+        self.late_heard.fill([false; TAPS]);
+        self.midi_ins.fill([None; MIDI_INS]);
+        let returns = self.returns();
+        for v in 0..self.outputs.len() {
+            if let Some(g) = self.outputs[v] {
                 self.children[g] += 1;
             }
-            for (d, k) in self.keys[t].iter().enumerate() {
-                if let Some(k) = *k {
-                    if self.pre[t][d] {
-                        self.keyed_pre[k] += 1;
-                    } else {
-                        self.keyed[k] += 1;
-                    }
+            for (k, src) in self.keys[v].iter().enumerate() {
+                if let Some(s) = *src {
+                    self.heard[s][self.key_tap[v][k].index()] += 1;
                 }
+            }
+            match self.from[v] {
+                Some((Source::Lane(s), tap)) if s < t => self.heard[s][tap.index()] += 1,
+                Some((Source::Lane(s), tap)) if s - t < returns => {
+                    self.late_heard[s - t][tap.index()] = true
+                }
+                Some((Source::Master, _)) => {
+                    self.late_heard[returns][Tap::PostMixer.index()] = true
+                }
+                _ => {}
+            }
+            let mut add = |d: usize, s: usize, heard: &mut Vec<u32>| {
+                if let Some(slot) = self.midi_ins[d].iter_mut().find(|x| x.is_none()) {
+                    *slot = Some(s);
+                    heard[s] += 1;
+                }
+            };
+            if let Some(s) = self.midi_from[v] {
+                add(v, s, &mut self.midi_heard);
+            }
+            if let Some(d) = self.midi_to[v] {
+                add(d, v, &mut self.midi_heard);
             }
         }
         true
@@ -406,37 +602,142 @@ impl Routing {
         (t * 2 + c) * self.max_block
     }
 
-    /// Track t's tap (before its fader if `pre`), both channels, n frames; silence if it
-    /// wasn't written this block.
-    pub fn tap(&self, t: usize, n: usize, pre: bool) -> (&[f32], &[f32]) {
-        let written = if pre {
-            self.tapped_pre[t]
-        } else {
-            self.tapped[t]
+    /// Clears what the last block wrote: the buses, taps and MIDI count as unwritten.
+    pub fn begin_block(&mut self) {
+        self.fed.fill(false);
+        for t in &mut self.tapped {
+            t.fill(false);
+        }
+        self.midi_made.fill(false);
+    }
+
+    /// Whether track t's tap is listened to this block: by a track, or (a return's) by a
+    /// track in the next block.
+    pub fn wants(&self, t: usize, tap: Tap) -> bool {
+        self.heard[t][tap.index()] > 0
+            || t.checked_sub(self.tracks)
+                .is_some_and(|r| self.late_heard[r][tap.index()])
+    }
+
+    /// Keeps return t's tap (just written) for the tracks that hear it next block; nothing for
+    /// a track.
+    pub fn keep_late_tap(&mut self, t: usize, n: usize, tap: Tap) {
+        let Some(r) = t.checked_sub(self.tracks) else {
+            return;
         };
-        if !written {
+        let k = tap.index();
+        if !self.late_heard[r][k] || !self.tapped[k][t] {
+            return;
+        }
+        let m = self.max_block;
+        let a = self.at(t, 0);
+        let slot = self.late_slot(r, tap) * 2 * m;
+        let n = n.min(m);
+        for c in 0..2 {
+            let (src, dst) = (a + c * m, slot + c * m);
+            self.late[dst..dst + n].copy_from_slice(&self.taps[k][src..src + n]);
+            self.late[dst + n..dst + m].fill(0.0);
+        }
+        let ok = self.late_slot(r, tap);
+        self.late_ok[ok] = true;
+    }
+
+    /// Whether anything listens to track t before its fader (it then runs while muted).
+    pub fn heard_before_fader(&self, t: usize) -> bool {
+        self.heard[t][Tap::PreFx.index()] + self.heard[t][Tap::PostFx.index()] > 0
+    }
+
+    /// Track t's tap, both channels, n frames; silence if it wasn't written this block.
+    pub fn tap(&self, t: usize, n: usize, tap: Tap) -> (&[f32], &[f32]) {
+        let k = tap.index();
+        if !self.tapped[k][t] {
             return (&self.zeros[..n], &self.zeros[..n]);
         }
         let a = self.at(t, 0);
         let m = self.max_block;
-        let taps = if pre { &self.taps_pre } else { &self.taps };
-        (&taps[a..a + n], &taps[a + m..a + m + n])
+        (&self.taps[k][a..a + n], &self.taps[k][a + m..a + m + n])
     }
 
     /// Writes track t's tap from l and r.
-    pub fn set_tap(&mut self, t: usize, l: &[f32], r: &[f32], pre: bool) {
+    pub fn set_tap(&mut self, t: usize, l: &[f32], r: &[f32], tap: Tap) {
+        let (tl, tr) = self.tap_mut(t, l.len(), tap);
+        tl.copy_from_slice(l);
+        tr.copy_from_slice(r);
+    }
+
+    /// Track t's tap to write, n frames; counted as written.
+    pub fn tap_mut(&mut self, t: usize, n: usize, tap: Tap) -> (&mut [f32], &mut [f32]) {
         let a = self.at(t, 0);
         let m = self.max_block;
-        let n = l.len();
-        let taps = if pre {
-            self.tapped_pre[t] = true;
-            &mut self.taps_pre
-        } else {
-            self.tapped[t] = true;
-            &mut self.taps
-        };
-        taps[a..a + n].copy_from_slice(l);
-        taps[a + m..a + m + n].copy_from_slice(r);
+        let k = tap.index();
+        self.tapped[k][t] = true;
+        let (l, r) = self.taps[k][a..a + 2 * m].split_at_mut(m);
+        (&mut l[..n], &mut r[..n])
+    }
+
+    /// Where a late source's tap (return `src`, or the master at `src == returns`) is kept.
+    fn late_slot(&self, src: usize, tap: Tap) -> usize {
+        src * TAPS + tap.index()
+    }
+
+    /// Keeps a return's (or, at `src == returns`, the master's) tap for the next block, if a
+    /// track listens to it there.
+    pub fn keep_late(&mut self, src: usize, tap: Tap, l: &[f32], r: &[f32]) {
+        if !self.late_heard[src][tap.index()] {
+            return;
+        }
+        let k = self.late_slot(src, tap);
+        let m = self.max_block;
+        let n = l.len().min(m);
+        let a = k * 2 * m;
+        self.late[a..a + n].copy_from_slice(&l[..n]);
+        self.late[a + m..a + m + n].copy_from_slice(&r[..n]);
+        self.late[a + n..a + m].fill(0.0);
+        self.late[a + m + n..a + 2 * m].fill(0.0);
+        self.late_ok[k] = true;
+    }
+
+    /// Marks every return's kept taps as not written: called once all the tracks have heard
+    /// them, before the returns run again.
+    pub fn forget_late_returns(&mut self) {
+        let r = self.returns();
+        self.late_ok[..r * TAPS].fill(false);
+    }
+
+    /// A late source's tap as the last block left it, n frames (silence if it wasn't written).
+    pub fn late(&self, src: usize, tap: Tap, n: usize) -> (&[f32], &[f32]) {
+        let k = self.late_slot(src, tap);
+        if !self.late_ok[k] {
+            return (&self.zeros[..n], &self.zeros[..n]);
+        }
+        let m = self.max_block;
+        let a = k * 2 * m;
+        (&self.late[a..a + n], &self.late[a + m..a + m + n])
+    }
+
+    /// What track t hears from its Audio From this block, n frames, with whether it is from
+    /// the last block (a return or the master), or `None` if it has none.
+    pub fn source(&self, t: usize, n: usize) -> Option<(Stereo<'_>, bool)> {
+        let (src, tap) = self.from[t]?;
+        Some(match src {
+            Source::Lane(s) if s < self.tracks => (self.tap(s, n, tap), false),
+            Source::Lane(s) => (self.late(s - self.tracks, tap, n), true),
+            Source::Master => (self.late(self.returns(), Tap::PostMixer, n), true),
+        })
+    }
+
+    /// How late track t's Audio From is against the timeline (frames), for a recording of it.
+    pub fn source_lateness(&self, t: usize) -> u32 {
+        match self.from[t] {
+            Some((Source::Lane(s), tap)) => self.lateness(s, tap),
+            Some((Source::Master, _)) => self.latency,
+            None => 0,
+        }
+    }
+
+    /// The crossfader's gain on track t.
+    pub fn crossfade(&self, t: usize) -> f32 {
+        crossfade_gain(self.side[t], self.crossfader)
     }
 
     /// Track t's bus, both channels, n frames.
@@ -458,19 +759,35 @@ impl Routing {
         (l, r)
     }
 
-    /// Track t's tap to write (before its fader if `pre`), n frames; counted as written.
-    pub fn tap_mut(&mut self, t: usize, n: usize, pre: bool) -> (&mut [f32], &mut [f32]) {
-        let a = self.at(t, 0);
-        let m = self.max_block;
-        let taps = if pre {
-            self.tapped_pre[t] = true;
-            &mut self.taps_pre
-        } else {
-            self.tapped[t] = true;
-            &mut self.taps
-        };
-        let (l, r) = taps[a..a + 2 * m].split_at_mut(m);
-        (&mut l[..n], &mut r[..n])
+    /// Hands track t's MIDI for this block to the tracks that hear it, if any do.
+    pub fn give_midi(&mut self, t: usize, events: &[crate::NoteEvent]) {
+        if self.midi_heard[t] == 0 {
+            return;
+        }
+        let out = &mut self.midi_out[t];
+        out.clear();
+        let room = out.capacity();
+        out.extend_from_slice(&events[..events.len().min(room)]);
+        self.midi_made[t] = true;
+    }
+
+    /// Adds to `events` the MIDI track t hears from other tracks this block: all of it while
+    /// it listens (`listening`), and otherwise only note-offs, so nothing hangs. Up to the
+    /// capacity of `events`.
+    pub fn take_midi(&self, t: usize, listening: bool, events: &mut Vec<crate::NoteEvent>) {
+        for s in self.midi_ins[t].iter().flatten() {
+            if !self.midi_made[*s] {
+                continue;
+            }
+            for e in &self.midi_out[*s] {
+                if events.len() == events.capacity() {
+                    return;
+                }
+                if listening || (e.is_note() && !e.on) {
+                    events.push(*e);
+                }
+            }
+        }
     }
 }
 
@@ -478,10 +795,29 @@ impl Routing {
 mod tests {
     use super::*;
 
-    fn ordered(outputs: &[Option<usize>], keys: &[Keys]) -> Option<Vec<usize>> {
+    /// Two sidechain keys per track (the compressor's first source and the gate's).
+    type Two = [Option<usize>; 2];
+
+    fn keys_of(k: Two) -> Keys {
+        let mut out = [None; KEYS];
+        out[0] = k[0];
+        out[KEY_SOURCES] = k[1];
+        out
+    }
+
+    fn ordered(outputs: &[Option<usize>], keys: &[Two]) -> Option<Vec<usize>> {
+        let feeds: Vec<Feeds> = outputs.iter().map(|&o| [o, None]).collect();
+        let hears: Vec<Hears> = keys
+            .iter()
+            .map(|k| {
+                let mut h = [None; HEARS];
+                h[..KEYS].copy_from_slice(&keys_of(*k));
+                h
+            })
+            .collect();
         let mut s = OrderScratch::new(outputs.len());
         let mut out = Vec::with_capacity(outputs.len());
-        order(outputs, keys, &mut s, &mut out).then_some(out)
+        order(&feeds, &hears, &mut s, &mut out).then_some(out)
     }
 
     #[test]
@@ -540,7 +876,7 @@ mod tests {
             let n = 1 + rng(&mut seed) % 12;
             let pick = |seed: &mut u64| rng(seed).is_multiple_of(3).then(|| rng(seed) % n);
             let outputs: Vec<_> = (0..n).map(|_| pick(&mut seed)).collect();
-            let keys: Vec<Keys> = (0..n).map(|_| [pick(&mut seed), pick(&mut seed)]).collect();
+            let keys: Vec<Two> = (0..n).map(|_| [pick(&mut seed), pick(&mut seed)]).collect();
             if let Some(o) = ordered(&outputs, &keys) {
                 let at = |t: usize| o.iter().position(|&x| x == t).unwrap();
                 for t in 0..n {
@@ -553,7 +889,9 @@ mod tests {
                 }
                 let mut r = Routing::new(n, 0, 4);
                 r.outputs.copy_from_slice(&outputs);
-                r.keys.copy_from_slice(&keys);
+                for (t, k) in keys.iter().enumerate() {
+                    r.keys[t] = keys_of(*k);
+                }
                 assert!(r.reorder());
                 let solo: Vec<bool> = (0..n).map(|_| rng(&mut seed).is_multiple_of(4)).collect();
                 r.update_solo(|t| solo[t]);
@@ -633,18 +971,17 @@ mod tests {
         assert_eq!(r.latency, 155);
         assert_eq!(r.comp, [0, 105, 5, 0]);
         // A sidechain on the group keyed by track 0 waits until the group hears its input.
-        r.keys[1] = [Some(0), None];
+        r.keys[1] = keys_of([Some(0), None]);
         r.compensate();
-        assert_eq!(r.kdelay[1], [0, 0]);
+        assert_eq!(r.kdelay[1], [0; SIDECHAINS]);
         r.own[0] = 0;
         r.outputs[0] = None;
-        r.keys[1] = [None, None];
-        r.keys[0] = [Some(1), None];
+        r.keys[1] = [None; KEYS];
+        r.keys[0] = keys_of([Some(1), None]);
         assert!(r.reorder());
         r.compensate();
         assert_eq!(
-            r.kdelay[0],
-            [0, 0],
+            r.kdelay[0], [0; SIDECHAINS],
             "a plain track hears its key as soon as it is made"
         );
     }

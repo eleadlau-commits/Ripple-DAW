@@ -17,6 +17,19 @@ function h(tag, cls, text) {
   return e;
 }
 
+// A small select of [value, text] choices (values compared as JSON), or plain text when there is
+// nothing to choose.
+function ioSelect(choices, value, onChange, title) {
+  const sel = h('select');
+  const key = JSON.stringify(value ?? null);
+  choices.forEach(([v, text], i) => { const op = new Option(text, String(i)); op.selected = JSON.stringify(v ?? null) === key; sel.append(op); });
+  sel.onpointerdown = stop;
+  sel.onkeydown = stop;
+  sel.onchange = () => { onChange(choices[Number(sel.value)][0]); sel.blur(); };
+  sel.title = title;
+  return sel;
+}
+
 const sendShort = (db) => (db <= -70 ? '-inf' : db.toFixed(1));
 const stop = (e) => e.stopPropagation();
 // A fader's or send's dB as the gain automation writes (the bottom is silence).
@@ -107,8 +120,17 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     // Input and output.
     const io = h('div', 'strip-io');
     const inRow = h('label', 'io');
-    inRow.append(h('small', null, 'In'), h('span', 'io-val', o.input));
-    inRow.title = o.inputTitle || o.input;
+    inRow.append(h('small', null, 'In'));
+    if (o.inputs) {
+      inRow.append(ioSelect(o.inputs, o.inputValue, o.setInput, o.inputTitle));
+      inRow.classList.add('io-in');
+    } else {
+      inRow.append(h('span', 'io-val', o.input));
+      inRow.title = o.inputTitle || o.input;
+    }
+    // Where on the track it listens: Pre FX, Post FX or Post Mixer (Audio From a track).
+    const tapRow = o.taps ? h('label', 'io io-tap') : null;
+    if (tapRow) tapRow.append(h('small', null, ''), ioSelect(o.taps, o.tap, o.setTap, 'Where on that track it listens: before its devices, after them, or after its fader'));
     const outRow = h('label', 'io');
     outRow.append(h('small', null, 'Out'));
     if (o.outputs?.length > 1 || (o.outputs && o.output != null)) {
@@ -122,7 +144,13 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     } else {
       outRow.append(h('span', 'io-val', o.outputText || 'Master'));
     }
-    io.append(inRow, outRow);
+    io.append(...[inRow, tapRow].filter(Boolean), outRow);
+    // MIDI To: an instrument track's notes go to another track's instrument instead.
+    if (o.midiTos) {
+      const row = h('label', 'io io-midito');
+      row.append(h('small', null, 'To'), ioSelect(o.midiTos, o.midiTo, o.setMidiTo, 'MIDI To: where its notes go (its own instrument, or another instrument track while that is armed)'));
+      io.append(row);
+    }
     s.append(io);
 
     // Sends: a row per return, so the rows line up across strips.
@@ -207,16 +235,55 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       }
     }
     s.append(btns);
+    // The crossfader assignment, as Live's A and B buttons.
+    if (o.setSide) {
+      const xf = h('div', 'strip-xf');
+      for (const side of L.XFADE_SIDES) {
+        const b = h('button', `xf${o.side === side ? ' on' : ''}`, side);
+        b.title = o.side === side ? `On the crossfader's ${side} side (click: neither)` : `Put it on the crossfader's ${side} side`;
+        b.onpointerdown = stop;
+        b.onclick = () => o.setSide(o.side === side ? null : side);
+        xf.append(b);
+      }
+      s.append(xf);
+    }
+    // The master's crossfader.
+    if (o.crossfader != null) {
+      const xf = h('div', 'strip-xfader');
+      const range = h('input');
+      Object.assign(range, { type: 'range', min: '-1', max: '1', step: '0.01', value: String(o.crossfader) });
+      range.title = 'Crossfader: tracks on A fade out towards B, and B towards A (double-click: the middle)';
+      range.dataset.map = 'master:crossfader';
+      range.onpointerdown = stop;
+      range.oninput = () => o.liveCrossfader(Number(range.value));
+      range.onchange = () => o.setCrossfader(Number(range.value));
+      range.ondblclick = () => { range.value = '0'; o.setCrossfader(0); };
+      xf.append(h('small', null, 'A'), range, h('small', null, 'B'));
+      s.append(xf);
+    }
     strips.push({ el: s, bars: f.bars, place: f.place, vol, arm, lane: o.lane, sel: o.selKey, peak: o.peak, gainAuto: o.gainAuto });
     return s;
   }
 
   function trackStrip(t, returns, hidden) {
     const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && L.canRoute(ui.tracks, t.lane, { output: g.lane }));
+    const others = ui.tracks.filter((x) => x.lane !== t.lane);
+    const name = (x) => `${x.lane + 1} ${x.name}`;
+    const audioFroms = [[null, 'Audio in'], ...others.filter((x) => L.canRoute(ui.tracks, t.lane, { input: { from: x.lane } })).map((x) => [x.lane, name(x)]), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling']];
+    const midiFroms = [[null, 'All ins'], ...others.filter((x) => x.instrument && L.canRoute(ui.tracks, t.lane, { midiFrom: x.lane })).map((x) => [x.lane, name(x)])];
+    const midiTos = [[null, 'Own instrument'], ...others.filter((x) => x.instrument && L.canRoute(ui.tracks, t.lane, { midiTo: x.lane })).map((x) => [x.lane, name(x)])];
+    const set = (label, c) => change(label, (w, r) => L.setTrack(w, r, t.lane, c));
     const s = strip(t.group ? 'group' : 'track', {
       name: t.name, color: t.color, lane: t.lane, number: t.lane + 1,
-      input: t.group ? 'Its tracks' : t.instrument ? 'MIDI' : 'Audio in',
-      inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'Notes from every MIDI input and the computer keyboard, when armed' : 'The audio interface’s input, when armed',
+      input: 'Its tracks',
+      inputs: t.group ? null : t.instrument ? midiFroms : audioFroms,
+      inputValue: t.instrument ? t.midiFrom : t.input.from,
+      setInput: t.instrument ? (v) => set('MIDI From', { midiFrom: v }) : (v) => set('Audio From', { input: { from: v } }),
+      taps: !t.group && !t.instrument && t.input.from != null && t.input.from !== 'master' ? L.TAPS : null,
+      tap: t.input.tap, setTap: (tap) => set('Audio From tap', { input: { tap } }),
+      midiTos: t.instrument ? midiTos : null, midiTo: t.midiTo, setMidiTo: (v) => set('MIDI To', { midiTo: v }),
+      side: t.xfade, setSide: (xfade) => set('Crossfade assign', { xfade }),
+      inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'MIDI From: every MIDI input and the computer keyboard when armed, or another track’s notes too' : 'Audio From: the audio interface’s input, another track (at a tap), a return, or the master (Resampling); heard when armed',
       outputs: [[null, 'Master'], ...groups.map((g) => [g.lane, g.name])], output: t.output,
       setOutput: (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, { output: v })),
       returns, sends: t.sends, sendsPre: t.sendsPre,
@@ -249,6 +316,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       gain: r.gain, pan: r.pan, mute: r.mute, solo: r.solo,
       live: (c) => engine.track(r.lane, { ...r, ...c }),
       set: (c) => change(c.gain != null ? 'Return volume' : c.pan != null ? 'Return pan' : c.mute != null ? 'Mute return' : 'Solo return', (w, room) => L.setReturn(w, room, r.index, c)),
+      side: r.xfade, setSide: (xfade) => change('Crossfade assign', (w, room) => L.setReturn(w, room, r.index, { xfade })),
       select: () => actions.selectReturn(r.index), selKey: `r${r.index}`,
       peak: (st) => st.returns?.[r.index] || 0,
     });
@@ -261,6 +329,8 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       gain: m.gain, pan: null, mute: null,
       live: (c) => engine.master(c.gain),
       set: (c) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: c.gain })),
+      crossfader: m.crossfader, liveCrossfader: (v) => engine.crossfader(v),
+      setCrossfader: (crossfader) => change('Crossfader', (w, r) => L.setMaster(w, r, { crossfader })),
       select: () => actions.showMaster(), selKey: 'm',
       peak: (st, ch) => st.master?.[ch] || 0,
     });

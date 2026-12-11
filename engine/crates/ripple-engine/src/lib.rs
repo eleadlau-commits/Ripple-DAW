@@ -20,6 +20,7 @@
 pub mod bench;
 pub mod chain;
 pub mod clock;
+mod cue;
 pub mod devices;
 mod dsp;
 pub mod effects;
@@ -36,6 +37,7 @@ pub mod sampler;
 pub mod stretch;
 pub mod synth;
 pub mod taps;
+pub use routing::{Side, Source, Tap};
 pub use taps::Taps;
 pub mod wavetable;
 
@@ -852,6 +854,8 @@ pub enum Command {
     /// What a track's compressor or gate listens to: another track's sound as it leaves that
     /// track (after its fader), or with `pre` after its devices but before its fader and mute
     /// (so a muted "ghost" track can key), or its own (`None`). Refused if it would make a loop.
+    /// The first source of sidechain 0 (the compressor) or 1 (the gate): see
+    /// [`Command::SetSidechainSource`].
     SetSidechain {
         track: usize,
         device: devices::Device,
@@ -1098,6 +1102,59 @@ pub enum Command {
         param: Param,
         envelope: Option<Arc<Envelope>>,
     },
+    /// Source `index` (0..[`routing::KEY_SOURCES`]) of one of a track's sidechains (`key`,
+    /// 0..[`routing::SIDECHAINS`]): what the sources make at their taps is summed into the key,
+    /// which the compressors and gates that name it hear (the fixed chain's compressor key 0,
+    /// its gate key 1). Refused if it would make a loop.
+    SetSidechainSource {
+        track: usize,
+        key: usize,
+        index: usize,
+        source: Option<usize>,
+        tap: Tap,
+    },
+    /// Audio From: what a track records and monitors in place of the interface's input:
+    /// another track or group at one of its taps, a return (`RETURN_LANE + r`; heard a block
+    /// late, and the track's own sends stay off so nothing feeds back), or the master
+    /// ([`MASTER_TRACK`], resampling: recorded, not played on, so nothing feeds back); `None`
+    /// for the interface again. Refused if it would make a loop.
+    SetAudioFrom {
+        track: usize,
+        from: Option<(usize, Tap)>,
+    },
+    /// MIDI From: an instrument track also plays what another track's notes (its clips and its
+    /// live input, after its MIDI effects) while it listens (armed, or monitoring In). Refused
+    /// if it would make a loop, or a track would hear more than [`routing::MIDI_INS`] tracks.
+    SetMidiFrom {
+        track: usize,
+        from: Option<usize>,
+    },
+    /// MIDI To: a track's notes go to another track (heard there while it listens) in place of
+    /// its own instrument, which falls silent. Refused as [`Command::SetMidiFrom`].
+    SetMidiTo {
+        track: usize,
+        to: Option<usize>,
+    },
+    /// A track's (a group's, a return's) side of the crossfader, or none.
+    SetCrossfade {
+        track: usize,
+        side: Option<Side>,
+    },
+    /// Where the crossfader is: -1 all A, 0 the middle (both full), 1 all B.
+    SetCrossfader(f32),
+    /// The punch-in and punch-out locators (frames): armed tracks record only from `start`
+    /// and before `end`; either may be off.
+    SetPunch {
+        start: Option<u64>,
+        end: Option<u64>,
+    },
+    /// The cue bus: plays `sample` once from its start straight to the output, after the master
+    /// and its meters (a browser preview), at `gain`; `None` stops it. The one it held goes
+    /// back to the controller.
+    SetCue {
+        sample: Option<Arc<Sample>>,
+        gain: f32,
+    },
 }
 
 /// Sizes fixed when the engine is made. Nothing grows while audio runs.
@@ -1161,6 +1218,13 @@ pub struct Status {
     counting: AtomicU64,
     /// Recorded blocks lost because the record ring was full (collect wasn't called in time).
     record_dropped: AtomicU64,
+    /// Whether the cue bus is playing a preview.
+    cue: AtomicBool,
+    /// Where the transport is in beats (quarter notes from bar one) and the tempo there, as of
+    /// the last block, with the position they go with (f64 bits): for MIDI clock and Link.
+    beat: AtomicU64,
+    bpm: AtomicU64,
+    beat_at: AtomicU64,
     /// The master's glue compressor and limiter: deepest reduction since last read, dB.
     master_reduction: [AtomicU32; 2],
     /// Momentary, short-term and integrated loudness of the output, LUFS as f32 bits.
@@ -1211,6 +1275,10 @@ impl Status {
             recording: AtomicBool::new(false),
             counting: AtomicU64::new(0),
             record_dropped: AtomicU64::new(0),
+            cue: AtomicBool::new(false),
+            beat: AtomicU64::new(0),
+            bpm: AtomicU64::new(120f64.to_bits()),
+            beat_at: AtomicU64::new(0),
             master_reduction: [AtomicU32::new(0), AtomicU32::new(0)],
             loudness: [0, 1, 2].map(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
             scope: (0..master::SCOPE).map(|_| AtomicU32::new(0)).collect(),
@@ -1378,6 +1446,24 @@ impl Status {
         self.counting.load(Ordering::Relaxed)
     }
     /// Recorded blocks lost because the record ring was full. Should always be 0.
+    /// The timeline frame, beat (quarter notes from bar one) and tempo of the transport as of
+    /// the last block, read together.
+    pub fn beat(&self) -> (u64, f64, f64) {
+        loop {
+            let at = self.beat_at.load(Ordering::Acquire);
+            let beat = f64::from_bits(self.beat.load(Ordering::Acquire));
+            let bpm = f64::from_bits(self.bpm.load(Ordering::Acquire));
+            if at != u64::MAX && self.beat_at.load(Ordering::Acquire) == at {
+                return (at, beat, bpm);
+            }
+        }
+    }
+
+    /// Whether the cue bus is playing a preview ([`Command::SetCue`]).
+    pub fn cue_playing(&self) -> bool {
+        self.cue.load(Ordering::Relaxed)
+    }
+
     pub fn record_dropped(&self) -> u64 {
         self.record_dropped.load(Ordering::Relaxed)
     }
@@ -1390,11 +1476,15 @@ struct RecordChunk {
     track: usize,
     start: u64,
     frames: usize,
+    /// Recorded from inside the engine (Audio From): already in place, so the interface's
+    /// latency is not taken off.
+    internal: bool,
 }
 
 /// A recording in progress on the control side.
 struct Take {
     track: usize,
+    internal: bool,
     start: u64,
     left: Vec<f32>,
     right: Vec<f32>,
@@ -1404,6 +1494,40 @@ impl Take {
     fn end(&self) -> u64 {
         self.start + self.left.len() as u64
     }
+}
+
+/// Copies one block of a track's recording, starting at timeline frame `start`, into the record
+/// ring (only what the punch locators let through), or counts it as dropped.
+fn record_block(
+    (data, chunks, status): (
+        &mut rtrb::Producer<f32>,
+        &mut rtrb::Producer<RecordChunk>,
+        &Status,
+    ),
+    track: usize,
+    start: u64,
+    l: &[f32],
+    r: &[f32],
+    punch: (Option<u64>, Option<u64>),
+    internal: bool,
+) {
+    let Some((at, frames)) = routing::punch_span(start, l.len(), punch.0, punch.1) else {
+        return;
+    };
+    if data.slots() < frames * 2 || chunks.slots() == 0 {
+        status.record_dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for i in at..at + frames {
+        let _ = data.push(l[i]);
+        let _ = data.push(r[i]);
+    }
+    let _ = chunks.push(RecordChunk {
+        track,
+        start: start + at as u64,
+        frames,
+        internal,
+    });
 }
 
 /// Sends `g` back to be freed; never frees on the audio thread: leaks instead, and says so.
@@ -1608,7 +1732,17 @@ impl Controller {
             | C::SetDeviceParams { track, .. }
             | C::SetDeviceOrder { track, .. }
             | C::SetRackLayout { track, .. }
-            | C::SetAutomation { track, .. } => *track = self.lane(*track),
+            | C::SetAutomation { track, .. }
+            | C::SetSidechainSource { track, .. }
+            | C::SetMidiFrom { track, .. }
+            | C::SetMidiTo { track, .. }
+            | C::SetCrossfade { track, .. } => *track = self.lane(*track),
+            C::SetAudioFrom { track, from } => {
+                *track = self.lane(*track);
+                if let Some((lane, _)) = from {
+                    *lane = self.lane(*lane);
+                }
+            }
             _ => {}
         }
         command
@@ -1650,7 +1784,7 @@ impl Controller {
         self.finished
             .drain(..)
             .filter_map(|mut t| {
-                let (start, skip) = dsp::compensate(t.start, offset);
+                let (start, skip) = dsp::compensate(t.start, if t.internal { 0 } else { offset });
                 let skip = skip.min(t.left.len());
                 t.left.drain(..skip);
                 t.right.drain(..skip);
@@ -1670,11 +1804,15 @@ impl Controller {
                 None => continue,
             };
             // A gap (a seek, or a stop and start) begins a new take.
-            if take.as_ref().is_some_and(|t| t.end() != chunk.start) {
+            if take
+                .as_ref()
+                .is_some_and(|t| t.end() != chunk.start || t.internal != chunk.internal)
+            {
                 self.finished.extend(take.take());
             }
             let t = take.get_or_insert_with(|| Take {
                 track: chunk.track,
+                internal: chunk.internal,
                 start: chunk.start,
                 left: Vec::new(),
                 right: Vec::new(),
@@ -1703,6 +1841,8 @@ struct Track {
     current: [f32; 2],
     clips: Vec<ArrClip>,
     input: Option<TrackInput>,
+    /// It records and monitors another track (Audio From) in place of the interface's input.
+    routed: bool,
     arm: bool,
     monitor: Monitor,
     eq: fx::Eq,
@@ -1733,7 +1873,7 @@ struct Track {
     /// Holds its sends back so they reach the returns with every other track's.
     send_delay: dsp::Delay,
     /// Holds its sidechain keys back to line up with what it hears.
-    key_delay: [dsp::Delay; 2],
+    key_delay: [dsp::Delay; routing::SIDECHAINS],
     /// A return track's input delays (boxed: only returns have them).
     ret_in: Option<Box<ReturnIn>>,
     /// A return: frames since anything was last sent to it; past its effects' tails it rests.
@@ -1896,8 +2036,8 @@ impl ReturnIn {
 }
 
 impl Track {
-    /// Runs its devices, in the chain's order, over its sound; `comp_key` and `gate_key` are
-    /// what their sidechains hear this block.
+    /// Runs its devices, in the chain's order, over its sound; `keys` are what its sidechains
+    /// hear this block (the fixed chain's compressor hears the first, its gate the second).
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn run_chain(
@@ -1906,8 +2046,7 @@ impl Track {
         beat: f64,
         sl: &mut [f32],
         sr: &mut [f32],
-        comp_key: Option<(&[f32], &[f32])>,
-        gate_key: Option<(&[f32], &[f32])>,
+        keys: [Option<(&[f32], &[f32])>; routing::SIDECHAINS],
     ) {
         if self.units.on {
             let ctx = chain::Ctx {
@@ -1916,8 +2055,7 @@ impl Track {
                     quarters: transport.quarters(),
                     frames_per_beat: beat,
                 },
-                comp_key,
-                gate_key,
+                keys,
                 lookahead: self.fx.limiter.lookahead,
             };
             self.units
@@ -1934,9 +2072,9 @@ impl Track {
                     }
                 }
                 devices::Device::Eq => self.eq.process(sl, sr),
-                devices::Device::Comp => self.comp.process_keyed(sl, sr, comp_key),
+                devices::Device::Comp => self.comp.process_keyed(sl, sr, keys[0]),
                 devices::Device::Saturator => self.saturator.process(sl, sr),
-                devices::Device::Gate => self.gate.process(sl, sr, gate_key),
+                devices::Device::Gate => self.gate.process(sl, sr, keys[1]),
                 devices::Device::Utility => self.utility.process(sl, sr),
                 d => {
                     let bit = (*d as u8).wrapping_sub(devices::Device::Reverb as u8);
@@ -2265,7 +2403,7 @@ impl Track {
     fn monitoring(&self) -> bool {
         // An instrument track hears live notes when armed (or set to In); an audio track
         // needs an input too.
-        (self.instrument || self.input.is_some())
+        (self.instrument || self.input.is_some() || self.routed)
             && match self.monitor {
                 Monitor::Auto => self.arm,
                 Monitor::In => true,
@@ -2287,7 +2425,7 @@ pub struct Engine {
     send_buf: [Vec<f32>; 2],
     post_buf: [Vec<f32>; 2],
     /// A track's sidechain keys while they are held back.
-    key_buf: [[Vec<f32>; 2]; 2],
+    key_buf: [[Vec<f32>; 2]; routing::SIDECHAINS],
     events: Vec<NoteEvent>,
     /// Room for sorting `events` without allocating (as long as its capacity).
     event_scratch: Vec<NoteEvent>,
@@ -2337,6 +2475,10 @@ pub struct Engine {
     swapping: usize,
     /// Stems being tapped (an export), if any.
     taps: Option<Box<Taps>>,
+    /// The punch-in and punch-out locators ([`Command::SetPunch`]).
+    punch: (Option<u64>, Option<u64>),
+    /// The cue bus: a preview playing to the output.
+    cue: cue::Cue,
 }
 
 /// Makes the two halves of an engine.
@@ -2376,6 +2518,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             current: [0.0, 0.0],
             clips: Vec::with_capacity(config.clips_per_track),
             input: None,
+            routed: false,
             arm: false,
             monitor: Monitor::Auto,
             eq: fx::Eq::default(),
@@ -2415,10 +2558,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             send_pre: [false; RETURNS],
             fader_current: [0.0; 2],
             send_delay: dsp::Delay::new(config.max_latency),
-            key_delay: [
-                dsp::Delay::new(config.max_latency),
-                dsp::Delay::new(config.max_latency),
-            ],
+            key_delay: std::array::from_fn(|_| dsp::Delay::new(config.max_latency)),
             ret_in: (i >= config.tracks).then(|| Box::new(ReturnIn::new(config.max_latency))),
             idle: u64::MAX / 2,
             midi: Vec::with_capacity(config.clips_per_track),
@@ -2463,7 +2603,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         scratch: buf(),
         send_buf: buf(),
         post_buf: buf(),
-        key_buf: [buf(), buf()],
+        key_buf: std::array::from_fn(|_| buf()),
         events: Vec::with_capacity(EVENTS),
         event_scratch: vec![NoteEvent::note(0, false, 0, 0.0); EVENTS],
         fx_events: Vec::with_capacity(EVENTS),
@@ -2496,6 +2636,8 @@ pub fn new(config: Config) -> (Engine, Controller) {
         retime_at: None,
         swapping: 0,
         taps: None,
+        punch: (None, None),
+        cue: cue::Cue::default(),
     };
     (
         engine,
@@ -2631,8 +2773,7 @@ impl Engine {
                 quarters: transport.quarters(),
                 frames_per_beat: beat,
             },
-            comp_key: None,
-            gate_key: None,
+            keys: [None; routing::SIDECHAINS],
             lookahead,
         };
         units.process(&mut [], &transport, left, right, &ctx);
@@ -2741,6 +2882,16 @@ impl Engine {
         self.status.playing.store(self.playing, Ordering::Relaxed);
         // Each track's session for the page, while it has one (and once more as it ends).
         let tl = clock::Timeline::new(self.tempo, self.tempo_map.as_deref());
+        let at = self.position as f64;
+        let bpm = match self.tempo_map.as_deref() {
+            Some(m) => m.bpm_at(at),
+            None => 60.0 * SAMPLE_RATE as f64 / self.tempo.beat,
+        };
+        let st = &self.status;
+        st.beat_at.store(u64::MAX, Ordering::Release);
+        st.beat.store(tl.beat_at(at).to_bits(), Ordering::Release);
+        st.bpm.store(bpm.to_bits(), Ordering::Release);
+        st.beat_at.store(self.position, Ordering::Release);
         for (t, track) in self.tracks.iter_mut().take(self.config.tracks).enumerate() {
             let s = &mut track.session;
             let idle = s.idle();
@@ -3052,6 +3203,25 @@ impl Engine {
         }
     }
 
+    /// One of a track's sidechain sources ([`Command::SetSidechainSource`]); refused if it
+    /// names nothing or would make a loop.
+    fn set_key(&mut self, track: usize, key: usize, index: usize, source: Option<usize>, tap: Tap) {
+        let n = self.config.tracks;
+        let fits = track < n
+            && key < routing::SIDECHAINS
+            && index < routing::KEY_SOURCES
+            && source.is_none_or(|s| s < n && s != track);
+        // source -> track closes a loop when track already reaches source.
+        if !fits || source.is_some_and(|s| self.routing.reaches(track, s)) {
+            self.refuse();
+        } else {
+            let k = key * routing::KEY_SOURCES + index;
+            self.routing.keys[track][k] = source;
+            self.routing.key_tap[track][k] = tap;
+            self.routing.dirty = true;
+        }
+    }
+
     fn refuse(&self) {
         self.status.refused.fetch_add(1, Ordering::Relaxed);
     }
@@ -3162,25 +3332,96 @@ impl Engine {
                     source,
                     pre,
                 } => {
-                    let n = self.config.tracks;
-                    let slot = match device {
-                        devices::Device::Comp => Some(0),
-                        devices::Device::Gate => Some(1),
-                        _ => None,
-                    };
-                    let fits = track < n && source.is_none_or(|s| s < n && s != track);
-                    match (slot, fits) {
-                        (Some(k), true) => {
-                            // source -> track closes a loop when track already reaches source.
-                            if source.is_some_and(|s| self.routing.reaches(track, s)) {
-                                self.refuse();
-                            } else {
-                                self.routing.keys[track][k] = source;
-                                self.routing.pre[track][k] = pre;
-                                self.routing.dirty = true;
-                            }
-                        }
+                    let tap = if pre { Tap::PostFx } else { Tap::PostMixer };
+                    match device {
+                        devices::Device::Comp => self.set_key(track, 0, 0, source, tap),
+                        devices::Device::Gate => self.set_key(track, 1, 0, source, tap),
                         _ => self.refuse(),
+                    }
+                }
+                Command::SetSidechainSource {
+                    track,
+                    key,
+                    index,
+                    source,
+                    tap,
+                } => self.set_key(track, key, index, source, tap),
+                Command::SetAudioFrom { track, from } => {
+                    let (n, all) = (self.config.tracks, self.tracks.len());
+                    let source = from.map(|(lane, tap)| {
+                        let src = if lane == MASTER_SLOT {
+                            Source::Master
+                        } else {
+                            Source::Lane(lane)
+                        };
+                        (src, tap)
+                    });
+                    let fits = track < n
+                        && match source {
+                            Some((Source::Lane(s), _)) => s < all && s != track,
+                            _ => true,
+                        };
+                    // A track (not a return) it hears in the same block: s -> track closes a
+                    // loop when track already reaches s.
+                    let loops = matches!(source, Some((Source::Lane(s), _)) if s < n && self.routing.reaches(track, s));
+                    if !fits || loops {
+                        self.refuse();
+                    } else {
+                        self.routing.from[track] = source;
+                        self.tracks[track].routed = source.is_some();
+                        self.routing.dirty = true;
+                    }
+                }
+                Command::SetMidiFrom { track, from } => {
+                    let n = self.config.tracks;
+                    let fits = track < n && from.is_none_or(|s| s < n && s != track);
+                    let was = self.routing.midi_from.get(track).copied().flatten();
+                    let full = fits
+                        && from.is_some()
+                        && was.is_none()
+                        && self.routing.midi_sources(track) >= routing::MIDI_INS;
+                    if !fits || full || from.is_some_and(|s| self.routing.reaches(track, s)) {
+                        self.refuse();
+                    } else {
+                        self.routing.midi_from[track] = from;
+                        self.routing.dirty = true;
+                    }
+                }
+                Command::SetMidiTo { track, to } => {
+                    let n = self.config.tracks;
+                    let fits = track < n && to.is_none_or(|d| d < n && d != track);
+                    let full = to.is_some_and(|d| {
+                        fits && self.routing.midi_to[track] != Some(d)
+                            && self.routing.midi_sources(d) >= routing::MIDI_INS
+                    });
+                    if !fits || full || to.is_some_and(|d| self.routing.reaches(d, track)) {
+                        self.refuse();
+                    } else {
+                        self.routing.midi_to[track] = to;
+                        self.routing.dirty = true;
+                        // Its own instrument falls silent: what it held is let go.
+                        let t = &mut self.tracks[track];
+                        if let Some(p) = &mut t.player {
+                            p.release_all();
+                        }
+                        t.builtin_release_all();
+                    }
+                }
+                Command::SetCrossfade { track, side } => match self.routing.side.get_mut(track) {
+                    Some(s) => *s = side,
+                    None => self.refuse(),
+                },
+                Command::SetCrossfader(pos) => {
+                    self.routing.crossfader = if pos.is_finite() {
+                        pos.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+                Command::SetPunch { start, end } => self.punch = (start, end),
+                Command::SetCue { sample, gain } => {
+                    if let Some(old) = self.cue.set(sample, gain) {
+                        self.give_back(old);
                     }
                 }
                 Command::AddClip { track, clip } => {
@@ -3976,7 +4217,7 @@ impl Engine {
             for (t, track) in self.tracks.iter_mut().enumerate() {
                 track.pdc.set(rt.comp[t] as usize);
                 track.send_delay.set(rt.sdelay[t] as usize);
-                for d in 0..2 {
+                for d in 0..routing::SIDECHAINS {
                     track.key_delay[d].set(rt.kdelay[t][d] as usize);
                 }
                 if let (Some(fx), Some(r)) = (&mut track.ret_in, t.checked_sub(nt)) {
@@ -4011,20 +4252,9 @@ impl Engine {
 
     /// Copies one block of a track's input into the record ring, or counts it as dropped.
     fn record(&mut self, track: usize, l: &[f32], r: &[f32]) {
-        let frames = l.len();
-        if self.rec_data.slots() < frames * 2 || self.rec_chunks.slots() == 0 {
-            self.status.record_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        for i in 0..frames {
-            let _ = self.rec_data.push(l[i]);
-            let _ = self.rec_data.push(r[i]);
-        }
-        let _ = self.rec_chunks.push(RecordChunk {
-            track,
-            start: self.position,
-            frames,
-        });
+        let (punch, start) = (self.punch, self.position);
+        let ring = (&mut self.rec_data, &mut self.rec_chunks, &*self.status);
+        record_block(ring, track, start, l, r, punch, false);
     }
 
     fn process_block(&mut self, input: Input<'_>, at: usize, left: &mut [f32], right: &mut [f32]) {
@@ -4046,7 +4276,7 @@ impl Engine {
         if rolling && self.recording {
             for ti in 0..self.tracks.len() {
                 let t = &self.tracks[ti];
-                if !t.arm {
+                if !t.arm || t.routed {
                     continue;
                 }
                 if let Some((l, r)) = t.input.and_then(|i| Self::track_input(&input, i, at, n)) {
@@ -4072,13 +4302,13 @@ impl Engine {
         // The tempo the session's loops count in.
         let tl = clock::Timeline::new(self.tempo, self.tempo_map.as_deref());
         let rt = &mut self.routing;
-        rt.fed.fill(false);
-        rt.tapped.fill(false);
-        rt.tapped_pre.fill(false);
+        rt.begin_block();
         for oi in 0..rt.order.len() {
             let ti = rt.order[oi];
             let ret = ti.checked_sub(nt);
             if oi == nt {
+                // Every track has heard what the returns made last block: they make it again.
+                rt.forget_late_returns();
                 // Every track has run: the tracks' sends wait at each return's input to meet
                 // earlier returns' sends (delay compensation).
                 for r in 0..returns {
@@ -4094,7 +4324,9 @@ impl Engine {
             }
             let track = &mut self.tracks[ti];
             let dry_ok = !track.mute && rt.solo_ok[ti];
-            let send_ok = !track.mute && rt.send_ok[ti];
+            // A track hearing a return sends to none, so nothing feeds back.
+            let hears_return = matches!(rt.from[ti], Some((Source::Lane(s), _)) if s >= nt);
+            let send_ok = !track.mute && rt.send_ok[ti] && !hears_return;
             let group = rt.children[ti] > 0 || ret.is_some();
             let fed = group && rt.fed[ti];
             let monitoring = track.monitoring();
@@ -4137,7 +4369,7 @@ impl Engine {
                     .and_then(|(e, pos)| e.value(p, pos))
                     .or_else(|| track.auto[i].as_ref().and_then(|e| e.at(end)))
             };
-            let gain = auto(0).map_or(track.gain, |g| g.max(0.0));
+            let gain = auto(0).map_or(track.gain, |g| g.max(0.0)) * rt.crossfade(ti);
             let pan = auto(1).map_or(track.pan, |p| p.clamp(-1.0, 1.0));
             // An audio clip's own volume and pan, on the track's fader.
             let (clip_gain, clip_pan) = slot_env.map_or((1.0, 0.0), |(e, pos)| e.clip_at(pos));
@@ -4172,6 +4404,23 @@ impl Engine {
                 }
             }
             sending |= track.send_current[..hi].iter().any(|&v| v != 0.0);
+            // Audio From: an armed track records what it hears, muted or not; a return's or
+            // the master's from the last block, placed there.
+            if rolling && self.recording && track.arm && track.routed {
+                let late =
+                    rt.from[ti].is_some_and(|(s, _)| !matches!(s, Source::Lane(x) if x < nt));
+                let start = if late {
+                    rt.last_rolled.then_some(rt.last_from)
+                } else {
+                    Some(from)
+                };
+                let m = if late { rt.last_n.min(n) } else { n };
+                if let (Some(start), Some(((l, r), _))) = (start, rt.source(ti, m)) {
+                    let start = start.saturating_sub(rt.source_lateness(ti) as u64);
+                    let ring = (&mut self.rec_data, &mut self.rec_chunks, &*self.status);
+                    record_block(ring, ti, start, l, r, self.punch, true);
+                }
+            }
             // A return nothing reaches, with no tail, no plug-ins and nothing held back, rests
             // at once, its fader and sends where they will start from when it next sounds.
             if ret.is_some()
@@ -4209,7 +4458,9 @@ impl Engine {
                 );
             }
             // A track that keys another before its fader still runs while muted or soloed away.
-            let pre_keying = rt.keyed_pre[ti] > 0 && (rolling || monitoring || ringing || fed);
+            // So does one whose MIDI another track plays.
+            let pre_keying = (rt.heard_before_fader(ti) || rt.midi_heard[ti] > 0)
+                && (rolling || monitoring || ringing || fed);
             let inserts = if track.units.on {
                 track.units.has_inserts() && track.inserts.iter().any(Option::is_some)
             } else {
@@ -4317,6 +4568,8 @@ impl Engine {
                         false
                     });
                 }
+                // MIDI from other tracks (MIDI From, their MIDI To), while it listens.
+                rt.take_midi(ti, monitoring, events);
                 // In time order; at the same frame a note ends before one starts. Otherwise in the
                 // order they came, so a controller's later step at a frame wins (a stable sort:
                 // the unstable one could swap a chased value with the step on the same frame).
@@ -4349,6 +4602,12 @@ impl Engine {
                             &clock,
                         );
                     }
+                }
+                // What it plays, for the tracks that hear its MIDI; with a MIDI To, its own
+                // instrument hears none of it.
+                rt.give_midi(ti, events);
+                if rt.midi_to[ti].is_some() {
+                    events.clear();
                 }
                 if let Some(p) = &mut track.player {
                     if takeover.is_some() {
@@ -4392,7 +4651,15 @@ impl Engine {
                     }
                 }
             }
-            if monitoring {
+            if monitoring && track.routed {
+                // Audio From; resampling (the master) is recorded, not played on.
+                let master = matches!(rt.from[ti], Some((Source::Master, _)));
+                if let (false, Some(((l, r), _))) = (master, rt.source(ti, n)) {
+                    dsp::add(l, sl);
+                    dsp::add(r, sr);
+                    any = true;
+                }
+            } else if monitoring {
                 if let Some((l, r)) = track
                     .input
                     .and_then(|i| Self::track_input(&input, i, at, n))
@@ -4436,40 +4703,56 @@ impl Engine {
                 if any {
                     // A sidechain hears its source's sound this block (silence if it made
                     // none), held back to line up with what this track hears.
-                    let (keys, pre, kd) = (rt.keys[ti], rt.pre[ti], rt.kdelay[ti]);
-                    let mut key = [None, None];
+                    // Several sources of one key are summed.
+                    if rt.wants(ti, Tap::PreFx) {
+                        rt.set_tap(ti, sl, sr, Tap::PreFx);
+                        rt.keep_late_tap(ti, n, Tap::PreFx);
+                    }
+                    let (keys, taps, kd) = (rt.keys[ti], rt.key_tap[ti], rt.kdelay[ti]);
+                    let mut key = [None; routing::SIDECHAINS];
                     for (d, (kb, delay)) in self
                         .key_buf
                         .iter_mut()
                         .zip(track.key_delay.iter_mut())
                         .enumerate()
                     {
-                        let Some(s) = keys[d] else { continue };
-                        let (l, r) = rt.tap(s, n, pre[d]);
-                        key[d] = Some(if kd[d] == 0 {
-                            (l, r)
+                        let slots = d * routing::KEY_SOURCES..(d + 1) * routing::KEY_SOURCES;
+                        let mut heard = slots
+                            .filter_map(|k| keys[k].map(|s| rt.tap(s, n, taps[k])))
+                            .peekable();
+                        let Some(first) = heard.next() else { continue };
+                        key[d] = Some(if kd[d] == 0 && heard.peek().is_none() {
+                            first
                         } else {
                             let [kl, kr] = kb;
-                            kl[..n].copy_from_slice(l);
-                            kr[..n].copy_from_slice(r);
-                            delay.process(&mut kl[..n], &mut kr[..n], true);
+                            kl[..n].copy_from_slice(first.0);
+                            kr[..n].copy_from_slice(first.1);
+                            for (l, r) in heard {
+                                dsp::add(l, &mut kl[..n]);
+                                dsp::add(r, &mut kr[..n]);
+                            }
+                            if kd[d] > 0 {
+                                delay.process(&mut kl[..n], &mut kr[..n], true);
+                            }
                             (&kl[..n], &kr[..n])
                         });
                     }
-                    track.run_chain(&transport, beat, sl, sr, key[0], key[1]);
+                    track.run_chain(&transport, beat, sl, sr, key);
                     // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
                     raise_peak(&self.status.track_reduction[ti], 0.0 - track.comp.reduction);
                 }
                 // Taps for the tracks it keys: after its devices, before its compensation
                 // delay, so they reach the keyed tracks on time.
-                if pre_keying {
-                    rt.set_tap(ti, sl, sr, true);
+                if rt.wants(ti, Tap::PostFx) {
+                    rt.set_tap(ti, sl, sr, Tap::PostFx);
+                    rt.keep_late_tap(ti, n, Tap::PostFx);
                 }
-                if rt.keyed[ti] > 0 {
-                    let (kl, kr) = rt.tap_mut(ti, n, false);
+                if rt.wants(ti, Tap::PostMixer) {
+                    let (kl, kr) = rt.tap_mut(ti, n, Tap::PostMixer);
                     kl.copy_from_slice(sl);
                     kr.copy_from_slice(sr);
                     dsp::ramp_pair_in_place(kl, kr, track.current, target);
+                    rt.keep_late_tap(ti, n, Tap::PostMixer);
                 }
                 // Sends: a return's go to later returns; a track's wait to meet every other
                 // track's at the returns, which is often just what its own compensation does.
@@ -4595,6 +4878,10 @@ impl Engine {
         // Reduced latency while anything monitors: no look-ahead delay on what's heard live.
         let monitoring = self.tracks.iter().any(Track::monitoring);
         self.master_chain(left, right, !monitoring, from + n as u64);
+        // Resampling hears it next block.
+        let rt = &mut self.routing;
+        rt.keep_late(returns, Tap::PostMixer, left, right);
+        (rt.last_from, rt.last_n, rt.last_rolled) = (from, n, rolling);
         self.loudness.process(left, right);
         let at = self.status.scope_at.load(Ordering::Relaxed);
         for i in 0..n {
@@ -4630,6 +4917,12 @@ impl Engine {
         } else {
             self.click = None;
         }
+
+        // The cue bus (a preview), after the master and the click.
+        if let Some(done) = self.cue.mix(left, right) {
+            self.give_back(done);
+        }
+        self.status.cue.store(self.cue.playing(), Ordering::Relaxed);
 
         if rolling {
             self.position += n as u64;
