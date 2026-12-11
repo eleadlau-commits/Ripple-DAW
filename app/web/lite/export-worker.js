@@ -10,7 +10,7 @@ self.onmessage = async (e) => {
       return r.arrayBuffer();
     }) : null;
     const { left, right, lufs, truePeak } = rendered || renderTo(wasm, job, target, (p) => self.postMessage({ type: 'progress', p }));
-    const peak = peakOf(left, right);
+    const peak = rendered?.peak ?? peakOf(left, right);
     const out = encode(left, right, format, mp3);
     self.postMessage({ type: 'done', ...out, peak, lufs, truePeak }, [out.bytes.buffer]);
   } catch (err) {

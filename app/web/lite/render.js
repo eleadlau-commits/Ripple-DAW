@@ -149,24 +149,75 @@ export function toTarget(renderWith, wasm, masterFx, target = { kind: 'none' }, 
       return { ...out, ...analyse(wasm, out.left, out.right), passes: 1 };
     });
   }
+  const search = targetSearch(masterFx, target);
+  return then(renderWith(masterOff(masterFx || {}), (p) => progress(p * SONG_SHARE), 1), (pre) => {
+    for (;;) {
+      const out = masterPass(wasm, pre, search.fx(), gain);
+      const done = search.done(out);
+      progress(SONG_SHARE + ((1 - SONG_SHARE) * search.passes) / PASSES);
+      if (done) { progress(1); return { ...out, passes: search.passes }; }
+    }
+  });
+}
+
+const PASSES = 5, SONG_SHARE = 0.85; // passes at most; the render's share of the progress bar
+
+// The search for a LUFS target's limiter drive: `fx()` is the master chain to try next, and
+// `done(measured)` (a pass's { lufs, truePeak }) says whether that pass is the one to keep
+// (within 0.3 LU, its true peak at or under the ceiling, or out of passes), else moves on.
+export function targetSearch(masterFx, target) {
   const fx = masterFx || {};
   const was = fx.limiter || { on: false, gain: 0, ceiling: -1, release: 100 };
   let ceiling = Math.min(was.on ? was.ceiling : -1, target.truePeak ?? -1);
   let drive = was.on ? was.gain : 0;
-  const PASSES = 5, SONG = 0.85; // the render's share of the progress bar
-  return then(renderWith(masterOff(fx), (p) => progress(p * SONG), 1), (pre) => {
-    for (let k = 0; ; k++) {
-      const limiter = { on: true, gain: drive, ceiling, release: was.release ?? 100 };
-      const out = masterPass(wasm, pre, { ...fx, limiter }, gain);
-      progress(SONG + ((1 - SONG) * (k + 1)) / PASSES);
-      const finish = () => { progress(1); return { ...out, passes: k + 1 }; };
-      if (!Number.isFinite(out.lufs) || k + 1 >= PASSES) return finish();
+  let passes = 0;
+  return {
+    get passes() { return passes; },
+    // Whether the next pass is the last there will be.
+    get last() { return passes + 1 >= PASSES; },
+    fx: () => ({ ...fx, limiter: { on: true, gain: drive, ceiling, release: was.release ?? 100 } }),
+    done(out) {
+      passes++;
+      if (!Number.isFinite(out.lufs) || passes >= PASSES) return true;
       const short = target.lufs - out.lufs, over = dbOf(out.truePeak) - (target.truePeak ?? -1);
-      if (Math.abs(short) < 0.3 && over <= 0.05) return finish();
+      if (Math.abs(short) < 0.3 && over <= 0.05) return true;
       drive = Math.max(-24, Math.min(24, drive + short));
       if (over > 0.05) ceiling -= over;
+      return false;
+    },
+  };
+}
+
+// The same through the desktop engine (native.js), with the plug-ins, without the audio
+// coming to the page until the end: the song is rendered once and kept there, each pass runs
+// natively on it and only its measure comes back, and the chosen pass is kept in place.
+// link: { renderKeep(messages, start, frames, progress), masterPass({ chain, keep, normalize })
+// → { lufs, truePeak, peak }, rendered() → { left, right, buffer } }. `messages` describe the
+// song (song.offlineMessages). Resolves with { left, right, buffer, lufs, truePeak, peak, passes }.
+export async function toTargetNative(link, messages, job, target = { kind: 'none' }, progress = () => {}) {
+  const frames = job.end - job.start, gain = job.master ?? 1, fx = job.masterFx || {};
+  const chainOf = (masterFx, g) => [{ type: 'masterfx', ...masterFx }, ...(g == null ? [] : [{ type: 'master', gain: g }])];
+  if (target.kind !== 'lufs') {
+    await link.renderKeep([...messages, ...chainOf(fx)], job.start, frames, (p) => progress(p * SONG_SHARE));
+    const m = await link.masterPass({ normalize: target.kind === 'peak' });
+    progress(1);
+    return { ...(await link.rendered()), ...m, passes: 1 };
+  }
+  await link.renderKeep([...messages, ...chainOf(masterOff(fx), 1)], job.start, frames, (p) => progress(p * SONG_SHARE));
+  const search = targetSearch(fx, target);
+  let m;
+  for (;;) {
+    const chain = chainOf(search.fx(), gain), last = search.last;
+    m = await link.masterPass({ chain, keep: last });
+    const done = search.done(m);
+    progress(SONG_SHARE + ((1 - SONG_SHARE) * search.passes) / PASSES);
+    if (done) {
+      if (!last) m = await link.masterPass({ chain, keep: true }); // the same pass, kept
+      break;
     }
-  });
+  }
+  progress(1);
+  return { ...(await link.rendered()), ...m, passes: search.passes };
 }
 
 // Scales to a peak of -0.3 dBFS.

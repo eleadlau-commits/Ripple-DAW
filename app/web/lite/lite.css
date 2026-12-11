@@ -417,3 +417,9 @@ button.mix-add { align-self: flex-start; width: 34px; height: 34px; padding: 0; 
 .mb-table small { color: var(--muted); font-size: 10px; letter-spacing: 0.03em; }
 .mb-table .mb-band { font-weight: 600; }
 .mb-table .param, .mb-table .param .knob { min-width: 0; }
+/* Take lanes under a track (loop recording): a name each, as tall as the lane. */
+.take-head { height: 30px; padding: 0 10px 0 22px; border-bottom: 1px solid #1d212b; background: #0c0d12; color: var(--muted); font-size: 11px; line-height: 29px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.take-head:hover { color: var(--text); }
+/* Recover unsaved changes: a bar at the top, until it is answered. */
+.recover { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 12; display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--accent); border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,0.55); padding: 10px 12px 10px 16px; font-size: 13px; }
+.recover[hidden] { display: none; }

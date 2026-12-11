@@ -1928,6 +1928,31 @@ fn true_peak_finds_the_peak_between_samples() {
     assert!(lufs.is_finite() && (tp2 - tp).abs() < 1e-6);
 }
 
+#[test]
+fn true_peak_in_pieces_matches_the_whole() {
+    let mut seed = 7u32;
+    let mut noise = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+    };
+    for n in [0usize, 1, 3, 6, 7, 12, 13, 1000, 4097] {
+        let l: Vec<f32> = (0..n).map(|_| noise()).collect();
+        let r: Vec<f32> = (0..n).map(|_| 0.5 * noise()).collect();
+        let whole = master::true_peak(&l, &r);
+        for chunk in [1usize, 5, 256] {
+            let mut tp = master::TruePeak::default();
+            for (a, b) in l.chunks(chunk).zip(r.chunks(chunk)) {
+                tp.process(a, b);
+            }
+            let got = tp.finish();
+            assert!(
+                (got - whole).abs() < 1e-6,
+                "{n} frames in {chunk}s: {got} vs {whole}"
+            );
+        }
+    }
+}
+
 // ---- Groups and sidechains ----
 
 fn clip_on(c: &mut Controller, track: usize, value: f32) {

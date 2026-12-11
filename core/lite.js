@@ -37,6 +37,12 @@
 //   memo item    warp: { on, bpm } follows the song's tempo, recorded at `bpm` (time-stretched,
 //                same pitch); trim stays in the recording's own seconds
 //   memo item    trim: { start, end } (seconds into the take), fade: { in, out } (seconds), gain
+//   memo item    takeGroup?: id — loop recording's take lanes (Ableton 12): the item's takes
+//                (model.js) are the passes, one per pass, every one starting at the loop's start.
+//                The comp in the main lane is one or more segments, each a copy of that item (so
+//                it shares the audio) playing one take over a part of it, with short
+//                crossfades where two meet; every segment carries the same takeGroup.
+//   track        takeLanes?: true shows the track's takes as lanes under it
 //   room.session { scenes: [{ id, name }], slots: { [lane]: { [sceneId]: slot } } }   the Session
 //                view's clip grid. A track is its lane (tracks have no other id), so slots move
 //                with lanes as clips do. An audio slot { kind: 'audio', media, name, offset,
@@ -50,7 +56,7 @@
 // track. Recordings free on the canvas (`at` null) are Lite's bin. Flowstate ignores the fields it
 // doesn't know, so a song saved by Lite still opens there unchanged.
 
-import { activeTake, addMarker, itemOf, itemsIn, newId, removeMarker, roomOf, updateItem, updateMarker, updateRoom } from './model.js';
+import { activeTake, addMarker, addTake, chooseTake, itemOf, itemsIn, makeItem, newId, removeItem, removeMarker, roomOf, updateItem, updateMarker, updateRoom } from './model.js';
 
 export const RATE = 48000; // Ripple's one sample rate
 export const MIN_TRACKS = 8;
@@ -762,6 +768,7 @@ function normTrack(saved, lane) {
     drums: drumsOf(saved?.drums),
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
+    takeLanes: !!saved?.takeLanes,
   };
 }
 
@@ -867,7 +874,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'plugins', 'automation']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'plugins', 'automation', 'takeLanes']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -1619,4 +1626,142 @@ export function slotTiming(slot, tempo) {
     out.notes = slot.notes.filter((n) => n.t < slot.loop).map((n) => ({ p: n.p, t: n.t * beat, d: Math.min(n.d, slot.loop - n.t) * beat, v: n.v }));
   }
   return out;
+}
+
+// ---- Take lanes and comping ----
+
+export const COMP_FADE = 0.01; // seconds: the crossfade where two comp segments meet
+const EDGE_FADE = 0.003; // seconds: a comp's own ends, where it cuts into a take
+const EPS = 1e-6;
+
+// A loop recording: its passes as one recording with a take each (the last one chosen, as
+// Ableton puts the last pass in the main lane), on `lane` from `at` (the loop's start).
+// takes: [{ media, mime, seconds, name? }]. `bpm`: warped at that tempo (it was played to it).
+export function addTakeGroup(world, roomId, { lane, at, takes, text = 'Recording', bpm = null }, now = Date.now()) {
+  if (!takes?.length) return null;
+  const [first, ...rest] = takes;
+  const item = makeItem(world, roomId, {
+    kind: 'memo', media: first.media, mime: first.mime, seconds: first.seconds, takeName: first.name || 'Take 1', text, at, lane,
+  }, now);
+  rest.forEach((t, i) => addTake(world, item, { media: t.media, mime: t.mime, seconds: t.seconds, name: t.name || `Take ${i + 2}` }, now));
+  item.takeGroup = item.id;
+  if (bpm) setWarp(world, item.id, { on: true, bpm });
+  return item;
+}
+
+// Where a segment's comp range begins and ends: its own edges, or the middle of the crossfade
+// where it overlaps its neighbour.
+function rangesOf(segs) {
+  return segs.map((s, i) => {
+    const prev = segs[i - 1], next = segs[i + 1];
+    const end = s.at + s.len;
+    const from = prev && prev.at + prev.len > s.at + EPS ? (s.at + prev.at + prev.len) / 2 : s.at;
+    const to = next && next.at < end - EPS ? (next.at + end) / 2 : end;
+    return { from, to, take: s.take, src: s.id };
+  });
+}
+
+// The take groups on the time scale (on `lane` only, when given): [{ id, lane, origin (where
+// the takes start, s), length (s), stretch, takes: [{ id, name, media, seconds }], segments
+// (clips in place, by time), ranges: [{ from, to, take, src }] (the comp, by time) }].
+// A segment moved off its place on the takes stays a clip but is no longer part of the comp.
+export function takeGroupsOf(world, roomId, lane = null) {
+  const room = roomOf(world, roomId);
+  if (!room) return [];
+  const byGroup = new Map();
+  for (const i of itemsIn(world, roomId)) {
+    if (!i.takeGroup || i.kind !== 'memo' || i.at == null || i.binned) continue;
+    if (!byGroup.has(i.takeGroup)) byGroup.set(i.takeGroup, []);
+    byGroup.get(i.takeGroup).push(i);
+  }
+  const out = [];
+  for (const [id, items] of byGroup) {
+    const ref = items.find((i) => i.id === id) || items[0];
+    const rc = clipOf(ref, room);
+    if (!rc || (lane != null && rc.lane !== lane)) continue;
+    const origin = rc.at - rc.offset;
+    const segments = items.map((i) => clipOf(i, room))
+      .filter((c) => c && c.lane === rc.lane && Math.abs(c.at - c.offset - origin) < 1e-4)
+      .sort((a, b) => a.at - b.at || a.len - b.len);
+    out.push({
+      id, ref: ref.id, lane: rc.lane, origin, length: rc.length, stretch: rc.stretch,
+      takes: (ref.takes || []).map((t) => ({ id: t.id, name: t.name, media: t.media, seconds: t.seconds })),
+      segments, ranges: rangesOf(segments),
+    });
+  }
+  return out.sort((a, b) => a.lane - b.lane || a.origin - b.origin);
+}
+
+export const takeGroupOf = (world, roomId, id) => takeGroupsOf(world, roomId).find((g) => g.id === id) || null;
+
+// Comp: the range from `from` to `to` (seconds on the time scale) of take group `groupId`
+// plays take `takeId` in the main lane. The ranges around it keep their takes; ranges that
+// meet crossfade over COMP_FADE; neighbours on the same take join up. Returns the segment
+// that now plays the range, or null when nothing changed.
+export function compRange(world, roomId, groupId, takeId, from, to, now = Date.now()) {
+  const g = takeGroupOf(world, roomId, groupId);
+  if (!g || !g.takes.some((t) => t.id === takeId)) return null;
+  const a = Math.max(from, g.origin), b = Math.min(to, g.origin + g.length);
+  if (b - a < 0.005) return null;
+  const under = g.ranges.find((r) => r.from <= a + EPS && r.to > a) || g.ranges[0];
+  const next = [];
+  for (const r of g.ranges) {
+    if (r.to <= a + EPS || r.from >= b - EPS) { next.push(r); continue; }
+    if (r.from < a - EPS) next.push({ ...r, to: a });
+    if (r.to > b + EPS) next.push({ ...r, from: b });
+  }
+  next.push({ from: a, to: b, take: takeId, src: under?.src ?? g.segments[0]?.id ?? g.ref, made: true });
+  next.sort((x, y) => x.from - y.from);
+  // Neighbours on the same take that meet become one.
+  const joined = [];
+  for (const r of next) {
+    const last = joined[joined.length - 1];
+    if (last && last.take === r.take && Math.abs(last.to - r.from) < EPS) {
+      last.to = r.to;
+      last.made ||= r.made;
+    } else joined.push({ ...r });
+  }
+  const segs = writeComp(world, roomId, g, joined, now);
+  return segs[joined.findIndex((r) => r.made)] || null;
+}
+
+// Writes ranges as the group's segments: each reuses the item it came from when it can
+// (keeping its id, gain and comments), else is a copy of it.
+function writeComp(world, roomId, g, ranges, now) {
+  const end = g.origin + g.length, h = COMP_FADE / 2;
+  const old = new Map(g.segments.map((s) => [s.id, s]));
+  const used = new Set();
+  const out = ranges.map((r, i) => {
+    const left = i > 0 && Math.abs(ranges[i - 1].to - r.from) < EPS;
+    const right = i + 1 < ranges.length && Math.abs(ranges[i + 1].from - r.to) < EPS;
+    const at = left ? Math.max(g.origin, r.from - h) : r.from;
+    const stop = right ? Math.min(end, r.to + h) : r.to;
+    const src = old.get(r.src) || g.segments[0];
+    // A comp's own ends keep the fade they had where they are the segment's own ends.
+    const fadeIn = left ? r.from + h - at : src && Math.abs(src.at - r.from) < EPS ? src.fadeIn : r.from > g.origin + EPS ? EDGE_FADE : 0;
+    const fadeOut = right ? stop - (r.to - h) : src && Math.abs(src.at + src.len - r.to) < EPS ? src.fadeOut : r.to < end - EPS ? EDGE_FADE : 0;
+    let item = src && !used.has(src.id) ? itemOf(world, src.id) : null;
+    if (item) used.add(item.id);
+    else {
+      item = JSON.parse(JSON.stringify(itemOf(world, src?.id ?? g.ref)));
+      item.id = newId('i', now);
+      item.created = now;
+      world.items.push(item);
+    }
+    chooseTake(item, r.take);
+    const f = g.stretch || 1;
+    updateItem(world, item.id, {
+      at: Math.max(0, at), lane: g.lane, takeGroup: g.id,
+      trim: { start: (at - g.origin) / f, end: (stop - g.origin) / f },
+      fade: { in: Math.min(fadeIn, stop - at), out: Math.min(fadeOut, stop - at) },
+    }, now);
+    return item;
+  });
+  for (const s of g.segments) if (!used.has(s.id)) removeItem(world, s.id, {}, now);
+  return out;
+}
+
+// The take a time on a group's main lane plays, or null where the comp has a gap.
+export function compTakeAt(group, t) {
+  return group?.ranges.find((r) => t >= r.from - EPS && t < r.to)?.take ?? null;
 }

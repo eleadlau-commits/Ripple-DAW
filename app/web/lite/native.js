@@ -159,15 +159,31 @@ export class NativeLink extends EngineLink {
 
   // An export through this engine, plug-ins and all: `messages` describe the song from a fresh
   // start (song.offlineMessages), rendered from frame `start` for `frames` frames on the app's
-  // own thread. Resolves with { left, right }.
-  async render(messages, start, frames, progress = () => {}) {
+  // own thread and kept there (render.js toTargetNative). Resolves with the frames.
+  async renderKeep(messages, start, frames, progress = () => {}) {
     this.onRenderProgress = progress;
     const done = await this.ask({ type: 'render', messages, start, frames });
     this.onRenderProgress = null;
     if (done.error) throw new Error(done.error);
-    const buf = await (await fetch('/render')).arrayBuffer();
-    const n = new DataView(buf).getUint32(0, true);
-    return { left: new Float32Array(buf.slice(4, 4 + 4 * n)), right: new Float32Array(buf.slice(4 + 4 * n, 4 + 8 * n)) };
+    return done.frames;
+  }
+
+  // A pass over the kept render, run natively: through the master chain `chain` (masterfx and
+  // master messages; none: as it is), or normalized to -0.3 dBFS; with `keep` the result
+  // replaces the render. Resolves with what it measured: { lufs, truePeak, peak }.
+  async masterPass({ chain = [], keep = false, normalize = false } = {}) {
+    const m = await this.ask({ type: 'masterpass', chain, keep, normalize });
+    if (m.error) throw new Error(m.error);
+    // -inf (too quiet or short to measure) travels as null.
+    return { lufs: m.lufs ?? -Infinity, truePeak: m.truePeak ?? 0, peak: m.peak ?? 0 };
+  }
+
+  // The kept render, fetched once: left and right are views on the one buffer (transfer
+  // `buffer` to a worker as it is).
+  async rendered() {
+    const buffer = await (await fetch('/render')).arrayBuffer();
+    const n = new DataView(buffer).getUint32(0, true);
+    return { left: new Float32Array(buffer, 4, n), right: new Float32Array(buffer, 4 + 4 * n, n), buffer };
   }
 
   // ---- VST3 plug-ins ----

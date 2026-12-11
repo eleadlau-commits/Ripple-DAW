@@ -3,7 +3,7 @@
 // of peak levels in the fragment shader. Text (bar numbers, clip names) goes on a 2D canvas laid
 // over it, which is cheap at the counts a song has.
 
-import { RULER_H, TRACK_H, LOOP_H, SECTION_Y, BARS_H, gridStep, barSeconds } from './view.js';
+import { RULER_H, TRACK_H, TAKE_H, LOOP_H, SECTION_Y, BARS_H, gridStep, barSeconds } from './view.js';
 import { pointY } from './automation.js';
 import * as L from '../../../core/lite.js';
 
@@ -57,6 +57,7 @@ const C = {
   rec: rgb('#ff4d5e', 0.28), recHead: rgb('#ff4d5e', 0.9), armed: rgb('#ff4d5e', 0.05),
   loop: rgb('#46d1e0', 0.55), loopOff: rgb('#8a90a0', 0.35), loopLane: rgb('#46d1e0', 0.035),
   section: rgb('#ffffff', 0.05), sectionAlt: rgb('#ffffff', 0.025), sectionMark: rgb('#f5e663', 0.9),
+  takeLane: rgb('#0a0b0f'), takeLaneAlt: rgb('#0c0d12'), takeSel: rgb('#ffffff', 0.16), takeSelLine: rgb('#ffffff', 0.85),
   fade: rgb('#000000', 0.35), autoShade: rgb('#000000', 0.4), handle: rgb('#ffffff', 0.95), box: rgb('#46d1e0', 0.12), boxLine: rgb('#46d1e0', 0.8),
 };
 
@@ -189,6 +190,11 @@ export class Timeline {
       this.rect(0, y, W, y + TRACK_H, t.lane === s.selectedLane ? C.laneSel : t.group ? C.laneGroup : t.lane % 2 ? C.laneAlt : C.lane);
       if (s.armed?.has(t.lane)) this.rect(0, y, W, y + TRACK_H, C.armed);
       this.rect(0, y + TRACK_H - 1, W, y + TRACK_H, C.sep);
+      for (let k = 0, n = v.takesOf(t.lane); k < n; k++) {
+        const ty = y + TRACK_H + k * TAKE_H;
+        this.rect(0, ty, W, ty + TAKE_H, k % 2 ? C.takeLaneAlt : C.takeLane);
+        this.rect(0, ty + TAKE_H - 1, W, ty + TAKE_H, C.sep);
+      }
     }
 
     // Grid
@@ -206,6 +212,9 @@ export class Timeline {
     // The loop's span, faintly, behind the clips
     const lp = s.loop;
     if (lp && lp.end > lp.start && lp.on) this.rect(v.x(lp.start), RULER_H, v.x(lp.end), H, C.loopLane);
+
+    // Take lanes: every take of each loop recording, the parts the comp plays lit.
+    for (const tl of s.takes || []) this.drawTakes(s, tl);
 
     // Clips (the ones being dragged on top)
     for (const c of clips) if (!s.moving?.has(c.id) && !v.hidden(c.lane)) this.drawClip(s, c, 1);
@@ -289,6 +298,40 @@ export class Timeline {
         this.rect(hi - 4, t, hi + 4, t + 8, C.handle);
         this.rect(ho - 4, t, ho + 4, t + 8, C.handle);
       }
+    }
+  }
+
+  // One track's take lanes. tl: { lane, groups: takeGroupsOf for the lane }; s.takeSel: the
+  // range selected on a take lane, { lane, group, take, from, to }.
+  drawTakes(s, tl) {
+    const v = s.view, W = v.width, H = v.height;
+    const y0 = v.y(tl.lane) + TRACK_H, n = v.takesOf(tl.lane);
+    if (y0 > H || y0 + n * TAKE_H < RULER_H) return;
+    const color = s.tracks[tl.lane]?.color || '#46d1e0';
+    const on = s.audible(tl.lane);
+    for (const g of tl.groups) {
+      const x0 = v.x(g.origin), x1 = v.x(g.origin + g.length);
+      if (x1 < 0 || x0 > W) continue;
+      g.takes.forEach((take, k) => {
+        if (k >= n) return;
+        const top = y0 + k * TAKE_H + 2, bottom = y0 + (k + 1) * TAKE_H - 2;
+        const r = this.rows.get(take.media);
+        const part = (a, b) => (r ? [r.row, (a - g.origin) / g.length, (b - g.origin) / g.length, r.count] : null);
+        // The whole take, dim; then what the comp plays from it, bright.
+        this.rect(x0, top, x1, bottom, rgb(color, (on ? 0.32 : 0.15)), part(g.origin, g.origin + g.length));
+        for (const c of g.ranges) {
+          if (c.take !== take.id) continue;
+          this.rect(v.x(c.from), top, v.x(c.to), bottom, rgb(color, on ? 1 : 0.4), part(c.from, c.to));
+        }
+      });
+    }
+    const sel = s.takeSel;
+    if (sel && sel.lane === tl.lane && sel.take < n && sel.to > sel.from) {
+      const top = y0 + sel.take * TAKE_H + 1, bottom = y0 + (sel.take + 1) * TAKE_H - 1;
+      const xa = v.x(sel.from), xb = Math.max(xa + 1, v.x(sel.to));
+      this.rect(xa, top, xb, bottom, C.takeSel);
+      this.rect(xa, top, xb, top + 1, C.takeSelLine); this.rect(xa, bottom - 1, xb, bottom, C.takeSelLine);
+      this.rect(xa, top, xa + 1, bottom, C.takeSelLine); this.rect(xb - 1, top, xb, bottom, C.takeSelLine);
     }
   }
 

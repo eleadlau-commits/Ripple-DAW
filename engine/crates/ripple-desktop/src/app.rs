@@ -1,3 +1,4 @@
+use ripple_native::export::{render_export, OfflineBuild, Rendered};
 use ripple_native::{audio, config, midi, Backend, Msg};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -66,6 +67,8 @@ enum UserEvent {
     Buffer(u32),
     /// An export finished rendering: its frames (left then right) wait at GET /render.
     Rendered(usize),
+    /// An export's song is being built: the next few of its messages (plug-ins load here).
+    OfflineStep,
 }
 
 /// A plug-in's window: the host window and the plug-in's view inside it.
@@ -236,13 +239,19 @@ pub fn run() -> Result<(), String> {
     let b_proto = backend.clone();
     let b_ipc = backend.clone();
     let reply = proxy.clone();
-    // An export: the offline song (its plug-ins' control halves stay on this thread until the
-    // render is done) and the rendered audio waiting for the page.
+    // An export: the song being built (a few messages per turn of the event loop, so the window
+    // keeps running while its plug-ins load), then the offline song (its plug-ins' control
+    // halves stay on this thread until the render is done), and the render waiting for the
+    // page's master passes and GET /render (see ripple_native::export).
+    type Build = std::rc::Rc<std::cell::RefCell<Option<(OfflineBuild, u64)>>>;
+    let building: Build = Default::default();
+    let building_ipc = building.clone();
     let offline: std::rc::Rc<std::cell::RefCell<Option<Backend>>> = Default::default();
     let offline_ipc = offline.clone();
-    let rendered: Arc<Mutex<Vec<u8>>> = Default::default();
+    let rendered: Arc<Mutex<Option<Rendered>>> = Default::default();
     let rendered_proto = rendered.clone();
     let rendered_ipc = rendered.clone();
+    let rendered_loop = rendered.clone();
     let webview = WebViewBuilder::new()
         .with_initialization_script(format!(
             "window.__RIPPLE_NATIVE__ = {};",
@@ -269,7 +278,12 @@ pub fn run() -> Result<(), String> {
                 ("GET", "/render") => respond(
                     StatusCode::OK,
                     "application/octet-stream",
-                    std::mem::take(&mut *rendered_proto.lock().unwrap()),
+                    rendered_proto
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .map(Rendered::into_bytes)
+                        .unwrap_or_default(),
                 ),
                 ("GET", "/takes") => {
                     let takes = b_proto.lock().unwrap().take_takes();
@@ -318,7 +332,7 @@ pub fn run() -> Result<(), String> {
                         })
                         .unwrap_or_default();
                     let start = v["start"].as_u64().unwrap_or(0);
-                    if offline_ipc.borrow().is_some() {
+                    if offline_ipc.borrow().is_some() || building_ipc.borrow().is_some() {
                         // One at a time: replacing a render's song would drop its plug-ins'
                         // control halves while their audio halves still run.
                         let _ = reply.send_event(UserEvent::Reply(
@@ -326,23 +340,56 @@ pub fn run() -> Result<(), String> {
                         ));
                         return;
                     }
-                    let (song, mut engine) = b_ipc.lock().unwrap().offline(messages, start);
-                    *offline_ipc.borrow_mut() = Some(song);
+                    // The live backend's lock only for what the export shares with it (its
+                    // audio, by reference): not while the plug-ins load.
+                    let parts = b_ipc.lock().unwrap().offline_parts();
+                    *rendered_ipc.lock().unwrap() = None;
+                    *building_ipc.borrow_mut() =
+                        Some((OfflineBuild::new(parts, messages, start), frames));
+                    let _ = reply.send_event(UserEvent::OfflineStep);
+                    return;
+                }
+                if v["type"] == "masterpass" {
+                    // A pass over the kept render, on its own thread: through a master chain
+                    // (measured only, or kept), or normalized. Only the measure goes back.
+                    let answer = |v: Value| {
+                        let _ = reply.send_event(UserEvent::Reply(v));
+                    };
+                    if offline_ipc.borrow().is_some() || building_ipc.borrow().is_some() {
+                        return answer(
+                            json!({ "type": "masterpass", "error": "the export is still rendering" }),
+                        );
+                    }
+                    let Some(mut r) = rendered_ipc.lock().unwrap().take() else {
+                        return answer(
+                            json!({ "type": "masterpass", "error": "no export is waiting" }),
+                        );
+                    };
+                    let chain: Vec<Msg> = v["chain"]
+                        .as_array()
+                        .map(|l| {
+                            l.iter()
+                                .filter_map(|m| serde_json::from_value(m.clone()).ok())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let keep = v["keep"].as_bool().unwrap_or(false);
+                    let normalize = v["normalize"].as_bool().unwrap_or(false);
                     let (proxy, out) = (reply.clone(), rendered_ipc.clone());
                     std::thread::spawn(move || {
-                        let (l, r) = ripple_native::render(&mut engine, frames, |p| {
-                            let _ = proxy.send_event(UserEvent::Reply(
-                                json!({ "type": "renderprogress", "p": p }),
-                            ));
-                        });
-                        let mut bytes = Vec::with_capacity(4 + 8 * l.len());
-                        bytes.extend_from_slice(&(l.len() as u32).to_le_bytes());
-                        for x in l.iter().chain(&r) {
-                            bytes.extend_from_slice(&x.to_le_bytes());
-                        }
-                        *out.lock().unwrap() = bytes;
-                        drop(engine); // its plug-ins' audio halves, before their control halves
-                        let _ = proxy.send_event(UserEvent::Rendered(l.len()));
+                        let m = if normalize {
+                            let m = r.measure();
+                            r.normalize(m)
+                        } else if chain.is_empty() {
+                            r.measure()
+                        } else {
+                            r.master_pass(chain, keep)
+                        };
+                        *out.lock().unwrap() = Some(r);
+                        // Too quiet or short to measure (-inf) goes as null.
+                        let _ = proxy.send_event(UserEvent::Reply(json!({
+                            "type": "masterpass", "lufs": m.lufs, "truePeak": m.true_peak, "peak": m.peak
+                        })));
                     });
                     return;
                 }
@@ -374,6 +421,7 @@ pub fn run() -> Result<(), String> {
 
     let main_hwnd = window.hwnd();
     let resize = event_loop.create_proxy();
+    let steps = event_loop.create_proxy();
     let mut editors: HashMap<WindowId, EditorWindow> = HashMap::new();
     event_loop.run(move |event, target, flow| {
         *flow = ControlFlow::Wait;
@@ -500,6 +548,35 @@ pub fn run() -> Result<(), String> {
                 }
                 let _ = webview
                     .evaluate_script(&format!("window.__ripple && window.__ripple({status})"));
+            }
+            Event::UserEvent(UserEvent::OfflineStep) => {
+                // A few milliseconds of the export's song a turn; status and the page's other
+                // messages go on in between.
+                let done = match building.borrow_mut().as_mut() {
+                    Some((b, _)) => b.step(Duration::from_millis(8)),
+                    None => return,
+                };
+                if !done {
+                    let _ = steps.send_event(UserEvent::OfflineStep);
+                    return;
+                }
+                let Some((build, frames)) = building.borrow_mut().take() else {
+                    return;
+                };
+                let (song, mut engine) = build.finish();
+                *offline.borrow_mut() = Some(song);
+                let (proxy, out) = (steps.clone(), rendered_loop.clone());
+                std::thread::spawn(move || {
+                    let r = render_export(&mut engine, frames, |p| {
+                        let _ = proxy.send_event(UserEvent::Reply(
+                            json!({ "type": "renderprogress", "p": p }),
+                        ));
+                    });
+                    let n = r.frames();
+                    *out.lock().unwrap() = Some(r);
+                    drop(engine); // its plug-ins' audio halves, before their control halves
+                    let _ = proxy.send_event(UserEvent::Rendered(n));
+                });
             }
             Event::UserEvent(UserEvent::Rendered(frames)) => {
                 offline.borrow_mut().take(); // the export's plug-ins, now their audio is gone

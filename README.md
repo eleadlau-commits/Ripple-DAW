@@ -75,7 +75,9 @@ gating, reset each time play starts) and the peak. Exports go through the same c
 **Export loudness:** pick a target in Export (-14 LUFS for streaming, -11 loud, -9 club, -16
 podcasts, -23 broadcast, or a -0.3 dB peak normalize). For a LUFS target Workspace switches the
 master limiter on and sets its drive, render by render, until the song measures the target with
-its true peak (4x oversampled) at or under -1 dBTP; the result is shown when it finishes. Tick
+its true peak (4x oversampled) at or under -1 dBTP; the result is shown when it finishes.
+In the desktop app those passes run natively on the render the app keeps, beside the page,
+which stays responsive. Only the finished audio comes to the page, once. Tick
 "Make it the song's draft" and the export becomes the draft Flowstate plays on Home (saved
 with the song).
 
@@ -89,6 +91,21 @@ Pan, Send A or Send B, picked in its header). Click to add a point, drag a point
 its value, Alt: off the grid) or the line between two, and double-click a point to delete it.
 Automated knobs are marked and follow the envelope as it plays. The engine reads envelopes
 per block and ramps between them, with no allocation; exports follow them too.
+
+**Loop recording and comping:** loop a range (Ctrl+L or drag the brace) and record over it.
+Each pass becomes a take, and the takes show as lanes under the track, as in Ableton 12. The last
+take plays in the main lane. Drag across a take lane to select part of it (a click selects the
+stretch of the comp under it, and a take's name selects all of it). Enter puts the selection in
+the comp, and ↑ ↓ give the selected range to the take above or below. Where two parts of the comp
+meet they crossfade over 10 ms. Ctrl+Shift+T shows or hides a track's take lanes. The comp is
+ordinary clips, so it can be edited, undone and saved, and Flowstate sees one recording with
+its takes.
+
+**Autosave:** while the song has unsaved changes it is kept in the app's own storage
+(IndexedDB) about 30 s after each change and whenever the window is hidden. If Workspace
+crashes or is closed without saving, the next start offers **Recover unsaved changes** with
+the time they were kept. Nothing is replaced without asking, and saving the song (Ctrl+S)
+clears the kept copy.
 
 **Session View:** Tab (or **Session** in the header) opens Ableton's clip-launch grid above the
 arrangement: a column per track, a row per scene, scene launch buttons on the right. Drag a clip
@@ -126,7 +143,9 @@ check page is `app/web/engine-check.html`.
 | Shift+Tab | Show or hide the devices (the bottom panel) |
 | Tab | Session View (the clip-launch grid) or back to the arrangement |
 | Ctrl+Shift+M | New MIDI clip (one bar) at the playhead; the track becomes an instrument track |
-| Ctrl+Shift+T | Instrument track or audio track |
+| Ctrl+Alt+I | Instrument track or audio track |
+| Ctrl+Shift+T | Show or hide the selected track's take lanes |
+| Enter, ↑ ↓ (take lanes) | Put the selected take range in the comp; the take above or below plays it |
 | Ctrl+Shift+E | Open the selected MIDI clip in the piano roll (or double-click it); Esc closes |
 | Ctrl+Shift+K | Computer MIDI keyboard: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity |
 | Ctrl+Alt+E, Ctrl+Alt+C | EQ, compressor on or off on the selected track |

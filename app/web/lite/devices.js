@@ -936,7 +936,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   function instrumentPicker(t) {
     const box = h('div', 'inst-pick');
     box.setAttribute('role', 'radiogroup');
-    box.title = 'What this track plays (Ctrl+Shift+T switches audio and instrument)';
+    box.title = 'What this track plays (Ctrl+Alt+I switches audio and instrument)';
     const vst = t.plugins.find((p) => p.slot === -1);
     const now = !t.instrument ? 'audio' : vst ? 'vst3' : t.instrumentKind;
     const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['vst3', 'VST3']];

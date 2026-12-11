@@ -14,7 +14,9 @@ import { createMidiInput } from './midi-input.js';
 import { createSession } from './session.js';
 import { createMixer, createReturnRows } from './mixer.js';
 import { usesReturns } from './mixwasm.js';
-import { toTarget } from './render.js';
+import { toTargetNative } from './render.js';
+import { Autosave, idbStore, memoryStore, holdSession, when } from './autosave.js';
+import { pack } from '../../../core/bundle.js';
 import * as handoff from './handoff.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
@@ -39,6 +41,8 @@ const ui = {
   sel: new Set(), lane: 0, lanes: new Set([0]), drag: null, scrub: false, playing: false, tracks: [], clips: [],
   armed: new Set(), recording: null, gridPx: 14, snap: true, metronome: false, countIn: 0, clipboard: null,
   auto: false, autoKeys: new Map(), // automation mode, and which parameter each lane shows
+  takeGroups: [], takeLanes: [], // loop recordings' takes; the tracks showing them: [{ lane, groups }]
+  takeSel: null, // a range selected on a take lane: { lane, group, take (index), from, to }
 };
 const selectOnly = (id) => { ui.sel = new Set(id ? [id] : []); };
 
@@ -48,6 +52,12 @@ song.onChange(() => {
   ui.tracks = song.tracks();
   ui.clips = song.clips();
   view.setHidden(L.hiddenLanes(ui.tracks), ui.tracks.length);
+  ui.takeGroups = song.takeGroups();
+  const takeRows = new Map();
+  for (const g of ui.takeGroups) if (ui.tracks[g.lane]?.takeLanes) takeRows.set(g.lane, Math.max(takeRows.get(g.lane) || 0, g.takes.length));
+  view.setTakes(takeRows);
+  ui.takeLanes = [...takeRows.keys()].map((lane) => ({ lane, groups: ui.takeGroups.filter((g) => g.lane === lane) }));
+  if (ui.takeSel && !ui.takeLanes.some((tl) => tl.groups.some((g) => g.id === ui.takeSel.group))) ui.takeSel = null;
   for (const l of ui.lanes) if (!ui.tracks[l]) ui.lanes.delete(l);
   const ids = new Set(ui.clips.map((c) => c.id));
   for (const id of ui.sel) if (!ids.has(id)) ui.sel.delete(id);
@@ -73,6 +83,12 @@ async function loadWaveforms() {
     if (c.midi) continue;
     const a = await song.media(c.media);
     if (a) timeline.setPeaks(c.media, a.peaks);
+  }
+  for (const g of ui.takeGroups) {
+    for (const t of g.takes) {
+      const a = await song.media(t.media);
+      if (a) timeline.setPeaks(t.media, a.peaks);
+    }
   }
 }
 
@@ -177,6 +193,7 @@ function renderHeads() {
   for (const t of ui.tracks) {
     const row = document.createElement('div');
     row.className = `head${ui.lanes.has(t.lane) || t.lane === ui.lane ? ' sel' : ''}${t.group ? ' group' : ''}`;
+    row.dataset.lane = t.lane;
     // Inside groups: indented, with the group's colour down the left; folded away: no row.
     const depth = L.groupsOf(ui.tracks, t.lane).length;
     if (depth) { row.style.paddingLeft = `${depth * 12}px`; row.style.setProperty('--group', ui.tracks[t.output].color); row.classList.add('in-group'); }
@@ -260,6 +277,26 @@ function renderHeads() {
     row.onpointerdown = (e) => selectLane(t.lane, e.shiftKey || e.ctrlKey || e.metaKey);
     meters[t.lane] = row.querySelector('.meter i');
     rows.append(row);
+    // Its take lanes: a name each; a click selects that whole take (Enter puts it in the comp).
+    const n = view.takesOf(t.lane);
+    if (n) {
+      const g = ui.takeLanes.find((tl) => tl.lane === t.lane)?.groups[0];
+      const box = document.createElement('div');
+      box.className = 'take-heads';
+      for (let k = 0; k < n; k++) {
+        const th = document.createElement('div');
+        th.className = 'take-head';
+        th.textContent = g?.takes[k]?.name || `Take ${k + 1}`;
+        th.title = 'Click to select this take; Enter puts it in the comp, ↑ ↓ pick another';
+        th.onpointerdown = (e) => {
+          e.stopPropagation();
+          selectLane(t.lane);
+          if (g?.takes[k]) { ui.sel = new Set(); ui.takeSel = { lane: t.lane, group: g.id, take: k, from: g.origin, to: g.origin + g.length }; }
+        };
+        box.append(th);
+      }
+      rows.append(box);
+    }
   }
 }
 
@@ -297,7 +334,7 @@ function selectLane(lane, add = false) {
     ui.lanes.add(lane);
     ui.lane = lane;
   }
-  [...$('head-rows').children].forEach((row, i) => row.classList.toggle('sel', ui.lanes.has(i)));
+  for (const row of $('head-rows').querySelectorAll('.head')) row.classList.toggle('sel', ui.lanes.has(Number(row.dataset.lane)));
 }
 
 // Ctrl+G: the selected tracks into a new group; Ctrl+Shift+G takes the selected group away.
@@ -405,6 +442,7 @@ function timelineKey(pos, tempo, loop, sections) {
     tempo.bpm, tempo.beats, tempo.startOffset, ui.gridPx, ui.lane, ui.recording, ui.auto,
     ui.autoHot?.lane, ui.autoHot?.point, [...ui.sel].join(), [...ui.armed].join(),
     loop.on, loop.start, loop.end, sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
+    ui.takeSel ? JSON.stringify(ui.takeSel) : '',
   ].join('|');
 }
 let lastClips = null, lastTracks = null;
@@ -428,6 +466,7 @@ function frame() {
     playhead: pos, gridPx: ui.gridPx, audible: (lane) => L.audible(ui.tracks, lane),
     armed: ui.armed, recording: ui.recording, loop: d?.kind === 'loop' ? d.loop : loop,
     box: d?.kind === 'box' && d.moved ? d.box : null,
+    takes: ui.takeLanes, takeSel: ui.takeSel,
     sections: d?.kind === 'section' && d.moved ? sections.map((m) => (m.id === d.id ? { ...m, t: d.t } : m)).sort((a, b) => a.t - b.t) : sections,
     auto: ui.auto ? {
       key: autoKey,
@@ -602,7 +641,7 @@ window.addEventListener('ripple:show-automation', (e) => {
 // a clip's header band, and on a point or line even inside it (the band itself moves clips).
 function autoLane(x, y) {
   const lane = view.lane(y);
-  if (!ui.auto || y < RULER_H || lane >= ui.tracks.length) return null;
+  if (!ui.auto || y < RULER_H || lane >= ui.tracks.length || view.takeAt(y)) return null;
   if (y - view.y(lane) >= 18) return lane;
   const key = autoKey(lane);
   return grabAuto(ui.tracks[lane].automation[key] || [], view, lane, key, x, y) ? lane : null;
@@ -643,6 +682,83 @@ function startAuto(lane, x, y, e) {
   ui.drag = d;
 }
 
+// ---- Take lanes and comping ----
+
+// A press on a take lane: drag across it to select a range of that take (Enter puts it in the
+// comp); a click selects the stretch of the comp under it, on this take.
+function startTakeSel(tk, x, y, e) {
+  const t0 = view.time(x);
+  const groups = ui.takeLanes.find((tl) => tl.lane === tk.lane)?.groups || [];
+  const dist = (g) => (t0 < g.origin ? g.origin - t0 : t0 > g.origin + g.length ? t0 - g.origin - g.length : 0);
+  const g = groups.slice().sort((a, b) => dist(a) - dist(b))[0];
+  selectLane(tk.lane);
+  ui.sel = new Set();
+  roll.blur();
+  if (!g || tk.take >= g.takes.length) { ui.takeSel = null; return; }
+  const clampT = (t) => Math.max(g.origin, Math.min(g.origin + g.length, t));
+  const a = clampT(snapped(t0, e));
+  const d = { kind: 'takesel', x0: x, y0: y, moved: false };
+  d.update = (x2, _y, ev) => {
+    const b = clampT(snapped(view.time(x2), ev));
+    ui.takeSel = { lane: tk.lane, group: g.id, take: tk.take, from: Math.min(a, b), to: Math.max(a, b) };
+  };
+  d.finish = () => { if (ui.takeSel && ui.takeSel.to - ui.takeSel.from < 0.005) ui.takeSel = null; };
+  d.click = () => {
+    const r = g.ranges.find((c) => t0 >= c.from && t0 < c.to);
+    ui.takeSel = { lane: tk.lane, group: g.id, take: tk.take, from: r ? r.from : g.origin, to: r ? r.to : g.origin + g.length };
+  };
+  ui.drag = d;
+}
+
+// The selected take range goes into the comp (the main lane plays it).
+async function promoteTake() {
+  const s = ui.takeSel;
+  const g = s && ui.takeGroups.find((x) => x.id === s.group);
+  const take = g?.takes[s.take];
+  if (!take) return;
+  await change('Comp', (w, r) => L.compRange(w, r, g.id, take.id, s.from, s.to));
+}
+
+// ↑ ↓: the take above or below plays the selected range (a take lane's selection, or the
+// selected comp segment's stretch).
+function stepTake(dir) {
+  let s = ui.takeSel;
+  if (!s) {
+    const seg = compSegment();
+    if (!seg) return;
+    const { g, r } = seg;
+    s = { lane: g.lane, group: g.id, take: g.takes.findIndex((t) => t.id === r.take), from: r.from, to: r.to };
+  }
+  const g = ui.takeGroups.find((x) => x.id === s.group);
+  if (!g) return;
+  const k = Math.max(0, Math.min(g.takes.length - 1, s.take + dir));
+  ui.takeSel = { ...s, take: k };
+  ui.sel = new Set();
+  if (k !== s.take || !ui.takeSel) promoteTake();
+  toast(`${g.takes[k].name} plays ${ui.takeSel.to - ui.takeSel.from >= g.length - 1e-3 ? 'the whole loop' : 'the selection'}`);
+}
+
+// The one selected clip, when it is a segment of a comp on a track showing its take lanes.
+function compSegment() {
+  if (ui.sel.size !== 1) return null;
+  const id = [...ui.sel][0];
+  for (const tl of ui.takeLanes) {
+    for (const g of tl.groups) {
+      const r = g.ranges.find((x) => x.src === id);
+      if (r) return { g, r };
+    }
+  }
+  return null;
+}
+
+async function toggleTakeLanes(lane = ui.lane) {
+  const t = ui.tracks[lane];
+  if (!t) return;
+  if (!t.takeLanes && !ui.takeGroups.some((g) => g.lane === lane)) return toast('No takes on this track yet: loop a range (Ctrl+L) and record over it (R) to make some');
+  await change(t.takeLanes ? 'Hide take lanes' : 'Show take lanes', (w, r) => L.setTrack(w, r, lane, { takeLanes: !t.takeLanes }));
+  if (t.takeLanes) ui.takeSel = null;
+}
+
 // A clip as it would be with one edge or fade dragged to time t (the same limits core/lite.js uses).
 function shape(k, part, t) {
   if (part === 'start') {
@@ -668,6 +784,9 @@ ink.addEventListener('pointerdown', (e) => {
     seek(snapped(view.time(x), e));
     return;
   }
+  // A take lane: select a range on that take.
+  const tk = view.takeAt(y);
+  if (tk) return startTakeSel(tk, x, y, e);
   // Automation mode: below a clip's header band, presses edit the lane's envelope.
   const lane = autoLane(x, y);
   if (lane != null) return startAuto(lane, x, y, e);
@@ -885,7 +1004,8 @@ async function record() {
   }
   if (!ui.armed.size) await toggleArm(ui.lane);
   if (!ui.armed.size) return;
-  ui.recording = { from: engine.position() / RATE };
+  const lp = song.loop();
+  ui.recording = { from: engine.position() / RATE, loop: lp.on ? { start: Math.round(lp.start * RATE), end: Math.round(lp.end * RATE) } : null };
   midi.startRecording();
   engine.record(true);
   $('rec').classList.add('on');
@@ -895,6 +1015,7 @@ async function record() {
 async function endRecording() {
   engine.record(false);
   const from = ui.recording?.from ?? 0;
+  const loop = ui.recording?.loop ?? null;
   ui.recording = null;
   // Notes played on armed instrument tracks become a MIDI clip on each.
   const to = engine.position() / RATE;
@@ -909,10 +1030,11 @@ async function endRecording() {
   $('rec').classList.remove('on');
   const { takes, dropped } = await engine.takes();
   if (dropped) toast(`${dropped} blocks of the recording were lost`);
-  const items = await song.addRecordings(takes);
+  const items = await song.addRecordings(takes, loop);
   if (items?.length) {
     ui.sel = new Set(items.map((i) => i.id));
-    toast(items.length > 1 ? `Recorded ${items.length} takes` : 'Recorded a take');
+    const passes = items.filter((i) => i.takeGroup).reduce((n, i) => Math.max(n, i.takes.length), 0);
+    toast(passes ? `Recorded ${passes} takes: they show under the track (Ctrl+Shift+T). Drag across a take and press Enter to comp it` : items.length > 1 ? `Recorded ${items.length} takes` : 'Recorded a take');
   }
 }
 
@@ -980,16 +1102,15 @@ async function runExport() {
   const draft = $('export-draft').checked;
   const format = { kind, bits: Number(bits) };
   if (!engine.native) return worker.postMessage({ wasm: engine.wasm, job, format, target }, transfer);
-  // The desktop app renders through its own engine, with the plug-ins; the worker encodes.
+  // The desktop app renders through its own engine, with the plug-ins, and runs a loudness
+  // target's passes there too; the page only fetches the result, and the worker encodes it.
   try {
     const messages = await song.offlineMessages();
-    const frames = job.end - job.start;
     const progress = (p) => { bar.firstChild.style.width = `${Math.round(p * 100)}%`; };
-    const renderWith = (masterFx, p, gain) => engine.render([...messages, { type: 'masterfx', ...masterFx }, ...(gain == null ? [] : [{ type: 'master', gain }])], job.start, frames, p);
-    rendering = toTarget(renderWith, engine.wasm, job.masterFx, target, progress, job.master ?? 1);
+    rendering = toTargetNative(engine, messages, job, target, progress);
     const out = await rendering.finally(() => { rendering = null; if (!$('export-box').hidden) $('export-go').disabled = false; });
     if (exporting !== worker) return; // cancelled while it rendered
-    worker.postMessage({ format, target, rendered: out }, [out.left.buffer, out.right.buffer]);
+    worker.postMessage({ format, target, rendered: out }, [out.buffer]);
   } catch (err) {
     if (exporting !== worker) return;
     toast(`Export failed: ${err.message}`);
@@ -1030,6 +1151,7 @@ async function saveFile() {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   toast(`Saved ${name}: it opens in Flowstate too`);
+  autosave.saved();
 }
 
 $('open-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await openText(await f.text(), f.name); e.target.value = ''; };
@@ -1146,7 +1268,7 @@ add({ id: 'end', name: 'Go to the end of the song', keys: ['End'], run: () => se
 add({ id: 'open', name: 'Open a song…', keys: ['Ctrl+O'], run: () => $('open-file').click() });
 add({ id: 'save', name: 'Save the song', keys: ['Ctrl+S'], run: saveFile });
 add({ id: 'add-audio', name: 'Add audio files at the playhead…', keys: ['Ctrl+I'], run: () => $('add-file').click() });
-add({ id: 'new', name: 'New song', keys: ['Alt+N'], run: () => { if (!song.dirty || confirm('Start a new song? Unsaved changes will be lost.')) { song.newSong(); view.fit(0); } } });
+add({ id: 'new', name: 'New song', keys: ['Alt+N'], run: () => { if (!song.dirty || confirm('Start a new song? Unsaved changes will be lost.')) { autosave.saved(); song.newSong(); view.fit(0); } } });
 add({ id: 'undo', name: 'Undo', keys: ['Ctrl+Z'], when: () => song.undos.length > 0, run: async () => toast(`Undid ${await song.undo()}`) });
 add({ id: 'redo', name: 'Redo', keys: ['Ctrl+Shift+Z', 'Ctrl+Y'], when: () => song.redos.length > 0, run: async () => toast(`Redid ${await song.redo()}`) });
 add({ id: 'zoom-in', name: 'Zoom in', keys: ['='], run: () => view.zoom(1.5, view.x(engine.position() / RATE)) });
@@ -1173,7 +1295,7 @@ add({
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
 add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Delete clips', (w) => { for (const id of ids) L.removeClip(w, id); }); } });
-add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); } });
+add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); ui.takeSel = null; } });
 add({ id: 'select-all', name: 'Select every clip', keys: ['Ctrl+A'], run: () => { ui.sel = new Set(ui.clips.map((c) => c.id)); } });
 add({ id: 'group', name: 'Group the selected tracks', keys: ['Ctrl+G'], run: groupSelected });
 add({ id: 'ungroup', name: 'Ungroup', keys: ['Ctrl+Shift+G'], run: ungroupSelected });
@@ -1202,7 +1324,11 @@ add({ id: 'back-to-arrangement', name: 'Back to Arrangement: every track plays t
 add({ id: 'launch-scene', name: 'Launch the selected scene (Session View)', when: () => session.open, run: () => session.launchScene() });
 add({ id: 'insert-scene', name: 'Insert a scene (Session View)', when: () => session.open, run: () => session.insertScene() });
 add({ id: 'midi-clip', name: 'New MIDI clip at the playhead (one bar)', keys: ['Ctrl+Shift+M'], run: () => newMidiClip() });
-add({ id: 'instrument', name: 'Instrument track or audio track (selected track)', keys: ['Ctrl+Shift+T'], run: () => toggleInstrument() });
+add({ id: 'instrument', name: 'Instrument track or audio track (selected track)', keys: ['Ctrl+Alt+I'], run: () => toggleInstrument() });
+add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', keys: ['Ctrl+Shift+T'], run: () => toggleTakeLanes() });
+add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
+add({ id: 'take-up', name: 'Comp: the take above plays the selected range', keys: ['ArrowUp'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(-1) });
+add({ id: 'take-down', name: 'Comp: the take below plays the selected range', keys: ['ArrowDown'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(1) });
 add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => change('Sampler', (w, r) => L.setInstrument(w, r, ui.lane, 'sampler')) });
 add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => change('Drum Rack', (w, r) => L.setInstrument(w, r, ui.lane, 'drums')) });
 add({ id: 'computer-midi', name: 'Computer MIDI keyboard on or off', keys: ['Ctrl+Shift+K'], run: () => { midi.setComputer(!midi.state.computer); toast(midi.state.computer ? 'The computer keyboard plays notes: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity. Ctrl+Shift+K turns it off' : 'Computer keyboard off'); } });
@@ -1336,6 +1462,42 @@ function toast(text) {
 
 window.addEventListener('beforeunload', (e) => { if (song.dirty) e.preventDefault(); });
 
+// ---- Autosave and recovery (autosave.js) ----
+
+const autosave = new Autosave({ store: typeof indexedDB !== 'undefined' ? idbStore() : memoryStore(), session: M.newId('s'), song });
+holdSession(autosave.session);
+song.onChange(() => autosave.changed());
+// Hidden (another tab, minimised, closing): keep it now, while the page can still write.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') autosave.flush(); });
+window.addEventListener('pagehide', () => autosave.flush());
+
+// Offers what a crashed (or closed) page kept: the newest first, one at a time.
+async function offerRecovery() {
+  const [r] = await autosave.pending().catch(() => []);
+  const box = $('recover');
+  if (!r) { box.hidden = true; return; }
+  $('recover-text').textContent = `Recover unsaved changes to “${r.title}” from ${when(r.savedAt)}?`;
+  box.hidden = false;
+  $('recover-go').onclick = async () => {
+    if (song.dirty && !confirm('Recovering replaces the open song, which has unsaved changes. Recover anyway?')) return;
+    box.hidden = true;
+    const b = await autosave.load(r);
+    await openText(pack({ room: b.room, items: b.items, links: b.links, comments: b.comments }, b.files), `recovered from ${when(r.savedAt)}`);
+    // Still not in a file: unsaved, and kept by this page from now on before the old copy goes.
+    song.dirty = true;
+    song.emit();
+    await autosave.flush();
+    await autosave.discard(r);
+    offerRecovery();
+  };
+  $('recover-discard').onclick = async () => {
+    if (!confirm(`Discard the unsaved changes to “${r.title}” from ${when(r.savedAt)}? They can't be recovered after this.`)) return;
+    box.hidden = true;
+    await autosave.discard(r);
+    offerRecovery();
+  };
+}
+
 // ---- Start ----
 
 song.newSong();
@@ -1346,4 +1508,5 @@ if (new URLSearchParams(location.search).has('demo')) {
 }
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
-window.ripple = { song, engine, view, commands, ui, roll, session, mixer }; // for the console and the browser test
+offerRecovery();
+window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave }; // for the console and the browser test

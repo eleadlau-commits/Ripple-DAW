@@ -412,6 +412,80 @@ pub fn true_peak(left: &[f32], right: &[f32]) -> f32 {
     peak
 }
 
+/// [`true_peak`] a block at a time, for audio that comes in pieces (an export measured as it
+/// streams through the master): the same result as over the whole, without holding it.
+/// Offline only (it keeps a growing scratch buffer).
+#[derive(Debug, Clone)]
+pub struct TruePeak {
+    phases: [[f32; TP_TAPS]; 3],
+    /// Per channel: the last `TP_TAPS - 1` samples (zeros before the first), then the block.
+    buf: [Vec<f32>; 2],
+    /// Samples taken per channel.
+    seen: usize,
+    peak: f32,
+}
+
+impl Default for TruePeak {
+    fn default() -> Self {
+        Self {
+            phases: tp_phases(),
+            buf: [vec![0.0; TP_TAPS - 1], vec![0.0; TP_TAPS - 1]],
+            seen: 0,
+            peak: 0.0,
+        }
+    }
+}
+
+impl TruePeak {
+    /// Interpolates around every sample whose window `buf` now holds, up to sample `real`
+    /// (exclusive), then keeps the last `TP_TAPS - 1` samples for the next block.
+    fn run(&mut self, real: usize) {
+        // buf[0] is sample `seen - buf.len()`; a window starting at buf[w] is around sample
+        // w + that + TP_TAPS / 2 - 1 (taps reach TP_TAPS/2 - 1 back and TP_TAPS/2 ahead).
+        let first = self.seen as isize - self.buf[0].len() as isize + TP_TAPS as isize / 2 - 1;
+        for ch in &self.buf {
+            for (w, win) in ch.windows(TP_TAPS).enumerate() {
+                let i = first + w as isize;
+                if i < 0 || i as usize >= real {
+                    continue;
+                }
+                for row in &self.phases {
+                    let mut acc = 0.0f32;
+                    for k in 0..TP_TAPS {
+                        acc += row[k] * win[k];
+                    }
+                    self.peak = self.peak.max(acc.abs());
+                }
+            }
+        }
+        for ch in &mut self.buf {
+            let keep = ch.len() - (TP_TAPS - 1);
+            ch.drain(..keep);
+        }
+    }
+
+    pub fn process(&mut self, left: &[f32], right: &[f32]) {
+        for (c, x) in [left, right].into_iter().enumerate() {
+            self.buf[c].extend_from_slice(x);
+            self.peak = x.iter().fold(self.peak, |p, v| p.max(v.abs()));
+        }
+        self.seen += left.len().min(right.len());
+        self.run(usize::MAX);
+    }
+
+    /// The true peak of everything taken (a gain); the last samples' look-ahead reads silence,
+    /// as [`true_peak`]'s does past the end.
+    pub fn finish(mut self) -> f32 {
+        let real = self.seen;
+        for ch in &mut self.buf {
+            ch.extend_from_slice(&[0.0; TP_TAPS / 2]);
+        }
+        self.seen += TP_TAPS / 2;
+        self.run(real);
+        self.peak
+    }
+}
+
 /// A whole render's integrated loudness (LUFS) and true peak (gain), for export targets.
 pub fn analyse(left: &[f32], right: &[f32]) -> (f32, f32) {
     let mut m = Loudness::default();

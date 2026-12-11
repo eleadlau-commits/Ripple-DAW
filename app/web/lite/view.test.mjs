@@ -104,3 +104,44 @@ test('a box selects the clips it touches', () => {
   const ids = boxed(clips, v, 50, v.y(0) + 5, 250, v.y(1) + 5).map((c) => c.id);
   assert.deepEqual(ids, ['a', 'b']);
 });
+
+test('take lanes under a track push the tracks below down and are found by y', async () => {
+  const { View, TRACK_H, TAKE_H, RULER_H, hit } = await import('./view.js');
+  const v = new View();
+  v.setHidden(new Set(), 8);
+  v.setTakes(new Map([[1, 3]]));
+  assert.equal(v.y(0), RULER_H);
+  assert.equal(v.y(1), RULER_H + TRACK_H);
+  assert.equal(v.y(2), RULER_H + 2 * TRACK_H + 3 * TAKE_H, 'below the take lanes');
+  assert.equal(v.y(9), RULER_H + 9 * TRACK_H + 3 * TAKE_H, 'past the last track too');
+  assert.equal(v.lane(v.y(2) + 5), 2);
+  assert.equal(v.lane(v.y(1) + TRACK_H + 5), 1, 'a take lane belongs to its track');
+  assert.deepEqual(v.takeAt(v.y(1) + TRACK_H + TAKE_H + 2), { lane: 1, take: 1 });
+  assert.equal(v.takeAt(v.y(1) + 10), null, 'the track\'s own row');
+  assert.equal(v.extra(), 3 * TAKE_H);
+  // A clip doesn't reach down into its track's take lanes.
+  const clips = [{ id: 'a', lane: 1, at: 0, len: 10 }];
+  v.scrollX = 0;
+  assert.equal(hit(clips, v, 10, v.y(1) + 10)?.id, 'a');
+  assert.equal(hit(clips, v, 10, v.y(1) + TRACK_H + 10), null);
+  // Folded away: no take lanes.
+  v.setHidden(new Set([1]), 8);
+  v.setTakes(new Map([[1, 3]]));
+  assert.equal(v.extra(), 0);
+  v.setTakes(null);
+  v.setHidden(new Set(), 8);
+  assert.equal(v.y(2), RULER_H + 2 * TRACK_H);
+});
+
+test('two commands on one key: the last added that is available runs', () => {
+  const c = new Commands();
+  const ran = [];
+  let busy = false;
+  c.add({ id: 'home', name: 'Home', keys: ['Enter'], run: () => ran.push('home') });
+  c.add({ id: 'promote', name: 'Promote', keys: ['Enter'], when: () => busy, run: () => ran.push('promote') });
+  const ev = { key: 'Enter', code: 'Enter', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false };
+  c.key(ev);
+  busy = true;
+  c.key(ev);
+  assert.deepEqual(ran, ['home', 'promote']);
+});

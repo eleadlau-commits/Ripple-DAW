@@ -12,7 +12,9 @@ const shot = process.argv[3];
 
 (async () => {
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
-  const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+  // A context of its own, so a second page shares its storage (autosave and recovery).
+  const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+  const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error' && !/GL Driver/.test(m.text())) errors.push(m.text()); });
@@ -629,6 +631,72 @@ const shot = process.argv[3];
     await page.keyboard.press('Tab');
     assert.ok(await page.evaluate(() => document.getElementById('session').hidden), 'Tab closes the grid');
 
+    // Loop recording into take lanes: loop 2-4 s, record two passes and a bit on track 7, then
+    // comp a range from the first take (drag across it, Enter) and step it to the next (↓).
+    await page.keyboard.press('Control+l');
+    await page.waitForFunction(() => ripple.song.loop().on);
+    await page.locator('.head').nth(6).click({ position: { x: 30, y: 14 } });
+    await page.evaluate(() => ripple.engine.seek(2 * 48000));
+    await page.keyboard.press('a');
+    await page.waitForFunction(() => ripple.ui.armed.has(6), null, { timeout: 5000 });
+    await page.keyboard.press('r');
+    await page.waitForTimeout(4700);
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.ui.takeGroups.some((g) => g.lane === 6), null, { timeout: 8000 });
+    const group = await page.evaluate(() => {
+      const g = ripple.ui.takeGroups.find((x) => x.lane === 6);
+      return { origin: g.origin, length: g.length, takes: g.takes.length, ranges: g.ranges.map((r) => [r.from, r.to, g.takes.findIndex((t) => t.id === r.take)]), lanes: ripple.song.tracks()[6].takeLanes };
+    });
+    assert.ok(group.takes >= 2, `two passes at least: ${JSON.stringify(group)}`);
+    assert.ok(Math.abs(group.origin - 2) < 1e-6 && Math.abs(group.length - 2) < 0.01, `takes span the loop: ${JSON.stringify(group)}`);
+    assert.deepEqual(group.ranges, [[group.origin, group.origin + group.length, group.takes - 1]], 'the last take plays');
+    assert.ok(group.lanes, 'the take lanes show');
+    assert.equal(await page.locator('.take-head').count(), group.takes, 'a lane per take');
+    if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-takes.png') });
+    // Bring the take lanes into view above the return tracks (wheel over the timeline).
+    const ink = await page.locator('#ink').boundingBox();
+    await page.mouse.move(ink.x + 200, ink.y + 40);
+    for (let i = 0; i < 10; i++) {
+      const low = await page.evaluate(() => { const r = document.getElementById('ink').getBoundingClientRect(); return r.top + ripple.view.y(6) + 72 + 30 > r.bottom; });
+      if (!low) break;
+      await page.mouse.wheel(0, 60);
+      await page.waitForTimeout(50);
+    }
+    const lane0 = await page.evaluate(() => {
+      const r = document.getElementById('ink').getBoundingClientRect();
+      const y = r.top + ripple.view.y(6) + 72 + 15;
+      return { x0: r.left + ripple.view.x(2.5), x1: r.left + ripple.view.x(3), y };
+    });
+    await page.mouse.move(lane0.x0, lane0.y);
+    await page.mouse.down();
+    await page.mouse.move(lane0.x1, lane0.y, { steps: 6 });
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => ripple.ui.takeSel?.take), 0, 'a range of the first take is selected');
+    await page.keyboard.press('Enter');
+    const comped = () => page.evaluate(() => {
+      const g = ripple.ui.takeGroups.find((x) => x.lane === 6);
+      return g.ranges.map((r) => [Math.round(r.from * 100) / 100, Math.round(r.to * 100) / 100, g.takes.findIndex((t) => t.id === r.take)]);
+    });
+    await page.waitForFunction(() => ripple.ui.takeGroups.find((x) => x.lane === 6).ranges.length === 3);
+    const last = group.takes - 1;
+    assert.deepEqual(await comped(), [[2, 2.5, last], [2.5, 3, 0], [3, 4, last]], 'Enter comps the range');
+    assert.equal(await page.evaluate(() => ripple.song.clips().filter((c) => c.lane === 6).length), 3, 'three segments in the main lane');
+    await page.keyboard.press('ArrowDown');
+    await page.waitForFunction(() => ripple.ui.takeSel?.take === 1);
+    await page.waitForTimeout(200);
+    const stepped = await comped();
+    assert.deepEqual(stepped[1], [2.5, 3, 1], `↓ picks the next take: ${JSON.stringify(stepped)}`);
+    await page.keyboard.press('Control+Shift+T');
+    await page.waitForFunction(() => !ripple.song.tracks()[6].takeLanes);
+    assert.equal(await page.locator('.take-head').count(), 0, 'Ctrl+Shift+T hides them');
+    // Back as it was: undo the lanes, the comps and the recording; disarm; loop off.
+    for (let i = 0; i < 4; i++) { await page.keyboard.press('Control+z'); await page.waitForTimeout(150); }
+    await page.waitForFunction(() => !ripple.ui.takeGroups.length);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('a');
+    await page.keyboard.press('Control+l');
+    await page.waitForFunction(() => !ripple.song.loop().on && !ripple.ui.armed.size);
+
     // Export the whole song as 16-bit FLAC.
     const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');
@@ -660,6 +728,28 @@ const shot = process.argv[3];
     lite.on('pageerror', (e) => errors.push(`handoff: ${e.message}`));
     await lite.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
     assert.equal(await lite.evaluate(() => ripple.song.room.title), 'Demo song');
+
+    // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
+    // and a page opened after this one is gone (crashed) offers it back.
+    await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Kept safe'; }));
+    assert.ok(await page.evaluate(() => ripple.song.dirty && ripple.autosave.timer != null), 'an autosave is on its way');
+    await page.evaluate(() => ripple.autosave.flush());
+    const keptClips = await page.evaluate(() => ripple.song.clips().length);
+    await page.close({ runBeforeUnload: false });
+    const again = await ctx.newPage();
+    again.on('pageerror', (e) => errors.push(`recover: ${e.message}`));
+    await again.goto(`${url}?demo`);
+    await again.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
+    await again.waitForSelector('#recover:not([hidden])', { timeout: 5000 });
+    assert.match(await again.textContent('#recover-text'), /Kept safe.*today at/);
+    await again.click('#recover-go');
+    // Opened, marked unsaved, kept by this page, and the old copy gone.
+    await again.waitForFunction(() => ripple.song.room.title === 'Kept safe' && ripple.song.dirty, null, { timeout: 20000 });
+    await again.waitForFunction(async () => (await ripple.autosave.pending()).length === 0 && (await ripple.autosave.store.records()).length === 1, null, { timeout: 10000 });
+    assert.equal(await again.evaluate(() => ripple.song.clips().length), keptClips, 'with every clip');
+    assert.ok(await again.evaluate(() => ripple.song.dirty), 'still unsaved');
+    assert.ok(await again.evaluate(() => ripple.song.room.finished?.media && !!ripple.song.files[ripple.song.room.finished.media]), 'and its files');
+    assert.ok(await again.evaluate(() => document.getElementById('recover').hidden), 'nothing more to recover');
 
     assert.deepEqual(errors, []);
     console.log('lite: ok');

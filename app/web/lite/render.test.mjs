@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { render, renderTo, toTarget, masterPass, masterOff, analyse, encode, normalize, peakOf } from './render.js';
+import { render, renderTo, toTarget, toTargetNative, masterPass, masterOff, analyse, encode, normalize, peakOf } from './render.js';
 
 const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
 const flat = (n, v) => ({ left: new Float32Array(n).fill(v), right: new Float32Array(n).fill(v) });
@@ -174,6 +174,38 @@ test('a LUFS target drives the limiter until the song measures it, true peak und
   assert.ok(out.passes > 1, 'took more than one pass');
   assert.equal(renders, 1, 'the song is rendered once, whatever the passes');
   assert.ok(Math.abs(later.lufs - out.lufs) < 1e-6);
+
+  // The desktop engine's way: the render is kept there, passes come back as measures only,
+  // the chosen one is kept in place and fetched once. A stand-in link does it with the wasm.
+  const calls = [];
+  let kept = null;
+  const chainFx = (chain) => ({ fx: chain.findLast((m) => m.type === 'masterfx'), gain: chain.findLast((m) => m.type === 'master')?.gain ?? 1 });
+  const link = {
+    async renderKeep(messages, start, frames) {
+      calls.push('render');
+      const { fx, gain } = chainFx(messages);
+      kept = render(wasm, { ...job, masterFx: fx, master: gain, start, end: start + frames });
+      return frames;
+    },
+    async masterPass({ chain = [], keep = false, normalize: norm = false }) {
+      calls.push(keep ? 'keep' : norm ? 'normalize' : chain.length ? 'measure' : 'as is');
+      let o = kept;
+      if (chain.length) { const { fx, gain } = chainFx(chain); o = masterPass(wasm, kept, fx, gain); }
+      if (norm) { o = { left: kept.left.slice(), right: kept.right.slice() }; normalize(o.left, o.right); }
+      if (keep || norm) kept = { left: o.left, right: o.right };
+      return { ...analyse(wasm, o.left, o.right), peak: peakOf(o.left, o.right) };
+    },
+    async rendered() { calls.push('fetch'); return { ...kept, buffer: null }; },
+  };
+  const native = await toTargetNative(link, [], job, { kind: 'lufs', lufs: -14, truePeak: -1 });
+  assert.equal(native.passes, out.passes);
+  assert.ok(Math.abs(native.lufs - out.lufs) < 1e-6);
+  assert.deepEqual(calls, ['render', ...Array(out.passes).fill('measure').map((x, i) => (i === 4 ? 'keep' : x)), ...(out.passes < 5 ? ['keep'] : []), 'fetch']);
+  assert.ok(Math.abs(analyse(wasm, native.left, native.right).lufs - out.lufs) < 1e-6, 'what is fetched is the chosen pass');
+  calls.length = 0;
+  const peaked = await toTargetNative(link, [], job, { kind: 'peak' });
+  assert.deepEqual(calls, ['render', 'normalize', 'fetch']);
+  assert.ok(Math.abs(20 * Math.log10(peaked.peak) + 0.3) < 1e-3);
 });
 
 test('the master chain on a pre-master render matches a full render', async () => {

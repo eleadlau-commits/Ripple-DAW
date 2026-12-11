@@ -306,7 +306,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   // A new empty MIDI clip of one bar in an empty slot of an instrument track; it opens in the
   // piano roll.
   async function newMidi(lane, scene) {
-    if (!ui.tracks[lane]?.instrument) return toast('MIDI clips go on instrument tracks (Ctrl+Shift+T makes one)');
+    if (!ui.tracks[lane]?.instrument) return toast('MIDI clips go on instrument tracks (Ctrl+Alt+I makes one)');
     await change('New MIDI clip', (w, r) => L.setSlot(w, r, lane, scene, L.emptyMidiSlot(song.room)));
     editMidi(lane, scene);
   }

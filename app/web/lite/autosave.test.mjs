@@ -1,0 +1,121 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Autosave, memoryStore, EVERY } from './autosave.js';
+
+// A song stand-in, a clock and timers the test drives by hand.
+function rig(session = 'a', store = memoryStore(), live = async () => new Set()) {
+  const song = {
+    dirty: false, roomId: 'r1', title: 'Night bus', files: { m1: { mime: 'audio/wav', data: 'AAAA' } },
+    autosaveState() { return { title: this.title, room: { id: this.roomId, title: this.title }, items: [{ id: 'i1', media: 'm1' }], links: [], comments: [], media: ['m1'] }; },
+  };
+  const timers = [];
+  let t = 1000;
+  const writes = [];
+  const putFile = store.putFile;
+  store.putFile = async (id, f) => { writes.push(id); return putFile(id, f); };
+  const a = new Autosave({
+    store, session, song, now: () => t, live,
+    setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimer: (h) => { timers[h - 1].fn = null; },
+    idle: (fn) => fn(),
+  });
+  return { a, song, store, timers, writes, tick: (ms) => { t += ms; }, fire: async () => { const x = timers.shift(); x?.fn?.(); await a.writing; } };
+}
+
+test('nothing is kept while the song has no unsaved changes', async () => {
+  const { a, timers, store } = rig();
+  a.changed();
+  assert.equal(timers.length, 0);
+  await a.flush();
+  assert.equal((await store.records()).length, 0);
+});
+
+test('a change is kept once, about 30 s later, however many changes come', async () => {
+  const { a, song, timers, store, fire } = rig();
+  song.dirty = true;
+  a.changed(); a.changed(); a.changed();
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, EVERY);
+  assert.equal((await store.records()).length, 0, 'not yet');
+  await fire();
+  const [r] = await store.records();
+  assert.equal(r.key, 'a:r1');
+  assert.equal(r.title, 'Night bus');
+  assert.equal(r.savedAt, 1000);
+  assert.deepEqual(await store.file('m1'), { mime: 'audio/wav', data: 'AAAA' });
+  a.changed();
+  assert.equal(timers.length, 1, 'the next change starts a new timer');
+});
+
+test('audio files are written once, the song\'s text every time', async () => {
+  const { a, song, store, writes, tick } = rig();
+  song.dirty = true;
+  await a.flush();
+  tick(5000);
+  song.title = 'Night bus 2';
+  await a.flush();
+  assert.deepEqual(writes, ['m1']);
+  const [r] = await store.records();
+  assert.equal(r.title, 'Night bus 2');
+  assert.equal(r.savedAt, 6000);
+});
+
+test('saving to the file clears the kept copy and its files', async () => {
+  const { a, song, store } = rig();
+  song.dirty = true;
+  await a.flush();
+  song.dirty = false;
+  await a.saved();
+  assert.equal((await store.records()).length, 0);
+  assert.deepEqual(await store.fileKeys(), []);
+});
+
+test('another page\'s record is offered only when that page is gone, and can be loaded or discarded', async () => {
+  const store = memoryStore();
+  const first = rig('a', store);
+  first.song.dirty = true;
+  await first.a.flush();
+  // A second page while the first is open: nothing to recover.
+  const open = rig('b', store, async () => new Set(['a']));
+  assert.equal((await open.a.pending()).length, 0);
+  // The first page crashed: its record is offered, with its audio.
+  const later = rig('c', store, async () => new Set());
+  const [r] = await later.a.pending();
+  assert.equal(r.session, 'a');
+  const loaded = await later.a.load(r);
+  assert.equal(loaded.room.title, 'Night bus');
+  assert.deepEqual(loaded.files, { m1: { mime: 'audio/wav', data: 'AAAA' } });
+  assert.equal((await later.a.pending()).length, 1, 'loading keeps it until the page keeps its own copy');
+  await later.a.discard(r);
+  assert.equal((await later.a.pending()).length, 0);
+  assert.deepEqual(await store.fileKeys(), [], 'its files go with it');
+  // Its own page never offers its own record.
+  assert.equal((await first.a.pending()).length, 0);
+});
+
+test('only the newest records are kept', async () => {
+  const store = memoryStore();
+  for (let i = 0; i < 12; i++) {
+    const x = rig(`s${i}`, store);
+    x.song.dirty = true;
+    x.tick(i * 1000);
+    await x.a.flush();
+  }
+  const all = await store.records();
+  assert.equal(all.length, 8);
+  assert.ok(!all.some((r) => r.session === 's0'), 'the oldest went');
+});
+
+test('a write that fails is logged and the next one still runs', async () => {
+  const { a, song, store } = rig();
+  song.dirty = true;
+  const put = store.putRecord;
+  store.putRecord = async () => { throw new Error('quota'); };
+  const warn = console.warn;
+  console.warn = () => {};
+  await a.flush();
+  console.warn = warn;
+  store.putRecord = put;
+  await a.flush();
+  assert.equal((await store.records()).length, 1);
+});
