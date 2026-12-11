@@ -429,9 +429,19 @@ export function createDevices({ root, song, engine, change, ui }) {
     return box;
   }
 
+  // Saves the device's (or instrument's) settings as a preset in the browser (browser.js).
+  function saveButton(kind, lane) {
+    const b = h('button', 'dev-btn dev-save', 'Save');
+    b.title = 'Save these settings as a preset (in the browser, Ctrl+Alt+B)';
+    b.onpointerdown = (e) => e.stopPropagation();
+    b.onclick = (e) => { e.stopPropagation(); window.dispatchEvent(new CustomEvent('ripple:save-preset', { detail: { kind, lane } })); };
+    return b;
+  }
+
   // A device's place in its track's chain: its title drags it along the chain, × removes it.
   function chainControls(t, el, key) {
     const head = el.querySelector('.dev-head');
+    if (key !== 'plugins' && L.DEVICE_SETTINGS[key]) head.append(saveButton(key, t.lane));
     const title = head.querySelector('.dev-title');
     title.classList.add('grab');
     title.title = 'Drag to move this device along the chain';
@@ -945,6 +955,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       return box;
     };
     const d = device('Synth', 'synth');
+    d.querySelector('.dev-head').append(saveButton('synth', t.lane));
     const row = h('div', 'params');
     row.append(
       wave('Osc 1', 'osc1'),
@@ -1011,7 +1022,8 @@ export function createDevices({ root, song, engine, change, ui }) {
   // Where a sample can come from: a dropped audio file, a recording from the bin, or an
   // arrangement clip dragged here (app.js sends 'ripple:clip-drop'). `load` gets
   // { media, name, start?, end? } (start and end: shares of the file, from a clip's trim).
-  function sampleDrop(el, load) {
+  // `at`: { lane, pad? } the Sampler's or the pad's, for a row dragged from the browser.
+  function sampleDrop(el, load, at) {
     el.dataset.sampleDrop = '';
     el.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'copy'; el.classList.add('drop-hot'); });
     el.addEventListener('dragleave', () => el.classList.remove('drop-hot'));
@@ -1019,6 +1031,8 @@ export function createDevices({ root, song, engine, change, ui }) {
       e.preventDefault();
       e.stopPropagation();
       el.classList.remove('drop-hot');
+      const row = e.dataTransfer.getData('text/x-ripple-browser');
+      if (row) { window.dispatchEvent(new CustomEvent('ripple:browser-sample', { detail: { id: row, ...at } })); return; }
       const id = e.dataTransfer.getData('text/x-ripple-item');
       if (id) {
         const item = song.bin().find((i) => i.id === id);
@@ -1186,7 +1200,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const play = h('button', 'dev-btn smp-play', '▶');
     play.title = 'Hold to hear it at its root note';
     holdNote(play, t.lane, () => x.root);
-    head.append(name, play, loadButton('Load…', 'Load an audio file', load));
+    head.append(name, play, loadButton('Load…', 'Load an audio file', load), saveButton('sampler', t.lane));
 
     const body = h('div', 'smp-body');
     const left = h('div', 'smp-left');
@@ -1211,7 +1225,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     filt.dataset.flag = 'filter';
     flags.append(mode, loop, filt);
     left.append(flags);
-    sampleDrop(left, load);
+    sampleDrop(left, load, { lane: t.lane });
 
     const row = h('div', 'params');
     row.append(
@@ -1255,6 +1269,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       change('Load pad', (w, r) => L.setPad(w, r, t.lane, i, { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 }));
     };
     const d = device('Drum Rack', 'drums');
+    d.querySelector('.dev-head').append(saveButton('drums', t.lane));
     const body = h('div', 'drum-body');
     const grid = h('div', 'pad-grid');
     padEls = [];
@@ -1270,7 +1285,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         b.append(h('span', 'pad-name', q.media ? q.name || 'Sample' : ''), h('small', 'pad-note', L.noteName(note)));
         b.title = `${q.media ? q.name : 'Empty'} (${L.noteName(note)}): click to hear it and show its settings; drop audio or a clip to load it`;
         holdNote(b, t.lane, () => note, () => { if ((selPads.get(t.lane) ?? 0) !== i) { selPads.set(t.lane, i); render(); } });
-        sampleDrop(b, loadPad(i));
+        sampleDrop(b, loadPad(i), { lane: t.lane, pad: i });
         padEls[i] = b;
         grid.append(b);
       }
@@ -1511,5 +1526,5 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
   }
 
-  return { render, meter };
+  return { render, meter, selectedPad: (lane) => selPads.get(lane) ?? 0 };
 }

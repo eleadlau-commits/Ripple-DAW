@@ -22,6 +22,7 @@
   <label class="tempo" title="Tempo (beats per minute)"><input id="bpm" type="number" min="20" max="999" step="1" value="120"><span>bpm</span></label>
   <label class="quant" title="Global launch quantisation: where Session View clips start and stop"><select id="quant"></select></label>
   <input id="title" class="title" value="" placeholder="Untitled song" spellcheck="false" aria-label="Song title">
+  <button id="browser-btn" class="ghost small" title="Browser: sounds, samples, devices, plug-ins and clips (Ctrl+Alt+B)">Browser</button>
   <button id="session-btn" class="ghost small" title="Session View: launch clips and scenes (Tab)">Session</button>
   <button id="mixer-btn" class="ghost small" title="Mixer: every track, return and the master as channel strips (Ctrl+Alt+M)">Mixer</button>
   <div class="spacer"></div>
@@ -36,6 +37,7 @@
   <span id="master-vol" data-map="master:gain" class="knob" title="Master volume: drag up or down, double-click for 0 dB">0.0 dB</span>
   <div class="meter master" id="master"><i></i></div>
 </header>
+<aside id="browser" class="browser" aria-label="Browser (Ctrl+Alt+B)" hidden></aside>
 <section id="session" class="session" aria-label="Session View (Tab)" hidden></section>
 <main>
   <aside id="heads" class="heads"><div class="heads-top"><button id="tempo-lane-btn" class="tempo-lane-btn" title="Tempo lane: tempo changes, ramps and time signatures (Alt+T)">Tempo</button></div><div id="head-rows"></div></aside>

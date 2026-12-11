@@ -554,6 +554,13 @@ export class Song {
     return id;
   }
 
+  // Keeps a file under a fixed media id (the browser's factory sounds: the same sound is the
+  // same id, so loading it twice keeps one copy).
+  async addFileAs(id, bytes, mime) {
+    if (!this.files[id]) this.files[id] = { mime, data: toBase64(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)) };
+    return id;
+  }
+
   // Keeps an audio file with the song for a Sampler or a pad: its media id and name, or an
   // Error's message for people if it isn't audio.
   async addSampleFile(file) {

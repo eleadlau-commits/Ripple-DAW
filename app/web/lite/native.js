@@ -197,10 +197,31 @@ export class NativeLink extends EngineLink {
     return { left: new Float32Array(buffer, 4, n), right: new Float32Array(buffer, 4 + 4 * n, n), buffer };
   }
 
+  // ---- The browser's Places: folders the person added (the app keeps the list) ----
+
+  // The folders, as paths.
+  async places() { await this.start(); return (await this.ask({ type: 'places' })).list || []; }
+  // The system's folder picker; resolves with { list, path } (path: the folder added, or null).
+  async addPlace() { await this.start(); const m = await this.ask({ type: 'addplace' }); return { list: m.list || [], path: m.path || null }; }
+  async removePlace(path) { await this.start(); return (await this.ask({ type: 'removeplace', path }, 'places')).list || []; }
+  // A folder's sub-folders and audio files: [{ name, dir, size }]. Throws if it can't be read.
+  async listDir(path) {
+    await this.start();
+    const m = await this.ask({ type: 'listdir', path });
+    if (m.error) throw new Error(m.error);
+    return m.entries || [];
+  }
+  // An audio file's bytes from a place (to copy into the song, or to preview).
+  async readFile(path) {
+    const r = await fetch(`/file?path=${encodeURIComponent(path)}`);
+    if (!r.ok) throw new Error(`${path.split(/[\\/]/).pop()} could not be read`);
+    return new Uint8Array(await r.arrayBuffer());
+  }
+
   // ---- VST3 plug-ins ----
 
   // [{ path, cid, name, vendor, categories, instrument }]
-  async plugins() { return (await this.ask({ type: 'plugins' })).list; }
+  async plugins() { await this.start(); return (await this.ask({ type: 'plugins' })).list; }
   // slot: -1 the instrument, 0..3 effects. No path empties it. state: bytes from pluginState.
   setPlugin(track, slot, path = null, cid = null, state = null) {
     return this.ask({ type: 'plugin', track, slot, path, cid, state: state ? [...state] : null });

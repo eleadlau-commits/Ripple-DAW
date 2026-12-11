@@ -1,5 +1,5 @@
 use ripple_native::export::{render_export, OfflineBuild, Rendered};
-use ripple_native::{audio, config, midi, Backend, Msg};
+use ripple_native::{audio, config, files as places, midi, Backend, Msg};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -45,6 +45,89 @@ fn write_setting(key: &str, value: Value) {
     let _ = std::fs::write(path, s.to_string());
 }
 
+/// The browser's Places: the folders the person added, as saved.
+fn saved_places() -> Vec<PathBuf> {
+    read_settings()["places"]
+        .as_array()
+        .map(|l| {
+            l.iter()
+                .filter_map(|p| p.as_str().map(PathBuf::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn places_answer(kind: &str, list: &[PathBuf], added: Option<&Path>) -> Value {
+    json!({
+        "type": kind,
+        "list": list.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+        "path": added.map(|p| p.to_string_lossy()),
+    })
+}
+
+fn save_places(list: &[PathBuf]) {
+    write_setting(
+        "places",
+        json!(list.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()),
+    );
+}
+
+/// The system's folder picker; the folder chosen, if any. Modal over `owner`.
+fn pick_folder(owner: isize) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    #[repr(C)]
+    struct BrowseInfo {
+        owner: isize,
+        root: *const std::ffi::c_void,
+        display: *mut u16,
+        title: *const u16,
+        flags: u32,
+        callback: *const std::ffi::c_void,
+        param: isize,
+        image: i32,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHBrowseForFolderW(bi: *mut BrowseInfo) -> *mut std::ffi::c_void;
+        fn SHGetPathFromIDListW(list: *const std::ffi::c_void, path: *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(p: *mut std::ffi::c_void);
+    }
+    let title: Vec<u16> = "Add a folder to the browser's Places\0"
+        .encode_utf16()
+        .collect();
+    let mut display = [0u16; 260];
+    let mut info = BrowseInfo {
+        owner,
+        root: std::ptr::null(),
+        display: display.as_mut_ptr(),
+        title: title.as_ptr(),
+        // Folders only, the resizable dialog with its New Folder button.
+        flags: 0x1 | 0x40,
+        callback: std::ptr::null(),
+        param: 0,
+        image: 0,
+    };
+    // SAFETY: `info` and the buffers it points to live across the call; the item list the
+    // dialog returns is read once and freed with CoTaskMemFree as the shell asks.
+    unsafe {
+        let list = SHBrowseForFolderW(&mut info);
+        if list.is_null() {
+            return None;
+        }
+        let mut path = [0u16; 32768];
+        let ok = SHGetPathFromIDListW(list, path.as_mut_ptr());
+        CoTaskMemFree(list);
+        if ok == 0 {
+            return None;
+        }
+        let n = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&path[..n])))
+    }
+}
+
 /// The buffer size saved last time, if it is one we offer.
 fn saved_buffer() -> u32 {
     read_settings()["buffer"]
@@ -65,6 +148,8 @@ enum UserEvent {
     Resize(WindowId, i32, i32),
     /// The page asked for another buffer size.
     Buffer(u32),
+    /// The page asked to add a folder to the browser's Places (the folder picker).
+    AddPlace,
     /// An export finished rendering: its frames (left then right) wait at GET /render.
     Rendered(usize),
     /// An export's song is being built: the next few of its messages (plug-ins load here).
@@ -250,6 +335,11 @@ pub fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let files = root.clone();
+    // The browser's Places: shared by the IPC (listing), the protocol (reading files) and the
+    // event loop (the folder picker adds to it).
+    let place_list: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(saved_places()));
+    let places_proto = place_list.clone();
+    let places_ipc = place_list.clone();
     let b_proto = backend.clone();
     let b_ipc = backend.clone();
     let reply = proxy.clone();
@@ -299,6 +389,20 @@ pub fn run() -> Result<(), String> {
                         .map(Rendered::into_bytes)
                         .unwrap_or_default(),
                 ),
+                ("GET", "/file") => {
+                    // A file from one of the browser's Places, for importing (copied into the
+                    // song) or previewing.
+                    let path = req
+                        .uri()
+                        .query()
+                        .and_then(|q| places::query_param(q, "path"))
+                        .unwrap_or_default();
+                    let list = places_proto.lock().unwrap().clone();
+                    match places::read_audio(Path::new(&path), &list) {
+                        Ok(bytes) => respond(StatusCode::OK, "application/octet-stream", bytes),
+                        Err(e) => respond(StatusCode::FORBIDDEN, "text/plain", e.into_bytes()),
+                    }
+                }
                 ("GET", "/takes") => {
                     let takes = b_proto.lock().unwrap().take_takes();
                     respond(
@@ -332,6 +436,36 @@ pub fn run() -> Result<(), String> {
                         let _ = reply.send_event(UserEvent::Buffer(frames));
                     }
                     return;
+                }
+                // The browser's Places: listed here, added with the folder picker on the
+                // event loop (it owns the window the picker sits over).
+                match v["type"].as_str() {
+                    Some("places") => {
+                        let list = places_ipc.lock().unwrap().clone();
+                        let _ = reply
+                            .send_event(UserEvent::Reply(places_answer("places", &list, None)));
+                        return;
+                    }
+                    Some("removeplace") => {
+                        let mut list = places_ipc.lock().unwrap();
+                        let gone = PathBuf::from(v["path"].as_str().unwrap_or(""));
+                        list.retain(|p| *p != gone);
+                        save_places(&list);
+                        let _ = reply
+                            .send_event(UserEvent::Reply(places_answer("places", &list, None)));
+                        return;
+                    }
+                    Some("addplace") => {
+                        let _ = reply.send_event(UserEvent::AddPlace);
+                        return;
+                    }
+                    Some("listdir") => {
+                        let list = places_ipc.lock().unwrap().clone();
+                        let answer = places::list_answer(v["path"].as_str().unwrap_or(""), &list);
+                        let _ = reply.send_event(UserEvent::Reply(answer));
+                        return;
+                    }
+                    _ => {}
                 }
                 if v["type"] == "render" {
                     // An export through this engine (with the plug-ins): built here, rendered
@@ -591,6 +725,17 @@ pub fn run() -> Result<(), String> {
                     drop(engine); // its plug-ins' audio halves, before their control halves
                     let _ = proxy.send_event(UserEvent::Rendered(n));
                 });
+            }
+            Event::UserEvent(UserEvent::AddPlace) => {
+                let chosen = pick_folder(main_hwnd);
+                let mut list = place_list.lock().unwrap();
+                let added = chosen.filter(|d| places::add_place(&mut list, d.clone()));
+                if added.is_some() {
+                    save_places(&list);
+                }
+                let v = places_answer("addplace", &list, added.as_deref());
+                let _ =
+                    webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
             }
             Event::UserEvent(UserEvent::Rendered(frames)) => {
                 offline.borrow_mut().take(); // the export's plug-ins, now their audio is gone

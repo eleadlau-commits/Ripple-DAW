@@ -481,3 +481,59 @@ body.midi-map [data-map][data-mapped]::after { content: attr(data-mapped); posit
 .midimap .mm-del { padding: 0 4px; background: transparent; border: none; color: #8a90a0; font-size: 14px; }
 .midimap .mm-del:hover { color: #ff6b6b; }
 body.midi-map .slot[data-mapped]::after, body.midi-map .scene[data-mapped]::after { left: auto; right: 3px; top: 3px; transform: none; }
+/* ---- The browser (Ctrl+Alt+B): a sidebar on the left; the rest moves over once ---- */
+:root { --browser-w: 0px; }
+body.browser-open { --browser-w: 344px; }
+main, .devices, .roll, .session, .mixer { left: var(--browser-w); }
+.browser { position: absolute; top: var(--bar-h); bottom: 0; left: 0; width: var(--browser-w); display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: var(--panel); border-right: 1px solid var(--line); z-index: 6; contain: strict; }
+.browser[hidden] { display: none; }
+.br-top { padding: 8px; border-bottom: 1px solid var(--line); }
+.br-search { width: 100%; padding: 6px 9px; border-radius: 7px; background: var(--bg); }
+.br-search::-webkit-search-cancel-button { filter: invert(0.6); }
+.br-body { display: grid; grid-template-columns: 116px minmax(0, 1fr); min-height: 0; }
+.br-cats { display: flex; flex-direction: column; gap: 1px; padding: 6px 4px; border-right: 1px solid var(--line); overflow-y: auto; }
+.br-cat-head { margin: 10px 6px 3px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #5b6070; font-weight: 600; }
+button.br-cat { text-align: left; padding: 4px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+button.br-cat:hover { background: var(--panel-2); color: var(--text); }
+button.br-cat.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text); }
+button.br-cat.br-add { color: #5b6070; margin-top: 2px; }
+button.br-cat.br-add:hover { color: var(--accent); }
+.br-list { position: relative; overflow-y: auto; overflow-x: hidden; outline: none; contain: strict; }
+.br-spacer { width: 1px; }
+.br-row { position: absolute; top: 0; left: 0; right: 0; height: 22px; display: flex; align-items: center; gap: 6px; padding-right: 8px; font-size: 12px; white-space: nowrap; cursor: default; will-change: transform; }
+.br-row[hidden] { display: none; }
+.br-row:hover { background: #161a22; }
+.br-row.sel { background: #1e2330; }
+.br-list:focus .br-row.sel { background: color-mix(in srgb, var(--accent) 26%, #12141a); }
+.br-row.inert { color: #5b6070; font-style: italic; }
+.br-row[draggable="true"] { cursor: grab; }
+.br-tw { width: 10px; flex: none; color: var(--muted); font-size: 10px; text-align: center; cursor: pointer; }
+.br-ic { width: 7px; height: 7px; flex: none; border-radius: 2px; background: #3a4050; }
+.k-folder .br-ic, .k-place .br-ic { background: transparent; border: 1px solid #5b6070; }
+.k-instrument .br-ic { background: #b77dff; }
+.k-preset .br-ic { background: #6f8cff; border-radius: 50%; }
+.k-preset.user .br-ic { background: #5ee3a1; }
+.k-device .br-ic { background: #46d1e0; }
+.k-plugin .br-ic { background: #ffb547; }
+.k-sample .br-ic { background: #ff7ac6; border-radius: 50%; }
+.k-clip .br-ic { background: #f5e663; }
+.k-note .br-ic { visibility: hidden; }
+.br-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.br-hint { flex: none; max-width: 48%; overflow: hidden; text-overflow: ellipsis; color: #5b6070; font-size: 11px; }
+input.br-rename { width: 100%; padding: 1px 4px; font-size: 12px; }
+.br-foot { display: flex; align-items: center; gap: 6px; padding: 7px 8px; border-top: 1px solid var(--line); }
+.br-foot button { font-size: 11px; padding: 3px 8px; }
+.br-foot button.on { background: transparent; color: var(--accent); border-color: var(--accent); }
+.br-vol { min-width: 44px; }
+.br-now { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
+button.dev-save { padding: 1px 7px; font-size: 10px; color: var(--muted); }
+button.dev-save:hover { color: var(--text); }
+/* The bar keeps one line: buttons never wrap; the song's title gives way first. */
+.bar button { white-space: nowrap; flex: none; }
+.bar .title { flex: 0 1 220px; min-width: 60px; }
+.bar .readout { min-width: 150px; }
+.bar { gap: 9px; }
+.bar .meter.master, .bar .knob, .bar .tempo, .bar .transport, .bar .logo { flex: none; }
+.bar .title { min-width: 110px; }
+.bar .meter.master { width: 72px; }
+.bar .readout { min-width: 140px; }
