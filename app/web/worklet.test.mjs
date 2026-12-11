@@ -119,7 +119,7 @@ assert.equal(t.dropped, 0);
   for (let i = 0; i < 8; i++) { p.process([], out); for (const x of out[0][0]) peak = Math.max(peak, Math.abs(x)); }
   assert.ok(peak > 0.2, `the drum hit rendered: ${peak}`);
   const st = p.port.posted.slice(from).find((m) => m.type === 'status').s;
-  const tracks = (st.length - HEAD) / 3;
+  const tracks = (st.length - HEAD) / (3 + 9); // peaks, reductions, pads, then 9 session numbers a track
   assert.equal(tracks, 4);
   assert.ok(st[HEAD + 3] > 0.2, 'track 3 metered');
   assert.equal(st[HEAD + 2 * tracks + 3], 2, 'pad 1 lit');
@@ -214,6 +214,37 @@ assert.equal(t.dropped, 0);
   // Off again: back to the steady grid.
   q.port.onmessage({ data: { type: 'tempomap', points: [], meters: [], offset: 0 } });
   q.process([], o);
+}
+
+// The session clock and the beat-locked tempo: two slots following each other every beat run
+// with no more messages, the status says so, and a tempo change keeps the beat (as a seek).
+{
+  const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 4, clipsPerTrack: 4 } });
+  q.port.onmessage({ data: { type: 'sample', ref: 1, left: new Float32Array(48000).fill(0.5), right: new Float32Array(48000).fill(0.5), now: true } });
+  const sid = q.port.posted.find((m) => m.type === 'sample').id;
+  q.port.onmessage({ data: { type: 'timing', bpm: 120, beats: 4, offset: 0, points: [], meters: [], keep: false } });
+  q.port.onmessage({ data: { type: 'sessionseed', seed: 4 } });
+  const info = { on: true, linked: true, times: 1, a: 4, chanceA: 1, chanceB: 0, beats: 1 };
+  for (const scene of [0, 1]) q.port.onmessage({ data: { type: 'slot', track: 2, scene, clip: { len: 24000, audio: { sample: sid, offset: 0, len: 24000 } }, info } });
+  q.port.onmessage({ data: { type: 'play' } });
+  q.port.onmessage({ data: { type: 'launchslot', track: 2, scene: 0, at: 0 } });
+  const o = [[new Float32Array(128), new Float32Array(128)]];
+  for (let f = 0; f < 50000; f += 128) q.process([], o);
+  const st = q.port.posted.filter((m) => m.type === 'status').at(-1).s;
+  const HEAD2 = 12 + 8, t = (st.length - HEAD2) / 12;
+  const ses = st.subarray(HEAD2 + 3 * t + 2 * 9, HEAD2 + 3 * t + 3 * 9); // track 2
+  assert.equal(ses[2], 0, 'round to the first slot again after the second');
+  assert.equal(ses[4], 48000, 'on beat 3');
+  assert.equal(ses[7], 1, 'the next follow action waits');
+  assert.equal(ses[8], 72000);
+  q.port.onmessage({ data: { type: 'repeat', track: 2, scene: null, quant: [0, 0] } });
+  q.port.onmessage({ data: { type: 'timing', bpm: 60, beats: 4, offset: 0, points: [], meters: [], keep: true, seq: 5 } });
+  q.port.onmessage({ data: { type: 'status-back', s: st } });
+  for (let i = 0; i < 8; i++) q.process([], o);
+  const st2 = q.port.posted.filter((m) => m.type === 'status').at(-1).s;
+  assert.equal(st2[4], 5, 'the seq: statuses from before are skipped');
+  assert.equal((st2[0] - 2 * 50048) % 128, 0, `the same beat at 60 bpm, then on: ${st2[0]}`);
+  assert.ok(st2[0] > 2 * 50048 && st2[0] <= 2 * 50048 + 8 * 128);
 }
 
 console.log('worklet: ok');

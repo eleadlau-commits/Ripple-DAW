@@ -560,12 +560,12 @@ const shot = process.argv[3];
       const L = await import('/core/lite.js');
       const t = ripple.song.tempo(), tm = L.tempoMapOf(ripple.song.room);
       const c = ripple.song.midiClips().find((x) => x.id === id);
-      return { point: t.points[0], at: c.at, bar5: L.timeAt(tm, L.barBeatOf(tm, 4)), beat: L.beatAt(tm, c.at), sel: ripple.ui.tempoSel, sent: ripple.engine.tempoMapKey };
+      return { point: t.points[0], at: c.at, bar5: L.timeAt(tm, L.barBeatOf(tm, 4)), beat: L.beatAt(tm, c.at), sel: ripple.ui.tempoSel, sent: ripple.song.timingKey };
     }, midiId);
     assert.ok(tm1.point.bpm > lanePt.bpm, `a faster tempo from bar 3: ${JSON.stringify(tm1.point)}`);
     assert.equal(tm1.point.b, 8, 'on bar 3 (beat 8)');
     assert.ok(Math.abs(tm1.at - tm1.bar5) < 0.002 && Math.abs(tm1.beat - 16) < 1e-3, `the MIDI clip stays on bar 5: ${tm1.at} vs ${tm1.bar5}`);
-    assert.ok(tm1.sent && JSON.parse(tm1.sent)[0].length === 2, 'the engine has the tempo map');
+    assert.ok(tm1.sent && JSON.parse(tm1.sent).points.length === 2, 'the engine has the tempo map');
     assert.equal(tm1.sel, 1, 'the new change is selected');
     // Its notes are a beat apart at the new tempo.
     const mNotes = await page.evaluate((id) => ripple.song.midiClips().find((x) => x.id === id).notes.map((n) => n.t), midiId);
@@ -609,7 +609,7 @@ const shot = process.argv[3];
       const L = await import('/core/lite.js');
       await ripple.song.change('Steady', (w, r) => { L.setTempoRamp(w, r, 0, false); L.removeClip(w, id); L.setInstrument(w, r, 6, null); });
     }, midiId);
-    await page.waitForFunction(() => JSON.parse(ripple.engine.tempoMapKey)[0].length === 0, null, { timeout: 5000 });
+    await page.waitForFunction(() => JSON.parse(ripple.song.timingKey).points.length === 0, null, { timeout: 5000 });
     await page.keyboard.press('Alt+T');
 
     // Warp markers: zoomed in on a warped clip, a double-click on its waveform adds one; its
@@ -871,6 +871,7 @@ const shot = process.argv[3];
     await page.keyboard.press('Enter');
     await page.waitForFunction(({ lane, s }) => ripple.session.state.get(lane)?.playing?.scene === s, { lane: drag.lane, s: sc[0] }, { timeout: 5000 });
     const twoBeats = await page.evaluate(() => Math.round(2 * (60 / ripple.song.tempo().bpm) * 48000));
+    await page.waitForFunction((l) => !!ripple.session.state.get(l)?.queued, drag.lane, { timeout: 3000 });
     const firstPlay = await lanePlays(drag.lane);
     const waiting = await page.evaluate((l) => { const q = ripple.session.state.get(l).queued; return q && { scene: q.scene, at: q.at, auto: q.auto }; }, drag.lane);
     assert.deepEqual(waiting, { scene: sc[1], at: firstPlay.start + twoBeats, auto: true }, 'the follow action is sent ahead, for its frame');
@@ -879,6 +880,67 @@ const shot = process.argv[3];
     const secondPlay = await lanePlays(drag.lane);
     assert.equal(secondPlay.start, firstPlay.start + twoBeats, `Next launched on time (${JSON.stringify([firstPlay, secondPlay])})`);
     await page.waitForSelector(`${slotOf(drag.lane, sc[1])}.playing`);
+    // The session clock is the engine's: with the second slot following back to the first
+    // (Previous, 2 beats), the chain goes on with no animation frames at all (they are held
+    // back here), as the engine's status shows.
+    await page.evaluate(async ({ lane, s }) => {
+      const L = await import('/core/lite.js');
+      await ripple.song.change('Follow action', (w, r) => L.updateSlot(w, r, lane, s, { follow: { on: true, linked: false, time: 2, a: 'previous', chanceA: 100 } }));
+    }, { lane: drag.lane, s: sc[1] });
+    await page.waitForTimeout(400);
+    await page.evaluate(({ lane, s }) => ripple.session.launchSlotOf(lane, s), { lane: drag.lane, s: sc[0] });
+    await page.waitForFunction(({ lane }) => ripple.engine.status.session?.[lane]?.playing?.scene === 0, { lane: drag.lane }, { timeout: 5000 });
+    const chain = await page.evaluate(async (lane) => {
+      const raf = window.requestAnimationFrame, heldBack = [];
+      window.requestAnimationFrame = (f) => { heldBack.push(f); return 0; };
+      const seen = [];
+      const t0 = performance.now();
+      await new Promise((done) => {
+        const id = setInterval(() => {
+          const sc = ripple.engine.status.session?.[lane]?.playing?.scene ?? null;
+          if (seen[seen.length - 1] !== sc) seen.push(sc);
+          if (performance.now() - t0 > 3500) { clearInterval(id); done(); }
+        }, 10);
+      });
+      const frames = heldBack.length;
+      window.requestAnimationFrame = raf;
+      for (const f of heldBack.splice(0)) raf(f);
+      return { seen, frames };
+    }, drag.lane);
+    assert.ok(chain.seen.length >= 4 && chain.seen.every((x, i) => x === i % 2), `the follow chain runs in the engine, with no frames: ${JSON.stringify(chain)}`);
+    await page.waitForFunction((l) => [0, 1].includes(ripple.session.state.get(l)?.playing ? ripple.song.room.session.scenes.findIndex((x) => x.id === ripple.session.state.get(l).playing.scene) : -1), drag.lane, { timeout: 5000 });
+    // Scene tempo: the second scene has a tempo; launched while playing, the engine changes it on
+    // the launch line keeping the beat (no jump in bar.beat), and the song takes it once it lands.
+    const sceneBpm = await page.evaluate(async (s) => {
+      const L = await import('/core/lite.js');
+      const bpm = ripple.song.tempo().bpm + 30;
+      await ripple.song.change('Scene tempo', (w, r) => L.setSceneTempo(w, r, s, { bpm }));
+      return bpm;
+    }, sc[1]);
+    const landing = await page.evaluate(async ({ s, bpm }) => {
+      const L = await import('/core/lite.js');
+      const was = ripple.song.tempo(), next = L.tempoAfter(was, { bpm });
+      const mark = (ripple.engine.status.retimed || 0) + 1;
+      const beats = [];
+      const t0 = performance.now();
+      ripple.session.launchSceneOf(s);
+      await new Promise((done) => {
+        const id = setInterval(() => {
+          const st = ripple.engine.status, on = (st.retimed || 0) >= mark;
+          beats.push([L.beatAt(L.tempoMap(on ? next : was), st.position / 48000), on]);
+          if ((on && ripple.song.tempo().bpm === bpm) || performance.now() - t0 > 4000) { clearInterval(id); done(); }
+        }, 5);
+      });
+      let jump = 0;
+      for (let i = 1; i < beats.length; i++) jump = Math.max(jump, Math.abs(beats[i][0] - beats[i - 1][0]));
+      return { landed: beats.some((b) => b[1]), song: ripple.song.tempo().bpm, jump, n: beats.length };
+    }, { s: sc[1], bpm: sceneBpm });
+    assert.ok(landing.landed && landing.song === sceneBpm, `the scene's tempo lands and the song takes it: ${JSON.stringify(landing)}`);
+    assert.ok(landing.jump < 0.5, `the beat goes on through the scene's tempo change: ${JSON.stringify(landing)}`);
+    await page.evaluate(async ({ lane, s }) => {
+      const L = await import('/core/lite.js');
+      await ripple.song.change('Follow action', (w, r) => L.updateSlot(w, r, lane, s, { follow: { on: false } }));
+    }, { lane: drag.lane, s: sc[1] });
     // Gate: the second slot plays while Enter is held.
     await page.click(`${slotOf(drag.lane, sc[1])} .clip-name`);
     await page.selectOption('.ses-props [data-k=mode]', 'gate');
@@ -932,6 +994,29 @@ const shot = process.argv[3];
     await page.keyboard.press('Space');
     await page.keyboard.press('Tab');
     assert.ok(await page.evaluate(() => document.getElementById('session').hidden), 'Tab closes the grid');
+
+    // Beat-locked transport: the tempo changed from the header while playing keeps bar.beat
+    // where it was (the engine moves the frame instead), and the bar does not change.
+    const bpmRun = await page.evaluate(async () => {
+      const L = await import('/core/lite.js');
+      const t = ripple.song.tempo(), map = L.tempoMap(t);
+      ripple.engine.seek(Math.round(L.timeAt(map, 4 * t.beats + 1.2) * 48000));
+      return { bpm: t.bpm, beats: t.beats };
+    });
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.ui.playing && ripple.engine.status.playing !== false);
+    const beatNow = () => page.evaluate(async () => { const L = await import('/core/lite.js'); return L.beatAt(L.tempoMap(ripple.song.tempo()), ripple.engine.status.position / 48000); });
+    const kb0 = await beatNow();
+    await page.fill('#bpm', String(bpmRun.bpm + 40));
+    await page.press('#bpm', 'Enter');
+    await page.waitForFunction((b) => ripple.song.tempo().bpm === b, bpmRun.bpm + 40);
+    await page.waitForTimeout(150);
+    const kb1 = await beatNow();
+    assert.ok(kb1 - kb0 > 0 && kb1 - kb0 < 1.5, `the beat keeps going across a tempo change: ${kb0} → ${kb1}`);
+    await page.waitForFunction(() => document.getElementById('barbeat').textContent.startsWith('5.'), null, { timeout: 2000 });
+    await page.keyboard.press('Space');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction((b) => ripple.song.tempo().bpm === b, bpmRun.bpm);
 
     // Loop recording into take lanes: loop 2-4 s, record two passes and a bit on track 7, then
     // comp a range from the first take (drag across it, Enter) and step it to the next (↓).

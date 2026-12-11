@@ -10,9 +10,9 @@ use ripple_engine::master::LimiterSettings;
 use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings};
 use ripple_engine::synth::SynthSettings;
 use ripple_engine::{
-    new, Clip, Command, Config, Control, Envelope, EventKind, Input, LiveNote, MidiClip, Monitor,
-    Note, NoteEvent, Notes, Param, Plugin, Sample, SessionClip, Slot, TempoMap, TrackInput,
-    Transport, RETURNS, RETURN_LANE,
+    new, Clip, Command, Config, Control, Envelope, EventKind, Follow, FollowAction, Input,
+    LiveNote, MidiClip, Monitor, Note, NoteEvent, Notes, Param, Plugin, Quant, Sample, SessionClip,
+    Slot, SlotEntry, SlotInfo, TempoMap, TrackInput, Transport, RETURNS, RETURN_LANE,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -780,6 +780,128 @@ fn process_never_allocates_or_frees() {
                 })
                 .unwrap();
             }
+        }
+        // The session clock: a slot table with follow actions (linked, unlinked, random,
+        // jumps, legato), Repeat, an edited slot that plays, the status read back, and tempo
+        // changes that keep the beat, now and on a frame.
+        if round % 20 == 8 {
+            ctl.send(Command::SeedSession(round as u64 + 1)).unwrap();
+            for scene in 0..4usize {
+                let mut audio = Clip::whole(round, 0, sample.clone());
+                audio.len = 1500 + scene as u64 * 300;
+                let notes = (0..4)
+                    .map(|i| Note {
+                        start: i * 400,
+                        len: 700,
+                        pitch: 60 + i as u8,
+                        velocity: 0.7,
+                    })
+                    .collect();
+                let clip = SessionClip {
+                    audio: (scene % 2 == 0).then_some(audio),
+                    midi: (scene % 2 == 1).then(|| MidiClip {
+                        id: round,
+                        start: 0,
+                        len: 2000,
+                        notes: Arc::new(Notes::new(notes)),
+                    }),
+                    len: 2400,
+                    origin: None,
+                };
+                let actions = [
+                    FollowAction::Next,
+                    FollowAction::Any,
+                    FollowAction::Other,
+                    FollowAction::Jump,
+                ];
+                ctl.send(Command::SetSlot {
+                    track: 2,
+                    scene,
+                    slot: Some(Box::new(SlotEntry {
+                        clip,
+                        info: SlotInfo {
+                            follow: Follow {
+                                on: true,
+                                linked: scene != 2,
+                                times: 1,
+                                time: 1.5,
+                                actions: [actions[scene], FollowAction::Previous],
+                                chances: [3.0, 1.0],
+                                jumps: [Some(0), None],
+                            },
+                            legato: scene == 3,
+                            beats: if scene == 1 {
+                                0.0
+                            } else {
+                                0.75 + scene as f64 * 0.25
+                            },
+                        },
+                    })),
+                })
+                .unwrap();
+            }
+            ctl.send(Command::LaunchSlot {
+                track: 2,
+                scene: 0,
+                at: round as u64 * 512 + 100,
+                origin: None,
+            })
+            .unwrap();
+            ctl.send(Command::LaunchSlot {
+                track: 2,
+                scene: 99,
+                at: 0,
+                origin: None,
+            })
+            .unwrap();
+            ctl.send(Command::Repeat {
+                track: 2,
+                repeat: (round % 40 == 8).then_some((1, Quant::Beats(0.25))),
+            })
+            .unwrap();
+            ctl.send(Command::Retime {
+                bpm: 100.0 + (round % 3) as f32 * 20.0,
+                beats: 4,
+                offset: 0,
+                map: (round % 40 == 28).then(|| {
+                    Arc::new(TempoMap::new(
+                        0,
+                        &[(0.0, 130.0, true), (8.0, 80.0, false)],
+                        &[],
+                    ))
+                }),
+                keep: true,
+                at: (round % 40 == 8).then_some(round as u64 * 512 + 3000),
+            })
+            .unwrap();
+        }
+        if round % 20 == 11 {
+            // The playing slot edited (it takes over at its next loop) and one emptied.
+            let mut audio = Clip::whole(round, 0, sample.clone());
+            audio.len = 1000;
+            for scene in [0usize, 1] {
+                ctl.send(Command::SetSlot {
+                    track: 2,
+                    scene,
+                    slot: Some(Box::new(SlotEntry {
+                        clip: SessionClip {
+                            audio: Some(audio.clone()),
+                            midi: None,
+                            len: 2400,
+                            origin: None,
+                        },
+                        info: SlotInfo::default(),
+                    })),
+                })
+                .unwrap();
+            }
+            ctl.send(Command::SetSlot {
+                track: 2,
+                scene: 2,
+                slot: None,
+            })
+            .unwrap();
+            let _ = ctl.status().session(2);
         }
         if round % 60 == 37 {
             ctl.send(Command::BackToArrangement).unwrap();

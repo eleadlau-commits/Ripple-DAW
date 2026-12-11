@@ -210,7 +210,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await download;
     const r = await page.evaluate(() => window.__render);
     assert.ok(r.frames > 48000 && r.start === 0, `frames ${r.frames}`);
-    assert.ok(r.messages.some((m) => m.type === 'clip') && r.messages.some((m) => m.type === 'tempo'), 'the song goes with it');
+    assert.ok(r.messages.some((m) => m.type === 'clip') && r.messages.some((m) => m.type === 'timing'), 'the song goes with it');
     assert.ok(!r.messages.some((m) => m.type === 'loop' || m.type === 'play'), 'nothing live');
     assert.ok(r.messages.some((m) => m.type === 'pad' && m.track === 6 && m.pad === 2 && m.sample > 0), 'the Drum Rack goes with it');
     assert.ok(r.messages.some((m) => m.type === 'instrument' && m.track === 6 && m.kind === 'drums'));
@@ -283,15 +283,19 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.keyboard.press('a');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'miditargets' && m.tracks.length === 0), null, { timeout: 5000 });
 
-    // Session View: a clip copied into a slot and launched goes to the native engine as a
-    // launch message (its sample, loop and frame), a stop as a launch with no clip, and Back to
+    // Session View: a clip copied into a slot goes to the native engine's slot table (its sample
+    // and loop), launching it as a launchslot message (its row and frame), a stop as a launch with
+    // no clip, and Back to
     // Arrangement as its own message.
     await page.keyboard.press('Tab');
     await page.waitForSelector('#session:not([hidden]) .slot');
     const c0 = await page.evaluate(() => { const c = ripple.song.clips()[0]; return { id: c.id, lane: c.lane }; });
     assert.ok(await page.evaluate(({ id, lane }) => ripple.session.dropClip(id, lane, 'scene-1'), c0));
     await page.keyboard.press('Enter');
-    await page.waitForFunction((lane) => window.__sent.some((m) => m.type === 'launch' && m.track === lane && m.clip?.audio?.sample > 0 && m.clip.len > 0 && m.clip.audio.len > 0), c0.lane, { timeout: 5000 });
+    // The slot goes into the engine's table (the engine runs follow actions and Repeat from
+    // it), then launches by its row.
+    await page.waitForFunction((lane) => window.__sent.some((m) => m.type === 'slot' && m.track === lane && m.scene === 0 && m.clip?.audio?.sample > 0 && m.clip.len > 0 && m.clip.audio.len > 0), c0.lane, { timeout: 5000 });
+    await page.waitForFunction((lane) => window.__sent.some((m) => m.type === 'launchslot' && m.track === lane && m.scene === 0 && m.at >= 0), c0.lane, { timeout: 5000 });
     await page.waitForSelector('.slot.playing');
     await page.keyboard.press('0');
     await page.waitForFunction((lane) => window.__sent.some((m) => m.type === 'launch' && m.track === lane && m.clip === null && m.at > 0), c0.lane);

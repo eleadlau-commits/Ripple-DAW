@@ -131,6 +131,12 @@ fn main() {
             print(bench::run_follow_chain(tracks, block, blocks));
         }
     }
+    println!("the same chain run by the engine's session clock (slot tables, follow actions decided in the engine) under a ramped tempo map:");
+    for &(block, blocks) in &[(32, 9000), (128, 4000)] {
+        for &tracks in &[32, 64] {
+            print(bench::run_engine_follow_chain(tracks, block, blocks));
+        }
+    }
 }
 
 fn print(r: bench::Report) {

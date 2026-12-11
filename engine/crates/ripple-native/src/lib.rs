@@ -25,6 +25,7 @@ use ripple_engine::{
     Clip, Command, Config, Control, Controller, Engine, Envelope, EventKind, MidiClip, Monitor,
     Note, Notes, Param, Recording, Sample, SessionClip, Slot, TrackInput,
 };
+use ripple_engine::{Follow, FollowAction, Quant, SlotEntry, SlotInfo};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -361,6 +362,63 @@ pub struct LaunchClip {
     pub audio: Option<LaunchAudio>,
     #[serde(default)]
     pub midi: Option<LaunchMidi>,
+}
+
+/// A tempo map from the page's points (beat, bpm, ramp 0|1) and meters (bar, beats a bar),
+/// bar one at `offset` frames; none for no points.
+fn tempo_map(
+    offset: f64,
+    points: &[[f64; 3]],
+    meters: &[[f64; 2]],
+) -> Option<Arc<ripple_engine::TempoMap>> {
+    (!points.is_empty()).then(|| {
+        let pts: Vec<(f64, f64, bool)> = points.iter().map(|p| (p[0], p[1], p[2] != 0.0)).collect();
+        let ms: Vec<(u32, u32)> = meters
+            .iter()
+            .map(|m| (m[0].max(0.0) as u32, m[1].max(1.0) as u32))
+            .collect();
+        Arc::new(ripple_engine::TempoMap::new(frames(offset), &pts, &ms))
+    })
+}
+
+/// A slot's settings (`slot`): its follow action (actions numbered as
+/// `FollowAction::from_index`, jumps as scene rows), legato and loop length in beats.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SlotInfoJson {
+    pub on: bool,
+    pub linked: bool,
+    pub times: u32,
+    pub time: f64,
+    pub a: u32,
+    pub b: u32,
+    pub chance_a: f32,
+    pub chance_b: f32,
+    pub jump_a: Option<u16>,
+    pub jump_b: Option<u16>,
+    pub legato: bool,
+    pub beats: f64,
+}
+
+impl SlotInfoJson {
+    fn info(&self) -> SlotInfo {
+        SlotInfo {
+            follow: Follow {
+                on: self.on,
+                linked: self.linked,
+                times: self.times,
+                time: self.time,
+                actions: [
+                    FollowAction::from_index(self.a),
+                    FollowAction::from_index(self.b),
+                ],
+                chances: [self.chance_a, self.chance_b],
+                jumps: [self.jump_a, self.jump_b],
+            },
+            legato: self.legato,
+            beats: self.beats.max(0.0),
+        }
+    }
 }
 
 /// A session clip's audio: as a `clip` message, without a start.
@@ -711,6 +769,53 @@ pub enum Msg {
     },
     /// Session view: every track back to the arrangement.
     Arrangement,
+    /// The song's tempo all at once, keeping the music on its beat (`keep`), now or at frame
+    /// `at` (a scene's tempo). As `tempo` and `tempomap` together; `seq` as a seek's.
+    Timing {
+        bpm: f32,
+        beats: u32,
+        offset: f64,
+        #[serde(default)]
+        points: Vec<[f64; 3]>,
+        #[serde(default)]
+        meters: Vec<[f64; 2]>,
+        #[serde(default)]
+        keep: bool,
+        #[serde(default)]
+        at: Option<f64>,
+        #[serde(default)]
+        seq: Option<u64>,
+    },
+    /// Session view: slot `scene` of a track's table (no clip empties it).
+    Slot {
+        track: usize,
+        scene: usize,
+        #[serde(default)]
+        clip: Option<LaunchClip>,
+        #[serde(default)]
+        info: SlotInfoJson,
+    },
+    /// Session view: plays slot `scene` of a track's table from frame `at`.
+    Launchslot {
+        track: usize,
+        scene: u16,
+        at: f64,
+        #[serde(default)]
+        origin: Option<f64>,
+    },
+    /// Session view: Repeat held on a slot (none: let go), on lines of `quant` [kind (0 none,
+    /// 1 bars, 2 beats), value].
+    Repeat {
+        track: usize,
+        #[serde(default)]
+        scene: Option<u16>,
+        #[serde(default)]
+        quant: [f64; 2],
+    },
+    /// Seeds the follow actions' dice.
+    Sessionseed {
+        seed: f64,
+    },
     Takes {
         #[serde(rename = "ref")]
         ref_: Option<u64>,
@@ -908,6 +1013,38 @@ impl Backend {
     }
 
     /// Handles one message from the page; some have an answer.
+    /// The engine's session clip for a page's one (`None` if its sample isn't known).
+    fn session_clip(&self, c: LaunchClip) -> Option<Box<SessionClip>> {
+        let audio = match c.audio {
+            Some(a) => Some(Clip {
+                id: 0,
+                start: 0,
+                offset: frames(a.offset),
+                len: frames(a.len),
+                gain: a.gain,
+                fade_in: a.fade_in.max(0.0) as u32,
+                fade_out: a.fade_out.max(0.0) as u32,
+                sample: self.samples.get(&a.sample).cloned()?,
+            }),
+            None => None,
+        };
+        let midi = c.midi.map(|m| MidiClip {
+            id: 0,
+            start: 0,
+            len: frames(m.len),
+            notes: Arc::new(Notes::with_controls(
+                notes_of(&m.notes),
+                controls_of(&m.controls),
+            )),
+        });
+        Some(Box::new(SessionClip {
+            audio,
+            midi,
+            len: frames(c.len),
+            origin: c.origin.map(frames),
+        }))
+    }
+
     pub fn handle(&mut self, m: Msg) -> Option<Value> {
         match m {
             Msg::Clip {
@@ -991,18 +1128,7 @@ impl Backend {
                 offset,
                 points,
                 meters,
-            } => {
-                let map = (!points.is_empty()).then(|| {
-                    let pts: Vec<(f64, f64, bool)> =
-                        points.iter().map(|p| (p[0], p[1], p[2] != 0.0)).collect();
-                    let ms: Vec<(u32, u32)> = meters
-                        .iter()
-                        .map(|m| (m[0].max(0.0) as u32, m[1].max(1.0) as u32))
-                        .collect();
-                    Arc::new(ripple_engine::TempoMap::new(frames(offset), &pts, &ms))
-                });
-                self.send(Command::SetTempoMap(map))
-            }
+            } => self.send(Command::SetTempoMap(tempo_map(offset, &points, &meters))),
             Msg::Metronome { on } => self.send(Command::SetMetronome(on)),
             Msg::Countin { frames: f } => self.send(Command::SetCountIn(frames(f))),
             Msg::Fx {
@@ -1163,38 +1289,74 @@ impl Backend {
                     envelope,
                 });
             }
+            Msg::Timing {
+                bpm,
+                beats,
+                offset,
+                points,
+                meters,
+                keep,
+                at,
+                seq,
+            } => {
+                if let Some(seq) = seq {
+                    self.seq = seq;
+                }
+                let map = tempo_map(offset, &points, &meters);
+                self.send(Command::Retime {
+                    bpm,
+                    beats,
+                    offset: frames(offset),
+                    map,
+                    keep,
+                    at: at.filter(|a| *a >= 0.0).map(frames),
+                })
+            }
+            Msg::Slot {
+                track,
+                scene,
+                clip,
+                info,
+            } => {
+                let slot = match clip {
+                    Some(c) => Some(Box::new(SlotEntry {
+                        clip: *self.session_clip(c)?,
+                        info: info.info(),
+                    })),
+                    None => None,
+                };
+                self.send(Command::SetSlot { track, scene, slot })
+            }
+            Msg::Launchslot {
+                track,
+                scene,
+                at,
+                origin,
+            } => self.send(Command::LaunchSlot {
+                track,
+                scene,
+                at: frames(at),
+                origin: origin.filter(|o| *o >= 0.0).map(frames),
+            }),
+            Msg::Repeat {
+                track,
+                scene,
+                quant,
+            } => {
+                let q = match quant[0] as u32 {
+                    1 => Quant::Bars(quant[1].max(1.0) as u32),
+                    2 => Quant::Beats(quant[1]),
+                    _ => Quant::None,
+                };
+                self.send(Command::Repeat {
+                    track,
+                    repeat: scene.map(|s| (s, q)),
+                })
+            }
+            Msg::Sessionseed { seed } => self.send(Command::SeedSession(seed.max(0.0) as u64)),
             Msg::Launch { track, at, clip } => {
                 let clip = match clip {
-                    Some(c) => {
-                        let audio = match c.audio {
-                            Some(a) => Some(Clip {
-                                id: 0,
-                                start: 0,
-                                offset: frames(a.offset),
-                                len: frames(a.len),
-                                gain: a.gain,
-                                fade_in: a.fade_in.max(0.0) as u32,
-                                fade_out: a.fade_out.max(0.0) as u32,
-                                sample: self.samples.get(&a.sample).cloned()?,
-                            }),
-                            None => None,
-                        };
-                        let midi = c.midi.map(|m| MidiClip {
-                            id: 0,
-                            start: 0,
-                            len: frames(m.len),
-                            notes: Arc::new(Notes::with_controls(
-                                notes_of(&m.notes),
-                                controls_of(&m.controls),
-                            )),
-                        });
-                        Some(Box::new(SessionClip {
-                            audio,
-                            midi,
-                            len: frames(c.len),
-                            origin: c.origin.map(frames),
-                        }))
-                    }
+                    Some(c) => Some(self.session_clip(c)?),
                     None => None,
                 };
                 self.send(Command::Launch {
@@ -1562,6 +1724,36 @@ impl Backend {
             reductions.push(st.take_track_reduction(t));
             pads.push(st.take_track_pads(t));
         }
+        // Each track in (or once in) the session: [lane, then as rl_session_ptr's numbers].
+        let session: Vec<[f64; 10]> = (0..self.tracks)
+            .filter_map(|t| {
+                let v = st.session(t);
+                if !v.active && v.launches == 0 && v.playing.is_none() && v.next.is_none() {
+                    return None;
+                }
+                let p = v.playing.unwrap_or_default();
+                let n = v.next.unwrap_or_default();
+                let flags = v.active as u32
+                    | (v.playing.is_some() as u32) << 1
+                    | (v.next.is_some() as u32) << 2
+                    | (n.stop as u32) << 3
+                    | (n.auto as u32) << 4
+                    | (n.follow as u32) << 5;
+                let scene = |s: Option<u16>| s.map_or(-1.0, |s| s as f64);
+                Some([
+                    t as f64,
+                    flags as f64,
+                    v.launches as f64,
+                    scene(p.scene),
+                    p.base as f64,
+                    p.start as f64,
+                    p.loop_start as f64,
+                    p.loop_len as f64,
+                    scene(n.scene),
+                    n.at as f64,
+                ])
+            })
+            .collect();
         let master = st.take_master_peak();
         let mr = st.take_master_reduction();
         // JSON has no infinity: an unmeasured loudness goes as null.
@@ -1589,6 +1781,8 @@ impl Backend {
             "masterReductions": [mr[0], mr[1]],
             "pdc": st.latency(),
             "loudness": loud,
+            "session": session,
+            "retimed": st.retimed(),
         })
     }
 }

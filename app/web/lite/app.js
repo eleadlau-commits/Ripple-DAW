@@ -122,6 +122,12 @@ const session = createSession({
   // Slot recordings use the page's MIDI capture (made just below).
   midiRec: { start: () => midi.startRecording(), recorded: (from, to) => midi.recorded(from, to), stop: () => midi.stopRecording(0, 0) },
 });
+// While anything records, the tempo stays (a change would move the beats under the takes).
+song.tempoLocked = () => ui.recording || session.recording;
+song.onTempoLocked = () => {
+  $('bpm').value = song.tempo().bpm;
+  toast('Stop recording to change the tempo: the takes keep the beat they were played to');
+};
 // The browser (Ctrl+Alt+B): sounds, samples, devices, plug-ins and clips to load.
 const browser = createBrowser({
   root: $('browser'), song, engine, change, ui, toast: (t) => toast(t),
@@ -633,8 +639,9 @@ function frame() {
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
-// Animation frames stop while the page is hidden (a minimised window, another tab), but the
-// session's requests and follow actions must still move on: they are sent from session.frame.
+// Animation frames stop while the page is hidden (a minimised window, another tab). Follow
+// actions, Repeat and scene tempos run in the engine's clock and the session follows its status;
+// this keeps slot recordings landing and the rest of the page in step meanwhile.
 setInterval(() => { if (document.hidden) session.frame(); }, 250);
 
 // ---- Pointer ----

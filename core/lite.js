@@ -139,6 +139,22 @@ export function setTempo(world, roomId, changes) {
 // What decides where the beats fall (not the time signature or bar one's place).
 const tempoKey = (t) => JSON.stringify([t.bpm, !!t.ramp, t.points || []]);
 
+// ---- The beat-locked transport ----
+//
+// A tempo change keeps the song's place in beats, as Live's transport does: what keepBeats
+// moves (MIDI, warped audio, automation, sections, the loop) and the playhead move together.
+
+// Whether going from tempo `was` to `now` moves the beats (and so keepBeats runs).
+export const movesBeats = (was, now) => tempoKey(tempoOf({ tempo: was })) !== tempoKey(tempoOf({ tempo: now }));
+
+// The time (seconds) of the beat that is at time `t` under tempo `was`, under tempo `now`.
+export function keepBeatAt(was, now, t) {
+  return Math.max(0, timeAt(tempoMap(tempoOf({ tempo: now })), beatAt(tempoMap(tempoOf({ tempo: was })), t)));
+}
+
+// The song's tempo after `changes` (a scene's bpm and meter, as setTempo makes it).
+export const tempoAfter = (was, changes) => tempoOf({ tempo: { ...was, ...changes } });
+
 export function rampSeconds(bpm, k, x) {
   if (Math.abs(k) < 1e-9) return (x * 60) / bpm;
   return (60 / k) * Math.log(Math.max(1e-6, bpm + k * x) / bpm);

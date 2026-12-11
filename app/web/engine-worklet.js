@@ -1,4 +1,4 @@
-import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip, setTempoMap } from './lite/mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip, setTempoMap, setSlot, retime, SESSION_FIELDS } from './lite/mixwasm.js';
 // Ripple's engine on the browser's audio thread. The page passes the WebAssembly module's bytes
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
@@ -66,7 +66,7 @@ class RippleEngine extends AudioWorkletProcessor {
         // blocks to copy in).
         if (m.left.length <= CHUNK || m.now) while (this.imports.length) this.importSlice();
         break;
-      case 'status-back': if (m.s?.length === HEAD + 3 * this.tracks && (this.statusPool ||= []).length < 4) this.statusPool.push(m.s); break;
+      case 'status-back': if (m.s?.length === HEAD + (3 + SESSION_FIELDS) * this.tracks && (this.statusPool ||= []).length < 4) this.statusPool.push(m.s); break;
       case 'scope': {
         // The page's own buffer comes and goes back, so this makes no garbage.
         m.buf.set(this.view(w.rl_scope_ptr(), m.buf.length));
@@ -96,6 +96,12 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'loop': w.rl_loop(m.start, m.end); break;
       case 'tempo': w.rl_tempo(m.bpm, m.beats, m.offset); break;
       case 'tempomap': setTempoMap(w, m.points, m.meters, m.offset); break;
+      // The tempo kept on the beat: the engine moves the playhead, so it counts as a seek.
+      case 'timing': retime(w, m); if (m.seq != null) this.seq = m.seq; break;
+      case 'slot': setSlot(w, m.track, m.scene, m.clip, m.info); break;
+      case 'launchslot': w.rl_launch_slot(m.track, m.scene, m.at, m.origin ?? -1); break;
+      case 'repeat': w.rl_repeat(m.track, m.scene ?? -1, m.quant?.[0] || 0, m.quant?.[1] || 0); break;
+      case 'sessionseed': w.rl_session_seed(m.seed); break;
       case 'metronome': w.rl_metronome(m.on ? 1 : 0); break;
       case 'countin': w.rl_count_in(m.frames); break;
       case 'fx': applyTrackFx(w, m.track, m); break;
@@ -156,16 +162,17 @@ class RippleEngine extends AudioWorkletProcessor {
 }
 
 // The status, packed in one Float64Array the page hands back ('status-back'), so the audio
-// thread makes no arrays: [position, master L, master R, counting, seq, (unused), (unused),
+// thread makes no arrays: [position, master L, master R, counting, seq, tempo changes landed, (unused),
 // glue reduction, limiter reduction, momentary, short-term, integrated, the RETURNS returns'
-// peaks…, peaks…, reductions…, Drum Rack pads hit (bits)…] (engine.js readStatus).
+// peaks…, peaks…, reductions…, Drum Rack pads hit (bits)…, each track's session (SESSION_FIELDS
+// numbers)…] (engine.js readStatus).
 const RETURNS = 8;
 const HEAD = 12 + RETURNS;
 RippleEngine.prototype.postStatus = function (w) {
   const t = this.tracks;
-  const s = (this.statusPool ||= []).pop() || new Float64Array(HEAD + 3 * t);
+  const s = (this.statusPool ||= []).pop() || new Float64Array(HEAD + (3 + SESSION_FIELDS) * t);
   s[0] = w.rl_position(); s[1] = w.rl_master_peak(0); s[2] = w.rl_master_peak(1);
-  s[3] = w.rl_counting(); s[4] = this.seq || 0;
+  s[3] = w.rl_counting(); s[4] = this.seq || 0; s[5] = w.rl_retimed();
   s[7] = w.rl_master_reduction(0); s[8] = w.rl_master_reduction(1);
   s[9] = w.rl_loudness(0); s[10] = w.rl_loudness(1); s[11] = w.rl_loudness(2);
   for (let r = 0; r < RETURNS; r++) s[12 + r] = w.rl_return_peak(r);
@@ -174,6 +181,11 @@ RippleEngine.prototype.postStatus = function (w) {
     s[HEAD + t + i] = w.rl_track_reduction(i);
     s[HEAD + 2 * t + i] = w.rl_track_pads(i);
   }
+  // Each track's session (mixwasm.js sessionView), copied from the engine's numbers.
+  // (The view is made again only when the memory or the pointer moved: no garbage.)
+  const ptr = w.rl_session_ptr(t);
+  if (this.sesView?.buffer !== w.memory.buffer || this.sesView.byteOffset !== ptr) this.sesView = new Float64Array(w.memory.buffer, ptr, SESSION_FIELDS * t);
+  s.set(this.sesView, HEAD + 3 * t);
   this.port.postMessage({ type: 'status', s }, [s.buffer]);
 };
 

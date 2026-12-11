@@ -3,7 +3,7 @@
 // never waits for the page.
 
 import { createWarper } from './warp.js';
-import { effectsOf } from './mixwasm.js';
+import { effectsOf, sessionView, SESSION_FIELDS } from './mixwasm.js';
 export const RATE = 48000;
 // The analyser: frames it looks at, and bands it gives (as engine/…/master.rs SCOPE and BANDS).
 export const SCOPE = 4096;
@@ -72,6 +72,8 @@ export class EngineLink {
       this.status.masterReductions = st.masterReductions;
       this.status.loudness = st.loudness; // unmeasured: -Infinity
       this.status.counting = st.counting;
+      this.status.session = st.session;
+      this.status.retimed = st.retimed; // scene tempos that landed on their frames
       for (const fn of this.listeners) fn(this.status);
     }
   }
@@ -186,6 +188,33 @@ export class EngineLink {
   // fadeOut }, midi?: { len, notes: [[start, len, pitch, velocity 0..1]], controls? } } (frames). The track
   // leaves the arrangement until backToArrangement().
   launch(track, clip, at) { this.send({ type: 'launch', track, at: Math.max(0, Math.round(at)), clip: clip || null }); }
+  // Session view, the engine's own clock: slot `scene` (a row) of a track's table holds `clip`
+  // (as launch takes it; null empties it) with its settings (mixwasm.js setSlot's `info`). The
+  // engine launches from the table by itself: follow actions, Repeat, an edited slot taking
+  // over at its next loop.
+  slot(track, scene, clip, info) { this.send({ type: 'slot', track, scene, clip: clip || null, info: info || {} }); }
+  // Plays slot `scene` of a track's table from frame `at`, its loop counted from `origin`
+  // (legato) if given.
+  launchSlot(track, scene, at, origin = null) { this.send({ type: 'launchslot', track, scene, at: Math.max(0, Math.round(at)), origin: origin == null ? null : Math.max(0, Math.round(origin)) }); }
+  // Repeat held on slot `scene` of a track (null: let go), on lines of quant [kind (0 none, 1
+  // bars, 2 beats), value].
+  repeat(track, scene, quant = [0, 0]) { this.send({ type: 'repeat', track, scene, quant }); }
+  // Seeds the follow actions' dice.
+  seedSession(seed) { this.send({ type: 'sessionseed', seed }); }
+  // The song's tempo all at once: { bpm, beats, offset, points, meters } (song.js
+  // timingMessage). With `keep` the engine moves the playhead to the same beat under the new
+  // tempo (Live's transport), now, or at frame `at` (a scene's tempo); `predict` is where the
+  // page expects the playhead then (statuses from before are skipped, as after a seek).
+  timing(t, { keep = false, at = null, predict = null } = {}) {
+    const m = { type: 'timing', ...t, keep, at: at == null ? null : Math.max(0, Math.round(at)) };
+    if (at == null && predict != null) {
+      this.status.position = Math.max(0, predict);
+      this.status.at = this.now();
+      this.seq = (this.seq || 0) + 1;
+      m.seq = this.seq;
+    }
+    this.send(m);
+  }
   backToArrangement() { this.send({ type: 'arrangement' }); }
   moveClip(track, clip, start) { this.send({ type: 'move', track, clip, start }); }
   clear() { this.returnKeys = []; this.send({ type: 'clear' }); }
@@ -347,9 +376,11 @@ export function keepPads(status, pads) {
 }
 
 export function readStatus(s) {
-  const t = (s.length - HEAD) / 3;
+  const t = (s.length - HEAD) / (3 + SESSION_FIELDS);
+  const ses = HEAD + 3 * t;
   return {
-    position: s[0], master: [s[1], s[2]], counting: s[3], seq: s[4],
+    session: Array.from({ length: t }, (_, i) => sessionView(s, ses + i * SESSION_FIELDS)),
+    position: s[0], master: [s[1], s[2]], counting: s[3], seq: s[4], retimed: s[5],
     masterReductions: [s[7], s[8]], loudness: [s[9], s[10], s[11]],
     returns: Float32Array.from(s.subarray(12, HEAD)),
     peaks: Float32Array.from(s.subarray(HEAD, HEAD + t)),

@@ -5,6 +5,7 @@
 // takes come down the same way (GET /takes). See engine.js for the shared part.
 
 import { EngineLink, RATE, keepPads } from './engine.js';
+import { sessionView } from './mixwasm.js';
 
 // True inside the desktop app.
 export const isNative = () => typeof window !== 'undefined' && !!window.__RIPPLE_NATIVE__ && !!window.ipc;
@@ -121,6 +122,10 @@ export class NativeLink extends EngineLink {
       // Unmeasured loudness: -Infinity from the worklet, null from the desktop app.
       this.status.loudness = (m.loudness || [null, null, null]).map((v) => (v == null ? -Infinity : v));
       this.status.counting = m.counting || 0;
+      this.status.retimed = m.retimed || 0;
+      // Each track in the session: [lane, then mixwasm.js sessionView's numbers]; the others idle.
+      this.status.session = Array.from({ length: this.tracks }, () => null);
+      for (const row of m.session || []) this.status.session[row[0]] = sessionView(row, 1);
       if (m.audio) this.status.audio = m.audio;
       this.status.spectrum = m.spectrum || null;
       // Native MIDI input ({ devices }), or null where the app has none (Web MIDI then).
