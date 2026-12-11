@@ -133,11 +133,22 @@ export function applyPad(w, lane, pad, m) {
   if (m.sample !== undefined) w.rl_pad_sample(lane, pad, m.sample ?? -1);
 }
 
-// A MIDI clip. notes: [[start, len, pitch, velocity 0..1], ...], frames from the clip's start.
-export function addMidiClip(w, lane, id, start, len, notes) {
+// A MIDI clip. notes: [[start, len, pitch, velocity 0..1], ...], frames from the clip's start;
+// controls: its controller lanes' steps, [[frame, kind (0 CC, 1 bend, 2 pressure), number,
+// value 0..1 (a bend's -1..1)], ...].
+export function addMidiClip(w, lane, id, start, len, notes, controls = []) {
+  writeNotes(w, notes, controls);
+  return w.rl_midi_clip_add(lane, id, start, len);
+}
+
+// Writes the notes and controller steps the next clip takes. Each view is made after the call
+// that sizes its room (that call may grow the memory, which detaches older views).
+function writeNotes(w, notes, controls) {
   const buf = new Float64Array(w.memory.buffer, w.rl_notes_ptr(notes.length), notes.length * 4);
   notes.forEach((n, i) => buf.set(n, i * 4));
-  return w.rl_midi_clip_add(lane, id, start, len);
+  if (!controls?.length) return;
+  const cbuf = new Float64Array(w.memory.buffer, w.rl_controls_ptr(controls.length), controls.length * 4);
+  controls.forEach((c, i) => cbuf.set(c, i * 4));
 }
 
 // Session view: a clip launched on a loop (engine.js launch), or a stop (no clip).
@@ -145,9 +156,7 @@ export function launchClip(w, lane, clip, at) {
   if (!clip) return w.rl_launch_stop(lane, at);
   const a = clip.audio;
   if (a) return w.rl_launch_audio(lane, a.sample, a.offset || 0, a.len, a.gain ?? 1, a.fadeIn || 0, a.fadeOut || 0, clip.len, at);
-  const notes = clip.midi?.notes || [];
-  const buf = new Float64Array(w.memory.buffer, w.rl_notes_ptr(notes.length), notes.length * 4);
-  notes.forEach((n, i) => buf.set(n, i * 4));
+  writeNotes(w, clip.midi?.notes || [], clip.midi?.controls);
   return w.rl_launch_midi(lane, clip.midi?.len ?? clip.len, clip.len, at);
 }
 

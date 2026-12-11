@@ -21,8 +21,8 @@ use ripple_engine::master::LimiterSettings;
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
-    Clip, Command, Config, Controller, Engine, Envelope, MidiClip, Monitor, Note, Notes, Param,
-    Recording, Sample, SessionClip, Slot, TrackInput,
+    Clip, Command, Config, Control, Controller, Engine, Envelope, EventKind, MidiClip, Monitor,
+    Note, Notes, Param, Recording, Sample, SessionClip, Slot, TrackInput,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -379,6 +379,9 @@ pub struct LaunchAudio {
 pub struct LaunchMidi {
     pub len: f64,
     pub notes: Vec<[f64; 4]>,
+    /// Controller lanes' steps: [frame, kind (0 CC, 1 bend, 2 pressure), number, value].
+    #[serde(default)]
+    pub controls: Vec<[f64; 4]>,
 }
 
 /// core/lite.js samplerOf (the media reference stays in the page).
@@ -622,6 +625,9 @@ pub enum Msg {
         start: f64,
         len: f64,
         notes: Vec<[f64; 4]>,
+        /// Controller lanes' steps: [frame, kind (0 CC, 1 bend, 2 pressure), number, value].
+        #[serde(default)]
+        controls: Vec<[f64; 4]>,
     },
     Midiremove {
         track: usize,
@@ -674,6 +680,22 @@ pub enum Msg {
         track: usize,
         pitch: u8,
         velocity: f32,
+    },
+    /// A controller moved live: kind 0 a CC (`number`), 1 pitch bend, 2 channel pressure;
+    /// `value` in the kind's range (0..1, a bend's -1..1).
+    Control {
+        track: usize,
+        kind: u32,
+        #[serde(default)]
+        number: u8,
+        value: f32,
+    },
+    /// The CCs and notes the page maps to its controls: native MIDI doesn't play them.
+    Midimapped {
+        #[serde(default)]
+        ccs: Vec<u8>,
+        #[serde(default)]
+        notes: Vec<u8>,
     },
     /// Session view: plays `clip` on a loop on a track from timeline frame `at`, or stops the
     /// track there (no clip).
@@ -750,6 +772,21 @@ fn notes_of(notes: &[[f64; 4]]) -> Vec<Note> {
         .collect()
 }
 
+/// The page's controller steps: [frame, kind, number, value].
+fn controls_of(controls: &[[f64; 4]]) -> Vec<Control> {
+    controls
+        .iter()
+        .filter_map(|c| {
+            Some(Control {
+                at: frames(c[0]),
+                kind: EventKind::from_code(c[1] as u32)?,
+                number: c[2].clamp(0.0, 127.0) as u8,
+                value: c[3] as f32,
+            })
+        })
+        .collect()
+}
+
 /// A cid as 32 hex digits.
 pub fn cid_hex(cid: &[u8; 16]) -> String {
     cid.iter().map(|b| format!("{b:02x}")).collect()
@@ -797,6 +834,8 @@ pub struct Backend {
     mode: ripple_vst3::Mode,
     /// The tracks native MIDI input plays, one bit each ([`midi::targets_mask`]).
     midi_targets: Arc<std::sync::atomic::AtomicU64>,
+    /// The notes and CCs the page maps to its controls (`midimapped`).
+    midi_mapped: Arc<midi::Mapped>,
     /// Where plug-ins are looked for.
     pub folders: Vec<PathBuf>,
     takes: Vec<Recording>,
@@ -822,6 +861,7 @@ impl Backend {
             max_block,
             mode: ripple_vst3::Mode::Realtime,
             midi_targets: Default::default(),
+            midi_mapped: Default::default(),
             folders: ripple_vst3::standard_folders(),
             takes: Vec::new(),
             spectrum: None,
@@ -1093,13 +1133,14 @@ impl Backend {
                 start,
                 len,
                 notes,
+                controls,
             } => {
                 let notes = notes_of(&notes);
                 let clip = MidiClip {
                     id: clip,
                     start: frames(start),
                     len: frames(len),
-                    notes: Arc::new(Notes::new(notes)),
+                    notes: Arc::new(Notes::with_controls(notes, controls_of(&controls))),
                 };
                 self.send(Command::AddMidiClip { track, clip });
             }
@@ -1138,7 +1179,10 @@ impl Backend {
                             id: 0,
                             start: 0,
                             len: frames(m.len),
-                            notes: Arc::new(Notes::new(notes_of(&m.notes))),
+                            notes: Arc::new(Notes::with_controls(
+                                notes_of(&m.notes),
+                                controls_of(&m.controls),
+                            )),
                         });
                         Some(Box::new(SessionClip {
                             audio,
@@ -1236,6 +1280,22 @@ impl Backend {
                     self.send(Command::NoteOff { track, pitch });
                 }
             }
+            Msg::Control {
+                track,
+                kind,
+                number,
+                value,
+            } => {
+                if let Some(kind) = EventKind::from_code(kind) {
+                    self.send(Command::Control {
+                        track,
+                        kind,
+                        number: number.min(127),
+                        value,
+                    });
+                }
+            }
+            Msg::Midimapped { ccs, notes } => self.midi_mapped.set(&ccs, &notes),
             Msg::Takes { ref_ } => {
                 let more = self.ctl.take_recordings();
                 self.takes.extend(more);
@@ -1474,6 +1534,11 @@ impl Backend {
     /// The tracks native MIDI plays, as the page last said (`miditargets`).
     pub fn midi_targets(&self) -> Arc<std::sync::atomic::AtomicU64> {
         self.midi_targets.clone()
+    }
+
+    /// The notes and CCs the page maps to its controls, as it last said (`midimapped`).
+    pub fn midi_mapped(&self) -> Arc<midi::Mapped> {
+        self.midi_mapped.clone()
     }
 
     /// How its plug-ins run: offline for an export's engine ([`Backend::offline`]).

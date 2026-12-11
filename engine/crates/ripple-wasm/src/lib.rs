@@ -18,8 +18,8 @@ use ripple_engine::master::LimiterSettings;
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
-    new, Clip, Command, Config, Controller, Engine, Envelope, Input, MidiClip, Monitor, Note,
-    Notes, Param, Recording, Sample, SessionClip, TrackInput,
+    new, Clip, Command, Config, Control, Controller, Engine, Envelope, EventKind, Input, MidiClip,
+    Monitor, Note, Notes, Param, Recording, Sample, SessionClip, TrackInput,
 };
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -48,6 +48,9 @@ struct State {
     takes: Vec<Recording>,
     /// Notes for the next `rl_midi_clip_add`: start, length (frames), pitch, velocity.
     notes: Vec<f64>,
+    /// Controller steps for the next `rl_midi_clip_add` or `rl_launch_midi`: frame, kind,
+    /// number, value.
+    controls: Vec<f64>,
     /// Points for the next `rl_automation`: frame, value.
     points: Vec<f64>,
     /// The output's last frames, copied out by `rl_scope_ptr`.
@@ -195,6 +198,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             input: vec![0.0; 2 * max_block as usize],
             takes: Vec::new(),
             notes: Vec::new(),
+            controls: Vec::new(),
             points: Vec::new(),
             scope: vec![0.0; ripple_engine::master::SCOPE],
             limiter_reduction: 0.0,
@@ -1055,16 +1059,49 @@ pub extern "C" fn rl_notes_ptr(count: u32) -> usize {
     })
 }
 
+/// Room for `count` controller steps of the next MIDI clip, four f64 each (frame from the
+/// clip's start, kind: 0 a CC, 1 pitch bend, 2 channel pressure; the CC's number; the value,
+/// 0..1 or a bend's -1..1); JavaScript writes them before `rl_midi_clip_add` or
+/// `rl_launch_midi`, which take them (none if this wasn't called).
+#[no_mangle]
+pub extern "C" fn rl_controls_ptr(count: u32) -> usize {
+    with(|st| {
+        st.controls.clear();
+        st.controls.resize(count as usize * 4, 0.0);
+        st.controls.as_mut_ptr() as usize
+    })
+}
+
+/// A controller moved live on `track` (kind as `rl_controls_ptr`), heard when it is listening.
+#[no_mangle]
+pub extern "C" fn rl_control(track: u32, kind: u32, number: u32, value: f32) -> i32 {
+    with(|st| {
+        let Some(kind) = EventKind::from_code(kind) else {
+            return -2;
+        };
+        send(
+            st,
+            Command::Control {
+                track: track as usize,
+                kind,
+                number: number.min(127) as u8,
+                value,
+            },
+        )
+    })
+}
+
 /// A MIDI clip on `track` from the notes just written at `rl_notes_ptr`.
 #[no_mangle]
 pub extern "C" fn rl_midi_clip_add(track: u32, clip: u32, start: f64, len: f64) -> i32 {
     with(|st| {
         let notes = take_notes(st);
+        let controls = take_controls(st);
         let clip = MidiClip {
             id: clip,
             start: start.max(0.0) as u64,
             len: len.max(0.0) as u64,
-            notes: Arc::new(Notes::new(notes)),
+            notes: Arc::new(Notes::with_controls(notes, controls)),
         };
         send(
             st,
@@ -1122,11 +1159,12 @@ pub extern "C" fn rl_launch_audio(
 pub extern "C" fn rl_launch_midi(track: u32, len: f64, loop_len: f64, at: f64) -> i32 {
     with(|st| {
         let notes = take_notes(st);
+        let controls = take_controls(st);
         let midi = MidiClip {
             id: 0,
             start: 0,
             len: len.max(0.0) as u64,
-            notes: Arc::new(Notes::new(notes)),
+            notes: Arc::new(Notes::with_controls(notes, controls)),
         };
         let clip = SessionClip {
             audio: None,
@@ -1174,6 +1212,24 @@ fn take_notes(st: &mut State) -> Vec<Note> {
         .collect();
     st.notes.clear();
     notes
+}
+
+/// The controller steps written at `rl_controls_ptr`, taken.
+fn take_controls(st: &mut State) -> Vec<Control> {
+    let (chunks, _) = st.controls.as_chunks::<4>();
+    let controls = chunks
+        .iter()
+        .filter_map(|c| {
+            Some(Control {
+                at: c[0].max(0.0) as u64,
+                kind: EventKind::from_code(c[1] as u32)?,
+                number: c[2].clamp(0.0, 127.0) as u8,
+                value: c[3] as f32,
+            })
+        })
+        .collect();
+    st.controls.clear();
+    controls
 }
 
 /// Room for `count` automation points, two f64 each (frame, value); JavaScript writes them,
@@ -1806,6 +1862,18 @@ mod tests {
         assert_eq!(rl_instrument_off(2), 0);
         assert_eq!(rl_note_on(2, 60, 1.0), 0);
         assert_eq!(rl_note_off(2, 60), 0);
+        assert_eq!(rl_control(2, 1, 0, 0.5), 0);
+        assert_eq!(rl_control(2, 0, 64, 1.0), 0);
+        assert_eq!(rl_control(2, 9, 0, 1.0), -2, "no such kind");
+        // A clip with a bend lane and a sustain lane.
+        // SAFETY: one note, four f64.
+        let n = unsafe { std::slice::from_raw_parts_mut(rl_notes_ptr(1) as *mut f64, 4) };
+        n.copy_from_slice(&[0.0, 4800.0, 60.0, 0.8]);
+        // SAFETY: two steps, four f64 each.
+        let k = unsafe { std::slice::from_raw_parts_mut(rl_controls_ptr(2) as *mut f64, 8) };
+        k.copy_from_slice(&[0.0, 1.0, 0.0, -0.5, 100.0, 0.0, 64.0, 1.0]);
+        assert_eq!(rl_midi_clip_add(2, 7, 0.0, 9600.0), 0);
+        assert_eq!(rl_midi_clip_remove(2, 7), 0);
 
         // Session view: a sample looped on track 3, a loop of notes on track 2, a stop, and
         // back to the arrangement.

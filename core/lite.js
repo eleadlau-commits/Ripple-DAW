@@ -29,7 +29,16 @@
 //                at and len in seconds like audio clips; offset, and each note's start t and
 //                length d, in beats of the song's tempo; p the MIDI note, v velocity 1..127;
 //                scale? { on, root 0..11 (C..B), mode (a key of SCALES) }: the clip's key, which
-//                the piano roll highlights, folds to and snaps new notes to while `on`
+//                the piano roll highlights, folds to and snaps new notes to while `on`;
+//                cc? { [lane]: [[t, v], ...] }: controller lanes, lane 'bend' (pitch bend, v
+//                -8192..8191), 'press' (channel pressure, 0..127) or 'cc<N>' (CC N, 0..127); t in
+//                beats like a note's; straight lines between points, two points at one t a step
+//   room.midiMap [{ type: 'cc' | 'note', channel (0..15, -1 any), number, target, min, max }]
+//                MIDI mapping (Ableton's MIDI map mode): a controller or key moves one of the
+//                page's controls. `target` names it (targetInfo: 'track:<lane>:<key>' with an
+//                automation key or mute, solo, arm; 'master:gain'; 'transport:<play | stop |
+//                record | loop | metronome>'; 'scene:<id>'; 'slot:<lane>:<scene id>'); min and
+//                max are where 0 and 127 put it, as positions 0..1 of its travel
 //   track        instrument?: the built-in synth's settings (an instrument track)
 //   track        instrumentKind?: 'sampler' | 'drums' (absent: the synth) plays an instrument
 //                track's notes; sampler?: { media, name, root, transpose, fine, start, end, loop,
@@ -1092,6 +1101,19 @@ function shiftLanes(world, roomId, at, by) {
     return n;
   });
   updateRoom(world, roomId, { tracks, ...(midi ? { midi } : {}) });
+  if (Array.isArray(room.midiMap)) {
+    // Mappings follow their tracks; a removed track's go with it.
+    const gone = by < 0 ? at + by : null;
+    const midiMap = midiMapOf(room).flatMap((m) => {
+      const t = targetParts(m.target);
+      if (t?.lane == null || isReturnLane(t.lane)) return [m];
+      if (t.lane === gone) return [];
+      const to = move(t.lane);
+      const rest = m.target.split(':').slice(2).join(':');
+      return to >= 0 && to < MAX_TRACKS ? [{ ...m, target: `${m.target.split(':')[0]}:${to}:${rest}` }] : [];
+    });
+    updateRoom(world, roomId, { midiMap });
+  }
   if (room.session?.slots) {
     const ses = sessionOf(room);
     const slots = {};
@@ -1690,6 +1712,7 @@ function normMidi(c) {
     offset: Math.max(0, num(c.offset, 0)),
     name: typeof c.name === 'string' ? c.name.slice(0, 60) : 'MIDI',
     notes: (Array.isArray(c.notes) ? c.notes : []).map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p),
+    ...withLanes(c.cc),
   };
 }
 
@@ -1717,7 +1740,7 @@ export function addMidiClip(world, roomId, { lane = 0, at = 0, len, name = 'MIDI
   return clip;
 }
 
-// Changes a MIDI clip: any of lane, at, len, offset, name, notes, scale.
+// Changes a MIDI clip: any of lane, at, len, offset, name, notes, scale, cc.
 export function updateMidi(world, id, changes) {
   const m = midiFind(world, id);
   if (!m) return null;
@@ -1760,7 +1783,296 @@ export function midiView(c, tempo) {
       notes.push({ p: n.p, t: Math.max(0, t), d: Math.min(d, c.len - t), v: n.v });
     }
   }
-  return { id: c.id, lane: c.lane, at: c.at, len: c.len, name: c.name, midi: true, notes, offset: 0, fadeIn: 0, fadeOut: 0 };
+  // Controller steps in beats from the clip's start, then into seconds through the map.
+  let controls;
+  if (map.steady) {
+    const beat = 60 / tempo.bpm;
+    controls = controlSteps(c.cc, c.offset, c.len / beat, beat);
+  } else {
+    const a0 = beatAt(map, c.at);
+    controls = controlSteps(c.cc, c.offset, beatAt(map, c.at + c.len) - a0, 1)
+      .map(([b, kind, number, value]) => [Math.max(0, timeAt(map, a0 + b) - c.at), kind, number, value]);
+  }
+  return { id: c.id, lane: c.lane, at: c.at, len: c.len, name: c.name, midi: true, notes, controls, offset: 0, fadeIn: 0, fadeOut: 0 };
+}
+
+// ---- Controller lanes (pitch bend, CCs, pressure) in MIDI clips ----
+
+// The lanes the piano roll offers first; any CC 0..127 can have one too.
+export const CC_LANES = [
+  { key: 'bend', name: 'Pitch Bend' },
+  { key: 'cc1', name: 'Mod Wheel (CC 1)' },
+  { key: 'cc7', name: 'Volume (CC 7)' },
+  { key: 'cc11', name: 'Expression (CC 11)' },
+  { key: 'cc64', name: 'Sustain (CC 64)' },
+  { key: 'press', name: 'Channel Pressure' },
+];
+const CC_NAMES = { 0: 'Bank Select', 1: 'Mod Wheel', 2: 'Breath', 4: 'Foot', 5: 'Portamento Time', 7: 'Volume', 8: 'Balance', 10: 'Pan', 11: 'Expression', 64: 'Sustain', 65: 'Portamento', 66: 'Sostenuto', 67: 'Soft Pedal', 71: 'Resonance', 74: 'Cutoff' };
+const LANE_KEY = /^(bend|press|cc(\d{1,3}))$/;
+const LANE_POINTS = 4000; // per lane
+
+// What a lane is: kind (the engine's: 0 a CC, 1 pitch bend, 2 pressure), number, its range and
+// where it rests. null for a key that isn't a lane.
+export function laneInfo(key) {
+  const m = LANE_KEY.exec(String(key));
+  if (!m) return null;
+  if (key === 'bend') return { key, name: 'Pitch Bend', short: 'Bend', kind: 1, number: 0, min: -8192, max: 8191, rest: 0 };
+  if (key === 'press') return { key, name: 'Channel Pressure', short: 'Pressure', kind: 2, number: 0, min: 0, max: 127, rest: 0 };
+  const n = Number(m[2]);
+  if (n > 127) return null;
+  const known = CC_NAMES[n];
+  return { key, name: known ? `${known} (CC ${n})` : `CC ${n}`, short: `CC ${n}`, kind: 0, number: n, min: 0, max: 127, rest: n === 7 ? 100 : n === 11 ? 127 : 0 };
+}
+
+// A lane's points as saved, made valid: [[t, v]] in time order, in range (a step keeps its two
+// points in the order they were given).
+export function lanePoints(list, key) {
+  const a = laneInfo(key);
+  if (!a || !Array.isArray(list)) return [];
+  return list
+    .filter((p) => Array.isArray(p) && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
+    .map((p) => [Math.max(0, Math.round(Number(p[0]) * 10000) / 10000), clamp(Math.round(Number(p[1])), a.min, a.max)])
+    .map((p, i) => [p, i])
+    .sort((x, y) => x[0][0] - y[0][0] || x[1] - y[1])
+    .map(([p]) => p)
+    .slice(0, LANE_POINTS);
+}
+
+// A clip's lanes: { [key]: points }, only lanes that have points.
+export function ccLanesOf(cc) {
+  const out = {};
+  if (!cc || typeof cc !== 'object') return out;
+  for (const [k, list] of Object.entries(cc)) {
+    const p = lanePoints(list, k);
+    if (p.length) out[k] = p;
+  }
+  return out;
+}
+function withLanes(cc) {
+  const lanes = ccLanesOf(cc);
+  return Object.keys(lanes).length ? { cc: lanes } : {};
+}
+
+// A lane's value at beat t (lines between points, flat before the first and after the last;
+// at a step's time, the later point's value). null without points.
+export function laneValueAt(points, t) {
+  if (!points?.length) return null;
+  if (t < points[0][0]) return points[0][1];
+  let i = 0;
+  while (i + 1 < points.length && points[i + 1][0] <= t) i++;
+  const [ta, va] = points[i];
+  const next = points[i + 1];
+  if (!next) return va;
+  return va + ((next[1] - va) * (t - ta)) / (next[0] - ta);
+}
+
+// A value of a lane as the engine takes it: 0..1, a bend's -1..1.
+export const laneNorm = (info, v) => (info.kind === 1 ? clamp(v / 8192, -1, 1) : clamp(v / 127, 0, 1));
+
+// The steps a clip's lanes send, for the engine: [[seconds from the clip's start, kind, number,
+// value 0..1 (a bend's -1..1)]] in time order, inside the clip (`offset` and `len` in beats,
+// `beat` seconds a beat). A line is sent as steps about every 5 ms, never finer than the
+// lane's own resolution; a lane that starts before the clip's offset sends its value at 0.
+const STEP_S = 0.005;
+export function controlSteps(cc, offset, len, beat) {
+  const out = [];
+  for (const [key, points] of Object.entries(ccLanesOf(cc))) {
+    const a = laneInfo(key);
+    const res = a.kind === 1 ? 32 : 1; // a bend moves in steps of 32 of its 16384
+    const push = (t, v) => { if (t >= 0 && t < len) out.push([t * beat, a.kind, a.number, laneNorm(a, v)]); };
+    // Flat before its first point: nothing is sent until then (the instrument keeps what it had).
+    if (points[0][0] < offset) push(0, laneValueAt(points, offset));
+    for (let i = 0; i < points.length; i++) {
+      const [t, v] = points[i];
+      if (t - offset >= len) break;
+      push(t - offset, v);
+      const next = points[i + 1];
+      if (!next || next[1] === v || next[0] <= t) continue;
+      const nt = next[0] - offset;
+      if (nt <= 0) continue;
+      const span = (next[0] - t) * beat;
+      const n = Math.min(256, Math.max(1, Math.floor(Math.abs(next[1] - v) / res)), Math.max(1, Math.round(span / STEP_S)));
+      for (let k = 1; k < n; k++) {
+        const tt = t + ((next[0] - t) * k) / n;
+        if (tt - offset < 0) continue;
+        push(tt - offset, Math.round(v + ((next[1] - v) * k) / n));
+      }
+    }
+  }
+  return out.sort((x, y) => x[0] - y[0]);
+}
+
+// The lanes' points from beat `from` to `to` (a stretch of the clip copied with its notes):
+// each lane's points inside it, moved by `by` beats, plus its value at the edges so the copy
+// sounds the same. { [key]: points }.
+export function lanesIn(cc, from, to, by = 0) {
+  const out = {};
+  for (const [key, points] of Object.entries(ccLanesOf(cc))) {
+    const inside = points.filter(([t]) => t >= from && t < to);
+    if (!inside.length && !(points[0][0] < from && points[points.length - 1][0] >= from)) continue;
+    const list = [];
+    if (!inside.length || inside[0][0] > from) list.push([from, laneValueAt(points, from)]);
+    list.push(...inside);
+    out[key] = list.map(([t, v]) => [t + by, v]);
+  }
+  return out;
+}
+
+// The lanes with `add` (from lanesIn) laid over them: each lane's points between its first and
+// last added point give way to the added ones.
+export function mergeLanes(cc, add) {
+  const out = ccLanesOf(cc);
+  for (const [key, list] of Object.entries(ccLanesOf(add))) {
+    const lo = list[0][0], hi = list[list.length - 1][0];
+    out[key] = lanePoints([...(out[key] || []).filter(([t]) => t < lo || t > hi), ...list], key);
+  }
+  return out;
+}
+
+// ---- MIDI mapping (Ableton's MIDI map mode) ----
+
+const MAP_MAX = 512;
+const TRANSPORT = { play: 'Play', stop: 'Stop', record: 'Record', loop: 'Loop', metronome: 'Metronome' };
+const BUTTON_KEYS = new Set(['mute', 'solo', 'arm']);
+
+// One mapping as saved, made valid; null if it maps nothing.
+export function mappingOf(m) {
+  if (!m || (m.type !== 'cc' && m.type !== 'note') || typeof m.target !== 'string' || !targetKind(m.target)) return null;
+  return {
+    type: m.type,
+    channel: clamp(Math.round(num(m.channel, -1)), -1, 15),
+    number: clamp(Math.round(num(m.number, 0)), 0, 127),
+    target: m.target,
+    min: clamp(num(m.min, 0), 0, 1),
+    max: clamp(num(m.max, 1), 0, 1),
+  };
+}
+
+export function midiMapOf(room) {
+  return (Array.isArray(room?.midiMap) ? room.midiMap : []).map(mappingOf).filter(Boolean).slice(0, MAP_MAX);
+}
+
+// What a target is: 'continuous' (a fader, knob or send: a CC moves it along min..max), 'button'
+// (mute, solo, arm, transport, a slot or a scene: a key or a CC past half way presses it), or
+// null when it names nothing.
+export function targetKind(target) {
+  const p = String(target).split(':');
+  if (p[0] === 'master') return p[1] === 'gain' ? 'continuous' : null;
+  if (p[0] === 'transport') return TRANSPORT[p[1]] ? 'button' : null;
+  if (p[0] === 'scene') return p[1] ? 'button' : null;
+  if (p[0] === 'slot') return Number.isInteger(Number(p[1])) && p[2] ? 'button' : null;
+  if (p[0] === 'track') {
+    const lane = Number(p[1]);
+    if (!Number.isInteger(lane) || lane < 0 || (lane >= MAX_TRACKS && !isReturnLane(lane))) return null;
+    const key = p.slice(2).join(':');
+    if (BUTTON_KEYS.has(key)) return 'button';
+    return autoInfo(key) ? 'continuous' : null;
+  }
+  return null;
+}
+
+// A target's parts: { kind, lane?, key?, scene?, action? }.
+export function targetParts(target) {
+  const p = String(target).split(':');
+  const kind = targetKind(target);
+  if (!kind) return null;
+  if (p[0] === 'track') return { kind, lane: Number(p[1]), key: p.slice(2).join(':') };
+  if (p[0] === 'slot') return { kind, lane: Number(p[1]), scene: p.slice(2).join(':') };
+  if (p[0] === 'scene') return { kind, scene: p.slice(1).join(':') };
+  if (p[0] === 'transport') return { kind, action: p[1] };
+  return { kind, master: true };
+}
+
+// What a target is called: "2 Bass: Volume", "Master: Volume", "Transport: Play", "Scene 3".
+export function targetName(target, room) {
+  const t = targetParts(target);
+  if (!t) return String(target);
+  const tracks = room ? tracksOfRoom(room) : [];
+  const trackName = (lane) => {
+    if (isReturnLane(lane)) return `Return ${RETURN_KEYS[lane - RETURN_LANE]}`;
+    return `${lane + 1} ${tracks[lane]?.name || ''}`.trim();
+  };
+  if (t.master) return 'Master: Volume';
+  if (t.action) return `Transport: ${TRANSPORT[t.action]}`;
+  const scenes = sessionOf(room).scenes;
+  const sceneName = (id) => { const i = scenes.findIndex((s) => s.id === id); return i < 0 ? 'Scene' : scenes[i].name || `Scene ${i + 1}`; };
+  if (t.scene != null && t.lane == null) return `Launch ${sceneName(t.scene)}`;
+  if (t.scene != null) return `${trackName(t.lane)}: ${sceneName(t.scene)} slot`;
+  const keyName = { mute: 'Mute', solo: 'Solo', arm: 'Arm' }[t.key];
+  return `${trackName(t.lane)}: ${keyName || (tracks[t.lane] ? autoName(tracks[t.lane], t.key) : autoInfo(t.key)?.name || t.key)}`;
+}
+const tracksOfRoom = (room) => {
+  try { return tracksOf({ rooms: [room], items: [] }, room.id); } catch { return []; }
+};
+
+// The message a mapping listens to, for people: "CC 7", "Note C3", with its channel.
+export function messageName(m) {
+  const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+  const what = m.type === 'cc' ? `CC ${m.number}` : `Note ${names[m.number % 12]}${Math.floor(m.number / 12) - 1}`;
+  return m.channel < 0 ? what : `${what} · Ch ${m.channel + 1}`;
+}
+
+// Whether a mapping hears a message (`channel` 0..15).
+export const mapHears = (m, type, channel, number) => m.type === type && m.number === number && (m.channel < 0 || m.channel === channel);
+
+// Where a controller's value (0..1) puts a continuous target: along min..max (max below min
+// turns it upside down).
+export const mapPosition = (m, v) => m.min + (m.max - m.min) * clamp(v, 0, 1);
+
+// Maps a message to a target (the mapping table's new row): a message moves one target, so
+// any mapping of the same message goes; so does any other mapping of a continuous target
+// (one controller each, as Ableton). Returns the mapping.
+export function addMapping(world, roomId, m) {
+  const room = roomOf(world, roomId);
+  const made = mappingOf({ min: 0, max: 1, ...m });
+  if (!room || !made) return null;
+  const continuous = targetKind(made.target) === 'continuous';
+  const list = midiMapOf(room).filter((x) => !(x.type === made.type && x.number === made.number && (x.channel === made.channel || x.channel < 0 || made.channel < 0)) && !(continuous && x.target === made.target));
+  updateRoom(world, roomId, { midiMap: [...list, made].slice(-MAP_MAX) });
+  return made;
+}
+
+// Changes mapping `i` (min, max, channel), or takes it away (`changes` null).
+export function updateMapping(world, roomId, i, changes) {
+  const room = roomOf(world, roomId);
+  const list = midiMapOf(room);
+  if (!room || !list[i]) return null;
+  if (changes == null) list.splice(i, 1);
+  else list[i] = mappingOf({ ...list[i], ...changes }) || list[i];
+  updateRoom(world, roomId, { midiMap: list });
+  return changes == null ? true : list[i];
+}
+
+// Takes away every mapping of a target.
+export function unmapTarget(world, roomId, target) {
+  const room = roomOf(world, roomId);
+  const list = midiMapOf(room);
+  const kept = list.filter((m) => m.target !== target);
+  if (!room || kept.length === list.length) return false;
+  updateRoom(world, roomId, { midiMap: kept });
+  return true;
+}
+
+// A track's (or a return's) value of a continuous key as a position along its travel, 0..1,
+// and the value at a position: what a mapped controller moves. The fader's travel is in dB.
+export const targetY = (key, v) => autoY(key, v);
+export const targetValue = (key, y) => autoValue(key, y);
+
+// Sets a track's (or a return's) value of an automation key as the knob would: the fader, pan,
+// a send or a device setting. Plug-ins' values live in the plug-in.
+export function setStaticValue(world, roomId, lane, key, v) {
+  const a = autoInfo(key);
+  if (!a || a.plugin) return null;
+  if (key === 'gain' || key === 'pan') return setTrack(world, roomId, lane, { [key]: clamp(v, a.min, a.max) });
+  if (a.send != null) {
+    const t = isReturnLane(lane) ? returnsOf(roomOf(world, roomId))[lane - RETURN_LANE] : tracksOf(world, roomId)[lane];
+    if (!t) return null;
+    const sends = [...t.sends];
+    while (sends.length <= a.send) sends.push(0);
+    sends[a.send] = clamp(v, 0, 1);
+    return setTrack(world, roomId, lane, { sends });
+  }
+  return setTrack(world, roomId, lane, { [a.device]: { [a.field]: clamp(v, a.min, a.max) } });
 }
 
 // The song's end: the last clip's end, in seconds.
@@ -1789,6 +2101,7 @@ export function slotOf(x) {
       name: typeof x.name === 'string' ? x.name.slice(0, 60) : 'MIDI',
       notes: (Array.isArray(x.notes) ? x.notes : []).map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p),
       loop: loopBeats(x.loop),
+      ...withLanes(x.cc),
     };
   }
   if (x?.kind === 'audio' && typeof x.media === 'string' && x.media) {
@@ -1942,7 +2255,7 @@ export function slotFromClip(world, clipId) {
       .map((n) => ({ ...n, t: n.t - c.offset }))
       .filter((n) => n.t >= -1e-9 && n.t < len)
       .map((n) => ({ ...n, t: Math.max(0, n.t), d: Math.min(n.d, len - Math.max(0, n.t)) }));
-    return slotOf({ kind: 'midi', name: c.name, notes, loop: len });
+    return slotOf({ kind: 'midi', name: c.name, notes, loop: len, cc: lanesIn(c.cc, c.offset, c.offset + len, -c.offset) });
   }
   const item = itemOf(world, clipId);
   const room = item ? roomOf(world, item.room) : null;
@@ -1975,7 +2288,7 @@ export function updateSlot(world, roomId, lane, sceneId, changes) {
   const room = roomOf(world, roomId);
   const x = room && sessionSlot(room, lane, sceneId);
   if (!x) return null;
-  const defined = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v != null && ['notes', 'name', 'loop', 'gain'].includes(k)));
+  const defined = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v != null && ['notes', 'name', 'loop', 'gain', 'cc'].includes(k)));
   return setSlot(world, roomId, lane, sceneId, { ...x, ...defined });
 }
 
@@ -1989,6 +2302,7 @@ export function slotTiming(slot, tempo) {
     Object.assign(out, { stretch: f, offset: slot.offset * f, len: slot.len * f, fadeIn: slot.fadeIn * f, fadeOut: slot.fadeOut * f });
   } else {
     out.notes = slot.notes.filter((n) => n.t < slot.loop).map((n) => ({ p: n.p, t: n.t * beat, d: Math.min(n.d, slot.loop - n.t) * beat, v: n.v }));
+    out.controls = controlSteps(slot.cc, 0, slot.loop, beat);
   }
   return out;
 }

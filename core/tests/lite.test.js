@@ -718,3 +718,138 @@ test('a track can play the Sampler or the Drum Rack, keeping only what differs',
   assert.equal(L.noteName(36), 'C1');
   assert.equal(L.noteName(51), 'D#2');
 });
+
+// ---- Controller lanes and MIDI mapping ----
+
+test('a MIDI clip keeps its controller lanes, valid, through copies and splits', () => {
+  const { w, room } = song();
+  const c = L.addMidiClip(w, room.id, { lane: 3, at: 0, len: 4, notes: [{ p: 60, t: 0, d: 1, v: 100 }] });
+  L.updateMidi(w, c.id, { cc: { bend: [[2, 9000], [0, -100]], cc64: [[0, 127], [1, 127], [1, 0]], cc200: [[0, 1]], nope: [[0, 1]], cc1: [] } });
+  const m = L.midiClipsOf(w, room.id)[0];
+  assert.deepEqual(m.cc, { bend: [[0, -100], [2, 8191]], cc64: [[0, 127], [1, 127], [1, 0]] }, 'sorted, clamped, steps kept in order, the rest dropped');
+  const copy = L.copyClip(w, c.id, { at: 8 });
+  assert.deepEqual(copy.cc, m.cc, 'a copy carries them');
+  const right = L.splitClip(w, c.id, 1);
+  assert.deepEqual(L.midiClipsOf(w, room.id).find((x) => x.id === right.id).cc, m.cc, 'both halves keep the lanes (each plays its own part)');
+  L.updateMidi(w, c.id, { cc: {} });
+  assert.equal(L.midiClipsOf(w, room.id).find((x) => x.id === c.id).cc, undefined, 'no lanes, no field');
+});
+
+test('lanes are named, read between points and sent as steps', () => {
+  assert.equal(L.laneInfo('bend').kind, 1);
+  assert.equal(L.laneInfo('cc64').name, 'Sustain (CC 64)');
+  assert.equal(L.laneInfo('cc99').name, 'CC 99');
+  assert.equal(L.laneInfo('cc128'), null);
+  assert.equal(L.laneInfo('x'), null);
+  const p = [[1, 0], [2, 100], [3, 100], [3, 20]];
+  assert.equal(L.laneValueAt(p, 0), 0);
+  assert.equal(L.laneValueAt(p, 1.5), 50);
+  assert.equal(L.laneValueAt(p, 3), 20, 'a step takes its later value');
+  assert.equal(L.laneValueAt(p, 9), 20);
+  assert.equal(L.laneValueAt([], 1), null);
+  // A step lane (sustain) sends just its points, in seconds at 120 bpm.
+  const steps = L.controlSteps({ cc64: [[0, 127], [1, 127], [1, 0]] }, 0, 4, 0.5);
+  assert.deepEqual(steps, [[0, 0, 64, 1], [0.5, 0, 64, 1], [0.5, 0, 64, 0]]);
+  // A line is sent as steps (CC 1 from 0 to 127 over a beat: one per value, at most 5 ms apart).
+  const line = L.controlSteps({ cc1: [[0, 0], [1, 127]] }, 0, 4, 0.5);
+  assert.ok(line.length >= 100 && line.length <= 128, `${line.length} steps`);
+  assert.deepEqual(line[0], [0, 0, 1, 0]);
+  assert.deepEqual(line[line.length - 1], [0.5, 0, 1, 1]);
+  assert.ok(line.every((s, i) => i === 0 || s[0] >= line[i - 1][0]), 'in time order');
+  // A bend is -1..1; a lane begun before the clip's offset sends its value at the start; past
+  // the clip's end nothing.
+  const bend = L.controlSteps({ bend: [[0, -8192], [2, -8192], [8, 8191]] }, 1, 4, 0.5);
+  assert.deepEqual(bend[0], [0, 1, 0, -1]);
+  assert.ok(bend.every((s) => s[0] < 2 && s[3] >= -1 && s[3] <= 1));
+  // midiView hands them to the engine.
+  const v = L.midiView({ id: 'x', lane: 0, at: 0, len: 2, offset: 0, name: 'M', notes: [], cc: { cc64: [[0, 127]] } }, { bpm: 120 });
+  assert.deepEqual(v.controls, [[0, 0, 64, 1]]);
+});
+
+test('lanes copy with a stretch of notes and lay over others', () => {
+  const cc = { cc1: [[0, 0], [4, 100]], bend: [[3, 500]] };
+  const part = L.lanesIn(cc, 1, 2, 4);
+  assert.deepEqual(part, { cc1: [[5, 25]] }, 'the value at its start, moved; a lane not yet begun stays out');
+  const merged = L.mergeLanes({ cc1: [[0, 0], [5, 90], [6, 0]] }, { cc1: [[5, 25], [5.5, 30]] });
+  assert.deepEqual(merged.cc1, [[0, 0], [5, 25], [5.5, 30], [6, 0]]);
+});
+
+test('a slot made from a clip keeps the lanes, and plays them', () => {
+  const { w, room } = song();
+  const c = L.addMidiClip(w, room.id, { lane: 3, at: 0, len: 2, notes: [] });
+  L.updateMidi(w, c.id, { cc: { cc11: [[0, 10], [8, 90]] } });
+  const x = L.slotFromClip(w, c.id);
+  assert.deepEqual(x.cc.cc11[0], [0, 10]);
+  const t = L.slotTiming(x, { bpm: 120 });
+  assert.ok(t.controls.length > 0 && t.controls.every((s) => s[0] < t.loop));
+});
+
+test('MIDI mappings: one target per message, one controller per knob, saved valid', () => {
+  const { w, room } = song();
+  const add = (m) => L.addMapping(w, room.id, m);
+  add({ type: 'cc', channel: 0, number: 7, target: 'track:0:gain' });
+  add({ type: 'cc', channel: 0, number: 10, target: 'track:0:pan', min: 0.25, max: 0.75 });
+  add({ type: 'note', channel: -1, number: 36, target: 'track:1:mute' });
+  add({ type: 'note', channel: 0, number: 37, target: 'transport:play' });
+  assert.equal(add({ type: 'cc', number: 1, target: 'track:0:nothing' }), null);
+  assert.equal(add({ type: 'cc', number: 1, target: 'transport:fly' }), null);
+  assert.equal(L.midiMapOf(w.rooms[0]).length, 4);
+  // CC 7 now moves pan: its old mapping goes, and so does pan's other controller.
+  add({ type: 'cc', channel: 0, number: 7, target: 'track:0:pan' });
+  const list = L.midiMapOf(w.rooms[0]);
+  assert.deepEqual(list.map((m) => [m.type, m.number, m.target]), [['note', 36, 'track:1:mute'], ['note', 37, 'transport:play'], ['cc', 7, 'track:0:pan']]);
+  // A button can have several keys.
+  add({ type: 'note', channel: 0, number: 38, target: 'track:1:mute' });
+  assert.equal(L.midiMapOf(w.rooms[0]).filter((m) => m.target === 'track:1:mute').length, 2);
+  L.updateMapping(w, room.id, 2, { min: 0.1, max: 2 });
+  assert.deepEqual([L.midiMapOf(w.rooms[0])[2].min, L.midiMapOf(w.rooms[0])[2].max], [0.1, 1]);
+  L.updateMapping(w, room.id, 0, null);
+  assert.equal(L.midiMapOf(w.rooms[0]).length, 3);
+  assert.ok(L.unmapTarget(w, room.id, 'track:1:mute'));
+  assert.deepEqual(L.midiMapOf(w.rooms[0]).map((m) => m.target), ['transport:play', 'track:0:pan']);
+  assert.equal(L.midiMapOf({ midiMap: [{ type: 'cc', number: 300, channel: 99, target: 'master:gain', min: -1 }, null, { type: 'pc' }] })[0].number, 127);
+});
+
+test('mapping targets are named, read and set', () => {
+  const { w, room } = song();
+  L.setTrack(w, room.id, 1, { name: 'Bass' });
+  const r = w.rooms[0];
+  assert.equal(L.targetName('track:1:gain', r), '2 Bass: Volume');
+  assert.equal(L.targetName('track:1:eqLow', r), '2 Bass: EQ low');
+  assert.equal(L.targetName('track:1:solo', r), '2 Bass: Solo');
+  assert.equal(L.targetName('master:gain', r), 'Master: Volume');
+  assert.equal(L.targetName('transport:record', r), 'Transport: Record');
+  const scene = L.sessionOf(r).scenes[1].id;
+  assert.equal(L.targetName(`scene:${scene}`, r), 'Launch Scene 2');
+  assert.equal(L.targetName(`slot:1:${scene}`, r), '2 Bass: Scene 2 slot');
+  assert.equal(L.targetName(`track:${L.RETURN_LANE + 1}:gain`, r), 'Return B: Volume');
+  assert.equal(L.targetKind('track:1:mute'), 'button');
+  assert.equal(L.targetKind('track:1:plug:0:12'), 'continuous');
+  assert.equal(L.targetKind('track:99:gain'), null);
+  assert.equal(L.messageName({ type: 'cc', number: 7, channel: 0 }), 'CC 7 · Ch 1');
+  assert.equal(L.messageName({ type: 'note', number: 60, channel: -1 }), 'Note C4');
+  assert.ok(L.mapHears({ type: 'cc', number: 7, channel: -1 }, 'cc', 5, 7));
+  assert.ok(!L.mapHears({ type: 'cc', number: 7, channel: 1 }, 'cc', 5, 7));
+  assert.equal(L.mapPosition({ min: 0.2, max: 0.6 }, 0.5), 0.4);
+  assert.equal(L.mapPosition({ min: 1, max: 0 }, 0.25), 0.75, 'upside down');
+  // Values through the knob's own setting.
+  L.setStaticValue(w, room.id, 1, 'pan', -0.5);
+  L.setStaticValue(w, room.id, 1, 'sendB', 0.3);
+  L.setStaticValue(w, room.id, 1, 'eqLow', 50);
+  const t = L.tracksOf(w, room.id)[1];
+  assert.deepEqual([t.pan, t.sends[1], t.eq.low], [-0.5, 0.3, 24]);
+  assert.equal(L.setStaticValue(w, room.id, 1, 'plug:0:3', 0.5), null, 'plug-ins keep their own values');
+  assert.equal(L.targetValue('pan', L.targetY('pan', 0.5)), 0.5);
+});
+
+test('mappings follow their tracks when lanes shift, and go with a removed track', () => {
+  const { w, room } = song();
+  L.addMapping(w, room.id, { type: 'cc', channel: 0, number: 1, target: 'track:3:gain' });
+  L.addMapping(w, room.id, { type: 'cc', channel: 0, number: 2, target: 'track:1:pan' });
+  L.addMapping(w, room.id, { type: 'note', channel: 0, number: 3, target: 'master:gain' });
+  const g = L.groupTracks(w, room.id, [3]);
+  assert.equal(g, 3);
+  assert.deepEqual(L.midiMapOf(w.rooms[0]).map((m) => m.target), ['track:4:gain', 'track:1:pan', 'master:gain']);
+  L.ungroup(w, room.id, g);
+  assert.deepEqual(L.midiMapOf(w.rooms[0]).map((m) => m.target), ['track:3:gain', 'track:1:pan', 'master:gain']);
+});

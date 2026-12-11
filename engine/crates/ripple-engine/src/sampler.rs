@@ -6,7 +6,7 @@
 //! and have sixteen voices made up front; a seventeenth note takes the oldest. Pitch is the
 //! playback rate, read between frames with a four-point Hermite curve.
 
-use crate::synth::{Adsr, Env, Rates, Stage};
+use crate::synth::{Adsr, Controls, Env, Rates, Stage, SWAY};
 use crate::{Sample, SAMPLE_RATE};
 use std::sync::Arc;
 
@@ -346,6 +346,8 @@ struct Voice {
     pad: u8,
     note: u8,
     gate: bool,
+    /// Let go while the sustain pedal was down: released when it comes up.
+    pedal: bool,
     age: u64,
     /// Where in the sample, frames.
     pos: f64,
@@ -366,6 +368,7 @@ impl Voice {
         pad: 0,
         note: 0,
         gate: false,
+        pedal: false,
         age: 0,
         pos: 0.0,
         level: 0.0,
@@ -385,6 +388,7 @@ impl Voice {
             pad,
             note,
             gate: true,
+            pedal: false,
             age,
             pos: z.start,
             level: velocity_gain(velocity, z.velocity),
@@ -679,6 +683,7 @@ pub struct Sampler {
     zone: Zone,
     voices: [Voice; SLOTS],
     clock: u64,
+    controls: Controls,
 }
 
 impl Default for Sampler {
@@ -689,6 +694,7 @@ impl Default for Sampler {
             zone: Zone::EMPTY,
             voices: [Voice::IDLE; SLOTS],
             clock: 0,
+            controls: Controls::default(),
         }
     }
 }
@@ -745,17 +751,42 @@ impl Sampler {
             }
             return;
         }
+        let held = self.controls.sustain;
         for v in self.voices.iter_mut() {
             if v.gate && v.note == note {
+                if held {
+                    v.pedal = true;
+                } else {
+                    v.release();
+                }
+            }
+        }
+    }
+
+    /// A MIDI controller: pitch bend, the mod wheel, the sustain pedal.
+    pub fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
+        if self.controls.set(kind, number, value) {
+            for v in self.voices.iter_mut().filter(|v| v.gate && v.pedal) {
                 v.release();
             }
         }
+    }
+
+    /// The controllers as they stand.
+    pub fn controls(&self) -> &Controls {
+        &self.controls
+    }
+
+    /// Bend, mod wheel and pedal back to rest (the transport stopped or jumped).
+    pub fn reset_controls(&mut self) {
+        self.control(crate::EventKind::Cc, 121, 0.0);
     }
 
     /// Lets every held note go (stop, seek, a loop's wrap); one-shots play on.
     pub fn release_all(&mut self) {
         let one_shot = self.zone.one_shot;
         for v in self.voices.iter_mut().filter(|v| v.active()) {
+            v.pedal = false;
             if one_shot {
                 v.gate = false;
             } else {
@@ -769,11 +800,29 @@ impl Sampler {
         let Some(s) = &self.sample else {
             return false;
         };
+        if self.controls.still() {
+            let mut any = false;
+            for v in self.voices.iter_mut().filter(|v| v.active()) {
+                any = true;
+                let rate = self.zone.rate(v.note);
+                render(v, &self.zone, s, rate, left, right);
+            }
+            return any;
+        }
+        // Bent, or swaying: a rate for each short stretch.
         let mut any = false;
-        for v in self.voices.iter_mut().filter(|v| v.active()) {
-            any = true;
-            let rate = self.zone.rate(v.note);
-            render(v, &self.zone, s, rate, left, right);
+        let step = if self.controls.modulation > 0.0 {
+            SWAY
+        } else {
+            left.len().max(1)
+        };
+        for (l, r) in left.chunks_mut(step).zip(right.chunks_mut(step)) {
+            let ratio = self.controls.ratio(l.len()) as f64;
+            for v in self.voices.iter_mut().filter(|v| v.active()) {
+                any = true;
+                let rate = self.zone.rate(v.note) * ratio;
+                render(v, &self.zone, s, rate, l, r);
+            }
         }
         any
     }
@@ -1071,6 +1120,34 @@ mod tests {
         s.note_on(69, 1.0);
         let out = run(&mut |l, r| s.process(l, r), 24_000);
         assert!((pitch(&out[2400..]) - 880.0).abs() < 9.0);
+    }
+
+    #[test]
+    fn the_sampler_bends_and_its_pedal_holds() {
+        let mut s = Sampler::default();
+        s.set_sample(Some(sine(440.0, 96_000)));
+        s.set(&SamplerSettings {
+            root: 69,
+            ..Default::default()
+        });
+        s.note_on(69, 1.0);
+        s.control(crate::EventKind::Bend, 0, -1.0);
+        let out = run(&mut |l, r| s.process(l, r), 24_000);
+        let want = 440.0 * 2f32.powf(-2.0 / 12.0);
+        let p = pitch(&out[2400..]);
+        assert!((p - want).abs() < 6.0, "{p} for {want}");
+        s.reset_controls();
+        s.release_all();
+        run(&mut |l, r| s.process(l, r), 24_000);
+        // The pedal: a note let go keeps sounding until the pedal comes up.
+        s.control(crate::EventKind::Cc, 64, 1.0);
+        s.note_on(69, 1.0);
+        s.note_off(69);
+        run(&mut |l, r| s.process(l, r), 24_000);
+        assert!(s.voices.iter().any(|v| v.gate), "held");
+        s.control(crate::EventKind::Cc, 64, 0.0);
+        run(&mut |l, r| s.process(l, r), 24_000);
+        assert!(!s.active(), "released with the pedal");
     }
 
     #[test]

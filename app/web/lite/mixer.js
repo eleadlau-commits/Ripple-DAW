@@ -82,6 +82,9 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
 
   function strip(kind, o) {
     const s = h('div', `strip ${kind}`);
+    // What MIDI mapping calls its controls (midimap.js).
+    const map = (key) => (kind === 'master' ? (key === 'gain' ? 'master:gain' : null) : `track:${o.lane}:${key}`);
+    const mapEl = (el, key) => { const m = map(key); if (m) el.dataset.map = m; };
     s.style.setProperty('--c', o.color);
     const name = h('div', 'strip-name');
     name.append(h('span', 'swatch'), h('span', 'label', o.name));
@@ -125,6 +128,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
         min: -70, max: 0, step: 0.25, reset: -70, show: sendShort,
       });
       k.title = `Send to ${r.key} ${r.name}: drag up or down, double-click for none`;
+      mapEl(k, L.AUTOMATABLE.find((x) => x.send === i)?.key);
       if (o.autoSend?.(i)) { k.classList.add('auto'); k.onpointerdown = (e) => { e.stopPropagation(); }; k.title = `Send ${r.key} is automated: edit it in its automation lane`; }
       const pre = h('button', `pre${o.sendsPre[i] ? ' on' : ''}`, 'P');
       pre.title = o.sendsPre[i] ? `Send ${r.key} before the fader (click for after)` : `Send ${r.key} after the fader (click for before)`;
@@ -140,6 +144,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     if (o.pan != null) {
       knob(pan, { get: () => o.pan * 50, set: (p) => o.live({ pan: p / 50 }), commit: (p) => o.set({ pan: Math.round(p) / 50 }), min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true });
       pan.title = 'Pan: drag left or right, double-click to centre';
+      mapEl(pan, 'pan');
       if (o.autoPan) { pan.classList.add('auto'); pan.onpointerdown = stop; }
     } else pan.style.visibility = 'hidden';
     s.append(pan);
@@ -150,6 +155,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       commit: (db) => o.set({ gain: L.fromDb(db) }), title: 'Volume: drag (Shift: finer), double-click for 0 dB', stereo: kind === 'master', travel,
     });
     if (o.autoGain) f.el.classList.add('auto');
+    mapEl(f.el.querySelector('.fader-track'), 'gain');
     s.append(f.el);
     const vol = h('span', 'knob vol');
     knob(vol, {
@@ -157,6 +163,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       commit: (db) => o.set({ gain: L.fromDb(db) }), min: -70, max: 6, step: 0.25, reset: 0, show: dbText,
     });
     vol.title = 'Volume: drag up or down, double-click for 0 dB';
+    mapEl(vol, 'gain');
     if (o.autoGain) {
       // Automated: the envelope moves it; it is changed in the automation lane.
       for (const el of [vol, f.el.querySelector('.fader-track')]) { el.onpointerdown = stop; el.ondblclick = null; }
@@ -176,12 +183,15 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       so.title = 'Solo';
       so.onpointerdown = stop;
       so.onclick = () => o.set({ solo: !o.solo });
+      mapEl(m, 'mute');
+      mapEl(so, 'solo');
       btns.append(m, so);
       if (o.arm) {
         arm = h('button', 'arm', '●');
         arm.title = 'Arm for recording';
         arm.onpointerdown = stop;
         arm.onclick = o.arm;
+        mapEl(arm, 'arm');
         btns.append(arm);
       }
     }
@@ -356,6 +366,7 @@ export function createReturnRows({ root, song, engine, change, ui, actions }) {
         commit: (p) => set('Return pan', { pan: Math.round(p) / 50 }), min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true,
       });
       pan.title = 'Pan: drag left or right, double-click to centre';
+      for (const [el, key] of [[vol, 'gain'], [pan, 'pan'], [mute, 'mute'], [solo, 'solo']]) el.dataset.map = `track:${r.lane}:${key}`;
       const meter = h('div', 'meter');
       meter.append(h('i'));
       meters[r.index] = meter.firstChild;

@@ -18,6 +18,13 @@ const shot = process.argv[3];
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error' && !/GL Driver/.test(m.text())) errors.push(m.text()); });
+  // A Web MIDI controller the test plays (window.__midiIn([status, data1, data2])).
+  await page.addInitScript(() => {
+    const input = { name: 'Test controller', onmidimessage: null };
+    const access = { inputs: new Map([['test', input]]), outputs: new Map(), onstatechange: null };
+    Object.defineProperty(navigator, 'requestMIDIAccess', { value: async () => access, configurable: true });
+    window.__midiIn = (data) => input.onmidimessage?.({ data: Uint8Array.from(data) });
+  });
   try {
     await page.goto(`${url}?demo`);
     await page.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
@@ -370,12 +377,82 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).scale?.on === true);
     await page.keyboard.press('Control+z');
     await page.waitForFunction(() => !ripple.song.room.midi.find((c) => c.id === ripple.roll.id).scale?.on);
+
+    // A pitch-bend lane under the velocity lane: drawn in Draw mode across the top half (bent
+    // up), saved with the clip and handed to the engine as steps.
+    await page.selectOption('#roll .roll-lane', 'bend');
+    const lb = await page.evaluate(() => ripple.roll.laneBox());
+    assert.ok(lb && lb.bottom > lb.top, 'the lane shows');
+    await page.keyboard.press('b');
+    const ly = lb.top + (lb.bottom - lb.top) * 0.1;
+    await page.mouse.move(lb.left + 4, ly);
+    await page.mouse.down();
+    await page.mouse.move(lb.left + lb.ppb * 2 - 4, ly, { steps: 6 });
+    await page.mouse.up();
+    await page.keyboard.press('b');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).cc?.bend?.length >= 2);
+    const bend = await raw().then((c) => c.cc.bend);
+    assert.ok(bend.length === 2 && bend[0][0] === 0 && bend[1][0] === 2 && bend.every(([, v]) => v > 5000), `drawn high: ${JSON.stringify(bend)}`);
+    const steps = await page.evaluate(() => ripple.song.midiClips().find((c) => c.id === ripple.roll.id).controls);
+    assert.ok(steps.length >= 1 && steps.every((x) => x[1] === 1 && x[3] > 0.6), 'the engine gets bend steps');
+    assert.match(await page.textContent('#roll .roll-lane'), /Pitch Bend •/);
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.room.midi.find((c) => c.id === ripple.roll.id).cc);
+    await page.keyboard.press('Control+y');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).cc?.bend);
     await page.keyboard.press('Escape');
     assert.ok(await page.evaluate(() => !document.body.classList.contains('roll-open')), 'Esc closes the roll');
     await page.keyboard.press('Home');
     await page.keyboard.press('Space');
     await page.waitForFunction(() => ripple.engine.status.peaks[4] > 0.01, null, { timeout: 5000 });
     await page.keyboard.press('Space');
+
+    // MIDI map mode (Ctrl+Alt+K): controls light up; click track 1's volume, move CC 7 on the
+    // (stub) controller: mapped. Out of map mode CC 7 moves the volume, gliding, one undo step.
+    await page.keyboard.press('Control+Alt+k');
+    assert.ok(await page.evaluate(() => document.body.classList.contains('midi-map')), 'map mode');
+    assert.ok(await page.isVisible('#midimap'), 'the mapping table shows');
+    const mapGain0 = await page.evaluate(() => ripple.song.tracks()[0].gain);
+    await page.click('.head >> nth=0 >> .vol');
+    assert.equal(await page.evaluate(() => ripple.midimap.selected), 'track:0:gain');
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[0].gain), mapGain0, 'a click in map mode picks, it doesn\'t change');
+    await page.waitForFunction(() => typeof window.__midiIn === 'function' && ripple.midi.state.devices > 0, null, { timeout: 5000 });
+    await page.evaluate(() => window.__midiIn([0xb0, 7, 64]));
+    await page.waitForFunction(() => ripple.song.room.midiMap?.length === 1);
+    assert.deepEqual(await page.evaluate(() => ripple.song.room.midiMap[0]), { type: 'cc', channel: 0, number: 7, target: 'track:0:gain', min: 0, max: 1 });
+    assert.match(await page.textContent('#midimap'), /CC 7 · Ch 1.*Track 1: Volume/);
+    assert.equal(await page.getAttribute('.head >> nth=0 >> .vol', 'data-mapped'), 'CC 7 · Ch 1');
+    await page.keyboard.press('Escape');
+    assert.ok(await page.evaluate(() => !document.body.classList.contains('midi-map')), 'Esc leaves map mode');
+    await page.evaluate(() => window.__midiIn([0xb0, 7, 0]));
+    await page.waitForFunction(() => ripple.song.tracks()[0].gain === 0, null, { timeout: 3000 });
+    await page.evaluate(() => window.__midiIn([0xb0, 7, 127]));
+    await page.waitForFunction(() => Math.abs(ripple.song.tracks()[0].gain - 10 ** (6 / 20)) < 1e-3, null, { timeout: 3000 });
+    assert.equal(await page.textContent('.head >> nth=0 >> .vol'), '+6.0 dB', 'the knob follows');
+    // Another channel's CC 7 isn't it; a CC nobody mapped plays on (to armed tracks).
+    await page.evaluate(() => window.__midiIn([0xb3, 7, 0]));
+    await page.waitForTimeout(150);
+    assert.ok(await page.evaluate(() => ripple.song.tracks()[0].gain > 1.9));
+    await page.waitForFunction(() => ripple.song.undos.at(-1)?.label === 'MIDI: 1 Track 1: Volume', null, { timeout: 3000 });
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction((g) => Math.abs(ripple.song.tracks()[0].gain - g) < 1e-6, mapGain0, { timeout: 3000 });
+    // A key mapped to mute presses it.
+    await page.keyboard.press('Control+Alt+k');
+    await page.click('.head >> nth=1 >> .mute');
+    await page.evaluate(() => { window.__midiIn([0x90, 36, 100]); window.__midiIn([0x80, 36, 0]); });
+    await page.waitForFunction(() => ripple.song.room.midiMap?.length === 2);
+    await page.click('#midimap-btn');
+    const muted = await page.evaluate(() => ripple.song.tracks()[1].mute);
+    await page.evaluate(() => window.__midiIn([0x90, 36, 100]));
+    await page.waitForFunction((m) => ripple.song.tracks()[1].mute === !m, muted);
+    await page.evaluate(() => window.__midiIn([0x80, 36, 0]));
+    await page.keyboard.press('Control+z');
+    // Delete in map mode takes the picked control's mappings away.
+    await page.keyboard.press('Control+Alt+k');
+    await page.click('.head >> nth=1 >> .mute');
+    await page.keyboard.press('Delete');
+    await page.waitForFunction(() => ripple.song.room.midiMap?.length === 1);
+    await page.keyboard.press('Escape');
 
     // Drum Rack: track 6 picks it, a generated WAV dropped on its first pad loads, a click on
     // the pad plays it (the track's meter moves, the pad lights), and undo takes it back.

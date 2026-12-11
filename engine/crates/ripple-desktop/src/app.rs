@@ -206,21 +206,35 @@ pub fn run() -> Result<(), String> {
     let proxy = event_loop.create_proxy();
 
     // MIDI keyboards, straight into the engine with their timestamps (the page says which
-    // tracks hear them, and is told each note for recording). If there is no MIDI here, the
+    // tracks hear them, and is told each note for recording and each controller for mapping). If there is no MIDI here, the
     // page's Web MIDI takes over.
     let mut midi_in = {
         let mut b = backend.lock().unwrap();
         let targets = b.midi_targets();
+        let mapped = b.midi_mapped();
         let clock = audio.lock().unwrap().shared.clone();
         let notes = proxy.clone();
+        let controls = proxy.clone();
         b.live_input().map(|live| {
             midi::MidiInputs::new(
                 live,
                 targets,
+                mapped,
                 clock,
-                Box::new(move |pitch, velocity, t| {
+                Box::new(move |channel, pitch, velocity, t| {
                     let _ = notes.send_event(UserEvent::Reply(json!({
-                        "type": "midiin", "pitch": pitch, "velocity": velocity, "t": t
+                        "type": "midiin", "channel": channel, "pitch": pitch, "velocity": velocity, "t": t
+                    })));
+                }),
+                // Controllers too, for MIDI mapping (kind 0 a CC, 1 bend, 2 pressure).
+                Box::new(move |channel, kind, number, value| {
+                    let kind = match kind {
+                        ripple_engine::EventKind::Bend => 1,
+                        ripple_engine::EventKind::Pressure => 2,
+                        _ => 0,
+                    };
+                    let _ = controls.send_event(UserEvent::Reply(json!({
+                        "type": "midicc", "channel": channel, "kind": kind, "number": number, "value": value
                     })));
                 }),
             )

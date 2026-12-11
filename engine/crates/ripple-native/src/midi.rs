@@ -5,26 +5,107 @@
 //! ([`audio::AudioClock`]): every note is heard one audio block after it was played, the same
 //! delay for all, on its own frame, whatever the page or the UI thread is doing.
 //!
+//! Controllers (CCs, pitch bend, channel pressure) go the same way, and the page is told each
+//! one too, for MIDI mapping (`on_control`). A controller or note the page has mapped to one of
+//! its controls (the `midimapped` message) moves that control only: it is not played.
+//!
 //! The page still says which tracks hear the keyboard (the `miditargets` message: armed
-//! instrument tracks); it is told each note played, for recording (`on_note`).
+//! instrument tracks); it is told each note played, for recording and mapping (`on_note`).
 
 use crate::audio::{self, ClockPoint};
-use ripple_engine::{LiveInput, LiveNote, SAMPLE_RATE};
+use ripple_engine::{bend_value, EventKind, LiveInput, LiveNote, SAMPLE_RATE};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// A note-on or -off in a MIDI message: (pitch, velocity), velocity 0 for an off.
-pub fn parse(msg: &[u8]) -> Option<(u8, u8)> {
+/// What a MIDI message is, of what Ripple takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Message {
+    /// A note-on or -off: velocity 0 for an off.
+    Note { pitch: u8, velocity: u8 },
+    /// A controller: `value` in the kind's range (a CC's and pressure's 0..1, a bend's -1..1).
+    Control {
+        kind: EventKind,
+        number: u8,
+        value: f32,
+    },
+}
+
+/// A MIDI message's channel (0..15) and what it is.
+pub fn parse(msg: &[u8]) -> Option<(u8, Message)> {
     let (&status, rest) = msg.split_first()?;
-    let (&pitch, rest) = rest.split_first()?;
-    let velocity = rest.first().copied().unwrap_or(0);
-    if pitch >= 128 || velocity >= 128 {
+    let (&d1, rest) = rest.split_first()?;
+    let d2 = rest.first().copied().unwrap_or(0);
+    if d1 >= 128 || d2 >= 128 {
         return None;
     }
-    match status & 0xf0 {
-        0x90 => Some((pitch, velocity)),
-        0x80 => Some((pitch, 0)),
-        _ => None,
+    let channel = status & 0x0f;
+    let m = match status & 0xf0 {
+        0x90 => Message::Note {
+            pitch: d1,
+            velocity: d2,
+        },
+        0x80 => Message::Note {
+            pitch: d1,
+            velocity: 0,
+        },
+        0xb0 if rest.is_empty() => return None,
+        0xb0 => Message::Control {
+            kind: EventKind::Cc,
+            number: d1,
+            value: d2 as f32 / 127.0,
+        },
+        0xe0 if rest.is_empty() => return None,
+        0xe0 => Message::Control {
+            kind: EventKind::Bend,
+            number: 0,
+            value: bend_value(d1, d2),
+        },
+        0xd0 => Message::Control {
+            kind: EventKind::Pressure,
+            number: 0,
+            value: d1 as f32 / 127.0,
+        },
+        _ => return None,
+    };
+    Some((channel, m))
+}
+
+/// The notes and CCs the page has mapped to its controls (any channel): they move those and
+/// are not played. Set from the UI thread, read in the inputs' callbacks.
+#[derive(Debug, Default)]
+pub struct Mapped {
+    /// Bits: CCs 0..127, then notes 0..127.
+    bits: [AtomicU64; 4],
+}
+
+impl Mapped {
+    pub fn set(&self, ccs: &[u8], notes: &[u8]) {
+        let mut b = [0u64; 4];
+        for (&n, base) in ccs
+            .iter()
+            .map(|n| (n, 0))
+            .chain(notes.iter().map(|n| (n, 128)))
+        {
+            if n < 128 {
+                let i = base + n as usize;
+                b[i / 64] |= 1 << (i % 64);
+            }
+        }
+        for (a, v) in self.bits.iter().zip(b) {
+            a.store(v, Ordering::Relaxed);
+        }
+    }
+
+    fn has(&self, i: usize) -> bool {
+        self.bits[i / 64].load(Ordering::Relaxed) & (1 << (i % 64)) != 0
+    }
+
+    pub fn cc(&self, number: u8) -> bool {
+        number < 128 && self.has(number as usize)
+    }
+
+    pub fn note(&self, pitch: u8) -> bool {
+        pitch < 128 && self.has(128 + pitch as usize)
     }
 }
 
@@ -85,15 +166,43 @@ pub fn timeline_seconds(at: u64, clock: &ClockPoint) -> f64 {
 #[derive(Debug, Clone)]
 pub struct Router {
     held: [u64; 128],
+    /// The tracks the sustain pedal went down on.
+    pedal: u64,
 }
 
 impl Default for Router {
     fn default() -> Self {
-        Self { held: [0; 128] }
+        Self {
+            held: [0; 128],
+            pedal: 0,
+        }
     }
 }
 
 impl Router {
+    /// The tracks a controller goes to: those listening; the sustain pedal coming up also goes
+    /// wherever it went down, so no note hangs where the listening tracks changed meanwhile.
+    pub fn route_control(
+        &mut self,
+        kind: EventKind,
+        number: u8,
+        value: f32,
+        targets: u64,
+        mut out: impl FnMut(usize),
+    ) {
+        let mut to = targets;
+        if kind == EventKind::Cc && number == 64 {
+            if value >= 0.5 {
+                self.pedal |= targets;
+            } else {
+                to |= std::mem::take(&mut self.pedal);
+            }
+        }
+        for t in bits(to) {
+            out(t);
+        }
+    }
+
     /// The (track, velocity) pairs a note becomes, given the tracks listening (`targets`, one
     /// bit per track): a note-on goes to them (ending the same pitch first where it still
     /// sounds), a note-off to where its note-on went.
@@ -137,22 +246,28 @@ pub fn targets_mask(tracks: &[usize]) -> u64 {
         .fold(0, |m, &t| m | 1 << t)
 }
 
-/// Told of each note played: pitch, velocity (0..127, 0 for an off) and where on the
-/// timeline it lands, seconds.
-pub type OnNote = Box<dyn FnMut(u8, u8, f64) + Send>;
+/// Told of each note played: channel (0..15), pitch, velocity (0..127, 0 for an off) and where
+/// on the timeline it lands, seconds.
+pub type OnNote = Box<dyn FnMut(u8, u8, u8, f64) + Send>;
+
+/// Told of each controller moved, for MIDI mapping: channel (0..15), kind, number (a CC's)
+/// and value (in the kind's range).
+pub type OnControl = Box<dyn FnMut(u8, EventKind, u8, f32) + Send>;
 
 /// What the inputs' callbacks share.
 struct State {
     live: LiveInput,
     router: Router,
     targets: Arc<AtomicU64>,
+    mapped: Arc<Mapped>,
     clock: Arc<audio::Shared>,
     on_note: OnNote,
+    on_control: OnControl,
 }
 
 impl State {
     fn handle(&mut self, map: &mut StampMap, stamp_us: u64, now_ns: u64, msg: &[u8]) {
-        let Some((pitch, velocity)) = parse(msg) else {
+        let Some((channel, m)) = parse(msg) else {
             return;
         };
         let played = map.map(stamp_us, now_ns);
@@ -162,20 +277,43 @@ impl State {
         });
         let at = frame_for(played, &clock);
         let live = &mut self.live;
-        self.router.route(
-            pitch,
-            velocity,
-            self.targets.load(Ordering::Relaxed),
-            |track, v| {
-                live.send(LiveNote {
-                    track,
-                    pitch,
-                    velocity: v,
-                    at,
+        let targets = self.targets.load(Ordering::Relaxed);
+        match m {
+            Message::Note { pitch, velocity } => {
+                // A mapped note presses its control; a note-off still ends one held from before.
+                let targets = if self.mapped.note(pitch) { 0 } else { targets };
+                self.router.route(pitch, velocity, targets, |track, v| {
+                    live.send(LiveNote {
+                        track,
+                        pitch,
+                        velocity: v,
+                        at,
+                        kind: EventKind::Note,
+                    });
                 });
-            },
-        );
-        (self.on_note)(pitch, velocity, timeline_seconds(at, &clock));
+                (self.on_note)(channel, pitch, velocity, timeline_seconds(at, &clock));
+            }
+            Message::Control {
+                kind,
+                number,
+                value,
+            } => {
+                let mapped = kind == EventKind::Cc && self.mapped.cc(number);
+                if !mapped {
+                    self.router
+                        .route_control(kind, number, value, targets, |track| {
+                            live.send(LiveNote {
+                                track,
+                                pitch: number,
+                                velocity: value,
+                                at,
+                                kind,
+                            });
+                        });
+                }
+                (self.on_control)(channel, kind, number, value);
+            }
+        }
     }
 }
 
@@ -188,21 +326,26 @@ pub struct MidiInputs {
 }
 
 impl MidiInputs {
-    /// Ready to open inputs ([`MidiInputs::refresh`]): notes go to `live`, on the tracks in
-    /// `targets`, timed against `clock` (the audio callbacks').
+    /// Ready to open inputs ([`MidiInputs::refresh`]): notes and controllers go to `live`, on
+    /// the tracks in `targets` (but not those in `mapped`), timed against `clock` (the audio
+    /// callbacks').
     pub fn new(
         live: LiveInput,
         targets: Arc<AtomicU64>,
+        mapped: Arc<Mapped>,
         clock: Arc<audio::Shared>,
         on_note: OnNote,
+        on_control: OnControl,
     ) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
                 live,
                 router: Router::default(),
                 targets,
+                mapped,
                 clock,
                 on_note,
+                on_control,
             })),
             names: Vec::new(),
             #[cfg(windows)]
@@ -275,17 +418,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_notes_only() {
-        assert_eq!(parse(&[0x90, 60, 100]), Some((60, 100)));
+    fn parses_notes_and_controllers() {
+        let note = |pitch, velocity| Message::Note { pitch, velocity };
+        let ctl = |kind, number, value| Message::Control {
+            kind,
+            number,
+            value,
+        };
+        assert_eq!(parse(&[0x90, 60, 100]), Some((0, note(60, 100))));
         assert_eq!(
             parse(&[0x93, 61, 0]),
-            Some((61, 0)),
+            Some((3, note(61, 0))),
             "a note-on at 0 ends it"
         );
-        assert_eq!(parse(&[0x80, 62, 64]), Some((62, 0)));
-        assert_eq!(parse(&[0xb0, 1, 64]), None, "a controller");
+        assert_eq!(parse(&[0x80, 62, 64]), Some((0, note(62, 0))));
+        assert_eq!(
+            parse(&[0xb0, 1, 127]),
+            Some((0, ctl(EventKind::Cc, 1, 1.0)))
+        );
+        assert_eq!(
+            parse(&[0xb5, 64, 0]),
+            Some((5, ctl(EventKind::Cc, 64, 0.0)))
+        );
+        assert_eq!(
+            parse(&[0xe0, 0, 64]),
+            Some((0, ctl(EventKind::Bend, 0, 0.0))),
+            "the bend's centre"
+        );
+        assert_eq!(
+            parse(&[0xe0, 0, 0]),
+            Some((0, ctl(EventKind::Bend, 0, -1.0)))
+        );
+        assert_eq!(
+            parse(&[0xd0, 127]),
+            Some((0, ctl(EventKind::Pressure, 0, 1.0)))
+        );
+        assert_eq!(parse(&[0xb0, 7]), None, "cut short");
+        assert_eq!(parse(&[0xc0, 5]), None, "a program change");
         assert_eq!(parse(&[0x90, 200, 1]), None);
         assert_eq!(parse(&[0x90]), None);
+    }
+
+    #[test]
+    fn mapped_notes_and_ccs_are_remembered() {
+        let m = Mapped::default();
+        m.set(&[1, 127], &[36, 0]);
+        assert!(m.cc(1) && m.cc(127) && !m.cc(7) && !m.cc(200));
+        assert!(m.note(36) && m.note(0) && !m.note(1) && !m.note(1 + 127));
+        assert!(!m.note(1), "a CC's number is not a note's");
+        m.set(&[], &[]);
+        assert!(!m.cc(1) && !m.note(36));
+    }
+
+    #[test]
+    fn the_pedal_comes_up_where_it_went_down() {
+        let mut r = Router::default();
+        let mut got = Vec::new();
+        r.route_control(EventKind::Cc, 64, 1.0, targets_mask(&[1]), |t| got.push(t));
+        assert_eq!(got, vec![1]);
+        got.clear();
+        r.route_control(EventKind::Cc, 64, 0.0, targets_mask(&[2]), |t| got.push(t));
+        assert_eq!(got, vec![1, 2]);
+        got.clear();
+        r.route_control(EventKind::Bend, 0, 0.5, targets_mask(&[2]), |t| got.push(t));
+        assert_eq!(got, vec![2]);
     }
 
     #[test]

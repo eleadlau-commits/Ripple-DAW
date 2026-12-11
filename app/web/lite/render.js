@@ -51,7 +51,7 @@ export function render(wasm, job, progress = () => {}) {
   }
   for (const x of job.samplers || []) sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));
   for (const x of job.pads || []) sendCmd(() => applyPad(w, x.track, x.pad, { sample: ids[x.sample], settings: x.settings }));
-  (job.midi || []).forEach((c, i) => sendCmd(() => addMidiClip(w, c.track, i + 1, c.start, c.len, c.notes)));
+  (job.midi || []).forEach((c, i) => sendCmd(() => addMidiClip(w, c.track, i + 1, c.start, c.len, c.notes, c.controls)));
   for (const a of job.automation || []) sendCmd(() => setAutomation(w, a.track, a.param, a.points));
   if (job.returns) applyReturns(w, job.returns);
   if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.offset);

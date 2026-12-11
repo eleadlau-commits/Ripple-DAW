@@ -426,3 +426,29 @@ button.mix-add { align-self: flex-start; width: 34px; height: 34px; padding: 0; 
 /* Recover unsaved changes: a bar at the top, until it is answered. */
 .recover { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 12; display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--accent); border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,0.55); padding: 10px 12px 10px 16px; font-size: 13px; }
 .recover[hidden] { display: none; }
+
+/* ---- MIDI map mode (midimap.js): mappable controls lit in blue, as Ableton's ---- */
+:root { --map: #6f8cff; }
+body.midi-map [data-map] { position: relative; outline: 1px solid rgba(111, 140, 255, 0.75); outline-offset: 1px; box-shadow: inset 0 0 0 999px rgba(111, 140, 255, 0.16); cursor: pointer; }
+body.midi-map [data-map][data-mapped] { box-shadow: inset 0 0 0 999px rgba(111, 140, 255, 0.34); }
+body.midi-map [data-map].map-sel { outline: 2px solid #fff; outline-offset: 1px; box-shadow: inset 0 0 0 999px rgba(111, 140, 255, 0.5); }
+body.midi-map [data-map][data-mapped]::after { content: attr(data-mapped); position: absolute; left: 50%; top: -2px; transform: translate(-50%, -100%); padding: 0 4px; border-radius: 3px; background: var(--map); color: #fff; font: 600 9px/14px system-ui; white-space: nowrap; pointer-events: none; z-index: 3; }
+#midimap-btn.on { color: var(--map); border-color: var(--map); }
+.midimap { position: fixed; right: 12px; top: calc(var(--bar-h) + 8px); width: 440px; max-height: 50vh; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--map); border-radius: 10px; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55); z-index: 9; overflow: hidden; }
+.midimap .mm-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+.midimap .mm-title { font-weight: 600; font-size: 12px; color: var(--map); }
+.midimap .mm-hint { flex: 1; font-size: 11px; color: #8a90a0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.midimap .mm-table { overflow-y: auto; padding: 4px 0; }
+.midimap .mm-empty { padding: 14px 10px; font-size: 12px; color: #5b6070; }
+.midimap .mm-row { display: grid; grid-template-columns: 92px 1fr 78px 78px 22px; gap: 6px; align-items: center; padding: 3px 10px; font-size: 11px; }
+.midimap .mm-row.mm-cols { color: #5b6070; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; }
+.midimap .mm-row.sel { background: rgba(111, 140, 255, 0.16); }
+.midimap .mm-msg { font-family: ui-monospace, Consolas, monospace; color: #c8cbd6; }
+.midimap .mm-target { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.midimap .mm-range { display: flex; flex-direction: column; gap: 1px; }
+.midimap .mm-range input { width: 100%; padding: 1px 4px; font-size: 11px; }
+.midimap .mm-range small { color: #8a90a0; font-size: 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.midimap .mm-na { color: #5b6070; }
+.midimap .mm-del { padding: 0 4px; background: transparent; border: none; color: #8a90a0; font-size: 14px; }
+.midimap .mm-del:hover { color: #ff6b6b; }
+body.midi-map .slot[data-mapped]::after, body.midi-map .scene[data-mapped]::after { left: auto; right: 3px; top: 3px; transform: none; }

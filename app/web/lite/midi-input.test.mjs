@@ -69,3 +69,49 @@ test('desktop app: its own MIDI input plays; the page says where and records wha
   m.syncTargets();
   assert.equal(targetsSent.length, 2);
 });
+
+test('controllers go to the target tracks, the pedal comes up where it went down, and are recorded as lanes', () => {
+  const sent = [];
+  const engine = { control: (l, k, n, v) => sent.push([l, k, n, v]), noteOn: () => {}, noteOff: () => {} };
+  let lanes = [2];
+  let t = 4;
+  const m = createMidiInput({ engine, targets: () => lanes, now: () => t });
+  m.startRecording();
+  m.message([0xb0, 64, 127]);
+  lanes = [3];
+  t = 4.5;
+  m.message([0xb0, 64, 0]);
+  m.message([0xe0, 0, 0]);
+  m.message([0xd1, 64]);
+  m.message([0xc0, 5]); // a program change: nothing
+  assert.deepEqual(sent, [[2, 0, 64, 1], [3, 0, 64, 0], [2, 0, 64, 0], [3, 1, 0, -1], [3, 2, 0, 64 / 127]]);
+  m.stopRecording(4, 5);
+  assert.deepEqual(m.recordedLanes(4, 0.5), { cc64: [[0, 127], [1, 127], [1, 0]], bend: [[1, -8192]], press: [[1, 64]] });
+});
+
+test('mapping takes the notes and CCs it maps: they are not played', () => {
+  const sent = [];
+  const engine = { control: (...a) => sent.push(['cc', ...a]), noteOn: (...a) => sent.push(['on', ...a]), noteOff: (...a) => sent.push(['off', ...a]) };
+  const offered = [];
+  const m = createMidiInput({ engine, targets: () => [1], now: () => 0, onMessage: (x) => { offered.push(x); return x.number === 7 || x.number === 36; } });
+  m.message([0xb2, 7, 127]);
+  m.message([0xb2, 1, 0]);
+  m.message([0x90, 36, 100]);
+  m.message([0x90, 40, 100]);
+  assert.deepEqual(offered.map((x) => [x.type, x.channel, x.number]), [['cc', 2, 7], ['cc', 2, 1], ['note', 0, 36], ['note', 0, 40]]);
+  assert.deepEqual(sent.map((s) => s.slice(0, 3)), [['cc', 1, 0], ['on', 1, 40]]);
+  // The desktop app: its controllers are offered too, and recorded unless mapped.
+  m.startRecording();
+  m.nativeControl({ channel: 0, kind: 0, number: 7, value: 1 });
+  m.nativeControl({ channel: 0, kind: 0, number: 11, value: 1 });
+  m.stopRecording(0, 1);
+  assert.deepEqual(Object.keys(m.recordedLanes(0, 0.5)), ['cc11']);
+});
+
+test('bends read as -1..1 around the centre', async () => {
+  const { bendValue, lanesFrom } = await import('./midi-input.js');
+  assert.equal(bendValue(0, 64), 0);
+  assert.equal(bendValue(0, 0), -1);
+  assert.ok(Math.abs(bendValue(127, 127) - 1) < 2e-4);
+  assert.deepEqual(lanesFrom([{ kind: 0, number: 1, value: 0.5, t: 0 }, { kind: 0, number: 1, value: 0.5, t: 1 }], 0, 1), { cc1: [[0, 64]] }, 'repeats are dropped');
+});
