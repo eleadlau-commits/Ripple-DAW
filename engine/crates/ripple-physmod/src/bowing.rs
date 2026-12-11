@@ -113,7 +113,7 @@ pub fn window_force(force: f32, (speed, place): (f32, f32), (ws, wp): (f32, f32)
 /// notes slurred to it) has at most [`BOW_LENGTH`] of bow for its whole length, so long
 /// strokes are drawn slower than the level alone would ask, and the sounding point moves
 /// towards the bridge (and the weight follows Schelleng's window) to keep the loudness. Within
-/// a stroke the bow is shared by length and level. A long note leaning towards a louder (or
+/// a stroke the bow is shared by length and level, at one sounding point. A long note leaning towards a louder (or
 /// softer) next note swells (or fades) with the bow's speed. Allocates nothing; writes each
 /// note's [`BowNote::plan`].
 pub fn distribute(bowing: &Bowing, notes: &mut [BowNote]) {
@@ -128,10 +128,16 @@ pub fn distribute(bowing: &Bowing, notes: &mut [BowNote]) {
             .map(|n| bowing.written(n.level).0 * n.len)
             .sum();
         let share = (BOW_LENGTH / used.max(1e-6)).min(1.0);
+        // The sounding point is set for the stroke (from its mean level, by length): within a
+        // slur the level moves with the bow's speed and weight, not by sliding along the
+        // string from note to note.
+        let dur: f32 = notes[k..end].iter().map(|n| n.len).sum();
+        let mean = notes[k..end].iter().map(|n| n.level * n.len).sum::<f32>() / dur.max(1e-6);
+        let (ms, _, mp) = bowing.written(mean);
+        let place = sounding_point((ms * share).max(SLOWEST), ms, mp);
         for i in k..end {
             let (ws, wf, wp) = bowing.written(notes[i].level);
             let speed = (ws * share).max(SLOWEST);
-            let place = sounding_point(speed, ws, wp);
             let force = window_force(wf, (speed, place), (ws, wp));
             // A long note swells into a louder next note, or fades into a softer one.
             let next = notes.get(i + 1).filter(|_| !notes[i].lift);

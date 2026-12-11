@@ -64,28 +64,28 @@ const REST: f32 = 0.6;
 /// The opening phrase of Schumann's Traumerei (Kinderszenen No. 7, public domain), from the
 /// score: MIDI pitch, beats, and the bowing (a fingering-free violin bowing of the piano
 /// line's slurs). The pickup C, the long F, the rise to the held F, the sequence through
-/// A-B flat-C-D, and the half close on G.
-const SCORE: [(f32, f32, How); 20] = [
-    (60.0, 1.0, How::Enter),
-    (65.0, 2.5, How::Legato),
-    (64.0, 0.5, How::Legato),
-    (65.0, 0.5, How::Slur),
-    (69.0, 0.5, How::Slur),
-    (72.0, 0.5, How::Slur),
-    (77.0, 2.5, How::Legato),
-    (76.0, 0.5, How::Legato),
-    (74.0, 0.5, How::Slur),
-    (72.0, 0.5, How::Legato),
-    (77.0, 0.5, How::Slur),
-    (69.0, 0.5, How::Legato),
-    (70.0, 0.5, How::Slur),
-    (72.0, 0.5, How::Slur),
-    (74.0, 0.5, How::Slur),
-    (70.0, 0.5, How::Legato),
-    (67.0, 0.5, How::Slur),
-    (69.0, 0.5, How::Legato),
-    (72.0, 0.5, How::Slur),
-    (67.0, 2.0, How::Legato),
+/// A-B flat-C-D, F-G, and the half close on A-C-G.
+const SCORE: [(f32, f32, f32, How); 20] = [
+    (60.0, 1.0, -0.2, How::Enter),
+    (65.0, 2.5, 0.0, How::Legato),
+    (64.0, 0.5, -0.1, How::Legato),
+    (65.0, 0.5, 0.0, How::Slur),
+    (69.0, 0.5, 0.1, How::Slur),
+    (72.0, 0.5, 0.25, How::Slur),
+    (77.0, 2.5, 0.45, How::Legato),
+    (76.0, 0.5, 0.1, How::Legato),
+    (74.0, 0.5, -0.05, How::Slur),
+    (72.0, 0.5, -0.1, How::Legato),
+    (77.0, 0.5, 0.2, How::Slur),
+    (69.0, 0.5, -0.15, How::Legato),
+    (70.0, 0.5, -0.05, How::Slur),
+    (72.0, 0.5, 0.05, How::Slur),
+    (74.0, 0.5, 0.25, How::Slur),
+    (65.0, 0.5, 0.2, How::Legato),
+    (67.0, 0.5, -0.15, How::Slur),
+    (69.0, 0.5, 0.1, How::Legato),
+    (72.0, 0.5, 0.0, How::Slur),
+    (67.0, 2.0, -0.3, How::Legato),
 ];
 
 /// The phrase as performed by the rules in [`expression`]: the four bars as one arch, the
@@ -93,7 +93,7 @@ const SCORE: [(f32, f32, How); 20] = [
 fn traumerei() -> Vec<N> {
     let written: Vec<Written> = SCORE
         .iter()
-        .map(|&(midi, beats, _)| Written { midi, beats })
+        .map(|&(midi, beats, mark, _)| Written { midi, beats, mark })
         .collect();
     let played = perform(
         &written,
@@ -107,13 +107,13 @@ fn traumerei() -> Vec<N> {
                 weight: 0.5,
             },
         ],
-        &Style::cantabile(56.0),
+        &Style::singing(56.0),
     );
     SCORE
         .iter()
         .zip(&played)
         .enumerate()
-        .map(|(i, (&(midi, _, how), p))| {
+        .map(|(i, (&(midi, _, _, how), p))| {
             let hz = 440.0 * ((midi - 69.0) / 12.0).exp2();
             n(hz, p.len, p.level, how, i + 1 == SCORE.len())
         })
@@ -420,6 +420,13 @@ fn render_after(part: &[N], spec: BowSpec, mut string: Bowed, mut body: Body) ->
     // The bow distributed over the strokes: bow speed from each stroke's length, the sounding
     // point and weight following to keep the level.
     distribute(&arm, &mut notes);
+    if notes.len() == SCORE.len() {
+        for &(i, lean) in &LEANS {
+            if let Some(p) = notes[i].plan.as_mut() {
+                p.slope = lean;
+            }
+        }
+    }
     for (i, n) in notes.iter().enumerate() {
         if let Some(p) = n.plan {
             println!(
@@ -441,6 +448,22 @@ fn violin_after(part: &[N]) -> Vec<f32> {
     let v = Violin::default();
     render_after(part, BowSpec::violin(), v.string, v.body)
 }
+
+/// The violin with the whole range a soloist uses, pianissimo to forte: a slower, lighter bow
+/// further out for the soft end, a faster, heavier one nearer the bridge for the loud.
+fn soloist() -> BowSpec {
+    BowSpec {
+        speed: (0.07, 0.32),
+        force: (0.14, 0.75),
+        position: (0.13, 0.08),
+        ..BowSpec::violin()
+    }
+}
+
+/// Where the bow leans through a long note, against the planner's guess from the next note:
+/// the long F grows into the rise (the hairpin under bar 1), the high F carries and then
+/// falls away, the last G fades.
+const LEANS: [(usize, f32); 3] = [(1, 0.45), (6, -0.3), (19, -0.6)];
 
 fn cello_after(part: &[N]) -> Vec<f32> {
     render_after(
@@ -527,7 +550,10 @@ fn main() -> std::io::Result<()> {
             n.hz, n.len, n.level
         );
     }
-    let x = violin_after(&phrase);
+    let x = {
+        let v = Violin::default();
+        render_after(&phrase, soloist(), v.string, v.body)
+    };
     report("traumerei violin", &phrase, &x);
     let (l, r) = with_room(&x);
     let path = dir.join("traumerei-violin-room.wav");

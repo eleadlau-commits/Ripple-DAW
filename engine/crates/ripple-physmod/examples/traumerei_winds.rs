@@ -44,27 +44,27 @@ enum Art {
 
 /// Traumerei's opening phrase (Schumann, Kinderszenen No. 7, public domain), from the score:
 /// MIDI pitch and beats. Where a violinist changes bow ([`STROKES`]) an oboist tongues softly.
-const SCORE: [(f32, f32); 20] = [
-    (60.0, 1.0),
-    (65.0, 2.5),
-    (64.0, 0.5),
-    (65.0, 0.5),
-    (69.0, 0.5),
-    (72.0, 0.5),
-    (77.0, 2.5),
-    (76.0, 0.5),
-    (74.0, 0.5),
-    (72.0, 0.5),
-    (77.0, 0.5),
-    (69.0, 0.5),
-    (70.0, 0.5),
-    (72.0, 0.5),
-    (74.0, 0.5),
-    (70.0, 0.5),
-    (67.0, 0.5),
-    (69.0, 0.5),
-    (72.0, 0.5),
-    (67.0, 2.0),
+const SCORE: [(f32, f32, f32); 20] = [
+    (60.0, 1.0, -0.2),
+    (65.0, 2.5, 0.0),
+    (64.0, 0.5, -0.1),
+    (65.0, 0.5, 0.0),
+    (69.0, 0.5, 0.1),
+    (72.0, 0.5, 0.25),
+    (77.0, 2.5, 0.45),
+    (76.0, 0.5, 0.1),
+    (74.0, 0.5, -0.05),
+    (72.0, 0.5, -0.1),
+    (77.0, 0.5, 0.2),
+    (69.0, 0.5, -0.15),
+    (70.0, 0.5, -0.05),
+    (72.0, 0.5, 0.05),
+    (74.0, 0.5, 0.25),
+    (65.0, 0.5, 0.2),
+    (67.0, 0.5, -0.15),
+    (69.0, 0.5, 0.1),
+    (72.0, 0.5, 0.0),
+    (67.0, 2.0, -0.3),
 ];
 
 /// The notes that start a new slur group (the violin's bow changes).
@@ -77,7 +77,7 @@ const STROKES: [usize; 10] = [0, 1, 2, 6, 7, 9, 11, 15, 17, 19];
 fn line(tongue: Art) -> Vec<(i32, f32, f32, Art)> {
     let written: Vec<Written> = SCORE
         .iter()
-        .map(|&(midi, beats)| Written { midi, beats })
+        .map(|&(midi, beats, mark)| Written { midi, beats, mark })
         .collect();
     let played = perform(
         &written,
@@ -91,13 +91,13 @@ fn line(tongue: Art) -> Vec<(i32, f32, f32, Art)> {
                 weight: 0.5,
             },
         ],
-        &Style::cantabile(56.0),
+        &Style::singing(56.0),
     );
     SCORE
         .iter()
         .zip(&played)
         .enumerate()
-        .map(|(i, (&(midi, _), p))| {
+        .map(|(i, (&(midi, _, _), p))| {
             let art = if i == 0 {
                 Art::H
             } else if STROKES.contains(&i) {
