@@ -219,6 +219,8 @@ export class MessageRecorder extends NativeLink {
   // Audio is the live engine's: the offline one shares it.
   addSample(buffer) { return this.live.addSample(buffer); }
   stretch(...a) { return this.live.stretch(...a); }
+  warpRender(...a) { return this.live.warpRender(...a); }
+  transients(...a) { return this.live.transients(...a); }
   bufferOf(...a) { return this.live.bufferOf(...a); }
   async start() {}
 }

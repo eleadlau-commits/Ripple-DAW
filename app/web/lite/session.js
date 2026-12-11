@@ -15,11 +15,18 @@ import { RATE } from './engine.js';
 // ---- Pure timing, tested on its own (session.test.mjs) ----
 
 // The first bar line at or after `frame` (frames), for tempo { bpm, beats, startOffset (s) }.
+// Under a tempo map (points, ramps, time signatures) the bars are the map's.
 export function nextBar(frame, tempo) {
-  const bar = (60 / tempo.bpm) * tempo.beats * RATE;
-  const off = tempo.startOffset * RATE;
-  const k = Math.ceil((frame - off) / bar - 1e-9);
-  return Math.max(0, Math.round(off + k * bar));
+  const map = L.tempoMap(tempo);
+  if (map.steady) {
+    const bar = (60 / tempo.bpm) * tempo.beats * RATE;
+    const off = tempo.startOffset * RATE;
+    const k = Math.ceil((frame - off) / bar - 1e-9);
+    return Math.max(0, Math.round(off + k * bar));
+  }
+  const bar = L.barAt(map, L.beatAt(map, frame / RATE));
+  const at = (b) => Math.max(0, Math.round(L.timeAt(map, b) * RATE));
+  return frame <= at(bar.b0) ? at(bar.b0) : at(bar.b0 + bar.beats);
 }
 
 // Where a launch (or a stop) asked for at playhead `pos` happens: the next bar while the

@@ -61,11 +61,24 @@ song's recordings as clips (`?from=flowstate`, see `app/web/lite/handoff.js`). T
 http://localhost:8000/app/web/?demo in Chrome (`?demo` opens the sample song). Drop a `.briktion`
 from Flowstate or audio files onto the tracks.
 
-**Warping:** an audio clip with warp on follows the song's tempo at the same pitch (time-stretched
-in a worker, `engine/crates/ripple-engine/src/stretch.rs`). Dropped files with a clear beat warp
-on with their detected tempo; recordings warp at the tempo they were played to. Select one audio
-clip to see its Clip device: warp on/off, its tempo, Detect, and Song tempo (the song follows the
-clip). Changing the tempo keeps MIDI clips, warped clips and the loop on their bars.
+**Warping:** an audio clip with warp on follows the song's tempo (rendered in a worker,
+`engine/crates/ripple-engine/src/stretch.rs`), in one of Ableton's warp modes, chosen per clip in
+its Clip device: **Beats** (cut at the transients, each slice at its own speed, with an
+envelope), **Tones** (WSOLA), **Complex** (a phase vocoder with phase locking, fresh at each hit)
+or **Re-Pitch** (varispeed). Dropped files with a clear beat warp on with their detected tempo;
+recordings warp at the tempo they were played to. Transients are found once per recording and
+show as ticks at the top of a clip's waveform when zoomed in. **Warp markers:** double-click the
+waveform (or a transient) to add one, drag its yellow handle to stretch the audio between its
+neighbours (on the grid; Alt: free), Delete removes it; Alt+I adds one at the playhead and
+Alt+←/→ select the next, ←/→ move it. When a marker moves, only the part of the render that
+changed is made again.
+
+**Tempo map:** Alt+T (or **Tempo** above the track heads) shows the tempo lane. Double-click it
+for a tempo change, drag a change up and down (Shift: finer) and along the beats, double-click it
+(or Alt+R) to ramp to the next change, Delete removes it; double-click the row at its foot for a
+time signature from that bar. The grid, bar numbers, snapping, MIDI notes, the metronome, session
+launches, synced delays and LFOs follow the map in the engine (`dsp.rs` TempoMap), and MIDI clips,
+warped clips, automation, sections and the loop keep their bars when it changes.
 
 **Master chain:** click the master meter (top right) or press Ctrl+M. The device panel then
 shows the master's EQ, glue compressor and limiter (look-ahead, brickwall at its ceiling), then

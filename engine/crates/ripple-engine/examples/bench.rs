@@ -31,6 +31,14 @@ fn main() {
             print(bench::run_mix(tracks, block, 1000));
         }
     }
+    println!(
+        "the same mix under a tempo map (64 changes, ramps, time signatures) with the metronome:"
+    );
+    for &block in &[32, 128] {
+        for &tracks in &[32, 64] {
+            print(bench::run_mix_tempo(tracks, block, 1000));
+        }
+    }
     {
         use ripple_engine::params::DeviceParam::*;
         let sets: [(&str, &[ripple_engine::params::DeviceParam], bool); 3] = [

@@ -111,7 +111,14 @@ export class EngineLink {
   // (bpm, or null without a clear beat). Both run in a worker.
   async stretch(left, right, factor) { await this.start(); return this.warper().stretch(left, right, factor); }
   async detectTempo(left, right) { await this.start(); return this.warper().detect(left, right); }
+  // A warped clip's audio: output frames from..to of recording `id` through a warp map
+  // (points [[out, src] frames]) in a mode, with its hits (marks, frames); and the hits in a
+  // recording (frames). In the worker, which keeps each recording it was given.
+  async warpRender(id, left, right, opts) { await this.start(); return this.warper().render(id, left, right, opts); }
+  async transients(id, left, right) { await this.start(); return this.warper().transients(id, left, right); }
   warper() { this.warp ||= createWarper(this.wasm); return this.warp; }
+  // Lets the engine free a sample nothing plays any more.
+  freeSample(sample) { this.send({ type: 'free', sample }); }
 
   // Hands decoded audio to the engine; resolves with its sample id.
   addSample(buffer) {
@@ -252,6 +259,15 @@ export class EngineLink {
     this.send({ type: 'loop', start, end });
   }
   tempo(bpm, beats, offset) { this.send({ type: 'tempo', bpm, beats, offset }); }
+  // The tempo map: points [[beat, bpm, ramp 0|1], ...] (the first on beat 0), meters [[bar
+  // (0 is bar one), beats], ...], bar one at `offset` frames; no points takes it off. Sent only
+  // when it changes.
+  tempoMap(points, meters, offset) {
+    const key = JSON.stringify([points, meters, offset]);
+    if (key === this.tempoMapKey) return;
+    this.tempoMapKey = key;
+    this.send({ type: 'tempomap', points, meters, offset });
+  }
   metronome(on) { this.send({ type: 'metronome', on }); }
   countIn(frames) { this.send({ type: 'countin', frames }); }
   master(gain) { this.send({ type: 'master', gain }); }

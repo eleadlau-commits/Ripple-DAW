@@ -17,6 +17,12 @@
 //                return's without `on` or `mix` (all saved before they had them) is on and all
 //                wet; a track's is off, 30% wet.
 //   room.tempo   { bpm, beats, startOffset }                           seconds stay the stored unit
+//                The tempo map, when the song has one (Ableton's tempo automation): ramp? (the
+//                first tempo glides to the first change), points? [{ b, bpm, ramp? }] tempo
+//                changes at beat b (quarter notes from bar one, > 0), each gliding to the next
+//                when ramp; sigs? [{ bar, beats }] time signatures from bar `bar` (counted from
+//                1, >= 2) on. Things on the time scale stay in seconds and are moved to keep
+//                their bars when the map changes.
 //   room.loop    { start, end, on }                                    seconds; the loop brace
 //   room.master  { gain }                                              linear, 0 to 4
 //   room.midi    [{ id, lane, at, len, offset, name, notes: [{ p, t, d, v }] }]   MIDI clips:
@@ -34,8 +40,11 @@
 //   track        plugins?: [{ slot, path, cid, name, instrument, state }] VST3 plug-ins (desktop
 //                app): slot -1 plays the notes in place of the synth, 0..3 are effects in order;
 //                state is the plug-in's own settings, base64
-//   memo item    warp: { on, bpm } follows the song's tempo, recorded at `bpm` (time-stretched,
-//                same pitch); trim stays in the recording's own seconds
+//   memo item    warp: { on, bpm, mode?, envelope?, markers? } follows the song's tempo,
+//                recorded at `bpm`; mode 'beats' | 'tones' | 'complex' | 'repitch' (absent:
+//                tones, as songs from before had it); envelope 0..100 (Beats); markers
+//                [{ s, b }]: warp markers, the recording's second s pinned to beat b of it.
+//                trim stays in the recording's own seconds
 //   memo item    trim: { start, end } (seconds into the take), fade: { in, out } (seconds), gain
 //   memo item    takeGroup?: id — loop recording's take lanes (Ableton 12): the item's takes
 //                (model.js) are the passes, one per pass, every one starting at the loop's start.
@@ -69,11 +78,29 @@ export const TRACK_COLORS = ['#46d1e0', '#6f8cff', '#b77dff', '#ff7ac6', '#ff6b6
 
 export function tempoOf(room) {
   const t = room?.tempo || {};
-  return {
+  const out = {
     bpm: clamp(num(t.bpm, 120), 20, 999),
     beats: clamp(Math.round(num(t.beats, 4)), 1, 16),
     startOffset: Math.max(0, num(t.startOffset, 0)),
   };
+  // The tempo map (only songs that have one carry these): the first stretch glides to the
+  // first change when `ramp`; changes at beats from bar one; time signatures from a bar on.
+  if (t.ramp) out.ramp = true;
+  const points = (Array.isArray(t.points) ? t.points : [])
+    .map((p) => ({ b: beats16(num(p?.b, 0)), bpm: clamp(num(p?.bpm, 120), 20, 999), ramp: !!p?.ramp }))
+    .filter((p) => p.b > 0)
+    .sort((a, b) => a.b - b.b)
+    .filter((p, i, a) => i === a.length - 1 || a[i + 1].b !== p.b)
+    .map((p) => (p.ramp ? p : { b: p.b, bpm: p.bpm }));
+  if (points.length) out.points = points;
+  const sigs = (Array.isArray(t.sigs) ? t.sigs : [])
+    .map((m) => ({ bar: Math.round(num(m?.bar, 0)), beats: clamp(Math.round(num(m?.beats, 4)), 1, 16) }))
+    .filter((m) => m.bar >= 2)
+    .sort((a, b) => a.bar - b.bar)
+    .filter((m, i, a) => i === a.length - 1 || a[i + 1].bar !== m.bar);
+  if (sigs.length) out.sigs = sigs;
+  if (!out.points) delete out.ramp;
+  return out;
 }
 
 export function setTempo(world, roomId, changes) {
@@ -82,16 +109,184 @@ export function setTempo(world, roomId, changes) {
   const was = tempoOf(room);
   updateRoom(world, roomId, { tempo: tempoOf({ tempo: { ...was, ...changes } }) });
   const now = tempoOf(room);
-  if (now.bpm !== was.bpm) keepBeats(world, room, was, now);
+  if (tempoKey(now) !== tempoKey(was)) keepBeats(world, room, was, now);
   return now;
 }
+
+// ---- The tempo map: beats and seconds both ways through steps and ramps ----
+//
+// Bar one starts at startOffset. Beats count quarter notes from there (negative before it).
+// A stretch of tempo starts at beat `b` and time `t` (s) at `bpm`, changing by `k` bpm a beat
+// (0: steady): a ramp's seconds are the integral of 60/bpm, (60/k)·ln(bpm(x)/bpm). The engine
+// does the same in frames (dsp.rs TempoMap).
+
+// What decides where the beats fall (not the time signature or bar one's place).
+const tempoKey = (t) => JSON.stringify([t.bpm, !!t.ramp, t.points || []]);
+
+export function rampSeconds(bpm, k, x) {
+  if (Math.abs(k) < 1e-9) return (x * 60) / bpm;
+  return (60 / k) * Math.log(Math.max(1e-6, bpm + k * x) / bpm);
+}
+export function rampBeats(bpm, k, sec) {
+  if (Math.abs(k) < 1e-9) return (sec * bpm) / 60;
+  return (bpm / k) * (Math.exp((k * sec) / 60) - 1);
+}
+
+const maps = new Map();
+// The map for a tempo (tempoOf's), kept for the next call with the same one.
+export function tempoMap(tempo) {
+  const key = JSON.stringify(tempo);
+  const hit = maps.get(key);
+  if (hit) return hit;
+  const pts = [{ b: 0, bpm: tempo.bpm, ramp: !!tempo.ramp }, ...(tempo.points || [])];
+  const segs = [];
+  let t = tempo.startOffset;
+  pts.forEach((p, i) => {
+    const next = pts[i + 1];
+    const k = next && p.ramp ? (next.bpm - p.bpm) / (next.b - p.b) : 0;
+    segs.push({ b: p.b, t, bpm: p.bpm, k });
+    if (next) t += rampSeconds(p.bpm, k, next.b - p.b);
+  });
+  const sigs = [{ bar: 0, b: 0, beats: tempo.beats }];
+  for (const m of tempo.sigs || []) {
+    const last = sigs[sigs.length - 1];
+    const bar = m.bar - 1;
+    if (bar <= last.bar) continue;
+    sigs.push({ bar, b: last.b + (bar - last.bar) * last.beats, beats: m.beats });
+  }
+  const map = { tempo, segs, sigs, steady: segs.length === 1 && sigs.length === 1 };
+  if (maps.size > 64) maps.clear();
+  maps.set(key, map);
+  return map;
+}
+export const tempoMapOf = (room) => tempoMap(tempoOf(room));
+
+const segAt = (list, key, v) => {
+  let lo = 0, hi = list.length - 1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (list[m][key] <= v) lo = m; else hi = m - 1; }
+  return list[lo];
+};
+
+// The beat at time t (seconds on the time scale).
+export function beatAt(map, t) {
+  const s = segAt(map.segs, 't', t);
+  const sec = t - s.t;
+  return s.b + rampBeats(s.bpm, sec < 0 ? 0 : s.k, sec);
+}
+// The time (seconds) beat b falls on.
+export function timeAt(map, b) {
+  const s = segAt(map.segs, 'b', b);
+  const x = b - s.b;
+  return s.t + rampSeconds(s.bpm, x < 0 ? 0 : s.k, x);
+}
+// The tempo at time t, bpm.
+export function bpmAt(map, t) {
+  const s = segAt(map.segs, 't', t);
+  return t <= s.t ? s.bpm : s.bpm + s.k * rampBeats(s.bpm, s.k, t - s.t);
+}
+// Seconds a beat lasts at time t.
+export const beatLength = (map, t) => 60 / bpmAt(map, t);
+// The bar beat b is in: { bar (0 is bar one), b0 (its first beat), beats }.
+export function barAt(map, b) {
+  const m = segAt(map.sigs, 'b', b);
+  const n = Math.floor((b - m.b) / m.beats + 1e-9);
+  return { bar: m.bar + n, b0: m.b + n * m.beats, beats: m.beats };
+}
+// The beat bar `bar` (0 is bar one) starts on.
+export function barBeatOf(map, bar) {
+  const sigs = map.sigs;
+  let m = sigs[0];
+  for (const x of sigs) if (x.bar <= bar) m = x;
+  return m.b + (bar - m.bar) * m.beats;
+}
+// Seconds the bar at time t lasts.
+export function barLength(map, t) {
+  const { b0, beats } = barAt(map, beatAt(map, t));
+  return timeAt(map, b0 + beats) - timeAt(map, b0);
+}
+
+// Changes the tempo map, keeping everything that follows the tempo on its bars.
+function setTempoMap(world, roomId, fn) {
+  const room = roomOf(world, roomId);
+  if (!room) return null;
+  const was = tempoOf(room);
+  const next = tempoOf({ tempo: fn(structuredClone(was)) });
+  updateRoom(world, roomId, { tempo: next });
+  if (tempoKey(next) !== tempoKey(was)) keepBeats(world, room, was, next);
+  return next;
+}
+
+// A tempo change at beat b (from bar one): bpm from there on, or gliding there from the change
+// before when that one ramps. At beat 0 it sets the song's first tempo.
+export function addTempoPoint(world, roomId, b, bpm, ramp = false) {
+  b = beats16(Math.max(0, num(b, 0)));
+  return setTempoMap(world, roomId, (t) => {
+    if (b <= 0) return { ...t, bpm };
+    const points = (t.points || []).filter((p) => p.b !== b);
+    points.push({ b, bpm, ramp });
+    return { ...t, points };
+  });
+}
+
+// Moves tempo change i (0 is the song's first tempo, which stays on beat 0) to beat b and bpm.
+// It stays between its neighbours.
+export function moveTempoPoint(world, roomId, i, { b, bpm }) {
+  return setTempoMap(world, roomId, (t) => {
+    if (i <= 0) return bpm == null ? t : { ...t, bpm };
+    const points = t.points || [];
+    const p = points[i - 1];
+    if (!p) return t;
+    const lo = i > 1 ? points[i - 2].b + 1 / 16 : 1 / 16;
+    const hi = i < points.length ? points[i].b - 1 / 16 : Infinity;
+    if (b != null) p.b = clamp(beats16(b), lo, hi);
+    if (bpm != null) p.bpm = bpm;
+    return t;
+  });
+}
+
+export function removeTempoPoint(world, roomId, i) {
+  return setTempoMap(world, roomId, (t) => {
+    if (i <= 0 || !t.points?.[i - 1]) return t;
+    t.points.splice(i - 1, 1);
+    return t;
+  });
+}
+
+// Whether the stretch from tempo change i (0: the first) glides to the next change's tempo.
+export function setTempoRamp(world, roomId, i, ramp) {
+  return setTempoMap(world, roomId, (t) => {
+    if (i <= 0) return { ...t, ramp: !!ramp };
+    const p = t.points?.[i - 1];
+    if (p) p.ramp = !!ramp;
+    return t;
+  });
+}
+
+// The song's tempo changes as points: [{ i, b, bpm, ramp, t }] (i 0 is the first tempo).
+export function tempoPoints(room) {
+  const tempo = tempoOf(room);
+  const map = tempoMap(tempo);
+  return [{ b: 0, bpm: tempo.bpm, ramp: !!tempo.ramp }, ...(tempo.points || [])].map((p, i) => ({ i, b: p.b, bpm: p.bpm, ramp: !!p.ramp, t: timeAt(map, p.b) }));
+}
+
+// A time signature of `beats` a bar from bar `bar` (counted from 1) on; bar 1 sets the song's.
+export function setTimeSig(world, roomId, bar, beats) {
+  bar = Math.max(1, Math.round(num(bar, 1)));
+  return setTempoMap(world, roomId, (t) => {
+    if (bar === 1) return { ...t, beats };
+    const sigs = (t.sigs || []).filter((m) => m.bar !== bar);
+    if (beats != null) sigs.push({ bar, beats });
+    return { ...t, sigs };
+  });
+}
+export const removeTimeSig = (world, roomId, bar) => setTimeSig(world, roomId, bar, null);
 
 // What follows the tempo keeps its place in bars when the tempo changes, as in a DAW: MIDI
 // clips, warped recordings, automation, sections, lyrics hung on the time scale and the loop.
 // Recordings that aren't warped stay where they are.
 function keepBeats(world, room, was, now) {
-  const k = was.bpm / now.bpm;
-  const at = (t) => ms(Math.max(0, was.startOffset + (t - was.startOffset) * k));
+  const a = tempoMap(was), b = tempoMap(now);
+  const at = (t) => ms(Math.max(0, timeAt(b, beatAt(a, t))));
   for (const item of itemsIn(world, room.id)) {
     if (item.kind === 'memo' && item.at != null && warpOf(item).on) updateItem(world, item.id, { at: at(item.at) });
     // Lyrics and notes hung on a moment of the song stay on that moment of the music.
@@ -99,9 +294,9 @@ function keepBeats(world, room, was, now) {
   }
   // Flowstate's sections keep their bars too.
   if (Array.isArray(room.markers) && room.markers.length) updateRoom(world, room.id, { markers: room.markers.map((m) => ({ ...m, t: at(num(m.t, 0)) })) });
-  if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: ms(num(c.len, 0) * k) } : c)) });
+  if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: ms(at(num(c.at, 0) + num(c.len, 0)) - at(num(c.at, 0))) } : c)) });
   if (Array.isArray(room.tracks) && room.tracks.some((t) => t?.automation)) {
-    const move = (a) => Object.fromEntries(Object.entries(a).map(([k, ps]) => [k, Array.isArray(ps) ? ps.map((p) => [at(num(p?.[0], 0)), p?.[1]]) : ps]));
+    const move = (x) => Object.fromEntries(Object.entries(x).map(([k, ps]) => [k, Array.isArray(ps) ? ps.map((p) => [at(num(p?.[0], 0)), p?.[1]]) : ps]));
     updateRoom(world, room.id, { tracks: room.tracks.map((t) => (t?.automation ? { ...t, automation: move(t.automation) } : t)) });
   }
   const l = loopOf(room);
@@ -969,10 +1164,59 @@ export function moveDevice(world, roomId, lane, key, index) {
   return addDevice(world, roomId, lane, key, index);
 }
 
-// A recording on the time scale as a clip, or null. Times in seconds.
-export const warpOf = (item) => ({ on: !!item?.warp?.on, bpm: clamp(num(item?.warp?.bpm, 120), 20, 999) });
+// ---- Warping: warp markers, modes and the clip's time map ----
 
-// How much longer a warped recording plays than it was recorded (1 when not warped).
+export const WARP_MODES = ['beats', 'tones', 'complex', 'repitch'];
+const r5 = (x) => Math.round(x * 1e5) / 1e5;
+
+// A recording's warp: on, the tempo it was played at (bpm), its mode (Ableton's: Beats,
+// Tones, Complex, Re-Pitch; songs from before modes were rendered as Tones), Beats' envelope
+// (0..100, 100: each slice rings to its end) and its warp markers [{ s, b }]: source second s
+// is pinned to beat b (counted from the recording's start). Between markers the audio
+// stretches; outside them it plays at `bpm`.
+export function warpOf(item) {
+  const w = item?.warp || {};
+  const markers = [];
+  for (const m of Array.isArray(w.markers) ? w.markers : []) {
+    const s = r5(Math.max(0, num(m?.s, NaN))), b = r5(num(m?.b, NaN));
+    if (Number.isFinite(s) && Number.isFinite(b)) markers.push({ s, b });
+  }
+  markers.sort((x, y) => x.s - y.s);
+  // Both increasing: a marker out of order is dropped.
+  const kept = markers.filter((m, i) => i === 0 || (m.s > markers[i - 1].s && m.b > markers[i - 1].b));
+  const out = { on: !!w.on, bpm: clamp(num(w.bpm, 120), 20, 999) };
+  if (WARP_MODES.includes(w.mode)) out.mode = w.mode;
+  if (w.envelope != null) out.envelope = clamp(Math.round(num(w.envelope, 100)), 0, 100);
+  if (kept.length) out.markers = kept;
+  return out;
+}
+export const warpMode = (w) => w?.mode || 'tones';
+
+// Beats from the recording's start at its second s, through its warp markers.
+export function warpBeat(w, s) {
+  const r = w.bpm / 60, m = w.markers || [];
+  if (!m.length) return s * r;
+  if (s <= m[0].s) return m[0].b + (s - m[0].s) * r;
+  const last = m[m.length - 1];
+  if (s >= last.s) return last.b + (s - last.s) * r;
+  let i = 0;
+  while (m[i + 1].s <= s) i++;
+  return m[i].b + ((s - m[i].s) * (m[i + 1].b - m[i].b)) / (m[i + 1].s - m[i].s);
+}
+// The recording's second at beat b of it (warpBeat backwards).
+export function warpSecond(w, b) {
+  const r = w.bpm / 60, m = w.markers || [];
+  if (!m.length) return b / r;
+  if (b <= m[0].b) return m[0].s + (b - m[0].b) / r;
+  const last = m[m.length - 1];
+  if (b >= last.b) return last.s + (b - last.b) / r;
+  let i = 0;
+  while (m[i + 1].b <= b) i++;
+  return m[i].s + ((b - m[i].b) * (m[i + 1].s - m[i].s)) / (m[i + 1].b - m[i].b);
+}
+
+// How much longer a warped recording plays than it was recorded (1 when not warped), at the
+// song's first tempo and without markers: the average stretch.
 export function stretchOf(item, room) {
   const w = warpOf(item);
   return w.on && room ? w.bpm / tempoOf(room).bpm : 1;
@@ -985,21 +1229,124 @@ export function setWarp(world, itemId, changes) {
   return updateItem(world, itemId, { warp: next });
 }
 
-// Times are on the time scale: a warped clip's offset, len and length are stretched.
+// An item with its warp markers changed: the clip's start and end keep their beats (and so
+// their place in the song) while the recording under them follows the markers, as Ableton's
+// start and end markers do. Returns the changes for updateItem.
+export function rewarp(item, markers) {
+  const was = warpOf(item);
+  const next = warpOf({ warp: { ...was, markers } });
+  const changes = { warp: { ...next, markers: next.markers } };
+  if (!was.on || !item.trim) return changes;
+  const keep = (s) => (s == null ? s : ms(Math.max(0, warpSecond(next, warpBeat(was, s)))));
+  changes.trim = { start: keep(num(item.trim.start, 0)), end: item.trim.end == null ? item.trim.end : keep(num(item.trim.end, 0)) };
+  return changes;
+}
+
+// A warp marker on the recording's second s, where it plays now (so nothing moves yet). The
+// first one brings one on the recording's start with it, so a drag always has a neighbour on
+// each side. Returns its index, or the index of one already within 5 ms.
+export function addWarpMarker(world, itemId, s) {
+  const item = itemOf(world, itemId);
+  if (!item) return null;
+  const w = warpOf(item);
+  // A clip that wasn't warped warps at the tempo where it is, so it plays as it did.
+  const room = roomOf(world, item.room);
+  if (!w.on && room) w.bpm = Math.round(bpmAt(tempoMapOf(room), num(item.at, 0)) * 100) / 100;
+  const markers = w.markers || [];
+  const near = markers.findIndex((m) => Math.abs(m.s - s) < 0.005);
+  if (near >= 0) return near;
+  if (!markers.length && s > 0.005) markers.push({ s: 0, b: r5(warpBeat(w, 0)) });
+  markers.push({ s: r5(Math.max(0, s)), b: r5(warpBeat(w, s)) });
+  markers.sort((a, b) => a.s - b.s);
+  setWarp(world, itemId, { on: true, bpm: w.bpm, markers });
+  return markers.findIndex((m) => Math.abs(m.s - s) < 1e-4);
+}
+
+// Warp marker i moved to beat b (of the recording), between its neighbours: the markers as
+// they would be.
+export function movedMarkers(w, i, b) {
+  const markers = (w.markers || []).map((m) => ({ ...m }));
+  const m = markers[i];
+  if (!m) return markers;
+  const gap = 1 / 64;
+  const lo = i > 0 ? markers[i - 1].b + gap : -Infinity;
+  const hi = i + 1 < markers.length ? markers[i + 1].b - gap : Infinity;
+  m.b = r5(clamp(num(b, m.b), lo, hi));
+  return markers;
+}
+
+// Moves warp marker i to beat b (of the recording), between its neighbours: the audio between
+// them stretches to fit.
+export function moveWarpMarker(world, itemId, i, b) {
+  const item = itemOf(world, itemId);
+  const w = item && warpOf(item);
+  if (!w?.markers?.[i]) return null;
+  return updateItem(world, itemId, rewarp(item, movedMarkers(w, i, b)));
+}
+
+export function removeWarpMarker(world, itemId, i) {
+  const item = itemOf(world, itemId);
+  const w = item && warpOf(item);
+  if (!w?.markers?.[i]) return null;
+  const markers = w.markers.filter((_, j) => j !== i);
+  return updateItem(world, itemId, rewarp(item, markers.length ? markers : undefined));
+}
+
+// A clip's time map: where its recording's seconds fall in what it plays. [[o, s], ...] with
+// o seconds into the rendered audio (which starts with the recording's start) and s seconds of
+// the recording, both increasing; straight lines between (and on past the ends). Ramps in the
+// tempo map are followed in eighths of a beat.
+export function warpTimeMap(w, raw, map, beat0) {
+  const bs = new Set([beat0, beat0 + warpBeat(w, raw)]);
+  for (const m of w.markers || []) if (m.s > 0 && m.s < raw) bs.add(beat0 + m.b);
+  const end = beat0 + warpBeat(w, raw);
+  map.segs.forEach((g, i) => {
+    const next = map.segs[i + 1]?.b ?? Infinity;
+    if (g.b > beat0 && g.b < end) bs.add(g.b);
+    if (g.k !== 0) for (let b = Math.max(g.b, Math.ceil(beat0 * 8) / 8); b < Math.min(next, end); b += 1 / 8) if (b > beat0) bs.add(b);
+  });
+  const t0 = timeAt(map, beat0);
+  return [...bs].sort((a, b) => a - b).map((b) => [timeAt(map, b) - t0, warpSecond(w, b - beat0)]);
+}
+
+const lerpMap = (pts, x, from, to) => {
+  if (pts.length < 2) return x;
+  let i = 0;
+  while (i < pts.length - 2 && pts[i + 1][from] <= x) i++;
+  const [a, b] = [pts[i], pts[i + 1]];
+  return a[to] + ((x - a[from]) * (b[to] - a[to])) / (b[from] - a[from]);
+};
+// The recording's second at `o` seconds into a clip's rendered audio, and back.
+export const clipSource = (c, o) => lerpMap(c.map, o, 0, 1);
+export const clipOffset = (c, s) => lerpMap(c.map, s, 1, 0);
+
+// A recording on the time scale as a clip, or null. Times are on the time scale: a warped
+// clip's offset, len and length are those of the audio it plays (its recording through its
+// markers and the song's tempo map); `map` turns them into the recording's own seconds.
 export function clipOf(item, room = null) {
   if (item?.kind !== 'memo' || item.at == null) return null;
   const take = activeTake(item);
   if (!take?.media) return null;
-  const f = stretchOf(item, room);
   const raw = Math.max(0, num(take.seconds, num(item.seconds, 0)));
-  const length = raw * f;
-  const start = clamp(num(item.trim?.start, 0), 0, raw) * f;
-  const end = clamp(num(item.trim?.end, raw), start / f, raw) * f;
-  const len = end - start;
+  const w = warpOf(item);
+  const at = Math.max(0, num(item.at, 0));
+  const trimStart = clamp(num(item.trim?.start, 0), 0, raw);
+  const trimEnd = clamp(num(item.trim?.end, raw), trimStart, raw);
+  let map = [[0, 0], [raw || 1, raw || 1]];
+  let beat0 = null;
+  if (w.on && room) {
+    const tm = tempoMapOf(room);
+    beat0 = beatAt(tm, at) - warpBeat(w, trimStart);
+    map = warpTimeMap(w, raw, tm, beat0);
+  }
+  const c = { map };
+  const length = clipOffset(c, raw);
+  const start = clipOffset(c, trimStart);
+  const len = Math.max(0, clipOffset(c, trimEnd) - start);
   return {
     id: item.id,
     lane: Math.max(0, Math.round(num(item.lane, 0))),
-    at: Math.max(0, num(item.at, 0)),
+    at,
     media: take.media,
     take: take.id,
     length,
@@ -1009,8 +1356,11 @@ export function clipOf(item, room = null) {
     fadeIn: clamp(num(item.fade?.in, 0), 0, len),
     fadeOut: clamp(num(item.fade?.out, 0), 0, len),
     name: (item.text || take.name || 'Recording').slice(0, 80),
-    stretch: f,
-    warp: warpOf(item),
+    stretch: raw > 0 ? length / raw : 1,
+    warp: w,
+    map,
+    beat0,
+    raw,
   };
 }
 
@@ -1245,7 +1595,8 @@ export function splitClip(world, itemId, t, now = Date.now()) {
   if (m) {
     const c = m.list[m.i];
     if (t <= c.at + 0.001 || t >= c.at + c.len - 0.001) return null;
-    const beats = (t - c.at) / beatOf(m.room);
+    const tm = tempoMapOf(m.room);
+    const beats = beatAt(tm, t) - beatAt(tm, c.at);
     const right = copyClip(world, itemId, { at: t }, now);
     updateMidi(world, right.id, { len: c.at + c.len - t, offset: c.offset + beats });
     updateMidi(world, itemId, { len: t - c.at });
@@ -1253,12 +1604,13 @@ export function splitClip(world, itemId, t, now = Date.now()) {
   }
   const c = clipOfId(world, itemId);
   if (!c || t <= c.at + 0.001 || t >= c.at + c.len - 0.001) return null;
-  const f = c.stretch; // trims are kept in the recording's own seconds
+  // Trims are kept in the recording's own seconds.
+  const src = (o) => ms(clipSource(c, o));
   const cut = c.offset + (t - c.at);
   const right = copyClip(world, itemId, { at: t }, now);
-  right.trim = { start: ms(cut / f), end: ms((c.offset + c.len) / f) };
+  right.trim = { start: src(cut), end: src(c.offset + c.len) };
   right.fade = { in: 0, out: c.fadeOut };
-  updateItem(world, itemId, { trim: { start: ms(c.offset / f), end: ms(cut / f) }, fade: { in: c.fadeIn, out: 0 } }, now);
+  updateItem(world, itemId, { trim: { start: src(c.offset), end: src(cut) }, fade: { in: c.fadeIn, out: 0 } }, now);
   return right;
 }
 
@@ -1271,28 +1623,27 @@ export function resizeClip(world, itemId, edge, t) {
     const MIN = 0.05;
     if (edge === 'start') {
       // The notes stay where they are on the time scale; a MIDI clip can grow both ways.
-      const beat = beatOf(m.room);
-      const at = clamp(t, Math.max(0, c.at - c.offset * beat), c.at + c.len - MIN);
-      return updateMidi(world, itemId, { at, len: c.at + c.len - at, offset: c.offset + (at - c.at) / beat });
+      const tm = tempoMapOf(m.room);
+      const b0 = beatAt(tm, c.at) - c.offset; // the clip's beat 0
+      const at = clamp(t, Math.max(0, timeAt(tm, b0)), c.at + c.len - MIN);
+      return updateMidi(world, itemId, { at, len: c.at + c.len - at, offset: Math.max(0, beatAt(tm, at) - b0) });
     }
     return updateMidi(world, itemId, { len: Math.max(MIN, t - c.at) });
   }
   const c = clipOfId(world, itemId);
   if (!c) return null;
   const MIN = 0.01;
-  const f = c.stretch;
+  const src = (o) => ms(clamp(clipSource(c, o), 0, c.raw));
   if (edge === 'start') {
     const at = clamp(t, c.at - c.offset, c.at + c.len - MIN);
     const start = c.offset + (at - c.at);
-    return updateItem(world, itemId, { at: ms(Math.max(0, at)), trim: { start: ms(start / f), end: ms((c.offset + c.len) / f) } });
+    return updateItem(world, itemId, { at: ms(Math.max(0, at)), trim: { start: src(start), end: src(c.offset + c.len) } });
   }
   const end = clamp(c.offset + (t - c.at), c.offset + MIN, c.length);
-  return updateItem(world, itemId, { trim: { start: ms(c.offset / f), end: ms(end / f) } });
+  return updateItem(world, itemId, { trim: { start: src(c.offset), end: src(end) } });
 }
 
 // ---- MIDI clips ----
-
-const beatOf = (room) => 60 / tempoOf(room).bpm;
 
 export function noteOf(n) {
   return {
@@ -1361,7 +1712,7 @@ export function addMidiClip(world, roomId, { lane = 0, at = 0, len, name = 'MIDI
   if (!room) return null;
   lane = clipLane(tracksOf(world, roomId), lane);
   if (lane == null) return null;
-  const clip = normMidi({ id: newId('x', now), lane, at, len: len ?? 4 * beatOf(room) * tempoOf(room).beats / 4, name, notes, offset });
+  const clip = normMidi({ id: newId('x', now), lane, at, len: len ?? barLength(tempoMapOf(room), at), name, notes, offset });
   updateRoom(world, roomId, { midi: [...midiClipsOf(world, roomId), clip] });
   return clip;
 }
@@ -1389,13 +1740,25 @@ export function removeClip(world, id) {
 
 // A MIDI clip as the timeline and the engine see it: notes in seconds from the clip's start,
 // only those that start inside it, cut at its end.
+// Notes are in beats, so under a tempo map they go through it.
 export function midiView(c, tempo) {
-  const beat = 60 / tempo.bpm;
+  const map = tempoMap(tempo);
   const notes = [];
-  for (const n of c.notes) {
-    const t = (n.t - c.offset) * beat;
-    if (t < 0 || t >= c.len) continue;
-    notes.push({ p: n.p, t, d: Math.min(n.d * beat, c.len - t), v: n.v });
+  if (map.steady) {
+    const beat = 60 / tempo.bpm;
+    for (const n of c.notes) {
+      const t = (n.t - c.offset) * beat;
+      if (t < 0 || t >= c.len) continue;
+      notes.push({ p: n.p, t, d: Math.min(n.d * beat, c.len - t), v: n.v });
+    }
+  } else {
+    const b0 = beatAt(map, c.at) - c.offset;
+    for (const n of c.notes) {
+      const t = timeAt(map, b0 + n.t) - c.at;
+      if (n.t < c.offset || t >= c.len) continue;
+      const d = timeAt(map, b0 + n.t + n.d) - c.at - t;
+      notes.push({ p: n.p, t: Math.max(0, t), d: Math.min(d, c.len - t), v: n.v });
+    }
   }
   return { id: c.id, lane: c.lane, at: c.at, len: c.len, name: c.name, midi: true, notes, offset: 0, fadeIn: 0, fadeOut: 0 };
 }
@@ -1573,8 +1936,8 @@ export function slotFromClip(world, clipId) {
   const m = midiFind(world, clipId);
   if (m) {
     const c = m.list[m.i];
-    const beat = beatOf(m.room);
-    const len = c.len / beat;
+    const tm = tempoMapOf(m.room);
+    const len = beatAt(tm, c.at + c.len) - beatAt(tm, c.at);
     const notes = c.notes
       .map((n) => ({ ...n, t: n.t - c.offset }))
       .filter((n) => n.t >= -1e-9 && n.t < len)
@@ -1586,9 +1949,11 @@ export function slotFromClip(world, clipId) {
   const c = clipOf(item, room);
   if (!c) return null;
   const f = c.stretch;
+  const tm = tempoMapOf(room);
+  const start = clipSource(c, c.offset), end = clipSource(c, c.offset + c.len);
   return slotOf({
-    kind: 'audio', media: c.media, name: c.name, offset: c.offset / f, len: c.len / f, seconds: c.length / f,
-    gain: c.gain, fadeIn: c.fadeIn / f, fadeOut: c.fadeOut / f, warp: c.warp, loop: c.len / beatOf(room),
+    kind: 'audio', media: c.media, name: c.name, offset: start, len: end - start, seconds: c.raw,
+    gain: c.gain, fadeIn: c.fadeIn / f, fadeOut: c.fadeOut / f, warp: c.warp, loop: beatAt(tm, c.at + c.len) - beatAt(tm, c.at),
   });
 }
 

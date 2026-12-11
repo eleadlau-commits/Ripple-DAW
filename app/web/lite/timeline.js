@@ -3,7 +3,7 @@
 // of peak levels in the fragment shader. Text (bar numbers, clip names) goes on a 2D canvas laid
 // over it, which is cheap at the counts a song has.
 
-import { RULER_H, TRACK_H, TAKE_H, LOOP_H, SECTION_Y, BARS_H, gridStep, barSeconds } from './view.js';
+import { RULER_H, TRACK_H, TAKE_H, LOOP_H, SECTION_Y, BARS_H, TEMPO_H, WARP_H, gridLines, tempoRange, tempoY } from './view.js';
 import { pointY } from './automation.js';
 import * as L from '../../../core/lite.js';
 
@@ -58,6 +58,7 @@ const C = {
   loop: rgb('#46d1e0', 0.55), loopOff: rgb('#8a90a0', 0.35), loopLane: rgb('#46d1e0', 0.035),
   section: rgb('#ffffff', 0.05), sectionAlt: rgb('#ffffff', 0.025), sectionMark: rgb('#f5e663', 0.9),
   takeLane: rgb('#0a0b0f'), takeLaneAlt: rgb('#0c0d12'), takeSel: rgb('#ffffff', 0.16), takeSelLine: rgb('#ffffff', 0.85),
+  tempoBg: rgb('#0e1016'), warp: rgb('#f5c542', 0.95), warpLine: rgb('#f5c542', 0.55), warpHot: rgb('#ffffff', 0.95), hit: rgb('#ffffff', 0.45),
   fade: rgb('#000000', 0.35), autoShade: rgb('#000000', 0.4), handle: rgb('#ffffff', 0.95), box: rgb('#46d1e0', 0.12), boxLine: rgb('#46d1e0', 0.8),
 };
 
@@ -164,14 +165,115 @@ export class Timeline {
     else { d[o + 8] = -1; d[o + 9] = 0; d[o + 10] = 0; d[o + 11] = 0; }
   }
 
-  clipRects(c, x0, y0, x1, color, alpha) {
+  clipRects(c, x0, y0, x1, color, alpha, v) {
     const head = 16;
     const top = y0 + 2, bottom = y0 + TRACK_H - 3;
     const col = rgb(color, alpha);
     this.rect(x0, top, x1, top + head, col);
     const r = this.rows.get(c.media);
+    if (r && c.map && c.map.length > 2 && c.raw > 0) {
+      // A warped clip's waveform, piece by piece through its time map.
+      const a = c.offset, b = c.offset + c.len;
+      for (let i = 0; i + 1 < c.map.length; i++) {
+        const [o0, s0] = c.map[i], [o1, s1] = c.map[i + 1];
+        const lo = Math.max(a, o0), hi = Math.min(b, o1);
+        if (hi <= lo) continue;
+        const xa = v.x(c.at + lo - a), xb = v.x(c.at + hi - a);
+        if (xb < 0 || xa > v.width) continue;
+        const u = (o) => (s0 + ((o - o0) * (s1 - s0)) / (o1 - o0)) / c.raw;
+        this.rect(xa, top + head, Math.max(xa + 0.5, xb), bottom, col, [r.row, u(lo), u(hi), r.count]);
+      }
+      return;
+    }
     const wave = r && c.length > 0 ? [r.row, c.offset / c.length, (c.offset + c.len) / c.length, r.count] : null;
     this.rect(x0, top + head, x1, bottom, wave ? col : rgb(color, alpha * (c.midi ? 0.55 : 0.3)), wave);
+  }
+
+  // A warped clip's warp markers (handles in the strip at the top of its waveform, a line
+  // down it) and, zoomed in, its transients (ticks in that strip).
+  drawWarp(s, c, x0, x1, y) {
+    const v = s.view, w = s.warp;
+    const top = y + 18, bottom = y + TRACK_H - 3;
+    const xOf = (src) => v.x(c.at + L.clipOffset(c, src) - c.offset);
+    const inside = (x) => x >= x0 - 0.5 && x <= x1 + 0.5;
+    const hits = w.hits(c);
+    if (hits && v.pps >= w.hitPps) {
+      for (const h of hits) {
+        const x = xOf(h);
+        if (inside(x) && x >= 0 && x <= v.width) this.rect(x, top, x + 1, top + 6, C.hit);
+      }
+    }
+    if (!c.warp.on) return;
+    (c.warp.markers || []).forEach((m, i) => {
+      const x = Math.round(xOf(m.s));
+      if (!inside(x) || x < -6 || x > v.width + 6) return;
+      const sel = w.sel && w.sel.clip === c.id && w.sel.i === i;
+      const hot = w.hot && w.hot.clip === c.id && w.hot.i === i;
+      this.rect(x, top, x + 1, bottom, sel ? C.warpHot : C.warpLine);
+      const k = sel || hot ? 5 : 4;
+      this.rect(x - k, top, x + k, top + WARP_H - 2, sel ? C.warpHot : C.warp);
+    });
+  }
+
+  // The tempo lane's band (its curve and labels are drawn on the text layer).
+  drawTempoBand(s, bars) {
+    const v = s.view, W = v.width;
+    this.rect(0, RULER_H, W, RULER_H + TEMPO_H, C.tempoBg);
+    for (const g of bars) { const x = Math.round(v.x(g.t)); this.rect(x, RULER_H, x + 1, RULER_H + TEMPO_H, C.bar); }
+    this.rect(0, RULER_H + TEMPO_H - 1, W, RULER_H + TEMPO_H, C.rulerLine);
+  }
+
+  // The tempo curve through its points (steps, and ramps as slopes), the bpm at each change and
+  // the time signatures where they change.
+  drawTempo(s) {
+    const g = this.text, v = s.view, tl = s.tempoLane;
+    const pts = tl.points;
+    const r = tempoRange(pts);
+    const Y = (bpm) => tempoY(bpm, r);
+    const map = L.tempoMap(s.tempo);
+    g.save();
+    g.beginPath();
+    g.rect(0, RULER_H, v.width, TEMPO_H);
+    g.clip();
+    g.lineWidth = 1.5;
+    g.strokeStyle = '#46d1e0';
+    g.beginPath();
+    g.moveTo(0, Y(L.bpmAt(map, v.time(0))));
+    pts.forEach((p, i) => {
+      const x = v.x(p.t);
+      if (i > 0 && !pts[i - 1].ramp) g.lineTo(x, Y(pts[i - 1].bpm));
+      g.lineTo(x, Y(p.bpm));
+      if (p.ramp && pts[i + 1]) {
+        // A ramp is straight in beats: follow it in small steps on the time scale.
+        const n = Math.min(64, Math.max(2, Math.ceil(Math.abs(v.x(pts[i + 1].t) - x) / 6)));
+        for (let k = 1; k <= n; k++) { const b = p.b + ((pts[i + 1].b - p.b) * k) / n; const t = L.timeAt(map, b); g.lineTo(v.x(t), Y(L.bpmAt(map, t - 1e-9))); }
+      }
+    });
+    const last = pts[pts.length - 1];
+    g.lineTo(v.width, Y(last.bpm));
+    g.stroke();
+    g.font = '600 10px system-ui, sans-serif';
+    g.textBaseline = 'alphabetic';
+    pts.forEach((p, i) => {
+      const x = v.x(p.t);
+      if (x < -40 || x > v.width + 6) return;
+      const sel = tl.sel === i, hot = tl.hot === i;
+      g.fillStyle = sel ? '#ffffff' : '#46d1e0';
+      g.beginPath();
+      g.arc(x, Y(p.bpm), sel || hot ? 4.5 : 3.5, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = sel ? '#ffffff' : '#9fb4c0';
+      g.fillText(`${Math.round(p.bpm * 100) / 100}${p.ramp ? ' ↗' : ''}`, x + 6, Y(p.bpm) - 5);
+    });
+    // Time signatures: the song's at the left, then each change at its bar.
+    g.fillStyle = '#f5e663';
+    g.textBaseline = 'top';
+    for (const m of map.sigs) {
+      const x = m.bar === 0 ? Math.max(4, v.x(L.timeAt(map, 0)) + 4) : v.x(L.timeAt(map, m.b)) + 4;
+      if (x > v.width) continue;
+      g.fillText(`${m.beats}/4`, x, RULER_H + TEMPO_H - 14);
+    }
+    g.restore();
   }
 
   // Draws one frame. scene: { view, tracks, clips (as they should look now, drags applied),
@@ -197,16 +299,13 @@ export class Timeline {
       }
     }
 
-    // Grid
-    const step = gridStep(tempo, v.pps, s.gridPx || 14);
-    const bar = barSeconds(tempo);
-    const first = Math.floor((v.scrollX - tempo.startOffset) / step) * step + tempo.startOffset;
+    // Grid: the tempo map's beats and bars (time signatures included).
+    const lines = gridLines(tempo, v.time(0), v.time(W), v.pps, s.gridPx || 14);
     const bars = [];
-    for (let t = Math.max(0, first); v.x(t) <= W; t += step) {
-      const x = Math.round(v.x(t));
-      const isBar = Math.abs(((t - tempo.startOffset) / bar) - Math.round((t - tempo.startOffset) / bar)) < 1e-6;
-      this.rect(x, RULER_H, x + 1, H, isBar ? C.bar : C.beat);
-      if (isBar) bars.push(t);
+    for (const g of lines) {
+      const x = Math.round(v.x(g.t));
+      this.rect(x, RULER_H, x + 1, H, g.bar ? C.bar : C.beat);
+      if (g.bar) bars.push(g);
     }
 
     // The loop's span, faintly, behind the clips
@@ -252,7 +351,8 @@ export class Timeline {
     this.rect(0, 0, W, RULER_H, C.ruler);
     this.rect(0, RULER_H - 1, W, RULER_H, C.rulerLine);
     if (lp && lp.end > lp.start) this.rect(v.x(lp.start), 2, v.x(lp.end), LOOP_H - 2, lp.on ? C.loop : C.loopOff);
-    for (const t of bars) { const x = Math.round(v.x(t)); this.rect(x, BARS_H - 10, x + 1, BARS_H, C.rulerLine); }
+    for (const g of bars) { const x = Math.round(v.x(g.t)); this.rect(x, BARS_H - 10, x + 1, BARS_H, C.rulerLine); }
+    if (s.tempoLane) this.drawTempoBand(s, bars);
     // Sections (Flowstate's markers): a band each, from its mark to the next.
     this.rect(0, SECTION_Y, W, SECTION_Y + 1, C.rulerLine);
     const secs = s.sections || [];
@@ -274,7 +374,7 @@ export class Timeline {
     if (x1 < 0 || x0 > v.width || y > v.height || y + TRACK_H < RULER_H) return;
     const track = s.tracks[c.lane];
     const on = s.audible(c.lane);
-    this.clipRects(c, x0, y, Math.max(x0 + 2, x1), track?.color || '#46d1e0', alpha * (on ? 1 : 0.35));
+    this.clipRects(c, x0, y, Math.max(x0 + 2, x1), track?.color || '#46d1e0', alpha * (on ? 1 : 0.35), v);
     const top = y + 18, bottom = y + TRACK_H - 3;
     // Fades: the part the fade quiets is shaded, a stepped wedge (cheap, and reads as a ramp).
     const wedge = (xa, xb, rising) => {
@@ -286,6 +386,7 @@ export class Timeline {
       }
     };
     if (c.midi) this.drawNotes(c, x0, x1, top, bottom, alpha * (on ? 1 : 0.35));
+    else if (s.warp && c.map && (c.warp?.on || s.selected?.has(c.id))) this.drawWarp(s, c, x0, x1, y);
     if (c.fadeIn > 0) wedge(x0, v.x(c.at + c.fadeIn), true);
     if (c.fadeOut > 0) wedge(v.x(c.at + c.len - c.fadeOut), x1, false);
     if (s.selected?.has(c.id)) {
@@ -382,7 +483,7 @@ export class Timeline {
       const Y = (val) => pointY(v, t.lane, key, val);
       g.save();
       g.beginPath();
-      g.rect(0, Math.max(RULER_H, y), v.width, Math.min(TRACK_H, y + TRACK_H - RULER_H));
+      g.rect(0, Math.max(v.tracksTop, y), v.width, Math.max(0, Math.min(TRACK_H, y + TRACK_H - v.tracksTop)));
       g.clip();
       g.lineWidth = 1.5;
       g.strokeStyle = '#ff5c6c';
@@ -422,13 +523,12 @@ export class Timeline {
     g.font = '600 11px system-ui, sans-serif';
     g.textBaseline = 'middle';
     // Bar numbers, thinned out so they never crowd.
-    const bar = barSeconds(s.tempo);
     let lastX = -1e9;
     g.fillStyle = '#8a90a0';
-    for (const t of bars) {
-      const x = v.x(t);
+    for (const b of bars) {
+      const x = v.x(b.t);
       if (x - lastX < 36) continue;
-      g.fillText(String(Math.round((t - s.tempo.startOffset) / bar) + 1), x + 4, 22);
+      g.fillText(String(b.n), x + 4, 22);
       lastX = x;
     }
     // Section names in their bands.
@@ -453,13 +553,14 @@ export class Timeline {
       if (x1 - x0 < 24 || y + TRACK_H < RULER_H || y > v.height || v.hidden(lane)) continue;
       g.save();
       g.beginPath();
-      g.rect(x0, Math.max(RULER_H, y), x1 - x0 - 4, 20);
+      g.rect(x0, Math.max(v.tracksTop, y), x1 - x0 - 4, Math.max(0, Math.min(20, y + 20 - v.tracksTop)));
       g.clip();
       g.fillStyle = 'rgba(0,0,0,0.85)';
       g.fillText(c.name, x0 + 6, y + 10);
       g.restore();
     }
     if (s.auto) this.drawAutomation(s);
+    if (s.tempoLane) this.drawTempo(s);
     if (!s.clips.length && !s.auto) {
       g.fillStyle = '#5b6070';
       g.font = '14px system-ui, sans-serif';

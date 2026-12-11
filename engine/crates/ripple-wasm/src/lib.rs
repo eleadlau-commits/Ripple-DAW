@@ -587,6 +587,46 @@ pub extern "C" fn rl_tempo(bpm: f32, beats: u32, offset: f64) -> i32 {
     })
 }
 
+/// Room for a tempo map: `points` tempo changes (beat, bpm, ramp 0|1), then `meters`
+/// time-signature changes (bar, beats a bar), all f64. JavaScript writes them, then calls
+/// `rl_tempo_map`.
+#[no_mangle]
+pub extern "C" fn rl_tempo_map_ptr(points: u32, meters: u32) -> usize {
+    with(|st| {
+        st.points.clear();
+        st.points
+            .resize(points as usize * 3 + meters as usize * 2, 0.0);
+        st.points.as_mut_ptr() as usize
+    })
+}
+
+/// The tempo as it changes, from what was written at `rl_tempo_map_ptr`, bar one at `offset`
+/// (frames). No points takes the map off (the grid of `rl_tempo` again).
+#[no_mangle]
+pub extern "C" fn rl_tempo_map(points: u32, meters: u32, offset: f64) -> i32 {
+    with(|st| {
+        let (p, m) = (points as usize, meters as usize);
+        let map = (p > 0 && st.points.len() >= p * 3 + m * 2).then(|| {
+            let (pts, rest) = st.points.split_at(p * 3);
+            let (pts, _) = pts.as_chunks::<3>();
+            let (ms, _) = rest[..m * 2].as_chunks::<2>();
+            let pts: Vec<(f64, f64, bool)> =
+                pts.iter().map(|x| (x[0], x[1], x[2] != 0.0)).collect();
+            let ms: Vec<(u32, u32)> = ms
+                .iter()
+                .map(|x| (x[0].max(0.0) as u32, x[1].max(1.0) as u32))
+                .collect();
+            Arc::new(ripple_engine::TempoMap::new(
+                offset.max(0.0) as u64,
+                &pts,
+                &ms,
+            ))
+        });
+        st.points.clear();
+        send(st, Command::SetTempoMap(map))
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn rl_metronome(on: u32) -> i32 {
     with(|st| send(st, Command::SetMetronome(on != 0)))
@@ -1467,9 +1507,22 @@ pub extern "C" fn rl_track_pads(track: u32) -> u32 {
 
 // ---- Warping (in a worker, not on the audio thread; no rl_init needed) ----
 
+#[derive(Default)]
+struct Warp {
+    /// Planar stereo in (left, then right).
+    input: Vec<f32>,
+    /// The result, left and right.
+    out: [Vec<f32>; 2],
+    /// A warp map's points for `rl_warp_render`: output frame, source frame.
+    points: Vec<f64>,
+    /// Source frames of the hits, for `rl_warp_render`.
+    marks: Vec<f64>,
+    /// What `rl_transients` found.
+    found: Vec<u32>,
+}
+
 thread_local! {
-    /// Planar stereo in for rl_stretch / rl_detect_tempo, and the stretched result.
-    static WARP: RefCell<(Vec<f32>, [Vec<f32>; 2])> = const { RefCell::new((Vec::new(), [Vec::new(), Vec::new()])) };
+    static WARP: RefCell<Warp> = RefCell::new(Warp::default());
 }
 
 /// Room for `frames` of planar stereo (left, then right) to stretch or measure.
@@ -1477,9 +1530,9 @@ thread_local! {
 pub extern "C" fn rl_warp_in(frames: u32) -> usize {
     WARP.with(|w| {
         let mut w = w.borrow_mut();
-        w.0.clear();
-        w.0.resize(frames as usize * 2, 0.0);
-        w.0.as_mut_ptr() as usize
+        w.input.clear();
+        w.input.resize(frames as usize * 2, 0.0);
+        w.input.as_mut_ptr() as usize
     })
 }
 
@@ -1489,17 +1542,87 @@ pub extern "C" fn rl_warp_in(frames: u32) -> usize {
 pub extern "C" fn rl_stretch(factor: f64) -> u32 {
     WARP.with(|w| {
         let mut w = w.borrow_mut();
-        let n = w.0.len() / 2;
-        let (l, r) = ripple_engine::stretch::stretch(&w.0[..n], &w.0[n..], factor);
+        let n = w.input.len() / 2;
+        let (l, r) = ripple_engine::stretch::stretch(&w.input[..n], &w.input[n..], factor);
         let frames = l.len() as u32;
-        w.1 = [l, r];
+        w.out = [l, r];
         frames
     })
 }
 
 #[no_mangle]
 pub extern "C" fn rl_warp_out(channel: u32) -> usize {
-    WARP.with(|w| w.borrow().1[channel.min(1) as usize].as_ptr() as usize)
+    WARP.with(|w| w.borrow().out[channel.min(1) as usize].as_ptr() as usize)
+}
+
+/// Room for `count` warp-map points, two f64 each (output frame, source frame).
+#[no_mangle]
+pub extern "C" fn rl_warp_points_ptr(count: u32) -> usize {
+    WARP.with(|w| {
+        let mut w = w.borrow_mut();
+        w.points.clear();
+        w.points.resize(count as usize * 2, 0.0);
+        w.points.as_mut_ptr() as usize
+    })
+}
+
+/// Room for `count` hits (source frames, f64) for `rl_warp_render`.
+#[no_mangle]
+pub extern "C" fn rl_warp_marks_ptr(count: u32) -> usize {
+    WARP.with(|w| {
+        let mut w = w.borrow_mut();
+        w.marks.clear();
+        w.marks.resize(count as usize, 0.0);
+        w.marks.as_mut_ptr() as usize
+    })
+}
+
+/// Renders output frames `from..to` of what was written at `rl_warp_in` through the warp map at
+/// `rl_warp_points_ptr`, in `mode` (0 Beats, 1 Tones, 2 Complex, 3 Re-Pitch), with the hits at
+/// `rl_warp_marks_ptr` and, for Beats, `envelope` (0..1). Returns the frames made; read them at
+/// `rl_warp_out(0|1)`.
+#[no_mangle]
+pub extern "C" fn rl_warp_render(mode: u32, from: f64, to: f64, envelope: f32) -> u32 {
+    WARP.with(|w| {
+        let mut w = w.borrow_mut();
+        let n = w.input.len() / 2;
+        let (ch, rest) = w.input.split_at(n);
+        let (pts, _) = w.points.as_chunks::<2>();
+        let map = ripple_engine::stretch::WarpMap::new(
+            &pts.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>(),
+        );
+        let (from, to) = (from.max(0.0) as usize, to.max(0.0) as usize);
+        let (l, r) = ripple_engine::stretch::render(
+            ch,
+            rest,
+            &map,
+            ripple_engine::stretch::Mode::from_index(mode),
+            from,
+            to.max(from),
+            &w.marks,
+            envelope,
+        );
+        let frames = l.len() as u32;
+        w.out = [l, r];
+        frames
+    })
+}
+
+/// Finds the hits in what was written at `rl_warp_in`; returns how many. Their frames (u32) are
+/// at `rl_transients_ptr`.
+#[no_mangle]
+pub extern "C" fn rl_transients() -> u32 {
+    WARP.with(|w| {
+        let mut w = w.borrow_mut();
+        let n = w.input.len() / 2;
+        w.found = ripple_engine::stretch::transients(&w.input[..n], &w.input[n..]);
+        w.found.len() as u32
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_transients_ptr() -> usize {
+    WARP.with(|w| w.borrow().found.as_ptr() as usize)
 }
 
 /// The tempo of what was written at `rl_warp_in`, in bpm, or 0 when it has no clear beat.
@@ -1507,9 +1630,13 @@ pub extern "C" fn rl_warp_out(channel: u32) -> usize {
 pub extern "C" fn rl_detect_tempo() -> f32 {
     WARP.with(|w| {
         let w = w.borrow();
-        let n = w.0.len() / 2;
-        ripple_engine::stretch::detect_tempo(&w.0[..n], &w.0[n..], ripple_engine::SAMPLE_RATE)
-            .unwrap_or(0.0)
+        let n = w.input.len() / 2;
+        ripple_engine::stretch::detect_tempo(
+            &w.input[..n],
+            &w.input[n..],
+            ripple_engine::SAMPLE_RATE,
+        )
+        .unwrap_or(0.0)
     })
 }
 
@@ -1754,5 +1881,43 @@ mod tests {
         let out = unsafe { std::slice::from_raw_parts(rl_warp_out(1) as *const f32, 9600) };
         assert!((out[4800] - 0.25).abs() < 1e-3);
         assert_eq!(rl_detect_tempo(), 0.0, "too short");
+
+        // A warp map: the first 2400 frames over 4800, the rest one to one, in Re-Pitch.
+        // SAFETY: room for three points and one mark.
+        let pts = unsafe { std::slice::from_raw_parts_mut(rl_warp_points_ptr(3) as *mut f64, 6) };
+        pts.copy_from_slice(&[0.0, 0.0, 4800.0, 2400.0, 7200.0, 4800.0]);
+        // SAFETY: room for one mark.
+        unsafe { *(rl_warp_marks_ptr(1) as *mut f64) = 2400.0 };
+        assert_eq!(rl_warp_render(3, 0.0, 7200.0, 1.0), 7200);
+        // SAFETY: the result holds 7200 frames.
+        let out = unsafe { std::slice::from_raw_parts(rl_warp_out(0) as *const f32, 7200) };
+        assert!((out[6000] - 0.25).abs() < 1e-3);
+        assert_eq!(
+            rl_warp_render(0, 1000.0, 2000.0, 1.0),
+            1000,
+            "a part, in Beats"
+        );
+        // Hits: one click in silence.
+        // SAFETY: rl_warp_in gives two channels of 48000 frames.
+        let p = unsafe { std::slice::from_raw_parts_mut(rl_warp_in(48_000) as *mut f32, 96_000) };
+        for i in 0..1000 {
+            let x = (-(i as f32) / 200.0).exp() * (i as f32 * 0.3).sin();
+            p[20_000 + i] = x;
+            p[68_000 + i] = x;
+        }
+        assert_eq!(rl_transients(), 1);
+        // SAFETY: one hit was found.
+        let at = unsafe { *(rl_transients_ptr() as *const u32) };
+        assert!((at as i64 - 20_000).abs() < 48, "{at}");
+
+        // A tempo map goes to the engine, and off again.
+        // SAFETY: room for two points and one meter.
+        let m = unsafe { std::slice::from_raw_parts_mut(rl_tempo_map_ptr(2, 1) as *mut f64, 8) };
+        m.copy_from_slice(&[0.0, 120.0, 1.0, 8.0, 90.0, 0.0, 2.0, 3.0]);
+        assert_eq!(rl_tempo_map(2, 1, 0.0), 0);
+        rl_process(128);
+        rl_tempo_map_ptr(0, 0);
+        assert_eq!(rl_tempo_map(0, 0, 0.0), 0);
+        rl_process(128);
     }
 }

@@ -199,4 +199,21 @@ assert.equal(t.dropped, 0);
   assert.ok(peak > 0.1, `all six devices keep it sounding: ${peak}`);
 }
 
+// A tempo map: the metronome clicks where it says (120 bpm for a bar, then 60).
+{
+  const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 4, clipsPerTrack: 4 } });
+  q.port.onmessage({ data: { type: 'tempomap', points: [[0, 120, 0], [4, 60, 0]], meters: [[0, 4]], offset: 0 } });
+  q.port.onmessage({ data: { type: 'metronome', on: true } });
+  q.port.onmessage({ data: { type: 'play' } });
+  const o = [[new Float32Array(128), new Float32Array(128)]];
+  const heard = new Float32Array(48000 * 4);
+  for (let f = 0; f < heard.length; f += 128) { q.process([], o); heard.set(o[0][0], f); }
+  const loud = (at) => heard.subarray(at, at + 200).reduce((m, x) => Math.max(m, Math.abs(x)), 0) > 0.1;
+  for (const at of [0, 24000, 48000, 72000, 96000, 144000]) assert.ok(loud(at), `a click at ${at}`);
+  assert.ok(!loud(120000), 'none where 120 bpm would have put one');
+  // Off again: back to the steady grid.
+  q.port.onmessage({ data: { type: 'tempomap', points: [], meters: [], offset: 0 } });
+  q.process([], o);
+}
+
 console.log('worklet: ok');

@@ -15,6 +15,8 @@ const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFi
 const pct = (v) => `${Math.round(v * 100)}%`;
 const sendText = (g) => (g <= 0 ? '-inf' : dbText(L.toDb(g)));
 
+const WARP_NAMES = { beats: 'Beats', tones: 'Tones', complex: 'Complex', repitch: 'Re-Pitch' };
+
 // Delay times, in beats of the song's tempo, as note lengths.
 export const DELAY_TIMES = [
   [0.25, '1/16'], [0.5, '1/8'], [0.75, '1/8 dotted'], [1, '1/4'], [1.5, '1/4 dotted'],
@@ -237,6 +239,35 @@ export function createDevices({ root, song, engine, change, ui }) {
     const buttons = h('div', 'dev-buttons');
     buttons.append(detect, follow);
     row.append(buttons);
+    // Warp mode (Ableton's): Beats slices at the hits, Tones and Complex keep the pitch,
+    // Re-Pitch is varispeed. Beats' envelope fades each slice.
+    const mode = L.warpMode(c.warp);
+    const modeBox = h('label', 'param');
+    modeBox.append(h('small', null, 'Mode'));
+    const mb = h('button', 'wave', WARP_NAMES[mode]);
+    mb.dataset.warpMode = mode;
+    mb.title = 'Warp mode: Beats (drums, loops), Tones (one voice), Complex (whole mixes), Re-Pitch (like a tape). Click for the next';
+    mb.onclick = (e) => {
+      e.stopPropagation();
+      const next = L.WARP_MODES[(L.WARP_MODES.indexOf(mode) + 1) % L.WARP_MODES.length];
+      change('Warp mode', (w) => L.setWarp(w, c.id, { mode: next }));
+    };
+    modeBox.append(mb);
+    row.append(modeBox);
+    if (mode === 'beats') {
+      row.append(param('Envelope', {
+        get: () => c.warp.envelope ?? 100, set: () => {}, commit: (v) => change('Transient envelope', (w) => L.setWarp(w, c.id, { envelope: Math.round(v) })),
+        min: 0, max: 100, step: 1, reset: 100, show: (v) => `${Math.round(v)}`,
+      }));
+    }
+    const n = c.warp.markers?.length || 0;
+    const clear = h('button', 'dev-btn', n ? `Clear ${n} marker${n > 1 ? 's' : ''}` : 'No markers');
+    clear.title = 'Warp markers: double-click the waveform (or a transient) to add one, drag its handle to stretch, Delete to remove; Alt+I adds one at the playhead';
+    clear.disabled = !n;
+    clear.onclick = (e) => { e.stopPropagation(); change('Clear warp markers', (w) => L.setWarp(w, c.id, { markers: [] })); };
+    const more = h('div', 'dev-buttons');
+    more.append(clear);
+    row.append(more);
     d.append(row);
     return d;
   }

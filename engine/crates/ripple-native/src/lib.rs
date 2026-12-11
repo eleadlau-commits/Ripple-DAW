@@ -568,6 +568,14 @@ pub enum Msg {
         beats: u32,
         offset: f64,
     },
+    /// The tempo as it changes: points (beat, bpm, ramp 0|1) and meters (bar, beats a bar),
+    /// bar one at `offset` frames; no points takes the map off.
+    Tempomap {
+        offset: f64,
+        points: Vec<[f64; 3]>,
+        #[serde(default)]
+        meters: Vec<[f64; 2]>,
+    },
     Metronome {
         on: bool,
     },
@@ -935,6 +943,22 @@ impl Backend {
                 beats,
                 offset: frames(offset),
             }),
+            Msg::Tempomap {
+                offset,
+                points,
+                meters,
+            } => {
+                let map = (!points.is_empty()).then(|| {
+                    let pts: Vec<(f64, f64, bool)> =
+                        points.iter().map(|p| (p[0], p[1], p[2] != 0.0)).collect();
+                    let ms: Vec<(u32, u32)> = meters
+                        .iter()
+                        .map(|m| (m[0].max(0.0) as u32, m[1].max(1.0) as u32))
+                        .collect();
+                    Arc::new(ripple_engine::TempoMap::new(frames(offset), &pts, &ms))
+                });
+                self.send(Command::SetTempoMap(map))
+            }
             Msg::Metronome { on } => self.send(Command::SetMetronome(on)),
             Msg::Countin { frames: f } => self.send(Command::SetCountIn(frames(f))),
             Msg::Fx {

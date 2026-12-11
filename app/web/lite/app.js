@@ -4,7 +4,7 @@ import { EngineLink, RATE } from './engine.js';
 import { NativeLink, isNative } from './native.js';
 import { Song } from './song.js';
 import { Timeline } from './timeline.js';
-import { View, RULER_H, LOOP_H, SECTION_Y, snap, barBeat, clock, grab, boxed, beatSeconds, barSeconds } from './view.js';
+import { View, RULER_H, LOOP_H, SECTION_Y, TEMPO_H, WARP_H, snap, barBeat, clock, grab, boxed, gridUnit, tempoRange, tempoY, tempoAtY } from './view.js';
 import { Commands } from './commands.js';
 import { knob, dbText, panText } from './knob.js';
 import { createDevices } from './devices.js';
@@ -43,6 +43,8 @@ const ui = {
   auto: false, autoKeys: new Map(), // automation mode, and which parameter each lane shows
   takeGroups: [], takeLanes: [], // loop recordings' takes; the tracks showing them: [{ lane, groups }]
   takeSel: null, // a range selected on a take lane: { lane, group, take (index), from, to }
+  tempoLane: false, tempoSel: null, tempoHot: null, // the tempo lane, its selected and hovered change (index; 0 the first tempo)
+  warpSel: null, warpHot: null, // a warp marker selected or under the pointer: { clip, i }
 };
 const selectOnly = (id) => { ui.sel = new Set(id ? [id] : []); };
 
@@ -61,9 +63,11 @@ song.onChange(() => {
   for (const l of ui.lanes) if (!ui.tracks[l]) ui.lanes.delete(l);
   const ids = new Set(ui.clips.map((c) => c.id));
   for (const id of ui.sel) if (!ids.has(id)) ui.sel.delete(id);
+  if (ui.warpSel && !ui.clips.find((c) => c.id === ui.warpSel.clip)?.warp?.markers?.[ui.warpSel.i]) ui.warpSel = null;
+  if (ui.tempoSel != null && ui.tempoSel >= L.tempoPoints(song.room).length) ui.tempoSel = null;
   const loop = song.loop();
   $('loop').classList.toggle('on', loop.on);
-  if (ui.countIn) engine.countIn(Math.round(ui.countIn * barSeconds(song.tempo()) * RATE));
+  if (ui.countIn) engine.countIn(Math.round(ui.countIn * L.barLength(L.tempoMapOf(song.room), engine.position() / RATE) * RATE));
   if (document.activeElement !== $('title')) $('title').value = song.room?.title || '';
   if (document.activeElement !== $('bpm')) $('bpm').value = song.tempo().bpm;
   document.title = `${song.dirty ? '• ' : ''}${song.room?.title || 'Untitled'} · Ripple Workspace`;
@@ -156,7 +160,7 @@ function closeRoll() {
 async function newMidiClip(lane = ui.lane, t = engine.position() / RATE) {
   const tempo = song.tempo();
   const at = snap(t, tempo, view.pps, ui.gridPx);
-  const len = barSeconds(tempo);
+  const len = L.barLength(L.tempoMap(tempo), Math.max(0, at));
   const made = await change('New MIDI clip', (w, r) => {
     if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
     return L.addMidiClip(w, r, { lane, at: Math.max(0, at), len });
@@ -439,7 +443,8 @@ function timelineKey(pos, tempo, loop, sections) {
   return [
     // The position only matters while a take grows behind it; the playhead is its own layer.
     view.scrollX, view.scrollY, view.pps, view.width, view.height, devicePixelRatio, ui.recording ? pos : 0,
-    tempo.bpm, tempo.beats, tempo.startOffset, ui.gridPx, ui.lane, ui.recording, ui.auto,
+    JSON.stringify(tempo), ui.gridPx, ui.lane, ui.recording, ui.auto, ui.tempoLane, ui.tempoSel, ui.tempoHot,
+    ui.warpSel ? `${ui.warpSel.clip}:${ui.warpSel.i}` : '', ui.warpHot ? `${ui.warpHot.clip}:${ui.warpHot.i}` : '',
     ui.autoHot?.lane, ui.autoHot?.point, [...ui.sel].join(), [...ui.armed].join(),
     loop.on, loop.start, loop.end, sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
     ui.takeSel ? JSON.stringify(ui.takeSel) : '',
@@ -450,8 +455,8 @@ let lastClips = null, lastTracks = null;
 function frame() {
   const pos = engine.position() / RATE;
   if (ui.playing && !ui.drag) view.follow(pos);
-  const tempo = song.tempo();
   const d = ui.drag;
+  const tempo = d?.kind === 'tempo' && d.moved ? d.tempo : song.tempo();
   const loop = song.loop();
   const sections = L.sectionsOf(song.room);
   const key = timelineKey(pos, tempo, loop, sections);
@@ -467,6 +472,8 @@ function frame() {
     armed: ui.armed, recording: ui.recording, loop: d?.kind === 'loop' ? d.loop : loop,
     box: d?.kind === 'box' && d.moved ? d.box : null,
     takes: ui.takeLanes, takeSel: ui.takeSel,
+    tempoLane: ui.tempoLane ? { points: L.tempoPoints({ tempo }), sel: ui.tempoSel, hot: ui.tempoHot } : null,
+    warp: { hits: (c) => song.hitsNow(c.media), sel: ui.warpSel, hot: ui.warpHot, hitPps: HIT_PPS },
     sections: d?.kind === 'section' && d.moved ? sections.map((m) => (m.id === d.id ? { ...m, t: d.t } : m)).sort((a, b) => a.t - b.t) : sections,
     auto: ui.auto ? {
       key: autoKey,
@@ -625,6 +632,189 @@ function renameSection(m) {
   input.onblur = () => done(true);
 }
 
+// ---- The tempo lane: tempo changes (steps and ramps) and time signatures ----
+
+const HIT_PPS = 120; // transients show from this zoom (pixels a second) on
+const inTempoLane = (y) => ui.tempoLane && y >= RULER_H && y < RULER_H + TEMPO_H;
+function setTempoLane(on) {
+  ui.tempoLane = on;
+  view.head = on ? TEMPO_H : 0;
+  document.querySelector('.heads-top').style.height = `${RULER_H + view.head}px`;
+  document.querySelector('.heads-top').classList.toggle('tempo', on);
+  $('head-rows').style.top = `${RULER_H + view.head}px`;
+  if (!on) ui.tempoSel = null;
+  timeline.dirty = true;
+}
+// The tempo change under (x, y) in the lane (its index), or null.
+function tempoPointAt(x, y, pts = L.tempoPoints(song.room)) {
+  const r = tempoRange(pts);
+  let best = null, bd = 8;
+  pts.forEach((p, i) => { const dd = Math.hypot(view.x(p.t) - x, tempoY(p.bpm, r) - y); if (dd < bd) { bd = dd; best = i; } });
+  return best;
+}
+const round16 = (b) => Math.round(b * 16) / 16;
+const clampBpm = (v) => Math.max(20, Math.min(999, v));
+// A press in the tempo lane: drag a change (up and down its tempo, along its beat), or move
+// the playhead.
+function startTempo(x, y, e) {
+  ui.warpSel = null;
+  const tempo = song.tempo();
+  const pts = L.tempoPoints({ tempo });
+  const i = tempoPointAt(x, y, pts);
+  ui.tempoSel = i;
+  if (i == null) {
+    ui.drag = { kind: 'tempo-click', x0: x, y0: y, moved: false, update: () => {}, finish: () => {}, click: () => seek(snapped(view.time(x), e)) };
+    return;
+  }
+  const r = tempoRange(pts);
+  const tm = L.tempoMap(tempo);
+  const p = pts[i];
+  const lo = i > 1 ? pts[i - 1].b + 1 / 16 : 1 / 16, hi = i + 1 < pts.length ? pts[i + 1].b - 1 / 16 : Infinity;
+  const d = { kind: 'tempo', x0: x, y0: y, moved: false, i, b: p.b, bpm: p.bpm, tempo };
+  d.update = (x2, y2, ev) => {
+    const fine = ev.shiftKey ? 10 : 1;
+    d.bpm = clampBpm(Math.round(tempoAtY(y2, r) * fine) / fine);
+    if (i > 0) d.b = Math.min(hi, Math.max(lo, round16(L.beatAt(tm, snapped(view.time(x2), ev)))));
+    const t = structuredClone(tempo);
+    if (i === 0) t.bpm = d.bpm;
+    else t.points[i - 1] = { ...t.points[i - 1], b: d.b, bpm: d.bpm };
+    d.tempo = L.tempoOf({ tempo: t });
+  };
+  d.finish = () => change('Move tempo change', (w, rid) => L.moveTempoPoint(w, rid, i, { b: i > 0 ? d.b : undefined, bpm: d.bpm }));
+  ui.drag = d;
+}
+// A double-click in the tempo lane: on a change, it ramps to the next (or steps again); on the
+// time signatures' row, a time signature for that bar; elsewhere, a new change there.
+function tempoDouble(x, y, e) {
+  const pts = L.tempoPoints(song.room);
+  const i = tempoPointAt(x, y, pts);
+  if (i != null) {
+    if (i + 1 >= pts.length) return toast('The last tempo stays: add a change after it to ramp to');
+    return change(pts[i].ramp ? 'Tempo step' : 'Tempo ramp', (w, r) => L.setTempoRamp(w, r, i, !pts[i].ramp));
+  }
+  const tm = L.tempoMapOf(song.room);
+  const t = snapped(view.time(x), e);
+  if (y > RULER_H + TEMPO_H - 16) return editTimeSig(L.barAt(tm, Math.max(0, L.beatAt(tm, t) + 1e-6)).bar);
+  const b = round16(Math.max(0, L.beatAt(tm, t)));
+  const bpm = clampBpm(Math.round(tempoAtY(y, tempoRange(pts))));
+  addTempoChange(b, bpm);
+}
+async function addTempoChange(b, bpm) {
+  await change('Tempo change', (w, r) => L.addTempoPoint(w, r, b, bpm));
+  ui.tempoSel = L.tempoPoints(song.room).findIndex((p) => Math.abs(p.b - b) < 1e-6);
+  if (ui.tempoSel < 0) ui.tempoSel = null;
+}
+// Types a time signature (beats a bar, or "3/4") for bar `bar` (0 is bar one); empty removes it.
+function editTimeSig(bar) {
+  const tm = L.tempoMapOf(song.room);
+  const input = document.createElement('input');
+  input.className = 'section-name time-sig';
+  input.value = `${L.barAt(tm, L.barBeatOf(tm, bar)).beats}/4`;
+  input.title = `Time signature from bar ${bar + 1} (beats a bar); empty to remove a change`;
+  input.style.left = `${Math.max(0, view.x(L.timeAt(tm, L.barBeatOf(tm, bar)))) + 2}px`;
+  input.style.top = `${RULER_H + TEMPO_H - 20}px`;
+  input.style.height = '18px';
+  $('stage').append(input);
+  input.focus();
+  input.select();
+  const done = (keep) => {
+    input.onblur = null;
+    input.remove();
+    if (!keep) return;
+    const beats = parseInt(input.value, 10);
+    if (Number.isFinite(beats) && beats >= 1) change('Time signature', (w, r) => L.setTimeSig(w, r, bar + 1, Math.min(16, beats)));
+    else if (bar > 0) change('Remove time signature', (w, r) => L.removeTimeSig(w, r, bar + 1));
+  };
+  input.onkeydown = (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') done(true); if (ev.key === 'Escape') done(false); };
+  input.onblur = () => done(true);
+}
+
+// ---- Warp markers ----
+
+// The warp handle under (x, y): a marker's handle { clip, i } or a transient's tick { clip, s }
+// in the strip at the top of an audio clip's waveform, or null.
+function warpAt(x, y) {
+  const lane = view.lane(y);
+  const top = view.y(lane) + 18;
+  if (y < top || y > top + WARP_H) return null;
+  const c = ui.clips.findLast((k) => !k.midi && k.map && k.lane === lane && x >= view.x(k.at) && x <= view.x(k.at + k.len));
+  if (!c) return null;
+  const xOf = (src) => view.x(c.at + L.clipOffset(c, src) - c.offset);
+  if (c.warp.on) {
+    const i = (c.warp.markers || []).findIndex((m) => Math.abs(xOf(m.s) - x) <= 5);
+    if (i >= 0) return { clip: c, i };
+  }
+  if (view.pps < HIT_PPS) return null;
+  const hits = song.hitsNow(c.media) || [];
+  let best = null, bd = 4;
+  for (const s of hits) { const dd = Math.abs(xOf(s) - x); if (dd < bd) { bd = dd; best = s; } }
+  return best == null ? null : { clip: c, s: best };
+}
+// Drags a warp marker (one on a transient is made as the drag starts): the audio between its
+// neighbours stretches to where it lands, on the grid.
+function startWarp(g, x, y, e) {
+  const c = g.clip;
+  selectOnly(c.id);
+  selectLane(c.lane);
+  roll.blur();
+  const item = M.itemOf(song.world, c.id);
+  // Worked out on a copy: a marker on a transient (and the clip's first, with one on its start).
+  const scratch = { items: [structuredClone(item)], rooms: [structuredClone(song.room)], links: [], comments: [] };
+  const made = g.i == null;
+  const i = made ? L.addWarpMarker(scratch, c.id, g.s) : g.i;
+  const pre = scratch.items[0];
+  const w = L.warpOf(pre);
+  const beat0 = L.clipOf(pre, song.room).beat0;
+  const tm = L.tempoMapOf(song.room);
+  const ms = w.markers;
+  const lo = i > 0 ? ms[i - 1].b + 1 / 64 : -Infinity, hi = i + 1 < ms.length ? ms[i + 1].b - 1 / 64 : Infinity;
+  ui.warpSel = { clip: c.id, i };
+  const d = { kind: 'warp', x0: x, y0: y, moved: false, b: ms[i].b };
+  d.update = (x2, _y, ev) => { d.b = Math.min(hi, Math.max(lo, L.beatAt(tm, snapped(view.time(x2), ev)) - beat0)); };
+  d.preview = (clips) => clips.map((k) => (k.id === c.id ? L.clipOf({ ...pre, ...L.rewarp(pre, L.movedMarkers(w, i, d.b)) }, song.room) || k : k));
+  d.finish = () => change(made ? 'Add warp marker' : 'Move warp marker', (wd) => {
+    const at = made ? L.addWarpMarker(wd, c.id, g.s) : i;
+    L.moveWarpMarker(wd, c.id, at, d.b);
+  });
+  d.click = () => { if (made) addWarpAt(c, x); };
+  ui.drag = d;
+}
+// A warp marker on clip c at pixel x (on the transient there, if one is within a few pixels).
+async function addWarpAt(c, x) {
+  const near = view.pps >= HIT_PPS ? warpAt(x, view.y(c.lane) + 20) : null;
+  const s = near?.s ?? L.clipSource(c, c.offset + (view.time(x) - c.at));
+  if (s <= 0 || s >= c.raw) return;
+  let i = null;
+  await change('Add warp marker', (w) => { i = L.addWarpMarker(w, c.id, s); });
+  selectOnly(c.id);
+  if (i != null) ui.warpSel = { clip: c.id, i };
+}
+// The selected audio clip (or the one under the playhead on the selected track).
+function warpClip() {
+  const t = now();
+  return ui.clips.find((c) => !c.midi && ui.sel.has(c.id)) || ui.clips.find((c) => !c.midi && c.lane === ui.lane && t > c.at && t < c.at + c.len) || null;
+}
+// Moves the selected warp marker by `dir` grid steps (beats at this zoom; Shift: a bar).
+function nudgeWarp(dir, e) {
+  const c = ui.clips.find((k) => k.id === ui.warpSel.clip);
+  const m = c?.warp.markers?.[ui.warpSel.i];
+  if (!m) return;
+  const tm = L.tempoMapOf(song.room);
+  const t = c.at + L.clipOffset(c, m.s) - c.offset;
+  const unit = gridUnit(song.tempo(), view.pps, t, ui.gridPx);
+  const step = e?.shiftKey ? L.barAt(tm, L.beatAt(tm, t)).beats : unit.beats ?? 1;
+  const i = ui.warpSel.i;
+  change('Move warp marker', (w) => L.moveWarpMarker(w, c.id, i, m.b + dir * step));
+}
+function selectWarp(dir) {
+  const c = warpClip();
+  const ms = c?.warp.markers || [];
+  if (!ms.length) return toast('No warp markers on this clip: double-click its waveform, or Alt+I');
+  const cur = ui.warpSel?.clip === c.id ? ui.warpSel.i : dir > 0 ? -1 : ms.length;
+  ui.warpSel = { clip: c.id, i: Math.max(0, Math.min(ms.length - 1, cur + dir)) };
+  selectOnly(c.id);
+}
+
 // ---- Automation ----
 
 const autoKey = (lane) => ui.autoKeys.get(lane) || 'gain';
@@ -641,7 +831,7 @@ window.addEventListener('ripple:show-automation', (e) => {
 // a clip's header band, and on a point or line even inside it (the band itself moves clips).
 function autoLane(x, y) {
   const lane = view.lane(y);
-  if (!ui.auto || y < RULER_H || lane >= ui.tracks.length || view.takeAt(y)) return null;
+  if (!ui.auto || y < view.tracksTop || lane >= ui.tracks.length || view.takeAt(y)) return null;
   if (y - view.y(lane) >= 18) return lane;
   const key = autoKey(lane);
   return grabAuto(ui.tracks[lane].automation[key] || [], view, lane, key, x, y) ? lane : null;
@@ -784,6 +974,12 @@ ink.addEventListener('pointerdown', (e) => {
     seek(snapped(view.time(x), e));
     return;
   }
+  if (inTempoLane(y)) return startTempo(x, y, e);
+  ui.tempoSel = null;
+  // A warp marker's handle, or a transient's tick, at the top of an audio clip's waveform.
+  const wg = !ui.auto && warpAt(x, y);
+  if (wg) return startWarp(wg, x, y, e);
+  ui.warpSel = null;
   // A take lane: select a range on that take.
   const tk = view.takeAt(y);
   if (tk) return startTakeSel(tk, x, y, e);
@@ -819,6 +1015,7 @@ ink.addEventListener('dblclick', (e) => {
     return addSection(snapped(view.time(x), e));
   }
   if (y < RULER_H) return;
+  if (inTempoLane(y)) return tempoDouble(x, y, e);
   if (autoLane(x, y) != null) {
     // Double-click on a point removes it (not one the double-click's own first click just added).
     if (performance.now() - (ui.autoAdded || -1e9) < 700) return;
@@ -829,6 +1026,8 @@ ink.addEventListener('dblclick', (e) => {
   }
   const g = grab(ui.clips, view, x, y);
   if (g?.clip.midi) return openRoll(g.clip.id);
+  // On an audio clip's waveform: a warp marker there (on a transient, when one is close).
+  if (g && g.part === 'body' && y - view.y(g.clip.lane) > 18) return addWarpAt(g.clip, x);
   if (g) return;
   const lane = view.lane(y);
   if (ui.tracks[lane]?.instrument) newMidiClip(lane, view.time(x));
@@ -846,9 +1045,20 @@ ink.addEventListener('pointermove', (e) => {
     return;
   }
   ui.autoHot = null;
+  if (!d && inTempoLane(y)) {
+    ui.tempoHot = tempoPointAt(x, y);
+    ink.style.cursor = ui.tempoHot != null ? 'move' : 'crosshair';
+    return;
+  }
+  ui.tempoHot = null;
+  if (!d) {
+    const wg = !ui.auto && warpAt(x, y);
+    ui.warpHot = wg && wg.i != null ? { clip: wg.clip.id, i: wg.i } : null;
+    if (wg) { ink.style.cursor = 'ew-resize'; return; }
+  }
   if (!d) {
     // Show what a press would grab.
-    const g = y >= RULER_H ? grab(ui.clips, view, x, y) : null;
+    const g = y >= view.tracksTop ? grab(ui.clips, view, x, y) : null;
     ink.style.cursor = y < LOOP_H ? 'ew-resize' : y >= SECTION_Y && y < RULER_H ? (sectionMark(x) ? 'ew-resize' : 'pointer') : g ? CURSORS[g.part] : 'default';
     return;
   }
@@ -1022,8 +1232,9 @@ async function endRecording() {
   const played = midi.stopRecording(from, to);
   const lanes = [...ui.armed].filter((l) => ui.tracks[l]?.instrument);
   if (played.length && lanes.length && to > from) {
-    const beat = beatSeconds(song.tempo());
-    const notes = played.map((n) => ({ p: n.p, t: n.t / beat, d: n.d / beat, v: n.v }));
+    // Played in seconds; notes are in beats of the tempo map from the clip's start.
+    const tm = L.tempoMapOf(song.room), b0 = L.beatAt(tm, from);
+    const notes = played.map((n) => { const b = L.beatAt(tm, from + n.t) - b0; return { p: n.p, t: b, d: L.beatAt(tm, from + n.t + n.d) - b0 - b, v: n.v }; });
     const made = await change('Record MIDI', (w, r) => lanes.map((lane) => L.addMidiClip(w, r, { lane, at: from, len: to - from, name: 'Recorded', notes })));
     if (made?.length) { ui.sel = new Set(made.map((c) => c.id)); toast(`Recorded ${played.length} notes`); }
   }
@@ -1166,8 +1377,8 @@ const selected = () => ui.clips.filter((c) => ui.sel.has(c.id));
 const hasSel = () => ui.sel.size > 0;
 const now = () => engine.position() / RATE;
 function nudge(dir, e) {
-  const tempo = song.tempo();
-  const step = e?.shiftKey ? barSeconds(tempo) : beatSeconds(tempo);
+  const tm = L.tempoMapOf(song.room);
+  const step = e?.shiftKey ? L.barLength(tm, now()) : L.beatLength(tm, now());
   const cs = selected();
   if (cs.length) {
     const dt = Math.max(dir * step, -Math.min(...cs.map((c) => c.at)));
@@ -1235,10 +1446,10 @@ function toggleLoop() {
 // Sets the loop around the selected clips, or the 4 bars from the playhead.
 function loopSelection() {
   const cs = selected();
-  const tempo = song.tempo();
-  const bar = barSeconds(tempo);
-  const start = cs.length ? Math.min(...cs.map((c) => c.at)) : tempo.startOffset + Math.max(0, Math.floor((now() - tempo.startOffset) / bar)) * bar;
-  const end = cs.length ? Math.max(...cs.map((c) => c.at + c.len)) : start + 4 * barSeconds(tempo);
+  const tm = L.tempoMapOf(song.room);
+  const bar = L.barAt(tm, Math.max(0, L.beatAt(tm, now())));
+  const start = cs.length ? Math.min(...cs.map((c) => c.at)) : Math.max(0, L.timeAt(tm, bar.b0));
+  const end = cs.length ? Math.max(...cs.map((c) => c.at + c.len)) : L.timeAt(tm, L.barBeatOf(tm, bar.bar + 4));
   change('Set loop', (w, r) => L.setLoop(w, r, { start, end, on: true }));
 }
 
@@ -1250,7 +1461,7 @@ function setMetronome(on) {
 
 function setCountIn(bars) {
   ui.countIn = bars;
-  engine.countIn(Math.round(bars * barSeconds(song.tempo()) * RATE));
+  engine.countIn(Math.round(bars * L.barLength(L.tempoMapOf(song.room), now()) * RATE));
   $('countin').textContent = bars ? `${bars} bar${bars > 1 ? 's' : ''}` : 'No count-in';
   $('countin').classList.toggle('on', bars > 0);
 }
@@ -1295,7 +1506,7 @@ add({
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
 add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Delete clips', (w) => { for (const id of ids) L.removeClip(w, id); }); } });
-add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); ui.takeSel = null; } });
+add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); ui.takeSel = null; ui.warpSel = null; ui.tempoSel = null; } });
 add({ id: 'select-all', name: 'Select every clip', keys: ['Ctrl+A'], run: () => { ui.sel = new Set(ui.clips.map((c) => c.id)); } });
 add({ id: 'group', name: 'Group the selected tracks', keys: ['Ctrl+G'], run: groupSelected });
 add({ id: 'ungroup', name: 'Ungroup', keys: ['Ctrl+Shift+G'], run: ungroupSelected });
@@ -1341,6 +1552,68 @@ add({ id: 'warp', name: 'Warp on or off (selected audio clips)', keys: ['Ctrl+Al
   toast(on ? 'Warp on: follows the song tempo' : 'Warp off');
 } });
 add({ id: 'comp', name: 'Compressor on or off (selected track)', keys: ['Ctrl+Alt+C'], run: () => toggleFx('comp', 'Compressor on/off') });
+// Tempo map and warping.
+add({ id: 'tempo-lane', name: 'Tempo lane: show or hide the song\'s tempo changes and time signatures', keys: ['Alt+T'], run: () => setTempoLane(!ui.tempoLane) });
+add({
+  id: 'tempo-change', name: 'Tempo: add a change at the playhead (double-click the tempo lane)', keys: ['Alt+Shift+T'],
+  run: () => {
+    const tm = L.tempoMapOf(song.room);
+    const b = round16(Math.max(0, L.beatAt(tm, snap(now(), song.tempo(), view.pps, ui.gridPx))));
+    if (!ui.tempoLane) setTempoLane(true);
+    addTempoChange(b, Math.round(L.bpmAt(tm, L.timeAt(tm, b)) * 100) / 100);
+  },
+});
+add({
+  id: 'tempo-ramp', name: 'Tempo: ramp from the selected change to the next, or step (double-click a change)', keys: ['Alt+R'],
+  when: () => ui.tempoSel != null,
+  run: () => { const p = L.tempoPoints(song.room)[ui.tempoSel], i = ui.tempoSel; if (p) change(p.ramp ? 'Tempo step' : 'Tempo ramp', (w, r) => L.setTempoRamp(w, r, i, !p.ramp)); },
+});
+add({
+  id: 'time-sig', name: 'Time signature from the playhead\'s bar…',
+  run: () => { const tm = L.tempoMapOf(song.room); if (!ui.tempoLane) setTempoLane(true); editTimeSig(L.barAt(tm, Math.max(0, L.beatAt(tm, now()) + 1e-6)).bar); },
+});
+add({ id: 'tempo-up', name: 'Tempo: the selected change up 1 bpm (Shift: 0.1)', keys: ['ArrowUp', 'Shift+ArrowUp'], when: () => ui.tempoSel != null, run: () => stepTempo(lastKey?.shiftKey ? 0.1 : 1) });
+add({ id: 'tempo-down', name: 'Tempo: the selected change down 1 bpm (Shift: 0.1)', keys: ['ArrowDown', 'Shift+ArrowDown'], when: () => ui.tempoSel != null, run: () => stepTempo(lastKey?.shiftKey ? -0.1 : -1) });
+add({ id: 'tempo-left', name: 'Tempo: the selected change a beat earlier', keys: ['ArrowLeft'], when: () => ui.tempoSel > 0, run: () => moveTempoSel(-1) });
+add({ id: 'tempo-right', name: 'Tempo: the selected change a beat later', keys: ['ArrowRight'], when: () => ui.tempoSel > 0, run: () => moveTempoSel(1) });
+add({ id: 'tempo-delete', name: 'Tempo: delete the selected change', keys: ['Delete', 'Backspace'], when: () => ui.tempoSel > 0, run: () => { const i = ui.tempoSel; ui.tempoSel = null; change('Delete tempo change', (w, r) => L.removeTempoPoint(w, r, i)); } });
+add({
+  id: 'warp-marker', name: 'Warp marker at the playhead (selected audio clip)', keys: ['Alt+I'], when: () => !!warpClip(),
+  run: async () => {
+    const c = warpClip();
+    const t = now();
+    if (t <= c.at || t >= c.at + c.len) return toast('Put the playhead inside the clip to add a warp marker there');
+    const s = L.clipSource(c, c.offset + (t - c.at));
+    let i = null;
+    await change('Add warp marker', (w) => { i = L.addWarpMarker(w, c.id, s); });
+    selectOnly(c.id);
+    if (i != null) ui.warpSel = { clip: c.id, i };
+  },
+});
+add({ id: 'warp-prev', name: 'Select the previous warp marker', keys: ['Alt+ArrowLeft'], when: () => !!warpClip(), run: () => selectWarp(-1) });
+add({ id: 'warp-next', name: 'Select the next warp marker', keys: ['Alt+ArrowRight'], when: () => !!warpClip(), run: () => selectWarp(1) });
+add({ id: 'warp-left', name: 'Move the selected warp marker a grid step earlier (Shift: a bar)', keys: ['ArrowLeft', 'Shift+ArrowLeft'], when: () => !!ui.warpSel, run: () => nudgeWarp(-1, lastKey) });
+add({ id: 'warp-right', name: 'Move the selected warp marker a grid step later (Shift: a bar)', keys: ['ArrowRight', 'Shift+ArrowRight'], when: () => !!ui.warpSel, run: () => nudgeWarp(1, lastKey) });
+add({ id: 'warp-delete', name: 'Delete the selected warp marker', keys: ['Delete', 'Backspace'], when: () => !!ui.warpSel, run: () => { const { clip, i } = ui.warpSel; ui.warpSel = null; change('Delete warp marker', (w) => L.removeWarpMarker(w, clip, i)); } });
+add({
+  id: 'warp-mode', name: 'Warp mode: Beats, Tones, Complex or Re-Pitch (selected audio clips, the next one)',
+  when: () => ui.clips.some((c) => !c.midi && ui.sel.has(c.id)),
+  run: () => {
+    const cs = ui.clips.filter((c) => !c.midi && ui.sel.has(c.id));
+    const next = L.WARP_MODES[(L.WARP_MODES.indexOf(L.warpMode(cs[0].warp)) + 1) % L.WARP_MODES.length];
+    change('Warp mode', (w) => cs.forEach((c) => L.setWarp(w, c.id, { mode: next })));
+    toast(`Warp mode: ${next}`);
+  },
+});
+function stepTempo(dbpm) {
+  const p = L.tempoPoints(song.room)[ui.tempoSel], i = ui.tempoSel;
+  if (p) change('Tempo', (w, r) => L.moveTempoPoint(w, r, i, { bpm: clampBpm(Math.round((p.bpm + dbpm) * 100) / 100) }));
+}
+function moveTempoSel(dir) {
+  const p = L.tempoPoints(song.room)[ui.tempoSel], i = ui.tempoSel;
+  if (p) change('Move tempo change', (w, r) => L.moveTempoPoint(w, r, i, { b: p.b + dir }));
+}
+
 // The piano roll's own commands, in the palette while it is open (its keys work while it has focus).
 for (const c of roll.commands) add({ id: `roll-${c.id}`, name: `Piano roll: ${c.name}`, hint: c.keys[0], when: () => !!roll.id && (!c.when || c.when()), run: () => roll.run(c.id) });
 
@@ -1356,6 +1629,7 @@ document.addEventListener('keydown', (e) => {
 document.addEventListener('keyup', (e) => { if (midi.key(e, false)) e.preventDefault(); });
 
 $('play').onclick = playStop;
+$('tempo-lane-btn').onclick = () => commands.run('tempo-lane');
 $('rec').onclick = () => commands.run('record');
 $('loop').onclick = () => commands.run('loop');
 $('metro').onclick = () => commands.run('metronome');
