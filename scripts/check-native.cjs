@@ -440,6 +440,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.evaluate(() => { window.__sent.length = 0; if (ripple.ui.playing) ripple.commands.run('play'); });
     await page.evaluate(() => ripple.commands.run('midi-clock-out'));
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.clockOut?.join() === 'Synth' && m.link === false));
+    const undos0 = await page.evaluate(() => ripple.song.undos.length);
     await page.evaluate(() => ripple.commands.run('midi-clock-in'));
     await page.evaluate(() => {
       const t0 = 5e9;
@@ -450,16 +451,28 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     });
     await page.waitForFunction(() => Math.abs(ripple.song.tempo().bpm - 100) < 0.5, null, { timeout: 5000 });
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'play'), null, { timeout: 5000 });
+    // M18: the clock goes on with the engine's heard beat 10 ms behind it: the phase lock nudges
+    // the transport forward by about 480 frames, and following has left no undo steps.
+    await page.evaluate(() => {
+      const t0 = 5e9;
+      for (let i = 96; i < 192; i++) window.__ripple({ type: 'midiclock', device: 'Drum machine', data: [0xF8], t: t0 + i * 25e6, beat: i / 24 - 0.01 * (100 / 60) });
+    });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'nudge' && Math.abs(m.frames - 480) < 30), null, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => ripple.song.undos.length), undos0, 'following MIDI clock adds no undo steps');
     await page.evaluate(() => window.__ripple({ type: 'midiclock', device: 'Drum machine', data: [0xFC], t: 9e9 }));
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'stop'), null, { timeout: 5000 });
     await page.evaluate(() => { ripple.commands.run('midi-clock-in'); ripple.commands.run('midi-clock-out'); window.__sent.length = 0; window.__linkPeers = 2; });
+    assert.equal(await page.evaluate(() => ripple.song.undos.length), undos0 + 1, 'one step back when following stops');
+    assert.match(await page.evaluate(() => ripple.song.undos.at(-1).label), /MIDI clock/);
     await page.evaluate(() => ripple.commands.run('link'));
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'linktempo' && Math.abs(m.bpm - 100) < 0.5) && window.__sent.some((m) => m.type === 'sync' && m.link === true));
     await page.waitForFunction(() => document.getElementById('link-btn').textContent === 'Link 2', null, { timeout: 5000 });
     await page.evaluate(() => window.__ripple({ type: 'link', bpm: 133 }));
     await page.waitForFunction(() => ripple.song.tempo().bpm === 133, null, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => ripple.song.undos.length), undos0 + 1, 'Link adds no undo steps while on');
     await page.evaluate(() => ripple.commands.run('link'));
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.link === false));
+    assert.equal(await page.evaluate(() => ripple.song.undos.length), undos0 + 2);
 
     // Audio: the header shows the latency; the dialog changes the buffer size.
     await page.waitForFunction(() => document.querySelector('#audio').textContent === '6.1 ms');
@@ -467,6 +480,12 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.selectOption('#audio-buffer', '64');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'buffer' && m.frames === 64));
     await page.waitForFunction(() => document.querySelector('#audio').textContent === '4.7 ms');
+    // Sync settings in the same box: the clock-out delay and Link's quantum go to the app.
+    await page.fill('#sync-delay', '-4.5');
+    await page.dispatchEvent('#sync-delay', 'change');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.clockDelay === -4.5));
+    await page.selectOption('#link-quantum', '8');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.quantum === 8));
     await page.click('#audio-close');
 
     assert.deepEqual(errors, []);

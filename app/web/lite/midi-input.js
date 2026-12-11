@@ -148,10 +148,11 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
   async function connect() {
     if (nativeMidi()) { syncTargets(); return null; }
     if (access || !navigator.requestMIDIAccess) return access;
+    // With SysEx where allowed (a Launchpad is put into programmer mode by SysEx), else without.
     try {
-      access = await navigator.requestMIDIAccess();
+      access = await navigator.requestMIDIAccess({ sysex: true });
     } catch {
-      return null;
+      try { access = await navigator.requestMIDIAccess(); } catch { return null; }
     }
     const listen = () => {
       let n = 0;
@@ -217,7 +218,10 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
   function send(device, data) {
     if (!access) return false;
     for (const out of access.outputs.values()) {
-      if ((out.name || out.id) === device) { out.send(data); return true; }
+      if ((out.name || out.id) === device) {
+        try { out.send(data); } catch { return false; } // SysEx without the permission
+        return true;
+      }
     }
     return false;
   }

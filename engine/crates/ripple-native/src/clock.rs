@@ -9,12 +9,15 @@
 //! callbacks' clock, and sending to every MIDI output the page chose ([`MidiOut`]). The audio
 //! thread is never involved.
 //!
+//! **Sync delay** (Live's MIDI clock "Sync Delay"), in ms from the settings: positive sends the
+//! clock later, negative earlier, to line the gear up with what is heard.
+//!
 //! Clock in is read on the page (`midiclock.js`), from the messages the app's MIDI inputs pass
 //! on (`midi::State`), so the browser's Web MIDI follows it the same way.
 
 use crate::audio;
 use ripple_engine::{Status, SAMPLE_RATE};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -85,12 +88,12 @@ impl ClockOut {
 
 /// Where the transport is heard now, in beats, and whether it rolls: the engine's beat at its
 /// last block, moved on by the time since that block's callback began and held back by the
-/// output's latency.
+/// output's latency (and the sync delay: `late_ns` is both, and may be negative).
 pub fn beat_now(
     status: &Status,
     clock: &audio::ClockPoint,
     now_ns: u64,
-    out_latency_ns: u64,
+    late_ns: i64,
 ) -> (bool, f64) {
     let (at, beat, bpm) = status.beat();
     let playing = status.playing() && clock.rolling;
@@ -99,7 +102,7 @@ pub fn beat_now(
     }
     // The block the status describes ends at `at`; the callback began at `clock.ns` on
     // timeline frame `clock.position`.
-    let since = now_ns as f64 - clock.ns as f64 - out_latency_ns as f64;
+    let since = now_ns as f64 - clock.ns as f64 - late_ns as f64;
     let heard = clock.position as f64 + since * SAMPLE_RATE as f64 / 1e9;
     let frames_per_beat = 60.0 * SAMPLE_RATE as f64 / bpm.max(1.0);
     (true, beat + (heard - at as f64) / frames_per_beat)
@@ -110,12 +113,22 @@ pub trait MidiOut: Send {
     fn send(&mut self, msg: &[u8]);
 }
 
-/// Sends the clock until `stop` is set: about once a millisecond, while `on` is set.
+/// The sync delay in µs from the page's ms, kept to ±500 ms.
+pub fn delay_us(ms: f64) -> i64 {
+    if !ms.is_finite() {
+        return 0;
+    }
+    (ms.clamp(-500.0, 500.0) * 1000.0).round() as i64
+}
+
+/// Sends the clock until `stop` is set: about once a millisecond, while `on` is set, `delay`
+/// µs late ([`delay_us`]).
 pub fn run(
     status: Arc<Status>,
     shared: Arc<audio::Shared>,
     out: Arc<Mutex<dyn MidiOut>>,
     on: Arc<AtomicBool>,
+    delay: Arc<AtomicI64>,
     stop: Arc<AtomicBool>,
 ) {
     let mut clock = ClockOut::default();
@@ -129,8 +142,9 @@ pub fn run(
         let Some(point) = shared.clock.read() else {
             continue;
         };
-        let latency = shared.out_latency_ns.load(Ordering::Relaxed);
-        let (playing, beat) = beat_now(&status, &point, audio::now_ns(), latency);
+        let late = shared.out_latency_ns.load(Ordering::Relaxed) as i64
+            + delay.load(Ordering::Relaxed) * 1000;
+        let (playing, beat) = beat_now(&status, &point, audio::now_ns(), late);
         msgs.clear();
         clock.advance(playing, beat, &mut msgs);
         if msgs.is_empty() {
@@ -223,5 +237,11 @@ mod tests {
         // Heard 10 ms later through the output's latency: that much earlier.
         let (_, late) = beat_now(&status, &point, now, 10_000_000);
         assert!((beat - late - 0.02).abs() < 1e-6);
+        // A sync delay of -5 ms sends the clock 5 ms early: 0.01 beat ahead.
+        let (_, early) = beat_now(&status, &point, now, -5_000_000);
+        assert!((early - beat - 0.01).abs() < 1e-6);
+        assert_eq!(delay_us(-5.0), -5000);
+        assert_eq!(delay_us(9999.0), 500_000);
+        assert_eq!(delay_us(f64::NAN), 0);
     }
 }

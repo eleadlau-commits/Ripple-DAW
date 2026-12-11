@@ -11,8 +11,15 @@
 //! on 224.76.78.75:20808); the measurement responder and initiator (ping/pong, median of the
 //! offsets); session election and merging (the older session wins); timelines by beat origin;
 //! start/stop by timestamp; founding a fresh session when the last peer goes. What it leaves
-//! out: IPv6 gateways, several interfaces, LinkAudio, and phase: tempo and start/stop follow
-//! the session, the beat grid's phase does not (the transport starts where it is).
+//! out: IPv6 gateways, several interfaces and LinkAudio.
+//!
+//! **Phase** ([`PhaseLock`]), as Live's: the beat grid lines up with the session's at a quantum
+//! of 1, 2, 4 or 8 beats (the bar, usually). With peers, the transport is moved into phase when
+//! it starts (at once: the start jumps into the bar where the session is) and kept there while
+//! it plays with small nudges ([`ripple_engine::Command::NudgePhase`], a millisecond a block).
+//! Alone, the session's timeline follows the transport instead, so a newcomer lines up with us.
+//! Times are the app's own clock ([`crate::audio::now_ns`]), the one the audio callbacks
+//! stamp, so the session's beat and the engine's heard beat are read at the same instant.
 //!
 //! The protocol's state is [`Core`], driven with explicit times and returning the datagrams to
 //! send, so the tests run two peers without a network. [`Link`] runs it on a thread.
@@ -24,7 +31,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const GROUP: Ipv4Addr = Ipv4Addr::new(224, 76, 78, 75);
 pub const PORT: u16 = 20808;
@@ -368,6 +375,32 @@ struct Measurement {
     deadline: i64,
 }
 
+/// Where `beats` falls in a bar of `quantum` beats: 0 up to `quantum`.
+pub fn phase(beats: f64, quantum: f64) -> f64 {
+    beats.rem_euclid(quantum.max(1e-9))
+}
+
+/// How far (in beats) to move a transport at `app` beats so its phase at `quantum` matches a
+/// session at `session` beats: the nearer way, from -quantum/2 up to quantum/2.
+pub fn phase_offset(session: f64, app: f64, quantum: f64) -> f64 {
+    let q = quantum.max(1e-9);
+    let d = (session - app).rem_euclid(q);
+    if d >= q / 2.0 {
+        d - q
+    } else {
+        d
+    }
+}
+
+/// The quanta Live offers for Link; anything else becomes 4.
+pub fn quantum_of(q: f64) -> f64 {
+    if [1.0, 2.0, 4.0, 8.0].contains(&q) {
+        q
+    } else {
+        4.0
+    }
+}
+
 /// One Link peer's state. Times are this host's µs; ghost = host + `intercept`.
 pub struct Core {
     pub node: Id,
@@ -429,6 +462,30 @@ impl Core {
     }
     pub fn bye(&self) -> Vec<u8> {
         discovery(BYEBYE, self.node, None)
+    }
+
+    /// The session's beat at host time `now` (beats, not µbeats).
+    pub fn beats_at(&self, now: i64) -> f64 {
+        self.timeline.beats(self.ghost(now)) as f64 / 1e6
+    }
+
+    /// Alone in the session: moves its timeline (forward, by less than a quantum) so its phase
+    /// at `quantum` is the app's at `app` beats now. The beat origin only grows, as the
+    /// timeline's priority wants.
+    pub fn align_to(&mut self, app: f64, quantum: f64, now: i64) {
+        let g = self.ghost(now);
+        let at = self.timeline.beats(g);
+        let ahead = (app - at as f64 / 1e6).rem_euclid(quantum.max(1e-9));
+        let by = (ahead * 1e6).round() as i64;
+        if by == 0 || by == (quantum * 1e6).round() as i64 {
+            return;
+        }
+        self.timeline = Timeline {
+            tempo: self.timeline.tempo,
+            beat_origin: at.max(self.timeline.beat_origin) + by,
+            time_origin: g,
+        };
+        self.changed = true;
     }
 
     /// The app's tempo changed.
@@ -677,9 +734,75 @@ impl Core {
     }
 }
 
+/// Keeps the transport in phase with the session ([`Core`]) at a quantum. Pure: driven with
+/// the engine's heard beat and tempo, it returns the nudges (frames) to send.
+#[derive(Debug, Clone)]
+pub struct PhaseLock {
+    pub quantum: f64,
+    /// No nudge before this host time (µs): the last one is still being applied.
+    hold_until: i64,
+    playing: bool,
+}
+
+/// Errors under this many frames (0.25 ms) are left alone.
+const PHASE_DEADBAND: f64 = 12.0;
+/// A nudge settles in the engine and comes back in its beat within this long (µs).
+const PHASE_SETTLE: i64 = 60_000;
+
+impl Default for PhaseLock {
+    fn default() -> Self {
+        Self {
+            quantum: 4.0,
+            hold_until: i64::MIN,
+            playing: false,
+        }
+    }
+}
+
+impl PhaseLock {
+    /// One look at host time `now`: `app` is the engine's heard beat and its bpm while the
+    /// transport rolls (`None` when stopped). Returns the frames to nudge it by (0 for none).
+    pub fn step(&mut self, core: &mut Core, now: i64, app: Option<(f64, f64)>) -> i64 {
+        let Some((beat, bpm)) = app else {
+            self.playing = false;
+            return 0;
+        };
+        let started = !self.playing;
+        self.playing = true;
+        if core.peers() == 0 {
+            // Alone: the session follows us.
+            core.align_to(beat, self.quantum, now);
+            return 0;
+        }
+        if !started && now < self.hold_until {
+            return 0;
+        }
+        let mut off = phase_offset(core.beats_at(now), beat, self.quantum);
+        if started && off < 0.0 {
+            // On start, into the bar rather than back before the top.
+            off += self.quantum;
+        }
+        let frames = off * 60.0 * ripple_engine::SAMPLE_RATE as f64 / bpm.max(1.0);
+        if frames.abs() < PHASE_DEADBAND {
+            return 0;
+        }
+        // Small nudges go 48 frames a block: wait for them to land before looking again.
+        let steps = (frames.abs() / 48.0).min(40.0);
+        self.hold_until = now + PHASE_SETTLE + (steps * 128.0 / 48.0 * 1000.0) as i64;
+        frames.round() as i64
+    }
+}
+
 /// What the page sees, and asks for.
 #[derive(Default)]
 struct Shared {
+    quantum: f64,
+    /// Frames of phase nudge for the engine, taken by [`Link::take_nudge`].
+    nudge: i64,
+    /// The session's phase at the quantum, and the transport's distance from it (ms), for the
+    /// page.
+    phase: f64,
+    off_ms: f64,
     tempo: Option<f64>,
     bpm: f64,
     peers: usize,
@@ -690,17 +813,22 @@ struct Shared {
 /// Link on its own thread, following the engine's transport ([`Status::playing`]).
 pub struct Link {
     status: Arc<Status>,
+    audio: Option<Arc<crate::audio::Shared>>,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Link {
-    pub fn new(status: Arc<Status>) -> Self {
+    /// Link for the engine whose transport `status` reports; with `audio` (the callbacks'
+    /// clock) it keeps the phase too.
+    pub fn new(status: Arc<Status>, audio: Option<Arc<crate::audio::Shared>>) -> Self {
         Self {
             status,
+            audio,
             shared: Arc::new(Mutex::new(Shared {
                 bpm: 120.0,
+                quantum: 4.0,
                 ..Default::default()
             })),
             stop: Arc::new(AtomicBool::new(false)),
@@ -727,10 +855,11 @@ impl Link {
         }
         self.stop = Arc::new(AtomicBool::new(false));
         let (status, shared, stop) = (self.status.clone(), self.shared.clone(), self.stop.clone());
+        let audio = self.audio.clone();
         self.thread = std::thread::Builder::new()
             .name("link".into())
             .spawn(move || {
-                if let Err(e) = run(status, shared.clone(), stop) {
+                if let Err(e) = run(status, audio, shared.clone(), stop) {
                     if let Ok(mut s) = shared.lock() {
                         s.error = Some(e.to_string());
                     }
@@ -751,6 +880,21 @@ impl Link {
         }
     }
 
+    /// The quantum the beat lines up at (1, 2, 4 or 8 beats).
+    pub fn set_quantum(&mut self, q: f64) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.quantum = quantum_of(q);
+        }
+    }
+
+    /// Frames to nudge the transport by since last asked ([`PhaseLock`]).
+    pub fn take_nudge(&self) -> i64 {
+        self.shared
+            .lock()
+            .map(|mut s| std::mem::take(&mut s.nudge))
+            .unwrap_or(0)
+    }
+
     /// What moved since last asked, for the page: `{ type: 'link', bpm?, playing? }`.
     pub fn take_events(&self) -> Vec<Value> {
         self.shared
@@ -763,7 +907,8 @@ impl Link {
         let s = self.shared.lock();
         match s {
             Ok(s) => {
-                json!({ "enabled": self.enabled(), "peers": s.peers, "bpm": s.bpm, "error": s.error })
+                json!({ "enabled": self.enabled(), "peers": s.peers, "bpm": s.bpm, "error": s.error,
+                    "quantum": s.quantum, "phase": s.phase, "offMs": s.off_ms })
             }
             Err(_) => json!({ "enabled": self.enabled() }),
         }
@@ -805,6 +950,7 @@ fn listener() -> std::io::Result<UdpSocket> {
 
 fn run(
     status: Arc<Status>,
+    audio: Option<Arc<crate::audio::Shared>>,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
@@ -817,8 +963,10 @@ fn run(
     measure.set_read_timeout(Some(Duration::from_millis(1)))?;
     let endpoint = SocketAddrV4::new(local_ip(), measure.local_addr()?.port());
 
-    let epoch = Instant::now();
-    let now = || epoch.elapsed().as_micros() as i64 + 1_000_000;
+    // The app's clock, which the audio callbacks stamp too (see the module's notes on phase).
+    let now = || crate::audio::now_ns() as i64 / 1000 + 1_000_000;
+    let mut lock = PhaseLock::default();
+    let mut next_look = 0;
     let bpm = shared
         .lock()
         .map(|s| s.tempo.unwrap_or(s.bpm))
@@ -849,6 +997,27 @@ fn run(
                 core.set_playing(p, now());
             }
         }
+        // The phase, every 5 ms.
+        let mut nudge = 0;
+        let t = now();
+        if t >= next_look {
+            next_look = t + 5_000;
+            lock.quantum = shared.lock().map(|s| s.quantum).unwrap_or(4.0);
+            let app = audio.as_ref().and_then(|a| {
+                let point = a.clock.read()?;
+                let late = a.out_latency_ns.load(Ordering::Relaxed) as i64;
+                let (rolling, beat) =
+                    crate::clock::beat_now(&status, &point, crate::audio::now_ns(), late);
+                rolling.then(|| (beat, status.beat().2))
+            });
+            nudge = lock.step(&mut core, t, app);
+            if let Ok(mut s) = shared.lock() {
+                s.phase = phase(core.beats_at(t), lock.quantum);
+                s.off_ms = app.map_or(0.0, |(b, bpm)| {
+                    phase_offset(core.beats_at(t), b, lock.quantum) * 60_000.0 / bpm.max(1.0)
+                });
+            }
+        }
         core.tick(now(), &mut out);
         for o in out.drain(..) {
             let _ = match o {
@@ -858,6 +1027,7 @@ fn run(
             };
         }
         if let Ok(mut s) = shared.lock() {
+            s.nudge += nudge;
             s.bpm = core.bpm();
             s.peers = core.peers();
             for e in core.events.drain(..) {
@@ -1047,6 +1217,66 @@ mod tests {
     }
 
     #[test]
+    fn phase_offsets_take_the_nearer_way() {
+        assert_eq!(phase(9.5, 4.0), 1.5);
+        assert_eq!(phase(-0.5, 4.0), 3.5);
+        assert_eq!(phase_offset(5.0, 4.5, 4.0), 0.5);
+        assert_eq!(phase_offset(4.0, 7.5, 4.0), 0.5, "a bar apart is in phase");
+        assert_eq!(phase_offset(4.5, 5.0, 4.0), -0.5);
+        assert_eq!(phase_offset(1.0, 0.0, 1.0), 0.0);
+        assert_eq!(quantum_of(8.0), 8.0);
+        assert_eq!(quantum_of(3.0), 4.0);
+    }
+
+    #[test]
+    fn two_cores_agree_on_phase_and_their_transports_line_up() {
+        let ep = |p| match addr(p) {
+            SocketAddr::V4(a) => Some(a),
+            _ => None,
+        };
+        let skew = 7_000_000;
+        let fpb = 24_000.0; // 120 bpm
+                            // App a plays from beat 0 at 10.3 s, alone: the session takes its phase.
+        let mut a = Core::new([1; 8], 120.0, 10_000_000, ep(1));
+        let mut lock_a = PhaseLock::default();
+        let a_beat = |t: i64| (t - 10_300_000) as f64 / 500_000.0;
+        let t0 = 12_000_000;
+        assert_eq!(lock_a.step(&mut a, t0, Some((a_beat(t0), 120.0))), 0);
+        assert!(phase_offset(a.beats_at(t0), a_beat(t0), 4.0).abs() < 1e-6);
+        // b (its clock 7 s behind) joins.
+        let mut b = Core::new([0; 8], 120.0, t0 - skew, ep(2));
+        run_two(&mut a, &mut b, t0, t0 + 2_000_000);
+        assert_eq!(b.session, a.session);
+        let t = t0 + 2_000_000;
+        for q in [1.0, 2.0, 4.0, 8.0] {
+            let d = phase_offset(a.beats_at(t), b.beats_at(t - skew), q);
+            assert!(d.abs() * 500.0 < 1.0, "quantum {q}: {} ms apart", d * 500.0);
+        }
+        // b's transport starts at its beat 0 now, out of phase; its lock moves it in phase at
+        // once and keeps it there (each nudge lands as the engine applies it).
+        let mut lock_b = PhaseLock::default();
+        let start = t;
+        let mut moved = 0.0;
+        let b_beat = |t: i64, moved: f64| (t - start) as f64 / 500_000.0 + moved;
+        let mut nudges = 0;
+        for k in 0..400 {
+            let now = start + k * 5_000;
+            let n = lock_b.step(&mut b, now - skew, Some((b_beat(now, moved), 120.0)));
+            if n != 0 {
+                nudges += 1;
+                moved += n as f64 / fpb;
+            }
+            if k == 0 {
+                assert!(n > 0, "on start it jumps forward into the bar");
+            }
+        }
+        let now = start + 400 * 5_000;
+        let off_ms = phase_offset(a_beat(now), b_beat(now, moved), 4.0) * 500.0;
+        assert!(off_ms.abs() < 1.0, "the two transports {off_ms} ms apart");
+        assert_eq!(nudges, 1, "in phase after the start: nothing more to do");
+    }
+
+    #[test]
     fn peers_time_out_and_alive_is_paced() {
         let mut a = Core::new([1; 8], 120.0, 0, None);
         let mut out = Vec::new();
@@ -1092,7 +1322,7 @@ mod tests {
     fn two_links_on_this_computer() {
         let engine = |bpm: f64| {
             let (e, c) = ripple_engine::new(ripple_engine::Config::default());
-            let mut l = Link::new(c.status().clone());
+            let mut l = Link::new(c.status().clone(), None);
             l.set_tempo(bpm);
             (l, (e, c))
         };

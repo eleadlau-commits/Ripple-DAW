@@ -718,6 +718,16 @@ pub extern "C" fn rl_count_in(frames: f64) -> i32 {
     with(|st| send(st, Command::SetCountIn(frames.max(0.0) as u64)))
 }
 
+/// Moves the playing transport by `frames` (negative: back) to bring its beat in phase with an
+/// outside clock ([`Command::NudgePhase`]).
+#[no_mangle]
+pub extern "C" fn rl_nudge_phase(frames: f64) -> i32 {
+    if !frames.is_finite() {
+        return 0;
+    }
+    with(|st| send(st, Command::NudgePhase(frames.round() as i64)))
+}
+
 /// Count-in frames still to play (0 once the transport rolls).
 #[no_mangle]
 pub extern "C" fn rl_counting() -> f64 {

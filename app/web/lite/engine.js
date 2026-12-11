@@ -381,6 +381,8 @@ export class EngineLink {
   }
   metronome(on) { this.send({ type: 'metronome', on }); }
   countIn(frames) { this.send({ type: 'countin', frames }); }
+  // Moves the playing transport by `frames` to bring its beat in phase with MIDI clock in.
+  nudgePhase(frames) { if (Number.isFinite(frames) && frames) this.send({ type: 'nudge', frames: Math.round(frames) }); }
   master(gain) { this.send({ type: 'master', gain }); }
   // The master chain (masterOf(room)); sent only when it changes.
   // ctx: as devices takes it (which of its devices' parameters are automated).

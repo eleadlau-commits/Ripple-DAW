@@ -854,6 +854,56 @@ export class Song {
     this.sync();
   }
 
+  // A tempo from outside (MIDI clock in, Ableton Link), as Live follows one: applied live and
+  // never an undo step while it follows (a clock moves it every few beats, and each step would
+  // push real edits out of the history). `label` names the step endFollow leaves.
+  // While recording the tempo is held, not refused (the takes keep the beat they are played
+  // to; the phase lock carries the beat meanwhile) and lands once recording stops (see
+  // releaseFollow). Returns whether the song now has that tempo.
+  followTempo(bpm, label = 'Tempo (sync)') {
+    if (!this.roomId || !(bpm > 0)) return false;
+    const was = this.tempo();
+    if (Math.abs(was.bpm - bpm) < 0.005 && !was.points?.length) { this.followHeld = null; return true; }
+    if (this.tempoLocked?.()) { this.followHeld = { bpm, label }; return false; }
+    this.followHeld = null;
+    this.settle();
+    this.following ||= { label, bpm: was.bpm };
+    L.setTempo(this.world, this.roomId, { bpm: Math.round(bpm * 1000) / 1000 });
+    this.dirty = true;
+    this.liveEmit ||= setTimeout(() => { this.liveEmit = 0; this.emit(); }, LIVE_EMIT_MS);
+    // The tempo now (the playhead keeps its beat); the clips that moved with their beats soon.
+    this.sendTiming(this.tempo());
+    this.syncSoon();
+    return true;
+  }
+
+  // A tempo held while recording, applied now that recording stopped; true if there was one.
+  releaseFollow() {
+    const h = this.followHeld;
+    if (!h || this.tempoLocked?.()) return false;
+    return this.followTempo(h.bpm, h.label);
+  }
+
+  // Following stopped (the clock or Link switched off): one undo step back to the tempo the
+  // song had when following began, or none if it ends where it began. The step keeps every
+  // edit made meanwhile: it is the song as it is, at the old tempo.
+  endFollow() {
+    const f = this.following;
+    this.following = null;
+    this.followHeld = null;
+    if (!f || !this.roomId || Math.abs(this.tempo().bpm - f.bpm) < 0.005) return false;
+    this.settle();
+    const now = this.snapshot();
+    L.setTempo(this.world, this.roomId, { bpm: f.bpm });
+    const before = this.snapshot();
+    this.restore(now);
+    this.undos.push({ label: f.label, state: before });
+    if (this.undos.length > UNDO_LIMIT) this.undos.shift();
+    this.redos = [];
+    this.emit();
+    return true;
+  }
+
   // Makes a change to the song as one undoable step.
   async change(label, fn) {
     this.settle();

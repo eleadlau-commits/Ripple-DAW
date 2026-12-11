@@ -104,6 +104,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'sessionseed': w.rl_session_seed(m.seed); break;
       case 'metronome': w.rl_metronome(m.on ? 1 : 0); break;
       case 'countin': w.rl_count_in(m.frames); break;
+      case 'nudge': w.rl_nudge_phase(m.frames); break;
       case 'fx': applyTrackFx(w, m.track, m); break;
       case 'devices': applyDevices(w, m.track, m); break;
       case 'returns': applyReturns(w, m.list); break;

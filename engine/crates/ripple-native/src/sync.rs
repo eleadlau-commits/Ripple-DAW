@@ -9,12 +9,14 @@ use crate::link::Link;
 use crate::midi::MidiOutputs;
 use ripple_engine::Status;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct Sync {
     pub outputs: Arc<Mutex<MidiOutputs>>,
     clock_on: Arc<AtomicBool>,
+    /// MIDI clock out's sync delay, µs ([`clock::delay_us`]).
+    clock_delay: Arc<AtomicI64>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     pub link: Link,
@@ -25,23 +27,26 @@ impl Sync {
     pub fn start(status: Arc<Status>, shared: Arc<audio::Shared>, outputs: MidiOutputs) -> Self {
         let outputs = Arc::new(Mutex::new(outputs));
         let clock_on = Arc::new(AtomicBool::new(false));
+        let clock_delay = Arc::new(AtomicI64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let out: Arc<Mutex<dyn clock::MidiOut>> = outputs.clone();
             let (on, stop) = (clock_on.clone(), stop.clone());
             let status = status.clone();
             let shared = shared.clone();
+            let delay = clock_delay.clone();
             std::thread::Builder::new()
                 .name("midi clock".into())
-                .spawn(move || clock::run(status, shared, out, on, stop))
+                .spawn(move || clock::run(status, shared, out, on, delay, stop))
                 .ok()
         };
         Self {
             outputs,
             clock_on,
+            clock_delay,
             stop,
             thread,
-            link: Link::new(status),
+            link: Link::new(status, Some(shared)),
         }
     }
 
@@ -77,6 +82,13 @@ impl Sync {
                         o.set_clock(names);
                     }
                 }
+                if let Some(ms) = v["clockDelay"].as_f64() {
+                    self.clock_delay
+                        .store(clock::delay_us(ms), Ordering::Relaxed);
+                }
+                if let Some(q) = v["quantum"].as_f64() {
+                    self.link.set_quantum(q);
+                }
                 if let Some(on) = v["link"].as_bool() {
                     self.link.set_enabled(on);
                 }
@@ -99,6 +111,12 @@ impl Sync {
         }
     }
 
+    /// Frames to nudge the transport by to keep Link's phase ([`crate::link::PhaseLock`]), for
+    /// the engine (`Command::NudgePhase`); 0 for none.
+    pub fn take_nudge(&self) -> i64 {
+        self.link.take_nudge()
+    }
+
     /// Link's news for the page (`{ type: 'link', bpm?, playing? }`).
     pub fn take_events(&self) -> Vec<Value> {
         self.link.take_events()
@@ -111,7 +129,12 @@ impl Sync {
             .lock()
             .map(|o| o.names().to_vec())
             .unwrap_or_default();
-        json!({ "outputs": names, "clock": self.clock_on.load(Ordering::Relaxed), "link": self.link.status() })
+        json!({
+            "outputs": names,
+            "clock": self.clock_on.load(Ordering::Relaxed),
+            "clockDelay": self.clock_delay.load(Ordering::Relaxed) as f64 / 1000.0,
+            "link": self.link.status(),
+        })
     }
 }
 
@@ -180,6 +203,11 @@ mod tests {
         // Off: no more.
         assert!(sync.handle(&json!({ "type": "sync", "clockOut": [] })));
         assert_eq!(sync.status()["clock"], false);
+        // The sync delay and Link's quantum, in the status.
+        assert!(sync.handle(&json!({ "type": "sync", "clockDelay": -3.5, "quantum": 8 })));
+        assert_eq!(sync.status()["clockDelay"], -3.5);
+        assert_eq!(sync.status()["link"]["quantum"], 8.0);
+        assert_eq!(sync.take_nudge(), 0);
         // Link's tempo before it is on, and its state for the page.
         assert!(sync.handle(&json!({ "type": "linktempo", "bpm": 128.0 })));
         assert_eq!(sync.status()["link"]["enabled"], false);

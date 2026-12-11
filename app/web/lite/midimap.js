@@ -273,6 +273,7 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
     handle,
     key,
     refresh,
+    control, // how controls are read and moved (the surfaces' encoders move devices with it)
     setOn,
     toggle: () => setOn(!st.on),
     get on() { return st.on; },
