@@ -291,14 +291,10 @@ fn heavy_engine(block: usize) -> (ripple_engine::Engine, ripple_engine::Controll
     (engine, ctl)
 }
 
-#[test]
-fn multicore_under_load_at_64_frames_keeps_its_deadlines() {
-    if cfg!(debug_assertions) {
-        println!("multicore load: release builds only (cargo test --release)");
-        return;
-    }
-    let _one = sim::exclusive();
+/// Three tries of four seconds of 64-frame callbacks on the heavy engine; the best.
+fn load_run(ahead: bool) -> sim::Report {
     let workers = ripple_engine::pool::default_workers();
+    ripple_native::audio::set_anticipative(ahead);
     let mut best: Option<sim::Report> = None;
     for run in 0..3 {
         let (engine, mut ctl) = heavy_engine(64);
@@ -315,10 +311,12 @@ fn multicore_under_load_at_64_frames_keeps_its_deadlines() {
         dev.run_until(SAMPLE_RATE as u64 * 4, || {
             ctl.collect();
         });
-        let (_e, _cap, r) = dev.stop();
+        let (e, _cap, r) = dev.stop();
+        let ahead_stats = e.ahead_stats();
         println!(
-            "multicore load, run {run}: {} callbacks, {} over their deadline ({:.3}%; {} took longer than a period, {} woke late); \
-             mean {:.0} us, p99 {:.0} us, worst {:.0} us of a {:.0} us period (load {:.0}%), {workers} workers",
+            "multicore load{}, run {run}: {} callbacks, {} over their deadline ({:.3}%; {} took longer than a period, {} woke late); \
+             mean {:.0} us, p99 {:.0} us, worst {:.0} us of a {:.0} us period (load {:.0}%), {workers} workers; {:.1} tracks ahead a block",
+            if ahead { " (anticipative)" } else { "" },
             r.callbacks,
             r.overruns,
             r.overrun_rate() * 100.0,
@@ -328,8 +326,12 @@ fn multicore_under_load_at_64_frames_keeps_its_deadlines() {
             r.p99_us,
             r.worst_us,
             r.period_us,
-            r.load() * 100.0
+            r.load() * 100.0,
+            ahead_stats.tracks as f64 / r.callbacks.max(1) as f64,
         );
+        if ahead {
+            assert!(ahead_stats.tracks > 0, "tracks went ahead");
+        }
         if best.as_ref().is_none_or(|b| r.overruns < b.overruns) {
             best = Some(r);
         }
@@ -337,7 +339,24 @@ fn multicore_under_load_at_64_frames_keeps_its_deadlines() {
             break;
         }
     }
-    let r = best.unwrap();
+    ripple_native::audio::set_anticipative(true);
+    best.unwrap()
+}
+
+#[test]
+fn multicore_under_load_at_64_frames_keeps_its_deadlines() {
+    if cfg!(debug_assertions) {
+        println!("multicore load: release builds only (cargo test --release)");
+        return;
+    }
+    let _one = sim::exclusive();
+    // Without anticipative processing, for the comparison; then as the app runs.
+    let live = load_run(false);
+    let r = load_run(true);
+    println!(
+        "multicore load: mean {:.0} -> {:.0} us, p99 {:.0} -> {:.0} us, overruns {} -> {} (without -> with tracks ahead)",
+        live.mean_us, r.mean_us, live.p99_us, r.p99_us, live.overruns, r.overruns
+    );
     // A shared CI runner is not a tuned studio PC (no MMCSS, other jobs on its cores): the bound
     // is generous, and the numbers above are the report. On a real machine expect none.
     assert!(

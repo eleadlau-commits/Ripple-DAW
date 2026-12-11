@@ -48,8 +48,10 @@ mod simd;
 pub mod splitter;
 pub use clock::{Follow, FollowAction, Quant};
 pub use session::{NextView, PlayingView, SessionClip, SessionView, SlotEntry, SlotInfo, SCENES};
+pub mod ahead;
 pub mod autowarp;
 pub mod params;
+pub mod parchains;
 pub mod pool;
 pub mod pvoc;
 pub mod roar;
@@ -620,6 +622,11 @@ pub trait Plugin: Send {
     /// [`Command::LatencyChanged`]: keep it a plain getter.
     fn latency(&self) -> u32 {
         0
+    }
+    /// It must run inside the audio callback (a plug-in in another process, whose waits are
+    /// timed against the callback): its track is never rendered ahead ([`ahead`]).
+    fn live_only(&self) -> bool {
+        false
     }
 }
 
@@ -2835,7 +2842,10 @@ pub struct Engine {
     returned: rtrb::Producer<Garbage>,
     status: Arc<Status>,
     tracks: Vec<Track>,
-    routing: routing::Routing,
+    /// Boxed: the tracks rendered ahead read it between callbacks ([`ahead`]).
+    routing: Box<routing::Routing>,
+    /// Anticipative processing: tracks rendered a block ahead on the workers.
+    ahead: Box<ahead::Ahead>,
     /// Each thread's working room (the audio thread's first, then each worker's).
     scratch: Vec<Scratch>,
     /// Each track's sound and send source as it leaves the track: one shared by every track
@@ -3024,7 +3034,12 @@ pub fn new(config: Config) -> (Engine, Controller) {
         returned: ret_tx,
         status: status.clone(),
         tracks,
-        routing: routing::Routing::new(config.tracks, config.returns, config.max_block),
+        routing: Box::new(routing::Routing::new(
+            config.tracks,
+            config.returns,
+            config.max_block,
+        )),
+        ahead: Box::new(ahead::Ahead::new(all)),
         scratch: (0..=workers)
             .map(|_| Scratch::new(config.max_block))
             .collect(),
@@ -3259,6 +3274,124 @@ impl Engine {
         self.process_with_input(Input::NONE, left, right);
     }
 
+    /// Turns anticipative processing on or off ([`ahead`]): with workers, the tracks nothing
+    /// live reaches are rendered a block ahead between callbacks. For a live audio device
+    /// (whose callbacks keep one length), not for offline renders. The mix is bit for bit the
+    /// same; a command to a track is heard a block later while it is ahead.
+    pub fn set_anticipative(&mut self, on: bool) {
+        self.ahead_settle();
+        if self.ahead.pending {
+            // Not heard: the playhead stays put, so the tracks go on from their state.
+            self.ahead.stats.missed += 1;
+            self.ahead.clear_ready();
+        }
+        self.ahead.on = on;
+    }
+
+    /// How anticipative processing has gone so far.
+    pub fn ahead_stats(&self) -> ahead::AheadStats {
+        self.ahead.stats
+    }
+
+    /// Waits for the tracks the workers are rendering ahead (rendering the ones they haven't
+    /// reached on this thread).
+    fn ahead_settle(&mut self) {
+        if let Some(p) = &self.pool {
+            p.finish();
+        }
+        self.ahead.batch.view = None;
+    }
+
+    /// After a callback of `n` frames: hands the next block's tracks that nothing live reaches
+    /// to the workers, if the next callback is predictably one block ([`ahead::one_block`]).
+    fn ahead_launch(&mut self, n: usize) {
+        if self.ahead.pending {
+            // Rendered for a block that never came (a callback of no frames): lost.
+            self.ahead.stats.missed += 1;
+            self.ahead.clear_ready();
+        }
+        let Some(pool) = self.pool.as_ref() else {
+            return;
+        };
+        let rolling = self.playing && self.counting == 0;
+        if !self.ahead.on
+            || self.lanes.len() <= 1
+            || !rolling
+            || self.swapping > 0
+            || !ahead::one_block(
+                n,
+                self.config.max_block,
+                self.position,
+                self.loop_range,
+                self.nudge,
+                self.retime_at.as_ref().map(|r| r.0),
+            )
+            || self.commands.peek().is_ok_and(ahead::reshapes)
+        {
+            return;
+        }
+        let nt = self.config.tracks;
+        let clock = self.clock;
+        let a = &mut *self.ahead;
+        let mut count = 0;
+        for (ti, t) in self.tracks.iter().enumerate().take(nt) {
+            if a.untouched(ti, clock) && ahead_eligible(t, &self.routing, ti) {
+                a.batch.list[count] = ti;
+                count += 1;
+                a.ready[ti] = true;
+            }
+        }
+        a.batch.count = count;
+        if count == 0 {
+            return;
+        }
+        let from = self.position;
+        let transport = self.transport_at(true, from);
+        let a = &mut *self.ahead;
+        let b = &mut *a.batch;
+        b.n = n;
+        b.from = from;
+        b.transport = transport;
+        b.beat = match self.tempo_map {
+            None => self.tempo.beat,
+            Some(_) => 60.0 * SAMPLE_RATE as f64 / transport.bpm,
+        };
+        b.tempo = self.tempo;
+        b.map = self
+            .tempo_map
+            .as_deref()
+            .map_or(std::ptr::null(), |m| m as *const TempoMap);
+        b.clock = clock;
+        b.nt = nt;
+        b.returns = self.config.returns;
+        b.status = Arc::as_ptr(&self.status);
+        b.jobs = Some(Jobs {
+            tracks: self.tracks.as_mut_ptr(),
+            lanes: self.lanes.as_mut_ptr(),
+            pending: self.pending.as_mut_ptr(),
+            scratch: self.scratch.as_mut_ptr(),
+            all: self
+                .tracks
+                .len()
+                .min(self.lanes.len())
+                .min(self.pending.len()),
+            threads: self.scratch.len(),
+        });
+        // SAFETY: the routing is boxed and nothing touches it until `ahead_settle` drops this
+        // view, at the start of the next callback (or as the engine goes).
+        b.view = Some(RtView::new(unsafe {
+            &mut *(&mut *self.routing as *mut routing::Routing)
+        }));
+        a.pending = true;
+        a.n = n;
+        a.from = from;
+        let ctx = &*a.batch as *const AheadBatch as *const ();
+        // SAFETY: the batch, the tracks, lanes, pending slots and scratches it points at live
+        // in the engine, which waits for the workers (`ahead_settle`) before it touches any of
+        // them again, or drops them.
+        unsafe { pool.start(a.batch.count, ctx, AheadBatch::job) };
+    }
+
     /// Like [`Engine::process`], with the interface's input for the same block: armed tracks
     /// record it and monitoring tracks play it through. Real-time safe.
     pub fn process_with_input(&mut self, input: Input<'_>, left: &mut [f32], right: &mut [f32]) {
@@ -3276,6 +3409,12 @@ impl Engine {
         outs: &mut [[&mut [f32]; 2]],
     ) {
         debug_assert_eq!(left.len(), right.len());
+        if let Some(p) = &self.pool {
+            p.enter();
+        }
+        // What the workers rendered ahead for this block is finished first (a track they
+        // haven't reached is rendered here), before any command changes a track.
+        self.ahead_settle();
         self.apply_commands();
         let n = left.len().min(right.len());
         if let Some(t) = self.taps.as_deref_mut() {
@@ -3375,6 +3514,9 @@ impl Engine {
             .recording
             .store(self.recording, Ordering::Relaxed);
         self.status.counting.store(self.counting, Ordering::Relaxed);
+        // The next block's tracks that nothing live reaches, on the workers until it comes.
+        self.ahead_launch(n);
+        pool::leave();
     }
 
     fn give_back(&mut self, sample: Arc<Sample>) {
@@ -3811,7 +3953,16 @@ impl Engine {
             self.end_swaps();
         }
         self.take_live_notes();
-        while let Ok(command) = self.commands.pop() {
+        loop {
+            // With tracks rendered for this block, a command that would reshape it waits for
+            // the next callback (which then runs live), and so does everything after it.
+            if self.ahead.pending && self.commands.peek().is_ok_and(ahead::reshapes) {
+                break;
+            }
+            let Ok(command) = self.commands.pop() else {
+                break;
+            };
+            self.ahead.touch(&command, self.clock);
             match command {
                 Command::Play => {
                     if !self.playing {
@@ -4968,6 +5119,26 @@ impl Engine {
         };
         // With workers, each track keeps its own buffers until its sound is summed.
         let parallel = self.pool.is_some() && self.lanes.len() > 1;
+        // The tracks the workers rendered for this block, if this is it: they are only
+        // committed. A callback of another length than predicted hears them cut, or padded
+        // with silence (the host changed its buffer size).
+        let pre = self.ahead.pending;
+        if pre {
+            let a = &mut *self.ahead;
+            if n != a.n || from != a.from {
+                a.stats.missed += 1;
+                if n > a.n {
+                    for &t in &a.batch.list[..a.batch.count] {
+                        let b = &mut self.lanes[t];
+                        for v in b.sound.iter_mut().chain(b.send.iter_mut()) {
+                            v[a.n..n].fill(0.0);
+                        }
+                    }
+                }
+            }
+            a.stats.blocks += 1;
+            a.stats.tracks += a.batch.count as u64;
+        }
         let Engine {
             tracks,
             routing: rt,
@@ -4987,9 +5158,14 @@ impl Engine {
             clock: engine_clock,
             ext,
             ext_used,
+            ahead,
             ..
         } = self;
         *ext_used = 0;
+        let ahead = &mut **ahead;
+        let ready: &[bool] = if pre { &ahead.ready } else { &[] };
+        let is_ready = |ti: usize| ready.get(ti).copied().unwrap_or(false);
+        let live = &mut ahead.live;
         let cx = BlockCx {
             input,
             at,
@@ -5019,7 +5195,15 @@ impl Engine {
                     record_routed(&cx, rt, &tracks[ti], ti, ring, *punch);
                 }
             }
-            match pool.as_ref().filter(|_| parallel && end - start > 1) {
+            // With tracks rendered ahead, only the level's others are handed out.
+            let live_n = if pre {
+                live.clear();
+                live.extend(rt.order[start..end].iter().filter(|&&t| !is_ready(t)));
+                live.len()
+            } else {
+                end - start
+            };
+            match pool.as_ref().filter(|_| parallel && live_n > 1) {
                 Some(pool) => {
                     let jobs = Jobs {
                         tracks: tracks.as_mut_ptr(),
@@ -5030,8 +5214,12 @@ impl Engine {
                         threads: scratch.len(),
                     };
                     let view = RtView::new(rt);
-                    let order = &view.order[start..end];
-                    pool.run(end - start, &|j, w| {
+                    let order = if pre {
+                        &live[..]
+                    } else {
+                        &view.order[start..end]
+                    };
+                    pool.run(live_n, &|j, w| {
                         // SAFETY: each track of the level runs once (the pool hands each job
                         // to one thread), and each thread has its own scratch.
                         unsafe { jobs.run(&cx, &view, order[j], w) }
@@ -5041,8 +5229,10 @@ impl Engine {
                     for oi in start..end {
                         let ti = rt.order[oi];
                         let (track, b) = (&mut tracks[ti], &mut lanes[lane_of(ti)]);
-                        let view = RtView::new(rt);
-                        pending[ti] = render_track(&cx, &view, track, ti, &mut scratch[0], b);
+                        if !is_ready(ti) {
+                            let view = RtView::new(rt);
+                            pending[ti] = render_track(&cx, &view, track, ti, &mut scratch[0], b);
+                        }
                         let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
                         let p = &pending[ti];
                         let taps = taps.as_deref_mut();
@@ -5093,6 +5283,10 @@ impl Engine {
                 let (ol, or) = out_for(ext, ext_used, track.ext_out, n, left, right);
                 commit_track(&cx, rt, track, ti, p, b, post, key, taps, ol, or);
             }
+        }
+
+        if pre {
+            self.ahead.clear_ready();
         }
 
         // Session clips launched or stopped this block take over from here.
@@ -6258,3 +6452,109 @@ pub(crate) fn note_events_remapped(
 
 #[cfg(test)]
 mod tests;
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // The workers may still be rendering a block ahead into the engine's tracks.
+        self.ahead_settle();
+    }
+}
+
+/// Whether track `ti` can be rendered ahead: nothing live reaches it and nothing reads it while
+/// it runs (see [`ahead`]).
+fn ahead_eligible(t: &Track, rt: &Routing, ti: usize) -> bool {
+    // Something to play: a track with neither clips nor an instrument costs next to nothing.
+    (!t.clips.is_empty() || !t.midi.is_empty() || t.instrument)
+        && !t.monitoring()
+        && t.session.idle()
+        && t.live.is_empty()
+        && t.timed.is_empty()
+        && rt.children[ti] == 0
+        && rt.from[ti].is_none()
+        && rt.midi_heard[ti] == 0
+        && rt.midi_to[ti].is_none()
+        && rt.midi_from[ti].is_none()
+        && rt.midi_ins[ti].iter().all(Option::is_none)
+        && rt.keys[ti].iter().all(Option::is_none)
+        && rt.heard[ti].iter().all(|&h| h == 0)
+        && !t
+            .inserts
+            .iter()
+            .chain(std::iter::once(&t.player))
+            .chain(t.chain_players.iter())
+            .flatten()
+            .any(|p| p.live_only())
+}
+
+/// The next block's tracks rendered ahead on the workers: their list and the block's context
+/// (what [`BlockCx`] holds, kept in the engine across the gap between callbacks).
+pub(crate) struct AheadBatch {
+    pub list: Vec<usize>,
+    pub count: usize,
+    jobs: Option<Jobs>,
+    pub view: Option<RtView<'static>>,
+    n: usize,
+    from: u64,
+    transport: Transport,
+    beat: f64,
+    tempo: dsp::Grid,
+    map: *const TempoMap,
+    clock: u64,
+    nt: usize,
+    returns: usize,
+    status: *const Status,
+}
+
+// SAFETY: the workers only read it, and each renders the tracks it claims (see `Jobs`).
+unsafe impl Sync for AheadBatch {}
+// SAFETY: the pointers are into the engine that owns it, which moves with it.
+unsafe impl Send for AheadBatch {}
+
+impl AheadBatch {
+    pub fn new(all: usize) -> Self {
+        AheadBatch {
+            list: vec![0; all],
+            count: 0,
+            jobs: None,
+            view: None,
+            n: 0,
+            from: 0,
+            transport: Transport::steady(false, 0, 120.0, 4, 0),
+            beat: 1.0,
+            tempo: dsp::Grid::default(),
+            map: std::ptr::null(),
+            clock: 0,
+            nt: 0,
+            returns: 0,
+            status: std::ptr::null(),
+        }
+    }
+
+    /// Renders the batch's track `j` on thread `w` (a [`pool::Trampoline`]).
+    unsafe fn job(ctx: *const (), j: usize, w: usize) {
+        // SAFETY: `ctx` is the engine's batch, alive and unchanged until the pool is finished.
+        let b = unsafe { &*(ctx as *const AheadBatch) };
+        let (Some(jobs), Some(view)) = (b.jobs.as_ref(), b.view.as_ref()) else {
+            return;
+        };
+        // SAFETY: the engine's status and tempo map outlive the batch (see `ahead_launch`).
+        let (status, map) = unsafe { (&*b.status, b.map.as_ref()) };
+        let cx = BlockCx {
+            input: Input::NONE,
+            at: 0,
+            n: b.n,
+            from: b.from,
+            rolling: true,
+            transport: b.transport,
+            beat: b.beat,
+            tl: clock::Timeline::new(b.tempo, map),
+            clock: b.clock,
+            nt: b.nt,
+            returns: b.returns,
+            status,
+        };
+        // SAFETY: each listed track once, each thread with its own scratch (the pool's
+        // promise); the audio thread is away until it finishes the pool.
+        unsafe { jobs.run(&cx, view, b.list[j], w) }
+    }
+}

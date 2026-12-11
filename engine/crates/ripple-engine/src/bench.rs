@@ -12,7 +12,33 @@ thread_local! {
     /// Whether [`time`] waits out each block's length after making it, as an audio callback
     /// does ([`paced`]).
     static PACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the benchmark engines render tracks ahead ([`with_ahead`]).
+    static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// Runs `f` with every benchmark engine rendering the tracks nothing live reaches a block ahead
+/// ([`crate::Engine::set_anticipative`]): the timing starts once the setup's commands no longer
+/// keep the tracks live ([`crate::ahead::HOLD`]).
+pub fn with_ahead<R>(f: impl FnOnce() -> R) -> R {
+    let was = AHEAD.with(|a| a.replace(true));
+    let r = f();
+    AHEAD.with(|a| a.set(was));
+    r
+}
+
+/// The scheduling rows (M21): 64 tracks at `block` frames, by name; each takes the number of
+/// blocks to time. Run paced, with and without [`with_ahead`].
+#[allow(clippy::type_complexity)]
+pub const AHEAD_ROWS: [(&str, fn(usize, usize) -> Report); 3] = [
+    ("FM, 8 voices", |block, b| run_synth2(64, 8, block, b, true)),
+    (
+        "Drum Rack, 16 pads with an EQ each, sending to a return",
+        |block, b| run_drum_rack(64, block, b, true),
+    ),
+    ("the whole mix (groups, sidechains, sends)", |block, b| {
+        run_mix(64, block, b)
+    }),
+];
 
 /// Runs `f` with every timed block followed by a wait until the block's length has passed, as
 /// a real audio callback comes once a block: the worker pool's threads then go idle between
@@ -992,6 +1018,13 @@ fn time(
     let mut sink = 0.0f32;
     let paced = PACED.with(|p| p.get());
     let period = std::time::Duration::from_secs_f64(block as f64 / SAMPLE_RATE as f64);
+    if AHEAD.with(|a| a.get()) {
+        engine.set_anticipative(true);
+        // Until the setup's commands stop holding the tracks live.
+        for _ in 0..crate::ahead::HOLD as usize / block + 2 {
+            engine.process(left, right);
+        }
+    }
     for _ in 0..blocks {
         let t0 = Instant::now();
         engine.process(left, right);

@@ -126,6 +126,109 @@ fn process_with_workers_never_allocates_or_frees() {
     check(3);
     WORKER_CALLS.store(0, Ordering::Relaxed);
     racks_check(3);
+    WORKER_CALLS.store(0, Ordering::Relaxed);
+    ahead_check(3);
+}
+
+/// Anticipative processing ([`ripple_engine::ahead`]): tracks rendered a block ahead on the
+/// workers between callbacks, finished at the next callback, commands touching them (a fader,
+/// an arm, a device), a seek and a loop waiting a block, a callback of another length: no
+/// allocation on the audio thread or a worker.
+fn ahead_check(workers: usize) {
+    let block = 256;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks: 8,
+        clips_per_track: 8,
+        queue: 512,
+        record_buffer: 8192,
+        max_latency: 2048,
+        returns: ripple_engine::RETURNS,
+        voices: 16,
+        workers,
+    });
+    engine.set_anticipative(true);
+    let sample = Arc::new(Sample::new(vec![0.25; 480_000], vec![0.25; 480_000]));
+    for track in 0..8 {
+        if track % 2 == 0 {
+            ctl.send(Command::AddClip {
+                track,
+                clip: Clip::whole(1, 0, sample.clone()),
+            })
+            .unwrap();
+        } else {
+            ctl.send(Command::SetInstrument {
+                track,
+                synth: Some(ripple_engine::synth::SynthSettings::default()),
+            })
+            .unwrap();
+            let notes = (0..40)
+                .map(|i| Note {
+                    start: i * 6_000,
+                    len: 5_000,
+                    pitch: 48 + (i % 12) as u8,
+                    velocity: 0.7,
+                })
+                .collect();
+            ctl.send(Command::AddMidiClip {
+                track,
+                clip: MidiClip {
+                    id: 1,
+                    start: 0,
+                    len: 480_000,
+                    notes: Arc::new(Notes::new(notes)),
+                },
+            })
+            .unwrap();
+        }
+        ctl.send(Command::SetTrackSend {
+            track,
+            send: 0,
+            amount: 0.3,
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetLoop(Some((0, 200_000)))).unwrap();
+    ctl.send(Command::Play).unwrap();
+    let (mut left, mut right) = (vec![0.0f32; block], vec![0.0f32; block]);
+    let mut total = 0;
+    for round in 0..600 {
+        let cmd = match round {
+            300 => Some(Command::SetTrackGain {
+                track: 2,
+                gain: 0.5,
+            }),
+            320 => Some(Command::SetTrackArm {
+                track: 3,
+                arm: true,
+            }),
+            340 => Some(Command::Seek(10_000)),
+            360 => Some(Command::SetLoop(Some((0, 100_000)))),
+            380 => Some(Command::SetTrackEq {
+                track: 4,
+                eq: Default::default(),
+            }),
+            _ => None,
+        };
+        if let Some(c) = cmd {
+            ctl.send(c).unwrap();
+        }
+        // Now and then a shorter callback than predicted.
+        let n = if round % 97 == 50 { block / 2 } else { block };
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        ctl.collect();
+    }
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    let s = engine.ahead_stats();
+    assert!(s.tracks > 500, "tracks went ahead: {s:?}");
+    assert!(s.missed > 0, "a callback of another length was met");
+    assert_eq!(
+        WORKER_CALLS.load(Ordering::Relaxed),
+        0,
+        "a worker touched the allocator"
+    );
+    drop(engine);
 }
 
 fn check(workers: usize) {

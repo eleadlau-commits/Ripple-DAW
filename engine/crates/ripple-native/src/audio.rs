@@ -292,8 +292,19 @@ struct Returning {
     back: mpsc::Sender<Engine>,
 }
 
+/// Whether an engine on an interface renders the tracks nothing live reaches a block ahead
+/// ([`Engine::set_anticipative`]); on unless a test turns it off.
+static ANTICIPATIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets whether engines put on an interface from now on render ahead (on by default).
+pub fn set_anticipative(on: bool) {
+    ANTICIPATIVE.store(on, Ordering::Relaxed);
+}
+
 impl Returning {
-    fn new(engine: Engine, back: &mpsc::Sender<Engine>) -> Self {
+    fn new(mut engine: Engine, back: &mpsc::Sender<Engine>) -> Self {
+        // Its callbacks keep one length: the tracks nothing live reaches go a block ahead.
+        engine.set_anticipative(ANTICIPATIVE.load(Ordering::Relaxed));
         Self {
             engine: Some(engine),
             back: back.clone(),

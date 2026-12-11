@@ -578,7 +578,19 @@ pub struct RackChains {
     /// Round Robin: the chain whose turn is next, and each event's chosen chain this block.
     rr_next: usize,
     picks: Vec<u128>,
+    /// Room to run [`PAR_CHAINS`] chains side by side when the rack is heavy
+    /// ([`crate::parchains`]): their buffers, their VST3 instruments' events, and the chains'
+    /// time.
+    par_work: Box<[[Vec<f32>; 2]]>,
+    par_events: Box<[Vec<NoteEvent>]>,
+    cost: crate::parchains::Cost,
+    /// The chains' time so far this block, run one by one.
+    chain_ns: u64,
 }
+
+/// How many chains of an Instrument or Drum Rack run side by side at once (a wave; the waves
+/// follow each other, each summed in chain order).
+pub const PAR_CHAINS: usize = 8;
 
 impl RackChains {
     pub fn new(max_block: usize) -> Self {
@@ -600,6 +612,14 @@ impl RackChains {
             pdc: Pdc::new(max_block),
             rr_next: 0,
             picks: Vec::with_capacity(EVENTS),
+            par_work: (0..if max_block == 0 { 0 } else { PAR_CHAINS })
+                .map(|_| buf())
+                .collect(),
+            par_events: (0..if max_block == 0 { 0 } else { PAR_CHAINS })
+                .map(|_| Vec::with_capacity(EVENTS))
+                .collect(),
+            cost: crate::parchains::Cost::default(),
+            chain_ns: 0,
         }
     }
 
@@ -719,236 +739,188 @@ pub fn play(
     st.pdc.begin();
     let mut any = false;
     let mut sent = [false; RETURNS];
-    for c in 0..count {
-        let spec = layout.chains[c];
-        let has_player = p.players.get(c).is_some_and(Option::is_some);
-        if insts[c].is_none() && !has_player {
+    let mut present = 0u128;
+    for (c, inst) in insts.iter().enumerate().take(count) {
+        if inst.is_some() || p.players.get(c).is_some_and(Option::is_some) {
+            present |= 1 << c;
+        }
+    }
+    let present = |c: usize| present & (1 << c) != 0;
+    // A heavy rack runs its chains side by side, a wave at a time (crate::parchains): when
+    // its chains share no device and the thread has a pool.
+    let parallel = st.cost.heavy()
+        && st.par_work.len() == PAR_CHAINS
+        && crate::pool::can_fork()
+        && crate::parchains::apart(
+            pool,
+            (0..count)
+                .filter(|&c| present(c))
+                .map(|c| layout.chains[c].order.entries()),
+        );
+    let mut c0 = 0;
+    while c0 < count {
+        // The chains of this wave (all of them, one by one, when not side by side).
+        let mut wave = [0usize; PAR_CHAINS];
+        let mut k = 0;
+        let mut c = c0;
+        while c < count && k < if parallel { PAR_CHAINS } else { 1 } {
+            if present(c) {
+                wave[k] = c;
+                k += 1;
+            }
+            c += 1;
+        }
+        c0 = c;
+        if k == 0 {
             continue;
         }
-        let sel = if rr {
-            1.0
-        } else {
-            zone_gain(&spec.sel, selector)
+        let mut out = [Rendered::Silent; PAR_CHAINS];
+        let chain_of = |c: usize| ChainCx {
+            spec: layout.chains[c],
+            c,
+            open_target: open_target(&layout.chains[c], heard, c, selector, rr),
+            n,
+            beat,
+            rr,
         };
-        let open = heard & (1 << c) != 0 && sel > 0.0;
-        let target = if open {
-            let g = chain_gains(spec.volume, spec.pan);
-            [g[0] * sel, g[1] * sel]
-        } else {
-            [0.0, 0.0]
-        };
-        let bit = 1u128 << c;
-        // Event `i` reaches this chain (in Round Robin, a note-on only on its turn).
-        let picks = &st.picks;
-        let takes = |i: usize, e: &NoteEvent, held: &[u128; 128]| -> bool {
-            if !e.is_note() {
-                return true;
+        if parallel {
+            // Each chain of the wave its own buffer, its own column of held notes and its own
+            // event list; the rack's per-chain state is reached by its own index alone.
+            let mut cols = [0u128; PAR_CHAINS];
+            for j in 0..k {
+                cols[j] = column(&st.held, wave[j]);
             }
-            if e.on {
-                open && note_gain(&spec, e.pitch, e.velocity) > 0.0
-                    && (!rr || picks.get(i).is_some_and(|m| m & bit != 0))
+            let (groups, picks, insts_at) = (
+                &st.groups[..],
+                &st.picks[..],
+                crate::parchains::Shared(insts as *mut [Option<Box<Builtin>>]),
+            );
+            let players_at = crate::parchains::Shared(p.players as *mut [Option<Box<dyn Plugin>>]);
+            let pool_at = crate::parchains::Shared(pool as *mut [Option<Box<Instance>>]);
+            let inserts_at = crate::parchains::Shared(p.inserts as *mut [Option<Box<dyn Plugin>>]);
+            let work_at = crate::parchains::Shared(&mut st.par_work[..] as *mut [[Vec<f32>; 2]]);
+            let ev_at = crate::parchains::Shared(&mut st.par_events[..] as *mut [Vec<NoteEvent>]);
+            let state_at = crate::parchains::Shared(&mut st.current as *mut [[f32; 2]; CHAINS]);
+            let sends_at =
+                crate::parchains::Shared(&mut st.send_current as *mut [[f32; RETURNS]; CHAINS]);
+            let ring_at = crate::parchains::Shared(&mut st.ring as *mut [u64; CHAINS]);
+            let cols_at = crate::parchains::Shared(&mut cols as *mut [u128; PAR_CHAINS]);
+            let out_at = crate::parchains::Shared(&mut out as *mut [Rendered; PAR_CHAINS]);
+            let (transport, ctx, cut) = (p.transport, p.ctx, p.cut);
+            let spread = crate::parchains::run(k, true, &mut st.cost, &|j| {
+                let c = wave[j];
+                // SAFETY: job j alone reaches chain c's instrument, player, devices (`apart`),
+                // its state slots, and wave slot j's buffer, events, column and result.
+                unsafe {
+                    let [wl, wr] = &mut (*work_at.get())[j];
+                    (*out_at.get())[j] = render_chain(
+                        &chain_of(c),
+                        events,
+                        groups,
+                        picks,
+                        cut,
+                        &mut (*cols_at.get())[j],
+                        (*insts_at.get())[c].as_deref_mut(),
+                        (&mut *players_at.get()).get_mut(c).and_then(Option::as_mut),
+                        &mut *pool_at.get(),
+                        &mut *inserts_at.get(),
+                        transport,
+                        ctx,
+                        &mut (*ev_at.get())[j],
+                        &mut wl[..n],
+                        &mut wr[..n],
+                        &mut (*state_at.get())[c],
+                        &mut (*sends_at.get())[c],
+                        &mut (*ring_at.get())[c],
+                    );
+                }
+            });
+            if spread {
+                crate::parchains::note_wave();
+            }
+            for j in 0..k {
+                set_column(&mut st.held, wave[j], cols[j]);
+            }
+        } else {
+            let c = wave[0];
+            let t0 = crate::pool::can_fork().then(std::time::Instant::now);
+            let [wl, wr] = &mut st.work;
+            out[0] = render_chain(
+                &chain_of(c),
+                events,
+                &st.groups,
+                &st.picks,
+                p.cut,
+                &mut Rows {
+                    held: &mut st.held,
+                    bit: 1u128 << c,
+                },
+                insts[c].as_deref_mut(),
+                p.players.get_mut(c).and_then(Option::as_mut),
+                pool,
+                p.inserts,
+                p.transport,
+                p.ctx,
+                &mut st.ev_chain,
+                &mut wl[..n],
+                &mut wr[..n],
+                &mut st.current[c],
+                &mut st.send_current[c],
+                &mut st.ring[c],
+            );
+            if let Some(t0) = t0 {
+                st.chain_ns += t0.elapsed().as_nanos() as u64;
+            }
+        }
+        // Summed in chain order: its gains, its delay compensation, its sends.
+        for j in 0..k {
+            let c = wave[j];
+            let Rendered::Ran { hits } = out[j] else {
+                continue;
+            };
+            if hits != 0 && c < 32 {
+                p.hits |= 1 << c;
+            }
+            let spec = layout.chains[c];
+            let (open, sel, target) = open_target(&spec, heard, c, selector, rr);
+            let [wl, wr] = if parallel {
+                &mut st.par_work[j]
             } else {
-                held[e.pitch as usize & 127] & bit != 0
-            }
-        };
-        let chokes = |i: usize| {
-            spec.choke > 0
-                && st
-                    .groups
-                    .get(i)
-                    .is_some_and(|g| g & (1 << spec.choke.min(CHOKE_GROUPS)) != 0)
-        };
-        let mut made = false;
-        let mut hits = 0;
-        let player = if has_player {
-            p.players.get_mut(c).and_then(|x| x.as_deref_mut())
-        } else {
-            None
-        };
-        if let Some(pl) = player {
-            // A VST3 instrument: the chain's notes for the block (at its play note, its zones'
-            // velocity), as one list with their frames, and one call.
-            let play_note = |pitch: u8| {
-                if spec.play == PLAY_AS_IS {
-                    pitch
-                } else {
-                    spec.play.min(127)
-                }
+                &mut st.work
             };
-            st.ev_chain.clear();
-            let mut choked = false;
-            for (i, e) in events.iter().enumerate() {
-                if st.ev_chain.len() >= EVENTS {
-                    break;
-                }
-                if !takes(i, e, &st.held) {
-                    choked |= e.is_note() && e.on && chokes(i);
-                    continue;
-                }
-                if !e.is_note() {
-                    st.ev_chain.push(*e);
-                } else if e.on {
-                    let g = note_gain(&spec, e.pitch, e.velocity);
-                    st.ev_chain.push(NoteEvent {
-                        pitch: play_note(e.pitch),
-                        velocity: (e.velocity * g).max(1.0 / 127.0),
-                        ..*e
-                    });
-                    st.held[e.pitch as usize & 127] |= bit;
-                } else {
-                    st.ev_chain.push(NoteEvent {
-                        pitch: play_note(e.pitch),
-                        ..*e
-                    });
-                    st.held[e.pitch as usize & 127] &= !bit;
-                }
-            }
-            let sounding = pl.sounding();
-            if !sounding && st.ring[c] == 0 && st.ev_chain.is_empty() && p.cut.is_none() {
-                st.current[c] = target;
-                st.send_current[c] = [0.0; RETURNS];
-                continue;
-            }
-            if !sounding && st.ring[c] == 0 {
-                st.current[c] = target;
-            }
-            if p.cut.is_some() || choked {
-                // The session took the track over, or a pad of its choke group hit: what it
-                // holds goes (at the block's start: a plug-in takes its notes as one list).
-                pl.release_all();
-                if p.cut.is_some() {
-                    for h in st.held.iter_mut() {
-                        *h &= !bit;
-                    }
-                }
-            }
-            let [wl, wr] = &mut st.work;
-            wl[..n].fill(0.0);
-            wr[..n].fill(0.0);
-            pl.process(p.transport, &st.ev_chain, &mut wl[..n], &mut wr[..n]);
-            made = true;
-        } else if let Some(inst) = insts[c].as_deref_mut() {
-            let busy = inst.active()
-                || st.ring[c] > 0
-                || p.cut.is_some()
-                || events.iter().enumerate().any(|(i, e)| {
-                    (e.is_note() && takes(i, e, &st.held)) || (e.is_note() && e.on && chokes(i))
-                });
-            if !busy {
-                st.current[c] = target;
-                st.send_current[c] = [0.0; RETURNS];
-                continue;
-            }
-            // A chain coming in from silence starts at its gains (it has no sound to ramp).
-            if !inst.active() && st.ring[c] == 0 {
-                st.current[c] = target;
-            }
-            let [wl, wr] = &mut st.work;
             let (wl, wr) = (&mut wl[..n], &mut wr[..n]);
-            wl.fill(0.0);
-            wr.fill(0.0);
-            let mut pos = 0;
-            let mut cut = p.cut;
-            let play_note = |pitch: u8| {
-                if spec.play == PLAY_AS_IS {
-                    pitch
-                } else {
-                    spec.play.min(127)
-                }
+            let from = st.current[c];
+            st.current[c] = target;
+            match st.pdc.bus(most - st.lat.per[c] as usize, n) {
+                Some((bl, br)) => dsp::apply_ramp_add(wl, wr, from, target, bl, br),
+                None => dsp::apply_ramp_add(wl, wr, from, target, &mut left[..n], &mut right[..n]),
             };
-            for (i, e) in events.iter().enumerate() {
-                let at = (e.at as usize).min(n);
-                if let Some(k) = cut.filter(|&k| at >= k) {
-                    if k > pos {
-                        made |= inst.process(&mut wl[pos..k], &mut wr[pos..k]);
-                        pos = k;
-                    }
-                    inst.release_all();
-                    for h in st.held.iter_mut() {
-                        *h &= !bit;
-                    }
-                    cut = None;
-                }
-                let mine = takes(i, e, &st.held);
-                let choke = e.is_note() && e.on && !mine && chokes(i);
-                if !mine && !choke {
+            any = true;
+            // Its sends: after its volume (and the selector), before its pan.
+            let level = if open {
+                spec.volume.max(0.0) * sel
+            } else {
+                0.0
+            };
+            for r in 0..layout.returns().len() {
+                let s0 = st.send_current[c][r];
+                let s1 = level * spec.sends[r].clamp(0.0, 1.0);
+                st.send_current[c][r] = s1;
+                if s0 == 0.0 && s1 == 0.0 {
                     continue;
                 }
-                if at > pos {
-                    made |= inst.process(&mut wl[pos..at], &mut wr[pos..at]);
-                    pos = at;
+                let [rl, rr] = &mut st.rets[r];
+                if !sent[r] {
+                    rl[..n].fill(0.0);
+                    rr[..n].fill(0.0);
+                    sent[r] = true;
                 }
-                if choke {
-                    inst.choke();
-                } else if !e.is_note() {
-                    inst.control(e.kind, e.pitch, e.velocity);
-                } else if e.on {
-                    let g = note_gain(&spec, e.pitch, e.velocity);
-                    inst.note(true, play_note(e.pitch), (e.velocity * g).max(1.0 / 127.0));
-                    st.held[e.pitch as usize & 127] |= bit;
-                } else {
-                    inst.note(false, play_note(e.pitch), 0.0);
-                    st.held[e.pitch as usize & 127] &= !bit;
-                }
+                dsp::apply_ramp_add(wl, wr, [s0, s0], [s1, s1], &mut rl[..n], &mut rr[..n]);
             }
-            if let Some(k) = cut {
-                let k = k.min(n);
-                if k > pos {
-                    made |= inst.process(&mut wl[pos..k], &mut wr[pos..k]);
-                    pos = k;
-                }
-                inst.release_all();
-                for h in st.held.iter_mut() {
-                    *h &= !bit;
-                }
-            }
-            if pos < n {
-                made |= inst.process(&mut wl[pos..], &mut wr[pos..]);
-            }
-            hits = inst.take_hits();
         }
-        if hits != 0 && c < 32 {
-            p.hits |= 1 << c;
-        }
-        let [wl, wr] = &mut st.work;
-        let (wl, wr) = (&mut wl[..n], &mut wr[..n]);
-        let fx = spec.order.entries();
-        if !fx.is_empty() {
-            chain::run_list(pool, p.inserts, p.transport, fx, wl, wr, p.ctx, 1);
-        }
-        st.ring[c] = if made {
-            chain::tail_of(pool, fx, beat, 1)
-        } else {
-            st.ring[c].saturating_sub(n as u64)
-        };
-        let from = st.current[c];
-        st.current[c] = target;
-        match st.pdc.bus(most - st.lat.per[c] as usize, n) {
-            Some((bl, br)) => dsp::apply_ramp_add(wl, wr, from, target, bl, br),
-            None => dsp::apply_ramp_add(wl, wr, from, target, &mut left[..n], &mut right[..n]),
-        };
-        any = true;
-        // Its sends: after its volume (and the selector), before its pan.
-        let level = if open {
-            spec.volume.max(0.0) * sel
-        } else {
-            0.0
-        };
-        for r in 0..layout.returns().len() {
-            let s0 = st.send_current[c][r];
-            let s1 = level * spec.sends[r].clamp(0.0, 1.0);
-            st.send_current[c][r] = s1;
-            if s0 == 0.0 && s1 == 0.0 {
-                continue;
-            }
-            let [rl, rr] = &mut st.rets[r];
-            if !sent[r] {
-                rl[..n].fill(0.0);
-                rr[..n].fill(0.0);
-                sent[r] = true;
-            }
-            dsp::apply_ramp_add(wl, wr, [s0, s0], [s1, s1], &mut rl[..n], &mut rr[..n]);
-        }
+    }
+    if !parallel && crate::pool::can_fork() {
+        st.cost.add(std::mem::take(&mut st.chain_ns));
     }
     any |= st.pdc.finish(&mut left[..n], &mut right[..n]);
     // The return chains: what the pads sent them, through their effects, added in.
@@ -998,6 +970,307 @@ pub fn play(
         any = true;
     }
     any
+}
+
+/// What one chain of an Instrument or Drum Rack did this block ([`render_chain`]).
+#[derive(Debug, Clone, Copy)]
+enum Rendered {
+    /// It had nothing to play and nothing ringing: nothing to add.
+    Silent,
+    /// Its sound is in its buffer; the pads it started.
+    Ran { hits: u32 },
+}
+
+/// A chain as [`render_chain`] needs it.
+struct ChainCx {
+    spec: ChainSpec,
+    c: usize,
+    /// Whether it is heard (its zone and solo), its selector gain, its gains.
+    open_target: (bool, f32, [f32; 2]),
+    n: usize,
+    beat: f64,
+    /// Round Robin: a note-on reaches the chain only on its turn (the block's picks).
+    rr: bool,
+}
+
+/// Chain `c`'s open state, selector gain and gains this block.
+/// (In Round Robin the selector is not used: the turn picks the chain.)
+fn open_target(
+    spec: &ChainSpec,
+    heard: u128,
+    c: usize,
+    selector: f32,
+    rr: bool,
+) -> (bool, f32, [f32; 2]) {
+    let sel = if rr {
+        1.0
+    } else {
+        zone_gain(&spec.sel, selector)
+    };
+    let open = heard & (1 << c) != 0 && sel > 0.0;
+    let target = if open {
+        let g = chain_gains(spec.volume, spec.pan);
+        [g[0] * sel, g[1] * sel]
+    } else {
+        [0.0, 0.0]
+    };
+    (open, sel, target)
+}
+
+/// Which notes one chain holds: the rack's rows (a bit per chain), or one chain's column.
+trait Held {
+    fn has(&self, pitch: u8) -> bool;
+    fn put(&mut self, pitch: u8, on: bool);
+    fn clear(&mut self);
+}
+
+/// The rack's rows, one chain's bit.
+struct Rows<'a> {
+    held: &'a mut [u128; 128],
+    bit: u128,
+}
+
+impl Held for Rows<'_> {
+    fn has(&self, pitch: u8) -> bool {
+        self.held[pitch as usize & 127] & self.bit != 0
+    }
+    fn put(&mut self, pitch: u8, on: bool) {
+        let h = &mut self.held[pitch as usize & 127];
+        if on {
+            *h |= self.bit;
+        } else {
+            *h &= !self.bit;
+        }
+    }
+    fn clear(&mut self) {
+        for h in self.held.iter_mut() {
+            *h &= !self.bit;
+        }
+    }
+}
+
+/// One chain's column: a bit per pitch.
+impl Held for u128 {
+    fn has(&self, pitch: u8) -> bool {
+        *self & (1 << (pitch & 127)) != 0
+    }
+    fn put(&mut self, pitch: u8, on: bool) {
+        if on {
+            *self |= 1 << (pitch & 127);
+        } else {
+            *self &= !(1 << (pitch & 127));
+        }
+    }
+    fn clear(&mut self) {
+        *self = 0;
+    }
+}
+
+/// Chain `c`'s held notes as a column (a bit per pitch).
+pub fn column(held: &[u128; 128], c: usize) -> u128 {
+    let bit = 1u128 << c;
+    held.iter()
+        .enumerate()
+        .fold(0, |col, (p, &h)| col | (((h & bit != 0) as u128) << p))
+}
+
+/// Puts chain `c`'s column back into the rows.
+pub fn set_column(held: &mut [u128; 128], c: usize, col: u128) {
+    let bit = 1u128 << c;
+    for (p, h) in held.iter_mut().enumerate() {
+        if col & (1 << p) != 0 {
+            *h |= bit;
+        } else {
+            *h &= !bit;
+        }
+    }
+}
+
+/// Plays one chain of an Instrument or Drum Rack over the block into `wl`/`wr`: its notes
+/// (those its zones take; choke groups), its VST3 or built-in instrument, its effects. Touches
+/// only this chain's state, so chains can run side by side ([`crate::parchains`]).
+#[allow(clippy::too_many_arguments)]
+fn render_chain<H: Held>(
+    cc: &ChainCx,
+    events: &[NoteEvent],
+    groups: &[u32],
+    picks: &[u128],
+    cut: Option<usize>,
+    held: &mut H,
+    inst: Option<&mut Builtin>,
+    player: Option<&mut Box<dyn Plugin>>,
+    pool: &mut [Option<Box<Instance>>],
+    inserts: &mut [Option<Box<dyn Plugin>>],
+    transport: &Transport,
+    ctx: &Ctx,
+    ev_chain: &mut Vec<NoteEvent>,
+    wl: &mut [f32],
+    wr: &mut [f32],
+    current: &mut [f32; 2],
+    send_current: &mut [f32; RETURNS],
+    ring: &mut u64,
+) -> Rendered {
+    let (spec, n) = (cc.spec, cc.n);
+    let (open, _, target) = cc.open_target;
+    let bit = 1u128 << cc.c;
+    // Event `i` reaches this chain (in Round Robin, a note-on only on its turn).
+    let takes = |i: usize, e: &NoteEvent, held: &H| -> bool {
+        if !e.is_note() {
+            return true;
+        }
+        if e.on {
+            open && note_gain(&spec, e.pitch, e.velocity) > 0.0
+                && (!cc.rr || picks.get(i).is_some_and(|m| m & bit != 0))
+        } else {
+            held.has(e.pitch)
+        }
+    };
+    let chokes = |i: usize| {
+        spec.choke > 0
+            && groups
+                .get(i)
+                .is_some_and(|g| g & (1 << spec.choke.min(CHOKE_GROUPS)) != 0)
+    };
+    let play_note = |pitch: u8| {
+        if spec.play == PLAY_AS_IS {
+            pitch
+        } else {
+            spec.play.min(127)
+        }
+    };
+    let mut made = false;
+    let mut hits = 0;
+    if let Some(pl) = player {
+        // A VST3 instrument: the chain's notes for the block (at its play note, its zones'
+        // velocity), as one list with their frames, and one call.
+        ev_chain.clear();
+        let mut choked = false;
+        for (i, e) in events.iter().enumerate() {
+            if ev_chain.len() >= EVENTS {
+                break;
+            }
+            if !takes(i, e, held) {
+                choked |= e.is_note() && e.on && chokes(i);
+                continue;
+            }
+            if !e.is_note() {
+                ev_chain.push(*e);
+            } else if e.on {
+                let g = note_gain(&spec, e.pitch, e.velocity);
+                ev_chain.push(NoteEvent {
+                    pitch: play_note(e.pitch),
+                    velocity: (e.velocity * g).max(1.0 / 127.0),
+                    ..*e
+                });
+                held.put(e.pitch, true);
+            } else {
+                ev_chain.push(NoteEvent {
+                    pitch: play_note(e.pitch),
+                    ..*e
+                });
+                held.put(e.pitch, false);
+            }
+        }
+        let sounding = pl.sounding();
+        if !sounding && *ring == 0 && ev_chain.is_empty() && cut.is_none() {
+            *current = target;
+            *send_current = [0.0; RETURNS];
+            return Rendered::Silent;
+        }
+        if !sounding && *ring == 0 {
+            *current = target;
+        }
+        if cut.is_some() || choked {
+            // The session took the track over, or a pad of its choke group hit: what it
+            // holds goes (at the block's start: a plug-in takes its notes as one list).
+            pl.release_all();
+            if cut.is_some() {
+                held.clear();
+            }
+        }
+        wl.fill(0.0);
+        wr.fill(0.0);
+        pl.process(transport, ev_chain, wl, wr);
+        made = true;
+    } else if let Some(inst) = inst {
+        let busy = inst.active()
+            || *ring > 0
+            || cut.is_some()
+            || events.iter().enumerate().any(|(i, e)| {
+                (e.is_note() && takes(i, e, held)) || (e.is_note() && e.on && chokes(i))
+            });
+        if !busy {
+            *current = target;
+            *send_current = [0.0; RETURNS];
+            return Rendered::Silent;
+        }
+        // A chain coming in from silence starts at its gains (it has no sound to ramp).
+        if !inst.active() && *ring == 0 {
+            *current = target;
+        }
+        wl.fill(0.0);
+        wr.fill(0.0);
+        let mut pos = 0;
+        let mut cut = cut;
+        for (i, e) in events.iter().enumerate() {
+            let at = (e.at as usize).min(n);
+            if let Some(k) = cut.filter(|&k| at >= k) {
+                if k > pos {
+                    made |= inst.process(&mut wl[pos..k], &mut wr[pos..k]);
+                    pos = k;
+                }
+                inst.release_all();
+                held.clear();
+                cut = None;
+            }
+            let mine = takes(i, e, held);
+            let choke = e.is_note() && e.on && !mine && chokes(i);
+            if !mine && !choke {
+                continue;
+            }
+            if at > pos {
+                made |= inst.process(&mut wl[pos..at], &mut wr[pos..at]);
+                pos = at;
+            }
+            if choke {
+                inst.choke();
+            } else if !e.is_note() {
+                inst.control(e.kind, e.pitch, e.velocity);
+            } else if e.on {
+                let g = note_gain(&spec, e.pitch, e.velocity);
+                inst.note(true, play_note(e.pitch), (e.velocity * g).max(1.0 / 127.0));
+                held.put(e.pitch, true);
+            } else {
+                inst.note(false, play_note(e.pitch), 0.0);
+                held.put(e.pitch, false);
+            }
+        }
+        if let Some(k) = cut {
+            let k = k.min(n);
+            if k > pos {
+                made |= inst.process(&mut wl[pos..k], &mut wr[pos..k]);
+                pos = k;
+            }
+            inst.release_all();
+            held.clear();
+        }
+        if pos < n {
+            made |= inst.process(&mut wl[pos..], &mut wr[pos..]);
+        }
+        hits = inst.take_hits();
+    } else {
+        return Rendered::Silent;
+    }
+    let fx = spec.order.entries();
+    if !fx.is_empty() {
+        chain::run_list(pool, inserts, transport, fx, wl, wr, ctx, 1);
+    }
+    *ring = if made {
+        chain::tail_of(pool, fx, cc.beat, 1)
+    } else {
+        ring.saturating_sub(n as u64)
+    };
+    Rendered::Ran { hits }
 }
 
 /// Runs a MIDI Effect Rack over the block's events (in time order) in place: each chain gets
