@@ -1756,6 +1756,23 @@ export function frozenOf(x) {
   return { media: x.media, at: Math.max(0, num(x.at, 0)), len: Math.max(0, num(x.len, 0)) };
 }
 
+// The frozen tracks' recordings by lane, as tracksOf gives them (`frozen` of each track), read
+// straight from the saved tracks: a sync asks several times, and normalising every track for it
+// is most of a sync's time.
+export function frozenLanesOf(world, roomId) {
+  const room = roomOf(world, roomId);
+  const saved = new Map();
+  for (const t of Array.isArray(room?.tracks) ? room.tracks : []) {
+    if (Number.isInteger(t?.lane) && t.lane >= 0 && t.lane < MAX_TRACKS) saved.set(t.lane, t);
+  }
+  const out = new Map();
+  for (const [lane, t] of [...saved].sort((a, b) => a[0] - b[0])) {
+    const f = frozenOf(t.frozen);
+    if (f) out.set(lane, f);
+  }
+  return out;
+}
+
 // Whether a track can be frozen: an audio or instrument track (not a group: it plays its
 // tracks), not frozen already.
 export const canFreeze = (t) => !!t && !t.group && !t.frozen;

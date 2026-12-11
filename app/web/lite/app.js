@@ -2573,5 +2573,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, info, retLanes, chainNav }; // for the console and the browser test
 window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange }; // for the console and the browser test

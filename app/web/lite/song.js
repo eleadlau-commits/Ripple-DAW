@@ -188,7 +188,8 @@ export class Song {
     });
   }
   // The lanes frozen now, with their recordings.
-  frozenLanes() { return new Map(this.tracks().filter((t) => t.frozen).map((t) => [t.lane, t.frozen])); }
+  // (Read from the saved tracks, without normalising them all: a sync asks for it twice.)
+  frozenLanes() { return this.roomId ? L.frozenLanesOf(this.world, this.roomId) : new Map(); }
   // The audio clips the engine plays: a frozen track's recording in place of its own clips.
   playedAudioClips() {
     const frozen = this.frozenLanes();

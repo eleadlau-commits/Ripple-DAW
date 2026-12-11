@@ -9,6 +9,19 @@ use std::time::Instant;
 thread_local! {
     /// The worker threads the benchmark engines made on this thread get ([`with_workers`]).
     static WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether [`time`] waits out each block's length after making it, as an audio callback
+    /// does ([`paced`]).
+    static PACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every timed block followed by a wait until the block's length has passed, as
+/// a real audio callback comes once a block: the worker pool's threads then go idle between
+/// blocks, as they do when the song plays, so their wake-up is in the time measured.
+pub fn paced<R>(f: impl FnOnce() -> R) -> R {
+    let was = PACED.with(|p| p.replace(true));
+    let r = f();
+    PACED.with(|p| p.set(was));
+    r
 }
 
 fn workers() -> usize {
@@ -977,6 +990,8 @@ fn time(
     let mut total = 0.0;
     let mut worst = 0.0f64;
     let mut sink = 0.0f32;
+    let paced = PACED.with(|p| p.get());
+    let period = std::time::Duration::from_secs_f64(block as f64 / SAMPLE_RATE as f64);
     for _ in 0..blocks {
         let t0 = Instant::now();
         engine.process(left, right);
@@ -984,6 +999,11 @@ fn time(
         total += us;
         worst = worst.max(us);
         sink += left[block / 2];
+        if paced {
+            if let Some(rest) = period.checked_sub(t0.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
     }
     std::hint::black_box(sink);
     Report {
@@ -2518,6 +2538,20 @@ pub fn run_fx3(tracks: usize, block: usize, blocks: usize, which: usize) -> Repo
 
 /// A device of kind `code` with numbers `effect` on every track over noise, in its free chain.
 pub fn run_device(tracks: usize, block: usize, blocks: usize, code: u16, effect: &[f32]) -> Report {
+    run_device_auto(tracks, block, blocks, code, effect, None)
+}
+
+/// [`run_device`] with, given `auto` (a float's index, from, to), that float automated on every
+/// track: a slow ramp over two minutes, so it moves every block (as automation, a macro or a
+/// MIDI-mapped knob turning does).
+pub fn run_device_auto(
+    tracks: usize,
+    block: usize,
+    blocks: usize,
+    code: u16,
+    effect: &[f32],
+    auto: Option<(u16, f32, f32)>,
+) -> Report {
     let (mut engine, mut ctl) = new(Config {
         max_block: block,
         tracks,
@@ -2556,6 +2590,17 @@ pub fn run_device(tracks: usize, block: usize, blocks: usize, code: u16, effect:
             order: crate::chain::Order::new(&[0]),
         })
         .unwrap();
+        if let Some((index, from, to)) = auto {
+            ctl.send(Command::SetAutomation {
+                track: t,
+                param: crate::Param::Unit { slot: 0, index },
+                envelope: Some(Arc::new(crate::Envelope::new(vec![
+                    (0, from),
+                    (SAMPLE_RATE as u64 * 120, to),
+                ]))),
+            })
+            .unwrap();
+        }
         let mut l = vec![0.0; block];
         let mut r = vec![0.0; block];
         engine.process(&mut l, &mut r);

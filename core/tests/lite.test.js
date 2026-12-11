@@ -1140,3 +1140,16 @@ test('round three devices are chain kinds with engine codes 22..29, held to rang
   assert.ok(L.setAutomation(w, room.id, 2, L.devKey('corpus', 'freq'), [[0, 100], [4, 800]]));
   assert.equal(L.autoName(t, L.devKey('spectralResonator', 'pitch')), 'Spectral Resonator pitch');
 });
+
+test('the frozen lanes read from the saved tracks are those the normalised tracks have', () => {
+  const { w, room } = song();
+  const want = () => new Map(L.tracksOf(w, room.id).filter((t) => t.frozen).map((t) => [t.lane, t.frozen]));
+  assert.deepEqual([...L.frozenLanesOf(w, room.id)], []);
+  L.setFrozen(w, room.id, 3, { media: 'f3', at: 0, len: 12.5 });
+  L.setFrozen(w, room.id, 1, { media: 'f1', at: -2, len: 4 });
+  // Saved by hand: a lane out of range, a bad recording, a duplicate lane (the last wins).
+  room.tracks.push({ lane: L.MAX_TRACKS, frozen: { media: 'x', len: 1 } }, { lane: 5, frozen: { media: 7 } }, { lane: 3, frozen: { media: 'f3b', at: 1, len: 2 } });
+  assert.deepEqual([...L.frozenLanesOf(w, room.id)], [...want()]);
+  assert.deepEqual([...L.frozenLanesOf(w, room.id).keys()], [1, 3]);
+  assert.equal(L.frozenLanesOf(w, 'elsewhere').size, 0);
+});
