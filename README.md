@@ -376,6 +376,22 @@ Overdub) on, recording over a MIDI clip adds its notes to that clip. With the lo
 adds its notes to one clip over the loop. The record quantisation menu (next to +) puts recorded
 notes' starts on a grid as they are written.
 
+**Capture Automation** (Ctrl+Alt+A, or ⤓A in the top bar), as Live 13's: while the song plays and
+nothing records, every move of a knob, fader, macro, device or plug-in parameter (by hand or
+from a controller) is kept for the last 8 bars (the palette's *Capture Automation: how many
+bars* picks 2 to 32). Capture writes them as the tracks' automation, or as the envelopes of the
+Session clips the tracks were playing, each loop pass written over the one before; one undo step.
+
+**Step sequencer** (Steps in the piano roll's bar, or Alt+S), as Live 13's: a MIDI clip as a grid
+of steps. Drum mode has a lane per drum, melodic mode one lane with a pitch on each step (on the
+clip's scale when it is on). Click or paint steps; the bars underneath set the picked lane's
+velocity, chance, length, repeats (ratchets), offset, velocity range or pitch. Each lane has its
+own length (1 to 128 steps; lanes of different lengths drift: polymeter), rate, direction
+(forward, backward, ping-pong) and swing, and turns round with ◂ ▸. Steps write ordinary notes
+into the clip (`core/steps.js`), so it plays, exports and launches as any clip and every note
+edit still works; a clip of notes converts to steps (notes off the grid stay notes), and To notes
+drops the pattern and keeps the notes.
+
 **MIDI effects:** an instrument track's device panel (+, or the browser's MIDI Effects category)
 takes an Arpeggiator (up, down, up/down, random, as played; rate on the tempo, gate, octaves,
 hold), Chord (six shifts), Scale (the clip's scale, or a root and scale of its own), Note Length,

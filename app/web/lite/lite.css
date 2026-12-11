@@ -782,3 +782,44 @@ select.mod-target, select.smp-slice-by { font-size: 11px; max-width: 170px; heig
 .shaper-edit { cursor: crosshair; touch-action: none; }
 .smp-modes { flex-wrap: wrap; }
 .hybrid-ir { align-items: center; gap: 8px; }
+
+/* The step sequencer view (stepseq.js), in the piano roll's place. */
+.roll.steps .roll-bar > .roll-group:not(.keep), .roll.steps .roll-bar > .roll-label { display: none; }
+.seq-view { position: absolute; inset: 0; display: flex; flex-direction: column; --seq-head: 384px; }
+.seq-view[hidden] { display: none; }
+.seq-bar { height: 30px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.seq-title { font-size: 11px; color: var(--muted); font-weight: 600; margin-right: 4px; }
+.seq-sep { width: 1px; height: 18px; background: var(--line); margin: 0 4px; }
+.seq-empty { flex: 1; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--muted); font-size: 12px; }
+.seq-empty[hidden], .seq-grid[hidden], .seq-params[hidden] { display: none; }
+.seq-grid { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 10px 2px; }
+.seq-row { display: grid; grid-template-columns: var(--seq-head) 1fr; align-items: center; gap: 8px; height: 22px; margin-bottom: 2px; }
+.seq-head { display: flex; align-items: center; gap: 3px; min-width: 0; font-size: 11px; color: var(--muted); }
+.seq-head.focus .seq-name { color: var(--text); border-color: var(--accent); }
+button.seq-name { flex: 1; min-width: 60px; white-space: nowrap; height: 20px; text-align: left; padding: 2px 7px; border-radius: 5px; font-size: 11px; overflow: hidden; text-overflow: ellipsis; border: 1px solid transparent; }
+.seq-head select.roll-select { height: 20px; font-size: 10px; padding: 0 2px; }
+.seq-head select.seq-pitch { width: 50px; }
+.seq-head select.seq-lrate { width: 50px; }
+.seq-head select.seq-dir { width: 36px; }
+input.seq-len, input.seq-swing { width: 38px; height: 20px; padding: 0 3px; font: 600 10px ui-monospace, Consolas, monospace; }
+button.seq-rot, button.seq-del { padding: 1px 5px; font-size: 10px; }
+.seq-cells { display: grid; grid-template-columns: repeat(var(--seq-cols), 1fr); gap: 2px; height: 18px; touch-action: none; }
+.seq-step { position: relative; border-radius: 3px; background: #1f232c; cursor: pointer; font: 600 9px ui-monospace, Consolas, monospace; color: #0d1016; display: flex; align-items: center; justify-content: center; overflow: hidden; user-select: none; }
+.seq-step.beat { background: #2b313e; }
+.seq-step.on { background: color-mix(in srgb, var(--accent) calc(45% + var(--vel, 0.8) * 55%), #1c2029); }
+.seq-step.maybe { background-image: repeating-linear-gradient(135deg, transparent 0 3px, rgba(0, 0, 0, 0.28) 3px 5px); }
+.seq-step.out { opacity: 0.18; cursor: default; }
+.seq-step.now { outline: 1.5px solid #fff; outline-offset: -1.5px; }
+.seq-params { flex: none; display: grid; grid-template-columns: var(--seq-head) 1fr; gap: 8px; padding: 6px 10px 8px; border-top: 1px solid var(--line); height: 76px; }
+.seq-phead { align-self: start; padding-top: 2px; }
+.seq-bars { height: 100%; align-items: stretch; }
+.seq-pbar { position: relative; background: #1d2029; border-radius: 2px; cursor: ns-resize; }
+.seq-pbar.out { opacity: 0.18; }
+.seq-pbar:not(.on) { opacity: 0.4; }
+.seq-fill { position: absolute; left: 0; right: 0; bottom: 0; background: var(--accent); border-radius: 2px; min-height: 1px; }
+.seq-pbar[data-text]::after { content: attr(data-text); position: absolute; left: 0; right: 0; top: 1px; text-align: center; font: 600 8px ui-monospace, Consolas, monospace; color: var(--muted); }
+button.icon.capture-auto { font-size: 11px; letter-spacing: -1px; }
+.seq-view.melodic .seq-grid { flex: none; }
+.seq-view.melodic .seq-params { flex: 1; height: auto; }
+.seq-head > * { flex: none; }
+.seq-head > .seq-name { flex: 1; }

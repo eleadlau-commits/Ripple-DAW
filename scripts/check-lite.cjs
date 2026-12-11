@@ -859,6 +859,62 @@ const shot = process.argv[3];
     await page.waitForFunction(() => !ripple.song.room.midi.find((c) => c.id === ripple.roll.id).cc);
     await page.keyboard.press('Control+y');
     await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).cc?.bend);
+    // Step sequencer (Live 13): Alt+S shows the clip as steps. Its notes convert (nothing
+    // changes); a drum pattern's steps click and paint into ordinary notes, one undo step each;
+    // repeats from the parameter lane, a lane's own length (polymeter); To notes keeps them.
+    const rollNotes = () => page.evaluate(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes);
+    const notesBefore = await rollNotes();
+    await page.keyboard.press('Alt+s');
+    await page.waitForSelector('#roll .seq-view:not([hidden]) .seq-convert');
+    await page.click('#roll .seq-convert');
+    await page.waitForFunction(() => !!ripple.song.room.midi.find((c) => c.id === ripple.roll.id).seq);
+    assert.deepEqual(await rollNotes(), notesBefore, 'converting to steps changes no note');
+    assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Notes to steps');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.room.midi.find((c) => c.id === ripple.roll.id).seq);
+    await page.evaluate(() => ripple.song.change('Test steps', (w) => ripple.L.updateMidi(w, ripple.roll.id, { notes: [], seq: ripple.L.newSeq('drum') })));
+    await page.waitForSelector('#roll .seq-step[data-lane="0"][data-step="0"]');
+    assert.ok(await page.evaluate(() => ripple.roll.steps()?.mode === 'drum'), 'the roll shows the steps');
+    await page.click('#roll .seq-step[data-lane="0"][data-step="0"]');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes.length > 0);
+    const kicks = (await rollNotes()).filter((n) => n.p === 36).map((n) => n.t);
+    assert.deepEqual(kicks.slice(0, 1), [0], 'a kick on step 1');
+    const undos1 = await page.evaluate(() => ripple.song.undos.length);
+    const c4 = await page.locator('#roll .seq-step[data-lane="1"][data-step="4"]').boundingBox();
+    const c6 = await page.locator('#roll .seq-step[data-lane="1"][data-step="6"]').boundingBox();
+    await page.mouse.move(c4.x + c4.width / 2, c4.y + c4.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(c6.x + c6.width / 2, c6.y + c6.height / 2, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).seq.lanes[1].hits.length === 3);
+    assert.equal(await page.evaluate(() => ripple.song.undos.length), undos1 + 1, 'a painted run is one undo step');
+    assert.deepEqual((await rollNotes()).filter((n) => n.p === 38 && n.t < 2).map((n) => n.t), [1, 1.25, 1.5], 'snares painted as notes');
+    // Repeats (ratchets): lane 2 is shown in the parameter lane; drag step 5's bar to the top.
+    await page.selectOption('#roll .seq-param', 'r');
+    const bar5 = await page.locator('#roll .seq-pbar[data-step="4"]').boundingBox();
+    await page.mouse.move(bar5.x + bar5.width / 2, bar5.y + bar5.height - 2);
+    await page.mouse.down();
+    await page.mouse.move(bar5.x + bar5.width / 2, bar5.y - 20, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).seq.lanes[1].hits.find((h) => h.s === 4)?.r === 8);
+    assert.equal((await rollNotes()).filter((n) => n.p === 38 && n.t >= 1 && n.t < 1.25).length, 8, 'eight repeats in the step');
+    // The kick lane three steps long: it drifts against the bar.
+    await page.fill('#roll .seq-row[data-lane="0"] .seq-len', '3');
+    await page.press('#roll .seq-row[data-lane="0"] .seq-len', 'Enter');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).seq.lanes[0].steps === 3);
+    assert.deepEqual((await rollNotes()).filter((n) => n.p === 36).map((n) => n.t).slice(0, 4), [0, 0.75, 1.5, 2.25], 'polymeter');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).seq.lanes[0].steps === 16);
+    // The Session plays it as any clip: the engine has the notes.
+    assert.ok(await page.evaluate(() => ripple.song.midiClips().find((c) => c.id === ripple.roll.id).notes.length >= 9));
+    const kept = await rollNotes();
+    await page.click('#roll .seq-bar button:has-text("To notes")');
+    await page.waitForFunction(() => !ripple.song.room.midi.find((c) => c.id === ripple.roll.id).seq);
+    assert.deepEqual(await rollNotes(), kept, 'To notes keeps every note');
+    await page.waitForSelector('#roll .seq-convert');
+    await page.keyboard.press('Alt+s');
+    await page.waitForSelector('#roll .seq-view', { state: 'hidden' });
+    await page.mouse.click(rb.x + rb.width - 20, rb.y + 30);
     await page.keyboard.press('Escape');
     assert.ok(await page.evaluate(() => !document.body.classList.contains('roll-open')), 'Esc closes the roll');
     await page.keyboard.press('Home');
@@ -1515,6 +1571,32 @@ const shot = process.argv[3];
     await page.waitForFunction(() => !ripple.ui.playing);
     // Undo the override's own volume change and the written pass.
     while (await page.evaluate(() => !!ripple.song.tracks()[2].automation.gain)) {
+      await page.keyboard.press('Control+Z');
+      await page.waitForTimeout(100);
+    }
+
+    // Capture Automation (Live 13): playing, not recording, Automation Arm off, a hand on track
+    // 3's volume; Ctrl+Alt+A writes the moves as its automation, one undo step.
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.ui.playing && ripple.engine.position() > 4800);
+    await page.mouse.move(knob3.x, knob3.y);
+    await page.mouse.down();
+    for (let i = 1; i <= 10; i++) { await page.mouse.move(knob3.x, knob3.y - i * 4); await page.waitForTimeout(40); }
+    await page.mouse.up();
+    assert.ok(await page.evaluate(() => !ripple.song.tracks()[2].automation.gain), 'nothing written yet');
+    const capUndos = await page.evaluate(() => ripple.song.undos.length);
+    await page.keyboard.press('Control+Alt+a');
+    await page.waitForFunction(() => ripple.song.tracks()[2].automation.gain?.length >= 2, null, { timeout: 3000 });
+    assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Capture automation');
+    assert.equal(await page.evaluate(() => ripple.song.undos.length), capUndos + 1, 'one undo step');
+    const captured = await page.evaluate(() => ripple.song.tracks()[2].automation.gain);
+    assert.ok(captured.at(-1)[1] > captured[0][1], 'it went up, as the knob did');
+    assert.equal(await page.evaluate(() => ripple.ui.autoKeys.get(2)), 'gain', 'the lane shows what was captured');
+    await page.click('#capture-auto'); // nothing new since: a toast, no change
+    assert.equal(await page.evaluate(() => ripple.song.undos.length), capUndos + 1);
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => !ripple.ui.playing);
+    while (await page.evaluate(() => !!ripple.song.tracks()[2].automation.gain || ripple.song.undos.at(-1)?.label === 'Volume')) {
       await page.keyboard.press('Control+Z');
       await page.waitForTimeout(100);
     }
@@ -2424,6 +2506,14 @@ const shot = process.argv[3];
         return { quiet: mid(quiet), loud: mid(loud), n: [quiet.length, loud.length] };
       }, slotInfo.lane);
       assert.ok(halves.n[0] > 5 && halves.n[1] > 5, `heard both halves several times (${JSON.stringify(halves)})`);
+      // Capture Automation over a playing Session clip: the moves go into its envelopes.
+      await q.waitForFunction(() => ripple.ui.playing);
+      await q.evaluate(async (lane) => { for (let i = 0; i <= 10; i++) { ripple.autorec.move(lane, 'pan', -1 + i / 5); await new Promise((r) => setTimeout(r, 30)); } }, slotInfo.lane);
+      await q.evaluate(() => ripple.commands.run('capture-automation'));
+      await q.waitForFunction(({ lane, scene }) => ripple.L.sessionSlot(ripple.song.room, lane, scene)?.envelopes?.pan?.length >= 2, slotInfo, { timeout: 3000 });
+      assert.ok(await q.evaluate(() => !ripple.song.tracks()[ripple.song.clips().find((k) => k.name === 'Pad').lane].automation?.pan), 'not the track\'s automation');
+      await q.keyboard.press('Control+z');
+      await q.waitForFunction(({ lane, scene }) => !ripple.L.sessionSlot(ripple.song.room, lane, scene)?.envelopes?.pan, slotInfo, { timeout: 3000 });
       assert.ok(halves.loud > 0.01 && halves.quiet < halves.loud * 0.3, `the envelope is heard on its loop (${JSON.stringify(halves)})`);
 
       // Session to Arrangement with the Automation Arm: a move while it records writes the

@@ -110,6 +110,8 @@
 //                chance 0..1, choices, interval, direction (0 up, 1 down, 2 both) };
 //                midiVelocity { on, drive -1..1, low, high, random (0..1) }
 //   room.midi[]  groove?: the id of a groove from GROOVES, applied as the clip plays
+//   room.midi[] and MIDI slots  seq?: the clip's step pattern (Live 13's Step Sequencer), which
+//                writes ordinary notes into it; see core/steps.js
 //   room.groove  { amount 0..1.3, grooves: { [id]: { timing, random, velocity } } } the groove
 //                pool: its global amount and each groove's amounts (0..1)
 //   room.session { scenes: [{ id, name }], slots: { [lane]: { [sceneId]: slot } } }   the Session
@@ -153,6 +155,8 @@ export { DEVICE_KINDS, DEVICE_MODULES };
 export { registerDevice } from './devices/registry.js';
 export { autoPanOf } from './devices/auto-pan.js';
 export * from './sound4.js';
+import { seqOf } from './steps.js';
+export * from './steps.js';
 import { activeTake, addMarker, addTake, chooseTake, itemOf, itemsIn, makeItem, newId, removeItem, removeMarker, roomOf, updateItem, updateMarker, updateRoom } from './model.js';
 
 export const RATE = 48000; // Ripple's one sample rate
@@ -3195,6 +3199,7 @@ function normMidi(c) {
   return {
     ...(c.scale ? { scale: scaleOf(c.scale) } : {}),
     ...(GROOVES.some((g) => g.id === c.groove) ? { groove: c.groove } : {}),
+    ...(seqOf(c.seq) ? { seq: seqOf(c.seq) } : {}),
     id: String(c.id),
     lane: clamp(Math.round(num(c.lane, 0)), 0, MAX_TRACKS - 1),
     at: Math.max(0, Math.round(num(c.at, 0) * 1000) / 1000),
@@ -3252,7 +3257,8 @@ export function addMidiClip(world, roomId, { lane = 0, at = 0, len, name = 'MIDI
   return clip;
 }
 
-// Changes a MIDI clip: any of lane, at, len, offset, name, notes, scale, cc, groove ('' none).
+// Changes a MIDI clip: any of lane, at, len, offset, name, notes, scale, cc, groove ('' none),
+// seq (its step pattern, core/steps.js; '' none).
 export function updateMidi(world, id, changes) {
   const m = midiFind(world, id);
   if (!m) return null;
@@ -3261,6 +3267,7 @@ export function updateMidi(world, id, changes) {
   const defined = Object.fromEntries(Object.entries(changes).filter(([, v]) => v != null));
   m.list[m.i] = normMidi({ ...c, ...defined });
   if (changes.groove === '') delete m.list[m.i].groove;
+  if (changes.seq === '') delete m.list[m.i].seq;
   if (changes.envLoop === 0) delete m.list[m.i].envLoop;
   updateRoom(world, m.room.id, { midi: m.list });
   return m.list[m.i];
@@ -3742,6 +3749,7 @@ export function slotOf(x) {
       loop: loopBeats(x.loop),
       ...withLanes(x.cc),
       ...(GROOVES.some((g) => g.id === x.groove) ? { groove: x.groove } : {}),
+      ...(seqOf(x.seq) ? { seq: seqOf(x.seq) } : {}),
       ...slotEnvelopes(x),
       launch: launchOf(x.launch),
       follow: followOf(x.follow),
@@ -3974,7 +3982,7 @@ export function slotFromClip(world, clipId) {
       .filter((n) => n.t >= -1e-9 && n.t < len)
       .map((n) => ({ ...n, t: Math.max(0, n.t), d: Math.min(n.d, len - Math.max(0, n.t)) }));
     const envelopes = c.envelopes && Object.fromEntries(Object.entries(c.envelopes).map(([k, ps]) => [k, ps.map((p) => [Math.max(0, p[0] - c.offset), ...p.slice(1)])]));
-    return slotOf({ kind: 'midi', name: c.name, notes, loop: len, cc: lanesIn(c.cc, c.offset, c.offset + len, -c.offset), groove: c.groove, envelopes, envLoop: c.envLoop });
+    return slotOf({ kind: 'midi', name: c.name, notes, loop: len, cc: lanesIn(c.cc, c.offset, c.offset + len, -c.offset), groove: c.groove, envelopes, envLoop: c.envLoop, seq: c.offset < 1e-9 ? c.seq : undefined });
   }
   const item = itemOf(world, clipId);
   const room = item ? roomOf(world, item.room) : null;
@@ -4010,7 +4018,7 @@ export function updateSlot(world, roomId, lane, sceneId, changes) {
   const room = roomOf(world, roomId);
   const x = room && sessionSlot(room, lane, sceneId);
   if (!x) return null;
-  const defined = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v != null && ['notes', 'name', 'loop', 'gain', 'cc', 'groove', 'envelopes', 'envLoop'].includes(k)));
+  const defined = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v != null && ['notes', 'name', 'loop', 'gain', 'cc', 'groove', 'envelopes', 'envLoop', 'seq'].includes(k)));
   // Launch and follow settings change a field or more at a time.
   if (changes.launch) defined.launch = { ...x.launch, ...changes.launch };
   if (changes.follow) defined.follow = { ...x.follow, ...changes.follow };
