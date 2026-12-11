@@ -34,6 +34,12 @@ export function applyTrackFx(w, lane, t) {
     w.rl_sidechain(lane, DEVICE_CODE.comp, t.sidechain.comp ?? -1, t.sidechain.compPre ? 1 : 0);
     w.rl_sidechain(lane, DEVICE_CODE.gate, t.sidechain.gate ?? -1, t.sidechain.gatePre ? 1 : 0);
   }
+  // MIDI effects (core/lite.js midiFxFloats), before the instrument.
+  const midifx = t.midifx || t.effects?.midifx;
+  if (midifx && w.rl_track_midifx) {
+    new Float32Array(w.memory.buffer, w.rl_midifx_ptr(), midifx.length).set(midifx);
+    w.rl_track_midifx(lane);
+  }
   if (t.chain) {
     const codes = t.chain.map((k) => DEVICE_CODE[k]).filter((x) => x != null);
     w.rl_track_chain(lane, packChain(codes), codes.length);

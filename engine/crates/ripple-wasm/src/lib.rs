@@ -15,6 +15,7 @@ use ripple_engine::devices::{
 use ripple_engine::effects::{Effect, EFFECT_FLOATS};
 use ripple_engine::fx::{CompSettings, EqSettings};
 use ripple_engine::master::LimiterSettings;
+use ripple_engine::midifx::{MidiFxSettings, MIDIFX_FLOATS};
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
@@ -67,6 +68,8 @@ struct State {
     slot_info: SlotInfo,
     /// Each track's session for `rl_session_ptr`, `SESSION_FIELDS` a track.
     session: Vec<f64>,
+    /// Settings for the next `rl_track_midifx`.
+    midifx: [f32; MIDIFX_FLOATS],
 }
 
 /// How many numbers `rl_session_ptr` gives a track.
@@ -216,6 +219,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             pad: [0.0; PAD_SETTINGS],
             slot_info: SlotInfo::default(),
             session: Vec::new(),
+            midifx: [0.0; MIDIFX_FLOATS],
         })
     });
     0
@@ -957,6 +961,28 @@ pub extern "C" fn rl_track_effect(track: u32, device: u32) -> i32 {
             Command::SetTrackEffect {
                 track: track as usize,
                 effect,
+            },
+        )
+    })
+}
+
+/// Where to write a track's MIDI effects for `rl_track_midifx` (`MIDIFX_FLOATS` numbers, in
+/// the order `ripple_engine::midifx::MidiFxSettings::from_floats` reads).
+#[no_mangle]
+pub extern "C" fn rl_midifx_ptr() -> usize {
+    with(|st| st.midifx.as_mut_ptr() as usize)
+}
+
+/// A track's MIDI effects (before its instrument), from the numbers at `rl_midifx_ptr`.
+#[no_mangle]
+pub extern "C" fn rl_track_midifx(track: u32) -> i32 {
+    with(|st| {
+        let settings = MidiFxSettings::from_floats(&st.midifx);
+        send(
+            st,
+            Command::SetMidiFx {
+                track: track as usize,
+                settings,
             },
         )
     })

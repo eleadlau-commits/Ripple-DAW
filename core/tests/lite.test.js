@@ -557,16 +557,17 @@ test('automation reaches the devices: engine numbers, ranges, lanes and set valu
   // (Param::index), so older songs keep their numbers.
   const base = L.AUTOMATABLE.filter((a) => a.param < L.MORE_SENDS_AT);
   assert.deepEqual(base.map((a) => a.param), base.map((_, i) => i));
-  assert.equal(base.length, 4 + 52);
+  assert.equal(base.length, 4 + 60);
   assert.equal(L.AUTOMATABLE[4].key, 'eqCut');
   assert.equal(L.AUTOMATABLE[25].key, 'utilityWidth', 'the first 22 keep their numbers');
   assert.equal(L.AUTOMATABLE[26].key, 'autoFilterCutoff');
-  assert.equal(base.at(-1).key, 'multibandOutput');
+  assert.equal(base[55].key, 'multibandOutput');
+  assert.equal(base.at(-1).key, 'midiVelocityRandom', 'the MIDI effects after it');
   assert.deepEqual(['reverbSize', 'reverbDamp', 'reverbMix', 'delayTime', 'delayFeedback', 'delayTone', 'delayMix'].map((k) => L.AUTOMATABLE.find((a) => a.key === k).param), [42, 43, 44, 45, 46, 47, 48]);
   const more = L.AUTOMATABLE.filter((a) => a.param >= L.MORE_SENDS_AT);
   assert.deepEqual(more.map((a) => [a.key, a.param, a.send]), 'CDEFGH'.split('').map((k, i) => [`send${k}`, 128 + i, 2 + i]));
   // Each device parameter names a real setting of its device.
-  for (const a of L.AUTOMATABLE.filter((x) => x.device)) assert.ok(a.field in L.DEVICE_SETTINGS[a.device](null), a.key);
+  for (const a of L.AUTOMATABLE.filter((x) => x.device)) assert.ok(a.field in (L.DEVICE_SETTINGS[a.device] || L.MIDI_FX_SETTINGS[a.device])(null), a.key);
   assert.equal(L.autoText('chorusRate', 0.8), '0.80 Hz');
   assert.equal(L.autoText('chorusMix', 0.5), '50%');
   // Every device parameter's range is the setting's own.

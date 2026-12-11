@@ -8,6 +8,7 @@ import { knob, dbText, panText } from './knob.js';
 import { eqDb, freqAt, xOfFreq, filterDb, lfoAt, bandsAt } from './eqcurve.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
+import { midiFxCards } from './midifx-ui.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -313,6 +314,15 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (!t.ret) out.push(name);
 
     padEls = null;
+    // The MIDI effects, before the instrument.
+    if (t.instrument && !t.ret && !t.group) {
+      const liveMidi = (key, k, v) => {
+        const next = { ...t, [key]: { ...t[key], [k]: v } };
+        engine.fx(t.lane, { ...next, midifx: L.midiFxFloats(next, L.clipScaleOf(song.world, song.roomId, t.lane)) });
+      };
+      const withAuto = (key, fn) => { autoCtx = { track: t, device: key }; try { return fn(); } finally { autoCtx = null; } };
+      out.push(...midiFxCards(t, { h, param, device, toggle, withAuto }, liveMidi, commit, change));
+    }
     if (t.instrument && !t.plugins.some((p) => p.slot === -1)) {
       if (t.instrumentKind === 'sampler') out.push(samplerDevice(t));
       else if (t.instrumentKind === 'drums') out.push(drumDevice(t));
@@ -488,7 +498,9 @@ export function createDevices({ root, song, engine, change, ui }) {
   function addDeviceButton(t) {
     const box = h('div', 'add-device');
     const missing = L.DEVICES.filter((d) => !t.chain.includes(d.key));
-    if (!missing.length) return box;
+    // An instrument track takes MIDI effects too (they go before its instrument).
+    const midiMissing = t.instrument && !t.ret && !t.group ? L.MIDI_FX.filter((d) => !t.midiChain.includes(d.key)) : [];
+    if (!missing.length && !midiMissing.length) return box;
     const b = h('button', 'dev-btn add-device-btn', '+');
     b.title = 'Add a device to this track';
     b.onclick = (e) => { e.stopPropagation(); adding = !adding; render(); };
@@ -499,6 +511,13 @@ export function createDevices({ root, song, engine, change, ui }) {
         const c = h('button', 'plug-choice', d.name);
         c.dataset.add = d.key;
         c.onclick = (e) => { e.stopPropagation(); adding = false; change(`Add ${d.name}`, (w, r) => L.addDevice(w, r, t.lane, d.key)); };
+        menu.append(c);
+      }
+      if (midiMissing.length) menu.append(h('small', 'dev-note', 'MIDI effects'));
+      for (const d of midiMissing) {
+        const c = h('button', 'plug-choice', d.name);
+        c.dataset.addMidi = d.key;
+        c.onclick = (e) => { e.stopPropagation(); adding = false; change(`Add ${d.name}`, (w, r) => L.addMidiFx(w, r, t.lane, d.key)); };
         menu.append(c);
       }
       box.append(menu);

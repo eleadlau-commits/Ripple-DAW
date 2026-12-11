@@ -115,3 +115,27 @@ test('bends read as -1..1 around the centre', async () => {
   assert.ok(Math.abs(bendValue(127, 127) - 1) < 2e-4);
   assert.deepEqual(lanesFrom([{ kind: 0, number: 1, value: 0.5, t: 0 }, { kind: 0, number: 1, value: 0.5, t: 1 }], 0, 1), { cc1: [[0, 64]] }, 'repeats are dropped');
 });
+
+test('capture takes the last stretch played, stopped or running, once', () => {
+  let playing = false, t = 0, w = 0;
+  const engine = { noteOn() {}, noteOff() {} };
+  const m = createMidiInput({ engine, targets: () => [2], now: () => t, playing: () => playing, clock: () => w });
+  assert.equal(m.capture(), null);
+  m.noteOn(60, 100); w = 0.5; m.noteOff(60);
+  playing = true;
+  t = 4; w = 1; m.noteOn(62, 90); t = 4.5; w = 1.5; m.noteOff(62);
+  const got = m.capture();
+  assert.equal(got.playing, true);
+  assert.deepEqual(got.events.map((e) => [e.p, e.v, e.t, e.lanes]), [[62, 90, 4, [2]], [62, 0, 4.5, [2]]]);
+  // Taken, with what came before it.
+  assert.equal(m.capture(), null);
+  playing = false;
+  w = 9; m.noteOn(60, 100); w = 9.5; m.noteOff(60);
+  const stopped = m.capture();
+  assert.equal(stopped.playing, false);
+  assert.deepEqual(stopped.events.map((e) => [e.p, e.w]), [[60, 9], [60, 9.5]]);
+  // What was recorded isn't captured again.
+  m.startRecording(); m.noteOn(64, 100); m.noteOff(64); m.stopRecording(0, 10);
+  assert.equal(m.capture(), null);
+  assert.equal(m.recordedEvents().length, 2);
+});

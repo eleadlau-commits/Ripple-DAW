@@ -67,6 +67,17 @@
 //                it shares the audio) playing one take over a part of it, with short
 //                crossfades where two meet; every segment carries the same takeGroup.
 //   track        takeLanes?: true shows the track's takes as lanes under it
+//   track        midiChain?: ['midiArp' | 'midiChord' | 'midiScale' | 'midiLength' | 'midiRandom' |
+//                'midiVelocity', ...] the MIDI effects before the instrument, in order (Live's
+//                MIDI effects), each with its settings in the track field of that name:
+//                midiArp { on, style (ARP_STYLES), rate (beats), gate 0..1, octaves 1..4, hold };
+//                midiChord { on, shifts [6 × semitones, 0 none] }; midiScale { on, follow (the
+//                track's clip scale), root, mode }; midiLength { on, beats }; midiRandom { on,
+//                chance 0..1, choices, interval, direction (0 up, 1 down, 2 both) };
+//                midiVelocity { on, drive -1..1, low, high, random (0..1) }
+//   room.midi[]  groove?: the id of a groove from GROOVES, applied as the clip plays
+//   room.groove  { amount 0..1.3, grooves: { [id]: { timing, random, velocity } } } the groove
+//                pool: its global amount and each groove's amounts (0..1)
 //   room.session { scenes: [{ id, name }], slots: { [lane]: { [sceneId]: slot } } }   the Session
 //                view's clip grid. A track is its lane (tracks have no other id), so slots move
 //                with lanes as clips do. An audio slot { kind: 'audio', media, name, offset,
@@ -458,6 +469,15 @@ export const AUTOMATABLE = [
   dev('multiband', 'midGain', 'Multiband mid gain', -24, 24, 'dB'),
   dev('multiband', 'highGain', 'Multiband high gain', -24, 24, 'dB'),
   dev('multiband', 'output', 'Multiband output', -24, 24, 'dB'),
+  // The MIDI effects (engine midifx.rs; DeviceParam::ArpRate on).
+  dev('midiArp', 'rate', 'Arpeggiator rate', 1 / 32, 4, 'beats', true),
+  dev('midiArp', 'gate', 'Arpeggiator gate', 0.05, 1, ''),
+  dev('midiLength', 'beats', 'Note Length', 1 / 64, 16, 'beats', true),
+  dev('midiRandom', 'chance', 'Random chance', 0, 1, ''),
+  dev('midiVelocity', 'drive', 'Velocity drive', -1, 1, ''),
+  dev('midiVelocity', 'low', 'Velocity out low', 0, 1, ''),
+  dev('midiVelocity', 'high', 'Velocity out high', 0, 1, ''),
+  dev('midiVelocity', 'random', 'Velocity random', 0, 1, ''),
   // Sends C onwards came later: their engine numbers start at MORE_SENDS_AT (Param::index), so
   // older songs' numbers stay the same. The rest are numbered in order.
   ...'CDEFGH'.split('').map((k, i) => ({ key: `send${k}`, name: `Send ${k}`, min: 0, max: 1, send: i + 2, param: MORE_SENDS_AT + i })),
@@ -664,7 +684,8 @@ export function autoText(key, v) {
   if (a.unit === 'dB') return `${v.toFixed(1)} dB`;
   if (a.unit === 'ms') return `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`;
   if (a.unit === ':1') return `${v.toFixed(1)}:1`;
-  if (['mix', 'depth', 'amount', 'lfoAmount', 'feedback', 'envAmount', 'size', 'damp', 'resonance'].includes(a.field)) return `${Math.round(v * 100)}%`;
+  if (a.unit === 'beats') return `${+v.toFixed(3)} beats`;
+  if (['mix', 'depth', 'amount', 'lfoAmount', 'feedback', 'envAmount', 'size', 'damp', 'resonance', 'chance', 'gate', 'low', 'high', 'random'].includes(a.field)) return `${Math.round(v * 100)}%`;
   if (a.field === 'width') return `${Math.round(v * 100)}%`;
   return v.toFixed(2);
 }
@@ -1107,6 +1128,8 @@ function normTrack(saved, lane) {
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
     takeLanes: !!saved?.takeLanes,
+    midiChain: midiChainOf(saved?.midiChain),
+    ...Object.fromEntries(MIDI_FX.map((d) => [d.key, MIDI_FX_SETTINGS[d.key](saved?.[d.key])])),
   };
 }
 
@@ -1209,10 +1232,11 @@ export function setTrack(world, roomId, lane, changes) {
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
   if (changes.sampler) merged.sampler = { ...now.sampler, ...changes.sampler, amp: { ...now.sampler.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.sampler.filterAmp, ...(changes.sampler.filterAmp || {}) } };
   if (changes.sidechain) merged.sidechain = { ...now.sidechain, ...changes.sidechain };
+  for (const d of MIDI_FX) if (changes[d.key]) merged[d.key] = { ...now[d.key], ...changes[d.key] };
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'plugins', 'automation', 'takeLanes']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'plugins', 'automation', 'takeLanes', 'midiChain', ...MIDI_FX.map((d) => d.key)]) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -1840,6 +1864,7 @@ export function scaleOf(s) {
 function normMidi(c) {
   return {
     ...(c.scale ? { scale: scaleOf(c.scale) } : {}),
+    ...(GROOVES.some((g) => g.id === c.groove) ? { groove: c.groove } : {}),
     id: String(c.id),
     lane: clamp(Math.round(num(c.lane, 0)), 0, MAX_TRACKS - 1),
     at: Math.max(0, Math.round(num(c.at, 0) * 1000) / 1000),
@@ -1875,7 +1900,7 @@ export function addMidiClip(world, roomId, { lane = 0, at = 0, len, name = 'MIDI
   return clip;
 }
 
-// Changes a MIDI clip: any of lane, at, len, offset, name, notes, scale, cc.
+// Changes a MIDI clip: any of lane, at, len, offset, name, notes, scale, cc, groove ('' none).
 export function updateMidi(world, id, changes) {
   const m = midiFind(world, id);
   if (!m) return null;
@@ -1883,6 +1908,7 @@ export function updateMidi(world, id, changes) {
   if (changes.lane != null && isGroupLane(world, m.room.id, changes.lane)) changes = { ...changes, lane: null };
   const defined = Object.fromEntries(Object.entries(changes).filter(([, v]) => v != null));
   m.list[m.i] = normMidi({ ...c, ...defined });
+  if (changes.groove === '') delete m.list[m.i].groove;
   updateRoom(world, m.room.id, { midi: m.list });
   return m.list[m.i];
 }
@@ -1899,9 +1925,11 @@ export function removeClip(world, id) {
 // A MIDI clip as the timeline and the engine see it: notes in seconds from the clip's start,
 // only those that start inside it, cut at its end.
 // Notes are in beats, so under a tempo map they go through it.
-export function midiView(c, tempo) {
+export function midiView(c, tempo, pool = null) {
   const map = tempoMap(tempo);
   const notes = [];
+  // A groove moves the notes (in beats) as the clip plays; the clip keeps them where they are.
+  if (c.groove && pool) c = { ...c, notes: grooveNotes(c.notes, c.groove, pool, beatAt(map, c.at) - c.offset) };
   if (map.steady) {
     const beat = 60 / tempo.bpm;
     for (const n of c.notes) {
@@ -2755,4 +2783,178 @@ function writeComp(world, roomId, g, ranges, now) {
 // The take a time on a group's main lane plays, or null where the comp has a gap.
 export function compTakeAt(group, t) {
   return group?.ranges.find((r) => t >= r.from - EPS && t < r.to)?.take ?? null;
+}
+
+// ---- MIDI effects (engine midifx.rs): before a track's instrument ----
+
+export const MIDI_FX = [
+  { key: 'midiArp', name: 'Arpeggiator' },
+  { key: 'midiChord', name: 'Chord' },
+  { key: 'midiScale', name: 'Scale' },
+  { key: 'midiLength', name: 'Note Length' },
+  { key: 'midiRandom', name: 'Random' },
+  { key: 'midiVelocity', name: 'Velocity' },
+];
+export const ARP_STYLES = ['up', 'down', 'updown', 'random', 'played'];
+// The arpeggiator's rates and Note Length's lengths, in beats, as note values.
+export const ARP_RATES = [[1 / 32, '1/128'], [1 / 16, '1/64'], [0.125, '1/32'], [1 / 6, '1/16T'], [0.25, '1/16'], [1 / 3, '1/8T'], [0.5, '1/8'], [2 / 3, '1/4T'], [1, '1/4'], [2, '1/2'], [4, '1 bar']];
+const MIDI_FX_KEYS = MIDI_FX.map((d) => d.key);
+const SHIFTS = 6;
+export const MIDI_FX_SETTINGS = {
+  midiArp: (x) => ({
+    on: x?.on !== false && !!x, style: pick(ARP_STYLES, x?.style, 'up'), rate: clamp(num(x?.rate, 0.25), 1 / 32, 4),
+    gate: clamp(num(x?.gate, 0.5), 0.05, 1), octaves: clamp(Math.round(num(x?.octaves, 1)), 1, 4), hold: !!x?.hold,
+  }),
+  midiChord: (x) => ({
+    on: x?.on !== false && !!x,
+    shifts: Array.from({ length: SHIFTS }, (_, i) => clamp(Math.round(num(Array.isArray(x?.shifts) ? x.shifts[i] : [4, 7][i] ?? 0, 0)), -36, 36)),
+  }),
+  midiScale: (x) => ({ on: x?.on !== false && !!x, follow: x?.follow !== false, root: clamp(Math.round(num(x?.root, 0)), 0, 11), mode: Object.hasOwn(SCALES, x?.mode) ? x.mode : 'major' }),
+  midiLength: (x) => ({ on: x?.on !== false && !!x, beats: clamp(num(x?.beats, 0.25), 1 / 64, 16) }),
+  midiRandom: (x) => ({
+    on: x?.on !== false && !!x, chance: clamp(num(x?.chance, 0.5), 0, 1), choices: clamp(Math.round(num(x?.choices, 1)), 1, 24),
+    interval: clamp(Math.round(num(x?.interval, 12)), 1, 24), direction: clamp(Math.round(num(x?.direction, 0)), 0, 2),
+  }),
+  midiVelocity: (x) => ({
+    on: x?.on !== false && !!x, drive: clamp(num(x?.drive, 0), -1, 1), low: clamp(num(x?.low, 0), 0, 1),
+    high: clamp(num(x?.high, 1), 0, 1), random: clamp(num(x?.random, 0), 0, 1),
+  }),
+};
+export function midiChainOf(c) {
+  const out = [];
+  for (const k of Array.isArray(c) ? c : []) if (MIDI_FX_KEYS.includes(k) && !out.includes(k)) out.push(k);
+  return out;
+}
+export const isMidiFx = (key) => MIDI_FX_KEYS.includes(key);
+
+// Adds a MIDI effect to a track's chain at `index` (the end if left out), switched on; one
+// already there just moves. Only instrument tracks take them.
+export function addMidiFx(world, roomId, lane, key, index) {
+  const t = tracksOf(world, roomId)[lane];
+  if (!t || !t.instrument || !MIDI_FX_KEYS.includes(key)) return null;
+  const chain = t.midiChain.filter((k) => k !== key);
+  chain.splice(index == null ? chain.length : clamp(index, 0, chain.length), 0, key);
+  const changes = { midiChain: chain };
+  if (!t.midiChain.includes(key)) changes[key] = { ...MIDI_FX_SETTINGS[key]({}), on: true };
+  return setTrack(world, roomId, lane, changes);
+}
+export function removeMidiFx(world, roomId, lane, key) {
+  const t = tracksOf(world, roomId)[lane];
+  if (!t) return null;
+  return setTrack(world, roomId, lane, { midiChain: t.midiChain.filter((k) => k !== key) });
+}
+export const moveMidiFx = (world, roomId, lane, key, index) => addMidiFx(world, roomId, lane, key, index);
+
+// The scale a Scale device that follows uses: the first of the track's clips that has one on.
+export function clipScaleOf(world, roomId, lane) {
+  const c = midiClipsOf(world, roomId).find((m) => m.lane === lane && m.scale?.on);
+  return c ? c.scale : null;
+}
+
+// A scale's notes as a 12-bit mask (bit 0 the root).
+export const scaleMask = (mode) => (SCALES[mode] || SCALES.major).steps.reduce((m, s) => m | (1 << s), 0);
+
+// A track's MIDI effects as the numbers the engine reads (midifx.rs MidiFxSettings::from_floats);
+// clipScale: the scale a following Scale device takes (clipScaleOf).
+export function midiFxFloats(t, clipScale = null) {
+  const v = new Array(48).fill(0);
+  const chain = midiChainOf(t?.midiChain);
+  v[0] = chain.length;
+  chain.forEach((k, i) => { v[1 + i] = MIDI_FX_KEYS.indexOf(k); });
+  const S = (k) => MIDI_FX_SETTINGS[k](t?.[k] ?? {});
+  const a = S('midiArp'), c = S('midiChord'), sc = S('midiScale'), l = S('midiLength'), r = S('midiRandom'), ve = S('midiVelocity');
+  const on = (k, x) => (chain.includes(k) && x.on ? 1 : 0);
+  v.splice(8, 6, on('midiArp', a), ARP_STYLES.indexOf(a.style), a.rate, a.gate, a.octaves, a.hold ? 1 : 0);
+  v.splice(16, 7, on('midiChord', c), ...c.shifts);
+  const key = sc.follow && clipScale ? clipScale : sc;
+  v.splice(24, 3, on('midiScale', sc), key.root, scaleMask(key.mode));
+  v.splice(28, 2, on('midiLength', l), l.beats);
+  v.splice(32, 5, on('midiRandom', r), r.chance, r.choices, r.interval, r.direction);
+  v.splice(40, 5, on('midiVelocity', ve), ve.drive, ve.low, ve.high, ve.random);
+  return v;
+}
+
+// ---- Grooves: swing applied to MIDI clips as they play (Live's groove pool) ----
+
+// Generated swing grooves: `base` beats a step (8ths or 16ths), and where the second step of
+// each pair lands, as a share of the pair (0.5 straight).
+export const GROOVES = [8, 16].flatMap((div) => [54, 58, 62, 66, 71].map((pc) => ({
+  id: `swing${div}-${pc}`, name: `Swing ${div}ths ${pc}%`, base: div === 8 ? 0.5 : 0.25, swing: pc / 100,
+})));
+const grooveAmounts = (x) => ({ timing: clamp(num(x?.timing, 1), 0, 1), random: clamp(num(x?.random, 0), 0, 1), velocity: clamp(num(x?.velocity, 0), 0, 1) });
+export function groovePoolOf(room) {
+  const g = room?.groove;
+  return {
+    amount: clamp(num(g?.amount, 1), 0, 1.3),
+    grooves: Object.fromEntries(GROOVES.map((x) => [x.id, grooveAmounts(g?.grooves?.[x.id])])),
+  };
+}
+export function setGroovePool(world, roomId, { amount, groove, changes } = {}) {
+  const room = roomOf(world, roomId);
+  if (!room) return null;
+  const now = groovePoolOf(room);
+  const saved = { amount: amount != null ? clamp(num(amount, 1), 0, 1.3) : now.amount, grooves: { ...(room.groove?.grooves || {}) } };
+  if (groove && GROOVES.some((g) => g.id === groove)) saved.grooves[groove] = grooveAmounts({ ...now.grooves[groove], ...changes });
+  updateRoom(world, roomId, { groove: saved });
+  return groovePoolOf(roomOf(world, roomId));
+}
+
+// Where a note at beat `b` (of the song) goes under a swing of `base` and `swing`: the second
+// step of each pair moves to `swing` of the pair, and everything between follows in straight
+// lines, so a note on the beat stays put.
+export function swingBeat(b, base, swing) {
+  const pair = 2 * base, k = Math.floor(b / pair + 1e-9), pos = b - k * pair;
+  const mid = pair * swing;
+  const to = pos < base ? pos * (mid / base) : mid + (pos - base) * ((pair - mid) / base);
+  return k * pair + to;
+}
+// How close `b` is to an off-step of the groove: 1 on it, 0 a half step or more away.
+const offness = (b, base) => {
+  const pos = ((b / base) % 2 + 2) % 2; // 0 on a pair's first step, 1 on its second
+  return clamp(1 - Math.abs(pos - 1) * 2, 0, 1);
+};
+// A note's own repeatable "random" -1..1 (the same each time it plays).
+const noteRandom = (n, i) => {
+  let h = (Math.round(n.t * 960) * 73856093) ^ (n.p * 19349663) ^ (i * 83492791);
+  h = Math.imul(h ^ (h >>> 13), 0x5bd1e995);
+  return ((h ^ (h >>> 15)) >>> 0) / 2147483648 - 1;
+};
+// A clip's notes with a groove from the pool applied (`b0`: the song beat its beat 0 is on).
+export function grooveNotes(notes, id, pool, b0 = 0) {
+  const g = GROOVES.find((x) => x.id === id);
+  if (!g) return notes;
+  const p = pool?.grooves?.[id] || grooveAmounts(null), amount = pool?.amount ?? 1;
+  return notes.map((n, i) => {
+    const b = b0 + n.t;
+    let t = n.t + (swingBeat(b, g.base, g.swing) - b) * p.timing * amount;
+    if (p.random > 0) t += noteRandom(n, i) * p.random * amount * g.base * 0.2;
+    const v = p.velocity > 0 ? clamp(Math.round(n.v * (1 - 0.4 * p.velocity * amount * offness(b, g.base) * (g.swing - 0.5) * 4)), 1, 127) : n.v;
+    return { ...n, t: Math.max(0, t), v };
+  });
+}
+// Writes a clip's groove into its notes and takes the groove off (Live's Commit).
+export function commitGroove(world, id) {
+  const m = midiFind(world, id);
+  if (!m) return null;
+  const c = m.list[m.i];
+  if (!c.groove) return c;
+  const b0 = beatAt(tempoMapOf(m.room), c.at) - c.offset;
+  const notes = grooveNotes(c.notes, c.groove, groovePoolOf(m.room), b0);
+  return updateMidi(world, id, { notes, groove: '' });
+}
+
+// ---- Recording into MIDI clips: overdub, record quantisation ----
+
+// Record quantisation (Live's): none, or a grid in beats.
+export const REC_QUANTS = [['none', 0], ['1/4', 1], ['1/8', 0.5], ['1/8T', 1 / 3], ['1/16', 0.25], ['1/16T', 1 / 6], ['1/32', 0.125]];
+// Notes' starts on a grid of `grid` beats (0: as played), each keeping its length.
+export function quantizeStarts(notes, grid) {
+  if (!(grid > 0)) return notes;
+  return notes.map((n) => ({ ...n, t: Math.max(0, Math.round(n.t / grid) * grid) }));
+}
+// Notes played over a clip merged into it (MIDI arrangement overdub): `notes` in beats of the
+// clip; a new note on the same key and beat as an old one takes its place.
+export function mergeNotes(old, notes) {
+  const out = old.filter((o) => !notes.some((n) => n.p === o.p && Math.abs(n.t - o.t) < 1 / 64));
+  return [...out, ...notes].map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p);
 }

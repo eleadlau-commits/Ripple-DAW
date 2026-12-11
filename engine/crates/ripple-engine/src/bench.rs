@@ -847,7 +847,68 @@ pub fn run_sustain(tracks: usize, block: usize, blocks: usize) -> Report {
     synth_tracks(tracks, block, blocks, notes, len)
 }
 
+/// Instrument tracks each holding a four-note chord; with `fx`, every track runs it through the
+/// MIDI effects (an arpeggiator up two octaves in sixteenths, then Chord, Scale and Velocity),
+/// so the synth plays a fresh chord every sixteenth.
+pub fn run_arp(tracks: usize, block: usize, blocks: usize, fx: bool) -> Report {
+    use crate::midifx::*;
+    let len = SAMPLE_RATE as u64 * 600;
+    let notes = [48, 55, 60, 64]
+        .map(|pitch| Note {
+            start: 0,
+            len,
+            pitch,
+            velocity: 0.8,
+        })
+        .to_vec();
+    let mut s = MidiFxSettings::default().with_order(&[
+        Kind::Arp,
+        Kind::Chord,
+        Kind::Scale,
+        Kind::Velocity,
+    ]);
+    s.arp = ArpSettings {
+        on: fx,
+        style: Style::UpDown,
+        rate: 0.25,
+        gate: 0.8,
+        octaves: 2,
+        hold: false,
+    };
+    s.chord = ChordSettings {
+        on: fx,
+        shifts: [7, 12, 0, 0, 0, 0],
+    };
+    s.scale.on = fx;
+    s.velocity = VelocitySettings {
+        on: fx,
+        drive: 0.3,
+        low: 0.3,
+        high: 1.0,
+        random: 0.2,
+    };
+    synth_tracks_with(
+        tracks,
+        block,
+        blocks,
+        Arc::new(Notes::new(notes)),
+        len,
+        Some(s),
+    )
+}
+
 fn synth_tracks(tracks: usize, block: usize, blocks: usize, notes: Arc<Notes>, len: u64) -> Report {
+    synth_tracks_with(tracks, block, blocks, notes, len, None)
+}
+
+fn synth_tracks_with(
+    tracks: usize,
+    block: usize,
+    blocks: usize,
+    notes: Arc<Notes>,
+    len: u64,
+    midi: Option<crate::midifx::MidiFxSettings>,
+) -> Report {
     let (mut engine, mut ctl) = new(Config {
         max_block: block,
         tracks,
@@ -873,6 +934,9 @@ fn synth_tracks(tracks: usize, block: usize, blocks: usize, notes: Arc<Notes>, l
             },
         })
         .unwrap();
+        if let Some(settings) = midi {
+            ctl.send(Command::SetMidiFx { track: t, settings }).unwrap();
+        }
     }
     ctl.send(Command::Play).unwrap();
     let mut left = vec![0.0; block];

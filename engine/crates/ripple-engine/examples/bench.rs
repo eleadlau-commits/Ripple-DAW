@@ -25,6 +25,11 @@ fn main() {
             print(bench::run_synth(tracks, 8, block, 1000));
         }
     }
+    println!("32 synth tracks each holding a chord, without and with MIDI effects (arpeggiator in 16ths up two octaves, chord, scale, velocity):");
+    for &block in &[64, 128] {
+        print(bench::run_arp(32, block, 1000, false));
+        print(bench::run_arp(32, block, 1000, true));
+    }
     println!("a whole mix: groups of 8, gate, saturator, EQ, sidechained compressor, utility, sends, master glue and limiter:");
     for &block in &[32, 64, 128] {
         for &tracks in &[16, 32, 64] {

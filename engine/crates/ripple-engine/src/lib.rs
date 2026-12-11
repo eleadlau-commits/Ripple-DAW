@@ -24,6 +24,7 @@ mod dsp;
 pub mod effects;
 pub mod fx;
 pub mod master;
+pub mod midifx;
 pub mod session;
 pub use clock::{Follow, FollowAction, Quant};
 pub use session::{NextView, PlayingView, SessionClip, SessionView, SlotEntry, SlotInfo, SCENES};
@@ -908,6 +909,12 @@ pub enum Command {
         pad: usize,
         sample: Option<Arc<Sample>>,
     },
+    /// A track's MIDI effects (Arpeggiator, Chord, Scale, Note Length, Random, Velocity),
+    /// before its instrument: on its clips' notes and on live input.
+    SetMidiFx {
+        track: usize,
+        settings: midifx::MidiFxSettings,
+    },
     /// Plays (velocity above 0) or lets go of a note on an instrument track's built-in
     /// instrument at once, armed or not: clicking a Drum Rack pad, or a key of the Sampler.
     Audition {
@@ -1403,6 +1410,7 @@ impl Controller {
             | C::SetDrumPad { track, .. }
             | C::SetDrumPadSample { track, .. }
             | C::Audition { track, .. }
+            | C::SetMidiFx { track, .. }
             | C::SetAutomation { track, .. } => *track = self.lane(*track),
             _ => {}
         }
@@ -1548,8 +1556,10 @@ struct Track {
     pdc: dsp::Delay,
     /// Its clip in the session view.
     session: session::Session,
-    /// Live notes for the player, heard at the start of the next block.
+    /// Live notes for the player (or the MIDI effects), heard at the start of the next block.
     live: Vec<NoteEvent>,
+    /// The MIDI effects before the instrument (boxed: cold, and its pitch maps are 2 kB).
+    midifx: Box<midifx::MidiFx>,
     /// Timed live notes ([`LiveNote`]): the engine clock's frame each is heard on.
     timed: Vec<(u64, NoteEvent)>,
     /// The transport jumped (or started): the MIDI clips' controller lanes send where they
@@ -1734,6 +1744,9 @@ impl Track {
         if d.multiband != self.applied.multiband {
             self.fx.multiband.set(&d.multiband);
         }
+        if d.midi != self.applied.midi {
+            self.midifx.set(&d.midi);
+        }
         self.fx_on = d.effects_on();
         *self.applied = *d;
     }
@@ -1896,6 +1909,8 @@ pub struct Engine {
     events: Vec<NoteEvent>,
     /// Room for sorting `events` without allocating (as long as its capacity).
     event_scratch: Vec<NoteEvent>,
+    /// The MIDI effects' second buffer of events (the same capacity as `events`).
+    fx_events: Vec<NoteEvent>,
     /// Whether the last block rolled: when it stops, held notes are let go.
     was_rolling: bool,
     /// A track's own latency or the routing changed: compensate again after the commands.
@@ -2013,6 +2028,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             player: None,
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
+            midifx: Box::default(),
             timed: Vec::with_capacity(LIVE),
             chase: false,
             auto: Default::default(),
@@ -2041,6 +2057,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         key_buf: [buf(), buf()],
         events: Vec::with_capacity(EVENTS),
         event_scratch: vec![NoteEvent::note(0, false, 0, 0.0); EVENTS],
+        fx_events: Vec::with_capacity(EVENTS),
         was_rolling: false,
         pdc_dirty: false,
         master_gain: 1.0,
@@ -2305,6 +2322,7 @@ impl Engine {
     fn release_all_notes(&mut self) {
         for t in &mut self.tracks {
             t.chase = true;
+            t.midifx.reset();
             if t.instrument {
                 t.builtin_release_all();
                 if let Some(p) = &mut t.player {
@@ -2709,7 +2727,7 @@ impl Engine {
                     // Heard only on a track that is listening (armed, or monitoring In).
                     Some(t) if t.instrument && pitch < 128 => {
                         if t.monitoring() {
-                            if t.player.is_some() {
+                            if t.player.is_some() || t.midifx.active() {
                                 live_note(&mut t.live, pitch, true, velocity, &self.status);
                             } else {
                                 t.builtin_note(true, pitch, velocity);
@@ -2720,7 +2738,7 @@ impl Engine {
                 },
                 Command::NoteOff { track, pitch } => match self.tracks.get_mut(track) {
                     Some(t) if t.instrument => {
-                        if t.player.is_some() {
+                        if t.player.is_some() || t.midifx.active() {
                             live_note(&mut t.live, pitch, false, 0.0, &self.status);
                         } else {
                             t.builtin_note(false, pitch, 0.0);
@@ -2737,7 +2755,7 @@ impl Engine {
                     Some(t) if t.instrument && number < 128 && kind != EventKind::Note => {
                         let value = kind.clamp(value);
                         if hears_control(t.monitoring(), kind, number, value) {
-                            if t.player.is_some() {
+                            if t.player.is_some() || t.midifx.active() {
                                 live_event(
                                     &mut t.live,
                                     NoteEvent::control(0, kind, number, value),
@@ -2960,6 +2978,15 @@ impl Engine {
                         self.give_back(old);
                     }
                 }
+                Command::SetMidiFx { track, settings } => match self.tracks.get_mut(track) {
+                    Some(t) => {
+                        t.base.midi = settings;
+                        t.applied.midi = settings;
+                        t.midifx.set(&settings);
+                        t.devices_dirty |= t.device_autos > 0;
+                    }
+                    None => self.refuse(),
+                },
                 Command::Audition {
                     track,
                     pitch,
@@ -3197,10 +3224,10 @@ impl Engine {
             let fed = group && rt.fed[ti];
             let monitoring = track.monitoring();
             let ringing = track.instrument
-                && match &track.player {
+                && (match &track.player {
                     Some(p) => p.sounding(),
                     None => track.builtin_active(),
-                };
+                } || track.midifx.busy());
             // A return's reverb and delay ring on after what was sent to it stops.
             let tail = match ret {
                 Some(_) => {
@@ -3332,12 +3359,10 @@ impl Engine {
                 {
                     self.status.refused.fetch_add(1, Ordering::Relaxed);
                 }
-                if track.player.is_some() {
-                    // Live notes land at the block's start, before the timeline's.
-                    for e in track.live.drain(..) {
-                        if events.len() < EVENTS {
-                            events.push(e);
-                        }
+                // Live notes land at the block's start, before the timeline's.
+                for e in track.live.drain(..) {
+                    if events.len() < EVENTS {
+                        events.push(e);
                     }
                 }
                 // Timed live notes due in this block, on their frames (late ones at its start).
@@ -3357,6 +3382,26 @@ impl Engine {
                 // order they came, so a controller's later step at a frame wins (a stable sort:
                 // the unstable one could swap a chased value with the step on the same frame).
                 dsp::sort_stable_by_key(events, &mut self.event_scratch, |e| (e.at, e.on));
+                // The MIDI effects change them before the instrument hears them.
+                if track.midifx.active() {
+                    let clock = midifx::FxClock {
+                        clock: self.clock,
+                        quarters: if rolling {
+                            transport.quarters()
+                        } else {
+                            self.clock as f64 / beat
+                        },
+                        beat,
+                        rolling,
+                        frames: n,
+                    };
+                    track.midifx.process(
+                        events,
+                        &mut self.fx_events,
+                        &mut self.event_scratch,
+                        &clock,
+                    );
+                }
                 if let Some(p) = &mut track.player {
                     if takeover.is_some() {
                         p.release_all(); // at the block's start: a plug-in takes no frame for it

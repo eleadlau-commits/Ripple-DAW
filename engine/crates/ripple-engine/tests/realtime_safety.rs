@@ -526,6 +526,59 @@ fn process_never_allocates_or_frees() {
             })
             .unwrap();
         }
+        // MIDI effects on the synth / sampler track, the player track and the automated track:
+        // every kind, in changing orders, switched on and off (what they leave sounding ends),
+        // with the arpeggiator holding and played live and by the clips.
+        if round % 4 == 1 {
+            use ripple_engine::midifx::*;
+            let kinds = Kind::ALL;
+            let k = round as usize % KINDS;
+            let mut s = MidiFxSettings::default().with_order(&[&kinds[k..], &kinds[..k]].concat());
+            s.arp = ArpSettings {
+                on: round % 8 != 1,
+                style: [
+                    Style::Up,
+                    Style::Down,
+                    Style::UpDown,
+                    Style::Random,
+                    Style::Played,
+                ][k % 5],
+                rate: [0.125, 0.25, 1.0 / 3.0, 0.5][k % 4],
+                gate: 0.6,
+                octaves: 1 + (k % 4) as u8,
+                hold: round % 12 == 5,
+            };
+            s.chord = ChordSettings {
+                on: true,
+                shifts: [4, 7, 12, -12, 0, 19],
+            };
+            s.scale = ScaleSettings {
+                on: round % 3 == 0,
+                root: (round % 12) as u8,
+                mask: 0b1010_1011_0101,
+            };
+            s.length = LengthSettings {
+                on: round % 5 < 3,
+                beats: 0.5,
+            };
+            s.random = RandomSettings {
+                on: true,
+                chance: 0.5,
+                choices: 3,
+                interval: 7,
+                direction: 2,
+            };
+            s.velocity = VelocitySettings {
+                on: true,
+                drive: 0.3,
+                low: 0.2,
+                high: 0.9,
+                random: 0.3,
+            };
+            for track in [1, 6, 7, 99] {
+                ctl.send(Command::SetMidiFx { track, settings: s }).unwrap();
+            }
+        }
         // Live controllers on the synth / sampler track and the player track, and refused ones.
         for (track, kind, number) in [
             (6, EventKind::Bend, 0),

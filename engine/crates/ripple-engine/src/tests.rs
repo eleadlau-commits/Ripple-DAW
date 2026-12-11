@@ -3990,3 +3990,106 @@ fn the_loop_coming_round_lets_the_sustain_pedal_up() {
         "up after the loop came round"
     );
 }
+
+type EarNotes = Arc<std::sync::Mutex<Vec<(u64, bool, u8)>>>;
+
+/// An instrument for tests that writes down each note it is given: (timeline frame, on, pitch).
+struct Ear(EarNotes);
+
+impl Plugin for Ear {
+    fn process(&mut self, t: &Transport, events: &[NoteEvent], _: &mut [f32], _: &mut [f32]) {
+        let mut h = self.0.lock().unwrap();
+        for e in events.iter().filter(|e| e.is_note()) {
+            h.push((t.position + e.at as u64, e.on, e.pitch));
+        }
+    }
+}
+
+fn arp_settings() -> midifx::MidiFxSettings {
+    let mut s = midifx::MidiFxSettings::default().with_order(&[midifx::Kind::Arp]);
+    s.arp.on = true;
+    s.arp.rate = 0.25;
+    s
+}
+
+#[test]
+fn an_arpeggiator_plays_a_clips_chord_at_its_rate() {
+    let (mut e, mut c) = small();
+    let heard: EarNotes = Default::default();
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(synth::SynthSettings::default()),
+    })
+    .unwrap();
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Instrument,
+        plugin: Some(Box::new(Ear(heard.clone()))),
+    })
+    .unwrap();
+    // A chord held for a bar at 120 bpm (a sixteenth is 6000 frames).
+    let chord = [60, 64, 67].map(|pitch| Note {
+        start: 0,
+        len: 96_000,
+        pitch,
+        velocity: 0.8,
+    });
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: MidiClip {
+            id: 1,
+            start: 0,
+            len: 96_000,
+            notes: Arc::new(Notes::new(chord.to_vec())),
+        },
+    })
+    .unwrap();
+    c.send(Command::SetMidiFx {
+        track: 0,
+        settings: arp_settings(),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    for _ in 0..(48_000 / 64) {
+        run(&mut e, 64);
+    }
+    let ons: Vec<_> = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|h| h.1)
+        .map(|h| (h.0, h.2))
+        .collect();
+    assert_eq!(
+        &ons[..4],
+        &[(0, 60), (6000, 64), (12_000, 67), (18_000, 60)],
+        "{ons:?}"
+    );
+    assert_eq!(ons.len(), 8, "a sixteenth each for half a second");
+    // Stopped, with the track armed, a key played live arpeggiates at once.
+    c.send(Command::Stop).unwrap();
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: true,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    heard.lock().unwrap().clear();
+    c.send(Command::NoteOn {
+        track: 0,
+        pitch: 50,
+        velocity: 0.8,
+    })
+    .unwrap();
+    for _ in 0..(13_000 / 64) {
+        run(&mut e, 64);
+    }
+    let live: Vec<_> = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|h| h.1)
+        .map(|h| h.2)
+        .collect();
+    assert_eq!(live, [50, 50, 50], "now, and a sixteenth and two later");
+}

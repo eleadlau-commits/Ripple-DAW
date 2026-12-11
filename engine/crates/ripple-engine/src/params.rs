@@ -9,6 +9,7 @@ use crate::effects::{
     ReverbFxSettings,
 };
 use crate::fx::{CompSettings, EqSettings};
+use crate::midifx::MidiFxSettings;
 
 /// Every built-in device's settings on a track, as set (before automation) or as applied.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -24,6 +25,8 @@ pub struct DeviceSettings {
     pub reverb: ReverbFxSettings,
     pub delay: DelayFxSettings,
     pub multiband: MultibandSettings,
+    /// The MIDI effects before the instrument.
+    pub midi: MidiFxSettings,
 }
 
 impl DeviceSettings {
@@ -101,10 +104,19 @@ pub enum DeviceParam {
     MbMidGain,
     MbHighGain,
     MbOutput,
+    // The MIDI effects (midifx.rs).
+    ArpRate,
+    ArpGate,
+    LengthBeats,
+    RandomChance,
+    VelDrive,
+    VelLow,
+    VelHigh,
+    VelRandom,
 }
 
 /// How many there are; their codes are 0..DEVICE_PARAMS in the order of [`DeviceParam::ALL`].
-pub const DEVICE_PARAMS: usize = 52;
+pub const DEVICE_PARAMS: usize = 60;
 
 impl DeviceParam {
     pub const ALL: [DeviceParam; DEVICE_PARAMS] = {
@@ -162,6 +174,14 @@ impl DeviceParam {
             MbMidGain,
             MbHighGain,
             MbOutput,
+            ArpRate,
+            ArpGate,
+            LengthBeats,
+            RandomChance,
+            VelDrive,
+            VelLow,
+            VelHigh,
+            VelRandom,
         ]
     };
 
@@ -173,10 +193,10 @@ impl DeviceParam {
         Self::ALL.get(code).copied()
     }
 
-    /// The device it belongs to.
-    pub fn device(self) -> Device {
+    /// The device it belongs to (none for a MIDI effect's: those sit before the instrument).
+    pub fn device(self) -> Option<Device> {
         use DeviceParam::*;
-        match self {
+        Some(match self {
             EqCut | EqLowFreq | EqLow | EqMidFreq | EqMid | EqMidQ | EqHighFreq | EqHigh => {
                 Device::Eq
             }
@@ -193,7 +213,9 @@ impl DeviceParam {
             MbLowFreq | MbHighFreq | MbAmount | MbLowGain | MbMidGain | MbHighGain | MbOutput => {
                 Device::Multiband
             }
-        }
+            ArpRate | ArpGate | LengthBeats | RandomChance | VelDrive | VelLow | VelHigh
+            | VelRandom => return None,
+        })
     }
 
     /// The range a value is held to, in the parameter's own unit (Hz, dB, ms, ratio, 0..1): the
@@ -240,6 +262,11 @@ impl DeviceParam {
             MbLowFreq => (30.0, 2000.0),
             MbHighFreq => (400.0, 16_000.0),
             MbLowGain | MbMidGain | MbHighGain | MbOutput => (-24.0, 24.0),
+            ArpRate => (1.0 / 32.0, 4.0),
+            ArpGate => (0.05, 1.0),
+            LengthBeats => (1.0 / 64.0, 16.0),
+            RandomChance | VelLow | VelHigh | VelRandom => (0.0, 1.0),
+            VelDrive => (-1.0, 1.0),
         }
     }
 
@@ -309,6 +336,14 @@ impl DeviceParam {
             MbMidGain => s.multiband.bands[1].gain_db = v,
             MbHighGain => s.multiband.bands[2].gain_db = v,
             MbOutput => s.multiband.output_db = v,
+            ArpRate => s.midi.arp.rate = v,
+            ArpGate => s.midi.arp.gate = v,
+            LengthBeats => s.midi.length.beats = v,
+            RandomChance => s.midi.random.chance = v,
+            VelDrive => s.midi.velocity.drive = v,
+            VelLow => s.midi.velocity.low = v,
+            VelHigh => s.midi.velocity.high = v,
+            VelRandom => s.midi.velocity.random = v,
         }
     }
 }
@@ -333,17 +368,21 @@ mod tests {
         assert_eq!(s.utility.width, 0.0);
         DeviceParam::EqMid.apply(&mut s, 3.5);
         assert_eq!(s.eq.mid_db, 3.5);
-        assert_eq!(DeviceParam::EqMid.device(), Device::Eq);
-        assert_eq!(DeviceParam::GateRange.device(), Device::Gate);
+        assert_eq!(DeviceParam::EqMid.device(), Some(Device::Eq));
+        assert_eq!(DeviceParam::GateRange.device(), Some(Device::Gate));
+        assert_eq!(DeviceParam::ArpGate.device(), None);
+        assert_eq!(DeviceParam::MbOutput.code(), 51);
+        DeviceParam::ArpGate.apply(&mut s, 2.0);
+        assert_eq!(s.midi.arp.gate, 1.0);
         // Codes saved before these devices keep their meaning; the new ones follow.
         assert_eq!(DeviceParam::UtilWidth.code(), 21);
         assert_eq!(DeviceParam::FilterCutoff.code(), 22);
-        assert_eq!(DeviceParam::MbOutput.code(), DEVICE_PARAMS - 1);
+        assert_eq!(DeviceParam::VelRandom.code(), DEVICE_PARAMS - 1);
         DeviceParam::MbHighGain.apply(&mut s, 3.0);
         assert_eq!(s.multiband.bands[2].gain_db, 3.0);
         DeviceParam::DelayTime.apply(&mut s, 250.0);
         assert!(!s.delay.sync && s.delay.ms == 250.0);
-        assert_eq!(DeviceParam::ChorusMix.device(), Device::Chorus);
+        assert_eq!(DeviceParam::ChorusMix.device(), Some(Device::Chorus));
         assert_eq!(s.effects_on(), 0);
         s.chorus.on = true;
         s.multiband.on = true;

@@ -67,12 +67,26 @@ export function lanesFrom(events, from, beat) {
   return out;
 }
 
-export function createMidiInput({ engine, targets, now, onChange = () => {}, onMessage = () => false }) {
+// Capture MIDI's memory: the notes played lately, recording or not.
+const HISTORY = 4096; // note events
+const HISTORY_S = 600; // seconds
+
+// playing(): whether the transport runs; clock(): seconds on a steady clock (the phrase's own
+// timing when the transport is stopped).
+export function createMidiInput({ engine, targets, now, playing = () => false, clock = () => performance.now() / 1000, onChange = () => {}, onMessage = () => false }) {
   const state = { computer: false, octave: 60, velocity: 100, devices: 0 };
   const held = new Map(); // pitch → lanes it was sent to
   let pedal = new Set(); // the lanes the sustain pedal went down on
   let recording = null; // { events: [], controls: [] }
   let recorded = []; // the last recording's controller events
+  let lastEvents = []; // and its note events
+  // Every note event lately: { p, v, t (song seconds), w (clock seconds), playing, lanes }.
+  let history = [];
+  const remember = (p, v, lanes, t = now()) => {
+    const w = clock();
+    history.push({ p, v, t, w, playing: !!playing(), lanes });
+    if (history.length > HISTORY || w - history[0].w > HISTORY_S) history = history.filter((e, i) => i > history.length - HISTORY && w - e.w <= HISTORY_S);
+  };
   const nativeMidi = () => !!engine.nativeMidi?.();
 
   // A controller to the target tracks (the pedal coming up also where it went down).
@@ -110,7 +124,8 @@ export function createMidiInput({ engine, targets, now, onChange = () => {}, onM
     const lanes = targets();
     held.set(p, lanes);
     for (const lane of lanes) engine.noteOn(lane, p, v / 127);
-    recording?.events.push({ p, v, t: now() });
+    recording?.events.push({ p, v, t: now(), w: clock() });
+    remember(p, v, lanes);
   }
 
   function off(p) {
@@ -118,7 +133,8 @@ export function createMidiInput({ engine, targets, now, onChange = () => {}, onM
     if (!lanes) return;
     held.delete(p);
     for (const lane of lanes) engine.noteOff(lane, p);
-    recording?.events.push({ p, v: 0, t: now() });
+    recording?.events.push({ p, v: 0, t: now(), w: clock() });
+    remember(p, 0, lanes);
   }
 
   let access = null;
@@ -177,7 +193,8 @@ export function createMidiInput({ engine, targets, now, onChange = () => {}, onM
   // unless mapping takes it (then the app didn't play it either, or it was learning).
   function nativeNote(p, v, t, channel = -1, device) {
     if (onMessage({ type: 'note', channel, number: p, value: v / 127, native: true, device })) return;
-    recording?.events.push({ p, v, t });
+    recording?.events.push({ p, v, t, w: clock() });
+    remember(p, v, targets(), t);
   }
 
   // A controller from the app's MIDI input ({ channel, kind, number, value }): played already
@@ -205,6 +222,27 @@ export function createMidiInput({ engine, targets, now, onChange = () => {}, onM
       onChange(state);
     },
     startRecording() { recording = { events: [], controls: [] }; },
+    // Capture MIDI: the last stretch played with the transport the same way (running or
+    // stopped) that has notes in it, since the last capture: { playing, events } (events as
+    // history keeps them), or null. Taken: it isn't captured twice.
+    capture() {
+      let end = history.length - 1;
+      while (end >= 0 && !(history[end].v > 0)) end--;
+      if (end < 0) return null;
+      const mode = history[end].playing;
+      let start = end;
+      while (start > 0 && history[start - 1].playing === mode) start--;
+      // Note-offs after the last note-on (in the same stretch) belong to it.
+      let stop = end;
+      while (stop + 1 < history.length && history[stop + 1].playing === mode) stop++;
+      const events = history.slice(start, stop + 1);
+      history = history.slice(stop + 1);
+      return { playing: mode, events };
+    },
+    get history() { return history; },
+    // The last recording's note events ({ p, v, t }: the playhead's song second; it jumps back
+    // where a loop wrapped).
+    recordedEvents() { return lastEvents; },
     get recording() { return !!recording; },
     // The notes played between `from` and `to` (seconds) so far, recording on (a Session slot
     // recording ends while others go on).
@@ -212,6 +250,8 @@ export function createMidiInput({ engine, targets, now, onChange = () => {}, onM
     // The notes played since startRecording, [{ p, t, d, v }] with t from `from` (seconds).
     stopRecording(from, to) {
       const events = recording?.events || [];
+      lastEvents = events;
+      history = []; // what was recorded isn't captured again
       recorded = (recording?.controls || []).filter((e) => e.t < to);
       recording = null;
       return notesFrom(events, from, to);
