@@ -283,6 +283,19 @@ export function clipShape(w, c) {
   });
 }
 
+// A warped clip's warp, for the rl_clip_add that follows (engine.js addClip's `warp`): mode
+// 0..3 (Beats, Tones, Complex, Re-Pitch; Tones and Re-Pitch are warped in the engine as they
+// play, from `points` [[beat from beat0, frame of the recording]], song beats from..to), 4 a
+// render, 5 a new render swapping in for the clip's last one on the next bar line.
+export function clipWarp(w, c) {
+  const k = c.warp;
+  if (!k) return;
+  const pts = k.points || [];
+  const buf = new Float64Array(w.memory.buffer, w.rl_points_ptr(pts.length), pts.length * 2);
+  pts.forEach((p, i) => buf.set(p, i * 2));
+  w.rl_clip_warp(k.mode, k.beat0 || 0, k.from || 0, k.to || 0);
+}
+
 // Taps these tracks (return r as RETURN_LANE + r) after their faders: stems in one pass, read
 // after each rl_process at rl_tap_ptr(i, channel). None takes them off.
 export function setTaps(w, lanes) {

@@ -609,6 +609,16 @@ export class Timeline {
       g.clip();
       g.fillStyle = 'rgba(0,0,0,0.85)';
       g.fillText(c.name, x0 + 6, y + 10);
+      // A warped clip whose render for the tempo now is being made: it plays its last one
+      // (keeping its beat) until the new one swaps in on a bar line.
+      if (s.rendering?.has(c.id)) {
+        const w = g.measureText('rendering').width + 10;
+        const rx = Math.max(x0 + 6, x1 - 4 - w - 4);
+        g.fillStyle = 'rgba(0,0,0,0.55)';
+        g.fillRect(rx, y + 3, w, 14);
+        g.fillStyle = 'rgba(255,255,255,0.9)';
+        g.fillText('rendering', rx + 5, y + 10);
+      }
       g.restore();
     }
     if (s.auto) this.drawAutomation(s);

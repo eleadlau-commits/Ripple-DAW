@@ -63,6 +63,7 @@ export function engineClips(clips) {
     const e = xf.get(c.id) || c;
     const f = (x) => Math.round(x * RATE);
     const out = { c, start: f(e.at), offset: f(e.offset), len: f(e.len), gain: c.gain, fadeIn: f(e.fadeIn), fadeOut: f(e.fadeOut) };
+    Object.defineProperty(out, 'seconds', { value: [e.at, e.len] }); // where it plays (s), not sent
     if (e.powerIn) out.powerIn = true;
     if (e.powerOut) out.powerOut = true;
     const g = A.clipEnvelopeFrames(c, 'gain', RATE, c.at - e.at), p = A.clipEnvelopeFrames(c, 'pan', RATE, c.at - e.at);
@@ -70,6 +71,39 @@ export function engineClips(clips) {
     if (p) out.panEnv = p;
     return out;
   });
+}
+
+// How the engine plays a warped clip (engine.js addClip's warp), or null for one that isn't:
+// Tones and Re-Pitch are warped in the engine as they play, from the recording, placed by
+// beats (so a tempo change is heard at once, with nothing rendered again): the song beat of
+// the recording's first frame, where the clip plays in beats, and its warp markers as (beat,
+// frame of the recording). Beats and Complex play the page's render (mode 4), which keeps its
+// beat through a tempo change until the new render swaps in. `e`: its engineClips entry.
+export function warpOf(c, e, tempo) {
+  if (!c.warp?.on || !c.map) return null;
+  const mode = L.warpMode(c.warp);
+  if (mode !== 'tones' && mode !== 'repitch') return { mode: 4 };
+  const w = c.warp;
+  const tm = L.tempoMap(tempo);
+  const end = L.warpBeat(w, c.raw);
+  const beats = [...new Set([0, ...(w.markers || []).map((m) => m.b), end])].filter(Number.isFinite).sort((a, b) => a - b);
+  // Rounded, so the same clip under another tempo (its beats kept) asks for nothing new.
+  const r = (x) => Math.round(x * 1e5) / 1e5;
+  const [at, len] = e.seconds || [e.start / RATE, e.len / RATE];
+  return {
+    mode: mode === 'tones' ? 1 : 3,
+    beat0: r(c.beat0),
+    from: r(L.beatAt(tm, at)),
+    to: r(L.beatAt(tm, at + len)),
+    points: beats.map((b) => [r(b), Math.round(L.warpSecond(w, b) * RATE * 100) / 100]),
+  };
+}
+
+// Whether two warps (warpOf) play the same in the engine: the same markers and mode, and
+// places within a thousandth of a beat (what rounding seconds can move a clip by).
+export function sameWarp(a, b) {
+  if (!a || !b || a.mode !== b.mode || JSON.stringify(a.points) !== JSON.stringify(b.points)) return false;
+  return ['beat0', 'from', 'to'].every((k) => Math.abs((a[k] ?? 0) - (b[k] ?? 0)) < 1e-3);
 }
 
 // The tempo map as the engine takes it (engine.js tempoMap): nothing for one steady tempo.
@@ -89,6 +123,9 @@ export class Song {
     this.files = {};
     this.audio = new Map(); // media id (or a warped render's key) → Promise<{ sample, peaks, seconds } | null>
     this.rendered = new Map(); // clip id → its last warped render { media, mode, env, pts, left, right }
+    this.ready = new Map(); // a warped render's key → its audio, once made
+    this.inflight = new Map(); // clip id → the key of its render being made (one at a time)
+    this.rendering = new Set(); // clip ids whose render for the song as it is isn't ready yet
     this.hits = new Map(); // media id → Promise<Uint32Array> its hits, frames
     this.hitSeconds = new Map(); // media id → its hits in seconds once known (null while looked for)
     this.numbers = new Map(); // item id → the engine's clip number
@@ -153,6 +190,9 @@ export class Song {
   reset() {
     this.audio = new Map();
     this.rendered = new Map();
+    this.ready = new Map();
+    this.inflight = new Map();
+    this.rendering = new Set();
     this.hits = new Map();
     this.hitSeconds = new Map();
     this.numbers = new Map();
@@ -234,8 +274,38 @@ export class Song {
     const mode = L.warpMode(c.warp), env = c.warp.envelope ?? 100;
     const pts = c.map.map(([o, s]) => [Math.round(o * RATE * 100) / 100, Math.round(s * RATE * 100) / 100]);
     const key = this.renderKey(c);
-    if (!this.audio.has(key)) this.audio.set(key, this.renderWarp(c, pts, mode, env).catch(() => null));
+    if (!this.audio.has(key)) {
+      const p = this.renderWarp(c, pts, mode, env).catch(() => null);
+      this.audio.set(key, p);
+      p.then((a) => { if (this.audio.get(key) === p) this.ready.set(key, a); });
+    }
     return this.audio.get(key);
+  }
+
+  // A warped clip's render for the song as it is, without waiting: its audio if it is made,
+  // else null, starting it (in the warp workers, side by side with other clips') unless one of
+  // this clip's is being made already; when that one is done the sync runs again (and starts
+  // the newest, if the song moved on meanwhile). So a tempo drag makes one render a clip at a
+  // time, never a queue of stale ones, and the page never waits for any.
+  renderSoon(c) {
+    const key = this.renderKey(c);
+    if (this.ready.has(key)) return this.ready.get(key);
+    if (!this.inflight.has(c.id)) {
+      this.inflight.set(c.id, key);
+      const done = () => {
+        if (this.inflight.get(c.id) === key) this.inflight.delete(c.id);
+        this.syncSoon();
+      };
+      this.played(c).then((a) => { this.ready.set(key, a); done(); }, done);
+    }
+    return null;
+  }
+
+  // One sync soon for many reasons (renders finishing together).
+  syncSoon() {
+    if (this.syncQueued) return;
+    this.syncQueued = true;
+    setTimeout(() => { this.syncQueued = false; this.sync(); }, 0);
   }
 
   renderKey(c) {
@@ -320,11 +390,15 @@ export class Song {
   }
 
   // Lets go of warped renders no clip plays any more.
+  // Lets go of warped renders no clip plays any more. Never waits: one still being made is
+  // left for a later sync.
   async dropRenders(used) {
-    for (const [key, p] of this.audio) {
-      if (!key.includes('|') || used.has(key)) continue;
+    const making = new Set(this.inflight.values());
+    for (const key of [...this.audio.keys()]) {
+      if (!key.includes('|') || used.has(key) || making.has(key) || !this.ready.has(key)) continue;
+      const a = this.ready.get(key);
       this.audio.delete(key);
-      const a = await p;
+      this.ready.delete(key);
       if (a?.sample != null) this.engine.freeSample?.(a.sample);
     }
   }
@@ -376,26 +450,65 @@ export class Song {
 
   async syncNow() {
     const clips = this.audioClips();
+    const tempo = this.tempo();
     const seen = new Set();
     const renders = new Set();
+    const rendering = new Set();
     for (const e of engineClips(clips)) {
       const c = e.c;
       seen.add(c.id);
-      const a = await this.played(c);
-      if (a?.warped) renders.add(this.renderKey(c));
-      if (!a) continue;
-      const key = [c.lane, e.offset, e.len, c.gain, e.fadeIn, e.fadeOut, c.media, c.stretch, a.sample, e.powerIn, e.powerOut, JSON.stringify(e.gainEnv), JSON.stringify(e.panEnv)].join('|');
+      const warp = warpOf(c, e, tempo);
+      const live = warp && warp.mode !== 4;
       const was = this.placed.get(c.id);
+      let a;
+      if (live) {
+        a = await this.media(c.media); // the recording: the engine warps it as it plays
+      } else if (warp && needsRender(c) && !this.offline) {
+        const key = this.renderKey(c);
+        a = this.renderSoon(c);
+        if (!a) {
+          // Not made yet: what the engine plays carries on (it keeps its beat), marked.
+          rendering.add(c.id);
+          if (was?.render) renders.add(was.render);
+          continue;
+        }
+        renders.add(key);
+      } else {
+        a = await this.played(c);
+        if (a?.warped) renders.add(this.renderKey(c));
+      }
+      if (!a) continue;
+      const render = a.warped ? this.renderKey(c) : null;
+      const key = [c.lane, e.offset, e.len, c.gain, e.fadeIn, e.fadeOut, c.media, c.stretch, a.sample, e.powerIn, e.powerOut, JSON.stringify(e.gainEnv), JSON.stringify(e.panEnv), JSON.stringify(warp)].join('|');
       const n = this.number(c.id);
-      if (was && was.key === key) {
+      const { c: _, ...clip } = e;
+      if (live) {
+        // Placed by beats in the engine: only sent again when it changes there (not for a
+        // tempo change, which moves nothing in beats; sending it again would start its windows
+        // afresh).
+        const liveKey = [c.lane, c.gain, e.fadeIn, e.fadeOut, c.media, a.sample, e.powerIn, e.powerOut, JSON.stringify(e.gainEnv), JSON.stringify(e.panEnv)].join('|');
+        const send = !was || was.liveKey !== liveKey || !sameWarp(was.warp, warp);
+        if (send) {
+          if (was) this.engine.removeClip(was.lane, n);
+          this.engine.addClip(c.lane, n, a.sample, { ...clip, offset: 0, len: Math.max(clip.len, 1), warp });
+        }
+        this.placed.set(c.id, { lane: c.lane, key, at: e.start, render: null, liveKey, warp: send ? warp : was.warp });
+        continue;
+      } else if (was && was.key === key) {
         if (was.at !== e.start) this.engine.moveClip(c.lane, n, e.start);
+      } else if (was && was.render && render && was.lane === c.lane) {
+        // A new render: playing, it swaps in for the old one on the next bar line (the engine
+        // crossfades them there); stopped, at once.
+        this.engine.addClip(c.lane, n, a.sample, { ...clip, warp: { mode: 5 } });
       } else {
         if (was) this.engine.removeClip(was.lane, n);
-        const { c: _, ...clip } = e;
-        this.engine.addClip(c.lane, n, a.sample, clip);
+        this.engine.addClip(c.lane, n, a.sample, warp ? { ...clip, warp: { mode: 4 } } : clip);
       }
-      this.placed.set(c.id, { lane: c.lane, key, at: e.start });
+      this.placed.set(c.id, { lane: c.lane, key, at: e.start, render });
     }
+    const changed = rendering.size !== this.rendering.size || [...rendering].some((id) => !this.rendering.has(id));
+    this.rendering = rendering;
+    if (changed) this.emit();
     for (const [id, was] of this.placed) {
       if (!seen.has(id)) {
         this.engine.removeClip(was.lane, this.number(id));

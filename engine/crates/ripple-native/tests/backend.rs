@@ -587,3 +587,35 @@ fn the_session_clock_and_a_beat_locked_tempo_run_from_the_pages_messages() {
         (Some(2 * 25_600 + 256), Some(7))
     );
 }
+
+#[test]
+fn a_warped_clip_plays_warped_by_the_engine_and_a_render_swaps_in() {
+    let (mut b, mut engine) = Backend::new(config(256));
+    let rec = b.add_sample(vec![0.4; 96_000], vec![0.4; 96_000]);
+    let render = b.add_sample(vec![0.2; 96_000], vec![0.2; 96_000]);
+    for m in [
+        json!({ "type": "tempo", "bpm": 120, "beats": 4, "offset": 0 }),
+        // Tones, warped as it plays from the recording (100 bpm in a song at 120).
+        json!({ "type": "clip", "track": 0, "clip": 1, "sample": rec, "start": 0, "len": 96000,
+                "warp": { "mode": 1, "beat0": 0, "from": 0, "to": 4, "points": [[0, 0], [4, 115200]] } }),
+        // A render (Beats), then its new render swapping in.
+        json!({ "type": "clip", "track": 1, "clip": 2, "sample": rec, "start": 0, "len": 96000, "warp": { "mode": 4 } }),
+        json!({ "type": "play" }),
+    ] {
+        assert!(b.handle(msg(m)).is_none());
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..8 {
+        engine.process(&mut l, &mut r);
+    }
+    assert!(l[100] > 0.4, "both sound: {}", l[100]);
+    b.handle(msg(json!({ "type": "clip", "track": 1, "clip": 2, "sample": render, "start": 0, "len": 96000, "warp": { "mode": 5 } })));
+    for _ in 0..8 {
+        engine.process(&mut l, &mut r);
+    }
+    assert!(
+        l[100] > 0.4,
+        "both still sound through the swap: {}",
+        l[100]
+    );
+}

@@ -758,7 +758,8 @@ const shot = process.argv[3];
     await page.waitForFunction((id) => ripple.song.placed.get(id)?.key.includes('|2|'), warpId, { timeout: 15000 });
     const after = await page.evaluate((id) => ripple.song.audioClips().find((x) => x.id === id), warpId);
     assert.ok(Math.abs(after.len - before.len * 2) < 0.01, `twice as long at half the tempo: ${before.len} → ${after.len}`);
-    assert.ok(await page.evaluate(() => [...ripple.song.audio.keys()].some((k) => k.includes('|tones|'))), 'stretched audio made');
+    // Tones is warped in the engine as it plays: the recording goes, with its beats.
+    assert.ok(await page.evaluate((id) => ripple.song.placed.get(id)?.warp?.mode === 1, warpId), 'warped in the engine (Tones)');
     await page.keyboard.press('Control+Z');
     await page.waitForFunction((bpm) => ripple.song.tempo().bpm === bpm, before.bpm);
 
@@ -1658,6 +1659,94 @@ const shot = process.argv[3];
       await m.waitForFunction((id) => !ripple.song.room.midi.find((c) => c.id === id).groove, id, { timeout: 3000 });
       assert.deepEqual(await m.evaluate((id) => ripple.song.room.midi.find((c) => c.id === id).notes.map((n) => +n.t.toFixed(3)), id), [0, 0.66, 1, 1.66]);
       await mctx.close();
+    }
+
+    // Tempo changes keep notes: a pad holds through header tempo edits and a drag of the tempo
+    // (one change after another), and its meter never drops. Then warped clips: a tempo edit
+    // never blocks the page (no long task over budget), their renders are marked while made,
+    // and they swap in.
+    {
+      const tctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+      const tp = await tctx.newPage();
+      tp.on('pageerror', (e) => errors.push(`tempo: ${e.message}`));
+      await tp.goto(`${url}?demo`);
+      await tp.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
+      await tp.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Pad', (w, r) => {
+          L.setTrack(w, r, 6, { instrument: L.synthOf({ amp: { attack: 5, decay: 50, sustain: 0.8, release: 200 } }) });
+          L.addMidiClip(w, r, { lane: 6, at: 0, len: 64, notes: [{ p: 57, t: 0, d: 60, v: 110 }] });
+        });
+      });
+      const held = await tp.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        const e = ripple.engine;
+        const seen = [];
+        e.seek(0);
+        e.play();
+        await new Promise((r) => setTimeout(r, 700));
+        const off = e.onStatus(() => seen.push(e.status.peaks[6]));
+        const bpm0 = ripple.song.tempo().bpm;
+        const tempo = (bpm) => ripple.song.change('Tempo', (w, r) => L.setTempo(w, r, { bpm }));
+        await tempo(bpm0 - 25); // the header
+        await new Promise((r) => setTimeout(r, 300));
+        for (let i = 1; i <= 12; i++) { tempo(bpm0 - 25 + i * 4); await new Promise((r) => setTimeout(r, 40)); } // a drag
+        await new Promise((r) => setTimeout(r, 400));
+        off();
+        e.stop();
+        const top = Math.max(...seen);
+        return { min: Math.min(...seen), top, n: seen.length, pos: e.status.position };
+      });
+      assert.ok(held.n > 30 && held.top > 0.05, `the pad sounds: ${JSON.stringify(held)}`);
+      assert.ok(held.min > held.top * 0.4, `the pad's meter never drops through the tempo changes: ${JSON.stringify(held)}`);
+
+      // Eight Complex-warped clips of 20 s (distinct tempos, so eight renders) on tracks 1..8.
+      await tp.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        const M = await import('/core/model.js');
+        const { wavFloat32 } = await import('/app/web/lite/wav.js');
+        const n = 48000 * 20, left = new Float32Array(n);
+        let x = 1;
+        for (let i = 0; i < n; i++) { x = (x * 1103515245 + 12345) >>> 0; left[i] = 0.2 * Math.sin(i * 0.031) + ((i % 12000) < 200 ? ((x / 2 ** 32) - 0.5) * 0.6 : 0); }
+        await ripple.song.addFileAs('m-warp-test', wavFloat32(left), 'audio/wav');
+        await ripple.song.media('m-warp-test');
+        await ripple.song.change('Warped', (w, r) => {
+          L.setTempo(w, r, { bpm: 120 });
+          for (const c of L.clipsOf(w, r)) L.removeClip(w, c.id);
+          for (let i = 0; i < 8; i++) {
+            const item = M.makeItem(w, r, { kind: 'memo', media: 'm-warp-test', mime: 'audio/wav', seconds: 20, takeName: 'Take 1', text: `Warp ${i}`, at: 0, lane: i });
+            L.setWarp(w, item.id, { on: true, bpm: 100 + i, mode: 'complex' });
+          }
+        });
+      });
+      await tp.waitForFunction(() => ripple.song.audioClips().length === 8 && ripple.song.rendering.size === 0 && ripple.song.placed.size === 8, null, { timeout: 60000 });
+      const edit = await tp.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        const long = [];
+        const obs = new PerformanceObserver((l) => { for (const e of l.getEntries()) long.push(Math.round(e.duration)); });
+        obs.observe({ type: 'longtask' });
+        ripple.engine.seek(0);
+        ripple.engine.play();
+        await new Promise((r) => setTimeout(r, 300));
+        const t0 = performance.now();
+        const changed = ripple.song.change('Tempo', (w, r) => L.setTempo(w, r, { bpm: 90 }));
+        const sync = performance.now() - t0; // the change and the sync it starts, until it returns
+        await changed;
+        const marked = ripple.song.rendering.size;
+        while (ripple.song.rendering.size && performance.now() - t0 < 60000) await new Promise((r) => setTimeout(r, 20));
+        const done = performance.now() - t0;
+        await new Promise((r) => setTimeout(r, 200));
+        obs.disconnect();
+        ripple.engine.stop();
+        const renders = new Set([...ripple.song.placed.values()].map((p) => p.render));
+        return { sync: Math.round(sync), marked, done: Math.round(done), long, renders: renders.size, workers: ripple.engine.warper().size };
+      });
+      console.log(`  tempo edit with 8 warped (Complex) clips of 20 s: ${edit.sync} ms on the page, all at the new tempo after ${edit.done} ms (${edit.workers} workers); long tasks: ${JSON.stringify(edit.long)}`);
+      assert.ok(edit.marked >= 1, `the clips are marked while they render: ${JSON.stringify(edit)}`);
+      assert.ok(edit.sync < 50, `the tempo edit returns at once: ${JSON.stringify(edit)}`);
+      assert.ok(Math.max(0, ...edit.long) < 200, `no long task over 200 ms: ${JSON.stringify(edit)}`);
+      assert.equal(edit.renders, 8, 'each clip plays its new render');
+      await tctx.close();
     }
 
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
