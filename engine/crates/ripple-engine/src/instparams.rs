@@ -11,6 +11,7 @@
 //! ([`crate::instrument::Builtin::set_params`]). The page lists the same fields in the same
 //! order (`core/lite.js` DEVICE_KINDS, checked by `core/tests/instparams.test.js`). Pure.
 
+use crate::chain::{KindInfo, Passthrough, Role};
 use crate::drift::DriftSettings;
 use crate::fm::FmSettings;
 use crate::sampler::{PadSettings, SamplerSettings};
@@ -24,6 +25,48 @@ pub const WAVETABLE: u16 = 98;
 pub const DRIFT: u16 = 99;
 pub const FM: u16 = 100;
 pub const DRUM_SAMPLER: u16 = 101;
+
+/// The holders' kinds (listed in the device registry, [`crate::kinds`]): each runs nothing.
+pub const KINDS: &[KindInfo] = &[
+    KindInfo::new(
+        SYNTH,
+        "synthParams",
+        SYNTH_FIELDS.len(),
+        Role::Params,
+        |_| Box::new(Passthrough),
+    ),
+    KindInfo::new(
+        SAMPLER,
+        "samplerParams",
+        SAMPLER_FIELDS.len(),
+        Role::Params,
+        |_| Box::new(Passthrough),
+    ),
+    KindInfo::new(
+        WAVETABLE,
+        "wavetableParams",
+        WAVETABLE_FIELDS.len(),
+        Role::Params,
+        |_| Box::new(Passthrough),
+    ),
+    KindInfo::new(
+        DRIFT,
+        "driftParams",
+        DRIFT_FIELDS.len(),
+        Role::Params,
+        |_| Box::new(Passthrough),
+    ),
+    KindInfo::new(FM, "fmParams", FM_FIELDS.len(), Role::Params, |_| {
+        Box::new(Passthrough)
+    }),
+    KindInfo::new(
+        DRUM_SAMPLER,
+        "drumSamplerParams",
+        DRUM_SAMPLER_FIELDS.len(),
+        Role::Params,
+        |_| Box::new(Passthrough),
+    ),
+];
 
 /// The page's field paths, in the order of the holder's numbers.
 pub const SYNTH_FIELDS: [&str; 13] = [

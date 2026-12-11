@@ -277,7 +277,7 @@ fn moving_a_spectral_setting_every_block_costs_little_more_than_holding_it() {
     // (every 512 frames). Worked out on every block a setting moved (automation, a macro), at
     // 32 frames they cost about 6 times the effect itself; worked out at the hop, about 1.6.
     let rows = bench::fx3_rows();
-    for (which, index, from, to) in [(6, 1, 40.0, 60.0), (7, 11, 0.0, 1.0)] {
+    for (which, index, from, to) in [(5, 1, 40.0, 60.0), (6, 11, 0.0, 1.0)] {
         let (what, code, effect) = &rows[which];
         let still = best_of(3, || {
             bench::run_device_auto(16, 32, 1500, *code, effect, None)
@@ -405,6 +405,31 @@ fn sixteen_tracks_of_each_round_three_effect_leave_headroom() {
     // Time with its delay sprayed, takes about a tenth of a fast desktop core here.
     for (which, (name, _, _)) in bench::fx3_rows().iter().enumerate() {
         let r = best_of(3, || bench::run_fx3(16, 128, 600, which));
+        println!("{name}: load {:.1}%", r.load() * 100.0);
+        assert!(
+            r.load() < 0.6,
+            "16 tracks of {name} use {:.1}% of the audio thread",
+            r.load() * 100.0
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn sixteen_tracks_of_each_registered_device_leave_headroom() {
+    let _turn = turn();
+    // 16 tracks of each device with a bench row in the registry (bench::device_rows, from
+    // KindInfo::bench): a device in a file of its own is gated here by giving it one.
+    let rows = bench::device_rows();
+    assert!(
+        rows.iter().any(|(_, code, _)| *code == 22),
+        "Auto Pan has a row"
+    );
+    for (name, code, effect) in rows {
+        let r = best_of(3, || bench::run_device(16, 128, 600, code, &effect));
         println!("{name}: load {:.1}%", r.load() * 100.0);
         assert!(
             r.load() < 0.6,

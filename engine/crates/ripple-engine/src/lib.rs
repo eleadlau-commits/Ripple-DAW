@@ -35,6 +35,7 @@ pub mod hybrid;
 pub mod inserts;
 pub mod instparams;
 pub mod instrument;
+pub mod kinds;
 pub mod master;
 pub mod midifx;
 pub mod mpe;
@@ -55,6 +56,7 @@ pub mod sampler;
 pub mod stretch;
 pub mod synth;
 pub mod taps;
+pub mod units;
 use routing::{Routing, RtView};
 pub use routing::{Side, Source, Tap};
 pub mod vocoder;
@@ -63,7 +65,7 @@ pub mod wavetable;
 // Effects round three (chain::KINDS 22..29, wrapped in fx3).
 pub mod amp;
 pub mod analog;
-pub mod autopan;
+pub use kinds::auto_pan as autopan;
 pub mod beatrepeat;
 pub mod corpus;
 pub mod electric;
@@ -1842,7 +1844,7 @@ impl Controller {
                 // A device whose buffers follow its settings: remember what they were made for.
                 match device
                     .as_deref()
-                    .and_then(|d| fx2::memory_key(d.kind, d.values()).map(|k| (d.kind, k)))
+                    .and_then(|d| chain::memory_key(d.kind, d.values()).map(|k| (d.kind, k)))
                 {
                     Some(v) => self.renewals.insert((track, slot), v),
                     None => self.renewals.remove(&(track, slot)),
@@ -1861,7 +1863,7 @@ impl Controller {
                 // New settings that need new buffers (a Hybrid Reverb's impulse response):
                 // made here, and sent ahead of the settings.
                 let renew = self.renewals.get(&(track, slot)).and_then(|&(kind, was)| {
-                    fx2::memory_key(kind, &params.floats)
+                    chain::memory_key(kind, &params.floats)
                         .filter(|k| *k != was)
                         .map(|k| (kind, k))
                 });
@@ -1873,7 +1875,7 @@ impl Controller {
                             params,
                         }));
                     }
-                    if let Some(memory) = fx2::memory(kind, &params.floats) {
+                    if let Some(memory) = chain::memory(kind, &params.floats) {
                         let _ = self.commands.push(Command::SetDeviceMemory {
                             track,
                             slot,

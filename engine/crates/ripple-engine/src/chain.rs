@@ -10,21 +10,14 @@
 //! runs them.
 //!
 //! **Adding a kind.** Write a type that implements [`Unit`] (`set` reads the kind's numbers,
-//! `process` runs a block), give it a code and a float count in [`KINDS`], and add the same
-//! code, layout and a UI card on the page (core/lite.js `DEVICE_KINDS`, app/web/lite/devices.js).
+//! `process` runs a block) in a file of its own under `src/kinds/`, give it a [`KindInfo`] (code,
+//! name, float count, how to make one), and list the file in the device registry
+//! ([`crate::kinds`]): one line. The page does the same with one module under `core/devices/`.
 //! Nothing else in the engine changes: automation, macros, racks, ordering, presets and the
-//! desktop's messages all address a device by slot and float index.
+//! desktop's messages all address a device by slot and float index. See `docs/devices.md`.
 
-use crate::devices::{Curve, Gate, GateSettings, Saturator, SaturatorSettings};
-use crate::devices::{Utility, UtilitySettings};
-use crate::effects::{self, AutoFilter, Chorus, DelayFx, Effect, Multiband, Phaser, ReverbFx};
-use crate::fx::{CompSettings, Compressor, Eq, EqSettings};
-use crate::fx2;
-use crate::fx3;
-use crate::fx4;
-use crate::inserts::{Eq8, Glue, InsertLimiter, Redux};
-use crate::midifx::{FxClock, MidiFx, MidiFxSettings};
-use crate::modulators;
+use crate::effects;
+use crate::midifx::FxClock;
 pub use crate::routing::SIDECHAINS;
 use crate::{dsp, Envelope, NoteEvent, Plugin, Transport};
 use std::sync::Arc;
@@ -144,7 +137,7 @@ pub trait Unit: Send {
     }
     /// Forgets held notes (the transport stopped or jumped).
     fn midi_reset(&mut self) {}
-    /// Takes buffers made for it on the control side ([`crate::fx2::memory`]), giving back the
+    /// Takes buffers made for it on the control side ([`memory`]), giving back the
     /// ones they replace; buffers that aren't its kind's come straight back.
     fn give(&mut self, m: Box<dyn std::any::Any + Send>) -> Option<Box<dyn std::any::Any + Send>> {
         Some(m)
@@ -165,13 +158,80 @@ pub struct MakeCtx {
 }
 
 /// One kind of device: its code (saved by the page), name, how many numbers its settings
-/// take, its role, and how to make one.
+/// take, its role, and how to make one. Used on the control side only: the audio thread runs
+/// the [`Unit`] it makes, through the one call per block it always had.
 pub struct KindInfo {
     pub code: u16,
     pub name: &'static str,
     pub floats: usize,
     pub role: Role,
     pub make: fn(&MakeCtx) -> Box<dyn Unit>,
+    /// A modulator: its unit's value drives its mappings ([`Unit::modulation`]).
+    pub modulator: bool,
+    /// Buffers that follow its settings, made on the control side ([`memory`]).
+    pub memory: Option<Memory>,
+    /// Its row in the bench and the speed gate: what it is doing, and its numbers
+    /// ([`crate::bench::device_rows`]).
+    pub bench: Option<BenchRow>,
+}
+
+/// A kind's bench row: what it is doing, and how to make its numbers.
+pub type BenchRow = (&'static str, fn() -> Vec<f32>);
+
+/// Buffers a kind needs that follow its settings (a Hybrid Reverb's impulse response): `key`
+/// says when new settings need new buffers (`None`: none needed), `make` makes them
+/// (allocates; control side only). The unit takes them in [`Unit::give`].
+#[derive(Clone, Copy)]
+pub struct Memory {
+    pub key: fn(&[f32]) -> Option<u64>,
+    pub make: fn(&[f32]) -> Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl KindInfo {
+    /// A kind with nothing special: neither a modulator nor holding buffers of its settings.
+    pub const fn new(
+        code: u16,
+        name: &'static str,
+        floats: usize,
+        role: Role,
+        make: fn(&MakeCtx) -> Box<dyn Unit>,
+    ) -> Self {
+        Self {
+            code,
+            name,
+            floats,
+            role,
+            make,
+            modulator: false,
+            memory: None,
+            bench: None,
+        }
+    }
+
+    /// This kind as a modulator.
+    pub const fn modulator(self) -> Self {
+        Self {
+            modulator: true,
+            ..self
+        }
+    }
+
+    /// This kind with a row in the bench and the speed gate (`examples/bench.rs`,
+    /// `tests/benchmark.rs`): 64 tracks of it (16 in the gate) over noise, with these numbers.
+    pub const fn bench(self, what: &'static str, floats: fn() -> Vec<f32>) -> Self {
+        Self {
+            bench: Some((what, floats)),
+            ..self
+        }
+    }
+
+    /// This kind with buffers that follow its settings.
+    pub const fn memory(self, memory: Memory) -> Self {
+        Self {
+            memory: Some(memory),
+            ..self
+        }
+    }
 }
 
 impl std::fmt::Debug for KindInfo {
@@ -180,408 +240,38 @@ impl std::fmt::Debug for KindInfo {
     }
 }
 
-/// Every kind, by code. Codes 1..15 are the built-in devices' [`crate::devices::Device`] codes;
-/// 16..21 are effects round two ([`crate::fx2`]), 22..29 effects round three ([`crate::fx3`]),
-/// 30 and 31 are free for new audio effects,
+/// The racks' kinds (every other kind lives with its device and is listed in
+/// [`crate::kinds`], the device registry). Codes 1..15 are the round-one devices
+/// ([`crate::units`]); 16..21 are effects round two ([`crate::fx2`]), 22..29 effects round three
+/// ([`crate::fx3`], [`crate::kinds::auto_pan`]), 30 and 31 are free for new audio effects,
 /// 32..47 are MIDI effects, 64 the Audio Effect Rack, 65..67 the racks of chains; 68..77 are
-/// kept for instrument parameter kinds, 78..83 are effects round four ([`crate::fx4`]) and
-/// 84..86 the modulators ([`crate::modulators`]).
+/// kept for instrument parameter kinds ([`crate::instparams`]), 78..83 are effects round four
+/// ([`crate::fx4`]) and 84..86 the modulators ([`crate::modulators`]); new kinds take 87 on.
 pub const KINDS: &[KindInfo] = &[
-    KindInfo {
-        code: 1,
-        name: "eq",
-        floats: 9,
-        role: Role::Audio,
-        make: |_| Box::<EqUnit>::default(),
-    },
-    KindInfo {
-        code: 2,
-        name: "comp",
-        floats: 8,
-        role: Role::Audio,
-        make: |_| Box::<CompUnit>::default(),
-    },
-    KindInfo {
-        code: 3,
-        name: "saturator",
-        floats: 7,
-        role: Role::Audio,
-        make: |_| Box::<SatUnit>::default(),
-    },
-    KindInfo {
-        code: 4,
-        name: "gate",
-        floats: 8,
-        role: Role::Audio,
-        make: |_| Box::<GateUnit>::default(),
-    },
-    KindInfo {
-        code: 5,
-        name: "utility",
-        floats: 8,
-        role: Role::Audio,
-        make: |_| Box::<UtilUnit>::default(),
-    },
-    KindInfo {
-        code: 6,
-        name: "reverb",
-        floats: 6,
-        role: Role::Audio,
-        make: |_| Box::new(reverb()),
-    },
-    KindInfo {
-        code: 7,
-        name: "delay",
-        floats: 8,
-        role: Role::Audio,
-        make: |_| Box::new(delay()),
-    },
-    KindInfo {
-        code: 8,
-        name: "autoFilter",
-        floats: 15,
-        role: Role::Audio,
-        make: |_| Box::<FxUnit<AutoFilter>>::default(),
-    },
-    KindInfo {
-        code: 9,
-        name: "chorus",
-        floats: 6,
-        role: Role::Audio,
-        make: |_| Box::<FxUnit<Chorus>>::default(),
-    },
-    KindInfo {
-        code: 10,
-        name: "phaser",
-        floats: 9,
-        role: Role::Audio,
-        make: |_| Box::<FxUnit<Phaser>>::default(),
-    },
-    KindInfo {
-        code: 11,
-        name: "multiband",
-        floats: 26,
-        role: Role::Audio,
-        make: |_| Box::<FxUnit<Multiband>>::default(),
-    },
-    KindInfo {
-        code: 12,
-        name: "glue",
-        floats: 9,
-        role: Role::Audio,
-        make: |_| Box::<FxUnit<Glue>>::default(),
-    },
-    KindInfo {
-        code: 13,
-        name: "limiter",
-        floats: 4,
-        role: Role::Audio,
-        make: |m| {
-            Box::new(LimiterUnit {
-                lim: InsertLimiter {
-                    lookahead: m.lookahead,
-                    ..Default::default()
-                },
-            })
-        },
-    },
-    KindInfo {
-        code: 14,
-        name: "eq8",
-        floats: 42,
-        role: Role::Audio,
-        make: |_| Box::<FxUnit<Eq8>>::default(),
-    },
-    KindInfo {
-        code: 15,
-        name: "redux",
-        floats: 4,
-        role: Role::Audio,
-        make: |_| Box::<FxUnit<Redux>>::default(),
-    },
-    // Effects round two (crate::fx2).
-    KindInfo {
-        code: fx2::ECHO,
-        name: "echo",
-        floats: fx2::ECHO_N,
-        role: Role::Audio,
-        make: |_| fx2::echo_unit(),
-    },
-    KindInfo {
-        code: fx2::DRUM_BUSS,
-        name: "drumBuss",
-        floats: fx2::DRUM_BUSS_N,
-        role: Role::Audio,
-        make: |_| Box::<fx2::DrumBussUnit>::default(),
-    },
-    KindInfo {
-        code: fx2::ROAR,
-        name: "roar",
-        floats: fx2::ROAR_N,
-        role: Role::Audio,
-        make: |_| fx2::roar_unit(),
-    },
-    KindInfo {
-        code: fx2::SHIFTER,
-        name: "shifter",
-        floats: fx2::SHIFTER_N,
-        role: Role::Audio,
-        make: |_| fx2::shifter_unit(),
-    },
-    KindInfo {
-        code: fx2::VOCODER,
-        name: "vocoder",
-        floats: fx2::VOCODER_N,
-        role: Role::Audio,
-        make: |_| Box::<fx2::VocoderUnit>::default(),
-    },
-    KindInfo {
-        code: fx2::HYBRID,
-        name: "hybrid",
-        floats: fx2::HYBRID_N,
-        role: Role::Audio,
-        make: |_| Box::<fx2::HybridUnit>::default(),
-    },
-    // Effects round three (crate::fx3), codes 22..29.
-    KindInfo {
-        code: fx3::AUTO_PAN,
-        name: "autoPan",
-        floats: fx3::AUTO_PAN_N,
-        role: Role::Audio,
-        make: |_| Box::<fx3::AutoPanUnit>::default(),
-    },
-    KindInfo {
-        code: fx3::BEAT_REPEAT,
-        name: "beatRepeat",
-        floats: fx3::BEAT_REPEAT_N,
-        role: Role::Audio,
-        make: |_| fx3::beat_repeat_unit(),
-    },
-    KindInfo {
-        code: fx3::GRAIN_DELAY,
-        name: "grainDelay",
-        floats: fx3::GRAIN_DELAY_N,
-        role: Role::Audio,
-        make: |_| fx3::grain_delay_unit(),
-    },
-    KindInfo {
-        code: fx3::AMP,
-        name: "amp",
-        floats: fx3::AMP_N,
-        role: Role::Audio,
-        make: |_| Box::<fx3::AmpUnit>::default(),
-    },
-    KindInfo {
-        code: fx3::CABINET,
-        name: "cabinet",
-        floats: fx3::CABINET_N,
-        role: Role::Audio,
-        make: |_| Box::<fx3::CabinetUnit>::default(),
-    },
-    KindInfo {
-        code: fx3::CORPUS,
-        name: "corpus",
-        floats: fx3::CORPUS_N,
-        role: Role::Audio,
-        make: |_| Box::<fx3::CorpusUnit>::default(),
-    },
-    KindInfo {
-        code: fx3::SPECTRAL_RESONATOR,
-        name: "spectralResonator",
-        floats: fx3::SPECTRAL_RESONATOR_N,
-        role: Role::Audio,
-        make: |_| fx3::spectral_resonator_unit(),
-    },
-    KindInfo {
-        code: fx3::SPECTRAL_TIME,
-        name: "spectralTime",
-        floats: fx3::SPECTRAL_TIME_N,
-        role: Role::Audio,
-        make: |_| fx3::spectral_time_unit(),
-    },
-    // Effects round four (crate::fx4), codes 78..83.
-    KindInfo {
-        code: fx4::PEDAL,
-        name: "pedal",
-        floats: fx4::PEDAL_N,
-        role: Role::Audio,
-        make: |_| Box::<fx4::PedalUnit>::default(),
-    },
-    KindInfo {
-        code: fx4::EROSION,
-        name: "erosion",
-        floats: fx4::EROSION_N,
-        role: Role::Audio,
-        make: |_| Box::<fx4::ErosionUnit>::default(),
-    },
-    KindInfo {
-        code: fx4::VINYL,
-        name: "vinyl",
-        floats: fx4::VINYL_N,
-        role: Role::Audio,
-        make: |_| Box::<fx4::VinylUnit>::default(),
-    },
-    KindInfo {
-        code: fx4::RESONATORS,
-        name: "resonators",
-        floats: fx4::RESONATORS_N,
-        role: Role::Audio,
-        make: |_| fx4::resonators_unit(),
-    },
-    KindInfo {
-        code: fx4::SPECTRUM,
-        name: "spectrum",
-        floats: fx4::PROBE_N,
-        role: Role::Audio,
-        make: |_| Box::<fx4::ProbeUnit>::default(),
-    },
-    KindInfo {
-        code: fx4::TUNER,
-        name: "tuner",
-        floats: fx4::PROBE_N,
-        role: Role::Audio,
-        make: |_| Box::<fx4::ProbeUnit>::default(),
-    },
-    // Modulators (crate::modulators), codes 84..86.
-    KindInfo {
-        code: modulators::LFO,
-        name: "lfo",
-        floats: modulators::LFO_N,
-        role: Role::Audio,
-        make: |_| Box::<modulators::LfoUnit>::default(),
-    },
-    KindInfo {
-        code: modulators::FOLLOWER,
-        name: "envFollower",
-        floats: modulators::FOLLOWER_N,
-        role: Role::Audio,
-        make: |_| Box::<modulators::FollowerUnit>::default(),
-    },
-    KindInfo {
-        code: modulators::SHAPER,
-        name: "shaper",
-        floats: modulators::SHAPER_N,
-        role: Role::Audio,
-        make: |_| Box::<modulators::ShaperUnit>::default(),
-    },
-    KindInfo {
-        code: 32,
-        name: "midiArp",
-        floats: 6,
-        role: Role::Midi,
-        make: |_| Box::new(MidiUnit::new(0)),
-    },
-    KindInfo {
-        code: 33,
-        name: "midiChord",
-        floats: 7,
-        role: Role::Midi,
-        make: |_| Box::new(MidiUnit::new(1)),
-    },
-    KindInfo {
-        code: 34,
-        name: "midiScale",
-        floats: 3,
-        role: Role::Midi,
-        make: |_| Box::new(MidiUnit::new(2)),
-    },
-    KindInfo {
-        code: 35,
-        name: "midiLength",
-        floats: 2,
-        role: Role::Midi,
-        make: |_| Box::new(MidiUnit::new(3)),
-    },
-    KindInfo {
-        code: 36,
-        name: "midiRandom",
-        floats: 5,
-        role: Role::Midi,
-        make: |_| Box::new(MidiUnit::new(4)),
-    },
-    KindInfo {
-        code: 37,
-        name: "midiVelocity",
-        floats: 5,
-        role: Role::Midi,
-        make: |_| Box::new(MidiUnit::new(5)),
-    },
-    KindInfo {
-        code: RACK,
-        name: "rack",
-        floats: RACK_FLOATS,
-        role: Role::Rack,
-        make: |_| Box::new(Passthrough),
-    },
-    KindInfo {
-        code: INSTRUMENT_RACK,
-        name: "instrumentRack",
-        floats: CHAIN_RACK_FLOATS,
-        role: Role::Instrument,
-        make: |_| Box::new(Passthrough),
-    },
-    KindInfo {
-        code: DRUM_RACK,
-        name: "drumRack",
-        floats: CHAIN_RACK_FLOATS,
-        role: Role::Instrument,
-        make: |_| Box::new(Passthrough),
-    },
-    KindInfo {
-        code: MIDI_RACK,
-        name: "midiRack",
-        floats: CHAIN_RACK_FLOATS,
-        role: Role::MidiRack,
-        make: |_| Box::new(Passthrough),
-    },
-    // A built-in instrument's parameters (M19).
-    KindInfo {
-        code: crate::instparams::SYNTH,
-        name: "synthParams",
-        floats: crate::instparams::SYNTH_FIELDS.len(),
-        role: Role::Params,
-        make: |_| Box::new(Passthrough),
-    },
-    // A built-in instrument's parameters (M19).
-    KindInfo {
-        code: crate::instparams::SAMPLER,
-        name: "samplerParams",
-        floats: crate::instparams::SAMPLER_FIELDS.len(),
-        role: Role::Params,
-        make: |_| Box::new(Passthrough),
-    },
-    // A built-in instrument's parameters (M19).
-    KindInfo {
-        code: crate::instparams::WAVETABLE,
-        name: "wavetableParams",
-        floats: crate::instparams::WAVETABLE_FIELDS.len(),
-        role: Role::Params,
-        make: |_| Box::new(Passthrough),
-    },
-    // A built-in instrument's parameters (M19).
-    KindInfo {
-        code: crate::instparams::DRIFT,
-        name: "driftParams",
-        floats: crate::instparams::DRIFT_FIELDS.len(),
-        role: Role::Params,
-        make: |_| Box::new(Passthrough),
-    },
-    // A built-in instrument's parameters (M19).
-    KindInfo {
-        code: crate::instparams::FM,
-        name: "fmParams",
-        floats: crate::instparams::FM_FIELDS.len(),
-        role: Role::Params,
-        make: |_| Box::new(Passthrough),
-    },
-    // A built-in instrument's parameters (M19).
-    KindInfo {
-        code: crate::instparams::DRUM_SAMPLER,
-        name: "drumSamplerParams",
-        floats: crate::instparams::DRUM_SAMPLER_FIELDS.len(),
-        role: Role::Params,
-        make: |_| Box::new(Passthrough),
-    },
+    KindInfo::new(RACK, "rack", RACK_FLOATS, Role::Rack, |_| {
+        Box::new(Passthrough)
+    }),
+    KindInfo::new(
+        INSTRUMENT_RACK,
+        "instrumentRack",
+        CHAIN_RACK_FLOATS,
+        Role::Instrument,
+        |_| Box::new(Passthrough),
+    ),
+    KindInfo::new(
+        DRUM_RACK,
+        "drumRack",
+        CHAIN_RACK_FLOATS,
+        Role::Instrument,
+        |_| Box::new(Passthrough),
+    ),
+    KindInfo::new(
+        MIDI_RACK,
+        "midiRack",
+        CHAIN_RACK_FLOATS,
+        Role::MidiRack,
+        |_| Box::new(Passthrough),
+    ),
 ];
 
 /// The Instrument Rack's, the Drum Rack's and the MIDI Effect Rack's codes.
@@ -596,14 +286,29 @@ pub const SELECTOR: usize = MACROS;
 /// The Audio Effect Rack's code.
 pub const RACK: u16 = 64;
 
+/// Every kind in the registry ([`crate::kinds::KINDS`]).
+pub fn kinds() -> impl Iterator<Item = &'static KindInfo> {
+    crate::kinds::KINDS.iter().flat_map(|k| k.iter())
+}
+
 /// The kind with this code.
 pub fn kind(code: u16) -> Option<&'static KindInfo> {
-    KINDS.iter().find(|k| k.code == code)
+    kinds().find(|k| k.code == code)
 }
 
 /// The kind with this name (the page's `kind`).
 pub fn kind_named(name: &str) -> Option<&'static KindInfo> {
-    KINDS.iter().find(|k| k.name == name)
+    kinds().find(|k| k.name == name)
+}
+
+/// When a device of kind `code` with these numbers needs new buffers ([`Memory::key`]).
+pub fn memory_key(code: u16, v: &[f32]) -> Option<u64> {
+    (kind(code)?.memory?.key)(v)
+}
+
+/// The buffers a device of kind `code` needs for these numbers (made here: allocates).
+pub fn memory(code: u16, v: &[f32]) -> Option<Box<dyn std::any::Any + Send>> {
+    (kind(code)?.memory?.make)(v)
 }
 
 /// A device of `code`'s kind with these settings, on or bypassed, made on the control side
@@ -620,11 +325,11 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
         }
     }
     let chained = matches!(info.role, Role::Instrument | Role::MidiRack);
-    let modulator = modulators::is_modulator(code);
+    let modulator = info.modulator;
     let mut unit = (info.make)(m);
     unit.set(&floats);
     // Buffers that follow its settings (a Hybrid Reverb's impulse response) come with it.
-    if let Some(mem) = crate::fx2::memory(code, &floats) {
+    if let Some(mem) = memory(code, &floats) {
         drop(unit.give(mem));
     }
     Some(Box::new(Instance {
@@ -1509,6 +1214,28 @@ impl FreeChain {
     }
 }
 
+/// Reads number `i` (0 when missing or not finite).
+fn f(v: &[f32], i: usize) -> f32 {
+    v.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0)
+}
+
+/// A kind's numbers, made finite (a missing or broken one reads 0): for [`Unit::set`].
+pub fn clean<const N: usize>(v: &[f32]) -> [f32; N] {
+    let mut out = [0.0; N];
+    for (o, x) in out.iter_mut().zip(v) {
+        *o = if x.is_finite() { *x } else { 0.0 };
+    }
+    out
+}
+
+/// A rack's own unit: the rack runs its chains itself (and an instrument's parameters' holder,
+/// which runs nothing).
+pub struct Passthrough;
+
+impl Unit for Passthrough {
+    fn set(&mut self, _v: &[f32]) {}
+}
+
 /// The Limiter's code.
 pub const LIMITER: u16 = 13;
 
@@ -1685,428 +1412,6 @@ pub(crate) fn latency_of(pool: &[Option<Box<Instance>>], list: &[u16], depth: us
     t
 }
 
-// ---- The built-in kinds ----
-
-/// Reads number `i` (0 when missing or not finite).
-fn f(v: &[f32], i: usize) -> f32 {
-    v.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0)
-}
-
-fn b(v: &[f32], i: usize) -> bool {
-    f(v, i) != 0.0
-}
-
-/// A rack's own unit: the rack runs its chains itself.
-struct Passthrough;
-
-impl Unit for Passthrough {
-    fn set(&mut self, _v: &[f32]) {}
-}
-
-/// EQ: on, low cut, low freq, low, mid freq, mid, mid Q, high freq, high.
-#[derive(Default)]
-struct EqUnit(Eq);
-
-impl Unit for EqUnit {
-    fn set(&mut self, v: &[f32]) {
-        self.0.set(&EqSettings {
-            on: b(v, 0),
-            cut: f(v, 1).clamp(0.0, 1000.0),
-            low_freq: f(v, 2).clamp(20.0, 1000.0),
-            low_db: f(v, 3).clamp(-24.0, 24.0),
-            mid_freq: f(v, 4).clamp(50.0, 18_000.0),
-            mid_db: f(v, 5).clamp(-24.0, 24.0),
-            mid_q: f(v, 6).clamp(0.1, 18.0),
-            high_freq: f(v, 7).clamp(1000.0, 20_000.0),
-            high_db: f(v, 8).clamp(-24.0, 24.0),
-        });
-    }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
-        self.0.process(l, r);
-    }
-}
-
-/// Compressor: on, threshold, ratio, attack, release, knee, makeup, sidechain.
-#[derive(Default)]
-struct CompUnit {
-    comp: Compressor,
-    on: bool,
-    key: Option<usize>,
-}
-
-impl Unit for CompUnit {
-    fn set(&mut self, v: &[f32]) {
-        self.on = b(v, 0);
-        self.key = key_of(v);
-        self.comp.set(&CompSettings {
-            on: self.on,
-            threshold_db: f(v, 1).clamp(-60.0, 0.0),
-            ratio: f(v, 2).clamp(1.0, 100.0),
-            attack_ms: f(v, 3).clamp(0.1, 300.0),
-            release_ms: f(v, 4).clamp(5.0, 3000.0),
-            knee_db: f(v, 5).clamp(0.0, 24.0),
-            makeup_db: f(v, 6).clamp(-12.0, 36.0),
-        });
-        if !self.on {
-            self.comp.reduction = 0.0;
-        }
-    }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
-        self.comp.process_keyed(l, r, ctx.key(self.key));
-    }
-    fn reduction(&self) -> f32 {
-        self.comp.reduction
-    }
-}
-
-/// Saturator: on, curve, drive, tone, mix, output, oversample.
-#[derive(Default)]
-struct SatUnit(Saturator);
-
-impl Unit for SatUnit {
-    fn set(&mut self, v: &[f32]) {
-        self.0.set(&SaturatorSettings {
-            on: b(v, 0),
-            curve: Curve::from_index(f(v, 1).max(0.0) as u32),
-            drive_db: f(v, 2).clamp(0.0, 36.0),
-            tone_db: f(v, 3).clamp(-12.0, 12.0),
-            mix: f(v, 4).clamp(0.0, 1.0),
-            output_db: f(v, 5).clamp(-24.0, 12.0),
-            oversample: (f(v, 6).max(1.0) as u32).min(4),
-        });
-    }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
-        self.0.process(l, r);
-    }
-    fn latency(&self) -> usize {
-        self.0.latency()
-    }
-}
-
-/// Gate: on, threshold, return, range, attack, hold, release, sidechain.
-#[derive(Default)]
-struct GateUnit(Gate, Option<usize>);
-
-impl Unit for GateUnit {
-    fn set(&mut self, v: &[f32]) {
-        self.1 = key_of(v);
-        self.0.set(&GateSettings {
-            on: b(v, 0),
-            threshold_db: f(v, 1).clamp(-80.0, 0.0),
-            return_db: f(v, 2).clamp(0.0, 24.0),
-            range_db: f(v, 3).clamp(-80.0, 0.0),
-            attack_ms: f(v, 4).clamp(0.02, 100.0),
-            hold_ms: f(v, 5).clamp(0.0, 1000.0),
-            release_ms: f(v, 6).clamp(1.0, 3000.0),
-        });
-    }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
-        self.0.process(l, r, ctx.key(self.1));
-    }
-}
-
-/// Utility: on, gain, width, bass mono (Hz), mono, invert left, invert right, DC.
-#[derive(Default)]
-struct UtilUnit(Utility);
-
-impl Unit for UtilUnit {
-    fn set(&mut self, v: &[f32]) {
-        self.0.set(&UtilitySettings {
-            on: b(v, 0),
-            gain_db: f(v, 1).clamp(-36.0, 36.0),
-            width: f(v, 2).clamp(0.0, 4.0),
-            bass_mono_hz: f(v, 3).clamp(0.0, 500.0),
-            mono: b(v, 4),
-            invert_left: b(v, 5),
-            invert_right: b(v, 6),
-            dc: b(v, 7),
-        });
-    }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
-        self.0.process(l, r);
-    }
-}
-
-/// One of the devices whose settings [`Effect::from_floats`] reads.
-trait FxDevice: Default + Send {
-    const DEVICE: crate::devices::Device;
-    fn apply(&mut self, e: &Effect);
-    fn run(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx);
-    fn tail(&self, _on: bool, _beat: f64) -> u64 {
-        0
-    }
-    fn reduction(&self) -> f32 {
-        0.0
-    }
-}
-
-#[derive(Default)]
-struct FxUnit<D: FxDevice> {
-    dev: D,
-    on: bool,
-}
-
-impl<D: FxDevice> Unit for FxUnit<D> {
-    fn set(&mut self, v: &[f32]) {
-        let mut padded = [0.0; FLOATS];
-        let n = v.len().min(FLOATS);
-        padded[..n].copy_from_slice(&v[..n]);
-        for x in padded.iter_mut() {
-            if !x.is_finite() {
-                *x = 0.0;
-            }
-        }
-        if let Some(e) = Effect::from_floats(D::DEVICE, &padded) {
-            self.on = e.on();
-            self.dev.apply(&e);
-        }
-    }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
-        if self.on {
-            self.dev.run(l, r, ctx);
-        }
-    }
-    fn tail(&self, beat: f64) -> u64 {
-        self.dev.tail(self.on, beat)
-    }
-    fn reduction(&self) -> f32 {
-        if self.on {
-            self.dev.reduction()
-        } else {
-            0.0
-        }
-    }
-}
-
-/// The modulation effects ring a little after their input stops (as [`effects::Effects::tail`]).
-const SHORT_TAIL: u64 = crate::SAMPLE_RATE as u64 / 5;
-
-impl FxDevice for AutoFilter {
-    const DEVICE: crate::devices::Device = crate::devices::Device::AutoFilter;
-    fn apply(&mut self, e: &Effect) {
-        if let Effect::AutoFilter(s) = e {
-            self.set(s);
-        }
-    }
-    fn run(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
-        self.process(l, r, &ctx.clock);
-    }
-    fn tail(&self, on: bool, _beat: f64) -> u64 {
-        if on {
-            SHORT_TAIL
-        } else {
-            0
-        }
-    }
-}
-
-impl FxDevice for Chorus {
-    const DEVICE: crate::devices::Device = crate::devices::Device::Chorus;
-    fn apply(&mut self, e: &Effect) {
-        if let Effect::Chorus(s) = e {
-            self.set(s);
-        }
-    }
-    fn run(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
-        self.process(l, r);
-    }
-    fn tail(&self, on: bool, _beat: f64) -> u64 {
-        if on {
-            SHORT_TAIL
-        } else {
-            0
-        }
-    }
-}
-
-impl FxDevice for Phaser {
-    const DEVICE: crate::devices::Device = crate::devices::Device::Phaser;
-    fn apply(&mut self, e: &Effect) {
-        if let Effect::Phaser(s) = e {
-            self.set(s);
-        }
-    }
-    fn run(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
-        self.process(l, r, &ctx.clock);
-    }
-    fn tail(&self, on: bool, _beat: f64) -> u64 {
-        if on {
-            SHORT_TAIL
-        } else {
-            0
-        }
-    }
-}
-
-impl FxDevice for Multiband {
-    const DEVICE: crate::devices::Device = crate::devices::Device::Multiband;
-    fn apply(&mut self, e: &Effect) {
-        if let Effect::Multiband(s) = e {
-            self.set(s);
-        }
-    }
-    fn run(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
-        self.process(l, r);
-    }
-}
-
-impl FxDevice for Glue {
-    const DEVICE: crate::devices::Device = crate::devices::Device::Glue;
-    fn apply(&mut self, e: &Effect) {
-        if let Effect::Glue(s) = e {
-            self.set(s);
-        }
-    }
-    fn run(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
-        self.process(l, r);
-    }
-    fn reduction(&self) -> f32 {
-        self.reduction
-    }
-}
-
-impl FxDevice for Eq8 {
-    const DEVICE: crate::devices::Device = crate::devices::Device::Eq8;
-    fn apply(&mut self, e: &Effect) {
-        if let Effect::Eq8(s) = e {
-            self.set(s);
-        }
-    }
-    fn run(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
-        self.process(l, r);
-    }
-}
-
-impl FxDevice for Redux {
-    const DEVICE: crate::devices::Device = crate::devices::Device::Redux;
-    fn apply(&mut self, e: &Effect) {
-        if let Effect::Redux(s) = e {
-            self.set(s);
-        }
-    }
-    fn run(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
-        self.process(l, r);
-    }
-}
-
-/// Reverb: on, size, damp, width, predelay, mix; its buffers made with it.
-struct ReverbUnit(ReverbFx);
-
-fn reverb() -> ReverbUnit {
-    let mut r = ReverbFx::default();
-    r.give(Box::default());
-    ReverbUnit(r)
-}
-
-impl Unit for ReverbUnit {
-    fn set(&mut self, v: &[f32]) {
-        if let Some(Effect::Reverb(s)) = Effect::from_floats(crate::devices::Device::Reverb, v) {
-            self.0.set(&s);
-        }
-    }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
-        self.0.process(l, r);
-    }
-    fn tail(&self, _beat: f64) -> u64 {
-        self.0.tail()
-    }
-}
-
-/// Delay: on, sync, beats, ms, feedback, ping-pong, tone, mix; its buffers made with it.
-struct DelayUnit(DelayFx);
-
-fn delay() -> DelayUnit {
-    let mut d = DelayFx::default();
-    d.give(Box::default());
-    DelayUnit(d)
-}
-
-impl Unit for DelayUnit {
-    fn set(&mut self, v: &[f32]) {
-        if let Some(Effect::Delay(s)) = Effect::from_floats(crate::devices::Device::Delay, v) {
-            self.0.set(&s);
-        }
-    }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
-        self.0.process(l, r, &ctx.clock);
-    }
-    fn tail(&self, beat: f64) -> u64 {
-        self.0.tail(beat)
-    }
-}
-
-/// Limiter: on, gain, ceiling, release. It looks ahead when made to and the block allows.
-struct LimiterUnit {
-    lim: InsertLimiter,
-}
-
-impl Unit for LimiterUnit {
-    fn set(&mut self, v: &[f32]) {
-        if let Some(Effect::Limiter(s)) = Effect::from_floats(crate::devices::Device::Limiter, v) {
-            self.lim.set(&s);
-        }
-    }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
-        let ahead = self.lim.lookahead && ctx.lookahead;
-        self.lim.limiter.process(l, r, ahead);
-    }
-    fn latency(&self) -> usize {
-        self.lim.latency()
-    }
-    fn reduction(&self) -> f32 {
-        self.lim.limiter.reduction
-    }
-}
-
-/// One MIDI effect: the MIDI effects stage with that device alone. Its numbers are the
-/// device's part of [`MidiFxSettings::from_floats`]'s, from where that part starts.
-struct MidiUnit {
-    fx: Box<MidiFx>,
-    kind: usize,
-}
-
-/// Where each MIDI effect's numbers start in [`MidiFxSettings::from_floats`]'s list.
-const MIDI_AT: [usize; 6] = [8, 16, 24, 28, 32, 40];
-
-impl MidiUnit {
-    fn new(kind: usize) -> Self {
-        Self {
-            fx: Box::default(),
-            kind,
-        }
-    }
-}
-
-impl Unit for MidiUnit {
-    fn set(&mut self, v: &[f32]) {
-        let mut all = [0.0f32; crate::midifx::MIDIFX_FLOATS];
-        all[0] = 1.0;
-        all[1] = self.kind as f32;
-        let at = MIDI_AT[self.kind];
-        let n = (all.len() - at).min(8).min(v.len());
-        all[at..at + n].copy_from_slice(&v[..n]);
-        self.fx.set(&MidiFxSettings::from_floats(&all));
-    }
-    fn midi(
-        &mut self,
-        events: &mut Vec<NoteEvent>,
-        spare: &mut Vec<NoteEvent>,
-        scratch: &mut [NoteEvent],
-        clock: &FxClock,
-    ) {
-        self.fx.process(events, spare, scratch, clock);
-    }
-    fn midi_active(&self) -> bool {
-        self.fx.active()
-    }
-    fn midi_busy(&self) -> bool {
-        self.fx.busy()
-    }
-    fn midi_reset(&mut self) {
-        self.fx.reset();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2147,9 +1452,11 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_unique_code_and_name_and_makes() {
-        for (i, k) in KINDS.iter().enumerate() {
+        let all: Vec<_> = kinds().collect();
+        assert!(all.len() > 50);
+        for (i, k) in all.iter().enumerate() {
             assert!(
-                KINDS[..i]
+                all[..i]
                     .iter()
                     .all(|o| o.code != k.code && o.name != k.name),
                 "{k:?}"
@@ -2158,6 +1465,7 @@ mod tests {
             let inst = make(k.code, true, &[], &M).expect("makes");
             assert_eq!(inst.kind, k.code);
             assert_eq!(kind_named(k.name).map(|x| x.code), Some(k.code));
+            assert_eq!(inst.modulator, crate::modulators::is_modulator(k.code));
         }
         assert!(make(999, true, &[], &M).is_none());
     }

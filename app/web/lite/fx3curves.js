@@ -2,28 +2,12 @@
 // engine's arithmetic (autopan.rs, beatrepeat.rs, amp.rs, corpus.rs, spectral.rs), so a card
 // shows what it will sound like. Pure functions; node --test app/web/lite/fx3curves.test.mjs
 
-import { lfoAt } from './eqcurve.js';
-
 const FS = 48000;
 
 // ---- Auto Pan ----
 
-// The wave pushed towards a square (autopan.rs pushed).
-export function pushed(w, push) {
-  if (push <= 0) return w;
-  const k = 1 + 24 * push * push;
-  return Math.tanh(k * w) / Math.tanh(k);
-}
-// One side's level for a wave value w and an amount, along the sine law (autopan.rs side_gain).
-export const sideGain = (w, amount) => Math.sin((Math.PI / 2) * (1 - amount * 0.5 * (1 - w)));
-// Both sides' levels at a phase (cycles) of the LFO.
-export function autoPanGains(s, phase) {
-  const base = phase + s.offset / 360;
-  return [base, base + s.phase / 360].map((p) => {
-    const w = pushed(lfoAt(s.shape, p), s.push);
-    return sideGain(s.invert ? -w : w, s.amount);
-  });
-}
+// Auto Pan's picture lives with the device (core/devices/auto-pan.js).
+export { pushed, sideGain, autoPanGains } from '../../../core/devices/auto-pan.js';
 
 // ---- Beat Repeat ----
 

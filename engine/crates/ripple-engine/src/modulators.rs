@@ -12,7 +12,7 @@
 //! Digital Audio Effects*, 2nd ed., Wiley 2011, ch. 4 "Nonlinear processing: dynamics"); the
 //! Shaper is a looped piecewise-linear curve through its breakpoints.
 
-use crate::chain::{Ctx, Unit};
+use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{synced_phase, Shape};
 use crate::fx2::Noise;
 use crate::SAMPLE_RATE;
@@ -31,8 +31,25 @@ pub const SHAPER_N: usize = 8 + 2 * SHAPER_POINTS;
 
 /// Whether a kind is a modulator (its unit's value drives its mappings).
 pub fn is_modulator(code: u16) -> bool {
-    matches!(code, LFO | FOLLOWER | SHAPER)
+    crate::chain::kind(code).is_some_and(|k| k.modulator)
 }
+
+/// The kinds this file makes (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[
+    // Modulators (crate::modulators), codes 84..86.
+    KindInfo::new(LFO, "lfo", LFO_N, Role::Audio, |_| {
+        Box::<LfoUnit>::default()
+    })
+    .modulator(),
+    KindInfo::new(FOLLOWER, "envFollower", FOLLOWER_N, Role::Audio, |_| {
+        Box::<FollowerUnit>::default()
+    })
+    .modulator(),
+    KindInfo::new(SHAPER, "shaper", SHAPER_N, Role::Audio, |_| {
+        Box::<ShaperUnit>::default()
+    })
+    .modulator(),
+];
 
 fn clean<const N: usize>(v: &[f32]) -> [f32; N] {
     let mut out = [0.0; N];

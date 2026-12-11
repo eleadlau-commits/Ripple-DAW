@@ -1,0 +1,208 @@
+# How to add a device
+
+A device (an audio effect, a MIDI effect, a modulator, or an instrument) is **one file in the
+engine and one module on the page**, each listed in its registry by **one line**. No shared table,
+no big `match`, no edit to `chain.rs`, `lib.rs`, `instrument.rs`, `core/lite.js` or `devices*.js`.
+Several people can add devices side by side; the only lines two of them both touch are the two
+registry lists, and those merge by keeping both lines.
+
+The reference is **Auto Pan**, which lives this way:
+
+| Where | File | What it holds |
+|---|---|---|
+| Engine | `engine/crates/ripple-engine/src/kinds/auto_pan.rs` | the DSP, its `Unit`, its `KINDS` entry (code, name, floats, maker, bench row) |
+| Engine registry | `engine/crates/ripple-engine/src/kinds.rs` | `devices: [auto_pan, ...]` (one line) |
+| Page | `core/devices/auto-pan.js` | settings maker, kind (code, layout, parameters), card, factory presets, check-lite hints |
+| Page registry | `core/devices/index.js` | `import './auto-pan.js';` (one line) |
+
+What you get for free once those two lines are in: the device is in the "+" menu and the browser
+(in code order), it saves and loads, undoes, automates (its `params`), maps to rack macros,
+modulators, clip envelopes and MIDI, has presets, runs in racks, on returns and the master, in
+the browser engine and the desktop app; it is checked for allocations on the audio thread, it
+has a bench row and a speed gate, and check-lite adds it from "+" and listens to it.
+
+## The interface (no cost on the audio thread)
+
+The registries are read **on the control side only**: when a device is made
+(`chain::make`), when a track's instruments are made (`Builtin::new`), and when the page names a
+kind (`Kind::from_index`, `Kind::named`). The audio thread runs what was made exactly as before:
+
+- an effect is a `Box<dyn chain::Unit>`, called once per block (`process`, or `midi` for a MIDI
+  effect), the same single virtual call every free-chain device always had;
+- an instrument is a `Box<dyn instrument::Instrument>`, called once per stretch of a block
+  between events, where the built-in synths are a `match` on `sampler::Kind`
+  (`Kind::Unit(i)` is one arm of it). Per-sample code is never behind any indirection: it is
+  inside your `process`.
+
+`cargo run --release -p ripple-engine --example bench` showed no difference when Analog, Electric
+and Auto Pan moved onto this interface (the before/after table is in the PR that made it).
+
+## 1. The engine: `src/kinds/<name>.rs`
+
+```rust
+use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
+use crate::instrument::InstrumentInfo;
+
+/// Its code: saved by the page in songs. Never change it.
+pub const CODE: u16 = 22;
+pub const FLOATS: usize = AUTO_PAN_FLOATS;
+
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoPan", FLOATS, Role::Audio, |_| {
+    Box::<AutoPanUnit>::default()
+})
+.bench("Auto Pan (synced square, pushed)", || {
+    AutoPanSettings { on: true, amount: 1.0, shape: Shape::Square, push: 0.5, ..Default::default() }
+        .to_floats()
+        .to_vec()
+})];
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+#[derive(Default)]
+pub struct AutoPanUnit(AutoPan);
+
+impl Unit for AutoPanUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = AutoPanSettings::from_floats(&clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
+        self.0.process(l, r, &ctx.clock);
+    }
+}
+```
+
+Then one line in `src/kinds.rs`:
+
+```rust
+    devices: [
+        auto_pan,
+        your_device,
+    ],
+```
+
+- **`KindInfo::new(code, name, floats, role, make)`**: `name` is the page's `kind` key;
+  `floats` how many numbers `set` reads (at most `chain::FLOATS`, 96); `make` builds the unit on
+  the control side, so this is where every buffer it will ever need is allocated
+  (`MakeCtx::max_block` says how long a block can be).
+- **`Unit`**: `set(&[f32])` takes new numbers (automation and macros call it too: hold every
+  number to its range, never allocate); `process` runs a block in place. Optional: `tail`
+  (frames it rings on), `latency` (for delay compensation), `reduction` (a meter),
+  `modulation` (a modulator's value, 0..1), `give` (buffers made for it later).
+- **Settings as numbers**: a `XxxSettings` struct with `from_floats` / `to_floats` in the
+  page's `layout` order, and a round-trip test. Pure arithmetic goes in small tested functions.
+- **Options on the kind**: `.bench(what, floats)` gives it a row in the bench and in the speed
+  gate; `.modulator()` makes its unit's value drive its mappings like a rack macro (see
+  `modulators.rs`); `.memory(Memory { key, make })` for buffers that follow its settings (a
+  Hybrid Reverb's impulse response: `fx2::HYBRID_MEMORY`).
+- **A MIDI effect**: `Role::Midi`, and implement `Unit::midi` (events in place, in time order,
+  with `spare`/`scratch` already sized), `midi_active`, `midi_busy`, `midi_reset`.
+- **Codes.** Taken: 1..29, 32..37, 64..67, 78..86, 96..101. Free: 30, 31 and 87..95 for audio
+  effects and modulators, 38..47 for MIDI effects, 102 on for anything. A collision fails
+  `kinds::tests::codes_and_names_are_unique` (and the page's `registry.test.js`) as soon as two
+  branches meet: take the next free one.
+
+### An instrument
+
+Same file layout, with the instrument in `INSTRUMENTS` (and `KINDS` empty):
+
+```rust
+pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    code: 8,                 // the page's rl_instrument_kind / rl_synth3 kind: 8 and up are free
+    name: "mySynth",         // the page's instrument kind (native: Msg::Instrument's kind)
+    floats: MY_SYNTH_FLOATS, // at most instrument::SYNTH3_FLOATS
+    make: |voices| Box::new(MySynth::new(voices)),
+}];
+
+impl Instrument for MySynth {
+    fn set(&mut self, v: &[f32]) { MySynth::set(self, &MySynthSettings::from_floats(v)) }
+    fn note_on(&mut self, pitch: u8, velocity: f32) { ... }
+    fn note_off(&mut self, pitch: u8) { ... }
+    fn release_all(&mut self) { ... }
+    fn active(&self) -> bool { ... }
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool { ... } // adds; true if it sounded
+    // optional: control (bend, pressure, CCs), reset_controls
+}
+```
+
+Every track's `Builtin` makes one of each registered instrument up front (voices from
+`Config::voices`); the page picks it with `rl_instrument_kind(track, code)` (desktop:
+`Msg::Instrument { kind: "mySynth" }`) and sends its settings with `rl_synth3(track, code)`
+(desktop: `Msg::Synth3`). `analog.rs` and `electric.rs` are the examples. On the page, the
+instrument side is not yet a module of its own: see "Not yet" below.
+
+## 2. The page: `core/devices/<name>.js`
+
+```js
+import { registerDevice, kp, num, clamp, pick, LFO_SHAPES } from './registry.js';
+
+export function autoPanOf(x) {            // the saved fields, each held to its range
+  return { on: !!x?.on, amount: clamp(num(x?.amount, 0.5), 0, 1), /* ... */ };
+}
+
+export default registerDevice({
+  key: 'autoPan',                         // the saved `kind`: never rename it
+  kind: {
+    code: 22, name: 'Auto Pan', role: 'audio', settings: (x) => autoPanOf(x),
+    // the engine's numbers in from_floats order; [field, list] sends a choice's index
+    layout: ['on', 'amount', ['shape', LFO_SHAPES], 'sync', 'rate', 'beats', 'phase', 'offset', 'push', 'invert'],
+    params: [kp('amount', 'Auto Pan amount', 0, 1), kp('rate', 'Auto Pan rate', 0.01, 40, 'Hz', true)],
+    // optional floats(x, ctx, v): change the numbers (a sidechain key, a probe, a point list)
+  },
+  card,                                   // (kit) => (x, live, commit) => element
+  check: { card: 'autopan', heard: { amount: 1, sync: false, rate: 0.01 } },
+  presets: [['Eighth Note Pan', { beats: 0.5, amount: 0.8 }]],
+});
+```
+
+Then one line in `core/devices/index.js`: `import './your-device.js';`.
+
+- **`registry.js`** is a leaf module (it imports nothing), so a device module imports only it
+  (and `sound4.js`-style leaf helpers), never `core/lite.js`. It has `num`, `clamp`, `share`,
+  `pick`, `kp`, `LFO_SHAPES` and `lfoAt`. `core/lite.js` imports `index.js`, so every reader of
+  a song (the app, the workers, the node tests, check-lite) knows every device.
+- **`kind`** is exactly what `core/lite.js` `DEVICE_KINDS` always held: `role` is `'audio'` (an
+  effect or a modulator) or `'midi'`; `settings(x)` makes any saved or hand-written object
+  valid; `params` are what automation, macros, clip envelopes, modulators and knob surfaces
+  move.
+- **`card(kit)`** is called once per devices panel with `kit` (app/web/lite/devices.js
+  `cardKit`: `h`, `device`, `fxKit` (number boxes, choices, flags, synced rates, each heard while
+  dragging and one undo step when let go), `param`, `scope`, `grid`, `line`, `group`,
+  `buttons`, `card`, `on`, `xOfFreq`, `engine`, `L`, ...) and returns the card maker. It only
+  uses `kit` and pure functions, so the module loads in node too. Pictures should be the
+  engine's arithmetic in pure functions next to the settings maker (`autoPanGains`), tested in
+  node. Without a card the device gets the generic one (a knob per parameter).
+- **`presets`**: `[name, settings over the defaults]`; they appear in the browser under the
+  device and load with Preset > Load (`app/web/lite/presets.js` `FACTORY_DEVICES`).
+- **Saved data**: the device saves as `{ id, kind: key, ...settings }` in a track's `devices`.
+  Never rename the key or a field; `core/model.js` and `core/bundle.js` are not touched.
+
+## 3. The checks that cover it without being edited
+
+| Check | How a new device is in it |
+|---|---|
+| `kinds::tests`, `chain::tests` | unique codes and names, makes, float counts, instruments' sizes |
+| `tests/realtime_safety.rs` `every_registered_device_never_allocates` | every registered kind on instrument tracks playing notes, numbers changing every few blocks of odd sizes, every registered instrument in turn: zero allocator calls in `process` |
+| `tests/benchmark.rs` `sixteen_tracks_of_each_registered_device_leave_headroom` | 16 tracks of each kind with a `.bench(...)` row under 60% of the audio thread |
+| `cargo run --release -p ripple-engine --example bench -- devices` | 64 tracks of each, mean and worst |
+| `core/tests/registry.test.js` | unique codes, menus in code order, a registered kind works as a built-in one |
+| `app/web/lite/presets.test.mjs` | every module's presets round-trip and load |
+| `scripts/check-lite.cjs` | every audio module comes in from "+", shows its card (`check.card`), changes a kick loop's level by more than 3 dB with `check.heard`, and goes |
+
+Add your own as well: the DSP's unit tests next to it, a round-trip test of `from_floats`, a
+realtime-safety test of its own when its settings need particular values to reach all its code
+(as `effects_round_three_never_allocate` does), and node tests of its pure page functions.
+
+Before handing over: run the bench on `main` and on your branch, interleaved (the machine is
+shared), and put the numbers in the PR.
+
+## Not yet
+
+- **A new instrument on the page** still edits the instrument lists (`core/lite.js`
+  `INSTRUMENT_KINDS`, `INSTRUMENT_DEVICES`, the track's settings field and `setTrack`'s merge,
+  `app/web/lite/devices.js` instrument choices and card switch, `presets.js` `INSTRUMENTS`,
+  `browser.js`, `engine.js`/`render.js`'s `rl_synth3` floats). The engine side is a module of its
+  own already.
+- The fixed devices of the old chain (`eq`, `comp`, `saturator`, `gate`, `utility`, and the
+  round-one effects) keep their cards in `devices.js` and their kinds in `core/lite.js`; the
+  engine's are in `units.rs`. They can move to modules of their own one by one, as Auto Pan did.

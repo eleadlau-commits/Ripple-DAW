@@ -62,19 +62,9 @@ export function filterDb(type, cutoff, resonance, freq) {
   return 20 * Math.log10(Math.max(g, 1e-6));
 }
 
-// An LFO's wave at `phase` (cycles), -1..1, as the engine's Shape::at. Random draws a fixed
-// staircase (the real one is new each cycle).
-export function lfoAt(shape, phase) {
-  const p = phase - Math.floor(phase);
-  switch (shape) {
-    case 'triangle': return 1 - 4 * Math.abs(p - 0.5);
-    case 'sawUp': return 2 * p - 1;
-    case 'sawDown': return 1 - 2 * p;
-    case 'square': return p < 0.5 ? 1 : -1;
-    case 'random': return [0.6, -0.3, 0.9, -0.8][Math.floor(phase * 4) & 3];
-    default: return Math.sin(2 * Math.PI * p);
-  }
-}
+// An LFO's wave at `phase` (cycles), -1..1, as the engine's Shape::at (shared with the device
+// modules).
+export { lfoAt } from '../../../core/devices/registry.js';
 
 // The Multiband's three bands at `freq`, as gains (Linkwitz-Riley, 24 dB an octave): low, mid
 // and high, which add up to 1 in level.

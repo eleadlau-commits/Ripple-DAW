@@ -7,12 +7,12 @@
 //! carrier (`1 +` its index below [`crate::routing::SIDECHAINS`], 0 none), as a compressor or
 //! gate names its key ([`crate::chain::key_at`]). Every big buffer is made with the unit, on the
 //! control side ([`crate::chain::make`]); a Hybrid Reverb's impulse response follows its
-//! settings, so [`memory_key`] says when new settings need new buffers and [`memory`] makes
-//! them ([`crate::Controller::send`] sends them by [`crate::Command::SetDeviceMemory`]).
+//! settings, so its kind's [`crate::chain::Memory`] ([`HYBRID_MEMORY`]) says when new settings
+//! need new buffers and makes them ([`crate::Controller::send`] sends them by [`crate::Command::SetDeviceMemory`]).
 //!
 //! Like the other devices each never allocates, locks or blocks while it runs.
 
-use crate::chain::{Ctx, Unit};
+use crate::chain::{Ctx, KindInfo, Memory, Role, Unit};
 use crate::drumbuss::{DrumBuss, DrumBussSettings, DRUM_BUSS_FLOATS};
 use crate::echo::{Echo, EchoSettings, EchoTape, ECHO_FLOATS};
 use crate::hybrid::{Hybrid, HybridMemory, HybridSettings, IrKey, HYBRID_FLOATS};
@@ -37,6 +37,32 @@ pub const ROAR_N: usize = ROAR_FLOATS;
 pub const SHIFTER_N: usize = SHIFTER_FLOATS;
 pub const VOCODER_N: usize = VOCODER_FLOATS + 1;
 pub const HYBRID_N: usize = HYBRID_FLOATS;
+
+/// The kinds this file makes (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[
+    // Effects round two (crate::fx2).
+    KindInfo::new(ECHO, "echo", ECHO_N, Role::Audio, |_| echo_unit()),
+    KindInfo::new(DRUM_BUSS, "drumBuss", DRUM_BUSS_N, Role::Audio, |_| {
+        Box::<DrumBussUnit>::default()
+    }),
+    KindInfo::new(ROAR, "roar", ROAR_N, Role::Audio, |_| roar_unit()),
+    KindInfo::new(SHIFTER, "shifter", SHIFTER_N, Role::Audio, |_| {
+        shifter_unit()
+    }),
+    KindInfo::new(VOCODER, "vocoder", VOCODER_N, Role::Audio, |_| {
+        Box::<VocoderUnit>::default()
+    }),
+    KindInfo::new(HYBRID, "hybrid", HYBRID_N, Role::Audio, |_| {
+        Box::<HybridUnit>::default()
+    })
+    .memory(HYBRID_MEMORY),
+];
+
+/// A Hybrid Reverb's impulse response follows its settings.
+pub const HYBRID_MEMORY: Memory = Memory {
+    key: hybrid_key,
+    make: hybrid_memory,
+};
 
 /// The kind's numbers, made finite (a missing or broken one reads 0).
 fn clean<const N: usize>(v: &[f32]) -> [f32; N] {
@@ -353,10 +379,7 @@ pub fn hybrid_floats(s: &HybridSettings) -> [f32; HYBRID_N] {
 /// What a device of kind `code` with these numbers has its buffers made for, for the kinds
 /// whose buffers follow their settings (`None` for the others): new buffers are needed when
 /// it changes.
-pub fn memory_key(code: u16, v: &[f32]) -> Option<u64> {
-    if code != HYBRID {
-        return None;
-    }
+fn hybrid_key(v: &[f32]) -> Option<u64> {
     let s = HybridSettings::from_floats(&clean::<HYBRID_N>(v))?;
     // A user response doesn't follow the settings: only leaving it (or coming to it) renews.
     if s.kind == crate::hybrid::IrKind::User {
@@ -373,12 +396,8 @@ pub fn memory_key(code: u16, v: &[f32]) -> Option<u64> {
 /// Spreads the convolvers' big transforms over the blocks: each new one starts a step on.
 static STAGGER: AtomicUsize = AtomicUsize::new(0);
 
-/// The buffers a device of kind `code` needs for these numbers (made here: allocates), for the
-/// kinds [`memory_key`] names.
-pub fn memory(code: u16, v: &[f32]) -> Option<Box<dyn Any + Send>> {
-    if code != HYBRID {
-        return None;
-    }
+/// The buffers a Hybrid Reverb needs for these numbers (made here: allocates).
+fn hybrid_memory(v: &[f32]) -> Option<Box<dyn Any + Send>> {
     let s = HybridSettings::from_floats(&clean::<HYBRID_N>(v))?;
     let stagger = STAGGER.fetch_add(1, Ordering::Relaxed);
     if s.kind == crate::hybrid::IrKind::User {
@@ -470,6 +489,7 @@ pub fn note_hz(note: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::memory;
 
     #[test]
     fn hermite_passes_through_its_points_and_lines() {
@@ -496,12 +516,12 @@ mod tests {
         v[0] = 1.0;
         v[2] = 2.5; // decay
         v[3] = 0.6; // size
-        let a = memory_key(HYBRID, &v).unwrap();
+        let a = crate::chain::memory_key(HYBRID, &v).unwrap();
         v[10] = 0.2; // mix: not part of the response
-        assert_eq!(memory_key(HYBRID, &v), Some(a));
+        assert_eq!(crate::chain::memory_key(HYBRID, &v), Some(a));
         v[2] = 1.0;
-        assert_ne!(memory_key(HYBRID, &v), Some(a));
-        assert_eq!(memory_key(ECHO, &v), None);
+        assert_ne!(crate::chain::memory_key(HYBRID, &v), Some(a));
+        assert_eq!(crate::chain::memory_key(ECHO, &v), None);
         assert!(memory(HYBRID, &v).is_some());
         assert!(memory(ROAR, &v).is_none());
     }

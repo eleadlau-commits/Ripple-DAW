@@ -8,9 +8,8 @@
 //! ([`crate::chain::make`]); nothing here allocates, locks or blocks while it runs.
 
 use crate::amp::{Amp, AmpSettings, Cabinet, CabinetSettings, AMP_FLOATS, CABINET_FLOATS};
-use crate::autopan::{AutoPan, AutoPanSettings, AUTO_PAN_FLOATS};
 use crate::beatrepeat::{BeatRepeat, BeatRepeatSettings, BEAT_REPEAT_FLOATS};
-use crate::chain::{Ctx, Unit};
+use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::corpus::{Corpus, CorpusSettings, CORPUS_FLOATS};
 use crate::graindelay::{GrainDelay, GrainDelaySettings, GRAIN_DELAY_FLOATS};
 use crate::spectral::{
@@ -19,7 +18,8 @@ use crate::spectral::{
 };
 
 /// The kinds' codes in [`crate::chain::KINDS`].
-pub const AUTO_PAN: u16 = 22;
+/// Auto Pan is in a file of its own, the reference for new devices ([`crate::kinds::auto_pan`]).
+pub use crate::kinds::auto_pan::{CODE as AUTO_PAN, FLOATS as AUTO_PAN_N};
 pub const BEAT_REPEAT: u16 = 23;
 pub const GRAIN_DELAY: u16 = 24;
 pub const AMP: u16 = 25;
@@ -29,7 +29,6 @@ pub const SPECTRAL_RESONATOR: u16 = 28;
 pub const SPECTRAL_TIME: u16 = 29;
 
 /// How many numbers each kind reads.
-pub const AUTO_PAN_N: usize = AUTO_PAN_FLOATS;
 pub const BEAT_REPEAT_N: usize = BEAT_REPEAT_FLOATS;
 pub const GRAIN_DELAY_N: usize = GRAIN_DELAY_FLOATS;
 pub const AMP_N: usize = AMP_FLOATS;
@@ -37,6 +36,47 @@ pub const CABINET_N: usize = CABINET_FLOATS;
 pub const CORPUS_N: usize = CORPUS_FLOATS;
 pub const SPECTRAL_RESONATOR_N: usize = SPECTRAL_RESONATOR_FLOATS;
 pub const SPECTRAL_TIME_N: usize = SPECTRAL_TIME_FLOATS;
+
+/// The kinds this file makes (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[
+    KindInfo::new(
+        BEAT_REPEAT,
+        "beatRepeat",
+        BEAT_REPEAT_N,
+        Role::Audio,
+        |_| beat_repeat_unit(),
+    ),
+    KindInfo::new(
+        GRAIN_DELAY,
+        "grainDelay",
+        GRAIN_DELAY_N,
+        Role::Audio,
+        |_| grain_delay_unit(),
+    ),
+    KindInfo::new(AMP, "amp", AMP_N, Role::Audio, |_| {
+        Box::<AmpUnit>::default()
+    }),
+    KindInfo::new(CABINET, "cabinet", CABINET_N, Role::Audio, |_| {
+        Box::<CabinetUnit>::default()
+    }),
+    KindInfo::new(CORPUS, "corpus", CORPUS_N, Role::Audio, |_| {
+        Box::<CorpusUnit>::default()
+    }),
+    KindInfo::new(
+        SPECTRAL_RESONATOR,
+        "spectralResonator",
+        SPECTRAL_RESONATOR_N,
+        Role::Audio,
+        |_| spectral_resonator_unit(),
+    ),
+    KindInfo::new(
+        SPECTRAL_TIME,
+        "spectralTime",
+        SPECTRAL_TIME_N,
+        Role::Audio,
+        |_| spectral_time_unit(),
+    ),
+];
 
 /// The kind's numbers, made finite (a missing or broken one reads 0).
 fn clean<const N: usize>(v: &[f32]) -> [f32; N] {
@@ -49,20 +89,6 @@ fn clean<const N: usize>(v: &[f32]) -> [f32; N] {
 
 /// What the devices that ring briefly ring on for, frames.
 const SHORT_TAIL: u64 = crate::SAMPLE_RATE as u64 / 4;
-
-#[derive(Default)]
-pub struct AutoPanUnit(AutoPan);
-
-impl Unit for AutoPanUnit {
-    fn set(&mut self, v: &[f32]) {
-        if let Some(s) = AutoPanSettings::from_floats(&clean::<AUTO_PAN_N>(v)) {
-            self.0.set(&s);
-        }
-    }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
-        self.0.process(l, r, &ctx.clock);
-    }
-}
 
 /// Beat Repeat: its capture buffers made with it.
 pub struct BeatRepeatUnit(Box<BeatRepeat>);
@@ -216,6 +242,7 @@ impl Unit for SpectralTimeUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autopan::AutoPanSettings;
     use crate::chain::{kind, make, MakeCtx, Role};
 
     #[test]

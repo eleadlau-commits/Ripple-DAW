@@ -2578,7 +2578,11 @@ fn sound_round_four_never_allocates() {
     })
     .unwrap();
     // Instruments on tracks 1..3, each with a held chord.
-    for (track, kind) in [(1, Kind::Analog), (2, Kind::Electric), (3, Kind::Sampler)] {
+    for (track, kind) in [
+        (1, Kind::named("analog")),
+        (2, Kind::named("electric")),
+        (3, Kind::Sampler),
+    ] {
         ctl.send(Command::SetInstrument {
             track,
             synth: Some(SynthSettings::default()),
@@ -2856,6 +2860,147 @@ fn sound_round_four_never_allocates() {
         ctl.collect();
     }
     assert!(loud > 0.01, "it played");
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert_eq!(ctl.status().leaked(), 0);
+    drop(engine);
+}
+
+/// Every kind in the device registry (`ripple_engine::kinds`: audio and MIDI effects and
+/// modulators) and every registered instrument, on instrument tracks playing notes, taking
+/// new numbers every few blocks of odd sizes: never an allocation or a free inside `process`.
+/// A device is covered here by being registered; one whose settings need particular values to
+/// reach all its code gets a test of its own as well (as the rounds above).
+#[test]
+fn every_registered_device_never_allocates() {
+    use ripple_engine::chain::{kinds, DeviceParams, Order, Role};
+    use ripple_engine::instrument::{instruments, SYNTH3_FLOATS};
+    use ripple_engine::sampler::Kind;
+
+    let codes: Vec<(u16, usize)> = kinds()
+        .filter(|k| matches!(k.role, Role::Audio | Role::Midi))
+        .map(|k| (k.code, k.floats))
+        .collect();
+    // An order holds 32 entries: 24 devices a track.
+    let chunks: Vec<&[(u16, usize)]> = codes.chunks(24).collect();
+    let tracks = chunks.len();
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    let inst: Vec<u8> = instruments().map(|i| i.code).collect();
+    assert!(!inst.is_empty());
+    for track in 0..tracks {
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        let notes = (0..24)
+            .map(|i| Note {
+                start: i * 2000,
+                len: 3000,
+                pitch: 36 + (i % 12) as u8,
+                velocity: 0.8,
+            })
+            .collect();
+        ctl.send(Command::AddMidiClip {
+            track,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: 48_000,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    // Numbers that change with the round: the first (on) mostly on, the rest 0..1 (each kind
+    // holds them to its ranges).
+    let nums = |round: u32, n: usize, salt: usize| -> Vec<f32> {
+        (0..n)
+            .map(|j| match j {
+                0 => (round % 11 != 5) as u32 as f32,
+                _ => ((round as usize + salt + 7 * j) % 10) as f32 / 10.0,
+            })
+            .collect()
+    };
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut total = 0;
+    for round in 0..240u32 {
+        if round.is_multiple_of(40) {
+            // The next registered instrument, with new numbers.
+            let code = inst[(round / 40) as usize % inst.len()];
+            for track in 0..tracks {
+                ctl.send(Command::SetInstrumentKind {
+                    track,
+                    kind: Kind::from_index(code as u32),
+                })
+                .unwrap();
+                let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
+                floats.copy_from_slice(&nums(round, SYNTH3_FLOATS, track));
+                floats[0] = 0.5;
+                ctl.send(Command::SetSynth3 {
+                    track,
+                    kind: code,
+                    floats,
+                })
+                .unwrap();
+            }
+        }
+        if round.is_multiple_of(4) {
+            let fresh = round.is_multiple_of(60);
+            for (track, chunk) in chunks.iter().enumerate() {
+                for (slot, &(code, n)) in chunk.iter().enumerate() {
+                    let v = nums(round, n, slot);
+                    if fresh {
+                        let device = ctl.device(code, true, &v);
+                        assert!(device.is_some(), "kind {code}");
+                        ctl.send(Command::SetDevice {
+                            track,
+                            slot,
+                            device,
+                        })
+                        .unwrap();
+                    } else {
+                        ctl.send(Command::SetDeviceParams {
+                            track,
+                            slot,
+                            params: Box::new(DeviceParams::new(round % 9 != 4, &v)),
+                        })
+                        .unwrap();
+                    }
+                }
+                if fresh {
+                    let order: Vec<u16> = (0..chunk.len() as u16).collect();
+                    ctl.send(Command::SetDeviceOrder {
+                        track,
+                        order: Order::new(&order),
+                    })
+                    .unwrap();
+                }
+            }
+        }
+        if round % 50 == 3 {
+            ctl.send(Command::Play).unwrap();
+        }
+        if round % 50 == 45 {
+            ctl.send(Command::Stop).unwrap();
+        }
+        let n = [128, 64, 256, 1, 333][round as usize % 5].min(256);
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        ctl.collect();
+    }
     assert_eq!(total, 0, "process touched the allocator {total} times");
     assert_eq!(ctl.status().leaked(), 0);
     drop(engine);

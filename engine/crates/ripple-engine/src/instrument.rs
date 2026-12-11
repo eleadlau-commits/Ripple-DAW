@@ -2,12 +2,66 @@
 //! Instrument Rack or a Drum Rack ([`crate::racks`]). It holds every built-in kind, made up front
 //! (on the control side), and plays the one chosen by `kind`; switching kinds lets go of what
 //! the old one held. Nothing here allocates, frees, locks or blocks once made.
+//!
+//! **Adding an instrument.** Implement [`Instrument`] (notes in, sound out) in a file of its own
+//! under `src/kinds/`, give it an [`InstrumentInfo`] (its code across the engine's boundaries,
+//! its name, how many numbers its settings take and how to make one), and list the file in the
+//! device registry ([`crate::kinds`]). Every [`Builtin`] makes one of each registered instrument
+//! up front; [`Kind::Unit`] plays one, through one call per stretch of a block. Its settings
+//! arrive as numbers ([`crate::Command::SetSynth3`], the page's `rl_synth3`). This file doesn't
+//! change. See `docs/devices.md`.
 
 use crate::instparams as ip;
 use crate::sampler::{DrumRack, Kind, PadSettings, Sampler, SamplerSettings};
 use crate::wavetable::{Wavetable, WavetableSynth};
-use crate::{analog, drift, electric, fm, synth, EventKind, NoteEvent};
+use crate::{drift, fm, synth, EventKind, NoteEvent};
 use std::sync::Arc;
+
+/// An instrument in the device registry: notes in, sound out. Made on the control side
+/// ([`InstrumentInfo::make`]); nothing here may allocate, free, lock or block.
+pub trait Instrument: Send {
+    /// New settings, as its numbers (at least [`InstrumentInfo::floats`] of them; held to
+    /// their ranges here).
+    fn set(&mut self, v: &[f32]);
+    fn note_on(&mut self, pitch: u8, velocity: f32);
+    fn note_off(&mut self, pitch: u8);
+    /// A controller: pitch bend, channel pressure, a CC ([`EventKind`]).
+    fn control(&mut self, _kind: EventKind, _number: u8, _value: f32) {}
+    /// Pitch bend, mod wheel and pedal back to rest.
+    fn reset_controls(&mut self) {}
+    /// Lets every held note go.
+    fn release_all(&mut self);
+    /// Whether it still sounds.
+    fn active(&self) -> bool;
+    /// Adds its sound for one stretch of a block; whether it made any.
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool;
+}
+
+/// One registered instrument: its code (the page's `rl_instrument_kind` and `rl_synth3` kind,
+/// saved nowhere: songs keep its name), its name (the page's instrument kind), how many numbers
+/// its settings take (at most [`SYNTH3_FLOATS`]) and how to make one with `voices` voices.
+pub struct InstrumentInfo {
+    pub code: u8,
+    pub name: &'static str,
+    pub floats: usize,
+    pub make: fn(voices: usize) -> Box<dyn Instrument>,
+}
+
+impl std::fmt::Debug for InstrumentInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.name, self.code)
+    }
+}
+
+/// Every registered instrument, in the order [`Kind::Unit`] counts them.
+pub fn instruments() -> impl Iterator<Item = &'static InstrumentInfo> {
+    crate::kinds::INSTRUMENTS.iter().flat_map(|k| k.iter())
+}
+
+/// Where the registered instrument with this code is in [`instruments`].
+pub fn instrument_index(code: u8) -> Option<u8> {
+    instruments().position(|i| i.code == code).map(|i| i as u8)
+}
 
 /// Every built-in instrument kind, and which one plays.
 pub struct Builtin {
@@ -19,8 +73,8 @@ pub struct Builtin {
     pub wavetable: Box<WavetableSynth>,
     pub drift: Box<drift::Drift>,
     pub fm: Box<fm::Fm>,
-    pub analog: Box<analog::Analog>,
-    pub electric: Box<electric::Electric>,
+    /// One of each registered instrument ([`instruments`]), in their order.
+    pub units: Box<[Box<dyn Instrument>]>,
     /// The settings each kind was last given, before its parameters ([`Builtin::set_params`])
     /// are laid over them.
     base: Box<Bases>,
@@ -40,10 +94,9 @@ struct Bases {
     pad: PadSettings,
 }
 
-/// Room for the settings [`Builtin::set_synth3`] reads (the largest of the kinds it serves).
+/// Room for the settings [`Builtin::set_synth3`] reads (the largest of the kinds it serves:
+/// registered instruments are checked against it by `kinds::tests`).
 pub const SYNTH3_FLOATS: usize = crate::sampler::SIMPLER_FLOATS;
-const _: () =
-    assert!(SYNTH3_FLOATS >= analog::ANALOG_FLOATS && SYNTH3_FLOATS >= electric::ELECTRIC_FLOATS);
 
 impl Builtin {
     /// Made on the control side: `voices` per polyphonic kind, the Wavetable synth starting on
@@ -57,8 +110,7 @@ impl Builtin {
             wavetable: Box::new(WavetableSynth::with_tables(voices, [table.clone(), table])),
             drift: Box::new(drift::Drift::new(voices)),
             fm: Box::new(fm::Fm::new(voices)),
-            analog: Box::new(analog::Analog::new(voices)),
-            electric: Box::new(electric::Electric::new(voices)),
+            units: instruments().map(|i| (i.make)(voices)).collect(),
             base: Box::new(Bases {
                 synth: Default::default(),
                 sampler: Default::default(),
@@ -186,20 +238,26 @@ impl Builtin {
     }
 
     /// Settings given as numbers ([`crate::Command::SetSynth3`]): `kind` 1 the Sampler's mode
-    /// ([`crate::sampler::SimplerSettings`]), 6 the Analog synth's, 7 the Electric piano's.
-    /// False for any other kind.
+    /// ([`crate::sampler::SimplerSettings`]), or a registered instrument's code (6 the Analog
+    /// synth's, 7 the Electric piano's). False for any other kind.
     pub fn set_synth3(&mut self, kind: u8, v: &[f32]) -> bool {
-        match kind {
-            1 => self
-                .sampler
-                .set_simpler(&crate::sampler::SimplerSettings::from_floats(v)),
-            6 => self.analog.set(&analog::AnalogSettings::from_floats(v)),
-            7 => self
-                .electric
-                .set(&electric::ElectricSettings::from_floats(v)),
-            _ => return false,
+        if kind == 1 {
+            self.sampler
+                .set_simpler(&crate::sampler::SimplerSettings::from_floats(v));
+            return true;
         }
-        true
+        match instrument_index(kind).and_then(|i| self.units.get_mut(i as usize)) {
+            Some(u) => {
+                u.set(v);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The registered instrument [`Kind::Unit`] `i` plays.
+    fn unit(&mut self, i: u8) -> Option<&mut Box<dyn Instrument>> {
+        self.units.get_mut(i as usize)
     }
 
     /// Plays `kind` from now on; what the one it leaves held is let go of.
@@ -219,8 +277,7 @@ impl Builtin {
             Kind::Wavetable => self.wavetable.active(),
             Kind::Drift => self.drift.active(),
             Kind::Fm => self.fm.active(),
-            Kind::Analog => self.analog.active(),
-            Kind::Electric => self.electric.active(),
+            Kind::Unit(i) => self.units.get(i as usize).is_some_and(|u| u.active()),
         }
     }
 
@@ -239,10 +296,16 @@ impl Builtin {
             (Kind::Drift, false) => self.drift.note_off(pitch),
             (Kind::Fm, true) => self.fm.note_on(pitch, velocity),
             (Kind::Fm, false) => self.fm.note_off(pitch),
-            (Kind::Analog, true) => self.analog.note_on(pitch, velocity),
-            (Kind::Analog, false) => self.analog.note_off(pitch),
-            (Kind::Electric, true) => self.electric.note_on(pitch, velocity),
-            (Kind::Electric, false) => self.electric.note_off(pitch),
+            (Kind::Unit(i), true) => {
+                if let Some(u) = self.unit(i) {
+                    u.note_on(pitch, velocity);
+                }
+            }
+            (Kind::Unit(i), false) => {
+                if let Some(u) = self.unit(i) {
+                    u.note_off(pitch);
+                }
+            }
         }
     }
 
@@ -255,8 +318,11 @@ impl Builtin {
             Kind::Wavetable => self.wavetable.control(kind, number, value),
             Kind::Drift => self.drift.control(kind, number, value),
             Kind::Fm => self.fm.control(kind, number, value),
-            Kind::Analog => self.analog.control(kind, number, value),
-            Kind::Electric => self.electric.control(kind, number, value),
+            Kind::Unit(i) => {
+                if let Some(u) = self.unit(i) {
+                    u.control(kind, number, value);
+                }
+            }
         }
     }
 
@@ -276,8 +342,9 @@ impl Builtin {
         self.wavetable.reset_controls();
         self.drift.reset_controls();
         self.fm.reset_controls();
-        self.analog.reset_controls();
-        self.electric.reset_controls();
+        for u in self.units.iter_mut() {
+            u.reset_controls();
+        }
     }
 
     /// Lets every held note go (one-shot pads play on).
@@ -289,8 +356,11 @@ impl Builtin {
             Kind::Wavetable => self.wavetable.release_all(),
             Kind::Drift => self.drift.release_all(),
             Kind::Fm => self.fm.release_all(),
-            Kind::Analog => self.analog.release_all(),
-            Kind::Electric => self.electric.release_all(),
+            Kind::Unit(i) => {
+                if let Some(u) = self.unit(i) {
+                    u.release_all();
+                }
+            }
         }
     }
 
@@ -312,8 +382,7 @@ impl Builtin {
             Kind::Wavetable => self.wavetable.process(left, right),
             Kind::Drift => self.drift.process(left, right),
             Kind::Fm => self.fm.process(left, right),
-            Kind::Analog => self.analog.process(left, right),
-            Kind::Electric => self.electric.process(left, right),
+            Kind::Unit(i) => self.unit(i).is_some_and(|u| u.process(left, right)),
         }
     }
 
