@@ -82,9 +82,13 @@ test('a map with thousands of points (a tempo ramp): the same answers, found qui
   for (const o of [-100, 0, 1, 299, 300, 301, 4500, 600000, 1199700, 1300000, 5e6]) assert.equal(srcAt(a, o), scan(a, o), `at ${o}`);
   assert.equal(srcAt(a.slice(0, 2), 50), scan(a.slice(0, 2), 50));
   const b = a.map((p, i) => (i === 2500 ? [p[0], p[1] + 2400] : p));
-  const t0 = performance.now();
-  const r = changedRegion(a, b);
-  const took = performance.now() - t0;
+  // Best of 5, so a busy CI machine (or the first, unoptimised call) doesn't fail it.
+  let r, took = Infinity;
+  for (let k = 0; k < 5; k++) {
+    const t0 = performance.now();
+    r = changedRegion(a, b);
+    took = Math.min(took, performance.now() - t0);
+  }
   assert.deepEqual(r, { from: Math.floor(a[2499][0] - 4800), to: Math.ceil(a[2501][0] + 4800) });
   // A scan per breakpoint made this about 20 ms (a marker moved in a 4-minute warped clip).
   assert.ok(took < 8, `${took.toFixed(1)} ms`);
