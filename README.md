@@ -48,6 +48,22 @@ slots) for good. **Versions** (Ctrl+Alt+S saves one with a name, Ctrl+Alt+V list
 named snapshots of the song, to go back to at any time (undoable); in the desktop app they are
 files in the project's `Versions` folder, so copying the folder takes them along.
 
+**Separate to Stems and Convert to MIDI** (Live 12.3's): right-click an audio clip (or a
+selection of them). **Separate to Stems…** splits its recording into vocals, drums, bass and
+other with Demucs v4 (htdemucs, by Meta, MIT licence) on four new tracks below it, each clip
+lined up with the original (same place, trim, warp and fades), the stems kept as 48 kHz 32-bit
+float WAV with the song (and in the desktop app in the song's `Stems` folder), and the original
+track muted; one undo. Fast is one pass, Best two (about twice as long). **Convert Harmony /
+Melody / Drums to New MIDI Track** transcribes what the clip plays onto a new MIDI track below
+it: harmony with Spotify's Basic Pitch (Apache-2.0) on Keys, melody with our own pitch tracker
+(YIN) on Lead, drums with our own onset detector as kick, snare and hi-hat on the Ripple Kit's
+Drum Rack. Everything runs in a worker with progress and Cancel, through ONNX Runtime Web
+(WebGPU, else WebAssembly), in the browser and the desktop app alike. The first separation
+downloads the model and ONNX Runtime (about 200 MB) after asking, checks them against their
+SHA-256 and keeps them on the computer; Basic Pitch's model (230 kB) ships with the app. The
+Demucs model is exported by `tools/models/export_htdemucs.py` (the **Models** workflow) and
+served with the app under `/models/`. Also in the palette (Ctrl+K).
+
 **Windows, through your audio interface (ASIO):** download `ripple-host.exe`, then in a terminal:
 
 ```

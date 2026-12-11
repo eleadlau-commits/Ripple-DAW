@@ -408,6 +408,21 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       await page.waitForFunction((l) => !ripple.song.tracks()[l].frozen && !ripple.song.placed.has(`frozen-${l}`), lane, { timeout: 10000 });
     }
 
+    // Separate to Stems (the network mocked): the stems also go into the song's Stems folder.
+    {
+      written.length = 0;
+      await page.evaluate(() => { window.__rippleMlMock = true; });
+      const n = await page.evaluate(() => ripple.song.clips().length);
+      const src = await page.evaluate(() => { const c = ripple.song.clips().find((x) => !x.midi && !x.frozen); ripple.ui.sel = new Set([c.id]); return c.name; });
+      await page.evaluate(() => { ripple.convert.separateClips(); });
+      await page.click('.ml-box .ml-go');
+      await page.waitForFunction((k) => ripple.song.clips().length === k + 4, n, { timeout: 60000 });
+      assert.deepEqual(written.map((w) => [w.folder, w.name]), ['Vocals', 'Drums', 'Bass', 'Other'].map((s) => ['Stems', `${src} (${s}).wav`]));
+      assert.ok(written.every((w) => w.bytes.toString('ascii', 0, 4) === 'RIFF'));
+      await page.evaluate(() => ripple.song.undo());
+      assert.equal(await page.evaluate(() => ripple.song.clips().length), n);
+    }
+
     // Project versions in the desktop app are files in the song's own folder (Versions/), so
     // copying the folder takes them along: save, change, restore.
     {

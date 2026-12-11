@@ -212,9 +212,10 @@ pub fn export_path(base: &Path, song: &str, name: &str) -> Option<PathBuf> {
 }
 
 /// The folders of a song's own folder the page may write into: its exports, its frozen
-/// tracks' recordings (Freeze), and its versions (Save Version: each version's text and the
-/// audio it plays, so copying the song's folder takes them along).
-pub const PROJECT_FOLDERS: [&str; 3] = ["Exports", "Frozen", "Versions"];
+/// tracks' recordings (Freeze), its versions (Save Version: each version's text and the
+/// audio it plays, so copying the song's folder takes them along), and the stems Separate to
+/// Stems makes.
+pub const PROJECT_FOLDERS: [&str; 4] = ["Exports", "Frozen", "Versions", "Stems"];
 
 /// Where a file the page keeps goes in the song's own folder: `folder` one of
 /// [`PROJECT_FOLDERS`] (anything else is refused), the name made safe for Windows.

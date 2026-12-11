@@ -2,3 +2,4 @@ engine/target/
 app/web/ripple_wasm.wasm
 .DS_Store
 app/web/ripple_mp3.wasm
+/models/

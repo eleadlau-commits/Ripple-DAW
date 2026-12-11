@@ -2959,6 +2959,111 @@ const shot = process.argv[3];
       await page.evaluate(() => ripple.song.undo()); // the rename too, so the song is as it was
     }
 
+    // Separate to Stems and Convert to MIDI (convert.js), with the networks mocked
+    // (window.__rippleMlMock: no model is downloaded; the separator gives each stem a quarter
+    // of the mix, the harmony model hears a C major chord): right-click an audio clip, its menu,
+    // the quality and download prompt, progress, four stem tracks that add up to the clip and
+    // a muted original, one undo; Cancel leaves the song as it was; harmony, melody and drums
+    // each make a MIDI track below the clip (drums on a Drum Rack).
+    {
+      const sctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+      const q = await sctx.newPage();
+      q.on('pageerror', (e) => errors.push(`stems: ${e.message}`));
+      q.on('console', (x) => { if (x.type() === 'error' && !/GL Driver/.test(x.text())) errors.push(`stems: ${x.text()}`); });
+      await q.addInitScript(() => {
+        const access = { inputs: new Map(), outputs: new Map(), onstatechange: null };
+        Object.defineProperty(navigator, 'requestMIDIAccess', { value: async () => access, configurable: true });
+        window.__rippleMlMock = true;
+      });
+      await q.goto(`${url}?demo`);
+      await q.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
+      const clipAt = (name) => q.evaluate((n) => {
+        const c = ripple.song.clips().find((x) => x.name === n);
+        const r = document.getElementById('ink').getBoundingClientRect();
+        return { x: r.left + ripple.view.x(c.at) + 20, y: r.top + ripple.view.y(c.lane) + 30 };
+      }, name);
+      const menu = async (name, entry) => {
+        const p = await clipAt(name);
+        await q.mouse.click(p.x, p.y, { button: 'right' });
+        await q.waitForSelector('.ml-menu');
+        await q.click(`.ml-menu button:has-text("${entry}")`);
+      };
+      const before = await q.evaluate(() => ripple.song.snapshot());
+      const undos = await q.evaluate(() => ripple.song.undos.length);
+      // Cancel at the prompt: nothing changes.
+      await menu('Bass', 'Separate to Stems');
+      await q.waitForSelector('.ml-box .ml-go');
+      assert.match(await q.textContent('.ml-box'), /Demucs/);
+      assert.match(await q.textContent('.ml-box'), /MB/, 'the download size is shown');
+      await q.click('.ml-box button:has-text("Cancel")');
+      assert.equal(await q.evaluate(() => document.querySelector('.ml-box')), null);
+      // Separate (Best: two passes).
+      await menu('Bass', 'Separate to Stems');
+      await q.selectOption('.ml-box .ml-quality', 'best');
+      await q.click('.ml-box .ml-go');
+      await q.waitForFunction(() => ripple.song.clips().length === 7, null, { timeout: 60000 });
+      const sep = await q.evaluate(async () => {
+        const tracks = ripple.song.tracks();
+        const stems = ripple.song.clips().filter((c) => / \((Vocals|Drums|Bass|Other)\)$/.test(c.name));
+        const src = ripple.song.clips().find((c) => c.name === 'Bass');
+        const a = (await ripple.song.media(src.media)).buffer.getChannelData(0);
+        const sum = new Float32Array(a.length);
+        for (const c of stems) {
+          const b = (await ripple.song.media(c.media)).buffer;
+          const x = b.getChannelData(0);
+          for (let i = 0; i < a.length; i++) sum[i] += x[i];
+        }
+        let worst = 0;
+        for (let i = 2000; i < a.length - 2000; i++) worst = Math.max(worst, Math.abs(sum[i] - a[i]));
+        const wav = ripple.song.files[stems[0].media];
+        return {
+          lanes: stems.map((c) => [c.name, c.lane, c.at, c.len]), names: tracks.slice(2, 6).map((t) => t.name), muted: tracks[1].mute,
+          pad: ripple.song.clips().find((c) => c.name === 'Pad').lane, worst, src: [src.at, src.len], wav: wav.mime, label: ripple.song.undos.at(-1).label,
+        };
+      });
+      assert.deepEqual(sep.lanes.map((x) => x[1]), [2, 3, 4, 5]);
+      assert.deepEqual(sep.lanes.map((x) => x[0]), ['Bass (Vocals)', 'Bass (Drums)', 'Bass (Bass)', 'Bass (Other)']);
+      for (const x of sep.lanes) assert.deepEqual(x.slice(2), sep.src, 'each stem lines up with the clip');
+      assert.ok(sep.names.every((n) => / (Vocals|Drums|Bass|Other)$/.test(n)), `stem tracks named (${sep.names})`);
+      assert.ok(sep.muted, 'the original track is muted');
+      assert.equal(sep.pad, 6, 'the tracks below moved down');
+      assert.ok(sep.worst < 0.01, `the stems add up to the clip (${sep.worst})`);
+      assert.equal(sep.wav, 'audio/wav');
+      assert.equal(sep.label, 'Separate to stems');
+      await q.evaluate(() => ripple.song.undo());
+      assert.equal(await q.evaluate(() => ripple.song.snapshot()), before, 'one undo takes it all back');
+      // Cancel while it runs.
+      await menu('Bass', 'Separate to Stems');
+      await q.click('.ml-box .ml-go');
+      await q.waitForSelector('.ml-box .ml-cancel');
+      await q.click('.ml-box .ml-cancel');
+      await q.waitForTimeout(300);
+      assert.equal(await q.evaluate(() => ripple.song.clips().length), 3, 'cancelled: no stems');
+      // Convert to MIDI: harmony (mocked: a C major chord), melody and drums (Ripple's own DSP).
+      for (const [entry, kind] of [['Harmony', 'harmony'], ['Melody', 'melody'], ['Drums', 'drums']]) {
+        const name = kind === 'drums' ? 'Kick' : 'Bass';
+        await menu(name, `Convert ${entry}`);
+        const go = await q.waitForSelector('.ml-box .ml-go', { timeout: 1500 }).catch(() => null);
+        if (go) await go.click();
+        await q.waitForFunction((l) => ripple.song.undos.at(-1)?.label === l, `Convert ${kind} to MIDI`, { timeout: 30000 });
+        const made = await q.evaluate(() => {
+          const m = ripple.song.midiClips().at(-1);
+          const t = ripple.song.tracks()[m.lane];
+          return { lane: m.lane, at: m.at, len: m.len, notes: m.notes.map((n) => n.p), inst: !!t.instrument, kind: t.instrumentKind, name: t.name };
+        });
+        const src = await q.evaluate((n) => { const c = ripple.song.clips().find((x) => x.name === n); return [c.lane, c.at, c.len]; }, name);
+        assert.equal(made.lane, src[0] + 1, `${kind}: the new track is below the clip's`);
+        assert.deepEqual([made.at, made.len], [src[1], src[2]], `${kind}: over the clip's span`);
+        assert.ok(made.inst, `${kind}: an instrument track`);
+        if (kind === 'harmony') assert.deepEqual([...new Set(made.notes)].sort(), [60, 64, 67]);
+        if (kind === 'drums') { assert.equal(made.kind, 'drums'); assert.ok(made.notes.includes(36), `kicks found (${made.notes})`); }
+        await q.evaluate(() => ripple.song.undo());
+      }
+      assert.equal(await q.evaluate(() => ripple.song.snapshot()), before, 'all undone');
+      assert.equal(await q.evaluate(() => ripple.song.undos.length), undos);
+      await sctx.close();
+    }
+
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
     // and a page opened after this one is gone (crashed) offers it back.
     await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Kept safe'; }));
