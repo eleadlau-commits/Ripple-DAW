@@ -257,6 +257,53 @@ impl Biquad {
         }
     }
 
+    /// Runs `filters` one after another over both channels, exactly as calling
+    /// [`Biquad::process`] on each in turn would, but frame by frame: each section's recursion
+    /// waits on its own last frame, so walking the sections inside the frame loop lets them run
+    /// side by side instead of one whole block after another. Sections gliding to new
+    /// coefficients (or more than 32) go section by section.
+    pub fn cascade(filters: &mut [Biquad], left: &mut [f32], right: &mut [f32]) {
+        const MOST: usize = 32;
+        if filters.len() > MOST || filters.iter().any(|f| f.c != f.target) {
+            for f in filters.iter_mut() {
+                f.process(left, right);
+            }
+            return;
+        }
+        let mut c = [Coefs::IDENTITY; MOST];
+        let mut z = [[[0.0f32; 2]; 2]; MOST];
+        let mut at = [0usize; MOST];
+        let mut k = 0;
+        for (i, f) in filters.iter().enumerate() {
+            if !f.is_identity() {
+                (c[k], z[k], at[k]) = (f.c, f.z, i);
+                k += 1;
+            }
+        }
+        let (c, z) = (&c[..k], &mut z[..k]);
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let (mut xl, mut xr) = (*l, *r);
+            for (c, [zl, zr]) in c.iter().zip(z.iter_mut()) {
+                xl = Self::tick(c, zl, xl);
+                xr = Self::tick(c, zr, xr);
+            }
+            (*l, *r) = (xl, xr);
+        }
+        for (z, &i) in z.iter().zip(&at[..k]) {
+            filters[i].z = *z;
+            filters[i].flush();
+        }
+    }
+
+    /// Flushes denormals and recovers from a blow-up.
+    fn flush(&mut self) {
+        for z in self.z.iter_mut().flatten() {
+            if !z.is_finite() || z.abs() < 1e-20 {
+                *z = 0.0;
+            }
+        }
+    }
+
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         if self.is_identity() {
             return;
@@ -286,12 +333,7 @@ impl Biquad {
             }
             self.c = to;
         }
-        // Flush denormals and recover from a blow-up.
-        for z in self.z.iter_mut().flatten() {
-            if !z.is_finite() || z.abs() < 1e-20 {
-                *z = 0.0;
-            }
-        }
+        self.flush();
     }
 }
 
@@ -364,9 +406,7 @@ impl Eq {
         if !self.on {
             return;
         }
-        for b in &mut self.bands {
-            b.process(left, right);
-        }
+        Biquad::cascade(&mut self.bands, left, right);
     }
 }
 

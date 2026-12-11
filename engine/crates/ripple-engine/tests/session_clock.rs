@@ -318,3 +318,71 @@ fn repeat_launches_the_held_slot_on_each_line_and_an_edit_takes_over_at_the_loop
         "the new clip from its loop"
     );
 }
+
+#[test]
+fn a_tempo_change_that_keeps_the_beat_does_not_click() {
+    // A scene's tempo moves the song under a playing clip; its audio jumps with the playhead.
+    // The jump bends over (a couple of milliseconds) instead of stepping: no frame-to-frame
+    // step bigger than the wave's own steepest.
+    let x: Vec<f32> = (0..400_000)
+        .map(|i| 0.5 * (std::f32::consts::TAU * 437.0 * i as f32 / 48_000.0).sin())
+        .collect();
+    let sample = Arc::new(Sample::new(x.clone(), x));
+    for session in [false, true] {
+        let (mut e, mut c) = engine();
+        tempo(&mut c, 120.0, None, false, None);
+        if session {
+            let len = 4 * 24_000;
+            let mut audio = Clip::whole(1, 0, sample.clone());
+            audio.len = len;
+            c.send(Command::SetSlot {
+                track: 0,
+                scene: 0,
+                slot: Some(Box::new(SlotEntry {
+                    clip: SessionClip {
+                        audio: Some(audio),
+                        midi: None,
+                        len,
+                        origin: None,
+                    },
+                    info: SlotInfo {
+                        follow: Follow::default(),
+                        legato: false,
+                        beats: 4.0,
+                    },
+                })),
+            })
+            .unwrap();
+        } else {
+            c.send(Command::AddClip {
+                track: 0,
+                clip: Clip::whole(1, 0, sample.clone()),
+            })
+            .unwrap();
+        }
+        c.send(Command::Play).unwrap();
+        if session {
+            c.send(Command::LaunchSlot {
+                track: 0,
+                scene: 0,
+                at: 0,
+                origin: None,
+            })
+            .unwrap();
+        }
+        let mut out = run(&mut e, 48_000);
+        tempo(&mut c, 100.0, None, true, Some(60_013));
+        out.extend(run(&mut e, 48_000));
+        assert_eq!(c.status().retimed(), 1);
+        let steepest = 0.5 * std::f32::consts::TAU * 437.0 / 48_000.0;
+        let (at, step) = out[1000..]
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| (i + 1001, (w[1] - w[0]).abs()))
+            .fold((0, 0.0f32), |a, b| if b.1 > a.1 { b } else { a });
+        assert!(
+            step < 1.2 * steepest,
+            "session {session}: a step of {step} at frame {at} (the wave's steepest is {steepest})"
+        );
+    }
+}

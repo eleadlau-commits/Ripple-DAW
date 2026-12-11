@@ -2161,7 +2161,7 @@ pub extern "C" fn rl_wavetable_ptr() -> usize {
 #[no_mangle]
 pub extern "C" fn rl_wavetable(track: u32) -> i32 {
     with(|st| {
-        let settings = WavetableSettings::from_floats(&st.wavetable);
+        let settings = Box::new(WavetableSettings::from_floats(&st.wavetable));
         send(
             st,
             Command::SetWavetable {

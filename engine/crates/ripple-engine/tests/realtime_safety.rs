@@ -645,7 +645,7 @@ fn process_never_allocates_or_frees() {
             wt.lfo[1].rate = 30.0;
             ctl.send(Command::SetWavetable {
                 track: 6,
-                settings: wt,
+                settings: Box::new(wt),
             })
             .unwrap();
             ctl.send(Command::SetWavetableTable {

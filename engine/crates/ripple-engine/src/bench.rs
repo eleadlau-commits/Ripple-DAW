@@ -537,7 +537,7 @@ pub fn run_wavetable(
         .unwrap();
         ctl.send(Command::SetWavetable {
             track: t,
-            settings: s,
+            settings: Box::new(s),
         })
         .unwrap();
         ctl.send(Command::SetWavetableTable {
@@ -1461,4 +1461,99 @@ pub fn run_routing_burst(tracks: usize, tries: usize) -> f64 {
         best = best.min(t0.elapsed().as_secs_f64() * 1e6);
     }
     best
+}
+
+/// `tracks` tracks of two overlapping clips each (128 clips at 64 tracks), every clip with a
+/// clip envelope when `shaped`: equal-power fades in and out, and gain and pan envelopes with
+/// a point every 100 ms (Live's clip envelopes, [`crate::ClipShape`]); else plain clips.
+pub fn run_shaped_clips(tracks: usize, block: usize, blocks: usize, shaped: bool) -> Report {
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 2,
+        queue: tracks * 4 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let frames = SAMPLE_RATE as usize * 10;
+    let sample = noise_sample(0x2545_f491, 0.2);
+    for t in 0..tracks {
+        for c in 0..2u32 {
+            let mut clip = Clip::whole(c, c as u64 * 64, sample.clone());
+            clip.fade_in = 4800;
+            clip.fade_out = 4800;
+            if shaped {
+                let step = SAMPLE_RATE as usize / 10;
+                let pts = |f: fn(usize) -> f32| {
+                    (0..frames / step)
+                        .map(|i| ((i * step) as u64, f(i)))
+                        .collect()
+                };
+                clip.shape = crate::ClipShape::make(
+                    true,
+                    true,
+                    pts(|i| 0.5 + 0.4 * ((i % 7) as f32 / 7.0)),
+                    pts(|i| ((i % 5) as f32 / 2.5) - 1.0),
+                );
+            }
+            ctl.send(Command::AddClip { track: t, clip }).unwrap();
+        }
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// The mix of [`run_with`] (EQ, compressor and both sends on every track), with a stem tap on
+/// every track and every return when `tapped` (an export of stems in one pass).
+pub fn run_taps(tracks: usize, block: usize, blocks: usize, tapped: bool) -> Report {
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 6 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let sample = noise_sample(0x1357_9bdf, 0.2);
+    for t in 0..tracks {
+        ctl.send(Command::AddClip {
+            track: t,
+            clip: Clip::whole(1, 0, sample.clone()),
+        })
+        .unwrap();
+        let eq = EqSettings {
+            on: true,
+            cut: 40.0,
+            low_db: 2.0,
+            ..Default::default()
+        };
+        ctl.send(Command::SetTrackEq { track: t, eq }).unwrap();
+        ctl.send(Command::SetTrackSend {
+            track: t,
+            send: 0,
+            amount: 0.3,
+        })
+        .unwrap();
+    }
+    if tapped {
+        let lanes: Vec<usize> = (0..tracks)
+            .chain((0..crate::RETURNS).map(|r| crate::RETURN_LANE + r))
+            .collect();
+        ctl.send(Command::SetTaps(Some(Box::new(crate::Taps::new(
+            &lanes, block,
+        )))))
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }

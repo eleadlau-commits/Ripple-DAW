@@ -548,9 +548,7 @@ impl Eq8 {
         if !self.s.on {
             return;
         }
-        for f in self.filters.iter_mut().flatten() {
-            f.process(left, right);
-        }
+        Biquad::cascade(self.filters.as_flattened_mut(), left, right);
         let to = db_to_gain(self.s.output_db);
         let from = self.output;
         if from != 1.0 || to != 1.0 {

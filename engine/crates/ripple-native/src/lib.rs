@@ -1614,7 +1614,7 @@ impl Backend {
                 if let Some(v) = floats {
                     self.send(Command::SetWavetable {
                         track,
-                        settings: WavetableSettings::from_floats(&v),
+                        settings: Box::new(WavetableSettings::from_floats(&v)),
                     });
                 }
                 for (osc, src) in tables.unwrap_or_default().iter().enumerate().take(2) {

@@ -51,3 +51,20 @@ test('frames for the display: user cycles and the built-ins', () => {
   assert.ok(Math.abs(builtinFrame('basic', 0, 64)[16] - 1) < 1e-9);
   assert.equal(builtinFrame('basic', 1, 64)[40], -1);
 });
+
+test('the display\'s frames are made once: redrawing on every knob move costs next to nothing', () => {
+  // The Wavetable display draws up to 16 back rows on every move of a knob or of the position;
+  // the formant and harmonics shapes sum dozens of harmonics a point (about 1.4 ms a redraw).
+  const rows = (name) => { for (let r = 0; r < 16; r++) builtinFrame(name, r / 15); };
+  rows('formant');
+  rows('harmonics');
+  const t0 = performance.now();
+  for (let i = 0; i < 100; i++) { rows('formant'); rows('harmonics'); }
+  const per = (performance.now() - t0) / 100;
+  assert.ok(per < 0.2, `${per.toFixed(3)} ms a redraw's frames`);
+  assert.equal(builtinFrame('formant', 0.5), builtinFrame('formant', 0.5), 'the same frame');
+  const a = builtinFrame('basic', 0), b = builtinFrame('basic', 0, 64);
+  assert.equal(a.length, 128);
+  assert.equal(b.length, 64);
+  assert.ok(Math.abs(a[32] - 1) < 1e-6, 'a sine peaking a quarter of the way');
+});

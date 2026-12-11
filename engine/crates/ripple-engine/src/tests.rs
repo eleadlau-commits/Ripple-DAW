@@ -4245,3 +4245,14 @@ fn a_crossfade_keeps_the_power_with_equal_power_fades() {
         assert!((got - want).abs() < 1e-3, "{i}: {got} vs {want}");
     }
 }
+
+#[test]
+fn commands_stay_small_in_the_queue() {
+    // Every slot of the command queue is as big as the biggest command, and every command is
+    // copied in and out of it: big settings travel boxed (and the box comes back to be freed).
+    assert!(
+        std::mem::size_of::<Command>() <= 160,
+        "a command is {} bytes",
+        std::mem::size_of::<Command>()
+    );
+}

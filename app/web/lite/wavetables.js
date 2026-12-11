@@ -97,8 +97,24 @@ const SHAPES = {
 };
 export const BUILTIN_FRAMES = { basic: 4, pwm: 16, formant: 16, harmonics: 24, sync: 16, fold: 16 };
 
-// One frame of a built-in table at position `pos` (0..1), `points` long, peak 1.
+// Frames already worked out (the display draws the same back rows on every move of a knob,
+// and some shapes sum dozens of harmonics a point): shared, so callers must not change them.
+const made = new Map();
+const MADE_MOST = 512;
+
+// One frame of a built-in table at position `pos` (0..1), `points` long, peak 1. The same
+// array comes back for the same arguments (read it, don't write it).
 export function builtinFrame(name, pos, points = 128) {
+  const key = `${name}|${pos}|${points}`;
+  const had = made.get(key);
+  if (had) return had;
+  const out = makeFrame(name, pos, points);
+  if (made.size >= MADE_MOST) made.delete(made.keys().next().value);
+  made.set(key, out);
+  return out;
+}
+
+function makeFrame(name, pos, points) {
   const f = SHAPES[name] || SHAPES.basic;
   const out = new Float32Array(points);
   let peak = 0;
