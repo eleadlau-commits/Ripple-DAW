@@ -474,6 +474,13 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.link === false));
     assert.equal(await page.evaluate(() => ripple.song.undos.length), undos0 + 2);
 
+    // Monitor In on a track header goes to the native engine as its monitor message.
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.locator('.head[data-lane="3"] .mon-in').click();
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'monitor' && m.track === 3 && m.mode === 'in'), null, { timeout: 5000 });
+    await page.locator('.head[data-lane="3"] .mon-auto').click();
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'monitor' && m.track === 3 && m.mode === 'auto'), null, { timeout: 5000 });
+
     // Audio: the header shows the latency; the dialog changes the buffer size.
     await page.waitForFunction(() => document.querySelector('#audio').textContent === '6.1 ms');
     await page.click('#audio');

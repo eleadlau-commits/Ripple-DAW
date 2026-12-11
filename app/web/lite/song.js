@@ -259,6 +259,8 @@ export class Song {
     this.plugAutoPlaced = new Map();
     for (const lane of this.routePlaced?.keys() || []) this.engine.route(lane, null, null);
     this.routePlaced = new Map();
+    for (const lane of this.monitorPlaced?.keys() || []) this.engine.monitor?.(lane, 'auto');
+    this.monitorPlaced = new Map();
     this.undos = [];
     this.redos = [];
     this.dirty = false;
@@ -661,6 +663,11 @@ export class Song {
     const changedRoutes = tracks.filter((t) => this.routePlaced.get(t.lane) !== routeKey(t));
     for (const t of changedRoutes) this.engine.route(t.lane, null, null);
     for (const t of changedRoutes) { this.engine.route(t.lane, t.output, L.routeOf(t)); this.routePlaced.set(t.lane, routeKey(t)); }
+    // Live's Monitor switch (In, Auto, Off): sent when it changes.
+    this.monitorPlaced ||= new Map();
+    for (const t of tracks) {
+      if (this.monitorPlaced.get(t.lane) !== t.monitor) { this.engine.monitor?.(t.lane, t.monitor); this.monitorPlaced.set(t.lane, t.monitor); }
+    }
     for (const t of tracks) {
       this.engine.track(t.lane, t);
       this.engine.fx(t.lane, this.withMidiFx(t));
@@ -793,7 +800,7 @@ export class Song {
     const s = Object.assign(Object.create(Object.getPrototypeOf(this)), this, {
       engine: rec, syncing: null, emit: () => {}, offline: true,
       placed: new Map(), midiPlaced: new Map(), pluginPlaced: new Map(), pluginErrors: new Map(),
-      pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(),
+      pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(), monitorPlaced: new Map(),
       timingKey: null, timingTempo: null, // the offline engine starts with no tempo
     });
     await s.syncNow();
@@ -918,6 +925,8 @@ export class Song {
       this.onTempoLocked?.();
       return null;
     }
+    // Recording MIDI only: the tempo may change, and what was played so far keeps its beats.
+    if (tempo && this.onTempoMoved && L.movesBeats(tempo, this.tempo())) this.onTempoMoved(tempo, this.tempo());
     this.undos.push({ label, state: before });
     if (this.undos.length > UNDO_LIMIT) this.undos.shift();
     this.redos = [];
@@ -937,8 +946,10 @@ export class Song {
       // An undo that would move the beats waits until recording stops.
       if (L.movesBeats(this.tempo(), L.tempoOf(JSON.parse(s.state).room))) { from.push(s); this.onTempoLocked?.(); return null; }
     }
+    const was = this.onTempoMoved && this.roomId ? this.tempo() : null;
     to.push({ label: s.label, state: this.snapshot() });
     this.restore(s.state);
+    if (was && L.movesBeats(was, this.tempo())) this.onTempoMoved(was, this.tempo());
     this.dirty = true;
     this.emit();
     await this.sync();

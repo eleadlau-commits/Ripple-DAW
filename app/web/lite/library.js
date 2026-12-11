@@ -1,9 +1,12 @@
 // The person's own library, kept by this browser (IndexedDB, in the desktop app too: WebView2
 // keeps it per user): presets, clips saved from songs, and the folders added to Places in the
-// browser (File System Access handles). Records are { key, ... }; nothing here belongs to a song.
+// browser (File System Access handles), the browser's collections and tags (tags.js), the
+// folders of the User Library, and imported Packs (pack.js). Records are { key, ... }; nothing
+// here belongs to a song.
 
 const DB = 'ripple-library';
-const STORES = ['presets', 'clips', 'places'];
+const STORES = ['presets', 'clips', 'places', 'tags', 'folders', 'packs'];
+const VERSION = 2; // 2: tags, folders, packs
 
 const req = (r) => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
 
@@ -12,7 +15,7 @@ export function idbLibrary(name = DB) {
   const open = () => {
     if (!db) {
       db = new Promise((resolve, reject) => {
-        const r = indexedDB.open(name, 1);
+        const r = indexedDB.open(name, VERSION);
         r.onupgradeneeded = () => { for (const s of STORES) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s, { keyPath: 'key' }); };
         r.onsuccess = () => resolve(r.result);
         r.onerror = () => reject(r.error);

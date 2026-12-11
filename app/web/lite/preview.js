@@ -4,8 +4,9 @@
 // through the audio interface, ASIO), as Live's preview goes to its cue output: the sound is
 // decoded (and, with Sync, sped up or down) here, handed over as a sample, and played there.
 // One sound at a time; a new one stops the last. With Sync on, a loop (a sound longer than a
-// second with a tempo found in it) plays at the song's tempo (its speed changed, as a turntable
-// would: simple), starting on the next beat while the song plays.
+// second with a tempo found in it) plays at the song's tempo, warped as Live's preview is: its
+// length changed by the engine's time-stretch (WSOLA, the Tones mode, in a warp worker) so its
+// pitch stays; it starts on the next beat while the song plays.
 
 const RATE = 48000;
 
@@ -31,6 +32,26 @@ export function createPreview({ engine, tempo, position, playing }) {
   let ctx = null, out = null, analyser = null, source = null, current = null;
   const state = { on: true, sync: true, volume: 0.7, name: '', playing: false };
   const decoded = new Map(); // key → AudioBuffer (the last few)
+  const warped = new Map(); // key@rate → AudioBuffer warped to that speed (the last few)
+  // What the last preview played: { rate (its speed against the recording's tempo), frames,
+  // source (frames before warping), playbackRate (1: the pitch is kept) }.
+  state.last = null;
+
+  // `buffer` at `rate` times its speed with its pitch kept (the engine's time-stretch), in a
+  // context's buffer; cached.
+  async function warpTo(key, buffer, rate, make) {
+    const k = `${key}@${rate.toFixed(4)}`;
+    let out = warped.get(k);
+    if (out) return out;
+    const l = buffer.getChannelData(0), r = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : l;
+    const st = await engine.stretch(l, r, 1 / rate);
+    out = make(st.left.length);
+    out.copyToChannel(st.left, 0);
+    if (out.numberOfChannels > 1) out.copyToChannel(st.right, 1);
+    warped.set(k, out);
+    if (warped.size > 12) warped.delete(warped.keys().next().value);
+    return out;
+  }
 
   function context() {
     if (!ctx) {
@@ -85,9 +106,7 @@ export function createPreview({ engine, tempo, position, playing }) {
       if (decoded.size > 24) decoded.delete(decoded.keys().next().value);
     }
     if (ticket !== current) return;
-    const s = c.createBufferSource();
-    s.buffer = buffer;
-    let delay = 0;
+    let delay = 0, rate = 1, play = buffer;
     if (state.sync && buffer.duration >= 1) {
       if (buffer.bpm === undefined) {
         buffer.bpm = null;
@@ -96,9 +115,16 @@ export function createPreview({ engine, tempo, position, playing }) {
         if (ticket !== current) return;
       }
       const t = tempo();
-      s.playbackRate.value = syncRate(buffer.bpm, t.bpm);
+      rate = syncRate(buffer.bpm, t.bpm);
+      if (Math.abs(rate - 1) > 1e-4) {
+        play = await warpTo(key, buffer, rate, (n) => c.createBuffer(2, Math.max(1, n), buffer.sampleRate)).catch(() => buffer);
+        if (ticket !== current) return;
+      }
       if (buffer.bpm && playing()) delay = toNextBeat(position(), t.bpm, t.startOffset || 0);
     }
+    const s = c.createBufferSource();
+    s.buffer = play;
+    state.last = { rate, frames: play.length, source: buffer.length, playbackRate: s.playbackRate.value };
     s.connect(out);
     s.onended = () => { if (source === s) { source = null; state.playing = false; state.name = ''; window.dispatchEvent(new CustomEvent('ripple:preview')); } };
     s.start(c.currentTime + delay);
@@ -108,8 +134,8 @@ export function createPreview({ engine, tempo, position, playing }) {
     window.dispatchEvent(new CustomEvent('ripple:preview'));
   }
 
-  // The desktop app: decoded offline, resampled for Sync (a turntable's speed change), handed to
-  // the engine, played on its cue bus.
+  // The desktop app: decoded offline, warped for Sync (its pitch kept), handed to the engine,
+  // played on its cue bus.
   async function playNative(key, name, read) {
     stop();
     const ticket = (current = {});
@@ -137,7 +163,8 @@ export function createPreview({ engine, tempo, position, playing }) {
     const ukey = `${key}@${rate.toFixed(4)}`;
     let id = uploaded.get(ukey);
     if (id == null) {
-      const played = rate === 1 ? buffer : await resample(buffer, rate);
+      const played = rate === 1 ? buffer : await warpTo(key, buffer, rate, (n) => new AudioBuffer({ numberOfChannels: 2, length: Math.max(1, n), sampleRate: RATE })).catch(() => resample(buffer, rate));
+      state.last = { rate, frames: played.length, source: buffer.length, playbackRate: 1 };
       if (ticket !== current) return;
       id = await engine.addSample(played);
       uploaded.set(ukey, id);
@@ -166,7 +193,8 @@ export function createPreview({ engine, tempo, position, playing }) {
     else go();
   }
 
-  // `buffer` played `rate` times as fast (its pitch with it), rendered offline.
+  // `buffer` played `rate` times as fast (its pitch with it), rendered offline: only if warping
+  // fails.
   async function resample(buffer, rate) {
     const c = offline(Math.ceil(buffer.length / rate));
     const s = c.createBufferSource();

@@ -92,10 +92,24 @@ Keys presets, the Sampler, the Drum Rack with the Ripple Kit of synthesized drum
 Plug-ins (VST3, desktop app), Clips (this song's, and ones you save from the palette), Samples,
 and Places: folders you add (the desktop app's folder picker, or the browser's folder access
 where it has it), Recordings, and files dropped on the browser. Selecting a sample previews it
-(Preview, its volume, and Sync for loops at the song's tempo); ↑ ↓ move, → ← open and close
+(Preview, its volume, and Sync for loops at the song's tempo: warped by the engine's
+time-stretch in a warp worker, so the pitch stays); ↑ ↓ move, → ← open and close
 folders, Enter loads onto the selected track (or Session slot, or device chain), or drag a row
 onto a track, a Drum Rack pad, the Sampler, a slot or the devices. **Save** on a device or an
 instrument keeps its settings as a preset under it. Imported files are copied into the song.
+**Collections and tags** (Live 12's): 1 to 7 put the selected row in a coloured collection (0
+takes it out of all), shown under Collections; T tags it (right-click for the menu), the tags
+show as chips above the list (click one to filter) and `#tag` filters a search. **User
+Library:** your presets and clips, in folders you make (right-click User Library or a folder:
+New Folder; right-click a preset or clip: Move to). **Packs:** + Import Pack… (or drop a .zip
+on the browser) takes a pack, a folder with `pack.json` (`{ name, author }`), `Presets/`
+(Ripple preset .json files), `Samples/` (audio) and `Clips/` (`{ "format": "ripple-clip",
+name, loop, notes }`, or audio), zipped (stored or deflated, `app/web/lite/pack.js`).
+Collections, tags, folders and packs are kept in the person's library (IndexedDB, WebView2's in
+the desktop app). **Hot-swap:** ⇄ on a device (or an instrument) opens the browser on its
+presets; Enter or a double-click loads the selected one in its place (same kind: its settings,
+so its automation stays; another device: it takes the device's place in the chain), until Esc.
+With a device clicked, ← → (Home, End) move along the chain.
 
 **Master chain:** click the master meter (top right) or press Ctrl+M. The device panel then
 shows the master's EQ, glue compressor and limiter (look-ahead, brickwall at its ceiling), then
@@ -134,7 +148,11 @@ you let go, until playback stops or the loop comes round. Return tracks' faders,
 devices, and the master's fader and devices, are automated the same way, each device by
 instance (`dev:<id>:<field>`; the master is lane `MASTER_LANE`, the engine's `MASTER_TRACK`, and
 its automation saved before device chains moves to the first device of each kind). They are
-written with the arm and play back, exports too; they have no timeline lane yet. A session
+written with the arm and play back, exports too. In automation mode their lanes show under the
+return rows and the master's row below the arrangement (`retlanes.js`), on the same time scale,
+each with its own parameter picker: draw, drag, bend and delete points as on a track, drag in a
+lane's top strip for a time selection (Insert shape), and Simplify Envelope and Clear All
+Automation act on the master or the return shown. A session
 slot's envelopes move its track's devices by instance as well. **Shapes:**
 select a time range and run Insert shape (Ramp up, Ramp down, Sine, Triangle, Square, Sawtooth,
 ADSR) from the palette: it replaces the shown envelope over the range on each selected track.
@@ -179,7 +197,13 @@ The session runs in the engine: follow actions, Repeat and a scene's tempo happe
 whether or not the page is drawing (a hidden window, a busy page), and the page shows what the
 engine reports. Under a tempo map a loop counted in beats starts each pass on the map's beat and
 plays at the tempo where it was launched. A tempo change while playing (the header, the tempo
-lane, a scene) keeps the playhead on its beat; while recording, tempo edits are refused.
+lane, a scene) keeps the playhead on its beat. While audio records (an armed audio track, or
+Session slots recording) tempo edits wait, with a toast saying why: an audio take keeps the tempo
+it was played to. Recording only MIDI (and automation), the tempo changes as in Live: what was
+played so far keeps its beats. A scene's own **follow action** (in its properties: after
+bars.beats.sixteenths, A and B with their chances: Next, Previous, First, Last, Any, Other,
+Again or Stop) launches the scene it picks on its frame (the page asks a moment ahead, so it lands there). **Full-screen Session View:**
+Ctrl+Shift+F.
 On an armed track an empty slot's ● records into it (audio, or MIDI on an instrument track)
 from the next quantisation line; press it again and it ends on a line a whole number of lines
 later, then loops. **Session Record** does it for every armed track in the selected scene.
@@ -266,11 +290,17 @@ last clip for their tails.
 
 **Mixer:** Ctrl+Alt+M (or Alt+M) shows every track, group, return and the master as channel
 strips: input and output, a send per return with its pre/post switch, pan, the fader with its
-meter, and track on/off, solo and arm.
+meter, and track on/off, solo and arm. **Monitor In / Auto / Off** (Live's switch, on each track
+header and strip; the track's `monitor` field): In always plays what the track listens to (the
+interface's input, or its Audio From, so one track can be heard through another unarmed), Auto
+while it is armed, Off never.
+
+**Info View:** Shift+? shows a panel at the bottom left that says what the control under the
+mouse is and does (the timeline and the automation lanes describe what is under the pointer).
 
 **Routing, as in Live:** a track's Audio From can be another track (Pre FX, Post FX or Post
 Mixer), a return, or Resampling (the master); armed, it records that instead of the interface,
-and monitors it. An instrument track's MIDI From can be another instrument track, and its MIDI
+and monitors it (or always, with Monitor In). An instrument track's MIDI From can be another instrument track, and its MIDI
 To can play another track's instrument. Every compressor and gate in a track's chain (racks'
 too) has its own sidechain (`sidechain: { from, pre }` on the device), hearing up to three tracks
 summed; the engine keys up to four of them per track (`routing::SIDECHAINS`), and each device

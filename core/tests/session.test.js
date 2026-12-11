@@ -187,3 +187,30 @@ test('what a slot played is written into the arrangement at its positions', () =
   assert.equal(m.len, 2.5);
   assert.deepEqual(m.notes.map((n) => [n.p, n.t, n.d]), [[60, 0, 1], [64, 1, 1], [60, 2, 1], [64, 3, 1], [60, 4, 1]]);
 });
+
+test('a scene keeps a follow action with its chances, and picks its target by them', () => {
+  const { w, room } = song();
+  const ids = L.sessionOf(M.roomOf(w, room.id)).scenes.map((s) => s.id);
+  assert.equal(L.sessionOf(M.roomOf(w, room.id)).scenes[0].follow, undefined);
+  const f = L.setSceneFollow(w, room.id, ids[1], { on: true, time: 8, a: 'next', b: 'first', chanceA: 75, chanceB: 25 });
+  assert.deepEqual(f, { on: true, time: 8, a: 'next', b: 'first', chanceA: 75, chanceB: 25 });
+  assert.deepEqual(L.sessionOf(M.roomOf(w, room.id)).scenes[1].follow, f);
+  // Off keeps the settings, as Live does.
+  L.setSceneFollow(w, room.id, ids[1], { on: false });
+  assert.deepEqual(L.sessionOf(M.roomOf(w, room.id)).scenes[1].follow, { ...f, on: false });
+  assert.equal(L.setSceneFollow(w, room.id, 'nope', { on: true }), null);
+  // Bad values are made valid.
+  assert.deepEqual(L.sceneFollowOf({ on: 1, time: -3, a: 'jump', chanceA: 300 }), { on: true, time: 0.25, a: 'next', b: 'none', chanceA: 100, chanceB: 0 });
+  // The dice: A below its share, B above.
+  assert.equal(L.sceneFollowTarget(f, 1, 8, 0.5), 2);
+  assert.equal(L.sceneFollowTarget(f, 1, 8, 0.9), 0);
+  assert.equal(L.sceneFollowTarget(f, 7, 8, 0.1), 0, 'next wraps round');
+  assert.equal(L.sceneFollowTarget({ ...f, a: 'previous' }, 0, 8, 0.1), 7);
+  assert.equal(L.sceneFollowTarget({ ...f, a: 'stop' }, 3, 8, 0.1), -1);
+  assert.equal(L.sceneFollowTarget({ ...f, a: 'last' }, 3, 8, 0.1), 7);
+  assert.equal(L.sceneFollowTarget({ ...f, a: 'any' }, 3, 8, 0.1, 0.99), 7);
+  for (let k = 0; k < 20; k++) assert.ok(L.sceneFollowTarget({ ...f, a: 'other' }, 3, 8, 0.1, k / 20) !== 3, 'other is never itself');
+  assert.equal(L.sceneFollowTarget({ ...f, a: 'none' }, 3, 8, 0.1), null);
+  assert.equal(L.sceneFollowTarget({ ...f, chanceA: 0, chanceB: 0 }, 3, 8, 0.1), null);
+  assert.equal(L.sceneFollowTarget({ ...f, on: false }, 3, 8, 0.1), null);
+});

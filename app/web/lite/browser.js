@@ -12,6 +12,8 @@ import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
 import { wavFloat32 } from './wav.js';
+import { COLLECTIONS, markOf, toggleColor, addTag, removeTag, allTags, parseQuery, matches, isBlank, normTag } from './tags.js';
+import { readZip, packOf } from './pack.js';
 import { knob } from './knob.js';
 import { toBase64, fromBase64 } from '../../../core/bundle.js';
 import * as L from '../../../core/lite.js';
@@ -45,12 +47,18 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   const userPresets = new Map(); // key → record
   const userClips = new Map();
   const dropped = []; // files dropped on the browser (this session)
+  const marks = new Map(); // an item's mark key → its collections and tags (tags.js)
+  const folders = new Map(); // the User Library's folders: key → { key, name, parent }
+  const packs = new Map(); // imported Packs: key → { key, name, files }
+  let tagFilter = null; // the tag clicked in the tag bar: only items with it show
+  let hot = null; // hot-swap: { lane, id, kind, inst, name } the device Enter loads into
+  const markKey = (n) => n?.markKey || n?.id;
   const preview = createPreview({ engine, tempo: () => song.tempo(), position: () => actions.position(), playing: () => ui.playing });
 
   // ---- The panel ----
 
   root.innerHTML = `
-    <div class="br-top"><input class="br-search" type="search" placeholder="Search (Ctrl+F)" spellcheck="false" autocomplete="off" aria-label="Search the browser"></div>
+    <div class="br-top"><input class="br-search" type="search" placeholder="Search (Ctrl+F; #tag)" spellcheck="false" autocomplete="off" aria-label="Search the browser"><div class="br-hot" hidden></div><div class="br-tags"></div></div>
     <div class="br-body">
       <nav class="br-cats" aria-label="Categories"></nav>
       <div class="br-list" tabindex="0" role="tree" aria-label="Browser"><div class="br-spacer"></div></div>
@@ -63,7 +71,11 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     </div>`;
   const $ = (s) => root.querySelector(s);
   const input = $('.br-search'), cats = $('.br-cats'), list = $('.br-list'), spacer = $('.br-spacer'), now = $('.br-now');
-  const pvBtn = $('.br-pv'), syncBtn = $('.br-sync');
+  const pvBtn = $('.br-pv'), syncBtn = $('.br-sync'), hotBar = $('.br-hot'), tagBar = $('.br-tags');
+  const packInput = h('input');
+  Object.assign(packInput, { type: 'file', accept: '.zip,application/zip', hidden: true });
+  packInput.onchange = async () => { const f = packInput.files[0]; packInput.value = ''; if (f) importPack(new Uint8Array(await f.arrayBuffer()), f.name); };
+  root.append(packInput);
   knob($('.br-vol'), {
     get: () => preview.state.volume * 100, set: (v) => preview.setVolume(v / 100), commit: () => {},
     min: 0, max: 100, step: 0.5, reset: 70, show: (v) => `${Math.round(v)}%`,
@@ -122,6 +134,11 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     add({ id: 'smp-loops', name: 'Loops', kind: 'folder', parent: 'samples', children: [] });
     add({ id: 'smp-beat', name: `Ripple Beat ${BEAT_BPM} bpm`, kind: 'sample', src: { factory: 'beat' }, parent: 'smp-loops', tags: 'loop drums' });
 
+    // Packs (imported .zip folders of presets, samples and clips) and the User Library (your
+    // presets and clips, in folders of your own).
+    add({ id: 'packs', name: 'Packs', kind: 'cat', parent: null, children: [], unsearchable: true });
+    add({ id: 'user', name: 'User Library', kind: 'cat', parent: null, children: [], unsearchable: true });
+
     // Places: the browser's own (Recordings, Dropped Files) here; folders are added by places().
     add({ id: 'place-rec', name: 'Recordings', kind: 'place', parent: null, children: [], fixed: true });
     add({ id: 'place-dropped', name: 'Dropped Files', kind: 'place', parent: null, children: [], fixed: true });
@@ -138,6 +155,214 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       add({ id: `up-${r.key}`, name: r.name, kind: 'preset', preset: r, user: true, parent: presetFolder(r.kind), tags: `${KIND_NAMES[r.kind]} preset user` });
     }
     index = null;
+    fillUser();
+  }
+
+  // The User Library: your folders (nested as you made them), each with the presets and clips
+  // you put there, then Presets and Clips for the rest. Rows here are second copies of the
+  // presets' and clips' own rows (sharing their collections and tags).
+  function fillUser() {
+    if (!tree.get('user')) return;
+    tree.clear('user');
+    const placeOf = (rec) => (rec.folder && folders.has(rec.folder) ? `uf-${rec.folder}` : null);
+    const addFolders = (parent, under) => {
+      for (const f of [...folders.values()].filter((x) => (x.parent || null) === parent).sort((a, b) => a.name.localeCompare(b.name))) {
+        add({ id: `uf-${f.key}`, name: f.name, kind: 'folder', folder: f, user: true, parent: under, children: [], unsearchable: true });
+        addFolders(f.key, `uf-${f.key}`);
+      }
+    };
+    addFolders(null, 'user');
+    add({ id: 'ul-presets', name: 'Presets', kind: 'folder', parent: 'user', children: [], unsearchable: true });
+    add({ id: 'ul-clips', name: 'Clips', kind: 'folder', parent: 'user', children: [], unsearchable: true });
+    for (const r of [...userPresets.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+      add({ id: `ul-p-${r.key}`, markKey: `up-${r.key}`, name: r.name, hint: KIND_NAMES[r.kind], kind: 'preset', preset: r, user: true, parent: placeOf(r) || 'ul-presets', unsearchable: true });
+    }
+    for (const r of [...userClips.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+      add({ id: `ul-c-${r.key}`, markKey: `uc-${r.key}`, name: r.name, hint: r.kind === 'midi' ? 'MIDI clip' : 'Audio clip', kind: 'clip', clip: r, user: true, parent: placeOf(r) || 'ul-clips', unsearchable: true });
+    }
+    if (!tree.get('ul-presets').children.length) note('ul-presets', 'ul-presets-note', 'Save on a device keeps its settings here');
+    if (!tree.get('ul-clips').children.length) note('ul-clips', 'ul-clips-note', 'Save a clip here from the palette (Ctrl+K)');
+    index = null;
+  }
+
+  // A new folder in the User Library (under `parent`, a folder's key, or at its top).
+  async function newFolder(name = 'New Folder', parent = null) {
+    const rec = { key: M.newId('uf'), name: String(name).trim().slice(0, 80) || 'New Folder', parent };
+    await lib.put('folders', rec);
+    folders.set(rec.key, rec);
+    fillUser();
+    return rec;
+  }
+
+  // Puts a user preset or clip (by its row) into a folder of the User Library (null: out).
+  async function moveToFolder(n, folderKey) {
+    if (!n?.user || n.pack || !['preset', 'clip'].includes(n.kind)) return false;
+    const store = n.kind === 'preset' ? 'presets' : 'clips';
+    const rec = { ...(n.kind === 'preset' ? n.preset : n.clip), folder: folderKey || undefined };
+    if (store === 'presets') {
+      const raw = (await lib.all('presets').catch(() => [])).find((x) => x.key === rec.key) || rec;
+      await lib.put('presets', { ...raw, folder: rec.folder });
+      userPresets.set(rec.key, rec);
+    } else {
+      await lib.put('clips', rec);
+      userClips.set(rec.key, rec);
+    }
+    fillPresets();
+    fillUserClips();
+    refresh();
+    return true;
+  }
+
+  // ---- Packs ----
+
+  // Imports a pack from a .zip's bytes: kept in the library, shown under Packs.
+  async function importPack(bytes, fileName = 'Pack.zip') {
+    let files, p;
+    try {
+      files = await readZip(bytes);
+      p = packOf(files, fileName.replace(/\.zip$/i, ''));
+    } catch (e) { toast(e.message); return null; }
+    if (!p.items.length) { toast('Nothing in that .zip Ripple can use: a pack has Presets, Samples and Clips folders'); return null; }
+    const rec = { key: M.newId('pk'), name: p.name, author: p.author, files: files.map((f) => ({ name: f.name, bytes: f.bytes })), imported: Date.now() };
+    await lib.put('packs', rec).catch(() => {});
+    packs.set(rec.key, rec);
+    fillPacks();
+    setOpen(true);
+    show(`pk-${rec.key}`);
+    toast(`Imported ${p.name}: ${p.items.length} item${p.items.length === 1 ? '' : 's'}${p.skipped ? ` (${p.skipped} files skipped)` : ''}`);
+    return rec;
+  }
+
+  async function removePack(key) {
+    const pk = packs.get(key);
+    if (!pk || !confirm(`Remove the pack “${pk.name}” from your library?`)) return;
+    await lib.remove('packs', key).catch(() => {});
+    packs.delete(key);
+    fillPacks();
+    refresh();
+  }
+
+  function fillPacks() {
+    tree.clear('packs');
+    for (const pk of [...packs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+      const p = packOf(pk.files, pk.name);
+      const top = `pk-${pk.key}`;
+      add({ id: top, name: p.name, hint: p.author, kind: 'folder', packKey: pk.key, parent: 'packs', children: [], tags: `pack ${p.name}` });
+      const folderOf = (path) => {
+        let parent = top;
+        path.forEach((seg, i) => {
+          const id = `${top}/${path.slice(0, i + 1).join('/')}`;
+          if (!tree.get(id)) add({ id, name: seg, kind: 'folder', parent, children: [], unsearchable: true });
+          parent = id;
+        });
+        return parent;
+      };
+      for (const it of p.items) {
+        const parent = folderOf(it.path);
+        const id = `${parent}/${it.file || it.name}`;
+        const tags = `pack ${p.name} ${it.path.join(' ')}`;
+        if (it.type === 'preset') add({ id, name: it.name, hint: KIND_NAMES[it.preset.kind], kind: 'preset', preset: it.preset, pack: true, parent, tags: `${tags} ${KIND_NAMES[it.preset.kind]} preset` });
+        else if (it.type === 'sample') add({ id, name: it.name, file: it.file, kind: 'sample', src: { bytes: it.bytes, name: it.file }, pack: true, parent, tags: `${tags} sample` });
+        else if (it.clip.kind === 'midi') add({ id, name: it.name, kind: 'clip', clip: it.clip, user: true, pack: true, parent, tags: `${tags} midi clip` });
+        else add({ id, name: it.name, kind: 'clip', clip: { ...it.clip, mime: mimeOf(it.file), data: toBase64(it.bytes) }, user: true, pack: true, parent, tags: `${tags} audio clip` });
+      }
+    }
+    if (!packs.size) note('packs', 'packs-note', 'Import a pack (.zip): + Import Pack…, or drop it here');
+    index = null;
+  }
+
+  // ---- Collections and tags (tags.js) ----
+
+  async function saveMark(key, rec) {
+    const m = markOf(rec, key);
+    if (isBlank(m)) { marks.delete(key); await lib.remove('tags', key).catch(() => {}); } else { marks.set(key, m); await lib.put('tags', m).catch(() => {}); }
+    refresh();
+    return m;
+  }
+  const collect = (n, c) => (n ? saveMark(markKey(n), toggleColor(marks.get(markKey(n)), c)) : null);
+  const tagItem = (n, tag) => (n && normTag(tag) ? saveMark(markKey(n), addTag(marks.get(markKey(n)), tag)) : null);
+  const untagItem = (n, tag) => (n ? saveMark(markKey(n), removeTag(marks.get(markKey(n)), tag)) : null);
+  // The rows a mark key stands for: its own row (the first one that has it).
+  function idsMarked() {
+    const out = [];
+    const seen = new Set();
+    for (const [id, n] of tree.nodes) {
+      const k = markKey(n);
+      if (!marks.has(k) || seen.has(k) || n.kind === 'note') continue;
+      seen.add(k);
+      out.push(id);
+    }
+    return out;
+  }
+  function renderTags() {
+    const list = allTags(marks);
+    tagBar.replaceChildren();
+    tagBar.hidden = !list.length;
+    for (const { tag, count } of list.slice(0, 24)) {
+      const b = h('button', `br-tag${tagFilter === tag ? ' on' : ''}`, `#${tag}`);
+      b.title = `${count} item${count === 1 ? '' : 's'} tagged ${tag}: click to show only them`;
+      b.dataset.tag = tag;
+      b.onclick = () => { tagFilter = tagFilter === tag ? null : tag; sel = 0; refresh(); };
+      tagBar.append(b);
+    }
+  }
+
+  // ---- Hot-swap ----
+
+  // Hot-swap mode (a device's ⇄): the browser shows that device's presets, and Enter (or a
+  // double-click) loads the selected one in its place, until Esc or ⇄ again.
+  function hotSwap(target) {
+    if (hot && target && hot.lane === target.lane && hot.id === target.id && hot.kind === target.kind) { endHot(); return; }
+    hot = target;
+    if (!hot) { endHot(); return; }
+    hotBar.hidden = false;
+    hotBar.textContent = `Hot-Swap: ${hot.name} · Enter loads in its place · Esc ends`;
+    setOpen(true);
+    const folder = presetFolder(hot.kind);
+    open.add(folder);
+    if (tree.get(folder)) { show(folder); const kids = tree.get(folder).children.filter((c) => tree.get(c)?.kind === 'preset'); if (kids.length) show(kids[0]); }
+    list.focus({ preventScroll: true });
+    window.dispatchEvent(new CustomEvent('ripple:hotswap', { detail: hot }));
+  }
+  function endHot() {
+    hot = null;
+    hotBar.hidden = true;
+    window.dispatchEvent(new CustomEvent('ripple:hotswap', { detail: null }));
+  }
+
+  // Loads `n` in the hot-swapped device's place: a preset of the same kind sets its settings
+  // (its automation stays); another kind, or a device, takes its place in the chain.
+  async function swapIn(n) {
+    const t = hot;
+    if (!t || !loadable(n)) return false;
+    if (t.inst) {
+      if ((n.kind === 'preset' && INSTRUMENTS.includes(n.preset.kind)) || n.kind === 'instrument' || (n.kind === 'plugin' && n.plugin.instrument)) return load(n, { type: 'track', lane: t.lane });
+      toast('Hot-Swap: pick an instrument or one of its presets');
+      return false;
+    }
+    const kind = n.kind === 'preset' ? n.preset.kind : n.kind === 'device' ? n.device : null;
+    if (!kind || INSTRUMENTS.includes(kind)) { toast('Hot-Swap: pick an audio effect or one of its presets'); return false; }
+    const settings = n.kind === 'preset' ? structuredClone(n.preset.settings) : null;
+    if (n.kind === 'preset') await presetSamples(n.preset);
+    let id = t.id;
+    const done = await change(`Hot-Swap ${n.name}`, (w, r) => {
+      const owner = L.ownerOf(w, r, t.lane);
+      const d = owner && L.findDevice(owner.devices, t.id);
+      if (!d) return null;
+      if (d.kind === kind && kind !== 'rack' && settings) return L.setDevice(w, r, t.lane, t.id, { ...settings, on: d.on });
+      const index = owner.devices.findIndex((x) => x.id === t.id);
+      if (index < 0) return L.setDevice(w, r, t.lane, t.id, settings || {});
+      L.removeDevice(w, r, t.lane, t.id);
+      const made = L.insertDevice(w, r, t.lane, kind, { index, settings: settings || undefined });
+      id = made?.id ?? id;
+      return made;
+    });
+    if (!done) { toast('That device is gone: Hot-Swap ended'); endHot(); return false; }
+    hot = { ...t, id, kind, name: n.name };
+    hotBar.textContent = `Hot-Swap: ${hot.name} · Enter loads in its place · Esc ends`;
+    toast(`${n.name} in place of ${t.name}`);
+    window.dispatchEvent(new CustomEvent('ripple:hotswap', { detail: hot }));
+    return true;
   }
 
   function fillUserClips() {
@@ -146,6 +371,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       add({ id: `uc-${r.key}`, name: r.name, kind: 'clip', user: true, clip: r, parent: 'clips-user', tags: r.kind === 'midi' ? 'midi clip user' : 'audio clip user' });
     }
     if (!userClips.size) note('clips-user', 'uc-note', 'Save a clip here from the palette (Ctrl+K)');
+    fillUser();
   }
 
   // This song's clips and recordings: refreshed while the browser shows.
@@ -306,6 +532,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   async function readSample(n) {
     const s = n.src;
     if (s.factory) return { bytes: soundWav(s.factory), name: `${n.name}.wav`, mime: 'audio/wav' };
+    if (s.bytes) return { bytes: s.bytes, name: s.name, mime: mimeOf(s.name) };
     if (s.native) return { bytes: await engine.readFile(s.native), name: n.file, mime: mimeOf(n.file) };
     if (s.fs) { const f = await s.fs.getFile(); return { bytes: new Uint8Array(await f.arrayBuffer()), name: f.name, mime: f.type || mimeOf(f.name) }; }
     if (s.file) return { bytes: new Uint8Array(await s.file.arrayBuffer()), name: s.file.name, mime: s.file.type || mimeOf(s.file.name) };
@@ -581,6 +808,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       refresh();
     } else {
       preview.stop();
+      if (hot) endHot();
+      closeMenu();
       if (root.contains(document.activeElement)) document.activeElement.blur();
     }
   }
@@ -622,24 +851,47 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       cats.append(b);
     }
     if (!placesShown) cats.append(h('div', 'br-cat-head', 'Places'));
+    // Collections: the coloured ones, each the items you put in it (keys 1 to 7 on a row).
+    cats.append(h('div', 'br-cat-head', 'Collections'));
+    for (const c of COLLECTIONS) {
+      const n = [...marks.values()].filter((m) => m.colors.includes(c.n)).length;
+      const b = h('button', `br-cat br-col${top === `col-${c.n}` && !query ? ' on' : ''}`);
+      b.append(h('i', 'br-dot'), document.createTextNode(c.name), h('small', null, n ? String(n) : ''));
+      b.style.setProperty('--dot', c.color);
+      b.dataset.cat = `col-${c.n}`;
+      b.title = `${c.name}: select a row and press ${c.n} to put it here (0 takes it out of every collection)`;
+      b.onclick = () => { top = `col-${c.n}`; if (query) { query = ''; input.value = ''; } sel = 0; refresh(); };
+      cats.append(b);
+    }
     if (engine.native || fsAccess) {
       const a = h('button', 'br-cat br-add', '+ Add Folder…');
       a.title = 'Add a folder of samples to Places (right-click a place to remove it)';
       a.onclick = () => addFolder();
       cats.append(a);
     }
+    const ip = h('button', 'br-cat br-add br-import', '+ Import Pack…');
+    ip.title = 'Import a pack: a .zip of a folder with Presets, Samples and Clips';
+    ip.onclick = () => packInput.click();
+    cats.append(ip);
   }
 
+  // Search: its words through the index, its #tags (and the tag bar's) through the marks.
   function runSearch() {
+    const q = parseQuery(query);
+    const tags = [...q.tags, ...(tagFilter ? [tagFilter] : [])];
+    const ok = (id) => matches(marks.get(markKey(tree.get(id))), { tags });
+    if (!q.text) { rows = idsMarked().filter(ok).map((id) => ({ id, depth: 0, hit: true })); return; }
     if (!index) index = buildIndex(tree);
-    rows = search(index, query).map((id) => ({ id, depth: 0, hit: true }));
+    rows = search(index, q.text).filter((id) => !tags.length || ok(id)).map((id) => ({ id, depth: 0, hit: true }));
   }
 
   // Rebuilds the rows (and the categories) and paints the window of them in view.
   function refresh() {
     if (!shown) return;
-    if (query) runSearch();
+    if (query || tagFilter) runSearch();
+    else if (top.startsWith('col-')) rows = idsMarked().filter((id) => matches(marks.get(markKey(tree.get(id))), { color: Number(top.slice(4)) })).map((id) => ({ id, depth: 0, hit: true }));
     else rows = visibleRows(tree, top, open);
+    renderTags();
     sel = Math.max(0, Math.min(sel, rows.length - 1));
     renderCats();
     spacer.style.height = `${rows.length * ROW_H}px`;
@@ -661,7 +913,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       let el = pool[k];
       if (!el) {
         el = h('div', 'br-row');
-        el.append(h('span', 'br-tw'), h('span', 'br-ic'), h('span', 'br-name'), h('span', 'br-hint'));
+        el.append(h('span', 'br-tw'), h('span', 'br-ic'), h('span', 'br-name'), h('span', 'br-hint'), h('span', 'br-marks'));
+        el.addEventListener('contextmenu', rowMenu);
         el.setAttribute('role', 'treeitem');
         el.addEventListener('pointerdown', rowDown);
         el.addEventListener('dblclick', rowDouble);
@@ -683,6 +936,11 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       tw.textContent = folder ? (open.has(r.id) ? '▾' : '▸') : '';
       if (renaming?.id !== r.id || name.firstChild !== renaming.input) name.textContent = n.name;
       hint.textContent = r.hit ? tree.path(r.id).map((p) => p.name).join(' › ') : n.hint || '';
+      const m = marks.get(markKey(n));
+      const dots = el.children[4];
+      dots.replaceChildren(...(m?.colors || []).map((c) => { const i = h('i', 'br-dot'); i.style.setProperty('--dot', COLLECTIONS[c - 1].color); return i; }));
+      dots.title = m?.tags.length ? m.tags.map((t) => `#${t}`).join(' ') : '';
+      if (m?.tags.length) dots.append(h('small', 'br-tagged', `#${m.tags[0]}${m.tags.length > 1 ? ` +${m.tags.length - 1}` : ''}`));
     }
     for (; k < pool.length; k++) { pool[k].hidden = true; delete pool[k].dataset.id; }
   }
@@ -719,7 +977,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   function rowDouble(e) {
     const n = tree.get(rows[Number(e.currentTarget.dataset.index)]?.id);
     if (!n) return;
-    if (loadable(n)) load(n, defaultTarget(n));
+    if (hot && loadable(n)) swapIn(n);
+    else if (loadable(n)) load(n, defaultTarget(n));
     else if (isFolder(n)) toggleFolder(n);
   }
   function rowDrag(e) {
@@ -737,7 +996,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   function startRename(id) {
     const i = rows.findIndex((r) => r.id === id);
     const n = tree.get(id);
-    if (i < 0 || !n?.user) return;
+    if (i < 0 || !n?.user || n.pack) return;
     select(i, false);
     const el = pool.find((p) => p.dataset.id === id && !p.hidden);
     if (!el) return;
@@ -751,7 +1010,12 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       inp.onblur = null;
       renaming = null;
       const name = inp.value.trim().slice(0, 80);
-      if (keep && name && name !== n.name) {
+      if (keep && name && name !== n.name && n.kind === 'folder' && n.folder) {
+        const rec = { ...n.folder, name };
+        await lib.put('folders', rec);
+        folders.set(rec.key, rec);
+        fillUser();
+      } else if (keep && name && name !== n.name) {
         const store = n.kind === 'preset' ? 'presets' : 'clips';
         const rec = { ...(n.kind === 'preset' ? n.preset : n.clip), name };
         await lib.put(store, rec);
@@ -769,11 +1033,85 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   async function deleteSelected() {
     const n = selected();
     if (n?.kind === 'place' && !n.fixed) return removePlace(n);
-    if (!n?.user) return;
+    if (n?.packKey) return removePack(n.packKey);
+    if (n?.folder) {
+      if (!confirm(`Delete the folder “${n.name}”? What's in it goes back to Presets and Clips.`)) return;
+      const gone = new Set([n.folder.key]);
+      for (let grew = true; grew;) { grew = false; for (const f of folders.values()) if (f.parent && gone.has(f.parent) && !gone.has(f.key)) { gone.add(f.key); grew = true; } }
+      for (const k of gone) { folders.delete(k); await lib.remove('folders', k).catch(() => {}); }
+      fillUser();
+      refresh();
+      return;
+    }
+    if (!n?.user || n.pack) return;
     if (!confirm(`Delete “${n.name}” from your library?`)) return;
     if (n.kind === 'preset') { await lib.remove('presets', n.preset.key); userPresets.delete(n.preset.key); fillPresets(); }
     else { await lib.remove('clips', n.clip.key); userClips.delete(n.clip.key); fillUserClips(); }
     refresh();
+  }
+
+  // ---- A row's menu (right-click): collections, tags, folders ----
+
+  let menu = null;
+  function closeMenu() { menu?.remove(); menu = null; }
+  window.addEventListener('pointerdown', (e) => { if (menu && !menu.contains(e.target)) closeMenu(); }, true);
+  function rowMenu(e) {
+    e.preventDefault();
+    const i = Number(e.currentTarget.dataset.index);
+    const n = tree.get(rows[i]?.id);
+    if (!n || n.kind === 'note') return;
+    select(i, false);
+    closeMenu();
+    menu = h('div', 'br-menu');
+    const item = (text, fn, cls = '') => { const b = h('button', `br-mi ${cls}`, text); b.onclick = () => { closeMenu(); fn(); }; menu.append(b); return b; };
+    const m = marks.get(markKey(n));
+    const cols = h('div', 'br-mcols');
+    for (const c of COLLECTIONS) {
+      const b = h('button', `br-mcol${m?.colors.includes(c.n) ? ' on' : ''}`);
+      b.style.setProperty('--dot', c.color);
+      b.title = `${c.name} (${c.n})`;
+      b.onclick = () => { closeMenu(); collect(n, c.n); };
+      cols.append(b);
+    }
+    menu.append(cols);
+    item('Add Tag… (T)', () => startTag(n.id));
+    for (const t of m?.tags || []) item(`Remove #${t}`, () => untagItem(n, t), 'sub');
+    if (n.id === 'user' || n.folder) item('New Folder', async () => { const f = await newFolder('New Folder', n.folder?.key || null); show(`uf-${f.key}`); startRename(`uf-${f.key}`); });
+    if (n.user && !n.pack && ['preset', 'clip'].includes(n.kind)) {
+      for (const f of [...folders.values()].sort((a, b) => a.name.localeCompare(b.name))) item(`Move to ${f.name}`, () => moveToFolder(n, f.key), 'sub');
+      if ((n.kind === 'preset' ? n.preset : n.clip).folder) item('Move out of its folder', () => moveToFolder(n, null), 'sub');
+      if (!folders.size) item('Move to a New Folder', async () => { const f = await newFolder(); await moveToFolder(n, f.key); }, 'sub');
+    }
+    if (n.packKey) item('Remove Pack', () => removePack(n.packKey));
+    const r = e.currentTarget.getBoundingClientRect(), pr = root.getBoundingClientRect();
+    menu.style.top = `${r.bottom - pr.top}px`;
+    menu.style.left = `${Math.min(e.clientX - pr.left, pr.width - 180)}px`;
+    root.append(menu);
+  }
+
+  // Tags the row `id`: a small field in its place (Enter adds, Esc leaves).
+  function startTag(id) {
+    const i = rows.findIndex((r) => r.id === id);
+    const n = tree.get(id);
+    if (i < 0 || !n) return;
+    select(i, false);
+    const el = pool.find((p) => p.dataset.id === id && !p.hidden);
+    if (!el) return;
+    const inp = h('input', 'br-rename');
+    inp.placeholder = 'tag';
+    renaming = { id, input: inp };
+    el.children[2].replaceChildren(inp);
+    inp.focus();
+    const done = async (keep) => {
+      inp.onblur = null;
+      renaming = null;
+      if (keep && normTag(inp.value)) await tagItem(n, inp.value);
+      refresh();
+      list.focus({ preventScroll: true });
+    };
+    inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); };
+    inp.onpointerdown = (e) => e.stopPropagation();
+    inp.onblur = () => done(true);
   }
 
   // ---- Keys ----
@@ -786,8 +1124,11 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       return false;
     }
     const n = selected();
-    if (e.key === 'Enter') { if (loadable(n)) load(n, defaultTarget(n)); else if (isFolder(n)) toggleFolder(n); return true; }
-    if (e.key === 'Escape') { preview.stop(); showNow(); list.blur(); return true; }
+    if (e.key === 'Enter') { if (hot && loadable(n)) swapIn(n); else if (loadable(n)) load(n, defaultTarget(n)); else if (isFolder(n)) toggleFolder(n); return true; }
+    if (e.key === 'Escape') { if (hot) { endHot(); return true; } preview.stop(); showNow(); list.blur(); return true; }
+    // Collections: 1 to 7 put the row in one (or take it out), 0 out of all; T tags it.
+    if (/^[0-7]$/.test(e.key) && n && n.kind !== 'note' && n.kind !== 'cat') { collect(n, Number(e.key)); return true; }
+    if (e.key.toLowerCase() === 't' && n && n.kind !== 'note') { startTag(n.id); return true; }
     if (e.key === 'Delete' || e.key === 'Backspace') { deleteSelected(); return true; }
     if (e.key === 'F2') { if (n?.user) startRename(n.id); return true; }
     const move = navigate(tree, rows, sel, e.key, open);
@@ -811,7 +1152,9 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
 
   // Files dropped on the browser: browsed in Dropped Files (the page keeps them this session).
   root.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
-  root.addEventListener('drop', (e) => {
+  root.addEventListener('drop', async (e) => {
+    const zips = [...e.dataTransfer.files].filter((f) => /\.zip$/i.test(f.name));
+    if (zips.length) { e.preventDefault(); for (const z of zips) await importPack(new Uint8Array(await z.arrayBuffer()), z.name); return; }
     const files = [...e.dataTransfer.files].filter((f) => AUDIO.test(f.name) || /^audio\//.test(f.type));
     if (!files.length) return;
     e.preventDefault();
@@ -862,8 +1205,12 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   build();
   fillUserClips();
   (async () => {
+    for (const r of await lib.all('folders').catch(() => [])) folders.set(r.key, r);
+    for (const r of await lib.all('tags').catch(() => [])) { const m = markOf(r); if (!isBlank(m)) marks.set(m.key, m); }
+    for (const r of await lib.all('packs').catch(() => [])) packs.set(r.key, r);
+    fillPacks();
     for (const r of await lib.all('presets').catch(() => [])) {
-      try { const p = decodePreset(r); userPresets.set(r.key, { ...p, key: r.key }); } catch { /* skipped: not one we can read */ }
+      try { const p = decodePreset(r); userPresets.set(r.key, { ...p, key: r.key, ...(r.folder ? { folder: r.folder } : {}) }); } catch { /* skipped: not one we can read */ }
     }
     for (const r of await lib.all('clips').catch(() => [])) userClips.set(r.key, r);
     fillPresets();
@@ -894,5 +1241,20 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     get selected() { return selected(); },
     get dragging() { return dragging; },
     search: (q) => { input.value = q; query = q; sel = 0; refresh(); return rows.map((r) => r.id); },
+    // Collections, tags, folders, packs and hot-swap (for the palette and the checks).
+    collect: (id, c) => collect(tree.get(id), c),
+    tag: (id, t) => tagItem(tree.get(id), t),
+    untag: (id, t) => untagItem(tree.get(id), t),
+    filterTag: (t) => { tagFilter = t ? normTag(t) : null; sel = 0; refresh(); return rows.map((r) => r.id); },
+    showCollection: (c) => { top = `col-${c}`; query = ''; input.value = ''; tagFilter = null; sel = 0; refresh(); return rows.map((r) => r.id); },
+    marks,
+    newFolder,
+    moveToFolder: (id, key) => moveToFolder(tree.get(id), key),
+    importPack,
+    hotSwap,
+    endHot,
+    get hot() { return hot; },
+    swapIn: (id) => swapIn(tree.get(id)),
+    select: (id) => show(id),
   };
 }
