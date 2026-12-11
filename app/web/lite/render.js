@@ -14,6 +14,10 @@
 //            place of the tracks' instrument fields: core/lite.js instrumentTargets)
 //   wavetables: [{ track, settings: wavetableOf, samples: [per oscillator: index of its user table's cycles, or null] }]
 //            (optional; tracks then carry instrumentKind)
+//   instruments' kind may be 'analog' or 'electric' (core/sound4.js); a Sampler's settings carry
+//            its Simpler mode (played at tempo.bpm)
+//   irs: [{ track (a lane, RETURN_LANE + r or MASTER), slot, sample (index) }] (optional):
+//            Hybrid Reverbs' own impulse responses, after the devices
 //   automation: [{ track, param (0 fader, 1 pan, 2.. sends), points: [[frame, value]] }] (optional)
 //   master:  gain, masterFx: masterOf(room) (optional: the master chain),
 //   returns: returnsOf(room) (optional: every return track, as tracks are), tempo: { bpm, beats, offset } (optional; the delay follows it),
@@ -24,7 +28,8 @@
 // }
 
 import { flacEncode, quantise } from './flac.js';
-import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps, applyZone, applyWavetable, wavetableFloats, wavetableTables, applySynth2, driftFloats, fmFloats } from './mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps, applyZone, applyWavetable, wavetableFloats, wavetableTables, applySynth2, driftFloats, fmFloats, applySynth3 } from './mixwasm.js';
+import { analogFloats, electricFloats, simplerFloats } from '../../../core/sound4.js';
 import { wavFloat32, wavPcm } from './wav.js';
 import { applyDevices, MASTER, RETURN_LANE } from './mixwasm.js';
 import { DeviceSlots, devicesMessage, masterDevices } from '../../../core/lite.js';
@@ -102,8 +107,12 @@ export function render(wasm, job, progress = () => {}) {
   for (const x of job.instruments || []) {
     sendCmd(() => applyInstrument(w, x.track, x.synth, x.kind));
     if (x.kind === 'drift' || x.kind === 'fm') sendCmd(() => applySynth2(w, x.track, x.kind, x.kind === 'fm' ? fmFloats(x.settings) : driftFloats(x.settings)));
+    if (x.kind === 'analog' || x.kind === 'electric') sendCmd(() => applySynth3(w, x.track, x.kind === 'analog' ? 6 : 7, x.kind === 'analog' ? analogFloats(x.settings) : electricFloats(x.settings)));
   }
-  for (const x of job.samplers || []) sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));
+  for (const x of job.samplers || []) {
+    sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));
+    if (x.settings?.mode) sendCmd(() => applySynth3(w, x.track, 1, simplerFloats(x.settings, job.tempo?.bpm || 120)));
+  }
   for (const x of job.wavetables || []) sendCmd(() => applyWavetable(w, x.track, { floats: wavetableFloats(x.settings), tables: wavetableTables(x.settings, x.samples.map((i) => (i == null ? null : ids[i]))) }));
   for (const x of job.zones || []) sendCmd(() => applyZone(w, x.track, x.zone, { sample: ids[x.sample], settings: x.settings }));
   for (const x of job.pads || []) sendCmd(() => applyPad(w, x.track, x.pad, { sample: ids[x.sample], settings: x.settings }));
@@ -119,6 +128,7 @@ export function render(wasm, job, progress = () => {}) {
   w.rl_master_gain(job.master ?? 1);
   if (job.crossfader && w.rl_crossfader) w.rl_crossfader(job.crossfader);
   if (job.masterFx) applyMasterFx(w, job.masterFx);
+  for (const x of job.irs || []) if (w.rl_device_ir) sendCmd(() => w.rl_device_ir(x.track, x.slot, ids[x.sample]));
   const stems = (job.stems || []).map((lane) => ({ lane }));
   if (stems.length) setTaps(w, job.stems);
   w.rl_seek(job.start);

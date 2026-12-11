@@ -2611,3 +2611,295 @@ pub fn run_device_auto(
     warm_up(&mut engine, &mut left, &mut right);
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
+
+// ---- Round four (crate::fx4, crate::modulators, analog.rs, electric.rs, Simpler modes) ----
+
+/// What [`run_fx4`] puts on every track, by `which`, with its kind and numbers: the round-four
+/// effects, then the modulators (each mapped to a device after it: see [`run_modulator`]).
+pub fn fx4_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
+    use crate::fx4::*;
+    vec![
+        (
+            "Pedal (fuzz, full gain, tone stack, sub)",
+            PEDAL,
+            PedalSettings {
+                on: true,
+                kind: PedalKind::Fuzz,
+                gain: 1.0,
+                bass: 0.5,
+                mid: -0.3,
+                treble: 0.4,
+                sub: true,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Erosion (wide noise)",
+            EROSION,
+            ErosionSettings {
+                on: true,
+                mode: ErosionMode::WideNoise,
+                amount: 0.8,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Vinyl Distortion (tracing, pinch, crackle)",
+            VINYL,
+            VinylSettings {
+                on: true,
+                pinch_drive: 0.6,
+                crackle: 0.5,
+                density: 0.6,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Resonators (five, filtered input)",
+            RESONATORS,
+            ResonatorsSettings {
+                on: true,
+                filter: 2,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        ("Spectrum (probe)", SPECTRUM, vec![1.0, 1.0]),
+    ]
+}
+
+/// One round-four effect (`which` indexes [`fx4_rows`]) on every track over noise.
+pub fn run_fx4(tracks: usize, block: usize, blocks: usize, which: usize) -> Report {
+    let (_, code, effect) = fx4_rows().swap_remove(which);
+    run_device(tracks, block, blocks, code, &effect)
+}
+
+/// The modulators: what [`run_modulator`] puts on every track.
+pub fn modulator_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
+    use crate::modulators::*;
+    vec![
+        (
+            "LFO (smooth random, jitter) moving an Auto Filter's cutoff",
+            LFO,
+            LfoSettings {
+                on: true,
+                wave: 6,
+                hz: 4.0,
+                jitter: 0.5,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Envelope Follower moving an Auto Filter's cutoff",
+            FOLLOWER,
+            FollowerSettings {
+                on: true,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Shaper (synced) moving an Auto Filter's cutoff",
+            SHAPER,
+            ShaperSettings {
+                on: true,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+    ]
+}
+
+/// A modulator (`which` indexes [`modulator_rows`]) on every track over noise, mapped to an
+/// Auto Filter's cutoff after it: the filter's settings are worked out every block.
+pub fn run_modulator(tracks: usize, block: usize, blocks: usize, which: usize) -> Report {
+    use crate::chain::{MacroMap, Order, RackLayout};
+    let (_, code, floats) = modulator_rows().swap_remove(which);
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 8 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+        workers: workers(),
+    });
+    let sample = noise_sample(7, 0.3);
+    let filter = crate::effects::AutoFilterSettings {
+        on: true,
+        ..Default::default()
+    };
+    let mut fv = [0.0f32; 15];
+    fv[0] = 1.0;
+    fv[2] = filter.cutoff;
+    fv[3] = 0.3;
+    fv[14] = 1.0;
+    for t in 0..tracks {
+        ctl.send(Command::AddClip {
+            track: t,
+            clip: Clip::whole(1, 0, sample.clone()),
+        })
+        .unwrap();
+        for (slot, code, v) in [(0, code, &floats[..]), (1, 8, &fv[..])] {
+            let device = ctl.device(code, true, v);
+            ctl.send(Command::SetDevice {
+                track: t,
+                slot,
+                device,
+            })
+            .unwrap();
+        }
+        ctl.send(Command::SetDeviceOrder {
+            track: t,
+            order: Order::new(&[0, 1]),
+        })
+        .unwrap();
+        let mut layout = RackLayout::default();
+        layout.maps[0] = MacroMap {
+            macro_index: 0,
+            target: 1,
+            param: 2,
+            min: 200.0,
+            max: 8000.0,
+            log: true,
+        };
+        layout.map_count = 1;
+        ctl.send(Command::SetRackLayout {
+            track: t,
+            slot: 0,
+            layout: Box::new(layout),
+        })
+        .unwrap();
+        let (mut l, mut r) = (vec![0.0; block], vec![0.0; block]);
+        engine.process(&mut l, &mut r);
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// Round four's instruments: Analog (`kind` 6: both filters in series, both LFOs), Electric
+/// (7), or the Sampler in Slice mode (1: 16 slices of a noise sample, poly), each track
+/// holding `voices` notes (Slice: retriggered every 1/16 at 120 bpm).
+pub fn run_synth3(tracks: usize, voices: usize, block: usize, blocks: usize, kind: u8) -> Report {
+    use crate::instrument::SYNTH3_FLOATS;
+    use crate::sampler::Kind;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 8 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+        workers: workers(),
+    });
+    let sample = noise_sample(11, 0.3);
+    let floats: Vec<f32> = match kind {
+        6 => {
+            let mut s = crate::analog::AnalogSettings {
+                filter2_on: true,
+                ..Default::default()
+            };
+            s.lfo[0].amount = 0.05;
+            s.lfo[1].amount = 0.4;
+            s.filter[0].drive = 0.3;
+            s.to_floats().to_vec()
+        }
+        7 => crate::electric::ElectricSettings::default()
+            .to_floats()
+            .to_vec(),
+        _ => {
+            let mut s = crate::sampler::SimplerSettings {
+                mode: crate::sampler::SimplerMode::Slice,
+                poly: true,
+                count: 16,
+                warp: 0.8,
+                ..Default::default()
+            };
+            for (k, st) in s.starts.iter_mut().enumerate().take(16) {
+                *st = k as f32 / 16.0;
+            }
+            s.to_floats().to_vec()
+        }
+    };
+    for t in 0..tracks {
+        ctl.send(Command::SetInstrument {
+            track: t,
+            synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        let k = match kind {
+            6 => Kind::Analog,
+            7 => Kind::Electric,
+            _ => Kind::Sampler,
+        };
+        ctl.send(Command::SetInstrumentKind { track: t, kind: k })
+            .unwrap();
+        if kind == 1 {
+            ctl.send(Command::SetSamplerSample {
+                track: t,
+                sample: Some(sample.clone()),
+            })
+            .unwrap();
+        }
+        let mut v = Box::new([0.0f32; SYNTH3_FLOATS]);
+        v[..floats.len()].copy_from_slice(&floats);
+        ctl.send(Command::SetSynth3 {
+            track: t,
+            kind,
+            floats: v,
+        })
+        .unwrap();
+        let notes: Vec<Note> = if kind == 1 {
+            (0..600 * 8)
+                .map(|i| Note {
+                    start: i as u64 * 6000,
+                    len: 3000,
+                    pitch: 36 + (i % 16) as u8,
+                    velocity: 0.8,
+                })
+                .collect()
+        } else {
+            (0..voices)
+                .map(|i| Note {
+                    start: 0,
+                    len: SAMPLE_RATE as u64 * 600,
+                    pitch: 36 + (i * 5 % 48) as u8,
+                    velocity: 0.8,
+                })
+                .collect()
+        };
+        ctl.send(Command::AddMidiClip {
+            track: t,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: SAMPLE_RATE as u64 * 600,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}

@@ -97,6 +97,9 @@ struct State {
     slot_env: Option<SlotEnv>,
     /// Settings for the next `rl_drift` or `rl_fm` (instruments round three).
     synth2: [f32; SYNTH2_FLOATS],
+    /// Settings for the next `rl_synth3`, and a probe's frames (`sound4.rs`).
+    synth3: [f32; ripple_engine::instrument::SYNTH3_FLOATS],
+    probe: Vec<f32>,
 }
 
 /// `rl_slot_env`'s codes for an audio clip's own volume and pan (else automation's numbers).
@@ -117,6 +120,8 @@ pub const SESSION_FIELDS: usize = 9;
 const SAMPLER_SETTINGS: usize = 25;
 const ZONE_SETTINGS: usize = 9;
 const PAD_SETTINGS: usize = 12;
+
+mod sound4;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -283,6 +288,8 @@ pub extern "C" fn rl_init(
             wavetable: [0.0; WAVETABLE_FLOATS],
             slot_env: None,
             synth2: [0.0; SYNTH2_FLOATS],
+            synth3: [0.0; ripple_engine::instrument::SYNTH3_FLOATS],
+            probe: vec![0.0; ripple_engine::fx4::PROBE_FRAMES],
         })
     });
     0

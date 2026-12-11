@@ -923,6 +923,23 @@ pub enum Msg {
         kind: String,
         floats: Vec<f32>,
     },
+    /// Round four's instrument settings as numbers (mixwasm.js `synth3Floats`;
+    /// `Builtin::set_synth3`): `kind` 1 the Sampler's mode, 6 Analog, 7 Electric.
+    Synth3 {
+        track: usize,
+        kind: u8,
+        floats: Vec<f32>,
+    },
+    /// A Hybrid Reverb's own impulse response: the sample `sample` to the device in `slot`.
+    Deviceir {
+        track: usize,
+        slot: usize,
+        sample: i64,
+    },
+    /// Which probes (Spectrum and Tuner devices, 0..`fx4::PROBES`) the status carries.
+    Probes {
+        ids: Vec<usize>,
+    },
     /// One Sampler zone (0..32), as `sampler`.
     Zone {
         track: usize,
@@ -1227,6 +1244,10 @@ pub struct Backend {
     /// The analyser while the page shows it: frames in, bands out.
     #[allow(clippy::type_complexity)]
     spectrum: Option<(Box<ripple_engine::master::Spectrum>, Vec<f32>, Vec<f32>)>,
+    /// The probes the status carries (Spectrum and Tuner devices), and room to read one.
+    probes: Vec<usize>,
+    probe_frames: Vec<f32>,
+    probe_an: Option<(Box<ripple_engine::master::Spectrum>, Vec<f32>)>,
     /// The free device chains as last sent.
     devices: devices::Devices,
 }
@@ -1258,6 +1279,9 @@ impl Backend {
             folders: ripple_vst3::standard_folders(),
             takes: Vec::new(),
             spectrum: None,
+            probes: Vec::new(),
+            probe_frames: Vec::new(),
+            probe_an: None,
             devices: Default::default(),
         };
         (b, engine)
@@ -1764,6 +1788,8 @@ impl Backend {
                         Some("wavetable") => Kind::Wavetable,
                         Some("drift") => Kind::Drift,
                         Some("fm") => Kind::Fm,
+                        Some("analog") => Kind::Analog,
+                        Some("electric") => Kind::Electric,
                         _ => Kind::Synth,
                     };
                     self.send(Command::SetInstrumentKind { track, kind });
@@ -1783,6 +1809,40 @@ impl Backend {
                 if let Some(id) = sample {
                     let sample = self.sample_of(id);
                     self.send(Command::SetSamplerSample { track, sample });
+                }
+            }
+            Msg::Synth3 {
+                track,
+                kind,
+                floats,
+            } => {
+                let mut v = Box::new([0.0f32; ripple_engine::instrument::SYNTH3_FLOATS]);
+                for (a, b) in v.iter_mut().zip(&floats) {
+                    *a = *b;
+                }
+                self.send(Command::SetSynth3 {
+                    track,
+                    kind,
+                    floats: v,
+                });
+            }
+            Msg::Deviceir {
+                track,
+                slot,
+                sample,
+            } => {
+                if let Some(s) = self.sample_of(sample) {
+                    let _ = self.ctl.device_ir(track, slot, &s);
+                }
+            }
+            Msg::Probes { ids } => {
+                self.probes = ids
+                    .into_iter()
+                    .filter(|&i| i < ripple_engine::fx4::PROBES)
+                    .take(ripple_engine::fx4::PROBES)
+                    .collect();
+                if self.probe_frames.is_empty() {
+                    self.probe_frames = vec![0.0; ripple_engine::fx4::PROBE_FRAMES];
                 }
             }
             Msg::Synth2 {
@@ -2272,7 +2332,31 @@ impl Backend {
                 .map(|v| (v * 10.0).round() / 10.0)
                 .collect::<Vec<f32>>()
         });
+        // Each probe shown: its spectrum (the output analyser's bands) and its pitch.
+        let probes: Vec<serde_json::Value> = if self.probes.is_empty() {
+            Vec::new()
+        } else {
+            let (an, bands) = self.probe_an.get_or_insert_with(|| {
+                use ripple_engine::master::{Spectrum, BANDS};
+                (Box::new(Spectrum::new()), vec![0.0; BANDS])
+            });
+            let frames = &mut self.probe_frames;
+            self.probes
+                .iter()
+                .map(|&i| {
+                    ripple_engine::fx4::read_probe(i, frames);
+                    an.analyse(frames, bands);
+                    let pitch = ripple_engine::fx4::pitch_of(frames);
+                    json!({
+                        "id": i,
+                        "bands": bands.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<f32>>(),
+                        "pitch": pitch.map(|p| [p.0, p.1]),
+                    })
+                })
+                .collect()
+        };
         json!({
+            "probes": probes,
             "spectrum": spectrum,
             "type": "status",
             "position": st.position(),

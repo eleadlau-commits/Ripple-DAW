@@ -358,6 +358,10 @@ pub fn memory_key(code: u16, v: &[f32]) -> Option<u64> {
         return None;
     }
     let s = HybridSettings::from_floats(&clean::<HYBRID_N>(v))?;
+    // A user response doesn't follow the settings: only leaving it (or coming to it) renews.
+    if s.kind == crate::hybrid::IrKind::User {
+        return Some(crate::hybrid::IrKind::User as u64);
+    }
     let k = IrKey::of(&s);
     let mut h = k.kind as u64;
     for x in [k.decay, k.size, k.damp] {
@@ -377,6 +381,9 @@ pub fn memory(code: u16, v: &[f32]) -> Option<Box<dyn Any + Send>> {
     }
     let s = HybridSettings::from_floats(&clean::<HYBRID_N>(v))?;
     let stagger = STAGGER.fetch_add(1, Ordering::Relaxed);
+    if s.kind == crate::hybrid::IrKind::User {
+        return Some(Box::new(HybridMemory::silent(stagger)));
+    }
     Some(Box::new(HybridMemory::new(&IrKey::of(&s), stagger)))
 }
 

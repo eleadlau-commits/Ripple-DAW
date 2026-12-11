@@ -129,7 +129,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     };
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120 } } });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120 } } });
     }, 33);
   });
   try {
@@ -244,6 +244,26 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.mouse.up();
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'devices' && m.track === 0 && m.units.find((u) => u.code === 8)?.floats[2] > 2000), null, { timeout: 5000 });
     assert.equal((await page.evaluate(() => window.__sent.findLast((m) => m.type === 'devices' && m.track === 0)?.units.find((u) => u.code === 8).floats.length)), 15, 'every setting\'s number, in the engine\'s order');
+
+    // Round four: a Tuner gets a probe; its card asks the app for it ('probes') and shows the
+    // note the status brings. Track 2 plays Analog: its numbers go as 'synth3' (kind 6).
+    await page.click('#devices .add-device-btn');
+    await page.click('#devices .add-device-menu [data-add="tuner"]');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'devices' && m.track === 0 && m.units.some((u) => u.code === 83 && u.floats[1] >= 1)), null, { timeout: 5000 });
+    const probe = await page.evaluate(() => window.__sent.findLast((m) => m.type === 'devices' && m.track === 0).units.find((u) => u.code === 83).floats[1]);
+    await page.waitForFunction((p) => window.__sent.some((m) => m.type === 'probes' && m.ids.includes(p - 1)), probe, { timeout: 5000 });
+    await page.evaluate((p) => { window.__probes = [{ id: p - 1, bands: new Array(96).fill(-40), pitch: [440, 0.95] }]; }, probe);
+    await page.waitForFunction(() => document.querySelector('#devices .device.tuner [data-tuner]')?.textContent.startsWith('A3 0c'), null, { timeout: 5000 });
+    await page.evaluate(() => { window.__probes = []; });
+    await page.click('#devices .device.tuner .dev-remove');
+    await page.click('.head >> nth=1 >> .name');
+    await page.waitForFunction(() => ripple.ui.lane === 1);
+    await page.click('#devices .inst-choice[data-kind="analog"]');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'synth3' && m.track === 1 && m.kind === 6 && m.floats.length === 49), null, { timeout: 5000 });
+    await page.keyboard.press('Control+Z');
+    await page.waitForFunction(() => !ripple.song.tracks()[1].instrument, null, { timeout: 5000 });
+    await page.click('.head >> nth=0 >> .name');
+    await page.waitForFunction(() => ripple.ui.lane === 0);
 
     // A Drum Rack on track 7: the pick (the rack a device of the track), a pad loaded from a
     // dropped file (its chain's Drum Sampler on the chain's lane, its audio up as a raw sample), a

@@ -300,7 +300,7 @@ export function soundCards3(kit) {
         num('Filter', 'filterFreq', { min: 50, max: 16000, step: 0.02, reset: 1000, show: hz, log: true }),
         num('Width', 'filterWidth', { min: 0.5, max: 10, step: 0.01, reset: 10, show: (v) => (v >= 9.99 ? 'Open' : `${v.toFixed(1)} oct`) }),
         num('Bleed', 'bleed', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
-        num('Gain', 'gain', { min: -36, max: 24, step: 0.1, reset: 0, show: db }),
+        num('Gain', 'gain', { min: -36, max: 24, step: 0.1, reset: L.CORPUS_GAIN, show: db }),
         num('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 0.5, show: pct }),
       );
       card(d, pic, body, strike, io);

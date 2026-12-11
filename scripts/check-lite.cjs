@@ -557,6 +557,101 @@ const shot = process.argv[3];
       await page.click(`#devices .device.${cls} .dev-remove`);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
     }
+    // Round four (devices4.js cards): each comes in from "+" with its card and picture, on and
+    // last; the ones that colour the sound loudly change the level; then each goes again.
+    const hard4 = {
+      pedal: { type: 'fuzz', gain: 1, output: -30 }, erosion: { amount: 1 }, vinyl: { traceDrive: 1, crackle: 1 },
+      resonators: { mix: 1, output: -30 }, spectrum: {}, tuner: {}, lfo: {}, envFollower: {}, shaper: {},
+    };
+    const cls4 = { pedal: 'pedal', erosion: 'erosion', vinyl: 'vinyl', resonators: 'resonators', spectrum: 'spectrum', tuner: 'tuner', lfo: 'lfo-mod', envFollower: 'follower-mod', shaper: 'shaper-mod' };
+    for (const key of Object.keys(hard4)) {
+      await page.click('#devices .add-device-btn');
+      await page.click(`#devices .add-device-menu [data-add="${key}"]`);
+      await page.waitForSelector(`#devices .device.${cls4[key]} canvas.fx-scope`);
+      const id = await page.evaluate((k) => { const d = ripple.song.tracks()[0].devices.at(-1); return d.kind === k && d.on ? d.id : null; }, key);
+      assert.ok(id, `${key} on, last`);
+      await page.evaluate(async ([i, x]) => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Device', (w, r) => L.setDevice(w, r, 0, i, x));
+      }, [id, hard4[key]]);
+      if (key === 'pedal' || key === 'resonators') {
+        const level = await levelOf();
+        const change = 20 * Math.log10(Math.max(level, 1e-6) / plain);
+        assert.ok(Math.abs(change) > 3, `${key} changes the level: ${plain} → ${level}`);
+      }
+      if (key === 'spectrum' || key === 'tuner') {
+        // Its probe hears the track while it plays.
+        await page.keyboard.press('Home');
+        await page.keyboard.press('Space');
+        const top = await page.evaluate(async (i) => {
+          const L = await import('/core/lite.js');
+          await new Promise((r) => setTimeout(r, 400));
+          const got = await ripple.engine.probe(L.probeOf(ripple.engine.slotsOf(0), i));
+          return got ? Math.max(...got.bands) : null;
+        }, id);
+        await page.keyboard.press('Space');
+        assert.ok(top > -60, `${key}'s probe hears the track: ${top} dB`);
+      }
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${key}.png`) });
+      await page.click(`#devices .device.${cls4[key]} .dev-remove`);
+      await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
+    }
+    // An LFO maps a Utility's gain from its card: + Map picks the first parameter on the track;
+    // at amount 0 it holds the middle of the range it sweeps, so -36..-36 dB silences the track.
+    {
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="utility"]');
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.some((d) => d.kind === 'utility'));
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="lfo"]');
+      await page.waitForSelector('#devices .device.lfo-mod [data-map-add]');
+      const ids = await page.evaluate(() => { const ds = ripple.song.tracks()[0].devices; return { lfo: ds.find((d) => d.kind === 'lfo').id, util: ds.find((d) => d.kind === 'utility').id }; });
+      await page.click('#devices .device.lfo-mod [data-map-add]');
+      await page.waitForFunction((i) => ripple.song.tracks()[0].devices.find((d) => d.id === i).maps.length === 1, ids.lfo);
+      await page.waitForSelector('#devices .device.lfo-mod .mod-map select.mod-target');
+      const label = await page.evaluate((u) => [...document.querySelectorAll('#devices .device.lfo-mod .mod-map select.mod-target option')].findIndex((o) => o.textContent.startsWith('Utility') && o.textContent.endsWith('Utility gain')), ids.util);
+      assert.ok(label >= 0, 'the Utility’s gain is a target');
+      await page.selectOption('#devices .device.lfo-mod .mod-map select.mod-target', { index: label });
+      await page.waitForFunction((i) => ripple.song.tracks()[0].devices.find((d) => d.id === i).maps[0].field === 'gain', ids.lfo);
+      await page.evaluate(async (i) => {
+        const L = await import('/core/lite.js');
+        const d = ripple.song.tracks()[0].devices.find((x) => x.id === i);
+        await ripple.song.change('LFO', (w, r) => L.setDevice(w, r, 0, i, { amount: 0, maps: [{ ...d.maps[0], min: -36, max: -36 }] }));
+      }, ids.lfo);
+      const level = await levelOf();
+      assert.ok(20 * Math.log10(Math.max(level, 1e-6) / plain) < -20, `the LFO holds the Utility down: ${plain} → ${level}`);
+      for (const id of [ids.lfo, ids.util]) {
+        await page.click(`#devices .device[data-device="${id}"] .dev-remove`);
+        await page.waitForFunction((i) => !ripple.song.tracks()[0].devices.some((d) => d.id === i), id);
+      }
+    }
+    // A Hybrid Reverb loads an impulse response of its own: kept in the song as a float WAV,
+    // its space 'user', handed to the engine's device.
+    {
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="hybrid"]');
+      await page.waitForSelector('#devices .device.hybrid [data-ir-load]');
+      const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#devices .device.hybrid [data-ir-load]')]);
+      const n = 9600, buf = Buffer.alloc(44 + 2 * n);
+      buf.write('RIFF', 0); buf.writeUInt32LE(36 + 2 * n, 4); buf.write('WAVEfmt ', 8); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+      buf.writeUInt32LE(44100, 24); buf.writeUInt32LE(88200, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34); buf.write('data', 36); buf.writeUInt32LE(2 * n, 40);
+      for (let i = 0; i < n; i++) buf.writeInt16LE(Math.round(Math.exp(-i / 2000) * (((i * 7919) % 200) - 100) * 200), 44 + 2 * i);
+      await chooser.setFiles({ name: 'Church.wav', mimeType: 'audio/wav', buffer: buf });
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'hybrid')?.ir, null, { timeout: 10000 });
+      await page.waitForFunction(() => ripple.engine.irs?.get(0)?.size === 1, null, { timeout: 10000 });
+      const got = await page.evaluate(() => {
+        const d = ripple.song.tracks()[0].devices.find((x) => x.kind === 'hybrid');
+        const f = ripple.song.files[d.ir];
+        const bytes = Uint8Array.from(atob(f.data.slice(0, 64)), (c) => c.charCodeAt(0));
+        const v = new DataView(bytes.buffer);
+        return { space: d.space, name: d.irName, rate: v.getUint32(24, true), format: v.getUint16(20, true), bits: v.getUint16(34, true), sent: [...(ripple.engine.irs?.get(0)?.values() || [])].length };
+      });
+      assert.deepEqual(got, { space: 'user', name: 'Church', rate: 48000, format: 3, bits: 32, sent: 1 }, 'kept as 48 kHz float, sent to the engine');
+      assert.equal(await page.evaluate(() => document.querySelector('#devices .device.hybrid [data-ir-name]').textContent), 'Church');
+      await page.click('#devices .device.hybrid .dev-remove');
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'hybrid'));
+    }
+    assert.deepEqual(errors, [], 'no errors from round four');
     // Beat Repeat's Repeat is held: on while pressed, off when let go (and never saved on).
     {
       await page.click('#devices .add-device-btn');
@@ -925,6 +1020,41 @@ const shot = process.argv[3];
       await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
     }
     assert.deepEqual(errors, [], 'no errors from Drift and FM');
+
+    // Round four's instruments, Analog and Electric: picked, held notes sound, a choice reaches
+    // the engine; undo takes the track back to audio. And the Sampler's Simpler modes.
+    for (const kind of ['analog', 'electric']) {
+      await page.click(`#devices .inst-choice[data-kind="${kind}"]`);
+      await page.waitForSelector(`#devices .device.${kind} canvas.fx-scope`, { timeout: 5000 });
+      assert.equal(await page.evaluate(() => ripple.song.tracks()[5].instrumentKind), kind);
+      await page.waitForFunction((k) => ripple.engine.synth3s?.get(5)?.startsWith(`${k}:`), kind, { timeout: 5000 });
+      await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0.9); });
+      await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+      let undos = 1;
+      if (kind === 'analog') {
+        await page.click('#devices .device.analog [data-choice="routing"]');
+        await page.waitForFunction(() => ripple.song.tracks()[5].analog.routing === 'parallel');
+        await page.click('#devices .device.analog [data-flag="filter2"]');
+        await page.waitForFunction(() => ripple.song.tracks()[5].analog.filter2 && ripple.engine.synth3s.get(5).split(',')[27] === '1', null, { timeout: 5000 });
+        undos = 3;
+      }
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${kind}.png`) });
+      await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
+      for (let i = 0; i < undos; i++) await page.keyboard.press('Control+z');
+      await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+    }
+    await page.click('#devices .inst-choice[data-kind="sampler"]');
+    await page.waitForSelector('#devices .device.sampler [data-simpler-mode="slice"]', { timeout: 5000 });
+    await page.click('#devices .device.sampler [data-simpler-mode="slice"]');
+    await page.waitForFunction(() => ripple.song.tracks()[5].sampler.mode === 'slice' && ripple.engine.synth3s?.get(5)?.startsWith('simpler:2,'), null, { timeout: 5000 });
+    await page.waitForSelector('#devices .device.sampler [data-flag="slicePoly"]');
+    await page.click('#devices .device.sampler [data-flag="warp"]');
+    await page.waitForFunction(() => ripple.song.tracks()[5].sampler.warp === true);
+    await page.click('#devices .device.sampler [data-simpler-mode="oneShot"]');
+    await page.waitForFunction(() => ripple.song.tracks()[5].sampler.mode === 'oneShot' && ripple.engine.synth3s.get(5).startsWith('simpler:1,'), null, { timeout: 5000 });
+    for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+    assert.deepEqual(errors, [], 'no errors from Analog, Electric and the Simpler modes');
 
     // Sampler zones: three samples dropped together map a key each from the root (C3) and each
     // key plays its own; a key outside them is silent. Then a loop's transients slice it into

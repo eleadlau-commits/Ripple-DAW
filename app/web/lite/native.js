@@ -78,6 +78,19 @@ export class NativeLink extends EngineLink {
     this.send({ type: 'spectrum', on });
   }
   async spectrum() { return this.status.spectrum ? Float32Array.from(this.status.spectrum) : null; }
+  // A Spectrum's or Tuner's probe (1..PROBES) as engine.js probe() gives it: the status carries
+  // the probes asked for in the last two seconds (the app reads and analyses them).
+  async probe(p) {
+    if (!(p > 0)) return null;
+    const now = performance.now();
+    this.probesAsked ||= new Map();
+    this.probesAsked.set(p - 1, now);
+    for (const [i, t] of this.probesAsked) if (now - t > 2000) this.probesAsked.delete(i);
+    const ids = [...this.probesAsked.keys()].sort((a, b) => a - b);
+    if (ids.join(',') !== this.probesKey) { this.probesKey = ids.join(','); this.send({ type: 'probes', ids }); }
+    const got = (this.status.probes || []).find((x) => x.id === p - 1);
+    return got ? { bands: Float32Array.from(got.bands), pitch: got.pitch || [0, 0] } : null;
+  }
 
   // Whether the app opens the MIDI keyboards itself (so the page's Web MIDI stays out of it).
   nativeMidi() { return this.status.midi != null; }
@@ -149,6 +162,7 @@ export class NativeLink extends EngineLink {
       for (const row of m.session || []) this.status.session[row[0]] = sessionView(row, 1);
       if (m.audio) this.status.audio = m.audio;
       this.status.spectrum = m.spectrum || null;
+      this.status.probes = m.probes || [];
       // Native MIDI input ({ devices }), or null where the app has none (Web MIDI then).
       this.status.midi = m.midi ?? null;
       // MIDI outputs, whether clock goes out, and Link ({ enabled, peers, bpm }).

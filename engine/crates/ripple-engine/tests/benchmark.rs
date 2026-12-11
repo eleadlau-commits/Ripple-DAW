@@ -439,3 +439,41 @@ fn sixty_four_clips_warped_in_the_engine_leave_headroom() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn sixteen_tracks_of_each_round_four_device_leave_headroom() {
+    let _turn = turn();
+    // 16 tracks of each round-four effect and modulator (bench::fx4_rows, modulator_rows),
+    // and of each round-four instrument with 8 voices: a few percent each on a desktop core.
+    for (which, (name, _, _)) in bench::fx4_rows().iter().enumerate() {
+        let r = best_of(3, || bench::run_fx4(16, 128, 600, which));
+        println!("{name}: load {:.1}%", r.load() * 100.0);
+        assert!(
+            r.load() < 0.4,
+            "16 tracks of {name}: {:.1}%",
+            r.load() * 100.0
+        );
+    }
+    for (which, (name, _, _)) in bench::modulator_rows().iter().enumerate() {
+        let r = best_of(3, || bench::run_modulator(16, 128, 600, which));
+        println!("{name}: load {:.1}%", r.load() * 100.0);
+        assert!(
+            r.load() < 0.4,
+            "16 tracks of {name}: {:.1}%",
+            r.load() * 100.0
+        );
+    }
+    for kind in [6u8, 7, 1] {
+        let r = best_of(3, || bench::run_synth3(16, 8, 128, 600, kind));
+        println!("instrument {kind}: load {:.1}%", r.load() * 100.0);
+        assert!(
+            r.load() < 0.75,
+            "16 tracks of instrument {kind}: {:.1}%",
+            r.load() * 100.0
+        );
+    }
+}

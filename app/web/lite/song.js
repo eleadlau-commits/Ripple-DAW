@@ -398,7 +398,37 @@ export class Song {
       this.engine.wavetable(x.lane, x.settings, ids);
     } else if (x.kind === 'drift' || x.kind === 'fm') {
       this.engine.synth2(x.lane, x.kind, x.settings);
+    } else if (x.kind === 'analog' || x.kind === 'electric') {
+      this.engine.synth3?.(x.lane, x.kind, x.settings);
     }
+    // The Sampler's Simpler mode, its slices warped to the song's tempo.
+    if (x.kind === 'sampler') this.engine.synth3?.(x.lane, 'simpler', x.settings, this.tempo().bpm);
+  }
+  // Hybrid Reverbs with an impulse response of their own (space 'user'): the response (a WAV
+  // of the song) to the device's engine slot, after its owner's devices are in the engine.
+  async syncIrs(lane, devices) {
+    if (!this.engine.deviceIrs) return;
+    const slots = this.engine.slotsOf?.(lane);
+    const irs = new Map();
+    for (const d of L.flatDevices(devices || [])) {
+      if (d.kind !== 'hybrid' || d.space !== 'user' || !d.ir) continue;
+      const slot = slots?.slot(d.id);
+      const a = slot == null ? null : await this.media(d.ir);
+      if (a) irs.set(slot, a.sample);
+    }
+    this.engine.deviceIrs(lane, irs);
+  }
+  // An impulse response file for a Hybrid Reverb, kept in the song as the standard setup's WAV
+  // (48 kHz, 32-bit float: the browser decodes it at the song's rate). { media, name }.
+  async addIrFile(file) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let b;
+    try { b = await this.engine.decode(bytes); } catch { throw new Error(`${file.name} isn't audio this browser can read.`); }
+    const left = b.getChannelData(0), right = b.numberOfChannels > 1 ? b.getChannelData(1) : null;
+    const id = M.newId('m');
+    this.files[id] = { mime: 'audio/wav', data: toBase64(wavFloat32(left, right && !same(left, right) ? right : null)) };
+    if (!(await this.media(id))) { delete this.files[id]; this.audio.delete(id); throw new Error(`${file.name} isn't audio this browser can read.`); }
+    return { media: id, name: file.name.replace(/\.[a-z0-9]+$/i, '').slice(0, 80) };
   }
   // A wavetable WAV of the song for the Wavetable synth: its cycles as written (not resampled,
   // so each stays 2048 samples), handed to the engine. { sample, data } or null.
@@ -751,6 +781,7 @@ export class Song {
     for (const t of tracks) {
       this.engine.track(t.lane, t);
       this.engine.fx(t.lane, this.withMidiFx(t));
+      await this.syncIrs(t.lane, t.devices);
       // What plays its notes: its instrument, or its Instrument or Drum Rack's chains'
       // instruments on their chain lanes (core/lite.js instrumentTargets).
       await this.syncInstruments(t);
@@ -789,6 +820,8 @@ export class Song {
     const master = L.masterOf(this.room);
     this.engine.master(master.gain);
     this.engine.masterFx(master, this.withMidiFx(master).devCtx);
+    for (const r of returns) await this.syncIrs(r.lane, r.devices);
+    await this.syncIrs(L.MASTER_TRACK, L.masterDevices(master));
     // Return tracks' and the master's automation, as tracks' (no clips over them): their
     // devices by slot, so after their chains are in the engine.
     for (const o of [...returns, master]) {
@@ -1295,6 +1328,16 @@ export class Song {
     // render plays it too: `auto` in timeline frames, `autoAt` the frame the render starts on,
     // `slots` its devices' engine slots.
     const master = L.masterOf(this.room);
+    // Hybrid Reverbs' own impulse responses, by their owners' engine slots.
+    const irs = [];
+    for (const o of [...this.engineTracks(), ...this.returns(), { lane: L.MASTER_LANE, devices: L.masterDevices(master) }]) {
+      const slots = this.engine.slotsOf?.(o.lane);
+      for (const d of L.flatDevices(o.devices || [])) {
+        if (d.kind !== 'hybrid' || d.space !== 'user' || !d.ir || slots?.slot(d.id) == null) continue;
+        const a = await this.media(d.ir);
+        if (a?.buffer) irs.push({ track: o.lane, slot: slots.slot(d.id), sample: keep(`${d.ir}@1`, a.buffer) });
+      }
+    }
     const masterFx = {
       ...master,
       slots: [...(this.engine.slotsOf?.(L.MASTER_LANE)?.map || [])],
@@ -1302,7 +1345,7 @@ export class Song {
       autoAt: Math.round(start * RATE),
     };
     return {
-      tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, instruments, master: master.gain, crossfader: master.crossfader, masterFx, returns,
+      tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, instruments, irs, master: master.gain, crossfader: master.crossfader, masterFx, returns,
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
       tempoMap: tempoMapMessage(tempo),
       start: Math.round(start * RATE), end: Math.round(end * RATE),

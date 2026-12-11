@@ -58,11 +58,15 @@ pub use taps::Taps;
 pub mod wavetable;
 // Effects round three (chain::KINDS 22..29, wrapped in fx3).
 pub mod amp;
+pub mod analog;
 pub mod autopan;
 pub mod beatrepeat;
 pub mod corpus;
+pub mod electric;
 pub mod fx3;
+pub mod fx4;
 pub mod graindelay;
+pub mod modulators;
 pub mod spectral;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1078,6 +1082,14 @@ pub enum Command {
         track: usize,
         settings: Box<fm::FmSettings>,
     },
+    /// Settings as numbers for the built-in instruments of round four
+    /// ([`instrument::Builtin::set_synth3`]): `kind` 1 the Sampler's mode and slices, 6 the
+    /// Analog synth, 7 the Electric piano. The box goes back to the controller.
+    SetSynth3 {
+        track: usize,
+        kind: u8,
+        floats: Box<[f32; instrument::SYNTH3_FLOATS]>,
+    },
     /// One of the Wavetable synth's oscillators' tables (`osc` 0 or 1), made on the control
     /// side, or none. The one it held goes back to the controller.
     SetWavetableTable {
@@ -1679,6 +1691,19 @@ pub struct QueueFull(pub Command);
 impl Controller {
     /// A device of kind `code` ([`chain::KINDS`]) with these settings, on or bypassed, for
     /// [`Command::SetDevice`]: made here, with its buffers. `None` for a code that is no kind.
+    /// Gives the Hybrid Reverb in `slot` of `track` a response of the song's own (a sample at
+    /// 48 kHz; see [`hybrid::HybridMemory::user`]), made here. The device keeps it until its
+    /// kind leaves User or the device is made again.
+    #[allow(clippy::result_large_err)]
+    pub fn device_ir(&mut self, track: usize, slot: usize, ir: &Sample) -> Result<(), QueueFull> {
+        let memory = Box::new(hybrid::HybridMemory::user(&ir.left, &ir.right, track));
+        self.send(Command::SetDeviceMemory {
+            track,
+            slot,
+            memory,
+        })
+    }
+
     pub fn device(&self, code: u16, on: bool, floats: &[f32]) -> Option<Box<chain::Instance>> {
         chain::make(code, on, floats, &self.make)
     }
@@ -1914,6 +1939,7 @@ impl Controller {
             | C::SetWavetableTable { track, .. }
             | C::SetDrift { track, .. }
             | C::SetFm { track, .. }
+            | C::SetSynth3 { track, .. }
             | C::SetSamplerSample { track, .. }
             | C::SetDrumPad { track, .. }
             | C::SetDrumPadSample { track, .. }
@@ -4458,6 +4484,19 @@ impl Engine {
                         None => self.refuse(),
                     }
                     self.discard(Garbage::Any(settings));
+                }
+                Command::SetSynth3 {
+                    track,
+                    kind,
+                    floats,
+                } => {
+                    let done = self
+                        .builtin_mut(track)
+                        .is_some_and(|t| t.set_synth3(kind, &floats[..]));
+                    if !done {
+                        self.refuse();
+                    }
+                    self.discard(Garbage::Any(floats));
                 }
                 Command::SetWavetableTable { track, osc, table } => {
                     let old = match self.builtin_mut(track) {
