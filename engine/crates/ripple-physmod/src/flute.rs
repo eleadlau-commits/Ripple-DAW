@@ -88,6 +88,10 @@ pub struct FluteSpec {
     /// How much shorter the jet runs in the air just after a hard release, a share: the fast
     /// first air leans the jet towards the octave for a moment (the chiff's upper flicker).
     pub flicker: f32,
+    /// The air of the fingers moving under a running breath (a slur), as a share of a
+    /// tongue's release: a quick key change lets a little turbulence through. A cantabile
+    /// player keeps it small.
+    pub finger_air: f32,
 }
 
 impl FluteSpec {
@@ -103,6 +107,7 @@ impl FluteSpec {
             noise_bore: 0.5,
             puff: 0.6,
             flicker: 0.25,
+            finger_air: 0.5,
         }
     }
 }
@@ -278,7 +283,7 @@ impl Jet {
         let sounding = self.now.pressure * (1.0 - self.tongue.pos) >= 0.05;
         // The fingers moving under a running breath: a slur's transition.
         if sounding && (hz / self.now.pitch_hz.max(1.0)).ln().abs() > SLUR {
-            self.tongue.finger(0.5);
+            self.tongue.finger(spec.finger_air);
         }
         self.mode = if !sounding {
             mode(0, r)

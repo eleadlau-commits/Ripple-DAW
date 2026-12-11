@@ -1,20 +1,16 @@
-//! Traumerei's opening phrase on oboe and flute, dry (built on the onset_winds example). Was:
-//! note starts, releases and breaths on the winds, before and after. The same two-phrase line on
-//! the oboe, the alto sax and the flute: a soft breath entry from silence, tongued notes, a
-//! slurred pair, an accent, a phrase-end release, a breath, and a second short phrase. "Before"
-//! writes it as the round-three showcase did (straight ramps, every attack alike, a [`Player`] on
-//! top); "after" writes it through [`breath::Line`] (pressure built behind the tongue, the tongue
-//! released into the reed or jet, breath releases, an inhale) into the models' `play`. Dry and
-//! mono: no room. Prints onset measurements for each note (see [`onsets`]); `ONSET_ENV=<note>`
-//! also prints that note's first 120 ms of level.
-//! `cargo run --release -p ripple-physmod --example onset_winds [folder] [--before]` (default
-//! `target/physmod`). `--before` adds the before takes, written the old way and played through
-//! whatever models are built (the published before takes came from the round-three code).
+//! Traumerei's opening phrase on oboe and flute, dry (built on the onset_winds example). The
+//! notes come from the score; their levels and timing from the performance rules in
+//! [`expression`] (phrase arches, high-loud, duration contrast, a final ritardando). The oboe
+//! tongues softly where a violinist would change bow; the flute slurs the whole phrase, with
+//! only a little air as the fingers move. The inhale before the phrase is kept quiet.
+//! `cargo run --release -p ripple-physmod --example traumerei_winds [folder]` (default
+//! `target/physmod`).
 
 // Built on the onset example, which keeps helpers this piece does not use.
 #![allow(dead_code, unused_imports)]
 
-use ripple_physmod::breath::{Articulation, Line, Mouth, Written};
+use ripple_physmod::breath::{Articulation, Line, Mouth, Written as Blown};
+use ripple_physmod::expression::{perform, Phrasing, Style, Written};
 use ripple_physmod::flute::{self, Flute};
 use ripple_physmod::human::{Note, Phrase, Player};
 use ripple_physmod::reed::Breath;
@@ -22,6 +18,12 @@ use ripple_physmod::{wav, Oboe, Sax, BLOCK, SAMPLE_RATE};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+
+/// The inhale before the phrase, a share of the instruments' own: just audible.
+const INHALE: f32 = 0.25;
+
+/// The flute's breath against the line's levels.
+const FLUTE_BREATH: f32 = 1.5;
 
 /// Silence before the first note, and after the last, s.
 const LEAD: f32 = 0.6;
@@ -40,29 +42,73 @@ enum Art {
     Rest,
 }
 
-/// Traumerei's opening phrase (Schumann, public domain, from memory) in semitones over A4, with
-/// rubato in the lengths.
-const LINE: [(i32, f32, f32, Art); 19] = [
-    (-9, 0.950, 0.32, Art::H),
-    (-4, 1.995, 0.45, Art::D),
-    (-5, 0.475, 0.42, Art::S),
-    (-4, 0.456, 0.46, Art::S),
-    (0, 0.446, 0.52, Art::D),
-    (3, 0.446, 0.60, Art::S),
-    (8, 2.470, 0.80, Art::S),
-    (7, 0.494, 0.66, Art::D),
-    (5, 0.475, 0.60, Art::S),
-    (3, 0.475, 0.56, Art::S),
-    (8, 0.475, 0.62, Art::D),
-    (0, 0.475, 0.55, Art::S),
-    (1, 0.475, 0.60, Art::S),
-    (3, 0.494, 0.68, Art::S),
-    (5, 2.090, 0.85, Art::D),
-    (3, 0.522, 0.62, Art::D),
-    (1, 0.570, 0.52, Art::S),
-    (0, 0.617, 0.45, Art::S),
-    (-2, 2.470, 0.36, Art::D),
+/// Traumerei's opening phrase (Schumann, Kinderszenen No. 7, public domain), from the score:
+/// MIDI pitch and beats. Where a violinist changes bow ([`STROKES`]) an oboist tongues softly.
+const SCORE: [(f32, f32); 20] = [
+    (60.0, 1.0),
+    (65.0, 2.5),
+    (64.0, 0.5),
+    (65.0, 0.5),
+    (69.0, 0.5),
+    (72.0, 0.5),
+    (77.0, 2.5),
+    (76.0, 0.5),
+    (74.0, 0.5),
+    (72.0, 0.5),
+    (77.0, 0.5),
+    (69.0, 0.5),
+    (70.0, 0.5),
+    (72.0, 0.5),
+    (74.0, 0.5),
+    (69.0, 0.5),
+    (67.0, 0.5),
+    (69.0, 0.5),
+    (72.0, 0.5),
+    (67.0, 2.0),
 ];
+
+/// The notes that start a new slur group (the violin's bow changes).
+const STROKES: [usize; 10] = [0, 1, 2, 6, 7, 9, 11, 15, 17, 19];
+
+/// The phrase performed by the rules in [`expression`] (one four-bar arch over two two-bar
+/// ones, cantabile at 56), in semitones over A4 with its articulations: a breath attack to
+/// start, then `tongue` at each slur group's start and slurs between (`Art::S` throughout for
+/// a fully slurred line).
+fn line(tongue: Art) -> Vec<(i32, f32, f32, Art)> {
+    let written: Vec<Written> = SCORE
+        .iter()
+        .map(|&(midi, beats)| Written { midi, beats })
+        .collect();
+    let played = perform(
+        &written,
+        &[
+            Phrasing {
+                starts: &[0],
+                weight: 1.0,
+            },
+            Phrasing {
+                starts: &[0, 9],
+                weight: 0.5,
+            },
+        ],
+        &Style::cantabile(56.0),
+    );
+    SCORE
+        .iter()
+        .zip(&played)
+        .enumerate()
+        .map(|(i, (&(midi, _), p))| {
+            let art = if i == 0 {
+                Art::H
+            } else if STROKES.contains(&i) {
+                tongue
+            } else {
+                Art::S
+            };
+            (midi as i32 - 69, p.len, p.level, art)
+        })
+        .collect()
+}
 
 /// The flute articulation study: t, d and h twice each, then a slurred pair twice.
 const STUDY: [(i32, f32, f32, Art); 20] = [
@@ -236,7 +282,7 @@ fn flute_before(notes: &[Placed], p: &Player, t: f32) -> flute::Breath {
 // ---------------------------------------------------------------- after
 
 /// The sounding notes (rests left out) as a [`Line`] writes them, and which placed note each is.
-fn written(notes: &[Placed]) -> (Vec<Written>, Vec<Placed>) {
+fn written(notes: &[Placed]) -> (Vec<Blown>, Vec<Placed>) {
     let sounding: Vec<Placed> = notes
         .iter()
         .filter(|n| n.art != Art::Rest)
@@ -244,7 +290,7 @@ fn written(notes: &[Placed]) -> (Vec<Written>, Vec<Placed>) {
         .collect();
     let w = sounding
         .iter()
-        .map(|n| Written {
+        .map(|n| Blown {
             start: n.start,
             len: n.len,
             level: n.level,
@@ -267,7 +313,8 @@ fn reed_after(
     (rate, depth): (f32, f32),
     t: f32,
 ) -> (Breath, Mouth) {
-    let b = line.at(t);
+    let mut b = line.at(t);
+    b.mouth.inhale *= INHALE;
     let Some(k) = b.note else {
         return (Breath::default(), b.mouth);
     };
@@ -293,15 +340,19 @@ fn flute_after(
     p: &Player,
     t: f32,
 ) -> (flute::Breath, Mouth) {
-    let b = line.at(t);
+    let mut b = line.at(t);
+    b.mouth.inhale *= INHALE;
     let Some(k) = b.note else {
         return (flute::Breath::default(), b.mouth);
     };
     let n = sounding[k];
+    // A flautist blows a cantabile line fuller than the rules' levels: below about half
+    // pressure the flute is mostly breath.
+    let g = FLUTE_BREATH;
     let breath = flute::Breath {
         pitch_hz: n.hz * (b.cents / 1200.0).exp2(),
-        pressure: b.pressure,
-        jet_ratio: lips(n.level),
+        pressure: b.pressure * g,
+        jet_ratio: lips(n.level * g),
         vibrato_hz: 5.3,
         vibrato_depth: 0.08,
         tongue: 0.0,
@@ -578,24 +629,29 @@ fn main() -> std::io::Result<()> {
         .unwrap_or_else(|| "target/physmod".into())
         .into();
     std::fs::create_dir_all(&dir)?;
-    let notes = place(&LINE, 440.0);
+    let oboe_line = line(Art::D);
+    let notes = place(&oboe_line, 440.0);
     let player = Player::new(23);
     let (w, sounding) = written(&notes);
-    let line = Line::new(&w, 23);
+    let line_o = Line::new(&w, 23);
     let mut o = Oboe::default();
     let x = o.render_with(total(&notes), |t| {
-        reed_after(&notes, (&line, &sounding), &player, (5.2, 0.035), t)
+        reed_after(&notes, (&line_o, &sounding), &player, (5.2, 0.035), t)
     });
     onsets("traumerei oboe", &x, &notes);
     save(&dir, "traumerei-oboe-dry.wav", x)?;
 
-    let notes = place(&LINE, 880.0);
+    // The flute fully slurred, the fingers' air kept small: a singing line, no attack on
+    // every note.
+    let flute_line = line(Art::S);
+    let notes = place(&flute_line, 880.0);
     let player = Player::new(41);
     let (w, sounding) = written(&notes);
-    let line = Line::new(&w, 41);
+    let line_f = Line::new(&w, 41);
     let mut f = Flute::default();
+    f.voice.spec.finger_air = 0.1;
     let x = f.render_with(total(&notes), |t| {
-        flute_after(&notes, (&line, &sounding), &player, t)
+        flute_after(&notes, (&line_f, &sounding), &player, t)
     });
     onsets("traumerei flute", &x, &notes);
     save(&dir, "traumerei-flute-dry.wav", x)?;

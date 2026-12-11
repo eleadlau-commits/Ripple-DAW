@@ -1,21 +1,18 @@
 //! Traumerei's opening phrase on the violin, dry and with the room (built on the onset_strings
-//! example). Was: note starts, bow changes and releases on the bowed strings, dry: a D major phrase (a soft
-//! entry, détaché, a legato bow change, a slurred pair, a martelé accent, a lift and a second
-//! phrase) played by the bowing arm ([`Bowing`]) and a [`Player`]; the articulations one after
-//! another; and the phrase on a cello. Prints each note's onset numbers: noise-to-harmonic
-//! ratio over the first 20, 50, 100 and 200 ms, time to 90 % of the steady level, the largest
-//! pitch deviation in the first 100 ms, the tuning after 150 ms, and their spread.
-//! The "before" renders (`onset-violin-before.wav`, `onset-cello-before.wav`) were made from the
-//! same phrase and measures on round three's code (commit 4a16338: showcase's strokes through
-//! that [`Player`]); this example makes the "after" ones.
-//! `cargo run --release -p ripple-physmod --example onset_strings [folder]`.
+//! example). The notes come from the score; their levels and timing from the performance rules
+//! in [`expression`]; the bow is distributed over the strokes ([`distribute`]): each stroke has
+//! one bow's length to spend, so its speed follows from its length, and the sounding point and
+//! weight move to keep the level, the way a player plans a slow phrase. Prints the performed
+//! notes, each note's bow, and its onset numbers.
+//! `cargo run --release -p ripple-physmod --example traumerei_violin [folder]`.
 
 // Built on the onset example, which keeps helpers this piece does not use.
 #![allow(dead_code, unused_imports)]
 
 use ripple_physmod::body::Body;
 use ripple_physmod::bowed::Bowed;
-use ripple_physmod::bowing::{Articulation, BowNote, BowSpec, Bowing};
+use ripple_physmod::bowing::{distribute, Articulation, BowNote, BowSpec, Bowing};
+use ripple_physmod::expression::{perform, Phrasing, Style, Written};
 use ripple_physmod::human::Player;
 use ripple_physmod::section::{scaled_body, Kind};
 use ripple_physmod::{wav, Violin, SAMPLE_RATE};
@@ -64,30 +61,64 @@ const fn n(hz: f32, len: f32, level: f32, how: How, lift: bool) -> N {
 /// The rest after a lifted note, s.
 const REST: f32 = 0.6;
 
-/// The opening phrase of Schumann's Traumerei (Kinderszenen No. 7, public domain), from memory,
-/// with rubato written into the lengths: slightly pressed in the rising figures, held at the
-/// peaks, slowing into the cadence.
-const PHRASE: [N; 19] = [
-    n(261.63, 0.950, 0.30, How::Enter, false),
-    n(349.23, 1.995, 0.45, How::Legato, false),
-    n(329.63, 0.475, 0.42, How::Slur, false),
-    n(349.23, 0.456, 0.46, How::Slur, false),
-    n(440.00, 0.446, 0.52, How::Legato, false),
-    n(523.25, 0.446, 0.60, How::Slur, false),
-    n(698.46, 2.470, 0.80, How::Slur, false),
-    n(659.26, 0.494, 0.66, How::Legato, false),
-    n(587.33, 0.475, 0.60, How::Slur, false),
-    n(523.25, 0.475, 0.56, How::Slur, false),
-    n(698.46, 0.475, 0.62, How::Legato, false),
-    n(440.00, 0.475, 0.55, How::Slur, false),
-    n(466.16, 0.475, 0.60, How::Slur, false),
-    n(523.25, 0.494, 0.68, How::Slur, false),
-    n(587.33, 2.090, 0.85, How::Legato, false),
-    n(523.25, 0.522, 0.62, How::Legato, false),
-    n(466.16, 0.570, 0.52, How::Slur, false),
-    n(440.00, 0.617, 0.45, How::Slur, false),
-    n(392.00, 2.470, 0.36, How::Legato, true),
+/// The opening phrase of Schumann's Traumerei (Kinderszenen No. 7, public domain), from the
+/// score: MIDI pitch, beats, and the bowing (a fingering-free violin bowing of the piano
+/// line's slurs). The pickup C, the long F, the rise to the held F, the sequence through
+/// A-B flat-C-D, and the half close on G.
+const SCORE: [(f32, f32, How); 20] = [
+    (60.0, 1.0, How::Enter),
+    (65.0, 2.5, How::Legato),
+    (64.0, 0.5, How::Legato),
+    (65.0, 0.5, How::Slur),
+    (69.0, 0.5, How::Slur),
+    (72.0, 0.5, How::Slur),
+    (77.0, 2.5, How::Legato),
+    (76.0, 0.5, How::Legato),
+    (74.0, 0.5, How::Slur),
+    (72.0, 0.5, How::Legato),
+    (77.0, 0.5, How::Slur),
+    (69.0, 0.5, How::Legato),
+    (70.0, 0.5, How::Slur),
+    (72.0, 0.5, How::Slur),
+    (74.0, 0.5, How::Slur),
+    (69.0, 0.5, How::Legato),
+    (67.0, 0.5, How::Slur),
+    (69.0, 0.5, How::Legato),
+    (72.0, 0.5, How::Slur),
+    (67.0, 2.0, How::Legato),
 ];
+
+/// The phrase as performed by the rules in [`expression`]: the four bars as one arch, the
+/// two-bar halves as smaller ones, a cantabile style at 56 to the quarter.
+fn traumerei() -> Vec<N> {
+    let written: Vec<Written> = SCORE
+        .iter()
+        .map(|&(midi, beats, _)| Written { midi, beats })
+        .collect();
+    let played = perform(
+        &written,
+        &[
+            Phrasing {
+                starts: &[0],
+                weight: 1.0,
+            },
+            Phrasing {
+                starts: &[0, 9],
+                weight: 0.5,
+            },
+        ],
+        &Style::cantabile(56.0),
+    );
+    SCORE
+        .iter()
+        .zip(&played)
+        .enumerate()
+        .map(|(i, (&(midi, _, how), p))| {
+            let hz = 440.0 * ((midi - 69.0) / 12.0).exp2();
+            n(hz, p.len, p.level, how, i + 1 == SCORE.len())
+        })
+        .collect()
+}
 
 /// Each note's start, s.
 fn starts(part: &[N]) -> Vec<f32> {
@@ -377,14 +408,27 @@ fn bow_notes(part: &[N]) -> Vec<BowNote> {
                 How::Slur => Articulation::Slur,
             },
             lift: n.lift,
+            plan: None,
         })
         .collect()
 }
 
 /// Renders `part` dry through a [`Bowing`] arm and a [`Player`] on `string` into `body`.
 fn render_after(part: &[N], spec: BowSpec, mut string: Bowed, mut body: Body) -> Vec<f32> {
-    let notes = bow_notes(part);
-    Bowing::new(spec, 11).render(
+    let mut notes = bow_notes(part);
+    let arm = Bowing::new(spec, 11);
+    // The bow distributed over the strokes: bow speed from each stroke's length, the sounding
+    // point and weight following to keep the level.
+    distribute(&arm, &mut notes);
+    for (i, n) in notes.iter().enumerate() {
+        if let Some(p) = n.plan {
+            println!(
+                "  bow {i:2}: {:.3} m/s at {:.3} of the string, {:.2} N, lean {:+.2}",
+                p.speed, p.position, p.force, p.slope
+            );
+        }
+    }
+    arm.render(
         &notes,
         &Player::new(11),
         &mut string,
@@ -476,8 +520,15 @@ fn main() -> std::io::Result<()> {
         .unwrap_or_else(|| "target/physmod".into())
         .into();
     std::fs::create_dir_all(&dir)?;
-    let x = violin_after(&PHRASE);
-    report("traumerei violin", &PHRASE, &x);
+    let phrase = traumerei();
+    for (i, n) in phrase.iter().enumerate() {
+        println!(
+            "  note {i:2}: {:7.2} Hz {:5.2} s level {:.2}",
+            n.hz, n.len, n.level
+        );
+    }
+    let x = violin_after(&phrase);
+    report("traumerei violin", &phrase, &x);
     let (l, r) = with_room(&x);
     let path = dir.join("traumerei-violin-room.wav");
     wav::write_stereo(BufWriter::new(File::create(&path)?), &l, &r)?;

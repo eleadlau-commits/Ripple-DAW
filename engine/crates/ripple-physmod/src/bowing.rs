@@ -69,6 +69,87 @@ pub struct BowNote {
     pub level: f32,
     pub how: Articulation,
     pub lift: bool,
+    /// The bow as planned for this note ([`distribute`]): when set it replaces what `level`
+    /// alone would write.
+    pub plan: Option<Stroke>,
+}
+
+/// One note's bow as the player plans it: speed (m/s, at the note's middle), force (N) and
+/// place (share of the string from the bridge), and how the speed leans through the note
+/// (`slope`: the speed runs from `1 − slope/2` to `1 + slope/2` of `speed`, force with it, so a
+/// swell is made with the bow, the way players make it).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stroke {
+    pub speed: f32,
+    pub force: f32,
+    pub position: f32,
+    pub slope: f32,
+}
+
+/// Usable hair on a violin bow, m (about 65 cm of hair; players keep a little at each end).
+pub const BOW_LENGTH: f32 = 0.6;
+/// The slowest bow a player draws a steady tone with, m/s, and the nearest the bridge they go
+/// (share of the string) before the tone turns glassy.
+pub const SLOWEST: f32 = 0.04;
+pub const NEAREST: f32 = 0.045;
+
+/// The sounding point for a bow at `speed` to give the loudness the written bow (`written`
+/// speed at `written_place`) gives: the string's amplitude goes as speed over distance from the
+/// bridge (Cremer; Schelleng), so a slower bow moves towards the bridge by the same share. Not
+/// nearer than [`NEAREST`], and never further out than written.
+pub fn sounding_point(speed: f32, written: f32, written_place: f32) -> f32 {
+    (written_place * speed / written.max(1e-6)).clamp(NEAREST, written_place)
+}
+
+/// The force for a bow at `speed` and `place`, given the written force at the written speed
+/// and place: Schelleng's window runs from a force going as speed / place² (below it the
+/// string slips twice a period) to one going as speed / place (above it, raucous). Keeping the
+/// force at the same spot in the window (in log terms) scales it as speed / place^1.5.
+pub fn window_force(force: f32, (speed, place): (f32, f32), (ws, wp): (f32, f32)) -> f32 {
+    force * (speed / ws.max(1e-6)) * (wp / place.max(1e-6)).powf(1.5)
+}
+
+/// Plans the bow for `notes` the way a player distributes it: each stroke (a note and the
+/// notes slurred to it) has at most [`BOW_LENGTH`] of bow for its whole length, so long
+/// strokes are drawn slower than the level alone would ask, and the sounding point moves
+/// towards the bridge (and the weight follows Schelleng's window) to keep the loudness. Within
+/// a stroke the bow is shared by length and level. A long note leaning towards a louder (or
+/// softer) next note swells (or fades) with the bow's speed. Allocates nothing; writes each
+/// note's [`BowNote::plan`].
+pub fn distribute(bowing: &Bowing, notes: &mut [BowNote]) {
+    let mut k = 0;
+    while k < notes.len() {
+        let mut end = k + 1;
+        while end < notes.len() && notes[end].how == Articulation::Slur && !notes[end - 1].lift {
+            end += 1;
+        }
+        let used: f32 = notes[k..end]
+            .iter()
+            .map(|n| bowing.written(n.level).0 * n.len)
+            .sum();
+        let share = (BOW_LENGTH / used.max(1e-6)).min(1.0);
+        for i in k..end {
+            let (ws, wf, wp) = bowing.written(notes[i].level);
+            let speed = (ws * share).max(SLOWEST);
+            let place = sounding_point(speed, ws, wp);
+            let force = window_force(wf, (speed, place), (ws, wp));
+            // A long note swells into a louder next note, or fades into a softer one.
+            let next = notes.get(i + 1).filter(|_| !notes[i].lift);
+            let slope = match next {
+                Some(m) if notes[i].len > 0.8 => {
+                    (0.8 * (m.level - notes[i].level) / notes[i].level.max(0.1)).clamp(-0.5, 0.5)
+                }
+                _ => 0.0,
+            };
+            notes[i].plan = Some(Stroke {
+                speed,
+                force,
+                position: place,
+                slope,
+            });
+        }
+        k = end;
+    }
 }
 
 /// The instrument's bowing: what speed, force and place the levels mean.
@@ -247,8 +328,20 @@ impl Bowing {
         }
     }
 
+    /// The planned speed, force and place for `n` at `t`, or the written ones for its level.
+    fn bow_for(&self, n: &BowNote, t: f32) -> (f32, f32, f32) {
+        match n.plan {
+            Some(p) => {
+                let x = ((t - n.start) / n.len.max(1e-3)).clamp(0.0, 1.0);
+                let lean = 1.0 + p.slope * (smooth(x) - 0.5);
+                (p.speed * lean, p.force * lean, p.position)
+            }
+            None => self.written(n.level),
+        }
+    }
+
     /// The written speed, force and place for `level`.
-    fn written(&self, level: f32) -> (f32, f32, f32) {
+    pub fn written(&self, level: f32) -> (f32, f32, f32) {
         let l = level.clamp(0.0, 1.2);
         let s = self.spec;
         (
@@ -368,8 +461,8 @@ impl Bowing {
             if m.how == Articulation::Martele && before < hm.pinch {
                 let x = smooth((hm.pinch - before) / (0.6 * hm.pinch));
                 return Some(Gesture {
-                    bow_force: self.written(m.level).1 * hm.force * hm.bite * x,
-                    bow_position: (self.written(m.level).2 * hm.position).clamp(0.03, 0.25),
+                    bow_force: self.bow_for(m, m.start).1 * hm.force * hm.bite * x,
+                    bow_position: (self.bow_for(m, m.start).2 * hm.position).clamp(0.03, 0.25),
                     ..silent(hz)
                 });
             }
@@ -429,9 +522,9 @@ impl Bowing {
         let (mut v, mut f) = self.stroke_in(notes[k].how, &hk, t - notes[k].start);
         // A slurred note eases to its own level and dips the bow a little as the finger
         // moves.
-        let (ws, wf, wp) = self.written(n.level);
+        let (ws, wf, wp) = self.bow_for(&n, t);
         let (speed, force, place) = if i > k {
-            let (ps, pf, pp) = self.written(notes[i - 1].level);
+            let (ps, pf, pp) = self.bow_for(&notes[i - 1], notes[i - 1].start + notes[i - 1].len);
             let x = smooth(local / 0.06);
             let d = 1.0 - h.dip * bump(local, 2.0 * h.glide + 0.02);
             v *= d;
@@ -452,7 +545,7 @@ impl Bowing {
             f *= of;
             if m.how == Articulation::Martele && before < hn.pinch {
                 // The pinch: the weight moves to the coming note's bite on the stopped bow.
-                let target = self.written(m.level).1 * hn.force * hn.bite;
+                let target = self.bow_for(m, m.start).1 * hn.force * hn.bite;
                 let x = smooth((hn.pinch - before) / (0.6 * hn.pinch));
                 force = force * f + (target - force * f) * x;
                 f = 1.0;
@@ -555,6 +648,7 @@ mod tests {
             level: 0.5,
             how,
             lift,
+            plan: None,
         };
         [
             n(0.0, Articulation::Enter, false),
@@ -653,5 +747,52 @@ mod tests {
         let mid = b.gesture(&p, 1.0 + 0.5 * h.glide).pitch_hz;
         assert!(mid > 440.0 && mid < 660.0, "{mid}");
         assert_eq!(b.gesture(&p, 1.2).pitch_hz, 660.0);
+    }
+
+    #[test]
+    fn a_slower_bow_moves_to_the_bridge_and_keeps_the_window() {
+        // Half the speed: half the distance from the bridge, so speed over distance holds.
+        let place = sounding_point(0.1, 0.2, 0.1);
+        assert!((place - 0.05).abs() < 1e-6, "{place}");
+        assert_eq!(sounding_point(0.01, 0.2, 0.1), NEAREST);
+        assert_eq!(sounding_point(0.4, 0.2, 0.1), 0.1);
+        // Same spot in Schelleng's window: the force goes as speed / place^1.5.
+        let f = window_force(0.4, (0.1, 0.05), (0.2, 0.1));
+        assert!((f - 0.4 * 0.5 * 2f32.powf(1.5)).abs() < 1e-5, "{f}");
+    }
+
+    #[test]
+    fn long_strokes_get_a_slower_bow_short_ones_as_written() {
+        let arm = Bowing::new(BowSpec::violin(), 1);
+        let n = |start, len, how| BowNote {
+            pitch_hz: 440.0,
+            start,
+            len,
+            level: 0.8,
+            how,
+            lift: false,
+            plan: None,
+        };
+        let mut p = [
+            n(0.0, 0.5, Articulation::Enter),
+            n(0.5, 4.0, Articulation::Legato),
+            n(4.5, 2.0, Articulation::Legato),
+            n(6.5, 2.0, Articulation::Slur),
+        ];
+        distribute(&arm, &mut p);
+        let (ws, _, wp) = arm.written(0.8);
+        let plan = |i: usize| p[i].plan.unwrap();
+        assert!((plan(0).speed - ws).abs() < 1e-6);
+        assert!((plan(0).position - wp).abs() < 1e-6);
+        // Four seconds on one bow: at most a bow's length, nearer the bridge.
+        assert!(plan(1).speed * 4.0 <= BOW_LENGTH + 1e-4, "{:?}", plan(1));
+        assert!(plan(1).position < wp && plan(1).force > 0.0);
+        // The slurred pair shares one bow.
+        assert!((plan(2).speed + plan(3).speed) * 2.0 <= BOW_LENGTH + 1e-4);
+        // The long note swells into nothing louder: no lean.
+        assert_eq!(plan(1).slope, 0.0);
+        // The gesture follows the plan.
+        let g = arm.gesture(&p, 2.5);
+        assert!(g.bow_speed.abs() < 1.1 * plan(1).speed * arm.habits(1, p[1].how).speed);
     }
 }

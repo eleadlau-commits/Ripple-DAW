@@ -367,6 +367,7 @@ fn bow_notes(part: &[N]) -> Vec<BowNote> {
                 How::Slur => Articulation::Slur,
             },
             lift: n.lift,
+            plan: None,
         })
         .collect()
 }

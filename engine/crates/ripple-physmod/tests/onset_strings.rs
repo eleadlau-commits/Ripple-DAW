@@ -5,7 +5,7 @@
 
 use ripple_physmod::body::Body;
 use ripple_physmod::bowed::Bowed;
-use ripple_physmod::bowing::{Articulation, BowNote, BowSpec, Bowing};
+use ripple_physmod::bowing::{distribute, Articulation, BowNote, BowSpec, Bowing};
 use ripple_physmod::human::Player;
 use ripple_physmod::section::Rng;
 use ripple_physmod::{Violin, SAMPLE_RATE};
@@ -94,6 +94,7 @@ fn note(pitch_hz: f32, start: f32, len: f32, how: Articulation, lift: bool) -> B
         level: 0.6,
         how,
         lift,
+        plan: None,
     }
 }
 
@@ -262,10 +263,14 @@ fn random_parts_stay_finite_and_bounded() {
                 level: 1.2 * r.unit(),
                 how: if i == 0 { Articulation::Enter } else { how },
                 lift: r.unit() < 0.2,
+                plan: None,
             });
             t += len + if notes[i].lift { 0.2 * r.unit() } else { 0.0 };
         }
         let arm = Bowing::new(BowSpec::violin(), seed);
+        if seed % 2 == 1 {
+            distribute(&arm, &mut notes);
+        }
         let v = Violin::default();
         let (mut s, mut b) = (v.string, v.body);
         let x = arm.render(&notes, &Player::new(seed), &mut s, &mut b, t + 0.5);
@@ -286,6 +291,10 @@ fn playing_never_allocates() {
     slurred[2].how = Articulation::Slur;
     slurred[4].how = Articulation::Martele;
     let arm = Bowing::new(BowSpec::cello(), 2);
+    // Half the part with its bow planned, half from the levels.
+    let mut planned = slurred.clone();
+    distribute(&arm, &mut planned);
+    slurred[3..].copy_from_slice(&planned[3..]);
     let who = Player::new(2);
     let mut s = Bowed::new(ripple_physmod::section::Kind::Cello.string(), 62.0);
     let mut b = Body::violin();
