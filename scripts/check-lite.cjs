@@ -479,7 +479,15 @@ const shot = process.argv[3];
       eq8: { bands: [{ type: 'lowCut48', freq: 3000, on: true }] },
       redux: { bits: 1, rate: 2000 },
       saturator: { curve: 'fold', oversample: 4, drive: 20, output: -12 },
+      // Round two (devices2.js).
+      echo: { mix: 1, feedback: 0.7, output: -12 },
+      drumBuss: { drive: 1, driveType: 'hard', crunch: 0.8, output: -12 },
+      roar: { routing: 'serial', drive1: 30, shape1: 'fold', output: -12 },
+      shifter: { mode: 'pitch', pitch: -24, window: 100 },
+      vocoder: { carrier: 'noise', bands: 40 },
+      hybrid: { mix: 1, space: 'cathedral', decay: 4 },
     };
+    const round2 = ['echo', 'drumBuss', 'roar', 'shifter', 'vocoder', 'hybrid'];
     for (const [key, cls] of [['glue', 'glue'], ['limiter', 'limiter'], ['eq8', 'eq8'], ['redux', 'redux'], ['saturator', 'saturator']]) {
       await page.click('#devices .add-device-btn');
       await page.click(`#devices .add-device-menu [data-add="${key}"]`);
@@ -498,6 +506,53 @@ const shot = process.argv[3];
       if (shot && key === 'eq8') await page.screenshot({ path: shot.replace(/\.png$/, '-eq8.png') });
       await page.click(`#devices .device.${cls} .dev-remove`);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].chain.includes(k), key);
+    }
+    // Round two (free-chain kinds, devices2.js cards): each comes in from "+" as a device of its
+    // own, on and last, changes the sound, and goes again.
+    for (const key of round2) {
+      const cls = key.toLowerCase();
+      await page.click('#devices .add-device-btn');
+      await page.click(`#devices .add-device-menu [data-add="${key}"]`);
+      await page.waitForSelector(`#devices .device.${cls}`);
+      const id = await page.evaluate((k) => { const d = ripple.song.tracks()[0].devices.at(-1); return d.kind === k && d.on ? d.id : null; }, key);
+      assert.ok(id, `${key} on, last`);
+      await page.evaluate(async ([i, x]) => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Device', (w, r) => L.setDevice(w, r, 0, i, x));
+      }, [id, hard[key]]);
+      const level = await levelOf();
+      const change = 20 * Math.log10(level / plain);
+      assert.ok(Math.abs(change) > (key === 'shifter' ? 1 : 3), `${key} changes the level: ${plain} → ${level}`);
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${key}.png`) });
+      await page.click(`#devices .device.${cls} .dev-remove`);
+      await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
+    }
+    // A Vocoder's carrier track is its own sidechain: pick track 2 on its card, and the track's
+    // routes key it while the Vocoder names that sidechain in its numbers.
+    {
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="vocoder"]');
+      await page.waitForSelector('#devices .device.vocoder');
+      for (let i = 0; i < 2; i++) await page.click('#devices .device.vocoder [data-choice="carrier"]');
+      await page.waitForSelector('#devices .device.vocoder .carrier-track select');
+      await page.selectOption('#devices .device.vocoder .carrier-track select >> nth=0', { index: 1 });
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'vocoder')?.sidechain?.from?.[0] === 1, null, { timeout: 3000 });
+      const got = await page.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        const t = ripple.song.tracks()[0];
+        const k = L.sidechainsOf(t.devices).findIndex((d) => d.kind === 'vocoder');
+        const slots = new L.DeviceSlots();
+        const v = t.devices.find((d) => d.kind === 'vocoder');
+        const unit = L.devicesMessage(t.devices, slots).units.find((u) => u.slot === slots.slot(v.id));
+        return { k, keys: L.routeOf(t).keys[k], named: unit.floats.at(-1) };
+      });
+      assert.ok(got.k >= 0, 'the Vocoder takes one of the track sidechains');
+      assert.deepEqual(got.keys, [1, -1, -1], 'its sidechain hears track 2');
+      assert.equal(got.named, got.k + 1, 'and the Vocoder names it');
+      // A second source appears while there is room (summed into the carrier).
+      await page.waitForFunction(() => document.querySelectorAll('#devices .device.vocoder .carrier-track select').length === 2);
+      await page.click('#devices .device.vocoder .dev-remove');
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'vocoder'));
     }
     // EQ Eight's dots drag: a bell's gain follows the mouse.
     await page.click('#devices .add-device-btn');
@@ -803,6 +858,27 @@ const shot = process.argv[3];
     await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
     for (let i = 0; i < 6; i++) await page.keyboard.press('Control+z');
     await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+
+    // Drift and FM: track 6 picks each; held notes sound; a knob drag and a choice reach the
+    // engine; undo takes it back to an audio track.
+    for (const kind of ['drift', 'fm']) {
+      await page.click(`#devices .inst-choice[data-kind="${kind}"]`);
+      await page.waitForSelector(`#devices .device.${kind}`, { timeout: 5000 });
+      assert.equal(await page.evaluate(() => ripple.song.tracks()[5].instrumentKind), kind);
+      await page.waitForFunction(() => ripple.engine.synth2s?.get(5), null, { timeout: 5000 });
+      await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0.9); });
+      await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+      const path = kind === 'drift' ? 'osc1' : 'filter';
+      await page.click(`#devices .device.${kind} [data-choice="${path}"]`);
+      await page.waitForFunction(([k, p]) => ripple.song.tracks()[5][k][p] !== (k === 'drift' ? 'saw' : 'off'), [kind, path]);
+      await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
+      await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${kind}.png`) });
+      await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
+      for (let i = 0; i < 2; i++) await page.keyboard.press('Control+z');
+      await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+    }
+    assert.deepEqual(errors, [], 'no errors from Drift and FM');
 
     // Sampler zones: three samples dropped together map a key each from the root (C3) and each
     // key plays its own; a key outside them is silent. Then a loop's transients slice it into
@@ -1328,6 +1404,8 @@ const shot = process.argv[3];
     await page.waitForFunction(({ lane, s }) => ripple.session.state.get(lane)?.playing?.scene === s, { lane: drag.lane, s: sc[0] }, { timeout: 5000 });
     const twoBeats = await page.evaluate(() => Math.round(2 * (60 / ripple.song.tempo().bpm) * 48000));
     await page.waitForFunction((l) => !!ripple.session.state.get(l)?.queued, drag.lane, { timeout: 3000 });
+    // Read once the engine's status shows the first clip playing (a status can briefly lack it).
+    await page.waitForFunction(({ lane, s }) => ripple.session.state.get(lane)?.playing?.scene === s, { lane: drag.lane, s: sc[0] }, { timeout: 3000 });
     const firstPlay = await lanePlays(drag.lane);
     const waiting = await page.evaluate((l) => { const q = ripple.session.state.get(l).queued; return q && { scene: q.scene, at: q.at, auto: q.auto }; }, drag.lane);
     assert.deepEqual(waiting, { scene: sc[1], at: firstPlay.start + twoBeats, auto: true }, 'the follow action is sent ahead, for its frame');

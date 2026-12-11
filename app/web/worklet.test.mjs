@@ -210,6 +210,52 @@ assert.equal(t.dropped, 0);
   assert.ok(Math.abs(crushed / plain - 2) < 1e-3, `the 16th device ran: ${plain} → ${crushed}`);
 }
 
+// Round two: Echo, Drum Buss, Roar, Shifter, Vocoder and Hybrid Reverb each change a sine
+// (alone in the track's free chain, at their defaults, switched on) and keep it finite; off,
+// it's untouched. Then a Vocoder hears the carrier track it picks (its own sidechain).
+{
+  const L = await import('../../core/lite.js');
+  const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 2, clipsPerTrack: 2 } });
+  const len = 96000;
+  const sine = new Float32Array(len).map((_, i) => 0.4 * Math.sin((2 * Math.PI * 220 * i) / 48000) * (1 + 0.5 * Math.sin((2 * Math.PI * 3 * i) / 48000)));
+  q.port.onmessage({ data: { type: 'sample', ref: 1, left: sine, right: sine.slice() } });
+  const o = [[new Float32Array(128), new Float32Array(128)]];
+  for (let i = 0; i < 8; i++) q.process([], o);
+  const sid = q.port.posted.find((m) => m.type === 'sample' && m.ref === 1).id;
+  q.port.onmessage({ data: { type: 'clip', track: 0, clip: 1, sample: sid, start: 0, len } });
+  const slots = new L.DeviceSlots();
+  const run = (key, on, extra = {}) => {
+    const d = { ...L.DEVICE_KINDS[key].settings(null), ...extra, id: key, kind: key, on };
+    q.port.onmessage({ data: { type: 'devices', track: 0, ...L.devicesMessage([d], slots) } });
+    // Its sidechain's sources go with the track's routes (routeOf).
+    q.port.onmessage({ data: { type: 'route', track: 0, ...L.routeOf({ devices: [d] }) } });
+    q.port.onmessage({ data: { type: 'seek', frame: 0 } });
+    q.port.onmessage({ data: { type: 'play' } });
+    const out = new Float32Array(128 * 150);
+    for (let i = 0; i < 150; i++) { q.process([], o); out.set(o[0][0], i * 128); }
+    q.port.onmessage({ data: { type: 'stop' } });
+    for (let i = 0; i < 40; i++) q.process([], o);
+    return out;
+  };
+  for (const key of ['echo', 'drumBuss', 'roar', 'shifter', 'vocoder', 'hybrid']) {
+    const plain = run(key, false), shaped = run(key, true);
+    assert.ok(shaped.every(Number.isFinite), `${key}: finite`);
+    let diff = 0, ref = 0;
+    for (let i = 128 * 50; i < plain.length; i++) { diff += Math.abs(shaped[i] - plain[i]); ref += Math.abs(plain[i]); }
+    assert.ok(ref > 0, `${key}: the sine plays`);
+    assert.ok(diff / ref > 0.05, `${key} changes the sound: ${(diff / ref).toFixed(3)}`);
+  }
+  // A Vocoder with track 1 (silent) as its carrier is silent; with no carrier track it plays
+  // noise shaped by the sine.
+  const quiet = run('vocoder', true, { carrier: 'external', sidechain: { from: [1], pre: false }, mix: 1 });
+  // The same sidechain while the carrier is noise isn't heard: it takes no sidechain.
+  assert.deepEqual(L.routeOf({ devices: [{ ...L.DEVICE_KINDS.vocoder.settings(null), id: 'v', kind: 'vocoder', sidechain: { from: [1], pre: false } }] }).keys[0], [-1, -1, -1]);
+  const noisy = run('vocoder', true, { carrier: 'noise', mix: 1 });
+  const lvl = (x) => Math.sqrt(x.slice(128 * 50).reduce((a, v) => a + v * v, 0) / (x.length - 128 * 50));
+  assert.ok(lvl(quiet) < 1e-4, `the silent carrier: ${lvl(quiet)}`);
+  assert.ok(lvl(noisy) > 1e-3, `a noise carrier: ${lvl(noisy)}`);
+}
+
 // A tempo map: the metronome clicks where it says (120 bpm for a bar, then 60).
 {
   const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 4, clipsPerTrack: 4 } });

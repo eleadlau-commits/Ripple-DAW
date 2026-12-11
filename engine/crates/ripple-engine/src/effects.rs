@@ -266,7 +266,7 @@ impl Svf {
         }
     }
 
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         flush(&mut self.ic1);
         flush(&mut self.ic2);
     }

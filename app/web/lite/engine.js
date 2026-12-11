@@ -3,7 +3,7 @@
 // never waits for the page.
 
 import { createWarper } from './warp.js';
-import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables } from './mixwasm.js';
+import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats } from './mixwasm.js';
 import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES } from '../../../core/lite.js';
 
 // The master, in the device and automation messages and as an Audio From
@@ -180,6 +180,15 @@ export class EngineLink {
     if (!m.floats && !m.tables) return;
     this.wavetables.set(track, { floats: fk, tables: tk });
     this.send(m);
+  }
+  // A track's Drift ('drift', settings driftOf) or FM ('fm', fmOf) synth; sent when it changes.
+  synth2(track, kind, settings) {
+    const floats = kind === 'fm' ? fmFloats(settings) : driftFloats(settings);
+    const key = `${kind}:${floats.join(',')}`;
+    this.synth2s ||= new Map();
+    if (this.synth2s.get(track) === key) return;
+    this.synth2s.set(track, key);
+    this.send({ type: 'synth2', track, kind, floats });
   }
   // One Sampler zone (0..31): its sample and settings (zoneOf), or null for none.
   zone(track, zone, sample, settings) { this.sendSampled('zone', `${track}:${zone}`, { track, zone }, sample, settings); }

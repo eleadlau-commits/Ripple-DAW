@@ -10,6 +10,7 @@ import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 import { midiFxCards } from './midifx-ui.js';
 import { builtinFrame, userFrame, framesIn, BUILTIN_FRAMES } from './wavetables.js';
+import { soundCards, synthCards } from './devices2.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -111,7 +112,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       const key = `${t.lane}:${slot}`;
       const row = h('div', `plug-slot${open === key ? ' open' : ''}`);
       row.dataset.slot = slot;
-      const label = h('span', 'plug-name', p ? p.name : slot === -1 ? `Instrument: ${{ sampler: 'Sampler', drums: 'Drum Rack' }[t.instrumentKind] || 'built-in synth'}` : 'Empty');
+      const label = h('span', 'plug-name', p ? p.name : slot === -1 ? `Instrument: ${{ sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM' }[t.instrumentKind] || 'built-in synth'}` : 'Empty');
       const err = song.pluginErrors?.get(key);
       if (p) label.title = p.name;
       if (err) { label.classList.add('error'); label.title = err; }
@@ -327,6 +328,8 @@ export function createDevices({ root, song, engine, change, ui }) {
       if (t.instrumentKind === 'sampler') out.push(samplerDevice(t));
       else if (t.instrumentKind === 'drums') out.push(drumDevice(t));
       else if (t.instrumentKind === 'wavetable') out.push(wavetableDevice(t));
+      else if (t.instrumentKind === 'drift') out.push(synth2().driftDevice(t));
+      else if (t.instrumentKind === 'fm') out.push(synth2().fmDevice(t));
       else out.push(synthDevice(t));
     }
 
@@ -404,21 +407,23 @@ export function createDevices({ root, song, engine, change, ui }) {
     return box;
   }
 
-  // A compressor's or gate's own sidechain (its `sidechain` in devices[]): up to
+  // A compressor's, gate's or Vocoder's own sidechain (its `sidechain` in devices[]): up to
   // L.KEY_SOURCES tracks it listens to, summed, each picked in a select (one more appears while
-  // there is room), and whether it listens before their faders.
-  function sidechainSelect(t, d) {
+  // there is room), and whether it listens before their faders. A Vocoder hears it as its
+  // carrier (`carrier`: the first select's name and its empty choice).
+  function sidechainSelect(t, d, carrier = false) {
     const sc = d.sidechain || { from: [], pre: false };
     const withFrom = (from) => L.mapDevices(t.devices, (x) => (x.id === d.id ? { ...x, sidechain: { ...sc, from } } : x));
     const set = (from) => change('Sidechain', (w, r) => L.setDevice(w, r, t.lane, d.id, { sidechain: { ...sc, from } }));
-    const wrap = h('div', 'sc-sources');
+    const wrap = h('div', 'sc-sources' + (carrier ? ' carrier-track' : ''));
     const n = Math.min(sc.from.length + 1, L.KEY_SOURCES);
     for (let i = 0; i < n; i++) {
       const others = sc.from.filter((_, j) => j !== i);
       const fits = (lane) => L.canRoute(ui.tracks, t.lane, { devices: withFrom([...others.slice(0, i), lane, ...others.slice(i)]) });
-      const choices = [[null, i === 0 ? 'Itself' : 'None'], ...ui.tracks.filter((x) => x.lane !== t.lane && !others.includes(x.lane) && fits(x.lane)).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
-      const box = routeSelect(i === 0 ? 'Sidechain' : 'And', choices, sc.from[i] ?? null, (v) => set(v == null ? others : [...others.slice(0, i), v, ...others.slice(i)]));
-      box.title = i === 0 ? 'What it listens to: its own sound, or other tracks’ (ducking under a kick, say)' : 'Another track it listens to, summed with the others';
+      const choices = [[null, i === 0 && !carrier ? 'Itself' : 'None'], ...ui.tracks.filter((x) => x.lane !== t.lane && !others.includes(x.lane) && fits(x.lane)).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
+      const box = routeSelect(i > 0 ? 'And' : carrier ? 'Carrier track' : 'Sidechain', choices, sc.from[i] ?? null, (v) => set(v == null ? others : [...others.slice(0, i), v, ...others.slice(i)]));
+      box.title = i > 0 ? 'Another track it listens to, summed with the others'
+        : carrier ? 'The tracks whose sound this Vocoder shapes (each Vocoder picks its own)' : 'What it listens to: its own sound, or other tracks’ (ducking under a kick, say)';
       wrap.append(box);
     }
     if (sc.from.length) {
@@ -876,7 +881,12 @@ export function createDevices({ root, song, engine, change, ui }) {
     line(g, W, (x) => lfoAt(shape, 2 * x), y, on && amount > 0 ? '#c58cff' : '#5b6070');
   }
 
+  // Round two's cards (devices2.js), from this panel's pieces.
+  const kit2 = () => ({ h, device, fxKit, param, scope, grid, line, sidechainSelect, xOfFreq, engine, change, saveButton });
+  let synths2 = null;
+  const synth2 = () => (synths2 ||= synthCards(kit2()));
   const EFFECT_CARDS = {
+    ...soundCards(kit2()),
     autoFilter(x, live, commit) {
       const d = device('Auto Filter', 'autofilter', x.on, () => commit('Auto Filter on/off', 'on', !x.on));
       const curve = scope('filter-curve', 200, 72);
@@ -1556,7 +1566,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     box.title = 'What this track plays (Ctrl+Alt+I switches audio and instrument)';
     const vst = t.plugins.find((p) => p.slot === -1);
     const now = !t.instrument ? 'audio' : vst ? 'vst3' : t.instrumentKind;
-    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['vst3', 'VST3']];
+    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['drift', 'Drift'], ['fm', 'FM'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['vst3', 'VST3']];
     for (const [k, text] of choices) {
       const b = h('button', `inst-choice${now === k ? ' on' : ''}`, text);
       b.dataset.kind = k;
@@ -1577,7 +1587,7 @@ export function createDevices({ root, song, engine, change, ui }) {
           else render();
           return;
         }
-        const label = { audio: 'Audio track', synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable' }[k];
+        const label = { audio: 'Audio track', synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM' }[k];
         change(label, (w, r) => {
           if (vst) L.setPlugin(w, r, t.lane, -1, null);
           return L.setInstrument(w, r, t.lane, k === 'audio' ? null : k);

@@ -2,6 +2,14 @@
 //! 128-frame buffer with plenty of headroom. Ignored in debug builds, where timings mean nothing.
 
 use ripple_engine::bench;
+use std::sync::{Mutex, MutexGuard};
+
+/// The timing tests take turns: run side by side they would measure each other.
+static TURN: Mutex<()> = Mutex::new(());
+
+fn turn() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[test]
 #[cfg_attr(
@@ -9,6 +17,7 @@ use ripple_engine::bench;
     ignore = "timings need a release build: cargo test --release"
 )]
 fn thirty_two_tracks_at_128_frames_leave_headroom() {
+    let _turn = turn();
     let r = bench::run(32, 4, 128, 4000);
     println!(
         "{r:?} load {:.1}% worst {:.1}%",
@@ -31,6 +40,7 @@ fn thirty_two_tracks_at_128_frames_leave_headroom() {
     ignore = "timings need a release build: cargo test --release"
 )]
 fn thirty_two_tracks_with_effects_leave_headroom() {
+    let _turn = turn();
     // Every track with its EQ and compressor on and sending to the reverb and the delay.
     let r = bench::run_with(32, 4, 128, 4000, true);
     println!(
@@ -51,6 +61,7 @@ fn thirty_two_tracks_with_effects_leave_headroom() {
     ignore = "timings need a release build: cargo test --release"
 )]
 fn thirty_two_synth_tracks_leave_headroom() {
+    let _turn = turn();
     // 32 instrument tracks, each holding an 8-note chord on the built-in synth: 256 voices.
     let r = bench::run_synth(32, 8, 128, 2000);
     println!(
@@ -71,6 +82,7 @@ fn thirty_two_synth_tracks_leave_headroom() {
     ignore = "timings need a release build: cargo test --release"
 )]
 fn a_whole_mix_of_32_tracks_at_64_frames_leaves_headroom() {
+    let _turn = turn();
     // Groups, gates (some closed for long enough to go denormal if they could), saturators,
     // sidechained compressors, utilities, sends, the master glue and limiter.
     let r = bench::run_mix(32, 64, 2000);
@@ -92,6 +104,7 @@ fn a_whole_mix_of_32_tracks_at_64_frames_leaves_headroom() {
     ignore = "timings need a release build: cargo test --release"
 )]
 fn long_midi_clips_cost_the_same_late_in_a_song() {
+    let _turn = turn();
     let early = bench::run_long_midi(16, 4800, 32, 2000, 0.0);
     let late = bench::run_long_midi(16, 4800, 32, 2000, 590.0);
     println!("early {early:?}\nlate {late:?}");
@@ -110,6 +123,7 @@ fn long_midi_clips_cost_the_same_late_in_a_song() {
     ignore = "timings need a release build: cargo test --release"
 )]
 fn sixteen_drum_rack_tracks_with_busy_midi_leave_headroom() {
+    let _turn = turn();
     // 16 Drum Racks, three hits every 1/16 s each: 256 sample voices, stealing all the time.
     let r = bench::run_drums(16, 128, 2000);
     println!(
@@ -130,6 +144,7 @@ fn sixteen_drum_rack_tracks_with_busy_midi_leave_headroom() {
     ignore = "timings need a release build: cargo test --release"
 )]
 fn sixteen_tracks_of_auto_filter_chorus_and_multiband_leave_headroom() {
+    let _turn = turn();
     // Three of the heavier devices on every track (about 0.5% of the thread each track).
     let r = bench::run_modulation(16, 128, 2000, false);
     println!(
@@ -150,6 +165,7 @@ fn sixteen_tracks_of_auto_filter_chorus_and_multiband_leave_headroom() {
     ignore = "timings need a release build: cargo test --release"
 )]
 fn thirty_two_wavetable_tracks_leave_headroom() {
+    let _turn = turn();
     // 32 Wavetable tracks of 8 voices (two morphing oscillators, sub, ladder into band-pass,
     // modulated): 256 voices. Before the batched voice loop (M16) they took about a third of a
     // fast desktop core; after it under 20% there, and about 31% on CI's slower shared runners.
@@ -172,6 +188,7 @@ fn thirty_two_wavetable_tracks_leave_headroom() {
     ignore = "timings need a release build: cargo test --release"
 )]
 fn clip_envelopes_cost_little_more_than_plain_clips() {
+    let _turn = turn();
     // 128 clips with equal-power fades and gain and pan envelopes, against the same clips plain
     // (before M16 the envelopes made them about eight times dearer).
     let plain = bench::run_shaped_clips(64, 128, 2000, false);
@@ -183,4 +200,54 @@ fn clip_envelopes_cost_little_more_than_plain_clips() {
         shaped.mean_us,
         plain.mean_us
     );
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn sixteen_tracks_of_each_round_two_effect_leave_headroom() {
+    let _turn = turn();
+    // Echo, Drum Buss, Roar, Shifter, Vocoder and Hybrid Reverb, each on 16 tracks at once
+    // (bench::FX2_ROWS). The heaviest, the convolution reverb, takes about a quarter of a fast
+    // desktop core here.
+    for (which, name) in bench::FX2_ROWS.iter().enumerate() {
+        let r = best_of(3, || bench::run_fx2(16, 128, 600, which as u32));
+        println!("{name}: load {:.1}%", r.load() * 100.0);
+        assert!(
+            r.load() < 0.6,
+            "16 tracks of {name} use {:.1}% of the audio thread",
+            r.load() * 100.0
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn sixteen_drift_and_fm_tracks_leave_headroom() {
+    let _turn = turn();
+    // 16 tracks of 8 voices each: Drift about 12% of a fast desktop core, FM about 30%. The
+    // gates run side by side on shared CI machines: the quietest of three runs is the measure.
+    for fm in [false, true] {
+        let r = best_of(3, || bench::run_synth2(16, 8, 128, 600, fm));
+        let name = if fm { "FM" } else { "Drift" };
+        println!("{name}: load {:.1}%", r.load() * 100.0);
+        assert!(
+            r.load() < 0.75,
+            "16 {name} tracks use {:.1}% of the audio thread",
+            r.load() * 100.0
+        );
+    }
+}
+
+/// The run with the lowest load of `n` (other tests and machines only ever add time).
+fn best_of(n: usize, mut run: impl FnMut() -> bench::Report) -> bench::Report {
+    (0..n)
+        .map(|_| run())
+        .min_by(|a, b| a.load().total_cmp(&b.load()))
+        .expect("at least one run")
 }

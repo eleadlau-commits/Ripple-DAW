@@ -1,0 +1,719 @@
+//! Roar: multi-stage saturation. Up to three stages, each a shaper (nine curves, with drive and
+//! bias) and a filter after it, routed one of five ways: a single stage, three in series, three
+//! in parallel, mid and side (stage one on the mid, two on the side), or three bands (a stage
+//! each). The stages run oversampled (2x or 4x); a compressor follows them, and a feedback path
+//! (a delay, free or synced, through a band pass) sends the output back to the input.
+//!
+//! Sources (published descriptions; no code was copied):
+//! * oversampling is [`crate::inserts::Oversampler`]'s halfband filters (Crochiere & Rabiner,
+//!   "Multirate Digital Signal Processing", 1983);
+//! * the filters are the zero-delay-feedback SVF (Zavalishin, "The Art of VA Filter Design",
+//!   rev. 2.1.2, 2020, ch. 4; Simper, Cytomic 2013) tuned for the oversampled rate;
+//! * the folding curves are the usual sine and triangle wavefolders (e.g. Esqueda, Pöntynen,
+//!   Parker & Bilbao, "Virtual Analog Models of the Lockhart and Serge Wavefolders", Applied
+//!   Sciences 2017, for their character);
+//! * the bands are split by [`crate::effects::Crossover`] (4th-order Linkwitz-Riley).
+
+use crate::devices::{dc_block, fast_tanh};
+use crate::effects::{svf_g, svf_k, Clock, Crossover, FilterKind, Svf, SvfCoefs};
+use crate::fx::{db_to_gain, fast_db, fast_gain, gain_reduction};
+use crate::fx2::{flush, read_ring};
+use crate::inserts::{Oversampler, OS_BLOCK};
+use crate::SAMPLE_RATE;
+
+const FS: f32 = SAMPLE_RATE as f32;
+pub const ROAR_FLOATS: usize = 38;
+pub const STAGES: usize = 3;
+/// The feedback line, a power of two (1.36 s).
+const LINE: usize = 1 << 16;
+const DRY: usize = 64;
+/// The shortest feedback time, frames: never shorter than a chunk, so a chunk reads only what
+/// earlier chunks wrote.
+const FB_MIN: f32 = 96.0;
+
+/// The shaper's curves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shape {
+    #[default]
+    Soft,
+    Tube,
+    Diode,
+    Hard,
+    Fold,
+    TriFold,
+    Rectify,
+    Fractal,
+    Crush,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 9] = [
+        Shape::Soft,
+        Shape::Tube,
+        Shape::Diode,
+        Shape::Hard,
+        Shape::Fold,
+        Shape::TriFold,
+        Shape::Rectify,
+        Shape::Fractal,
+        Shape::Crush,
+    ];
+
+    pub fn from_index(i: u32) -> Shape {
+        Self::ALL.get(i as usize).copied().unwrap_or_default()
+    }
+
+    /// The curve at `x`: slope about 1 at 0 and bounded (within ±1.2) everywhere.
+    #[inline]
+    pub fn at(self, x: f32) -> f32 {
+        match self {
+            Shape::Soft => fast_tanh(x),
+            // Asymmetric: the negative half saturates earlier (even harmonics).
+            Shape::Tube => {
+                if x >= 0.0 {
+                    fast_tanh(x)
+                } else {
+                    fast_tanh(1.6 * x) / 1.6
+                }
+            }
+            Shape::Diode => {
+                if x >= 0.0 {
+                    1.0 - (-x.min(20.0)).exp()
+                } else {
+                    -0.35 * (1.0 - x.max(-20.0).exp())
+                }
+            }
+            Shape::Hard => x.clamp(-1.0, 1.0),
+            Shape::Fold => (x.clamp(-64.0, 64.0) * std::f32::consts::FRAC_PI_2).sin(),
+            Shape::TriFold => ((x.clamp(-64.0, 64.0) - 1.0).rem_euclid(4.0) - 2.0).abs() - 1.0,
+            Shape::Rectify => {
+                let t = fast_tanh(x);
+                0.7 * t.abs() + 0.3 * t
+            }
+            Shape::Fractal => {
+                let x = x.clamp(-64.0, 64.0);
+                0.6 * fast_tanh(x) + 0.2 * (2.2 * x).sin() + 0.06 * (9.1 * x).sin()
+            }
+            Shape::Crush => (fast_tanh(x) * 8.0).round() / 8.0,
+        }
+    }
+}
+
+/// One stage's settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stage {
+    pub on: bool,
+    pub shape: Shape,
+    pub drive_db: f32,
+    /// Added before the curve (-1..1): makes it lopsided.
+    pub bias: f32,
+    /// 0 off, then low pass, band pass, high pass, notch.
+    pub filter: u32,
+    pub freq: f32,
+    pub res: f32,
+    pub level_db: f32,
+}
+
+impl Default for Stage {
+    fn default() -> Self {
+        Self {
+            on: true,
+            shape: Shape::Soft,
+            drive_db: 12.0,
+            bias: 0.0,
+            filter: 0,
+            freq: 2000.0,
+            res: 0.3,
+            level_db: 0.0,
+        }
+    }
+}
+
+/// How the stages are wired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Routing {
+    #[default]
+    Single,
+    Serial,
+    Parallel,
+    MidSide,
+    Multiband,
+}
+
+impl Routing {
+    pub fn from_index(i: u32) -> Routing {
+        match i {
+            1 => Routing::Serial,
+            2 => Routing::Parallel,
+            3 => Routing::MidSide,
+            4 => Routing::Multiband,
+            _ => Routing::Single,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoarSettings {
+    pub on: bool,
+    pub routing: Routing,
+    pub input_db: f32,
+    /// 1, 2 or 4.
+    pub oversample: u32,
+    pub stages: [Stage; STAGES],
+    /// Feedback 0..1, its time (ms, or `fb_beats` of the tempo when synced) and band pass (Hz).
+    pub fb_amount: f32,
+    pub fb_ms: f32,
+    pub fb_sync: bool,
+    pub fb_beats: f32,
+    pub fb_freq: f32,
+    /// The band splits (Multiband), Hz.
+    pub low: f32,
+    pub high: f32,
+    /// The compressor after the stages, 0..1.
+    pub comp: f32,
+    pub output_db: f32,
+    pub mix: f32,
+}
+
+impl Default for RoarSettings {
+    fn default() -> Self {
+        Self {
+            on: false,
+            routing: Routing::Single,
+            input_db: 0.0,
+            oversample: 2,
+            stages: [
+                Stage::default(),
+                Stage {
+                    shape: Shape::Tube,
+                    drive_db: 6.0,
+                    ..Stage::default()
+                },
+                Stage {
+                    shape: Shape::Fold,
+                    drive_db: 3.0,
+                    ..Stage::default()
+                },
+            ],
+            fb_amount: 0.0,
+            fb_ms: 50.0,
+            fb_sync: false,
+            fb_beats: 0.25,
+            fb_freq: 1000.0,
+            low: 200.0,
+            high: 2500.0,
+            comp: 0.0,
+            output_db: 0.0,
+            mix: 1.0,
+        }
+    }
+}
+
+impl RoarSettings {
+    /// on, routing (single serial parallel mid/side multiband), input (dB), oversampling, then
+    /// per stage (3): on, shape, drive (dB), bias, filter (off lp bp hp notch), freq, res,
+    /// level (dB); then feedback amount, time (ms), sync, beats, freq; low and high splits;
+    /// compressor; output (dB); mix.
+    pub fn from_floats(v: &[f32]) -> Option<Self> {
+        if v.len() < ROAR_FLOATS {
+            return None;
+        }
+        let b = |i: usize| v[i] != 0.0;
+        let stage = |o: usize| Stage {
+            on: b(o),
+            shape: Shape::from_index(v[o + 1].max(0.0) as u32),
+            drive_db: v[o + 2].clamp(-12.0, 48.0),
+            bias: v[o + 3].clamp(-1.0, 1.0),
+            filter: (v[o + 4].max(0.0) as u32).min(4),
+            freq: v[o + 5].clamp(20.0, 20_000.0),
+            res: v[o + 6].clamp(0.0, 1.0),
+            level_db: v[o + 7].clamp(-36.0, 12.0),
+        };
+        Some(Self {
+            on: b(0),
+            routing: Routing::from_index(v[1].max(0.0) as u32),
+            input_db: v[2].clamp(-24.0, 24.0),
+            oversample: match v[3] as u32 {
+                0 | 1 => 1,
+                2 | 3 => 2,
+                _ => 4,
+            },
+            stages: [stage(4), stage(12), stage(20)],
+            fb_amount: v[28].clamp(0.0, 1.0),
+            fb_ms: v[29].clamp(2.0, 1000.0),
+            fb_sync: b(30),
+            fb_beats: v[31].clamp(1.0 / 64.0, 2.0),
+            fb_freq: v[32].clamp(20.0, 20_000.0),
+            low: v[33].clamp(30.0, 2000.0),
+            high: v[34].clamp(400.0, 16_000.0),
+            comp: v[35].clamp(0.0, 1.0),
+            output_db: v[36].clamp(-36.0, 12.0),
+            mix: v[37].clamp(0.0, 1.0),
+        })
+    }
+
+    /// The stages a lane runs in series: Serial all three; every other wiring one.
+    fn serial(&self) -> bool {
+        self.routing == Routing::Serial
+    }
+
+    /// The feedback time, frames.
+    pub fn fb_frames(&self, frames_per_beat: f64) -> f32 {
+        let f = if self.fb_sync {
+            (self.fb_beats as f64 * frames_per_beat) as f32
+        } else {
+            self.fb_ms * 0.001 * FS
+        };
+        f.clamp(FB_MIN, (LINE - 8) as f32)
+    }
+}
+
+/// A stage's numbers for a block, at the rate it runs at.
+#[derive(Debug, Clone, Copy)]
+struct StageRun {
+    on: bool,
+    shape: Shape,
+    drive: f32,
+    bias: f32,
+    kind: Option<FilterKind>,
+    coefs: SvfCoefs,
+    level: f32,
+}
+
+impl StageRun {
+    fn new(s: &Stage, factor: u32) -> Self {
+        let kind = match s.filter {
+            1 => Some(FilterKind::LowPass),
+            2 => Some(FilterKind::BandPass),
+            3 => Some(FilterKind::HighPass),
+            4 => Some(FilterKind::Notch),
+            _ => None,
+        };
+        let rate = FS * factor as f32;
+        let g = (std::f32::consts::PI * s.freq.clamp(10.0, 0.45 * rate) / rate).tan();
+        let drive = db_to_gain(s.drive_db);
+        Self {
+            on: s.on,
+            shape: s.shape,
+            drive,
+            bias: s.bias * 0.5,
+            kind,
+            coefs: SvfCoefs::new(g, svf_k(s.res)),
+            // A driven curve is louder: bring it back towards the input's level.
+            level: db_to_gain(s.level_db) / drive.sqrt().max(1.0),
+        }
+    }
+}
+
+/// One lane's stage states: a filter and a DC blocker per stage.
+#[derive(Debug, Clone, Copy, Default)]
+struct Lane {
+    svf: [Svf; STAGES],
+    dc: [[f32; 2]; STAGES],
+}
+
+impl Lane {
+    #[inline]
+    fn stage(&mut self, k: usize, r: &StageRun, x: f32) -> f32 {
+        let y = r.shape.at(x * r.drive + r.bias);
+        let y = dc_block(&mut self.dc[k], y);
+        let y = match r.kind {
+            Some(kind) => self.svf[k].tick(&r.coefs, kind, y),
+            None => y,
+        };
+        y * r.level
+    }
+
+    fn flush(&mut self) {
+        for s in &mut self.svf {
+            s.flush();
+        }
+        for z in self.dc.iter_mut().flatten() {
+            flush(z);
+        }
+    }
+}
+
+/// The feedback lines: made on the control side the first time Roar is on.
+#[derive(Debug, Clone)]
+pub struct RoarLines {
+    line: [Vec<f32>; 2],
+}
+
+impl Default for RoarLines {
+    fn default() -> Self {
+        Self {
+            line: [vec![0.0; LINE], vec![0.0; LINE]],
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Roar {
+    s: RoarSettings,
+    mem: Option<Box<RoarLines>>,
+    os: [Oversampler; 6],
+    lanes: [Lane; 6],
+    xo: Crossover,
+    dry: [crate::fx2::Floats<DRY>; 2],
+    dry_pos: usize,
+    write: usize,
+    fb_svf: [Svf; 2],
+    comp_env: f32,
+    /// Gains in use: input, wet, dry.
+    gains: [f32; 3],
+}
+
+impl Roar {
+    pub fn on(&self) -> bool {
+        self.s.on
+    }
+
+    fn factor(&self) -> u32 {
+        self.s.oversample
+    }
+
+    pub fn latency(&self) -> usize {
+        if self.s.on {
+            Oversampler::latency(self.factor())
+        } else {
+            0
+        }
+    }
+
+    fn gains(s: &RoarSettings) -> [f32; 3] {
+        let out = db_to_gain(s.output_db);
+        [db_to_gain(s.input_db), s.mix * out, (1.0 - s.mix) * out]
+    }
+
+    pub fn set(&mut self, s: &RoarSettings) {
+        let fresh = (s.on && !self.s.on) || s.oversample != self.s.oversample;
+        if fresh {
+            self.os = Default::default();
+            self.lanes = Default::default();
+            self.dry = Default::default();
+            self.gains = Self::gains(s);
+        }
+        let snap = fresh || s.routing != self.s.routing;
+        self.s = *s;
+        self.xo.set(s.low, s.high, snap);
+    }
+
+    pub fn give(&mut self, mem: Box<RoarLines>) -> Option<Box<RoarLines>> {
+        self.mem.replace(mem)
+    }
+
+    pub fn tail(&self, frames_per_beat: f64) -> u64 {
+        if !self.s.on {
+            return 0;
+        }
+        let short = SAMPLE_RATE as u64 / 5;
+        if self.s.fb_amount > 0.0 {
+            crate::echo::echo_tail(self.s.fb_amount, self.s.fb_frames(frames_per_beat)) + short
+        } else {
+            short
+        }
+    }
+
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32], clock: &Clock) {
+        if !self.s.on {
+            return;
+        }
+        let s = self.s;
+        let n = left.len();
+        let factor = self.factor();
+        let late = Oversampler::latency(factor);
+        let runs: [StageRun; STAGES] = std::array::from_fn(|k| StageRun::new(&s.stages[k], factor));
+        let to = Self::gains(&s);
+        let from = self.gains;
+        let fb_frames = s.fb_frames(clock.frames_per_beat);
+        let fb_coefs = SvfCoefs::new(svf_g(s.fb_freq), svf_k(0.5));
+        let fb_amount = if self.mem.is_some() { s.fb_amount } else { 0.0 };
+        let comp_threshold = -6.0 - 24.0 * s.comp;
+        let comp_ratio = 1.0 + 7.0 * s.comp;
+        let (comp_a, comp_r) = (crate::fx2::one_pole(300.0), crate::fx2::one_pole(5.0));
+        let serial = s.serial();
+        let parallel_count = runs.iter().filter(|r| r.on).count().max(1) as f32;
+        let mut i0 = 0;
+        while i0 < n {
+            let m = (n - i0).min(OS_BLOCK);
+            let mut x = [[0.0f32; OS_BLOCK]; 2];
+            let mut dry = [[0.0f32; OS_BLOCK]; 2];
+            for i in 0..m {
+                let t = (i0 + i + 1) as f32 / n as f32;
+                let gin = from[0] + (to[0] - from[0]) * t;
+                let (l, r) = (left[i0 + i], right[i0 + i]);
+                let mut fb = [0.0f32; 2];
+                if let (Some(mem), true) = (&self.mem, fb_amount > 0.0) {
+                    let w = (self.write + i) & (LINE - 1);
+                    fb = [
+                        read_ring(&mem.line[0], w, fb_frames),
+                        read_ring(&mem.line[1], w, fb_frames),
+                    ];
+                }
+                x[0][i] = l * gin + fb[0];
+                x[1][i] = r * gin + fb[1];
+                // The dry sound, held back as long as the oversampling holds the wet.
+                let p = (self.dry_pos + i) & (DRY - 1);
+                self.dry[0].0[p] = l;
+                self.dry[1].0[p] = r;
+                let q = (p + DRY - late) & (DRY - 1);
+                dry[0][i] = self.dry[0].0[q];
+                dry[1][i] = self.dry[1].0[q];
+            }
+            self.dry_pos = (self.dry_pos + m) & (DRY - 1);
+            // Into lanes.
+            let mut lanes = [[0.0f32; OS_BLOCK]; 6];
+            let count = match s.routing {
+                Routing::MidSide => {
+                    for i in 0..m {
+                        lanes[0][i] = 0.5 * (x[0][i] + x[1][i]);
+                        lanes[1][i] = 0.5 * (x[0][i] - x[1][i]);
+                    }
+                    2
+                }
+                Routing::Multiband => {
+                    let mut bands = [[[0.0f32; 64]; 2]; 3];
+                    self.xo.split(&x[0][..m], &x[1][..m], &mut bands);
+                    for (b, band) in bands.iter().enumerate() {
+                        for c in 0..2 {
+                            lanes[2 * b + c][..m].copy_from_slice(&band[c][..m]);
+                        }
+                    }
+                    6
+                }
+                _ => {
+                    lanes[0][..m].copy_from_slice(&x[0][..m]);
+                    lanes[1][..m].copy_from_slice(&x[1][..m]);
+                    2
+                }
+            };
+            for (li, lane_buf) in lanes.iter_mut().enumerate().take(count) {
+                let lane = &mut self.lanes[li];
+                let routing = s.routing;
+                let mut run = |b: &mut [f32]| match routing {
+                    Routing::Single => {
+                        for v in b.iter_mut() {
+                            *v = lane.stage(0, &runs[0], *v);
+                        }
+                    }
+                    Routing::Parallel => {
+                        for v in b.iter_mut() {
+                            let x = *v;
+                            let mut sum = 0.0;
+                            for (k, r) in runs.iter().enumerate() {
+                                if r.on {
+                                    sum += lane.stage(k, r, x);
+                                }
+                            }
+                            *v = sum / parallel_count;
+                        }
+                    }
+                    Routing::MidSide | Routing::Multiband => {
+                        let k = if routing == Routing::MidSide {
+                            li
+                        } else {
+                            li / 2
+                        };
+                        if runs[k].on {
+                            for v in b.iter_mut() {
+                                *v = lane.stage(k, &runs[k], *v);
+                            }
+                        }
+                    }
+                    Routing::Serial => {
+                        debug_assert!(serial);
+                        for v in b.iter_mut() {
+                            let mut x = *v;
+                            for (k, r) in runs.iter().enumerate() {
+                                if r.on {
+                                    x = lane.stage(k, r, x);
+                                }
+                            }
+                            *v = x;
+                        }
+                    }
+                };
+                if factor > 1 {
+                    self.os[li].run(factor, &mut lane_buf[..m], run);
+                } else {
+                    run(&mut lane_buf[..m]);
+                }
+            }
+            // Back to left and right.
+            for i in 0..m {
+                let (mut l, mut r) = match s.routing {
+                    Routing::MidSide => (lanes[0][i] + lanes[1][i], lanes[0][i] - lanes[1][i]),
+                    Routing::Multiband => (
+                        lanes[0][i] + lanes[2][i] + lanes[4][i],
+                        lanes[1][i] + lanes[3][i] + lanes[5][i],
+                    ),
+                    _ => (lanes[0][i], lanes[1][i]),
+                };
+                if s.comp > 0.0 {
+                    let peak = l.abs().max(r.abs());
+                    let a = if peak > self.comp_env { comp_a } else { comp_r };
+                    self.comp_env += a * (peak - self.comp_env);
+                    let red = gain_reduction(
+                        fast_db(self.comp_env.max(1e-6)),
+                        comp_threshold,
+                        comp_ratio,
+                        6.0,
+                    );
+                    let g = fast_gain(red * (1.0 - 0.5 * s.comp));
+                    l *= g;
+                    r *= g;
+                }
+                if let (Some(mem), true) = (&mut self.mem, fb_amount > 0.0) {
+                    let w = (self.write + i) & (LINE - 1);
+                    for (c, v) in [l, r].into_iter().enumerate() {
+                        let band = self.fb_svf[c].tick(&fb_coefs, FilterKind::BandPass, v);
+                        mem.line[c][w] = crate::effects::soft_clip(band * fb_amount * 1.2);
+                    }
+                }
+                let t = (i0 + i + 1) as f32 / n as f32;
+                let wet = from[1] + (to[1] - from[1]) * t;
+                let dg = from[2] + (to[2] - from[2]) * t;
+                left[i0 + i] = l * wet + dry[0][i] * dg;
+                right[i0 + i] = r * wet + dry[1][i] * dg;
+            }
+            self.write = (self.write + m) & (LINE - 1);
+            i0 += m;
+        }
+        self.gains = to;
+        for lane in &mut self.lanes {
+            lane.flush();
+        }
+        for f in &mut self.fb_svf {
+            f.flush();
+        }
+        flush(&mut self.comp_env);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(s: RoarSettings, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut d = Roar::default();
+        d.give(Box::default());
+        d.set(&s);
+        let (mut l, mut r) = (x.to_vec(), x.to_vec());
+        for (a, b) in l.chunks_mut(100).zip(r.chunks_mut(100)) {
+            d.process(a, b, &Clock::STOPPED);
+        }
+        assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
+        (l, r)
+    }
+
+    fn sine(f: f32, amp: f32, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| amp * (std::f32::consts::TAU * f * i as f32 / FS).sin())
+            .collect()
+    }
+
+    fn energy(x: &[f32], f: f32) -> f32 {
+        let w = std::f32::consts::TAU * f / FS;
+        let (mut s1, mut s2) = (0.0f32, 0.0f32);
+        for v in x {
+            let s0 = v + 2.0 * w.cos() * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        (s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2) / x.len() as f32
+    }
+
+    #[test]
+    fn every_shape_is_bounded_and_near_unity_slope_at_zero() {
+        for shape in Shape::ALL {
+            for i in -2000..=2000 {
+                let x = i as f32 * 0.05;
+                assert!(shape.at(x).abs() <= 1.21, "{shape:?} at {x}");
+            }
+            if shape != Shape::Crush {
+                let slope = (shape.at(0.01) - shape.at(-0.01)) / 0.02;
+                assert!(slope > 0.25 && slope < 1.7, "{shape:?} slope {slope}");
+            }
+        }
+    }
+
+    #[test]
+    fn stages_add_harmonics_in_every_routing() {
+        let x = sine(441.0, 0.5, 24_000);
+        for routing in 0..5 {
+            let s = RoarSettings {
+                on: true,
+                routing: Routing::from_index(routing),
+                ..Default::default()
+            };
+            let (l, _) = run(s, &x);
+            let tail = &l[4000..];
+            let third = energy(tail, 1323.0);
+            assert!(third > 1e-5, "routing {routing}: third harmonic {third}");
+        }
+    }
+
+    #[test]
+    fn oversampling_cuts_aliasing() {
+        // A hard clip of 9 kHz: its 3rd harmonic (27 kHz) folds to 21 kHz and 5th (45 kHz) to
+        // 3 kHz at 48 kHz; oversampled, far less comes back at 3 kHz.
+        let x = sine(9000.0, 0.8, 24_000);
+        let stage = Stage {
+            shape: Shape::Hard,
+            drive_db: 18.0,
+            ..Stage::default()
+        };
+        let mk = |oversample| RoarSettings {
+            on: true,
+            oversample,
+            stages: [stage; 3],
+            ..Default::default()
+        };
+        let (plain, _) = run(mk(1), &x);
+        let (four, _) = run(mk(4), &x);
+        let alias = |y: &[f32]| energy(&y[4000..], 3000.0);
+        assert!(
+            alias(&four) < 0.05 * alias(&plain),
+            "{} {}",
+            alias(&four),
+            alias(&plain)
+        );
+    }
+
+    #[test]
+    fn feedback_rings_on_and_settings_read() {
+        let mut x = vec![0.0f32; 48_000];
+        x[0] = 0.9;
+        let (dry_tail, _) = run(
+            RoarSettings {
+                on: true,
+                ..Default::default()
+            },
+            &x,
+        );
+        let (fb_tail, _) = run(
+            RoarSettings {
+                on: true,
+                fb_amount: 0.9,
+                fb_ms: 20.0,
+                ..Default::default()
+            },
+            &x,
+        );
+        let late = |y: &[f32]| y[2000..6000].iter().map(|v| v * v).sum::<f32>();
+        assert!(late(&fb_tail) > 100.0 * late(&dry_tail).max(1e-12));
+        let mut v = [0.0f32; ROAR_FLOATS];
+        v[0] = 1.0;
+        v[1] = 3.0;
+        v[3] = 4.0;
+        v[13] = 4.0; // stage 2's shape
+        let s = RoarSettings::from_floats(&v).unwrap();
+        assert_eq!(s.routing, Routing::MidSide);
+        assert_eq!(s.oversample, 4);
+        assert_eq!(s.stages[1].shape, Shape::Fold);
+        let mut r = Roar::default();
+        r.set(&s);
+        assert_eq!(r.latency(), Oversampler::latency(4));
+    }
+}

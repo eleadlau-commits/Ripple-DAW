@@ -642,6 +642,8 @@ export class Song {
         const ids = [];
         for (const o of t.wavetable.osc) ids.push(o.table === 'user' && o.media ? (await this.wavetableMedia(o.media))?.sample ?? null : null);
         this.engine.wavetable(t.lane, t.wavetable, ids);
+      } else if (t.instrument && (t.instrumentKind === 'drift' || t.instrumentKind === 'fm')) {
+        this.engine.synth2(t.lane, t.instrumentKind, t[t.instrumentKind]);
       }
       const laneMidi = midi.filter((c) => c.lane === t.lane);
       // Clip envelopes saved under a device's old key move the device that key names now.
@@ -990,7 +992,7 @@ export class Song {
       const { c: _, start: at, ...rest } = e;
       clips.push({ track: c.lane, sample: index.get(k), start: at, ...rest, lane: c.lane, id: c.id });
     }
-    const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
+    const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, drift: t.drift, fm: t.fm, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
     // The Sampler's and the pads' samples, by their index in `samples`.
     const samplers = [], pads = [], wavetables = [], zones = [];
     for (const t of this.tracks()) {

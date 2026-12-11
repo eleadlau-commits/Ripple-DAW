@@ -1676,3 +1676,227 @@ pub fn run_taps(tracks: usize, block: usize, blocks: usize, tapped: bool) -> Rep
     warm_up(&mut engine, &mut left, &mut right);
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
+
+// ---- Effects round two and instruments round three (crate::fx2, drift.rs, fm.rs) ----
+
+/// What [`run_fx2`] puts on every track, by `which`.
+pub const FX2_ROWS: [&str; 9] = [
+    "Echo (wow, flutter, reverb in the loop, ducking)",
+    "Drum Buss (comp, hard drive, crunch, transients, boom, damp)",
+    "Roar (3 stages in series, 2x)",
+    "Roar (multiband, 4x, feedback)",
+    "Shifter (pitch, +7 semitones)",
+    "Shifter (frequency, wide, feedback)",
+    "Vocoder (40 bands, noise carrier, unvoiced)",
+    "Hybrid Reverb (2.5 s hall, convolution)",
+    "Hybrid Reverb (2.5 s hall, half convolution, half algorithmic)",
+];
+
+/// One round-two effect on every track over noise, in its free chain (`which` indexes
+/// [`FX2_ROWS`]).
+pub fn run_fx2(tracks: usize, block: usize, blocks: usize, which: u32) -> Report {
+    use crate::fx2;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 8 + 16,
+        record_buffer: 4096,
+        max_latency: 256,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let frames = SAMPLE_RATE as usize * 10;
+    let mut x: u32 = 0x9e37_79b9;
+    let mut noise = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x as f32 / u32::MAX as f32) * 0.8 - 0.4
+    };
+    let sample = Arc::new(Sample::new(
+        (0..frames).map(|_| noise()).collect(),
+        (0..frames).map(|_| noise()).collect(),
+    ));
+    let effect = match which {
+        0 => fx2::echo_floats(&crate::echo::EchoSettings {
+            on: true,
+            wow: 0.5,
+            flutter: 0.5,
+            reverb: 0.5,
+            reverb_loop: true,
+            duck: 0.5,
+            feedback: 0.7,
+            ..Default::default()
+        })
+        .to_vec(),
+        1 => fx2::drum_buss_floats(&crate::drumbuss::DrumBussSettings {
+            on: true,
+            drive: 0.6,
+            drive_type: 2,
+            crunch: 0.5,
+            transients: 0.5,
+            boom: 0.6,
+            damp: 9000.0,
+            ..Default::default()
+        })
+        .to_vec(),
+        2 | 3 => fx2::roar_floats(&crate::roar::RoarSettings {
+            on: true,
+            routing: if which == 2 {
+                crate::roar::Routing::Serial
+            } else {
+                crate::roar::Routing::Multiband
+            },
+            oversample: if which == 2 { 2 } else { 4 },
+            fb_amount: if which == 3 { 0.5 } else { 0.0 },
+            ..Default::default()
+        })
+        .to_vec(),
+        4 | 5 => fx2::shifter_floats(&crate::shifter::ShifterSettings {
+            on: true,
+            mode: if which == 4 {
+                crate::shifter::ShiftMode::Pitch
+            } else {
+                crate::shifter::ShiftMode::Frequency
+            },
+            wide: true,
+            feedback: 0.3,
+            ..Default::default()
+        })
+        .to_vec(),
+        6 => fx2::vocoder_floats(
+            &crate::vocoder::VocoderSettings {
+                on: true,
+                bands: 40,
+                unvoiced: 0.5,
+                ..Default::default()
+            },
+            None,
+        )
+        .to_vec(),
+        _ => fx2::hybrid_floats(&crate::hybrid::HybridSettings {
+            on: true,
+            decay: 2.5,
+            blend: if which == 8 { 0.5 } else { 0.0 },
+            mix: 0.5,
+            ..Default::default()
+        })
+        .to_vec(),
+    };
+    let code = [
+        fx2::ECHO,
+        fx2::DRUM_BUSS,
+        fx2::ROAR,
+        fx2::ROAR,
+        fx2::SHIFTER,
+        fx2::SHIFTER,
+        fx2::VOCODER,
+        fx2::HYBRID,
+        fx2::HYBRID,
+    ][(which as usize).min(8)];
+    for t in 0..tracks {
+        let clip = Clip::whole(1, 0, sample.clone());
+        ctl.send(Command::AddClip { track: t, clip }).unwrap();
+        let device = ctl.device(code, true, &effect);
+        ctl.send(Command::SetDevice {
+            track: t,
+            slot: 0,
+            device,
+        })
+        .unwrap();
+        ctl.send(Command::SetDeviceOrder {
+            track: t,
+            order: crate::chain::Order::new(&[0]),
+        })
+        .unwrap();
+        // Let the queue drain now and then (what it lets go of goes back).
+        let mut l = vec![0.0; block];
+        let mut r = vec![0.0; block];
+        engine.process(&mut l, &mut r);
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// Drift (`fm` false: saw and pulse, the ladder, drift, the LFO on the cutoff) or FM (`fm`
+/// true: algorithm 1, feedback, the filter on) tracks each holding `voices` notes.
+pub fn run_synth2(tracks: usize, voices: usize, block: usize, blocks: usize, fm: bool) -> Report {
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 6 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    for t in 0..tracks {
+        let notes = (0..voices)
+            .map(|i| Note {
+                start: 0,
+                len: SAMPLE_RATE as u64 * 600,
+                pitch: 36 + (i * 5 % 48) as u8,
+                velocity: 0.8,
+            })
+            .collect();
+        ctl.send(Command::SetInstrument {
+            track: t,
+            synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        let kind = if fm {
+            crate::sampler::Kind::Fm
+        } else {
+            crate::sampler::Kind::Drift
+        };
+        ctl.send(Command::SetInstrumentKind { track: t, kind })
+            .unwrap();
+        if fm {
+            let mut s = crate::fm::FmSettings {
+                feedback: 0.4,
+                filter: 1,
+                ..Default::default()
+            };
+            s.ops[2].level = 0.4;
+            s.ops[3].level = 0.3;
+            ctl.send(Command::SetFm {
+                track: t,
+                settings: Box::new(s),
+            })
+            .unwrap();
+        } else {
+            ctl.send(Command::SetDrift {
+                track: t,
+                settings: Box::new(crate::drift::DriftSettings {
+                    osc1: 4,
+                    shape: 0.4,
+                    ladder: true,
+                    drift: 0.5,
+                    lfo_amount: 0.3,
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        }
+        ctl.send(Command::AddMidiClip {
+            track: t,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: SAMPLE_RATE as u64 * 600,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}

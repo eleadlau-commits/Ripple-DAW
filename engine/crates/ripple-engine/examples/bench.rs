@@ -8,6 +8,12 @@ fn main() {
         "{:>7} {:>6} {:>10} {:>10} {:>8} {:>8}",
         "tracks", "block", "mean us", "worst us", "load", "worst"
     );
+    // `-- round2`: only the round-two effects' and round-three instruments' rows.
+    let only_round2 = std::env::args().nth(1).as_deref() == Some("round2");
+    round2();
+    if only_round2 {
+        return;
+    }
     for effects in [false, true] {
         println!(
             "{}",
@@ -228,6 +234,23 @@ fn report(effects: bool) {
                 r.load() * 100.0,
                 r.worst_load() * 100.0
             );
+        }
+    }
+}
+
+/// Effects round two and instruments round three, 64 tracks.
+fn round2() {
+    for (which, what) in bench::FX2_ROWS.iter().enumerate() {
+        println!("tracks each with a {what}:");
+        print(bench::run_fx2(64, 128, 1000, which as u32));
+    }
+    for (fm, what) in [
+        (false, "Drift (pulse, ladder, drift, LFO)"),
+        (true, "FM (4 operators, feedback, filter)"),
+    ] {
+        println!("instrument tracks, {what}, 8 voices each:");
+        for &tracks in &[32, 64] {
+            print(bench::run_synth2(tracks, 8, 128, 1000, fm));
         }
     }
 }

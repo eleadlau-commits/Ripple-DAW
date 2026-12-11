@@ -886,6 +886,14 @@ pub enum Msg {
         #[serde(default)]
         tables: Option<Vec<WavetableSource>>,
     },
+    /// A track's Drift (`kind` "drift") or FM ("fm") synth: its settings as numbers
+    /// (mixwasm.js `driftFloats` / `fmFloats`, `DriftSettings::from_floats` /
+    /// `FmSettings::from_floats`'s order).
+    Synth2 {
+        track: usize,
+        kind: String,
+        floats: Vec<f32>,
+    },
     /// One Sampler zone (0..32), as `sampler`.
     Zone {
         track: usize,
@@ -1695,6 +1703,8 @@ impl Backend {
                         Some("sampler") => Kind::Sampler,
                         Some("drums") => Kind::Drums,
                         Some("wavetable") => Kind::Wavetable,
+                        Some("drift") => Kind::Drift,
+                        Some("fm") => Kind::Fm,
                         _ => Kind::Synth,
                     };
                     self.send(Command::SetInstrumentKind { track, kind });
@@ -1716,6 +1726,21 @@ impl Backend {
                     self.send(Command::SetSamplerSample { track, sample });
                 }
             }
+            Msg::Synth2 {
+                track,
+                kind,
+                floats,
+            } => match kind.as_str() {
+                "drift" => self.send(Command::SetDrift {
+                    track,
+                    settings: Box::new(ripple_engine::drift::DriftSettings::from_floats(&floats)),
+                }),
+                "fm" => self.send(Command::SetFm {
+                    track,
+                    settings: Box::new(ripple_engine::fm::FmSettings::from_floats(&floats)),
+                }),
+                _ => {}
+            },
             Msg::Zone {
                 track,
                 zone,

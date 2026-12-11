@@ -36,6 +36,34 @@ commercial product. Each is also credited in a comment where it is used.
 | Loop crossfade (blending the end of the loop with the material one loop length earlier) | The standard equal-gain loop crossfade that sampler manuals and texts describe (for example C. Roads, *The Computer Music Tutorial*, MIT Press, 1996, "Sampling") |
 | Slicing by transients | Ripple's own onset detector (`stretch::transients`) |
 
+## Round two devices (`engine/crates/ripple-engine/src/echo.rs`, `drumbuss.rs`, `roar.rs`, `shifter.rs`, `vocoder.rs`, `convolution.rs`, `hybrid.rs`, `drift.rs`, `fm.rs`, `fx2.rs`)
+
+| What | Source |
+|---|---|
+| Echo's read heads (4-point, 3rd-order Hermite interpolation; also the Roar feedback line) | Olli Niemitalo, "Polynomial Interpolators for High-Quality Resampling of Oversampled Audio", 2001 |
+| Echo's and Roar's loop filters (zero-delay-feedback state-variable filter) | Andrew Simper (Cytomic), "Linear Trapezoidal Integrated SVF", 2013; Zavalishin, *The Art of VA Filter Design*, ch. 4 |
+| Echo's in-loop reverb (four-line feedback delay network, Householder matrix, Schroeder allpasses) | J.-M. Jot and A. Chaigne, "Digital delay networks for designing artificial reverberators", AES 90th Convention, 1991; M. R. Schroeder, "Natural sounding artificial reverberation", JAES 10(3), 1962 |
+| Echo's wow and flutter figures | V. Välimäki, S. Bilbao, J. O. Smith, J. S. Abel, J. Pakarinen and D. Berners, "Virtual analog effects", in U. Zölzer (ed.), *DAFX*, 2nd ed. (Wiley, 2011), section 12.4 |
+| Drum Buss drive with antiderivative anti-aliasing | Parker, Zavalishin and Le Bivic, DAFx-16, 2016 (as above) |
+| Drum Buss transient shaper (fast against slow envelope) | J. D. Reiss and A. McPherson, *Audio Effects: Theory, Implementation and Application* (CRC, 2014), ch. 6 |
+| Drum Buss Boom (two-pole resonator, radius from T60) | J. O. Smith, *Introduction to Digital Filters* (CCRMA, 2007), "The Two-Pole Resonator" |
+| Roar's wavefolders | F. Esqueda, H. Pöntynen, J. D. Parker and S. Bilbao, "Virtual Analog Models of the Lockhart and Serge Wavefolders", Applied Sciences 7(12), 2017 (their character; the curves here are plain sine and triangle folds) |
+| Roar's oversampling and band split | Crochiere and Rabiner (as above); the existing 4th-order Linkwitz-Riley crossover (`effects::Crossover`) |
+| Shifter, pitch mode (two Hann grains, each spliced where the waveform matches best) | W. Verhelst and M. Roelands, "An overlap-add technique based on waveform similarity (WSOLA) for high quality time-scale modification of speech", ICASSP 1993; E. Moulines and F. Charpentier, "Pitch-synchronous waveform processing techniques for text-to-speech synthesis using diphones", Speech Communication 9, 1990 |
+| Shifter, frequency mode (Hilbert transformer: two chains of four 2nd-order allpasses; the coefficients are Niemitalo's published values) | Olli Niemitalo, "Hilbert transform", yehar.com, 2001 (published for free use) |
+| Vocoder (channel vocoder) | H. Dudley, "The Vocoder", Bell Labs Record 18, 1939; U. Zölzer (ed.), *DAFX*, 2nd ed., section 8.3 |
+| Vocoder band passes | Robert Bristow-Johnson's cookbook (as above), Q from bandwidth in octaves |
+| Band-limited saw and pulse (Vocoder carrier, Drift) | V. Välimäki and A. Huovilainen, "Antialiasing oscillators in subtractive synthesis", IEEE Signal Processing Magazine 24(2), 2007 (polyBLEP) |
+| Noise (Echo hiss, Vocoder, Hybrid's responses, Drift's drift) | G. Marsaglia, "Xorshift RNGs", Journal of Statistical Software 8(14), 2003 |
+| Partitioned convolution with no extra delay (non-uniform partition) | W. G. Gardner, "Efficient convolution without input-output delay", JAES 43(3), 1995; G. García, "Optimal filter partition for efficient convolution with short input/output delay", AES 113th Convention, 2002 |
+| Uniformly partitioned overlap-save with a frequency-domain delay line | F. Wefers, *Partitioned convolution algorithms for real-time auralization*, PhD thesis, RWTH Aachen, 2015, ch. 5 |
+| Two real channels in one complex FFT; the FFT itself (iterative radix-2/radix-4 Cooley-Tukey) | A. V. Oppenheim and R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed. (Pearson, 2010); J. O. Smith, *Mathematics of the DFT* (CCRMA, 2007) |
+| Hybrid Reverb's synthetic impulse responses (early taps, three-band decaying noise tail) | J. A. Moorer, "About this reverberation business", Computer Music Journal 3(2), 1979; J.-M. Jot, "An analysis/synthesis approach to real-time artificial reverberation", ICASSP 1992; V. Välimäki, J. D. Parker, L. Savioja, J. O. Smith and J. S. Abel, "Fifty years of artificial reverberation", IEEE TASLP 20(5), 2012 |
+| Drift's filters (TPT state-variable and ladder) | Zavalishin, *The Art of VA Filter Design*, ch. 4 and 5 (the existing `wavetable.rs` filters) |
+| Drift's oscillator and filter drift (low-passed noise on pitch and cutoff) | W. Pirkle, *Designing Software Synthesizer Plug-Ins in C++*, 2nd ed. (Focal, 2021), the analog-modelling chapters |
+| FM synthesis (phase modulation of sines) | J. Chowning, "The synthesis of complex audio spectra by means of frequency modulation", JAES 21(7), 1973 |
+| FM's algorithms and operator feedback (averaging the last two outputs) | The published four-operator algorithm charts of Yamaha's DX/TX instruments (1-8) and the DX7's documented feedback; three more common wirings |
+
 ## Other published methods
 
 

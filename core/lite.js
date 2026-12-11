@@ -47,7 +47,7 @@
 //                'sign' | 'offset' (relative encoders: two's complement, sign-magnitude,
 //                binary offset)
 //   track        instrument?: the built-in synth's settings (an instrument track)
-//   track        instrumentKind?: 'sampler' | 'drums' | 'wavetable' (absent: the synth) plays an instrument
+//   track        instrumentKind?: 'sampler' | 'drums' | 'wavetable' | 'drift' | 'fm' (absent: the synth) plays an instrument
 //                track's notes; sampler?: { media, name, root, transpose, fine, start, end, loop,
 //                loopStart, loopEnd, oneShot, amp, velocity, filter, cutoff, resonance, filterEnv,
 //                filterAmp, gain, pan, loopXfade, zones } (positions 0..1 of the sample; zones:
@@ -61,6 +61,10 @@
 //                key, drive (dB) }], parallel, env: [3 × adsr] (1: volume), lfo: [2 × { shape,
 //                rate }], mods: [8 × { source (MOD_SOURCES), dest (MOD_DESTS), amount -1..1 }],
 //                velocity, gain }
+//   track        drift?: the Drift synth (instrumentKind 'drift'), driftOf; fm?: the FM synth
+//                (instrumentKind 'fm'), fmOf: { algorithm, ops: [4 × { ratio, fine, fixed, freq,
+//                level, amp, velocity }], feedback, filter, cutoff, resonance, filterEnv,
+//                filterAmp, lfoRate, vibrato, glide, gain }
 //   track        plugins?: [{ slot, path, cid, name, instrument, state }] VST3 plug-ins (desktop
 //                app): slot -1 plays the notes in place of the synth, 0..3 are effects in order;
 //                state is the plug-in's own settings, base64
@@ -732,7 +736,8 @@ export function autoText(key, v) {
   if (a.unit === ':1') return `${v.toFixed(1)}:1`;
   if (a.unit === 'beats') return `${+v.toFixed(3)} beats`;
   if (/^macro\d$/.test(a.field)) return `${Math.round(v * 100)}%`;
-  if (['mix', 'depth', 'amount', 'lfoAmount', 'feedback', 'envAmount', 'size', 'damp', 'resonance', 'chance', 'gate', 'low', 'high', 'random'].includes(a.field)) return `${Math.round(v * 100)}%`;
+  if (a.unit === 'st') return `${v > 0 ? '+' : ''}${v.toFixed(1)} st`;
+  if (['mix', 'depth', 'amount', 'lfoAmount', 'feedback', 'envAmount', 'size', 'damp', 'resonance', 'chance', 'gate', 'low', 'high', 'random', 'wow', 'reverb', 'drive', 'crunch', 'boom', 'blend', 'transients'].includes(a.field)) return `${Math.round(v * 100)}%`;
   if (a.field === 'width') return `${Math.round(v * 100)}%`;
   return v.toFixed(2);
 }
@@ -1026,6 +1031,158 @@ export function multibandOf(x) {
   return out;
 }
 
+// ---- Round two devices: Echo, Drum Buss, Roar, Shifter, Vocoder, Hybrid Reverb ----
+// (engine echo.rs, drumbuss.rs, roar.rs, shifter.rs, vocoder.rs, hybrid.rs; mixwasm.js turns
+// each into the numbers its from_floats reads.) Every one starts off, at its defaults.
+
+export const ECHO_MODES = ['stereo', 'pingPong', 'midSide'];
+export function echoOf(x) {
+  return {
+    on: !!x?.on,
+    sync: x?.sync !== false,
+    beatsL: clamp(num(x?.beatsL, 0.75), 1 / 64, 8),
+    beatsR: clamp(num(x?.beatsR, 0.75), 1 / 64, 8),
+    timeL: clamp(num(x?.timeL, 375), 1, 5000),
+    timeR: clamp(num(x?.timeR, 375), 1, 5000),
+    link: x?.link !== false,
+    feedback: clamp(num(x?.feedback, 0.45), 0, 1.1),
+    input: clamp(num(x?.input, 0), -24, 24),
+    mode: pick(ECHO_MODES, x?.mode, 'stereo'),
+    highPass: clamp(num(x?.highPass, 80), 20, 4000),
+    lowPass: clamp(num(x?.lowPass, 8000), 200, 20000),
+    resonance: clamp(num(x?.resonance, 0.1), 0, 1),
+    wow: clamp(num(x?.wow, 0.15), 0, 1),
+    flutter: clamp(num(x?.flutter, 0.1), 0, 1),
+    rate: clamp(num(x?.rate, 0.6), 0.05, 10),
+    noise: clamp(num(x?.noise, 0), 0, 1),
+    reverb: clamp(num(x?.reverb, 0), 0, 1),
+    decay: clamp(num(x?.decay, 0.5), 0, 1),
+    reverbLoop: !!x?.reverbLoop,
+    duck: clamp(num(x?.duck, 0), 0, 1),
+    duckRelease: clamp(num(x?.duckRelease, 250), 10, 3000),
+    width: clamp(num(x?.width, 1), 0, 2),
+    mix: clamp(num(x?.mix, 0.35), 0, 1),
+    output: clamp(num(x?.output, 0), -36, 12),
+  };
+}
+
+export const DRUM_BUSS_DRIVES = ['soft', 'medium', 'hard'];
+export function drumBussOf(x) {
+  return {
+    on: !!x?.on,
+    trim: clamp(num(x?.trim, 0), -36, 12),
+    comp: x?.comp !== false,
+    drive: clamp(num(x?.drive, 0.2), 0, 1),
+    driveType: pick(DRUM_BUSS_DRIVES, x?.driveType, 'soft'),
+    crunch: clamp(num(x?.crunch, 0), 0, 1),
+    damp: clamp(num(x?.damp, 20000), 500, 20000),
+    transients: clamp(num(x?.transients, 0), -1, 1),
+    boom: clamp(num(x?.boom, 0), 0, 1),
+    boomFreq: clamp(num(x?.boomFreq, 55), 30, 120),
+    boomDecay: clamp(num(x?.boomDecay, 0.4), 0, 1),
+    mix: clamp(num(x?.mix, 1), 0, 1),
+    output: clamp(num(x?.output, 0), -36, 12),
+  };
+}
+
+// Roar: three shaping stages (each `<setting><1..3>`), wired by `routing`, with feedback.
+export const ROAR_ROUTINGS = ['single', 'serial', 'parallel', 'midSide', 'multiband'];
+export const ROAR_SHAPES = ['soft', 'tube', 'diode', 'hard', 'fold', 'triFold', 'rectify', 'fractal', 'crush'];
+export const ROAR_FILTERS = ['off', 'lowpass', 'bandpass', 'highpass', 'notch'];
+const ROAR_STAGES = [{ shape: 'soft', drive: 12 }, { shape: 'tube', drive: 6 }, { shape: 'fold', drive: 3 }];
+export function roarOf(x) {
+  const out = {
+    on: !!x?.on,
+    routing: pick(ROAR_ROUTINGS, x?.routing, 'single'),
+    input: clamp(num(x?.input, 0), -24, 24),
+    oversample: pick([1, 2, 4], num(x?.oversample, 2), 2),
+  };
+  ROAR_STAGES.forEach((d, i) => {
+    const n = i + 1;
+    out[`on${n}`] = x?.[`on${n}`] !== false;
+    out[`shape${n}`] = pick(ROAR_SHAPES, x?.[`shape${n}`], d.shape);
+    out[`drive${n}`] = clamp(num(x?.[`drive${n}`], d.drive), -12, 48);
+    out[`bias${n}`] = clamp(num(x?.[`bias${n}`], 0), -1, 1);
+    out[`filter${n}`] = pick(ROAR_FILTERS, x?.[`filter${n}`], 'off');
+    out[`freq${n}`] = clamp(num(x?.[`freq${n}`], 2000), 20, 20000);
+    out[`res${n}`] = clamp(num(x?.[`res${n}`], 0.3), 0, 1);
+    out[`level${n}`] = clamp(num(x?.[`level${n}`], 0), -36, 12);
+  });
+  return Object.assign(out, {
+    feedback: clamp(num(x?.feedback, 0), 0, 1),
+    fbTime: clamp(num(x?.fbTime, 50), 2, 1000),
+    fbSync: !!x?.fbSync,
+    fbBeats: clamp(num(x?.fbBeats, 0.25), 1 / 64, 2),
+    fbFreq: clamp(num(x?.fbFreq, 1000), 20, 20000),
+    lowFreq: clamp(num(x?.lowFreq, 200), 30, 2000),
+    highFreq: clamp(num(x?.highFreq, 2500), 400, 16000),
+    comp: clamp(num(x?.comp, 0), 0, 1),
+    output: clamp(num(x?.output, 0), -36, 12),
+    mix: clamp(num(x?.mix, 1), 0, 1),
+  });
+}
+
+export const SHIFTER_MODES = ['pitch', 'frequency', 'ring'];
+export function shifterOf(x) {
+  return {
+    on: !!x?.on,
+    mode: pick(SHIFTER_MODES, x?.mode, 'pitch'),
+    pitch: clamp(num(x?.pitch, 7), -24, 24),
+    fine: clamp(num(x?.fine, 0), -50, 50),
+    window: clamp(num(x?.window, 50), 10, 100),
+    freq: clamp(num(x?.freq, 100), -5000, 5000),
+    wide: !!x?.wide,
+    feedback: clamp(num(x?.feedback, 0), 0, 0.95),
+    lfoAmount: clamp(num(x?.lfoAmount, 0), 0, 1),
+    lfoRate: clamp(num(x?.lfoRate, 0.5), 0.01, 20),
+    mix: clamp(num(x?.mix, 1), 0, 1),
+  };
+}
+
+// Vocoder: the track's sound (the modulator) shapes a carrier: noise, a saw at `pitch` (MIDI
+// note), other tracks (its `sidechain` in devices[], as a compressor's) or itself.
+export const VOCODER_CARRIERS = ['noise', 'saw', 'external', 'modulator'];
+export function vocoderOf(x) {
+  return {
+    on: !!x?.on,
+    carrier: pick(VOCODER_CARRIERS, x?.carrier, 'noise'),
+    bands: clamp(Math.round(num(x?.bands, 20)), 8, 40),
+    low: clamp(num(x?.low, 80), 20, 2000),
+    high: clamp(num(x?.high, 12000), 1000, 18000),
+    bandwidth: clamp(num(x?.bandwidth, 1), 0.25, 3),
+    formant: clamp(num(x?.formant, 0), -12, 12),
+    attack: clamp(num(x?.attack, 3), 0.1, 300),
+    release: clamp(num(x?.release, 80), 1, 3000),
+    pitch: clamp(num(x?.pitch, 48), 12, 108),
+    unvoiced: clamp(num(x?.unvoiced, 0), 0, 1),
+    depth: clamp(num(x?.depth, 1), 0, 1),
+    mix: clamp(num(x?.mix, 1), 0, 1),
+    output: clamp(num(x?.output, 0), -36, 24),
+  };
+}
+
+// Hybrid Reverb: a convolution reverb (its impulse response made from `space`, `decay`, `size`
+// and `damp`) blended with the algorithmic Reverb (`blend` 1: all algorithmic).
+export const HYBRID_KINDS = ['hall', 'room', 'plate', 'chamber', 'cathedral', 'gated'];
+export function hybridOf(x) {
+  return {
+    on: !!x?.on,
+    space: pick(HYBRID_KINDS, x?.space, 'hall'),
+    decay: clamp(num(x?.decay, 2.5), 0.2, 6),
+    size: clamp(num(x?.size, 0.6), 0, 1),
+    damp: clamp(num(x?.damp, 0.4), 0, 1),
+    predelay: clamp(num(x?.predelay, 10), 0, 300),
+    width: clamp(num(x?.width, 1), 0, 1.5),
+    lowCut: clamp(num(x?.lowCut, 80), 20, 2000),
+    highCut: clamp(num(x?.highCut, 16000), 1000, 20000),
+    blend: clamp(num(x?.blend, 0), 0, 1),
+    mix: clamp(num(x?.mix, 0.3), 0, 1),
+    output: clamp(num(x?.output, 0), -36, 12),
+  };
+}
+
+// ---- End of round two devices ----
+
 // The settings maker for each built-in device a track holds (by its key); `wet`: a return's.
 export const DEVICE_SETTINGS = {
   eq: (x) => eqOf(x), comp: (x) => compOf(x), saturator: (x) => saturatorOf(x), gate: (x) => gateOf(x), utility: (x) => utilityOf(x),
@@ -1172,9 +1329,90 @@ export function wavetableOf(x) {
   };
 }
 
+// ---- Round two instruments: Drift and FM (engine drift.rs, fm.rs) ----
+
+// Drift: two oscillators (the first with a Shape control), noise, a high pass and a 12 or 24 dB
+// low pass that wander a little per voice, two envelopes, an LFO and one modulation slot.
+export const DRIFT_WAVES = ['sine', 'triangle', 'shark', 'saw', 'pulse', 'saturated'];
+export const DRIFT_WAVES2 = ['sine', 'triangle', 'saw', 'square'];
+export const DRIFT_LFO_SHAPES = ['sine', 'triangle', 'saw', 'square', 'random'];
+export const DRIFT_LFO_DESTS = ['pitch', 'cutoff', 'shape', 'amp'];
+export const DRIFT_MOD_SOURCES = ['env2', 'lfo', 'velocity', 'modwheel', 'pressure'];
+export const DRIFT_MOD_DESTS = ['pitch', 'cutoff', 'shape', 'osc2', 'amp'];
+export const DRIFT_MODES = ['poly', 'mono', 'stereo'];
+export function driftOf(x) {
+  const oct = (v) => clamp(Math.round(num(v, 0)), -3, 3);
+  return {
+    osc1: pick(DRIFT_WAVES, x?.osc1, 'saw'),
+    shape: clamp(num(x?.shape, 0), 0, 1),
+    oct1: oct(x?.oct1),
+    osc2: pick(DRIFT_WAVES2, x?.osc2, 'saw'),
+    oct2: oct(x?.oct2),
+    detune: clamp(num(x?.detune, 0.07), -12, 12),
+    level1: clamp(num(x?.level1, 0.8), 0, 1),
+    level2: clamp(num(x?.level2, 0.5), 0, 1),
+    noise: clamp(num(x?.noise, 0), 0, 1),
+    cutoff: clamp(num(x?.cutoff, 2400), 20, 20000),
+    resonance: clamp(num(x?.resonance, 0.2), 0, 1),
+    ladder: !!x?.ladder,
+    hp: clamp(num(x?.hp, 10), 10, 2000),
+    key: clamp(num(x?.key, 0.5), 0, 1),
+    envAmount: clamp(num(x?.envAmount, 0.3), -1, 1),
+    drift: clamp(num(x?.drift, 0.3), 0, 1),
+    amp: adsrOf(x?.amp, { attack: 2, decay: 600, sustain: 0.7, release: 250 }),
+    env2: adsrOf(x?.env2, { attack: 2, decay: 400, sustain: 0.2, release: 300 }),
+    lfoRate: clamp(num(x?.lfoRate, 2), 0.01, 40),
+    lfoShape: pick(DRIFT_LFO_SHAPES, x?.lfoShape, 'sine'),
+    lfoAmount: clamp(num(x?.lfoAmount, 0), 0, 1),
+    lfoDest: pick(DRIFT_LFO_DESTS, x?.lfoDest, 'cutoff'),
+    modSource: pick(DRIFT_MOD_SOURCES, x?.modSource, 'velocity'),
+    modDest: pick(DRIFT_MOD_DESTS, x?.modDest, 'cutoff'),
+    modAmount: clamp(num(x?.modAmount, 0), -1, 1),
+    velocity: clamp(num(x?.velocity, 0.6), 0, 1),
+    mode: pick(DRIFT_MODES, x?.mode, 'poly'),
+    glide: clamp(num(x?.glide, 0), 0, 5000),
+    spread: clamp(num(x?.spread, 0.5), 0, 1),
+    gain: clamp(num(x?.gain, -12), -60, 12),
+  };
+}
+
+// FM: four sine operators (ratio of the note or a fixed frequency, level, envelope, velocity),
+// wired by one of FM_ALGORITHMS (operator 4 can feed back on itself), then a filter.
+export const FM_ALGORITHMS = 11;
+export const FM_FILTERS = ['off', 'lowpass', 'highpass', 'bandpass'];
+const FM_OPS = [{ level: 1, ratio: 1 }, { level: 0.35, ratio: 1 }, { level: 0, ratio: 2 }, { level: 0, ratio: 3 }];
+export function fmOf(x) {
+  return {
+    algorithm: clamp(Math.round(num(x?.algorithm, 0)), 0, FM_ALGORITHMS - 1),
+    ops: FM_OPS.map((d, i) => {
+      const o = Array.isArray(x?.ops) ? x.ops[i] : null;
+      return {
+        ratio: clamp(num(o?.ratio, d.ratio), 0.5, 48),
+        fine: clamp(num(o?.fine, 0), -1000, 1000),
+        fixed: !!o?.fixed,
+        freq: clamp(num(o?.freq, 440), 1, 20000),
+        level: clamp(num(o?.level, d.level), 0, 1),
+        amp: adsrOf(o?.amp, { attack: 1, decay: 800, sustain: 0.6, release: 300 }),
+        velocity: clamp(num(o?.velocity, 0.5), 0, 1),
+      };
+    }),
+    feedback: clamp(num(x?.feedback, 0), 0, 1),
+    filter: pick(FM_FILTERS, x?.filter, 'off'),
+    cutoff: clamp(num(x?.cutoff, 8000), 20, 20000),
+    resonance: clamp(num(x?.resonance, 0.1), 0, 1),
+    filterEnv: clamp(num(x?.filterEnv, 0), -1, 1),
+    filterAmp: adsrOf(x?.filterAmp, { attack: 1, decay: 500, sustain: 0.3, release: 300 }),
+    lfoRate: clamp(num(x?.lfoRate, 5), 0.01, 40),
+    vibrato: clamp(num(x?.vibrato, 0), 0, 2),
+    glide: clamp(num(x?.glide, 0), 0, 5000),
+    gain: clamp(num(x?.gain, -12), -60, 12),
+  };
+}
+// ---- End of round two instruments ----
+
 // ---- The Sampler and the Drum Rack (engine sampler.rs) ----
 
-export const INSTRUMENT_KINDS = ['synth', 'sampler', 'drums', 'wavetable'];
+export const INSTRUMENT_KINDS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm'];
 export const FILTERS = ['off', 'lowpass', 'highpass'];
 export const PADS = 16;
 export const FIRST_PAD = 36; // the first pad's note (C1)
@@ -1454,6 +1692,8 @@ function normTrackFields(saved, lane) {
     sampler: samplerOf(saved?.sampler),
     drums: drumsOf(saved?.drums),
     wavetable: wavetableOf(saved?.wavetable),
+    drift: driftOf(saved?.drift),
+    fm: fmOf(saved?.fm),
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
     takeLanes: !!saved?.takeLanes,
@@ -1496,6 +1736,11 @@ export const keysOf = (t, k) => [t.sidechain?.[k], ...(t.sidechain?.[`${k}Also`]
 // first compressor and the first gate at the top of the chain, and read into them when they
 // have none of their own (songs from before).
 export const SIDECHAIN_KINDS = ['comp', 'gate'];
+// The devices that can have a sidechain of their own: the compressor and gate (their key) and
+// the Vocoder (its external carrier). Each that listens takes one of its track's SIDECHAINS.
+export const KEYED_KINDS = [...SIDECHAIN_KINDS, 'vocoder'];
+// Whether a device listens to its sidechain now: a Vocoder only while its carrier is 'external'.
+const listens = (d) => KEYED_KINDS.includes(d.kind) && (d.kind !== 'vocoder' || d.carrier === 'external');
 // How many tracks one sidechain hears, and how many devices of one track can be keyed
 // (ripple_engine::routing::KEY_SOURCES and SIDECHAINS).
 export const KEY_SOURCES = 3;
@@ -1504,13 +1749,14 @@ export function sidechainOf(x) {
   const from = (Array.isArray(x?.from) ? x.from : []).map(laneOrNull).filter((l, i, a) => l != null && a.indexOf(l) === i);
   return { from: from.slice(0, KEY_SOURCES), pre: !!x?.pre };
 }
-// The compressors and gates of a track that listen to other tracks, in chain order (racks'
-// too), each with its engine sidechain (0..SIDECHAINS; the ones past that hear themselves).
+// The compressors, gates and Vocoders of a track that listen to other tracks, in chain order
+// (racks' too), each with its engine sidechain (0..SIDECHAINS; the ones past that hear
+// themselves, or a Vocoder its noise).
 export function sidechainsOf(devices) {
-  return flatDevices(devices || []).filter((d) => SIDECHAIN_KINDS.includes(d.kind) && d.sidechain?.from?.length).slice(0, SIDECHAINS);
+  return flatDevices(devices || []).filter((d) => listens(d) && d.sidechain?.from?.length).slice(0, SIDECHAINS);
 }
 // Every track a track's sidechains listen to (any device's, and the track-level field's).
-export const allKeysOf = (t) => [...new Set([...keysOf(t, 'comp'), ...keysOf(t, 'gate'), ...flatDevices(t.devices || []).filter((d) => SIDECHAIN_KINDS.includes(d.kind)).flatMap((d) => d.sidechain?.from || [])])];
+export const allKeysOf = (t) => [...new Set([...keysOf(t, 'comp'), ...keysOf(t, 'gate'), ...flatDevices(t.devices || []).filter(listens).flatMap((d) => d.sidechain?.from || [])])];
 // The track-level field as the first compressor's and gate's sidechain; a device without one
 // of its own takes the field's (a song from before devices had them). Changes `t` in place.
 function syncSidechains(t) {
@@ -1541,7 +1787,7 @@ function legacySidechain(devices, sc, changes) {
 // What holds a track's sidechain sources, for checking routes: each keyed device's sidechain,
 // and the track-level field of a kind it has no device of. { get, set(lanes) }.
 function sidechainHolders(t) {
-  const out = flatDevices(t.devices || []).filter((d) => SIDECHAIN_KINDS.includes(d.kind) && d.sidechain).map((d) => ({
+  const out = flatDevices(t.devices || []).filter((d) => KEYED_KINDS.includes(d.kind) && d.sidechain).map((d) => ({
     get: () => d.sidechain.from,
     set: (v) => { d.sidechain = { ...d.sidechain, from: v }; },
   }));
@@ -1688,6 +1934,7 @@ export function setTrack(world, roomId, lane, changes) {
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
   if (changes.sampler) merged.sampler = { ...now.sampler, ...changes.sampler, amp: { ...now.sampler.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.sampler.filterAmp, ...(changes.sampler.filterAmp || {}) } };
   if (changes.wavetable) merged.wavetable = { ...now.wavetable, ...changes.wavetable };
+  for (const k of ['drift', 'fm']) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
   if (changes.sidechain) merged.sidechain = { ...now.sidechain, ...changes.sidechain };
   if (changes.input) merged.input = { ...now.input, ...changes.input };
   for (const d of MIDI_FX) if (changes[d.key]) merged[d.key] = { ...now[d.key], ...changes[d.key] };
@@ -1696,7 +1943,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'plugins', 'automation', 'takeLanes', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'plugins', 'automation', 'takeLanes', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -1776,7 +2023,7 @@ export function ungroup(world, roomId, lane) {
   for (const t of tracks) for (const k of ['compAlso', 'gateAlso']) if (t.sidechain[k].includes(lane)) setTrack(world, roomId, t.lane, { sidechain: { [k]: t.sidechain[k].filter((l) => l !== lane) } });
   for (const t of tracks) if (t.input.from === lane) setTrack(world, roomId, t.lane, { input: { from: null } });
   for (const t of tracksOf(world, roomId)) {
-    if (!sidechainsOf(t.devices).some((d) => d.sidechain.from.includes(lane))) continue;
+    if (!flatDevices(t.devices).some((d) => d.sidechain?.from?.includes(lane))) continue;
     setTrack(world, roomId, t.lane, { devices: mapDevices(t.devices, (d) => (d.sidechain?.from?.includes(lane) ? { ...d, sidechain: { ...d.sidechain, from: d.sidechain.from.filter((l) => l !== lane) } } : d)) });
   }
   const room = roomOf(world, roomId);
@@ -3586,6 +3833,9 @@ export const MACRO_MAPS = 32;
 export const INSERT_BASE = 0x8000;
 const RACK_DEPTH = 3;
 
+// An automatable parameter of a kind (DEVICE_KINDS `params`).
+const kp = (field, name, min, max, unit = '', log = false) => ({ field, name, min, max, unit, log });
+
 export const DEVICE_KINDS = {
   eq: { code: 1, name: 'EQ', role: 'audio', settings: (x) => eqOf(x), layout: ['on', 'cut', 'lowFreq', 'low', 'midFreq', 'mid', 'midQ', 'highFreq', 'high'] },
   // A compressor's and a gate's last number is the track sidechain it hears (1 + its index in
@@ -3608,6 +3858,50 @@ export const DEVICE_KINDS = {
   limiter: { code: 13, name: 'Limiter', role: 'audio', settings: (x) => trackLimiterOf(x), layout: ['on', 'gain', 'ceiling', 'release'] },
   eq8: { code: 14, name: 'EQ Eight', role: 'audio', settings: (x) => eq8Of(x), layout: ['on', 'output', ...EQ8_FIELDS] },
   redux: { code: 15, name: 'Redux', role: 'audio', settings: (x) => reduxOf(x), layout: ['on', 'bits', 'rate', 'mix'] },
+  // Effects round two (ripple_engine::fx2): each layout is its settings' from_floats order.
+  echo: {
+    code: 16, name: 'Echo', role: 'audio', settings: (x) => echoOf(x),
+    layout: ['on', 'sync', 'beatsL', 'beatsR', 'timeL', 'timeR', 'link', 'feedback', 'input', ['mode', ECHO_MODES], 'highPass', 'lowPass', 'resonance', 'wow', 'flutter', 'rate', 'noise', 'reverb', 'decay', 'reverbLoop', 'duck', 'duckRelease', 'width', 'mix', 'output'],
+    params: [
+      kp('feedback', 'Echo feedback', 0, 1.1), kp('lowPass', 'Echo low pass', 200, 20000, 'Hz', true), kp('highPass', 'Echo high pass', 20, 4000, 'Hz', true),
+      kp('wow', 'Echo wow', 0, 1), kp('reverb', 'Echo reverb', 0, 1), kp('mix', 'Echo dry/wet', 0, 1),
+    ],
+  },
+  drumBuss: {
+    code: 17, name: 'Drum Buss', role: 'audio', settings: (x) => drumBussOf(x),
+    layout: ['on', 'trim', 'comp', 'drive', ['driveType', DRUM_BUSS_DRIVES], 'crunch', 'damp', 'transients', 'boom', 'boomFreq', 'boomDecay', 'mix', 'output'],
+    params: [
+      kp('drive', 'Drum Buss drive', 0, 1), kp('crunch', 'Drum Buss crunch', 0, 1), kp('damp', 'Drum Buss damp', 500, 20000, 'Hz', true),
+      kp('transients', 'Drum Buss transients', -1, 1), kp('boom', 'Drum Buss boom', 0, 1), kp('mix', 'Drum Buss dry/wet', 0, 1),
+    ],
+  },
+  roar: {
+    code: 18, name: 'Roar', role: 'audio', settings: (x) => roarOf(x),
+    layout: ['on', ['routing', ROAR_ROUTINGS], 'input', 'oversample',
+      ...[1, 2, 3].flatMap((n) => [`on${n}`, [`shape${n}`, ROAR_SHAPES], `drive${n}`, `bias${n}`, [`filter${n}`, ROAR_FILTERS], `freq${n}`, `res${n}`, `level${n}`]),
+      'feedback', 'fbTime', 'fbSync', 'fbBeats', 'fbFreq', 'lowFreq', 'highFreq', 'comp', 'output', 'mix'],
+    params: [
+      kp('input', 'Roar input', -24, 24, 'dB'), kp('drive1', 'Roar drive', -12, 48, 'dB'), kp('freq1', 'Roar filter', 20, 20000, 'Hz', true),
+      kp('feedback', 'Roar feedback', 0, 1), kp('mix', 'Roar dry/wet', 0, 1),
+    ],
+  },
+  shifter: {
+    code: 19, name: 'Shifter', role: 'audio', settings: (x) => shifterOf(x),
+    layout: ['on', ['mode', SHIFTER_MODES], 'pitch', 'fine', 'window', 'freq', 'wide', 'feedback', 'lfoAmount', 'lfoRate', 'mix'],
+    params: [kp('pitch', 'Shifter pitch', -24, 24, 'st'), kp('freq', 'Shifter frequency', -5000, 5000, 'Hz'), kp('mix', 'Shifter dry/wet', 0, 1)],
+  },
+  vocoder: {
+    code: 20, name: 'Vocoder', role: 'audio', settings: (x) => vocoderOf(x),
+    layout: ['on', ['carrier', VOCODER_CARRIERS], 'bands', 'low', 'high', 'bandwidth', 'formant', 'attack', 'release', 'pitch', 'unvoiced', 'depth', 'mix', 'output'],
+    params: [kp('formant', 'Vocoder formant', -12, 12, 'st'), kp('depth', 'Vocoder depth', 0, 1), kp('mix', 'Vocoder dry/wet', 0, 1)],
+    // Then the track sidechain it hears as its carrier (1 + its index in sidechainsOf), 0 none.
+    floats: (x, ctx, v) => [...v, ctx?.key ?? 0],
+  },
+  hybrid: {
+    code: 21, name: 'Hybrid Reverb', role: 'audio', settings: (x) => hybridOf(x),
+    layout: ['on', ['space', HYBRID_KINDS], 'decay', 'size', 'damp', 'predelay', 'width', 'lowCut', 'highCut', 'blend', 'mix', 'output'],
+    params: [kp('predelay', 'Hybrid pre-delay', 0, 300, 'ms'), kp('blend', 'Hybrid blend', 0, 1), kp('mix', 'Hybrid dry/wet', 0, 1)],
+  },
   midiArp: { code: 32, name: 'Arpeggiator', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiArp(x), layout: ['on', ['style', ARP_STYLES], 'rate', 'gate', 'octaves', 'hold'] },
   midiChord: { code: 33, name: 'Chord', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiChord(x), layout: ['on', 'shifts.0', 'shifts.1', 'shifts.2', 'shifts.3', 'shifts.4', 'shifts.5'] },
   midiScale: {
@@ -3719,7 +4013,9 @@ export function deviceOf(d, wet = false, ids = new Set(), depth = 0) {
   }
   const s = k.settings(d, wet);
   const out = { id: d.id, kind: d.kind, ...s, on: d.on == null ? s.on : !!d.on };
-  if (SIDECHAIN_KINDS.includes(d.kind) && d.sidechain && typeof d.sidechain === 'object') out.sidechain = sidechainOf(d.sidechain);
+  if (KEYED_KINDS.includes(d.kind) && d.sidechain && typeof d.sidechain === 'object') out.sidechain = sidechainOf(d.sidechain);
+  // A Vocoder saved with a carrier track of its own (`source`, `sourcePre`) has it as its sidechain.
+  else if (d.kind === 'vocoder' && laneOrNull(d.source) != null) out.sidechain = sidechainOf({ from: [d.source], pre: d.sourcePre });
   return out;
 }
 function listOf(list, wet, ids, depth = 0) {
@@ -3865,7 +4161,7 @@ export function insertDevice(world, roomId, lane, kind, { index, into, settings,
   const fresh = kind === 'rack' && settings?.chains ? copyDevice({ ...settings, id, kind: 'rack', chains: settings.chains.map((c) => ({ ...c, devices: c.devices || [] })) }, [...t.devices, { id, kind: 'plugin' }]) : null;
   const base = kind === 'rack'
     ? { ...settings, id, kind, on: true, chains: fresh?.chains || [{ name: 'Chain 1' }], macros: fresh?.macros ?? settings?.macros }
-    : { ...k.settings(settings || null, !!t.ret), ...(settings || {}), id, kind, on: true, ...(SIDECHAIN_KINDS.includes(kind) && !t.ret && !t.master ? { sidechain: { from: [], pre: false } } : {}) };
+    : { ...k.settings(settings || null, !!t.ret), ...(settings || {}), id, kind, on: true, ...(KEYED_KINDS.includes(kind) && !t.ret && !t.master ? { sidechain: sidechainOf(settings?.sidechain) } : {}) };
   const d = deviceOf(base, !!t.ret, allIds(t.devices));
   if (!d) return null;
   const devices = withList(t.devices, into?.rack ?? null, into?.chain ?? 0, (l) => {

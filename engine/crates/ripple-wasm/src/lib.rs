@@ -92,11 +92,20 @@ struct State {
     /// The next slot's clip envelopes (`rl_slot_env`), taken by `rl_slot_audio` or
     /// `rl_slot_midi`.
     slot_env: Option<SlotEnv>,
+    /// Settings for the next `rl_drift` or `rl_fm` (instruments round three).
+    synth2: [f32; SYNTH2_FLOATS],
 }
 
 /// `rl_slot_env`'s codes for an audio clip's own volume and pan (else automation's numbers).
 const SLOT_CLIP_GAIN: u32 = 0xfffe;
 const SLOT_CLIP_PAN: u32 = 0xfffd;
+
+/// Room for the Drift or FM synth's settings (the larger of the two).
+const SYNTH2_FLOATS: usize = 64;
+const _: () = assert!(
+    SYNTH2_FLOATS >= ripple_engine::fm::FM_FLOATS
+        && SYNTH2_FLOATS >= ripple_engine::drift::DRIFT_FLOATS
+);
 
 /// How many numbers `rl_session_ptr` gives a track.
 pub const SESSION_FIELDS: usize = 9;
@@ -254,6 +263,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             zone: [0.0; ZONE_SETTINGS],
             wavetable: [0.0; WAVETABLE_FLOATS],
             slot_env: None,
+            synth2: [0.0; SYNTH2_FLOATS],
         })
     });
     0
@@ -1032,7 +1042,6 @@ pub extern "C" fn rl_track_midifx(track: u32) -> i32 {
     })
 }
 
-/// The order of a track's devices: up to twelve device codes (0 plug-ins, 1 EQ, 2 compressor,
 /// The order of a track's devices: up to sixteen device codes (0 plug-ins, 1 EQ, 2 compressor,
 /// 3 saturator, 4 gate, 5 utility, 6 reverb, 7 delay, 8 auto filter, 9 chorus, 10 phaser,
 /// 11 multiband, 12 glue, 13 limiter, 14 EQ Eight, 15 redux), packed four bits each from the
@@ -1864,7 +1873,7 @@ pub extern "C" fn rl_note_off(track: u32, pitch: u32) -> i32 {
 // ---- The Sampler and the Drum Rack ----
 
 /// Which built-in instrument plays a track's notes: 0 the synth, 1 the Sampler, 2 the Drum
-/// Rack (the track must be an instrument track, `rl_instrument`).
+/// Rack, 3 Wavetable, 4 Drift, 5 FM (the track must be an instrument track, `rl_instrument`).
 #[no_mangle]
 pub extern "C" fn rl_instrument_kind(track: u32, kind: u32) -> i32 {
     with(|st| {
@@ -2220,6 +2229,45 @@ pub extern "C" fn rl_detect_tempo() -> f32 {
             ripple_engine::SAMPLE_RATE,
         )
         .unwrap_or(0.0)
+    })
+}
+
+// ---- Instruments round three: Drift and FM ----
+
+/// Where to write the Drift or FM synth's settings for `rl_drift` / `rl_fm` (in the order
+/// `DriftSettings::from_floats` / `FmSettings::from_floats` read).
+#[no_mangle]
+pub extern "C" fn rl_synth2_ptr() -> usize {
+    with(|st| st.synth2.as_mut_ptr() as usize)
+}
+
+/// Gives a track's Drift synth the settings written at `rl_synth2_ptr`.
+#[no_mangle]
+pub extern "C" fn rl_drift(track: u32) -> i32 {
+    with(|st| {
+        let settings = Box::new(ripple_engine::drift::DriftSettings::from_floats(&st.synth2));
+        send(
+            st,
+            Command::SetDrift {
+                track: track as usize,
+                settings,
+            },
+        )
+    })
+}
+
+/// Gives a track's FM synth the settings written at `rl_synth2_ptr`.
+#[no_mangle]
+pub extern "C" fn rl_fm(track: u32) -> i32 {
+    with(|st| {
+        let settings = Box::new(ripple_engine::fm::FmSettings::from_floats(&st.synth2));
+        send(
+            st,
+            Command::SetFm {
+                track: track as usize,
+                settings,
+            },
+        )
     })
 }
 
@@ -2582,6 +2630,37 @@ mod tests {
         assert_eq!(rl_wavetable_sample(3, 1, kick as i32), 0);
         assert_eq!(rl_wavetable_sample(3, 1, -1), -2);
         assert_eq!(rl_audition(3, 60, 0.0), 0);
+
+        // Drift and FM on the same track.
+        for (kind, floats) in [
+            (
+                4,
+                ripple_engine::drift::DriftSettings::default()
+                    .to_floats()
+                    .to_vec(),
+            ),
+            (
+                5,
+                ripple_engine::fm::FmSettings::default()
+                    .to_floats()
+                    .to_vec(),
+            ),
+        ] {
+            assert_eq!(rl_instrument_kind(3, kind), 0);
+            // SAFETY: SYNTH2_FLOATS settings at rl_synth2_ptr.
+            let p = unsafe {
+                std::slice::from_raw_parts_mut(rl_synth2_ptr() as *mut f32, SYNTH2_FLOATS)
+            };
+            p[..floats.len()].copy_from_slice(&floats);
+            assert_eq!(if kind == 4 { rl_drift(3) } else { rl_fm(3) }, 0);
+            rl_track_peak(3);
+            assert_eq!(rl_audition(3, 60, 1.0), 0);
+            for _ in 0..4 {
+                rl_process(128);
+            }
+            assert!(rl_track_peak(3) > 0.02, "instrument {kind} played");
+            assert_eq!(rl_audition(3, 60, 0.0), 0);
+        }
         assert_eq!(rl_instrument_kind(3, 1), 0);
 
         // Warping: twice as long.

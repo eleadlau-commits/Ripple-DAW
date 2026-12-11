@@ -79,3 +79,37 @@ test('factory presets: the synth\'s four and more, and a kit of synthesized soun
   assert.ok(k.every((v) => Number.isFinite(v) && Math.abs(v) <= 0.91));
   assert.ok(Math.max(...k.map(Math.abs)) > 0.5);
 });
+
+test('round two factory presets: Drift, FM and the new effects load onto a track', async () => {
+  const { FACTORY_DRIFT, FACTORY_FM, FACTORY_FX } = await import('./presets.js');
+  const w = world();
+  for (const p of [...FACTORY_DRIFT, ...FACTORY_FM]) {
+    assert.deepEqual(decodePreset(encodePreset(p)), p, p.name);
+    const t = applyPreset(w, 'r1', 0, p);
+    assert.equal(t.instrumentKind, p.kind, p.name);
+    assert.deepEqual(t[p.kind], p.settings, p.name);
+  }
+  const kinds = new Set(FACTORY_FX.map((p) => p.kind));
+  assert.deepEqual([...kinds], ['echo', 'drumBuss', 'roar', 'shifter', 'vocoder', 'hybrid'], 'every new effect has presets');
+  for (const p of FACTORY_FX) {
+    assert.deepEqual(decodePreset(encodePreset(p)), p, p.name);
+    // Each comes in as a new device of its kind (several of a kind side by side).
+    const before = L.tracksOf(w, 'r1')[1].devices.length;
+    const t = applyPreset(w, 'r1', 1, p);
+    assert.equal(t.devices.length, before + 1, p.name);
+    const d = t.devices.at(-1);
+    assert.equal(d.kind, p.kind, p.name);
+    // A Vocoder comes with a sidechain of its own, empty (presets carry no routes).
+    const { id, kind, sidechain, ...settings } = d;
+    assert.deepEqual(settings, p.settings, p.name);
+    assert.deepEqual(sidechain, p.kind === 'vocoder' ? { from: [], pre: false } : undefined, p.name);
+    assert.equal(d.on, true);
+  }
+  // And it can be captured again from that device.
+  const t1 = L.tracksOf(w, 'r1')[1];
+  const hyb = t1.devices.filter((d) => d.kind === 'hybrid');
+  assert.equal(hyb.length, FACTORY_FX.filter((p) => p.kind === 'hybrid').length);
+  const t = L.tracksOf(w, 'r1')[0];
+  assert.deepEqual(capture(t, 'fm', 'Mine').settings, t.fm);
+  assert.equal(KIND_NAMES.drift, 'Drift');
+});

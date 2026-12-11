@@ -12,12 +12,12 @@ import { KIT_PADS, SOUND_NAMES, mediaId } from './kit.js';
 
 export const FORMAT = 'ripple-preset';
 export const VERSION = 1;
-export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable'];
+export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm'];
 // Devices whose settings a preset can hold: every kind of the chain (core/lite.js DEVICE_KINDS:
 // audio and MIDI effects, and the Audio Effect Rack with all it holds), not the plug-ins.
 export const DEVICE_KINDS = [...new Set([...Object.keys(L.DEVICE_SETTINGS), ...L.AUDIO_KINDS, ...L.MIDI_KINDS, 'rack'])];
 export const KIND_NAMES = {
-  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable',
+  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM',
   ...Object.fromEntries(L.DEVICES.map((d) => [d.key, d.name])),
   ...Object.fromEntries(DEVICE_KINDS.filter((k) => !L.DEVICE_SETTINGS[k]).map((k) => [k, L.DEVICE_KINDS[k].name])),
 };
@@ -30,6 +30,8 @@ export function settingsOf(kind, x) {
   if (kind === 'sampler') return L.samplerOf(x);
   if (kind === 'drums') return L.drumsOf(x);
   if (kind === 'wavetable') return L.wavetableOf(x);
+  if (kind === 'drift') return L.driftOf(x);
+  if (kind === 'fm') return L.fmOf(x);
   if (kind === 'rack') {
     // A rack as it would sit on a track, without its own id (each load gets fresh ids).
     const { id, kind: _k, ...rest } = L.deviceOf({ ...(x || {}), id: 'rack', kind: 'rack' }) || {};
@@ -179,6 +181,56 @@ export const FACTORY_WAVETABLE = [
     mods: [mod('lfo1', 'posA', 0.4), mod('lfo1', 'cutoff1', 0.25)],
     gain: -14,
   }),
+];
+
+// ---- Round two factory presets: Drift, FM and the new effects ----
+
+const drift = (name, x) => makePreset('drift', name, x);
+export const FACTORY_DRIFT = [
+  drift('Analog Bass', { osc1: 'saw', osc2: 'square', oct2: -1, level2: 0.6, cutoff: 420, resonance: 0.35, ladder: true, envAmount: 0.45, amp: { attack: 1, decay: 300, sustain: 0.8, release: 90 }, env2: { attack: 1, decay: 220, sustain: 0, release: 120 }, mode: 'mono', glide: 40, gain: -10 }),
+  drift('Warm Pad', { osc1: 'shark', shape: 0.4, osc2: 'saw', detune: 0.12, level2: 0.6, cutoff: 1500, resonance: 0.1, envAmount: 0.2, drift: 0.6, amp: { attack: 700, decay: 1500, sustain: 0.8, release: 1800 }, env2: { attack: 1200, decay: 2000, sustain: 0.5, release: 1800 }, lfoAmount: 0.15, lfoRate: 0.3, mode: 'stereo', spread: 0.8, gain: -16 }),
+  drift('Pulse Lead', { osc1: 'pulse', shape: 0.3, osc2: 'saw', oct2: 1, level2: 0.25, cutoff: 3500, resonance: 0.25, envAmount: 0.25, lfoDest: 'shape', lfoAmount: 0.3, lfoRate: 4, mode: 'mono', glide: 60, amp: { attack: 3, decay: 300, sustain: 0.85, release: 160 }, gain: -14 }),
+  drift('Soft Keys', { osc1: 'triangle', shape: 0.2, osc2: 'sine', oct2: 1, level2: 0.3, cutoff: 2800, envAmount: 0.3, velocity: 0.8, modSource: 'velocity', modDest: 'cutoff', modAmount: 0.4, amp: { attack: 2, decay: 1100, sustain: 0.3, release: 450 }, env2: { attack: 1, decay: 600, sustain: 0.1, release: 400 }, gain: -12 }),
+  drift('Noise Sweep', { osc1: 'saturated', level1: 0.3, level2: 0, noise: 0.8, cutoff: 600, resonance: 0.6, envAmount: 0.7, amp: { attack: 400, decay: 3000, sustain: 0.5, release: 2000 }, env2: { attack: 2500, decay: 3000, sustain: 0.2, release: 2000 }, gain: -18 }),
+];
+
+const op = (ratio, level, amp = {}, more = {}) => ({ ratio, level, amp: { attack: 1, decay: 800, sustain: 0.6, release: 300, ...amp }, ...more });
+const fm = (name, x) => makePreset('fm', name, x);
+export const FACTORY_FM = [
+  fm('E. Piano', { algorithm: 4, ops: [op(1, 1, { decay: 1800, sustain: 0.2, release: 500 }), op(14, 0.25, { decay: 300, sustain: 0 }, { velocity: 0.9 }), op(1, 0.8, { decay: 2200, sustain: 0.3, release: 500 }), op(1, 0.3, { decay: 900, sustain: 0.1 })], gain: -12 }),
+  fm('FM Bass', { algorithm: 0, ops: [op(1, 1, { decay: 400, sustain: 0.7, release: 80 }), op(1, 0.55, { decay: 250, sustain: 0.2 }), op(2, 0.2, { decay: 150, sustain: 0 }), op(1, 0)], feedback: 0.2, glide: 20, gain: -10 }),
+  fm('Bell', { algorithm: 4, ops: [op(1, 1, { decay: 4000, sustain: 0, release: 2000 }), op(3.5, 0.45, { decay: 2500, sustain: 0 }), op(1, 0.6, { decay: 3000, sustain: 0, release: 2000 }), op(7.1, 0.25, { decay: 1200, sustain: 0 })], gain: -14 }),
+  fm('Brass', { algorithm: 0, ops: [op(1, 1, { attack: 40, decay: 600, sustain: 0.8, release: 200 }), op(1, 0.5, { attack: 60, decay: 500, sustain: 0.6 }), op(1, 0.2, { attack: 80, decay: 400, sustain: 0.5 }), op(1, 0)], feedback: 0.35, vibrato: 0.1, lfoRate: 5.5, filter: 'lowpass', cutoff: 5000, gain: -14 }),
+  fm('Organ', { algorithm: 7, ops: [op(1, 0.8, { attack: 3, sustain: 1, release: 60 }), op(2, 0.5, { attack: 3, sustain: 1, release: 60 }), op(3, 0.35, { attack: 3, sustain: 1, release: 60 }), op(4, 0.25, { attack: 3, sustain: 1, release: 60 })], vibrato: 0.08, lfoRate: 6.5, gain: -14 }),
+  fm('Metal Pluck', { algorithm: 10, ops: [op(1, 1, { decay: 700, sustain: 0, release: 300 }), op(2.01, 0.4, { decay: 400, sustain: 0 }), op(3.98, 0.35, { decay: 350, sustain: 0 }), op(5.4, 0.5, { decay: 200, sustain: 0 })], feedback: 0.15, gain: -12 }),
+];
+
+// The new effects' factory presets, by device key (each starts from the device's defaults).
+const fx = (kind, name, x) => makePreset(kind, name, x);
+export const FACTORY_FX = [
+  fx('echo', 'Tape Slap', { sync: false, timeL: 110, feedback: 0.15, wow: 0.3, flutter: 0.25, noise: 0.1, lowPass: 5000, mix: 0.3 }),
+  fx('echo', 'Dub Delay', { beatsL: 0.75, feedback: 0.8, highPass: 300, lowPass: 2500, resonance: 0.35, reverb: 0.3, reverbLoop: true, mix: 0.4 }),
+  fx('echo', 'Ping-Pong Eighths', { beatsL: 0.5, mode: 'pingPong', feedback: 0.5, wow: 0.05, flutter: 0.02, mix: 0.3 }),
+  fx('echo', 'Ducked Vocal Echo', { beatsL: 0.75, beatsR: 1, link: false, feedback: 0.4, duck: 0.8, mix: 0.35 }),
+  fx('drumBuss', 'Punchy Kit', { drive: 0.3, crunch: 0.15, transients: 0.4, boom: 0.25, boomFreq: 55 }),
+  fx('drumBuss', 'Crushed Room', { driveType: 'hard', drive: 0.8, crunch: 0.6, damp: 6000, transients: -0.3, mix: 0.7 }),
+  fx('drumBuss', '808 Boom', { drive: 0.15, boom: 0.6, boomFreq: 45, boomDecay: 0.7 }),
+  fx('roar', 'Warm Saturation', { routing: 'single', shape1: 'tube', drive1: 9, mix: 0.8 }),
+  fx('roar', 'Fold Growl', { routing: 'serial', shape1: 'fold', drive1: 18, filter1: 'bandpass', freq1: 900, res1: 0.5, shape2: 'soft', drive2: 6 }),
+  fx('roar', 'Multiband Grit', { routing: 'multiband', shape1: 'soft', drive1: 6, shape2: 'tube', drive2: 12, shape3: 'crush', drive3: 4, level3: -6, comp: 0.3 }),
+  fx('roar', 'Screaming Feedback', { routing: 'single', shape1: 'diode', drive1: 20, feedback: 0.6, fbTime: 12, fbFreq: 1800, mix: 0.6 }),
+  fx('shifter', 'Octave Up', { mode: 'pitch', pitch: 12, mix: 0.5 }),
+  fx('shifter', 'Fifth Below', { mode: 'pitch', pitch: -7, mix: 0.4 }),
+  fx('shifter', 'Barber Pole', { mode: 'frequency', freq: 2, feedback: 0.6, mix: 0.5 }),
+  fx('shifter', 'Ring Bells', { mode: 'ring', freq: 440, lfoAmount: 0.2, lfoRate: 0.3, mix: 0.6 }),
+  fx('vocoder', 'Robot Voice', { carrier: 'saw', pitch: 45, bands: 24 }),
+  fx('vocoder', 'Whisper', { carrier: 'noise', bands: 32, release: 40 }),
+  fx('vocoder', 'Track Carrier', { carrier: 'external', bands: 40, unvoiced: 0.3 }),
+  fx('hybrid', 'Concert Hall', { space: 'hall', decay: 2.8, size: 0.75, predelay: 25, mix: 0.3 }),
+  fx('hybrid', 'Small Room', { space: 'room', decay: 0.7, size: 0.3, damp: 0.5, mix: 0.25 }),
+  fx('hybrid', 'Bright Plate', { space: 'plate', decay: 1.8, damp: 0.15, mix: 0.3 }),
+  fx('hybrid', 'Cathedral', { space: 'cathedral', decay: 5.5, size: 1, predelay: 60, blend: 0.3, mix: 0.35 }),
+  fx('hybrid', 'Gated Drums', { space: 'gated', decay: 1, size: 0.5, mix: 0.4 }),
 ];
 
 // The Ripple Kit: the factory one-shots (kit.js) on the pads; their audio is made when loaded.
