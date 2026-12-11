@@ -190,6 +190,11 @@ fn exports_go_into_the_songs_folder_without_replacing_a_file() {
         project_path(&base, "My Song", "Frozen", "Bass.wav").unwrap(),
         base.join("My Song").join("Frozen").join("Bass.wav")
     );
+    // Separated stems into its Stems folder.
+    assert_eq!(
+        project_path(&base, "My Song", "Stems", "Song (Vocals).wav").unwrap(),
+        base.join("My Song").join("Stems").join("Song (Vocals).wav")
+    );
     assert!(project_path(&base, "My Song", "..", "x.wav").is_none());
     assert!(project_path(&base, "My Song", "Samples", "x.wav").is_none());
     let _ = std::fs::remove_dir_all(&base);

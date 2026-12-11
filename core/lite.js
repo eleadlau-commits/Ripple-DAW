@@ -2467,6 +2467,45 @@ export function groupTracks(world, roomId, lanes, name = 'Group') {
   return at;
 }
 
+// Makes room for `count` new tracks just below track `lane` (Live puts what Separate Stems or
+// Convert to MIDI make there), each going where that track goes (into its group). Returns the
+// first new lane, or null when there's no room for that many more tracks.
+export function insertTracks(world, roomId, lane, count = 1) {
+  const before = tracksOf(world, roomId);
+  if (!before[lane] || count < 1 || before.length + count > MAX_TRACKS) return null;
+  const at = lane + 1;
+  shiftLanes(world, roomId, at, count);
+  const src = tracksOf(world, roomId)[lane];
+  // A group track's new neighbours go into it; another track's go where it goes.
+  const output = src.group ? lane : src.output;
+  for (let l = at; l < at + count; l++) {
+    // shiftLanes moved every setting past `at` along, so these lanes start out at their defaults.
+    updateRoom(world, roomId, { tracks: (roomOf(world, roomId).tracks || []).filter((t) => t?.lane !== l) });
+    if (output != null) setTrack(world, roomId, l, { output });
+  }
+  return at;
+}
+
+// A copy of recording clip `itemId` playing other audio (a stem of it): on `lane`, named
+// `text`, its one take `media` (`seconds` long), with the original's place, trim, warp, fades,
+// gain and envelopes, so it lines up with it sample for sample. Returns the new item.
+export function stemItem(world, itemId, { lane, media, mime = 'audio/wav', seconds, text }, now = Date.now()) {
+  const src = itemOf(world, itemId);
+  if (!src || src.kind !== 'memo') return null;
+  const copy = JSON.parse(JSON.stringify(src));
+  copy.id = newId('i', now);
+  copy.created = now;
+  copy.updated = now;
+  delete copy.takeGroup;
+  const take = { id: newId('t', now), media, mime, seconds: Math.max(0, num(seconds, 0)), name: 'Take 1', created: now };
+  copy.takes = [take];
+  chooseTake(copy, take.id);
+  if (text) copy.text = String(text).slice(0, 80);
+  copy.lane = clamp(Math.round(num(lane, src.lane)), 0, MAX_TRACKS - 1);
+  world.items.push(copy);
+  return copy;
+}
+
 // Takes a group track away: its tracks go where it went (Ctrl+Shift+G).
 export function ungroup(world, roomId, lane) {
   const tracks = tracksOf(world, roomId);

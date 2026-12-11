@@ -206,6 +206,7 @@ jobs:
     needs: [engine, web]
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -224,6 +225,19 @@ jobs:
           <a href="app/web/">Open Ripple Workspace</a>
           HTML
           touch site/.nojekyll
+      - name: Models (downloaded by the app on first use; see app/web/lite/ml.js)
+        # Demucs from the models-v1 release (models.yml) and ONNX Runtime Web's two files from
+        # npm, under /models/. The app checks each against the SHA-256 it pins.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p site/models
+          gh release download models-v1 --repo "${{ github.repository }}" --pattern 'htdemucs-v1.onnx' --dir site/models \
+            || echo "::warning::models-v1 has no htdemucs-v1.onnx yet (run the Models workflow): Separate to Stems can't download it"
+          npm pack onnxruntime-web@1.31.1 --silent
+          tar xzf onnxruntime-web-1.31.1.tgz
+          cp package/dist/ort.webgpu.bundle.min.mjs package/dist/ort-wasm-simd-threaded.asyncify.wasm site/models/
+          (cd site/models && sha256sum *)
       - uses: actions/configure-pages@v5
         with:
           enablement: true

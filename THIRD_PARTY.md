@@ -1,7 +1,8 @@
 # Third-party sources
 
 Ripple Workspace contains no third-party code in its engine or app beyond the Rust crates and
-npm packages its manifests list (each under its own licence). The DSP below was written for
+npm packages its manifests list (each under its own licence), and the machine-learning models
+and the code around them listed under "Stem separation and audio to MIDI" at the end. The DSP below was written for
 Ripple from published descriptions: papers, books and articles that explain the methods. No
 code was copied from them, and nothing comes from GPL, LGPL or AGPL projects or from any
 commercial product. Each is also credited in a comment where it is used.
@@ -177,3 +178,49 @@ file, converted to the project's 48 kHz float WAV and kept in the song.
 | Euclidean rhythms | G. Toussaint, "The Euclidean algorithm generates traditional musical rhythms", BRIDGES 2005 (the even spreading Bjorklund's algorithm gives, written as a modular test) |
 | Per-note expression | MMA RP-053, "MIDI Polyphonic Expression" (2018); VST3 note expression as Steinberg's VST 3 SDK documentation describes it (tuning, brightness, polyphonic pressure), through the `vst3` crate's bindings (MIT/Apache-2.0) |
 | FM's four and eight lanes | Plain SSE/AVX and WebAssembly SIMD through Rust's `core::arch` intrinsics; no outside code |
+
+## Stem separation and audio to MIDI (`app/web/lite/demucs.js`, `basicpitch.js`, `tomidi.js`, `spectral.js`, `ml.js`, `ml-jobs.js`, `convert.js`; `tools/models/`)
+
+The two models and ONNX Runtime are third-party works, used under their licences. Demucs and
+ONNX Runtime Web are downloaded on first use (not in the repository); Basic Pitch's model ships
+in `app/web/lite/models/` with its licence and notice beside it.
+
+| What | Source and licence |
+|---|---|
+| Demucs v4 (htdemucs, signature 955717e8): the pretrained network, exported to ONNX by `tools/models/export_htdemucs.py` | A. Défossez, "Hybrid Spectrogram and Waveform Source Separation", ISMIR MDX workshop, 2021; S. Rouard, F. Massa and A. Défossez, "Hybrid Transformers for Music Source Separation", ICASSP 2023. Code and weights: https://github.com/facebookresearch/demucs, **MIT licence**, Copyright (c) Meta Platforms, Inc. and affiliates (text below). The README states the release is MIT-licensed; no separate licence is given for the weights |
+| Demucs's processing around the network, ported to JavaScript (`demucs.js`: chunking with triangular overlap-add, the shift trick, `TensorChunk.padded`, `_spec`/`_ispec`/`_magnitude`/`_mask`, the normalisation of `separate.py`; the export's `Core.forward` is `HTDemucs.forward` cut at the STFTs) | Demucs 4.0.1, `demucs/apply.py`, `htdemucs.py`, `spec.py`, `separate.py`, MIT licence (as above). Checked against Demucs itself by `app/web/lite/fixtures/ml-reference.json` (`tools/models/make_fixtures.py`) |
+| Basic Pitch (ICASSP 2022 model, `models/basic-pitch.onnx`, the package's `nmp.onnx`) | R. M. Bittner, J. J. Bosch, D. Rubinstein, G. Meseguer-Brocal and S. Ewert, "A Lightweight Instrument-Agnostic Model for Polyphonic Note Transcription and Multipitch Estimation", ICASSP 2022. https://github.com/spotify/basic-pitch (basic-pitch 0.4.0), **Apache License 2.0**, Copyright 2022 Spotify AB; `models/basic-pitch.LICENSE` and `models/basic-pitch.NOTICE` are the package's own |
+| Basic Pitch's windowing, unwrapping and note decoding, ported to JavaScript (`basicpitch.js`) | basic-pitch 0.4.0, `inference.py` and `note_creation.py`, Apache License 2.0 (as above). Changed: the melodia trick finds its next cell from one sorted list (same result), and no pitch bends are made. Checked against the package by the same fixtures |
+| ONNX Runtime Web 1.31.1 (`ort.webgpu.bundle.min.mjs`, `ort-wasm-simd-threaded.asyncify.wasm`), which runs both models (WebGPU, else WebAssembly) | https://github.com/microsoft/onnxruntime, **MIT licence**, Copyright (c) Microsoft Corporation |
+| STFT and inverse STFT as `torch.stft`/`torch.istft` compute them; the real FFT | D. W. Griffin and J. S. Lim, "Signal estimation from modified short-time Fourier transform", IEEE Trans. ASSP 32(2), 1984; A. V. Oppenheim and R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., ch. 9 (our own code) |
+| The resampler to the models' rates (Kaiser-windowed sinc, polyphase) | J. O. Smith, "Digital Audio Resampling Home Page", CCRMA; J. F. Kaiser, 1974 (our own code) |
+| Convert Melody (`tomidi.js`): YIN pitch tracking | A. de Cheveigné and H. Kawahara, "YIN, a fundamental frequency estimator for speech and music", JASA 111(4), 2002 (our own code) |
+| Convert Drums (`tomidi.js`): band-wise spectral flux, peak picking against a moving median | J. P. Bello, L. Daudet, S. Abdallah, C. Duxbury, M. Davies and M. B. Sandler, "A Tutorial on Onset Detection in Music Signals", IEEE Trans. Speech and Audio Processing 13(5), 2005; O. Gillet and G. Richard, "Automatic transcription of drum loops", ICASSP 2004 (our own code) |
+
+Demucs's licence:
+
+```
+MIT License
+
+Copyright (c) Meta Platforms, Inc. and affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+ONNX Runtime's licence is the same MIT text with "Copyright (c) Microsoft Corporation".
