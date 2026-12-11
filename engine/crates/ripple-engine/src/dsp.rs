@@ -124,11 +124,45 @@ pub(crate) fn mix_clip_at(
     if a >= b {
         return false;
     }
-    if let Some(shape) = clip.shape.as_deref() {
-        mix_shaped(clip, shape, start, len, a, b, from, left, right);
-        return true;
-    }
     let src = &clip.sample;
+    let s = (clip.offset + a - start) as usize;
+    mix_source(
+        clip,
+        start,
+        len,
+        a,
+        b,
+        from,
+        &src.left[s..],
+        &src.right[s..],
+        left,
+        right,
+    );
+    true
+}
+
+/// Adds frames `a..b` of a clip placed at `start` playing `len` frames, its gain, fades and
+/// shape applied, into the block starting at timeline frame `from`. The audio is `sl`, `sr`,
+/// starting with frame `a` (the clip's sample, or what a warp made of it just now).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn mix_source(
+    clip: &Clip,
+    start: u64,
+    len: u64,
+    a: u64,
+    b: u64,
+    from: u64,
+    sl: &[f32],
+    sr: &[f32],
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    if let Some(shape) = clip.shape.as_deref() {
+        mix_shaped(clip, shape, start, len, a, b, from, sl, sr, left, right);
+        return;
+    }
+    let end = start + len;
     let fade_in = clip.fade_in as u64;
     let fade_out = clip.fade_out as u64;
     let gain_at = |into: u64| {
@@ -147,22 +181,20 @@ pub(crate) fn mix_clip_at(
     let body_a = (start + fade_in).clamp(a, b);
     let body_b = end.saturating_sub(fade_out).clamp(body_a, b);
     for t in (a..body_a).chain(body_b..b) {
-        let into = t - start;
-        let g = gain_at(into);
-        let s = (clip.offset + into) as usize;
+        let g = gain_at(t - start);
+        let s = (t - a) as usize;
         let o = (t - from) as usize;
-        left[o] += src.left[s] * g;
-        right[o] += src.right[s] * g;
+        left[o] += sl[s] * g;
+        right[o] += sr[s] * g;
     }
     if body_b > body_a {
         let g = clip.gain;
         let len = (body_b - body_a) as usize;
-        let s = (clip.offset + body_a - start) as usize;
+        let s = (body_a - a) as usize;
         let o = (body_a - from) as usize;
-        scaled_add(&src.left[s..s + len], g, &mut left[o..o + len]);
-        scaled_add(&src.right[s..s + len], g, &mut right[o..o + len]);
+        scaled_add(&sl[s..s + len], g, &mut left[o..o + len]);
+        scaled_add(&sr[s..s + len], g, &mut right[o..o + len]);
     }
-    true
 }
 
 /// A fade's gain `x` of the way through it (0..1): a straight line, or equal power
@@ -240,10 +272,11 @@ fn mix_shaped(
     a: u64,
     b: u64,
     from: u64,
+    src_l: &[f32],
+    src_r: &[f32],
     left: &mut [f32],
     right: &mut [f32],
 ) {
-    let src = &clip.sample;
     let (fade_in, fade_out) = (clip.fade_in as u64, clip.fade_out as u64);
     // The fade-out covers the frames with fewer than `fade_out` left.
     let out_from = if fade_out > 0 {
@@ -270,9 +303,9 @@ fn mix_shaped(
         }
         let fading_out = into >= out_from;
         let o = (start + into - from) as usize;
-        let s = (clip.offset + into) as usize;
+        let s = (start + into - a) as usize;
         let k = (end - into) as usize;
-        let (sl, sr) = (&src.left[s..s + k], &src.right[s..s + k]);
+        let (sl, sr) = (&src_l[s..s + k], &src_r[s..s + k]);
         let (dl, dr) = (&mut left[o..o + k], &mut right[o..o + k]);
         // Each piece as a start and a step a frame across the run (exact to well under 1e-6:
         // the run is at most one piece long, the values about 1).
@@ -986,6 +1019,24 @@ impl Delay {
     }
 }
 
+/// Frames a warped clip's new render crossfades with its old one over (about 43 ms).
+pub const SWAP: u64 = 2048;
+
+/// The gain at timeline frame `frame` of a render swapping in (`out` false) or out (`out`
+/// true) on frame `at`: equal power across [`SWAP`] frames from `at`, so the two (the same
+/// music, rendered for two tempos) keep their loudness through it; before `at` only the old
+/// one sounds, after it only the new.
+pub fn swap_gain(frame: u64, at: u64, out: bool) -> f32 {
+    let x = (frame.saturating_sub(at) as f64 / SWAP as f64).min(1.0) as f32;
+    let x = if frame < at { 0.0 } else { x };
+    let a = x * std::f32::consts::FRAC_PI_2;
+    if out {
+        a.cos()
+    } else {
+        a.sin()
+    }
+}
+
 /// Frames [`Declick`] bends a jump over (2 ms).
 pub const DECLICK: usize = 96;
 
@@ -1053,6 +1104,19 @@ impl Declick {
 #[cfg(test)]
 mod tests {
     use super::{curve_shape, envelope_at, envelope_curve_at};
+
+    #[test]
+    fn a_swap_crossfades_with_equal_power_from_its_frame() {
+        use super::{swap_gain, SWAP};
+        assert_eq!(swap_gain(100, 1000, false), 0.0);
+        assert_eq!(swap_gain(100, 1000, true), 1.0);
+        assert_eq!(swap_gain(1000 + SWAP, 1000, false), 1.0);
+        assert!(swap_gain(1000 + SWAP + 5, 1000, true).abs() < 1e-6);
+        for f in (1000..1000 + SWAP).step_by(97) {
+            let (i, o) = (swap_gain(f, 1000, false), swap_gain(f, 1000, true));
+            assert!((i * i + o * o - 1.0).abs() < 1e-5, "power kept at {f}");
+        }
+    }
 
     #[test]
     fn a_jump_bends_over_and_nothing_else_changes() {

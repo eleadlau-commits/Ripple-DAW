@@ -6,6 +6,11 @@
 //! its warp markers and the song's tempo map, worked out by the page) in one of Ableton's warp
 //! modes ([`Mode`]): Beats slices at transients, Tones is WSOLA, Complex a phase vocoder with
 //! phase locking, Re-Pitch varispeed. [`transients`] finds where the hits are.
+//!
+//! Tones and Re-Pitch also run in real time in the engine ([`ClipWarp`]): placed by beats and
+//! warped as they play, so a tempo change is heard at once.
+
+use crate::clock::Timeline;
 
 /// Window length (about 43 ms at 48 kHz) and the output hop between windows.
 const N: usize = 2048;
@@ -351,7 +356,6 @@ fn wsola(
     let start = from as isize - HS as isize;
     let size = n + HS + N;
     let win = hann(N);
-    let mono: Vec<f32> = left.iter().zip(right).map(|(a, b)| a + b).collect();
     let at = |x: &[f32], i: isize| -> f32 {
         if i < 0 || i as usize >= x.len() {
             0.0
@@ -368,33 +372,11 @@ fn wsola(
             break;
         }
         let nominal = (map.src_at(p as f64 + HS as f64) - HS as f64).round() as isize;
+        // The first two where the map puts them (as the engine's, which starts its windows
+        // afresh after a jump without a search, so no block pays for one); then lined up.
         let pos = match prev {
-            None => nominal,
-            Some(prev) => {
-                let target = prev + HS as isize;
-                let mut best = nominal;
-                let mut best_score = f32::NEG_INFINITY;
-                let lo = (nominal - SEEK as isize).max(0);
-                let mut cand = lo;
-                while cand <= nominal + SEEK as isize {
-                    let (mut xy, mut yy) = (0.0f32, 1e-9f32);
-                    let mut j = 0;
-                    while j < HS {
-                        let a = at(&mono, target + j as isize);
-                        let b = at(&mono, cand + j as isize);
-                        xy += a * b;
-                        yy += b * b;
-                        j += STEP * 2;
-                    }
-                    let score = xy / yy.sqrt();
-                    if score > best_score {
-                        best_score = score;
-                        best = cand;
-                    }
-                    cand += STEP as isize;
-                }
-                best
-            }
+            Some(prev) if k >= 2 => line_up(left, right, prev + HS as isize, nominal),
+            _ => nominal,
         };
         let o = (p - start) as usize;
         for j in 0..N {
@@ -786,14 +768,599 @@ pub fn transients(left: &[f32], right: &[f32]) -> Vec<u32> {
     out
 }
 
+// ---- Warping in real time ----
+//
+// Tones (WSOLA) and Re-Pitch run in the engine as the clip plays, from the recording itself:
+// the clip is placed by beats, and each window's place in the recording is worked out from the
+// tempo playing now, so a tempo change (or a scene's, or a ramp) is heard at once, with nothing
+// rendered again. The WSOLA here is the offline one ([`render`]) taken a window at a time: from
+// a clip's start it gives the same windows, from the same places, so it sounds the same.
+// Everything it keeps is made with the clip, on the control side.
+
+/// How a warped clip is played: from the page's render, or warped here as it plays.
+#[derive(Debug)]
+pub struct ClipWarp {
+    mode: Mode,
+    /// The song's beat that the recording's first frame falls on.
+    beat0: f64,
+    /// Beats from `beat0` to frames of the recording (the clip's warp markers).
+    map: WarpMap,
+    /// Where the clip plays on the song, in beats.
+    from_beat: f64,
+    to_beat: f64,
+    /// Tones' windows (none for Re-Pitch, or for a render).
+    live: Option<Box<Live>>,
+    /// Re-Pitch: where the source was at the frame the last block ended on.
+    last: Option<(u64, f64)>,
+    /// A render taking the place of the clip's last one: they crossfade on the next bar line.
+    swap: bool,
+}
+
+impl ClipWarp {
+    /// A clip the page rendered (Beats, Complex): its audio is right for the tempo it was made
+    /// at. When the tempo changes it moves with its beat (the part under the playhead carries
+    /// on where it was, so it doesn't jump) until the page's new render takes its place.
+    pub fn rendered() -> Self {
+        Self {
+            mode: Mode::Beats,
+            beat0: 0.0,
+            map: WarpMap::new(&[]),
+            from_beat: 0.0,
+            to_beat: 0.0,
+            live: None,
+            last: None,
+            swap: false,
+        }
+    }
+
+    /// A render that takes over from the clip's last one (the same clip number) on the next
+    /// bar line, the two crossfading there ([`crate::dsp::swap_gain`]), rather than at once.
+    pub fn swapping(mut self) -> Self {
+        self.swap = true;
+        self
+    }
+
+    /// Whether it swaps in on a bar line.
+    pub fn swaps(&self) -> bool {
+        self.swap
+    }
+
+    /// A clip warped as it plays from its recording (the clip's sample), in `mode` (Tones or
+    /// Re-Pitch; anything else is played as Tones). `points`: (beats from `beat0`, frame of the
+    /// recording), both increasing, as the warp markers put them. It plays from beat
+    /// `from_beat` to `to_beat` of the song. Allocates: make it on the control side.
+    pub fn live(
+        mode: Mode,
+        beat0: f64,
+        points: &[(f64, f64)],
+        from_beat: f64,
+        to_beat: f64,
+    ) -> Self {
+        let mode = if mode == Mode::Repitch {
+            Mode::Repitch
+        } else {
+            Mode::Tones
+        };
+        Self {
+            mode,
+            beat0,
+            map: WarpMap::new(points),
+            from_beat,
+            to_beat: to_beat.max(from_beat),
+            live: (mode == Mode::Tones).then(|| Box::new(Live::new())),
+            last: None,
+            swap: false,
+        }
+    }
+
+    /// Whether it is warped here as it plays (else it is a render).
+    pub fn is_live(&self) -> bool {
+        self.to_beat > self.from_beat
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The playhead moved by `delta` frames keeping its beat (a tempo change): what it is
+    /// playing carries on without a break.
+    pub(crate) fn shift(&mut self, delta: i64) {
+        if let Some(live) = &mut self.live {
+            live.shift(delta);
+        }
+        if let Some((at, s)) = self.last {
+            self.last = Some(((at as i64 + delta).max(0) as u64, s));
+        }
+    }
+
+    /// Where it plays under `tl`: its first timeline frame and its length in frames.
+    pub(crate) fn place(&self, tl: &Timeline) -> (u64, u64) {
+        let a = tl.frame_at(self.from_beat).round().max(0.0) as u64;
+        let b = tl.frame_at(self.to_beat).round().max(0.0) as u64;
+        (a, b.saturating_sub(a))
+    }
+
+    /// The recording's frame (fractional) heard at timeline frame `frame` under `tl`.
+    pub(crate) fn src_at(&self, tl: &Timeline, frame: f64) -> f64 {
+        self.map.src_at(tl.beat_at(frame) - self.beat0)
+    }
+
+    /// Adds what it plays in the block starting at timeline frame `from` (its gain, fades and
+    /// shape as `clip` has them; `clip.sample` is the recording). Returns whether it sounded.
+    pub(crate) fn mix(
+        &mut self,
+        clip: &crate::Clip,
+        tl: &Timeline,
+        from: u64,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        let (start, len) = self.place(tl);
+        let n = left.len() as u64;
+        let a = from.max(start);
+        let b = (from + n).min(start + len);
+        if a >= b {
+            self.last = None;
+            return false;
+        }
+        let src = &*clip.sample;
+        let grid0 = tl.frame_at(self.beat0).round() as i64;
+        let mut buf = [[0.0f32; CHUNK]; 2];
+        let mut t = a;
+        while t < b {
+            let k = ((b - t) as usize).min(CHUNK);
+            let [bl, br] = &mut buf;
+            let (bl, br) = (&mut bl[..k], &mut br[..k]);
+            match &mut self.live {
+                Some(live) => {
+                    let map = &self.map;
+                    let beat0 = self.beat0;
+                    live.fill(t as i64, grid0, &src.left, &src.right, bl, br, |f| {
+                        map.src_at(tl.beat_at(f) - beat0)
+                    });
+                }
+                None => {
+                    // Re-Pitch: the source position, straight across each run of frames.
+                    let s0 = match self.last {
+                        Some((at, s)) if at == t => s,
+                        _ => self.src_at(tl, t as f64),
+                    };
+                    let s1 = self.src_at(tl, (t + k as u64) as f64);
+                    repitch_run(&src.left, &src.right, s0, s1, bl, br);
+                    self.last = Some((t + k as u64, s1));
+                }
+            }
+            crate::dsp::mix_source(clip, start, len, t, t + k as u64, from, bl, br, left, right);
+            t += k as u64;
+        }
+        true
+    }
+}
+
+/// Frames a warped clip makes at a time (on the stack).
+const CHUNK: usize = 256;
+
+/// Re-Pitch over a run: the source read (cubic) from `s0` at the first frame towards `s1` at
+/// the frame after the last, in a straight line.
+pub fn repitch_run(left: &[f32], right: &[f32], s0: f64, s1: f64, ol: &mut [f32], or: &mut [f32]) {
+    let k = ol.len().min(or.len());
+    let step = (s1 - s0) / k.max(1) as f64;
+    for i in 0..k {
+        let s = s0 + step * i as f64;
+        ol[i] = cubic(left, s);
+        or[i] = cubic(right, s);
+    }
+}
+
+/// Where a window lines up best: the place within [`SEEK`] of `nominal` whose start sounds
+/// most like what would have followed the last window (from `target`), judged on left plus
+/// right. The same arithmetic as the offline WSOLA's.
+pub fn line_up(left: &[f32], right: &[f32], target: isize, nominal: isize) -> isize {
+    let len = left.len().min(right.len());
+    let mono = |i: isize| -> f32 {
+        if i < 0 || i as usize >= len {
+            0.0
+        } else {
+            left[i as usize] + right[i as usize]
+        }
+    };
+    let mut best = nominal;
+    let mut best_score = f32::NEG_INFINITY;
+    let mut cand = (nominal - SEEK as isize).max(0);
+    while cand <= nominal + SEEK as isize {
+        let (mut xy, mut yy) = (0.0f32, 1e-9f32);
+        let mut j = 0;
+        while j < HS {
+            let a = mono(target + j as isize);
+            let b = mono(cand + j as isize);
+            xy += a * b;
+            yy += b * b;
+            j += STEP * 2;
+        }
+        let score = xy / yy.sqrt();
+        if score > best_score {
+            best_score = score;
+            best = cand;
+        }
+        cand += STEP as isize;
+    }
+    best
+}
+
+/// The first frame of the window-sized stretch (a segment) that holds `frame`, on a grid of
+/// [`HS`] counted from `grid0` (where the clip's recording starts, so the windows fall where
+/// the offline render's do).
+pub fn segment_start(frame: i64, grid0: i64) -> i64 {
+    frame - (frame - grid0).rem_euclid(HS as i64)
+}
+
+/// How many places a window's line-up tries ([`line_up`]).
+const CANDIDATES: usize = 2 * SEEK / STEP + 1;
+
+/// A window's line-up done a few places at a time ([`line_up`]'s arithmetic, in its order, so
+/// it finds the same place), spread over the segment before the window is needed, so no block
+/// pays for a whole one.
+#[derive(Debug, Clone, Copy)]
+struct Search {
+    target: isize,
+    nominal: isize,
+    cand: isize,
+    best: isize,
+    best_score: f32,
+    /// Its nominal place must be worked out again (just begun, or the tempo changed).
+    fresh: bool,
+}
+
+impl Search {
+    fn idle() -> Self {
+        Self {
+            target: 0,
+            nominal: 0,
+            cand: 0,
+            best: 0,
+            best_score: f32::NEG_INFINITY,
+            fresh: true,
+        }
+    }
+
+    fn begin(&mut self, target: isize, nominal: isize) {
+        *self = Self {
+            target,
+            nominal,
+            cand: (nominal - SEEK as isize).max(0),
+            best: nominal,
+            best_score: f32::NEG_INFINITY,
+            fresh: false,
+        };
+    }
+
+    fn done(&self) -> bool {
+        self.cand > self.nominal + SEEK as isize
+    }
+
+    /// Tries up to `count` more places.
+    fn run(&mut self, left: &[f32], right: &[f32], count: usize) {
+        let len = left.len().min(right.len());
+        let mono = |i: isize| -> f32 {
+            if i < 0 || i as usize >= len {
+                0.0
+            } else {
+                left[i as usize] + right[i as usize]
+            }
+        };
+        for _ in 0..count {
+            if self.done() {
+                return;
+            }
+            let (mut xy, mut yy) = (0.0f32, 1e-9f32);
+            let mut j = 0;
+            while j < HS {
+                let a = mono(self.target + j as isize);
+                let b = mono(self.cand + j as isize);
+                xy += a * b;
+                yy += b * b;
+                j += STEP * 2;
+            }
+            let score = xy / yy.sqrt();
+            if score > self.best_score {
+                self.best_score = score;
+                self.best = self.cand;
+            }
+            self.cand += STEP as isize;
+        }
+    }
+}
+
+/// WSOLA a window at a time, for the audio thread: the stretch of output being heard (one
+/// segment: the second half of a window over the first half of the next), the half of the
+/// last window still to be added to the next, and the next window's line-up under way. Made
+/// with its clip.
+#[derive(Debug)]
+pub(crate) struct Live {
+    win: Vec<f32>,
+    /// The last window's second half, weighted, and its weights.
+    tail: [Vec<f32>; 2],
+    tail_w: Vec<f32>,
+    /// The segment being heard, finished.
+    seg: [Vec<f32>; 2],
+    /// Its first timeline frame, and whether there is one.
+    seg_start: i64,
+    have: bool,
+    /// Where in the recording the last window was taken from.
+    prev: isize,
+    search: Search,
+}
+
+impl Live {
+    fn new() -> Self {
+        Self {
+            win: hann(N),
+            tail: [vec![0.0; HS], vec![0.0; HS]],
+            tail_w: vec![0.0; HS],
+            seg: [vec![0.0; HS], vec![0.0; HS]],
+            seg_start: 0,
+            have: false,
+            prev: 0,
+            search: Search::idle(),
+        }
+    }
+
+    /// The playhead moved by `delta` frames with the music keeping its place (a tempo change):
+    /// what is being heard carries on, and the next window's place is worked out again.
+    fn shift(&mut self, delta: i64) {
+        self.seg_start += delta;
+        self.search.fresh = true;
+    }
+
+    /// Fills `ol`, `or` with the output from timeline frame `t` on. `src_at`: the recording's
+    /// frame heard at a timeline frame. A frame outside the segment held, other than the next
+    /// one's, starts the windows afresh there (a jump).
+    #[allow(clippy::too_many_arguments)]
+    fn fill(
+        &mut self,
+        t: i64,
+        grid0: i64,
+        left: &[f32],
+        right: &[f32],
+        ol: &mut [f32],
+        or: &mut [f32],
+        src_at: impl Fn(f64) -> f64,
+    ) {
+        let k = ol.len().min(or.len());
+        let h = HS as i64;
+        let mut i = 0;
+        while i < k {
+            let f = t + i as i64;
+            if !self.have || f < self.seg_start || f >= self.seg_start + 2 * h {
+                // A jump (or the start): the window before, then this segment's, both where
+                // the map puts them (as the offline render's first two).
+                let s = segment_start(f, grid0);
+                self.window(s - h, None, left, right, &src_at);
+                self.window(s, None, left, right, &src_at);
+                self.seg_start = s;
+                self.have = true;
+                self.search.fresh = true;
+            } else if f >= self.seg_start + h {
+                let s = self.seg_start + h;
+                // Lined up if the search had the frames to finish (it always has from a
+                // segment's start); else where the map puts it, rather than make this block
+                // pay for the rest (just after a jump, or a tempo change late in a segment).
+                let pos = (!self.search.fresh && self.search.done()).then_some(self.search.best);
+                self.window(s, pos, left, right, &src_at);
+                self.seg_start = s;
+                self.search.fresh = true;
+            }
+            // The next window's line-up, in step with the frames heard (and a place ahead).
+            let next = self.seg_start + h;
+            self.ready(next, &src_at);
+            let o = (f - self.seg_start) as usize;
+            let m = (HS - o).min(k - i);
+            self.search
+                .run(left, right, (m * CANDIDATES).div_ceil(HS) + 1);
+            ol[i..i + m].copy_from_slice(&self.seg[0][o..o + m]);
+            or[i..i + m].copy_from_slice(&self.seg[1][o..o + m]);
+            i += m;
+        }
+    }
+
+    /// Begins the line-up of the window starting at `p`, if it hasn't been.
+    fn ready(&mut self, p: i64, src_at: &impl Fn(f64) -> f64) {
+        if self.search.fresh {
+            let nominal = (src_at(p as f64 + HS as f64) - HS as f64).round() as isize;
+            self.search.begin(self.prev + HS as isize, nominal);
+        }
+    }
+
+    /// Takes the window that starts at timeline frame `p` from the recording at `pos` (`None`:
+    /// where the map puts it): its first half finishes the segment from `p` (over the last
+    /// window's second half), its second half waits for the next.
+    fn window(
+        &mut self,
+        p: i64,
+        pos: Option<isize>,
+        left: &[f32],
+        right: &[f32],
+        src_at: &impl Fn(f64) -> f64,
+    ) {
+        let pos =
+            pos.unwrap_or_else(|| (src_at(p as f64 + HS as f64) - HS as f64).round() as isize);
+        let len = left.len().min(right.len());
+        let at = |x: &[f32], i: isize| -> f32 {
+            if i < 0 || i as usize >= len {
+                0.0
+            } else {
+                x[i as usize]
+            }
+        };
+        let [tl, tr] = &mut self.tail;
+        let [sl, sr] = &mut self.seg;
+        for j in 0..HS {
+            let w = self.win[j];
+            let norm = self.tail_w[j] + w;
+            let g = if norm > 1e-3 { 1.0 / norm } else { 0.0 };
+            sl[j] = (tl[j] + at(left, pos + j as isize) * w) * g;
+            sr[j] = (tr[j] + at(right, pos + j as isize) * w) * g;
+            let w2 = self.win[HS + j];
+            tl[j] = at(left, pos + (HS + j) as isize) * w2;
+            tr[j] = at(right, pos + (HS + j) as isize) * w2;
+            self.tail_w[j] = w2;
+        }
+        self.prev = pos;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn sine(freq: f32, frames: usize) -> Vec<f32> {
         (0..frames)
             .map(|i| (std::f32::consts::TAU * freq * i as f32 / 48_000.0).sin() * 0.5)
             .collect()
+    }
+
+    /// A recording with some movement in it: two tones, one swelling, and a few clicks.
+    fn music(frames: usize) -> (Vec<f32>, Vec<f32>) {
+        let l: Vec<f32> = (0..frames)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                let swell = 0.5 + 0.5 * (std::f32::consts::TAU * 1.5 * t).sin();
+                let click = if i % 12_000 < 40 { 0.4 } else { 0.0 };
+                0.3 * (std::f32::consts::TAU * 220.0 * t).sin()
+                    + 0.2 * swell * (std::f32::consts::TAU * 331.0 * t).sin()
+                    + click
+            })
+            .collect();
+        let r = l
+            .iter()
+            .enumerate()
+            .map(|(i, x)| x * 0.8 + 0.01 * (i % 7) as f32)
+            .collect();
+        (l, r)
+    }
+
+    /// Plays a live warp from timeline frame `from` for `frames` in blocks of odd sizes.
+    fn play_live(
+        w: &mut ClipWarp,
+        clip: &crate::Clip,
+        tl: &Timeline,
+        from: u64,
+        frames: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let (mut l, mut r) = (vec![0.0; frames], vec![0.0; frames]);
+        let sizes = [128, 333, 64, 1, 512, 77];
+        let mut at = 0;
+        let mut k = 0;
+        while at < frames {
+            let n = sizes[k % sizes.len()].min(frames - at);
+            w.mix(
+                clip,
+                tl,
+                from + at as u64,
+                &mut l[at..at + n],
+                &mut r[at..at + n],
+            );
+            at += n;
+            k += 1;
+        }
+        (l, r)
+    }
+
+    fn worst(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    #[test]
+    fn a_segment_starts_on_the_hop_grid_from_the_recordings_start() {
+        assert_eq!(segment_start(0, 0), 0);
+        assert_eq!(segment_start(1023, 0), 0);
+        assert_eq!(segment_start(1024, 0), 1024);
+        assert_eq!(segment_start(1500, 100), 1124);
+        assert_eq!(segment_start(50, 100), 100 - 1024);
+    }
+
+    #[test]
+    fn lining_up_finds_where_the_audio_goes_on() {
+        // A sine: what follows a window from `target` is best matched a whole period on.
+        let x = sine(250.0, 20_000);
+        let at = line_up(&x, &x, 6000 + HS as isize, 7000);
+        let period = 48_000.0 / 250.0;
+        let d = (at - (6000 + HS as isize)) as f32 / period;
+        assert!((d - d.round()).abs() < 0.05, "{at}: {d} periods");
+    }
+
+    #[test]
+    fn live_tones_sound_like_the_offline_render() {
+        // A recording at 100 bpm played in a song at 120: beats 0..10.
+        let (sl, sr) = music(10 * 28_800 + 4_000);
+        let pts_beats = [(0.0, 0.0), (10.0, 10.0 * 28_800.0)];
+        let tl = Timeline::new(crate::dsp::Grid::new(120.0, 4, 0), None);
+        let total = 10 * 24_000;
+        let map = WarpMap::new(&[(0.0, 0.0), (total as f64, 10.0 * 28_800.0)]);
+        let (ol, or) = render(&sl, &sr, &map, Mode::Tones, 0, total, &[], 1.0);
+        let sample = Arc::new(crate::Sample::new(sl.clone(), sr.clone()));
+        let clip = crate::Clip::whole(1, 0, sample);
+        let mut w = ClipWarp::live(Mode::Tones, 0.0, &pts_beats, 0.0, 10.0);
+        let (l, r) = play_live(&mut w, &clip, &tl, 0, total);
+        assert!(ol.iter().any(|x| x.abs() > 0.3));
+        let e = worst(&l, &ol).max(worst(&r, &or));
+        assert!(e < 1e-4, "live against offline: {e}");
+        // Started mid-way (a seek): its windows line up from there, so its waves needn't
+        // meet the render's frame for frame, but it is as loud, window by window.
+        let mut w = ClipWarp::live(Mode::Tones, 0.0, &pts_beats, 0.0, 10.0);
+        let from = 100_000;
+        let (l, _) = play_live(&mut w, &clip, &tl, from, 40_960);
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        for (i, part) in l.chunks(4096).enumerate() {
+            let o = from as usize + i * 4096;
+            let (a, b) = (rms(part), rms(&ol[o..o + part.len()]));
+            assert!(
+                (a / b - 1.0).abs() < 0.2,
+                "after a seek, window {i}: {a} against {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_repitch_sounds_like_the_offline_render() {
+        let (sl, sr) = music(10 * 28_800 + 4_000);
+        let tl = Timeline::new(crate::dsp::Grid::new(120.0, 4, 0), None);
+        let total = 10 * 24_000;
+        let map = WarpMap::new(&[(0.0, 0.0), (total as f64, 10.0 * 28_800.0)]);
+        let (ol, _) = render(&sl, &sr, &map, Mode::Repitch, 0, total, &[], 1.0);
+        let sample = Arc::new(crate::Sample::new(sl, sr));
+        let clip = crate::Clip::whole(1, 0, sample);
+        let pts = [(0.0, 0.0), (10.0, 10.0 * 28_800.0)];
+        let mut w = ClipWarp::live(Mode::Repitch, 0.0, &pts, 0.0, 10.0);
+        let (l, _) = play_live(&mut w, &clip, &tl, 0, total);
+        let e = worst(&l, &ol);
+        assert!(e < 1e-3, "live against offline: {e}");
+    }
+
+    #[test]
+    fn a_live_warp_follows_a_tempo_change_at_once_without_a_jump() {
+        let (sl, sr) = music(16 * 28_800);
+        let sample = Arc::new(crate::Sample::new(sl, sr));
+        let clip = crate::Clip::whole(1, 0, sample);
+        let pts = [(0.0, 0.0), (16.0, 16.0 * 28_800.0)];
+        let mut w = ClipWarp::live(Mode::Tones, 0.0, &pts, 0.0, 16.0);
+        let t120 = Timeline::new(crate::dsp::Grid::new(120.0, 4, 0), None);
+        let t90 = Timeline::new(crate::dsp::Grid::new(90.0, 4, 0), None);
+        // Four beats at 120, then (the playhead keeping its beat: frame 96000 → 128000) at 90.
+        let (a, _) = play_live(&mut w, &clip, &t120, 0, 96_000);
+        let (b, _) = play_live(&mut w, &clip, &t90, 128_000, 64_000);
+        // The recording's place follows the beat at once: beat 4 is its frame 115200.
+        assert!((w.src_at(&t90, 128_000.0) - 4.0 * 28_800.0).abs() < 1e-6);
+        assert_eq!(w.place(&t90), (0, 16 * 32_000));
+        // The join is no worse than the audio's own steps around it (no restart, no click).
+        let own = a[90_000..96_000]
+            .windows(2)
+            .fold(0.0f32, |m, p| m.max((p[1] - p[0]).abs()));
+        assert!((b[0] - a[95_999]).abs() <= own * 2.0 + 0.05);
+        assert!(b.iter().any(|x| x.abs() > 0.3));
     }
 
     fn crossings(x: &[f32]) -> f32 {

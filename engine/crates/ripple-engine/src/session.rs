@@ -86,6 +86,9 @@ pub(crate) enum Held {
 struct Play {
     held: Held,
     scene: Option<u16>,
+    /// Frames a beat its notes were made at, when that is not the tempo now (it changed
+    /// while the clip played or waited): its notes then keep their beats.
+    made: Option<f64>,
 }
 
 /// What happens next (a clip, or a stop: `held` none), on which frame, and how many frames
@@ -99,6 +102,8 @@ struct Next {
     /// The engine asked for it (a follow action, Repeat, an edit taking over), not the page.
     auto: bool,
     follow: bool,
+    /// As [`Play::made`].
+    made: Option<f64>,
 }
 
 /// What a track's session does, for the page ([`crate::Status::session`]). Frames are the
@@ -220,6 +225,7 @@ impl Session {
             back,
             auto: false,
             follow: false,
+            made: None,
         })
     }
 
@@ -242,6 +248,7 @@ impl Session {
             back: origin.map_or(0, |o| at.saturating_sub(o)),
             auto: false,
             follow: false,
+            made: None,
         }))
     }
 
@@ -329,7 +336,18 @@ impl Session {
 
     /// The tempo changed from `old` to `new` with the music keeping its place: every frame
     /// held moves to the frame of the same beat.
-    pub fn retime(&mut self, old: &Timeline, new: &Timeline) {
+    /// Notes made at the old tempo keep their beats from then on ([`Play::made`]), except a
+    /// clip waiting for `landing` (a scene's tempo landing with it: made at the new tempo).
+    pub fn retime(&mut self, old: &Timeline, new: &Timeline, landing: Option<u64>) {
+        let fpb = |f: u64| old.frames_per_beat(real(f));
+        if let Some(p) = &mut self.playing {
+            p.made.get_or_insert(fpb(self.start));
+        }
+        if let Some(n) = &mut self.next {
+            if n.made.is_none() && landing.map(|l| l + V) != Some(n.at) {
+                n.made = Some(fpb(n.at));
+            }
+        }
         let map = |f: u64| fv(clock::keep_beat(old, new, real(f)));
         if self.last != 0 {
             self.last = map(self.last);
@@ -422,7 +440,10 @@ impl Session {
             .and_then(|p| clip_of(&self.slots, &p.held))
         {
             // Cut where the next one starts: its notes end on that frame.
-            ok &= notes_loop(c, &info, self.base, from, from, from, cut, to, events, tl);
+            let made = self.playing.as_ref().and_then(|p| p.made);
+            ok &= notes_loop(
+                c, &info, made, self.base, from, from, from, cut, to, events, tl,
+            );
         }
         if let (Some(cut), Some(nx)) = (cut, &self.next) {
             if let Some((c, info)) = nx.held.as_ref().and_then(|h| clip_of(&self.slots, h)) {
@@ -433,7 +454,9 @@ impl Session {
                     .filter(|&(s, _)| s <= cut)
                     .last()
                     .map_or(at, |(s, _)| s.max(at));
-                ok &= notes_loop(c, &info, at, from, since, cut, None, to, events, tl);
+                ok &= notes_loop(
+                    c, &info, nx.made, at, from, since, cut, None, to, events, tl,
+                );
             }
         }
         ok
@@ -463,6 +486,7 @@ impl Session {
                 let play = nx.held.map(|held| Play {
                     held,
                     scene: nx.scene,
+                    made: nx.made,
                 });
                 if let Some(old) = std::mem::replace(&mut self.playing, play) {
                     gone(old.held);
@@ -498,6 +522,7 @@ impl Session {
                     back: at.saturating_sub(self.base),
                     auto: true,
                     follow: false,
+                    made: None,
                 });
                 if let Some(h) = old.and_then(|n| n.held) {
                     gone(h);
@@ -555,6 +580,7 @@ impl Session {
                 back: 0,
                 auto: true,
                 follow: true,
+                made: None,
             },
             Target::Scene(j) => Next {
                 held: Some(Held::Slot(j as u16)),
@@ -563,6 +589,7 @@ impl Session {
                 back: self.legato_back(j, at),
                 auto: true,
                 follow: true,
+                made: None,
             },
         };
         self.next = Some(next);
@@ -603,6 +630,7 @@ impl Session {
             back: self.legato_back(sc as usize, at),
             auto: true,
             follow: false,
+            made: None,
         });
     }
 
@@ -727,6 +755,7 @@ fn mix_loop(
 fn notes_loop(
     c: &SessionClip,
     info: &SlotInfo,
+    made: Option<f64>,
     base: u64,
     block: u64,
     since: u64,
@@ -742,6 +771,20 @@ fn notes_loop(
     let mut ok = true;
     let stop = cut.unwrap_or(u64::MAX);
     for (s, len) in iterations(c.len, info, base, from, cut.unwrap_or(to), tl) {
+        if let (Some(fpb), true) = (made, info.beats > 0.0) {
+            // Made at another tempo: each note at its beat from the loop's start.
+            let b = tl.beat_at(real(s));
+            let at = |r: u64| fv(tl.frame_at(b + r as f64 / fpb));
+            let rel = |f: u64| (tl.beat_at(real(f)) - b) * fpb;
+            let end = (s + len).min(at(m.len)).min(stop);
+            if end < s {
+                continue;
+            }
+            let hi = to.min(end + 1);
+            ok &=
+                crate::note_events_remapped(&m.notes, at, rel, end, block, since, from, hi, events);
+            continue;
+        }
         // Each time round ends its notes at the loop's end (or where the clip stops).
         let end = (s + len.min(m.len)).min(stop);
         if end < s {

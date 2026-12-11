@@ -386,3 +386,378 @@ fn a_tempo_change_that_keeps_the_beat_does_not_click() {
         );
     }
 }
+
+// ---- Notes across tempo changes (Live never cuts a note when the tempo changes) ----
+
+fn pad_synth() -> ripple_engine::synth::SynthSettings {
+    use ripple_engine::synth;
+    synth::SynthSettings {
+        osc1: synth::Wave::Sine,
+        osc2_mix: 0.0,
+        cutoff: 18_000.0,
+        filter_env: 0.0,
+        gain_db: 0.0,
+        amp: synth::Adsr {
+            attack_ms: 0.1,
+            decay_ms: 10.0,
+            sustain: 1.0,
+            release_ms: 5.0,
+        },
+        ..Default::default()
+    }
+}
+
+fn pad_track(c: &mut Controller, track: usize) {
+    c.send(Command::SetInstrument {
+        track,
+        synth: Some(pad_synth()),
+    })
+    .unwrap();
+}
+
+fn held(id: u32, start: u64, len: u64, note_len: u64) -> ripple_engine::MidiClip {
+    use ripple_engine::{MidiClip, Note, Notes};
+    MidiClip {
+        id,
+        start,
+        len,
+        notes: Arc::new(Notes::new(vec![Note {
+            start: 0,
+            len: note_len,
+            pitch: 57,
+            velocity: 1.0,
+        }])),
+    }
+}
+
+/// The loudest frame of each 128-frame block.
+fn peaks(l: &[f32]) -> Vec<f32> {
+    l.chunks(128)
+        .map(|b| b.iter().fold(0.0f32, |m, x| m.max(x.abs())))
+        .collect()
+}
+
+#[test]
+fn a_held_note_sounds_across_a_header_tempo_change_and_ends_on_its_beat() {
+    let (mut e, mut c) = engine();
+    tempo(&mut c, 120.0, None, false, None);
+    pad_track(&mut c, 0);
+    // Six beats long at 120 bpm.
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: held(1, 0, 4 * BAR, 6 * 24_000),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let before = run(&mut e, 48_000); // two beats
+    assert!(peaks(&before[1000..]).iter().all(|&p| p > 0.3));
+    // 90 bpm: the note has four beats to go, 128000 frames now.
+    tempo(&mut c, 90.0, None, true, None);
+    let after = run(&mut e, 64_000 + 1_280);
+    assert_eq!(c.status().position(), 64_000 + 64_000 + 1_280);
+    assert!(
+        peaks(&after).iter().all(|&p| p > 0.3),
+        "the note never stops through the change"
+    );
+    // The page sends the clip again at the new tempo, mid-note: it carries on.
+    c.send(Command::RemoveMidiClip { track: 0, id: 1 }).unwrap();
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: held(1, 0, 4 * 128_000, 6 * 32_000),
+    })
+    .unwrap();
+    let pos = c.status().position() as usize;
+    let end = 6 * 32_000; // beat 6 at 90 bpm
+    let rest = run(&mut e, end - pos + 4_800);
+    let p = peaks(&rest[..end - pos - 256]);
+    assert!(p.iter().all(|&x| x > 0.3), "still sounding until beat 6");
+    assert!(
+        rest[end - pos + 1_000..].iter().all(|x| x.abs() < 1e-3),
+        "and let go on beat 6"
+    );
+}
+
+#[test]
+fn a_held_note_ends_on_its_beat_when_the_page_has_not_sent_the_clip_again() {
+    // Faster this time: the note's old end frame is now past its beat.
+    let (mut e, mut c) = engine();
+    tempo(&mut c, 90.0, None, false, None);
+    pad_track(&mut c, 0);
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: held(1, 0, 4 * 128_000, 3 * 32_000),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 32_000); // one beat
+    tempo(&mut c, 120.0, None, true, None);
+    // Beat 1 at 120 is frame 24000; the note ends at beat 3, frame 72000.
+    let l = run(&mut e, 52_000);
+    let p = peaks(&l[..72_000 - 24_000 - 256]);
+    assert!(p.iter().all(|&x| x > 0.3), "sounds to beat 3");
+    assert!(l[72_000 - 24_000 + 1_000..].iter().all(|x| x.abs() < 1e-3));
+}
+
+#[test]
+fn a_held_note_sounds_across_a_scene_tempo_landing_on_a_track_the_scene_leaves_alone() {
+    let (mut e, mut c) = engine();
+    tempo(&mut c, 120.0, None, false, None);
+    pad_track(&mut c, 0);
+    // Track 0 holds a note through bar 3 to beat 10 (frame 240000 at 120).
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: held(1, 2 * BAR - 9_600, 4 * BAR, 10 * 24_000 - (2 * BAR - 9_600)),
+    })
+    .unwrap();
+    // Track 1 launches a scene at bar 3 with 90 bpm.
+    slot(&mut c, 1, 0, 0.25, 4.0, Follow::default());
+    c.send(Command::Seek(2 * BAR - 9_600)).unwrap();
+    c.send(Command::Play).unwrap();
+    c.send(Command::LaunchSlot {
+        track: 1,
+        scene: 0,
+        at: 2 * BAR,
+        origin: None,
+    })
+    .unwrap();
+    tempo(&mut c, 90.0, None, true, Some(2 * BAR));
+    let mut r = vec![0.0; 128];
+    let mut left = Vec::new();
+    // Track 0's own peak, block by block, from the status meters.
+    let mut meter = Vec::new();
+    let bar3 = 8 * 32_000;
+    let end = 10 * 32_000; // beat 10 at 90 bpm
+    while (c.status().position() as usize) < end - 512 {
+        let mut l = vec![0.0; 128];
+        e.process(&mut l, &mut r);
+        meter.push(c.status().take_track_peak(0));
+        left.extend_from_slice(&l);
+    }
+    assert_eq!(c.status().retimed(), 1);
+    assert!(c.status().position() > bar3);
+    assert!(
+        meter.iter().skip(2).all(|&p| p > 0.3),
+        "track 0's pad never drops across the scene's tempo: {:?}",
+        meter
+            .iter()
+            .enumerate()
+            .filter(|(_, &p)| p <= 0.3)
+            .take(5)
+            .collect::<Vec<_>>()
+    );
+    // It ends on beat 10 under the new tempo.
+    let mut tail = Vec::new();
+    for _ in 0..40 {
+        let mut l = vec![0.0; 128];
+        e.process(&mut l, &mut r);
+        tail.push(c.status().take_track_peak(0));
+    }
+    assert!(tail.iter().skip(20).all(|&p| p < 1e-3), "{tail:?}");
+}
+
+#[test]
+fn a_session_note_made_at_the_old_tempo_ends_on_its_beat_not_never() {
+    use ripple_engine::{MidiClip, Note, Notes};
+    let (mut e, mut c) = engine();
+    tempo(&mut c, 120.0, None, false, None);
+    pad_track(&mut c, 0);
+    // A one-bar loop with a note from beat 0 to 1.5, made at 120 bpm.
+    let midi = MidiClip {
+        id: 1,
+        start: 0,
+        len: BAR,
+        notes: Arc::new(Notes::new(vec![Note {
+            start: 0,
+            len: 36_000,
+            pitch: 57,
+            velocity: 1.0,
+        }])),
+    };
+    c.send(Command::SetSlot {
+        track: 0,
+        scene: 0,
+        slot: Some(Box::new(SlotEntry {
+            clip: SessionClip {
+                audio: None,
+                midi: Some(midi),
+                len: BAR,
+                origin: None,
+            },
+            info: SlotInfo {
+                follow: Follow::default(),
+                legato: false,
+                beats: 4.0,
+            },
+        })),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    c.send(Command::LaunchSlot {
+        track: 0,
+        scene: 0,
+        at: 0,
+        origin: None,
+    })
+    .unwrap();
+    run(&mut e, 28_800); // beat 1.2
+                         // 60 bpm: beat 1.2 is frame 57600, where the note's old end (36000) is long past.
+    tempo(&mut c, 60.0, None, true, None);
+    let l = run(&mut e, 48_000);
+    // Beat 1.5 at 60 bpm: frame 72000, 14400 frames on.
+    assert!(
+        peaks(&l[..14_400 - 256]).iter().all(|&p| p > 0.3),
+        "sounds to beat 1.5"
+    );
+    assert!(
+        l[14_400 + 1_000..].iter().all(|x| x.abs() < 1e-3),
+        "and ends there (not left hanging)"
+    );
+}
+
+#[test]
+fn notes_after_a_tempo_change_land_on_their_beats_once_each() {
+    use ripple_engine::{MidiClip, Note, Notes};
+    let (mut e, mut c) = engine();
+    tempo(&mut c, 120.0, None, false, None);
+    pad_track(&mut c, 0);
+    // A short note on each of 8 beats, at 120 bpm.
+    let notes = (0..8)
+        .map(|b| Note {
+            start: b * 24_000,
+            len: 4_000,
+            pitch: 57,
+            velocity: 1.0,
+        })
+        .collect();
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: MidiClip {
+            id: 1,
+            start: 0,
+            len: 2 * BAR,
+            notes: Arc::new(Notes::new(notes)),
+        },
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let mut l = run(&mut e, 60_000); // beat 2.5
+                                     // 180 bpm (16000 a beat): the playhead goes back to frame 40000. Beats 3..7 follow.
+    tempo(&mut c, 180.0, None, true, None);
+    l.extend(run(&mut e, 90_000));
+    // A note starts where the output wakes from silence (64 quiet frames before it).
+    let onsets: Vec<usize> = (1..l.len() - 64)
+        .filter(|&i| {
+            l[i].abs() > 0.0
+                && l[i.saturating_sub(64)..i].iter().all(|x| *x == 0.0)
+                && l[i..i + 64].iter().any(|x| x.abs() > 0.1)
+        })
+        .collect();
+    // Before: beats 0, 1, 2 at 0, 24000, 48000. After: beats 3..7 at 48000 + k·16000 in
+    // frames heard (the playhead went from 60000 to 40000 when 60000 frames were heard).
+    let heard = |beat: usize| 60_000 + beat * 16_000 - 40_000;
+    let want: Vec<usize> = [0, 24_000, 48_000]
+        .into_iter()
+        .chain((3..8).map(heard))
+        .collect();
+    assert_eq!(onsets.len(), want.len(), "{onsets:?}");
+    for (o, w) in onsets.iter().zip(&want) {
+        assert!(o.abs_diff(*w) <= 2, "{onsets:?} against {want:?}");
+    }
+}
+
+#[test]
+fn a_rendered_warped_clip_keeps_its_beat_and_the_one_playing_carries_on() {
+    use ripple_engine::stretch::ClipWarp;
+    let (mut e, mut c) = engine();
+    tempo(&mut c, 120.0, None, false, None);
+    // A ramp, so where it plays from can be read off what it plays.
+    let ramp: Vec<f32> = (0..400_000).map(|i| i as f32 * 1e-6).collect();
+    let sample = Arc::new(Sample::new(ramp.clone(), ramp));
+    c.send(Command::AddWarpedClip {
+        track: 0,
+        clip: Clip::whole(1, 0, sample.clone()),
+        warp: Box::new(ClipWarp::rendered()),
+    })
+    .unwrap();
+    // On another track, one from beat 8 (frame 192000 at 120 bpm).
+    let mut later = Clip::whole(2, 192_000, sample);
+    later.len = 10_000;
+    c.send(Command::AddWarpedClip {
+        track: 1,
+        clip: later,
+        warp: Box::new(ClipWarp::rendered()),
+    })
+    .unwrap();
+    c.send(Command::SetTrackMute {
+        track: 1,
+        mute: true,
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let a = run(&mut e, 48_000);
+    tempo(&mut c, 90.0, None, true, None);
+    let b = run(&mut e, 1_280);
+    // The playing one carries on where it was: no jump in its audio.
+    assert!(
+        (b[0] - a[47_999]).abs() < 3e-6,
+        "{} then {}",
+        a[47_999],
+        b[0]
+    );
+    // The later one is at beat 8 under 90 bpm: frame 256000.
+    c.send(Command::SetTrackMute {
+        track: 0,
+        mute: true,
+    })
+    .unwrap();
+    c.send(Command::SetTrackMute {
+        track: 1,
+        mute: false,
+    })
+    .unwrap();
+    let pos = c.status().position() as usize;
+    let quiet = run(&mut e, 256_000 - pos - 256);
+    assert!(quiet[2_000..].iter().all(|x| *x == 0.0));
+    let on = run(&mut e, 1_024);
+    assert!(on[256..].iter().any(|x| *x != 0.0), "it starts on beat 8");
+}
+
+#[test]
+fn a_new_render_swaps_in_on_the_next_bar_with_a_crossfade() {
+    use ripple_engine::stretch::ClipWarp;
+    let (mut e, mut c) = engine();
+    tempo(&mut c, 120.0, None, false, None);
+    let old = Arc::new(Sample::new(vec![0.5; 400_000], vec![0.5; 400_000]));
+    let new_ = Arc::new(Sample::new(vec![0.25; 400_000], vec![0.25; 400_000]));
+    c.send(Command::AddWarpedClip {
+        track: 0,
+        clip: Clip::whole(7, 0, old),
+        warp: Box::new(ClipWarp::rendered()),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 30_000);
+    // Its new render arrives mid-bar: the old one plays on to bar 2 (frame 96000).
+    c.send(Command::AddWarpedClip {
+        track: 0,
+        clip: Clip::whole(7, 0, new_),
+        warp: Box::new(ClipWarp::rendered().swapping()),
+    })
+    .unwrap();
+    let l = run(&mut e, 70_000);
+    // Levels against the old one's alone (the track's centre pan takes 3 dB off both).
+    let unit = l[1_000] / 0.5;
+    let at = |f: usize| l[f - 30_000] / unit;
+    assert!((at(95_000) - 0.5).abs() < 1e-4, "the old one until the bar");
+    let mid = at(96_000 + 1024);
+    assert!(
+        mid > 0.5 && mid < 0.6,
+        "both through the crossfade (equal power): {mid}"
+    );
+    assert!((at(99_000) - 0.25).abs() < 1e-4, "the new one after it");
+    // The old one is let go of; removing the clip takes the new one off.
+    c.send(Command::RemoveClip { track: 0, id: 7 }).unwrap();
+    let l = run(&mut e, 256);
+    assert!(l[1..].iter().all(|x| *x == 0.0));
+    assert_eq!(c.status().refused(), 0);
+}

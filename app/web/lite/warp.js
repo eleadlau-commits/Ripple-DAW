@@ -47,24 +47,50 @@ export function transientsWith(w, left, right) {
   return new Uint32Array(w.memory.buffer, w.rl_transients_ptr(), n).slice();
 }
 
-// One worker; requests queue in it. Recordings for render() and transients() are handed over
-// once per id and kept there.
-export function createWarper(wasm) {
-  let worker = null;
+// How many warp workers run side by side: the cores but one (for the page and the audio),
+// at least one, at most four.
+export function warpWorkers(cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 2) {
+  return Math.max(1, Math.min(4, cores - 1));
+}
+
+// The worker a request goes to: the one that has its recording already (renders and
+// transients of one recording stay on one worker, so it is handed over once), else the one
+// with the least waiting. `busy[i]`: requests waiting on worker i; `home`: id → worker.
+export function pickWorker(busy, home, id) {
+  if (id != null && home.has(id)) return home.get(id);
+  let best = 0;
+  for (let i = 1; i < busy.length; i++) if (busy[i] < busy[best]) best = i;
+  if (id != null) home.set(id, best);
+  return best;
+}
+
+// A pool of workers (warpWorkers()); requests about one recording queue on its worker, and
+// different recordings render side by side. Recordings for render() and transients() are
+// handed over once per id and kept there.
+export function createWarper(wasm, size = warpWorkers()) {
+  const workers = [];
+  const busy = new Array(size).fill(0);
+  const home = new Map();
   let ref = 0;
   const waiting = new Map();
   const given = new Set();
-  const ask = (msg, left, right) => {
-    if (!worker) {
-      worker = new Worker(new URL('./warp-worker.js', import.meta.url), { type: 'module' });
-      worker.onmessage = (e) => {
+  const worker = (i) => {
+    if (!workers[i]) {
+      const wk = new Worker(new URL('./warp-worker.js', import.meta.url), { type: 'module' });
+      wk.onmessage = (e) => {
         const done = waiting.get(e.data.ref);
         waiting.delete(e.data.ref);
+        busy[i]--;
         if (e.data.error) done?.reject(new Error(e.data.error));
         else done?.resolve(e.data);
       };
-      worker.postMessage({ type: 'init', wasm });
+      wk.postMessage({ type: 'init', wasm });
+      workers[i] = wk;
     }
+    return workers[i];
+  };
+  const ask = (msg, left, right, id = null) => {
+    const i = pickWorker(busy, home, id);
     const transfer = [];
     const m = { ...msg, ref: ++ref };
     if (left) {
@@ -72,9 +98,10 @@ export function createWarper(wasm) {
       m.right = right.slice();
       transfer.push(m.left.buffer, m.right.buffer);
     }
+    busy[i]++;
     return new Promise((resolve, reject) => {
       waiting.set(m.ref, { resolve, reject });
-      worker.postMessage(m, transfer);
+      worker(i).postMessage(m, transfer);
     });
   };
   // The recording goes along only the first time.
@@ -84,10 +111,12 @@ export function createWarper(wasm) {
     return [left, right];
   };
   return {
+    size,
+    pending: () => busy.reduce((a, b) => a + b, 0),
     stretch: (left, right, factor) => ask({ type: 'stretch', factor }, left, right).then((d) => ({ left: d.left, right: d.right })),
     detect: (left, right) => ask({ type: 'detect' }, left, right).then((d) => d.bpm),
-    render: (id, left, right, opts) => ask({ type: 'render', id, opts }, ...keep(id, left, right)).then((d) => ({ left: d.left, right: d.right })),
-    transients: (id, left, right) => ask({ type: 'transients', id }, ...keep(id, left, right)).then((d) => d.marks),
+    render: (id, left, right, opts) => ask({ type: 'render', id, opts }, ...keep(id, left, right), id).then((d) => ({ left: d.left, right: d.right })),
+    transients: (id, left, right) => ask({ type: 'transients', id }, ...keep(id, left, right), id).then((d) => d.marks),
   };
 }
 

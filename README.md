@@ -61,11 +61,15 @@ song's recordings as clips (`?from=flowstate`, see `app/web/lite/handoff.js`). T
 http://localhost:8000/app/web/?demo in Chrome (`?demo` opens the sample song). Drop a `.briktion`
 from Flowstate or audio files onto the tracks.
 
-**Warping:** an audio clip with warp on follows the song's tempo (rendered in a worker,
-`engine/crates/ripple-engine/src/stretch.rs`), in one of Ableton's warp modes, chosen per clip in
+**Warping:** an audio clip with warp on follows the song's tempo
+(`engine/crates/ripple-engine/src/stretch.rs`), in one of Ableton's warp modes, chosen per clip in
 its Clip device: **Beats** (cut at the transients, each slice at its own speed, with an
 envelope), **Tones** (WSOLA), **Complex** (a phase vocoder with phase locking, fresh at each hit)
-or **Re-Pitch** (varispeed). Dropped files with a clear beat warp on with their detected tempo;
+or **Re-Pitch** (varispeed). Tones and Re-Pitch are warped by the engine as they play, from the
+recording placed by beats, so a tempo change, a ramp or a scene's tempo is heard at once with
+nothing rendered again. Beats and Complex are rendered in warp workers side by side, never
+waited for: after a tempo change a clip plays its last render (keeping its beat, marked
+**rendering**) until the new one crossfades in on the next bar line. Dropped files with a clear beat warp on with their detected tempo;
 recordings warp at the tempo they were played to. Transients are found once per recording and
 show as ticks at the top of a clip's waveform when zoomed in. **Warp markers:** double-click the
 waveform (or a transient) to add one, drag its yellow handle to stretch the audio between its
@@ -78,7 +82,9 @@ for a tempo change, drag a change up and down (Shift: finer) and along the beats
 (or Alt+R) to ramp to the next change, Delete removes it; double-click the row at its foot for a
 time signature from that bar. The grid, bar numbers, snapping, MIDI notes, the metronome, session
 launches, synced delays and LFOs follow the map in the engine (`dsp.rs` TempoMap), and MIDI clips,
-warped clips, automation, sections and the loop keep their bars when it changes.
+warped clips, automation, sections and the loop keep their bars when it changes. A tempo change
+while playing (the header, the lane, a drag of the tempo field, a scene's tempo) never cuts a
+note: what sounds carries on and ends on its beat.
 
 **Browser:** Ctrl+Alt+B (or **Browser** in the bar) opens it on the left; Ctrl+F searches
 everything as you type. Instruments (the synth with factory Bass, Sub Bass, Pad, Lead, Pluck and

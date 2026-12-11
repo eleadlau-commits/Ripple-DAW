@@ -363,7 +363,10 @@ export const removeTimeSig = (world, roomId, bar) => setTimeSig(world, roomId, b
 // Recordings that aren't warped stay where they are.
 function keepBeats(world, room, was, now) {
   const a = tempoMap(was), b = tempoMap(now);
-  const at = (t) => ms(Math.max(0, timeAt(b, beatAt(a, t))));
+  // To the microsecond (not the millisecond, as edits round): a tempo dragged through many
+  // steps leaves everything on its beat, as the engine keeps it.
+  const us = (x) => Math.round(x * 1e6) / 1e6;
+  const at = (t) => us(Math.max(0, timeAt(b, beatAt(a, t))));
   for (const item of itemsIn(world, room.id)) {
     if (item.kind === 'memo' && item.at != null && warpOf(item).on) updateItem(world, item.id, { at: at(item.at) });
     // Lyrics and notes hung on a moment of the song stay on that moment of the music.
@@ -371,7 +374,7 @@ function keepBeats(world, room, was, now) {
   }
   // Flowstate's sections keep their bars too.
   if (Array.isArray(room.markers) && room.markers.length) updateRoom(world, room.id, { markers: room.markers.map((m) => ({ ...m, t: at(num(m.t, 0)) })) });
-  if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: ms(at(num(c.at, 0) + num(c.len, 0)) - at(num(c.at, 0))) } : c)) });
+  if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: us(at(num(c.at, 0) + num(c.len, 0)) - at(num(c.at, 0))) } : c)) });
   if (Array.isArray(room.tracks) && room.tracks.some((t) => t?.automation)) {
     const move = (x) => Object.fromEntries(Object.entries(x).map(([k, ps]) => [k, Array.isArray(ps) ? ps.map((p) => [at(num(p?.[0], 0)), p?.[1], ...(p?.[2] ? [p[2]] : [])]) : ps]));
     updateRoom(world, room.id, { tracks: room.tracks.map((t) => (t?.automation ? { ...t, automation: move(t.automation) } : t)) });

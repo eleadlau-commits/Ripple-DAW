@@ -5,6 +5,7 @@
 //! allocates, so the audio thread runs all of it.
 
 use crate::dsp::{Grid, TempoMap};
+use std::sync::Arc;
 
 /// The song's tempo as the engine has it: the map when there is one, else the steady grid.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +55,14 @@ impl<'a> Timeline<'a> {
         }
     }
 
+    /// Frames a beat at `frame` (the grid's own without a map).
+    pub fn frames_per_beat(&self, frame: f64) -> f64 {
+        match self.map {
+            Some(m) => crate::SAMPLE_RATE as f64 * 60.0 / m.bpm_at(frame),
+            None => self.grid.beat,
+        }
+    }
+
     /// Whether the two put every beat on the same frame (and every bar on the same beat).
     pub fn same(&self, other: &Timeline) -> bool {
         match (self.map, other.map) {
@@ -72,6 +81,27 @@ impl<'a> Timeline<'a> {
 /// place: the frame of the same beat under the new tempo (Live's transport keeps the beat).
 pub(crate) fn keep_beat(old: &Timeline, new: &Timeline, frame: f64) -> f64 {
     new.frame_at(old.beat_at(frame))
+}
+
+/// A tempo held on to: the one a clip's frames were worked out under, kept when the tempo
+/// changes so the clip can be played by its beats until the page sends it again. The map goes
+/// back to the control side to be freed ([`crate::Engine`] hands it back).
+#[derive(Debug, Clone)]
+pub(crate) struct Base {
+    pub grid: Grid,
+    pub map: Option<Arc<TempoMap>>,
+}
+
+impl Base {
+    pub fn timeline(&self) -> Timeline<'_> {
+        Timeline::new(self.grid, self.map.as_deref())
+    }
+}
+
+/// The timeline frame (rounded) where `frame` of `old` falls under `new`, keeping its beat:
+/// how a clip's frames, worked out under an earlier tempo, are heard now.
+pub(crate) fn remap(old: &Timeline, new: &Timeline, frame: u64) -> u64 {
+    keep_beat(old, new, frame as f64).round().max(0.0) as u64
 }
 
 /// A launch quantisation (the page's `quantBeats`): none, every `n` bars (counted in the

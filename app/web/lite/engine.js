@@ -137,8 +137,11 @@ export class EngineLink {
 
   // powerIn/powerOut: equal-power fades (a crossfade); gainEnv, panEnv: clip envelopes,
   // [[frame from the clip's start, value]] (gain linear, pan -1..1).
-  addClip(track, clip, sample, { start, offset, len, gain = 1, fadeIn = 0, fadeOut = 0, ...shape }) {
-    this.send({ type: 'clip', track, clip, sample, start, offset, len, gain, fadeIn, fadeOut, ...clipShapeOf(shape) });
+  // warp: a warped clip's warp (mixwasm.js clipWarp): { mode, beat0, from, to, points }.
+  addClip(track, clip, sample, { start, offset, len, gain = 1, fadeIn = 0, fadeOut = 0, warp = null, ...shape }) {
+    const m = { type: 'clip', track, clip, sample, start, offset, len, gain, fadeIn, fadeOut, ...clipShapeOf(shape) };
+    if (warp) m.warp = warp;
+    this.send(m);
   }
   removeClip(track, clip) { this.send({ type: 'remove', track, clip }); }
   // notes: [[start, len (frames from the clip's start), pitch, velocity 0..1], ...]; controls:

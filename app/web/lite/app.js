@@ -652,7 +652,7 @@ function timelineKey(pos, tempo, loop, sections) {
     ui.warpSel ? `${ui.warpSel.clip}:${ui.warpSel.i}` : '', ui.warpHot ? `${ui.warpHot.clip}:${ui.warpHot.i}` : '',
     ui.autoHot?.lane, ui.autoHot?.point, [...ui.sel].join(), [...ui.armed].join(),
     loop.on, loop.start, loop.end, ui.range ? `${ui.range.start}-${ui.range.end}:${[...ui.range.lanes].join()}` : '', sections.map((m) => `${m.id}@${m.t}:${m.name}`).join(),
-    ui.takeSel ? JSON.stringify(ui.takeSel) : '',
+    ui.takeSel ? JSON.stringify(ui.takeSel) : '', [...song.rendering].join(),
   ].join('|');
 }
 let lastClips = null, lastTracks = null;
@@ -696,6 +696,7 @@ function frame() {
     takes: ui.takeLanes, takeSel: ui.takeSel,
     tempoLane: ui.tempoLane ? { points: L.tempoPoints({ tempo }), sel: ui.tempoSel, hot: ui.tempoHot } : null,
     warp: { hits: (c) => song.hitsNow(c.media), sel: ui.warpSel, hot: ui.warpHot, hitPps: HIT_PPS },
+    rendering: song.rendering,
     sections: d?.kind === 'section' && d.moved ? sections.map((m) => (m.id === d.id ? { ...m, t: d.t } : m)).sort((a, b) => a.t - b.t) : sections,
     auto: ui.auto ? {
       key: autoKey,

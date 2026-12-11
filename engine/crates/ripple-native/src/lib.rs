@@ -588,6 +588,40 @@ impl PadJson {
 }
 
 /// One message from the page: the worklet's protocol, plus plug-ins.
+/// A warped clip's warp as the page sends it (engine.js `addClip`): `mode` 0..3 (Beats,
+/// Tones, Complex, Re-Pitch; 4: a render). Tones and Re-Pitch are warped by the engine as
+/// they play from the clip's sample (the recording): `points` (beats from `beat0`, the song beat
+/// of the recording's first frame, to frames of the recording), from song beat `from` to `to`.
+/// Anything else is the page's render, moved with its beat when the tempo changes; 5 a new
+/// render of a playing clip, swapping in for its old one on the next bar line.
+#[derive(Debug, Deserialize)]
+pub struct ClipWarpMsg {
+    mode: u32,
+    #[serde(default)]
+    beat0: f64,
+    #[serde(default)]
+    from: f64,
+    #[serde(default)]
+    to: f64,
+    #[serde(default)]
+    points: Vec<(f64, f64)>,
+}
+
+impl ClipWarpMsg {
+    fn make(&self) -> ripple_engine::stretch::ClipWarp {
+        use ripple_engine::stretch::{ClipWarp, Mode};
+        let m = Mode::from_index(self.mode);
+        let live = self.mode < 4 && matches!(m, Mode::Tones | Mode::Repitch);
+        if live && self.points.len() >= 2 {
+            ClipWarp::live(m, self.beat0, &self.points, self.from, self.to)
+        } else if self.mode == 5 {
+            ClipWarp::rendered().swapping()
+        } else {
+            ClipWarp::rendered()
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Msg {
@@ -615,6 +649,9 @@ pub enum Msg {
         gain_env: Vec<(f64, f32)>,
         #[serde(default, rename = "panEnv")]
         pan_env: Vec<(f64, f32)>,
+        /// A warped clip: how its warp follows the tempo (see `ClipWarpMsg`).
+        #[serde(default)]
+        warp: Option<ClipWarpMsg>,
     },
     Free {
         sample: u32,
@@ -1225,23 +1262,29 @@ impl Backend {
                 power_out,
                 gain_env,
                 pan_env,
+                warp,
             } => {
                 let s = self.samples.get(&sample).cloned()?;
                 let pts = |p: Vec<(f64, f32)>| p.into_iter().map(|(f, v)| (frames(f), v)).collect();
                 let shape = ClipShape::make(power_in, power_out, pts(gain_env), pts(pan_env));
-                self.send(Command::AddClip {
-                    track,
-                    clip: Clip {
-                        id: clip,
-                        start: frames(start),
-                        offset: frames(offset),
-                        len: frames(len),
-                        gain,
-                        fade_in: fade_in.max(0.0) as u32,
-                        fade_out: fade_out.max(0.0) as u32,
-                        sample: s,
-                        shape,
+                let clip = Clip {
+                    id: clip,
+                    start: frames(start),
+                    offset: frames(offset),
+                    len: frames(len),
+                    gain,
+                    fade_in: fade_in.max(0.0) as u32,
+                    fade_out: fade_out.max(0.0) as u32,
+                    sample: s,
+                    shape,
+                };
+                self.send(match warp {
+                    Some(w) => Command::AddWarpedClip {
+                        track,
+                        clip,
+                        warp: Box::new(w.make()),
                     },
+                    None => Command::AddClip { track, clip },
                 });
             }
             Msg::Free { sample } => {

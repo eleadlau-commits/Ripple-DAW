@@ -77,6 +77,8 @@ struct State {
     /// The next clip's shape (`rl_clip_fades`, `rl_clip_env`), taken by `rl_clip_add` or
     /// `rl_launch_audio`: equal-power fades in and out, gain and pan envelope points.
     shape: NextShape,
+    /// The next `rl_clip_add`'s warp (`rl_clip_warp`), if it is a warped clip.
+    warp: Option<Box<ripple_engine::stretch::ClipWarp>>,
     /// Stems being tapped (`rl_taps`): pointers to read, as the engine's taps were made.
     taps: Vec<[usize; 2]>,
     zone: [f32; ZONE_SETTINGS],
@@ -235,6 +237,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             session: Vec::new(),
             midifx: [0.0; MIDIFX_FLOATS],
             shape: Default::default(),
+            warp: None,
             taps: Vec::new(),
             zone: [0.0; ZONE_SETTINGS],
             wavetable: [0.0; WAVETABLE_FLOATS],
@@ -334,13 +337,16 @@ pub extern "C" fn rl_clip_add(
             sample,
             shape: take_shape(st),
         };
-        send(
-            st,
-            Command::AddClip {
-                track: track as usize,
+        let track = track as usize;
+        let command = match st.warp.take() {
+            Some(warp) => Command::AddWarpedClip {
+                track,
                 clip: c,
+                warp,
             },
-        )
+            None => Command::AddClip { track, clip: c },
+        };
+        send(st, command)
     })
 }
 
@@ -1601,6 +1607,32 @@ pub extern "C" fn rl_clip_env(kind: u32) {
         } else {
             st.shape.3 = points;
         }
+    })
+}
+
+/// The next clip (`rl_clip_add`) is warped. `mode` 0..3 (Beats, Tones, Complex, Re-Pitch):
+/// Tones and Re-Pitch are warped in the engine as they play, from the clip's sample (its
+/// recording), with the points just written at `rl_points_ptr` (beats from `beat0`, the song
+/// beat of the recording's first frame, to frames of the recording), playing from song beat
+/// `from_beat` to `to_beat`. Any other mode (or 4) is the page's render, which moves with its
+/// beat when the tempo changes; 5 is a new render of a clip that plays, swapping in for its
+/// old one (the same clip number) on the next bar line.
+#[no_mangle]
+pub extern "C" fn rl_clip_warp(mode: u32, beat0: f64, from_beat: f64, to_beat: f64) {
+    use ripple_engine::stretch::{ClipWarp, Mode};
+    with(|st| {
+        let (chunks, _) = st.points.as_chunks::<2>();
+        let points: Vec<(f64, f64)> = chunks.iter().map(|p| (p[0], p[1])).collect();
+        st.points.clear();
+        let m = Mode::from_index(mode);
+        let live = mode < 4 && matches!(m, Mode::Tones | Mode::Repitch) && points.len() >= 2;
+        st.warp = Some(Box::new(if live {
+            ClipWarp::live(m, beat0, &points, from_beat, to_beat)
+        } else if mode == 5 {
+            ClipWarp::rendered().swapping()
+        } else {
+            ClipWarp::rendered()
+        }));
     })
 }
 
