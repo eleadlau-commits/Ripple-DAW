@@ -19,6 +19,7 @@ use crate::devices::{Curve, Gate, GateSettings, Saturator, SaturatorSettings};
 use crate::devices::{Utility, UtilitySettings};
 use crate::effects::{self, AutoFilter, Chorus, DelayFx, Effect, Multiband, Phaser, ReverbFx};
 use crate::fx::{CompSettings, Compressor, Eq, EqSettings};
+use crate::fx2;
 use crate::inserts::{Eq8, Glue, InsertLimiter, Redux};
 use crate::midifx::{FxClock, MidiFx, MidiFxSettings};
 pub use crate::routing::SIDECHAINS;
@@ -50,7 +51,14 @@ pub const KEY_FLOAT: usize = 7;
 
 /// The sidechain a compressor's or gate's numbers name, if any.
 pub fn key_of(v: &[f32]) -> Option<usize> {
-    let k = f(v, KEY_FLOAT);
+    key_at(v, KEY_FLOAT)
+}
+
+/// The sidechain number `i` of a device's numbers names (`1 +` its index; 0, or anything
+/// past the sidechains, names none). A Vocoder names its carrier this way too
+/// ([`crate::fx2::VocoderUnit`]).
+pub fn key_at(v: &[f32], i: usize) -> Option<usize> {
+    let k = f(v, i);
     (k >= 1.0 && k < SIDECHAINS as f32 + 1.0).then(|| k as usize - 1)
 }
 
@@ -77,7 +85,8 @@ pub enum Role {
 pub struct Ctx<'a> {
     pub clock: effects::Clock,
     /// What each of the track's sidechains hears this block (`None`: no sources); a
-    /// compressor or gate names the one it hears in its number [`KEY_FLOAT`].
+    /// compressor or gate names the one it hears in its number [`KEY_FLOAT`], a Vocoder its
+    /// carrier in its last number.
     pub keys: [Option<(&'a [f32], &'a [f32])>; SIDECHAINS],
     /// Whether the limiters may look ahead this block.
     pub lookahead: bool,
@@ -123,6 +132,11 @@ pub trait Unit: Send {
     }
     /// Forgets held notes (the transport stopped or jumped).
     fn midi_reset(&mut self) {}
+    /// Takes buffers made for it on the control side ([`crate::fx2::memory`]), giving back the
+    /// ones they replace; buffers that aren't its kind's come straight back.
+    fn give(&mut self, m: Box<dyn std::any::Any + Send>) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(m)
+    }
 }
 
 /// What [`make`] needs to know.
@@ -150,7 +164,8 @@ impl std::fmt::Debug for KindInfo {
 }
 
 /// Every kind, by code. Codes 1..15 are the built-in devices' [`crate::devices::Device`] codes;
-/// 16..31 are free for new audio effects, 32..47 are MIDI effects, 64 the Audio Effect Rack.
+/// 16..21 are effects round two ([`crate::fx2`]), 22..31 are free for new audio effects,
+/// 32..47 are MIDI effects, 64 the Audio Effect Rack.
 pub const KINDS: &[KindInfo] = &[
     KindInfo {
         code: 1,
@@ -264,6 +279,49 @@ pub const KINDS: &[KindInfo] = &[
         role: Role::Audio,
         make: |_| Box::<FxUnit<Redux>>::default(),
     },
+    // Effects round two (crate::fx2).
+    KindInfo {
+        code: fx2::ECHO,
+        name: "echo",
+        floats: fx2::ECHO_N,
+        role: Role::Audio,
+        make: |_| fx2::echo_unit(),
+    },
+    KindInfo {
+        code: fx2::DRUM_BUSS,
+        name: "drumBuss",
+        floats: fx2::DRUM_BUSS_N,
+        role: Role::Audio,
+        make: |_| Box::<fx2::DrumBussUnit>::default(),
+    },
+    KindInfo {
+        code: fx2::ROAR,
+        name: "roar",
+        floats: fx2::ROAR_N,
+        role: Role::Audio,
+        make: |_| fx2::roar_unit(),
+    },
+    KindInfo {
+        code: fx2::SHIFTER,
+        name: "shifter",
+        floats: fx2::SHIFTER_N,
+        role: Role::Audio,
+        make: |_| fx2::shifter_unit(),
+    },
+    KindInfo {
+        code: fx2::VOCODER,
+        name: "vocoder",
+        floats: fx2::VOCODER_N,
+        role: Role::Audio,
+        make: |_| Box::<fx2::VocoderUnit>::default(),
+    },
+    KindInfo {
+        code: fx2::HYBRID,
+        name: "hybrid",
+        floats: fx2::HYBRID_N,
+        role: Role::Audio,
+        make: |_| Box::<fx2::HybridUnit>::default(),
+    },
     KindInfo {
         code: 32,
         name: "midiArp",
@@ -343,6 +401,10 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
     }
     let mut unit = (info.make)(m);
     unit.set(&floats);
+    // Buffers that follow its settings (a Hybrid Reverb's impulse response) come with it.
+    if let Some(mem) = crate::fx2::memory(code, &floats) {
+        drop(unit.give(mem));
+    }
     Some(Box::new(Instance {
         kind: code,
         role: info.role,
@@ -672,6 +734,21 @@ impl FreeChain {
             self.dirty = true;
         }
         true
+    }
+
+    /// New buffers for the device in a slot; the ones they replace come back (or, from a
+    /// device that doesn't take them, the same ones). `Err` gives them back when the slot is
+    /// empty.
+    #[allow(clippy::type_complexity)]
+    pub fn give(
+        &mut self,
+        slot: usize,
+        m: Box<dyn std::any::Any + Send>,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>, Box<dyn std::any::Any + Send>> {
+        match self.pool.get_mut(slot).and_then(|s| s.as_deref_mut()) {
+            Some(inst) => Ok(inst.unit.give(m)),
+            None => Err(m),
+        }
     }
 
     /// A rack's new layout; the old one comes back. `Err` gives the new one back when the slot

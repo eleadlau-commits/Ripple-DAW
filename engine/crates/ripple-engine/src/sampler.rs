@@ -38,15 +38,21 @@ pub enum Kind {
     Drums,
     /// The Wavetable synth (`wavetable.rs`).
     Wavetable,
+    /// Instruments round three: the Drift analogue synth (`drift.rs`) and the FM synth (`fm.rs`).
+    Drift,
+    Fm,
 }
 
 impl Kind {
-    /// 0 synth, 1 sampler, 2 drums, 3 wavetable (the code across the engine's boundaries).
+    /// 0 synth, 1 sampler, 2 drums, 3 wavetable, 4 drift, 5 FM (the code across the engine's
+    /// boundaries).
     pub fn from_index(i: u32) -> Kind {
         match i {
             1 => Kind::Sampler,
             2 => Kind::Drums,
             3 => Kind::Wavetable,
+            4 => Kind::Drift,
+            5 => Kind::Fm,
             _ => Kind::Synth,
         }
     }

@@ -9,6 +9,7 @@
 //             ([[frame from the clip's start, value]]), as mixwasm.js clipShape
 //   midi:    [{ track, start, len, notes: [[start, len, pitch, velocity 0..1]] }]   frames (optional)
 //   samplers: [{ track, sample (index), settings: samplerOf }], pads: [{ track, pad, sample, settings: padOf }]
+//   tracks may carry instrumentKind 'drift' | 'fm' with drift (driftOf) or fm (fmOf)
 //   wavetables: [{ track, settings: wavetableOf, samples: [per oscillator: index of its user table's cycles, or null] }]
 //            (optional; tracks then carry instrumentKind)
 //   automation: [{ track, param (0 fader, 1 pan, 2.. sends), points: [[frame, value]] }] (optional)
@@ -21,7 +22,7 @@
 // }
 
 import { flacEncode, quantise } from './flac.js';
-import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps, applyZone, applyWavetable, wavetableFloats, wavetableTables } from './mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps, applyZone, applyWavetable, wavetableFloats, wavetableTables, applySynth2, driftFloats, fmFloats } from './mixwasm.js';
 import { wavFloat32, wavPcm } from './wav.js';
 import { applyDevices, MASTER, RETURN_LANE } from './mixwasm.js';
 import { DeviceSlots, devicesMessage, masterDevices } from '../../../core/lite.js';
@@ -90,6 +91,9 @@ export function render(wasm, job, progress = () => {}) {
     const dm = devicesOf(t);
     if (dm) sendCmd(() => applyDevices(w, t.lane, dm));
     if (t.instrument) sendCmd(() => applyInstrument(w, t.lane, t.instrument, t.instrumentKind));
+    // The Drift and FM synths' settings ride on the track (drift, fm).
+    if (t.instrument && t.instrumentKind === 'drift' && t.drift) sendCmd(() => applySynth2(w, t.lane, 'drift', driftFloats(t.drift)));
+    if (t.instrument && t.instrumentKind === 'fm' && t.fm) sendCmd(() => applySynth2(w, t.lane, 'fm', fmFloats(t.fm)));
   }
   for (const x of job.samplers || []) sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));
   for (const x of job.wavetables || []) sendCmd(() => applyWavetable(w, x.track, { floats: wavetableFloats(x.settings), tables: wavetableTables(x.settings, x.samples.map((i) => (i == null ? null : ids[i]))) }));

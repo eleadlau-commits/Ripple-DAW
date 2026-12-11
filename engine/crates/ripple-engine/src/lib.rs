@@ -20,24 +20,34 @@
 pub mod bench;
 pub mod chain;
 pub mod clock;
+pub mod convolution;
 mod cue;
 pub mod devices;
+pub mod drift;
+pub mod drumbuss;
 mod dsp;
+pub mod echo;
 pub mod effects;
+pub mod fm;
 pub mod fx;
+pub mod fx2;
+pub mod hybrid;
 pub mod inserts;
 pub mod master;
 pub mod midifx;
 pub mod session;
+pub mod shifter;
 pub use clock::{Follow, FollowAction, Quant};
 pub use session::{NextView, PlayingView, SessionClip, SessionView, SlotEntry, SlotInfo, SCENES};
 pub mod params;
+pub mod roar;
 pub mod routing;
 pub mod sampler;
 pub mod stretch;
 pub mod synth;
 pub mod taps;
 pub use routing::{Side, Source, Tap};
+pub mod vocoder;
 pub use taps::Taps;
 pub mod wavetable;
 
@@ -390,6 +400,10 @@ enum Garbage {
     DeviceParams(Box<chain::DeviceParams>),
     #[allow(dead_code)]
     Layout(Box<chain::RackLayout>),
+    /// Anything else boxed that the engine is done with (the Drift and FM synths' settings, a
+    /// device's buffers).
+    #[allow(dead_code)]
+    Any(Box<dyn std::any::Any + Send>),
 }
 
 impl From<chain::Freed> for Garbage {
@@ -1026,6 +1040,17 @@ pub enum Command {
         track: usize,
         settings: Box<wavetable::WavetableSettings>,
     },
+    /// The Drift synth's settings (an instrument track playing [`sampler::Kind::Drift`]); the
+    /// box goes back to the controller.
+    SetDrift {
+        track: usize,
+        settings: Box<drift::DriftSettings>,
+    },
+    /// The FM synth's settings ([`sampler::Kind::Fm`]); the box goes back to the controller.
+    SetFm {
+        track: usize,
+        settings: Box<fm::FmSettings>,
+    },
     /// One of the Wavetable synth's oscillators' tables (`osc` 0 or 1), made on the control
     /// side, or none. The one it held goes back to the controller.
     SetWavetableTable {
@@ -1088,6 +1113,14 @@ pub enum Command {
     SetDeviceOrder {
         track: usize,
         order: chain::Order,
+    },
+    /// New buffers for the device in a slot, made on the control side ([`Controller::send`]
+    /// sends them ahead of the settings that need them: a Hybrid Reverb's impulse response);
+    /// the ones it held go back.
+    SetDeviceMemory {
+        track: usize,
+        slot: usize,
+        memory: Box<dyn std::any::Any + Send>,
     },
     /// A rack's chains and macro mappings; the old layout goes back.
     SetRackLayout {
@@ -1572,6 +1605,9 @@ pub struct Controller {
     fx_memory: Vec<u8>,
     /// What a free chain's devices are made with.
     make: chain::MakeCtx,
+    /// The devices in free-chain slots whose buffers follow their settings (a Hybrid Reverb's
+    /// impulse response), by owner and slot: their kind and what their buffers were made for.
+    renewals: std::collections::HashMap<(usize, usize), (u16, u64)>,
 }
 
 /// A command the queue had no room for; try again after the next block.
@@ -1632,6 +1668,60 @@ impl Controller {
                     e.clip.audio = e.clip.audio.take().map(Clip::clamped);
                 }
                 Command::SetSlot { track, scene, slot }
+            }
+            Command::SetDevice {
+                track,
+                slot,
+                device,
+            } => {
+                // A device whose buffers follow its settings: remember what they were made for.
+                match device
+                    .as_deref()
+                    .and_then(|d| fx2::memory_key(d.kind, d.values()).map(|k| (d.kind, k)))
+                {
+                    Some(v) => self.renewals.insert((track, slot), v),
+                    None => self.renewals.remove(&(track, slot)),
+                };
+                Command::SetDevice {
+                    track,
+                    slot,
+                    device,
+                }
+            }
+            Command::SetDeviceParams {
+                track,
+                slot,
+                params,
+            } => {
+                // New settings that need new buffers (a Hybrid Reverb's impulse response):
+                // made here, and sent ahead of the settings.
+                let renew = self.renewals.get(&(track, slot)).and_then(|&(kind, was)| {
+                    fx2::memory_key(kind, &params.floats)
+                        .filter(|k| *k != was)
+                        .map(|k| (kind, k))
+                });
+                if let Some((kind, key)) = renew {
+                    if self.commands.slots() < 2 {
+                        return Err(QueueFull(Command::SetDeviceParams {
+                            track,
+                            slot,
+                            params,
+                        }));
+                    }
+                    if let Some(memory) = fx2::memory(kind, &params.floats) {
+                        let _ = self.commands.push(Command::SetDeviceMemory {
+                            track,
+                            slot,
+                            memory,
+                        });
+                    }
+                    self.renewals.insert((track, slot), (kind, key));
+                }
+                Command::SetDeviceParams {
+                    track,
+                    slot,
+                    params,
+                }
             }
             Command::SetTrackEffect { track, effect } => {
                 // A Reverb or Delay switched on for the first time needs its buffers: they are
@@ -1723,6 +1813,8 @@ impl Controller {
             | C::SetSamplerZone { track, .. }
             | C::SetSamplerZoneSample { track, .. }
             | C::SetWavetableTable { track, .. }
+            | C::SetDrift { track, .. }
+            | C::SetFm { track, .. }
             | C::SetSamplerSample { track, .. }
             | C::SetDrumPad { track, .. }
             | C::SetDrumPadSample { track, .. }
@@ -1732,6 +1824,7 @@ impl Controller {
             | C::SetDeviceParams { track, .. }
             | C::SetDeviceOrder { track, .. }
             | C::SetRackLayout { track, .. }
+            | C::SetDeviceMemory { track, .. }
             | C::SetAutomation { track, .. }
             | C::SetSidechainSource { track, .. }
             | C::SetMidiFrom { track, .. }
@@ -1887,6 +1980,9 @@ struct Track {
     sampler: Box<sampler::Sampler>,
     drums: Box<sampler::DrumRack>,
     wavetable: Box<wavetable::WavetableSynth>,
+    /// Instruments round three (boxed: cold unless chosen).
+    drift: Box<drift::Drift>,
+    fm: Box<fm::Fm>,
     /// A plug-in playing the notes in place of the synth.
     player: Option<Box<dyn Plugin>>,
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
@@ -2271,6 +2367,8 @@ impl Track {
             sampler::Kind::Sampler => self.sampler.active(),
             sampler::Kind::Drums => self.drums.active(),
             sampler::Kind::Wavetable => self.wavetable.active(),
+            sampler::Kind::Drift => self.drift.active(),
+            sampler::Kind::Fm => self.fm.active(),
         }
     }
 
@@ -2285,6 +2383,10 @@ impl Track {
             (sampler::Kind::Drums, false) => self.drums.note_off(pitch),
             (sampler::Kind::Wavetable, true) => self.wavetable.note_on(pitch, velocity),
             (sampler::Kind::Wavetable, false) => self.wavetable.note_off(pitch),
+            (sampler::Kind::Drift, true) => self.drift.note_on(pitch, velocity),
+            (sampler::Kind::Drift, false) => self.drift.note_off(pitch),
+            (sampler::Kind::Fm, true) => self.fm.note_on(pitch, velocity),
+            (sampler::Kind::Fm, false) => self.fm.note_off(pitch),
         }
     }
 
@@ -2295,6 +2397,8 @@ impl Track {
             sampler::Kind::Sampler => self.sampler.control(kind, number, value),
             sampler::Kind::Drums => {}
             sampler::Kind::Wavetable => self.wavetable.control(kind, number, value),
+            sampler::Kind::Drift => self.drift.control(kind, number, value),
+            sampler::Kind::Fm => self.fm.control(kind, number, value),
         }
     }
 
@@ -2312,6 +2416,8 @@ impl Track {
         self.synth.reset_controls();
         self.sampler.reset_controls();
         self.wavetable.reset_controls();
+        self.drift.reset_controls();
+        self.fm.reset_controls();
     }
 
     fn builtin_release_all(&mut self) {
@@ -2320,6 +2426,8 @@ impl Track {
             sampler::Kind::Sampler => self.sampler.release_all(),
             sampler::Kind::Drums => self.drums.release_all(),
             sampler::Kind::Wavetable => self.wavetable.release_all(),
+            sampler::Kind::Drift => self.drift.release_all(),
+            sampler::Kind::Fm => self.fm.release_all(),
         }
     }
 
@@ -2330,6 +2438,8 @@ impl Track {
             sampler::Kind::Sampler => self.sampler.process(left, right),
             sampler::Kind::Drums => self.drums.process(left, right),
             sampler::Kind::Wavetable => self.wavetable.process(left, right),
+            sampler::Kind::Drift => self.drift.process(left, right),
+            sampler::Kind::Fm => self.fm.process(left, right),
         }
     }
 
@@ -2571,6 +2681,8 @@ pub fn new(config: Config) -> (Engine, Controller) {
                 config.voices,
                 [basic_table.clone(), basic_table.clone()],
             )),
+            drift: Box::new(drift::Drift::new(config.voices)),
+            fm: Box::new(fm::Fm::new(config.voices)),
             player: None,
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
@@ -2652,6 +2764,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             fx_memory: (0..all)
                 .map(|i| if i < config.tracks { 0 } else { 3 })
                 .collect(),
+            renewals: std::collections::HashMap::new(),
             finished: Vec::new(),
             record_offset: 0,
             live: Some(live_tx),
@@ -3000,6 +3113,27 @@ impl Engine {
                 }
                 None => self.refuse(),
             },
+            Command::SetDeviceMemory {
+                track,
+                slot,
+                memory,
+            } => {
+                let r = match self.units_mut(track) {
+                    Some(u) => u.give(slot, memory),
+                    None => Err(memory),
+                };
+                match r {
+                    Ok(old) => {
+                        if let Some(old) = old {
+                            self.discard(Garbage::Any(old));
+                        }
+                    }
+                    Err(m) => {
+                        self.discard(Garbage::Any(m));
+                        self.refuse();
+                    }
+                }
+            }
             Command::SetRackLayout {
                 track,
                 slot,
@@ -4036,6 +4170,20 @@ impl Engine {
                     }
                     self.discard(Garbage::Settings(settings));
                 }
+                Command::SetDrift { track, settings } => {
+                    match self.tracks.get_mut(track) {
+                        Some(t) => t.drift.set(&settings),
+                        None => self.refuse(),
+                    }
+                    self.discard(Garbage::Any(settings));
+                }
+                Command::SetFm { track, settings } => {
+                    match self.tracks.get_mut(track) {
+                        Some(t) => t.fm.set(&settings),
+                        None => self.refuse(),
+                    }
+                    self.discard(Garbage::Any(settings));
+                }
                 Command::SetWavetableTable { track, osc, table } => {
                     let old = match self.tracks.get_mut(track) {
                         Some(t) if osc < 2 => t.wavetable.set_table(osc, table),
@@ -4113,6 +4261,7 @@ impl Engine {
                 | Command::SetDeviceParams { .. }
                 | Command::SetDeviceOrder { .. }
                 | Command::SetRackLayout { .. }
+                | Command::SetDeviceMemory { .. }
                 | Command::SetAutomation {
                     param: Param::Unit { .. },
                     ..

@@ -635,3 +635,9 @@ button.dev-save:hover { color: var(--text); }
 .slot.box-left { border-left: 2px solid #f2c14e; }
 .slot.box-right { border-right: 2px solid #f2c14e; }
 .icon.punch.on { color: #10131a; background: #f2c14e; border-color: #f2c14e; }
+/* Round two devices (devices2.js): groups of controls in columns, each named at its top. */
+.device:is(.echo, .roar, .vocoder, .hybrid, .drift, .fm) .plug-body > .params { display: grid; grid-template-columns: repeat(2, minmax(58px, auto)); gap: 6px 8px; align-content: start; max-width: 190px; }
+.device:is(.echo, .roar, .vocoder, .hybrid, .drift, .fm) .fx-pics > .params { display: grid; grid-template-columns: repeat(3, minmax(58px, auto)); gap: 6px 8px; }
+.device:is(.drift, .fm) .plug-body > .params:has(> .param:nth-of-type(9)) { grid-template-columns: repeat(4, minmax(52px, auto)); max-width: 250px; }
+.dev-group { grid-column: 1 / -1; width: 100%; font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.55; border-bottom: 1px solid var(--line); padding-bottom: 2px; }
+.device.drumbuss .params, .device.shifter .params { max-width: 460px; }

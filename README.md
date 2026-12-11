@@ -233,7 +233,27 @@ check page is `app/web/engine-check.html`.
 The devices along the bottom belong to the selected track: an EQ (low cut, low and high shelves,
 a bell, with its curve), a compressor (with its gain reduction) and a send to each return track,
 after the fader (like Ableton's) or, with Pre, before it. "+" adds a saturator, gate, utility,
-Auto Filter, Chorus, Phaser, Reverb, Delay (each with dry/wet) or Multiband Dynamics.
+Auto Filter, Chorus, Phaser, Reverb, Delay (each with dry/wet) or Multiband Dynamics, and:
+
+- **Echo**: a tape-style delay (two times, synced or free; stereo, ping-pong or mid/side;
+  filters in the loop; wow, flutter, hiss; a reverb in or after the loop; ducking; feedback
+  past 100% saturates instead of blowing up).
+- **Drum Buss**: trim, compressor, drive (soft, medium, hard), crunch, damping, transients and
+  Boom, a resonator tuned to the kick's low end.
+- **Roar**: up to three saturation stages (nine curves, each with bias and a filter) in single,
+  serial, parallel, mid/side or multiband routing, oversampled 2x or 4x, with feedback.
+- **Shifter**: pitch (grains spliced where the waveform matches), frequency (single sideband,
+  with a Hilbert transformer) or ring modulation, with feedback and an LFO.
+- **Vocoder**: 8 to 40 bands; the carrier is noise, a saw, other tracks (picked on its card,
+  summed: each Vocoder its own sidechain, sharing the track's four with its compressors and
+  gates) or the sound itself; formant
+  shift, unvoiced noise, depth.
+- **Hybrid Reverb**: a convolution reverb (partitioned FFT, one block of latency) whose impulse
+  responses are made from a space (hall, room, plate, chamber, cathedral, gated), decay, size and
+  damping, blended with the algorithmic reverb.
+
+Each is a free-chain kind (codes 16 to 21, `ripple_engine::fx2`): any number of them, in racks,
+with factory presets in the browser, and its main knobs automated and mapped by instance.
 
 **Return tracks** sit under the arrangement, as in Ableton: up to eight (Ctrl+Alt+T adds one; a
 song starts with A, a reverb, and B, a delay that follows the tempo). Click one to see its chain
@@ -266,7 +286,10 @@ interface, on the engine's cue bus.
 
 Instrument tracks play MIDI clips and live notes (a USB MIDI keyboard, or the computer keyboard)
 through the built-in synth: two band-limited oscillators and a sub, a resonant low-pass with its
-own envelope, sixteen voices. Arm one (A) to play it; record (R) writes what you play into a
+own envelope, sixteen voices; or **Drift** (an analogue-style synth: a shaped oscillator, a
+second one, noise, 12 or 24 dB filters that wander a little per voice, two envelopes, an LFO, a
+modulation slot; poly, mono with glide, or stereo) or **FM** (four operators in eleven
+algorithms, feedback, a filter with its own envelope), each with factory presets. Arm one (A) to play it; record (R) writes what you play into a
 MIDI clip. In the desktop app MIDI keyboards are opened by the app itself and go straight into
 the engine, each note on its own frame a block after it was played (from the message's
 timestamp), whatever the page is doing; the browser uses Web MIDI. Pitch bend (±2 semitones),
@@ -362,8 +385,14 @@ engine (`ripple-native/src/devices.rs`) turn into those commands, sending only w
 1. **Engine.** Write a `Unit` (`ripple_engine::chain::Unit`: `set` reads its numbers, `process`
    runs a block in place, and `tail`, `latency`, `reduction` where it has them; nothing in them
    may allocate, free, lock or block) and add a `KindInfo { code, name, floats, role, make }` to
-   `chain::KINDS`. Codes 16 to 31 are free for audio kinds, 38 to 63 for MIDI kinds. Add the kind
-   to the free-chain block of `tests/realtime_safety.rs`.
+   `chain::KINDS`. Codes 16 to 21 are effects round two, 22 to 31 are free for audio kinds, 38 to
+   63 for MIDI kinds. Add the kind to the free-chain block of `tests/realtime_safety.rs`. Big
+   buffers are made with the unit (`make` runs on the control side); buffers that follow the
+   settings (the Hybrid Reverb's impulse response) are made by `fx2::memory` when
+   `fx2::memory_key` changes and arrive by `Command::SetDeviceMemory` (`Unit::give`). A unit
+   that hears other tracks (compressor, gate, Vocoder) names one of its track's sidechains in
+   a number (`chain::key_at`) and reads it with `Ctx::key`; the page gives it a `sidechain`
+   (`KEYED_KINDS` in core/lite.js) and `routeOf` sends the sources.
 2. **Song format.** Add an entry to `DEVICE_KINDS` in core/lite.js: `{ code, name, role,
    settings(x, wet) (the defaults, made valid), layout: [fields in the order the engine reads
    them] }`, and `params` (or `AUTOMATABLE` rows) for what can be automated and mapped. The

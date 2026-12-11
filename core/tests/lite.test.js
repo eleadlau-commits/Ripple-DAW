@@ -971,3 +971,122 @@ test('the new inserts: Glue, Limiter, EQ Eight and Redux held to range; Saturato
   const r0 = L.returnsOf(M.roomOf(w, room.id))[0];
   assert.equal(r0.glue.on, false);
 });
+
+const SOUND2 = ['echo', 'drumBuss', 'roar', 'shifter', 'vocoder', 'hybrid'];
+
+test('round two devices: Echo, Drum Buss, Roar, Shifter, Vocoder, Hybrid Reverb are chain kinds, held to range and kept', () => {
+  const { w, room } = song();
+  for (const k of SOUND2) assert.ok(L.insertDevice(w, room.id, 2, k), k);
+  let t = L.tracksOf(w, room.id)[2];
+  for (const k of SOUND2) assert.equal(L.findDevice(t.devices, k).on, true, k);
+  assert.deepEqual(SOUND2.map((k) => L.DEVICE_KINDS[k].code), [16, 17, 18, 19, 20, 21]);
+  // Any number of times: a second Echo gets an id of its own.
+  const second = L.insertDevice(w, room.id, 2, 'echo');
+  assert.equal(second.id, 'echo-2');
+  const set = { echo: { feedback: 3, mode: 'bogus', beatsL: 0 }, drumBuss: { boomFreq: 10, driveType: 'hard' },
+    roar: { drive2: 99, shape3: 'crush', oversample: 3, routing: 'multiband' }, shifter: { pitch: -40, mode: 'ring' },
+    vocoder: { bands: 99.4, carrier: 'external', sidechain: { from: [4000, 2] } }, hybrid: { decay: 60, space: 'plate' } };
+  for (const k of SOUND2) L.setDevice(w, room.id, 2, k, set[k]);
+  t = L.tracksOf(w, room.id)[2];
+  const d = (id) => L.findDevice(t.devices, id);
+  assert.equal(d('echo').feedback, 1.1);
+  assert.equal(d('echo').mode, 'stereo');
+  assert.equal(d('echo').beatsL, 1 / 64);
+  assert.equal(d('echo').on, true, 'settings merge');
+  assert.equal(d('echo-2').feedback, 0.45, 'the second keeps its own');
+  assert.equal(d('drumBuss').boomFreq, 30);
+  assert.equal(d('drumBuss').driveType, 'hard');
+  assert.equal(d('roar').drive2, 48);
+  assert.equal(d('roar').shape3, 'crush');
+  assert.equal(d('roar').oversample, 2, 'only 1, 2 or 4');
+  assert.equal(d('roar').routing, 'multiband');
+  assert.equal(d('shifter').pitch, -24);
+  assert.equal(d('vocoder').bands, 40);
+  assert.deepEqual(d('vocoder').sidechain.from, [], 'no such track, and not itself');
+  assert.equal(d('hybrid').decay, 6);
+  assert.equal(d('hybrid').space, 'plate');
+  assert.equal('echo' in t, false, 'no per-kind field: they live in devices[]');
+  // The engine's numbers follow each kind's layout (ripple_engine::fx2's from_floats).
+  const v = L.deviceFloats(d('roar'));
+  assert.equal(v.length, 38);
+  assert.equal(v[1], L.ROAR_ROUTINGS.indexOf('multiband'));
+  assert.equal(v[4 + 8 * 2 + 1], L.ROAR_SHAPES.indexOf('crush'));
+  assert.equal(L.deviceFloats(d('echo')).length, 25);
+  assert.equal(L.deviceFloats(d('hybrid'))[1], L.HYBRID_KINDS.indexOf('plate'));
+  assert.equal(L.deviceFloats(d('vocoder')).length, 15, 'settings, then the sidechain it hears as its carrier');
+  // Automation by instance: dev:<id>:<field>, in the kind's float layout.
+  assert.deepEqual(L.kindParams('hybrid').map((p) => p.field), ['predelay', 'blend', 'mix']);
+  assert.equal(L.layoutIndex('echo', 'mix'), 23);
+  assert.equal(L.autoName(t, L.devKey('echo-2', 'feedback')), 'Echo feedback 2');
+  assert.ok(L.setAutomation(w, room.id, 2, L.devKey('echo-2', 'feedback'), [[0, 0.2], [4, 0.9]]));
+  assert.equal(L.tracksOf(w, room.id)[2].automation['dev:echo-2:feedback'].length, 2);
+  // On a return too.
+  assert.ok(L.insertDevice(w, room.id, L.RETURN_LANE, 'hybrid'));
+  assert.equal(L.findDevice(L.ownerOf(w, room.id, L.RETURN_LANE).devices, 'hybrid').on, true);
+});
+
+test('each Vocoder hears a sidechain of its own as its carrier; a loop lets it go', () => {
+  const { w, room } = song();
+  // A compressor keyed by track 0, then four Vocoders: they share the track's SIDECHAINS in
+  // chain order, and the one past them hears none (its noise).
+  L.insertDevice(w, room.id, 3, 'comp', { settings: { sidechain: { from: [0] } } });
+  L.insertDevice(w, room.id, 3, 'vocoder', { settings: { carrier: 'external', sidechain: { from: [1], pre: true } } });
+  L.insertDevice(w, room.id, 3, 'vocoder', { settings: { carrier: 'external', sidechain: { from: [2, 4] } } });
+  L.insertDevice(w, room.id, 3, 'vocoder', { settings: { carrier: 'external', sidechain: { from: [1], pre: true } } });
+  L.insertDevice(w, room.id, 3, 'vocoder', { settings: { carrier: 'external', sidechain: { from: [4] } } });
+  let t = L.tracksOf(w, room.id);
+  assert.deepEqual(L.sidechainsOf(t[3].devices).map((d) => d.id), ['comp-2', 'vocoder', 'vocoder-2', 'vocoder-3']);
+  const r = L.routeOf(t[3]);
+  assert.deepEqual(r.keys, [[0, -1, -1], [1, -1, -1], [2, 4, -1], [1, -1, -1]], 'each its own, sources summed');
+  assert.deepEqual(r.keyTaps, [2, 1, 2, 1], 'pre listens before the faders');
+  const m = L.devicesMessage(t[3].devices, new L.DeviceSlots());
+  assert.equal('carriers' in m, false, 'no carriers of their own: the routes carry them');
+  assert.deepEqual(m.units.filter((u) => u.code === 20).map((u) => u.floats[14]), [2, 3, 4, 0]);
+  const slots = new L.DeviceSlots();
+  const m2 = L.devicesMessage(t[3].devices, slots);
+  assert.equal(m2.units.find((u) => u.slot === slots.slot('comp-2')).floats[7], 1, 'the keyed compressor hears sidechain 0');
+  // A Vocoder that plays noise takes no sidechain: the last one gets it.
+  L.setDevice(w, room.id, 3, 'vocoder', { carrier: 'noise' });
+  t = L.tracksOf(w, room.id);
+  assert.deepEqual(L.sidechainsOf(t[3].devices).map((d) => d.id), ['comp-2', 'vocoder-2', 'vocoder-3', 'vocoder-4']);
+  assert.deepEqual(L.findDevice(t[3].devices, 'vocoder').sidechain.from, [1], 'it keeps what it named');
+  // Loops: track 1 listening to 3 while 3 hears 1.
+  assert.equal(L.canRoute(t, 1, { sidechain: { comp: 3 } }), false, 'listening both ways would loop');
+  L.insertDevice(w, room.id, 1, 'vocoder', { settings: { carrier: 'external', sidechain: { from: [3] } } });
+  t = L.tracksOf(w, room.id);
+  const heard = [L.findDevice(t[1].devices, 'vocoder').sidechain.from, L.findDevice(t[3].devices, 'vocoder-3').sidechain.from];
+  assert.equal(heard.filter((x) => x.length).length, 1, 'one of them is let go');
+  // Tracks inserted above move it along.
+  L.groupTracks(w, room.id, [0]);
+  t = L.tracksOf(w, room.id);
+  const v2 = t.flatMap((x) => L.sidechainsOf(x.devices).filter((d) => d.kind === 'vocoder').flatMap((d) => d.sidechain.from.map((s) => [x.lane, s])));
+  assert.ok(v2.length >= 2 && v2.every(([lane, s]) => s !== lane && t[s]), 'they still name tracks');
+  assert.ok(v2.some(([lane, s]) => s === 3 && lane === 4), 'track 2 is now 3');
+  // A Vocoder saved with a carrier track of its own (before sidechains) hears it as one.
+  const old = L.deviceOf({ id: 'v', kind: 'vocoder', carrier: 'external', source: 2, sourcePre: true });
+  assert.deepEqual(old.sidechain, { from: [2], pre: true });
+  assert.equal('source' in old, false);
+});
+
+test('Drift and FM: instrument kinds with their own settings, held to range', () => {
+  const { w, room } = song();
+  L.setInstrument(w, room.id, 4, 'drift');
+  let t = L.tracksOf(w, room.id)[4];
+  assert.equal(t.instrumentKind, 'drift');
+  assert.deepEqual(t.drift, L.driftOf(null));
+  L.setTrack(w, room.id, 4, { drift: { osc1: 'shark', oct1: 9, cutoff: 1, mode: 'mono', amp: { attack: 50, decay: 10, sustain: 2, release: 10 } } });
+  t = L.tracksOf(w, room.id)[4];
+  assert.equal(t.drift.osc1, 'shark');
+  assert.equal(t.drift.oct1, 3);
+  assert.equal(t.drift.cutoff, 20);
+  assert.equal(t.drift.amp.sustain, 1);
+  assert.equal(t.drift.level1, 0.8, 'the rest stays');
+  L.setInstrument(w, room.id, 4, 'fm');
+  L.setTrack(w, room.id, 4, { fm: { algorithm: 40, ops: [{ ratio: 100, level: 0.5 }] } });
+  t = L.tracksOf(w, room.id)[4];
+  assert.equal(t.instrumentKind, 'fm');
+  assert.equal(t.fm.algorithm, L.FM_ALGORITHMS - 1);
+  assert.equal(t.fm.ops[0].ratio, 48);
+  assert.equal(t.fm.ops[1].level, 0.35, 'operators not given keep their defaults');
+  assert.equal(t.drift.osc1, 'shark', 'Drift kept while FM plays');
+});

@@ -120,7 +120,7 @@ const WAVE = { sine: 0, triangle: 1, saw: 2, square: 3 };
 
 // A track's instrument: synthOf(...) settings, or null for an audio track; `kind` picks which
 // built-in instrument plays its notes ('synth', 'sampler' or 'drums').
-const KIND = { synth: 0, sampler: 1, drums: 2, wavetable: 3 };
+const KIND = { synth: 0, sampler: 1, drums: 2, wavetable: 3, drift: 4, fm: 5 };
 export function applyInstrument(w, lane, x, kind = 'synth') {
   if (!x) return w.rl_instrument_off(lane);
   const p = new Float32Array(w.memory.buffer, w.rl_synth_ptr(), 20);
@@ -171,8 +171,38 @@ export function applyWavetable(w, lane, m) {
   });
 }
 
-const FILTER = { off: 0, lowpass: 1, highpass: 2 };
+// ---- Round two instruments: Drift and FM ----
+
 const adsr = (a) => [a.attack, a.decay, a.sustain, a.release];
+
+const D_WAVES = ['sine', 'triangle', 'shark', 'saw', 'pulse', 'saturated'];
+const D_WAVES2 = ['sine', 'triangle', 'saw', 'square'];
+const D_LFO = ['sine', 'triangle', 'saw', 'square', 'random'];
+const D_LFO_DEST = ['pitch', 'cutoff', 'shape', 'amp'];
+const D_SRC = ['env2', 'lfo', 'velocity', 'modwheel', 'pressure'];
+const D_DEST = ['pitch', 'cutoff', 'shape', 'osc2', 'amp'];
+const D_MODE = ['poly', 'mono', 'stereo'];
+const at = (list, v) => Math.max(0, list.indexOf(v));
+// The Drift synth (core/lite.js driftOf) in DriftSettings::from_floats's order.
+export function driftFloats(x) {
+  return [at(D_WAVES, x.osc1), x.shape, x.oct1, at(D_WAVES2, x.osc2), x.oct2, x.detune, x.level1, x.level2, x.noise, x.cutoff, x.resonance,
+    b(x.ladder), x.hp, x.key, x.envAmount, x.drift, ...adsr(x.amp), ...adsr(x.env2), x.lfoRate, at(D_LFO, x.lfoShape), x.lfoAmount,
+    at(D_LFO_DEST, x.lfoDest), at(D_SRC, x.modSource), at(D_DEST, x.modDest), x.modAmount, x.velocity, at(D_MODE, x.mode), x.glide, x.spread, x.gain];
+}
+const FM_FILTER = ['off', 'lowpass', 'highpass', 'bandpass'];
+// The FM synth (core/lite.js fmOf) in FmSettings::from_floats's order.
+export function fmFloats(x) {
+  return [x.algorithm, ...x.ops.flatMap((o) => [o.ratio, o.fine, b(o.fixed), o.freq, o.level, ...adsr(o.amp), o.velocity]),
+    x.feedback, at(FM_FILTER, x.filter), x.cutoff, x.resonance, x.filterEnv, ...adsr(x.filterAmp), x.lfoRate, x.vibrato, x.glide, x.gain];
+}
+// A track's Drift ('drift') or FM ('fm') synth from its numbers (driftFloats, fmFloats).
+export function applySynth2(w, lane, kind, floats) {
+  if (!w.rl_synth2_ptr) return -1;
+  new Float32Array(w.memory.buffer, w.rl_synth2_ptr(), floats.length).set(floats);
+  return kind === 'fm' ? w.rl_fm(lane) : w.rl_drift(lane);
+}
+
+const FILTER = { off: 0, lowpass: 1, highpass: 2 };
 
 // A track's Sampler: m = { settings?: samplerOf(...), sample?: the engine's sample id, or -1
 // for none }; what's left out stays as it is.

@@ -4,11 +4,18 @@
 use ripple_engine::devices::{
     Chain, Curve, Device, GateSettings, SaturatorSettings, UtilitySettings,
 };
+use ripple_engine::drumbuss::DrumBussSettings;
+use ripple_engine::echo::EchoSettings;
 use ripple_engine::effects::{DelayFxSettings, Effect, ReverbFxSettings};
 use ripple_engine::fx::{CompSettings, EqSettings};
+use ripple_engine::fx2;
+use ripple_engine::hybrid::{HybridSettings, IrKind};
 use ripple_engine::master::LimiterSettings;
+use ripple_engine::roar::{RoarSettings, Routing};
 use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings, ZoneSettings};
+use ripple_engine::shifter::{ShiftMode, ShifterSettings};
 use ripple_engine::synth::SynthSettings;
+use ripple_engine::vocoder::{Carrier, VocoderSettings};
 use ripple_engine::wavetable::{
     FilterType as WtFilter, LfoShape, ModDest, ModSlot, ModSource, Wavetable, WavetableSettings,
 };
@@ -465,13 +472,23 @@ fn process_never_allocates_or_frees() {
             .unwrap();
             ctl.send(Command::SetSidechain {
                 track: 4,
-                device: if round % 2 == 0 {
-                    Device::Comp
-                } else {
-                    Device::Gate
-                },
+                device: [Device::Comp, Device::Gate][(round % 2) as usize],
                 source: if round % 5 == 0 { None } else { Some(t) },
                 pre: round % 3 == 0,
+            })
+            .unwrap();
+            // The sidechains past the fixed chain's (a free chain's Vocoders hear them as
+            // carriers): one source each, coming and going.
+            ctl.send(Command::SetSidechainSource {
+                track: 4,
+                key: 2 + (round % 2) as usize,
+                index: 0,
+                source: if round % 5 == 1 { None } else { Some(t) },
+                tap: if round % 2 == 0 {
+                    Tap::PostFx
+                } else {
+                    Tap::PostMixer
+                },
             })
             .unwrap();
             let order = [
@@ -492,7 +509,7 @@ fn process_never_allocates_or_frees() {
                 Device::Eq,
                 Device::Plugins,
             ];
-            let k = (round % 16) as usize;
+            let k = (round as usize) % order.len();
             ctl.send(Command::SetTrackChain {
                 track: t,
                 chain: Chain::new(&order[k..]).unwrap(),
@@ -583,9 +600,34 @@ fn process_never_allocates_or_frees() {
         // The Sampler and the Drum Rack: track 6 cycles synth, sampler, drums; samples and
         // settings come and go (the old samples go back to be freed), pads choke, auditions.
         if round % 10 == 5 {
-            let kind = ripple_engine::sampler::Kind::from_index((round / 10) % 4);
+            let kind = ripple_engine::sampler::Kind::from_index((round / 10) % 6);
             ctl.send(Command::SetInstrumentKind { track: 6, kind })
                 .unwrap();
+            // Drift and FM settings come and go (their boxes go back to be freed).
+            let x = (round % 10) as f32 / 10.0;
+            ctl.send(Command::SetDrift {
+                track: 6,
+                settings: Box::new(ripple_engine::drift::DriftSettings {
+                    osc1: round % 6,
+                    mode: (round / 10) % 3,
+                    ladder: round % 20 == 5,
+                    glide_ms: 50.0 * x,
+                    lfo_amount: x,
+                    noise: x,
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+            ctl.send(Command::SetFm {
+                track: 6,
+                settings: Box::new(ripple_engine::fm::FmSettings {
+                    algorithm: (round / 10) as usize % 11,
+                    feedback: x,
+                    filter: round % 4,
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
             ctl.send(Command::SetSamplerSample {
                 track: 6,
                 sample: Some(sample.clone()),
@@ -1534,7 +1576,7 @@ fn process_never_allocates_or_frees() {
             }
             ctl.send(Command::SetDeviceOrder {
                 track: 4,
-                order: ripple_engine::chain::Order::new(&[20, 21, 22]),
+                order: ripple_engine::chain::Order::new(&[20, 21, 22, 23, 24, 25, 26, 27, 28, 29]),
             })
             .unwrap();
             ctl.send(Command::SetCrossfade {
@@ -1554,6 +1596,170 @@ fn process_never_allocates_or_frees() {
                 gain: 0.5,
             })
             .unwrap();
+        }
+        // Effects round two in a free chain (track 4, slots 23..29, after the keyed compressors and gates in 20..22): every one put in, on and
+        // off, its settings moving; a Hybrid Reverb's new decay brings a new impulse response
+        // (the controller sends it ahead), each Vocoder hears one of its track's sidechains, named in its last number.
+        if round % 3 == 0 {
+            use ripple_engine::chain::{DeviceParams, Order};
+            let on = round % 7 != 0;
+            let x = (round % 10) as f32 / 10.0;
+            let settings: [(u16, Vec<f32>); 7] = [
+                (
+                    fx2::ECHO,
+                    fx2::echo_floats(&EchoSettings {
+                        on,
+                        sync: round % 2 == 0,
+                        mode: round % 3,
+                        feedback: 1.1 * x,
+                        reverb: x,
+                        reverb_loop: round % 4 == 0,
+                        duck: x,
+                        noise: x,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ),
+                (
+                    fx2::DRUM_BUSS,
+                    fx2::drum_buss_floats(&DrumBussSettings {
+                        on,
+                        drive: x,
+                        drive_type: round % 3,
+                        crunch: x,
+                        transients: 2.0 * x - 1.0,
+                        boom: x,
+                        damp: 2000.0 + 10_000.0 * x,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ),
+                (
+                    fx2::ROAR,
+                    fx2::roar_floats(&RoarSettings {
+                        on: on && round % 7 != 3,
+                        routing: Routing::from_index(round % 5),
+                        oversample: [1, 2, 4][(round % 3) as usize],
+                        fb_amount: x,
+                        fb_sync: round % 2 == 1,
+                        comp: x,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ),
+                (
+                    fx2::SHIFTER,
+                    fx2::shifter_floats(&ShifterSettings {
+                        on,
+                        mode: [ShiftMode::Pitch, ShiftMode::Frequency, ShiftMode::Ring]
+                            [(round % 3) as usize],
+                        semis: 24.0 * x - 12.0,
+                        window_ms: 10.0 + 90.0 * x,
+                        feedback: x * 0.9,
+                        lfo_amount: x,
+                        wide: round % 2 == 0,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ),
+                (
+                    fx2::VOCODER,
+                    fx2::vocoder_floats(
+                        &VocoderSettings {
+                            on,
+                            carrier: [
+                                Carrier::Noise,
+                                Carrier::Saw,
+                                Carrier::External,
+                                Carrier::Modulator,
+                            ][(round % 4) as usize],
+                            bands: 8 + round % 33,
+                            formant: 12.0 * x - 6.0,
+                            unvoiced: x,
+                            depth: x,
+                            ..Default::default()
+                        },
+                        [None, Some(0), Some(3), Some(7)][(round % 4) as usize],
+                    )
+                    .to_vec(),
+                ),
+                (
+                    fx2::VOCODER,
+                    fx2::vocoder_floats(
+                        &VocoderSettings {
+                            on: true,
+                            carrier: Carrier::External,
+                            ..Default::default()
+                        },
+                        Some((round as usize / 3) % 4),
+                    )
+                    .to_vec(),
+                ),
+                (
+                    fx2::HYBRID,
+                    fx2::hybrid_floats(&HybridSettings {
+                        on,
+                        kind: IrKind::from_index(round / 40),
+                        decay: 0.3 + (round / 50) as f32 * 0.4,
+                        blend: x,
+                        predelay_ms: 300.0 * x,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ),
+            ];
+            let fresh = (round / 3) % 20 == 0;
+            for (i, (code, v)) in settings.iter().enumerate() {
+                let slot = 23 + i;
+                if fresh {
+                    let device = ctl.device(*code, true, v);
+                    ctl.send(Command::SetDevice {
+                        track: 4,
+                        slot,
+                        device,
+                    })
+                    .unwrap();
+                } else {
+                    ctl.send(Command::SetDeviceParams {
+                        track: 4,
+                        slot,
+                        params: Box::new(DeviceParams::new(true, v)),
+                    })
+                    .unwrap();
+                }
+            }
+            if fresh {
+                ctl.send(Command::SetDeviceOrder {
+                    track: 4,
+                    order: Order::new(&[29, 28, 27, 26, 25, 24, 23, 20, 21, 22]),
+                })
+                .unwrap();
+                ctl.send(Command::SetAutomation {
+                    track: 4,
+                    param: Param::Unit {
+                        slot: 29,
+                        index: 10,
+                    },
+                    envelope: Some(Arc::new(Envelope::new(vec![(0, 0.0), (9000, 1.0)]))),
+                })
+                .unwrap();
+            }
+            // Buffers by hand: the wrong ones for a device (given straight back), to an empty
+            // slot (refused).
+            if round % 21 == 0 {
+                ctl.send(Command::SetDeviceMemory {
+                    track: 4,
+                    slot: 23,
+                    memory: Box::new([0u8; 16]),
+                })
+                .unwrap();
+                ctl.send(Command::SetDeviceMemory {
+                    track: 4,
+                    slot: 31,
+                    memory: Box::new(0u32),
+                })
+                .unwrap();
+            }
         }
         // Odd block sizes, including one larger than max_block.
         let n = [128, 64, 512, 1, 333][round as usize % 5];

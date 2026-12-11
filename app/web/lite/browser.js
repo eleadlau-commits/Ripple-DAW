@@ -7,7 +7,7 @@
 // Rules (tree, keys, search, the virtual window) are in browser-index.js, with their tests.
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
-import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, INSTRUMENTS, KIND_NAMES, decodePreset, capture, applyPreset, mediaOf } from './presets.js';
+import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, decodePreset, capture, applyPreset, mediaOf } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -84,6 +84,10 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     for (const p of FACTORY) add({ id: `fp-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-synth', tags: 'synth preset' });
     add({ id: 'inst-wavetable', name: 'Wavetable', kind: 'instrument', inst: 'wavetable', parent: 'instruments', children: [], tags: 'instrument synth wavetable' });
     for (const p of FACTORY_WAVETABLE) add({ id: `fpw-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-wavetable', tags: 'wavetable synth preset' });
+    add({ id: 'inst-drift', name: 'Drift', kind: 'instrument', inst: 'drift', parent: 'instruments', children: [], tags: 'instrument synth analog drift' });
+    for (const p of FACTORY_DRIFT) add({ id: `fpd-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-drift', tags: 'drift synth preset' });
+    add({ id: 'inst-fm', name: 'FM', kind: 'instrument', inst: 'fm', parent: 'instruments', children: [], tags: 'instrument synth fm operator' });
+    for (const p of FACTORY_FM) add({ id: `fpf-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-fm', tags: 'fm synth preset' });
     add({ id: 'inst-sampler', name: 'Sampler', kind: 'instrument', inst: 'sampler', parent: 'instruments', children: [], tags: 'instrument' });
     add({ id: 'inst-drums', name: 'Drum Rack', kind: 'instrument', inst: 'drums', parent: 'instruments', children: [], tags: 'instrument kit drums' });
     add({ id: 'fp-kit', name: FACTORY_KIT.name, kind: 'preset', preset: FACTORY_KIT, parent: 'inst-drums', tags: 'drum kit' });
@@ -92,6 +96,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     add({ id: 'fx', name: 'Audio Effects', kind: 'cat', parent: null, children: [], unsearchable: true });
     // Every audio kind of the chain (core/lite.js DEVICE_KINDS), then the Audio Effect Rack.
     for (const k of [...L.AUDIO_KINDS, 'rack']) add({ id: `dev-${k}`, name: L.DEVICE_KINDS[k].name, kind: 'device', device: k, parent: 'fx', children: [], tags: k === 'rack' ? 'audio effect rack chains macros' : 'audio effect device' });
+    for (const p of FACTORY_FX) add({ id: `fpx-${p.kind}-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: `dev-${p.kind}`, tags: `${KIND_NAMES[p.kind]} effect preset` });
     add({ id: 'fx-vst', name: 'VST3 Effects', kind: 'folder', parent: 'fx', children: [], unsearchable: true });
 
     // MIDI effects go before an instrument track's instrument (core/lite.js MIDI_FX).
