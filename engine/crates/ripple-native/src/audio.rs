@@ -546,6 +546,35 @@ fn flush_denormals() {
     }
 }
 
+/// What each of the engine's worker threads runs as it starts ([`ripple_engine::pool`]): on
+/// Windows it joins MMCSS's "Pro Audio" task, as ASIO drivers put their own audio thread, so
+/// the scheduler treats the workers like the audio thread. (Each worker also takes the audio
+/// thread's flush-to-zero flags with every block, from the pool.)
+pub fn worker_init(_worker: usize) {
+    #[cfg(windows)]
+    {
+        #[link(name = "avrt")]
+        extern "system" {
+            fn AvSetMmThreadCharacteristicsW(task: *const u16, index: *mut u32) -> isize;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+        let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+        let mut index = 0u32;
+        // SAFETY: a NUL-terminated task name and a valid out-pointer; both calls only change
+        // this thread's scheduling.
+        unsafe {
+            if AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) == 0 {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            }
+        }
+    }
+}
+
 /// Flushes denormals on this thread while it lives (an offline render), then puts the
 /// thread's floating-point flags back as they were.
 pub struct FlushDenormals {

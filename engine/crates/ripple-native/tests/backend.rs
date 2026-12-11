@@ -272,6 +272,107 @@ fn an_export_runs_its_plug_ins_offline() {
 }
 
 #[test]
+fn a_sandboxed_plug_in_that_crashes_goes_silent_says_so_and_reloads_with_its_state() {
+    let (dir, path) = test_plugin();
+    // The sandbox's program (the desktop app runs itself with --plughost instead).
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let ok = std::process::Command::new(cargo)
+        .current_dir(&root)
+        .args([
+            "build",
+            "-q",
+            "-p",
+            "ripple-vst3",
+            "--bin",
+            "ripple-plughost",
+        ])
+        .status()
+        .expect("cargo runs")
+        .success();
+    assert!(ok, "the sandbox builds");
+    let exe = root
+        .join("target/debug/ripple-plughost")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    ripple_native::ripple_vst3::sandbox::set_host_exe(exe, vec![]);
+
+    let (mut b, mut engine) = Backend::new(config(256));
+    let id = b.add_sample(vec![0.5; 480_000], vec![0.5; 480_000]);
+    b.handle(msg(json!({ "type": "sandbox", "on": true })));
+    b.handle(msg(
+        json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 480_000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+    ));
+    let loaded = b
+        .handle(msg(
+            json!({ "type": "plugin", "track": 0, "slot": 0, "path": path }),
+        ))
+        .unwrap();
+    assert_eq!(loaded["sandboxed"], true, "{loaded}");
+    b.handle(msg(
+        json!({ "type": "param", "track": 0, "slot": 0, "id": 0, "value": 0.5 }),
+    ));
+    b.handle(msg(json!({ "type": "play" })));
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let centre = 0.5f32.sqrt();
+    for _ in 0..8 {
+        engine.process(&mut l, &mut r);
+        b.collect();
+    }
+    assert!(
+        (l[200] - 0.25 * centre).abs() < 1e-4,
+        "through the sandbox: {}",
+        l[200]
+    );
+    let state = b
+        .handle(msg(json!({ "type": "state", "track": 0, "slot": 0 })))
+        .unwrap();
+    assert!(state["state"].as_array().is_some_and(|s| !s.is_empty()));
+    assert_eq!(b.status()["crashed"], json!([]));
+
+    // It crashes (the test plug-in's hidden parameter 5): the engine keeps going, the track is
+    // silent, and the status says which plug-in crashed.
+    b.handle(msg(
+        json!({ "type": "param", "track": 0, "slot": 0, "id": 5, "value": 1.0 }),
+    ));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        engine.process(&mut l, &mut r);
+        b.collect();
+        if b.status()["crashed"] == json!([[0, 0]]) {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "the crash is heard");
+    }
+    for _ in 0..4 {
+        engine.process(&mut l, &mut r);
+    }
+    assert!(l.iter().all(|x| *x == 0.0), "silent: {}", l[200]);
+    assert!(b.status()["playing"] == true, "the song plays on");
+    // Its state is still there (the last one read), and loading it again brings it back.
+    let after = b
+        .handle(msg(json!({ "type": "state", "track": 0, "slot": 0 })))
+        .unwrap();
+    assert_eq!(after["state"], state["state"]);
+    let reloaded = b
+        .handle(msg(json!({ "type": "plugin", "track": 0, "slot": 0, "path": path, "state": state["state"] })))
+        .unwrap();
+    assert!(reloaded["error"].is_null(), "{reloaded}");
+    for _ in 0..8 {
+        engine.process(&mut l, &mut r);
+        b.collect();
+    }
+    assert_eq!(b.status()["crashed"], json!([]));
+    assert!(
+        (l[200] - 0.25 * centre).abs() < 1e-4,
+        "back, gain kept: {}",
+        l[200]
+    );
+    drop(engine);
+    drop(b);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_plug_ins_window_follows_its_automation_and_its_edits_reach_the_page() {
     let (dir, path) = test_plugin();
     let (mut b, mut live) = Backend::new(config(256));

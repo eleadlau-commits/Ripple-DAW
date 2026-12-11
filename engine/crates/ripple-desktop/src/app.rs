@@ -1,5 +1,5 @@
 use ripple_native::export::{
-    export_path, render_export_stems, write_export, OfflineBuild, Rendered,
+    project_path, render_export_stems, write_export, OfflineBuild, Rendered,
 };
 use ripple_native::{audio, config, files as places, midi, sync, Backend, Msg};
 use serde_json::{json, Value};
@@ -453,11 +453,13 @@ pub fn run() -> Result<(), String> {
                     respond(StatusCode::OK, "application/octet-stream", bytes)
                 }
                 ("POST", "/export") => {
-                    // An export's encoded file, written into the song's Exports folder.
+                    // An export's encoded file, written into the song's Exports folder (or a
+                    // frozen track's recording into its Frozen folder).
                     let q = req.uri().query().unwrap_or("");
                     let song = places::query_param(q, "song").unwrap_or_default();
                     let name = places::query_param(q, "name").unwrap_or_default();
-                    let written = export_path(&projects_dir(), &song, &name)
+                    let folder = places::query_param(q, "folder").unwrap_or_else(|| "Exports".into());
+                    let written = project_path(&projects_dir(), &song, &folder, &name)
                         .ok_or_else(|| "a file name is needed".to_string())
                         .and_then(|p| write_export(&p, req.body()).map_err(|e| e.to_string()));
                     match written {

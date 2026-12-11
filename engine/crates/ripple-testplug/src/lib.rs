@@ -298,6 +298,8 @@ impl IAudioProcessorTrait for GainProcessor {
         // Hidden parameter 3: the audio half moves the Gain itself to its value and says so
         // (outputParameterChanges), as a plug-in's own sequencer or randomiser would.
         let mut echo = None;
+        // Hidden parameter 5: crash on demand (a value of 0.5 or more aborts the process), for
+        // the host's plug-in sandbox tests.
         if let Some(param_changes) = ComRef::from_raw(process_data.inputParameterChanges) {
             let param_count = param_changes.getParameterCount();
             for param_index in 0..param_count {
@@ -315,6 +317,16 @@ impl IAudioProcessorTrait for GainProcessor {
                                 == kResultTrue
                             {
                                 echo = Some(value);
+                            }
+                        }
+                        5 if point_count > 0 => {
+                            let mut sample_offset = 0;
+                            let mut value = 0.0;
+                            if param_queue.getPoint(point_count - 1, &mut sample_offset, &mut value)
+                                == kResultTrue
+                                && value >= 0.5
+                            {
+                                std::process::abort();
                             }
                         }
                         0 => {

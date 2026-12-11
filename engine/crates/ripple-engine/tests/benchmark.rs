@@ -290,6 +290,45 @@ fn routing_a_song_in_one_block_grows_about_linearly_with_the_tracks() {
     );
 }
 
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn workers_speed_up_64_heavy_tracks() {
+    let _turn = turn();
+    // Only where there are cores to spare: CI's shared runners have 4. Independent tracks run
+    // side by side on one fewer workers than cores (M18): about 2.3 to 3 times as fast with 3
+    // workers. The gate only asks for a fifth off, so a busy runner still passes.
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cores < 4 {
+        println!("{cores} cores: skipped");
+        return;
+    }
+    let workers = cores - 1;
+    for (what, run) in bench::MULTICORE_ROWS {
+        if what.starts_with("Hybrid") {
+            continue; // memory-bound and slow to set up; in the bench example
+        }
+        // Measured in turns, alone then with workers, up to three rounds: a neighbour that
+        // takes a core away for a while (CI runners are shared) costs a round, not the gate.
+        let (mut one, mut many) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            one = one.min(best_of(3, || bench::with_workers(0, || run(300))).mean_us);
+            many = many.min(best_of(3, || bench::with_workers(workers, || run(300))).mean_us);
+            if many < 0.8 * one {
+                break;
+            }
+        }
+        println!("{what}: {one:.0} us alone, {many:.0} us with {workers} workers");
+        assert!(
+            many < 0.8 * one,
+            "{what}: {many:.0} us with {workers} workers against {one:.0} us alone ({:.2} times)",
+            many / one
+        );
+    }
+}
+
 /// The run with the lowest load of `n` (other tests and machines only ever add time).
 #[test]
 #[cfg_attr(

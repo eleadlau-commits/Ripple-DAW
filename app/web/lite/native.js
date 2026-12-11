@@ -119,6 +119,9 @@ export class NativeLink extends EngineLink {
     if (m.type === 'status') {
       // What plug-ins changed themselves (their windows, their audio halves): every status.
       if (m.edits?.length) this.onPluginEdits?.(m.edits);
+      // Sandboxed plug-ins whose process crashed ([[track, slot]]): told when the list changes.
+      const crashed = JSON.stringify(m.crashed || []);
+      if (crashed !== (this.crashedKey || '[]')) { this.crashedKey = crashed; this.onPluginsCrashed?.(m.crashed || []); }
       if ((m.seq || 0) !== this.seq) return;
       this.status.position = m.position;
       this.status.at = this.now();
@@ -256,6 +259,8 @@ export class NativeLink extends EngineLink {
   setPlugin(track, slot, path = null, cid = null, state = null) {
     return this.ask({ type: 'plugin', track, slot, path, cid, state: state ? [...state] : null });
   }
+  // Whether plug-ins loaded from now on run each in a sandbox of its own (crash isolation).
+  sandbox(on) { this.send({ type: 'sandbox', on: !!on }); }
   // Opens the plug-in's own window (the app makes it; nothing comes back).
   editor(track, slot) { this.send({ type: 'editor', track, slot }); }
   async params(track, slot) { return (await this.ask({ type: 'params', track, slot })).list; }

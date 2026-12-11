@@ -2626,6 +2626,52 @@ const shot = process.argv[3];
       await lctx.close();
     }
 
+    // Freeze: the track's sound renders (in the export worker) to a recording that plays in
+    // place of its clips; its head shows it frozen and its devices are greyed with an Unfreeze
+    // button; Unfreeze brings everything back.
+    {
+      const lane = await page.evaluate(() => ripple.song.audioClips()[0].lane);
+      await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
+      await page.waitForFunction((l) => !!ripple.song.tracks()[l].frozen, lane, { timeout: 30000 });
+      const f = await page.evaluate((l) => ripple.song.tracks()[l].frozen, lane);
+      assert.ok(f.len > 1 && f.at === 0, `a recording of the track (${JSON.stringify(f)})`);
+      assert.match(await page.evaluate(() => ripple.song.undos.at(-1).label), /Freeze track/);
+      await page.waitForFunction((l) => ripple.song.placed.has(`frozen-${l}`) && ![...ripple.song.placed].some(([id, p]) => p.lane === l && id !== `frozen-${l}`), lane, { timeout: 10000 });
+      await page.waitForSelector(`.head.frozen[data-lane="${lane}"] .frozen-tag`, { timeout: 5000 });
+      if (await page.evaluate(() => !document.body.classList.contains('no-devices'))) {
+        await page.waitForSelector('#devices .frozen-banner', { timeout: 5000 });
+        assert.ok(await page.evaluate(() => document.querySelector('#devices .frozen-chain')?.inert), 'the chain is greyed and can\'t be changed');
+      }
+      await page.keyboard.press('Space');
+      await page.waitForTimeout(800);
+      const fm = await page.evaluate(() => [...ripple.engine.status.master]);
+      await page.keyboard.press('Space');
+      assert.ok(fm[0] > 0, `a frozen song still plays (${fm})`);
+      await page.evaluate((l) => ripple.freezing.unfreeze(l), lane);
+      await page.waitForFunction((l) => !ripple.song.tracks()[l].frozen && !ripple.song.placed.has(`frozen-${l}`), lane, { timeout: 10000 });
+      assert.ok(await page.evaluate(() => !document.querySelector('.head.frozen')), 'no head shows frozen');
+    }
+
+    // Project versions: save a named one, change the song, restore it from the list (one undo
+    // step), and Undo brings the change back.
+    {
+      await page.evaluate(() => ripple.commands.run('versions'));
+      await page.waitForSelector('#versions-box:not([hidden])', { timeout: 3000 });
+      await page.fill('#version-name', 'Before rename');
+      await page.click('#version-save');
+      await page.waitForFunction(() => document.querySelectorAll('#versions-list li[data-id]').length === 1, null, { timeout: 5000 });
+      const was = await page.evaluate(() => ripple.song.room.title);
+      await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Renamed later'; }));
+      await page.click('#versions-list li[data-id] .restore');
+      await page.waitForFunction((t) => ripple.song.room.title === t, was, { timeout: 5000 });
+      assert.match(await page.evaluate(() => ripple.song.undos.at(-1).label), /Restore version "Before rename"/);
+      await page.evaluate(() => ripple.song.undo());
+      assert.equal(await page.evaluate(() => ripple.song.room.title), 'Renamed later');
+      await page.click('#versions-close');
+      assert.ok(await page.evaluate(() => document.getElementById('versions-box').hidden));
+      await page.evaluate(() => ripple.song.undo()); // the rename too, so the song is as it was
+    }
+
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
     // and a page opened after this one is gone (crashed) offers it back.
     await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Kept safe'; }));

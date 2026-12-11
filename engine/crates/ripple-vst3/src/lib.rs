@@ -11,6 +11,7 @@
 #![allow(clippy::unnecessary_cast)]
 
 mod host;
+pub mod sandbox;
 
 use host::{read_cstring, read_wstring, Changes, Events, Handler, HostApp, Stream};
 pub use host::{Edit, Gesture};
@@ -645,7 +646,10 @@ impl Bus {
     }
 }
 
-/// The audio half of a plug-in, for the engine (`Command::SetPlugin`).
+/// The audio half of a plug-in, for the engine (`Command::SetPlugin`). With the engine's
+/// workers (`Config::workers`) a block's `process` may run on any audio thread, but always on
+/// one at a time: the plug-in belongs to one track, and a track renders on one thread per block
+/// (`&mut self`), which is all VST3 asks of a host.
 pub struct Processor {
     // Keeps the plug-in alive while the engine holds this half.
     _core: Arc<Core>,

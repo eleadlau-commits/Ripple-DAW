@@ -45,7 +45,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
   await page.route('**/export?*', async (route) => {
     const q = new URL(route.request().url()).searchParams;
     const body = route.request().postDataBuffer();
-    written.push({ song: q.get('song'), name: q.get('name'), bytes: body });
+    written.push({ song: q.get('song'), name: q.get('name'), folder: q.get('folder') || 'Exports', bytes: body });
     return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ path: `C:\\Users\\me\\Documents\\Ripple Workspace\\${q.get('song')}\\Exports\\${q.get('name')}` }) });
   });
   // A file from a place: a WAV the page asks for by its path (half a second of 440 Hz).
@@ -86,6 +86,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         if (m.type === 'play') playing = true;
         if (m.type === 'stop') playing = false;
         if (m.type === 'seek') position = m.frame;
+        if (m.type === 'plugin') window.__crashed = []; // a plug-in loaded again runs again
         // A seek, or a tempo change that moves the playhead: statuses from before are skipped.
         if (m.seq != null) window.__seq = m.seq;
         const answer = {
@@ -115,7 +116,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     };
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0 }, midi: { devices: 1 }, sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120 } } });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0 }, midi: { devices: 1 }, sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120 } } });
     }, 33);
   });
   try {
@@ -194,6 +195,24 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'editor' && m.track === 0 && m.slot === 1));
     await page.evaluate(() => ripple.song.keepPluginStates());
     assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).state), 'AQID', 'bytes 1 2 3');
+
+    // Plug-in sandboxes (crash isolation): turning them on tells the engine and loads every
+    // plug-in again with its settings; a crash the status reports shows "crashed: reload" on
+    // the slot, and the button loads it again with its last state.
+    await page.evaluate(() => { localStorage.removeItem('ripple-lite:sandbox'); window.__sent.length = 0; });
+    await page.evaluate(() => ripple.commands.run('plugin-sandbox'));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sandbox' && m.on === true));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.track === 0 && m.slot === 1 && m.path === 'C:/x/Verb.vst3' && m.state?.join() === '1,2,3'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('ripple-lite:sandbox')), '1', 'kept on this computer');
+    await page.evaluate(() => { window.__sent.length = 0; window.__crashed = [[0, 1]]; });
+    await page.waitForSelector('#devices .plug-slot.crashed[data-slot="1"] .plug-crashed >> text=crashed: reload');
+    assert.ok(await page.evaluate(() => ripple.song.pluginCrashed.has('0:1')));
+    await page.click('#devices .plug-slot[data-slot="1"] .plug-crashed');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'state' && m.slot === 1));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3' && m.state?.join() === '1,2,3'));
+    await page.waitForFunction(() => !document.querySelector('#devices .plug-slot.crashed'));
+    await page.evaluate(() => ripple.commands.run('plugin-sandbox'));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sandbox' && m.on === false));
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && !m.path), null, { timeout: 5000 });
 
@@ -317,6 +336,41 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.uncheck('#export-fx');
     await page.selectOption('#export-track', 'master');
     await page.keyboard.press('Escape');
+
+    // Freeze: the app's engine renders the song with the track at unity, tapped after its fader
+    // (with its plug-ins); the recording goes into the song's Frozen folder and plays in place
+    // of the track's clips. Unfreeze brings them back.
+    {
+      written.length = 0;
+      const lane = want[0];
+      const before = await page.evaluate(() => window.__render.renders);
+      await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
+      await page.waitForFunction((l) => !!ripple.song.tracks()[l].frozen, lane, { timeout: 15000 });
+      const fr = await page.evaluate(() => window.__render);
+      assert.equal(fr.renders, before + 1, 'one render');
+      assert.deepEqual(fr.stems, [lane], 'the track tapped');
+      const gain = fr.messages.filter((m) => m.type === 'gain' && m.track === lane).at(-1);
+      const pan = fr.messages.filter((m) => m.type === 'pan' && m.track === lane).at(-1);
+      assert.ok(Math.abs(gain.gain - Math.SQRT2) < 1e-9 && pan.pan === 0, `rendered at unity (${gain.gain}, ${pan.pan})`);
+      assert.ok(!fr.messages.some((m) => m.type === 'solo' && m.on), 'nothing soloed');
+      assert.equal(written.length, 1);
+      assert.equal(written[0].folder, 'Frozen');
+      assert.match(written[0].name, /\(frozen\)\.wav$/);
+      assert.equal(written[0].bytes.toString('ascii', 0, 4), 'RIFF');
+      await page.waitForFunction((l) => ripple.song.placed.has(`frozen-${l}`), lane, { timeout: 10000 });
+      await page.evaluate((l) => ripple.freezing.unfreeze(l), lane);
+      await page.waitForFunction((l) => !ripple.song.tracks()[l].frozen && !ripple.song.placed.has(`frozen-${l}`), lane, { timeout: 10000 });
+    }
+
+    // Project versions in the app (its own storage): save, change, restore.
+    {
+      const v = await page.evaluate(() => ripple.versions.save('Desktop version'));
+      assert.equal(v.name, 'Desktop version');
+      const was = await page.evaluate(() => ripple.song.tracks()[0].gain);
+      await page.evaluate(() => ripple.song.change('Volume', (w, r) => ripple.L.setTrack(w, r, 0, { gain: 0.25 })));
+      await page.evaluate((id) => ripple.versions.restore(id), v.id);
+      assert.equal(await page.evaluate(() => ripple.song.tracks()[0].gain), was);
+    }
 
     // MIDI: the app opens the keyboards itself. Arming an instrument track tells it which
     // tracks they play (Web MIDI is never asked for); notes it played come back and recording

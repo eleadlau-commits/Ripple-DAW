@@ -264,6 +264,7 @@ fn run(o: Options) -> Res<()> {
         max_latency: 0,
         returns: ripple_engine::RETURNS,
         voices: 16,
+        workers: ripple_engine::pool::default_workers(),
     });
     for (t, s) in samples.drain(..).enumerate() {
         ctl.send(Command::AddClip {

@@ -169,6 +169,7 @@ fn pass_config() -> Config {
         max_latency: 0,
         returns: 0,
         voices: 16,
+        workers: 0,
     }
 }
 
@@ -207,9 +208,22 @@ pub fn render_export_stems(
 /// projects folder, then the song's title), in its Exports folder; the file's name made safe
 /// for Windows. None for a name with nothing left in it.
 pub fn export_path(base: &Path, song: &str, name: &str) -> Option<PathBuf> {
+    project_path(base, song, "Exports", name)
+}
+
+/// The folders of a song's own folder the page may write into: its exports, and its frozen
+/// tracks' recordings (Freeze).
+pub const PROJECT_FOLDERS: [&str; 2] = ["Exports", "Frozen"];
+
+/// Where a file the page keeps goes in the song's own folder: `folder` one of
+/// [`PROJECT_FOLDERS`] (anything else is refused), the name made safe for Windows.
+pub fn project_path(base: &Path, song: &str, folder: &str, name: &str) -> Option<PathBuf> {
+    if !PROJECT_FOLDERS.contains(&folder) {
+        return None;
+    }
     let song = safe_name(song).unwrap_or_else(|| "Untitled".into());
     let name = safe_name(name)?;
-    Some(base.join(song).join("Exports").join(name))
+    Some(base.join(song).join(folder).join(name))
 }
 
 /// A file or folder name with what Windows refuses taken out (and no way up or across).

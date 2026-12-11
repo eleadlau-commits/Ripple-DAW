@@ -27,6 +27,23 @@ bottom panel (+ on a slot: up to four effects, and an instrument on an instrumen
 plug-in's name for its parameters, or **Edit** to open its own window. They are saved in the song with their settings; the browser app
 keeps them in the song but cannot play them.
 
+The desktop app spreads the mix over every core but one: tracks that don't hear each other render
+side by side on a pool of audio workers (made at start; they wait without locks), then are summed
+in the same order as on one core, so the mix is bit-for-bit the same (`tests/multicore.rs`). The
+browser's AudioWorklet stays on one thread. **Plug-in sandboxes** (palette: *Run plug-ins in
+sandboxes*) run each plug-in in a process of its own: one that crashes goes silent with a
+**crashed: reload** button on its slot, and the song plays on; reload brings it back with its last
+settings. It is off by default: each block then crosses to the plug-in's process and back
+(a few microseconds when it is busy, tens of microseconds and on a loaded machine up to a
+millisecond or two to wake it), and sandboxed plug-ins show their knobs on the page, not their own
+windows.
+
+**Freeze** (Ctrl+Alt+Shift+F) renders a track's instrument and devices to a recording, kept with
+the song (and in the project's `Frozen` folder in the desktop app); the track then plays it with
+its chain bypassed and greyed, until **Unfreeze**. **Flatten** makes the frozen recording the
+track's clip for good. **Versions** (Ctrl+Alt+S saves one with a name, Ctrl+Alt+V lists them)
+keep named snapshots of the song beside its autosave, to go back to at any time (undoable).
+
 **Windows, through your audio interface (ASIO):** download `ripple-host.exe`, then in a terminal:
 
 ```

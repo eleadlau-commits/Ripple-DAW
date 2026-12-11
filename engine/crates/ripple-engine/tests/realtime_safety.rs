@@ -27,6 +27,7 @@ use ripple_engine::{
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 struct Counting;
@@ -60,7 +61,12 @@ impl Plugin for Plug {
 thread_local! {
     static WATCHING: Cell<bool> = const { Cell::new(false) };
     static CALLS: Cell<u64> = const { Cell::new(0) };
+    /// An engine worker thread (marked as it starts): everything it does is watched.
+    static WORKER: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Allocator calls made on worker threads, after they started.
+static WORKER_CALLS: AtomicU64 = AtomicU64::new(0);
 
 fn note() {
     // try_with: the thread-locals may be gone while a thread shuts down.
@@ -69,6 +75,13 @@ fn note() {
             let _ = CALLS.try_with(|c| c.set(c.get() + 1));
         }
     });
+    if WORKER.try_with(|w| w.get()).unwrap_or(false) {
+        WORKER_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn mark_worker(_: usize) {
+    WORKER.with(|w| w.set(true));
 }
 
 unsafe impl GlobalAlloc for Counting {
@@ -99,6 +112,23 @@ fn watched<R>(f: impl FnOnce() -> R) -> (R, u64) {
 
 #[test]
 fn process_never_allocates_or_frees() {
+    check(0);
+}
+
+/// The same with worker threads running the tracks: neither the audio thread nor a worker
+/// touches the allocator (a worker never, once started: it only ever runs tracks). Then the
+/// racks, their chains' instruments and pads running inside each track's render on whichever
+/// thread has it. (One test: workers that end free their own things as their engine drops, so
+/// the count starts again after each.)
+#[test]
+fn process_with_workers_never_allocates_or_frees() {
+    ripple_engine::pool::set_thread_init(mark_worker);
+    check(3);
+    WORKER_CALLS.store(0, Ordering::Relaxed);
+    racks_check(3);
+}
+
+fn check(workers: usize) {
     let (mut engine, mut ctl) = new(Config {
         max_block: 256,
         tracks: 8,
@@ -108,6 +138,7 @@ fn process_never_allocates_or_frees() {
         max_latency: 2048,
         returns: ripple_engine::RETURNS,
         voices: 16,
+        workers,
     });
     let sample = Arc::new(Sample::new(vec![0.25; 48_000], vec![0.25; 48_000]));
     // Two input channels; tracks record and monitor them.
@@ -1789,6 +1820,16 @@ fn process_never_allocates_or_frees() {
     assert_eq!(ctl.status().record_dropped(), 0);
     let recs = ctl.take_recordings();
     assert!(!recs.is_empty(), "the recording path was exercised");
+    // (Before the workers stop: a thread that ends frees its own things.)
+    if workers > 0 {
+        assert_eq!(
+            WORKER_CALLS.load(Ordering::Relaxed),
+            0,
+            "a worker touched the allocator"
+        );
+    }
+    // The engine and its workers go on the control side, as in the app.
+    drop(engine);
 }
 
 /// Instrument Racks, Drum Racks and MIDI Effect Racks never touch the allocator either: chains'
@@ -1797,6 +1838,10 @@ fn process_never_allocates_or_frees() {
 /// a plug-in, the selector automated, MIDI Effect Rack chains merging an arpeggio and chords.
 #[test]
 fn racks_never_allocate() {
+    racks_check(0);
+}
+
+fn racks_check(workers: usize) {
     use ripple_engine::chain::{
         MacroMap, Order, RackLayout, CHAIN_RACK_FLOATS, DRUM_RACK, INSERT_BASE, INSTRUMENT_RACK,
         MIDI_RACK, SELECTOR,
@@ -1809,6 +1854,7 @@ fn racks_never_allocate() {
         clips_per_track: 4,
         queue: 1024,
         voices: 16,
+        workers,
         ..Config::default()
     });
     let hit = Arc::new(Sample::new(vec![0.25; 4800], vec![0.25; 4800]));
@@ -2118,6 +2164,7 @@ fn effects_round_three_never_allocate() {
         max_latency: 8192,
         returns: RETURNS,
         voices: 8,
+        workers: 0,
     });
     let frames = 48_000;
     let sample = Arc::new(Sample::new(
@@ -2344,4 +2391,5 @@ fn effects_round_three_never_allocate() {
     }
     assert_eq!(total, 0, "process touched the allocator {total} times");
     assert_eq!(ctl.status().leaked(), 0);
+    drop(engine);
 }

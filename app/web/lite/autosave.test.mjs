@@ -119,3 +119,31 @@ test('a write that fails is logged and the next one still runs', async () => {
   await a.flush();
   assert.equal((await store.records()).length, 1);
 });
+
+test('versions keep named snapshots with their audio, list newest first, and restore', async () => {
+  const { a, song, store, tick } = rig();
+  const v1 = await a.saveVersion('Verse idea');
+  assert.equal(v1.name, 'Verse idea');
+  tick(1000);
+  song.title = 'Night bus (chorus)';
+  song.files.m2 = { mime: 'audio/wav', data: 'BBBB' };
+  const state = song.autosaveState.bind(song);
+  song.autosaveState = () => ({ ...state(), items: [{ id: 'i1', media: 'm1' }, { id: 'i2', media: 'm2' }], media: ['m1', 'm2'] });
+  const v2 = await a.saveVersion('');
+  assert.equal(v2.name, 'Version 2', 'a default name');
+  const list = await a.versions();
+  assert.deepEqual(list.map((v) => v.name), ['Version 2', 'Verse idea']);
+  const back = await a.loadVersion(v1.id);
+  assert.equal(back.room.title, 'Night bus');
+  assert.deepEqual(Object.keys(back.files), ['m1']);
+  const later = await a.loadVersion(v2.id);
+  assert.deepEqual(Object.keys(later.files).sort(), ['m1', 'm2']);
+  // Another song's versions are not listed here.
+  assert.equal((await a.versions('other')).length, 0);
+  // A save to the file (which sweeps the autosave's files) keeps the versions' audio.
+  await a.saved();
+  assert.deepEqual((await store.fileKeys()).sort(), ['m1', 'm2']);
+  await a.deleteVersion(v2.id);
+  assert.deepEqual(await store.fileKeys(), ['m1'], 'audio only the deleted version used goes');
+  assert.equal((await a.versions()).length, 1);
+});

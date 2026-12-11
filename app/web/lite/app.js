@@ -27,6 +27,7 @@ import { monitorSwitch, canMonitor } from './monitor.js';
 import { createRetLanes } from './retlanes.js';
 import { createChainNav } from './chainnav.js';
 import { createInfo } from './info.js';
+import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import * as A from '../../../core/arrange.js';
 import { Autosave, idbStore, memoryStore, holdSession, when } from './autosave.js';
 import { pack } from '../../../core/bundle.js';
@@ -316,7 +317,24 @@ if (engine.native) {
       else if (e.value != null) { autorec.move(e.track, key, e.value, { held: false }); devices.pluginValue?.(e.track, e.slot, e.id, e.value); }
     }
   };
+  // A sandboxed plug-in crashed: it is silent with a "crashed: reload" badge; the rest plays on.
+  engine.onPluginsCrashed = (list) => {
+    const before = song.pluginCrashed.size;
+    song.setCrashed(list);
+    if (song.pluginCrashed.size > before) toast('A plug-in crashed in its sandbox and went silent; the song plays on. Reload it from its slot (Plug-ins)');
+  };
+  // Plug-in sandboxes (crash isolation): opt-in, kept on this computer.
+  engine.sandbox(localStorage.getItem('ripple-lite:sandbox') === '1');
   engine.onStatus(() => midi.syncTargets());
+}
+
+// Plug-in sandboxes on or off: every plug-in is loaded again, keeping its settings.
+async function togglePluginSandbox() {
+  const on = localStorage.getItem('ripple-lite:sandbox') !== '1';
+  localStorage.setItem('ripple-lite:sandbox', on ? '1' : '0');
+  engine.sandbox(on);
+  await song.reloadPlugins();
+  toast(on ? 'Plug-ins run in sandboxes: one that crashes goes silent and the song plays on. Their windows stay closed; their knobs are in Plug-ins' : 'Plug-ins run in the app again');
 }
 
 // ---- MIDI mapping (midimap.js): how a mapped control is read, moved and pressed ----
@@ -490,6 +508,46 @@ async function newMidiClip(lane = ui.lane, t = engine.position() / RATE) {
   if (made) { selectOnly(made.id); openRoll(made.id); }
 }
 
+// ---- Freeze and flatten (freeze.js) ----
+
+let freezing = null; // the lane being frozen, one at a time
+async function freeze(lane = ui.lane) {
+  const t = ui.tracks[lane];
+  if (!t) return;
+  if (t.frozen) return unfreeze(lane);
+  if (!L.canFreeze(t)) return toast(t.group ? 'A group can\'t be frozen: freeze its tracks' : 'Nothing to freeze');
+  if (freezing != null) return toast('Still freezing another track');
+  freezing = lane;
+  toast(`Freezing ${t.name}…`);
+  try {
+    await engine.start();
+    const f = await freezeTrack(song, lane);
+    toast(f ? `Froze ${t.name}` : `${t.name} has no clips to freeze`);
+  } catch (err) {
+    toast(`Freeze failed: ${err.message}`);
+  } finally {
+    freezing = null;
+  }
+}
+async function unfreeze(lane = ui.lane) {
+  if (await unfreezeTrack(song, lane)) toast(`Unfroze ${ui.tracks[lane]?.name || 'the track'}`);
+}
+async function flatten(lane = ui.lane) {
+  const t = ui.tracks[lane];
+  if (!t || t.group) return;
+  if (freezing != null) return toast('Still freezing another track');
+  freezing = lane;
+  try {
+    await engine.start();
+    const made = await flattenTrack(song, lane);
+    toast(made ? `Flattened ${t.name}: it plays its recording as a clip` : `${t.name} has nothing to flatten`);
+  } catch (err) {
+    toast(`Flatten failed: ${err.message}`);
+  } finally {
+    freezing = null;
+  }
+}
+
 async function toggleInstrument(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
@@ -585,6 +643,17 @@ function renderHeads() {
       k.textContent = !vst && t.instrumentKind === 'drums' ? '▦' : '♪';
       k.title = `Instrument track: ${vst ? vst.name : { sampler: 'the Sampler', drums: 'the Drum Rack' }[t.instrumentKind] || 'the built-in synth'}`;
       name.append(k);
+    }
+    if (t.frozen) {
+      // Frozen: its recording plays; its instrument and devices are bypassed (Live's ice blue).
+      row.classList.add('frozen');
+      const f = document.createElement('button');
+      f.className = 'frozen-tag';
+      f.textContent = '❄';
+      f.title = 'Frozen: its clips, instrument and devices play as a recording. Click to unfreeze.';
+      f.onpointerdown = (e) => e.stopPropagation();
+      f.onclick = (e) => { e.stopPropagation(); unfreeze(t.lane); };
+      name.append(f);
     }
     if (t.group) {
       const fold = document.createElement('button');
@@ -2134,6 +2203,8 @@ add({ id: 'grid-wide', name: 'Wider grid', keys: ['Ctrl+2', 'Alt+2'], run: () =>
 add({ id: 'snap', name: 'Snap to grid on or off', keys: ['Ctrl+4', 'Alt+4'], run: () => { ui.snap = !ui.snap; toast(ui.snap ? 'Snap on' : 'Snap off'); } });
 add({ id: 'palette', name: 'Show all commands', keys: ['Ctrl+K'], run: () => openPalette() });
 add({ id: 'export', name: 'Export audio…', keys: ['Ctrl+Shift+R'], run: openExport });
+add({ id: 'save-version', name: 'Save a version of the project (a named snapshot you can go back to)', keys: ['Ctrl+Alt+S'], run: () => saveVersion('') });
+add({ id: 'versions', name: 'Project versions: save, list and restore named snapshots…', keys: ['Ctrl+Alt+V'], run: () => openVersions() });
 add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run: toggleDevices });
 add({ id: 'session', name: 'Session View: the clip-launch grid, or back to the arrangement', keys: ['Tab'], run: toggleSession });
 add({ id: 'session-full', name: 'Full-screen Session View: the clip grid fills the window (again: back)', keys: ['Ctrl+Shift+F'], run: () => setSessionFull(!document.body.classList.contains('session-full')) });
@@ -2146,6 +2217,9 @@ add({ id: 'launch-scene', name: 'Launch the selected scene (Session View)', when
 add({ id: 'insert-scene', name: 'Insert a scene (Session View)', when: () => session.open, run: () => session.insertScene() });
 add({ id: 'midi-clip', name: 'New MIDI clip at the playhead (one bar)', keys: ['Ctrl+Shift+M'], run: () => newMidiClip() });
 add({ id: 'instrument', name: 'Instrument track or audio track (selected track)', keys: ['Ctrl+Alt+I'], run: () => toggleInstrument() });
+add({ id: 'freeze', name: 'Freeze or unfreeze the selected track (its sound as a recording; its instrument and devices bypassed)', keys: ['Ctrl+Alt+Shift+F'], run: () => freeze() });
+add({ id: 'plugin-sandbox', name: 'Run plug-ins in sandboxes on or off (a crashing plug-in goes silent instead of closing the app; costs a little time each block)', when: () => !!engine.native, run: () => togglePluginSandbox() });
+add({ id: 'flatten', name: 'Flatten the selected track (freeze it, then make the recording its clip)', run: () => flatten() });
 add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', keys: ['Ctrl+Shift+T'], run: () => toggleTakeLanes() });
 add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
 add({ id: 'take-up', name: 'Comp: the take above plays the selected range', keys: ['ArrowUp'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(-1) });
@@ -2430,6 +2504,64 @@ async function offerRecovery() {
   };
 }
 
+// ---- Project versions (autosave.js) ----
+
+async function fillVersions() {
+  const list = $('versions-list');
+  const vs = await autosave.versions().catch(() => []);
+  list.replaceChildren();
+  if (!vs.length) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = 'No versions yet: name one and save it.';
+    list.append(li);
+  }
+  for (const v of vs) {
+    const li = document.createElement('li');
+    li.dataset.id = v.id;
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = v.name;
+    const at = document.createElement('span');
+    at.className = 'when';
+    at.textContent = when(v.savedAt);
+    const restore = document.createElement('button');
+    restore.className = 'restore';
+    restore.textContent = 'Restore';
+    restore.onclick = () => restoreVersion(v.id);
+    const del = document.createElement('button');
+    del.className = 'ghost delete';
+    del.textContent = '✕';
+    del.title = 'Delete this version';
+    del.onclick = async () => { if (confirm(`Delete the version “${v.name}”?`)) { await autosave.deleteVersion(v.id); fillVersions(); } };
+    li.append(name, at, restore, del);
+    list.append(li);
+  }
+  $('version-name').placeholder = `Version ${vs.length + 1}`;
+}
+async function openVersions() {
+  $('versions-box').hidden = false;
+  await fillVersions();
+  $('version-name').focus();
+}
+async function saveVersion(name = $('version-name').value) {
+  await song.keepPluginStates();
+  const v = await autosave.saveVersion(name);
+  if (!v) return toast('Nothing to keep yet');
+  $('version-name').value = '';
+  toast(`Saved version “${v.name}”`);
+  if (!$('versions-box').hidden) fillVersions();
+  return v;
+}
+async function restoreVersion(id) {
+  const v = await autosave.loadVersion(id);
+  if (!v) return toast('That version is gone');
+  if (await song.restoreVersion(v)) toast(`Restored “${v.name}” (Undo brings back what was there)`);
+}
+$('version-save').onclick = () => saveVersion();
+$('versions-close').onclick = () => { $('versions-box').hidden = true; };
+$('versions-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') $('versions-box').hidden = true; if (e.key === 'Enter' && e.target.id === 'version-name') saveVersion(); });
+
 // ---- Start ----
 
 song.newSong();
@@ -2442,3 +2574,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
 window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, info, retLanes, chainNav }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange }; // for the console and the browser test

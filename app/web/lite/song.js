@@ -116,6 +116,11 @@ export function tempoMapMessage(tempo) {
   return { points, meters: map.sigs.map((m) => [m.bar, m.beats]), offset };
 }
 
+// A frozen track's recording as a clip the engine plays (song.playedAudioClips).
+export function frozenClip(lane, f) {
+  return { id: `frozen-${lane}`, frozen: true, lane, media: f.media, at: f.at, len: f.len, offset: 0, fadeIn: 0, fadeOut: 0, gain: 1 };
+}
+
 export class Song {
   constructor(engine) {
     this.engine = engine;
@@ -136,6 +141,7 @@ export class Song {
     this.pluginPlaced = new Map(); // `${lane}:${slot}` → `${path}|${cid}` as the engine holds it
     this.pluginErrors = new Map(); // `${lane}:${slot}` → why it couldn't load
     this.pluginEditors = new Set(); // `${lane}:${slot}` whose plug-in has its own window
+    this.pluginCrashed = new Set(); // `${lane}:${slot}` whose sandbox crashed (silent until reloaded)
     this.autoPlaced = new Map(); // `${lane}:${param}` → its points as the engine holds them (JSON)
     this.plugAutoPlaced = new Map(); // `${lane}|plug:${slot}:${id}` → the same, for plug-ins
     this.routePlaced = new Map(); // lane → its output and sidechain as the engine holds them (JSON)
@@ -170,6 +176,32 @@ export class Song {
     return { ...t, devCtx: { clipScale, automated }, ...(t.instrument ? { midifx: L.midiFxFloats(t, clipScale) } : {}) };
   }
   tracks() { return this.roomId ? L.tracksOf(this.world, this.roomId) : []; }
+  // The tracks as the engine plays them: a frozen one bypassed (its recording plays in place
+  // of its clips, instrument and devices), and while a freeze renders (`freezing`, set on the
+  // offline copy that renders it), that track at unity and nothing soloed.
+  engineTracks() {
+    return this.tracks().map((t) => {
+      if (this.freezing == null) return L.frozenTrack(t);
+      const r = t.lane === this.freezing ? L.freezeRenderTrack(t) : L.frozenTrack(t);
+      const automation = t.lane === this.freezing ? Object.fromEntries(Object.entries(r.automation).filter(([k]) => k !== 'gain' && k !== 'pan')) : r.automation;
+      return { ...r, solo: false, automation };
+    });
+  }
+  // The lanes frozen now, with their recordings.
+  frozenLanes() { return new Map(this.tracks().filter((t) => t.frozen).map((t) => [t.lane, t.frozen])); }
+  // The audio clips the engine plays: a frozen track's recording in place of its own clips.
+  playedAudioClips() {
+    const frozen = this.frozenLanes();
+    const clips = this.audioClips();
+    if (!frozen.size) return clips;
+    return [...clips.filter((c) => !frozen.has(c.lane)), ...[...frozen].map(([lane, f]) => frozenClip(lane, f))];
+  }
+  // The MIDI clips the engine plays (none of a frozen track's).
+  playedMidiClips() {
+    const frozen = this.frozenLanes();
+    const clips = this.midiClips();
+    return frozen.size ? clips.filter((c) => !frozen.has(c.lane)) : clips;
+  }
   // What a track's automation moves in the engine: { key, param } for its fader, pan and sends,
   // and for each device parameter that has an envelope (its own, or a MIDI clip's), by the
   // device's slot (engine.unitParam). The engine must have the devices first (engine.fx).
@@ -245,6 +277,7 @@ export class Song {
     this.pluginPlaced = new Map();
     this.pluginErrors = new Map();
     this.pluginEditors = new Set();
+    this.pluginCrashed = new Set();
     for (const key of this.autoPlaced.keys()) {
       const [lane, param] = key.split(':').map(Number);
       this.engine.automation(lane, param, []);
@@ -564,7 +597,7 @@ export class Song {
   }
 
   async syncNow() {
-    const clips = this.audioClips();
+    const clips = this.playedAudioClips();
     const tempo = this.tempo();
     const seen = new Set();
     const renders = new Set();
@@ -634,7 +667,7 @@ export class Song {
     if (!this.offline) await this.dropRenders(renders);
     // MIDI clips: notes as frames from the clip's start.
     const seenMidi = new Set();
-    for (const c of this.midiClips()) {
+    for (const c of this.playedMidiClips()) {
       seenMidi.add(c.id);
       const notes = c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]);
       const controls = controlFrames(c.controls);
@@ -657,8 +690,8 @@ export class Song {
     }
     // Routes: those that changed are first cleared, then all set, so a change that swaps two
     // groups never looks like a loop to the engine half way through.
-    const tracks = this.tracks();
-    const midi = this.midiClips(), tempoNow = this.tempo();
+    const tracks = this.engineTracks();
+    const midi = this.playedMidiClips(), tempoNow = this.tempo();
     const routeKey = (t) => JSON.stringify([t.output, L.routeOf(t)]);
     const changedRoutes = tracks.filter((t) => this.routePlaced.get(t.lane) !== routeKey(t));
     for (const t of changedRoutes) this.engine.route(t.lane, null, null);
@@ -764,7 +797,8 @@ export class Song {
   async syncPlugins() {
     const want = new Map();
     let changed = false;
-    for (const t of this.owners()) for (const p of t.plugins) want.set(`${t.lane}:${p.slot}`, p);
+    // A frozen track's plug-ins are let go of (their settings are in the song).
+    for (const t of [...this.engineTracks(), ...this.returns()]) for (const p of t.plugins) want.set(`${t.lane}:${p.slot}`, p);
     for (const [key, p] of want) {
       const id = `${p.path}|${p.cid || ''}`;
       if (this.pluginPlaced.get(key) === id) continue;
@@ -773,6 +807,7 @@ export class Song {
       const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, p.state ? fromBase64(p.state) : null);
       if (r?.error) this.pluginErrors.set(key, r.error);
       else this.pluginErrors.delete(key);
+      this.pluginCrashed.delete(key);
       if (r?.editor) this.pluginEditors.add(key);
       else this.pluginEditors.delete(key);
       changed = true;
@@ -783,6 +818,7 @@ export class Song {
       this.pluginPlaced.delete(key);
       this.pluginErrors.delete(key);
       this.pluginEditors.delete(key);
+      this.pluginCrashed.delete(key);
       await this.engine.setPlugin(lane, slot);
       changed = true;
     }
@@ -790,15 +826,49 @@ export class Song {
     if (changed) this.emit();
   }
 
+  // The plug-ins whose sandbox crashed, as the engine says ([[lane, slot]]): shown as
+  // "crashed: reload" until reloaded.
+  setCrashed(list) {
+    const next = new Set(list.map(([lane, slot]) => `${lane}:${slot}`));
+    for (const key of next) if (!this.pluginPlaced.has(key)) next.delete(key);
+    const same = next.size === this.pluginCrashed.size && [...next].every((k) => this.pluginCrashed.has(k));
+    this.pluginCrashed = next;
+    if (!same) this.emit();
+  }
+
+  // Loads a crashed plug-in again, with the settings it last had (the engine keeps the last
+  // ones it read; else the song's).
+  async reloadPlugin(lane, slot) {
+    const key = `${lane}:${slot}`;
+    const t = this.owners().find((o) => o.lane === lane);
+    const p = t?.plugins.find((x) => x.slot === slot);
+    if (!p) return false;
+    const kept = await this.engine.pluginState?.(lane, slot);
+    const state = kept?.length ? kept : p.state ? fromBase64(p.state) : null;
+    const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, state);
+    this.pluginCrashed.delete(key);
+    if (r?.error) this.pluginErrors.set(key, r.error);
+    else this.pluginErrors.delete(key);
+    this.emit();
+    return !r?.error;
+  }
+
+  // Loads every plug-in again (after the sandbox setting changes), keeping their settings.
+  async reloadPlugins() {
+    await this.keepPluginStates();
+    this.pluginPlaced = new Map();
+    await this.syncPlugins();
+  }
+
   // The messages that give a fresh desktop engine this song, for an export through it (with
   // the plug-ins): a full sync into a recorder, leaving out what belongs to playing live (the
   // loop, the metronome, recording, inputs). Plug-ins go with their settings as they are now.
-  async offlineMessages() {
+  async offlineMessages({ freezing = null } = {}) {
     await this.sync(); // every sample is in the live engine, which the offline one shares
     await this.keepPluginStates();
     const rec = new MessageRecorder(this.engine);
     const s = Object.assign(Object.create(Object.getPrototypeOf(this)), this, {
-      engine: rec, syncing: null, emit: () => {}, offline: true,
+      engine: rec, syncing: null, emit: () => {}, offline: true, freezing,
       placed: new Map(), midiPlaced: new Map(), pluginPlaced: new Map(), pluginErrors: new Map(),
       pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(), monitorPlaced: new Map(),
       timingKey: null, timingTempo: null, // the offline engine starts with no tempo
@@ -812,8 +882,10 @@ export class Song {
   async keepPluginStates() {
     if (!this.engine.native) return;
     for (const t of this.owners()) {
+      if (t.frozen) continue; // its plug-ins aren't loaded; their settings are in the song
       for (const p of t.plugins) {
         if (this.pluginErrors.has(`${t.lane}:${p.slot}`)) continue;
+        if (this.pluginCrashed.has(`${t.lane}:${p.slot}`)) continue; // the song keeps what it had
         const bytes = await this.engine.pluginState(t.lane, p.slot);
         if (bytes?.length) L.setPluginState(this.world, this.roomId, t.lane, p.slot, toBase64(bytes));
       }
@@ -1066,7 +1138,7 @@ export class Song {
       }
       return index.get(k);
     };
-    for (const e of engineClips(this.audioClips(), this.tempo())) {
+    for (const e of engineClips(this.playedAudioClips(), this.tempo())) {
       const c = e.c;
       const a = await this.played(c);
       if (!a?.buffer) continue;
@@ -1075,10 +1147,10 @@ export class Song {
       const { c: _, start: at, ...rest } = e;
       clips.push({ track: c.lane, sample: index.get(k), start: at, ...rest, lane: c.lane, id: c.id });
     }
-    const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, drift: t.drift, fm: t.fm, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
+    const tracks = this.engineTracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, drift: t.drift, fm: t.fm, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
     // The Sampler's and the pads' samples, by their index in `samples`.
     const samplers = [], pads = [], wavetables = [], zones = [], instruments = [];
-    for (const t of this.tracks()) {
+    for (const t of this.engineTracks()) {
       for (const x of L.instrumentTargets(t)) {
         if (x.off) continue;
         instruments.push({ track: x.lane, synth: x.synth, kind: x.kind, settings: x.settings });
@@ -1108,14 +1180,14 @@ export class Song {
         }
       }
     }
-    const midi = this.midiClips().map((c) => ({
+    const midi = this.playedMidiClips().map((c) => ({
       track: c.lane, start: Math.round(c.at * RATE), len: Math.round(c.len * RATE),
       notes: c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]),
       controls: controlFrames(c.controls),
     }));
     const tempo = this.tempo();
-    const midiClips = this.midiClips();
-    const automation = this.tracks().flatMap((t) => {
+    const midiClips = this.playedMidiClips();
+    const automation = this.engineTracks().flatMap((t) => {
       const clips = midiClips.filter((c) => c.lane === t.lane).map((c) => (c.envelopes ? { ...c, envelopes: Object.fromEntries(Object.entries(c.envelopes).map(([k, v]) => [L.resolveKey(t, k), v])) } : c));
       return this.autoTargets(t, clips).map(({ key, param }) => ({ param, points: A.playedAutomation(t.automation[key], key, clips, tempo) }))
         .filter(({ points }) => points.length).map(({ param, points }) => ({
@@ -1152,6 +1224,22 @@ export class Song {
   // instruments play.
   usedMedia() {
     return new Set([...M.mediaOf(this.world, this.roomId), ...L.sessionMedia(this.room), ...L.instrumentMedia(this.world, this.roomId)]);
+  }
+
+  // Puts a saved version of this song (autosave.js loadVersion: { room, items, links,
+  // comments, files, name }) in place of the song as it is, as one undoable step: the
+  // version's audio joins the song's files (nothing is lost; undo brings the song back).
+  async restoreVersion(v) {
+    if (!v?.room || v.room.id !== this.roomId) return null;
+    for (const [id, f] of Object.entries(v.files || {})) if (!this.files[id]) this.files[id] = f;
+    return this.change(`Restore version "${v.name || 'Version'}"`, (w, roomId) => {
+      const room = structuredClone(v.room);
+      w.rooms = w.rooms.map((r) => (r.id === roomId ? room : r));
+      w.items = [...w.items.filter((i) => i.room !== roomId), ...structuredClone(v.items || [])];
+      w.links = [...w.links.filter((l) => l.room !== roomId), ...structuredClone(v.links || [])];
+      w.comments = [...w.comments.filter((c) => c.room !== roomId), ...structuredClone(v.comments || [])];
+      return room;
+    });
   }
 
   // What autosave.js keeps: the song as a .ripple file holds it, its files by id.

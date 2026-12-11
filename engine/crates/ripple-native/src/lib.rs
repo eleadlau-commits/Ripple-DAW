@@ -14,6 +14,7 @@ pub mod export;
 pub mod files;
 pub mod link;
 pub mod midi;
+pub mod plugin;
 pub mod routing;
 pub mod sync;
 pub use ripple_vst3;
@@ -110,6 +111,8 @@ pub fn config(max_block: usize) -> Config {
         max_latency: 16_384,
         returns: ripple_engine::RETURNS,
         voices: 16,
+        // Independent tracks run side by side on the other cores (the audio thread is one).
+        workers: ripple_engine::pool::default_workers(),
     }
 }
 
@@ -1039,6 +1042,10 @@ pub enum Msg {
         track: usize,
         slot: i32,
     },
+    /// Whether plug-ins loaded from now on run in a sandbox of their own (crash isolation).
+    Sandbox {
+        on: bool,
+    },
     /// Automation of a plug-in's parameter: points (frame, normalised value, curve?), none to
     /// stop. The plug-in's own window follows it ([`Backend::collect`]).
     Pluginauto {
@@ -1154,6 +1161,7 @@ pub struct OfflineParts {
     next_sample: u32,
     modules: HashMap<PathBuf, Arc<ripple_vst3::Module>>,
     folders: Vec<PathBuf>,
+    sandbox: bool,
 }
 
 pub struct Backend {
@@ -1163,7 +1171,10 @@ pub struct Backend {
     seq: u64,
     tracks: usize,
     /// Plug-ins on tracks, by (track, slot).
-    plugins: HashMap<(usize, i32), ripple_vst3::Vst3>,
+    plugins: HashMap<(usize, i32), plugin::Control>,
+    /// Plug-ins loaded from now on run in a sandbox, each in a child process of its own
+    /// (`sandbox`): a crash takes only the plug-in down.
+    sandbox: bool,
     /// Plug-in automation as the engine plays it, by (track, slot, id), and the value last
     /// shown in the plug-in's window, so its knobs follow ([`Backend::follow`]).
     #[allow(clippy::type_complexity)]
@@ -1196,6 +1207,8 @@ impl Backend {
     pub fn new(config: Config) -> (Backend, Engine) {
         let tracks = config.tracks;
         let max_block = config.max_block;
+        // The engine's workers run as audio threads do.
+        ripple_engine::pool::set_thread_init(audio::worker_init);
         let (engine, ctl) = ripple_engine::new(config);
         let b = Backend {
             ctl,
@@ -1204,6 +1217,7 @@ impl Backend {
             seq: 0,
             tracks,
             plugins: HashMap::new(),
+            sandbox: false,
             plug_auto: HashMap::new(),
             followed: std::time::Instant::now(),
             edits: Vec::new(),
@@ -1944,6 +1958,7 @@ impl Backend {
                 let sample = self.sample_of(sample);
                 self.send(Command::SetCue { sample, gain });
             }
+            Msg::Sandbox { on } => self.sandbox = on,
             Msg::State { track, slot } => {
                 let state = self.plugins.get(&(track, slot)).map(|p| p.state());
                 return Some(
@@ -2031,18 +2046,33 @@ impl Backend {
                 .map(|c| c.cid)
                 .ok_or("the plug-in file holds no plug-in")?,
         };
-        let (control, processor) = module
-            .instantiate_in(&cid, self.max_block, self.mode)
-            .map_err(|e| e.to_string())?;
+        let (control, processor): (plugin::Control, Box<dyn ripple_engine::Plugin>) = if self
+            .sandbox
+        {
+            let info = module
+                .classes()
+                .into_iter()
+                .find(|c| c.cid == cid)
+                .ok_or("the plug-in file doesn't hold that plug-in")?;
+            let (c, p) = ripple_vst3::sandbox::spawn(&module.path, info, self.max_block, self.mode)
+                .map_err(|e| e.to_string())?;
+            (plugin::Control::Sandboxed(c), Box::new(p))
+        } else {
+            let (c, p) = module
+                .instantiate_in(&cid, self.max_block, self.mode)
+                .map_err(|e| e.to_string())?;
+            (plugin::Control::Local(c), Box::new(p))
+        };
         if let Some(st) = state.filter(|s| !s.is_empty()) {
             control.set_state(&st).map_err(|e| e.to_string())?;
         }
-        let name = control.info.name.clone();
-        let instrument = control.info.is_instrument();
+        let name = control.info().name.clone();
+        let instrument = control.info().is_instrument();
+        let sandboxed = control.sandboxed();
         self.send(Command::SetPlugin {
             track,
             slot: s,
-            plugin: Some(Box::new(processor)),
+            plugin: Some(processor),
         });
         // The old control half goes after the engine has let go of its processor (collect()).
         self.plugins.insert((track, slot), control);
@@ -2053,7 +2083,7 @@ impl Backend {
             }
         }
         Ok(
-            json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument }),
+            json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument, "sandboxed": sandboxed }),
         )
     }
 
@@ -2069,6 +2099,9 @@ impl Backend {
         on_resize: Box<dyn Fn(i32, i32)>,
     ) -> Result<(ripple_vst3::Editor, (i32, i32), String), String> {
         let p = self.plugins.get(&(track, slot)).ok_or("no plug-in there")?;
+        let p = p
+            .local()
+            .ok_or("this plug-in runs in a sandbox: its window stays closed")?;
         let (editor, size) = p
             .open_editor(parent, on_resize)
             .map_err(|e| e.to_string())?;
@@ -2093,6 +2126,7 @@ impl Backend {
             next_sample: self.next_sample,
             modules: self.modules.clone(),
             folders: self.folders.clone(),
+            sandbox: self.sandbox,
         }
     }
 
@@ -2103,6 +2137,7 @@ impl Backend {
         b.next_sample = parts.next_sample;
         b.modules = parts.modules;
         b.folders = parts.folders;
+        b.sandbox = parts.sandbox;
         b.mode = ripple_vst3::Mode::Offline;
         (b, engine)
     }
@@ -2146,6 +2181,13 @@ impl Backend {
     /// What the page shows: the worklet's `status` message.
     pub fn status(&mut self) -> Value {
         let st = self.ctl.status();
+        // Sandboxed plug-ins whose process crashed: the page shows them as "crashed: reload".
+        let crashed: Vec<[i64; 2]> = self
+            .plugins
+            .iter()
+            .filter(|(_, p)| p.crashed())
+            .map(|(&(t, sl), _)| [t as i64, sl as i64])
+            .collect();
         let mut peaks = Vec::with_capacity(self.tracks);
         let mut reductions = Vec::with_capacity(self.tracks);
         let mut pads = Vec::with_capacity(self.tracks);
@@ -2215,6 +2257,7 @@ impl Backend {
             "session": session,
             "retimed": st.retimed(),
             "edits": std::mem::take(&mut self.edits),
+            "crashed": crashed,
         })
     }
 }
