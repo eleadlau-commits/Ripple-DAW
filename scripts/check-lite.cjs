@@ -430,6 +430,34 @@ const shot = process.argv[3];
     assert.ok(m0.units.find((u) => u.code === 64).floats[0] > 0.6, 'the macro reaches the engine');
     const high = await loud();
     assert.ok(high > low * 10, `the macro moves the rack's settings: ${low} to ${high}`);
+    // Multiband and Mid-Side Racks: the rack's layout strip splits it into three bands (a chain
+    // each, named for its band), the split reaches the engine, a crossover knob moves it, the
+    // track still sounds; Mid/Side names two chains and leaves the third unfed.
+    await page.click('#devices .device.rack [data-split-layout="bands3"]');
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').split?.bands === 3);
+    assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').chains.map((c) => c.name)), ['Low < 250', '250–2.5k', 'High > 2.5k']);
+    assert.equal(await page.locator('#devices .device.rack .rack-split-band').count(), 3);
+    m0 = await sent0();
+    assert.deepEqual(m0.units.find((u) => u.code === 64).floats.slice(40, 45), [1, 3, 250, 2500, 8000], 'the split reaches the engine');
+    await page.locator('#devices .device.rack [data-crossover="0"] .knob').scrollIntoViewIfNeeded();
+    const xb = await page.locator('#devices .device.rack [data-crossover="0"] .knob').boundingBox();
+    await page.mouse.move(xb.x + xb.width / 2, xb.y + xb.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(xb.x + xb.width / 2, xb.y - 60, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').split.crossovers[0] > 260);
+    m0 = await sent0();
+    assert.ok(m0.units.find((u) => u.code === 64).floats[42] > 260, 'the crossover reaches the engine');
+    assert.ok((await loud()) > low, 'a split rack still sounds');
+    if (shot) await page.locator('#devices .device.rack').screenshot({ path: shot.replace(/\.png$/, '-split-rack.png') });
+    await page.click('#devices .device.rack [data-split-layout="midSide"]');
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').split?.kind === 'midSide');
+    assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').chains.map((c) => c.name).slice(0, 2)), ['Mid', 'Side']);
+    await page.waitForSelector('#devices .device.rack .rack-chain.unfed');
+    m0 = await sent0();
+    assert.equal(m0.units.find((u) => u.code === 64).floats[40], 2, 'mid and side reach the engine');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').split?.kind === 'bands');
     while ((await page.evaluate(() => ripple.song.undos.length)) > undoAt) await page.keyboard.press('Control+z');
     await page.waitForFunction(() => ripple.song.tracks()[0].devices.map((d) => d.id).join() === 'eq,comp');
     // Auto Filter, Chorus, Phaser, Reverb, Delay and Multiband: each is added from "+", a knob
@@ -1103,9 +1131,9 @@ const shot = process.argv[3];
     }
     assert.deepEqual(errors, [], 'no errors from Drift and FM');
 
-    // Round four's instruments, Analog and Electric: picked, held notes sound, a choice reaches
+    // Round four's instruments, Analog and Electric (and Tension): picked, held notes sound, a choice reaches
     // the engine; undo takes the track back to audio. And the Sampler's Simpler modes.
-    for (const kind of ['analog', 'electric']) {
+    for (const kind of ['analog', 'electric', 'tension']) {
       await page.click(`#devices .inst-choice[data-kind="${kind}"]`);
       await page.waitForSelector(`#devices .device.${kind} canvas.fx-scope`, { timeout: 5000 });
       assert.equal(await page.evaluate(() => ripple.song.tracks()[5].instrumentKind), kind);
@@ -1119,6 +1147,12 @@ const shot = process.argv[3];
         await page.click('#devices .device.analog [data-flag="filter2"]');
         await page.waitForFunction(() => ripple.song.tracks()[5].analog.filter2 && ripple.engine.synth3s.get(5).split(',')[27] === '1', null, { timeout: 5000 });
         undos = 3;
+      }
+      if (kind === 'tension') {
+        // Tension (a physical-model string): the exciter steps from the bow to the hammer.
+        await page.click('#devices .device.tension [data-choice="exciter"]');
+        await page.waitForFunction(() => ripple.song.tracks()[5].tension.exciter === 'hammer' && ripple.engine.synth3s.get(5).startsWith('tension:1,'), null, { timeout: 5000 });
+        undos = 2;
       }
       if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${kind}.png`) });
       await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
@@ -1237,7 +1271,7 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.song.tracks()[5].sampler.mode === 'oneShot' && ripple.engine.synth3s.get(5).startsWith('simpler:1,'), null, { timeout: 5000 });
     for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
     await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
-    assert.deepEqual(errors, [], 'no errors from Analog, Electric and the Simpler modes');
+    assert.deepEqual(errors, [], 'no errors from Analog, Electric, Tension and the Simpler modes');
 
     // Sampler zones: three samples dropped together map a key each from the root (C3) and each
     // key plays its own; a key outside them is silent. Then a loop's transients slice it into

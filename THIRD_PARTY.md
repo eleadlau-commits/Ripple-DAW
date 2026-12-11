@@ -328,3 +328,20 @@ MIT licence (Plaits, Rings, stmlib; DaisySP's is the same text):
 > NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
 > DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## Tension and the split racks (M20: `engine/crates/ripple-engine/src/kinds/tension.rs`, `splitter.rs`; `core/tension.js`)
+
+| What | Source |
+|---|---|
+| Tension's string: a digital waveguide cut at the excitation point, each side a round-trip delay line with an inverting reflection | J. O. Smith, *Physical Audio Signal Processing* (CCRMA, 2010), "Digital Waveguide Models" and "Bowed Strings" |
+| The string's losses (loop gain from T60, one-pole loss filter) and tuning that allows for the filters' phase delay | D. A. Jaffe and J. O. Smith, "Extensions of the Karplus-Strong plucked-string algorithm", Computer Music Journal 7(2), 1983 |
+| The string's stiffness (a chain of first-order allpasses: high partials travel faster and sit sharp) | S. A. Van Duyne and J. O. Smith, "A simplified approach to modeling dispersion caused by stiffness in strings and plates", ICMC 1994; J. Rauhala and V. Välimäki, "Tunable dispersion filter design for piano synthesis", IEEE Signal Processing Letters 13(5), 2006 |
+| Fractional delay (third-order Lagrange interpolation) | T. I. Laakso, V. Välimäki, M. Karjalainen and U. K. Laine, "Splitting the unit delay", IEEE Signal Processing Magazine 13(1), 1996; V. Välimäki, PhD thesis, Helsinki University of Technology, 1995 |
+| The bow (friction junction, reflection coefficient from the bow-string velocity difference) | M. E. McIntyre, R. T. Schumacher and J. Woodhouse, "On the oscillations of musical instruments", JASA 74(5), 1983; the table's shape `(abs(slope·Δv) + 0.75)^-4` as in P. Cook and G. Scavone's Synthesis ToolKit `BowTable` (STK licence, MIT-style: https://github.com/thestk/stk/blob/master/LICENSE), written from its description |
+| The hammer (a mass on a nonlinear felt spring, F = K·c^2.5) | A. Chaigne and A. Askenfelt, "Numerical simulations of piano strings", JASA 95(2), 1994; Smith, PASP, "Piano hammer modeling" |
+| The plectrum (drags the string until its force exceeds what it holds, then slips) | G. Evangelista and F. Eckerholm, "Player-instrument interaction models for digital waveguide synthesis of guitar: touch and collisions", IEEE TASLP 18(4), 2010 (simplified) |
+| The exciter-resonator structure (bow, strike or pluck in front of one string, body after) | Émilie Gillet's Mutable Instruments Elements and Rings (MIT licence: https://github.com/pichenettes/eurorack/blob/master/LICENSE); structure only, no code |
+| The bodies' mode frequencies (guitar, violin, cello, soundboard) | N. H. Fletcher and T. D. Rossing, *The Physics of Musical Instruments*, 2nd ed. (Springer, 1998), ch. 9, 10, 12 |
+| Multiband Racks' crossovers (fourth-order Linkwitz-Riley; the higher crossovers' allpasses on the lower bands so the sum is flat) | S. H. Linkwitz, "Active crossover networks for noncoincident drivers", JAES 24(1), 1976; D. Self, *The Design of Active Crossovers* (Focal Press, 2011); R. Bristow-Johnson's cookbook for the sections |
+| Mid-Side Racks (M = (L+R)/2, S = (L−R)/2 and back) | M. A. Gerzon, "Stereo shuffling: new approach, old technique", Studio Sound, July 1986 |
+| The card's picture of the harmonics an exciter and a pickup leave (sin(πnx) at each, falling 1/n to 1/n²) | J. O. Smith, PASP, "Ideal plucked and struck strings" |

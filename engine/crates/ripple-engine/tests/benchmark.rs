@@ -513,3 +513,29 @@ fn sixteen_tracks_of_each_round_four_device_leave_headroom() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn tension_and_split_racks_leave_headroom() {
+    let _turn = turn();
+    // 16 tracks of Tension, 8 bowed voices each with a body and sympathetic strings.
+    let r = best_of(3, || bench::run_synth3(16, 8, 128, 600, 8));
+    println!("Tension: load {:.1}%", r.load() * 100.0);
+    assert!(
+        r.load() < 0.75,
+        "16 tracks of Tension: {:.1}%",
+        r.load() * 100.0
+    );
+    // 64 tracks of a four-band Multiband Rack and of a Mid-Side Rack.
+    for (split, chains) in [
+        ([1.0, 4.0, 120.0, 1000.0, 6000.0], 4),
+        ([2.0, 0.0, 0.0, 0.0, 0.0], 2),
+    ] {
+        let r = best_of(3, || bench::run_split_rack(64, 128, 600, chains, split));
+        println!("split {split:?}: load {:.1}%", r.load() * 100.0);
+        assert!(r.load() < 0.6, "64 split racks: {:.1}%", r.load() * 100.0);
+    }
+}

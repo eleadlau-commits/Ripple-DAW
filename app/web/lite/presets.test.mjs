@@ -227,3 +227,29 @@ test('Drum Synth and Mallet presets load as the track\'s instrument; the Drum Sy
   const m = L.devicesMessage(t.devices, new L.DeviceSlots());
   assert.ok(m.units.some((u) => u.code === 120 && u.slot === L.DEVICE_SLOTS + 1));
 });
+
+test('Tension and the split racks: factory presets load as they were made', async () => {
+  const { FACTORY_TENSION, FACTORY_SPLIT_RACKS } = await import('./presets.js');
+  assert.ok(FACTORY_TENSION.length >= 8);
+  for (const p of FACTORY_TENSION) {
+    const w = world();
+    assert.deepEqual(decodePreset(encodePreset(p)), p, p.name);
+    const t = applyPreset(w, 'r1', 1, p);
+    assert.equal(t.instrumentKind, 'tension', p.name);
+    assert.deepEqual(t.tension, p.settings, p.name);
+    assert.equal(L.topInstrument(t.devices).kind, 'tension');
+  }
+  assert.equal(KIND_NAMES.tension, 'Tension');
+  assert.ok(FACTORY_SPLIT_RACKS.length >= 4);
+  for (const p of FACTORY_SPLIT_RACKS) {
+    const w = world();
+    assert.deepEqual(decodePreset(encodePreset(p)), p, p.name);
+    assert.ok(p.settings.split, p.name);
+    const t = applyPreset(w, 'r1', 1, p);
+    const r = t.devices.at(-1);
+    assert.equal(r.kind, 'rack');
+    assert.deepEqual(r.split, p.settings.split, p.name);
+    assert.equal(r.chains.length, L.splitBranches(r.split), p.name);
+    assert.deepEqual(r.chains.map((c) => c.devices.map((d) => d.kind)), p.settings.chains.map((c) => c.devices.map((d) => d.kind)));
+  }
+});

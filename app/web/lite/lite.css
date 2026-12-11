@@ -823,3 +823,15 @@ button.icon.capture-auto { font-size: 11px; letter-spacing: -1px; }
 .seq-view.melodic .seq-params { flex: 1; height: auto; }
 .seq-head > * { flex: none; }
 .seq-head > .seq-name { flex: 1; }
+
+/* Multiband and Mid-Side Racks (racks-split-ui.js): the layout buttons, crossovers, bands. */
+.rack-split { align-items: flex-end; margin: 4px 0 6px; }
+.dev-buttons.rack-split-layouts { flex-direction: row; gap: 4px; justify-content: start; }
+.rack-split-knobs { display: flex; gap: 6px; }
+.rack-split-bands { display: flex; flex-basis: 100%; height: 16px; border-radius: 4px; overflow: hidden; border: 1px solid var(--line); }
+.rack-split-band { font-size: 9px; line-height: 14px; padding: 0 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #0d0f14; min-width: 0; flex-basis: 0; }
+.rack-split-band.band0 { background: #46d1e0; }
+.rack-split-band.band1 { background: #7fd16b; }
+.rack-split-band.band2 { background: #ffb547; }
+.rack-split-band.band3 { background: #e0708a; }
+.rack-chain.unfed { opacity: 0.45; }

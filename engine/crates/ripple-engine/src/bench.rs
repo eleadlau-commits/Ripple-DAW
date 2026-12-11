@@ -1984,7 +1984,19 @@ pub fn run_synth2(tracks: usize, voices: usize, block: usize, blocks: usize, fm:
 /// macros mapped to the first chain's EQ (so the rack's settings are worked out every block,
 /// as automation or a moving macro makes them).
 pub fn run_rack(tracks: usize, block: usize, blocks: usize, chains: usize) -> Report {
-    use crate::chain::{rack_defaults, MacroMap, Order, RackLayout, FLOATS, RACK};
+    run_split_rack(tracks, block, blocks, chains, [0.0; 5])
+}
+
+/// As [`run_rack`], the rack split by `split` (its numbers at [`crate::chain::SPLIT_AT`]: kind
+/// 1 bands or 2 mid and side, bands, three crossovers): a Multiband or Mid-Side Rack.
+pub fn run_split_rack(
+    tracks: usize,
+    block: usize,
+    blocks: usize,
+    chains: usize,
+    split: [f32; 5],
+) -> Report {
+    use crate::chain::{rack_defaults, MacroMap, Order, RackLayout, FLOATS, RACK, SPLIT_AT};
     let chains = chains.clamp(1, crate::chain::RACK_CHAINS);
     let (mut engine, mut ctl) = new(Config {
         max_block: block,
@@ -2003,6 +2015,7 @@ pub fn run_rack(tracks: usize, block: usize, blocks: usize, chains: usize) -> Re
     rack_defaults(&mut rack);
     rack[0] = 0.4;
     rack[1] = 0.7;
+    rack[SPLIT_AT..SPLIT_AT + 5].copy_from_slice(&split);
     for t in 0..tracks {
         ctl.send(Command::AddClip {
             track: t,
@@ -2883,8 +2896,9 @@ pub fn run_modulator(tracks: usize, block: usize, blocks: usize, which: usize) -
 }
 
 /// Round four's instruments: Analog (`kind` 6: both filters in series, both LFOs), Electric
-/// (7), the Granulator (its code: a cloud of 120 ms grains, 30 a second, from a noise sample,
-/// scanning), or the Sampler in Slice mode (1: 16 slices of a noise sample, poly), each track
+/// (7), Tension (8: bowed, a cello body and sympathetic strings), the Granulator (its code: a
+/// cloud of 120 ms grains, 30 a second, from a noise sample, scanning), or the Sampler in Slice
+/// mode (1: 16 slices of a noise sample, poly), each track
 /// holding `voices` notes (Slice: retriggered every 1/16 at 120 bpm).
 pub fn run_synth3(tracks: usize, voices: usize, block: usize, blocks: usize, kind: u8) -> Report {
     use crate::instrument::SYNTH3_FLOATS;
@@ -2915,6 +2929,15 @@ pub fn run_synth3(tracks: usize, voices: usize, block: usize, blocks: usize, kin
         7 => crate::electric::ElectricSettings::default()
             .to_floats()
             .to_vec(),
+        // Tension: bowed, a cello body, sympathetic strings, vibrato.
+        8 => crate::kinds::tension::TensionSettings {
+            sympathetic: 0.5,
+            vib_depth: 20.0,
+            body: crate::kinds::tension::BodyKind::Cello,
+            ..Default::default()
+        }
+        .to_floats()
+        .to_vec(),
         crate::kinds::granulator::CODE => crate::kinds::granulator::GranulatorSettings {
             mode: 1,
             density: 30.0,
