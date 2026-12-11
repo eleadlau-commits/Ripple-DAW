@@ -956,6 +956,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const beat = 60 / tempo().bpm;
     const f = slot.kind === 'audio' && slot.warp?.on ? slot.warp.bpm / tempo().bpm : 1;
     return {
+      lane, scene, key,
       base: slot.envelopes?.[key] || [],
       local: (t) => {
         const ph = phaseOfPlaying(p, t * RATE);
@@ -1040,9 +1041,9 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       clip: () => {
         const x = song.room && L.sessionSlot(song.room, lane, scene);
         if (!x || x.kind !== 'midi') return null;
-        return { id, lane, at: 0, offset: 0, len: x.loop * (60 / tempo().bpm), name: x.name, notes: x.notes, cc: x.cc };
+        return { id, lane, at: 0, offset: 0, len: x.loop * (60 / tempo().bpm), name: x.name, notes: x.notes, cc: x.cc, seq: x.seq };
       },
-      commit: (label, notes, cc) => change(label, (w, r) => L.updateSlot(w, r, lane, scene, { notes, cc })),
+      commit: (label, notes, cc, extra = {}) => change(label, (w, r) => L.updateSlot(w, r, lane, scene, { notes, cc, ...extra })),
       // Where its loop is, in beats, while it plays.
       beat: () => {
         const p = st.get(lane)?.playing;

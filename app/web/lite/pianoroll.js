@@ -25,6 +25,7 @@ import * as L from '../../../core/lite.js';
 import * as N from './notes.js';
 import * as G from './notegen.js';
 import { Commands, keyName } from './commands.js';
+import { createStepView } from './stepseq.js';
 
 const KEYS_W = 52;
 const RULER = 18;
@@ -65,7 +66,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   const bar = el('div', 'roll-bar');
   const body = el('div', 'roll-body');
   const canvas = el('canvas', 'roll-canvas');
-  body.append(canvas);
+  const stepRoot = el('div', 'seq-view'); // the step sequencer view (stepseq.js), Alt+S
+  stepRoot.hidden = true;
+  body.append(canvas, stepRoot);
   const pop = el('div', 'roll-pop');
   pop.hidden = true;
   const gpop = el('div', 'roll-pop groove-pop'); // the groove pool's amounts
@@ -153,6 +156,8 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     st.notes = c.notes.map((n) => ({ ...n }));
     st.cc = L.ccLanesOf(c.cc);
     st.ccSel = null;
+    // A clip with a step pattern opens as steps (Live 13 keeps the clip's view).
+    showSteps(!!c.seq);
     // A clip with lanes shows its first, if none is picked.
     if (!st.lane && Object.keys(st.cc).length) st.lane = Object.keys(st.cc)[0];
     st.focus = true;
@@ -178,11 +183,35 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     draw();
   }
 
-  function commit(label) {
+  // extra: more of the clip's fields to change with the notes (its step pattern: seq).
+  function commit(label, extra = {}) {
     const notes = st.notes.map((n) => ({ ...n }));
     const cc = L.ccLanesOf(st.cc);
-    if (st.src) st.src.commit(label, notes, cc);
-    else change(label, (w) => L.updateMidi(w, st.id, { notes, cc }));
+    if (st.src) st.src.commit(label, notes, cc, extra);
+    else change(label, (w) => L.updateMidi(w, st.id, { notes, cc, ...extra }));
+  }
+
+  // ---- The step sequencer view (stepseq.js) ----
+  const steps = createStepView({
+    root: stepRoot,
+    host: {
+      clip: () => clip(),
+      span: () => span(),
+      track: () => song.tracks()[clip()?.lane ?? -1],
+      beat: () => { const c = clip(); return !c ? null : st.src ? st.src.beat?.() ?? null : beatIn(c, ui.playhead ?? 0); },
+      commit: (label, seq, notes) => {
+        st.notes = notes.map((n) => ({ ...n }));
+        st.sel.clear();
+        commit(label, { seq: seq || '' });
+      },
+    },
+  });
+  function showSteps(on) {
+    st.steps = on;
+    stepRoot.hidden = !on;
+    canvas.style.display = on ? 'none' : '';
+    root.classList.toggle('steps', on);
+    if (on) steps.render();
   }
 
   // Applies a pure edit to the selection (all notes when nothing is selected) as one undo step.
@@ -372,6 +401,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   }
 
   function draw() {
+    if (st.steps) { syncStepsBtn(); steps.render(); return; }
     const c = clip();
     const k = geo();
     const d = devicePixelRatio;
@@ -538,6 +568,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   // Each frame while playing: the playhead moves over the kept drawing; everything else is
   // drawn again only when it changes (draw()).
   function tick() {
+    if (st.steps) { steps.tick(); return; }
     if (!shown || bg.width !== canvas.width || bg.height !== canvas.height) { draw(); return; }
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.clearRect(0, 0, canvas.width, canvas.height);
@@ -791,6 +822,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     return b;
   };
   const name = el('span', 'roll-name');
+  const stepsBtn = btn('Steps', 'Step sequencer view of this clip (Alt+S): steps write ordinary notes', () => toggleSteps(), 'roll-steps');
+  function syncStepsBtn() { stepsBtn.classList.toggle('on', !!st.steps); }
+  function toggleSteps() { showSteps(!st.steps); syncStepsBtn(); if (!st.steps) { size(); draw(); } }
   const drawBtn = btn('Draw', 'Draw notes with a click (B)', () => toggleDraw());
   const gridSel = el('select', 'roll-select');
   options(gridSel, GRIDS.map((x) => [x, gridName(x)]));
@@ -886,7 +920,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     if (st.src || !clip()?.groove) return;
     change('Commit groove', (w) => L.commitGroove(w, st.id));
   });
-  bar.append(name, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(grooveSel, gMore, commitBtn), group(legatoBtn, revBtn, invBtn), group(genSel, xformSel), group(exprSel), group(laneSel, clearLane), el('span', 'spacer'), velLabel, chanceLabel, rangeLabel, el('span', 'roll-hint', 'Esc closes'));
+  const stepsGroup = group(stepsBtn);
+  stepsGroup.classList.add('keep');
+  bar.append(name, stepsGroup, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(grooveSel, gMore, commitBtn), group(legatoBtn, revBtn, invBtn), group(genSel, xformSel), group(exprSel), group(laneSel, clearLane), el('span', 'spacer'), velLabel, chanceLabel, rangeLabel, el('span', 'roll-hint', 'Esc closes'));
 
   // The groove pool's amounts: the global amount (0..130%) and the clip's groove's own.
   const slider = (max) => { const r = el('input', 'roll-amount'); r.type = 'range'; r.min = '0'; r.max = String(max); r.step = '1'; return r; };
@@ -1115,6 +1151,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   add('grid-narrow', 'Narrower grid', ['Ctrl+1', 'Alt+1'], () => { st.grid = Math.max(1 / 16, st.grid / 2); syncBar(); draw(); });
   add('grid-wide', 'Wider grid', ['Ctrl+2', 'Alt+2'], () => { st.grid = Math.min(4, st.grid * 2); syncBar(); draw(); });
   add('close', 'Close the piano roll', ['Escape'], () => onClose());
+  add('step-view', 'Step sequencer view on or off', ['Alt+S'], () => toggleSteps());
+  add('notes-to-steps', 'Convert the clip\'s notes to steps (notes off the grid stay notes)', [], () => { if (!st.steps) toggleSteps(); if (!clip()?.seq) steps.convert(null); });
+  add('steps-to-notes', 'Drop the step pattern and keep its notes', [], () => steps.toNotes(), () => !!clip()?.seq);
 
   function run(id) { if (st.id) cmds.run(id); }
 
@@ -1125,6 +1164,8 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     // or Delete never reaches the clip behind it on the time scale.
     const c = cmds.byKey.get(keyName(e));
     if (!c) return false;
+    // As steps, only the view's own keys (no notes are selected to move).
+    if (st.steps && !['close', 'step-view'].includes(c.id)) return true;
     if (cmds.available(c)) c.run();
     return true;
   }
@@ -1155,6 +1196,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       const y = n && k.y(n.p);
       return y == null || y < RULER || y + ROW > k.bottom ? null : { x: r.left + (k.x(n.t) + k.x(n.t + n.d)) / 2, y: r.top + y + ROW / 2, ppb: k.ppb };
     },
+    steps: () => (st.steps ? steps.pattern() : null), // the step pattern shown (for the browser test)
     close() { st.id = null; st.src = null; st.focus = false; closePop(); },
     blur() { st.focus = false; },
   };

@@ -8,6 +8,7 @@ import { View, RULER_H, LOOP_H, SECTION_Y, TEMPO_H, WARP_H, snap, barBeat, clock
 import { Commands } from './commands.js';
 import { knob, setKnobHook, dbText, panText } from './knob.js';
 import { createAutoRec } from './autorec.js';
+import { createAutoCapture, writePasses, CAPTURE_BARS } from './autocap.js';
 import { createDevices } from './devices.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
@@ -78,6 +79,8 @@ const autorec = createAutoRec({
   now: () => engine.position() / RATE,
   // Session Record alone: moves go into the clips that play (nothing else records).
   clipTarget: (lane, key) => (session?.recording && !ui.recording && !session.arrangementRecording ? session.clipTarget(L.isReturnLane(lane) || L.isMasterLane(lane) ? -1 : lane, key) || { local: () => null } : null),
+  // Moves not written (no recording): Capture Automation keeps the last bars of them.
+  onMove: (lane, key, value) => autocap.record(lane, key, value),
   onChange: (e) => {
     if (e?.wrote) ui.autoKeys.set(e.wrote.lane, e.wrote.key); // the lane shows what was written
     timeline.dirty = true;
@@ -85,6 +88,43 @@ const autorec = createAutoRec({
   },
 });
 setKnobHook(autorec.knobHook);
+// ---- Capture Automation (autocap.js) ----
+const autocap = createAutoCapture({
+  now: () => engine.position() / RATE,
+  wall: () => performance.now(),
+  live: () => ui.playing && !(engine.status.counting > 0),
+  window: (bars) => bars * L.barLength(L.tempoMapOf(song.room), engine.position() / RATE),
+  // A track playing a Session clip: into the clip's envelopes (as Session Record writes them).
+  target: (lane, key) => (L.isReturnLane(lane) || L.isMasterLane(lane) ? null : session?.clipTarget(lane, key) || null),
+  before: (lane, key) => { const t = ownerOfLane(lane); return t ? L.staticValue(t, key) : null; },
+});
+try { autocap.bars = Number(localStorage.getItem('ripple-lite:capture-bars')) || 8; } catch { /* private mode */ }
+// Capture Automation (Ctrl+Alt+A): the moves of the last bars become automation, or the
+// envelopes of the Session clips they were made over; one undo step.
+async function captureAutomation() {
+  const got = autocap.take().filter((g) => g.passes.length);
+  if (!got.length) return toast(`Nothing to capture: move knobs, faders or macros while the song plays (not recording); the last ${autocap.bars} bars are kept`);
+  const writes = got.map((g) => {
+    if (g.clip) {
+      const x = song.room && L.sessionSlot(song.room, g.clip.lane, g.clip.scene);
+      return x ? { g, write: g.clip.write(writePasses(x.envelopes?.[g.key] || [], g.passes, g.key, g.before)) } : null;
+    }
+    const pts = writePasses(ownerOfLane(g.lane)?.automation?.[g.key] || [], g.passes, g.key, g.before);
+    return { g, write: (w, r) => L.setAutomation(w, r, g.lane, g.key, pts) };
+  }).filter(Boolean);
+  const done = await change('Capture automation', (w, r) => writes.map((x) => x.write(w, r)));
+  if (!done) return;
+  for (const { g } of writes) if (!g.clip) { autorec.release(g.lane, g.key); ui.autoKeys.set(g.lane, g.key); }
+  const clips = writes.filter((x) => x.g.clip).length, lanes = writes.length - clips;
+  const what = [lanes ? 'as automation' : '', clips ? `into ${clips === 1 ? 'a Session clip' : `${clips} Session clips`} as envelopes` : ''].filter(Boolean).join(' and ');
+  toast(`Captured ${writes.length === 1 ? 'a control' : `${writes.length} controls`} ${what} (the last ${autocap.bars} bars)`);
+  timeline.dirty = true;
+}
+function setCaptureBars() {
+  autocap.bars = CAPTURE_BARS[(CAPTURE_BARS.indexOf(autocap.bars) + 1) % CAPTURE_BARS.length];
+  try { localStorage.setItem('ripple-lite:capture-bars', String(autocap.bars)); } catch { /* private mode */ }
+  toast(`Capture Automation keeps the last ${autocap.bars} bars`);
+}
 ui.overridden = (lane, key) => autorec.overridden(lane, key); // the mixer's faders stop following
 // The bar's Automation Arm and Re-enable Automation buttons, and every overridden control
 // greyed as Live greys it.
@@ -2131,6 +2171,8 @@ add({ id: 'right', name: 'Nudge right a beat (Shift: a bar)', keys: ['ArrowRight
 add({ id: 'up', name: 'Track above', keys: ['ArrowUp'], run: () => shiftLane(-1) });
 add({ id: 'down', name: 'Track below', keys: ['ArrowDown'], run: () => shiftLane(1) });
 add({ id: 'record', name: 'Record (again to punch out)', keys: ['R', 'F9'], run: record });
+add({ id: 'capture-automation', name: 'Capture Automation: the knob, fader and macro moves of the last bars become automation', keys: ['Ctrl+Alt+A'], run: () => captureAutomation() });
+add({ id: 'capture-automation-bars', name: 'Capture Automation: how many bars it keeps (2, 4, 8, 16, 32)', run: setCaptureBars });
 add({ id: 'capture-midi', name: 'Capture MIDI: what you just played becomes a clip', keys: ['Ctrl+Shift+C'], run: () => captureMidi() });
 add({ id: 'midi-overdub', name: 'MIDI Arrangement Overdub on or off (record into the clip underneath)', run: () => setOverdub(!ui.overdub) });
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
@@ -2369,6 +2411,7 @@ $('play').onclick = playStop;
 $('tempo-lane-btn').onclick = () => commands.run('tempo-lane');
 $('rec').onclick = () => commands.run('record');
 $('capture').onclick = () => commands.run('capture-midi');
+$('capture-auto').onclick = () => commands.run('capture-automation');
 function setOverdub(on) {
   ui.overdub = on;
   $('overdub').classList.toggle('on', on);

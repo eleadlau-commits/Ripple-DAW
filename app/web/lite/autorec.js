@@ -46,7 +46,8 @@ export const WRITE_MODES = ['touch', 'latch'];
 // Where a moved control's pass goes in Session Record: the clip playing on its track, given by
 // `clipTarget(lane, key)` as { local(t): the clip's own time for timeline seconds t (null: not
 // playing), base: its envelope now, write(points): an undo step's change (w, r) => ... }.
-export function createAutoRec({ song, engine, writing, now, onChange = () => {}, clipTarget = () => null }) {
+// onMove(lane, key, value): every live move that isn't written (Capture Automation keeps them).
+export function createAutoRec({ song, engine, writing, now, onChange = () => {}, clipTarget = () => null, onMove = () => {} }) {
   const touches = new Map(); // `${lane}|${key}` → { lane, key, base, before, t0, pts, timer, held, latched, clip }
   const overrides = new Set(); // `${lane}|${key}`
   const holding = new Set(); // `${lane}|${key}` held by a gesture that will say when it ends
@@ -111,6 +112,7 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {},
       onChange();
       return;
     }
+    onMove(lane, key, value);
     // Not writing: a hand on an automated control overrides its automation.
     if (!overrides.has(k) && envelopeOf(lane, key).length) {
       overrides.add(k);
@@ -210,6 +212,8 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {},
     get mode() { return mode; },
     set mode(v) { mode = WRITE_MODES.includes(v) ? v : 'touch'; if (mode === 'touch') for (const tc of [...touches.values()]) if (tc.latched) finish(tc); onChange(); },
     overridden: (lane, key) => overrides.has(id(lane, key)),
+    // One envelope plays again (Capture Automation wrote over it).
+    release(lane, key) { if (overrides.delete(id(lane, key))) { song.sync(); onChange(); } },
     touching: (lane, key) => touches.has(id(lane, key)),
     get overrides() { return overrides.size; },
     get armed() { return armed; },
