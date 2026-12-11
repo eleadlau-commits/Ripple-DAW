@@ -664,6 +664,9 @@ pub struct FreeChain {
     params_at: usize,
     /// Some instrument's parameters changed ([`FreeChain::take_params`]).
     params_fresh: bool,
+    /// One past the last slot that holds a device: the per-block loops stop there (M20: the
+    /// parameters' slots made the pool 3 times longer, and most of it is empty).
+    used: usize,
 }
 
 /// The instruments' parameter slots past the devices': the owner's instrument, then each of
@@ -683,7 +686,14 @@ impl FreeChain {
             auto_count: 0,
             macros: false,
             dirty: false,
+            used: 0,
         }
+    }
+
+    /// The slots up to the last that holds a device.
+    fn live(&mut self) -> &mut [Option<Box<Instance>>] {
+        let used = self.used.min(self.pool.len());
+        &mut self.pool[..used]
     }
 
     /// The device slots (the instruments' parameter slots come after).
@@ -743,8 +753,16 @@ impl FreeChain {
         if device.as_deref().is_some_and(|d| d.role == Role::Params) {
             self.params_fresh = true;
         }
+        let filled = device.is_some();
         if let Some(old) = std::mem::replace(place, device) {
             free(Freed::Instance(old));
+        }
+        if filled {
+            self.used = self.used.max(slot + 1);
+        } else {
+            while self.used > 0 && self.pool[self.used - 1].is_none() {
+                self.used -= 1;
+            }
         }
         let mut i = 0;
         while i < self.auto_count {
@@ -944,7 +962,7 @@ impl FreeChain {
 
     /// Works out which devices automation and macros move.
     fn refresh(&mut self) {
-        for inst in self.pool.iter_mut().flatten() {
+        for inst in self.live().iter_mut().flatten() {
             inst.driven = false;
         }
         let mut macros = false;
@@ -957,7 +975,9 @@ impl FreeChain {
                 inst.driven = true;
             }
         }
-        for i in 0..self.pool.len() {
+        // Racks are only ever in the device slots, never in the instruments' parameters' ones
+        // past them (`set` keeps each role to its own), so only those are looked through.
+        for i in 0..self.params_at.min(self.used).min(self.pool.len()) {
             let mut targets = [u16::MAX; MACRO_MAPS];
             if let Some(rack) = self.pool[i].as_deref().and_then(|x| x.rack.as_deref()) {
                 for (t, m) in targets.iter_mut().zip(rack.layout.maps()) {
@@ -1004,7 +1024,7 @@ impl FreeChain {
         extra: &[(u16, u16, f32)],
     ) {
         let over_all = !extra.is_empty();
-        for inst in self.pool.iter_mut().flatten() {
+        for inst in self.live().iter_mut().flatten() {
             if inst.driven || over_all {
                 inst.over = [f32::NAN; FLOATS];
             }
@@ -1033,7 +1053,8 @@ impl FreeChain {
             }
         }
         if self.macros {
-            for i in 0..self.pool.len() {
+            // Racks are only in the device slots (see `refresh`).
+            for i in 0..self.params_at.min(self.used).min(self.pool.len()) {
                 let Some(inst) = self.pool[i].as_deref() else {
                     continue;
                 };
@@ -1074,7 +1095,8 @@ impl FreeChain {
             }
         }
         let all = std::mem::take(&mut self.dirty);
-        for inst in self.pool.iter_mut().flatten() {
+        let mut params_fresh = false;
+        for inst in self.live().iter_mut().flatten() {
             if !inst.driven && !all && !over_all {
                 continue;
             }
@@ -1091,10 +1113,11 @@ impl FreeChain {
                 inst.unit.set(&inst.eff);
                 if inst.role == Role::Params {
                     inst.fresh = true;
-                    self.params_fresh = true;
+                    params_fresh = true;
                 }
             }
         }
+        self.params_fresh |= params_fresh;
     }
 
     /// Runs the top level's audio devices (and plug-ins) over a block.
@@ -1220,7 +1243,7 @@ impl FreeChain {
     /// The deepest gain reduction among its devices now, dB (0 or below); `limiters` picks
     /// the limiters' alone, otherwise every other device's.
     pub fn reduction(&self, limiters: bool) -> f32 {
-        self.pool
+        self.pool[..self.used.min(self.pool.len())]
             .iter()
             .flatten()
             .filter(|i| (i.kind == LIMITER) == limiters)
@@ -1235,6 +1258,7 @@ impl FreeChain {
                 free(Freed::Instance(i));
             }
         }
+        self.used = 0;
         for a in self.autos[..self.auto_count].iter_mut() {
             if let Some(e) = a.envelope.take() {
                 free(Freed::Envelope(e));
@@ -1537,6 +1561,34 @@ mod tests {
             assert_eq!(inst.modulator, crate::modulators::is_modulator(k.code));
         }
         assert!(make(999, true, &[], &M).is_none());
+    }
+
+    #[test]
+    fn the_per_block_loops_stop_at_the_last_slot_in_use() {
+        let mut ch = FreeChain::new(8);
+        assert_eq!(ch.used, 0);
+        assert!(ch.set(1, make(5, true, &utility(0.0), &M), drop));
+        assert!(ch.set(5, make(5, true, &utility(0.0), &M), drop));
+        assert_eq!(ch.used, 6);
+        // An instrument's parameters' holder, past the devices.
+        let holder = kinds().find(|k| k.role == Role::Params).unwrap();
+        let p = ch.params_slot(Some(3));
+        assert!(ch.set(p, make(holder.code, true, &[], &M), drop));
+        assert_eq!(ch.used, p + 1);
+        assert_eq!(ch.live().len(), p + 1);
+        // Emptying the last falls back to the one before it; one in the middle leaves it.
+        assert!(ch.set(p, None, drop));
+        assert_eq!(ch.used, 6);
+        assert!(ch.set(1, None, drop));
+        assert_eq!(ch.used, 6);
+        assert!(ch.set(5, None, drop));
+        assert_eq!(ch.used, 0);
+        // A refused device changes nothing.
+        assert!(!ch.set(p, make(5, true, &utility(0.0), &M), drop));
+        assert_eq!(ch.used, 0);
+        assert!(ch.set(7, make(5, true, &utility(0.0), &M), drop));
+        ch.clear(drop);
+        assert_eq!(ch.used, 0);
     }
 
     #[test]
