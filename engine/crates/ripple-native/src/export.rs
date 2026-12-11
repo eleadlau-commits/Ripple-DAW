@@ -211,9 +211,10 @@ pub fn export_path(base: &Path, song: &str, name: &str) -> Option<PathBuf> {
     project_path(base, song, "Exports", name)
 }
 
-/// The folders of a song's own folder the page may write into: its exports, and its frozen
-/// tracks' recordings (Freeze).
-pub const PROJECT_FOLDERS: [&str; 2] = ["Exports", "Frozen"];
+/// The folders of a song's own folder the page may write into: its exports, its frozen
+/// tracks' recordings (Freeze), and its versions (Save Version: each version's text and the
+/// audio it plays, so copying the song's folder takes them along).
+pub const PROJECT_FOLDERS: [&str; 3] = ["Exports", "Frozen", "Versions"];
 
 /// Where a file the page keeps goes in the song's own folder: `folder` one of
 /// [`PROJECT_FOLDERS`] (anything else is refused), the name made safe for Windows.
@@ -263,6 +264,35 @@ pub fn write_export(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     }
     std::fs::write(&at, bytes)?;
     Ok(at)
+}
+
+/// The files in one of a song's folders ([`PROJECT_FOLDERS`]), by name, sorted; none when the
+/// folder isn't there yet (or isn't one of them).
+pub fn list_project(base: &Path, song: &str, folder: &str) -> Vec<String> {
+    let Some(dir) =
+        project_path(base, song, folder, "x").and_then(|p| p.parent().map(Path::to_path_buf))
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// Writes a file the page keeps under its own name (making its folders), replacing one already
+/// there: a version's files are named once and never change.
+pub fn write_project(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, bytes)
 }
 
 /// Building an export's song a little at a time, so the window's event loop keeps running

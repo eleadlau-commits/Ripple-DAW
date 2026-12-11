@@ -2,8 +2,8 @@
 //! streamed and measured, the song built a step at a time.
 
 use ripple_native::export::{
-    export_path, project_path, render_export, render_export_stems, write_export, OfflineBuild,
-    Rendered,
+    export_path, list_project, project_path, render_export, render_export_stems, write_export,
+    write_project, OfflineBuild, Rendered,
 };
 use ripple_native::{config, Backend, Msg};
 use serde_json::json;
@@ -192,5 +192,41 @@ fn exports_go_into_the_songs_folder_without_replacing_a_file() {
     );
     assert!(project_path(&base, "My Song", "..", "x.wav").is_none());
     assert!(project_path(&base, "My Song", "Samples", "x.wav").is_none());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn versions_live_in_the_song_folder_and_travel_with_it() {
+    let base = std::env::temp_dir().join(format!("ripple-versions-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(list_project(&base, "Night Bus", "Versions").is_empty());
+    let v = project_path(&base, "Night Bus", "Versions", "1 Before.version.json").unwrap();
+    assert_eq!(
+        v,
+        base.join("Night Bus")
+            .join("Versions")
+            .join("1 Before.version.json")
+    );
+    write_project(&v, b"{}").unwrap();
+    write_project(&v, b"{\"name\":\"Before\"}").unwrap(); // replaced, not " 2"
+    let m = project_path(&base, "Night Bus", "Versions", "m-1.media").unwrap();
+    write_project(&m, b"RIFF").unwrap();
+    assert_eq!(
+        list_project(&base, "Night Bus", "Versions"),
+        vec!["1 Before.version.json".to_string(), "m-1.media".to_string()]
+    );
+    assert!(list_project(&base, "Night Bus", "Samples").is_empty());
+    // Copy the song's folder somewhere else: its versions are there.
+    let other = base.join("elsewhere");
+    let from = base.join("Night Bus").join("Versions");
+    let to = other.join("Night Bus").join("Versions");
+    std::fs::create_dir_all(&to).unwrap();
+    for e in std::fs::read_dir(&from).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+    }
+    assert_eq!(list_project(&other, "Night Bus", "Versions").len(), 2);
+    let back = project_path(&other, "Night Bus", "Versions", "1 Before.version.json").unwrap();
+    assert_eq!(std::fs::read(back).unwrap(), b"{\"name\":\"Before\"}");
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -2668,7 +2668,19 @@ const shot = process.argv[3];
       const fm = await page.evaluate(() => [...ripple.engine.status.master]);
       await page.keyboard.press('Space');
       assert.ok(fm[0] > 0, `a frozen song still plays (${fm})`);
-      await page.evaluate((l) => ripple.freezing.unfreeze(l), lane);
+      // The frozen recording follows the tempo: at another tempo the engine warps it by beats.
+      const bpm0 = await page.evaluate(() => ripple.song.tempo().bpm);
+      await page.evaluate((b) => ripple.song.change('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: b / 2 })), bpm0);
+      await page.waitForFunction((l) => ripple.song.placed.get(`frozen-${l}`)?.warp?.mode === 1, lane, { timeout: 10000 });
+      await page.evaluate((b) => ripple.song.change('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: b })), bpm0);
+      await page.waitForFunction((l) => ripple.song.placed.has(`frozen-${l}`) && !ripple.song.placed.get(`frozen-${l}`).warp, lane, { timeout: 10000 });
+      // Its clips can't be edited: a move is refused, and the toast offers Unfreeze.
+      const fc = await page.evaluate((l) => ripple.song.audioClips().find((c) => c.lane === l), lane);
+      await page.evaluate((c) => ripple.song.change('Move clip', (w) => ripple.L.moveClip(w, c.id, { at: c.at + 1.5, lane: c.lane })), fc);
+      await page.waitForSelector('#toast.show .toast-action', { timeout: 3000 });
+      assert.match(await page.evaluate(() => document.querySelector('#toast').textContent), /is frozen/);
+      assert.equal(await page.evaluate((id) => ripple.song.audioClips().find((c) => c.id === id).at, fc.id), fc.at, 'the clip stayed');
+      await page.click('#toast .toast-action');
       await page.waitForFunction((l) => !ripple.song.tracks()[l].frozen && !ripple.song.placed.has(`frozen-${l}`), lane, { timeout: 10000 });
       assert.ok(await page.evaluate(() => !document.querySelector('.head.frozen')), 'no head shows frozen');
     }
