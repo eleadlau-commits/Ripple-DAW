@@ -75,12 +75,25 @@ function applyMasterFx(w, fx, at = 0) {
 const BLOCK = 4096;
 // Automation is ramped block to block; shorter blocks follow its corners closely.
 const AUTO_BLOCK = 256;
+// Room for delay compensation, as the page's engine has (ripple-wasm BROWSER_LATENCY): the
+// export hears every device as playback does, look-ahead limiters looking ahead.
+export const RENDER_LATENCY = 4096;
+
+// Where a block of `n` frames rendered from frame `a` lands in an export of `total` frames that
+// is `lag` frames late: [the block's first frame to keep, where it goes, how many], or null.
+export function linedUp(a, n, lag, total) {
+  const from = Math.min(n, Math.max(0, lag - a));
+  const at = a + from - lag;
+  if (at < 0) return null;
+  const len = Math.min(n - from, total - at);
+  return len > 0 ? [from, at, len] : null;
+}
 
 export function render(wasm, job, progress = () => {}) {
   const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
   const tracks = Math.max(1, ...job.tracks.map((t) => t.lane + 1), ...job.clips.map((c) => c.track + 1), ...(job.midi || []).map((c) => c.track + 1));
   const perTrack = Math.max(1, ...countBy(job.clips.map((c) => c.track)), ...countBy((job.midi || []).map((c) => c.track)));
-  w.rl_init(BLOCK, tracks, perTrack);
+  w.rl_init(BLOCK, tracks, perTrack, RENDER_LATENCY);
   const view = (ptr, n) => new Float32Array(w.memory.buffer, ptr, n);
   const drain = () => w.rl_process(0); // applies queued commands without making audio
 
@@ -145,25 +158,35 @@ export function render(wasm, job, progress = () => {}) {
   if (stems.length) setTaps(w, job.stems);
   w.rl_seek(job.start);
   w.rl_play();
-
+  drain();
+  // Export delay compensation: the devices' delays, compensated, make the song this late at
+  // the master (and each stem as late as where it meets the mix). The engine renders that much
+  // longer and each output skips its own lead, so all of them start on the timeline's frame.
+  const lag = w.rl_render_latency(0, 0);
+  const lags = stems.map((s) => w.rl_render_latency(2, s.lane));
   const total = Math.max(0, job.end - job.start);
+  const end = total + Math.max(lag, ...lags);
   const left = new Float32Array(total), right = new Float32Array(total);
   for (const s of stems) { s.left = new Float32Array(total); s.right = new Float32Array(total); }
   const shaped = job.clips.some((c) => c.gainEnv?.length || c.panEnv?.length);
+  const step = job.automation?.length || job.masterFx?.auto?.length || shaped ? AUTO_BLOCK : BLOCK;
+  const keep = (into, ptrL, ptrR, a, n, lg) => {
+    const x = linedUp(a, n, lg, total);
+    if (!x) return;
+    const [from, at, len] = x;
+    into[0].set(view(ptrL + 4 * from, len), at);
+    into[1].set(view(ptrR + 4 * from, len), at);
+  };
   // The engine ramps gains across a block when they change. Its gains start at zero, so a
   // one-frame first block reaches full level on the very first frame: no fade-in on the export.
   let done = 0;
-  while (done < total) {
-    const n = Math.min(done === 0 ? 1 : job.automation?.length || job.masterFx?.auto?.length || shaped ? AUTO_BLOCK : BLOCK, total - done);
+  while (done < end) {
+    const n = Math.min(done === 0 ? 1 : step, end - done);
     w.rl_process(n);
-    left.set(view(w.rl_out_ptr(0), n), done);
-    right.set(view(w.rl_out_ptr(1), n), done);
-    stems.forEach((s, i) => {
-      s.left.set(view(w.rl_tap_ptr(i, 0), n), done);
-      s.right.set(view(w.rl_tap_ptr(i, 1), n), done);
-    });
+    keep([left, right], w.rl_out_ptr(0), w.rl_out_ptr(1), done, n, lag);
+    stems.forEach((s, i) => keep([s.left, s.right], w.rl_tap_ptr(i, 0), w.rl_tap_ptr(i, 1), done, n, lags[i]));
     done += n;
-    if (done % (BLOCK * 64) < BLOCK) progress(done / total);
+    if (done % (BLOCK * 64) < step) progress(Math.min(1, done / end));
   }
   progress(1);
   return stems.length ? { left, right, stems } : { left, right };
@@ -217,16 +240,24 @@ export const masterOff = (fx = {}) => ({
 // own code, and measures it. Returns { left, right, lufs, truePeak }; `pre` is left as it was.
 export function masterPass(wasm, pre, fx, gain = 1) {
   const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
-  w.rl_init(BLOCK, 1, 1);
+  w.rl_init(BLOCK, 1, 1, RENDER_LATENCY);
   applyMasterFx(w, fx, fx.autoAt || 0);
   w.rl_master_gain(gain);
-  const n = pre.left.length;
-  const at = w.rl_analyse_ptr(n); // may grow memory: take the buffer after
-  new Float32Array(w.memory.buffer, at, n).set(pre.left);
-  new Float32Array(w.memory.buffer, at + 4 * n, n).set(pre.right);
+  // The chain in (an empty pass), to ask how late it makes the sound: it looks ahead as it
+  // does live, and runs on that much past the end, which is then taken off the start.
+  w.rl_analyse_ptr(0);
   w.rl_master_apply();
-  const left = new Float32Array(w.memory.buffer, at, n).slice();
-  const right = new Float32Array(w.memory.buffer, at + 4 * n, n).slice();
+  const lead = w.rl_render_latency(1, 0);
+  const n = pre.left.length, m = n + lead;
+  const at = w.rl_analyse_ptr(m); // may grow memory: take the buffer after
+  new Float32Array(w.memory.buffer, at, n).set(pre.left);
+  new Float32Array(w.memory.buffer, at + 4 * m, n).set(pre.right);
+  w.rl_master_apply();
+  const left = new Float32Array(w.memory.buffer, at + 4 * lead, n).slice();
+  const right = new Float32Array(w.memory.buffer, at + 4 * (m + lead), n).slice();
+  const to = w.rl_analyse_ptr(n);
+  new Float32Array(w.memory.buffer, to, n).set(left);
+  new Float32Array(w.memory.buffer, to + 4 * n, n).set(right);
   w.rl_analyse();
   return { left, right, lufs: w.rl_analysed(0), truePeak: w.rl_analysed(1) };
 }

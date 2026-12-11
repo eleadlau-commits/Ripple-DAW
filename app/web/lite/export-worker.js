@@ -18,8 +18,18 @@ self.onmessage = async (e) => {
       return r.arrayBuffer();
     }) : null;
     if (stems) {
-      const out = renderStems(wasm, job, stems.lanes, stems, (p) => self.postMessage({ type: 'progress', p: p * 0.9 }));
-      const files = out.stems.map((s) => ({ lane: s.lane, peak: peakOf(s.left, s.right), ...encode(s.left, s.right, format, mp3) }));
+      // With `master` (a render matrix's range) the master's file comes first: from the same
+      // pass as the stems, or rendered to its loudness target on its own.
+      const lufs = stems.master && target?.kind === 'lufs';
+      const progress = (p) => self.postMessage({ type: 'progress', p: p * (lufs ? 0.45 : 0.9) });
+      const out = stems.lanes.length || !lufs ? renderStems(wasm, job, stems.lanes, { ...stems, master: stems.master && !lufs }, progress) : { stems: [] };
+      const files = [];
+      if (stems.master) {
+        const m = lufs ? renderTo(wasm, job, target, (p) => self.postMessage({ type: 'progress', p: 0.45 + p * 0.45 })) : out.master;
+        if (!lufs && (target?.kind === 'peak' || stems.normalise)) normalize(m.left, m.right);
+        files.push({ lane: 'master', peak: peakOf(m.left, m.right), lufs: m.lufs, truePeak: m.truePeak, ...encode(m.left, m.right, format, mp3) });
+      }
+      files.push(...out.stems.map((s) => ({ lane: s.lane, peak: peakOf(s.left, s.right), ...encode(s.left, s.right, format, mp3) })));
       self.postMessage({ type: 'done', files }, files.map((f) => f.bytes.buffer));
       return;
     }

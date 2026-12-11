@@ -390,6 +390,44 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.selectOption('#export-track', 'master');
     await page.keyboard.press('Escape');
 
+    // The render matrix through the app's engine: two ranges × the master and a track, each
+    // range in one render (the track tapped while the master renders), every file into the
+    // Exports folder by the pattern.
+    {
+      written.length = 0;
+      const before = await page.evaluate(() => window.__render.renders);
+      await page.evaluate(() => ripple.commands.run('export'));
+      await page.check('#export-matrix');
+      await page.evaluate(() => document.querySelectorAll('#export-mx input').forEach((i) => { i.checked = false; }));
+      const intro = await page.evaluate(() => ripple.L.sectionsOf(ripple.song.room).find((x) => x.name === 'Intro'));
+      await page.check('#export-mx-ranges input[data-key="song"]');
+      await page.check(`#export-mx-ranges input[data-key="section:${intro.id}"]`);
+      await page.check('#export-mx-sources input[data-key="master"]');
+      await page.check(`#export-mx-sources input[data-key="track:${want[0]}"]`);
+      await page.selectOption('#export-loudness', 'none');
+      await page.fill('#export-name', '{range} {track}');
+      await page.click('#export-go');
+      await page.waitForFunction(() => window.ripple.lastExport?.matrix && window.ripple.lastExport.paths?.length === 4, null, { timeout: 20000 });
+      const mr = await page.evaluate(() => window.__render);
+      assert.equal(mr.renders, before + 2, 'one render a range');
+      assert.deepEqual(mr.stems, [want[0]], 'the track tapped while the master renders');
+      assert.ok(mr.start === Math.round(intro.t * 48000) && Math.abs(mr.frames - 30 * 48000) <= 1, `the section: ${mr.start} + ${mr.frames}`);
+      assert.deepEqual(written.map((w) => w.name), ['Song Master.wav', `Song ${names[want[0]]}.wav`, 'Intro Master.wav', `Intro ${names[want[0]]}.wav`]);
+      await page.evaluate(() => { ripple.L.setRenderMatrix(ripple.song.world, ripple.song.roomId, { on: false }); });
+    }
+
+    // MIDI files in the desktop app: the song's MIDI goes into its Exports folder.
+    {
+      written.length = 0;
+      await page.evaluate(() => ripple.song.change('MIDI clip', (w, r) => ripple.L.addMidiClip(w, r, { lane: 6, at: 0, len: 2, notes: [{ p: 36, t: 0, d: 0.5, v: 100 }] })));
+      await page.evaluate(() => ripple.commands.run('export-midi-song'));
+      await page.waitForFunction(() => window.ripple.lastMidiExport);
+      assert.equal(written.length, 1);
+      assert.equal(written[0].name, 'Demo song.mid');
+      assert.equal(written[0].bytes.toString('latin1', 0, 4), 'MThd');
+      await page.evaluate(() => ripple.song.undo());
+    }
+
     // Freeze: the app's engine renders the song with the track at unity, tapped after its fader
     // (with its plug-ins); the recording goes into the song's Frozen folder and plays in place
     // of the track's clips. Unfreeze brings them back.

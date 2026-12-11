@@ -835,3 +835,11 @@ button.icon.capture-auto { font-size: 11px; letter-spacing: -1px; }
 .rack-split-band.band2 { background: #ffb547; }
 .rack-split-band.band3 { background: #e0708a; }
 .rack-chain.unfed { opacity: 0.45; }
+/* The Export dialog's render matrix: ranges × tracks, two lists of ticks side by side. */
+#export-box:has(#export-matrix:checked) { width: 520px; }
+.dialog .mx { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.dialog .mx[hidden] { display: none; }
+.dialog .mx fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 0; padding: 6px 8px; max-height: 200px; overflow: auto; display: grid; gap: 2px; align-content: start; }
+.dialog .mx legend { color: var(--muted); font-size: 12px; padding: 0 4px; }
+.dialog .mx label.check { font-size: 12px; }
+.dialog .mx .hint { grid-column: 1 / -1; }

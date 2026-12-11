@@ -24,6 +24,8 @@
 //                1, >= 2) on. Things on the time scale stay in seconds and are moved to keep
 //                their bars when the map changes.
 //   room.loop    { start, end, on }                                    seconds; the loop brace
+//   room.renderMatrix { on, ranges, sources, pattern }   the Export dialog's render matrix
+//                (renderMatrixOf: ranges × tracks exported in one go)
 //   room.master  { gain }                                              linear, 0 to 4
 //   room.midi    [{ id, lane, at, len, offset, name, notes: [{ p, t, d, v }] }]   MIDI clips:
 //                at and len in seconds like audio clips; offset, and each note's start t and
@@ -243,13 +245,14 @@ export function keepBeatAt(was, now, t) {
 // The song's tempo after `changes` (a scene's bpm and meter, as setTempo makes it).
 export const tempoAfter = (was, changes) => tempoOf({ tempo: { ...was, ...changes } });
 
+// log1p and expm1 keep gentle ramps exact, where ln of a number next to 1 loses digits.
 export function rampSeconds(bpm, k, x) {
-  if (Math.abs(k) < 1e-9) return (x * 60) / bpm;
-  return (60 / k) * Math.log(Math.max(1e-6, bpm + k * x) / bpm);
+  if (Math.abs(k) < 1e-12) return (x * 60) / bpm;
+  return (60 / k) * Math.log1p(Math.max(1e-6 / bpm - 1, (k * x) / bpm));
 }
 export function rampBeats(bpm, k, sec) {
-  if (Math.abs(k) < 1e-9) return (sec * bpm) / 60;
-  return (bpm / k) * (Math.exp((k * sec) / 60) - 1);
+  if (Math.abs(k) < 1e-12) return (sec * bpm) / 60;
+  return (bpm / k) * Math.expm1((k * sec) / 60);
 }
 
 const maps = new Map();
@@ -474,6 +477,51 @@ export function moveSection(world, roomId, id, t) {
 export function renameSection(world, roomId, id, name) {
   if (!String(name ?? '').trim()) return removeMarker(world, roomId, id);
   return updateMarker(world, roomId, id, { name });
+}
+
+// ---- The render matrix (Export audio: ranges × tracks, every file in one go) ----
+//
+// room.renderMatrix { on, ranges: ['song' | 'loop' | 'selection' | 'section:<marker id>'],
+// sources: ['master' | 'stems' (every track, group and return with something to play) |
+// 'track:<lane>' (a track, group, or return as RETURN_LANE + r)], pattern }: what the Export
+// dialog's matrix last rendered, kept with the song so the same batch is one click next time.
+
+const MATRIX_RANGE = /^(song|loop|selection|section:[\w-]{1,80})$/;
+const MATRIX_SOURCE = /^(master|stems|track:\d{1,5})$/;
+export function renderMatrixOf(room) {
+  const m = room?.renderMatrix && typeof room.renderMatrix === 'object' ? room.renderMatrix : {};
+  const list = (v, re) => [...new Set((Array.isArray(v) ? v : []).filter((x) => typeof x === 'string' && re.test(x)))].slice(0, 256);
+  return {
+    on: !!m.on,
+    ranges: m.ranges ? list(m.ranges, MATRIX_RANGE) : ['song'],
+    sources: m.sources ? list(m.sources, MATRIX_SOURCE) : ['master'],
+    pattern: typeof m.pattern === 'string' && m.pattern.trim() ? m.pattern.slice(0, 200) : '{song} {range} {track}',
+  };
+}
+export function setRenderMatrix(world, roomId, m) {
+  if (!roomOf(world, roomId)) return null;
+  updateRoom(world, roomId, { renderMatrix: renderMatrixOf({ renderMatrix: m }) });
+  return renderMatrixOf(roomOf(world, roomId));
+}
+
+// The ranges the matrix can render, seconds: [{ key, name, start, end }]: the whole song (to
+// `end`), the loop and the time selection when there are ones, and each section to the next
+// one (the last to the song's end). Names repeated get a number ("Verse 2").
+export function matrixRanges(room, { end, loop = null, selection = null }) {
+  const out = [{ key: 'song', name: 'Song', start: 0, end }];
+  if (loop && loop.end > loop.start) out.push({ key: 'loop', name: 'Loop', start: loop.start, end: loop.end });
+  if (selection && selection.end > selection.start) out.push({ key: 'selection', name: 'Selection', start: selection.start, end: selection.end });
+  const secs = sectionsOf(room);
+  const seen = new Map();
+  secs.forEach((m, i) => {
+    const to = i + 1 < secs.length ? secs[i + 1].t : end;
+    if (!(to > m.t)) return;
+    const base = String(m.name || 'Section').trim() || 'Section';
+    const n = (seen.get(base) || 0) + 1;
+    seen.set(base, n);
+    out.push({ key: `section:${m.id}`, name: n > 1 ? `${base} ${n}` : base, start: m.t, end: to });
+  });
+  return out;
 }
 
 // ---- Automation ----

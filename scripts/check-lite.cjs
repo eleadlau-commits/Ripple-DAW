@@ -2256,6 +2256,67 @@ const shot = process.argv[3];
     }
     await page.evaluate(() => { document.getElementById('export-track').value = 'master'; });
 
+    // The render matrix: two ranges (the song and a section) × the master and two tracks, every
+    // file in one .zip, named by range and track; what was ticked is kept with the song.
+    const mxZip = page.waitForEvent('download');
+    await page.keyboard.press('Control+Shift+R');
+    await page.check('#export-matrix');
+    assert.ok(await page.isHidden('#export-track'), 'the matrix stands in for the track and range');
+    const secKey = await page.evaluate(() => `section:${ripple.L.sectionsOf(ripple.song.room).find((x) => x.name === 'Intro').id}`);
+    const lanes = await page.evaluate(() => [...new Set(ripple.song.clips().map((c) => c.lane))].sort((a, b) => a - b).slice(0, 2));
+    await page.check(`#export-mx-ranges input[data-key="song"]`);
+    await page.check(`#export-mx-ranges input[data-key="${secKey}"]`);
+    await page.check(`#export-mx-sources input[data-key="master"]`);
+    for (const l of lanes) await page.check(`#export-mx-sources input[data-key="track:${l}"]`);
+    assert.match(await page.textContent('#export-mx-count'), /^6 files: 2 ranges × 3 tracks/);
+    await page.selectOption('#export-format', 'wav-16');
+    await page.selectOption('#export-loudness', 'none');
+    await page.fill('#export-name', '{range} - {track}');
+    await page.click('#export-go');
+    const mxFile = await mxZip;
+    assert.match(mxFile.suggestedFilename(), /^Demo song renders\.zip$/);
+    const mxFiles = unzip(new Uint8Array(require('node:fs').readFileSync(await mxFile.path())));
+    const names = await page.evaluate((ls) => ls.map((l) => ripple.song.tracks()[l].name), lanes);
+    assert.deepEqual(mxFiles.map((f) => f.name), ['Song - Master.wav', ...names.map((n) => `Song - ${n}.wav`), 'Intro - Master.wav', ...names.map((n) => `Intro - ${n}.wav`)]);
+    const seconds = (f) => (f.bytes.length - 44) / 4 / 48000;
+    const intro = await page.evaluate(() => { const s = ripple.L.sectionsOf(ripple.song.room); const i = s.findIndex((x) => x.name === 'Intro'); return s[i + 1].t - s[i].t; });
+    assert.ok(Math.abs(seconds(mxFiles[3]) - intro) < 0.001, `the section runs to the next one: ${seconds(mxFiles[3])} s`);
+    const keptMx = await page.evaluate(() => ripple.L.renderMatrixOf(ripple.song.room));
+    assert.equal(keptMx.on, true);
+    assert.deepEqual(keptMx.ranges.sort(), ['song', secKey].sort());
+    assert.equal(keptMx.pattern, '{range} - {track}');
+    // The next export opens on the matrix, ticks as they were; unticking it renders one file again.
+    await page.keyboard.press('Control+Shift+R');
+    assert.ok(await page.isChecked('#export-matrix') && await page.isChecked(`#export-mx-ranges input[data-key="${secKey}"]`));
+    await page.uncheck('#export-matrix');
+    await page.click('#export-cancel');
+
+    // MIDI files: the song's MIDI as a type 1 file with its tempo map, then imported back as
+    // new MIDI tracks (one undo takes the import away).
+    const midiLane = await page.evaluate(() => {
+      const used = new Set(ripple.song.clips().map((c) => c.lane));
+      const lane = ripple.song.tracks().findIndex((t, l) => !used.has(l) && !t.group);
+      ripple.song.change('MIDI clip', (w, r) => { ripple.L.setTrack(w, r, lane, { instrument: ripple.L.synthOf(null) }); return ripple.L.addMidiClip(w, r, { lane, at: 0, len: 2, notes: [{ p: 60, t: 0, d: 1, v: 100 }, { p: 64, t: 1, d: 1, v: 90 }] }); });
+      return lane;
+    });
+    assert.ok(midiLane >= 0);
+    const midiDl = page.waitForEvent('download');
+    await page.evaluate(() => ripple.commands.run('export-midi-song'));
+    const midiFile = await midiDl;
+    assert.match(midiFile.suggestedFilename(), /^Demo song\.mid$/);
+    const midiBytes = require('node:fs').readFileSync(await midiFile.path());
+    assert.equal(midiBytes.subarray(0, 4).toString('latin1'), 'MThd');
+    assert.equal(midiBytes.readUInt16BE(8), 1, 'type 1');
+    const midiBefore = await page.evaluate(() => ({ midi: ripple.L.midiClipsOf(ripple.song.world, ripple.song.roomId).length, undo: ripple.song.undos.length }));
+    await page.setInputFiles('#midi-file', { name: 'back.mid', mimeType: 'audio/midi', buffer: midiBytes });
+    await page.waitForFunction((n) => ripple.L.midiClipsOf(ripple.song.world, ripple.song.roomId).length > n, midiBefore.midi);
+    const imp = await page.evaluate(() => ripple.lastMidiImport);
+    assert.ok(imp.tracks >= 1 && imp.notes > 0 && imp.tempo, JSON.stringify(imp));
+    assert.equal(await page.evaluate(() => ripple.song.undos.length), midiBefore.undo + 1, 'one undo step');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction((n) => ripple.L.midiClipsOf(ripple.song.world, ripple.song.roomId).length === n, midiBefore.midi);
+    await page.evaluate(() => ripple.song.undo()); // the MIDI clip
+
     // The browser (Ctrl+Alt+B): search "Bass" finds the synth preset first; Enter loads it on the
     // selected track; a sample dragged onto the timeline lands as a clip; the factory kit loads
     // with a double-click and a sample dragged onto a pad loads there; selecting a sample previews

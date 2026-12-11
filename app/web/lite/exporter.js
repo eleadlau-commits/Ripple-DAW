@@ -3,6 +3,11 @@
 // selection; stems with or without the return and master effects; normalised or not; a file name
 // pattern; WAV, FLAC or MP3. In the browser several files come as one .zip (or one download
 // each); in the desktop app every file goes into the song's Exports folder.
+//
+// The render matrix goes past Live's one range at a time: tick ranges (the song, the loop,
+// the time selection, every section) and tracks (the master, all stems, any track, group or
+// return) and every range × track file renders in one go, each range in one pass when it can
+// (the stems tapped while the master renders). What was ticked is kept with the song.
 
 import * as L from '../../../core/lite.js';
 import { usesReturns } from './mixwasm.js';
@@ -25,17 +30,83 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     tracksChoice.replaceChildren(...opts.map(([v, n]) => { const o = document.createElement('option'); o.value = v; o.textContent = n; return o; }));
     tracksChoice.value = opts.some(([v]) => v === was) ? was : 'master';
   }
+  const matrixOn = () => $('export-matrix').checked;
   function showOptions() {
-    const stems = tracksChoice.value !== 'master';
+    const mx = matrixOn();
+    $('export-mx').hidden = !mx;
+    tracksChoice.closest('label').hidden = mx;
+    $('export-range').closest('label').hidden = mx;
+    $('export-draft').closest('label').hidden = mx;
+    const stems = mx || tracksChoice.value !== 'master';
     $('export-stem-opts').hidden = !stems;
-    $('export-loudness').closest('label').hidden = stems;
+    $('export-loudness').closest('label').hidden = stems && !mx;
     $('export-zip').closest('label').hidden = !stems || !!engine.native;
     if (!$('export-name').value) $('export-name').value = localStorage.getItem(NAME_KEY) || '{song} {track}';
+    if (mx) countMatrix();
   }
   tracksChoice.onchange = showOptions;
+  $('export-matrix').onchange = () => {
+    $('export-name').value = matrixOn() ? L.renderMatrixOf(song.room).pattern : localStorage.getItem(NAME_KEY) || '{song} {track}';
+    showOptions();
+  };
+
+  // ---- The render matrix ----
+
+  // The whole song's end, seconds: 3 s after the last clip when anything is sent to a return,
+  // or a reverb, delay or plug-in may ring on; an instrument 1 s.
+  function songEnd() {
+    const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) || ui.tracks.some((t) => t.plugins.length || L.flatDevices(t.devices).some((d) => d.on && ['reverb', 'delay'].includes(d.kind))) ? 3 : ui.tracks.some((t) => t.instrument) ? 1 : 0;
+    return L.endOf(ui.clips) + tail;
+  }
+  const rangesNow = () => L.matrixRanges(song.room, { end: songEnd(), loop: song.loop(), selection: range() });
+  // What the matrix's tracks can be: [key, name].
+  function sourcesNow() {
+    const out = [['master', 'Master'], ['stems', 'All individual tracks']];
+    for (const t of ui.tracks) out.push([`track:${t.lane}`, t.name]);
+    L.returnsOf(song.room).forEach((r, i) => out.push([`track:${L.RETURN_LANE + i}`, `${L.RETURN_KEYS[i]} ${r.name}`]));
+    return out;
+  }
+  function ticks(box, cls, items, on) {
+    $(box).replaceChildren(...items.map(([key, name]) => {
+      const l = document.createElement('label');
+      l.className = 'check';
+      const i = document.createElement('input');
+      i.type = 'checkbox';
+      i.className = cls;
+      i.dataset.key = key;
+      i.checked = on.includes(key);
+      i.onchange = countMatrix;
+      l.append(i, ` ${name}`);
+      return l;
+    }));
+  }
+  function fillMatrix() {
+    const m = L.renderMatrixOf(song.room);
+    $('export-matrix').checked = m.on;
+    ticks('export-mx-ranges', 'mx-range', rangesNow().map((r) => [r.key, r.name]), m.ranges);
+    ticks('export-mx-sources', 'mx-source', sourcesNow(), m.sources);
+    if (m.on) $('export-name').value = m.pattern;
+  }
+  const picked = (cls) => [...$('export-box').querySelectorAll(`input.${cls}:checked`)].map((i) => i.dataset.key);
+  // The ticked tracks as files: { master (whether the master is one), list: [{ lane, name, kind }] }.
+  function matrixSources(keys) {
+    const used = ui.clips.map((c) => c.lane), rets = L.returnsOf(song.room);
+    const list = [], seen = new Set();
+    for (const k of keys) {
+      if (k === 'master') continue;
+      for (const s of stemList(ui.tracks, rets, used, k === 'stems' ? 'all' : k)) if (!seen.has(s.lane)) { seen.add(s.lane); list.push(s); }
+    }
+    return { master: keys.includes('master'), list };
+  }
+  function countMatrix() {
+    const r = picked('mx-range').length, src = matrixSources(picked('mx-source'));
+    const n = r * ((src.master ? 1 : 0) + src.list.length);
+    $('export-mx-count').textContent = n ? `${n} file${n === 1 ? '' : 's'}: ${r} range${r === 1 ? '' : 's'} × ${n / r} track${n / r === 1 ? '' : 's'}` : 'Tick at least one range and one track';
+  }
 
   function open() {
     fillTracks();
+    fillMatrix();
     const l = song.loop();
     const sel = range();
     $('export-range').querySelector('[value=loop]').disabled = !(l.end > l.start);
@@ -63,10 +134,7 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     if (kind === 'loop') return [l.start, l.end, 'Loop'];
     const sel = range();
     if (kind === 'selection' && sel) return [sel.start, sel.end, 'Selection'];
-    // The whole song keeps 3 s after the last clip when anything is sent to a return, or a
-    // reverb, delay or plug-in may ring on; an instrument 1 s.
-    const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) || ui.tracks.some((t) => t.plugins.length || L.flatDevices(t.devices).some((d) => d.on && ['reverb', 'delay'].includes(d.kind))) ? 3 : ui.tracks.some((t) => t.instrument) ? 1 : 0;
-    return [0, L.endOf(ui.clips) + tail, 'Song'];
+    return [0, songEnd(), 'Song'];
   }
 
   const title = () => (song.room?.title || 'Untitled').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Untitled';
@@ -90,14 +158,16 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     return name;
   }
 
-  // Runs the worker once: resolves with its 'done' message.
+  // Runs the worker once: resolves with its 'done' message. `scale` maps its progress (0..1)
+  // onto the bar (a matrix's range is a part of it).
+  let scale = (p) => p;
   function work(msg, transfer = []) {
     return new Promise((resolve, reject) => {
       const worker = new Worker(new URL('./export-worker.js', import.meta.url), { type: 'module' });
       exporting = worker;
       worker.onmessage = (e) => {
         const m = e.data;
-        if (m.type === 'progress') setProgress(m.p);
+        if (m.type === 'progress') setProgress(scale(m.p));
         else if (m.type === 'error') { worker.terminate(); reject(new Error(m.message)); }
         else if (m.type === 'done') { worker.terminate(); resolve(m); }
       };
@@ -110,13 +180,17 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     const [kind, bits] = $('export-format').value.split('-');
     const format = { kind, bits: Number(bits) };
     const [start, end, rangeName] = span();
-    if (!(end > start)) return toast('Nothing to export yet');
+    if (!(end > start) && !matrixOn()) return toast('Nothing to export yet');
     const choice = tracksChoice.value;
+    const mx = matrixOn();
+    if (!mx && L.renderMatrixOf(song.room).on) { L.setRenderMatrix(song.world, song.roomId, { ...L.renderMatrixOf(song.room), on: false }); song.dirty = true; }
     $('export-go').disabled = true;
     progressBar().hidden = false;
     setProgress(0);
+    scale = (p) => p;
     try {
-      if (choice === 'master') await runMaster(format, start, end);
+      if (mx) await runMatrix(format);
+      else if (choice === 'master') await runMaster(format, start, end);
       else await runStems(format, start, end, rangeName, choice);
     } catch (err) {
       if (exporting) toast(`Export failed: ${err.message}`);
@@ -126,10 +200,15 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     }
   }
 
-  async function runMaster(format, start, end) {
+  // The master's loudness target from the dialog.
+  function targetOf() {
     const loudness = $('export-loudness').value;
     const normalise = $('export-normalise').checked;
-    const target = loudness === 'none' ? (normalise ? { kind: 'peak' } : { kind: 'none' }) : loudness === 'peak' ? { kind: 'peak' } : { kind: 'lufs', lufs: Number(loudness), truePeak: -1 };
+    return loudness === 'none' ? (normalise ? { kind: 'peak' } : { kind: 'none' }) : loudness === 'peak' ? { kind: 'peak' } : { kind: 'lufs', lufs: Number(loudness), truePeak: -1 };
+  }
+
+  async function runMaster(format, start, end) {
+    const target = targetOf();
     const draft = $('export-draft').checked;
     const job = await song.renderJob(start, end);
     let m;
@@ -212,8 +291,93 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     return out;
   }
 
+  // The matrix: every ticked range × every ticked track, a range at a time (one pass each
+  // when it can), then all the files at once.
+  async function runMatrix(format) {
+    const keys = { ranges: picked('mx-range'), sources: picked('mx-source') };
+    let pattern = $('export-name').value.trim() || '{song} {range} {track}';
+    L.setRenderMatrix(song.world, song.roomId, { on: true, ...keys, pattern });
+    song.dirty = true;
+    const ranges = rangesNow().filter((r) => keys.ranges.includes(r.key) && r.end > r.start);
+    const src = matrixSources(keys.sources);
+    const per = (src.master ? 1 : 0) + src.list.length;
+    if (!ranges.length || !per) throw new Error('tick at least one range and one track with something on it');
+    // Every file its own name: the range and the track join the pattern when it leaves them out.
+    if (ranges.length > 1 && !pattern.includes('{range}')) pattern += ' {range}';
+    if (per > 1 && !/\{(track|n)\}/.test(pattern)) pattern += ' {track}';
+    const ext = format.kind;
+    const withFx = $('export-fx').checked, normalise = $('export-normalise').checked, target = targetOf();
+    const taken = new Set();
+    const unique = (name) => {
+      let n = name, k = 2;
+      while (taken.has(n.toLowerCase())) n = name.replace(/(\.[a-z0-9]+)$/i, ` ${k++}$1`);
+      taken.add(n.toLowerCase());
+      return n;
+    };
+    const files = [];
+    exporting = {};
+    for (let ri = 0; ri < ranges.length; ri++) {
+      const r = ranges[ri];
+      scale = (p) => (ri + p) / ranges.length;
+      const sources = [...(src.master ? [{ lane: 'master', name: 'Master' }] : []), ...src.list];
+      const names = sources.map((s, i) => unique(stemName(pattern, { song: title(), track: s.name, n: i + 1, range: r.name }, ext)));
+      const job = await song.renderJob(r.start, r.end);
+      const out = engine.native
+        ? await nativeRange(job, src, format, { withFx, normalise, target }, names)
+        : (await work({ wasm: engine.wasm, job, format, target, stems: { lanes: src.list.map((s) => s.lane), withFx, normalise, master: src.master } }, job.samples.flatMap((x) => [x.left.buffer, x.right.buffer]))).files.map((f, i) => ({ ...f, name: names[i] }));
+      if (!exporting) return; // cancelled
+      files.push(...out.map((f) => ({ ...f, range: r.name })));
+    }
+    const sizes = files.map((f) => ({ name: f.name, range: f.range, bytes: f.bytes.byteLength, peak: f.peak }));
+    let where;
+    if (!engine.native && $('export-zip').checked && files.length > 1) {
+      const z = zip(files.map((f) => ({ name: f.name, bytes: f.bytes })));
+      const zipName = stemName('{song} renders', { song: title() }, 'zip');
+      where = [await deliver(zipName, z, 'application/zip')];
+      window.ripple.lastExport = { matrix: true, files: sizes, zip: zipName, bytes: z.byteLength };
+    } else {
+      where = [];
+      for (const f of files) where.push(await deliver(f.name, f.bytes, f.mime));
+      window.ripple.lastExport = { matrix: true, files: sizes, paths: where };
+    }
+    toast(`Exported ${files.length} file${files.length > 1 ? 's' : ''} (${ranges.length} range${ranges.length > 1 ? 's' : ''} × ${per} track${per > 1 ? 's' : ''})${engine.native ? ' into the song\'s Exports folder' : ''}: ${where.join(', ')}`);
+  }
+
+  // One range of the matrix through the desktop engine: the master (if ticked) and the stems.
+  // Without the return and master effects and without a LUFS target, all in one pass (the
+  // stems tapped while the master renders); else the master on its own (its passes run in the
+  // app) and the stems as nativeStems does. Files in the order of `names` (the master first).
+  async function nativeRange(job, src, format, { withFx, normalise, target }, names) {
+    const messages = await song.offlineMessages();
+    const frames = job.end - job.start;
+    const lanes = src.list.map((s) => s.lane);
+    const out = [];
+    const encode = async (rendered, name, norm, t = { kind: norm ? 'peak' : 'none' }) => {
+      const m = await work({ format, target: t, rendered: { ...rendered, normalise: norm } }, []);
+      out.push({ name, bytes: m.bytes, mime: m.mime, peak: m.peak });
+      exporting = {};
+    };
+    let stemNames = names;
+    if (src.master) {
+      stemNames = names.slice(1);
+      if (target.kind === 'lufs' || withFx || !lanes.length) {
+        rendering = toTargetNative(engine, messages, job, target, setProgress);
+        const r = await rendering.finally(() => { rendering = null; });
+        await encode(r, names[0], false, target);
+      } else {
+        rendering = engine.renderKeep(soloMessages(messages), job.start, frames, setProgress, lanes);
+        await rendering.finally(() => { rendering = null; });
+        await encode(await engine.rendered(), names[0], target.kind === 'peak' || normalise);
+        for (let i = 0; i < lanes.length; i++) await encode(await engine.stem(i), stemNames[i], normalise);
+        return out;
+      }
+    }
+    if (lanes.length) out.push(...(await nativeStems(job, src.list, format, withFx, normalise, stemNames)));
+    return out;
+  }
+
   $('export-go').onclick = run;
   $('export-cancel').onclick = close;
   $('export-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') close(); if (e.key === 'Enter' && !$('export-go').disabled && e.target.tagName !== 'INPUT') run(); });
-  return { open, close };
+  return { open, close, deliver: (name, bytes, mime) => deliver(name, bytes, mime) };
 }

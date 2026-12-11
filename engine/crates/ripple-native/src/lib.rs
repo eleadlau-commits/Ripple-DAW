@@ -53,50 +53,66 @@ pub fn render(engine: &mut Engine, frames: u64, progress: impl FnMut(f32)) -> (V
     let total = frames as usize;
     let mut left = vec![0.0f32; total];
     let mut right = vec![0.0f32; total];
-    render_blocks(engine, frames, progress, |at, l, r, _| {
-        left[at..at + l.len()].copy_from_slice(l);
-        right[at..at + r.len()].copy_from_slice(r);
+    render_blocks(engine, frames, progress, |part, at, l, r| {
+        if part.is_none() {
+            left[at..at + l.len()].copy_from_slice(l);
+            right[at..at + r.len()].copy_from_slice(r);
+        }
     });
     (left, right)
 }
 
-/// [`render`]'s loop: each block goes to `sink(first frame, left, right)`.
+/// Where a block of `n` frames rendered from frame `a` lands in an export of `total` frames
+/// that is `lag` frames late: (the first frame of the block to keep, where it goes, how many);
+/// none when all of it falls before the export's start or after its end.
+pub fn lined_up(a: usize, n: usize, lag: usize, total: usize) -> Option<(usize, usize, usize)> {
+    let from = lag.saturating_sub(a).min(n);
+    let at = (a + from).checked_sub(lag)?;
+    let len = (n - from).min(total.saturating_sub(at));
+    (len > 0).then_some((from, at, len))
+}
+
+/// [`render`]'s loop: the master's blocks go to `sink(None, first frame, left, right)`, each
+/// tapped stem's to `sink(Some(i), ...)`. The plug-ins' and devices' delays, compensated, make
+/// the song that late at the master ([`Engine::render_latency`]) and at each stem
+/// ([`Engine::tap_latency`]): the engine renders that much longer and each output skips its
+/// own lead, so every one starts on the timeline's frame (export delay compensation).
 pub(crate) fn render_blocks(
     engine: &mut Engine,
     frames: u64,
     mut progress: impl FnMut(f32),
-    mut sink: impl FnMut(usize, &[f32], &[f32], Option<&ripple_engine::Taps>),
+    mut sink: impl FnMut(Option<usize>, usize, &[f32], &[f32]),
 ) {
     // Denormals flushed on this thread too, as on the audio thread (put back afterwards).
     let _flush = audio::FlushDenormals::new();
     let total = frames as usize;
     let (mut sl, mut sr) = (vec![0.0f32; RENDER_BLOCK], vec![0.0f32; RENDER_BLOCK]);
-    // The plug-ins' delays, compensated, make the whole song that late: render it and throw it
-    // away, so the export starts on its first frame. (The first block is one frame, so the
-    // faders start at full level.)
-    let mut skip = engine.latency() as usize;
-    if skip > 0 {
-        engine.process(&mut sl[..1], &mut sr[..1]);
-        skip -= 1;
-        while skip > 0 {
-            let n = skip.min(RENDER_BLOCK);
-            engine.process(&mut sl[..n], &mut sr[..n]);
-            skip -= n;
-        }
-    }
-    let first = if engine.latency() > 0 {
-        RENDER_BLOCK
-    } else {
-        1
-    };
-    let mut done = 0;
-    while done < total {
-        let n = if done == 0 { first } else { RENDER_BLOCK }.min(total - done);
+    let lag = engine.render_latency() as usize;
+    let tap_lags: Vec<usize> = engine.taps().map_or(Vec::new(), |t| {
+        (0..t.len())
+            .map(|i| engine.tap_latency(t.lane(i)) as usize)
+            .collect()
+    });
+    let end = total + tap_lags.iter().copied().fold(lag, usize::max);
+    let mut a = 0;
+    while a < end {
+        // The first block is one frame, so the faders start at full level.
+        let n = if a == 0 { 1 } else { RENDER_BLOCK }.min(end - a);
         engine.process(&mut sl[..n], &mut sr[..n]);
-        sink(done, &sl[..n], &sr[..n], engine.taps());
-        done += n;
-        if done % (RENDER_BLOCK * 512) < RENDER_BLOCK {
-            progress(done as f32 / total as f32);
+        if let Some((from, at, len)) = lined_up(a, n, lag, total) {
+            sink(None, at, &sl[from..from + len], &sr[from..from + len]);
+        }
+        if let Some(taps) = engine.taps() {
+            for (i, &tl) in tap_lags.iter().enumerate() {
+                if let Some((from, at, len)) = lined_up(a, n, tl, total) {
+                    let (l, r) = (taps.channel(i, 0), taps.channel(i, 1));
+                    sink(Some(i), at, &l[from..from + len], &r[from..from + len]);
+                }
+            }
+        }
+        a += n;
+        if a % (RENDER_BLOCK * 512) < RENDER_BLOCK {
+            progress(a as f32 / end as f32);
         }
     }
     progress(1.0);

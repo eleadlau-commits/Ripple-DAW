@@ -95,6 +95,12 @@
       <option value="mp3-192">MP3, 192 kbps</option>
     </select>
   </label>
+  <label class="check" title="Several ranges (the song, the loop, the selection, each section) times several tracks (the master, every track, groups, returns), every file in one go; kept with the song"><input id="export-matrix" type="checkbox"> Render matrix: ranges × tracks in one go</label>
+  <div id="export-mx" class="mx" hidden>
+    <fieldset><legend>Ranges</legend><div id="export-mx-ranges"></div></fieldset>
+    <fieldset><legend>Tracks</legend><div id="export-mx-sources"></div></fieldset>
+    <p id="export-mx-count" class="hint"></p>
+  </div>
   <label>Rendered track
     <select id="export-track" title="The master; every track, group and return as its own file (stems); the selected tracks; or one track"></select>
   </label>
@@ -108,7 +114,7 @@
   <div id="export-stem-opts" hidden>
     <label class="check"><input id="export-fx" type="checkbox"> Include return and master effects (each stem soloed through them)</label>
     <label>File names
-      <input id="export-name" spellcheck="false" autocomplete="off" title="{song}, {track}, {n} (its number), {range}, {date}">
+      <input id="export-name" spellcheck="false" autocomplete="off" title="{song}, {track}, {n} (its number), {range} (Song, Loop, Selection or the section's name), {date}">
     </label>
     <label class="check"><input id="export-zip" type="checkbox" checked> One .zip with every stem</label>
   </div>
@@ -145,7 +151,8 @@
 <aside id="info" class="info" aria-label="Info View (Shift+?)" hidden></aside>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <input id="open-file" type="file" accept=".ripple,.briktion,application/json" hidden>
-<input id="add-file" type="file" accept="audio/*" multiple hidden>
+<input id="add-file" type="file" accept="audio/*,.mid,.midi,audio/midi" multiple hidden>
+<input id="midi-file" type="file" accept=".mid,.midi,.smf,.kar,.rmi,audio/midi" hidden>
 <script type="module" src="lite/app.js"></script>
 </body>
 </html>

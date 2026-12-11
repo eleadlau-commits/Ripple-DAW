@@ -499,19 +499,21 @@ const FPM: f64 = crate::SAMPLE_RATE as f64 * 60.0;
 /// `bpm` and changes by `k` bpm a beat (0: steady). A ramp's time is the integral of 60/bpm:
 /// (60/k)·ln(bpm(x)/bpm).
 pub fn ramp_frames(bpm: f64, k: f64, x: f64) -> f64 {
-    if k.abs() < 1e-9 {
+    if k.abs() < 1e-12 {
         return x * FPM / bpm;
     }
-    let to = (bpm + k * x).max(1e-6);
-    FPM / k * (to / bpm).ln()
+    // ln(1 + kx/bpm) by ln_1p: exact for gentle ramps too, where ln of a number next to 1
+    // would lose the digits that matter (the tempo floored just above 0, as before).
+    let r = (k * x / bpm).max(1e-6 / bpm - 1.0);
+    FPM / k * r.ln_1p()
 }
 
 /// The inverse of [`ramp_frames`]: beats into the stretch after `f` frames.
 pub fn ramp_beats(bpm: f64, k: f64, f: f64) -> f64 {
-    if k.abs() < 1e-9 {
+    if k.abs() < 1e-12 {
         return f * bpm / FPM;
     }
-    bpm / k * ((k * f / FPM).exp() - 1.0)
+    bpm / k * (k * f / FPM).exp_m1()
 }
 
 /// One stretch of a tempo map: from `beat` (quarter notes from bar one), which falls on
