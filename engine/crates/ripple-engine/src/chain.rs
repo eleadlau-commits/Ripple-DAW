@@ -20,6 +20,7 @@ use crate::devices::{Utility, UtilitySettings};
 use crate::effects::{self, AutoFilter, Chorus, DelayFx, Effect, Multiband, Phaser, ReverbFx};
 use crate::fx::{CompSettings, Compressor, Eq, EqSettings};
 use crate::fx2;
+use crate::fx3;
 use crate::inserts::{Eq8, Glue, InsertLimiter, Redux};
 use crate::midifx::{FxClock, MidiFx, MidiFxSettings};
 pub use crate::routing::SIDECHAINS;
@@ -169,7 +170,8 @@ impl std::fmt::Debug for KindInfo {
 }
 
 /// Every kind, by code. Codes 1..15 are the built-in devices' [`crate::devices::Device`] codes;
-/// 16..21 are effects round two ([`crate::fx2`]), 22..31 are free for new audio effects,
+/// 16..21 are effects round two ([`crate::fx2`]), 22..29 effects round three ([`crate::fx3`]),
+/// 30 and 31 are free for new audio effects,
 /// 32..47 are MIDI effects, 64 the Audio Effect Rack.
 pub const KINDS: &[KindInfo] = &[
     KindInfo {
@@ -326,6 +328,63 @@ pub const KINDS: &[KindInfo] = &[
         floats: fx2::HYBRID_N,
         role: Role::Audio,
         make: |_| Box::<fx2::HybridUnit>::default(),
+    },
+    // Effects round three (crate::fx3), codes 22..29.
+    KindInfo {
+        code: fx3::AUTO_PAN,
+        name: "autoPan",
+        floats: fx3::AUTO_PAN_N,
+        role: Role::Audio,
+        make: |_| Box::<fx3::AutoPanUnit>::default(),
+    },
+    KindInfo {
+        code: fx3::BEAT_REPEAT,
+        name: "beatRepeat",
+        floats: fx3::BEAT_REPEAT_N,
+        role: Role::Audio,
+        make: |_| fx3::beat_repeat_unit(),
+    },
+    KindInfo {
+        code: fx3::GRAIN_DELAY,
+        name: "grainDelay",
+        floats: fx3::GRAIN_DELAY_N,
+        role: Role::Audio,
+        make: |_| fx3::grain_delay_unit(),
+    },
+    KindInfo {
+        code: fx3::AMP,
+        name: "amp",
+        floats: fx3::AMP_N,
+        role: Role::Audio,
+        make: |_| Box::<fx3::AmpUnit>::default(),
+    },
+    KindInfo {
+        code: fx3::CABINET,
+        name: "cabinet",
+        floats: fx3::CABINET_N,
+        role: Role::Audio,
+        make: |_| Box::<fx3::CabinetUnit>::default(),
+    },
+    KindInfo {
+        code: fx3::CORPUS,
+        name: "corpus",
+        floats: fx3::CORPUS_N,
+        role: Role::Audio,
+        make: |_| Box::<fx3::CorpusUnit>::default(),
+    },
+    KindInfo {
+        code: fx3::SPECTRAL_RESONATOR,
+        name: "spectralResonator",
+        floats: fx3::SPECTRAL_RESONATOR_N,
+        role: Role::Audio,
+        make: |_| fx3::spectral_resonator_unit(),
+    },
+    KindInfo {
+        code: fx3::SPECTRAL_TIME,
+        name: "spectralTime",
+        floats: fx3::SPECTRAL_TIME_N,
+        role: Role::Audio,
+        make: |_| fx3::spectral_time_unit(),
     },
     KindInfo {
         code: 32,

@@ -527,6 +527,51 @@ const shot = process.argv[3];
       await page.click(`#devices .device.${cls} .dev-remove`);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
     }
+    // Round three (free-chain kinds, devices3.js cards): each comes in from "+" with its card and
+    // picture, on and last; set to be heard it changes the level; then it goes again.
+    const hard3 = {
+      autoPan: { amount: 1, sync: false, rate: 0.01, offset: 270, phase: 0 },
+      beatRepeat: { interval: 0.25, offset: 0, grid: 0.125, gate: 1, mixMode: 'gate', volume: -24 },
+      grainDelay: { mix: 1, time: 2000, feedback: 0 },
+      amp: { model: 'heavy', gain: 1, output: -24 },
+      cabinet: { speaker: '4x12', output: -18 },
+      corpus: { mix: 1, gain: -24 },
+      spectralResonator: { mix: 1, pitch: 30, harmonics: 1, decay: 10, sharpness: 1 },
+      spectralTime: { mix: 1, delayMix: 1, time: 2000, feedback: 0 },
+    };
+    for (const key of Object.keys(hard3)) {
+      const cls = key.toLowerCase();
+      await page.click('#devices .add-device-btn');
+      await page.click(`#devices .add-device-menu [data-add="${key}"]`);
+      await page.waitForSelector(`#devices .device.${cls} canvas.fx-scope`);
+      const id = await page.evaluate((k) => { const d = ripple.song.tracks()[0].devices.at(-1); return d.kind === k && d.on ? d.id : null; }, key);
+      assert.ok(id, `${key} on, last`);
+      await page.evaluate(async ([i, x]) => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Device', (w, r) => L.setDevice(w, r, 0, i, x));
+      }, [id, hard3[key]]);
+      const level = await levelOf();
+      const change = 20 * Math.log10(Math.max(level, 1e-6) / plain);
+      assert.ok(Math.abs(change) > 3, `${key} changes the level: ${plain} → ${level}`);
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${key}.png`) });
+      await page.click(`#devices .device.${cls} .dev-remove`);
+      await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
+    }
+    // Beat Repeat's Repeat is held: on while pressed, off when let go (and never saved on).
+    {
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="beatRepeat"]');
+      await page.waitForSelector('#devices .device.beatrepeat [data-hold="repeat"]');
+      const b = await page.locator('#devices .device.beatrepeat [data-hold="repeat"]').boundingBox();
+      await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+      await page.mouse.down();
+      assert.ok(await page.evaluate(() => document.querySelector('#devices .device.beatrepeat [data-hold="repeat"]').classList.contains('on')));
+      await page.mouse.up();
+      assert.ok(!(await page.evaluate(() => document.querySelector('#devices .device.beatrepeat [data-hold="repeat"]').classList.contains('on'))));
+      assert.equal(await page.evaluate(() => ripple.song.tracks()[0].devices.at(-1).repeat), false);
+      await page.click('#devices .device.beatrepeat .dev-remove');
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'beatRepeat'));
+    }
     // A Vocoder's carrier track is its own sidechain: pick track 2 on its card, and the track's
     // routes key it while the Vocoder names that sidechain in its numbers.
     {

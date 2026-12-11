@@ -136,3 +136,22 @@ test('an Instrument Rack preset keeps its chains and samples, loads as what a tr
   assert.equal(top.chains[1].key.lo, 60);
   assert.equal(KIND_NAMES.instrumentRack, 'Instrument Rack');
 });
+
+test('round three factory presets: each new effect has some, and each loads as a device of its own', async () => {
+  const { FACTORY_FX3 } = await import('./presets.js');
+  const kinds = [...new Set(FACTORY_FX3.map((p) => p.kind))];
+  assert.deepEqual(kinds, ['autoPan', 'beatRepeat', 'grainDelay', 'amp', 'cabinet', 'corpus', 'spectralResonator', 'spectralTime']);
+  let w = null;
+  for (const [i, p] of FACTORY_FX3.entries()) {
+    // A fresh song every 16 (a track holds 32 devices).
+    if (i % 16 === 0) w = world();
+    assert.deepEqual(decodePreset(encodePreset(p)), p, p.name);
+    const before = L.tracksOf(w, 'r1')[1].devices.length;
+    const t = applyPreset(w, 'r1', 1, p);
+    assert.equal(t.devices.length, before + 1, p.name);
+    const { id, kind, ...settings } = t.devices.at(-1);
+    assert.equal(kind, p.kind, p.name);
+    assert.deepEqual(settings, p.settings, p.name);
+  }
+  assert.equal(KIND_NAMES.spectralTime, 'Spectral Time');
+});

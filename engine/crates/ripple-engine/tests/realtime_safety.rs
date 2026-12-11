@@ -2091,5 +2091,257 @@ fn racks_never_allocate() {
     assert!(loud > 0.01, "the racks played");
     assert_eq!(total, 0, "racks touched the allocator {total} times");
     assert!(ctl.status().refused() > 0);
+}
+
+/// Effects round three (`ripple_engine::fx3`, codes 22..29) in free chains: made fresh, moved
+/// by new settings and automation every few blocks, Beat Repeat's Repeat and Spectral Time's
+/// freeze held and let go, the transport starting and stopping, blocks of odd sizes: never an
+/// allocation or a free inside `process`.
+#[test]
+fn effects_round_three_never_allocate() {
+    use ripple_engine::amp::{AmpModel, AmpSettings, CabinetSettings, MicPosition, Speaker};
+    use ripple_engine::autopan::AutoPanSettings;
+    use ripple_engine::beatrepeat::{BeatRepeatSettings, RepeatMix};
+    use ripple_engine::chain::{DeviceParams, Order};
+    use ripple_engine::corpus::{Body, CorpusSettings};
+    use ripple_engine::effects::Shape;
+    use ripple_engine::fx3;
+    use ripple_engine::graindelay::GrainDelaySettings;
+    use ripple_engine::spectral::{SpectralResonatorSettings, SpectralTimeSettings};
+
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 2,
+        clips_per_track: 2,
+        queue: 512,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+    });
+    let frames = 48_000;
+    let sample = Arc::new(Sample::new(
+        (0..frames)
+            .map(|i| ((i * 31) % 97) as f32 / 97.0 - 0.5)
+            .collect(),
+        (0..frames)
+            .map(|i| ((i * 17) % 89) as f32 / 89.0 - 0.5)
+            .collect(),
+    ));
+    for track in 0..2 {
+        ctl.send(Command::AddClip {
+            track,
+            clip: Clip::whole(1, 0, sample.clone()),
+        })
+        .unwrap();
+    }
+    let settings = |round: u32| -> [(u16, Vec<f32>); 8] {
+        let on = round % 11 != 5;
+        let x = (round % 10) as f32 / 10.0;
+        [
+            (
+                fx3::AUTO_PAN,
+                AutoPanSettings {
+                    on,
+                    amount: x,
+                    shape: Shape::from_index(round % 6),
+                    sync: round.is_multiple_of(2),
+                    rate: 0.1 + 20.0 * x,
+                    phase: 360.0 * x,
+                    push: x,
+                    invert: round.is_multiple_of(3),
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                fx3::BEAT_REPEAT,
+                BeatRepeatSettings {
+                    on,
+                    interval: [0.25, 1.0, 4.0][(round % 3) as usize],
+                    offset: (round % 16) as f32,
+                    grid: [0.125, 0.25, 1.0, 4.0][(round % 4) as usize],
+                    variation: 10.0 * x,
+                    auto: round % 2 == 1,
+                    chance: x,
+                    gate: 1.0 + (round % 64) as f32,
+                    pitch: -48.0 * x,
+                    pitch_decay: x,
+                    filter: round.is_multiple_of(2),
+                    decay: x,
+                    mix: [RepeatMix::Mix, RepeatMix::Insert, RepeatMix::Gate][(round % 3) as usize],
+                    repeat: round % 13 < 3,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                fx3::GRAIN_DELAY,
+                GrainDelaySettings {
+                    on,
+                    sync: round.is_multiple_of(2),
+                    beats: 0.125 + 1.8 * x,
+                    ms: 1.0 + 1999.0 * x,
+                    freq: 1.0 + 149.0 * x,
+                    pitch: -36.0 + 48.0 * x,
+                    random: x,
+                    spray: 500.0 * x,
+                    feedback: 0.95 * x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                fx3::AMP,
+                AmpSettings {
+                    on,
+                    model: AmpModel::from_index(round % 7),
+                    gain: x,
+                    bass: 1.0 - x,
+                    treble: x,
+                    volume: x,
+                    mix: x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                fx3::CABINET,
+                CabinetSettings {
+                    on,
+                    speaker: Speaker::ALL[(round % 5) as usize],
+                    condenser: round.is_multiple_of(2),
+                    position: [
+                        MicPosition::NearOnAxis,
+                        MicPosition::NearOffAxis,
+                        MicPosition::Far,
+                    ][(round % 3) as usize],
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                fx3::CORPUS,
+                CorpusSettings {
+                    on,
+                    body: Body::from_index(round % 7),
+                    freq: 40.0 + 3000.0 * x,
+                    decay: x,
+                    ratio: x,
+                    inharmonic: 2.0 * x - 1.0,
+                    filter_width: 0.5 + 9.5 * x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                fx3::SPECTRAL_RESONATOR,
+                SpectralResonatorSettings {
+                    on,
+                    pitch: 24.0 + 84.0 * x,
+                    harmonics: 1.0 + 63.0 * x,
+                    unison: 1.0 + (round % 4) as f32,
+                    shift: 48.0 * x - 24.0,
+                    stretch: 2.0 * x - 1.0,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                fx3::SPECTRAL_TIME,
+                SpectralTimeSettings {
+                    on,
+                    freeze: round % 7 < 3,
+                    retrigger: round.is_multiple_of(2),
+                    freeze_beats: 0.25,
+                    delay: !round.is_multiple_of(5),
+                    sync: round.is_multiple_of(3),
+                    ms: 20.0 + 1980.0 * x,
+                    feedback: 0.95 * x,
+                    tilt: 2.0 * x - 1.0,
+                    spray: x,
+                    mask: 2.0 * x - 1.0,
+                    shift: 2000.0 * x - 1000.0,
+                    stereo: x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+        ]
+    };
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut total = 0;
+    for round in 0..600u32 {
+        if round.is_multiple_of(3) {
+            let fresh = round.is_multiple_of(60);
+            for (track, offset) in [(0usize, 0usize), (1, 4)] {
+                for (i, (code, v)) in settings(round + track as u32).iter().enumerate() {
+                    // Track 0 holds all eight; track 1 the second half, twice.
+                    if track == 1 && i < 4 {
+                        continue;
+                    }
+                    let slot = i + offset;
+                    if fresh {
+                        let device = ctl.device(*code, true, v);
+                        ctl.send(Command::SetDevice {
+                            track,
+                            slot,
+                            device,
+                        })
+                        .unwrap();
+                    } else {
+                        ctl.send(Command::SetDeviceParams {
+                            track,
+                            slot,
+                            params: Box::new(DeviceParams::new(round % 9 != 4, v)),
+                        })
+                        .unwrap();
+                    }
+                }
+            }
+            if fresh {
+                ctl.send(Command::SetDeviceOrder {
+                    track: 0,
+                    order: Order::new(&[7, 6, 5, 4, 3, 2, 1, 0]),
+                })
+                .unwrap();
+                ctl.send(Command::SetDeviceOrder {
+                    track: 1,
+                    order: Order::new(&[8, 9, 10, 11]),
+                })
+                .unwrap();
+                // Automation moves the Corpus's tuning and the Spectral Resonator's pitch.
+                for (slot, index) in [(5, 2), (6, 1)] {
+                    ctl.send(Command::SetAutomation {
+                        track: 0,
+                        param: Param::Unit { slot, index },
+                        envelope: Some(Arc::new(Envelope::new(vec![(0, 0.0), (24_000, 1.0)]))),
+                    })
+                    .unwrap();
+                }
+            }
+        }
+        if round % 50 == 10 {
+            ctl.send(Command::Play).unwrap();
+        }
+        if round % 50 == 45 {
+            ctl.send(Command::Stop).unwrap();
+        }
+        let n = [128, 64, 512, 1, 333][round as usize % 5];
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        ctl.collect();
+    }
+    assert_eq!(total, 0, "process touched the allocator {total} times");
     assert_eq!(ctl.status().leaked(), 0);
 }

@@ -323,3 +323,23 @@ fn best_of(n: usize, mut run: impl FnMut() -> bench::Report) -> bench::Report {
         .min_by(|a, b| a.load().total_cmp(&b.load()))
         .expect("at least one run")
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn sixteen_tracks_of_each_round_three_effect_leave_headroom() {
+    let _turn = turn();
+    // 16 tracks of each effects-round-three device (bench::fx3_rows). The heaviest, Spectral
+    // Time with its delay sprayed, takes about a tenth of a fast desktop core here.
+    for (which, (name, _, _)) in bench::fx3_rows().iter().enumerate() {
+        let r = best_of(3, || bench::run_fx3(16, 128, 600, which));
+        println!("{name}: load {:.1}%", r.load() * 100.0);
+        assert!(
+            r.load() < 0.6,
+            "16 tracks of {name} use {:.1}% of the audio thread",
+            r.load() * 100.0
+        );
+    }
+}

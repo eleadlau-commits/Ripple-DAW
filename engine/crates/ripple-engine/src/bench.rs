@@ -2329,3 +2329,178 @@ fn mix_with_sends(tracks: usize, block: usize, seed: u32) -> (Engine, crate::Con
     }
     (engine, ctl)
 }
+
+// ---- Effects round three (crate::fx3) ----
+
+/// What [`run_fx3`] puts on every track, by `which`, with its kind and numbers.
+pub fn fx3_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
+    use crate::fx3;
+    vec![
+        (
+            "Auto Pan (synced square, pushed)",
+            fx3::AUTO_PAN,
+            crate::autopan::AutoPanSettings {
+                on: true,
+                amount: 1.0,
+                shape: crate::effects::Shape::Square,
+                push: 0.5,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Beat Repeat (every beat, 1/16 grid, variation, pitch decay, filter)",
+            fx3::BEAT_REPEAT,
+            crate::beatrepeat::BeatRepeatSettings {
+                on: true,
+                interval: 1.0,
+                offset: 0.0,
+                gate: 4.0,
+                variation: 5.0,
+                auto: true,
+                pitch: -5.0,
+                pitch_decay: 0.5,
+                filter: true,
+                decay: 0.2,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Grain Delay (60 Hz grains, spray, random pitch, feedback)",
+            fx3::GRAIN_DELAY,
+            crate::graindelay::GrainDelaySettings {
+                on: true,
+                pitch: 7.0,
+                random: 0.3,
+                spray: 50.0,
+                feedback: 0.5,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Amp (Heavy: three stages, tone stack, power stage)",
+            fx3::AMP,
+            crate::amp::AmpSettings {
+                on: true,
+                model: crate::amp::AmpModel::Heavy,
+                gain: 0.8,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Cabinet (4x12, far: nine sections and the room)",
+            fx3::CABINET,
+            crate::amp::CabinetSettings {
+                on: true,
+                speaker: crate::amp::Speaker::FourByTwelve,
+                position: crate::amp::MicPosition::Far,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Corpus (plate, 24 modes, filtered input)",
+            fx3::CORPUS,
+            crate::corpus::CorpusSettings {
+                on: true,
+                body: crate::corpus::Body::Plate,
+                freq: 110.0,
+                filter_width: 3.0,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Spectral Resonator (24 partials, unison 4)",
+            fx3::SPECTRAL_RESONATOR,
+            crate::spectral::SpectralResonatorSettings {
+                on: true,
+                unison: 4.0,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+        (
+            "Spectral Time (frozen, delay with feedback, tilt, spray, shift)",
+            fx3::SPECTRAL_TIME,
+            crate::spectral::SpectralTimeSettings {
+                on: true,
+                freeze: true,
+                retrigger: true,
+                tilt: 0.5,
+                spray: 0.5,
+                shift: 50.0,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+        ),
+    ]
+}
+
+/// One round-three effect (`which` indexes [`fx3_rows`]) on every track over noise, in its
+/// free chain.
+pub fn run_fx3(tracks: usize, block: usize, blocks: usize, which: usize) -> Report {
+    let (_, code, effect) = fx3_rows().swap_remove(which);
+    run_device(tracks, block, blocks, code, &effect)
+}
+
+/// A device of kind `code` with numbers `effect` on every track over noise, in its free chain.
+pub fn run_device(tracks: usize, block: usize, blocks: usize, code: u16, effect: &[f32]) -> Report {
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 8 + 16,
+        record_buffer: 4096,
+        max_latency: 4096,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let frames = SAMPLE_RATE as usize * 10;
+    let mut x: u32 = 0x9e37_79b9;
+    let mut noise = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x as f32 / u32::MAX as f32) * 0.8 - 0.4
+    };
+    let sample = Arc::new(Sample::new(
+        (0..frames).map(|_| noise()).collect(),
+        (0..frames).map(|_| noise()).collect(),
+    ));
+    for t in 0..tracks {
+        let clip = Clip::whole(1, 0, sample.clone());
+        ctl.send(Command::AddClip { track: t, clip }).unwrap();
+        let device = ctl.device(code, true, effect);
+        ctl.send(Command::SetDevice {
+            track: t,
+            slot: 0,
+            device,
+        })
+        .unwrap();
+        ctl.send(Command::SetDeviceOrder {
+            track: t,
+            order: crate::chain::Order::new(&[0]),
+        })
+        .unwrap();
+        let mut l = vec![0.0; block];
+        let mut r = vec![0.0; block];
+        engine.process(&mut l, &mut r);
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}

@@ -12,6 +12,7 @@ import { midiFxCards } from './midifx-ui.js';
 import { builtinFrame, userFrame, framesIn, BUILTIN_FRAMES } from './wavetables.js';
 import { soundCards, synthCards } from './devices2.js';
 import { rackCards } from './racks-ui.js';
+import { soundCards3 } from './devices3.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -976,6 +977,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   const synth2 = () => (synths2 ||= synthCards(kit2()));
   const EFFECT_CARDS = {
     ...soundCards(kit2()),
+    ...soundCards3(kit2()),
     autoFilter(x, live, commit) {
       const d = device('Auto Filter', 'autofilter', x.on, () => commit('Auto Filter on/off', 'on', !x.on));
       const curve = scope('filter-curve', 200, 72);

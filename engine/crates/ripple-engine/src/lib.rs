@@ -52,6 +52,14 @@ pub use routing::{Side, Source, Tap};
 pub mod vocoder;
 pub use taps::Taps;
 pub mod wavetable;
+// Effects round three (chain::KINDS 22..29, wrapped in fx3).
+pub mod amp;
+pub mod autopan;
+pub mod beatrepeat;
+pub mod corpus;
+pub mod fx3;
+pub mod graindelay;
+pub mod spectral;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;

@@ -7,7 +7,7 @@
 // Rules (tree, keys, search, the virtual window) are in browser-index.js, with their tests.
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
-import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf } from './presets.js';
+import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3 } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -109,7 +109,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     add({ id: 'fx', name: 'Audio Effects', kind: 'cat', parent: null, children: [], unsearchable: true });
     // Every audio kind of the chain (core/lite.js DEVICE_KINDS), then the Audio Effect Rack.
     for (const k of [...L.AUDIO_KINDS, 'rack']) add({ id: `dev-${k}`, name: L.DEVICE_KINDS[k].name, kind: 'device', device: k, parent: 'fx', children: [], tags: k === 'rack' ? 'audio effect rack chains macros' : 'audio effect device' });
-    for (const p of FACTORY_FX) add({ id: `fpx-${p.kind}-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: `dev-${p.kind}`, tags: `${KIND_NAMES[p.kind]} effect preset` });
+    for (const p of [...FACTORY_FX, ...FACTORY_FX3]) add({ id: `fpx-${p.kind}-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: `dev-${p.kind}`, tags: `${KIND_NAMES[p.kind]} effect preset` });
     add({ id: 'fx-vst', name: 'VST3 Effects', kind: 'folder', parent: 'fx', children: [], unsearchable: true });
 
     // MIDI effects go before an instrument track's instrument (core/lite.js MIDI_FX).

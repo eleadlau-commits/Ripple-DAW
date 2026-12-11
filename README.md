@@ -449,8 +449,8 @@ engine (`ripple-native/src/devices.rs`) turn into those commands, sending only w
 1. **Engine.** Write a `Unit` (`ripple_engine::chain::Unit`: `set` reads its numbers, `process`
    runs a block in place, and `tail`, `latency`, `reduction` where it has them; nothing in them
    may allocate, free, lock or block) and add a `KindInfo { code, name, floats, role, make }` to
-   `chain::KINDS`. Codes 16 to 21 are effects round two, 22 to 31 are free for audio kinds, 38 to
-   63 for MIDI kinds. Add the kind to the free-chain block of `tests/realtime_safety.rs`. Big
+   `chain::KINDS`. Codes 16 to 21 are effects round two, 22 to 29 effects round three (`fx3`),
+   30 and 31 are free for audio kinds, 38 to 63 for MIDI kinds. Add the kind to the free-chain block of `tests/realtime_safety.rs`. Big
    buffers are made with the unit (`make` runs on the control side); buffers that follow the
    settings (the Hybrid Reverb's impulse response) are made by `fx2::memory` when
    `fx2::memory_key` changes and arrive by `Command::SetDeviceMemory` (`Unit::give`). A unit
