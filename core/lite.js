@@ -46,12 +46,20 @@
 //                'sign' | 'offset' (relative encoders: two's complement, sign-magnitude,
 //                binary offset)
 //   track        instrument?: the built-in synth's settings (an instrument track)
-//   track        instrumentKind?: 'sampler' | 'drums' (absent: the synth) plays an instrument
+//   track        instrumentKind?: 'sampler' | 'drums' | 'wavetable' (absent: the synth) plays an instrument
 //                track's notes; sampler?: { media, name, root, transpose, fine, start, end, loop,
 //                loopStart, loopEnd, oneShot, amp, velocity, filter, cutoff, resonance, filterEnv,
-//                filterAmp, gain, pan } (positions 0..1 of the sample); drums?: { pads: [16 ×
+//                filterAmp, gain, pan, loopXfade, zones } (positions 0..1 of the sample; zones:
+//                [{ media, name, lo, hi, vlo, vhi, root, start, end, tune, gain }], see zoneOf); drums?: { pads: [16 ×
 //                { media, name, gain, pan, tune, amp, oneShot, choke, velocity, start, end }] }
 //                on notes 36..51. `media` names a file of the song, as a take's does.
+//   track        wavetable?: the Wavetable synth (instrumentKind 'wavetable'): { osc: [2 × { on,
+//                table (WAVETABLES, or 'user' with media: a wavetable WAV of the song), name,
+//                position 0..1, semis, cents, level, pan, unison 1..8, detune, spread }], sub,
+//                noise, filter: [2 × { type (WT_FILTERS), cutoff, resonance, env (octaves),
+//                key, drive (dB) }], parallel, env: [3 × adsr] (1: volume), lfo: [2 × { shape,
+//                rate }], mods: [8 × { source (MOD_SOURCES), dest (MOD_DESTS), amount -1..1 }],
+//                velocity, gain }
 //   track        plugins?: [{ slot, path, cid, name, instrument, state }] VST3 plug-ins (desktop
 //                app): slot -1 plays the notes in place of the synth, 0..3 are effects in order;
 //                state is the plug-in's own settings, base64
@@ -114,6 +122,9 @@ export const MAX_TRACKS = 64;
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
+const mediaOf = (m) => (typeof m === 'string' && m ? m : null);
+const nameOf = (n) => (typeof n === 'string' ? n.slice(0, 80) : '');
+const share = (v, d) => clamp(num(v, d), 0, 1);
 
 export const TRACK_COLORS = ['#46d1e0', '#6f8cff', '#b77dff', '#ff7ac6', '#ff6b6b', '#ffb547', '#f5e663', '#5ee3a1'];
 
@@ -736,7 +747,11 @@ export function compOf(c) {
   };
 }
 
-export const CURVES = ['warm', 'soft', 'hard'];
+// Saturator curves (engine devices::Curve): tape is an arctangent, fold a sine wavefolder.
+// `oversample`: 1 (anti-aliased by its antiderivative), 2 or 4 times the rate (a little latency,
+// compensated).
+export const CURVES = ['warm', 'soft', 'hard', 'tape', 'fold'];
+export const OVERSAMPLE = [1, 2, 4];
 export function saturatorOf(x) {
   return {
     on: !!x?.on,
@@ -745,6 +760,7 @@ export function saturatorOf(x) {
     tone: clamp(num(x?.tone, 0), -12, 12),
     mix: clamp(num(x?.mix, 1), 0, 1),
     output: clamp(num(x?.output, 0), -24, 12),
+    oversample: OVERSAMPLE.includes(x?.oversample) ? x.oversample : 1,
   };
 }
 
@@ -769,6 +785,106 @@ export function utilityOf(u) {
     bassMono: clamp(num(u?.bassMono, 0), 0, 500),
     invertLeft: !!u?.invertLeft,
     invertRight: !!u?.invertRight,
+    dc: !!u?.dc,
+  };
+}
+
+// Glue Compressor (a bus compressor): ratio 2, 4 or 10; `release` 0 is auto (a fast and a slow
+// release blended); `range` limits how far it turns down; `clip` soft-clips into 0 dBFS; `mix`
+// for parallel compression.
+export const GLUE_RATIOS = [2, 4, 10];
+export function glueOf(x) {
+  return {
+    on: !!x?.on,
+    threshold: clamp(num(x?.threshold, -12), -40, 0),
+    ratio: GLUE_RATIOS.includes(x?.ratio) ? x.ratio : 4,
+    attack: clamp(num(x?.attack, 3), 0.01, 30),
+    release: clamp(num(x?.release, 0), 0, 1200),
+    makeup: clamp(num(x?.makeup, 0), 0, 24),
+    range: clamp(num(x?.range, -40), -70, 0),
+    clip: !!x?.clip,
+    mix: clamp(num(x?.mix, 1), 0, 1),
+  };
+}
+
+// The Limiter on a track: the master's brickwall limiter (it looks ahead where the engine
+// compensates latency, the desktop app's).
+export function trackLimiterOf(x) {
+  return {
+    on: !!x?.on,
+    gain: clamp(num(x?.gain, 0), 0, 24),
+    ceiling: clamp(num(x?.ceiling, -0.3), -24, 0),
+    release: clamp(num(x?.release, 100), 1, 1000),
+  };
+}
+
+// EQ Eight: eight bands, each a type (engine inserts::BandKind order), frequency, gain and Q.
+export const EQ8_TYPES = ['lowCut48', 'lowCut12', 'lowShelf', 'bell', 'notch', 'highShelf', 'highCut12', 'highCut48'];
+export const EQ8_BANDS = 8;
+const EQ8_DEFAULT = [
+  ['lowCut48', 30, false], ['lowShelf', 100, true], ['bell', 250, true], ['bell', 500, true],
+  ['bell', 1000, true], ['bell', 2500, true], ['highShelf', 6000, true], ['highCut12', 18000, false],
+];
+export function eq8BandOf(b, i) {
+  const [type, freq, on] = EQ8_DEFAULT[i] ?? EQ8_DEFAULT[4];
+  return {
+    on: b?.on == null ? on : !!b.on,
+    type: pick(EQ8_TYPES, b?.type, type),
+    freq: clamp(num(b?.freq, freq), 10, 22000),
+    gain: clamp(num(b?.gain, 0), -15, 15),
+    q: clamp(num(b?.q, 0.71), 0.1, 18),
+  };
+}
+export function eq8Of(x) {
+  const bands = Array.isArray(x?.bands) ? x.bands : [];
+  return {
+    on: !!x?.on,
+    output: clamp(num(x?.output, 0), -24, 24),
+    bands: Array.from({ length: EQ8_BANDS }, (_, i) => eq8BandOf(bands[i], i)),
+  };
+}
+
+// The gain of one EQ Eight band at `f` Hz, in dB (the Robert Bristow-Johnson cookbook, as the
+// engine's inserts::band_coefs; 48 kHz), for drawing its curve.
+const BUTTER8_Q = [0.5097956, 0.6013449, 0.8999762, 2.5629154];
+function biquadOf(kind, f0, gain, q) {
+  const w = (2 * Math.PI * clamp(f0, 10, 48000 * 0.49)) / 48000, c = Math.cos(w), al = Math.sin(w) / (2 * Math.max(q, 0.05));
+  const A = 10 ** (gain / 40);
+  if (kind === 'hp') return [[(1 + c) / 2, -(1 + c), (1 + c) / 2], [1 + al, -2 * c, 1 - al]];
+  if (kind === 'lp') return [[(1 - c) / 2, 1 - c, (1 - c) / 2], [1 + al, -2 * c, 1 - al]];
+  if (kind === 'notch') return [[1, -2 * c, 1], [1 + al, -2 * c, 1 - al]];
+  if (kind === 'bell') return [[1 + al * A, -2 * c, 1 - al * A], [1 + al / A, -2 * c, 1 - al / A]];
+  const k = 2 * Math.sqrt(A) * al, sg = kind === 'hs' ? -1 : 1;
+  return [
+    [A * (A + 1 - sg * (A - 1) * c + k), sg * 2 * A * (A - 1 - sg * (A + 1) * c), A * (A + 1 - sg * (A - 1) * c - k)],
+    [A + 1 + sg * (A - 1) * c + k, -sg * 2 * (A - 1 + sg * (A + 1) * c), A + 1 + sg * (A - 1) * c - k],
+  ];
+}
+function biquadDb([b, a], f) {
+  const w = (2 * Math.PI * f) / 48000;
+  const re = (v) => v[0] + v[1] * Math.cos(w) + v[2] * Math.cos(2 * w), im = (v) => -(v[1] * Math.sin(w) + v[2] * Math.sin(2 * w));
+  return 10 * Math.log10((re(b) ** 2 + im(b) ** 2) / (re(a) ** 2 + im(a) ** 2));
+}
+export function eq8BandDb(band, f) {
+  if (!band.on) return 0;
+  const { type, freq, gain, q } = band;
+  if (type === 'lowCut48' || type === 'highCut48') {
+    const res = q / Math.SQRT1_2;
+    return BUTTER8_Q.reduce((sum, bq, k) => sum + biquadDb(biquadOf(type === 'lowCut48' ? 'hp' : 'lp', freq, 0, k === 3 ? bq * res : bq), f), 0);
+  }
+  if ((type === 'bell' || type === 'lowShelf' || type === 'highShelf') && gain === 0) return 0;
+  const kind = { lowCut12: 'hp', highCut12: 'lp', lowShelf: 'ls', highShelf: 'hs', bell: 'bell', notch: 'notch' }[type];
+  return biquadDb(biquadOf(kind, freq, gain, q), f);
+}
+export const eq8Db = (x, f) => x.output + x.bands.reduce((s, b) => s + eq8BandDb(b, f), 0);
+
+// Redux: bit depth (1..16) and the rate it samples at (Hz), with dry/wet.
+export function reduxOf(x) {
+  return {
+    on: !!x?.on,
+    bits: clamp(num(x?.bits, 8), 1, 16),
+    rate: clamp(num(x?.rate, 8000), 100, 48000),
+    mix: clamp(num(x?.mix, 1), 0, 1),
   };
 }
 
@@ -881,9 +997,10 @@ export const DEVICE_SETTINGS = {
   eq: (x) => eqOf(x), comp: (x) => compOf(x), saturator: (x) => saturatorOf(x), gate: (x) => gateOf(x), utility: (x) => utilityOf(x),
   autoFilter: (x) => autoFilterOf(x), chorus: (x) => chorusOf(x), phaser: (x) => phaserOf(x), multiband: (x) => multibandOf(x),
   reverb: (x, wet) => reverbOf(x, wet), delay: (x, wet) => delayOf(x, wet),
+  glue: (x) => glueOf(x), limiter: (x) => trackLimiterOf(x), eq8: (x) => eq8Of(x), redux: (x) => reduxOf(x),
 };
 // The ones the engine takes as numbers (mixwasm.js effectFloats).
-export const EFFECT_KEYS = ['autoFilter', 'chorus', 'phaser', 'reverb', 'delay', 'multiband'];
+export const EFFECT_KEYS = ['autoFilter', 'chorus', 'phaser', 'reverb', 'delay', 'multiband', 'glue', 'limiter', 'eq8', 'redux'];
 
 // A track's devices, in the order they run (a return's and a group's too). Each kind once; the
 // plug-in slots are one device.
@@ -900,6 +1017,10 @@ export const DEVICES = [
   { key: 'reverb', name: 'Reverb' },
   { key: 'delay', name: 'Delay' },
   { key: 'multiband', name: 'Multiband' },
+  { key: 'glue', name: 'Glue Compressor' },
+  { key: 'limiter', name: 'Limiter' },
+  { key: 'eq8', name: 'EQ Eight' },
+  { key: 'redux', name: 'Redux' },
 ];
 const DEVICE_KEYS = DEVICES.map((d) => d.key);
 export const DEFAULT_CHAIN = ['plugins', 'eq', 'comp'];
@@ -946,15 +1067,83 @@ export function synthOf(x) {
   };
 }
 
+// ---- The Wavetable synth (engine wavetable.rs) ----
+
+// The built-in tables, in the engine's order (wavetable::BUILTINS); 'user' plays `media`, a
+// wavetable WAV of the song (cycles of 2048 samples).
+export const WAVETABLES = ['basic', 'pwm', 'formant', 'harmonics', 'sync', 'fold'];
+export const WT_FILTERS = ['off', 'lowpass', 'highpass', 'bandpass', 'notch', 'ladder'];
+export const WT_LFO_SHAPES = ['sine', 'triangle', 'saw', 'square', 'random'];
+export const MOD_SOURCES = ['none', 'env2', 'env3', 'lfo1', 'lfo2', 'velocity', 'key', 'modwheel', 'pressure', 'random'];
+export const MOD_DESTS = ['none', 'posA', 'posB', 'pitchA', 'pitchB', 'pitch', 'cutoff1', 'cutoff2', 'res1', 'res2', 'levelA', 'levelB', 'volume', 'pan'];
+export const MOD_SLOTS = 8;
+export const UNISON = 8;
+const WT_OSC = [
+  { on: true, table: 'basic', position: 0, level: 0.8 },
+  { on: false, table: 'basic', position: 0.5, level: 0.8 },
+];
+const WT_FILTER = [
+  { type: 'lowpass', cutoff: 4000, env: 2 },
+  { type: 'off', cutoff: 200, env: 0 },
+];
+const WT_ENV = [
+  { attack: 2, decay: 400, sustain: 0.8, release: 300 },
+  { attack: 2, decay: 500, sustain: 0.3, release: 400 },
+  { attack: 500, decay: 1000, sustain: 0.5, release: 500 },
+];
+const WT_LFO = [{ shape: 'sine', rate: 2 }, { shape: 'triangle', rate: 0.3 }];
+const at = (list, i) => (Array.isArray(list) ? list[i] : null);
+function wtOscOf(x, d) {
+  const media = mediaOf(x?.media);
+  return {
+    on: x?.on == null ? d.on : !!x.on,
+    table: x?.table === 'user' && media ? 'user' : pick(WAVETABLES, x?.table, d.table),
+    media,
+    name: nameOf(x?.name),
+    position: share(x?.position, d.position),
+    semis: clamp(Math.round(num(x?.semis, 0)), -48, 48),
+    cents: clamp(num(x?.cents, 0), -100, 100),
+    level: share(x?.level, d.level),
+    pan: clamp(num(x?.pan, 0), -1, 1),
+    unison: clamp(Math.round(num(x?.unison, 1)), 1, UNISON),
+    detune: share(x?.detune, 0.25),
+    spread: share(x?.spread, 0.5),
+  };
+}
+export function wavetableOf(x) {
+  return {
+    osc: WT_OSC.map((d, i) => wtOscOf(at(x?.osc, i), d)),
+    sub: share(x?.sub, 0),
+    noise: share(x?.noise, 0),
+    filter: WT_FILTER.map((d, i) => {
+      const f = at(x?.filter, i);
+      return {
+        type: pick(WT_FILTERS, f?.type, d.type),
+        cutoff: clamp(num(f?.cutoff, d.cutoff), 20, 20000),
+        resonance: share(f?.resonance, 0.2),
+        env: clamp(num(f?.env, d.env), -8, 8),
+        key: share(f?.key, 0),
+        drive: clamp(num(f?.drive, 0), 0, 24),
+      };
+    }),
+    parallel: !!x?.parallel,
+    env: WT_ENV.map((d, i) => adsrOf(at(x?.env, i), d)),
+    lfo: WT_LFO.map((d, i) => ({ shape: pick(WT_LFO_SHAPES, at(x?.lfo, i)?.shape, d.shape), rate: clamp(num(at(x?.lfo, i)?.rate, d.rate), 0.01, 40) })),
+    mods: Array.from({ length: MOD_SLOTS }, (_, i) => {
+      const m = at(x?.mods, i);
+      return { source: pick(MOD_SOURCES, m?.source, 'none'), dest: pick(MOD_DESTS, m?.dest, 'none'), amount: clamp(num(m?.amount, 0), -1, 1) };
+    }),
+    velocity: share(x?.velocity, 0.6),
+    gain: clamp(num(x?.gain, -12), -48, 12),
+  };
+}
+
 // ---- The Sampler and the Drum Rack (engine sampler.rs) ----
 
-export const INSTRUMENT_KINDS = ['synth', 'sampler', 'drums'];
+export const INSTRUMENT_KINDS = ['synth', 'sampler', 'drums', 'wavetable'];
 export const FILTERS = ['off', 'lowpass', 'highpass'];
 export const PADS = 16;
 export const FIRST_PAD = 36; // the first pad's note (C1)
-const mediaOf = (m) => (typeof m === 'string' && m ? m : null);
-const nameOf = (n) => (typeof n === 'string' ? n.slice(0, 80) : '');
-const share = (v, d) => clamp(num(v, d), 0, 1);
 
 export function samplerOf(x) {
   const start = share(x?.start, 0);
@@ -980,7 +1169,77 @@ export function samplerOf(x) {
     filterAmp: adsrOf(x?.filterAmp, { attack: 1, decay: 400, sustain: 0, release: 300 }),
     gain: clamp(num(x?.gain, 0), -48, 12),
     pan: clamp(num(x?.pan, 0), -1, 1),
+    loopXfade: share(x?.loopXfade, 0),
+    zones: (Array.isArray(x?.zones) ? x.zones : []).map(zoneOf).filter(Boolean).slice(0, ZONES),
   };
+}
+
+// The Sampler's key/velocity zones (engine sampler::ZONES): each its own sample (`media`) over
+// keys lo..hi and velocities vlo..vhi (1..127, inclusive), around `root`, from `start` to `end`
+// (shares of its sample). While there are zones they play in place of the Sampler's sample.
+export const ZONES = 32;
+export function zoneOf(z) {
+  const media = mediaOf(z?.media);
+  if (!media) return null;
+  const key = (v, d) => clamp(Math.round(num(v, d)), 0, 127);
+  const lo = key(z?.lo, 0), hi = Math.max(lo, key(z?.hi, 127));
+  const vlo = clamp(Math.round(num(z?.vlo, 1)), 1, 127), vhi = Math.max(vlo, clamp(Math.round(num(z?.vhi, 127)), 1, 127));
+  const start = share(z?.start, 0);
+  return {
+    media, name: nameOf(z?.name), lo, hi, vlo, vhi, root: key(z?.root, 60),
+    start, end: Math.max(start + 0.0001, share(z?.end, 1)),
+    tune: clamp(num(z?.tune, 0), -48, 48), gain: clamp(num(z?.gain, 0), -48, 12),
+  };
+}
+
+// Samples dropped together on the Sampler: one key each, chromatically up from `first`, each
+// at its own pitch on its key (Ableton's Sampler maps a multi-sample drop the same way).
+export function chromaticZones(list, first = 60) {
+  return list.slice(0, ZONES).map((m, i) => zoneOf({ media: m.media, name: m.name, lo: first + i, hi: first + i, root: first + i, start: m.start ?? 0, end: m.end ?? 1 }));
+}
+
+// Slice points (shares of the sample, within start..end) from transients at `hits` seconds
+// in a sample `seconds` long: a slice starts at the start and at each hit at least `gap`
+// seconds after the last; at most ZONES slices.
+export function transientSlices(hits, seconds, start = 0, end = 1, gap = 0.05) {
+  const cuts = [start];
+  for (const h of [...hits].sort((a, b) => a - b)) {
+    const x = h / seconds;
+    if (x <= start || x >= end) continue;
+    if ((x - cuts.at(-1)) * seconds >= gap) cuts.push(x);
+  }
+  return toSlices(cuts.slice(0, ZONES), end);
+}
+
+// Slice points every `beats` beats of a sample `seconds` long at `bpm` (a loop warped to the
+// song, or played at its own speed), within start..end; at most ZONES slices.
+export function beatSlices(seconds, bpm, beats, start = 0, end = 1) {
+  const step = (beats * 60) / bpm / seconds;
+  const cuts = [];
+  if (!(step > 0)) return toSlices([start], end);
+  for (let x = start; x < end - 1e-6 && cuts.length < ZONES; x += step) cuts.push(x);
+  return toSlices(cuts, end);
+}
+
+const toSlices = (cuts, end) => cuts.map((a, i) => [a, i + 1 < cuts.length ? cuts[i + 1] : end]);
+
+// Slices of one sample as zones, one key each up from `first` (36: C1, where a Drum Rack's
+// pads start), each played at its own pitch.
+export function sliceZones(media, name, slices, first = 36) {
+  return slices.slice(0, ZONES).map(([start, end], i) => zoneOf({ media, name: `${name || 'Slice'} ${i + 1}`, lo: first + i, hi: first + i, root: first + i, start, end }));
+}
+
+// Slice to Drum Rack: the Sampler's zones (its slices) on the pads in order, one-shot, and the
+// track plays the Drum Rack. The first 16 fit; the zones stay on the Sampler.
+export function slicesToDrumRack(world, roomId, lane) {
+  const t = ownerOf(world, roomId, lane);
+  if (!t || !t.sampler.zones.length) return null;
+  const pads = Array.from({ length: PADS }, (_, i) => {
+    const z = t.sampler.zones[i];
+    return z ? padOf({ media: z.media, name: z.name, start: z.start, end: z.end, tune: z.tune, gain: z.gain, oneShot: true }) : padOf(null);
+  });
+  setTrack(world, roomId, lane, { drums: { pads } });
+  return setInstrument(world, roomId, lane, 'drums');
 }
 
 export function padOf(x) {
@@ -1027,7 +1286,9 @@ export function instrumentMedia(world, roomId) {
   const out = new Set();
   for (const t of tracksOf(world, roomId)) {
     if (t.sampler.media) out.add(t.sampler.media);
+    for (const z of t.sampler.zones) out.add(z.media);
     for (const p of t.drums.pads) if (p.media) out.add(p.media);
+    for (const o of t.wavetable.osc) if (o.table === 'user' && o.media) out.add(o.media);
   }
   return [...out];
 }
@@ -1118,6 +1379,10 @@ function normTrack(saved, lane) {
     reverb: reverbOf(saved?.reverb),
     delay: delayOf(saved?.delay),
     multiband: multibandOf(saved?.multiband),
+    glue: glueOf(saved?.glue),
+    limiter: trackLimiterOf(saved?.limiter),
+    eq8: eq8Of(saved?.eq8),
+    redux: reduxOf(saved?.redux),
     chain: chainOf(saved?.chain),
     // Groups: a group track plays what its tracks send it; `output` is the group a track sends
     // into (null: the master). `sidechain` is the track a compressor or gate listens to.
@@ -1133,6 +1398,7 @@ function normTrack(saved, lane) {
     instrumentKind: INSTRUMENT_KINDS.includes(saved?.instrumentKind) ? saved.instrumentKind : 'synth',
     sampler: samplerOf(saved?.sampler),
     drums: drumsOf(saved?.drums),
+    wavetable: wavetableOf(saved?.wavetable),
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
     takeLanes: !!saved?.takeLanes,
@@ -1239,12 +1505,13 @@ export function setTrack(world, roomId, lane, changes) {
   for (const k of ['comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS]) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
   if (changes.sampler) merged.sampler = { ...now.sampler, ...changes.sampler, amp: { ...now.sampler.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.sampler.filterAmp, ...(changes.sampler.filterAmp || {}) } };
+  if (changes.wavetable) merged.wavetable = { ...now.wavetable, ...changes.wavetable };
   if (changes.sidechain) merged.sidechain = { ...now.sidechain, ...changes.sidechain };
   for (const d of MIDI_FX) if (changes[d.key]) merged[d.key] = { ...now[d.key], ...changes[d.key] };
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'plugins', 'automation', 'takeLanes', 'midiChain', ...MIDI_FX.map((d) => d.key)]) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'plugins', 'automation', 'takeLanes', 'midiChain', ...MIDI_FX.map((d) => d.key)]) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -1677,6 +1944,7 @@ function normReturn(x, i) {
     eq: eqOf(x?.eq), comp: compOf(x?.comp), saturator: saturatorOf(x?.saturator), gate: gateOf(x?.gate), utility: utilityOf(x?.utility),
     reverb: reverbOf(x?.reverb, true), delay: delayOf(x?.delay, true),
     autoFilter: autoFilterOf(x?.autoFilter), chorus: chorusOf(x?.chorus), phaser: phaserOf(x?.phaser), multiband: multibandOf(x?.multiband),
+    glue: glueOf(x?.glue), limiter: trackLimiterOf(x?.limiter), eq8: eq8Of(x?.eq8), redux: reduxOf(x?.redux),
     chain, plugins: pluginsOf(x?.plugins), automation: {},
     // What a track has that a return doesn't, so code for tracks can take either.
     output: null, sidechain: { comp: null, gate: null, compPre: false, gatePre: false }, instrument: null, group: false,
@@ -1687,7 +1955,7 @@ function normReturn(x, i) {
 // The devices that came after returns are kept only once changed.
 function storedReturn(r) {
   const { index, key, lane, ret, automation, output, sidechain, instrument, group, ...rest } = r;
-  for (const k of ['autoFilter', 'chorus', 'phaser', 'multiband']) if (same(rest[k], DEVICE_SETTINGS[k](null))) delete rest[k];
+  for (const k of ['autoFilter', 'chorus', 'phaser', 'multiband', 'glue', 'limiter', 'eq8', 'redux']) if (same(rest[k], DEVICE_SETTINGS[k](null))) delete rest[k];
   return rest;
 }
 

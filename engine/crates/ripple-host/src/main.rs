@@ -263,6 +263,7 @@ fn run(o: Options) -> Res<()> {
         record_buffer: 16 * SAMPLE_RATE as usize,
         max_latency: 0,
         returns: ripple_engine::RETURNS,
+        voices: 16,
     });
     for (t, s) in samples.drain(..).enumerate() {
         ctl.send(Command::AddClip {

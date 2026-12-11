@@ -22,6 +22,11 @@ pub enum Device {
     Chorus,
     Phaser,
     Multiband,
+    /// The bus compressor, the Limiter, EQ Eight and Redux ([`crate::inserts`]).
+    Glue,
+    Limiter,
+    Eq8,
+    Redux,
 }
 
 impl Device {
@@ -39,6 +44,10 @@ impl Device {
         (Device::Chorus, "chorus"),
         (Device::Phaser, "phaser"),
         (Device::Multiband, "multiband"),
+        (Device::Glue, "glue"),
+        (Device::Limiter, "limiter"),
+        (Device::Eq8, "eq8"),
+        (Device::Redux, "redux"),
     ];
 
     pub fn from_code(code: u32) -> Option<Device> {
@@ -51,7 +60,7 @@ impl Device {
 }
 
 /// How many kinds of device a track can hold, one of each.
-pub const DEVICES: usize = 12;
+pub const DEVICES: usize = 16;
 
 /// The devices a track runs, in order. A device left out is not run, whatever its settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +86,10 @@ impl Default for Chain {
             Device::Reverb,
             Device::Delay,
             Device::Multiband,
+            Device::Glue,
+            Device::Limiter,
+            Device::Eq8,
+            Device::Redux,
         ])
         .expect("a valid chain")
     }
@@ -122,6 +135,10 @@ pub enum Curve {
     Soft,
     /// Hard clipping at full level.
     Hard,
+    /// An arctangent: a softer knee than Warm, and it keeps rising (tape's gentle compression).
+    Tape,
+    /// A sine wavefolder: past full level the wave folds back down, bright and metallic.
+    Fold,
 }
 
 impl Curve {
@@ -129,6 +146,8 @@ impl Curve {
         match i {
             1 => Curve::Soft,
             2 => Curve::Hard,
+            3 => Curve::Tape,
+            4 => Curve::Fold,
             _ => Curve::Warm,
         }
     }
@@ -145,6 +164,18 @@ impl Curve {
                 }
             }
             Curve::Hard => x.clamp(-1.0, 1.0),
+            Curve::Tape => std::f32::consts::FRAC_2_PI * (x * TAPE_K).atan(),
+            Curve::Fold => (x * std::f32::consts::FRAC_PI_2).sin(),
+        }
+    }
+
+    /// The curve, with tanh as a rational approximation (Lambert's continued fraction to the
+    /// 7th order: within 1e-4 everywhere, clamped past ±5), for the oversampled path.
+    #[inline]
+    pub fn smooth_shape(self, x: f32) -> f32 {
+        match self {
+            Curve::Warm => fast_tanh(x),
+            c => c.shape(x),
         }
     }
 
@@ -169,6 +200,17 @@ impl Curve {
                     x * x / 2.0
                 }
             }
+            // ∫ (2/π) atan(kx) dx = (2/π) (x atan(kx) - ln(1 + k²x²) / 2k).
+            Curve::Tape => {
+                let k = TAPE_K;
+                std::f32::consts::FRAC_2_PI
+                    * (a * (k * a).atan() - (k * k * a * a).ln_1p() / (2.0 * k))
+            }
+            // ∫ sin(kx) dx = (1 - cos(kx)) / k.
+            Curve::Fold => {
+                let k = std::f32::consts::FRAC_PI_2;
+                (1.0 - (k * a).cos()) / k
+            }
         }
     }
 
@@ -184,6 +226,19 @@ impl Curve {
     }
 }
 
+/// tanh(x) ≈ x(135135 + 17325x² + 378x⁴ + x⁶) / (135135 + 62370x² + 3150x⁴ + 28x⁶).
+#[inline]
+pub fn fast_tanh(x: f32) -> f32 {
+    let x = x.clamp(-5.0, 5.0);
+    let x2 = x * x;
+    let n = x * (135_135.0 + x2 * (17_325.0 + x2 * (378.0 + x2)));
+    let d = 135_135.0 + x2 * (62_370.0 + x2 * (3_150.0 + 28.0 * x2));
+    (n / d).clamp(-1.0, 1.0)
+}
+
+/// The Tape curve's steepness: (2/π) atan(kx) has slope 1 at 0 with k = π/2.
+const TAPE_K: f32 = std::f32::consts::FRAC_PI_2;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SaturatorSettings {
     pub on: bool,
@@ -195,6 +250,9 @@ pub struct SaturatorSettings {
     /// How much of the saturated sound is heard, 0..1.
     pub mix: f32,
     pub output_db: f32,
+    /// 1 (anti-aliased by its antiderivative), 2 or 4 times the rate through halfband filters
+    /// ([`crate::inserts::Oversampler`]); oversampled, it is a little late (compensated).
+    pub oversample: u32,
 }
 
 impl Default for SaturatorSettings {
@@ -206,6 +264,7 @@ impl Default for SaturatorSettings {
             tone_db: 0.0,
             mix: 1.0,
             output_db: 0.0,
+            oversample: 1,
         }
     }
 }
@@ -215,13 +274,12 @@ impl Default for SaturatorSettings {
 pub fn drive_makeup(curve: Curve, drive: f32) -> f32 {
     // The curve's level for a -12 dBFS sine peak, against the input's.
     let x = 0.25f32;
-    let y = curve.shape(x * drive).abs();
-    if y <= 0.0 {
-        1.0
-    } else {
-        x / y
-    }
+    // A fold can come back to nothing: never lift more than 4 times.
+    x / curve.shape(x * drive).abs().max(x / 4.0)
 }
+
+/// The longest the oversampled Saturator delays its dry sound by, frames (a power of two).
+const DRY_DELAY: usize = 64;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Saturator {
@@ -231,6 +289,19 @@ pub struct Saturator {
     /// The last input to the curve, per channel.
     last: [f32; 2],
     tone: Biquad,
+    /// Oversampled: each channel's filters, and the dry sound delayed to meet the wet.
+    os: [crate::inserts::Oversampler; 2],
+    dry: [DryLine; 2],
+    dry_pos: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DryLine([f32; DRY_DELAY]);
+
+impl Default for DryLine {
+    fn default() -> Self {
+        Self([0.0; DRY_DELAY])
+    }
 }
 
 impl Saturator {
@@ -245,8 +316,26 @@ impl Saturator {
         ]
     }
 
+    /// The oversampling factor in use: 1, 2 or 4.
+    fn factor(s: &SaturatorSettings) -> u32 {
+        match s.oversample {
+            0 | 1 => 1,
+            2 | 3 => 2,
+            _ => 4,
+        }
+    }
+
+    /// The frames it makes the sound late (oversampled and on).
+    pub fn latency(&self) -> usize {
+        if self.s.on {
+            crate::inserts::Oversampler::latency(Self::factor(&self.s))
+        } else {
+            0
+        }
+    }
+
     pub fn set(&mut self, s: &SaturatorSettings) {
-        if s.on && !self.s.on {
+        if (s.on && !self.s.on) || (s.on && Self::factor(s) != Self::factor(&self.s)) {
             *self = Saturator::default();
             self.current = Self::gains(s);
         }
@@ -257,6 +346,10 @@ impl Saturator {
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         if !self.s.on {
             return;
+        }
+        let factor = Self::factor(&self.s);
+        if factor > 1 {
+            return self.process_oversampled(left, right, factor);
         }
         let n = left.len();
         let to = Self::gains(&self.s);
@@ -281,6 +374,62 @@ impl Saturator {
                 *v = y * g(1) + *v * g(2);
             }
             self.last[c] = if x0.is_finite() { x0 } else { 0.0 };
+        }
+        self.current = to;
+        self.tone.process(left, right);
+    }
+
+    /// The curve at `factor` times the rate; the dry part is delayed as much as the wet.
+    fn process_oversampled(&mut self, left: &mut [f32], right: &mut [f32], factor: u32) {
+        let n = left.len();
+        let to = Self::gains(&self.s);
+        let from = self.current;
+        let curve = self.s.curve;
+        let late = crate::inserts::Oversampler::latency(factor);
+        let start = self.dry_pos;
+        for (c, ch) in [&mut *left, &mut *right].into_iter().enumerate() {
+            let (os, dry) = (&mut self.os[c], &mut self.dry[c].0);
+            // The curves with corners (hard clip, fold) make harmonics that fall off slowly:
+            // antiderivative anti-aliasing at the higher rate too softens what little the
+            // halfbands let fold back. The smooth ones need only the oversampling.
+            let kinked = matches!(curve, Curve::Hard | Curve::Fold);
+            let mut x0 = self.last[c];
+            let mut pos = start;
+            let os_block = crate::inserts::OS_BLOCK;
+            for (k, part) in ch.chunks_mut(os_block).enumerate() {
+                let m = part.len();
+                let mut wet = [0.0f32; 64];
+                let mut dryd = [0.0f32; 64];
+                for (i, v) in part.iter().enumerate() {
+                    let t = (k * os_block + i + 1) as f32 / n as f32;
+                    wet[i] = v * (from[0] + (to[0] - from[0]) * t);
+                    dry[pos] = *v;
+                    dryd[i] = dry[(pos + DRY_DELAY - late) & (DRY_DELAY - 1)];
+                    pos = (pos + 1) & (DRY_DELAY - 1);
+                }
+                os.run(factor, &mut wet[..m], |b| {
+                    if kinked {
+                        for v in b.iter_mut() {
+                            let x1 = *v;
+                            *v = curve.step(x0, x1);
+                            x0 = x1;
+                        }
+                    } else {
+                        for v in b.iter_mut() {
+                            *v = curve.smooth_shape(*v);
+                        }
+                    }
+                });
+                for (i, v) in part.iter_mut().enumerate() {
+                    let t = (k * os_block + i + 1) as f32 / n as f32;
+                    let g = |q: usize| from[q] + (to[q] - from[q]) * t;
+                    *v = wet[i] * g(1) + dryd[i] * g(2);
+                }
+            }
+            self.last[c] = if x0.is_finite() { x0 } else { 0.0 };
+            if c == 1 {
+                self.dry_pos = pos;
+            }
         }
         self.current = to;
         self.tone.process(left, right);
@@ -420,6 +569,8 @@ pub struct UtilitySettings {
     pub bass_mono_hz: f32,
     pub invert_left: bool,
     pub invert_right: bool,
+    /// Takes out DC (a 5 Hz one-pole high-pass on each channel).
+    pub dc: bool,
 }
 
 impl Default for UtilitySettings {
@@ -432,8 +583,20 @@ impl Default for UtilitySettings {
             bass_mono_hz: 0.0,
             invert_left: false,
             invert_right: false,
+            dc: false,
         }
     }
+}
+
+/// The DC blocker's pole: a 5 Hz corner.
+const DC_POLE: f32 = 1.0 - std::f32::consts::TAU * 5.0 / 48_000.0;
+
+/// One frame of a DC blocker (y = x - x₁ + R y₁); `z` holds x₁ and y₁.
+#[inline]
+pub fn dc_block(z: &mut [f32; 2], x: f32) -> f32 {
+    let y = x - z[0] + DC_POLE * z[1];
+    *z = [x, y];
+    y
 }
 
 /// One frame through the utility's matrix: phase, then mid and side, the side scaled by
@@ -451,6 +614,7 @@ pub struct Utility {
     current: [f32; 4],
     /// High-passes the side, so the bass is mono.
     bass: Biquad,
+    dc: [[f32; 2]; 2],
 }
 
 impl Utility {
@@ -506,6 +670,21 @@ impl Utility {
                 right[i] = (m - s) * g;
             }
         }
+        if self.s.dc {
+            for (ch, z) in [&mut *left, &mut *right]
+                .into_iter()
+                .zip(self.dc.iter_mut())
+            {
+                for v in ch.iter_mut() {
+                    *v = dc_block(z, *v);
+                }
+                for x in z.iter_mut() {
+                    if !x.is_finite() || x.abs() < 1e-20 {
+                        *x = 0.0;
+                    }
+                }
+            }
+        }
         self.current = to;
     }
 }
@@ -537,12 +716,21 @@ mod tests {
         assert_eq!(Device::from_code(7), Some(Device::Delay));
         assert_eq!(Device::from_code(11), Some(Device::Multiband));
         assert_eq!(Device::from_name("autoFilter"), Some(Device::AutoFilter));
-        assert_eq!(Device::from_code(12), None);
+        assert_eq!(Device::from_code(12), Some(Device::Glue));
+        assert_eq!(Device::from_name("eq8"), Some(Device::Eq8));
+        assert_eq!(Device::from_code(15), Some(Device::Redux));
+        assert_eq!(Device::from_code(16), None);
     }
 
     #[test]
     fn curves_are_odd_bounded_and_their_integrals_match() {
-        for curve in [Curve::Warm, Curve::Soft, Curve::Hard] {
+        for curve in [
+            Curve::Warm,
+            Curve::Soft,
+            Curve::Hard,
+            Curve::Tape,
+            Curve::Fold,
+        ] {
             for i in -40..=40 {
                 let x = i as f32 * 0.1;
                 let y = curve.shape(x);
@@ -634,6 +822,97 @@ mod tests {
         };
         let alias = 48_000.0 - 5.0 * f; // 12.5 kHz
         assert!(at(&aa, alias) < 0.6 * at(&naive, alias));
+    }
+
+    #[test]
+    fn the_oversampled_saturator_aliases_less_and_its_dry_part_lines_up() {
+        // A hard-clipped 9 kHz sine: in band its only harmonics are 9 and 18 kHz; everything
+        // else that comes out (the power left once those are taken away) folded back.
+        let x = sine(9000.0, 0.9, 48_000);
+        let aliased = |y: &[f32]| {
+            let y = &y[4800..];
+            let n = y.len() as f64;
+            let total = y.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / n;
+            let harmonics: f64 = [9000.0, 18_000.0]
+                .iter()
+                .map(|f| {
+                    let (mut re, mut im) = (0.0f64, 0.0f64);
+                    for (i, v) in y.iter().enumerate() {
+                        let w = std::f64::consts::TAU * f * i as f64 / 48_000.0;
+                        re += *v as f64 * w.cos();
+                        im += *v as f64 * w.sin();
+                    }
+                    2.0 * (re * re + im * im) / (n * n)
+                })
+                .sum();
+            (total - harmonics).max(1e-30).sqrt()
+        };
+        let mut level = [0.0; 3];
+        for (k, oversample) in [1, 2, 4].into_iter().enumerate() {
+            let mut s = Saturator::default();
+            s.set(&SaturatorSettings {
+                on: true,
+                curve: Curve::Hard,
+                drive_db: 18.0,
+                oversample,
+                ..Default::default()
+            });
+            assert_eq!(s.latency(), [0, 31, 37][k]);
+            let (mut l, mut r) = (x.clone(), x.clone());
+            for (a, b) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+                s.process(a, b);
+            }
+            level[k] = aliased(&l);
+        }
+        let db = |a: f64, b: f64| 20.0 * (a / b).log10();
+        assert!(db(level[1], level[0]) < -20.0, "{level:?}");
+        assert!(db(level[2], level[0]) < -30.0, "{level:?}");
+        // Half dry, half wet with no drive at -40 dB (where the curves are straight): the dry
+        // part meets the wet one, so nothing cancels.
+        for curve in [Curve::Warm, Curve::Tape, Curve::Fold] {
+            let mut s = Saturator::default();
+            s.set(&SaturatorSettings {
+                on: true,
+                curve,
+                drive_db: 0.0,
+                mix: 0.5,
+                oversample: 4,
+                ..Default::default()
+            });
+            let q = sine(12_000.0, 0.01, 4800);
+            let (mut l, mut r) = (q.clone(), q.clone());
+            for (a, b) in l.chunks_mut(100).zip(r.chunks_mut(100)) {
+                s.process(a, b);
+            }
+            let ratio = peak(&l[2400..]) / 0.01;
+            assert!((0.95..1.06).contains(&ratio), "{curve:?}: x{ratio}");
+        }
+    }
+
+    #[test]
+    fn the_fast_tanh_is_close() {
+        for i in -1000..=1000 {
+            let x = i as f32 * 0.01;
+            assert!((fast_tanh(x) - x.tanh()).abs() < 1e-4, "{x}");
+        }
+    }
+
+    #[test]
+    fn the_dc_blocker_takes_out_an_offset_and_keeps_the_rest() {
+        let mut u = Utility::default();
+        u.set(&UtilitySettings {
+            on: true,
+            dc: true,
+            ..Default::default()
+        });
+        let x: Vec<f32> = sine(200.0, 0.3, 48_000).iter().map(|v| v + 0.4).collect();
+        let (mut l, mut r) = (x.clone(), x.clone());
+        for (a, b) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            u.process(a, b);
+        }
+        let mean = l[24_000..].iter().sum::<f32>() / 24_000.0;
+        assert!(mean.abs() < 1e-3, "{mean}");
+        assert!((peak(&l[24_000..]) - 0.3).abs() < 0.01);
     }
 
     #[test]

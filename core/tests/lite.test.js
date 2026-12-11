@@ -228,7 +228,7 @@ test('modulation, space and band devices: added on at their defaults, held to ra
   const { w, room } = song();
   for (const key of L.EFFECT_KEYS) L.addDevice(w, room.id, 1, key);
   let t = L.tracksOf(w, room.id)[1];
-  assert.deepEqual(t.chain, ['plugins', 'eq', 'comp', 'autoFilter', 'chorus', 'phaser', 'reverb', 'delay', 'multiband']);
+  assert.deepEqual(t.chain, ['plugins', 'eq', 'comp', 'autoFilter', 'chorus', 'phaser', 'reverb', 'delay', 'multiband', 'glue', 'limiter', 'eq8', 'redux']);
   for (const key of L.EFFECT_KEYS) assert.equal(t[key].on, true, key);
   assert.equal(t.autoFilter.type, 'lowpass');
   assert.equal(t.delay.sync, true);
@@ -853,4 +853,116 @@ test('mappings follow their tracks when lanes shift, and go with a removed track
   assert.deepEqual(L.midiMapOf(w.rooms[0]).map((m) => m.target), ['track:4:gain', 'track:1:pan', 'master:gain']);
   L.ungroup(w, room.id, g);
   assert.deepEqual(L.midiMapOf(w.rooms[0]).map((m) => m.target), ['track:3:gain', 'track:1:pan', 'master:gain']);
+});
+
+// ---- The Wavetable synth, Sampler zones and slicing ----
+
+test('a Wavetable synth keeps its settings valid and its user tables in the song', () => {
+  const { w, room } = song();
+  const x = L.wavetableOf(null);
+  assert.equal(x.osc.length, 2);
+  assert.equal(x.osc[0].on, true);
+  assert.equal(x.osc[1].on, false);
+  assert.equal(x.mods.length, L.MOD_SLOTS);
+  assert.equal(x.filter[0].type, 'lowpass');
+  const odd = L.wavetableOf({
+    osc: [{ table: 'nope', unison: 40, position: 3 }, { table: 'user', media: null }],
+    filter: [{ type: 'comb', cutoff: 1e9 }],
+    mods: [{ source: 'lfo1', dest: 'posA', amount: 7 }, { source: 'moon', dest: 'pan' }],
+    lfo: [{ shape: 'zigzag', rate: -1 }],
+  });
+  assert.equal(odd.osc[0].table, 'basic');
+  assert.equal(odd.osc[0].unison, L.UNISON);
+  assert.equal(odd.osc[0].position, 1);
+  assert.equal(odd.osc[1].table, 'basic', 'a user table needs its file');
+  assert.equal(odd.filter[0].type, 'lowpass');
+  assert.equal(odd.filter[0].cutoff, 20000);
+  assert.deepEqual(odd.mods[0], { source: 'lfo1', dest: 'posA', amount: 1 });
+  assert.equal(odd.mods[1].source, 'none');
+  assert.equal(odd.lfo[0].shape, 'sine');
+  assert.equal(odd.lfo[0].rate, 0.01);
+
+  L.setInstrument(w, room.id, 4, 'wavetable');
+  L.setTrack(w, room.id, 4, { wavetable: { osc: [{ table: 'user', media: 'mw', name: 'Vowels', position: 0.4 }, { on: true, table: 'fold' }] } });
+  const t = L.tracksOf(w, room.id)[4];
+  assert.equal(t.instrumentKind, 'wavetable');
+  assert.equal(t.wavetable.osc[0].table, 'user');
+  assert.equal(t.wavetable.osc[1].table, 'fold');
+  assert.equal(t.wavetable.gain, -12, 'what was left out keeps its default');
+  assert.ok(L.instrumentMedia(w, room.id).includes('mw'));
+  const saved = room.tracks?.find((s) => s.lane === 4) ?? M.roomOf?.(w, room.id)?.tracks?.find((s) => s.lane === 4);
+  if (saved) assert.equal(saved.wavetable.osc[0].media, 'mw');
+});
+
+test('Sampler zones: chromatic drops, transient and beat slices, and Slice to Drum Rack', () => {
+  const { w, room } = song();
+  const zones = L.chromaticZones([{ media: 'a', name: 'A' }, { media: 'b', name: 'B' }, { media: 'c', name: 'C' }], 60);
+  assert.deepEqual(zones.map((z) => [z.lo, z.hi, z.root]), [[60, 60, 60], [61, 61, 61], [62, 62, 62]]);
+  assert.equal(L.zoneOf({ lo: 10 }), null, 'a zone needs its sample');
+  const z = L.zoneOf({ media: 'x', lo: 70, hi: 60, vlo: 0, vhi: 500, start: 0.8, end: 0.1 });
+  assert.deepEqual([z.lo, z.hi, z.vlo, z.vhi], [70, 70, 1, 127]);
+  assert.ok(z.end > z.start);
+  // Transients 0.5 s and 1 s into a 2 s loop (and one too close to keep).
+  assert.deepEqual(L.transientSlices([1.0, 0.5, 0.52], 2), [[0, 0.25], [0.25, 0.5], [0.5, 1]]);
+  assert.deepEqual(L.transientSlices([0.1], 2, 0.25, 0.75), [[0.25, 0.75]], 'only within the played part');
+  // Quarter notes at 120 bpm in a 2 s loop: four slices.
+  assert.deepEqual(L.beatSlices(2, 120, 1), [[0, 0.25], [0.25, 0.5], [0.5, 0.75], [0.75, 1]]);
+  assert.equal(L.beatSlices(100, 120, 0.25).length, L.ZONES);
+  const slices = L.sliceZones('loop', 'Beat', L.beatSlices(2, 120, 1));
+  assert.deepEqual(slices.map((s) => [s.lo, s.root, s.name]), [[36, 36, 'Beat 1'], [37, 37, 'Beat 2'], [38, 38, 'Beat 3'], [39, 39, 'Beat 4']]);
+
+  L.setInstrument(w, room.id, 3, 'sampler');
+  L.setTrack(w, room.id, 3, { sampler: { media: 'loop', zones: slices, loopXfade: 0.3 } });
+  let t = L.tracksOf(w, room.id)[3];
+  assert.equal(t.sampler.zones.length, 4);
+  assert.equal(t.sampler.loopXfade, 0.3);
+  assert.ok(L.instrumentMedia(w, room.id).includes('loop'));
+  assert.equal(L.slicesToDrumRack(w, room.id, 5), null, 'no zones there');
+  L.slicesToDrumRack(w, room.id, 3);
+  t = L.tracksOf(w, room.id)[3];
+  assert.equal(t.instrumentKind, 'drums');
+  assert.deepEqual(t.drums.pads.slice(0, 4).map((p) => [p.media, p.start, p.end, p.oneShot]), [['loop', 0, 0.25, true], ['loop', 0.25, 0.5, true], ['loop', 0.5, 0.75, true], ['loop', 0.75, 1, true]]);
+  assert.equal(t.drums.pads[4].media, null);
+  assert.equal(t.sampler.zones.length, 4, 'the Sampler keeps its slices');
+});
+
+test('the new inserts: Glue, Limiter, EQ Eight and Redux held to range; Saturator quality and curves; Utility DC', () => {
+  const g = L.glueOf({ ratio: 3, threshold: -90, release: -5, clip: 1 });
+  assert.deepEqual([g.ratio, g.threshold, g.release, g.clip, g.mix], [4, -40, 0, true, 1]);
+  assert.deepEqual(L.trackLimiterOf({ ceiling: 3, gain: 50 }), { on: false, gain: 24, ceiling: 0, release: 100 });
+  const r = L.reduxOf({ bits: 40, rate: 5 });
+  assert.deepEqual([r.bits, r.rate], [16, 100]);
+  assert.equal(L.saturatorOf({ oversample: 3 }).oversample, 1);
+  assert.equal(L.saturatorOf({ oversample: 4, curve: 'fold' }).oversample, 4);
+  assert.equal(L.saturatorOf({ curve: 'tape' }).curve, 'tape');
+  assert.equal(L.saturatorOf(null).oversample, 1, 'older songs: as they were');
+  assert.equal(L.utilityOf({ dc: 1 }).dc, true);
+  assert.equal(L.utilityOf(null).dc, false);
+
+  const e = L.eq8Of({ bands: [{ type: 'lowCut48', freq: 100, on: true }, { type: 'zigzag', gain: 40 }] });
+  assert.equal(e.bands.length, L.EQ8_BANDS);
+  assert.equal(e.bands[1].type, 'lowShelf', 'an unknown type keeps the band’s own');
+  assert.equal(e.bands[1].gain, 15);
+  // Flat at its defaults (bells and shelves at 0 dB; the cuts off).
+  for (const f of [20, 100, 1000, 10000, 20000]) assert.ok(Math.abs(L.eq8Db(L.eq8Of(null), f)) < 1e-9);
+  // 48 dB an octave, as the engine (inserts.rs eq_eight_bands_shape_as_drawn).
+  const cut = L.eq8Of({ bands: [{ type: 'lowCut48', freq: 100, on: true }] });
+  assert.ok(Math.abs(L.eq8Db(cut, 100) + 3) < 0.3, `${L.eq8Db(cut, 100)}`);
+  assert.ok(Math.abs(L.eq8Db(cut, 50) - L.eq8Db(cut, 100) + 48) < 3);
+  const bell = L.eq8Of({ output: -2, bands: [{ on: false }, { on: false }, { type: 'bell', freq: 1000, gain: 6, q: 1, on: true }] });
+  assert.ok(Math.abs(L.eq8Db(bell, 1000) - 4) < 0.05);
+  const res = { on: true, type: 'highCut12', freq: 2000, gain: 0, q: 4 };
+  assert.ok(Math.abs(L.eq8BandDb(res, 2000) - 12.04) < 0.2);
+
+  // Added to a track, on, and kept in the song; a return keeps them only once changed.
+  const { w, room } = song();
+  L.addDevice(w, room.id, 2, 'eq8');
+  L.setTrack(w, room.id, 2, { eq8: { bands: e.bands }, saturator: { oversample: 2 } });
+  const t = L.tracksOf(w, room.id)[2];
+  assert.equal(t.eq8.on, true);
+  assert.equal(t.eq8.bands[0].type, 'lowCut48');
+  assert.equal(t.saturator.oversample, 2);
+  assert.deepEqual(t.chain.slice(-1), ['eq8']);
+  const r0 = L.returnsOf(M.roomOf(w, room.id))[0];
+  assert.equal(r0.glue.on, false);
 });

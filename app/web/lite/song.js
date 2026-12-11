@@ -9,6 +9,7 @@ import { RATE } from './engine.js';
 import { MessageRecorder } from './native.js';
 import { wavFloat32, same } from './wav.js';
 import { splitPasses } from './takes.js';
+import { parseWav } from './wavetables.js';
 import { changedRegion, splice } from './warp.js';
 import * as A from '../../../core/arrange.js';
 
@@ -201,6 +202,27 @@ export class Song {
       })());
     }
     return this.audio.get(id);
+  }
+
+  // A wavetable WAV of the song for the Wavetable synth: its cycles as written (not resampled,
+  // so each stays 2048 samples), handed to the engine. { sample, data } or null.
+  wavetableMedia(id) {
+    const key = `wt:${id}`;
+    if (!this.audio.has(key)) {
+      this.audio.set(key, (async () => {
+        const f = this.files[id];
+        if (!f?.data) return null;
+        const bytes = fromBase64(f.data);
+        let data = parseWav(bytes)?.channels[0] || null;
+        if (!data) {
+          // Not a WAV: what the browser decodes (at the song's rate).
+          try { data = (await this.engine.decode(bytes.slice())).getChannelData(0); } catch { return null; }
+        }
+        const sample = await this.engine.addSample({ numberOfChannels: 1, getChannelData: () => data });
+        return { sample, data };
+      })());
+    }
+    return this.audio.get(key);
   }
 
   // The audio a clip plays: its recording, or, when warped, the recording rendered through
@@ -421,12 +443,21 @@ export class Song {
       if (t.instrument && t.instrumentKind === 'sampler') {
         const a = t.sampler.media ? await this.media(t.sampler.media) : null;
         this.engine.sampler(t.lane, a?.sample ?? null, t.sampler);
+        for (let i = 0; i < L.ZONES; i++) {
+          const z = t.sampler.zones[i];
+          const za = z ? await this.media(z.media) : null;
+          this.engine.zone(t.lane, i, za?.sample ?? null, z ?? null);
+        }
       } else if (t.instrument && t.instrumentKind === 'drums') {
         for (let i = 0; i < L.PADS; i++) {
           const p = t.drums.pads[i];
           const a = p.media ? await this.media(p.media) : null;
           this.engine.pad(t.lane, i, a?.sample ?? null, p);
         }
+      } else if (t.instrument && t.instrumentKind === 'wavetable') {
+        const ids = [];
+        for (const o of t.wavetable.osc) ids.push(o.table === 'user' && o.media ? (await this.wavetableMedia(o.media))?.sample ?? null : null);
+        this.engine.wavetable(t.lane, t.wavetable, ids);
       }
       const laneMidi = midi.filter((c) => c.lane === t.lane);
       for (const a of L.AUTOMATABLE) {
@@ -754,14 +785,30 @@ export class Song {
       const { c: _, start: at, ...rest } = e;
       clips.push({ track: c.lane, sample: index.get(k), start: at, ...rest, lane: c.lane, id: c.id });
     }
-    const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
+    const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
     // The Sampler's and the pads' samples, by their index in `samples`.
-    const samplers = [], pads = [];
+    const samplers = [], pads = [], wavetables = [], zones = [];
     for (const t of this.tracks()) {
       if (!t.instrument) continue;
+      if (t.instrumentKind === 'wavetable') {
+        const idx = [];
+        for (const o of t.wavetable.osc) {
+          const a = o.table === 'user' && o.media ? await this.wavetableMedia(o.media) : null;
+          idx.push(a ? keep(`wt:${o.media}`, { numberOfChannels: 1, getChannelData: () => a.data }) : null);
+        }
+        wavetables.push({ track: t.lane, settings: t.wavetable, samples: idx });
+      }
       if (t.instrumentKind === 'sampler' && t.sampler.media) {
         const a = await this.media(t.sampler.media);
         if (a?.buffer) samplers.push({ track: t.lane, sample: keep(`${t.sampler.media}@1`, a.buffer), settings: t.sampler });
+      }
+      if (t.instrumentKind === 'sampler') {
+        if (!t.sampler.media) samplers.push({ track: t.lane, sample: null, settings: t.sampler });
+        for (let i = 0; i < t.sampler.zones.length; i++) {
+          const z = t.sampler.zones[i];
+          const a = await this.media(z.media);
+          if (a?.buffer) zones.push({ track: t.lane, zone: i, sample: keep(`${z.media}@1`, a.buffer), settings: z });
+        }
       } else if (t.instrumentKind === 'drums') {
         for (let i = 0; i < L.PADS; i++) {
           const p = t.drums.pads[i];
@@ -782,7 +829,7 @@ export class Song {
         track: t.lane, param: a.param, points: points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]),
       })));
     return {
-      tracks, samples, clips, midi, automation, samplers, pads, master: L.masterOf(this.room).gain, masterFx: L.masterOf(this.room), returns: L.returnsOf(this.room),
+      tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, master: L.masterOf(this.room).gain, masterFx: L.masterOf(this.room), returns: L.returnsOf(this.room),
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
       tempoMap: tempoMapMessage(tempo),
       start: Math.round(start * RATE), end: Math.round(end * RATE),

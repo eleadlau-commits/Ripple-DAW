@@ -10,6 +10,11 @@
 
 use crate::devices::Device;
 use crate::fx::{self, coef_ms, db_to_gain, fast_db, fast_gain, Coefs};
+use crate::inserts::{
+    BandKind, Eq8, Eq8Band, Eq8Settings, Glue, GlueSettings, InsertLimiter, Redux, ReduxSettings,
+    EQ8_BANDS,
+};
+use crate::master::LimiterSettings;
 use crate::SAMPLE_RATE;
 
 const FS: f32 = SAMPLE_RATE as f32;
@@ -1259,10 +1264,14 @@ pub enum Effect {
     Reverb(ReverbFxSettings),
     Delay(DelayFxSettings),
     Multiband(MultibandSettings),
+    Glue(GlueSettings),
+    Limiter(LimiterSettings),
+    Eq8(Eq8Settings),
+    Redux(ReduxSettings),
 }
 
 /// How many numbers [`Effect::from_floats`] reads at most.
-pub const EFFECT_FLOATS: usize = 32;
+pub const EFFECT_FLOATS: usize = 48;
 
 impl Effect {
     pub fn device(&self) -> Device {
@@ -1273,6 +1282,10 @@ impl Effect {
             Effect::Reverb(_) => Device::Reverb,
             Effect::Delay(_) => Device::Delay,
             Effect::Multiband(_) => Device::Multiband,
+            Effect::Glue(_) => Device::Glue,
+            Effect::Limiter(_) => Device::Limiter,
+            Effect::Eq8(_) => Device::Eq8,
+            Effect::Redux(_) => Device::Redux,
         }
     }
 
@@ -1288,6 +1301,12 @@ impl Effect {
     /// * Delay: on, sync, beats, ms, feedback, ping-pong, tone, mix.
     /// * Multiband: on, low crossover, high crossover, amount, output, then per band (low, mid,
     ///   high) above, ratio, below, below ratio, attack, release, gain.
+    /// * Glue: on, threshold, ratio, attack (ms), release (ms, 0 auto), makeup, range, soft clip,
+    ///   mix.
+    /// * Limiter: on, gain, ceiling, release (ms).
+    /// * EQ Eight: on, output (dB), then per band (8): on, kind (low cut 48, low cut 12, low
+    ///   shelf, bell, notch, high shelf, high cut 12, high cut 48), freq, gain, Q.
+    /// * Redux: on, bits, rate (Hz), mix.
     ///
     /// `None` for another device or too few numbers.
     pub fn from_floats(device: Device, v: &[f32]) -> Option<Effect> {
@@ -1297,6 +1316,9 @@ impl Effect {
             Device::Phaser => 9,
             Device::Delay => 8,
             Device::Multiband => 26,
+            Device::Glue => 9,
+            Device::Limiter | Device::Redux => 4,
+            Device::Eq8 => 2 + 5 * EQ8_BANDS,
             _ => return None,
         };
         if v.len() < need {
@@ -1358,6 +1380,43 @@ impl Effect {
                 tone: v[6],
                 mix: v[7],
             }),
+            Device::Glue => Effect::Glue(GlueSettings {
+                on: b(0),
+                threshold_db: v[1],
+                ratio: v[2],
+                attack_ms: v[3],
+                release_ms: v[4],
+                makeup_db: v[5],
+                range_db: v[6],
+                soft_clip: b(7),
+                mix: v[8],
+            }),
+            Device::Limiter => Effect::Limiter(LimiterSettings {
+                on: b(0),
+                gain_db: v[1],
+                ceiling_db: v[2],
+                release_ms: v[3],
+            }),
+            Device::Eq8 => Effect::Eq8(Eq8Settings {
+                on: b(0),
+                output_db: v[1],
+                bands: std::array::from_fn(|k| {
+                    let o = 2 + 5 * k;
+                    Eq8Band {
+                        on: b(o),
+                        kind: BandKind::from_index(v[o + 1].max(0.0) as u32),
+                        freq: v[o + 2],
+                        gain_db: v[o + 3],
+                        q: v[o + 4],
+                    }
+                }),
+            }),
+            Device::Redux => Effect::Redux(ReduxSettings {
+                on: b(0),
+                bits: v[1],
+                rate: v[2],
+                mix: v[3],
+            }),
             _ => {
                 let band = |o: usize| BandSettings {
                     above: v[o],
@@ -1389,6 +1448,10 @@ impl Effect {
             Effect::Reverb(s) => s.on,
             Effect::Delay(s) => s.on,
             Effect::Multiband(s) => s.on,
+            Effect::Glue(s) => s.on,
+            Effect::Limiter(s) => s.on,
+            Effect::Eq8(s) => s.on,
+            Effect::Redux(s) => s.on,
         }
     }
 }
@@ -1402,6 +1465,10 @@ pub struct Effects {
     pub reverb: ReverbFx,
     pub delay: DelayFx,
     pub multiband: Multiband,
+    pub glue: Glue,
+    pub limiter: InsertLimiter,
+    pub eq8: Eq8,
+    pub redux: Redux,
 }
 
 impl Effects {
@@ -1426,6 +1493,10 @@ impl Effects {
             Device::Reverb => self.reverb.process(left, right),
             Device::Delay => self.delay.process(left, right, clock),
             Device::Multiband => self.multiband.process(left, right),
+            Device::Glue => self.glue.process(left, right),
+            Device::Limiter => self.limiter.process(left, right),
+            Device::Eq8 => self.eq8.process(left, right),
+            Device::Redux => self.redux.process(left, right),
             _ => return false,
         }
         true

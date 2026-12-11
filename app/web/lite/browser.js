@@ -7,7 +7,7 @@
 // Rules (tree, keys, search, the virtual window) are in browser-index.js, with their tests.
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
-import { FACTORY, FACTORY_KIT, KIND_NAMES, decodePreset, capture, applyPreset, mediaOf } from './presets.js';
+import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, INSTRUMENTS, KIND_NAMES, decodePreset, capture, applyPreset, mediaOf } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -82,6 +82,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     add({ id: 'instruments', name: 'Instruments', kind: 'cat', parent: null, children: [], unsearchable: true });
     add({ id: 'inst-synth', name: 'Synth', kind: 'instrument', inst: 'synth', parent: 'instruments', children: [], tags: 'instrument' });
     for (const p of FACTORY) add({ id: `fp-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-synth', tags: 'synth preset' });
+    add({ id: 'inst-wavetable', name: 'Wavetable', kind: 'instrument', inst: 'wavetable', parent: 'instruments', children: [], tags: 'instrument synth wavetable' });
+    for (const p of FACTORY_WAVETABLE) add({ id: `fpw-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-wavetable', tags: 'wavetable synth preset' });
     add({ id: 'inst-sampler', name: 'Sampler', kind: 'instrument', inst: 'sampler', parent: 'instruments', children: [], tags: 'instrument' });
     add({ id: 'inst-drums', name: 'Drum Rack', kind: 'instrument', inst: 'drums', parent: 'instruments', children: [], tags: 'instrument kit drums' });
     add({ id: 'fp-kit', name: FACTORY_KIT.name, kind: 'preset', preset: FACTORY_KIT, parent: 'inst-drums', tags: 'drum kit' });
@@ -119,7 +121,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   }
 
   // The user's presets under their device (or instrument).
-  const presetFolder = (kind) => (kind === 'synth' ? 'inst-synth' : kind === 'sampler' ? 'inst-sampler' : kind === 'drums' ? 'inst-drums' : `dev-${kind}`);
+  const presetFolder = (kind) => (INSTRUMENTS.includes(kind) ? `inst-${kind}` : `dev-${kind}`);
   function fillPresets() {
     for (const n of [...tree.nodes.values()]) if (n.user && n.kind === 'preset') tree.remove(n.id);
     for (const r of [...userPresets.values()].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -344,7 +346,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     const t = ui.tracks[lane] || (L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : null);
     if (!t) return false;
     if (t.group) { toast('A group track plays no instrument or device of its own'); return false; }
-    if (t.ret && ['synth', 'sampler', 'drums'].includes(p.kind)) { toast('A return track plays no instrument'); return false; }
+    if (t.ret && INSTRUMENTS.includes(p.kind)) { toast('A return track plays no instrument'); return false; }
     await presetSamples(p);
     await change(`Load ${p.name}`, (w, r) => applyPreset(w, r, lane, p));
     toast(`${p.name} on ${t.name}`);
@@ -500,7 +502,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   // Enter: the selected track at the playhead; in the Session View, the selected slot; a device
   // or a plug-in, the chain shown.
   function defaultTarget(n) {
-    if (['device', 'plugin'].includes(n.kind) || (n.kind === 'preset' && !['synth', 'sampler', 'drums'].includes(n.preset.kind))) return { type: 'chain', lane: chainLane() };
+    if (['device', 'plugin'].includes(n.kind) || (n.kind === 'preset' && !INSTRUMENTS.includes(n.preset.kind))) return { type: 'chain', lane: chainLane() };
     const slot = actions.sessionSlot();
     if (slot && (n.kind === 'sample' || n.kind === 'clip')) return { type: 'slot', ...slot };
     return { type: 'track', lane: ui.lane, at: actions.position() };

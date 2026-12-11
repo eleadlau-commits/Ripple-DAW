@@ -19,8 +19,9 @@ use ripple_engine::devices::{
 use ripple_engine::effects::Effect;
 use ripple_engine::fx::{CompSettings, EqSettings};
 use ripple_engine::master::LimiterSettings;
-use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
+use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings, ZoneSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
+use ripple_engine::wavetable::{Wavetable, WavetableSettings};
 use ripple_engine::{
     Clip, ClipShape, Command, Config, Control, Controller, Engine, Envelope, EventKind, MidiClip,
     Monitor, Note, Notes, Param, Recording, Sample, SessionClip, Slot, TrackInput,
@@ -103,6 +104,7 @@ pub fn config(max_block: usize) -> Config {
         // Plug-in delay compensation up to a third of a second a track (64 tracks: 8 MB).
         max_latency: 16_384,
         returns: ripple_engine::RETURNS,
+        voices: 16,
     }
 }
 
@@ -172,6 +174,7 @@ pub struct Saturator {
     pub tone: f32,
     pub mix: f32,
     pub output: f32,
+    pub oversample: u32,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -197,6 +200,7 @@ pub struct Utility {
     pub bass_mono: f32,
     pub invert_left: bool,
     pub invert_right: bool,
+    pub dc: bool,
 }
 
 impl Saturator {
@@ -204,6 +208,8 @@ impl Saturator {
         let curve = match self.curve.as_str() {
             "soft" => Curve::Soft,
             "hard" => Curve::Hard,
+            "tape" => Curve::Tape,
+            "fold" => Curve::Fold,
             _ => Curve::Warm,
         };
         SaturatorSettings {
@@ -213,6 +219,7 @@ impl Saturator {
             tone_db: self.tone,
             mix: self.mix,
             output_db: self.output,
+            oversample: self.oversample.max(1),
         }
     }
 }
@@ -241,6 +248,7 @@ impl Utility {
             bass_mono_hz: self.bass_mono,
             invert_left: self.invert_left,
             invert_right: self.invert_right,
+            dc: self.dc,
         }
     }
 }
@@ -469,6 +477,40 @@ pub struct SamplerJson {
     pub filter_amp: Env,
     pub gain: f32,
     pub pan: f32,
+    pub loop_xfade: f32,
+}
+
+/// One Sampler zone of core/lite.js samplerOf's `zones` (the media reference stays in the
+/// page): keys and velocities inclusive.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ZoneJson {
+    pub lo: f32,
+    pub hi: f32,
+    pub vlo: f32,
+    pub vhi: f32,
+    pub root: f32,
+    pub start: f32,
+    pub end: f32,
+    pub tune: f32,
+    pub gain: f32,
+}
+
+impl ZoneJson {
+    pub fn settings(&self) -> ZoneSettings {
+        let key = |x: f32| x.clamp(0.0, 127.0) as u8;
+        ZoneSettings {
+            lo: key(self.lo),
+            hi: key(self.hi),
+            vlo: key(self.vlo),
+            vhi: key(self.vhi),
+            root: key(self.root),
+            start: self.start,
+            end: self.end,
+            tune: self.tune,
+            gain_db: self.gain,
+        }
+    }
 }
 
 fn filter_kind(name: &str) -> FilterKind {
@@ -500,8 +542,18 @@ impl SamplerJson {
             filter_adsr: adsr(&self.filter_amp),
             gain_db: self.gain,
             pan: self.pan,
+            loop_xfade: self.loop_xfade,
         }
     }
+}
+
+/// Where an oscillator's table comes from: a built-in (`wavetable::BUILTINS` index), or a
+/// sample (an id from POST /sample: a wavetable WAV's cycles); neither leaves it silent.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct WavetableSource {
+    pub builtin: Option<u32>,
+    pub sample: Option<i64>,
 }
 
 /// One pad of core/lite.js drumsOf.
@@ -733,6 +785,24 @@ pub enum Msg {
         sample: Option<i64>,
         #[serde(default)]
         settings: Option<SamplerJson>,
+    },
+    /// A track's Wavetable synth: its settings as numbers (mixwasm.js `wavetableFloats`,
+    /// `WavetableSettings::from_floats`'s order), and its oscillators' tables when they change.
+    Wavetable {
+        track: usize,
+        #[serde(default)]
+        floats: Option<Vec<f32>>,
+        #[serde(default)]
+        tables: Option<Vec<WavetableSource>>,
+    },
+    /// One Sampler zone (0..32), as `sampler`.
+    Zone {
+        track: usize,
+        zone: usize,
+        #[serde(default)]
+        sample: Option<i64>,
+        #[serde(default)]
+        settings: Option<ZoneJson>,
     },
     /// One Drum Rack pad (0..16), as `sampler`.
     Pad {
@@ -1492,6 +1562,7 @@ impl Backend {
                     let kind = match kind.as_deref() {
                         Some("sampler") => Kind::Sampler,
                         Some("drums") => Kind::Drums,
+                        Some("wavetable") => Kind::Wavetable,
                         _ => Kind::Synth,
                     };
                     self.send(Command::SetInstrumentKind { track, kind });
@@ -1511,6 +1582,50 @@ impl Backend {
                 if let Some(id) = sample {
                     let sample = self.sample_of(id);
                     self.send(Command::SetSamplerSample { track, sample });
+                }
+            }
+            Msg::Zone {
+                track,
+                zone,
+                sample,
+                settings,
+            } => {
+                if let Some(s) = settings {
+                    self.send(Command::SetSamplerZone {
+                        track,
+                        zone,
+                        settings: s.settings(),
+                    });
+                }
+                if let Some(id) = sample {
+                    let sample = self.sample_of(id);
+                    self.send(Command::SetSamplerZoneSample {
+                        track,
+                        zone,
+                        sample,
+                    });
+                }
+            }
+            Msg::Wavetable {
+                track,
+                floats,
+                tables,
+            } => {
+                if let Some(v) = floats {
+                    self.send(Command::SetWavetable {
+                        track,
+                        settings: WavetableSettings::from_floats(&v),
+                    });
+                }
+                for (osc, src) in tables.unwrap_or_default().iter().enumerate().take(2) {
+                    let table = match (src.builtin, src.sample) {
+                        (Some(i), _) => Wavetable::shared(i as usize),
+                        (None, Some(id)) => self
+                            .sample_of(id)
+                            .map(|s| Arc::new(Wavetable::from_samples(&s.left))),
+                        _ => None,
+                    };
+                    self.send(Command::SetWavetableTable { track, osc, table });
                 }
             }
             Msg::Pad {

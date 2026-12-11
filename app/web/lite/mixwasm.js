@@ -24,11 +24,11 @@ export function applyTrackFx(w, lane, t) {
   const c = t.comp;
   if (c) w.rl_track_comp(lane, c.on ? 1 : 0, c.threshold, c.ratio, c.attack, c.release, c.knee, c.makeup);
   const s = t.saturator;
-  if (s) w.rl_track_saturator(lane, s.on ? 1 : 0, CURVE[s.curve] ?? 0, s.drive, s.tone, s.mix, s.output);
+  if (s) w.rl_track_saturator(lane, s.on ? 1 : 0, CURVE[s.curve] ?? 0, s.drive, s.tone, s.mix, s.output, s.oversample ?? 1);
   const g = t.gate;
   if (g) w.rl_track_gate(lane, g.on ? 1 : 0, g.threshold, g.return, g.range, g.attack, g.hold, g.release);
   const u = t.utility;
-  if (u) w.rl_track_utility(lane, u.on ? 1 : 0, u.gain, u.width, u.bassMono, (u.mono ? 1 : 0) | (u.invertLeft ? 2 : 0) | (u.invertRight ? 4 : 0));
+  if (u) w.rl_track_utility(lane, u.on ? 1 : 0, u.gain, u.width, u.bassMono, (u.mono ? 1 : 0) | (u.invertLeft ? 2 : 0) | (u.invertRight ? 4 : 0) | (u.dc ? 8 : 0));
   if (t.output !== undefined) w.rl_track_output(lane, t.output ?? -1);
   if (t.sidechain) {
     w.rl_sidechain(lane, DEVICE_CODE.comp, t.sidechain.comp ?? -1, t.sidechain.compPre ? 1 : 0);
@@ -42,13 +42,15 @@ export function applyTrackFx(w, lane, t) {
   }
   if (t.chain) {
     const codes = t.chain.map((k) => DEVICE_CODE[k]).filter((x) => x != null);
-    w.rl_track_chain(lane, packChain(codes), codes.length);
+    const [lo, hi] = packChain(codes);
+    w.rl_track_chain(lane, lo, hi, codes.length);
   }
 }
 
-const CURVE = { warm: 0, soft: 1, hard: 2 };
+const CURVE = { warm: 0, soft: 1, hard: 2, tape: 3, fold: 4 };
 // The engine's device codes (ripple_engine::devices::Device::ALL; the page keeps names).
-const DEVICE_CODE = { plugins: 0, eq: 1, comp: 2, saturator: 3, gate: 4, utility: 5, reverb: 6, delay: 7, autoFilter: 8, chorus: 9, phaser: 10, multiband: 11 };
+const DEVICE_CODE = { plugins: 0, eq: 1, comp: 2, saturator: 3, gate: 4, utility: 5, reverb: 6, delay: 7, autoFilter: 8, chorus: 9, phaser: 10, multiband: 11, glue: 12, limiter: 13, eq8: 14, redux: 15 };
+const EQ8_TYPE = { lowCut48: 0, lowCut12: 1, lowShelf: 2, bell: 3, notch: 4, highShelf: 5, highCut12: 6, highCut48: 7 };
 
 const FILTER_TYPE = { lowpass: 0, highpass: 1, bandpass: 2, notch: 3 };
 const LFO_SHAPE = { sine: 0, triangle: 1, sawUp: 2, sawDown: 3, square: 4, random: 5 };
@@ -64,10 +66,14 @@ export function effectFloats(key, x) {
     case 'delay': return [b(x.on), b(x.sync), x.beats, x.time, x.feedback, b(x.pingPong), x.tone, x.mix];
     case 'multiband': return [b(x.on), x.lowFreq, x.highFreq, x.amount, x.output,
       ...['low', 'mid', 'high'].flatMap((k) => [x[`${k}Above`], x[`${k}Ratio`], x[`${k}Below`], x[`${k}Up`], x[`${k}Attack`], x[`${k}Release`], x[`${k}Gain`]])];
+    case 'glue': return [b(x.on), x.threshold, x.ratio, x.attack, x.release, x.makeup, x.range, b(x.clip), x.mix];
+    case 'limiter': return [b(x.on), x.gain, x.ceiling, x.release];
+    case 'eq8': return [b(x.on), x.output, ...x.bands.flatMap((q) => [b(q.on), EQ8_TYPE[q.type] ?? 3, q.freq, q.gain, q.q])];
+    case 'redux': return [b(x.on), x.bits, x.rate, x.mix];
     default: return null;
   }
 }
-const EFFECT_KEYS = ['autoFilter', 'chorus', 'phaser', 'reverb', 'delay', 'multiband'];
+const EFFECT_KEYS = ['autoFilter', 'chorus', 'phaser', 'reverb', 'delay', 'multiband', 'glue', 'limiter', 'eq8', 'redux'];
 // A track's Auto Filter, Chorus, Phaser, Reverb, Delay and Multiband as numbers, by key (those
 // it has settings for).
 export function effectsOf(t) {
@@ -75,8 +81,10 @@ export function effectsOf(t) {
   for (const k of EFFECT_KEYS) if (t[k]) out[k] = effectFloats(k, t[k]);
   return out;
 }
-// Up to twelve codes, four bits each from the lowest.
-export const packChain = (codes) => codes.reduce((p, c, i) => p + c * 16 ** i, 0);
+// Up to sixteen codes, four bits each from the lowest: the first twelve, then the rest (each
+// part exact in a float).
+const pack = (codes) => codes.reduce((p, c, i) => p + c * 16 ** i, 0);
+export const packChain = (codes) => [pack(codes.slice(0, 12)), pack(codes.slice(12, 16))];
 
 // list: returnsOf(room): each return as the track it is (gain, pan, mute, solo, sends, devices).
 export function applyReturns(w, list) {
@@ -97,7 +105,7 @@ const WAVE = { sine: 0, triangle: 1, saw: 2, square: 3 };
 
 // A track's instrument: synthOf(...) settings, or null for an audio track; `kind` picks which
 // built-in instrument plays its notes ('synth', 'sampler' or 'drums').
-const KIND = { synth: 0, sampler: 1, drums: 2 };
+const KIND = { synth: 0, sampler: 1, drums: 2, wavetable: 3 };
 export function applyInstrument(w, lane, x, kind = 'synth') {
   if (!x) return w.rl_instrument_off(lane);
   const p = new Float32Array(w.memory.buffer, w.rl_synth_ptr(), 20);
@@ -110,6 +118,44 @@ export function applyInstrument(w, lane, x, kind = 'synth') {
   return r;
 }
 
+// The Wavetable synth's settings (core/lite.js wavetableOf) as the numbers the engine reads,
+// in ripple_engine::wavetable::WavetableSettings::from_floats's order.
+const WT_FILTER = { off: 0, lowpass: 1, highpass: 2, bandpass: 3, notch: 4, ladder: 5 };
+const WT_LFO = { sine: 0, triangle: 1, saw: 2, square: 3, random: 4 };
+const MOD_SOURCE = ['none', 'env2', 'env3', 'lfo1', 'lfo2', 'velocity', 'key', 'modwheel', 'pressure', 'random'];
+const MOD_DEST = ['none', 'posA', 'posB', 'pitchA', 'pitchB', 'pitch', 'cutoff1', 'cutoff2', 'res1', 'res2', 'levelA', 'levelB', 'volume', 'pan'];
+export const WAVETABLE_FLOATS = 75;
+export function wavetableFloats(x) {
+  const out = [];
+  for (const o of x.osc) out.push(o.on ? 1 : 0, o.position, o.semis, o.cents, o.level, o.pan, o.unison, o.detune, o.spread);
+  out.push(x.sub, x.noise);
+  for (const f of x.filter) out.push(WT_FILTER[f.type] ?? 0, f.cutoff, f.resonance, f.env, f.key, f.drive);
+  out.push(x.parallel ? 1 : 0);
+  for (const e of x.env) out.push(e.attack, e.decay, e.sustain, e.release);
+  for (const l of x.lfo) out.push(WT_LFO[l.shape] ?? 0, l.rate);
+  for (const m of x.mods) out.push(Math.max(0, MOD_SOURCE.indexOf(m.source)), Math.max(0, MOD_DEST.indexOf(m.dest)), m.amount);
+  out.push(x.velocity, x.gain);
+  return out;
+}
+// Each oscillator's table as the engine takes it: { builtin: index } or { sample: id } (a user
+// table, `ids[i]` the engine's sample of its cycles), or {} for none (silent).
+const BUILTIN = ['basic', 'pwm', 'formant', 'harmonics', 'sync', 'fold'];
+export function wavetableTables(x, ids = []) {
+  return x.osc.map((o, i) => (o.table === 'user' ? (ids[i] != null ? { sample: ids[i] } : {}) : { builtin: Math.max(0, BUILTIN.indexOf(o.table)) }));
+}
+// A track's Wavetable synth: m = { floats?, tables? } as wavetableFloats and wavetableTables
+// give them; what's left out stays as it is.
+export function applyWavetable(w, lane, m) {
+  if (m.floats) {
+    new Float32Array(w.memory.buffer, w.rl_wavetable_ptr(), WAVETABLE_FLOATS).set(m.floats);
+    w.rl_wavetable(lane);
+  }
+  (m.tables || []).forEach((t, osc) => {
+    if (t.builtin != null) w.rl_wavetable_builtin(lane, osc, t.builtin);
+    else if (t.sample != null) w.rl_wavetable_sample(lane, osc, t.sample);
+  });
+}
+
 const FILTER = { off: 0, lowpass: 1, highpass: 2 };
 const adsr = (a) => [a.attack, a.decay, a.sustain, a.release];
 
@@ -118,13 +164,27 @@ const adsr = (a) => [a.attack, a.decay, a.sustain, a.release];
 export function applySampler(w, lane, m) {
   const x = m.settings;
   if (x) {
-    new Float32Array(w.memory.buffer, w.rl_sampler_ptr(), 24).set([
+    new Float32Array(w.memory.buffer, w.rl_sampler_ptr(), 25).set([
       x.root, x.transpose, x.fine, x.start, x.end, x.loop ? 1 : 0, x.loopStart, x.loopEnd, x.oneShot ? 1 : 0,
       ...adsr(x.amp), x.velocity, FILTER[x.filter] ?? 0, x.cutoff, x.resonance, x.filterEnv, ...adsr(x.filterAmp), x.gain, x.pan,
+      x.loopXfade ?? 0,
     ]);
     w.rl_sampler(lane);
   }
   if (m.sample !== undefined) w.rl_sampler_sample(lane, m.sample ?? -1);
+}
+
+// One Sampler zone (0..31): m = { settings?: zoneOf(...), sample? } as applySampler. A zone
+// with no sample is silent (and while no zone has one the Sampler plays its own sample).
+export function applyZone(w, lane, zone, m) {
+  const x = m.settings;
+  if (x) {
+    new Float32Array(w.memory.buffer, w.rl_sampler_zone_ptr(), 9).set([
+      x.lo, x.hi, x.vlo, x.vhi, x.root, x.start, x.end, x.tune, x.gain,
+    ]);
+    w.rl_sampler_zone(lane, zone);
+  }
+  if (m.sample !== undefined) w.rl_sampler_zone_sample(lane, zone, m.sample ?? -1);
 }
 
 // One Drum Rack pad (0..15): m = { settings?: padOf(...), sample? } as applySampler.

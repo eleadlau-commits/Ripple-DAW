@@ -7,8 +7,11 @@ use ripple_engine::devices::{
 use ripple_engine::effects::{DelayFxSettings, Effect, ReverbFxSettings};
 use ripple_engine::fx::{CompSettings, EqSettings};
 use ripple_engine::master::LimiterSettings;
-use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings};
+use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings, ZoneSettings};
 use ripple_engine::synth::SynthSettings;
+use ripple_engine::wavetable::{
+    FilterType as WtFilter, LfoShape, ModDest, ModSlot, ModSource, Wavetable, WavetableSettings,
+};
 use ripple_engine::{
     new, Clip, ClipShape, Command, Config, Control, Envelope, EventKind, Follow, FollowAction,
     Input, LiveNote, MidiClip, Monitor, Note, NoteEvent, Notes, Param, Plugin, Quant, Sample,
@@ -97,6 +100,7 @@ fn process_never_allocates_or_frees() {
         record_buffer: 8192,
         max_latency: 2048,
         returns: ripple_engine::RETURNS,
+        voices: 16,
     });
     let sample = Arc::new(Sample::new(vec![0.25; 48_000], vec![0.25; 48_000]));
     // Two input channels; tracks record and monitor them.
@@ -273,10 +277,12 @@ fn process_never_allocates_or_frees() {
                 track: t,
                 saturator: SaturatorSettings {
                     on,
-                    curve: Curve::from_index(round % 3),
+                    curve: Curve::from_index(round % 5),
                     drive_db: 12.0,
                     tone_db: -3.0,
                     mix: 0.7,
+                    // 1x, 2x and 4x (a change of factor resets its filters and the latency).
+                    oversample: [1, 2, 4][(round % 3) as usize],
                     ..Default::default()
                 },
             })
@@ -297,6 +303,7 @@ fn process_never_allocates_or_frees() {
                     width: 1.5,
                     bass_mono_hz: if round % 3 == 0 { 0.0 } else { 120.0 },
                     invert_left: round % 5 == 0,
+                    dc: round % 2 == 1,
                     ..Default::default()
                 },
             })
@@ -350,6 +357,44 @@ fn process_never_allocates_or_frees() {
                         amount: x,
                         ..Default::default()
                     }),
+                    Effect::Glue(ripple_engine::inserts::GlueSettings {
+                        on,
+                        threshold_db: -30.0 * x,
+                        release_ms: if round % 2 == 0 { 0.0 } else { 300.0 },
+                        soft_clip: round % 3 == 0,
+                        mix: 1.0 - 0.5 * x,
+                        ..Default::default()
+                    }),
+                    // The Limiter switching on and off changes the latency (compensated again).
+                    Effect::Limiter(LimiterSettings {
+                        on: on && round % 4 != 1,
+                        gain_db: 6.0 * x,
+                        ..Default::default()
+                    }),
+                    Effect::Eq8({
+                        use ripple_engine::inserts::*;
+                        let mut s = Eq8Settings {
+                            on,
+                            output_db: -2.0,
+                            ..Default::default()
+                        };
+                        for (i, b) in s.bands.iter_mut().enumerate() {
+                            *b = Eq8Band {
+                                on: !(round as usize + i).is_multiple_of(3),
+                                kind: BandKind::from_index(i as u32 + round),
+                                freq: 40.0 * (2.0f32).powi(i as i32) * (1.0 + x),
+                                gain_db: 12.0 * (x - 0.5),
+                                q: 0.3 + 4.0 * x,
+                            };
+                        }
+                        s
+                    }),
+                    Effect::Redux(ripple_engine::inserts::ReduxSettings {
+                        on,
+                        bits: 2.0 + 14.0 * x,
+                        rate: 1000.0 + 40_000.0 * x,
+                        mix: x,
+                    }),
                 ];
                 for effect in effects {
                     ctl.send(Command::SetTrackEffect { track: t, effect })
@@ -390,6 +435,10 @@ fn process_never_allocates_or_frees() {
             })
             .unwrap();
             let order = [
+                Device::Redux,
+                Device::Eq8,
+                Device::Limiter,
+                Device::Glue,
                 Device::Multiband,
                 Device::Delay,
                 Device::Reverb,
@@ -403,7 +452,7 @@ fn process_never_allocates_or_frees() {
                 Device::Eq,
                 Device::Plugins,
             ];
-            let k = (round % 12) as usize;
+            let k = (round % 16) as usize;
             ctl.send(Command::SetTrackChain {
                 track: t,
                 chain: Chain::new(&order[k..]).unwrap(),
@@ -494,7 +543,7 @@ fn process_never_allocates_or_frees() {
         // The Sampler and the Drum Rack: track 6 cycles synth, sampler, drums; samples and
         // settings come and go (the old samples go back to be freed), pads choke, auditions.
         if round % 10 == 5 {
-            let kind = ripple_engine::sampler::Kind::from_index((round / 10) % 3);
+            let kind = ripple_engine::sampler::Kind::from_index((round / 10) % 4);
             ctl.send(Command::SetInstrumentKind { track: 6, kind })
                 .unwrap();
             ctl.send(Command::SetSamplerSample {
@@ -529,6 +578,104 @@ fn process_never_allocates_or_frees() {
                         tune: pad as f32 - 8.0,
                         ..Default::default()
                     },
+                })
+                .unwrap();
+            }
+            // Sampler zones: a few keyed and layered, with slices of the sample, a looped
+            // crossfade; samples come and go, and a zone that doesn't exist is refused.
+            for zone in 0..6 {
+                ctl.send(Command::SetSamplerZone {
+                    track: 6,
+                    zone,
+                    settings: ZoneSettings {
+                        lo: 40 + zone as u8 * 6,
+                        hi: 52 + zone as u8 * 6,
+                        vlo: if zone % 2 == 0 { 1 } else { 64 },
+                        root: 48 + zone as u8 * 6,
+                        start: zone as f32 / 6.0,
+                        end: (zone + 1) as f32 / 6.0,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+                ctl.send(Command::SetSamplerZoneSample {
+                    track: 6,
+                    zone,
+                    sample: (!(zone + round as usize).is_multiple_of(4)).then(|| sample.clone()),
+                })
+                .unwrap();
+            }
+            ctl.send(Command::SetSamplerZoneSample {
+                track: 6,
+                zone: 999,
+                sample: Some(sample.clone()),
+            })
+            .unwrap();
+            ctl.send(Command::SetSampler {
+                track: 6,
+                settings: SamplerSettings {
+                    loop_on: true,
+                    loop_start: 0.3,
+                    loop_end: 0.8,
+                    loop_xfade: 0.4,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            // The Wavetable synth: settings with every matrix slot busy, unison, both filter
+            // kinds and parallel routing; tables come and go (the old ones go back).
+            let mut wt = WavetableSettings::default();
+            wt.osc[1].on = true;
+            wt.osc[0].unison = 1 + round % 8;
+            wt.osc[1].unison = 8 - round % 8;
+            wt.osc[0].spread = (round % 3) as f32 * 0.5;
+            wt.sub = 0.5;
+            wt.noise = 0.1;
+            wt.parallel = round % 20 == 5;
+            wt.filter[0].kind = WtFilter::from_index(round % 6);
+            wt.filter[1].kind = WtFilter::from_index((round + 3) % 6);
+            for (i, m) in wt.mods.iter_mut().enumerate() {
+                *m = ModSlot {
+                    source: ModSource::from_index(1 + i as u32),
+                    dest: ModDest::from_index(1 + (i as u32 + round) % 13),
+                    amount: 0.3,
+                };
+            }
+            wt.lfo[1].shape = LfoShape::Random;
+            wt.lfo[1].rate = 30.0;
+            ctl.send(Command::SetWavetable {
+                track: 6,
+                settings: wt,
+            })
+            .unwrap();
+            ctl.send(Command::SetWavetableTable {
+                track: 6,
+                osc: (round / 10 % 2) as usize,
+                table: if round % 20 == 5 {
+                    Some(Arc::new(Wavetable::from_samples(&sample.left[..4096])))
+                } else {
+                    Wavetable::shared((round / 10) as usize % 6)
+                },
+            })
+            .unwrap();
+            ctl.send(Command::SetWavetableTable {
+                track: 6,
+                osc: 7, // no such oscillator: refused, and handed back
+                table: Wavetable::shared(1),
+            })
+            .unwrap();
+            for p in [48u8, 55, 60, 64, 67, 72] {
+                ctl.send(Command::Control {
+                    track: 6,
+                    kind: EventKind::Pressure,
+                    number: 0,
+                    value: 0.5,
+                })
+                .unwrap();
+                ctl.send(Command::Audition {
+                    track: 6,
+                    pitch: p + (round % 5) as u8,
+                    velocity: 0.8,
                 })
                 .unwrap();
             }

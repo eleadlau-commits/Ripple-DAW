@@ -9,6 +9,7 @@
 //             ([[frame from the clip's start, value]]), as mixwasm.js clipShape
 //   midi:    [{ track, start, len, notes: [[start, len, pitch, velocity 0..1]] }]   frames (optional)
 //   samplers: [{ track, sample (index), settings: samplerOf }], pads: [{ track, pad, sample, settings: padOf }]
+//   wavetables: [{ track, settings: wavetableOf, samples: [per oscillator: index of its user table's cycles, or null] }]
 //            (optional; tracks then carry instrumentKind)
 //   automation: [{ track, param (0 fader, 1 pan, 2.. sends), points: [[frame, value]] }] (optional)
 //   master:  gain, masterFx: masterOf(room) (optional: the master chain),
@@ -20,7 +21,7 @@
 // }
 
 import { flacEncode, quantise } from './flac.js';
-import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps } from './mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps, applyZone, applyWavetable, wavetableFloats, wavetableTables } from './mixwasm.js';
 import { wavFloat32, wavPcm } from './wav.js';
 
 const BLOCK = 4096;
@@ -54,6 +55,8 @@ export function render(wasm, job, progress = () => {}) {
     if (t.instrument) sendCmd(() => applyInstrument(w, t.lane, t.instrument, t.instrumentKind));
   }
   for (const x of job.samplers || []) sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));
+  for (const x of job.wavetables || []) sendCmd(() => applyWavetable(w, x.track, { floats: wavetableFloats(x.settings), tables: wavetableTables(x.settings, x.samples.map((i) => (i == null ? null : ids[i]))) }));
+  for (const x of job.zones || []) sendCmd(() => applyZone(w, x.track, x.zone, { sample: ids[x.sample], settings: x.settings }));
   for (const x of job.pads || []) sendCmd(() => applyPad(w, x.track, x.pad, { sample: ids[x.sample], settings: x.settings }));
   (job.midi || []).forEach((c, i) => sendCmd(() => addMidiClip(w, c.track, i + 1, c.start, c.len, c.notes, c.controls)));
   for (const a of job.automation || []) sendCmd(() => setAutomation(w, a.track, a.param, a.points));

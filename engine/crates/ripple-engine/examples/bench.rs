@@ -30,6 +30,18 @@ fn main() {
         print(bench::run_arp(32, block, 1000, false));
         print(bench::run_arp(32, block, 1000, true));
     }
+    println!("instrument tracks, the Wavetable synth with 8 voices each (two oscillators, ladder into band-pass, modulated):");
+    for &block in &[64, 128] {
+        for &tracks in &[8, 32, 64] {
+            print(bench::run_wavetable(tracks, 8, 1, block, 1000));
+        }
+    }
+    println!("the same, unison 4 on both oscillators:");
+    for &block in &[128] {
+        for &tracks in &[8, 32, 64] {
+            print(bench::run_wavetable(tracks, 8, 4, block, 1000));
+        }
+    }
     println!("a whole mix: groups of 8, gate, saturator, EQ, sidechained compressor, utility, sends, master glue and limiter:");
     for &block in &[32, 64, 128] {
         for &tracks in &[16, 32, 64] {
@@ -83,6 +95,21 @@ fn main() {
         for &tracks in &[16, 32, 64] {
             print(bench::run_modulation(tracks, block, 1000, false));
         }
+    }
+    for (which, what) in [
+        "Saturator 2x (warm)",
+        "Saturator 4x (warm)",
+        "Glue Compressor",
+        "Limiter (look-ahead)",
+        "EQ Eight (8 bands)",
+        "Redux",
+        "Utility (DC blocker)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("tracks each with a {what}:");
+        print(bench::run_inserts(64, 128, 1000, which as u32));
     }
     println!("the same, with a Reverb and a Delay insert on every track too:");
     for &block in &[32, 128] {

@@ -9,6 +9,7 @@ fn small_config() -> Config {
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     }
 }
 
@@ -385,6 +386,7 @@ fn a_full_record_ring_drops_and_says_so() {
     let (mut e, mut c) = new(Config {
         record_buffer: 64,
         max_latency: 0,
+        voices: 16,
         returns: crate::RETURNS,
         ..small_config()
     });
@@ -617,6 +619,7 @@ fn count_in_clicks_first_then_rolls() {
         max_block: 4096,
         record_buffer: 20_000,
         max_latency: 0,
+        voices: 16,
         returns: crate::RETURNS,
         ..small_config()
     });
@@ -2328,6 +2331,7 @@ fn routes_sent_together_are_refused_exactly_as_one_by_one() {
         record_buffer: 1024,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     };
     let mut seed = 0x2545_f491_u64;
     let mut rand = |m: usize| {
@@ -2414,6 +2418,7 @@ fn plugin_delays_are_compensated_through_groups_to_the_master() {
         record_buffer: 1024,
         max_latency: 4096,
         returns: crate::RETURNS,
+        voices: 16,
     };
     let (mut e, mut c) = new(config);
     // A click at frame 100 on tracks 0, 1 and 2. Track 0 has a 300-frame plug-in, both feed
@@ -3436,6 +3441,7 @@ fn pdc_config() -> Config {
         record_buffer: 1024,
         max_latency: 4096,
         returns: crate::RETURNS,
+        voices: 16,
     }
 }
 
@@ -3623,6 +3629,42 @@ fn a_latency_change_is_compensated_again() {
     let (l, _) = run(&mut e, 1024);
     assert_eq!(c.status().latency(), 400);
     assert_eq!(hits(&l), [500]);
+}
+
+#[test]
+fn the_limiters_look_ahead_and_the_oversampled_saturator_are_compensated() {
+    let (mut e, mut c) = new(pdc_config());
+    click_on(&mut c, 0, 1, 100);
+    click_on(&mut c, 1, 2, 100);
+    c.send(Command::SetTrackEffect {
+        track: 0,
+        effect: effects::Effect::Limiter(master::LimiterSettings {
+            on: true,
+            ceiling_db: 0.0,
+            ..Default::default()
+        }),
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 512);
+    assert_eq!(c.status().latency(), master::LOOKAHEAD as u32);
+    assert_eq!(hits(&l), [100 + master::LOOKAHEAD]);
+    // The Saturator at 4x, all dry (the dry part waits for the filters): 37 frames more.
+    c.send(Command::SetTrackSaturator {
+        track: 0,
+        saturator: devices::SaturatorSettings {
+            on: true,
+            mix: 0.0,
+            oversample: 4,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    c.send(Command::Seek(0)).unwrap();
+    let (l, _) = run(&mut e, 512);
+    let late = master::LOOKAHEAD + inserts::OVERSAMPLE_LATENCY[1];
+    assert_eq!(c.status().latency(), late as u32);
+    assert_eq!(hits(&l), [100 + late]);
 }
 
 // ---- MIDI controllers ----
