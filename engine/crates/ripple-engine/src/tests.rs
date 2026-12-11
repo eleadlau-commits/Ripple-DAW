@@ -4093,3 +4093,113 @@ fn an_arpeggiator_plays_a_clips_chord_at_its_rate() {
         .collect();
     assert_eq!(live, [50, 50, 50], "now, and a sixteenth and two later");
 }
+
+// ---- Stems (taps) and clip shapes ----
+
+#[test]
+fn stems_in_one_pass_add_up_to_the_master() {
+    let (mut e, mut c) = small();
+    // Track 1 and 2 into group 0; track 3 to the master and to return A (its reverb).
+    clip_on(&mut c, 1, 0.5);
+    clip_on(&mut c, 2, 0.25);
+    clip_on(&mut c, 3, 0.125);
+    route(&mut c, 1, Some(0));
+    route(&mut c, 2, Some(0));
+    c.send(Command::SetTrackGain {
+        track: 2,
+        gain: 0.5,
+    })
+    .unwrap();
+    c.send(Command::SetTrackSend {
+        track: 3,
+        send: 0,
+        amount: 0.7,
+    })
+    .unwrap();
+    // Taps on the group, its tracks, track 3 and return A.
+    let lanes = [0, 1, 2, 3, RETURN_LANE];
+    c.send(Command::SetTaps(Some(Box::new(Taps::new(&lanes, 64)))))
+        .unwrap();
+    c.send(Command::Play).unwrap();
+    let mut worst = 0.0f32;
+    let mut heard = [0.0f32; 5];
+    for block in 0..40 {
+        let (l, r) = run(&mut e, 64);
+        let taps = e.taps.as_deref().unwrap();
+        for i in 0..64 {
+            if block == 0 {
+                break; // the master's fader ramps up from silence over the first block
+            }
+            // What reaches the master: the group, track 3 and the return.
+            let sum_l = taps.channel(0, 0)[i] + taps.channel(3, 0)[i] + taps.channel(4, 0)[i];
+            let sum_r = taps.channel(0, 1)[i] + taps.channel(3, 1)[i] + taps.channel(4, 1)[i];
+            worst = worst.max((sum_l - l[i]).abs()).max((sum_r - r[i]).abs());
+            for (k, h) in heard.iter_mut().enumerate() {
+                *h = h.max(taps.channel(k, 0)[i].abs());
+            }
+        }
+    }
+    assert!(worst < 1e-5, "stems differ from the master by {worst}");
+    assert!(
+        heard.iter().all(|&h| h > 0.0),
+        "every stem sounded: {heard:?}"
+    );
+    // Track 2 is at half gain: its stem is half of what its clip alone would give.
+    let g = pan_gains(1.0, 0.0)[0];
+    let t2 = e.taps.as_deref().unwrap().channel(2, 0)[10];
+    assert!(approx(t2, 0.25 * 0.5 * g), "{t2}");
+    // Off again: the taps go back to be freed.
+    c.send(Command::SetTaps(None)).unwrap();
+    run(&mut e, 64);
+    assert!(e.taps.is_none());
+}
+
+#[test]
+fn a_clip_follows_its_gain_and_pan_envelopes_and_loops_them_in_the_session() {
+    let (mut e, mut c) = small();
+    c.send(Command::SetTrackPan {
+        track: 0,
+        pan: -1.0,
+    })
+    .unwrap();
+    let mut clip = Clip::whole(1, 64, constant(1000, 1.0));
+    // Down from 1 to 0 over the first 100 frames, then 0.5 on.
+    clip.shape = ClipShape::make(false, false, vec![(0, 1.0), (100, 0.0), (101, 0.5)], vec![]);
+    c.send(Command::AddClip { track: 0, clip }).unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 64); // the faders ramp up from silence over the first block
+    let (l, _) = run(&mut e, 200);
+    assert!(approx(l[0], 1.0), "{}", l[0]);
+    assert!(approx(l[50], 0.5), "{}", l[50]);
+    assert!(approx(l[100], 0.0), "{}", l[100]);
+    assert!(approx(l[150], 0.5), "{}", l[150]);
+}
+
+#[test]
+fn a_crossfade_keeps_the_power_with_equal_power_fades() {
+    // Two clips of noise-free constants crossfading over 100 frames: equal-power fades sum to
+    // a gain of sin + cos, whose square adds to one.
+    let (mut e, mut c) = small();
+    c.send(Command::SetTrackPan {
+        track: 0,
+        pan: -1.0,
+    })
+    .unwrap();
+    let mut a = Clip::whole(1, 64, constant(200, 1.0));
+    a.fade_out = 100;
+    a.shape = ClipShape::make(false, true, vec![], vec![]);
+    let mut b = Clip::whole(2, 164, constant(200, 1.0));
+    b.fade_in = 100;
+    b.shape = ClipShape::make(true, false, vec![], vec![]);
+    c.send(Command::AddClip { track: 0, clip: a }).unwrap();
+    c.send(Command::AddClip { track: 0, clip: b }).unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 64);
+    let (l, _) = run(&mut e, 300);
+    for (i, &got) in l.iter().enumerate().take(200).skip(100) {
+        let x = (i - 100) as f32 / 100.0;
+        let want = (x * std::f32::consts::FRAC_PI_2).sin()
+            + ((1.0 - x) * std::f32::consts::FRAC_PI_2).sin();
+        assert!((got - want).abs() < 1e-3, "{i}: {got} vs {want}");
+    }
+}

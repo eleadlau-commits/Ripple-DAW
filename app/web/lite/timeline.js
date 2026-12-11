@@ -60,6 +60,7 @@ const C = {
   takeLane: rgb('#0a0b0f'), takeLaneAlt: rgb('#0c0d12'), takeSel: rgb('#ffffff', 0.16), takeSelLine: rgb('#ffffff', 0.85),
   tempoBg: rgb('#0e1016'), warp: rgb('#f5c542', 0.95), warpLine: rgb('#f5c542', 0.55), warpHot: rgb('#ffffff', 0.95), hit: rgb('#ffffff', 0.45),
   fade: rgb('#000000', 0.35), autoShade: rgb('#000000', 0.4), handle: rgb('#ffffff', 0.95), box: rgb('#46d1e0', 0.12), boxLine: rgb('#46d1e0', 0.8),
+  range: rgb('#ffffff', 0.09), rangeRuler: rgb('#ffffff', 0.28), xfade: rgb('#ffcf5a', 0.85), xfadeBg: rgb('#000000', 0.3),
 };
 
 export class Timeline {
@@ -319,6 +320,19 @@ export class Timeline {
     for (const c of clips) if (!s.moving?.has(c.id) && !v.hidden(c.lane)) this.drawClip(s, c, 1);
     for (const c of clips) if (s.moving?.has(c.id)) this.drawClip(s, c, 0.75);
 
+    // Crossfades: an X over the edit, both clips' equal-power fades.
+    for (const x of s.crossfades || []) this.drawCrossfade(s, x);
+
+    // The time selection, over the tracks it covers (and in the ruler).
+    if (s.range) {
+      const x0 = v.x(s.range.start), x1 = v.x(s.range.end);
+      for (const lane of s.range.lanes || []) {
+        const y = v.y(lane);
+        if (y > H || y + TRACK_H < RULER_H || v.hidden(lane)) continue;
+        this.rect(x0, Math.max(RULER_H, y), x1, y + TRACK_H - 1, C.range);
+      }
+    }
+
     // Automation mode: the clips step back so the envelopes read.
     if (s.auto) {
       for (const t of tracks) {
@@ -352,6 +366,7 @@ export class Timeline {
     this.rect(0, RULER_H - 1, W, RULER_H, C.rulerLine);
     if (lp && lp.end > lp.start) this.rect(v.x(lp.start), 2, v.x(lp.end), LOOP_H - 2, lp.on ? C.loop : C.loopOff);
     for (const g of bars) { const x = Math.round(v.x(g.t)); this.rect(x, BARS_H - 10, x + 1, BARS_H, C.rulerLine); }
+    if (s.range) this.rect(v.x(s.range.start), LOOP_H, v.x(s.range.end), BARS_H, C.rangeRuler);
     if (s.tempoLane) this.drawTempoBand(s, bars);
     // Sections (Flowstate's markers): a band each, from its mark to the next.
     this.rect(0, SECTION_Y, W, SECTION_Y + 1, C.rulerLine);
@@ -400,6 +415,28 @@ export class Timeline {
         this.rect(ho - 4, t, ho + 4, t + 8, C.handle);
       }
     }
+  }
+
+  // A crossfade { lane, from, to }: shaded, with the two clips' fades crossing over it.
+  drawCrossfade(s, x) {
+    const v = s.view;
+    const y = v.y(x.lane);
+    if (y > v.height || y + TRACK_H < RULER_H || v.hidden(x.lane)) return;
+    const x0 = v.x(x.from), x1 = v.x(x.to), top = y + 18, bottom = y + TRACK_H - 3;
+    if (x1 < 0 || x0 > v.width) return;
+    this.rect(x0, top, Math.max(x0 + 1, x1), bottom, C.xfadeBg);
+    const steps = Math.min(32, Math.max(2, Math.floor((x1 - x0) / 2)));
+    for (let i = 0; i < steps; i++) {
+      const f = (i + 0.5) / steps;
+      const xa = x0 + ((x1 - x0) * i) / steps, xb = x0 + ((x1 - x0) * (i + 1)) / steps;
+      const up = Math.sin((f * Math.PI) / 2), down = Math.sin(((1 - f) * Math.PI) / 2);
+      for (const g of [up, down]) {
+        const yy = bottom - (bottom - top) * g;
+        this.rect(xa, yy - 1, xb, yy + 1, C.xfade);
+      }
+    }
+    // Its handle, at the top, where the crossfade ends.
+    this.rect(x1 - 4, y + 2, x1 + 4, y + 10, C.handle);
   }
 
   // One track's take lanes. tl: { lane, groups: takeGroupsOf for the lane }; s.takeSel: the

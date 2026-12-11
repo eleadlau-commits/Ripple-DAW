@@ -1,7 +1,9 @@
 //! Exports through the desktop engine: rendered straight into the page's bytes, master passes
 //! streamed and measured, the song built a step at a time.
 
-use ripple_native::export::{render_export, OfflineBuild, Rendered};
+use ripple_native::export::{
+    export_path, render_export, render_export_stems, write_export, OfflineBuild, Rendered,
+};
 use ripple_native::{config, Backend, Msg};
 use serde_json::json;
 
@@ -135,4 +137,50 @@ fn an_offline_song_built_in_steps_is_the_same_song() {
     assert_eq!(steps, 3, "one message a step with no time to spare");
     let (_s2, mut e2) = build.finish();
     assert_eq!(render_export(&mut e2, 20_000, |_| {}).into_bytes(), whole);
+}
+
+#[test]
+fn stems_render_in_one_pass_and_add_up_to_the_master() {
+    let (b, messages) = song();
+    let mut build = OfflineBuild::new(b.offline_parts(), messages, 0).with_stems(vec![0, 1]);
+    while !build.step(std::time::Duration::from_secs(1)) {}
+    let (_s, mut e) = build.finish();
+    let (master, stems) = render_export_stems(&mut e, 50_000, |_| {});
+    assert_eq!(stems.len(), 2);
+    let read = |x: &Rendered, ch| {
+        let mut v = vec![0.0f32; 50_000];
+        x.read(ch, 0, &mut v);
+        v
+    };
+    for ch in 0..2 {
+        let (m, a, c) = (read(&master, ch), read(&stems[0], ch), read(&stems[1], ch));
+        let worst = (0..50_000)
+            .map(|i| (m[i] - a[i] - c[i]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-5, "channel {ch}: {worst}");
+        // Track 1 starts at 24000: its stem is silent before.
+        assert!(c[..24_000].iter().all(|&x| x == 0.0));
+        assert!(c[30_000..].iter().any(|&x| x != 0.0));
+    }
+}
+
+#[test]
+fn exports_go_into_the_songs_folder_without_replacing_a_file() {
+    let base = std::env::temp_dir().join(format!("ripple-export-{}", std::process::id()));
+    let p = export_path(&base, "My: Song?", "Bass/Gtr.wav").unwrap();
+    assert_eq!(
+        p,
+        base.join("My  Song").join("Exports").join("Bass Gtr.wav")
+    );
+    assert!(export_path(&base, "", "..").is_none());
+    assert_eq!(
+        export_path(&base, "", "a.wav").unwrap(),
+        base.join("Untitled").join("Exports").join("a.wav")
+    );
+    let first = write_export(&p, b"one").unwrap();
+    let second = write_export(&p, b"two").unwrap();
+    assert_eq!(first, p);
+    assert_eq!(second, p.with_file_name("Bass Gtr 2.wav"));
+    assert_eq!(std::fs::read(&first).unwrap(), b"one");
+    let _ = std::fs::remove_dir_all(&base);
 }

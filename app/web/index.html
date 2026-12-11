@@ -61,6 +61,7 @@
 <section id="mixer" class="mixer" aria-label="Mixer (Ctrl+Alt+M)" hidden></section>
 <section id="devices" class="devices" aria-label="Devices (Shift+Tab)"></section>
 <section id="roll" class="roll" aria-label="Piano roll (Esc closes)" hidden></section>
+<section id="clipenv" class="roll clipenv" aria-label="Clip envelopes (Esc closes)" hidden></section>
 <section id="midimap" class="midimap" aria-label="MIDI mappings (Ctrl+Alt+K)" hidden></section>
 <div id="palette" class="palette" hidden>
   <input id="palette-input" placeholder="Type a command" spellcheck="false" autocomplete="off">
@@ -79,12 +80,23 @@
       <option value="mp3-192">MP3, 192 kbps</option>
     </select>
   </label>
+  <label>Rendered track
+    <select id="export-track" title="The master; every track, group and return as its own file (stems); the selected tracks; or one track"></select>
+  </label>
   <label>Range
     <select id="export-range">
       <option value="song">The whole song</option>
       <option value="loop">The loop</option>
+      <option value="selection">The time selection</option>
     </select>
   </label>
+  <div id="export-stem-opts" hidden>
+    <label class="check"><input id="export-fx" type="checkbox"> Include return and master effects (each stem soloed through them)</label>
+    <label>File names
+      <input id="export-name" spellcheck="false" autocomplete="off" title="{song}, {track}, {n} (its number), {range}, {date}">
+    </label>
+    <label class="check"><input id="export-zip" type="checkbox" checked> One .zip with every stem</label>
+  </div>
   <label>Loudness
     <select id="export-loudness">
       <option value="none">As mixed</option>
@@ -96,6 +108,7 @@
       <option value="peak">Peak at -0.3 dB (normalize)</option>
     </select>
   </label>
+  <label class="check"><input id="export-normalise" type="checkbox"> Normalize (peak at -0.3 dB)</label>
   <label class="check"><input id="export-draft" type="checkbox"> Make it the song's draft (Flowstate plays it on Home)</label>
   <p class="hint">48 kHz, rendered by the same engine you hear, faster than real time. A LUFS target drives the master limiter and keeps true peak at or under -1 dBTP.</p>
   <div class="progress" hidden><i></i></div>

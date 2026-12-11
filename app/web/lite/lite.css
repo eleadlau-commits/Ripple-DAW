@@ -545,3 +545,10 @@ button.dev-save:hover { color: var(--text); }
 .bar .title { min-width: 110px; }
 .bar .meter.master { width: 72px; }
 .bar .readout { min-width: 140px; }
+/* Export: stems options; the file name pattern */
+.dialog input:not([type=checkbox]) { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 7px 8px; font: inherit; }
+#export-stem-opts { display: grid; gap: 10px; }
+#export-stem-opts[hidden] { display: none; }
+.dialog label[hidden] { display: none; }
+/* The clip view's envelopes (Alt+E), in the bottom panel like the piano roll */
+.clipenv .roll-bar b { font-size: 12px; }

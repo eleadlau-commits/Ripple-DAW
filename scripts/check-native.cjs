@@ -31,6 +31,23 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     for (let i = 0; i < 2 * n; i++) b.writeFloatLE(0.1 * Math.sin(((i % n) * 2 * Math.PI * 440) / 48000), 4 + 4 * i);
     return route.fulfill({ contentType: 'application/octet-stream', body: b });
   });
+  // A stem of the kept render (stems in one pass): stem i a tone at 0.1 * (i + 1).
+  await page.route('**/stem?*', async (route) => {
+    const i = Number(new URL(route.request().url()).searchParams.get('i'));
+    const n = await page.evaluate(() => window.__render.frames);
+    const b = Buffer.alloc(4 + 8 * n);
+    b.writeUInt32LE(n, 0);
+    for (let k = 0; k < 2 * n; k++) b.writeFloatLE(0.1 * (i + 1) * Math.sin(((k % n) * 2 * Math.PI * 220) / 48000), 4 + 4 * k);
+    return route.fulfill({ contentType: 'application/octet-stream', body: b });
+  });
+  // An export's file, written by the app into the song's Exports folder.
+  const written = [];
+  await page.route('**/export?*', async (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    const body = route.request().postDataBuffer();
+    written.push({ song: q.get('song'), name: q.get('name'), bytes: body });
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ path: `C:\\Users\\me\\Documents\\Ripple Workspace\\${q.get('song')}\\Exports\\${q.get('name')}` }) });
+  });
   // A file from a place: a WAV the page asks for by its path (half a second of 440 Hz).
   const read = [];
   await page.route('**/file?*', (route) => {
@@ -227,12 +244,16 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
 
     // Export: rendered by the desktop engine from the song's messages (no loop, plug-ins with
     // their states), passes for the loudness target, then encoded on the page.
-    const download = page.waitForEvent('download');
     await page.keyboard.press('Control+Shift+R');
     await page.selectOption('#export-format', 'wav-16');
     await page.selectOption('#export-loudness', '-14');
     await page.click('#export-go');
-    await download;
+    await page.waitForFunction(() => window.ripple.lastExport?.path);
+    // Written into the song's Exports folder by the app, not downloaded.
+    assert.equal(written.length, 1);
+    assert.equal(written[0].name, 'Demo song.wav');
+    assert.equal(written[0].bytes.toString('latin1', 0, 4), 'RIFF');
+    assert.match(await page.evaluate(() => ripple.lastExport.path), /Ripple Workspace\\Demo song\\Exports\\Demo song\.wav$/);
     const r = await page.evaluate(() => window.__render);
     assert.ok(r.frames > 48000 && r.start === 0, `frames ${r.frames}`);
     assert.ok(r.messages.some((m) => m.type === 'clip') && r.messages.some((m) => m.type === 'timing'), 'the song goes with it');
@@ -254,6 +275,41 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const ex = await page.evaluate(() => ripple.lastExport);
     assert.ok(ex.bytes > 48000 * 4, JSON.stringify(ex));
     assert.ok(Math.abs(ex.lufs + 14) < 0.3, `the measure comes from the app: ${JSON.stringify(ex)}`);
+
+    // Stems: every track with clips, in one pass of the app's engine tapped after the faders;
+    // each fetched, encoded on the page and written into the Exports folder by the pattern.
+    written.length = 0;
+    await page.keyboard.press('Control+Shift+R');
+    await page.selectOption('#export-format', 'wav-24');
+    await page.selectOption('#export-track', 'all');
+    await page.fill('#export-name', '{n} {track}');
+    await page.click('#export-go');
+    await page.waitForFunction(() => window.ripple.lastExport?.files);
+    const stemRender = await page.evaluate(() => window.__render);
+    const want = await page.evaluate(() => [...new Set(ripple.ui.clips.map((c) => c.lane))].sort((a, b) => a - b));
+    assert.deepEqual(stemRender.stems, want, 'the tracks tapped in the one render');
+    assert.ok(!stemRender.messages.some((m) => m.type === 'solo' && m.on), 'nothing soloed');
+    assert.equal(written.length, want.length, 'a file a stem');
+    const names = await page.evaluate(() => ripple.ui.tracks.map((t) => t.name));
+    assert.deepEqual(written.map((w) => w.name), want.map((l, i) => `${String(i + 1).padStart(2, '0')} ${names[l]}.wav`));
+    const peaks = await page.evaluate(() => ripple.lastExport.files.map((f) => f.peak));
+    assert.ok(peaks.every((p, i) => Math.abs(p - 0.1 * (i + 1)) < 0.01), `each stem its own: ${peaks}`);
+    // With the return and master effects: one soloed render each.
+    written.length = 0;
+    const rendersBefore = stemRender.renders;
+    await page.keyboard.press('Control+Shift+R');
+    await page.selectOption('#export-track', `track:${want[0]}`);
+    await page.check('#export-fx');
+    await page.click('#export-go');
+    await page.waitForFunction((n) => window.__render.renders === n + 1 && window.ripple.lastExport?.files?.length === 1, rendersBefore);
+    const solo = await page.evaluate(() => window.__render);
+    assert.ok(!solo.stems, 'no taps');
+    assert.deepEqual(solo.messages.filter((m) => m.type === 'solo'), [{ type: 'solo', track: want[0], on: true }]);
+    assert.equal(written.length, 1);
+    await page.keyboard.press('Control+Shift+R');
+    await page.uncheck('#export-fx');
+    await page.selectOption('#export-track', 'master');
+    await page.keyboard.press('Escape');
 
     // MIDI: the app opens the keyboards itself. Arming an instrument track tells it which
     // tracks they play (Web MIDI is never asked for); notes it played come back and recording

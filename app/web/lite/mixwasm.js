@@ -211,6 +211,26 @@ export function sessionView(v, i = 0) {
 
 // A track's automation. param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value, curve?], ...],
 // none to take it off.
+// The next clip's shape (rl_clip_add or rl_launch_audio takes it): equal-power fades in and
+// out (a crossfade), and its gain and pan envelopes ([[frame from its start, value]]).
+export function clipShape(w, c) {
+  if (c.powerIn || c.powerOut) w.rl_clip_fades(c.powerIn ? 1 : 0, c.powerOut ? 1 : 0);
+  [c.gainEnv, c.panEnv].forEach((pts, kind) => {
+    if (!pts?.length) return;
+    const buf = new Float64Array(w.memory.buffer, w.rl_points_ptr(pts.length), pts.length * 2);
+    pts.forEach((p, i) => buf.set(p, i * 2));
+    w.rl_clip_env(kind);
+  });
+}
+
+// Taps these tracks (return r as RETURN_LANE + r) after their faders: stems in one pass, read
+// after each rl_process at rl_tap_ptr(i, channel). None takes them off.
+export function setTaps(w, lanes) {
+  const buf = new Float64Array(w.memory.buffer, w.rl_points_ptr(lanes.length), lanes.length * 2);
+  lanes.forEach((l, i) => buf.set([l, 0], i * 2));
+  return w.rl_taps();
+}
+
 export function setAutomation(w, lane, param, points) {
   // Three f64 a point: frame, value, the curve of the segment to the next (0 straight).
   const buf = new Float64Array(w.memory.buffer, w.rl_auto_points_ptr(points.length), points.length * 3);

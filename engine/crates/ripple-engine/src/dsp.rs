@@ -124,6 +124,10 @@ pub(crate) fn mix_clip_at(
     if a >= b {
         return false;
     }
+    if let Some(shape) = clip.shape.as_deref() {
+        mix_shaped(clip, shape, start, len, a, b, from, left, right);
+        return true;
+    }
     let src = &clip.sample;
     let fade_in = clip.fade_in as u64;
     let fade_out = clip.fade_out as u64;
@@ -159,6 +163,108 @@ pub(crate) fn mix_clip_at(
         scaled_add(&src.right[s..s + len], g, &mut right[o..o + len]);
     }
     true
+}
+
+/// A fade's gain `x` of the way through it (0..1): a straight line, or equal power
+/// (sin(x·π/2)): two clips crossfading that way keep their loudness through the crossfade.
+#[inline]
+pub fn fade_gain(x: f32, power: bool) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if power {
+        (x * std::f32::consts::FRAC_PI_2).sin()
+    } else {
+        x
+    }
+}
+
+/// A clip's pan as left and right gains: a balance (unity at the centre, one side turned down
+/// as it moves to the other), as Ableton's clip pan envelope works.
+#[inline]
+pub fn balance(pan: f32) -> [f32; 2] {
+    let p = pan.clamp(-1.0, 1.0);
+    [(1.0 - p).min(1.0), (1.0 + p).min(1.0)]
+}
+
+/// Walks an envelope's points frame by frame, from any frame onwards, without searching
+/// again: `next` gives the value at each frame in turn.
+struct EnvWalk<'a> {
+    points: &'a [(u64, f32)],
+    i: usize,
+}
+
+impl<'a> EnvWalk<'a> {
+    fn new(points: &'a [(u64, f32)], frame: u64) -> Self {
+        Self {
+            points,
+            i: points.partition_point(|p| p.0 <= frame),
+        }
+    }
+
+    #[inline]
+    fn at(&mut self, frame: u64) -> f32 {
+        let p = self.points;
+        while self.i < p.len() && p[self.i].0 <= frame {
+            self.i += 1;
+        }
+        match (self.i.checked_sub(1).map(|j| p[j]), p.get(self.i)) {
+            (Some(a), Some(b)) => {
+                let t = (frame - a.0) as f64 / (b.0 - a.0) as f64;
+                a.1 + (b.1 - a.1) * t as f32
+            }
+            (Some(a), None) => a.1,
+            (None, Some(b)) => b.1,
+            (None, None) => 1.0,
+        }
+    }
+}
+
+/// [`mix_clip_at`] for a clip with a [`crate::ClipShape`]: its gain and pan envelopes and
+/// equal-power fades, a gain per frame (frames `a..b` of the timeline, the clip at `start`
+/// playing `len`).
+#[allow(clippy::too_many_arguments)]
+fn mix_shaped(
+    clip: &Clip,
+    shape: &crate::ClipShape,
+    start: u64,
+    len: u64,
+    a: u64,
+    b: u64,
+    from: u64,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    let src = &clip.sample;
+    let (fade_in, fade_out) = (clip.fade_in as u64, clip.fade_out as u64);
+    let mut gain = shape
+        .gain
+        .as_ref()
+        .map(|e| EnvWalk::new(e.points(), a - start));
+    let mut pan = shape
+        .pan
+        .as_ref()
+        .map(|e| EnvWalk::new(e.points(), a - start));
+    for t in a..b {
+        let into = t - start;
+        let mut g = clip.gain;
+        if into < fade_in {
+            g *= fade_gain(into as f32 / fade_in as f32, shape.power_in);
+        }
+        let left_over = len - into;
+        if left_over < fade_out {
+            g *= fade_gain(left_over as f32 / fade_out as f32, shape.power_out);
+        }
+        if let Some(w) = gain.as_mut() {
+            g *= w.at(into).max(0.0);
+        }
+        let [bl, br] = match pan.as_mut() {
+            Some(w) => balance(w.at(into)),
+            None => [1.0, 1.0],
+        };
+        let s = (clip.offset + into) as usize;
+        let o = (t - from) as usize;
+        left[o] += src.left[s] * g * bl;
+        right[o] += src.right[s] * g * br;
+    }
 }
 
 /// Adds `src` times `g` into `dst` (the same length).
@@ -985,6 +1091,7 @@ mod tests {
                 fade_in,
                 fade_out,
                 sample: sample.clone(),
+                shape: None,
             };
             for block in [1usize, 16, 64, 100] {
                 let mut from = 0;
@@ -999,6 +1106,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fades_and_balance() {
+        assert_eq!(fade_gain(0.0, true), 0.0);
+        assert!((fade_gain(1.0, true) - 1.0).abs() < 1e-6);
+        assert!((fade_gain(0.5, false) - 0.5).abs() < 1e-6);
+        // Equal power: the two halves of a crossfade keep the power at one.
+        for i in 0..=10 {
+            let x = i as f32 / 10.0;
+            let p = fade_gain(x, true).powi(2) + fade_gain(1.0 - x, true).powi(2);
+            assert!((p - 1.0).abs() < 1e-5);
+        }
+        assert_eq!(balance(0.0), [1.0, 1.0]);
+        assert_eq!(balance(-1.0), [1.0, 0.0]);
+        assert_eq!(balance(0.5), [0.5, 1.0]);
+    }
+
+    #[test]
+    fn a_shaped_clip_mixes_the_same_in_any_block() {
+        let left: Vec<f32> = (0..500).map(|i| (i % 37) as f32 / 37.0).collect();
+        let sample = Arc::new(Sample::new(left.clone(), left));
+        let shape = crate::ClipShape::make(
+            true,
+            false,
+            vec![(0, 0.2), (120, 1.0), (200, 0.5)],
+            vec![(0, -1.0), (250, 1.0)],
+        );
+        let clip = Clip {
+            id: 1,
+            start: 37,
+            offset: 13,
+            len: 250,
+            gain: 0.8,
+            fade_in: 40,
+            fade_out: 30,
+            sample,
+            shape,
+        };
+        let whole = {
+            let (mut l, mut r) = (vec![0.0; 340], vec![0.0; 340]);
+            mix_clip(&clip, 0, &mut l, &mut r);
+            (l, r)
+        };
+        for block in [1usize, 16, 64, 100] {
+            let mut from = 0;
+            while from < 340 {
+                let n = block.min(340 - from as usize);
+                let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+                mix_clip(&clip, from, &mut l, &mut r);
+                for i in 0..n {
+                    let k = from as usize + i;
+                    assert!((l[i] - whole.0[k]).abs() < 1e-6 && (r[i] - whole.1[k]).abs() < 1e-6);
+                }
+                from += block as u64;
+            }
+        }
+        // At 100 frames in: the gain envelope at 0.2 + 0.8 * 100/120, pan at -0.2.
+        let into = 100usize;
+        let g = 0.8 * (0.2 + 0.8 * 100.0 / 120.0);
+        let s = ((13 + into) % 37) as f32 / 37.0;
+        let pan = -1.0 + 2.0 * 100.0 / 250.0;
+        assert!((whole.0[37 + into] - s * g * balance(pan)[0]).abs() < 1e-5);
+        assert!((whole.1[37 + into] - s * g * balance(pan)[1]).abs() < 1e-5);
     }
 
     #[test]
