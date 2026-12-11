@@ -1485,6 +1485,27 @@ const shot = process.argv[3];
     await page.waitForSelector('#session:not([hidden]) .slot');
     assert.equal(await page.locator('.ses-head:not(.scenes)').count(), await page.evaluate(() => ripple.ui.tracks.length), 'a column per track');
     assert.equal(await page.locator('.scene').count(), 8, 'eight scenes');
+    // The mixer under the clips (M19): a strip under each column and the master's, sticky at the
+    // bottom; the activator mutes, the Mixer button hides it and shows it again.
+    assert.equal(await page.locator('.ses-mix:not(.master)').count(), await page.evaluate(() => ripple.ui.tracks.length), 'a mixer cell per column');
+    assert.equal(await page.locator('.ses-mix.master').count(), 1);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.ses-mix')).position), 'sticky');
+    const mixLane = await page.evaluate(() => Number(document.querySelector('.ses-mix:not(.master)').dataset.lane));
+    await page.click('.ses-mix:not(.master) >> nth=0 >> .sm-act');
+    await page.waitForFunction((l) => ripple.song.tracks()[l].mute === true, mixLane);
+    await page.click('.ses-mix:not(.master) >> nth=0 >> .sm-act');
+    await page.waitForFunction((l) => ripple.song.tracks()[l].mute === false, mixLane);
+    const gainKnob = await page.locator('.ses-mix:not(.master) >> nth=0 >> .sm-gain').boundingBox();
+    await page.mouse.move(gainKnob.x + gainKnob.width / 2, gainKnob.y + gainKnob.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(gainKnob.x + gainKnob.width / 2, gainKnob.y + gainKnob.height / 2 + 24, { steps: 3 });
+    await page.mouse.up();
+    await page.waitForFunction((l) => ripple.song.tracks()[l].gain < 0.99, mixLane);
+    await page.click('.ses-mixer-btn');
+    await page.waitForFunction(() => !document.querySelector('.ses-mix'));
+    await page.click('.ses-mixer-btn');
+    await page.waitForSelector('.ses-mix.master');
+    await page.evaluate(() => ripple.song.undo());
     const drag = await page.evaluate(() => {
       const c = ripple.song.clips().find((k) => !k.midi && !ripple.ui.tracks[k.lane].instrument);
       ripple.view.scrollX = Math.max(0, c.at - 0.2);

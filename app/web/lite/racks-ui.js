@@ -248,7 +248,8 @@ export function rackCards(kit) {
     if (r.kind === 'midiRack') devs.append(...kit.midiCards(t, c.devices, ck, into));
     else {
       const ret = r.kind === 'drumRack' && ci >= r.chains.length;
-      if (!ret && !L.chainInstrument(c)) devs.append(h('small', 'dev-note chain-empty', 'No instrument: add one with + or drop one from the browser'));
+      if (!ret) devs.append(chainPlugin(t, r, c, ci));
+      if (!ret && !L.chainInstrument(c) && !c.plugin) devs.append(h('small', 'dev-note chain-empty', 'No instrument: add one with + or drop one from the browser'));
       for (const d of c.devices) {
         if (L.isPlainInstrument(d.kind)) devs.append(kit.instrumentCard(t, d, L.chainLane(t.lane, ci), into, ck));
         else if (d.kind === 'plugin') devs.append(kit.pluginCard(t, d, into, ck));
@@ -257,6 +258,63 @@ export function rackCards(kit) {
     }
     devs.append(addDeviceButton(t, into));
     return devs;
+  }
+
+  // A chain's VST3 instrument (desktop app): its name, Edit (its own window), × to take it out;
+  // or "VST3" to pick one, which then plays the chain in place of a built-in instrument.
+  let pickingFor = null; // `${lane}:${rack}:${chain}` whose list of plug-ins is open
+  let installed = null; // engine.plugins(), read once
+  function chainPlugin(t, r, c, ci) {
+    const lane = L.chainLane(t.lane, ci), key = `${lane}:-1`, pk = `${t.lane}:${r.id}:${ci}`;
+    const box = h('div', 'chain-plugin');
+    box.dataset.chain = ci;
+    if (c.plugin) {
+      const p = c.plugin;
+      const name = h('span', 'plug-name', p.name);
+      name.title = engine.native ? `${p.name}: a VST3 instrument playing this chain` : 'VST3 plug-ins play in Ripple Workspace for Windows; it stays in the song here';
+      const err = song.pluginErrors?.get(key);
+      if (err) { name.classList.add('error'); name.title = err; }
+      box.append(h('small', null, 'VST3'), name);
+      if (song.pluginCrashed?.has(key)) {
+        const re = h('button', 'dev-btn plug-crashed', 'crashed: reload');
+        re.onclick = (e) => { e.stopPropagation(); song.reloadPlugin(lane, -1); };
+        box.append(re);
+      }
+      if (song.pluginEditors?.has(key)) {
+        const ed = h('button', 'dev-btn plug-edit', 'Edit');
+        ed.title = `Open ${p.name}'s window`;
+        ed.onclick = (e) => { e.stopPropagation(); engine.editor(lane, -1); };
+        box.append(ed);
+      }
+      const x = h('button', 'dev-btn plug-remove', '×');
+      x.title = `Remove ${p.name}`;
+      x.onclick = (e) => { e.stopPropagation(); change('Remove plug-in', (w, rr) => L.setChainPlugin(w, rr, t.lane, r.id, ci, null)); };
+      box.append(x);
+      return box;
+    }
+    if (!engine.native) return box;
+    const add = h('button', 'dev-btn plug-add chain-plug-add', 'VST3');
+    add.title = 'Play this chain with a VST3 instrument';
+    add.onclick = (e) => { e.stopPropagation(); pickingFor = pickingFor === pk ? null : pk; render(); };
+    box.append(add);
+    if (pickingFor === pk) {
+      const list = h('div', 'plug-picker');
+      if (!installed) {
+        list.append(h('small', null, 'Looking for plug-ins…'));
+        engine.plugins().then((l) => { installed = l || []; render(); }).catch(() => { installed = []; render(); });
+      } else {
+        const fits = installed.filter((p) => !p.error && p.instrument);
+        if (!fits.length) list.append(h('small', null, 'No VST3 instruments installed.'));
+        for (const p of fits) {
+          const b = h('button', 'plug-choice', p.name);
+          b.title = `${p.vendor || ''} · ${p.categories || ''}\n${p.path}`;
+          b.onclick = (e) => { e.stopPropagation(); pickingFor = null; change('Add plug-in', (w, rr) => L.setChainPlugin(w, rr, t.lane, r.id, ci, { path: p.path, cid: p.cid, name: p.name })); };
+          list.append(b);
+        }
+      }
+      box.append(list);
+    }
+    return box;
   }
 
   // An Instrument Rack or a MIDI Effect Rack: macros, the chain list with its zones, and the

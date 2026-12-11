@@ -1101,14 +1101,19 @@ impl Declick {
     }
 }
 
-/// Frames a phase nudge ([`crate::Command::NudgePhase`]) moves the playhead by in one block
-/// (1 ms; the jump is bent by [`Declick`] like any other).
-pub const NUDGE_STEP: i64 = 48;
+/// Frames a small phase nudge ([`crate::Command::NudgePhase`]) moves the playhead by in one
+/// step. Each step is a jump that [`Declick`] bends over, one every [`NUDGE_EVERY`] frames, so
+/// the playhead slews by 1.6% (16 ms a second) and a sine's steepest step grows by under 3%,
+/// below hearing, where a millisecond in one go (M18) made it 2.4 times as steep: a click.
+pub const NUDGE_STEP: i64 = 1;
+/// Frames between two small nudge steps (measured best against a 1 kHz sine: closer and the
+/// bends pile up, further and the slew is slower for nothing).
+pub const NUDGE_EVERY: usize = 64;
 /// A nudge larger than this (50 ms: aligning the beat on start, a clock that jumped) moves the
 /// playhead at once, as a seek.
 pub const NUDGE_JUMP: i64 = 2400;
 
-/// How much of a pending phase nudge to apply in this block: all of a large one, at most
+/// How much of a pending phase nudge to apply in one step: all of a large one, at most
 /// [`NUDGE_STEP`] of a small one.
 pub fn nudge_step(pending: i64) -> i64 {
     if pending.abs() > NUDGE_JUMP {
@@ -1116,6 +1121,15 @@ pub fn nudge_step(pending: i64) -> i64 {
     } else {
         pending.clamp(-NUDGE_STEP, NUDGE_STEP)
     }
+}
+
+/// Frames a small nudge of `frames` takes to land, slewing [`NUDGE_STEP`] every
+/// [`NUDGE_EVERY`] frames (0 for one that lands at once).
+pub fn nudge_frames(frames: i64) -> u64 {
+    if frames.abs() > NUDGE_JUMP {
+        return 0;
+    }
+    frames.unsigned_abs().div_ceil(NUDGE_STEP as u64) * NUDGE_EVERY as u64
 }
 
 /// The playhead after a nudge of `step` frames from `position`, or `None` to wait (it would
@@ -1133,11 +1147,14 @@ mod tests {
     use super::{curve_shape, envelope_at, envelope_curve_at};
 
     #[test]
-    fn a_phase_nudge_goes_a_millisecond_a_block_and_jumps_when_large() {
-        use super::{nudge_step, nudged, NUDGE_STEP};
-        assert_eq!(nudge_step(10), 10);
+    fn a_phase_nudge_slews_in_small_steps_and_jumps_when_large() {
+        use super::{nudge_frames, nudge_step, nudged, NUDGE_EVERY, NUDGE_STEP};
+        assert_eq!(nudge_step(10), NUDGE_STEP);
+        assert_eq!(nudge_step(-10), -NUDGE_STEP);
         assert_eq!(nudge_step(-300), -NUDGE_STEP);
         assert_eq!(nudge_step(48_000), 48_000, "a large one at once");
+        assert_eq!(nudge_frames(48_000), 0);
+        assert_eq!(nudge_frames(-5), 5 * NUDGE_EVERY as u64 / NUDGE_STEP as u64);
         assert_eq!(nudged(1000, -48, None), Some(952));
         assert_eq!(nudged(10, -48, None), None, "not before the top");
         assert_eq!(

@@ -99,8 +99,24 @@ function fader({ get, set, commit, title, stereo, travel: TRAVEL }) {
   return { el: box, bars, place };
 }
 
+// Cue Out (where previews and the metronome play) is this computer's setting, as the audio
+// interface is: kept in localStorage, sent to the desktop app's engine once it runs.
+export const CUE_KEY = 'ripple.cueOut';
+export function cueOut(storage = globalThis.localStorage) {
+  try { return L.extOutOf(Number(storage?.getItem?.(CUE_KEY))); } catch { return 0; }
+}
+function setCueOut(k, storage = globalThis.localStorage) {
+  try { storage?.setItem?.(CUE_KEY, String(L.extOutOf(k))); } catch { /* private mode */ }
+}
+// An Out choice's interface pair ('ext:2' → 2), or 0.
+const extOf = (v) => (typeof v === 'string' && v.startsWith('ext:') ? L.extOutOf(Number(v.slice(4))) : 0);
+
 export function createMixer({ root, song, engine, change, ui, actions }) {
   let open = false;
+  let cueSent = false;
+  let lastOuts = 2;
+  // The interface's pairs past 1/2 as Out choices (the desktop app with more than two outputs).
+  const extChoices = () => (engine.native ? Array.from({ length: L.extPairsOf(engine.outputs?.()) }, (_, i) => [`ext:${i + 1}`, L.extOutName(i + 1)]) : []);
   let built = false;
   // What the frame moves: per strip { bars, place, vol, lane, auto, peak() } and the selection.
   let strips = [];
@@ -141,12 +157,18 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       sel.onpointerdown = stop;
       sel.onkeydown = stop;
       sel.onchange = () => { o.setOutput(o.outputs[Number(sel.value)][0]); sel.blur(); };
-      sel.title = 'Where its sound goes: the master, or a group';
+      sel.title = o.outputTitle || 'Where its sound goes: the master, or a group';
       outRow.append(sel);
     } else {
       outRow.append(h('span', 'io-val', o.outputText || 'Master'));
     }
     io.append(...[inRow, tapRow].filter(Boolean), outRow);
+    // The master's Cue Out: where previews and the metronome play.
+    if (o.cues) {
+      const row = h('label', 'io io-cue');
+      row.append(h('small', null, 'Cue'), ioSelect(o.cues, o.cue, o.setCue, 'Cue Out: where previews and the metronome play (this computer’s setting)'));
+      io.append(row);
+    }
     // Live's Monitor switch (In, Auto, Off) under the input.
     if (o.setMonitor) {
       const row = h('div', 'io io-monitor');
@@ -293,8 +315,9 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       side: t.xfade, setSide: (xfade) => set('Crossfade assign', { xfade }),
       monitor: t.monitor, setMonitor: canMonitor(t) ? (m) => actions.setMonitor(t.lane, m) : null,
       inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'MIDI From: every MIDI input and the computer keyboard when armed, or another track’s notes too' : 'Audio From: the audio interface’s input, another track (at a tap), a return, or the master (Resampling); heard when armed',
-      outputs: [[null, 'Master'], ...groups.map((g) => [g.lane, g.name])], output: t.output,
-      setOutput: (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, { output: v })),
+      outputs: [[null, 'Master'], ...groups.map((g) => [g.lane, g.name]), ...extChoices()], output: t.extOut && t.output == null ? `ext:${t.extOut}` : t.output,
+      outputTitle: 'Where its sound goes: the master, a group, or another output of the audio interface (Ext. Out)',
+      setOutput: (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, extOf(v) ? { output: null, extOut: extOf(v) } : { output: v, extOut: 0 })),
       returns, sends: t.sends, sendsPre: t.sendsPre,
       liveSends: (sends) => engine.fx(t.lane, { ...t, sends }),
       setSends: (sends) => change('Send', (w, r) => L.setTrack(w, r, t.lane, { sends })),
@@ -318,6 +341,9 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     return strip('ret', {
       name: `${r.key} ${r.name}`, color: r.color, lane: r.lane, ret: true, index: r.index, key: r.key,
       input: 'Sends', inputTitle: 'What the tracks (and earlier returns) send it', outputText: 'Master',
+      outputs: extChoices().length ? [[null, 'Master'], ...extChoices()] : null, output: r.extOut ? `ext:${r.extOut}` : null,
+      outputTitle: 'Where its sound goes: the master, or another output of the audio interface (Ext. Out)',
+      setOutput: (v) => change('Audio to', (w, room) => L.setReturn(w, room, r.index, { extOut: extOf(v) })),
       returns, sends: r.sends, sendsPre: r.sendsPre,
       liveSends: (sends) => engine.fx(r.lane, { ...r, sends }),
       setSends: (sends) => change('Send', (w, room) => L.setReturn(w, room, r.index, { sends })),
@@ -335,6 +361,8 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     const m = L.masterOf(song.room);
     return strip('master', {
       name: 'Master', color: '#46d1e0', input: 'Mix', outputText: 'Out 1/2', returns, sends: null,
+      cues: extChoices().length ? [[0, '1/2'], ...extChoices().map(([v, text]) => [extOf(v), text.replace('Ext. Out ', '')])] : null,
+      cue: cueOut(), setCue: (k) => { setCueOut(k); engine.cueOut?.(k); render(); },
       gain: m.gain, pan: null, mute: null,
       live: (c) => engine.master(c.gain),
       set: (c) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: c.gain })),
@@ -378,6 +406,11 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
 
   // Every frame while open: the meters, automated faders and the selection.
   function frame(status, pos) {
+    // The desktop app's engine runs: it gets this computer's Cue Out once.
+    if (!cueSent && engine.native && status?.audio) { cueSent = true; engine.cueOut?.(cueOut()); }
+    // The interface's outputs came (or changed): the Out choices follow.
+    const outs = engine.native ? engine.outputs?.() || 2 : 2;
+    if (outs !== lastOuts) { lastOuts = outs; built = false; }
     if (!open) return;
     if (!built) render();
     const key = `${ui.master ? 'm' : ui.ret != null ? `r${ui.ret}` : `t${ui.lane}`}|${[...ui.armed].join()}`;

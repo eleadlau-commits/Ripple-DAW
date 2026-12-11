@@ -295,6 +295,8 @@ export class Song {
     this.routePlaced = new Map();
     for (const lane of this.monitorPlaced?.keys() || []) this.engine.monitor?.(lane, 'auto');
     this.monitorPlaced = new Map();
+    for (const lane of this.extPlaced?.keys() || []) this.engine.extOut?.(lane, 0);
+    this.extPlaced = new Map();
     this.undos = [];
     this.redos = [];
     this.dirty = false;
@@ -697,6 +699,14 @@ export class Song {
     const changedRoutes = tracks.filter((t) => this.routePlaced.get(t.lane) !== routeKey(t));
     for (const t of changedRoutes) this.engine.route(t.lane, null, null);
     for (const t of changedRoutes) { this.engine.route(t.lane, t.output, L.routeOf(t)); this.routePlaced.set(t.lane, routeKey(t)); }
+    // Ext. Out (the desktop app): where tracks and returns play instead of the master.
+    if (this.engine.extOut) {
+      this.extPlaced ||= new Map();
+      for (const t of [...tracks, ...this.returns()]) {
+        const k = t.extOut || 0;
+        if ((this.extPlaced.get(t.lane) || 0) !== k) { this.engine.extOut(t.lane, k); this.extPlaced.set(t.lane, k); }
+      }
+    }
     // Live's Monitor switch (In, Auto, Off): sent when it changes.
     this.monitorPlaced ||= new Map();
     for (const t of tracks) {
@@ -800,6 +810,8 @@ export class Song {
     let changed = false;
     // A frozen track's plug-ins are let go of (their settings are in the song).
     for (const t of [...this.engineTracks(), ...this.returns()]) for (const p of t.plugins) want.set(`${t.lane}:${p.slot}`, p);
+    // Racks' chains' VST3 instruments, on their chains' lanes.
+    for (const t of this.engineTracks()) for (const c of L.chainPlugins(t)) want.set(`${c.lane}:-1`, c.plugin);
     for (const [key, p] of want) {
       const id = `${p.path}|${p.cid || ''}`;
       if (this.pluginPlaced.get(key) === id) continue;
@@ -842,7 +854,7 @@ export class Song {
   async reloadPlugin(lane, slot) {
     const key = `${lane}:${slot}`;
     const t = this.owners().find((o) => o.lane === lane);
-    const p = t?.plugins.find((x) => x.slot === slot);
+    const p = t?.plugins.find((x) => x.slot === slot) || (lane >= L.CHAIN_LANE ? this.engineTracks().flatMap(L.chainPlugins).find((c) => c.lane === lane)?.plugin : null);
     if (!p) return false;
     const kept = await this.engine.pluginState?.(lane, slot);
     const state = kept?.length ? kept : p.state ? fromBase64(p.state) : null;
@@ -871,7 +883,7 @@ export class Song {
     const s = Object.assign(Object.create(Object.getPrototypeOf(this)), this, {
       engine: rec, syncing: null, emit: () => {}, offline: true, freezing,
       placed: new Map(), midiPlaced: new Map(), pluginPlaced: new Map(), pluginErrors: new Map(),
-      pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(), monitorPlaced: new Map(),
+      pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(), monitorPlaced: new Map(), extPlaced: new Map(),
       timingKey: null, timingTempo: null, // the offline engine starts with no tempo
     });
     await s.syncNow();
@@ -889,6 +901,12 @@ export class Song {
         if (this.pluginCrashed.has(`${t.lane}:${p.slot}`)) continue; // the song keeps what it had
         const bytes = await this.engine.pluginState(t.lane, p.slot);
         if (bytes?.length) L.setPluginState(this.world, this.roomId, t.lane, p.slot, toBase64(bytes));
+      }
+      for (const c of L.chainPlugins(t)) {
+        const key = `${c.lane}:-1`;
+        if (this.pluginErrors.has(key) || this.pluginCrashed.has(key)) continue;
+        const bytes = await this.engine.pluginState(c.lane, -1);
+        if (bytes?.length) L.setChainPluginState(this.world, this.roomId, t.lane, c.rack, c.chain, toBase64(bytes));
       }
     }
   }

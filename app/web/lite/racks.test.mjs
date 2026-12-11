@@ -91,3 +91,37 @@ test('an Instrument Rack splits the keyboard across two synths', () => {
   assert.ok(peak(low.left) > 0.01 && peak(low.right) < 1e-6, 'C2 plays the left chain only');
   assert.ok(peak(high.right) > 0.01 && peak(high.left) < 1e-6, 'C4 plays the right chain only');
 });
+
+test('a VST3 instrument plays an Instrument Rack chain in place of its built-in one, saved with the chain', () => {
+  const w = M.emptyWorld();
+  const room = M.makeRoom(w, { title: 'Plug chain' }, 1000);
+  M.updateRoom(w, room.id, { tracks: [{ lane: 2, instrument: {} }] });
+  const tr = () => L.tracksOf(w, room.id).find((x) => x?.lane === 2);
+  L.setInstrument(w, room.id, 2, 'instrumentRack');
+  let r = L.topInstrument(tr().devices);
+  L.addRackChain(w, room.id, 2, r.id);
+  r = L.topInstrument(tr().devices);
+  L.insertDevice(w, room.id, 2, 'synth', { into: { rack: r.id, chain: 1 } });
+  const plug = { path: 'C:\\VST3\\Organ.vst3', cid: 'ab'.repeat(16), name: 'Organ' };
+  assert.ok(L.setChainPlugin(w, room.id, 2, r.id, 1, plug));
+  let t = tr();
+  r = L.topInstrument(t.devices);
+  assert.equal(r.chains[1].plugin.name, 'Organ');
+  assert.equal(r.chains[1].plugin.slot, -1);
+  assert.ok(!L.chainInstrument(r.chains[1]), 'its built-in instrument goes');
+  assert.deepEqual(L.chainPlugins(t).map((c) => [c.lane, c.slot, c.chain]), [[L.chainLane(2, 1), -1, 1]]);
+  assert.deepEqual(L.instrumentTargets(t).find((x) => x.lane === L.chainLane(2, 1)), { lane: L.chainLane(2, 1), off: true });
+  // Its settings are kept, and it survives a save and load.
+  L.setChainPluginState(w, room.id, 2, r.id, 1, 'AAEC');
+  const w2 = M.emptyWorld();
+  const room2 = M.makeRoom(w2, { title: 'Again' }, 1000);
+  M.updateRoom(w2, room2.id, { tracks: JSON.parse(JSON.stringify(w.rooms.find((x) => x.id === room.id).tracks)) });
+  const again = L.tracksOf(w2, room2.id).find((x) => x?.lane === 2);
+  assert.equal(L.topInstrument(again.devices).chains[1].plugin.state, 'AAEC');
+  // A MIDI Effect Rack's chains take none; taking it out leaves the chain empty.
+  assert.equal(L.setChainPlugin(w, room.id, 2, r.id, 5, plug), null);
+  L.setChainPlugin(w, room.id, 2, r.id, 1, null);
+  t = tr();
+  assert.deepEqual(L.chainPlugins(t), []);
+  assert.equal(L.topInstrument(t.devices).chains[1].plugin, undefined);
+});

@@ -90,7 +90,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         // A seek, or a tempo change that moves the playhead: statuses from before are skipped.
         if (m.seq != null) window.__seq = m.seq;
         const answer = {
-          plugins: { type: 'plugins', list: [{ path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb', vendor: 'V', categories: 'Fx|Reverb', instrument: false }] },
+          plugins: { type: 'plugins', list: [{ path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb', vendor: 'V', categories: 'Fx|Reverb', instrument: false }, { path: 'C:/x/Organ.vst3', cid: '11'.repeat(16), name: 'Organ', vendor: 'O', categories: 'Instrument|Synth', instrument: true }] },
           plugin: { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb', editor: true },
           params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
@@ -116,7 +116,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     };
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0 }, midi: { devices: 1 }, sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120 } } });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120 } } });
     }, 33);
   });
   try {
@@ -260,6 +260,19 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.evaluate(() => { window.__padBits = 1; });
     await page.waitForSelector('#devices .pad[data-note="38"].hit', { timeout: 5000 });
     await page.evaluate(() => { window.__padBits = 0; });
+    // A VST3 instrument plays the pad's chain (M19): picked from the chain's VST3 button, it
+    // loads on the chain's lane (the instrument slot) in place of the Drum Sampler, and goes.
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.click('#devices .drum-rack .chain-plugin .chain-plug-add');
+    await page.click('#devices .drum-rack .chain-plugin .plug-choice >> text=Organ');
+    await page.waitForFunction((lane) => window.__sent.some((m) => m.type === 'plugin' && m.track === lane && m.slot === -1 && m.path === 'C:/x/Organ.vst3'), padLane, { timeout: 5000 });
+    await page.waitForSelector('#devices .drum-rack .chain-plugin .plug-name >> text=Organ');
+    assert.ok(await page.evaluate(() => ripple.L.topInstrument(ripple.song.tracks()[6].devices).chains.some((c) => c.plugin?.name === 'Organ' && c.plugin.slot === -1)), 'saved with the chain');
+    await page.click('#devices .drum-rack .chain-plugin .plug-remove');
+    await page.waitForFunction((lane) => window.__sent.some((m) => m.type === 'plugin' && m.track === lane && m.slot === -1 && !m.path), padLane, { timeout: 5000 });
+    // Undone twice: the pad's Drum Sampler is back.
+    await page.evaluate(async () => { await ripple.song.undo(); await ripple.song.undo(); });
+    await page.waitForFunction(() => ripple.L.topInstrument(ripple.song.tracks()[6].devices).chains.some((c) => !c.plugin && ripple.L.chainInstrument(c)?.kind === 'drumSampler'));
     // The Sampler's settings go out when a knob moves.
     await page.click('#devices .inst-choice[data-kind="sampler"]');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'instrument' && m.track === 6 && m.kind === 'sampler') && window.__sent.some((m) => m.type === 'sampler' && m.track === 6 && m.settings?.root === 60));
@@ -488,6 +501,21 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.click('.br-cat[data-cat="plugins"]');
     await page.waitForFunction(() => [...ripple.browser.tree.nodes.values()].some((n) => n.kind === 'plugin' && n.name === 'Verb'));
     await page.keyboard.press('Control+Alt+b');
+
+    // Ext. Out and Cue Out (M19): an interface with six outputs gives the mixer's Out two more
+    // pairs; a track sent to 3/4 tells the engine, kept in the song; the master's Cue picks 5/6.
+    await page.evaluate(() => { window.__sent.length = 0; window.__outputs = 6; localStorage.removeItem('ripple.cueOut'); ripple.mixer.setOpen(true); });
+    await page.waitForSelector('#mixer .strip.track select[title^="Where its sound goes"] >> nth=0');
+    await page.waitForFunction(() => [...document.querySelectorAll('#mixer .strip.track select[title^="Where its sound goes"]')][0]?.options.length >= 3);
+    await page.selectOption('#mixer .strip.track select[title^="Where its sound goes"] >> nth=0', { label: 'Ext. Out 3/4' });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'extout' && m.track === 0 && m.pair === 1));
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[0].extOut), 1, 'kept in the song');
+    await page.selectOption('#mixer .strip.master .io-cue select', { label: '5/6' });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'cueout' && m.pair === 2));
+    assert.equal(await page.evaluate(() => localStorage.getItem('ripple.cueOut')), '2', 'this computer\'s setting');
+    await page.selectOption('#mixer .strip.track select[title^="Where its sound goes"] >> nth=0', { label: 'Master' });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'extout' && m.track === 0 && m.pair === 0));
+    await page.evaluate(() => { ripple.mixer.setOpen(false); window.__outputs = 2; localStorage.removeItem('ripple.cueOut'); });
 
     // Sync (M17): MIDI clock out to the app's outputs; MIDI clock in from its inputs moves the
     // tempo and starts the transport; Link sends the song's tempo and follows the session's.

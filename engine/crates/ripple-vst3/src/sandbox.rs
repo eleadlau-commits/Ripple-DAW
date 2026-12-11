@@ -9,9 +9,12 @@
 //! - The audio half in the host ([`Sandboxed`], an engine plug-in) writes the block, bumps the
 //!   header's job number and wakes the child if it sleeps (a futex on Linux, an event on
 //!   Windows: one system call, no lock), then spins until the child has written the block back
-//!   and bumped its answer, or until a timeout (the block's length plus a millisecond). A block
-//!   that times out is silence (the child's answer, if it comes later, is dropped), and so is
-//!   every block once the child is gone.
+//!   and bumped its answer, or until a deadline. Inside an audio callback that marked itself
+//!   ([`begin_callback`]) the deadline is the callback's own, shared by every sandboxed
+//!   plug-in in it (70% of the block's length from its start), so one stuck child, or several
+//!   slow ones in series, can't make the callback late; elsewhere it is the block's length plus
+//!   a millisecond. A block that times out is silence (the child's answer, if it comes later,
+//!   is dropped), and so is every block once the child is gone.
 //! - The child spins briefly after each block for the next (the next block comes within
 //!   milliseconds), then sleeps on the job number.
 //!
@@ -39,6 +42,45 @@ mod wake;
 pub const EVENTS: usize = 512;
 pub const POINTS: usize = 256;
 const MAGIC: u32 = 0x5258_5342; // "RXSB"
+
+/// The share of a block's length (from the callback's start) that sandboxed plug-ins may take
+/// in all, waiting for their children: the rest is the engine's and the driver's.
+pub const CALLBACK_SHARE: f64 = 0.7;
+
+/// The audio callback now running: its start and its block's length (ns since [`epoch`]).
+static CALLBACK_START: AtomicU64 = AtomicU64::new(0);
+static CALLBACK_PERIOD: AtomicU64 = AtomicU64::new(0);
+
+/// The clock the deadlines are on.
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn now_ns() -> u64 {
+    epoch().elapsed().as_nanos() as u64
+}
+
+/// Marks the start of an audio callback of `frames` frames, so every sandboxed plug-in in it
+/// waits only up to one deadline for all of them ([`CALLBACK_SHARE`] of the block). Call it
+/// first thing in the callback; real-time safe (two atomic stores and a clock read).
+pub fn begin_callback(frames: usize) {
+    let period = frames as u64 * 1_000_000_000 / ripple_engine::SAMPLE_RATE as u64;
+    CALLBACK_PERIOD.store(period, Ordering::Relaxed);
+    CALLBACK_START.store(now_ns().max(1), Ordering::Release);
+}
+
+/// When a sandboxed plug-in that began waiting at `now` (ns) gives up: at `own` ns after it
+/// (its own limit), or sooner at the deadline of the callback that started at `start` with a
+/// block `period` ns long, if `now` is within that callback (a callback marked long ago means
+/// none is marked now: rendering off the audio thread, a test).
+pub fn wait_deadline(now: u64, own: u64, start: u64, period: u64) -> u64 {
+    let mine = now.saturating_add(own);
+    if start == 0 || period == 0 || now >= start.saturating_add(period.saturating_mul(2)) {
+        return mine;
+    }
+    mine.min(start + (period as f64 * CALLBACK_SHARE) as u64)
+}
 
 /// The shared header. Every field is an atomic: two processes read and write it.
 #[repr(C)]
@@ -235,6 +277,8 @@ pub struct Sandboxed {
     job: u32,
     /// Rendering an export: it waits as long as the plug-in takes (up to two seconds a block).
     offline: bool,
+    /// The machine has one core: the wait gives the child the core now and then.
+    share_core: bool,
     /// Parameter points set before this block's `process`.
     points: [RawPoint; POINTS],
     npoints: usize,
@@ -299,13 +343,19 @@ impl Plugin for Sandboxed {
         if h.sleeping.load(Ordering::SeqCst) != 0 {
             sh.wake.wake(&h.job);
         }
-        // The block's length and a millisecond: a plug-in slower than that is late anyway.
-        let timeout = if self.offline {
-            Duration::from_secs(2)
+        // The callback's deadline, or the block's length and a millisecond: a plug-in slower
+        // than that is late anyway. An export waits up to two seconds.
+        let now = now_ns();
+        let deadline = if self.offline {
+            now + 2_000_000_000
         } else {
-            Duration::from_micros(1000 + n as u64 * 1_000_000 / 48_000)
+            wait_deadline(
+                now,
+                1_000_000 + n as u64 * 1_000_000_000 / 48_000,
+                CALLBACK_START.load(Ordering::Acquire),
+                CALLBACK_PERIOD.load(Ordering::Relaxed),
+            )
         };
-        let start = Instant::now();
         let mut spins = 0u32;
         loop {
             if h.done.load(Ordering::Acquire) == self.job {
@@ -318,12 +368,13 @@ impl Plugin for Sandboxed {
             std::hint::spin_loop();
             spins = spins.wrapping_add(1);
             if spins.is_multiple_of(256) {
-                if start.elapsed() > timeout || self.crashed.load(Ordering::Relaxed) {
+                if now_ns() > deadline || self.crashed.load(Ordering::Relaxed) {
                     self.late.fetch_add(1, Ordering::Relaxed);
                     return Self::silence(left, right);
                 }
-                // Let the child have the core if the two share one.
-                if spins.is_multiple_of(4096) {
+                // Let the child have the core if the two share one (a single-core machine:
+                // with more, the child runs on another core and a system call only costs).
+                if self.share_core && spins.is_multiple_of(4096) {
                     std::thread::yield_now();
                 }
             }
@@ -612,12 +663,14 @@ pub fn spawn(
         Some(e) => return Err(Error(e.to_string())),
         None => return Err(Error("the plug-in's sandbox didn't start".into())),
     }
+    epoch(); // the deadlines' clock starts here, not on the audio thread
     let proc = Sandboxed {
         shared,
         crashed,
         late: ctl.late.clone(),
         job: 0,
         offline: mode == Mode::Offline,
+        share_core: std::thread::available_parallelism().map_or(true, |n| n.get() < 2),
         points: [RawPoint::default(); POINTS],
         npoints: 0,
         release: false,
@@ -881,6 +934,37 @@ mod tests {
         assert_eq!(from_hex("00017f80ff").unwrap(), b);
         assert!(from_hex("0").is_none());
         assert!(from_hex("zz").is_none());
+    }
+
+    #[test]
+    fn one_deadline_for_the_whole_callback() {
+        let ms = 1_000_000;
+        let period = 128 * 1_000_000_000 / 48_000; // 2.67 ms
+        let own = ms + period;
+        // No callback marked: each plug-in's own limit.
+        assert_eq!(wait_deadline(5 * ms, own, 0, 0), 5 * ms + own);
+        // In a callback that began at 10 ms: 70% of its block, for the first plug-in...
+        let end = 10 * ms + (period as f64 * CALLBACK_SHARE) as u64;
+        assert_eq!(wait_deadline(10 * ms, own, 10 * ms, period), end);
+        // ...and for one after a stuck one used it up: no more waiting, not another block.
+        assert_eq!(wait_deadline(end + 1, own, 10 * ms, period), end);
+        assert!(end - 10 * ms < period, "the callback stays on time");
+        // A callback marked long ago: none is running (a render off the audio thread).
+        assert_eq!(wait_deadline(30 * ms, own, 10 * ms, period), 30 * ms + own);
+        // A short own limit still wins.
+        assert_eq!(wait_deadline(10 * ms, 100, 10 * ms, period), 10 * ms + 100);
+    }
+
+    #[test]
+    fn begin_callback_marks_a_deadline_inside_the_block() {
+        begin_callback(256);
+        let (start, period) = (
+            CALLBACK_START.load(Ordering::Acquire),
+            CALLBACK_PERIOD.load(Ordering::Relaxed),
+        );
+        assert_eq!(period, 256 * 1_000_000_000 / 48_000);
+        let d = wait_deadline(now_ns(), 10 * period, start, period);
+        assert!(d <= start + period, "within the callback's block");
     }
 
     #[test]

@@ -283,6 +283,159 @@ pub fn note_gain(spec: &ChainSpec, pitch: u8, velocity: f32) -> f32 {
     zone_gain(&spec.key, pitch as f32) * zone_gain(&spec.vel, (velocity * 127.0).round())
 }
 
+/// Delay compensation inside a rack: chains whose effects add less delay than the slowest
+/// chain's are held back by the difference, so the chains sum sample-aligned (a look-ahead
+/// limiter in one chain no longer combs against the dry chain beside it), as Live's racks do.
+/// Chains that need the same delay share one line: they are summed into a bus and the bus is
+/// delayed once, so a Drum Rack of 128 pads with a limiter on one needs one line, not 127.
+/// [`PDC_BUSES`] different delays can be made at once (a chain needing a fifth is heard
+/// unaligned), each up to [`CHAIN_PDC`] frames. Fixed buffers, made with the rack.
+pub const PDC_BUSES: usize = 4;
+/// The longest delay a chain is held back by (85 ms: the spectral devices' 2,048 frames and
+/// most plug-ins' look-ahead fit).
+pub const CHAIN_PDC: usize = 4096;
+
+struct PdcBus {
+    delay: dsp::Delay,
+    /// The delay this bus makes, and whether a chain added into it this block.
+    d: usize,
+    used: bool,
+    buf: [Vec<f32>; 2],
+}
+
+/// A rack's delay-compensation buses ([`PDC_BUSES`]).
+pub struct Pdc {
+    buses: Vec<PdcBus>,
+}
+
+/// Which bus makes delay `d` (`ds`: each bus's delay, `busy`: whether it is in use, this block
+/// or still ringing): the one already making it, else a free one; `None` when all are busy
+/// making others.
+pub fn pick_bus(ds: &[usize], busy: &[bool], d: usize) -> Option<usize> {
+    (0..ds.len())
+        .find(|&i| ds[i] == d && busy[i])
+        .or_else(|| (0..ds.len()).find(|&i| ds[i] == d))
+        .or_else(|| (0..ds.len()).find(|&i| !busy[i]))
+}
+
+impl Pdc {
+    /// Buses for blocks up to `max_block` frames (none for 0: a rack that keeps no audio).
+    pub fn new(max_block: usize) -> Self {
+        let buses = if max_block == 0 { 0 } else { PDC_BUSES };
+        Self {
+            buses: (0..buses)
+                .map(|_| PdcBus {
+                    delay: dsp::Delay::new(CHAIN_PDC),
+                    d: 0,
+                    used: false,
+                    buf: [vec![0.0; max_block], vec![0.0; max_block]],
+                })
+                .collect(),
+        }
+    }
+
+    /// Starts a block: no bus has been added to yet.
+    pub fn begin(&mut self) {
+        for b in &mut self.buses {
+            b.used = false;
+        }
+    }
+
+    /// Where a chain that must be held back `d` frames adds its `n` frames: a bus (cleared on
+    /// its first use in the block), or `None` to add it straight to the rack's output (`d` is
+    /// 0, or every bus makes another delay).
+    pub fn bus(&mut self, d: usize, n: usize) -> Option<(&mut [f32], &mut [f32])> {
+        if d == 0 || self.buses.is_empty() {
+            return None;
+        }
+        let d = d.min(CHAIN_PDC);
+        let mut ds = [0usize; PDC_BUSES];
+        let mut busy = [false; PDC_BUSES];
+        for (i, b) in self.buses.iter().enumerate() {
+            ds[i] = b.d;
+            busy[i] = b.used || b.delay.ringing();
+        }
+        let i = pick_bus(&ds[..self.buses.len()], &busy[..self.buses.len()], d)?;
+        let b = &mut self.buses[i];
+        if b.d != d {
+            if b.delay.ringing() {
+                b.delay.set(d); // a latency changed: crossfade to the new delay
+            } else {
+                b.delay.forget();
+                b.delay.set(d);
+            }
+            b.d = d;
+        }
+        let n = n.min(b.buf[0].len());
+        let [l, r] = &mut b.buf;
+        if !b.used {
+            l[..n].fill(0.0);
+            r[..n].fill(0.0);
+            b.used = true;
+        }
+        Some((&mut l[..n], &mut r[..n]))
+    }
+
+    /// Ends a block: each bus in use or still ringing is delayed and added to `left` and
+    /// `right`. Whether any added sound.
+    pub fn finish(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        let mut any = false;
+        for b in &mut self.buses {
+            if !b.used && !b.delay.ringing() {
+                continue;
+            }
+            let n = left.len().min(right.len()).min(b.buf[0].len());
+            let [l, r] = &mut b.buf;
+            if !b.used {
+                l[..n].fill(0.0);
+                r[..n].fill(0.0);
+            }
+            b.delay.process(&mut l[..n], &mut r[..n], b.used);
+            for i in 0..n {
+                left[i] += l[i];
+                right[i] += r[i];
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Whether a bus still has sound to let out.
+    pub fn ringing(&self) -> bool {
+        self.buses.iter().any(|b| b.delay.ringing())
+    }
+
+    /// Drops what the buses hold (the playhead jumped).
+    pub fn forget(&mut self) {
+        for b in &mut self.buses {
+            b.delay.forget();
+        }
+    }
+}
+
+/// The delay a chain's effects add: its built-in devices' ([`chain::latency_of`]) and its VST3
+/// inserts' (which the rack's own report leaves out of the track's compensation, but which
+/// must line up with the other chains all the same).
+pub fn order_latency(
+    pool: &[Option<Box<Instance>>],
+    inserts: &[Option<Box<dyn Plugin>>],
+    entries: &[u16],
+    depth: usize,
+) -> usize {
+    let mut t = chain::latency_of(pool, entries, depth);
+    for &e in entries {
+        if e >= chain::INSERT_BASE {
+            if let Some(p) = inserts
+                .get((e - chain::INSERT_BASE) as usize)
+                .and_then(Option::as_ref)
+            {
+                t += p.latency() as usize;
+            }
+        }
+    }
+    t
+}
+
 /// A rack's running state (made with its device, on the control side).
 pub struct RackChains {
     pub layout: Box<ChainLayout>,
@@ -303,6 +456,9 @@ pub struct RackChains {
     /// A MIDI Effect Rack's events: one chain's, and every chain's merged.
     ev_chain: Vec<NoteEvent>,
     ev_out: Vec<NoteEvent>,
+    /// Each chain's effects' delay this block, and the compensation that lines them up.
+    lat: [u32; CHAINS],
+    pub pdc: Pdc,
 }
 
 impl RackChains {
@@ -321,6 +477,8 @@ impl RackChains {
             groups: Vec::with_capacity(EVENTS),
             ev_chain: Vec::with_capacity(EVENTS),
             ev_out: Vec::with_capacity(EVENTS),
+            lat: [0; CHAINS],
+            pdc: Pdc::new(max_block),
         }
     }
 
@@ -339,6 +497,7 @@ impl RackChains {
                     .and_then(|i| i.as_deref())
                     .is_some_and(Builtin::active)
         }) || self.ret_ring.iter().any(|&r| r > 0)
+            || self.pdc.ringing()
     }
 
     /// Forgets which chains hold which notes (everything was let go).
@@ -346,7 +505,7 @@ impl RackChains {
         self.held = [0; 128];
     }
 
-    /// The longest delay its chains' effects add (no compensation between chains).
+    /// The longest delay its chains' effects add (the others are held back to it, [`Pdc`]).
     pub fn latency(&self, pool: &[Option<Box<Instance>>], depth: usize) -> usize {
         self.layout
             .chains()
@@ -366,6 +525,9 @@ pub struct Play<'a> {
     pub cut: Option<usize>,
     /// Pads (chains below 32) that started a note, one bit each.
     pub hits: u32,
+    /// Each chain's VST3 instrument, if it has one (it plays in place of the chain's built-in
+    /// instrument; [`crate::Command::SetPlugin`] on the chain's lane, [`chain_lane`]).
+    pub players: &'a mut [Option<Box<dyn Plugin>>],
 }
 
 /// Plays an Instrument or Drum Rack over a block: the block's events (in time order) go to its
@@ -406,13 +568,31 @@ pub fn play(
             st.groups.push(g);
         }
     }
+    // Each chain's delay, and the slowest's: the others are held back to it.
+    let mut most = 0;
+    for c in 0..count {
+        let fx = layout.chains[c].order.entries();
+        let mut l = if fx.is_empty() {
+            0
+        } else {
+            order_latency(pool, p.inserts, fx, 1)
+        };
+        // A VST3 instrument's own delay (its notes sound that late).
+        if let Some(pl) = p.players.get(c).and_then(Option::as_ref) {
+            l += pl.latency() as usize;
+        }
+        st.lat[c] = l as u32;
+        most = most.max(l);
+    }
+    st.pdc.begin();
     let mut any = false;
     let mut sent = [false; RETURNS];
     for c in 0..count {
         let spec = layout.chains[c];
-        let Some(inst) = insts[c].as_deref_mut() else {
+        let has_player = p.players.get(c).is_some_and(Option::is_some);
+        if insts[c].is_none() && !has_player {
             continue;
-        };
+        }
         let sel = zone_gain(&spec.sel, selector);
         let open = heard & (1 << c) != 0 && sel > 0.0;
         let target = if open {
@@ -439,38 +619,141 @@ pub fn play(
                     .get(i)
                     .is_some_and(|g| g & (1 << spec.choke.min(CHOKE_GROUPS)) != 0)
         };
-        let busy = inst.active()
-            || st.ring[c] > 0
-            || p.cut.is_some()
-            || events.iter().enumerate().any(|(i, e)| {
-                (e.is_note() && takes(e, &st.held)) || (e.is_note() && e.on && chokes(i))
-            });
-        if !busy {
-            st.current[c] = target;
-            st.send_current[c] = [0.0; RETURNS];
-            continue;
-        }
-        // A chain coming in from silence starts at its gains (it has no sound to ramp).
-        if !inst.active() && st.ring[c] == 0 {
-            st.current[c] = target;
-        }
-        let [wl, wr] = &mut st.work;
-        let (wl, wr) = (&mut wl[..n], &mut wr[..n]);
-        wl.fill(0.0);
-        wr.fill(0.0);
         let mut made = false;
-        let mut pos = 0;
-        let mut cut = p.cut;
-        let play_note = |pitch: u8| {
-            if spec.play == PLAY_AS_IS {
-                pitch
-            } else {
-                spec.play.min(127)
-            }
+        let mut hits = 0;
+        let player = if has_player {
+            p.players.get_mut(c).and_then(|x| x.as_deref_mut())
+        } else {
+            None
         };
-        for (i, e) in events.iter().enumerate() {
-            let at = (e.at as usize).min(n);
-            if let Some(k) = cut.filter(|&k| at >= k) {
+        if let Some(pl) = player {
+            // A VST3 instrument: the chain's notes for the block (at its play note, its zones'
+            // velocity), as one list with their frames, and one call.
+            let play_note = |pitch: u8| {
+                if spec.play == PLAY_AS_IS {
+                    pitch
+                } else {
+                    spec.play.min(127)
+                }
+            };
+            st.ev_chain.clear();
+            let mut choked = false;
+            for (i, e) in events.iter().enumerate() {
+                if st.ev_chain.len() >= EVENTS {
+                    break;
+                }
+                if !takes(e, &st.held) {
+                    choked |= e.is_note() && e.on && chokes(i);
+                    continue;
+                }
+                if !e.is_note() {
+                    st.ev_chain.push(*e);
+                } else if e.on {
+                    let g = note_gain(&spec, e.pitch, e.velocity);
+                    st.ev_chain.push(NoteEvent {
+                        pitch: play_note(e.pitch),
+                        velocity: (e.velocity * g).max(1.0 / 127.0),
+                        ..*e
+                    });
+                    st.held[e.pitch as usize & 127] |= bit;
+                } else {
+                    st.ev_chain.push(NoteEvent {
+                        pitch: play_note(e.pitch),
+                        ..*e
+                    });
+                    st.held[e.pitch as usize & 127] &= !bit;
+                }
+            }
+            let sounding = pl.sounding();
+            if !sounding && st.ring[c] == 0 && st.ev_chain.is_empty() && p.cut.is_none() {
+                st.current[c] = target;
+                st.send_current[c] = [0.0; RETURNS];
+                continue;
+            }
+            if !sounding && st.ring[c] == 0 {
+                st.current[c] = target;
+            }
+            if p.cut.is_some() || choked {
+                // The session took the track over, or a pad of its choke group hit: what it
+                // holds goes (at the block's start: a plug-in takes its notes as one list).
+                pl.release_all();
+                if p.cut.is_some() {
+                    for h in st.held.iter_mut() {
+                        *h &= !bit;
+                    }
+                }
+            }
+            let [wl, wr] = &mut st.work;
+            wl[..n].fill(0.0);
+            wr[..n].fill(0.0);
+            pl.process(p.transport, &st.ev_chain, &mut wl[..n], &mut wr[..n]);
+            made = true;
+        } else if let Some(inst) = insts[c].as_deref_mut() {
+            let busy = inst.active()
+                || st.ring[c] > 0
+                || p.cut.is_some()
+                || events.iter().enumerate().any(|(i, e)| {
+                    (e.is_note() && takes(e, &st.held)) || (e.is_note() && e.on && chokes(i))
+                });
+            if !busy {
+                st.current[c] = target;
+                st.send_current[c] = [0.0; RETURNS];
+                continue;
+            }
+            // A chain coming in from silence starts at its gains (it has no sound to ramp).
+            if !inst.active() && st.ring[c] == 0 {
+                st.current[c] = target;
+            }
+            let [wl, wr] = &mut st.work;
+            let (wl, wr) = (&mut wl[..n], &mut wr[..n]);
+            wl.fill(0.0);
+            wr.fill(0.0);
+            let mut pos = 0;
+            let mut cut = p.cut;
+            let play_note = |pitch: u8| {
+                if spec.play == PLAY_AS_IS {
+                    pitch
+                } else {
+                    spec.play.min(127)
+                }
+            };
+            for (i, e) in events.iter().enumerate() {
+                let at = (e.at as usize).min(n);
+                if let Some(k) = cut.filter(|&k| at >= k) {
+                    if k > pos {
+                        made |= inst.process(&mut wl[pos..k], &mut wr[pos..k]);
+                        pos = k;
+                    }
+                    inst.release_all();
+                    for h in st.held.iter_mut() {
+                        *h &= !bit;
+                    }
+                    cut = None;
+                }
+                let mine = takes(e, &st.held);
+                let choke = e.is_note() && e.on && !mine && chokes(i);
+                if !mine && !choke {
+                    continue;
+                }
+                if at > pos {
+                    made |= inst.process(&mut wl[pos..at], &mut wr[pos..at]);
+                    pos = at;
+                }
+                if choke {
+                    inst.choke();
+                } else if !e.is_note() {
+                    inst.control(e.kind, e.pitch, e.velocity);
+                } else if e.on {
+                    let g = note_gain(&spec, e.pitch, e.velocity);
+                    inst.note(true, play_note(e.pitch), (e.velocity * g).max(1.0 / 127.0));
+                    st.held[e.pitch as usize & 127] |= bit;
+                } else {
+                    inst.note(false, play_note(e.pitch), 0.0);
+                    st.held[e.pitch as usize & 127] &= !bit;
+                }
+            }
+            if let Some(k) = cut {
+                let k = k.min(n);
                 if k > pos {
                     made |= inst.process(&mut wl[pos..k], &mut wr[pos..k]);
                     pos = k;
@@ -479,48 +762,17 @@ pub fn play(
                 for h in st.held.iter_mut() {
                     *h &= !bit;
                 }
-                cut = None;
             }
-            let mine = takes(e, &st.held);
-            let choke = e.is_note() && e.on && !mine && chokes(i);
-            if !mine && !choke {
-                continue;
+            if pos < n {
+                made |= inst.process(&mut wl[pos..], &mut wr[pos..]);
             }
-            if at > pos {
-                made |= inst.process(&mut wl[pos..at], &mut wr[pos..at]);
-                pos = at;
-            }
-            if choke {
-                inst.choke();
-            } else if !e.is_note() {
-                inst.control(e.kind, e.pitch, e.velocity);
-            } else if e.on {
-                let g = note_gain(&spec, e.pitch, e.velocity);
-                inst.note(true, play_note(e.pitch), (e.velocity * g).max(1.0 / 127.0));
-                st.held[e.pitch as usize & 127] |= bit;
-            } else {
-                inst.note(false, play_note(e.pitch), 0.0);
-                st.held[e.pitch as usize & 127] &= !bit;
-            }
+            hits = inst.take_hits();
         }
-        if let Some(k) = cut {
-            let k = k.min(n);
-            if k > pos {
-                made |= inst.process(&mut wl[pos..k], &mut wr[pos..k]);
-                pos = k;
-            }
-            inst.release_all();
-            for h in st.held.iter_mut() {
-                *h &= !bit;
-            }
-        }
-        if pos < n {
-            made |= inst.process(&mut wl[pos..], &mut wr[pos..]);
-        }
-        let hits = inst.take_hits();
         if hits != 0 && c < 32 {
             p.hits |= 1 << c;
         }
+        let [wl, wr] = &mut st.work;
+        let (wl, wr) = (&mut wl[..n], &mut wr[..n]);
         let fx = spec.order.entries();
         if !fx.is_empty() {
             chain::run_list(pool, p.inserts, p.transport, fx, wl, wr, p.ctx, 1);
@@ -532,7 +784,10 @@ pub fn play(
         };
         let from = st.current[c];
         st.current[c] = target;
-        dsp::apply_ramp_add(wl, wr, from, target, &mut left[..n], &mut right[..n]);
+        match st.pdc.bus(most - st.lat[c] as usize, n) {
+            Some((bl, br)) => dsp::apply_ramp_add(wl, wr, from, target, bl, br),
+            None => dsp::apply_ramp_add(wl, wr, from, target, &mut left[..n], &mut right[..n]),
+        };
         any = true;
         // Its sends: after its volume (and the selector), before its pan.
         let level = if open {
@@ -556,6 +811,7 @@ pub fn play(
             dsp::apply_ramp_add(wl, wr, [s0, s0], [s1, s1], &mut rl[..n], &mut rr[..n]);
         }
     }
+    any |= st.pdc.finish(&mut left[..n], &mut right[..n]);
     // The return chains: what the pads sent them, through their effects, added in.
     for (r, ret) in layout.returns().iter().enumerate() {
         if !sent[r] && st.ret_ring[r] == 0 {
@@ -726,6 +982,49 @@ mod tests {
         assert_eq!(chain_gains(1.0, 0.0), [1.0, 1.0]);
         assert_eq!(chain_gains(2.0, -1.0), [2.0, 0.0]);
         assert_eq!(chain_gains(1.0, 0.5), [0.5, 1.0]);
+    }
+
+    #[test]
+    fn chains_needing_the_same_delay_share_a_bus() {
+        // Bus 1 makes 64 and is busy: a chain needing 64 joins it; 32 takes a free bus.
+        assert_eq!(
+            pick_bus(&[0, 64, 0, 0], &[false, true, false, false], 64),
+            Some(1)
+        );
+        assert_eq!(
+            pick_bus(&[0, 64, 0, 0], &[false, true, false, false], 32),
+            Some(0)
+        );
+        // An idle bus that made it last is picked again (no fade).
+        assert_eq!(
+            pick_bus(&[10, 32, 0, 0], &[true, false, false, false], 32),
+            Some(1)
+        );
+        // All busy with other delays: none (heard unaligned).
+        assert_eq!(pick_bus(&[1, 2, 3, 4], &[true; 4], 5), None);
+    }
+
+    #[test]
+    fn a_bus_holds_back_what_goes_in_and_lets_its_tail_out() {
+        let mut p = Pdc::new(8);
+        p.begin();
+        assert!(p.bus(0, 8).is_none(), "no delay: straight out");
+        let (l, r) = p.bus(3, 8).expect("a bus");
+        l[0] = 1.0;
+        r[1] = 0.5;
+        let (mut ol, mut or) = ([0.0f32; 8], [0.0f32; 8]);
+        assert!(p.finish(&mut ol, &mut or));
+        assert_eq!(ol, [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(or[4], 0.5);
+        assert!(p.ringing());
+        p.begin();
+        let (mut ol, mut or) = ([0.0f32; 8], [0.0f32; 8]);
+        p.finish(&mut ol, &mut or);
+        assert_eq!(ol, [0.0; 8]);
+        assert!(
+            Pdc::new(0).bus(5, 8).is_none(),
+            "a rack with no audio has no buses"
+        );
     }
 
     #[test]

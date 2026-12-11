@@ -13,9 +13,15 @@
 //   thousandth: a steady clock gives one tempo and then silence, it does not hunt.
 // - **Phase**: each tick says where the clock's beat is (from the pointer, or 0 at Start, plus a
 //   24th a tick). The engine's beat at the tick's time on the fitted line (the jitter taken out)
-//   is compared with it; once a beat the mean error, if over a quarter of a millisecond, nudges
-//   the transport (engine NudgePhase: a millisecond a block, or at once when large). Measures
+//   is compared with it; once a beat the mean error, if over the deadband, nudges the transport
+//   (engine NudgePhase: slewed a frame every 64 and declicked, or at once when large). Measures
 //   wait a few ticks after a nudge while it lands.
+// - **Deadband** (from the noise): the page's heard beat is an estimate (the engine's position
+//   extrapolated from its last status, plus the output latency), noisier than the desktop app's
+//   stamps. The loop measures that noise as it goes (the scatter of the errors within a beat,
+//   and between beats with no nudge in between) and leaves alone any error within three
+//   standard errors of it (a quarter of a millisecond at the least, 1.2 ms at the most), so it
+//   corrects the drift and not the noise: once every 8 beats at most, not once a beat (M18).
 // The tempo goes to the song through its live path (song.js followTempo): following never
 // fills the undo history.
 
@@ -23,8 +29,25 @@
 export const PPQ = 24;
 // Ticks the tempo's line is fitted through (8 beats).
 export const FIT = PPQ * 8;
-// Phase errors under this (seconds) are left alone.
+// Phase errors under this (seconds) are always left alone.
 export const DEADBAND = 0.00025;
+// The deadband never grows past this (seconds), however noisy the beat estimate.
+export const MAX_DEADBAND = 0.0012;
+
+// The deadband (seconds) for a noise of `noise` (the standard error of a beat's mean phase
+// error, seconds): three of it, within [DEADBAND, MAX_DEADBAND].
+export function deadband(noise) {
+  return Math.max(DEADBAND, Math.min(MAX_DEADBAND, 3 * (Number.isFinite(noise) ? noise : 0)));
+}
+
+// The mean of `errs` and its standard error (the scatter over √n): { mean, se }.
+export function meanAndError(errs) {
+  const n = errs.length;
+  const mean = errs.reduce((x, y) => x + y, 0) / n;
+  if (n < 2) return { mean, se: 0 };
+  const v = errs.reduce((x, y) => x + (y - mean) * (y - mean), 0) / (n - 1);
+  return { mean, se: Math.sqrt(v / n) };
+}
 // Ticks to wait after a nudge before measuring again.
 const SETTLE_TICKS = 8;
 
@@ -74,9 +97,11 @@ export function createClockIn(on, { tolerance = 0.02, rate = 48000 } = {}) {
   let origin = 0, running = false;
   let told = null, sinceTold = 0;
   let errs = [], hold = 0;
-  const st = { error: null, nudges: 0 };
+  // The noise's variance (seconds², a beat's mean), and the last beat's mean (null after a nudge).
+  let noiseVar = 0, last = null;
+  const st = { error: null, nudges: 0, noise: 0, deadband: DEADBAND };
 
-  function reset() { ns = []; times = []; errs = []; tick = 0; hold = 0; sinceTold = 0; }
+  function reset() { ns = []; times = []; errs = []; tick = 0; hold = 0; sinceTold = 0; last = null; }
 
   function onTick(t, beat) {
     ns.push(tick);
@@ -101,14 +126,23 @@ export function createClockIn(on, { tolerance = 0.02, rate = 48000 } = {}) {
         const fitted = line.a + line.b * tick;
         const want = origin + tick / PPQ;
         errs.push(want - (heard + (fitted - t) * engineBps));
-        if (errs.length >= PPQ / 2) {
-          const mean = errs.reduce((x, y) => x + y, 0) / errs.length;
+        if (errs.length >= PPQ) {
+          const { mean, se } = meanAndError(errs);
           errs = [];
           const seconds = mean / engineBps;
+          // Within the beat, and from one beat to the next (the difference of two means has
+          // twice the variance); the larger, smoothed over a few beats.
+          let v = (se / engineBps) ** 2;
+          if (last != null) v = Math.max(v, (seconds - last) ** 2 / 2);
+          noiseVar = noiseVar ? noiseVar + (v - noiseVar) * 0.25 : v;
+          st.noise = Math.sqrt(noiseVar);
+          st.deadband = deadband(st.noise);
           st.error = seconds;
-          if (Math.abs(seconds) > DEADBAND) {
+          last = seconds;
+          if (Math.abs(seconds) > st.deadband) {
             st.nudges++;
             hold = SETTLE_TICKS;
+            last = null;
             on.nudge?.(Math.round(seconds * rate));
           }
         }
@@ -137,7 +171,8 @@ export function createClockIn(on, { tolerance = 0.02, rate = 48000 } = {}) {
       return true;
     },
     get bpm() { return told; },
-    // The last phase error measured (seconds, the clock ahead positive) and nudges sent.
+    // The last phase error measured (seconds, the clock ahead positive), nudges sent, and the
+    // measured noise and the deadband it set (seconds).
     get state() { return st; },
   };
 }

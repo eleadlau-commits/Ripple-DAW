@@ -1046,6 +1046,17 @@ pub enum Msg {
     Sandbox {
         on: bool,
     },
+    /// Where a track (or a return, by its lane) plays instead of the master: the interface's
+    /// pair `pair` (1: outputs 3/4, ...), or 0 for the master (Live's Ext. Out).
+    Extout {
+        track: usize,
+        pair: u8,
+    },
+    /// Where previews and the metronome play: the interface's pair `pair`, or 0 for 1/2 (Live's
+    /// Cue Out).
+    Cueout {
+        pair: u8,
+    },
     /// Automation of a plug-in's parameter: points (frame, normalised value, curve?), none to
     /// stop. The plug-in's own window follows it ([`Backend::collect`]).
     Pluginauto {
@@ -1959,6 +1970,8 @@ impl Backend {
                 self.send(Command::SetCue { sample, gain });
             }
             Msg::Sandbox { on } => self.sandbox = on,
+            Msg::Extout { track, pair } => self.send(Command::SetTrackExtOut { track, pair }),
+            Msg::Cueout { pair } => self.send(Command::SetCueOutput(pair)),
             Msg::State { track, slot } => {
                 let state = self.plugins.get(&(track, slot)).map(|p| p.state());
                 return Some(
@@ -2023,7 +2036,10 @@ impl Backend {
         let is_return = track
             .checked_sub(ripple_engine::RETURN_LANE)
             .is_some_and(|r| r < ripple_engine::RETURNS);
-        if track >= self.tracks && !is_return {
+        // A rack chain's instrument: its chain's lane, the instrument slot.
+        let is_chain = slot == -1
+            && ripple_engine::racks::chain_of(track).is_some_and(|(t, _)| t < self.tracks);
+        if track >= self.tracks && !is_return && !is_chain {
             return Err("no such track".into());
         }
         let s = slot_of(slot).ok_or("no such slot")?;

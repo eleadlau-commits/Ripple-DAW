@@ -19,6 +19,7 @@ import { createSync } from './sync.js';
 import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
 import { createMixer, createReturnRows } from './mixer.js';
+import { createSessionMixer } from './sesmixer.js';
 import { createBrowser, DRAG_TYPE } from './browser.js';
 import { createArrange } from './arrange-ui.js';
 import { createClipEnv } from './clipenv.js';
@@ -196,7 +197,10 @@ function closeClipEnv() {
   $('clipenv').hidden = true;
   if (!roll.id) document.body.classList.remove('roll-open');
 }
+// The mixer section under the Session grid (sesmixer.js).
+const sesMixer = createSessionMixer({ song, engine, change, ui, actions: mixActions });
 const session = createSession({
+  mixer: sesMixer,
   root: $('session'), song, engine, change, ui, toast: (t) => toast(t), openRoll: (id, src) => openRoll(id, src), openEnv: (id) => openClipEnv(id),
   play: async () => { if (!ui.playing) await playStop(); },
   quantEl: $('quant'),

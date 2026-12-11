@@ -255,10 +255,12 @@ export function addMidiClip(w, lane, id, start, len, notes, controls = []) {
 // Writes the notes and controller steps the next clip takes. Each view is made after the call
 // that sizes its room (that call may grow the memory, which detaches older views).
 function writeNotes(w, notes, controls) {
-  const buf = new Float64Array(w.memory.buffer, w.rl_notes_ptr(notes.length), notes.length * 4);
+  const at = w.rl_notes_ptr(notes.length); // first: it may grow the memory
+  const buf = new Float64Array(w.memory.buffer, at, notes.length * 4);
   notes.forEach((n, i) => buf.set(n, i * 4));
   if (!controls?.length) return;
-  const cbuf = new Float64Array(w.memory.buffer, w.rl_controls_ptr(controls.length), controls.length * 4);
+  const cat = w.rl_controls_ptr(controls.length);
+  const cbuf = new Float64Array(w.memory.buffer, cat, controls.length * 4);
   controls.forEach((c, i) => cbuf.set(c, i * 4));
 }
 
@@ -292,7 +294,7 @@ export function setSlot(w, lane, scene, clip, info = {}) {
 export const SLOT_CLIP_CODES = { clipGain: 0xfffe, clipPan: 0xfffd };
 export function slotEnv(w, env) {
   for (const [param, points] of env?.params || []) {
-    const buf = new Float64Array(w.memory.buffer, w.rl_auto_points_ptr(points.length), points.length * 3);
+    const buf = ((at) => new Float64Array(w.memory.buffer, at, points.length * 3))(w.rl_auto_points_ptr(points.length)) /* the pointer first: it may grow the memory */;
     points.forEach((p, i) => buf.set([p[0], p[1], p[2] || 0], i * 3));
     w.rl_slot_env(SLOT_CLIP_CODES[param] ?? param, env.loop || 0);
   }
@@ -334,7 +336,7 @@ export function clipShape(w, c) {
   if (c.powerIn || c.powerOut) w.rl_clip_fades(c.powerIn ? 1 : 0, c.powerOut ? 1 : 0);
   [c.gainEnv, c.panEnv].forEach((pts, kind) => {
     if (!pts?.length) return;
-    const buf = new Float64Array(w.memory.buffer, w.rl_points_ptr(pts.length), pts.length * 2);
+    const buf = ((at) => new Float64Array(w.memory.buffer, at, pts.length * 2))(w.rl_points_ptr(pts.length)) /* the pointer first: it may grow the memory */;
     pts.forEach((p, i) => buf.set(p, i * 2));
     w.rl_clip_env(kind);
   });
@@ -348,7 +350,7 @@ export function clipWarp(w, c) {
   const k = c.warp;
   if (!k) return;
   const pts = k.points || [];
-  const buf = new Float64Array(w.memory.buffer, w.rl_points_ptr(pts.length), pts.length * 2);
+  const buf = ((at) => new Float64Array(w.memory.buffer, at, pts.length * 2))(w.rl_points_ptr(pts.length)) /* the pointer first: it may grow the memory */;
   pts.forEach((p, i) => buf.set(p, i * 2));
   w.rl_clip_warp(k.mode, k.beat0 || 0, k.from || 0, k.to || 0);
 }
@@ -363,7 +365,7 @@ export function setTaps(w, lanes) {
 
 export function setAutomation(w, lane, param, points) {
   // Three f64 a point: frame, value, the curve of the segment to the next (0 straight).
-  const buf = new Float64Array(w.memory.buffer, w.rl_auto_points_ptr(points.length), points.length * 3);
+  const buf = ((at) => new Float64Array(w.memory.buffer, at, points.length * 3))(w.rl_auto_points_ptr(points.length)) /* the pointer first: it may grow the memory */;
   points.forEach((p, i) => buf.set([p[0], p[1], p[2] || 0], i * 3));
   return w.rl_automation(lane, param);
 }

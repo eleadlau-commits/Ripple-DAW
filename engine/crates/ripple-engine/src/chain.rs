@@ -740,6 +740,8 @@ pub struct RackState {
     sum: [Vec<f32>; 2],
     /// Each chain's gains at the end of the last block.
     current: [[f32; 2]; RACK_CHAINS],
+    /// The delay compensation between its chains ([`crate::racks::Pdc`]).
+    pdc: crate::racks::Pdc,
 }
 
 impl RackState {
@@ -751,6 +753,7 @@ impl RackState {
             work: buf(),
             sum: buf(),
             current: [[0.0; 2]; RACK_CHAINS],
+            pdc: crate::racks::Pdc::new(max_block),
         }
     }
 }
@@ -1378,6 +1381,15 @@ fn run_rack(
         return; // an empty rack passes its sound on
     }
     let heard = chains_heard(&v, count);
+    // Each chain's delay; the faster ones are held back to the slowest (racks::Pdc).
+    let mut lat = [0usize; RACK_CHAINS];
+    for (c, chain) in layout.chains().iter().enumerate() {
+        if !chain.entries().is_empty() {
+            lat[c] = crate::racks::order_latency(pool, inserts, chain.entries(), depth + 1);
+        }
+    }
+    let most = lat.iter().copied().max().unwrap_or(0);
+    rack.pdc.begin();
     let [il, ir] = &mut rack.input;
     il[..n].copy_from_slice(&left[..n]);
     ir[..n].copy_from_slice(&right[..n]);
@@ -1408,8 +1420,14 @@ fn run_rack(
             ctx,
             depth + 1,
         );
-        dsp::apply_ramp_add(&wl[..n], &wr[..n], from, target, &mut sl[..n], &mut sr[..n]);
+        match rack.pdc.bus(most - lat[c], n) {
+            Some((bl, br)) => dsp::apply_ramp_add(&wl[..n], &wr[..n], from, target, bl, br),
+            None => {
+                dsp::apply_ramp_add(&wl[..n], &wr[..n], from, target, &mut sl[..n], &mut sr[..n])
+            }
+        };
     }
+    rack.pdc.finish(&mut sl[..n], &mut sr[..n]);
     left[..n].copy_from_slice(&sl[..n]);
     right[..n].copy_from_slice(&sr[..n]);
 }

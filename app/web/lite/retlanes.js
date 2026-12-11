@@ -30,6 +30,20 @@ export function laneParams(owner, lane, returns = L.MAX_RETURNS) {
   return groups;
 }
 
+// Whether a lane's last drawn picture `a` (null: none yet) is the one `b` describes: the same
+// size, view, points (by value), key, hot point, selection, override and tempo.
+export function samePicture(a, b) {
+  if (!a) return false;
+  for (const k of ['w', 'h', 'pps', 'scrollX', 'key', 'hot', 'r0', 'r1', 'over', 'tempoSig']) if (a[k] !== b[k]) return false;
+  if (a.pts.length !== b.pts.length) return false;
+  for (let i = 0; i < a.pts.length; i++) {
+    const p = a.pts[i], q = b.pts[i];
+    if (p.length !== q.length) return false;
+    for (let j = 0; j < p.length; j++) if (p[j] !== q[j]) return false;
+  }
+  return true;
+}
+
 // A lane's own coordinates: the song's time scale across, its top at 0.
 export const laneView = (view) => ({ x: (t) => view.x(t), time: (x) => view.time(x), y: () => 0, pps: view.pps });
 
@@ -45,7 +59,7 @@ export function createRetLanes({ view, song, change, ui, autorec, toast = () => 
 
   function attach(canvas, lane) {
     const was = lanes.get(lane);
-    lanes.set(lane, { canvas, drawn: '' });
+    lanes.set(lane, { canvas, drawn: null, ph: was?.canvas === canvas ? was.ph : null, phX: null });
     if (was?.canvas === canvas) return;
     canvas.className = 'ret-auto';
     canvas.dataset.lane = lane;
@@ -145,10 +159,14 @@ export function createRetLanes({ view, song, change, ui, autorec, toast = () => 
     if (g?.point != null) change('Delete automation point', (w, r) => L.setAutomation(w, r, lane, key, pts.filter((_, i) => i !== g.point)));
   }
 
-  // Draws every lane whose picture changed: its grid, the time selection, the envelope and the
-  // playhead.
+  // Draws every lane whose picture changed: its grid, the time selection and the envelope. The
+  // playhead is a layer of its own (an element moved across), so playing doesn't redraw a lane
+  // each frame, and what changed is found by comparing values, not by building a string a lane.
   function draw(playhead) {
     if (!ui.auto) return;
+    const tempo = song.tempo();
+    const tempoSig = tempo === lastTempo ? lastTempoSig : JSON.stringify(tempo);
+    lastTempo = tempo; lastTempoSig = tempoSig;
     for (const [lane, l] of lanes) {
       const c = l.canvas;
       if (!c.isConnected) { lanes.delete(lane); continue; }
@@ -158,10 +176,11 @@ export function createRetLanes({ view, song, change, ui, autorec, toast = () => 
       const pts = drag?.lane === lane && drag.points ? drag.points : autorec?.preview?.(lane, key) || owner.automation?.[key] || [];
       const w = c.clientWidth, h = c.clientHeight || TRACK_H;
       const ph = ui.playing ? Math.round(view.x(playhead)) : -1;
+      placePlayhead(l, ph, w);
       const r = ui.range?.lanes?.has(lane) ? [ui.range.start, ui.range.end] : null;
-      const sig = JSON.stringify([w, h, view.pps, view.scrollX, pts, key, hot?.lane === lane ? hot.point : -1, ph, r, autorec?.overridden?.(lane, key), song.tempo()]);
-      if (sig === l.drawn) continue;
-      l.drawn = sig;
+      const now = { w, h, pps: view.pps, scrollX: view.scrollX, pts, key, hot: hot?.lane === lane ? hot.point : -1, r0: r?.[0], r1: r?.[1], over: !!autorec?.overridden?.(lane, key), tempoSig };
+      if (samePicture(l.drawn, now)) continue;
+      l.drawn = { ...now, pts: pts.map((p) => p.slice()) };
       const dpr = window.devicePixelRatio || 1;
       if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
       const g = c.getContext('2d');
@@ -171,7 +190,7 @@ export function createRetLanes({ view, song, change, ui, autorec, toast = () => 
       g.fillRect(0, 0, w, h);
       g.fillStyle = 'rgba(255,255,255,0.035)';
       g.fillRect(0, 0, w, RANGE_H);
-      for (const gl of gridLines(song.tempo(), view.time(0), view.time(w), view.pps, ui.gridPx || 14)) {
+      for (const gl of gridLines(tempo, view.time(0), view.time(w), view.pps, ui.gridPx || 14)) {
         g.fillStyle = gl.bar ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.04)';
         g.fillRect(Math.round(view.x(gl.t)), 0, 1, h);
       }
@@ -179,9 +198,27 @@ export function createRetLanes({ view, song, change, ui, autorec, toast = () => 
         g.fillStyle = 'rgba(255,255,255,0.12)';
         g.fillRect(view.x(r[0]), 0, view.x(r[1]) - view.x(r[0]), h);
       }
-      drawEnvelope(g, view, lane, key, pts, owner, { hot: hot?.lane === lane ? hot.point : -1, overridden: autorec?.overridden?.(lane, key), width: w });
-      if (ph >= 0) { g.fillStyle = '#46d1e0'; g.fillRect(ph - 1, 0, 2, h); }
+      drawEnvelope(g, view, lane, key, pts, owner, { hot: now.hot, overridden: now.over, width: w });
     }
+  }
+  let lastTempo = null, lastTempoSig = '';
+
+  // The playhead's own element over a lane's canvas (made on first use), at x (hidden at -1).
+  function placePlayhead(l, x, w) {
+    let el = l.ph;
+    if (!el || !el.isConnected) {
+      const host = l.canvas.parentElement;
+      if (!host) return;
+      el = l.ph = document.createElement('div');
+      el.className = 'ret-ph';
+      host.appendChild(el);
+      l.phX = null;
+    }
+    const at = x >= 0 && x <= w ? x : -1;
+    if (at === l.phX) return;
+    l.phX = at;
+    el.style.display = at < 0 ? 'none' : '';
+    if (at >= 0) el.style.transform = `translateX(${at - 1}px)`;
   }
 
   return { attach, detach, draw, keyOf, get dragging() { return !!drag; } };

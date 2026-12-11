@@ -772,6 +772,7 @@ pub fn run() -> Result<(), String> {
                         "inMs": ms(sh.in_latency_ns.load(std::sync::atomic::Ordering::Relaxed)),
                         "outMs": ms(sh.out_latency_ns.load(std::sync::atomic::Ordering::Relaxed)),
                         "late": sh.late.load(std::sync::atomic::Ordering::Relaxed),
+                        "outputs": sh.out_channels.load(std::sync::atomic::Ordering::Relaxed),
                     });
                     backend
                         .lock()
