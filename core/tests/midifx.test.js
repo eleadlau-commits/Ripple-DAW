@@ -9,14 +9,17 @@ function song() {
   return { w, room };
 }
 
-test('MIDI effects go on an instrument track in order, one of each, and are saved', () => {
+test('MIDI effects go on an instrument track in order, any number of each, and are saved', () => {
   const { w, room } = song();
   assert.equal(L.addMidiFx(w, room.id, 1, 'midiArp'), null, 'an audio track takes none');
   L.addMidiFx(w, room.id, 0, 'midiArp');
   L.addMidiFx(w, room.id, 0, 'midiChord');
-  L.addMidiFx(w, room.id, 0, 'midiArp', 1); // already there: moves
+  L.moveMidiFx(w, room.id, 0, 'midiArp', 1);
   let t = L.tracksOf(w, room.id)[0];
   assert.deepEqual(t.midiChain, ['midiChord', 'midiArp']);
+  L.addMidiFx(w, room.id, 0, 'midiArp', 0); // a second arpeggiator, first
+  assert.deepEqual(L.tracksOf(w, room.id)[0].devices.filter((d) => L.isMidiKind(d.kind)).map((d) => d.id), ['midiArp-2', 'midiChord', 'midiArp']);
+  L.removeMidiFx(w, room.id, 0, 'midiArp-2');
   assert.equal(t.midiArp.on, true);
   assert.deepEqual(t.midiChord.shifts, [4, 7, 0, 0, 0, 0]);
   L.setTrack(w, room.id, 0, { midiArp: { rate: 0.5, style: 'updown', gate: 9 } });

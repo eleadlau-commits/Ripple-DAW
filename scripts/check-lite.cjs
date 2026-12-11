@@ -305,17 +305,127 @@ const shot = process.argv[3];
     await page.click('#devices .add-device-btn');
     await page.click('#devices .add-device-menu [data-add="saturator"]');
     await page.waitForSelector('#devices .device.saturator');
-    assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[0].chain), ['plugins', 'eq', 'comp', 'saturator']);
+    assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[0].devices.map((d) => d.id)), ['eq', 'comp', 'saturator']);
+    assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[0].chain), ['plugins', 'eq', 'comp', 'saturator'], 'the old field, kept for older readers');
     const satTitle = await page.locator('#devices .device.saturator .dev-title').boundingBox();
     const first = await page.locator('#devices .device[data-device]').first().boundingBox();
     await page.mouse.move(satTitle.x + 10, satTitle.y + 5);
     await page.mouse.down();
     await page.mouse.move(first.x + 2, satTitle.y + 5, { steps: 8 });
     await page.mouse.up();
-    await page.waitForFunction(() => ripple.song.tracks()[0].chain[0] === 'saturator');
-    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#devices .device[data-device]')].map((d) => d.dataset.device)), ['saturator', 'plugins', 'eq', 'comp']);
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices[0].id === 'saturator');
+    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#devices .device[data-device]')].map((d) => d.dataset.device)), ['saturator', 'eq', 'comp']);
     await page.click('#devices .device.saturator .dev-remove');
     await page.waitForFunction(() => !ripple.song.tracks()[0].chain.includes('saturator'));
+
+    // An old song (per-kind device fields, no devices[]) loads as devices[] and sounds the same
+    // through the free chains as through the fixed chain it was made for (render compare).
+    const undoAt = await page.evaluate(() => ripple.song.undos.length);
+    await page.evaluate(() => ripple.song.change('Old song', (w, r) => {
+      const room = w.rooms.find((x) => x.id === r);
+      for (const t of room.tracks) {
+        if (t.lane > 2) continue;
+        delete t.devices;
+        Object.assign(t, {
+          eq: { on: true, cut: 40, lowFreq: 120, low: 6, midFreq: 900, mid: -4, midQ: 1.2, highFreq: 6000, high: 3 },
+          comp: { on: true, threshold: -30, ratio: 4, attack: 5, release: 80, knee: 6, makeup: 4 },
+          saturator: { on: true, curve: 'tape', drive: 9, tone: 2, mix: 0.8, output: -3 },
+          chain: ['plugins', 'eq', 'saturator', 'comp'],
+        });
+      }
+    }));
+    assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[0].devices.map((d) => d.id)), ['eq', 'saturator', 'comp'], 'migrated on read');
+    const compare = await page.evaluate(async () => {
+      const { render } = await import('./lite/render.js');
+      const job = await ripple.song.renderJob(0, 4);
+      const free = render(ripple.engine.wasm, job);
+      // The same song as the engine played it before: the fixed chain from the per-kind fields.
+      const old = structuredClone(job);
+      for (const t of old.tracks) delete t.devicesMsg;
+      for (const r of old.returns || []) delete r.devices;
+      if (old.masterFx) delete old.masterFx.devices;
+      const fixed = render(ripple.engine.wasm, old);
+      let diff = 0, peak = 0;
+      for (let i = 0; i < free.left.length; i++) {
+        diff = Math.max(diff, Math.abs(free.left[i] - fixed.left[i]), Math.abs(free.right[i] - fixed.right[i]));
+        peak = Math.max(peak, Math.abs(fixed.left[i]));
+      }
+      return { diff, peak, n: free.left.length === fixed.left.length };
+    });
+    assert.ok(compare.n && compare.peak > 0.05 && compare.diff < 1e-4, `an old song sounds the same: ${JSON.stringify(compare)}`);
+    while ((await page.evaluate(() => ripple.song.undos.length)) > undoAt) await page.keyboard.press('Control+z');
+
+    // Free chains: a second compressor from "+" (any kind, any number of times), dragged in
+    // front of the first; both reach the engine, in that order.
+    const devIds = () => page.evaluate(() => ripple.song.tracks()[0].devices.map((d) => d.id));
+    const sent0 = () => page.evaluate(() => JSON.parse(ripple.engine.devicesKey.get(0)));
+    await page.click('#devices .add-device-btn');
+    await page.click('#devices .add-device-menu [data-add="comp"]');
+    await page.waitForSelector('#devices .device[data-device="comp-2"]');
+    assert.deepEqual(await devIds(), ['eq', 'comp', 'comp-2']);
+    assert.equal(await page.locator('#devices .device[data-device="comp-2"] .dev-title').textContent(), 'Compressor 2');
+    let m0 = await sent0();
+    assert.equal(m0.units.filter((u) => u.code === 2).length, 2, 'two compressors in the engine');
+    const c2 = await page.locator('#devices .device[data-device="comp-2"] .dev-title').boundingBox();
+    const c1 = await page.locator('#devices .device[data-device="comp"]').boundingBox();
+    await page.mouse.move(c2.x + 10, c2.y + 5);
+    await page.mouse.down();
+    await page.mouse.move(c1.x + 2, c2.y + 5, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices[1]?.id === 'comp-2');
+    assert.deepEqual(await devIds(), ['eq', 'comp-2', 'comp'], 'reordered by drag');
+    m0 = await sent0();
+    assert.deepEqual(m0.order.filter((s) => s < 0x8000).map((s) => m0.units.find((u) => u.slot === s).code), [1, 2, 2], 'the engine runs them in that order');
+    // Ctrl+D duplicates the device clicked; Delete takes it out.
+    await page.click('#devices .device[data-device="comp-2"] .params');
+    await page.keyboard.press('Control+d');
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.length === 4);
+    assert.deepEqual(await devIds(), ['eq', 'comp-2', 'comp-3', 'comp']);
+    await page.click('#devices .device[data-device="comp-3"] .params');
+    await page.keyboard.press('Delete');
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.length === 3);
+
+    // An Audio Effect Rack: a Utility and an EQ in its chain, macro 1 mapped to a setting of
+    // each (Map, then click the knobs), and the macro moves both in the engine.
+    await page.click('#devices .add-device-btn');
+    await page.click('#devices .add-device-menu [data-add="rack"]');
+    await page.waitForSelector('#devices .device.rack');
+    for (const k of ['utility', 'eq']) {
+      await page.click('#devices .device.rack .rack-chain-devices .add-device-btn');
+      await page.click(`#devices .device.rack .add-device-menu [data-add="${k}"]`);
+      await page.waitForSelector(`#devices .device.rack .device[data-kind="${k}"]`);
+    }
+    await page.click('#devices .device.rack [data-macro-map="0"]');
+    await page.click('#devices .device.rack .device[data-device="utility"] .knob[data-field="gain"]');
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').macros[0].maps.length === 1);
+    await page.click('#devices .device.rack .device[data-device="eq-2"] .knob[data-field="low"]');
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').macros[0].maps.length === 2);
+    await page.click('#devices .device.rack [data-macro-map="0"]');
+    m0 = await sent0();
+    assert.equal(m0.racks[0].maps.length, 2, 'two mappings reach the engine');
+    assert.deepEqual(m0.racks[0].chains[0].length, 2, 'the chain holds both devices');
+    const loud = async () => page.evaluate(async () => {
+      const { render } = await import('./lite/render.js');
+      const job = await ripple.song.renderJob(0, 2);
+      for (const t of job.tracks) t.mute = t.lane !== 0;
+      const out = render(ripple.engine.wasm, job);
+      let s = 0;
+      for (let i = 0; i < out.left.length; i++) s += out.left[i] ** 2;
+      return Math.sqrt(s / out.left.length);
+    });
+    const low = await loud(); // macro at 0: the utility at -36 dB
+    const mk = await page.locator('#devices .device.rack .knob[data-macro="0"]').boundingBox();
+    await page.mouse.move(mk.x + mk.width / 2, mk.y + mk.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(mk.x + mk.width / 2, mk.y - 200, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').macros[0].value > 0.6);
+    m0 = await sent0();
+    assert.ok(m0.units.find((u) => u.code === 64).floats[0] > 0.6, 'the macro reaches the engine');
+    const high = await loud();
+    assert.ok(high > low * 10, `the macro moves the rack's settings: ${low} to ${high}`);
+    while ((await page.evaluate(() => ripple.song.undos.length)) > undoAt) await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.map((d) => d.id).join() === 'eq,comp');
     // Auto Filter, Chorus, Phaser, Reverb, Delay and Multiband: each is added from "+", a knob
     // moves its setting, the track still sounds through it, and it comes out again.
     for (const [key, cls] of [['autoFilter', 'autofilter'], ['chorus', 'chorus'], ['phaser', 'phaser'], ['reverb', 'reverb-fx'], ['delay', 'delay-fx'], ['multiband', 'multiband']]) {
@@ -940,19 +1050,20 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.song.tracks()[1].automation.gain?.length === 2);
     assert.equal(await page.evaluate(() => ripple.song.renderJob(0, 1).then((j) => j.automation.length)), 1, 'export takes it');
     // A device setting: the lane's picker lists the chain's devices; right-clicking the EQ's
-    // knob shows its lane; a point there reaches the engine as the device's parameter.
+    // knob shows its lane; a point there reaches the engine as that device's parameter (its
+    // instance's key, dev:<id>:<field>, and the engine slot's parameter code).
     assert.ok(await page.evaluate(() => [...document.querySelectorAll('.head')[1].querySelectorAll('select.auto-param optgroup')].some((g) => g.label === 'EQ')), 'devices in the picker');
-    await page.evaluate(() => window.dispatchEvent(new CustomEvent('ripple:show-automation', { detail: { lane: 1, key: 'eqMid' } })));
-    assert.equal(await page.evaluate(() => ripple.ui.autoKeys.get(1)), 'eqMid');
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('ripple:show-automation', { detail: { lane: 1, key: 'dev:eq:mid' } })));
+    assert.equal(await page.evaluate(() => ripple.ui.autoKeys.get(1)), 'dev:eq:mid');
     pt = await spot(2, 1, 0.75);
     await page.waitForTimeout(600);
     await page.mouse.click(pt.x, pt.y);
-    await page.waitForFunction(() => ripple.song.tracks()[1].automation.eqMid?.length === 1);
-    const mid = await page.evaluate(() => ripple.song.tracks()[1].automation.eqMid[0][1]);
+    await page.waitForFunction(() => ripple.song.tracks()[1].automation['dev:eq:mid']?.length === 1);
+    const mid = await page.evaluate(() => ripple.song.tracks()[1].automation['dev:eq:mid'][0][1]);
     assert.ok(mid > 6 && mid < 18, `three quarters up the EQ mid lane (${mid} dB)`);
-    await page.waitForFunction(() => ripple.song.autoPlaced.has('1:8'));
+    await page.waitForFunction(() => ripple.song.autoPlaced.has(`1:${ripple.engine.unitParam(1, 'eq', 'mid')}`));
     await page.keyboard.press('Control+Z');
-    await page.waitForFunction(() => !ripple.song.tracks()[1].automation.eqMid);
+    await page.waitForFunction(() => !ripple.song.tracks()[1].automation['dev:eq:mid']);
 
     // Curves: Alt-drag on the volume lane's segment bends it; the engine is sent the curve.
     await page.evaluate(() => { ripple.ui.autoKeys.set(1, 'gain'); ripple.timeline.dirty = true; });
@@ -1295,6 +1406,8 @@ const shot = process.argv[3];
     await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, undoMark);
     assert.equal(await page.evaluate(() => ripple.song.room.session.quant), '1');
     await page.click('.ses-back');
+    // The engine's session status confirms it a moment later.
+    await page.waitForFunction(() => !document.querySelector('.ses-back.lit'), null, { timeout: 5000 }).catch(() => {});
     assert.equal(await page.locator('.ses-back.lit').count(), 0, 'back to the arrangement');
     await page.keyboard.press('Space');
     await page.keyboard.press('Tab');

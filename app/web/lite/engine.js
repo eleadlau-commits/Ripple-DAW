@@ -3,8 +3,11 @@
 // never waits for the page.
 
 import { createWarper } from './warp.js';
-import { effectsOf, sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables } from './mixwasm.js';
-import { midiFxFloats } from '../../../core/lite.js';
+import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables } from './mixwasm.js';
+import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices } from '../../../core/lite.js';
+
+// The master, in the device messages (ripple_engine::MASTER_TRACK).
+export const MASTER_TRACK = 0xffff;
 export const RATE = 48000;
 // The analyser: frames it looks at, and bands it gives (as engine/…/master.rs SCOPE and BANDS).
 export const SCOPE = 4096;
@@ -265,16 +268,37 @@ export class EngineLink {
     this.send({ type: 'mute', track: lane, on: mute });
     this.send({ type: 'solo', track: lane, on: solo });
   }
-  // A track's sends and devices, and the order the devices run in; a return's (lane
-  // RETURN_LANE + r) the same.
+  // A track's sends and devices (devices[], as the free chain: core/lite.js devicesMessage);
+  // a return's (lane RETURN_LANE + r) the same. t.devCtx: { clipScale, automated } where the
+  // page worked them out (song.js withMidiFx).
   fx(lane, t) {
-    const { sends, sendsPre, eq, comp, saturator, gate, utility, chain } = t;
-    // The newer devices (the reverb and delay too) go as numbers, read the same by the worklet
-    // and the desktop engine.
-    // MIDI effects as numbers (t.midifx when the page worked out a following Scale's key).
-    const effects = effectsOf(t);
-    if (lane < 0x1000) effects.midifx = t.midifx || midiFxFloats(t);
-    this.send({ type: 'fx', track: lane, sends, sendsPre, eq, comp, saturator, gate, utility, chain, effects });
+    const { sends, sendsPre } = t;
+    if (sends || sendsPre) this.send({ type: 'fx', track: lane, sends, sendsPre });
+    if (t.devices) this.devices(lane, t.devices, t.devCtx);
+  }
+  // The engine slots of an owner's devices (kept per device while it lives).
+  slotsOf(lane) {
+    this.deviceSlots ||= new Map();
+    let s = this.deviceSlots.get(lane);
+    if (!s) this.deviceSlots.set(lane, (s = new DeviceSlots()));
+    return s;
+  }
+  // An owner's free device chain, sent when it changed.
+  devices(lane, devices, ctx = {}) {
+    const m = devicesMessage(devices, this.slotsOf(lane), ctx);
+    const key = JSON.stringify(m);
+    this.devicesKey ||= new Map();
+    if (this.devicesKey.get(lane) === key) return;
+    this.devicesKey.set(lane, key);
+    this.send({ type: 'devices', track: lane, ...m });
+  }
+  // Empties every chain sent so far (another song is opening).
+  clearDevices() {
+    for (const lane of [...(this.devicesKey?.keys() || [])]) this.devices(lane, []);
+  }
+  // The automation code of a device's parameter (null while it has no slot).
+  unitParam(lane, id, field) {
+    return unitParam(this.slotsOf(lane).slot(id), kindOfId(id), field);
   }
   // Where a track's sound goes (a group's lane, or null: the master) and what its compressor
   // and gate listen to ({ comp, gate }: lanes or null).
@@ -332,11 +356,15 @@ export class EngineLink {
   countIn(frames) { this.send({ type: 'countin', frames }); }
   master(gain) { this.send({ type: 'master', gain }); }
   // The master chain (masterOf(room)); sent only when it changes.
-  masterFx({ eq, comp, limiter }) {
+  masterFx(m) {
+    const { eq, comp, limiter } = m;
     const key = JSON.stringify([eq, comp, limiter]);
-    if (key === this.masterKey) return;
-    this.masterKey = key;
-    this.send({ type: 'masterfx', eq, comp, limiter });
+    if (key !== this.masterKey) {
+      this.masterKey = key;
+      this.send({ type: 'masterfx', eq, comp, limiter });
+    }
+    // The master's devices, its free chain (the fixed chain's settings on their first devices).
+    this.devices(MASTER_TRACK, masterDevices(m));
   }
   resetLoudness() { this.send({ type: 'loudreset' }); }
   trackInput(lane, channel, stereo = false) { this.send({ type: 'input', track: lane, channel, stereo }); }

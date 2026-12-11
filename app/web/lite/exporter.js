@@ -65,7 +65,7 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     if (kind === 'selection' && sel) return [sel.start, sel.end, 'Selection'];
     // The whole song keeps 3 s after the last clip when anything is sent to a return, or a
     // reverb, delay or plug-in may ring on; an instrument 1 s.
-    const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) || ui.tracks.some((t) => t.plugins.length || ['reverb', 'delay'].some((k) => t.chain.includes(k) && t[k].on)) ? 3 : ui.tracks.some((t) => t.instrument) ? 1 : 0;
+    const tail = usesReturns(ui.tracks, L.returnsOf(song.room)) || ui.tracks.some((t) => t.plugins.length || L.flatDevices(t.devices).some((d) => d.on && ['reverb', 'delay'].includes(d.kind))) ? 3 : ui.tracks.some((t) => t.instrument) ? 1 : 0;
     return [0, L.endOf(ui.clips) + tail, 'Song'];
   }
 

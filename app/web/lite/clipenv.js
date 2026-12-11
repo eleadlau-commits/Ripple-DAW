@@ -40,8 +40,8 @@ export function envText(key, v) {
 // The envelopes a clip offers: [[key, name]].
 export function envKeys(c, track) {
   if (!c.midi) return [['gain', 'Clip volume'], ['pan', 'Clip pan']];
-  const chain = new Set(track?.chain || []);
-  const dev = L.AUTOMATABLE.filter((a) => a.device && chain.has(a.device)).map((a) => [a.key, a.name]);
+  // Each device's parameters, by instance (dev:<id>:<field>).
+  const dev = L.flatDevices(track?.devices || []).flatMap((d) => L.kindParams(d.kind).map((p) => L.devKey(d.id, p.field)).map((k) => [k, L.autoName(track, k)]));
   const plugs = (track?.plugins || []).flatMap((p) => Object.entries(p.names || {}).map(([id, name]) => [L.plugKey(p.slot, Number(id)), `${p.name}: ${name}`]));
   return [...dev, ...plugs, ['gain', 'Track volume'], ['pan', 'Track pan']];
 }

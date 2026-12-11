@@ -27,6 +27,8 @@ use ripple_engine::{
 use std::cell::RefCell;
 use std::sync::Arc;
 
+mod devices;
+
 enum Slot {
     /// Being written from JavaScript: room for `frames` frames per channel, set as written
     /// (its length) on commit. Not filled with zeros first: on the audio thread that would

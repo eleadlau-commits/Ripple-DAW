@@ -19,6 +19,12 @@ fn main() {
         );
         report(effects);
     }
+    println!("the same EQ and compressor as devices of each track's free chain:");
+    for &block in &[32, 128] {
+        for &tracks in &[64, 128] {
+            print(bench::run_free(tracks, 4, block, 2000));
+        }
+    }
     println!("instrument tracks, the built-in synth with 8 voices each:");
     for &block in &[64, 128, 256] {
         for &tracks in &[8, 32, 64] {

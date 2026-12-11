@@ -1,7 +1,7 @@
 // The MIDI effects' cards in the device panel (Live's MIDI effects, before the instrument):
 // Arpeggiator, Chord, Scale, Note Length, Random and Velocity. They run in the engine
-// (midifx.rs); here are their knobs. Each card is a device of the track's `midiChain`, with its
-// settings in the track field of the same name (core/lite.js MIDI_FX_SETTINGS).
+// (midifx.rs); here are their knobs. Each card is one MIDI device of the track's `devices`
+// (any kind any number of times), addressed by its id.
 
 import * as L from '../../../core/lite.js';
 
@@ -12,15 +12,17 @@ const NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const nearestRate = (beats) => L.ARP_RATES.reduce((best, r) => (Math.abs(Math.log(r[0] / beats)) < Math.abs(Math.log(best[0] / beats)) ? r : best));
 const semis = (v) => (Math.round(v) === 0 ? '—' : `${v > 0 ? '+' : ''}${Math.round(v)} st`);
 
-// ui: { h, param, device, toggle, withAuto(key, fn) (builds fn's knobs as the track's device
-// `key`, for automation) }; live(key, field, value) sounds a change, commit(label, key, field,
-// value) makes it one undo step; change(label, fn) for the chain.
-export function midiFxCards(t, { h, param, device, toggle, withAuto }, live, commit, change) {
+// ui: { h, param, device, toggle, withAuto(device, fn) (builds fn's knobs as that device's, for
+// automation), controls(el, device) (its place in the chain: drag, duplicate, save, remove) };
+// live(id, field, value) sounds a change, commit(label, id, field, value) makes it one undo step.
+export function midiFxCards(t, { h, param, device, toggle, withAuto, controls }, live0, commit0) {
   const cards = [];
-  t.midiChain.forEach((key, i) => {
-    const x = t[key];
-    const name = L.MIDI_FX.find((d) => d.key === key).name;
-    const el = withAuto(key, () => {
+  t.devices.filter((d) => L.isMidiKind(d.kind)).forEach((x) => {
+    const key = x.kind, id = x.id;
+    const name = L.deviceName(x);
+    const live = (_k, field, v) => live0(id, field, v);
+    const commit = (label, _k, field, v) => commit0(label, id, field, v);
+    const el = withAuto(x, () => {
       const p = (label, field, o) => param(label, { get: () => x[field], set: (v) => live(key, field, v), commit: (v) => commit(name, key, field, v), field, ...o });
       const d = device(name, `midifx ${key}`, x.on, () => commit(`${name} on/off`, key, 'on', !x.on));
       const row = h('div', 'params');
@@ -102,18 +104,7 @@ export function midiFxCards(t, { h, param, device, toggle, withAuto }, live, com
       return d;
     });
     el.dataset.midifx = key;
-    // Its place in the chain: ‹ and › move it, × takes it out.
-    const head = el.querySelector('.dev-head');
-    const btn = (text, title, onClick, cls = '') => {
-      const b = h('button', `dev-btn ${cls}`, text);
-      b.title = title;
-      b.onpointerdown = (e) => e.stopPropagation();
-      b.onclick = (e) => { e.stopPropagation(); onClick(); };
-      head.append(b);
-    };
-    if (i > 0) btn('‹', `Move the ${name} earlier`, () => change('Move MIDI effect', (w, r) => L.moveMidiFx(w, r, t.lane, key, i - 1)));
-    if (i < t.midiChain.length - 1) btn('›', `Move the ${name} later`, () => change('Move MIDI effect', (w, r) => L.moveMidiFx(w, r, t.lane, key, i + 1)));
-    btn('×', `Remove the ${name}`, () => change('Remove MIDI effect', (w, r) => L.removeMidiFx(w, r, t.lane, key)), 'dev-remove');
+    controls(el, x);
     cards.push(el);
   });
   return cards;

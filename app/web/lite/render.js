@@ -23,6 +23,19 @@
 import { flacEncode, quantise } from './flac.js';
 import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps, applyZone, applyWavetable, wavetableFloats, wavetableTables } from './mixwasm.js';
 import { wavFloat32, wavPcm } from './wav.js';
+import { applyDevices, MASTER, RETURN_LANE } from './mixwasm.js';
+import { DeviceSlots, devicesMessage, masterDevices } from '../../../core/lite.js';
+
+// An owner's free device chain as the engine message: the one the page sent (`devicesMsg`, by
+// the slots its automation uses) or made here from `devices`.
+const devicesOf = (x) => x.devicesMsg || (Array.isArray(x.devices) ? devicesMessage(x.devices, new DeviceSlots(), x.devCtx) : null);
+// The master chain: the fixed one's messages, and its devices (masterDevices puts the fixed
+// chain's settings, an export's loudness search's limiter among them, on its devices).
+const masterDevicesMsg = (fx) => devicesMessage(masterDevices(fx), new DeviceSlots());
+function applyMasterFx(w, fx) {
+  applyMaster(w, fx);
+  if (Array.isArray(fx.devices)) applyDevices(w, MASTER, masterDevicesMsg(fx));
+}
 
 const BLOCK = 4096;
 // Automation is ramped block to block; shorter blocks follow its corners closely.
@@ -52,6 +65,8 @@ export function render(wasm, job, progress = () => {}) {
     sendCmd(() => w.rl_track_mute(t.lane, t.mute ? 1 : 0));
     sendCmd(() => w.rl_track_solo(t.lane, t.solo ? 1 : 0));
     sendCmd(() => applyTrackFx(w, t.lane, t));
+    const dm = devicesOf(t);
+    if (dm) sendCmd(() => applyDevices(w, t.lane, dm));
     if (t.instrument) sendCmd(() => applyInstrument(w, t.lane, t.instrument, t.instrumentKind));
   }
   for (const x of job.samplers || []) sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));
@@ -60,11 +75,14 @@ export function render(wasm, job, progress = () => {}) {
   for (const x of job.pads || []) sendCmd(() => applyPad(w, x.track, x.pad, { sample: ids[x.sample], settings: x.settings }));
   (job.midi || []).forEach((c, i) => sendCmd(() => addMidiClip(w, c.track, i + 1, c.start, c.len, c.notes, c.controls)));
   for (const a of job.automation || []) sendCmd(() => setAutomation(w, a.track, a.param, a.points));
-  if (job.returns) applyReturns(w, job.returns);
+  if (job.returns) {
+    applyReturns(w, job.returns);
+    job.returns.forEach((r, i) => { const dm = devicesOf(r); if (dm) sendCmd(() => applyDevices(w, RETURN_LANE + i, dm)); });
+  }
   if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.offset);
   if (job.tempoMap?.points?.length) sendCmd(() => setTempoMap(w, job.tempoMap.points, job.tempoMap.meters, job.tempoMap.offset));
   w.rl_master_gain(job.master ?? 1);
-  if (job.masterFx) applyMaster(w, job.masterFx);
+  if (job.masterFx) applyMasterFx(w, job.masterFx);
   const stems = (job.stems || []).map((lane) => ({ lane }));
   if (stems.length) setTaps(w, job.stems);
   w.rl_seek(job.start);
@@ -134,6 +152,7 @@ export function renderTo(wasm, job, target = { kind: 'none' }, progress = () => 
 // The master chain switched off: what a pre-master render uses.
 export const masterOff = (fx = {}) => ({
   eq: { ...(fx.eq || {}), on: false }, comp: { ...(fx.comp || {}), on: false }, limiter: { ...(fx.limiter || { gain: 0, ceiling: -1, release: 100 }), on: false },
+  ...(Array.isArray(fx.devices) ? { devices: masterDevices(fx, true) } : {}),
 });
 
 // Runs a pre-master render through the master chain `fx` and fader `gain`, in the engine's
@@ -141,7 +160,7 @@ export const masterOff = (fx = {}) => ({
 export function masterPass(wasm, pre, fx, gain = 1) {
   const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
   w.rl_init(BLOCK, 1, 1);
-  applyMaster(w, fx);
+  applyMasterFx(w, fx);
   w.rl_master_gain(gain);
   const n = pre.left.length;
   const at = w.rl_analyse_ptr(n); // may grow memory: take the buffer after
@@ -213,7 +232,11 @@ export function targetSearch(masterFx, target) {
 // song (song.offlineMessages). Resolves with { left, right, buffer, lufs, truePeak, peak, passes }.
 export async function toTargetNative(link, messages, job, target = { kind: 'none' }, progress = () => {}) {
   const frames = job.end - job.start, gain = job.master ?? 1, fx = job.masterFx || {};
-  const chainOf = (masterFx, g) => [{ type: 'masterfx', ...masterFx }, ...(g == null ? [] : [{ type: 'master', gain: g }])];
+  const chainOf = (masterFx, g) => [
+    { type: 'masterfx', ...masterFx },
+    ...(Array.isArray(masterFx.devices) ? [{ type: 'devices', track: MASTER, ...masterDevicesMsg(masterFx) }] : []),
+    ...(g == null ? [] : [{ type: 'master', gain: g }]),
+  ];
   if (target.kind !== 'lufs') {
     await link.renderKeep([...messages, ...chainOf(fx)], job.start, frames, (p) => progress(p * SONG_SHARE));
     const m = await link.masterPass({ normalize: target.kind === 'peak' });

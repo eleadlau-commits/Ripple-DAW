@@ -144,6 +144,27 @@ button.wave { padding: 1px 8px; font: 600 11px ui-monospace, SFMono-Regular, Men
 .dev-title.grab { cursor: grab; user-select: none; }
 .device.moving { opacity: 0.55; }
 .chain-mark { position: absolute; top: 10px; bottom: 10px; width: 3px; border-radius: 2px; background: var(--accent); pointer-events: none; }
+/* The device last clicked (Ctrl+D duplicates it, Delete takes it out). */
+.device.picked { box-shadow: 0 0 0 1px var(--accent) inset; }
+/* Audio Effect Racks: macros on top, the chains beside each other below. */
+.device.rack { width: auto; min-width: 420px; gap: 8px; }
+.rack-macros { gap: 6px 8px; }
+.rack-macro { display: flex; flex-direction: column; gap: 3px; }
+.rack-macro .param, .rack-macro .param .knob { min-width: 56px; }
+button.macro-map { padding: 1px 6px; font-size: 10px; border-radius: 5px; }
+button.macro-map.on { background: #c58cff; border-color: #c58cff; color: #13091c; }
+button.macro-map.mapped:not(.on) { color: #c58cff; }
+.rack-chains { display: flex; flex-direction: column; gap: 6px; }
+.rack-chain { display: flex; gap: 8px; align-items: stretch; border: 1px solid var(--line); border-radius: 8px; padding: 6px; background: #0d0f14; }
+.rack-chain-head { display: flex; flex-direction: column; gap: 4px; width: 92px; flex: none; }
+.rack-chain-head .param, .rack-chain-head .param .knob { min-width: 0; }
+.rack-chain-name { font-size: 11px; font-weight: 600; color: var(--muted); }
+.rack-chain-devices { display: flex; gap: 8px; align-items: stretch; min-height: 60px; flex: 1; }
+.rack-chain-devices .device { margin: 0; }
+button.rack-add-chain { align-self: flex-start; font-size: 11px; padding: 2px 8px; }
+.device.rack.mapping .rack-chain-devices .knob[data-field] { outline: 1px dashed #c58cff; cursor: copy; }
+.knob.macro-mapped { box-shadow: 0 0 0 1px #c58cff; }
+.device.generic { width: 300px; }
 button.dev-remove { padding: 0 6px; font-size: 13px; line-height: 16px; opacity: 0.6; }
 button.dev-remove:hover { opacity: 1; }
 .add-device { display: flex; flex-direction: column; gap: 6px; align-self: flex-start; }

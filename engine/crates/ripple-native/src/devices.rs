@@ -1,0 +1,208 @@
+//! The page's free device chains (core/lite.js `devicesMessage`): what each owner's chain last
+//! got, so a message sends the engine only what changed (as app/web/lite/mixwasm.js
+//! `applyDevices` does for the browser's engine).
+
+use ripple_engine::chain::{DeviceParams, MacroMap, Order, RackLayout, MACRO_MAPS, RACK_CHAINS};
+use ripple_engine::{Command, Controller};
+use serde::Deserialize;
+use std::collections::HashMap;
+
+/// One device: its slot, kind code, on, and its numbers.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UnitJson {
+    pub slot: usize,
+    pub code: u16,
+    pub on: bool,
+    #[serde(default)]
+    pub floats: Vec<f32>,
+}
+
+/// A rack's chains (entries each) and macro mappings [macro, slot, index, min, max, log].
+#[derive(Debug, Clone, Deserialize)]
+pub struct RackJson {
+    pub slot: usize,
+    #[serde(default)]
+    pub chains: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub maps: Vec<[f64; 6]>,
+}
+
+/// A rack's layout as last sent: its chains' entries and its macro mappings.
+type Layout = (Vec<Vec<f64>>, Vec<[f64; 6]>);
+
+#[derive(Default)]
+struct Owner {
+    units: HashMap<usize, (u16, bool, Vec<f32>)>,
+    racks: HashMap<usize, Layout>,
+    order: Option<Vec<f64>>,
+}
+
+/// Every owner's chain as last sent.
+#[derive(Default)]
+pub struct Devices {
+    owners: HashMap<usize, Owner>,
+}
+
+fn entries(v: &[f64]) -> Order {
+    let list: Vec<u16> = v.iter().map(|&x| x.max(0.0) as u16).collect();
+    Order::new(&list)
+}
+
+/// A rack's layout from the page's numbers.
+pub fn layout(chains: &[Vec<f64>], maps: &[[f64; 6]]) -> RackLayout {
+    let mut l = RackLayout::default();
+    let n = chains.len().min(RACK_CHAINS);
+    for (c, e) in chains.iter().take(n).enumerate() {
+        l.chains[c] = entries(e);
+    }
+    l.count = n as u8;
+    let m = maps.len().min(MACRO_MAPS);
+    for (i, v) in maps.iter().take(m).enumerate() {
+        l.maps[i] = MacroMap {
+            macro_index: v[0].max(0.0) as u8,
+            target: v[1].max(0.0) as u16,
+            param: v[2].max(0.0) as u32,
+            min: v[3] as f32,
+            max: v[4] as f32,
+            log: v[5] != 0.0,
+        };
+    }
+    l.map_count = m as u8;
+    l
+}
+
+impl Devices {
+    /// The commands that bring `track`'s chain to this, sent through `send`.
+    pub fn apply(
+        &mut self,
+        ctl: &Controller,
+        track: usize,
+        units: Vec<UnitJson>,
+        order: Vec<f64>,
+        racks: Vec<RackJson>,
+        mut send: impl FnMut(Command),
+    ) {
+        let st = self.owners.entry(track).or_default();
+        let mut seen = Vec::with_capacity(units.len());
+        for u in units {
+            seen.push(u.slot);
+            match st.units.get(&u.slot) {
+                Some((code, on, floats)) if *code == u.code => {
+                    if *on != u.on || *floats != u.floats {
+                        send(Command::SetDeviceParams {
+                            track,
+                            slot: u.slot,
+                            params: Box::new(DeviceParams::new(u.on, &u.floats)),
+                        });
+                    }
+                }
+                _ => {
+                    if let Some(device) = ctl.device(u.code, u.on, &u.floats) {
+                        send(Command::SetDevice {
+                            track,
+                            slot: u.slot,
+                            device: Some(device),
+                        });
+                    }
+                    st.racks.remove(&u.slot);
+                }
+            }
+            st.units.insert(u.slot, (u.code, u.on, u.floats));
+        }
+        for r in racks {
+            let key = (r.chains, r.maps);
+            if st.racks.get(&r.slot) == Some(&key) {
+                continue;
+            }
+            send(Command::SetRackLayout {
+                track,
+                slot: r.slot,
+                layout: Box::new(layout(&key.0, &key.1)),
+            });
+            st.racks.insert(r.slot, key);
+        }
+        if st.order.as_ref() != Some(&order) {
+            send(Command::SetDeviceOrder {
+                track,
+                order: entries(&order),
+            });
+            st.order = Some(order);
+        }
+        let gone: Vec<usize> = st
+            .units
+            .keys()
+            .copied()
+            .filter(|s| !seen.contains(s))
+            .collect();
+        for slot in gone {
+            send(Command::SetDevice {
+                track,
+                slot,
+                device: None,
+            });
+            st.units.remove(&slot);
+            st.racks.remove(&slot);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_changed_is_sent() {
+        let (_e, ctl) = ripple_engine::new(ripple_engine::Config {
+            tracks: 2,
+            ..Default::default()
+        });
+        let mut d = Devices::default();
+        let unit = |slot, code, on, f: f32| UnitJson {
+            slot,
+            code,
+            on,
+            floats: vec![1.0, f],
+        };
+        let mut sent = Vec::new();
+        d.apply(
+            &ctl,
+            0,
+            vec![unit(0, 1, true, 2.0), unit(1, 2, true, -10.0)],
+            vec![0.0, 1.0],
+            vec![],
+            |c| sent.push(format!("{c:?}")),
+        );
+        assert_eq!(sent.len(), 3, "{sent:?}"); // two devices, the order
+        sent.clear();
+        d.apply(
+            &ctl,
+            0,
+            vec![unit(0, 1, true, 3.0), unit(1, 2, true, -10.0)],
+            vec![0.0, 1.0],
+            vec![],
+            |c| sent.push(format!("{c:?}")),
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("SetDeviceParams"));
+        sent.clear();
+        d.apply(
+            &ctl,
+            0,
+            vec![unit(1, 2, true, -10.0)],
+            vec![1.0],
+            vec![],
+            |c| sent.push(format!("{c:?}")),
+        );
+        assert!(
+            sent[0].starts_with("SetDeviceOrder") && sent[1].starts_with("SetDevice {"),
+            "{sent:?}"
+        );
+        let l = layout(
+            &[vec![1.0, 2.0], vec![32768.0]],
+            &[[0.0, 1.0, 5.0, -6.0, 6.0, 0.0]],
+        );
+        assert_eq!(l.chains().len(), 2);
+        assert_eq!(l.chains[1].entries(), &[0x8000]);
+        assert_eq!(l.maps()[0].min, -6.0);
+    }
+}
