@@ -18,7 +18,9 @@ export WAV, FLAC, MP3.
   the browser as plain C exports. `ripple-host` plays it through the audio interface. `ripple-vst3` hosts VST3
   plug-ins as engine plug-ins (`Command::SetPlugin`); `ripple-testplug` is the plug-in its tests load.
   `ripple-native` is the desktop app's engine side (the page's engine messages, plug-ins, the audio
-  interface, shared with ripple-host); `ripple-desktop` is the Windows app (`ripple-workspace.exe`: the
+  interface, shared with ripple-host); `ripple-physmod` prototypes physically modelled instruments
+  (a bowed string first) outside the engine until devices sit behind one interface;
+  `ripple-desktop` is the Windows app (`ripple-workspace.exe`: the
   page in WebView2 on the native engine; `app/web/lite/native.js` is its side in the page).
 - `app/web/` the Workspace app (`index.html`, `lite/`: song state, WebGL2 timeline, commands) and the
   engine's AudioWorklet. Served from the repo root so it can import `core/`.
