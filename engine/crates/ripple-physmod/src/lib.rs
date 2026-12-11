@@ -9,6 +9,7 @@
 
 pub mod body;
 pub mod bowed;
+pub mod flute;
 pub mod friction;
 pub mod oboe;
 pub mod reed;
