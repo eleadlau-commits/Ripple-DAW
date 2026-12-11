@@ -1,0 +1,860 @@
+// The browser, as in Ableton: a sidebar on the left (Ctrl+Alt+B) with categories (instruments
+// and their presets, audio effects, plug-ins, clips, samples) and Places (folders of your own),
+// search over everything as you type (Ctrl+F), a preview of the selected sample, and loading by
+// Enter, double-click or a drag onto a track, a Drum Rack pad, the Sampler, a Session slot or
+// the device chain. Presets of devices and instruments are saved here too (presets.js).
+// The list is virtual: only the rows in view exist, so a folder of thousands scrolls freely.
+// Rules (tree, keys, search, the virtual window) are in browser-index.js, with their tests.
+
+import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
+import { FACTORY, FACTORY_KIT, KIND_NAMES, decodePreset, capture, applyPreset, mediaOf } from './presets.js';
+import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
+import { createPreview } from './preview.js';
+import { library as openLibrary } from './library.js';
+import { wavFloat32 } from './wav.js';
+import { knob } from './knob.js';
+import { toBase64, fromBase64 } from '../../../core/bundle.js';
+import * as L from '../../../core/lite.js';
+import * as M from '../../../core/model.js';
+
+export const DRAG_TYPE = 'text/x-ripple-browser';
+const ROW_H = 22;
+const MAX_SCAN = 20000; // entries of Places indexed for search in the background
+const AUDIO = /\.(wav|aiff?|flac|mp3|ogg|m4a)$/i;
+const stem = (name) => name.replace(/\.[a-z0-9]{2,4}$/i, '');
+const MIME = { wav: 'audio/wav', aif: 'audio/aiff', aiff: 'audio/aiff', flac: 'audio/flac', mp3: 'audio/mpeg', ogg: 'audio/ogg', m4a: 'audio/mp4' };
+const mimeOf = (name) => MIME[(name.split('.').pop() || '').toLowerCase()] || 'audio/wav';
+
+function h(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+export function createBrowser({ root, song, engine, change, ui, toast, actions, lib = openLibrary() }) {
+  const tree = new Tree();
+  const open = new Set();
+  let top = 'instruments'; // the category (or place) shown
+  let rows = []; // [{ id, depth }] the list shows
+  let sel = 0; // the selected row
+  let query = '';
+  let index = null; // the search index, rebuilt when the tree has changed
+  let shown = false;
+  let renaming = null; // { id, input }
+  const userPresets = new Map(); // key → record
+  const userClips = new Map();
+  const dropped = []; // files dropped on the browser (this session)
+  const preview = createPreview({ engine, tempo: () => song.tempo(), position: () => actions.position(), playing: () => ui.playing });
+
+  // ---- The panel ----
+
+  root.innerHTML = `
+    <div class="br-top"><input class="br-search" type="search" placeholder="Search (Ctrl+F)" spellcheck="false" autocomplete="off" aria-label="Search the browser"></div>
+    <div class="br-body">
+      <nav class="br-cats" aria-label="Categories"></nav>
+      <div class="br-list" tabindex="0" role="tree" aria-label="Browser"><div class="br-spacer"></div></div>
+    </div>
+    <div class="br-foot">
+      <button class="br-pv on" title="Preview: play samples as they are selected">Preview</button>
+      <span class="knob br-vol" title="Preview volume: drag up or down"></span>
+      <button class="br-sync on" title="Sync: loops preview at the song's tempo, starting on the beat">Sync</button>
+      <span class="br-now"></span>
+    </div>`;
+  const $ = (s) => root.querySelector(s);
+  const input = $('.br-search'), cats = $('.br-cats'), list = $('.br-list'), spacer = $('.br-spacer'), now = $('.br-now');
+  const pvBtn = $('.br-pv'), syncBtn = $('.br-sync');
+  knob($('.br-vol'), {
+    get: () => preview.state.volume * 100, set: (v) => preview.setVolume(v / 100), commit: () => {},
+    min: 0, max: 100, step: 0.5, reset: 70, show: (v) => `${Math.round(v)}%`,
+  });
+  pvBtn.onclick = () => { preview.setOn(!preview.state.on); pvBtn.classList.toggle('on', preview.state.on); showNow(); };
+  syncBtn.onclick = () => { preview.setSync(!preview.state.sync); syncBtn.classList.toggle('on', preview.state.sync); };
+  window.addEventListener('ripple:preview', showNow);
+  function showNow() { now.textContent = preview.state.playing ? `▶ ${preview.state.name}` : ''; }
+
+  // ---- The tree ----
+
+  const add = (n) => { index = null; return tree.add(n); };
+  const note = (parent, id, name) => add({ id, name, kind: 'note', parent, unsearchable: true });
+
+  function build() {
+    add({ id: 'instruments', name: 'Instruments', kind: 'cat', parent: null, children: [], unsearchable: true });
+    add({ id: 'inst-synth', name: 'Synth', kind: 'instrument', inst: 'synth', parent: 'instruments', children: [], tags: 'instrument' });
+    for (const p of FACTORY) add({ id: `fp-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-synth', tags: 'synth preset' });
+    add({ id: 'inst-sampler', name: 'Sampler', kind: 'instrument', inst: 'sampler', parent: 'instruments', children: [], tags: 'instrument' });
+    add({ id: 'inst-drums', name: 'Drum Rack', kind: 'instrument', inst: 'drums', parent: 'instruments', children: [], tags: 'instrument kit drums' });
+    add({ id: 'fp-kit', name: FACTORY_KIT.name, kind: 'preset', preset: FACTORY_KIT, parent: 'inst-drums', tags: 'drum kit' });
+    add({ id: 'inst-vst', name: 'VST3 Instruments', kind: 'folder', parent: 'instruments', children: [], unsearchable: true });
+
+    add({ id: 'fx', name: 'Audio Effects', kind: 'cat', parent: null, children: [], unsearchable: true });
+    for (const d of L.DEVICES) if (d.key !== 'plugins') add({ id: `dev-${d.key}`, name: d.name, kind: 'device', device: d.key, parent: 'fx', children: [], tags: 'audio effect device' });
+    add({ id: 'fx-vst', name: 'VST3 Effects', kind: 'folder', parent: 'fx', children: [], unsearchable: true });
+
+    add({ id: 'plugins', name: 'Plug-ins', kind: 'cat', parent: null, children: [], unsearchable: true });
+    add({ id: 'plug-inst', name: 'Instruments', kind: 'folder', parent: 'plugins', children: [], unsearchable: true });
+    add({ id: 'plug-fx', name: 'Effects', kind: 'folder', parent: 'plugins', children: [], unsearchable: true });
+    if (!engine.native) {
+      for (const f of ['inst-vst', 'fx-vst', 'plug-inst', 'plug-fx']) note(f, `${f}-note`, 'VST3 plug-ins play in Ripple Workspace for Windows');
+    }
+
+    add({ id: 'clips', name: 'Clips', kind: 'cat', parent: null, children: [], unsearchable: true });
+    add({ id: 'clips-song', name: 'This Song', kind: 'folder', parent: 'clips', children: [] });
+    add({ id: 'clips-user', name: 'User Clips', kind: 'folder', parent: 'clips', children: [] });
+
+    add({ id: 'samples', name: 'Samples', kind: 'cat', parent: null, children: [], unsearchable: true });
+    add({ id: 'smp-drums', name: 'Drum Hits', kind: 'folder', parent: 'samples', children: [] });
+    for (const [k, name] of Object.entries(SOUND_NAMES)) add({ id: `smp-${k}`, name, kind: 'sample', src: { factory: k }, parent: 'smp-drums', tags: 'drum one-shot' });
+    add({ id: 'smp-loops', name: 'Loops', kind: 'folder', parent: 'samples', children: [] });
+    add({ id: 'smp-beat', name: `Ripple Beat ${BEAT_BPM} bpm`, kind: 'sample', src: { factory: 'beat' }, parent: 'smp-loops', tags: 'loop drums' });
+
+    // Places: the browser's own (Recordings, Dropped Files) here; folders are added by places().
+    add({ id: 'place-rec', name: 'Recordings', kind: 'place', parent: null, children: [], fixed: true });
+    add({ id: 'place-dropped', name: 'Dropped Files', kind: 'place', parent: null, children: [], fixed: true });
+    note('place-dropped', 'dropped-note', 'Drop audio files on the browser to browse them');
+  }
+
+  // The user's presets under their device (or instrument).
+  const presetFolder = (kind) => (kind === 'synth' ? 'inst-synth' : kind === 'sampler' ? 'inst-sampler' : kind === 'drums' ? 'inst-drums' : `dev-${kind}`);
+  function fillPresets() {
+    for (const n of [...tree.nodes.values()]) if (n.user && n.kind === 'preset') tree.remove(n.id);
+    for (const r of [...userPresets.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!tree.get(presetFolder(r.kind))) continue;
+      add({ id: `up-${r.key}`, name: r.name, kind: 'preset', preset: r, user: true, parent: presetFolder(r.kind), tags: `${KIND_NAMES[r.kind]} preset user` });
+    }
+    index = null;
+  }
+
+  function fillUserClips() {
+    tree.clear('clips-user');
+    for (const r of [...userClips.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+      add({ id: `uc-${r.key}`, name: r.name, kind: 'clip', user: true, clip: r, parent: 'clips-user', tags: r.kind === 'midi' ? 'midi clip user' : 'audio clip user' });
+    }
+    if (!userClips.size) note('clips-user', 'uc-note', 'Save a clip here from the palette (Ctrl+K)');
+  }
+
+  // This song's clips and recordings: refreshed while the browser shows.
+  let songKey = '';
+  function fillSong() {
+    const clips = song.clips();
+    const bin = song.bin();
+    const key = `${clips.map((c) => `${c.id}:${c.name}`).join()}|${bin.map((i) => i.id).join()}`;
+    if (key === songKey) return false;
+    songKey = key;
+    tree.clear('clips-song');
+    for (const c of clips.slice().sort((a, b) => a.lane - b.lane || a.at - b.at)) {
+      add({ id: `sc-${c.id}`, name: c.name, hint: `Track ${c.lane + 1}`, kind: 'clip', clip: { songClip: c.id, kind: c.midi ? 'midi' : 'audio' }, parent: 'clips-song', tags: c.midi ? 'midi clip' : 'audio clip' });
+    }
+    if (!clips.length) note('clips-song', 'sc-note', 'No clips yet');
+    tree.clear('place-rec');
+    for (const item of bin) {
+      const take = M.activeTake(item);
+      add({ id: `rec-${item.id}`, name: item.text || take?.name || 'Recording', kind: 'sample', src: { media: take?.media, item: item.id }, parent: 'place-rec', tags: 'recording' });
+    }
+    if (!bin.length) note('place-rec', 'rec-note', 'Recordings from Flowstate that aren\'t on the time scale');
+    index = null;
+    return true;
+  }
+
+  // Plug-ins (desktop app): read once.
+  let plugsRead = false;
+  async function fillPlugins() {
+    if (plugsRead || !engine.native) return;
+    plugsRead = true;
+    const found = (await engine.plugins().catch(() => [])).filter((p) => !p.error);
+    for (const f of ['inst-vst', 'fx-vst', 'plug-inst', 'plug-fx']) tree.clear(f);
+    for (const p of found) {
+      const tags = `vst3 plug-in ${p.vendor || ''} ${p.categories || ''}`;
+      add({ id: `pl-${p.path}-${p.cid}`, name: p.name, hint: p.vendor, kind: 'plugin', plugin: p, parent: p.instrument ? 'plug-inst' : 'plug-fx', tags });
+      add({ id: `pl2-${p.path}-${p.cid}`, name: p.name, hint: p.vendor, kind: 'plugin', plugin: p, parent: p.instrument ? 'inst-vst' : 'fx-vst', unsearchable: true });
+    }
+    for (const f of ['inst-vst', 'fx-vst', 'plug-inst', 'plug-fx']) if (!tree.get(f).children.length) note(f, `${f}-none`, 'None installed');
+    refresh();
+  }
+
+  // ---- Places: folders of your own ----
+
+  const fsAccess = typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
+
+  function addPlaceNode(id, name, src, hint = '') {
+    // Places go after the browser's own (which stay last).
+    const node = add({ id, name, hint, kind: 'place', lazy: true, src, parent: null });
+    const fixed = tree.roots.filter((r) => tree.get(r)?.fixed);
+    tree.roots = [...tree.roots.filter((r) => !fixed.includes(r)), ...fixed];
+    return node;
+  }
+
+  async function loadPlaces() {
+    if (engine.native) {
+      const paths = await engine.places().catch(() => []);
+      for (const p of paths) addPlaceNode(`pn-${p}`, p.split(/[\\/]/).filter(Boolean).pop() || p, { path: p }, p);
+    } else {
+      for (const r of await lib.all('places').catch(() => [])) addPlaceNode(`pf-${r.key}`, r.name, { dir: r.handle, key: r.key });
+    }
+    refresh();
+    scan();
+  }
+
+  async function addFolder() {
+    if (engine.native) {
+      const { path } = await engine.addPlace();
+      if (!path) return;
+      const n = addPlaceNode(`pn-${path}`, path.split(/[\\/]/).filter(Boolean).pop() || path, { path }, path);
+      show(n.id);
+      scan();
+      return;
+    }
+    if (!fsAccess) { toast('This browser can\'t open folders: drop files on the browser instead'); return; }
+    let handle;
+    try { handle = await window.showDirectoryPicker({ id: 'ripple-places', mode: 'read' }); } catch { return; }
+    const key = M.newId('pl');
+    await lib.put('places', { key, name: handle.name, handle }).catch(() => {});
+    const n = addPlaceNode(`pf-${key}`, handle.name, { dir: handle, key });
+    show(n.id);
+    scan();
+  }
+
+  async function removePlace(n) {
+    if (!confirm(`Remove “${n.name}” from Places? The folder and its files stay where they are.`)) return;
+    if (n.src.path) await engine.removePlace(n.src.path);
+    if (n.src.key) await lib.remove('places', n.src.key).catch(() => {});
+    tree.remove(n.id);
+    index = null;
+    if (top === n.id) top = 'instruments';
+    refresh();
+  }
+
+  // Lists a folder of a place into the tree (once). Resolves when it's there.
+  async function fill(n, ask = false) {
+    if (!n?.lazy) return;
+    if (n.filling) return n.filling;
+    n.filling = (async () => {
+      const kids = [];
+      try {
+        if (n.src.path) {
+          const sep = n.src.path.includes('\\') ? '\\' : '/';
+          for (const e of await engine.listDir(n.src.path)) {
+            const path = `${n.src.path.replace(/[\\/]$/, '')}${sep}${e.name}`;
+            kids.push(e.dir ? { id: `pn-${path}`, name: e.name, kind: 'folder', lazy: true, src: { path } } : { id: `pn-${path}`, name: stem(e.name), file: e.name, kind: 'sample', src: { native: path } });
+          }
+        } else if (n.src.dir) {
+          const d = n.src.dir;
+          if (d.queryPermission && (await d.queryPermission({ mode: 'read' })) !== 'granted') {
+            if (!ask || (await d.requestPermission({ mode: 'read' })) !== 'granted') { n.filling = null; return; }
+          }
+          const found = [];
+          for await (const [name, hd] of d.entries()) {
+            if (name.startsWith('.')) continue;
+            if (hd.kind === 'directory') found.push({ id: `${n.id}/${name}`, name, kind: 'folder', lazy: true, src: { dir: hd } });
+            else if (AUDIO.test(name)) found.push({ id: `${n.id}/${name}`, name: stem(name), file: name, kind: 'sample', src: { fs: hd } });
+          }
+          found.sort((a, b) => (a.kind === 'folder') !== (b.kind === 'folder') ? (a.kind === 'folder' ? -1 : 1) : a.name.localeCompare(b.name));
+          kids.push(...found);
+        }
+      } catch (e) {
+        n.error = e.message;
+      }
+      tree.clear(n.id);
+      n.children = [];
+      n.lazy = false;
+      for (const k of kids) add({ ...k, parent: n.id });
+      if (!kids.length) note(n.id, `${n.id}#empty`, n.error ? `Can't read it: ${n.error}` : 'No audio files');
+      index = null;
+    })();
+    return n.filling;
+  }
+
+  // Lists every place's folders in the background (for search), a few at a time.
+  let scanning = false;
+  async function scan() {
+    if (scanning) return;
+    scanning = true;
+    let seen = 0;
+    const queue = tree.roots.map((id) => tree.get(id)).filter((n) => n?.kind === 'place' && !n.fixed);
+    while (queue.length && seen < MAX_SCAN) {
+      const n = queue.shift();
+      await fill(n);
+      for (const c of n.children || []) {
+        seen++;
+        const k = tree.get(c);
+        if (k?.lazy) queue.push(k);
+      }
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    scanning = false;
+    if (query) runSearch();
+  }
+
+  // ---- What a row is ----
+
+  // The bytes of a sample, with its file name and type.
+  async function readSample(n) {
+    const s = n.src;
+    if (s.factory) return { bytes: soundWav(s.factory), name: `${n.name}.wav`, mime: 'audio/wav' };
+    if (s.native) return { bytes: await engine.readFile(s.native), name: n.file, mime: mimeOf(n.file) };
+    if (s.fs) { const f = await s.fs.getFile(); return { bytes: new Uint8Array(await f.arrayBuffer()), name: f.name, mime: f.type || mimeOf(f.name) }; }
+    if (s.file) return { bytes: new Uint8Array(await s.file.arrayBuffer()), name: s.file.name, mime: s.file.type || mimeOf(s.file.name) };
+    if (s.media) { const f = song.files[s.media]; return { bytes: fromBase64(f.data), name: n.name, mime: f.mime }; }
+    throw new Error('Nothing to read');
+  }
+  const loadable = (n) => !!n && ['preset', 'instrument', 'device', 'plugin', 'sample', 'clip'].includes(n.kind);
+  const previewable = (n) => n?.kind === 'sample' || (n?.kind === 'clip' && n.clip.kind === 'audio');
+
+  function previewNode(n) {
+    if (!preview.state.on) return;
+    if (n?.kind === 'sample') { preview.play(n.id, n.name, async () => (await readSample(n)).bytes).catch(() => {}); return; }
+    if (n?.kind === 'clip' && n.clip.kind === 'audio') {
+      preview.play(n.id, n.name, async () => {
+        if (n.user) return fromBase64(n.clip.data);
+        const c = song.clips().find((x) => x.id === n.clip.songClip);
+        return fromBase64(song.files[c.media].data);
+      }).catch(() => {});
+    }
+  }
+
+  // ---- Loading: where each kind goes ----
+
+  // A sample as a media id in the song (copied in: the song keeps its own copy).
+  async function sampleMedia(n) {
+    const s = n.src;
+    if (s.media) return { media: s.media, name: n.name };
+    if (s.factory && s.factory !== 'beat') {
+      const id = mediaId(s.factory);
+      if (!song.files[id]) await song.addFileAs(id, soundWav(s.factory), 'audio/wav');
+      return { media: id, name: n.name };
+    }
+    const r = await readSample(n);
+    return song.addSampleFile(new File([r.bytes], r.name, { type: r.mime }));
+  }
+
+  // The factory sounds a preset plays, and a preset's own samples, into the song.
+  async function presetSamples(p) {
+    for (const [k] of Object.entries(SOUND_NAMES)) {
+      const id = mediaId(k);
+      if (mediaOf(p.kind, p.settings).includes(id) && !song.files[id]) await song.addFileAs(id, soundWav(k), 'audio/wav');
+    }
+    for (const [id, f] of Object.entries(p.samples || {})) if (!song.files[id]) song.files[id] = { mime: f.mime, data: f.data };
+  }
+
+  async function loadPreset(p, lane) {
+    const t = ui.tracks[lane] || (L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : null);
+    if (!t) return false;
+    if (t.group) { toast('A group track plays no instrument or device of its own'); return false; }
+    if (t.ret && ['synth', 'sampler', 'drums'].includes(p.kind)) { toast('A return track plays no instrument'); return false; }
+    await presetSamples(p);
+    await change(`Load ${p.name}`, (w, r) => applyPreset(w, r, lane, p));
+    toast(`${p.name} on ${t.name}`);
+    return true;
+  }
+
+  // The lane a drop on the device chain (or Enter on a device) goes to: the return or track shown.
+  const chainLane = () => (ui.ret != null && !ui.master ? L.RETURN_LANE + ui.ret : ui.lane);
+
+  // Loads `n` to `target`: { type: 'track', lane, at } | { type: 'pad', lane, pad } |
+  // { type: 'sampler', lane } | { type: 'slot', lane, scene } | { type: 'chain', lane }.
+  async function load(n, target) {
+    if (!loadable(n)) return false;
+    // A sample or a clip dropped on the device chain goes to the selected track.
+    if (target.type === 'chain' && (n.kind === 'sample' || n.kind === 'clip')) target = { type: 'track', lane: ui.lane };
+    try {
+      if (n.kind === 'preset') return loadPreset(n.preset, target.lane);
+      if (n.kind === 'instrument') {
+        const t = ui.tracks[target.lane];
+        if (!t || t.group) { toast('Pick a track for the instrument'); return false; }
+        await change(KIND_NAMES[n.inst], (w, r) => {
+          if (t.plugins.some((x) => x.slot === -1)) L.setPlugin(w, r, target.lane, -1, null);
+          return L.setInstrument(w, r, target.lane, n.inst);
+        });
+        return true;
+      }
+      if (n.kind === 'device') {
+        const lane = target.lane;
+        const t = L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : ui.tracks[lane];
+        if (!t) return false;
+        if (t.chain.includes(n.device)) { toast(`${t.name} has a ${n.name} already`); return false; }
+        await change(`Add ${n.name}`, (w, r) => L.addDevice(w, r, lane, n.device));
+        return true;
+      }
+      if (n.kind === 'plugin') return loadPlugin(n.plugin, target.lane);
+      if (n.kind === 'sample') return loadSample(n, target);
+      if (n.kind === 'clip') return loadClip(n, target);
+    } catch (e) {
+      toast(e.message);
+    }
+    return false;
+  }
+
+  async function loadPlugin(p, lane) {
+    if (!engine.native) { toast('VST3 plug-ins play in Ripple Workspace for Windows'); return false; }
+    const t = L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : ui.tracks[lane];
+    if (!t || t.group) return false;
+    const plug = { path: p.path, cid: p.cid, name: p.name, instrument: p.instrument };
+    if (p.instrument) {
+      if (t.ret) { toast('A return track plays no instrument'); return false; }
+      await change('Add plug-in', (w, r) => { if (!t.instrument) L.setInstrument(w, r, lane, 'synth'); return L.setPlugin(w, r, lane, -1, plug); });
+      return true;
+    }
+    const slot = Array.from({ length: L.INSERTS }, (_, i) => i).find((i) => !t.plugins.some((x) => x.slot === i));
+    if (slot == null) { toast(`${t.name}'s ${L.INSERTS} plug-in slots are full`); return false; }
+    await change('Add plug-in', (w, r) => L.setPlugin(w, r, lane, slot, plug));
+    return true;
+  }
+
+  async function loadSample(n, target) {
+    const t = ui.tracks[target.lane];
+    if (target.type === 'pad') {
+      const m = await sampleMedia(n);
+      await change('Load pad', (w, r) => L.setPad(w, r, target.lane, target.pad, { media: m.media, name: m.name, start: 0, end: 1 }));
+      return true;
+    }
+    if (target.type === 'sampler') {
+      const m = await sampleMedia(n);
+      await change('Load sample', (w, r) => {
+        if (t.instrumentKind !== 'sampler' || !t.instrument) L.setInstrument(w, r, target.lane, 'sampler');
+        return L.setTrack(w, r, target.lane, { sampler: { media: m.media, name: m.name, start: 0, end: 1, loopStart: 0, loopEnd: 1 } });
+      });
+      return true;
+    }
+    if (target.type === 'slot') {
+      if (t?.instrument || t?.group) { toast('An audio track takes audio clips'); return false; }
+      const m = await sampleMedia(n);
+      const a = await song.media(m.media);
+      const seconds = a?.seconds || 0;
+      // It loops its whole length (in beats of the song's tempo).
+      const loop = seconds / (60 / song.tempo().bpm);
+      await change('Add clip to slot', (w, r) => L.setSlot(w, r, target.lane, target.scene, { kind: 'audio', media: m.media, name: m.name, seconds, loop }));
+      return true;
+    }
+    // A track (or the chain): an instrument track loads it into what it plays (a synth track
+    // becomes a Sampler, as Ableton makes a Simpler); an audio track gets a clip.
+    if (t?.instrument && !t.plugins.some((x) => x.slot === -1)) {
+      if (t.instrumentKind === 'drums') return loadSample(n, { type: 'pad', lane: target.lane, pad: actions.selectedPad(target.lane) });
+      return loadSample(n, { type: 'sampler', lane: target.lane });
+    }
+    const at = target.at ?? actions.position();
+    if (n.src.item) {
+      await change('Place recording', (w) => L.moveClip(w, n.src.item, { at, lane: target.lane }));
+      actions.selectOnly(n.src.item);
+      return true;
+    }
+    const r = await readSample(n);
+    const item = await song.importFile(new File([r.bytes], r.name, { type: r.mime }), target.lane, at);
+    if (item?.id) actions.selectOnly(item.id);
+    return !!item;
+  }
+
+  async function loadClip(n, target) {
+    const c = n.clip;
+    const tempo = song.tempo();
+    const beat = 60 / tempo.bpm;
+    const t = ui.tracks[target.lane];
+    if (target.type === 'pad' || target.type === 'sampler') {
+      if (c.kind !== 'audio') return false;
+      if (n.user) return loadSample({ name: n.name, src: { file: new File([fromBase64(c.data)], `${n.name}.wav`, { type: c.mime }) } }, target);
+      const k = song.clips().find((x) => x.id === c.songClip);
+      if (!k) return false;
+      return loadSample({ name: k.name, src: { media: k.media } }, target);
+    }
+    if (target.type === 'slot') {
+      if (n.user && c.kind === 'midi') {
+        const x = { kind: 'midi', name: c.name, notes: c.notes, loop: c.loop };
+        if (!L.fitsTrack(t, x)) { toast('An instrument track takes MIDI clips'); return false; }
+        await change('Add clip to slot', (w, r) => L.setSlot(w, r, target.lane, target.scene, x));
+        return true;
+      }
+      if (n.user) return loadSample({ name: n.name, src: { file: new File([fromBase64(c.data)], `${n.name}.wav`, { type: c.mime }) } }, target);
+      return actions.dropClip(c.songClip, target.lane, target.scene);
+    }
+    const lane = target.lane;
+    const at = target.at ?? actions.position();
+    if (c.kind === 'midi') {
+      const made = await change('Add MIDI clip', (w, r) => {
+        if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
+        if (n.user) return L.addMidiClip(w, r, { lane, at, len: c.loop * beat, name: c.name, notes: c.notes });
+        return L.copyClip(w, c.songClip, { at, lane });
+      });
+      if (made?.id) actions.selectOnly(made.id);
+      return !!made;
+    }
+    if (n.user) return loadSample({ name: n.name, file: `${n.name}.wav`, src: { file: new File([fromBase64(c.data)], `${n.name}.wav`, { type: c.mime }) } }, { type: 'track', lane, at });
+    const made = await change('Copy clip', (w) => L.copyClip(w, c.songClip, { at, lane }));
+    if (made?.id) actions.selectOnly(made.id);
+    return !!made;
+  }
+
+  // Enter: the selected track at the playhead; in the Session View, the selected slot; a device
+  // or a plug-in, the chain shown.
+  function defaultTarget(n) {
+    if (['device', 'plugin'].includes(n.kind) || (n.kind === 'preset' && !['synth', 'sampler', 'drums'].includes(n.preset.kind))) return { type: 'chain', lane: chainLane() };
+    const slot = actions.sessionSlot();
+    if (slot && (n.kind === 'sample' || n.kind === 'clip')) return { type: 'slot', ...slot };
+    return { type: 'track', lane: ui.lane, at: actions.position() };
+  }
+
+  // ---- Saving presets and clips ----
+
+  // Saves a track's device or instrument as a user preset and shows it, named, ready to rename.
+  async function savePreset(kind, lane = chainLane()) {
+    const t = L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : ui.tracks[lane];
+    if (!t) return null;
+    const n = [...userPresets.values()].filter((r) => r.kind === kind).length + 1;
+    let p;
+    try { p = capture(t, kind, `${KIND_NAMES[kind]} ${n}`, song.files); } catch (e) { toast(e.message); return null; }
+    const rec = { key: M.newId('p'), ...p, saved: Date.now() };
+    await lib.put('presets', rec);
+    userPresets.set(rec.key, rec);
+    fillPresets();
+    const id = `up-${rec.key}`;
+    setOpen(true);
+    show(id);
+    startRename(id);
+    return rec;
+  }
+
+  async function saveClip(clipId) {
+    const x = L.slotFromClip(song.world, clipId);
+    if (!x) { toast('Select a clip to save'); return null; }
+    const rec = { key: M.newId('uc'), kind: x.kind, name: x.name, saved: Date.now() };
+    if (x.kind === 'midi') Object.assign(rec, { notes: x.notes, loop: x.loop });
+    else {
+      // The part of the recording the clip plays, as the project format (48 kHz float WAV).
+      const a = await song.media(x.media);
+      if (!a) { toast('That clip\'s audio isn\'t loaded'); return null; }
+      const from = Math.floor(x.offset * a.buffer.sampleRate), to = Math.min(a.buffer.length, Math.ceil((x.offset + x.len) * a.buffer.sampleRate));
+      const l = a.buffer.getChannelData(0).slice(from, to);
+      const r = a.buffer.numberOfChannels > 1 ? a.buffer.getChannelData(1).slice(from, to) : null;
+      Object.assign(rec, { mime: 'audio/wav', data: toBase64(wavFloat32(l, r)), seconds: (to - from) / a.buffer.sampleRate });
+    }
+    await lib.put('clips', rec);
+    userClips.set(rec.key, rec);
+    fillUserClips();
+    setOpen(true);
+    show(`uc-${rec.key}`);
+    toast(`Saved ${rec.name} to User Clips`);
+    return rec;
+  }
+
+  // ---- Showing it ----
+
+  function setOpen(on = !shown) {
+    if (on === shown) return;
+    shown = on;
+    root.hidden = !on;
+    document.body.classList.toggle('browser-open', on);
+    window.dispatchEvent(new CustomEvent('ripple:browser', { detail: on }));
+    if (on) {
+      fillSong();
+      fillPlugins();
+      refresh();
+    } else {
+      preview.stop();
+      if (root.contains(document.activeElement)) document.activeElement.blur();
+    }
+  }
+
+  // Shows a node: its category, its folders open, selected and scrolled to.
+  async function show(id) {
+    const path = tree.path(id);
+    if (!path.length) { top = id; await fill(tree.get(id), true); }
+    else {
+      top = path[0].id;
+      for (const p of path.slice(1)) open.add(p.id);
+    }
+    if (query) { query = ''; input.value = ''; }
+    refresh();
+    const i = rows.findIndex((r) => r.id === id);
+    if (i >= 0) select(i, false);
+  }
+
+  function renderCats() {
+    cats.replaceChildren();
+    let placesShown = false;
+    for (const id of tree.roots) {
+      const n = tree.get(id);
+      if (n.kind === 'place' && !placesShown) {
+        placesShown = true;
+        cats.append(h('div', 'br-cat-head', 'Places'));
+      }
+      const b = h('button', `br-cat${top === id && !query ? ' on' : ''}`, n.name);
+      b.dataset.cat = id;
+      b.title = n.hint || n.name;
+      b.onclick = async () => {
+        top = id;
+        if (query) { query = ''; input.value = ''; }
+        sel = 0;
+        if (n.lazy) await fill(n, true);
+        refresh();
+      };
+      if (n.kind === 'place' && !n.fixed) b.oncontextmenu = (e) => { e.preventDefault(); removePlace(n); };
+      cats.append(b);
+    }
+    if (!placesShown) cats.append(h('div', 'br-cat-head', 'Places'));
+    if (engine.native || fsAccess) {
+      const a = h('button', 'br-cat br-add', '+ Add Folder…');
+      a.title = 'Add a folder of samples to Places (right-click a place to remove it)';
+      a.onclick = () => addFolder();
+      cats.append(a);
+    }
+  }
+
+  function runSearch() {
+    if (!index) index = buildIndex(tree);
+    rows = search(index, query).map((id) => ({ id, depth: 0, hit: true }));
+  }
+
+  // Rebuilds the rows (and the categories) and paints the window of them in view.
+  function refresh() {
+    if (!shown) return;
+    if (query) runSearch();
+    else rows = visibleRows(tree, top, open);
+    sel = Math.max(0, Math.min(sel, rows.length - 1));
+    renderCats();
+    spacer.style.height = `${rows.length * ROW_H}px`;
+    paint(true);
+  }
+
+  // The row elements: only those in view (and a few either side), reused as the list scrolls.
+  const pool = [];
+  let painted = '';
+  function paint(force = false) {
+    const [first, last] = windowOf(rows.length, ROW_H, list.scrollTop, list.clientHeight || 600);
+    const key = `${first}:${last}:${sel}:${rows.length}`;
+    if (!force && key === painted) return;
+    painted = key;
+    let k = 0;
+    for (let i = first; i < last; i++, k++) {
+      const r = rows[i];
+      const n = tree.get(r.id);
+      let el = pool[k];
+      if (!el) {
+        el = h('div', 'br-row');
+        el.append(h('span', 'br-tw'), h('span', 'br-ic'), h('span', 'br-name'), h('span', 'br-hint'));
+        el.setAttribute('role', 'treeitem');
+        el.addEventListener('pointerdown', rowDown);
+        el.addEventListener('dblclick', rowDouble);
+        el.addEventListener('dragstart', rowDrag);
+        pool[k] = el;
+        list.append(el);
+      }
+      el.hidden = false;
+      el.dataset.index = i;
+      el.dataset.id = r.id;
+      el.style.transform = `translateY(${i * ROW_H}px)`;
+      el.style.paddingLeft = `${8 + r.depth * 14}px`;
+      const folder = isFolder(n) && !r.hit;
+      el.className = `br-row k-${n.kind}${i === sel ? ' sel' : ''}${n.user ? ' user' : ''}${loadable(n) ? '' : ' inert'}`;
+      el.draggable = loadable(n);
+      el.setAttribute('aria-selected', String(i === sel));
+      if (folder) el.setAttribute('aria-expanded', String(open.has(r.id))); else el.removeAttribute('aria-expanded');
+      const [tw, , name, hint] = el.children;
+      tw.textContent = folder ? (open.has(r.id) ? '▾' : '▸') : '';
+      if (renaming?.id !== r.id || name.firstChild !== renaming.input) name.textContent = n.name;
+      hint.textContent = r.hit ? tree.path(r.id).map((p) => p.name).join(' › ') : n.hint || '';
+    }
+    for (; k < pool.length; k++) { pool[k].hidden = true; delete pool[k].dataset.id; }
+  }
+  list.addEventListener('scroll', () => requestAnimationFrame(() => paint()), { passive: true });
+  new ResizeObserver(() => { if (shown) paint(true); }).observe(list);
+
+  const selected = () => tree.get(rows[sel]?.id);
+
+  function select(i, play = true) {
+    if (!rows.length) return;
+    sel = Math.max(0, Math.min(rows.length - 1, i));
+    const st = scrollTo(sel, ROW_H, list.scrollTop, list.clientHeight || 600);
+    if (st !== list.scrollTop) list.scrollTop = st;
+    paint(true);
+    if (play) { const n = selected(); if (previewable(n)) previewNode(n); }
+  }
+
+  async function toggleFolder(n, on = !open.has(n.id)) {
+    if (on) {
+      open.add(n.id);
+      if (n.lazy) { refresh(); await fill(n, true); }
+    } else open.delete(n.id);
+    refresh();
+  }
+
+  function rowDown(e) {
+    const i = Number(e.currentTarget.dataset.index);
+    const n = tree.get(rows[i]?.id);
+    if (!n || renaming?.id === n.id) return;
+    list.focus({ preventScroll: true });
+    if (e.target.classList.contains('br-tw') && isFolder(n)) { sel = i; toggleFolder(n); return; }
+    select(i);
+  }
+  function rowDouble(e) {
+    const n = tree.get(rows[Number(e.currentTarget.dataset.index)]?.id);
+    if (!n) return;
+    if (loadable(n)) load(n, defaultTarget(n));
+    else if (isFolder(n)) toggleFolder(n);
+  }
+  function rowDrag(e) {
+    const n = tree.get(e.currentTarget.dataset.id);
+    if (!loadable(n)) { e.preventDefault(); return; }
+    e.dataTransfer.setData(DRAG_TYPE, n.id);
+    e.dataTransfer.effectAllowed = 'copy';
+    dragging = n;
+  }
+  let dragging = null;
+  document.addEventListener('dragend', () => { dragging = null; });
+
+  // ---- Renaming and deleting your own ----
+
+  function startRename(id) {
+    const i = rows.findIndex((r) => r.id === id);
+    const n = tree.get(id);
+    if (i < 0 || !n?.user) return;
+    select(i, false);
+    const el = pool.find((p) => p.dataset.id === id && !p.hidden);
+    if (!el) return;
+    const inp = h('input', 'br-rename');
+    inp.value = n.name;
+    renaming = { id, input: inp };
+    el.children[2].replaceChildren(inp);
+    inp.focus();
+    inp.select();
+    const done = async (keep) => {
+      inp.onblur = null;
+      renaming = null;
+      const name = inp.value.trim().slice(0, 80);
+      if (keep && name && name !== n.name) {
+        const store = n.kind === 'preset' ? 'presets' : 'clips';
+        const rec = { ...(n.kind === 'preset' ? n.preset : n.clip), name };
+        await lib.put(store, rec);
+        (store === 'presets' ? userPresets : userClips).set(rec.key, rec);
+        if (store === 'presets') fillPresets(); else fillUserClips();
+      }
+      refresh();
+      list.focus({ preventScroll: true });
+    };
+    inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); };
+    inp.onpointerdown = (e) => e.stopPropagation();
+    inp.onblur = () => done(true);
+  }
+
+  async function deleteSelected() {
+    const n = selected();
+    if (n?.kind === 'place' && !n.fixed) return removePlace(n);
+    if (!n?.user) return;
+    if (!confirm(`Delete “${n.name}” from your library?`)) return;
+    if (n.kind === 'preset') { await lib.remove('presets', n.preset.key); userPresets.delete(n.preset.key); fillPresets(); }
+    else { await lib.remove('clips', n.clip.key); userClips.delete(n.clip.key); fillUserClips(); }
+    refresh();
+  }
+
+  // ---- Keys ----
+
+  // The list's keys while it has the focus; true if it took the key.
+  function key(e) {
+    if (!shown || document.activeElement !== list) return false;
+    if (e.ctrlKey || e.metaKey || e.altKey) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') { const n = selected(); if (n?.user) startRename(n.id); return true; }
+      return false;
+    }
+    const n = selected();
+    if (e.key === 'Enter') { if (loadable(n)) load(n, defaultTarget(n)); else if (isFolder(n)) toggleFolder(n); return true; }
+    if (e.key === 'Escape') { preview.stop(); showNow(); list.blur(); return true; }
+    if (e.key === 'Delete' || e.key === 'Backspace') { deleteSelected(); return true; }
+    if (e.key === 'F2') { if (n?.user) startRename(n.id); return true; }
+    const move = navigate(tree, rows, sel, e.key, open);
+    if (!move) return false;
+    if (move.open) { sel = move.index; toggleFolder(tree.get(move.open), true); return true; }
+    if (move.close) { sel = move.index; toggleFolder(tree.get(move.close), false); return true; }
+    if (move.index !== sel) select(move.index);
+    return true;
+  }
+
+  input.addEventListener('input', () => { query = input.value; sel = 0; list.scrollTop = 0; refresh(); });
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'b') { e.preventDefault(); setOpen(false); return; }
+    if (e.key === 'ArrowDown' && rows.length) { e.preventDefault(); list.focus({ preventScroll: true }); select(0); }
+    else if (e.key === 'Enter') { e.preventDefault(); const n = selected(); if (loadable(n)) load(n, defaultTarget(n)); }
+    else if (e.key === 'Escape') { e.preventDefault(); if (input.value) { input.value = ''; query = ''; refresh(); } else input.blur(); }
+  });
+
+  // ---- Drops: onto targets elsewhere, and files onto the browser ----
+
+  // Files dropped on the browser: browsed in Dropped Files (the page keeps them this session).
+  root.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+  root.addEventListener('drop', (e) => {
+    const files = [...e.dataTransfer.files].filter((f) => AUDIO.test(f.name) || /^audio\//.test(f.type));
+    if (!files.length) return;
+    e.preventDefault();
+    const folder = 'place-dropped';
+    if (!dropped.length) tree.clear(folder);
+    for (const f of files) {
+      dropped.push(f);
+      add({ id: `drop-${dropped.length}-${f.name}`, name: stem(f.name), file: f.name, kind: 'sample', src: { file: f }, parent: folder });
+    }
+    show(tree.get(folder).children.at(-files.length));
+  });
+
+  // A drop of a browser row on `el`: where() says the target for the event (or null).
+  function target(el, where) {
+    el.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
+      const t = where(e);
+      if (!t) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    });
+    el.addEventListener('drop', (e) => {
+      const id = e.dataTransfer.getData(DRAG_TYPE);
+      if (!id) return;
+      const t = where(e);
+      if (!t) return;
+      e.preventDefault();
+      e.stopPropagation();
+      load(tree.get(id), t);
+    });
+  }
+
+  // Asked by a Sampler or a pad (devices.js sampleDrop) for a dragged row's sample.
+  window.addEventListener('ripple:browser-sample', (e) => {
+    const n = tree.get(e.detail.id);
+    const { lane, pad } = e.detail;
+    if (n?.kind === 'sample' || (n?.kind === 'clip' && n.clip.kind === 'audio')) load(n, pad == null ? { type: 'sampler', lane } : { type: 'pad', lane, pad });
+    else if (n) load(n, { type: 'chain', lane });
+  });
+
+  // ---- Start ----
+
+  build();
+  fillUserClips();
+  (async () => {
+    for (const r of await lib.all('presets').catch(() => [])) {
+      try { const p = decodePreset(r); userPresets.set(r.key, { ...p, key: r.key }); } catch { /* skipped: not one we can read */ }
+    }
+    for (const r of await lib.all('clips').catch(() => [])) userClips.set(r.key, r);
+    fillPresets();
+    fillUserClips();
+    refresh();
+  })();
+  loadPlaces();
+  let songTimer = null;
+  song.onChange(() => {
+    if (!shown || songTimer) return;
+    songTimer = setTimeout(() => { songTimer = null; if (fillSong()) refresh(); }, 250);
+  });
+
+  return {
+    get open() { return shown; },
+    setOpen,
+    toggle: () => setOpen(!shown),
+    focusSearch() { setOpen(true); input.focus(); input.select(); },
+    key,
+    target,
+    load: (id, t) => load(tree.get(id), t),
+    savePreset,
+    saveClip,
+    show,
+    preview,
+    tree,
+    get rows() { return rows; },
+    get selected() { return selected(); },
+    get dragging() { return dragging; },
+    search: (q) => { input.value = q; query = q; sel = 0; refresh(); return rows.map((r) => r.id); },
+  };
+}

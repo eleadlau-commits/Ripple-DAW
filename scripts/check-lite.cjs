@@ -1013,6 +1013,53 @@ const shot = process.argv[3];
     assert.ok(Math.abs(ex.lufs + 14) < 0.35 && 20 * Math.log10(ex.truePeak) <= -0.95, `mastered to -14 LUFS: ${JSON.stringify(ex)}`);
     await page.waitForFunction(() => ripple.song.room.finished?.mime === 'audio/mpeg' && ripple.song.files[ripple.song.room.finished.media]);
 
+    // The browser (Ctrl+Alt+B): search "Bass" finds the synth preset first; Enter loads it on the
+    // selected track; a sample dragged onto the timeline lands as a clip; the factory kit loads
+    // with a double-click and a sample dragged onto a pad loads there; selecting a sample previews
+    // it; a device's Save makes a user preset, named in place.
+    await page.evaluate(() => { ripple.view.scrollY = 0; ripple.view.scrollX = 0; });
+    await page.locator('.head').nth(3).click({ position: { x: 30, y: 14 } });
+    await page.keyboard.press('Control+Alt+b');
+    await page.waitForSelector('#browser:not([hidden]) .br-row');
+    await page.keyboard.press('Control+f');
+    await page.keyboard.type('Bass');
+    await page.waitForFunction(() => ripple.browser.rows[0]?.id === 'fp-Bass');
+    assert.equal(await page.locator('.br-row:not([hidden])').first().locator('.br-name').textContent(), 'Bass');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => ripple.song.tracks()[3].instrumentKind === 'synth' && ripple.song.tracks()[3].instrument?.cutoff === 520);
+    await page.fill('.br-search', 'snare');
+    await page.waitForFunction(() => ripple.browser.rows[0]?.id === 'smp-snare');
+    const clipsBeforeArr = await page.evaluate(() => ripple.song.clips().length);
+    const inkBox = await page.locator('#ink').boundingBox();
+    const dropAt = await page.evaluate(() => ({ x: ripple.view.x(4) + 5, y: ripple.view.y(5) + 30 }));
+    await page.locator('.br-row[data-id="smp-snare"]').dragTo(page.locator('#ink'), { targetPosition: dropAt });
+    await page.waitForFunction((n) => ripple.song.clips().length === n + 1, clipsBeforeArr);
+    assert.ok(await page.evaluate(() => ripple.song.clips().some((c) => c.name === 'Snare' && c.lane === 5 && Math.abs(c.at - 4) < 0.01)), 'dropped on track 6 at bar 3');
+    assert.ok(inkBox.width > 0);
+    await page.locator('.head').nth(4).click({ position: { x: 30, y: 14 } });
+    await page.fill('.br-search', 'ripple kit');
+    await page.waitForFunction(() => ripple.browser.rows[0]?.id === 'fp-kit');
+    await page.locator('.br-row[data-id="fp-kit"]').dblclick();
+    await page.waitForFunction(() => ripple.song.tracks()[4].instrumentKind === 'drums' && ripple.song.tracks()[4].drums.pads[0].media === 'm-ripple-kick');
+    await page.waitForSelector('.pad[data-pad="4"]');
+    await page.fill('.br-search', 'cowbell');
+    await page.waitForFunction(() => ripple.browser.rows[0]?.id === 'smp-cowbell');
+    await page.locator('.br-row[data-id="smp-cowbell"]').dragTo(page.locator('.pad[data-pad="4"]'));
+    await page.waitForFunction(() => ripple.song.tracks()[4].drums.pads[4].name === 'Cowbell');
+    await page.locator('.br-row[data-id="smp-cowbell"]').click();
+    await page.waitForFunction(() => ripple.browser.preview.state.name === 'Cowbell');
+    await page.waitForFunction(() => ripple.browser.preview.level() > 0.01);
+    assert.equal(await page.textContent('.br-now'), '▶ Cowbell');
+    await page.locator('.head').nth(3).click({ position: { x: 30, y: 14 } });
+    await page.click('.device.synth .dev-save');
+    await page.waitForSelector('input.br-rename');
+    await page.keyboard.type('My Bass');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => [...ripple.browser.tree.nodes.values()].some((n) => n.user && n.kind === 'preset' && n.name === 'My Bass' && n.parent === 'inst-synth'));
+    await page.keyboard.press('Control+Alt+b');
+    await page.waitForFunction(() => !ripple.browser.open && !document.body.classList.contains('browser-open'));
+
     // A song handed over from Flowstate: a page on the same site opens Lite with ?from=flowstate
     // and answers its "ready" with the sample song's text.
     const opener = await browser.newPage();

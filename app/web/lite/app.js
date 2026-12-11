@@ -15,6 +15,7 @@ import { createMidiMap } from './midimap.js';
 import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
 import { createMixer, createReturnRows } from './mixer.js';
+import { createBrowser, DRAG_TYPE } from './browser.js';
 import { usesReturns } from './mixwasm.js';
 import { toTargetNative } from './render.js';
 import { Autosave, idbStore, memoryStore, holdSession, when } from './autosave.js';
@@ -121,6 +122,35 @@ const session = createSession({
   // Slot recordings use the page's MIDI capture (made just below).
   midiRec: { start: () => midi.startRecording(), recorded: (from, to) => midi.recorded(from, to), stop: () => midi.stopRecording(0, 0) },
 });
+// The browser (Ctrl+Alt+B): sounds, samples, devices, plug-ins and clips to load.
+const browser = createBrowser({
+  root: $('browser'), song, engine, change, ui, toast: (t) => toast(t),
+  actions: {
+    position: () => engine.position() / RATE,
+    selectOnly: (id) => selectOnly(id),
+    selectedPad: (lane) => devices.selectedPad(lane),
+    // The Session View's selected slot, while it shows.
+    sessionSlot: () => {
+      if (!session.open || session.sel.col !== 'track') return null;
+      const sc = L.sessionOf(song.room).scenes[session.sel.scene];
+      return sc ? { lane: session.sel.lane, scene: sc.id } : null;
+    },
+    dropClip: (id, lane, scene) => session.dropClip(id, lane, scene),
+  },
+});
+window.addEventListener('ripple:browser', (e) => $('browser-btn').classList.toggle('on', e.detail));
+window.addEventListener('ripple:save-preset', (e) => browser.savePreset(e.detail.kind, e.detail.lane));
+// Rows dragged from the browser: onto a track's head, a Session slot, or the device chain.
+browser.target($('heads'), (e) => {
+  const row = e.target.closest?.('.head');
+  return row ? { type: 'track', lane: Number(row.dataset.lane) } : null;
+});
+browser.target($('session'), (e) => {
+  const slot = e.target.closest?.('.slot:not(.group)');
+  return slot ? { type: 'slot', lane: Number(slot.dataset.lane), scene: slot.dataset.scene } : null;
+});
+browser.target($('devices'), () => (ui.master ? null : { type: 'chain', lane: ui.ret != null ? L.RETURN_LANE + ui.ret : ui.lane }));
+
 function toggleSession() {
   session.setOpen(!session.open);
   $('session-btn').classList.toggle('on', session.open);
@@ -1224,6 +1254,10 @@ stage.addEventListener('drop', async (e) => {
   const { x, y } = local(e);
   const at = snapped(view.time(x), e);
   const lane = Math.max(0, Math.min(L.MAX_TRACKS - 1, view.lane(y)));
+  // A row from the browser: a sample or clip lands here; a preset, instrument, device or
+  // plug-in goes on this track.
+  const row = e.dataTransfer.getData(DRAG_TYPE);
+  if (row) { selectLane(Math.min(lane, ui.tracks.length - 1)); return browser.load(row, { type: 'track', lane, at }); }
   const id = e.dataTransfer.getData('text/x-ripple-item');
   if (id) return change('Place recording', (w) => L.moveClip(w, id, { at, lane }));
   const files = [...e.dataTransfer.files];
@@ -1648,6 +1682,16 @@ add({ id: 'warp', name: 'Warp on or off (selected audio clips)', keys: ['Ctrl+Al
   toast(on ? 'Warp on: follows the song tempo' : 'Warp off');
 } });
 add({ id: 'midi-map', name: 'MIDI map mode: map a controller to any control', keys: ['Ctrl+Alt+K'], run: () => midimap.toggle() });
+add({ id: 'browser', name: 'Browser: sounds, samples, devices, plug-ins and clips', keys: ['Ctrl+Alt+B'], run: () => browser.toggle() });
+add({ id: 'browser-search', name: 'Search the browser', keys: ['Ctrl+F'], run: () => browser.focusSearch() });
+add({
+  id: 'save-preset', name: 'Save the selected track\'s instrument as a preset (synth, Sampler or Drum Rack)',
+  when: () => !!ui.tracks[ui.lane]?.instrument, run: () => browser.savePreset(ui.tracks[ui.lane].instrumentKind || 'synth', ui.lane),
+});
+add({
+  id: 'save-clip', name: 'Save the selected clip to the browser (User Clips)', when: () => ui.sel.size === 1,
+  run: () => browser.saveClip([...ui.sel][0]),
+});
 add({ id: 'comp', name: 'Compressor on or off (selected track)', keys: ['Ctrl+Alt+C'], run: () => toggleFx('comp', 'Compressor on/off') });
 // Tempo map and warping.
 add({ id: 'tempo-lane', name: 'Tempo lane: show or hide the song\'s tempo changes and time signatures', keys: ['Alt+T'], run: () => setTempoLane(!ui.tempoLane) });
@@ -1719,6 +1763,7 @@ document.addEventListener('keydown', (e) => {
   if (!$('palette').hidden || !$('export-box').hidden || !$('audio-box').hidden) return;
   lastKey = e;
   if (midimap.key(e)) { e.preventDefault(); return; }
+  if (browser.key(e)) { e.preventDefault(); return; }
   if (roll.key(e)) { e.preventDefault(); return; }
   if (session.key(e)) { e.preventDefault(); return; }
   if (midi.key(e, true)) { e.preventDefault(); return; }
@@ -1743,6 +1788,7 @@ $('palette-btn').onclick = () => commands.run('palette');
 $('export').onclick = () => commands.run('export');
 $('session-btn').onclick = () => commands.run('session');
 $('mixer-btn').onclick = () => commands.run('mixer');
+$('browser-btn').onclick = () => commands.run('browser');
 
 // ---- Audio: latency, and the buffer size in the desktop app ----
 
@@ -1884,4 +1930,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap, browser }; // for the console and the browser test

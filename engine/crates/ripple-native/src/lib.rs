@@ -9,6 +9,7 @@
 
 pub mod audio;
 pub mod export;
+pub mod files;
 pub mod midi;
 pub use ripple_vst3;
 

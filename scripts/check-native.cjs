@@ -31,6 +31,20 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     for (let i = 0; i < 2 * n; i++) b.writeFloatLE(0.1 * Math.sin(((i % n) * 2 * Math.PI * 440) / 48000), 4 + 4 * i);
     return route.fulfill({ contentType: 'application/octet-stream', body: b });
   });
+  // A file from a place: a WAV the page asks for by its path (half a second of 440 Hz).
+  const read = [];
+  await page.route('**/file?*', (route) => {
+    const path = new URL(route.request().url()).searchParams.get('path');
+    read.push(path);
+    if (!path.startsWith('C:\\Samples')) return route.fulfill({ status: 403, body: 'not in a place' });
+    const n = 24000;
+    const b = Buffer.alloc(44 + 4 * n);
+    b.write('RIFF', 0); b.writeUInt32LE(36 + 4 * n, 4); b.write('WAVEfmt ', 8); b.writeUInt32LE(16, 16);
+    b.writeUInt16LE(3, 20); b.writeUInt16LE(1, 22); b.writeUInt32LE(48000, 24); b.writeUInt32LE(4 * 48000, 28); b.writeUInt16LE(4, 32); b.writeUInt16LE(32, 34);
+    b.write('data', 36); b.writeUInt32LE(4 * n, 40);
+    for (let i = 0; i < n; i++) b.writeFloatLE(0.5 * Math.sin((2 * Math.PI * 440 * i) / 48000), 44 + 4 * i);
+    return route.fulfill({ contentType: 'application/octet-stream', body: b });
+  });
   await page.route('**/takes', (route) => {
     const n = 4800;
     const b = Buffer.alloc(4 + 16 + 8 * n);
@@ -63,6 +77,11 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
           buffer: m.type === 'buffer' ? { type: 'buffer', frames: (buffer = m.frames), error: null } : null,
           render: { type: 'render', frames: m.frames },
+          // The browser's Places: one folder added by the picker, with a sub-folder and a file.
+          places: { type: 'places', list: window.__places || [] },
+          addplace: m.type === 'addplace' ? { type: 'addplace', list: (window.__places = ['C:\\Samples']), path: 'C:\\Samples' } : null,
+          removeplace: m.type === 'removeplace' ? { type: 'places', list: (window.__places = (window.__places || []).filter((x) => x !== m.path)) } : null,
+          listdir: m.type === 'listdir' ? { type: 'listdir', path: m.path, entries: m.path === 'C:\\Samples' ? [{ name: 'Drums', dir: true, size: 0 }, { name: 'tone 440.wav', dir: false, size: 96044 }] : m.path === 'C:\\Samples\\Drums' ? [{ name: 'deep kick.wav', dir: false, size: 96044 }] : [], ...(m.path.startsWith('C:\\Samples') ? {} : { error: 'not in a place' }) } : null,
         }[m.type];
         // A master pass over the kept render: the stand-in's loudness follows the limiter's
         // drive, so the page's search settles in a few passes.
@@ -280,6 +299,39 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'arrangement'));
     await page.keyboard.press('Space');
     await page.keyboard.press('Tab');
+
+    // The browser's Places in the desktop app: a folder added with the picker (the app's), listed
+    // through the IPC, its file read through /file, previewed, and copied into the song.
+    await page.keyboard.press('Control+Alt+b');
+    await page.waitForSelector('#browser:not([hidden]) .br-row');
+    await page.click('.br-add');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'addplace'));
+    await page.waitForSelector('.br-cat.on >> text=Samples');
+    await page.waitForFunction(() => ripple.browser.rows.map((r) => ripple.browser.tree.get(r.id).name).join() === 'Drums,tone 440');
+    assert.ok(await page.evaluate(() => window.__sent.some((m) => m.type === 'listdir' && m.path === 'C:\\Samples')));
+    // The background scan lists the sub-folder too, so search finds what's in it.
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'listdir' && m.path === 'C:\\Samples\\Drums'));
+    await page.fill('.br-search', 'deep kick');
+    await page.waitForFunction(() => ripple.browser.rows[0]?.id === 'pn-C:\\Samples\\Drums\\deep kick.wav');
+    await page.fill('.br-search', '');
+    // Right opens the folder; selecting the file previews it.
+    await page.click('.br-row:not([hidden]) >> text=Drums');
+    await page.keyboard.press('ArrowRight');
+    await page.waitForSelector('.br-row:not([hidden]) >> text=deep kick');
+    await page.keyboard.press('ArrowDown');
+    await page.waitForFunction(() => ripple.browser.preview.state.name === 'deep kick');
+    assert.deepEqual(read, ['C:\\Samples\\Drums\\deep kick.wav']);
+    // Enter: a clip on the selected track (its audio sent up to the engine), kept in the song.
+    await page.evaluate(() => { ripple.ui.lane = 3; });
+    const up = samples;
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => ripple.song.clips().some((c) => c.name === 'deep kick' && c.lane === 3));
+    assert.ok(samples > up, 'its audio went to the native engine');
+    assert.ok(await page.evaluate(() => { const c = ripple.song.clips().find((x) => x.name === 'deep kick'); return !!ripple.song.files[c.media]?.data; }), 'a copy in the song: no outside reference');
+    // Plug-ins show under their category.
+    await page.click('.br-cat[data-cat="plugins"]');
+    await page.waitForFunction(() => [...ripple.browser.tree.nodes.values()].some((n) => n.kind === 'plugin' && n.name === 'Verb'));
+    await page.keyboard.press('Control+Alt+b');
 
     // Audio: the header shows the latency; the dialog changes the buffer size.
     await page.waitForFunction(() => document.querySelector('#audio').textContent === '6.1 ms');

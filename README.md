@@ -80,6 +80,17 @@ time signature from that bar. The grid, bar numbers, snapping, MIDI notes, the m
 launches, synced delays and LFOs follow the map in the engine (`dsp.rs` TempoMap), and MIDI clips,
 warped clips, automation, sections and the loop keep their bars when it changes.
 
+**Browser:** Ctrl+Alt+B (or **Browser** in the bar) opens it on the left; Ctrl+F searches
+everything as you type. Instruments (the synth with factory Bass, Sub Bass, Pad, Lead, Pluck and
+Keys presets, the Sampler, the Drum Rack with the Ripple Kit of synthesized drums), Audio Effects,
+Plug-ins (VST3, desktop app), Clips (this song's, and ones you save from the palette), Samples,
+and Places: folders you add (the desktop app's folder picker, or the browser's folder access
+where it has it), Recordings, and files dropped on the browser. Selecting a sample previews it
+(Preview, its volume, and Sync for loops at the song's tempo); ↑ ↓ move, → ← open and close
+folders, Enter loads onto the selected track (or Session slot, or device chain), or drag a row
+onto a track, a Drum Rack pad, the Sampler, a slot or the devices. **Save** on a device or an
+instrument keeps its settings as a preset under it. Imported files are copied into the song.
+
 **Master chain:** click the master meter (top right) or press Ctrl+M. The device panel then
 shows the master's EQ, glue compressor and limiter (look-ahead, brickwall at its ceiling), then
 the loudness of what leaves: momentary, short-term and integrated LUFS (ITU-R BS.1770 with

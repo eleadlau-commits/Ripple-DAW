@@ -1,0 +1,81 @@
+// Presets in and out of JSON, made valid, and loaded onto tracks. node --test app/web/lite/presets.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as L from '../../../core/lite.js';
+import * as M from '../../../core/model.js';
+import { makePreset, encodePreset, decodePreset, capture, applyPreset, FACTORY, FACTORY_KIT, mediaOf, KIND_NAMES } from './presets.js';
+import { soundWav, SOUNDS, KIT_PADS, mediaId } from './kit.js';
+
+const world = () => {
+  const w = M.emptyWorld();
+  M.makeRoom(w, { title: 'Song', id: 'r1' });
+  return w;
+};
+
+test('a synth preset goes to JSON and back, values made valid', () => {
+  const p = makePreset('synth', '  Big Bass ', { osc1: 'saw', cutoff: 99999, amp: { attack: -5 } });
+  assert.equal(p.name, 'Big Bass');
+  assert.equal(p.settings.cutoff, 20000, 'clamped');
+  assert.equal(p.settings.amp.attack, 0.1);
+  const back = decodePreset(encodePreset(p));
+  assert.deepEqual(back, p);
+  assert.equal(makePreset('synth', '', {}).name, 'Synth');
+});
+
+test('broken or foreign presets are refused with a reason', () => {
+  assert.throws(() => decodePreset('{'), /damaged/);
+  assert.throws(() => decodePreset('{"format":"x"}'), /Not a Ripple preset/);
+  assert.throws(() => decodePreset({ format: 'ripple-preset', v: 99, kind: 'synth' }), /newer/);
+  assert.throws(() => decodePreset({ format: 'ripple-preset', v: 1, kind: 'flanger' }), /no flanger/);
+});
+
+test('device presets keep their settings, switched on', () => {
+  const p = decodePreset(JSON.stringify({ format: 'ripple-preset', v: 1, kind: 'reverb', name: 'Hall', settings: { size: 0.9, on: false } }));
+  assert.equal(p.kind, 'reverb');
+  assert.equal(p.settings.on, true);
+  assert.equal(KIND_NAMES.reverb, 'Reverb');
+});
+
+test('a kit preset carries only the samples its pads play', () => {
+  const pads = Array.from({ length: 16 }, (_, i) => (i === 0 ? { media: 'm-a', name: 'A' } : null));
+  const p = makePreset('drums', 'Kit', { pads }, { 'm-a': { mime: 'audio/wav', data: 'AAAA' }, 'm-b': { mime: 'audio/wav', data: 'BBBB' } });
+  assert.deepEqual(Object.keys(p.samples), ['m-a']);
+  assert.deepEqual(mediaOf('drums', p.settings), ['m-a']);
+  assert.deepEqual(decodePreset(encodePreset(p)).samples, p.samples);
+});
+
+test('applying a preset: an instrument becomes what the track plays; a device joins the chain', () => {
+  const w = world();
+  const bass = FACTORY.find((p) => p.name === 'Bass');
+  applyPreset(w, 'r1', 2, bass);
+  let t = L.tracksOf(w, 'r1')[2];
+  assert.equal(t.instrumentKind, 'synth');
+  assert.equal(t.instrument.cutoff, bass.settings.cutoff);
+  assert.deepEqual(capture(t, 'synth', 'Again').settings, bass.settings, 'captured back the same');
+
+  applyPreset(w, 'r1', 2, FACTORY_KIT);
+  t = L.tracksOf(w, 'r1')[2];
+  assert.equal(t.instrumentKind, 'drums');
+  assert.equal(t.drums.pads[0].media, mediaId('kick'));
+  assert.equal(t.drums.pads[6].choke, 1);
+
+  const verb = makePreset('reverb', 'Hall', { size: 0.9 });
+  applyPreset(w, 'r1', 0, verb);
+  t = L.tracksOf(w, 'r1')[0];
+  assert.ok(t.chain.includes('reverb'));
+  assert.equal(t.reverb.on, true);
+  assert.equal(t.reverb.size, verb.settings.size);
+  assert.throws(() => capture(L.tracksOf(w, 'r1')[3], 'synth', 'x'), /no Synth/);
+});
+
+test('factory presets: the synth\'s four and more, and a kit of synthesized sounds', () => {
+  for (const n of ['Bass', 'Pad', 'Lead', 'Pluck']) assert.ok(FACTORY.some((p) => p.name === n), n);
+  for (const [, k] of KIT_PADS) assert.ok(SOUNDS[k], k);
+  const wav = soundWav('kick');
+  assert.equal(String.fromCharCode(...wav.slice(0, 4)), 'RIFF');
+  assert.equal(new DataView(wav.buffer).getUint32(24, true), 48000);
+  assert.deepEqual(soundWav('kick'), wav, 'the same bytes each time');
+  const k = SOUNDS.kick();
+  assert.ok(k.every((v) => Number.isFinite(v) && Math.abs(v) <= 0.91));
+  assert.ok(Math.max(...k.map(Math.abs)) > 0.5);
+});
