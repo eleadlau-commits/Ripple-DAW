@@ -85,7 +85,12 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
   const remember = (p, v, lanes, t = now()) => {
     const w = clock();
     history.push({ p, v, t, w, playing: !!playing(), lanes });
-    if (history.length > HISTORY || w - history[0].w > HISTORY_S) history = history.filter((e, i) => i > history.length - HISTORY && w - e.w <= HISTORY_S);
+    if (history.length > HISTORY || w - history[0].w > HISTORY_S) {
+      // Trimmed a quarter at a time when full (one at a time copied all 4,096 every other note).
+      let from = history.length > HISTORY ? history.length - (HISTORY * 3) / 4 : 0;
+      while (from < history.length && w - history[from].w > HISTORY_S) from++;
+      history = history.slice(from);
+    }
   };
   const nativeMidi = () => !!engine.nativeMidi?.();
 

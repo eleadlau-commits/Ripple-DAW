@@ -139,3 +139,25 @@ test('capture takes the last stretch played, stopped or running, once', () => {
   assert.equal(m.capture(), null);
   assert.equal(m.recordedEvents().length, 2);
 });
+
+test('Capture MIDI\'s memory stays cheap once it is full', () => {
+  // It keeps the last 4,096 note events: once full, trimming one at a time copied all of
+  // them on every other note.
+  const engine = { noteOn() {}, noteOff() {} };
+  let w = 0;
+  const m = createMidiInput({ engine, targets: () => [0], now: () => w, clock: () => w });
+  const t0 = performance.now();
+  for (let i = 0; i < 40_000; i++) {
+    w += 0.01;
+    m.message([0x90, 60 + (i % 12), 100]);
+    m.message([0x80, 60 + (i % 12), 0]);
+  }
+  const ms = performance.now() - t0;
+  assert.ok(ms < 150, `80,000 note events took ${ms.toFixed(0)} ms`);
+  assert.ok(m.history.length <= 4096 && m.history.length >= 3072, `${m.history.length} kept`);
+  assert.equal(m.history[m.history.length - 1].v, 0, 'the latest kept');
+  // Ten minutes at most.
+  w += 700;
+  m.message([0x90, 60, 100]);
+  assert.equal(m.history.length, 1);
+});

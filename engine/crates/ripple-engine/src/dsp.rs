@@ -185,42 +185,52 @@ pub fn balance(pan: f32) -> [f32; 2] {
     [(1.0 - p).min(1.0), (1.0 + p).min(1.0)]
 }
 
-/// Walks an envelope's points frame by frame, from any frame onwards, without searching
-/// again: `next` gives the value at each frame in turn.
-struct EnvWalk<'a> {
-    points: &'a [(u64, f32)],
-    i: usize,
+/// The straight piece of an envelope that frame `frame` is on, as `v0 + dv * (f - f0) / span`
+/// (`inv` = 1 / span; a flat piece has `dv` 0): what [`envelope_curve_at`] gives between two
+/// straight points, before the first point and after the last. Also the frame it holds until
+/// (the next point), or `u64::MAX`.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    f0: u64,
+    v0: f32,
+    dv: f32,
+    inv: f64,
+    until: u64,
 }
 
-impl<'a> EnvWalk<'a> {
-    fn new(points: &'a [(u64, f32)], frame: u64) -> Self {
-        Self {
-            points,
-            i: points.partition_point(|p| p.0 <= frame),
+impl Piece {
+    fn of(points: &[(u64, f32)], frame: u64) -> Piece {
+        let i = points.partition_point(|p| p.0 <= frame);
+        let flat = |v: f32, until: u64| Piece {
+            f0: frame,
+            v0: v,
+            dv: 0.0,
+            inv: 0.0,
+            until,
+        };
+        match (i.checked_sub(1).map(|j| points[j]), points.get(i)) {
+            (Some(a), Some(b)) => Piece {
+                f0: a.0,
+                v0: a.1,
+                dv: b.1 - a.1,
+                inv: 1.0 / (b.0 - a.0) as f64,
+                until: b.0,
+            },
+            (Some(a), None) => flat(a.1, u64::MAX),
+            (None, Some(b)) => flat(b.1, b.0),
+            (None, None) => flat(1.0, u64::MAX),
         }
     }
 
-    #[inline]
-    fn at(&mut self, frame: u64) -> f32 {
-        let p = self.points;
-        while self.i < p.len() && p[self.i].0 <= frame {
-            self.i += 1;
-        }
-        match (self.i.checked_sub(1).map(|j| p[j]), p.get(self.i)) {
-            (Some(a), Some(b)) => {
-                let t = (frame - a.0) as f64 / (b.0 - a.0) as f64;
-                a.1 + (b.1 - a.1) * t as f32
-            }
-            (Some(a), None) => a.1,
-            (None, Some(b)) => b.1,
-            (None, None) => 1.0,
-        }
+    fn at(&self, frame: u64) -> f32 {
+        self.v0 + self.dv * ((frame - self.f0) as f64 * self.inv) as f32
     }
 }
 
 /// [`mix_clip_at`] for a clip with a [`crate::ClipShape`]: its gain and pan envelopes and
 /// equal-power fades, a gain per frame (frames `a..b` of the timeline, the clip at `start`
-/// playing `len`).
+/// playing `len`). It goes in runs that one straight piece of each envelope covers, inside or
+/// outside the fades, so the frame loop has no searching and, between the fades, no branches.
 #[allow(clippy::too_many_arguments)]
 fn mix_shaped(
     clip: &Clip,
@@ -235,35 +245,66 @@ fn mix_shaped(
 ) {
     let src = &clip.sample;
     let (fade_in, fade_out) = (clip.fade_in as u64, clip.fade_out as u64);
-    let mut gain = shape
-        .gain
-        .as_ref()
-        .map(|e| EnvWalk::new(e.points(), a - start));
-    let mut pan = shape
-        .pan
-        .as_ref()
-        .map(|e| EnvWalk::new(e.points(), a - start));
-    for t in a..b {
-        let into = t - start;
-        let mut g = clip.gain;
-        if into < fade_in {
-            g *= fade_gain(into as f32 / fade_in as f32, shape.power_in);
+    // The fade-out covers the frames with fewer than `fade_out` left.
+    let out_from = if fade_out > 0 {
+        (len + 1).saturating_sub(fade_out)
+    } else {
+        u64::MAX
+    };
+    let gains = shape.gain.as_ref().map(|e| e.points());
+    let pans = shape.pan.as_ref().map(|e| e.points());
+    let (to, mut into) = (b - start, a - start);
+    while into < to {
+        let g_piece = gains.map(|p| Piece::of(p, into));
+        let p_piece = pans.map(|p| Piece::of(p, into));
+        let mut end = to;
+        for piece in g_piece.iter().chain(&p_piece) {
+            end = end.min(piece.until);
         }
-        let left_over = len - into;
-        if left_over < fade_out {
-            g *= fade_gain(left_over as f32 / fade_out as f32, shape.power_out);
+        let fading_in = into < fade_in;
+        if fading_in {
+            end = end.min(fade_in);
         }
-        if let Some(w) = gain.as_mut() {
-            g *= w.at(into).max(0.0);
+        if into < out_from {
+            end = end.min(out_from);
         }
-        let [bl, br] = match pan.as_mut() {
-            Some(w) => balance(w.at(into)),
-            None => [1.0, 1.0],
-        };
+        let fading_out = into >= out_from;
+        let o = (start + into - from) as usize;
         let s = (clip.offset + into) as usize;
-        let o = (t - from) as usize;
-        left[o] += src.left[s] * g * bl;
-        right[o] += src.right[s] * g * br;
+        let k = (end - into) as usize;
+        let (sl, sr) = (&src.left[s..s + k], &src.right[s..s + k]);
+        let (dl, dr) = (&mut left[o..o + k], &mut right[o..o + k]);
+        // Each piece as a start and a step a frame across the run (exact to well under 1e-6:
+        // the run is at most one piece long, the values about 1).
+        let line = |w: &Option<Piece>, flat: f32| match w {
+            Some(w) => (w.at(into), (w.dv as f64 * w.inv) as f32),
+            None => (flat, 0.0),
+        };
+        let ((g0, gs), (p0, ps)) = (line(&g_piece, 1.0), line(&p_piece, 0.0));
+        if fading_in || fading_out {
+            for i in 0..k {
+                let f = into + i as u64;
+                let mut g = clip.gain;
+                if fading_in {
+                    g *= fade_gain(f as f32 / fade_in as f32, shape.power_in);
+                }
+                if fading_out {
+                    g *= fade_gain((len - f) as f32 / fade_out as f32, shape.power_out);
+                }
+                g *= (g0 + gs * i as f32).max(0.0);
+                let [bl, br] = balance(p0 + ps * i as f32);
+                dl[i] += sl[i] * g * bl;
+                dr[i] += sr[i] * g * br;
+            }
+        } else {
+            for i in 0..k {
+                let g = clip.gain * (g0 + gs * i as f32).max(0.0);
+                let [bl, br] = balance(p0 + ps * i as f32);
+                dl[i] += sl[i] * g * bl;
+                dr[i] += sr[i] * g * br;
+            }
+        }
+        into = end;
     }
 }
 
@@ -945,9 +986,99 @@ impl Delay {
     }
 }
 
+/// Frames [`Declick`] bends a jump over (2 ms).
+pub const DECLICK: usize = 96;
+
+/// How much of a jump's step is still added back `k` frames after it: 1 at the jump, falling
+/// along a smoothstep to 0 at [`DECLICK`] (no corner at either end).
+pub fn declick_gain(k: usize) -> f32 {
+    if k >= DECLICK {
+        return 0.0;
+    }
+    let t = k as f32 / DECLICK as f32;
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Bends a track's clip audio over a jump in the playhead (a tempo change that keeps the beat
+/// moves the song under its clips): the step between the last frame heard before the jump and
+/// the first after it is added back and faded out over [`DECLICK`] frames, so the wave turns
+/// across instead of clicking. Costs one comparison a block when there is no jump.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Declick {
+    /// The last frame it let through, and the engine clock just after it.
+    last: [f32; 2],
+    at: u64,
+    /// The step being faded out, and the frames of the fade still to go.
+    step: [f32; 2],
+    left: usize,
+    armed: bool,
+}
+
+impl Declick {
+    /// The playhead jumps before the next block.
+    pub fn jump(&mut self) {
+        self.armed = true;
+    }
+
+    /// Runs on the block that starts at engine clock `clock`. Returns whether it added anything.
+    pub fn run(&mut self, clock: u64, left: &mut [f32], right: &mut [f32]) -> bool {
+        let n = left.len().min(right.len());
+        if n == 0 {
+            return false;
+        }
+        // Not heard in the block just before (it rested): it was silent.
+        if self.at != clock {
+            self.last = [0.0; 2];
+        }
+        if std::mem::take(&mut self.armed) {
+            self.step = [self.last[0] - left[0], self.last[1] - right[0]];
+            self.left = if self.step == [0.0; 2] { 0 } else { DECLICK };
+        }
+        let added = self.left > 0;
+        if added {
+            let m = n.min(self.left);
+            for i in 0..m {
+                let g = declick_gain(DECLICK - self.left + i);
+                left[i] += self.step[0] * g;
+                right[i] += self.step[1] * g;
+            }
+            self.left -= m;
+        }
+        self.last = [left[n - 1], right[n - 1]];
+        self.at = clock + n as u64;
+        added
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{curve_shape, envelope_at, envelope_curve_at};
+
+    #[test]
+    fn a_jump_bends_over_and_nothing_else_changes() {
+        use super::{declick_gain, Declick, DECLICK};
+        assert_eq!(declick_gain(0), 1.0);
+        assert_eq!(declick_gain(DECLICK), 0.0);
+        assert!((1..DECLICK).all(|k| declick_gain(k) < declick_gain(k - 1)));
+        let mut d = Declick::default();
+        let (mut l, mut r) = (vec![0.5f32; 64], vec![-0.5f32; 64]);
+        assert!(!d.run(0, &mut l, &mut r), "no jump: untouched");
+        assert_eq!(l, vec![0.5; 64]);
+        // The playhead jumps to where the wave is at -0.5: it starts from 0.5 and bends down.
+        d.jump();
+        let (mut l, mut r) = (vec![-0.5f32; 64], vec![0.5f32; 64]);
+        assert!(d.run(64, &mut l, &mut r));
+        assert_eq!((l[0], r[0]), (0.5, -0.5));
+        assert!(l.windows(2).all(|w| (w[1] - w[0]).abs() < 0.02), "no step");
+        let (mut l2, mut r2) = (vec![-0.5f32; 64], vec![0.5f32; 64]);
+        assert!(d.run(128, &mut l2, &mut r2));
+        assert_eq!(l2[DECLICK - 64..], vec![-0.5; 128 - DECLICK]);
+        // After a block it sat out, the frame before counts as silence.
+        d.jump();
+        let (mut l, mut r) = (vec![0.25f32; 8], vec![0.0f32; 8]);
+        d.run(1000, &mut l, &mut r);
+        assert_eq!(l[0], 0.0);
+    }
 
     #[test]
     fn a_curve_bends_a_segment_and_keeps_its_ends() {

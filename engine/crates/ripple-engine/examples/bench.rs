@@ -169,6 +169,16 @@ fn main() {
             print(bench::run_engine_follow_chain(tracks, block, blocks));
         }
     }
+    println!("tracks of two clips each (128 clips at 64 tracks), plain, then each with a clip envelope (equal-power fades, gain and pan points every 100 ms):");
+    for &block in &[32, 128] {
+        print(bench::run_shaped_clips(64, block, 2000, false));
+        print(bench::run_shaped_clips(64, block, 2000, true));
+    }
+    println!("tracks with EQ and a send, then with a stem tap on every track and return (stems in one pass):");
+    for &block in &[32, 128] {
+        print(bench::run_taps(64, block, 2000, false));
+        print(bench::run_taps(64, block, 2000, true));
+    }
 }
 
 fn print(r: bench::Report) {

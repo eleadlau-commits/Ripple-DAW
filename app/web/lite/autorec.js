@@ -19,6 +19,20 @@ const HOLD_MS = 400; // a move with no let-go (a controller) ends after this pau
 const STALE_MS = 4000; // a held gesture nothing ended (a lost pointer) ends after this
 const LOOP_BACK_S = 0.05; // the playhead went back this far: the loop came round
 
+// A pass's points so far, thinned for drawing it as it is written: all but the last stretch
+// are thinned once, a piece at a time, and kept in `cache` ({ upto, pts }), so each frame's
+// preview of a long pass costs what a short one does (the whole pass is thinned again when it is
+// written). Returns points to hand to writeAutomation in place of `pts`.
+const PIECE = 512;
+export function thinnedSoFar(cache, pts, key) {
+  while (pts.length - cache.upto > 2 * PIECE) {
+    const th = L.thinPoints(pts.slice(cache.upto, cache.upto + PIECE + 1), key);
+    cache.pts.push(...(cache.pts.length ? th.slice(1) : th));
+    cache.upto += PIECE;
+  }
+  return cache.pts.length ? [...cache.pts, ...pts.slice(cache.upto + 1)] : pts;
+}
+
 export function createAutoRec({ song, engine, writing, now, onChange = () => {} }) {
   const touches = new Map(); // `${lane}|${key}` → { lane, key, base, before, t0, pts, timer, held }
   const overrides = new Set(); // `${lane}|${key}`
@@ -127,7 +141,8 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {} 
   function preview(lane, key) {
     const tc = touches.get(id(lane, key));
     if (!tc || !tc.pts.length) return null;
-    return L.writeAutomation(tc.base, tc.pts, key, tc.t0, Math.max(tc.last, now()), tc.before);
+    tc.thin ||= { upto: 0, pts: [] };
+    return L.writeAutomation(tc.base, thinnedSoFar(tc.thin, tc.pts, key), key, tc.t0, Math.max(tc.last, now()), tc.before);
   }
 
   // A control named by its MIDI-mapping target ('track:<lane>:<key>'), for knobs (knob.js).

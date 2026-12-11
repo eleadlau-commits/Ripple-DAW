@@ -694,10 +694,12 @@ impl WavetableSettings {
 /// Coefficients for one filter over one control stretch.
 #[derive(Debug, Clone, Copy, Default)]
 struct FilterCoefs {
+    #[cfg_attr(not(test), allow(dead_code))]
     kind: FilterTypeCode,
     /// SVF: a1, a2, a3 and the damping k. Ladder: G (the one-pole gain), G^2..G^4 folded into
     /// the solve, 1 / (1 + g), and the feedback k.
     a: [f32; 8],
+    #[cfg_attr(not(test), allow(dead_code))]
     drive: f32,
 }
 
@@ -795,6 +797,19 @@ pub fn soft(x: f32) -> f32 {
     x - (4.0 / 27.0) * x * x * x
 }
 
+impl FilterTypeCode {
+    fn of(kind: FilterType) -> FilterTypeCode {
+        match kind {
+            FilterType::Off => FilterTypeCode::Off,
+            FilterType::Ladder => FilterTypeCode::Ladder,
+            FilterType::LowPass => FilterTypeCode::Svf(0),
+            FilterType::HighPass => FilterTypeCode::Svf(1),
+            FilterType::BandPass => FilterTypeCode::Svf(2),
+            FilterType::Notch => FilterTypeCode::Svf(3),
+        }
+    }
+}
+
 impl FilterCoefs {
     fn of(kind: FilterType, cutoff: f32, resonance: f32, drive: f32) -> FilterCoefs {
         match kind {
@@ -818,6 +833,7 @@ impl FilterCoefs {
     }
 
     /// Filters a stretch in place (the kind chosen once, outside the loop).
+    #[cfg(test)]
     fn run(&self, s: &mut [f32; 4], buf: &mut [f32]) {
         let d = self.drive;
         match self.kind {
@@ -863,6 +879,12 @@ struct Voice {
     fs: [[[f32; 4]; 2]; 2],
     noise: u32,
     random: f32,
+    /// The last stretch's pitch offset (semitones) per oscillator and its ratio.
+    pitch_key: [f32; 2],
+    pitch_ratio: [f32; 2],
+    /// The last stretch's (octaves, resonance) per filter and the coefficients they gave.
+    filter_key: [[f32; 2]; 2],
+    filter_a: [[f32; 8]; 2],
 }
 
 impl Voice {
@@ -878,6 +900,10 @@ impl Voice {
         fs: [[[0.0; 4]; 2]; 2],
         noise: 1,
         random: 0.0,
+        pitch_key: [f32::NAN; 2],
+        pitch_ratio: [1.0; 2],
+        filter_key: [[f32::NAN; 2]; 2],
+        filter_a: [[0.0; 8]; 2],
     };
 
     fn active(&self) -> bool {
@@ -963,6 +989,7 @@ fn phase_step(dt: f32) -> u32 {
 }
 
 /// A table level at fixed-point phase `p`, read between its two nearest samples.
+#[cfg(test)]
 #[inline(always)]
 fn read(t: &[f32; STRIDE], p: u32) -> f32 {
     let a = (p >> 21) as usize & (TABLE - 1);
@@ -1004,6 +1031,11 @@ pub struct WavetableSynth {
     lfos: Lfos,
     /// The LFOs' values for each control stretch of the run being rendered.
     lfo_run: [[f32; 2]; MAX_RUN / CONTROL + 1],
+    /// Each filter's input gain, and the sub's pitch ratio (from oscillator A's semitones).
+    drive: [f32; 2],
+    sub_ratio: f32,
+    /// Room for the voices on their way through the filters.
+    batch: Batch,
 }
 
 impl Default for WavetableSynth {
@@ -1040,6 +1072,9 @@ impl WavetableSynth {
                 ..Default::default()
             },
             lfo_run: [[0.0; 2]; MAX_RUN / CONTROL + 1],
+            drive: [1.0; 2],
+            sub_ratio: 1.0,
+            batch: Batch::new(),
         };
         w.set(&WavetableSettings::default());
         w
@@ -1062,6 +1097,12 @@ impl WavetableSynth {
             *slow = control_rates(r);
         }
         self.gain = crate::fx::db_to_gain(s.gain_db);
+        self.drive = s.filter.map(|f| crate::fx::db_to_gain(f.drive_db));
+        self.sub_ratio = crate::dsp::semitone_ratio(s.osc[0].semis);
+        // The filters' coefficients come from these settings too: work them out afresh.
+        for v in self.voices.iter_mut() {
+            v.filter_key = [[f32::NAN; 2]; 2];
+        }
         self.stereo = false;
         for (o, os) in s.osc.iter().enumerate() {
             let n = os.unison.clamp(1, UNISON as u32) as usize;
@@ -1232,8 +1273,262 @@ impl WavetableSynth {
         }
     }
 
-    /// Renders a run of at most [`MAX_RUN`] frames, every pitch times `ratio`.
+    /// Renders a run of at most [`MAX_RUN`] frames, every pitch times `ratio`. Stretch by
+    /// stretch, the voices go through the filters in batches of [`LANES`] voice-channels side
+    /// by side (see [`Batch`]); voice by voice, the sound is what one voice alone would make.
     fn run(&mut self, left: &mut [f32], right: &mut [f32], ratio: f32) -> bool {
+        let n = left.len();
+        if !self.voices.iter().any(Voice::active) {
+            self.advance_lfos(n);
+            return false;
+        }
+        self.advance_lfos(n);
+        let codes = self.s.filter.map(|f| FilterTypeCode::of(f.kind));
+        let (wheel, pressure) = (self.controls.modulation, self.pressure);
+        let mut i = 0;
+        let mut c = 0;
+        while i < n {
+            let end = (i + CONTROL).min(n);
+            let lfo = self.lfo_run[c];
+            let (l, r) = (&mut left[i..end], &mut right[i..end]);
+            for vi in 0..self.voices.len() {
+                let v = &self.voices[vi];
+                if !v.active() {
+                    continue;
+                }
+                let m = mod_sums(&self.s, v, lfo, wheel, pressure);
+                let stereo = self.stereo || m[ModDest::Pan as usize] != 0.0;
+                if self.batch.lanes + 1 + stereo as usize > LANES {
+                    self.flush(codes, l, r);
+                }
+                self.prepare(vi, &m, ratio, stereo, end - i);
+            }
+            self.flush(codes, l, r);
+            i = end;
+            c += 1;
+        }
+        for v in self.voices.iter_mut() {
+            if v.fs.iter().flatten().flatten().any(|x| !x.is_finite()) {
+                *v = Voice::IDLE;
+            }
+        }
+        true
+    }
+
+    /// Voice `vi`'s oscillators for one control stretch of `n` frames into the batch's next
+    /// lane (two lanes in stereo), with its filter coefficients, filter states and gains; steps
+    /// envelopes 2 and 3.
+    fn prepare(&mut self, vi: usize, m: &ModSums, ratio: f32, stereo: bool, n: usize) {
+        let s = &self.s;
+        let batch = &mut self.batch;
+        let mut bl = [0.0f32; CONTROL];
+        let mut br = [0.0f32; CONTROL];
+        let v = &mut self.voices[vi];
+        let note = v.note as f32;
+        let base = note_hz(note) * ratio / FS;
+        // The oscillators.
+        for o in 0..2 {
+            let os = &s.osc[o];
+            let level = (1.0 + m[ModDest::LevelA as usize + o]).max(0.0);
+            let Some(table) = self.tables[o].as_deref() else {
+                continue;
+            };
+            if !os.on || os.level <= 0.0 || level <= 0.0 {
+                continue;
+            }
+            let semis = os.semis
+                + os.cents / 100.0
+                + m[ModDest::PitchA as usize + o] * 12.0
+                + m[ModDest::Pitch as usize] * 12.0;
+            // The same pitch as the last stretch (no pitch modulation): no exp again.
+            if semis.to_bits() != v.pitch_key[o].to_bits() {
+                v.pitch_key[o] = semis;
+                v.pitch_ratio[o] = crate::dsp::semitone_ratio(semis);
+            }
+            let dt = base * v.pitch_ratio[o];
+            let units = os.unison.clamp(1, UNISON as u32) as usize;
+            // The richest level the highest unison voice may read.
+            let k = level_for(dt * self.ratio[o][units - 1].max(1.0));
+            let pos = (os.position + m[ModDest::PosA as usize + o]).clamp(0.0, 1.0);
+            let fpos = pos * (table.frames() - 1) as f32;
+            let f0 = fpos as usize;
+            let f1 = (f0 + 1).min(table.frames() - 1);
+            let fx = fpos - f0 as f32;
+            let ta: &[f32; STRIDE] = table.level(f0, k).try_into().expect("a level");
+            let tb: &[f32; STRIDE] = table.level(f1, k).try_into().expect("a level");
+            for u in 0..units {
+                let d = dt * self.ratio[o][u];
+                let [gl, gr] = self.gains[o][u];
+                let (gl, gr) = (gl * level, gr * level);
+                let inc = phase_step(d);
+                let (p, g) = (v.phase[o][u], [gl, gr]);
+                let (bl, br) = (&mut bl, &mut br);
+                v.phase[o][u] = match (fx == 0.0, stereo) {
+                    (true, true) => osc::<false, true>(ta, tb, fx, p, inc, g, n, bl, br),
+                    (true, false) => osc::<false, false>(ta, tb, fx, p, inc, g, n, bl, br),
+                    (false, true) => osc::<true, true>(ta, tb, fx, p, inc, g, n, bl, br),
+                    (false, false) => osc::<true, false>(ta, tb, fx, p, inc, g, n, bl, br),
+                };
+            }
+        }
+        // The sub and the noise sit in the centre.
+        if s.sub > 0.0 || s.noise > 0.0 {
+            let inc = phase_step(base * 0.5 * self.sub_ratio);
+            let (sub, noise) = (s.sub * 0.7, s.noise * 0.5);
+            let mut y = [0.0f32; CONTROL];
+            if sub > 0.0 {
+                for (j, y) in y.iter_mut().enumerate() {
+                    *y = fast_sine(v.sub.wrapping_add(inc.wrapping_mul(j as u32))) * sub;
+                }
+                v.sub = v.sub.wrapping_add(inc.wrapping_mul(n as u32));
+            }
+            if noise > 0.0 {
+                for y in y[..n].iter_mut() {
+                    *y += bipolar(xorshift(&mut v.noise)) * noise;
+                }
+            }
+            for j in 0..CONTROL {
+                let y = y[j] * std::f32::consts::FRAC_1_SQRT_2;
+                bl[j] += y;
+                br[j] += y;
+            }
+        }
+        // Centred, one channel goes through the filters (the oscillators summed into `bl`).
+        let lane = batch.lanes;
+        for j in 0..n {
+            batch.x[j][lane] = bl[j];
+        }
+        if stereo {
+            for j in 0..n {
+                batch.x[j][lane + 1] = br[j];
+            }
+        }
+        // The filters' coefficients: worked out again only when what sets them moved.
+        let env2 = v.env[1].level;
+        for f in 0..2 {
+            let fset = &s.filter[f];
+            if fset.kind == FilterType::Off {
+                continue;
+            }
+            let oct = fset.env * env2
+                + fset.key * (note - 60.0) / 12.0
+                + m[ModDest::Cutoff1 as usize + f] * 6.0;
+            let res = (fset.resonance + m[ModDest::Res1 as usize + f]).clamp(0.0, 1.0);
+            let key = [oct, res];
+            if key.map(f32::to_bits) != v.filter_key[f].map(f32::to_bits) {
+                v.filter_key[f] = key;
+                let cutoff = fset.cutoff * 2f32.powf(oct.clamp(-12.0, 12.0));
+                v.filter_a[f] = FilterCoefs::of(fset.kind, cutoff, res, 1.0).a;
+            }
+            for ch in 0..1 + stereo as usize {
+                for (k, a) in batch.a[f].iter_mut().enumerate() {
+                    a[lane + ch] = v.filter_a[f][k];
+                }
+                for (k, st) in batch.st[f].iter_mut().enumerate() {
+                    st[lane + ch] = v.fs[f][ch][k];
+                }
+            }
+        }
+        // The amplitude: envelope 1, velocity, volume and pan.
+        let vel = 1.0 - s.velocity.clamp(0.0, 1.0) * (1.0 - v.velocity);
+        let volume = (1.0 + m[ModDest::Volume as usize]).max(0.0) * self.gain * vel;
+        let gains = if stereo {
+            let pan = m[ModDest::Pan as usize].clamp(-1.0, 1.0);
+            let [a, b] = crate::pan_gains(std::f32::consts::SQRT_2, pan);
+            [a * volume, b * volume]
+        } else {
+            [volume, volume]
+        };
+        // Envelopes 2 and 3 only feed the filters and the matrix: one step per stretch.
+        v.env[1].next(&self.slow[0]);
+        v.env[2].next(&self.slow[1]);
+        let at = batch.count;
+        batch.voice[at] = vi;
+        batch.lane[at] = lane;
+        batch.stereo[at] = stereo;
+        batch.gains[at] = gains;
+        batch.count += 1;
+        batch.lanes += 1 + stereo as usize;
+    }
+
+    /// Runs the batch's lanes through the filters, hands each voice its filter states back and
+    /// adds the voices (in order) into `left` and `right` through envelope 1; empties the batch.
+    fn flush(&mut self, codes: [FilterTypeCode; 2], left: &mut [f32], right: &mut [f32]) {
+        let batch = &mut self.batch;
+        if batch.count == 0 {
+            return;
+        }
+        let n = left.len();
+        // Lanes nobody took: silent and at rest (whatever coefficients they hold).
+        for l in batch.lanes..LANES {
+            for x in batch.x[..n].iter_mut() {
+                x[l] = 0.0;
+            }
+            for st in batch.st.iter_mut().flatten() {
+                st[l] = 0.0;
+            }
+            for a in batch.a.iter_mut().flatten() {
+                a[l] = 0.0;
+            }
+        }
+        run_filters(
+            codes,
+            self.s.parallel,
+            self.drive,
+            &mut batch.st,
+            &batch.a,
+            &mut batch.x[..n],
+        );
+        let rates = self.rates[0];
+        for b in 0..batch.count {
+            let v = &mut self.voices[batch.voice[b]];
+            let (lane, stereo) = (batch.lane[b], batch.stereo[b]);
+            for f in 0..2 {
+                if codes[f] == FilterTypeCode::Off {
+                    continue;
+                }
+                // Flushed below 1e-20: a voice whose oscillators fall silent (a level, a
+                // position or a table changed while it is held) would otherwise ring down into
+                // denormals, many times slower where nothing flushes them (WebAssembly).
+                for ch in 0..1 + stereo as usize {
+                    for (k, st) in batch.st[f].iter().enumerate() {
+                        let x = st[lane + ch];
+                        v.fs[f][ch][k] = if x.abs() < 1e-20 { 0.0 } else { x };
+                    }
+                }
+            }
+            let [pl, pr] = batch.gains[b];
+            let rl = lane + stereo as usize;
+            let x = &batch.x;
+            if v.env[0].stage == Stage::Sustain {
+                // Held: envelope 1 sits at the sustain level the whole stretch.
+                let a = rates.sustain;
+                v.env[0].level = a;
+                for j in 0..n {
+                    left[j] += x[j][lane] * a * pl;
+                    right[j] += x[j][rl] * a * pr;
+                }
+            } else {
+                for j in 0..n {
+                    let a = v.env[0].next(&rates);
+                    left[j] += x[j][lane] * a * pl;
+                    right[j] += x[j][rl] * a * pr;
+                    if !v.active() {
+                        break;
+                    }
+                }
+            }
+        }
+        batch.lanes = 0;
+        batch.count = 0;
+    }
+}
+
+#[cfg(test)]
+impl WavetableSynth {
+    /// The voice loop as it was before the batched one (M16): one voice at a time, every
+    /// coefficient worked out afresh. Kept to check the batched loop sounds the same.
+    fn run_reference(&mut self, left: &mut [f32], right: &mut [f32], ratio: f32) -> bool {
         let n = left.len();
         self.advance_lfos(n);
         let mut any = false;
@@ -1251,7 +1546,13 @@ impl WavetableSynth {
                 let lfo = self.lfo_run[c];
                 let v = &self.voices[vi];
                 let m = mod_sums(&s, v, lfo, wheel, pressure);
-                let done = self.render_chunk(vi, &m, ratio, &mut left[i..end], &mut right[i..end]);
+                let done = self.render_chunk_reference(
+                    vi,
+                    &m,
+                    ratio,
+                    &mut left[i..end],
+                    &mut right[i..end],
+                );
                 if done {
                     break;
                 }
@@ -1267,7 +1568,7 @@ impl WavetableSynth {
     }
 
     /// Adds one control stretch of voice `vi`; true once the voice has fallen silent.
-    fn render_chunk(
+    fn render_chunk_reference(
         &mut self,
         vi: usize,
         m: &ModSums,
@@ -1415,6 +1716,245 @@ impl WavetableSynth {
         }
         false
     }
+
+    /// [`WavetableSynth::process`] through [`WavetableSynth::run_reference`].
+    fn process_reference(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        let mut any = false;
+        for (l, r) in left.chunks_mut(MAX_RUN).zip(right.chunks_mut(MAX_RUN)) {
+            if self.controls.still() {
+                any |= self.run_reference(l, r, 1.0);
+                continue;
+            }
+            let step = if self.controls.modulation > 0.0 {
+                SWAY
+            } else {
+                l.len().max(1)
+            };
+            for (a, b) in l.chunks_mut(step).zip(r.chunks_mut(step)) {
+                let ratio = self.controls.ratio(a.len());
+                any |= self.run_reference(a, b, ratio);
+            }
+        }
+        any
+    }
+}
+
+/// Voice-channels whose filters run side by side. A filter's recursion is serial in time, so
+/// one voice alone keeps the core waiting on each step's result; eight at once keep it busy,
+/// and the lanes are plain arrays the compiler turns into SIMD.
+const LANES: usize = 8;
+
+type Lanes = [f32; LANES];
+
+/// One control stretch of up to [`LANES`] voice-channels on their way through the filters.
+#[derive(Debug, Clone)]
+struct Batch {
+    /// Lanes taken, and voices in the batch.
+    lanes: usize,
+    count: usize,
+    /// Each voice: its index, its first lane, whether it takes two, its output gains.
+    voice: [usize; LANES],
+    lane: [usize; LANES],
+    stereo: [bool; LANES],
+    gains: [[f32; 2]; LANES],
+    /// The signal, frame by frame and lane by lane.
+    x: [Lanes; CONTROL],
+    /// Each filter's states and coefficients, lane by lane.
+    st: [[Lanes; 4]; 2],
+    a: [[Lanes; 6]; 2],
+}
+
+impl Batch {
+    fn new() -> Self {
+        Self {
+            lanes: 0,
+            count: 0,
+            voice: [0; LANES],
+            lane: [0; LANES],
+            stereo: [false; LANES],
+            gains: [[0.0; 2]; LANES],
+            x: [[0.0; LANES]; CONTROL],
+            st: [[[0.0; LANES]; 4]; 2],
+            a: [[[0.0; LANES]; 6]; 2],
+        }
+    }
+}
+
+/// One oscillator's unison voice over a stretch (all `CONTROL` frames: a fixed count runs
+/// faster; past `n` they are thrown away), added into `bl` (and `br` in stereo; in mono
+/// `bl` takes the mean of the two gains): on one frame of a table (`tb` unused), or `fx` of
+/// the way from frame `ta` to frame `tb` (one phase worked out for both). Returns the phase
+/// after `n` frames.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn osc<const MORPH: bool, const STEREO: bool>(
+    ta: &[f32; STRIDE],
+    tb: &[f32; STRIDE],
+    fx: f32,
+    p: u32,
+    inc: u32,
+    [gl, gr]: [f32; 2],
+    n: usize,
+    bl: &mut [f32; CONTROL],
+    br: &mut [f32; CONTROL],
+) -> u32 {
+    let mut y = [0.0f32; CONTROL];
+    let mut q = p;
+    for y in y.iter_mut() {
+        let i = (q >> 21) as usize & (TABLE - 1);
+        let f = (q & 0x1f_ffff) as i32 as f32 * (1.0 / 2_097_152.0);
+        let a = ta[i] + (ta[i + 1] - ta[i]) * f;
+        *y = if MORPH {
+            let b = tb[i] + (tb[i + 1] - tb[i]) * f;
+            a + (b - a) * fx
+        } else {
+            a
+        };
+        q = q.wrapping_add(inc);
+    }
+    if STEREO {
+        for j in 0..CONTROL {
+            bl[j] += y[j] * gl;
+            br[j] += y[j] * gr;
+        }
+    } else {
+        let g = 0.5 * (gl + gr);
+        for j in 0..CONTROL {
+            bl[j] += y[j] * g;
+        }
+    }
+    p.wrapping_add(inc.wrapping_mul(n as u32))
+}
+
+/// A filter kind as a number for the batched kernels: 0 off, 1-4 the state-variable filter's
+/// low, high, band and notch outputs, 5 the ladder.
+fn kernel_code(code: FilterTypeCode) -> u8 {
+    match code {
+        FilterTypeCode::Off => 0,
+        FilterTypeCode::Svf(m) => 1 + m.min(3),
+        FilterTypeCode::Ladder => 5,
+    }
+}
+
+/// Both filters over a stretch of lanes (in series, or side by side and averaged), each lane
+/// with its own coefficients `a` (as [`svf_coefs`] / [`ladder_coefs`] give them) and states,
+/// each filter after its gain `drive`. Every lane gets exactly what [`svf_tick`] and
+/// [`ladder_tick`] would give it. The two filters run in one loop, so the second one's
+/// recursion overlaps the first's instead of waiting for the whole stretch.
+fn run_filters(
+    codes: [FilterTypeCode; 2],
+    parallel: bool,
+    drive: [f32; 2],
+    st: &mut [[Lanes; 4]; 2],
+    a: &[[Lanes; 6]; 2],
+    x: &mut [Lanes],
+) {
+    match kernel_code(codes[0]) {
+        0 => filters_with::<0>(codes[1], parallel, drive, st, a, x),
+        1 => filters_with::<1>(codes[1], parallel, drive, st, a, x),
+        2 => filters_with::<2>(codes[1], parallel, drive, st, a, x),
+        3 => filters_with::<3>(codes[1], parallel, drive, st, a, x),
+        4 => filters_with::<4>(codes[1], parallel, drive, st, a, x),
+        _ => filters_with::<5>(codes[1], parallel, drive, st, a, x),
+    }
+}
+
+#[inline(always)]
+fn filters_with<const A: u8>(
+    second: FilterTypeCode,
+    parallel: bool,
+    drive: [f32; 2],
+    st: &mut [[Lanes; 4]; 2],
+    a: &[[Lanes; 6]; 2],
+    x: &mut [Lanes],
+) {
+    match (kernel_code(second), parallel) {
+        (0, false) => filters::<A, 0, false>(drive, st, a, x),
+        (1, false) => filters::<A, 1, false>(drive, st, a, x),
+        (2, false) => filters::<A, 2, false>(drive, st, a, x),
+        (3, false) => filters::<A, 3, false>(drive, st, a, x),
+        (4, false) => filters::<A, 4, false>(drive, st, a, x),
+        (_, false) => filters::<A, 5, false>(drive, st, a, x),
+        (0, true) => filters::<A, 0, true>(drive, st, a, x),
+        (1, true) => filters::<A, 1, true>(drive, st, a, x),
+        (2, true) => filters::<A, 2, true>(drive, st, a, x),
+        (3, true) => filters::<A, 3, true>(drive, st, a, x),
+        (4, true) => filters::<A, 4, true>(drive, st, a, x),
+        (_, true) => filters::<A, 5, true>(drive, st, a, x),
+    }
+}
+
+#[inline(always)]
+fn filters<const A: u8, const B: u8, const PARALLEL: bool>(
+    drive: [f32; 2],
+    st: &mut [[Lanes; 4]; 2],
+    a: &[[Lanes; 6]; 2],
+    x: &mut [Lanes],
+) {
+    let [mut s1, mut s2] = *st;
+    for xs in x.iter_mut() {
+        if PARALLEL {
+            let mut other = *xs;
+            step::<A>(xs, &mut s1, &a[0], drive[0]);
+            step::<B>(&mut other, &mut s2, &a[1], drive[1]);
+            for l in 0..LANES {
+                xs[l] = 0.5 * (xs[l] + other[l]);
+            }
+        } else {
+            step::<A>(xs, &mut s1, &a[0], drive[0]);
+            step::<B>(xs, &mut s2, &a[1], drive[1]);
+        }
+    }
+    *st = [s1, s2];
+}
+
+/// One frame of filter kind `K` (as [`kernel_code`]) on every lane.
+#[inline(always)]
+fn step<const K: u8>(xs: &mut Lanes, s: &mut [Lanes; 4], a: &[Lanes; 6], d: f32) {
+    match K {
+        0 => {}
+        5 => {
+            for l in 0..LANES {
+                let big = a[0][l];
+                let u = a[5][l] * soft(xs[l] * d)
+                    - ((a[1][l] * s[0][l] + a[2][l] * s[1][l])
+                        + (a[3][l] * s[2][l] + a[4][l] * s[3][l]));
+                let keep = 1.0 - big;
+                let held = [
+                    s[0][l] * keep,
+                    s[1][l] * keep,
+                    s[2][l] * keep,
+                    s[3][l] * keep,
+                ];
+                let y1 = big * u + held[0];
+                let y2 = big * y1 + held[1];
+                let y3 = big * y2 + held[2];
+                let y4 = big * y3 + held[3];
+                s[0][l] = 2.0 * y1 - s[0][l];
+                s[1][l] = 2.0 * y2 - s[1][l];
+                s[2][l] = 2.0 * y3 - s[2][l];
+                s[3][l] = 2.0 * y4 - s[3][l];
+                xs[l] = y4;
+            }
+        }
+        _ => {
+            for l in 0..LANES {
+                let x = xs[l] * d;
+                let (s1, s2) = (s[0][l], s[1][l]);
+                let v3 = x - s2;
+                let v1 = a[0][l] * s1 + a[1][l] * v3;
+                let v2 = s2 + a[1][l] * s1 + a[2][l] * v3;
+                s[0][l] = 2.0 * v1 - s1;
+                s[1][l] = 2.0 * v2 - s2;
+                xs[l] = match K {
+                    1 => v2,
+                    2 => x - a[3][l] * v1 - v2,
+                    3 => v1,
+                    _ => x - a[3][l] * v1,
+                };
+            }
+        }
+    }
 }
 
 /// What the matrix adds to each destination for voice `v`, at the start of a control stretch.
@@ -1484,6 +2024,172 @@ mod tests {
         s.filter[1].kind = FilterType::Off;
         s.velocity = 0.0;
         s
+    }
+
+    /// The bench's patch (two oscillators, sub, ladder into band-pass, LFO and envelope
+    /// modulation), with `unison` voices on each oscillator.
+    fn busy(unison: u32) -> WavetableSettings {
+        let mut s = WavetableSettings::default();
+        s.osc[1].on = true;
+        s.osc[1].semis = 7.0;
+        for o in s.osc.iter_mut() {
+            o.unison = unison;
+            o.spread = 0.6;
+        }
+        s.sub = 0.3;
+        s.filter[0].kind = FilterType::Ladder;
+        s.filter[0].resonance = 0.5;
+        s.filter[1].kind = FilterType::BandPass;
+        s.mods[0] = ModSlot {
+            source: ModSource::Lfo1,
+            dest: ModDest::PosA,
+            amount: 0.4,
+        };
+        s.mods[1] = ModSlot {
+            source: ModSource::Env3,
+            dest: ModDest::PosB,
+            amount: 0.5,
+        };
+        s.mods[2] = ModSlot {
+            source: ModSource::Lfo2,
+            dest: ModDest::Cutoff1,
+            amount: 0.2,
+        };
+        s
+    }
+
+    #[test]
+    fn the_batched_voice_loop_sounds_like_the_voice_by_voice_one() {
+        // Every path through the batched loop: mono and stereo voices (unison spread, and a
+        // pan the matrix moves voice by voice), series and parallel filters of every kind,
+        // pitch modulation, noise, the mod wheel's vibrato and a bend, odd block lengths,
+        // notes ending (release, idle mid-stretch) and settings changed mid-note.
+        let mut cases = vec![busy(1), busy(4), busy(8)];
+        let mut s = busy(2);
+        s.parallel = true;
+        s.filter[0].kind = FilterType::Notch;
+        s.filter[1].kind = FilterType::HighPass;
+        s.noise = 0.2;
+        s.mods[3] = ModSlot {
+            source: ModSource::Random,
+            dest: ModDest::Pan,
+            amount: 0.8,
+        };
+        s.mods[4] = ModSlot {
+            source: ModSource::Lfo1,
+            dest: ModDest::Pitch,
+            amount: 0.1,
+        };
+        s.mods[5] = ModSlot {
+            source: ModSource::Env2,
+            dest: ModDest::Res2,
+            amount: 0.3,
+        };
+        cases.push(s);
+        let mut s = busy(1);
+        s.filter[0].kind = FilterType::LowPass;
+        s.filter[1].kind = FilterType::Off;
+        s.filter[0].drive_db = 9.0;
+        s.filter[0].key = 1.0;
+        s.osc[0].pan = -0.4;
+        s.mods[6] = ModSlot {
+            source: ModSource::Velocity,
+            dest: ModDest::Volume,
+            amount: -0.5,
+        };
+        cases.push(s);
+        let mut s = busy(3);
+        s.parallel = true;
+        s.filter[1].kind = FilterType::Ladder;
+        s.env[0].release_ms = 5.0;
+        cases.push(s);
+        for (ci, settings) in cases.iter().enumerate() {
+            for voices in [3usize, 16] {
+                let mut a = WavetableSynth::new(voices);
+                a.set(settings);
+                a.set_table(1, Wavetable::shared(2));
+                let mut b = a.clone();
+                let mut peak = 0.0f32;
+                let mut worst = 0.0f32;
+                let blocks = [128usize, 37, 100, 1, 64, 256, 128];
+                for step in 0..240 {
+                    for w in [&mut a, &mut b] {
+                        match step {
+                            0 => (0..10).for_each(|i| w.note_on(36 + i * 5, 0.3 + 0.07 * i as f32)),
+                            40 => w.control(crate::EventKind::Cc, 1, 0.6),
+                            60 => w.control(crate::EventKind::Bend, 0, -0.3),
+                            80 => (0..5).for_each(|i| w.note_off(36 + i * 5)),
+                            100 => {
+                                let mut t = *settings;
+                                t.filter[0].cutoff *= 0.5;
+                                t.osc[0].position = 0.9;
+                                w.set(&t);
+                            }
+                            150 => w.release_all(),
+                            _ => {}
+                        }
+                    }
+                    let len = blocks[step % blocks.len()];
+                    let (mut al, mut ar) = (vec![0.0f32; len], vec![0.0f32; len]);
+                    let (mut bl, mut br) = (al.clone(), ar.clone());
+                    assert_eq!(
+                        a.process(&mut al, &mut ar),
+                        b.process_reference(&mut bl, &mut br)
+                    );
+                    for (x, y) in al.iter().chain(&ar).zip(bl.iter().chain(&br)) {
+                        peak = peak.max(y.abs());
+                        worst = worst.max((x - y).abs());
+                    }
+                }
+                assert!(peak > 0.05, "case {ci}: silent ({peak})");
+                assert!(
+                    worst <= 1e-6 * peak,
+                    "case {ci}, {voices} voices: {worst} against a peak of {peak}"
+                );
+                assert_eq!(a.active(), b.active());
+            }
+        }
+    }
+
+    #[test]
+    fn a_voice_gone_quiet_does_not_ring_down_into_denormals() {
+        let mut s = busy(1);
+        s.sub = 0.0;
+        s.mods = [ModSlot::default(); MODS];
+        s.filter[0].cutoff = 60.0;
+        s.filter[0].env = 0.0;
+        s.filter[1].kind = FilterType::Off;
+        let mut w = WavetableSynth::new(1);
+        w.set(&s);
+        w.note_on(48, 1.0);
+        render(&mut w, 4800);
+        // Both oscillators silent while the note is held: the filter only rings down.
+        s.osc[0].level = 0.0;
+        s.osc[1].level = 0.0;
+        w.set(&s);
+        let mut old = w.clone();
+        let denormal = |w: &WavetableSynth| {
+            w.voices[0]
+                .fs
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|x| *x != 0.0 && !x.is_normal())
+        };
+        let (mut l, mut r) = ([0.0f32; 128], [0.0f32; 128]);
+        let (mut seen_old, mut seen_new) = (false, false);
+        for _ in 0..1500 {
+            w.process(&mut l, &mut r);
+            old.process_reference(&mut l, &mut r);
+            seen_new |= denormal(&w);
+            seen_old |= denormal(&old);
+        }
+        assert!(w.active());
+        assert!(
+            seen_old,
+            "the unflushed loop goes through denormals (the hazard this guards)"
+        );
+        assert!(!seen_new, "a denormal filter state");
     }
 
     #[test]

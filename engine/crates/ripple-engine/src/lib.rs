@@ -352,6 +352,8 @@ enum Garbage {
     Taps(Box<Taps>),
     #[allow(dead_code)]
     Wavetable(Arc<wavetable::Wavetable>),
+    #[allow(dead_code)]
+    Settings(Box<wavetable::WavetableSettings>),
 }
 
 /// What a [`NoteEvent`] is: a note, or a MIDI controller moving.
@@ -960,9 +962,11 @@ pub enum Command {
         sample: Option<Arc<Sample>>,
     },
     /// The Wavetable synth's settings (an instrument track playing [`sampler::Kind::Wavetable`]).
+    /// Boxed, so they don't make every command in the queue as big as they are (268 bytes); the
+    /// box goes back to the controller to be freed.
     SetWavetable {
         track: usize,
-        settings: wavetable::WavetableSettings,
+        settings: Box<wavetable::WavetableSettings>,
     },
     /// One of the Wavetable synth's oscillators' tables (`osc` 0 or 1), made on the control
     /// side, or none. The one it held goes back to the controller.
@@ -1648,6 +1652,8 @@ struct Track {
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
     /// Holds its sound back so it lines up with later paths (plug-in delay compensation).
     pdc: dsp::Delay,
+    /// Smooths its clips' audio over a jump of the playhead.
+    declick: dsp::Declick,
     /// Its clip in the session view.
     session: session::Session,
     /// Live notes for the player (or the MIDI effects), heard at the start of the next block.
@@ -2178,6 +2184,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             plugin_autos: Default::default(),
             plugin_auto_count: 0,
             pdc: dsp::Delay::new(config.max_latency),
+            declick: Default::default(),
             session: Default::default(),
         })
         .collect();
@@ -2438,6 +2445,10 @@ impl Engine {
         if moved && self.playing && self.counting == 0 {
             // As a seek: the notes sounding end (their clips come again at the new tempo).
             self.release_all_notes();
+            // The clips' audio jumps with the playhead: bend over it.
+            for t in &mut self.tracks {
+                t.declick.jump();
+            }
         }
         if let Some(old) = old_map {
             self.discard(Garbage::TempoMap(old));
@@ -3156,10 +3167,13 @@ impl Engine {
                         self.give_back(old);
                     }
                 }
-                Command::SetWavetable { track, settings } => match self.tracks.get_mut(track) {
-                    Some(t) => t.wavetable.set(&settings),
-                    None => self.refuse(),
-                },
+                Command::SetWavetable { track, settings } => {
+                    match self.tracks.get_mut(track) {
+                        Some(t) => t.wavetable.set(&settings),
+                        None => self.refuse(),
+                    }
+                    self.discard(Garbage::Settings(settings));
+                }
                 Command::SetWavetableTable { track, osc, table } => {
                     let old = match self.tracks.get_mut(track) {
                         Some(t) if osc < 2 => t.wavetable.set_table(osc, table),
@@ -3562,6 +3576,7 @@ impl Engine {
                 if rolling && track.session.busy(from, n) {
                     any |= track.session.mix(from, sl, sr, &tl);
                 }
+                any |= track.declick.run(self.clock, sl, sr);
             }
             if track.instrument {
                 let events = &mut self.events;
