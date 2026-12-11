@@ -11,6 +11,9 @@ import { wavFloat32, same } from './wav.js';
 import { splitPasses } from './takes.js';
 import { changedRegion, splice } from './warp.js';
 
+// How often a throttled live change redraws the page (Song.live).
+const LIVE_EMIT_MS = 50;
+
 const UNDO_LIMIT = 200;
 
 // A MIDI clip's controller steps (core/lite.js controlSteps, seconds) as the engine takes them.
@@ -498,11 +501,20 @@ export class Song {
   // A change made live, as a MIDI controller turns a knob: shown at once and heard through
   // `push` (which tells the engine just what changed, cheaply); kept as one undo step, and the
   // engine brought fully in line, when it settles (settle(), or the next change).
-  live(label, fn, push) {
+  // `throttle`: the page is redrawn at most every LIVE_EMIT_MS for this change (the engine
+  // still gets every one through `push`): a controller's glide moves a value every frame, and
+  // each redraw of everything costs milliseconds. The last step of a glide redraws at once.
+  live(label, fn, push, throttle = false) {
     if (!this.liveStep) this.liveStep = { label, state: this.snapshot() };
     const result = fn(this.world, this.roomId);
     this.dirty = true;
-    this.emit();
+    if (throttle) {
+      this.liveEmit ||= setTimeout(() => { this.liveEmit = 0; this.emit(); }, LIVE_EMIT_MS);
+    } else {
+      clearTimeout(this.liveEmit);
+      this.liveEmit = 0;
+      this.emit();
+    }
     push?.(this);
     return result;
   }

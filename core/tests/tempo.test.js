@@ -163,3 +163,36 @@ test('a warped clip on a tempo change renders to the map', () => {
   assert.ok(r.map.length > 60);
   for (let k = 1; k < r.map.length; k++) assert.ok(r.map[k][0] > r.map[k - 1][0] && r.map[k][1] > r.map[k - 1][1]);
 });
+
+test('a room\'s tempo map is kept until its tempo changes', () => {
+  const { w, room } = song();
+  const a = L.tempoMapOf(room);
+  assert.equal(L.tempoMapOf(room), a, 'the same map while the tempo stands');
+  L.addTempoPoint(w, room.id, 8, 90);
+  const b = L.tempoMapOf(room);
+  assert.ok(b !== a);
+  assert.equal(b.segs.length, 2);
+  L.removeTempoPoint(w, room.id, 1);
+  assert.equal(L.tempoMapOf(room).segs.length, 1);
+});
+
+test('automation and clip maps with thousands of points read as a plain scan does', () => {
+  const scanValue = (points, t) => {
+    if (t <= points[0][0]) return points[0][1];
+    const last = points[points.length - 1];
+    if (t >= last[0]) return last[1];
+    let i = 1;
+    while (points[i][0] <= t) i++;
+    const [ta, va] = points[i - 1], [tb, vb] = points[i];
+    return va + ((vb - va) * (t - ta)) / (tb - ta);
+  };
+  const pts = Array.from({ length: 3000 }, (_, i) => [i * 0.25 + (i % 4 === 0 ? 0 : 0.01), Math.sin(i)]);
+  pts.splice(10, 0, [pts[9][0], 5]); // two points at one time (a jump)
+  for (const t of [-1, 0, 0.1, 0.25, 2.26, pts[9][0], 100.13, 749.9, 760]) assert.equal(L.valueAt(pts, t), scanValue(pts, t), `at ${t}`);
+  const map = Array.from({ length: 3000 }, (_, i) => [i * 0.1, i * 0.12]);
+  const c = { map };
+  for (const s of [-1, 0, 0.05, 12.34, 299.9, 400]) {
+    assert.ok(near(L.clipOffset(c, L.clipSource(c, s)), s, 1e-9), `round trip at ${s}`);
+  }
+  assert.ok(near(L.clipSource(c, 12.34), 12.34 * 1.2, 1e-9));
+});

@@ -679,6 +679,319 @@ fn time(
     }
 }
 
+/// Tracks of clips, each sending to every one of the eight returns (half of them before the
+/// fader), and every return running an Auto Filter, Chorus, Phaser, Multiband, Delay and Reverb.
+pub fn run_returns(tracks: usize, block: usize, blocks: usize) -> Report {
+    use crate::devices::{Chain, Device};
+    use crate::effects::*;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 24 + crate::RETURNS * 16 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+    });
+    let sample = noise_sample(0x51ed_270b, 0.2);
+    for t in 0..tracks {
+        let clip = Clip::whole(1, 0, sample.clone());
+        ctl.send(Command::AddClip { track: t, clip }).unwrap();
+        for send in 0..crate::RETURNS {
+            ctl.send(Command::SetTrackSend {
+                track: t,
+                send,
+                amount: 0.2,
+            })
+            .unwrap();
+            ctl.send(Command::SetSendPre {
+                track: t,
+                send,
+                pre: send % 2 == 1,
+            })
+            .unwrap();
+        }
+    }
+    for r in 0..crate::RETURNS {
+        let track = crate::RETURN_LANE + r;
+        let list = [
+            Device::AutoFilter,
+            Device::Chorus,
+            Device::Phaser,
+            Device::Multiband,
+            Device::Delay,
+            Device::Reverb,
+        ];
+        ctl.send(Command::SetTrackChain {
+            track,
+            chain: Chain::new(&list).unwrap(),
+        })
+        .unwrap();
+        let effects = [
+            Effect::AutoFilter(AutoFilterSettings {
+                on: true,
+                lfo_amount: 0.4,
+                lfo_rate: 0.5 + r as f32 * 0.1,
+                ..Default::default()
+            }),
+            Effect::Chorus(ChorusSettings {
+                on: true,
+                ..Default::default()
+            }),
+            Effect::Phaser(PhaserSettings {
+                on: true,
+                ..Default::default()
+            }),
+            Effect::Multiband(MultibandSettings {
+                on: true,
+                ..Default::default()
+            }),
+            Effect::Delay(DelayFxSettings {
+                on: true,
+                ..Default::default()
+            }),
+            Effect::Reverb(ReverbFxSettings {
+                on: true,
+                ..Default::default()
+            }),
+        ];
+        for effect in effects {
+            ctl.send(Command::SetTrackEffect { track, effect }).unwrap();
+        }
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// Ten seconds of quiet noise, the same every run.
+fn noise_sample(seed: u32, amp: f32) -> Arc<Sample> {
+    let frames = SAMPLE_RATE as usize * 10;
+    let mut x = seed;
+    let mut noise = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x as f32 / u32::MAX as f32) * 2.0 * amp - amp
+    };
+    Arc::new(Sample::new(
+        (0..frames).map(|_| noise()).collect(),
+        (0..frames).map(|_| noise()).collect(),
+    ))
+}
+
+/// Synth tracks playing 8-note chords every half second under busy controller lanes: pitch
+/// bend, the mod wheel (vibrato), expression and CC 74, each drawn as a line (a step every
+/// 5 ms, as `core/lite.js` controlSteps sends a drawn lane); without `lanes`, the same notes
+/// alone.
+pub fn run_cc_midi(tracks: usize, block: usize, blocks: usize, lanes: bool) -> Report {
+    use crate::{Control, EventKind};
+    let len = SAMPLE_RATE as u64 * 600;
+    let step = SAMPLE_RATE as u64 / 200;
+    let notes: Vec<Note> = (0..1200u64)
+        .flat_map(|k| {
+            (0..8).map(move |i| Note {
+                start: k * SAMPLE_RATE as u64 / 2,
+                len: SAMPLE_RATE as u64 / 2 - 100,
+                pitch: 40 + (i * 5 + k as usize) as u8 % 48,
+                velocity: 0.8,
+            })
+        })
+        .collect();
+    let mut controls = Vec::new();
+    for i in 0..(len / step) * lanes as u64 {
+        let ph = i as f32 / 200.0;
+        let tri = |f: f32| 1.0 - 2.0 * ((ph * f).fract() - 0.5).abs();
+        controls.push(Control {
+            at: i * step,
+            kind: EventKind::Bend,
+            number: 0,
+            value: tri(0.5) * 2.0 - 1.0,
+        });
+        for (number, f) in [(1u8, 0.25f32), (11, 1.0), (74, 0.7)] {
+            controls.push(Control {
+                at: i * step,
+                kind: EventKind::Cc,
+                number,
+                value: tri(f),
+            });
+        }
+    }
+    let notes = Arc::new(Notes::with_controls(notes, controls));
+    synth_tracks(tracks, block, blocks, notes, len)
+}
+
+/// Synth tracks with the sustain pedal held down the whole time and a note every 1/16 s, each
+/// let go at once: the pedal keeps every voice sounding, so all 16 ring and the oldest is
+/// stolen all the time.
+pub fn run_sustain(tracks: usize, block: usize, blocks: usize) -> Report {
+    use crate::{Control, EventKind};
+    let len = SAMPLE_RATE as u64 * 600;
+    let notes: Vec<Note> = (0..9600u64)
+        .map(|k| Note {
+            start: k * SAMPLE_RATE as u64 / 16,
+            len: 600,
+            pitch: 36 + (k * 7 % 48) as u8,
+            velocity: 0.8,
+        })
+        .collect();
+    let controls = vec![Control {
+        at: 0,
+        kind: EventKind::Cc,
+        number: 64,
+        value: 1.0,
+    }];
+    let notes = Arc::new(Notes::with_controls(notes, controls));
+    synth_tracks(tracks, block, blocks, notes, len)
+}
+
+fn synth_tracks(tracks: usize, block: usize, blocks: usize, notes: Arc<Notes>, len: u64) -> Report {
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 4 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+    });
+    for t in 0..tracks {
+        ctl.send(Command::SetInstrument {
+            track: t,
+            synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::AddMidiClip {
+            track: t,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len,
+                notes: notes.clone(),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    // Two seconds in, so every voice is busy.
+    for _ in 0..2 * SAMPLE_RATE as usize / block {
+        engine.process(&mut left, &mut right);
+    }
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// The session view running a follow-action chain on every track: half the tracks play
+/// one-bar audio loops, half one-bar MIDI loops on the synth, and each track's next clip is
+/// always waiting for the next bar (as the page sends a follow action as soon as a clip takes
+/// over), so every bar every track switches. Times every block, the switching ones included.
+pub fn run_follow_chain(tracks: usize, block: usize, blocks: usize) -> Report {
+    use crate::session::SessionClip;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 8 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+    });
+    let bar = SAMPLE_RATE as u64 * 2; // 4/4 at 120 bpm
+    let sample = noise_sample(0x2f6b_1d3c, 0.2);
+    let notes = Arc::new(Notes::new(
+        (0..16u64)
+            .map(|k| Note {
+                start: k * bar / 16,
+                len: bar / 32,
+                pitch: 48 + (k * 5 % 24) as u8,
+                velocity: 0.8,
+            })
+            .collect(),
+    ));
+    let midi_track = |t: usize| t % 2 == 1;
+    for t in 0..tracks {
+        if midi_track(t) {
+            ctl.send(Command::SetInstrument {
+                track: t,
+                synth: Some(crate::synth::SynthSettings::default()),
+            })
+            .unwrap();
+        }
+    }
+    let clip_for = |t: usize, k: u64| -> Box<SessionClip> {
+        Box::new(if midi_track(t) {
+            SessionClip {
+                audio: None,
+                midi: Some(MidiClip {
+                    id: 1,
+                    start: 0,
+                    len: bar,
+                    notes: notes.clone(),
+                }),
+                len: bar,
+                origin: None,
+            }
+        } else {
+            let mut clip = Clip::whole(1, 0, sample.clone());
+            clip.offset = (k % 4) * bar;
+            clip.len = bar;
+            SessionClip {
+                audio: Some(clip),
+                midi: None,
+                len: bar,
+                origin: None,
+            }
+        })
+    };
+    let mut next = 0u64; // the bar the waiting launches are for
+    let send_next = |ctl: &mut crate::Controller, k: u64| {
+        for t in 0..tracks {
+            ctl.send(Command::Launch {
+                track: t,
+                clip: Some(clip_for(t, k)),
+                at: k * bar,
+            })
+            .unwrap();
+        }
+    };
+    send_next(&mut ctl, next);
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    let mut total = 0.0;
+    let mut worst = 0.0f64;
+    let mut sink = 0.0f32;
+    let mut pos = 0u64;
+    for i in 0..blocks + 50 {
+        // The page sends the next follow action once the last one has taken over.
+        if pos > next * bar {
+            next += 1;
+            send_next(&mut ctl, next);
+        }
+        let t0 = Instant::now();
+        engine.process(&mut left, &mut right);
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        pos += block as u64;
+        ctl.collect();
+        if i >= 50 {
+            total += us;
+            worst = worst.max(us);
+        }
+        sink += left[block / 2];
+    }
+    std::hint::black_box(sink);
+    Report {
+        tracks,
+        block,
+        mean_us: total / blocks as f64,
+        worst_us: worst,
+        budget_us: block as f64 / SAMPLE_RATE as f64 * 1e6,
+    }
+}
+
 fn warm_up(engine: &mut Engine, left: &mut [f32], right: &mut [f32]) {
     for _ in 0..50 {
         engine.process(left, right);

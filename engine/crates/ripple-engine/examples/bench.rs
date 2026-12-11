@@ -99,6 +99,38 @@ fn main() {
             print(bench::run_drums_tuned(tracks, block, 1000, false));
         }
     }
+    println!("tracks sending to all 8 returns (half pre-fader), each return with Auto Filter, Chorus, Phaser, Multiband, Delay and Reverb:");
+    for &block in &[32, 128] {
+        for &tracks in &[16, 64] {
+            print(bench::run_returns(tracks, block, 1000));
+        }
+    }
+    println!("synth tracks, 8-note chords under four drawn controller lanes (bend, mod wheel, CC 11, CC 74; a step every 5 ms):");
+    for &block in &[32, 128] {
+        for &tracks in &[16, 32] {
+            print(bench::run_cc_midi(tracks, block, 1000, true));
+        }
+    }
+    println!("the same notes without the lanes:");
+    for &block in &[32, 128] {
+        for &tracks in &[16, 32] {
+            print(bench::run_cc_midi(tracks, block, 1000, false));
+        }
+    }
+    println!(
+        "synth tracks, sustain pedal down, a note every 1/16 s (all 16 voices ringing, stealing):"
+    );
+    for &block in &[32, 128] {
+        for &tracks in &[16, 32] {
+            print(bench::run_sustain(tracks, block, 1000));
+        }
+    }
+    println!("session follow-action chain: every track switches clips on every bar (half audio, half MIDI):");
+    for &(block, blocks) in &[(32, 9000), (128, 4000)] {
+        for &tracks in &[32, 64] {
+            print(bench::run_follow_chain(tracks, block, blocks));
+        }
+    }
 }
 
 fn print(r: bench::Report) {

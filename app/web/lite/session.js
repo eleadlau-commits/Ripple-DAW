@@ -86,10 +86,15 @@ export function launchAt(pos, { playing, tempo, loop, quant = '1' }) {
 // A slot's quantisation: its own, or the global one.
 export const quantOf = (slot, global) => (slot?.launch?.quant && slot.launch.quant !== 'global' ? slot.launch.quant : global);
 
-// How long after a clip starts its follow action happens, in frames: its loop `len` times
-// `times` (linked), or its own time in beats.
-export function followFrames(follow, len, tempo) {
-  return follow.linked ? len * follow.times : follow.time * (60 / tempo.bpm) * RATE;
+// How long after a clip starts (on frame `start`) its follow action happens, in frames: its
+// loop `len` times `times` (linked), or its own time in beats; under a tempo map, the map's
+// beats from where it started.
+export function followFrames(follow, len, tempo, start = 0) {
+  if (follow.linked) return len * follow.times;
+  const map = L.tempoMap(tempo);
+  if (map.steady) return follow.time * (60 / tempo.bpm) * RATE;
+  const b = L.beatAt(map, start / RATE);
+  return L.timeAt(map, b + follow.time) * RATE - start;
 }
 
 // Which follow action happens (with r in 0..1, the dice): A or B by their chances; null for
@@ -439,7 +444,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const filled = new Set(Object.keys(row).filter((id) => L.fitsTrack(ui.tracks[lane], row[id])));
     const target = followTarget(pick.action, pick.jump, ses.scenes.map((x) => x.id), filled, p.scene);
     if (target === undefined) return;
-    const at = Math.round(p.start + followFrames(f, p.len, tempo()));
+    const at = Math.round(p.start + followFrames(f, p.len, tempo(), p.start));
     launch([{ lane, scene: target, at, auto: true, follow: true, fsig: JSON.stringify(f) }]);
   }
 

@@ -19,7 +19,15 @@ export class Tree {
     if (old?.children && !node.children) node.children = old.children;
     this.nodes.set(node.id, node);
     const list = node.parent == null ? this.roots : this.folder(node.parent).children;
-    if (!list.includes(node.id)) list.push(node.id);
+    // A node already in the tree is in its parent's list: only a new one (or one that moved)
+    // needs adding, so filling a folder of 20,000 files doesn't search the list each time.
+    const moved = old && (old.parent ?? null) !== (node.parent ?? null);
+    if (moved) {
+      const was = old.parent == null ? this.roots : this.nodes.get(old.parent)?.children;
+      const i = was ? was.indexOf(node.id) : -1;
+      if (i >= 0) was.splice(i, 1);
+    }
+    if ((!old || moved) && !(moved && list.includes(node.id))) list.push(node.id);
     return node;
   }
 
@@ -126,13 +134,23 @@ const fold = (s) => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
 // millisecond for thousands of entries. Folders are searched too (a device, a plug-in folder).
 export function buildIndex(tree, { skip = () => false } = {}) {
   const ids = [], names = [], hays = [];
-  for (const { id } of tree.all()) {
+  // Depth first, carrying each folder's folded path down, so every name is folded once.
+  const stack = [];
+  for (let i = tree.roots.length - 1; i >= 0; i--) stack.push([tree.roots[i], '']);
+  while (stack.length) {
+    const [id, path] = stack.pop();
     const n = tree.get(id);
-    if (!n || n.unsearchable || skip(n)) continue;
+    if (!n) continue;
     const name = fold(n.name);
-    ids.push(id);
-    names.push(name);
-    hays.push(`${name} ${fold(n.tags || '')} ${tree.path(id).map((p) => fold(p.name)).join(' ')}`);
+    if (!n.unsearchable && !skip(n)) {
+      ids.push(id);
+      names.push(name);
+      hays.push(`${name} ${fold(n.tags || '')} ${path}`);
+    }
+    if (n.children) {
+      const inner = path ? `${path} ${name}` : name;
+      for (let i = n.children.length - 1; i >= 0; i--) stack.push([n.children[i], inner]);
+    }
   }
   return { ids, names, hays };
 }

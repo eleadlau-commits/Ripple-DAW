@@ -143,12 +143,15 @@ impl StampMap {
 
 /// The engine frame a message played at `played_ns` is heard on: a block after the audio
 /// callback that was running then would have it, so every note gets the same delay. Never
-/// before the block after the last callback (that one is under way).
+/// before the block after the last callback (that one is under way), and never more than two
+/// blocks after it: when callbacks stall (a buffer change, a driver reset) the engine clock
+/// stands still, and a note stamped by the wall clock would otherwise wait that long after
+/// they resume.
 pub fn frame_for(played_ns: u64, clock: &ClockPoint) -> u64 {
     let since = played_ns as i128 - clock.ns as i128;
     let frames = since * SAMPLE_RATE as i128 / 1_000_000_000;
     let next = clock.frame + clock.block as u64;
-    (next as i128 + frames).max(next as i128) as u64
+    frames.clamp(0, 2 * clock.block as i128) as u64 + next
 }
 
 /// Where on the timeline the engine frame `at` falls, in seconds, for recording.
@@ -513,6 +516,9 @@ mod tests {
         assert_eq!(frame_for(2_001_000_000, &c), 48_176);
         // Before the callback (it arrived late): as soon as it can be.
         assert_eq!(frame_for(1_990_000_000, &c), 48_128);
+        // Callbacks stalled for a second: not a second late once they resume, at most two
+        // blocks on.
+        assert_eq!(frame_for(3_000_000_000, &c), 48_128 + 256);
         assert!((timeline_seconds(48_176, &c) - (96_176.0 / 48_000.0)).abs() < 1e-9);
         let stopped = ClockPoint {
             rolling: false,

@@ -69,3 +69,23 @@ test('only the part of a render that changed is made again', () => {
   const spliced = splice(old, part, r.from);
   for (let i = 0; i < 96000; i += 7) assert.ok(Math.abs(spliced[i] - whole[i]) < 1e-5, `frame ${i}`);
 });
+
+test('a map with thousands of points (a tempo ramp): the same answers, found quickly', () => {
+  // A reference: the plain scan srcAt used to make.
+  const scan = (pts, o) => {
+    let i = 0;
+    while (i < pts.length - 2 && pts[i + 1][0] <= o) i++;
+    const [a, b] = [pts[i], pts[i + 1]];
+    return a[1] + ((o - a[0]) * (b[1] - a[1])) / (b[0] - a[0]);
+  };
+  const a = Array.from({ length: 4000 }, (_, i) => [i * 300 + (i % 3) * 7, i * 290 + (i % 5) * 3]);
+  for (const o of [-100, 0, 1, 299, 300, 301, 4500, 600000, 1199700, 1300000, 5e6]) assert.equal(srcAt(a, o), scan(a, o), `at ${o}`);
+  assert.equal(srcAt(a.slice(0, 2), 50), scan(a.slice(0, 2), 50));
+  const b = a.map((p, i) => (i === 2500 ? [p[0], p[1] + 2400] : p));
+  const t0 = performance.now();
+  const r = changedRegion(a, b);
+  const took = performance.now() - t0;
+  assert.deepEqual(r, { from: Math.floor(a[2499][0] - 4800), to: Math.ceil(a[2501][0] + 4800) });
+  // A scan per breakpoint made this about 20 ms (a marker moved in a 4-minute warped clip).
+  assert.ok(took < 8, `${took.toFixed(1)} ms`);
+});

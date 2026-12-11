@@ -31,7 +31,8 @@ export function glide(cur, goal, dt) {
   return Math.abs(goal - next) < 0.005 ? goal : next;
 }
 
-// control: { get(target) → position 0..1 or null, set(target, position), press(target),
+// control: { get(target) → position 0..1 or null, set(target, position, last) (`last`: the
+// glide's final step), press(target),
 // settle(), text(target, position) → what it reads as, connect() (opens MIDI inputs),
 // mapped(ccs, notes) (tells the desktop app) }.
 export function createMidiMap({ song, change, root, control, toast = () => {}, onMode = () => {} }) {
@@ -95,7 +96,7 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
     last = now;
     for (const [target, g] of glides) {
       g.cur = glide(g.cur, g.goal, dt);
-      control.set(target, g.cur);
+      control.set(target, g.cur, g.cur === g.goal); // the last step: the page catches up
       if (g.cur === g.goal) glides.delete(target);
     }
     if (glides.size) raf = requestAnimationFrame(frame);

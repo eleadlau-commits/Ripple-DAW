@@ -1683,6 +1683,8 @@ pub struct Engine {
     /// A track's sidechain keys while they are held back.
     key_buf: [[Vec<f32>; 2]; 2],
     events: Vec<NoteEvent>,
+    /// Room for sorting `events` without allocating (as long as its capacity).
+    event_scratch: Vec<NoteEvent>,
     /// Whether the last block rolled: when it stops, held notes are let go.
     was_rolling: bool,
     /// A track's own latency or the routing changed: compensate again after the commands.
@@ -1822,6 +1824,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         post_buf: buf(),
         key_buf: [buf(), buf()],
         events: Vec::with_capacity(EVENTS),
+        event_scratch: vec![NoteEvent::note(0, false, 0, 0.0); EVENTS],
         was_rolling: false,
         pdc_dirty: false,
         master_gain: 1.0,
@@ -1961,7 +1964,13 @@ impl Engine {
             if let (true, Some((a, b))) = (self.playing && self.counting == 0, self.loop_range) {
                 if self.position == b {
                     self.position = a;
+                    // As a seek: held notes go, and bend, mod wheel and the sustain pedal come
+                    // back to rest (a lane under the playhead is chased at the loop's start),
+                    // so a pedal pressed late in the loop doesn't hold its start's notes.
                     self.release_all_notes();
+                    for t in &mut self.tracks {
+                        t.builtin_reset_controls();
+                    }
                 }
             }
         }
@@ -3002,8 +3011,10 @@ impl Engine {
                         false
                     });
                 }
-                // In time order; at the same frame a note ends before one starts.
-                events.sort_unstable_by_key(|e| (e.at, e.on));
+                // In time order; at the same frame a note ends before one starts. Otherwise in the
+                // order they came, so a controller's later step at a frame wins (a stable sort:
+                // the unstable one could swap a chased value with the step on the same frame).
+                dsp::sort_stable_by_key(events, &mut self.event_scratch, |e| (e.at, e.on));
                 if let Some(p) = &mut track.player {
                     if takeover.is_some() {
                         p.release_all(); // at the block's start: a plug-in takes no frame for it
@@ -3245,15 +3256,18 @@ impl Engine {
         }
 
         // The metronome goes straight to the output, after the master and its meters. During a
-        // count-in it counts its own bars from zero.
+        // count-in it counts its own bars from zero. It clicks as late as the song comes out
+        // (the plug-ins' delay compensation), so it lines up with what is heard.
         if self.metronome && self.playing {
+            let late = self.routing.latency as u64;
+            let click = self.click;
             self.click = match (counting, self.tempo_map.as_deref()) {
                 (true, _) => {
                     let t = self.count_in - self.counting;
-                    dsp::metronome(&self.tempo.at_zero(), t, self.click, left, right)
+                    dsp::metronome_late(&self.tempo.at_zero(), t, late, click, left, right)
                 }
-                (false, None) => dsp::metronome(&self.tempo, from, self.click, left, right),
-                (false, Some(map)) => dsp::metronome(map, from, self.click, left, right),
+                (false, None) => dsp::metronome_late(&self.tempo, from, late, click, left, right),
+                (false, Some(map)) => dsp::metronome_late(map, from, late, click, left, right),
             };
         } else {
             self.click = None;

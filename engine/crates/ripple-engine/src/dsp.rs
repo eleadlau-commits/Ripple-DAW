@@ -519,6 +519,95 @@ pub(crate) fn metronome(
     sounding
 }
 
+/// Sorts `v` by `key`, keeping items with equal keys in the order they came, in `scratch` (at
+/// least as long as `v`) so it never allocates: runs of 32 by insertion (nearly sorted input
+/// costs about one pass), then merged pairwise.
+pub fn sort_stable_by_key<T: Copy, K: Ord>(v: &mut [T], scratch: &mut [T], key: impl Fn(&T) -> K) {
+    const RUN: usize = 32;
+    let n = v.len();
+    for run in v.chunks_mut(RUN) {
+        for i in 1..run.len() {
+            let x = run[i];
+            let k = key(&x);
+            let mut j = i;
+            while j > 0 && key(&run[j - 1]) > k {
+                run[j] = run[j - 1];
+                j -= 1;
+            }
+            run[j] = x;
+        }
+    }
+    if n <= RUN {
+        return;
+    }
+    let scratch = &mut scratch[..n];
+    let mut width = RUN;
+    let mut in_v = true;
+    while width < n {
+        let (src, dst): (&[T], &mut [T]) = if in_v {
+            (&*v, &mut *scratch)
+        } else {
+            (&*scratch, &mut *v)
+        };
+        let mut start = 0;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + 2 * width).min(n);
+            let (mut a, mut b) = (start, mid);
+            for slot in &mut dst[start..end] {
+                // The left run's item first when the keys are equal: stable.
+                let left = a < mid && (b >= end || key(&src[a]) <= key(&src[b]));
+                if left {
+                    *slot = src[a];
+                    a += 1;
+                } else {
+                    *slot = src[b];
+                    b += 1;
+                }
+            }
+            start = end;
+        }
+        in_v = !in_v;
+        width *= 2;
+    }
+    if !in_v {
+        v.copy_from_slice(scratch);
+    }
+}
+
+/// [`metronome`] for a song heard `late` frames after the timeline (plug-in delay
+/// compensation): the block starting at frame `from` clicks what the timeline had `late`
+/// frames earlier, nothing before the song's first frame.
+pub(crate) fn metronome_late(
+    grid: &impl Beats,
+    from: u64,
+    late: u64,
+    sounding: Option<(u32, bool)>,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> Option<(u32, bool)> {
+    match from.checked_sub(late) {
+        Some(at) => metronome(grid, at, sounding, left, right),
+        None => {
+            // Before the song's first frame is heard only a click already sounding (a
+            // count-in's last) rings on.
+            let skip = ((late - from) as usize).min(left.len());
+            let mut sounding = sounding;
+            for o in 0..skip {
+                let Some((i, accent)) = sounding else { break };
+                let x = click(i, accent);
+                left[o] += x;
+                right[o] += x;
+                sounding = (i + 1 < CLICK_LEN).then_some((i + 1, accent));
+            }
+            if skip == left.len() {
+                return sounding;
+            }
+            metronome(grid, 0, sounding, &mut left[skip..], &mut right[skip..])
+        }
+    }
+}
+
 /// A delay of a whole number of frames, up to the room it was made with: plug-in delay
 /// compensation. Changing the delay clears it.
 #[derive(Debug, Clone)]
@@ -606,6 +695,27 @@ impl Delay {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_stable_sort_keeps_equal_keys_in_order_and_matches_std() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for n in [0usize, 1, 2, 31, 32, 33, 64, 100, 257, 1024] {
+            // (key, arrival order): few distinct keys, so many ties.
+            let v: Vec<(u32, u32)> = (0..n as u32).map(|i| (rnd() % 7, i)).collect();
+            let mut want = v.clone();
+            want.sort_by_key(|x| x.0);
+            let mut got = v.clone();
+            let mut scratch = vec![(0, 0); n];
+            sort_stable_by_key(&mut got, &mut scratch, |x| x.0);
+            assert_eq!(got, want, "{n}");
+        }
+    }
+
     use super::*;
     use crate::Sample;
     use std::sync::Arc;

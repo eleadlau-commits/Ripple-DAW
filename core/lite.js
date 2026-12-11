@@ -175,7 +175,16 @@ export function tempoMap(tempo) {
   maps.set(key, map);
   return map;
 }
-export const tempoMapOf = (room) => tempoMap(tempoOf(room));
+// A room's tempo map, kept per tempo object (a change to the tempo replaces the object), so
+// the many calls a frame makes skip tempoOf and the key tempoMap builds.
+const roomMaps = new WeakMap();
+export const tempoMapOf = (room) => {
+  const t = room?.tempo;
+  if (!t || typeof t !== 'object') return tempoMap(tempoOf(room));
+  let map = roomMaps.get(t);
+  if (!map) roomMaps.set(t, (map = tempoMap(tempoOf(room))));
+  return map;
+};
 
 const segAt = (list, key, v) => {
   let lo = 0, hi = list.length - 1;
@@ -486,8 +495,9 @@ export function valueAt(points, t) {
   if (t <= points[0][0]) return points[0][1];
   const last = points[points.length - 1];
   if (t >= last[0]) return last[1];
-  let i = 1;
-  while (points[i][0] <= t) i++;
+  // The first point after t, by binary search (t is inside the lane here).
+  let lo = 1, i = points.length - 1;
+  while (lo < i) { const m = (lo + i) >> 1; if (points[m][0] <= t) lo = m + 1; else i = m; }
   const [ta, va] = points[i - 1], [tb, vb] = points[i];
   return va + ((vb - va) * (t - ta)) / (tb - ta);
 }
@@ -1340,8 +1350,9 @@ export function warpTimeMap(w, raw, map, beat0) {
 
 const lerpMap = (pts, x, from, to) => {
   if (pts.length < 2) return x;
-  let i = 0;
-  while (i < pts.length - 2 && pts[i + 1][from] <= x) i++;
+  // Binary search: under a tempo ramp a clip's map has a point every eighth of a beat.
+  let i = 0, hi = pts.length - 2;
+  while (i < hi) { const m = (i + hi + 1) >> 1; if (pts[m][from] <= x) i = m; else hi = m - 1; }
   const [a, b] = [pts[i], pts[i + 1]];
   return a[to] + ((x - a[from]) * (b[to] - a[to])) / (b[from] - a[from]);
 };

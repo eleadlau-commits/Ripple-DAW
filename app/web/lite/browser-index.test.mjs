@@ -76,6 +76,30 @@ test('search is fast with thousands of entries', () => {
   assert.ok(search(index, 'bass loop').length > 0);
 });
 
+test('a folder of 20,000 files fills in linear time, and the index names each entry\'s folders', () => {
+  const t = new Tree();
+  t.add({ id: 'p', name: 'Plàce', parent: null, children: [] });
+  t.add({ id: 'f', name: 'Big Folder', parent: 'p', children: [] });
+  const t0 = performance.now();
+  for (let i = 0; i < 20000; i++) t.add({ id: `s${i}`, name: `Kick ${i}`, parent: 'f' });
+  const filled = performance.now() - t0;
+  // Once a list search per add: about 200 ms here on main; now a few.
+  assert.ok(filled < 60, `filled in ${filled.toFixed(0)} ms`);
+  assert.equal(t.get('f').children.length, 20000);
+  // Adding a node again (new data) keeps one entry; moving it changes folders.
+  t.add({ id: 's5', name: 'Kick 5 (new)', parent: 'f' });
+  assert.equal(t.get('f').children.filter((c) => c === 's5').length, 1);
+  t.add({ id: 'g', name: 'Other', parent: 'p', children: [] });
+  t.add({ id: 's6', name: 'Kick 6', parent: 'g' });
+  assert.deepEqual(t.get('g').children, ['s6']);
+  assert.ok(!t.get('f').children.includes('s6'), 'it left its old folder');
+  const index = buildIndex(t);
+  const i = index.ids.indexOf('s7');
+  assert.equal(index.hays[i], 'kick 7  place big folder');
+  assert.equal(index.hays[index.ids.indexOf('p')], 'place  ');
+  assert.equal(index.ids.length, 20000 + 3);
+});
+
 test('the virtual list shows only the rows in view', () => {
   assert.deepEqual(windowOf(10000, 22, 0, 440, 5), [0, 25]);
   assert.deepEqual(windowOf(10000, 22, 2200, 440, 5), [95, 125]);
