@@ -148,6 +148,11 @@ playing clip), quantisation, legato (carries on from where the clip it replaces 
 velocity; follow actions (Linked after a number of loops or Unlinked after bars.beats.sixteenths;
 A and B with chances: Stop, Play Again, Previous, Next, First, Last, Any, Other, Jump to a scene);
 and the loop length and gain. A selected scene can set the song's tempo and meter when launched.
+The session runs in the engine: follow actions, Repeat and a scene's tempo happen on their frame
+whether or not the page is drawing (a hidden window, a busy page), and the page shows what the
+engine reports. Under a tempo map a loop counted in beats starts each pass on the map's beat and
+plays at the tempo where it was launched. A tempo change while playing (the header, the tempo
+lane, a scene) keeps the playhead on its beat; while recording, tempo edits are refused.
 On an armed track an empty slot's ● records into it (audio, or MIDI on an instrument track)
 from the next quantisation line; press it again and it ends on a line a whole number of lines
 later, then loops. **Session Record** does it for every armed track in the selected scene.

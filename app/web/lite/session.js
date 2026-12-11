@@ -6,10 +6,18 @@
 // plays, what waits and how far round each loop is.
 //
 // As in Ableton, each clip has launch settings (Trigger, Gate, Toggle or Repeat; its
-// quantisation; legato; velocity) and follow actions, which this page schedules: as soon as a
-// clip takes over, the launch its follow action makes is sent for its frame, well ahead, and the
-// engine lands it on that frame. Armed tracks record into empty slots (quantised, ending on a
-// boundary, then looping), and Shift+F9 writes what the session plays into the arrangement.
+// quantisation; legato; velocity) and follow actions. Those run in the engine, on its own clock
+// (session.rs): this page keeps each track's slots in the engine's table (engine.slot: the
+// clip, its follow action, legato, its loop in beats), launches from the table
+// (engine.launchSlot), holds Repeat (engine.repeat), and sends a scene's tempo with its launch
+// (engine.timing at its frame). The engine decides each follow action as its clip takes over
+// and lands it on its frame, so chains go on with the window hidden; its status says what each
+// track plays and what waits, and this page follows it. Armed tracks record into empty slots
+// (quantised, ending on a boundary, then looping), and Shift+F9 writes what the session plays
+// into the arrangement.
+//
+// Under a tempo map, a slot's loop is counted in beats from its launch: each time round starts
+// on the map's grid, and plays the clip as made at the tempo where it launched.
 //
 // Keys while the grid has focus: arrows move the selection, Enter launches (the slot, or the
 // scene in the scene column; Shift+Enter the selected row's scene; held for Gate and Repeat), 0
@@ -19,6 +27,7 @@
 
 import * as L from '../../../core/lite.js';
 import { RATE } from './engine.js';
+import { timingMessage } from './song.js';
 
 // ---- Pure timing, tested on its own (session.test.mjs) ----
 
@@ -37,10 +46,74 @@ export function nextBar(frame, tempo) {
   return frame <= at(bar.b0) ? at(bar.b0) : at(bar.b0 + bar.beats);
 }
 
-// A launch quantisation's grid in frames (null for none), for tempo { bpm, beats, startOffset }.
-export function gridFrames(quant, tempo) {
+// A launch quantisation's grid in frames (null for none), for tempo { bpm, beats, startOffset };
+// under a tempo map, at the tempo at `frame`.
+export function gridFrames(quant, tempo, frame = 0) {
   const b = L.quantBeats(quant, tempo.beats);
-  return b == null ? null : b * (60 / tempo.bpm) * RATE;
+  if (b == null) return null;
+  const map = L.tempoMap(tempo);
+  return b * (60 / (map.steady ? tempo.bpm : L.bpmAt(map, frame / RATE))) * RATE;
+}
+
+// Where a slot recording that began on `start` ends when asked to at `now` under quantisation
+// `quant`: the first line after `now` a whole number of lines (at least one) from its start,
+// counted in the tempo map's beats; now for none.
+export function recordEndAt(start, now, quant, tempo) {
+  const q = L.quantBeats(quant, tempo.beats);
+  if (q == null) return Math.max(start + 1, Math.round(now));
+  const map = L.tempoMap(tempo);
+  const b0 = L.beatAt(map, start / RATE), b = L.beatAt(map, now / RATE);
+  const k = Math.max(1, Math.ceil((b - b0) / q - 1e-9));
+  return Math.round(L.timeAt(map, b0 + k * q) * RATE);
+}
+
+// How many rows (scenes) the engine's slot tables hold (session.rs SCENES).
+export const SLOT_ROWS = 256;
+
+// The engine's numbers for the follow actions (clock.rs FollowAction::from_index).
+export const FOLLOW_CODES = ['none', 'stop', 'again', 'previous', 'next', 'first', 'last', 'any', 'other', 'jump'];
+
+// A slot's settings as the engine's table takes them (engine.slot): its follow action (jumps as
+// rows of `sceneIds`, the scenes top to bottom), legato and loop in beats.
+export function slotInfo(slot, sceneIds) {
+  const f = slot.follow || {};
+  const row = (id) => { const i = id == null ? -1 : sceneIds.indexOf(id); return i < 0 ? null : i; };
+  return {
+    on: !!f.on, linked: !!f.linked, times: f.times || 1, time: f.time || 0,
+    a: Math.max(0, FOLLOW_CODES.indexOf(f.a)), b: Math.max(0, FOLLOW_CODES.indexOf(f.b)),
+    chanceA: f.chanceA ?? 0, chanceB: f.chanceB ?? 0, jumpA: row(f.jumpA), jumpB: row(f.jumpB),
+    legato: !!slot.launch?.legato, beats: slot.loop || 0,
+  };
+}
+
+// Repeat's lines for a quantisation, as the engine takes them (engine.repeat): [kind (0 none:
+// a sixteenth, 1 bars, 2 beats), value].
+export function repeatQuant(quant, beats = 4) {
+  const b = L.quantBeats(quant, beats);
+  if (b == null) return [0, 0];
+  return quant.includes('/') ? [2, b] : [1, Number(quant)];
+}
+
+// A track's state (as emptyState keeps it) from the engine's view of it (mixwasm.js
+// sessionView), its rows named by `sceneIds`. `was`: the state it had, whose clip and scene a
+// clip launched with its own copy (no row) keeps. Returns the new state.
+export function stateFromView(view, sceneIds, was = null) {
+  const id = (row, keep) => (row == null ? keep ?? null : sceneIds[row] ?? keep ?? null);
+  const p = view?.playing, n = view?.next;
+  const same = was?.playing && p && was.playing.start === p.start;
+  return {
+    active: !!view?.active,
+    playing: p ? {
+      ...(same ? was.playing : {}),
+      scene: id(p.scene, same ? was.playing.scene : null),
+      at: p.base, start: p.start, len: p.loopLen, loopStart: p.loopStart,
+    } : null,
+    queued: n ? {
+      ...(was?.queued && was.queued.at === n.at ? was.queued : {}),
+      scene: n.stop ? null : id(n.scene, was?.queued?.scene),
+      at: n.at, auto: n.auto, follow: n.follow,
+    } : null,
+  };
 }
 
 // The first line of a grid of `grid` frames at or after `frame`, counted from the song's start
@@ -157,6 +230,16 @@ export function cutTakes(takes, track, from, to) {
   return { left, right };
 }
 
+// How far round its loop a playing clip is at `pos` (0..1), or null before it: from the time
+// round the engine said it was in (loopStart, len), else counted from `at`.
+export function phaseOfPlaying(p, pos) {
+  if (p.loopStart != null && p.len > 0 && pos >= p.loopStart) {
+    const into = pos - p.loopStart;
+    return into < p.len ? into / p.len : (into % p.len) / p.len;
+  }
+  return phaseOf(p.at, p.len, pos);
+}
+
 // How far round its loop a clip launched on frame `at` is at `pos` (0..1), or null before it.
 export function phaseOf(at, len, pos) {
   if (pos < at || !(len > 0)) return null;
@@ -252,7 +335,7 @@ export function seekTo(st, pos, opts, prev = pos) {
     const q = s.queued;
     const at = q.follow ? Math.round(pos + Math.max(0, q.at - prev)) : launchAt(pos, { ...opts, quant: opts.quantOf?.(lane, q) ?? '1' });
     s.queued = { ...q, at };
-    out.push({ lane, clip: q.scene == null ? null : q.clip, at });
+    out.push({ lane, clip: q.scene == null ? null : q.clip, at, ...(q.auto ? { auto: true } : {}), ...(q.row != null ? { row: q.row } : {}), ...(q.base != null ? { base: q.base } : {}) });
   }
   return out;
 }
@@ -317,7 +400,13 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   let recTakes = []; // audio recorded for slots so far (engine.takes), until no slot records
   let engineRec = false; // the engine's record switch is on for slot recordings
   let arr = null; // recording the session into the arrangement: { segs: arranger() }
-  let sceneTempo = null; // a launched scene's tempo and meter, waiting for its frame: { at, bpm, beats }
+  let sceneTempo = null; // a launched scene's tempo, waiting for its frame in the engine: { changes, next, mark }
+  const table = new Map(); // lane → the engine's slot table as sent: per row { id (scene), key }
+  const sent = new Map(); // lane → launches sent to the engine (its status counts those it took)
+  const views = new Map(); // lane → the engine's last view of the track (mixwasm.js sessionView)
+  let slotGen = 0; // the latest table sync (an older one still waiting on a clip gives way)
+  let seeded = false;
+  let lastRefresh = 0; // when slots were last made again for the tempo where the playhead is
   let propsKey = ''; // what the properties panel shows, so it is only built again on change
 
   root.innerHTML = `
@@ -366,8 +455,8 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
 
   // The engine's clip for a slot, and its signature (what it plays), or null. `vel` (0..1, the
   // launch's velocity) scales its level by the slot's velocity amount.
-  async function clipFor(slot, vel = 1) {
-    let c = await song.sessionClip(slot);
+  async function clipFor(slot, vel = 1, opts = {}) {
+    let c = await song.sessionClip(slot, opts);
     if (!c) return null;
     const k = 1 - (slot.launch?.velocity || 0) * (1 - vel);
     if (k !== 1) c = c.midi ? { ...c, midi: { ...c.midi, notes: c.midi.notes.map(([t, d, p, v]) => [t, d, p, v * k]) } } : { ...c, audio: { ...c.audio, gain: c.audio.gain * k } };
@@ -387,7 +476,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       const slot = scene != null ? ses.slots[lane]?.[scene] : null;
       if (!slot) return { ...it, scene: null, n };
       if (!L.fitsTrack(ui.tracks[lane], slot)) return { ...it, scene: null, skip: true, n };
-      const c = await clipFor(slot, it.vel ?? 1);
+      const c = await clipFor(slot, it.vel ?? 1, it.made || {});
       return c ? { ...it, n, slot, ...c } : { ...it, scene: null, skip: true, n };
     }))).filter((m) => asked.current(m.lane, m.n)); // a later request for the track won
     if (!made.length) return;
@@ -403,15 +492,24 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       const extra = { auto: !!m.auto, follow: !!m.follow, ...(m.fsig ? { fsig: m.fsig } : {}) };
       if (m.scene == null) {
         // A stop: only for a track that is in the session or would be playing the arrangement.
-        if (!playing && !s?.playing) { laneOf(st, m.lane).active = true; engine.launch(m.lane, null, 0); continue; }
-        engine.launch(m.lane, null, at);
+        if (!playing && !s?.playing) { laneOf(st, m.lane).active = true; sendLaunch(m.lane, null, 0); continue; }
+        sendLaunch(m.lane, null, at);
         request(st, m.lane, null, at, 0, '', null, extra);
       } else {
         // Legato: it carries on from where the playing clip's loop has got to.
         const base = m.slot.launch.legato && playing && s?.playing && s.playing.at < at ? s.playing.at : null;
-        const clip = base != null ? { ...m.clip, origin: base } : m.clip;
-        engine.launch(m.lane, clip, at);
-        request(st, m.lane, m.scene, at, m.len, m.sig, clip, base != null ? { ...extra, base } : extra);
+        const row = rowOf(m.scene);
+        if (engine.launchSlot && (m.vel ?? 1) === 1 && row >= 0 && row < SLOT_ROWS) {
+          // From the engine's table (sent now if it isn't there as made), so its follow
+          // action and Repeat run in the engine.
+          putSlot(m.lane, row, m.scene, m, m.slot);
+          sendLaunchSlot(m.lane, row, at, base);
+          request(st, m.lane, m.scene, at, m.len, m.sig, m.clip, { ...extra, row, ...(base != null ? { base } : {}) });
+        } else {
+          const clip = base != null ? { ...m.clip, origin: base } : m.clip;
+          sendLaunch(m.lane, clip, at);
+          request(st, m.lane, m.scene, at, m.len, m.sig, clip, base != null ? { ...extra, base } : extra);
+        }
       }
     }
     if (!playing && made.some((m) => m.scene != null && !m.skip)) await play();
@@ -420,57 +518,143 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     return first;
   }
 
-  // The playhead reached `p`: requests due take over; each clip that starts sets up its follow
-  // action, and is written down when recording into the arrangement.
+  // The playhead reached `p`: requests due take over (as shown; the engine's status then says
+  // what really happened, and it is written down when recording into the arrangement).
   function advance(p) {
-    return tick(st, p, (lane, was, now, at) => {
-      if (arr) arr.segs.play(lane, now && { scene: now.scene, slot: session().slots[lane]?.[now.scene], base: now.at }, at);
-      if (releaseAfter.delete(lane) && now) stopLane(lane, now.scene);
-      if (now) scheduleFollow(lane);
-    });
+    return tick(st, p);
   }
 
-  // A clip that just started: its follow action, decided now (the dice are thrown once), is sent
-  // for its frame, long before it comes.
-  function scheduleFollow(lane) {
-    const s = st.get(lane);
-    const p = s?.playing;
-    if (!p || s.queued) return;
-    const ses = session();
-    const row = ses.slots[lane] || {};
-    const f = row[p.scene]?.follow;
-    const pick = f?.on ? pickFollow(f) : null;
-    if (!pick) return;
-    const filled = new Set(Object.keys(row).filter((id) => L.fitsTrack(ui.tracks[lane], row[id])));
-    const target = followTarget(pick.action, pick.jump, ses.scenes.map((x) => x.id), filled, p.scene);
-    if (target === undefined) return;
-    const at = Math.round(p.start + followFrames(f, p.len, tempo(), p.start));
-    launch([{ lane, scene: target, at, auto: true, follow: true, fsig: JSON.stringify(f) }]);
+  // ---- The engine's session clock ----
+
+  const sceneIds = () => session().scenes.map((x) => x.id);
+  const rowOf = (id) => sceneIds().indexOf(id);
+  const countLaunch = (lane) => sent.set(lane, (sent.get(lane) || 0) + 1);
+  // Every launch the page sends is counted, so a status from before the engine took it is
+  // not mistaken for the answer.
+  function sendLaunch(lane, clip, at) { countLaunch(lane); engine.launch(lane, clip, at); }
+  function sendLaunchSlot(lane, row, at, origin = null) { countLaunch(lane); engine.launchSlot(lane, row, at, origin); }
+
+  // Row `row` of a track's table in the engine holds slot `id` made as `c` (clipFor's), or
+  // nothing; sent only when it changed.
+  function putSlot(lane, row, id, c, slot) {
+    if (!engine.slot || row >= SLOT_ROWS) return;
+    if (!seeded) { seeded = true; engine.seedSession?.(Math.floor(Math.random() * 2 ** 52)); }
+    if (!table.has(lane)) table.set(lane, []);
+    const rows = table.get(lane);
+    const info = c ? slotInfo(slot, sceneIds()) : null;
+    const key = c ? `${c.sig}|${JSON.stringify(info)}` : '';
+    if ((rows[row]?.key ?? '') === key && rows[row]?.id === (c ? id : rows[row]?.id)) return;
+    rows[row] = c ? { id, key } : null;
+    engine.slot(lane, row, c ? c.clip : null, info);
   }
+
+  // Brings the engine's tables in line with the song's slots (each made at the tempo where the
+  // playhead is). `skipBusy`: leaves the slots that play or wait alone (a refresh for the tempo
+  // map: those keep the tempo they launched at).
+  async function syncSlots({ skipBusy = false } = {}) {
+    if (!engine.slot) return;
+    const gen = ++slotGen;
+    const ses = session();
+    const ids = ses.scenes.map((x) => x.id);
+    for (const t of ui.tracks) {
+      if (t.group) continue;
+      const lane = t.lane;
+      const rows = table.get(lane) || [];
+      const s = st.get(lane);
+      const playRow = rows.findIndex((r) => r && r.id === s?.playing?.scene);
+      const n = Math.min(SLOT_ROWS, Math.max(rows.length, ids.length));
+      for (let i = 0; i < n; i++) {
+        const id = ids[i];
+        const slot = id != null ? ses.slots[lane]?.[id] : null;
+        if (skipBusy && s && id != null && (s.playing?.scene === id || s.queued?.scene === id)) continue;
+        if (!slot || !L.fitsTrack(t, slot)) { if (rows[i]) putSlot(lane, i, id, null, null); continue; }
+        const c = await clipFor(slot);
+        if (gen !== slotGen) return; // a later sync does the rest
+        putSlot(lane, i, id, c, slot);
+      }
+      // Scenes moved: the playing clip's row is another now; it goes on from there at its
+      // next loop, as one seamless take-over.
+      const p = st.get(lane)?.playing;
+      const now = ids.indexOf(p?.scene);
+      if (ui.playing && p && playRow >= 0 && now >= 0 && now !== playRow && now < SLOT_ROWS && !st.get(lane).queued) {
+        const at = p.loopStart != null && p.len > 0 ? p.loopStart + p.len : nextLoop(p.at, p.len, pos());
+        sendLaunchSlot(lane, now, at, p.at);
+        request(st, lane, p.scene, at, p.len, p.sig, p.clip, { auto: true, row: now, base: p.at });
+      }
+    }
+  }
+
+  // The engine's status: what each track plays and what waits, as the engine's clock has it.
+  // It runs with the window hidden too (statuses keep coming): what plays is written into the
+  // arrangement while recording there, a Gate let go early stops its clip, and a scene's tempo
+  // that landed becomes the song's.
+  function fromEngine(status) {
+    const all = status.session;
+    if (!all || song.roomId !== room) return;
+    for (let lane = 0; lane < all.length; lane++) {
+      const v = all[lane];
+      if (!v && !st.has(lane)) continue;
+      const n = sent.get(lane) || 0;
+      if (v && v.launches > n) sent.set(lane, v.launches); // it took more (the page was reloaded)
+      else if ((v?.launches ?? 0) < n) continue; // our launch is on its way
+      const prev = views.get(lane);
+      views.set(lane, v);
+      const rows = table.get(lane) || [];
+      const ids = sceneIds().map((id, i) => rows[i]?.id ?? id);
+      const was = st.get(lane);
+      const now = stateFromView(v, ids, was);
+      const started = now.playing && (!prev?.playing || prev.playing.start !== now.playing.start || prev.playing.scene !== v.playing.scene);
+      const stopped = !now.playing && prev?.playing;
+      if (!now.active && !now.playing && !now.queued) st.delete(lane);
+      else st.set(lane, now);
+      if (started) {
+        if (arr) arr.segs.play(lane, { scene: now.playing.scene, slot: session().slots[lane]?.[now.playing.scene], base: now.playing.at }, now.playing.start);
+        if (releaseAfter.delete(lane)) stopLane(lane, now.playing.scene);
+      } else if (stopped && arr) {
+        arr.segs.play(lane, null, prev.next?.at ?? Math.round(status.position));
+      }
+    }
+    if (sceneTempo && (status.retimed || 0) >= sceneTempo.mark) {
+      const t = sceneTempo;
+      sceneTempo = null;
+      // The engine has it already: the song takes it (the clips keep their beats, as there).
+      song.timingApplied(t.next);
+      change('Scene tempo', (w, r) => L.setTempo(w, r, t.changes));
+    }
+  }
+  engine.onStatus?.((status) => fromEngine(status));
 
   const lanesOf = (lane) => (ui.tracks[lane]?.group ? children(lane) : [lane]);
   const launchSlot = (lane, scene, vel = 1) => launch(lanesOf(lane).map((l) => ({ lane: l, scene, vel })));
   // A scene: every track follows it; empty slots stop their track, as in Ableton (a track
   // with nothing to stop, in the session or the arrangement, is left as it is). A scene with a
   // tempo or meter sets the song's as it starts.
+  // While rolling, the tempo changes in the engine on the scene's launch frame (keeping the
+  // beat there), together with its clips, made at the new tempo; the song takes it when the
+  // engine says it landed. Stopped, it is the song's at once.
   async function launchScene(scene) {
     const ses = session();
     const busy = new Set(ui.clips.map((c) => c.lane));
     const sc = ses.scenes.find((x) => x.id === scene);
-    const at = await launch(ui.tracks.filter((t) => !t.group && (ses.slots[t.lane]?.[scene] || busy.has(t.lane) || st.get(t.lane))).map((t) => ({ lane: t.lane, scene })));
-    if (sc && (sc.bpm != null || sc.beats != null)) {
-      sceneTempo = { at: at ?? launchAt(pos(), { ...loopOpts(), quant: ses.quant }), bpm: sc.bpm, beats: sc.beats };
-      if (!ui.playing) applySceneTempo();
+    const lanes = ui.tracks.filter((t) => !t.group && (ses.slots[t.lane]?.[scene] || busy.has(t.lane) || st.get(t.lane)));
+    const was = tempo();
+    const changes = {};
+    if (sc?.bpm != null && sc.bpm !== was.bpm) changes.bpm = sc.bpm;
+    if (sc?.beats != null && sc.beats !== was.beats) changes.beats = sc.beats;
+    const tempoToo = Object.keys(changes).length > 0;
+    if (tempoToo && song.tempoLocked?.()) toast('The scene\'s tempo waits: the song is recording');
+    else if (tempoToo && !ui.playing) await change('Scene tempo', (w, r) => L.setTempo(w, r, changes));
+    else if (tempoToo) {
+      const next = L.tempoAfter(was, changes);
+      const at = launchAt(pos(), { ...loopOpts(), quant: ses.quant });
+      const landed = Math.round(L.keepBeatAt(was, next, at / RATE) * RATE);
+      sceneTempo = { changes, next, mark: (engine.status.retimed || 0) + 1 };
+      engine.timing(timingMessage(next), { keep: true, at });
+      // Launched on the same frame, made at the scene's tempo where it lands.
+      await launch(lanes.map((t) => ({ lane: t.lane, scene, at, made: { tempo: next, frame: landed } })));
+      return;
     }
-  }
-  function applySceneTempo() {
-    const t = sceneTempo;
-    sceneTempo = null;
-    const now = tempo();
-    const next = {};
-    if (t.bpm != null && t.bpm !== now.bpm) next.bpm = t.bpm;
-    if (t.beats != null && t.beats !== now.beats) next.beats = t.beats;
-    if (Object.keys(next).length) change('Scene tempo', (w, r) => L.setTempo(w, r, next));
+    await launch(lanes.map((t) => ({ lane: t.lane, scene })));
   }
   const stopTrack = (lane) => launch(lanesOf(lane).map((l) => ({ lane: l, scene: null })));
   // Stops a track at the quantisation of the slot it plays (Gate and Repeat let go).
@@ -493,6 +677,11 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const live = lanes.some((l) => { const s = st.get(l); return s?.playing?.scene === scene || (s?.queued?.scene === scene && !s.queued.auto); });
     if (mode === 'toggle' && live) return launch(lanes.map((l) => ({ lane: l, scene: null, quant: quantOf(ses.slots[l]?.[scene], ses.quant) })));
     if ((mode === 'gate' || mode === 'repeat') && who) held.set(who, { lanes, scene, mode });
+    // Repeat runs in the engine: the held clip goes again on each line of its quantisation.
+    if (mode === 'repeat' && who && engine.repeat) {
+      const row = rowOf(scene);
+      if (row >= 0 && row < SLOT_ROWS) for (const l of lanes) engine.repeat(l, row, repeatQuant(quantOf(ses.slots[l]?.[scene], ses.quant), tempo().beats));
+    }
     return launchSlot(lane, scene);
   }
 
@@ -502,26 +691,11 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const h = held.get(who);
     if (!h) return;
     held.delete(who);
+    if (h.mode === 'repeat') for (const l of h.lanes) engine.repeat?.(l, null);
     for (const l of h.lanes) {
       const s = st.get(l);
       if (s?.queued?.scene === h.scene && !s.queued.auto) releaseAfter.add(l);
       else if (s?.playing?.scene === h.scene) stopLane(l, h.scene);
-    }
-  }
-
-  // Repeat: each held clip is launched again on the next line of its quantisation (1/16 for
-  // none) as soon as the last one has started.
-  function repeatHeld() {
-    const p = pos();
-    for (const h of held.values()) {
-      if (h.mode !== 'repeat' || !ui.playing) continue;
-      for (const l of h.lanes) {
-        const s = st.get(l);
-        if (!s?.playing || s.playing.scene !== h.scene || s.queued) continue;
-        const slot = session().slots[l]?.[h.scene];
-        const q = gridFrames(quantOf(slot, globalQuant()), tempo()) == null ? '1/16' : quantOf(slot, globalQuant());
-        launch([{ lane: l, scene: h.scene, at: nextLine(Math.max(p, s.playing.start + 1), q, tempo()), auto: true }]);
-      }
     }
   }
 
@@ -530,23 +704,31 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     if (lanes.length) launch(lanes.map((lane) => ({ lane, scene: null })));
   }
 
+  // Repeat let go everywhere (the engine stops launching held clips).
+  function releaseRepeats() {
+    for (const h of held.values()) if (h.mode === 'repeat') for (const l of h.lanes) engine.repeat?.(l, null);
+    held.clear();
+  }
+
   function backToArrangement() {
     asked.cancelAll(); // clips still being prepared are not launched after it
-    held.clear();
+    releaseRepeats();
     releaseAfter.clear();
     arr?.segs.closeAll(Math.round(pos()));
     engine.backToArrangement();
     st.clear();
+    views.clear();
     paint();
   }
 
   // The transport stopped: so do the clips, and recording into the arrangement ends.
   function stopped() {
     asked.cancelAll();
-    held.clear();
+    releaseRepeats();
     releaseAfter.clear();
+    sceneTempo = null; // the engine drops a tempo still waiting when it stops
     if (arr) finishArrangementRecord();
-    for (const lane of stopAll(st)) engine.launch(lane, null, 0);
+    for (const lane of stopAll(st)) sendLaunch(lane, null, 0);
     if (recs.size) landRecordings(true);
     paint();
   }
@@ -559,32 +741,29 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   // After a change to the song: a playing slot that changed takes the change over at its next
   // loop (its notes, a new tempo); one that was emptied stops at the next bar. A follow action
   // whose settings changed is decided again.
+  // The engine's tables take every change (an edited slot that plays takes it over at its next
+  // loop there, and decides its follow action again); a clip launched with its own copy (no
+  // row: a landed recording, a velocity) is relaunched here.
   async function follow() {
     const ses = session();
+    const tables = syncSlots();
     for (const [lane, s] of st) {
       const p = s.playing;
       if (!p) continue;
       const slot = ses.slots[lane]?.[p.scene];
-      if (s.queued?.follow && JSON.stringify(slot?.follow) !== s.queued.fsig) {
-        // The follow action is called off: the clip goes round again from its next loop (a
-        // seamless restart), and decides again from there.
-        asked.take(lane);
-        const at = ui.playing ? nextLoop(p.at, p.len, pos()) : p.at;
-        engine.launch(lane, p.clip, at);
-        request(st, lane, p.scene, at, p.len, p.sig, p.clip, { auto: true });
-        continue;
-      }
       if (s.queued) continue;
       if (!slot || !L.fitsTrack(ui.tracks[lane], slot)) { launch([{ lane, scene: null }]); continue; }
+      if (engine.slot && views.get(lane)?.playing?.scene != null) continue;
       const n = asked.peek(lane); // a click while it waits wins over this
       const c = await clipFor(slot);
       if (!c || c.sig === p.sig || !asked.current(lane, n)) continue;
       const now = st.get(lane);
       if (now?.queued || now?.playing?.scene !== p.scene || now.playing.sig !== p.sig) continue;
       const at = ui.playing ? nextLoop(now.playing.at, p.len, pos()) : now.playing.at;
-      engine.launch(lane, c.clip, at);
+      sendLaunch(lane, c.clip, at);
       request(st, lane, p.scene, at, c.len, c.sig, c.clip, { auto: true });
     }
+    await tables;
   }
 
   // ---- Recording into slots ----
@@ -602,7 +781,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     for (const { lane, scene } of list) {
       asked.take(lane); // a clip still being prepared for the track doesn't start over it
       recs.set(lane, { scene, at, end: null, kind: ui.tracks[lane].instrument ? 'midi' : 'audio' });
-      engine.launch(lane, null, at);
+      sendLaunch(lane, null, at);
       request(st, lane, null, at);
     }
     if (!engineRec) {
@@ -623,7 +802,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     if (!r || r.end != null) return;
     const p = pos();
     if (p < r.at) { cancelRecording(lane); return; }
-    r.end = recordEnd(r.at, p, gridFrames(globalQuant(), tempo()));
+    r.end = recordEndAt(r.at, p, globalQuant(), tempo());
     paint();
   }
 
@@ -668,18 +847,21 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     for (const [lane] of due) recs.delete(lane);
     if (!recs.size) endEngineRecording();
     const t = tempo();
-    const beat = (60 / t.bpm) * RATE;
+    const map = L.tempoMap(t);
+    // Under a tempo map, beats are the map's from where it began.
+    const beatOf = (f) => L.beatAt(map, f / RATE);
     const count = Object.values(session().slots).reduce((n, row) => n + Object.keys(row).length, 0);
     const made = [];
     for (const [i, [lane, r]] of due.entries()) {
-      const loop = (r.end - r.at) / beat;
+      const b0 = beatOf(r.at);
+      const loop = beatOf(r.end) - b0;
       if (r.kind === 'midi') {
         const played = notes.get(lane);
-        made.push({ lane, r, slot: { kind: 'midi', name: 'Recorded', loop, notes: played.map((n) => ({ p: n.p, t: (n.t * RATE) / beat, d: (n.d * RATE) / beat, v: n.v })) } });
+        made.push({ lane, r, slot: { kind: 'midi', name: 'Recorded', loop, notes: played.map((n) => ({ p: n.p, t: beatOf(r.at + n.t * RATE) - b0, d: beatOf(r.at + (n.t + n.d) * RATE) - beatOf(r.at + n.t * RATE), v: n.v })) } });
       } else {
         const { left, right } = cutTakes(kept, lane, r.at, r.end);
         const m = await song.keepAudio(left, right);
-        made.push({ lane, r, slot: { kind: 'audio', media: m.media, name: `Recording ${count + i + 1}`, seconds: m.seconds, offset: 0, len: m.seconds, warp: { on: true, bpm: t.bpm }, loop } });
+        made.push({ lane, r, slot: { kind: 'audio', media: m.media, name: `Recording ${count + i + 1}`, seconds: m.seconds, offset: 0, len: m.seconds, warp: { on: true, bpm: Math.round(L.bpmAt(map, r.at / RATE) * 1000) / 1000 }, loop } });
       }
     }
     const ok = await change(made.length > 1 ? 'Record into slots' : 'Record into slot', (w, room) => made.map((x) => L.setSlot(w, room, x.lane, x.r.scene, x.slot)));
@@ -693,7 +875,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       // It starts where the recording ended (already passed: at once), its loop counted from
       // where the recording began.
       const clip = { ...c.clip, origin: x.r.at };
-      engine.launch(x.lane, clip, x.r.end);
+      sendLaunch(x.lane, clip, x.r.end);
       request(st, x.lane, x.r.scene, x.r.end, c.len, c.sig, clip, { base: x.r.at });
     }
     advance(Math.round(pos()));
@@ -969,14 +1151,14 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
         if (c.go.textContent !== txt) c.go.textContent = txt;
         if (mine && p >= r.at) {
           // How far into the bar it has got (its own loop isn't known until it ends).
-          const g = gridFrames(globalQuant(), tempo()) || gridFrames('1', tempo());
+          const g = gridFrames(globalQuant(), tempo(), r.at) || gridFrames('1', tempo(), r.at);
           const t = `scaleX(${(((p - r.at) % g) / g).toFixed(4)})`;
           if (c.bar.style.transform !== t) c.bar.style.transform = t;
         }
       }
       if (isPlaying) {
         playingScenes.add(c.scene);
-        const ph = ui.playing ? phaseOf(s.playing.at, s.playing.len, p) : 0;
+        const ph = ui.playing ? phaseOfPlaying(s.playing, p) : 0;
         const t = `scaleX(${(ph ?? 0).toFixed(4)})`;
         if (c.bar.style.transform !== t) c.bar.style.transform = t;
       }
@@ -1028,10 +1210,17 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       if (Math.abs(p - expect) > 0.05 * RATE) { jump(st, p - expect, p); rejoin(Math.round(expect), p); }
     }
     last = ui.playing ? { pos: p, time: now } : null;
-    if (song.roomId !== room) { room = song.roomId; st.clear(); recs.clear(); endEngineRecording(); arr = null; }
+    if (song.roomId !== room) {
+      room = song.roomId; st.clear(); recs.clear(); endEngineRecording(); arr = null; views.clear(); sceneTempo = null;
+      // Another song: the engine's tables are emptied, then filled from it.
+      for (const [lane, rows] of table) rows.forEach((r, i) => { if (r) engine.slot?.(lane, i, null); });
+      table.clear();
+      syncSlots();
+    }
     advance(p);
-    if (sceneTempo && ui.playing && p >= sceneTempo.at) applySceneTempo();
-    repeatHeld();
+    // Under a tempo map the slots waiting to be launched are made again, now and then, at the
+    // tempo where the playhead is (the playing ones keep the tempo they launched at).
+    if (ui.playing && now - lastRefresh > 1000 && !L.tempoMap(tempo()).steady) { lastRefresh = now; syncSlots({ skipBusy: true }); }
     if (recs.size) landRecordings();
     paint();
   }
@@ -1051,7 +1240,12 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const p = pos();
     const prev = last ? Math.round(last.pos + ((performance.now() - last.time) / 1000) * RATE) : p;
     const opts = { ...loopOpts(), quantOf: (lane, q) => quantOf(session().slots[lane]?.[q.scene], globalQuant()) };
-    for (const r of seekTo(st, p, opts, prev)) engine.launch(r.lane, r.clip, r.at);
+    // The engine's own requests (follow actions, Repeat) keep their distance there by themselves.
+    for (const r of seekTo(st, p, opts, prev)) {
+      if (r.auto) continue;
+      if (r.row != null && r.clip) sendLaunchSlot(r.lane, r.row, r.at, r.base ?? null);
+      else sendLaunch(r.lane, r.clip, r.at);
+    }
     if (ui.playing) rejoin(prev, p);
     if (recs.size) landRecordings(true, prev);
     last = ui.playing ? { pos: p, time: performance.now() } : null; // not a jump to follow again

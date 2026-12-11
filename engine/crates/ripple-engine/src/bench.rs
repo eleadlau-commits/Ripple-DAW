@@ -992,6 +992,138 @@ pub fn run_follow_chain(tracks: usize, block: usize, blocks: usize) -> Report {
     }
 }
 
+/// The same chain run by the engine's own session clock: each track's four slots (half
+/// audio, half MIDI, loops of a bar counted in beats) follow on with "Next" every bar, under a
+/// tempo map with a ramp, and nobody sends anything after the first launch.
+pub fn run_engine_follow_chain(tracks: usize, block: usize, blocks: usize) -> Report {
+    use crate::clock::{Follow, FollowAction};
+    use crate::session::{SessionClip, SlotEntry, SlotInfo};
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 8 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+    });
+    let bar = SAMPLE_RATE as u64 * 2;
+    let sample = noise_sample(0x5a1d_77e3, 0.2);
+    let notes = Arc::new(Notes::new(
+        (0..16u64)
+            .map(|k| Note {
+                start: k * bar / 16,
+                len: bar / 32,
+                pitch: 48 + (k * 7 % 24) as u8,
+                velocity: 0.8,
+            })
+            .collect(),
+    ));
+    ctl.send(Command::Retime {
+        bpm: 120.0,
+        beats: 4,
+        offset: 0,
+        map: Some(Arc::new(crate::TempoMap::new(
+            0,
+            &[
+                (0.0, 120.0, true),
+                (64.0, 100.0, false),
+                (128.0, 126.0, false),
+            ],
+            &[],
+        ))),
+        keep: false,
+        at: None,
+    })
+    .unwrap();
+    let follow = Follow {
+        on: true,
+        linked: true,
+        times: 1,
+        actions: [FollowAction::Next, FollowAction::None],
+        chances: [1.0, 0.0],
+        ..Default::default()
+    };
+    for t in 0..tracks {
+        let midi = t % 2 == 1;
+        if midi {
+            ctl.send(Command::SetInstrument {
+                track: t,
+                synth: Some(crate::synth::SynthSettings::default()),
+            })
+            .unwrap();
+        }
+        for scene in 0..4 {
+            let clip = if midi {
+                SessionClip {
+                    audio: None,
+                    midi: Some(MidiClip {
+                        id: 1,
+                        start: 0,
+                        len: bar,
+                        notes: notes.clone(),
+                    }),
+                    len: bar,
+                    origin: None,
+                }
+            } else {
+                let mut c = Clip::whole(1, 0, sample.clone());
+                c.offset = scene as u64 * bar;
+                c.len = bar;
+                SessionClip {
+                    audio: Some(c),
+                    midi: None,
+                    len: bar,
+                    origin: None,
+                }
+            };
+            ctl.send(Command::SetSlot {
+                track: t,
+                scene,
+                slot: Some(Box::new(SlotEntry {
+                    clip,
+                    info: SlotInfo {
+                        follow,
+                        legato: false,
+                        beats: 4.0,
+                    },
+                })),
+            })
+            .unwrap();
+        }
+        ctl.send(Command::LaunchSlot {
+            track: t,
+            scene: 0,
+            at: 0,
+            origin: None,
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    let (mut total, mut worst, mut sink) = (0.0, 0.0f64, 0.0f32);
+    for i in 0..blocks + 50 {
+        let t0 = Instant::now();
+        engine.process(&mut left, &mut right);
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        ctl.collect();
+        if i >= 50 {
+            total += us;
+            worst = worst.max(us);
+        }
+        sink += left[block / 2];
+    }
+    std::hint::black_box(sink);
+    Report {
+        tracks,
+        block,
+        mean_us: total / blocks as f64,
+        worst_us: worst,
+        budget_us: block as f64 / SAMPLE_RATE as f64 * 1e6,
+    }
+}
+
 fn warm_up(engine: &mut Engine, left: &mut [f32], right: &mut [f32]) {
     for _ in 0..50 {
         engine.process(left, right);

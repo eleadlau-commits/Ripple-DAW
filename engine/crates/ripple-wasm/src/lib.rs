@@ -18,8 +18,9 @@ use ripple_engine::master::LimiterSettings;
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::{
-    new, Clip, Command, Config, Control, Controller, Engine, Envelope, EventKind, Input, MidiClip,
-    Monitor, Note, Notes, Param, Recording, Sample, SessionClip, TrackInput,
+    new, Clip, Command, Config, Control, Controller, Engine, Envelope, EventKind, Follow,
+    FollowAction, Input, MidiClip, Monitor, Note, Notes, Param, Quant, Recording, Sample,
+    SessionClip, SlotEntry, SlotInfo, TrackInput,
 };
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -62,7 +63,14 @@ struct State {
     /// Settings for the next `rl_sampler` and `rl_pad`.
     sampler: [f32; SAMPLER_SETTINGS],
     pad: [f32; PAD_SETTINGS],
+    /// Settings for the next `rl_slot_audio` or `rl_slot_midi`.
+    slot_info: SlotInfo,
+    /// Each track's session for `rl_session_ptr`, `SESSION_FIELDS` a track.
+    session: Vec<f64>,
 }
+
+/// How many numbers `rl_session_ptr` gives a track.
+pub const SESSION_FIELDS: usize = 9;
 
 /// How many f32 settings `rl_sampler` and `rl_pad` read.
 const SAMPLER_SETTINGS: usize = 24;
@@ -206,6 +214,8 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             effect: [0.0; EFFECT_FLOATS],
             sampler: [0.0; SAMPLER_SETTINGS],
             pad: [0.0; PAD_SETTINGS],
+            slot_info: SlotInfo::default(),
+            session: Vec::new(),
         })
     });
     0
@@ -609,6 +619,19 @@ pub extern "C" fn rl_tempo_map_ptr(points: u32, meters: u32) -> usize {
 #[no_mangle]
 pub extern "C" fn rl_tempo_map(points: u32, meters: u32, offset: f64) -> i32 {
     with(|st| {
+        let map = tempo_map_of(st, points, meters, offset);
+        send(st, Command::SetTempoMap(map))
+    })
+}
+
+/// The map written at `rl_tempo_map_ptr` (taken), or none.
+fn tempo_map_of(
+    st: &mut State,
+    points: u32,
+    meters: u32,
+    offset: f64,
+) -> Option<Arc<ripple_engine::TempoMap>> {
+    {
         let (p, m) = (points as usize, meters as usize);
         let map = (p > 0 && st.points.len() >= p * 3 + m * 2).then(|| {
             let (pts, rest) = st.points.split_at(p * 3);
@@ -627,8 +650,8 @@ pub extern "C" fn rl_tempo_map(points: u32, meters: u32, offset: f64) -> i32 {
             ))
         });
         st.points.clear();
-        send(st, Command::SetTempoMap(map))
-    })
+        map
+    }
 }
 
 #[no_mangle]
@@ -1183,6 +1206,238 @@ pub extern "C" fn rl_launch_midi(track: u32, len: f64, loop_len: f64, at: f64, o
 #[no_mangle]
 pub extern "C" fn rl_launch_stop(track: u32, at: f64) -> i32 {
     with(|st| launch(st, track, None, at))
+}
+
+/// Session view: the follow action, legato and loop length (beats; 0: frames whatever the
+/// tempo) of the next `rl_slot_audio` or `rl_slot_midi`. Actions are numbered as
+/// `FollowAction::from_index` (0 none, 1 stop, 2 again, 3 previous, 4 next, 5 first, 6 last,
+/// 7 any, 8 other, 9 jump); jumps are scene rows, negative for none.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rl_slot_info(
+    on: u32,
+    linked: u32,
+    times: u32,
+    time: f64,
+    a: u32,
+    b: u32,
+    chance_a: f32,
+    chance_b: f32,
+    jump_a: i32,
+    jump_b: i32,
+    legato: u32,
+    beats: f64,
+) -> i32 {
+    let jump = |j: i32| u16::try_from(j).ok();
+    with(|st| {
+        st.slot_info = SlotInfo {
+            follow: Follow {
+                on: on != 0,
+                linked: linked != 0,
+                times,
+                time,
+                actions: [FollowAction::from_index(a), FollowAction::from_index(b)],
+                chances: [chance_a, chance_b],
+                jumps: [jump(jump_a), jump(jump_b)],
+            },
+            legato: legato != 0,
+            beats: beats.max(0.0),
+        };
+        0
+    })
+}
+
+/// Session view: slot `scene` of `track`'s table holds a sample on a loop (as
+/// `rl_launch_audio`), with the settings of the last `rl_slot_info`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rl_slot_audio(
+    track: u32,
+    scene: u32,
+    sample: u32,
+    offset: f64,
+    len: f64,
+    gain: f32,
+    fade_in: u32,
+    fade_out: u32,
+    loop_len: f64,
+) -> i32 {
+    with(|st| {
+        let Some(Slot::Ready(s)) = st.samples.get(sample as usize) else {
+            return -2;
+        };
+        let audio = Clip {
+            id: 0,
+            start: 0,
+            offset: offset.max(0.0) as u64,
+            len: len.max(0.0) as u64,
+            gain,
+            fade_in,
+            fade_out,
+            sample: s.clone(),
+        };
+        let clip = SessionClip {
+            audio: Some(audio),
+            midi: None,
+            len: loop_len.max(0.0) as u64,
+            origin: None,
+        };
+        set_slot(st, track, scene, Some(clip))
+    })
+}
+
+/// Session view: slot `scene` of `track`'s table holds the notes just written at
+/// `rl_notes_ptr` (as `rl_launch_midi`), with the settings of the last `rl_slot_info`.
+#[no_mangle]
+pub extern "C" fn rl_slot_midi(track: u32, scene: u32, len: f64, loop_len: f64) -> i32 {
+    with(|st| {
+        let notes = take_notes(st);
+        let controls = take_controls(st);
+        let clip = SessionClip {
+            audio: None,
+            midi: Some(MidiClip {
+                id: 0,
+                start: 0,
+                len: len.max(0.0) as u64,
+                notes: Arc::new(Notes::with_controls(notes, controls)),
+            }),
+            len: loop_len.max(0.0) as u64,
+            origin: None,
+        };
+        set_slot(st, track, scene, Some(clip))
+    })
+}
+
+/// Session view: empties slot `scene` of `track`'s table.
+#[no_mangle]
+pub extern "C" fn rl_slot_clear(track: u32, scene: u32) -> i32 {
+    with(|st| set_slot(st, track, scene, None))
+}
+
+fn set_slot(st: &mut State, track: u32, scene: u32, clip: Option<SessionClip>) -> i32 {
+    let info = std::mem::take(&mut st.slot_info);
+    send(
+        st,
+        Command::SetSlot {
+            track: track as usize,
+            scene: scene as usize,
+            slot: clip.map(|clip| Box::new(SlotEntry { clip, info })),
+        },
+    )
+}
+
+/// Session view: plays slot `scene` of `track`'s table from frame `at`, its loop counted from
+/// `origin` (legato; negative for none).
+#[no_mangle]
+pub extern "C" fn rl_launch_slot(track: u32, scene: u32, at: f64, origin: f64) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::LaunchSlot {
+                track: track as usize,
+                scene: scene.min(u16::MAX as u32) as u16,
+                at: at.max(0.0) as u64,
+                origin: (origin >= 0.0).then_some(origin as u64),
+            },
+        )
+    })
+}
+
+/// Session view: Repeat held on slot `scene` of `track` (negative: let go), on lines of
+/// `kind` 0 none (a sixteenth), 1 every `value` bars, 2 every `value` beats.
+#[no_mangle]
+pub extern "C" fn rl_repeat(track: u32, scene: i32, kind: u32, value: f64) -> i32 {
+    let quant = match kind {
+        1 => Quant::Bars(value.max(1.0) as u32),
+        2 => Quant::Beats(value),
+        _ => Quant::None,
+    };
+    with(|st| {
+        send(
+            st,
+            Command::Repeat {
+                track: track as usize,
+                repeat: u16::try_from(scene).ok().map(|s| (s, quant)),
+            },
+        )
+    })
+}
+
+/// How many tempo changes that waited for their frame have come (a scene's tempo landed).
+#[no_mangle]
+pub extern "C" fn rl_retimed() -> f64 {
+    with(|st| st.ctl.status().retimed() as f64)
+}
+
+/// Seeds the follow actions' dice.
+#[no_mangle]
+pub extern "C" fn rl_session_seed(seed: f64) -> i32 {
+    with(|st| send(st, Command::SeedSession(seed.max(0.0) as u64)))
+}
+
+/// The song's tempo all at once (`Command::Retime`): the grid, and the map written at
+/// `rl_tempo_map_ptr` (no points: none). `keep` 1 keeps the music on its beat; `at` (negative:
+/// now) waits for the playhead to reach that frame.
+#[no_mangle]
+pub extern "C" fn rl_retime(
+    bpm: f32,
+    beats: u32,
+    offset: f64,
+    points: u32,
+    meters: u32,
+    keep: u32,
+    at: f64,
+) -> i32 {
+    with(|st| {
+        let map = tempo_map_of(st, points, meters, offset);
+        send(
+            st,
+            Command::Retime {
+                bpm,
+                beats,
+                offset: offset.max(0.0) as u64,
+                map,
+                keep: keep != 0,
+                at: (at >= 0.0).then_some(at as u64),
+            },
+        )
+    })
+}
+
+/// Each of the first `tracks` tracks' session as of the last block, `SESSION_FIELDS` numbers
+/// a track: flags (1 in the session, 2 playing, 4 something waiting, 8 it is a stop, 16 the
+/// engine asked for it, 32 a follow action), launches taken, the playing slot (-1: none or a
+/// clip of its own), its loop's base, the frame it started on, the time round it is in (start,
+/// frames), the waiting slot (-1) and its frame.
+#[no_mangle]
+pub extern "C" fn rl_session_ptr(tracks: u32) -> usize {
+    with(|st| {
+        st.session.resize(tracks as usize * SESSION_FIELDS, 0.0);
+        for t in 0..tracks as usize {
+            let v = st.ctl.status().session(t);
+            let p = v.playing.unwrap_or_default();
+            let n = v.next.unwrap_or_default();
+            let flags = v.active as u32
+                | (v.playing.is_some() as u32) << 1
+                | (v.next.is_some() as u32) << 2
+                | (n.stop as u32) << 3
+                | (n.auto as u32) << 4
+                | (n.follow as u32) << 5;
+            let scene = |s: Option<u16>| s.map_or(-1.0, |s| s as f64);
+            st.session[t * SESSION_FIELDS..(t + 1) * SESSION_FIELDS].copy_from_slice(&[
+                flags as f64,
+                v.launches as f64,
+                scene(p.scene),
+                p.base as f64,
+                p.start as f64,
+                p.loop_start as f64,
+                p.loop_len as f64,
+                scene(n.scene),
+                n.at as f64,
+            ]);
+        }
+        st.session.as_ptr() as usize
+    })
 }
 
 /// Session view: every track stops its clip and plays the arrangement again.
@@ -1996,6 +2251,41 @@ mod tests {
         rl_process(128);
         rl_tempo_map_ptr(0, 0);
         assert_eq!(rl_tempo_map(0, 0, 0.0), 0);
+        rl_process(128);
+
+        // The session clock: two slots following each other every beat, launched, seen in
+        // the session numbers; then a tempo change that keeps the beat.
+        rl_stop();
+        rl_seek(0.0);
+        rl_retime(120.0, 4, 0.0, 0, 0, 0, -1.0);
+        rl_session_seed(3.0);
+        for scene in 0..2 {
+            assert_eq!(
+                rl_slot_info(1, 1, 1, 0.0, 4, 0, 1.0, 0.0, -1, -1, 0, 1.0),
+                0
+            );
+            assert_eq!(
+                rl_slot_audio(3, scene, id, 0.0, 24_000.0, 1.0, 0, 0, 24_000.0),
+                0
+            );
+        }
+        rl_play();
+        assert_eq!(rl_launch_slot(3, 0, 0.0, -1.0), 0);
+        for _ in 0..200 {
+            rl_process(128); // 25600 frames: past beat 2
+        }
+        // SAFETY: four tracks of SESSION_FIELDS numbers.
+        let s = unsafe {
+            std::slice::from_raw_parts(rl_session_ptr(4) as *const f64, 4 * SESSION_FIELDS)
+        };
+        let t = &s[3 * SESSION_FIELDS..];
+        assert_eq!(t[0] as u32 & 0b10111, 0b10111, "playing, a follow waiting");
+        assert_eq!((t[2], t[4], t[7], t[8]), (1.0, 24_000.0, 0.0, 48_000.0));
+        assert_eq!(rl_repeat(3, 1, 2, 0.5), 0);
+        assert_eq!(rl_retime(60.0, 4, 0.0, 0, 0, 1, -1.0), 0);
+        rl_process(128);
+        assert_eq!(rl_position(), 2.0 * 25_600.0 + 128.0);
+        assert_eq!(rl_slot_clear(3, 1), 0);
         rl_process(128);
     }
 }

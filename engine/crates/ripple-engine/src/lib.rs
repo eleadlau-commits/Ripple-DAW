@@ -18,13 +18,15 @@
 //! the control side and [`Controller::take_recordings`] hands finished takes out as [`Sample`]s.
 
 pub mod bench;
+pub mod clock;
 pub mod devices;
 mod dsp;
 pub mod effects;
 pub mod fx;
 pub mod master;
 pub mod session;
-pub use session::SessionClip;
+pub use clock::{Follow, FollowAction, Quant};
+pub use session::{NextView, PlayingView, SessionClip, SessionView, SlotEntry, SlotInfo, SCENES};
 pub mod params;
 pub mod routing;
 pub mod sampler;
@@ -303,6 +305,8 @@ enum Garbage {
     Envelope(Arc<Envelope>),
     #[allow(dead_code)]
     Session(Box<SessionClip>),
+    #[allow(dead_code)]
+    Slot(Box<SlotEntry>),
     #[allow(dead_code)]
     Memory(effects::Memory),
     #[allow(dead_code)]
@@ -779,6 +783,46 @@ pub enum Command {
     },
     /// Every track stops its session clip and plays the arrangement again.
     BackToArrangement,
+    /// The song's tempo all at once: the grid of [`Command::SetTempo`] and the map of
+    /// [`Command::SetTempoMap`]. With `keep` the music keeps its place, as in Live: the
+    /// transport, the loop and every frame the session holds move to the frame of the same
+    /// beat under the new tempo, in one step. With `at` it happens as the rolling playhead
+    /// reaches that frame (a scene's tempo, on its launch frame); a later one with `at`
+    /// replaces one waiting, and stopping drops it. Old maps go back to be freed.
+    Retime {
+        bpm: f32,
+        beats: u32,
+        offset: u64,
+        map: Option<Arc<TempoMap>>,
+        keep: bool,
+        at: Option<u64>,
+    },
+    /// Session view: the clip in slot `scene` (0..[`SCENES`]) of a track's table, with its
+    /// follow action, legato and loop in beats, or none. The engine launches from the table
+    /// on its own (follow actions, Repeat, an edited slot taking over at its next loop). What
+    /// was there goes back; a clip that plays from it plays on.
+    SetSlot {
+        track: usize,
+        scene: usize,
+        slot: Option<Box<SlotEntry>>,
+    },
+    /// Session view: plays the clip in slot `scene` of the track's table from frame `at`, as
+    /// [`Command::Launch`] does, its loop counted from `origin` (legato) if given. Refused
+    /// for an empty slot.
+    LaunchSlot {
+        track: usize,
+        scene: u16,
+        at: u64,
+        origin: Option<u64>,
+    },
+    /// Session view: Repeat held on a slot (launched again on each line of the quantisation
+    /// once it has started), or let go (`None`).
+    Repeat {
+        track: usize,
+        repeat: Option<(u16, Quant)>,
+    },
+    /// Seeds the dice of the follow actions.
+    SeedSession(u64),
     /// Automates parameter `id` (normalised 0..1) of the plug-in in `slot` of a track, or stops
     /// (`None`). Refused when the track already automates [`PLUGIN_AUTOS`] plug-in parameters.
     SetPluginAutomation {
@@ -922,6 +966,18 @@ pub struct Status {
     /// a ring; `scope_at` counts every frame written. For the spectrum analyser.
     scope: Box<[AtomicU32]>,
     scope_at: AtomicU64,
+    /// Each track's session, as [`SessionView`] packs it (see [`Status::session`]).
+    session: Box<[SessionWords]>,
+    /// Tempo changes that waited for their frame ([`Command::Retime`] with `at`) and came.
+    retimed: AtomicU32,
+}
+
+/// A track's [`SessionView`] in words, behind a sequence number: odd while it is written, so
+/// a reader on another thread sees one whole view.
+#[derive(Debug, Default)]
+struct SessionWords {
+    seq: AtomicU32,
+    w: [AtomicU64; 7],
 }
 
 impl Status {
@@ -956,6 +1012,86 @@ impl Status {
             loudness: [0, 1, 2].map(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
             scope: (0..master::SCOPE).map(|_| AtomicU32::new(0)).collect(),
             scope_at: AtomicU64::new(0),
+            session: (0..tracks).map(|_| SessionWords::default()).collect(),
+            retimed: AtomicU32::new(0),
+        }
+    }
+
+    /// Writes a track's session view (the audio thread, once a block).
+    fn write_session(&self, track: usize, v: &SessionView) {
+        let Some(r) = self.session.get(track) else {
+            return;
+        };
+        let p = v.playing.unwrap_or_default();
+        let n = v.next.unwrap_or_default();
+        let scene = |s: Option<u16>| s.map_or(0, |s| s as u64 + 1);
+        let flags = v.active as u64
+            | (n.stop as u64) << 1
+            | (n.auto as u64) << 2
+            | (n.follow as u64) << 3
+            | (v.playing.is_some() as u64) << 4
+            | (v.next.is_some() as u64) << 5
+            | (v.launches as u64) << 32;
+        let words = [
+            flags,
+            scene(p.scene) | scene(n.scene) << 16,
+            p.base,
+            p.start,
+            p.loop_start,
+            p.loop_len,
+            n.at,
+        ];
+        let s = r.seq.load(Ordering::Relaxed);
+        r.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        for (a, w) in r.w.iter().zip(words) {
+            a.store(w, Ordering::Relaxed);
+        }
+        r.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// How many tempo changes that waited for their frame have come (a scene's tempo landed).
+    pub fn retimed(&self) -> u32 {
+        self.retimed.load(Ordering::Relaxed)
+    }
+
+    /// What a track's session does: what plays (from which slot, its loop's base and the
+    /// time round it is in) and what waits, as of the last block. Readable from any thread.
+    pub fn session(&self, track: usize) -> SessionView {
+        let Some(r) = self.session.get(track) else {
+            return SessionView::default();
+        };
+        let mut w = [0u64; 7];
+        for _ in 0..64 {
+            let s1 = r.seq.load(Ordering::Acquire);
+            for (x, a) in w.iter_mut().zip(&r.w) {
+                *x = a.load(Ordering::Relaxed);
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            if s1 % 2 == 0 && r.seq.load(Ordering::Relaxed) == s1 {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        let flag = |b: u32| w[0] >> b & 1 == 1;
+        let scene = |x: u64| (x & 0xffff).checked_sub(1).map(|s| s as u16);
+        SessionView {
+            active: flag(0),
+            launches: (w[0] >> 32) as u32,
+            playing: flag(4).then(|| PlayingView {
+                scene: scene(w[1]),
+                base: w[2],
+                start: w[3],
+                loop_start: w[4],
+                loop_len: w[5],
+            }),
+            next: flag(5).then(|| NextView {
+                scene: scene(w[1] >> 16),
+                stop: flag(1),
+                at: w[6],
+                auto: flag(2),
+                follow: flag(3),
+            }),
         }
     }
 
@@ -1067,6 +1203,23 @@ impl Take {
     }
 }
 
+/// Sends `g` back to be freed; never frees on the audio thread: leaks instead, and says so.
+fn give_back(returned: &mut rtrb::Producer<Garbage>, status: &Status, g: Garbage) {
+    if let Err(rtrb::PushError::Full(g)) = returned.push(g) {
+        std::mem::forget(g);
+        status.leaked.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A session clip let go of: its box goes back (a slot reference has none).
+fn discard_held(returned: &mut rtrb::Producer<Garbage>, status: &Status, h: session::Held) {
+    match h {
+        session::Held::Own(c) => give_back(returned, status, Garbage::Session(c)),
+        session::Held::Retired(e) => give_back(returned, status, Garbage::Slot(e)),
+        session::Held::Slot(_) => {}
+    }
+}
+
 /// Peaks are never negative, so their f32 bit patterns order like the numbers.
 fn raise_peak(slot: &AtomicU32, value: f32) {
     slot.fetch_max(value.to_bits(), Ordering::Relaxed);
@@ -1122,6 +1275,16 @@ impl Controller {
                     c.audio = c.audio.take().map(Clip::clamped);
                 }
                 Command::Launch { track, clip, at }
+            }
+            Command::SetSlot {
+                track,
+                scene,
+                mut slot,
+            } => {
+                if let Some(e) = slot.as_deref_mut() {
+                    e.clip.audio = e.clip.audio.take().map(Clip::clamped);
+                }
+                Command::SetSlot { track, scene, slot }
             }
             Command::SetTrackEffect { track, effect } => {
                 // A Reverb or Delay switched on for the first time needs its buffers: they are
@@ -1198,6 +1361,9 @@ impl Controller {
             | C::SetInstrument { track, .. }
             | C::NoteOn { track, .. }
             | C::Launch { track, .. }
+            | C::SetSlot { track, .. }
+            | C::LaunchSlot { track, .. }
+            | C::Repeat { track, .. }
             | C::SetPluginAutomation { track, .. }
             | C::SetPlugin { track, .. }
             | C::NoteOff { track, .. }
@@ -1656,6 +1822,21 @@ impl Track {
         }
     }
 
+    /// Its compensation delays drop what they hold.
+    fn forget_delays(&mut self) {
+        self.pdc.forget();
+        self.send_delay.forget();
+        for d in &mut self.key_delay {
+            d.forget();
+        }
+        if let Some(r) = &mut self.ret_in {
+            r.input.forget();
+            for d in &mut r.pair {
+                d.forget();
+            }
+        }
+    }
+
     fn monitoring(&self) -> bool {
         // An instrument track hears live notes when armed (or set to In); an audio track
         // needs an input too.
@@ -1713,6 +1894,11 @@ pub struct Engine {
     live_in: rtrb::Consumer<LiveNote>,
     /// Frames made since the engine started (see [`Engine::clock`]).
     clock: u64,
+    /// The follow actions' dice.
+    rng: clock::Rng,
+    /// A tempo change waiting for its frame ([`Command::Retime`] with `at`): the frame, the
+    /// grid, the map, and whether the music keeps its place.
+    retime_at: Option<(u64, dsp::Grid, Option<Arc<TempoMap>>, bool)>,
 }
 
 /// Makes the two halves of an engine.
@@ -1847,6 +2033,8 @@ pub fn new(config: Config) -> (Engine, Controller) {
         rec_data: data_tx,
         live_in: live_rx,
         clock: 0,
+        rng: clock::Rng::default(),
+        retime_at: None,
     };
     (
         engine,
@@ -1944,6 +2132,17 @@ impl Engine {
         let n = left.len().min(right.len());
         let mut done = 0;
         while done < n {
+            // A scene's tempo on its frame.
+            if self.playing && self.counting == 0 {
+                if let Some(at) = self.retime_at.as_ref().map(|r| r.0) {
+                    if self.position >= at {
+                        if let Some((_, grid, map, keep)) = self.retime_at.take() {
+                            self.retime(grid, map, keep);
+                            self.status.retimed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
             let mut len = (n - done).min(self.config.max_block);
             // Split at the count-in's end and at the loop's end, so each wraps on its frame.
             if self.playing && self.counting > 0 {
@@ -1951,6 +2150,11 @@ impl Engine {
             } else if let (true, Some((_, b))) = (self.playing, self.loop_range) {
                 if self.position < b {
                     len = len.min((b - self.position) as usize);
+                }
+            }
+            if let (true, Some((at, ..))) = (self.playing && self.counting == 0, &self.retime_at) {
+                if *at > self.position {
+                    len = len.min((*at - self.position) as usize);
                 }
             }
             self.process_block(
@@ -1976,6 +2180,17 @@ impl Engine {
         }
         self.status.position.store(self.position, Ordering::Relaxed);
         self.status.playing.store(self.playing, Ordering::Relaxed);
+        // Each track's session for the page, while it has one (and once more as it ends).
+        let tl = clock::Timeline::new(self.tempo, self.tempo_map.as_deref());
+        for (t, track) in self.tracks.iter_mut().take(self.config.tracks).enumerate() {
+            let s = &mut track.session;
+            let idle = s.idle();
+            if idle && !s.shown {
+                continue;
+            }
+            s.shown = !idle;
+            self.status.write_session(t, &s.view(self.position, &tl));
+        }
         self.status
             .recording
             .store(self.recording, Ordering::Relaxed);
@@ -1987,10 +2202,42 @@ impl Engine {
     }
 
     fn discard(&mut self, g: Garbage) {
-        if let Err(rtrb::PushError::Full(g)) = self.returned.push(g) {
-            // Never free on the audio thread: leak instead, and say so.
-            std::mem::forget(g);
-            self.status.leaked.fetch_add(1, Ordering::Relaxed);
+        give_back(&mut self.returned, &self.status, g);
+    }
+
+    fn discard_held(&mut self, h: session::Held) {
+        discard_held(&mut self.returned, &self.status, h);
+    }
+
+    /// The tempo becomes `grid` and `map`; with `keep`, everything that runs on the timeline
+    /// keeps its beat (see [`Command::Retime`]).
+    fn retime(&mut self, grid: dsp::Grid, map: Option<Arc<TempoMap>>, keep: bool) {
+        let old_grid = std::mem::replace(&mut self.tempo, grid);
+        let old_map = std::mem::replace(&mut self.tempo_map, map);
+        let mut moved = false;
+        if keep {
+            let old = clock::Timeline::new(old_grid, old_map.as_deref());
+            let new = clock::Timeline::new(self.tempo, self.tempo_map.as_deref());
+            if !old.same(&new) {
+                let to = |f: u64| clock::keep_beat(&old, &new, f as f64).round().max(0.0) as u64;
+                let p = to(self.position);
+                moved = p != self.position;
+                self.position = p;
+                self.loop_range = self
+                    .loop_range
+                    .map(|(a, b)| (to(a), to(b)))
+                    .filter(|(a, b)| b > a);
+                for t in &mut self.tracks {
+                    t.session.retime(&old, &new);
+                }
+            }
+        }
+        if moved && self.playing && self.counting == 0 {
+            // As a seek: the notes sounding end (their clips come again at the new tempo).
+            self.release_all_notes();
+        }
+        if let Some(old) = old_map {
+            self.discard(Garbage::TempoMap(old));
         }
     }
 
@@ -2072,6 +2319,9 @@ impl Engine {
                 Command::Stop => {
                     self.playing = false;
                     self.counting = 0;
+                    if let Some((_, _, Some(map), _)) = self.retime_at.take() {
+                        self.discard(Garbage::TempoMap(map));
+                    }
                     for t in &mut self.tracks {
                         t.builtin_reset_controls();
                     }
@@ -2081,6 +2331,9 @@ impl Engine {
                     self.release_all_notes();
                     for t in &mut self.tracks {
                         t.builtin_reset_controls();
+                        // What the delays held is from where the playhead was: a delay that
+                        // changes later has no history from there to fade from.
+                        t.forget_delays();
                     }
                     for t in &mut self.tracks {
                         t.session.seek(at);
@@ -2544,7 +2797,7 @@ impl Engine {
                 Command::Launch { track, clip, at } => match self.tracks.get_mut(track) {
                     Some(t) => {
                         if let Some(old) = t.session.launch(clip, at) {
-                            self.discard(Garbage::Session(old));
+                            self.discard_held(old);
                         }
                     }
                     None => {
@@ -2567,10 +2820,65 @@ impl Engine {
                             }
                         }
                         for c in [a, b].into_iter().flatten() {
-                            self.discard(Garbage::Session(c));
+                            self.discard_held(c);
                         }
                     }
                 }
+                Command::Retime {
+                    bpm,
+                    beats,
+                    offset,
+                    map,
+                    keep,
+                    at,
+                } => {
+                    let grid = dsp::Grid::new(bpm, beats, offset);
+                    match at {
+                        None => self.retime(grid, map, keep),
+                        Some(at) => {
+                            if let Some((_, _, Some(old), _)) =
+                                self.retime_at.replace((at, grid, map, keep))
+                            {
+                                self.discard(Garbage::TempoMap(old));
+                            }
+                        }
+                    }
+                }
+                Command::SetSlot { track, scene, slot } => {
+                    let fits = track < self.config.tracks && scene < SCENES;
+                    let old = match self.tracks.get_mut(track) {
+                        Some(t) if fits => t.session.set_slot(scene, slot),
+                        _ => {
+                            self.refuse();
+                            slot
+                        }
+                    };
+                    if let Some(old) = old {
+                        self.discard(Garbage::Slot(old));
+                    }
+                }
+                Command::LaunchSlot {
+                    track,
+                    scene,
+                    at,
+                    origin,
+                } => match self
+                    .tracks
+                    .get_mut(track)
+                    .map(|t| t.session.launch_slot(scene, at, origin))
+                {
+                    Some(Ok(old)) => {
+                        if let Some(old) = old {
+                            self.discard_held(old);
+                        }
+                    }
+                    _ => self.refuse(),
+                },
+                Command::Repeat { track, repeat } => match self.tracks.get_mut(track) {
+                    Some(t) => t.session.set_repeat(repeat),
+                    None => self.refuse(),
+                },
+                Command::SeedSession(seed) => self.rng = clock::Rng::new(seed),
                 Command::SetInstrumentKind { track, kind } => match self.tracks.get_mut(track) {
                     Some(t) => {
                         if t.kind != kind {
@@ -2829,6 +3137,8 @@ impl Engine {
             None => self.tempo.beat,
             Some(_) => 60.0 * SAMPLE_RATE as f64 / transport.bpm,
         };
+        // The tempo the session's loops count in.
+        let tl = clock::Timeline::new(self.tempo, self.tempo_map.as_deref());
         let rt = &mut self.routing;
         rt.fed.fill(false);
         rt.tapped.fill(false);
@@ -2931,11 +3241,10 @@ impl Engine {
                 track.current = target;
                 track.fader_current = send_fader;
                 track.send_current = send_target;
-                if holding {
-                    // Its held-back tail is not to be heard later.
-                    track.pdc.forget();
-                    track.send_delay.forget();
-                }
+                // Its held-back tail is not to be heard later, nor its history read when a
+                // delay grows.
+                track.pdc.forget();
+                track.send_delay.forget();
                 if track.instrument {
                     track.skip_notes(rolling, from, n, self.clock);
                 }
@@ -2959,7 +3268,7 @@ impl Engine {
                     }
                 }
                 if rolling && track.session.busy(from, n) {
-                    any |= track.session.mix(from, sl, sr);
+                    any |= track.session.mix(from, sl, sr, &tl);
                 }
             }
             if track.instrument {
@@ -2987,7 +3296,10 @@ impl Engine {
                         }
                     }
                 }
-                if rolling && track.session.busy(from, n) && !track.session.notes(from, n, events) {
+                if rolling
+                    && track.session.busy(from, n)
+                    && !track.session.notes(from, n, events, &tl)
+                {
                     self.status.refused.fetch_add(1, Ordering::Relaxed);
                 }
                 if track.player.is_some() {
@@ -3225,12 +3537,12 @@ impl Engine {
 
         // Session clips launched or stopped this block take over from here.
         if rolling {
-            for t in 0..self.tracks.len() {
+            let tl = clock::Timeline::new(self.tempo, self.tempo_map.as_deref());
+            let (returned, status, rng) = (&mut self.returned, &self.status, &mut self.rng);
+            let mut gone = |h| discard_held(returned, status, h);
+            for track in &mut self.tracks {
                 // (The arrangement's notes were let go on the frame it took over, above.)
-                let old = self.tracks[t].session.advance(from, n);
-                if let Some(old) = old {
-                    self.discard(Garbage::Session(old));
-                }
+                track.session.advance(from, n, &tl, rng, &mut gone);
             }
         }
 

@@ -3566,7 +3566,7 @@ struct Shifty {
 
 impl Plugin for Shifty {
     fn process(&mut self, _: &Transport, _: &[NoteEvent], left: &mut [f32], right: &mut [f32]) {
-        self.d.set(self.frames.load(Ordering::Relaxed) as usize);
+        self.d.set_now(self.frames.load(Ordering::Relaxed) as usize);
         self.d.process(left, right, true);
     }
     fn latency(&self) -> u32 {

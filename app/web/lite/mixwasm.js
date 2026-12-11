@@ -161,6 +161,48 @@ export function launchClip(w, lane, clip, at) {
   return w.rl_launch_midi(lane, clip.midi?.len ?? clip.len, clip.len, at, origin);
 }
 
+// Session view: slot `scene` (a row) of a track's table in the engine (engine.js slot): the
+// clip as launchClip takes it, or none to empty it, with its settings: { on, linked, times,
+// time, a, b (numbers: FOLLOW_CODES), chanceA, chanceB, jumpA, jumpB (rows or null), legato,
+// beats }.
+export function setSlot(w, lane, scene, clip, info = {}) {
+  if (!clip) return w.rl_slot_clear(lane, scene);
+  const f = info || {};
+  w.rl_slot_info(f.on ? 1 : 0, f.linked ? 1 : 0, f.times || 1, f.time || 0, f.a || 0, f.b || 0, f.chanceA ?? 0, f.chanceB ?? 0, f.jumpA ?? -1, f.jumpB ?? -1, f.legato ? 1 : 0, f.beats || 0);
+  const a = clip.audio;
+  if (a) return w.rl_slot_audio(lane, scene, a.sample, a.offset || 0, a.len, a.gain ?? 1, a.fadeIn || 0, a.fadeOut || 0, clip.len);
+  writeNotes(w, clip.midi?.notes || [], clip.midi?.controls);
+  return w.rl_slot_midi(lane, scene, clip.midi?.len ?? clip.len, clip.len);
+}
+
+// The song's tempo all at once (engine.js timing): the grid and the map, kept on the beat
+// (`keep`), now or at frame `at`.
+export function retime(w, m) {
+  const p = m.points?.length || 0, n = p ? m.meters?.length || 0 : 0;
+  const ptr = w.rl_tempo_map_ptr(p, n); // may grow the memory: take the buffer after
+  const v = new Float64Array(w.memory.buffer, ptr, p * 3 + n * 2);
+  for (let i = 0; i < p; i++) v.set([m.points[i][0], m.points[i][1], m.points[i][2] ? 1 : 0], i * 3);
+  for (let i = 0; i < n; i++) v.set([m.meters[i][0], m.meters[i][1]], p * 3 + i * 2);
+  return w.rl_retime(m.bpm, m.beats, m.offset || 0, p, n, m.keep ? 1 : 0, m.at ?? -1);
+}
+
+// How many numbers a track's session takes in the status (rl_session_ptr).
+export const SESSION_FIELDS = 9;
+
+// A track's session from its numbers (rl_session_ptr's, or the desktop app's): { active,
+// launches, playing: { scene (row, or null), base, start, loopStart, loopLen } | null, next:
+// { scene, stop, at, auto, follow } | null }.
+export function sessionView(v, i = 0) {
+  const f = v[i];
+  const row = (x) => (x < 0 ? null : x);
+  return {
+    active: !!(f & 1),
+    launches: v[i + 1],
+    playing: f & 2 ? { scene: row(v[i + 2]), base: v[i + 3], start: v[i + 4], loopStart: v[i + 5], loopLen: v[i + 6] } : null,
+    next: f & 4 ? { scene: row(v[i + 7]), stop: !!(f & 8), at: v[i + 8], auto: !!(f & 16), follow: !!(f & 32) } : null,
+  };
+}
+
 // A track's automation. param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value], ...],
 // none to take it off.
 export function setAutomation(w, lane, param, points) {

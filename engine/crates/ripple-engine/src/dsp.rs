@@ -456,6 +456,13 @@ impl TempoMap {
         &self.meters[i.saturating_sub(1)]
     }
 
+    /// The beat bar `bar` (0 is bar one) starts on.
+    pub fn bar_beat(&self, bar: i64) -> f64 {
+        let i = self.meters.partition_point(|m| m.bar <= bar);
+        let m = &self.meters[i.saturating_sub(1)];
+        m.beat + (bar - m.bar) as f64 * m.beats as f64
+    }
+
     /// The bar `beat` is in: its index (0 is bar one), the beat it starts on, and its beats.
     pub fn bar_at(&self, beat: f64) -> (i64, f64, u32) {
         let m = self.meter_of(beat);
@@ -608,32 +615,85 @@ pub(crate) fn metronome_late(
     }
 }
 
+/// Frames a change of a [`Delay`] crossfades over, from the old delay's sound to the new one's.
+pub const DELAY_FADE: usize = 128;
+
 /// A delay of a whole number of frames, up to the room it was made with: plug-in delay
-/// compensation. Changing the delay clears it.
+/// compensation. A change while it plays keeps what it holds: for [`DELAY_FADE`] frames the
+/// sound fades from the old delay's tap to the new one's (both read the same history), so a
+/// plug-in that changes its latency neither drops the held audio nor clicks. Growing repeats
+/// the last frames heard (or, with no history, fades into the silence before it); shrinking
+/// skips some.
 #[derive(Debug, Clone)]
 pub struct Delay {
+    /// The history, a ring one longer than the room (so the longest delay never reads a
+    /// frame the same chunk overwrites).
     buf: [Box<[f32]>; 2],
+    /// Where the next frame is written.
     pos: usize,
     len: usize,
+    /// The delay faded out of, while `fade` frames of the crossfade are left.
+    from: usize,
+    fade: usize,
+    /// Frames of history written since it was last cleared (at most the ring): older ones
+    /// read as silence, so clearing never has to fill the ring.
+    valid: usize,
     /// Frames until what last went in has all come out: zero when it holds only silence.
     ring: usize,
-    stale: bool,
+    /// How many times a delay was asked for past the room (and clamped).
+    pub clamped: u32,
 }
 
 impl Delay {
     pub fn new(room: usize) -> Self {
+        let size = if room > 0 { room + 1 } else { 0 };
         Self {
-            buf: [vec![0.0; room].into(), vec![0.0; room].into()],
+            buf: [vec![0.0; size].into(), vec![0.0; size].into()],
             pos: 0,
             len: 0,
+            from: 0,
+            fade: 0,
+            valid: 0,
             ring: 0,
-            stale: false,
+            clamped: 0,
         }
     }
 
-    /// Sets the delay (clamped to the room); a change starts it from silence.
-    pub fn set(&mut self, frames: usize) {
-        let frames = frames.min(self.buf[0].len());
+    /// The longest delay it can make, frames.
+    pub fn room(&self) -> usize {
+        self.buf[0].len().saturating_sub(1)
+    }
+
+    /// Sets the delay (clamped to the room: returns false then, and counts it in `clamped`).
+    /// A change crossfades from the old delay to the new over [`DELAY_FADE`] frames.
+    pub fn set(&mut self, frames: usize) -> bool {
+        let fits = frames <= self.room();
+        if !fits {
+            self.clamped = self.clamped.saturating_add(1);
+        }
+        let frames = frames.min(self.room());
+        if frames != self.len {
+            // Mid-fade, it fades on from whichever tap is heard more now.
+            self.from = if self.fade * 2 > DELAY_FADE {
+                self.from
+            } else {
+                self.len
+            };
+            self.len = frames;
+            self.fade = if self.valid == 0 && self.ring == 0 {
+                0 // nothing held: nothing to fade
+            } else {
+                DELAY_FADE
+            };
+        }
+        fits
+    }
+
+    /// Sets the delay at once, starting from silence (no crossfade): for a test plug-in that
+    /// must be an exact shift.
+    #[cfg(test)]
+    pub fn set_now(&mut self, frames: usize) {
+        let frames = frames.min(self.room());
         if frames != self.len {
             self.len = frames;
             self.forget();
@@ -650,46 +710,102 @@ impl Delay {
         self.ring > 0
     }
 
-    /// Drops what it holds (cleared before it is next used).
+    /// Drops what it holds.
     pub fn forget(&mut self) {
-        self.stale = true;
+        self.valid = 0;
         self.ring = 0;
+        self.fade = 0;
     }
 
     /// Delays the block in place. `sound` false says the block is silence (to let the tail out).
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32], sound: bool) {
-        let len = self.len;
-        if len == 0 {
+        let size = self.buf[0].len();
+        if size == 0 || (self.len == 0 && self.fade == 0 && self.ring == 0 && !sound) {
             return;
         }
-        let [bl, br] = &mut self.buf;
-        let (bl, br) = (&mut bl[..len], &mut br[..len]);
-        if self.stale {
-            bl.fill(0.0);
-            br.fill(0.0);
-            self.pos = 0;
-            self.stale = false;
-        }
-        // In runs up to the ring's end: each a swap of two slices (memory-speed), not a frame
-        // at a time with a wrap test.
         let n = left.len().min(right.len());
-        let (mut p, mut i) = (self.pos, 0);
+        let mut i = 0;
         while i < n {
-            let k = (len - p).min(n - i);
-            left[i..i + k].swap_with_slice(&mut bl[p..p + k]);
-            right[i..i + k].swap_with_slice(&mut br[p..p + k]);
-            i += k;
-            p += k;
-            if p == len {
-                p = 0;
+            let far = self.len.max(if self.fade > 0 { self.from } else { 0 });
+            // A chunk never overwrites history it still has to read.
+            let c = (n - i).min(size - far);
+            let (l, r) = (&mut left[i..i + c], &mut right[i..i + c]);
+            self.write(l, r);
+            if self.fade > 0 {
+                self.read_fading(l, r);
+            } else if self.len > 0 {
+                self.read(self.len, l, r);
             }
+            i += c;
         }
-        self.pos = p;
+        let held = self.len.max(if self.fade > 0 { self.from } else { 0 });
         self.ring = if sound {
-            len
+            held
         } else {
-            self.ring.saturating_sub(left.len())
+            self.ring.saturating_sub(n)
         };
+    }
+
+    /// Writes a chunk into the history (in at most two runs, at the ring's end).
+    fn write(&mut self, l: &[f32], r: &[f32]) {
+        let size = self.buf[0].len();
+        let c = l.len();
+        let k = (size - self.pos).min(c);
+        let [bl, br] = &mut self.buf;
+        bl[self.pos..self.pos + k].copy_from_slice(&l[..k]);
+        br[self.pos..self.pos + k].copy_from_slice(&r[..k]);
+        bl[..c - k].copy_from_slice(&l[k..]);
+        br[..c - k].copy_from_slice(&r[k..]);
+        self.pos = (self.pos + c) % size;
+        self.valid = (self.valid + c).min(size);
+    }
+
+    /// The chunk just written (`out.len()` frames), delayed by `d`, into `l` and `r`: frames
+    /// from before the history read as silence.
+    fn read(&self, d: usize, l: &mut [f32], r: &mut [f32]) {
+        let size = self.buf[0].len();
+        let c = l.len();
+        // The chunk's first frame went in at pos - c; `d` before it.
+        let start = (self.pos + 2 * size - c - d) % size;
+        let k = (size - start).min(c);
+        let [bl, br] = &self.buf;
+        l[..k].copy_from_slice(&bl[start..start + k]);
+        r[..k].copy_from_slice(&br[start..start + k]);
+        l[k..].copy_from_slice(&bl[..c - k]);
+        r[k..].copy_from_slice(&br[..c - k]);
+        // Output frame j is d + c - 1 - j frames older than the newest: silence past `valid`.
+        let silent = (d + c).saturating_sub(self.valid).min(c);
+        l[..silent].fill(0.0);
+        r[..silent].fill(0.0);
+    }
+
+    /// One frame of history `age` frames before the newest (silence past `valid`).
+    fn at(&self, age: usize) -> (f32, f32) {
+        if age >= self.valid {
+            return (0.0, 0.0);
+        }
+        let size = self.buf[0].len();
+        let i = (self.pos + size - 1 - age) % size;
+        (self.buf[0][i], self.buf[1][i])
+    }
+
+    /// The chunk just written, crossfading from the old delay's tap to the new one's.
+    fn read_fading(&mut self, l: &mut [f32], r: &mut [f32]) {
+        let c = l.len();
+        for j in 0..c {
+            let age = c - 1 - j;
+            let (ol, or) = self.at(age + self.from);
+            let (nl, nr) = self.at(age + self.len);
+            let g = if self.fade > 0 {
+                let g = self.fade as f32 / (DELAY_FADE + 1) as f32;
+                self.fade -= 1;
+                g
+            } else {
+                0.0
+            };
+            l[j] = nl + (ol - nl) * g;
+            r[j] = nr + (or - nr) * g;
+        }
     }
 }
 
@@ -836,12 +952,55 @@ mod tests {
         let (mut a, mut b) = ([9.0; 6], [9.0; 6]);
         d.process(&mut a, &mut b, true);
         assert_eq!(a, [0.0, 0.0, 0.0, 0.0, 0.0, 9.0]);
-        d.set(1000);
-        assert_eq!(d.len, 100);
-        d.set(0);
-        let (mut a, mut b) = ([7.0; 2], [7.0; 2]);
+        assert!(!d.set(1000), "past the room: clamped");
+        assert_eq!((d.len, d.clamped), (100, 1));
+        // Down to none: a crossfade, then untouched.
+        assert!(d.set(0));
+        let (mut a, mut b) = ([7.0; DELAY_FADE + 2], [7.0; DELAY_FADE + 2]);
         d.process(&mut a, &mut b, true);
-        assert_eq!(a, [7.0; 2], "no delay: untouched");
+        assert_eq!(a[DELAY_FADE..], [7.0; 2], "no delay: untouched");
+    }
+
+    #[test]
+    fn a_delay_that_changes_while_it_plays_keeps_what_it_holds_and_fades() {
+        // A ramp in, so every frame says where it came from.
+        let x: Vec<f32> = (1..=4000).map(|i| i as f32).collect();
+        for (a, b) in [(300usize, 700usize), (700, 300), (0, 500), (500, 0)] {
+            let mut d = Delay::new(1000);
+            d.set(a);
+            let (mut l, mut r) = (x.clone(), x.clone());
+            d.process(&mut l[..2000], &mut r[..2000], true);
+            d.set(b);
+            for c in l[2000..].chunks_mut(37).zip(r[2000..].chunks_mut(37)) {
+                d.process(c.0, c.1, true);
+            }
+            for i in 0..x.len() {
+                let old = if i >= a { x[i - a] } else { 0.0 };
+                let new = if i >= b { x[i - b] } else { 0.0 };
+                if i < 2000 {
+                    assert_eq!(l[i], old, "{a}->{b} before, {i}");
+                } else if i >= 2000 + DELAY_FADE {
+                    assert_eq!(l[i], new, "{a}->{b} after, {i}");
+                } else {
+                    // Between the two taps: never a drop to silence.
+                    let (lo, hi) = (old.min(new), old.max(new));
+                    assert!(
+                        l[i] >= lo - 1e-3 && l[i] <= hi + 1e-3,
+                        "{a}->{b} fading, {i}: {}",
+                        l[i]
+                    );
+                    assert!(l[i] > 0.0, "{a}->{b}: held audio dropped at {i}");
+                }
+            }
+            // The crossfade moves a little each frame: no jump.
+            for i in 2000..2000 + DELAY_FADE {
+                let step = (l[i] - l[i - 1]).abs();
+                assert!(
+                    step <= (a.abs_diff(b) as f32) / DELAY_FADE as f32 + 2.0,
+                    "{a}->{b} step at {i}: {step}"
+                );
+            }
+        }
     }
 
     #[test]

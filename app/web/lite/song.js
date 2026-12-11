@@ -45,6 +45,12 @@ export function needsRender(c) {
   return Math.abs((m[1][1] - m[0][1]) / (m[1][0] - m[0][0]) - 1) > 1e-6 || Math.abs(m[0][1] - m[0][0]) > 1e-6;
 }
 
+// The song's tempo as the engine takes it all at once (engine.js timing).
+export function timingMessage(tempo) {
+  const tm = tempoMapMessage(tempo);
+  return { bpm: tempo.bpm, beats: tempo.beats, offset: tm.offset, points: tm.points, meters: tm.meters };
+}
+
 // The tempo map as the engine takes it (engine.js tempoMap): nothing for one steady tempo.
 export function tempoMapMessage(tempo) {
   const map = L.tempoMap(tempo);
@@ -277,10 +283,10 @@ export class Song {
 
   // What the engine plays for a session slot (engine.js launch), at the song's tempo, or null
   // when its audio can't be read.
-  // Under a tempo map it takes the tempo where the playhead is.
-  async sessionClip(slot) {
-    const tempo = this.tempo();
-    const bpm = L.bpmAt(L.tempoMap(tempo), (this.engine.position?.() ?? 0) / RATE);
+  // Under a tempo map it takes the tempo at `frame` (where it launches; the playhead unless
+  // given). `tempo`: another tempo than the song's (a scene's, about to start).
+  async sessionClip(slot, { frame = null, tempo = this.tempo() } = {}) {
+    const bpm = L.bpmAt(L.tempoMap(tempo), (frame ?? this.engine.position?.() ?? 0) / RATE);
     const t = L.slotTiming(slot, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 });
     const len = Math.max(1, Math.round(t.loop * RATE));
     if (slot.kind === 'midi') {
@@ -313,6 +319,9 @@ export class Song {
 
   // Brings the engine in line with the song. Calls queue up, so two never interleave.
   sync() {
+    // The tempo goes at once, not after the clips (which may wait on stretched audio): a
+    // keep-beat change has to move the playhead from where it is now, before anything seeks.
+    if (this.world && this.roomId && this.room) this.sendTiming(this.tempo());
     this.syncing = (this.syncing || Promise.resolve()).then(() => this.syncNow());
     return this.syncing;
   }
@@ -420,13 +429,39 @@ export class Song {
     const master = L.masterOf(this.room);
     this.engine.master(master.gain);
     this.engine.masterFx(master);
-    const tempo = this.tempo();
-    this.engine.tempo(tempo.bpm, tempo.beats, Math.round(tempo.startOffset * RATE));
-    const tm = tempoMapMessage(tempo);
-    this.engine.tempoMap?.(tm.points, tm.meters, tm.offset);
+    this.sendTiming(this.tempo());
     const loop = L.loopOf(this.room);
     if (loop.on) this.engine.loop(Math.round(loop.start * RATE), Math.round(loop.end * RATE));
     else this.engine.loop(0, 0);
+  }
+
+  // The song's tempo to the engine, when it changed. A change that moves the beats (the bpm,
+  // the map) keeps the playhead on its beat, as keepBeats keeps the clips: the engine moves it
+  // in the same step, and the page's playhead goes with it at once.
+  sendTiming(tempo) {
+    const m = timingMessage(tempo);
+    if (!this.engine.timing) {
+      this.engine.tempo(m.bpm, m.beats, m.offset);
+      this.engine.tempoMap?.(m.points, m.meters, m.offset);
+      return;
+    }
+    const key = JSON.stringify(m);
+    if (key === this.timingKey) return;
+    // Another song: nothing to keep.
+    const was = this.timingRoom === this.roomId ? this.timingTempo : null;
+    this.timingKey = key;
+    this.timingTempo = tempo;
+    this.timingRoom = this.roomId;
+    const keep = !!was && L.movesBeats(was, tempo);
+    const predict = keep ? Math.round(L.keepBeatAt(was, tempo, (this.engine.position?.() ?? 0) / RATE) * RATE) : null;
+    this.engine.timing(m, { keep, predict });
+  }
+
+  // The engine has this tempo already (a scene's, applied on its frame): no need to send it.
+  timingApplied(tempo) {
+    this.timingKey = JSON.stringify(timingMessage(tempo));
+    this.timingTempo = tempo;
+    this.timingRoom = this.roomId;
   }
 
   // VST3 plug-ins (desktop app only; in the browser they stay in the song, silent).
@@ -470,6 +505,7 @@ export class Song {
       engine: rec, syncing: null, emit: () => {}, offline: true,
       placed: new Map(), midiPlaced: new Map(), pluginPlaced: new Map(), pluginErrors: new Map(),
       pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(),
+      timingKey: null, timingTempo: null, // the offline engine starts with no tempo
     });
     await s.syncNow();
     const live = new Set(['loop', 'metronome', 'countin', 'record', 'offset', 'arm', 'monitor', 'input', 'seek', 'play', 'stop', 'spectrum', 'editor', 'note', 'audition', 'control', 'midimapped', 'miditargets']);
@@ -533,8 +569,16 @@ export class Song {
   async change(label, fn) {
     this.settle();
     const before = this.snapshot();
+    const tempo = this.roomId ? this.tempo() : null;
     const result = fn(this.world, this.roomId);
     if (this.snapshot() === before) return result;
+    // While recording, the beats stay where they are (as Live's warped clips do): a tempo
+    // change would move the takes against what they were played to.
+    if (tempo && this.tempoLocked?.() && L.movesBeats(tempo, this.tempo())) {
+      this.restore(before);
+      this.onTempoLocked?.();
+      return null;
+    }
     this.undos.push({ label, state: before });
     if (this.undos.length > UNDO_LIMIT) this.undos.shift();
     this.redos = [];
@@ -550,6 +594,10 @@ export class Song {
     this.settle();
     const s = from.pop();
     if (!s) return null;
+    if (this.tempoLocked?.()) {
+      // An undo that would move the beats waits until recording stops.
+      if (L.movesBeats(this.tempo(), L.tempoOf(JSON.parse(s.state).room))) { from.push(s); this.onTempoLocked?.(); return null; }
+    }
     to.push({ label: s.label, state: this.snapshot() });
     this.restore(s.state);
     this.dirty = true;

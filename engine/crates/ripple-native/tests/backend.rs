@@ -462,3 +462,47 @@ fn return_tracks_play_from_the_pages_messages() {
     assert!(s["returns"][2].as_f64().unwrap() > 0.4);
     assert_eq!(b.status()["pdc"], 0);
 }
+
+#[test]
+fn the_session_clock_and_a_beat_locked_tempo_run_from_the_pages_messages() {
+    let (mut b, mut engine) = Backend::new(config(256));
+    let id = b.add_sample(vec![0.5; 48_000], vec![0.5; 48_000]);
+    let info = json!({ "on": true, "linked": true, "times": 1, "time": 0, "a": 4, "b": 0, "chanceA": 1, "chanceB": 0, "jumpA": null, "jumpB": null, "legato": false, "beats": 1 });
+    for m in [
+        json!({ "type": "timing", "bpm": 120, "beats": 4, "offset": 0, "points": [], "meters": [], "keep": false }),
+        json!({ "type": "sessionseed", "seed": 9 }),
+        json!({ "type": "slot", "track": 1, "scene": 0, "clip": { "len": 24000, "audio": { "sample": id, "len": 24000 } }, "info": info }),
+        json!({ "type": "slot", "track": 1, "scene": 1, "clip": { "len": 24000, "audio": { "sample": id, "len": 24000 } }, "info": info }),
+        json!({ "type": "slot", "track": 1, "scene": 2 }),
+        json!({ "type": "play" }),
+        json!({ "type": "launchslot", "track": 1, "scene": 0, "at": 0 }),
+        json!({ "type": "repeat", "track": 1, "scene": null, "quant": [2, 1] }),
+    ] {
+        assert!(b.handle(msg(m)).is_none());
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..100 {
+        engine.process(&mut l, &mut r); // 25600 frames: the follow action took over
+    }
+    let s = b.status();
+    let t = s["session"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (t[0], t[2], t[3], t[5], t[8], t[9]),
+        (1.0, 1.0, 1.0, 24_000.0, 0.0, 48_000.0)
+    );
+    // 60 bpm keeping the beat, with a seq like a seek's.
+    b.handle(msg(
+        json!({ "type": "timing", "bpm": 60, "beats": 4, "offset": 0, "keep": true, "seq": 7 }),
+    ));
+    engine.process(&mut l, &mut r);
+    let s = b.status();
+    assert_eq!(
+        (s["position"].as_u64(), s["seq"].as_u64()),
+        (Some(2 * 25_600 + 256), Some(7))
+    );
+}
