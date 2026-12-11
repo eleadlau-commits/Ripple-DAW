@@ -1404,6 +1404,8 @@ const shot = process.argv[3];
     await page.waitForFunction(({ lane, s }) => ripple.session.state.get(lane)?.playing?.scene === s, { lane: drag.lane, s: sc[0] }, { timeout: 5000 });
     const twoBeats = await page.evaluate(() => Math.round(2 * (60 / ripple.song.tempo().bpm) * 48000));
     await page.waitForFunction((l) => !!ripple.session.state.get(l)?.queued, drag.lane, { timeout: 3000 });
+    // Read once the engine's status shows the first clip playing (a status can briefly lack it).
+    await page.waitForFunction(({ lane, s }) => ripple.session.state.get(lane)?.playing?.scene === s, { lane: drag.lane, s: sc[0] }, { timeout: 3000 });
     const firstPlay = await lanePlays(drag.lane);
     const waiting = await page.evaluate((l) => { const q = ripple.session.state.get(l).queued; return q && { scene: q.scene, at: q.at, auto: q.auto }; }, drag.lane);
     assert.deepEqual(waiting, { scene: sc[1], at: firstPlay.start + twoBeats, auto: true }, 'the follow action is sent ahead, for its frame');
