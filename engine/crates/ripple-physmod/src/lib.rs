@@ -11,6 +11,7 @@ pub mod body;
 pub mod bowed;
 pub mod flute;
 pub mod friction;
+pub mod human;
 pub mod oboe;
 pub mod reed;
 pub mod sax;
