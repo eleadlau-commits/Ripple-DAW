@@ -1,8 +1,9 @@
-// Warping: time-stretch, warp-map renders and transient and tempo detection through ripple_wasm,
-// off the page's thread. The plain functions take a wasm instance so Node can test them;
+// Warping off the page's thread through ripple_wasm: time-stretch, tempo and transient
+// detection, auto-warp markers, and warp-map renders (the engine warps clips as they play;
+// these renders are for exports). The plain functions take a wasm instance so Node can test them;
 // createWarper runs them in warp-worker.js.
 
-const MODES = { beats: 0, tones: 1, complex: 2, repitch: 3 };
+const MODES = { beats: 0, tones: 1, complex: 2, repitch: 3, complexpro: 6 };
 
 function stage(w, left, right) {
   const n = left.length;
@@ -29,10 +30,12 @@ export function detectWith(w, left, right) {
 }
 
 // Frames from..to of a warped clip's audio: `points` [[out, src], ...] in frames (the clip's
-// time map), `marks` the hits (frames), `mode` 'beats' | 'tones' | 'complex' | 'repitch',
-// `envelope` 0..1 (Beats). `staged`: the recording is already in the module.
-export function renderWith(w, left, right, { points, marks = [], mode = 'tones', from, to, envelope = 1 }, staged = false) {
+// time map), `marks` the hits (frames), `mode` 'beats' | 'tones' | 'complex' | 'repitch' |
+// 'complexpro', `envelope` 0..1 (Beats), `transpose` semitones (Beats, Complex, Complex Pro),
+// `formants` 0..1 (Complex Pro). `staged`: the recording is already in the module.
+export function renderWith(w, left, right, { points, marks = [], mode = 'tones', from, to, envelope = 1, transpose = 0, formants = 1 }, staged = false) {
   if (!staged) stage(w, left, right);
+  w.rl_warp_sound(transpose, formants);
   const pp = w.rl_warp_points_ptr(points.length);
   new Float64Array(w.memory.buffer, pp, points.length * 2).set(points.flat());
   const mp = w.rl_warp_marks_ptr(marks.length);
@@ -45,6 +48,20 @@ export function transientsWith(w, left, right) {
   stage(w, left, right);
   const n = w.rl_transients();
   return new Uint32Array(w.memory.buffer, w.rl_transients_ptr(), n).slice();
+}
+
+// Auto-warp markers for a long recording ([{ s, b }]: its second s on beat b of it), on the
+// first beat of each bar, following where its beats really are; [] for one under 30 s or with
+// no clear beat. `bpm` its tempo (null: found), `hits` its transients (frames).
+export function autoWarpWith(w, left, right, { bpm = null, hits = [], beatsPerBar = 4 } = {}) {
+  stage(w, left, right);
+  const mp = w.rl_warp_marks_ptr(hits.length);
+  new Float64Array(w.memory.buffer, mp, hits.length).set(Array.from(hits));
+  const n = w.rl_auto_warp(bpm || 0, beatsPerBar);
+  const pairs = new Float64Array(w.memory.buffer, w.rl_auto_warp_ptr(), n * 2);
+  const out = [];
+  for (let i = 0; i < n; i++) out.push({ s: pairs[i * 2], b: pairs[i * 2 + 1] });
+  return out;
 }
 
 // How many warp workers run side by side: the cores but one (for the page and the audio),
@@ -117,6 +134,7 @@ export function createWarper(wasm, size = warpWorkers()) {
     detect: (left, right) => ask({ type: 'detect' }, left, right).then((d) => d.bpm),
     render: (id, left, right, opts) => ask({ type: 'render', id, opts }, ...keep(id, left, right), id).then((d) => ({ left: d.left, right: d.right })),
     transients: (id, left, right) => ask({ type: 'transients', id }, ...keep(id, left, right), id).then((d) => d.marks),
+    autoWarp: (id, left, right, opts) => ask({ type: 'autowarp', id, opts }, ...keep(id, left, right), id).then((d) => d.markers),
   };
 }
 

@@ -39,12 +39,31 @@ export function peaksOf(buffer, perSecond = 200, most = 4096) {
   return out;
 }
 
-// Whether a clip plays a render of its recording (warped, and not one to one).
+// Whether a clip plays a render of its recording (warped, and not one to one, or transposed).
 export function needsRender(c) {
   if (!c.warp?.on || !c.map) return false;
+  if (transposeOf(c.warp)) return true;
   const m = c.map;
   if (m.length !== 2) return true;
   return Math.abs((m[1][1] - m[0][1]) / (m[1][0] - m[0][0]) - 1) > 1e-6 || Math.abs(m[0][1] - m[0][0]) > 1e-6;
+}
+
+// A warped clip's transposition in semitones, in the modes that have one (Beats, Complex,
+// Complex Pro; Tones and Re-Pitch play at their own pitch).
+export function transposeOf(w) {
+  const mode = L.warpMode(w);
+  return mode === 'beats' || mode === 'complex' || mode === 'complexpro' ? w.transpose || 0 : 0;
+}
+
+// The cuts a Beats clip slices at (frames): the hits, and its warp markers; with no hits at
+// all, every sixteenth of the recording's own tempo (up to `frames`). Other modes: the hits
+// (Complex starts its phases afresh there).
+export function warpMarks(c, hits, frames) {
+  const marks = [...(hits || [])];
+  if (L.warpMode(c.warp) !== 'beats') return marks;
+  for (const m of c.warp.markers || []) marks.push(Math.round(m.s * RATE));
+  if (!marks.length) for (let f = 0, step = (15 / c.warp.bpm) * RATE; f < frames; f += step) marks.push(Math.round(f));
+  return [...new Set(marks)].sort((x, y) => x - y);
 }
 
 // The song's tempo as the engine takes it all at once (engine.js timing).
@@ -75,15 +94,18 @@ export function engineClips(clips, tempo = null) {
 }
 
 // How the engine plays a warped clip (engine.js addClip's warp), or null for one that isn't:
-// Tones and Re-Pitch are warped in the engine as they play, from the recording, placed by
-// beats (so a tempo change is heard at once, with nothing rendered again): the song beat of
-// the recording's first frame, where the clip plays in beats, and its warp markers as (beat,
-// frame of the recording). Beats and Complex play the page's render (mode 4), which keeps its
-// beat through a tempo change until the new render swaps in. `e`: its engineClips entry.
-export function warpOf(c, e, tempo) {
+// every mode is warped in the engine as it plays, from the recording, placed by beats (so a
+// tempo change is heard at once, with nothing rendered again): the song beat of the
+// recording's first frame, where the clip plays in beats, its warp markers as (beat, frame of
+// the recording), and (Beats, Complex) its hits `marks` (frames) with its envelope,
+// transposition and formants. `offline` (an export): Beats, Complex and Complex Pro play the
+// page's render from the warp worker instead (mode 4). `e`: its engineClips entry.
+const MODE_CODES = { beats: 0, tones: 1, complex: 2, repitch: 3, complexpro: 6 };
+export function warpOf(c, e, tempo, { marks = null, offline = false } = {}) {
   if (!c.warp?.on || !c.map) return null;
   const mode = L.warpMode(c.warp);
-  if (mode !== 'tones' && mode !== 'repitch') return { mode: 4 };
+  const spectral = mode !== 'tones' && mode !== 'repitch';
+  if (spectral && offline) return { mode: 4 };
   const w = c.warp;
   const tm = L.tempoMap(tempo);
   const end = L.warpBeat(w, c.raw);
@@ -91,19 +113,29 @@ export function warpOf(c, e, tempo) {
   // Rounded, so the same clip under another tempo (its beats kept) asks for nothing new.
   const r = (x) => Math.round(x * 1e5) / 1e5;
   const [at, len] = e.seconds || [e.start / RATE, e.len / RATE];
-  return {
-    mode: mode === 'tones' ? 1 : 3,
+  const out = {
+    mode: MODE_CODES[mode] ?? 1,
     beat0: r(c.beat0),
     from: r(L.beatAt(tm, at)),
     to: r(L.beatAt(tm, at + len)),
     points: beats.map((b) => [r(b), Math.round(L.warpSecond(w, b) * RATE * 100) / 100]),
   };
+  if (spectral) {
+    out.marks = marks ? Array.from(marks) : [];
+    out.envelope = (w.envelope ?? 100) / 100;
+    out.transpose = transposeOf(w);
+    out.formants = (w.formants ?? 100) / 100;
+  }
+  return out;
 }
 
-// Whether two warps (warpOf) play the same in the engine: the same markers and mode, and
-// places within a thousandth of a beat (what rounding seconds can move a clip by).
+// Whether two warps (warpOf) play the same in the engine: the same markers, mode, hits and
+// sound, and places within a thousandth of a beat (what rounding seconds can move a clip by).
 export function sameWarp(a, b) {
   if (!a || !b || a.mode !== b.mode || JSON.stringify(a.points) !== JSON.stringify(b.points)) return false;
+  if (['envelope', 'transpose', 'formants'].some((k) => a[k] !== b[k])) return false;
+  const [ma, mb] = [a.marks || [], b.marks || []];
+  if (ma.length !== mb.length || ma.some((x, i) => x !== mb[i])) return false;
   return ['beat0', 'from', 'to'].every((k) => Math.abs((a[k] ?? 0) - (b[k] ?? 0)) < 1e-3);
 }
 
@@ -119,6 +151,9 @@ export function tempoMapMessage(tempo) {
 // A frozen track's recording as a clip the engine plays (song.playedAudioClips): warped by
 // beats under the song's tempo now (core/lite.js frozenClipOf), so it follows tempo changes.
 export const frozenClip = (lane, f, room = null) => L.frozenClipOf(lane, f, room);
+
+// Recordings at least this long (seconds) get auto-warp markers when they come in.
+export const AUTO_WARP_SECONDS = 30;
 
 export class Song {
   constructor(engine) {
@@ -431,7 +466,7 @@ export class Song {
 
   renderKey(c) {
     const pts = c.map.map(([o, s]) => [Math.round(o * RATE * 100) / 100, Math.round(s * RATE * 100) / 100]);
-    return `${c.media}|${L.warpMode(c.warp)}|${c.warp.envelope ?? 100}|${JSON.stringify(pts)}`;
+    return `${c.media}|${L.warpMode(c.warp)}|${c.warp.envelope ?? 100}|${transposeOf(c.warp)}|${c.warp.formants ?? 100}|${JSON.stringify(pts)}`;
   }
 
   // Renders a warped clip. When only its markers moved since its last render, only the part
@@ -442,18 +477,12 @@ export class Song {
     const b = a.buffer;
     const left = b.getChannelData(0), right = b.numberOfChannels > 1 ? b.getChannelData(1) : left;
     const total = Math.max(1, Math.round(pts[pts.length - 1][0]));
-    let marks = [];
-    if (mode === 'beats' || mode === 'complex') marks = [...(await this.transients(c.media))];
-    if (mode === 'beats') {
-      // Markers cut too; with no hits at all, every sixteenth of the recording's own tempo.
-      for (const m of c.warp.markers || []) marks.push(Math.round(m.s * RATE));
-      if (!marks.length) for (let f = 0, step = (15 / c.warp.bpm) * RATE; f < left.length; f += step) marks.push(Math.round(f));
-      marks.sort((x, y) => x - y);
-    }
+    const marks = mode === 'beats' || mode === 'complex' || mode === 'complexpro' ? warpMarks(c, await this.transients(c.media), left.length) : [];
+    const transpose = transposeOf(c.warp), formants = (c.warp.formants ?? 100) / 100;
     const prev = this.rendered.get(c.id);
-    const same = prev && prev.media === c.media && prev.mode === mode && prev.env === env && prev.left.length === total;
+    const same = prev && prev.media === c.media && prev.mode === mode && prev.env === env && prev.transpose === transpose && prev.formants === formants && prev.left.length === total;
     const region = same ? changedRegion(prev.pts, pts) : null;
-    const opts = { points: pts, marks, mode, envelope: env / 100 };
+    const opts = { points: pts, marks, mode, envelope: env / 100, transpose, formants };
     let out;
     if (region && region.to > region.from) {
       const part = await this.engine.warpRender(c.media, left, right, { ...opts, ...region });
@@ -465,7 +494,7 @@ export class Song {
       out = await this.engine.warpRender(c.media, left, right, { ...opts, from: 0, to: total });
       this.lastRegion = { from: 0, to: total };
     }
-    this.rendered.set(c.id, { media: c.media, mode, env, pts, left: out.left, right: out.right });
+    this.rendered.set(c.id, { media: c.media, mode, env, transpose, formants, pts, left: out.left, right: out.right });
     const buffer = await this.engine.bufferOf(out.left, out.right);
     return { sample: await this.engine.addSample(buffer), peaks: a.peaks, seconds: buffer.duration, buffer, warped: true };
   }
@@ -611,7 +640,11 @@ export class Song {
     for (const e of engineClips(clips, tempo)) {
       const c = e.c;
       seen.add(c.id);
-      const warp = warpOf(c, e, tempo);
+      // Beats and Complex play with the recording's hits: found once per recording, off the
+      // page's thread.
+      const spectral = c.warp?.on && c.map && ['beats', 'complex', 'complexpro'].includes(L.warpMode(c.warp));
+      const marks = spectral && !this.offline ? warpMarks(c, await this.transients(c.media), Math.round((c.raw || 0) * RATE)) : null;
+      const warp = warpOf(c, e, tempo, { marks, offline: this.offline });
       const live = warp && warp.mode !== 4;
       const was = this.placed.get(c.id);
       let a;
@@ -633,7 +666,7 @@ export class Song {
       }
       if (!a) continue;
       const render = a.warped ? this.renderKey(c) : null;
-      const key = [c.lane, e.offset, e.len, c.gain, e.fadeIn, e.fadeOut, c.media, c.stretch, a.sample, e.powerIn, e.powerOut, JSON.stringify(e.gainEnv), JSON.stringify(e.panEnv), JSON.stringify(warp)].join('|');
+      const key = [c.lane, e.offset, e.len, c.gain, e.fadeIn, e.fadeOut, c.media, c.stretch, a.sample, e.powerIn, e.powerOut, JSON.stringify(e.gainEnv), JSON.stringify(e.panEnv), JSON.stringify(warp && { ...warp, marks: warp.marks?.length })].join('|');
       const n = this.number(c.id);
       const { c: _, ...clip } = e;
       if (live) {
@@ -1104,16 +1137,30 @@ export class Song {
     if (!a) { delete this.files[id]; this.audio.delete(id); throw new Error(`${file.name} isn't audio this browser can read.`); }
     // A file with a clear beat warps to the song's tempo, like Ableton's auto-warp of loops.
     const b = a.buffer;
-    const bpm = a.seconds <= 600 ? await this.engine.detectTempo(b.getChannelData(0), b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0)).catch(() => null) : null;
+    const bl = b.getChannelData(0), br = b.numberOfChannels > 1 ? b.getChannelData(1) : bl;
+    const bpm = a.seconds <= 600 ? await this.engine.detectTempo(bl, br).catch(() => null) : null;
+    // A long one (30 s or more: a played song, not a loop) also gets a warp marker on every
+    // bar, where its beats really are, so it keeps time with the song where the players drifted
+    // (Ableton's auto-warp of long samples).
+    const markers = bpm && a.seconds >= AUTO_WARP_SECONDS ? await this.autoWarp(id, bpm).catch(() => []) : [];
     return this.change('Add audio', (w, roomId) => {
       lane = L.clipLane(L.tracksOf(w, roomId), lane) ?? lane; // never onto a group track
       const item = M.makeItem(w, roomId, {
         kind: 'memo', media: id, mime: this.files[id].mime, seconds: Math.round(a.seconds * 1000) / 1000,
         takeName: 'Take 1', text: file.name.replace(/\.[a-z0-9]+$/i, ''), at, lane,
       });
-      if (bpm) L.setWarp(w, item.id, { on: true, bpm });
+      if (bpm) L.setWarp(w, item.id, { on: true, bpm, ...(markers.length ? { markers } : {}) });
       return item;
     });
+  }
+
+  // Auto-warp markers for recording `media` at `bpm` ([{ s, b }]), from its beats and hits.
+  async autoWarp(media, bpm) {
+    const a = await this.media(media);
+    if (!a?.buffer) return [];
+    const b = a.buffer, left = b.getChannelData(0), right = b.numberOfChannels > 1 ? b.getChannelData(1) : left;
+    const hits = await this.transients(media);
+    return this.engine.autoWarp(media, left, right, { bpm, hits, beatsPerBar: 4 });
   }
 
   // Keeps recorded audio with the song as 48 kHz 32-bit float WAV and hands it to the engine:

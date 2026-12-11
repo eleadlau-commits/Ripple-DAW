@@ -1,6 +1,6 @@
-// Runs warp.js's stretch, warp renders and detection off the page's thread. Recordings given
+// Runs warp.js's stretch, warp renders, detection and auto-warp off the page's thread. Recordings given
 // with an id are kept for the next request about them.
-import { stretchWith, detectWith, renderWith, transientsWith } from './warp.js';
+import { stretchWith, detectWith, renderWith, transientsWith, autoWarpWith } from './warp.js';
 
 let w = null;
 const kept = new Map(); // id → { left, right }
@@ -27,6 +27,9 @@ self.onmessage = (e) => {
       staged = null;
       const marks = transientsWith(w, src.left, src.right);
       self.postMessage({ ref: m.ref, marks }, [marks.buffer]);
+    } else if (m.type === 'autowarp') {
+      staged = null;
+      self.postMessage({ ref: m.ref, markers: autoWarpWith(w, src.left, src.right, m.opts) });
     }
   } catch (err) {
     self.postMessage({ ref: m.ref, error: err.message });

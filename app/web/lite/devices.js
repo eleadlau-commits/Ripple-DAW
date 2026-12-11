@@ -20,7 +20,7 @@ const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFi
 const pct = (v) => `${Math.round(v * 100)}%`;
 const sendText = (g) => (g <= 0 ? '-inf' : dbText(L.toDb(g)));
 
-const WARP_NAMES = { beats: 'Beats', tones: 'Tones', complex: 'Complex', repitch: 'Re-Pitch' };
+const WARP_NAMES = { beats: 'Beats', tones: 'Tones', complex: 'Complex', repitch: 'Re-Pitch', complexpro: 'Complex Pro' };
 
 // Delay times, in beats of the song's tempo, as note lengths.
 export const DELAY_TIMES = [
@@ -262,7 +262,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     modeBox.append(h('small', null, 'Mode'));
     const mb = h('button', 'wave', WARP_NAMES[mode]);
     mb.dataset.warpMode = mode;
-    mb.title = 'Warp mode: Beats (drums, loops), Tones (one voice), Complex (whole mixes), Re-Pitch (like a tape). Click for the next';
+    mb.title = 'Warp mode: Beats (drums, loops), Tones (one voice), Complex (whole mixes), Re-Pitch (like a tape), Complex Pro (keeps voices\' formants when transposed). Click for the next';
     mb.onclick = (e) => {
       e.stopPropagation();
       const next = L.WARP_MODES[(L.WARP_MODES.indexOf(mode) + 1) % L.WARP_MODES.length];
@@ -274,6 +274,22 @@ export function createDevices({ root, song, engine, change, ui }) {
       row.append(param('Envelope', {
         get: () => c.warp.envelope ?? 100, set: () => {}, commit: (v) => change('Transient envelope', (w) => L.setWarp(w, c.id, { envelope: Math.round(v) })),
         min: 0, max: 100, step: 1, reset: 100, show: (v) => `${Math.round(v)}`,
+      }));
+    }
+    // Transpose (Beats, Complex, Complex Pro: the engine shifts the pitch as it plays) and, in
+    // Complex Pro, how much of the voice's formants stay where they were.
+    if (mode === 'beats' || mode === 'complex' || mode === 'complexpro') {
+      const tp = param('Transpose', {
+        get: () => c.warp.transpose || 0, set: () => {}, commit: (v) => change('Clip transpose', (w) => L.setWarp(w, c.id, { transpose: Math.round(v) })),
+        min: -48, max: 48, step: 1, reset: 0, show: (v) => `${v > 0 ? '+' : ''}${Math.round(v)} st`,
+      });
+      tp.dataset.warpTranspose = '';
+      row.append(tp);
+    }
+    if (mode === 'complexpro') {
+      row.append(param('Formants', {
+        get: () => c.warp.formants ?? 100, set: () => {}, commit: (v) => change('Formants', (w) => L.setWarp(w, c.id, { formants: Math.round(v) })),
+        min: 0, max: 100, step: 1, reset: 100, show: (v) => `${Math.round(v)}%`,
       }));
     }
     const n = c.warp.markers?.length || 0;

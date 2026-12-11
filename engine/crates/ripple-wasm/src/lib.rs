@@ -84,6 +84,9 @@ struct State {
     shape: NextShape,
     /// The next `rl_clip_add`'s warp (`rl_clip_warp`), if it is a warped clip.
     warp: Option<Box<ripple_engine::stretch::ClipWarp>>,
+    /// The next warped clip's hits and sound (`rl_clip_warp_marks`, `rl_clip_warp_sound`).
+    warp_marks: Vec<f64>,
+    warp_sound: ripple_engine::stretch::Sound,
     /// Stems being tapped (`rl_taps`): pointers to read, as the engine's taps were made.
     taps: Vec<[usize; 2]>,
     zone: [f32; ZONE_SETTINGS],
@@ -209,6 +212,12 @@ pub extern "C" fn rl_analysed(which: u32) -> f32 {
     ANALYSIS.with(|a| a.borrow().1.get(which as usize).copied().unwrap_or(0.0))
 }
 
+/// The most delay compensation the browser's engine keeps room for, frames (85 ms): two of the
+/// spectral devices (2048 each) in a row, or a look-ahead limiter and one of them. It costs
+/// memory (each track's delay lines: about 13 MB for 64 tracks) and next to no time while no
+/// track is late (a delay of 0 only copies each block into its history).
+pub const BROWSER_LATENCY: usize = 4096;
+
 fn with<R: Default>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| s.borrow_mut().as_mut().map(f).unwrap_or_default())
 }
@@ -220,9 +229,16 @@ fn send(st: &mut State, c: Command) -> i32 {
     }
 }
 
-/// Sets up the engine. Call once before anything else. Returns 0.
+/// Sets up the engine. Call once before anything else. Returns 0. `max_latency`: the most delay
+/// compensation a track can add, frames (the page's engine: [`BROWSER_LATENCY`]; an offline
+/// render that leaves it out, or 0: none, so its output starts at once).
 #[no_mangle]
-pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> i32 {
+pub extern "C" fn rl_init(
+    max_block: u32,
+    tracks: u32,
+    clips_per_track: u32,
+    max_latency: u32,
+) -> i32 {
     let config = Config {
         max_block: max_block as usize,
         tracks: tracks as usize,
@@ -230,7 +246,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
         queue: 8192,
         // Two seconds of eight tracks.
         record_buffer: 16 * 48_000,
-        max_latency: 0,
+        max_latency: (max_latency as usize).min(BROWSER_LATENCY),
         returns: ripple_engine::RETURNS,
         voices: 16,
         workers: 0,
@@ -260,6 +276,8 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             midifx: [0.0; MIDIFX_FLOATS],
             shape: Default::default(),
             warp: None,
+            warp_marks: Vec::new(),
+            warp_sound: Default::default(),
             taps: Vec::new(),
             zone: [0.0; ZONE_SETTINGS],
             wavetable: [0.0; WAVETABLE_FLOATS],
@@ -1673,13 +1691,35 @@ pub extern "C" fn rl_clip_env(kind: u32) {
     })
 }
 
-/// The next clip (`rl_clip_add`) is warped. `mode` 0..3 (Beats, Tones, Complex, Re-Pitch):
-/// Tones and Re-Pitch are warped in the engine as they play, from the clip's sample (its
-/// recording), with the points just written at `rl_points_ptr` (beats from `beat0`, the song
-/// beat of the recording's first frame, to frames of the recording), playing from song beat
-/// `from_beat` to `to_beat`. Any other mode (or 4) is the page's render, which moves with its
-/// beat when the tempo changes; 5 is a new render of a clip that plays, swapping in for its
-/// old one (the same clip number) on the next bar line.
+/// The hits of the next warped clip (`rl_clip_warp`): the first number of each pair just
+/// written at `rl_points_ptr`, source frames. Beats cuts there; Complex starts its phases
+/// afresh there.
+#[no_mangle]
+pub extern "C" fn rl_clip_warp_marks() {
+    with(|st| {
+        let (chunks, _) = st.points.as_chunks::<2>();
+        st.warp_marks = chunks.iter().map(|p| p[0]).collect();
+        st.points.clear();
+    })
+}
+
+/// How the next warped clip (`rl_clip_warp`) sounds: Beats' `envelope` (0..1), a transposition
+/// in semitones (Beats, Complex, Complex Pro) and the formants Complex Pro keeps (0..1).
+#[no_mangle]
+pub extern "C" fn rl_clip_warp_sound(envelope: f32, transpose: f32, formants: f32) {
+    with(|st| {
+        st.warp_sound = ripple_engine::stretch::Sound::transposed(envelope, transpose, formants);
+    })
+}
+
+/// The next clip (`rl_clip_add`) is warped. `mode` 0..3 or 6 (Beats, Tones, Complex, Re-Pitch,
+/// Complex Pro): warped in the engine as it plays, from the clip's sample (its recording), with
+/// the points just written at `rl_points_ptr` (beats from `beat0`, the song beat of the
+/// recording's first frame, to frames of the recording), playing from song beat `from_beat` to
+/// `to_beat`, with the hits and sound `rl_clip_warp_marks` and `rl_clip_warp_sound` gave (taken
+/// here). 4 is the page's render (an export's), which moves with its beat when the tempo
+/// changes; 5 is a new render of a clip that plays, swapping in for its old one (the same clip
+/// number) on the next bar line.
 #[no_mangle]
 pub extern "C" fn rl_clip_warp(mode: u32, beat0: f64, from_beat: f64, to_beat: f64) {
     use ripple_engine::stretch::{ClipWarp, Mode};
@@ -1687,10 +1727,13 @@ pub extern "C" fn rl_clip_warp(mode: u32, beat0: f64, from_beat: f64, to_beat: f
         let (chunks, _) = st.points.as_chunks::<2>();
         let points: Vec<(f64, f64)> = chunks.iter().map(|p| (p[0], p[1])).collect();
         st.points.clear();
-        let m = Mode::from_index(mode);
-        let live = mode < 4 && matches!(m, Mode::Tones | Mode::Repitch) && points.len() >= 2;
+        let marks = std::mem::take(&mut st.warp_marks);
+        let sound = std::mem::take(&mut st.warp_sound);
+        let live = mode != 4 && mode != 5 && points.len() >= 2;
         st.warp = Some(Box::new(if live {
-            ClipWarp::live(m, beat0, &points, from_beat, to_beat)
+            ClipWarp::live(Mode::from_index(mode), beat0, &points, from_beat, to_beat)
+                .with_marks(&marks)
+                .with_sound(sound)
         } else if mode == 5 {
             ClipWarp::rendered().swapping()
         } else {
@@ -2122,6 +2165,11 @@ struct Warp {
     marks: Vec<f64>,
     /// What `rl_transients` found.
     found: Vec<u32>,
+    /// The next `rl_warp_render`'s transposition (semitones) and formants (0..1).
+    transpose: f32,
+    formants: f32,
+    /// What `rl_auto_warp` found: (second, beat) pairs.
+    markers: Vec<f64>,
 }
 
 thread_local! {
@@ -2181,7 +2229,8 @@ pub extern "C" fn rl_warp_marks_ptr(count: u32) -> usize {
 }
 
 /// Renders output frames `from..to` of what was written at `rl_warp_in` through the warp map at
-/// `rl_warp_points_ptr`, in `mode` (0 Beats, 1 Tones, 2 Complex, 3 Re-Pitch), with the hits at
+/// `rl_warp_points_ptr`, in `mode` (0 Beats, 1 Tones, 2 Complex, 3 Re-Pitch, 6 Complex Pro),
+/// transposed as `rl_warp_sound` last said, with the hits at
 /// `rl_warp_marks_ptr` and, for Beats, `envelope` (0..1). Returns the frames made; read them at
 /// `rl_warp_out(0|1)`.
 #[no_mangle]
@@ -2195,7 +2244,8 @@ pub extern "C" fn rl_warp_render(mode: u32, from: f64, to: f64, envelope: f32) -
             &pts.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>(),
         );
         let (from, to) = (from.max(0.0) as usize, to.max(0.0) as usize);
-        let (l, r) = ripple_engine::stretch::render(
+        let sound = ripple_engine::stretch::Sound::transposed(envelope, w.transpose, w.formants);
+        let (l, r) = ripple_engine::stretch::render_sound(
             ch,
             rest,
             &map,
@@ -2203,12 +2253,50 @@ pub extern "C" fn rl_warp_render(mode: u32, from: f64, to: f64, envelope: f32) -
             from,
             to.max(from),
             &w.marks,
-            envelope,
+            sound,
         );
         let frames = l.len() as u32;
         w.out = [l, r];
         frames
     })
+}
+
+/// The transposition (semitones; Beats, Complex and Complex Pro) and the formants Complex Pro
+/// keeps (0..1) of the renders that follow.
+#[no_mangle]
+pub extern "C" fn rl_warp_sound(transpose: f32, formants: f32) {
+    WARP.with(|w| {
+        let mut w = w.borrow_mut();
+        w.transpose = transpose;
+        w.formants = formants;
+    })
+}
+
+/// Auto-warp of a long recording written at `rl_warp_in`: warp markers on the first beat of
+/// each bar of `beats_per_bar` (`bpm` the recording's tempo, 0: found), moved onto the hits at
+/// `rl_warp_marks_ptr`. Returns how many; they are at `rl_auto_warp_ptr` as (second, beat)
+/// pairs of f64. None for a recording under 30 s or with no clear beat.
+#[no_mangle]
+pub extern "C" fn rl_auto_warp(bpm: f32, beats_per_bar: u32) -> u32 {
+    WARP.with(|w| {
+        let mut w = w.borrow_mut();
+        let n = w.input.len() / 2;
+        let hits: Vec<u32> = w.marks.iter().map(|&m| m.max(0.0) as u32).collect();
+        let found = ripple_engine::autowarp::markers(
+            &w.input[..n],
+            &w.input[n..],
+            (bpm > 0.0).then_some(bpm),
+            beats_per_bar.max(1) as usize,
+            &hits,
+        );
+        w.markers = found.iter().flat_map(|&(s, b)| [s, b]).collect();
+        found.len() as u32
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rl_auto_warp_ptr() -> usize {
+    WARP.with(|w| w.borrow().markers.as_ptr() as usize)
 }
 
 /// Finds the hits in what was written at `rl_warp_in`; returns how many. Their frames (u32) are
@@ -2352,7 +2440,7 @@ mod tests {
 
     #[test]
     fn plays_a_staged_sample_through_the_exports() {
-        rl_init(128, 4, 4);
+        rl_init(128, 4, 4, 0);
         let id = rl_sample_new(256);
         for ch in 0..2 {
             let p = rl_sample_ptr(id, ch) as *mut f32;

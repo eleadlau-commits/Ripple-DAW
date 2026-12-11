@@ -634,9 +634,9 @@ impl PadJson {
 }
 
 /// One message from the page: the worklet's protocol, plus plug-ins.
-/// A warped clip's warp as the page sends it (engine.js `addClip`): `mode` 0..3 (Beats,
-/// Tones, Complex, Re-Pitch; 4: a render). Tones and Re-Pitch are warped by the engine as
-/// they play from the clip's sample (the recording): `points` (beats from `beat0`, the song beat
+/// A warped clip's warp as the page sends it (engine.js `addClip`): `mode` 0..3 or 6 (Beats,
+/// Tones, Complex, Re-Pitch, Complex Pro; 4: a render). These are warped by the engine as they
+/// play from the clip's sample (the recording), with its `marks` and sound: `points` (beats from `beat0`, the song beat
 /// of the recording's first frame, to frames of the recording), from song beat `from` to `to`.
 /// Anything else is the page's render, moved with its beat when the tempo changes; 5 a new
 /// render of a playing clip, swapping in for its old one on the next bar line.
@@ -651,15 +651,31 @@ pub struct ClipWarpMsg {
     to: f64,
     #[serde(default)]
     points: Vec<(f64, f64)>,
+    /// The hits (source frames): Beats cuts there, Complex starts its phases afresh there.
+    #[serde(default)]
+    marks: Vec<f64>,
+    /// Beats' envelope (0..1), the transposition in semitones, Complex Pro's formants (0..1).
+    #[serde(default = "one")]
+    envelope: f32,
+    #[serde(default)]
+    transpose: f32,
+    #[serde(default = "one")]
+    formants: f32,
 }
 
 impl ClipWarpMsg {
     fn make(&self) -> ripple_engine::stretch::ClipWarp {
-        use ripple_engine::stretch::{ClipWarp, Mode};
-        let m = Mode::from_index(self.mode);
-        let live = self.mode < 4 && matches!(m, Mode::Tones | Mode::Repitch);
+        use ripple_engine::stretch::{ClipWarp, Mode, Sound};
+        let live = self.mode != 4 && self.mode != 5;
         if live && self.points.len() >= 2 {
+            let m = Mode::from_index(self.mode);
             ClipWarp::live(m, self.beat0, &self.points, self.from, self.to)
+                .with_marks(&self.marks)
+                .with_sound(Sound::transposed(
+                    self.envelope,
+                    self.transpose,
+                    self.formants,
+                ))
         } else if self.mode == 5 {
             ClipWarp::rendered().swapping()
         } else {

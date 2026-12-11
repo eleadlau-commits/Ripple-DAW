@@ -227,16 +227,26 @@ fn check(workers: usize) {
             })
             .unwrap();
         }
-        // Warped clips: warped as they play (Tones, Re-Pitch with a shape), and a render that
-        // moves with its beat; some refused on a full track, their warps going back.
+        // Warped clips: warped as they play (Tones, Re-Pitch with a shape, Complex, Complex
+        // Pro transposed, Beats with an envelope and transposed), and a render that moves with
+        // its beat; some refused on a full track, their warps going back.
         {
-            use ripple_engine::stretch::{ClipWarp, Mode};
-            let mode = [Mode::Tones, Mode::Repitch, Mode::Beats][round as usize % 3];
-            let warp = if mode == Mode::Beats {
+            use ripple_engine::stretch::{ClipWarp, Mode, Sound};
+            let pick = round as usize % 3;
+            let mode = [Mode::Tones, Mode::Repitch, Mode::Beats][pick];
+            let spectral = [Mode::Complex, Mode::ComplexPro, Mode::Beats][(round as usize / 3) % 3];
+            let b0 = (round % 4) as f64;
+            let pts = [(0.0, 0.0), (8.0, 40_000.0)];
+            let warp = if mode == Mode::Beats && round % 2 == 0 {
                 ClipWarp::rendered()
+            } else if mode == Mode::Beats {
+                let marks = [3_000.0, 9_000.0, 15_500.0, 30_000.0];
+                // From beat 0, so they sound before the next seek back.
+                ClipWarp::live(spectral, 0.0, &pts, 0.0, 6.0)
+                    .with_marks(&marks)
+                    .with_sound(Sound::transposed(0.6, (round % 7) as f32 - 3.0, 0.8))
             } else {
-                let b0 = (round % 4) as f64;
-                ClipWarp::live(mode, b0, &[(0.0, 0.0), (8.0, 40_000.0)], b0, b0 + 6.0)
+                ClipWarp::live(mode, b0, &pts, b0, b0 + 6.0)
             };
             let mut clip = Clip::whole(20_000 + round, (round as u64) * 32, sample.clone());
             if mode == Mode::Repitch {

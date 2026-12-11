@@ -123,6 +123,8 @@ export class EngineLink {
   // recording (frames). In the worker, which keeps each recording it was given.
   async warpRender(id, left, right, opts) { await this.start(); return this.warper().render(id, left, right, opts); }
   async transients(id, left, right) { await this.start(); return this.warper().transients(id, left, right); }
+  // Auto-warp markers for a long recording (warp.js autoWarpWith): [{ s, b }].
+  async autoWarp(id, left, right, opts) { await this.start(); return this.warper().autoWarp(id, left, right, opts); }
   warper() { this.warp ||= createWarper(this.wasm); return this.warp; }
   // Lets the engine free a sample nothing plays any more.
   freeSample(sample) { this.send({ type: 'free', sample }); }
@@ -141,7 +143,8 @@ export class EngineLink {
 
   // powerIn/powerOut: equal-power fades (a crossfade); gainEnv, panEnv: clip envelopes,
   // [[frame from the clip's start, value]] (gain linear, pan -1..1).
-  // warp: a warped clip's warp (mixwasm.js clipWarp): { mode, beat0, from, to, points }.
+  // warp: a warped clip's warp (mixwasm.js clipWarp, song.js warpOf): { mode, beat0, from, to,
+  // points, marks?, envelope?, transpose?, formants? }.
   addClip(track, clip, sample, { start, offset, len, gain = 1, fadeIn = 0, fadeOut = 0, warp = null, ...shape }) {
     const m = { type: 'clip', track, clip, sample, start, offset, len, gain, fadeIn, fadeOut, ...clipShapeOf(shape) };
     if (warp) m.warp = warp;

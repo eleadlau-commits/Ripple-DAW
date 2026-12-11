@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { stretchWith, detectWith, renderWith, transientsWith, changedRegion, splice, srcAt } from './warp.js';
+import { stretchWith, detectWith, renderWith, transientsWith, autoWarpWith, changedRegion, splice, srcAt } from './warp.js';
+import { clipWarp } from './mixwasm.js';
 
 const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
 const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
@@ -92,4 +93,58 @@ test('a map with thousands of points (a tempo ramp): the same answers, found qui
   assert.deepEqual(r, { from: Math.floor(a[2499][0] - 4800), to: Math.ceil(a[2501][0] + 4800) });
   // A scan per breakpoint made this about 20 ms (a marker moved in a 4-minute warped clip).
   assert.ok(took < 8, `${took.toFixed(1)} ms`);
+});
+
+// Zero crossings upwards a second.
+const pitch = (x) => { let n = 0; for (let i = 1; i < x.length; i++) if (x[i - 1] <= 0 && x[i] > 0) n++; return (n * 48000) / x.length; };
+
+test('an export\'s Complex render transposes, and Complex Pro too', () => {
+  const n = 96000;
+  const x = new Float32Array(n).map((_, i) => 0.5 * Math.sin((2 * Math.PI * 440 * i) / 48000));
+  for (const mode of ['complex', 'complexpro']) {
+    const out = renderWith(w, x, x, { points: [[0, 0], [n, n]], mode, from: 0, to: n, transpose: 7, formants: 1 });
+    const f = pitch(out.left.subarray(8000, 88000));
+    assert.ok(Math.abs(f / (440 * 2 ** (7 / 12)) - 1) < 0.01, `${mode}: ${f} Hz`);
+  }
+  // Back to none for the renders that follow.
+  const plain = renderWith(w, x, x, { points: [[0, 0], [n, n]], mode: 'complex', from: 0, to: n });
+  assert.ok(Math.abs(pitch(plain.left.subarray(8000, 88000)) - 440) < 5);
+});
+
+test('auto-warp puts a marker on each bar of a long recording, on its hits', () => {
+  // 40 s of clicks whose tempo drifts from 116 to 124 bpm.
+  const n = 48000 * 40, at = [];
+  for (let t = 0.5; t < 39.8; t += 60 / (116 + (8 * t) / 40)) at.push(Math.round(t * 48000));
+  const x = clicks(at, n);
+  const hits = transientsWith(w, x, x);
+  const m = autoWarpWith(w, x, x, { bpm: 120, hits, beatsPerBar: 4 });
+  assert.ok(m.length >= 15, `${m.length} markers`);
+  for (let i = 1; i < m.length; i++) assert.ok(Math.abs(m[i].b - m[i - 1].b - 4) < 1e-6, 'a bar apart');
+  for (const k of m) {
+    const f = k.s * 48000;
+    assert.ok(Math.min(...at.map((a) => Math.abs(a - f))) < 60, `on a click: ${k.s}`);
+  }
+  assert.deepEqual(autoWarpWith(w, x.subarray(0, 48000 * 20), x.subarray(0, 48000 * 20), { bpm: 120 }), [], 'a short one gets none');
+});
+
+test('the worklet\'s clip warp hands the engine a live Complex clip with its hits and sound', () => {
+  // An engine of its own (another instance), a recording, a clip warped as it plays.
+  const e = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+  e.rl_init(128, 2, 2, 4096);
+  const n = 48000 * 4;
+  const id = e.rl_sample_new(n);
+  const x = new Float32Array(n).map((_, i) => 0.4 * Math.sin((2 * Math.PI * 220 * i) / 48000));
+  new Float32Array(e.memory.buffer, e.rl_sample_ptr(id, 0), n).set(x);
+  new Float32Array(e.memory.buffer, e.rl_sample_ptr(id, 1), n).set(x);
+  e.rl_sample_commit(id);
+  clipWarp(e, { warp: { mode: 6, beat0: 0, from: 0, to: 8, points: [[0, 0], [8, n]], marks: [24000], envelope: 1, transpose: 12, formants: 1 } });
+  e.rl_clip_add(0, 1, id, 0, 0, n, 1, 0, 0);
+  e.rl_play();
+  const out = [];
+  for (let b = 0; b < 300; b++) {
+    e.rl_process(128);
+    out.push(...new Float32Array(e.memory.buffer, e.rl_out_ptr(0), 128));
+  }
+  const f = pitch(Float32Array.from(out.slice(12000)));
+  assert.ok(Math.abs(f - 440) < 6, `an octave up: ${f} Hz`);
 });
