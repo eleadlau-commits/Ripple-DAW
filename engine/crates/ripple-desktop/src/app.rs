@@ -329,11 +329,17 @@ pub fn run() -> Result<(), String> {
                         "type": "midiin", "device": device, "channel": channel, "pitch": pitch, "velocity": velocity, "t": t
                     })));
                 }),
-                // Controllers too, for MIDI mapping (kind 0 a CC, 1 bend, 2 pressure).
+                // Controllers too, for MIDI mapping (kind 0 a CC, 1 bend, 2 pressure), and a
+                // note's own expression for recording (3 bend, 4 slide, 5 pressure; `number`
+                // its pitch).
                 Box::new(move |device, channel, kind, number, value| {
+                    use ripple_engine::EventKind as K;
                     let kind = match kind {
-                        ripple_engine::EventKind::Bend => 1,
-                        ripple_engine::EventKind::Pressure => 2,
+                        K::Bend => 1,
+                        K::Pressure => 2,
+                        K::NoteBend => 3,
+                        K::NoteSlide => 4,
+                        K::NotePressure => 5,
                         _ => 0,
                     };
                     let _ = controls.send_event(UserEvent::Reply(json!({
@@ -800,7 +806,7 @@ pub fn run() -> Result<(), String> {
                         midi_ok = m.refresh().is_ok();
                     }
                     status["midi"] = if midi_ok {
-                        json!({ "devices": m.count() })
+                        json!({ "devices": m.count(), "mpe": m.mpe() })
                     } else {
                         Value::Null
                     };

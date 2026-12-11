@@ -8,6 +8,17 @@
 // Controllers (pitch bend, the mod wheel, the sustain pedal, any CC, channel pressure) go to the
 // same tracks and are written down into the recorded clip's lanes. Every note and CC is first
 // offered to MIDI mapping (onMessage): one it takes moves a control and is not played.
+//
+// MPE (mpe.js): with MPE on for a device (the setting, or the controller's own MPE
+// Configuration Message), each note's channel bends, slides and presses that note only: they
+// are played as its own expression (the engine's per-note events) and recorded into the note
+// (core/lite.js NOTE_EXPR). Polyphonic aftertouch is a note's pressure, MPE or not.
+
+import { createMpe, attachExpression } from './mpe.js';
+
+// The engine's codes for a note's own expression (core/lite.js NOTE_EXPR, engine EventKind).
+export const EXPR_CODE = { bend: 3, slide: 4, pressure: 5 };
+const EXPR_KEY = { 3: 'bend', 4: 'slide', 5: 'pressure' };
 
 export const COMPUTER_KEYS = 'AWSEDFTGYHUJKOLP';
 
@@ -18,8 +29,9 @@ export function keyNote(key, base) {
 }
 
 // Turns note-on/off events with times (seconds on the time scale) into notes: [{ p, t, d, v }],
-// t from `from`, held notes ending at `to`.
-export function notesFrom(events, from, to) {
+// t from `from`, held notes ending at `to`. `exprs`: the notes' own expression played
+// meanwhile ({ key, p, value, t }), kept on each note as `x` (mpe.js attachExpression).
+export function notesFrom(events, from, to, exprs = []) {
   const open = new Map();
   const out = [];
   const close = (p, at) => {
@@ -35,7 +47,8 @@ export function notesFrom(events, from, to) {
     } else close(e.p, e.t);
   }
   for (const p of [...open.keys()]) close(p, to);
-  return out.filter((n) => n.t + n.d > 0).map((n) => (n.t < 0 ? { ...n, d: n.d + n.t, t: 0 } : n)).sort((a, b) => a.t - b.t || a.p - b.p);
+  const kept = out.filter((n) => n.t + n.d > 0).map((n) => (n.t < 0 ? { ...n, d: n.d + n.t, t: 0 } : n)).sort((a, b) => a.t - b.t || a.p - b.p);
+  return exprs.length ? attachExpression(kept, exprs.map((e) => ({ ...e, t: e.t - from }))) : kept;
 }
 
 // A 14-bit pitch bend (two 7-bit halves) as -1..1, 0 the centre.
@@ -74,11 +87,13 @@ const HISTORY_S = 600; // seconds
 // playing(): whether the transport runs; clock(): seconds on a steady clock (the phrase's own
 // timing when the transport is stopped).
 export function createMidiInput({ engine, targets, now, playing = () => false, clock = () => performance.now() / 1000, onChange = () => {}, onMessage = () => false, onClock = () => {} }) {
-  const state = { computer: false, octave: 60, velocity: 100, devices: 0 };
+  const state = { computer: false, octave: 60, velocity: 100, devices: 0, mpe: false };
+  const mpe = createMpe();
   const held = new Map(); // pitch → lanes it was sent to
   let pedal = new Set(); // the lanes the sustain pedal went down on
-  let recording = null; // { events: [], controls: [] }
+  let recording = null; // { events: [], controls: [], exprs: [] }
   let recorded = []; // the last recording's controller events
+  let lastExprs = []; // and its notes' own expression
   let lastEvents = []; // and its note events
   // Every note event lately: { p, v, t (song seconds), w (clock seconds), playing, lanes }.
   let history = [];
@@ -105,28 +120,39 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
     recording?.controls.push({ kind, number, value, t: now() - ago });
   }
 
+  // A note's own expression (key: bend in semitones, slide or pressure 0..1) to the tracks the
+  // note went to; written down while recording.
+  function expr(key, p, value, ago = 0) {
+    for (const lane of held.get(p) || []) engine.control?.(lane, EXPR_CODE[key], p, value);
+    recording?.exprs.push({ key, p, value, t: now() - ago });
+  }
+
   // One Web MIDI message: [status, data1, data2], from the input named `device`, played at
   // `stamp` (ms, performance.now()'s clock, as Web MIDI stamps it; left out: now). A message
   // that arrives late is recorded where it was played (`ago`: how long ago, while playing).
   function message(data, device, stamp) {
-    const [status, d1 = 0, d2 = 0] = data;
+    const status = data[0];
     // MIDI clock (ticks, start, stop, song position): to follow, not to play.
     if (status >= 0xf0) { onClock(data, device, (stamp ?? performance.now()) / 1000); return; }
     const ago = stamp == null || !playing() ? 0 : Math.max(0, Math.min(0.25, clock() - stamp / 1000));
-    const kind = status & 0xf0, channel = status & 0x0f;
-    if (kind === 0x90 || kind === 0x80) {
-      const v = kind === 0x90 ? d2 : 0;
-      if (onMessage({ type: 'note', channel, number: d1, value: v / 127, device })) { if (!v) off(d1, ago); return; }
-      if (v > 0) on(d1, v, ago);
-      else off(d1, ago);
-    } else if (kind === 0xb0) {
-      if (onMessage({ type: 'cc', channel, number: d1, value: d2 / 127, device })) return;
-      control(0, d1, d2 / 127, ago);
-    } else if (kind === 0xe0) {
-      const v = bendValue(d1, d2);
-      if (onMessage({ type: 'bend', channel, number: 0, value: v, device })) return;
-      control(1, 0, v, ago);
-    } else if (kind === 0xd0) control(2, 0, d1 / 127, ago);
+    const was = mpe.active(device, state.mpe);
+    for (const a of mpe.feed(device, data, state.mpe)) {
+      const channel = a.channel;
+      if (a.type === 'note') {
+        if (onMessage({ type: 'note', channel, number: a.p, value: a.v / 127, device })) { if (!a.v) off(a.p, ago); continue; }
+        if (a.v > 0) on(a.p, a.v, ago);
+        else off(a.p, ago);
+      } else if (a.type === 'expr') expr(a.key, a.p, a.value, ago);
+      else if (a.kind === 0) {
+        if (onMessage({ type: 'cc', channel, number: a.number, value: a.value, device })) continue;
+        control(0, a.number, a.value, ago);
+      } else if (a.kind === 1) {
+        if (onMessage({ type: 'bend', channel, number: 0, value: a.value, device })) continue;
+        control(1, 0, a.value, ago);
+      } else control(2, 0, a.value, ago);
+    }
+    // A controller that just said it is an MPE controller.
+    if (!was && mpe.active(device, state.mpe)) onChange(state);
   }
 
   function on(p, v, ago = 0) {
@@ -209,8 +235,10 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
   }
 
   // A controller from the app's MIDI input ({ channel, kind, number, value }): played already
-  // unless it is mapped; offered to mapping, and written down while recording.
+  // unless it is mapped; offered to mapping, and written down while recording. A note's own
+  // expression (kind 3 bend, 4 slide, 5 pressure; number its pitch) is only written down.
   function nativeControl(m) {
+    if (EXPR_KEY[m.kind]) { recording?.exprs.push({ key: EXPR_KEY[m.kind], p: m.number, value: m.value, t: m.t ?? now() }); return; }
     const type = m.kind === 0 ? 'cc' : m.kind === 1 ? 'bend' : null;
     if (type && onMessage({ type, channel: m.channel ?? -1, number: m.number || 0, value: m.value, native: true, device: m.device })) return;
     recording?.controls.push({ kind: m.kind, number: m.number || 0, value: m.value, t: now() });
@@ -247,13 +275,23 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
       if (!v) for (const p of [...held.keys()]) off(p);
       onChange(state);
     },
-    startRecording() { recording = { events: [], controls: [] }; },
+    startRecording() { recording = { events: [], controls: [], exprs: [] }; },
+    // MPE on or off for every device (a controller that sends its MPE Configuration Message
+    // is MPE either way).
+    setMpe(on) {
+      state.mpe = !!on;
+      engine.midiMpe?.(state.mpe);
+      onChange(state);
+    },
+    // Whether any device plays MPE now (the setting, or one configured itself).
+    get mpe() { return state.mpe || mpe.configured().length > 0 || !!engine.status?.midi?.mpe; },
     // The tempo changed while recording: every time so far goes through `move` (seconds to
     // seconds, keeping each one's beat).
     retime(move) {
       if (!recording) return;
       for (const e of recording.events) e.t = move(e.t);
       for (const e of recording.controls) e.t = move(e.t);
+      for (const e of recording.exprs) e.t = move(e.t);
     },
     // Capture MIDI: the last stretch played with the transport the same way (running or
     // stopped) that has notes in it, since the last capture: { playing, events } (events as
@@ -279,15 +317,18 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
     get recording() { return !!recording; },
     // The notes played between `from` and `to` (seconds) so far, recording on (a Session slot
     // recording ends while others go on).
-    recorded(from, to) { return notesFrom(recording?.events || [], from, to); },
+    recorded(from, to) { return notesFrom(recording?.events || [], from, to, recording?.exprs || []); },
+    // The last recording's notes' own expression: [{ key, p, value, t (song seconds) }].
+    recordedExpression() { return lastExprs; },
     // The notes played since startRecording, [{ p, t, d, v }] with t from `from` (seconds).
     stopRecording(from, to) {
       const events = recording?.events || [];
       lastEvents = events;
+      lastExprs = recording?.exprs || [];
       history = []; // what was recorded isn't captured again
       recorded = (recording?.controls || []).filter((e) => e.t < to);
       recording = null;
-      return notesFrom(events, from, to);
+      return notesFrom(events, from, to, lastExprs);
     },
     // The controllers moved in the last recording, as a clip's lanes from `from` (seconds),
     // `beat` seconds a beat.

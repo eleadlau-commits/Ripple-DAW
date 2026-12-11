@@ -960,6 +960,39 @@ const shot = process.argv[3];
     await page.mouse.click(rb.x + rb.width - 20, rb.y + 30);
     await page.keyboard.press('Escape');
     assert.ok(await page.evaluate(() => !document.body.classList.contains('roll-open')), 'Esc closes the roll');
+
+    // Multi-clip editing (Live 11): two MIDI clips selected open together on the song's beats;
+    // Ctrl+A and an arrow move the notes of both, each staying in its own clip, as one undo step.
+    {
+      const two = await page.evaluate(async () => {
+        const L = ripple.L;
+        const first = ripple.song.midiClips().find((c) => c.lane === 4);
+        const made = await ripple.song.change('Second clip', (w, r) => L.addMidiClip(w, r, { lane: 4, at: first.at + first.len + 2, len: 2, name: 'Second', notes: [{ p: 48, t: 0.5, d: 0.5, v: 90 }, { p: 52, t: 1, d: 0.5, v: 90 }] }));
+        ripple.ui.sel = new Set([first.id, made.id]);
+        ripple.commands.run('piano-roll');
+        return { a: first.id, b: made.id };
+      });
+      await page.waitForFunction(() => document.body.classList.contains('roll-open') && ripple.roll.clips?.length === 2);
+      const shown = await page.evaluate(() => ripple.roll.notes());
+      assert.ok(shown.some((n) => n.clip === two.a) && shown.filter((n) => n.clip === two.b).length === 2, 'both clips\' notes shown');
+      const before = await page.evaluate((ids) => ids.map((id) => ripple.song.room.midi.find((c) => c.id === id).notes.map((n) => [n.p, n.t])), [two.a, two.b]);
+      const undos = await page.evaluate(() => ripple.song.undos.length);
+      await page.mouse.click(rb.x + rb.width - 20, rb.y + 30);
+      await page.keyboard.press('Control+a');
+      await page.keyboard.press('ArrowUp');
+      await page.waitForFunction((b) => ripple.song.room.midi.find((c) => c.id === b).notes[0].p === 49, two.b);
+      const after = await page.evaluate((ids) => ids.map((id) => ripple.song.room.midi.find((c) => c.id === id).notes.map((n) => [n.p, n.t])), [two.a, two.b]);
+      assert.deepEqual(after, before.map((list) => list.map(([p, t]) => [p + 1, t])), 'notes of both clips moved up, each in its own clip at its own beats');
+      assert.equal(await page.evaluate(() => ripple.song.undos.length), undos + 1, 'one undo step');
+      // A transformation over both: Velocity Shaper's crescendo runs across the two clips' notes.
+      await page.evaluate(() => ripple.roll.run('velshape-rise'));
+      await page.waitForFunction((ids) => { const v = ids.flatMap((id) => ripple.song.room.midi.find((c) => c.id === id).notes.map((n) => n.v)); return v[0] === 40 && v[v.length - 1] === 127; }, [two.a, two.b]);
+      await page.keyboard.press('Control+z');
+      await page.keyboard.press('Control+z');
+      await page.waitForFunction((b) => ripple.song.room.midi.find((c) => c.id === b).notes[0].p === 48, two.b);
+      await page.keyboard.press('Escape');
+      await page.evaluate((b) => ripple.song.change('Drop second', (w) => ripple.L.removeClip(w, b)), two.b);
+    }
     await page.keyboard.press('Home');
     await page.keyboard.press('Space');
     await page.waitForFunction(() => ripple.engine.status.peaks[4] > 0.01, null, { timeout: 5000 });
@@ -3054,6 +3087,44 @@ const shot = process.argv[3];
       assert.equal(rec.notes.length, 2, JSON.stringify(rec));
       assert.ok(Math.abs(rec.notes[0][1] - (n1.t - n1.from) * 2) < 0.1, `the first note keeps its beat: ${JSON.stringify(rec)} ${JSON.stringify(n1)}`);
       assert.ok(Math.abs(rec.notes[1][1] - rec.second) < 0.1, `the second lands on its beat at 90 bpm: ${JSON.stringify(rec)}`);
+      // MPE (M20 bug 3): a controller that configures itself plays two notes on channels 2 and
+      // 3, then bends channel 2 only; recording keeps the bend on that note, and no track lane.
+      {
+        const old = await q.evaluate(() => ripple.song.midiClips().filter((c) => c.lane === 4).map((c) => c.id));
+        await q.evaluate(() => { ripple.engine.seek(30 * 48000); ripple.commands.run('record'); });
+        await q.waitForFunction(() => ripple.ui.recording && ripple.ui.playing && !(ripple.engine.status.counting > 0) && ripple.engine.position() > 30.3 * 48000, null, { timeout: 8000 });
+        const sent = await q.evaluate(() => {
+          const got = [];
+          const control = ripple.engine.control.bind(ripple.engine);
+          ripple.engine.control = (...a) => { got.push(a); return control(...a); };
+          const m = (b) => ripple.midi.message(b, 'Seaboard');
+          [[0xb0, 101, 0], [0xb0, 100, 6], [0xb0, 6, 15], [0x91, 60, 100], [0x92, 64, 100]].forEach(m);
+          window.__mpeSent = got;
+          window.__mpeControl = control;
+          return ripple.midi.mpe;
+        });
+        assert.ok(sent, 'the configuration message turns MPE on');
+        await q.waitForTimeout(150);
+        await q.evaluate(() => { for (let k = 1; k <= 8; k++) ripple.midi.message([0xe1, 0, 64 + k * 2], 'Seaboard'); ripple.midi.message([0xb2, 74, 100], 'Seaboard'); });
+        await q.waitForTimeout(150);
+        await q.evaluate(() => { ripple.midi.message([0x81, 60, 0], 'Seaboard'); ripple.midi.message([0x82, 64, 0], 'Seaboard'); ripple.engine.control = window.__mpeControl; });
+        await q.keyboard.press('Space');
+        await q.waitForFunction((old) => ripple.song.midiClips().some((c) => c.lane === 4 && !old.includes(c.id)), old, { timeout: 5000 });
+        const got = await q.evaluate((old) => {
+          const c = ripple.song.room.midi.find((x) => x.lane === 4 && !old.includes(x.id));
+          return { notes: c.notes, cc: c.cc || null, played: window.__mpeSent, engine: ripple.song.midiClips().find((x) => x.id === c.id).controls.filter((s) => s[1] === 3) };
+        }, old);
+        const n60 = got.notes.find((n) => n.p === 60), n64 = got.notes.find((n) => n.p === 64);
+        assert.ok(n60?.bend?.length >= 1 && Math.abs(n60.bend.at(-1)[1] - 16 / 64 * 48) < 0.01, `note 60 keeps its bend: ${JSON.stringify(n60)}`);
+        assert.ok(!n64?.bend && n64?.slide?.length === 1, `note 64 its slide only: ${JSON.stringify(n64)}`);
+        assert.equal(got.cc, null, 'no track lane');
+        assert.ok(got.played.length >= 9 && got.played.every((a) => a[0] === 4 && a[1] >= 3), 'played as the notes\' own');
+        assert.ok(got.engine.length >= 1 && got.engine.every((s) => s[2] === 60), 'the engine plays the bend back on note 60');
+        await q.evaluate(() => ripple.commands.run('mpe-input'));
+        assert.ok(await q.evaluate(() => ripple.midi.state.mpe && localStorage.getItem('ripple-lite:mpe') === '1'), 'the MPE setting');
+        await q.evaluate(() => ripple.commands.run('mpe-input'));
+        assert.ok(await q.evaluate(() => !ripple.midi.state.mpe));
+      }
       await q.locator('.head[data-lane="4"] .arm').click();
       await q.locator('.head[data-lane="3"] .arm').click();
       await q.waitForFunction(() => ripple.ui.armed.has(3) && !ripple.ui.armed.has(4));

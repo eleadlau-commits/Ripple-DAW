@@ -17,6 +17,7 @@ import { createDevices } from './devices.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom } from './midi-input.js';
+import { attachExpression, exprInBeats } from './mpe.js';
 import { detectTempo, barsOf, passesOf, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
 import { createSurfaces } from './surfaces/index.js';
@@ -351,10 +352,13 @@ const midi = createMidiInput({
   onClock: (data, device, t) => sync.feed(data, t),
   onChange: (m) => {
     const el = $('midi-status');
-    el.textContent = m.computer ? `Keys C${Math.floor(m.octave / 12) - 1} · vel ${m.velocity}` : m.devices ? `MIDI ${m.devices}` : '';
+    el.textContent = m.computer ? `Keys C${Math.floor(m.octave / 12) - 1} · vel ${m.velocity}` : m.devices ? `MIDI ${m.devices}${midi?.mpe ? ' · MPE' : ''}` : '';
     el.classList.toggle('on', m.computer);
   },
 });
+
+// MPE input, as last set on this computer.
+try { if (localStorage.getItem('ripple-lite:mpe') === '1') midi.setMpe(true); } catch { /* private mode */ }
 
 // Desktop app: its own MIDI input plays the armed instrument tracks; notes come back for recording.
 if (engine.native) {
@@ -540,11 +544,13 @@ gridCtl = createSurfaces({
 // A song that maps controllers opens the MIDI inputs at once where the browser already allows it.
 navigator.permissions?.query({ name: 'midi' }).then((p) => { if (p.state === 'granted') midi.connect(); }).catch(() => {});
 
+// With more MIDI clips selected along with it, they open together (multi-clip editing).
 function openRoll(id, src) {
   document.body.classList.add('roll-open');
   $('roll').hidden = false;
   session.blur();
-  roll.open(id, src);
+  const many = !src && ui.sel.has(id) ? ui.clips.filter((c) => c.midi && ui.sel.has(c.id)).map((c) => c.id) : [];
+  roll.open(id, src, many.length > 1 ? many : null);
 }
 
 function closeRoll() {
@@ -1994,7 +2000,8 @@ async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
   const passes = passesOf(events, loop ? E : to, to, loop ? E - S : 0);
   const looped = !!loop && passes.length > 1;
   // The punch locators keep only what was played between them.
-  const notes = L.punchNotes(passes.flat(), punch);
+  // Each note keeps its own expression (MPE, poly aftertouch) played while it was held.
+  const notes = attachExpression(L.punchNotes(passes.flat(), punch), midi.recordedExpression());
   let range = looped ? [Math.min(from, S), E] : [from, to];
   range = [Math.max(range[0], punch[0]), Math.min(range[1], punch[1])];
   // Controllers, unless the loop wrapped (their times would fold).
@@ -2023,7 +2030,7 @@ function clipNotes(list, at, tm, grid = 0) {
   const b0 = L.beatAt(tm, at);
   const out = list.map((n) => {
     const b = L.beatAt(tm, n.t);
-    return { p: n.p, t: b - b0, d: Math.max(1 / 64, L.beatAt(tm, n.t + n.d) - b), v: n.v };
+    return { p: n.p, t: b - b0, d: Math.max(1 / 64, L.beatAt(tm, n.t + n.d) - b), v: n.v, ...exprInBeats(n, (s) => L.beatAt(tm, n.t + s) - b) };
   });
   return quantizeBeats(out, grid, b0).filter((n) => n.t >= -1e-6);
 }
@@ -2421,8 +2428,14 @@ add({ id: 'take-up', name: 'Comp: the take above plays the selected range', keys
 add({ id: 'take-down', name: 'Comp: the take below plays the selected range', keys: ['ArrowDown'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(1) });
 add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => change('Sampler', (w, r) => L.setInstrument(w, r, ui.lane, 'sampler')) });
 add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => change('Drum Rack', (w, r) => L.setInstrument(w, r, ui.lane, 'drums')) });
+add({ id: 'mpe-input', name: 'MPE input on or off (MIDI keyboards play each note\'s own bend, slide and pressure)', run: () => {
+  const on = !midi.state.mpe;
+  try { localStorage.setItem('ripple-lite:mpe', on ? '1' : '0'); } catch { /* private mode */ }
+  midi.setMpe(on);
+  toast(on ? 'MPE input on: each note\'s channel bends, slides (CC 74) and presses that note only, and is recorded into it. A controller that sends its MPE configuration is MPE anyway' : 'MPE input off: a channel\'s bend and pressure play the whole track (an MPE controller that sends its configuration stays MPE)');
+} });
 add({ id: 'computer-midi', name: 'Computer MIDI keyboard on or off', keys: ['Ctrl+Shift+K'], run: () => { midi.setComputer(!midi.state.computer); toast(midi.state.computer ? 'The computer keyboard plays notes: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity. Ctrl+Shift+K turns it off' : 'Computer keyboard off'); } });
-add({ id: 'piano-roll', name: 'Open the selected MIDI clip in the piano roll', keys: ['Ctrl+Shift+E'], when: () => ui.clips.some((c) => c.midi && ui.sel.has(c.id)), run: () => openRoll(ui.clips.find((c) => c.midi && ui.sel.has(c.id)).id) });
+add({ id: 'piano-roll', name: 'Open the selected MIDI clips in the piano roll (several: edited together)', keys: ['Ctrl+Shift+E'], when: () => ui.clips.some((c) => c.midi && ui.sel.has(c.id)), run: () => openRoll(ui.clips.find((c) => c.midi && ui.sel.has(c.id)).id) });
 add({ id: 'eq', name: 'EQ on or off (selected track)', keys: ['Ctrl+Alt+E'], run: () => toggleFx('eq', 'EQ on/off') });
 add({ id: 'warp', name: 'Warp on or off (selected audio clips)', keys: ['Ctrl+Alt+W'], when: () => ui.clips.some((c) => !c.midi && ui.sel.has(c.id)), run: () => {
   const cs = ui.clips.filter((c) => !c.midi && ui.sel.has(c.id));

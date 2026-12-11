@@ -9,12 +9,17 @@
 //! one too, for MIDI mapping (`on_control`). A controller or note the page has mapped to one of
 //! its controls (the `midimapped` message) moves that control only: it is not played.
 //!
+//! MPE controllers and polyphonic aftertouch ([`crate::mpe`]): each note's own bend, slide and
+//! pressure go to the tracks that note went to, as per-note events, and the page is told them
+//! (`on_control`, numbered by the pitch) to record them into the note.
+//!
 //! The page still says which tracks hear the keyboard (the `miditargets` message: armed
 //! instrument tracks); it is told each note played, for recording and mapping (`on_note`).
 
 use crate::audio::{self, ClockPoint};
+use crate::mpe::{Action, Mpe};
 use ripple_engine::{bend_value, EventKind, LiveInput, LiveNote, SAMPLE_RATE};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What a MIDI message is, of what Ripple takes.
@@ -115,6 +120,8 @@ impl MapEntry {
 #[derive(Debug, Default)]
 pub struct Mapped {
     entries: std::sync::RwLock<Vec<MapEntry>>,
+    /// The page's MPE setting (`midimpe`): member channels are notes' own expression.
+    pub mpe: AtomicBool,
 }
 
 impl Mapped {
@@ -270,6 +277,11 @@ impl Router {
         }
     }
 
+    /// The tracks a held note went to (none once it is let go).
+    pub fn held(&self, pitch: u8) -> Tracks {
+        self.held[pitch as usize & 127]
+    }
+
     /// The (track, velocity) pairs a note becomes, given the tracks listening (`targets`, one
     /// bit per track): a note-on goes to them (ending the same pitch first where it still
     /// sounds), a note-off to where its note-on went.
@@ -382,6 +394,8 @@ struct State {
     clock: Arc<audio::Shared>,
     on_note: OnNote,
     on_control: OnControl,
+    /// Each device's MPE state, by its name.
+    mpe: Vec<(String, Mpe)>,
 }
 
 impl State {
@@ -393,7 +407,7 @@ impl State {
             }
             return;
         }
-        let Some((channel, m)) = parse(msg) else {
+        let Some((channel, _)) = channel_message(msg) else {
             return;
         };
         let played = map.map(stamp_us, now_ns);
@@ -402,10 +416,42 @@ impl State {
             ..Default::default()
         });
         let at = frame_for(played, &clock);
+        let on = self.mapped.mpe.load(Ordering::Relaxed);
+        let i = match self.mpe.iter().position(|(d, _)| d == device) {
+            Some(i) => i,
+            None => {
+                self.mpe.push((device.to_string(), Mpe::default()));
+                self.mpe.len() - 1
+            }
+        };
+        let (status, d1, d2) = (msg[0], msg[1], msg.get(2).copied().unwrap_or(0));
+        // What the message becomes (a few actions at most: a note-on and its expression).
+        let mut acts = [None; 4];
+        let mut n = 0;
+        self.mpe[i].1.feed(status, d1, d2, on, |a| {
+            if n < acts.len() {
+                acts[n] = Some(a);
+                n += 1;
+            }
+        });
+        for a in acts.into_iter().flatten() {
+            self.act(device, channel, a, at, played, &clock);
+        }
+    }
+
+    fn act(
+        &mut self,
+        device: &str,
+        channel: u8,
+        a: Action,
+        at: u64,
+        played: u64,
+        clock: &ClockPoint,
+    ) {
         let live = &mut self.live;
         let targets = self.targets.load();
-        match m {
-            Message::Note { pitch, velocity } => {
+        match a {
+            Action::Note { pitch, velocity } => {
                 // A mapped note presses its control; a note-off still ends one held from before.
                 let targets = if self.mapped.note(device, channel, pitch) {
                     Tracks::default()
@@ -426,10 +472,10 @@ impl State {
                     channel,
                     pitch,
                     velocity,
-                    record_seconds(played, &clock),
+                    record_seconds(played, clock),
                 );
             }
-            Message::Control {
+            Action::Control {
                 kind,
                 number,
                 value,
@@ -453,8 +499,36 @@ impl State {
                 }
                 (self.on_control)(device, channel, kind, number, value);
             }
+            Action::Expr { kind, pitch, value } => {
+                // To where the note went, whatever listens now.
+                for track in self.router.held(pitch).iter() {
+                    live.send(LiveNote {
+                        track,
+                        pitch,
+                        velocity: value,
+                        at,
+                        kind,
+                    });
+                }
+                (self.on_control)(device, channel, kind, pitch, value);
+            }
         }
     }
+}
+
+/// A channel message's channel and status kind (0x80..0xe0), its data bytes in range; None
+/// for anything else (system messages, running status, a short message).
+fn channel_message(msg: &[u8]) -> Option<(u8, u8)> {
+    let (&status, rest) = msg.split_first()?;
+    if !(0x80..0xf0).contains(&status) {
+        return None;
+    }
+    let kind = status & 0xf0;
+    let need = if matches!(kind, 0xc0 | 0xd0) { 1 } else { 2 };
+    if rest.len() < need || rest[..need].iter().any(|&b| b >= 128) {
+        return None;
+    }
+    Some((status & 0x0f, kind))
 }
 
 /// The open MIDI inputs.
@@ -487,6 +561,7 @@ impl MidiInputs {
                 clock,
                 on_note,
                 on_control,
+                mpe: Vec::new(),
             })),
             names: Vec::new(),
             #[cfg(windows)]
@@ -499,6 +574,13 @@ impl MidiInputs {
         if let Ok(mut s) = self.state.lock() {
             s.on_clock = Some(f);
         }
+    }
+
+    /// Whether MPE is on for any input: the setting, or a controller that configured itself.
+    pub fn mpe(&self) -> bool {
+        self.state.lock().is_ok_and(|s| {
+            s.mapped.mpe.load(Ordering::Relaxed) || s.mpe.iter().any(|(_, m)| m.configured)
+        })
     }
 
     /// How many inputs are open.

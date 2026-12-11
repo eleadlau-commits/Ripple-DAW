@@ -60,3 +60,33 @@ test('a drum loop comes back as kick, snare and hi-hat hits', () => {
     assert.ok(extra.length <= 1, `${k}: ${extra.length} extra hits (${extra.map((t) => t.toFixed(3))})`);
   }
 });
+
+// A loop of the kit's sounds: { sound: [sixteenth steps] } at 120 bpm, from 0.1 s.
+function loop(pattern, level = { kick: 0.9, snare: 0.7, hatClosed: 0.35 }) {
+  const step = 60 / 120 / 4;
+  const x = new Float32Array(Math.round(RATE * (32 * step + 0.5)));
+  for (const [k, steps] of Object.entries(pattern)) {
+    const s = SOUNDS[k]();
+    for (const at of steps) { const o = Math.round((0.1 + at * step) * RATE); for (let i = 0; i < s.length && o + i < x.length; i++) x[o + i] += s[i] * level[k]; }
+  }
+  return x;
+}
+
+test('a kick alone comes back as kicks only: no snares or hats on its leakage (M20 bug 5)', () => {
+  const kicks = [0, 6, 8, 16, 22, 24, 27];
+  const got = drumsToNotes(loop({ kick: kicks }));
+  assert.deepEqual([...new Set(got.map((n) => n.p))], [KICK]);
+  assert.equal(got.length, kicks.length);
+});
+
+test('a band too quiet against the loudest finds nothing, on each band', () => {
+  assert.deepEqual([...new Set(drumsToNotes(loop({ hatClosed: [0, 2, 4, 6, 8, 10, 12, 14] })).map((n) => n.p))], [HAT]);
+  const kh = drumsToNotes(loop({ kick: [0, 8, 16, 24], hatClosed: [2, 6, 10, 14, 18, 22, 26, 30] }));
+  assert.equal(kh.filter((n) => n.p === SNARE).length, 0, 'no snares under a kick and hats');
+  assert.equal(kh.filter((n) => n.p === KICK).length, 4);
+  assert.equal(kh.filter((n) => n.p === HAT).length, 8);
+  const sn = drumsToNotes(loop({ snare: [4, 12, 20, 28] }));
+  assert.equal(sn.filter((n) => n.p === KICK).length, 0, 'no kicks under a snare alone');
+  assert.equal(sn.filter((n) => n.p === SNARE).length, 4);
+  assert.deepEqual(drumsToNotes(new Float32Array(RATE)), []);
+});

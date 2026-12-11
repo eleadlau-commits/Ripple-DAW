@@ -395,3 +395,98 @@ fn clock_out() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// How strong frequency `f` is in `v` (Goertzel, per sample).
+fn tone_at(v: &[f32], f: f64) -> f64 {
+    let w = 2.0 * std::f64::consts::PI * f / SAMPLE_RATE as f64;
+    let c = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &x in v {
+        let s = x as f64 + c * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    (s1 * s1 + s2 * s2 - c * s1 * s2).max(0.0).sqrt() / v.len() as f64
+}
+
+/// An MPE controller (M20 referee bug 3): two notes on member channels 2 and 3, then a bend of
+/// +12 semitones on channel 2 only. Only that note bends (heard: C4 becomes C5, E4 stays), and
+/// the page is told the bend as that note's own, for recording.
+#[test]
+fn an_mpe_controller_bends_only_the_note_on_its_channel() {
+    let _one = sim::exclusive();
+    let (mut b, engine) = Backend::new(config(512));
+    let synth = json!({ "osc1": "sine", "osc2": "sine", "semis": 0, "cents": 0, "mix": 0, "sub": 0,
+        "cutoff": 18000, "resonance": 0, "filterEnv": 0, "velocityFilter": 0,
+        "amp": { "attack": 0, "decay": 1, "sustain": 1, "release": 0.05 },
+        "filter": { "attack": 0, "decay": 1, "sustain": 1, "release": 1 }, "gain": 0 });
+    for m in [
+        json!({ "type": "instrument", "track": 0, "synth": synth }),
+        json!({ "type": "arm", "track": 0, "on": true }),
+        json!({ "type": "miditargets", "tracks": [0] }),
+        json!({ "type": "midimpe", "on": true }),
+    ] {
+        b.handle(msg(m));
+    }
+    let shared = Arc::new(Shared::default());
+    let (midi, notes, controls) = inputs(&mut b, &shared);
+    assert!(midi.mpe());
+    let o = Options {
+        in_channels: 0,
+        capture: SAMPLE_RATE as usize * 3,
+        ..Options::at(128)
+    };
+    let dev = Loopback::start_with(engine, o, vec![], shared.clone());
+    dev.run_until(SAMPLE_RATE as u64 / 10, || b.collect());
+    let port = MidiPort::open("Seaboard");
+    // +12 semitones of the member channels' 48: a quarter of the way up.
+    let up = 8192 + 2048;
+    let script = [
+        Timed::new(0, &[0x91, 60, 100]),
+        Timed::new(1_000, &[0x92, 64, 100]),
+        Timed::new(500_000, &[0xe1, (up & 127) as u8, (up >> 7) as u8]),
+        Timed::new(1_200_000, &[0x81, 60, 0]),
+        Timed::new(1_200_000, &[0x82, 64, 0]),
+    ];
+    let start = dev.frames();
+    port.play(&midi, &script);
+    dev.run_until(start + SAMPLE_RATE as u64 * 3 / 2, || b.collect());
+    let (_e, cap, _) = dev.stop();
+
+    let got = controls.lock().unwrap().clone();
+    assert_eq!(
+        got,
+        vec![(EventKind::NoteBend, 60, 12.0)],
+        "the bend is note 60's own"
+    );
+    assert_eq!(notes.lock().unwrap().len(), 4);
+
+    let out = &cap.output[0];
+    let on = sim::onset(out, 0, 0.01).expect("the notes sound");
+    let at = |s: f64| on + (s * SAMPLE_RATE as f64) as usize;
+    let before = &out[at(0.1)..at(0.4)];
+    let after = &out[at(0.7)..at(1.1)];
+    let (c4, e4, c5) = (261.626, 329.628, 523.251);
+    println!(
+        "mpe: before C4 {:.4} E4 {:.4} C5 {:.4}; after C4 {:.4} E4 {:.4} C5 {:.4}",
+        tone_at(before, c4),
+        tone_at(before, e4),
+        tone_at(before, c5),
+        tone_at(after, c4),
+        tone_at(after, e4),
+        tone_at(after, c5)
+    );
+    assert!(tone_at(before, c4) > 10.0 * tone_at(before, c5));
+    assert!(
+        tone_at(after, c5) > 10.0 * tone_at(after, c4),
+        "C4 bent up an octave"
+    );
+    assert!(
+        tone_at(after, e4) > 0.5 * tone_at(before, e4),
+        "E4 didn't move"
+    );
+    assert!(
+        tone_at(after, 659.255) < 0.1 * tone_at(after, e4),
+        "E4 not bent"
+    );
+}

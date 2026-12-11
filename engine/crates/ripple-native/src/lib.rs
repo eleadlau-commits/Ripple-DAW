@@ -15,6 +15,7 @@ pub mod export;
 pub mod files;
 pub mod link;
 pub mod midi;
+pub mod mpe;
 pub mod plugin;
 pub mod routing;
 #[cfg(feature = "sim")]
@@ -1036,6 +1037,11 @@ pub enum Msg {
         notes: Vec<u8>,
         #[serde(default)]
         maps: Option<Vec<midi::MapEntry>>,
+    },
+    /// MPE input on or off for every MIDI input (one that sends its MPE Configuration Message
+    /// is MPE anyway): [`mpe`].
+    Midimpe {
+        on: bool,
     },
     /// Session view: plays `clip` on a loop on a track from timeline frame `at`, or stops the
     /// track there (no clip).
@@ -2080,6 +2086,10 @@ impl Backend {
                     });
                 }
             }
+            Msg::Midimpe { on } => self
+                .midi_mapped
+                .mpe
+                .store(on, std::sync::atomic::Ordering::Relaxed),
             Msg::Midimapped { ccs, notes, maps } => match maps {
                 Some(list) => self.midi_mapped.set_entries(list),
                 None => self.midi_mapped.set(&ccs, &notes),
