@@ -97,8 +97,8 @@ Then one line in `src/kinds.rs`:
   Hybrid Reverb's impulse response: `fx2::HYBRID_MEMORY`).
 - **A MIDI effect**: `Role::Midi`, and implement `Unit::midi` (events in place, in time order,
   with `spare`/`scratch` already sized), `midi_active`, `midi_busy`, `midi_reset`.
-- **Codes.** Taken: 1..29, 32..37, 64..67, 78..86, 96..101. Free: 30, 31 and 87..95 for audio
-  effects and modulators, 38..47 for MIDI effects, 102 on for anything. A collision fails
+- **Codes.** Taken: 1..29, 32..37, 64..67, 78..86, 91..94, 96..101, 120, 121. Free: 30, 31, 87..90
+  and 95 for audio effects and modulators, 38..47 for MIDI effects, 102 on for anything. A collision fails
   `kinds::tests::codes_and_names_are_unique` (and the page's `registry.test.js`) as soon as two
   branches meet: take the next free one.
 
@@ -128,7 +128,17 @@ impl Instrument for MySynth {
 Every track's `Builtin` makes one of each registered instrument up front (voices from
 `Config::voices`); the page picks it with `rl_instrument_kind(track, code)` (desktop:
 `Msg::Instrument { kind: "mySynth" }`) and sends its settings with `rl_synth3(track, code)`
-(desktop: `Msg::Synth3`). `analog.rs` and `electric.rs` are the examples. On the page, the
+(desktop: `Msg::Synth3`). `analog.rs` and `electric.rs` are the examples. Instrument codes
+taken: 6, 7, 10 (`kinds/granulator.rs`), 12 (`kinds/drum_synth.rs`), 13 (`kinds/modal.rs`).
+
+**Its parameters** (what automation, rack macros, clip envelopes and knob surfaces move): put
+`KindInfo::instrument_params(code, "mySynthParams", MY_CODE, MY_SYNTH_FLOATS)` in `KINDS` (at
+most `instparams::MOST` numbers). Its numbers are the instrument's settings in `from_floats`
+order; the page gives the device kind that code and `layout` in the same order, with `params`
+naming the ones that move. Whatever automation or a macro moves is laid over the settings the
+page sends (`Builtin::set_params`). A `.bench(what, floats)` on it gives the instrument a row:
+64 tracks playing a hit every 1/16 (`bench::instrument_rows`, gated at 16 tracks).
+`kinds/drum_synth.rs` and `kinds/modal.rs` (the Mallet) are the examples. On the page, the
 instrument side is not yet a module of its own: see "Not yet" below.
 
 ## 2. The page: `core/devices/<name>.js`
@@ -201,8 +211,9 @@ shared), and put the numbers in the PR.
 - **A new instrument on the page** still edits the instrument lists (`core/lite.js`
   `INSTRUMENT_KINDS`, `INSTRUMENT_DEVICES`, the track's settings field and `setTrack`'s merge,
   `app/web/lite/devices.js` instrument choices and card switch, `presets.js` `INSTRUMENTS`,
-  `browser.js`, `engine.js`/`render.js`'s `rl_synth3` floats). The engine side is a module of its
-  own already.
+  `browser.js`, `chainnav.js`, `mixwasm.js` `KIND`, `song.js`, `engine.js`/`render.js`'s
+  `rl_synth3` floats; the Drum Synth and Mallet share one table for the last three,
+  `core/drumsynth.js` `DS_INSTRUMENTS`). The engine side is a module of its own already.
 - The fixed devices of the old chain (`eq`, `comp`, `saturator`, `gate`, `utility`, and the
   round-one effects) keep their cards in `devices.js` and their kinds in `core/lite.js`; the
   engine's are in `units.rs`. They can move to modules of their own one by one, as Auto Pan did.

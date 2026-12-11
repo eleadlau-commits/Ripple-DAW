@@ -7,7 +7,7 @@
 // Rules (tree, keys, search, the virtual window) are in browser-index.js, with their tests.
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
-import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_ANALOG, FACTORY_ELECTRIC, FACTORY_GRANULATOR, FACTORY_DEVICES } from './presets.js';
+import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_ANALOG, FACTORY_ELECTRIC, FACTORY_GRANULATOR, FACTORY_DEVICES, FACTORY_DRUM_SYNTH, FACTORY_MALLET, FACTORY_DRUM_SYNTH_KIT } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -106,9 +106,14 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     for (const p of FACTORY_ELECTRIC) add({ id: `fpe-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-electric', tags: 'electric piano preset' });
     add({ id: 'inst-granulator', name: 'Granulator', kind: 'instrument', inst: 'granulator', parent: 'instruments', children: [], tags: 'instrument granular granulator grains sample cloud texture' });
     for (const p of FACTORY_GRANULATOR) add({ id: `fpg-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-granulator', tags: 'granulator granular preset' });
+    add({ id: 'inst-drumSynth', name: 'Drum Synth', kind: 'instrument', inst: 'drumSynth', parent: 'instruments', children: [], tags: 'instrument drum synth kick snare hihat clap tom cymbal perc 808 909' });
+    for (const p of FACTORY_DRUM_SYNTH) add({ id: `fpds-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-drumSynth', tags: `drum synth preset ${p.settings.voice}` });
+    add({ id: 'inst-mallet', name: 'Mallet', kind: 'instrument', inst: 'mallet', parent: 'instruments', children: [], tags: 'instrument mallet modal physical model marimba vibraphone bell' });
+    for (const p of FACTORY_MALLET) add({ id: `fpm-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-mallet', tags: 'mallet preset' });
     add({ id: 'inst-sampler', name: 'Sampler', kind: 'instrument', inst: 'sampler', parent: 'instruments', children: [], tags: 'instrument' });
     add({ id: 'inst-drums', name: 'Drum Rack', kind: 'instrument', inst: 'drums', parent: 'instruments', children: [], tags: 'instrument kit drums' });
     add({ id: 'fp-kit', name: FACTORY_KIT.name, kind: 'preset', preset: FACTORY_KIT, parent: 'inst-drums', tags: 'drum kit' });
+    add({ id: 'fp-dskit', name: FACTORY_DRUM_SYNTH_KIT.name, kind: 'preset', preset: FACTORY_DRUM_SYNTH_KIT, parent: 'inst-drums', tags: 'drum kit synth 808' });
     add({ id: 'inst-instrumentRack', name: 'Instrument Rack', kind: 'instrument', inst: 'instrumentRack', parent: 'instruments', children: [], tags: 'instrument rack chains zones layers splits macros' });
     add({ id: 'inst-vst', name: 'VST3 Instruments', kind: 'folder', parent: 'instruments', children: [], unsearchable: true });
 

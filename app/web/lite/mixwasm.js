@@ -120,7 +120,7 @@ const WAVE = { sine: 0, triangle: 1, saw: 2, square: 3 };
 
 // A track's instrument: synthOf(...) settings, or null for an audio track; `kind` picks which
 // built-in instrument plays its notes ('synth', 'sampler' or 'drums').
-const KIND = { synth: 0, sampler: 1, drums: 2, wavetable: 3, drift: 4, fm: 5, analog: 6, electric: 7, granulator: 10 };
+const KIND = { synth: 0, sampler: 1, drums: 2, wavetable: 3, drift: 4, fm: 5, analog: 6, electric: 7, granulator: 10, drumSynth: 12, mallet: 13 };
 // The registered instruments' codes (ripple_engine::kinds: rl_instrument_kind, rl_synth3 and
 // rl_instrument_sample take them).
 export const INSTRUMENT_CODES = { analog: 6, electric: 7, granulator: 10 };
@@ -206,7 +206,8 @@ export function applySynth2(w, lane, kind, floats) {
 }
 
 // Round four (core/sound4.js): kind 1 the Sampler's Simpler mode and slices (simplerFloats),
-// 6 Analog (analogFloats), 7 Electric (electricFloats), 10 the Granulator (granulatorFloats).
+// 6 Analog (analogFloats), 7 Electric (electricFloats), 10 the Granulator (granulatorFloats),
+// 12 Drum Synth and 13 Mallet (core/drumsynth.js DS_INSTRUMENTS).
 // A registered instrument's sample (the Granulator's): the engine's sample id, or -1 for none.
 export function applyInstrumentSample(w, lane, code, sample) {
   if (!w.rl_instrument_sample) return -1;

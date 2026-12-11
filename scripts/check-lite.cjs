@@ -1162,6 +1162,70 @@ const shot = process.argv[3];
       await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
       assert.deepEqual(errors, [], 'no errors from the Granulator');
     }
+    assert.deepEqual(errors, [], 'no errors from Analog and Electric');
+
+    // The Drum Synth and the Mallet (core/drumsynth.js; engine kinds/drum_synth.rs, modal.rs):
+    // picked, a hit sounds, a choice reaches the engine, a knob is automatable; automation of
+    // the Drum Synth's volume (its parameters' holder) quiets an export; undo takes it back.
+    const dsLoud = () => page.evaluate(async () => {
+      const { render } = await import('./lite/render.js');
+      const job = await ripple.song.renderJob(0, 2);
+      for (const t of job.tracks) t.mute = t.lane !== 5;
+      const out = render(ripple.engine.wasm, job);
+      return Math.sqrt(out.left.reduce((a, v) => a + v * v, 0) / out.left.length);
+    });
+    for (const kind of ['drumSynth', 'mallet']) {
+      const undo0 = await page.evaluate(() => ripple.song.undos.length);
+      await page.click(`#devices .inst-choice[data-kind="${kind}"]`);
+      await page.waitForSelector(`#devices .device.${kind} canvas.fx-scope`, { timeout: 5000 });
+      assert.equal(await page.evaluate(() => ripple.song.tracks()[5].instrumentKind), kind);
+      await page.waitForFunction((k) => ripple.engine.synth3s?.get(5)?.startsWith(`${k}:`), kind, { timeout: 5000 });
+      await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 60, 0.9); });
+      await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+      await page.evaluate(() => ripple.engine.audition(5, 60, 0));
+      const choice = kind === 'drumSynth' ? 'voice' : 'body';
+      await page.click(`#devices .device.${kind} [data-choice="${choice}"]`);
+      await page.waitForFunction(([k, c]) => ripple.song.tracks()[5][k][c] === (c === 'voice' ? 'snare' : 'membrane') && ripple.engine.synth3s.get(5).startsWith(`${k}:${c === 'voice' ? 1 : 3},`), [kind, choice], { timeout: 5000 });
+      // Its knobs are its device's parameters: right-click automates one, a controller maps it.
+      const knob = await page.evaluate((k) => document.querySelector(`#devices .device.${k} .knob[data-field="decay"]`)?.dataset.map || '', kind);
+      assert.ok(/^track:5:dev:.+:decay$/.test(knob), `${kind} decay is automatable (${knob})`);
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${kind}.png`) });
+      if (kind === 'drumSynth') {
+        await page.evaluate(() => ripple.song.change('Hits', (w, r) => ripple.L.addMidiClip(w, r, { lane: 5, at: 0, len: 2, notes: [0, 0.5, 1, 1.5].map((t) => ({ p: 60, t, d: 0.25, v: 110 })) })));
+        const plain = await dsLoud();
+        assert.ok(plain > 0.005, `the Drum Synth renders (${plain})`);
+        await page.evaluate(async () => {
+          const L = ripple.L;
+          const d = L.topInstrument(ripple.song.tracks()[5].devices);
+          await ripple.song.change('Automate', (w, r) => L.setAutomation(w, r, 5, L.devKey(d.id, 'gain'), [[0, -60], [2, -60]]));
+        });
+        const quiet = await dsLoud();
+        assert.ok(quiet < plain * 0.05, `automating its volume reaches the engine (${plain} -> ${quiet})`);
+      }
+      while ((await page.evaluate(() => ripple.song.undos.length)) > undo0) await page.keyboard.press('Control+z');
+      await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+    }
+    // The Drum Synth Kit: a Drum Rack whose pads each play a Drum Synth voice; a pad's hit
+    // sounds on its chain's lane, and the selected pad shows its Drum Synth's card.
+    {
+      const undo0 = await page.evaluate(() => ripple.song.undos.length);
+      await page.evaluate(async () => {
+        const { FACTORY_DRUM_SYNTH_KIT, applyPreset } = await import('./lite/presets.js');
+        await ripple.song.change('Drum Synth Kit', (w, r) => applyPreset(w, r, 5, FACTORY_DRUM_SYNTH_KIT));
+      });
+      await page.waitForSelector('#devices .device.drum-rack .pad[data-note="36"]', { timeout: 5000 });
+      const kickLane = await page.evaluate(() => ripple.L.chainLane(5, 0));
+      await page.waitForFunction((l) => ripple.engine.synth3s?.get(l)?.startsWith('drumSynth:0,'), kickLane, { timeout: 5000 });
+      await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 36, 0.9); });
+      await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+      await page.evaluate(() => ripple.engine.audition(5, 36, 0));
+      await page.waitForSelector('#devices .device.drumSynth', { timeout: 5000 });
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-drum-synth-kit.png') });
+      while ((await page.evaluate(() => ripple.song.undos.length)) > undo0) await page.keyboard.press('Control+z');
+      await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+    }
+    assert.deepEqual(errors, [], 'no errors from the Drum Synth and the Mallet');
+
     await page.click('#devices .inst-choice[data-kind="sampler"]');
     await page.waitForSelector('#devices .device.sampler [data-simpler-mode="slice"]', { timeout: 5000 });
     await page.click('#devices .device.sampler [data-simpler-mode="slice"]');
@@ -2189,7 +2253,8 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.song.tracks()[4].instrumentKind === 'drums' && ripple.song.tracks()[4].drums.pads[0].media === 'm-ripple-kick');
     await page.waitForSelector('.pad[data-note="40"]');
     await page.fill('.br-search', 'cowbell');
-    await page.waitForFunction(() => ripple.browser.rows[0]?.id === 'smp-cowbell');
+    // The Cowbell sample (the Drum Synth's Cowbell preset is found too).
+    await page.waitForFunction(() => ripple.browser.rows.slice(0, 3).some((r) => r.id === 'smp-cowbell'));
     await page.locator('.br-row[data-id="smp-cowbell"]').dragTo(page.locator('.pad[data-note="40"]'));
     await page.waitForFunction(() => ripple.song.tracks()[4].drums.pads[4].name === 'Cowbell');
     await page.locator('.br-row[data-id="smp-cowbell"]').click();

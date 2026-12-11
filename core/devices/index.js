@@ -4,5 +4,6 @@ import './auto-pan.js';
 import './clipper.js';
 import './transient-shaper.js';
 import './tape.js';
+import './modal-fx.js';
 
 export { DEVICE_KINDS, DEVICE_MODULES, registerDevice } from './registry.js';

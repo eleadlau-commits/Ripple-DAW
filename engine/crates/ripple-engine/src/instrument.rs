@@ -81,6 +81,10 @@ pub struct Builtin {
     pub fm: Box<fm::Fm>,
     /// One of each registered instrument ([`instruments`]), in their order.
     pub units: Box<[Box<dyn Instrument>]>,
+    /// Each registered instrument's settings as last given, before its parameters are laid
+    /// over them, and its parameters' holder's code (0: none;
+    /// [`crate::chain::KindInfo::instrument_params`]).
+    unit_base: Box<[([f32; SYNTH3_FLOATS], u16)]>,
     /// The settings each kind was last given, before its parameters ([`Builtin::set_params`])
     /// are laid over them.
     base: Box<Bases>,
@@ -117,6 +121,12 @@ impl Builtin {
             drift: Box::new(drift::Drift::new(voices)),
             fm: Box::new(fm::Fm::new(voices)),
             units: instruments().map(|i| (i.make)(voices)).collect(),
+            unit_base: instruments()
+                .map(|i| {
+                    let holder = crate::chain::kinds().find(|k| k.params_for == Some(i.code));
+                    ([0.0; SYNTH3_FLOATS], holder.map_or(0, |k| k.code))
+                })
+                .collect(),
             base: Box::new(Bases {
                 synth: Default::default(),
                 sampler: Default::default(),
@@ -170,17 +180,37 @@ impl Builtin {
     /// The parameters of a holder of kind `code` ([`crate::instparams`]), laid over that kind's
     /// settings from now on (and over what it is given later); another code's go.
     pub fn set_params(&mut self, code: u16, v: &[f32]) {
-        let n = ip::count(code);
+        let n = self.params_count(code);
         if n == 0 || v.len() < n {
             return;
         }
         let old = self.params.0;
         self.params.0 = code;
+        self.params.1 = [f32::NAN; ip::MOST];
         self.params.1[..n].copy_from_slice(&v[..n]);
         if old != code && old != 0 {
             self.apply(old);
         }
         self.apply(code);
+    }
+
+    /// How many numbers a holder of `code` takes: a fixed kind's ([`ip::count`]) or a
+    /// registered instrument's (its settings', at most [`ip::MOST`]); 0 for neither.
+    fn params_count(&self, code: u16) -> usize {
+        match ip::count(code) {
+            0 => self.unit_of(code).map_or(0, |i| {
+                instruments().nth(i).map_or(0, |k| k.floats.min(ip::MOST))
+            }),
+            n => n,
+        }
+    }
+
+    /// The registered instrument whose parameters' holder has this code, by its place.
+    fn unit_of(&self, code: u16) -> Option<usize> {
+        if code == 0 {
+            return None;
+        }
+        self.unit_base.iter().position(|b| b.1 == code)
     }
 
     /// No parameters laid over the settings any more (the holder went).
@@ -239,7 +269,30 @@ impl Builtin {
                 }
                 self.drums.set_pad(0, &s);
             }
-            _ => {}
+            _ => {
+                if let Some(i) = self.unit_of(code) {
+                    self.apply_unit(i);
+                }
+            }
+        }
+    }
+
+    /// Gives registered instrument `i` its settings, with its holder's numbers laid over
+    /// them where automation or a macro moved them (NaN elsewhere).
+    fn apply_unit(&mut self, i: usize) {
+        let Some((base, holder)) = self.unit_base.get(i) else {
+            return;
+        };
+        let mut v = *base;
+        if *holder != 0 && self.params.0 == *holder {
+            for (x, p) in v.iter_mut().zip(self.params.1.iter()) {
+                if p.is_finite() {
+                    *x = *p;
+                }
+            }
+        }
+        if let Some(u) = self.units.get_mut(i) {
+            u.set(&v);
         }
     }
 
@@ -252,13 +305,21 @@ impl Builtin {
                 .set_simpler(&crate::sampler::SimplerSettings::from_floats(v));
             return true;
         }
-        match instrument_index(kind).and_then(|i| self.units.get_mut(i as usize)) {
-            Some(u) => {
-                u.set(v);
-                true
-            }
-            None => false,
+        let Some(i) = instrument_index(kind).map(usize::from) else {
+            return false;
+        };
+        let Some(b) = self.unit_base.get_mut(i) else {
+            return false;
+        };
+        let n = v.len().min(SYNTH3_FLOATS);
+        b.0 = [0.0; SYNTH3_FLOATS];
+        b.0[..n].copy_from_slice(&v[..n]);
+        if b.1 != 0 && b.1 == self.params.0 {
+            self.apply_unit(i);
+        } else if let Some(u) = self.units.get_mut(i) {
+            u.set(v);
         }
+        true
     }
 
     /// A sample for the registered instrument with this code: Ok with the sample it let go of
@@ -420,5 +481,49 @@ impl Builtin {
 impl std::fmt::Debug for Builtin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Builtin({:?})", self.kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kinds::drum_synth::{DrumSettings, CODE, PARAMS};
+
+    /// The loudest sample of one hit on a fresh voice.
+    fn hit(b: &mut Builtin) -> f32 {
+        b.note(true, 60, 1.0);
+        let (mut l, mut r) = (vec![0.0f32; 4800], vec![0.0f32; 4800]);
+        b.process(&mut l, &mut r);
+        b.note(false, 60, 0.0);
+        // Let it ring out.
+        let (mut tl, mut tr) = (vec![0.0f32; 48_000], vec![0.0f32; 48_000]);
+        b.process(&mut tl, &mut tr);
+        l.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+    }
+
+    #[test]
+    fn a_registered_instruments_parameters_lie_over_its_settings() {
+        let mut b = Builtin::new(4, None);
+        b.set_kind(Kind::Unit(instrument_index(CODE).unwrap()));
+        let quiet = DrumSettings {
+            gain_db: -40.0,
+            ..DrumSettings::default()
+        };
+        assert!(b.set_synth3(CODE, &quiet.to_floats()));
+        let soft = hit(&mut b);
+        assert!(soft > 0.0);
+        // Automation moved the gain (index 10) only: NaN leaves the rest as set.
+        let mut v = [f32::NAN; ip::MOST];
+        v[10] = 0.0;
+        b.set_params(PARAMS, &v);
+        let loud = hit(&mut b);
+        assert!(loud > soft * 30.0, "{soft} -> {loud}");
+        // New settings from the page keep the moved gain over them.
+        assert!(b.set_synth3(CODE, &quiet.to_floats()));
+        assert!(hit(&mut b) > soft * 30.0);
+        // The holder went: the settings as set again.
+        b.clear_params();
+        let again = hit(&mut b);
+        assert!((again - soft).abs() < soft * 0.5, "{soft} vs {again}");
     }
 }

@@ -437,6 +437,17 @@ fn sixteen_tracks_of_each_registered_device_leave_headroom() {
             r.load() * 100.0
         );
     }
+    // And each registered instrument with a row on its parameters' holder
+    // (bench::instrument_rows): 16 tracks playing a hit every 1/16.
+    for (name, code, floats) in bench::instrument_rows() {
+        let r = best_of(3, || bench::run_instrument(16, 128, 600, code, &floats));
+        println!("{name}: load {:.1}%", r.load() * 100.0);
+        assert!(
+            r.load() < 0.6,
+            "16 tracks of {name} use {:.1}% of the audio thread",
+            r.load() * 100.0
+        );
+    }
 }
 
 #[test]
