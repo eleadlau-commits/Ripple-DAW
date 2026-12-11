@@ -12,7 +12,7 @@ import { KIT_PADS, SOUND_NAMES, mediaId } from './kit.js';
 
 export const FORMAT = 'ripple-preset';
 export const VERSION = 1;
-export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric'];
+export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'granulator'];
 // Devices whose settings a preset can hold: every kind of the chain (core/lite.js DEVICE_KINDS:
 // audio and MIDI effects, and the Audio Effect Rack with all it holds), not the plug-ins.
 // Instrument, Drum and MIDI Effect Racks are presets too (rack presets: chains, zones, macros,
@@ -20,7 +20,7 @@ export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', '
 export const RACK_PRESETS = ['instrumentRack', 'drumRack', 'midiRack'];
 export const DEVICE_KINDS = [...new Set([...Object.keys(L.DEVICE_SETTINGS), ...L.AUDIO_KINDS, ...L.MIDI_KINDS, 'rack', ...RACK_PRESETS])];
 export const KIND_NAMES = {
-  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric',
+  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', granulator: 'Granulator',
   ...Object.fromEntries(L.DEVICES.map((d) => [d.key, d.name])),
   ...Object.fromEntries(DEVICE_KINDS.filter((k) => !L.DEVICE_SETTINGS[k]).map((k) => [k, L.DEVICE_KINDS[k].name])),
 };
@@ -37,6 +37,7 @@ export function settingsOf(kind, x) {
   if (kind === 'fm') return L.fmOf(x);
   if (kind === 'analog') return L.analogOf(x);
   if (kind === 'electric') return L.electricOf(x);
+  if (kind === 'granulator') return L.granulatorOf(x);
   if (L.isRackKind(kind)) {
     // A rack as it would sit on a track, without its own id (each load gets fresh ids).
     const { id, kind: _k, ...rest } = L.deviceOf({ ...(x || {}), id: kind, kind }) || {};
@@ -49,13 +50,13 @@ export function settingsOf(kind, x) {
 
 // The audio files a preset's settings play.
 export function mediaOf(kind, settings) {
-  if (kind === 'sampler') return settings.media ? [settings.media] : [];
+  if (kind === 'sampler' || kind === 'granulator') return settings.media ? [settings.media] : [];
   if (kind === 'drums') return [...new Set(settings.pads.map((p) => p.media).filter(Boolean))];
   if (kind === 'wavetable') return [...new Set(settings.osc.filter((o) => o.table === 'user' && o.media).map((o) => o.media))];
   if (RACK_PRESETS.includes(kind)) {
     // Every instrument inside, by what it plays.
     const inside = L.flatDevices(L.subChains(settings).flatMap((c) => c.devices));
-    const of = (d) => (d.kind === 'drumSampler' ? (d.media ? [d.media] : []) : ['sampler', 'wavetable'].includes(d.kind) ? mediaOf(d.kind, d) : []);
+    const of = (d) => (d.kind === 'drumSampler' ? (d.media ? [d.media] : []) : ['sampler', 'wavetable', 'granulator'].includes(d.kind) ? mediaOf(d.kind, d) : []);
     return [...new Set(inside.flatMap(of))];
   }
   return [];
@@ -108,7 +109,10 @@ export function applyPreset(world, roomId, lane, p) {
     if (t.plugins.some((x) => x.slot === -1)) L.setPlugin(world, roomId, lane, -1, null);
     L.setInstrument(world, roomId, lane, p.kind);
     const key = p.kind === 'synth' ? 'instrument' : p.kind;
-    return L.setTrack(world, roomId, lane, { [key]: structuredClone(p.settings) });
+    const settings = structuredClone(p.settings);
+    // A Granulator preset without a sample of its own (the factory ones) keeps the one playing.
+    if (p.kind === 'granulator' && !settings.media) Object.assign(settings, { media: t.granulator?.media ?? null, name: t.granulator?.name ?? '' });
+    return L.setTrack(world, roomId, lane, { [key]: settings });
   }
   // An Instrument or Drum Rack becomes what the track plays; a MIDI Effect Rack goes with its
   // MIDI effects (both make an audio track an instrument track).
@@ -125,7 +129,7 @@ export function applyPreset(world, roomId, lane, p) {
 // at the chain's end, an instrument preset (not a kit) as the chain's instrument. Returns the
 // track, or null when it can't go there.
 export function applyPresetInto(world, roomId, lane, p, into) {
-  const kind = { synth: 'synth', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric' }[p.kind] || (INSTRUMENTS.includes(p.kind) ? null : p.kind);
+  const kind = { synth: 'synth', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', granulator: 'granulator' }[p.kind] || (INSTRUMENTS.includes(p.kind) ? null : p.kind);
   if (!kind) return null;
   return L.insertDevice(world, roomId, lane, kind, { into, settings: structuredClone(p.settings) })?.track ?? null;
 }
@@ -342,6 +346,9 @@ export const FACTORY_ELECTRIC = [
   makePreset('electric', 'Bark Piano', { force: 0.9, symmetry: 0.7, distance: 0.15, gain: -9 }),
   makePreset('electric', 'Soft Felt', { stiffness: 0.1, force: 0.3, noise: 0.05, damper: 0.3, color: 0.2 }),
 ];
+
+// The Granulator's (core/granular.js): settings without a sample, so they play the one loaded.
+export const FACTORY_GRANULATOR = L.GRANULATOR_PRESETS.filter(([n]) => n !== 'Init').map(([name]) => makePreset('granulator', name, L.granulatorPreset(name)));
 
 // The Ripple Kit: the factory one-shots (kit.js) on the pads; their audio is made when loaded.
 export const FACTORY_KIT = makePreset('drums', 'Ripple Kit', {

@@ -3,8 +3,9 @@
 // never waits for the page.
 
 import { createWarper } from './warp.js';
-import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats } from './mixwasm.js';
+import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats, INSTRUMENT_CODES } from './mixwasm.js';
 import { analogFloats, electricFloats, simplerFloats } from '../../../core/sound4.js';
+import { granulatorFloats } from '../../../core/granular.js';
 import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE } from '../../../core/lite.js';
 
 // The master, in the device and automation messages and as an Audio From
@@ -175,6 +176,8 @@ export class EngineLink {
       for (const k of [...(this.sampled?.keys() || [])]) if (/^[a-z]+(\d+)/.exec(k)?.[1] === String(track)) this.sampled.delete(k);
       this.wavetables?.delete(track);
       this.synth2s?.delete(track);
+      this.synth3s?.delete(track);
+      this.instSamples?.delete(track);
     }
   }
   // A track's Sampler: its sample (an id from addSample, or null) and settings (samplerOf).
@@ -207,14 +210,25 @@ export class EngineLink {
   // its Sampler's Simpler mode ('simpler', samplerOf, at the song's tempo `bpm`); sent when it
   // changes.
   synth3(track, kind, settings, bpm = 120) {
-    const code = { simpler: 1, analog: 6, electric: 7 }[kind];
+    const code = { simpler: 1, ...INSTRUMENT_CODES }[kind];
     if (!code) return;
-    const floats = kind === 'analog' ? analogFloats(settings) : kind === 'electric' ? electricFloats(settings) : simplerFloats(settings, bpm);
+    const floats = kind === 'analog' ? analogFloats(settings) : kind === 'electric' ? electricFloats(settings) : kind === 'granulator' ? granulatorFloats(settings) : simplerFloats(settings, bpm);
     const key = `${kind}:${floats.join(',')}`;
     this.synth3s ||= new Map();
     if (this.synth3s.get(track) === key) return;
     this.synth3s.set(track, key);
     this.send({ type: 'synth3', track, kind: code, floats });
+  }
+  // A registered instrument's sample (the Granulator's: `kind` 'granulator'): an id from
+  // addSample, or null for none; sent when it changes.
+  instrumentSample(track, kind, sample) {
+    const code = INSTRUMENT_CODES[kind];
+    if (!code) return;
+    this.instSamples ||= new Map();
+    const key = `${code}:${sample ?? -1}`;
+    if (this.instSamples.get(track) === key) return;
+    this.instSamples.set(track, key);
+    this.send({ type: 'instsample', track, code, sample: sample ?? -1 });
   }
   // Hybrid Reverbs' own impulse responses on one owner (a track, a return or MASTER_LANE):
   // `irs` maps a device's slot to the engine's sample for it. A response is sent when it is new

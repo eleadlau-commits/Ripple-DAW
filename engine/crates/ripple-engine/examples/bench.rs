@@ -380,6 +380,10 @@ fn round4() {
         ),
         (7, "Electric (8 keys held each)"),
         (
+            ripple_engine::kinds::granulator::CODE,
+            "Granulator (8 notes held each, clouds of 120 ms grains, 30 a second)",
+        ),
+        (
             1,
             "Sampler in Slice mode (16 warped slices, a hit every 1/8)",
         ),

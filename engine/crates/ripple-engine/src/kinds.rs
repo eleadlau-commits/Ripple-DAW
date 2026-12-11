@@ -40,6 +40,10 @@ registry! {
     // Devices in files of their own under src/kinds/: one line each.
     devices: [
         auto_pan,
+        granulator,
+        clipper,
+        transient_shaper,
+        tape,
     ],
 }
 

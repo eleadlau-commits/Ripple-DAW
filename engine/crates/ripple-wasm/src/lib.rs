@@ -2037,6 +2037,24 @@ pub extern "C" fn rl_sampler_sample(track: u32, sample: i32) -> i32 {
     })
 }
 
+/// Loads a committed sample (an id from `rl_sample_new`) into a track's registered instrument
+/// with this code (the Granulator's), or empties it (-1). Returns 0, -1 if the queue is full,
+/// -2 if the sample isn't ready.
+#[no_mangle]
+pub extern "C" fn rl_instrument_sample(track: u32, code: u32, sample: i32) -> i32 {
+    with(|st| match ready(st, sample) {
+        Ok(sample) => send(
+            st,
+            Command::SetInstrumentSample {
+                track: track as usize,
+                code: code.min(255) as u8,
+                sample,
+            },
+        ),
+        Err(e) => e,
+    })
+}
+
 /// Where to write the 9 zone settings for `rl_sampler_zone`, in this order: lowest key,
 /// highest key, lowest velocity, highest velocity (1..127), root key, start, end (0..1 of its
 /// sample), tune (semitones), gain (dB).

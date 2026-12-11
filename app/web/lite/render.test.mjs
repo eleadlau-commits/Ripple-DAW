@@ -291,3 +291,26 @@ test('the export plays a Drum Rack and a Sampler from their samples', async () =
   assert.ok(peak(left, 7300, 14000) < 1e-6, 'it ended with its sample; pad 0 is empty');
   assert.ok(peak(right, 24100, 26000) > 0.3, 'the sampler');
 });
+
+test('the export plays the Granulator from its sample, and is silent without one', async () => {
+  const { synthOf, granulatorOf } = await import('../../../core/lite.js');
+  const n = 48000;
+  const tone = { left: new Float32Array(n), right: new Float32Array(n) };
+  for (let i = 0; i < n; i++) tone.left[i] = tone.right[i] = 0.5 * Math.sin((2 * Math.PI * 220 * i) / 48000);
+  const settings = granulatorOf({ density: 40, size: 100, amp: { attack: 1 }, gain: 0 });
+  const job = {
+    tracks: [0, 1].map((lane) => ({ lane, gain: 1, pan: lane ? 1 : -1, mute: false, solo: false, instrument: synthOf(null), instrumentKind: 'granulator' })),
+    instruments: [
+      { track: 0, synth: synthOf(null), kind: 'granulator', settings, sample: 0 },
+      { track: 1, synth: synthOf(null), kind: 'granulator', settings },
+    ],
+    samples: [tone], clips: [],
+    midi: [0, 1].map((track) => ({ track, start: 4800, len: 24000, notes: [[0, 24000, 60, 1]] })),
+    master: 1, start: 0, end: 48000,
+  };
+  const { left, right } = render(wasm, job);
+  const peak = (x, a, b) => x.subarray(a, b).reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  assert.equal(peak(left, 0, 4800), 0, 'silent before the note');
+  assert.ok(peak(left, 9600, 28000) > 0.05, `grains while the note is held (${peak(left, 9600, 28000)})`);
+  assert.ok(peak(right, 0, 48000) < 1e-6, 'no sample, no sound');
+});

@@ -3,7 +3,7 @@
 // selected (clicked), ← and → move along the chain, Home and End to its ends. Works on the
 // device panel's cards (devices.js) without changing how they are built.
 
-const INSTRUMENT_CARDS = { synth: 'Synth', wavetable: 'Wavetable', sampler: 'Sampler', drums: 'Drum Rack', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric' };
+const INSTRUMENT_CARDS = { synth: 'Synth', wavetable: 'Wavetable', sampler: 'Sampler', drums: 'Drum Rack', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', granulator: 'Granulator' };
 
 // Which card ← or → (or Home, End) picks from `i` of `n` cards: an index, or -1 for none.
 export function stepDevice(i, n, key) {

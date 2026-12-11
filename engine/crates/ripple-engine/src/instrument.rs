@@ -35,6 +35,12 @@ pub trait Instrument: Send {
     fn active(&self) -> bool;
     /// Adds its sound for one stretch of a block; whether it made any.
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool;
+    /// An instrument that plays a sample (the Granulator) takes it here and gives back the one
+    /// it held, to be freed off the audio thread ([`crate::Command::SetInstrumentSample`]).
+    /// One that plays none gives the sample straight back.
+    fn set_sample(&mut self, sample: Option<Arc<crate::Sample>>) -> Option<Arc<crate::Sample>> {
+        sample
+    }
 }
 
 /// One registered instrument: its code (the page's `rl_instrument_kind` and `rl_synth3` kind,
@@ -252,6 +258,21 @@ impl Builtin {
                 true
             }
             None => false,
+        }
+    }
+
+    /// A sample for the registered instrument with this code: Ok with the sample it let go of
+    /// (or the one given, if it plays none), Err with the one given when no instrument has the
+    /// code.
+    #[allow(clippy::type_complexity)]
+    pub fn set_unit_sample(
+        &mut self,
+        code: u8,
+        sample: Option<Arc<crate::Sample>>,
+    ) -> Result<Option<Arc<crate::Sample>>, Option<Arc<crate::Sample>>> {
+        match instrument_index(code).and_then(|i| self.units.get_mut(i as usize)) {
+            Some(u) => Ok(u.set_sample(sample)),
+            None => Err(sample),
         }
     }
 

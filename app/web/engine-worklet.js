@@ -1,4 +1,4 @@
-import { applyRoute, applySynth2, applySynth3, applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip, setTempoMap, setSlot, retime, SESSION_FIELDS, clipShape, clipWarp, applyZone, applyWavetable, applyDevices } from './lite/mixwasm.js';
+import { applyRoute, applySynth2, applySynth3, applyInstrumentSample, applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip, setTempoMap, setSlot, retime, SESSION_FIELDS, clipShape, clipWarp, applyZone, applyWavetable, applyDevices } from './lite/mixwasm.js';
 // Ripple's engine on the browser's audio thread. The page passes the WebAssembly module's bytes
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
@@ -126,6 +126,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'wavetable': applyWavetable(w, m.track, m); break;
       case 'synth2': applySynth2(w, m.track, m.kind, m.floats); break;
       case 'synth3': applySynth3(w, m.track, m.kind, m.floats); break;
+      case 'instsample': applyInstrumentSample(w, m.track, m.code, m.sample); break;
       case 'deviceir': if (w.rl_device_ir) w.rl_device_ir(m.track, m.slot, m.sample); break;
       case 'probe': {
         // A Spectrum's or Tuner's last frames, in the page's own buffer (as 'scope').

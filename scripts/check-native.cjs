@@ -262,6 +262,13 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'synth3' && m.track === 1 && m.kind === 6 && m.floats.length === 49), null, { timeout: 5000 });
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => !ripple.song.tracks()[1].instrument, null, { timeout: 5000 });
+    // The Granulator: named to the native engine, its numbers (code 10) and its (empty) sample.
+    await page.click('#devices .inst-choice[data-kind="granulator"]');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'instrument' && m.track === 1 && m.kind === 'granulator'), null, { timeout: 5000 });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'synth3' && m.track === 1 && m.kind === 10 && m.floats.length === 19), null, { timeout: 5000 });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'instsample' && m.track === 1 && m.code === 10 && m.sample === -1), null, { timeout: 5000 });
+    await page.keyboard.press('Control+Z');
+    await page.waitForFunction(() => !ripple.song.tracks()[1].instrument, null, { timeout: 5000 });
     await page.click('.head >> nth=0 >> .name');
     await page.waitForFunction(() => ripple.ui.lane === 0);
 
