@@ -1,12 +1,16 @@
 // Where things are on the timeline: time to pixels and back, lanes, the beat grid and snapping.
 // Plain numbers only, so it can be tested without a screen.
 
+import * as L from '../../../core/lite.js';
+
 export const RULER_H = 50; // the time ruler across the top, in CSS pixels
 export const LOOP_H = 12; // the loop brace's strip at the top of the ruler
 export const SECTION_Y = 32; // the sections strip: from here to the ruler's foot
 export const BARS_H = SECTION_Y; // the bar numbers' part of the ruler (loop strip included)
 export const TRACK_H = 72;
 export const TAKE_H = 30; // a take lane under its track
+export const TEMPO_H = 64; // the tempo lane under the ruler, when it shows
+export const WARP_H = 12; // the strip at the top of an audio clip's waveform where warp markers sit
 export const MIN_PPS = 4; // pixels per second, zoomed out
 export const MAX_PPS = 2000;
 
@@ -17,13 +21,16 @@ export class View {
     this.scrollY = 0; // pixels scrolled down through the tracks
     this.width = 800;
     this.height = 400;
+    this.head = 0; // pixels under the ruler before the tracks (the tempo lane)
   }
 
   x(t) { return (t - this.scrollX) * this.pps; }
   time(x) { return this.scrollX + x / this.pps; }
-  y(lane) { return RULER_H + this.top(this.row(lane)) - this.scrollY; }
+  y(lane) { return RULER_H + this.head + this.top(this.row(lane)) - this.scrollY; }
+  // Where the tracks start (under the ruler and the tempo lane).
+  get tracksTop() { return RULER_H + this.head; }
   lane(y) {
-    const row = this.rowAt(y - RULER_H + this.scrollY);
+    const row = this.rowAt(y - RULER_H - this.head + this.scrollY);
     return this.laneOfRow(row);
   }
   laneOfRow(row) {
@@ -109,7 +116,7 @@ export class View {
 
   scrollBy(dx, dy, lanes) {
     this.scrollX = Math.max(0, this.scrollX + dx / this.pps);
-    const most = Math.max(0, RULER_H + lanes * TRACK_H + this.extra() - this.height + 24);
+    const most = Math.max(0, RULER_H + this.head + lanes * TRACK_H + this.extra() - this.height + 24);
     this.scrollY = Math.max(0, Math.min(most, this.scrollY + dy));
   }
 
@@ -138,19 +145,88 @@ export function gridStep(tempo, pps, minPx = 14) {
   return step;
 }
 
-// Snaps a time to the nearest grid line (beats at this zoom), measured from the song's start offset.
+// The same step under the tempo map, around time t: { beats } (a fraction or a whole beat) or
+// { bars } (how many bars).
+export function gridUnit(tempo, pps, t = tempo.startOffset, minPx = 14) {
+  const map = L.tempoMap(tempo);
+  const beat = L.beatLength(map, t);
+  if (beat * pps >= minPx) {
+    let step = 1;
+    while ((step / 2) * beat * pps >= minPx * 2 && step > 1 / 16) step /= 2;
+    return { beats: step };
+  }
+  const bar = L.barLength(map, t);
+  let bars = 1;
+  while (bars * bar * pps < minPx) bars *= 2;
+  return { bars };
+}
+
+// The grid's lines from t0 to t1 (seconds): [{ t, bar (a bar's first beat), n (its number from
+// 1) }], following the tempo map and the time signatures.
+export function gridLines(tempo, t0, t1, pps, minPx = 14) {
+  const map = L.tempoMap(tempo);
+  const unit = gridUnit(tempo, pps, Math.max(t0, 0), minPx);
+  const out = [];
+  const b1 = L.beatAt(map, t1);
+  if (unit.beats) {
+    let b = Math.floor(L.beatAt(map, Math.max(0, t0)) / unit.beats) * unit.beats;
+    for (; b <= b1 && out.length < 4000; b += unit.beats) {
+      const t = L.timeAt(map, b);
+      if (t < 0) continue;
+      const bar = L.barAt(map, b);
+      const isBar = Math.abs(bar.b0 - b) < 1e-6;
+      out.push({ t, bar: isBar, n: bar.bar + 1 });
+    }
+    return out;
+  }
+  const first = L.barAt(map, L.beatAt(map, Math.max(0, t0))).bar;
+  for (let bar = Math.floor(first / unit.bars) * unit.bars; out.length < 4000; bar += unit.bars) {
+    const b = L.barBeatOf(map, bar);
+    if (b > b1) break;
+    const t = L.timeAt(map, b);
+    if (t >= 0) out.push({ t, bar: true, n: bar + 1 });
+  }
+  return out;
+}
+
+// Snaps a time to the nearest grid line (beats at this zoom), on the tempo map from bar one.
 export function snap(t, tempo, pps, minPx = 14) {
-  const step = gridStep(tempo, pps, minPx);
-  const o = tempo.startOffset;
-  return Math.max(0, o + Math.round((t - o) / step) * step);
+  const map = L.tempoMap(tempo);
+  if (map.steady) {
+    const step = gridStep(tempo, pps, minPx);
+    const o = tempo.startOffset;
+    return Math.max(0, o + Math.round((t - o) / step) * step);
+  }
+  const unit = gridUnit(tempo, pps, t, minPx);
+  const b = L.beatAt(map, t);
+  if (unit.beats) return Math.max(0, L.timeAt(map, Math.round(b / unit.beats) * unit.beats));
+  const { bar } = L.barAt(map, b);
+  const lo = Math.floor(bar / unit.bars) * unit.bars;
+  const [ta, tb] = [L.timeAt(map, L.barBeatOf(map, lo)), L.timeAt(map, L.barBeatOf(map, lo + unit.bars))];
+  return Math.max(0, t - ta <= tb - t ? ta : tb);
 }
 
 // Bar and beat for a time, counting from 1 like a musician: "3.2" is bar 3, beat 2.
 export function barBeat(t, tempo) {
-  const beat = beatSeconds(tempo);
-  const n = Math.floor(Math.max(0, t - tempo.startOffset) / beat + 1e-6);
-  return `${Math.floor(n / tempo.beats) + 1}.${(n % tempo.beats) + 1}`;
+  const map = L.tempoMap(tempo);
+  // Half a millisecond's grace: times are kept to the millisecond.
+  const b = Math.max(0, L.beatAt(map, t + 5e-4));
+  const bar = L.barAt(map, b);
+  return `${bar.bar + 1}.${Math.floor(b - bar.b0) + 1}`;
 }
+
+// The tempo lane's scale: the bpm range it shows for these points, a little past their tempos.
+export function tempoRange(points) {
+  const bpms = points.map((p) => p.bpm);
+  let lo = Math.min(...bpms), hi = Math.max(...bpms);
+  const mid = (lo + hi) / 2, half = Math.max(20, (hi - lo) / 2 + 10);
+  lo = Math.max(10, mid - half);
+  hi = lo + 2 * half;
+  return { lo, hi };
+}
+// A tempo's height in the lane (its top at RULER_H), and back.
+export const tempoY = (bpm, r) => RULER_H + 6 + (1 - (bpm - r.lo) / (r.hi - r.lo)) * (TEMPO_H - 12);
+export const tempoAtY = (y, r) => r.lo + (1 - (y - RULER_H - 6) / (TEMPO_H - 12)) * (r.hi - r.lo);
 
 export function clock(t) {
   const s = Math.max(0, t);

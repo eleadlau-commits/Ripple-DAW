@@ -1,7 +1,7 @@
 // node --test app/web/lite/*.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { View, RULER_H, TRACK_H, snap, gridStep, barBeat, clock, hit, grab, boxed } from './view.js';
+import { View, RULER_H, TRACK_H, snap, gridStep, gridLines, gridUnit, barBeat, clock, hit, grab, boxed } from './view.js';
 import { Commands, keyName } from './commands.js';
 
 const tempo = { bpm: 120, beats: 4, startOffset: 0 };
@@ -144,4 +144,20 @@ test('two commands on one key: the last added that is available runs', () => {
   busy = true;
   c.key(ev);
   assert.deepEqual(ran, ['home', 'promote']);
+});
+
+test('the grid, snapping and bar.beat follow the tempo map', () => {
+  // 120 bpm for two bars (4 s), then 60 in 3/4 from bar 3: bars at 0, 2, 4, 7, 10 s.
+  const t = { bpm: 120, beats: 4, startOffset: 0, points: [{ b: 8, bpm: 60 }], sigs: [{ bar: 3, beats: 3 }] };
+  const bars = gridLines(t, 0, 10.5, 10).filter((g) => g.bar);
+  assert.deepEqual(bars.map((g) => [g.t, g.n]), [[0, 1], [2, 2], [4, 3], [7, 4], [10, 5]]);
+  const beats = gridLines(t, 3, 6, 100); // a beat is 50 px at 120, 100 px at 60
+  assert.ok(beats.some((g) => g.t === 4 && g.bar));
+  assert.ok(beats.some((g) => g.t === 5 && !g.bar));
+  assert.equal(barBeat(4.5, t), '3.1');
+  assert.equal(barBeat(5, t), '3.2');
+  assert.equal(barBeat(7, t), '4.1');
+  assert.equal(snap(5.4, t, 100), 5.5, 'half beats at 60 bpm: half seconds');
+  assert.equal(snap(1.3, t, 100), 1.5);
+  assert.deepEqual(gridUnit(t, 10, 0), { bars: 1 });
 });

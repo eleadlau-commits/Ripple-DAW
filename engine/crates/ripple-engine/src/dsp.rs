@@ -232,6 +232,222 @@ impl Grid {
     }
 }
 
+/// Where the beats fall: a steady [`Grid`] or a [`TempoMap`]. The metronome asks it.
+pub(crate) trait Beats {
+    /// The first beat starting at or after frame `at`: its frame and its index from bar one.
+    fn next_beat(&self, at: u64) -> (u64, i64);
+    fn is_downbeat(&self, k: i64) -> bool;
+}
+
+impl Beats for Grid {
+    fn next_beat(&self, at: u64) -> (u64, i64) {
+        Grid::next_beat(self, at)
+    }
+    fn is_downbeat(&self, k: i64) -> bool {
+        Grid::is_downbeat(self, k)
+    }
+}
+
+/// Frames per minute.
+const FPM: f64 = crate::SAMPLE_RATE as f64 * 60.0;
+
+/// Frames from the start of a stretch of tempo to `x` beats into it, when the tempo starts at
+/// `bpm` and changes by `k` bpm a beat (0: steady). A ramp's time is the integral of 60/bpm:
+/// (60/k)·ln(bpm(x)/bpm).
+pub fn ramp_frames(bpm: f64, k: f64, x: f64) -> f64 {
+    if k.abs() < 1e-9 {
+        return x * FPM / bpm;
+    }
+    let to = (bpm + k * x).max(1e-6);
+    FPM / k * (to / bpm).ln()
+}
+
+/// The inverse of [`ramp_frames`]: beats into the stretch after `f` frames.
+pub fn ramp_beats(bpm: f64, k: f64, f: f64) -> f64 {
+    if k.abs() < 1e-9 {
+        return f * bpm / FPM;
+    }
+    bpm / k * ((k * f / FPM).exp() - 1.0)
+}
+
+/// One stretch of a tempo map: from `beat` (quarter notes from bar one), which falls on
+/// `frame`, the tempo goes from `bpm` by `k` bpm a beat (0: steady) until the next one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TempoSeg {
+    pub beat: f64,
+    pub frame: f64,
+    pub bpm: f64,
+    pub k: f64,
+}
+
+/// A time signature from bar `bar` (0 is bar one), which starts on `beat`: `beats` a bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Meter {
+    pub bar: i64,
+    pub beat: f64,
+    pub beats: u32,
+}
+
+/// The song's tempo as it changes: steps and ramps, and time-signature changes at bars. Made
+/// on the control side ([`TempoMap::new`] allocates); reading it never does. Beats and frames
+/// convert both ways by a binary search and a closed form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TempoMap {
+    segs: Vec<TempoSeg>,
+    meters: Vec<Meter>,
+}
+
+impl TempoMap {
+    /// `offset`: the frame bar one starts on. `points`: (beat, bpm, ramp) tempo changes, beats
+    /// from bar one; `ramp` glides to the next point's tempo (the last one stays). A song
+    /// starts at the first point's tempo. `meters`: (bar, beats a bar), bar 0 being bar one;
+    /// before the first, 4.
+    pub fn new(offset: u64, points: &[(f64, f64, bool)], meters: &[(u32, u32)]) -> Self {
+        let mut pts: Vec<(f64, f64, bool)> = points
+            .iter()
+            .filter(|p| p.0.is_finite() && p.1.is_finite())
+            .map(|&(b, bpm, r)| (b.max(0.0), bpm.clamp(20.0, 999.0), r))
+            .collect();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pts.dedup_by(|later, earlier| {
+            if (later.0 - earlier.0).abs() < 1e-9 {
+                *earlier = *later;
+                true
+            } else {
+                false
+            }
+        });
+        if pts.is_empty() {
+            pts.push((0.0, 120.0, false));
+        }
+        if pts[0].0 > 0.0 {
+            let first = (0.0, pts[0].1, false);
+            pts.insert(0, first);
+        }
+        let mut segs = Vec::with_capacity(pts.len());
+        let mut frame = offset as f64;
+        for i in 0..pts.len() {
+            let (beat, bpm, ramp) = pts[i];
+            let k = match pts.get(i + 1) {
+                Some(next) if ramp => (next.1 - bpm) / (next.0 - beat),
+                _ => 0.0,
+            };
+            segs.push(TempoSeg {
+                beat,
+                frame,
+                bpm,
+                k,
+            });
+            if let Some(next) = pts.get(i + 1) {
+                frame += ramp_frames(bpm, k, next.0 - beat);
+            }
+        }
+        let mut ms: Vec<(u32, u32)> = meters.to_vec();
+        ms.sort_by_key(|m| m.0);
+        ms.dedup_by(|later, earlier| {
+            if later.0 == earlier.0 {
+                *earlier = *later;
+                true
+            } else {
+                false
+            }
+        });
+        if ms.first().is_none_or(|m| m.0 > 0) {
+            ms.insert(0, (0, 4));
+        }
+        let mut out: Vec<Meter> = Vec::with_capacity(ms.len());
+        for (bar, beats) in ms {
+            let beats = beats.clamp(1, 32);
+            let beat = match out.last() {
+                Some(m) => m.beat + (bar as i64 - m.bar) as f64 * m.beats as f64,
+                None => 0.0,
+            };
+            out.push(Meter {
+                bar: bar as i64,
+                beat,
+                beats,
+            });
+        }
+        Self { segs, meters: out }
+    }
+
+    /// One steady tempo (what [`Grid`] does), as a map.
+    pub fn steady(bpm: f64, beats: u32, offset: u64) -> Self {
+        Self::new(offset, &[(0.0, bpm, false)], &[(0, beats)])
+    }
+
+    pub fn segments(&self) -> &[TempoSeg] {
+        &self.segs
+    }
+
+    /// The stretch of tempo `beat` falls in (before bar one: the first, steady).
+    fn seg_of_beat(&self, beat: f64) -> &TempoSeg {
+        let i = self.segs.partition_point(|s| s.beat <= beat);
+        &self.segs[i.saturating_sub(1)]
+    }
+
+    fn seg_of_frame(&self, frame: f64) -> &TempoSeg {
+        let i = self.segs.partition_point(|s| s.frame <= frame);
+        &self.segs[i.saturating_sub(1)]
+    }
+
+    /// The frame (fractional) where `beat` falls.
+    pub fn frame_at(&self, beat: f64) -> f64 {
+        let s = self.seg_of_beat(beat);
+        let x = beat - s.beat;
+        let k = if x < 0.0 { 0.0 } else { s.k };
+        s.frame + ramp_frames(s.bpm, k, x)
+    }
+
+    /// The beat (quarter notes from bar one, fractional) at `frame`.
+    pub fn beat_at(&self, frame: f64) -> f64 {
+        let s = self.seg_of_frame(frame);
+        let f = frame - s.frame;
+        let k = if f < 0.0 { 0.0 } else { s.k };
+        s.beat + ramp_beats(s.bpm, k, f)
+    }
+
+    /// The tempo at `frame`, bpm.
+    pub fn bpm_at(&self, frame: f64) -> f64 {
+        let s = self.seg_of_frame(frame);
+        if frame <= s.frame {
+            return s.bpm;
+        }
+        s.bpm + s.k * ramp_beats(s.bpm, s.k, frame - s.frame)
+    }
+
+    /// The time signature in force at `beat`.
+    fn meter_of(&self, beat: f64) -> &Meter {
+        let i = self.meters.partition_point(|m| m.beat <= beat);
+        &self.meters[i.saturating_sub(1)]
+    }
+
+    /// The bar `beat` is in: its index (0 is bar one), the beat it starts on, and its beats.
+    pub fn bar_at(&self, beat: f64) -> (i64, f64, u32) {
+        let m = self.meter_of(beat);
+        let n = ((beat - m.beat) / m.beats as f64 + 1e-9).floor();
+        (m.bar + n as i64, m.beat + n * m.beats as f64, m.beats)
+    }
+}
+
+impl Beats for TempoMap {
+    fn next_beat(&self, at: u64) -> (u64, i64) {
+        let mut k = (self.beat_at(at as f64) - 1e-6).ceil() as i64;
+        loop {
+            let f = self.frame_at(k as f64).round();
+            if f >= at as f64 {
+                return (f.max(0.0) as u64, k);
+            }
+            k += 1;
+        }
+    }
+
+    fn is_downbeat(&self, k: i64) -> bool {
+        let (_, start, _) = self.bar_at(k as f64);
+        (start - k as f64).abs() < 1e-6
+    }
+}
+
 /// How long a click lasts, in frames (30 ms).
 pub(crate) const CLICK_LEN: u32 = 1440;
 
@@ -246,7 +462,7 @@ pub(crate) fn click(i: u32, accent: bool) -> f32 {
 /// Adds the metronome for the block starting at frame `from` into both channels. `sounding`
 /// carries a click that began in an earlier block; returns the one still sounding at the end.
 pub(crate) fn metronome(
-    grid: Grid,
+    grid: &impl Beats,
     from: u64,
     mut sounding: Option<(u32, bool)>,
     left: &mut [f32],
@@ -464,5 +680,123 @@ mod tests {
         let (mut a, mut b) = ([7.0; 2], [7.0; 2]);
         d.process(&mut a, &mut b, true);
         assert_eq!(a, [7.0; 2], "no delay: untouched");
+    }
+
+    #[test]
+    fn a_steady_map_agrees_with_the_grid() {
+        let m = TempoMap::steady(120.0, 4, 1000);
+        let g = Grid::new(120.0, 4, 1000);
+        assert_eq!(m.frame_at(0.0), 1000.0);
+        assert_eq!(m.frame_at(3.0), 1000.0 + 3.0 * 24_000.0);
+        assert!((m.beat_at(1000.0 + 36_000.0) - 1.5).abs() < 1e-12);
+        assert!(
+            (m.beat_at(0.0) + 1000.0 / 24_000.0).abs() < 1e-12,
+            "before bar one"
+        );
+        for at in [0u64, 999, 1000, 1001, 25_000, 97_000, 1_000_000] {
+            assert_eq!(Beats::next_beat(&m, at), g.next_beat(at), "at {at}");
+        }
+        for k in -5..9 {
+            assert_eq!(Beats::is_downbeat(&m, k), g.is_downbeat(k));
+        }
+        assert_eq!(m.bpm_at(5e5), 120.0);
+    }
+
+    #[test]
+    fn beats_and_frames_round_trip_through_steps_and_ramps() {
+        // 120 bpm for a bar, a step to 90, then from beat 8 a ramp to 150 at beat 16, steady after.
+        let m = TempoMap::new(
+            480,
+            &[
+                (0.0, 120.0, false),
+                (4.0, 90.0, false),
+                (8.0, 90.0, true),
+                (16.0, 150.0, false),
+            ],
+            &[],
+        );
+        assert_eq!(m.frame_at(4.0), 480.0 + 4.0 * 24_000.0);
+        assert!((m.frame_at(8.0) - (480.0 + 96_000.0 + 4.0 * 32_000.0)).abs() < 1e-6);
+        // The ramp's length, by the closed form and by adding up small steps.
+        let mut sum = 0.0;
+        let steps = 100_000;
+        for i in 0..steps {
+            let b = 8.0 + 8.0 * (i as f64 + 0.5) / steps as f64;
+            let bpm = 90.0 + 60.0 * (b - 8.0) / 8.0;
+            sum += 8.0 / steps as f64 * FPM / bpm;
+        }
+        assert!((m.frame_at(16.0) - m.frame_at(8.0) - sum).abs() < 0.01);
+        for i in 0..400 {
+            let b = -2.0 + i as f64 * 0.07;
+            let f = m.frame_at(b);
+            assert!((m.beat_at(f) - b).abs() < 1e-9, "beat {b}");
+        }
+        for f in [0.0, 480.0, 50_000.0, 224_480.0, 300_000.0, 500_000.0, 2e6] {
+            assert!((m.frame_at(m.beat_at(f)) - f).abs() < 1e-6, "frame {f}");
+        }
+        // Monotonic, and the tempo halfway up the ramp is halfway between.
+        let mut last = f64::NEG_INFINITY;
+        for i in 0..200 {
+            let f = m.frame_at(i as f64 * 0.1);
+            assert!(f > last);
+            last = f;
+        }
+        assert!((m.bpm_at(m.frame_at(12.0)) - 120.0).abs() < 1e-6);
+        assert_eq!(m.bpm_at(m.frame_at(20.0)), 150.0);
+        assert_eq!(m.bpm_at(m.frame_at(5.0)), 90.0);
+        // A ramp down too.
+        let d = TempoMap::new(0, &[(0.0, 160.0, true), (8.0, 80.0, false)], &[]);
+        for i in 0..100 {
+            let b = i as f64 * 0.13;
+            assert!((d.beat_at(d.frame_at(b)) - b).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn time_signatures_change_at_bars() {
+        // Two bars of 4, then 3/4 from bar three, then 7/8-ish (7 beats) from bar five.
+        let m = TempoMap::new(0, &[(0.0, 120.0, false)], &[(2, 3), (4, 7)]);
+        assert_eq!(m.bar_at(0.0), (0, 0.0, 4));
+        assert_eq!(m.bar_at(7.5), (1, 4.0, 4));
+        assert_eq!(m.bar_at(8.0), (2, 8.0, 3));
+        assert_eq!(m.bar_at(11.0), (3, 11.0, 3));
+        assert_eq!(m.bar_at(14.0), (4, 14.0, 7));
+        assert_eq!(m.bar_at(21.0), (5, 21.0, 7));
+        assert_eq!(m.bar_at(-1.0), (-1, -4.0, 4));
+        let downs: Vec<i64> = (0..30).filter(|&k| Beats::is_downbeat(&m, k)).collect();
+        assert_eq!(downs, vec![0, 4, 8, 11, 14, 21, 28]);
+    }
+
+    #[test]
+    fn the_metronome_follows_a_tempo_change() {
+        // 120 bpm for four beats, then 60: clicks at 0, 24000, .. 96000, then every 48000.
+        let m = TempoMap::new(0, &[(0.0, 120.0, false), (4.0, 60.0, false)], &[]);
+        let mut l = vec![0.0f32; 250_000];
+        let mut r = vec![0.0f32; 250_000];
+        let mut sounding = None;
+        let mut at = 0u64;
+        while (at as usize) < l.len() {
+            let n = 128.min(l.len() - at as usize);
+            let (a, b) = (at as usize, at as usize + n);
+            sounding = metronome(&m, at, sounding, &mut l[a..b], &mut r[a..b]);
+            at += n as u64;
+        }
+        // Each click starts with a zero sample (sin 0), so look for where sound begins after silence.
+        let mut begins = Vec::new();
+        let mut quiet = CLICK_LEN as usize;
+        for (i, x) in l.iter().enumerate() {
+            if x.abs() > 1e-9 {
+                if quiet >= 1000 {
+                    begins.push(i - 1);
+                }
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+        assert_eq!(
+            begins,
+            vec![0, 24_000, 48_000, 72_000, 96_000, 144_000, 192_000, 240_000]
+        );
     }
 }

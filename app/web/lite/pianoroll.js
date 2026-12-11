@@ -72,6 +72,11 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   // where its playhead is, in beats, or null }.
   const clip = () => (st.src ? st.src.clip() : L.midiClipsOf(song.world, song.roomId).find((c) => c.id === st.id));
   const beat = () => 60 / song.tempo().bpm;
+  // A clip's length in beats, and the beat of it at a time, through the tempo map (a Session
+  // slot plays at one tempo).
+  const tmap = () => L.tempoMapOf(song.room);
+  const clipBeats = (c) => (st.src ? c.len / beat() : L.beatAt(tmap(), c.at + c.len) - L.beatAt(tmap(), c.at));
+  const beatIn = (c, t) => c.offset + L.beatAt(tmap(), t) - L.beatAt(tmap(), c.at);
   const scale = () => L.scaleOf(clip()?.scale);
   const rows = () => N.rowsOf(st.notes, st.fold, scale());
 
@@ -90,7 +95,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   function geo(list = rows()) {
     const c = clip();
     const W = canvas.width / devicePixelRatio, H = canvas.height / devicePixelRatio;
-    const beats = c ? c.len / beat() : 4;
+    const beats = c ? clipBeats(c) : 4;
     const from = c ? c.offset : 0;
     const ppb = (W - KEYS_W - 8) / Math.max(1, beats);
     const bottom = Math.max(RULER + ROW, H - VEL_H);
@@ -318,7 +323,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     }
     // The playhead, when it is inside the clip.
     if (c) {
-      const t = st.src ? st.src.beat?.() ?? -1 : c.offset + ((ui.playhead ?? 0) - c.at) / beat();
+      const t = st.src ? st.src.beat?.() ?? -1 : beatIn(c, ui.playhead ?? 0);
       if (t >= k.from && t <= k.from + k.beats) { g.fillStyle = '#46d1e0'; g.fillRect(Math.round(k.x(t)), 0, 1.5, k.H); }
     }
     // A readout while dragging (velocity, or the note under a moved note).

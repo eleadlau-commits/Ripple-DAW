@@ -77,13 +77,7 @@ fn bundle() -> PathBuf {
 }
 
 fn stopped() -> Transport {
-    Transport {
-        playing: false,
-        position: 0,
-        bpm: 120.0,
-        beats: 4,
-        offset: 0,
-    }
+    Transport::steady(false, 0, 120.0, 4, 0)
 }
 
 #[test]

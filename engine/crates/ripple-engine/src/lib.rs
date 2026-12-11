@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use dsp::pan_gains;
+pub use dsp::{Meter, TempoMap, TempoSeg};
 
 /// Where a track takes its input from: the interface's input channel `channel` (from 0), and
 /// `channel + 1` too when `stereo`.
@@ -270,6 +271,8 @@ enum Garbage {
     Session(Box<SessionClip>),
     #[allow(dead_code)]
     Memory(effects::Memory),
+    #[allow(dead_code)]
+    TempoMap(Arc<TempoMap>),
 }
 
 /// A note starting or ending inside a block.
@@ -353,23 +356,43 @@ pub struct Transport {
     pub playing: bool,
     /// The timeline frame at the block's start.
     pub position: u64,
+    /// The tempo at the block's start.
     pub bpm: f64,
-    /// Beats in a bar (the time signature's top; the beat is a quarter note).
+    /// Beats in the current bar (the time signature's top; the beat is a quarter note).
     pub beats: u32,
     /// The frame where bar one starts.
     pub offset: u64,
+    /// A frame and the beat on it (quarter notes from bar one) that the beat at `position` is
+    /// counted from at `bpm`: bar one with a steady tempo, the block's start under a tempo map.
+    pub anchor: (u64, f64),
+    /// A beat a bar starts on, at or before `position`; bars are `beats` long from there.
+    pub bar_from: f64,
 }
 
 impl Transport {
+    /// At `position` with one steady tempo from bar one.
+    pub fn steady(playing: bool, position: u64, bpm: f64, beats: u32, offset: u64) -> Self {
+        Self {
+            playing,
+            position,
+            bpm,
+            beats,
+            offset,
+            anchor: (offset, 0.0),
+            bar_from: 0.0,
+        }
+    }
+
     /// The position in quarter notes from bar one (negative before it).
     pub fn quarters(&self) -> f64 {
-        (self.position as f64 - self.offset as f64) * self.bpm / (60.0 * SAMPLE_RATE as f64)
+        self.anchor.1
+            + (self.position as f64 - self.anchor.0 as f64) * self.bpm / (60.0 * SAMPLE_RATE as f64)
     }
 
     /// Where the current bar starts, in quarter notes from bar one.
     pub fn bar_start(&self) -> f64 {
         let beats = self.beats.max(1) as f64;
-        (self.quarters() / beats).floor() * beats
+        self.bar_from + ((self.quarters() - self.bar_from) / beats).floor() * beats
     }
 }
 
@@ -533,6 +556,10 @@ pub enum Command {
         beats: u32,
         offset: u64,
     },
+    /// The tempo as it changes (steps, ramps, time signatures), which then takes the place of
+    /// [`Command::SetTempo`]'s grid for the metronome and for what follows the tempo; `None`
+    /// goes back to that grid. The old map goes back to be freed.
+    SetTempoMap(Option<Arc<TempoMap>>),
     SetMetronome(bool),
     /// Frames of count-in (clicks only) before playback starts on the next `Play`. 0 for none.
     SetCountIn(u64),
@@ -1527,6 +1554,7 @@ pub struct Engine {
     recording: bool,
     loop_range: Option<(u64, u64)>,
     tempo: dsp::Grid,
+    tempo_map: Option<Arc<TempoMap>>,
     metronome: bool,
     /// Frames since the click now sounding began, and whether it's a bar's first beat.
     click: Option<(u32, bool)>,
@@ -1662,6 +1690,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         recording: false,
         loop_range: None,
         tempo: dsp::Grid::default(),
+        tempo_map: None,
         metronome: false,
         click: None,
         count_in: 0,
@@ -2014,6 +2043,11 @@ impl Engine {
                 }
                 Command::SetTempo { bpm, beats, offset } => {
                     self.tempo = dsp::Grid::new(bpm, beats, offset);
+                }
+                Command::SetTempoMap(map) => {
+                    if let Some(old) = std::mem::replace(&mut self.tempo_map, map) {
+                        self.discard(Garbage::TempoMap(old));
+                    }
                 }
                 Command::SetMetronome(on) => self.metronome = on,
                 Command::SetCountIn(frames) => self.count_in = frames,
@@ -2586,18 +2620,36 @@ impl Engine {
         let (pbl, pbr) = (&mut pbl[..n], &mut pbr[..n]);
         let nt = self.config.tracks;
         let returns = self.config.returns;
-        let beat = self.tempo.beat;
+        let transport = match self.tempo_map.as_deref() {
+            None => Transport::steady(
+                rolling,
+                from,
+                60.0 * SAMPLE_RATE as f64 / self.tempo.beat,
+                self.tempo.beats,
+                self.tempo.offset as u64,
+            ),
+            Some(map) => {
+                let (_, bar_from, beats) = map.bar_at(map.beat_at(from as f64));
+                Transport {
+                    playing: rolling,
+                    position: from,
+                    bpm: map.bpm_at(from as f64),
+                    beats,
+                    offset: map.frame_at(0.0).max(0.0) as u64,
+                    anchor: (from, map.beat_at(from as f64)),
+                    bar_from,
+                }
+            }
+        };
+        // Frames a beat, at the tempo where the block starts (the grid's own without a map).
+        let beat = match self.tempo_map {
+            None => self.tempo.beat,
+            Some(_) => 60.0 * SAMPLE_RATE as f64 / transport.bpm,
+        };
         let rt = &mut self.routing;
         rt.fed.fill(false);
         rt.tapped.fill(false);
         rt.tapped_pre.fill(false);
-        let transport = Transport {
-            playing: rolling,
-            position: from,
-            bpm: 60.0 * SAMPLE_RATE as f64 / self.tempo.beat,
-            beats: self.tempo.beats,
-            offset: self.tempo.offset as u64,
-        };
         for oi in 0..rt.order.len() {
             let ti = rt.order[oi];
             let ret = ti.checked_sub(nt);
@@ -3014,12 +3066,14 @@ impl Engine {
         // The metronome goes straight to the output, after the master and its meters. During a
         // count-in it counts its own bars from zero.
         if self.metronome && self.playing {
-            let (t, grid) = if counting {
-                (self.count_in - self.counting, self.tempo.at_zero())
-            } else {
-                (from, self.tempo)
+            self.click = match (counting, self.tempo_map.as_deref()) {
+                (true, _) => {
+                    let t = self.count_in - self.counting;
+                    dsp::metronome(&self.tempo.at_zero(), t, self.click, left, right)
+                }
+                (false, None) => dsp::metronome(&self.tempo, from, self.click, left, right),
+                (false, Some(map)) => dsp::metronome(map, from, self.click, left, right),
             };
-            self.click = dsp::metronome(grid, t, self.click, left, right);
         } else {
             self.click = None;
         }

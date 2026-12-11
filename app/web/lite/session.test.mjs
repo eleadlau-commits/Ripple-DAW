@@ -2,6 +2,7 @@
 // states as the playhead moves. node --test app/web/lite/session.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as L from '../../../core/lite.js';
 import { nextBar, launchAt, phaseOf, nextLoop, emptyState, request, tick, jump, stopAll, anyActive, loopStart, seekTo, tickets } from './session.js';
 
 const tempo = { bpm: 120, beats: 4, startOffset: 0 }; // a bar is 2 s: 96000 frames
@@ -105,4 +106,14 @@ test('only the latest request for a track may send', async () => {
   t.cancelAll();
   assert.equal(t.current(3, n), false, 'cancelled (Back to Arrangement)');
   assert.equal(t.current(9, t.peek(9)), true);
+});
+
+test('launches wait for the next bar of the tempo map', () => {
+  // 120 bpm for two bars (4 s), then 60 bpm in 3/4 from bar 3: bars start at 0, 2, 4, 7, 10 s.
+  const tempo = L.tempoOf({ tempo: { bpm: 120, beats: 4, points: [{ b: 8, bpm: 60 }], sigs: [{ bar: 3, beats: 3 }] } });
+  assert.equal(nextBar(1, tempo), 96000);
+  assert.equal(nextBar(96000, tempo), 96000);
+  assert.equal(nextBar(96001, tempo), 192000);
+  assert.equal(nextBar(192001, tempo), 336000);
+  assert.equal(nextBar(336001, tempo), 480000);
 });

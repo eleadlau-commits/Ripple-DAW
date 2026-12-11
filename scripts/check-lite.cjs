@@ -451,9 +451,148 @@ const shot = process.argv[3];
     await page.waitForFunction((id) => ripple.song.placed.get(id)?.key.includes('|2|'), warpId, { timeout: 15000 });
     const after = await page.evaluate((id) => ripple.song.audioClips().find((x) => x.id === id), warpId);
     assert.ok(Math.abs(after.len - before.len * 2) < 0.01, `twice as long at half the tempo: ${before.len} → ${after.len}`);
-    assert.ok(await page.evaluate(() => [...ripple.song.audio.keys()].some((k) => k.includes('@2.0000'))), 'stretched audio made');
+    assert.ok(await page.evaluate(() => [...ripple.song.audio.keys()].some((k) => k.includes('|tones|'))), 'stretched audio made');
     await page.keyboard.press('Control+Z');
     await page.waitForFunction((bpm) => ripple.song.tempo().bpm === bpm, before.bpm);
+
+    // Tempo map: the tempo lane (Alt+T), a double-click adds a tempo change at bar 3; a MIDI
+    // clip on bar 5 keeps its bar, the bar lines and bar.beat follow, the engine gets the map;
+    // the change drags up, ramps (Alt+R) and is deleted (Delete).
+    await page.keyboard.press('Escape');
+    const midiId = await page.evaluate(async () => {
+      const L = await import('/core/lite.js');
+      const tm = L.tempoMapOf(ripple.song.room);
+      const at = L.timeAt(tm, L.barBeatOf(tm, 4));
+      const c = await ripple.song.change('MIDI', (w, r) => { L.setTrack(w, r, 6, { instrument: L.synthOf(null) }); return L.addMidiClip(w, r, { lane: 6, at, len: 2, notes: [{ p: 60, t: 0, d: 1, v: 100 }, { p: 64, t: 1, d: 1, v: 100 }] }); });
+      ripple.view.scrollX = 0;
+      ripple.view.pps = 60;
+      return c.id;
+    });
+    await page.keyboard.press('Alt+T');
+    await page.waitForFunction(() => ripple.ui.tempoLane && ripple.view.head > 0);
+    const lanePt = await page.evaluate(async () => {
+      const L = await import('/core/lite.js');
+      const tm = L.tempoMapOf(ripple.song.room);
+      const r = document.getElementById('ink').getBoundingClientRect();
+      // Bar 3, high in the lane: a faster tempo.
+      return { x: r.left + ripple.view.x(L.timeAt(tm, L.barBeatOf(tm, 2))), y: r.top + 50 + 14, bpm: ripple.song.tempo().bpm };
+    });
+    await page.mouse.dblclick(lanePt.x, lanePt.y);
+    await page.waitForFunction(() => ripple.song.tempo().points?.length === 1, null, { timeout: 5000 });
+    const tm1 = await page.evaluate(async (id) => {
+      const L = await import('/core/lite.js');
+      const t = ripple.song.tempo(), tm = L.tempoMapOf(ripple.song.room);
+      const c = ripple.song.midiClips().find((x) => x.id === id);
+      return { point: t.points[0], at: c.at, bar5: L.timeAt(tm, L.barBeatOf(tm, 4)), beat: L.beatAt(tm, c.at), sel: ripple.ui.tempoSel, sent: ripple.engine.tempoMapKey };
+    }, midiId);
+    assert.ok(tm1.point.bpm > lanePt.bpm, `a faster tempo from bar 3: ${JSON.stringify(tm1.point)}`);
+    assert.equal(tm1.point.b, 8, 'on bar 3 (beat 8)');
+    assert.ok(Math.abs(tm1.at - tm1.bar5) < 0.002 && Math.abs(tm1.beat - 16) < 1e-3, `the MIDI clip stays on bar 5: ${tm1.at} vs ${tm1.bar5}`);
+    assert.ok(tm1.sent && JSON.parse(tm1.sent)[0].length === 2, 'the engine has the tempo map');
+    assert.equal(tm1.sel, 1, 'the new change is selected');
+    // Its notes are a beat apart at the new tempo.
+    const mNotes = await page.evaluate((id) => ripple.song.midiClips().find((x) => x.id === id).notes.map((n) => n.t), midiId);
+    assert.ok(Math.abs(mNotes[1] - 60 / tm1.point.bpm) < 1e-3, `notes follow the tempo: ${mNotes}`);
+    // bar.beat at the clip, and a bar line drawn there.
+    await page.evaluate((t) => { ripple.engine.seek?.(Math.round(t * 48000)); }, tm1.at);
+    await page.evaluate((t) => ripple.engine.status.position = Math.round(t * 48000), tm1.at);
+    await page.waitForFunction(() => document.getElementById('barbeat').textContent === '5.1', null, { timeout: 5000 });
+    const lines = await page.evaluate(async (t) => {
+      const V = await import('/app/web/lite/view.js');
+      return V.gridLines(ripple.song.tempo(), 0, t + 1, ripple.view.pps).filter((g) => g.bar).map((g) => [g.n, g.t]);
+    }, tm1.at);
+    assert.ok(lines.some(([n, t]) => n === 5 && Math.abs(t - tm1.at) < 0.002), `bar 5's line is at the clip: ${JSON.stringify(lines)}`);
+    // Up 1 bpm from the keyboard; then a ramp; then drag it down the lane.
+    const bpm1 = tm1.point.bpm;
+    await page.keyboard.press('ArrowUp');
+    await page.waitForFunction((b) => ripple.song.tempo().points[0].bpm === b + 1, bpm1);
+    await page.evaluate(() => { ripple.ui.tempoSel = 0; });
+    await page.keyboard.press('Alt+R');
+    await page.waitForFunction(() => ripple.song.tempo().ramp === true);
+    const movedMidi = await page.evaluate(async (id) => {
+      const L = await import('/core/lite.js');
+      const tm = L.tempoMapOf(ripple.song.room);
+      return L.beatAt(tm, ripple.song.midiClips().find((x) => x.id === id).at);
+    }, midiId);
+    assert.ok(Math.abs(movedMidi - 16) < 2e-3, `still on bar 5 under a ramp: beat ${movedMidi}`);
+    const dragFrom = await page.evaluate(async () => {
+      const L = await import('/core/lite.js'), V = await import('/app/web/lite/view.js');
+      const pts = L.tempoPoints(ripple.song.room), r = document.getElementById('ink').getBoundingClientRect();
+      const rg = V.tempoRange(pts);
+      return { x: r.left + ripple.view.x(pts[1].t), y: r.top + V.tempoY(pts[1].bpm, rg) };
+    });
+    await page.mouse.move(dragFrom.x, dragFrom.y);
+    await page.mouse.down();
+    await page.mouse.move(dragFrom.x, dragFrom.y + 30, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForFunction((b) => ripple.song.tempo().points[0].bpm < b, bpm1 + 1, { timeout: 5000 });
+    await page.keyboard.press('Delete');
+    await page.waitForFunction(() => !ripple.song.tempo().points, null, { timeout: 5000 });
+    await page.evaluate(async (id) => {
+      const L = await import('/core/lite.js');
+      await ripple.song.change('Steady', (w, r) => { L.setTempoRamp(w, r, 0, false); L.removeClip(w, id); L.setInstrument(w, r, 6, null); });
+    }, midiId);
+    await page.waitForFunction(() => JSON.parse(ripple.engine.tempoMapKey)[0].length === 0, null, { timeout: 5000 });
+    await page.keyboard.press('Alt+T');
+
+    // Warp markers: zoomed in on a warped clip, a double-click on its waveform adds one; its
+    // handle drags (the audio between its neighbours stretches, only that part is rendered
+    // again); Delete removes it. Transients show as ticks.
+    await page.keyboard.press('Escape');
+    const wc = await page.evaluate(async (id) => {
+      const L = await import('/core/lite.js');
+      await ripple.song.change('Warp', (w) => L.setWarp(w, id, { on: true, mode: 'complex' }));
+      const c = ripple.song.audioClips().find((x) => x.id === id);
+      ripple.view.pps = 200;
+      ripple.view.scrollX = c.at;
+      ripple.view.scrollY = 0;
+      ripple.ui.sel = new Set([id]);
+      const r = document.getElementById('ink').getBoundingClientRect();
+      return { x: r.left + ripple.view.x(c.at + Math.min(1, c.len / 3)), y: r.top + ripple.view.y(c.lane) + 45, len: c.len };
+    }, warpId);
+    await page.waitForFunction((id) => ripple.song.hitsNow(ripple.song.audioClips().find((x) => x.id === id).media) !== null, warpId, { timeout: 15000 });
+    await page.mouse.dblclick(wc.x, wc.y);
+    await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length === 2, warpId, { timeout: 5000 });
+    await page.waitForFunction(() => ripple.ui.warpSel?.i === 1);
+    // (The first brought one on the recording's start.) Another after it, so a drag stretches between them.
+    await page.mouse.dblclick(wc.x + 40, wc.y);
+    await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length === 3, warpId, { timeout: 5000 });
+    await page.mouse.dblclick(wc.x + 80, wc.y);
+    await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length === 4, warpId, { timeout: 5000 });
+    await page.waitForFunction((id) => [...ripple.song.placed.get(id).key.split('|')].length > 0, warpId);
+    const handle = await page.evaluate(async (id) => {
+      const L = await import('/core/lite.js');
+      const c = ripple.song.audioClips().find((x) => x.id === id), m = c.warp.markers[2];
+      const r = document.getElementById('ink').getBoundingClientRect();
+      return { x: r.left + ripple.view.x(c.at + L.clipOffset(c, m.s) - c.offset), y: r.top + ripple.view.y(c.lane) + 18 + 5, b: m.b, s: m.s, len: c.len };
+    }, warpId);
+    await page.mouse.move(handle.x, handle.y);
+    await page.mouse.down();
+    await page.mouse.move(handle.x + 15, handle.y, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForFunction(([id, b]) => ripple.song.audioClips().find((x) => x.id === id).warp.markers[2].b > b, [warpId, handle.b], { timeout: 5000 });
+    const dragged = await page.evaluate((id) => { const c = ripple.song.audioClips().find((x) => x.id === id); return { m: c.warp.markers, len: c.len, map: c.map.length }; }, warpId);
+    assert.ok(Math.abs(dragged.m[2].s - handle.s) < 1e-4, 'the marker keeps its place in the recording');
+    assert.ok(Math.abs(dragged.len - handle.len) < 1e-3, `outside its neighbours nothing moved: the length holds ${JSON.stringify([dragged, handle])}`);
+    assert.ok(dragged.map >= 5, 'the clip plays through its markers');
+    await page.waitForFunction(() => ripple.song.lastRegion && ripple.song.lastRegion.from > 0, null, { timeout: 20000 });
+    const region = await page.evaluate(() => ripple.song.lastRegion);
+    const total = await page.evaluate((id) => Math.round(ripple.song.audioClips().find((x) => x.id === id).length * 48000), warpId);
+    assert.ok(region.to - region.from < total, `only the changed part rendered: ${JSON.stringify(region)} of ${total}`);
+    // Keys: Alt+ArrowRight selects the next marker, ArrowLeft nudges it, Delete removes it.
+    await page.keyboard.press('Alt+ArrowRight');
+    await page.waitForFunction(() => ripple.ui.warpSel?.i === 3);
+    const b1 = await page.evaluate((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers[3].b, warpId);
+    await page.keyboard.press('ArrowLeft');
+    await page.waitForFunction(([id, b]) => ripple.song.audioClips().find((x) => x.id === id).warp.markers[3].b < b, [warpId, b1]);
+    await page.keyboard.press('Delete');
+    await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length === 3, warpId);
+    assert.equal(await page.evaluate(() => ripple.song.clips().length > 0), true, 'Delete took the marker, not the clip');
+    // The Clip device shows the mode; it steps to Beats.
+    await page.click('#devices [data-warp-mode]');
+    await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.mode === 'repitch', warpId);
+    for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
+    await page.evaluate(() => { ripple.view.pps = 60; ripple.view.scrollX = 0; ripple.ui.sel = new Set(); });
 
     // Automation: Shift+A, click two points into track 1's volume lane, drag one, double-click
     // one away; the engine is sent the envelope and the knob shows it's automated.

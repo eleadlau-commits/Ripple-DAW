@@ -11,11 +11,12 @@
 //   automation: [{ track, param (0 fader, 1 pan, 2.. sends), points: [[frame, value]] }] (optional)
 //   master:  gain, masterFx: masterOf(room) (optional: the master chain),
 //   returns: returnsOf(room) (optional: every return track, as tracks are), tempo: { bpm, beats, offset } (optional; the delay follows it),
+//   tempoMap: { points, meters, offset } (optional: the tempo as it changes, engine.js tempoMap),
 //   start, end: frames to render,
 // }
 
 import { flacEncode, quantise } from './flac.js';
-import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster } from './mixwasm.js';
+import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap } from './mixwasm.js';
 import { wavFloat32, wavPcm } from './wav.js';
 
 const BLOCK = 4096;
@@ -54,6 +55,7 @@ export function render(wasm, job, progress = () => {}) {
   for (const a of job.automation || []) sendCmd(() => setAutomation(w, a.track, a.param, a.points));
   if (job.returns) applyReturns(w, job.returns);
   if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.offset);
+  if (job.tempoMap?.points?.length) sendCmd(() => setTempoMap(w, job.tempoMap.points, job.tempoMap.meters, job.tempoMap.offset));
   w.rl_master_gain(job.master ?? 1);
   if (job.masterFx) applyMaster(w, job.masterFx);
   w.rl_seek(job.start);

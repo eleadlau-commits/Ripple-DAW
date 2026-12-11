@@ -187,6 +187,24 @@ pub fn run_mix_auto(
     autos: &[crate::params::DeviceParam],
     plugin: bool,
 ) -> Report {
+    mix(tracks, block, blocks, autos, plugin, false)
+}
+
+/// The whole mix of [`run_mix`] under a tempo map (64 changes, every other one a ramp, and a
+/// time signature change every 8 bars), with the metronome on: what follows the tempo (the
+/// delays, the click) looks it up every block.
+pub fn run_mix_tempo(tracks: usize, block: usize, blocks: usize) -> Report {
+    mix(tracks, block, blocks, &[], false, true)
+}
+
+fn mix(
+    tracks: usize,
+    block: usize,
+    blocks: usize,
+    autos: &[crate::params::DeviceParam],
+    plugin: bool,
+    tempo_map: bool,
+) -> Report {
     use crate::devices::{Device, GateSettings, SaturatorSettings, UtilitySettings};
     let groups = tracks.div_ceil(8);
     let all = tracks + groups;
@@ -331,6 +349,15 @@ pub fn run_mix_auto(
         ..Default::default()
     }))
     .unwrap();
+    if tempo_map {
+        let points: Vec<(f64, f64, bool)> = (0..64)
+            .map(|i| (i as f64 * 4.0, 90.0 + (i % 7) as f64 * 10.0, i % 2 == 1))
+            .collect();
+        let meters: Vec<(u32, u32)> = (0..32).map(|i| (i * 8, 3 + i % 3)).collect();
+        let map = crate::TempoMap::new(0, &points, &meters);
+        ctl.send(Command::SetTempoMap(Some(Arc::new(map)))).unwrap();
+        ctl.send(Command::SetMetronome(true)).unwrap();
+    }
     ctl.send(Command::Play).unwrap();
     let mut left = vec![0.0; block];
     let mut right = vec![0.0; block];

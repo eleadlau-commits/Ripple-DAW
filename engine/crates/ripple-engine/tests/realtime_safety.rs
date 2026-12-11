@@ -11,7 +11,8 @@ use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings};
 use ripple_engine::synth::SynthSettings;
 use ripple_engine::{
     new, Clip, Command, Config, Envelope, Input, LiveNote, MidiClip, Monitor, Note, NoteEvent,
-    Notes, Param, Plugin, Sample, SessionClip, Slot, TrackInput, Transport, RETURNS, RETURN_LANE,
+    Notes, Param, Plugin, Sample, SessionClip, Slot, TempoMap, TrackInput, Transport, RETURNS,
+    RETURN_LANE,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -189,6 +190,15 @@ fn process_never_allocates_or_frees() {
                 offset: 10,
             })
             .unwrap();
+            // A tempo map with a step, a ramp and a change of time signature, on and off.
+            let map = (round % 50 != 25).then(|| {
+                Arc::new(TempoMap::new(
+                    10,
+                    &[(0.0, 140.0, false), (2.0, 90.0, true), (6.0, 170.0, false)],
+                    &[(1, 3), (3, 5)],
+                ))
+            });
+            ctl.send(Command::SetTempoMap(map)).unwrap();
             ctl.send(Command::SetMetronome(round % 75 != 0)).unwrap();
             ctl.send(Command::SetCountIn(if round % 100 == 0 { 900 } else { 0 }))
                 .unwrap();

@@ -168,3 +168,14 @@ export function applyMaster(w, m) {
   if (c) w.rl_track_comp(MASTER, c.on ? 1 : 0, c.threshold, c.ratio, c.attack, c.release, c.knee, c.makeup);
   if (l) w.rl_limiter(l.on ? 1 : 0, l.gain, l.ceiling, l.release);
 }
+
+// The tempo map (engine.js tempoMap): points [[beat, bpm, ramp]], meters [[bar, beats]]; none
+// takes it off.
+export function setTempoMap(w, points, meters, offset) {
+  const p = points?.length || 0, m = p ? meters?.length || 0 : 0;
+  const ptr = w.rl_tempo_map_ptr(p, m); // may grow the memory: take the buffer after
+  const v = new Float64Array(w.memory.buffer, ptr, p * 3 + m * 2);
+  for (let i = 0; i < p; i++) v.set([points[i][0], points[i][1], points[i][2] ? 1 : 0], i * 3);
+  for (let i = 0; i < m; i++) v.set([meters[i][0], meters[i][1]], p * 3 + i * 2);
+  return w.rl_tempo_map(p, m, offset || 0);
+}

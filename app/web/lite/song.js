@@ -9,6 +9,7 @@ import { RATE } from './engine.js';
 import { MessageRecorder } from './native.js';
 import { wavFloat32, same } from './wav.js';
 import { splitPasses } from './takes.js';
+import { changedRegion, splice } from './warp.js';
 
 const UNDO_LIMIT = 200;
 
@@ -30,13 +31,33 @@ export function peaksOf(buffer, perSecond = 200, most = 4096) {
   return out;
 }
 
+// Whether a clip plays a render of its recording (warped, and not one to one).
+export function needsRender(c) {
+  if (!c.warp?.on || !c.map) return false;
+  const m = c.map;
+  if (m.length !== 2) return true;
+  return Math.abs((m[1][1] - m[0][1]) / (m[1][0] - m[0][0]) - 1) > 1e-6 || Math.abs(m[0][1] - m[0][0]) > 1e-6;
+}
+
+// The tempo map as the engine takes it (engine.js tempoMap): nothing for one steady tempo.
+export function tempoMapMessage(tempo) {
+  const map = L.tempoMap(tempo);
+  const offset = Math.round(tempo.startOffset * RATE);
+  if (map.steady) return { points: [], meters: [], offset };
+  const points = [[0, tempo.bpm, tempo.ramp ? 1 : 0], ...(tempo.points || []).map((p) => [p.b, p.bpm, p.ramp ? 1 : 0])];
+  return { points, meters: map.sigs.map((m) => [m.bar, m.beats]), offset };
+}
+
 export class Song {
   constructor(engine) {
     this.engine = engine;
     this.world = M.emptyWorld();
     this.roomId = null;
     this.files = {};
-    this.audio = new Map(); // media id → Promise<{ sample, peaks, seconds } | null>
+    this.audio = new Map(); // media id (or a warped render's key) → Promise<{ sample, peaks, seconds } | null>
+    this.rendered = new Map(); // clip id → its last warped render { media, mode, env, pts, left, right }
+    this.hits = new Map(); // media id → Promise<Uint32Array> its hits, frames
+    this.hitSeconds = new Map(); // media id → its hits in seconds once known (null while looked for)
     this.numbers = new Map(); // item id → the engine's clip number
     this.nextNumber = 1;
     this.placed = new Map(); // item id → { lane, key, at } as the engine holds it
@@ -92,6 +113,9 @@ export class Song {
 
   reset() {
     this.audio = new Map();
+    this.rendered = new Map();
+    this.hits = new Map();
+    this.hitSeconds = new Map();
     this.numbers = new Map();
     this.placed = new Map();
     this.midiPlaced = new Map();
@@ -141,9 +165,84 @@ export class Song {
     return this.audio.get(id);
   }
 
-  // The audio a clip plays: its recording, or, when warped, the recording stretched to the
-  // song's tempo (made once per length and kept). Waveforms stay those of the recording.
+  // The audio a clip plays: its recording, or, when warped, the recording rendered through
+  // the clip's time map (its warp markers and the song's tempo map) in its warp mode, made once
+  // per map and kept while a clip plays it. Waveforms stay those of the recording.
   played(c) {
+    if (!c.map) return this.stretched(c);
+    if (!needsRender(c)) return this.media(c.media);
+    const mode = L.warpMode(c.warp), env = c.warp.envelope ?? 100;
+    const pts = c.map.map(([o, s]) => [Math.round(o * RATE * 100) / 100, Math.round(s * RATE * 100) / 100]);
+    const key = this.renderKey(c);
+    if (!this.audio.has(key)) this.audio.set(key, this.renderWarp(c, pts, mode, env).catch(() => null));
+    return this.audio.get(key);
+  }
+
+  renderKey(c) {
+    const pts = c.map.map(([o, s]) => [Math.round(o * RATE * 100) / 100, Math.round(s * RATE * 100) / 100]);
+    return `${c.media}|${L.warpMode(c.warp)}|${c.warp.envelope ?? 100}|${JSON.stringify(pts)}`;
+  }
+
+  // Renders a warped clip. When only its markers moved since its last render, only the part
+  // that changed is made again and laid into the last one.
+  async renderWarp(c, pts, mode, env) {
+    const a = await this.media(c.media);
+    if (!a?.buffer) return null;
+    const b = a.buffer;
+    const left = b.getChannelData(0), right = b.numberOfChannels > 1 ? b.getChannelData(1) : left;
+    const total = Math.max(1, Math.round(pts[pts.length - 1][0]));
+    let marks = [];
+    if (mode === 'beats' || mode === 'complex') marks = [...(await this.transients(c.media))];
+    if (mode === 'beats') {
+      // Markers cut too; with no hits at all, every sixteenth of the recording's own tempo.
+      for (const m of c.warp.markers || []) marks.push(Math.round(m.s * RATE));
+      if (!marks.length) for (let f = 0, step = (15 / c.warp.bpm) * RATE; f < left.length; f += step) marks.push(Math.round(f));
+      marks.sort((x, y) => x - y);
+    }
+    const prev = this.rendered.get(c.id);
+    const same = prev && prev.media === c.media && prev.mode === mode && prev.env === env && prev.left.length === total;
+    const region = same ? changedRegion(prev.pts, pts) : null;
+    const opts = { points: pts, marks, mode, envelope: env / 100 };
+    let out;
+    if (region && region.to > region.from) {
+      const part = await this.engine.warpRender(c.media, left, right, { ...opts, ...region });
+      out = { left: splice(prev.left, part.left, region.from), right: splice(prev.right, part.right, region.from) };
+      this.lastRegion = region;
+    } else if (region) {
+      out = { left: prev.left, right: prev.right };
+    } else {
+      out = await this.engine.warpRender(c.media, left, right, { ...opts, from: 0, to: total });
+      this.lastRegion = { from: 0, to: total };
+    }
+    this.rendered.set(c.id, { media: c.media, mode, env, pts, left: out.left, right: out.right });
+    const buffer = await this.engine.bufferOf(out.left, out.right);
+    return { sample: await this.engine.addSample(buffer), peaks: a.peaks, seconds: buffer.duration, buffer, warped: true };
+  }
+
+  // The hits in a recording (frames), found once per recording off the page's thread.
+  transients(media) {
+    if (!this.hits.has(media)) {
+      this.hits.set(media, (async () => {
+        const a = await this.media(media);
+        if (!a?.buffer) return new Uint32Array(0);
+        const b = a.buffer;
+        return this.engine.transients(media, b.getChannelData(0), b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0));
+      })().catch(() => new Uint32Array(0)));
+    }
+    return this.hits.get(media);
+  }
+  // The hits in a recording if they are known (seconds), else null (and they are looked for).
+  hitsNow(media) {
+    if (!this.hitSeconds.has(media)) {
+      this.hitSeconds.set(media, null);
+      this.transients(media).then((f) => { this.hitSeconds.set(media, Array.from(f, (x) => x / RATE)); this.emitSoon(); });
+    }
+    return this.hitSeconds.get(media);
+  }
+  emitSoon() { clearTimeout(this.soon); this.soon = setTimeout(() => this.emit(), 30); }
+
+  // A session slot's audio, stretched by one factor.
+  stretched(c) {
     if (!c.stretch || Math.abs(c.stretch - 1) < 1e-4) return this.media(c.media);
     const key = `${c.media}@${c.stretch.toFixed(4)}`;
     if (!this.audio.has(key)) {
@@ -160,10 +259,23 @@ export class Song {
     return this.audio.get(key);
   }
 
+  // Lets go of warped renders no clip plays any more.
+  async dropRenders(used) {
+    for (const [key, p] of this.audio) {
+      if (!key.includes('|') || used.has(key)) continue;
+      this.audio.delete(key);
+      const a = await p;
+      if (a?.sample != null) this.engine.freeSample?.(a.sample);
+    }
+  }
+
   // What the engine plays for a session slot (engine.js launch), at the song's tempo, or null
   // when its audio can't be read.
+  // Under a tempo map it takes the tempo where the playhead is.
   async sessionClip(slot) {
-    const t = L.slotTiming(slot, this.tempo());
+    const tempo = this.tempo();
+    const bpm = L.bpmAt(L.tempoMap(tempo), (this.engine.position?.() ?? 0) / RATE);
+    const t = L.slotTiming(slot, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 });
     const len = Math.max(1, Math.round(t.loop * RATE));
     if (slot.kind === 'midi') {
       const notes = t.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]);
@@ -202,9 +314,11 @@ export class Song {
   async syncNow() {
     const clips = this.audioClips();
     const seen = new Set();
+    const renders = new Set();
     for (const c of clips) {
       seen.add(c.id);
       const a = await this.played(c);
+      if (a?.warped) renders.add(this.renderKey(c));
       if (!a) continue;
       const key = [c.lane, c.offset, c.len, c.gain, c.fadeIn, c.fadeOut, c.media, c.stretch, a.sample].join('|');
       const was = this.placed.get(c.id);
@@ -224,8 +338,10 @@ export class Song {
       if (!seen.has(id)) {
         this.engine.removeClip(was.lane, this.number(id));
         this.placed.delete(id);
+        this.rendered.delete(id);
       }
     }
+    if (!this.offline) await this.dropRenders(renders);
     // MIDI clips: notes as frames from the clip's start.
     const seenMidi = new Set();
     for (const c of this.midiClips()) {
@@ -299,6 +415,8 @@ export class Song {
     this.engine.masterFx(master);
     const tempo = this.tempo();
     this.engine.tempo(tempo.bpm, tempo.beats, Math.round(tempo.startOffset * RATE));
+    const tm = tempoMapMessage(tempo);
+    this.engine.tempoMap?.(tm.points, tm.meters, tm.offset);
     const loop = L.loopOf(this.room);
     if (loop.on) this.engine.loop(Math.round(loop.start * RATE), Math.round(loop.end * RATE));
     else this.engine.loop(0, 0);
@@ -342,7 +460,7 @@ export class Song {
     await this.keepPluginStates();
     const rec = new MessageRecorder(this.engine);
     const s = Object.assign(Object.create(Object.getPrototypeOf(this)), this, {
-      engine: rec, syncing: null, emit: () => {},
+      engine: rec, syncing: null, emit: () => {}, offline: true,
       placed: new Map(), midiPlaced: new Map(), pluginPlaced: new Map(), pluginErrors: new Map(),
       pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(),
     });
@@ -502,7 +620,7 @@ export class Song {
     for (const c of this.audioClips()) {
       const a = await this.played(c);
       if (!a?.buffer) continue;
-      const k = `${c.media}@${c.stretch}`;
+      const k = needsRender(c) ? this.renderKey(c) : `${c.media}@1`;
       keep(k, a.buffer);
       clips.push({
         track: c.lane, sample: index.get(k), start: Math.round(c.at * RATE), offset: Math.round(c.offset * RATE),
@@ -536,6 +654,7 @@ export class Song {
     return {
       tracks, samples, clips, midi, automation, samplers, pads, master: L.masterOf(this.room).gain, masterFx: L.masterOf(this.room), returns: L.returnsOf(this.room),
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
+      tempoMap: tempoMapMessage(tempo),
       start: Math.round(start * RATE), end: Math.round(end * RATE),
     };
   }

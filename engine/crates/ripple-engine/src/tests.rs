@@ -553,6 +553,65 @@ fn metronome_clicks_on_beats_louder_on_the_bar() {
 }
 
 #[test]
+fn a_tempo_map_moves_the_metronome_and_what_plug_ins_are_told() {
+    let (mut e, mut c) = new(Config {
+        max_block: 4096,
+        ..small_config()
+    });
+    // 960 bpm for a bar (3000 frames a beat), then 480 (6000 a beat), 3 beats a bar from bar two.
+    let map = crate::TempoMap::new(0, &[(0.0, 960.0, false), (4.0, 480.0, false)], &[(1, 3)]);
+    c.send(Command::SetTempoMap(Some(Arc::new(map)))).unwrap();
+    c.send(Command::SetMetronome(true)).unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 40_000);
+    let loud = |a: usize| l[a..a + 200].iter().fold(0.0f32, |m, x| m.max(x.abs())) > 0.1;
+    for at in [0, 3000, 6000, 9000, 12_000, 18_000, 24_000, 30_000, 36_000] {
+        assert!(loud(at), "a click at {at}");
+    }
+    assert!(!loud(15_000), "no click where 960 bpm would have put one");
+    let crossings = |a: usize| {
+        l[a..a + 200]
+            .windows(2)
+            .filter(|w| w[0].signum() != w[1].signum())
+            .count()
+    };
+    // Bar two starts at 12000 and bar three (three beats later) at 30000.
+    assert!(crossings(30_000) > crossings(24_000));
+    assert!(crossings(12_000) > crossings(18_000));
+    // Taking the map off goes back to the grid.
+    c.send(Command::SetTempoMap(None)).unwrap();
+    run(&mut e, 64);
+    assert!(c.collect() >= 1, "the map went back to be freed");
+}
+
+#[test]
+fn transport_under_a_tempo_map() {
+    let map = crate::TempoMap::new(1000, &[(0.0, 120.0, false), (8.0, 60.0, false)], &[(2, 3)]);
+    let at = 1000 + 8 * 24_000 + 48_000 + 12_000; // a beat and a quarter past beat 8
+    let beat = map.beat_at(at as f64);
+    assert!((beat - 9.25).abs() < 1e-9);
+    let (_, bar_from, beats) = map.bar_at(beat);
+    let t = Transport {
+        playing: true,
+        position: at,
+        bpm: map.bpm_at(at as f64),
+        beats,
+        offset: 1000,
+        anchor: (at, beat),
+        bar_from,
+    };
+    assert_eq!(t.bpm, 60.0);
+    assert!((t.quarters() - 9.25).abs() < 1e-9);
+    assert_eq!(t.bar_start(), 8.0);
+    let later = Transport {
+        position: at + 2 * 48_000,
+        ..t
+    };
+    assert!((later.quarters() - 11.25).abs() < 1e-9);
+    assert_eq!(later.bar_start(), 11.0);
+}
+
+#[test]
 fn count_in_clicks_first_then_rolls() {
     let (mut e, mut c) = new(Config {
         max_block: 4096,
@@ -1404,13 +1463,7 @@ fn a_plugin_for_a_missing_slot_is_refused_and_handed_back() {
 
 #[test]
 fn transport_counts_quarter_notes_from_bar_one() {
-    let t = Transport {
-        playing: true,
-        position: 48_000 * 3,
-        bpm: 120.0,
-        beats: 4,
-        offset: 48_000,
-    };
+    let t = Transport::steady(true, 48_000 * 3, 120.0, 4, 48_000);
     assert!(
         approx(t.quarters() as f32, 4.0),
         "two seconds past bar one at 120 bpm"

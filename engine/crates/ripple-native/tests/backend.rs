@@ -60,6 +60,8 @@ fn every_message_the_page_sends_is_understood() {
         json!({ "type": "record", "on": false }),
         json!({ "type": "offset", "frames": 240 }),
         json!({ "type": "loop", "start": 0, "end": 96000 }),
+        json!({ "type": "tempomap", "offset": 0, "points": [[0, 120, 1], [8, 90, 0]], "meters": [[2, 3]] }),
+        json!({ "type": "tempomap", "offset": 0, "points": [] }),
         json!({ "type": "metronome", "on": true }),
         json!({ "type": "countin", "frames": 0 }),
         json!({ "type": "fx", "track": 0, "sends": [0.5, 0], "eq": { "on": true, "cut": 80, "lowFreq": 120, "low": 2, "midFreq": 1000, "mid": -3, "midQ": 1, "highFreq": 8000, "high": 1 }, "comp": { "on": true, "threshold": -18, "ratio": 4, "attack": 10, "release": 100, "knee": 6, "makeup": 2 } }),
