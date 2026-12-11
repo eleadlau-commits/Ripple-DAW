@@ -50,6 +50,19 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
   });
   // A file from a place: a WAV the page asks for by its path (half a second of 440 Hz).
   const read = [];
+  // The song's own folder (versions): GET lists or reads, PUT writes, DELETE removes.
+  const projectFiles = new Map();
+  await page.route('**/project?*', async (route) => {
+    const u = new URL(route.request().url());
+    const key = `${u.searchParams.get('song')}/${u.searchParams.get('folder')}`;
+    const name = u.searchParams.get('name');
+    const m = route.request().method();
+    if (m === 'GET' && name == null) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([...projectFiles.keys()].filter((k) => k.startsWith(`${key}/`)).map((k) => k.slice(key.length + 1)).sort()) });
+    if (m === 'GET') return projectFiles.has(`${key}/${name}`) ? route.fulfill({ status: 200, body: projectFiles.get(`${key}/${name}`) }) : route.fulfill({ status: 404, body: 'no' });
+    if (m === 'PUT') { projectFiles.set(`${key}/${name}`, route.request().postDataBuffer() || Buffer.alloc(0)); return route.fulfill({ status: 200, body: '' }); }
+    if (m === 'DELETE') { projectFiles.delete(`${key}/${name}`); return route.fulfill({ status: 200, body: '' }); }
+    return route.fulfill({ status: 400, body: 'no' });
+  });
   await page.route('**/file?*', (route) => {
     const path = new URL(route.request().url()).searchParams.get('path');
     read.push(path);
@@ -375,10 +388,14 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       await page.waitForFunction((l) => !ripple.song.tracks()[l].frozen && !ripple.song.placed.has(`frozen-${l}`), lane, { timeout: 10000 });
     }
 
-    // Project versions in the app (its own storage): save, change, restore.
+    // Project versions in the desktop app are files in the song's own folder (Versions/), so
+    // copying the folder takes them along: save, change, restore.
     {
       const v = await page.evaluate(() => ripple.versions.save('Desktop version'));
       assert.equal(v.name, 'Desktop version');
+      assert.ok(v.id.startsWith('file:'), `kept in the song folder (${v.id})`);
+      const files = [...projectFiles.keys()];
+      assert.ok(files.some((k) => /\/Versions\/.* Desktop version .*\.version\.json$/.test(k)), files.join(', '));
       const was = await page.evaluate(() => ripple.song.tracks()[0].gain);
       await page.evaluate(() => ripple.song.change('Volume', (w, r) => ripple.L.setTrack(w, r, 0, { gain: 0.25 })));
       await page.evaluate((id) => ripple.versions.restore(id), v.id);

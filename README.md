@@ -40,9 +40,13 @@ windows.
 
 **Freeze** (Ctrl+Alt+Shift+F) renders a track's instrument and devices to a recording, kept with
 the song (and in the project's `Frozen` folder in the desktop app); the track then plays it with
-its chain bypassed and greyed, until **Unfreeze**. **Flatten** makes the frozen recording the
-track's clip for good. **Versions** (Ctrl+Alt+S saves one with a name, Ctrl+Alt+V lists them)
-keep named snapshots of the song beside its autosave, to go back to at any time (undoable).
+its chain bypassed and greyed, until **Unfreeze**. The recording is warped by beats, so it follows
+tempo changes; each Session slot is rendered too and plays frozen, and a track with only Session
+clips can be frozen. A frozen track's clips, slots and devices can't be edited (the toast offers
+Unfreeze). **Flatten** makes the frozen recording the track's clip (and its frozen slots audio
+slots) for good. **Versions** (Ctrl+Alt+S saves one with a name, Ctrl+Alt+V lists them) keep
+named snapshots of the song, to go back to at any time (undoable); in the desktop app they are
+files in the project's `Versions` folder, so copying the folder takes them along.
 
 **Windows, through your audio interface (ASIO):** download `ripple-host.exe`, then in a terminal:
 

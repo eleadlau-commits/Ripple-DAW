@@ -88,12 +88,17 @@
 //                it shares the audio) playing one take over a part of it, with short
 //                crossfades where two meet; every segment carries the same takeGroup.
 //   track        takeLanes?: true shows the track's takes as lanes under it
-//   track        frozen?: { media, at, len } Freeze (Live's Freeze Track): the track's own sound
-//                (its clips, instrument and devices, before its fader) rendered to a recording
-//                of the song (`media`, 48 kHz 32-bit float WAV) that plays from `at` for `len`
-//                seconds in place of them; its clips, instrument, devices and plug-ins are
-//                kept but bypassed until Unfreeze. Its fader, pan, sends and routing still play.
-//                Flatten turns the recording into a clip and drops what it was made from.
+//   track        frozen?: { media?, at, len, warp?, slots? } Freeze (Live's Freeze Track): the
+//                track's own sound (its clips, instrument and devices, before its fader)
+//                rendered to a recording of the song (`media`, 48 kHz 32-bit float WAV) that
+//                plays from `at` for `len` seconds in place of them, warped by beats through
+//                warp { bpm, markers? } (the tempo it was rendered at, as a recording's warp)
+//                so it follows the tempo; slots { [sceneId]: { media, len, bpm, key } }: each
+//                Session slot's loop rendered, played in its place while the slot is as it
+//                was (key: frozenSlotKey). Its clips, instrument, devices and plug-ins are
+//                kept but bypassed until Unfreeze, and can't be edited meanwhile. Its fader,
+//                pan, sends and routing still play. Flatten turns the recordings into a clip
+//                and audio slots and drops what they were made from.
 //   track        midiChain?: ['midiArp' | 'midiChord' | 'midiScale' | 'midiLength' | 'midiRandom' |
 //                'midiVelocity', ...] the MIDI effects before the instrument, in order (Live's
 //                MIDI effects), each with its settings in the track field of that name:
@@ -1743,17 +1748,109 @@ export function instrumentMedia(world, roomId) {
       if (d.kind === 'sampler') for (const z of d.zones) out.add(z.media);
       if (d.kind === 'wavetable') for (const o of d.osc) if (o.table === 'user' && o.media) out.add(o.media);
     }
-    if (t.frozen) out.add(t.frozen.media);
+    if (t.frozen?.media) out.add(t.frozen.media);
+    for (const f of Object.values(t.frozen?.slots || {})) out.add(f.media);
   }
   return [...out];
 }
 
 // ---- Freeze and flatten ----
 
-// A track's frozen recording (see `frozen` above), or null.
+// A track's frozen recording (see `frozen` above), or null: the arrangement's recording
+// (media, at, len, and warp: how it follows the tempo), its Session slots' (slots), or both.
 export function frozenOf(x) {
-  if (!x || !mediaOf(x.media)) return null;
-  return { media: x.media, at: Math.max(0, num(x.at, 0)), len: Math.max(0, num(x.len, 0)) };
+  if (!x || typeof x !== 'object') return null;
+  const slots = frozenSlotsOf(x.slots);
+  const media = mediaOf(x.media);
+  if (!media && !slots) return null;
+  const out = media ? { media, at: Math.max(0, num(x.at, 0)), len: Math.max(0, num(x.len, 0)) } : {};
+  const w = media && x.warp ? frozenWarpOf(x.warp) : null;
+  if (w) out.warp = w;
+  if (slots) out.slots = slots;
+  return out;
+}
+
+// A frozen recording's warp: the tempo it was rendered at (bpm) and, under a tempo map, warp
+// markers [{ s, b }] (its second s on beat b counted from its start), as a recording's warp.
+function frozenWarpOf(x) {
+  const w = warpOf({ warp: { on: true, bpm: x?.bpm, markers: x?.markers } });
+  return w.markers ? { bpm: w.bpm, markers: w.markers } : { bpm: w.bpm };
+}
+
+// A frozen track's Session slots by scene id: { media, len (s), bpm (the tempo it was rendered
+// at), key (frozenSlotKey of the slot it was rendered from) }; null when none.
+function frozenSlotsOf(x) {
+  if (!x || typeof x !== 'object') return null;
+  const out = {};
+  for (const [id, s] of Object.entries(x)) {
+    if (!s || !mediaOf(s.media) || typeof s.key !== 'string') continue;
+    out[id] = { media: s.media, len: Math.max(0, num(s.len, 0)), bpm: clamp(num(s.bpm, 120), 20, 999), key: s.key.slice(0, 40) };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+// The warp a freeze rendered under `tempo` keeps, for `seconds` of recording from the song's
+// start: where its beats fall, so it plays warped by beats (and follows the tempo) as Live's
+// frozen clips do. Ramps are followed in eighths of a beat, as warpTimeMap does.
+export function frozenWarp(tempo, seconds) {
+  const tm = tempoMap(tempo);
+  if (tm.segs.length === 1) return { bpm: tm.segs[0].bpm };
+  const b0 = beatAt(tm, 0), end = beatAt(tm, Math.max(0, seconds));
+  const bs = new Set([b0, end]);
+  tm.segs.forEach((g, i) => {
+    const next = tm.segs[i + 1]?.b ?? Infinity;
+    if (g.b > b0 && g.b < end) bs.add(g.b);
+    if (g.k !== 0) for (let b = Math.max(g.b, Math.ceil(b0 * 8) / 8); b < Math.min(next, end); b += 1 / 8) if (b > b0) bs.add(b);
+  });
+  const markers = [...bs].sort((a, b) => a - b).map((b) => ({ s: Math.max(0, timeAt(tm, b)), b: b - b0 }));
+  return frozenWarpOf({ bpm: bpmAt(tm, Math.max(0, seconds)), markers });
+}
+
+// A frozen track's recording as the clip the engine plays (song.playedAudioClips). With a
+// warp (frozenWarp) and the song's tempo no longer the one it was rendered at, it is a warped
+// clip (Tones, played warped in the engine as any Tones clip: placed by beats), so it stays
+// with the music; at that tempo, the recording as it is.
+export function frozenClipOf(lane, f, room = null) {
+  const plain = { id: `frozen-${lane}`, frozen: true, lane, media: f.media, at: f.at, len: f.len, offset: 0, fadeIn: 0, fadeOut: 0, gain: 1 };
+  if (!f.warp || !room || !(f.len > 0)) return plain;
+  const w = { on: true, bpm: f.warp.bpm, mode: 'tones', ...(f.warp.markers ? { markers: f.warp.markers } : {}) };
+  const tm = tempoMapOf(room);
+  const beat0 = beatAt(tm, f.at) - warpBeat(w, 0);
+  const map = warpTimeMap(w, f.len, tm, beat0);
+  // Within a sample or two of one to one (markers are kept to 10 µs): plays as rendered.
+  if (map.every(([o, s]) => Math.abs(o - s) < 5e-5)) return plain;
+  const length = clipOffset({ map }, f.len);
+  return { ...plain, len: length, length, stretch: length / f.len, warp: w, map, beat0, raw: f.len };
+}
+
+// What identifies a slot's sound (its notes or recording, loop, groove, envelopes; not its
+// name or launch and follow settings): a frozen slot plays in place of the slot it was
+// rendered from while that slot is as it was.
+export function frozenSlotKey(slot) {
+  if (!slot) return '';
+  const { name: _n, launch: _l, follow: _f, ...sound } = slot;
+  const text = JSON.stringify(sound);
+  // Two 32-bit FNV-1a hashes with different seeds.
+  let a = 0x811c9dc5, b = 0x01000193 ^ text.length;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193);
+    b = Math.imul(b ^ c, 0x01000193) ^ (b >>> 15);
+  }
+  return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0');
+}
+
+// The audio slot a frozen track plays in place of `slot` (its frozen render, looping as the
+// slot did and stretched by tempo as a warped audio slot), or null when it has none.
+export function frozenSlotOf(frozen, slot) {
+  if (!frozen?.slots || !slot) return null;
+  const key = frozenSlotKey(slot);
+  const s = Object.values(frozen.slots).find((x) => x.key === key);
+  if (!s) return null;
+  return slotOf({
+    kind: 'audio', media: s.media, name: slot.name, seconds: s.len, offset: 0, len: s.len, gain: 1,
+    warp: { on: true, bpm: s.bpm }, loop: slot.loop, launch: slot.launch, follow: slot.follow,
+  });
 }
 
 // The frozen tracks' recordings by lane, as tracksOf gives them (`frozen` of each track), read
@@ -1771,6 +1868,59 @@ export function frozenLanesOf(world, roomId) {
     if (f) out.set(lane, f);
   }
   return out;
+}
+
+// What a frozen track's recording was made from, as it stands: its sound-making settings
+// (instrument, MIDI effects, devices, plug-ins: every track field but those after its fader),
+// its clips and their envelopes, its device automation and its Session slots. Positions are
+// in beats (`pos`, compared within a thousandth of a beat), so a tempo change, which keeps
+// everything on its beat, changes nothing. Map lane → { text, pos } for the frozen lanes.
+const AFTER_FADER = new Set(['lane', 'name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'folded', 'output', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'frozen', 'takeLanes', 'arm', 'automation']);
+const afterFaderKey = (k) => /^(gain|pan|mute|send[A-Z])$/.test(k);
+export function frozenSources(world, roomId) {
+  const out = new Map();
+  const frozen = frozenLanesOf(world, roomId);
+  if (!frozen.size) return out;
+  const room = roomOf(world, roomId);
+  const tm = tempoMapOf(room);
+  const saved = new Map((Array.isArray(room.tracks) ? room.tracks : []).filter((t) => Number.isInteger(t?.lane)).map((t) => [t.lane, t]));
+  const ses = room.session ? sessionOf(room) : null;
+  const items = itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at != null && !i.binned);
+  for (const lane of frozen.keys()) {
+    const pos = [];
+    const beat = (t) => { pos.push(beatAt(tm, num(t, 0))); return 0; };
+    const t = saved.get(lane) || {};
+    const own = Object.keys(t).filter((k) => !AFTER_FADER.has(k)).sort().map((k) => [k, t[k]]);
+    const auto = Object.keys(t.automation || {}).filter((k) => !afterFaderKey(k)).sort()
+      .map((k) => [k, Array.isArray(t.automation[k]) ? t.automation[k].map((p) => [beat(p?.[0]), p?.[1], p?.[2] || 0]) : t.automation[k]]);
+    const clips = items.filter((i) => Math.max(0, Math.round(num(i.lane, 0))) === lane).sort((a, b) => (a.id < b.id ? -1 : 1)).map((i) => {
+      const { at, updated: _u, ...rest } = i;
+      // A recording that isn't warped stays in seconds through a tempo change.
+      if (warpOf(i).on) beat(at); else pos.push(num(at, 0));
+      return rest;
+    });
+    const midi = (Array.isArray(room.midi) ? room.midi : []).filter((c) => c?.lane === lane).map((c) => {
+      const { at, len, ...rest } = c;
+      beat(at);
+      beat(num(at, 0) + num(len, 0));
+      return rest;
+    });
+    const slots = Object.entries(ses?.slots[lane] || {}).sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([id, s]) => [id, frozenSlotKey(s)]);
+    out.set(lane, { frozen: JSON.stringify(frozen.get(lane)), text: JSON.stringify([own, auto, clips, midi, slots]), pos });
+  }
+  return out;
+}
+
+// The first lane frozen both before and after a change, with the same recording, whose
+// sources (frozenSources) it changed, or null: an edit the frozen recording would not follow,
+// refused (song.change). A change that brings another freeze (a version restored) is not one.
+export function frozenEdit(before, after) {
+  for (const [lane, a] of before) {
+    const b = after.get(lane);
+    if (!b || a.frozen !== b.frozen) continue;
+    if (a.text !== b.text || a.pos.length !== b.pos.length || a.pos.some((x, i) => Math.abs(x - b.pos[i]) > 1e-3)) return lane;
+  }
+  return null;
 }
 
 // Whether a track can be frozen: an audio or instrument track (not a group: it plays its
@@ -1807,9 +1957,11 @@ export function setFrozen(world, roomId, lane, frozen) {
   return setTrack(world, roomId, lane, { frozen: frozen ? frozenOf(frozen) : null });
 }
 
-// Flatten (Live's Flatten): a frozen track's recording becomes its one audio clip; its clips
-// go to the bin (recordings) or away (MIDI), and its instrument, MIDI effects, devices and
-// plug-ins are dropped, so it is an audio track playing what it played. Returns the new clip.
+// Flatten (Live's Flatten): a frozen track's recording becomes its one audio clip (warped by
+// beats as it played, when it follows the tempo) and its frozen slots its Session slots; its
+// clips go to the bin (recordings) or away (MIDI), its slots that had no frozen recording go,
+// and its instrument, MIDI effects, devices and plug-ins are dropped, so it is an audio track
+// playing what it played. Returns the new clip (or, Session only, true).
 export function flattenTrack(world, roomId, lane, { seconds } = {}) {
   const t = tracksOf(world, roomId)[lane];
   if (!t?.frozen) return null;
@@ -1817,12 +1969,29 @@ export function flattenTrack(world, roomId, lane, { seconds } = {}) {
   for (const c of clipsOf(world, roomId)) if (c.lane === lane) updateItem(world, c.id, { at: null });
   const room = roomOf(world, roomId);
   if (Array.isArray(room.midi)) updateRoom(world, roomId, { midi: room.midi.filter((c) => c.lane !== lane) });
-  const item = makeItem(world, roomId, {
-    kind: 'memo', media: f.media, mime: 'audio/wav', seconds: Math.round((seconds ?? f.len) * 1000) / 1000,
-    takeName: 'Take 1', text: `${t.name} (flattened)`, at: f.at, lane,
-  });
+  if (room.session) {
+    writeSession(world, roomId, (ses) => {
+      const row = ses.slots[lane] || {};
+      const next = {};
+      for (const [id, x] of Object.entries(row)) {
+        const a = frozenSlotOf(f, x);
+        if (a) next[id] = a;
+      }
+      if (Object.keys(next).length) ses.slots[lane] = next;
+      else delete ses.slots[lane];
+      return true;
+    });
+  }
+  let item = true;
+  if (f.media) {
+    item = makeItem(world, roomId, {
+      kind: 'memo', media: f.media, mime: 'audio/wav', seconds: Math.round((seconds ?? f.len) * 1000) / 1000,
+      takeName: 'Take 1', text: `${t.name} (flattened)`, at: f.at, lane,
+    });
+    if (f.warp) setWarp(world, item.id, { on: true, mode: 'tones', bpm: f.warp.bpm, markers: f.warp.markers });
+  }
   setTrack(world, roomId, lane, { frozen: null, instrument: null, instrumentKind: 'synth', plugins: [], devices: [], midiChain: [] });
-  return item;
+  return f.media ? itemOf(world, item.id) : item;
 }
 
 // The interface's stereo pairs past 1/2 a track, a return or the cue can play to (the engine's

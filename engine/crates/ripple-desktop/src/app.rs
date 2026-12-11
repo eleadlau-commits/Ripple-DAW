@@ -1,5 +1,6 @@
 use ripple_native::export::{
-    project_path, render_export_stems, write_export, OfflineBuild, Rendered,
+    list_project, project_path, render_export_stems, write_export, write_project, OfflineBuild,
+    Rendered,
 };
 use ripple_native::{audio, config, files as places, midi, sync, Backend, Msg};
 use serde_json::{json, Value};
@@ -469,6 +470,30 @@ pub fn run() -> Result<(), String> {
                             json!({ "path": p.to_string_lossy() }).to_string().into_bytes(),
                         ),
                         Err(e) => respond(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", e.into_bytes()),
+                    }
+                }
+                (method @ ("GET" | "PUT" | "DELETE"), "/project") => {
+                    // A file of the song's own folder the page keeps by name (its versions):
+                    // GET lists the folder (no name) or reads a file, PUT writes one, DELETE
+                    // removes one.
+                    let q = req.uri().query().unwrap_or("");
+                    let song = places::query_param(q, "song").unwrap_or_default();
+                    let folder = places::query_param(q, "folder").unwrap_or_default();
+                    let name = places::query_param(q, "name");
+                    let base = projects_dir();
+                    let path = name.as_deref().and_then(|n| project_path(&base, &song, &folder, n));
+                    let done = match (method, path) {
+                        ("GET", None) if name.is_none() => Ok(json!(list_project(&base, &song, &folder))
+                            .to_string()
+                            .into_bytes()),
+                        ("GET", Some(p)) => std::fs::read(p).map_err(|e| e.to_string()),
+                        ("PUT", Some(p)) => write_project(&p, req.body()).map(|_| Vec::new()).map_err(|e| e.to_string()),
+                        ("DELETE", Some(p)) => std::fs::remove_file(p).map(|_| Vec::new()).map_err(|e| e.to_string()),
+                        _ => Err("a file name in one of the song's folders is needed".to_string()),
+                    };
+                    match done {
+                        Ok(bytes) => respond(StatusCode::OK, "application/octet-stream", bytes),
+                        Err(e) => respond(StatusCode::NOT_FOUND, "text/plain", e.into_bytes()),
                     }
                 }
                 ("GET", "/file") => {

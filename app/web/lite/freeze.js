@@ -2,13 +2,17 @@
 // instrument and devices, before its fader) rendered offline through the same engine that
 // plays it, kept with the song as a 48 kHz 32-bit float WAV and played in place of what made
 // it, so its instrument, devices and plug-ins cost nothing until Unfreeze. Flatten makes the
-// recording the track's clip.
+// recording the track's clip. The recording plays warped by beats (the engine's Tones warp,
+// as any Tones clip), so it follows the tempo as Live's frozen clips do; each Session slot is
+// rendered too and plays in its place; and the song refuses edits on a frozen track
+// (song.change), the page offering Unfreeze.
 //
 // The render is the export's (render.js / the desktop engine's render): the whole song with
 // the track at unity, nothing soloed, tapped after the track's fader (core/lite.js
 // freezeRenderTrack). In the browser it runs in the export worker; in the desktop app through
 // the app's engine, with the plug-ins, and the file also goes into the song's Frozen folder.
 
+import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 import { RATE } from './engine.js';
 import { renderStems } from './stems.js';
@@ -37,44 +41,103 @@ export function renderLane(wasm, job, lane, progress = () => {}) {
 export async function renderFreeze(song, lane, progress = () => {}) {
   const span = L.freezeSpan(song.clips(), lane);
   if (!span) return null;
-  const [start, end] = span;
+  return renderSpan(song, lane, span[0], span[1], null, progress);
+}
+
+// Track `lane` rendered at unity from `start` to `end` seconds of `world` (the song's own
+// when null): { left, right, seconds }.
+async function renderSpan(song, lane, start, end, world, progress) {
   const engine = song.engine;
   let out;
   if (engine.native) {
-    const messages = await song.offlineMessages({ freezing: lane });
+    const messages = await song.offlineMessages({ freezing: lane, world });
     const from = Math.round(start * RATE), frames = Math.round(end * RATE) - from;
     await engine.renderKeep(messages, from, frames, progress, [lane]);
     out = await engine.stem(0);
   } else {
     // A copy of the song that renders the track at unity (the live one plays on unchanged).
-    const s = Object.assign(Object.create(Object.getPrototypeOf(song)), song, { freezing: lane });
+    const s = Object.assign(Object.create(Object.getPrototypeOf(song)), song, { freezing: lane, ...(world ? { world } : {}) });
     const job = await s.renderJob(start, end);
     out = await renderLane(engine.wasm, job, lane, progress);
   }
   return { left: out.left, right: out.right, seconds: out.left.length / RATE };
 }
 
+// A copy of the song where track `lane` plays Session slot `slot` from the start, looping, at
+// the song's first tempo, and nothing else plays: { world, loop (s), bpm }.
+export function slotWorld(song, lane, slot) {
+  const world = JSON.parse(JSON.stringify(song.world));
+  const roomId = song.roomId;
+  const room = M.roomOf(world, roomId);
+  // One steady tempo: the slot loops in beats, and the render is stretched by tempo as it plays.
+  const tempo = L.tempoOf(room);
+  M.updateRoom(world, roomId, { tempo: { ...room.tempo, bpm: tempo.bpm, points: [] }, midi: [], loop: { start: 0, end: 0, on: false } });
+  for (const i of M.itemsIn(world, roomId)) if (i.kind === 'memo' && i.at != null) M.updateItem(world, i.id, { at: null });
+  // The track's arrangement automation stays with the arrangement.
+  L.setTrack(world, roomId, lane, { automation: {} });
+  const loop = L.slotTiming(slot, L.tempoOf(M.roomOf(world, roomId))).loop;
+  // Two times round: the second is what the slot sounds like looping (the first's tail in it).
+  L.slotToArrangement(world, roomId, slot, { lane, at: 0, end: 2 * loop });
+  return { world, loop, bpm: L.tempoOf(M.roomOf(world, roomId)).bpm };
+}
+
+// Track `lane`'s Session slots rendered, each one loop as it sounds looping, through the
+// track's instrument and devices: { [sceneId]: { left, right, seconds, bpm, key } }.
+export async function renderSlots(song, lane, progress = () => {}) {
+  const row = L.sessionOf(song.room).slots[lane] || {};
+  const t = song.tracks()[lane];
+  const out = {};
+  const ids = Object.keys(row).filter((id) => L.fitsTrack(t, row[id]));
+  for (let k = 0; k < ids.length; k++) {
+    const slot = row[ids[k]];
+    const { world, loop, bpm } = slotWorld(song, lane, slot);
+    if (!(loop > 0)) continue;
+    const r = await renderSpan(song, lane, 0, 2 * loop, world, (p) => progress((k + p) / ids.length));
+    const from = Math.round(loop * RATE), to = Math.min(r.left.length, 2 * from);
+    if (to <= from) continue;
+    out[ids[k]] = { left: r.left.slice(from, to), right: r.right.slice(from, to), seconds: (to - from) / RATE, bpm, key: L.frozenSlotKey(slot) };
+  }
+  return out;
+}
+
 // A frozen recording's file name in the song's Frozen folder.
 export const frozenName = (t) => `${(t.name || `Track ${t.lane + 1}`).replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Track'} (frozen).wav`;
 
-// Freezes track `lane`: renders it, keeps the recording with the song (and, in the desktop
-// app, in the song's Frozen folder), and marks the track frozen, one undo step. Resolves with
-// the track's `frozen` field, or null when there was nothing to freeze.
+// Freezes track `lane`: renders its arrangement (warped by beats as it plays, so it follows
+// the tempo) and its Session slots, keeps the recordings with the song (and, in the desktop
+// app, in the song's Frozen folder), and marks the track frozen, one undo step. A track with
+// only Session clips freezes too. Resolves with the track's `frozen` field, or null when there
+// was nothing to freeze.
 export async function freezeTrack(song, lane, progress = () => {}) {
   const t = song.tracks()[lane];
   if (!L.canFreeze(t)) return null;
-  const r = await renderFreeze(song, lane, progress);
-  if (!r || !r.left.length) return null;
-  const kept = await song.keepAudio(r.left, r.right);
-  if (song.engine.native) {
+  const tempo = song.tempo();
+  const hasSlots = Object.keys(L.sessionOf(song.room).slots[lane] || {}).length > 0;
+  const r = await renderFreeze(song, lane, hasSlots ? (p) => progress(p / 2) : progress);
+  const slots = hasSlots ? await renderSlots(song, lane, (p) => progress(0.5 + p / 2)) : {};
+  const frozen = {};
+  const save = async (media, name) => {
+    if (!song.engine.native) return;
     try {
       const title = song.room?.title || 'Untitled';
-      await fetch(`/export?song=${encodeURIComponent(title)}&folder=Frozen&name=${encodeURIComponent(frozenName(t))}`, { method: 'POST', body: fromBase64(song.files[kept.media].data) });
+      await fetch(`/export?song=${encodeURIComponent(title)}&folder=Frozen&name=${encodeURIComponent(name)}`, { method: 'POST', body: fromBase64(song.files[media].data) });
     } catch { /* the song keeps the recording either way */ }
+  };
+  if (r?.left.length) {
+    const kept = await song.keepAudio(r.left, r.right);
+    await save(kept.media, frozenName(t));
+    Object.assign(frozen, { media: kept.media, at: 0, len: kept.seconds, warp: L.frozenWarp(tempo, r.seconds) });
   }
-  const frozen = { media: kept.media, at: 0, len: kept.seconds };
+  const scenes = L.sessionOf(song.room).scenes;
+  for (const [id, x] of Object.entries(slots)) {
+    const kept = await song.keepAudio(x.left, x.right);
+    const n = scenes.findIndex((sc) => sc.id === id) + 1;
+    await save(kept.media, frozenName(t).replace(/ \(frozen\)\.wav$/, ` scene ${n} (frozen).wav`));
+    (frozen.slots ||= {})[id] = { media: kept.media, len: x.seconds, bpm: x.bpm, key: x.key };
+  }
+  if (!frozen.media && !frozen.slots) return null;
   await song.change('Freeze track', (w, roomId) => L.setFrozen(w, roomId, lane, frozen));
-  return frozen;
+  return song.tracks()[lane].frozen;
 }
 
 export async function unfreezeTrack(song, lane) {
@@ -89,5 +152,5 @@ export async function flattenTrack(song, lane, progress = () => {}) {
   if (!t || t.group) return null;
   if (!t.frozen && !(await freezeTrack(song, lane, progress))) return null;
   t = song.tracks()[lane];
-  return song.change('Flatten track', (w, roomId) => L.flattenTrack(w, roomId, lane, { seconds: t.frozen.len }));
+  return song.change('Flatten track', (w, roomId) => L.flattenTrack(w, roomId, lane, t.frozen.media ? { seconds: t.frozen.len } : {}));
 }

@@ -30,7 +30,7 @@ import { createChainNav } from './chainnav.js';
 import { createInfo } from './info.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import * as A from '../../../core/arrange.js';
-import { Autosave, idbStore, memoryStore, holdSession, when } from './autosave.js';
+import { Autosave, idbStore, memoryStore, holdSession, when, projectFolder } from './autosave.js';
 import { pack } from '../../../core/bundle.js';
 import * as handoff from './handoff.js';
 import * as L from '../../../core/lite.js';
@@ -536,6 +536,20 @@ async function freeze(lane = ui.lane) {
 async function unfreeze(lane = ui.lane) {
   if (await unfreezeTrack(song, lane)) toast(`Unfroze ${ui.tracks[lane]?.name || 'the track'}`);
 }
+// An edit on a frozen track was refused (song.refuseFrozen): say so, with Unfreeze at hand.
+song.onFrozenEdit = (lane) => {
+  const name = ui.tracks[lane]?.name || `Track ${lane + 1}`;
+  toast(`${name} is frozen: its clips, slots and devices can't be edited`);
+  const t = $('toast');
+  const b = document.createElement('button');
+  b.className = 'small toast-action';
+  b.textContent = 'Unfreeze';
+  b.onclick = () => { t.classList.remove('show', 'has-action'); unfreeze(lane); };
+  t.append(' ', b);
+  t.classList.add('has-action');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show', 'has-action'), 6000);
+};
 async function flatten(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t || t.group) return;
@@ -1731,6 +1745,8 @@ async function setMonitor(lane, mode) {
 
 async function toggleArm(lane) {
   if (ui.tracks[lane]?.group && !ui.armed.has(lane)) return toast('A group track records nothing: arm one of its tracks');
+  // A frozen track records nothing (a take would be refused): as Live, it can't be armed.
+  if (ui.tracks[lane]?.frozen && !ui.armed.has(lane)) return song.onFrozenEdit(lane);
   if (ui.armed.has(lane)) {
     ui.armed.delete(lane);
     engine.arm(lane, false);
@@ -2464,6 +2480,7 @@ let toastTimer;
 window.addEventListener('ripple:toast', (e) => toast(e.detail));
 function toast(text) {
   const t = $('toast');
+  t.classList.remove('has-action');
   t.textContent = text;
   t.classList.add('show');
   clearTimeout(toastTimer);
@@ -2474,7 +2491,8 @@ window.addEventListener('beforeunload', (e) => { if (song.dirty) e.preventDefaul
 
 // ---- Autosave and recovery (autosave.js) ----
 
-const autosave = new Autosave({ store: typeof indexedDB !== 'undefined' ? idbStore() : memoryStore(), session: M.newId('s'), song });
+// In the desktop app versions are files in the song's own folder (Versions/).
+const autosave = new Autosave({ store: typeof indexedDB !== 'undefined' ? idbStore() : memoryStore(), session: M.newId('s'), song, folder: () => (engine.native ? projectFolder(song.room?.title) : null) });
 holdSession(autosave.session);
 song.onChange(() => autosave.changed());
 // Hidden (another tab, minimised, closing): keep it now, while the page can still write.

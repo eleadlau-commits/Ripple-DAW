@@ -116,10 +116,9 @@ export function tempoMapMessage(tempo) {
   return { points, meters: map.sigs.map((m) => [m.bar, m.beats]), offset };
 }
 
-// A frozen track's recording as a clip the engine plays (song.playedAudioClips).
-export function frozenClip(lane, f) {
-  return { id: `frozen-${lane}`, frozen: true, lane, media: f.media, at: f.at, len: f.len, offset: 0, fadeIn: 0, fadeOut: 0, gain: 1 };
-}
+// A frozen track's recording as a clip the engine plays (song.playedAudioClips): warped by
+// beats under the song's tempo now (core/lite.js frozenClipOf), so it follows tempo changes.
+export const frozenClip = (lane, f, room = null) => L.frozenClipOf(lane, f, room);
 
 export class Song {
   constructor(engine) {
@@ -195,7 +194,8 @@ export class Song {
     const frozen = this.frozenLanes();
     const clips = this.audioClips();
     if (!frozen.size) return clips;
-    return [...clips.filter((c) => !frozen.has(c.lane)), ...[...frozen].map(([lane, f]) => frozenClip(lane, f))];
+    const room = this.room;
+    return [...clips.filter((c) => !frozen.has(c.lane)), ...[...frozen].filter(([, f]) => f.media).map(([lane, f]) => frozenClip(lane, f, room))];
   }
   // The MIDI clips the engine plays (none of a frozen track's).
   playedMidiClips() {
@@ -530,6 +530,9 @@ export class Song {
   // given). `tempo`: another tempo than the song's (a scene's, about to start).
   // `lane`: its track, whose devices its envelopes move.
   async sessionClip(slot, { frame = null, tempo = this.tempo(), lane = null } = {}) {
+    // A frozen track plays its slots' frozen recordings (freeze.js) in their place.
+    const frozenSlot = lane != null && slot?.kind && L.frozenSlotOf(this.frozenLanes().get(lane), slot);
+    if (frozenSlot) return this.sessionClip(frozenSlot, { frame, tempo });
     const bpm = L.bpmAt(L.tempoMap(tempo), (frame ?? this.engine.position?.() ?? 0) / RATE);
     const t = L.slotTiming(slot, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 });
     const len = Math.max(1, Math.round(t.loop * RATE));
@@ -876,12 +879,13 @@ export class Song {
   // The messages that give a fresh desktop engine this song, for an export through it (with
   // the plug-ins): a full sync into a recorder, leaving out what belongs to playing live (the
   // loop, the metronome, recording, inputs). Plug-ins go with their settings as they are now.
-  async offlineMessages({ freezing = null } = {}) {
+  // `world`: another song to render in its place (a frozen slot's, freeze.js).
+  async offlineMessages({ freezing = null, world = null } = {}) {
     await this.sync(); // every sample is in the live engine, which the offline one shares
     await this.keepPluginStates();
     const rec = new MessageRecorder(this.engine);
     const s = Object.assign(Object.create(Object.getPrototypeOf(this)), this, {
-      engine: rec, syncing: null, emit: () => {}, offline: true, freezing,
+      engine: rec, syncing: null, emit: () => {}, offline: true, freezing, ...(world ? { world, numbers: new Map(this.numbers) } : {}),
       placed: new Map(), midiPlaced: new Map(), pluginPlaced: new Map(), pluginErrors: new Map(),
       pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(), monitorPlaced: new Map(), extPlaced: new Map(),
       timingKey: null, timingTempo: null, // the offline engine starts with no tempo
@@ -929,7 +933,10 @@ export class Song {
   // each redraw of everything costs milliseconds. The last step of a glide redraws at once.
   live(label, fn, push, throttle = false) {
     if (!this.liveStep) this.liveStep = { label, state: this.snapshot() };
+    const sources = this.roomId ? L.frozenSources(this.world, this.roomId) : null;
+    const was = sources?.size ? this.snapshot() : null;
     const result = fn(this.world, this.roomId);
+    if (was && this.refuseFrozen(sources, was)) return null;
     this.dirty = true;
     if (throttle) {
       this.liveEmit ||= setTimeout(() => { this.liveEmit = 0; this.emit(); }, LIVE_EMIT_MS);
@@ -1002,13 +1009,29 @@ export class Song {
     return true;
   }
 
+  // A frozen track's clips, slots, instrument and devices can't be edited (Live greys them):
+  // the frozen recording would not follow. If the change just made (from `before`, a
+  // snapshot; `sources`: frozenSources then) edited one, it is taken back and onFrozenEdit
+  // told (the page offers Unfreeze); true when refused. The one place every edit passes.
+  refuseFrozen(sources, before) {
+    if (!sources?.size) return false;
+    const lane = L.frozenEdit(sources, L.frozenSources(this.world, this.roomId));
+    if (lane == null) return false;
+    this.restore(before);
+    this.emit();
+    this.onFrozenEdit?.(lane);
+    return true;
+  }
+
   // Makes a change to the song as one undoable step.
   async change(label, fn) {
     this.settle();
     const before = this.snapshot();
     const tempo = this.roomId ? this.tempo() : null;
+    const sources = this.roomId ? L.frozenSources(this.world, this.roomId) : null;
     const result = fn(this.world, this.roomId);
     if (this.snapshot() === before) return result;
+    if (this.refuseFrozen(sources, before)) return null;
     // While recording, the beats stay where they are (as Live's warped clips do): a tempo
     // change would move the takes against what they were played to.
     if (tempo && this.tempoLocked?.() && L.movesBeats(tempo, this.tempo())) {

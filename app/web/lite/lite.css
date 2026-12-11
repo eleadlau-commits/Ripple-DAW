@@ -83,6 +83,8 @@ button.rec.on { box-shadow: 0 0 14px rgba(255, 77, 94, 0.4); }
 
 .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(20px); background: #1d212b; border: 1px solid #333949; padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity 0.15s, transform 0.15s; pointer-events: none; }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+.toast.has-action { pointer-events: auto; }
+.toast .toast-action { margin-left: 8px; }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 
