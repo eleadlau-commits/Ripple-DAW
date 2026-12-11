@@ -296,6 +296,7 @@ export class MessageRecorder extends NativeLink {
   stretch(...a) { return this.live.stretch(...a); }
   warpRender(...a) { return this.live.warpRender(...a); }
   transients(...a) { return this.live.transients(...a); }
+  autoWarp(...a) { return this.live.autoWarp(...a); }
   bufferOf(...a) { return this.live.bufferOf(...a); }
   async start() {}
 }

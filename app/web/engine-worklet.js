@@ -11,7 +11,9 @@ class RippleEngine extends AudioWorkletProcessor {
     super();
     const { wasm, maxBlock, tracks, clipsPerTrack } = options.processorOptions;
     this.w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
-    this.w.rl_init(maxBlock, tracks, clipsPerTrack);
+    // Room for 4096 frames of delay compensation (ripple-wasm BROWSER_LATENCY): the spectral
+    // devices are 2048 frames late, and the other tracks wait for them.
+    this.w.rl_init(maxBlock, tracks, clipsPerTrack, 4096);
     this.tracks = tracks;
     this.blocks = 0;
     this.imports = []; // samples being copied in, a slice per block

@@ -1202,14 +1202,14 @@ const shot = process.argv[3];
     await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length === 3, warpId, { timeout: 5000 });
     await page.mouse.dblclick(wc.x + 80, wc.y);
     await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length === 4, warpId, { timeout: 5000 });
-    // Its render through the markers is made (renders never hold up the sync, so wait for it):
-    // the drag below then renders only the part that changed.
-    await page.waitForFunction((id) => { const c = ripple.song.audioClips().find((x) => x.id === id); return ripple.song.placed.get(id)?.render === ripple.song.renderKey(c); }, warpId, { timeout: 20000 });
+    // Complex is warped in the engine as it plays (M19): the clip goes with its markers and the
+    // recording's hits, and nothing is rendered.
+    await page.waitForFunction((id) => { const p = ripple.song.placed.get(id); return p?.warp?.mode === 2 && p.warp.points.length >= 4 && p.warp.marks.length > 0; }, warpId, { timeout: 20000 });
     const handle = await page.evaluate(async (id) => {
       const L = await import('/core/lite.js');
       const c = ripple.song.audioClips().find((x) => x.id === id), m = c.warp.markers[2];
       const r = document.getElementById('ink').getBoundingClientRect();
-      return { x: r.left + ripple.view.x(c.at + L.clipOffset(c, m.s) - c.offset), y: r.top + ripple.view.y(c.lane) + 18 + 5, b: m.b, s: m.s, len: c.len };
+      return { x: r.left + ripple.view.x(c.at + L.clipOffset(c, m.s) - c.offset), y: r.top + ripple.view.y(c.lane) + 18 + 5, b: m.b, s: m.s, len: c.len, sent: JSON.stringify(ripple.song.placed.get(id).warp.points) };
     }, warpId);
     await page.mouse.move(handle.x, handle.y);
     await page.mouse.down();
@@ -1220,13 +1220,16 @@ const shot = process.argv[3];
     assert.ok(Math.abs(dragged.m[2].s - handle.s) < 1e-4, 'the marker keeps its place in the recording');
     assert.ok(Math.abs(dragged.len - handle.len) < 1e-3, `outside its neighbours nothing moved: the length holds ${JSON.stringify([dragged, handle])}`);
     assert.ok(dragged.map >= 5, 'the clip plays through its markers');
-    await page.waitForFunction(() => ripple.song.lastRegion && ripple.song.lastRegion.from > 0, null, { timeout: 20000 }).catch(async (e) => {
-      const st = await page.evaluate((id) => ({ last: ripple.song.lastRegion, inflight: [...ripple.song.inflight], ready: [...ripple.song.ready.keys()].map((k) => k.slice(0, 80)), rendering: [...ripple.song.rendering], placed: ripple.song.placed.get(id), pending: ripple.engine.warp?.pending?.() }), warpId);
-      throw new Error(`no partial render: ${JSON.stringify(st)}; ${e.message}`);
-    });
-    const region = await page.evaluate(() => ripple.song.lastRegion);
-    const total = await page.evaluate((id) => Math.round(ripple.song.audioClips().find((x) => x.id === id).length * 48000), warpId);
-    assert.ok(region.to - region.from < total, `only the changed part rendered: ${JSON.stringify(region)} of ${total}`);
+    // The engine has the moved marker at once, with no render made or waited for.
+    await page.waitForFunction(([id, was]) => JSON.stringify(ripple.song.placed.get(id)?.warp?.points) !== was, [warpId, handle.sent], { timeout: 5000 });
+    assert.equal(await page.evaluate((id) => ripple.song.rendering.size + (ripple.song.placed.get(id).render ? 1 : 0), warpId), 0, 'nothing rendered');
+    // Complex Pro transposes, keeping the formants: the Clip device shows Transpose and Formants.
+    await page.evaluate(async (id) => { const L = await import('/core/lite.js'); await ripple.song.change('Warp', (w) => L.setWarp(w, id, { mode: 'complexpro', transpose: 3 })); }, warpId);
+    await page.waitForFunction((id) => { const p = ripple.song.placed.get(id); return p?.warp?.mode === 6 && p.warp.transpose === 3; }, warpId, { timeout: 5000 });
+    await page.waitForSelector('#devices [data-warp-transpose]');
+    assert.equal(await page.evaluate(() => document.querySelector('#devices [data-warp-mode]').dataset.warpMode), 'complexpro');
+    await page.evaluate(async (id) => { const L = await import('/core/lite.js'); await ripple.song.change('Warp', (w) => L.setWarp(w, id, { mode: 'complex', transpose: 0 })); }, warpId);
+    await page.waitForFunction((id) => ripple.song.placed.get(id)?.warp?.mode === 2, warpId, { timeout: 5000 });
     // Keys: Alt+ArrowRight selects the next marker, ArrowLeft nudges it, Delete removes it.
     await page.keyboard.press('Alt+ArrowRight');
     await page.waitForFunction(() => ripple.ui.warpSel?.i === 3);
@@ -2157,7 +2160,8 @@ const shot = process.argv[3];
       assert.ok(held.n > 30 && held.top > 0.05, `the pad sounds: ${JSON.stringify(held)}`);
       assert.ok(held.min > held.top * 0.4, `the pad's meter never drops through the tempo changes: ${JSON.stringify(held)}`);
 
-      // Eight Complex-warped clips of 20 s (distinct tempos, so eight renders) on tracks 1..8.
+      // Eight Complex-warped clips of 20 s (distinct tempos) on tracks 1..8, warped in the engine
+      // as they play (M19): a tempo edit sends nothing new and renders nothing.
       await tp.evaluate(async () => {
         const L = await import('/core/lite.js');
         const M = await import('/core/model.js');
@@ -2176,7 +2180,7 @@ const shot = process.argv[3];
           }
         });
       });
-      await tp.waitForFunction(() => ripple.song.audioClips().length === 8 && ripple.song.rendering.size === 0 && ripple.song.placed.size === 8, null, { timeout: 60000 });
+      await tp.waitForFunction(() => ripple.song.audioClips().length === 8 && ripple.song.placed.size === 8 && [...ripple.song.placed.values()].every((p) => p.warp?.mode === 2), null, { timeout: 60000 });
       const edit = await tp.evaluate(async () => {
         const L = await import('/core/lite.js');
         const long = [];
@@ -2185,6 +2189,7 @@ const shot = process.argv[3];
         ripple.engine.seek(0);
         ripple.engine.play();
         await new Promise((r) => setTimeout(r, 300));
+        const sentBefore = [...ripple.song.placed.values()].map((p) => p.warp);
         const t0 = performance.now();
         const changed = ripple.song.change('Tempo', (w, r) => L.setTempo(w, r, { bpm: 90 }));
         const sync = performance.now() - t0; // the change and the sync it starts, until it returns
@@ -2195,14 +2200,17 @@ const shot = process.argv[3];
         await new Promise((r) => setTimeout(r, 200));
         obs.disconnect();
         ripple.engine.stop();
-        const renders = new Set([...ripple.song.placed.values()].map((p) => p.render));
-        return { sync: Math.round(sync), marked, done: Math.round(done), long, renders: renders.size, workers: ripple.engine.warper().size };
+        const placed = [...ripple.song.placed.values()];
+        const kept = placed.filter((p, i) => p.warp === sentBefore[i]).length;
+        const renders = placed.filter((p) => p.render).length;
+        return { sync: Math.round(sync), marked, done: Math.round(done), long, renders, kept };
       });
-      console.log(`  tempo edit with 8 warped (Complex) clips of 20 s: ${edit.sync} ms on the page, all at the new tempo after ${edit.done} ms (${edit.workers} workers); long tasks: ${JSON.stringify(edit.long)}`);
-      assert.ok(edit.marked >= 1, `the clips are marked while they render: ${JSON.stringify(edit)}`);
+      console.log(`  tempo edit with 8 Complex clips of 20 s warped in the engine: ${edit.sync} ms on the page, all at the new tempo after ${edit.done} ms; long tasks: ${JSON.stringify(edit.long)}`);
+      assert.equal(edit.marked, 0, `nothing waits for a render: ${JSON.stringify(edit)}`);
+      assert.equal(edit.kept, 8, `a tempo change sends none of them again (the engine follows it): ${JSON.stringify(edit)}`);
       assert.ok(edit.sync < 50, `the tempo edit returns at once: ${JSON.stringify(edit)}`);
       assert.ok(Math.max(0, ...edit.long) < 200, `no long task over 200 ms: ${JSON.stringify(edit)}`);
-      assert.equal(edit.renders, 8, 'each clip plays its new render');
+      assert.equal(edit.renders, 0, 'no clip plays a render');
       await tctx.close();
     }
 

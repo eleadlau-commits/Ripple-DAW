@@ -349,6 +349,13 @@ export function clipShape(w, c) {
 export function clipWarp(w, c) {
   const k = c.warp;
   if (!k) return;
+  // Beats and Complex: the recording's hits, and how it sounds (song.js warpOf).
+  if (k.marks?.length) {
+    const mb = new Float64Array(w.memory.buffer, w.rl_points_ptr(k.marks.length), k.marks.length * 2);
+    k.marks.forEach((m, i) => { mb[i * 2] = m; });
+    w.rl_clip_warp_marks();
+  }
+  if (k.envelope != null || k.transpose || k.formants != null) w.rl_clip_warp_sound(k.envelope ?? 1, k.transpose || 0, k.formants ?? 1);
   const pts = k.points || [];
   const buf = ((at) => new Float64Array(w.memory.buffer, at, pts.length * 2))(w.rl_points_ptr(pts.length)) /* the pointer first: it may grow the memory */;
   pts.forEach((p, i) => buf.set(p, i * 2));

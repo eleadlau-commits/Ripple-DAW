@@ -83,20 +83,24 @@ http://localhost:8000/app/web/?demo in Chrome (`?demo` opens the sample song). D
 from Flowstate or audio files onto the tracks.
 
 **Warping:** an audio clip with warp on follows the song's tempo
-(`engine/crates/ripple-engine/src/stretch.rs`), in one of Ableton's warp modes, chosen per clip in
-its Clip device: **Beats** (cut at the transients, each slice at its own speed, with an
-envelope), **Tones** (WSOLA), **Complex** (a phase vocoder with phase locking, fresh at each hit)
-or **Re-Pitch** (varispeed). Tones and Re-Pitch are warped by the engine as they play, from the
-recording placed by beats, so a tempo change, a ramp or a scene's tempo is heard at once with
-nothing rendered again. Beats and Complex are rendered in warp workers side by side, never
-waited for: after a tempo change a clip plays its last render (keeping its beat, marked
-**rendering**) until the new one crossfades in on the next bar line. Dropped files with a clear beat warp on with their detected tempo;
-recordings warp at the tempo they were played to. Transients are found once per recording and
-show as ticks at the top of a clip's waveform when zoomed in. **Warp markers:** double-click the
-waveform (or a transient) to add one, drag its yellow handle to stretch the audio between its
-neighbours (on the grid; Alt: free), Delete removes it; Alt+I adds one at the playhead and
-Alt+←/→ select the next, ←/→ move it. When a marker moves, only the part of the render that
-changed is made again.
+(`engine/crates/ripple-engine/src/stretch.rs`, `pvoc.rs`), in one of Ableton's warp modes, chosen
+per clip in its Clip device: **Beats** (cut at the transients, each slice at its own speed, with
+an envelope), **Tones** (WSOLA), **Complex** (a phase vocoder with identity phase locking; every
+frame over an attack is taken one to one, so hits stay whole), **Complex Pro** (Complex that
+keeps the formants when transposed) or **Re-Pitch** (varispeed). Beats, Complex and Complex Pro
+transpose (Transpose, ±48 semitones; Complex Pro's Formants knob says how much of the voice's
+spectral envelope stays put). Every mode is warped by the engine as it plays, from the recording
+placed by beats, with its state made with the clip (no allocation on the audio thread), so a
+tempo change, a drag, a ramp or a scene's tempo is taken in the block it arrives in, with nothing
+rendered again; 64 Complex clips take about 37% of one core here, Beats about 3%. Exports
+render Beats and Complex in warp workers side by side. Dropped files with a clear beat warp on
+with their detected tempo, and long ones (30 s and more) also get a warp marker on every bar
+where their beats really are (auto-warp: beat tracking by dynamic programming); recordings warp
+at the tempo they were played to. Transients are found once per recording and show as ticks at
+the top of a clip's waveform when zoomed in. **Warp markers:** double-click the waveform (or a
+transient) to add one, drag its yellow handle to stretch the audio between its neighbours (on
+the grid; Alt: free), Delete removes it; Alt+I adds one at the playhead and Alt+←/→ select the
+next, ←/→ move it.
 
 **Tempo map:** Alt+T (or **Tempo** above the track heads) shows the tempo lane. Double-click it
 for a tempo change, drag a change up and down (Shift: finer) and along the beats, double-click it

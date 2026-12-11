@@ -68,9 +68,11 @@
 //   track        plugins?: [{ slot, path, cid, name, instrument, state }] VST3 plug-ins (desktop
 //                app): slot -1 plays the notes in place of the synth, 0..3 are effects in order;
 //                state is the plug-in's own settings, base64
-//   memo item    warp: { on, bpm, mode?, envelope?, markers? } follows the song's tempo,
-//                recorded at `bpm`; mode 'beats' | 'tones' | 'complex' | 'repitch' (absent:
-//                tones, as songs from before had it); envelope 0..100 (Beats); markers
+//   memo item    warp: { on, bpm, mode?, envelope?, transpose?, formants?, markers? } follows
+//                the song's tempo, recorded at `bpm`; mode 'beats' | 'tones' | 'complex' |
+//                'repitch' | 'complexpro' (absent: tones, as songs from before had it);
+//                envelope 0..100 (Beats); transpose semitones (Beats, Complex, Complex Pro);
+//                formants 0..100 (Complex Pro, absent 100); markers
 //                [{ s, b }]: warp markers, the recording's second s pinned to beat b of it.
 //                trim stays in the recording's own seconds
 //   memo item    trim: { start, end } (seconds into the take), fade: { in, out } (seconds), gain
@@ -2502,12 +2504,14 @@ export function moveDevice(world, roomId, lane, idOrKind, index) {
 
 // ---- Warping: warp markers, modes and the clip's time map ----
 
-export const WARP_MODES = ['beats', 'tones', 'complex', 'repitch'];
+export const WARP_MODES = ['beats', 'tones', 'complex', 'repitch', 'complexpro'];
 const r5 = (x) => Math.round(x * 1e5) / 1e5;
 
 // A recording's warp: on, the tempo it was played at (bpm), its mode (Ableton's: Beats,
 // Tones, Complex, Re-Pitch; songs from before modes were rendered as Tones), Beats' envelope
-// (0..100, 100: each slice rings to its end) and its warp markers [{ s, b }]: source second s
+// (0..100, 100: each slice rings to its end), its transposition (semitones, -48..48, to the
+// hundredth: Beats, Complex and Complex Pro), the formants Complex Pro keeps (0..100) and its
+// warp markers [{ s, b }]: source second s
 // is pinned to beat b (counted from the recording's start). Between markers the audio
 // stretches; outside them it plays at `bpm`.
 export function warpOf(item) {
@@ -2523,6 +2527,9 @@ export function warpOf(item) {
   const out = { on: !!w.on, bpm: clamp(num(w.bpm, 120), 20, 999) };
   if (WARP_MODES.includes(w.mode)) out.mode = w.mode;
   if (w.envelope != null) out.envelope = clamp(Math.round(num(w.envelope, 100)), 0, 100);
+  const tr = Math.round(clamp(num(w.transpose, 0), -48, 48) * 100) / 100;
+  if (tr) out.transpose = tr;
+  if (w.formants != null) out.formants = clamp(Math.round(num(w.formants, 100)), 0, 100);
   if (kept.length) out.markers = kept;
   return out;
 }

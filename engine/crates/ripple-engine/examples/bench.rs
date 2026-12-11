@@ -12,6 +12,12 @@ fn main() {
     // `-- multicore`: only the worker pool's rows.
     let only_round2 = std::env::args().nth(1).as_deref() == Some("round2");
     let only_multicore = std::env::args().nth(1).as_deref() == Some("multicore");
+    // `-- warp`: only the warped clips' rows and the browser's delay compensation (M19).
+    if std::env::args().nth(1).as_deref() == Some("warp") {
+        warp();
+        browser_latency();
+        return;
+    }
     multicore();
     if only_multicore {
         return;
@@ -234,6 +240,8 @@ fn main() {
             Some(ripple_engine::stretch::Mode::Repitch),
         ));
     }
+    warp_spectral();
+    browser_latency();
     // Racks of chains (M18), last, so the rows before compare with earlier runs as they were.
     println!("instrument tracks, an 8-note chord on the synth: plain, then through an Instrument Rack of 8 chains split by key (a synth in each), then with an EQ in each chain:");
     for &block in &[32, 128] {
@@ -360,6 +368,103 @@ fn round3() {
         for block in [32, 128] {
             let auto = Some((index, from, to));
             print(bench::run_device_auto(64, block, 1000, *code, effect, auto));
+        }
+    }
+}
+
+/// The warped rows as the main run has them, then Complex, Complex Pro and Beats.
+fn warp() {
+    println!("warped tracks (a recording at 100 bpm in a song near 120, the tempo moving every 50 blocks): a render played plainly, then warped in the engine as it plays, Tones, then Re-Pitch:");
+    for &block in &[64, 128] {
+        print(bench::run_warped(64, block, 2000, None));
+        print(bench::run_warped(
+            64,
+            block,
+            2000,
+            Some(ripple_engine::stretch::Mode::Tones),
+        ));
+        print(bench::run_warped(
+            64,
+            block,
+            2000,
+            Some(ripple_engine::stretch::Mode::Repitch),
+        ));
+    }
+    warp_spectral();
+}
+
+/// 64 tracks warped in the engine as they play (M19): Complex, Complex Pro and Beats.
+fn warp_spectral() {
+    use ripple_engine::stretch::Mode;
+    println!("the same warped tracks, warped in the engine as they play: Complex, Complex Pro, then Beats:");
+    for &block in &[64, 128] {
+        for mode in [Mode::Complex, Mode::ComplexPro, Mode::Beats] {
+            print(bench::run_warped(64, block, 2000, Some(mode)));
+        }
+    }
+}
+
+/// What the browser's room for delay compensation costs (M19: `ripple-wasm` keeps 4096
+/// frames): 64 tracks of clips with EQ and a send, no track late, with no room and then with
+/// 4096 frames of it (each track's delay lines copy every block into their history).
+fn browser_latency() {
+    use ripple_engine::{new, Clip, Command, Config, Sample};
+    use std::sync::Arc;
+    println!("64 tracks of clips, as the browser makes its engine: no room for delay compensation, then 4096 frames of it:");
+    for &block in &[128usize] {
+        for room in [0usize, 4096] {
+            let (mut engine, mut ctl) = new(Config {
+                max_block: block,
+                tracks: 64,
+                clips_per_track: 1,
+                queue: 1024,
+                record_buffer: 4096,
+                max_latency: room,
+                returns: ripple_engine::RETURNS,
+                voices: 16,
+                workers: 0,
+            });
+            let frames = 48_000 * 10;
+            let mut x = 0x2545_f491u32;
+            let mut noise = || {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x as f32 / u32::MAX as f32) * 0.4 - 0.2
+            };
+            let sample = Arc::new(Sample::new(
+                (0..frames).map(|_| noise()).collect(),
+                (0..frames).map(|_| noise()).collect(),
+            ));
+            for t in 0..64 {
+                ctl.send(Command::AddClip {
+                    track: t,
+                    clip: Clip::whole(1, 0, sample.clone()),
+                })
+                .unwrap();
+            }
+            ctl.send(Command::Play).unwrap();
+            let (mut l, mut r) = (vec![0.0; block], vec![0.0; block]);
+            for _ in 0..50 {
+                engine.process(&mut l, &mut r);
+            }
+            let (mut total, mut worst) = (0.0f64, 0.0f64);
+            let blocks = 2000;
+            for _ in 0..blocks {
+                let t0 = std::time::Instant::now();
+                engine.process(&mut l, &mut r);
+                let us = t0.elapsed().as_secs_f64() * 1e6;
+                total += us;
+                worst = worst.max(us);
+            }
+            std::hint::black_box(l[0]);
+            print(bench::Report {
+                tracks: 64,
+                block,
+                mean_us: total / blocks as f64,
+                worst_us: worst,
+                budget_us: block as f64 / 48_000.0 * 1e6,
+            });
         }
     }
 }

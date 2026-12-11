@@ -187,17 +187,22 @@ pub enum Mode {
     Tones,
     /// A phase vocoder with phase locking: whole mixes, chords, pads.
     Complex,
+    /// Complex that keeps the spectral envelope in place when transposed: voices keep their
+    /// formants.
+    ComplexPro,
     /// Varispeed: the pitch follows the speed, like a tape.
     Repitch,
 }
 
 impl Mode {
-    /// 0 Beats, 1 Tones, 2 Complex, 3 Re-Pitch (the codes across the wasm boundary).
+    /// 0 Beats, 1 Tones, 2 Complex, 3 Re-Pitch, 6 Complex Pro (the codes across the wasm
+    /// boundary; 4 and 5 are a render's).
     pub fn from_index(i: u32) -> Self {
         match i {
             0 => Mode::Beats,
             1 => Mode::Tones,
             3 => Mode::Repitch,
+            6 => Mode::ComplexPro,
             _ => Mode::Complex,
         }
     }
@@ -269,6 +274,60 @@ impl WarpMap {
     }
 }
 
+/// How a warped clip sounds besides its timing: Beats' envelope (0..1: 1 lets each piece ring to
+/// its end, lower fades each one out over its slot), the transposition as a ratio (Beats,
+/// Complex, Complex Pro; 1: none), and how much of the spectral envelope stays put when
+/// transposed (Complex Pro, 0..1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sound {
+    pub envelope: f32,
+    pub ratio: f32,
+    pub formants: f32,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self {
+            envelope: 1.0,
+            ratio: 1.0,
+            formants: 1.0,
+        }
+    }
+}
+
+impl Sound {
+    /// Transposed by `semitones` (clamped to ±48), keeping `formants` (0..1) of the envelope.
+    pub fn transposed(envelope: f32, semitones: f32, formants: f32) -> Self {
+        let st = if semitones.is_finite() {
+            semitones.clamp(-48.0, 48.0)
+        } else {
+            0.0
+        };
+        Self {
+            envelope: if envelope.is_finite() {
+                envelope.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+            ratio: crate::pvoc::semitone_ratio(st),
+            formants: if formants.is_finite() {
+                formants.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        }
+    }
+
+    /// The formants kept in `mode` (only Complex Pro keeps any).
+    fn formants_in(&self, mode: Mode) -> f32 {
+        if mode == Mode::ComplexPro {
+            self.formants
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Renders output frames `from..to` of a warped clip: what `map` says each plays, in `mode`.
 /// `marks`: source frames where the hits are (Beats cuts there; Complex starts its phases afresh
 /// there, so attacks stay sharp). `envelope` (0..1, Beats only): 1 lets each piece ring to its
@@ -284,6 +343,25 @@ pub fn render(
     marks: &[f64],
     envelope: f32,
 ) -> (Vec<f32>, Vec<f32>) {
+    let sound = Sound {
+        envelope,
+        ..Sound::default()
+    };
+    render_sound(left, right, map, mode, from, to, marks, sound)
+}
+
+/// [`render`] with a transposition and formants ([`Sound`]).
+#[allow(clippy::too_many_arguments)]
+pub fn render_sound(
+    left: &[f32],
+    right: &[f32],
+    map: &WarpMap,
+    mode: Mode,
+    from: usize,
+    to: usize,
+    marks: &[f64],
+    sound: Sound,
+) -> (Vec<f32>, Vec<f32>) {
     let len = left.len().min(right.len());
     let (left, right) = (&left[..len], &right[..len]);
     if to <= from || len == 0 {
@@ -295,8 +373,30 @@ pub fn render(
     match mode {
         Mode::Repitch => repitch(left, right, map, from, to),
         Mode::Tones => wsola(left, right, map, from, to),
-        Mode::Complex => vocoder(left, right, map, from, to, marks),
-        Mode::Beats => slices(left, right, map, from, to, marks, envelope),
+        Mode::Complex | Mode::ComplexPro => {
+            let mut sorted = marks.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            vocoder(
+                left,
+                right,
+                map,
+                from,
+                to,
+                &sorted,
+                sound.ratio,
+                sound.formants_in(mode),
+            )
+        }
+        Mode::Beats => slices(
+            left,
+            right,
+            map,
+            from,
+            to,
+            marks,
+            sound.envelope,
+            sound.ratio,
+        ),
     }
 }
 
@@ -407,75 +507,11 @@ fn finish(
     (l[skip..skip + n].to_vec(), r[skip..skip + n].to_vec())
 }
 
-/// An FFT of one power-of-two length with its tables made once.
-struct Fft {
-    n: usize,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
-    rev: Vec<u32>,
-}
-
-impl Fft {
-    fn new(n: usize) -> Self {
-        let bits = n.trailing_zeros();
-        let rev = (0..n as u32)
-            .map(|i| i.reverse_bits() >> (32 - bits))
-            .collect();
-        let (cos, sin) = (0..n / 2)
-            .map(|k| {
-                let a = -std::f64::consts::TAU * k as f64 / n as f64;
-                (a.cos() as f32, a.sin() as f32)
-            })
-            .unzip();
-        Self { n, cos, sin, rev }
-    }
-
-    /// In place, forward (e^-i).
-    fn run(&self, re: &mut [f32], im: &mut [f32]) {
-        let n = self.n;
-        for (i, &j) in self.rev.iter().enumerate() {
-            let j = j as usize;
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-        let mut len = 2;
-        while len <= n {
-            let half = len / 2;
-            let step = n / len;
-            for start in (0..n).step_by(len) {
-                for k in 0..half {
-                    let (wr, wi) = (self.cos[k * step], self.sin[k * step]);
-                    let (a, b) = (start + k, start + k + half);
-                    let xr = re[b] * wr - im[b] * wi;
-                    let xi = re[b] * wi + im[b] * wr;
-                    re[b] = re[a] - xr;
-                    im[b] = im[a] - xi;
-                    re[a] += xr;
-                    im[a] += xi;
-                }
-            }
-            len <<= 1;
-        }
-    }
-}
-
-/// An angle brought into -π..π.
-#[inline]
-fn wrap(a: f32) -> f32 {
-    use std::f32::consts::{PI, TAU};
-    a - TAU * ((a + PI) / TAU).floor()
-}
-
-/// The phase vocoder's window, its hop out, and the small hop its frequencies are measured over.
-const PN: usize = 4096;
-const PH: usize = 1024;
-const PD: usize = 256;
-
-/// A phase vocoder following a map, with identity phase locking (each peak's bins keep their
-/// phases relative to it, so chords and voices stay whole) and a fresh start at each hit. The
-/// phases come from the mid; left and right keep their own differences from it.
+/// A phase vocoder following a map ([`crate::pvoc`]: identity phase locking, a fresh start at
+/// each hit, transposed by `ratio`, keeping `formants` of the spectral envelope). `marks`
+/// sorted. The same frames, from the same places, as [`crate::pvoc::LiveVoc`] makes from a
+/// clip's start.
+#[allow(clippy::too_many_arguments)]
 fn vocoder(
     left: &[f32],
     right: &[f32],
@@ -483,30 +519,16 @@ fn vocoder(
     from: usize,
     to: usize,
     marks: &[f64],
+    ratio: f32,
+    formants: f32,
 ) -> (Vec<f32>, Vec<f32>) {
-    use std::f32::consts::TAU;
+    use crate::pvoc::{Pvoc, PH, PN};
     let n = to - from;
     let lead = PN - PH;
     let start = from as isize - lead as isize;
     let size = n + lead + PN;
-    let win = hann(PN);
-    let fft = Fft::new(PN);
-    let bins = PN / 2 + 1;
-    let at = |x: &[f32], i: isize| -> f32 {
-        if i < 0 || i as usize >= x.len() {
-            0.0
-        } else {
-            x[i as usize]
-        }
-    };
+    let mut pv = Pvoc::new();
     let (mut ol, mut or, mut norm) = (vec![0.0f32; size], vec![0.0f32; size], vec![0.0f32; size]);
-    let (mut are, mut aim) = (vec![0.0f32; PN], vec![0.0f32; PN]);
-    let (mut bre, mut bim) = (vec![0.0f32; PN], vec![0.0f32; PN]);
-    let mut psi = vec![0.0f32; bins];
-    let mut mag = vec![0.0f32; bins];
-    let mut phi = vec![0.0f32; bins];
-    let mut omega = vec![0.0f32; bins];
-    let mut peaks: Vec<usize> = Vec::with_capacity(bins / 2);
     let mut prev_c: Option<f64> = None;
     let mut m = 0usize;
     loop {
@@ -515,95 +537,20 @@ fn vocoder(
             break;
         }
         let c = map.src_at(p as f64 + (PN / 2) as f64);
-        let a = (c - (PN / 2) as f64).round() as isize;
-        // The mid at a and PD earlier, as one complex FFT; left and right at a, as another.
-        for j in 0..PN {
-            let w = win[j];
-            let i = a + j as isize;
-            are[j] = w * (at(left, i) + at(right, i));
-            aim[j] = w * (at(left, i - PD as isize) + at(right, i - PD as isize));
-            bre[j] = w * at(left, i);
-            bim[j] = w * at(right, i);
-        }
-        fft.run(&mut are, &mut aim);
-        fft.run(&mut bre, &mut bim);
-        let reset = match prev_c {
-            None => true,
-            Some(pc) => c - pc > PN as f64 || c < pc || marks.iter().any(|&t| t > pc && t <= c),
+        let (a, reset) = match crate::pvoc::anchored(p as f64, c, marks, |m| map.out_at(m)) {
+            Some(a) => (a, true),
+            None => (
+                (c - (PN / 2) as f64).round() as isize,
+                crate::pvoc::resets(prev_c, c, marks),
+            ),
         };
-        for k in 0..bins {
-            let nk = (PN - k) % PN;
-            // Two real signals' spectra out of one: X = (Z[k] + conj Z[-k]) / 2, Y = (Z[k] - conj Z[-k]) / 2i.
-            let (xr, xi) = (0.5 * (are[k] + are[nk]), 0.5 * (aim[k] - aim[nk]));
-            let (yr, yi) = (0.5 * (aim[k] + aim[nk]), -0.5 * (are[k] - are[nk]));
-            mag[k] = (xr * xr + xi * xi).sqrt();
-            phi[k] = xi.atan2(xr);
-            let before = yi.atan2(yr);
-            let wk = TAU * k as f32 / PN as f32;
-            omega[k] = wk + wrap(phi[k] - before - wk * PD as f32) / PD as f32;
-        }
-        if reset {
-            psi.copy_from_slice(&phi);
-        } else {
-            peaks.clear();
-            let floor = mag.iter().fold(0.0f32, |m, &x| m.max(x)) * 1e-5;
-            for k in 0..bins {
-                let lo = k.saturating_sub(2);
-                let hi = (k + 2).min(bins - 1);
-                if mag[k] > floor
-                    && (lo..=hi).all(|j| j == k || mag[j] < mag[k] || (mag[j] == mag[k] && j > k))
-                {
-                    peaks.push(k);
-                }
-            }
-            if peaks.is_empty() {
-                for k in 0..bins {
-                    psi[k] = wrap(psi[k] + omega[k] * PH as f32);
-                }
-            } else {
-                let mut lo = 0;
-                for (i, &pk) in peaks.iter().enumerate() {
-                    let hi = match peaks.get(i + 1) {
-                        Some(&next) => (pk + next) / 2 + 1,
-                        None => bins,
-                    };
-                    let pp = wrap(psi[pk] + omega[pk] * PH as f32);
-                    for k in lo..hi {
-                        psi[k] = wrap(pp + phi[k] - phi[pk]);
-                    }
-                    lo = hi;
-                }
-            }
-        }
-        // Turn left and right by the mid's change of phase, then back to time (both at once).
-        for k in 0..bins {
-            let nk = (PN - k) % PN;
-            let (lr, li) = (0.5 * (bre[k] + bre[nk]), 0.5 * (bim[k] - bim[nk]));
-            let (rr, ri) = (0.5 * (bim[k] + bim[nk]), -0.5 * (bre[k] - bre[nk]));
-            let d = psi[k] - phi[k];
-            let (dc, ds) = (d.cos(), d.sin());
-            let (lr, li) = (lr * dc - li * ds, lr * ds + li * dc);
-            let (rr, ri) = (rr * dc - ri * ds, rr * ds + ri * dc);
-            // Z = L + iR, and its mirror for negative frequencies: conj(L) + i conj(R).
-            are[k] = lr - ri;
-            aim[k] = li + rr;
-            if k != 0 && k != PN / 2 {
-                are[nk] = lr + ri;
-                aim[nk] = -li + rr;
-            }
-        }
-        // The inverse by the forward transform: ifft(Z) = conj(fft(conj Z)) / N.
-        for v in aim.iter_mut() {
-            *v = -*v;
-        }
-        fft.run(&mut are, &mut aim);
+        pv.frame(left, right, a, reset, ratio, formants);
         let o = (p - start) as usize;
-        let scale = 1.0 / PN as f32;
+        let win = pv.window();
         for j in 0..PN {
-            let w = win[j];
-            ol[o + j] += are[j] * scale * w;
-            or[o + j] -= aim[j] * scale * w;
-            norm[o + j] += w * w;
+            ol[o + j] += pv.left[j];
+            or[o + j] += pv.right[j];
+            norm[o + j] += win[j] * win[j];
         }
         prev_c = Some(c);
         m += 1;
@@ -613,6 +560,7 @@ fn vocoder(
 
 /// Beats: the recording cut at `marks`, each piece played at its own speed from where the map
 /// puts its start, stopping at its own end or where the next one starts.
+#[allow(clippy::too_many_arguments)]
 fn slices(
     left: &[f32],
     right: &[f32],
@@ -621,9 +569,15 @@ fn slices(
     to: usize,
     marks: &[f64],
     envelope: f32,
+    ratio: f32,
 ) -> (Vec<f32>, Vec<f32>) {
     let n = to - from;
     let len = left.len();
+    let ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        1.0
+    };
     let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
     let mut cuts: Vec<usize> = marks
         .iter()
@@ -634,9 +588,6 @@ fn slices(
     cuts.sort_unstable();
     cuts.dedup();
     let envelope = envelope.clamp(0.0, 1.0);
-    /// The fades where a piece stops (3 ms) and starts (a third of a millisecond).
-    const OUT: f32 = 144.0;
-    const IN: f32 = 16.0;
     for (i, &s0) in cuts.iter().enumerate() {
         let s1 = cuts.get(i + 1).copied().unwrap_or(len);
         let o0 = map.out_at(s0 as f64).round();
@@ -645,28 +596,64 @@ fn slices(
             continue;
         }
         let slot = (o1 - o0) as f32;
-        let play = slot.min((s1 - s0) as f32);
-        let fade = OUT.min(play * 0.5).max(1.0);
+        let play = slice_play(slot, (s1 - s0) as f32, ratio);
         let lo = (o0 as isize).max(from as isize) as usize;
         let hi = ((o0 + play as f64) as usize).min(to);
         for o in lo..hi {
             let d = (o as f64 - o0) as f32;
-            let s = s0 + d as usize;
-            if s >= len {
+            let Some((s, g)) = slice_at(s0 as f64, d, slot, play, envelope, ratio, len) else {
                 break;
-            }
-            let mut g = 1.0 - (1.0 - envelope) * d / slot;
-            if play - d < fade {
-                g *= (play - d) / fade;
-            }
-            if s0 > 0 && d < IN {
-                g *= (d + 1.0) / IN;
-            }
-            l[o - from] += left[s] * g;
-            r[o - from] += right[s] * g;
+            };
+            let (a, b) = if ratio == 1.0 {
+                (left[s as usize], right[s as usize])
+            } else {
+                (cubic(left, s), cubic(right, s))
+            };
+            l[o - from] += a * g;
+            r[o - from] += b * g;
         }
     }
     (l, r)
+}
+
+/// How long a Beats piece plays: its slot (to where the next one starts) or its own length at
+/// its speed (`ratio`: transposed), whichever is shorter.
+pub fn slice_play(slot: f32, source_len: f32, ratio: f32) -> f32 {
+    slot.min(source_len / ratio)
+}
+
+/// A Beats piece `d` frames after it starts (at source frame `s0`): the source frame it plays
+/// and its gain (the envelope over its `slot`, a 3 ms fade where it stops after `play` frames,
+/// a third of a millisecond's fade in unless it is the recording's start), or `None` past the
+/// recording's end (`len`).
+pub fn slice_at(
+    s0: f64,
+    d: f32,
+    slot: f32,
+    play: f32,
+    envelope: f32,
+    ratio: f32,
+    len: usize,
+) -> Option<(f64, f32)> {
+    const OUT: f32 = 144.0;
+    const IN: f32 = 16.0;
+    let s = if ratio == 1.0 {
+        s0 + d as f64
+    } else {
+        s0 + d as f64 * ratio as f64
+    };
+    if s >= len as f64 {
+        return None;
+    }
+    let fade = OUT.min(play * 0.5).max(1.0);
+    let mut g = 1.0 - (1.0 - envelope) * d / slot;
+    if play - d < fade {
+        g *= (play - d) / fade;
+    }
+    if s0 > 0.0 && d < IN {
+        g *= (d + 1.0) / IN;
+    }
+    Some((s, g))
 }
 
 /// Where the hits are in a recording, in frames: peaks of spectral flux (how much louder each
@@ -681,7 +668,7 @@ pub fn transients(left: &[f32], right: &[f32]) -> Vec<u32> {
     }
     let mono: Vec<f32> = (0..len).map(|i| 0.5 * (left[i] + right[i])).collect();
     let win = hann(TN);
-    let fft = Fft::new(TN);
+    let fft = crate::convolution::Fft::new(TN);
     let bins = TN / 2;
     let (mut re, mut im) = (vec![0.0f32; TN], vec![0.0f32; TN]);
     let mut last = vec![0.0f32; bins];
@@ -704,7 +691,7 @@ pub fn transients(left: &[f32], right: &[f32]) -> Vec<u32> {
             e += x * x;
         }
         level[f] = e / TN as f32;
-        fft.run(&mut re, &mut im);
+        fft.forward(&mut re, &mut im);
         let mut sf = 0.0f32;
         for k in 1..bins {
             let m = (1.0 + 1000.0 * (re[k] * re[k] + im[k] * im[k]).sqrt()).ln();
@@ -770,12 +757,24 @@ pub fn transients(left: &[f32], right: &[f32]) -> Vec<u32> {
 
 // ---- Warping in real time ----
 //
-// Tones (WSOLA) and Re-Pitch run in the engine as the clip plays, from the recording itself:
-// the clip is placed by beats, and each window's place in the recording is worked out from the
-// tempo playing now, so a tempo change (or a scene's, or a ramp) is heard at once, with nothing
-// rendered again. The WSOLA here is the offline one ([`render`]) taken a window at a time: from
-// a clip's start it gives the same windows, from the same places, so it sounds the same.
-// Everything it keeps is made with the clip, on the control side.
+// Every mode runs in the engine as the clip plays, from the recording itself: the clip is
+// placed by beats, and each window's (or frame's, or piece's) place in the recording is worked
+// out from the tempo playing now, so a tempo change (or a scene's, or a ramp) is heard at once,
+// with nothing rendered again. Tones is the offline WSOLA ([`render`]) taken a window at a
+// time; Complex and Complex Pro the offline phase vocoder ([`crate::pvoc::LiveVoc`]) a frame at
+// a time; Beats the offline slicer worked out a run of frames at a time; Re-Pitch reads the
+// recording straight. Everything they keep is made with the clip, on the control side.
+
+/// What a clip warped as it plays keeps from block to block.
+#[derive(Debug)]
+enum Run {
+    /// A render: nothing.
+    None,
+    Repitch,
+    Tones(Box<Live>),
+    Complex(Box<crate::pvoc::LiveVoc>),
+    Beats,
+}
 
 /// How a warped clip is played: from the page's render, or warped here as it plays.
 #[derive(Debug)]
@@ -788,8 +787,11 @@ pub struct ClipWarp {
     /// Where the clip plays on the song, in beats.
     from_beat: f64,
     to_beat: f64,
-    /// Tones' windows (none for Re-Pitch, or for a render).
-    live: Option<Box<Live>>,
+    run: Run,
+    /// The hits, sorted source frames (Complex starts its phases afresh there); for Beats the
+    /// cuts, from 0.
+    marks: Vec<f64>,
+    sound: Sound,
     /// Re-Pitch: where the source was at the frame the last block ended on.
     last: Option<(u64, f64)>,
     /// A render taking the place of the clip's last one: they crossfade on the next bar line.
@@ -797,7 +799,7 @@ pub struct ClipWarp {
 }
 
 impl ClipWarp {
-    /// A clip the page rendered (Beats, Complex): its audio is right for the tempo it was made
+    /// A clip the page rendered (an export's): its audio is right for the tempo it was made
     /// at. When the tempo changes it moves with its beat (the part under the playhead carries
     /// on where it was, so it doesn't jump) until the page's new render takes its place.
     pub fn rendered() -> Self {
@@ -807,7 +809,9 @@ impl ClipWarp {
             map: WarpMap::new(&[]),
             from_beat: 0.0,
             to_beat: 0.0,
-            live: None,
+            run: Run::None,
+            marks: Vec::new(),
+            sound: Sound::default(),
             last: None,
             swap: false,
         }
@@ -825,10 +829,10 @@ impl ClipWarp {
         self.swap
     }
 
-    /// A clip warped as it plays from its recording (the clip's sample), in `mode` (Tones or
-    /// Re-Pitch; anything else is played as Tones). `points`: (beats from `beat0`, frame of the
-    /// recording), both increasing, as the warp markers put them. It plays from beat
-    /// `from_beat` to `to_beat` of the song. Allocates: make it on the control side.
+    /// A clip warped as it plays from its recording (the clip's sample), in `mode`. `points`:
+    /// (beats from `beat0`, frame of the recording), both increasing, as the warp markers put
+    /// them. It plays from beat `from_beat` to `to_beat` of the song. Beats cuts at the hits
+    /// ([`ClipWarp::with_marks`]). Allocates: make it on the control side.
     pub fn live(
         mode: Mode,
         beat0: f64,
@@ -836,21 +840,61 @@ impl ClipWarp {
         from_beat: f64,
         to_beat: f64,
     ) -> Self {
-        let mode = if mode == Mode::Repitch {
-            Mode::Repitch
-        } else {
-            Mode::Tones
+        let run = match mode {
+            Mode::Repitch => Run::Repitch,
+            Mode::Tones => Run::Tones(Box::new(Live::new())),
+            Mode::Complex | Mode::ComplexPro => Run::Complex(Box::default()),
+            Mode::Beats => Run::Beats,
         };
-        Self {
+        let mut w = Self {
             mode,
             beat0,
             map: WarpMap::new(points),
             from_beat,
             to_beat: to_beat.max(from_beat),
-            live: (mode == Mode::Tones).then(|| Box::new(Live::new())),
+            run,
+            marks: Vec::new(),
+            sound: Sound::default(),
             last: None,
             swap: false,
+        };
+        w.set_marks(&[]);
+        w
+    }
+
+    /// With the hits at these source frames: Beats cuts there, Complex starts its phases
+    /// afresh there. Allocates.
+    pub fn with_marks(mut self, marks: &[f64]) -> Self {
+        self.set_marks(marks);
+        self
+    }
+
+    fn set_marks(&mut self, marks: &[f64]) {
+        let mut m: Vec<f64> = marks
+            .iter()
+            .copied()
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .map(|t| {
+                if self.mode == Mode::Beats {
+                    t.round()
+                } else {
+                    t
+                }
+            })
+            .collect();
+        if self.mode == Mode::Beats {
+            m.push(0.0);
         }
+        m.sort_by(f64::total_cmp);
+        m.dedup();
+        self.marks = m;
+    }
+
+    /// With Beats' envelope, a transposition (Beats, Complex, Complex Pro) and the formants
+    /// Complex Pro keeps ([`Sound`]).
+    pub fn with_sound(mut self, sound: Sound) -> Self {
+        self.sound = sound;
+        self
     }
 
     /// Whether it is warped here as it plays (else it is a render).
@@ -865,8 +909,10 @@ impl ClipWarp {
     /// The playhead moved by `delta` frames keeping its beat (a tempo change): what it is
     /// playing carries on without a break.
     pub(crate) fn shift(&mut self, delta: i64) {
-        if let Some(live) = &mut self.live {
-            live.shift(delta);
+        match &mut self.run {
+            Run::Tones(live) => live.shift(delta),
+            Run::Complex(voc) => voc.shift(delta),
+            _ => {}
         }
         if let Some((at, s)) = self.last {
             self.last = Some(((at as i64 + delta).max(0) as u64, s));
@@ -911,15 +957,34 @@ impl ClipWarp {
             let k = ((b - t) as usize).min(CHUNK);
             let [bl, br] = &mut buf;
             let (bl, br) = (&mut bl[..k], &mut br[..k]);
-            match &mut self.live {
-                Some(live) => {
-                    let map = &self.map;
-                    let beat0 = self.beat0;
+            let map = &self.map;
+            let beat0 = self.beat0;
+            match &mut self.run {
+                Run::Tones(live) => {
                     live.fill(t as i64, grid0, &src.left, &src.right, bl, br, |f| {
                         map.src_at(tl.beat_at(f) - beat0)
                     });
                 }
-                None => {
+                Run::Complex(voc) => {
+                    let formants = self.sound.formants_in(self.mode);
+                    voc.fill(
+                        t as i64,
+                        grid0 + stagger(clip.id),
+                        &src.left,
+                        &src.right,
+                        bl,
+                        br,
+                        |f| map.src_at(tl.beat_at(f) - beat0),
+                        |s| tl.frame_at(beat0 + map.out_at(s)),
+                        &self.marks,
+                        self.sound.ratio,
+                        formants,
+                    );
+                }
+                Run::Beats => {
+                    beats_run(map, beat0, &self.marks, self.sound, tl, t, src, bl, br);
+                }
+                Run::Repitch | Run::None => {
                     // Re-Pitch: the source position, straight across each run of frames.
                     let s0 = match self.last {
                         Some((at, s)) if at == t => s,
@@ -934,6 +999,83 @@ impl ClipWarp {
             t += k as u64;
         }
         true
+    }
+}
+
+/// How far a Complex clip's hop grid is moved along from its recording's start, by its clip
+/// number: so clips that start together (stems) make their frames in different blocks, and no
+/// block pays for all of them.
+pub fn stagger(id: u32) -> i64 {
+    ((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as i64 % crate::pvoc::PH as i64
+}
+
+/// Beats over a run of frames from timeline frame `t`: each frame plays the piece whose cut
+/// the map has passed (`cuts`, sorted, from 0), from where its start falls on the timeline, at
+/// its own speed, as [`render`]'s slicer does.
+#[allow(clippy::too_many_arguments)]
+fn beats_run(
+    map: &WarpMap,
+    beat0: f64,
+    cuts: &[f64],
+    sound: Sound,
+    tl: &Timeline,
+    t: u64,
+    src: &crate::Sample,
+    ol: &mut [f32],
+    or: &mut [f32],
+) {
+    let k = ol.len().min(or.len());
+    ol.fill(0.0);
+    or.fill(0.0);
+    let len = src.left.len().min(src.right.len());
+    if cuts.is_empty() || len == 0 {
+        return;
+    }
+    let envelope = sound.envelope.clamp(0.0, 1.0);
+    let ratio = if sound.ratio.is_finite() && sound.ratio > 0.0 {
+        sound.ratio
+    } else {
+        1.0
+    };
+    let frame_of = |s: f64| tl.frame_at(beat0 + map.out_at(s)).round();
+    let mut o = 0usize;
+    while o < k {
+        let f = t + o as u64;
+        let now = map.src_at(tl.beat_at(f as f64) - beat0);
+        let i = cuts.partition_point(|&c| c <= now).saturating_sub(1);
+        let s0 = cuts[i];
+        if s0 >= len as f64 {
+            return;
+        }
+        let s1 = cuts
+            .get(i + 1)
+            .copied()
+            .unwrap_or(len as f64)
+            .min(len as f64);
+        let (o0, o1) = (frame_of(s0), frame_of(s1));
+        // This piece's frames in the run (at least one, so the run always moves on).
+        let end = ((o1.max(0.0) as u64).max(f + 1) - t).min(k as u64) as usize;
+        let slot = (o1 - o0) as f32;
+        if slot > 0.0 {
+            let play = slice_play(slot, (s1 - s0) as f32, ratio);
+            for j in o..end {
+                let d = ((t + j as u64) as f64 - o0) as f32;
+                if d < 0.0 || d >= play.floor() {
+                    continue;
+                }
+                let Some((s, g)) = slice_at(s0, d, slot, play, envelope, ratio, len) else {
+                    break;
+                };
+                let (a, b) = if ratio == 1.0 {
+                    (src.left[s as usize], src.right[s as usize])
+                } else {
+                    (cubic(&src.left, s), cubic(&src.right, s))
+                };
+                ol[j] = a * g;
+                or[j] = b * g;
+            }
+        }
+        o = end;
     }
 }
 
@@ -1238,6 +1380,7 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pvoc::PN;
     use std::sync::Arc;
 
     fn sine(freq: f32, frames: usize) -> Vec<f32> {
@@ -1414,6 +1557,217 @@ mod tests {
             .fold(0.0f32, |m, p| m.max((p[1] - p[0]).abs()));
         assert!((b[0] - a[95_999]).abs() <= own * 2.0 + 0.05);
         assert!(b.iter().any(|x| x.abs() > 0.3));
+    }
+
+    #[test]
+    fn live_complex_sounds_like_the_offline_render_from_a_hit_on() {
+        // 100 bpm in a song at 120; the clicks are hits, where both start their phases afresh
+        // (the live one began a few frames later, so they meet from the first hit on).
+        let (sl, sr) = music(10 * 28_800 + 4_000);
+        let pts = [(0.0, 0.0), (10.0, 10.0 * 28_800.0)];
+        let tl = Timeline::new(crate::dsp::Grid::new(120.0, 4, 0), None);
+        let total = 10 * 24_000;
+        let map = WarpMap::new(&[(0.0, 0.0), (total as f64, 10.0 * 28_800.0)]);
+        let marks: Vec<f64> = (1..24).map(|k| (k * 12_000) as f64).collect();
+        let sample = Arc::new(crate::Sample::new(sl.clone(), sr.clone()));
+        // Clip 0: its hop grid is not moved along, so the frames fall where the render's do.
+        assert_eq!(stagger(0), 0);
+        let clip = crate::Clip::whole(0, 0, sample);
+        for (mode, semis) in [(Mode::Complex, 0.0), (Mode::ComplexPro, 2.0)] {
+            let sound = Sound::transposed(1.0, semis, 1.0);
+            let (ol, or) = render_sound(&sl, &sr, &map, mode, 0, total, &marks, sound);
+            let mut w = ClipWarp::live(mode, 0.0, &pts, 0.0, 10.0)
+                .with_marks(&marks)
+                .with_sound(sound);
+            let (l, r) = play_live(&mut w, &clip, &tl, 0, total);
+            assert!(ol.iter().any(|x| x.abs() > 0.3));
+            let e = worst(&l[24_000..], &ol[24_000..]).max(worst(&r[24_000..], &or[24_000..]));
+            assert!(e < 1e-3, "{mode:?}: live against offline: {e}");
+        }
+    }
+
+    #[test]
+    fn complex_keeps_an_attack_whole_and_where_the_map_puts_it() {
+        // Clicks every 12 000 frames over a soft tone, slowed to 1.3 times as long.
+        let n = 120_000;
+        let x: Vec<f32> = (0..n)
+            .map(|i| {
+                let k = i % 12_000;
+                0.05 * (i as f32 * 0.03).sin()
+                    + if k < 200 {
+                        0.8 * (-(k as f32) / 40.0).exp() * if k % 2 == 0 { 1.0 } else { -1.0 }
+                    } else {
+                        0.0
+                    }
+            })
+            .collect();
+        let marks: Vec<f64> = (1..10).map(|k| (k * 12_000) as f64).collect();
+        let total = (n as f64 * 1.3) as usize;
+        let map = WarpMap::new(&[(0.0, 0.0), (total as f64, n as f64)]);
+        let (l, _) = render(&x, &x, &map, Mode::Complex, 0, total, &marks, 1.0);
+        for k in 2..9 {
+            let at = map.out_at((k * 12_000) as f64).round() as usize;
+            let peak = l[at..at + 50].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let before = l[at - 2_000..at - 10]
+                .iter()
+                .fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(peak > 0.7, "click {k}: peak {peak}");
+            assert!(
+                before < 0.1,
+                "click {k}: nothing smeared before it ({before})"
+            );
+        }
+    }
+
+    #[test]
+    fn live_beats_sound_like_the_offline_render() {
+        let (sl, sr) = music(10 * 28_800 + 4_000);
+        let pts = [(0.0, 0.0), (10.0, 10.0 * 28_800.0)];
+        let tl = Timeline::new(crate::dsp::Grid::new(120.0, 4, 0), None);
+        let total = 10 * 24_000;
+        let map = WarpMap::new(&[(0.0, 0.0), (total as f64, 10.0 * 28_800.0)]);
+        let marks: Vec<f64> = (1..24).map(|k| (k * 12_000) as f64).collect();
+        let sample = Arc::new(crate::Sample::new(sl.clone(), sr.clone()));
+        let clip = crate::Clip::whole(3, 0, sample);
+        for (env, semis) in [(1.0, 0.0), (0.4, -3.0)] {
+            let sound = Sound::transposed(env, semis, 0.0);
+            let (ol, or) = render_sound(&sl, &sr, &map, Mode::Beats, 0, total, &marks, sound);
+            let mut w = ClipWarp::live(Mode::Beats, 0.0, &pts, 0.0, 10.0)
+                .with_marks(&marks)
+                .with_sound(sound);
+            let (l, r) = play_live(&mut w, &clip, &tl, 0, total);
+            assert!(ol.iter().any(|x| x.abs() > 0.3));
+            let e = worst(&l, &ol).max(worst(&r, &or));
+            assert!(
+                e < 1e-3,
+                "envelope {env}, {semis} st: live against offline: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_complex_and_beats_follow_a_tempo_change_at_once_without_a_jump() {
+        let (sl, sr) = music(16 * 28_800);
+        let sample = Arc::new(crate::Sample::new(sl, sr));
+        let clip = crate::Clip::whole(7, 0, sample);
+        let pts = [(0.0, 0.0), (16.0, 16.0 * 28_800.0)];
+        let marks: Vec<f64> = (1..38).map(|k| (k * 12_000) as f64).collect();
+        for mode in [Mode::Complex, Mode::Beats] {
+            let mut w = ClipWarp::live(mode, 0.0, &pts, 0.0, 16.0).with_marks(&marks);
+            let t120 = Timeline::new(crate::dsp::Grid::new(120.0, 4, 0), None);
+            let t90 = Timeline::new(crate::dsp::Grid::new(90.0, 4, 0), None);
+            let (a, _) = play_live(&mut w, &clip, &t120, 0, 96_000);
+            w.shift(128_000 - 96_000);
+            let (b, _) = play_live(&mut w, &clip, &t90, 128_000, 64_000);
+            assert!((w.src_at(&t90, 128_000.0) - 4.0 * 28_800.0).abs() < 1e-6);
+            let own = a[90_000..96_000]
+                .windows(2)
+                .fold(0.0f32, |m, p| m.max((p[1] - p[0]).abs()));
+            assert!(
+                (b[0] - a[95_999]).abs() <= own * 2.0 + 0.05,
+                "{mode:?}: a jump at the change"
+            );
+            assert!(b.iter().any(|x| x.abs() > 0.3));
+        }
+        // Beats at 90: the click at source frame 4 · 28 800 + 12 000 · k lands on its new beat.
+        let mut w = ClipWarp::live(Mode::Beats, 0.0, &pts, 0.0, 16.0).with_marks(&marks);
+        let t90 = Timeline::new(crate::dsp::Grid::new(90.0, 4, 0), None);
+        let (b, _) = play_live(&mut w, &clip, &t90, 0, 16 * 32_000);
+        for k in [12, 20, 30] {
+            let at = (k as f64 * 12_000.0 / 28_800.0 * 32_000.0).round() as usize;
+            let before = b[at - 300..at - 20]
+                .iter()
+                .fold(0.0f32, |m, x| m.max(x.abs()));
+            let after = b[at..at + 40].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(
+                after > before * 0.9 && after > 0.4,
+                "click {k} at {at}: {before} then {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn complex_transposes_and_keeps_its_length() {
+        let s = sine(440.0, 96_000);
+        let map = WarpMap::steady(1.0);
+        for semis in [7.0f32, 12.0, -12.0, -5.0] {
+            let sound = Sound::transposed(1.0, semis, 1.0);
+            for mode in [Mode::Complex, Mode::ComplexPro] {
+                let (l, r) = render_sound(&s, &s, &map, mode, 0, 96_000, &[], sound);
+                assert_eq!(l.len(), 96_000);
+                let want = 440.0 * semitone(semis);
+                let got = crossings(&l[8_000..88_000]);
+                assert!(
+                    (got / want - 1.0).abs() < 0.01,
+                    "{mode:?} {semis}: {got} Hz, want {want}"
+                );
+                assert!(worst(&l, &r) < 1e-4);
+            }
+        }
+    }
+
+    fn semitone(st: f32) -> f32 {
+        2f32.powf(st / 12.0)
+    }
+
+    /// A buzz at `f0` through a resonance at `formant` Hz (a vowel-like sound).
+    fn vowel(f0: f32, formant: f32, frames: usize) -> Vec<f32> {
+        let period = (48_000.0 / f0) as usize;
+        let w = std::f32::consts::TAU * formant / 48_000.0;
+        let r = 0.985f32;
+        let (a1, a2) = (2.0 * r * w.cos(), -r * r);
+        let (mut y1, mut y2) = (0.0f32, 0.0f32);
+        (0..frames)
+            .map(|i| {
+                let x = if i % period == 0 { 1.0 } else { 0.0 };
+                let y = x + a1 * y1 + a2 * y2;
+                y2 = y1;
+                y1 = y;
+                y * 0.05
+            })
+            .collect()
+    }
+
+    /// Where the spectrum of `x` (its middle 4096 frames) is loudest between 500 and 3000 Hz,
+    /// smoothed over ±200 Hz.
+    fn formant_of(x: &[f32]) -> f32 {
+        let n = 8192;
+        let at = x.len() / 2 - n / 2;
+        let fft = crate::convolution::Fft::new(n);
+        let win = hann(n);
+        let mut re: Vec<f32> = (0..n).map(|i| x[at + i] * win[i]).collect();
+        let mut im = vec![0.0f32; n];
+        fft.forward(&mut re, &mut im);
+        let mag: Vec<f32> = (0..n / 2)
+            .map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt())
+            .collect();
+        let hz = 48_000.0 / n as f32;
+        let span = (200.0 / hz) as usize;
+        let (lo, hi) = ((500.0 / hz) as usize, (3000.0 / hz) as usize);
+        let best = (lo..hi)
+            .max_by(|&a, &b| {
+                let s = |k: usize| mag[k - span..k + span].iter().sum::<f32>();
+                s(a).total_cmp(&s(b))
+            })
+            .unwrap();
+        best as f32 * hz
+    }
+
+    #[test]
+    fn complex_pro_keeps_the_formants_where_complex_moves_them() {
+        let v = vowel(140.0, 1000.0, 96_000);
+        let map = WarpMap::steady(1.0);
+        let base = formant_of(&v);
+        assert!((base - 1000.0).abs() < 150.0, "the vowel's formant: {base}");
+        let sound = Sound::transposed(1.0, 7.0, 1.0);
+        let (c, _) = render_sound(&v, &v, &map, Mode::Complex, 0, 96_000, &[], sound);
+        let (p, _) = render_sound(&v, &v, &map, Mode::ComplexPro, 0, 96_000, &[], sound);
+        let (fc, fp) = (formant_of(&c), formant_of(&p));
+        assert!(
+            (fc - 1000.0 * semitone(7.0)).abs() < 250.0,
+            "Complex moves it: {fc}"
+        );
+        assert!((fp - 1000.0).abs() < 200.0, "Complex Pro keeps it: {fp}");
     }
 
     fn crossings(x: &[f32]) -> f32 {

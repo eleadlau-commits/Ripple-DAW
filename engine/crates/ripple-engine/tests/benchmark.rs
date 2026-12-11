@@ -413,3 +413,29 @@ fn sixteen_tracks_of_each_round_three_effect_leave_headroom() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn sixty_four_clips_warped_in_the_engine_leave_headroom() {
+    use ripple_engine::stretch::Mode;
+    let _turn = turn();
+    // 64 tracks each warped as it plays, the tempo moving every 50 blocks, on one thread (the
+    // browser's): Complex (a phase vocoder frame per clip every 1024 frames) takes about 40%
+    // here; Beats a few percent.
+    for (mode, limit) in [(Mode::Complex, 0.9), (Mode::Beats, 0.2)] {
+        let r = best_of(2, || bench::run_warped(64, 128, 1000, Some(mode)));
+        println!(
+            "{mode:?}: load {:.1}% worst {:.1}%",
+            r.load() * 100.0,
+            r.worst_load() * 100.0
+        );
+        assert!(
+            r.load() < limit,
+            "64 {mode:?} clips use {:.1}% of the audio thread",
+            r.load() * 100.0
+        );
+    }
+}

@@ -129,3 +129,15 @@ modelled with filters.
 | Spectral Time's freezer (each bin's true frequency from the phase difference between frames) and Spectral Resonator's resynthesis | J. L. Flanagan and R. M. Golden, "Phase vocoder", Bell System Technical Journal 45, 1966; M. Dolson, "The phase vocoder: a tutorial", Computer Music Journal 10(4), 1986 |
 | Spectral Time's per-bin delays with feedback | V. Verfaille, U. Zölzer and D. Arfib, "Adaptive Digital Audio Effects (A-DAFx)", IEEE Trans. ASLP 14(5), 2006; Zölzer (ed.), *DAFX*, ch. 7 |
 | Two real channels in one complex FFT | Oppenheim and Schafer, *Discrete-Time Signal Processing* (as for the convolution reverb); our own FFT (`convolution.rs`) |
+
+## Warping in real time (`engine/crates/ripple-engine/src/pvoc.rs`, `stretch.rs`, `autowarp.rs`)
+
+| What | Source |
+|---|---|
+| Phase vocoder with identity phase locking (Complex) | J. Laroche and M. Dolson, "Improved phase vocoder time-scale modification of audio", IEEE Trans. Speech and Audio Processing 7(3), 1999 |
+| Transposition by moving each peak's region in frequency | J. Laroche and M. Dolson, "New phase-vocoder techniques for pitch-shifting, harmonizing and other exotic effects", IEEE WASPAA 1999 |
+| Frames over an attack taken one to one (analysis hop equal to synthesis hop at transients), phases started afresh there | C. Duxbury, M. Davies and M. Sandler, "Improved time-scaling of musical audio using phase locking at transients", AES 112th Convention, 2002; A. Röbel, "A new approach to transient processing in the phase vocoder", DAFx-03, 2003 |
+| Spectral envelope by the real cepstrum, liftered (Complex Pro's formants) | A. V. Oppenheim and R. W. Schafer, *Discrete-Time Signal Processing*, "Cepstrum analysis"; A. Röbel and X. Rodet, "Efficient spectral envelope estimation and its application to pitch shifting and envelope preservation", DAFx-05, 2005 |
+| Running maximum in constant time per bin | M. van Herk, "A fast algorithm for local minimum and maximum filters on rectangular and octagonal kernels", Pattern Recognition Letters 13, 1992 |
+| Arctangent polynomial | M. Abramowitz and I. A. Stegun, *Handbook of Mathematical Functions*, 1964, formula 4.4.47 |
+| Auto-warp beat tracking | D. P. W. Ellis, "Beat Tracking by Dynamic Programming", Journal of New Music Research 36(1), 2007 |
