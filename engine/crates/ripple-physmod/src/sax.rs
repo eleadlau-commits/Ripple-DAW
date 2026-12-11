@@ -3,6 +3,7 @@
 //! growl (the player humming into the horn) and subtone (the lip muting the reed) in the breath.
 
 use crate::body::{self, Mode};
+use crate::breath::{Inhale, Mouth};
 use crate::reed;
 use crate::{BLOCK, SAMPLE_RATE};
 
@@ -36,6 +37,8 @@ pub const SAX_FORMANTS: [Mode; 4] = [
 pub struct Sax {
     pub reed: reed::Reed,
     pub body: body::Body,
+    /// The player's inhale between phrases, heard dry.
+    pub inhale: Inhale,
 }
 
 impl Default for Sax {
@@ -44,6 +47,7 @@ impl Default for Sax {
             // The alto's lowest note is concert D flat 3, about 139 Hz.
             reed: reed::Reed::new(reed::ReedSpec::saxophone(), 130.0),
             body: body::Body::new(&SAX_FORMANTS, 0.7),
+            inhale: Inhale::new(0.015, 0x5A_0001),
         }
     }
 }
@@ -54,6 +58,13 @@ impl Sax {
         self.body.process(out);
     }
 
+    /// One block with the tongue and the inhale as `m` has them (see [`reed::Reed::play`]).
+    pub fn play(&mut self, b: &reed::Breath, m: &Mouth, out: &mut [f32]) {
+        self.reed.play(b, m, out);
+        self.body.process(out);
+        self.inhale.add(m.inhale, out);
+    }
+
     /// Renders `seconds` with the breath `at(time)` read once a block (allocates its output).
     pub fn render(&mut self, seconds: f32, at: impl Fn(f32) -> reed::Breath) -> Vec<f32> {
         let n = (seconds * SAMPLE_RATE) as usize;
@@ -61,6 +72,21 @@ impl Sax {
         for (i, block) in out.chunks_mut(BLOCK).enumerate() {
             let t = (i * BLOCK) as f32 / SAMPLE_RATE;
             self.process(&at(t), block);
+        }
+        out
+    }
+
+    /// As [`Self::render`], with the mouth too (allocates its output).
+    pub fn render_with(
+        &mut self,
+        seconds: f32,
+        at: impl Fn(f32) -> (reed::Breath, Mouth),
+    ) -> Vec<f32> {
+        let n = (seconds * SAMPLE_RATE) as usize;
+        let mut out = vec![0.0; n];
+        for (i, block) in out.chunks_mut(BLOCK).enumerate() {
+            let (b, m) = at((i * BLOCK) as f32 / SAMPLE_RATE);
+            self.play(&b, &m, block);
         }
         out
     }
