@@ -161,6 +161,7 @@ check page is `app/web/engine-check.html`.
 | Enter, ↑ ↓ (take lanes) | Put the selected take range in the comp; the take above or below plays it |
 | Ctrl+Shift+E | Open the selected MIDI clip in the piano roll (or double-click it); Esc closes |
 | Ctrl+Shift+K | Computer MIDI keyboard: A W S E D F T G Y H U J K O L P, Z X octave, C V velocity |
+| Ctrl+Alt+K | MIDI map mode (or the MIDI button in the top bar): click a control, move a knob or press a key |
 | Ctrl+Alt+E, Ctrl+Alt+C | EQ, compressor on or off on the selected track |
 | Ctrl+Alt+W | Warp on or off on the selected audio clips |
 | Ctrl+Alt+M, Alt+M | Mixer |
@@ -190,13 +191,27 @@ through the built-in synth: two band-limited oscillators and a sub, a resonant l
 own envelope, sixteen voices. Arm one (A) to play it; record (R) writes what you play into a
 MIDI clip. In the desktop app MIDI keyboards are opened by the app itself and go straight into
 the engine, each note on its own frame a block after it was played (from the message's
-timestamp), whatever the page is doing; the browser uses Web MIDI.
+timestamp), whatever the page is doing; the browser uses Web MIDI. Pitch bend (±2 semitones),
+the mod wheel (vibrato), the sustain pedal and channel pressure play too, and recording writes
+them into the clip's lanes. VST3 instruments get controllers through their own MIDI mapping.
+
+**MIDI map mode** (Ctrl+Alt+K, or MIDI in the top bar) works like Ableton's: the controls you can
+map turn blue (volumes, pans, sends, mute, solo, arm, device knobs, plug-in parameters, the
+transport, session slots and scenes). Click one and move a knob or press a key: a CC moves a
+knob or fader between its Min and Max (it glides there, one undo step when it rests), a key or a
+CC past half way presses a button or launches a slot. The mappings are saved with the song and
+listed while map mode is on, with their ranges to edit; Delete removes the selected control's
+mappings, Esc leaves. A mapped key or CC moves only its control; it isn't played.
 
 The piano roll works like Ableton's. Drag empty space to select with a box (Shift adds), Ctrl+A
 selects all, Shift-click adds a note; double-click adds or removes a note, or turn on Draw (B) to
 draw with a click and drag the length. Drag notes to move them, their right edge to resize,
 Alt+drag for velocity; the velocity lane underneath edits one bar, or the whole selection by the
 same amount, and the Vel field (Alt+V) types it. With nothing selected, edits apply to the clip.
+Under it, Lane picks a controller lane (pitch bend, the mod wheel, volume, expression, sustain or
+any CC; lanes with points are marked •): click adds a point, drag moves it (Shift: value only,
+Alt: off the grid), double-click removes it, and in Draw mode a drag paints steps on the grid.
+The lanes copy, duplicate and split with the notes, and go along into session slots.
 
 | Key (piano roll) | Does |
 | --- | --- |

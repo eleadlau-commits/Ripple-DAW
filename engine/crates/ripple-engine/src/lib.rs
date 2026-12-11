@@ -34,7 +34,7 @@ pub mod synth;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-pub use dsp::pan_gains;
+pub use dsp::{bend_value, pan_gains, BEND_RANGE};
 pub use dsp::{Meter, TempoMap, TempoSeg};
 
 /// Where a track takes its input from: the interface's input channel `channel` (from 0), and
@@ -144,24 +144,58 @@ pub struct Note {
     pub velocity: f32,
 }
 
-/// A MIDI clip's notes, sorted by start. Shared like audio: the engine hands it back to be freed.
+/// One step of a MIDI clip's controller lane: from frame `at` (from the clip's start) the
+/// controller has `value`. A lane drawn as a line is sent as many steps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Control {
+    pub at: u64,
+    /// [`EventKind::Cc`], [`EventKind::Bend`] or [`EventKind::Pressure`].
+    pub kind: EventKind,
+    /// The controller number, for a CC.
+    pub number: u8,
+    /// In the kind's range (see [`NoteEvent`]).
+    pub value: f32,
+}
+
+/// A MIDI clip's notes, sorted by start, and its controller lanes. Shared like audio: the
+/// engine hands it back to be freed.
 #[derive(Debug, Default)]
 pub struct Notes {
     notes: Vec<Note>,
     /// The longest note, so a block can binary-search past notes that ended before it.
     longest: u64,
+    /// Every lane's steps together, sorted by time.
+    controls: Vec<Control>,
 }
 
 impl Notes {
-    pub fn new(mut notes: Vec<Note>) -> Self {
+    pub fn new(notes: Vec<Note>) -> Self {
+        Self::with_controls(notes, Vec::new())
+    }
+
+    /// Notes with controller lanes (pitch bend, CCs, pressure).
+    pub fn with_controls(mut notes: Vec<Note>, mut controls: Vec<Control>) -> Self {
         notes.retain(|n| n.len > 0 && n.pitch < 128);
         notes.sort_by_key(|n| n.start);
         let longest = notes.iter().map(|n| n.len).max().unwrap_or(0);
-        Self { notes, longest }
+        controls.retain(|c| c.kind != EventKind::Note && c.number < 128 && c.value.is_finite());
+        for c in &mut controls {
+            c.value = c.kind.clamp(c.value);
+        }
+        controls.sort_by_key(|c| c.at);
+        Self {
+            notes,
+            longest,
+            controls,
+        }
     }
 
     pub fn as_slice(&self) -> &[Note] {
         &self.notes
+    }
+
+    pub fn controls(&self) -> &[Control] {
+        &self.controls
     }
 }
 
@@ -275,15 +309,79 @@ enum Garbage {
     TempoMap(Arc<TempoMap>),
 }
 
-/// A note starting or ending inside a block.
+/// What a [`NoteEvent`] is: a note, or a MIDI controller moving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EventKind {
+    #[default]
+    Note,
+    /// A control change: `pitch` is the controller number (0..128), `velocity` its value 0..1
+    /// (the MIDI value over 127).
+    Cc,
+    /// Pitch bend: `velocity` is -1..1, full down to full up (0 the centre).
+    Bend,
+    /// Channel pressure (aftertouch): `velocity` 0..1.
+    Pressure,
+}
+
+impl EventKind {
+    /// Its number across the engine's boundaries (wasm, the desktop's messages): 0 a CC, 1 pitch
+    /// bend, 2 channel pressure.
+    pub fn from_code(code: u32) -> Option<EventKind> {
+        match code {
+            0 => Some(EventKind::Cc),
+            1 => Some(EventKind::Bend),
+            2 => Some(EventKind::Pressure),
+            _ => None,
+        }
+    }
+
+    /// A value brought into the kind's range.
+    pub fn clamp(self, value: f32) -> f32 {
+        match self {
+            EventKind::Bend => value.clamp(-1.0, 1.0),
+            _ => value.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// A note starting or ending inside a block, or a controller moving (`kind`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NoteEvent {
     /// The frame inside the block.
     pub at: u32,
+    /// A note-on (false for a note-off and for every controller).
     pub on: bool,
+    /// The note, or the controller number of a CC.
     pub pitch: u8,
-    /// 0..1.
+    /// A note's velocity 0..1, or the controller's value (see [`EventKind`]).
     pub velocity: f32,
+    pub kind: EventKind,
+}
+
+impl NoteEvent {
+    pub fn note(at: u32, on: bool, pitch: u8, velocity: f32) -> Self {
+        Self {
+            at,
+            on,
+            pitch,
+            velocity,
+            kind: EventKind::Note,
+        }
+    }
+
+    pub fn control(at: u32, kind: EventKind, number: u8, value: f32) -> Self {
+        Self {
+            at,
+            on: false,
+            pitch: number,
+            velocity: value,
+            kind,
+        }
+    }
+
+    pub fn is_note(&self) -> bool {
+        self.kind == EventKind::Note
+    }
 }
 
 /// Effects each track can hold after its instrument, before the built-in EQ and compressor.
@@ -419,10 +517,13 @@ pub const LIVE_QUEUE: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveNote {
     pub track: usize,
+    /// The note, or a CC's controller number.
     pub pitch: u8,
-    /// 0..1; zero ends the note.
+    /// 0..1; zero ends the note. A controller's value (see [`EventKind`]).
     pub velocity: f32,
     pub at: u64,
+    /// A note, or a controller moving.
+    pub kind: EventKind,
 }
 
 /// Sends timed live notes to the engine from a thread of their own (a MIDI input), through a
@@ -696,6 +797,15 @@ pub enum Command {
     NoteOff {
         track: usize,
         pitch: u8,
+    },
+    /// A controller moved live (pitch bend, the mod wheel, the sustain pedal...), heard from
+    /// the next block on a track that is listening, as [`Command::NoteOn`]. `value` is in the
+    /// kind's range (see [`EventKind`]); `number` is a CC's controller.
+    Control {
+        track: usize,
+        kind: EventKind,
+        number: u8,
+        value: f32,
     },
     /// Which built-in instrument plays an instrument track's notes (when no plug-in does): the
     /// synth, the Sampler or the Drum Rack. Held notes of the one it leaves are let go.
@@ -1246,6 +1356,9 @@ struct Track {
     live: Vec<NoteEvent>,
     /// Timed live notes ([`LiveNote`]): the engine clock's frame each is heard on.
     timed: Vec<(u64, NoteEvent)>,
+    /// The transport jumped (or started): the MIDI clips' controller lanes send where they
+    /// stand at the next block that plays them.
+    chase: bool,
     /// Automation of the fader, pan and sends, by `Param::slot`.
     auto: [Option<Arc<Envelope>>; 2 + RETURNS],
     /// The devices' automation, by `DeviceParam::code` (boxed: cold).
@@ -1450,6 +1563,30 @@ impl Track {
         }
     }
 
+    /// A controller for its built-in instrument (the Drum Rack takes none).
+    fn builtin_control(&mut self, kind: EventKind, number: u8, value: f32) {
+        match self.kind {
+            sampler::Kind::Synth => self.synth.control(kind, number, value),
+            sampler::Kind::Sampler => self.sampler.control(kind, number, value),
+            sampler::Kind::Drums => {}
+        }
+    }
+
+    /// One event for its built-in instrument.
+    fn builtin_event(&mut self, e: &NoteEvent) {
+        if e.is_note() {
+            self.builtin_note(e.on, e.pitch, e.velocity);
+        } else {
+            self.builtin_control(e.kind, e.pitch, e.velocity);
+        }
+    }
+
+    /// Pitch bend, mod wheel and pedal back to rest, on both instruments that take them.
+    fn builtin_reset_controls(&mut self) {
+        self.synth.reset_controls();
+        self.sampler.reset_controls();
+    }
+
     fn builtin_release_all(&mut self) {
         match self.kind {
             sampler::Kind::Synth => self.synth.release_all(),
@@ -1475,7 +1612,8 @@ impl Track {
     fn skip_notes(&mut self, rolling: bool, from: u64, n: usize, clock: u64) {
         let mut waiting = [false; 128];
         self.live.retain(|e| {
-            let keep = !e.on && !waiting[e.pitch as usize & 127];
+            // A player's controllers are dropped; its note-offs wait.
+            let keep = e.is_note() && !e.on && !waiting[e.pitch as usize & 127];
             if keep {
                 waiting[e.pitch as usize & 127] = true;
             }
@@ -1487,6 +1625,12 @@ impl Track {
             let p = e.pitch as usize & 127;
             let keep = if live_offset(at, clock, n).is_none() {
                 true // for a later block
+            } else if !e.is_note() {
+                // A built-in instrument takes its controllers now (a pedal let go lets go).
+                if self.player.is_none() {
+                    self.builtin_control(e.kind, e.pitch, e.velocity);
+                }
+                false
             } else if e.on {
                 false
             } else if self.player.is_none() {
@@ -1652,6 +1796,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
             timed: Vec::with_capacity(LIVE),
+            chase: false,
             auto: Default::default(),
             device_auto: Box::new(std::array::from_fn(|_| None)),
             base: Box::new(settings(i)),
@@ -1846,20 +1991,20 @@ impl Engine {
         while let Ok(n) = self.live_in.pop() {
             match self.tracks.get_mut(n.track) {
                 Some(t) if t.instrument && n.pitch < 128 => {
-                    let on = n.velocity > 0.0;
-                    if on && !t.monitoring() {
-                        continue;
-                    }
+                    let e = if n.kind == EventKind::Note {
+                        let on = n.velocity > 0.0;
+                        if on && !t.monitoring() {
+                            continue;
+                        }
+                        NoteEvent::note(0, on, n.pitch, if on { n.velocity.min(1.0) } else { 0.0 })
+                    } else {
+                        if !hears_control(t.monitoring(), n.kind, n.pitch, n.velocity) {
+                            continue;
+                        }
+                        NoteEvent::control(0, n.kind, n.pitch, n.kind.clamp(n.velocity))
+                    };
                     if t.timed.len() < LIVE {
-                        t.timed.push((
-                            n.at,
-                            NoteEvent {
-                                at: 0,
-                                on,
-                                pitch: n.pitch,
-                                velocity: if on { n.velocity.min(1.0) } else { 0.0 },
-                            },
-                        ));
+                        t.timed.push((n.at, e));
                     } else {
                         self.status.refused.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1873,6 +2018,7 @@ impl Engine {
 
     fn release_all_notes(&mut self) {
         for t in &mut self.tracks {
+            t.chase = true;
             if t.instrument {
                 t.builtin_release_all();
                 if let Some(p) = &mut t.player {
@@ -1917,10 +2063,16 @@ impl Engine {
                 Command::Stop => {
                     self.playing = false;
                     self.counting = 0;
+                    for t in &mut self.tracks {
+                        t.builtin_reset_controls();
+                    }
                 }
                 Command::Seek(at) => {
                     self.position = at;
                     self.release_all_notes();
+                    for t in &mut self.tracks {
+                        t.builtin_reset_controls();
+                    }
                     for t in &mut self.tracks {
                         t.session.seek(at);
                     }
@@ -2280,6 +2432,28 @@ impl Engine {
                             live_note(&mut t.live, pitch, false, 0.0, &self.status);
                         } else {
                             t.builtin_note(false, pitch, 0.0);
+                        }
+                    }
+                    _ => self.refuse(),
+                },
+                Command::Control {
+                    track,
+                    kind,
+                    number,
+                    value,
+                } => match self.tracks.get_mut(track) {
+                    Some(t) if t.instrument && number < 128 && kind != EventKind::Note => {
+                        let value = kind.clamp(value);
+                        if hears_control(t.monitoring(), kind, number, value) {
+                            if t.player.is_some() {
+                                live_event(
+                                    &mut t.live,
+                                    NoteEvent::control(0, kind, number, value),
+                                    &self.status,
+                                );
+                            } else {
+                                t.builtin_control(kind, number, value);
+                            }
                         }
                     }
                     _ => self.refuse(),
@@ -2791,6 +2965,13 @@ impl Engine {
                 };
                 if rolling && !track.session.active {
                     let upto = takeover.unwrap_or(n);
+                    // After a jump, the lanes of the clips under the playhead send where they
+                    // stand first.
+                    if std::mem::take(&mut track.chase) {
+                        for clip in &track.midi {
+                            chase_controls(clip, from, events);
+                        }
+                    }
                     for clip in &track.midi {
                         if !note_events(clip, from, upto, events) {
                             self.status.refused.fetch_add(1, Ordering::Relaxed);
@@ -2847,7 +3028,7 @@ impl Engine {
                             any |= track.builtin_process(&mut sl[pos..at], &mut sr[pos..at]);
                             pos = at;
                         }
-                        track.builtin_note(e.on, e.pitch, e.velocity);
+                        track.builtin_event(e);
                     }
                     if let Some(c) = cut {
                         if c > pos {
@@ -3115,15 +3296,50 @@ fn live_offset(at: u64, clock: u64, n: usize) -> Option<u32> {
 
 /// Queues a live note for a track's player; counts it as refused when the queue is full.
 fn live_note(live: &mut Vec<NoteEvent>, pitch: u8, on: bool, velocity: f32, status: &Status) {
+    live_event(live, NoteEvent::note(0, on, pitch, velocity), status);
+}
+
+fn live_event(live: &mut Vec<NoteEvent>, e: NoteEvent, status: &Status) {
     if live.len() < LIVE {
-        live.push(NoteEvent {
-            at: 0,
-            on,
-            pitch,
-            velocity,
-        });
+        live.push(e);
     } else {
         status.refused.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a track hears a live controller: when it is listening, as with notes; the sustain
+/// pedal coming up (and a reset) always, so no note hangs.
+fn hears_control(monitoring: bool, kind: EventKind, number: u8, value: f32) -> bool {
+    monitoring || (kind == EventKind::Cc && ((number == 64 && value < 0.5) || number == 121))
+}
+
+/// The most distinct controllers a jump sends again per clip, and how far back it looks.
+const CHASE: usize = 16;
+const CHASE_SCAN: usize = 2048;
+
+/// Where each controller lane of `clip` stands at timeline frame `from` (inside the clip),
+/// as events at the block's start: the last step before it of each.
+fn chase_controls(clip: &MidiClip, from: u64, events: &mut Vec<NoteEvent>) {
+    let all = clip.notes.controls();
+    if all.is_empty() || from <= clip.start || from >= clip.start + clip.len {
+        return;
+    }
+    let upto = all.partition_point(|c| clip.start + c.at < from);
+    let mut seen = [(EventKind::Note, 0u8); CHASE];
+    let mut count = 0;
+    for c in all[..upto].iter().rev().take(CHASE_SCAN) {
+        if seen[..count].contains(&(c.kind, c.number)) {
+            continue;
+        }
+        if events.len() == events.capacity() {
+            return;
+        }
+        seen[count] = (c.kind, c.number);
+        count += 1;
+        events.push(NoteEvent::control(0, c.kind, c.number, c.value));
+        if count == CHASE {
+            return;
+        }
     }
 }
 
@@ -3184,13 +3400,34 @@ fn note_events_at(
                 if events.len() == events.capacity() {
                     return false;
                 }
-                events.push(NoteEvent {
-                    at: (t - block) as u32,
-                    on: is_on,
-                    pitch: note.pitch,
-                    velocity: note.velocity,
-                });
+                events.push(NoteEvent::note(
+                    (t - block) as u32,
+                    is_on,
+                    note.pitch,
+                    note.velocity,
+                ));
             }
+        }
+    }
+    // The controller lanes' steps in the block, inside the clip.
+    let controls = notes.controls();
+    let (lo, hi) = (from.max(start), to.min(end));
+    if !controls.is_empty() && lo < hi {
+        let first = controls.partition_point(|c| start + c.at < lo);
+        for c in &controls[first..] {
+            let t = start + c.at;
+            if t >= hi {
+                break;
+            }
+            if events.len() == events.capacity() {
+                return false;
+            }
+            events.push(NoteEvent::control(
+                (t - block) as u32,
+                c.kind,
+                c.number,
+                c.value,
+            ));
         }
     }
     true

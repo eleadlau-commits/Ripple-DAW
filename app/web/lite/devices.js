@@ -58,6 +58,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const a = autoCtx && opts.field && L.AUTOMATABLE.find((x) => x.device === autoCtx.device && x.field === opts.field);
     if (a) {
       const t = autoCtx.track;
+      k.dataset.map = `track:${t.lane}:${a.key}`; // MIDI mapping (midimap.js)
       const show = () => window.dispatchEvent(new CustomEvent('ripple:show-automation', { detail: { lane: t.lane, key: a.key } }));
       k.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); show(); };
       if (t.automation[a.key]) {
@@ -194,6 +195,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   // and value for it); an automated knob says so and is moved in the lane.
   function plugAuto(k, t, slot, q) {
     const key = L.plugKey(slot, q.id);
+    k.dataset.map = `track:${t.lane}:${key}`; // MIDI mapping (midimap.js)
     const show = () => {
       const p = t.plugins.find((x) => x.slot === slot);
       if (p?.names?.[q.id] !== q.name) change('Automate plug-in parameter', (w, r) => L.nameParam(w, r, t.lane, slot, q.id, q.name, q.value));
@@ -367,6 +369,8 @@ export function createDevices({ root, song, engine, change, ui }) {
           commit: (v) => commit('Send', 'sends', null, set(v)), min: -70, max: 0, step: 0.25, reset: -70,
           show: (v) => sendText(L.fromDb(v)),
         });
+        const sendKey = L.AUTOMATABLE.find((x) => x.send === i)?.key;
+        if (sendKey) box.querySelector('.knob').dataset.map = `track:${t.lane}:${sendKey}`;
         // A track's send is automatable: right-click shows its lane; automated, the lane moves it.
         const a = !t.ret && L.AUTOMATABLE.find((x) => x.send === i);
         if (a) {

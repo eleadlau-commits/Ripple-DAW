@@ -3,6 +3,9 @@
 use ripple_native::{config, Backend, Msg};
 use serde_json::json;
 
+/// A controller the MIDI callback heard: channel, kind, number, value.
+type Heard = (u8, ripple_engine::EventKind, u8, f32);
+
 fn msg(v: serde_json::Value) -> Msg {
     serde_json::from_value(v).expect("a message the page sends")
 }
@@ -281,11 +284,15 @@ fn native_midi_plays_the_armed_tracks_on_its_frames() {
     let clock = Arc::new(Shared::default());
     let heard: Arc<Mutex<Vec<(u8, u8, f64)>>> = Default::default();
     let h = heard.clone();
+    let controls: Arc<Mutex<Vec<Heard>>> = Default::default();
+    let c2 = controls.clone();
     let inputs = MidiInputs::new(
         b.live_input().expect("the live input"),
         b.midi_targets(),
+        b.midi_mapped(),
         clock.clone(),
-        Box::new(move |p, v, t| h.lock().unwrap().push((p, v, t))),
+        Box::new(move |_, p, v, t| h.lock().unwrap().push((p, v, t))),
+        Box::new(move |ch, k, n, v| c2.lock().unwrap().push((ch, k, n, v))),
     );
     assert!(b.live_input().is_none(), "handed out once");
     let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
@@ -307,11 +314,37 @@ fn native_midi_plays_the_armed_tracks_on_its_frames() {
     assert!(l[..96].iter().all(|x| *x == 0.0), "silent before its frame");
     assert!(l[100..].iter().any(|x| x.abs() > 1e-4), "sounding after it");
     assert_eq!(heard.lock().unwrap()[0].0, 69);
-    // A controller is not a note; an off ends it.
-    inputs.feed(&mut map, 3_000, 1_003_000_000, &[0xb0, 1, 2]);
+    // A controller is not a note, but the page hears it (for mapping); an off ends the note.
+    inputs.feed(&mut map, 3_000, 1_003_000_000, &[0xb2, 1, 127]);
     inputs.feed(&mut map, 4_000, 1_004_000_000, &[0x80, 69, 0]);
     assert_eq!(heard.lock().unwrap().len(), 2);
     assert_eq!(heard.lock().unwrap()[1].1, 0);
+    assert_eq!(
+        controls.lock().unwrap()[0],
+        (2, ripple_engine::EventKind::Cc, 1, 1.0)
+    );
+    // A note the page mapped to a control is not played (but the page is told of it).
+    b.handle(msg(
+        json!({ "type": "midimapped", "ccs": [7], "notes": [72] }),
+    ));
+    inputs.feed(&mut map, 5_000, 1_005_000_000, &[0x90, 72, 100]);
+    assert_eq!(heard.lock().unwrap().len(), 3);
+    for _ in 0..200 {
+        engine.process(&mut l, &mut r);
+    }
+    assert!(
+        l.iter().all(|x| x.abs() < 1e-6),
+        "the mapped note stays silent"
+    );
+    // Live controllers from the page and clip lanes are understood.
+    for m in [
+        json!({ "type": "control", "track": 2, "kind": 1, "value": 0.5 }),
+        json!({ "type": "control", "track": 2, "kind": 0, "number": 64, "value": 1 }),
+        json!({ "type": "midi", "track": 2, "clip": 9, "start": 0, "len": 4800, "notes": [[0, 100, 60, 0.8]], "controls": [[0, 1, 0, -0.5], [10, 0, 1, 0.5]] }),
+        json!({ "type": "launch", "track": 2, "at": 0, "clip": { "len": 4800, "midi": { "len": 4800, "notes": [], "controls": [[0, 0, 74, 1]] } } }),
+    ] {
+        assert!(b.handle(msg(m)).is_none());
+    }
 }
 
 #[test]

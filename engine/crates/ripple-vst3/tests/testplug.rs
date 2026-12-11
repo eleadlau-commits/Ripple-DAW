@@ -2,7 +2,7 @@
 //! make it, process audio and notes, change a parameter, save and bring back its state.
 
 use ripple_engine::{
-    new, Clip, Command, Config, Envelope, NoteEvent, Plugin, Sample, Slot, Transport,
+    new, Clip, Command, Config, Envelope, EventKind, NoteEvent, Plugin, Sample, Slot, Transport,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -126,16 +126,32 @@ fn hosts_the_test_plugin() {
     assert!((ctl.params()[0].value - 0.5).abs() < 1e-9);
 
     // Notes arrive (the test plug-in adds 0.1 per note-on in a block).
-    let on = NoteEvent {
-        at: 10,
-        on: true,
-        pitch: 60,
-        velocity: 0.8,
-    };
+    let on = NoteEvent::note(10, true, 60, 0.8);
     let mut l = vec![0.0f32; 128];
     let mut r = vec![0.0f32; 128];
     proc.process(&t, &[on, NoteEvent { pitch: 64, ..on }], &mut l, &mut r);
     assert!((l[0] - 0.2).abs() < 1e-6, "two note-ons: {}", l[0]);
+
+    // A controller the plug-in maps (CC 7 to its Gain, IMidiMapping) moves that parameter on
+    // its frame; one it doesn't map does nothing, and isn't heard as a note.
+    let mut l = vec![1.0f32; 128];
+    let mut r = vec![1.0f32; 128];
+    let cc = |n, v| NoteEvent::control(64, EventKind::Cc, n, v);
+    proc.process(&t, &[cc(1, 1.0), cc(7, 0.25)], &mut l, &mut r);
+    assert!(
+        (l[0] - 0.5).abs() < 0.01,
+        "gain still near 0.5 at the start: {}",
+        l[0]
+    );
+    assert!(
+        (l[127] - 0.25).abs() < 1e-6,
+        "CC 7 took it to 0.25: {}",
+        l[127]
+    );
+    let mut l = vec![1.0f32; 128];
+    let mut r = vec![1.0f32; 128];
+    proc.process(&t, &[cc(7, 0.5)], &mut l, &mut r);
+    assert!((l[100] - 0.5).abs() < 1e-6, "{}", l[100]);
 
     // State: saved, changed, brought back.
     let saved = ctl.state();

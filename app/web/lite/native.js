@@ -81,6 +81,15 @@ export class NativeLink extends EngineLink {
     this.send({ type: 'miditargets', tracks });
   }
 
+  // The notes and CCs mapped to the page's controls: the app's MIDI input moves those and
+  // doesn't play them. Sent when they change.
+  midiMapped(ccs, notes) {
+    const key = `${ccs.join(',')}|${notes.join(',')}`;
+    if (key === this.mappedKey) return;
+    this.mappedKey = key;
+    this.send({ type: 'midimapped', ccs, notes });
+  }
+
   // Opens the interface again with another buffer size; resolves with { frames, error }.
   setBuffer(frames) { return this.ask({ type: 'buffer', frames }); }
 
@@ -123,6 +132,8 @@ export class NativeLink extends EngineLink {
     if (m.type === 'renderprogress') { this.onRenderProgress?.(m.p); return; }
     // A note from a MIDI keyboard the app opened itself: already playing; told for recording.
     if (m.type === 'midiin') { this.onMidiIn?.(m); return; }
+    // A controller from the app's MIDI input (played already, unless mapped): for mapping.
+    if (m.type === 'midicc') { this.onMidiControl?.(m); return; }
     const q = this.asks.get(m.type);
     if (q?.length) q.shift()(m);
   }

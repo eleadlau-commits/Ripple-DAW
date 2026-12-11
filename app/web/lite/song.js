@@ -13,6 +13,9 @@ import { changedRegion, splice } from './warp.js';
 
 const UNDO_LIMIT = 200;
 
+// A MIDI clip's controller steps (core/lite.js controlSteps, seconds) as the engine takes them.
+const controlFrames = (steps) => (steps || []).map(([t, kind, number, value]) => [Math.round(t * RATE), kind, number, value]);
+
 // A waveform overview: peak level per slice, at most 4096 slices per take.
 export function peaksOf(buffer, perSecond = 200, most = 4096) {
   const n = Math.max(1, Math.min(most, Math.ceil(buffer.duration * perSecond)));
@@ -279,7 +282,7 @@ export class Song {
     const len = Math.max(1, Math.round(t.loop * RATE));
     if (slot.kind === 'midi') {
       const notes = t.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]);
-      return { len, midi: { len, notes } };
+      return { len, midi: { len, notes, controls: controlFrames(t.controls) } };
     }
     const a = await this.played({ media: slot.media, stretch: t.stretch });
     if (!a) return null;
@@ -347,14 +350,15 @@ export class Song {
     for (const c of this.midiClips()) {
       seenMidi.add(c.id);
       const notes = c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]);
-      const key = JSON.stringify([c.lane, c.len, notes]);
+      const controls = controlFrames(c.controls);
+      const key = JSON.stringify([c.lane, c.len, notes, controls]);
       const was = this.midiPlaced.get(c.id);
       const n = this.number(c.id);
       if (was && was.key === key) {
         if (was.at !== c.at) this.engine.moveMidi(c.lane, n, Math.round(c.at * RATE));
       } else {
         if (was) this.engine.removeMidi(was.lane, n);
-        this.engine.addMidi(c.lane, n, Math.round(c.at * RATE), Math.round(c.len * RATE), notes);
+        this.engine.addMidi(c.lane, n, Math.round(c.at * RATE), Math.round(c.len * RATE), notes, controls);
       }
       this.midiPlaced.set(c.id, { lane: c.lane, key, at: c.at });
     }
@@ -465,7 +469,7 @@ export class Song {
       pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(),
     });
     await s.syncNow();
-    const live = new Set(['loop', 'metronome', 'countin', 'record', 'offset', 'arm', 'monitor', 'input', 'seek', 'play', 'stop', 'spectrum', 'editor', 'note', 'audition']);
+    const live = new Set(['loop', 'metronome', 'countin', 'record', 'offset', 'arm', 'monitor', 'input', 'seek', 'play', 'stop', 'spectrum', 'editor', 'note', 'audition', 'control', 'midimapped', 'miditargets']);
     return rec.messages.filter((m) => !live.has(m.type));
   }
 
@@ -491,8 +495,31 @@ export class Song {
     this.world.items = [...this.world.items.filter((i) => i.room !== room.id), ...items];
   }
 
+  // A change made live, as a MIDI controller turns a knob: shown at once and heard through
+  // `push` (which tells the engine just what changed, cheaply); kept as one undo step, and the
+  // engine brought fully in line, when it settles (settle(), or the next change).
+  live(label, fn, push) {
+    if (!this.liveStep) this.liveStep = { label, state: this.snapshot() };
+    const result = fn(this.world, this.roomId);
+    this.dirty = true;
+    this.emit();
+    push?.(this);
+    return result;
+  }
+
+  settle() {
+    const s = this.liveStep;
+    this.liveStep = null;
+    if (!s || s.state === this.snapshot()) return;
+    this.undos.push(s);
+    if (this.undos.length > UNDO_LIMIT) this.undos.shift();
+    this.redos = [];
+    this.sync();
+  }
+
   // Makes a change to the song as one undoable step.
   async change(label, fn) {
+    this.settle();
     const before = this.snapshot();
     const result = fn(this.world, this.roomId);
     if (this.snapshot() === before) return result;
@@ -508,6 +535,7 @@ export class Song {
   async undo() { return this.step(this.undos, this.redos); }
   async redo() { return this.step(this.redos, this.undos); }
   async step(from, to) {
+    this.settle();
     const s = from.pop();
     if (!s) return null;
     to.push({ label: s.label, state: this.snapshot() });
@@ -646,6 +674,7 @@ export class Song {
     const midi = this.midiClips().map((c) => ({
       track: c.lane, start: Math.round(c.at * RATE), len: Math.round(c.len * RATE),
       notes: c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]),
+      controls: controlFrames(c.controls),
     }));
     const automation = this.tracks().flatMap((t) => L.AUTOMATABLE.filter((a) => t.automation[a.key]).map((a) => ({
       track: t.lane, param: a.param, points: t.automation[a.key].map(([s, v]) => [Math.round(s * RATE), v]),

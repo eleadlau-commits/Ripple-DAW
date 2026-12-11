@@ -10,9 +10,9 @@ use ripple_engine::master::LimiterSettings;
 use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings};
 use ripple_engine::synth::SynthSettings;
 use ripple_engine::{
-    new, Clip, Command, Config, Envelope, Input, LiveNote, MidiClip, Monitor, Note, NoteEvent,
-    Notes, Param, Plugin, Sample, SessionClip, Slot, TempoMap, TrackInput, Transport, RETURNS,
-    RETURN_LANE,
+    new, Clip, Command, Config, Control, Envelope, EventKind, Input, LiveNote, MidiClip, Monitor,
+    Note, NoteEvent, Notes, Param, Plugin, Sample, SessionClip, Slot, TempoMap, TrackInput,
+    Transport, RETURNS, RETURN_LANE,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -415,6 +415,20 @@ fn process_never_allocates_or_frees() {
                     velocity: 0.8,
                 })
                 .collect();
+            // Controller lanes: pitch bend, the mod wheel and the sustain pedal, stepping along.
+            let controls: Vec<Control> = (0..60)
+                .map(|i| Control {
+                    at: i * 200,
+                    kind: [
+                        EventKind::Bend,
+                        EventKind::Cc,
+                        EventKind::Cc,
+                        EventKind::Pressure,
+                    ][i as usize % 4],
+                    number: [0, 1, 64, 0][i as usize % 4],
+                    value: (i % 3) as f32 * 0.5 - 0.25,
+                })
+                .collect();
             for track in [6, 7] {
                 ctl.send(Command::SetInstrument {
                     track,
@@ -432,7 +446,7 @@ fn process_never_allocates_or_frees() {
                         id: 1,
                         start: (round as u64 % 3) * 200,
                         len: 12_000,
-                        notes: Arc::new(Notes::new(notes.clone())),
+                        notes: Arc::new(Notes::with_controls(notes.clone(), controls.clone())),
                     },
                 })
                 .unwrap();
@@ -509,6 +523,24 @@ fn process_never_allocates_or_frees() {
             ctl.send(Command::NoteOff {
                 track: 7,
                 pitch: ((round + 97) % 100) as u8,
+            })
+            .unwrap();
+        }
+        // Live controllers on the synth / sampler track and the player track, and refused ones.
+        for (track, kind, number) in [
+            (6, EventKind::Bend, 0),
+            (6, EventKind::Cc, 1),
+            (6, EventKind::Cc, 64),
+            (7, EventKind::Cc, 64),
+            (7, EventKind::Bend, 0),
+            (99, EventKind::Cc, 7),
+            (6, EventKind::Note, 0),
+        ] {
+            ctl.send(Command::Control {
+                track,
+                kind,
+                number,
+                value: (round % 5) as f32 * 0.4 - 0.8,
             })
             .unwrap();
         }
@@ -670,7 +702,23 @@ fn process_never_allocates_or_frees() {
                     id: round,
                     start: 0,
                     len: 4000,
-                    notes: Arc::new(Notes::new(notes)),
+                    notes: Arc::new(Notes::with_controls(
+                        notes,
+                        vec![
+                            Control {
+                                at: 100,
+                                kind: EventKind::Bend,
+                                number: 0,
+                                value: 0.5,
+                            },
+                            Control {
+                                at: 1200,
+                                kind: EventKind::Cc,
+                                number: 64,
+                                value: 1.0,
+                            },
+                        ],
+                    )),
                 }),
                 len: 2400,
             };
@@ -820,6 +868,12 @@ fn process_never_allocates_or_frees() {
                 pitch: ((round as u64 + i) % 90) as u8,
                 velocity: if i % 2 == 0 { 0.6 } else { 0.0 },
                 at: (clock + i * 37).saturating_sub(100),
+                // Every fifth a controller: bend, the pedal.
+                kind: match i % 5 {
+                    3 => EventKind::Bend,
+                    4 => EventKind::Cc,
+                    _ => EventKind::Note,
+                },
             });
         }
         // Odd block sizes, including one larger than max_block.

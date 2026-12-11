@@ -2,7 +2,8 @@
 //! (MIT or Apache-2.0, coupler-rs/vst3-rs). It multiplies its input by its Gain parameter (ramping
 //! through each block's points, sample-accurately, as hosts expect), adds
 //! 0.1 for every note-on in a block (so tests can hear notes arrive), adds 1 when it is run
-//! offline (so tests can hear the process mode), and keeps the gain as its state. Not shipped.
+//! offline (so tests can hear the process mode), and keeps the gain as its state. Its controller
+//! maps MIDI CC 7 to the Gain (IMidiMapping). Not shipped.
 
 #![allow(non_upper_case_globals)]
 // The VST3 enum types differ between Windows and other systems, so casts that are no-ops here
@@ -412,7 +413,24 @@ struct GainController {
 }
 
 impl Class for GainController {
-    type Interfaces = (IEditController,);
+    type Interfaces = (IEditController, IMidiMapping);
+}
+
+// CC 7 (channel volume) moves the Gain, so tests can hear a host map controllers.
+impl IMidiMappingTrait for GainController {
+    unsafe fn getMidiControllerAssignment(
+        &self,
+        bus_index: i32,
+        _channel: i16,
+        midi_controller_number: CtrlNumber,
+        id: *mut ParamID,
+    ) -> tresult {
+        if bus_index == 0 && midi_controller_number == 7 && !id.is_null() {
+            *id = 0;
+            return kResultOk;
+        }
+        kResultFalse
+    }
 }
 
 impl GainController {

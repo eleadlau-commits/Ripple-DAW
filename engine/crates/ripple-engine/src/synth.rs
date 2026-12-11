@@ -211,12 +211,71 @@ impl Env {
     }
 }
 
+/// What a MIDI controller does to a built-in instrument: pitch bend (±[`dsp::BEND_RANGE`]
+/// semitones), the mod wheel (CC 1: vibrato) and the sustain pedal (CC 64: note-offs wait
+/// until it is let go).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Controls {
+    /// -1..1.
+    pub bend: f32,
+    /// The mod wheel, 0..1.
+    pub modulation: f32,
+    pub sustain: bool,
+    /// The vibrato's phase, cycles.
+    phase: f32,
+}
+
+/// The longest stretch one pitch is held for while the vibrato sways.
+pub(crate) const SWAY: usize = 64;
+
+impl Controls {
+    /// Applies a controller (`kind` as [`crate::EventKind`], `value` in its range). Returns
+    /// true when the sustain pedal was just let go: the notes it held are to be released.
+    pub fn set(&mut self, kind: crate::EventKind, number: u8, value: f32) -> bool {
+        match kind {
+            crate::EventKind::Bend => self.bend = value.clamp(-1.0, 1.0),
+            crate::EventKind::Cc if number == 1 => self.modulation = value.clamp(0.0, 1.0),
+            crate::EventKind::Cc if number == 64 => {
+                let was = self.sustain;
+                self.sustain = value >= 0.5;
+                return was && !self.sustain;
+            }
+            // Reset all controllers.
+            crate::EventKind::Cc if number == 121 => {
+                let was = self.sustain;
+                *self = Controls::default();
+                return was;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Whether the pitch is left alone (no bend, no vibrato).
+    pub fn still(&self) -> bool {
+        self.bend == 0.0 && self.modulation == 0.0
+    }
+
+    /// The pitch ratio for the next `n` frames (at most [`SWAY`] while the vibrato sways),
+    /// moving the vibrato on.
+    pub fn ratio(&mut self, n: usize) -> f32 {
+        let semis = crate::dsp::bend_semitones(self.bend, self.modulation, self.phase);
+        if self.modulation > 0.0 {
+            self.phase += n as f32 * crate::dsp::VIBRATO_HZ / FS;
+            self.phase -= self.phase.floor();
+        }
+        crate::dsp::semitone_ratio(semis)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Voice {
     note: u8,
     velocity: f32,
     /// Held (no note-off yet).
     gate: bool,
+    /// Let go while the sustain pedal was down: released when it comes up.
+    pedal: bool,
     /// When it started, for stealing the oldest.
     age: u64,
     phase: [f32; 3],
@@ -232,6 +291,7 @@ impl Voice {
         note: 0,
         velocity: 0.0,
         gate: false,
+        pedal: false,
         age: 0,
         phase: [0.0; 3],
         tri: [0.0; 2],
@@ -255,6 +315,7 @@ pub struct Synth {
     ratio2: f32,
     voices: [Voice; VOICES],
     clock: u64,
+    controls: Controls,
 }
 
 impl Default for Synth {
@@ -267,6 +328,7 @@ impl Default for Synth {
             ratio2: 1.0,
             voices: [Voice::IDLE; VOICES],
             clock: 0,
+            controls: Controls::default(),
         };
         s.set(&SynthSettings::default());
         s
@@ -320,6 +382,7 @@ impl Synth {
         v.note = note;
         v.velocity = velocity.clamp(0.0, 1.0);
         v.gate = true;
+        v.pedal = false;
         v.age = self.clock;
         v.amp.stage = Stage::Attack;
         v.filt.stage = Stage::Attack;
@@ -342,8 +405,13 @@ impl Synth {
     }
 
     pub fn note_off(&mut self, note: u8) {
+        let held = self.controls.sustain;
         for v in &mut self.voices {
             if v.gate && v.note == note {
+                if held {
+                    v.pedal = true;
+                    continue;
+                }
                 v.gate = false;
                 v.amp.stage = Stage::Release;
                 v.filt.stage = Stage::Release;
@@ -351,9 +419,34 @@ impl Synth {
         }
     }
 
+    /// A MIDI controller: pitch bend, the mod wheel, the sustain pedal.
+    pub fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
+        if self.controls.set(kind, number, value) {
+            for v in &mut self.voices {
+                if v.gate && v.pedal {
+                    v.gate = false;
+                    v.pedal = false;
+                    v.amp.stage = Stage::Release;
+                    v.filt.stage = Stage::Release;
+                }
+            }
+        }
+    }
+
+    /// The controllers as they stand.
+    pub fn controls(&self) -> &Controls {
+        &self.controls
+    }
+
+    /// Bend, mod wheel and pedal back to rest (the transport stopped or jumped).
+    pub fn reset_controls(&mut self) {
+        self.control(crate::EventKind::Cc, 121, 0.0);
+    }
+
     /// Lets every held note go (stop, seek, a loop's wrap).
     pub fn release_all(&mut self) {
         for v in &mut self.voices {
+            v.pedal = false;
             if v.active() {
                 v.gate = false;
                 v.amp.stage = Stage::Release;
@@ -364,12 +457,31 @@ impl Synth {
 
     /// Adds the voices into `left` and `right`. Returns whether anything sounded.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        if self.controls.still() {
+            return self.render(left, right, 1.0);
+        }
+        // Bent, or swaying: a pitch for each short stretch.
+        let mut any = false;
+        let step = if self.controls.modulation > 0.0 {
+            SWAY
+        } else {
+            left.len().max(1)
+        };
+        for (l, r) in left.chunks_mut(step).zip(right.chunks_mut(step)) {
+            let ratio = self.controls.ratio(l.len());
+            any |= self.render(l, r, ratio);
+        }
+        any
+    }
+
+    /// Adds the voices, every pitch times `ratio`.
+    fn render(&mut self, left: &mut [f32], right: &mut [f32], ratio: f32) -> bool {
         let s = self.s;
         let k = 2.0 - 2.0 * s.resonance; // damping
         let mut any = false;
         for v in self.voices.iter_mut().filter(|v| v.active()) {
             any = true;
-            let f1 = note_hz(v.note as f32);
+            let f1 = note_hz(v.note as f32) * ratio;
             let dt = [f1 / FS, f1 * self.ratio2 / FS, f1 * 0.5 / FS];
             let level = self.gain * (0.3 + 0.7 * v.velocity);
             let base = s.cutoff.ln() + s.velocity_filter * v.velocity * std::f32::consts::LN_2;
@@ -514,6 +626,74 @@ mod tests {
         let mut s = Synth::default();
         s.note_on(60, 1.0);
         s.note_on(60, 0.0);
+        assert!(s.voices.iter().all(|v| !v.gate));
+    }
+
+    fn sine() -> Synth {
+        let mut s = Synth::default();
+        s.set(&SynthSettings {
+            osc1: Wave::Sine,
+            osc2_mix: 0.0,
+            cutoff: 18_000.0,
+            filter_env: 0.0,
+            ..Default::default()
+        });
+        s
+    }
+
+    #[test]
+    fn a_pitch_bend_moves_the_note_two_semitones() {
+        let mut s = sine();
+        s.note_on(69, 1.0);
+        s.control(crate::EventKind::Bend, 0, 1.0);
+        let out = render(&mut s, 48_000);
+        let want = 440.0 * 2f32.powf(2.0 / 12.0);
+        let p = pitch(&out[4800..]);
+        assert!((p - want).abs() < 3.0, "{p} for {want}");
+        s.control(crate::EventKind::Bend, 0, -0.5);
+        let out = render(&mut s, 48_000);
+        let p = pitch(&out[4800..]);
+        let want = 440.0 * 2f32.powf(-1.0 / 12.0);
+        assert!((p - want).abs() < 3.0, "{p} for {want}");
+        s.reset_controls();
+        assert!(s.controls().still());
+    }
+
+    #[test]
+    fn the_mod_wheel_sways_the_pitch() {
+        let mut s = sine();
+        s.note_on(69, 1.0);
+        s.control(crate::EventKind::Cc, 1, 1.0);
+        let out = render(&mut s, 48_000);
+        // Pitch over 20 ms windows: it moves up and down around 440 Hz.
+        let pitches: Vec<f32> = out[4800..].chunks(960).map(pitch).collect();
+        let (lo, hi) = pitches
+            .iter()
+            .fold((f32::MAX, 0f32), |(a, b), &p| (a.min(p), b.max(p)));
+        assert!(lo < 432.0 && hi > 448.0, "{lo}..{hi}");
+        let mean = pitch(&out[4800..]);
+        assert!((mean - 440.0).abs() < 4.0, "{mean}");
+    }
+
+    #[test]
+    fn the_sustain_pedal_holds_notes_until_it_is_let_go() {
+        let mut s = sine();
+        s.control(crate::EventKind::Cc, 64, 1.0);
+        s.note_on(60, 1.0);
+        s.note_off(60);
+        render(&mut s, 24_000);
+        assert!(s.voices.iter().any(|v| v.gate), "held by the pedal");
+        // The same key again while held takes its own voice back.
+        s.note_on(60, 1.0);
+        s.note_off(60);
+        assert_eq!(s.voices.iter().filter(|v| v.gate).count(), 1);
+        s.control(crate::EventKind::Cc, 64, 0.0);
+        assert!(s.voices.iter().all(|v| !v.gate), "let go with the pedal");
+        render(&mut s, 48_000);
+        assert!(!s.active());
+        // Without the pedal a note-off ends the note at once.
+        s.note_on(62, 1.0);
+        s.note_off(62);
         assert!(s.voices.iter().all(|v| !v.gate));
     }
 }

@@ -8,6 +8,12 @@
 // click on a note removes it. Drag a bar in the
 // velocity lane to change that note, or the whole selection by the same amount.
 //
+// Under the velocity lane, a controller lane (Lane in the tool bar: pitch bend, the mod wheel,
+// CC 7, 11, 64, pressure or any CC): click to add a point, drag one (Shift: only its value, Alt:
+// off the grid), double-click one to delete it; in Draw mode drag across to draw steps on the
+// grid. Lines join the points; the engine plays them as steps (core/lite.js controlSteps).
+// Ctrl+D copies the lanes under the duplicated notes with them.
+//
 // Keys (also in the command palette): arrows move the selection (up and down a semitone, or a
 // scale degree in scale mode; Shift an octave; left and right a grid step; Shift+left and right
 // change the length), Alt+up and down velocity, Ctrl+U quantise (Ctrl+Shift+U its settings),
@@ -24,6 +30,8 @@ const RULER = 18;
 const ROW = 11;
 const EDGE = 6;
 const VEL_H = 64;
+const CC_H = 76;
+const LANE_KEY_STORE = 'ripple-lite:roll-lane';
 const BLACK = new Set([1, 3, 6, 8, 10]);
 const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const GRIDS = [4, 2, 1, 0.5, 0.25, 0.125, 0.0625, 1 / 3, 1 / 6, 1 / 12];
@@ -65,7 +73,8 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   let q = { grid: 0, amount: 100, start: true, end: false }; // grid 0: the roll's grid
   try { q = { ...q, ...JSON.parse(localStorage.getItem(Q_KEY) || '{}') }; } catch { /* defaults */ }
 
-  const st = { id: null, notes: [], sel: new Set(), grid: 0.25, scroll: 40, drag: null, focus: false, lastLen: 0.25, draw: false, fold: null, hint: null };
+  const st = { id: null, notes: [], cc: {}, sel: new Set(), grid: 0.25, scroll: 40, drag: null, focus: false, lastLen: 0.25, draw: false, fold: null, hint: null, lane: null, ccSel: null };
+  try { st.lane = localStorage.getItem(LANE_KEY_STORE) || null; } catch { /* private mode */ }
 
   // open(id, src) edits something other than an arrangement clip (a Session View slot): src =
   // { clip() → { lane, at, offset, len, name, notes } | null, commit(label, notes), beat() →
@@ -98,11 +107,13 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     const beats = c ? clipBeats(c) : 4;
     const from = c ? c.offset : 0;
     const ppb = (W - KEYS_W - 8) / Math.max(1, beats);
-    const bottom = Math.max(RULER + ROW, H - VEL_H);
+    // The controller lane at the bottom (when one is picked), the velocity lane above it.
+    const velBottom = st.lane ? Math.max(RULER + ROW + VEL_H, H - CC_H) : H;
+    const bottom = Math.max(RULER + ROW, velBottom - VEL_H);
     const index = new Map(list.map((p, i) => [p, i]));
     const row = (y) => Math.max(0, Math.min(list.length - 1, Math.floor((y - RULER) / ROW) + st.scroll));
     return {
-      W, H, from, beats, ppb, bottom, rows: list, index, row,
+      W, H, from, beats, ppb, bottom, velBottom, rows: list, index, row,
       x: (t) => KEYS_W + (t - from) * ppb,
       t: (x) => from + (x - KEYS_W) / ppb,
       y: (p) => (index.has(p) ? RULER + (index.get(p) - st.scroll) * ROW : null),
@@ -133,6 +144,10 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     const c = clip();
     if (!c) return;
     st.notes = c.notes.map((n) => ({ ...n }));
+    st.cc = L.ccLanesOf(c.cc);
+    st.ccSel = null;
+    // A clip with lanes shows its first, if none is picked.
+    if (!st.lane && Object.keys(st.cc).length) st.lane = Object.keys(st.cc)[0];
     st.focus = true;
     size();
     home();
@@ -148,6 +163,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       // The song keeps notes sorted: find the selected ones again by what they are.
       const picked = [...st.sel].map((i) => st.notes[i]).filter(Boolean);
       st.notes = c.notes.map((n) => ({ ...n }));
+      st.cc = L.ccLanesOf(c.cc);
       const same = (a, b) => a.p === b.p && Math.abs(a.t - b.t) < 1e-9;
       st.sel = new Set(st.notes.map((n, i) => (picked.some((x) => same(n, x)) ? i : -1)).filter((i) => i >= 0));
     }
@@ -157,8 +173,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
 
   function commit(label) {
     const notes = st.notes.map((n) => ({ ...n }));
-    if (st.src) st.src.commit(label, notes);
-    else change(label, (w) => L.updateMidi(w, st.id, { notes }));
+    const cc = L.ccLanesOf(st.cc);
+    if (st.src) st.src.commit(label, notes, cc);
+    else change(label, (w) => L.updateMidi(w, st.id, { notes, cc }));
   }
 
   // Applies a pure edit to the selection (all notes when nothing is selected) as one undo step.
@@ -216,7 +233,121 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     return best?.i ?? null;
   }
 
-  const velFromY = (y, k) => N.clampVel(1 + (126 * (k.H - 6 - y)) / (VEL_H - 14));
+  const velFromY = (y, k) => N.clampVel(1 + (126 * (k.velBottom - 6 - y)) / (VEL_H - 14));
+
+  // ---- The controller lane ----
+
+  const laneTop = (k) => k.velBottom + 16;
+  const laneBottom = (k) => k.H - 6;
+  // A lane value at y, and the y of a value.
+  function ccFromY(y, k, info) {
+    const f = Math.max(0, Math.min(1, (laneBottom(k) - y) / (laneBottom(k) - laneTop(k))));
+    return Math.round(info.min + f * (info.max - info.min));
+  }
+  const ccY = (v, k, info) => laneBottom(k) - ((v - info.min) / (info.max - info.min)) * (laneBottom(k) - laneTop(k));
+  const lanePts = () => st.cc[st.lane] || [];
+  // The point under (x, y) in the lane, or null.
+  function hitCc(x, y, k, info) {
+    let best = null;
+    lanePts().forEach(([t, v], i) => {
+      const d = Math.hypot(k.x(t) - x, ccY(v, k, info) - y);
+      if (d <= 6 && (!best || d < best.d)) best = { i, d };
+    });
+    return best?.i ?? null;
+  }
+  function setLane(points) {
+    const p = L.lanePoints(points, st.lane);
+    if (p.length) st.cc = { ...st.cc, [st.lane]: p };
+    else { const { [st.lane]: _, ...rest } = st.cc; st.cc = rest; }
+  }
+  // A lane's text for a value: a bend in semitones, a pedal on or off, the rest as numbers.
+  function ccText(info, v) {
+    if (info.kind === 1) return `${v > 0 ? '+' : ''}${((v / 8192) * 2).toFixed(2)} st`;
+    if (info.kind === 0 && info.number >= 64 && info.number <= 69) return `${v} (${v >= 64 ? 'on' : 'off'})`;
+    return String(v);
+  }
+
+  function drawLane(k, color) {
+    const info = L.laneInfo(st.lane);
+    if (!info) return;
+    const top = k.velBottom;
+    g.fillStyle = '#0b0c10';
+    g.fillRect(0, top, k.W, k.H - top);
+    g.fillStyle = '#22262f';
+    g.fillRect(0, top, k.W, 1);
+    const y0 = laneTop(k), y1 = laneBottom(k);
+    g.fillStyle = 'rgba(255,255,255,0.04)';
+    g.fillRect(KEYS_W, Math.round(ccY(info.kind === 1 ? 0 : (info.min + info.max) / 2, k, info)), k.W - KEYS_W, 1);
+    g.fillStyle = '#5b6070';
+    g.font = '600 9px system-ui';
+    g.textBaseline = 'middle';
+    g.fillText(info.short.toUpperCase(), 6, top + 12);
+    const pts = lanePts();
+    if (!pts.length) {
+      g.fillStyle = '#3a4050';
+      g.fillText(st.draw ? 'Drag to draw' : 'Click to add a point', KEYS_W + 8, (y0 + y1) / 2);
+      return;
+    }
+    g.save();
+    g.beginPath();
+    g.rect(KEYS_W, top + 1, k.W - KEYS_W, k.H - top);
+    g.clip();
+    // The line, flat before the first point and after the last; the area under it.
+    const xs = pts.map(([t]) => k.x(t)), ys = pts.map(([, v]) => ccY(v, k, info));
+    const base = ccY(info.kind === 1 ? 0 : info.min, k, info);
+    g.beginPath();
+    g.moveTo(KEYS_W, ys[0]);
+    for (let i = 0; i < pts.length; i++) g.lineTo(xs[i], ys[i]);
+    g.lineTo(k.W, ys[ys.length - 1]);
+    g.lineTo(k.W, base);
+    g.lineTo(KEYS_W, base);
+    g.closePath();
+    g.globalAlpha = 0.18;
+    g.fillStyle = color;
+    g.fill();
+    g.globalAlpha = 1;
+    g.beginPath();
+    g.moveTo(KEYS_W, ys[0]);
+    for (let i = 0; i < pts.length; i++) g.lineTo(xs[i], ys[i]);
+    g.lineTo(k.W, ys[ys.length - 1]);
+    g.strokeStyle = color;
+    g.lineWidth = 1.5;
+    g.stroke();
+    // Points, unless they crowd (drawn steps).
+    if (pts.length < (k.W - KEYS_W) / 4) {
+      pts.forEach((_, i) => {
+        const on = st.ccSel === i;
+        g.fillStyle = on ? '#ffffff' : color;
+        g.fillRect(xs[i] - (on ? 3 : 2), ys[i] - (on ? 3 : 2), on ? 6 : 4, on ? 6 : 4);
+      });
+    }
+    g.restore();
+  }
+
+  // Draw mode: the drag paints the grid cells it crosses, each held at the value under it.
+  function paint(d, k, x, y, info) {
+    const cell = Math.floor((k.t(x) - k.from) / st.grid + 1e-9);
+    const v = ccFromY(y, k, info);
+    const prev = d.cell ?? cell;
+    const lo = Math.min(prev, cell), hi = Math.max(prev, cell);
+    for (let c = lo; c <= hi; c++) if (c >= 0 && c * st.grid < k.beats - 1e-9) d.cells.set(c, v);
+    if (!d.cells.size) return;
+    d.cell = cell;
+    const cells = [...d.cells.keys()].sort((a, b) => a - b);
+    const t0 = k.from + cells[0] * st.grid, t1 = k.from + (cells[cells.length - 1] + 1) * st.grid;
+    // A step per run of equal cells: its start and its end.
+    const steps = [];
+    cells.forEach((c, i) => {
+      const val = d.cells.get(c), end = [k.from + (c + 1) * st.grid, val];
+      if (i && cells[i - 1] === c - 1 && d.cells.get(cells[i - 1]) === val) steps[steps.length - 1] = end;
+      else steps.push([k.from + c * st.grid, val], end);
+    });
+    const before = d.base.filter(([t]) => t < t0 - 1e-9), after = d.base.filter(([t]) => t > t1 + 1e-9);
+    // Where the drawing ends, the lane goes back to what it was there.
+    const back = d.base.length && after.length === 0 && d.base[d.base.length - 1][0] > t0 ? [[t1, L.laneValueAt(d.base, t1)]] : [];
+    setLane([...before, ...steps, ...back, ...after]);
+    st.hint = { x, y, text: ccText(info, v) };
+  }
 
   function draw() {
     const c = clip();
@@ -299,11 +430,11 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     // Velocity lane
     const top = k.bottom;
     g.fillStyle = '#0b0c10';
-    g.fillRect(0, top, k.W, k.H - top);
+    g.fillRect(0, top, k.W, k.velBottom - top);
     g.fillStyle = '#22262f';
     g.fillRect(0, top, k.W, 1);
     g.fillStyle = 'rgba(255,255,255,0.04)';
-    for (const v of [32, 64, 96]) g.fillRect(KEYS_W, Math.round(k.H - 6 - ((v - 1) * (VEL_H - 14)) / 126), k.W - KEYS_W, 1);
+    for (const v of [32, 64, 96]) g.fillRect(KEYS_W, Math.round(k.velBottom - 6 - ((v - 1) * (VEL_H - 14)) / 126), k.W - KEYS_W, 1);
     g.fillStyle = '#5b6070';
     g.font = '600 9px system-ui';
     g.textBaseline = 'middle';
@@ -317,10 +448,11 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       const on = st.sel.has(i);
       g.fillStyle = on ? '#ffffff' : color;
       g.globalAlpha = on ? 0.95 : 0.7;
-      g.fillRect(x, k.H - 6 - h, 2, h);
-      g.fillRect(x - 1, k.H - 6 - h - 1, 5, 3);
+      g.fillRect(x, k.velBottom - 6 - h, 2, h);
+      g.fillRect(x - 1, k.velBottom - 6 - h - 1, 5, 3);
       g.globalAlpha = 1;
     }
+    if (st.lane) drawLane(k, color);
     // The playhead, when it is inside the clip.
     if (c) {
       const t = st.src ? st.src.beat?.() ?? -1 : beatIn(c, ui.playhead ?? 0);
@@ -369,6 +501,28 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     canvas.setPointerCapture(e.pointerId);
     const k = geo();
     const start = st.notes.map((n) => ({ ...n }));
+    if (st.lane && y >= k.velBottom) {
+      const info = L.laneInfo(st.lane);
+      const base = lanePts().map((p) => [...p]);
+      const i = hitCc(x, y, k, info);
+      if (i != null) {
+        st.ccSel = i;
+        st.drag = { kind: 'cc-move', x0: x, y0: y, base, i, moved: false };
+      } else if (st.draw) {
+        st.drag = { kind: 'cc-paint', x0: x, y0: y, base, cells: new Map(), moved: true };
+        paint(st.drag, k, x, y, info);
+      } else {
+        // A new point on the grid (Alt: where clicked), then dragged like any.
+        const t = e.altKey ? k.t(x) : N.snapBeat(k.t(x), st.grid);
+        const pt = [Math.max(k.from, t), ccFromY(y, k, info)];
+        const list = [...base, pt].sort((a, b) => a[0] - b[0]);
+        setLane(list);
+        st.ccSel = lanePts().findIndex((p) => p[0] === pt[0] && p[1] === pt[1]);
+        st.drag = { kind: 'cc-move', x0: x, y0: y, base: lanePts().map((p) => [...p]), i: st.ccSel, moved: true, made: true };
+      }
+      draw();
+      return;
+    }
     if (y >= k.bottom) {
       // The velocity lane: one bar, or the selection relatively.
       const i = hitVel(x);
@@ -401,6 +555,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     if (!d) {
       const k = geo();
       const h = x >= KEYS_W && y >= RULER ? hit(x, y) : null;
+      if (st.lane && y >= k.velBottom && x >= KEYS_W) { canvas.style.cursor = hitCc(x, y, k, L.laneInfo(st.lane)) != null ? 'move' : st.draw ? 'crosshair' : 'copy'; return; }
       const lane = y >= k.bottom && x >= KEYS_W;
       canvas.style.cursor = lane ? (hitVel(x) != null ? 'ns-resize' : 'default') : h ? (h.edge ? 'ew-resize' : 'grab') : st.draw ? 'crosshair' : 'default';
       return;
@@ -410,6 +565,23 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     const k = geo(d.rows);
     const grid = e.altKey && d.kind !== 'velocity' ? 1 / 64 : st.grid;
     st.hint = null;
+    if (d.kind === 'cc-move' || d.kind === 'cc-paint') {
+      const info = L.laneInfo(st.lane);
+      if (d.kind === 'cc-paint') paint(d, k, x, y, info);
+      else {
+        const [t0, v0] = d.base[d.i];
+        const t = e.shiftKey ? t0 : Math.max(k.from, e.altKey ? t0 + (x - d.x0) / k.ppb : N.snapBeat(t0 + (x - d.x0) / k.ppb, st.grid));
+        const v = ccFromY(ccY(v0, k, info) + (y - d.y0), k, info);
+        // It stays between its neighbours, so a drag never reorders the lane.
+        const lo = d.base[d.i - 1]?.[0] ?? -Infinity, hi = d.base[d.i + 1]?.[0] ?? Infinity;
+        const list = d.base.map((p) => [...p]);
+        list[d.i] = [Math.min(hi, Math.max(lo, t)), v];
+        st.cc = { ...st.cc, [st.lane]: list };
+        st.hint = { x, y, text: ccText(info, v) };
+      }
+      draw();
+      return;
+    }
     if (d.kind === 'box') {
       d.x = x;
       d.y = y;
@@ -448,6 +620,12 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     st.hint = null;
     if (!d) return;
     if (d.kind === 'box') { draw(); return; }
+    if (d.kind === 'cc-move' || d.kind === 'cc-paint') {
+      setLane(lanePts());
+      if (d.moved) commit(d.made ? 'Add controller point' : d.kind === 'cc-paint' ? 'Draw controller' : 'Move controller point');
+      else draw();
+      return;
+    }
     if (d.made) st.lastLen = st.notes[d.i].d;
     if (d.kind === 'resize' && !d.made && d.moved) st.lastLen = st.notes[d.i].d;
     if (d.moved) commit(d.made ? 'Add note' : d.kind === 'move' ? 'Move notes' : d.kind === 'resize' ? 'Note length' : 'Velocity');
@@ -472,6 +650,15 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
 
   canvas.addEventListener('dblclick', (e) => {
     const { x, y } = local(e);
+    const kk = geo();
+    if (st.lane && y >= kk.velBottom) {
+      const i = hitCc(x, y, kk, L.laneInfo(st.lane));
+      if (i == null) return;
+      setLane(lanePts().filter((_, j) => j !== i));
+      st.ccSel = null;
+      commit('Delete controller point');
+      return;
+    }
     if (x < KEYS_W || y < RULER || y >= geo().bottom || st.draw) return; // Draw mode: clicks do it
     const h = hit(x, y);
     if (h) {
@@ -522,6 +709,33 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   const legatoBtn = btn('Legato', 'Each note lasts until the next (Ctrl+L)', () => run('legato'));
   const revBtn = btn('Reverse', 'Reverse in time (Alt+R)', () => run('reverse'));
   const invBtn = btn('Invert', 'Turn upside down (Alt+I)', () => run('invert'));
+  const laneSel = el('select', 'roll-select roll-lane');
+  laneSel.title = 'The controller lane under the velocity lane: pitch bend, a CC or pressure';
+  laneSel.onchange = () => { pickLane(laneSel.value || null); laneSel.blur(); };
+  const clearLane = btn('Clear', 'Take every point of this lane away', () => { if (!lanePts().length) return; setLane([]); st.ccSel = null; commit('Clear controller lane'); });
+  function pickLane(key) {
+    st.lane = key;
+    st.ccSel = null;
+    try { if (key) localStorage.setItem(LANE_KEY_STORE, key); else localStorage.removeItem(LANE_KEY_STORE); } catch { /* private mode */ }
+    size();
+    clampScroll();
+    syncBar();
+    draw();
+  }
+  // The lanes in the list: the common ones, then every CC; those with points marked.
+  function laneOptions() {
+    const mark = (k) => (st.cc[k]?.length ? ' •' : '');
+    const groups = [['', [['', 'No controller lane']]], ['Common', L.CC_LANES.map((l) => [l.key, `${l.name}${mark(l.key)}`])], ['Every CC', Array.from({ length: 128 }, (_, n) => [`cc${n}`, `${L.laneInfo(`cc${n}`).name}${mark(`cc${n}`)}`])]];
+    const sig = JSON.stringify(groups);
+    if (laneSel.dataset.sig === sig) return;
+    laneSel.dataset.sig = sig;
+    laneSel.replaceChildren(...groups.map(([label, list]) => {
+      const parent = label ? el('optgroup') : document.createDocumentFragment();
+      if (label) parent.label = label;
+      for (const [v, text] of list) { const o = el('option', null, text); o.value = v; parent.append(o); }
+      return parent;
+    }));
+  }
   const vel = el('input', 'roll-vel');
   vel.type = 'number';
   vel.min = '1';
@@ -530,7 +744,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   const velLabel = el('label', 'roll-label', 'Vel');
   velLabel.append(vel);
   const group = (...xs) => { const s = el('span', 'roll-group'); s.append(...xs); return s; };
-  bar.append(name, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(legatoBtn, revBtn, invBtn), el('span', 'spacer'), velLabel, el('span', 'roll-hint', 'Esc closes'));
+  bar.append(name, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(legatoBtn, revBtn, invBtn), group(laneSel, clearLane), el('span', 'spacer'), velLabel, el('span', 'roll-hint', 'Esc closes'));
 
   // Keys typed in the bar's fields stay there; Esc hands the keys back to the roll.
   bar.addEventListener('keydown', (e) => {
@@ -569,6 +783,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     rootSel.disabled = modeSel.disabled = !sc.on;
     foldBtn.classList.toggle('on', st.fold === 'notes');
     foldScaleBtn.classList.toggle('on', st.fold === 'scale');
+    laneOptions();
+    laneSel.value = st.lane || '';
+    clearLane.disabled = !st.lane || !lanePts().length;
   }
 
   function toggleDraw() { st.draw = !st.draw; syncBar(); draw(); }
@@ -644,7 +861,17 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   add('vel-field', 'Type the selection\'s velocity', ['Alt+V'], () => { vel.focus(); vel.select(); }, has);
   add('quantize', 'Quantise the selection, or the whole clip', ['Ctrl+U'], quantise);
   add('quantize-settings', 'Quantise settings', ['Ctrl+Shift+U'], openPop);
-  add('duplicate', 'Duplicate notes after the selection', ['Ctrl+D'], () => edit('Duplicate notes', (n, s) => N.duplicate(n, s, st.grid)), has);
+  add('duplicate', 'Duplicate notes (and the controller lanes under them) after the selection', ['Ctrl+D'], () => {
+    // The lanes under the notes' span go with them, by the same distance.
+    const sel = [...st.sel].map((i) => st.notes[i]).filter(Boolean);
+    if (sel.length) {
+      const from = Math.min(...sel.map((n) => n.t));
+      const span = Math.max(...sel.map((n) => n.t + n.d)) - from;
+      const by = Math.max(st.grid, Math.ceil(span / st.grid - 1e-6) * st.grid);
+      st.cc = L.mergeLanes(st.cc, L.lanesIn(st.cc, from, from + by, by));
+    }
+    edit('Duplicate notes', (n, s) => N.duplicate(n, s, st.grid));
+  }, has);
   add('legato', 'Legato: each note lasts until the next', ['Ctrl+L'], () => edit('Legato', N.legato));
   add('reverse', 'Reverse notes in time', ['Alt+R'], () => edit('Reverse', N.reverse));
   add('invert', 'Invert notes (upside down)', ['Alt+I'], () => edit('Invert', N.invert));
@@ -684,6 +911,14 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     get id() { return st.id; },
     get selection() { return [...st.sel]; },
     notes: () => st.notes.map((n) => ({ ...n })), // what it shows (for the browser test)
+    lanes: () => JSON.parse(JSON.stringify(st.cc)),
+    pickLane,
+    // The controller lane's box, in page coordinates (for the browser test), or null.
+    laneBox() {
+      if (!st.lane) return null;
+      const k = geo(), r = canvas.getBoundingClientRect();
+      return { left: r.left + k.x(k.from), right: r.left + k.x(k.from + k.beats), top: r.top + laneTop(k), bottom: r.top + laneBottom(k), ppb: k.ppb };
+    },
     // Where note `i` is drawn, in page coordinates (for the browser test), or null if out of view.
     noteAt(i) {
       const n = st.notes[i], k = geo(), r = canvas.getBoundingClientRect();

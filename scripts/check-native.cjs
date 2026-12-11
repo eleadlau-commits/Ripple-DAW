@@ -230,6 +230,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       const t = ripple.engine.position() / 48000;
       window.__ripple({ type: 'midiin', pitch: 64, velocity: 100, t });
       window.__ripple({ type: 'midiin', pitch: 64, velocity: 0, t: t + 0.25 });
+      // The app played a bend itself and tells the page, which writes it down.
+      window.__ripple({ type: 'midicc', channel: 0, kind: 1, number: 0, value: 0.5 });
     });
     const clipsBefore = await page.evaluate(() => ripple.song.midiClips().length);
     await page.keyboard.press('Space');
@@ -239,6 +241,26 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.equal(recorded[0].p, 64);
     assert.equal(await page.evaluate(() => window.__midiAsked), 0, 'Web MIDI stays out of it');
     assert.ok(!(await page.evaluate(() => window.__sent.some((m) => m.type === 'note' && m.pitch === 64))), 'nothing doubled through the page');
+    const bent = await page.evaluate(() => ripple.song.midiClips().find((c) => c.name === 'Recorded').controls);
+    assert.ok(bent.some((x) => x[1] === 1 && Math.abs(x[3] - 0.5) < 0.01), `the bend was recorded: ${JSON.stringify(bent)}`);
+    assert.ok(!(await page.evaluate(() => window.__sent.some((m) => m.type === 'control'))), 'nor its controllers');
+
+    // MIDI map mode with the app's MIDI: a CC the app forwards maps track 5's volume; the app
+    // is told CC 7 is mapped (so it stops playing it); then CC 7 moves the volume.
+    await page.keyboard.press('Control+Alt+k');
+    await page.click('.head >> nth=4 >> .vol');
+    await page.evaluate(() => window.__ripple({ type: 'midicc', channel: 0, kind: 0, number: 7, value: 0.5 }));
+    await page.waitForFunction(() => ripple.song.room.midiMap?.length === 1 && ripple.song.room.midiMap[0].target === 'track:4:gain');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midimapped' && m.ccs.join() === '7' && m.notes.length === 0));
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => window.__ripple({ type: 'midicc', channel: 0, kind: 0, number: 7, value: 0 }));
+    await page.waitForFunction(() => ripple.song.tracks()[4].gain === 0, null, { timeout: 3000 });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'gain' && m.track === 4 && m.gain === 0), null, { timeout: 3000 });
+    await page.keyboard.press('Control+Alt+k');
+    await page.click('.head >> nth=4 >> .vol');
+    await page.keyboard.press('Delete');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midimapped' && m.ccs.length === 0));
+    await page.keyboard.press('Escape');
     await page.keyboard.press('a');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'miditargets' && m.tracks.length === 0), null, { timeout: 5000 });
 

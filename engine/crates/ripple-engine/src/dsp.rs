@@ -35,6 +35,40 @@ pub fn envelope_at(points: &[(u64, f32)], frame: u64) -> Option<f32> {
     Some(a.1 + (b.1 - a.1) * t as f32)
 }
 
+/// How far a full pitch bend moves the built-in instruments, semitones (the MIDI default).
+pub const BEND_RANGE: f32 = 2.0;
+/// How far the mod wheel at the top sways the built-in instruments' pitch (vibrato), semitones.
+pub const VIBRATO_DEPTH: f32 = 0.5;
+/// The vibrato's rate, Hz.
+pub const VIBRATO_HZ: f32 = 5.5;
+
+/// A 14-bit pitch bend (0..16384, 8192 the centre) as -1..1: the top is a hair under 1, as
+/// MIDI has one more step below the centre than above it.
+pub fn bend_value(lsb: u8, msb: u8) -> f32 {
+    let v = ((msb as i32 & 127) << 7) | (lsb as i32 & 127);
+    (v - 8192) as f32 / 8192.0
+}
+
+/// The pitch, in semitones, of a bend (-1..1) plus the vibrato's sway at `phase` (cycles) for
+/// a mod wheel at `depth` (0..1).
+pub fn bend_semitones(bend: f32, depth: f32, phase: f32) -> f32 {
+    let sway = if depth > 0.0 {
+        depth.min(1.0) * VIBRATO_DEPTH * (phase * std::f32::consts::TAU).sin()
+    } else {
+        0.0
+    };
+    bend.clamp(-1.0, 1.0) * BEND_RANGE + sway
+}
+
+/// The frequency ratio of `semis` semitones.
+pub fn semitone_ratio(semis: f32) -> f32 {
+    if semis == 0.0 {
+        1.0
+    } else {
+        (semis * (std::f32::consts::LN_2 / 12.0)).exp()
+    }
+}
+
 /// Adds the part of `clip` that sounds in the block starting at timeline frame `from` into
 /// `left` and `right`. Returns whether anything sounded.
 pub(crate) fn mix_clip(clip: &Clip, from: u64, left: &mut [f32], right: &mut [f32]) -> bool {
@@ -575,6 +609,24 @@ mod tests {
     use super::*;
     use crate::Sample;
     use std::sync::Arc;
+
+    #[test]
+    fn a_bend_moves_two_semitones_and_the_wheel_sways_half_of_one() {
+        assert_eq!(bend_value(0, 64), 0.0, "8192 is the centre");
+        assert_eq!(bend_value(0, 0), -1.0);
+        assert!((bend_value(127, 127) - 1.0).abs() < 2e-4);
+        assert_eq!(bend_semitones(0.0, 0.0, 0.3), 0.0);
+        assert_eq!(bend_semitones(1.0, 0.0, 0.0), 2.0);
+        assert_eq!(bend_semitones(-3.0, 0.0, 0.0), -2.0, "clamped");
+        assert!(
+            (bend_semitones(0.0, 1.0, 0.25) - 0.5).abs() < 1e-6,
+            "the top of the sway"
+        );
+        assert!((bend_semitones(0.0, 0.5, 0.75) + 0.25).abs() < 1e-6);
+        assert_eq!(semitone_ratio(0.0), 1.0);
+        assert!((semitone_ratio(12.0) - 2.0).abs() < 1e-5);
+        assert!((semitone_ratio(-2.0) - 0.890_899).abs() < 1e-5);
+    }
 
     /// The clip's frame `t` of the timeline, one frame at a time, as mix_clip was first written.
     fn reference(clip: &Clip, t: u64) -> (f32, f32) {

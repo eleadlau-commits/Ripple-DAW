@@ -1321,6 +1321,7 @@ fn live_notes_on_a_muted_track_dont_pile_up() {
                 pitch: 40 + (i % 40) as u8,
                 velocity,
                 at: at + d,
+                kind: EventKind::Note,
             });
         }
         run(&mut e, 64);
@@ -1368,6 +1369,7 @@ fn timed_live_notes_land_on_their_frames() {
         pitch,
         velocity,
         at,
+        kind: EventKind::Note,
     };
     // Two blocks ahead, on their frames; one already late lands at the next block's start.
     assert!(live.send(note(60, 0.5, 164)));
@@ -1432,6 +1434,7 @@ fn the_synth_starts_a_timed_live_note_on_its_frame() {
         pitch: 69,
         velocity: 1.0,
         at: 64 + 40,
+        kind: EventKind::Note,
     });
     let (l, _) = run(&mut e, 64);
     assert!(l[..40].iter().all(|x| *x == 0.0), "silent before its frame");
@@ -3501,4 +3504,230 @@ fn a_latency_change_is_compensated_again() {
     let (l, _) = run(&mut e, 1024);
     assert_eq!(c.status().latency(), 400);
     assert_eq!(hits(&l), [500]);
+}
+
+// ---- MIDI controllers ----
+
+/// The pitch of `x` by upward zero crossings, Hz.
+fn crossing_hz(x: &[f32]) -> f32 {
+    let n = x.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+    n as f32 * SAMPLE_RATE as f32 / x.len() as f32
+}
+
+fn ctl(at: u64, kind: EventKind, number: u8, value: f32) -> Control {
+    Control {
+        at,
+        kind,
+        number,
+        value,
+    }
+}
+
+fn synth_track(c: &mut Controller) {
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine_synth()),
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_clips_bend_lane_bends_the_synth_and_a_seek_chases_it() {
+    let (mut e, mut c) = small();
+    synth_track(&mut c);
+    let note = Note {
+        start: 0,
+        len: 96_000,
+        pitch: 69,
+        velocity: 1.0,
+    };
+    // Up a whole tone from half a second in.
+    let notes = Notes::with_controls(vec![note], vec![ctl(24_000, EventKind::Bend, 0, 1.0)]);
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: MidiClip {
+            id: 1,
+            start: 0,
+            len: 96_000,
+            notes: Arc::new(notes),
+        },
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 48_000);
+    let before = crossing_hz(&l[2400..24_000]);
+    let after = crossing_hz(&l[26_400..]);
+    let up = 440.0 * 2f32.powf(2.0 / 12.0);
+    assert!((before - 440.0).abs() < 4.0, "{before}");
+    assert!((after - up).abs() < 4.0, "{after} for {up}");
+    // Stopped: the bend goes back to rest. Played again from inside the clip, past the step:
+    // the lane is chased, so the note sounds bent at once.
+    c.send(Command::Stop).unwrap();
+    run(&mut e, 4800);
+    c.send(Command::Seek(40_000)).unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 24_000);
+    // The note itself started before the seek, so it is not heard: only a lane is chased.
+    assert!(l.iter().all(|x| x.abs() < 1e-6), "notes aren't chased");
+    let s = e.tracks[0].synth.controls();
+    assert_eq!(s.bend, 1.0, "the bend chased");
+}
+
+#[test]
+fn a_sustain_lane_holds_notes_past_their_end() {
+    let (mut e, mut c) = small();
+    synth_track(&mut c);
+    let note = Note {
+        start: 0,
+        len: 4800,
+        pitch: 69,
+        velocity: 1.0,
+    };
+    let notes = Notes::with_controls(
+        vec![note],
+        vec![
+            ctl(0, EventKind::Cc, 64, 1.0),
+            ctl(24_000, EventKind::Cc, 64, 0.0),
+        ],
+    );
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: MidiClip {
+            id: 1,
+            start: 0,
+            len: 48_000,
+            notes: Arc::new(notes),
+        },
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 48_000);
+    assert!(
+        l[12_000..23_900].iter().any(|x| x.abs() > 0.3),
+        "held by the pedal after its end"
+    );
+    assert!(
+        l[25_000..].iter().all(|x| x.abs() < 1e-3),
+        "let go with the pedal"
+    );
+}
+
+#[test]
+fn live_controllers_bend_a_listening_track() {
+    let (mut e, mut c) = small();
+    synth_track(&mut c);
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: true,
+    })
+    .unwrap();
+    c.send(Command::NoteOn {
+        track: 0,
+        pitch: 69,
+        velocity: 1.0,
+    })
+    .unwrap();
+    c.send(Command::Control {
+        track: 0,
+        kind: EventKind::Bend,
+        number: 0,
+        value: -1.0,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 24_000);
+    let down = 440.0 * 2f32.powf(-2.0 / 12.0);
+    let hz = crossing_hz(&l[2400..]);
+    assert!((hz - down).abs() < 4.0, "{hz} for {down}");
+    // Not listening: a bend is not heard, but the pedal coming up always is.
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: false,
+    })
+    .unwrap();
+    c.send(Command::Control {
+        track: 0,
+        kind: EventKind::Cc,
+        number: 64,
+        value: 1.0,
+    })
+    .unwrap();
+    c.send(Command::Control {
+        track: 0,
+        kind: EventKind::Bend,
+        number: 0,
+        value: 0.0,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    let s = *e.tracks[0].synth.controls();
+    assert_eq!(s.bend, -1.0, "unheard");
+    assert!(!s.sustain, "the pedal going down is not heard either");
+    // An audio track refuses controllers.
+    c.send(Command::Control {
+        track: 1,
+        kind: EventKind::Cc,
+        number: 1,
+        value: 1.0,
+    })
+    .unwrap();
+    run(&mut e, 64);
+    assert_eq!(c.status().refused(), 1);
+}
+
+#[test]
+fn a_player_hears_a_clips_controllers_in_time_order_with_its_notes() {
+    let (mut e, mut c) = small();
+    synth_track(&mut c);
+    let (p, heard, _) = probe(0.0);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Instrument,
+        plugin: Some(p),
+    })
+    .unwrap();
+    let note = Note {
+        start: 100,
+        len: 50,
+        pitch: 60,
+        velocity: 1.0,
+    };
+    let notes = Notes::with_controls(
+        vec![note],
+        vec![
+            ctl(100, EventKind::Cc, 1, 0.5),
+            ctl(10, EventKind::Bend, 0, -0.25),
+            ctl(120, EventKind::Pressure, 0, 2.0),
+            // Not controllers: dropped.
+            ctl(0, EventKind::Note, 1, 1.0),
+            ctl(0, EventKind::Cc, 200, 1.0),
+        ],
+    );
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: MidiClip {
+            id: 1,
+            start: 1000,
+            len: 1000,
+            notes: Arc::new(notes),
+        },
+    })
+    .unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 2048);
+    let got: Vec<(u64, EventKind, u8, f32)> = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(t, e)| (*t, e.kind, e.pitch, e.velocity))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (1010, EventKind::Bend, 0, -0.25),
+            (1100, EventKind::Cc, 1, 0.5), // before the note-on on the same frame
+            (1100, EventKind::Note, 60, 1.0),
+            (1120, EventKind::Pressure, 0, 1.0), // clamped
+            (1150, EventKind::Note, 60, 1.0),
+        ]
+    );
 }

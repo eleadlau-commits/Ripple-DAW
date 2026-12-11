@@ -4,6 +4,10 @@
 // In the desktop app the app opens MIDI keyboards itself and plays them straight into the engine
 // on their frames (engine.nativeMidi()): the page then only says which tracks hear them
 // (syncTargets) and writes down the notes it is told of (nativeNote); Web MIDI stays out of it.
+//
+// Controllers (pitch bend, the mod wheel, the sustain pedal, any CC, channel pressure) go to the
+// same tracks and are written down into the recorded clip's lanes. Every note and CC is first
+// offered to MIDI mapping (onMessage): one it takes moves a control and is not played.
 
 export const COMPUTER_KEYS = 'AWSEDFTGYHUJKOLP';
 
@@ -34,11 +38,69 @@ export function notesFrom(events, from, to) {
   return out.filter((n) => n.t + n.d > 0).map((n) => (n.t < 0 ? { ...n, d: n.d + n.t, t: 0 } : n)).sort((a, b) => a.t - b.t || a.p - b.p);
 }
 
-export function createMidiInput({ engine, targets, now, onChange = () => {} }) {
+// A 14-bit pitch bend (two 7-bit halves) as -1..1, 0 the centre.
+export const bendValue = (lsb, msb) => ((((msb & 127) << 7) | (lsb & 127)) - 8192) / 8192;
+
+// The kinds of controller the engine takes (engine.js control): 0 a CC, 1 pitch bend, 2 pressure.
+const LANE_OF = (kind, number) => (kind === 1 ? 'bend' : kind === 2 ? 'press' : `cc${number}`);
+// Switch pedals (sustain, portamento, sostenuto, soft, legato, hold 2) are written as steps.
+const SWITCH = new Set([64, 65, 66, 67, 68, 69]);
+
+// Turns controller events with times (seconds on the time scale) into a clip's lanes (core/lite.js
+// cc): { [lane]: [[beats from `from`, value]] }, CCs and pressure 0..127, a bend -8192..8191.
+// A switch pedal's changes are steps.
+export function lanesFrom(events, from, beat) {
+  const out = {};
+  const last = new Map();
+  for (const e of events) {
+    const key = LANE_OF(e.kind, e.number);
+    const v = e.kind === 1 ? Math.max(-8192, Math.min(8191, Math.round(e.value * 8192))) : Math.round(Math.max(0, Math.min(1, e.value)) * 127);
+    // beat: seconds per beat, or a function from song seconds to beats from the clip's start.
+    const t = Math.max(0, typeof beat === 'function' ? beat(e.t) : (e.t - from) / beat);
+    const list = (out[key] ||= []);
+    const prev = last.get(key);
+    if (prev === v) continue;
+    if (e.kind === 0 && SWITCH.has(e.number) && prev != null) list.push([t, prev]);
+    list.push([t, v]);
+    last.set(key, v);
+  }
+  return out;
+}
+
+export function createMidiInput({ engine, targets, now, onChange = () => {}, onMessage = () => false }) {
   const state = { computer: false, octave: 60, velocity: 100, devices: 0 };
   const held = new Map(); // pitch → lanes it was sent to
-  let recording = null; // { events: [] }
+  let pedal = new Set(); // the lanes the sustain pedal went down on
+  let recording = null; // { events: [], controls: [] }
+  let recorded = []; // the last recording's controller events
   const nativeMidi = () => !!engine.nativeMidi?.();
+
+  // A controller to the target tracks (the pedal coming up also where it went down).
+  function control(kind, number, value) {
+    const lanes = new Set(targets());
+    if (kind === 0 && number === 64) {
+      if (value >= 0.5) for (const l of lanes) pedal.add(l);
+      else { for (const l of pedal) lanes.add(l); pedal = new Set(); }
+    }
+    for (const lane of lanes) engine.control?.(lane, kind, number, value);
+    recording?.controls.push({ kind, number, value, t: now() });
+  }
+
+  // One Web MIDI message: [status, data1, data2].
+  function message(data) {
+    const [status, d1 = 0, d2 = 0] = data;
+    const kind = status & 0xf0, channel = status & 0x0f;
+    if (kind === 0x90 || kind === 0x80) {
+      const v = kind === 0x90 ? d2 : 0;
+      if (onMessage({ type: 'note', channel, number: d1, value: v / 127 })) { if (!v) off(d1); return; }
+      if (v > 0) on(d1, v);
+      else off(d1);
+    } else if (kind === 0xb0) {
+      if (onMessage({ type: 'cc', channel, number: d1, value: d2 / 127 })) return;
+      control(0, d1, d2 / 127);
+    } else if (kind === 0xe0) control(1, 0, bendValue(d1, d2));
+    else if (kind === 0xd0) control(2, 0, d1 / 127);
+  }
 
   function on(p, v) {
     if (held.has(p)) off(p);
@@ -71,10 +133,7 @@ export function createMidiInput({ engine, targets, now, onChange = () => {} }) {
         n++;
         input.onmidimessage = (m) => {
           if (nativeMidi()) return; // the app plays the keyboard itself: don't double it
-          const [status, d1, d2] = m.data;
-          const kind = status & 0xf0;
-          if (kind === 0x90 && d2 > 0) on(d1, d2);
-          else if (kind === 0x80 || (kind === 0x90 && d2 === 0)) off(d1);
+          message(m.data);
         };
       }
       state.devices = n;
@@ -111,9 +170,18 @@ export function createMidiInput({ engine, targets, now, onChange = () => {} }) {
   }
 
   // A note the app played from its own MIDI input (velocity 0..127, 0 an off; t: seconds on
-  // the time scale where it landed): written down while recording.
-  function nativeNote(p, v, t) {
+  // the time scale where it landed; its channel, if known): written down while recording,
+  // unless mapping takes it (then the app didn't play it either, or it was learning).
+  function nativeNote(p, v, t, channel = -1) {
+    if (onMessage({ type: 'note', channel, number: p, value: v / 127, native: true })) return;
     recording?.events.push({ p, v, t });
+  }
+
+  // A controller from the app's MIDI input ({ channel, kind, number, value }): played already
+  // unless it is mapped; offered to mapping, and written down while recording.
+  function nativeControl(m) {
+    if (m.kind === 0 && onMessage({ type: 'cc', channel: m.channel ?? -1, number: m.number, value: m.value, native: true })) return;
+    recording?.controls.push({ kind: m.kind, number: m.number || 0, value: m.value, t: now() });
   }
 
   return {
@@ -121,6 +189,9 @@ export function createMidiInput({ engine, targets, now, onChange = () => {} }) {
     connect,
     syncTargets,
     nativeNote,
+    nativeControl,
+    message, // one Web MIDI message (for tests and the check scripts)
+    control,
     key,
     noteOn: on,
     noteOff: off,
@@ -129,12 +200,16 @@ export function createMidiInput({ engine, targets, now, onChange = () => {} }) {
       if (!v) for (const p of [...held.keys()]) off(p);
       onChange(state);
     },
-    startRecording() { recording = { events: [] }; },
+    startRecording() { recording = { events: [], controls: [] }; },
     // The notes played since startRecording, [{ p, t, d, v }] with t from `from` (seconds).
     stopRecording(from, to) {
       const events = recording?.events || [];
+      recorded = (recording?.controls || []).filter((e) => e.t < to);
       recording = null;
       return notesFrom(events, from, to);
     },
+    // The controllers moved in the last recording, as a clip's lanes from `from` (seconds),
+    // `beat` seconds a beat.
+    recordedLanes(from, beat) { return lanesFrom(recorded, from, beat); },
   };
 }

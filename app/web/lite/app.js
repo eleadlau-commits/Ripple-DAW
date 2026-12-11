@@ -11,6 +11,8 @@ import { createDevices } from './devices.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput } from './midi-input.js';
+import { createMidiMap } from './midimap.js';
+import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
 import { createMixer, createReturnRows } from './mixer.js';
 import { usesReturns } from './mixwasm.js';
@@ -47,6 +49,7 @@ const ui = {
   warpSel: null, warpHot: null, // a warp marker selected or under the pointer: { clip, i }
 };
 const selectOnly = (id) => { ui.sel = new Set(id ? [id] : []); };
+let midimap = null; // MIDI mapping (made below, once the controls it moves exist)
 
 // ---- Song changes ----
 
@@ -79,6 +82,7 @@ song.onChange(() => {
   session.render();
   renderBin();
   $('master-vol').textContent = dbText(Math.max(-70, L.toDb(L.masterOf(song.room).gain)));
+  midimap?.refresh();
   loadWaveforms();
 });
 
@@ -130,6 +134,8 @@ const midi = createMidiInput({
     return armed.length ? armed : [];
   },
   now: () => engine.position() / RATE,
+  // Every note and CC is first offered to MIDI mapping.
+  onMessage: (m) => midimap.handle(m),
   onChange: (m) => {
     const el = $('midi-status');
     el.textContent = m.computer ? `Keys C${Math.floor(m.octave / 12) - 1} · vel ${m.velocity}` : m.devices ? `MIDI ${m.devices}` : '';
@@ -139,9 +145,87 @@ const midi = createMidiInput({
 
 // Desktop app: its own MIDI input plays the armed instrument tracks; notes come back for recording.
 if (engine.native) {
-  engine.onMidiIn = (m) => midi.nativeNote(m.pitch, m.velocity, m.t);
+  engine.onMidiIn = (m) => midi.nativeNote(m.pitch, m.velocity, m.t, m.channel ?? -1);
+  engine.onMidiControl = (m) => midi.nativeControl(m);
   engine.onStatus(() => midi.syncTargets());
 }
+
+// ---- MIDI mapping (midimap.js): how a mapped control is read, moved and pressed ----
+
+// A track's or a return's settings, by lane.
+const ownerOf = (lane) => (L.isReturnLane(lane) ? L.returnsOf(song.room)[lane - L.RETURN_LANE] : ui.tracks[lane]);
+// Positions along a control's travel: volumes as the mixer's fader, sends with the same law up
+// to 0 dB, the rest as their automation lanes draw them.
+function posOf(key, v) {
+  if (key === 'gain') return faderPos(L.toDb(v));
+  if (/^send[A-H]$/.test(key)) return Math.min(1, Math.max(0, v) ** 0.25);
+  return L.targetY(key, v);
+}
+function valueOf(key, pos) {
+  if (key === 'gain') return L.fromDb(faderDb(pos));
+  if (/^send[A-H]$/.test(key)) return pos ** 4;
+  return L.targetValue(key, pos);
+}
+// Tells the engine what a live change to a lane changed, cheaply (the full sync follows when it
+// settles).
+function pushLane(lane) {
+  if (L.isReturnLane(lane)) { engine.returns(L.returnsOf(song.room)); return; }
+  const t = song.tracks()[lane];
+  if (t) { engine.track(lane, t); engine.fx(lane, t); }
+}
+midimap = createMidiMap({
+  song, change, root: $('midimap'), toast: (t) => toast(t),
+  onMode: (on) => $('midimap-btn').classList.toggle('on', on),
+  control: {
+    get(target) {
+      const p = L.targetParts(target);
+      if (p?.kind !== 'continuous') return null;
+      if (p.master) return faderPos(L.toDb(L.masterOf(song.room).gain));
+      const t = ownerOf(p.lane);
+      return t ? posOf(p.key, L.staticValue(t, p.key)) : null;
+    },
+    set(target, pos) {
+      const p = L.targetParts(target);
+      if (p?.kind !== 'continuous') return;
+      const label = `MIDI: ${L.targetName(target, song.room)}`;
+      if (p.master) {
+        const gain = valueOf('gain', pos);
+        song.live(label, (w, r) => L.setMaster(w, r, { gain }), () => engine.master(gain));
+        return;
+      }
+      const plug = L.plugOfKey(p.key);
+      if (plug) { engine.param?.(p.lane, plug.slot, plug.id, pos); return; }
+      const v = valueOf(p.key, pos);
+      song.live(label, (w, r) => L.setStaticValue(w, r, p.lane, p.key, v), () => pushLane(p.lane));
+    },
+    press(target) {
+      const p = L.targetParts(target);
+      if (!p) return;
+      if (p.action === 'play') { if (!ui.playing) playStop(); return; }
+      if (p.action === 'stop') { if (ui.playing) playStop(); else seek(0); return; }
+      if (p.action) { commands.run(p.action); return; }
+      if (p.scene != null && p.lane == null) { session.launchSceneOf(p.scene); return; }
+      if (p.scene != null) { session.launchSlotOf(p.lane, p.scene); return; }
+      if (p.key === 'arm') { if (!L.isReturnLane(p.lane)) toggleArm(p.lane); return; }
+      const t = ownerOf(p.lane);
+      if (t) change(p.key === 'mute' ? 'Mute' : 'Solo', (w, r) => L.setTrack(w, r, p.lane, { [p.key]: !t[p.key] }));
+    },
+    settle: () => song.settle(),
+    text(target, pos) {
+      const p = L.targetParts(target);
+      if (p?.master || p?.key === 'gain') return dbText(faderDb(pos));
+      if (!p?.key) return null;
+      if (p.key === 'pan') return panText(valueOf('pan', pos) * 50);
+      if (/^send[A-H]$/.test(p.key)) { const g = valueOf(p.key, pos); return g <= 0 ? '-inf' : dbText(L.toDb(g)); }
+      return L.autoText(p.key, valueOf(p.key, pos));
+    },
+    connect: () => midi.connect(),
+    mapped: (ccs, notes) => engine.midiMapped(ccs, notes),
+  },
+});
+$('midimap-btn').onclick = () => midimap.toggle();
+// A song that maps controllers opens the MIDI inputs at once where the browser already allows it.
+navigator.permissions?.query({ name: 'midi' }).then((p) => { if (p.state === 'granted') midi.connect(); }).catch(() => {});
 
 function openRoll(id, src) {
   document.body.classList.add('roll-open');
@@ -223,6 +307,8 @@ function renderHeads() {
       el.ondblclick = null;
     }
     heads[t.lane] = { vol, pan, t };
+    vol.dataset.map = `track:${t.lane}:gain`; // MIDI mapping (midimap.js)
+    pan.dataset.map = `track:${t.lane}:pan`;
     if (ui.auto) {
       const pick = document.createElement('select');
       pick.className = 'auto-param';
@@ -272,6 +358,9 @@ function renderHeads() {
     name.ondblclick = () => rename(t, name);
     const [arm, mute, solo] = row.querySelectorAll('button:not(.fold)');
     if (t.group) arm.style.visibility = 'hidden'; // a group records nothing
+    else arm.dataset.map = `track:${t.lane}:arm`;
+    mute.dataset.map = `track:${t.lane}:mute`;
+    solo.dataset.map = `track:${t.lane}:solo`;
     arm.classList.toggle('on', ui.armed.has(t.lane));
     arm.onclick = (e) => { e.stopPropagation(); toggleArm(t.lane); };
     mute.classList.toggle('on', t.mute);
@@ -1231,12 +1320,13 @@ async function endRecording() {
   const to = engine.position() / RATE;
   const played = midi.stopRecording(from, to);
   const lanes = [...ui.armed].filter((l) => ui.tracks[l]?.instrument);
-  if (played.length && lanes.length && to > from) {
-    // Played in seconds; notes are in beats of the tempo map from the clip's start.
-    const tm = L.tempoMapOf(song.room), b0 = L.beatAt(tm, from);
+  // Played in seconds; notes and controller lanes are in beats of the tempo map from the clip's start.
+  const tm = L.tempoMapOf(song.room), b0 = L.beatAt(tm, from);
+  const cc = midi.recordedLanes(from, (t) => L.beatAt(tm, t) - b0);
+  if ((played.length || Object.keys(cc).length) && lanes.length && to > from) {
     const notes = played.map((n) => { const b = L.beatAt(tm, from + n.t) - b0; return { p: n.p, t: b, d: L.beatAt(tm, from + n.t + n.d) - b0 - b, v: n.v }; });
-    const made = await change('Record MIDI', (w, r) => lanes.map((lane) => L.addMidiClip(w, r, { lane, at: from, len: to - from, name: 'Recorded', notes })));
-    if (made?.length) { ui.sel = new Set(made.map((c) => c.id)); toast(`Recorded ${played.length} notes`); }
+    const made = await change('Record MIDI', (w, r) => lanes.map((lane) => { const c = L.addMidiClip(w, r, { lane, at: from, len: to - from, name: 'Recorded', notes }); return c && L.updateMidi(w, c.id, { cc }); }));
+    if (made?.length) { ui.sel = new Set(made.filter(Boolean).map((c) => c.id)); toast(`Recorded ${played.length} notes`); }
   }
   $('rec').classList.remove('on');
   const { takes, dropped } = await engine.takes();
@@ -1551,6 +1641,7 @@ add({ id: 'warp', name: 'Warp on or off (selected audio clips)', keys: ['Ctrl+Al
   change(on ? 'Warp on' : 'Warp off', (w) => cs.forEach((c) => L.setWarp(w, c.id, { on })));
   toast(on ? 'Warp on: follows the song tempo' : 'Warp off');
 } });
+add({ id: 'midi-map', name: 'MIDI map mode: map a controller to any control', keys: ['Ctrl+Alt+K'], run: () => midimap.toggle() });
 add({ id: 'comp', name: 'Compressor on or off (selected track)', keys: ['Ctrl+Alt+C'], run: () => toggleFx('comp', 'Compressor on/off') });
 // Tempo map and warping.
 add({ id: 'tempo-lane', name: 'Tempo lane: show or hide the song\'s tempo changes and time signatures', keys: ['Alt+T'], run: () => setTempoLane(!ui.tempoLane) });
@@ -1621,6 +1712,7 @@ document.addEventListener('keydown', (e) => {
   if (e.target.closest?.('input') && e.target !== $('palette-input')) return;
   if (!$('palette').hidden || !$('export-box').hidden || !$('audio-box').hidden) return;
   lastKey = e;
+  if (midimap.key(e)) { e.preventDefault(); return; }
   if (roll.key(e)) { e.preventDefault(); return; }
   if (session.key(e)) { e.preventDefault(); return; }
   if (midi.key(e, true)) { e.preventDefault(); return; }
@@ -1783,4 +1875,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap }; // for the console and the browser test

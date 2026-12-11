@@ -136,8 +136,9 @@ export class EngineLink {
     this.send({ type: 'clip', track, clip, sample, start, offset, len, gain, fadeIn, fadeOut });
   }
   removeClip(track, clip) { this.send({ type: 'remove', track, clip }); }
-  // notes: [[start, len (frames from the clip's start), pitch, velocity 0..1], ...]
-  addMidi(track, clip, start, len, notes) { this.send({ type: 'midi', track, clip, start, len, notes }); }
+  // notes: [[start, len (frames from the clip's start), pitch, velocity 0..1], ...]; controls:
+  // the controller lanes' steps, [[frame, kind (0 CC, 1 bend, 2 pressure), number, value]].
+  addMidi(track, clip, start, len, notes, controls = []) { this.send({ type: 'midi', track, clip, start, len, notes, controls }); }
   removeMidi(track, clip) { this.send({ type: 'midiremove', track, clip }); }
   moveMidi(track, clip, start) { this.send({ type: 'midimove', track, clip, start }); }
   // param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value], ...], none to stop.
@@ -175,9 +176,14 @@ export class EngineLink {
   }
   noteOn(track, pitch, velocity) { this.send({ type: 'note', track, pitch, velocity }); }
   noteOff(track, pitch) { this.send({ type: 'note', track, pitch, velocity: 0 }); }
+  // A controller played live: kind 0 a CC (`number`), 1 pitch bend, 2 channel pressure; value
+  // 0..1 (a bend's -1..1). Heard on a track that is listening, as notes are.
+  control(track, kind, number, value) { this.send({ type: 'control', track, kind, number, value }); }
+  // The notes and CCs mapped to the page's controls (the desktop app doesn't play them).
+  midiMapped() {}
   // Session view: plays `clip` on a loop on a track from timeline frame `at`, or stops it there
   // (null). clip = { len (the loop, frames), audio?: { sample, offset, len, gain, fadeIn,
-  // fadeOut }, midi?: { len, notes: [[start, len, pitch, velocity 0..1]] } } (frames). The track
+  // fadeOut }, midi?: { len, notes: [[start, len, pitch, velocity 0..1]], controls? } } (frames). The track
   // leaves the arrangement until backToArrangement().
   launch(track, clip, at) { this.send({ type: 'launch', track, at: Math.max(0, Math.round(at)), clip: clip || null }); }
   backToArrangement() { this.send({ type: 'arrangement' }); }

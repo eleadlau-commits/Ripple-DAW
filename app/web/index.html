@@ -11,11 +11,11 @@
 <header class="bar">
   <img class="logo" src="brand/ripple-workspace-wordmark-light.svg" alt="Ripple Workspace" width="100" height="44">
   <div class="transport">
-    <button id="home" class="icon" title="Back to the start (Home)">⏮</button>
-    <button id="play" class="icon play" title="Play or stop (Space)">▶</button>
-    <button id="rec" class="icon rec" title="Record (R)">●</button>
-    <button id="loop" class="icon" title="Loop (Ctrl+L); drag in the ruler's top strip to set it">⟳</button>
-    <button id="metro" class="icon" title="Metronome (C)">♩</button>
+    <button id="home" data-map="transport:stop" class="icon" title="Back to the start (Home)">⏮</button>
+    <button id="play" data-map="transport:play" class="icon play" title="Play or stop (Space)">▶</button>
+    <button id="rec" data-map="transport:record" class="icon rec" title="Record (R)">●</button>
+    <button id="loop" data-map="transport:loop" class="icon" title="Loop (Ctrl+L); drag in the ruler's top strip to set it">⟳</button>
+    <button id="metro" data-map="transport:metronome" class="icon" title="Metronome (C)">♩</button>
     <button id="countin" class="ghost small" title="Count-in before recording (Shift+C)">No count-in</button>
   </div>
   <div class="readout"><span id="barbeat">1.1</span><span id="clock">0:00.000</span></div>
@@ -31,7 +31,8 @@
   <button id="audio" class="ghost small" title="Audio: latency and buffer size">Audio</button>
   <button id="palette-btn" class="ghost" title="All commands (Ctrl+K)">Ctrl+K</button>
   <span id="midi-status" class="midi-status" title="Computer MIDI keyboard (Ctrl+Shift+K)"></span>
-  <span id="master-vol" class="knob" title="Master volume: drag up or down, double-click for 0 dB">0.0 dB</span>
+  <button id="midimap-btn" class="ghost small" title="MIDI map mode: click a control, then move a knob or press a key on your controller (Ctrl+Alt+K)">MIDI</button>
+  <span id="master-vol" data-map="master:gain" class="knob" title="Master volume: drag up or down, double-click for 0 dB">0.0 dB</span>
   <div class="meter master" id="master"><i></i></div>
 </header>
 <section id="session" class="session" aria-label="Session View (Tab)" hidden></section>
@@ -52,6 +53,7 @@
 <section id="mixer" class="mixer" aria-label="Mixer (Ctrl+Alt+M)" hidden></section>
 <section id="devices" class="devices" aria-label="Devices (Shift+Tab)"></section>
 <section id="roll" class="roll" aria-label="Piano roll (Esc closes)" hidden></section>
+<section id="midimap" class="midimap" aria-label="MIDI mappings (Ctrl+Alt+K)" hidden></section>
 <div id="palette" class="palette" hidden>
   <input id="palette-input" placeholder="Type a command" spellcheck="false" autocomplete="off">
   <ul id="palette-list"></ul>

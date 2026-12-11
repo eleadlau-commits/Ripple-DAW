@@ -13,7 +13,7 @@
 mod host;
 
 use host::{read_cstring, read_wstring, Changes, Events, Handler, HostApp, Stream};
-use ripple_engine::{NoteEvent, Plugin, Transport, SAMPLE_RATE};
+use ripple_engine::{EventKind, NoteEvent, Plugin, Transport, SAMPLE_RATE};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -595,6 +595,9 @@ pub struct Processor {
     context: ProcessContext,
     /// Notes the plug-in may still be holding, so `release_all` can let them go.
     held: [bool; 128],
+    /// The parameter each MIDI controller moves, as the plug-in says (IMidiMapping): CCs 0..127,
+    /// then channel pressure, then pitch bend ([`MIDI_MAP`]); `NONE` where it takes none.
+    midi_map: [u32; MIDI_MAP],
     release: bool,
     /// VST3's process mode, as it was set up.
     mode: i32,
@@ -621,6 +624,14 @@ impl Plugin for Processor {
         right: &mut [f32],
     ) {
         let n = left.len().min(right.len());
+        // Controllers move the parameters the plug-in maps them to, on their frames (VST3 has
+        // no MIDI CC events going in: hosts turn them into parameter changes).
+        for e in events.iter().filter(|e| !e.is_note()) {
+            if let Some((id, value)) = midi_param(&self.midi_map, e) {
+                self.changes
+                    .set_at(id, e.at.min(i32::MAX as u32) as i32, value);
+            }
+        }
         // The editor's own edits land at the block's start, after (so over) automation.
         while let Ok((id, v)) = self.edits.pop() {
             self.changes.set(id, v);
@@ -642,7 +653,7 @@ impl Plugin for Processor {
             }
             for e in events
                 .iter()
-                .filter(|e| (e.at as usize) >= from && (e.at as usize) < to)
+                .filter(|e| e.is_note() && (e.at as usize) >= from && (e.at as usize) < to)
             {
                 if let Some(h) = self.held.get_mut(e.pitch as usize) {
                     *h = e.on;
@@ -685,6 +696,50 @@ impl Plugin for Processor {
             .latency
             .load(std::sync::atomic::Ordering::Relaxed)
     }
+}
+
+/// MIDI controllers a plug-in can map to parameters: CCs 0..127, channel pressure (128) and
+/// pitch bend (129), VST3's controller numbers.
+pub const MIDI_MAP: usize = 130;
+const NONE: u32 = u32::MAX;
+
+/// Where controller `number` (0..[`MIDI_MAP`]) sits in a map, for an event's kind.
+fn midi_index(kind: EventKind, number: u8) -> Option<usize> {
+    match kind {
+        EventKind::Cc if number < 128 => Some(number as usize),
+        EventKind::Pressure => Some(ControllerNumbers_::kAfterTouch as usize),
+        EventKind::Bend => Some(ControllerNumbers_::kPitchBend as usize),
+        _ => None,
+    }
+}
+
+/// The parameter a controller event moves and its normalised value, if the plug-in maps it.
+fn midi_param(map: &[u32; MIDI_MAP], e: &NoteEvent) -> Option<(u32, f64)> {
+    let id = map[midi_index(e.kind, e.pitch)?];
+    if id == NONE {
+        return None;
+    }
+    let value = match e.kind {
+        EventKind::Bend => (e.velocity as f64 + 1.0) * 0.5,
+        _ => e.velocity as f64,
+    };
+    Some((id, value.clamp(0.0, 1.0)))
+}
+
+/// Asks the controller which parameter each MIDI controller moves (IMidiMapping), on the
+/// first event bus and channel.
+unsafe fn midi_map_of(controller: Option<&ComPtr<IEditController>>) -> [u32; MIDI_MAP] {
+    let mut map = [NONE; MIDI_MAP];
+    let Some(mapping) = controller.and_then(|c| c.cast::<IMidiMapping>()) else {
+        return map;
+    };
+    for (n, slot) in map.iter_mut().enumerate() {
+        let mut id: ParamID = 0;
+        if mapping.getMidiControllerAssignment(0, 0, n as CtrlNumber, &mut id) == kResultOk {
+            *slot = id;
+        }
+    }
+    map
 }
 
 fn note_event(at: i32, on: bool, pitch: u8, velocity: f32) -> Event {
@@ -981,6 +1036,7 @@ unsafe fn make(
         edits: rx,
         context: std::mem::zeroed(),
         held: [false; 128],
+        midi_map: midi_map_of(core.controller.as_ref()),
         release: false,
         mode: mode.vst3(),
     };

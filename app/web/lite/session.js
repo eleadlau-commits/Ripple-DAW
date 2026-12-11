@@ -324,9 +324,9 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       clip: () => {
         const x = song.room && L.sessionSlot(song.room, lane, scene);
         if (!x || x.kind !== 'midi') return null;
-        return { id, lane, at: 0, offset: 0, len: x.loop * (60 / tempo().bpm), name: x.name, notes: x.notes };
+        return { id, lane, at: 0, offset: 0, len: x.loop * (60 / tempo().bpm), name: x.name, notes: x.notes, cc: x.cc };
       },
-      commit: (label, notes) => change(label, (w, r) => L.updateSlot(w, r, lane, scene, { notes })),
+      commit: (label, notes, cc) => change(label, (w, r) => L.updateSlot(w, r, lane, scene, { notes, cc })),
       // Where its loop is, in beats, while it plays.
       beat: () => {
         const p = st.get(lane)?.playing;
@@ -413,6 +413,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
         el.style.setProperty('--c', t.color);
         el.dataset.lane = t.lane;
         el.dataset.scene = sc.id;
+        if (!t.group) el.dataset.map = `slot:${t.lane}:${sc.id}`; // MIDI mapping (midimap.js)
         el.querySelector('.clip-name').textContent = slot ? slot.name : filled ? '…' : '';
         if (slot) el.title = `${slot.name} · ${fmtBeats(slot.loop, tempo())}${slot.kind === 'midi' ? ` · ${slot.notes.length} notes · double-click to edit` : ''}`;
         el.querySelector('.go').onclick = (e) => { e.stopPropagation(); select(t.lane, i); if (filled) launchSlot(t.lane, sc.id); else stopTrack(t.lane); };
@@ -433,6 +434,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       s.title = 'Double-click the name to rename · Ctrl+D duplicates';
       s.onpointerdown = (e) => { if (!e.target.closest('input')) select(sel.lane, i, 'scene'); };
       s.querySelector('.go').onclick = (e) => { e.stopPropagation(); launchScene(sc.id); };
+      s.dataset.map = `scene:${sc.id}`;
       sceneButtons.set(sc.id, s.querySelector('.go'));
     });
     // Each track's stop button.
@@ -664,6 +666,9 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     hover,
     dropClip,
     launchScene: () => launchScene(sceneId(sel.scene)),
+    // A slot or a scene by id (MIDI mapping): as clicking its ▶.
+    launchSlotOf: (lane, scene) => (session().slots[lane]?.[scene] || ui.tracks[lane]?.group ? launchSlot(lane, scene) : stopTrack(lane)),
+    launchSceneOf: (scene) => launchScene(scene),
     insertScene,
     stopAllClips,
     backToArrangement,

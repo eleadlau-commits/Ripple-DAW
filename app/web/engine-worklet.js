@@ -100,7 +100,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'countin': w.rl_count_in(m.frames); break;
       case 'fx': applyTrackFx(w, m.track, m); break;
       case 'returns': applyReturns(w, m.list); break;
-      case 'midi': addMidiClip(w, m.track, m.clip, m.start, m.len, m.notes); break;
+      case 'midi': addMidiClip(w, m.track, m.clip, m.start, m.len, m.notes, m.controls); break;
       case 'midiremove': w.rl_midi_clip_remove(m.track, m.clip); break;
       case 'automation': setAutomation(w, m.track, m.param, m.points); break;
       case 'midimove': w.rl_midi_clip_move(m.track, m.clip, m.start); break;
@@ -111,6 +111,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'pad': applyPad(w, m.track, m.pad, m); break;
       case 'audition': w.rl_audition(m.track, m.pitch, m.velocity); break;
       case 'note': if (m.velocity > 0) w.rl_note_on(m.track, m.pitch, m.velocity); else w.rl_note_off(m.track, m.pitch); break;
+      case 'control': w.rl_control(m.track, m.kind, m.number || 0, m.value); break;
       case 'takes': {
         // Hands the finished recordings to the page (copied out, then freed here).
         const takes = [];
