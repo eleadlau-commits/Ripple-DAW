@@ -12,7 +12,8 @@
 use ripple_engine::devices::{
     Chain, Curve, Device, GateSettings, SaturatorSettings, UtilitySettings, DEVICES,
 };
-use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
+use ripple_engine::effects::{Effect, EFFECT_FLOATS};
+use ripple_engine::fx::{CompSettings, EqSettings};
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
@@ -53,6 +54,8 @@ struct State {
     scope: Vec<f32>,
     /// Settings for the next `rl_instrument`.
     synth: [f32; 20],
+    /// Settings for the next `rl_track_effect`.
+    effect: [f32; EFFECT_FLOATS],
     /// Settings for the next `rl_sampler` and `rl_pad`.
     sampler: [f32; SAMPLER_SETTINGS],
     pad: [f32; PAD_SETTINGS],
@@ -196,6 +199,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             scope: vec![0.0; ripple_engine::master::SCOPE],
             limiter_reduction: 0.0,
             synth: [0.0; 20],
+            effect: [0.0; EFFECT_FLOATS],
             sampler: [0.0; SAMPLER_SETTINGS],
             pad: [0.0; PAD_SETTINGS],
         })
@@ -863,15 +867,45 @@ pub extern "C" fn rl_track_utility(
     })
 }
 
-/// The order of a track's devices: up to six device codes (0 plug-ins, 1 EQ, 2 compressor,
-/// 3 saturator, 4 gate, 5 utility), packed four bits each from the lowest, `count` of them.
-/// Returns -2 for a code that doesn't exist or appears twice.
+/// Where to write a device's settings for `rl_track_effect` (up to `EFFECT_FLOATS`, in the
+/// order `ripple_engine::effects::Effect::from_floats` reads).
 #[no_mangle]
-pub extern "C" fn rl_track_chain(track: u32, packed: u32, count: u32) -> i32 {
+pub extern "C" fn rl_effect_ptr() -> usize {
+    with(|st| st.effect.as_mut_ptr() as usize)
+}
+
+/// A track's, group's or return's (`RETURN_LANE + r`) Reverb (device 6), Delay (7), Auto
+/// Filter (8), Chorus (9), Phaser (10) or Multiband (11), from the settings written at
+/// `rl_effect_ptr`. -2 for another device.
+#[no_mangle]
+pub extern "C" fn rl_track_effect(track: u32, device: u32) -> i32 {
+    with(|st| {
+        let Some(effect) =
+            Device::from_code(device).and_then(|d| Effect::from_floats(d, &st.effect))
+        else {
+            return -2;
+        };
+        send(
+            st,
+            Command::SetTrackEffect {
+                track: track as usize,
+                effect,
+            },
+        )
+    })
+}
+
+/// The order of a track's devices: up to twelve device codes (0 plug-ins, 1 EQ, 2 compressor,
+/// 3 saturator, 4 gate, 5 utility, 6 reverb, 7 delay, 8 auto filter, 9 chorus, 10 phaser,
+/// 11 multiband), packed four bits each from the lowest (a float: up to 48 bits, exact),
+/// `count` of them. Returns -2 for a code that doesn't exist or appears twice.
+#[no_mangle]
+pub extern "C" fn rl_track_chain(track: u32, packed: f64, count: u32) -> i32 {
+    let packed = packed.max(0.0) as u64;
     let mut list = [Device::Plugins; DEVICES];
     let count = (count as usize).min(DEVICES);
     for (i, d) in list.iter_mut().enumerate().take(count) {
-        match Device::from_code((packed >> (4 * i)) & 0xf) {
+        match Device::from_code(((packed >> (4 * i)) & 0xf) as u32) {
             Some(x) => *d = x,
             None => return -2,
         }
@@ -944,28 +978,6 @@ pub extern "C" fn rl_return(ret: u32, gain: f32, pan: f32, mute: u32) -> i32 {
     })
 }
 
-#[no_mangle]
-pub extern "C" fn rl_reverb(size: f32, damp: f32, width: f32, predelay_ms: f32) -> i32 {
-    let s = ReverbSettings {
-        size,
-        damp,
-        width,
-        predelay_ms,
-    };
-    with(|st| send(st, Command::SetReverb(s)))
-}
-
-#[no_mangle]
-pub extern "C" fn rl_delay(beats: f32, feedback: f32, ping_pong: u32, tone: f32) -> i32 {
-    let s = DelaySettings {
-        beats,
-        feedback,
-        ping_pong: ping_pong != 0,
-        tone,
-    };
-    with(|st| send(st, Command::SetDelay(s)))
-}
-
 /// Whether a track's send to return `to` is taken before its fader (1) or after it (0).
 #[no_mangle]
 pub extern "C" fn rl_send_pre(track: u32, to: u32, pre: u32) -> i32 {
@@ -976,58 +988,6 @@ pub extern "C" fn rl_send_pre(track: u32, to: u32, pre: u32) -> i32 {
                 track: track as usize,
                 send: to as usize,
                 pre: pre != 0,
-            },
-        )
-    })
-}
-
-/// A return track's reverb device (track `RETURN_LANE + r`).
-#[no_mangle]
-pub extern "C" fn rl_track_reverb(
-    track: u32,
-    size: f32,
-    damp: f32,
-    width: f32,
-    predelay_ms: f32,
-) -> i32 {
-    let reverb = ReverbSettings {
-        size,
-        damp,
-        width,
-        predelay_ms,
-    };
-    with(|st| {
-        send(
-            st,
-            Command::SetTrackReverb {
-                track: track as usize,
-                reverb,
-            },
-        )
-    })
-}
-
-/// A return track's delay device.
-#[no_mangle]
-pub extern "C" fn rl_track_delay(
-    track: u32,
-    beats: f32,
-    feedback: f32,
-    ping_pong: u32,
-    tone: f32,
-) -> i32 {
-    let delay = DelaySettings {
-        beats,
-        feedback,
-        ping_pong: ping_pong != 0,
-        tone,
-    };
-    with(|st| {
-        send(
-            st,
-            Command::SetTrackDelay {
-                track: track as usize,
-                delay,
             },
         )
     })
@@ -1616,8 +1576,20 @@ mod tests {
         assert_eq!(rl_track_comp(0, 1, -20.0, 4.0, 10.0, 100.0, 6.0, 0.0), 0);
         assert_eq!(rl_track_send(0, 0, 1.0), 0);
         assert_eq!(rl_return(0, 1.0, 0.0, 0), 0);
-        assert_eq!(rl_reverb(0.5, 0.5, 1.0, 0.0), 0);
-        assert_eq!(rl_delay(0.5, 0.3, 1, 5000.0), 0);
+        // Return A's reverb and B's delay: the devices every track has, all wet.
+        let effect = |track: u32, device: u32, v: &[f32]| {
+            // SAFETY: the settings buffer holds EFFECT_FLOATS floats.
+            let p = unsafe {
+                std::slice::from_raw_parts_mut(rl_effect_ptr() as *mut f32, EFFECT_FLOATS)
+            };
+            p[..v.len()].copy_from_slice(v);
+            rl_track_effect(track, device)
+        };
+        assert_eq!(effect(0x1000, 6, &[1.0, 0.5, 0.5, 1.0, 0.0, 1.0]), 0);
+        assert_eq!(
+            effect(0x1001, 7, &[1.0, 1.0, 0.5, 375.0, 0.3, 1.0, 5000.0, 1.0]),
+            0
+        );
         rl_seek(0.0);
         // The reverb's shortest comb is about 1200 frames.
         for _ in 0..16 {
@@ -1631,9 +1603,12 @@ mod tests {
         let f = 0x1000 + 5;
         assert_eq!(rl_track_send(0, 5, 1.0), 0);
         assert_eq!(rl_send_pre(0, 5, 1), 0);
-        assert_eq!(rl_track_chain(f, 1 | (6 << 4), 2), 0);
-        assert_eq!(rl_track_reverb(f, 0.5, 0.5, 1.0, 0.0), 0);
-        assert_eq!(rl_track_delay(f, 0.5, 0.3, 0, 5000.0), 0);
+        assert_eq!(rl_track_chain(f, (1 | (6 << 4)) as f64, 2), 0);
+        assert_eq!(effect(f, 6, &[1.0, 0.5, 0.5, 1.0, 0.0, 0.7]), 0);
+        assert_eq!(
+            effect(f, 7, &[1.0, 1.0, 0.5, 375.0, 0.3, 0.0, 5000.0, 1.0]),
+            0
+        );
         assert_eq!(rl_track_gain(f, 0.8), 0);
         assert_eq!(rl_track_send(f, 6, 0.5), 0);
         rl_seek(0.0);

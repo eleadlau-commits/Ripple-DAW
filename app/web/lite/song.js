@@ -487,7 +487,7 @@ export class Song {
         len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
       });
     }
-    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
+    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
     // The Sampler's and the pads' samples, by their index in `samples`.
     const samplers = [], pads = [];
     for (const t of this.tracks()) {

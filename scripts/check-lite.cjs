@@ -179,6 +179,12 @@ const shot = process.argv[3];
     await page.waitForSelector('#devices .dev-track.ret');
     assert.equal(await page.evaluate(() => ripple.song.room.returns.length), 3, 'a third return');
     assert.equal(await page.locator('#returns .ret-row').count(), 3);
+    // Its reverb is the same device a track has, switched on and all wet; "+" offers every effect.
+    await page.waitForSelector('#devices .device.reverb-fx');
+    assert.equal(await page.locator('#devices .device.reverb-fx .knob').last().textContent(), '100%', 'a return reverb starts all wet');
+    await page.click('#devices .add-device-btn');
+    for (const k of ['autoFilter', 'chorus', 'phaser', 'delay', 'multiband']) assert.equal(await page.locator(`#devices .add-device-menu [data-add="${k}"]`).count(), 1, `a return offers ${k}`);
+    await page.click('#devices .add-device-btn');
     await page.click('.head >> nth=0 >> .name');
     await page.waitForTimeout(100);
     const sendC = page.locator('.device.sends .send .knob').nth(2);
@@ -236,6 +242,30 @@ const shot = process.argv[3];
     assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#devices .device[data-device]')].map((d) => d.dataset.device)), ['saturator', 'plugins', 'eq', 'comp']);
     await page.click('#devices .device.saturator .dev-remove');
     await page.waitForFunction(() => !ripple.song.tracks()[0].chain.includes('saturator'));
+    // Auto Filter, Chorus, Phaser, Reverb, Delay and Multiband: each is added from "+", a knob
+    // moves its setting, the track still sounds through it, and it comes out again.
+    for (const [key, cls] of [['autoFilter', 'autofilter'], ['chorus', 'chorus'], ['phaser', 'phaser'], ['reverb', 'reverb-fx'], ['delay', 'delay-fx'], ['multiband', 'multiband']]) {
+      await page.click('#devices .add-device-btn');
+      await page.click(`#devices .add-device-menu [data-add="${key}"]`);
+      await page.waitForSelector(`#devices .device.${cls}`);
+      const before = await page.evaluate((k) => JSON.stringify(ripple.song.tracks()[0][k]), key);
+      assert.ok(JSON.parse(before).on, `${key} starts on`);
+      assert.equal(await page.evaluate((k) => ripple.song.tracks()[0].chain.at(-1), key), key);
+      const kb = await page.locator(`#devices .device.${cls} .knob`).first().boundingBox();
+      await page.mouse.move(kb.x + kb.width / 2, kb.y + kb.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(kb.x + kb.width / 2, kb.y - 40, { steps: 5 });
+      await page.mouse.up();
+      await page.waitForFunction(([k, b]) => JSON.stringify(ripple.song.tracks()[0][k]) !== b, [key, before], { timeout: 3000 });
+      await page.evaluate(() => { ripple.engine.status.peaks[0] = 0; });
+      await page.keyboard.press('Home');
+      await page.keyboard.press('Space');
+      await page.waitForFunction(() => ripple.engine.status.peaks[0] > 0.01, null, { timeout: 5000 });
+      await page.keyboard.press('Space');
+      await page.click(`#devices .device.${cls} .dev-remove`);
+      await page.waitForFunction((k) => !ripple.song.tracks()[0].chain.includes(k), key);
+    }
+    assert.deepEqual(errors, [], 'no errors from the new devices');
     await page.keyboard.press('Shift+Tab');
     assert.ok(await page.evaluate(() => document.body.classList.contains('no-devices')), 'Shift+Tab hides');
     await page.keyboard.press('Shift+Tab');

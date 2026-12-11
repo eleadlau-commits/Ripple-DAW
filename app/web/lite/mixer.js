@@ -363,7 +363,7 @@ export function createReturnRows({ root, song, engine, change, ui, actions }) {
       knobs.append(vol, pan);
       head.append(h('span', 'swatch'), name, mute, solo, knobs, meter);
       const lane = h('div', 'ret-lane');
-      lane.append(h('span', null, r.chain.filter((k) => k !== 'plugins' || r.plugins.length).map((k) => (k === 'plugins' ? r.plugins.map((p) => p.name).join(', ') : L.RETURN_DEVICES.find((d) => d.key === k).name)).join(' → ') || 'No devices'));
+      lane.append(h('span', null, r.chain.filter((k) => k !== 'plugins' || r.plugins.length).map((k) => (k === 'plugins' ? r.plugins.map((p) => p.name).join(', ') : L.DEVICES.find((d) => d.key === k).name)).join(' → ') || 'No devices'));
       row.append(head, lane);
       row.onpointerdown = (e) => { if (e.button === 0) actions.selectReturn(r.index); };
       rowEls[r.index] = row;

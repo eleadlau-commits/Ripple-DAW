@@ -399,3 +399,21 @@ button.send-pre.on { background: #ffb547; border-color: #ffb547; color: #1a1205;
 .strip-btns button.arm { color: #ff4d5e; }
 .strip-btns button.arm.on { background: #ff4d5e; border-color: #ff4d5e; color: #1f0306; }
 button.mix-add { align-self: flex-start; width: 34px; height: 34px; padding: 0; font-size: 18px; color: var(--muted); }
+/* ---- Auto Filter, Chorus, Phaser, Reverb, Delay, Multiband ---- */
+.device.autofilter { width: 790px; }
+.device.autofilter .params { display: grid; grid-template-columns: repeat(7, auto); justify-content: start; }
+.device.chorus { width: 330px; }
+.device.phaser { width: 400px; }
+.device.reverb-fx { width: 330px; }
+.device.delay-fx { width: 340px; }
+.device.multiband { width: 820px; }
+.fx-pics { display: flex; flex-direction: column; gap: 6px; flex: none; }
+.fx-scope { display: block; background: #0d0f14; border: 1px solid var(--line); border-radius: 6px; }
+.device.autofilter .params, .device.multiband .fx-pics .params { flex: 1; }
+.device.multiband .fx-pics { width: 252px; }
+.device.multiband .fx-pics .params { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.device.multiband .fx-pics .param, .device.multiband .fx-pics .param .knob { min-width: 0; }
+.mb-table { display: grid; grid-template-columns: 36px repeat(7, minmax(58px, 1fr)); gap: 4px 6px; align-items: center; flex: 1; }
+.mb-table small { color: var(--muted); font-size: 10px; letter-spacing: 0.03em; }
+.mb-table .mb-band { font-weight: 600; }
+.mb-table .param, .mb-table .param .knob { min-width: 0; }

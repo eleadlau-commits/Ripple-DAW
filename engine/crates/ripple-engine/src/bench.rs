@@ -438,6 +438,95 @@ pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> R
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
 
+/// Tracks of clips, each through an Auto Filter (its LFO sweeping, the envelope follower on), a
+/// Chorus (ensemble, with feedback) and Multiband Dynamics (all three bands compressing above
+/// and lifting below); with `space`, a Reverb and a Delay insert on every track too.
+pub fn run_modulation(tracks: usize, block: usize, blocks: usize, space: bool) -> Report {
+    use crate::devices::{Chain, Device};
+    use crate::effects::*;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 16 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+    });
+    let frames = SAMPLE_RATE as usize * 10;
+    let mut x: u32 = 0x9e37_79b9;
+    let mut noise = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x as f32 / u32::MAX as f32) * 0.4 - 0.2
+    };
+    let sample = Arc::new(Sample::new(
+        (0..frames).map(|_| noise()).collect(),
+        (0..frames).map(|_| noise()).collect(),
+    ));
+    let mut band = MultibandSettings::default().bands;
+    for b in &mut band {
+        b.above = -24.0;
+        b.below = -36.0;
+        b.below_ratio = 2.0;
+    }
+    for t in 0..tracks {
+        let clip = Clip::whole(1, 0, sample.clone());
+        ctl.send(Command::AddClip { track: t, clip }).unwrap();
+        let mut list = vec![Device::AutoFilter, Device::Chorus, Device::Multiband];
+        if space {
+            list.extend([Device::Delay, Device::Reverb]);
+        }
+        ctl.send(Command::SetTrackChain {
+            track: t,
+            chain: Chain::new(&list).unwrap(),
+        })
+        .unwrap();
+        let effects = [
+            Effect::AutoFilter(AutoFilterSettings {
+                on: true,
+                kind: FilterKind::BandPass,
+                resonance: 0.6,
+                drive_db: 3.0,
+                lfo_amount: 0.5,
+                lfo_rate: 0.3 + t as f32 * 0.01,
+                lfo_stereo: 90.0,
+                env_amount: 0.3,
+                ..Default::default()
+            }),
+            Effect::Chorus(ChorusSettings {
+                on: true,
+                ensemble: true,
+                feedback: 0.3,
+                ..Default::default()
+            }),
+            Effect::Multiband(MultibandSettings {
+                on: true,
+                bands: band,
+                ..Default::default()
+            }),
+            Effect::Reverb(ReverbFxSettings {
+                on: space,
+                ..Default::default()
+            }),
+            Effect::Delay(DelayFxSettings {
+                on: space,
+                ..Default::default()
+            }),
+        ];
+        for effect in effects {
+            ctl.send(Command::SetTrackEffect { track: t, effect })
+                .unwrap();
+        }
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
 /// Drum Rack tracks with busy MIDI: every pad holds its own half-second sample, and three pads
 /// are hit every 1/16 s (a 32nd note at 120 bpm), so all sixteen voices sound and the oldest is
 /// stolen all the time; every fourth pad is in a choke group.

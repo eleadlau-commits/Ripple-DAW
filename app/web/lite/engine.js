@@ -3,6 +3,7 @@
 // never waits for the page.
 
 import { createWarper } from './warp.js';
+import { effectsOf } from './mixwasm.js';
 export const RATE = 48000;
 // The analyser: frames it looks at, and bands it gives (as engine/…/master.rs SCOPE and BANDS).
 export const SCOPE = 4096;
@@ -201,11 +202,12 @@ export class EngineLink {
     this.send({ type: 'solo', track: lane, on: solo });
   }
   // A track's sends and devices, and the order the devices run in; a return's (lane
-  // RETURN_LANE + r) with its reverb and delay.
-  fx(lane, { sends, sendsPre, eq, comp, saturator, gate, utility, chain, reverb, delay, ret }) {
-    const m = { type: 'fx', track: lane, sends, sendsPre, eq, comp, saturator, gate, utility, chain };
-    if (ret) { m.reverb = reverb; m.delay = delay; }
-    this.send(m);
+  // RETURN_LANE + r) the same.
+  fx(lane, t) {
+    const { sends, sendsPre, eq, comp, saturator, gate, utility, chain } = t;
+    // The newer devices (the reverb and delay too) go as numbers, read the same by the worklet
+    // and the desktop engine.
+    this.send({ type: 'fx', track: lane, sends, sendsPre, eq, comp, saturator, gate, utility, chain, effects: effectsOf(t) });
   }
   // Where a track's sound goes (a group's lane, or null: the master) and what its compressor
   // and gate listen to ({ comp, gate }: lanes or null).

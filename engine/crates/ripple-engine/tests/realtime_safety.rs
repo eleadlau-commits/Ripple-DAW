@@ -4,7 +4,8 @@
 use ripple_engine::devices::{
     Chain, Curve, Device, GateSettings, SaturatorSettings, UtilitySettings,
 };
-use ripple_engine::fx::{CompSettings, DelaySettings, EqSettings, ReverbSettings};
+use ripple_engine::effects::{DelayFxSettings, Effect, ReverbFxSettings};
+use ripple_engine::fx::{CompSettings, EqSettings};
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::sampler::{FilterKind, PadSettings, SamplerSettings};
 use ripple_engine::synth::SynthSettings;
@@ -90,7 +91,7 @@ fn process_never_allocates_or_frees() {
         max_block: 256,
         tracks: 8,
         clips_per_track: 8,
-        queue: 256,
+        queue: 512,
         record_buffer: 8192,
         max_latency: 2048,
         returns: ripple_engine::RETURNS,
@@ -257,6 +258,72 @@ fn process_never_allocates_or_frees() {
                 },
             })
             .unwrap();
+            // The modulation, space and band devices: every setting moves; the Reverb's and
+            // Delay's buffers arrive (made by the controller) the first time each is on, and
+            // fresh ones now and then replace them (the old go back to be freed).
+            {
+                use ripple_engine::effects::*;
+                let x = (round % 10) as f32 / 10.0;
+                let effects = [
+                    Effect::AutoFilter(AutoFilterSettings {
+                        on,
+                        kind: FilterKind::from_index(round % 4),
+                        cutoff: 200.0 + 4000.0 * x,
+                        resonance: x,
+                        drive_db: 6.0 * x,
+                        lfo_amount: x,
+                        lfo_shape: Shape::from_index(round % 6),
+                        lfo_sync: round % 2 == 0,
+                        env_amount: x - 0.5,
+                        lfo_stereo: 90.0,
+                        ..Default::default()
+                    }),
+                    Effect::Chorus(ChorusSettings {
+                        on,
+                        ensemble: round % 2 == 0,
+                        feedback: x - 0.5,
+                        ..Default::default()
+                    }),
+                    Effect::Phaser(PhaserSettings {
+                        on,
+                        poles: 2 + 2 * (round % 6),
+                        sync: round % 3 == 0,
+                        ..Default::default()
+                    }),
+                    Effect::Reverb(ReverbFxSettings {
+                        on,
+                        size: x,
+                        ..Default::default()
+                    }),
+                    Effect::Delay(DelayFxSettings {
+                        on,
+                        sync: round % 2 == 0,
+                        ping_pong: round % 3 == 0,
+                        ..Default::default()
+                    }),
+                    Effect::Multiband(MultibandSettings {
+                        on,
+                        low_freq: 100.0 + 300.0 * x,
+                        amount: x,
+                        ..Default::default()
+                    }),
+                ];
+                for effect in effects {
+                    ctl.send(Command::SetTrackEffect { track: t, effect })
+                        .unwrap();
+                }
+                if round % 33 == 0 {
+                    ctl.send(Command::SetTrackEffectMemory {
+                        track: t,
+                        memory: if round % 2 == 0 {
+                            Memory::reverb()
+                        } else {
+                            Memory::delay()
+                        },
+                    })
+                    .unwrap();
+                }
+            }
             // Groups and sidechains come and go; some are loops, refused.
             ctl.send(Command::SetTrackOutput {
                 track: t,
@@ -280,6 +347,12 @@ fn process_never_allocates_or_frees() {
             })
             .unwrap();
             let order = [
+                Device::Multiband,
+                Device::Delay,
+                Device::Reverb,
+                Device::Phaser,
+                Device::Chorus,
+                Device::AutoFilter,
                 Device::Utility,
                 Device::Comp,
                 Device::Saturator,
@@ -287,7 +360,7 @@ fn process_never_allocates_or_frees() {
                 Device::Eq,
                 Device::Plugins,
             ];
-            let k = (round % 6) as usize;
+            let k = (round % 12) as usize;
             ctl.send(Command::SetTrackChain {
                 track: t,
                 chain: Chain::new(&order[k..]).unwrap(),
@@ -305,15 +378,21 @@ fn process_never_allocates_or_frees() {
                 mute: round % 90 == 0,
             })
             .unwrap();
-            ctl.send(Command::SetReverb(ReverbSettings {
-                size: (round % 10) as f32 / 10.0,
-                ..Default::default()
-            }))
+            ctl.send(Command::SetTrackEffect {
+                track: RETURN_LANE,
+                effect: Effect::Reverb(ReverbFxSettings {
+                    size: (round % 10) as f32 / 10.0,
+                    ..ReverbFxSettings::send()
+                }),
+            })
             .unwrap();
-            ctl.send(Command::SetDelay(DelaySettings {
-                beats: 0.25 + (round % 4) as f32 * 0.25,
-                ..Default::default()
-            }))
+            ctl.send(Command::SetTrackEffect {
+                track: RETURN_LANE + 1,
+                effect: Effect::Delay(DelayFxSettings {
+                    beats: 0.25 + (round % 4) as f32 * 0.25,
+                    ..DelayFxSettings::send()
+                }),
+            })
             .unwrap();
         }
         // MIDI: tracks 6 and 7 are instruments; clips come and go, live notes play.
@@ -468,20 +547,22 @@ fn process_never_allocates_or_frees() {
                     chain: Chain::new(&devs[k..]).unwrap(),
                 })
                 .unwrap();
-                ctl.send(Command::SetTrackReverb {
+                ctl.send(Command::SetTrackEffect {
                     track: RETURN_LANE + r,
-                    reverb: ReverbSettings {
+                    effect: Effect::Reverb(ReverbFxSettings {
                         size: (round % 7) as f32 / 7.0,
-                        ..Default::default()
-                    },
+                        mix: (round % 3) as f32 / 2.0,
+                        ..ReverbFxSettings::send()
+                    }),
                 })
                 .unwrap();
-                ctl.send(Command::SetTrackDelay {
+                ctl.send(Command::SetTrackEffect {
                     track: RETURN_LANE + r,
-                    delay: DelaySettings {
+                    effect: Effect::Delay(DelayFxSettings {
                         beats: 0.25,
-                        ..Default::default()
-                    },
+                        on: round % 5 != 0,
+                        ..DelayFxSettings::send()
+                    }),
                 })
                 .unwrap();
                 for t in 0..4 {

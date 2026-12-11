@@ -224,6 +224,35 @@ test('device chains: add, move and remove devices; each kind once; plug-ins alwa
   assert.equal(L.gateOf({ threshold: 5 }).threshold, 0);
 });
 
+test('modulation, space and band devices: added on at their defaults, held to range, kept when saved', () => {
+  const { w, room } = song();
+  for (const key of L.EFFECT_KEYS) L.addDevice(w, room.id, 1, key);
+  let t = L.tracksOf(w, room.id)[1];
+  assert.deepEqual(t.chain, ['plugins', 'eq', 'comp', 'autoFilter', 'chorus', 'phaser', 'reverb', 'delay', 'multiband']);
+  for (const key of L.EFFECT_KEYS) assert.equal(t[key].on, true, key);
+  assert.equal(t.autoFilter.type, 'lowpass');
+  assert.equal(t.delay.sync, true);
+  assert.equal(t.multiband.midRatio, 3);
+  L.setTrack(w, room.id, 1, { autoFilter: { cutoff: 99999, type: 'bogus', lfoShape: 'random' }, phaser: { poles: 7 }, multiband: { highGain: 40, lowUp: 2 } });
+  t = L.tracksOf(w, room.id)[1];
+  assert.equal(t.autoFilter.cutoff, 20000);
+  assert.equal(t.autoFilter.type, 'lowpass');
+  assert.equal(t.autoFilter.lfoShape, 'random');
+  assert.equal(t.autoFilter.on, true, 'settings merge');
+  assert.equal(t.phaser.poles, 4, 'an odd pole count is not one');
+  assert.equal(t.multiband.highGain, 24);
+  assert.equal(t.multiband.lowUp, 2);
+  // Stored only where they differ from the defaults, and read back the same.
+  const stored = room.tracks.find((x) => x.lane === 1);
+  assert.equal(stored.multiband.lowUp, 2);
+  assert.deepEqual(L.tracksOf(w, room.id)[1].multiband, t.multiband);
+  assert.equal(L.tracksOf(w, room.id)[0].chorus.on, false, 'other tracks keep them off');
+  assert.equal(L.delayOf({ sync: false }).sync, false);
+  // A track's reverb and delay start at 30% wet; a return's (the same devices) all wet.
+  assert.equal(t.reverb.mix, 0.3);
+  assert.equal(L.reverbOf(null, true).mix, 1);
+});
+
 test('groups: Ctrl+G makes a group above the tracks, shifting everything below; ungroup undoes it', () => {
   const { w, room, a, b } = song(); // a on lane 0, b on lane 9
   L.setTrack(w, room.id, 2, { name: 'Bass', sidechain: { comp: 9 } });
@@ -349,6 +378,8 @@ test('returns: an older song reads as A with the reverb and B with the delay, so
   assert.deepEqual([a.name, b.name, a.lane, b.lane], ['Reverb', 'Delay', L.RETURN_LANE, L.RETURN_LANE + 1]);
   assert.equal(a.reverb.size, 0.9);
   assert.equal(b.delay.tone, 3000);
+  // They saved no switch or dry/wet: on and all wet, as they sounded; B's delay synced.
+  assert.deepEqual([a.reverb.on, a.reverb.mix, b.delay.on, b.delay.mix, b.delay.sync, b.delay.pingPong], [true, 1, true, 1, true, false]);
   assert.equal(b.mute, true);
   assert.equal(a.gain, 0.8);
   const t = L.tracksOf(w, room.id)[0];
@@ -373,9 +404,16 @@ test('returns: add up to eight, each a track with a chain; sends go forward only
   L.setTrack(w, room.id, L.RETURN_LANE + 2, { gain: 0.5, sends: [1, 1, 1, 0.5, 0, 0, 0, 0], sendsPre: [false, false, false, true] });
   assert.ok(L.addDevice(w, room.id, L.RETURN_LANE + 2, 'eq', 1));
   assert.ok(L.addDevice(w, room.id, L.RETURN_LANE + 2, 'delay'));
-  assert.equal(L.addDevice(w, room.id, 0, 'reverb'), null, 'tracks have no reverb device');
+  assert.ok(L.addDevice(w, room.id, L.RETURN_LANE + 2, 'chorus'), 'returns take every effect');
+  assert.ok(L.addDevice(w, room.id, 0, 'reverb'), 'tracks have the same reverb');
+  assert.equal(L.tracksOf(w, room.id)[0].reverb.mix, 0.3);
   const c = L.ownerOf(w, room.id, L.RETURN_LANE + 2);
-  assert.deepEqual(c.chain, ['plugins', 'eq', 'reverb', 'delay']);
+  assert.deepEqual(c.chain, ['plugins', 'eq', 'reverb', 'delay', 'chorus']);
+  assert.deepEqual([c.delay.on, c.delay.mix, c.chorus.on], [true, 1, true], "a return's delay arrives all wet");
+  L.setTrack(w, room.id, L.RETURN_LANE + 2, { reverb: { mix: 0.4 } });
+  assert.equal(L.ownerOf(w, room.id, L.RETURN_LANE + 2).reverb.mix, 0.4);
+  assert.equal(L.ownerOf(w, room.id, L.RETURN_LANE + 2).reverb.size, 0.7, 'merged');
+  assert.equal(room.returns[3].chorus, undefined, 'effects at their defaults are not stored');
   assert.equal(c.eq.on, true);
   assert.equal(c.gain, 0.5);
   assert.deepEqual(c.sends, [0, 0, 0, 0.5, 0, 0, 0, 0], 'only to later returns');
@@ -515,14 +553,22 @@ test('VST3 plug-ins sit in a track\'s slots and keep their settings', () => {
 test('automation reaches the devices: engine numbers, ranges, lanes and set values', () => {
   const { w, room } = song();
   // The engine's numbers: 0 fader, 1 pan, 2-3 sends A and B, then DeviceParam::ALL in order
-  // (22), then sends C to H from 128 (Param::index), so older songs keep their numbers.
+  // (22, then the 30 added with the Auto Filter and the rest), then sends C to H from 128
+  // (Param::index), so older songs keep their numbers.
   const base = L.AUTOMATABLE.filter((a) => a.param < L.MORE_SENDS_AT);
   assert.deepEqual(base.map((a) => a.param), base.map((_, i) => i));
-  assert.equal(base.length, 4 + 22);
+  assert.equal(base.length, 4 + 52);
   assert.equal(L.AUTOMATABLE[4].key, 'eqCut');
-  assert.equal(base.at(-1).key, 'utilityWidth');
+  assert.equal(L.AUTOMATABLE[25].key, 'utilityWidth', 'the first 22 keep their numbers');
+  assert.equal(L.AUTOMATABLE[26].key, 'autoFilterCutoff');
+  assert.equal(base.at(-1).key, 'multibandOutput');
+  assert.deepEqual(['reverbSize', 'reverbDamp', 'reverbMix', 'delayTime', 'delayFeedback', 'delayTone', 'delayMix'].map((k) => L.AUTOMATABLE.find((a) => a.key === k).param), [42, 43, 44, 45, 46, 47, 48]);
   const more = L.AUTOMATABLE.filter((a) => a.param >= L.MORE_SENDS_AT);
   assert.deepEqual(more.map((a) => [a.key, a.param, a.send]), 'CDEFGH'.split('').map((k, i) => [`send${k}`, 128 + i, 2 + i]));
+  // Each device parameter names a real setting of its device.
+  for (const a of L.AUTOMATABLE.filter((x) => x.device)) assert.ok(a.field in L.DEVICE_SETTINGS[a.device](null), a.key);
+  assert.equal(L.autoText('chorusRate', 0.8), '0.80 Hz');
+  assert.equal(L.autoText('chorusMix', 0.5), '50%');
   // Every device parameter's range is the setting's own.
   for (const a of L.AUTOMATABLE.filter((x) => x.device)) {
     for (const y of [0, 0.25, 0.5, 1]) {

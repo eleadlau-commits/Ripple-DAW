@@ -25,6 +25,22 @@ test('renders clips at full level from the first frame, with mute and solo', () 
   assert.equal(render(wasm, job).right[500], 0, 'muted');
 });
 
+test('a track\'s own Delay insert renders its echo in the export', () => {
+  const delay = { on: true, sync: false, beats: 1, time: 100, feedback: 0, pingPong: false, tone: 20000, mix: 0.5 };
+  const job = {
+    tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false, delay, chain: ['plugins', 'delay'] }],
+    samples: [flat(480, 0.5)],
+    clips: [{ track: 0, sample: 0, start: 0, offset: 0, len: 480, gain: 1, fadeIn: 0, fadeOut: 0 }],
+    master: 1, start: 0, end: 12000,
+  };
+  const { left } = render(wasm, job);
+  const centre = Math.SQRT1_2;
+  assert.ok(Math.abs(left[100] - 0.25 * centre) < 1e-3, `dry at half: ${left[100]}`);
+  // The echo, 100 ms (4800 frames) later, after the clip has ended.
+  assert.ok(Math.abs(left[4800 + 100] - 0.25 * centre) < 2e-2, `the echo: ${left[4900]}`);
+  assert.ok(Math.abs(left[3000]) < 1e-3, 'silence between');
+});
+
 test('a range renders from its start; normalize peaks at -0.3 dBFS', () => {
   const job = { tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false }], samples: [flat(1000, 0.1)], clips: [{ track: 0, sample: 0, start: 5000, offset: 0, len: 1000, gain: 1, fadeIn: 0, fadeOut: 0 }], master: 1, start: 4500, end: 6500 };
   const { left, right } = render(wasm, job);

@@ -127,6 +127,22 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && !m.path), null, { timeout: 5000 });
 
+    // The newer devices go to the native engine as numbers (effectFloats): an Auto Filter and a
+    // Delay added from "+", a knob moved, and the chain naming them.
+    await page.evaluate(() => { window.__sent.length = 0; });
+    for (const key of ['autoFilter', 'delay']) {
+      await page.click('#devices .add-device-btn');
+      await page.click(`#devices .add-device-menu [data-add="${key}"]`);
+    }
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'fx' && m.track === 0 && m.effects?.autoFilter?.[0] === 1 && m.effects?.delay?.[0] === 1 && m.chain?.includes('autoFilter') && m.chain?.includes('delay')));
+    const fk = await page.locator('#devices .device.autofilter .knob').first().boundingBox();
+    await page.mouse.move(fk.x + fk.width / 2, fk.y + fk.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(fk.x + fk.width / 2, fk.y - 30, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'fx' && m.track === 0 && m.effects?.autoFilter?.[2] > 2000), null, { timeout: 5000 });
+    assert.equal((await page.evaluate(() => window.__sent.find((m) => m.type === 'fx' && m.effects?.multiband)?.effects.multiband.length)), 26, 'every device\'s numbers, in the engine\'s order');
+
     // A Drum Rack on track 7: the pick, a pad loaded from a dropped file (its audio goes up as a
     // raw sample), a click auditions it, and the status lights the pad.
     await page.click('.head >> nth=6 >> .name');
@@ -173,6 +189,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.ok(r.messages.some((m) => m.type === 'pad' && m.track === 6 && m.pad === 2 && m.sample > 0), 'the Drum Rack goes with it');
     assert.ok(r.messages.some((m) => m.type === 'instrument' && m.track === 6 && m.kind === 'drums'));
     assert.ok(!r.messages.some((m) => m.type === 'audition'), 'auditions are live only');
+    assert.ok(r.messages.some((m) => m.type === 'fx' && m.track === 0 && m.effects?.delay?.[0] === 1), 'the Delay insert goes with it');
     // A loudness target renders the song once before the master (chain off, fader at 1); the
     // limiter passes then run in the page.
     assert.deepEqual(r.messages.slice(-2).map((m) => m.type), ['masterfx', 'master']);

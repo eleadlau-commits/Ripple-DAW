@@ -15,9 +15,13 @@ pub enum Device {
     Saturator,
     Gate,
     Utility,
-    /// The built-in reverb and delay, all wet: return tracks hold them (elsewhere they don't run).
+    /// The built-in reverb and delay, with dry/wet (a return's start all wet).
     Reverb,
     Delay,
+    AutoFilter,
+    Chorus,
+    Phaser,
+    Multiband,
 }
 
 impl Device {
@@ -31,6 +35,10 @@ impl Device {
         (Device::Utility, "utility"),
         (Device::Reverb, "reverb"),
         (Device::Delay, "delay"),
+        (Device::AutoFilter, "autoFilter"),
+        (Device::Chorus, "chorus"),
+        (Device::Phaser, "phaser"),
+        (Device::Multiband, "multiband"),
     ];
 
     pub fn from_code(code: u32) -> Option<Device> {
@@ -43,7 +51,7 @@ impl Device {
 }
 
 /// How many kinds of device a track can hold, one of each.
-pub const DEVICES: usize = 8;
+pub const DEVICES: usize = 12;
 
 /// The devices a track runs, in order. A device left out is not run, whatever its settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +71,12 @@ impl Default for Chain {
             Device::Comp,
             Device::Saturator,
             Device::Utility,
+            Device::AutoFilter,
+            Device::Chorus,
+            Device::Phaser,
+            Device::Reverb,
+            Device::Delay,
+            Device::Multiband,
         ])
         .expect("a valid chain")
     }
@@ -516,12 +530,14 @@ mod tests {
         let c = Chain::new(&[Device::Utility, Device::Eq]).unwrap();
         assert_eq!(c.devices(), &[Device::Utility, Device::Eq]);
         assert!(!c.has(Device::Comp));
-        // Every device but the returns' reverb and delay.
-        assert_eq!(Chain::default().devices().len(), DEVICES - 2);
+        assert_eq!(Chain::default().devices().len(), DEVICES);
         assert_eq!(Device::from_name("saturator"), Some(Device::Saturator));
         assert_eq!(Device::from_code(5), Some(Device::Utility));
+        assert_eq!(Device::from_code(6), Some(Device::Reverb));
         assert_eq!(Device::from_code(7), Some(Device::Delay));
-        assert_eq!(Device::from_code(8), None);
+        assert_eq!(Device::from_code(11), Some(Device::Multiband));
+        assert_eq!(Device::from_name("autoFilter"), Some(Device::AutoFilter));
+        assert_eq!(Device::from_code(12), None);
     }
 
     #[test]
