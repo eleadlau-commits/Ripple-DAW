@@ -63,9 +63,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       k.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); show(); };
       if (t.automation[a.key]) {
         k.classList.add('auto');
-        k.title = `${label} is automated: edit it in its automation lane (right-click to show it)`;
-        k.onpointerdown = (e) => { e.stopPropagation(); e.preventDefault(); show(); };
-        k.ondblclick = null;
+        k.title = `${label} is automated: moving it overrides the automation (right-click shows its lane)`;
       } else {
         k.title += '; right-click to automate it';
       }
@@ -204,9 +202,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     k.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); show(); };
     if (t.automation[key]) {
       k.classList.add('auto');
-      k.title = `${q.name} is automated: edit it in its automation lane (right-click to show it)`;
-      k.onpointerdown = (e) => { e.stopPropagation(); e.preventDefault(); show(); };
-      k.ondblclick = null;
+      k.title = `${q.name} is automated: moving it overrides the automation (right-click shows its lane)`;
     } else {
       k.title += '; right-click to automate it';
     }
@@ -366,7 +362,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         const cell = h('div', 'send');
         const box = param(`${r.key} ${r.name}`, {
           get: () => (t.sends[i] > 0 ? L.toDb(t.sends[i]) : -70), set: (v) => live('sends', null, set(v)),
-          commit: (v) => commit('Send', 'sends', null, set(v)), min: -70, max: 0, step: 0.25, reset: -70,
+          commit: (v) => commit('Send', 'sends', null, set(v)), min: -70, max: 0, step: 0.25, reset: -70, toParam: L.fromDb,
           show: (v) => sendText(L.fromDb(v)),
         });
         const sendKey = L.AUTOMATABLE.find((x) => x.send === i)?.key;
@@ -379,9 +375,7 @@ export function createDevices({ root, song, engine, change, ui }) {
           k.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); show(); };
           if (t.automation[a.key]) {
             k.classList.add('auto');
-            k.title = `Send ${r.key} is automated: edit it in its automation lane (right-click to show it)`;
-            k.onpointerdown = (e) => { e.stopPropagation(); e.preventDefault(); show(); };
-            k.ondblclick = null;
+            k.title = `Send ${r.key} is automated: moving it overrides the automation (right-click shows its lane)`;
           }
         }
         cell.append(box);
@@ -1526,5 +1520,15 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
   }
 
-  return { render, meter, selectedPad: (lane) => selPads.get(lane) ?? 0 };
+  // A plug-in moved one of its parameters itself (its own window): its knob here follows.
+  function pluginValue(lane, slot, id, value) {
+    const q = params.get(`${lane}:${slot}`)?.find((x) => x.id === id);
+    if (!q || q.value === value) return;
+    q.value = value;
+    q.text = null;
+    const k = root.querySelector(`[data-map="track:${lane}:${L.plugKey(slot, id)}"]`);
+    if (k) k.textContent = `${Math.round(value * 100)}%`;
+  }
+
+  return { render, meter, pluginValue, selectedPad: (lane) => selPads.get(lane) ?? 0 };
 }

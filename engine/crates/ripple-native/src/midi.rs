@@ -70,42 +70,90 @@ pub fn parse(msg: &[u8]) -> Option<(u8, Message)> {
     Some((channel, m))
 }
 
-/// The notes and CCs the page has mapped to its controls (any channel): they move those and
-/// are not played. Set from the UI thread, read in the inputs' callbacks.
+/// What a mapping listens to: a CC, a note or pitch bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MapKind {
+    Cc,
+    Note,
+    Bend,
+}
+
+/// One message the page has mapped to a control: of a kind, on a channel (0..15, or -1 for
+/// any), a number (a CC's or a note's; none for a bend), from a device (by its name; none for
+/// any).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct MapEntry {
+    #[serde(rename = "type")]
+    pub kind: MapKind,
+    #[serde(default = "any_channel")]
+    pub channel: i8,
+    #[serde(default)]
+    pub number: u8,
+    #[serde(default)]
+    pub device: Option<String>,
+}
+
+fn any_channel() -> i8 {
+    -1
+}
+
+impl MapEntry {
+    /// Whether it hears a message of `kind` and `number` on `channel` from `device`.
+    pub fn hears(&self, device: &str, channel: u8, kind: MapKind, number: u8) -> bool {
+        self.kind == kind
+            && (kind == MapKind::Bend || self.number == number)
+            && (self.channel < 0 || self.channel as u8 == channel)
+            && self.device.as_deref().is_none_or(|d| d == device)
+    }
+}
+
+/// The messages the page has mapped to its controls: they move those and are not played.
+/// Only the mapped device, channel and number: mapping CC 1 on one keyboard's channel 1 leaves
+/// the mod wheel on every other channel and keyboard playing. Set from the UI thread, read in
+/// the inputs' callbacks (never on the audio thread).
 #[derive(Debug, Default)]
 pub struct Mapped {
-    /// Bits: CCs 0..127, then notes 0..127.
-    bits: [AtomicU64; 4],
+    entries: std::sync::RwLock<Vec<MapEntry>>,
 }
 
 impl Mapped {
+    /// From the page's old message: CCs and notes on any channel and device.
     pub fn set(&self, ccs: &[u8], notes: &[u8]) {
-        let mut b = [0u64; 4];
-        for (&n, base) in ccs
-            .iter()
-            .map(|n| (n, 0))
-            .chain(notes.iter().map(|n| (n, 128)))
-        {
-            if n < 128 {
-                let i = base + n as usize;
-                b[i / 64] |= 1 << (i % 64);
-            }
+        let entry = |kind, number| MapEntry {
+            kind,
+            channel: -1,
+            number,
+            device: None,
+        };
+        self.set_entries(
+            ccs.iter()
+                .map(|&n| entry(MapKind::Cc, n))
+                .chain(notes.iter().map(|&n| entry(MapKind::Note, n)))
+                .filter(|e| e.number < 128)
+                .collect(),
+        );
+    }
+
+    pub fn set_entries(&self, list: Vec<MapEntry>) {
+        if let Ok(mut e) = self.entries.write() {
+            *e = list;
         }
-        for (a, v) in self.bits.iter().zip(b) {
-            a.store(v, Ordering::Relaxed);
-        }
     }
 
-    fn has(&self, i: usize) -> bool {
-        self.bits[i / 64].load(Ordering::Relaxed) & (1 << (i % 64)) != 0
+    /// Whether a message is mapped.
+    pub fn hears(&self, device: &str, channel: u8, kind: MapKind, number: u8) -> bool {
+        self.entries
+            .read()
+            .is_ok_and(|e| e.iter().any(|m| m.hears(device, channel, kind, number)))
     }
 
-    pub fn cc(&self, number: u8) -> bool {
-        number < 128 && self.has(number as usize)
+    pub fn cc(&self, device: &str, channel: u8, number: u8) -> bool {
+        number < 128 && self.hears(device, channel, MapKind::Cc, number)
     }
 
-    pub fn note(&self, pitch: u8) -> bool {
-        pitch < 128 && self.has(128 + pitch as usize)
+    pub fn note(&self, device: &str, channel: u8, pitch: u8) -> bool {
+        pitch < 128 && self.hears(device, channel, MapKind::Note, pitch)
     }
 }
 
@@ -249,13 +297,13 @@ pub fn targets_mask(tracks: &[usize]) -> u64 {
         .fold(0, |m, &t| m | 1 << t)
 }
 
-/// Told of each note played: channel (0..15), pitch, velocity (0..127, 0 for an off) and where
-/// on the timeline it lands, seconds.
-pub type OnNote = Box<dyn FnMut(u8, u8, u8, f64) + Send>;
+/// Told of each note played: the device's name, channel (0..15), pitch, velocity (0..127, 0
+/// for an off) and where on the timeline it lands, seconds.
+pub type OnNote = Box<dyn FnMut(&str, u8, u8, u8, f64) + Send>;
 
-/// Told of each controller moved, for MIDI mapping: channel (0..15), kind, number (a CC's)
-/// and value (in the kind's range).
-pub type OnControl = Box<dyn FnMut(u8, EventKind, u8, f32) + Send>;
+/// Told of each controller moved, for MIDI mapping: the device's name, channel (0..15), kind,
+/// number (a CC's) and value (in the kind's range).
+pub type OnControl = Box<dyn FnMut(&str, u8, EventKind, u8, f32) + Send>;
 
 /// What the inputs' callbacks share.
 struct State {
@@ -269,7 +317,7 @@ struct State {
 }
 
 impl State {
-    fn handle(&mut self, map: &mut StampMap, stamp_us: u64, now_ns: u64, msg: &[u8]) {
+    fn handle(&mut self, device: &str, map: &mut StampMap, stamp_us: u64, now_ns: u64, msg: &[u8]) {
         let Some((channel, m)) = parse(msg) else {
             return;
         };
@@ -284,7 +332,11 @@ impl State {
         match m {
             Message::Note { pitch, velocity } => {
                 // A mapped note presses its control; a note-off still ends one held from before.
-                let targets = if self.mapped.note(pitch) { 0 } else { targets };
+                let targets = if self.mapped.note(device, channel, pitch) {
+                    0
+                } else {
+                    targets
+                };
                 self.router.route(pitch, velocity, targets, |track, v| {
                     live.send(LiveNote {
                         track,
@@ -294,14 +346,24 @@ impl State {
                         kind: EventKind::Note,
                     });
                 });
-                (self.on_note)(channel, pitch, velocity, timeline_seconds(at, &clock));
+                (self.on_note)(
+                    device,
+                    channel,
+                    pitch,
+                    velocity,
+                    timeline_seconds(at, &clock),
+                );
             }
             Message::Control {
                 kind,
                 number,
                 value,
             } => {
-                let mapped = kind == EventKind::Cc && self.mapped.cc(number);
+                let mapped = match kind {
+                    EventKind::Cc => self.mapped.cc(device, channel, number),
+                    EventKind::Bend => self.mapped.hears(device, channel, MapKind::Bend, 0),
+                    _ => false,
+                };
                 if !mapped {
                     self.router
                         .route_control(kind, number, value, targets, |track| {
@@ -314,7 +376,7 @@ impl State {
                             });
                         });
                 }
-                (self.on_control)(channel, kind, number, value);
+                (self.on_control)(device, channel, kind, number, value);
             }
         }
     }
@@ -361,10 +423,11 @@ impl MidiInputs {
         self.names.len()
     }
 
-    /// Handles one message as an input's callback does (`map` is that input's).
-    pub fn feed(&self, map: &mut StampMap, stamp_us: u64, now_ns: u64, msg: &[u8]) {
+    /// Handles one message as an input's callback does (`map` is that input's, `device` its
+    /// name).
+    pub fn feed(&self, device: &str, map: &mut StampMap, stamp_us: u64, now_ns: u64, msg: &[u8]) {
         if let Ok(mut s) = self.state.lock() {
-            s.handle(map, stamp_us, now_ns, msg);
+            s.handle(device, map, stamp_us, now_ns, msg);
         }
     }
 
@@ -390,13 +453,14 @@ impl MidiInputs {
             };
             input.ignore(midir::Ignore::All);
             let state = self.state.clone();
+            let device = name.clone();
             let conn = input.connect(
                 port,
                 "Ripple Workspace",
                 move |stamp, msg, map: &mut StampMap| {
                     let now = audio::now_ns();
                     if let Ok(mut s) = state.lock() {
-                        s.handle(map, stamp, now, msg);
+                        s.handle(&device, map, stamp, now, msg);
                     }
                 },
                 StampMap::default(),
@@ -466,11 +530,34 @@ mod tests {
     fn mapped_notes_and_ccs_are_remembered() {
         let m = Mapped::default();
         m.set(&[1, 127], &[36, 0]);
-        assert!(m.cc(1) && m.cc(127) && !m.cc(7) && !m.cc(200));
-        assert!(m.note(36) && m.note(0) && !m.note(1) && !m.note(1 + 127));
-        assert!(!m.note(1), "a CC's number is not a note's");
+        assert!(m.cc("A", 0, 1) && m.cc("B", 5, 127) && !m.cc("A", 0, 7) && !m.cc("A", 0, 200));
+        assert!(m.note("A", 9, 36) && m.note("A", 0, 0) && !m.note("A", 0, 1));
+        assert!(!m.note("A", 0, 1), "a CC's number is not a note's");
         m.set(&[], &[]);
-        assert!(!m.cc(1) && !m.note(36));
+        assert!(!m.cc("A", 0, 1) && !m.note("A", 0, 36));
+    }
+
+    #[test]
+    fn only_the_mapped_device_channel_and_number_are_swallowed() {
+        let m = Mapped::default();
+        let list: Vec<MapEntry> = serde_json::from_value(serde_json::json!([
+            { "type": "cc", "channel": 0, "number": 1, "device": "Knobs" },
+            { "type": "note", "channel": 9, "number": 36 },
+            { "type": "bend", "channel": 2 },
+            { "type": "cc", "number": 64 },
+        ]))
+        .unwrap();
+        m.set_entries(list);
+        // CC 1 mapped on the Knobs' channel 1: the keyboard's mod wheel still plays, and so
+        // does the Knobs' CC 1 on channel 2.
+        assert!(m.cc("Knobs", 0, 1));
+        assert!(!m.cc("Keys", 0, 1), "another device");
+        assert!(!m.cc("Knobs", 1, 1), "another channel");
+        // A pad on channel 10 doesn't silence that note on channel 1.
+        assert!(m.note("Pads", 9, 36) && !m.note("Keys", 0, 36));
+        assert!(m.hears("Any", 2, MapKind::Bend, 0) && !m.hears("Any", 0, MapKind::Bend, 0));
+        // No channel given: any channel and device.
+        assert!(m.cc("Keys", 15, 64));
     }
 
     #[test]

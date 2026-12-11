@@ -486,7 +486,9 @@ export class Timeline {
       g.rect(0, Math.max(v.tracksTop, y), v.width, Math.max(0, Math.min(TRACK_H, y + TRACK_H - v.tracksTop)));
       g.clip();
       g.lineWidth = 1.5;
-      g.strokeStyle = '#ff5c6c';
+      // Overridden by hand: grey, as Live shows it, until Re-enable Automation.
+      const colour = a.overridden?.(t.lane) ? '#6b707c' : '#ff5c6c';
+      g.strokeStyle = colour;
       g.beginPath();
       if (!pts.length) {
         g.setLineDash([4, 4]);
@@ -497,10 +499,23 @@ export class Timeline {
         g.stroke();
       } else {
         g.moveTo(0, Y(pts[0][1]));
-        for (const [pt, pv] of pts) g.lineTo(v.x(pt), Y(pv));
+        pts.forEach(([pt, pv, c], i) => {
+          const x = v.x(pt);
+          g.lineTo(x, Y(pv));
+          // A curved segment: drawn every few pixels along its shape (L.curveShape).
+          const nx = pts[i + 1];
+          if (!c || !nx) return;
+          const x1 = v.x(nx[0]);
+          if (x1 < 0 || x > v.width) return;
+          const steps = Math.min(200, Math.max(2, Math.ceil((x1 - x) / 3)));
+          for (let k = 1; k < steps; k++) {
+            const u = k / steps;
+            g.lineTo(x + (x1 - x) * u, Y(pv + (nx[1] - pv) * L.curveShape(u, c)));
+          }
+        });
         g.lineTo(v.width, Y(pts[pts.length - 1][1]));
         g.stroke();
-        g.fillStyle = '#ff5c6c';
+        g.fillStyle = colour;
         pts.forEach(([pt, pv], i) => {
           const x = v.x(pt);
           if (x < -6 || x > v.width + 6) return;

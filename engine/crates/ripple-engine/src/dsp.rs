@@ -19,8 +19,34 @@ pub fn pan_gains(gain: f32, pan: f32) -> [f32; 2] {
 }
 
 /// An envelope's value at `frame`: straight lines between its points (sorted by frame), the
-/// first point's value before it and the last one's after. `None` with no points.
+/// first point's value before it and the last one's after. `None` with no points. (The engine
+/// reads envelopes through [`envelope_curve_at`]; this is the straight-line case, for tests.)
+#[cfg(test)]
 pub fn envelope_at(points: &[(u64, f32)], frame: u64) -> Option<f32> {
+    envelope_curve_at(points, &[], frame)
+}
+
+/// How strongly a segment's curve at its fullest (±1) bends: the exponent's rate.
+pub const CURVE_K: f64 = 6.0;
+
+/// Where a curved segment is at `t` (0..1 of the way along it, in time), as 0..1 of the way
+/// from its first value to its second: `t` itself for `curve` 0 (a straight line), above it for
+/// a curve above 0 (it moves early, then settles), below it for one below 0 (it holds, then
+/// moves late). An exponential, `(1 - e^(-kt)) / (1 - e^(-k))` with `k = CURVE_K * curve`,
+/// as Live's curved envelope segments look. The page draws the same (core/lite.js curveShape).
+pub fn curve_shape(t: f64, curve: f32) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let k = CURVE_K * curve.clamp(-1.0, 1.0) as f64;
+    if k.abs() < 1e-4 {
+        return t;
+    }
+    (1.0 - (-k * t).exp()) / (1.0 - (-k).exp())
+}
+
+/// An envelope's value at `frame`, as [`envelope_at`], with each segment bent by its curve:
+/// `curves[i]` bends the segment from point `i` to `i + 1` ([`curve_shape`]); missing curves are
+/// straight lines. Exact at every frame: no table, no step.
+pub fn envelope_curve_at(points: &[(u64, f32)], curves: &[f32], frame: u64) -> Option<f32> {
     let (first, last) = (points.first()?, points.last()?);
     if frame <= first.0 {
         return Some(first.1);
@@ -32,7 +58,11 @@ pub fn envelope_at(points: &[(u64, f32)], frame: u64) -> Option<f32> {
     let i = points.partition_point(|p| p.0 <= frame);
     let (a, b) = (points[i - 1], points[i]);
     let t = (frame - a.0) as f64 / (b.0 - a.0) as f64;
-    Some(a.1 + (b.1 - a.1) * t as f32)
+    let t = match curves.get(i - 1) {
+        Some(&c) if c != 0.0 => curve_shape(t, c),
+        _ => t,
+    };
+    Some(a.1 + ((b.1 - a.1) as f64 * t) as f32)
 }
 
 /// How far a full pitch bend moves the built-in instruments, semitones (the MIDI default).
@@ -811,6 +841,71 @@ impl Delay {
 
 #[cfg(test)]
 mod tests {
+    use super::{curve_shape, envelope_at, envelope_curve_at};
+
+    #[test]
+    fn a_curve_bends_a_segment_and_keeps_its_ends() {
+        // Straight at 0, and both ends fixed whatever the curve.
+        for c in [-1.0, -0.4, 0.0, 0.3, 1.0] {
+            assert_eq!(curve_shape(0.0, c), 0.0);
+            assert!((curve_shape(1.0, c) - 1.0).abs() < 1e-12, "{c}");
+        }
+        assert_eq!(curve_shape(0.25, 0.0), 0.25);
+        // Above the line for a positive curve, below for a negative, the same amount.
+        let up = curve_shape(0.5, 0.5);
+        let down = curve_shape(0.5, -0.5);
+        assert!(up > 0.5 && down < 0.5);
+        assert!(
+            (up - 0.5 - (0.5 - down)).abs() < 1e-12,
+            "symmetric about the line"
+        );
+        // The known value: k = 3 at t = 0.5.
+        let k: f64 = 3.0;
+        assert!((up - (1.0 - (-k * 0.5).exp()) / (1.0 - (-k).exp())).abs() < 1e-12);
+        // Monotonic, so a curve never overshoots its two values.
+        let mut last = 0.0;
+        for i in 1..=100 {
+            let v = curve_shape(i as f64 / 100.0, 1.0);
+            assert!(v > last && v <= 1.0 + 1e-12);
+            last = v;
+        }
+        // Held to its range.
+        assert_eq!(curve_shape(-1.0, 0.5), 0.0);
+        assert_eq!(curve_shape(2.0, 5.0), curve_shape(1.0, 1.0));
+        // Tiny curves are straight (no 0/0).
+        assert_eq!(curve_shape(0.3, 1e-6), 0.3);
+    }
+
+    #[test]
+    fn envelope_curves_are_exact_per_frame() {
+        let p = [(0, 0.0), (1000, 1.0), (2000, 0.0)];
+        // No curves: the same straight lines as before.
+        for f in [0, 1, 250, 999, 1000, 1500, 2000, 9999] {
+            assert_eq!(envelope_curve_at(&p, &[], f), envelope_at(&p, f));
+            assert_eq!(
+                envelope_curve_at(&p, &[0.0, 0.0, 0.0], f),
+                envelope_at(&p, f)
+            );
+        }
+        // The first segment curved up, the second straight.
+        let c = [0.5, 0.0, 0.0];
+        for f in 0..=2000u64 {
+            let v = envelope_curve_at(&p, &c, f).unwrap();
+            if f < 1000 {
+                let want = curve_shape(f as f64 / 1000.0, 0.5) as f32;
+                assert!((v - want).abs() < 1e-6, "frame {f}");
+            } else {
+                assert_eq!(Some(v), envelope_at(&p, f), "frame {f}");
+            }
+        }
+        // A falling segment with a negative curve holds near its start, then drops.
+        let c = [0.0, -1.0];
+        let early = envelope_curve_at(&p, &c, 1100).unwrap();
+        assert!(early > 0.9 && early < 1.0, "{early}");
+        assert_eq!(envelope_curve_at(&p, &c, 2000), Some(0.0));
+        assert_eq!(envelope_curve_at(&p, &c, 1000), Some(1.0));
+    }
+
     #[test]
     fn the_stable_sort_keeps_equal_keys_in_order_and_matches_std() {
         let mut seed = 0x1234_5678u32;

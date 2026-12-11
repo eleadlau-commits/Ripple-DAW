@@ -215,7 +215,10 @@ fn test_plugin() -> (std::path::PathBuf, String) {
         ("libripple_testplug.so", "x86_64-linux", "so")
     };
     let built = root.join("target/debug").join(lib);
-    let dir = std::env::temp_dir().join(format!("ripple-native-test-{}", std::process::id()));
+    // A folder of its own per call: tests run side by side, and each removes its folder.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ripple-native-test-{}-{n}", std::process::id()));
     let contents = dir.join("Test Gain.vst3/Contents").join(arch);
     std::fs::create_dir_all(&contents).unwrap();
     let mut dest = contents.join("Test Gain");
@@ -269,6 +272,69 @@ fn an_export_runs_its_plug_ins_offline() {
 }
 
 #[test]
+fn a_plug_ins_window_follows_its_automation_and_its_edits_reach_the_page() {
+    let (dir, path) = test_plugin();
+    let (mut b, mut live) = Backend::new(config(256));
+    b.handle(msg(
+        json!({ "type": "plugin", "track": 0, "slot": 0, "path": path }),
+    ));
+    // A curved ramp of the Gain from 0 to 1 over 48000 frames.
+    b.handle(msg(json!({ "type": "pluginauto", "track": 0, "slot": 0, "id": 0, "points": [[0, 0.0, 0.5], [48_000, 1.0]] })));
+    let gain = |b: &mut Backend| {
+        let v = b
+            .handle(msg(json!({ "type": "params", "track": 0, "slot": 0 })))
+            .unwrap();
+        v["list"][0]["value"].as_f64().unwrap()
+    };
+    b.follow(24_000);
+    let want = ripple_engine::curve_shape(0.5, 0.5);
+    assert!(
+        (gain(&mut b) - want).abs() < 1e-6,
+        "{} vs {want}",
+        gain(&mut b)
+    );
+    b.follow(48_000);
+    assert!((gain(&mut b) - 1.0).abs() < 1e-6);
+    // Its own window turning the Gain (hidden parameter 4 plays that) reaches the page with
+    // the status, as a gesture.
+    b.handle(msg(
+        json!({ "type": "param", "track": 0, "slot": 0, "id": 4, "value": 0.25 }),
+    ));
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    live.process(&mut l, &mut r);
+    b.collect();
+    let st = b.status();
+    let edits = st["edits"].as_array().unwrap();
+    let gestures: Vec<&str> = edits
+        .iter()
+        .map(|e| e["gesture"].as_str().unwrap())
+        .collect();
+    assert_eq!(gestures, ["begin", "move", "end"], "{edits:?}");
+    assert_eq!(edits[1]["value"], 0.25);
+    assert_eq!(
+        (
+            edits[1]["track"].as_u64(),
+            edits[1]["slot"].as_i64(),
+            edits[1]["id"].as_u64()
+        ),
+        (Some(0), Some(0), Some(0))
+    );
+    assert!(
+        b.status()["edits"].as_array().unwrap().is_empty(),
+        "told once"
+    );
+    // Taking the automation off stops the following.
+    b.handle(msg(
+        json!({ "type": "pluginauto", "track": 0, "slot": 0, "id": 0, "points": [] }),
+    ));
+    b.follow(0);
+    assert!((gain(&mut b) - 0.25).abs() < 1e-6);
+    drop(live);
+    drop(b);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn native_midi_plays_the_armed_tracks_on_its_frames() {
     use ripple_native::audio::{ClockPoint, Shared};
     use ripple_native::midi::{MidiInputs, StampMap};
@@ -291,8 +357,8 @@ fn native_midi_plays_the_armed_tracks_on_its_frames() {
         b.midi_targets(),
         b.midi_mapped(),
         clock.clone(),
-        Box::new(move |_, p, v, t| h.lock().unwrap().push((p, v, t))),
-        Box::new(move |ch, k, n, v| c2.lock().unwrap().push((ch, k, n, v))),
+        Box::new(move |_, _, p, v, t| h.lock().unwrap().push((p, v, t))),
+        Box::new(move |_, ch, k, n, v| c2.lock().unwrap().push((ch, k, n, v))),
     );
     assert!(b.live_input().is_none(), "handed out once");
     let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
@@ -307,7 +373,7 @@ fn native_midi_plays_the_armed_tracks_on_its_frames() {
     });
     // A note played 2 ms into that block (96 frames): heard a block later, 96 frames into it.
     let mut map = StampMap::default();
-    inputs.feed(&mut map, 2_000, 1_002_000_000, &[0x90, 69, 127]);
+    inputs.feed("Keys", &mut map, 2_000, 1_002_000_000, &[0x90, 69, 127]);
     engine.process(&mut l, &mut r);
     assert!(l.iter().all(|x| *x == 0.0), "not yet");
     engine.process(&mut l, &mut r);
@@ -315,8 +381,8 @@ fn native_midi_plays_the_armed_tracks_on_its_frames() {
     assert!(l[100..].iter().any(|x| x.abs() > 1e-4), "sounding after it");
     assert_eq!(heard.lock().unwrap()[0].0, 69);
     // A controller is not a note, but the page hears it (for mapping); an off ends the note.
-    inputs.feed(&mut map, 3_000, 1_003_000_000, &[0xb2, 1, 127]);
-    inputs.feed(&mut map, 4_000, 1_004_000_000, &[0x80, 69, 0]);
+    inputs.feed("Keys", &mut map, 3_000, 1_003_000_000, &[0xb2, 1, 127]);
+    inputs.feed("Keys", &mut map, 4_000, 1_004_000_000, &[0x80, 69, 0]);
     assert_eq!(heard.lock().unwrap().len(), 2);
     assert_eq!(heard.lock().unwrap()[1].1, 0);
     assert_eq!(
@@ -327,7 +393,7 @@ fn native_midi_plays_the_armed_tracks_on_its_frames() {
     b.handle(msg(
         json!({ "type": "midimapped", "ccs": [7], "notes": [72] }),
     ));
-    inputs.feed(&mut map, 5_000, 1_005_000_000, &[0x90, 72, 100]);
+    inputs.feed("Keys", &mut map, 5_000, 1_005_000_000, &[0x90, 72, 100]);
     assert_eq!(heard.lock().unwrap().len(), 3);
     for _ in 0..200 {
         engine.process(&mut l, &mut r);
@@ -336,6 +402,21 @@ fn native_midi_plays_the_armed_tracks_on_its_frames() {
         l.iter().all(|x| x.abs() < 1e-6),
         "the mapped note stays silent"
     );
+    // Mapped on a pad controller's channel 10 only: the keyboard's same note on channel 1
+    // still plays.
+    b.handle(msg(
+        json!({ "type": "midimapped", "ccs": [], "notes": [72], "maps": [
+        { "type": "note", "channel": 9, "number": 72, "device": "Pads" },
+    ] }),
+    ));
+    inputs.feed("Keys", &mut map, 6_000, 1_006_000_000, &[0x90, 72, 100]);
+    let mut sounded = false;
+    for _ in 0..4 {
+        engine.process(&mut l, &mut r);
+        sounded |= l.iter().any(|x| x.abs() > 1e-4);
+    }
+    assert!(sounded, "another device's channel 1 is not swallowed");
+    inputs.feed("Keys", &mut map, 7_000, 1_007_000_000, &[0x80, 72, 0]);
     // Live controllers from the page and clip lanes are understood.
     for m in [
         json!({ "type": "control", "track": 2, "kind": 1, "value": 0.5 }),

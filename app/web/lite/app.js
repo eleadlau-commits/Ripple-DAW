@@ -6,7 +6,8 @@ import { Song } from './song.js';
 import { Timeline } from './timeline.js';
 import { View, RULER_H, LOOP_H, SECTION_Y, TEMPO_H, WARP_H, snap, barBeat, clock, grab, boxed, gridUnit, tempoRange, tempoY, tempoAtY } from './view.js';
 import { Commands } from './commands.js';
-import { knob, dbText, panText } from './knob.js';
+import { knob, setKnobHook, dbText, panText } from './knob.js';
+import { createAutoRec } from './autorec.js';
 import { createDevices } from './devices.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
@@ -52,9 +53,47 @@ const ui = {
 const selectOnly = (id) => { ui.sel = new Set(id ? [id] : []); };
 let midimap = null; // MIDI mapping (made below, once the controls it moves exist)
 
+// ---- Automation recording and overrides (autorec.js) ----
+
+const autorec = createAutoRec({
+  song, engine,
+  // Live writes automation while the arrangement records (with the Automation Arm on).
+  writing: () => !!ui.recording && ui.playing && !(engine.status.counting > 0),
+  now: () => engine.position() / RATE,
+  onChange: (e) => {
+    if (e?.wrote) ui.autoKeys.set(e.wrote.lane, e.wrote.key); // the lane shows what was written
+    timeline.dirty = true;
+    showAutoState();
+  },
+});
+setKnobHook(autorec.knobHook);
+ui.overridden = (lane, key) => autorec.overridden(lane, key); // the mixer's faders stop following
+// The bar's Automation Arm and Re-enable Automation buttons, and every overridden control
+// greyed as Live greys it.
+function showAutoState() {
+  $('auto-arm').classList.toggle('on', autorec.armed);
+  const re = $('reenable');
+  re.classList.toggle('lit', autorec.overrides > 0);
+  re.disabled = autorec.overrides === 0;
+  for (const el of document.querySelectorAll('[data-map^="track:"]')) {
+    const p = L.targetParts(el.dataset.map);
+    el.classList.toggle('overridden', !!p?.key && autorec.overridden(p.lane, p.key));
+  }
+}
+function toggleAutoArm() {
+  autorec.armed = !autorec.armed;
+  toast(autorec.armed ? 'Automation Arm on: moves you make while recording are written as automation' : 'Automation Arm off');
+}
+showAutoState();
+function reenableAutomation() {
+  if (autorec.reenable()) toast('Automation plays again');
+}
+
 // ---- Song changes ----
 
 song.onChange(() => {
+  autorec.tidy();
+  if (autorec.overrides) requestAnimationFrame(showAutoState); // controls drawn again stay greyed
   ui.tracks = song.tracks();
   ui.clips = song.clips();
   view.setHidden(L.hiddenLanes(ui.tracks), ui.tracks.length);
@@ -184,8 +223,18 @@ const midi = createMidiInput({
 
 // Desktop app: its own MIDI input plays the armed instrument tracks; notes come back for recording.
 if (engine.native) {
-  engine.onMidiIn = (m) => midi.nativeNote(m.pitch, m.velocity, m.t, m.channel ?? -1);
+  engine.onMidiIn = (m) => midi.nativeNote(m.pitch, m.velocity, m.t, m.channel ?? -1, m.device);
   engine.onMidiControl = (m) => midi.nativeControl(m);
+  // A plug-in's own window (or its audio half) moved a parameter: written while recording,
+  // else it overrides that parameter's automation; its value is kept for the song.
+  engine.onPluginEdits = (edits) => {
+    for (const e of edits) {
+      const key = L.plugKey(e.slot, e.id);
+      if (e.gesture === 'begin') autorec.begin(e.track, key);
+      else if (e.gesture === 'end') autorec.end(e.track, key);
+      else if (e.value != null) { autorec.move(e.track, key, e.value, { held: false }); devices.pluginValue?.(e.track, e.slot, e.id, e.value); }
+    }
+  };
   engine.onStatus(() => midi.syncTargets());
 }
 
@@ -235,8 +284,9 @@ midimap = createMidiMap({
         return;
       }
       const plug = L.plugOfKey(p.key);
-      if (plug) { engine.param?.(p.lane, plug.slot, plug.id, pos); return; }
+      if (plug) { engine.param?.(p.lane, plug.slot, plug.id, pos); autorec.move(p.lane, p.key, pos); return; }
       const v = valueOf(p.key, pos);
+      autorec.move(p.lane, p.key, v); // written while recording, else overrides automation
       song.live(label, (w, r) => L.setStaticValue(w, r, p.lane, p.key, v), () => pushLane(p.lane), !last);
     },
     press(target) {
@@ -261,7 +311,7 @@ midimap = createMidiMap({
       return L.autoText(p.key, valueOf(p.key, pos));
     },
     connect: () => midi.connect(),
-    mapped: (ccs, notes) => engine.midiMapped(ccs, notes),
+    mapped: (ccs, notes, maps) => engine.midiMapped(ccs, notes, maps),
   },
 });
 $('midimap-btn').onclick = () => midimap.toggle();
@@ -332,20 +382,19 @@ function renderHeads() {
     knob(vol, {
       get: () => L.toDb(t.gain), set: (db) => engine.track(t.lane, { ...t, gain: L.fromDb(db) }),
       commit: (db) => change('Volume', (w, r) => L.setTrack(w, r, t.lane, { gain: L.fromDb(db) })),
-      min: -70, max: 12, step: 0.25, reset: 0, show: dbText,
+      min: -70, max: 12, step: 0.25, reset: 0, show: dbText, toParam: L.fromDb,
     });
     knob(pan, {
       get: () => t.pan * 50, set: (p) => engine.track(t.lane, { ...t, pan: p / 50 }),
       commit: (p) => change('Pan', (w, r) => L.setTrack(w, r, t.lane, { pan: Math.round(p) / 50 })),
-      min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true,
+      min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true, toParam: (p) => p / 50,
     });
     for (const [el, key, label] of [[vol, 'gain', 'Volume'], [pan, 'pan', 'Pan']]) {
       if (!t.automation[key]) continue;
-      // An automated knob shows the envelope's value as it plays; it is changed in the lane.
+      // An automated knob shows the envelope's value as it plays; moving it by hand overrides
+      // the automation (Live's), until Re-enable Automation.
       el.classList.add('auto');
-      el.title = `${label} is automated: edit it in automation mode (Shift+A)`;
-      el.onpointerdown = (e) => { e.stopPropagation(); toast(`${label} is automated: edit it in automation mode (Shift+A), or clear it from the palette`); };
-      el.ondblclick = null;
+      el.title = `${label} is automated: moving it overrides the automation (Re-enable Automation plays it again)`;
     }
     heads[t.lane] = { vol, pan, t };
     vol.dataset.map = `track:${t.lane}:gain`; // MIDI mapping (midimap.js)
@@ -607,14 +656,16 @@ function frame() {
     sections: d?.kind === 'section' && d.moved ? sections.map((m) => (m.id === d.id ? { ...m, t: d.t } : m)).sort((a, b) => a.t - b.t) : sections,
     auto: ui.auto ? {
       key: autoKey,
-      points: (t) => (d?.kind === 'auto' && d.lane === t.lane ? d.points : t.automation[autoKey(t.lane)] || []),
+      points: (t) => (d?.kind === 'auto' && d.lane === t.lane ? d.points : autorec.preview(t.lane, autoKey(t.lane)) || t.automation[autoKey(t.lane)] || []),
       hot: d?.kind === 'auto' && d.hot != null ? { lane: d.lane, point: d.hot } : ui.autoHot,
+      overridden: (lane) => autorec.overridden(lane, autoKey(lane)),
     } : null,
   });
   // Knobs follow their automation.
   for (const h of heads) {
     if (!h) continue;
-    const g = L.valueAt(h.t.automation.gain, pos), p = L.valueAt(h.t.automation.pan, pos);
+    const g = autorec.overridden(h.t.lane, 'gain') ? null : L.valueAt(h.t.automation.gain, pos);
+    const p = autorec.overridden(h.t.lane, 'pan') ? null : L.valueAt(h.t.automation.pan, pos);
     if (g != null) setText(h.vol, dbText(Math.max(-70, L.toDb(g))));
     if (p != null) setText(h.pan, panText(p * 50));
   }
@@ -986,7 +1037,12 @@ function startAuto(lane, x, y, e) {
   const base = ui.tracks[lane].automation[key] || [];
   const g = grabAuto(base, view, lane, key, x, y);
   const d = { kind: 'auto', lane, key, x0: x, y0: y, moved: false, points: base };
-  if (g?.segment != null) {
+  if (g?.segment != null && e.altKey) {
+    // Alt-drag bends the segment into a curve (Live's curved envelope segments).
+    const { top, bottom } = band(view, lane);
+    d.update = (_x2, y2) => { d.points = L.bendSegment(base, g.segment, L.curveFor(base, g.segment, key, (y - y2) / (bottom - top))); };
+    d.curve = true;
+  } else if (g?.segment != null) {
     const { top, bottom } = band(view, lane);
     d.update = (_x2, y2) => { d.points = moveSegment(base, g.segment, key, (y - y2) / (bottom - top)); };
   } else {
@@ -1001,7 +1057,7 @@ function startAuto(lane, x, y, e) {
     d.update = (x2, y2, ev) => { d.points = movePoint(pts, i, ev.shiftKey ? pts[i][0] : snapped(view.time(x2), ev), valueAtY(view, lane, key, y2)); };
   }
   const commit = (label) => change(label, (w, r) => L.setAutomation(w, r, lane, key, d.points));
-  d.finish = () => commit('Automation');
+  d.finish = () => commit(d.curve ? 'Curve automation' : 'Automation');
   d.click = () => { if (d.added) { ui.autoAdded = performance.now(); commit('Add automation point'); } };
   ui.drag = d;
 }
@@ -1300,6 +1356,7 @@ function seek(t) {
 
 async function playStop() {
   if (ui.playing) {
+    autorec.stopAll();
     engine.stop();
     ui.playing = false;
     session.stopped();
@@ -1351,8 +1408,9 @@ async function record() {
     await endRecording();
     return;
   }
-  if (!ui.armed.size) await toggleArm(ui.lane);
-  if (!ui.armed.size) return;
+  // With the Automation Arm on, Live records automation even with no track armed.
+  if (!ui.armed.size && !autorec.armed) await toggleArm(ui.lane);
+  if (!ui.armed.size && !autorec.armed) return;
   const lp = song.loop();
   ui.recording = { from: engine.position() / RATE, loop: lp.on ? { start: Math.round(lp.start * RATE), end: Math.round(lp.end * RATE) } : null };
   midi.startRecording();
@@ -1362,6 +1420,7 @@ async function record() {
 }
 
 async function endRecording() {
+  autorec.stopAll();
   engine.record(false);
   const from = ui.recording?.from ?? 0;
   const loop = ui.recording?.loop ?? null;
@@ -1643,6 +1702,23 @@ add({
   when: () => !!ui.tracks[ui.lane]?.automation[autoKey(ui.lane)],
   run: () => change('Clear automation', (w, r) => L.setAutomation(w, r, ui.lane, autoKey(ui.lane), [])),
 });
+add({ id: 'automation-arm', name: 'Automation Arm: write automation from moves made while recording', keys: ['Alt+A'], run: toggleAutoArm });
+add({ id: 'reenable-automation', name: 'Re-enable Automation: play the envelopes overridden by hand again', keys: ['Alt+Shift+A'], when: () => autorec.overrides > 0, run: reenableAutomation });
+add({
+  id: 'simplify-automation', name: 'Simplify the selected track\'s envelope (the parameter its lane shows)',
+  when: () => (ui.tracks[ui.lane]?.automation[autoKey(ui.lane)]?.length || 0) > 2,
+  run: () => {
+    const key = autoKey(ui.lane), pts = ui.tracks[ui.lane].automation[key];
+    const next = L.simplifyPoints(pts, key);
+    change('Simplify envelope', (w, r) => L.setAutomation(w, r, ui.lane, key, next));
+    toast(`Envelope simplified: ${pts.length} points to ${next.length}`);
+  },
+});
+add({
+  id: 'clear-all-automation', name: 'Clear all of the selected track\'s automation',
+  when: () => Object.keys(ui.tracks[ui.lane]?.automation || {}).length > 0,
+  run: () => change('Clear all automation', (w, r) => { for (const k of Object.keys(ui.tracks[ui.lane].automation)) L.setAutomation(w, r, ui.lane, k, []); }),
+});
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
 add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Delete clips', (w) => { for (const id of ids) L.removeClip(w, id); }); } });
@@ -1792,6 +1868,8 @@ $('rec').onclick = () => commands.run('record');
 $('loop').onclick = () => commands.run('loop');
 $('metro').onclick = () => commands.run('metronome');
 $('countin').onclick = () => commands.run('countin');
+$('auto-arm').onclick = () => commands.run('automation-arm');
+$('reenable').onclick = () => commands.run('reenable-automation');
 $('home').onclick = () => commands.run('home');
 $('open').onclick = () => commands.run('open');
 $('save').onclick = () => commands.run('save');
@@ -1942,4 +2020,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap, browser }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap, browser, autorec, timeline, L }; // for the console and the browser test

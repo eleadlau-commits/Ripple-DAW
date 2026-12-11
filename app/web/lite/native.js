@@ -82,13 +82,14 @@ export class NativeLink extends EngineLink {
     this.send({ type: 'miditargets', tracks });
   }
 
-  // The notes and CCs mapped to the page's controls: the app's MIDI input moves those and
-  // doesn't play them. Sent when they change.
-  midiMapped(ccs, notes) {
-    const key = `${ccs.join(',')}|${notes.join(',')}`;
+  // The messages mapped to the page's controls: the app's MIDI input moves those and doesn't
+  // play them. `maps`: each one's type, channel and device, so only those are swallowed. Sent
+  // when they change.
+  midiMapped(ccs, notes, maps = null) {
+    const key = JSON.stringify([ccs, notes, maps]);
     if (key === this.mappedKey) return;
     this.mappedKey = key;
-    this.send({ type: 'midimapped', ccs, notes });
+    this.send(maps ? { type: 'midimapped', ccs, notes, maps } : { type: 'midimapped', ccs, notes });
   }
 
   // Opens the interface again with another buffer size; resolves with { frames, error }.
@@ -109,6 +110,8 @@ export class NativeLink extends EngineLink {
 
   receive(m) {
     if (m.type === 'status') {
+      // What plug-ins changed themselves (their windows, their audio halves): every status.
+      if (m.edits?.length) this.onPluginEdits?.(m.edits);
       if ((m.seq || 0) !== this.seq) return;
       this.status.position = m.position;
       this.status.at = this.now();

@@ -203,11 +203,12 @@ export function sessionView(v, i = 0) {
   };
 }
 
-// A track's automation. param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value], ...],
+// A track's automation. param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value, curve?], ...],
 // none to take it off.
 export function setAutomation(w, lane, param, points) {
-  const buf = new Float64Array(w.memory.buffer, w.rl_points_ptr(points.length), points.length * 2);
-  points.forEach((p, i) => buf.set(p, i * 2));
+  // Three f64 a point: frame, value, the curve of the segment to the next (0 straight).
+  const buf = new Float64Array(w.memory.buffer, w.rl_auto_points_ptr(points.length), points.length * 3);
+  points.forEach((p, i) => buf.set([p[0], p[1], p[2] || 0], i * 3));
   return w.rl_automation(lane, param);
 }
 

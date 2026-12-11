@@ -115,6 +115,14 @@ Pan, Send A or Send B, picked in its header). Click to add a point, drag a point
 its value, Alt: off the grid) or the line between two, and double-click a point to delete it.
 Automated knobs are marked and follow the envelope as it plays. The engine reads envelopes
 per block and ramps between them, with no allocation; exports follow them too.
+Alt-drag the line between two points to bend it into a curve (the engine plays the same curve,
+exact at every frame). **Recording automation:** turn on the Automation Arm (A in the bar, or
+Alt+A) and record: every knob, fader, MIDI-mapped controller or plug-in window you move is
+written while you hold it, then the envelope goes back to its line (Live's touch writing); each
+pass is thinned and is one undo step, and no track needs to be armed. Out of recording, moving
+an automated control overrides its automation (the lane greys) until Re-enable Automation (↺,
+Alt+Shift+A). A plug-in's own window follows its automation. The palette also has Simplify
+Envelope and Clear All Automation.
 
 **Loop recording and comping:** loop a range (Ctrl+L or drag the brace) and record over it.
 Each pass becomes a take, and the takes show as lanes under the track, as in Ableton 12. The last
@@ -229,7 +237,10 @@ transport, session slots and scenes). Click one and move a knob or press a key: 
 knob or fader between its Min and Max (it glides there, one undo step when it rests), a key or a
 CC past half way presses a button or launches a slot. The mappings are saved with the song and
 listed while map mode is on, with their ranges to edit; Delete removes the selected control's
-mappings, Esc leaves. A mapped key or CC moves only its control; it isn't played.
+mappings, Esc leaves. A mapped key or CC moves only its control; it isn't played. Pitch bend can be mapped too.
+Each mapping keeps the controller and channel it was learnt from (the desktop app swallows only
+those), and has a takeover mode for a knob that doesn't match its control (None, Pick-up, Value
+scaling) or reads a relative encoder (two's complement, sign-magnitude, offset).
 
 The piano roll works like Ableton's. Drag empty space to select with a box (Shift adds), Ctrl+A
 selects all, Shift-click adds a note; double-click adds or removes a note, or turn on Draw (B) to

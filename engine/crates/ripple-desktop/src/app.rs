@@ -306,20 +306,20 @@ pub fn run() -> Result<(), String> {
                 targets,
                 mapped,
                 clock,
-                Box::new(move |channel, pitch, velocity, t| {
+                Box::new(move |device, channel, pitch, velocity, t| {
                     let _ = notes.send_event(UserEvent::Reply(json!({
-                        "type": "midiin", "channel": channel, "pitch": pitch, "velocity": velocity, "t": t
+                        "type": "midiin", "device": device, "channel": channel, "pitch": pitch, "velocity": velocity, "t": t
                     })));
                 }),
                 // Controllers too, for MIDI mapping (kind 0 a CC, 1 bend, 2 pressure).
-                Box::new(move |channel, kind, number, value| {
+                Box::new(move |device, channel, kind, number, value| {
                     let kind = match kind {
                         ripple_engine::EventKind::Bend => 1,
                         ripple_engine::EventKind::Pressure => 2,
                         _ => 0,
                     };
                     let _ = controls.send_event(UserEvent::Reply(json!({
-                        "type": "midicc", "channel": channel, "kind": kind, "number": number, "value": value
+                        "type": "midicc", "device": device, "channel": channel, "kind": kind, "number": number, "value": value
                     })));
                 }),
             )

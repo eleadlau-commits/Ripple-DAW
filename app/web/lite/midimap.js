@@ -5,10 +5,14 @@
 // with the song (core/lite.js midiMap) and listed in the mapping table, where its range can be
 // changed or it can be taken away (Delete takes away the selected control's mappings).
 //
-// Out of map mode a mapped CC moves its control along its range, smoothly (it glides to each
-// new value over a few milliseconds, frame by frame), and the move is one undo step once the
-// controller rests. A key, or a CC past half way, presses a button. A mapped note or CC moves
-// its control only: it isn't played (in the desktop app either: midiMapped tells the app).
+// Out of map mode a mapped CC (or pitch bend) moves its control along its range, smoothly (it
+// glides to each new value over a few milliseconds, frame by frame), and the move is one undo
+// step once the controller rests. Each mapping keeps the device and channel it was learnt from,
+// and has a takeover mode for a knob that doesn't match its control (None: jump; Pick-up: wait
+// until the knob reaches it; Value scaling: close in on it), or reads a relative encoder (two's
+// complement, sign-magnitude, binary offset). A key, or a CC past half way, presses a button.
+// A mapped message moves its control only: it isn't played (in the desktop app either:
+// midiMapped tells the app which device, channel and number).
 //
 // The maths of mappings is in core/lite.js; how a control is read, moved and pressed is the
 // app's (`control`, app.js).
@@ -39,30 +43,38 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
   const st = { on: false, sel: null };
   const glides = new Map(); // target → { cur, goal }
   const down = new Map(); // a CC mapped to a button: whether it was past half way
+  const heard = new Map(); // a mapping's message → the controller's last value (takeover)
   let raf = 0, last = 0, settleTimer = 0;
 
   const maps = () => (song.room ? L.midiMapOf(song.room) : []);
 
   // ---- Messages ----
 
-  // One message from a controller: { type: 'cc' | 'note', channel, number, value 0..1 }.
-  // Returns true if mapping took it (it then isn't played).
-  function handle({ type, channel, number, value }) {
+  // One message from a controller: { type: 'cc' | 'note' | 'bend', channel, number, value
+  // (0..1; a bend's -1..1), device? (its name) }. Returns true if mapping took it (it then
+  // isn't played).
+  function handle({ type, channel, number, value, device }) {
+    if (type === 'bend') { number = 0; value = (value + 1) / 2; }
     if (st.on && st.sel) {
-      if (type === 'cc' || value > 0) learn(st.sel, type, channel, number);
+      // A bend is learnt once it moves away from its centre (a note once it is pressed).
+      if (type === 'cc' || (type === 'bend' && Math.abs(value - 0.5) > 0.05) || (type === 'note' && value > 0)) learn(st.sel, type, channel, number, device);
       return true;
     }
-    const list = maps().filter((m) => L.mapHears(m, type, channel, number));
-    for (const m of list) apply(m, type, value);
+    const list = maps().filter((m) => L.mapHears(m, type, channel, number, device));
+    for (const m of list) apply(m, type, value, device);
     return list.length > 0;
   }
 
-  async function learn(target, type, channel, number) {
-    const made = await change('MIDI map', (w, r) => L.addMapping(w, r, { type, channel, number, target }));
-    if (made) toast(`${L.messageName(made)} → ${L.targetName(target, song.room)}`);
+  let learning = null;
+  async function learn(target, type, channel, number, device) {
+    const sig = `${target}|${type}|${channel}|${number}|${device}`;
+    if (learning === sig) return; // a knob turning sends many: one mapping
+    learning = sig;
+    const made = await change('MIDI map', (w, r) => L.addMapping(w, r, { type, channel, number, target, device: device || undefined }));
+    if (made) toast(`${L.messageName(made)}${made.device ? ` (${made.device})` : ''} → ${L.targetName(target, song.room)}`);
   }
 
-  function apply(m, type, value) {
+  function apply(m, type, value, device) {
     if (L.targetKind(m.target) === 'button') {
       if (type === 'note') { if (value > 0) control.press(m.target); return; }
       const key = `${m.number}|${m.channel}|${m.target}`;
@@ -79,7 +91,13 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
       move(m.target, Math.abs(cur - m.max) < Math.abs(cur - m.min) ? m.min : m.max);
       return;
     }
-    move(m.target, L.mapPosition(m, value));
+    // Takeover and relative encoders: where the control goes, from where it is now.
+    const key = `${m.type}|${m.number}|${m.channel}|${device ?? ''}|${m.target}`;
+    const prev = heard.has(key) ? heard.get(key) : null;
+    heard.set(key, value);
+    const cur = glides.get(m.target)?.goal ?? control.get(m.target);
+    const pos = L.takeoverPosition(m, value, prev, cur);
+    if (pos != null) move(m.target, pos);
   }
 
   // Glides a continuous control to `pos`.
@@ -121,6 +139,7 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
 
   function select(target) {
     st.sel = target;
+    learning = null;
     decorate();
     render();
   }
@@ -189,7 +208,7 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
     if (!list.length) table.append(el('div', 'mm-empty', 'No mappings yet.'));
     else {
       const row = (cls, ...cells) => { const r = el('div', `mm-row ${cls}`); r.append(...cells); return r; };
-      table.append(row('mm-cols', el('span', null, 'Message'), el('span', null, 'Control'), el('span', null, 'Min'), el('span', null, 'Max'), el('span')));
+      table.append(row('mm-cols', el('span', null, 'Message'), el('span', null, 'Control'), el('span', null, 'Min'), el('span', null, 'Max'), el('span', null, 'Takeover'), el('span')));
       list.forEach((m, i) => {
         const continuous = L.targetKind(m.target) === 'continuous';
         const range = (k) => {
@@ -213,7 +232,24 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
         const x = el('button', 'mm-del', '×');
         x.title = 'Remove this mapping';
         x.onclick = () => change('Remove MIDI mapping', (w, r) => L.updateMapping(w, r, i, null));
-        const r = row(m.target === st.sel ? 'sel' : '', el('span', 'mm-msg', L.messageName(m)), el('span', 'mm-target', L.targetName(m.target, song.room)), range('min'), range('max'), x);
+        // Takeover (or a relative encoder's kind, for a CC): a select each.
+        const mode = el('span', 'mm-mode');
+        if (continuous && m.type !== 'note') {
+          const pick = (options, value, title, set) => {
+            const sel = el('select');
+            for (const [k, name] of Object.entries(options)) sel.append(new Option(name, k));
+            sel.value = value;
+            sel.title = title;
+            sel.onkeydown = (e) => e.stopPropagation();
+            sel.onchange = () => { change('MIDI map mode', (w, r) => L.updateMapping(w, r, i, set(sel.value))); sel.blur(); };
+            return sel;
+          };
+          if (!m.encoder) mode.append(pick(L.TAKEOVERS, m.takeover || 'none', 'Takeover: what a knob that doesn\'t match the control does', (v) => ({ takeover: v })));
+          if (m.type === 'cc') mode.append(pick(L.ENCODERS, m.encoder || 'abs', 'Absolute knob or fader, or a relative encoder', (v) => ({ encoder: v })));
+        } else mode.append(el('span', 'mm-na', '—'));
+        const msg = el('span', 'mm-msg', L.messageName(m));
+        if (m.device) msg.title = m.device;
+        const r = row(m.target === st.sel ? 'sel' : '', msg, el('span', 'mm-target', L.targetName(m.target, song.room)), range('min'), range('max'), mode, x);
         r.onpointerdown = (e) => { if (!e.target.closest('input, button')) select(m.target); };
         table.append(r);
       });
@@ -225,7 +261,9 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
   // notes and CCs are mapped.
   function refresh() {
     const list = maps();
-    control.mapped([...new Set(list.filter((m) => m.type === 'cc').map((m) => m.number))], [...new Set(list.filter((m) => m.type === 'note').map((m) => m.number))]);
+    // Each mapping's device, channel and number: the desktop app swallows exactly those.
+    control.mapped([...new Set(list.filter((m) => m.type === 'cc').map((m) => m.number))], [...new Set(list.filter((m) => m.type === 'note').map((m) => m.number))],
+      list.map((m) => ({ type: m.type, channel: m.channel, number: m.number, ...(m.device ? { device: m.device } : {}) })));
     if (!st.on) return;
     decorate();
     render();

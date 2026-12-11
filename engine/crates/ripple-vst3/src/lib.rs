@@ -13,6 +13,7 @@
 mod host;
 
 use host::{read_cstring, read_wstring, Changes, Events, Handler, HostApp, Stream};
+pub use host::{Edit, Gesture};
 use ripple_engine::{EventKind, NoteEvent, Plugin, Transport, SAMPLE_RATE};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -279,6 +280,11 @@ struct Core {
     /// The delay it reports adding, frames: read when it switches on and again when it says
     /// the delay changed ([`Vst3::refresh_latency`]); the audio half reads it.
     latency: std::sync::atomic::AtomicU32,
+    /// Parameter changes the audio half made itself (outputParameterChanges), for the control
+    /// side: the audio half pushes without waiting, the UI thread drains ([`Vst3::take_edits`]).
+    output: std::sync::Mutex<rtrb::Consumer<(ParamID, ParamValue)>>,
+    /// The parameters only the plug-in sets (meters and the like): never recorded.
+    read_only: std::sync::OnceLock<std::collections::HashSet<u32>>,
 }
 
 // SAFETY: VST3 lets the host call a plug-in's control methods from its UI thread and `process`
@@ -371,8 +377,68 @@ impl Vst3 {
             if let Some(ctl) = &self.core.controller {
                 ctl.setParamNormalized(id, value);
             }
-            self.core.handler.performEdit(id, value);
         }
+        self.core.handler.to_audio(id, value);
+    }
+
+    /// Shows a value in the plug-in's own window (setParamNormalized) without sending it to
+    /// the audio half: automation is already playing it there. UI thread only.
+    pub fn show_param(&self, id: u32, value: f64) {
+        if let Some(ctl) = &self.core.controller {
+            unsafe {
+                ctl.setParamNormalized(id, value.clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    /// What the plug-in changed itself since the last call, oldest first: its editor's
+    /// gestures (beginEdit, performEdit, endEdit), then the moves its audio half reported
+    /// (outputParameterChanges), which are also passed on to its controller, as VST3 asks of
+    /// a host. Read-only parameters (meters) are passed on but not returned. UI thread only.
+    pub fn take_edits(&self) -> Vec<Edit> {
+        let mut out = self.core.handler.take();
+        let mut moved: Vec<(u32, f64)> = Vec::new();
+        if let Ok(mut rx) = self.core.output.lock() {
+            while let Ok((id, v)) = rx.pop() {
+                match moved.iter_mut().find(|m| m.0 == id) {
+                    Some(m) => m.1 = v,
+                    None => moved.push((id, v)),
+                }
+            }
+        }
+        if moved.is_empty() {
+            return out;
+        }
+        let read_only = self.core.read_only.get_or_init(|| self.read_only_params());
+        for (id, value) in moved {
+            self.show_param(id, value);
+            if !read_only.contains(&id) {
+                out.push(Edit {
+                    id,
+                    value,
+                    gesture: Gesture::Move,
+                });
+            }
+        }
+        out
+    }
+
+    fn read_only_params(&self) -> std::collections::HashSet<u32> {
+        let mut out = std::collections::HashSet::new();
+        let Some(ctl) = &self.core.controller else {
+            return out;
+        };
+        unsafe {
+            for i in 0..ctl.getParameterCount() {
+                let mut p: ParameterInfo = std::mem::zeroed();
+                if ctl.getParameterInfo(i, &mut p) == kResultOk
+                    && p.flags & ParameterInfo_::ParameterFlags_::kIsReadOnly as i32 != 0
+                {
+                    out.insert(p.id);
+                }
+            }
+        }
+        out
     }
 
     /// If the plug-in said its latency changed since the last call, reads it again and
@@ -592,6 +658,10 @@ pub struct Processor {
     events: ComWrapper<Events>,
     changes: ComWrapper<Changes>,
     edits: rtrb::Consumer<(ParamID, ParamValue)>,
+    /// Where the plug-in writes the changes it makes itself (outputParameterChanges), and the
+    /// queue they go to the control side on.
+    out_changes: ComWrapper<Changes>,
+    out_tx: rtrb::Producer<(ParamID, ParamValue)>,
     context: ProcessContext,
     /// Notes the plug-in may still be holding, so `release_all` can let them go.
     held: [bool; 128],
@@ -726,16 +796,30 @@ fn midi_param(map: &[u32; MIDI_MAP], e: &NoteEvent) -> Option<(u32, f64)> {
     Some((id, value.clamp(0.0, 1.0)))
 }
 
+/// MIDI's channels: IMidiMapping is asked about each.
+const CHANNELS: i16 = 16;
+
 /// Asks the controller which parameter each MIDI controller moves (IMidiMapping), on the
-/// first event bus and channel.
+/// first event bus, on all 16 channels: the engine's controller events don't carry their
+/// channel, so a controller moves what channel 1 maps it to, or else what the first channel
+/// that maps it does ([`fold_channels`]).
 unsafe fn midi_map_of(controller: Option<&ComPtr<IEditController>>) -> [u32; MIDI_MAP] {
-    let mut map = [NONE; MIDI_MAP];
     let Some(mapping) = controller.and_then(|c| c.cast::<IMidiMapping>()) else {
-        return map;
+        return [NONE; MIDI_MAP];
     };
-    for (n, slot) in map.iter_mut().enumerate() {
+    fold_channels(|channel, n| {
         let mut id: ParamID = 0;
-        if mapping.getMidiControllerAssignment(0, 0, n as CtrlNumber, &mut id) == kResultOk {
+        (mapping.getMidiControllerAssignment(0, channel, n as CtrlNumber, &mut id) == kResultOk)
+            .then_some(id)
+    })
+}
+
+/// One map from a per-channel question (`ask(channel, controller)`): for each controller, the
+/// lowest channel's answer.
+fn fold_channels(mut ask: impl FnMut(i16, usize) -> Option<u32>) -> [u32; MIDI_MAP] {
+    let mut map = [NONE; MIDI_MAP];
+    for (n, slot) in map.iter_mut().enumerate() {
+        if let Some(id) = (0..CHANNELS).find_map(|ch| ask(ch, n)) {
             *slot = id;
         }
     }
@@ -817,6 +901,11 @@ impl Processor {
                 .as_com_ref::<IParameterChanges>()
                 .map_or(std::ptr::null_mut(), |r| r.as_ptr())
         };
+        self.out_changes.clear();
+        let out_changes = self
+            .out_changes
+            .as_com_ref::<IParameterChanges>()
+            .map_or(std::ptr::null_mut(), |r| r.as_ptr());
         let mut data = ProcessData {
             processMode: self.mode,
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
@@ -826,12 +915,17 @@ impl Processor {
             inputs: self.in_bufs.as_mut_ptr(),
             outputs: self.out_bufs.as_mut_ptr(),
             inputParameterChanges: changes,
-            outputParameterChanges: std::ptr::null_mut(),
+            outputParameterChanges: out_changes,
             inputEvents: events,
             outputEvents: std::ptr::null_mut(),
             processContext: &mut self.context,
         };
         let ok = unsafe { self.processor.process(&mut data) } == kResultOk;
+        // What the plug-in changed itself goes to the control side (dropped if it is full).
+        let tx = &mut self.out_tx;
+        self.out_changes.each_last(|id, v| {
+            let _ = tx.push((id, v));
+        });
         let Some(out) = self.outputs.first() else {
             return;
         };
@@ -916,7 +1010,9 @@ unsafe fn make(
     let handler = ComWrapper::new(Handler {
         edits: std::sync::Mutex::new(tx),
         latency_changed: Default::default(),
+        gestures: Default::default(),
     });
+    let (out_tx, out_rx) = rtrb::RingBuffer::new(1024);
     if let Some(ctl) = &controller {
         // The controller learns the component's starting state.
         let stream = ComWrapper::new(Stream::new(Vec::new()));
@@ -940,6 +1036,8 @@ unsafe fn make(
         handler,
         _module: module.clone(),
         latency: Default::default(),
+        output: std::sync::Mutex::new(out_rx),
+        read_only: Default::default(),
     });
     let component = &core.component;
     let processor = component
@@ -1034,6 +1132,8 @@ unsafe fn make(
         events: ComWrapper::new(Events::new()),
         changes: ComWrapper::new(Changes::new()),
         edits: rx,
+        out_changes: ComWrapper::new(Changes::new()),
+        out_tx,
         context: std::mem::zeroed(),
         held: [false; 128],
         midi_map: midi_map_of(core.controller.as_ref()),
@@ -1041,4 +1141,34 @@ unsafe fn make(
         mode: mode.vst3(),
     };
     Ok((Vst3 { core, info }, proc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_channel_is_asked_and_the_lowest_wins() {
+        // CC 7 on channel 1 and on channel 3 (different parameters), CC 11 only on channel 2,
+        // pitch bend only on channel 16.
+        let mut asked = 0;
+        let map = fold_channels(|ch, n| {
+            asked += 1;
+            match (ch, n) {
+                (0, 7) => Some(10),
+                (2, 7) => Some(30),
+                (1, 11) => Some(11),
+                (15, 129) => Some(99),
+                _ => None,
+            }
+        });
+        assert_eq!(map[7], 10, "channel 1's answer first");
+        assert_eq!(map[11], 11, "a plug-in that maps on channel 2 is heard");
+        assert_eq!(map[129], 99);
+        assert_eq!(map[1], NONE);
+        assert!(
+            asked > MIDI_MAP * 15,
+            "each controller is asked on each channel until found"
+        );
+    }
 }

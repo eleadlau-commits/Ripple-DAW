@@ -33,12 +33,18 @@
 //                cc? { [lane]: [[t, v], ...] }: controller lanes, lane 'bend' (pitch bend, v
 //                -8192..8191), 'press' (channel pressure, 0..127) or 'cc<N>' (CC N, 0..127); t in
 //                beats like a note's; straight lines between points, two points at one t a step
-//   room.midiMap [{ type: 'cc' | 'note', channel (0..15, -1 any), number, target, min, max }]
+//   room.midiMap [{ type: 'cc' | 'note' | 'bend', channel (0..15, -1 any), number, target, min,
+//                max, device?, takeover?, encoder? }]
 //                MIDI mapping (Ableton's MIDI map mode): a controller or key moves one of the
 //                page's controls. `target` names it (targetInfo: 'track:<lane>:<key>' with an
 //                automation key or mute, solo, arm; 'master:gain'; 'transport:<play | stop |
 //                record | loop | metronome>'; 'scene:<id>'; 'slot:<lane>:<scene id>'); min and
-//                max are where 0 and 127 put it, as positions 0..1 of its travel
+//                max are where 0 and 127 put it, as positions 0..1 of its travel; device: the
+//                controller's name (null or missing: any); takeover: 'none' | 'pickup' | 'scale'
+//                (Live's takeover modes: a knob that doesn't match the control jumps it, waits
+//                to pick it up, or closes in on it); encoder: 'abs' (or missing) | 'twos' |
+//                'sign' | 'offset' (relative encoders: two's complement, sign-magnitude,
+//                binary offset)
 //   track        instrument?: the built-in synth's settings (an instrument track)
 //   track        instrumentKind?: 'sampler' | 'drums' (absent: the synth) plays an instrument
 //                track's notes; sampler?: { media, name, root, transpose, fine, start, end, loop,
@@ -337,7 +343,7 @@ function keepBeats(world, room, was, now) {
   if (Array.isArray(room.markers) && room.markers.length) updateRoom(world, room.id, { markers: room.markers.map((m) => ({ ...m, t: at(num(m.t, 0)) })) });
   if (Array.isArray(room.midi)) updateRoom(world, room.id, { midi: room.midi.map((c) => (c?.id ? { ...c, at: at(num(c.at, 0)), len: ms(at(num(c.at, 0) + num(c.len, 0)) - at(num(c.at, 0))) } : c)) });
   if (Array.isArray(room.tracks) && room.tracks.some((t) => t?.automation)) {
-    const move = (x) => Object.fromEntries(Object.entries(x).map(([k, ps]) => [k, Array.isArray(ps) ? ps.map((p) => [at(num(p?.[0], 0)), p?.[1]]) : ps]));
+    const move = (x) => Object.fromEntries(Object.entries(x).map(([k, ps]) => [k, Array.isArray(ps) ? ps.map((p) => [at(num(p?.[0], 0)), p?.[1], ...(p?.[2] ? [p[2]] : [])]) : ps]));
     updateRoom(world, room.id, { tracks: room.tracks.map((t) => (t?.automation ? { ...t, automation: move(t.automation) } : t)) });
   }
   const l = loopOf(room);
@@ -473,13 +479,19 @@ export function autoName(t, key) {
   return `${plug?.name || 'Plug-in'}: ${plug?.names?.[p.id] || `#${p.id}`}`;
 }
 
-// An envelope's points, [[seconds, value], ...]: valid, in range, in time order.
+// An envelope's points, [[seconds, value, curve?], ...]: valid, in range, in time order. The
+// curve (-1..1, kept only when not 0) bends the segment from that point to the next (curveShape).
 export function pointsOf(list, key) {
   const a = autoInfo(key);
   if (!a || !Array.isArray(list)) return [];
   return list
     .filter((p) => Array.isArray(p) && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
-    .map((p) => [ms(Math.max(0, Number(p[0]))), clamp(Number(p[1]), a.min, a.max)])
+    .map((p) => {
+      const c = Number(p[2]);
+      const out = [ms(Math.max(0, Number(p[0]))), clamp(Number(p[1]), a.min, a.max)];
+      if (Number.isFinite(c) && Math.abs(c) >= 0.001) out.push(Math.round(clamp(c, -1, 1) * 1000) / 1000);
+      return out;
+    })
     .sort((x, y) => x[0] - y[0])
     .slice(0, AUTO_POINTS);
 }
@@ -504,8 +516,21 @@ export function setAutomation(world, roomId, lane, key, points) {
   return setTrack(world, roomId, lane, { automation });
 }
 
-// An envelope's value at time t: straight lines between points, flat before and after (as the
-// engine plays it). null without points.
+// How strongly a full curve (±1) bends (engine dsp::CURVE_K).
+export const CURVE_K = 6;
+// Where a curved segment is at u (0..1 of its time), as 0..1 of the way between its values: u
+// for curve 0, above for a curve above 0 (moves early), below for one below 0 (moves late). The
+// engine plays the same (dsp::curve_shape).
+export function curveShape(u, c) {
+  if (!(u > 0)) return 0;
+  if (u >= 1) return 1;
+  const k = CURVE_K * clamp(c || 0, -1, 1);
+  if (Math.abs(k) < 1e-4) return u;
+  return (1 - Math.exp(-k * u)) / (1 - Math.exp(-k));
+}
+
+// An envelope's value at time t: lines (or curves) between points, flat before and after (as
+// the engine plays it). null without points.
 export function valueAt(points, t) {
   if (!points?.length) return null;
   if (t <= points[0][0]) return points[0][1];
@@ -514,9 +539,85 @@ export function valueAt(points, t) {
   // The first point after t, by binary search (t is inside the lane here).
   let lo = 1, i = points.length - 1;
   while (lo < i) { const m = (lo + i) >> 1; if (points[m][0] <= t) lo = m + 1; else i = m; }
-  const [ta, va] = points[i - 1], [tb, vb] = points[i];
-  return va + ((vb - va) * (t - ta)) / (tb - ta);
+  const [ta, va, c] = points[i - 1], [tb, vb] = points[i];
+  return va + (vb - va) * curveShape((t - ta) / (tb - ta), c);
 }
+
+// The curve that bends segment i (points i to i + 1) so its middle sits `dy` (0..1 of the lane,
+// up positive) above where it is now: Alt-drag on a segment (Live's curved segments). The
+// curve works on values, as the engine plays it; the drag is in the lane's own scale.
+export function curveFor(points, i, key, dy) {
+  const a = points[i], b = points[i + 1];
+  if (!a || !b) return 0;
+  const [va, vb] = [a[1], b[1]];
+  if (Math.abs(vb - va) < 1e-9) return 0; // a flat segment has nothing to bend
+  const mid = va + (vb - va) * curveShape(0.5, a[2] || 0);
+  const vm = autoValue(key, autoY(key, mid) + dy);
+  const want = clamp((vm - va) / (vb - va), 0.0001, 0.9999);
+  if (want >= curveShape(0.5, 1)) return 1;
+  if (want <= curveShape(0.5, -1)) return -1;
+  let lo = -1, hi = 1;
+  for (let n = 0; n < 40; n++) { const m = (lo + hi) / 2; if (curveShape(0.5, m) < want) lo = m; else hi = m; }
+  return Math.round(((lo + hi) / 2) * 1000) / 1000;
+}
+
+// Segment i bent to `curve` (0 straight again).
+export function bendSegment(points, i, curve) {
+  return points.map((p, k) => (k === i ? (Math.abs(curve) >= 0.001 ? [p[0], p[1], curve] : [p[0], p[1]]) : [...p]));
+}
+
+// Fewer points for the same line (Ramer-Douglas-Peucker, Ramer 1972 / Douglas & Peucker 1973):
+// keeps the first and last, then each point that is more than `tol` (0..1 of the lane, measured
+// up and down at its time) from the line between the points kept on either side. Written
+// automation is thinned with it; a curved segment's point and its neighbour are kept.
+export function thinPoints(points, key, tol = 0.004) {
+  if (points.length <= 2) return points.map((p) => [...p]);
+  const y = points.map((p) => autoY(key, p[1]));
+  const keep = new Uint8Array(points.length);
+  keep[0] = keep[points.length - 1] = 1;
+  points.forEach((p, i) => { if (p[2] || points[i - 1]?.[2]) keep[i] = 1; });
+  // Thin between each two points that must stay.
+  const stack = [];
+  for (let i = 0, last = 0; i < points.length; i++) if (keep[i] && i > last) { stack.push([last, i]); last = i; }
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    if (b - a < 2) continue;
+    const ta = points[a][0], tb = points[b][0];
+    let worst = -1, far = tol;
+    for (let i = a + 1; i < b; i++) {
+      const u = tb > ta ? (points[i][0] - ta) / (tb - ta) : 0;
+      const d = Math.abs(y[i] - (y[a] + (y[b] - y[a]) * u));
+      if (d > far) { far = d; worst = i; }
+    }
+    if (worst >= 0) { keep[worst] = 1; stack.push([a, worst], [worst, b]); }
+  }
+  return points.filter((_, i) => keep[i]).map((p) => [...p]);
+}
+
+// Automation written by moving a control while recording (Live's automation arm): the envelope
+// `base` with the stretch from `t0` to `t1` replaced by `written` ([[t, v]], thinned here), as
+// Live's touch writing does: just before t0 the old line's value, the written values, the last
+// one held to t1, then back to the old line just after t1. With no old envelope, it starts from
+// `before` (the value the control had) and keeps the last written value after t1.
+export function writeAutomation(base, written, key, t0, t1, before) {
+  if (!written.length) return base.map((p) => [...p]);
+  const EPS = 0.001;
+  const t1b = Math.max(t1, written[written.length - 1][0]);
+  const old = base.length ? (t) => valueAt(base, t) : null;
+  const startV = old ? old(t0 - EPS) : before;
+  const keepBefore = base.filter((p) => p[0] < t0 - EPS * 1.5).map((p) => [...p]);
+  const keepAfter = base.filter((p) => p[0] > t1b + EPS * 1.5).map((p) => [...p]);
+  const rec = thinPoints([...written.map(([t, v]) => [t, v]), [t1b, written[written.length - 1][1]]], key);
+  const out = [...keepBefore];
+  if (startV != null && t0 - EPS >= 0) out.push([t0 - EPS, startV]);
+  out.push(...rec);
+  if (old) out.push([t1b + EPS, old(t1b + EPS)]);
+  out.push(...keepAfter);
+  return pointsOf(out, key);
+}
+
+// A simpler envelope that draws nearly the same line (the "Simplify Envelope" command).
+export const simplifyPoints = (points, key) => thinPoints(points, key, 0.01);
 
 // Where a value sits in an automation lane, 0 (bottom) to 1 (top), and back. Volume is drawn
 // in dB, -60 to +6 dB (the bottom is silence); frequencies and times on a log scale (a range from
@@ -1969,17 +2070,25 @@ const MAP_MAX = 512;
 const TRANSPORT = { play: 'Play', stop: 'Stop', record: 'Record', loop: 'Loop', metronome: 'Metronome' };
 const BUTTON_KEYS = new Set(['mute', 'solo', 'arm']);
 
+export const TAKEOVERS = { none: 'None', pickup: 'Pick-up', scale: 'Value scaling' };
+export const ENCODERS = { abs: 'Absolute', twos: "Relative (2's comp.)", sign: 'Relative (sign-mag.)', offset: 'Relative (offset)' };
+const MAP_TYPES = new Set(['cc', 'note', 'bend']);
+
 // One mapping as saved, made valid; null if it maps nothing.
 export function mappingOf(m) {
-  if (!m || (m.type !== 'cc' && m.type !== 'note') || typeof m.target !== 'string' || !targetKind(m.target)) return null;
-  return {
+  if (!m || !MAP_TYPES.has(m.type) || typeof m.target !== 'string' || !targetKind(m.target)) return null;
+  const out = {
     type: m.type,
     channel: clamp(Math.round(num(m.channel, -1)), -1, 15),
-    number: clamp(Math.round(num(m.number, 0)), 0, 127),
+    number: m.type === 'bend' ? 0 : clamp(Math.round(num(m.number, 0)), 0, 127),
     target: m.target,
     min: clamp(num(m.min, 0), 0, 1),
     max: clamp(num(m.max, 1), 0, 1),
   };
+  if (typeof m.device === 'string' && m.device) out.device = m.device.slice(0, 120);
+  if (TAKEOVERS[m.takeover] && m.takeover !== 'none') out.takeover = m.takeover;
+  if (ENCODERS[m.encoder] && m.encoder !== 'abs' && m.type === 'cc') out.encoder = m.encoder;
+  return out;
 }
 
 export function midiMapOf(room) {
@@ -2039,15 +2148,63 @@ const tracksOfRoom = (room) => {
   try { return tracksOf({ rooms: [room], items: [] }, room.id); } catch { return []; }
 };
 
-// The message a mapping listens to, for people: "CC 7", "Note C3", with its channel.
+// The message a mapping listens to, for people: "CC 7", "Note C3", "Pitch bend", with its
+// channel.
 export function messageName(m) {
   const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-  const what = m.type === 'cc' ? `CC ${m.number}` : `Note ${names[m.number % 12]}${Math.floor(m.number / 12) - 1}`;
+  const what = m.type === 'cc' ? `CC ${m.number}` : m.type === 'bend' ? 'Pitch bend' : `Note ${names[m.number % 12]}${Math.floor(m.number / 12) - 1}`;
   return m.channel < 0 ? what : `${what} · Ch ${m.channel + 1}`;
 }
 
-// Whether a mapping hears a message (`channel` 0..15).
-export const mapHears = (m, type, channel, number) => m.type === type && m.number === number && (m.channel < 0 || m.channel === channel);
+// Whether a mapping hears a message (`channel` 0..15) from `device` (its name; a mapping
+// without one hears every device, and so does a message whose device isn't known).
+export const mapHears = (m, type, channel, number, device) => m.type === type && (type === 'bend' || m.number === number) && (m.channel < 0 || m.channel === channel) && (!m.device || device == null || m.device === device);
+
+// A relative encoder's step from its raw value (0..127): +1 clockwise, -1 the other way, more
+// when turned fast. 'twos': 1..63 up, 127..65 down (two's complement); 'sign': 1..63 up,
+// 65..127 down (bit 6 the sign); 'offset': 65.. up, ..63 down (64 the centre).
+export function encoderSteps(encoder, raw) {
+  raw = clamp(Math.round(raw), 0, 127);
+  if (encoder === 'twos') return raw < 64 ? raw : raw - 128;
+  if (encoder === 'sign') return raw & 64 ? -(raw & 63) : raw & 63;
+  if (encoder === 'offset') return raw - 64;
+  return 0;
+}
+// How far one encoder step moves a control along its travel.
+export const ENCODER_STEP = 1 / 128;
+
+// Where a controller's move takes a continuous control, by the mapping's takeover mode, or null
+// for not at all (Live's takeover). `v` and `prev` are the controller's new and last value
+// (0..1; prev null before it was heard), `cur` the control's position now (0..1). None: to the
+// controller's place, a jump if they differ. Pick-up: nothing until the controller reaches or
+// passes the control's place, then with it. Value scaling: the control moves the same way as
+// the controller, scaled so the two meet at the travel's ends.
+export function takeoverPosition(m, v, prev, cur) {
+  if (m.encoder) {
+    const steps = encoderSteps(m.encoder, Math.round(v * 127));
+    return clamp(cur + steps * ENCODER_STEP * Math.sign(m.max - m.min || 1), Math.min(m.min, m.max), Math.max(m.min, m.max));
+  }
+  const goal = mapPosition(m, v);
+  const mode = m.takeover || 'none';
+  if (mode === 'none' || cur == null) return goal;
+  const near = Math.abs(goal - cur) <= 0.01;
+  if (mode === 'pickup') {
+    if (near) return goal;
+    if (prev == null) return null;
+    const was = mapPosition(m, prev);
+    return Math.sign(was - cur) !== Math.sign(goal - cur) ? goal : null;
+  }
+  // Value scaling, in the mapping's own range (u: 0 at min, 1 at max).
+  if (prev == null || near) return near ? goal : null;
+  const span = m.max - m.min;
+  if (Math.abs(span) < 1e-9) return goal;
+  const u = clamp((cur - m.min) / span, 0, 1);
+  let next;
+  if (v > prev) next = prev >= 1 ? 1 : u + ((v - prev) * (1 - u)) / (1 - prev);
+  else if (v < prev) next = prev <= 0 ? 0 : u - ((prev - v) * u) / prev;
+  else return null;
+  return m.min + span * clamp(next, 0, 1);
+}
 
 // Where a controller's value (0..1) puts a continuous target: along min..max (max below min
 // turns it upside down).
@@ -2061,7 +2218,8 @@ export function addMapping(world, roomId, m) {
   const made = mappingOf({ min: 0, max: 1, ...m });
   if (!room || !made) return null;
   const continuous = targetKind(made.target) === 'continuous';
-  const list = midiMapOf(room).filter((x) => !(x.type === made.type && x.number === made.number && (x.channel === made.channel || x.channel < 0 || made.channel < 0)) && !(continuous && x.target === made.target));
+  const sameDevice = (x) => !x.device || !made.device || x.device === made.device;
+  const list = midiMapOf(room).filter((x) => !(x.type === made.type && x.number === made.number && sameDevice(x) && (x.channel === made.channel || x.channel < 0 || made.channel < 0)) && !(continuous && x.target === made.target));
   updateRoom(world, roomId, { midiMap: [...list, made].slice(-MAP_MAX) });
   return made;
 }

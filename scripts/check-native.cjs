@@ -142,6 +142,31 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForTimeout(600);
     await page.mouse.click(lanePt.x, lanePt.y);
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pluginauto' && m.track === 0 && m.slot === 1 && m.id === 1 && m.points.length === 1));
+    // The plug-in's own window turns Mix (the app reports it with the status): not recording,
+    // so it overrides the automation (the engine stops playing it) until Re-enable Automation.
+    await page.evaluate(() => { window.__sent.length = 0; window.__ripple({ type: 'status', seq: -1, edits: [{ track: 0, slot: 1, id: 1, value: null, gesture: 'begin' }, { track: 0, slot: 1, id: 1, value: 0.8, gesture: 'move' }, { track: 0, slot: 1, id: 1, value: null, gesture: 'end' }] }); });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pluginauto' && m.slot === 1 && m.id === 1 && m.points.length === 0));
+    assert.ok(await page.evaluate(() => !document.getElementById('reenable').disabled), 'Re-enable Automation lights');
+    await page.click('#reenable');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pluginauto' && m.slot === 1 && m.id === 1 && m.points.length === 1));
+    // While recording with the Automation Arm on, the window's moves are written.
+    await page.click('#auto-arm');
+    await page.keyboard.press('r');
+    await page.waitForFunction(() => ripple.ui.playing && ripple.ui.recording && ripple.engine.position() > 4800, null, { timeout: 5000 });
+    await page.evaluate(async () => {
+      window.__ripple({ type: 'status', seq: -1, edits: [{ track: 0, slot: 1, id: 1, value: null, gesture: 'begin' }] });
+      for (const v of [0.2, 0.4, 0.6, 0.8]) { window.__ripple({ type: 'status', seq: -1, edits: [{ track: 0, slot: 1, id: 1, value: v, gesture: 'move' }] }); await new Promise((r) => setTimeout(r, 60)); }
+      window.__ripple({ type: 'status', seq: -1, edits: [{ track: 0, slot: 1, id: 1, value: null, gesture: 'end' }] });
+    });
+    await page.waitForFunction(() => ripple.song.undos.at(-1)?.label === 'Record automation', null, { timeout: 3000 });
+    assert.ok(await page.evaluate(() => ripple.song.tracks()[0].automation['plug:1:1'].some((p) => Math.abs(p[1] - 0.8) < 1e-9)), 'the window\'s move was written');
+    await page.keyboard.press('Space');
+    await page.click('#auto-arm');
+    await page.waitForFunction(() => !ripple.ui.playing);
+    await page.waitForFunction(() => ripple.song.undos.at(-1)?.label === 'Record'); // the recording's take
+    await page.keyboard.press('Control+Z'); // the take
+    await page.keyboard.press('Control+Z'); // the written pass
+    await page.waitForFunction(() => ripple.song.undos.at(-1)?.label === 'Add automation point');
     await page.keyboard.press('Control+Z'); // the point
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pluginauto' && m.slot === 1 && m.points.length === 0));
     await page.keyboard.press('Control+Z'); // the name
@@ -268,11 +293,19 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     // is told CC 7 is mapped (so it stops playing it); then CC 7 moves the volume.
     await page.keyboard.press('Control+Alt+k');
     await page.click('.head >> nth=4 >> .vol');
-    await page.evaluate(() => window.__ripple({ type: 'midicc', channel: 0, kind: 0, number: 7, value: 0.5 }));
+    await page.evaluate(() => window.__ripple({ type: 'midicc', device: 'Knobs', channel: 0, kind: 0, number: 7, value: 0.5 }));
     await page.waitForFunction(() => ripple.song.room.midiMap?.length === 1 && ripple.song.room.midiMap[0].target === 'track:4:gain');
-    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midimapped' && m.ccs.join() === '7' && m.notes.length === 0));
+    // The app is told exactly which device, channel and CC to swallow: CC 7 on the Knobs'
+    // channel 1, so the keyboard's CC 7 (and the Knobs' other channels) still play.
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midimapped' && m.ccs.join() === '7' && m.notes.length === 0
+      && m.maps?.length === 1 && m.maps[0].type === 'cc' && m.maps[0].channel === 0 && m.maps[0].number === 7 && m.maps[0].device === 'Knobs'));
     await page.keyboard.press('Escape');
-    await page.evaluate(() => window.__ripple({ type: 'midicc', channel: 0, kind: 0, number: 7, value: 0 }));
+    // Another device's CC 7, or another channel's, doesn't move it.
+    const g4 = await page.evaluate(() => ripple.song.tracks()[4].gain);
+    await page.evaluate(() => { window.__ripple({ type: 'midicc', device: 'Keys', channel: 0, kind: 0, number: 7, value: 0 }); window.__ripple({ type: 'midicc', device: 'Knobs', channel: 3, kind: 0, number: 7, value: 0 }); });
+    await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[4].gain), g4, 'only the mapped device and channel');
+    await page.evaluate(() => window.__ripple({ type: 'midicc', device: 'Knobs', channel: 0, kind: 0, number: 7, value: 0 }));
     await page.waitForFunction(() => ripple.song.tracks()[4].gain === 0, null, { timeout: 3000 });
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'gain' && m.track === 4 && m.gain === 0), null, { timeout: 3000 });
     await page.keyboard.press('Control+Alt+k');

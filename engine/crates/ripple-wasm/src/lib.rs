@@ -52,7 +52,7 @@ struct State {
     /// Controller steps for the next `rl_midi_clip_add` or `rl_launch_midi`: frame, kind,
     /// number, value.
     controls: Vec<f64>,
-    /// Points for the next `rl_automation`: frame, value.
+    /// Points for the next `rl_automation` (frame, value, curve) or `rl_tempo_map`.
     points: Vec<f64>,
     /// The output's last frames, copied out by `rl_scope_ptr`.
     scope: Vec<f32>,
@@ -1491,8 +1491,7 @@ fn take_controls(st: &mut State) -> Vec<Control> {
     controls
 }
 
-/// Room for `count` automation points, two f64 each (frame, value); JavaScript writes them,
-/// then calls `rl_automation`.
+/// Room for `count` points, two f64 each (frame, value): the tempo map's (`rl_tempo_map`).
 #[no_mangle]
 pub extern "C" fn rl_points_ptr(count: u32) -> usize {
     with(|st| {
@@ -1502,9 +1501,20 @@ pub extern "C" fn rl_points_ptr(count: u32) -> usize {
     })
 }
 
+/// Room for `count` automation points, three f64 each (frame, value, the curve of the segment
+/// to the next point, -1..1, 0 straight); JavaScript writes them, then calls `rl_automation`.
+#[no_mangle]
+pub extern "C" fn rl_auto_points_ptr(count: u32) -> usize {
+    with(|st| {
+        st.points.clear();
+        st.points.resize(count as usize * 3, 0.0);
+        st.points.as_mut_ptr() as usize
+    })
+}
+
 /// Automates `param` of `track` (0 the fader, 1 pan, 2.. the sends, then the devices'
 /// parameters in `DeviceParam::ALL` order) with the points just
-/// written at `rl_points_ptr`; none takes the automation off.
+/// written at `rl_auto_points_ptr`; none takes the automation off.
 #[no_mangle]
 pub extern "C" fn rl_automation(track: u32, param: u32) -> i32 {
     with(|st| {
@@ -1512,13 +1522,13 @@ pub extern "C" fn rl_automation(track: u32, param: u32) -> i32 {
             st.points.clear();
             return -2;
         };
-        let (chunks, _) = st.points.as_chunks::<2>();
-        let points: Vec<(u64, f32)> = chunks
+        let (chunks, _) = st.points.as_chunks::<3>();
+        let points: Vec<(u64, f32, f32)> = chunks
             .iter()
-            .map(|p| (p[0].max(0.0) as u64, p[1] as f32))
+            .map(|p| (p[0].max(0.0) as u64, p[1] as f32, p[2] as f32))
             .collect();
         st.points.clear();
-        let envelope = (!points.is_empty()).then(|| Arc::new(Envelope::new(points)));
+        let envelope = (!points.is_empty()).then(|| Arc::new(Envelope::with_curves(points)));
         send(
             st,
             Command::SetAutomation {
@@ -2092,11 +2102,11 @@ mod tests {
         assert!((rl_analysed(1) - 0.1).abs() < 0.01);
 
         // Automation: two points on track 0's fader, then taken off again.
-        // SAFETY: two points, two f64 each.
-        let pts = unsafe { std::slice::from_raw_parts_mut(rl_points_ptr(2) as *mut f64, 4) };
-        pts.copy_from_slice(&[0.0, 0.0, 4800.0, 1.0]);
+        // SAFETY: two points, three f64 each (the first segment curved).
+        let pts = unsafe { std::slice::from_raw_parts_mut(rl_auto_points_ptr(2) as *mut f64, 6) };
+        pts.copy_from_slice(&[0.0, 0.0, 0.5, 4800.0, 1.0, 0.0]);
         assert_eq!(rl_automation(0, 0), 0);
-        rl_points_ptr(0);
+        rl_auto_points_ptr(0);
         assert_eq!(rl_automation(0, 0), 0);
 
         // An instrument track: a MIDI clip of one note through the synth.

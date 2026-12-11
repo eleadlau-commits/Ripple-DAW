@@ -312,7 +312,7 @@ impl IParamValueQueueTrait for Queue {
     }
 
     unsafe fn addPoint(&self, offset: int32, value: ParamValue, index: *mut int32) -> tresult {
-        // Only for output changes, which this host doesn't ask for; kept to the piece.
+        // For output changes (outputParameterChanges): kept to the piece.
         let mut view = self.view.get();
         let n = add_point(&mut view, self.view_count.get(), (offset.max(0), value));
         self.view.set(view);
@@ -395,6 +395,17 @@ impl Changes {
         }
     }
 
+    /// Each parameter the plug-in wrote (outputParameterChanges) and the last value it gave
+    /// it, in the order it first wrote them. Allocation-free: for the audio thread.
+    pub fn each_last(&self, mut f: impl FnMut(ParamID, ParamValue)) {
+        for q in &self.queues[..self.count.get()] {
+            let n = q.view_count.get();
+            if n > 0 {
+                f(q.id.get(), q.view.get()[n - 1].1);
+            }
+        }
+    }
+
     /// Shows the plug-in the points that fall in the piece of the block from frame `from`,
     /// `len` frames long (the whole block when it is processed in one go).
     pub fn window(&self, from: usize, len: usize) {
@@ -438,7 +449,7 @@ impl IParameterChangesTrait for Changes {
         id: *const ParamID,
         index: *mut int32,
     ) -> *mut IParamValueQueue {
-        // Only for output changes, which this host doesn't ask for.
+        // For output changes (outputParameterChanges): the plug-in writes into a queue of ours.
         if id.is_null() || self.queue(*id).is_none() {
             return std::ptr::null_mut();
         }
@@ -455,12 +466,65 @@ impl IParameterChangesTrait for Changes {
     }
 }
 
+/// What the plug-in's own editor did to a parameter, as the host heard it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Gesture {
+    /// It took hold of the parameter (beginEdit).
+    Begin,
+    /// It moved it (performEdit), or the audio half changed it (outputParameterChanges).
+    Move,
+    /// It let go (endEdit).
+    End,
+}
+
+/// One parameter change the plug-in made itself, for the page: an editor's gesture or a move
+/// from its audio half.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Edit {
+    pub id: ParamID,
+    /// The normalised value (for a Begin or End, the value it had when last moved, or NaN).
+    pub value: ParamValue,
+    pub gesture: Gesture,
+}
+
+/// The most editor gestures kept between two reads of [`Handler::take`]; older ones give way.
+const GESTURES: usize = 4096;
+
 /// Hears the plug-in's own editor change a parameter and passes it to the audio side.
 pub(crate) struct Handler {
     pub edits: std::sync::Mutex<rtrb::Producer<(ParamID, ParamValue)>>,
     /// The plug-in said its latency changed (restartComponent with kLatencyChanged); the host
     /// reads it again on the UI thread.
     pub latency_changed: std::sync::atomic::AtomicBool,
+    /// The editor's gestures since the page last asked (UI thread only: VST3 calls these
+    /// from the thread the editor runs on).
+    pub gestures: std::sync::Mutex<Vec<Edit>>,
+}
+
+impl Handler {
+    /// Passes a value to the audio half (from the next block), without telling the page.
+    pub fn to_audio(&self, id: ParamID, value: ParamValue) {
+        if let Ok(mut q) = self.edits.lock() {
+            let _ = q.push((id, value));
+        }
+    }
+
+    fn gesture(&self, id: ParamID, value: ParamValue, gesture: Gesture) {
+        if let Ok(mut g) = self.gestures.lock() {
+            if g.len() >= GESTURES {
+                g.remove(0);
+            }
+            g.push(Edit { id, value, gesture });
+        }
+    }
+
+    /// The gestures since the last call, oldest first.
+    pub fn take(&self) -> Vec<Edit> {
+        self.gestures
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
 }
 
 impl Class for Handler {
@@ -468,18 +532,19 @@ impl Class for Handler {
 }
 
 impl IComponentHandlerTrait for Handler {
-    unsafe fn beginEdit(&self, _id: ParamID) -> tresult {
+    unsafe fn beginEdit(&self, id: ParamID) -> tresult {
+        self.gesture(id, f64::NAN, Gesture::Begin);
         kResultOk
     }
 
     unsafe fn performEdit(&self, id: ParamID, value: ParamValue) -> tresult {
-        if let Ok(mut q) = self.edits.lock() {
-            let _ = q.push((id, value));
-        }
+        self.to_audio(id, value);
+        self.gesture(id, value, Gesture::Move);
         kResultOk
     }
 
-    unsafe fn endEdit(&self, _id: ParamID) -> tresult {
+    unsafe fn endEdit(&self, id: ParamID) -> tresult {
+        self.gesture(id, f64::NAN, Gesture::End);
         kResultOk
     }
 
