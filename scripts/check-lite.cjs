@@ -3091,6 +3091,7 @@ const shot = process.argv[3];
       // 3, then bends channel 2 only; recording keeps the bend on that note, and no track lane.
       {
         const old = await q.evaluate(() => ripple.song.midiClips().filter((c) => c.lane === 4).map((c) => c.id));
+        const was = await q.evaluate(() => ({ pos: ripple.engine.position(), scroll: ripple.view.scrollX }));
         await q.evaluate(() => { ripple.engine.seek(30 * 48000); ripple.commands.run('record'); });
         await q.waitForFunction(() => ripple.ui.recording && ripple.ui.playing && !(ripple.engine.status.counting > 0) && ripple.engine.position() > 30.3 * 48000, null, { timeout: 8000 });
         const sent = await q.evaluate(() => {
@@ -3124,6 +3125,9 @@ const shot = process.argv[3];
         assert.ok(await q.evaluate(() => ripple.midi.state.mpe && localStorage.getItem('ripple-lite:mpe') === '1'), 'the MPE setting');
         await q.evaluate(() => ripple.commands.run('mpe-input'));
         assert.ok(await q.evaluate(() => !ripple.midi.state.mpe));
+        // Back as it was: the clip gone, the playhead and the view at the start.
+        await q.evaluate((old) => ripple.song.change('Drop MPE clip', (w) => { for (const c of ripple.song.room.midi.filter((x) => x.lane === 4 && !old.includes(x.id))) ripple.L.removeClip(w, c.id); }), old);
+        await q.evaluate((was) => { ripple.engine.seek(was.pos); ripple.view.scrollX = was.scroll; }, was);
       }
       await q.locator('.head[data-lane="4"] .arm').click();
       await q.locator('.head[data-lane="3"] .arm').click();
