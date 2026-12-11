@@ -231,6 +231,25 @@ timestamp), whatever the page is doing; the browser uses Web MIDI. Pitch bend (�
 the mod wheel (vibrato), the sustain pedal and channel pressure play too, and recording writes
 them into the clip's lanes. VST3 instruments get controllers through their own MIDI mapping.
 
+**Capture, overdub, loop recording into MIDI:** Capture MIDI (Ctrl+Shift+C, or ⤓ in the top bar)
+turns what you just played on the armed tracks into a clip without having recorded it: played
+with the transport running, the clip goes where you played (whole bars); played while stopped,
+it becomes a new loop at the playhead, its tempo and length (a power of two bars) found from
+your playing and set as the song's when the song has no clips yet. With **+** (MIDI Arrangement
+Overdub) on, recording over a MIDI clip adds its notes to that clip. With the loop on, every pass
+adds its notes to one clip over the loop. The record quantisation menu (next to +) puts recorded
+notes' starts on a grid as they are written.
+
+**MIDI effects:** an instrument track's device panel (+, or the browser's MIDI Effects category)
+takes an Arpeggiator (up, down, up/down, random, as played; rate on the tempo, gate, octaves,
+hold), Chord (six shifts), Scale (the clip's scale, or a root and scale of its own), Note Length,
+Random and Velocity, before the instrument. They run in the engine (`midifx.rs`) on the clips'
+notes and on live input, and their knobs automate like any device's.
+
+**Grooves:** the piano roll's groove menu gives a clip one of ten generated swing grooves (8ths
+and 16ths, 54 to 71%), applied as it plays; ▾ sets the pool's global amount and the groove's
+timing, random and velocity; Commit writes it into the notes.
+
 **MIDI map mode** (Ctrl+Alt+K, or MIDI in the top bar) works like Ableton's: the controls you can
 map turn blue (volumes, pans, sends, mute, solo, arm, device knobs, plug-in parameters, the
 transport, session slots and scenes). Click one and move a knob or press a key: a CC moves a

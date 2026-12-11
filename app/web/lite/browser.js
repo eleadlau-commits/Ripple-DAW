@@ -91,6 +91,10 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     for (const d of L.DEVICES) if (d.key !== 'plugins') add({ id: `dev-${d.key}`, name: d.name, kind: 'device', device: d.key, parent: 'fx', children: [], tags: 'audio effect device' });
     add({ id: 'fx-vst', name: 'VST3 Effects', kind: 'folder', parent: 'fx', children: [], unsearchable: true });
 
+    // MIDI effects go before an instrument track's instrument (core/lite.js MIDI_FX).
+    add({ id: 'midifx', name: 'MIDI Effects', kind: 'cat', parent: null, children: [], unsearchable: true });
+    for (const d of L.MIDI_FX) add({ id: `mfx-${d.key}`, name: d.name, kind: 'midifx', device: d.key, parent: 'midifx', tags: 'midi effect device' });
+
     add({ id: 'plugins', name: 'Plug-ins', kind: 'cat', parent: null, children: [], unsearchable: true });
     add({ id: 'plug-inst', name: 'Instruments', kind: 'folder', parent: 'plugins', children: [], unsearchable: true });
     add({ id: 'plug-fx', name: 'Effects', kind: 'folder', parent: 'plugins', children: [], unsearchable: true });
@@ -373,6 +377,17 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
         if (!t) return false;
         if (t.chain.includes(n.device)) { toast(`${t.name} has a ${n.name} already`); return false; }
         await change(`Add ${n.name}`, (w, r) => L.addDevice(w, r, lane, n.device));
+        return true;
+      }
+      if (n.kind === 'midifx') {
+        const lane = target.lane;
+        const t = ui.tracks[lane];
+        if (!t || L.isReturnLane(lane) || t.group) { toast('MIDI effects go on an instrument track'); return false; }
+        if (t.midiChain.includes(n.device)) { toast(`${t.name} has a ${n.name} already`); return false; }
+        await change(`Add ${n.name}`, (w, r) => {
+          if (!t.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
+          return L.addMidiFx(w, r, lane, n.device);
+        });
         return true;
       }
       if (n.kind === 'plugin') return loadPlugin(n.plugin, target.lane);

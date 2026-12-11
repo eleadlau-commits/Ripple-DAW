@@ -668,7 +668,7 @@ pub enum Msg {
         chain: Option<Vec<String>>,
         /// The Reverb's, Delay's, Auto Filter's, Chorus's, Phaser's and Multiband's settings, by
         /// device name, as numbers in `Effect::from_floats`'s order (mixwasm.js effectFloats); a
-        /// return's reverb and delay too.
+        /// return's reverb and delay too; and `midifx`, a track's MIDI effects.
         #[serde(default)]
         effects: Option<HashMap<String, Vec<f32>>>,
         /// The group track it sends into (-1 or none: the master).
@@ -1224,6 +1224,15 @@ impl Backend {
                 sidechain,
             } => {
                 for (name, v) in effects.unwrap_or_default() {
+                    // The MIDI effects come with them, as numbers in
+                    // `MidiFxSettings::from_floats`'s order (core/lite.js midiFxFloats).
+                    if name == "midifx" {
+                        self.send(Command::SetMidiFx {
+                            track,
+                            settings: ripple_engine::midifx::MidiFxSettings::from_floats(&v),
+                        });
+                        continue;
+                    }
                     let effect = Device::from_name(&name).and_then(|d| Effect::from_floats(d, &v));
                     if let Some(effect) = effect {
                         self.send(Command::SetTrackEffect { track, effect });

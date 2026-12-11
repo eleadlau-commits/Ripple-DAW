@@ -96,7 +96,10 @@ export class Song {
   // Every clip on the time scale, audio and MIDI (a MIDI clip has midi: true and its notes).
   clips() { return [...this.audioClips(), ...this.midiClips()]; }
   audioClips() { return this.roomId ? L.clipsOf(this.world, this.roomId) : []; }
-  midiClips() { const t = this.tempo(); return this.roomId ? L.midiClipsOf(this.world, this.roomId).map((c) => L.midiView(c, t)) : []; }
+  // Grooves from the pool move the notes as the clips play.
+  midiClips() { const t = this.tempo(), pool = L.groovePoolOf(this.room); return this.roomId ? L.midiClipsOf(this.world, this.roomId).map((c) => L.midiView(c, t, pool)) : []; }
+  // A track with its MIDI effects as the engine's numbers (a following Scale takes its clips' key).
+  withMidiFx(t) { return t.instrument ? { ...t, midifx: L.midiFxFloats(t, L.clipScaleOf(this.world, this.roomId, t.lane)) } : t; }
   tracks() { return this.roomId ? L.tracksOf(this.world, this.roomId) : []; }
   returns() { return this.room ? L.returnsOf(this.room) : []; }
   // The tracks, then the return tracks (lanes RETURN_LANE + r): everything with a device chain.
@@ -392,7 +395,7 @@ export class Song {
     for (const t of changedRoutes) { this.engine.route(t.lane, t.output, t.sidechain); this.routePlaced.set(t.lane, routeKey(t)); }
     for (const t of tracks) {
       this.engine.track(t.lane, t);
-      this.engine.fx(t.lane, t);
+      this.engine.fx(t.lane, this.withMidiFx(t));
       this.engine.instrument(t.lane, t.instrument, t.instrumentKind);
       // The Sampler's and the Drum Rack's samples are the song's files, handed over like clips'.
       if (t.instrument && t.instrumentKind === 'sampler') {
@@ -730,7 +733,7 @@ export class Song {
         len: Math.round(c.len * RATE), gain: c.gain, fadeIn: Math.round(c.fadeIn * RATE), fadeOut: Math.round(c.fadeOut * RATE),
       });
     }
-    const tracks = this.tracks().map((t) => ({ lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
+    const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind }));
     // The Sampler's and the pads' samples, by their index in `samples`.
     const samplers = [], pads = [];
     for (const t of this.tracks()) {

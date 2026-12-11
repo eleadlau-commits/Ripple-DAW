@@ -1252,6 +1252,179 @@ const shot = process.argv[3];
     await lite.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
     assert.equal(await lite.evaluate(() => ripple.song.room.title), 'Demo song');
 
+    // ---- MIDI recording and effects (M16), in a page of its own ----
+    {
+      const mctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+      const m = await mctx.newPage();
+      m.on('pageerror', (e) => errors.push(`midi: ${e.message}`));
+      m.on('console', (x) => { if (x.type() === 'error' && !/GL Driver/.test(x.text())) errors.push(`midi: ${x.text()}`); });
+      await m.addInitScript(() => {
+        const access = { inputs: new Map(), outputs: new Map(), onstatechange: null };
+        Object.defineProperty(navigator, 'requestMIDIAccess', { value: async () => access, configurable: true });
+      });
+      await m.goto(`${url}?demo`);
+      await m.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
+      const midiOn = (lane) => m.evaluate((lane) => ripple.song.room.midi?.filter((c) => c.lane === lane) || [], lane);
+      // Track 5 an instrument track, selected and armed; the computer keyboard on.
+      await m.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Instrument', (w, r) => { L.setTrack(w, r, 4, { instrument: L.synthOf(null) }); L.setTrack(w, r, 5, { instrument: L.synthOf(null) }); });
+      });
+      await m.click('.head >> nth=4 >> .name');
+      await m.waitForFunction(() => ripple.ui.lane === 4);
+      await m.evaluate(() => ripple.commands.run('arm'));
+      await m.waitForFunction(() => ripple.ui.armed.has(4));
+      await m.keyboard.press('Control+Shift+K');
+      assert.ok(await m.evaluate(() => ripple.midi.state.computer));
+      const play = async (keys, gap) => { for (const k of keys) { await m.keyboard.down(k); await m.waitForTimeout(gap / 2); await m.keyboard.up(k); await m.waitForTimeout(gap / 2); } };
+
+      // Capture while stopped, in an empty song: its tempo comes from the playing (eighths at
+      // 100 bpm), the clip is a new loop at the playhead.
+      await m.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Empty', (w) => { for (const c of ripple.song.clips()) L.removeClip(w, c.id); });
+      });
+      assert.equal(await m.evaluate(() => ripple.song.clips().length), 0);
+      await play('ASDFGHJK', 300);
+      await m.keyboard.press('Control+Shift+C');
+      await m.waitForFunction(() => ripple.song.room.midi?.some((c) => c.name === 'Captured'), null, { timeout: 3000 });
+      const cap = await m.evaluate(() => ({ c: ripple.song.room.midi.find((c) => c.name === 'Captured'), bpm: ripple.song.tempo().bpm, loop: ripple.song.loop() }));
+      assert.equal(cap.c.lane, 4);
+      assert.equal(cap.c.notes.length, 8);
+      assert.ok(Math.abs(cap.bpm - 100) < 4, `the tempo found: ${cap.bpm}`);
+      assert.ok(Math.abs(cap.c.len - 240 / cap.bpm) < 0.01, `a bar long: eight eighths (${cap.c.len})`);
+      assert.ok(cap.loop.on && Math.abs(cap.loop.end - cap.loop.start - cap.c.len) < 1e-3, 'a new loop over it');
+      assert.ok(Math.abs(cap.c.notes[1].t - 0.5) < 0.1, `eighths apart (${cap.c.notes[1].t})`);
+      // Ctrl+Z takes it back as one step; capturing again finds nothing new.
+      await m.keyboard.press('Control+z');
+      await m.waitForFunction(() => !ripple.song.room.midi?.some((c) => c.name === 'Captured'));
+      await m.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Loop off, 120', (w, r) => { L.setLoop(w, r, { on: false }); L.setTempo(w, r, { bpm: 120 }); });
+      });
+
+      // Capture while playing: the clip goes where the notes were played, whole bars.
+      await m.keyboard.press('Home');
+      await m.keyboard.press('Space');
+      await m.waitForFunction(() => ripple.engine.position() > 48000 * 2.2, null, { timeout: 5000 });
+      await play('ASDF', 200);
+      await m.keyboard.press('Space');
+      await m.keyboard.press('Control+Shift+C');
+      await m.waitForFunction(() => ripple.song.room.midi?.some((c) => c.name === 'Captured'), null, { timeout: 3000 });
+      const live = await m.evaluate(() => ripple.song.room.midi.find((c) => c.name === 'Captured'));
+      assert.equal(live.notes.length, 4);
+      assert.equal(live.at, 2, 'from the bar it was played in (bar 2 at 120 bpm)');
+      assert.ok(live.len >= 2 && Math.abs(live.len % 2) < 1e-6, `whole bars (${live.len})`);
+      assert.ok(live.notes[0].t >= 0.3, `the first note where it was played (${live.notes[0].t})`);
+
+      // MIDI overdub (+): recording over that clip puts the new notes into it.
+      await m.click('#overdub');
+      assert.ok(await m.evaluate(() => ripple.ui.overdub));
+      await m.evaluate(() => ripple.engine.seek(48000 * 2));
+      await m.keyboard.press('r');
+      await m.waitForFunction(() => ripple.engine.position() > 48000 * 2.6, null, { timeout: 5000 });
+      await play('JK', 200);
+      await m.keyboard.press('r');
+      await m.keyboard.press('Space');
+      await m.waitForFunction((id) => ripple.song.room.midi.find((c) => c.id === id).notes.length === 6, live.id, { timeout: 3000 });
+      assert.equal((await midiOn(4)).length, 1, 'merged, not a new clip');
+      await m.click('#overdub');
+
+      // Loop recording: each pass adds notes to one clip over the loop (track 6).
+      await m.evaluate(() => { ripple.commands.run('arm'); });
+      await m.waitForFunction(() => !ripple.ui.armed.has(4));
+      await m.click('.head >> nth=5 >> .name');
+      await m.evaluate(() => ripple.commands.run('arm'));
+      await m.waitForFunction(() => ripple.ui.armed.has(5));
+      await m.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Loop', (w, r) => L.setLoop(w, r, { start: 0, end: 2, on: true }));
+        ripple.engine.seek(0);
+      });
+      await m.waitForTimeout(200);
+      await m.selectOption('#rec-quant', '1/8');
+      await m.keyboard.press('r');
+      await m.waitForFunction(() => ripple.engine.position() > 48000 * 0.4, null, { timeout: 5000 });
+      await play('A', 200);
+      // Into the second pass.
+      await m.waitForFunction(() => ripple.engine.position() < 48000 * 0.5, null, { timeout: 5000 });
+      await m.waitForFunction(() => ripple.engine.position() > 48000 * 0.9, null, { timeout: 5000 });
+      await play('G', 200);
+      await m.keyboard.press('r');
+      await m.keyboard.press('Space');
+      await m.waitForFunction(() => ripple.song.room.midi?.some((c) => c.lane === 5), null, { timeout: 3000 });
+      const looped = await midiOn(5);
+      assert.equal(looped.length, 1);
+      assert.deepEqual([looped[0].at, looped[0].len], [0, 2], 'over the loop');
+      assert.deepEqual(looped[0].notes.map((n) => n.p).sort(), [60, 67], 'a note from each pass');
+      assert.ok(looped[0].notes.every((n) => Math.abs(n.t * 2 - Math.round(n.t * 2)) < 1e-6), 'on the eighths (record quantisation)');
+      await m.selectOption('#rec-quant', 'none');
+
+      // An arpeggiator on a synth track plays a held chord at its rate: its meter pulses at
+      // each sixteenth (a short, plucked synth, gate 30%).
+      await m.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Arp', (w, r) => {
+          L.setLoop(w, r, { on: false });
+          L.setTrack(w, r, 5, { instrument: { amp: { attack: 0.5, decay: 20, sustain: 1, release: 3 } } });
+          L.addMidiClip(w, r, { lane: 5, at: 4, len: 4, name: 'Chord', notes: [60, 64, 67].map((p) => ({ p, t: 0, d: 8, v: 100 })) });
+          L.addMidiFx(w, r, 5, 'midiArp');
+          L.setTrack(w, r, 5, { midiArp: { rate: 0.25, gate: 0.3 } });
+        });
+      });
+      // The device shows before the instrument, with its knobs.
+      await m.waitForSelector('#devices .device[data-midifx="midiArp"]', { timeout: 3000 });
+      assert.ok(await m.evaluate(() => { const d = [...document.querySelectorAll('#devices .device')]; return d.findIndex((x) => x.dataset.midifx === 'midiArp') < d.findIndex((x) => x.classList.contains('synth')); }), 'before the synth');
+      const pulses = async () => m.evaluate(() => new Promise((resolve) => {
+        const seen = [];
+        const off = ripple.engine.onStatus(() => seen.push(ripple.engine.status.peaks[5]));
+        ripple.engine.seek(48000 * 4);
+        ripple.engine.play();
+        setTimeout(() => {
+          off();
+          ripple.engine.stop();
+          const top = Math.max(...seen);
+          let edges = 0, high = false;
+          for (const v of seen) { if (!high && v > top * 0.5) { edges++; high = true; } else if (high && v < top * 0.15) high = false; }
+          resolve({ edges, top, n: seen.length });
+        }, 2000);
+      }));
+      const arp = await pulses();
+      assert.ok(arp.edges >= 11 && arp.edges <= 20, `about 16 notes in two seconds (${JSON.stringify(arp)})`);
+      await m.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Arp off', (w, r) => L.setTrack(w, r, 5, { midiArp: { on: false } }));
+      });
+      const held = await pulses();
+      assert.ok(held.edges <= 2, `without it, one held chord (${JSON.stringify(held)})`);
+      // The add-device menu offers the MIDI effects; the browser has a category for them.
+      await m.click('#devices .add-device-btn');
+      assert.ok(await m.isVisible('#devices [data-add-midi="midiChord"]'));
+      await m.click('#devices [data-add-midi="midiChord"]');
+      await m.waitForFunction(() => ripple.song.tracks()[5].midiChain.join() === 'midiArp,midiChord');
+
+      // A groove moves the off-beats as the clip plays (what goes to the engine), and Commit
+      // writes it into the notes.
+      const id = await m.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        return (await ripple.song.change('Groove', (w, r) => {
+          const c = L.addMidiClip(w, r, { lane: 4, at: 16, len: 2, name: 'Eighths', notes: [0, 0.5, 1, 1.5].map((t) => ({ p: 60, t, d: 0.25, v: 100 })) });
+          L.updateMidi(w, c.id, { groove: 'swing8-66' });
+          return c;
+        })).id;
+      });
+      const played = await m.evaluate((id) => ripple.song.midiClips().find((c) => c.id === id).notes.map((n) => +(n.t * 2).toFixed(3)), id);
+      assert.deepEqual(played, [0, 0.66, 1, 1.66], 'beats as they play: the off-beats late');
+      await m.evaluate((id) => ripple.ui.sel = new Set([id]), id);
+      await m.evaluate((id) => ripple.commands.run('piano-roll'), id);
+      await m.waitForSelector('#roll .roll-groove', { timeout: 3000 });
+      assert.equal(await m.inputValue('#roll .roll-groove'), 'swing8-66');
+      await m.click('#roll button:has-text("Commit")');
+      await m.waitForFunction((id) => !ripple.song.room.midi.find((c) => c.id === id).groove, id, { timeout: 3000 });
+      assert.deepEqual(await m.evaluate((id) => ripple.song.room.midi.find((c) => c.id === id).notes.map((n) => +n.t.toFixed(3)), id), [0, 0.66, 1, 1.66]);
+      await mctx.close();
+    }
+
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
     // and a page opened after this one is gone (crashed) offers it back.
     await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Kept safe'; }));

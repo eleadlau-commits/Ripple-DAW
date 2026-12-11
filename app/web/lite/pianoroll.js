@@ -67,7 +67,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   body.append(canvas);
   const pop = el('div', 'roll-pop');
   pop.hidden = true;
-  root.replaceChildren(bar, body, pop);
+  const gpop = el('div', 'roll-pop groove-pop'); // the groove pool's amounts
+  gpop.hidden = true;
+  root.replaceChildren(bar, body, pop, gpop);
   const g = canvas.getContext('2d');
   // The last drawing without its playhead, and where it put the clip (see tick()).
   const bg = document.createElement('canvas');
@@ -772,7 +774,55 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   const velLabel = el('label', 'roll-label', 'Vel');
   velLabel.append(vel);
   const group = (...xs) => { const s = el('span', 'roll-group'); s.append(...xs); return s; };
-  bar.append(name, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(legatoBtn, revBtn, invBtn), group(laneSel, clearLane), el('span', 'spacer'), velLabel, el('span', 'roll-hint', 'Esc closes'));
+  // Groove (Live's groove pool): one per clip, applied as it plays; Commit writes it into the notes.
+  const grooveSel = el('select', 'roll-select roll-groove');
+  options(grooveSel, [['', 'No groove'], ...L.GROOVES.map((x) => [x.id, x.name])]);
+  grooveSel.title = 'Groove: swing applied to this clip as it plays (the notes stay where they are)';
+  grooveSel.onchange = () => {
+    const id = grooveSel.value;
+    grooveSel.blur();
+    if (st.src) return;
+    change(id ? 'Groove' : 'No groove', (w) => L.updateMidi(w, st.id, { groove: id }));
+  };
+  const gMore = btn('▾', 'The groove pool: the global amount, and this groove\'s timing, random and velocity', () => (gpop.hidden ? openGroovePop() : closeGroovePop()), 'roll-more');
+  const commitBtn = btn('Commit', 'Write the groove into the notes and take it off the clip', () => {
+    if (st.src || !clip()?.groove) return;
+    change('Commit groove', (w) => L.commitGroove(w, st.id));
+  });
+  bar.append(name, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(grooveSel, gMore, commitBtn), group(legatoBtn, revBtn, invBtn), group(laneSel, clearLane), el('span', 'spacer'), velLabel, el('span', 'roll-hint', 'Esc closes'));
+
+  // The groove pool's amounts: the global amount (0..130%) and the clip's groove's own.
+  const slider = (max) => { const r = el('input', 'roll-amount'); r.type = 'range'; r.min = '0'; r.max = String(max); r.step = '1'; return r; };
+  const gAmount = slider(130), gTiming = slider(100), gRandom = slider(100), gVel = slider(100);
+  const gOut = [gAmount, gTiming, gRandom, gVel].map(() => el('output', 'roll-out'));
+  const gRow = (label, x, out) => { const r = el('div', 'roll-pop-row'); r.append(el('span', 'roll-label', label), x, out); return r; };
+  const gTitle = el('div', 'roll-pop-title', 'Groove pool');
+  gpop.append(gTitle, gRow('Amount', gAmount, gOut[0]), gRow('Timing', gTiming, gOut[1]), gRow('Random', gRandom, gOut[2]), gRow('Velocity', gVel, gOut[3]));
+  function syncGroovePop() {
+    const pool = L.groovePoolOf(song.room), id = clip()?.groove;
+    const p = id ? pool.grooves[id] : null;
+    gTitle.textContent = id ? `Groove pool · ${L.GROOVES.find((x) => x.id === id).name}` : 'Groove pool (pick a groove for this clip)';
+    gAmount.value = String(Math.round(pool.amount * 100));
+    for (const [x, v] of [[gTiming, p?.timing], [gRandom, p?.random], [gVel, p?.velocity]]) { x.value = String(Math.round((v ?? 0) * 100)); x.disabled = !p; }
+    [gAmount, gTiming, gRandom, gVel].forEach((x, i) => { gOut[i].textContent = `${x.value}%`; });
+  }
+  gAmount.onchange = () => change('Groove amount', (w, r) => L.setGroovePool(w, r, { amount: Number(gAmount.value) / 100 }));
+  for (const [x, k] of [[gTiming, 'timing'], [gRandom, 'random'], [gVel, 'velocity']]) {
+    x.onchange = () => { const id = clip()?.groove; if (id) change('Groove', (w, r) => L.setGroovePool(w, r, { groove: id, changes: { [k]: Number(x.value) / 100 } })); };
+  }
+  for (const x of [gAmount, gTiming, gRandom, gVel]) x.addEventListener('input', () => { gOut[[gAmount, gTiming, gRandom, gVel].indexOf(x)].textContent = `${x.value}%`; });
+  function openGroovePop() {
+    syncGroovePop();
+    const r = gMore.getBoundingClientRect(), rr = root.getBoundingClientRect();
+    gpop.style.left = `${Math.max(8, r.right - rr.left - 230)}px`;
+    gpop.hidden = false;
+  }
+  function closeGroovePop() {
+    if (gpop.hidden) return;
+    gpop.hidden = true;
+    st.focus = true;
+  }
+  gpop.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') { e.preventDefault(); closeGroovePop(); } });
 
   // Keys typed in the bar's fields stay there; Esc hands the keys back to the roll.
   bar.addEventListener('keydown', (e) => {
@@ -813,6 +863,10 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     foldScaleBtn.classList.toggle('on', st.fold === 'scale');
     laneOptions();
     laneSel.value = st.lane || '';
+    grooveSel.value = c?.groove || '';
+    grooveSel.disabled = gMore.disabled = !!st.src; // a Session slot has no groove (yet)
+    commitBtn.disabled = !c?.groove || !!st.src;
+    if (!gpop.hidden) syncGroovePop();
     clearLane.disabled = !st.lane || !lanePts().length;
   }
 

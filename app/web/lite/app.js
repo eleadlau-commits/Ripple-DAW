@@ -11,7 +11,8 @@ import { createAutoRec } from './autorec.js';
 import { createDevices } from './devices.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
-import { createMidiInput } from './midi-input.js';
+import { createMidiInput, notesFrom } from './midi-input.js';
+import { detectTempo, barsOf, passesOf, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
 import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
@@ -43,6 +44,9 @@ try {
 // the loop brace). Drags change nothing until the pointer is released: one undo step each.
 const ui = {
   sel: new Set(), lane: 0, lanes: new Set([0]), drag: null, scrub: false, playing: false, tracks: [], clips: [],
+  // overdub: MIDI recorded over a MIDI clip goes into it (Live's MIDI Arrangement Overdub);
+  // recQuant: record quantisation (a REC_QUANTS name).
+  overdub: false, recQuant: 'none',
   armed: new Set(), recording: null, gridPx: 14, snap: true, metronome: false, countIn: 0, clipboard: null,
   auto: false, autoKeys: new Map(), // automation mode, and which parameter each lane shows
   takeGroups: [], takeLanes: [], // loop recordings' takes; the tracks showing them: [{ lane, groups }]
@@ -212,6 +216,7 @@ const midi = createMidiInput({
     return armed.length ? armed : [];
   },
   now: () => engine.position() / RATE,
+  playing: () => ui.playing,
   // Every note and CC is first offered to MIDI mapping.
   onMessage: (m) => midimap.handle(m),
   onChange: (m) => {
@@ -1425,18 +1430,11 @@ async function endRecording() {
   const from = ui.recording?.from ?? 0;
   const loop = ui.recording?.loop ?? null;
   ui.recording = null;
-  // Notes played on armed instrument tracks become a MIDI clip on each.
+  // Notes played on armed instrument tracks become a MIDI clip on each, or go into the clip
+  // under them with overdub on; loop passes all go into one clip over the loop.
   const to = engine.position() / RATE;
-  const played = midi.stopRecording(from, to);
-  const lanes = [...ui.armed].filter((l) => ui.tracks[l]?.instrument);
-  // Played in seconds; notes and controller lanes are in beats of the tempo map from the clip's start.
-  const tm = L.tempoMapOf(song.room), b0 = L.beatAt(tm, from);
-  const cc = midi.recordedLanes(from, (t) => L.beatAt(tm, t) - b0);
-  if ((played.length || Object.keys(cc).length) && lanes.length && to > from) {
-    const notes = played.map((n) => { const b = L.beatAt(tm, from + n.t) - b0; return { p: n.p, t: b, d: L.beatAt(tm, from + n.t + n.d) - b0 - b, v: n.v }; });
-    const made = await change('Record MIDI', (w, r) => lanes.map((lane) => { const c = L.addMidiClip(w, r, { lane, at: from, len: to - from, name: 'Recorded', notes }); return c && L.updateMidi(w, c.id, { cc }); }));
-    if (made?.length) { ui.sel = new Set(made.filter(Boolean).map((c) => c.id)); toast(`Recorded ${played.length} notes`); }
-  }
+  midi.stopRecording(from, to);
+  await recordMidi(from, to, loop);
   $('rec').classList.remove('on');
   const { takes, dropped } = await engine.takes();
   if (dropped) toast(`${dropped} blocks of the recording were lost`);
@@ -1446,6 +1444,140 @@ async function endRecording() {
     const passes = items.filter((i) => i.takeGroup).reduce((n, i) => Math.max(n, i.takes.length), 0);
     toast(passes ? `Recorded ${passes} takes: they show under the track (Ctrl+Shift+T). Drag across a take and press Enter to comp it` : items.length > 1 ? `Recorded ${items.length} takes` : 'Recorded a take');
   }
+}
+
+// MIDI recorded from `from` to `to` (song seconds; with `loop` in frames, the playhead
+// jumped back at each wrap) into clips on the armed instrument tracks.
+async function recordMidi(from, to, loop) {
+  const events = midi.recordedEvents();
+  const lanes = [...ui.armed].filter((l) => ui.tracks[l]?.instrument);
+  if (!lanes.length || !events.length) return;
+  const tm = L.tempoMapOf(song.room);
+  const grid = recGrid();
+  const S = loop ? loop.start / RATE : 0, E = loop ? loop.end / RATE : 0;
+  const passes = passesOf(events, loop ? E : to, to, loop ? E - S : 0);
+  const looped = !!loop && passes.length > 1;
+  const notes = passes.flat();
+  const range = looped ? [Math.min(from, S), E] : [from, to];
+  // Controllers, unless the loop wrapped (their times would fold).
+  const b0 = L.beatAt(tm, range[0]);
+  const cc = looped ? {} : midi.recordedLanes(range[0], (t) => L.beatAt(tm, t) - b0);
+  if (!notes.length && !Object.keys(cc).length) return;
+  if (!(range[1] > range[0])) return;
+  const made = await change(looped ? 'Loop record MIDI' : 'Record MIDI', (w, r) => lanes.map((lane) => {
+    const under = (ui.overdub || looped) && L.midiClipsOf(w, r).find((c) => c.lane === lane && c.at < range[1] - 1e-6 && c.at + c.len > range[0] + 1e-6);
+    if (under) return mergeIntoClip(w, under, notes, range, tm, grid, cc);
+    const c = L.addMidiClip(w, r, { lane, at: range[0], len: range[1] - range[0], name: 'Recorded', notes: clipNotes(notes, range[0], tm, grid) });
+    return c && L.updateMidi(w, c.id, { cc });
+  }));
+  if (made?.length) {
+    ui.sel = new Set(made.filter(Boolean).map((c) => c.id));
+    toast(looped ? `Recorded ${passes.length} passes, ${notes.length} notes, into one clip` : ui.overdub && made.some((c) => c && c.name !== 'Recorded') ? `Overdubbed ${notes.length} notes` : `Recorded ${notes.length} notes`);
+  }
+}
+
+// The record quantisation's grid in beats (0: as played).
+const recGrid = () => L.REC_QUANTS.find(([n]) => n === ui.recQuant)?.[1] || 0;
+
+// Notes in song seconds ({ p, t, d, v }) as a clip starting at `at` has them: beats from its
+// start, starts on the record quantisation's grid of the song.
+function clipNotes(list, at, tm, grid = 0) {
+  const b0 = L.beatAt(tm, at);
+  const out = list.map((n) => {
+    const b = L.beatAt(tm, n.t);
+    return { p: n.p, t: b - b0, d: Math.max(1 / 64, L.beatAt(tm, n.t + n.d) - b), v: n.v };
+  });
+  return quantizeBeats(out, grid, b0).filter((n) => n.t >= -1e-6);
+}
+
+// Overdub: notes (song seconds) played over `range` go into clip `c`, which grows to hold them.
+function mergeIntoClip(w, c, notes, range, tm, grid, cc = {}) {
+  let { at, len } = c;
+  let old = c.notes;
+  if (range[0] < at - 1e-6) {
+    const shift = L.beatAt(tm, at) - L.beatAt(tm, range[0]);
+    old = old.map((n) => ({ ...n, t: n.t + shift }));
+    len += at - range[0];
+    at = range[0];
+  }
+  if (range[1] > at + len) len = range[1] - at;
+  const add = clipNotes(notes, at, tm, grid).map((n) => ({ ...n, t: n.t + c.offset }));
+  const lanes = Object.keys(cc).length ? L.mergeLanes(c.cc || {}, cc) : undefined;
+  return L.updateMidi(w, c.id, { at, len, notes: L.mergeNotes(old, add), cc: lanes });
+}
+
+// Capture MIDI (Ctrl+Shift+C): what was just played on the armed tracks becomes a clip, without
+// having recorded it. Played with the transport running, the clip goes where it was played
+// (over the loop, if it wrapped); played while stopped, it becomes a new loop at the playhead
+// with its own tempo, found from the playing (set as the song's when the song has no clips).
+async function captureMidi() {
+  const got = midi.capture();
+  if (!got) return toast('Nothing to capture: play some notes on an armed instrument track first (Ctrl+Shift+K plays the computer keyboard)');
+  let lanes = [...new Set(got.events.flatMap((e) => e.lanes || []))].filter((l) => ui.tracks[l]?.instrument);
+  if (!lanes.length) lanes = [ui.lane];
+  const tempo = song.tempo();
+  let made;
+  if (got.playing) {
+    const tm = L.tempoMapOf(song.room);
+    const lp = song.loop();
+    const last = got.events[got.events.length - 1].t;
+    const passes = passesOf(got.events, lp.on ? lp.end : last, last, lp.on ? lp.end - lp.start : 0);
+    const notes = passes.flat();
+    if (!notes.length) return toast('Nothing to capture');
+    let range;
+    if (lp.on && passes.length > 1) range = [lp.start, lp.end];
+    else {
+      const beats = notes.map((n) => ({ t: L.beatAt(tm, n.t), d: L.beatAt(tm, n.t + n.d) - L.beatAt(tm, n.t) }));
+      const span = capturedSpan(beats, (b) => { const x = L.barAt(tm, b); return [x.b0, x.beats]; });
+      range = [L.timeAt(tm, span.from), L.timeAt(tm, span.to)];
+    }
+    const grid = recGrid();
+    made = await change('Capture MIDI', (w, r) => lanes.map((lane) => {
+      if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
+      const under = ui.overdub && L.midiClipsOf(w, r).find((c) => c.lane === lane && c.at < range[1] - 1e-6 && c.at + c.len > range[0] + 1e-6);
+      if (under) return mergeIntoClip(w, under, notes, range, tm, grid);
+      return L.addMidiClip(w, r, { lane, at: range[0], len: range[1] - range[0], name: 'Captured', notes: clipNotes(notes, range[0], tm, grid) });
+    }));
+    if (made?.length) toast(`Captured ${notes.length} notes`);
+  } else {
+    // Stopped: the phrase's own timing (a steady clock), its tempo found from it.
+    const ons = got.events.filter((e) => e.v > 0).map((e) => e.w);
+    const w0 = Math.min(...ons);
+    const wEnd = Math.max(...got.events.map((e) => e.w));
+    const played = notesFrom(got.events.map((e) => ({ p: e.p, v: e.v, t: e.w })), w0, wEnd);
+    const found = detectTempo(ons, { beats: tempo.beats });
+    const empty = !song.clips().length;
+    const bpm = empty && found ? found.bpm : L.bpmAt(L.tempoMapOf(song.room), engine.position() / RATE);
+    const beat = 60 / bpm;
+    const notes = quantizeBeats(played.map((n) => ({ p: n.p, t: n.t / beat, d: Math.max(1 / 64, n.d / beat), v: n.v })), recGrid());
+    const lastOn = (Math.max(...ons) - w0) / beat;
+    const iois = onsetsGap(ons) / beat;
+    const bars = found && empty ? found.bars : barsOf((lastOn + iois) * beat, bpm, tempo.beats);
+    made = await change('Capture MIDI', (w, r) => {
+      if (empty && found) L.setTempo(w, r, { bpm });
+      const tm = L.tempoMapOf(M.roomOf(w, r));
+      const b = L.beatAt(tm, engine.position() / RATE);
+      const bar = L.barAt(tm, b + 1e-6);
+      const at = L.timeAt(tm, bar.b0);
+      const end = L.timeAt(tm, bar.b0 + bars * bar.beats);
+      const list = lanes.map((lane) => {
+        if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
+        return L.addMidiClip(w, r, { lane, at, len: end - at, name: 'Captured', notes });
+      });
+      // A new loop over it, as Live makes one.
+      L.setLoop(w, r, { start: at, end, on: true });
+      return list;
+    });
+    if (made?.length) toast(empty && found ? `Captured ${notes.length} notes at ${bpm} bpm, ${bars} bar${bars > 1 ? 's' : ''}` : `Captured ${notes.length} notes, ${bars} bar${bars > 1 ? 's' : ''}`);
+  }
+  if (made?.length) ui.sel = new Set(made.filter(Boolean).map((c) => c.id));
+}
+
+// The middle gap between onsets (seconds): how far after its last note a phrase's loop ends.
+function onsetsGap(ons) {
+  const s = [...ons].sort((a, b) => a - b);
+  const gaps = s.slice(1).map((t, i) => t - s[i]).filter((g) => g > 0.03).sort((a, b) => a - b);
+  return gaps.length ? gaps[Math.floor(gaps.length / 2)] : 0.5;
 }
 
 // ---- Export ----
@@ -1689,6 +1821,8 @@ add({ id: 'right', name: 'Nudge right a beat (Shift: a bar)', keys: ['ArrowRight
 add({ id: 'up', name: 'Track above', keys: ['ArrowUp'], run: () => shiftLane(-1) });
 add({ id: 'down', name: 'Track below', keys: ['ArrowDown'], run: () => shiftLane(1) });
 add({ id: 'record', name: 'Record (again to punch out)', keys: ['R', 'F9'], run: record });
+add({ id: 'capture-midi', name: 'Capture MIDI: what you just played becomes a clip', keys: ['Ctrl+Shift+C'], run: () => captureMidi() });
+add({ id: 'midi-overdub', name: 'MIDI Arrangement Overdub on or off (record into the clip underneath)', run: () => setOverdub(!ui.overdub) });
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
 add({ id: 'add-section', name: 'Add a section at the playhead (Flowstate\'s sections; double-click the strip under the bar numbers)', run: () => addSection(snap(engine.position() / RATE, song.tempo(), view.pps, ui.gridPx)) });
 add({ id: 'master', name: 'Show the master chain (EQ, glue compressor, limiter, loudness)', keys: ['Ctrl+M'], run: () => showMaster() });
@@ -1865,6 +1999,15 @@ document.addEventListener('keyup', (e) => {
 $('play').onclick = playStop;
 $('tempo-lane-btn').onclick = () => commands.run('tempo-lane');
 $('rec').onclick = () => commands.run('record');
+$('capture').onclick = () => commands.run('capture-midi');
+function setOverdub(on) {
+  ui.overdub = on;
+  $('overdub').classList.toggle('on', on);
+  toast(on ? 'MIDI overdub on: recording over a MIDI clip adds to it' : 'MIDI overdub off: recording makes new clips');
+}
+$('overdub').onclick = () => setOverdub(!ui.overdub);
+for (const [name] of L.REC_QUANTS) $('rec-quant').append(new Option(name === 'none' ? 'No quantise' : `Rec ${name}`, name));
+$('rec-quant').onchange = () => { ui.recQuant = $('rec-quant').value; $('rec-quant').blur(); };
 $('loop').onclick = () => commands.run('loop');
 $('metro').onclick = () => commands.run('metronome');
 $('countin').onclick = () => commands.run('countin');
