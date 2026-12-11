@@ -2480,6 +2480,7 @@ fn a_session_clip_loops_from_its_launch_until_stopped_then_the_arrangement_retur
         audio: Some(audio),
         midi: None,
         len: 80,
+        origin: None,
     };
     c.send(Command::Launch {
         track: 0,
@@ -2558,6 +2559,7 @@ fn session_notes_loop_and_end_on_the_loop_and_where_they_stop() {
         audio: None,
         midi: Some(midi_clip(2, 0, 100, vec![note(10, 200)])),
         len: 100,
+        origin: None,
     };
     c.send(Command::Launch {
         track: 0,
@@ -2610,6 +2612,7 @@ fn a_session_loop_keeps_its_place_on_the_song_when_the_playhead_jumps() {
         audio: Some(Clip::whole(1, 0, ramp_sample(100))),
         midi: None,
         len: 100,
+        origin: None,
     };
     c.send(Command::Launch {
         track: 0,
@@ -2644,6 +2647,7 @@ fn a_late_launch_keeps_the_phase_it_was_asked_for() {
             audio: Some(Clip::whole(1, 0, ramp_sample(100))),
             midi: None,
             len: 100,
+            origin: None,
         })),
         at: 200, // 56 frames ago
     })
@@ -2657,6 +2661,95 @@ fn a_late_launch_keeps_the_phase_it_was_asked_for() {
         (at(44) - 1.0).abs() < 1e-3,
         "round again on frame 300, on the grid"
     );
+}
+
+/// A follow action's launch, sent long before its frame while another clip plays, switches
+/// on exactly that frame, inside a block.
+#[test]
+fn a_launch_sent_ahead_switches_on_its_frame() {
+    let (mut e, mut c) = small();
+    c.send(Command::Play).unwrap();
+    let clip = |id, len| {
+        Some(Box::new(SessionClip {
+            audio: Some(Clip::whole(id, 0, ramp_sample(len))),
+            midi: None,
+            len: len as u64,
+            origin: None,
+        }))
+    };
+    c.send(Command::Launch {
+        track: 0,
+        clip: clip(1, 100),
+        at: 0,
+    })
+    .unwrap();
+    run(&mut e, 10);
+    // Sent on frame 10 for frame 1003.
+    c.send(Command::Launch {
+        track: 0,
+        clip: clip(2, 300),
+        at: 1003,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 1200);
+    let g = pan_gains(1.0, 0.0)[0];
+    let at = |f: usize| l[f - 10] / g * 1000.0;
+    assert!(
+        (at(1002) - 3.0).abs() < 1e-3,
+        "the first clip up to 1002: {}",
+        at(1002)
+    );
+    assert!(
+        (at(1003) - 1.0).abs() < 1e-3,
+        "the second from 1003: {}",
+        at(1003)
+    );
+    assert!((at(1103) - 101.0).abs() < 1e-3);
+}
+
+/// Legato: a clip launched on frame 300 with its loop counted from frame 160 (where the clip
+/// it takes over was launched) starts on 300, 40 frames into its loop of 100, and comes round
+/// on the grid that origin sets; notes it would be holding start on its frame.
+#[test]
+fn a_legato_launch_carries_on_from_the_origin() {
+    let (mut e, mut c) = small();
+    c.send(Command::Play).unwrap();
+    c.send(Command::Launch {
+        track: 0,
+        clip: Some(Box::new(SessionClip {
+            audio: Some(Clip::whole(1, 0, ramp_sample(100))),
+            midi: None,
+            len: 100,
+            origin: Some(160),
+        })),
+        at: 300,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 512);
+    let g = pan_gains(1.0, 0.0)[0];
+    let at = |i: usize| l[i] / g * 1000.0;
+    assert_eq!(l[299], 0.0, "silent before it starts");
+    assert!((at(300) - 41.0).abs() < 1e-3, "40 frames in: {}", at(300));
+    assert!((at(359) - 100.0).abs() < 1e-3);
+    assert!(
+        (at(360) - 1.0).abs() < 1e-3,
+        "round again on 360: {}",
+        at(360)
+    );
+    // A later origin than its frame counts as none: it starts from the top.
+    c.send(Command::Launch {
+        track: 0,
+        clip: Some(Box::new(SessionClip {
+            audio: Some(Clip::whole(2, 0, ramp_sample(100))),
+            midi: None,
+            len: 100,
+            origin: Some(5000),
+        })),
+        at: 600,
+    })
+    .unwrap();
+    let (l, _) = run(&mut e, 256);
+    assert!((l[600 - 512] / g * 1000.0 - 1.0).abs() < 1e-3);
 }
 
 /// A late MIDI launch: a note it missed that still sounds starts at once; one that already
@@ -2693,6 +2786,7 @@ fn a_late_midi_launch_catches_up_on_held_notes() {
             vec![note(0, 80, 60), note(10, 30, 61), note(90, 5, 62)],
         )),
         len: 100,
+        origin: None,
     };
     c.send(Command::Launch {
         track: 0,
@@ -2733,6 +2827,7 @@ fn a_waiting_launch_moves_with_a_seek() {
                 audio: Some(Clip::whole(1, 0, constant(1000, 0.5))),
                 midi: None,
                 len: 1000,
+                origin: None,
             })),
             at: 1000,
         })
@@ -2758,6 +2853,7 @@ fn a_session_clip_longer_than_its_sample_is_kept_inside_it() {
             audio: Some(audio),
             midi: None,
             len: 128,
+            origin: None,
         })),
         at: 0,
     })
@@ -2874,6 +2970,7 @@ fn a_launched_clips_first_note_survives_the_takeover() {
             }],
         )),
         len: 48_000,
+        origin: None,
     };
     c.send(Command::Launch {
         track: 0,
@@ -2919,6 +3016,7 @@ fn the_session_taking_over_lets_a_samplers_notes_go() {
                 audio: None,
                 midi: Some(midi_clip(2, 0, 400_000, held)),
                 len: 400_000,
+                origin: None,
             };
             c.send(Command::Launch {
                 track: 0,

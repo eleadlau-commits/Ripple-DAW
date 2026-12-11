@@ -201,6 +201,10 @@ export function createMidiInput({ engine, targets, now, onChange = () => {}, onM
       onChange(state);
     },
     startRecording() { recording = { events: [], controls: [] }; },
+    get recording() { return !!recording; },
+    // The notes played between `from` and `to` (seconds) so far, recording on (a Session slot
+    // recording ends while others go on).
+    recorded(from, to) { return notesFrom(recording?.events || [], from, to); },
     // The notes played since startRecording, [{ p, t, d, v }] with t from `from` (seconds).
     stopRecording(from, to) {
       const events = recording?.events || [];

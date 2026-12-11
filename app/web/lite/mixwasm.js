@@ -155,9 +155,10 @@ function writeNotes(w, notes, controls) {
 export function launchClip(w, lane, clip, at) {
   if (!clip) return w.rl_launch_stop(lane, at);
   const a = clip.audio;
-  if (a) return w.rl_launch_audio(lane, a.sample, a.offset || 0, a.len, a.gain ?? 1, a.fadeIn || 0, a.fadeOut || 0, clip.len, at);
+  const origin = clip.origin ?? -1; // legato: the loop counts from this earlier frame
+  if (a) return w.rl_launch_audio(lane, a.sample, a.offset || 0, a.len, a.gain ?? 1, a.fadeIn || 0, a.fadeOut || 0, clip.len, at, origin);
   writeNotes(w, clip.midi?.notes || [], clip.midi?.controls);
-  return w.rl_launch_midi(lane, clip.midi?.len ?? clip.len, clip.len, at);
+  return w.rl_launch_midi(lane, clip.midi?.len ?? clip.len, clip.len, at, origin);
 }
 
 // A track's automation. param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value], ...],

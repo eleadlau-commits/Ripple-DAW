@@ -353,6 +353,9 @@ impl Synth {
 #[derive(Debug, Deserialize)]
 pub struct LaunchClip {
     pub len: f64,
+    /// The frame its loop is counted from, before it starts (legato).
+    #[serde(default)]
+    pub origin: Option<f64>,
     #[serde(default)]
     pub audio: Option<LaunchAudio>,
     #[serde(default)]
@@ -1188,6 +1191,7 @@ impl Backend {
                             audio,
                             midi,
                             len: frames(c.len),
+                            origin: c.origin.map(frames),
                         }))
                     }
                     None => None,

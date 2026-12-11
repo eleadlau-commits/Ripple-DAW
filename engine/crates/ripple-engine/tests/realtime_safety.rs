@@ -673,7 +673,7 @@ fn process_never_allocates_or_frees() {
             }
             ctl.send(Command::LatencyChanged).unwrap();
         }
-        // Session clips: audio on track 1, notes on track 7, launched, stopped and left.
+        // Session clips: audio on track 1, notes on track 7 (legato), launched, stopped and left.
         if round % 20 == 5 {
             let mut audio = Clip::whole(round, 0, sample.clone());
             audio.len = 3000;
@@ -681,6 +681,7 @@ fn process_never_allocates_or_frees() {
                 audio: Some(audio),
                 midi: None,
                 len: 4800,
+                origin: None,
             };
             ctl.send(Command::Launch {
                 track: 1,
@@ -721,6 +722,8 @@ fn process_never_allocates_or_frees() {
                     )),
                 }),
                 len: 2400,
+                // Legato: counted from a frame before it starts.
+                origin: Some((round as u64 * 512).saturating_sub(3000)),
             };
             ctl.send(Command::Launch {
                 track: 7,
@@ -752,6 +755,7 @@ fn process_never_allocates_or_frees() {
                         notes: Arc::new(Notes::new(notes)),
                     }),
                     len: 2400,
+                    origin: None,
                 })),
                 at: 1,
             })

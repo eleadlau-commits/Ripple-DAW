@@ -1116,7 +1116,8 @@ pub extern "C" fn rl_midi_clip_add(track: u32, clip: u32, start: f64, len: f64) 
 /// Session view: plays a sample on `track` on a loop, `len` frames of it from `offset` (with its
 /// gain and fades) every `loop_len` frames, from timeline frame `at` (now, if that has passed;
 /// the transport must be rolling). The track leaves the arrangement until
-/// `rl_back_to_arrangement`. Returns 0, -1 if the queue is full, -2 if the sample isn't ready.
+/// `rl_back_to_arrangement`. `origin` (a frame before `at`; negative for none) counts its loop
+/// from there instead (legato). Returns 0, -1 if the queue is full, -2 if the sample isn't ready.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn rl_launch_audio(
@@ -1129,6 +1130,7 @@ pub extern "C" fn rl_launch_audio(
     fade_out: u32,
     loop_len: f64,
     at: f64,
+    origin: f64,
 ) -> i32 {
     with(|st| {
         let Some(Slot::Ready(s)) = st.samples.get(sample as usize) else {
@@ -1148,6 +1150,7 @@ pub extern "C" fn rl_launch_audio(
             audio: Some(audio),
             midi: None,
             len: loop_len.max(0.0) as u64,
+            origin: (origin >= 0.0).then_some(origin as u64),
         };
         launch(st, track, Some(clip), at)
     })
@@ -1156,7 +1159,7 @@ pub extern "C" fn rl_launch_audio(
 /// Session view: plays the notes just written at `rl_notes_ptr` on `track` on a loop, cut off
 /// at `len` frames, every `loop_len` frames, from timeline frame `at`. As `rl_launch_audio`.
 #[no_mangle]
-pub extern "C" fn rl_launch_midi(track: u32, len: f64, loop_len: f64, at: f64) -> i32 {
+pub extern "C" fn rl_launch_midi(track: u32, len: f64, loop_len: f64, at: f64, origin: f64) -> i32 {
     with(|st| {
         let notes = take_notes(st);
         let controls = take_controls(st);
@@ -1170,6 +1173,7 @@ pub extern "C" fn rl_launch_midi(track: u32, len: f64, loop_len: f64, at: f64) -
             audio: None,
             midi: Some(midi),
             len: loop_len.max(0.0) as u64,
+            origin: (origin >= 0.0).then_some(origin as u64),
         };
         launch(st, track, Some(clip), at)
     })
@@ -1885,12 +1889,18 @@ mod tests {
             };
         }
         rl_sample_commit(id);
-        assert_eq!(rl_launch_audio(3, 99, 0.0, 32.0, 1.0, 0, 0, 64.0, 0.0), -2);
-        assert_eq!(rl_launch_audio(3, id, 0.0, 32.0, 1.0, 0, 0, 64.0, 0.0), 0);
+        assert_eq!(
+            rl_launch_audio(3, 99, 0.0, 32.0, 1.0, 0, 0, 64.0, 0.0, -1.0),
+            -2
+        );
+        assert_eq!(
+            rl_launch_audio(3, id, 0.0, 32.0, 1.0, 0, 0, 64.0, 0.0, 32.0),
+            0
+        );
         // SAFETY: one note, four f64.
         let n = unsafe { std::slice::from_raw_parts_mut(rl_notes_ptr(1) as *mut f64, 4) };
         n.copy_from_slice(&[0.0, 100.0, 64.0, 0.9]);
-        assert_eq!(rl_launch_midi(2, 4800.0, 4800.0, 0.0), 0);
+        assert_eq!(rl_launch_midi(2, 4800.0, 4800.0, 0.0, -1.0), 0);
         for _ in 0..4 {
             rl_process(128);
         }

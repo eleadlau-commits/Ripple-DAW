@@ -357,7 +357,7 @@ fn a_launched_clip_loops_until_back_to_arrangement() {
         // 50 frames of the sample every 100 frames, from frame 128.
         json!({ "type": "launch", "track": 1, "at": 128, "clip": { "len": 100, "audio": { "sample": id, "offset": 0, "len": 50, "gain": 1, "fadeIn": 0, "fadeOut": 0 } } }),
         // Notes on a track with no instrument are understood (and silent).
-        json!({ "type": "launch", "track": 2, "at": 0, "clip": { "len": 4800, "midi": { "len": 4800, "notes": [[0, 100, 60, 0.8]] } } }),
+        json!({ "type": "launch", "track": 2, "at": 0, "clip": { "len": 4800, "origin": 0, "midi": { "len": 4800, "notes": [[0, 100, 60, 0.8]] } } }),
     ] {
         assert!(b.handle(msg(m)).is_none());
     }

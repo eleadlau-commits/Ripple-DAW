@@ -68,7 +68,14 @@
 //                clip does (offset, len, fades in the recording's own seconds, warp { on, bpm });
 //                a MIDI slot { kind: 'midi', name, notes: [{ p, t, d, v }], loop } holds notes
 //                in beats like room.midi. `loop` is the loop's length in beats. Absent: 8
-//                empty scenes.
+//                empty scenes. Every slot also has launch { mode ('trigger' | 'gate' | 'toggle'
+//                | 'repeat'), quant ('global' or a LAUNCH_QUANTS value), legato, velocity 0..1 }
+//                and follow { on, linked, times (linked: after this many loops), time (beats,
+//                unlinked), a, b (FOLLOW_ACTIONS), chanceA, chanceB (0..100), jumpA, jumpB (scene
+//                ids for 'jump') }, as Ableton's clip launch and follow action settings.
+//                room.session.quant: the global launch quantisation (LAUNCH_QUANTS, default '1':
+//                a bar). A scene may have bpm and beats: launching it sets the song's tempo
+//                and meter (Ableton's scene tempo and time signature).
 //
 // A Flowstate recording on the time scale (a memo with `at` set) is a clip; its `lane` is its
 // track. Recordings free on the canvas (`at` null) are Lite's bin. Flowstate ignores the fields it
@@ -2093,6 +2100,47 @@ const defaultScenes = () => Array.from({ length: SCENES }, (_, i) => ({ id: `sce
 const beats16 = (b) => Math.round(b * 16) / 16;
 export const loopBeats = (b) => clamp(beats16(num(b, 4)), 1 / 4, 4096);
 
+// Launch quantisation: none, bars (8 to 1), then note values (a beat is a quarter note;
+// T: triplet). Ableton's list.
+export const LAUNCH_QUANTS = ['none', '8', '4', '2', '1', '1/2', '1/2T', '1/4', '1/4T', '1/8', '1/8T', '1/16', '1/16T', '1/32'];
+export const LAUNCH_MODES = ['trigger', 'gate', 'toggle', 'repeat'];
+export const FOLLOW_ACTIONS = ['none', 'stop', 'again', 'previous', 'next', 'first', 'last', 'any', 'other', 'jump'];
+
+// A quantisation's grid in beats, with `beats` to a bar; null for none ('global' must be
+// resolved first).
+export function quantBeats(q, beats = 4) {
+  if (q === 'none' || !LAUNCH_QUANTS.includes(q)) return null;
+  if (!q.includes('/')) return Number(q) * beats;
+  const [, d] = q.match(/^1\/(\d+)/);
+  return (4 / Number(d)) * (q.endsWith('T') ? 2 / 3 : 1);
+}
+
+export function launchOf(x) {
+  return {
+    mode: LAUNCH_MODES.includes(x?.mode) ? x.mode : 'trigger',
+    quant: x?.quant === 'global' || LAUNCH_QUANTS.includes(x?.quant) ? x.quant : 'global',
+    legato: !!x?.legato,
+    velocity: clamp(num(x?.velocity, 0), 0, 1),
+  };
+}
+
+export function followOf(x) {
+  const act = (a) => (FOLLOW_ACTIONS.includes(a) ? a : 'none');
+  const scene = (id) => (typeof id === 'string' && id ? id : null);
+  return {
+    on: !!x?.on,
+    linked: x?.linked !== false,
+    times: clamp(Math.round(num(x?.times, 1)), 1, 999),
+    time: clamp(beats16(num(x?.time, 4)), 1 / 16, 4096),
+    a: act(x?.a ?? 'next'),
+    b: act(x?.b ?? 'none'),
+    chanceA: clamp(Math.round(num(x?.chanceA, 100)), 0, 100),
+    chanceB: clamp(Math.round(num(x?.chanceB, 0)), 0, 100),
+    jumpA: scene(x?.jumpA),
+    jumpB: scene(x?.jumpB),
+  };
+}
+
 // A slot as saved, made valid; null if it holds nothing playable.
 export function slotOf(x) {
   if (x?.kind === 'midi') {
@@ -2102,6 +2150,8 @@ export function slotOf(x) {
       notes: (Array.isArray(x.notes) ? x.notes : []).map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p),
       loop: loopBeats(x.loop),
       ...withLanes(x.cc),
+      launch: launchOf(x.launch),
+      follow: followOf(x.follow),
     };
   }
   if (x?.kind === 'audio' && typeof x.media === 'string' && x.media) {
@@ -2120,6 +2170,8 @@ export function slotOf(x) {
       fadeOut: ms(clamp(num(x.fadeOut, 0), 0, len)),
       warp: warpOf(x),
       loop: loopBeats(x.loop),
+      launch: launchOf(x.launch),
+      follow: followOf(x.follow),
     };
   }
   return null;
@@ -2132,7 +2184,7 @@ export function sessionOf(room) {
   const scenes = (Array.isArray(saved?.scenes) ? saved.scenes : defaultScenes())
     .filter((sc) => typeof sc?.id === 'string' && sc.id && !seen.has(sc.id) && seen.add(sc.id))
     .slice(0, MAX_SCENES)
-    .map((sc) => ({ id: sc.id, name: typeof sc.name === 'string' ? sc.name.slice(0, 60) : '' }));
+    .map(sceneOf);
   if (!scenes.length) scenes.push(...defaultScenes().slice(0, 1));
   const ids = new Set(scenes.map((sc) => sc.id));
   const slots = {};
@@ -2144,7 +2196,34 @@ export function sessionOf(room) {
       if (slot) (slots[l] ||= {})[id] = slot;
     }
   }
-  return { scenes, slots };
+  return { scenes, slots, quant: LAUNCH_QUANTS.includes(saved?.quant) ? saved.quant : '1' };
+}
+
+// A scene as saved: its id and name, and its tempo and meter if it sets them.
+function sceneOf(sc) {
+  const out = { id: sc.id, name: typeof sc.name === 'string' ? sc.name.slice(0, 60) : '' };
+  if (sc.bpm != null && Number.isFinite(Number(sc.bpm))) out.bpm = clamp(Math.round(Number(sc.bpm) * 100) / 100, 20, 999);
+  if (sc.beats != null && Number.isFinite(Number(sc.beats))) out.beats = clamp(Math.round(Number(sc.beats)), 1, 16);
+  return out;
+}
+
+// The global launch quantisation (LAUNCH_QUANTS).
+export function setSessionQuant(world, roomId, quant) {
+  if (!LAUNCH_QUANTS.includes(quant)) return null;
+  return writeSession(world, roomId, (ses) => { ses.quant = quant; return quant; });
+}
+
+// A scene's tempo and meter ({ bpm, beats }; null takes one off): launching it sets the song's.
+export function setSceneTempo(world, roomId, id, { bpm, beats } = {}) {
+  return writeSession(world, roomId, (ses) => {
+    const i = ses.scenes.findIndex((x) => x.id === id);
+    if (i < 0) return null;
+    const next = { ...ses.scenes[i] };
+    if (bpm !== undefined) { if (bpm == null) delete next.bpm; else next.bpm = bpm; }
+    if (beats !== undefined) { if (beats == null) delete next.beats; else next.beats = beats; }
+    ses.scenes[i] = sceneOf(next);
+    return ses.scenes[i];
+  });
 }
 
 // The slot of a lane in a scene, or null.
@@ -2200,7 +2279,7 @@ export function duplicateScene(world, roomId, id, now = Date.now()) {
   return writeSession(world, roomId, (ses) => {
     const i = ses.scenes.findIndex((x) => x.id === id);
     if (i < 0 || ses.scenes.length >= MAX_SCENES) return null;
-    const scene = { id: newId('sc', now), name: ses.scenes[i].name };
+    const scene = { ...ses.scenes[i], id: newId('sc', now) };
     ses.scenes.splice(i + 1, 0, scene);
     for (const row of Object.values(ses.slots)) if (row[id]) row[scene.id] = JSON.parse(JSON.stringify(row[id]));
     return scene;
@@ -2283,12 +2362,16 @@ export function emptyMidiSlot(room, name = 'MIDI') {
   return slotOf({ kind: 'midi', name, notes: [], loop: tempoOf(room).beats });
 }
 
-// A slot's notes, its name, or its loop: { notes?, name?, loop? }.
+// A slot's notes, its name, its loop, its gain, or some of its launch or follow settings:
+// { notes?, name?, loop?, gain?, launch?, follow? }.
 export function updateSlot(world, roomId, lane, sceneId, changes) {
   const room = roomOf(world, roomId);
   const x = room && sessionSlot(room, lane, sceneId);
   if (!x) return null;
   const defined = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v != null && ['notes', 'name', 'loop', 'gain', 'cc'].includes(k)));
+  // Launch and follow settings change a field or more at a time.
+  if (changes.launch) defined.launch = { ...x.launch, ...changes.launch };
+  if (changes.follow) defined.follow = { ...x.follow, ...changes.follow };
   return setSlot(world, roomId, lane, sceneId, { ...x, ...defined });
 }
 
@@ -2305,6 +2388,50 @@ export function slotTiming(slot, tempo) {
     out.controls = controlSteps(slot.cc, 0, slot.loop, beat);
   }
   return out;
+}
+
+// Writes what a slot played into the arrangement (Ableton's session recorded into the
+// arrangement): on `lane`, from `at` to `end` (seconds), its loop counted from `base` (at most
+// `at`). An audio slot becomes a clip per time round its loop (each trimmed to what played,
+// warped as the slot is); a MIDI slot one clip holding its notes as they came round. Returns
+// the clips made.
+export function slotToArrangement(world, roomId, slot, { lane, at, base = at, end, mime = 'audio/wav' }) {
+  const room = roomOf(world, roomId);
+  const x = slotOf(slot);
+  if (!room || !x || !(end > at)) return [];
+  const tempo = tempoOf(room);
+  const t = slotTiming(x, tempo);
+  const loop = t.loop;
+  if (!(loop > 0)) return [];
+  const first = Math.max(0, Math.floor((at - base) / loop - 1e-9));
+  const made = [];
+  if (x.kind === 'midi') {
+    const beat = 60 / tempo.bpm;
+    const notes = [];
+    for (let k = first; base + k * loop < end; k++) {
+      const s = base + k * loop;
+      for (const n of t.notes) {
+        const on = s + n.t;
+        if (on < at - 1e-9 || on >= end) continue;
+        notes.push({ p: n.p, t: (on - at) / beat, d: Math.min(n.d, end - on) / beat, v: n.v });
+      }
+    }
+    const c = addMidiClip(world, roomId, { lane, at: ms(at), len: end - at, name: x.name, notes });
+    return c ? [c] : [];
+  }
+  const f = t.stretch;
+  for (let k = first; base + k * loop < end; k++) {
+    const s = base + k * loop;
+    const from = Math.max(s, at);
+    const to = Math.min(s + Math.min(loop, t.len), end);
+    if (to - from < 1e-3) continue;
+    const item = makeItem(world, roomId, { kind: 'memo', media: x.media, mime, seconds: x.seconds, takeName: 'Take 1', text: x.name, at: ms(from), lane });
+    setWarp(world, item.id, x.warp);
+    trimClip(world, item.id, { start: x.offset + (from - s) / f, end: x.offset + (to - s) / f });
+    updateItem(world, item.id, { gain: x.gain, fade: { in: from === s ? x.fadeIn : 0, out: to === s + t.len ? x.fadeOut : 0 } });
+    made.push(itemOf(world, item.id));
+  }
+  return made;
 }
 
 // ---- Take lanes and comping ----

@@ -117,6 +117,9 @@ new ResizeObserver(() => { if (roll.id) roll.resize(); }).observe($('roll'));
 const session = createSession({
   root: $('session'), song, engine, change, ui, toast: (t) => toast(t), openRoll: (id, src) => openRoll(id, src),
   play: async () => { if (!ui.playing) await playStop(); },
+  quantEl: $('quant'),
+  // Slot recordings use the page's MIDI capture (made just below).
+  midiRec: { start: () => midi.startRecording(), recorded: (from, to) => midi.recorded(from, to), stop: () => midi.stopRecording(0, 0) },
 });
 function toggleSession() {
   session.setOpen(!session.open);
@@ -1296,6 +1299,7 @@ async function toggleArm(lane) {
 }
 
 async function record() {
+  if (session.recording && !ui.recording) return toast('Slots are recording: Session Record stops them');
   if (ui.recording) {
     // Punch out: playback carries on, the takes so far become clips.
     await endRecording();
@@ -1620,6 +1624,8 @@ add({ id: 'palette', name: 'Show all commands', keys: ['Ctrl+K'], run: () => ope
 add({ id: 'export', name: 'Export audio…', keys: ['Ctrl+Shift+R'], run: openExport });
 add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run: toggleDevices });
 add({ id: 'session', name: 'Session View: the clip-launch grid, or back to the arrangement', keys: ['Tab'], run: toggleSession });
+add({ id: 'record-session', name: 'Record the Session into the Arrangement (again to stop)', keys: ['Shift+F9'], run: () => session.toggleArrangementRecord() });
+add({ id: 'session-record', name: 'Session Record: armed tracks record into the selected scene\'s slots', when: () => session.open, run: () => session.sessionRecord() });
 add({ id: 'stop-all', name: 'Stop all clips (Session View)', run: () => session.stopAllClips() });
 add({ id: 'back-to-arrangement', name: 'Back to Arrangement: every track plays the arrangement again', run: () => session.backToArrangement() });
 add({ id: 'launch-scene', name: 'Launch the selected scene (Session View)', when: () => session.open, run: () => session.launchScene() });
@@ -1718,7 +1724,10 @@ document.addEventListener('keydown', (e) => {
   if (midi.key(e, true)) { e.preventDefault(); return; }
   if (commands.key(e)) e.preventDefault();
 });
-document.addEventListener('keyup', (e) => { if (midi.key(e, false)) e.preventDefault(); });
+document.addEventListener('keyup', (e) => {
+  if (session.keyUp(e)) { e.preventDefault(); return; }
+  if (midi.key(e, false)) e.preventDefault();
+});
 
 $('play').onclick = playStop;
 $('tempo-lane-btn').onclick = () => commands.run('tempo-lane');

@@ -585,21 +585,25 @@ export class Song {
     });
   }
 
+  // Keeps recorded audio with the song as 48 kHz 32-bit float WAV and hands it to the engine:
+  // { media, mime, seconds }.
+  async keepAudio(left, right) {
+    const mono = same(left, right);
+    const id = M.newId('m');
+    this.files[id] = { mime: 'audio/wav', data: toBase64(wavFloat32(left, mono ? null : right)) };
+    // The engine already has the audio's shape; hand it over without decoding the WAV again.
+    const buffer = await this.engine.bufferOf(left, right);
+    this.audio.set(id, this.engine.addSample(buffer).then((sample) => ({ sample, peaks: peaksOf(buffer), seconds: buffer.duration, buffer })));
+    return { media: id, mime: 'audio/wav', seconds: Math.round((left.length / RATE) * 1000) / 1000 };
+  }
+
   // Adds recorded takes ({ track, start (frames), left, right }) as clips, one undo step.
   // The audio is kept as 48 kHz 32-bit float WAV, the standard project format. With `loop`
   // ({ start, end } frames: the loop was on while recording), a track that recorded two passes
   // or more gets one recording with a take per pass (take lanes, shown), playing the last.
   async addRecordings(takes, loop = null) {
     const { groups, plain } = loop ? splitPasses(takes, loop) : { groups: [], plain: takes };
-    const keep = async (left, right) => {
-      const mono = same(left, right);
-      const id = M.newId('m');
-      this.files[id] = { mime: 'audio/wav', data: toBase64(wavFloat32(left, mono ? null : right)) };
-      // The engine already has the audio's shape; hand it over without decoding the WAV again.
-      const buffer = await this.engine.bufferOf(left, right);
-      this.audio.set(id, this.engine.addSample(buffer).then((sample) => ({ sample, peaks: peaksOf(buffer), seconds: buffer.duration, buffer })));
-      return { media: id, mime: 'audio/wav', seconds: Math.round((left.length / RATE) * 1000) / 1000 };
-    };
+    const keep = (left, right) => this.keepAudio(left, right);
     const placed = [];
     for (const t of plain) {
       if (!t.left.length) continue;
