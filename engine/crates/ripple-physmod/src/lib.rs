@@ -13,6 +13,7 @@ pub mod flute;
 pub mod friction;
 pub mod oboe;
 pub mod reed;
+pub mod room;
 pub mod sax;
 pub mod section;
 pub mod wav;
