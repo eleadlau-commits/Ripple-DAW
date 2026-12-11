@@ -10,9 +10,11 @@
 // are no-ops on one are needed on the other.
 #![allow(clippy::unnecessary_cast)]
 
+pub mod ara;
 mod host;
 pub mod sandbox;
 
+pub use ara::{AraFactory, Document, Model, RegionModel, SourceModel, TrackModel, Updates};
 use host::{read_cstring, read_wstring, Changes, Events, Handler, HostApp, Stream};
 pub use host::{Edit, Gesture};
 use ripple_engine::{EventKind, NoteEvent, Plugin, Transport, SAMPLE_RATE};
@@ -226,7 +228,7 @@ impl Module {
         max_block: usize,
         mode: Mode,
     ) -> Result<(Vst3, Processor), Error> {
-        unsafe { make(self, cid, max_block, mode) }
+        unsafe { make(self, cid, max_block, mode, None) }
     }
 }
 
@@ -286,6 +288,8 @@ struct Core {
     output: std::sync::Mutex<rtrb::Consumer<(ParamID, ParamValue)>>,
     /// The parameters only the plug-in sets (meters and the like): never recorded.
     read_only: std::sync::OnceLock<std::collections::HashSet<u32>>,
+    /// Its ARA document controller, when it is bound to one.
+    ara: std::sync::OnceLock<ara::Link>,
 }
 
 // SAFETY: VST3 lets the host call a plug-in's control methods from its UI thread and `process`
@@ -295,6 +299,9 @@ unsafe impl Sync for Core {}
 
 impl Drop for Core {
     fn drop(&mut self) {
+        if let Some(l) = self.ara.get() {
+            l.doc.unregister(l.id);
+        }
         unsafe {
             self.component.setActive(0);
             if let Some(ctl) = &self.controller {
@@ -574,6 +581,8 @@ impl Vst3 {
         parent: *mut c_void,
         on_resize: Box<dyn Fn(i32, i32)>,
     ) -> Result<(Editor, (i32, i32)), Error> {
+        // An ARA plug-in's window shows its track's clips.
+        self.ara_select();
         let ctl = self
             .core
             .controller
@@ -675,6 +684,10 @@ pub struct Processor {
     release: bool,
     /// VST3's process mode, as it was set up.
     mode: i32,
+    /// An ARA playback renderer: kept out of `process` while its regions change, and its
+    /// input (which ARA renderers ignore) added to what it renders, so a track's Session
+    /// clips and live input still pass through it.
+    ara: Option<(Arc<ara::Gate>, [Vec<f32>; 2])>,
 }
 
 // SAFETY: the processor is used by one thread at a time (made and dropped on the control side,
@@ -698,6 +711,46 @@ impl Plugin for Processor {
         right: &mut [f32],
     ) {
         let n = left.len().min(right.len());
+        // An ARA renderer whose regions are changing sits this block out (its input plays).
+        let gate = self.ara.as_ref().map(|a| a.0.clone());
+        if gate.as_ref().is_some_and(|g| !g.enter()) {
+            return;
+        }
+        self.process_open(transport, events, &mut left[..n], &mut right[..n]);
+        if let Some(g) = gate {
+            g.leave();
+        }
+    }
+
+    fn set_param(&mut self, id: u32, value: f64) {
+        self.changes.set(id, value.clamp(0.0, 1.0));
+    }
+
+    fn set_param_at(&mut self, id: u32, offset: u32, value: f64) {
+        let at = offset.min(i32::MAX as u32) as i32;
+        self.changes.set_at(id, at, value.clamp(0.0, 1.0));
+    }
+
+    fn release_all(&mut self) {
+        self.release = true;
+    }
+
+    fn latency(&self) -> u32 {
+        self._core
+            .latency
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Processor {
+    fn process_open(
+        &mut self,
+        transport: &Transport,
+        events: &[NoteEvent],
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        let n = left.len();
         // Controllers move the parameters the plug-in maps them to, on their frames (VST3 has
         // no MIDI CC events going in: hosts turn them into parameter changes).
         for e in events.iter().filter(|e| !e.is_note()) {
@@ -762,25 +815,6 @@ impl Plugin for Processor {
             done = to;
         }
         self.changes.clear();
-    }
-
-    fn set_param(&mut self, id: u32, value: f64) {
-        self.changes.set(id, value.clamp(0.0, 1.0));
-    }
-
-    fn set_param_at(&mut self, id: u32, offset: u32, value: f64) {
-        let at = offset.min(i32::MAX as u32) as i32;
-        self.changes.set_at(id, at, value.clamp(0.0, 1.0));
-    }
-
-    fn release_all(&mut self) {
-        self.release = true;
-    }
-
-    fn latency(&self) -> u32 {
-        self._core
-            .latency
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -903,6 +937,10 @@ fn expression_event(at: i32, kind: EventKind, pitch: u8, value: f32) -> Event {
 impl Processor {
     fn run(&mut self, t: &Transport, left: &mut [f32], right: &mut [f32]) {
         let n = left.len();
+        if let Some((_, dry)) = &mut self.ara {
+            dry[0][..n].copy_from_slice(left);
+            dry[1][..n].copy_from_slice(right);
+        }
         if let Some(main) = self.inputs.first_mut() {
             match main.data.len() {
                 0 => {}
@@ -990,6 +1028,14 @@ impl Processor {
                 right.copy_from_slice(&out.data[1][..n]);
             }
         }
+        if let Some((_, dry)) = &self.ara {
+            for (o, d) in left.iter_mut().zip(&dry[0][..n]) {
+                *o += d;
+            }
+            for (o, d) in right.iter_mut().zip(&dry[1][..n]) {
+                *o += d;
+            }
+        }
     }
 }
 
@@ -998,6 +1044,7 @@ unsafe fn make(
     cid: &[u8; 16],
     max_block: usize,
     mode: Mode,
+    doc: Option<&ara::Document>,
 ) -> Result<(Vst3, Processor), Error> {
     let factory = module.factory();
     let info = module
@@ -1021,6 +1068,14 @@ unsafe fn make(
     if component.initialize(host_ptr.as_ptr()) != kResultOk {
         return err(format!("{}: did not start", info.name));
     }
+    // ARA: bound before anything else is asked of it (state, activation, its window).
+    let ara_ext = match doc {
+        Some(d) => Some(ara::bind(&component, d).ok_or(Error(format!(
+            "{}: would not join the ARA document",
+            info.name
+        )))?),
+        None => None,
+    };
     // The controller: the component itself, or a separate object the host makes and connects.
     let mut separate = false;
     let controller = match component.cast::<IEditController>() {
@@ -1085,6 +1140,7 @@ unsafe fn make(
         latency: Default::default(),
         output: std::sync::Mutex::new(out_rx),
         read_only: Default::default(),
+        ara: Default::default(),
     });
     let component = &core.component;
     let processor = component
@@ -1168,6 +1224,16 @@ unsafe fn make(
         processor.getLatencySamples(),
         std::sync::atomic::Ordering::Relaxed,
     );
+    let gate = match (doc, ara_ext) {
+        (Some(d), Some(ext)) => {
+            let gate = Arc::new(ara::Gate::new());
+            let _ = core
+                .ara
+                .set(ara::link(d, ext, &core.component, gate.clone()));
+            Some((gate, [vec![0.0; max_block], vec![0.0; max_block]]))
+        }
+        _ => None,
+    };
     let proc = Processor {
         _core: core.clone(),
         processor,
@@ -1186,6 +1252,7 @@ unsafe fn make(
         midi_map: midi_map_of(core.controller.as_ref()),
         release: false,
         mode: mode.vst3(),
+        ara: gate,
     };
     Ok((Vst3 { core, info }, proc))
 }

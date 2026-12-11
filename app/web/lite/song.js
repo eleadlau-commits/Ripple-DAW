@@ -12,6 +12,7 @@ import { splitPasses } from './takes.js';
 import { parseWav } from './wavetables.js';
 import { changedRegion, splice } from './warp.js';
 import * as A from '../../../core/arrange.js';
+import { araLanes, araTracks } from './ara.js';
 
 // How often a throttled live change redraws the page (Song.live).
 const LIVE_EMIT_MS = 50;
@@ -176,6 +177,7 @@ export class Song {
     this.pluginErrors = new Map(); // `${lane}:${slot}` → why it couldn't load
     this.pluginEditors = new Set(); // `${lane}:${slot}` whose plug-in has its own window
     this.pluginCrashed = new Set(); // `${lane}:${slot}` whose sandbox crashed (silent until reloaded)
+    this.pluginAra = new Map(); // `${lane}:${slot}` → the ARA factory its plug-in joined (ara.js)
     this.autoPlaced = new Map(); // `${lane}:${param}` → its points as the engine holds them (JSON)
     this.plugAutoPlaced = new Map(); // `${lane}|plug:${slot}:${id}` → the same, for plug-ins
     this.routePlaced = new Map(); // lane → its output and sidechain as the engine holds them (JSON)
@@ -314,6 +316,11 @@ export class Song {
     this.pluginErrors = new Map();
     this.pluginEditors = new Set();
     this.pluginCrashed = new Set();
+    // ARA: the plug-ins' documents go with them; the next song's archives are read afresh.
+    this.pluginAra = new Map();
+    this.araKey = null;
+    this.araLoaded = null;
+    this.engine.araClear?.();
     for (const key of this.autoPlaced.keys()) {
       const [lane, param] = key.split(':').map(Number);
       this.engine.automation(lane, param, []);
@@ -667,7 +674,9 @@ export class Song {
   }
 
   async syncNow() {
-    const clips = this.playedAudioClips();
+    // Tracks whose clips an ARA plug-in plays (ara.js): their clips go to it, not the engine.
+    const araNow = this.engine.ara ? araLanes(this.tracks(), this.pluginAra) : new Map();
+    const clips = araNow.size ? this.playedAudioClips().filter((c) => !araNow.has(c.lane)) : this.playedAudioClips();
     const tempo = this.tempo();
     const seen = new Set();
     const renders = new Set();
@@ -819,7 +828,10 @@ export class Song {
         }
       }
     }
-    if (this.engine.native) await this.syncPlugins();
+    if (this.engine.native) {
+      await this.syncPlugins();
+      await this.syncAra(araNow);
+    }
     const returns = L.returnsOf(this.room).map((r) => this.withMidiFx(r));
     this.engine.returns(returns);
     const master = L.masterOf(this.room);
@@ -878,8 +890,73 @@ export class Song {
     this.timingRoom = this.roomId;
   }
 
+  // ARA (desktop app): the clips of the tracks an ARA plug-in plays, to the engine when they
+  // change. `before`: the ARA tracks the clips were placed for this time; if loading plug-ins
+  // changed them, the clips are placed again.
+  async syncAra(before) {
+    if (!this.engine.ara) return;
+    const tracks = this.tracks();
+    const lanes = araLanes(tracks, this.pluginAra);
+    const clips = lanes.size ? this.playedAudioClips().filter((c) => lanes.has(c.lane)) : [];
+    const samples = new Map(), names = new Map();
+    for (const c of clips) {
+      if (samples.has(c.media)) continue;
+      const a = await this.media(c.media);
+      if (a) samples.set(c.media, a.sample);
+      names.set(c.media, c.name);
+    }
+    const t = this.tempo();
+    const m = { tracks: araTracks(tracks, clips, lanes, samples, names), bpm: t.bpm, beats: t.beats };
+    const key = JSON.stringify(m);
+    if (key !== this.araKey) {
+      this.araKey = key;
+      this.engine.ara(m);
+    }
+    const lanesKey = (x) => [...x.keys()].sort((a, b) => a - b).join(',');
+    if (!this.offline && lanesKey(lanes) !== lanesKey(before)) this.sync();
+  }
+
+  // ARA: the song's archives (room.ara) to the engine, once per song, before its plug-ins
+  // load; each is restored when its plug-in's clips are there. `araFolder()`: the song's ARA
+  // folder (autosave.js projectFolder), set by the app.
+  async loadAra() {
+    if (!this.engine.araLoad || this.offline || !this.roomId || this.araLoaded === this.roomId) return;
+    this.araLoaded = this.roomId;
+    const refs = L.araArchivesOf(this.room);
+    const folder = refs.length ? this.araFolder?.() : null;
+    if (!folder) return;
+    for (const a of refs) {
+      const bytes = await folder.read(a.file).catch(() => null);
+      if (bytes?.length) this.engine.araLoad(a.factory, a.archive, toBase64(bytes));
+      else this.onAraMissing?.(a);
+    }
+  }
+
+  // ARA: each document's edits into the song's ARA folder, referenced from the song (before
+  // saving). An archive the engine has none for now (its plug-in isn't installed here) stays.
+  async keepAraArchives() {
+    if (!this.engine.araArchives || !this.roomId) return;
+    const folder = this.araFolder?.();
+    if (!folder) return;
+    const list = await this.engine.araArchives();
+    const refs = [];
+    for (const a of list) {
+      const bytes = fromBase64(a.data);
+      const file = L.araFileName(a.factory, bytes);
+      try {
+        await folder.write(file, bytes);
+        refs.push({ factory: a.factory, name: a.name, archive: a.archive, file });
+      } catch {
+        this.onAraMissing?.({ ...a, file, error: true });
+      }
+    }
+    const kept = L.araArchivesOf(this.room).filter((o) => !list.some((a) => a.factory === o.factory));
+    L.setAraArchives(this.world, this.roomId, [...refs, ...kept]);
+  }
+
   // VST3 plug-ins (desktop app only; in the browser they stay in the song, silent).
   async syncPlugins() {
+    await this.loadAra();
     const want = new Map();
     let changed = false;
     // A frozen track's plug-ins are let go of (their settings are in the song).
@@ -894,6 +971,11 @@ export class Song {
       const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, p.state ? fromBase64(p.state) : null);
       if (r?.error) this.pluginErrors.set(key, r.error);
       else this.pluginErrors.delete(key);
+      // An export's recorder answers nothing: it keeps the live engine's ARA tracks.
+      if (!this.offline) {
+        if (r?.ara) this.pluginAra.set(key, r.ara);
+        else this.pluginAra.delete(key);
+      }
       this.pluginCrashed.delete(key);
       if (r?.editor) this.pluginEditors.add(key);
       else this.pluginEditors.delete(key);
@@ -906,6 +988,7 @@ export class Song {
       this.pluginErrors.delete(key);
       this.pluginEditors.delete(key);
       this.pluginCrashed.delete(key);
+      if (!this.offline) this.pluginAra.delete(key);
       await this.engine.setPlugin(lane, slot);
       changed = true;
     }
@@ -958,7 +1041,7 @@ export class Song {
     const s = Object.assign(Object.create(Object.getPrototypeOf(this)), this, {
       engine: rec, syncing: null, emit: () => {}, offline: true, freezing, ...(world ? { world, numbers: new Map(this.numbers) } : {}),
       placed: new Map(), midiPlaced: new Map(), pluginPlaced: new Map(), pluginErrors: new Map(),
-      pluginEditors: new Set(), autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(), monitorPlaced: new Map(), extPlaced: new Map(),
+      pluginEditors: new Set(), pluginAra: new Map(this.pluginAra), araKey: null, autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(), monitorPlaced: new Map(), extPlaced: new Map(),
       timingKey: null, timingTempo: null, // the offline engine starts with no tempo
     });
     await s.syncNow();

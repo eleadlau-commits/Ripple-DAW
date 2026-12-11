@@ -2046,6 +2046,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "ripple-ara"
+version = "0.1.0"
+dependencies = [
+ "vst3",
+]
+
+[[package]]
 name = "ripple-desktop"
 version = "0.1.0"
 dependencies = [
@@ -2088,6 +2095,7 @@ name = "ripple-native"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "libloading",
  "midir",
  "ripple-engine",
  "ripple-native",
@@ -2103,6 +2111,14 @@ name = "ripple-physmod"
 version = "0.1.0"
 
 [[package]]
+name = "ripple-testara"
+version = "0.1.0"
+dependencies = [
+ "ripple-ara",
+ "vst3",
+]
+
+[[package]]
 name = "ripple-testplug"
 version = "0.1.0"
 dependencies = [
@@ -2114,6 +2130,7 @@ name = "ripple-vst3"
 version = "0.1.0"
 dependencies = [
  "libloading",
+ "ripple-ara",
  "ripple-engine",
  "rtrb",
  "vst3",

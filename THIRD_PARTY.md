@@ -9,6 +9,14 @@ and articles that explain the methods. No code was copied from them, and nothing
 GPL, LGPL or AGPL projects or from any commercial product. Each is also credited in a comment
 where it is used. Code ported from permissively licensed projects (MIT) is marked as such in
 its section, with the licence text.
+npm packages its manifests list (each under its own licence), and the machine-learning models
+and the code around them listed under "Stem separation and audio to MIDI" at the end. The DSP below was written for
+
+npm packages its manifests list (each under its own licence) and the ARA API declarations
+below (Apache-2.0). The DSP below was written for
+Ripple from published descriptions: papers, books and articles that explain the methods. No
+code was copied from them, and nothing comes from GPL, LGPL or AGPL projects or from any
+commercial product. Each is also credited in a comment where it is used.
 
 ## Wavetable synth (`engine/crates/ripple-engine/src/wavetable.rs`)
 
@@ -345,3 +353,11 @@ MIT licence (Plaits, Rings, stmlib; DaisySP's is the same text):
 | Multiband Racks' crossovers (fourth-order Linkwitz-Riley; the higher crossovers' allpasses on the lower bands so the sum is flat) | S. H. Linkwitz, "Active crossover networks for noncoincident drivers", JAES 24(1), 1976; D. Self, *The Design of Active Crossovers* (Focal Press, 2011); R. Bristow-Johnson's cookbook for the sections |
 | Mid-Side Racks (M = (L+R)/2, S = (L−R)/2 and back) | M. A. Gerzon, "Stereo shuffling: new approach, old technique", Studio Sound, July 1986 |
 | The card's picture of the harmonics an exciter and a pickup leave (sin(πnx) at each, falling 1/n to 1/n²) | J. O. Smith, PASP, "Ideal plucked and struck strings" |
+## ARA 2 (`engine/crates/ripple-ara`, `ripple-vst3/src/ara.rs`, `ripple-testara`)
+
+| What | Source |
+|---|---|
+| The ARA 2 C API (`src/sys.rs`): its types, structs and constants, generated from `ARAInterface.h` with rust-bindgen | Celemony's ARA_API, release 2.3 (github.com/Celemony/ARA_API, commit 65ec5c4), Copyright (c) 2012-2025 Celemony Software GmbH, developed in cooperation with PreSonus Software Ltd. **Apache License 2.0** (http://www.apache.org/licenses/LICENSE-2.0; the full text is `engine/crates/ripple-ara/LICENSE-ARA_API.txt`). The generated file says how it was made; only the enum constants' type was changed (to ARA's 32-bit enums) |
+| ARA's VST3 interfaces (`IMainFactory`, `IPlugInEntryPoint`, `IPlugInEntryPoint2`, their IIDs and the "ARA Main Factory Class" category) | `ARAVST3.h` of the same release (Apache-2.0), written out in Rust in the style of the `vst3` crate's bindings (MIT/Apache-2.0) |
+| How a host drives ARA (document controller and its editing cycles, playback renderer roles, region changes only while a renderer is switched off, partial persistence) | The headers' own documentation and `ARA_API.pdf` of the same release; no code from Celemony's ARA_Library or examples was used |
+

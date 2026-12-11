@@ -103,8 +103,10 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         // A seek, or a tempo change that moves the playhead: statuses from before are skipped.
         if (m.seq != null) window.__seq = m.seq;
         const answer = {
-          plugins: { type: 'plugins', list: [{ path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb', vendor: 'V', categories: 'Fx|Reverb', instrument: false }, { path: 'C:/x/Organ.vst3', cid: '11'.repeat(16), name: 'Organ', vendor: 'O', categories: 'Instrument|Synth', instrument: true }] },
-          plugin: { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb', editor: true },
+          plugins: { type: 'plugins', list: [{ path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb', vendor: 'V', categories: 'Fx|Reverb', instrument: false }, { path: 'C:/x/Organ.vst3', cid: '11'.repeat(16), name: 'Organ', vendor: 'O', categories: 'Instrument|Synth', instrument: true }, { path: 'C:/x/Tune.vst3', cid: '22'.repeat(16), name: 'Tune', vendor: 'T', categories: 'Fx', instrument: false }] },
+          // An ARA plug-in (Tune) joins its factory's document when it loads.
+          plugin: m.path === 'C:/x/Tune.vst3' ? { type: 'plugin', track: m.track, slot: m.slot, name: 'Tune', editor: true, ara: 'org.example.tune' } : { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb', editor: true },
+          araarchive: { type: 'araarchive', list: window.__araList || [] },
           params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
@@ -228,6 +230,44 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sandbox' && m.on === false));
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && !m.path), null, { timeout: 5000 });
+
+    // ARA: an ARA plug-in on track 1 plays its clips. They leave the engine and go to the
+    // plug-in in the `ara` message (seconds, with their audio); the slot says ARA.
+    const lane0 = await page.evaluate(() => ripple.song.audioClips().filter((c) => c.lane === 0).map((c) => c.id));
+    assert.ok(lane0.length > 0, 'the demo has clips on track 1');
+    await page.evaluate(() => { window.__sent.length = 0; ripple.ui.lane = 0; });
+    await page.click('#devices .plug-slot[data-slot="0"] .plug-add');
+    await page.click('#devices .plug-choice >> text=Tune');
+    await page.waitForFunction((n) => window.__sent.some((m) => m.type === 'ara' && m.tracks.length === 1 && m.tracks[0].track === 0 && m.tracks[0].slot === 0 && m.tracks[0].clips.length === n && m.tracks[0].clips.every((c) => c.sample > 0 && c.len > 0 && c.sourceLen > 0) && m.bpm > 0), lane0.length, { timeout: 5000 });
+    await page.waitForFunction(() => ![...ripple.song.placed.values()].some((p) => p.lane === 0), null, { timeout: 5000 });
+    assert.ok(await page.evaluate((ids) => ids.every((id) => window.__sent.some((m) => m.type === 'remove' && m.track === 0)), lane0), 'the engine lets go of them');
+    await page.waitForSelector('#devices .plug-slot[data-slot="0"] .plug-ara.plays');
+    // An edit in its window marks the song changed.
+    await page.evaluate(() => { ripple.song.dirty = false; window.__ripple({ type: 'status', seq: -1, ara: { edits: 0, analysed: 1 } }); window.__ripple({ type: 'status', seq: -1, ara: { edits: 1, analysed: 1 } }); });
+    assert.ok(await page.evaluate(() => ripple.song.dirty), 'an ARA edit is a change to the song');
+    // Saving keeps its archive in the song's ARA folder, referenced from the song.
+    await page.evaluate(() => { window.__araList = [{ factory: 'org.example.tune', name: 'Tune', archive: 'org.example.tune.1', data: btoa('EDITS') }]; });
+    await page.evaluate(() => ripple.song.keepAraArchives());
+    const araRef = await page.evaluate(() => ripple.L.araArchivesOf(ripple.song.room));
+    assert.equal(araRef.length, 1);
+    assert.match(araRef[0].file, /^org\.example\.tune-[0-9a-f]{8}\.araarchive$/);
+    assert.equal(araRef[0].archive, 'org.example.tune.1');
+    const title = await page.evaluate(() => ripple.song.room.title);
+    assert.equal(projectFiles.get(`${title}/ARA/${araRef[0].file}`)?.toString(), 'EDITS', 'written to the ARA folder');
+    // Opened again: the archive goes to the engine before the plug-in loads.
+    await page.evaluate(async () => { window.__sent.length = 0; const { text } = ripple.song.save(); await ripple.song.open(text); });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'ara' && m.tracks.length === 1), null, { timeout: 5000 });
+    const order = await page.evaluate(() => window.__sent.map((m) => (m.type === 'plugin' ? `plugin:${m.path}` : m.type)).filter((t) => ['araclear', 'araload', 'plugin:C:/x/Tune.vst3', 'ara'].includes(t)));
+    assert.deepEqual(order.slice(0, 3), ['araclear', 'araload', 'plugin:C:/x/Tune.vst3'], order.join());
+    assert.equal(await page.evaluate(() => atob(window.__sent.find((m) => m.type === 'araload').data)), 'EDITS');
+    assert.equal(await page.evaluate(() => window.__sent.find((m) => m.type === 'araload').factory), 'org.example.tune');
+    // Taken off: the clips go back to the engine, and no track is ARA's.
+    await page.evaluate(() => { window.__sent.length = 0; ripple.ui.lane = 0; ripple.ui.sel = new Set(); });
+    await page.waitForSelector('#devices .plug-slot[data-slot="0"] .plug-remove');
+    await page.click('#devices .plug-slot[data-slot="0"] .plug-remove');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'ara' && m.tracks.length === 0), null, { timeout: 5000 });
+    await page.waitForFunction((n) => [...ripple.song.placed.values()].filter((p) => p.lane === 0).length === n, lane0.length, { timeout: 5000 });
+    assert.ok(await page.evaluate(() => !document.querySelector('#devices .plug-ara')));
 
     // Devices go to the native engine as the free chain (core/lite.js devicesMessage): an Auto
     // Filter (kind 8) and a Delay (7) added from "+", in slots the order names, a knob moved.

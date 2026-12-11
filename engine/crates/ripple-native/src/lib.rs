@@ -7,6 +7,7 @@
 //! The engine half ([`ripple_engine::Engine`]) runs on the audio interface's thread; this side
 //! never touches it.
 
+pub mod ara;
 pub mod audio;
 pub mod clock;
 pub mod devices;
@@ -1106,6 +1107,28 @@ pub enum Msg {
     Sandbox {
         on: bool,
     },
+    /// ARA: the tracks whose clips an ARA plug-in plays (in `slot`), with their clips; the
+    /// song's tempo for the plug-ins' musical context ([`ara`]).
+    Ara {
+        #[serde(default)]
+        tracks: Vec<ara::AraTrack>,
+        #[serde(default)]
+        bpm: f64,
+        #[serde(default)]
+        beats: u32,
+    },
+    /// ARA: every document controller's archive (the plug-ins' edits), for the song.
+    Araarchive,
+    /// ARA: an archive from the song for factory `factory`'s document (base64), restored
+    /// once its clips are there.
+    Araload {
+        factory: String,
+        #[serde(default)]
+        archive: String,
+        data: String,
+    },
+    /// ARA: another song; the documents go with their plug-ins.
+    Araclear,
     /// Where a track (or a return, by its lane) plays instead of the master: the interface's
     /// pair `pair` (1: outputs 3/4, ...), or 0 for the master (Live's Ext. Out).
     Extout {
@@ -1238,6 +1261,7 @@ pub struct OfflineParts {
     modules: HashMap<PathBuf, Arc<ripple_vst3::Module>>,
     folders: Vec<PathBuf>,
     sandbox: bool,
+    ara: ara::Shared,
 }
 
 pub struct Backend {
@@ -1280,6 +1304,13 @@ pub struct Backend {
     probe_an: Option<(Box<ripple_engine::master::Spectrum>, Vec<f32>)>,
     /// The free device chains as last sent.
     devices: devices::Devices,
+    /// The song's ARA document controllers (shared with an export's backend), the tracks
+    /// whose clips ARA plug-ins play as the page last said, the song's tempo, and what the
+    /// plug-ins have told so far.
+    ara: ara::Shared,
+    ara_tracks: Vec<ara::AraTrack>,
+    ara_tempo: (f64, u32),
+    ara_updates: ripple_vst3::Updates,
 }
 
 impl Backend {
@@ -1313,6 +1344,10 @@ impl Backend {
             probe_frames: Vec::new(),
             probe_an: None,
             devices: Default::default(),
+            ara: Default::default(),
+            ara_tracks: Vec::new(),
+            ara_tempo: (120.0, 4),
+            ara_updates: Default::default(),
         };
         (b, engine)
     }
@@ -1355,6 +1390,12 @@ impl Backend {
             self.send(Command::LatencyChanged);
         }
         self.gather_edits();
+        // ARA plug-ins tell their analysis and edits (the live backend only).
+        if self.mode == ripple_vst3::Mode::Realtime {
+            if let Ok(docs) = self.ara.lock() {
+                self.ara_updates = docs.poll();
+            }
+        }
         if self.followed.elapsed().as_millis() >= FOLLOW_MS {
             self.followed = std::time::Instant::now();
             let at = self.ctl.status().position();
@@ -2082,6 +2123,41 @@ impl Backend {
                 self.send(Command::SetCue { sample, gain });
             }
             Msg::Sandbox { on } => self.sandbox = on,
+            Msg::Ara { tracks, bpm, beats } => {
+                self.ara_tracks = tracks;
+                if bpm > 0.0 {
+                    self.ara_tempo = (bpm, beats.max(1));
+                }
+                self.sync_ara();
+            }
+            Msg::Araarchive => {
+                let list: Vec<Value> = self
+                    .ara
+                    .lock()
+                    .map(|d| d.archives())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(factory, name, archive, bytes)| {
+                        json!({ "factory": factory, "name": name, "archive": archive, "data": ara::base64(&bytes) })
+                    })
+                    .collect();
+                return Some(json!({ "type": "araarchive", "list": list }));
+            }
+            Msg::Araload {
+                factory,
+                archive,
+                data,
+            } => {
+                if let (Some(bytes), Ok(mut docs)) = (ara::unbase64(&data), self.ara.lock()) {
+                    docs.load(factory, archive, bytes);
+                }
+            }
+            Msg::Araclear => {
+                self.ara_tracks.clear();
+                if let Ok(mut d) = self.ara.lock() {
+                    d.clear();
+                }
+            }
             Msg::Extout { track, pair } => self.send(Command::SetTrackExtOut { track, pair }),
             Msg::Cueout { pair } => self.send(Command::SetCueOutput(pair)),
             Msg::State { track, slot } => {
@@ -2174,23 +2250,39 @@ impl Backend {
                 .map(|c| c.cid)
                 .ok_or("the plug-in file holds no plug-in")?,
         };
-        let (control, processor): (plugin::Control, Box<dyn ripple_engine::Plugin>) = if self
-            .sandbox
-        {
-            let info = module
-                .classes()
-                .into_iter()
-                .find(|c| c.cid == cid)
-                .ok_or("the plug-in file doesn't hold that plug-in")?;
-            let (c, p) = ripple_vst3::sandbox::spawn(&module.path, info, self.max_block, self.mode)
-                .map_err(|e| e.to_string())?;
-            (plugin::Control::Sandboxed(c), Box::new(p))
+        // An ARA plug-in in an effect slot of a track joins its factory's document (in this
+        // process: ARA can't cross into a sandbox's).
+        let ara_doc = if slot >= 0 && track < self.tracks {
+            let mut docs = self.ara.lock().map_err(|_| "ARA is unavailable")?;
+            match docs.factory(&module) {
+                Some(f) => Some(docs.document(&f)?),
+                None => None,
+            }
         } else {
-            let (c, p) = module
-                .instantiate_in(&cid, self.max_block, self.mode)
-                .map_err(|e| e.to_string())?;
-            (plugin::Control::Local(c), Box::new(p))
+            None
         };
+        let (control, processor): (plugin::Control, Box<dyn ripple_engine::Plugin>) =
+            if let Some(doc) = &ara_doc {
+                let (c, p) = module
+                    .instantiate_ara(&cid, self.max_block, self.mode, doc)
+                    .map_err(|e| e.to_string())?;
+                (plugin::Control::Local(c), Box::new(p))
+            } else if self.sandbox {
+                let info = module
+                    .classes()
+                    .into_iter()
+                    .find(|c| c.cid == cid)
+                    .ok_or("the plug-in file doesn't hold that plug-in")?;
+                let (c, p) =
+                    ripple_vst3::sandbox::spawn(&module.path, info, self.max_block, self.mode)
+                        .map_err(|e| e.to_string())?;
+                (plugin::Control::Sandboxed(c), Box::new(p))
+            } else {
+                let (c, p) = module
+                    .instantiate_in(&cid, self.max_block, self.mode)
+                    .map_err(|e| e.to_string())?;
+                (plugin::Control::Local(c), Box::new(p))
+            };
         if let Some(st) = state.filter(|s| !s.is_empty()) {
             control.set_state(&st).map_err(|e| e.to_string())?;
         }
@@ -2210,9 +2302,51 @@ impl Backend {
                 v.1 = f64::NAN;
             }
         }
+        // An ARA plug-in takes its track's clips, if the page has said it plays them.
+        let ara = ara_doc.map(|d| d.factory().id.clone());
+        if ara.is_some() {
+            self.sync_ara();
+        }
         Ok(
-            json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument, "sandboxed": sandboxed }),
+            json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument, "sandboxed": sandboxed, "ara": ara }),
         )
+    }
+
+    /// The ARA documents' models from the page's tracks (the live backend only: an export's
+    /// plays what is there), then each ARA plug-in made the renderer of its track's clips, or
+    /// of nothing.
+    fn sync_ara(&mut self) {
+        let ara_of = |p: &plugin::Control| {
+            p.local()
+                .and_then(|v| v.ara_document())
+                .map(|d| d.factory().id.clone())
+        };
+        if self.mode == ripple_vst3::Mode::Realtime {
+            let models = ara::models(
+                &self.ara_tracks,
+                self.ara_tempo.0,
+                self.ara_tempo.1,
+                |t, sl| self.plugins.get(&(t, sl)).and_then(ara_of),
+                |id| self.sample_of(id),
+            );
+            if let Ok(mut docs) = self.ara.lock() {
+                docs.apply(models);
+            }
+        }
+        for (&(track, slot), p) in &self.plugins {
+            if let Some(v) = p.local().filter(|v| v.is_ara()) {
+                let plays = self
+                    .ara_tracks
+                    .iter()
+                    .any(|t| t.track == track && t.slot == slot);
+                v.ara_track(plays.then_some(track as i64));
+            }
+        }
+    }
+
+    /// The song's ARA documents (tests).
+    pub fn ara_document(&self, factory: &str) -> Option<ripple_vst3::Document> {
+        self.ara.lock().ok().and_then(|d| d.document_of(factory))
     }
 
     /// Opens a plug-in's own window inside `parent` (an HWND); returns it, its size and name.
@@ -2255,6 +2389,7 @@ impl Backend {
             modules: self.modules.clone(),
             folders: self.folders.clone(),
             sandbox: self.sandbox,
+            ara: self.ara.clone(),
         }
     }
 
@@ -2266,6 +2401,7 @@ impl Backend {
         b.modules = parts.modules;
         b.folders = parts.folders;
         b.sandbox = parts.sandbox;
+        b.ara = parts.ara;
         b.mode = ripple_vst3::Mode::Offline;
         (b, engine)
     }
@@ -2410,6 +2546,8 @@ impl Backend {
             "retimed": st.retimed(),
             "edits": std::mem::take(&mut self.edits),
             "crashed": crashed,
+            // What ARA plug-ins told so far: their edits (the song changed) and analyses.
+            "ara": { "edits": self.ara_updates.edits, "analysed": self.ara_updates.analysed },
         })
     }
 }

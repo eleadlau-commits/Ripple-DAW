@@ -143,6 +143,10 @@ export class NativeLink extends EngineLink {
       // Sandboxed plug-ins whose process crashed ([[track, slot]]): told when the list changes.
       const crashed = JSON.stringify(m.crashed || []);
       if (crashed !== (this.crashedKey || '[]')) { this.crashedKey = crashed; this.onPluginsCrashed?.(m.crashed || []); }
+      // ARA plug-ins' edits so far (a count): one made in a plug-in's window changes the song.
+      const araEdits = m.ara?.edits ?? 0;
+      if (this.araEdits != null && araEdits > this.araEdits) this.onAraEdits?.();
+      this.araEdits = araEdits;
       if ((m.seq || 0) !== this.seq) return;
       this.status.position = m.position;
       this.status.at = this.now();
@@ -289,6 +293,19 @@ export class NativeLink extends EngineLink {
   param(track, slot, id, value) { return this.ask({ type: 'param', track, slot, id, value }); }
   // Automates a plug-in's parameter: points [[frame, 0..1], ...], none to stop.
   pluginAutomation(track, slot, id, points) { this.send({ type: 'pluginauto', track, slot, id, points }); }
+  // ---- ARA (ara.js): plug-ins such as Melodyne that play and edit a track's clips ----
+
+  // The tracks whose clips ARA plug-ins play: { tracks: [{ track, slot, name, color, clips }],
+  // bpm, beats }.
+  ara(m) { this.send({ type: 'ara', ...m }); }
+  // Every ARA document's archive (its plug-in's edits): [{ factory, name, archive, data }]
+  // (data base64).
+  async araArchives() { return (await this.ask({ type: 'araarchive' })).list || []; }
+  // An archive from the song (base64), restored once its clips are there.
+  araLoad(factory, archive, data) { this.send({ type: 'araload', factory, archive, data }); }
+  // Another song: the documents go with their plug-ins.
+  araClear() { this.send({ type: 'araclear' }); }
+
   async pluginState(track, slot) {
     const s = (await this.ask({ type: 'state', track, slot })).state;
     return s ? new Uint8Array(s) : null;

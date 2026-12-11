@@ -245,6 +245,8 @@ button.dev-btn { padding: 3px 9px; border-radius: 6px; font-size: 11px; }
 .plug-slot.crashed .plug-name { color: #ff7a7a; text-decoration: line-through; opacity: 0.8; }
 button.plug-crashed { font-size: 11px; padding: 1px 6px; color: #ffb3b3; border-color: #ff7a7a; background: color-mix(in srgb, #ff4d4d 18%, transparent); }
 button.plug-edit { font-size: 11px; padding: 1px 6px; }
+.plug-ara { font-size: 10px; font-weight: 600; letter-spacing: 0.04em; padding: 0 5px; border-radius: 3px; color: #9aa3b2; border: 1px solid #4a5160; }
+.plug-ara.plays { color: #ffd38a; border-color: #c99a45; background: color-mix(in srgb, #ffb84d 14%, transparent); }
 .plug-picker { display: flex; flex-direction: column; gap: 2px; max-height: 160px; overflow: auto; padding: 4px; background: #0d0f14; border-radius: 6px; }
 button.plug-choice { text-align: left; font-size: 12px; padding: 3px 8px; }
 .dev-note { opacity: 0.65; max-width: 220px; }
