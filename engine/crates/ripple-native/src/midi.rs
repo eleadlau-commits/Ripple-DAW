@@ -305,8 +305,18 @@ pub type OnNote = Box<dyn FnMut(&str, u8, u8, u8, f64) + Send>;
 /// number (a CC's) and value (in the kind's range).
 pub type OnControl = Box<dyn FnMut(&str, u8, EventKind, u8, f32) + Send>;
 
+/// Told of each MIDI clock message (tick, start, continue, stop, song position): the device's
+/// name, the message, and when it was played ([`audio::now_ns`]), for the page to follow.
+pub type OnClock = Box<dyn FnMut(&str, &[u8], u64) + Send>;
+
+/// Whether a message is one MIDI clock is made of.
+pub fn is_clock(msg: &[u8]) -> bool {
+    matches!(msg.first(), Some(0xf8 | 0xfa | 0xfb | 0xfc | 0xf2))
+}
+
 /// What the inputs' callbacks share.
 struct State {
+    on_clock: Option<OnClock>,
     live: LiveInput,
     router: Router,
     targets: Arc<AtomicU64>,
@@ -318,6 +328,13 @@ struct State {
 
 impl State {
     fn handle(&mut self, device: &str, map: &mut StampMap, stamp_us: u64, now_ns: u64, msg: &[u8]) {
+        if is_clock(msg) {
+            let played = map.map(stamp_us, now_ns);
+            if let Some(f) = self.on_clock.as_mut() {
+                f(device, msg, played);
+            }
+            return;
+        }
         let Some((channel, m)) = parse(msg) else {
             return;
         };
@@ -404,6 +421,7 @@ impl MidiInputs {
     ) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
+                on_clock: None,
                 live,
                 router: Router::default(),
                 targets,
@@ -415,6 +433,13 @@ impl MidiInputs {
             names: Vec::new(),
             #[cfg(windows)]
             conns: Vec::new(),
+        }
+    }
+
+    /// Where MIDI clock from the inputs goes (it is not played).
+    pub fn on_clock(&self, f: OnClock) {
+        if let Ok(mut s) = self.state.lock() {
+            s.on_clock = Some(f);
         }
     }
 
@@ -451,7 +476,9 @@ impl MidiInputs {
             let Ok(mut input) = midir::MidiInput::new("Ripple Workspace") else {
                 continue;
             };
-            input.ignore(midir::Ignore::All);
+            // Clock messages come through (for following MIDI clock); SysEx and active
+            // sensing don't.
+            input.ignore(midir::Ignore::SysexAndActiveSense);
             let state = self.state.clone();
             let device = name.clone();
             let conn = input.connect(
@@ -477,6 +504,103 @@ impl MidiInputs {
     #[cfg(not(windows))]
     pub fn refresh(&mut self) -> Result<usize, String> {
         Err("native MIDI is Windows only".into())
+    }
+}
+
+/// The MIDI outputs: a grid controller's lights go to one by name, and MIDI clock to those
+/// chosen for it ([`crate::clock::MidiOut`]).
+#[derive(Default)]
+pub struct MidiOutputs {
+    names: Vec<String>,
+    /// The outputs that get MIDI clock.
+    clock: Vec<String>,
+    #[cfg(windows)]
+    conns: Vec<midir::MidiOutputConnection>,
+    /// What would have been sent where there is no MIDI (tests).
+    #[cfg(not(windows))]
+    pub log: Vec<(String, Vec<u8>)>,
+}
+
+impl MidiOutputs {
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The outputs that get MIDI clock, by name.
+    pub fn set_clock(&mut self, names: Vec<String>) {
+        self.clock = names;
+    }
+
+    /// Sends one message to the output named `device`; false if there is none.
+    pub fn send_to(&mut self, device: &str, msg: &[u8]) -> bool {
+        let Some(i) = self.names.iter().position(|n| n == device) else {
+            return false;
+        };
+        self.send_at(i, msg);
+        true
+    }
+
+    #[cfg(windows)]
+    fn send_at(&mut self, i: usize, msg: &[u8]) {
+        if let Some(c) = self.conns.get_mut(i) {
+            let _ = c.send(msg);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn send_at(&mut self, i: usize, msg: &[u8]) {
+        self.log.push((self.names[i].clone(), msg.to_vec()));
+    }
+
+    /// Opens every MIDI output, again if the list changed; how many are open.
+    #[cfg(windows)]
+    pub fn refresh(&mut self) -> Result<usize, String> {
+        let probe = midir::MidiOutput::new("Ripple Workspace").map_err(|e| e.to_string())?;
+        let ports = probe.ports();
+        let names: Vec<String> = ports
+            .iter()
+            .map(|p| probe.port_name(p).unwrap_or_default())
+            .collect();
+        if names == self.names {
+            return Ok(self.names.len());
+        }
+        self.conns.clear();
+        self.names.clear();
+        for (port, name) in ports.iter().zip(names) {
+            let Ok(out) = midir::MidiOutput::new("Ripple Workspace") else {
+                continue;
+            };
+            if let Ok(c) = out.connect(port, "Ripple Workspace") {
+                self.conns.push(c);
+                self.names.push(name);
+            }
+        }
+        Ok(self.names.len())
+    }
+
+    /// No native MIDI here: the outputs are only those given (tests).
+    #[cfg(not(windows))]
+    pub fn refresh(&mut self) -> Result<usize, String> {
+        Ok(self.names.len())
+    }
+
+    /// Outputs by name, without opening any (tests, where there is no MIDI).
+    #[cfg(not(windows))]
+    pub fn with_names(names: &[&str]) -> Self {
+        Self {
+            names: names.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+}
+
+impl crate::clock::MidiOut for MidiOutputs {
+    fn send(&mut self, msg: &[u8]) {
+        for i in 0..self.names.len() {
+            if self.clock.contains(&self.names[i]) {
+                self.send_at(i, msg);
+            }
+        }
     }
 }
 

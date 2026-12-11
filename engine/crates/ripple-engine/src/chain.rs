@@ -21,6 +21,7 @@ use crate::effects::{self, AutoFilter, Chorus, DelayFx, Effect, Multiband, Phase
 use crate::fx::{CompSettings, Compressor, Eq, EqSettings};
 use crate::inserts::{Eq8, Glue, InsertLimiter, Redux};
 use crate::midifx::{FxClock, MidiFx, MidiFxSettings};
+pub use crate::routing::SIDECHAINS;
 use crate::{dsp, Envelope, NoteEvent, Plugin, Transport};
 use std::sync::Arc;
 
@@ -43,6 +44,22 @@ pub const RACK_FLOATS: usize = MACROS + 4 * RACK_CHAINS;
 pub const UNIT_AUTOS: usize = 64;
 /// How deep racks nest (a rack in a rack's chain counts one more).
 pub const DEPTH: usize = 4;
+/// The compressor's and the gate's last number: the track sidechain it hears, `1 +` its index
+/// (below [`SIDECHAINS`]), or 0 for its own sound.
+pub const KEY_FLOAT: usize = 7;
+
+/// The sidechain a compressor's or gate's numbers name, if any.
+pub fn key_of(v: &[f32]) -> Option<usize> {
+    let k = f(v, KEY_FLOAT);
+    (k >= 1.0 && k < SIDECHAINS as f32 + 1.0).then(|| k as usize - 1)
+}
+
+impl Ctx<'_> {
+    /// What sidechain `key` hears this block.
+    pub fn key(&self, key: Option<usize>) -> Option<(&[f32], &[f32])> {
+        key.and_then(|k| self.keys.get(k).copied().flatten())
+    }
+}
 
 /// What a kind of device does with sound and notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,9 +76,9 @@ pub enum Role {
 #[derive(Clone, Copy)]
 pub struct Ctx<'a> {
     pub clock: effects::Clock,
-    /// What the compressors and gates hear when keyed by another track.
-    pub comp_key: Option<(&'a [f32], &'a [f32])>,
-    pub gate_key: Option<(&'a [f32], &'a [f32])>,
+    /// What each of the track's sidechains hears this block (`None`: no sources); a
+    /// compressor or gate names the one it hears in its number [`KEY_FLOAT`].
+    pub keys: [Option<(&'a [f32], &'a [f32])>; SIDECHAINS],
     /// Whether the limiters may look ahead this block.
     pub lookahead: bool,
 }
@@ -145,7 +162,7 @@ pub const KINDS: &[KindInfo] = &[
     KindInfo {
         code: 2,
         name: "comp",
-        floats: 7,
+        floats: 8,
         role: Role::Audio,
         make: |_| Box::<CompUnit>::default(),
     },
@@ -159,7 +176,7 @@ pub const KINDS: &[KindInfo] = &[
     KindInfo {
         code: 4,
         name: "gate",
-        floats: 7,
+        floats: 8,
         role: Role::Audio,
         make: |_| Box::<GateUnit>::default(),
     },
@@ -1165,16 +1182,18 @@ impl Unit for EqUnit {
     }
 }
 
-/// Compressor: on, threshold, ratio, attack, release, knee, makeup.
+/// Compressor: on, threshold, ratio, attack, release, knee, makeup, sidechain.
 #[derive(Default)]
 struct CompUnit {
     comp: Compressor,
     on: bool,
+    key: Option<usize>,
 }
 
 impl Unit for CompUnit {
     fn set(&mut self, v: &[f32]) {
         self.on = b(v, 0);
+        self.key = key_of(v);
         self.comp.set(&CompSettings {
             on: self.on,
             threshold_db: f(v, 1).clamp(-60.0, 0.0),
@@ -1189,7 +1208,7 @@ impl Unit for CompUnit {
         }
     }
     fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
-        self.comp.process_keyed(l, r, ctx.comp_key);
+        self.comp.process_keyed(l, r, ctx.key(self.key));
     }
     fn reduction(&self) -> f32 {
         self.comp.reduction
@@ -1220,12 +1239,13 @@ impl Unit for SatUnit {
     }
 }
 
-/// Gate: on, threshold, return, range, attack, hold, release.
+/// Gate: on, threshold, return, range, attack, hold, release, sidechain.
 #[derive(Default)]
-struct GateUnit(Gate);
+struct GateUnit(Gate, Option<usize>);
 
 impl Unit for GateUnit {
     fn set(&mut self, v: &[f32]) {
+        self.1 = key_of(v);
         self.0.set(&GateSettings {
             on: b(v, 0),
             threshold_db: f(v, 1).clamp(-80.0, 0.0),
@@ -1237,7 +1257,7 @@ impl Unit for GateUnit {
         });
     }
     fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
-        self.0.process(l, r, ctx.gate_key);
+        self.0.process(l, r, ctx.key(self.1));
     }
 }
 
@@ -1555,8 +1575,7 @@ mod tests {
     fn ctx() -> Ctx<'static> {
         Ctx {
             clock: effects::Clock::STOPPED,
-            comp_key: None,
-            gate_key: None,
+            keys: [None; SIDECHAINS],
             lookahead: false,
         }
     }

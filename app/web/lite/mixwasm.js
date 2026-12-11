@@ -34,6 +34,7 @@ export function applyTrackFx(w, lane, t) {
     w.rl_sidechain(lane, DEVICE_CODE.comp, t.sidechain.comp ?? -1, t.sidechain.compPre ? 1 : 0);
     w.rl_sidechain(lane, DEVICE_CODE.gate, t.sidechain.gate ?? -1, t.sidechain.gatePre ? 1 : 0);
   }
+  if (t.route) applyRoute(w, lane, t.route);
   // MIDI effects (core/lite.js midiFxFloats), before the instrument.
   const midifx = t.midifx || t.effects?.midifx;
   if (midifx && w.rl_track_midifx) {
@@ -44,6 +45,20 @@ export function applyTrackFx(w, lane, t) {
     const codes = t.chain.map((k) => DEVICE_CODE[k]).filter((x) => x != null);
     const [lo, hi] = packChain(codes);
     w.rl_track_chain(lane, lo, hi, codes.length);
+  }
+}
+
+// A track's routes (core/lite.js routeOf, or the `route` message): Audio From (lane, tap), MIDI
+// From and To, its crossfader side, and the sources of each of its sidechains (`keys`, at
+// `keyTaps`; its compressors and gates name theirs in their numbers). Only the parts given change.
+export function applyRoute(w, lane, r) {
+  if (!w.rl_audio_from) return;
+  if (r.from !== undefined) w.rl_audio_from(lane, r.from ?? -1, r.tap ?? 2);
+  if (r.midiFrom !== undefined) w.rl_midi_from(lane, r.midiFrom ?? -1);
+  if (r.midiTo !== undefined) w.rl_midi_to(lane, r.midiTo ?? -1);
+  if (r.side !== undefined) w.rl_crossfade(lane, r.side || 0);
+  if (Array.isArray(r.keys)) {
+    r.keys.forEach((from, k) => from.forEach((s, i) => w.rl_sidechain_source(lane, k, i, s ?? -1, r.keyTaps?.[k] ?? 2)));
   }
 }
 

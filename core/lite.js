@@ -37,8 +37,9 @@
 //                max, device?, takeover?, encoder? }]
 //                MIDI mapping (Ableton's MIDI map mode): a controller or key moves one of the
 //                page's controls. `target` names it (targetInfo: 'track:<lane>:<key>' with an
-//                automation key or mute, solo, arm; 'master:gain'; 'transport:<play | stop |
-//                record | loop | metronome>'; 'scene:<id>'; 'slot:<lane>:<scene id>'); min and
+//                automation key or mute, solo, arm; 'master:gain' | 'master:crossfader';
+//                'transport:<play | stop | record | loop | metronome | punchin | punchout | boxup |
+//                boxdown | boxleft | boxright>'; 'scene:<id>'; 'slot:<lane>:<scene id>'); min and
 //                max are where 0 and 127 put it, as positions 0..1 of its travel; device: the
 //                controller's name (null or missing: any); takeover: 'none' | 'pickup' | 'scale'
 //                (Live's takeover modes: a knob that doesn't match the control jumps it, waits
@@ -1397,7 +1398,7 @@ function normTrack(saved, lane) {
   t.devices = devicesOf(saved, { midi: !!t.instrument && !t.group, plugins: t.plugins });
   Object.assign(t, legacyOf(t.devices, saved, false));
   t.automation = migrateAutomation(t.automation, t.devices);
-  return t;
+  return syncSidechains(t);
 }
 
 function normTrackFields(saved, lane) {
@@ -1433,10 +1434,21 @@ function normTrackFields(saved, lane) {
     folded: !!saved?.folded,
     output: laneOrNull(saved?.output),
     // compPre/gatePre: it listens before the source's fader and mute (a muted ghost kick keys).
+    // compAlso/gateAlso: more tracks the same sidechain listens to, summed (up to two).
     sidechain: {
       comp: laneOrNull(saved?.sidechain?.comp), gate: laneOrNull(saved?.sidechain?.gate),
       compPre: !!saved?.sidechain?.compPre, gatePre: !!saved?.sidechain?.gatePre,
+      compAlso: alsoOf(saved?.sidechain?.compAlso), gateAlso: alsoOf(saved?.sidechain?.gateAlso),
     },
+    // Audio From: what it records and monitors in place of the audio input (another track, a
+    // return, or 'master' for resampling) and where on it (Pre FX, Post FX, Post Mixer).
+    input: inputOf(saved?.input),
+    // MIDI From: a track whose notes it plays too, while armed; MIDI To: where its notes go
+    // in place of its own instrument.
+    midiFrom: laneOrNull(saved?.midiFrom),
+    midiTo: laneOrNull(saved?.midiTo),
+    // Its side of the crossfader: null, 'A' or 'B'.
+    xfade: XFADE_SIDES.includes(saved?.xfade) ? saved.xfade : null,
     instrument: saved?.instrument ? synthOf(saved.instrument) : null,
     instrumentKind: INSTRUMENT_KINDS.includes(saved?.instrumentKind) ? saved.instrumentKind : 'synth',
     sampler: samplerOf(saved?.sampler),
@@ -1453,12 +1465,120 @@ function normTrackFields(saved, lane) {
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const laneOrNull = (v) => (Number.isInteger(v) && v >= 0 && v < MAX_TRACKS ? v : null);
 
+// ---- Routing: Audio From and To, MIDI From and To, the crossfader ----
+
+// The taps a track can be heard at, as Live names them (the engine's codes are their indices).
+export const TAPS = [['pre', 'Pre FX'], ['post', 'Post FX'], ['mixer', 'Post Mixer']];
+export const XFADE_SIDES = ['A', 'B'];
+// The master in the engine's commands (ripple_engine::MASTER_TRACK): its free chain, and as
+// an Audio From (resampling). The page names it MASTER_LANE.
+export const MASTER_TRACK = MASTER_LANE;
+const alsoOf = (v) => (Array.isArray(v) ? v.map(laneOrNull).filter((l) => l != null).slice(0, 2) : []);
+export function inputOf(x) {
+  const from = x?.from === 'master' ? 'master' : laneOrNull(x?.from) ?? (isReturnLane(x?.from) ? x.from : null);
+  return { from, tap: TAPS.some(([k]) => k === x?.tap) ? x.tap : 'mixer' };
+}
+// What the engine takes for a track's Audio From: [lane (-1 none), tap code].
+export function audioFromLane(input) {
+  if (input?.from == null) return [-1, 2];
+  const lane = input.from === 'master' ? MASTER_TRACK : input.from;
+  return [lane, Math.max(0, TAPS.findIndex(([k]) => k === input.tap))];
+}
+// Every sidechain source of a track's compressor or gate ('comp', 'gate'), first one first: the
+// track-level field, which is the first device of that kind's (what older readers know).
+export const keysOf = (t, k) => [t.sidechain?.[k], ...(t.sidechain?.[`${k}Also`] || [])].filter((l) => l != null);
+
+// ---- Sidechains: each compressor and gate device has its own ----
+
+// A device's sidechain, `sidechain: { from: [lanes], pre }` on a compressor or gate in devices[]:
+// up to KEY_SOURCES tracks, summed, heard after their faders, or before them with `pre`. The
+// track-level `sidechain` (comp, compAlso, compPre, and the gate's) is still written, from the
+// first compressor and the first gate at the top of the chain, and read into them when they
+// have none of their own (songs from before).
+export const SIDECHAIN_KINDS = ['comp', 'gate'];
+// How many tracks one sidechain hears, and how many devices of one track can be keyed
+// (ripple_engine::routing::KEY_SOURCES and SIDECHAINS).
+export const KEY_SOURCES = 3;
+export const SIDECHAINS = 4;
+export function sidechainOf(x) {
+  const from = (Array.isArray(x?.from) ? x.from : []).map(laneOrNull).filter((l, i, a) => l != null && a.indexOf(l) === i);
+  return { from: from.slice(0, KEY_SOURCES), pre: !!x?.pre };
+}
+// The compressors and gates of a track that listen to other tracks, in chain order (racks'
+// too), each with its engine sidechain (0..SIDECHAINS; the ones past that hear themselves).
+export function sidechainsOf(devices) {
+  return flatDevices(devices || []).filter((d) => SIDECHAIN_KINDS.includes(d.kind) && d.sidechain?.from?.length).slice(0, SIDECHAINS);
+}
+// Every track a track's sidechains listen to (any device's, and the track-level field's).
+export const allKeysOf = (t) => [...new Set([...keysOf(t, 'comp'), ...keysOf(t, 'gate'), ...flatDevices(t.devices || []).filter((d) => SIDECHAIN_KINDS.includes(d.kind)).flatMap((d) => d.sidechain?.from || [])])];
+// The track-level field as the first compressor's and gate's sidechain; a device without one
+// of its own takes the field's (a song from before devices had them). Changes `t` in place.
+function syncSidechains(t) {
+  const sc = t.sidechain;
+  for (const k of SIDECHAIN_KINDS) {
+    const d = t.devices.find((x) => x.kind === k);
+    if (!d) continue;
+    if (!d.sidechain) d.sidechain = sidechainOf({ from: keysOf(t, k), pre: sc[`${k}Pre`] });
+    sc[k] = d.sidechain.from[0] ?? null;
+    sc[`${k}Also`] = d.sidechain.from.slice(1);
+    sc[`${k}Pre`] = d.sidechain.pre;
+  }
+  return t;
+}
+// Changes in the track-level form ({ comp, compAlso, compPre, ... }, merged into `sc`) as changes
+// to the first compressor's and gate's sidechains.
+function legacySidechain(devices, sc, changes) {
+  let out = devices;
+  for (const k of SIDECHAIN_KINDS) {
+    if (![k, `${k}Also`, `${k}Pre`].some((f) => f in changes)) continue;
+    const i = out.findIndex((d) => d.kind === k);
+    if (i < 0) continue;
+    const next = sidechainOf({ from: [sc[k], ...(sc[`${k}Also`] || [])], pre: sc[`${k}Pre`] });
+    out = out.map((d, j) => (j === i ? { ...d, sidechain: next } : d));
+  }
+  return out;
+}
+// What holds a track's sidechain sources, for checking routes: each keyed device's sidechain,
+// and the track-level field of a kind it has no device of. { get, set(lanes) }.
+function sidechainHolders(t) {
+  const out = flatDevices(t.devices || []).filter((d) => SIDECHAIN_KINDS.includes(d.kind) && d.sidechain).map((d) => ({
+    get: () => d.sidechain.from,
+    set: (v) => { d.sidechain = { ...d.sidechain, from: v }; },
+  }));
+  for (const k of SIDECHAIN_KINDS) {
+    if ((t.devices || []).some((d) => d.kind === k)) continue;
+    out.push({
+      get: () => keysOf(t, k),
+      set: (v) => { t.sidechain[k] = v[0] ?? null; t.sidechain[`${k}Also`] = v.slice(1); },
+    });
+  }
+  return out;
+}
+
+// The engine's routing message for a track (song.js, the export): `keys` the sources of each of
+// its sidechains (SIDECHAINS × KEY_SOURCES lanes, -1 none) and `keyTaps` where each listens
+// (1 post FX, before the fader: `pre`; 2 post mixer); the devices name their sidechain in their
+// numbers (deviceFloats).
+export function routeOf(t) {
+  const [from, tap] = audioFromLane(t.input);
+  const used = sidechainsOf(t.devices);
+  const keys = Array.from({ length: SIDECHAINS }, (_, i) => Array.from({ length: KEY_SOURCES }, (_, j) => used[i]?.sidechain.from[j] ?? -1));
+  return {
+    from, tap, midiFrom: t.midiFrom ?? -1, midiTo: t.midiTo ?? -1,
+    side: t.xfade === 'A' ? 1 : t.xfade === 'B' ? 2 : 0,
+    keys, keyTaps: keys.map((_, i) => (used[i]?.sidechain.pre ? 1 : 2)),
+  };
+}
+
 // Routes that can't be: a track sending into something that isn't a group, or round in a loop,
 // goes to the master; a sidechain from itself or a track that isn't there listens to itself.
 function fixRoutes(tracks) {
+  const holders = tracks.map(sidechainHolders);
   for (const t of tracks) {
     if (t.output != null && (t.output === t.lane || !tracks[t.output]?.group)) t.output = null;
-    for (const k of ['comp', 'gate']) if (t.sidechain[k] != null && (t.sidechain[k] === t.lane || !tracks[t.sidechain[k]])) t.sidechain[k] = null;
+    for (const h of holders[t.lane]) { const v = h.get(); const ok = v.filter((l) => l !== t.lane && tracks[l]); if (ok.length !== v.length) h.set(ok); }
+    if (t.input && Number.isInteger(t.input.from) && (t.input.from === t.lane || (!isReturnLane(t.input.from) && !tracks[t.input.from]))) t.input = { ...t.input, from: null };
+    for (const k of ['midiFrom', 'midiTo']) if (t[k] != null && (t[k] === t.lane || !tracks[t[k]])) t[k] = null;
   }
   for (const t of tracks) {
     const seen = new Set([t.lane]);
@@ -1470,28 +1590,45 @@ function fixRoutes(tracks) {
   // A sidechain that would loop (it listens to a track that plays after it) is let go, and only
   // that one: with every sidechain off, each is put back in turn and kept if it makes no loop.
   if (routesLoop(tracks)) {
-    const wanted = tracks.map((t) => ({ ...t.sidechain }));
-    for (const t of tracks) t.sidechain = { ...t.sidechain, comp: null, gate: null };
+    const wanted = holders.map((hs) => hs.map((h) => h.get()));
+    const wantedIn = tracks.map((t) => ({ input: t.input, midiFrom: t.midiFrom, midiTo: t.midiTo }));
+    for (const t of tracks) {
+      for (const h of holders[t.lane]) h.set([]);
+      if (t.input) t.input = { ...t.input, from: null };
+      t.midiFrom = t.midiTo = null;
+    }
     tracks.forEach((t, i) => {
-      for (const k of ['comp', 'gate']) {
-        if (wanted[i][k] == null) continue;
-        t.sidechain[k] = wanted[i][k];
-        if (routesLoop(tracks)) t.sidechain[k] = null;
+      holders[i].forEach((h, j) => {
+        for (const l of wanted[i][j]) {
+          h.set([...h.get(), l]);
+          if (routesLoop(tracks)) h.set(h.get().slice(0, -1));
+        }
+      });
+      if (wantedIn[i].input) {
+        t.input = wantedIn[i].input;
+        if (routesLoop(tracks)) t.input = { ...t.input, from: null };
+      }
+      for (const k of ['midiFrom', 'midiTo']) {
+        t[k] = wantedIn[i][k] ?? null;
+        if (routesLoop(tracks)) t[k] = null;
       }
     });
   }
+  for (const t of tracks) syncSidechains(t);
   return tracks;
 }
 
 // Whether the tracks' routes make a loop the engine would refuse: a track has to play after its
-// group's tracks and after the tracks its sidechains listen to.
+// group's tracks, the tracks its sidechains listen to, the track its Audio From hears (a
+// return or the master is heard a block late, so never loops), and the tracks it gets MIDI from.
 export function routesLoop(tracks) {
   const n = tracks.length;
-  const after = (t) => [t.sidechain?.comp, t.sidechain?.gate].filter((k) => k != null);
+  const after = (t) => [...allKeysOf(t), Number.isInteger(t.input?.from) && !isReturnLane(t.input.from) ? t.input.from : null, t.midiFrom].filter((k) => k != null);
   const indeg = new Array(n).fill(0);
   const edges = Array.from({ length: n }, () => []); // from → to: from runs first
   for (const t of tracks) {
     if (t.output != null && t.output < n) { edges[t.lane].push(t.output); indeg[t.output]++; }
+    if (t.midiTo != null && t.midiTo < n) { edges[t.lane].push(t.midiTo); indeg[t.midiTo]++; }
     for (const k of after(t)) if (k < n) { edges[k].push(t.lane); indeg[t.lane]++; }
   }
   const queue = indeg.flatMap((d, i) => (d === 0 ? [i] : []));
@@ -1502,7 +1639,7 @@ export function routesLoop(tracks) {
 // Whether a track could take these route changes ({ output } or { sidechain: { comp } }) without
 // a loop.
 export function canRoute(tracks, lane, changes) {
-  const next = tracks.map((t) => (t.lane === lane ? { ...t, ...changes, sidechain: { ...t.sidechain, ...changes.sidechain } } : t));
+  const next = tracks.map((t) => (t.lane === lane ? { ...t, ...changes, sidechain: { ...t.sidechain, ...changes.sidechain }, input: { ...t.input, ...changes.input } } : t));
   return !routesLoop(next);
 }
 
@@ -1552,12 +1689,14 @@ export function setTrack(world, roomId, lane, changes) {
   if (changes.sampler) merged.sampler = { ...now.sampler, ...changes.sampler, amp: { ...now.sampler.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.sampler.filterAmp, ...(changes.sampler.filterAmp || {}) } };
   if (changes.wavetable) merged.wavetable = { ...now.wavetable, ...changes.wavetable };
   if (changes.sidechain) merged.sidechain = { ...now.sidechain, ...changes.sidechain };
+  if (changes.input) merged.input = { ...now.input, ...changes.input };
   for (const d of MIDI_FX) if (changes[d.key]) merged[d.key] = { ...now[d.key], ...changes[d.key] };
   merged.devices = changes.devices || legacyChanges(now, changes, merged, false);
+  if (changes.sidechain && !changes.devices) merged.devices = legacySidechain(merged.devices, merged.sidechain, changes.sidechain);
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'plugins', 'automation', 'takeLanes', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'plugins', 'automation', 'takeLanes', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -1577,6 +1716,10 @@ function shiftLanes(world, roomId, at, by) {
     const n = { ...t, lane: move(t.lane) };
     if ('output' in t) n.output = move(t.output);
     if (t.sidechain) n.sidechain = { ...t.sidechain, comp: move(t.sidechain.comp), gate: move(t.sidechain.gate) };
+    for (const k of ['compAlso', 'gateAlso']) if (Array.isArray(t.sidechain?.[k])) n.sidechain[k] = t.sidechain[k].map(move);
+    if (Number.isInteger(t.input?.from) && !isReturnLane(t.input.from)) n.input = { ...t.input, from: move(t.input.from) };
+    for (const k of ['midiFrom', 'midiTo']) if (k in t) n[k] = move(t[k]);
+    if (Array.isArray(t.devices)) n.devices = mapDevices(t.devices, (d) => (Array.isArray(d.sidechain?.from) ? { ...d, sidechain: { ...d.sidechain, from: d.sidechain.from.map(move) } } : d));
     return n;
   });
   updateRoom(world, roomId, { tracks, ...(midi ? { midi } : {}) });
@@ -1630,6 +1773,12 @@ export function ungroup(world, roomId, lane) {
   if (!g?.group) return false;
   for (const t of tracks) if (t.output === lane) setTrack(world, roomId, t.lane, { output: g.output });
   for (const t of tracks) for (const k of ['comp', 'gate']) if (t.sidechain[k] === lane) setTrack(world, roomId, t.lane, { sidechain: { [k]: null } });
+  for (const t of tracks) for (const k of ['compAlso', 'gateAlso']) if (t.sidechain[k].includes(lane)) setTrack(world, roomId, t.lane, { sidechain: { [k]: t.sidechain[k].filter((l) => l !== lane) } });
+  for (const t of tracks) if (t.input.from === lane) setTrack(world, roomId, t.lane, { input: { from: null } });
+  for (const t of tracksOf(world, roomId)) {
+    if (!sidechainsOf(t.devices).some((d) => d.sidechain.from.includes(lane))) continue;
+    setTrack(world, roomId, t.lane, { devices: mapDevices(t.devices, (d) => (d.sidechain?.from?.includes(lane) ? { ...d, sidechain: { ...d.sidechain, from: d.sidechain.from.filter((l) => l !== lane) } } : d)) });
+  }
   const room = roomOf(world, roomId);
   updateRoom(world, roomId, { tracks: (room.tracks || []).filter((t) => t?.lane !== lane) });
   shiftLanes(world, roomId, lane + 1, -1);
@@ -1913,7 +2062,20 @@ export function loopOf(room) {
   const l = room?.loop || {};
   const start = Math.max(0, num(l.start, 0));
   const end = Math.max(start, num(l.end, start));
-  return { start, end, on: !!l.on && end > start };
+  // Punch-in and punch-out: arrangement recording keeps only what falls after the loop's
+  // start and before its end (each on its own), as Live's punch switches.
+  return { start, end, on: !!l.on && end > start, ...(l.punchIn ? { punchIn: true } : {}), ...(l.punchOut ? { punchOut: true } : {}) };
+}
+
+// Notes (song seconds, { t, d }) inside the punch locators [in, out): those starting before
+// punch-in or at or after punch-out go; one held past punch-out ends there.
+export function punchNotes(notes, [pin, pout]) {
+  return notes.filter((n) => n.t >= pin && n.t < pout).map((n) => (n.t + n.d > pout ? { ...n, d: pout - n.t } : n));
+}
+
+// The punch locators as the engine takes them (frames at `rate`; -1 off).
+export function punchFrames(loop, rate) {
+  return [loop.punchIn ? Math.round(loop.start * rate) : -1, loop.punchOut && loop.end > loop.start ? Math.round(loop.end * rate) : -1];
 }
 
 export function setLoop(world, roomId, changes) {
@@ -1922,7 +2084,8 @@ export function setLoop(world, roomId, changes) {
   const next = { ...loopOf(room), ...changes };
   const start = ms(Math.max(0, num(next.start, 0)));
   const end = ms(Math.max(start, num(next.end, start)));
-  updateRoom(world, roomId, { loop: { start, end, on: !!next.on && end > start } });
+  const punch = { ...(next.punchIn ? { punchIn: true } : {}), ...(next.punchOut ? { punchOut: true } : {}) };
+  updateRoom(world, roomId, { loop: { start, end, on: !!next.on && end > start, ...punch } });
   return loopOf(roomOf(world, roomId));
 }
 
@@ -1954,6 +2117,8 @@ export const masterOf = (room) => {
     // What a track has that the master doesn't, so code for tracks can take it.
     pan: 0, sends: [], sendsPre: [],
     automation: masterAutomationOf(m.automation, devices),
+    // The crossfader: -1 all A, 0 the middle, 1 all B.
+    crossfader: clamp(num(m.crossfader, 0), -1, 1),
   };
 };
 // The master's automation: its fader and its devices' parameters. Keys saved before devices[]
@@ -1979,6 +2144,7 @@ export function setMaster(world, roomId, changes) {
   if (changes.eq) next.eq = eqOf({ ...now.eq, ...changes.eq });
   if (changes.comp) next.comp = compOf({ ...now.comp, ...changes.comp });
   if (changes.limiter) next.limiter = limiterOf({ ...now.limiter, ...changes.limiter });
+  if (changes.crossfader != null) next.crossfader = clamp(num(changes.crossfader, 0), -1, 1);
   // The fixed chain's settings land on the first device of each kind.
   let devices = changes.devices ? chainFix(listOf(changes.devices, false, new Set())) : now.devices;
   for (const k of ['eq', 'comp', 'limiter']) {
@@ -2037,15 +2203,19 @@ function normReturnFields(x, i) {
     autoFilter: autoFilterOf(x?.autoFilter), chorus: chorusOf(x?.chorus), phaser: phaserOf(x?.phaser), multiband: multibandOf(x?.multiband),
     glue: glueOf(x?.glue), limiter: trackLimiterOf(x?.limiter), eq8: eq8Of(x?.eq8), redux: reduxOf(x?.redux),
     chain, plugins: pluginsOf(x?.plugins), automation: automationOf(x?.automation),
+    // Its side of the crossfader (kept only once set).
+    xfade: XFADE_SIDES.includes(x?.xfade) ? x.xfade : null,
     // What a track has that a return doesn't, so code for tracks can take either.
-    output: null, sidechain: { comp: null, gate: null, compPre: false, gatePre: false }, instrument: null, group: false,
+    output: null, sidechain: { comp: null, gate: null, compPre: false, gatePre: false, compAlso: [], gateAlso: [] }, instrument: null, group: false,
+    input: { from: null, tap: 'mixer' }, midiFrom: null, midiTo: null,
   };
 }
 
 // What a return keeps in the song: everything it is, but what is worked out from its place.
 // The devices that came after returns are kept only once changed.
 function storedReturn(r) {
-  const { index, key, lane, ret, automation, output, sidechain, instrument, group, ...rest } = r;
+  const { index, key, lane, ret, automation, output, sidechain, instrument, group, input, midiFrom, midiTo, ...rest } = r;
+  if (rest.xfade == null) delete rest.xfade;
   for (const k of ['autoFilter', 'chorus', 'phaser', 'multiband', 'glue', 'limiter', 'eq8', 'redux']) if (same(rest[k], DEVICE_SETTINGS[k](null))) delete rest[k];
   // Automation only once there is some, so songs without it are saved as before.
   if (Object.keys(automation || {}).length) rest.automation = automation;
@@ -2490,7 +2660,7 @@ export function mergeLanes(cc, add) {
 // ---- MIDI mapping (Ableton's MIDI map mode) ----
 
 const MAP_MAX = 512;
-const TRANSPORT = { play: 'Play', stop: 'Stop', record: 'Record', loop: 'Loop', metronome: 'Metronome' };
+const TRANSPORT = { play: 'Play', stop: 'Stop', record: 'Record', loop: 'Loop', metronome: 'Metronome', punchin: 'Punch-In', punchout: 'Punch-Out', boxup: 'Session box up', boxdown: 'Session box down', boxleft: 'Session box left', boxright: 'Session box right' };
 const BUTTON_KEYS = new Set(['mute', 'solo', 'arm']);
 
 export const TAKEOVERS = { none: 'None', pickup: 'Pick-up', scale: 'Value scaling' };
@@ -2523,7 +2693,7 @@ export function midiMapOf(room) {
 // null when it names nothing.
 export function targetKind(target) {
   const p = String(target).split(':');
-  if (p[0] === 'master') return p[1] === 'gain' ? 'continuous' : null;
+  if (p[0] === 'master') return p[1] === 'gain' || p[1] === 'crossfader' ? 'continuous' : null;
   if (p[0] === 'transport') return TRANSPORT[p[1]] ? 'button' : null;
   if (p[0] === 'scene') return p[1] ? 'button' : null;
   if (p[0] === 'slot') return Number.isInteger(Number(p[1])) && p[2] ? 'button' : null;
@@ -2546,7 +2716,7 @@ export function targetParts(target) {
   if (p[0] === 'slot') return { kind, lane: Number(p[1]), scene: p.slice(2).join(':') };
   if (p[0] === 'scene') return { kind, scene: p.slice(1).join(':') };
   if (p[0] === 'transport') return { kind, action: p[1] };
-  return { kind, master: true };
+  return { kind, master: true, key: p[1] };
 }
 
 // What a target is called: "2 Bass: Volume", "Master: Volume", "Transport: Play", "Scene 3".
@@ -2558,7 +2728,7 @@ export function targetName(target, room) {
     if (isReturnLane(lane)) return `Return ${RETURN_KEYS[lane - RETURN_LANE]}`;
     return `${lane + 1} ${tracks[lane]?.name || ''}`.trim();
   };
-  if (t.master) return 'Master: Volume';
+  if (t.master) return t.key === 'crossfader' ? 'Crossfader' : 'Master: Volume';
   if (t.action) return `Transport: ${TRANSPORT[t.action]}`;
   const scenes = sessionOf(room).scenes;
   const sceneName = (id) => { const i = scenes.findIndex((s) => s.id === id); return i < 0 ? 'Scene' : scenes[i].name || `Scene ${i + 1}`; };
@@ -3418,9 +3588,11 @@ const RACK_DEPTH = 3;
 
 export const DEVICE_KINDS = {
   eq: { code: 1, name: 'EQ', role: 'audio', settings: (x) => eqOf(x), layout: ['on', 'cut', 'lowFreq', 'low', 'midFreq', 'mid', 'midQ', 'highFreq', 'high'] },
-  comp: { code: 2, name: 'Compressor', role: 'audio', settings: (x) => compOf(x), layout: ['on', 'threshold', 'ratio', 'attack', 'release', 'knee', 'makeup'] },
+  // A compressor's and a gate's last number is the track sidechain it hears (1 + its index in
+  // sidechainsOf), 0 for its own sound.
+  comp: { code: 2, name: 'Compressor', role: 'audio', settings: (x) => compOf(x), layout: ['on', 'threshold', 'ratio', 'attack', 'release', 'knee', 'makeup'], floats: (x, ctx, v) => [...v, ctx?.key ?? 0] },
   saturator: { code: 3, name: 'Saturator', role: 'audio', settings: (x) => saturatorOf(x), layout: ['on', ['curve', CURVES], 'drive', 'tone', 'mix', 'output', 'oversample'] },
-  gate: { code: 4, name: 'Gate', role: 'audio', settings: (x) => gateOf(x), layout: ['on', 'threshold', 'return', 'range', 'attack', 'hold', 'release'] },
+  gate: { code: 4, name: 'Gate', role: 'audio', settings: (x) => gateOf(x), layout: ['on', 'threshold', 'return', 'range', 'attack', 'hold', 'release'], floats: (x, ctx, v) => [...v, ctx?.key ?? 0] },
   utility: { code: 5, name: 'Utility', role: 'audio', settings: (x) => utilityOf(x), layout: ['on', 'gain', 'width', 'bassMono', 'mono', 'invertLeft', 'invertRight', 'dc'] },
   reverb: { code: 6, name: 'Reverb', role: 'audio', settings: (x, wet) => reverbOf(x, wet), layout: ['on', 'size', 'damp', 'width', 'predelay', 'mix'] },
   delay: {
@@ -3546,7 +3718,9 @@ export function deviceOf(d, wet = false, ids = new Set(), depth = 0) {
     return { id: d.id, kind: 'rack', on: d.on !== false, name: nameOf(d.name) || 'Audio Effect Rack', chains, macros: Array.from({ length: MACROS }, (_, i) => macroOf(Array.isArray(d.macros) ? d.macros[i] : null, i)) };
   }
   const s = k.settings(d, wet);
-  return { id: d.id, kind: d.kind, ...s, on: d.on == null ? s.on : !!d.on };
+  const out = { id: d.id, kind: d.kind, ...s, on: d.on == null ? s.on : !!d.on };
+  if (SIDECHAIN_KINDS.includes(d.kind) && d.sidechain && typeof d.sidechain === 'object') out.sidechain = sidechainOf(d.sidechain);
+  return out;
 }
 function listOf(list, wet, ids, depth = 0) {
   return (Array.isArray(list) ? list : []).map((d) => deviceOf(d, wet, ids, depth)).filter(Boolean);
@@ -3691,7 +3865,7 @@ export function insertDevice(world, roomId, lane, kind, { index, into, settings,
   const fresh = kind === 'rack' && settings?.chains ? copyDevice({ ...settings, id, kind: 'rack', chains: settings.chains.map((c) => ({ ...c, devices: c.devices || [] })) }, [...t.devices, { id, kind: 'plugin' }]) : null;
   const base = kind === 'rack'
     ? { ...settings, id, kind, on: true, chains: fresh?.chains || [{ name: 'Chain 1' }], macros: fresh?.macros ?? settings?.macros }
-    : { ...k.settings(settings || null, !!t.ret), ...(settings || {}), id, kind, on: true };
+    : { ...k.settings(settings || null, !!t.ret), ...(settings || {}), id, kind, on: true, ...(SIDECHAIN_KINDS.includes(kind) && !t.ret && !t.master ? { sidechain: { from: [], pre: false } } : {}) };
   const d = deviceOf(base, !!t.ret, allIds(t.devices));
   if (!d) return null;
   const devices = withList(t.devices, into?.rack ?? null, into?.chain ?? 0, (l) => {
@@ -3882,7 +4056,8 @@ export function devicesMessage(devices, slots, ctx = {}) {
   slots.keep(flat.map((d) => d.id));
   const entry = (d) => (d.kind === 'plugin' ? (d.on ? INSERT_BASE + d.slot : null) : slots.slot(d.id));
   const order = (l) => l.map(entry).filter((x) => x != null);
-  const units = flat.map((d) => ({ slot: slots.slot(d.id), code: DEVICE_KINDS[d.kind].code, on: !!d.on, floats: deviceFloats(d, { ...ctx, automated: ctx.automated?.get(d.id) }) }));
+  const keyed = ctx.sidechains === false ? [] : sidechainsOf(devices).map((d) => d.id);
+  const units = flat.map((d) => ({ slot: slots.slot(d.id), code: DEVICE_KINDS[d.kind].code, on: !!d.on, floats: deviceFloats(d, { ...ctx, automated: ctx.automated?.get(d.id), key: keyed.indexOf(d.id) + 1 }) }));
   const racks = flat.filter((d) => d.kind === 'rack').map((r) => ({
     slot: slots.slot(r.id),
     chains: r.chains.map((c) => order(c.devices)),

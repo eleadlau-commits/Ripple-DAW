@@ -1,0 +1,1116 @@
+//! Ableton Link for the desktop app: tempo and start/stop shared with the other Link apps on
+//! the network (Live, Bitwig, phone apps), as Live's Link button does.
+//!
+//! Written for Ripple from the clean-room wire specification "link-wire-spec" by structuresound
+//! (<https://github.com/structuresound/link-wire-spec>, spec text CC-BY-4.0; not affiliated with
+//! Ableton), chapters 0 (encoding), 1 (discovery) and 2 (clock sync), and F. Goltz, "Ableton
+//! Link: A technology to synchronize music software", Linux Audio Conference 2018. No code
+//! from Ableton's Link library (GPL) or any other implementation was used. See THIRD_PARTY.md.
+//!
+//! What it does: one IPv4 gateway on the default interface; discovery (Alive, Response, ByeBye
+//! on 224.76.78.75:20808); the measurement responder and initiator (ping/pong, median of the
+//! offsets); session election and merging (the older session wins); timelines by beat origin;
+//! start/stop by timestamp; founding a fresh session when the last peer goes. What it leaves
+//! out: IPv6 gateways, several interfaces, LinkAudio, and phase: tempo and start/stop follow
+//! the session, the beat grid's phase does not (the transport starts where it is).
+//!
+//! The protocol's state is [`Core`], driven with explicit times and returning the datagrams to
+//! send, so the tests run two peers without a network. [`Link`] runs it on a thread.
+
+use ripple_engine::Status;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const GROUP: Ipv4Addr = Ipv4Addr::new(224, 76, 78, 75);
+pub const PORT: u16 = 20808;
+const DISCOVERY_MAGIC: &[u8; 8] = b"_asdp_v\x01";
+const MEASURE_MAGIC: &[u8; 8] = b"_link_v\x01";
+const ALIVE: u8 = 1;
+const RESPONSE: u8 = 2;
+const BYEBYE: u8 = 3;
+const PING: u8 = 1;
+const PONG: u8 = 2;
+const TTL: u8 = 5;
+const MAX_MESSAGE: usize = 512;
+
+const TMLN: u32 = u32::from_be_bytes(*b"tmln");
+const SESS: u32 = u32::from_be_bytes(*b"sess");
+const STST: u32 = u32::from_be_bytes(*b"stst");
+const MEP4: u32 = u32::from_be_bytes(*b"mep4");
+const HT: u32 = u32::from_be_bytes(*b"__ht");
+const GT: u32 = u32::from_be_bytes(*b"__gt");
+const PGT: u32 = u32::from_be_bytes(*b"_pgt");
+
+/// Microseconds.
+const ALIVE_PERIOD: i64 = 250_000;
+const ALIVE_SOONEST: i64 = 50_000;
+const RETRY: i64 = 50_000;
+const RETRIES: u32 = 5;
+const SAMPLES: usize = 100;
+const REMEASURE: i64 = 30_000_000;
+const EPSILON: i64 = 500_000;
+
+pub type Id = [u8; 8];
+
+/// A fresh random NodeId (std's hasher keys are random per process; the time mixes in more).
+pub fn random_id() -> Id {
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    h.write_u32(std::process::id());
+    h.finish().to_be_bytes()
+}
+
+/// µs per beat from bpm, clamped to Link's 20 to 999 bpm.
+pub fn micros_per_beat(bpm: f64) -> i64 {
+    (60e6 / bpm.clamp(20.0, 999.0)).round() as i64
+}
+
+/// bpm from µs per beat, clamped again (the µs encoding is lossy at the ends).
+pub fn bpm_of(micros_per_beat: i64) -> f64 {
+    (60e6 / micros_per_beat.max(1) as f64).clamp(20.0, 999.0)
+}
+
+/// A session's timeline: beats against ghost time (µs per beat, µbeats, ghost µs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeline {
+    pub tempo: i64,
+    pub beat_origin: i64,
+    pub time_origin: i64,
+}
+
+impl Timeline {
+    pub fn new(bpm: f64) -> Self {
+        Self {
+            tempo: micros_per_beat(bpm),
+            beat_origin: 0,
+            time_origin: 0,
+        }
+    }
+    /// µbeats at ghost time g (rounded to nearest).
+    pub fn beats(&self, g: i64) -> i64 {
+        let d = (g - self.time_origin) as i128 * 1_000_000;
+        self.beat_origin + div_round(d, self.tempo.max(1) as i128) as i64
+    }
+    /// Ghost time of µbeat b.
+    pub fn ghost(&self, b: i64) -> i64 {
+        let d = (b - self.beat_origin) as i128 * self.tempo as i128;
+        self.time_origin + div_round(d, 1_000_000) as i64
+    }
+    /// The timeline after a tempo change at ghost time g: the beat stays where it is, and the
+    /// beat origin grows (it is the timeline's priority).
+    pub fn with_tempo(&self, bpm: f64, g: i64) -> Self {
+        let b = self.beats(g).max(self.beat_origin + 1);
+        Self {
+            tempo: micros_per_beat(bpm),
+            beat_origin: b,
+            time_origin: self.ghost(b),
+        }
+    }
+    fn encode(&self, out: &mut Vec<u8>) {
+        for v in [self.tempo, self.beat_origin, self.time_origin] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    fn decode(v: &[u8]) -> Option<Self> {
+        (v.len() == 24).then(|| Self {
+            tempo: micros_per_beat(bpm_of(i64_at(v, 0))),
+            beat_origin: i64_at(v, 8),
+            time_origin: i64_at(v, 16),
+        })
+    }
+}
+
+fn div_round(n: i128, d: i128) -> i128 {
+    let q = n / d;
+    let r = n % d;
+    if 2 * r.abs() >= d.abs() {
+        q + n.signum() * d.signum()
+    } else {
+        q
+    }
+}
+
+fn i64_at(v: &[u8], at: usize) -> i64 {
+    i64::from_be_bytes(v[at..at + 8].try_into().unwrap())
+}
+
+/// The session's start/stop state: playing, at µbeat, at ghost time (the user's action).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartStop {
+    pub playing: bool,
+    pub beats: i64,
+    pub timestamp: i64,
+}
+
+impl StartStop {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(self.playing as u8);
+        out.extend_from_slice(&self.beats.to_be_bytes());
+        out.extend_from_slice(&self.timestamp.to_be_bytes());
+    }
+    fn decode(v: &[u8]) -> Option<Self> {
+        (v.len() == 17).then(|| Self {
+            playing: v[0] != 0,
+            beats: i64_at(v, 1),
+            timestamp: i64_at(v, 9),
+        })
+    }
+}
+
+/// What a peer tells the others about itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerState {
+    pub timeline: Timeline,
+    pub session: Id,
+    pub start_stop: StartStop,
+    pub endpoint: Option<SocketAddrV4>,
+}
+
+fn entry(out: &mut Vec<u8>, key: u32, value: impl FnOnce(&mut Vec<u8>)) {
+    let at = out.len();
+    out.extend_from_slice(&key.to_be_bytes());
+    out.extend_from_slice(&[0; 4]);
+    value(out);
+    let size = (out.len() - at - 8) as u32;
+    out[at + 4..at + 8].copy_from_slice(&size.to_be_bytes());
+}
+
+/// A payload container's entries (key, value); None if one runs past the end.
+pub fn entries(mut p: &[u8]) -> Option<Vec<(u32, &[u8])>> {
+    let mut out = Vec::new();
+    while !p.is_empty() {
+        if p.len() < 8 {
+            return None;
+        }
+        let key = u32::from_be_bytes(p[0..4].try_into().unwrap());
+        let size = u32::from_be_bytes(p[4..8].try_into().unwrap()) as usize;
+        let value = p.get(8..8 + size)?;
+        out.push((key, value));
+        p = &p[8 + size..];
+    }
+    Some(out)
+}
+
+/// A discovery datagram: Alive or Response with the state, or ByeBye.
+pub fn discovery(kind: u8, node: Id, state: Option<&PeerState>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(DISCOVERY_MAGIC);
+    out.push(kind);
+    out.push(if kind == BYEBYE { 0 } else { TTL });
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&node);
+    if let Some(s) = state {
+        entry(&mut out, TMLN, |o| s.timeline.encode(o));
+        entry(&mut out, SESS, |o| o.extend_from_slice(&s.session));
+        entry(&mut out, STST, |o| s.start_stop.encode(o));
+        if let Some(e) = s.endpoint {
+            entry(&mut out, MEP4, |o| {
+                o.extend_from_slice(&e.ip().octets());
+                o.extend_from_slice(&e.port().to_be_bytes());
+            });
+        }
+    }
+    out
+}
+
+/// A discovery datagram read: (kind, ttl seconds, sender, state for Alive and Response).
+pub fn read_discovery(d: &[u8]) -> Option<(u8, u8, Id, Option<PeerState>)> {
+    if d.len() < 20 || &d[0..8] != DISCOVERY_MAGIC || d[10..12] != [0, 0] {
+        return None;
+    }
+    let (kind, ttl) = (d[8], d[9]);
+    let node: Id = d[12..20].try_into().unwrap();
+    if kind == BYEBYE {
+        return Some((kind, ttl, node, None));
+    }
+    if kind != ALIVE && kind != RESPONSE {
+        return None;
+    }
+    let mut s = PeerState {
+        timeline: Timeline::new(120.0),
+        session: [0; 8],
+        start_stop: StartStop::default(),
+        endpoint: None,
+    };
+    for (key, v) in entries(&d[20..])? {
+        match key {
+            TMLN => s.timeline = Timeline::decode(v)?,
+            SESS => s.session = v.try_into().ok()?,
+            STST => s.start_stop = StartStop::decode(v)?,
+            MEP4 if v.len() == 6 => {
+                let ip = Ipv4Addr::new(v[0], v[1], v[2], v[3]);
+                s.endpoint = Some(SocketAddrV4::new(ip, u16::from_be_bytes([v[4], v[5]])));
+            }
+            MEP4 => return None,
+            _ => {}
+        }
+    }
+    Some((kind, ttl, node, Some(s)))
+}
+
+/// A ping: host time now, and the last pong's ghost time once there was one.
+pub fn ping(ht: i64, pgt: Option<i64>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(41);
+    out.extend_from_slice(MEASURE_MAGIC);
+    out.push(PING);
+    entry(&mut out, HT, |o| o.extend_from_slice(&ht.to_be_bytes()));
+    if let Some(p) = pgt {
+        entry(&mut out, PGT, |o| o.extend_from_slice(&p.to_be_bytes()));
+    }
+    out
+}
+
+/// The answer to a ping (its payload, at most 32 bytes, echoed after ours); None otherwise.
+pub fn pong(d: &[u8], session: Id, gt: i64) -> Option<Vec<u8>> {
+    if d.len() < 9 || &d[0..8] != MEASURE_MAGIC || d[8] != PING || d.len() - 9 > 32 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(73);
+    out.extend_from_slice(MEASURE_MAGIC);
+    out.push(PONG);
+    entry(&mut out, SESS, |o| o.extend_from_slice(&session));
+    entry(&mut out, GT, |o| o.extend_from_slice(&gt.to_be_bytes()));
+    out.extend_from_slice(&d[9..]);
+    Some(out)
+}
+
+/// A pong read: (session, ghost time, echoed host time, echoed previous ghost time).
+pub fn read_pong(d: &[u8]) -> Option<(Id, i64, i64, i64)> {
+    if d.len() < 9 || &d[0..8] != MEASURE_MAGIC || d[8] != PONG {
+        return None;
+    }
+    let (mut sess, mut gt, mut ht, mut pgt) = (None, 0, 0, 0);
+    for (key, v) in entries(&d[9..])? {
+        let n = || v.try_into().ok().map(i64::from_be_bytes);
+        match key {
+            SESS => sess = Some(v.try_into().ok()?),
+            GT => gt = n()?,
+            HT => ht = n()?,
+            PGT => pgt = n()?,
+            _ => {}
+        }
+    }
+    Some((sess?, gt, ht, pgt))
+}
+
+/// The offset samples (ghost minus host, µs) one pong gives, received at host time `now`.
+pub fn samples(now: i64, gt: i64, pht: i64, pgt: i64, out: &mut Vec<f64>) {
+    if gt != 0 && pht != 0 {
+        out.push(gt as f64 - (now + pht) as f64 / 2.0);
+        if pgt != 0 {
+            out.push((gt + pgt) as f64 / 2.0 - pht as f64);
+        }
+    }
+}
+
+pub fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n == 0 {
+        0.0
+    } else if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// Whether to leave our session for one measured at `g_new` (our ghost time now is `g_cur`):
+/// the older session (greater ghost time) wins; the lesser id breaks a near tie.
+pub fn should_join(g_new: i64, g_cur: i64, new: Id, cur: Id) -> bool {
+    let d = g_new - g_cur;
+    d > EPSILON || (d.abs() < EPSILON && new < cur)
+}
+
+/// Where a datagram goes: multicast, or unicast from the discovery or measurement socket.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Out {
+    Multicast(Vec<u8>),
+    Discovery(SocketAddr, Vec<u8>),
+    Measure(SocketAddr, Vec<u8>),
+}
+
+/// For the page: the session's tempo or start/stop moved.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Tempo(f64),
+    Playing(bool),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Peer {
+    state: PeerState,
+    until: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Purpose {
+    Join,
+    Remeasure,
+}
+
+struct Measurement {
+    session: Id,
+    purpose: Purpose,
+    samples: Vec<f64>,
+    retries: u32,
+    target: SocketAddr,
+    deadline: i64,
+}
+
+/// One Link peer's state. Times are this host's µs; ghost = host + `intercept`.
+pub struct Core {
+    pub node: Id,
+    pub session: Id,
+    intercept: i64,
+    pub timeline: Timeline,
+    pub start_stop: StartStop,
+    endpoint: Option<SocketAddrV4>,
+    peers: HashMap<Id, Peer>,
+    /// Foreign sessions measured or being measured: their ghost offset once known.
+    known: HashMap<Id, Option<i64>>,
+    measuring: Option<Measurement>,
+    last_alive: i64,
+    changed: bool,
+    remeasure_at: i64,
+    pub events: Vec<Event>,
+}
+
+impl Core {
+    /// A fresh session founded now at this tempo, measured at `endpoint`.
+    pub fn new(node: Id, bpm: f64, now: i64, endpoint: Option<SocketAddrV4>) -> Self {
+        Self {
+            node,
+            session: node,
+            intercept: -now,
+            timeline: Timeline::new(bpm),
+            start_stop: StartStop::default(),
+            endpoint,
+            peers: HashMap::new(),
+            known: HashMap::new(),
+            measuring: None,
+            last_alive: i64::MIN / 2,
+            changed: true,
+            remeasure_at: i64::MAX,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn ghost(&self, now: i64) -> i64 {
+        now + self.intercept
+    }
+    pub fn bpm(&self) -> f64 {
+        bpm_of(self.timeline.tempo)
+    }
+    /// Other peers in our session.
+    pub fn peers(&self) -> usize {
+        self.peers
+            .values()
+            .filter(|p| p.state.session == self.session)
+            .count()
+    }
+    fn state(&self) -> PeerState {
+        PeerState {
+            timeline: self.timeline,
+            session: self.session,
+            start_stop: self.start_stop,
+            endpoint: self.endpoint,
+        }
+    }
+    pub fn bye(&self) -> Vec<u8> {
+        discovery(BYEBYE, self.node, None)
+    }
+
+    /// The app's tempo changed.
+    pub fn set_tempo(&mut self, bpm: f64, now: i64) {
+        if micros_per_beat(bpm) != self.timeline.tempo {
+            self.timeline = self.timeline.with_tempo(bpm, self.ghost(now));
+            self.changed = true;
+        }
+    }
+    /// The app's transport started or stopped.
+    pub fn set_playing(&mut self, playing: bool, now: i64) {
+        let g = self.ghost(now);
+        self.start_stop = StartStop {
+            playing,
+            beats: self.timeline.beats(g),
+            timestamp: g.max(self.start_stop.timestamp + 1),
+        };
+        self.changed = true;
+    }
+
+    /// A datagram on the discovery sockets (multicast or our unicast replies).
+    pub fn discovery(&mut self, from: SocketAddr, d: &[u8], now: i64, out: &mut Vec<Out>) {
+        let Some((kind, ttl, node, state)) = read_discovery(d) else {
+            return;
+        };
+        if node == self.node {
+            return;
+        }
+        if kind == ALIVE {
+            out.push(Out::Discovery(
+                from,
+                discovery(RESPONSE, self.node, Some(&self.state())),
+            ));
+        }
+        match state {
+            None => self.lose(node, now),
+            Some(state) => {
+                let until = now + ttl as i64 * 1_000_000 + 1_000_000;
+                self.peers.insert(node, Peer { state, until });
+                self.heard(node, state, now, out);
+            }
+        }
+    }
+
+    fn heard(&mut self, node: Id, s: PeerState, now: i64, out: &mut Vec<Out>) {
+        if s.session == self.session {
+            if s.timeline.beat_origin > self.timeline.beat_origin {
+                if s.timeline.tempo != self.timeline.tempo {
+                    self.events.push(Event::Tempo(bpm_of(s.timeline.tempo)));
+                }
+                self.timeline = s.timeline;
+                self.changed = true;
+            }
+            if s.start_stop.timestamp > self.start_stop.timestamp {
+                if s.start_stop.playing != self.start_stop.playing {
+                    self.events.push(Event::Playing(s.start_stop.playing));
+                }
+                self.start_stop = s.start_stop;
+                self.changed = true;
+            }
+        } else if !self.known.contains_key(&s.session) && self.measuring.is_none() {
+            // A session we have not met: measure it (its founder if we see it).
+            let target = self
+                .peers
+                .get(&s.session)
+                .and_then(|p| p.state.endpoint)
+                .or(s.endpoint);
+            let _ = node;
+            if let Some(t) = target {
+                self.known.insert(s.session, None);
+                self.measure(s.session, Purpose::Join, t.into(), now, out);
+            }
+        }
+    }
+
+    fn measure(
+        &mut self,
+        session: Id,
+        purpose: Purpose,
+        target: SocketAddr,
+        now: i64,
+        out: &mut Vec<Out>,
+    ) {
+        out.push(Out::Measure(target, ping(now, None)));
+        self.measuring = Some(Measurement {
+            session,
+            purpose,
+            samples: Vec::with_capacity(SAMPLES + 2),
+            retries: 0,
+            target,
+            deadline: now + RETRY,
+        });
+    }
+
+    /// A datagram on the measurement socket: a ping to answer or a pong for our measurement.
+    pub fn measurement(&mut self, from: SocketAddr, d: &[u8], now: i64, out: &mut Vec<Out>) {
+        if let Some(p) = pong(d, self.session, self.ghost(now)) {
+            out.push(Out::Measure(from, p));
+            return;
+        }
+        let Some((sess, gt, ht, pgt)) = read_pong(d) else {
+            return;
+        };
+        let Some(m) = self.measuring.as_mut() else {
+            return;
+        };
+        if sess != m.session {
+            return self.measured(None, now);
+        }
+        samples(now, gt, ht, pgt, &mut m.samples);
+        if m.samples.len() > SAMPLES {
+            let offset = median(&mut m.samples).round() as i64;
+            return self.measured(Some(offset), now);
+        }
+        m.deadline = now + RETRY;
+        out.push(Out::Measure(from, ping(now, Some(gt))));
+    }
+
+    fn measured(&mut self, offset: Option<i64>, now: i64) {
+        let Some(m) = self.measuring.take() else {
+            return;
+        };
+        match (m.purpose, offset) {
+            (Purpose::Remeasure, Some(o)) if m.session == self.session => {
+                self.intercept = o;
+                self.remeasure_at = now + REMEASURE;
+            }
+            (Purpose::Remeasure, _) => self.remeasure_at = now + REMEASURE,
+            (Purpose::Join, None) => {
+                self.known.remove(&m.session);
+            }
+            (Purpose::Join, Some(o)) => {
+                self.known.insert(m.session, Some(o));
+                if should_join(now + o, self.ghost(now), m.session, self.session) {
+                    self.join(m.session, o, now);
+                }
+            }
+        }
+    }
+
+    fn join(&mut self, session: Id, offset: i64, now: i64) {
+        let old = self.session;
+        self.known.insert(old, Some(self.intercept));
+        self.session = session;
+        self.intercept = offset;
+        // The session's timeline: the greatest beat origin its members gossip.
+        if let Some(t) = self
+            .peers
+            .values()
+            .filter(|p| p.state.session == session)
+            .map(|p| p.state.timeline)
+            .max_by_key(|t| t.beat_origin)
+        {
+            if t.tempo != self.timeline.tempo {
+                self.events.push(Event::Tempo(bpm_of(t.tempo)));
+            }
+            self.timeline = t;
+        }
+        self.start_stop = StartStop::default();
+        if let Some(s) = self
+            .peers
+            .values()
+            .filter(|p| p.state.session == session)
+            .map(|p| p.state.start_stop)
+            .max_by_key(|s| s.timestamp)
+            .filter(|s| s.timestamp != 0)
+        {
+            self.start_stop = s;
+            self.events.push(Event::Playing(s.playing));
+        }
+        self.changed = true;
+        self.remeasure_at = now + REMEASURE;
+    }
+
+    fn lose(&mut self, node: Id, now: i64) {
+        let Some(p) = self.peers.remove(&node) else {
+            return;
+        };
+        if p.state.session == self.session && self.peers() == 0 {
+            // The last of the session went: a fresh one of our own, carrying on the beat.
+            let g = self.ghost(now);
+            let beat = self.timeline.beats(g);
+            self.node = random_id();
+            self.session = self.node;
+            self.intercept = -now;
+            self.timeline = Timeline {
+                tempo: self.timeline.tempo,
+                beat_origin: beat,
+                time_origin: 0,
+            };
+            self.start_stop = StartStop::default();
+            self.known.clear();
+            self.measuring = None;
+            self.remeasure_at = i64::MAX;
+            self.changed = true;
+        }
+    }
+
+    /// Timers: peers timing out, measurement retries, re-measuring, the Alive.
+    pub fn tick(&mut self, now: i64, out: &mut Vec<Out>) {
+        let gone: Vec<Id> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.until < now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            self.lose(id, now);
+        }
+        if let Some(m) = self.measuring.as_mut() {
+            if now > m.deadline {
+                if m.retries >= RETRIES {
+                    self.measured(None, now);
+                } else {
+                    m.retries += 1;
+                    m.deadline = now + RETRY;
+                    out.push(Out::Measure(m.target, ping(now, None)));
+                }
+            }
+        }
+        if self.measuring.is_none() && self.session != self.node && now >= self.remeasure_at {
+            let target = self
+                .peers
+                .get(&self.session)
+                .or_else(|| {
+                    self.peers
+                        .values()
+                        .find(|p| p.state.session == self.session)
+                })
+                .and_then(|p| p.state.endpoint);
+            match target {
+                Some(t) => self.measure(self.session, Purpose::Remeasure, t.into(), now, out),
+                None => self.remeasure_at = now + REMEASURE,
+            }
+        }
+        let since = now - self.last_alive;
+        if since >= ALIVE_PERIOD || (self.changed && since >= ALIVE_SOONEST) {
+            out.push(Out::Multicast(discovery(
+                ALIVE,
+                self.node,
+                Some(&self.state()),
+            )));
+            self.last_alive = now;
+            self.changed = false;
+        }
+    }
+}
+
+/// What the page sees, and asks for.
+#[derive(Default)]
+struct Shared {
+    tempo: Option<f64>,
+    bpm: f64,
+    peers: usize,
+    error: Option<String>,
+    events: Vec<Value>,
+}
+
+/// Link on its own thread, following the engine's transport ([`Status::playing`]).
+pub struct Link {
+    status: Arc<Status>,
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Link {
+    pub fn new(status: Arc<Status>) -> Self {
+        Self {
+            status,
+            shared: Arc::new(Mutex::new(Shared {
+                bpm: 120.0,
+                ..Default::default()
+            })),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    /// Link on (a fresh session of our own, joining any on the network) or off (ByeBye).
+    pub fn set_enabled(&mut self, on: bool) {
+        if on == self.enabled() {
+            return;
+        }
+        if let Some(t) = self.thread.take() {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = t.join();
+            if let Ok(mut s) = self.shared.lock() {
+                s.peers = 0;
+            }
+            return;
+        }
+        self.stop = Arc::new(AtomicBool::new(false));
+        let (status, shared, stop) = (self.status.clone(), self.shared.clone(), self.stop.clone());
+        self.thread = std::thread::Builder::new()
+            .name("link".into())
+            .spawn(move || {
+                if let Err(e) = run(status, shared.clone(), stop) {
+                    if let Ok(mut s) = shared.lock() {
+                        s.error = Some(e.to_string());
+                    }
+                }
+            })
+            .ok();
+    }
+
+    /// The song's tempo, for the session.
+    pub fn set_tempo(&mut self, bpm: f64) {
+        if let Ok(mut s) = self.shared.lock() {
+            if bpm.is_finite() && bpm > 0.0 {
+                s.tempo = Some(bpm);
+                if self.thread.is_none() {
+                    s.bpm = bpm;
+                }
+            }
+        }
+    }
+
+    /// What moved since last asked, for the page: `{ type: 'link', bpm?, playing? }`.
+    pub fn take_events(&self) -> Vec<Value> {
+        self.shared
+            .lock()
+            .map(|mut s| std::mem::take(&mut s.events))
+            .unwrap_or_default()
+    }
+
+    pub fn status(&self) -> Value {
+        let s = self.shared.lock();
+        match s {
+            Ok(s) => {
+                json!({ "enabled": self.enabled(), "peers": s.peers, "bpm": s.bpm, "error": s.error })
+            }
+            Err(_) => json!({ "enabled": self.enabled() }),
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.set_enabled(false);
+    }
+}
+
+/// The address other hosts reach us at (the interface the multicast route leaves by).
+fn local_ip() -> Ipv4Addr {
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|s| {
+            s.connect((GROUP, PORT))?;
+            s.local_addr()
+        })
+        .ok()
+        .and_then(|a| match a.ip() {
+            std::net::IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+            _ => None,
+        })
+        .unwrap_or(Ipv4Addr::LOCALHOST)
+}
+
+/// The multicast listener, sharing the port with any other Link app on this computer.
+fn listener() -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    s.set_reuse_address(true)?;
+    s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT)).into())?;
+    s.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED)?;
+    s.set_multicast_loop_v4(true)?;
+    s.set_nonblocking(true)?;
+    Ok(s.into())
+}
+
+fn run(
+    status: Arc<Status>,
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let listen = listener()?;
+    let talk = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    talk.set_multicast_loop_v4(true)?;
+    talk.set_multicast_ttl_v4(1)?;
+    talk.set_nonblocking(true)?;
+    let measure = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    measure.set_read_timeout(Some(Duration::from_millis(1)))?;
+    let endpoint = SocketAddrV4::new(local_ip(), measure.local_addr()?.port());
+
+    let epoch = Instant::now();
+    let now = || epoch.elapsed().as_micros() as i64 + 1_000_000;
+    let bpm = shared
+        .lock()
+        .map(|s| s.tempo.unwrap_or(s.bpm))
+        .unwrap_or(120.0);
+    let mut core = Core::new(random_id(), bpm, now(), Some(endpoint));
+    let mut playing = status.playing();
+    // A start or stop the session asked for, which the engine's change should not echo.
+    let mut asked: Option<bool> = None;
+    let mut out = Vec::new();
+    let mut buf = [0u8; MAX_MESSAGE];
+    let group: SocketAddr = (GROUP, PORT).into();
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok((n, from)) = measure.recv_from(&mut buf) {
+            core.measurement(from, &buf[..n], now(), &mut out);
+        }
+        for s in [&listen, &talk] {
+            while let Ok((n, from)) = s.recv_from(&mut buf) {
+                core.discovery(from, &buf[..n], now(), &mut out);
+            }
+        }
+        if let Some(bpm) = shared.lock().ok().and_then(|mut s| s.tempo.take()) {
+            core.set_tempo(bpm, now());
+        }
+        let p = status.playing();
+        if p != playing {
+            playing = p;
+            if asked.take() != Some(p) && p != core.start_stop.playing {
+                core.set_playing(p, now());
+            }
+        }
+        core.tick(now(), &mut out);
+        for o in out.drain(..) {
+            let _ = match o {
+                Out::Multicast(d) => talk.send_to(&d, group),
+                Out::Discovery(to, d) => talk.send_to(&d, to),
+                Out::Measure(to, d) => measure.send_to(&d, to),
+            };
+        }
+        if let Ok(mut s) = shared.lock() {
+            s.bpm = core.bpm();
+            s.peers = core.peers();
+            for e in core.events.drain(..) {
+                s.events.push(match e {
+                    Event::Tempo(bpm) => json!({ "type": "link", "bpm": bpm }),
+                    Event::Playing(p) => {
+                        asked = Some(p);
+                        json!({ "type": "link", "playing": p })
+                    }
+                });
+            }
+        }
+    }
+    let _ = talk.send_to(&core.bye(), group);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), port))
+    }
+
+    #[test]
+    fn tempo_is_micros_per_beat() {
+        assert_eq!(micros_per_beat(120.0), 500_000);
+        assert_eq!(micros_per_beat(5000.0), 60_060);
+        assert!((bpm_of(micros_per_beat(999.0)) - 999.0).abs() < 1e-9);
+        assert_eq!(bpm_of(10_000_000), 20.0);
+    }
+
+    #[test]
+    fn timeline_maps_beats_and_ghost_time() {
+        let t = Timeline::new(120.0);
+        assert_eq!(t.beats(1_000_000), 2_000_000);
+        assert_eq!(t.ghost(3_000_000), 1_500_000);
+        // A tempo change keeps the beat where it is and raises the beat origin.
+        let u = t.with_tempo(60.0, 1_000_000);
+        assert_eq!(u.beats(1_000_000), 2_000_000);
+        assert_eq!(u.beats(2_000_000), 3_000_000);
+        assert!(u.beat_origin > t.beat_origin);
+        // Before the origin, it still grows by at least one µbeat.
+        let v = u.with_tempo(90.0, 0);
+        assert_eq!(v.beat_origin, u.beat_origin + 1);
+    }
+
+    #[test]
+    fn discovery_round_trips() {
+        let s = PeerState {
+            timeline: Timeline {
+                tempo: 500_000,
+                beat_origin: 7,
+                time_origin: -3,
+            },
+            session: *b"sessionX",
+            start_stop: StartStop {
+                playing: true,
+                beats: 4_000_000,
+                timestamp: 99,
+            },
+            endpoint: Some(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 5), 50123)),
+        };
+        let d = discovery(ALIVE, *b"nodenode", Some(&s));
+        // 20 header + tmln 32 + sess 16 + stst 25 + mep4 14, as the spec measures.
+        assert_eq!(d.len(), 107);
+        assert_eq!(&d[0..12], b"_asdp_v\x01\x01\x05\x00\x00");
+        assert_eq!(read_discovery(&d), Some((ALIVE, 5, *b"nodenode", Some(s))));
+        let bye = discovery(BYEBYE, *b"nodenode", None);
+        assert_eq!(bye.len(), 20);
+        assert_eq!(read_discovery(&bye), Some((BYEBYE, 0, *b"nodenode", None)));
+        // Unknown entries are skipped; one running past the end spoils the message.
+        let mut x = d.clone();
+        entry(&mut x, u32::from_be_bytes(*b"zzzz"), |o| {
+            o.extend_from_slice(&[1, 2, 3])
+        });
+        assert!(read_discovery(&x).is_some());
+        assert!(read_discovery(&d[..d.len() - 1]).is_none());
+        assert!(read_discovery(b"_asdp_v\x01\x01\x05\x00\x01nodenode").is_none());
+    }
+
+    #[test]
+    fn ping_and_pong_shapes() {
+        let p1 = ping(1000, None);
+        assert_eq!(p1.len(), 25);
+        let p2 = ping(2000, Some(1500));
+        assert_eq!(p2.len(), 41);
+        let q = pong(&p2, *b"sessionX", 777).unwrap();
+        assert_eq!(q.len(), 73);
+        assert_eq!(read_pong(&q), Some((*b"sessionX", 777, 2000, 1500)));
+        assert_eq!(pong(&p1, *b"sessionX", 1).unwrap().len(), 57);
+        // Pings with more than 32 bytes of payload go unanswered.
+        let mut big = p2.clone();
+        entry(&mut big, 1, |o| o.push(0));
+        assert!(pong(&big, *b"sessionX", 1).is_none());
+    }
+
+    #[test]
+    fn offsets_and_join_rule() {
+        let mut v = Vec::new();
+        // Ghost runs 10 s ahead; a 2 ms round trip, symmetric.
+        samples(2000, 1000 + 10_000_000, 1, 0, &mut v);
+        samples(4000, 3000 + 10_000_000, 2000, 1000 + 10_000_000, &mut v);
+        assert_eq!(v.len(), 3);
+        assert!(v.iter().all(|s| (s - 10_000_000.0).abs() <= 1.0), "{v:?}");
+        assert_eq!(median(&mut [5.0, 1.0, 100.0]), 5.0);
+        assert!(should_join(2_000_000, 1_000_000, [9; 8], [1; 8]));
+        assert!(!should_join(1_000_000, 2_000_000, [1; 8], [9; 8]));
+        assert!(should_join(1_000_000, 1_100_000, [1; 8], [9; 8]));
+        assert!(!should_join(1_100_000, 1_000_000, [9; 8], [1; 8]));
+    }
+
+    /// Two peers on a pretend network, each with its own clock (b's is 7 s behind a's).
+    fn run_two(a: &mut Core, b: &mut Core, from: i64, to: i64) {
+        let (ea, eb) = (addr(1), addr(2));
+        let skew = 7_000_000;
+        let mut t = from;
+        let mut to_a: Vec<(SocketAddr, Out)> = Vec::new();
+        let mut to_b: Vec<(SocketAddr, Out)> = Vec::new();
+        while t < to {
+            let mut out = Vec::new();
+            for (f, o) in to_a.drain(..) {
+                match o {
+                    Out::Measure(_, d) => a.measurement(f, &d, t, &mut out),
+                    Out::Multicast(d) | Out::Discovery(_, d) => a.discovery(f, &d, t, &mut out),
+                }
+            }
+            a.tick(t, &mut out);
+            to_b.extend(out.drain(..).map(|o| (ea, o)));
+            for (f, o) in std::mem::take(&mut to_b) {
+                match o {
+                    Out::Measure(_, d) => b.measurement(f, &d, t - skew, &mut out),
+                    Out::Multicast(d) | Out::Discovery(_, d) => {
+                        b.discovery(f, &d, t - skew, &mut out)
+                    }
+                }
+            }
+            b.tick(t - skew, &mut out);
+            to_a.extend(out.drain(..).map(|o| (eb, o)));
+            t += 500; // half a millisecond each way
+        }
+    }
+
+    #[test]
+    fn newcomer_joins_the_older_session_and_shares_tempo_and_transport() {
+        let ep = |p| match addr(p) {
+            SocketAddr::V4(a) => Some(a),
+            _ => None,
+        };
+        let mut a = Core::new([1; 8], 120.0, 10_000_000, ep(1));
+        a.set_playing(true, 20_000_000);
+        let t0 = 20_000_000;
+        // b starts 5 s later at another tempo, on a clock 7 s behind.
+        let mut b = Core::new([0; 8], 90.0, t0 - 7_000_000, ep(2));
+        run_two(&mut a, &mut b, t0, t0 + 2_000_000);
+        assert_eq!(
+            b.session, a.session,
+            "the newcomer joined the older session"
+        );
+        assert_eq!(a.session, [1; 8]);
+        assert_eq!(b.bpm(), 120.0);
+        assert!(b.events.contains(&Event::Tempo(120.0)));
+        assert!(b.events.contains(&Event::Playing(true)));
+        assert_eq!((a.peers(), b.peers()), (1, 1));
+        // Same ghost time on both (within the pretend network's half-millisecond steps).
+        let t = t0 + 2_000_000;
+        assert!((a.ghost(t) - b.ghost(t - 7_000_000)).abs() <= 1000);
+
+        // b changes the tempo and stops; a follows.
+        b.events.clear();
+        b.set_tempo(100.0, t - 7_000_000);
+        b.set_playing(false, t - 7_000_000);
+        run_two(&mut a, &mut b, t, t + 1_000_000);
+        assert_eq!(a.bpm(), 100.0);
+        assert!(a.events.contains(&Event::Tempo(100.0)));
+        assert!(a.events.contains(&Event::Playing(false)));
+        assert!(!a.start_stop.playing);
+
+        // a leaves: b founds a fresh session, keeping the tempo.
+        let mut out = Vec::new();
+        b.discovery(addr(1), &a.bye(), t + 1_000_000 - 7_000_000, &mut out);
+        assert_eq!(b.peers(), 0);
+        assert_eq!(b.session, b.node);
+        assert_ne!(b.session, [1; 8]);
+        assert_eq!(b.bpm(), 100.0);
+    }
+
+    #[test]
+    fn peers_time_out_and_alive_is_paced() {
+        let mut a = Core::new([1; 8], 120.0, 0, None);
+        let mut out = Vec::new();
+        a.tick(0, &mut out);
+        a.tick(100_000, &mut out);
+        assert_eq!(out.len(), 1, "one Alive per 250 ms");
+        a.tick(250_000, &mut out);
+        assert_eq!(out.len(), 2);
+        a.set_tempo(130.0, 260_000);
+        a.tick(280_000, &mut out);
+        assert_eq!(out.len(), 2, "a change waits 50 ms after the last Alive");
+        a.tick(300_000, &mut out);
+        assert_eq!(out.len(), 3);
+        // A peer in our session that goes quiet is dropped after its ttl and a second.
+        let s = PeerState {
+            timeline: a.timeline,
+            session: a.session,
+            start_stop: StartStop::default(),
+            endpoint: None,
+        };
+        out.clear();
+        a.discovery(
+            addr(9),
+            &discovery(ALIVE, [2; 8], Some(&s)),
+            1_000_000,
+            &mut out,
+        );
+        assert!(
+            matches!(out[0], Out::Discovery(_, _)),
+            "an Alive is answered"
+        );
+        assert_eq!(a.peers(), 1);
+        a.tick(6_900_000, &mut out);
+        assert_eq!(a.peers(), 1);
+        a.tick(7_100_000, &mut out);
+        assert_eq!(a.peers(), 0);
+    }
+
+    /// Two Links on this computer find each other over real multicast (needs a network that
+    /// carries it, so it runs only when asked: `cargo test -p ripple-native link -- --ignored`).
+    #[test]
+    #[ignore]
+    fn two_links_on_this_computer() {
+        let engine = |bpm: f64| {
+            let (e, c) = ripple_engine::new(ripple_engine::Config::default());
+            let mut l = Link::new(c.status().clone());
+            l.set_tempo(bpm);
+            (l, (e, c))
+        };
+        let (mut a, _ea) = engine(120.0);
+        let (mut b, _eb) = engine(95.0);
+        a.set_enabled(true);
+        std::thread::sleep(Duration::from_millis(300));
+        b.set_enabled(true);
+        let mut joined = false;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            if a.status()["peers"] == 1 && b.status()["peers"] == 1 {
+                joined = true;
+                break;
+            }
+        }
+        assert!(joined, "{} {}", a.status(), b.status());
+        assert_eq!(b.status()["bpm"], 120.0);
+        assert!(b.take_events().iter().any(|e| e["bpm"] == 120.0));
+    }
+}

@@ -248,6 +248,22 @@ last clip for their tails.
 strips: input and output, a send per return with its pre/post switch, pan, the fader with its
 meter, and track on/off, solo and arm.
 
+**Routing, as in Live:** a track's Audio From can be another track (Pre FX, Post FX or Post
+Mixer), a return, or Resampling (the master); armed, it records that instead of the interface,
+and monitors it. An instrument track's MIDI From can be another instrument track, and its MIDI
+To can play another track's instrument. Every compressor and gate in a track's chain (racks'
+too) has its own sidechain (`sidechain: { from, pre }` on the device), hearing up to three tracks
+summed; the engine keys up to four of them per track (`routing::SIDECHAINS`), and each device
+names the one it hears in its last number (`chain::KEY_FLOAT`). Each track and return can sit on the A or B side of the master's crossfader (mappable).
+Loops are refused. **Punch-In/Punch-Out** (the buttons beside the loop) hold recording to the
+loop brace's ends. **Sync:** follow MIDI clock from any input (tempo, Start/Stop/Continue, song
+position); in the desktop app, send MIDI clock with song position to the MIDI outputs, and
+Ableton Link (tempo and start/stop shared with the apps on the network; the phase of the beat
+grid is not aligned yet). A Launchpad-style **grid controller** in programmer mode plays an
+8 by 8 session box, outlined in Session View, with its pads lit; the box moves with its arrow
+buttons or mapped commands. In the desktop app the browser's preview plays through the audio
+interface, on the engine's cue bus.
+
 Instrument tracks play MIDI clips and live notes (a USB MIDI keyboard, or the computer keyboard)
 through the built-in synth: two band-limited oscillators and a sub, a resonant low-pass with its
 own envelope, sixteen voices. Arm one (A) to play it; record (R) writes what you play into a

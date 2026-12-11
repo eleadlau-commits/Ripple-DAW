@@ -1,5 +1,8 @@
 // The browser's preview: a small player of its own, straight to the output, beside the engine
 // (never through a track or the master chain, so it changes nothing in the song or its meters).
+// In the desktop app it plays on the native engine's cue bus (Command::SetCue: after the master,
+// through the audio interface, ASIO), as Live's preview goes to its cue output: the sound is
+// decoded (and, with Sync, sped up or down) here, handed over as a sample, and played there.
 // One sound at a time; a new one stops the last. With Sync on, a loop (a sound longer than a
 // second with a tempo found in it) plays at the song's tempo (its speed changed, as a turntable
 // would: simple), starting on the next beat while the song plays.
@@ -44,7 +47,20 @@ export function createPreview({ engine, tempo, position, playing }) {
     return ctx;
   }
 
+  // The desktop app: samples handed to the native engine, by key (the last few), and the timer
+  // that marks the preview ended.
+  const native = !!engine.native;
+  const uploaded = new Map(); // key + rate → sample id
+  let endTimer = 0, startTimer = 0;
+  // A context that only decodes and renders, never opening an output (offline).
+  const offline = (frames = 1) => new OfflineAudioContext(2, Math.max(1, frames), RATE);
+
   function stop() {
+    if (native) {
+      clearTimeout(endTimer);
+      clearTimeout(startTimer);
+      if (state.playing) engine.send({ type: 'cue', sample: -1 });
+    }
     if (source) { try { source.stop(); } catch { /* not started */ } source.disconnect(); }
     source = null;
     current = null;
@@ -55,6 +71,7 @@ export function createPreview({ engine, tempo, position, playing }) {
   // Plays a sound: `key` names it (for the cache), `read()` resolves with its bytes.
   async function play(key, name, read) {
     if (!state.on) return;
+    if (native) return playNative(key, name, read);
     stop();
     const ticket = (current = {});
     const c = context();
@@ -91,8 +108,78 @@ export function createPreview({ engine, tempo, position, playing }) {
     window.dispatchEvent(new CustomEvent('ripple:preview'));
   }
 
+  // The desktop app: decoded offline, resampled for Sync (a turntable's speed change), handed to
+  // the engine, played on its cue bus.
+  async function playNative(key, name, read) {
+    stop();
+    const ticket = (current = {});
+    let buffer = decoded.get(key);
+    if (!buffer) {
+      const bytes = await read();
+      if (ticket !== current) return;
+      buffer = await offline().decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      decoded.set(key, buffer);
+      if (decoded.size > 24) decoded.delete(decoded.keys().next().value);
+    }
+    if (ticket !== current) return;
+    let rate = 1, delay = 0;
+    if (state.sync && buffer.duration >= 1) {
+      if (buffer.bpm === undefined) {
+        buffer.bpm = null;
+        const l = buffer.getChannelData(0);
+        buffer.bpm = await engine.detectTempo(l, buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : l).catch(() => null);
+        if (ticket !== current) return;
+      }
+      const t = tempo();
+      rate = syncRate(buffer.bpm, t.bpm);
+      if (buffer.bpm && playing()) delay = toNextBeat(position(), t.bpm, t.startOffset || 0);
+    }
+    const ukey = `${key}@${rate.toFixed(4)}`;
+    let id = uploaded.get(ukey);
+    if (id == null) {
+      const played = rate === 1 ? buffer : await resample(buffer, rate);
+      if (ticket !== current) return;
+      id = await engine.addSample(played);
+      uploaded.set(ukey, id);
+      if (uploaded.size > 24) {
+        const [k, old] = uploaded.entries().next().value;
+        uploaded.delete(k);
+        engine.freeSample?.(old);
+      }
+    }
+    if (ticket !== current) return;
+    const seconds = buffer.duration / rate;
+    const go = () => {
+      if (ticket !== current) return;
+      engine.send({ type: 'cue', sample: id, gain: state.volume });
+      state.playing = true;
+      state.name = name;
+      window.dispatchEvent(new CustomEvent('ripple:preview'));
+      endTimer = setTimeout(() => {
+        if (ticket !== current) return;
+        state.playing = false;
+        state.name = '';
+        window.dispatchEvent(new CustomEvent('ripple:preview'));
+      }, seconds * 1000 + 50);
+    };
+    if (delay > 0) startTimer = setTimeout(go, delay * 1000);
+    else go();
+  }
+
+  // `buffer` played `rate` times as fast (its pitch with it), rendered offline.
+  async function resample(buffer, rate) {
+    const c = offline(Math.ceil(buffer.length / rate));
+    const s = c.createBufferSource();
+    s.buffer = buffer;
+    s.playbackRate.value = rate;
+    s.connect(c.destination);
+    s.start();
+    return c.startRendering();
+  }
+
   // The output's level now (0..1), for the meter and the test.
   function level() {
+    if (native) return state.playing ? state.volume : 0;
     if (!analyser || !state.playing) return 0;
     const a = new Float32Array(analyser.fftSize);
     analyser.getFloatTimeDomainData(a);
@@ -109,5 +196,6 @@ export function createPreview({ engine, tempo, position, playing }) {
     setOn(on) { state.on = on; if (!on) stop(); },
     setSync(on) { state.sync = on; },
     setVolume(v) { state.volume = Math.max(0, Math.min(1, v)); if (out) out.gain.value = state.volume; },
+    get native() { return native; },
   };
 }

@@ -619,3 +619,52 @@ fn a_warped_clip_plays_warped_by_the_engine_and_a_render_swaps_in() {
         l[100]
     );
 }
+
+#[test]
+fn one_track_records_anothers_output_inside_the_punch_and_the_preview_plays_on_the_cue_bus() {
+    let (mut b, mut engine) = Backend::new(config(256));
+    let id = b.add_sample(vec![0.5; 48_000], vec![0.5; 48_000]);
+    for m in [
+        json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 48000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+        json!({ "type": "gain", "track": 0, "gain": 1 }),
+        json!({ "type": "gain", "track": 1, "gain": 1 }),
+        // Track 1 hears track 0 after its devices, and its side of the crossfader is A.
+        json!({ "type": "route", "track": 1, "from": 0, "tap": 1, "side": 1 }),
+        json!({ "type": "crossfader", "pos": 0 }),
+        json!({ "type": "punch", "start": 512, "end": 1024 }),
+        json!({ "type": "arm", "track": 1, "on": true }),
+        json!({ "type": "record", "on": true }),
+        json!({ "type": "play" }),
+    ] {
+        assert!(b.handle(msg(m)).is_none());
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..8 {
+        engine.process(&mut l, &mut r);
+    }
+    b.handle(msg(json!({ "type": "record", "on": false })));
+    b.handle(msg(json!({ "type": "stop" })));
+    engine.process(&mut l, &mut r);
+    let takes = b.take_takes();
+    let take = takes
+        .iter()
+        .find(|t| t.track == 1)
+        .expect("track 1 recorded");
+    assert_eq!(take.start, 512, "from the punch-in");
+    assert_eq!(take.sample.left.len(), 512, "to the punch-out");
+    assert!(
+        (take.sample.left[100] - 0.5).abs() < 1e-4,
+        "{}",
+        take.sample.left[100]
+    );
+
+    // The browser's preview: a sample on the cue bus, heard while stopped.
+    let cue = b.add_sample(vec![0.25; 4800], vec![0.25; 4800]);
+    b.handle(msg(json!({ "type": "cue", "sample": cue, "gain": 1 })));
+    engine.process(&mut l, &mut r);
+    assert!((l[100] - 0.25).abs() < 1e-3, "{}", l[100]);
+    assert_eq!(b.status()["cue"], true);
+    b.handle(msg(json!({ "type": "cue", "sample": -1, "gain": 1 })));
+    engine.process(&mut l, &mut r);
+    assert_eq!(b.status()["cue"], false);
+}

@@ -9,6 +9,8 @@
 //! the left and right channels at `rl_sample_ptr(id, 0|1)`, then `rl_sample_commit(id)` makes it
 //! usable by clips.
 
+mod routing;
+
 use ripple_engine::devices::{
     Chain, Curve, Device, GateSettings, SaturatorSettings, UtilitySettings, DEVICES,
 };

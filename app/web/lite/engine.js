@@ -4,11 +4,11 @@
 
 import { createWarper } from './warp.js';
 import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables } from './mixwasm.js';
-import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE } from '../../../core/lite.js';
+import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES } from '../../../core/lite.js';
 
-// The master, in the device and automation messages (ripple_engine::MASTER_TRACK): the song's
-// MASTER_LANE.
-export const MASTER_TRACK = MASTER_LANE;
+// The master, in the device and automation messages and as an Audio From
+// (ripple_engine::MASTER_TRACK): the song's MASTER_LANE.
+export { MASTER_TRACK };
 export const RATE = 48000;
 // The analyser: frames it looks at, and bands it gives (as engine/…/master.rs SCOPE and BANDS).
 export const SCOPE = 4096;
@@ -301,11 +301,21 @@ export class EngineLink {
   unitParam(lane, id, field) {
     return unitParam(this.slotsOf(lane).slot(id), kindOfId(id), field);
   }
-  // Where a track's sound goes (a group's lane, or null: the master) and what its compressor
-  // and gate listen to ({ comp, gate }: lanes or null).
-  route(lane, output, sidechain) {
-    this.send({ type: 'fx', track: lane, output: output ?? -1, sidechain: { comp: sidechain?.comp ?? -1, gate: sidechain?.gate ?? -1, compPre: !!sidechain?.compPre, gatePre: !!sidechain?.gatePre } });
+  // Where a track's sound goes (a group's lane, or null: the master), and `more` (core/lite.js
+  // routeOf): Audio From, MIDI From and To, the crossfader side and its sidechains' sources;
+  // none clears them.
+  route(lane, output, more = null) {
+    this.send({ type: 'fx', track: lane, output: output ?? -1 });
+    const none = Array.from({ length: SIDECHAINS }, () => Array(KEY_SOURCES).fill(-1));
+    const r = more || { from: -1, tap: 2, midiFrom: -1, midiTo: -1, side: 0, keys: none, keyTaps: none.map(() => 2) };
+    this.send({ type: 'route', track: lane, ...r });
   }
+  // A return's side of the crossfader (0 none, 1 A, 2 B).
+  returnSide(lane, side) { this.send({ type: 'route', track: lane, side }); }
+  // The crossfader, -1 (A) to 1 (B).
+  crossfader(pos) { this.send({ type: 'crossfader', pos }); }
+  // The punch-in and punch-out locators, frames (-1: off).
+  punch(start, end) { this.send({ type: 'punch', start, end }); }
   // The return tracks: returnsOf(room), each as the track it is (lane RETURN_LANE + r). Sent
   // only when a return changed.
   returns(list) {
@@ -316,6 +326,7 @@ export class EngineLink {
       this.returnKeys[i] = key;
       this.track(r.lane, r);
       this.fx(r.lane, r);
+      this.returnSide(r.lane, r.xfade === 'A' ? 1 : r.xfade === 'B' ? 2 : 0);
     });
     // A return taken away stays in the engine with nothing sent to it: silent, and not soloed.
     for (let i = list.length; i < this.returnKeys.length; i++) this.track(0x1000 + i, { gain: 1, pan: 0, mute: true, solo: false });

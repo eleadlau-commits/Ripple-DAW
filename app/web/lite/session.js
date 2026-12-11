@@ -1170,8 +1170,52 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     sel.scene = Math.min(sel.scene, ses.scenes.length - 1);
     if (!cols.some((t) => t.lane === sel.lane)) sel.lane = cols[0]?.lane ?? 0;
     paintSelection();
+    paintBox();
     paint(true);
     renderProps();
+  }
+
+  // The grid controller's session box ({ track, scene }: its top-left column and scene), or null.
+  let box = null;
+  function setBox(b) {
+    box = b;
+    paintBox();
+  }
+  function paintBox() {
+    if (!open) return;
+    const cols = columns().map((t) => t.lane);
+    const scenes = session().scenes.map((s) => s.id);
+    for (const c of cells.values()) {
+      const ci = cols.indexOf(c.lane), si = scenes.indexOf(c.scene);
+      const inside = !!box && ci >= box.track && ci < box.track + 8 && si >= box.scene && si < box.scene + 8;
+      c.el.classList.toggle('in-box', inside);
+      c.el.classList.toggle('box-top', inside && si === box.scene);
+      c.el.classList.toggle('box-bottom', inside && si === box.scene + 7);
+      c.el.classList.toggle('box-left', inside && ci === box.track);
+      c.el.classList.toggle('box-right', inside && ci === box.track + 7);
+    }
+  }
+  // What a grid controller shows: the columns and scenes, and each slot's state.
+  function gridCells() {
+    const ses = session();
+    const cols = columns().map((t) => t.lane);
+    const cell = (lane, id) => {
+      const s = st.get(lane);
+      if (recs.get(lane)?.scene === id) return { state: 'recording' };
+      if (s?.playing?.scene === id) return { state: 'playing' };
+      if (s?.queued?.scene === id && !s.queued.auto) return { state: 'queued' };
+      const t = ui.tracks[lane];
+      const filled = t?.group ? children(lane).some((l) => ses.slots[l]?.[id]) : ses.slots[lane]?.[id];
+      if (filled) return { state: 'full', color: t.color };
+      return { state: canRecord(lane) ? 'armed' : 'empty' };
+    };
+    const scene = (id) => {
+      const lanes = cols.filter((l) => st.get(l)?.playing?.scene === id);
+      if (lanes.length) return 'playing';
+      if (cols.some((l) => st.get(l)?.queued?.scene === id && !st.get(l).queued.auto)) return 'queued';
+      return 'scene';
+    };
+    return { cols, scenes: ses.scenes.map((s) => s.id), cell, scene };
   }
 
   function paintSelection() {
@@ -1524,6 +1568,9 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     launchSlotOf: (lane, scene) => (session().slots[lane]?.[scene] || ui.tracks[lane]?.group ? launchSlot(lane, scene) : stopTrack(lane)),
     launchSceneOf: (scene) => launchScene(scene),
     insertScene,
+    setBox,
+    gridCells,
+    get box() { return box; },
     stopAllClips,
     backToArrangement,
     state: st,

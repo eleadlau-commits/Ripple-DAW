@@ -1223,6 +1223,40 @@ const shot = process.argv[3];
     }
     assert.deepEqual(await page.evaluate(() => ripple.song.clips().map((c) => [c.id, c.lane])), lanesBefore);
 
+    // Each compressor has its own sidechain: a second one on track 2 picks two tracks in its
+    // own selects; the engine gets them as sidechain 1 (the first compressor hears itself),
+    // and the device names that sidechain in its numbers.
+    await page.click('#head-rows .head >> nth=1 >> .name');
+    await page.waitForFunction(() => ripple.ui.lane === 1);
+    const comp2 = await page.evaluate(async () => {
+      let id;
+      await ripple.song.change('Add Compressor', (w, r) => { id = ripple.L.insertDevice(w, r, 1, 'comp').id; });
+      return id;
+    });
+    const pickSource = async (nth, lane) => {
+      const name = `${lane + 1} ` + (await page.evaluate((l) => ripple.song.tracks()[l].name, lane));
+      for (let i = 0; i < 10 && !(await page.evaluate(([id, l]) => ripple.L.findDevice(ripple.song.tracks()[1].devices, id).sidechain.from.includes(l), [comp2, lane])); i++) {
+        await page.locator(`#devices .device.comp >> nth=1 >> .sc-sources .route select >> nth=${nth}`).selectOption({ label: name }).catch(() => {});
+        await page.waitForTimeout(300);
+      }
+    };
+    await pickSource(0, 0);
+    await pickSource(1, 2);
+    const keyed = await page.evaluate((id) => {
+      const t = ripple.song.tracks()[1];
+      const m = ripple.L.devicesMessage(t.devices, ripple.engine.slotsOf(1));
+      const slot = ripple.engine.slotsOf(1).slot(id);
+      return { from: ripple.L.findDevice(t.devices, id).sidechain.from, keys: ripple.L.routeOf(t).keys[0], first: t.sidechain.comp, key: m.units.find((u) => u.slot === slot).floats[7] };
+    }, comp2);
+    assert.deepEqual(keyed, { from: [0, 2], keys: [0, 2, -1], first: null, key: 1 }, 'the second compressor hears tracks 1 and 3');
+    assert.equal(await page.locator('#devices .device.comp >> nth=1 >> .sc-sources .route select').count(), 3, 'room for a third source');
+    for (let i = 0; i < 6 && (await page.evaluate((id) => !!ripple.L.findDevice(ripple.song.tracks()[1].devices, id), comp2)); i++) {
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press('Control+z');
+      await page.waitForTimeout(300);
+    }
+    assert.equal(await page.evaluate((id) => ripple.L.findDevice(ripple.song.tracks()[1].devices, id), comp2), null, 'undone');
+
     // Session View: Tab opens the grid; an arrangement clip dragged onto a slot is copied in;
     // Enter launches it (the transport starts), 0 stops it at the next bar, and Back to
     // Arrangement gives the track back to the arrangement.
@@ -1507,6 +1541,58 @@ const shot = process.argv[3];
     await page.keyboard.press('a');
     await page.keyboard.press('Control+l');
     await page.waitForFunction(() => !ripple.song.loop().on && !ripple.ui.armed.size);
+
+    // Routing (M17): track 4 takes Audio From track 1 (Kick) in the mixer, is armed and records
+    // the kick's output, not the interface; then the punch locators (the loop brace's ends,
+    // loop off) hold a longer recording to the span between them.
+    const peakOf = (lane) => page.evaluate((lane) => {
+      const c = ripple.song.clips().filter((x) => x.lane === lane).sort((a, b) => a.at - b.at)[0];
+      if (!c) return null;
+      const bytes = Uint8Array.from(atob(ripple.song.files[c.media].data), (ch) => ch.charCodeAt(0));
+      let at = 12;
+      while (at < bytes.length - 8 && String.fromCharCode(...bytes.slice(at, at + 4)) !== 'data') at += 8 + new DataView(bytes.buffer).getUint32(at + 4, true);
+      const f = new Float32Array(bytes.buffer.slice(at + 8, at + 8 + (new DataView(bytes.buffer).getUint32(at + 4, true) & ~3)));
+      return { at: c.at, len: c.len, peak: f.reduce((m, v) => Math.max(m, Math.abs(v)), 0) };
+    }, lane);
+    await page.keyboard.press('Control+Alt+m');
+    await page.waitForSelector('#mixer .strip');
+    const fromSel = page.locator('#mixer .strip.track').nth(3).locator('.io-in select');
+    assert.equal(await page.evaluate(() => ripple.song.clips().filter((c) => c.lane === 3).length), 0, 'track 4 starts empty');
+    const kickOption = await fromSel.evaluate((s) => [...s.options].find((o) => o.text.startsWith('1 ')).value);
+    await fromSel.selectOption(kickOption);
+    await page.waitForFunction(() => ripple.song.tracks()[3].input?.from === 0);
+    assert.equal(await page.locator('#mixer .strip.track').nth(3).locator('.io-tap select').count(), 1, 'the tap choice shows');
+    await page.keyboard.press('Alt+m');
+    await page.locator('.head').nth(3).click({ position: { x: 30, y: 14 } });
+    await page.keyboard.press('Home');
+    await page.keyboard.press('a');
+    await page.waitForFunction(() => ripple.ui.armed.has(3), null, { timeout: 5000 });
+    await page.keyboard.press('r');
+    await page.waitForTimeout(1500);
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.song.clips().some((c) => c.lane === 3), null, { timeout: 5000 });
+    const routed = await peakOf(3);
+    assert.ok(routed.at < 0.2 && routed.len > 0.8, `recorded from the playhead: ${JSON.stringify(routed)}`);
+    assert.ok(routed.peak > 0.05, `track 4 recorded the kick: ${JSON.stringify(routed)}`);
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.clips().some((c) => c.lane === 3));
+    // Punch: the loop brace on 0.5-1.5 s (loop off), Punch-In and Punch-Out on, record 2.2 s.
+    await page.evaluate(() => ripple.song.change('Loop', (w, r) => ripple.L.setLoop(w, r, { start: 0.5, end: 1.5, on: false })));
+    await page.click('#punch-in');
+    await page.click('#punch-out');
+    await page.waitForFunction(() => ripple.song.loop().punchIn && ripple.song.loop().punchOut && !ripple.song.loop().on);
+    assert.ok(await page.evaluate(() => document.getElementById('punch-in').classList.contains('on')), 'the punch buttons light');
+    await page.evaluate(() => ripple.engine.seek(0));
+    await page.keyboard.press('r');
+    await page.waitForTimeout(2200);
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.song.clips().some((c) => c.lane === 3), null, { timeout: 5000 });
+    const punched = await peakOf(3);
+    assert.ok(Math.abs(punched.at - 0.5) < 0.02 && Math.abs(punched.len - 1) < 0.02, `held to the punch locators: ${JSON.stringify(punched)}`);
+    // Back as it was: the take, the punch, the loop and the routing undone; disarmed.
+    for (let i = 0; i < 5; i++) { await page.keyboard.press('Control+z'); await page.waitForTimeout(120); }
+    await page.keyboard.press('a');
+    await page.waitForFunction(() => !ripple.ui.armed.size && ripple.song.tracks()[3].input?.from == null && !ripple.song.loop().punchIn);
 
     // Export the whole song as 16-bit FLAC.
     const download = page.waitForEvent('download');

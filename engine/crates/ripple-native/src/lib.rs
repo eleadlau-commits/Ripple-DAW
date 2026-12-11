@@ -8,10 +8,14 @@
 //! never touches it.
 
 pub mod audio;
+pub mod clock;
 pub mod devices;
 pub mod export;
 pub mod files;
+pub mod link;
 pub mod midi;
+pub mod routing;
+pub mod sync;
 pub use ripple_vst3;
 
 use ripple_engine::devices::{
@@ -1031,6 +1035,24 @@ pub enum Msg {
     Miditargets {
         tracks: Vec<usize>,
     },
+    /// A track's routes ([`routing::Route`]).
+    Route(routing::Route),
+    /// The crossfader, -1 (A) to 1 (B).
+    Crossfader {
+        pos: f32,
+    },
+    /// The punch-in and punch-out locators, frames (-1 off).
+    Punch {
+        start: f64,
+        end: f64,
+    },
+    /// The cue bus: plays sample `sample` (an id from POST /sample; -1 stops) once, straight to
+    /// the interface's output after the master, at `gain`: the browser's preview.
+    Cue {
+        sample: i64,
+        #[serde(default = "one")]
+        gain: f32,
+    },
 }
 
 fn one() -> f32 {
@@ -1870,6 +1892,17 @@ impl Backend {
                 midi::targets_mask(&tracks),
                 std::sync::atomic::Ordering::Relaxed,
             ),
+            Msg::Route(r) => {
+                for c in r.commands() {
+                    self.send(c);
+                }
+            }
+            Msg::Crossfader { pos } => self.send(Command::SetCrossfader(pos)),
+            Msg::Punch { start, end } => self.send(routing::punch(start, end)),
+            Msg::Cue { sample, gain } => {
+                let sample = self.sample_of(sample);
+                self.send(Command::SetCue { sample, gain });
+            }
             Msg::State { track, slot } => {
                 let state = self.plugins.get(&(track, slot)).map(|p| p.state());
                 return Some(
@@ -2064,6 +2097,11 @@ impl Backend {
         self.mode
     }
 
+    /// The engine's shared status (transport, beat), for the clock and Link threads.
+    pub fn engine_status(&self) -> Arc<ripple_engine::Status> {
+        self.ctl.status().clone()
+    }
+
     /// What the page shows: the worklet's `status` message.
     pub fn status(&mut self) -> Value {
         let st = self.ctl.status();
@@ -2123,6 +2161,7 @@ impl Backend {
             "position": st.position(),
             "playing": st.playing(),
             "counting": st.counting(),
+            "cue": st.cue_playing(),
             "seq": self.seq,
             "master": [master[0], master[1]],
             "peaks": peaks,

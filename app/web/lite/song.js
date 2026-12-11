@@ -615,10 +615,10 @@ export class Song {
     // groups never looks like a loop to the engine half way through.
     const tracks = this.tracks();
     const midi = this.midiClips(), tempoNow = this.tempo();
-    const routeKey = (t) => JSON.stringify([t.output, t.sidechain]);
+    const routeKey = (t) => JSON.stringify([t.output, L.routeOf(t)]);
     const changedRoutes = tracks.filter((t) => this.routePlaced.get(t.lane) !== routeKey(t));
     for (const t of changedRoutes) this.engine.route(t.lane, null, null);
-    for (const t of changedRoutes) { this.engine.route(t.lane, t.output, t.sidechain); this.routePlaced.set(t.lane, routeKey(t)); }
+    for (const t of changedRoutes) { this.engine.route(t.lane, t.output, L.routeOf(t)); this.routePlaced.set(t.lane, routeKey(t)); }
     for (const t of tracks) {
       this.engine.track(t.lane, t);
       this.engine.fx(t.lane, this.withMidiFx(t));
@@ -692,10 +692,12 @@ export class Song {
       }
       this.dropStaleUnits(o.lane, targets);
     }
+    this.engine.crossfader?.(master.crossfader);
     this.sendTiming(this.tempo());
     const loop = L.loopOf(this.room);
     if (loop.on) this.engine.loop(Math.round(loop.start * RATE), Math.round(loop.end * RATE));
     else this.engine.loop(0, 0);
+    this.engine.punch?.(...L.punchFrames(loop, RATE));
   }
 
   // The song's tempo to the engine, when it changed. A change that moves the beats (the bpm,
@@ -771,7 +773,7 @@ export class Song {
       timingKey: null, timingTempo: null, // the offline engine starts with no tempo
     });
     await s.syncNow();
-    const live = new Set(['loop', 'metronome', 'countin', 'record', 'offset', 'arm', 'monitor', 'input', 'seek', 'play', 'stop', 'spectrum', 'editor', 'note', 'audition', 'control', 'midimapped', 'miditargets']);
+    const live = new Set(['punch', 'loop', 'metronome', 'countin', 'record', 'offset', 'arm', 'monitor', 'input', 'seek', 'play', 'stop', 'spectrum', 'editor', 'note', 'audition', 'control', 'midimapped', 'miditargets']);
     return rec.messages.filter((m) => !live.has(m.type));
   }
 
@@ -988,7 +990,7 @@ export class Song {
       const { c: _, start: at, ...rest } = e;
       clips.push({ track: c.lane, sample: index.get(k), start: at, ...rest, lane: c.lane, id: c.id });
     }
-    const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, sidechain: t.sidechain, instrument: t.instrument, instrumentKind: t.instrumentKind, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
+    const tracks = this.tracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
     // The Sampler's and the pads' samples, by their index in `samples`.
     const samplers = [], pads = [], wavetables = [], zones = [];
     for (const t of this.tracks()) {
@@ -1053,7 +1055,7 @@ export class Song {
       autoAt: Math.round(start * RATE),
     };
     return {
-      tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, master: master.gain, masterFx, returns,
+      tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, master: master.gain, crossfader: master.crossfader, masterFx, returns,
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
       tempoMap: tempoMapMessage(tempo),
       start: Math.round(start * RATE), end: Math.round(end * RATE),
