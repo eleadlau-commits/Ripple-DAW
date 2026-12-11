@@ -1523,9 +1523,14 @@ const shot = process.argv[3];
     await page.waitForFunction((l) => !ripple.ui.armed.has(l), recLane);
     await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, undoMark);
     assert.equal(await page.evaluate(() => ripple.song.room.session.quant), '1');
-    await page.click('.ses-back');
-    // The engine's session status confirms it a moment later.
-    await page.waitForFunction(() => !document.querySelector('.ses-back.lit'), null, { timeout: 5000 }).catch(() => {});
+    // The engine's session status confirms it a moment later. On a slow runner a launch from
+    // the steps above (the slot recording's loop) can still be landing when Back is pressed;
+    // pressing again, as a person would, settles it.
+    for (let i = 0; i < 3; i++) {
+      await page.click('.ses-back');
+      const done = await page.waitForFunction(() => !document.querySelector('.ses-back.lit'), null, { timeout: 3000 }).then(() => true, () => false);
+      if (done) break;
+    }
     assert.equal(await page.locator('.ses-back.lit').count(), 0, 'back to the arrangement');
     await page.keyboard.press('Space');
     await page.keyboard.press('Tab');

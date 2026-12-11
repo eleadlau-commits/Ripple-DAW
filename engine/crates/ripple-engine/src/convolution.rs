@@ -25,6 +25,10 @@ pub const HOP: usize = 128;
 /// The parts' piece sizes.
 const SIZES: [usize; 3] = [HOP, 1024, 8192];
 
+/// The points [`Fft::forward`] takes through its small passes at a time (16 KB of complex
+/// floats: the nearest cache).
+const BLOCK: usize = 2048;
+
 /// An in-place complex FFT of a power-of-two size, the real and imaginary parts in separate
 /// arrays. Iterative radix-2 decimation in time: the first two passes need no twiddles and are
 /// done as one radix-4 pass; every later pass reads its twiddles from its own contiguous table
@@ -78,45 +82,71 @@ impl Fft {
             re.swap(i as usize, j as usize);
             im.swap(i as usize, j as usize);
         }
-        // Passes of size 2 and 4 together: twiddles 1 and -i only.
-        for (r, i) in re
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(im.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let (a0r, a0i) = (r[0] + r[1], i[0] + i[1]);
-            let (a1r, a1i) = (r[0] - r[1], i[0] - i[1]);
-            let (b0r, b0i) = (r[2] + r[3], i[2] + i[3]);
-            let (b1r, b1i) = (r[2] - r[3], i[2] - i[3]);
-            // b1 times -i: (x, y) -> (y, -x).
-            r[0] = a0r + b0r;
-            i[0] = a0i + b0i;
-            r[2] = a0r - b0r;
-            i[2] = a0i - b0i;
-            r[1] = a1r + b1i;
-            i[1] = a1i - b1r;
-            r[3] = a1r - b1i;
-            i[3] = a1i + b1r;
-        }
-        let mut m = 8;
-        let mut tw = 0;
-        while m <= n {
-            let half = m / 2;
-            let (wc, ws) = (&self.cos[tw..tw + half], &self.sin[tw..tw + half]);
-            for (r, i) in re.chunks_exact_mut(m).zip(im.chunks_exact_mut(m)) {
-                let (ar, br) = r.split_at_mut(half);
-                let (ai, bi) = i.split_at_mut(half);
-                for j in 0..half {
-                    let tr = wc[j] * br[j] - ws[j] * bi[j];
-                    let ti = wc[j] * bi[j] + ws[j] * br[j];
-                    br[j] = ar[j] - tr;
-                    bi[j] = ai[j] - ti;
-                    ar[j] += tr;
-                    ai[j] += ti;
+        // The passes up to BLOCK points run block by block, so a block stays in the nearest
+        // cache through all of them; only the larger passes go over the whole array. Every
+        // butterfly is the same as pass after pass over the whole array, so the result is too.
+        // (Written out in place rather than as calls: so the loops are vectorised.)
+        macro_rules! pass {
+            ($re:expr, $im:expr, $m:expr) => {{
+                let half = $m / 2;
+                // The passes' twiddles lie one after another from m = 8: 4 + 8 + ... + m/4
+                // before this one's.
+                let tw = half - 4;
+                let (wc, ws) = (&self.cos[tw..tw + half], &self.sin[tw..tw + half]);
+                let (wc, ws) = (wc.as_chunks::<4>().0, ws.as_chunks::<4>().0);
+                for (r, i) in $re.chunks_exact_mut($m).zip($im.chunks_exact_mut($m)) {
+                    let (ar, br) = r.split_at_mut(half);
+                    let (ai, bi) = i.split_at_mut(half);
+                    // Four butterflies at a time, as fixed-size arrays: one vector each on SSE.
+                    let (ar, br) = (ar.as_chunks_mut::<4>().0, br.as_chunks_mut::<4>().0);
+                    let (ai, bi) = (ai.as_chunks_mut::<4>().0, bi.as_chunks_mut::<4>().0);
+                    for ((((ar, br), ai), bi), (wc, ws)) in ar
+                        .iter_mut()
+                        .zip(br.iter_mut())
+                        .zip(ai.iter_mut())
+                        .zip(bi.iter_mut())
+                        .zip(wc.iter().zip(ws))
+                    {
+                        // Loaded whole, then worked out, then stored whole: no store can
+                        // touch what a later load reads, so the four lanes go as one vector.
+                        let (xr, xi, yr, yi, c, s) = (*ar, *ai, *br, *bi, *wc, *ws);
+                        let tr: [f32; 4] = std::array::from_fn(|j| c[j] * yr[j] - s[j] * yi[j]);
+                        let ti: [f32; 4] = std::array::from_fn(|j| c[j] * yi[j] + s[j] * yr[j]);
+                        *br = std::array::from_fn(|j| xr[j] - tr[j]);
+                        *bi = std::array::from_fn(|j| xi[j] - ti[j]);
+                        *ar = std::array::from_fn(|j| xr[j] + tr[j]);
+                        *ai = std::array::from_fn(|j| xi[j] + ti[j]);
+                    }
                 }
+            }};
+        }
+        let block = n.min(BLOCK);
+        for (rb, ib) in re.chunks_exact_mut(block).zip(im.chunks_exact_mut(block)) {
+            // Passes of size 2 and 4 together: twiddles 1 and -i only.
+            for (r, i) in rb
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(ib.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let (x, y) = (*r, *i);
+                let (a0r, a0i) = (x[0] + x[1], y[0] + y[1]);
+                let (a1r, a1i) = (x[0] - x[1], y[0] - y[1]);
+                let (b0r, b0i) = (x[2] + x[3], y[2] + y[3]);
+                let (b1r, b1i) = (x[2] - x[3], y[2] - y[3]);
+                // b1 times -i: (x, y) -> (y, -x).
+                *r = [a0r + b0r, a1r + b1i, a0r - b0r, a1r - b1i];
+                *i = [a0i + b0i, a1i - b1r, a0i - b0i, a1i + b1r];
             }
-            tw += half;
+            let mut m = 8;
+            while m <= block {
+                pass!(rb, ib, m);
+                m *= 2;
+            }
+        }
+        let mut m = 2 * block;
+        while m <= n {
+            pass!(re, im, m);
             m *= 2;
         }
     }
@@ -138,6 +168,38 @@ fn split(re: &[f32], im: &[f32], n: usize, k: usize) -> ((f32, f32), (f32, f32))
         (0.5 * (a + c), 0.5 * (b - d)),
         (0.5 * (b + d), -0.5 * (a - c)),
     )
+}
+
+/// a += x h over complex bins (real and imaginary parts apart), every slice as long as `ar`.
+#[inline(always)]
+fn mac(ar: &mut [f32], ai: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    let n = ar.len();
+    let (ai, xr, xi, hr, hi) = (&mut ai[..n], &xr[..n], &xi[..n], &hr[..n], &hi[..n]);
+    for k in 0..n {
+        ar[k] += xr[k] * hr[k] - xi[k] * hi[k];
+        ai[k] += xr[k] * hi[k] + xi[k] * hr[k];
+    }
+}
+
+/// [`split`] over bins 0..=n/2 into `out` (L re, L im, R re, R im), each n/2 + 1 long.
+fn split_into(re: &[f32], im: &[f32], out: [&mut [f32]; 4]) {
+    let n = re.len();
+    let half = n / 2;
+    let [lr, li, rr, ri] = out;
+    let (lr, li, rr, ri) = (
+        &mut lr[..=half],
+        &mut li[..=half],
+        &mut rr[..=half],
+        &mut ri[..=half],
+    );
+    let im = &im[..n];
+    for k in 0..=half {
+        let ((a, b), (c, d)) = split(re, im, n, k);
+        lr[k] = a;
+        li[k] = b;
+        rr[k] = c;
+        ri[k] = d;
+    }
 }
 
 /// One uniformly partitioned part: pieces of `b` frames from `offset` on in the response.
@@ -231,21 +293,26 @@ impl Part {
             // A piece is complete: transform the last 2b frames into the delay line.
             debug_assert!(!self.busy);
             let [wr, wi] = &mut self.work;
-            for i in 0..n {
-                let j = (self.pos + i) & (n - 1);
-                wr[i] = self.input[0][j];
-                wi[i] = self.input[1][j];
+            // The ring from its oldest frame on.
+            let tail = n - self.pos;
+            for (w, x) in [(&mut *wr, &self.input[0]), (&mut *wi, &self.input[1])] {
+                w[..tail].copy_from_slice(&x[self.pos..n]);
+                w[tail..n].copy_from_slice(&x[..self.pos]);
             }
             self.fft.forward(wr, wi);
             self.slot = (self.slot + 1) % self.parts;
-            let o = self.slot * self.bins;
-            for k in 0..self.bins {
-                let ((lr, li), (rr, ri)) = split(wr, wi, n, k);
-                self.x[0][o + k] = lr;
-                self.x[1][o + k] = li;
-                self.x[2][o + k] = rr;
-                self.x[3][o + k] = ri;
-            }
+            let (o, bins) = (self.slot * self.bins, self.bins);
+            let [x0, x1, x2, x3] = &mut self.x;
+            split_into(
+                wr,
+                wi,
+                [
+                    &mut x0[o..o + bins],
+                    &mut x1[o..o + bins],
+                    &mut x2[o..o + bins],
+                    &mut x3[o..o + bins],
+                ],
+            );
             for a in &mut self.acc {
                 a.fill(0.0);
             }
@@ -262,20 +329,24 @@ impl Part {
             (self.step + 1) * self.parts / self.hops,
         );
         let bins = self.bins;
+        let [ar, ai, br, bi] = &mut self.acc;
+        let (ar, ai, br, bi) = (
+            &mut ar[..bins],
+            &mut ai[..bins],
+            &mut br[..bins],
+            &mut bi[..bins],
+        );
         for p in from..to {
             let s = (self.slot + self.parts - p) % self.parts;
             let (xo, ho) = (s * bins, p * bins);
-            let [ar, ai, br, bi] = &mut self.acc;
             let (x0, x1) = (&self.x[0][xo..xo + bins], &self.x[1][xo..xo + bins]);
             let (x2, x3) = (&self.x[2][xo..xo + bins], &self.x[3][xo..xo + bins]);
             let (h0, h1) = (&self.h[0][ho..ho + bins], &self.h[1][ho..ho + bins]);
             let (h2, h3) = (&self.h[2][ho..ho + bins], &self.h[3][ho..ho + bins]);
-            for k in 0..bins {
-                ar[k] += x0[k] * h0[k] - x1[k] * h1[k];
-                ai[k] += x0[k] * h1[k] + x1[k] * h0[k];
-                br[k] += x2[k] * h2[k] - x3[k] * h3[k];
-                bi[k] += x2[k] * h3[k] + x3[k] * h2[k];
-            }
+            // Every slice is exactly `bins` long (and the accumulators are slices, not the
+            // vectors that own them), so the loop runs without bounds checks, in vectors.
+            mac(ar, ai, x0, x1, h0, h1);
+            mac(br, bi, x2, x3, h2, h3);
         }
         self.step += 1;
         if self.step < self.hops {
@@ -294,12 +365,19 @@ impl Part {
             wi[k] = -ai[j] + br[j];
         }
         self.fft.inverse_unscaled(wr, wi);
-        let mask = ring[0].len() - 1;
-        let first = self.end + self.offset as u64 + HOP as u64 - self.b as u64;
-        for i in 0..self.b {
-            let at = (first as usize + i) & mask;
-            ring[0][at] += wr[self.b + i];
-            ring[1][at] += wi[self.b + i];
+        let len = ring[0].len();
+        let first =
+            (self.end + self.offset as u64 + HOP as u64 - self.b as u64) as usize & (len - 1);
+        // In at most two runs (where the ring wraps).
+        let b = self.b;
+        let run = (len - first).min(b);
+        for (r, w) in ring.iter_mut().zip([&wr[b..2 * b], &wi[b..2 * b]]) {
+            for (y, x) in r[first..first + run].iter_mut().zip(&w[..run]) {
+                *y += x;
+            }
+            for (y, x) in r[..b - run].iter_mut().zip(&w[run..]) {
+                *y += x;
+            }
         }
         self.busy = false;
     }

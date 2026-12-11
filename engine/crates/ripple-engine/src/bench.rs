@@ -1900,3 +1900,191 @@ pub fn run_synth2(tracks: usize, voices: usize, block: usize, blocks: usize, fm:
     warm_up(&mut engine, &mut left, &mut right);
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
+
+// ---- Rows the M17 referee added: racks, the cue bus, Audio From at 128 tracks ----
+
+/// Tracks each with one Audio Effect Rack of `chains` parallel chains, an EQ in each, and two
+/// macros mapped to the first chain's EQ (so the rack's settings are worked out every block,
+/// as automation or a moving macro makes them).
+pub fn run_rack(tracks: usize, block: usize, blocks: usize, chains: usize) -> Report {
+    use crate::chain::{rack_defaults, MacroMap, Order, RackLayout, FLOATS, RACK};
+    let chains = chains.clamp(1, crate::chain::RACK_CHAINS);
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * (chains + 6) + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let sample = noise_sample(0x2468_ace1, 0.2);
+    let eq = [1.0, 40.0, 120.0, 2.0, 1000.0, -3.0, 0.9, 8000.0, 1.5];
+    let mut rack = [0.0f32; FLOATS];
+    rack_defaults(&mut rack);
+    rack[0] = 0.4;
+    rack[1] = 0.7;
+    for t in 0..tracks {
+        ctl.send(Command::AddClip {
+            track: t,
+            clip: Clip::whole(1, 0, sample.clone()),
+        })
+        .unwrap();
+        let device = ctl.device(RACK, true, &rack);
+        ctl.send(Command::SetDevice {
+            track: t,
+            slot: 0,
+            device,
+        })
+        .unwrap();
+        for c in 0..chains {
+            let device = ctl.device(1, true, &eq);
+            ctl.send(Command::SetDevice {
+                track: t,
+                slot: 1 + c,
+                device,
+            })
+            .unwrap();
+        }
+        let mut layout = RackLayout {
+            count: chains as u8,
+            map_count: 2,
+            ..Default::default()
+        };
+        for (c, chain) in layout.chains.iter_mut().take(chains).enumerate() {
+            *chain = Order::new(&[1 + c as u16]);
+        }
+        for (k, param) in [(0u8, 3u32), (1, 5)] {
+            layout.maps[k as usize] = MacroMap {
+                macro_index: k,
+                target: 1,
+                param,
+                min: -12.0,
+                max: 6.0,
+                log: false,
+            };
+        }
+        ctl.send(Command::SetRackLayout {
+            track: t,
+            slot: 0,
+            layout: Box::new(layout),
+        })
+        .unwrap();
+        ctl.send(Command::SetDeviceOrder {
+            track: t,
+            order: Order::new(&[0]),
+        })
+        .unwrap();
+        let (mut l, mut r) = (vec![0.0; block], vec![0.0; block]);
+        engine.process(&mut l, &mut r);
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// The mix of [`run_taps`] (EQ and a send on every track) with the cue bus playing a preview
+/// when `cue` (a browser preview while the song plays).
+pub fn run_cue(tracks: usize, block: usize, blocks: usize, cue: bool) -> Report {
+    let (mut engine, mut ctl) = mix_with_sends(tracks, block, 0x0bad_cafe);
+    if cue {
+        let preview = noise_sample(0x5eed_1234, 0.3);
+        ctl.send(Command::SetCue {
+            sample: Some(preview),
+            gain: 0.5,
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// The mix of [`run_taps`] where, when `routed`, every odd track takes Audio From the track
+/// before it (after its devices) and is armed, so it monitors that track (resampling a
+/// track); and every fourth track's compressor is keyed by track 0 before its fader.
+pub fn run_audio_from(tracks: usize, block: usize, blocks: usize, routed: bool) -> Report {
+    use crate::routing::Tap;
+    let (mut engine, mut ctl) = mix_with_sends(tracks, block, 0x7777_1111);
+    if routed {
+        for t in (1..tracks).step_by(2) {
+            ctl.send(Command::SetAudioFrom {
+                track: t,
+                from: Some((t - 1, Tap::PostFx)),
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackArm {
+                track: t,
+                arm: true,
+            })
+            .unwrap();
+        }
+        for t in (4..tracks).step_by(4) {
+            ctl.send(Command::SetTrackComp {
+                track: t,
+                comp: CompSettings {
+                    on: true,
+                    threshold_db: -30.0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            ctl.send(Command::SetSidechainSource {
+                track: t,
+                key: 0,
+                index: 0,
+                source: Some(0),
+                tap: Tap::PreFx,
+            })
+            .unwrap();
+        }
+        let (mut l, mut r) = (vec![0.0; block], vec![0.0; block]);
+        engine.process(&mut l, &mut r);
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// An engine with a clip, an EQ and a send on each of `tracks` tracks (not yet playing).
+fn mix_with_sends(tracks: usize, block: usize, seed: u32) -> (Engine, crate::Controller) {
+    let (engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 8 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let sample = noise_sample(seed, 0.2);
+    for t in 0..tracks {
+        ctl.send(Command::AddClip {
+            track: t,
+            clip: Clip::whole(1, 0, sample.clone()),
+        })
+        .unwrap();
+        let eq = EqSettings {
+            on: true,
+            cut: 40.0,
+            low_db: 2.0,
+            ..Default::default()
+        };
+        ctl.send(Command::SetTrackEq { track: t, eq }).unwrap();
+        ctl.send(Command::SetTrackSend {
+            track: t,
+            send: 0,
+            amount: 0.3,
+        })
+        .unwrap();
+    }
+    (engine, ctl)
+}

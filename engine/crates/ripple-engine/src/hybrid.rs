@@ -184,6 +184,104 @@ pub fn impulse_response(key: &IrKey) -> (Vec<f32>, Vec<f32>) {
         let (k_lo, k_mid, k_hi) = (k(rt_low), k(rt), k(rt_high));
         let start = HOP + (0.002 * FS) as usize;
         let hold = (seconds * 0.85 * FS) as usize;
+        // The decays as running products (f64, so a whole response drifts by far less than
+        // f32's precision), not an `exp` per band per frame: on the web the response is made
+        // in the audio worklet, between blocks.
+        let step = |kk: f32| if gated { 1.0 } else { (kk as f64).exp() };
+        let (s_lo, s_mid, s_hi) = (step(k_lo), step(k_mid), step(k_hi));
+        let s_attack = (-1.0 / (attack as f64 * FS as f64)).exp();
+        let s_gate = (-1.0 / (0.004 * FS as f64)).exp();
+        let (mut e_lo, mut e_mid, mut e_hi, mut e_attack) = (1.0f64, 1.0, 1.0, 1.0);
+        let mut e_gate = s_gate;
+        for (i, v) in h.iter_mut().enumerate().skip(start) {
+            let x = noise.sample();
+            lo += a_lo * (x - lo);
+            hi_lp += a_hi * (x - hi_lp);
+            let (band_lo, band_hi) = (lo, x - hi_lp);
+            let band_mid = x - band_lo - band_hi;
+            let mut y = band_lo * e_lo as f32 * 1.4
+                + band_mid * e_mid as f32
+                + band_hi * e_hi as f32 * (1.0 + tilt);
+            // Density builds up over the attack.
+            y *= (1.0 - e_attack) as f32;
+            if gated {
+                // Holds, then stops within a few ms.
+                if i - start > hold {
+                    y *= e_gate as f32;
+                    e_gate *= s_gate;
+                }
+            }
+            *v = y;
+            e_lo *= s_lo;
+            e_mid *= s_mid;
+            e_hi *= s_hi;
+            e_attack *= s_attack;
+        }
+        // Early reflections: taps spread over the span, each ear its own.
+        let span = span * (0.4 + 0.6 * key.size);
+        let mut level = er_level;
+        for j in 0..taps {
+            let r = 0.5 + 0.5 * noise.sample();
+            let at =
+                HOP + (0.003 * FS) as usize + ((j as f32 + r) / taps as f32 * span * FS) as usize;
+            if at + 2 < len {
+                let sign = if noise.sample() > 0.0 { 1.0 } else { -1.0 };
+                // A little smeared (absorption), not a single sample.
+                h[at] += sign * level * 0.6;
+                h[at + 1] += sign * level * 0.3;
+                h[at + 2] += sign * level * 0.1;
+            }
+            level *= 0.86;
+        }
+    }
+    // Same energy for every response: the louder ear sets the scale.
+    let energy = out
+        .iter()
+        .map(|h| h.iter().map(|v| v * v).sum::<f32>())
+        .fold(0.0f32, f32::max)
+        .max(1e-12);
+    let scale = (0.35 / energy).sqrt();
+    for h in &mut out {
+        for v in h.iter_mut() {
+            *v *= scale;
+        }
+    }
+    let [l, r] = out;
+    (l, r)
+}
+
+/// The response as first written, an `exp` per band per frame, kept to check
+/// [`impulse_response`] against.
+#[cfg(test)]
+/// The impulse responses (left, right) for a key, with nothing in the first [`HOP`] frames
+/// (the convolver's latency is taken off them: see [`HybridMemory`]). Their energy is
+/// normalised, so every kind and decay sounds about as loud.
+pub(crate) fn impulse_response_reference(key: &IrKey) -> (Vec<f32>, Vec<f32>) {
+    let rt = key.decay.clamp(0.2, IR_MAX_S);
+    let gated = key.kind == IrKind::Gated;
+    let seconds = if gated {
+        (0.12 + 0.25 * rt).min(1.2)
+    } else {
+        (rt * 1.05).min(IR_MAX_S)
+    };
+    let len = (seconds * FS) as usize + HOP;
+    let (taps, span, er_level, attack, tilt) = key.kind.shape();
+    let rt_low = rt * 1.15;
+    let rt_high = rt * (1.0 - 0.8 * key.damp.clamp(0.0, 1.0)).max(0.08);
+    let mut out = [vec![0.0f32; len], vec![0.0f32; len]];
+    for (c, h) in out.iter_mut().enumerate() {
+        let mut noise = Noise(
+            0x1234_5678
+                ^ (c as u32).wrapping_mul(0x9e37_79b9)
+                ^ (key.kind as u32).wrapping_mul(0x85eb_ca6b),
+        );
+        // The late tail: three bands of noise, each decaying at its own rate.
+        let (a_lo, a_hi) = (crate::fx2::one_pole(400.0), crate::fx2::one_pole(2500.0));
+        let (mut lo, mut hi_lp) = (0.0f32, 0.0f32);
+        let k = |rt: f32| -6.907_755 / (rt * FS); // ln(1e-3) per frame
+        let (k_lo, k_mid, k_hi) = (k(rt_low), k(rt), k(rt_high));
+        let start = HOP + (0.002 * FS) as usize;
+        let hold = (seconds * 0.85 * FS) as usize;
         for (i, v) in h.iter_mut().enumerate().skip(start) {
             let t = (i - start) as f32;
             let x = noise.sample();
@@ -399,6 +497,27 @@ impl Hybrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_response_made_with_running_decays_matches_the_one_made_with_exp() {
+        for kind in IrKind::ALL {
+            for (decay, size, damp) in [(0.3, 0.2, 0.0), (2.5, 0.6, 0.5), (6.0, 1.0, 1.0)] {
+                let key = IrKey {
+                    kind,
+                    decay,
+                    size,
+                    damp,
+                };
+                let (l, r) = impulse_response(&key);
+                let (wl, wr) = impulse_response_reference(&key);
+                assert_eq!((l.len(), r.len()), (wl.len(), wr.len()));
+                let peak = wl.iter().chain(&wr).fold(0.0f32, |m, v| m.max(v.abs()));
+                for (a, b) in l.iter().chain(&r).zip(wl.iter().chain(&wr)) {
+                    assert!((a - b).abs() <= 1e-5 * peak, "{kind:?} {decay}: {a} vs {b}");
+                }
+            }
+        }
+    }
 
     fn decay_time(h: &[f32]) -> f32 {
         // Schroeder backward integration: where the energy left falls 30 dB, doubled (T30 → RT60).

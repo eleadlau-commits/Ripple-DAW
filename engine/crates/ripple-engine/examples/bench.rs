@@ -191,6 +191,22 @@ fn main() {
         print(bench::run_taps(64, block, 2000, false));
         print(bench::run_taps(64, block, 2000, true));
     }
+    println!("tracks each with an Audio Effect Rack of 8 chains (an EQ in each, two macros moving the first):");
+    for &block in &[32, 128] {
+        for &tracks in &[32, 64] {
+            print(bench::run_rack(tracks, block, 1000, 8));
+        }
+    }
+    println!("tracks with EQ and a send, then with the cue bus playing a preview:");
+    for &block in &[32, 128] {
+        print(bench::run_cue(64, block, 2000, false));
+        print(bench::run_cue(64, block, 2000, true));
+    }
+    println!("128 tracks with EQ and a send, then every odd track taking Audio From the one before it (armed, monitoring) and every fourth keyed by track 0:");
+    for &block in &[32, 128] {
+        print(bench::run_audio_from(128, block, 2000, false));
+        print(bench::run_audio_from(128, block, 2000, true));
+    }
     println!("warped tracks (a recording at 100 bpm in a song near 120, the tempo moving every 50 blocks): a render played plainly, then warped in the engine as it plays, Tones, then Re-Pitch:");
     for &block in &[64, 128] {
         print(bench::run_warped(64, block, 2000, None));

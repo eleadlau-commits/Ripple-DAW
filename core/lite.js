@@ -3936,7 +3936,18 @@ export function deviceName(d) {
 export const AUDIO_KINDS = Object.keys(DEVICE_KINDS).filter((k) => DEVICE_KINDS[k].role === 'audio');
 export const MIDI_KINDS = Object.keys(DEVICE_KINDS).filter((k) => DEVICE_KINDS[k].role === 'midi');
 
-const getPath = (o, path) => path.split('.').reduce((a, k) => (a == null ? a : a[k]), o);
+// A dotted path's parts, split once (deviceFloats reads every device's layout on each sync).
+const PATH_PARTS = new Map();
+const getPath = (o, path) => {
+  let parts = PATH_PARTS.get(path);
+  if (!parts) PATH_PARTS.set(path, (parts = path.split('.')));
+  let a = o;
+  for (const k of parts) {
+    if (a == null) return a;
+    a = a[k];
+  }
+  return a;
+};
 // A device's automatable parameters: { field, name, min, max, unit, log }.
 export function kindParams(kind) {
   const k = DEVICE_KINDS[kind];

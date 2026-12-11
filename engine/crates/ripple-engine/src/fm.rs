@@ -16,7 +16,9 @@
 use crate::drift::pick_voice;
 use crate::fx2::{flush, note_hz};
 use crate::synth::{Adsr, Controls, Env, Rates, Stage};
-use crate::wavetable::{fast_sine, svf_coefs, svf_tick};
+#[cfg(test)]
+use crate::wavetable::svf_tick;
+use crate::wavetable::{fast_sine, svf_coefs};
 use crate::SAMPLE_RATE;
 
 const FS: f32 = SAMPLE_RATE as f32;
@@ -251,6 +253,147 @@ pub fn op_freq(op: &Operator, note_hz: f32) -> f32 {
     }
 }
 
+/// Voices run side by side in [`Fm::process`].
+const LANES: usize = 8;
+
+/// `floor(p)` for |p| < 2^22 without an integer conversion (whose saturating form does not
+/// vectorise on SSE2): adding and taking away 1.5 * 2^23 rounds to the nearest whole number.
+#[inline(always)]
+fn lane_floor(p: f32) -> f32 {
+    const BIG: f32 = 12_582_912.0;
+    let r = (p + BIG) - BIG;
+    if r > p {
+        r - 1.0
+    } else {
+        r
+    }
+}
+
+/// [`sine`] in a form that vectorises, to the bit: `p - floor(p)` is exactly the remainder
+/// `rem_euclid` gives, and 2r - 1, with r in whole 2^-32ths, is the position `fast_sine`
+/// works from.
+// Not `clamp`: that keeps a NaN, and a NaN must read as the bottom of the range here.
+#[allow(clippy::manual_clamp)]
+#[inline(always)]
+fn lane_sine(p: f32) -> f32 {
+    // Far beyond any phase an operator reaches; NaN becomes -2^22 (and so a 0, as in `sine`).
+    let p = p.max(-4_194_304.0).min(4_194_304.0);
+    let r = p - lane_floor(p);
+    // `fast_sine` takes whole 2^-32ths of a cycle: below 2^-9, r has finer steps than that.
+    let r = if r < 1.0 / 512.0 {
+        lane_floor(r * 4_294_967_296.0) * (1.0 / 4_294_967_296.0)
+    } else {
+        r
+    };
+    let x = (r * 2.0 - 1.0).min(1.0);
+    let y = 4.0 * x * (1.0 - x.abs());
+    -(y * (0.775 + 0.225 * y.abs()))
+}
+
+/// Steps an envelope through `out.len()` frames into lane `l`, as [`Env::next`] frame by frame
+/// would, the common stages without a branch per frame.
+#[inline]
+fn env_run(e: &mut Env, r: &Rates, out: &mut [[f32; LANES]], l: usize) {
+    let mut i = 0;
+    while i < out.len() {
+        match e.stage {
+            Stage::Sustain => {
+                e.level = r.sustain;
+                for f in out[i..].iter_mut() {
+                    f[l] = r.sustain;
+                }
+                return;
+            }
+            Stage::Idle => {
+                for f in out[i..].iter_mut() {
+                    f[l] = e.level;
+                }
+                return;
+            }
+            Stage::Decay => {
+                // As `next`, until it settles.
+                while i < out.len() {
+                    e.level = r.sustain + (e.level - r.sustain) * r.decay;
+                    if (e.level - r.sustain).abs() < 1e-4 {
+                        e.level = r.sustain;
+                        e.stage = Stage::Sustain;
+                        out[i][l] = e.level;
+                        i += 1;
+                        break;
+                    }
+                    out[i][l] = e.level;
+                    i += 1;
+                }
+            }
+            _ => {
+                out[i][l] = e.next(r);
+                i += 1;
+            }
+        }
+    }
+}
+
+/// One control stretch's voices, a lane each (see [`Fm::batch`]).
+#[derive(Debug, Clone, Copy)]
+struct FmLanes {
+    phase: [[f32; LANES]; OPS],
+    dt: [[f32; LANES]; OPS],
+    lvl: [[f32; LANES]; OPS],
+    env: [[[f32; LANES]; CONTROL]; OPS],
+    fb: [[f32; LANES]; 2],
+    filt: [[f32; LANES]; 4],
+    co: [[f32; LANES]; 4],
+    /// Scratch: each operator's output, what modulates the one running, what is heard.
+    out: [[[f32; LANES]; CONTROL]; OPS],
+    pm: [[f32; LANES]; CONTROL],
+    heard: [[f32; LANES]; CONTROL],
+}
+
+impl Default for FmLanes {
+    fn default() -> Self {
+        Self {
+            phase: [[0.0; LANES]; OPS],
+            dt: [[0.0; LANES]; OPS],
+            lvl: [[0.0; LANES]; OPS],
+            env: [[[0.0; LANES]; CONTROL]; OPS],
+            fb: [[0.0; LANES]; 2],
+            filt: [[0.0; LANES]; 4],
+            co: [[0.0; LANES]; 4],
+            out: [[[0.0; LANES]; CONTROL]; OPS],
+            pm: [[0.0; LANES]; CONTROL],
+            heard: [[0.0; LANES]; CONTROL],
+        }
+    }
+}
+
+/// The state-variable filter ([`svf_tick`]'s arithmetic) on every lane, frame by frame.
+#[inline(always)]
+fn svf_lanes<const MODE: u8>(
+    s1: &mut [f32; LANES],
+    s2: &mut [f32; LANES],
+    co: &[[f32; LANES]; 4],
+    x: &mut [[f32; LANES]],
+) {
+    let [a0, a1, a2, a3] = co;
+    for xs in x.iter_mut() {
+        for l in 0..LANES {
+            let x = xs[l];
+            let (z1, z2) = (s1[l], s2[l]);
+            let v3 = x - z2;
+            let v1 = a0[l] * z1 + a1[l] * v3;
+            let v2 = z2 + a1[l] * z1 + a2[l] * v3;
+            s1[l] = 2.0 * v1 - z1;
+            s2[l] = 2.0 * v2 - z2;
+            xs[l] = match MODE {
+                0 => v2,
+                1 => x - a3[l] * v1 - v2,
+                2 => v1,
+                _ => x - a3[l] * v1,
+            };
+        }
+    }
+}
+
 #[inline]
 fn sine(p: f32) -> f32 {
     fast_sine((p.rem_euclid(1.0) * 4_294_967_296.0) as u32)
@@ -316,6 +459,7 @@ pub struct Fm {
     controls: Controls,
     lfo: f32,
     last: f32,
+    lanes: FmLanes,
 }
 
 impl Default for Fm {
@@ -336,6 +480,7 @@ impl Fm {
             controls: Controls::default(),
             lfo: 0.0,
             last: f32::NAN,
+            lanes: FmLanes::default(),
         };
         f.set(&FmSettings::default());
         f
@@ -432,6 +577,272 @@ impl Fm {
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        let n = left.len().min(right.len());
+        if !self.active() {
+            return false;
+        }
+        let s = self.s;
+        let carriers = CARRIERS[s.algorithm];
+        let bend = crate::dsp::bend_semitones(self.controls.bend, 0.0, 0.0);
+        let vib_amt = s.lfo_pitch + self.controls.modulation * 0.5;
+        let glide = if s.glide_ms > 0.0 {
+            1.0 - (-(CONTROL as f32) / (s.glide_ms * 0.001 * FS)).exp()
+        } else {
+            1.0
+        };
+        let mut c0 = 0;
+        while c0 < n {
+            let m = (n - c0).min(CONTROL);
+            let vib = sine(self.lfo) * vib_amt;
+            self.lfo = (self.lfo + m as f32 * s.lfo_rate / FS).fract();
+            // The sounding voices, LANES at a time, in voice order (so each frame's sum adds
+            // them up in the same order as one voice after another would).
+            let mut idx = [0u16; LANES];
+            let mut count = 0;
+            for vi in 0..self.voices.len() {
+                if self.voices[vi].active_for(carriers) {
+                    idx[count] = vi as u16;
+                    count += 1;
+                    if count == LANES {
+                        self.batch(
+                            &idx,
+                            &mut left[c0..c0 + m],
+                            &mut right[c0..c0 + m],
+                            [bend, vib],
+                            glide,
+                        );
+                        count = 0;
+                    }
+                }
+            }
+            if count > 0 {
+                self.batch(
+                    &idx[..count],
+                    &mut left[c0..c0 + m],
+                    &mut right[c0..c0 + m],
+                    [bend, vib],
+                    glide,
+                );
+            }
+            c0 += m;
+        }
+        true
+    }
+
+    /// One control stretch (at most [`CONTROL`] frames) of up to [`LANES`] voices side by side:
+    /// every lane does the arithmetic the voice-by-voice loop ([`Fm::process_reference`] in the
+    /// tests) does for its voice, so the compiler can run the lanes as vectors. The envelopes,
+    /// which branch per stage, are stepped per voice first.
+    fn batch(
+        &mut self,
+        idx: &[u16],
+        left: &mut [f32],
+        right: &mut [f32],
+        shift: [f32; 2],
+        glide: f32,
+    ) {
+        let s = self.s;
+        let m = left.len().min(right.len()).min(CONTROL);
+        let alg = s.algorithm;
+        let mods = MODULATORS[alg];
+        let carriers = CARRIERS[alg];
+        let fb_amt = s.feedback * 0.25;
+        let gain = self.gain;
+        let Fm {
+            lanes: b,
+            voices,
+            rates,
+            frates,
+            ..
+        } = self;
+        // Whether each operator runs: one whose level is 0 and is not heard is skipped (its
+        // phase held), as in the voice-by-voice loop. A voice's level is 0 only when the
+        // operator's is (velocities are above 0), so this is the same for every lane.
+        let on: [bool; OPS] =
+            std::array::from_fn(|k| !(s.ops[k].level == 0.0 && carriers & (1 << k) == 0));
+        // Lanes without a voice: silent and still (their output is not used).
+        for l in idx.len()..LANES {
+            for k in 0..OPS {
+                (b.phase[k][l], b.dt[k][l], b.lvl[k][l]) = (0.0, 0.0, 0.0);
+                for f in b.env[k][..m].iter_mut() {
+                    f[l] = 0.0;
+                }
+            }
+            for q in b.fb.iter_mut().chain(&mut b.filt).chain(&mut b.co) {
+                q[l] = 0.0;
+            }
+        }
+        for (l, &vi) in idx.iter().enumerate() {
+            let v = &mut voices[vi as usize];
+            v.pitch += (v.target - v.pitch) * glide;
+            let hz = note_hz(v.pitch + shift[0] + shift[1]);
+            for k in 0..OPS {
+                let op = &s.ops[k];
+                b.lvl[k][l] = op.level * (1.0 - op.velocity + op.velocity * v.velocity);
+                b.dt[k][l] = op_freq(op, hz) / FS;
+                b.phase[k][l] = v.phase[k];
+            }
+            if s.filter > 0 {
+                let oct = s.filter_env * 5.0 * v.fenv.level;
+                let c = svf_coefs((s.cutoff * oct.exp2()).clamp(20.0, 0.45 * FS), s.res * 0.95);
+                for (q, cq) in b.co.iter_mut().zip(c) {
+                    q[l] = cq;
+                }
+            }
+            for _ in 0..m {
+                v.fenv.next(frates);
+            }
+            b.fb[0][l] = v.fb[0];
+            b.fb[1][l] = v.fb[1];
+            for (q, f) in b.filt.iter_mut().zip(v.filt) {
+                q[l] = f;
+            }
+        }
+        // The envelopes. While every voice's is decaying or holding (most of the time), all
+        // lanes step together: a held level is the sustain, which the decay step leaves as it
+        // is, so both are one formula, and the step that settles snaps to the sustain as
+        // `Env::next` does. Otherwise voice by voice.
+        for k in 0..OPS {
+            let r = &rates[k];
+            let steady = idx.iter().all(|&vi| {
+                matches!(
+                    voices[vi as usize].env[k].stage,
+                    Stage::Decay | Stage::Sustain
+                )
+            });
+            if steady {
+                let mut lv = [r.sustain; LANES];
+                for (l, &vi) in idx.iter().enumerate() {
+                    let e = &voices[vi as usize].env[k];
+                    // A held level is the sustain as it is now (it may just have changed).
+                    if e.stage == Stage::Decay {
+                        lv[l] = e.level;
+                    }
+                }
+                let (sus, dec) = (r.sustain, r.decay);
+                for f in b.env[k][..m].iter_mut() {
+                    for v in lv.iter_mut() {
+                        let y = sus + (*v - sus) * dec;
+                        *v = if (y - sus).abs() < 1e-4 { sus } else { y };
+                    }
+                    *f = lv;
+                }
+                for (l, &vi) in idx.iter().enumerate() {
+                    let e = &mut voices[vi as usize].env[k];
+                    e.level = lv[l];
+                    if lv[l] == sus {
+                        e.stage = Stage::Sustain;
+                    }
+                }
+            } else {
+                for (l, &vi) in idx.iter().enumerate() {
+                    env_run(&mut voices[vi as usize].env[k], r, &mut b.env[k][..m], l);
+                }
+            }
+        }
+        // Operator by operator, from 4 down to 1 (modulators always have higher numbers, so
+        // everything an operator hears is done before it), each over the whole stretch.
+        let heard = &mut b.heard[..m];
+        heard.fill([0.0; LANES]);
+        for k in (0..OPS).rev() {
+            if !on[k] {
+                b.out[k][..m].fill([0.0; LANES]);
+                continue;
+            }
+            let pm = &mut b.pm[..m];
+            pm.fill([0.0; LANES]);
+            for (j, out) in b.out.iter().enumerate() {
+                if mods[k] & (1 << j) != 0 {
+                    for (p, o) in pm.iter_mut().zip(&out[..m]) {
+                        for l in 0..LANES {
+                            p[l] += o[l];
+                        }
+                    }
+                }
+            }
+            let (mut ph, dt, lvl) = (b.phase[k], b.dt[k], b.lvl[k]);
+            let (env, out) = (&b.env[k][..m], &mut b.out[k][..m]);
+            if k == OPS - 1 && fb_amt > 0.0 {
+                let [mut f0, mut f1] = b.fb;
+                for ((o, p), e) in out.iter_mut().zip(pm.iter()).zip(env) {
+                    let mut y = [0.0f32; LANES];
+                    for l in 0..LANES {
+                        let pm = p[l] + fb_amt * (f0[l] + f1[l]);
+                        y[l] = lane_sine(ph[l] + DEPTH * pm) * e[l] * lvl[l];
+                        let q = ph[l] + dt[l];
+                        ph[l] = if q >= 1.0 { q - lane_floor(q) } else { q };
+                    }
+                    f1 = f0;
+                    f0 = y;
+                    *o = y;
+                }
+                b.fb = [f0, f1];
+            } else {
+                for ((o, p), e) in out.iter_mut().zip(pm.iter()).zip(env) {
+                    for l in 0..LANES {
+                        o[l] = lane_sine(ph[l] + DEPTH * p[l]) * e[l] * lvl[l];
+                        let q = ph[l] + dt[l];
+                        ph[l] = if q >= 1.0 { q - lane_floor(q) } else { q };
+                    }
+                }
+                if k == OPS - 1 {
+                    let [f0, f1] = &mut b.fb;
+                    if let (Some(a), Some(z)) = (out.last(), out.len().checked_sub(2)) {
+                        *f1 = out[z];
+                        *f0 = *a;
+                    } else if let Some(a) = out.last() {
+                        *f1 = *f0;
+                        *f0 = *a;
+                    }
+                }
+            }
+            b.phase[k] = ph;
+            if carriers & (1 << k) != 0 {
+                for (h, o) in heard.iter_mut().zip(out.iter()) {
+                    for l in 0..LANES {
+                        h[l] += o[l];
+                    }
+                }
+            }
+        }
+        if s.filter > 0 {
+            let [s1, s2, _, _] = &mut b.filt;
+            match s.filter - 1 {
+                0 => svf_lanes::<0>(s1, s2, &b.co, heard),
+                1 => svf_lanes::<1>(s1, s2, &b.co, heard),
+                2 => svf_lanes::<2>(s1, s2, &b.co, heard),
+                _ => svf_lanes::<3>(s1, s2, &b.co, heard),
+            }
+        }
+        let used = idx.len();
+        for ((h, l), r) in heard.iter().zip(left.iter_mut()).zip(right.iter_mut()) {
+            let (mut sl, mut sr) = (*l, *r);
+            for v in &h[..used] {
+                let y = v * gain;
+                sl += y;
+                sr += y;
+            }
+            *l = sl;
+            *r = sr;
+        }
+        for (l, &vi) in idx.iter().enumerate() {
+            let v = &mut voices[vi as usize];
+            for k in 0..OPS {
+                v.phase[k] = b.phase[k][l];
+            }
+            v.fb = [b.fb[0][l], b.fb[1][l]];
+            for (f, q) in v.filt.iter_mut().zip(&b.filt) {
+                *f = q[l];
+            }
+            for f in v.filt.iter_mut().chain(v.fb.iter_mut()) {
+                flush(f);
+            }
+        }
+    }
+
+    /// The voice-by-voice loop the batched one replaced, kept to check it against.
+    #[cfg(test)]
+    pub(crate) fn process_reference(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
         let n = left.len().min(right.len());
         if !self.active() {
             return false;
@@ -656,6 +1067,120 @@ mod tests {
                 assert_eq!(m & ((1 << (k + 1)) - 1), 0, "algorithm {a}, operator {k}");
             }
             assert!(CARRIERS[a] & 1 != 0);
+        }
+    }
+
+    /// Runs two copies of one synth side by side, the batched loop and the voice-by-voice one,
+    /// through the same events (odd block sizes, bend and mod wheel halfway), and returns the
+    /// largest difference and the peak.
+    fn batched_against_reference(
+        s: FmSettings,
+        voices: usize,
+        notes: &[(usize, u8, f32)],
+        change: Option<(usize, FmSettings)>,
+    ) -> (f32, f32) {
+        let (mut a, mut b) = (Fm::new(voices), Fm::new(voices));
+        a.set(&s);
+        b.set(&s);
+        let blocks = [128usize, 37, 64, 1, 200, 16, 17, 96];
+        let (mut worst, mut peak) = (0.0f32, 0.0f32);
+        let mut t = 0;
+        for k in 0..400 {
+            let n = blocks[k % blocks.len()];
+            for &(at, note, vel) in notes {
+                if at >= t && at < t + n {
+                    for f in [&mut a, &mut b] {
+                        if vel > 0.0 {
+                            f.note_on(note, vel);
+                        } else {
+                            f.note_off(note);
+                        }
+                    }
+                }
+            }
+            if let Some((at, c)) = change {
+                if at >= t && at < t + n {
+                    a.set(&c);
+                    b.set(&c);
+                }
+            }
+            if k == 150 {
+                for f in [&mut a, &mut b] {
+                    f.control(crate::EventKind::Bend, 0, 0.4);
+                    f.control(crate::EventKind::Cc, 1, 0.7);
+                }
+            }
+            let (mut la, mut ra) = (vec![0.01f32; n], vec![-0.02f32; n]);
+            let (mut lb, mut rb) = (la.clone(), ra.clone());
+            let sa = a.process(&mut la, &mut ra);
+            let sb = b.process_reference(&mut lb, &mut rb);
+            assert_eq!(sa, sb, "sounding at block {k}");
+            for i in 0..n {
+                worst = worst.max((la[i] - lb[i]).abs()).max((ra[i] - rb[i]).abs());
+                peak = peak.max(lb[i].abs());
+            }
+            t += n;
+        }
+        (worst, peak)
+    }
+
+    #[test]
+    fn the_batched_voice_loop_sounds_like_the_voice_by_voice_one() {
+        let env = |a: f32, d: f32, s: f32, r: f32| Adsr {
+            attack_ms: a,
+            decay_ms: d,
+            sustain: s,
+            release_ms: r,
+        };
+        let mut patches = Vec::new();
+        for algorithm in 0..ALGORITHMS {
+            let mut s = FmSettings {
+                algorithm,
+                feedback: [0.0, 0.3, 0.9][algorithm % 3],
+                filter: (algorithm % 4) as u32,
+                filter_env: 0.5,
+                res: 0.6,
+                lfo_pitch: 0.3,
+                glide_ms: if algorithm == 4 { 80.0 } else { 0.0 },
+                ..Default::default()
+            };
+            for (k, op) in s.ops.iter_mut().enumerate() {
+                op.level = [0.9, 0.6, 0.0, 0.5][(k + algorithm) % 4];
+                op.ratio = [1.0, 2.0, 3.5, 0.5][(k * 3 + algorithm) % 4];
+                op.fine = 3.0 * k as f32;
+                op.velocity = [0.0, 0.5, 1.0, 0.3][k];
+                op.env = env(
+                    1.0 + 3.0 * k as f32,
+                    60.0 + 100.0 * k as f32,
+                    0.2 * k as f32,
+                    40.0,
+                );
+            }
+            s.ops[3].fixed = algorithm % 5 == 2;
+            s.ops[3].freq = 1234.0;
+            patches.push(s);
+        }
+        let notes: Vec<(usize, u8, f32)> = (0..12)
+            .map(|i| (i * 700, 36 + (i * 7 % 40) as u8, 0.2 + 0.07 * i as f32))
+            .chain((0..6).map(|i| (9000 + i * 1300, 36 + (i * 14 % 40) as u8, 0.0)))
+            .chain([(20_000, 60, 1.0), (20_500, 61, 0.5)])
+            .collect();
+        for (p, s) in patches.iter().enumerate() {
+            for voices in [3, 16] {
+                // Halfway, the sustain and an operator's level change under held notes.
+                let mut c = *s;
+                c.ops[1].env.sustain = 0.9;
+                c.ops[0].level = 0.4;
+                c.feedback = 0.5;
+                let (worst, peak) =
+                    batched_against_reference(*s, voices, &notes, Some((14_000, c)));
+                assert!(peak > 0.01, "patch {p} is silent");
+                // Every lane does its voice's arithmetic in the same order: the same to the bit.
+                assert!(
+                    worst == 0.0,
+                    "patch {p}, {voices} voices: {worst} against a peak of {peak}"
+                );
+            }
         }
     }
 
