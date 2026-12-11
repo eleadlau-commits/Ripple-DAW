@@ -69,6 +69,10 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   pop.hidden = true;
   root.replaceChildren(bar, body, pop);
   const g = canvas.getContext('2d');
+  // The last drawing without its playhead, and where it put the clip (see tick()).
+  const bg = document.createElement('canvas');
+  const bgg = bg.getContext('2d');
+  let shown = null;
 
   let q = { grid: 0, amount: 100, start: true, end: false }; // grid 0: the roll's grid
   try { q = { ...q, ...JSON.parse(localStorage.getItem(Q_KEY) || '{}') }; } catch { /* defaults */ }
@@ -453,11 +457,6 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       g.globalAlpha = 1;
     }
     if (st.lane) drawLane(k, color);
-    // The playhead, when it is inside the clip.
-    if (c) {
-      const t = st.src ? st.src.beat?.() ?? -1 : beatIn(c, ui.playhead ?? 0);
-      if (t >= k.from && t <= k.from + k.beats) { g.fillStyle = '#46d1e0'; g.fillRect(Math.round(k.x(t)), 0, 1.5, k.H); }
-    }
     // A readout while dragging (velocity, or the note under a moved note).
     if (st.hint) {
       g.font = '600 10px ui-monospace, Consolas, monospace';
@@ -468,7 +467,36 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       g.fillStyle = '#e8eaf0';
       g.fillText(st.hint.text, x + 5, y + 8);
     }
+    // Everything but the playhead is kept, so while playing each frame only copies it back and
+    // moves the playhead (tick).
+    if (bg.width !== canvas.width || bg.height !== canvas.height) { bg.width = canvas.width; bg.height = canvas.height; }
+    bgg.setTransform(1, 0, 0, 1, 0, 0);
+    bgg.clearRect(0, 0, bg.width, bg.height);
+    bgg.drawImage(canvas, 0, 0);
+    shown = c ? { at: c.at, offset: c.offset, from: k.from, beats: k.beats, ppb: k.ppb, H: k.H } : null;
+    drawPlayhead();
     syncVelocity();
+  }
+
+  // The playhead, when it is inside the clip, over what draw() made (`shown`).
+  function drawPlayhead() {
+    if (!shown) return;
+    const t = st.src ? st.src.beat?.() ?? -1 : beatIn(shown, ui.playhead ?? 0);
+    if (t >= shown.from && t <= shown.from + shown.beats) {
+      g.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+      g.fillStyle = '#46d1e0';
+      g.fillRect(Math.round(KEYS_W + (t - shown.from) * shown.ppb), 0, 1.5, shown.H);
+    }
+  }
+
+  // Each frame while playing: the playhead moves over the kept drawing; everything else is
+  // drawn again only when it changes (draw()).
+  function tick() {
+    if (!shown || bg.width !== canvas.width || bg.height !== canvas.height) { draw(); return; }
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.clearRect(0, 0, canvas.width, canvas.height);
+    g.drawImage(bg, 0, 0);
+    drawPlayhead();
   }
 
   const local = (e) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
@@ -904,6 +932,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     open,
     refresh,
     draw,
+    tick,
     key,
     run,
     commands: cmds.list,

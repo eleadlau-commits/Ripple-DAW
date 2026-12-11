@@ -139,6 +139,13 @@ test('follow actions: when, which (by chance), and where to', () => {
   const f = L.followOf({ on: true, linked: true, times: 2, a: 'next', b: 'stop', chanceA: 75, chanceB: 25 });
   assert.equal(followFrames(f, 48000, tempo), 96000, 'linked: twice round a 1 s loop');
   assert.equal(followFrames({ ...f, linked: false, time: 6 }, 48000, tempo), 144000, 'unlinked: 6 beats at 120 bpm');
+  // Under a tempo map: 60 bpm from bar 2 (beat 4). A clip starting on bar 2 follows 4 beats
+  // later at 60 bpm (4 s), not at the song's first tempo (2 s); one starting on beat 2 has
+  // 2 beats at 120 then 2 at 60.
+  const mapped = { ...tempo, points: [{ b: 4, bpm: 60 }] };
+  assert.equal(followFrames({ ...f, linked: false, time: 4 }, 48000, mapped, 96000), 192000);
+  assert.equal(followFrames({ ...f, linked: false, time: 4 }, 48000, mapped, 48000), 48000 + 96000);
+  assert.equal(followFrames(f, 48000, mapped, 96000), 96000, 'linked: still its loops');
   assert.deepEqual(pickFollow(f, 0.74), { action: 'next', jump: null });
   assert.deepEqual(pickFollow(f, 0.76), { action: 'stop', jump: null });
   assert.equal(pickFollow({ ...f, on: false }, 0), null);

@@ -3829,3 +3829,143 @@ fn a_player_hears_a_clips_controllers_in_time_order_with_its_notes() {
         ]
     );
 }
+
+/// Where each click of the metronome starts (its first frame is silent: a sine from zero).
+fn click_starts(l: &[f32]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut quiet = 1000;
+    for (i, x) in l.iter().enumerate() {
+        if x.abs() > 1e-6 {
+            if quiet >= 1000 {
+                out.push(i - 1);
+            }
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    out
+}
+
+fn metronome_with_latency(frames: u32) -> Vec<usize> {
+    let (mut e, mut c) = new(pdc_config());
+    // 960 bpm: a beat every 3000 frames.
+    c.send(Command::SetTempo {
+        bpm: 960.0,
+        beats: 4,
+        offset: 0,
+    })
+    .unwrap();
+    if frames > 0 {
+        let mut d = dsp::Delay::new(4096);
+        d.set(frames as usize);
+        c.send(Command::SetPlugin {
+            track: 0,
+            slot: Slot::Insert(0),
+            plugin: Some(Box::new(Shifty {
+                d,
+                frames: Arc::new(std::sync::atomic::AtomicU32::new(frames)),
+            })),
+        })
+        .unwrap();
+    }
+    c.send(Command::SetMetronome(true)).unwrap();
+    c.send(Command::Play).unwrap();
+    let (l, _) = run(&mut e, 7000);
+    assert_eq!(c.status().latency(), frames);
+    click_starts(&l)
+}
+
+#[test]
+fn the_metronome_is_as_late_as_the_compensated_song() {
+    assert_eq!(metronome_with_latency(0), [0, 3000, 6000]);
+    // The song comes out 400 frames late (a clip on beat two is heard at 3400): so do the
+    // clicks.
+    assert_eq!(metronome_with_latency(400), [400, 3400, 6400]);
+}
+
+fn chased_and_stepped(notes_in_block: u64, lanes: u8) -> Vec<f32> {
+    let (mut e, mut c) = new(Config {
+        max_block: 4096,
+        ..small_config()
+    });
+    synth_track(&mut c);
+    let notes: Vec<Note> = (0..notes_in_block)
+        .map(|k| Note {
+            start: 1000 + k,
+            len: 1,
+            pitch: 40 + (k % 40) as u8,
+            velocity: 0.5,
+        })
+        .collect();
+    // Each lane: a step at 0 and the step that replaces it exactly where the playhead lands.
+    let mut controls = Vec::new();
+    for n in 0..lanes {
+        controls.push(ctl(0, EventKind::Cc, 20 + n, 0.25));
+        controls.push(ctl(1000, EventKind::Cc, 20 + n, 0.75));
+    }
+    controls.push(ctl(0, EventKind::Cc, 1, 0.25));
+    controls.push(ctl(1000, EventKind::Cc, 1, 0.75));
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: MidiClip {
+            id: 1,
+            start: 0,
+            len: 48_000,
+            notes: Arc::new(Notes::with_controls(notes, controls)),
+        },
+    })
+    .unwrap();
+    c.send(Command::Seek(1000)).unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 1024);
+    vec![e.tracks[0].synth.controls().modulation]
+}
+
+#[test]
+fn a_step_on_the_frame_a_jump_lands_on_wins_over_the_chased_value() {
+    // A seek onto a lane's step: the lane is chased (its value before) and the step itself
+    // follows on the same frame, so the step must win, however busy the block is (here 112
+    // notes in it: the sort used to swap equal frames once a block held a couple of hundred
+    // events).
+    for notes in [0, 3, 112, 196, 300] {
+        assert_eq!(chased_and_stepped(notes, 1), [0.75], "{notes} notes");
+    }
+}
+
+#[test]
+fn the_loop_coming_round_lets_the_sustain_pedal_up() {
+    let (mut e, mut c) = small();
+    synth_track(&mut c);
+    // A note at 100, the pedal pressed at 500: the loop is 0..1000.
+    let note = Note {
+        start: 100,
+        len: 50,
+        pitch: 69,
+        velocity: 1.0,
+    };
+    let notes = Notes::with_controls(vec![note], vec![ctl(500, EventKind::Cc, 64, 1.0)]);
+    c.send(Command::AddMidiClip {
+        track: 0,
+        clip: MidiClip {
+            id: 1,
+            start: 0,
+            len: 48_000,
+            notes: Arc::new(notes),
+        },
+    })
+    .unwrap();
+    c.send(Command::SetLoop(Some((0, 1000)))).unwrap();
+    c.send(Command::Play).unwrap();
+    run(&mut e, 900);
+    assert!(
+        e.tracks[0].synth.controls().sustain,
+        "pressed in the first pass"
+    );
+    // Round again: before 500 the pedal is up, so the note at 100 ends on time.
+    run(&mut e, 400);
+    assert!(
+        !e.tracks[0].synth.controls().sustain,
+        "up after the loop came round"
+    );
+}

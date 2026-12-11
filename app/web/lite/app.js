@@ -217,19 +217,21 @@ midimap = createMidiMap({
       const t = ownerOf(p.lane);
       return t ? posOf(p.key, L.staticValue(t, p.key)) : null;
     },
-    set(target, pos) {
+    // Each frame of a glide: the engine hears every step, the page redraws a few times a
+    // second and on the last.
+    set(target, pos, last = true) {
       const p = L.targetParts(target);
       if (p?.kind !== 'continuous') return;
       const label = `MIDI: ${L.targetName(target, song.room)}`;
       if (p.master) {
         const gain = valueOf('gain', pos);
-        song.live(label, (w, r) => L.setMaster(w, r, { gain }), () => engine.master(gain));
+        song.live(label, (w, r) => L.setMaster(w, r, { gain }), () => engine.master(gain), !last);
         return;
       }
       const plug = L.plugOfKey(p.key);
       if (plug) { engine.param?.(p.lane, plug.slot, plug.id, pos); return; }
       const v = valueOf(p.key, pos);
-      song.live(label, (w, r) => L.setStaticValue(w, r, p.lane, p.key, v), () => pushLane(p.lane));
+      song.live(label, (w, r) => L.setStaticValue(w, r, p.lane, p.key, v), () => pushLane(p.lane), !last);
     },
     press(target) {
       const p = L.targetParts(target);
@@ -625,12 +627,15 @@ function frame() {
   returnRows.frame(s);
   mixer.frame(s, pos);
   ui.playhead = pos;
-  if (roll.id && ui.playing) roll.draw();
+  if (roll.id && ui.playing) roll.tick();
   setTransform($('master').firstChild, `scaleX(${Math.min(1, Math.max(s.master[0], s.master[1]))})`);
   session.frame();
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+// Animation frames stop while the page is hidden (a minimised window, another tab), but the
+// session's requests and follow actions must still move on: they are sent from session.frame.
+setInterval(() => { if (document.hidden) session.frame(); }, 250);
 
 // ---- Pointer ----
 

@@ -94,8 +94,10 @@ export function createWarper(wasm) {
 // The source frame a time map ([[out, src], ...]) plays at output frame o (on past its ends).
 export function srcAt(pts, o) {
   if (pts.length < 2) return o;
-  let i = 0;
-  while (i < pts.length - 2 && pts[i + 1][0] <= o) i++;
+  // The last stretch starting at or before o (the first and last run on past the ends), by
+  // binary search: a map under a tempo ramp has a point every eighth of a beat.
+  let i = 0, hi = pts.length - 2;
+  while (i < hi) { const m = (i + hi + 1) >> 1; if (pts[m][0] <= o) i = m; else hi = m - 1; }
   const [a, b] = [pts[i], pts[i + 1]];
   return a[1] + ((o - a[0]) * (b[1] - a[1])) / (b[0] - a[0]);
 }
