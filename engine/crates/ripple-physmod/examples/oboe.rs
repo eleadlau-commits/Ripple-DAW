@@ -1,4 +1,4 @@
-//! First-pass oboe takes to listen to:
+//! Oboe takes to listen to:
 //! `cargo run --release -p ripple-physmod --example oboe [folder]` (default `target/physmod`).
 
 use ripple_physmod::reed::Breath;
@@ -17,9 +17,10 @@ fn blow(t: f32, len: f32, level: f32) -> f32 {
 fn sustained(t: f32) -> Breath {
     Breath {
         pitch_hz: 440.0,
-        pressure: blow(t, 3.5, 0.56),
+        pressure: blow(t, 3.5, 0.6),
         vibrato_hz: 5.2,
         vibrato_depth: 0.035 * ((t - 0.6) / 0.6).clamp(0.0, 1.0),
+        ..Default::default()
     }
 }
 
@@ -42,13 +43,14 @@ fn phrase(t: f32) -> Breath {
             let long = len > 1.0;
             return Breath {
                 pitch_hz: hz,
-                pressure: blow(local, len, 0.55 + 0.04 * (i % 3) as f32),
+                pressure: blow(local, len, 0.5 + 0.1 * (i % 3) as f32),
                 vibrato_hz: 5.4,
                 vibrato_depth: if long {
                     0.04 * ((local - 0.4) / 0.4).clamp(0.0, 1.0)
                 } else {
                     0.0
                 },
+                ..Default::default()
             };
         }
         start += len;
@@ -56,14 +58,15 @@ fn phrase(t: f32) -> Breath {
     Breath::default()
 }
 
-/// A swell on A4: soft to loud and back.
+/// A swell on A4: pianissimo to fortissimo and back.
 fn swell(t: f32) -> Breath {
-    let shape = (std::f32::consts::PI * (t / 4.5).min(1.0)).sin();
+    let shape = (std::f32::consts::PI * (t / 4.5).min(1.0)).sin().powi(2);
     Breath {
         pitch_hz: 440.0,
-        pressure: blow(t, 4.5, 0.47 + 0.27 * shape),
+        pressure: blow(t, 4.5, 0.06 + 0.94 * shape),
         vibrato_hz: 5.0,
         vibrato_depth: 0.02 + 0.02 * shape,
+        ..Default::default()
     }
 }
 
