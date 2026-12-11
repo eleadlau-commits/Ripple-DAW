@@ -269,10 +269,19 @@ impl Shared {
 
     /// Input plus output latency in frames: how far recordings move earlier.
     pub fn record_offset(&self) -> u64 {
-        let ns = self.in_latency_ns.load(Ordering::Relaxed)
-            + self.out_latency_ns.load(Ordering::Relaxed);
-        ns * SAMPLE_RATE as u64 / 1_000_000_000
+        ns_to_frames(
+            self.in_latency_ns.load(Ordering::Relaxed)
+                + self.out_latency_ns.load(Ordering::Relaxed),
+        )
     }
+}
+
+/// Nanoseconds to the nearest frame. The driver reports its latencies in frames and cpal hands
+/// them over as durations rounded to the nanosecond (100 frames: 2,083,333 ns), so rounding
+/// down here would lose a frame of the round trip (found by the loopback device's sample-exact
+/// record alignment test, `tests/sim_audio.rs`).
+pub fn ns_to_frames(ns: u64) -> u64 {
+    ((ns as u128 * SAMPLE_RATE as u128 + 500_000_000) / 1_000_000_000) as u64
 }
 
 /// Holds the engine inside the output callback. When the stream is dropped (to reopen the
@@ -281,6 +290,15 @@ impl Shared {
 struct Returning {
     engine: Option<Engine>,
     back: mpsc::Sender<Engine>,
+}
+
+impl Returning {
+    fn new(engine: Engine, back: &mpsc::Sender<Engine>) -> Self {
+        Self {
+            engine: Some(engine),
+            back: back.clone(),
+        }
+    }
 }
 
 impl Drop for Returning {
@@ -352,8 +370,7 @@ pub fn open(
         input_parts = Some((in_cfg.sample_format(), cfg));
     }
     let in_channels = input_parts.as_ref().map_or(0, |(_, c)| c.channels as usize);
-    let (ring_tx, ring_rx) =
-        rtrb::RingBuffer::<f32>::new((o.buffer as usize * 8).max(8192) * in_channels.max(1));
+    let (ring_tx, ring_rx) = input_ring(o.buffer, in_channels);
 
     println!(
         "{name}: {} out{} at {SAMPLE_RATE} Hz, {} frame buffer ({:.2} ms), {:?}",
@@ -368,10 +385,7 @@ pub fn open(
         out_cfg.sample_format()
     );
 
-    let holder = Returning {
-        engine: Some(engine),
-        back: back.clone(),
-    };
+    let holder = Returning::new(engine, back);
     // The input first: cpal's ASIO runs the streams' callbacks in the order they were made, each
     // buffer switch, so this way the output's block finds this same switch's input waiting
     // instead of the one before it (a whole buffer of monitoring latency).
@@ -409,14 +423,14 @@ pub fn open(
 fn build_input<T>(
     device: &cpal::Device,
     config: &StreamConfig,
-    mut ring: rtrb::Producer<f32>,
+    ring: rtrb::Producer<f32>,
     shared: &Arc<Shared>,
 ) -> Res<cpal::Stream>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    let s = shared.clone();
+    let mut cb = InputCallback::new(ring, shared.clone());
     let e = shared.clone();
     device
         .build_input_stream::<T, _, _>(
@@ -424,15 +438,7 @@ where
             move |data: &[T], info: &cpal::InputCallbackInfo| {
                 let ts = info.timestamp();
                 let lat = ts.callback.saturating_duration_since(ts.capture);
-                s.in_latency_ns
-                    .store(lat.as_nanos() as u64, Ordering::Relaxed);
-                if ring.slots() < data.len() {
-                    s.input_gaps.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                for &x in data {
-                    let _ = ring.push(<f32 as FromSample<T>>::from_sample_(x));
-                }
+                cb.run(data, lat.as_nanos() as u64);
             },
             move |err| e.error(err),
             None,
@@ -443,119 +449,230 @@ where
 fn build_output<T>(
     device: &cpal::Device,
     config: &StreamConfig,
-    mut holder: Returning,
+    holder: Returning,
     in_channels: usize,
-    mut ring: rtrb::Consumer<f32>,
+    ring: rtrb::Consumer<f32>,
     shared: &Arc<Shared>,
 ) -> Res<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let channels = config.channels as usize;
-    // Allocated here, before audio starts; the callback only reuses them.
-    let max = holder
-        .engine
-        .as_ref()
-        .map_or(4096, |e| e.config().max_block)
-        * 4;
-    let mut left = vec![0.0f32; max];
-    let mut right = vec![0.0f32; max];
-    let mut planar = vec![0.0f32; max * in_channels.max(1)];
-    // The interface's pairs past 1/2 (Ext. Out, Cue Out): 3/4 is pair 1, and so on.
-    let pairs = (channels / 2)
-        .saturating_sub(1)
-        .min(ripple_engine::EXT_PAIRS);
-    let mut ext: Vec<[Vec<f32>; 2]> = (0..pairs)
-        .map(|_| [vec![0.0f32; max], vec![0.0f32; max]])
-        .collect();
-    shared
-        .out_channels
-        .store(channels as u32, Ordering::Relaxed);
-    let s = shared.clone();
+    let mut cb = OutputCallback::new(
+        holder,
+        config.channels as usize,
+        in_channels,
+        ring,
+        shared.clone(),
+    );
     let e = shared.clone();
     device
         .build_output_stream::<T, _, _>(
             *config,
             move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
-                let start = Instant::now();
-                flush_denormals();
                 let ts = info.timestamp();
                 let lat = ts.playback.saturating_duration_since(ts.callback);
-                s.out_latency_ns
-                    .store(lat.as_nanos() as u64, Ordering::Relaxed);
-                let Some(engine) = holder.engine.as_mut() else {
-                    return;
-                };
-                let frames = (out.len() / channels).min(max);
-                // One wait deadline for every sandboxed plug-in in this callback.
-                ripple_vst3::sandbox::begin_callback(frames);
-                // The input for this block, planar. Silence if it hasn't arrived.
-                let need = frames * in_channels;
-                let have = in_channels > 0 && ring.slots() >= need;
-                if in_channels > 0 {
-                    // A block behind (an earlier block found no input and its frames came in
-                    // late): drop the oldest, so the input doesn't stay a block late for good.
-                    let extra = ring.slots().saturating_sub(need);
-                    if have && extra >= need {
-                        if let Ok(old) = ring.read_chunk(extra - extra % in_channels) {
-                            old.commit_all();
-                        }
-                    }
-                    if have {
-                        for f in 0..frames {
-                            for c in 0..in_channels {
-                                planar[c * frames + f] = ring.pop().unwrap_or(0.0);
-                            }
-                        }
-                    } else {
-                        planar[..need].fill(0.0);
-                        s.input_gaps.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                let input = Input {
-                    data: &planar[..need],
-                    channels: in_channels,
-                    frames,
-                };
-                s.clock.publish(ClockPoint {
-                    frame: engine.clock(),
-                    ns: start.saturating_duration_since(epoch()).as_nanos() as u64,
-                    block: frames as u32,
-                    position: engine.position(),
-                    rolling: engine.rolling(),
-                });
-                {
-                    let mut it = ext.iter_mut();
-                    let mut outs: [[&mut [f32]; 2]; ripple_engine::EXT_PAIRS] =
-                        std::array::from_fn(|_| match it.next() {
-                            Some([l, r]) => [&mut l[..frames], &mut r[..frames]],
-                            None => [&mut [][..], &mut [][..]],
-                        });
-                    engine.process_outputs(
-                        input,
-                        &mut left[..frames],
-                        &mut right[..frames],
-                        &mut outs[..pairs],
-                    );
-                }
-                for (i, frame) in out.chunks_mut(channels).take(frames).enumerate() {
-                    for (c, x) in frame.iter_mut().enumerate() {
-                        *x = T::from_sample(match c {
-                            0 => left[i],
-                            1 => right[i],
-                            _ => ext.get(c / 2 - 1).map_or(0.0, |p| p[c % 2][i]),
-                        });
-                    }
-                }
-                let ns = start.elapsed().as_nanos() as u64;
-                s.callbacks.fetch_add(1, Ordering::Relaxed);
-                s.busy_ns.fetch_add(ns, Ordering::Relaxed);
-                s.worst_ns.fetch_max(ns, Ordering::Relaxed);
+                cb.run(out, lat.as_nanos() as u64);
             },
             move |err| e.error(err),
             None,
         )
         .map_err(|e| e.to_string())
+}
+
+/// The input ring between the input and output callbacks: room for several buffers.
+pub fn input_ring(buffer: u32, in_channels: usize) -> (rtrb::Producer<f32>, rtrb::Consumer<f32>) {
+    rtrb::RingBuffer::<f32>::new((buffer as usize * 8).max(8192) * in_channels.max(1))
+}
+
+/// The input callback's work: the interface's interleaved input into the ring for the output
+/// callback. The driver's callback runs it, and so does the loopback device of the simulated
+/// hardware tests (`sim` feature), so they test this very code.
+pub struct InputCallback {
+    ring: rtrb::Producer<f32>,
+    shared: Arc<Shared>,
+}
+
+impl InputCallback {
+    pub fn new(ring: rtrb::Producer<f32>, shared: Arc<Shared>) -> Self {
+        Self { ring, shared }
+    }
+
+    /// One block of input, `in_latency_ns` after it was captured.
+    #[inline]
+    pub fn run<T>(&mut self, data: &[T], in_latency_ns: u64)
+    where
+        T: SizedSample,
+        f32: FromSample<T>,
+    {
+        let s = &self.shared;
+        s.in_latency_ns.store(in_latency_ns, Ordering::Relaxed);
+        if self.ring.slots() < data.len() {
+            s.input_gaps.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        for &x in data {
+            let _ = self.ring.push(<f32 as FromSample<T>>::from_sample_(x));
+        }
+    }
+}
+
+/// The output callback's work: the engine plays a block with this switch's input, and the
+/// block goes out interleaved. The driver's callback runs it, and so does the loopback device
+/// of the simulated hardware tests (`sim` feature). Its buffers are made here, before audio
+/// starts; [`OutputCallback::run`] only reuses them.
+pub struct OutputCallback {
+    holder: Returning,
+    channels: usize,
+    in_channels: usize,
+    ring: rtrb::Consumer<f32>,
+    shared: Arc<Shared>,
+    max: usize,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    planar: Vec<f32>,
+    pairs: usize,
+    ext: Vec<[Vec<f32>; 2]>,
+}
+
+impl OutputCallback {
+    fn new(
+        holder: Returning,
+        channels: usize,
+        in_channels: usize,
+        ring: rtrb::Consumer<f32>,
+        shared: Arc<Shared>,
+    ) -> Self {
+        let max = holder
+            .engine
+            .as_ref()
+            .map_or(4096, |e| e.config().max_block)
+            * 4;
+        // The interface's pairs past 1/2 (Ext. Out, Cue Out): 3/4 is pair 1, and so on.
+        let pairs = (channels / 2)
+            .saturating_sub(1)
+            .min(ripple_engine::EXT_PAIRS);
+        shared
+            .out_channels
+            .store(channels as u32, Ordering::Relaxed);
+        Self {
+            holder,
+            channels,
+            in_channels,
+            ring,
+            shared,
+            max,
+            left: vec![0.0f32; max],
+            right: vec![0.0f32; max],
+            planar: vec![0.0f32; max * in_channels.max(1)],
+            pairs,
+            ext: (0..pairs)
+                .map(|_| [vec![0.0f32; max], vec![0.0f32; max]])
+                .collect(),
+        }
+    }
+
+    /// An output callback for `engine` (the simulated devices'): `channels` out, `in_channels`
+    /// in through `ring`; the engine goes back through `back` when it is dropped.
+    pub fn with_engine(
+        engine: Engine,
+        back: &mpsc::Sender<Engine>,
+        channels: usize,
+        in_channels: usize,
+        ring: rtrb::Consumer<f32>,
+        shared: Arc<Shared>,
+    ) -> Self {
+        Self::new(
+            Returning::new(engine, back),
+            channels,
+            in_channels,
+            ring,
+            shared,
+        )
+    }
+
+    /// One block: fills `out` (interleaved), `out_latency_ns` before it is heard.
+    #[inline]
+    pub fn run<T>(&mut self, out: &mut [T], out_latency_ns: u64)
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let start = Instant::now();
+        flush_denormals();
+        let s = &self.shared;
+        s.out_latency_ns.store(out_latency_ns, Ordering::Relaxed);
+        let Some(engine) = self.holder.engine.as_mut() else {
+            return;
+        };
+        let (channels, in_channels, ring) = (self.channels, self.in_channels, &mut self.ring);
+        let frames = (out.len() / channels).min(self.max);
+        // One wait deadline for every sandboxed plug-in in this callback.
+        ripple_vst3::sandbox::begin_callback(frames);
+        // The input for this block, planar. Silence if it hasn't arrived.
+        let need = frames * in_channels;
+        let have = in_channels > 0 && ring.slots() >= need;
+        let planar = &mut self.planar;
+        if in_channels > 0 {
+            // A block behind (an earlier block found no input and its frames came in
+            // late): drop the oldest, so the input doesn't stay a block late for good.
+            let extra = ring.slots().saturating_sub(need);
+            if have && extra >= need {
+                if let Ok(old) = ring.read_chunk(extra - extra % in_channels) {
+                    old.commit_all();
+                }
+            }
+            if have {
+                for f in 0..frames {
+                    for c in 0..in_channels {
+                        planar[c * frames + f] = ring.pop().unwrap_or(0.0);
+                    }
+                }
+            } else {
+                planar[..need].fill(0.0);
+                s.input_gaps.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let input = Input {
+            data: &planar[..need],
+            channels: in_channels,
+            frames,
+        };
+        s.clock.publish(ClockPoint {
+            frame: engine.clock(),
+            ns: start.saturating_duration_since(epoch()).as_nanos() as u64,
+            block: frames as u32,
+            position: engine.position(),
+            rolling: engine.rolling(),
+        });
+        let (left, right, ext, pairs) =
+            (&mut self.left, &mut self.right, &mut self.ext, self.pairs);
+        {
+            let mut it = ext.iter_mut();
+            let mut outs: [[&mut [f32]; 2]; ripple_engine::EXT_PAIRS] =
+                std::array::from_fn(|_| match it.next() {
+                    Some([l, r]) => [&mut l[..frames], &mut r[..frames]],
+                    None => [&mut [][..], &mut [][..]],
+                });
+            engine.process_outputs(
+                input,
+                &mut left[..frames],
+                &mut right[..frames],
+                &mut outs[..pairs],
+            );
+        }
+        for (i, frame) in out.chunks_mut(channels).take(frames).enumerate() {
+            for (c, x) in frame.iter_mut().enumerate() {
+                *x = T::from_sample(match c {
+                    0 => left[i],
+                    1 => right[i],
+                    _ => ext.get(c / 2 - 1).map_or(0.0, |p| p[c % 2][i]),
+                });
+            }
+        }
+        let ns = start.elapsed().as_nanos() as u64;
+        s.callbacks.fetch_add(1, Ordering::Relaxed);
+        s.busy_ns.fetch_add(ns, Ordering::Relaxed);
+        s.worst_ns.fetch_max(ns, Ordering::Relaxed);
+    }
 }
 
 /// Treats tiny numbers as zero on this thread (flush-to-zero and denormals-are-zero), as

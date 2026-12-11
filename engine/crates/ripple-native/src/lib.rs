@@ -16,6 +16,8 @@ pub mod link;
 pub mod midi;
 pub mod plugin;
 pub mod routing;
+#[cfg(feature = "sim")]
+pub mod sim;
 pub mod sync;
 pub use ripple_vst3;
 

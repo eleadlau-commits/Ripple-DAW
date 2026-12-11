@@ -212,6 +212,22 @@ pub fn timeline_seconds(at: u64, clock: &ClockPoint) -> f64 {
     (clock.position + ahead) as f64 / SAMPLE_RATE as f64
 }
 
+/// Where on the timeline a message played at `played_ns` is written down, seconds, for
+/// recording: where [`frame_for`] puts it had it arrived at once. One that arrived late (a busy
+/// USB stack, delivered after the next callback began) can only sound from the next block, but
+/// its timestamp still says where it was played, and the recording keeps that (found by the
+/// simulated keyboard test, `tests/sim_midi.rs`: up to a block late otherwise).
+pub fn record_seconds(played_ns: u64, clock: &ClockPoint) -> f64 {
+    if !clock.rolling {
+        return clock.position as f64 / SAMPLE_RATE as f64;
+    }
+    let since = played_ns as i128 - clock.ns as i128;
+    let frames = (since * SAMPLE_RATE as i128 / 1_000_000_000)
+        .clamp(-(SAMPLE_RATE as i128), 2 * clock.block as i128)
+        + clock.block as i128;
+    (clock.position as i128 + frames).max(0) as f64 / SAMPLE_RATE as f64
+}
+
 /// Which tracks each held note went to, so its note-off follows it there even if the tracks
 /// that listen change while it is held.
 #[derive(Debug, Clone)]
@@ -368,7 +384,7 @@ impl State {
                     channel,
                     pitch,
                     velocity,
-                    timeline_seconds(at, &clock),
+                    record_seconds(played, &clock),
                 );
             }
             Message::Control {
@@ -736,6 +752,21 @@ mod tests {
             ..c
         };
         assert_eq!(timeline_seconds(48_176, &stopped), 2.0);
+        // Recorded where it was played, a block on, even when it arrived after the callback
+        // began (it sounds from the next block, but the take keeps its timestamp).
+        let at = |ns| (record_seconds(ns, &c) * 48_000.0).round();
+        assert_eq!(at(2_001_000_000), 96_176.0);
+        assert_eq!(
+            at(1_999_000_000),
+            96_080.0,
+            "played before the callback began"
+        );
+        assert_eq!(
+            at(3_000_000_000),
+            96_000.0 + 128.0 * 3.0,
+            "a stall: two blocks on at most"
+        );
+        assert_eq!(record_seconds(2_001_000_000, &stopped), 2.0);
     }
 
     #[test]

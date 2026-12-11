@@ -95,53 +95,56 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
   const nativeMidi = () => !!engine.nativeMidi?.();
 
   // A controller to the target tracks (the pedal coming up also where it went down).
-  function control(kind, number, value) {
+  function control(kind, number, value, ago = 0) {
     const lanes = new Set(targets());
     if (kind === 0 && number === 64) {
       if (value >= 0.5) for (const l of lanes) pedal.add(l);
       else { for (const l of pedal) lanes.add(l); pedal = new Set(); }
     }
     for (const lane of lanes) engine.control?.(lane, kind, number, value);
-    recording?.controls.push({ kind, number, value, t: now() });
+    recording?.controls.push({ kind, number, value, t: now() - ago });
   }
 
-  // One Web MIDI message: [status, data1, data2], from the input named `device`.
-  function message(data, device, stamp = performance.now()) {
+  // One Web MIDI message: [status, data1, data2], from the input named `device`, played at
+  // `stamp` (ms, performance.now()'s clock, as Web MIDI stamps it; left out: now). A message
+  // that arrives late is recorded where it was played (`ago`: how long ago, while playing).
+  function message(data, device, stamp) {
     const [status, d1 = 0, d2 = 0] = data;
     // MIDI clock (ticks, start, stop, song position): to follow, not to play.
-    if (status >= 0xf0) { onClock(data, device, stamp / 1000); return; }
+    if (status >= 0xf0) { onClock(data, device, (stamp ?? performance.now()) / 1000); return; }
+    const ago = stamp == null || !playing() ? 0 : Math.max(0, Math.min(0.25, clock() - stamp / 1000));
     const kind = status & 0xf0, channel = status & 0x0f;
     if (kind === 0x90 || kind === 0x80) {
       const v = kind === 0x90 ? d2 : 0;
-      if (onMessage({ type: 'note', channel, number: d1, value: v / 127, device })) { if (!v) off(d1); return; }
-      if (v > 0) on(d1, v);
-      else off(d1);
+      if (onMessage({ type: 'note', channel, number: d1, value: v / 127, device })) { if (!v) off(d1, ago); return; }
+      if (v > 0) on(d1, v, ago);
+      else off(d1, ago);
     } else if (kind === 0xb0) {
       if (onMessage({ type: 'cc', channel, number: d1, value: d2 / 127, device })) return;
-      control(0, d1, d2 / 127);
+      control(0, d1, d2 / 127, ago);
     } else if (kind === 0xe0) {
       const v = bendValue(d1, d2);
       if (onMessage({ type: 'bend', channel, number: 0, value: v, device })) return;
-      control(1, 0, v);
-    } else if (kind === 0xd0) control(2, 0, d1 / 127);
+      control(1, 0, v, ago);
+    } else if (kind === 0xd0) control(2, 0, d1 / 127, ago);
   }
 
-  function on(p, v) {
-    if (held.has(p)) off(p);
+  function on(p, v, ago = 0) {
+    if (held.has(p)) off(p, ago);
     const lanes = targets();
     held.set(p, lanes);
     for (const lane of lanes) engine.noteOn(lane, p, v / 127);
-    recording?.events.push({ p, v, t: now(), w: clock() });
-    remember(p, v, lanes);
+    recording?.events.push({ p, v, t: now() - ago, w: clock() - ago });
+    remember(p, v, lanes, now() - ago);
   }
 
-  function off(p) {
+  function off(p, ago = 0) {
     const lanes = held.get(p);
     if (!lanes) return;
     held.delete(p);
     for (const lane of lanes) engine.noteOff(lane, p);
-    recording?.events.push({ p, v: 0, t: now(), w: clock() });
-    remember(p, 0, lanes);
+    recording?.events.push({ p, v: 0, t: now() - ago, w: clock() - ago });
+    remember(p, 0, lanes, now() - ago);
   }
 
   let access = null;
