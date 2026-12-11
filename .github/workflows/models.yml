@@ -1,0 +1,59 @@
+name: Models
+
+# The Demucs model behind Separate to Stems: Demucs v4 (htdemucs, Meta, MIT licence) exported to
+# ONNX by tools/models/export_htdemucs.py, checked against Demucs's own forward, and published
+# once as the asset htdemucs-v1.onnx of the release models-v1 (never replaced: the app pins its
+# SHA-256 in app/web/lite/ml.js). ci.yml's pages job then serves it beside the app, under
+# /models/, where the app downloads it on first use. Runs when the export changes, or by hand.
+
+on:
+  push:
+    paths:
+      - tools/models/export_htdemucs.py
+      - .github/workflows/models.yml
+  workflow_dispatch:
+
+jobs:
+  htdemucs:
+    name: Export htdemucs to ONNX
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: models-v1
+      FILE: htdemucs-v1.onnx
+    steps:
+      - uses: actions/checkout@v4
+      - name: Already published?
+        id: have
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$FILE"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$FILE is already in $TAG; it is never replaced" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.have.outputs.published != 'true'
+        with:
+          python-version: '3.13'
+      - name: PyTorch (CPU), Demucs, ONNX
+        if: steps.have.outputs.published != 'true'
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+            torch==2.15.0 demucs==4.0.1 onnx==1.23.2 onnxruntime==1.32.0 numpy
+          python -c "import torch, demucs; print('torch', torch.__version__)"
+      - name: Export and check against Demucs
+        if: steps.have.outputs.published != 'true'
+        run: |
+          python tools/models/export_htdemucs.py --check --out "$FILE" | tee export.log
+          sha=$(sha256sum "$FILE" | cut -d' ' -f1); size=$(stat -c %s "$FILE")
+          echo "$sha  $FILE" > "$FILE.sha256"
+          { echo '## htdemucs-v1.onnx'; echo '```'; cat export.log; echo "size $size"; echo "sha256 $sha"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish
+        if: steps.have.outputs.published != 'true'
+        run: |
+          sha=$(cut -d' ' -f1 "$FILE.sha256"); size=$(stat -c %s "$FILE")
+          notes="Demucs v4 (htdemucs, signature 955717e8) by Meta, MIT licence (https://github.com/facebookresearch/demucs), exported to ONNX by tools/models/export_htdemucs.py at ${GITHUB_SHA:0:7} for Ripple Workspace's Separate to Stems. $size bytes, SHA-256 $sha."
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "${{ github.repository }}" --target "$GITHUB_SHA" --latest=false --title "Models" --notes "$notes"
+          gh release upload "$TAG" "$FILE" "$FILE.sha256" --repo "${{ github.repository }}"

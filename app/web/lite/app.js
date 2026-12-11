@@ -29,6 +29,7 @@ import { createRetLanes } from './retlanes.js';
 import { createChainNav } from './chainnav.js';
 import { createInfo } from './info.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
+import { createConvert } from './convert.js';
 import * as A from '../../../core/arrange.js';
 import { Autosave, idbStore, memoryStore, holdSession, when, projectFolder } from './autosave.js';
 import { pack } from '../../../core/bundle.js';
@@ -185,6 +186,8 @@ new ResizeObserver(() => { if (roll.id) roll.resize(); }).observe($('roll'));
 const clipenv = createClipEnv({ root: $('clipenv'), song, change, ui, onClose: () => closeClipEnv() });
 new ResizeObserver(() => { if (clipenv.id) clipenv.resize(); }).observe($('clipenv'));
 const arrange = createArrange({ song, engine, change, ui, toast: (t) => toast(t), now: () => engine.position() / RATE });
+// Separate to Stems and Convert to MIDI (convert.js): the audio clip's right-click menu.
+const convert = createConvert({ song, change, ui, toast: (t) => toast(t), selectLane: (l) => selectLane(l) });
 function openClipEnv(id = [...ui.sel][0]) {
   if (!ui.clips.some((c) => c.id === id) && !String(id || '').startsWith('slot:')) return toast('Select a clip to edit its envelopes');
   if (roll.id) closeRoll();
@@ -1655,6 +1658,17 @@ ink.addEventListener('pointerup', async (e) => {
   d.finish();
 });
 
+// Right-click on an audio clip: its menu (Separate to Stems, Convert to MIDI), for the clips
+// selected, the one clicked among them.
+ink.addEventListener('contextmenu', (e) => {
+  const { x, y } = local(e);
+  const g = y >= RULER_H && !inTempoLane(y) ? grab(ui.clips, view, x, y) : null;
+  if (!g || g.clip.midi || g.clip.frozen) return;
+  e.preventDefault();
+  if (!ui.sel.has(g.clip.id)) selectOnly(g.clip.id);
+  convert.openMenu(e);
+});
+
 ink.addEventListener('wheel', (e) => {
   e.preventDefault();
   const { x } = local(e);
@@ -2330,6 +2344,7 @@ function moveTempoSel(dir) {
 }
 
 // Arrangement editing (arrange-ui.js): time edits, consolidate, crossfades, reverse, crop.
+for (const c of convert.commands) add(c);
 for (const c of arrange.commands) add({ ...c, when: c.id === 'insert-time' ? () => !!ui.range && !session.open : c.when });
 // The device last clicked in the device panel (devices.js ui.device): Ctrl+D duplicates it,
 // Delete takes it out (added after the clips' commands, so they win while a device is picked).
@@ -2595,4 +2610,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert }; // for the console and the browser test
