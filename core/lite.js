@@ -67,6 +67,8 @@
 //                (instrumentKind 'fm'), fmOf: { algorithm, ops: [4 × { ratio, fine, fixed, freq,
 //                level, amp, velocity }], feedback, filter, cutoff, resonance, filterEnv,
 //                filterAmp, lfoRate, vibrato, glide, gain }
+//   track        tension?: Tension, a physical-model string (instrumentKind 'tension'), tensionOf
+//                (core/tension.js)
 //   track        plugins?: [{ slot, path, cid, name, instrument, state }] VST3 plug-ins (desktop
 //                app): slot -1 plays the notes in place of the synth, 0..3 are effects in order;
 //                state is the plug-in's own settings, base64
@@ -151,6 +153,7 @@
 
 import * as S4 from './sound4.js';
 import * as DS from './drumsynth.js';
+import * as TS from './tension.js';
 // The device registry: devices in modules of their own (core/devices/, docs/devices.md).
 import { DEVICE_KINDS, DEVICE_MODULES } from './devices/index.js';
 import { LFO_SHAPES } from './devices/registry.js';
@@ -162,6 +165,7 @@ import { seqOf } from './steps.js';
 export * from './steps.js';
 export { GRAIN_MODES, GRANULATOR_FLOATS, GRANULATOR_PRESETS, granulatorOf, granulatorFloats, granulatorPreset, grainWindow } from './granular.js';
 import { granulatorOf } from './granular.js';
+export * from './tension.js';
 import { activeTake, addMarker, addTake, chooseTake, itemOf, itemsIn, makeItem, newId, removeItem, removeMarker, roomOf, updateItem, updateMarker, updateRoom } from './model.js';
 
 export const RATE = 48000; // Ripple's one sample rate
@@ -1586,7 +1590,7 @@ export function fmOf(x) {
 
 // ---- The Sampler and the Drum Rack (engine sampler.rs) ----
 
-export const INSTRUMENT_KINDS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator'];
+export const INSTRUMENT_KINDS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'tension'];
 export const FILTERS = ['off', 'lowpass', 'highpass'];
 export const PADS = 16;
 export const FIRST_PAD = 36; // the first pad's note (C1)
@@ -2157,6 +2161,7 @@ function normTrackFields(saved, lane) {
     granulator: granulatorOf(saved?.granulator),
     drumSynth: DS.drumSynthOf(saved?.drumSynth),
     mallet: DS.malletOf(saved?.mallet),
+    tension: TS.tensionOf(saved?.tension),
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
     takeLanes: !!saved?.takeLanes,
@@ -2401,7 +2406,7 @@ export function setTrack(world, roomId, lane, changes) {
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
   if (changes.sampler) merged.sampler = { ...now.sampler, ...changes.sampler, amp: { ...now.sampler.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.sampler.filterAmp, ...(changes.sampler.filterAmp || {}) } };
   if (changes.wavetable) merged.wavetable = { ...now.wavetable, ...changes.wavetable };
-  for (const k of ['drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet']) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
+  for (const k of ['drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'tension']) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
   if (changes.granulator) merged.granulator = { ...now.granulator, ...changes.granulator, amp: { ...now.granulator.amp, ...(changes.granulator.amp || {}) } };
   if (changes.sidechain) merged.sidechain = { ...now.sidechain, ...changes.sidechain };
   if (changes.input) merged.input = { ...now.input, ...changes.input };
@@ -2411,7 +2416,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'tension', 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -4524,7 +4529,7 @@ export const RACK_KINDS = ['rack', ...CHAIN_RACKS];
 export const isRackKind = (kind) => RACK_KINDS.includes(kind);
 export const isChainRack = (kind) => CHAIN_RACKS.includes(kind);
 // The built-in instruments a chain (or an instrument track) can hold, as device kinds.
-export const INSTRUMENT_DEVICES = ['synth', 'sampler', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'drumSampler'];
+export const INSTRUMENT_DEVICES = ['synth', 'sampler', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'tension', 'drumSampler'];
 export const isPlainInstrument = (kind) => INSTRUMENT_DEVICES.includes(kind);
 // What plays an instrument track's notes: a built-in instrument, an Instrument Rack or a Drum Rack.
 export const isInstrumentKind = (kind) => isPlainInstrument(kind) || kind === 'instrumentRack' || kind === 'drumRack';
@@ -4762,10 +4767,12 @@ Object.assign(DEVICE_KINDS, {
   rack: {
     code: 64, name: 'Audio Effect Rack', role: 'rack', settings: (x) => ({ on: x?.on !== false }), layout: [],
     params: Array.from({ length: MACROS }, (_, i) => ({ field: `macro${i}`, name: `Macro ${i + 1}`, min: 0, max: 1, unit: '' })),
-    // The macros, then per chain volume, pan, mute, solo (ripple_engine::chain::RACK_FLOATS).
+    // The macros, then per chain volume, pan, mute, solo, then the split
+    // (ripple_engine::chain::RACK_FLOATS, SPLIT_AT).
     floats: (x) => [
       ...x.macros.map((m) => m.value),
       ...Array.from({ length: RACK_CHAINS }, (_, i) => { const c = x.chains[i]; return c ? [c.volume, c.pan, c.mute ? 1 : 0, c.solo ? 1 : 0] : [1, 0, 0, 0]; }).flat(),
+      ...TS.splitFloats(x.split),
     ],
   },
   // Racks of chains (core/lite.js "Racks of chains"; ripple_engine::racks): their numbers are
@@ -4795,6 +4802,7 @@ Object.assign(DEVICE_KINDS, {
     code: 121, name: 'Mallet', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...DS.malletOf(x) }),
     layout: DS.MALLET_LAYOUT, params: DS.MALLET_KIND_PARAMS.map(([f, name, min, max, unit]) => kp(f, name, min, max, unit)),
   },
+  tension: { code: null, name: 'Tension', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...TS.tensionOf(x) }), layout: [] },
   drumSampler: instrumentKind(101, 'Drum Sampler', (x) => ({ on: x?.on !== false, ...drumSamplerOf(x) }), INST_PARAMS.drumSampler),
   plugin: { code: null, name: 'Plug-in', role: 'plugin', settings: (x) => ({ on: x?.on !== false }), layout: [] },
 });
@@ -4912,7 +4920,11 @@ export function deviceOf(d, wet = false, ids = new Set(), depth = 0) {
   if (d.kind === 'rack') {
     if (depth >= RACK_DEPTH) return null;
     const chains = (Array.isArray(d.chains) ? d.chains : []).slice(0, RACK_CHAINS).map((c, i) => rackChainOf(c, i, wet, ids, depth));
-    return { id: d.id, kind: 'rack', on: d.on !== false, name: nameOf(d.name) || 'Audio Effect Rack', chains, macros: Array.from({ length: MACROS }, (_, i) => macroOf(Array.isArray(d.macros) ? d.macros[i] : null, i)) };
+    const out = { id: d.id, kind: 'rack', on: d.on !== false, name: nameOf(d.name) || 'Audio Effect Rack', chains, macros: Array.from({ length: MACROS }, (_, i) => macroOf(Array.isArray(d.macros) ? d.macros[i] : null, i)) };
+    // A Multiband or Mid-Side Rack (core/tension.js splitOf); absent: its chains run in parallel.
+    const split = TS.splitOf(d.split);
+    if (split) out.split = split;
+    return out;
   }
   const s = k.settings(d, wet);
   const out = { id: d.id, kind: d.kind, ...s, on: d.on == null ? s.on : !!d.on };
@@ -5042,8 +5054,8 @@ export function drumsFromRack(rack) {
   }
   return { pads };
 }
-const INST_FIELD = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', drumSynth: 'drumSynth', mallet: 'mallet', granulator: 'granulator' };
-const INST_SETTINGS = { synth: synthOf, sampler: samplerOf, wavetable: wavetableOf, drift: driftOf, fm: fmOf, analog: S4.analogOf, electric: S4.electricOf, drumSynth: DS.drumSynthOf, mallet: DS.malletOf, granulator: granulatorOf };
+const INST_FIELD = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', drumSynth: 'drumSynth', mallet: 'mallet', granulator: 'granulator', tension: 'tension' };
+const INST_SETTINGS = { synth: synthOf, sampler: samplerOf, wavetable: wavetableOf, drift: driftOf, fm: fmOf, analog: S4.analogOf, electric: S4.electricOf, drumSynth: DS.drumSynthOf, mallet: DS.malletOf, granulator: granulatorOf, tension: TS.tensionOf };
 // The per-kind track fields an instrument device writes (for older versions).
 function instrumentFields(d) {
   if (!d) return {};
@@ -5103,7 +5115,7 @@ export function setInstrumentDevice(world, roomId, lane, id, changes) {
   let next = d;
   if (d.kind === 'synth' && changes.instrument) next = { ...d, ...synthOf({ ...synthOf(d), ...changes.instrument }) };
   if (d.kind === 'sampler' && changes.sampler) { const now = samplerOf(d); next = { ...d, ...samplerOf({ ...now, ...changes.sampler, amp: { ...now.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.filterAmp, ...(changes.sampler.filterAmp || {}) } }) }; }
-  for (const k of ['wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet']) if (d.kind === k && changes[k]) next = { ...d, ...INST_SETTINGS[k]({ ...INST_SETTINGS[k](d), ...changes[k] }) };
+  for (const k of ['wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'tension']) if (d.kind === k && changes[k]) next = { ...d, ...INST_SETTINGS[k]({ ...INST_SETTINGS[k](d), ...changes[k] }) };
   if (d.kind === 'granulator' && changes.granulator) { const now = granulatorOf(d); next = { ...d, ...granulatorOf({ ...now, ...changes.granulator, amp: { ...now.amp, ...(changes.granulator.amp || {}) } }) }; }
   if (d.kind === 'drumSampler' && changes.pad) { const now = drumSamplerOf(d); next = { ...d, ...drumSamplerOf({ ...now, ...changes.pad, amp: { ...now.amp, ...(changes.pad.amp || {}) } }) }; }
   return setDevice(world, roomId, lane, id, next);
@@ -5541,6 +5553,27 @@ export function chainPlugins(t) {
   const top = topInstrument(t.devices);
   if (!top || !['instrumentRack', 'drumRack'].includes(top.kind)) return [];
   return top.chains.map((c, i) => (c.plugin ? { lane: chainLane(t.lane, i), slot: -1, rack: top.id, chain: i, plugin: c.plugin } : null)).filter(Boolean);
+}
+// An Audio Effect Rack's split (Multiband and Mid-Side Racks, core/tension.js): `split` is
+// { kind: 'bands' | 'midSide', bands?, crossovers? } over the one it has, or null for parallel
+// chains. The rack gets a chain for each band (named for it) it has none for; chains past the
+// bands stay, silent, until the split has room for them again.
+export function setRackSplit(world, roomId, lane, rackId, split) {
+  const t = ownerOf(world, roomId, lane);
+  const r = t && findDevice(t.devices, rackId);
+  if (r?.kind !== 'rack') return null;
+  const next = split ? TS.splitOf({ ...(r.split || {}), ...split }) : null;
+  const names = TS.splitNames(next);
+  const auto = (c) => /^Chain \d+$/.test(c.name) || TS.SPLIT_NAME.test(c.name);
+  const chains = r.chains.map((c, i) => (names[i] && auto(c) ? { ...c, name: names[i] } : c));
+  const used = allIds(t.devices);
+  for (let i = chains.length; i < names.length; i++) {
+    let cid = `chain${i + 1}`;
+    for (let k = i + 2; used.has(cid); k++) cid = `chain${k}`;
+    used.add(cid);
+    chains.push({ id: cid, name: names[i], volume: 1, pan: 0, mute: false, solo: false, devices: [] });
+  }
+  return setDevice(world, roomId, lane, rackId, { split: next, chains });
 }
 export function removeRackChain(world, roomId, lane, rackId, index) {
   const t = ownerOf(world, roomId, lane);

@@ -713,5 +713,6 @@ export function instrumentCards4(kit) {
     return wrap;
   }
 
-  return { analogDevice, electricDevice, simplerControls };
+  // The pieces other instruments' cards are built from (devices-tension.js).
+  return { analogDevice, electricDevice, simplerControls, kitFor, group, buttons, head };
 }

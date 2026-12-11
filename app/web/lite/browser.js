@@ -7,7 +7,7 @@
 // Rules (tree, keys, search, the virtual window) are in browser-index.js, with their tests.
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
-import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_ANALOG, FACTORY_ELECTRIC, FACTORY_GRANULATOR, FACTORY_DEVICES, FACTORY_DRUM_SYNTH, FACTORY_MALLET, FACTORY_DRUM_SYNTH_KIT } from './presets.js';
+import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_ANALOG, FACTORY_ELECTRIC, FACTORY_GRANULATOR, FACTORY_TENSION, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH, FACTORY_MALLET, FACTORY_DRUM_SYNTH_KIT } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -110,6 +110,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     for (const p of FACTORY_DRUM_SYNTH) add({ id: `fpds-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-drumSynth', tags: `drum synth preset ${p.settings.voice}` });
     add({ id: 'inst-mallet', name: 'Mallet', kind: 'instrument', inst: 'mallet', parent: 'instruments', children: [], tags: 'instrument mallet modal physical model marimba vibraphone bell' });
     for (const p of FACTORY_MALLET) add({ id: `fpm-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-mallet', tags: 'mallet preset' });
+    add({ id: 'inst-tension', name: 'Tension', kind: 'instrument', inst: 'tension', parent: 'instruments', children: [], tags: 'instrument tension string strings bowed plucked hammered physical model cello violin guitar' });
+    for (const p of FACTORY_TENSION) add({ id: `fpt-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-tension', tags: 'tension string preset' });
     add({ id: 'inst-sampler', name: 'Sampler', kind: 'instrument', inst: 'sampler', parent: 'instruments', children: [], tags: 'instrument' });
     add({ id: 'inst-drums', name: 'Drum Rack', kind: 'instrument', inst: 'drums', parent: 'instruments', children: [], tags: 'instrument kit drums' });
     add({ id: 'fp-kit', name: FACTORY_KIT.name, kind: 'preset', preset: FACTORY_KIT, parent: 'inst-drums', tags: 'drum kit' });
@@ -121,6 +123,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     // Every audio kind of the chain (core/lite.js DEVICE_KINDS), then the Audio Effect Rack.
     for (const k of [...L.AUDIO_KINDS, 'rack']) add({ id: `dev-${k}`, name: L.DEVICE_KINDS[k].name, kind: 'device', device: k, parent: 'fx', children: [], tags: k === 'rack' ? 'audio effect rack chains macros' : 'audio effect device' });
     for (const p of [...FACTORY_FX, ...FACTORY_DEVICES, ...FACTORY_FX3, ...FACTORY_FX4]) add({ id: `fpx-${p.kind}-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: `dev-${p.kind}`, tags: `${KIND_NAMES[p.kind]} effect preset` });
+    // Multiband and Mid-Side Racks: Audio Effect Racks split into bands, or into mid and side.
+    for (const p of FACTORY_SPLIT_RACKS) add({ id: `fpx-rack-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'dev-rack', tags: 'audio effect rack multiband mid side split bands crossover preset' });
     add({ id: 'fx-vst', name: 'VST3 Effects', kind: 'folder', parent: 'fx', children: [], unsearchable: true });
 
     // MIDI effects go before an instrument track's instrument (core/lite.js MIDI_FX).

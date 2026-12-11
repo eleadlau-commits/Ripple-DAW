@@ -23,6 +23,11 @@ fn main() {
         devices();
         return;
     }
+    // `-- tension`: only Tension's and the split racks' rows.
+    if std::env::args().nth(1).as_deref() == Some("tension") {
+        tension();
+        return;
+    }
     // `-- round4`: only round four's rows (effects, modulators, instruments).
     if std::env::args().nth(1).as_deref() == Some("round4") {
         round4();
@@ -40,6 +45,7 @@ fn main() {
     devices();
     round3();
     round4();
+    tension();
     if only_round2 || only_round3 {
         return;
     }
@@ -391,6 +397,33 @@ fn round4() {
         println!("instrument tracks, {what}:");
         for &tracks in &[32, 64] {
             print(bench::run_synth3(tracks, 8, 128, 1000, kind));
+        }
+    }
+}
+
+/// Tension (a physical-model string) and the Multiband and Mid-Side Racks.
+fn tension() {
+    println!("instrument tracks, Tension (bowed, a cello body, sympathetic strings, vibrato), 8 voices each:");
+    for &tracks in &[16, 32] {
+        print(bench::run_synth3(tracks, 8, 128, 1000, 8));
+    }
+    for (split, chains, what) in [
+        ([0.0; 5], 4, "an Audio Effect Rack of 4 chains (plain)"),
+        (
+            [1.0, 4.0, 120.0, 1000.0, 6000.0],
+            4,
+            "a Multiband Rack of 4 bands",
+        ),
+        (
+            [1.0, 2.0, 300.0, 0.0, 0.0],
+            2,
+            "a Multiband Rack of 2 bands",
+        ),
+        ([2.0, 0.0, 0.0, 0.0, 0.0], 2, "a Mid-Side Rack"),
+    ] {
+        println!("tracks each with {what} (an EQ in each chain):");
+        for &block in &[32, 128] {
+            print(bench::run_split_rack(64, block, 1000, chains, split));
         }
     }
 }

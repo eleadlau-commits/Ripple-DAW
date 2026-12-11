@@ -3414,3 +3414,199 @@ fn drum_synth_mallet_and_modal_resonator_never_allocate() {
     assert_eq!(ctl.status().leaked(), 0);
     drop(engine);
 }
+
+#[test]
+fn tension_and_split_racks_never_allocate() {
+    use ripple_engine::chain::{rack_defaults, DeviceParams, Order, RackLayout, RACK, RACK_FLOATS};
+    use ripple_engine::chain::{FLOATS, SPLIT_AT};
+    use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::kinds::tension::{BodyKind, Exciter, TensionSettings, CODE};
+    use ripple_engine::sampler::Kind;
+
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 3,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 16,
+        workers: 0,
+    });
+    // Tension on every track, notes overlapping (more than its voices), with each note's own
+    // bend, slide and pressure moving, the wheels and the pedal.
+    for track in 0..3 {
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::SetInstrumentKind {
+            track,
+            kind: Kind::named("tension"),
+        })
+        .unwrap();
+        let notes: Vec<Note> = (0..40)
+            .map(|i| Note {
+                start: i * 1100,
+                len: 5000,
+                pitch: 30 + (i * 7 % 60) as u8,
+                velocity: 0.3 + (i % 7) as f32 / 10.0,
+            })
+            .collect();
+        let mut controls: Vec<Control> = Vec::new();
+        for (i, n) in notes.iter().enumerate() {
+            for (j, kind) in [
+                EventKind::NoteBend,
+                EventKind::NoteSlide,
+                EventKind::NotePressure,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                controls.push(Control {
+                    at: n.start + 300 + 200 * j as u64,
+                    kind,
+                    number: n.pitch,
+                    value: if j == 0 { (i % 5) as f32 - 2.0 } else { 0.7 },
+                });
+            }
+        }
+        for (at, kind, number, value) in [
+            (5_000, EventKind::Bend, 0, 0.5),
+            (9_000, EventKind::Cc, 1, 0.8),
+            (12_000, EventKind::Cc, 64, 1.0),
+            (30_000, EventKind::Cc, 64, 0.0),
+            (40_000, EventKind::Cc, 121, 0.0),
+        ] {
+            controls.push(Control {
+                at,
+                kind,
+                number,
+                value,
+            });
+        }
+        controls.sort_by_key(|c| c.at);
+        ctl.send(Command::AddMidiClip {
+            track,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: 48_000,
+                notes: Arc::new(Notes::with_controls(notes, controls)),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    // A split rack on each track: three bands, four, mid and side, a plain rack; each chain a
+    // Utility, one chain fewer than bands on track 2.
+    let util = [1.0, -3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let splits: [[f32; 5]; 4] = [
+        [1.0, 3.0, 200.0, 2000.0, 8000.0],
+        [1.0, 4.0, 100.0, 600.0, 5000.0],
+        [2.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0; 5],
+    ];
+    let rack_floats = |round: u32, track: usize| {
+        let mut v = [0.0f32; FLOATS];
+        rack_defaults(&mut v);
+        let s = splits[(round as usize / 30 + track) % 4];
+        v[SPLIT_AT..SPLIT_AT + 5].copy_from_slice(&s);
+        // The crossovers glide, a band mutes now and then.
+        v[SPLIT_AT + 2] *= 1.0 + (round % 13) as f32 / 10.0;
+        v[MACROS_AT + 4 * (round as usize % 4) + 2] = (round % 9 == 4) as u32 as f32;
+        v
+    };
+    const MACROS_AT: usize = ripple_engine::chain::MACROS;
+    for track in 0..3 {
+        let rack = ctl.device(RACK, true, &rack_floats(0, track)[..RACK_FLOATS]);
+        ctl.send(Command::SetDevice {
+            track,
+            slot: 0,
+            device: rack,
+        })
+        .unwrap();
+        let chains = if track == 2 { 3 } else { 4 };
+        let mut layout = RackLayout {
+            count: chains as u8,
+            ..Default::default()
+        };
+        for (c, chain) in layout.chains.iter_mut().take(chains).enumerate() {
+            let d = ctl.device(5, true, &util);
+            ctl.send(Command::SetDevice {
+                track,
+                slot: 1 + c,
+                device: d,
+            })
+            .unwrap();
+            *chain = Order::new(&[1 + c as u16]);
+        }
+        ctl.send(Command::SetRackLayout {
+            track,
+            slot: 0,
+            layout: Box::new(layout),
+        })
+        .unwrap();
+        ctl.send(Command::SetDeviceOrder {
+            track,
+            order: Order::new(&[0]),
+        })
+        .unwrap();
+    }
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut total = 0;
+    for round in 0..300u32 {
+        if round % 25 == 0 {
+            // New settings: each exciter and body in turn, sympathetic strings, vibrato.
+            let k = round / 25;
+            let s = TensionSettings {
+                exciter: Exciter::ALL[k as usize % 3],
+                body: BodyKind::ALL[k as usize % 5],
+                sympathetic: (k % 2) as f32 * 0.7,
+                vib_depth: 30.0,
+                vib_delay: 0.0,
+                damper: (k % 3) as f32 * 0.5,
+                inharmonic: 0.5,
+                ..Default::default()
+            };
+            for track in 0..3 {
+                let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
+                floats[..s.to_floats().len()].copy_from_slice(&s.to_floats());
+                ctl.send(Command::SetSynth3 {
+                    track,
+                    kind: CODE,
+                    floats,
+                })
+                .unwrap();
+            }
+        }
+        if round % 3 == 0 {
+            for track in 0..3 {
+                let v = rack_floats(round, track);
+                ctl.send(Command::SetDeviceParams {
+                    track,
+                    slot: 0,
+                    params: Box::new(DeviceParams::new(true, &v[..RACK_FLOATS])),
+                })
+                .unwrap();
+            }
+        }
+        if round % 100 == 2 {
+            ctl.send(Command::Play).unwrap();
+        }
+        if round % 100 == 90 {
+            ctl.send(Command::Stop).unwrap();
+        }
+        let n = [128, 64, 256, 1, 333][round as usize % 5].min(256);
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        ctl.collect();
+    }
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert_eq!(ctl.status().leaked(), 0);
+    drop(engine);
+}

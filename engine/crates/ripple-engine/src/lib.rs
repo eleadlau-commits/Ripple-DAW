@@ -44,6 +44,7 @@ pub mod racks;
 pub mod session;
 pub mod shifter;
 mod simd;
+pub mod splitter;
 pub use clock::{Follow, FollowAction, Quant};
 pub use session::{NextView, PlayingView, SessionClip, SessionView, SlotEntry, SlotInfo, SCENES};
 pub mod autowarp;

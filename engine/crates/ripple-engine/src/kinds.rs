@@ -46,6 +46,7 @@ registry! {
         tape,
         drum_synth,
         modal,
+        tension,
     ],
 }
 

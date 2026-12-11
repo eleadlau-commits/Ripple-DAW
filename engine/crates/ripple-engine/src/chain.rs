@@ -35,8 +35,12 @@ pub const INSERT_BASE: u16 = 0x8000;
 pub const RACK_CHAINS: usize = 8;
 pub const MACROS: usize = 8;
 pub const MACRO_MAPS: usize = 32;
-/// The numbers of a rack: its macros (0..1), then per chain volume (a gain), pan, mute, solo.
-pub const RACK_FLOATS: usize = MACROS + 4 * RACK_CHAINS;
+/// The numbers of a rack: its macros (0..1), then per chain volume (a gain), pan, mute, solo,
+/// then its split ([`SPLIT_AT`]).
+pub const RACK_FLOATS: usize = SPLIT_AT + crate::splitter::SPLIT_FLOATS;
+/// Where a rack's split is in its numbers: kind (0 none: its chains run in parallel, 1 a
+/// Multiband Rack, 2 a Mid-Side Rack), bands, three crossovers ([`crate::splitter::split_of`]).
+pub const SPLIT_AT: usize = MACROS + 4 * RACK_CHAINS;
 /// How many device parameters one owner can automate at once.
 pub const UNIT_AUTOS: usize = 64;
 /// How deep racks nest (a rack in a rack's chain counts one more).
@@ -605,6 +609,10 @@ pub struct RackState {
     current: [[f32; 2]; RACK_CHAINS],
     /// The delay compensation between its chains ([`crate::racks::Pdc`]).
     pdc: crate::racks::Pdc,
+    /// A Multiband or Mid-Side Rack's split ([`crate::splitter`]), and whether it split the
+    /// last block (one that starts again starts clean, at its crossovers).
+    split: crate::splitter::Splitter,
+    splitting: bool,
 }
 
 impl RackState {
@@ -617,6 +625,8 @@ impl RackState {
             sum: buf(),
             current: [[0.0; 2]; RACK_CHAINS],
             pdc: crate::racks::Pdc::new(max_block),
+            split: crate::splitter::Splitter::new(crate::splitter::Split::Bands(2), &[], max_block),
+            splitting: false,
         }
     }
 }
@@ -1325,6 +1335,10 @@ fn run_rack(
         return; // an empty rack passes its sound on
     }
     let heard = chains_heard(&v, count);
+    // A Multiband or Mid-Side Rack feeds each chain its own band (crate::splitter).
+    let split = crate::splitter::split_of(&v[SPLIT_AT..]);
+    let branches = split.map_or(0, |(s, _)| s.branches());
+    let mid_side = matches!(split, Some((crate::splitter::Split::MidSide, _)));
     // Each chain's delay; the faster ones are held back to the slowest (racks::Pdc).
     let mut lat = [0usize; RACK_CHAINS];
     for (c, chain) in layout.chains().iter().enumerate() {
@@ -1337,12 +1351,27 @@ fn run_rack(
     let [il, ir] = &mut rack.input;
     il[..n].copy_from_slice(&left[..n]);
     ir[..n].copy_from_slice(&right[..n]);
+    if let Some((s, freqs)) = split {
+        rack.split.set(s, &freqs);
+        if !rack.splitting {
+            rack.split.reset();
+        }
+        rack.split.split(&il[..n], &ir[..n]);
+    }
+    rack.splitting = split.is_some();
     let [sl, sr] = &mut rack.sum;
     sl[..n].fill(0.0);
     sr[..n].fill(0.0);
     for (c, chain) in layout.chains().iter().enumerate() {
+        if split.is_some() && c >= branches {
+            break; // a split feeds only as many chains as it has bands
+        }
         let target = if heard & (1 << c) != 0 {
-            chain_gains(&v, c)
+            if split.is_some() {
+                crate::splitter::band_gains(v[MACROS + 4 * c], v[MACROS + 4 * c + 1])
+            } else {
+                chain_gains(&v, c)
+            }
         } else {
             [0.0, 0.0]
         };
@@ -1351,24 +1380,41 @@ fn run_rack(
         if from == [0.0, 0.0] && target == [0.0, 0.0] {
             continue;
         }
-        let [wl, wr] = &mut rack.work;
-        wl[..n].copy_from_slice(&il[..n]);
-        wr[..n].copy_from_slice(&ir[..n]);
+        let (wl, wr) = if split.is_some() {
+            rack.split.branch(c)
+        } else {
+            let [wl, wr] = &mut rack.work;
+            wl[..n].copy_from_slice(&il[..n]);
+            wr[..n].copy_from_slice(&ir[..n]);
+            (&mut wl[..n], &mut wr[..n])
+        };
         run_list(
             pool,
             inserts,
             transport,
             chain.entries(),
-            &mut wl[..n],
-            &mut wr[..n],
+            wl,
+            wr,
             ctx,
             depth + 1,
         );
+        if mid_side {
+            crate::splitter::fold_mid_side(wl, wr, c == 1);
+        }
         match rack.pdc.bus(most - lat[c], n) {
-            Some((bl, br)) => dsp::apply_ramp_add(&wl[..n], &wr[..n], from, target, bl, br),
-            None => {
-                dsp::apply_ramp_add(&wl[..n], &wr[..n], from, target, &mut sl[..n], &mut sr[..n])
-            }
+            Some((bl, br)) => dsp::apply_ramp_add(wl, wr, from, target, bl, br),
+            None => dsp::apply_ramp_add(wl, wr, from, target, &mut sl[..n], &mut sr[..n]),
+        };
+    }
+    // Bands with no chain of their own pass as they are (held back as the slowest chain).
+    for c in count..branches {
+        let (wl, wr) = rack.split.branch(c);
+        if mid_side {
+            crate::splitter::fold_mid_side(wl, wr, c == 1);
+        }
+        match rack.pdc.bus(most, n) {
+            Some((bl, br)) => dsp::apply_ramp_add(wl, wr, [1.0; 2], [1.0; 2], bl, br),
+            None => dsp::apply_ramp_add(wl, wr, [1.0; 2], [1.0; 2], &mut sl[..n], &mut sr[..n]),
         };
     }
     rack.pdc.finish(&mut sl[..n], &mut sr[..n]);

@@ -13,7 +13,7 @@ import { KIT_PADS, SOUND_NAMES, mediaId } from './kit.js';
 
 export const FORMAT = 'ripple-preset';
 export const VERSION = 1;
-export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator'];
+export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'tension'];
 // Devices whose settings a preset can hold: every kind of the chain (core/lite.js DEVICE_KINDS:
 // audio and MIDI effects, and the Audio Effect Rack with all it holds), not the plug-ins.
 // Instrument, Drum and MIDI Effect Racks are presets too (rack presets: chains, zones, macros,
@@ -21,7 +21,7 @@ export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', '
 export const RACK_PRESETS = ['instrumentRack', 'drumRack', 'midiRack'];
 export const DEVICE_KINDS = [...new Set([...Object.keys(L.DEVICE_SETTINGS), ...L.AUDIO_KINDS, ...L.MIDI_KINDS, 'rack', ...RACK_PRESETS])];
 export const KIND_NAMES = {
-  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', drumSynth: 'Drum Synth', mallet: 'Mallet', granulator: 'Granulator',
+  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', drumSynth: 'Drum Synth', mallet: 'Mallet', granulator: 'Granulator', tension: 'Tension',
   ...Object.fromEntries(L.DEVICES.map((d) => [d.key, d.name])),
   ...Object.fromEntries(DEVICE_KINDS.filter((k) => !L.DEVICE_SETTINGS[k]).map((k) => [k, L.DEVICE_KINDS[k].name])),
 };
@@ -41,6 +41,7 @@ export function settingsOf(kind, x) {
   if (kind === 'granulator') return L.granulatorOf(x);
   if (kind === 'drumSynth') return DS.drumSynthOf(x);
   if (kind === 'mallet') return DS.malletOf(x);
+  if (kind === 'tension') return L.tensionOf(x);
   if (L.isRackKind(kind)) {
     // A rack as it would sit on a track, without its own id (each load gets fresh ids).
     const { id, kind: _k, ...rest } = L.deviceOf({ ...(x || {}), id: kind, kind }) || {};
@@ -132,7 +133,7 @@ export function applyPreset(world, roomId, lane, p) {
 // at the chain's end, an instrument preset (not a kit) as the chain's instrument. Returns the
 // track, or null when it can't go there.
 export function applyPresetInto(world, roomId, lane, p, into) {
-  const kind = { synth: 'synth', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', drumSynth: 'drumSynth', mallet: 'mallet', granulator: 'granulator' }[p.kind] || (INSTRUMENTS.includes(p.kind) ? null : p.kind);
+  const kind = { synth: 'synth', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', drumSynth: 'drumSynth', mallet: 'mallet', granulator: 'granulator', tension: 'tension' }[p.kind] || (INSTRUMENTS.includes(p.kind) ? null : p.kind);
   if (!kind) return null;
   return L.insertDevice(world, roomId, lane, kind, { into, settings: structuredClone(p.settings) })?.track ?? null;
 }
@@ -363,6 +364,30 @@ export const FACTORY_DRUM_SYNTH_KIT = makePreset('drumRack', 'Drum Synth Kit', {
     return { id: `pad-${i}`, name, note, choke: name.endsWith('Hat') ? 1 : 0, devices: [{ id: `drumSynth-${i}`, kind: 'drumSynth', on: true, ...DS.drumSynthOf(x) }] };
   }),
 });
+// Tension (core/tension.js TENSION_PRESETS): bowed, struck and plucked strings.
+export const FACTORY_TENSION = L.TENSION_PRESETS.map((p) => makePreset('tension', p.name, p.settings));
+
+// Multiband and Mid-Side Racks: Audio Effect Racks split into bands or into mid and side.
+const band = (name, devices = [], x = {}) => ({ name, volume: 1, pan: 0, devices, ...x });
+const dev = (kind, id, x) => ({ id, kind, on: true, ...x });
+export const FACTORY_SPLIT_RACKS = [
+  makePreset('rack', 'Multiband Rack (3 bands)', { name: 'Multiband Rack', split: { kind: 'bands', bands: 3, crossovers: [250, 2500, 8000] }, chains: [band('Low < 250'), band('250–2.5k'), band('High > 2.5k')] }),
+  makePreset('rack', 'Multiband Dynamics', {
+    name: 'Multiband Dynamics', split: { kind: 'bands', bands: 3, crossovers: [120, 2500, 8000] },
+    chains: [
+      band('Low < 120', [dev('comp', 'comp', { threshold: -24, ratio: 3, attack: 30, release: 200, makeup: 2 })]),
+      band('120–2.5k', [dev('comp', 'comp-2', { threshold: -20, ratio: 2, attack: 15, release: 150, makeup: 1 })]),
+      band('High > 2.5k', [dev('comp', 'comp-3', { threshold: -22, ratio: 3, attack: 3, release: 80, makeup: 1.5 })]),
+    ],
+  }),
+  makePreset('rack', 'Four Band Split', { name: 'Four Band Split', split: { kind: 'bands', bands: 4, crossovers: [100, 800, 5000] }, chains: [band('Low < 100'), band('100–800'), band('800–5k'), band('High > 5k')] }),
+  makePreset('rack', 'Mid-Side Rack', { name: 'Mid-Side Rack', split: { kind: 'midSide' }, chains: [band('Mid'), band('Side')] }),
+  makePreset('rack', 'Mid-Side Widener', { name: 'Mid-Side Widener', split: { kind: 'midSide' }, chains: [band('Mid'), band('Side', [dev('utility', 'utility', { gain: 4 })])] }),
+  makePreset('rack', 'Mid-Side Air', {
+    name: 'Mid-Side Air', split: { kind: 'midSide' },
+    chains: [band('Mid', [dev('eq', 'eq', { cut: 30 })]), band('Side', [dev('eq', 'eq-2', { cut: 150, high: 3 })])],
+  }),
+];
 
 // The Ripple Kit: the factory one-shots (kit.js) on the pads; their audio is made when loaded.
 export const FACTORY_KIT = makePreset('drums', 'Ripple Kit', {

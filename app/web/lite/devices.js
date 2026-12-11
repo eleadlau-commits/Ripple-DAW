@@ -17,6 +17,8 @@ import { soundCards3 } from './devices3.js';
 import { soundCards4, instrumentCards4, withUserIr } from './devices4.js';
 import { granulatorCards } from './granular-cards.js';
 import { drumSynthCards } from './drumsynth-ui.js';
+import { tensionCard } from './devices-tension.js';
+import { splitStrip } from './racks-split-ui.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -118,7 +120,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       const key = `${t.lane}:${slot}`;
       const row = h('div', `plug-slot${open === key ? ' open' : ''}`);
       row.dataset.slot = slot;
-      const label = h('span', 'plug-name', p ? p.name : slot === -1 ? `Instrument: ${{ sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', drumSynth: 'Drum Synth', mallet: 'Mallet', granulator: 'Granulator' }[t.instrumentKind] || 'built-in synth'}` : 'Empty');
+      const label = h('span', 'plug-name', p ? p.name : slot === -1 ? `Instrument: ${{ sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', drumSynth: 'Drum Synth', mallet: 'Mallet', granulator: 'Granulator', tension: 'Tension' }[t.instrumentKind] || 'built-in synth'}` : 'Empty');
       const err = song.pluginErrors?.get(key);
       if (p) label.title = p.name;
       if (err) { label.classList.add('error'); label.title = err; }
@@ -374,6 +376,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       else if (t.instrumentKind === 'granulator') out.push(grains().granulatorDevice(t));
       // The Drum Synth and the Mallet as their devices' cards: right-click automates a knob.
       else if ((t.instrumentKind === 'drumSynth' || t.instrumentKind === 'mallet') && top?.kind === t.instrumentKind) out.push(instrumentCard(t, top, t.lane, null, kit));
+      else if (t.instrumentKind === 'tension') out.push(tension()(t));
       else out.push(synthDevice(t));
     }
 
@@ -547,12 +550,12 @@ export function createDevices({ root, song, engine, change, ui }) {
     let el;
     if (d.kind === 'drumSampler') el = racksUi().drumSampler(t, d, lane);
     else {
-      const settings = { synth: L.synthOf, sampler: L.samplerOf, wavetable: L.wavetableOf, drift: L.driftOf, fm: L.fmOf, analog: L.analogOf, electric: L.electricOf, drumSynth: DS.drumSynthOf, mallet: DS.malletOf, granulator: L.granulatorOf }[d.kind](d);
-      const field = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', drumSynth: 'drumSynth', mallet: 'mallet', granulator: 'granulator' }[d.kind];
+      const settings = { synth: L.synthOf, sampler: L.samplerOf, wavetable: L.wavetableOf, drift: L.driftOf, fm: L.fmOf, analog: L.analogOf, electric: L.electricOf, drumSynth: DS.drumSynthOf, mallet: DS.malletOf, granulator: L.granulatorOf, tension: L.tensionOf }[d.kind](d);
+      const field = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', drumSynth: 'drumSynth', mallet: 'mallet', granulator: 'granulator', tension: 'tension' }[d.kind];
       const p = into ? { ...t, __dev: d.id, engineLane: lane, instrumentKind: d.kind, [field]: settings, instrument: d.kind === 'synth' ? settings : t.instrument } : t;
       // Built as the device's knobs (M19): right-click automates a parameter, a rack's macro
       // maps it, a controller learns it.
-      const build = () => (d.kind === 'sampler' ? samplerDevice(p) : d.kind === 'wavetable' ? wavetableDevice(p) : d.kind === 'drift' ? synth2().driftDevice(p) : d.kind === 'fm' ? synth2().fmDevice(p) : d.kind === 'analog' ? synth4().analogDevice(p) : d.kind === 'electric' ? synth4().electricDevice(p) : d.kind === 'drumSynth' ? dsCards().drumSynthDevice(p) : d.kind === 'mallet' ? dsCards().malletDevice(p) : d.kind === 'granulator' ? grains().granulatorDevice(p) : synthDevice(p));
+      const build = () => (d.kind === 'sampler' ? samplerDevice(p) : d.kind === 'wavetable' ? wavetableDevice(p) : d.kind === 'drift' ? synth2().driftDevice(p) : d.kind === 'fm' ? synth2().fmDevice(p) : d.kind === 'analog' ? synth4().analogDevice(p) : d.kind === 'electric' ? synth4().electricDevice(p) : d.kind === 'drumSynth' ? dsCards().drumSynthDevice(p) : d.kind === 'mallet' ? dsCards().malletDevice(p) : d.kind === 'granulator' ? grains().granulatorDevice(p) : d.kind === 'tension' ? tension()(p) : synthDevice(p));
       el = kit?.withAuto ? kit.withAuto(d, build) : build();
     }
     el.dataset.device = d.id;
@@ -760,11 +763,15 @@ export function createDevices({ root, song, engine, change, ui }) {
       macros.append(cell);
     });
     el.append(macros);
+    // Its layout: parallel chains, or a Multiband or Mid-Side Rack (a band a chain).
+    el.append(splitStrip({ h, param, change, kit }, t, r));
+    const fed = r.split ? L.splitBranches(r.split) : L.RACK_CHAINS;
     // Chains, side by side.
     const chains = h('div', 'rack-chains');
     r.chains.forEach((c, ci) => {
-      const row = h('div', 'rack-chain');
+      const row = h('div', `rack-chain${ci >= fed ? ' unfed' : ''}`);
       row.dataset.chain = ci;
+      if (ci >= fed) row.title = 'The split has no band for this chain: it is silent until it has';
       const head = h('div', 'rack-chain-head');
       const set = (changes) => change('Rack chain', (w, rr) => L.setRackChain(w, rr, t.lane, r.id, ci, changes));
       const chainsWith = (changes) => r.chains.map((x, j) => (j === ci ? { ...x, ...changes } : x));
@@ -782,7 +789,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       const solo = toggle('S', c.solo, 'Solo this chain (only soloed chains are heard)', () => set({ solo: !c.solo }));
       solo.classList.add('text', 'rack-solo');
       head.append(mute, solo);
-      if (r.chains.length > 1) {
+      if (r.chains.length > 1 && !(r.split && ci < fed)) {
         const x = h('button', 'dev-btn rack-chain-remove', '×');
         x.title = `Remove ${c.name} and its devices`;
         x.onclick = (e) => { e.stopPropagation(); change('Remove chain', (w, rr) => L.removeRackChain(w, rr, t.lane, r.id, ci)); };
@@ -796,7 +803,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       row.append(head, devs);
       chains.append(row);
     });
-    if (r.chains.length < L.RACK_CHAINS) {
+    if (r.chains.length < L.RACK_CHAINS && !r.split) {
       const add = h('button', 'dev-btn rack-add-chain', '+ Chain');
       add.title = 'Add a chain that runs beside the others (up to eight)';
       add.onclick = (e) => { e.stopPropagation(); change('Add chain', (w, rr) => L.addRackChain(w, rr, t.lane, r.id)); };
@@ -1037,6 +1044,8 @@ export function createDevices({ root, song, engine, change, ui }) {
   const grains = () => (grainCards ||= granulatorCards(kit2()));
   let dsc = null;
   const dsCards = () => (dsc ||= drumSynthCards(kit2()));
+  let tensionCards = null;
+  const tension = () => (tensionCards ||= tensionCard(synth4(), kit2()));
   let synths2 = null;
   const synth2 = () => (synths2 ||= synthCards(kit2()));
   const EFFECT_CARDS = {
@@ -1727,7 +1736,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const vst = t.plugins.find((p) => p.slot === -1);
     const top = t.instrument ? L.topInstrument(t.devices) : null;
     const now = !t.instrument ? 'audio' : vst ? 'vst3' : top?.kind === 'instrumentRack' ? 'instrumentRack' : t.instrumentKind;
-    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['drift', 'Drift'], ['fm', 'FM'], ['analog', 'Analog'], ['electric', 'Electric'], ['drumSynth', 'Drum Synth'], ['mallet', 'Mallet'], ['granulator', 'Granulator'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['instrumentRack', 'Inst Rack'], ['vst3', 'VST3']];
+    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['drift', 'Drift'], ['fm', 'FM'], ['analog', 'Analog'], ['electric', 'Electric'], ['drumSynth', 'Drum Synth'], ['mallet', 'Mallet'], ['granulator', 'Granulator'], ['tension', 'Tension'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['instrumentRack', 'Inst Rack'], ['vst3', 'VST3']];
     for (const [k, text] of choices) {
       const b = h('button', `inst-choice${now === k ? ' on' : ''}`, text);
       b.dataset.kind = k;
@@ -1749,7 +1758,7 @@ export function createDevices({ root, song, engine, change, ui }) {
           else render();
           return;
         }
-        const label = { audio: 'Audio track', synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', drumSynth: 'Drum Synth', mallet: 'Mallet', granulator: 'Granulator', instrumentRack: 'Instrument Rack' }[k];
+        const label = { audio: 'Audio track', synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', drumSynth: 'Drum Synth', mallet: 'Mallet', granulator: 'Granulator', tension: 'Tension', instrumentRack: 'Instrument Rack' }[k];
         change(label, (w, r) => {
           if (vst) L.setPlugin(w, r, t.lane, -1, null);
           return L.setInstrument(w, r, t.lane, k === 'audio' ? null : k);

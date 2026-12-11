@@ -108,7 +108,7 @@ Same file layout, with the instrument in `INSTRUMENTS` (and `KINDS` empty):
 
 ```rust
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
-    code: 8,                 // the page's rl_instrument_kind / rl_synth3 kind: 8 and up are free
+    code: 14,                // the page's rl_instrument_kind / rl_synth3 kind: a free one (below)
     name: "mySynth",         // the page's instrument kind (native: Msg::Instrument's kind)
     floats: MY_SYNTH_FLOATS, // at most instrument::SYNTH3_FLOATS
     make: |voices| Box::new(MySynth::new(voices)),
@@ -129,7 +129,8 @@ Every track's `Builtin` makes one of each registered instrument up front (voices
 `Config::voices`); the page picks it with `rl_instrument_kind(track, code)` (desktop:
 `Msg::Instrument { kind: "mySynth" }`) and sends its settings with `rl_synth3(track, code)`
 (desktop: `Msg::Synth3`). `analog.rs` and `electric.rs` are the examples. Instrument codes
-taken: 6, 7, 10 (`kinds/granulator.rs`), 12 (`kinds/drum_synth.rs`), 13 (`kinds/modal.rs`).
+taken: 0..7 (the built-in kinds and `analog.rs`, `electric.rs`), 8 (`kinds/tension.rs`),
+10 (`kinds/granulator.rs`), 12 (`kinds/drum_synth.rs`), 13 (`kinds/modal.rs`). Free: 9, 11, 14 and up.
 
 **Its parameters** (what automation, rack macros, clip envelopes and knob surfaces move): put
 `KindInfo::instrument_params(code, "mySynthParams", MY_CODE, MY_SYNTH_FLOATS)` in `KINDS` (at

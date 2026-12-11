@@ -398,7 +398,7 @@ export class Song {
       this.engine.wavetable(x.lane, x.settings, ids);
     } else if (x.kind === 'drift' || x.kind === 'fm') {
       this.engine.synth2(x.lane, x.kind, x.settings);
-    } else if (x.kind === 'analog' || x.kind === 'electric' || x.kind === 'drumSynth' || x.kind === 'mallet') {
+    } else if (x.kind === 'analog' || x.kind === 'electric' || x.kind === 'drumSynth' || x.kind === 'mallet' || x.kind === 'tension') {
       this.engine.synth3?.(x.lane, x.kind, x.settings);
     } else if (x.kind === 'granulator') {
       // Its sample (the song's 48 kHz float WAV, handed over like a clip's), then its settings.

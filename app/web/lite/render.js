@@ -15,7 +15,7 @@
 //   wavetables: [{ track, settings: wavetableOf, samples: [per oscillator: index of its user table's cycles, or null] }]
 //            (optional; tracks then carry instrumentKind)
 //   instruments' kind may be 'analog' or 'electric' (core/sound4.js), 'drumSynth' or 'mallet'
-//            (core/drumsynth.js), or 'granulator' (core/granular.js, with `sample`: the index of
+//            (core/drumsynth.js), 'tension' (core/tension.js), or 'granulator' (core/granular.js, with `sample`: the index of
 //            its sample); a Sampler's settings carry
 //            its Simpler mode (played at tempo.bpm)
 //   irs: [{ track (a lane, RETURN_LANE + r or MASTER), slot, sample (index) }] (optional):
@@ -34,6 +34,7 @@ import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, ad
 import { analogFloats, electricFloats, simplerFloats } from '../../../core/sound4.js';
 import { granulatorFloats } from '../../../core/granular.js';
 import { DS_INSTRUMENTS } from '../../../core/drumsynth.js';
+import { tensionFloats } from '../../../core/tension.js';
 import { wavFloat32, wavPcm } from './wav.js';
 import { applyDevices, MASTER, RETURN_LANE } from './mixwasm.js';
 import { DeviceSlots, devicesMessage, masterDevices } from '../../../core/lite.js';
@@ -118,6 +119,7 @@ export function render(wasm, job, progress = () => {}) {
     }
     const ds = DS_INSTRUMENTS[x.kind];
     if (ds) sendCmd(() => applySynth3(w, x.track, ds.code, ds.floats(ds.of(x.settings))));
+    if (x.kind === 'tension') sendCmd(() => applySynth3(w, x.track, INSTRUMENT_CODES.tension, tensionFloats(x.settings)));
   }
   for (const x of job.samplers || []) {
     sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));
