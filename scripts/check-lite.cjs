@@ -867,7 +867,9 @@ const shot = process.argv[3];
     await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length === 3, warpId, { timeout: 5000 });
     await page.mouse.dblclick(wc.x + 80, wc.y);
     await page.waitForFunction((id) => ripple.song.audioClips().find((x) => x.id === id).warp.markers?.length === 4, warpId, { timeout: 5000 });
-    await page.waitForFunction((id) => [...ripple.song.placed.get(id).key.split('|')].length > 0, warpId);
+    // Its render through the markers is made (renders never hold up the sync, so wait for it):
+    // the drag below then renders only the part that changed.
+    await page.waitForFunction((id) => { const c = ripple.song.audioClips().find((x) => x.id === id); return ripple.song.placed.get(id)?.render === ripple.song.renderKey(c); }, warpId, { timeout: 20000 });
     const handle = await page.evaluate(async (id) => {
       const L = await import('/core/lite.js');
       const c = ripple.song.audioClips().find((x) => x.id === id), m = c.warp.markers[2];
