@@ -277,11 +277,19 @@ summed; the engine keys up to four of them per track (`routing::SIDECHAINS`), an
 names the one it hears in its last number (`chain::KEY_FLOAT`). Each track and return can sit on the A or B side of the master's crossfader (mappable).
 Loops are refused. **Punch-In/Punch-Out** (the buttons beside the loop) hold recording to the
 loop brace's ends. **Sync:** follow MIDI clock from any input (tempo, Start/Stop/Continue, song
-position); in the desktop app, send MIDI clock with song position to the MIDI outputs, and
-Ableton Link (tempo and start/stop shared with the apps on the network; the phase of the beat
-grid is not aligned yet). A Launchpad-style **grid controller** in programmer mode plays an
-8 by 8 session box, outlined in Session View, with its pads lit; the box moves with its arrow
-buttons or mapped commands. In the desktop app the browser's preview plays through the audio
+position), phase-locked: the tempo from a line fitted through 8 beats of ticks, and the beat kept
+on the clock's by small nudges of the transport (`Command::NudgePhase`); in the desktop app, send
+MIDI clock with song position to the MIDI outputs (with a sync delay in the Audio box), and
+Ableton Link (tempo, start/stop and the beat's phase at a quantum of 1, 2, 4 or 8 beats, set in
+the Audio box). Outside tempos never add undo steps: switching following off leaves one step back
+to the tempo the song had. While recording the outside tempo is held (the takes keep the beat
+they were played to) and lands when recording stops. **Control surfaces** (`app/web/lite/surfaces/`,
+controllers as data): a Launchpad X, Mini MK3 or Pro MK3 is put into programmer mode by SysEx
+when it is plugged in, and plays an 8 by 8 session box (outlined in Session View, pads lit; the
+box moves with its arrows or mapped commands), a note mode in the track's scale (in key or
+chromatic) and drum pads (top-row buttons 5, 6 and 7). Knob controllers (MIDI Fighter Twister,
+X-Touch Mini, Launch Control XL, BeatStep) control the selected device, eight parameters a bank,
+with their LED rings following. In the desktop app the browser's preview plays through the audio
 interface, on the engine's cue bus.
 
 Instrument tracks play MIDI clips and live notes (a USB MIDI keyboard, or the computer keyboard)

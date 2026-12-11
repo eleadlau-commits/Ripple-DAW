@@ -1101,9 +1101,56 @@ impl Declick {
     }
 }
 
+/// Frames a phase nudge ([`crate::Command::NudgePhase`]) moves the playhead by in one block
+/// (1 ms; the jump is bent by [`Declick`] like any other).
+pub const NUDGE_STEP: i64 = 48;
+/// A nudge larger than this (50 ms: aligning the beat on start, a clock that jumped) moves the
+/// playhead at once, as a seek.
+pub const NUDGE_JUMP: i64 = 2400;
+
+/// How much of a pending phase nudge to apply in this block: all of a large one, at most
+/// [`NUDGE_STEP`] of a small one.
+pub fn nudge_step(pending: i64) -> i64 {
+    if pending.abs() > NUDGE_JUMP {
+        pending
+    } else {
+        pending.clamp(-NUDGE_STEP, NUDGE_STEP)
+    }
+}
+
+/// The playhead after a nudge of `step` frames from `position`, or `None` to wait (it would
+/// go before the top, or leave the loop it is in: the loop's end wraps it first).
+pub fn nudged(position: u64, step: i64, loop_range: Option<(u64, u64)>) -> Option<u64> {
+    let p = position.checked_add_signed(step)?;
+    match loop_range {
+        Some((a, b)) if position >= a && position < b && (p < a || p >= b) => None,
+        _ => Some(p),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{curve_shape, envelope_at, envelope_curve_at};
+
+    #[test]
+    fn a_phase_nudge_goes_a_millisecond_a_block_and_jumps_when_large() {
+        use super::{nudge_step, nudged, NUDGE_STEP};
+        assert_eq!(nudge_step(10), 10);
+        assert_eq!(nudge_step(-300), -NUDGE_STEP);
+        assert_eq!(nudge_step(48_000), 48_000, "a large one at once");
+        assert_eq!(nudged(1000, -48, None), Some(952));
+        assert_eq!(nudged(10, -48, None), None, "not before the top");
+        assert_eq!(
+            nudged(1990, 48, Some((0, 2000))),
+            None,
+            "waits for the loop to wrap"
+        );
+        assert_eq!(
+            nudged(5000, 48, Some((0, 2000))),
+            Some(5048),
+            "outside the loop"
+        );
+    }
 
     #[test]
     fn a_swap_crossfades_with_equal_power_from_its_frame() {

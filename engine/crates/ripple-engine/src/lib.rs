@@ -753,6 +753,13 @@ pub enum Command {
     Stop,
     /// Move the playhead, in frames.
     Seek(u64),
+    /// Move the playhead by this many frames while it plays, to bring its beat in phase with
+    /// an outside clock (MIDI clock in, Ableton Link) without a seek: a small nudge goes at
+    /// most [`dsp::NUDGE_STEP`] a block (declicked, notes held), a large one at once. Each
+    /// nudge replaces what is left of the last (it is a fresh measure of the error, so
+    /// repeated measures never add up); it waits while recording (a gap would split the takes)
+    /// and through a count-in, and a stop or seek drops it.
+    NudgePhase(i64),
     SetMasterGain(f32),
     SetTrackGain {
         track: usize,
@@ -2634,6 +2641,8 @@ pub struct Engine {
     /// Frames since the click now sounding began, and whether it's a bar's first beat.
     click: Option<(u32, bool)>,
     count_in: u64,
+    /// Frames of phase nudge still to apply ([`Command::NudgePhase`]).
+    nudge: i64,
     /// Count-in frames still to play before the transport rolls.
     counting: u64,
     rec_chunks: rtrb::Producer<RecordChunk>,
@@ -2797,6 +2806,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         metronome: false,
         click: None,
         count_in: 0,
+        nudge: 0,
         counting: 0,
         rec_chunks: chunk_tx,
         rec_data: data_tx,
@@ -3051,6 +3061,7 @@ impl Engine {
                 }
             }
         }
+        self.apply_nudge();
         self.status.position.store(self.position, Ordering::Relaxed);
         self.status.playing.store(self.playing, Ordering::Relaxed);
         // Each track's session for the page, while it has one (and once more as it ends).
@@ -3280,6 +3291,26 @@ impl Engine {
         self.retime_landing(grid, map, keep, None);
     }
 
+    /// A block's share of the pending phase nudge ([`Command::NudgePhase`]).
+    fn apply_nudge(&mut self) {
+        if self.nudge == 0 || !self.playing || self.counting > 0 || self.recording {
+            return;
+        }
+        let step = dsp::nudge_step(self.nudge);
+        let Some(p) = dsp::nudged(self.position, step, self.loop_range) else {
+            return;
+        };
+        self.position = p;
+        self.nudge -= step;
+        if step.abs() > dsp::NUDGE_STEP {
+            // A jump, as a seek (the sessions keep their loops on the bars).
+            self.release_all_notes();
+            for t in &mut self.tracks {
+                t.session.seek(p);
+            }
+        }
+    }
+
     /// [`Engine::retime`]; `landing`: the frame a scene's tempo was waiting for (clips launched
     /// for that frame were made at the new tempo already).
     fn retime_landing(
@@ -3491,6 +3522,7 @@ impl Engine {
                 Command::Stop => {
                     self.playing = false;
                     self.counting = 0;
+                    self.nudge = 0;
                     if let Some((_, _, Some(map), _)) = self.retime_at.take() {
                         self.discard(Garbage::TempoMap(map));
                     }
@@ -3498,8 +3530,15 @@ impl Engine {
                         t.builtin_reset_controls();
                     }
                 }
+                Command::NudgePhase(frames) => {
+                    if self.playing {
+                        let most = 8 * SAMPLE_RATE as i64;
+                        self.nudge = frames.clamp(-most, most);
+                    }
+                }
                 Command::Seek(at) => {
                     self.position = at;
+                    self.nudge = 0;
                     self.release_all_notes();
                     for t in &mut self.tracks {
                         t.builtin_reset_controls();

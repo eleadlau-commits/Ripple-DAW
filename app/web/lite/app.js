@@ -14,8 +14,8 @@ import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom } from './midi-input.js';
 import { detectTempo, barsOf, passesOf, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
-import { createGrid, gridPress } from './grid.js';
-import { createClockIn } from './midiclock.js';
+import { createSurfaces } from './surfaces/index.js';
+import { createSync } from './sync.js';
 import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
 import { createMixer, createReturnRows } from './mixer.js';
@@ -255,7 +255,7 @@ const midi = createMidiInput({
   playing: () => ui.playing,
   // Every note and CC is first offered to the grid controller, then to MIDI mapping.
   onMessage: (m) => gridCtl?.handle(m) || midimap.handle(m),
-  onClock: (data, device, t) => { if (sync.clockIn) clockIn.feed(data, t); },
+  onClock: (data, device, t) => sync.feed(data, t),
   onChange: (m) => {
     const el = $('midi-status');
     el.textContent = m.computer ? `Keys C${Math.floor(m.octave / 12) - 1} · vel ${m.velocity}` : m.devices ? `MIDI ${m.devices}` : '';
@@ -367,44 +367,60 @@ $('midimap-btn').onclick = () => midimap.toggle();
 
 // The grid controller (grid.js): its lights go to its MIDI output (the app's own in the desktop
 // app), and in the desktop app its pads and buttons are swallowed like mapped messages.
-// Sync, as Live's: following MIDI clock (any input), sending it (the desktop app, to every MIDI
-// output), and Ableton Link (the desktop app). Not saved with the song.
-const sync = { clockIn: false, clockOut: false, link: false, linkBpm: null };
-// A tempo from outside (MIDI clock, Link) becomes the song's, one step each time it moves.
-function followTempo(bpm, from) {
-  if (!(bpm > 0) || Math.abs(song.tempo().bpm - bpm) < 0.05) return;
-  sync.linkBpm = from === 'link' ? bpm : sync.linkBpm;
-  change(`Tempo (${from})`, (w, r) => L.setTempo(w, r, { bpm: Math.round(bpm * 100) / 100 }));
-}
-const clockIn = createClockIn({
-  tempo: (bpm) => followTempo(bpm, 'MIDI clock'),
-  start: () => { seek(0); if (!ui.playing) playStop(); },
-  continue: () => { if (!ui.playing) playStop(); },
-  stop: () => { if (ui.playing) playStop(); },
-  position: (beat) => { if (!ui.playing) seek(L.timeAt(L.tempoMapOf(song.room), beat)); },
-});
-engine.onMidiClock = (m) => { if (sync.clockIn) clockIn.feed(m.data, m.t / 1e9); };
-engine.onLink = (m) => {
-  if (!sync.link) return;
-  if (m.bpm) followTempo(m.bpm, 'link');
-  if (m.playing != null && m.playing !== ui.playing) playStop();
-};
-function sendSync() {
-  engine.sync?.({ clockOut: sync.clockOut ? engine.status.sync?.outputs || [] : [], link: sync.link });
-  $('link-btn')?.classList.toggle('on', sync.link);
-}
+// Sync (sync.js): following MIDI clock with a phase lock, sending it, and Ableton Link with
+// phase. Outside tempos never fill the undo history. Not saved with the song.
+const sync = createSync({ engine, song, ui, playStop: () => playStop(), seek: (t) => seek(t), toast: (t) => toast(t), connect: () => midi.connect() });
+sync.mountSettings($('audio-box'));
+engine.onMidiClock = (m) => sync.feed(m.data, m.t / 1e9, m.beat ?? null); // the app stamps its own beat
+engine.onLink = (m) => sync.link(m);
+// Control surfaces (surfaces/): a Launchpad (programmer mode by SysEx; session box, note and
+// drum modes) and knob controllers (the selected device's parameters, eight a bank, with LED
+// feedback). What they take, the desktop app doesn't play.
 let lastMapped = [[], [], null];
 let gridCtl = null;
 function sendMapped() {
   const [ccs, notes, maps] = lastMapped;
-  const dev = gridCtl?.state.device;
-  const extra = dev ? [...Array(100).keys()].flatMap((n) => [['note', n], ['cc', n]]).filter(([t, n]) => gridPress(t, n)).map(([type, number]) => ({ type, number, channel: -1, device: dev })) : [];
+  const extra = gridCtl?.taken() || [];
   engine.midiMapped(ccs, notes, extra.length ? [...(maps || []), ...extra] : maps);
 }
-gridCtl = createGrid({
+// Note and drum pads play the armed instrument tracks (recorded as a keyboard is), or else the
+// selected one if it is an instrument.
+const padHeld = new Map();
+const padNotes = {
+  on(p, v) {
+    if ([...ui.armed].some((l) => ui.tracks[l]?.instrument)) { midi.noteOn(p, v); return; }
+    if (!ui.tracks[ui.lane]?.instrument) return;
+    padHeld.set(p, ui.lane);
+    engine.noteOn(ui.lane, p, v / 127);
+  },
+  off(p) {
+    if (padHeld.has(p)) { engine.noteOff(padHeld.get(p), p); padHeld.delete(p); } else midi.noteOff(p);
+  },
+  scale() {
+    const sc = song.room ? L.clipScaleOf(song.world, song.roomId, ui.lane) : null;
+    return { root: sc?.root ?? 0, steps: (L.SCALES[sc?.mode] || L.SCALES.major).steps };
+  },
+  color: () => ui.tracks[ui.lane]?.color,
+};
+// The selected device for the knobs: the one picked in the device panel, or the selected track's
+// first; its parameters as MIDI-map targets (midimap.js moves them).
+function surfaceDevice() {
+  const lane = ui.device?.lane ?? ui.lane;
+  const owner = ownerOf(lane);
+  if (!owner?.devices) return null;
+  const d = (ui.device && L.findDevice(owner.devices, ui.device.id)) || L.flatDevices(owner.devices)[0];
+  if (!d) return null;
+  return { lane, id: `${lane}:${d.id}`, name: d.name || L.DEVICE_KINDS[d.kind]?.name || d.kind, params: L.kindParams(d.kind).map((p) => ({ name: p.name, target: `track:${lane}:${L.devKey(d.id, p.field)}` })) };
+}
+gridCtl = createSurfaces({
   session,
   send: (device, data) => (engine.midiOut ? engine.midiOut(device, data) : midi.send(device, data)),
   toast: (t) => { toast(t); sendMapped(); },
+  notes: padNotes,
+  device: surfaceDevice,
+  control: midimap.control,
+  outputs: () => (engine.native ? engine.status.sync?.outputs || [] : midi.outputs()),
+  onTaken: () => sendMapped(),
 });
 
 // A song that maps controllers opens the MIDI inputs at once where the browser already allows it.
@@ -802,12 +818,12 @@ function frame() {
   session.frame();
   autorec.tick();
   gridCtl.refresh();
-  if (sync.link && song.room && song.tempo().bpm !== sync.sentBpm) { sync.sentBpm = song.tempo().bpm; engine.linkTempo?.(sync.sentBpm); }
+  sync.frame();
   if (engine.native) {
     const lb = $('link-btn');
     lb.hidden = false;
     const peers = engine.status.sync?.link?.peers || 0;
-    const text = sync.link ? `Link ${peers}` : 'Link';
+    const text = sync.state.link ? `Link ${peers}` : 'Link';
     if (lb.textContent !== text) lb.textContent = text;
   }
   requestAnimationFrame(frame);
@@ -2013,22 +2029,18 @@ for (const dir of ['up', 'down', 'left', 'right']) {
 }
 add({ id: 'grid-controller', name: 'Grid controller on or off', run: () => { gridCtl.setOn(!gridCtl.state.on); toast(gridCtl.state.on ? 'Grid controller on: press a pad on a Launchpad-style controller' : 'Grid controller off'); } });
 add({ id: 'midi-clock-in', name: 'Follow MIDI clock (tempo, start, stop and position from a MIDI input)', run: async () => {
-  sync.clockIn = !sync.clockIn;
-  if (sync.clockIn) await midi.connect();
-  toast(sync.clockIn ? 'Following MIDI clock: the tempo and transport follow the clock coming in' : 'Not following MIDI clock');
+  await sync.setClockIn(!sync.state.clockIn);
+  toast(sync.state.clockIn ? 'Following MIDI clock: the tempo, phase and transport follow the clock coming in' : 'Not following MIDI clock');
 } });
 add({ id: 'midi-clock-out', name: 'Send MIDI clock to every MIDI output (desktop app)', run: () => {
   if (!engine.native) return toast('Sending MIDI clock needs the desktop app');
-  sync.clockOut = !sync.clockOut;
-  sendSync();
-  toast(sync.clockOut ? 'Sending MIDI clock, with song position, to every MIDI output' : 'MIDI clock off');
+  sync.setClockOut(!sync.state.clockOut);
+  toast(sync.state.clockOut ? 'Sending MIDI clock, with song position, to every MIDI output' : 'MIDI clock off');
 } });
 add({ id: 'link', name: 'Ableton Link on or off (desktop app)', run: () => {
   if (!engine.native) return toast('Link needs the desktop app');
-  sync.link = !sync.link;
-  if (sync.link) engine.linkTempo?.(song.tempo().bpm);
-  sendSync();
-  toast(sync.link ? 'Link on: tempo and start/stop shared with the apps on this network' : 'Link off');
+  sync.setLink(!sync.state.link);
+  toast(sync.state.link ? `Link on: tempo, start/stop and the beat (a quantum of ${sync.state.quantum}) shared with the apps on this network` : 'Link off');
 } });
 add({ id: 'punchin', name: 'Punch-In on or off (record from the loop start)', run: () => togglePunch('punchIn') });
 add({ id: 'punchout', name: 'Punch-Out on or off (stop recording at the loop end)', run: () => togglePunch('punchOut') });

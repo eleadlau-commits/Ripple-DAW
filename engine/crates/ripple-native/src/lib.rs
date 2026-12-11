@@ -789,6 +789,11 @@ pub enum Msg {
     Countin {
         frames: f64,
     },
+    /// Moves the playing transport by `frames` ([`Command::NudgePhase`]): MIDI clock in's
+    /// phase lock (`midiclock.js`).
+    Nudge {
+        frames: f64,
+    },
     /// A track's (or a return's, track `RETURN_LANE + r`) sends and devices.
     Fx {
         track: usize,
@@ -1431,6 +1436,11 @@ impl Backend {
             } => self.send(Command::SetTempoMap(tempo_map(offset, &points, &meters))),
             Msg::Metronome { on } => self.send(Command::SetMetronome(on)),
             Msg::Countin { frames: f } => self.send(Command::SetCountIn(frames(f))),
+            Msg::Nudge { frames: f } => {
+                if f.is_finite() {
+                    self.send(Command::NudgePhase(f.round() as i64));
+                }
+            }
             Msg::Fx {
                 track,
                 sends,

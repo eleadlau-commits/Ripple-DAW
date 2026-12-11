@@ -256,6 +256,11 @@ fn process_never_allocates_or_frees() {
         if round % 40 == 0 {
             ctl.send(Command::Seek(0)).unwrap();
         }
+        // Phase nudges (MIDI clock in, Link): small ones a step a block, large ones at once.
+        if round % 6 == 3 {
+            let n = [30, -20, 5000, -3000][(round / 6) as usize % 4];
+            ctl.send(Command::NudgePhase(n)).unwrap();
+        }
         ctl.send(Command::SetTrackMonitor {
             track,
             monitor: [Monitor::Auto, Monitor::In, Monitor::Off][round as usize % 3],

@@ -338,11 +338,22 @@ pub fn run() -> Result<(), String> {
     };
     let mut midi_ok = midi_in.as_mut().is_some_and(|m| m.refresh().is_ok());
     // MIDI clock in: to the page, which follows it (midiclock.js).
+    // Each message carries the beat the engine was heard on at its stamp (`beat`, while the
+    // transport rolls), so the page's phase lock compares the two at one instant.
     if let Some(m) = midi_in.as_mut() {
         let clock = proxy.clone();
+        let status = backend.lock().unwrap().engine_status();
+        let shared = audio.lock().unwrap().shared.clone();
         m.on_clock(Box::new(move |device, data, t| {
+            let beat = shared.clock.read().and_then(|point| {
+                let late = shared
+                    .out_latency_ns
+                    .load(std::sync::atomic::Ordering::Relaxed) as i64;
+                let (rolling, beat) = ripple_native::clock::beat_now(&status, &point, t, late);
+                rolling.then_some(beat)
+            });
             let _ = clock.send_event(UserEvent::Reply(json!({
-                "type": "midiclock", "device": device, "data": data, "t": t
+                "type": "midiclock", "device": device, "data": data, "t": t, "beat": beat
             })));
         }));
     }
@@ -771,6 +782,7 @@ pub fn run() -> Result<(), String> {
                         ));
                     }
                 }
+                let mut nudge = 0;
                 if let Ok(mut s) = sync.lock() {
                     if ticks.is_multiple_of(60) {
                         s.refresh();
@@ -780,6 +792,13 @@ pub fn run() -> Result<(), String> {
                         let _ = webview
                             .evaluate_script(&format!("window.__ripple && window.__ripple({e})"));
                     }
+                    nudge = s.take_nudge();
+                }
+                // Link's phase lock moves the transport into phase with the session.
+                if nudge != 0 {
+                    let _ = backend.lock().unwrap().handle(Msg::Nudge {
+                        frames: nudge as f64,
+                    });
                 }
                 let _ = webview
                     .evaluate_script(&format!("window.__ripple && window.__ripple({status})"));

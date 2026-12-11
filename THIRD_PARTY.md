@@ -98,3 +98,13 @@ Timing clock (24 a quarter note), Start, Continue, Stop and Song Position Pointe
 The Launchpad's programmer-mode note and controller layout and its LED colour palette, from
 Novation's published programmer's reference manuals for the Launchpad X and Launchpad Mini
 MK3 (public documentation).
+
+The Programmer / Live mode switch SysEx (`app/web/lite/surfaces/launchpad.js`: F0h 00h 20h 29h
+02h, the model byte 0Ch / 0Dh / 0Eh, 0Eh, mode, F7h) and the drum layout (four 4 × 4 blocks from
+note 36), from Novation's programmer's reference manuals for the Launchpad X, the Launchpad Mini
+[MK3] and the Launchpad Pro [MK3] (`LPP3_prog_ref_guide_200415.pdf`), public documentation
+published by Focusrite/Novation. Only the facts they document were used.
+
+The factory controller layouts of the knob controllers in `app/web/lite/surfaces/encoders.js`
+(DJ TechTools MIDI Fighter Twister, Behringer X-Touch Mini, Novation Launch Control XL, Arturia
+BeatStep) are from their makers' public user documentation.
