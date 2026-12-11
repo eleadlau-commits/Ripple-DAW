@@ -11,6 +11,7 @@ pub mod body;
 pub mod bowed;
 pub mod friction;
 pub mod reed;
+pub mod section;
 pub mod wav;
 pub mod waveguide;
 
