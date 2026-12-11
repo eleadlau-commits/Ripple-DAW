@@ -19,7 +19,7 @@ export const ORT_VERSION = '1.31.1';
 export const FILES = {
   ort: { name: 'ort.webgpu.bundle.min.mjs', size: 122491, sha256: 'c90275ffcd0e74e8929f527840ce9339399bfd45f11a74887e4b81a893907b70', what: `ONNX Runtime Web ${ORT_VERSION}` },
   ortWasm: { name: 'ort-wasm-simd-threaded.asyncify.wasm', size: 28747738, sha256: 'ca319e9539cd0f1e291cf56074760121eaf39650f5dbf84b6e52c07f4b2944ec', what: `ONNX Runtime Web ${ORT_VERSION}` },
-  htdemucs: { name: 'htdemucs-v1.onnx', size: 0, sha256: '', what: 'Demucs v4 (htdemucs)' },
+  htdemucs: { name: 'htdemucs-v1.onnx', size: 174264731, sha256: 'c897e0cbb71a2bf5349bd928a74ed0ba8223fc367983dc0db9371cf9a6083b5e', what: 'Demucs v4 (htdemucs)' },
   basicPitch: { name: 'basic-pitch.onnx', size: 230444, sha256: '2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec', what: 'Basic Pitch', local: true },
 };
 
