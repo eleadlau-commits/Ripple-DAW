@@ -302,6 +302,28 @@ fn check(workers: usize) {
             solo: round % 7 == 0,
         })
         .unwrap();
+        // Tracks go off and come back (their rings swapped and handed back), one to no such
+        // track (refused, its rings handed back), and a return.
+        ctl.send(Command::SetTrackActive {
+            track,
+            active: round % 11 > 3,
+            rings: None,
+        })
+        .unwrap();
+        if round % 13 == 0 {
+            ctl.send(Command::SetTrackActive {
+                track: 99,
+                active: false,
+                rings: Some(Box::new(ripple_engine::rings::Rings::new(64))),
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackActive {
+                track: RETURN_LANE + 1,
+                active: round % 26 != 0,
+                rings: None,
+            })
+            .unwrap();
+        }
         ctl.send(Command::AddClip {
             track: 1000,
             clip: Clip::whole(0, 0, sample.clone()),

@@ -2,7 +2,7 @@
 // time, then encodes it. Used by export-worker.js; plain functions so Node can test it.
 //
 // job = {
-//   tracks:  [{ lane, gain, pan, mute, solo, sends?, sendsPre?, eq?, comp? }],
+//   tracks:  [{ lane, gain, pan, mute, solo, active? (false: skipped whole), sends?, sendsPre?, eq?, comp? }],
 //   samples: [{ left: Float32Array, right: Float32Array }],
 //   clips:   [{ track, sample (index), start, offset, len, gain, fadeIn, fadeOut, powerIn?, powerOut?,
 //             gainEnv?, panEnv? }]   frames; equal-power fades (a crossfade) and clip envelopes
@@ -111,6 +111,7 @@ export function render(wasm, job, progress = () => {}) {
     sendCmd(() => w.rl_track_pan(t.lane, t.pan));
     sendCmd(() => w.rl_track_mute(t.lane, t.mute ? 1 : 0));
     sendCmd(() => w.rl_track_solo(t.lane, t.solo ? 1 : 0));
+    if (t.active === false) sendCmd(() => w.rl_track_active(t.lane, 0));
     sendCmd(() => applyTrackFx(w, t.lane, t));
     const dm = devicesOf(t);
     if (dm) sendCmd(() => applyDevices(w, t.lane, dm));

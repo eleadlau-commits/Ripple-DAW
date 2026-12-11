@@ -391,13 +391,17 @@ export class EngineLink {
   }
   // A track's fader, pan, mute and solo: only what changed since last sent (a sync of a
   // 500-track song would otherwise post 2000 messages to say nothing).
-  track(lane, { gain, pan, mute, solo }) {
+  // `active` false: the engine skips the track whole (deactivated; core/lite.js restingLanes).
+  // An engine starts with every track on, so only a change from that is sent.
+  track(lane, { gain, pan, mute, solo, active }) {
     const was = this.ready() ? this.trackSent.get(lane) : null;
+    const on = active !== false;
     if (was?.gain !== gain) this.send({ type: 'gain', track: lane, gain });
     if (was?.pan !== pan) this.send({ type: 'pan', track: lane, pan });
     if (was?.mute !== mute) this.send({ type: 'mute', track: lane, on: mute });
     if (was?.solo !== solo) this.send({ type: 'solo', track: lane, on: solo });
-    if (this.ready()) this.trackSent.set(lane, { gain, pan, mute, solo });
+    if ((was ? was.on : true) !== on) this.send({ type: 'active', track: lane, on });
+    if (this.ready()) this.trackSent.set(lane, { gain, pan, mute, solo, on });
   }
   // Whether what is sent reaches an engine (the worklet once made; the desktop app's always).
   ready() { return !!this.node; }

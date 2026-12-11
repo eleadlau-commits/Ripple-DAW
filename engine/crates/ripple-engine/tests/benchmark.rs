@@ -543,3 +543,23 @@ fn tension_and_split_racks_leave_headroom() {
         assert!(r.load() < 0.6, "64 split racks: {:.1}%", r.load() * 100.0);
     }
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timings need a release build: cargo test --release"
+)]
+fn switched_off_tracks_cost_almost_nothing() {
+    let _turn = turn();
+    // 32 synth tracks holding chords, against the same 32 switched off: what is left is the
+    // engine's own walk over the tracks (M21: deactivation skips them whole).
+    let on = best_of(3, || bench::run_synth_off(32, 8, 128, 400, 0));
+    let off = best_of(3, || bench::run_synth_off(32, 8, 128, 400, 32));
+    println!("on {on:?}\noff {off:?}");
+    assert!(
+        off.mean_us < 0.1 * on.mean_us,
+        "switched off {:.1} us against {:.1} us playing",
+        off.mean_us,
+        on.mean_us
+    );
+}

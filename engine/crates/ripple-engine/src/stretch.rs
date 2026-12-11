@@ -558,14 +558,21 @@ fn vocoder(
             break;
         }
         let c = map.src_at(p as f64 + (PN / 2) as f64);
-        let (a, reset) = match crate::pvoc::anchored(p as f64, c, marks, |m| map.out_at(m)) {
-            Some(a) => (a, true),
+        let (a, reset, plain) = match crate::pvoc::anchored(p as f64, c, marks, |m| map.out_at(m)) {
+            Some(a) => (a, true, false),
             None => (
                 (c - (PN / 2) as f64).round() as isize,
                 crate::pvoc::resets(prev_c, c, marks),
+                true,
             ),
         };
-        pv.frame(left, right, a, reset, ratio, formants);
+        // A frame before a hit stops short of it (no pre-echo), as the engine's does.
+        let cut = if plain {
+            crate::pvoc::cut_at(p as f64, a, marks, |m| map.out_at(m))
+        } else {
+            None
+        };
+        pv.frame_cut(left, right, a, reset, ratio, formants, cut);
         let o = (p - start) as usize;
         let win = pv.window();
         for j in 0..PN {
@@ -1763,6 +1770,34 @@ mod tests {
             assert!(ol.iter().any(|x| x.abs() > 0.3));
             let e = worst(&l[24_000..], &ol[24_000..]).max(worst(&r[24_000..], &or[24_000..]));
             assert!(e < 1e-3, "{mode:?}: live against offline: {e}");
+        }
+    }
+
+    #[test]
+    fn complex_at_half_speed_hears_no_attack_before_it_comes() {
+        // A tone that starts at a hit, slowed to twice as long: nothing before the hit's place
+        // (the frames before it stop short of it: no pre-echo), and the attack on its frame.
+        let n = 96_000;
+        let x: Vec<f32> = (0..n)
+            .map(|i| {
+                if i < 48_000 {
+                    0.0
+                } else {
+                    0.5 * (i as f32 * 0.05).sin()
+                }
+            })
+            .collect();
+        let total = 2 * n;
+        let map = WarpMap::new(&[(0.0, 0.0), (total as f64, n as f64)]);
+        for mode in [Mode::Complex, Mode::ComplexPro] {
+            let (l, _) = render(&x, &x, &map, mode, 0, total, &[48_000.0], 1.0);
+            let before = l[..96_000 - 8].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(before < 1e-3, "{mode:?}: before the attack {before}");
+            let first = l.iter().position(|v| v.abs() > 0.01).unwrap();
+            assert!(
+                (first as i64 - 96_000).abs() < 24,
+                "{mode:?}: attack at {first}"
+            );
         }
     }
 

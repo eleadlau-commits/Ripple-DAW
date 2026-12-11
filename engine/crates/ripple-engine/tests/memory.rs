@@ -3,9 +3,13 @@
 //! tracks, as the browser and the desktop make it, stays small. Counts the bytes asked of the
 //! allocator.
 
-use ripple_engine::{instrument, new, Config, RETURNS};
+use ripple_engine::{instrument, new, Command, Config, RETURNS};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
+
+/// The count is the whole process's: one test at a time.
+static TURN: Mutex<()> = Mutex::new(());
 
 struct Counting;
 
@@ -42,6 +46,7 @@ fn held<R>(f: impl FnOnce() -> R) -> (R, isize) {
 
 #[test]
 fn engines_hold_only_the_instruments_they_play() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     // A built-in instrument: the fixed kinds, none of the registered ones (main at M20: 333 KB).
     let (b, bytes) = held(|| instrument::Builtin::new(16, None));
     assert!(
@@ -66,5 +71,53 @@ fn engines_hold_only_the_instruments_they_play() {
     });
     let mb = bytes as f64 / 1e6;
     assert!(mb < 260.0, "512 tracks hold {mb:.1} MB");
+    drop((engine, ctl));
+}
+
+#[test]
+fn tracks_switched_off_give_back_their_delay_rings() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    // The desktop's room for delay compensation: six stereo rings of 16385 frames a track.
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 64,
+        clips_per_track: 4,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 16384,
+        returns: RETURNS,
+        voices: 4,
+        workers: 0,
+    });
+    let ring = ripple_engine::rings::Rings::new(16384).floats() as isize * 4;
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let switch = |ctl: &mut ripple_engine::Controller, active: bool| {
+        for track in 0..32 {
+            ctl.send(Command::SetTrackActive {
+                track,
+                active,
+                rings: None,
+            })
+            .unwrap();
+        }
+    };
+    let ((), off) = held(|| {
+        switch(&mut ctl, false);
+        engine.process(&mut l, &mut r);
+        ctl.collect();
+    });
+    assert!(
+        off < -30 * ring,
+        "32 tracks off gave back {} MB (their rings: {} MB)",
+        -off as f64 / 1e6,
+        32 * ring / 1_000_000
+    );
+    // Back on, they have their rings again.
+    let ((), on) = held(|| {
+        switch(&mut ctl, true);
+        engine.process(&mut l, &mut r);
+        ctl.collect();
+    });
+    assert!(on > 30 * ring, "back on: {} MB", on as f64 / 1e6);
     drop((engine, ctl));
 }

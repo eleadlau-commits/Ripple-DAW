@@ -3221,7 +3221,8 @@ const shot = process.argv[3];
       // The frozen recording follows the tempo: at another tempo the engine warps it by beats.
       const bpm0 = await page.evaluate(() => ripple.song.tempo().bpm);
       await page.evaluate((b) => ripple.song.change('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: b / 2 })), bpm0);
-      await page.waitForFunction((l) => ripple.song.placed.get(`frozen-${l}`)?.warp?.mode === 1, lane, { timeout: 10000 });
+      // In Complex (bug 8), starting afresh on the recording's own hits.
+      await page.waitForFunction((l) => ripple.song.placed.get(`frozen-${l}`)?.warp?.mode === 2, lane, { timeout: 10000 });
       await page.evaluate((b) => ripple.song.change('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: b })), bpm0);
       await page.waitForFunction((l) => ripple.song.placed.has(`frozen-${l}`) && !ripple.song.placed.get(`frozen-${l}`).warp, lane, { timeout: 10000 });
       // Its clips can't be edited: a move is refused, and the toast offers Unfreeze.
@@ -3233,6 +3234,52 @@ const shot = process.argv[3];
       await page.click('#toast .toast-action');
       await page.waitForFunction((l) => !ripple.song.tracks()[l].frozen && !ripple.song.placed.has(`frozen-${l}`), lane, { timeout: 10000 });
       assert.ok(await page.evaluate(() => !document.querySelector('.head.frozen')), 'no head shows frozen');
+    }
+
+    // Group freeze (M21): a group of one audio track freezes its bus; the track inside rests
+    // (the engine skips it: its head is dimmed and its devices show the group's banner), and
+    // Unfreeze brings it back. Then Deactivate: Ctrl+Alt+0 switches a track off (dimmed, ⏻ in
+    // its head, the engine told), and the ⏻ switches it on again.
+    {
+      const lane = await page.evaluate(() => ripple.song.audioClips()[0].lane);
+      // (Its Session slots, from earlier checks, go first: a group whose tracks have some
+      // isn't frozen, since they could not play while it is.)
+      const g = await page.evaluate((l) => ripple.song.change('Group', (w, r) => {
+        for (const id of Object.keys(ripple.L.sessionOf(ripple.song.room).slots[l] || {})) ripple.L.clearSlot(w, r, l, id);
+        return ripple.L.groupTracks(w, r, [l], 'Bus');
+      }), lane);
+      const member = g + 1;
+      await page.evaluate((x) => { ripple.ui.lane = x; ripple.commands.run('freeze'); }, g);
+      await page.waitForFunction((x) => !!ripple.song.tracks()[x].frozen, g, { timeout: 30000 })
+        .catch(async (e) => { throw new Error(`the group froze not: ${await page.evaluate(() => document.querySelector('#toast').textContent)} (${e.message})`); });
+      await page.waitForFunction(([x, m]) => ripple.song.placed.has(`frozen-${x}`) && ![...ripple.song.placed].some(([, p]) => p.lane === m), [g, member], { timeout: 10000 });
+      await page.waitForFunction((m) => ripple.engine.trackSent.get(m)?.on === false, member, { timeout: 5000 });
+      await page.waitForSelector(`.head.frozen[data-lane="${g}"] .frozen-tag`, { timeout: 5000 });
+      await page.waitForSelector(`.head.inactive[data-lane="${member}"]`, { timeout: 5000 });
+      if (await page.evaluate(() => !document.body.classList.contains('no-devices'))) {
+        await page.evaluate((m) => { ripple.ui.lane = m; ripple.song.emit(); }, member);
+        await page.waitForFunction(() => /which is frozen/.test(document.querySelector('#devices .frozen-banner')?.textContent || ''), null, { timeout: 5000 });
+      }
+      await page.keyboard.press('Space');
+      await page.waitForTimeout(600);
+      const gm = await page.evaluate(() => [...ripple.engine.status.master]);
+      await page.keyboard.press('Space');
+      assert.ok(gm[0] > 0, `a frozen group still plays (${gm})`);
+      await page.evaluate((x) => { ripple.ui.lane = x; ripple.commands.run('freeze'); }, g);
+      await page.waitForFunction(([x, m]) => !ripple.song.tracks()[x].frozen && ripple.engine.trackSent.get(m)?.on !== false, [g, member], { timeout: 10000 });
+      // Unfreeze, Freeze and Group undone (the history may be at its cap: by what they did).
+      for (let i = 0; i < 3 && await page.evaluate(() => ripple.song.tracks().some((t) => t.group && t.name === 'Bus')); i++) await page.evaluate(() => ripple.song.undo());
+      assert.ok(await page.evaluate(() => !ripple.song.tracks().some((t) => t.group && t.name === 'Bus')), 'the group is undone');
+
+      await page.evaluate((l) => { ripple.ui.lane = l; ripple.ui.lanes = new Set([l]); }, lane);
+      await page.keyboard.press('Control+Alt+0');
+      await page.waitForFunction((l) => ripple.song.tracks()[l].active === false && ripple.engine.trackSent.get(l)?.on === false, lane, { timeout: 5000 });
+      await page.waitForSelector(`.head.inactive[data-lane="${lane}"] .inactive-tag`, { timeout: 5000 });
+      assert.match(await page.evaluate(() => ripple.song.undos.at(-1).label), /Deactivate track/);
+      await page.click(`.head[data-lane="${lane}"] .inactive-tag`);
+      await page.waitForFunction((l) => ripple.song.tracks()[l].active !== false && ripple.engine.trackSent.get(l)?.on === true, lane, { timeout: 5000 });
+      assert.ok(await page.evaluate((l) => !document.querySelector(`.head.inactive[data-lane="${l}"]`), lane), 'its head is lit again');
+      await page.evaluate(() => { ripple.song.undo(); ripple.song.undo(); });
     }
 
     // Project versions: save a named one, change the song, restore it from the list (one undo

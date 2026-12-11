@@ -2,10 +2,17 @@
 // instrument and devices, before its fader) rendered offline through the same engine that
 // plays it, kept with the song as a 48 kHz 32-bit float WAV and played in place of what made
 // it, so its instrument, devices and plug-ins cost nothing until Unfreeze. Flatten makes the
-// recording the track's clip. The recording plays warped by beats (the engine's Tones warp,
-// as any Tones clip), so it follows the tempo as Live's frozen clips do; each Session slot is
-// rendered too and plays in its place; and the song refuses edits on a frozen track
-// (song.change), the page offering Unfreeze.
+// recording the track's clip. The recording plays warped by beats (the engine's Complex warp,
+// as any Complex clip, starting afresh on the recording's exact hits: core/lite.js
+// freezeHits), so it follows the tempo as Live's frozen clips do with every attack on its
+// frame; each Session slot is rendered too and plays in its place; and the song refuses edits
+// on a frozen track (song.change), the page offering Unfreeze.
+//
+// A group freezes its bus: its tracks' sound through its own devices, rendered at unity after
+// its fader; while it is frozen its tracks are skipped whole by the engine (restingLanes) and
+// can't be edited. Its tracks' sends to returns are not in the recording (Live's Bounce Group
+// leaves them to the returns too) and rest with them. Flatten makes the group an audio track
+// playing the recording and deletes its tracks (Live's Bounce Group in Place).
 //
 // The render is the export's (render.js / the desktop engine's render): the whole song with
 // the track at unity, nothing soloed, tapped after the track's fader (core/lite.js
@@ -37,9 +44,12 @@ export function renderLane(wasm, job, lane, progress = () => {}) {
   });
 }
 
+// The lanes a freeze of `lane` renders the clips of: the track's, or a group's tracks'.
+const freezeLanes = (song, lane) => new Set([lane, ...L.groupMembers(song.tracks(), lane)]);
+
 // The track's sound for a freeze, from the song's start: { left, right, seconds }.
 export async function renderFreeze(song, lane, progress = () => {}) {
-  const span = L.freezeSpan(song.clips(), lane);
+  const span = L.freezeSpan(song.clips(), freezeLanes(song, lane));
   if (!span) return null;
   return renderSpan(song, lane, span[0], span[1], null, progress);
 }
@@ -110,7 +120,7 @@ export const frozenName = (t) => `${(t.name || `Track ${t.lane + 1}`).replace(/[
 // was nothing to freeze.
 export async function freezeTrack(song, lane, progress = () => {}) {
   const t = song.tracks()[lane];
-  if (!L.canFreeze(t)) return null;
+  if (!L.canFreeze(t, song.tracks()) || L.groupFreezeBlock(song.world, song.roomId, lane)) return null;
   const tempo = song.tempo();
   const hasSlots = Object.keys(L.sessionOf(song.room).slots[lane] || {}).length > 0;
   const r = await renderFreeze(song, lane, hasSlots ? (p) => progress(p / 2) : progress);
@@ -126,7 +136,12 @@ export async function freezeTrack(song, lane, progress = () => {}) {
   if (r?.left.length) {
     const kept = await song.keepAudio(r.left, r.right);
     await save(kept.media, frozenName(t));
-    Object.assign(frozen, { media: kept.media, at: 0, len: kept.seconds, warp: L.frozenWarp(tempo, r.seconds) });
+    // Its attacks, exactly: the frozen lanes' notes and clips (as they played), and what a
+    // detector hears in the render besides (what MIDI effects and recordings add).
+    const lanes = freezeLanes(song, lane);
+    const found = await Promise.resolve(song.engine.transients?.(kept.media, r.left, r.right)).catch(() => null);
+    const hits = L.freezeHits({ midi: song.midiClips(), audio: song.audioClips(), lanes, found: Array.from(found || [], (f) => f / RATE), seconds: kept.seconds });
+    Object.assign(frozen, { media: kept.media, at: 0, len: kept.seconds, warp: L.frozenWarp(tempo, r.seconds), ...(hits.length ? { hits } : {}) });
   }
   const scenes = L.sessionOf(song.room).scenes;
   for (const [id, x] of Object.entries(slots)) {
@@ -149,7 +164,7 @@ export async function unfreezeTrack(song, lane) {
 // Flatten: the frozen recording becomes the track's clip (freezing first if it isn't).
 export async function flattenTrack(song, lane, progress = () => {}) {
   let t = song.tracks()[lane];
-  if (!t || t.group) return null;
+  if (!t || (t.group && !t.frozen && L.groupFreezeBlock(song.world, song.roomId, lane))) return null;
   if (!t.frozen && !(await freezeTrack(song, lane, progress))) return null;
   t = song.tracks()[lane];
   return song.change('Flatten track', (w, roomId) => L.flattenTrack(w, roomId, lane, t.frozen.media ? { seconds: t.frozen.len } : {}));

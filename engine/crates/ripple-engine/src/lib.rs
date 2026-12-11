@@ -43,6 +43,7 @@ pub mod mpe;
 pub mod odds;
 mod offline;
 pub mod racks;
+pub mod rings;
 pub mod session;
 pub mod shifter;
 mod simd;
@@ -881,6 +882,15 @@ pub enum Command {
     SetTrackSolo {
         track: usize,
         solo: bool,
+    },
+    /// Switches a track (or return) on or off ([`rings`]): off, it makes no sound and costs
+    /// nothing, its voices let go of. `rings`: left `None` by the page; [`Controller::send`]
+    /// puts in the track's delay-compensation rings to swap in (empty ones going off, full
+    /// ones coming back on), and the engine hands the old ones back.
+    SetTrackActive {
+        track: usize,
+        active: bool,
+        rings: Option<Box<rings::Rings>>,
     },
     AddClip {
         track: usize,
@@ -1848,6 +1858,8 @@ pub struct Controller {
     units_made: std::collections::HashSet<(usize, u8)>,
     /// Voices per instrument, for the chains' instruments.
     voices: usize,
+    /// The most delay compensation a track can add ([`Config::max_latency`]): its rings' room.
+    max_latency: usize,
 }
 
 /// A command the queue had no room for; try again after the next block.
@@ -1963,6 +1975,21 @@ impl Controller {
                     }
                 }
             }
+            // A track's delay rings, made here: none while it is off, the room again when it
+            // comes back (a return keeps its own).
+            Command::SetTrackActive {
+                track,
+                active,
+                rings: None,
+            } if track < self.tracks && self.max_latency > 0 => Command::SetTrackActive {
+                track,
+                active,
+                rings: Some(Box::new(rings::Rings::new(if active {
+                    self.max_latency
+                } else {
+                    0
+                }))),
+            },
             Command::AddClip { track, clip } => Command::AddClip {
                 track,
                 clip: clip.clamped(),
@@ -2109,6 +2136,7 @@ impl Controller {
             | C::SetTrackPan { track, .. }
             | C::SetTrackMute { track, .. }
             | C::SetTrackSolo { track, .. }
+            | C::SetTrackActive { track, .. }
             | C::AddClip { track, .. }
             | C::RemoveClip { track, .. }
             | C::MoveClip { track, .. }
@@ -2268,6 +2296,10 @@ struct Track {
     pan: f32,
     mute: bool,
     solo: bool,
+    /// Off ([`Command::SetTrackActive`]): skipped whole once its fader has ramped out.
+    active: bool,
+    /// Frames its let-go voices may still ring out (unheard) while it is off ([`rings`]).
+    wind: u32,
     /// The left and right gains in use at the end of the last block, ramped towards the target.
     current: [f32; 2],
     clips: Vec<ArrClip>,
@@ -2888,6 +2920,35 @@ impl Track {
         }
     }
 
+    /// Swaps its delay-compensation rings for `r`'s (they start from silence; the next
+    /// block sets their delays again).
+    fn swap_rings(&mut self, r: &mut rings::Rings) {
+        std::mem::swap(&mut self.pdc, &mut r.pdc);
+        std::mem::swap(&mut self.send_delay, &mut r.send);
+        for (a, b) in self.key_delay.iter_mut().zip(r.keys.iter_mut()) {
+            std::mem::swap(a, b);
+        }
+    }
+
+    /// While it (or its instrument) is off: its let-go built-in voices ring out into `l`, `r`
+    /// (unheard), at most
+    /// [`rings::WIND_OUT`] frames, so nothing still sounds when it comes back on.
+    fn wind_out(&mut self, l: &mut [f32], r: &mut [f32]) {
+        if self.wind == 0 {
+            return;
+        }
+        let sounding = self.inst.active() || self.chain_insts.iter().flatten().any(|b| b.active());
+        if sounding {
+            l.fill(0.0);
+            r.fill(0.0);
+            self.inst.process(l, r);
+            for b in self.chain_insts.iter_mut().flatten() {
+                b.process(l, r);
+            }
+        }
+        self.wind = rings::wind_left(self.wind, l.len(), sounding);
+    }
+
     /// Its compensation delays drop what they hold.
     fn forget_delays(&mut self) {
         self.pdc.forget();
@@ -2905,8 +2966,9 @@ impl Track {
 
     fn monitoring(&self) -> bool {
         // An instrument track hears live notes when armed (or set to In); an audio track
-        // needs an input too.
-        (self.instrument || self.input.is_some() || self.routed)
+        // needs an input too. One switched off hears nothing.
+        self.active
+            && (self.instrument || self.input.is_some() || self.routed)
             && match self.monitor {
                 Monitor::Auto => self.arm,
                 Monitor::In => true,
@@ -3030,6 +3092,8 @@ pub fn new(config: Config) -> (Engine, Controller) {
             pan: 0.0,
             mute: false,
             solo: false,
+            active: true,
+            wind: 0,
             current: [0.0, 0.0],
             clips: Vec::with_capacity(config.clips_per_track),
             input: None,
@@ -3185,6 +3249,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             chain_made: std::collections::HashSet::new(),
             units_made: std::collections::HashSet::new(),
             voices: config.voices,
+            max_latency: config.max_latency,
             finished: Vec::new(),
             record_offset: 0,
             live: Some(live_tx),
@@ -4121,6 +4186,37 @@ impl Engine {
                     Some(t) => t.mute = mute,
                     None => self.refuse(),
                 },
+                Command::SetTrackActive {
+                    track,
+                    active,
+                    rings,
+                } => match self.tracks.get_mut(track) {
+                    Some(t) => {
+                        if t.active != active {
+                            t.active = active;
+                            // Off: what it holds is let go of now (its voices ring out unheard
+                            // for a moment, then it is not run at all).
+                            t.wind = if active { 0 } else { rings::WIND_OUT };
+                            if !active {
+                                t.builtin_release_all();
+                                if let Some(p) = &mut t.player {
+                                    p.release_all();
+                                }
+                            }
+                            self.pdc_dirty = true;
+                        }
+                        if let Some(mut r) = rings {
+                            t.swap_rings(&mut r);
+                            self.discard(Garbage::Any(r));
+                        }
+                    }
+                    None => {
+                        self.refuse();
+                        if let Some(r) = rings {
+                            self.discard(Garbage::Any(r));
+                        }
+                    }
+                },
                 Command::SetTrackSolo { track, solo } => match self.tracks.get_mut(track) {
                     Some(t) => {
                         t.solo = solo;
@@ -4628,8 +4724,10 @@ impl Engine {
                                 t.inst.set_synth(&s);
                             }
                             None => {
+                                // Switched off: its voices are let go of and ring out unheard.
                                 t.instrument = false;
                                 t.builtin_release_all();
+                                t.wind = rings::WIND_OUT;
                             }
                         }
                         self.pdc_dirty = true;
@@ -5140,8 +5238,9 @@ impl Engine {
             self.pdc_dirty = false;
             let nt = self.config.tracks;
             let rt = &mut self.routing;
+            // A track that is off makes the song no later.
             for (t, track) in self.tracks.iter().enumerate() {
-                rt.own[t] = track.latency();
+                rt.own[t] = if track.active { track.latency() } else { 0 };
             }
             for (q, edges) in rt.rsend.iter_mut().enumerate() {
                 let ret = &self.tracks[nt + q];
@@ -5151,6 +5250,9 @@ impl Engine {
             }
             rt.compensate();
             for (t, track) in self.tracks.iter_mut().enumerate() {
+                if !track.active {
+                    continue; // its rings may be empty; set again when it comes back on
+                }
                 track.pdc.set(rt.comp[t] as usize);
                 track.send_delay.set(rt.sdelay[t] as usize);
                 for d in 0..routing::SIDECHAINS {
@@ -5649,10 +5751,12 @@ fn render_lane(
     let [sbl, sbr] = &mut b.send;
     let (sbl, sbr) = (&mut sbl[..n], &mut sbr[..n]);
     let ret = ti.checked_sub(nt);
-    let dry_ok = !track.mute && rt.solo_ok[ti];
+    // Off (deactivated): heard nowhere, and skipped whole once its fader has ramped out.
+    let off = !track.active;
+    let dry_ok = !track.mute && !off && rt.solo_ok[ti];
     // A track hearing a return sends to none, so nothing feeds back.
     let hears_return = matches!(rt.from[ti], Some((Source::Lane(s), _)) if s >= nt);
-    let send_ok = !track.mute && rt.send_ok[ti] && !hears_return;
+    let send_ok = !track.mute && !off && rt.send_ok[ti] && !hears_return;
     let group = rt.children[ti] > 0 || ret.is_some();
     let fed = group && rt.fed[ti];
     let monitoring = track.monitoring();
@@ -5740,6 +5844,7 @@ fn render_lane(
     // A return nothing reaches, with no tail, no plug-ins and nothing held back, rests
     // at once, its fader and sends where they will start from when it next sounds.
     if ret.is_some()
+        && !off
         && !fed
         && !tail
         && !track.pdc.ringing()
@@ -5777,7 +5882,8 @@ fn render_lane(
     track.apply_inst_params();
     // A track that keys another before its fader still runs while muted or soloed away.
     // So does one whose MIDI another track plays.
-    let pre_keying = (rt.heard_before_fader(ti) || rt.midi_heard[ti] > 0)
+    let pre_keying = !off
+        && (rt.heard_before_fader(ti) || rt.midi_heard[ti] > 0)
         && (rolling || monitoring || ringing || fed);
     let inserts = if track.units.on {
         track.units.has_inserts() && track.inserts.iter().any(Option::is_some)
@@ -5786,6 +5892,8 @@ fn render_lane(
     };
     let holding = track.pdc.ringing() || track.send_delay.ringing();
     let resting = match ret {
+        // Off: once its fader and sends have ramped out.
+        _ if off => track.current == [0.0, 0.0] && !sending,
         // A return with nothing coming in, no tail and no plug-ins has nothing to make.
         Some(_) => !fed && !tail && !inserts && !holding,
         None => track.current == [0.0, 0.0] && target == [0.0, 0.0] && !sending,
@@ -5801,7 +5909,18 @@ fn render_lane(
         if track.instrument {
             track.skip_notes(rolling, from, n, cx.clock);
         }
+        if off && track.wind == rings::WIND_OUT {
+            // Its voices were let go of when it went off; any a note started since too.
+            track.builtin_release_all();
+        }
+        if off || !track.instrument {
+            track.wind_out(sl, sr);
+        }
         return Pending::RESTED;
+    }
+    // An instrument switched off: its let-go voices ring out unheard, then stop being run.
+    if !track.instrument && track.wind > 0 {
+        track.wind_out(sl, sr);
     }
     sl.fill(0.0);
     sr.fill(0.0);

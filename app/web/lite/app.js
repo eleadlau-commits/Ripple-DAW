@@ -572,14 +572,17 @@ async function freeze(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
   if (t.frozen) return unfreeze(lane);
-  if (!L.canFreeze(t)) return toast(t.group ? 'A group can\'t be frozen: freeze its tracks' : 'Nothing to freeze');
+  const inside = L.frozenGroupAbove(ui.tracks, lane);
+  if (inside != null) return toast(`${t.name} is inside ${ui.tracks[inside].name}, which is frozen`);
+  const block = L.groupFreezeBlock(song.world, song.roomId, lane);
+  if (block) return toast(block);
   if (freezing != null) return toast('Still freezing another track');
   freezing = lane;
   toast(`Freezing ${t.name}…`);
   try {
     await engine.start();
     const f = await freezeTrack(song, lane);
-    toast(f ? `Froze ${t.name}` : `${t.name} has no clips to freeze`);
+    toast(f ? `Froze ${t.name}${t.group ? ' (its bus; its tracks rest)' : ''}` : `${t.name} has no clips to freeze`);
   } catch (err) {
     toast(`Freeze failed: ${err.message}`);
   } finally {
@@ -605,18 +608,32 @@ song.onFrozenEdit = (lane) => {
 };
 async function flatten(lane = ui.lane) {
   const t = ui.tracks[lane];
-  if (!t || t.group) return;
+  if (!t) return;
+  const block = !t.frozen && L.groupFreezeBlock(song.world, song.roomId, lane);
+  if (block) return toast(block);
   if (freezing != null) return toast('Still freezing another track');
   freezing = lane;
   try {
     await engine.start();
     const made = await flattenTrack(song, lane);
-    toast(made ? `Flattened ${t.name}: it plays its recording as a clip` : `${t.name} has nothing to flatten`);
+    toast(made ? `Flattened ${t.name}: it plays its recording as a clip${t.group ? '; its tracks are gone (undo brings them back)' : ''}` : `${t.name} has nothing to flatten`);
   } catch (err) {
     toast(`Flatten failed: ${err.message}`);
   } finally {
     freezing = null;
   }
+}
+
+// Deactivate (Bitwig's, and Live's device switch for a whole track): a track switched off makes
+// no sound and costs nothing (the engine skips it whole, its voices let go of); a group takes
+// its tracks with it. Its clips, devices and settings stay for when it is switched on.
+async function toggleActive(lane = ui.lane) {
+  const lanes = ui.lanes.size > 1 && ui.lanes.has(lane) ? [...ui.lanes] : [lane];
+  const tracks = lanes.map((l) => ui.tracks[l]).filter(Boolean);
+  if (!tracks.length) return;
+  const on = !L.isActive(tracks[0]);
+  await change(on ? 'Activate track' : 'Deactivate track', (w, r) => { for (const t of tracks) L.setTrack(w, r, t.lane, { active: on }); });
+  toast(on ? `${tracks.length > 1 ? `${tracks.length} tracks` : tracks[0].name} switched on` : `${tracks.length > 1 ? `${tracks.length} tracks` : tracks[0].name} switched off: no sound, no cost`);
 }
 
 async function toggleInstrument(lane = ui.lane) {
@@ -664,7 +681,14 @@ function headKey(t) {
   const depth = L.groupsOf(ui.tracks, t.lane).length;
   const g = ui.takeLanes.find((tl) => tl.lane === t.lane)?.groups[0];
   return [keptId(t), t.lane, t.output, depth, depth ? ui.tracks[t.output].color : '', view.hidden(t.lane), view.takesOf(t.lane), g ? g.takes.map((x) => x.name).join('/') : '',
-    ui.armed.has(t.lane), ui.auto, ui.auto ? autoKey(t.lane) : '', t.name, t.mute, t.solo, t.monitor, !!t.frozen].join('|');
+    ui.armed.has(t.lane), ui.auto, ui.auto ? autoKey(t.lane) : '', t.name, t.mute, t.solo, t.monitor, !!t.frozen, L.isActive(t), resting(t.lane)].join('|');
+}
+// The lanes the engine skips (switched off, or inside a group switched off or frozen), worked
+// out once per set of tracks.
+let restingKept = { tracks: null, set: new Set() };
+function resting(lane) {
+  if (restingKept.tracks !== ui.tracks) restingKept = { tracks: ui.tracks, set: L.restingLanes(ui.tracks) };
+  return restingKept.set.has(lane);
 }
 function renderHeads() {
   const rows = $('head-rows');
@@ -801,6 +825,17 @@ function fillHead(row, t) {
       f.onclick = (e) => { e.stopPropagation(); unfreeze(t.lane); };
       name.append(f);
     }
+    // Switched off (or resting with its group): dimmed, with the switch at hand.
+    row.classList.toggle('inactive', resting(t.lane));
+    if (!L.isActive(t)) {
+      const off = document.createElement('button');
+      off.className = 'inactive-tag';
+      off.textContent = '⏻';
+      off.title = 'Switched off: it makes no sound and costs nothing. Click to switch it on.';
+      off.onpointerdown = (e) => e.stopPropagation();
+      off.onclick = (e) => { e.stopPropagation(); toggleActive(t.lane); };
+      name.append(off);
+    }
     if (t.group) {
       const fold = document.createElement('button');
       fold.className = 'fold';
@@ -812,7 +847,7 @@ function fillHead(row, t) {
     }
     name.title = 'Double-click to rename';
     name.ondblclick = () => rename(t, name);
-    const [arm, mute, solo] = row.querySelectorAll('button:not(.fold)');
+    const [arm, mute, solo] = row.querySelectorAll('button:not(.fold):not(.frozen-tag):not(.inactive-tag)');
     if (t.group) arm.style.visibility = 'hidden'; // a group records nothing
     else arm.dataset.map = `track:${t.lane}:arm`;
     mute.dataset.map = `track:${t.lane}:mute`;
@@ -2412,9 +2447,10 @@ add({ id: 'launch-scene', name: 'Launch the selected scene (Session View)', when
 add({ id: 'insert-scene', name: 'Insert a scene (Session View)', when: () => session.open, run: () => session.insertScene() });
 add({ id: 'midi-clip', name: 'New MIDI clip at the playhead (one bar)', keys: ['Ctrl+Shift+M'], run: () => newMidiClip() });
 add({ id: 'instrument', name: 'Instrument track or audio track (selected track)', keys: ['Ctrl+Alt+I'], run: () => toggleInstrument() });
-add({ id: 'freeze', name: 'Freeze or unfreeze the selected track (its sound as a recording; its instrument and devices bypassed)', keys: ['Ctrl+Alt+Shift+F'], run: () => freeze() });
+add({ id: 'freeze', name: 'Freeze or unfreeze the selected track or group (its sound as a recording; its instrument, devices and a group\'s tracks bypassed)', keys: ['Ctrl+Alt+Shift+F'], run: () => freeze() });
 add({ id: 'plugin-sandbox', name: 'Run plug-ins in sandboxes on or off (a crashing plug-in goes silent instead of closing the app; costs a little time each block)', when: () => !!engine.native, run: () => togglePluginSandbox() });
-add({ id: 'flatten', name: 'Flatten the selected track (freeze it, then make the recording its clip)', run: () => flatten() });
+add({ id: 'flatten', name: 'Flatten the selected track (freeze it, then make the recording its clip; a group becomes one audio track)', run: () => flatten() });
+add({ id: 'deactivate', name: 'Switch the selected tracks off or on (off: no sound and no cost, its voices let go; a group takes its tracks with it)', keys: ['Ctrl+Alt+0'], run: () => toggleActive() });
 add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', keys: ['Ctrl+Shift+T'], run: () => toggleTakeLanes() });
 add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
 add({ id: 'take-up', name: 'Comp: the take above plays the selected range', keys: ['ArrowUp'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(-1) });
