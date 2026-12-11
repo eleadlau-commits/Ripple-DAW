@@ -66,7 +66,7 @@ export function drumSynthCards(kit) {
     const play = group('Playing',
       num('Velocity', 'velocity', { min: 0, max: 1, step: 0.005, reset: 0.7, show: pct }),
       num('Key track', 'key', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
-      num('Volume', 'gain', { min: -60, max: 12, step: 0.2, reset: -6, show: db }),
+      num('Volume', 'gain', { min: -60, max: 12, step: 0.2, reset: D.drumSynthOf(null).gain, show: db }),
     );
     const pics = h('div', 'fx-pics');
     pics.append(pic, voice);

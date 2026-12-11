@@ -45,7 +45,7 @@ const DRUM_DEFAULTS = {
 
 export function drumSynthOf(x) {
   const voice = pick(DRUM_VOICES, x?.voice, 'kick');
-  const d = { model: 0, tune: 0, tone: 0.5, decay: 0.5, a: 0.5, b: 0.5, c: 0.5, velocity: 0.7, key: 0, gain: -6, ...DRUM_DEFAULTS[voice] };
+  const d = { model: 0, tune: 0, tone: 0.5, decay: 0.5, a: 0.5, b: 0.5, c: 0.5, velocity: 0.7, key: 0, gain: -7, ...DRUM_DEFAULTS[voice] };
   const u = (k) => clamp(num(x?.[k], d[k]), 0, 1);
   return {
     voice,

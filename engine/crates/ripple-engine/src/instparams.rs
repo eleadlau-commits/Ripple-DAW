@@ -185,8 +185,9 @@ pub fn count(code: u16) -> usize {
     }
 }
 
-/// The most numbers any holder takes.
-pub const MOST: usize = 22;
+/// The most numbers any holder takes: Analog's settings, the largest registered instrument's
+/// (`kinds::tests` checks every holder against it).
+pub const MOST: usize = crate::analog::ANALOG_FLOATS;
 
 /// What automation and macros move of a holder's numbers: `eff` where it differs from the
 /// numbers as set (`base`), NaN (left alone) elsewhere. The instrument's own settings, which
@@ -367,7 +368,7 @@ mod tests {
         let mut d = DriftSettings::default();
         apply_drift(&mut d, &[1.0; 3]);
         assert_eq!(d, DriftSettings::default());
-        assert_eq!(MOST, (SYNTH..=DRUM_SAMPLER).map(count).max().unwrap());
+        assert!(MOST >= (SYNTH..=DRUM_SAMPLER).map(count).max().unwrap());
         let m = moved(&[1.0, 2.0, 3.0], &[1.0, 5.0, 3.0]);
         assert!(m[0].is_nan() && m[1] == 2.0 && m[2].is_nan());
     }

@@ -13,7 +13,8 @@ import { KIT_PADS, SOUND_NAMES, mediaId } from './kit.js';
 
 export const FORMAT = 'ripple-preset';
 export const VERSION = 1;
-export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'tension'];
+// Every instrument a track can play (core/devices/registry.js INSTRUMENTS, picker order).
+export const INSTRUMENTS = L.INSTRUMENT_KINDS;
 // Devices whose settings a preset can hold: every kind of the chain (core/lite.js DEVICE_KINDS:
 // audio and MIDI effects, and the Audio Effect Rack with all it holds), not the plug-ins.
 // Instrument, Drum and MIDI Effect Racks are presets too (rack presets: chains, zones, macros,
@@ -21,7 +22,7 @@ export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', '
 export const RACK_PRESETS = ['instrumentRack', 'drumRack', 'midiRack'];
 export const DEVICE_KINDS = [...new Set([...Object.keys(L.DEVICE_SETTINGS), ...L.AUDIO_KINDS, ...L.MIDI_KINDS, 'rack', ...RACK_PRESETS])];
 export const KIND_NAMES = {
-  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', drumSynth: 'Drum Synth', mallet: 'Mallet', granulator: 'Granulator', tension: 'Tension',
+  ...Object.fromEntries(INSTRUMENTS.map((k) => [k, L.INSTRUMENTS[k].name])),
   ...Object.fromEntries(L.DEVICES.map((d) => [d.key, d.name])),
   ...Object.fromEntries(DEVICE_KINDS.filter((k) => !L.DEVICE_SETTINGS[k]).map((k) => [k, L.DEVICE_KINDS[k].name])),
 };
@@ -36,12 +37,7 @@ export function settingsOf(kind, x) {
   if (kind === 'wavetable') return L.wavetableOf(x);
   if (kind === 'drift') return L.driftOf(x);
   if (kind === 'fm') return L.fmOf(x);
-  if (kind === 'analog') return L.analogOf(x);
-  if (kind === 'electric') return L.electricOf(x);
-  if (kind === 'granulator') return L.granulatorOf(x);
-  if (kind === 'drumSynth') return DS.drumSynthOf(x);
-  if (kind === 'mallet') return DS.malletOf(x);
-  if (kind === 'tension') return L.tensionOf(x);
+  if (L.INSTRUMENTS[kind]) return L.INSTRUMENTS[kind].of(x);
   if (L.isRackKind(kind)) {
     // A rack as it would sit on a track, without its own id (each load gets fresh ids).
     const { id, kind: _k, ...rest } = L.deviceOf({ ...(x || {}), id: kind, kind }) || {};
@@ -54,13 +50,13 @@ export function settingsOf(kind, x) {
 
 // The audio files a preset's settings play.
 export function mediaOf(kind, settings) {
-  if (kind === 'sampler' || kind === 'granulator') return settings.media ? [settings.media] : [];
+  if (kind === 'sampler' || L.INSTRUMENTS[kind]?.media) return settings.media ? [settings.media] : [];
   if (kind === 'drums') return [...new Set(settings.pads.map((p) => p.media).filter(Boolean))];
   if (kind === 'wavetable') return [...new Set(settings.osc.filter((o) => o.table === 'user' && o.media).map((o) => o.media))];
   if (RACK_PRESETS.includes(kind)) {
     // Every instrument inside, by what it plays.
     const inside = L.flatDevices(L.subChains(settings).flatMap((c) => c.devices));
-    const of = (d) => (d.kind === 'drumSampler' ? (d.media ? [d.media] : []) : ['sampler', 'wavetable', 'granulator'].includes(d.kind) ? mediaOf(d.kind, d) : []);
+    const of = (d) => (d.kind === 'drumSampler' ? (d.media ? [d.media] : []) : ['sampler', 'wavetable'].includes(d.kind) || L.INSTRUMENTS[d.kind]?.media ? mediaOf(d.kind, d) : []);
     return [...new Set(inside.flatMap(of))];
   }
   return [];
@@ -133,7 +129,7 @@ export function applyPreset(world, roomId, lane, p) {
 // at the chain's end, an instrument preset (not a kit) as the chain's instrument. Returns the
 // track, or null when it can't go there.
 export function applyPresetInto(world, roomId, lane, p, into) {
-  const kind = { synth: 'synth', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', drumSynth: 'drumSynth', mallet: 'mallet', granulator: 'granulator', tension: 'tension' }[p.kind] || (INSTRUMENTS.includes(p.kind) ? null : p.kind);
+  const kind = L.INSTRUMENT_DEVICES.includes(p.kind) ? p.kind : INSTRUMENTS.includes(p.kind) ? null : p.kind;
   if (!kind) return null;
   return L.insertDevice(world, roomId, lane, kind, { into, settings: structuredClone(p.settings) })?.track ?? null;
 }
@@ -366,6 +362,14 @@ export const FACTORY_DRUM_SYNTH_KIT = makePreset('drumRack', 'Drum Synth Kit', {
 });
 // Tension (core/tension.js TENSION_PRESETS): bowed, struck and plucked strings.
 export const FACTORY_TENSION = L.TENSION_PRESETS.map((p) => makePreset('tension', p.name, p.settings));
+
+// Every instrument's factory presets, by its key, for the browser: the lists above, and a
+// module's own (core/devices/<name>.js `presets`).
+export const FACTORY_INSTRUMENTS = {
+  synth: FACTORY, wavetable: FACTORY_WAVETABLE, drift: FACTORY_DRIFT, fm: FACTORY_FM, analog: FACTORY_ANALOG, electric: FACTORY_ELECTRIC,
+  granulator: FACTORY_GRANULATOR, drumSynth: FACTORY_DRUM_SYNTH, mallet: FACTORY_MALLET, tension: FACTORY_TENSION,
+};
+for (const [k, i] of Object.entries(L.INSTRUMENTS)) if (i.presets && !FACTORY_INSTRUMENTS[k]) FACTORY_INSTRUMENTS[k] = i.presets.map(([name, x]) => makePreset(k, name, x));
 
 // Multiband and Mid-Side Racks: Audio Effect Racks split into bands or into mid and side.
 const band = (name, devices = [], x = {}) => ({ name, volume: 1, pan: 0, devices, ...x });

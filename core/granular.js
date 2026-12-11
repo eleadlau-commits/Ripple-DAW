@@ -60,6 +60,21 @@ export const granulatorFloats = (s) => [
   s.amp.attack, s.amp.decay, s.amp.sustain, s.amp.release, s.velocity, s.reverse, s.gain,
 ];
 
+// The same numbers as its device kind's layout (its parameters' holder, code 104), and what
+// automation, macros, clip envelopes and knob surfaces move: [field, name, min, max, unit, log].
+export const GRANULATOR_LAYOUT = [
+  ['mode', GRAIN_MODES], 'position', 'spray', 'size', 'density', 'pitch', 'variation', 'shape', 'scan', 'freeze', 'spread', 'root',
+  'amp.attack', 'amp.decay', 'amp.sustain', 'amp.release', 'velocity', 'reverse', 'gain',
+];
+export const GRANULATOR_PARAMS = [
+  ['position', 'Granulator position', 0, 1], ['spray', 'Granulator spray', 0, 2000, 'ms'], ['size', 'Granulator grain size', 5, 1000, 'ms', true],
+  ['density', 'Granulator density', 1, 200, '/s', true], ['pitch', 'Granulator pitch', -48, 48, 'st'], ['variation', 'Granulator pitch variation', 0, 24, 'st'],
+  ['shape', 'Granulator grain shape', 0, 1], ['scan', 'Granulator scan', -4, 4], ['spread', 'Granulator spread', 0, 1],
+  ['amp.attack', 'Granulator attack', 0, 20000, 'ms'], ['amp.decay', 'Granulator decay', 1, 20000, 'ms', true],
+  ['amp.sustain', 'Granulator sustain', 0, 1], ['amp.release', 'Granulator release', 1, 20000, 'ms', true],
+  ['velocity', 'Granulator velocity', 0, 1], ['reverse', 'Granulator reverse', 0, 1], ['gain', 'Granulator volume', -60, 12, 'dB'],
+];
+
 // The grain window at its folded phase `tri` (0..1 up, then back) for a shape (granulator.rs
 // window and window_params, after Mutable Instruments Clouds).
 export function grainWindow(shape, tri) {

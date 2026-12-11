@@ -630,6 +630,17 @@ impl Analog {
 
 // ---- In the device registry ----
 
+/// Its parameters' holder's code (what automation, macros, clip envelopes and knob surfaces
+/// move: its settings' numbers; [`crate::chain::KindInfo::instrument_params`]). The page's
+/// `analog` kind code.
+pub const PARAMS: u16 = 102;
+pub const KINDS: &[crate::chain::KindInfo] = &[crate::chain::KindInfo::instrument_params(
+    PARAMS,
+    "analogParams",
+    6,
+    ANALOG_FLOATS,
+)];
+
 /// The Analog as a registered instrument ([`crate::kinds`]): code 6 (the page's
 /// `rl_instrument_kind` and `rl_synth3` kind), named "analog".
 pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =

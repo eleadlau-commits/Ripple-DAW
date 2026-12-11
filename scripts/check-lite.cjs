@@ -1140,6 +1140,9 @@ const shot = process.argv[3];
       await page.waitForFunction((k) => ripple.engine.synth3s?.get(5)?.startsWith(`${k}:`), kind, { timeout: 5000 });
       await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0.9); });
       await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+      // Its knobs are its device's parameters (M20 referee bug 2): right-click automates one.
+      const volume = await page.evaluate((k) => document.querySelector(`#devices .device.${k} .knob[data-field="gain"]`)?.dataset.map || '', kind);
+      assert.ok(new RegExp(`^track:5:dev:${kind}.*:gain$`).test(volume), `${kind} volume is automatable (${volume})`);
       let undos = 1;
       if (kind === 'analog') {
         await page.click('#devices .device.analog [data-choice="routing"]');
@@ -1184,6 +1187,8 @@ const shot = process.argv[3];
       assert.deepEqual(got, { name: 'Choir', rate: 48000, format: 3, bits: 32, shown: 'Choir' }, 'kept as 48 kHz float, named on the card');
       await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0.9); });
       await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+      const gVolume = await page.evaluate(() => document.querySelector('#devices .device.granulator .knob[data-field="gain"]')?.dataset.map || '');
+      assert.ok(/^track:5:dev:granulator.*:gain$/.test(gVolume), `the Granulator's volume is automatable (${gVolume})`);
       await page.click('#devices .device.granulator [data-flag="freeze"]');
       await page.waitForFunction(() => ripple.song.tracks()[5].granulator.freeze && ripple.engine.synth3s.get(5).split(',')[9] === '1', null, { timeout: 5000 });
       await page.click('#devices .device.granulator [data-choice="mode"]');

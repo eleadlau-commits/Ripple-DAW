@@ -1068,7 +1068,9 @@ impl DrumSettings {
             c: 0.5,
             velocity: 0.7,
             key: 0.0,
-            gain_db: -6.0,
+            // A four-note chord of one voice (four of the same hit, key tracking off) stays
+            // under full scale on a track (app/web/lite/instruments.test.mjs).
+            gain_db: -7.0,
         };
         match kind {
             DrumKind::Kick => DrumSettings {

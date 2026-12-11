@@ -270,7 +270,17 @@ export function analogOf(x) {
     gain: clamp(num(x?.gain, -12), -60, 12),
   };
 }
-// Analog's numbers for the engine (analog.rs AnalogSettings::from_floats).
+// Analog's numbers for the engine (analog.rs AnalogSettings::from_floats), and the same numbers
+// as its device kind's layout (its parameters' holder, code 102).
+const ADSR = (p) => ['attack', 'decay', 'sustain', 'release'].map((k) => `${p}.${k}`);
+export const ANALOG_LAYOUT = [
+  ...[0, 1].flatMap((i) => [[`osc.${i}.wave`, ANALOG_WAVES], `osc.${i}.oct`, `osc.${i}.semi`, `osc.${i}.detune`, `osc.${i}.width`, `osc.${i}.level`]),
+  'noise', 'noiseColor',
+  ...[0, 1].flatMap((i) => [[`filter.${i}.type`, ANALOG_FILTERS], `filter.${i}.cutoff`, `filter.${i}.res`, `filter.${i}.drive`, `filter.${i}.key`, `filter.${i}.env`]),
+  ['routing', ANALOG_ROUTINGS], 'filter2', ...ADSR('filterEnv'), ...ADSR('amp'),
+  ...[0, 1].flatMap((i) => [[`lfo.${i}.wave`, ANALOG_LFO_WAVES], `lfo.${i}.rate`, [`lfo.${i}.dest`, ANALOG_LFO_DESTS], `lfo.${i}.amount`]),
+  'mono', 'glide', 'velAmp', 'velFilter', 'gain',
+];
 export function analogFloats(s) {
   const a = (e) => [e.attack, e.decay, e.sustain, e.release];
   return [
@@ -293,6 +303,8 @@ export function electricOf(x) {
 }
 // Electric's numbers for the engine (electric.rs ElectricSettings::from_floats).
 export const electricFloats = (s) => [...ELECTRIC_FIELDS.map(([k]) => s[k]), s.gain];
+// The same numbers as its device kind's layout (its parameters' holder, code 103).
+export const ELECTRIC_LAYOUT = [...ELECTRIC_FIELDS.map(([k]) => k), 'gain'];
 
 // ---- The Sampler's Simpler modes ----
 
