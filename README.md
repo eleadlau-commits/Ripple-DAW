@@ -129,7 +129,19 @@ it starts the transport); a scene launches its whole row, and its empty slots st
 Playing slots show their progress, waiting ones blink. 0 stops the track, Delete clears a slot,
 Ctrl+D duplicates a scene, Ctrl+I inserts one, double-click (or F2) renames it, drag a slot to
 move it (Ctrl: copy). A track that launched or stopped leaves the arrangement until **Back to
-Arrangement**, which lights while any track is in the session. Exports render the arrangement. The M0 engine
+Arrangement**, which lights while any track is in the session. Clips launch on the global
+quantisation (the 1 Bar menu in the header: None, 8 bars to 1/32, triplets) unless a clip has its
+own. The panel under the grid shows the selected slot's settings as Ableton's clip view does:
+launch mode (Trigger, Gate and Repeat play while Enter or the mouse is held, Toggle stops a
+playing clip), quantisation, legato (carries on from where the clip it replaces had got to) and
+velocity; follow actions (Linked after a number of loops or Unlinked after bars.beats.sixteenths;
+A and B with chances: Stop, Play Again, Previous, Next, First, Last, Any, Other, Jump to a scene);
+and the loop length and gain. A selected scene can set the song's tempo and meter when launched.
+On an armed track an empty slot's ● records into it (audio, or MIDI on an instrument track)
+from the next quantisation line; press it again and it ends on a line a whole number of lines
+later, then loops. **Session Record** does it for every armed track in the selected scene.
+Shift+F9 (or **● Arrangement**) records the session into the arrangement: what plays is written
+as clips at its places. Exports render the arrangement. The M0 engine
 check page is `app/web/engine-check.html`.
 
 | Key | Does |

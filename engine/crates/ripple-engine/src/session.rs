@@ -15,6 +15,9 @@
 //!   distance from the playhead, so it neither waits for the old frame to come round nor
 //!   fires at once off the grid; the page then sends it again, quantised to the new
 //!   position's next bar (`app/web/lite/session.js`, `seeked`).
+//! - **Legato** ([`SessionClip::origin`]): a clip can start on its frame but count its loop
+//!   from an earlier one (the clip it takes over from was launched there), so it carries on
+//!   from the place the other one had reached instead of from its start.
 
 use crate::{Clip, MidiClip, NoteEvent};
 
@@ -30,6 +33,9 @@ pub struct SessionClip {
     pub audio: Option<Clip>,
     pub midi: Option<MidiClip>,
     pub len: u64,
+    /// The timeline frame its loop is counted from, if not the frame it starts on: an earlier
+    /// one (legato). Later frames count as the start.
+    pub origin: Option<u64>,
 }
 
 /// One track's session state.
@@ -44,20 +50,30 @@ pub(crate) struct Session {
     /// Where the last block ended: a block starting anywhere else is a jump. 0 until known
     /// (frames here are at least `V`).
     last: u64,
-    /// What happens next (a clip, or stop), and on which frame.
-    next: Option<(Option<Box<SessionClip>>, u64)>,
+    /// What happens next (a clip, or stop), on which frame, and how many frames before that
+    /// frame its loop is counted from (legato; 0 otherwise).
+    next: Option<(Option<Box<SessionClip>>, u64, u64)>,
 }
 
 impl Session {
     /// Asks for `clip` (or a stop) from frame `at` on; hands back a request it replaced.
     pub fn launch(&mut self, clip: Option<Box<SessionClip>>, at: u64) -> Option<Box<SessionClip>> {
-        self.next.replace((clip, at + V)).and_then(|(c, _)| c)
+        let back = clip
+            .as_ref()
+            .and_then(|c| c.origin)
+            .map_or(0, |o| at.saturating_sub(o));
+        self.next
+            .replace((clip, at + V, back))
+            .and_then(|(c, _, _)| c)
     }
 
     /// Back to the arrangement: hands back everything it held.
     pub fn leave(&mut self) -> [Option<Box<SessionClip>>; 2] {
         self.active = false;
-        [self.playing.take(), self.next.take().and_then(|(c, _)| c)]
+        [
+            self.playing.take(),
+            self.next.take().and_then(|(c, _, _)| c),
+        ]
     }
 
     pub fn playing(&self) -> bool {
@@ -76,7 +92,7 @@ impl Session {
     }
 
     fn switch_v(&self, from: u64, n: usize) -> Option<usize> {
-        let (_, at) = self.next.as_ref()?;
+        let (_, at, _) = self.next.as_ref()?;
         let s = at.saturating_sub(from);
         (s < n as u64).then_some(s as usize)
     }
@@ -90,7 +106,7 @@ impl Session {
     /// distance from the playhead, and the loop stays counted from where it was launched.
     fn follow(&mut self, from: u64) {
         if self.last != 0 && from != self.last {
-            if let Some((_, at)) = &mut self.next {
+            if let Some((_, at, _)) = &mut self.next {
                 *at = (*at + from).saturating_sub(self.last).max(1);
             }
         }
@@ -111,9 +127,18 @@ impl Session {
         if let Some(c) = &self.playing {
             any |= mix_loop(c, self.base, from, cut.unwrap_or(to), from, left, right);
         }
-        if let (Some(cut), Some((Some(c), at))) = (cut, &self.next) {
-            // Counted from the frame it was asked for (earlier than `cut` if it came late).
-            any |= mix_loop(c, (*at).min(cut), cut, to, from, left, right);
+        if let (Some(cut), Some((Some(c), at, back))) = (cut, &self.next) {
+            // Counted from the frame it was asked for (earlier than `cut` if it came late), or
+            // from its origin before that (legato).
+            any |= mix_loop(
+                c,
+                (*at).min(cut).saturating_sub(*back),
+                cut,
+                to,
+                from,
+                left,
+                right,
+            );
         }
         any
     }
@@ -129,9 +154,10 @@ impl Session {
             // Cut where the next one starts: its notes end on that frame.
             ok &= notes_loop(c, self.base, from, from, from, cut, to, events);
         }
-        if let (Some(cut), Some((Some(c), at))) = (cut, &self.next) {
-            // Late: notes it missed since its loop came round, still sounding, start now.
-            let at = (*at).min(cut);
+        if let (Some(cut), Some((Some(c), at, back))) = (cut, &self.next) {
+            // Late (or legato): notes it missed since its loop came round, still sounding,
+            // start now.
+            let at = (*at).min(cut).saturating_sub(*back);
             let len = c.len.max(1);
             let since = at + (cut - at) / len * len;
             ok &= notes_loop(c, at, from, since, cut, None, to, events);
@@ -145,10 +171,11 @@ impl Session {
         self.follow(from);
         self.last = from + n as u64;
         let s = self.switch_v(from, n)?;
-        let (clip, at) = self.next.take()?;
+        let (clip, at, back) = self.next.take()?;
         self.active = true;
-        // Counted from the frame asked for, not the one it started on if that was later.
-        self.base = at.min(from + s as u64);
+        // Counted from the frame asked for, not the one it started on if that was later (or
+        // from its origin: legato).
+        self.base = at.min(from + s as u64).saturating_sub(back);
         std::mem::replace(&mut self.playing, clip)
     }
 }

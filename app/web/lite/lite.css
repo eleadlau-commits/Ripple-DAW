@@ -20,6 +20,7 @@ button.play.on { box-shadow: 0 0 14px rgba(70, 209, 224, 0.35); }
 #clock { color: var(--muted); font-size: 12px; }
 .tempo { display: flex; align-items: center; gap: 4px; color: var(--muted); }
 .tempo input { width: 54px; }
+.quant select { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 4px; font: 500 12px system-ui, sans-serif; height: 26px; }
 input { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; font: inherit; }
 input:focus { outline: none; border-color: var(--accent); }
 .title { width: 220px; border-color: transparent; background: transparent; font-weight: 600; }
@@ -250,6 +251,7 @@ button.ses-back.lit { background: #ffb547; border-color: #ffb547; color: #1a1205
 .ses-head .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .ses-head .state { font: 600 9px system-ui, sans-serif; text-transform: uppercase; letter-spacing: 0.06em; color: #ffb547; }
 .ses-head.stopped .n { color: var(--muted); }
+.ses-head.recording .state { color: #ff4d5e; }
 .ses-head.group { background: #12151d; }
 .ses-head.scenes, .scene, .ses-foot.scenes { position: sticky; right: 0; z-index: 1; }
 .ses-head.scenes { z-index: 3; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; }
@@ -289,6 +291,33 @@ button.ses-back.lit { background: #ffb547; border-color: #ffb547; color: #1a1205
 .ses-foot.scenes { z-index: 3; border-left: 1px solid var(--line); }
 button.ses-stop { height: 22px; padding: 0 10px; font-size: 10px; color: var(--muted); border-radius: 5px; }
 button.ses-stop.live { color: var(--text); border-color: #3a4050; }
+button.ses-rec, button.ses-arr-rec { color: #ff8c96; }
+button.ses-rec.on, button.ses-arr-rec.on { background: #ff4d5e; border-color: #ff4d5e; color: #1f0306; box-shadow: 0 0 12px rgba(255, 77, 94, 0.35); }
+/* Empty slots of armed tracks are record buttons. */
+.slot.empty.armed button.go { opacity: 0.75; color: #ff6b78; font-size: 11px; }
+.slot.empty.armed:hover button.go { opacity: 1; background: rgba(255, 77, 94, 0.14); }
+.slot.recording { border-color: #ff4d5e; background: color-mix(in srgb, #ff4d5e 16%, #12141a); }
+.slot.recording button.go { opacity: 1; color: #ff4d5e; text-shadow: 0 0 8px rgba(255, 77, 94, 0.7); }
+.slot.recording .bar { opacity: 1; background: #ff4d5e; }
+.slot.rec-queued { border-color: color-mix(in srgb, #ff4d5e 55%, transparent); }
+.slot.rec-queued button.go { opacity: 1; animation: ses-rec-blink 0.36s steps(2, jump-none) infinite alternate; }
+@keyframes ses-rec-blink { from { color: #ff4d5e; background: rgba(255, 77, 94, 0.2); } to { color: var(--muted); background: transparent; } }
+/* The clip properties panel under the grid. */
+.ses-props { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 18px; min-height: 44px; padding: 7px 12px; border-top: 1px solid var(--line); background: var(--panel); font-size: 12px; }
+.ses-props select, .ses-props input:not([type=checkbox]):not([type=range]) { background: #0d0f14; color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; font: 500 12px system-ui, sans-serif; height: 24px; }
+.ses-props input[type=number] { width: 58px; }
+.ses-props input.bbs { width: 62px; font-variant-numeric: tabular-nums; }
+.ses-props input[type=range] { width: 72px; accent-color: var(--accent); }
+.pp-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pp-title > span { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pp-title .sw { width: 4px; height: 20px; border-radius: 2px; background: var(--c); }
+.ses-props input.pp-name { width: 140px; font-weight: 600; }
+.pp-group { display: flex; align-items: center; gap: 6px; }
+.pp-group.off > :not(.pp-label) { opacity: 0.45; }
+.pp-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; margin-right: 2px; }
+.pp-sub { color: var(--muted); font-weight: 600; margin-left: 4px; }
+.pp-field, .pp-check { display: flex; align-items: center; gap: 4px; color: var(--muted); }
+.pp-check input { accent-color: var(--accent); margin: 0; }
 /* ---- What a track plays; the Sampler and the Drum Rack ---- */
 .inst-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; margin-top: 2px; }
 button.inst-choice { padding: 2px 3px; font-size: 10px; white-space: nowrap; text-align: center; border-radius: 5px; background: #0d0f14; color: var(--muted); border-color: transparent; }
