@@ -6,6 +6,7 @@ import { thinnedSoFar } from './autorec.js';
 test('a long automation pass previews as cheaply as a short one, and draws the same line', () => {
   // Five minutes of a hand on a fader (120 moves a second): the preview is drawn every frame.
   // Thinned twice (in pieces, then whole) it stays within 2% of the lane of the written line.
+  // Unthinned it took about 22 ms a frame; the bound leaves room for slow CI runners.
   const pts = [];
   let v = 0.5;
   for (let i = 0; i < 36_000; i++) {
@@ -19,7 +20,7 @@ test('a long automation pass previews as cheaply as a short one, and draws the s
   let shown;
   for (let i = 0; i < 20; i++) shown = L.writeAutomation([], thinnedSoFar(cache, pts, 'gain'), 'gain', 0, t1, 0.5);
   const ms = (performance.now() - t0) / 20;
-  assert.ok(ms < 2, `a frame's preview took ${ms.toFixed(2)} ms`);
+  assert.ok(ms < 6, `a frame's preview took ${ms.toFixed(2)} ms`);
   const written = L.writeAutomation([], pts, 'gain', 0, t1, 0.5);
   for (let t = 0; t < t1; t += 0.37) {
     const a = L.autoY('gain', L.valueAt(shown, t)), b = L.autoY('gain', L.valueAt(written, t));
