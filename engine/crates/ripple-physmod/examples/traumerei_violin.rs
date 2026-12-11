@@ -81,7 +81,7 @@ const SCORE: [(f32, f32, How); 20] = [
     (70.0, 0.5, How::Slur),
     (72.0, 0.5, How::Slur),
     (74.0, 0.5, How::Slur),
-    (69.0, 0.5, How::Legato),
+    (70.0, 0.5, How::Legato),
     (67.0, 0.5, How::Slur),
     (69.0, 0.5, How::Legato),
     (72.0, 0.5, How::Slur),
