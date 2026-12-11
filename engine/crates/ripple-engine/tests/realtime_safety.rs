@@ -2935,7 +2935,7 @@ fn every_registered_device_never_allocates() {
     let mut left = vec![0.0f32; 512];
     let mut right = vec![0.0f32; 512];
     let mut total = 0;
-    for round in 0..240u32 {
+    for round in 0..40 * inst.len().max(6) as u32 {
         if round.is_multiple_of(40) {
             // The next registered instrument, with new numbers.
             let code = inst[(round / 40) as usize % inst.len()];
@@ -2954,6 +2954,32 @@ fn every_registered_device_never_allocates() {
                     floats,
                 })
                 .unwrap();
+                // Its parameters' holder, if it has one (or none: the last one's goes).
+                let holder = kinds().find(|k| k.params_for == Some(code));
+                let device =
+                    holder.and_then(|h| ctl.device(h.code, true, &nums(round, h.floats, 3)));
+                ctl.send(Command::SetDevice {
+                    track,
+                    slot: ripple_engine::chain::SLOTS,
+                    device,
+                })
+                .unwrap();
+            }
+        }
+        if round % 4 == 2 {
+            // The holder's numbers move (as automation and macros move them).
+            let code = inst[(round / 40) as usize % inst.len()];
+            if let Some(h) = kinds().find(|k| k.params_for == Some(code)) {
+                for track in 0..tracks {
+                    let mut v = nums(round, h.floats, track);
+                    v[0] = 0.5;
+                    ctl.send(Command::SetDeviceParams {
+                        track,
+                        slot: ripple_engine::chain::SLOTS,
+                        params: Box::new(DeviceParams::new(true, &v)),
+                    })
+                    .unwrap();
+                }
             }
         }
         if round.is_multiple_of(4) {
@@ -3214,6 +3240,176 @@ fn granulator_and_its_effects_never_allocate() {
         ctl.collect();
     }
     assert!(heard > 100, "the Granulator sounded in {heard} blocks");
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert_eq!(ctl.status().leaked(), 0);
+    drop(engine);
+}
+
+/// The Drum Synth on every voice and model, the Mallet and the Modal Resonator on every body,
+/// with their parameters' holders' numbers moved by automation-like changes: the settings each
+/// needs to reach all its code (the registry's own loop only reaches some of them).
+#[test]
+fn drum_synth_mallet_and_modal_resonator_never_allocate() {
+    use ripple_engine::chain::{DeviceParams, Order, SLOTS};
+    use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::kinds::drum_synth::{self as ds, DrumKind, DrumSettings};
+    use ripple_engine::kinds::modal::{
+        self as md, BankSettings, MalletSettings, ModalFxSettings, ModalKind,
+    };
+    use ripple_engine::sampler::Kind;
+
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 2,
+        clips_per_track: 2,
+        queue: 256,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    for track in 0..2 {
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        let notes = (0..32)
+            .map(|i| Note {
+                start: i * 1500,
+                len: 1000 + (i % 3) * 2000,
+                pitch: 40 + (i * 5 % 30) as u8,
+                velocity: 0.3 + (i % 4) as f32 * 0.2,
+            })
+            .collect();
+        ctl.send(Command::AddMidiClip {
+            track,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: 48_000,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+        let (code, holder, n) = if track == 0 {
+            (ds::CODE, ds::PARAMS, ds::DRUM_FLOATS)
+        } else {
+            (md::MALLET_CODE, md::MALLET_PARAMS, md::MALLET_FLOATS)
+        };
+        ctl.send(Command::SetInstrumentKind {
+            track,
+            kind: Kind::from_index(code as u32),
+        })
+        .unwrap();
+        let device = ctl.device(holder, true, &vec![0.5; n]);
+        ctl.send(Command::SetDevice {
+            track,
+            slot: SLOTS,
+            device,
+        })
+        .unwrap();
+    }
+    // The Modal Resonator after the Mallet.
+    let device = ctl.device(md::FX_CODE, true, &ModalFxSettings::default().to_floats());
+    ctl.send(Command::SetDevice {
+        track: 1,
+        slot: 0,
+        device,
+    })
+    .unwrap();
+    ctl.send(Command::SetDeviceOrder {
+        track: 1,
+        order: Order::new(&[0]),
+    })
+    .unwrap();
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let (mut total, mut loud) = (0, 0.0f32);
+    for round in 0..14 * 24u32 {
+        let r = round as usize;
+        if round.is_multiple_of(24) {
+            let which = r / 24;
+            let drum = DrumSettings {
+                model: (which % 2) as u8,
+                decay: 0.9,
+                a: 0.8,
+                b: 0.6,
+                c: 0.7,
+                ..DrumSettings::for_kind(DrumKind::from_index(which / 2))
+            };
+            let body = ModalKind::from_index(which % 6);
+            let bank = BankSettings {
+                kind: body,
+                modes: [4, 17, 32, 64][which % 4],
+                inharmonicity: (which as f32 / 7.0) - 1.0,
+                ..BankSettings::default()
+            };
+            let mallet = MalletSettings {
+                bank,
+                noise: (which % 3) as f32 / 2.0,
+                sympathetic: (which % 2) as f32 * 0.7,
+                ..MalletSettings::default()
+            };
+            for (track, kind, v) in [
+                (0, ds::CODE, drum.to_floats().to_vec()),
+                (1, md::MALLET_CODE, mallet.to_floats().to_vec()),
+            ] {
+                let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
+                floats[..v.len()].copy_from_slice(&v);
+                ctl.send(Command::SetSynth3 {
+                    track,
+                    kind,
+                    floats,
+                })
+                .unwrap();
+            }
+            let fx = ModalFxSettings {
+                on: true,
+                note: 30.0 + which as f32 * 5.0,
+                bank,
+                mix: 0.5,
+                ..ModalFxSettings::default()
+            };
+            ctl.send(Command::SetDeviceParams {
+                track: 1,
+                slot: 0,
+                params: Box::new(DeviceParams::new(true, &fx.to_floats())),
+            })
+            .unwrap();
+        }
+        if round % 3 == 1 {
+            // The holders' numbers move, as automation and macros move them.
+            let x = (r % 10) as f32 / 10.0;
+            let mut d = [x; ds::DRUM_FLOATS];
+            d[0] = (r / 24 / 2) as f32;
+            ctl.send(Command::SetDeviceParams {
+                track: 0,
+                slot: SLOTS,
+                params: Box::new(DeviceParams::new(true, &d)),
+            })
+            .unwrap();
+            let mut m = [x; md::MALLET_FLOATS];
+            m[0] = (r / 24 % 6) as f32;
+            m[7] = 8.0 + x * 50.0;
+            ctl.send(Command::SetDeviceParams {
+                track: 1,
+                slot: SLOTS,
+                params: Box::new(DeviceParams::new(true, &m)),
+            })
+            .unwrap();
+        }
+        let n = [128, 64, 256, 1, 333][r % 5].min(256);
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        loud = left[..n].iter().fold(loud, |m, x| m.max(x.abs()));
+        ctl.collect();
+    }
+    assert!(loud > 0.01, "it played");
     assert_eq!(total, 0, "process touched the allocator {total} times");
     assert_eq!(ctl.status().leaked(), 0);
     drop(engine);

@@ -44,6 +44,8 @@ registry! {
         clipper,
         transient_shaper,
         tape,
+        drum_synth,
+        modal,
     ],
 }
 
@@ -82,5 +84,14 @@ mod tests {
             assert!(!u.active());
         }
         assert!(INSTRUMENTS.iter().map(|m| m.len()).sum::<usize>() < 256);
+        // An instrument's parameters' holder takes its settings' numbers, one holder each.
+        for k in kinds().filter(|k| k.params_for.is_some()) {
+            let i = instruments().find(|i| Some(i.code) == k.params_for);
+            let i = i.unwrap_or_else(|| panic!("{k:?} holds no instrument's parameters"));
+            assert_eq!(k.floats, i.floats, "{k:?}");
+            assert!(k.floats <= crate::instparams::MOST, "{k:?}");
+            assert_eq!(k.role, crate::chain::Role::Params, "{k:?}");
+            assert_eq!(kinds().filter(|o| o.params_for == k.params_for).count(), 1);
+        }
     }
 }

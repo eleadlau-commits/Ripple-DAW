@@ -1,13 +1,14 @@
 # Third-party sources
 
 Ripple Workspace contains no third-party code in its engine or app beyond the Rust crates and
-npm packages its manifests list (each under its own licence), and the machine-learning models
-and the code around them listed under "Stem separation and audio to MIDI" at the end. The DSP below was written for
-npm packages its manifests list (each under its own licence) and the MIT-licensed DSP translated
-into Rust that the sections below name, with its licence text. The DSP below was written for
-Ripple from published descriptions: papers, books and articles that explain the methods. No
-code was copied from them, and nothing comes from GPL, LGPL or AGPL projects or from any
-commercial product. Each is also credited in a comment where it is used.
+npm packages its manifests list (each under its own licence), the machine-learning models
+and the code around them listed under "Stem separation and audio to MIDI", and the
+MIT-licensed DSP translated into Rust that the sections below name, with its licence text.
+The rest of the DSP below was written for Ripple from published descriptions: papers, books
+and articles that explain the methods. No code was copied from them, and nothing comes from
+GPL, LGPL or AGPL projects or from any commercial product. Each is also credited in a comment
+where it is used. Code ported from permissively licensed projects (MIT) is marked as such in
+its section, with the licence text.
 
 ## Wavetable synth (`engine/crates/ripple-engine/src/wavetable.rs`)
 
@@ -200,6 +201,33 @@ in `app/web/lite/models/` with its licence and notice beside it.
 | Convert Drums (`tomidi.js`): band-wise spectral flux, peak picking against a moving median | J. P. Bello, L. Daudet, S. Abdallah, C. Duxbury, M. Davies and M. B. Sandler, "A Tutorial on Onset Detection in Music Signals", IEEE Trans. Speech and Audio Processing 13(5), 2005; O. Gillet and G. Richard, "Automatic transcription of drum loops", ICASSP 2004 (our own code) |
 
 Demucs's licence:
+
+```
+MIT License
+
+Copyright (c) Meta Platforms, Inc. and affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+ONNX Runtime's licence is the same MIT text with "Copyright (c) Microsoft Corporation".
+
 ## Granulator, Clipper, Transient Shaper, Tape (M20: `engine/crates/ripple-engine/src/kinds/granulator.rs`, `clipper.rs`, `transient_shaper.rs`, `tape.rs`; `core/granular.js`, `core/devices/clipper.js`, `transient-shaper.js`, `tape.js`, `app/web/lite/granular-cards.js`)
 
 Two of these are translations into Rust of MIT-licensed code (licence texts below); the others
@@ -247,7 +275,6 @@ THE SOFTWARE.
 ```
 MIT License
 
-Copyright (c) Meta Platforms, Inc. and affiliates.
 Copyright (c) 2018 Chris Johnson
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -269,4 +296,35 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-ONNX Runtime's licence is the same MIT text with "Copyright (c) Microsoft Corporation".
+## Drum Synth, Mallet and Modal Resonator (`engine/crates/ripple-engine/src/drumsynth.rs`, `modal.rs`; `core/drumsynth.js`, `app/web/lite/drumsynth-ui.js`)
+
+These are ports of MIT-licensed code (translated into Rust, not copied verbatim), under the
+licence below.
+
+| What | Source |
+|---|---|
+| 808 bass drum, 909-like bass drum, 808 snare (with extra modes), 909-like snare, hi-hat (six-square metallic noise and ring-modulated noise, swing and linear VCAs) | Mutable Instruments Plaits, `plaits/dsp/drums/analog_bass_drum.h`, `synthetic_bass_drum.h`, `analog_snare_drum.h`, `synthetic_snare_drum.h`, `hi_hat.h`, Copyright 2016 Emilie Gillet, MIT licence, https://github.com/pichenettes/eurorack |
+| The filters those use (trapezoidal state-variable filter, one-pole, the tan approximations, SoftLimit/SoftClip, ONE_POLE/SLOPE) | Mutable Instruments stmlib, `stmlib/dsp/filter.h`, `stmlib/dsp/dsp.h`, Copyright 2012 Emilie Gillet, MIT licence, https://github.com/pichenettes/stmlib |
+| The modal resonator bank (band-pass modes, Q from the decay, cosine position weighting, odd/even modes to the two sides) | Mutable Instruments Rings, `rings/dsp/resonator.cc`, Copyright 2015 Emilie Gillet, MIT licence (as above); the bank is run four modes per SIMD lane group in `modal.rs` |
+| The same drum engines, consulted only | DaisySP `Source/Drums`, Copyright 2020 Electrosmith, Corp., MIT licence, https://github.com/electro-smith/DaisySP (we ported from Plaits directly) |
+| Clap, tom skin, cymbal envelope, cowbell and rim shot | Ripple's own, from the TR-808's published circuit descriptions: K. J. Werner, J. S. Abel and J. O. Smith, "A physically-informed, circuit-bendable, digital model of the Roland TR-808 bass drum circuit", DAFx-14, 2014; Gordon Reid, "Synth Secrets" (Sound On Sound, 2002) on the 808's clap, cowbell, rim shot and cymbal |
+| Body mode ratios (stiff string, free bar, tuned marimba bar, circular membrane, square plate, closed pipe) | N. H. Fletcher and T. D. Rossing, *The Physics of Musical Instruments*, 2nd ed. (Springer, 1998), chs. 2, 3 and 8; the membrane's Bessel zeros and the plate's (m² + n²)/2 series computed for Ripple |
+| Band-limited squares and saws (polyBLEP) | Välimäki and Huovilainen, 2007 (as above) |
+| Material (decay varying with frequency, wood to metal) | Ableton's public Live manual, Collision chapter, for what the control does; no code |
+
+MIT licence (Plaits, Rings, stmlib; DaisySP's is the same text):
+
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+> and associated documentation files (the "Software"), to deal in the Software without
+> restriction, including without limitation the rights to use, copy, modify, merge, publish,
+> distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+> Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or
+> substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+> BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+> NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+> DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

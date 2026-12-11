@@ -6,6 +6,7 @@ import { createWarper } from './warp.js';
 import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats, INSTRUMENT_CODES } from './mixwasm.js';
 import { analogFloats, electricFloats, simplerFloats } from '../../../core/sound4.js';
 import { granulatorFloats } from '../../../core/granular.js';
+import { DS_INSTRUMENTS } from '../../../core/drumsynth.js';
 import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE } from '../../../core/lite.js';
 
 // The master, in the device and automation messages and as an Audio From
@@ -208,11 +209,13 @@ export class EngineLink {
   }
   // Round four: a track's Analog ('analog', analogOf) or Electric ('electric', electricOf), or
   // its Sampler's Simpler mode ('simpler', samplerOf, at the song's tempo `bpm`); sent when it
-  // changes.
+  // changes. The Drum Synth ('drumSynth') and Mallet ('mallet') too (core/drumsynth.js
+  // DS_INSTRUMENTS).
   synth3(track, kind, settings, bpm = 120) {
-    const code = { simpler: 1, ...INSTRUMENT_CODES }[kind];
+    const ds = DS_INSTRUMENTS[kind];
+    const code = ds?.code ?? { simpler: 1, ...INSTRUMENT_CODES }[kind];
     if (!code) return;
-    const floats = kind === 'analog' ? analogFloats(settings) : kind === 'electric' ? electricFloats(settings) : kind === 'granulator' ? granulatorFloats(settings) : simplerFloats(settings, bpm);
+    const floats = ds ? ds.floats(ds.of(settings)) : kind === 'analog' ? analogFloats(settings) : kind === 'electric' ? electricFloats(settings) : kind === 'granulator' ? granulatorFloats(settings) : simplerFloats(settings, bpm);
     const key = `${kind}:${floats.join(',')}`;
     this.synth3s ||= new Map();
     if (this.synth3s.get(track) === key) return;

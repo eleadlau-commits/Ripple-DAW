@@ -397,11 +397,16 @@ fn round4() {
 
 /// Effects round three, 64 tracks.
 /// The registry's bench rows (each device's KindInfo::bench: Auto Pan, and every device in a
-/// file of its own that has one).
+/// file of its own that has one; then each registered instrument whose parameters' holder has
+/// one).
 fn devices() {
     for (what, code, effect) in bench::device_rows() {
         println!("tracks each with a {what}:");
         print(bench::run_device(64, 128, 1000, code, &effect));
+    }
+    for (what, code, floats) in bench::instrument_rows() {
+        println!("instrument tracks, {what}:");
+        print(bench::run_instrument(64, 128, 1000, code, &floats));
     }
 }
 

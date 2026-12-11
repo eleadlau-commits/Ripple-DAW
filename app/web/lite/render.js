@@ -14,8 +14,9 @@
 //            place of the tracks' instrument fields: core/lite.js instrumentTargets)
 //   wavetables: [{ track, settings: wavetableOf, samples: [per oscillator: index of its user table's cycles, or null] }]
 //            (optional; tracks then carry instrumentKind)
-//   instruments' kind may be 'analog' or 'electric' (core/sound4.js), or 'granulator'
-//            (core/granular.js, with `sample`: the index of its sample); a Sampler's settings carry
+//   instruments' kind may be 'analog' or 'electric' (core/sound4.js), 'drumSynth' or 'mallet'
+//            (core/drumsynth.js), or 'granulator' (core/granular.js, with `sample`: the index of
+//            its sample); a Sampler's settings carry
 //            its Simpler mode (played at tempo.bpm)
 //   irs: [{ track (a lane, RETURN_LANE + r or MASTER), slot, sample (index) }] (optional):
 //            Hybrid Reverbs' own impulse responses, after the devices
@@ -32,6 +33,7 @@ import { flacEncode, quantise } from './flac.js';
 import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps, applyZone, applyWavetable, wavetableFloats, wavetableTables, applySynth2, driftFloats, fmFloats, applySynth3, applyInstrumentSample, INSTRUMENT_CODES } from './mixwasm.js';
 import { analogFloats, electricFloats, simplerFloats } from '../../../core/sound4.js';
 import { granulatorFloats } from '../../../core/granular.js';
+import { DS_INSTRUMENTS } from '../../../core/drumsynth.js';
 import { wavFloat32, wavPcm } from './wav.js';
 import { applyDevices, MASTER, RETURN_LANE } from './mixwasm.js';
 import { DeviceSlots, devicesMessage, masterDevices } from '../../../core/lite.js';
@@ -114,6 +116,8 @@ export function render(wasm, job, progress = () => {}) {
       sendCmd(() => applyInstrumentSample(w, x.track, INSTRUMENT_CODES.granulator, x.sample == null ? -1 : ids[x.sample]));
       sendCmd(() => applySynth3(w, x.track, INSTRUMENT_CODES.granulator, granulatorFloats(x.settings)));
     }
+    const ds = DS_INSTRUMENTS[x.kind];
+    if (ds) sendCmd(() => applySynth3(w, x.track, ds.code, ds.floats(ds.of(x.settings))));
   }
   for (const x of job.samplers || []) {
     sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));

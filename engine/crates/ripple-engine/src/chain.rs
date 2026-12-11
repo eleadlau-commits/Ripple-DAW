@@ -171,8 +171,12 @@ pub struct KindInfo {
     /// Buffers that follow its settings, made on the control side ([`memory`]).
     pub memory: Option<Memory>,
     /// Its row in the bench and the speed gate: what it is doing, and its numbers
-    /// ([`crate::bench::device_rows`]).
+    /// ([`crate::bench::device_rows`]; a registered instrument's parameters' holder:
+    /// [`crate::bench::instrument_rows`]).
     pub bench: Option<BenchRow>,
+    /// A registered instrument's parameters' holder ([`KindInfo::instrument_params`]): that
+    /// instrument's code.
+    pub params_for: Option<u8>,
 }
 
 /// A kind's bench row: what it is doing, and how to make its numbers.
@@ -205,6 +209,25 @@ impl KindInfo {
             modulator: false,
             memory: None,
             bench: None,
+            params_for: None,
+        }
+    }
+
+    /// The parameters' holder of the registered instrument `instrument`
+    /// ([`crate::instrument::InstrumentInfo::code`]): its numbers are the instrument's settings
+    /// in `from_floats` order (`floats` of them, at most [`crate::instparams::MOST`]), and what
+    /// automation, macros and clip envelopes move of them is laid over the settings the page
+    /// sends ([`crate::instrument::Builtin::set_params`]). It runs nothing. A `.bench(..)` on it
+    /// gives the instrument a row (64 tracks playing hits, [`crate::bench::instrument_rows`]).
+    pub const fn instrument_params(
+        code: u16,
+        name: &'static str,
+        instrument: u8,
+        floats: usize,
+    ) -> Self {
+        Self {
+            params_for: Some(instrument),
+            ..Self::new(code, name, floats, Role::Params, |_| Box::new(Passthrough))
         }
     }
 

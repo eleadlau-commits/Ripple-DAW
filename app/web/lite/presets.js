@@ -8,11 +8,12 @@
 // node --test app/web/lite/presets.test.mjs
 
 import * as L from '../../../core/lite.js';
+import * as DS from '../../../core/drumsynth.js';
 import { KIT_PADS, SOUND_NAMES, mediaId } from './kit.js';
 
 export const FORMAT = 'ripple-preset';
 export const VERSION = 1;
-export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'granulator'];
+export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator'];
 // Devices whose settings a preset can hold: every kind of the chain (core/lite.js DEVICE_KINDS:
 // audio and MIDI effects, and the Audio Effect Rack with all it holds), not the plug-ins.
 // Instrument, Drum and MIDI Effect Racks are presets too (rack presets: chains, zones, macros,
@@ -20,7 +21,7 @@ export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', '
 export const RACK_PRESETS = ['instrumentRack', 'drumRack', 'midiRack'];
 export const DEVICE_KINDS = [...new Set([...Object.keys(L.DEVICE_SETTINGS), ...L.AUDIO_KINDS, ...L.MIDI_KINDS, 'rack', ...RACK_PRESETS])];
 export const KIND_NAMES = {
-  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', granulator: 'Granulator',
+  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', drumSynth: 'Drum Synth', mallet: 'Mallet', granulator: 'Granulator',
   ...Object.fromEntries(L.DEVICES.map((d) => [d.key, d.name])),
   ...Object.fromEntries(DEVICE_KINDS.filter((k) => !L.DEVICE_SETTINGS[k]).map((k) => [k, L.DEVICE_KINDS[k].name])),
 };
@@ -38,6 +39,8 @@ export function settingsOf(kind, x) {
   if (kind === 'analog') return L.analogOf(x);
   if (kind === 'electric') return L.electricOf(x);
   if (kind === 'granulator') return L.granulatorOf(x);
+  if (kind === 'drumSynth') return DS.drumSynthOf(x);
+  if (kind === 'mallet') return DS.malletOf(x);
   if (L.isRackKind(kind)) {
     // A rack as it would sit on a track, without its own id (each load gets fresh ids).
     const { id, kind: _k, ...rest } = L.deviceOf({ ...(x || {}), id: kind, kind }) || {};
@@ -129,7 +132,7 @@ export function applyPreset(world, roomId, lane, p) {
 // at the chain's end, an instrument preset (not a kit) as the chain's instrument. Returns the
 // track, or null when it can't go there.
 export function applyPresetInto(world, roomId, lane, p, into) {
-  const kind = { synth: 'synth', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', granulator: 'granulator' }[p.kind] || (INSTRUMENTS.includes(p.kind) ? null : p.kind);
+  const kind = { synth: 'synth', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', drumSynth: 'drumSynth', mallet: 'mallet', granulator: 'granulator' }[p.kind] || (INSTRUMENTS.includes(p.kind) ? null : p.kind);
   if (!kind) return null;
   return L.insertDevice(world, roomId, lane, kind, { into, settings: structuredClone(p.settings) })?.track ?? null;
 }
@@ -349,6 +352,17 @@ export const FACTORY_ELECTRIC = [
 
 // The Granulator's (core/granular.js): settings without a sample, so they play the one loaded.
 export const FACTORY_GRANULATOR = L.GRANULATOR_PRESETS.filter(([n]) => n !== 'Init').map(([name]) => makePreset('granulator', name, L.granulatorPreset(name)));
+// The Drum Synth's voices and the Mallet's bodies (core/drumsynth.js).
+export const FACTORY_DRUM_SYNTH = DS.FACTORY_DRUM_SYNTH.map(([name, x]) => makePreset('drumSynth', name, x));
+export const FACTORY_MALLET = DS.FACTORY_MALLET.map(([name, x]) => makePreset('mallet', name, x));
+// The Drum Synth Kit: a Drum Rack whose pads each play a Drum Synth voice (no samples).
+export const FACTORY_DRUM_SYNTH_KIT = makePreset('drumRack', 'Drum Synth Kit', {
+  name: 'Drum Synth Kit',
+  chains: DS.DRUM_SYNTH_KIT.map(([note, name], i) => {
+    const x = DS.FACTORY_DRUM_SYNTH.find(([n]) => n === name)[1];
+    return { id: `pad-${i}`, name, note, choke: name.endsWith('Hat') ? 1 : 0, devices: [{ id: `drumSynth-${i}`, kind: 'drumSynth', on: true, ...DS.drumSynthOf(x) }] };
+  }),
+});
 
 // The Ripple Kit: the factory one-shots (kit.js) on the pads; their audio is made when loaded.
 export const FACTORY_KIT = makePreset('drums', 'Ripple Kit', {

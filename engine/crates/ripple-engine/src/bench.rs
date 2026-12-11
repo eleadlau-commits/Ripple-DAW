@@ -2419,8 +2419,101 @@ fn mix_with_sends(tracks: usize, block: usize, seed: u32) -> (Engine, crate::Con
 /// here (the others are in the rounds' rows below).
 pub fn device_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
     crate::chain::kinds()
+        .filter(|k| k.params_for.is_none())
         .filter_map(|k| k.bench.map(|(what, floats)| (what, k.code, floats())))
         .collect()
+}
+
+/// The registered instruments' rows in the registry: a `.bench(..)` on an instrument's
+/// parameters' holder ([`crate::chain::KindInfo::instrument_params`]), as (what, the
+/// instrument's code, its settings' numbers), run by [`run_instrument`].
+pub fn instrument_rows() -> Vec<(&'static str, u8, Vec<f32>)> {
+    crate::chain::kinds()
+        .filter_map(|k| {
+            let code = k.params_for?;
+            k.bench.map(|(what, floats)| (what, code, floats()))
+        })
+        .collect()
+}
+
+/// `tracks` instrument tracks each playing the registered instrument `code` with these
+/// settings: a hit every 1/16 at 120 bpm (3,000 frames, held half of it), up and down two
+/// octaves around C3, with its parameters' holder in place as the page puts it.
+pub fn run_instrument(
+    tracks: usize,
+    block: usize,
+    blocks: usize,
+    code: u8,
+    floats: &[f32],
+) -> Report {
+    use crate::instrument::SYNTH3_FLOATS;
+    use crate::sampler::Kind;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 8 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+        workers: workers(),
+    });
+    let holder = crate::chain::kinds().find(|k| k.params_for == Some(code));
+    for t in 0..tracks {
+        ctl.send(Command::SetInstrument {
+            track: t,
+            synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        let index = crate::instrument::instrument_index(code).expect("registered");
+        ctl.send(Command::SetInstrumentKind {
+            track: t,
+            kind: Kind::Unit(index),
+        })
+        .unwrap();
+        let mut v = Box::new([0.0f32; SYNTH3_FLOATS]);
+        v[..floats.len()].copy_from_slice(floats);
+        ctl.send(Command::SetSynth3 {
+            track: t,
+            kind: code,
+            floats: v,
+        })
+        .unwrap();
+        if let Some(h) = holder {
+            let slot = crate::chain::SLOTS;
+            let device = ctl.device(h.code, true, floats);
+            ctl.send(Command::SetDevice {
+                track: t,
+                slot,
+                device,
+            })
+            .unwrap();
+        }
+        let notes: Vec<Note> = (0..600 * 16)
+            .map(|i| Note {
+                start: i as u64 * 3000,
+                len: 1500,
+                pitch: 48 + (i * 7 % 25) as u8,
+                velocity: 0.6 + 0.4 * ((i % 4) as f32 / 3.0),
+            })
+            .collect();
+        ctl.send(Command::AddMidiClip {
+            track: t,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: SAMPLE_RATE as u64 * 600,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
 
 pub fn fx3_rows() -> Vec<(&'static str, u16, Vec<f32>)> {

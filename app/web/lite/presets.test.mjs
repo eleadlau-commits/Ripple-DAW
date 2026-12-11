@@ -195,3 +195,35 @@ test('device modules\' factory presets (core/devices): each loads as a device of
     assert.deepEqual(settings, p.settings, p.name);
   }
 });
+
+test('Drum Synth and Mallet presets load as the track\'s instrument; the Drum Synth Kit as a Drum Rack of them', async () => {
+  const { FACTORY_DRUM_SYNTH, FACTORY_MALLET, FACTORY_DRUM_SYNTH_KIT } = await import('./presets.js');
+  assert.ok(FACTORY_DRUM_SYNTH.length >= 14 && FACTORY_MALLET.length >= 6);
+  for (const p of [...FACTORY_DRUM_SYNTH, ...FACTORY_MALLET]) {
+    const w = world();
+    assert.deepEqual(decodePreset(encodePreset(p)), p, p.name);
+    const t = applyPreset(w, 'r1', 1, p);
+    assert.equal(t.instrumentKind, p.kind, p.name);
+    assert.deepEqual(t[p.kind], p.settings, p.name);
+    const top = L.topInstrument(t.devices);
+    assert.equal(top.kind, p.kind);
+    // Its parameters reach the device: automation and macros move them.
+    assert.ok(L.kindParams(p.kind).length >= 9);
+  }
+  assert.equal(KIND_NAMES.drumSynth, 'Drum Synth');
+  const w = world();
+  assert.deepEqual(decodePreset(encodePreset(FACTORY_DRUM_SYNTH_KIT)), FACTORY_DRUM_SYNTH_KIT);
+  const t = applyPreset(w, 'r1', 1, FACTORY_DRUM_SYNTH_KIT);
+  const rack = L.topInstrument(t.devices);
+  assert.equal(rack.kind, 'drumRack');
+  assert.ok(rack.chains.length >= 10);
+  for (const c of rack.chains) assert.equal(L.chainInstrument(c).kind, 'drumSynth', c.name);
+  // Each pad plays its Drum Synth on its chain's lane, with its settings.
+  const targets = L.instrumentTargets(t);
+  const kick = targets.find((x) => x.lane === L.chainLane(1, 0));
+  assert.equal(kick.kind, 'drumSynth');
+  assert.equal(kick.settings.voice, 'kick');
+  // And each pad's parameters have a holder in its chain's slot.
+  const m = L.devicesMessage(t.devices, new L.DeviceSlots());
+  assert.ok(m.units.some((u) => u.code === 120 && u.slot === L.DEVICE_SLOTS + 1));
+});
