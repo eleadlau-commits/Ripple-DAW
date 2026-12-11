@@ -696,11 +696,12 @@ pub enum Msg {
         clip: u32,
     },
     /// A track's automation: param 0 the fader, 1 pan, 2.. the sends, then the devices'
-    /// parameters (`Param::index`); points (frame, value), none to take it off.
+    /// parameters (`Param::index`); points (frame, value, curve?), none to take it off. The
+    /// curve (-1..1, 0 or missing for a straight line) bends the segment to the next point.
     Automation {
         track: usize,
         param: usize,
-        points: Vec<[f64; 2]>,
+        points: Vec<Vec<f64>>,
     },
     Midimove {
         track: usize,
@@ -752,12 +753,16 @@ pub enum Msg {
         number: u8,
         value: f32,
     },
-    /// The CCs and notes the page maps to its controls: native MIDI doesn't play them.
+    /// The messages the page maps to its controls: native MIDI doesn't play them. `maps` says
+    /// each one's kind, channel and device ([`midi::MapEntry`]); without it, `ccs` and `notes`
+    /// on any channel (as pages before it sent).
     Midimapped {
         #[serde(default)]
         ccs: Vec<u8>,
         #[serde(default)]
         notes: Vec<u8>,
+        #[serde(default)]
+        maps: Option<Vec<midi::MapEntry>>,
     },
     /// Session view: plays `clip` on a loop on a track from timeline frame `at`, or stops the
     /// track there (no clip).
@@ -847,12 +852,13 @@ pub enum Msg {
         track: usize,
         slot: i32,
     },
-    /// Automation of a plug-in's parameter: points (frame, normalised value), none to stop.
+    /// Automation of a plug-in's parameter: points (frame, normalised value, curve?), none to
+    /// stop. The plug-in's own window follows it ([`Backend::collect`]).
     Pluginauto {
         track: usize,
         slot: i32,
         id: u32,
-        points: Vec<[f64; 2]>,
+        points: Vec<Vec<f64>>,
     },
     /// The tracks a MIDI keyboard plays (the armed instrument tracks), for native MIDI input.
     Miditargets {
@@ -867,6 +873,22 @@ fn one() -> f32 {
 fn frames(x: f64) -> u64 {
     x.max(0.0) as u64
 }
+
+/// The page's automation points, [frame, value, curve?], as an envelope; none for no points.
+fn envelope_of(points: &[Vec<f64>]) -> Option<Arc<Envelope>> {
+    let points: Vec<(u64, f32, f32)> = points
+        .iter()
+        .filter(|p| p.len() >= 2)
+        .map(|p| {
+            let curve = p.get(2).copied().unwrap_or(0.0) as f32;
+            (frames(p[0]), p[1] as f32, curve)
+        })
+        .collect();
+    (!points.is_empty()).then(|| Arc::new(Envelope::with_curves(points)))
+}
+
+/// How often at most a plug-in's window is shown its automation's value, ms (UI thread).
+const FOLLOW_MS: u128 = 33;
 
 /// The page's notes: [start, length (frames), pitch, velocity 0..1].
 fn notes_of(notes: &[[f64; 4]]) -> Vec<Note> {
@@ -937,6 +959,15 @@ pub struct Backend {
     tracks: usize,
     /// Plug-ins on tracks, by (track, slot).
     plugins: HashMap<(usize, i32), ripple_vst3::Vst3>,
+    /// Plug-in automation as the engine plays it, by (track, slot, id), and the value last
+    /// shown in the plug-in's window, so its knobs follow ([`Backend::follow`]).
+    #[allow(clippy::type_complexity)]
+    plug_auto: HashMap<(usize, i32, u32), (Arc<Envelope>, f64)>,
+    /// When the windows were last shown automation's values.
+    followed: std::time::Instant,
+    /// The plug-ins' own edits (their windows', their audio halves') since the page was last
+    /// told, as JSON for the status.
+    edits: Vec<Value>,
     modules: HashMap<PathBuf, Arc<ripple_vst3::Module>>,
     max_block: usize,
     /// How its plug-ins run: in real time, or offline for an export's engine.
@@ -966,6 +997,9 @@ impl Backend {
             seq: 0,
             tracks,
             plugins: HashMap::new(),
+            plug_auto: HashMap::new(),
+            followed: std::time::Instant::now(),
+            edits: Vec::new(),
             modules: HashMap::new(),
             max_block,
             mode: ripple_vst3::Mode::Realtime,
@@ -1009,6 +1043,50 @@ impl Backend {
         }
         if changed {
             self.send(Command::LatencyChanged);
+        }
+        self.gather_edits();
+        if self.followed.elapsed().as_millis() >= FOLLOW_MS {
+            self.followed = std::time::Instant::now();
+            let at = self.ctl.status().position();
+            self.follow(at);
+        }
+    }
+
+    /// Hears what each plug-in changed itself (its window's gestures, its audio half's
+    /// moves), for the page: recording automation, and overriding it.
+    fn gather_edits(&mut self) {
+        for (&(track, slot), p) in &self.plugins {
+            for e in p.take_edits() {
+                let gesture = match e.gesture {
+                    ripple_vst3::Gesture::Begin => "begin",
+                    ripple_vst3::Gesture::Move => "move",
+                    ripple_vst3::Gesture::End => "end",
+                };
+                let value = e.value.is_finite().then_some(e.value);
+                self.edits.push(json!({ "track": track, "slot": slot, "id": e.id, "value": value, "gesture": gesture }));
+            }
+        }
+        // A page that stopped asking doesn't make this grow for ever.
+        if self.edits.len() > 4096 {
+            let extra = self.edits.len() - 4096;
+            self.edits.drain(..extra);
+        }
+    }
+
+    /// Shows each automated plug-in parameter's value at timeline frame `at` in the plug-in's
+    /// own window (setParamNormalized, here on the UI thread), when it changed: its knobs move
+    /// with the automation. Never on the audio thread; throttled by [`Backend::collect`].
+    pub fn follow(&mut self, at: u64) {
+        for (&(track, slot, id), (env, shown)) in self.plug_auto.iter_mut() {
+            let Some(v) = env.at(at) else { continue };
+            let v = (v as f64).clamp(0.0, 1.0);
+            if (v - *shown).abs() < 1e-5 {
+                continue;
+            }
+            if let Some(p) = self.plugins.get(&(track, slot)) {
+                p.show_param(id, v);
+                *shown = v;
+            }
         }
     }
 
@@ -1280,9 +1358,7 @@ impl Backend {
                 points,
             } => {
                 let param = Param::from_index(param)?;
-                let points: Vec<(u64, f32)> =
-                    points.iter().map(|p| (frames(p[0]), p[1] as f32)).collect();
-                let envelope = (!points.is_empty()).then(|| Arc::new(Envelope::new(points)));
+                let envelope = envelope_of(&points);
                 self.send(Command::SetAutomation {
                     track,
                     param,
@@ -1462,7 +1538,10 @@ impl Backend {
                     });
                 }
             }
-            Msg::Midimapped { ccs, notes } => self.midi_mapped.set(&ccs, &notes),
+            Msg::Midimapped { ccs, notes, maps } => match maps {
+                Some(list) => self.midi_mapped.set_entries(list),
+                None => self.midi_mapped.set(&ccs, &notes),
+            },
             Msg::Takes { ref_ } => {
                 let more = self.ctl.take_recordings();
                 self.takes.extend(more);
@@ -1511,13 +1590,21 @@ impl Backend {
                 id,
                 points,
             } => {
-                let slot = slot_of(slot)?;
-                let points: Vec<(u64, f32)> =
-                    points.iter().map(|p| (frames(p[0]), p[1] as f32)).collect();
-                let envelope = (!points.is_empty()).then(|| Arc::new(Envelope::new(points)));
+                let s = slot_of(slot)?;
+                let envelope = envelope_of(&points);
+                // Kept here too, so the plug-in's window can show what automation plays.
+                match &envelope {
+                    Some(e) => {
+                        self.plug_auto
+                            .insert((track, slot, id), (e.clone(), f64::NAN));
+                    }
+                    None => {
+                        self.plug_auto.remove(&(track, slot, id));
+                    }
+                }
                 self.send(Command::SetPluginAutomation {
                     track,
-                    slot,
+                    slot: s,
                     id,
                     envelope,
                 });
@@ -1601,6 +1688,7 @@ impl Backend {
                 plugin: None,
             });
             self.plugins.remove(&(track, slot));
+            self.plug_auto.retain(|k, _| (k.0, k.1) != (track, slot));
             return Ok(json!({ "type": "plugin", "track": track, "slot": slot, "name": null }));
         };
         let module = self.module(&path)?;
@@ -1627,6 +1715,12 @@ impl Backend {
         });
         // The old control half goes after the engine has let go of its processor (collect()).
         self.plugins.insert((track, slot), control);
+        // A new plug-in is shown its automation afresh.
+        for (k, v) in self.plug_auto.iter_mut() {
+            if (k.0, k.1) == (track, slot) {
+                v.1 = f64::NAN;
+            }
+        }
         Ok(
             json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument }),
         )
@@ -1783,6 +1877,7 @@ impl Backend {
             "loudness": loud,
             "session": session,
             "retimed": st.retimed(),
+            "edits": std::mem::take(&mut self.edits),
         })
     }
 }

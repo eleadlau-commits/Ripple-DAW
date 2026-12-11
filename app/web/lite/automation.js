@@ -33,8 +33,10 @@ export function grabAuto(points, view, lane, key, x, y) {
   for (let i = 0; i + 1 < points.length; i++) {
     const xa = view.x(points[i][0]), xb = view.x(points[i + 1][0]);
     if (x <= xa || x >= xb) continue;
-    const ya = pointY(view, lane, key, points[i][1]), yb = pointY(view, lane, key, points[i + 1][1]);
-    if (Math.abs(ya + ((yb - ya) * (x - xa)) / (xb - xa) - y) <= LINE_PX) return { segment: i };
+    // On the line, or on the curve where the segment is bent.
+    const [, va, c] = points[i], vb = points[i + 1][1];
+    const at = va + (vb - va) * L.curveShape((x - xa) / (xb - xa), c);
+    if (Math.abs(pointY(view, lane, key, at) - y) <= LINE_PX) return { segment: i };
   }
   return null;
 }
@@ -52,10 +54,10 @@ export function addPoint(points, t, v) {
 export function movePoint(points, i, t, v) {
   const lo = i > 0 ? points[i - 1][0] : 0;
   const hi = i + 1 < points.length ? points[i + 1][0] : Infinity;
-  return points.map((p, k) => (k === i ? [Math.max(lo, Math.min(hi, Math.max(0, t))), v] : p));
+  return points.map((p, k) => (k === i ? [Math.max(lo, Math.min(hi, Math.max(0, t))), v, ...p.slice(2)] : p));
 }
 
 // The line from point i to i + 1 moved up or down by dy (0..1 of the lane), both ends alike.
 export function moveSegment(points, i, key, dy) {
-  return points.map((p, k) => (k === i || k === i + 1 ? [p[0], L.autoValue(key, L.autoY(key, p[1]) + dy)] : p));
+  return points.map((p, k) => (k === i || k === i + 1 ? [p[0], L.autoValue(key, L.autoY(key, p[1]) + dy), ...p.slice(2)] : p));
 }

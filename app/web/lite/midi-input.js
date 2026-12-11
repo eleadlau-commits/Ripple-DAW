@@ -86,20 +86,23 @@ export function createMidiInput({ engine, targets, now, onChange = () => {}, onM
     recording?.controls.push({ kind, number, value, t: now() });
   }
 
-  // One Web MIDI message: [status, data1, data2].
-  function message(data) {
+  // One Web MIDI message: [status, data1, data2], from the input named `device`.
+  function message(data, device) {
     const [status, d1 = 0, d2 = 0] = data;
     const kind = status & 0xf0, channel = status & 0x0f;
     if (kind === 0x90 || kind === 0x80) {
       const v = kind === 0x90 ? d2 : 0;
-      if (onMessage({ type: 'note', channel, number: d1, value: v / 127 })) { if (!v) off(d1); return; }
+      if (onMessage({ type: 'note', channel, number: d1, value: v / 127, device })) { if (!v) off(d1); return; }
       if (v > 0) on(d1, v);
       else off(d1);
     } else if (kind === 0xb0) {
-      if (onMessage({ type: 'cc', channel, number: d1, value: d2 / 127 })) return;
+      if (onMessage({ type: 'cc', channel, number: d1, value: d2 / 127, device })) return;
       control(0, d1, d2 / 127);
-    } else if (kind === 0xe0) control(1, 0, bendValue(d1, d2));
-    else if (kind === 0xd0) control(2, 0, d1 / 127);
+    } else if (kind === 0xe0) {
+      const v = bendValue(d1, d2);
+      if (onMessage({ type: 'bend', channel, number: 0, value: v, device })) return;
+      control(1, 0, v);
+    } else if (kind === 0xd0) control(2, 0, d1 / 127);
   }
 
   function on(p, v) {
@@ -133,7 +136,7 @@ export function createMidiInput({ engine, targets, now, onChange = () => {}, onM
         n++;
         input.onmidimessage = (m) => {
           if (nativeMidi()) return; // the app plays the keyboard itself: don't double it
-          message(m.data);
+          message(m.data, input.name || input.id);
         };
       }
       state.devices = n;
@@ -172,15 +175,16 @@ export function createMidiInput({ engine, targets, now, onChange = () => {}, onM
   // A note the app played from its own MIDI input (velocity 0..127, 0 an off; t: seconds on
   // the time scale where it landed; its channel, if known): written down while recording,
   // unless mapping takes it (then the app didn't play it either, or it was learning).
-  function nativeNote(p, v, t, channel = -1) {
-    if (onMessage({ type: 'note', channel, number: p, value: v / 127, native: true })) return;
+  function nativeNote(p, v, t, channel = -1, device) {
+    if (onMessage({ type: 'note', channel, number: p, value: v / 127, native: true, device })) return;
     recording?.events.push({ p, v, t });
   }
 
   // A controller from the app's MIDI input ({ channel, kind, number, value }): played already
   // unless it is mapped; offered to mapping, and written down while recording.
   function nativeControl(m) {
-    if (m.kind === 0 && onMessage({ type: 'cc', channel: m.channel ?? -1, number: m.number, value: m.value, native: true })) return;
+    const type = m.kind === 0 ? 'cc' : m.kind === 1 ? 'bend' : null;
+    if (type && onMessage({ type, channel: m.channel ?? -1, number: m.number || 0, value: m.value, native: true, device: m.device })) return;
     recording?.controls.push({ kind: m.kind, number: m.number || 0, value: m.value, t: now() });
   }
 

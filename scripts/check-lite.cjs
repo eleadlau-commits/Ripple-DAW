@@ -419,7 +419,7 @@ const shot = process.argv[3];
     await page.waitForFunction(() => typeof window.__midiIn === 'function' && ripple.midi.state.devices > 0, null, { timeout: 5000 });
     await page.evaluate(() => window.__midiIn([0xb0, 7, 64]));
     await page.waitForFunction(() => ripple.song.room.midiMap?.length === 1);
-    assert.deepEqual(await page.evaluate(() => ripple.song.room.midiMap[0]), { type: 'cc', channel: 0, number: 7, target: 'track:0:gain', min: 0, max: 1 });
+    assert.deepEqual(await page.evaluate(() => ripple.song.room.midiMap[0]), { type: 'cc', channel: 0, number: 7, target: 'track:0:gain', min: 0, max: 1, device: 'Test controller' });
     assert.match(await page.textContent('#midimap'), /CC 7 · Ch 1.*Track 1: Volume/);
     assert.equal(await page.getAttribute('.head >> nth=0 >> .vol', 'data-mapped'), 'CC 7 · Ch 1');
     await page.keyboard.press('Escape');
@@ -436,6 +436,26 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.song.undos.at(-1)?.label === 'MIDI: 1 Track 1: Volume', null, { timeout: 3000 });
     await page.keyboard.press('Control+z');
     await page.waitForFunction((g) => Math.abs(ripple.song.tracks()[0].gain - g) < 1e-6, mapGain0, { timeout: 3000 });
+    // Pick-up takeover: the knob was left at the top, the volume is back where it was. Turning
+    // the knob down from the top doesn't jump the volume until it passes it, then it follows.
+    await page.evaluate(() => ripple.song.change('MIDI map mode', (w, r) => ripple.L.updateMapping(w, r, 0, { takeover: 'pickup' })));
+    await page.evaluate(() => window.__midiIn([0xb0, 7, 120]));
+    await page.waitForTimeout(200);
+    assert.ok(await page.evaluate((g) => Math.abs(ripple.song.tracks()[0].gain - g) < 1e-6, mapGain0), 'pick-up: no jump');
+    await page.evaluate(() => window.__midiIn([0xb0, 7, 40]));
+    await page.waitForFunction((g) => ripple.song.tracks()[0].gain < g * 0.5, mapGain0, { timeout: 3000 });
+    await page.waitForFunction(() => ripple.song.undos.at(-1)?.label?.startsWith('MIDI:'), null, { timeout: 3000 });
+    await page.keyboard.press('Control+z');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction((g) => Math.abs(ripple.song.tracks()[0].gain - g) < 1e-6 && !ripple.song.room.midiMap[0].takeover, mapGain0, { timeout: 3000 });
+    // Map mode learns pitch bend too.
+    await page.keyboard.press('Control+Alt+k');
+    await page.click('.head >> nth=2 >> .pan');
+    await page.evaluate(() => window.__midiIn([0xe1, 0, 100]));
+    await page.waitForFunction(() => ripple.song.room.midiMap?.some((m) => m.type === 'bend' && m.channel === 1 && m.target === 'track:2:pan'));
+    await page.keyboard.press('Delete');
+    await page.waitForFunction(() => ripple.song.room.midiMap?.length === 1);
+    await page.keyboard.press('Escape');
     // A key mapped to mute presses it.
     await page.keyboard.press('Control+Alt+k');
     await page.click('.head >> nth=1 >> .mute');
@@ -717,7 +737,76 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.song.autoPlaced.has('1:8'));
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => !ripple.song.tracks()[1].automation.eqMid);
+
+    // Curves: Alt-drag on the volume lane's segment bends it; the engine is sent the curve.
+    await page.evaluate(() => { ripple.ui.autoKeys.set(1, 'gain'); ripple.timeline.dirty = true; });
+    const segMid = await page.evaluate(() => {
+      const pts = ripple.song.tracks()[1].automation.gain, t = (pts[0][0] + pts[1][0]) / 2;
+      const r = document.getElementById('ink').getBoundingClientRect(), v = ripple.view;
+      return { x: r.left + v.x(t), y: r.top + v.y(1) + 8 + (1 - ripple.L.autoY('gain', ripple.L.valueAt(pts, t))) * (72 - 16) };
+    });
+    await page.waitForTimeout(600);
+    await page.keyboard.down('Alt');
+    await page.mouse.move(segMid.x, segMid.y);
+    await page.mouse.down();
+    await page.mouse.move(segMid.x, segMid.y - 14, { steps: 4 });
+    await page.mouse.up();
+    await page.keyboard.up('Alt');
+    await page.waitForFunction(() => Math.abs(ripple.song.tracks()[1].automation.gain[0][2] || 0) > 0.05);
+    assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Curve automation');
+    await page.waitForFunction(() => JSON.parse(ripple.song.autoPlaced.get('1:0') || '[]')[0]?.[2] != null);
+    const bent = await page.evaluate(() => { const p = ripple.song.tracks()[1].automation.gain; const t = (p[0][0] + p[1][0]) / 2; return [ripple.L.valueAt(p, t), p[0][1] + (p[1][1] - p[0][1]) / 2]; });
+    assert.ok(bent[0] !== bent[1], 'the middle moved off the straight line');
+    await page.keyboard.press('Control+Z');
+    await page.waitForFunction(() => !ripple.song.tracks()[1].automation.gain[0][2]);
     await page.keyboard.press('Shift+A');
+
+    // Automation recording: Automation Arm on, record (no track armed: automation only), drag
+    // track 3's volume knob: its moves become a thinned envelope, one undo step, and the lane
+    // shows it. Then, out of recording, a hand on it overrides it (greyed, the engine stops
+    // playing it) until Re-enable Automation.
+    await page.evaluate(() => { for (const l of [...ripple.ui.armed]) ripple.engine.arm(l, false); ripple.ui.armed.clear(); });
+    await page.click('#auto-arm');
+    assert.ok(await page.evaluate(() => document.getElementById('auto-arm').classList.contains('on')));
+    await page.keyboard.press('Home');
+    await page.evaluate(() => ripple.commands.run('record'));
+    await page.waitForFunction(() => ripple.ui.playing && ripple.ui.recording && !(ripple.engine.status.counting > 0) && ripple.engine.position() > 4800, null, { timeout: 8000 });
+    const knob3 = await page.evaluate(() => { const r = document.querySelectorAll('.head')[2].querySelector('.vol').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    const undos0 = await page.evaluate(() => ripple.song.undos.length);
+    await page.mouse.move(knob3.x, knob3.y);
+    await page.mouse.down();
+    for (let i = 1; i <= 12; i++) { await page.mouse.move(knob3.x, knob3.y - i * 4); await page.waitForTimeout(40); }
+    await page.mouse.up();
+    await page.waitForFunction(() => ripple.song.tracks()[2].automation.gain?.length >= 2, null, { timeout: 3000 });
+    assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Record automation');
+    assert.equal(await page.evaluate(() => ripple.song.undos.length), undos0 + 1, 'one undo step');
+    const autoWritten = await page.evaluate(() => ripple.song.tracks()[2].automation.gain);
+    assert.ok(autoWritten.length < 12, `thinned: ${autoWritten.length} points`);
+    assert.ok(autoWritten.at(-1)[1] > autoWritten[0][1], 'it went up');
+    assert.equal(await page.evaluate(() => ripple.ui.autoKeys.get(2)), 'gain', 'the lane shows what was written');
+    await page.waitForFunction(() => ripple.song.autoPlaced.has('2:0'));
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => !ripple.ui.playing && !ripple.ui.recording);
+    await page.click('#auto-arm');
+    // Out of recording: an override.
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => ripple.ui.playing);
+    await page.mouse.move(knob3.x, knob3.y);
+    await page.mouse.down();
+    await page.mouse.move(knob3.x, knob3.y + 10, { steps: 3 });
+    await page.mouse.up();
+    await page.waitForFunction(() => document.querySelectorAll('.head')[2].querySelector('.vol').classList.contains('overridden'), null, { timeout: 3000 });
+    assert.ok(await page.evaluate(() => !ripple.song.autoPlaced.has('2:0')), 'the engine stops playing it');
+    assert.ok(await page.evaluate(() => !document.getElementById('reenable').disabled));
+    await page.click('#reenable');
+    await page.waitForFunction(() => ripple.song.autoPlaced.has('2:0') && !document.querySelectorAll('.head')[2].querySelector('.vol').classList.contains('overridden'), null, { timeout: 3000 });
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => !ripple.ui.playing);
+    // Undo the override's own volume change and the written pass.
+    while (await page.evaluate(() => !!ripple.song.tracks()[2].automation.gain)) {
+      await page.keyboard.press('Control+Z');
+      await page.waitForTimeout(100);
+    }
 
     // Sections: Flowstate's markers show in the strip under the bar numbers; a click jumps to
     // one, double-click on empty strip adds one and names it, dragging a mark moves it.

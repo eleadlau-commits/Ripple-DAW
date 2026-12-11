@@ -80,6 +80,9 @@ export class Song {
     this.autoPlaced = new Map(); // `${lane}:${param}` → its points as the engine holds them (JSON)
     this.plugAutoPlaced = new Map(); // `${lane}|plug:${slot}:${id}` → the same, for plug-ins
     this.routePlaced = new Map(); // lane → its output and sidechain as the engine holds them (JSON)
+    // Whether a lane's envelope is kept from the engine for now (overridden by hand, or being
+    // written over: autorec.js sets it).
+    this.autoMuted = () => false;
     this.undos = [];
     this.redos = [];
     this.listeners = new Set();
@@ -403,24 +406,25 @@ export class Song {
         }
       }
       for (const a of L.AUTOMATABLE) {
-        const points = t.automation[a.key] || [];
+        // An envelope overridden by hand, or being written over, isn't played (autorec.js).
+        const points = this.autoMuted(t.lane, a.key) ? [] : t.automation[a.key] || [];
         const key = `${t.lane}:${a.param}`, sig = JSON.stringify(points);
         if ((this.autoPlaced.get(key) ?? '[]') === sig) continue;
         if (points.length) this.autoPlaced.set(key, sig);
         else this.autoPlaced.delete(key);
-        this.engine.automation(t.lane, a.param, points.map(([s, v]) => [Math.round(s * RATE), v]));
+        this.engine.automation(t.lane, a.param, points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]));
       }
       // Plug-in parameters (the desktop app plays plug-ins; the browser keeps them in the song).
       if (this.engine.pluginAutomation) {
         const keys = new Set([...Object.keys(t.automation).filter((k) => L.plugOfKey(k)), ...[...this.plugAutoPlaced.keys()].filter((k) => k.startsWith(`${t.lane}|`)).map((k) => k.split('|')[1])]);
         for (const k of keys) {
-          const points = t.automation[k] || [];
+          const points = this.autoMuted(t.lane, k) ? [] : t.automation[k] || [];
           const placed = `${t.lane}|${k}`, sig = JSON.stringify(points);
           if ((this.plugAutoPlaced.get(placed) ?? '[]') === sig) continue;
           if (points.length) this.plugAutoPlaced.set(placed, sig);
           else this.plugAutoPlaced.delete(placed);
           const { slot, id } = L.plugOfKey(k);
-          this.engine.pluginAutomation(t.lane, slot, id, points.map(([s, v]) => [Math.round(s * RATE), v]));
+          this.engine.pluginAutomation(t.lane, slot, id, points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]));
         }
       }
     }
@@ -748,7 +752,7 @@ export class Song {
       controls: controlFrames(c.controls),
     }));
     const automation = this.tracks().flatMap((t) => L.AUTOMATABLE.filter((a) => t.automation[a.key]).map((a) => ({
-      track: t.lane, param: a.param, points: t.automation[a.key].map(([s, v]) => [Math.round(s * RATE), v]),
+      track: t.lane, param: a.param, points: t.automation[a.key].map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]),
     })));
     const tempo = this.tempo();
     return {

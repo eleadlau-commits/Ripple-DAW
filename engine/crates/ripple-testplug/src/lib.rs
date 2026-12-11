@@ -295,6 +295,9 @@ impl IAudioProcessorTrait for GainProcessor {
         // them and holds after the last, as VST3 plug-ins do (sample-accurate automation).
         let mut points = [(0i32, 0.0f64); 16];
         let mut count = 0;
+        // Hidden parameter 3: the audio half moves the Gain itself to its value and says so
+        // (outputParameterChanges), as a plug-in's own sequencer or randomiser would.
+        let mut echo = None;
         if let Some(param_changes) = ComRef::from_raw(process_data.inputParameterChanges) {
             let param_count = param_changes.getParameterCount();
             for param_index in 0..param_count {
@@ -305,6 +308,15 @@ impl IAudioProcessorTrait for GainProcessor {
                     let point_count = param_queue.getPointCount();
 
                     match param_id {
+                        3 if point_count > 0 => {
+                            let mut sample_offset = 0;
+                            let mut value = 0.0;
+                            if param_queue.getPoint(point_count - 1, &mut sample_offset, &mut value)
+                                == kResultTrue
+                            {
+                                echo = Some(value);
+                            }
+                        }
                         0 => {
                             for i in 0..point_count.min(16) {
                                 let mut sample_offset = 0;
@@ -320,6 +332,19 @@ impl IAudioProcessorTrait for GainProcessor {
                         _ => {}
                     }
                 }
+            }
+        }
+        if let (Some(v), Some(out)) = (echo, ComRef::from_raw(process_data.outputParameterChanges))
+        {
+            let id: ParamID = 0;
+            let mut index = 0;
+            if let Some(q) = ComRef::from_raw(out.addParameterData(&id, &mut index)) {
+                let mut at = 0;
+                q.addPoint(0, v, &mut at);
+            }
+            if count < 16 {
+                points[count] = (0, v);
+                count += 1;
             }
         }
         let start = f64::from_bits(self.gain.load(Ordering::Relaxed));
@@ -416,16 +441,18 @@ impl Class for GainController {
     type Interfaces = (IEditController, IMidiMapping);
 }
 
-// CC 7 (channel volume) moves the Gain, so tests can hear a host map controllers.
+// CC 7 (channel volume) moves the Gain on any channel, and CC 11 on channel 2 only, so tests can
+// hear a host map controllers and ask every channel.
 impl IMidiMappingTrait for GainController {
     unsafe fn getMidiControllerAssignment(
         &self,
         bus_index: i32,
-        _channel: i16,
+        channel: i16,
         midi_controller_number: CtrlNumber,
         id: *mut ParamID,
     ) -> tresult {
-        if bus_index == 0 && midi_controller_number == 7 && !id.is_null() {
+        let mapped = midi_controller_number == 7 || (midi_controller_number == 11 && channel == 1);
+        if bus_index == 0 && mapped && !id.is_null() {
             *id = 0;
             return kResultOk;
         }
@@ -557,6 +584,17 @@ impl IEditControllerTrait for GainController {
         match id {
             0 => {
                 self.gain.set(value);
+                kResultOk
+            }
+            // Hidden: its "window" turns the Gain to this value, as a person dragging its knob
+            // would (beginEdit, performEdit, endEdit to the host).
+            4 => {
+                self.gain.set(value);
+                if let Some(h) = ComRef::from_raw(self.handler.get()) {
+                    h.beginEdit(0);
+                    h.performEdit(0, value);
+                    h.endEdit(0);
+                }
                 kResultOk
             }
             // Hidden: its latency, value * 1000 frames; it tells the host to read it again.

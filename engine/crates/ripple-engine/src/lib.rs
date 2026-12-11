@@ -36,7 +36,7 @@ pub mod synth;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-pub use dsp::{bend_value, pan_gains, BEND_RANGE};
+pub use dsp::{bend_value, curve_shape, pan_gains, BEND_RANGE};
 pub use dsp::{Meter, TempoMap, TempoSeg};
 
 /// Where a track takes its input from: the interface's input channel `channel` (from 0), and
@@ -258,26 +258,56 @@ impl Param {
 }
 
 /// Automation: a parameter's value over the timeline, as points (frame, value) joined by
-/// straight lines. Shared like notes: the engine hands it back to be freed.
+/// straight lines, or by curves where a segment has one ([`dsp::curve_shape`]). Shared like
+/// notes: the engine hands it back to be freed.
 #[derive(Debug, Default)]
 pub struct Envelope {
     points: Vec<(u64, f32)>,
+    /// The curve of the segment from each point to the next, -1..1; empty when all are straight.
+    curves: Vec<f32>,
 }
 
 impl Envelope {
-    pub fn new(mut points: Vec<(u64, f32)>) -> Self {
+    pub fn new(points: Vec<(u64, f32)>) -> Self {
+        Self::with_curves(points.into_iter().map(|(f, v)| (f, v, 0.0)).collect())
+    }
+
+    /// Points (frame, value, curve): the curve bends the segment from that point to the next.
+    pub fn with_curves(mut points: Vec<(u64, f32, f32)>) -> Self {
         points.retain(|p| p.1.is_finite());
         points.sort_by_key(|p| p.0);
-        Self { points }
+        let curves: Vec<f32> = if points.iter().any(|p| p.2.is_finite() && p.2 != 0.0) {
+            points
+                .iter()
+                .map(|p| {
+                    if p.2.is_finite() {
+                        p.2.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            points: points.into_iter().map(|p| (p.0, p.1)).collect(),
+            curves,
+        }
     }
 
     pub fn points(&self) -> &[(u64, f32)] {
         &self.points
     }
 
+    /// Each segment's curve (empty when every segment is straight).
+    pub fn curves(&self) -> &[f32] {
+        &self.curves
+    }
+
     /// The value at `frame`, or `None` if it has no points.
     pub fn at(&self, frame: u64) -> Option<f32> {
-        dsp::envelope_at(&self.points, frame)
+        dsp::envelope_curve_at(&self.points, &self.curves, frame)
     }
 }
 

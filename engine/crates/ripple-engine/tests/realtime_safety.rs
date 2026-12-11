@@ -947,8 +947,14 @@ fn process_never_allocates_or_frees() {
                 ctl.send(Command::SetAutomation {
                     track: 1,
                     param,
-                    envelope: on
-                        .then(|| Arc::new(Envelope::new(vec![(0, 0.0), (2000, 1.0), (4000, 0.2)]))),
+                    // Curved segments too (evaluated exactly every block).
+                    envelope: on.then(|| {
+                        Arc::new(Envelope::with_curves(vec![
+                            (0, 0.0, 0.7),
+                            (2000, 1.0, -0.5),
+                            (4000, 0.2, 0.0),
+                        ]))
+                    }),
                 })
                 .unwrap();
             }
@@ -960,8 +966,13 @@ fn process_never_allocates_or_frees() {
                 track: 0,
                 slot: ripple_engine::Slot::Insert(0),
                 id: 1,
-                envelope: (round % 75 != 0)
-                    .then(|| Arc::new(Envelope::new(vec![(0, 0.0), (3000, 1.0), (6000, 0.3)]))),
+                envelope: (round % 75 != 0).then(|| {
+                    Arc::new(Envelope::with_curves(vec![
+                        (0, 0.0, -0.8),
+                        (3000, 1.0, 0.0),
+                        (6000, 0.3, 0.0),
+                    ]))
+                }),
             })
             .unwrap();
             ctl.send(Command::SetPluginAutomation {

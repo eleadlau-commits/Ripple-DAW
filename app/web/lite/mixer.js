@@ -6,7 +6,7 @@
 // automated tracks and the selection move in the app's one animation frame, by transform only,
 // so nothing is laid out again while it plays.
 
-import { knob, dbText, panText } from './knob.js';
+import { knob, knobHook, dbText, panText } from './knob.js';
 import { faderPos, faderDb, meterPos } from './fader.js';
 import * as L from '../../../core/lite.js';
 
@@ -19,6 +19,8 @@ function h(tag, cls, text) {
 
 const sendShort = (db) => (db <= -70 ? '-inf' : db.toFixed(1));
 const stop = (e) => e.stopPropagation();
+// A fader's or send's dB as the gain automation writes (the bottom is silence).
+const gainOf = (db) => (db <= -70 ? 0 : L.fromDb(db));
 const setTransform = (el, t) => { if (el.style.transform !== t) el.style.transform = t; };
 const setText = (el, t) => { if (el.textContent !== t) el.textContent = t; };
 
@@ -56,19 +58,29 @@ function fader({ get, set, commit, title, stereo, travel: TRAVEL }) {
     const y0 = e.clientY;
     let db = get();
     const startDb = db;
+    let moved = false;
+    const target = track.dataset.map; // automation recording follows it (knob.js hook)
     track.onpointermove = (m) => {
       const d = ((y0 - m.clientY) / TRAVEL) * (m.shiftKey ? 0.1 : 1);
       db = faderDb(start + d);
       place(db);
       set(db);
+      moved = true;
+      if (target) knobHook()?.move(target, gainOf(db));
     };
     track.onpointerup = () => {
       track.onpointermove = track.onpointerup = null;
       track.classList.remove('held');
-      if (db !== startDb) commit(db);
+      if (moved && target && knobHook()?.end(target)) return;
+      if (db !== startDb || moved) commit(db);
     };
   };
-  track.ondblclick = (e) => { e.stopPropagation(); commit(0); };
+  track.ondblclick = (e) => {
+    e.stopPropagation();
+    const target = track.dataset.map;
+    if (target && knobHook()) { knobHook().move(target, 1); if (knobHook().end(target)) return; }
+    commit(0);
+  };
   return { el: box, bars, place };
 }
 
@@ -125,11 +137,11 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       const set = (db) => o.sends.map((v, j) => (j === i ? L.fromDb(db) : v));
       knob(k, {
         get: value, set: (db) => o.liveSends(set(db)), commit: (db) => o.setSends(set(db)),
-        min: -70, max: 0, step: 0.25, reset: -70, show: sendShort,
+        min: -70, max: 0, step: 0.25, reset: -70, show: sendShort, toParam: gainOf,
       });
       k.title = `Send to ${r.key} ${r.name}: drag up or down, double-click for none`;
       mapEl(k, L.AUTOMATABLE.find((x) => x.send === i)?.key);
-      if (o.autoSend?.(i)) { k.classList.add('auto'); k.onpointerdown = (e) => { e.stopPropagation(); }; k.title = `Send ${r.key} is automated: edit it in its automation lane`; }
+      if (o.autoSend?.(i)) { k.classList.add('auto'); k.title = `Send ${r.key} is automated: moving it overrides the automation (Re-enable Automation plays it again)`; }
       const pre = h('button', `pre${o.sendsPre[i] ? ' on' : ''}`, 'P');
       pre.title = o.sendsPre[i] ? `Send ${r.key} before the fader (click for after)` : `Send ${r.key} after the fader (click for before)`;
       pre.onpointerdown = stop;
@@ -142,10 +154,10 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     // Pan.
     const pan = h('span', 'knob pan');
     if (o.pan != null) {
-      knob(pan, { get: () => o.pan * 50, set: (p) => o.live({ pan: p / 50 }), commit: (p) => o.set({ pan: Math.round(p) / 50 }), min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true });
+      knob(pan, { get: () => o.pan * 50, set: (p) => o.live({ pan: p / 50 }), commit: (p) => o.set({ pan: Math.round(p) / 50 }), min: -50, max: 50, step: 0.5, reset: 0, show: panText, horizontal: true, toParam: (p) => p / 50 });
       pan.title = 'Pan: drag left or right, double-click to centre';
       mapEl(pan, 'pan');
-      if (o.autoPan) { pan.classList.add('auto'); pan.onpointerdown = stop; }
+      if (o.autoPan) pan.classList.add('auto');
     } else pan.style.visibility = 'hidden';
     s.append(pan);
 
@@ -160,14 +172,13 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     const vol = h('span', 'knob vol');
     knob(vol, {
       get: () => Math.max(-70, L.toDb(o.gain)), set: (db) => { o.live({ gain: L.fromDb(db) }); f.place(db); },
-      commit: (db) => o.set({ gain: L.fromDb(db) }), min: -70, max: 6, step: 0.25, reset: 0, show: dbText,
+      commit: (db) => o.set({ gain: L.fromDb(db) }), min: -70, max: 6, step: 0.25, reset: 0, show: dbText, toParam: gainOf,
     });
     vol.title = 'Volume: drag up or down, double-click for 0 dB';
     mapEl(vol, 'gain');
     if (o.autoGain) {
-      // Automated: the envelope moves it; it is changed in the automation lane.
-      for (const el of [vol, f.el.querySelector('.fader-track')]) { el.onpointerdown = stop; el.ondblclick = null; }
-      f.el.title = vol.title = 'Volume is automated: edit it in automation mode (Shift+A)';
+      // Automated: the envelope moves it; moving it by hand overrides the automation, as Live.
+      f.el.title = vol.title = 'Volume is automated: moving it overrides the automation (Re-enable Automation plays it again)';
     }
     s.append(vol);
 
@@ -301,7 +312,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       }
       if (s.el.hidden) continue;
       s.bars.forEach((b, ch) => setTransform(b, `scaleY(${(1 - meterPos(s.peak(status, ch))).toFixed(3)})`));
-      if (s.gainAuto) {
+      if (s.gainAuto && !ui.overridden?.(s.lane, 'gain') && !s.el.querySelector('.fader-track.held')) {
         const g = L.valueAt(s.gainAuto, pos);
         if (g != null) { const db = Math.max(-70, L.toDb(g)); s.place(db); setText(s.vol, dbText(db)); }
       }

@@ -40,7 +40,7 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static A: Counting = Counting;
-use ripple_vst3::{find, split_state, Mode, Module};
+use ripple_vst3::{find, split_state, Gesture, Mode, Module};
 use std::path::PathBuf;
 use std::process::Command as Run;
 
@@ -152,6 +152,62 @@ fn hosts_the_test_plugin() {
     let mut r = vec![1.0f32; 128];
     proc.process(&t, &[cc(7, 0.5)], &mut l, &mut r);
     assert!((l[100] - 0.5).abs() < 1e-6, "{}", l[100]);
+
+    // IMidiMapping is asked on every channel: CC 11 is mapped on channel 2 only.
+    let mut l = vec![1.0f32; 128];
+    let mut r = vec![1.0f32; 128];
+    proc.process(&t, &[cc(11, 0.75)], &mut l, &mut r);
+    assert!(
+        (l[127] - 0.75).abs() < 1e-6,
+        "CC 11 took it to 0.75: {}",
+        l[127]
+    );
+
+    // What the page sets is not told back to it as the plug-in's own edit.
+    assert!(ctl.take_edits().is_empty());
+    ctl.set_param(0, 0.5);
+    assert!(ctl.take_edits().is_empty());
+    // Its window turns the Gain (hidden parameter 4 plays a person dragging its knob): the
+    // page hears the gesture, and the audio half the value.
+    ctl.show_param(4, 0.3);
+    let edits = ctl.take_edits();
+    assert_eq!(
+        edits.iter().map(|e| e.gesture).collect::<Vec<_>>(),
+        [Gesture::Begin, Gesture::Move, Gesture::End]
+    );
+    assert_eq!((edits[1].id, edits[1].value), (0, 0.3));
+    assert!(ctl.take_edits().is_empty(), "heard once");
+    let mut l = vec![1.0f32; 128];
+    let mut r = vec![1.0f32; 128];
+    proc.process(&t, &[], &mut l, &mut r);
+    assert!((l[127] - 0.3).abs() < 1e-6, "{}", l[127]);
+    // Showing automation's value moves the window only: nothing goes to the audio half.
+    ctl.show_param(0, 0.9);
+    assert!((ctl.params()[0].value - 0.9).abs() < 1e-9);
+    let mut l = vec![1.0f32; 128];
+    let mut r = vec![1.0f32; 128];
+    proc.process(&t, &[], &mut l, &mut r);
+    assert!((l[127] - 0.3).abs() < 1e-6, "still 0.3: {}", l[127]);
+    assert!(ctl.take_edits().is_empty());
+    // Its audio half moves the Gain itself (hidden parameter 3, outputParameterChanges): the
+    // page hears it and the controller is told.
+    ctl.set_param(3, 0.6);
+    let mut l = vec![1.0f32; 128];
+    let mut r = vec![1.0f32; 128];
+    proc.process(&t, &[], &mut l, &mut r);
+    assert!((l[127] - 0.6).abs() < 1e-6, "{}", l[127]);
+    let edits = ctl.take_edits();
+    assert_eq!(
+        edits,
+        [ripple_vst3::Edit {
+            id: 0,
+            value: 0.6,
+            gesture: Gesture::Move
+        }]
+    );
+    assert!((ctl.params()[0].value - 0.6).abs() < 1e-9);
+    ctl.set_param(0, 0.5);
+    proc.process(&t, &[], &mut l, &mut r);
 
     // State: saved, changed, brought back.
     let saved = ctl.state();

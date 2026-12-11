@@ -1495,6 +1495,27 @@ fn envelope_joins_points_with_lines() {
 }
 
 #[test]
+fn envelope_curves_follow_their_points() {
+    // Out of order, a NaN point dropped: each curve stays with its point.
+    let e = Envelope::with_curves(vec![
+        (200, 1.0, 0.0),
+        (0, 0.0, 0.5),
+        (100, 0.5, f32::NAN),
+        (50, f32::NAN, 0.9),
+        (300, 0.0, 7.0),
+    ]);
+    assert_eq!(e.points(), &[(0, 0.0), (100, 0.5), (200, 1.0), (300, 0.0)]);
+    assert_eq!(e.curves(), &[0.5, 0.0, 0.0, 1.0]);
+    let want = 0.5 * dsp::curve_shape(0.5, 0.5) as f32;
+    assert!((e.at(50).unwrap() - want).abs() < 1e-6);
+    assert_eq!(e.at(150), Some(0.75));
+    // All straight: no curves kept, the same as `new`.
+    let s = Envelope::with_curves(vec![(0, 0.0, 0.0), (10, 1.0, 0.0)]);
+    assert!(s.curves().is_empty());
+    assert_eq!(s.at(5), Envelope::new(vec![(0, 0.0), (10, 1.0)]).at(5));
+}
+
+#[test]
 fn automation_moves_the_fader_and_pan() {
     let (mut e, mut c) = small();
     c.send(Command::AddClip {
