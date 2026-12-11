@@ -1,0 +1,450 @@
+// Racks of chains' cards (core/lite.js "Racks of chains"): the Instrument Rack (chains of an
+// instrument and its effects, played by key, velocity and chain-select zones), the Drum Rack
+// (a pad per note, each a chain with its own instrument, effects, choke group and sends to the
+// rack's returns) and the MIDI Effect Rack (parallel MIDI effect chains, merged). Each has eight
+// macros with Map, Randomize and variations (Live 12's macro snapshots), and a chain's devices
+// show beside its list (drag a device, or drop a browser row, into them).
+
+import * as L from '../../../core/lite.js';
+
+// kit: devices.js's pieces (h, device, param, toggle, change, engine, song, ui, render, root,
+// addDeviceButton(t, into), instrumentCard(t, d, lane, into, ck), midiCards(t, devices, ck,
+// into), pluginCard(t, d, into, ck), sampleDrop, loadButton, holdNote, waveform, saveButton,
+// mapping: { get(), set(v) }, setPadEls(list), fmt: { db, pct, ms, panText }).
+export function rackCards(kit) {
+  const { h, device, param, toggle, change, engine, song, root, render, addDeviceButton, mapping, fmt } = kit;
+  const selChain = new Map(); // `${lane}:${rack}` → the chain whose devices show
+  const zoneTab = new Map(); // `${lane}:${rack}` → 'key' | 'vel' | 'sel'
+  const bankAt = new Map(); // `${lane}:${rack}` → a Drum Rack's first note shown (rows of 4)
+  const selNote = new Map(); // `${lane}:${rack}` → a Drum Rack's selected pad (note)
+  const keyOf = (t, r) => `${t.lane}:${r.id}`;
+  const noteText = (v) => L.noteName(Math.round(v));
+  const panShow = (v) => (Math.abs(v) < 0.005 ? 'C' : `${Math.round(Math.abs(v) * 50)}${v < 0 ? 'L' : 'R'}`);
+
+  // A click on a knob while a rack of chains' Map is on maps it (again: unmaps it): any knob of
+  // a device inside the rack (a plug-in's parameters too) that says which device it moves.
+  root.addEventListener('pointerdown', (e) => {
+    const m = mapping.get();
+    if (!m?.chained) return;
+    const k = e.target.closest?.('.knob[data-field][data-dev]');
+    if (!k || k.dataset.dev === m.rack || !k.closest('.chain-rack .rack-chain-devices, .chain-rack .drum-pad-chain')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const t = song.tracks()[m.lane];
+    const r = t && L.findDevice(t.devices, m.rack);
+    if (!r) return;
+    const has = r.macros[m.macro].maps.some((p) => p.device === k.dataset.dev && p.field === k.dataset.field);
+    const { dev, field } = k.dataset;
+    change(has ? 'Unmap macro' : 'Map macro', (w, rr) => (has ? L.unmapMacro(w, rr, m.lane, m.rack, m.macro, dev, field) : L.mapMacro(w, rr, m.lane, m.rack, m.macro, dev, field)));
+  }, true);
+
+  // ---- Macros, Randomize, variations, the chain selector ----
+
+  function macros(t, r, ck) {
+    const box = h('div', 'rack-macro-area');
+    const row = h('div', 'params rack-macros');
+    const now = mapping.get();
+    r.macros.forEach((m, i) => {
+      const set = (v) => r.macros.map((x, j) => (j === i ? { ...x, value: v } : x));
+      const cell = h('div', 'rack-macro');
+      const k = ck.withAuto(r, () => param(m.name, {
+        get: () => m.value, set: (v) => ck.live(r.id, 'macros', set(v)), commit: (v) => change(m.name, (w, rr) => L.setMacro(w, rr, t.lane, r.id, i, { value: v })),
+        min: 0, max: 1, step: 0.005, reset: 0, show: fmt.pct, field: `macro${i}`,
+      }));
+      k.querySelector('.knob').dataset.macro = i;
+      const on = now?.rack === r.id && now.macro === i;
+      const map = h('button', `toggle macro-map${on ? ' on' : ''}${m.maps.length ? ' mapped' : ''}`, m.maps.length ? `Map ${m.maps.length}` : 'Map');
+      map.dataset.macroMap = i;
+      map.title = on ? 'Click knobs inside the rack (a plug-in’s too) to map them to this macro; click Map again when done' : 'Map this macro to parameters inside the rack';
+      map.onpointerdown = (e) => e.stopPropagation();
+      map.onclick = (e) => { e.stopPropagation(); mapping.set(on ? null : { lane: t.lane, rack: r.id, macro: i, chained: true }); render(); };
+      cell.append(k, map);
+      row.append(cell);
+    });
+    box.append(row);
+    // Randomize the mapped macros; store, recall and delete variations.
+    const tools = h('div', 'dev-buttons rack-vars');
+    const rand = h('button', 'dev-btn rack-rand', 'Rand');
+    rand.title = 'Randomize the macros that move something';
+    rand.onclick = (e) => { e.stopPropagation(); change('Randomize macros', (w, rr) => L.randomizeMacros(w, rr, t.lane, r.id)); };
+    const store = h('button', 'dev-btn rack-store', 'Store');
+    store.title = 'Store the macros’ values as a variation';
+    store.disabled = r.variations.length >= L.MAX_VARIATIONS;
+    store.onclick = (e) => { e.stopPropagation(); change('Store variation', (w, rr) => L.storeVariation(w, rr, t.lane, r.id)); };
+    tools.append(rand, store);
+    r.variations.forEach((v, i) => {
+      const chip = h('span', 'rack-var');
+      const b = h('button', 'dev-btn rack-var-recall', v.name);
+      b.dataset.variation = i;
+      b.title = `Recall ${v.name} (${v.values.map((x) => Math.round(x * 100)).join(' · ')})`;
+      b.onclick = (e) => { e.stopPropagation(); change(`Recall ${v.name}`, (w, rr) => L.recallVariation(w, rr, t.lane, r.id, i)); };
+      const x = h('button', 'dev-btn rack-var-delete', '×');
+      x.title = `Delete ${v.name}`;
+      x.onclick = (e) => { e.stopPropagation(); change('Delete variation', (w, rr) => L.deleteVariation(w, rr, t.lane, r.id, i)); };
+      chip.append(b, x);
+      tools.append(chip);
+    });
+    box.append(tools);
+    return box;
+  }
+
+  // The parameters a macro moves say so.
+  function markMapped(el, r) {
+    for (const [mi, m] of r.macros.entries()) {
+      for (const p of m.maps) {
+        const k = el.querySelector(`.knob[data-dev="${CSS.escape(p.device)}"][data-field="${CSS.escape(p.field)}"]`);
+        if (k) { k.classList.add('macro-mapped'); k.title = `${m.name} moves this (${p.min} to ${p.max})`; k.dataset.mappedBy = mi; }
+      }
+    }
+  }
+
+  // ---- Chains with zones (Instrument and MIDI Effect Racks) ----
+
+  // One zone bar over 0..127: drag inside to move it, near an end to move that end, with Shift
+  // to set that end's fade. `live(z)` while dragging, `commit(z)` when let go.
+  function zoneBar(z, which, selector, live, commit) {
+    const bar = h('div', `zone-bar zone-${which}`);
+    const fill = h('div', 'zone-fill');
+    const draw = (q) => {
+      const a = (q.lo / 128) * 100, b = ((q.hi + 1) / 128) * 100;
+      const fl = (q.fadeLo / 128) * 100, fh = (q.fadeHi / 128) * 100;
+      fill.style.left = `${a}%`;
+      fill.style.width = `${b - a}%`;
+      const w = b - a || 1;
+      fill.style.background = `linear-gradient(90deg, rgba(125,140,255,0.15) 0%, rgba(125,140,255,0.8) ${(fl / w) * 100}%, rgba(125,140,255,0.8) ${100 - (fh / w) * 100}%, rgba(125,140,255,0.15) 100%)`;
+    };
+    draw(z);
+    bar.append(fill);
+    if (selector != null) {
+      const mark = h('div', 'zone-selector');
+      mark.style.left = `${((selector + 0.5) / 128) * 100}%`;
+      bar.append(mark);
+    }
+    bar.title = `${which === 'key' ? `${noteText(z.lo)} to ${noteText(z.hi)}` : `${z.lo} to ${z.hi}`}${z.fadeLo || z.fadeHi ? `, fades ${z.fadeLo}/${z.fadeHi}` : ''}: drag to move it, near an end to move that end (Shift: its fade)`;
+    bar.onpointerdown = (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      bar.setPointerCapture(e.pointerId);
+      const rect = bar.getBoundingClientRect();
+      const at = (x) => Math.max(0, Math.min(127, Math.floor(((x - rect.left) / rect.width) * 128)));
+      const v0 = at(e.clientX);
+      const near = Math.max(2, Math.round((z.hi - z.lo) / 6));
+      const mode = Math.abs(v0 - z.lo) <= near && v0 <= (z.lo + z.hi) / 2 ? 'lo' : Math.abs(v0 - z.hi) <= near ? 'hi' : 'move';
+      const fade = e.shiftKey && mode !== 'move';
+      let q = z;
+      bar.onpointermove = (m) => {
+        const v = at(m.clientX), d = v - v0;
+        if (fade && mode === 'lo') q = L.zoneRangeOf({ ...z, fadeLo: Math.max(0, v - z.lo) });
+        else if (fade) q = L.zoneRangeOf({ ...z, fadeHi: Math.max(0, z.hi - v) });
+        else if (mode === 'lo') q = L.zoneRangeOf({ ...z, lo: Math.min(v, z.hi) });
+        else if (mode === 'hi') q = L.zoneRangeOf({ ...z, hi: Math.max(v, z.lo) });
+        else { const s = Math.max(-z.lo, Math.min(127 - z.hi, d)); q = L.zoneRangeOf({ ...z, lo: z.lo + s, hi: z.hi + s }); }
+        draw(q);
+        live(q);
+      };
+      bar.onpointerup = () => { bar.onpointermove = bar.onpointerup = null; if (q !== z) commit(q); };
+    };
+    return bar;
+  }
+
+  function chainList(t, r, ck, sel) {
+    const midi = r.kind === 'midiRack';
+    const key = keyOf(t, r);
+    const tab = zoneTab.get(key) || 'key';
+    const box = h('div', 'chain-list');
+    // Which zones the bars show: key, velocity or chain select.
+    const tabs = h('div', 'dev-buttons zone-tabs');
+    for (const [k, text, hint] of [['key', 'Key', 'Key zones: the notes each chain plays'], ['vel', 'Vel', 'Velocity zones: how hard a note must be for each chain'], ['sel', 'Chain', 'Chain-select zones: the chains the Chain Selector picks']]) {
+      const b = toggle(text, tab === k, hint, () => { zoneTab.set(key, k); render(); });
+      b.classList.add('text');
+      b.dataset.zoneTab = k;
+      tabs.append(b);
+    }
+    box.append(tabs);
+    const live = (ci, changes) => ck.live(r.id, 'chains', r.chains.map((c, j) => (j === ci ? { ...c, ...changes } : c)));
+    const set = (ci, label, changes) => change(label, (w, rr) => L.setRackChain(w, rr, t.lane, r.id, ci, changes));
+    r.chains.forEach((c, ci) => {
+      const row = h('div', `chain-row${ci === sel ? ' sel' : ''}${c.mute ? ' muted' : ''}`);
+      row.dataset.chain = ci;
+      const name = h('span', 'chain-name', c.name);
+      const inst = L.chainInstrument(c);
+      name.title = `${c.name}${inst ? ` · ${L.deviceName(inst)}` : ''}: click to show its devices, double-click to rename`;
+      name.ondblclick = (e) => {
+        e.stopPropagation();
+        const n = window.prompt('Chain name', c.name);
+        if (n && n.trim()) set(ci, 'Rename chain', { name: n.trim().slice(0, 40) });
+      };
+      row.onclick = () => { if (selChain.get(key) !== ci) { selChain.set(key, ci); render(); } };
+      const mute = toggle('M', !c.mute, c.mute ? 'This chain is muted: click to hear it' : 'Mute this chain', () => set(ci, 'Chain mute', { mute: !c.mute }));
+      mute.classList.add('text', 'rack-mute');
+      const solo = toggle('S', c.solo, 'Solo this chain', () => set(ci, 'Chain solo', { solo: !c.solo }));
+      solo.classList.add('text', 'rack-solo');
+      const z = c[tab];
+      const bar = zoneBar(z, tab, tab === 'sel' ? r.selector : null, (q) => live(ci, { [tab]: q }), (q) => set(ci, 'Zone', { [tab]: q }));
+      row.append(name, bar, mute, solo);
+      if (!midi) {
+        row.append(param('Vol', {
+          get: () => L.toDb(Math.max(1e-4, c.volume)), set: (v) => live(ci, { volume: L.fromDb(v) }), commit: (v) => set(ci, 'Chain volume', { volume: L.fromDb(v) }),
+          min: -70, max: 6, step: 0.1, reset: 0, show: (v) => (v <= -70 ? '-inf' : fmt.db(v)),
+        }), param('Pan', {
+          get: () => c.pan, set: (v) => live(ci, { pan: v }), commit: (v) => set(ci, 'Chain pan', { pan: v }), min: -1, max: 1, step: 0.01, reset: 0, show: panShow,
+        }));
+      }
+      if (r.chains.length > 1) {
+        const x = h('button', 'dev-btn rack-chain-remove', '×');
+        x.title = `Remove ${c.name} and its devices`;
+        x.onclick = (e) => { e.stopPropagation(); selChain.set(key, Math.max(0, ci - 1)); change('Remove chain', (w, rr) => L.removeRackChain(w, rr, t.lane, r.id, ci)); };
+        row.append(x);
+      }
+      box.append(row);
+    });
+    const max = midi ? L.MIDI_CHAINS : L.INST_CHAINS;
+    const foot = h('div', 'dev-buttons');
+    if (r.chains.length < max) {
+      const add = h('button', 'dev-btn rack-add-chain', '+ Chain');
+      add.title = `Add a chain (up to ${max})${midi ? '' : ' with a Synth'}`;
+      add.onclick = (e) => {
+        e.stopPropagation();
+        selChain.set(key, r.chains.length);
+        change('Add chain', (w, rr) => {
+          const out = L.addRackChain(w, rr, t.lane, r.id);
+          return midi ? out : L.insertDevice(w, rr, t.lane, 'synth', { into: { rack: r.id, chain: r.chains.length } })?.track ?? out;
+        });
+      };
+      foot.append(add);
+    }
+    box.append(foot);
+    // The selected chain's zone, to the number.
+    const c = r.chains[sel];
+    if (c) {
+      const z = c[tab];
+      const show = tab === 'key' ? noteText : (v) => String(Math.round(v));
+      const zp = (label, k) => param(label, {
+        get: () => z[k], set: (v) => live(sel, { [tab]: L.zoneRangeOf({ ...z, [k]: Math.round(v) }) }), commit: (v) => set(sel, 'Zone', { [tab]: L.zoneRangeOf({ ...z, [k]: Math.round(v) }) }),
+        min: 0, max: 127, step: 0.15, reset: k === 'hi' ? 127 : 0, show: k.startsWith('fade') ? (v) => String(Math.round(v)) : show,
+      });
+      const knobs = h('div', 'params zone-knobs');
+      knobs.append(zp('Low', 'lo'), zp('High', 'hi'), zp('Fade in', 'fadeLo'), zp('Fade out', 'fadeHi'));
+      for (const [i, el] of [...knobs.children].entries()) el.querySelector('.knob').dataset.zone = ['lo', 'hi', 'fadeLo', 'fadeHi'][i];
+      // The chain selector picks chains by their chain-select zones.
+      knobs.append(ck.withAuto(r, () => param('Chain Select', {
+        get: () => r.selector, set: (v) => ck.live(r.id, 'selector', Math.round(v)), commit: (v) => change('Chain Selector', (w, rr) => L.setDevice(w, rr, t.lane, r.id, { selector: Math.round(v) })),
+        min: 0, max: 127, step: 0.15, reset: 0, show: (v) => String(Math.round(v)), field: 'selector',
+      })));
+      box.append(knobs);
+    }
+    return box;
+  }
+
+  // A chain's devices in a row (its instrument first), with "+" at the end.
+  function chainDevices(t, r, ck, ci) {
+    const c = L.subChains(r)[ci];
+    const into = { rack: r.id, chain: ci };
+    const devs = h('div', 'rack-chain-devices');
+    devs.dataset.rack = r.id;
+    devs.dataset.chain = ci;
+    if (!c) return devs;
+    if (r.kind === 'midiRack') devs.append(...kit.midiCards(t, c.devices, ck, into));
+    else {
+      const ret = r.kind === 'drumRack' && ci >= r.chains.length;
+      if (!ret && !L.chainInstrument(c)) devs.append(h('small', 'dev-note chain-empty', 'No instrument: add one with + or drop one from the browser'));
+      for (const d of c.devices) {
+        if (L.isPlainInstrument(d.kind)) devs.append(kit.instrumentCard(t, d, L.chainLane(t.lane, ci), into, ck));
+        else if (d.kind === 'plugin') devs.append(kit.pluginCard(t, d, into, ck));
+        else devs.append(ck.card(d, into));
+      }
+    }
+    devs.append(addDeviceButton(t, into));
+    return devs;
+  }
+
+  // An Instrument Rack or a MIDI Effect Rack: macros, the chain list with its zones, and the
+  // selected chain's devices.
+  function zonedRack(t, r, ck) {
+    const key = keyOf(t, r);
+    const sel = Math.min(selChain.get(key) ?? 0, Math.max(0, r.chains.length - 1));
+    const el = device(r.name, `chain-rack ${r.kind === 'midiRack' ? 'midi-rack' : 'inst-rack'}`, r.on, () => change('Rack on/off', (w, rr) => L.setDevice(w, rr, t.lane, r.id, { on: !r.on })));
+    // Live's layout: the macros on the left, the chains, then the selected chain's devices.
+    const body = h('div', 'chain-rack-body');
+    body.append(macros(t, r, ck), chainList(t, r, ck, sel), chainDevices(t, r, ck, sel));
+    el.append(body);
+    if (mapping.get()?.rack === r.id) el.classList.add('mapping');
+    markMapped(el, r);
+    return el;
+  }
+
+  // ---- The Drum Rack ----
+
+  function drumRack(t, r, ck) {
+    const key = keyOf(t, r);
+    const first = bankAt.get(key) ?? L.FIRST_PAD;
+    const note = selNote.get(key) ?? first;
+    const el = device(r.name, 'chain-rack drum-rack', r.on, () => change('Rack on/off', (w, rr) => L.setDevice(w, rr, t.lane, r.id, { on: !r.on })));
+    const body = h('div', 'chain-rack-body');
+    body.append(macros(t, r, ck));
+    // The pads: 16 notes at a time (Live's layout: the lowest bottom left), rows of four up and
+    // down the 128 notes.
+    const left = h('div', 'drum-pads');
+    const grid = h('div', 'pad-grid');
+    const els = [];
+    for (let row = 3; row >= 0; row--) {
+      for (let col = 0; col < 4; col++) {
+        const n = first + row * 4 + col;
+        if (n > 127) { grid.append(h('span')); continue; }
+        const ci = r.chains.findIndex((c) => c.note === n);
+        const c = r.chains[ci];
+        const b = h('button', `pad${n === note ? ' sel' : ''}${c ? ' full' : ''}${c?.mute ? ' muted' : ''}`);
+        b.dataset.note = n;
+        b.append(h('span', 'pad-name', c ? c.name : ''), h('small', 'pad-note', L.noteName(n)));
+        b.title = `${c ? c.name : 'Empty'} (${L.noteName(n)}): click to hear it and show its chain; drop audio or a clip to load it`;
+        kit.holdNote(b, t.lane, () => n, () => { if ((selNote.get(key) ?? first) !== n) { selNote.set(key, n); render(); } });
+        kit.sampleDrop(b, (m) => { selNote.set(key, n); change('Load pad', (w, rr) => L.setDrumPad(w, rr, t.lane, r.id, n, { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 })); }, null);
+        if (ci >= 0 && ci < 32) els[ci] = b;
+        grid.append(b);
+      }
+    }
+    kit.setPadEls(els);
+    const nav = h('div', 'dev-buttons drum-bank');
+    const up = h('button', 'dev-btn drum-bank-up', '▲');
+    up.title = 'Show the pads above';
+    up.disabled = first >= 112;
+    up.onclick = (e) => { e.stopPropagation(); bankAt.set(key, Math.min(112, first + 16)); render(); };
+    const down = h('button', 'dev-btn drum-bank-down', '▼');
+    down.title = 'Show the pads below';
+    down.disabled = first <= 0;
+    down.onclick = (e) => { e.stopPropagation(); bankAt.set(key, Math.max(0, first - 16)); render(); };
+    nav.append(up, h('small', 'dev-note', `${L.noteName(first)}–${L.noteName(Math.min(127, first + 15))}`), down);
+    left.append(grid, nav);
+    body.append(left);
+    body.append(padChain(t, r, ck, note), drumReturns(t, r, ck));
+    el.append(body);
+    if (mapping.get()?.rack === r.id) el.classList.add('mapping');
+    markMapped(el, r);
+    return el;
+  }
+
+  // The selected pad's chain: its level, pan, mute, solo, choke group and sends, and devices.
+  function padChain(t, r, ck, note) {
+    const box = h('div', 'drum-pad-chain');
+    const ci = r.chains.findIndex((c) => c.note === note);
+    const c = r.chains[ci];
+    if (!c) {
+      box.append(h('small', 'dev-note', `${L.noteName(note)} is empty: drop a sample on it, or`));
+      const add = h('button', 'dev-btn drum-pad-add', '+ Pad chain');
+      add.title = 'Give this pad a chain with a Drum Sampler';
+      add.onclick = (e) => { e.stopPropagation(); change('Add pad', (w, rr) => L.setDrumPad(w, rr, t.lane, r.id, note, {})); };
+      box.append(add, kit.loadButton('Load…', 'Load an audio file onto this pad', (m) => change('Load pad', (w, rr) => L.setDrumPad(w, rr, t.lane, r.id, note, { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 }))));
+      return box;
+    }
+    const live = (changes) => ck.live(r.id, 'chains', r.chains.map((x, j) => (j === ci ? { ...x, ...changes } : x)));
+    const set = (label, changes) => change(label, (w, rr) => L.setRackChain(w, rr, t.lane, r.id, ci, changes));
+    const head = h('div', 'params drum-chain-head');
+    const name = h('b', 'chain-name', `${L.noteName(note)} ${c.name}`);
+    name.title = 'Double-click to rename';
+    name.ondblclick = (e) => { e.stopPropagation(); const n = window.prompt('Pad name', c.name); if (n && n.trim()) set('Rename pad', { name: n.trim().slice(0, 40) }); };
+    const mute = toggle('M', !c.mute, c.mute ? 'This pad is muted' : 'Mute this pad', () => set('Pad mute', { mute: !c.mute }));
+    mute.classList.add('text', 'rack-mute');
+    const solo = toggle('S', c.solo, 'Solo this pad', () => set('Pad solo', { solo: !c.solo }));
+    solo.classList.add('text', 'rack-solo');
+    head.append(name, mute, solo,
+      param('Vol', { get: () => L.toDb(Math.max(1e-4, c.volume)), set: (v) => live({ volume: L.fromDb(v) }), commit: (v) => set('Pad volume', { volume: L.fromDb(v) }), min: -70, max: 6, step: 0.1, reset: 0, show: (v) => (v <= -70 ? '-inf' : fmt.db(v)) }),
+      param('Pan', { get: () => c.pan, set: (v) => live({ pan: v }), commit: (v) => set('Pad pan', { pan: v }), min: -1, max: 1, step: 0.01, reset: 0, show: panShow }),
+      param('Choke', { get: () => c.choke, set: () => {}, commit: (v) => set('Choke group', { choke: Math.round(v) }), min: 0, max: 16, step: 0.08, reset: 0, show: (v) => (Math.round(v) ? `Group ${Math.round(v)}` : 'None') }),
+    );
+    head.lastChild.querySelector('.knob').dataset.choke = '';
+    r.returns.forEach((ret, ri) => {
+      const sends = (v) => c.sends.map((s, j) => (j === ri ? v : s));
+      const k = param(`→ ${ret.name}`, {
+        get: () => (c.sends[ri] > 0 ? L.toDb(c.sends[ri]) : -70), set: (v) => live({ sends: sends(v <= -70 ? 0 : L.fromDb(v)) }), commit: (v) => set('Pad send', { sends: sends(v <= -70 ? 0 : L.fromDb(v)) }),
+        min: -70, max: 0, step: 0.25, reset: -70, show: (v) => (v <= -70 ? '-inf' : fmt.db(v)),
+      });
+      k.querySelector('.knob').dataset.send = ri;
+      head.append(k);
+    });
+    const x = h('button', 'dev-btn rack-chain-remove', '×');
+    x.title = `Take ${c.name}'s chain away`;
+    x.onclick = (e) => { e.stopPropagation(); change('Remove pad', (w, rr) => L.removeRackChain(w, rr, t.lane, r.id, ci)); };
+    head.append(x);
+    box.append(head, chainDevices(t, r, ck, ci));
+    return box;
+  }
+
+  // The Drum Rack's return chains: what the pads send them, then out with the rest.
+  function drumReturns(t, r, ck) {
+    const box = h('div', 'drum-returns');
+    r.returns.forEach((ret, ri) => {
+      const row = h('div', 'rack-chain drum-return');
+      row.dataset.ret = ri;
+      const head = h('div', 'rack-chain-head');
+      const set = (label, changes) => change(label, (w, rr) => L.setDrumReturn(w, rr, t.lane, r.id, ri, changes));
+      const live = (changes) => ck.live(r.id, 'returns', r.returns.map((x, j) => (j === ri ? { ...x, ...changes } : x)));
+      head.append(h('span', 'rack-chain-name', ret.name),
+        param('Vol', { get: () => L.toDb(Math.max(1e-4, ret.volume)), set: (v) => live({ volume: L.fromDb(v) }), commit: (v) => set('Return volume', { volume: L.fromDb(v) }), min: -70, max: 6, step: 0.1, reset: 0, show: (v) => (v <= -70 ? '-inf' : fmt.db(v)) }),
+        param('Pan', { get: () => ret.pan, set: (v) => live({ pan: v }), commit: (v) => set('Return pan', { pan: v }), min: -1, max: 1, step: 0.01, reset: 0, show: panShow }));
+      const mute = toggle('M', !ret.mute, 'Mute this return', () => set('Return mute', { mute: !ret.mute }));
+      mute.classList.add('text', 'rack-mute');
+      const x = h('button', 'dev-btn rack-chain-remove', '×');
+      x.title = `Remove ${ret.name} (the pads' sends to it go too)`;
+      x.onclick = (e) => { e.stopPropagation(); change('Remove return', (w, rr) => L.removeDrumReturn(w, rr, t.lane, r.id, ri)); };
+      head.append(mute, x);
+      row.append(head, chainDevices(t, r, ck, r.chains.length + ri));
+      box.append(row);
+    });
+    if (r.returns.length < L.DRUM_RETURNS) {
+      const add = h('button', 'dev-btn drum-add-return', '+ Return');
+      add.title = `Add a return chain the pads can send to (up to ${L.DRUM_RETURNS})`;
+      add.onclick = (e) => { e.stopPropagation(); change('Add return', (w, rr) => L.addDrumReturn(w, rr, t.lane, r.id)); };
+      box.append(add);
+    }
+    return box;
+  }
+
+  // ---- A Drum Sampler (a pad chain's instrument) ----
+
+  function drumSampler(t, d, lane) {
+    const p = L.padOf(d);
+    const sampleId = async (q) => (q.media ? (await song.media(q.media))?.sample ?? null : null);
+    const withValue = (path, v) => { const [a, b] = path.split('.'); return b ? { ...p, [a]: { ...p[a], [b]: v } } : { ...p, [a]: v }; };
+    const live = async (next) => engine.pad(lane, 0, await sampleId(next), L.padOf(next));
+    const commit = (label, changes) => change(label, (w, r) => L.setInstrumentDevice(w, r, t.lane, d.id, { pad: changes }));
+    const pp = (label, path, o) => param(label, {
+      get: () => path.split('.').reduce((o2, k) => o2[k], p), set: (v) => live(withValue(path, v)),
+      commit: (v) => { const [a, b] = path.split('.'); commit('Drum Sampler', b ? { [a]: { [b]: v } } : { [a]: v }); }, ...o,
+    });
+    const el = device('Drum Sampler', 'drum-sampler', d.on, () => change('Drum Sampler on/off', (w, r) => L.setDevice(w, r, t.lane, d.id, { on: !d.on })));
+    const head = h('div', 'pad-head');
+    const label = h('span', 'smp-name', p.media ? p.name || 'Sample' : 'No sample');
+    head.append(label);
+    const load = (m) => commit('Load pad', { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 });
+    const moved = {};
+    if (p.media) {
+      head.append(kit.waveform(p.media, 150, 26, [{ key: 'start', value: p.start, color: '#e8eaf0' }, { key: 'end', value: p.end, color: '#e8eaf0' }], null,
+        (k, v) => { moved[k] = v; live({ ...p, ...moved }); }, (k, v) => commit('Pad start/end', { [k]: v })));
+    }
+    head.append(kit.loadButton('Load…', 'Load an audio file into this Drum Sampler', load));
+    el.append(head);
+    kit.sampleDrop(el, load, null);
+    const row = h('div', 'params');
+    const shot = toggle(p.oneShot ? 'One-shot' : 'Gate', p.oneShot, 'One-shot plays the whole sample; Gate stops it when the note ends', () => commit('Pad mode', { oneShot: !p.oneShot }));
+    shot.classList.add('text');
+    row.append(
+      pp('Volume', 'gain', { min: -48, max: 12, step: 0.2, reset: 0, show: fmt.db }),
+      pp('Pan', 'pan', { min: -1, max: 1, step: 0.01, reset: 0, show: panShow }),
+      pp('Tune', 'tune', { min: -48, max: 48, step: 0.05, reset: 0, show: (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} st` }),
+      pp('Attack', 'amp.attack', { min: 0.1, max: 2000, step: 0.03, reset: 0.1, show: fmt.ms, log: true }),
+      pp('Decay', 'amp.decay', { min: 1, max: 20000, step: 0.03, reset: 1000, show: fmt.ms, log: true }),
+      pp('Sustain', 'amp.sustain', { min: 0, max: 1, step: 0.005, reset: 1, show: fmt.pct }),
+      pp('Release', 'amp.release', { min: 1, max: 5000, step: 0.03, reset: 60, show: fmt.ms, log: true }),
+      pp('Velocity', 'velocity', { min: 0, max: 1, step: 0.005, reset: 0.6, show: fmt.pct }),
+      shot,
+    );
+    el.append(row);
+    return el;
+  }
+
+  return {
+    card: (t, r, ck) => (r.kind === 'drumRack' ? drumRack(t, r, ck) : zonedRack(t, r, ck)),
+    drumSampler,
+  };
+}

@@ -465,3 +465,33 @@ fn a_midi_effect_rack_merges_its_chains() {
     // Below the zone: one note; above it: the note, and the note again plus its fifth.
     assert!(high > low * 1.3, "{low} {high}");
 }
+
+#[test]
+fn a_rack_plays_an_auditioned_note_on_a_stopped_unarmed_track() {
+    let (mut e, mut c) = engine();
+    rack_track(&mut c, INSTRUMENT_RACK, &[]);
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: false,
+    })
+    .unwrap();
+    chain_synth(&mut c, 0);
+    let all = Zone::default();
+    layout(
+        &mut c,
+        split([all, Zone::new(0.0, 0.0, 0.0, 0.0)], [all, all]),
+    );
+    play(&mut e, 1024);
+    c.send(Command::Audition {
+        track: 0,
+        pitch: 60,
+        velocity: 1.0,
+    })
+    .unwrap();
+    let (l, _) = play(&mut e, 4096);
+    assert!(
+        rms(&l[1024..]) > 0.05,
+        "a click on a key sounds: {}",
+        rms(&l[1024..])
+    );
+}

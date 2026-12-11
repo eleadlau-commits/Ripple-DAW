@@ -373,7 +373,33 @@ automation keys move to the new form; on save the per-kind fields are still writ
 first device of each kind, so older readers and Flowstate keep working. No saved field is renamed
 or removed.
 
-The engine gives each owner 32 preallocated slots (`ripple_engine::chain`), each holding any kind,
+An instrument track's instrument is a device too: a built-in instrument (`synth`, `sampler`,
+`wavetable`, `drift`, `fm`), an **Instrument Rack** or a **Drum Rack**, after the MIDI effects. Its
+per-kind track fields (`instrument`, `instrumentKind`, `sampler`, `drums`, ...) are still written
+from it for older readers, and a song without the device gets it from those fields on read (an old
+Drum Rack's 16 pads become a pad chain each on notes 36 to 51).
+
+- **Instrument Rack** (`instrumentRack`): up to 16 chains, each an instrument and its own audio
+  effects (VST3 inserts too), with key, velocity and chain-select zones (`lo`, `hi`, and fades
+  inside the ends that scale the velocity, or for chain select the chain's level), volume, pan,
+  mute and solo. The chains a note falls in play it, summed.
+- **Drum Rack** (`drumRack`): up to 128 pad chains, one per note, each with its instrument (a
+  `drumSampler`, or any built-in instrument, which hears C3), effects, a choke group (16), and
+  sends to up to 6 return chains inside the rack.
+- **MIDI Effect Rack** (`midiRack`): up to 16 chains of MIDI effects, with zones; what they play
+  is merged for the instrument.
+
+Each has 8 macros (mapped to any parameter inside, a plug-in's `param:<id>` too), a chain selector
+(0..127), Randomize (the mapped macros) and up to 16 stored variations of the macros (Live 12's).
+A chain's instrument plays on the engine lane `racks::chain_lane(track, chain)`
+(`0x2000 + track * 128 + chain`), so every per-kind instrument command reaches it; the rack's
+layout comes by `Command::SetChainLayout` (`racks::ChainLayout::from_floats`, page side
+`chainLayoutFloats`). Limits, all preallocated: 128 chains and 6 returns per rack in the engine;
+a chain's effects hear no sidechains; chains get no latency compensation of their own; racks of
+chains do not nest (an Audio Effect Rack may sit in a chain); VST3 instruments do not go in
+chains yet; macros cannot map a built-in instrument's settings (they map effects and plug-ins).
+
+The engine gives each owner 64 preallocated slots (`ripple_engine::chain`), each holding any kind,
 set by `Command::SetDevice` and run in the order of `Command::SetDeviceOrder`; a rack's layout comes
 by `Command::SetRackLayout`. What a command replaces goes back to the controller to be freed. The
 page assigns slots (`DeviceSlots`) and sends one `devices` message per owner
@@ -401,6 +427,13 @@ engine (`ripple-native/src/devices.rs`) turn into those commands, sending only w
 3. **Card.** Add a function `kind(x, live, commit, t)` to `EFFECT_CARDS` in
    app/web/lite/devices.js. Until there is one, the kind gets a plain card with a knob per
    parameter, so it already works from "+", the browser, presets, automation and macros.
+4. **Racks.** An audio kind goes into any rack's chain as it is. A new built-in instrument also
+   needs `Builtin` (ripple_engine::instrument) to hold it, an entry in `INSTRUMENT_DEVICES`,
+   `INST_FIELD` and `INST_SETTINGS` (core/lite.js, so `instrumentTargets` sends it to a chain's
+   lane and `instrumentFields` writes its per-kind field), and a branch in devices.js
+   `instrumentCard`; its card edits it through `setInst` and sounds on `laneOf(t)`, so the same
+   card works on the track and in a chain. A new MIDI kind goes into MIDI Effect Racks' chains
+   with no more work. Add what is new to `racks_never_allocate` in `tests/realtime_safety.rs`.
 
 ## Build
 

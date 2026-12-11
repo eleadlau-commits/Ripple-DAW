@@ -113,3 +113,26 @@ test('round two factory presets: Drift, FM and the new effects load onto a track
   assert.deepEqual(capture(t, 'fm', 'Mine').settings, t.fm);
   assert.equal(KIND_NAMES.drift, 'Drift');
 });
+
+test('an Instrument Rack preset keeps its chains and samples, loads as what a track plays, and drops into a chain', () => {
+  const w = world();
+  M.updateRoom(w, 'r1', { tracks: [{ lane: 0, instrument: {} }, { lane: 1 }] });
+  L.setInstrument(w, 'r1', 0, 'instrumentRack');
+  const r = L.topInstrument(L.tracksOf(w, 'r1')[0].devices);
+  L.addRackChain(w, 'r1', 0, r.id);
+  L.insertDevice(w, 'r1', 0, 'sampler', { into: { rack: r.id, chain: 1 }, settings: { media: 'm-pno', name: 'Piano' } });
+  L.setRackChain(w, 'r1', 0, r.id, 1, { key: { lo: 60, hi: 127 } });
+  const t = L.tracksOf(w, 'r1')[0];
+  const p = capture(t, 'instrumentRack', 'Split', { 'm-pno': { mime: 'audio/wav', data: 'AAAA' } }, r.id);
+  assert.equal(p.settings.chains.length, 2);
+  assert.deepEqual(mediaOf('instrumentRack', p.settings), ['m-pno']);
+  assert.ok(decodePreset(encodePreset(p)).samples['m-pno'], 'the sample goes with it');
+  // On an audio track: it becomes an instrument track playing the rack.
+  applyPreset(w, 'r1', 1, decodePreset(encodePreset(p)));
+  const u = L.tracksOf(w, 'r1')[1];
+  const top = L.topInstrument(u.devices);
+  assert.equal(top.kind, 'instrumentRack');
+  assert.deepEqual(top.chains.map((c) => c.devices[0].kind), ['synth', 'sampler']);
+  assert.equal(top.chains[1].key.lo, 60);
+  assert.equal(KIND_NAMES.instrumentRack, 'Instrument Rack');
+});

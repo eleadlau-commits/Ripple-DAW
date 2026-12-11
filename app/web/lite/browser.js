@@ -7,7 +7,7 @@
 // Rules (tree, keys, search, the virtual window) are in browser-index.js, with their tests.
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
-import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, decodePreset, capture, applyPreset, mediaOf } from './presets.js';
+import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -91,6 +91,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     add({ id: 'inst-sampler', name: 'Sampler', kind: 'instrument', inst: 'sampler', parent: 'instruments', children: [], tags: 'instrument' });
     add({ id: 'inst-drums', name: 'Drum Rack', kind: 'instrument', inst: 'drums', parent: 'instruments', children: [], tags: 'instrument kit drums' });
     add({ id: 'fp-kit', name: FACTORY_KIT.name, kind: 'preset', preset: FACTORY_KIT, parent: 'inst-drums', tags: 'drum kit' });
+    add({ id: 'inst-instrumentRack', name: 'Instrument Rack', kind: 'instrument', inst: 'instrumentRack', parent: 'instruments', children: [], tags: 'instrument rack chains zones layers splits macros' });
     add({ id: 'inst-vst', name: 'VST3 Instruments', kind: 'folder', parent: 'instruments', children: [], unsearchable: true });
 
     add({ id: 'fx', name: 'Audio Effects', kind: 'cat', parent: null, children: [], unsearchable: true });
@@ -102,6 +103,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     // MIDI effects go before an instrument track's instrument (core/lite.js MIDI_FX).
     add({ id: 'midifx', name: 'MIDI Effects', kind: 'cat', parent: null, children: [], unsearchable: true });
     for (const d of L.MIDI_FX) add({ id: `mfx-${d.key}`, name: d.name, kind: 'midifx', device: d.key, parent: 'midifx', children: [], tags: 'midi effect device' });
+    add({ id: 'mfx-midiRack', name: 'MIDI Effect Rack', kind: 'midifx', device: 'midiRack', parent: 'midifx', children: [], tags: 'midi effect rack chains zones macros' });
 
     add({ id: 'plugins', name: 'Plug-ins', kind: 'cat', parent: null, children: [], unsearchable: true });
     add({ id: 'plug-inst', name: 'Instruments', kind: 'folder', parent: 'plugins', children: [], unsearchable: true });
@@ -127,7 +129,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   }
 
   // The user's presets under their device (or instrument).
-  const presetFolder = (kind) => (INSTRUMENTS.includes(kind) ? `inst-${kind}` : L.isMidiKind(kind) ? `mfx-${kind}` : `dev-${kind}`);
+  const RACK_FOLDERS = { drumRack: 'inst-drums', instrumentRack: 'inst-instrumentRack', midiRack: 'mfx-midiRack' };
+  const presetFolder = (kind) => RACK_FOLDERS[kind] || (INSTRUMENTS.includes(kind) ? `inst-${kind}` : L.isMidiKind(kind) ? `mfx-${kind}` : `dev-${kind}`);
   function fillPresets() {
     for (const n of [...tree.nodes.values()]) if (n.user && n.kind === 'preset') tree.remove(n.id);
     for (const r of [...userPresets.values()].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -352,7 +355,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     const t = ui.tracks[lane] || (L.isReturnLane(lane) ? song.returns()[lane - L.RETURN_LANE] : null);
     if (!t) return false;
     if (t.group) { toast('A group track plays no instrument or device of its own'); return false; }
-    if (t.ret && INSTRUMENTS.includes(p.kind)) { toast('A return track plays no instrument'); return false; }
+    if (t.ret && (INSTRUMENTS.includes(p.kind) || RACK_PRESETS.includes(p.kind))) { toast('A return track plays no instrument'); return false; }
     await presetSamples(p);
     await change(`Load ${p.name}`, (w, r) => applyPreset(w, r, lane, p));
     toast(`${p.name} on ${t.name}`);
@@ -369,6 +372,15 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     // A sample or a clip dropped on the device chain goes to the selected track.
     if (target.type === 'chain' && (n.kind === 'sample' || n.kind === 'clip')) target = { type: 'track', lane: ui.lane };
     try {
+      // Into a rack's chain (dropped on its devices): a device, a preset, a built-in instrument
+      // or a MIDI effect, where that chain takes it.
+      if (target.type === 'chain' && target.into && ['device', 'preset', 'instrument', 'midifx'].includes(n.kind)) {
+        if (n.kind === 'preset') await presetSamples(n.preset);
+        const kind = n.kind === 'instrument' ? n.inst : n.device;
+        const ok = await change(`Add ${n.name}`, (w, r) => (n.kind === 'preset' ? applyPresetInto(w, r, target.lane, n.preset, target.into) : L.insertDevice(w, r, target.lane, kind, { into: target.into })?.track ?? null));
+        if (ok === false || ok === null) toast(`${n.name} can't go in that chain`);
+        return true;
+      }
       if (n.kind === 'preset') return loadPreset(n.preset, target.lane);
       if (n.kind === 'instrument') {
         const t = ui.tracks[target.lane];
@@ -392,7 +404,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
         if (!t || L.isReturnLane(lane) || t.group) { toast('MIDI effects go on an instrument track'); return false; }
         await change(`Add ${n.name}`, (w, r) => {
           if (!t.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-          return L.addMidiFx(w, r, lane, n.device);
+          return n.device === 'midiRack' ? L.insertDevice(w, r, lane, 'midiRack')?.track ?? null : L.addMidiFx(w, r, lane, n.device);
         });
         return true;
       }
@@ -835,6 +847,11 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   // Asked by a Sampler or a pad (devices.js sampleDrop) for a dragged row's sample.
   window.addEventListener('ripple:browser-sample', (e) => {
     const n = tree.get(e.detail.id);
+    // A rack's pad or Drum Sampler: it takes the sample itself.
+    if (e.detail.take) {
+      if (n?.kind === 'sample') sampleMedia(n).then((m) => e.detail.take({ media: m.media, name: m.name })).catch((err) => toast(err.message));
+      return;
+    }
     const { lane, pad } = e.detail;
     if (n?.kind === 'sample' || (n?.kind === 'clip' && n.clip.kind === 'audio')) load(n, pad == null ? { type: 'sampler', lane } : { type: 'pad', lane, pad });
     else if (n) load(n, { type: 'chain', lane });

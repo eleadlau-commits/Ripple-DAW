@@ -197,6 +197,18 @@ fn main() {
             print(bench::run_rack(tracks, block, 1000, 8));
         }
     }
+    println!("instrument tracks, an 8-note chord on the synth: plain, then through an Instrument Rack of 8 chains split by key (a synth in each), then with an EQ in each chain:");
+    for &block in &[32, 128] {
+        print(bench::run_synth(32, 8, block, 1000));
+        print(bench::run_instrument_rack(32, block, 1000, 8, false));
+        print(bench::run_instrument_rack(32, block, 1000, 8, true));
+    }
+    println!("drum tracks (16 pads, 3 hits every 16th, choke groups): the built-in pads, then a Drum Rack of 16 pad chains (a Drum Sampler each), then with an EQ on every pad and a return with an EQ:");
+    for &block in &[32, 128] {
+        print(bench::run_drums(32, block, 1000));
+        print(bench::run_drum_rack(32, block, 1000, false));
+        print(bench::run_drum_rack(32, block, 1000, true));
+    }
     println!("tracks with EQ and a send, then with the cue bus playing a preview:");
     for &block in &[32, 128] {
         print(bench::run_cue(64, block, 2000, false));

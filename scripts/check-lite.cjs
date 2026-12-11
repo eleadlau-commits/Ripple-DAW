@@ -772,7 +772,7 @@ const shot = process.argv[3];
     await page.click('.head >> nth=5 >> .name');
     await page.waitForFunction(() => ripple.ui.lane === 5);
     await page.click('#devices .inst-choice[data-kind="drums"]');
-    await page.waitForSelector('#devices .device.drums .pad[data-pad="0"]', { timeout: 5000 });
+    await page.waitForSelector('#devices .device.drum-rack .pad[data-note="36"]', { timeout: 5000 });
     assert.deepEqual(await page.evaluate(() => [ripple.song.tracks()[5].instrumentKind, !!ripple.song.tracks()[5].instrument]), ['drums', true]);
     await page.evaluate(() => {
       // A 0.3 s decaying 110 Hz tone as a 16-bit WAV.
@@ -784,13 +784,14 @@ const shot = process.argv[3];
       for (let i = 0; i < n; i++) v.setInt16(44 + 2 * i, Math.round(Math.sin(i * 2 * Math.PI * 110 / 48000) * Math.exp(-i / 4000) * 30000), true);
       const dt = new DataTransfer();
       dt.items.add(new File([buf], 'Kick.wav', { type: 'audio/wav' }));
-      document.querySelector('#devices .pad[data-pad="0"]').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+      document.querySelector('#devices .pad[data-note="36"]').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
     });
-    await page.waitForFunction(() => ripple.song.tracks()[5].drums.pads[0].media && ripple.engine.sampled?.get('pad5:0')?.sample >= 0, null, { timeout: 10000 });
+    // The pad's chain plays its Drum Sampler on the chain's engine lane (racks::chain_lane).
+    await page.waitForFunction(() => ripple.song.tracks()[5].drums.pads[0].media && ripple.engine.sampled?.get(`pad${0x2000 + 5 * 128}:0`)?.sample >= 0, null, { timeout: 10000 });
     assert.equal(await page.evaluate(() => ripple.song.tracks()[5].drums.pads[0].name), 'Kick');
-    await page.waitForSelector('#devices .pad[data-pad="0"].full');
+    await page.waitForSelector('#devices .pad[data-note="36"].full');
     await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
-    const pad = await page.locator('#devices .pad[data-pad="0"]').boundingBox();
+    const pad = await page.locator('#devices .pad[data-note="36"]').boundingBox();
     await page.mouse.move(pad.x + pad.width / 2, pad.y + pad.height / 2);
     await page.mouse.down();
     await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.05, null, { timeout: 5000 });
@@ -932,12 +933,109 @@ const shot = process.argv[3];
     await page.click('#devices .zone-tools [data-zone-rack]');
     await page.waitForFunction(() => ripple.song.tracks()[5].instrumentKind === 'drums');
     assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[5].drums.pads.slice(0, 5).map((p) => !!p.media)), [true, true, true, true, false]);
-    await page.waitForFunction(() => ripple.engine.sampled?.get('pad5:3')?.sample >= 0, null, { timeout: 5000 });
+    await page.waitForFunction(() => ripple.engine.sampled?.get(`pad${0x2000 + 5 * 128 + 3}:0`)?.sample >= 0, null, { timeout: 5000 });
     await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 38, 0.9); });
     await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.05, null, { timeout: 5000 });
     await page.evaluate(() => ripple.engine.audition(5, 38, 0));
     for (let i = 0; i < 5; i++) await page.keyboard.press('Control+z');
     await page.waitForFunction(() => !ripple.song.tracks()[5].instrument, null, { timeout: 5000 });
+
+    // Racks (M18): an Instrument Rack of two synths split at C3 (the low chain panned left, the
+    // high one right) plays C2 on the left and C4 on the right; a Drum Rack pad with a reverb in
+    // its chain rings on after its sample ends; a macro maps a plug-in's parameter in a pad's
+    // chain (a stub plug-in: the browser plays none) and the engine gets the mapping.
+    const rackLoud = async (from, to) => page.evaluate(async ([a, b]) => {
+      const { render } = await import('./lite/render.js');
+      const job = await ripple.song.renderJob(0, 3);
+      for (const t of job.tracks) t.mute = t.lane !== 5;
+      const out = render(ripple.engine.wasm, job);
+      const rms = (x) => Math.sqrt(x.slice(a, b).reduce((s, v) => s + v * v, 0) / (b - a));
+      return [rms(out.left), rms(out.right)];
+    }, [from, to]);
+    const rackUndo = await page.evaluate(() => ripple.song.undos.length);
+    await page.evaluate(async () => { const L = await import('/core/lite.js'); window.L5 = () => L.topInstrument(ripple.song.tracks()[5].devices); });
+    await page.click('#devices .inst-choice[data-kind="instrumentRack"]');
+    await page.waitForSelector('#devices .device.inst-rack .chain-row[data-chain="0"]', { timeout: 5000 });
+    await page.click('#devices .device.inst-rack .rack-add-chain');
+    await page.waitForSelector('#devices .device.inst-rack .chain-row[data-chain="1"].sel');
+    assert.deepEqual(await page.evaluate(() => L5().chains.map((c) => c.devices.map((d) => d.kind))), [['synth'], ['synth']], 'a synth in each chain');
+    await page.click('#devices .device.inst-rack [data-zone-tab="vel"]');
+    await page.waitForSelector('#devices .device.inst-rack .zone-bar.zone-vel');
+    await page.click('#devices .device.inst-rack [data-zone-tab="key"]');
+    await page.evaluate(async () => {
+      const L = await import('/core/lite.js');
+      const r = L5();
+      await ripple.song.change('Split', (w, rr) => {
+        L.setRackChain(w, rr, 5, r.id, 0, { key: { lo: 0, hi: 59, fadeLo: 0, fadeHi: 0 }, pan: -1 });
+        L.setRackChain(w, rr, 5, r.id, 1, { key: { lo: 60, hi: 127, fadeLo: 0, fadeHi: 0 }, pan: 1 });
+        return L.addMidiClip(w, rr, { lane: 5, at: 0, len: 3, notes: [{ p: 48, t: 0, d: 1, v: 110 }, { p: 72, t: 3, d: 1, v: 110 }] });
+      });
+    });
+    await page.waitForFunction(() => JSON.parse(ripple.engine.devicesKey.get(5)).chains?.[0]?.chains === 2);
+    const lowSide = await rackLoud(4800, 24000), highSide = await rackLoud(76800, 96000);
+    assert.ok(lowSide[0] > 0.01 && lowSide[1] < lowSide[0] * 0.01, `C2 plays the low chain, on the left: ${lowSide}`);
+    assert.ok(highSide[1] > 0.01 && highSide[0] < highSide[1] * 0.01, `C4 plays the high chain, on the right: ${highSide}`);
+    // Live notes go the same way: a click on a key of the low chain's Synth sounds the track.
+    await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 72, 0.9); });
+    await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.01, null, { timeout: 5000 });
+    await page.evaluate(() => ripple.engine.audition(5, 72, 0));
+    // A macro (on a Utility in the high chain), stored as a variation, randomised, recalled.
+    await page.evaluate(async () => {
+      const L = await import('/core/lite.js');
+      const r = L5();
+      await ripple.song.change('Map', (w, rr) => { const u = L.insertDevice(w, rr, 5, 'utility', { into: { rack: r.id, chain: 1 } }); return L.mapMacro(w, rr, 5, r.id, 0, u.id, 'gain'); });
+    });
+    await page.click('#devices .device.inst-rack .rack-store');
+    await page.waitForSelector('#devices .device.inst-rack [data-variation="0"]');
+    await page.click('#devices .device.inst-rack .rack-rand');
+    await page.waitForFunction(() => L5().macros[0].value !== 0);
+    await page.click('#devices .device.inst-rack [data-variation="0"]');
+    await page.waitForFunction(() => L5().macros[0].value === 0);
+    if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-instrument-rack.png') });
+    while ((await page.evaluate(() => ripple.song.undos.length)) > rackUndo) await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.tracks()[5].instrument, null, { timeout: 5000 });
+
+    await page.click('#devices .inst-choice[data-kind="drums"]');
+    await page.waitForSelector('#devices .device.drum-rack .pad[data-note="36"]', { timeout: 5000 });
+    await page.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([window.__wav(9600, (i) => Math.sin((i * 2 * Math.PI * 220) / 48000) * Math.exp(-i / 2000))], 'Hit.wav', { type: 'audio/wav' }));
+      document.querySelector('#devices .pad[data-note="36"]').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForSelector('#devices .pad[data-note="36"].full', { timeout: 10000 });
+    await page.evaluate(async () => {
+      const L = await import('/core/lite.js');
+      await ripple.song.change('Hit', (w, r) => L.addMidiClip(w, r, { lane: 5, at: 0, len: 1, notes: [{ p: 36, t: 0, d: 0.5, v: 110 }] }));
+    });
+    await page.waitForFunction(() => ripple.engine.sampled?.get(`pad${0x2000 + 5 * 128}:0`)?.sample >= 0, null, { timeout: 10000 });
+    const dryTail = await rackLoud(48000, 72000);
+    await page.click('#devices .drum-pad-chain .add-device-btn');
+    await page.click('#devices .drum-pad-chain .add-device-menu [data-add="reverb"]');
+    await page.waitForSelector('#devices .drum-pad-chain .rack-chain-devices .device[data-kind="reverb"]');
+    await page.waitForFunction(() => JSON.parse(ripple.engine.devicesKey.get(5)).chains[0].floats[24] === 1, null, { timeout: 5000 });
+    const wetTail = await rackLoud(48000, 72000);
+    assert.ok(dryTail[0] < 1e-4 && wetTail[0] > 1e-3, `the pad's reverb rings after the hit: ${dryTail[0]} → ${wetTail[0]}`);
+    // A return in the rack, and the pad sends to it.
+    await page.click('#devices .drum-add-return');
+    await page.waitForSelector('#devices .drum-return[data-ret="0"]');
+    // A stub plug-in on the track, moved into the pad's chain, its parameter 7 mapped to macro 1.
+    await page.evaluate(async () => {
+      const L = await import('/core/lite.js');
+      await ripple.song.change('Plug-in', (w, r) => L.setPlugin(w, r, 5, 0, { path: 'C:/stub.vst3', cid: '0123', name: 'Stub', instrument: false }));
+    });
+    await page.click('#devices .drum-pad-chain .rack-chain-devices .add-device-btn');
+    await page.click('#devices .drum-pad-chain .add-device-menu [data-add-plug="0"]');
+    await page.waitForSelector('#devices .drum-pad-chain .device.plugin-entry');
+    await page.evaluate(async () => {
+      const L = await import('/core/lite.js');
+      const r = L5(), plug = L.allPlugins(r.chains[0].devices)[0];
+      await ripple.song.change('Map', (w, rr) => L.mapMacro(w, rr, 5, r.id, 0, plug.id, 'param:7'));
+    });
+    await page.waitForFunction(() => JSON.parse(ripple.engine.devicesKey.get(5)).racks[0].maps.some((m) => m[0] === 0 && m[1] === 0x8000 && m[2] === 7), null, { timeout: 5000 });
+    if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-drum-rack.png') });
+    while ((await page.evaluate(() => ripple.song.undos.length)) > rackUndo) await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.tracks()[5].instrument && !ripple.song.tracks()[5].plugins.length, null, { timeout: 5000 });
+    assert.deepEqual(errors, [], 'no errors from racks');
 
     // Warp: a selected recording follows the tempo, stretched in the worker; the Clip device shows.
     const warpId = await page.evaluate(() => { const c = ripple.song.audioClips()[0]; ripple.ui.sel = new Set([c.id]); return c.id; });
@@ -1745,10 +1843,10 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.browser.rows[0]?.id === 'fp-kit');
     await page.locator('.br-row[data-id="fp-kit"]').dblclick();
     await page.waitForFunction(() => ripple.song.tracks()[4].instrumentKind === 'drums' && ripple.song.tracks()[4].drums.pads[0].media === 'm-ripple-kick');
-    await page.waitForSelector('.pad[data-pad="4"]');
+    await page.waitForSelector('.pad[data-note="40"]');
     await page.fill('.br-search', 'cowbell');
     await page.waitForFunction(() => ripple.browser.rows[0]?.id === 'smp-cowbell');
-    await page.locator('.br-row[data-id="smp-cowbell"]').dragTo(page.locator('.pad[data-pad="4"]'));
+    await page.locator('.br-row[data-id="smp-cowbell"]').dragTo(page.locator('.pad[data-note="40"]'));
     await page.waitForFunction(() => ripple.song.tracks()[4].drums.pads[4].name === 'Cowbell');
     await page.locator('.br-row[data-id="smp-cowbell"]').click();
     await page.waitForFunction(() => ripple.browser.preview.state.name === 'Cowbell');

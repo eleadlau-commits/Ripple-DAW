@@ -1552,6 +1552,12 @@ export function setInstrument(world, roomId, lane, kind) {
     const rack = { id: newDeviceId(now.devices, 'instrumentRack'), kind: 'instrumentRack', on: true, chains: [{ id: 'chain1', name: 'Chain 1', devices: inner }] };
     return setTrack(world, roomId, lane, { devices: now.devices.map((d) => (d === top ? rack : d)).concat(top ? [] : [rack]) });
   }
+  // From an Instrument Rack (or a Drum Rack to another kind): the rack makes way for the instrument.
+  const top = t.instrument ? topInstrument(t.devices) : null;
+  if (top && isChainRack(top.kind) && (top.kind === 'instrumentRack' || kind !== 'drums') && (INSTRUMENT_KINDS.includes(kind) || kind === 'drumRack')) {
+    return insertDevice(world, roomId, lane, kind === 'drums' ? 'drumRack' : kind)?.track ?? null;
+  }
+  if (kind === 'drumRack') kind = 'drums';
   return setTrack(world, roomId, lane, { instrument: t.instrument || synthOf(null), instrumentKind: INSTRUMENT_KINDS.includes(kind) ? kind : 'synth' });
 }
 
@@ -4132,7 +4138,7 @@ export function withSubChains(d, list) {
   return { ...d, chains: list.slice(0, n), returns: list.slice(n) };
 }
 // Every plug-in entry of a chain, inside racks too.
-function allPlugins(list) {
+export function allPlugins(list) {
   const out = [];
   const walk = (l) => { for (const d of l || []) { if (d.kind === 'plugin') out.push(d); else if (isRackKind(d.kind)) for (const c of subChains(d)) walk(c.devices); } };
   walk(list);
@@ -4313,7 +4319,8 @@ export function instrumentTargets(t) {
   if (!t?.instrument || t.group) return [];
   const one = (lane, d, chain = true) => {
     if (!d || (chain && !d.on)) return { lane, off: true };
-    if (d.kind === 'drumSampler') return { lane, kind: 'drums', synth: synthOf(null), pads: [drumSamplerOf(d)] };
+    // A Drum Sampler: pad 0 of a Drum Rack on its chain's lane (its chain chokes, not the pad).
+    if (d.kind === 'drumSampler') return { lane, kind: 'drums', synth: synthOf(null), pads: [{ ...drumSamplerOf(d), choke: 0 }] };
     return { lane, kind: d.kind, synth: d.kind === 'synth' ? synthOf(d) : synthOf(t.instrument), settings: INST_SETTINGS[d.kind](d) };
   };
   const top = topInstrument(t.devices);

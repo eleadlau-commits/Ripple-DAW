@@ -4585,7 +4585,10 @@ impl Engine {
             let monitoring = track.monitoring();
             let ringing = track.instrument
                 && (match (track.rack(), &track.player) {
-                    (Some(slot), _) => track.units.rack_ringing(slot, &track.chain_insts),
+                    // A rack's live notes wait in `live` until its block plays them.
+                    (Some(slot), _) => {
+                        track.units.rack_ringing(slot, &track.chain_insts) || !track.live.is_empty()
+                    }
                     (None, Some(p)) => p.sounding(),
                     (None, None) => track.builtin_active(),
                 } || track.midifx.busy()

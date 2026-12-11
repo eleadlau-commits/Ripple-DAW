@@ -212,3 +212,17 @@ test('an older version reading a rack song still plays an instrument', () => {
   assert.ok(['synth', undefined].includes(s.instrumentKind));
   assert.ok(s.devices.some((d) => d.kind === 'instrumentRack'));
 });
+
+test('picking a plain instrument on a track playing an Instrument Rack replaces the rack', () => {
+  const { w, room } = song([{ lane: 0, instrument: {} }]);
+  L.setInstrument(w, room.id, 0, 'instrumentRack');
+  assert.equal(L.topInstrument(L.tracksOf(w, room.id)[0].devices).kind, 'instrumentRack');
+  L.setInstrument(w, room.id, 0, 'synth');
+  let t = L.tracksOf(w, room.id)[0];
+  assert.equal(L.topInstrument(t.devices).kind, 'synth');
+  assert.equal(t.devices.filter((d) => L.isInstrumentKind(d.kind)).length, 1, 'one instrument');
+  L.setInstrument(w, room.id, 0, 'drums');
+  t = L.tracksOf(w, room.id)[0];
+  assert.equal(L.topInstrument(t.devices).kind, 'drumRack');
+  assert.equal(t.instrumentKind, 'drums');
+});

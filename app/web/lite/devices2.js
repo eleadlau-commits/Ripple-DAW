@@ -345,7 +345,7 @@ export function soundCards(kit) {
 
 // The Drift and FM synths' cards. kit as soundCards's, plus engine, change and saveButton.
 export function synthCards(kit) {
-  const { h, device, param, scope, grid, line, engine, change, saveButton } = kit;
+  const { h, device, param, scope, grid, line, engine, change, saveButton, setInst, laneOf } = kit;
   const get = (x, path) => path.split('.').reduce((o, k) => o[k], x);
   const setPath = (x, path, v) => {
     const [k, ...rest] = path.split('.');
@@ -357,8 +357,8 @@ export function synthCards(kit) {
   // 'fm', settings made by `of`).
   function kitFor(t, kind, of, title, redraw = () => {}) {
     const x = t[kind];
-    const live = (next) => { engine.synth2(t.lane, kind, of(next)); redraw(next); };
-    const commit = (next) => change(title, (w, r) => L.setTrack(w, r, t.lane, { [kind]: next }));
+    const live = (next) => { engine.synth2(laneOf(t), kind, of(next)); redraw(next); };
+    const commit = (next) => change(title, (w, r) => setInst(w, r, t, { [kind]: next }));
     const num = (label, path, o) => param(label, { get: () => get(x, path), set: (v) => live(setPath(x, path, o.whole ? Math.round(v) : v)), commit: (v) => commit(setPath(x, path, o.whole ? Math.round(v) : v)), ...o });
     const choice = (label, path, list, names, hint) => {
       const box = h('label', 'param');
@@ -416,7 +416,7 @@ export function synthCards(kit) {
     };
     const { x, num, choice, flag, adsr } = kitFor(t, 'drift', L.driftOf, 'Drift', draw);
     const d = device('Drift', 'drift');
-    d.querySelector('.dev-head').append(saveButton('drift', t.lane));
+    d.querySelector('.dev-head').append(saveButton('drift', t.lane, t.__dev ?? null));
     const osc = group('Oscillators',
       choice('Osc 1', 'osc1', L.DRIFT_WAVES, { sine: 'Sine', triangle: 'Triangle', shark: 'Shark', saw: 'Saw', pulse: 'Pulse', saturated: 'Saturated' }, 'Oscillator 1’s wave'),
       num('Shape', 'shape', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
@@ -497,7 +497,7 @@ export function synthCards(kit) {
     };
     const { x, num, choice, flag, adsr } = kitFor(t, 'fm', L.fmOf, 'FM', draw);
     const d = device('FM', 'fm');
-    d.querySelector('.dev-head').append(saveButton('fm', t.lane));
+    d.querySelector('.dev-head').append(saveButton('fm', t.lane, t.__dev ?? null));
     const top = group('Algorithm',
       num('Algorithm', 'algorithm', { min: 0, max: L.FM_ALGORITHMS - 1, step: 0.05, reset: 0, show: (v) => String(Math.round(v) + 1), whole: true }),
       num('Feedback', 'feedback', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
