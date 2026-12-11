@@ -845,3 +845,46 @@ button.icon.capture-auto { font-size: 11px; letter-spacing: -1px; }
 .dialog .mx legend { color: var(--muted); font-size: 12px; padding: 0 4px; }
 .dialog .mx label.check { font-size: 12px; }
 .dialog .mx .hint { grid-column: 1 / -1; }
+/* The command palette's matched letters and recent commands; the keyboard shortcut editor. */
+.palette li b { color: var(--accent); font-weight: 600; }
+.palette li.recent::before { content: '↺'; color: var(--muted); margin-right: 8px; font-size: 11px; }
+.palette li > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette li > kbd { flex: none; margin-left: 12px; }
+.keys-box { width: 760px; max-width: calc(100vw - 40px); height: calc(100vh - 140px); display: flex; flex-direction: column; }
+.keys-box > * { flex: none; }
+.keys-box > .keys-list { flex: 1; }
+.keys-top { display: flex; gap: 8px; align-items: center; }
+.keys-top .keys-search { flex: 1; }
+.keys-top label.check { white-space: nowrap; }
+.keys-list { list-style: none; margin: 0; padding: 0; overflow: auto; min-height: 120px; border-top: 1px solid var(--line); }
+.keys-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto 56px; gap: 10px; align-items: center; padding: 5px 4px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.keys-list li.changed .keys-name { color: var(--accent); }
+.keys-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.keys-scope { color: var(--muted); font-style: normal; font-size: 11px; }
+.keys-keys { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+.keys-chip { display: inline-flex; align-items: center; gap: 2px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 1px 2px 1px 7px; }
+.keys-chip kbd { font: 12px ui-monospace, monospace; }
+.keys-x, .keys-add { background: none; border: 0; color: var(--muted); padding: 0 5px; cursor: pointer; font: inherit; }
+.keys-x:hover, .keys-add:hover { color: var(--text); }
+.keys-add { border: 1px dashed var(--line); border-radius: 6px; padding: 1px 8px; }
+.keys-add.waiting { color: var(--accent); border-color: var(--accent); }
+.keys-warn { background: #3a2a12; border: 1px solid #6b4a1a; border-radius: 8px; padding: 8px 10px; font-size: 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.keys-warn[hidden] { display: none; }
+.keys-box .row .spacer { flex: 1; }
+.keys-reset[hidden] { visibility: hidden; display: inline; }
+/* A track head dragged to another place: the line where it lands. */
+.head-drop { position: absolute; left: 0; right: 0; height: 2px; background: var(--accent); pointer-events: none; z-index: 2; }
+body.moving-track, body.moving-track * { cursor: ns-resize !important; }
+
+/* Panels in their own windows (detach.js): the main window gives their room back, and each
+   window is the panel, filling it. */
+body.devices-detached:not(.roll-open) { --dev-h: 0px; }
+body.browser-detached { --browser-w: 0px; }
+body.panel-window { --bar-h: 0px; --browser-w: 0px; margin: 0; overflow: hidden; }
+body.mixer-window { --dev-h: 0px; }
+body.devices-window { --dev-h: 100vh; }
+body.browser-window { --browser-w: 100vw; }
+body.panel-window > .mixer, body.panel-window > .devices, body.panel-window > .browser { position: fixed; inset: 0; left: 0; width: auto; height: auto; display: flex; }
+body.panel-window > .browser { display: grid; }
+body.panel-window > .devices { border-top: 0; }
+body.panel-window > [hidden] { display: none; }

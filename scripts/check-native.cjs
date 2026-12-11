@@ -319,7 +319,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => ripple.ui.lane === 6);
     await page.click('#devices .inst-choice[data-kind="drums"]');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'devices' && m.track === 6 && m.units.some((u) => u.code === 66) && m.chains?.length === 1));
-    const padLane = 0x2000 + 6 * 128;
+    const padLane = 0x10000 + 6 * 128; // CHAIN_LANE + track * CHAINS_PER_TRACK
     const before = samples;
     await page.evaluate(() => {
       const n = 4800, buf = new ArrayBuffer(44 + 2 * n), v = new DataView(buf);

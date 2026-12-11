@@ -123,11 +123,11 @@ pub(crate) fn render_blocks(
 pub fn config(max_block: usize) -> Config {
     Config {
         max_block,
-        tracks: 64,
+        tracks: midi::MIDI_TRACKS,
         clips_per_track: 256,
         queue: 16_384,
         record_buffer: 16 * 48_000,
-        // Plug-in delay compensation up to a third of a second a track (64 tracks: 8 MB).
+        // Plug-in delay compensation up to a third of a second a track (512 tracks: 64 MB).
         max_latency: 16_384,
         returns: ripple_engine::RETURNS,
         voices: 16,
@@ -1289,7 +1289,7 @@ pub struct Backend {
     /// How its plug-ins run: in real time, or offline for an export's engine.
     mode: ripple_vst3::Mode,
     /// The tracks native MIDI input plays, one bit each ([`midi::targets_mask`]).
-    midi_targets: Arc<std::sync::atomic::AtomicU64>,
+    midi_targets: Arc<midi::SharedTracks>,
     /// The notes and CCs the page maps to its controls (`midimapped`).
     midi_mapped: Arc<midi::Mapped>,
     /// Where plug-ins are looked for.
@@ -2107,10 +2107,7 @@ impl Backend {
                     envelope,
                 });
             }
-            Msg::Miditargets { tracks } => self.midi_targets.store(
-                midi::targets_mask(&tracks),
-                std::sync::atomic::Ordering::Relaxed,
-            ),
+            Msg::Miditargets { tracks } => self.midi_targets.store(midi::targets_mask(&tracks)),
             Msg::Route(r) => {
                 for c in r.commands() {
                     self.send(c);
@@ -2423,7 +2420,7 @@ impl Backend {
     }
 
     /// The tracks native MIDI plays, as the page last said (`miditargets`).
-    pub fn midi_targets(&self) -> Arc<std::sync::atomic::AtomicU64> {
+    pub fn midi_targets(&self) -> Arc<midi::SharedTracks> {
         self.midi_targets.clone()
     }
 

@@ -7,6 +7,7 @@
 // Rules (tree, keys, search, the virtual window) are in browser-index.js, with their tests.
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
+import { eachDoc } from './docs.js';
 import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_ANALOG, FACTORY_ELECTRIC, FACTORY_GRANULATOR, FACTORY_TENSION, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH, FACTORY_MALLET, FACTORY_DRUM_SYNTH_KIT } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
@@ -1004,7 +1005,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     dragging = n;
   }
   let dragging = null;
-  document.addEventListener('dragend', () => { dragging = null; });
+  eachDoc((doc) => doc.addEventListener('dragend', () => { dragging = null; }));
 
   // ---- Renaming and deleting your own ----
 
@@ -1069,7 +1070,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
 
   let menu = null;
   function closeMenu() { menu?.remove(); menu = null; }
-  window.addEventListener('pointerdown', (e) => { if (menu && !menu.contains(e.target)) closeMenu(); }, true);
+  eachDoc((doc) => doc.defaultView.addEventListener('pointerdown', (e) => { if (menu && !menu.contains(e.target)) closeMenu(); }, true));
   function rowMenu(e) {
     e.preventDefault();
     const i = Number(e.currentTarget.dataset.index);

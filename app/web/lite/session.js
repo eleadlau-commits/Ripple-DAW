@@ -597,6 +597,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   function fromEngine(status) {
     const all = status.session;
     if (!all || song.roomId !== room) return;
+    let scenes = null; // the scenes' ids, read once (normalising the session is not free)
     for (let lane = 0; lane < all.length; lane++) {
       const v = all[lane];
       if (!v && !st.has(lane)) continue;
@@ -606,7 +607,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       const prev = views.get(lane);
       views.set(lane, v);
       const rows = table.get(lane) || [];
-      const ids = sceneIds().map((id, i) => rows[i]?.id ?? id);
+      const ids = (scenes ||= sceneIds()).map((id, i) => rows[i]?.id ?? id);
       const was = st.get(lane);
       const now = stateFromView(v, ids, was);
       const started = now.playing && (!prev?.playing || prev.playing.start !== now.playing.start || prev.playing.scene !== v.playing.scene);

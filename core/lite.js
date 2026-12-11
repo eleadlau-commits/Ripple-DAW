@@ -176,7 +176,9 @@ import { activeTake, addMarker, addTake, chooseTake, itemOf, itemsIn, makeItem, 
 
 export const RATE = 48000; // Ripple's one sample rate
 export const MIN_TRACKS = 8;
-export const MAX_TRACKS = 64;
+// As many as the engine is made for (ripple-native's MIDI_TRACKS; the page's engine): a 500-track
+// session edits as fast as an 8-track one (core/tests/tracks.test.js, check-lite).
+export const MAX_TRACKS = 512;
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
@@ -2392,18 +2394,59 @@ function fixRoutes(tracks) {
 // group's tracks, the tracks its sidechains listen to, the track its Audio From hears (a
 // return or the master is heard a block late, so never loops), and the tracks it gets MIDI from.
 export function routesLoop(tracks) {
-  const n = tracks.length;
-  const after = (t) => [...allKeysOf(t), Number.isInteger(t.input?.from) && !isReturnLane(t.input.from) ? t.input.from : null, t.midiFrom].filter((k) => k != null);
+  const { n, edges } = routeEdges(tracks);
   const indeg = new Array(n).fill(0);
-  const edges = Array.from({ length: n }, () => []); // from → to: from runs first
-  for (const t of tracks) {
-    if (t.output != null && t.output < n) { edges[t.lane].push(t.output); indeg[t.output]++; }
-    if (t.midiTo != null && t.midiTo < n) { edges[t.lane].push(t.midiTo); indeg[t.midiTo]++; }
-    for (const k of after(t)) if (k < n) { edges[k].push(t.lane); indeg[t.lane]++; }
-  }
+  for (const list of edges) for (const to of list) indeg[to]++;
   const queue = indeg.flatMap((d, i) => (d === 0 ? [i] : []));
   for (let i = 0; i < queue.length; i++) for (const to of edges[queue[i]]) if (--indeg[to] === 0) queue.push(to);
   return queue.length < n;
+}
+// The routes as edges, from → to (from plays first): a track into its group, into its MIDI
+// To; the tracks its sidechains listen to, its Audio From (not a return) and MIDI From into it.
+function routeEdges(tracks) {
+  const n = tracks.length;
+  const after = (t) => [...allKeysOf(t), Number.isInteger(t.input?.from) && !isReturnLane(t.input.from) ? t.input.from : null, t.midiFrom].filter((k) => k != null);
+  const edges = Array.from({ length: n }, () => []);
+  for (const t of tracks) {
+    if (t.output != null && t.output < n) edges[t.lane].push(t.output);
+    if (t.midiTo != null && t.midiTo < n) edges[t.lane].push(t.midiTo);
+    for (const k of after(t)) if (k < n) edges[k].push(t.lane);
+  }
+  return { n, edges };
+}
+
+// Which routes a track can take without a loop, for the route menus (as canRoute answers for
+// each, but one walk of the routes per track instead of one per choice: a 500-track mixer's
+// menus in milliseconds). fits(lane, kind, x): 'output' and 'midiTo' (lane → x) loop when x
+// already reaches lane; 'input', 'midiFrom' and 'sidechain' (x → lane) when lane reaches x.
+// Replacing a route the track has already never matters: a path to the track doesn't leave
+// it, nor one from it come in. Kept per tracks list.
+const reachKept = new WeakMap();
+export function routeReach(tracks) {
+  let r = reachKept.get(tracks);
+  if (r) return r;
+  const { n, edges } = routeEdges(tracks);
+  const back = Array.from({ length: n }, () => []);
+  edges.forEach((list, from) => { for (const to of list) back[to].push(from); });
+  const walk = (adj, start) => {
+    const seen = new Set([start]);
+    const stack = [start];
+    while (stack.length) for (const x of adj[stack.pop()] || []) if (!seen.has(x)) { seen.add(x); stack.push(x); }
+    return seen;
+  };
+  const down = new Map(), up = new Map();
+  const downOf = (l) => down.get(l) || down.set(l, walk(edges, l)).get(l);
+  const upOf = (l) => up.get(l) || up.set(l, walk(back, l)).get(l);
+  r = {
+    fits(lane, kind, x) {
+      if (x == null) return true;
+      if (x === lane) return false;
+      if (x >= n || lane >= n) return true;
+      return kind === 'output' || kind === 'midiTo' ? !upOf(lane).has(x) : !downOf(lane).has(x);
+    },
+  };
+  reachKept.set(tracks, r);
+  return r;
 }
 
 // Whether a track could take these route changes ({ output } or { sidechain: { comp } }) without
@@ -2437,10 +2480,113 @@ export function tracksOf(world, roomId) {
   const room = roomOf(world, roomId);
   if (!room) return [];
   const saved = new Map((Array.isArray(room.tracks) ? room.tracks : []).filter((t) => Number.isInteger(t?.lane)).map((t) => [t.lane, t]));
-  const used = [...itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at != null).map((i) => i.lane || 0), ...midiClipsOf(world, roomId).map((c) => c.lane), ...sessionLanes(room)];
-  const count = clamp(Math.max(MIN_TRACKS, ...used.map((l) => l + 1), ...[...saved.keys()].map((l) => l + 1)), MIN_TRACKS, MAX_TRACKS);
-  return fixRoutes(Array.from({ length: count }, (_, lane) => normTrack(saved.get(lane), lane)));
+  // The MIDI clips' lanes as normMidi reads them (without normalising every clip's notes).
+  const midiLanes = (Array.isArray(room.midi) ? room.midi : []).filter((c) => c?.id).map((c) => clamp(Math.round(num(c.lane, 0)), 0, MAX_TRACKS - 1));
+  const used = [...itemsIn(world, roomId).filter((i) => i.kind === 'memo' && i.at != null).map((i) => i.lane || 0), ...midiLanes, ...sessionLanes(room)];
+  let count = MIN_TRACKS;
+  for (const l of used) if (l + 1 > count) count = l + 1;
+  for (const l of saved.keys()) if (l + 1 > count) count = l + 1;
+  count = clamp(count, MIN_TRACKS, MAX_TRACKS);
+  const views = Array.from({ length: count }, (_, lane) => normCached(saved.get(lane), lane));
+  // The same kept tracks as last time: the same routes fixed (fixRoutes walks every route of
+  // every track); copies of what it made are handed out.
+  const last = fixedKept.get(room);
+  if (last && last.views.length === views.length && last.views.every((v, i) => v === views[i])) return last.fixed.map(handedOut);
+  const fixed = fixRoutes(views.map(workingTrack));
+  // Its devices are frozen and shared from here on (fixRoutes was the last to change them).
+  for (const t of fixed) if (!Object.isFrozen(t.devices)) { for (const d of t.devices) Object.freeze(d); Object.freeze(t.devices); }
+  fixedKept.set(room, { views, fixed: fixed.map(handedOut) });
+  return fixed;
 }
+const fixedKept = new WeakMap(); // room → { views, fixed } of the last tracksOf
+
+// Normalising a track is most of tracksOf's time (a tenth of a millisecond each: every device's
+// defaults), so each saved track's is kept, by its text without its lane, name and colour
+// (by text, not by object: undo brings back equal ones as new objects, a change may alter one
+// in place, and inserting or moving a track renumbers and names the rest). The lane, name and
+// colour are laid over the kept one. The kept ones are frozen, so nothing changes one by
+// accident; tracksOf hands out copies of the parts its routing fix changes (workingTrack).
+// A few thousand are kept at most.
+const NORM_KEEP = 4096;
+const normByText = new Map(); // saved track's JSON without lane, name and colour → { base on lane 0, laid: lane|name|colour → track }
+function deepFreeze(o) {
+  if (o && typeof o === 'object' && !Object.isFrozen(o)) {
+    Object.freeze(o);
+    for (const v of Object.values(o)) deepFreeze(v);
+  }
+  return o;
+}
+// A saved track's text without its lane, name and colour: field by field, each object's text
+// kept while it is the same object (renumbering copies a track's top level and keeps its
+// settings' objects, so a 500-track shift writes out almost nothing again). Saved songs are
+// changed by making new objects (setTrack, remapLanes), never inside one already saved.
+const textOf = new WeakMap();
+function valueText(v) {
+  if (!v || typeof v !== 'object') return JSON.stringify(v) ?? '';
+  let s = textOf.get(v);
+  if (s === undefined) textOf.set(v, (s = JSON.stringify(v)));
+  return s;
+}
+function savedKey(saved) {
+  let key = '';
+  for (const k in saved) {
+    if (k === 'lane' || k === 'name' || k === 'color' || !Object.hasOwn(saved, k) || saved[k] === undefined) continue;
+    key += `${JSON.stringify(k)}:${valueText(saved[k])},`;
+  }
+  return key;
+}
+function normCached(saved, lane) {
+  const real = saved && typeof saved === 'object';
+  const key = real ? `{${savedKey(saved)}` : '';
+  let kept = normByText.get(key);
+  if (!kept) {
+    if (normByText.size >= NORM_KEEP) normByText.clear();
+    let rest = saved;
+    if (real) { const { lane: _, name: _n, color: _c, ...others } = saved; rest = { ...others, lane: 0 }; }
+    kept = { base: deepFreeze(normTrack(rest, 0)), laid: new Map() };
+    normByText.set(key, kept);
+  }
+  const named = typeof saved?.name === 'string' && saved.name.trim();
+  const name = named ? named.slice(0, 60) : `Track ${lane + 1}`;
+  const color = (real && saved.color) || TRACK_COLORS[lane % TRACK_COLORS.length];
+  // The same one each time for the same lane, name and colour (tracksOf knows nothing changed).
+  const at = `${lane}|${name}|${color}`;
+  let t = kept.laid.get(at);
+  if (!t) {
+    if (kept.laid.size >= NORM_KEEP) kept.laid.clear();
+    t = Object.freeze({ ...kept.base, lane, name, color });
+    kept.laid.set(at, t);
+  }
+  return t;
+}
+// A normalised track to hand out: its own top level, sidechain, input and sidechained devices
+// (fixRoutes and syncSidechains set those), sharing the rest.
+function workingTrack(t) {
+  const out = { ...t, sidechain: { ...t.sidechain }, input: { ...t.input } };
+  if (hasSidechained(t)) out.devices = mapDevices(t.devices, (d) => (d.sidechain ? { ...d } : d));
+  // The kept track it was made from, not copied along by a spread (a track made over from it
+  // is another): the same one means the same saved settings (song.js syncs only what changed).
+  Object.defineProperty(out, KEPT, { value: t[KEPT] || t });
+  return out;
+}
+// Whether any of a track's devices listens to a sidechain (asked of each, every tracksOf).
+const sidechainedOf = new WeakMap();
+function hasSidechained(t) {
+  const k = t.devices; // shared by the kept tracks made from one saved text
+  let v = sidechainedOf.get(k);
+  if (v === undefined) sidechainedOf.set(k, (v = flatDevices(k).some((d) => d.sidechain)));
+  return v;
+}
+// A fixed track to hand out again: its own top level, sidechain and input; the devices (frozen)
+// shared.
+function handedOut(t) {
+  const out = { ...t, sidechain: { ...t.sidechain }, input: { ...t.input } };
+  Object.defineProperty(out, KEPT, { value: t[KEPT] || t });
+  return out;
+}
+// tracksOf's tracks' kept normalised track (keptOf), while unchanged the same object.
+const KEPT = Symbol('kept');
+export const keptOf = (t) => t?.[KEPT] || null;
 
 // Changes one track's settings; only what differs from the defaults is stored.
 export function setTrack(world, roomId, lane, changes) {
@@ -2452,7 +2598,7 @@ export function setTrack(world, roomId, lane, changes) {
   const current = (Array.isArray(room.tracks) ? room.tracks : []).find((t) => t?.lane === lane) || {};
   const merged = { ...current, ...changes };
   // EQ and compressor changes are merged into the settings already there.
-  const now = normTrack(current, lane);
+  const now = normCached(current, lane); // read only (kept, frozen)
   if (changes.eq) merged.eq = { ...now.eq, ...changes.eq };
   for (const k of ['comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS]) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
@@ -2466,7 +2612,7 @@ export function setTrack(world, roomId, lane, changes) {
   merged.devices = changes.devices || legacyChanges(now, changes, merged, false);
   if (changes.sidechain && !changes.devices) merged.devices = legacySidechain(merged.devices, merged.sidechain, changes.sidechain);
   const next = normTrack(merged, lane);
-  const base = normTrack(null, lane);
+  const base = normCached(null, lane);
   const stored = { lane };
   for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'tension', 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
@@ -2480,31 +2626,67 @@ export function setTrack(world, roomId, lane, changes) {
 // Shifts every lane at or past `at` by `by` (+1 makes room for a track there, -1 closes the gap
 // a removed track leaves): clips, MIDI clips, track settings, and routes that name lanes.
 function shiftLanes(world, roomId, at, by) {
+  const gone = by < 0 ? at + by : null;
+  remapLanes(world, roomId, (l) => (l === gone ? null : l >= at ? l + by : l));
+}
+
+// Renumbers the tracks: `to(lane)` is each old lane's new one, or null for a track taken away
+// (its clips and slots must be gone already: what is left on it lands nowhere). Everything that
+// names a lane follows: clips, MIDI clips, track settings, routes (Audio To, sidechains, Audio
+// and MIDI From/To, on tracks, returns and the master), MIDI mappings and Session slots.
+// One pass over each list, so a 500-track song renumbers in a millisecond or two.
+function remapLanes(world, roomId, to) {
   const room = roomOf(world, roomId);
-  const move = (l) => (Number.isInteger(l) && l >= at ? l + by : l);
-  for (const i of itemsIn(world, roomId)) if (Number.isInteger(i.lane) && i.lane >= at) updateItem(world, i.id, { lane: i.lane + by });
-  const midi = Array.isArray(room.midi) ? room.midi.map((c) => (c && c.lane >= at ? { ...c, lane: c.lane + by } : c)) : room.midi;
-  const tracks = (Array.isArray(room.tracks) ? room.tracks : []).map((t) => {
-    const n = { ...t, lane: move(t.lane) };
-    if ('output' in t) n.output = move(t.output);
-    if (t.sidechain) n.sidechain = { ...t.sidechain, comp: move(t.sidechain.comp), gate: move(t.sidechain.gate) };
-    for (const k of ['compAlso', 'gateAlso']) if (Array.isArray(t.sidechain?.[k])) n.sidechain[k] = t.sidechain[k].map(move);
-    if (Number.isInteger(t.input?.from) && !isReturnLane(t.input.from)) n.input = { ...t.input, from: move(t.input.from) };
-    for (const k of ['midiFrom', 'midiTo']) if (k in t) n[k] = move(t[k]);
-    if (Array.isArray(t.devices)) n.devices = mapDevices(t.devices, (d) => (Array.isArray(d.sidechain?.from) ? { ...d, sidechain: { ...d.sidechain, from: d.sidechain.from.map(move) } } : d));
+  const move = (l) => (Number.isInteger(l) && l >= 0 && l < RETURN_LANE ? to(l) : l);
+  const moveList = (v) => v.map(move).filter((l) => l != null);
+  for (const i of itemsIn(world, roomId)) {
+    if (!Number.isInteger(i.lane)) continue;
+    const l = move(i.lane);
+    if (l != null && l !== i.lane) updateItem(world, i.id, { lane: l });
+  }
+  const midi = Array.isArray(room.midi) ? room.midi.map((c) => { const l = c ? move(c.lane) : null; return c && l != null && l !== c.lane ? { ...c, lane: l } : c; }) : room.midi;
+  // A track or return with its routes renumbered: what didn't change stays the same object
+  // (normCached knows it by that), and a track with nothing to renumber is itself.
+  const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  const routes = (t) => {
+    const n = { ...t };
+    let changed = false;
+    const set = (k, v) => { if (n[k] !== v) { n[k] = v; changed = true; } };
+    if ('output' in t) set('output', move(t.output) ?? null);
+    if (t.sidechain) {
+      const sc = { ...t.sidechain, comp: move(t.sidechain.comp) ?? null, gate: move(t.sidechain.gate) ?? null };
+      for (const k of ['compAlso', 'gateAlso']) if (Array.isArray(t.sidechain[k])) { const l = moveList(t.sidechain[k]); sc[k] = sameList(l, t.sidechain[k]) ? t.sidechain[k] : l; }
+      if (Object.keys(sc).some((k) => sc[k] !== t.sidechain[k])) set('sidechain', sc);
+    }
+    if (Number.isInteger(t.input?.from)) { const from = move(t.input.from) ?? null; if (from !== t.input.from) set('input', { ...t.input, from }); }
+    for (const k of ['midiFrom', 'midiTo']) if (k in t) set(k, move(t[k]) ?? null);
+    if (Array.isArray(t.devices) && flatDevices(t.devices).some((d) => Array.isArray(d.sidechain?.from))) {
+      set('devices', mapDevices(t.devices, (d) => (Array.isArray(d.sidechain?.from) ? { ...d, sidechain: { ...d.sidechain, from: moveList(d.sidechain.from) } } : d)));
+    }
+    if (!changed) return t;
     return n;
-  });
-  updateRoom(world, roomId, { tracks, ...(midi ? { midi } : {}) });
+  };
+  const tracks = [];
+  for (const t of Array.isArray(room.tracks) ? room.tracks : []) {
+    const lane = Number.isInteger(t?.lane) ? move(t.lane) : t?.lane;
+    if (lane == null) continue;
+    const r = routes(t);
+    tracks.push(r === t && lane === t?.lane ? t : { ...r, lane });
+  }
+  tracks.sort((x, y) => x.lane - y.lane);
+  const changes = { tracks, ...(midi ? { midi } : {}) };
+  if (Array.isArray(room.returns)) changes.returns = room.returns.map((r) => (r && typeof r === 'object' ? routes(r) : r));
+  if (room.master && typeof room.master === 'object' && Array.isArray(room.master.devices)) changes.master = routes(room.master);
+  updateRoom(world, roomId, changes);
   if (Array.isArray(room.midiMap)) {
     // Mappings follow their tracks; a removed track's go with it.
-    const gone = by < 0 ? at + by : null;
     const midiMap = midiMapOf(room).flatMap((m) => {
       const t = targetParts(m.target);
-      if (t?.lane == null || isReturnLane(t.lane)) return [m];
-      if (t.lane === gone) return [];
-      const to = move(t.lane);
+      if (t?.lane == null || isReturnLane(t.lane) || isMasterLane(t.lane)) return [m];
+      const l = move(t.lane);
+      if (l == null || l < 0 || l >= MAX_TRACKS) return [];
       const rest = m.target.split(':').slice(2).join(':');
-      return to >= 0 && to < MAX_TRACKS ? [{ ...m, target: `${m.target.split(':')[0]}:${to}:${rest}` }] : [];
+      return [{ ...m, target: `${m.target.split(':')[0]}:${l}:${rest}` }];
     });
     updateRoom(world, roomId, { midiMap });
   }
@@ -2512,13 +2694,141 @@ function shiftLanes(world, roomId, at, by) {
     const ses = sessionOf(room);
     const slots = {};
     for (const [lane, row] of Object.entries(ses.slots)) {
-      const l = Number(lane);
-      if (by < 0 && l === at + by) continue; // the lane that was taken away
-      const to = move(l);
-      if (to >= 0 && to < MAX_TRACKS) slots[to] = row;
+      const l = move(Number(lane));
+      if (l != null && l >= 0 && l < MAX_TRACKS) slots[l] = row;
     }
     updateRoom(world, roomId, { session: { ...ses, slots } });
   }
+}
+
+// ---- Inserting, moving and deleting tracks (Ctrl+T, Ctrl+Shift+Alt+T, Alt+Up/Down, Ctrl+Delete) ----
+
+// How many tracks the song has (tracksOf's count) without normalising them.
+export function trackCount(world, roomId) {
+  const room = roomOf(world, roomId);
+  if (!room) return 0;
+  let n = MIN_TRACKS;
+  for (const t of Array.isArray(room.tracks) ? room.tracks : []) if (Number.isInteger(t?.lane) && t.lane < MAX_TRACKS) n = Math.max(n, t.lane + 1);
+  for (const i of itemsIn(world, roomId)) if (i.kind === 'memo' && i.at != null) n = Math.max(n, (i.lane || 0) + 1);
+  for (const c of Array.isArray(room.midi) ? room.midi : []) if (c?.id) n = Math.max(n, clamp(Math.round(num(c.lane, 0)), 0, MAX_TRACKS - 1) + 1);
+  for (const l of sessionLanes(room)) n = Math.max(n, l + 1);
+  return Math.min(n, MAX_TRACKS);
+}
+
+// The group a new or moved track at `lane` lands in, from the track above it: a group (open)
+// takes it in; a track in a group, that group.
+function groupAbove(tracks, lane) {
+  const above = tracks[lane - 1];
+  if (!above) return null;
+  return above.group && !above.folded ? above.lane : above.output ?? null;
+}
+
+// Inserts a track at `lane` (Live's Insert Audio/MIDI Track: after the selected one), moving
+// the ones from there down. `midi`: an instrument track (the built-in synth). It joins the group
+// the track above it is in. Returns its lane, or null at MAX_TRACKS.
+// `group` (a lane, or null for none) puts it in that group instead.
+// Tracks keep their look when renumbered: a name or colour that came from the lane number
+// (Track 3, the third colour) is written down for each of `lanes` before they move.
+function keepLooks(world, roomId, lanes) {
+  const room = roomOf(world, roomId);
+  const list = Array.isArray(room.tracks) ? room.tracks.slice() : [];
+  const at = new Map(list.map((t, i) => [t?.lane, i]));
+  let changed = false;
+  for (const l of lanes) {
+    const i = at.get(l);
+    const t = i == null ? { lane: l } : list[i];
+    const name = typeof t.name === 'string' && t.name.trim() ? null : `Track ${l + 1}`;
+    const color = t.color ? null : TRACK_COLORS[l % TRACK_COLORS.length];
+    if (!name && !color) continue;
+    const kept = { ...t, ...(name ? { name } : {}), ...(color ? { color } : {}) };
+    if (i == null) list.push(kept);
+    else list[i] = kept;
+    changed = true;
+  }
+  if (changed) updateRoom(world, roomId, { tracks: list.sort((a, b) => a.lane - b.lane) });
+}
+const range = (a, b) => Array.from({ length: Math.max(0, b - a) }, (_, i) => a + i);
+
+export function insertTrack(world, roomId, lane, { midi = false, name, group: inGroup } = {}) {
+  const count = trackCount(world, roomId);
+  if (count >= MAX_TRACKS) return null;
+  const at = clamp(Math.round(num(lane, count)), 0, count);
+  const tracks = tracksOf(world, roomId);
+  const group = inGroup !== undefined ? (tracks[inGroup]?.group ? inGroup : null) : groupAbove(tracks, at);
+  keepLooks(world, roomId, range(at, count));
+  shiftLanes(world, roomId, at, 1);
+  const fresh = { name: name || (midi ? 'MIDI' : 'Audio'), ...(group != null ? { output: group >= at ? group + 1 : group } : {}) };
+  setTrack(world, roomId, at, fresh);
+  if (midi) setInstrument(world, roomId, at, 'synth');
+  return at;
+}
+
+// The lanes `lanes` stand for when moved or deleted: a group's tracks go with it (and theirs).
+export function withMembers(tracks, lanes) {
+  const out = new Set(lanes.filter((l) => tracks[l]));
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const t of tracks) if (t.output != null && out.has(t.output) && !out.has(t.lane)) { out.add(t.lane); grew = true; }
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
+// Moves tracks (with their groups' tracks) to just before the track now at `to` (past the
+// last: to the end), as a drop between two tracks does; they keep their order, and the rest
+// close up around them. Each moved
+// track that wasn't moved with its group joins the group it lands in (or leaves its group).
+// Returns the lanes they now have, or null if nothing moved.
+export function moveTracks(world, roomId, lanes, to) {
+  const tracks = tracksOf(world, roomId);
+  const picked = withMembers(tracks, lanes);
+  if (!picked.length) return null;
+  const pickedSet = new Set(picked);
+  const rest = tracks.map((t) => t.lane).filter((l) => !pickedSet.has(l));
+  // Where they go among the rest: before the first of the rest at or past `to`.
+  const before = rest.filter((l) => l < to).length;
+  const order = [...rest.slice(0, before), ...picked, ...rest.slice(before)];
+  if (order.every((l, i) => l === i)) return null;
+  const where = new Map(order.map((l, i) => [l, i]));
+  keepLooks(world, roomId, order.filter((l, i) => l !== i));
+  remapLanes(world, roomId, (l) => where.get(l) ?? l);
+  // Each moved track whose group didn't move with it joins the group where the block lands
+  // (from the track just above it, which didn't move), or none.
+  const now = tracksOf(world, roomId);
+  const into = groupAbove(now, before);
+  for (const l of picked) {
+    const t = now[where.get(l)];
+    if (t.output != null && pickedSet.has(order[t.output])) continue; // its group came along
+    if ((t.output ?? null) !== into) setTrack(world, roomId, t.lane, { output: into });
+  }
+  return picked.map((l) => where.get(l));
+}
+
+// Deletes tracks (a group with its tracks): their clips go to the bin (recordings are never
+// lost), their MIDI clips and slots go, and everything after closes up. Tracks that played into
+// a deleted group play where it played. At least MIN_TRACKS stay (as empty tracks).
+// Returns how many went, or 0.
+export function deleteTracks(world, roomId, lanes) {
+  const tracks = tracksOf(world, roomId);
+  const picked = withMembers(tracks, lanes);
+  if (!picked.length) return 0;
+  const gone = new Set(picked);
+  // Where a deleted group's outside listeners play now: the first kept track up its chain.
+  const outOf = (l) => { let g = l; while (g != null && gone.has(g)) g = tracks[g].output; return g ?? null; };
+  for (const t of tracks) if (!gone.has(t.lane) && t.output != null && gone.has(t.output)) setTrack(world, roomId, t.lane, { output: outOf(t.output) });
+  for (const i of itemsIn(world, roomId)) if (i.kind === 'memo' && i.at != null && gone.has(i.lane || 0)) removeClip(world, i.id);
+  const room = roomOf(world, roomId);
+  if (Array.isArray(room.midi)) updateRoom(world, roomId, { midi: room.midi.filter((c) => !gone.has(c?.lane)) });
+  if (room.session?.slots) {
+    const ses = sessionOf(room);
+    updateRoom(world, roomId, { session: { ...ses, slots: Object.fromEntries(Object.entries(ses.slots).filter(([l]) => !gone.has(Number(l)))) } });
+  }
+  updateRoom(world, roomId, { tracks: (roomOf(world, roomId).tracks || []).filter((t) => !gone.has(t?.lane)) });
+  const keep = tracks.map((t) => t.lane).filter((l) => !gone.has(l));
+  const where = new Map(keep.map((l, i) => [l, i]));
+  keepLooks(world, roomId, keep.filter((l) => where.get(l) !== l));
+  remapLanes(world, roomId, (l) => (gone.has(l) ? null : where.get(l) ?? l));
+  return picked.length;
 }
 
 // Puts tracks into a new group track, made just above the first of them (Ctrl+G). Returns the
@@ -2532,6 +2842,7 @@ export function groupTracks(world, roomId, lanes, name = 'Group') {
   // The new group goes where the picked tracks went (if they all went to the same place).
   const outs = new Set(picked.map((l) => before[l].output));
   const parent = outs.size === 1 ? [...outs][0] : null;
+  keepLooks(world, roomId, range(at, before.length));
   shiftLanes(world, roomId, at, 1);
   setTrack(world, roomId, at, { name, color: before[at].color, group: true, output: parent != null && parent >= at ? parent + 1 : parent });
   for (const l of picked) setTrack(world, roomId, l + 1, { output: at });
@@ -3340,6 +3651,25 @@ function withEnvelopes(e) {
   return Object.keys(out).length ? { envelopes: out } : {};
 }
 
+// Every MIDI clip as midiView shows it (tempo, groove pool), each worked out once while the
+// clip, the tempo and the pool stay as they are (a clip changed is a new object: updateMidi).
+// The views are frozen: they are shared.
+const viewKept = new WeakMap(); // saved clip → { key, view }
+export function midiViewsOf(world, roomId, tempo, pool = null) {
+  const raw = roomOf(world, roomId)?.midi;
+  if (!Array.isArray(raw)) return [];
+  const key = JSON.stringify([tempo, pool]);
+  const out = [];
+  for (const c of raw) {
+    if (!c?.id) continue;
+    const kept = viewKept.get(c);
+    if (kept?.key === key) { out.push(kept.view); continue; }
+    const view = deepFreeze(midiView(normMidi(c), tempo, pool));
+    viewKept.set(c, { key, view });
+    out.push(view);
+  }
+  return out;
+}
 export const midiClipsOf = (world, roomId) => (Array.isArray(roomOf(world, roomId)?.midi) ? roomOf(world, roomId).midi.filter((c) => c?.id).map(normMidi) : []);
 
 function midiFind(world, id) {
@@ -4393,8 +4723,14 @@ export const moveMidiFx = (world, roomId, lane, idOrKind, index) => moveDevice(w
 
 // The scale a Scale device that follows uses: the first of the track's clips that has one on.
 export function clipScaleOf(world, roomId, lane) {
-  const c = midiClipsOf(world, roomId).find((m) => m.lane === lane && m.scale?.on);
-  return c ? c.scale : null;
+  // Only the clips that have a scale are normalised (a sync asks for every track).
+  const raw = roomOf(world, roomId)?.midi;
+  for (const m of Array.isArray(raw) ? raw : []) {
+    if (!m?.id || !m.scale) continue;
+    const c = normMidi(m);
+    if (c.lane === lane && c.scale?.on) return c.scale;
+  }
+  return null;
 }
 
 // A scale's notes as a 12-bit mask (bit 0 the root).
@@ -4574,7 +4910,7 @@ export const DRUM_RETURNS = 6;
 export const MAX_VARIATIONS = 16;
 // Where the engine's lanes for racks' chains start (ripple_engine::racks::CHAIN_LANE): chain c of
 // track `lane`'s Instrument or Drum Rack plays as the instrument of lane chainLane(lane, c).
-export const CHAIN_LANE = 0x2000;
+export const CHAIN_LANE = 0x10000;
 export const CHAINS_PER_TRACK = 128;
 export const chainLane = (lane, c) => CHAIN_LANE + lane * CHAINS_PER_TRACK + c;
 const CHAIN_RACKS = ['instrumentRack', 'drumRack', 'midiRack'];

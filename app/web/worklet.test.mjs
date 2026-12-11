@@ -308,4 +308,26 @@ assert.equal(t.dropped, 0);
   assert.ok(st2[0] > 2 * 50048 && st2[0] <= 2 * 50048 + 8 * 128);
 }
 
+// Messages sent together (engine.js batches a sync's): a batch as one JSON text or as a list
+// does what they do one by one; a devices message may carry its chain as JSON text.
+{
+  const L = await import('../../core/lite.js');
+  const heard = (send) => {
+    const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 2, clipsPerTrack: 2 } });
+    const o = [[new Float32Array(128), new Float32Array(128)]];
+    q.port.onmessage({ data: { type: 'sample', ref: 1, left: new Float32Array(4800).fill(0.5), right: new Float32Array(4800).fill(0.5) } });
+    for (let i = 0; i < 4; i++) q.process([], o);
+    const sid = q.port.posted.find((m) => m.type === 'sample' && m.ref === 1).id;
+    const d = { ...L.DEVICE_KINDS.utility.settings(null), id: 'u', kind: 'utility', on: true, gain: -6 };
+    const devices = L.devicesMessage([d], new L.DeviceSlots());
+    send(q, [{ type: 'clip', track: 0, clip: 1, sample: sid, start: 0, len: 4800 }, { type: 'pan', track: 0, pan: -1 }, { type: 'play' }], devices);
+    for (let i = 0; i < 8; i++) q.process([], o);
+    return [o[0][0][5], o[0][1][5]];
+  };
+  const oneByOne = heard((q, list, devices) => { q.port.onmessage({ data: { type: 'devices', track: 0, ...devices } }); for (const m of list) q.port.onmessage({ data: m }); });
+  assert.ok(oneByOne[0] > 0.1 && oneByOne[0] < 0.45 && oneByOne[1] === 0, `the utility turns it down, panned left (${oneByOne})`);
+  assert.deepEqual(heard((q, list, devices) => { q.port.onmessage({ data: { type: 'devices', track: 0, json: JSON.stringify(devices) } }); q.port.onmessage({ data: { type: 'batch', json: JSON.stringify(list) } }); }), oneByOne, 'a JSON batch');
+  assert.deepEqual(heard((q, list, devices) => q.port.onmessage({ data: { type: 'batch', list: [{ type: 'devices', track: 0, ...devices }, ...list] } })), oneByOne, 'a list batch');
+}
+
 console.log('worklet: ok');

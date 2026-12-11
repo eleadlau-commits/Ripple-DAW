@@ -62,6 +62,7 @@ class RippleEngine extends AudioWorkletProcessor {
   message(m) {
     const w = this.w;
     switch (m.type) {
+      case 'batch': for (const x of m.json ? JSON.parse(m.json) : m.list) this.message(x); break; // engine.js send(): many at once
       case 'sample':
         this.imports.push({ ref: m.ref, left: m.left, right: m.right, at: 0, id: null });
         // Short ones at once, and everything while nothing plays (a suspended context runs no
@@ -108,7 +109,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'countin': w.rl_count_in(m.frames); break;
       case 'nudge': w.rl_nudge_phase(m.frames); break;
       case 'fx': applyTrackFx(w, m.track, m); break;
-      case 'devices': applyDevices(w, m.track, m); break;
+      case 'devices': applyDevices(w, m.track, m.json ? JSON.parse(m.json) : m); break;
       case 'returns': applyReturns(w, m.list); break;
       case 'route': applyRoute(w, m.track, m); break;
       case 'crossfader': w.rl_crossfader(m.pos); break;

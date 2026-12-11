@@ -46,6 +46,10 @@ export class EngineLink {
       this.ctx.audioWorklet.addModule(`${base}engine-worklet.js`),
     ]);
     this.wasm = wasm; // kept for offline renders (exports)
+    this.trackSentMap = new Map(); // a new engine has heard nothing yet
+    this.generation = (this.generation || 0) + 1; // what song.js synced before was for another
+    this.sendsSentMap = new Map();
+    this.devicesMemoMap = new Map();
     this.node = new AudioWorkletNode(this.ctx, 'ripple-engine', {
       numberOfInputs: 1,
       outputChannelCount: [2],
@@ -93,8 +97,39 @@ export class EngineLink {
   // The clock the playhead is smoothed with, in seconds: the audio clock.
   now() { return this.ctx?.currentTime || 0; }
 
+  // Messages go together, as soon as the page's task (and the awaits a sync makes between its
+  // tracks) is done, as one (a sync of a big song sends thousands; each postMessage costs more
+  // than the message). Order is kept: one that carries buffers goes after those waiting.
   send(m, transfer) {
-    this.node?.port.postMessage(m, transfer || []);
+    if (!this.node) return;
+    if (transfer?.length) {
+      this.flush();
+      this.node.port.postMessage(m, transfer);
+      return;
+    }
+    (this.outbox ||= []).push(m);
+    if (this.outbox.length === 1) {
+      // A task of its own (a message to ourselves), not a microtask: it comes after the
+      // microtasks a sync awaits through, without setTimeout's wait.
+      if (!this.flusher) { this.flusher = new MessageChannel(); this.flusher.port1.onmessage = () => this.flush(); }
+      this.flusher.port2.postMessage(0);
+    }
+  }
+  flush() {
+    const q = this.outbox;
+    if (!q?.length) return;
+    this.outbox = [];
+    if (q.length === 1) { this.node?.port.postMessage(q[0]); return; }
+    // Runs of plain messages as one text each (cloning thousands of small objects costs ten
+    // times more); those that carry typed arrays (text would not keep them) as they are.
+    const list = [];
+    let run = [];
+    const end = () => { if (run.length) list.push(run.length === 1 ? run[0] : { type: 'batch', json: JSON.stringify(run) }); run = []; };
+    for (const m of q) {
+      if (Object.values(m).some((v) => ArrayBuffer.isView(v) || (v && typeof v === 'object' && !Array.isArray(v) && Object.values(v).some((x) => ArrayBuffer.isView(x))))) { end(); list.push(m); } else run.push(m);
+    }
+    end();
+    this.node?.port.postMessage(list.length === 1 ? list[0] : { type: 'batch', list });
   }
 
   // The playhead in frames, smoothed between status messages using the audio clock.
@@ -164,7 +199,9 @@ export class EngineLink {
   removeMidi(track, clip) { this.send({ type: 'midiremove', track, clip }); }
   moveMidi(track, clip, start) { this.send({ type: 'midimove', track, clip, start }); }
   // param: 0 the fader, 1 pan, 2.. the sends; points: [[frame, value], ...], none to stop.
-  automation(track, param, points) { this.send({ type: 'automation', track, param, points }); }
+  // (An envelope changed: the track's own settings are sent again at the next sync, so one let
+  // go of puts the fader back where it was.)
+  automation(track, param, points) { this.trackSent.delete(track); this.sendsSent.delete(track); this.send({ type: 'automation', track, param, points }); }
   // The track's synth settings (core/lite.js synthOf), or null for an audio track, and which
   // built-in instrument plays its notes ('synth', 'sampler', 'drums').
   instrument(track, synth, kind = 'synth') {
@@ -354,18 +391,31 @@ export class EngineLink {
     this.seq = (this.seq || 0) + 1;
     this.send({ type: 'seek', frame: Math.max(0, frame), seq: this.seq });
   }
+  // A track's fader, pan, mute and solo: only what changed since last sent (a sync of a
+  // 500-track song would otherwise post 2000 messages to say nothing).
   track(lane, { gain, pan, mute, solo }) {
-    this.send({ type: 'gain', track: lane, gain });
-    this.send({ type: 'pan', track: lane, pan });
-    this.send({ type: 'mute', track: lane, on: mute });
-    this.send({ type: 'solo', track: lane, on: solo });
+    const was = this.ready() ? this.trackSent.get(lane) : null;
+    if (was?.gain !== gain) this.send({ type: 'gain', track: lane, gain });
+    if (was?.pan !== pan) this.send({ type: 'pan', track: lane, pan });
+    if (was?.mute !== mute) this.send({ type: 'mute', track: lane, on: mute });
+    if (was?.solo !== solo) this.send({ type: 'solo', track: lane, on: solo });
+    if (this.ready()) this.trackSent.set(lane, { gain, pan, mute, solo });
   }
+  // Whether what is sent reaches an engine (the worklet once made; the desktop app's always).
+  ready() { return !!this.node; }
+  get trackSent() { return (this.trackSentMap ||= new Map()); }
+  get sendsSent() { return (this.sendsSentMap ||= new Map()); }
+  get devicesMemo() { return (this.devicesMemoMap ||= new Map()); }
   // A track's sends and devices (devices[], as the free chain: core/lite.js devicesMessage);
   // a return's (lane RETURN_LANE + r) the same. t.devCtx: { clipScale, automated } where the
   // page worked them out (song.js withMidiFx).
   fx(lane, t) {
     const { sends, sendsPre } = t;
-    if (sends || sendsPre) this.send({ type: 'fx', track: lane, sends, sendsPre });
+    if (sends || sendsPre) {
+      const key = JSON.stringify([sends, sendsPre]);
+      if (!this.ready() || this.sendsSent.get(lane) !== key) this.send({ type: 'fx', track: lane, sends, sendsPre });
+      if (this.ready()) this.sendsSent.set(lane, key);
+    }
     if (t.devices) this.devices(lane, t.devices, t.devCtx);
   }
   // The engine slots of an owner's devices (kept per device while it lives).
@@ -376,14 +426,23 @@ export class EngineLink {
     return s;
   }
   // An owner's free device chain, sent when it changed.
+  // The same devices (the same list: a track's normalised devices are kept while it is
+  // unchanged, core/lite.js tracksOf) with the same context aren't worked out again.
   devices(lane, devices, ctx = {}) {
+    const sig = `${JSON.stringify(ctx.clipScale ?? null)}|${[...(ctx.automated || [])].map(([id, f]) => `${id}:${[...f].join(',')}`).join(';')}`;
+    const memo = this.devicesMemo.get(lane);
+    if (memo && memo.devices === devices && memo.sig === sig) return;
+    if (this.ready()) this.devicesMemo.set(lane, { devices, sig });
     const m = devicesMessage(devices, this.slotsOf(lane), ctx);
     const key = JSON.stringify(m);
     this.devicesKey ||= new Map();
     if (this.devicesKey.get(lane) === key) return;
     this.devicesKey.set(lane, key);
-    this.send({ type: 'devices', track: lane, ...m });
+    this.sendDevices(lane, m, key);
   }
+  // As its text (made above to compare anyway): a string crosses to the worklet far cheaper
+  // than the same nested arrays do, and a renumbering sync sends hundreds.
+  sendDevices(lane, m, json) { this.send({ type: 'devices', track: lane, json }); }
   // Empties every chain sent so far (another song is opening).
   clearDevices() {
     for (const lane of [...(this.devicesKey?.keys() || [])]) this.devices(lane, []);

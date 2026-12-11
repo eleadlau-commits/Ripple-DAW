@@ -7,6 +7,7 @@
 // so nothing is laid out again while it plays.
 
 import { knob, knobHook, dbText, panText } from './knob.js';
+import { fillChoices } from './lazyselect.js';
 import { faderPos, faderDb, meterPos } from './fader.js';
 import * as L from '../../../core/lite.js';
 import { monitorSwitch, canMonitor } from './monitor.js';
@@ -24,7 +25,7 @@ function h(tag, cls, text) {
 function ioSelect(choices, value, onChange, title) {
   const sel = h('select');
   const key = JSON.stringify(value ?? null);
-  choices.forEach(([v, text], i) => { const op = new Option(text, String(i)); op.selected = JSON.stringify(v ?? null) === key; sel.append(op); });
+  fillChoices(sel, choices, (v) => JSON.stringify(v ?? null) === key);
   sel.onpointerdown = stop;
   sel.onkeydown = stop;
   sel.onchange = () => { onChange(choices[Number(sel.value)][0]); sel.blur(); };
@@ -108,6 +109,9 @@ export function cueOut(storage = globalThis.localStorage) {
 function setCueOut(k, storage = globalThis.localStorage) {
   try { storage?.setItem?.(CUE_KEY, String(L.extOutOf(k))); } catch { /* private mode */ }
 }
+// Strips made at once; past these, as they scroll into view.
+const LAZY_STRIPS = 24;
+
 // An Out choice's interface pair ('ext:2' → 2), or 0.
 const extOf = (v) => (typeof v === 'string' && v.startsWith('ext:') ? L.extOutOf(Number(v.slice(4))) : 0);
 
@@ -118,6 +122,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
   // The interface's pairs past 1/2 as Out choices (the desktop app with more than two outputs).
   const extChoices = () => (engine.native ? Array.from({ length: L.extPairsOf(engine.outputs?.()) }, (_, i) => [`ext:${i + 1}`, L.extOutName(i + 1)]) : []);
   let built = false;
+  let lazy = null; // fills blank strips as they scroll near
   // What the frame moves: per strip { bars, place, vol, lane, auto, peak() } and the selection.
   let strips = [];
   let selKey = '';
@@ -153,7 +158,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     outRow.append(h('small', null, 'Out'));
     if (o.outputs?.length > 1 || (o.outputs && o.output != null)) {
       const sel = h('select');
-      o.outputs.forEach(([v, text], i) => { const op = new Option(text, String(i)); op.selected = v === o.output; sel.append(op); });
+      fillChoices(sel, o.outputs, (v) => v === o.output);
       sel.onpointerdown = stop;
       sel.onkeydown = stop;
       sel.onchange = () => { o.setOutput(o.outputs[Number(sel.value)][0]); sel.blur(); };
@@ -296,12 +301,13 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
   }
 
   function trackStrip(t, returns, hidden) {
-    const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && L.canRoute(ui.tracks, t.lane, { output: g.lane }));
+    const reach = L.routeReach(ui.tracks); // every choice from one walk of the routes
+    const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && reach.fits(t.lane, 'output', g.lane));
     const others = ui.tracks.filter((x) => x.lane !== t.lane);
     const name = (x) => `${x.lane + 1} ${x.name}`;
-    const audioFroms = [[null, 'Audio in'], ...others.filter((x) => L.canRoute(ui.tracks, t.lane, { input: { from: x.lane } })).map((x) => [x.lane, name(x)]), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling']];
-    const midiFroms = [[null, 'All ins'], ...others.filter((x) => x.instrument && L.canRoute(ui.tracks, t.lane, { midiFrom: x.lane })).map((x) => [x.lane, name(x)])];
-    const midiTos = [[null, 'Own instrument'], ...others.filter((x) => x.instrument && L.canRoute(ui.tracks, t.lane, { midiTo: x.lane })).map((x) => [x.lane, name(x)])];
+    const audioFroms = [[null, 'Audio in'], ...others.filter((x) => reach.fits(t.lane, 'input', x.lane)).map((x) => [x.lane, name(x)]), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling']];
+    const midiFroms = [[null, 'All ins'], ...others.filter((x) => x.instrument && reach.fits(t.lane, 'midiFrom', x.lane)).map((x) => [x.lane, name(x)])];
+    const midiTos = [[null, 'Own instrument'], ...others.filter((x) => x.instrument && reach.fits(t.lane, 'midiTo', x.lane)).map((x) => [x.lane, name(x)])];
     const set = (label, c) => change(label, (w, r) => L.setTrack(w, r, t.lane, c));
     const s = strip(t.group ? 'group' : 'track', {
       name: t.name, color: t.color, lane: t.lane, number: t.lane + 1,
@@ -384,7 +390,25 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     travel = Math.max(110, Math.min(420, root.clientHeight - 300 - returns.length * 22));
     const hidden = L.hiddenLanes(ui.tracks);
     const lane = h('div', 'mix-tracks');
-    for (const t of ui.tracks) lane.append(trackStrip(t, returns, hidden));
+    // Past a screenful, each track's strip is a blank of its width until it scrolls near (a
+    // 500-track mixer builds what shows).
+    lazy?.disconnect();
+    lazy = ui.tracks.length > LAZY_STRIPS && typeof IntersectionObserver !== 'undefined' ? new IntersectionObserver((seen) => {
+      for (const e of seen) {
+        if (!e.isIntersecting || !e.target.isConnected) continue;
+        lazy.unobserve(e.target);
+        const t = ui.tracks[Number(e.target.dataset.lane)];
+        if (t) { e.target.replaceWith(trackStrip(t, returns, hidden)); selKey = ''; } // the frame marks the selection on it
+      }
+    }, { root, rootMargin: '0px 600px' }) : null;
+    for (const t of ui.tracks) {
+      if (!lazy || t.lane < LAZY_STRIPS) { lane.append(trackStrip(t, returns, hidden)); continue; }
+      const blank = h('div', `strip blank${t.group ? ' group' : ''}`);
+      blank.dataset.lane = t.lane;
+      if (hidden.has(t.lane)) blank.hidden = true;
+      lane.append(blank);
+      lazy.observe(blank);
+    }
     const rets = h('div', 'mix-returns');
     for (const r of returns) rets.append(returnStrip(r, returns));
     if (returns.length < L.MAX_RETURNS) {

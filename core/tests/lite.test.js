@@ -44,7 +44,7 @@ test('track settings store only what differs from the defaults', () => {
   assert.deepEqual(room.tracks, [{ lane: 2, name: 'Bass', mute: true }]);
   L.setTrack(w, room.id, 2, { name: '', mute: false });
   assert.deepEqual(room.tracks, [], 'back to defaults: nothing stored');
-  assert.equal(L.setTrack(w, room.id, 99, { mute: true }), null);
+  assert.equal(L.setTrack(w, room.id, L.MAX_TRACKS, { mute: true }), null);
 });
 
 test('mute and solo decide which tracks sound', () => {
@@ -314,11 +314,11 @@ test('nothing lands on a group track: new, copied, imported or from the bin', ()
   assert.equal(M.itemOf(w, a.id).lane, 2);
 });
 
-test('grouping at 64 tracks is refused rather than losing the last track', () => {
+test('grouping at MAX_TRACKS tracks is refused rather than losing the last track', () => {
   const { w, room } = song();
-  L.setTrack(w, room.id, 63, { name: 'Last' });
+  L.setTrack(w, room.id, L.MAX_TRACKS - 1, { name: 'Last' });
   assert.equal(L.groupTracks(w, room.id, [5]), null);
-  assert.equal(L.tracksOf(w, room.id)[63].name, 'Last');
+  assert.equal(L.tracksOf(w, room.id)[L.MAX_TRACKS - 1].name, 'Last');
 });
 
 test('only the sidechain that makes a loop is let go', () => {
@@ -831,7 +831,7 @@ test('mapping targets are named, read and set', () => {
   assert.equal(L.targetName(`track:${L.RETURN_LANE + 1}:gain`, r), 'Return B: Volume');
   assert.equal(L.targetKind('track:1:mute'), 'button');
   assert.equal(L.targetKind('track:1:plug:0:12'), 'continuous');
-  assert.equal(L.targetKind('track:99:gain'), null);
+  assert.equal(L.targetKind(`track:${L.MAX_TRACKS}:gain`), null);
   assert.equal(L.messageName({ type: 'cc', number: 7, channel: 0 }), 'CC 7 · Ch 1');
   assert.equal(L.messageName({ type: 'note', number: 60, channel: -1 }), 'Note C4');
   assert.ok(L.mapHears({ type: 'cc', number: 7, channel: -1 }, 'cc', 5, 7));

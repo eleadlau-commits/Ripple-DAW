@@ -42,9 +42,9 @@ pub const EVENTS: usize = 1024;
 /// Where rack chains' lanes start: a command for a built-in instrument naming
 /// `CHAIN_LANE + track * CHAINS + chain` sets the instrument of chain `chain` of that track's
 /// Instrument or Drum Rack (`RETURN_LANE` for returns is below it, the master above).
-pub const CHAIN_LANE: usize = 0x2000;
+pub const CHAIN_LANE: usize = 0x10000;
 /// Tracks whose chains have lanes.
-pub const CHAIN_TRACKS: usize = 96;
+pub const CHAIN_TRACKS: usize = 512;
 /// A [`ChainSpec::play`] that plays the note as it came.
 pub const PLAY_AS_IS: u8 = 255;
 
@@ -1031,7 +1031,9 @@ mod tests {
     fn chain_lanes_round_trip() {
         assert_eq!(chain_of(chain_lane(3, 17)), Some((3, 17)));
         assert_eq!(chain_of(0x1000), None);
-        assert_eq!(chain_of(0xffff), None);
+        assert_eq!(chain_of(0xffff), None, "the master is not a chain");
+        assert_eq!(chain_of(chain_lane(511, 127)), Some((511, 127)));
+        assert_eq!(chain_of(chain_lane(512, 0)), None);
         assert_eq!(chain_of(5), None);
     }
 

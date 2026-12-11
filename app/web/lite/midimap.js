@@ -18,6 +18,7 @@
 // app's (`control`, app.js).
 
 import * as L from '../../../core/lite.js';
+import { eachDoc, queryAll } from './docs.js';
 
 const GLIDE_S = 0.02; // the glide's time constant
 const SETTLE_MS = 500; // a controller resting this long has made its undo step
@@ -149,7 +150,7 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
   function decorate() {
     const by = new Map();
     for (const m of maps()) by.set(m.target, [...(by.get(m.target) || []), L.messageName(m)]);
-    for (const e of document.querySelectorAll('[data-map]')) {
+    for (const e of queryAll('[data-map]')) {
       const names = by.get(e.dataset.map);
       if (names) e.dataset.mapped = names.join(', ');
       else delete e.dataset.mapped;
@@ -165,13 +166,16 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
     if (t) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); }
     return t;
   };
-  document.addEventListener('pointerdown', (e) => {
-    if (!st.on) return;
-    const t = swallow(e);
-    if (t) select(t.dataset.map);
-    else if (!root.contains(e.target) && !e.target.closest?.('#midimap-btn')) select(null);
-  }, true);
-  for (const type of ['click', 'dblclick', 'contextmenu', 'pointerup']) document.addEventListener(type, swallow, true);
+  // (In every window: a panel in its own window maps as here, docs.js.)
+  eachDoc((doc) => {
+    doc.addEventListener('pointerdown', (e) => {
+      if (!st.on) return;
+      const t = swallow(e);
+      if (t) select(t.dataset.map);
+      else if (!root.contains(e.target) && !e.target.closest?.('#midimap-btn')) select(null);
+    }, true);
+    for (const type of ['click', 'dblclick', 'contextmenu', 'pointerup']) doc.addEventListener(type, swallow, true);
+  });
 
   // While the mode is on, controls drawn again (a panel opening, a song change) are marked too.
   let pending = false;
@@ -273,6 +277,7 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
     handle,
     key,
     refresh,
+    decorate: () => { if (st.on) decorate(); },
     control, // how controls are read and moved (the surfaces' encoders move devices with it)
     setOn,
     toggle: () => setOn(!st.on),

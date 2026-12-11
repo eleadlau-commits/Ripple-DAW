@@ -1037,7 +1037,7 @@ const shot = process.argv[3];
       document.querySelector('#devices .pad[data-note="36"]').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
     });
     // The pad's chain plays its Drum Sampler on the chain's engine lane (racks::chain_lane).
-    await page.waitForFunction(() => ripple.song.tracks()[5].drums.pads[0].media && ripple.engine.sampled?.get(`pad${0x2000 + 5 * 128}:0`)?.sample >= 0, null, { timeout: 10000 });
+    await page.waitForFunction(() => ripple.song.tracks()[5].drums.pads[0].media && ripple.engine.sampled?.get(`pad${ripple.L.CHAIN_LANE + 5 * 128}:0`)?.sample >= 0, null, { timeout: 10000 });
     assert.equal(await page.evaluate(() => ripple.song.tracks()[5].drums.pads[0].name), 'Kick');
     await page.waitForSelector('#devices .pad[data-note="36"].full');
     await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
@@ -1325,7 +1325,7 @@ const shot = process.argv[3];
     await page.click('#devices .zone-tools [data-zone-rack]');
     await page.waitForFunction(() => ripple.song.tracks()[5].instrumentKind === 'drums');
     assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[5].drums.pads.slice(0, 5).map((p) => !!p.media)), [true, true, true, true, false]);
-    await page.waitForFunction(() => ripple.engine.sampled?.get(`pad${0x2000 + 5 * 128 + 3}:0`)?.sample >= 0, null, { timeout: 5000 });
+    await page.waitForFunction(() => ripple.engine.sampled?.get(`pad${ripple.L.CHAIN_LANE + 5 * 128 + 3}:0`)?.sample >= 0, null, { timeout: 5000 });
     await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 38, 0.9); });
     await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.05, null, { timeout: 5000 });
     await page.evaluate(() => ripple.engine.audition(5, 38, 0));
@@ -1399,7 +1399,7 @@ const shot = process.argv[3];
       const L = await import('/core/lite.js');
       await ripple.song.change('Hit', (w, r) => L.addMidiClip(w, r, { lane: 5, at: 0, len: 1, notes: [{ p: 36, t: 0, d: 0.5, v: 110 }] }));
     });
-    await page.waitForFunction(() => ripple.engine.sampled?.get(`pad${0x2000 + 5 * 128}:0`)?.sample >= 0, null, { timeout: 10000 });
+    await page.waitForFunction(() => ripple.engine.sampled?.get(`pad${ripple.L.CHAIN_LANE + 5 * 128}:0`)?.sample >= 0, null, { timeout: 10000 });
     const dryTail = await rackLoud(48000, 72000);
     await page.click('#devices .drum-pad-chain .add-device-btn');
     await page.click('#devices .drum-pad-chain .add-device-menu [data-add="reverb"]');
@@ -3259,6 +3259,200 @@ const shot = process.argv[3];
       assert.equal(await q.evaluate(() => ripple.song.snapshot()), before, 'all undone');
       assert.equal(await q.evaluate(() => ripple.song.undos.length), undos);
       await sctx.close();
+    }
+
+    // Shortcuts, the command palette, track insert / move / delete, the big-set speed gate and
+    // panels in their own windows.
+    {
+      const kctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+      let q = await kctx.newPage();
+      const watch = (p, tag) => {
+        p.on('pageerror', (e) => errors.push(`${tag}: ${e.message}`));
+        p.on('console', (x) => { if (x.type() === 'error' && !/GL Driver/.test(x.text())) errors.push(`${tag}: ${x.text()}`); });
+      };
+      watch(q, 'keys');
+      await kctx.addInitScript(() => {
+        const access = { inputs: new Map(), outputs: new Map(), onstatechange: null };
+        Object.defineProperty(navigator, 'requestMIDIAccess', { value: async () => access, configurable: true });
+      });
+      const open = async () => {
+        await q.goto(`${url}?demo`);
+        await q.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
+      };
+      await open();
+
+      // The palette: Ctrl+Shift+P and Ctrl+K open it; a fuzzy query finds a command and shows its
+      // key; a command run from it comes first next time.
+      await q.keyboard.press('Control+Shift+P');
+      assert.ok(await q.evaluate(() => !document.getElementById('palette').hidden), 'Ctrl+Shift+P opens the palette');
+      await q.keyboard.type('mtrnm');
+      assert.equal(await q.evaluate(() => document.querySelector('#palette-list li').dataset.id), 'metronome', 'fuzzy: "mtrnm" finds the metronome');
+      assert.equal(await q.evaluate(() => document.querySelector('#palette-list li kbd').textContent), 'C', 'with its key');
+      assert.ok(await q.evaluate(() => document.querySelectorAll('#palette-list li:first-child b').length > 0), 'the matched letters marked');
+      const met0 = await q.evaluate(() => ripple.ui.metronome);
+      await q.keyboard.press('Enter');
+      assert.equal(await q.evaluate(() => ripple.ui.metronome), !met0, 'Enter runs it');
+      assert.ok(await q.evaluate(() => document.getElementById('palette').hidden));
+      await q.keyboard.press('Control+K');
+      assert.ok(await q.evaluate(() => !document.getElementById('palette').hidden), 'Ctrl+K opens it too');
+      assert.deepEqual(await q.evaluate(() => { const li = document.querySelector('#palette-list li'); return [li.dataset.id, li.classList.contains('recent')]; }), ['metronome', true], 'the recent command first');
+      assert.ok(await q.evaluate(() => document.querySelectorAll('#palette-list li').length > 150), 'every command listed');
+      await q.keyboard.press('Escape');
+      await q.evaluate(() => ripple.commands.run('metronome'));
+
+      // The shortcut editor: every command listed; a key already in use warns, and "Give it to
+      // ... only" moves it; the change survives a reload; Reset puts it back; import and export.
+      await q.keyboard.press('Control+Comma');
+      await q.waitForSelector('#keys-box:not([hidden])', { timeout: 3000 });
+      const listed = await q.evaluate(() => [document.querySelectorAll('#keys-list li').length, new Set(ripple.commands.list.map((c) => c.id)).size]);
+      assert.equal(listed[0], listed[1], `every command in the editor (${listed})`);
+      await q.fill('#keys-search', 'metronome');
+      await q.click('#keys-list li[data-id="metronome"] .keys-add');
+      await q.keyboard.press('Control+k');
+      await q.waitForSelector('#keys-box .keys-warn:not([hidden]) .keys-take', { timeout: 3000 });
+      assert.match(await q.textContent('#keys-box .keys-warn'), /already on: Show all commands/);
+      await q.click('#keys-box .keys-take');
+      assert.deepEqual(await q.evaluate(() => [ripple.commands.get('metronome').keys, ripple.commands.get('palette').keys]), [['C', 'Ctrl+K'], ['Ctrl+Shift+P']]);
+      // Keep both: a second key on another command.
+      await q.fill('#keys-search', 'loop');
+      const loopId = await q.evaluate(() => document.querySelector('#keys-list li').dataset.id);
+      await q.click(`#keys-list li[data-id="${loopId}"] .keys-add`);
+      await q.keyboard.press('Control+Shift+P');
+      await q.click('#keys-box .keys-both');
+      assert.ok(await q.evaluate((id) => ripple.commands.get(id).keys.includes('Ctrl+Shift+P') && ripple.commands.get('palette').keys.includes('Ctrl+Shift+P'), loopId), 'both keep it');
+      await q.click(`#keys-list li[data-id="${loopId}"] .keys-reset`);
+      assert.ok(await q.evaluate((id) => !ripple.commands.get(id).keys.includes('Ctrl+Shift+P'), loopId), 'Reset puts one back');
+      await q.click('#keys-box .keys-close');
+      await q.keyboard.press('Control+K');
+      assert.ok(await q.evaluate(() => document.getElementById('palette').hidden), 'Ctrl+K no longer opens the palette');
+      assert.equal(await q.evaluate(() => ripple.ui.metronome), !met0, 'it runs the metronome');
+      await q.keyboard.press('Control+K');
+      // Saved on this computer: a reload keeps it, and the button shows the palette's new key.
+      await open();
+      assert.deepEqual(await q.evaluate(() => ripple.commands.get('palette').keys), ['Ctrl+Shift+P'], 'kept across a reload');
+      assert.equal(await q.textContent('#palette-btn'), 'Ctrl+Shift+P');
+      const exported = await q.evaluate(async () => (await import('./lite/keymap.js')).exportKeys((await import('./lite/keymap.js')).overridesOf(ripple.commands.list)));
+      assert.deepEqual(JSON.parse(exported).bindings, { metronome: ['C', 'Ctrl+K'], palette: ['Ctrl+Shift+P'] });
+      await q.evaluate(() => ripple.commands.run('keys'));
+      await q.click('#keys-box .keys-reset-all');
+      assert.deepEqual(await q.evaluate(() => [ripple.commands.get('metronome').keys, ripple.commands.get('palette').keys]), [['C'], ['Ctrl+K', 'Ctrl+Shift+P']], 'Reset all');
+      assert.ok(await q.evaluate((t) => ripple.keysEditor.importText(t), exported), 'import');
+      assert.deepEqual(await q.evaluate(() => ripple.commands.get('palette').keys), ['Ctrl+Shift+P'], 'imported');
+      assert.ok(!(await q.evaluate(() => ripple.keysEditor.importText('{"nope":1}'))), 'a file that is not shortcuts is refused');
+      await q.click('#keys-box .keys-reset-all');
+      await q.keyboard.press('Escape');
+      assert.ok(await q.evaluate(() => document.getElementById('keys-box').hidden));
+
+      // Insert, move and delete tracks: Ctrl+T after the selected one (the clips below move
+      // down), a head dragged to another place, Ctrl+Alt+Up, Ctrl+Delete (clips to the bin).
+      const lanesOf = () => q.evaluate(() => Object.fromEntries(ripple.song.clips().map((c) => [c.name, c.lane])));
+      const n0 = await q.evaluate(() => ripple.song.tracks().length);
+      await q.evaluate(() => { ripple.ui.lane = 0; ripple.ui.lanes = new Set([0]); });
+      await q.keyboard.press('Control+t');
+      await q.waitForFunction((n) => ripple.song.tracks().length === n + 1, n0, { timeout: 3000 });
+      assert.deepEqual(await lanesOf(), { Kick: 0, Bass: 2, Pad: 3 }, 'a track after the Kick');
+      assert.equal(await q.evaluate(() => ripple.song.tracks()[1].name), 'Audio');
+      await q.waitForSelector('.head[data-lane="1"]');
+      // Drag the Kick's head below the Bass.
+      const hd = await q.evaluate(() => { const r = (l) => document.querySelector(`.head[data-lane="${l}"]`).getBoundingClientRect(); return [r(0), r(3)].map((b) => ({ x: b.left + 6, y: b.top + 4 })); });
+      await q.mouse.move(hd[0].x, hd[0].y);
+      await q.mouse.down();
+      await q.mouse.move(hd[1].x, hd[1].y + 2, { steps: 8 });
+      assert.ok(await q.evaluate(() => document.body.classList.contains('moving-track') && !!document.querySelector('.head-drop')), 'a line shows where it goes');
+      await q.mouse.up();
+      await q.waitForFunction(() => ripple.song.clips().find((c) => c.name === 'Kick').lane === 2, null, { timeout: 3000 });
+      assert.deepEqual(await lanesOf(), { Kick: 2, Bass: 1, Pad: 3 }, 'the Kick dragged below the Bass');
+      await q.evaluate(() => { ripple.ui.lane = 2; ripple.ui.lanes = new Set([2]); });
+      await q.keyboard.press('Control+Alt+ArrowUp');
+      assert.deepEqual(await lanesOf(), { Kick: 1, Bass: 2, Pad: 3 }, 'Ctrl+Alt+Up');
+      await q.evaluate(() => { ripple.ui.lane = 0; ripple.ui.lanes = new Set([0]); });
+      const bin0 = await q.evaluate(() => ripple.song.bin().length);
+      await q.keyboard.press('Control+Delete');
+      assert.deepEqual(await lanesOf(), { Kick: 0, Bass: 1, Pad: 2 }, 'the empty track deleted');
+      assert.equal(await q.evaluate(() => ripple.song.tracks().length), n0);
+      await q.evaluate(() => { ripple.ui.lane = 0; ripple.ui.lanes = new Set([0]); });
+      await q.keyboard.press('Control+Delete');
+      assert.deepEqual(await lanesOf(), { Bass: 0, Pad: 1 }, 'the Kick\'s track deleted');
+      assert.equal(await q.evaluate(() => ripple.song.bin().length), bin0 + 1, 'its recording in the bin');
+      for (let i = 0; i < 5; i++) await q.evaluate(() => ripple.song.undo());
+      assert.deepEqual(await lanesOf(), { Kick: 0, Bass: 1, Pad: 2 }, 'undone');
+
+      // Panels in their own windows: the mixer opens in a popup and works there (a mute, Ctrl+Z
+      // in it); closing the window puts it back. The devices and the browser too.
+      {
+        const pop = kctx.waitForEvent('page');
+        await q.keyboard.press('Control+Alt+Shift+M');
+        const w = await pop;
+        watch(w, 'mixer window');
+        await w.waitForSelector('#mixer .strip.track', { timeout: 5000 });
+        assert.ok(await q.evaluate(() => !document.getElementById('mixer') && document.body.classList.contains('mixer-detached')), 'the mixer left the main window');
+        await w.click('#mixer .strip.track >> nth=1 >> .mute');
+        await q.waitForFunction(() => ripple.song.tracks()[1].mute, null, { timeout: 3000 });
+        await w.keyboard.press('Control+z');
+        await q.waitForFunction(() => !ripple.song.tracks()[1].mute, null, { timeout: 3000 });
+        await w.close();
+        await q.waitForFunction(() => !!document.getElementById('mixer') && !document.body.classList.contains('mixer-detached'), null, { timeout: 3000 });
+        for (const [k, name, sel] of [['D', 'devices', '#devices'], ['B', 'browser', '#browser']]) {
+          const p2 = kctx.waitForEvent('page');
+          await q.keyboard.press(`Control+Alt+Shift+${k}`);
+          const w2 = await p2;
+          watch(w2, `${name} window`);
+          await w2.waitForSelector(`body.${name}-window > ${sel}`, { timeout: 5000 });
+          assert.ok(await w2.evaluate((s) => document.querySelector(s).getBoundingClientRect().width > 300, sel), `the ${name} fill their window`);
+          await q.keyboard.press(`Control+Alt+Shift+${k}`);
+          await q.waitForFunction(([n, s]) => !!document.querySelector(s) && !document.body.classList.contains(`${n}-detached`), [name, sel], { timeout: 3000 });
+        }
+      }
+
+      // Big-set speed: in a 500-track song, inserting a track, moving one, grouping 10 and
+      // changing a routing each take under 50 ms (the change and the next frame's work; the
+      // median of 5).
+      await q.evaluate(async () => {
+        const { song, L } = ripple;
+        await song.change('Big set', (w, r) => {
+          for (let l = 0; l < 500; l++) {
+            L.setTrack(w, r, l, { name: `T${l}`, ...(l % 2 ? { instrument: L.synthOf(null) } : {}) });
+            if (l % 2) L.addMidiClip(w, r, { lane: l, at: l % 8, len: 2, notes: [{ p: 60, t: 0, d: 1, v: 100 }] });
+          }
+        });
+        await new Promise((r) => setTimeout(r, 500));
+      });
+      assert.equal(await q.evaluate(() => ripple.song.tracks().length), 500);
+      // The median of 7 (after one to warm up). The machine running this is shared: a median
+      // over the limit is measured again (up to three times) before it counts, and every try
+      // is printed.
+      const timedOnce = (fn) => q.evaluate(async (fn) => {
+        const f = new Function('ripple', `return (${fn})(ripple)`);
+        const runs = [];
+        for (let i = 0; i < 8; i++) {
+          const t = performance.now();
+          await f(ripple);
+          const a = performance.now() - t;
+          const frame = await new Promise((r) => requestAnimationFrame(() => { const s = performance.now(); const ch = new MessageChannel(); ch.port1.onmessage = () => r(performance.now() - s); ch.port2.postMessage(0); }));
+          if (i) runs.push(a + frame); // the first warms up
+          await ripple.song.undo();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        }
+        return runs.sort((x, y) => x - y)[3];
+      }, fn.toString());
+      const timed = async (fn) => {
+        const tries = [];
+        while (tries.length < 3 && !(tries.at(-1) < 50)) tries.push(await timedOnce(fn));
+        return tries;
+      };
+      // The song's own page stands still meanwhile (another context plays nothing over it).
+      const mainPlayed = await page.evaluate(() => { const p = !!ripple.ui.playing; if (p) ripple.commands.run('play'); return p; });
+      const tries = {
+        insert: await timed((r) => { r.ui.lane = 3; r.ui.lanes = new Set([3]); return r.commands.get('insert-track').run(); }),
+        move: await timed((r) => r.tracks.moveTo([2], 20)),
+        group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.change('Group', (w, room) => r.L.groupTracks(w, room, [...r.ui.lanes])); }),
+        route: await timed((r) => r.song.change('Output', (w, room) => r.L.setTrack(w, room, 5, { output: 1 }))),
+      };
+      console.log(`  500 tracks (ms, median of 7${Object.values(tries).some((t) => t.length > 1) ? '; tries' : ''}): ${Object.entries(tries).map(([k, v]) => `${k} ${v.map((x) => x.toFixed(1)).join(' / ')}`).join(', ')}`);
+      for (const [k, v] of Object.entries(tries)) assert.ok(v.at(-1) < 50, `${k} in a 500-track song took ${v.map((x) => x.toFixed(1)).join(', ')} ms`);
+      assert.ok(await q.evaluate(() => !ripple.song.tracks()[10].group && ripple.song.tracks().length === 500), 'every timed change undone');
+      await kctx.close();
+      if (mainPlayed) await page.evaluate(() => ripple.commands.run('play'));
     }
 
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),

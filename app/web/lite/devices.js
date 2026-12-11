@@ -5,6 +5,8 @@
 // one undo step. Shift+Tab shows or hides the panel.
 
 import { knob, dbText, panText } from './knob.js';
+import { eachDoc } from './docs.js';
+import { fillChoices } from './lazyselect.js';
 import { eqDb, freqAt, xOfFreq, filterDb, lfoAt, bandsAt } from './eqcurve.js';
 import * as L from '../../../core/lite.js';
 import * as DS from '../../../core/drumsynth.js';
@@ -352,7 +354,8 @@ export function createDevices({ root, song, engine, change, ui }) {
       out.push(name);
     }
     // Where its sound goes: the master, or a group (one that wouldn't make a loop).
-    const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && L.canRoute(ui.tracks, t.lane, { output: g.lane }));
+    const reach = L.routeReach(ui.tracks);
+    const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && reach.fits(t.lane, 'output', g.lane));
     if (t.ret) { /* a return goes to the master */ } else if (groups.length || t.output != null) {
       const to = routeSelect('Audio to', [[null, 'Master'], ...groups.map((g) => [g.lane, g.name])], t.output,
         (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, { output: v })));
@@ -457,7 +460,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const box = h('label', 'param route');
     box.append(h('small', null, label));
     const sel = h('select');
-    choices.forEach(([v, text], i) => { const o = new Option(text, String(i)); o.selected = v === value; sel.append(o); });
+    fillChoices(sel, choices, (v) => v === value);
     sel.onpointerdown = (e) => e.stopPropagation();
     sel.onkeydown = (e) => e.stopPropagation();
     sel.onchange = () => { onChange(choices[Number(sel.value)][0]); sel.blur(); };
@@ -471,13 +474,15 @@ export function createDevices({ root, song, engine, change, ui }) {
   // carrier (`carrier`: the first select's name and its empty choice).
   function sidechainSelect(t, d, carrier = false) {
     const sc = d.sidechain || { from: [], pre: false };
-    const withFrom = (from) => L.mapDevices(t.devices, (x) => (x.id === d.id ? { ...x, sidechain: { ...sc, from } } : x));
     const set = (from) => change('Sidechain', (w, r) => L.setDevice(w, r, t.lane, d.id, { sidechain: { ...sc, from } }));
     const wrap = h('div', 'sc-sources' + (carrier ? ' carrier-track' : ''));
     const n = Math.min(sc.from.length + 1, L.KEY_SOURCES);
     for (let i = 0; i < n; i++) {
       const others = sc.from.filter((_, j) => j !== i);
-      const fits = (lane) => L.canRoute(ui.tracks, t.lane, { devices: withFrom([...others.slice(0, i), lane, ...others.slice(i)]) });
+      // One walk of the routes answers every choice (L.routeReach): a source loops when this
+      // track already plays into it.
+      const reach = L.routeReach(ui.tracks);
+      const fits = (lane) => reach.fits(t.lane, 'sidechain', lane);
       const choices = [[null, i === 0 && !carrier ? 'Itself' : 'None'], ...ui.tracks.filter((x) => x.lane !== t.lane && !others.includes(x.lane) && fits(x.lane)).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
       const box = routeSelect(i > 0 ? 'And' : carrier ? 'Carrier track' : 'Sidechain', choices, sc.from[i] ?? null, (v) => set(v == null ? others : [...others.slice(0, i), v, ...others.slice(i)]));
       box.title = i > 0 ? 'Another track it listens to, summed with the others'
@@ -625,7 +630,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     root.querySelectorAll('.device.picked').forEach((x) => x.classList.remove('picked'));
     if (ui.device) el.classList.add('picked');
   }, true);
-  window.addEventListener('pointerdown', (e) => { if (!root.contains(e.target)) { ui.device = null; root.querySelectorAll('.device.picked').forEach((x) => x.classList.remove('picked')); } }, true);
+  eachDoc((doc) => doc.defaultView.addEventListener('pointerdown', (e) => { if (!root.contains(e.target)) { ui.device = null; root.querySelectorAll('.device.picked').forEach((x) => x.classList.remove('picked')); } }, true));
 
   // A device's place in its chain: its title drags it (along the chain, or into a rack's chain),
   // Save keeps its settings as a preset, × takes it out.
@@ -668,10 +673,11 @@ export function createDevices({ root, song, engine, change, ui }) {
         mark.style.left = `${(best < devs.length ? r.left - 4 : r.right + 2) - pr.left + root.scrollLeft}px`;
         if (!mark.isConnected) root.append(mark);
       };
+      const win = el.ownerDocument.defaultView; // this window, or the panel's own (detach.js)
       const move = (ev) => place(ev.clientX, ev.clientY);
       const up = () => {
-        window.removeEventListener('pointermove', move);
-        window.removeEventListener('pointerup', up);
+        win.removeEventListener('pointermove', move);
+        win.removeEventListener('pointerup', up);
         mark.remove();
         el.classList.remove('moving');
         if (!drop || drop.before === el) return;
@@ -683,8 +689,8 @@ export function createDevices({ root, song, engine, change, ui }) {
         if (from === index && (target?.rack ?? null) === (into?.rack ?? null) && (target?.chain ?? 0) === (into?.chain ?? 0)) return;
         change('Move device', (w, r) => L.placeDevice(w, r, t.lane, d.id, index, target));
       };
-      window.addEventListener('pointermove', move);
-      window.addEventListener('pointerup', up);
+      win.addEventListener('pointermove', move);
+      win.addEventListener('pointerup', up);
     };
     if (!plug && L.topInstrument(t.devices)?.id !== d.id) {
       const x = h('button', 'dev-btn dev-remove', '×');

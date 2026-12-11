@@ -2,6 +2,8 @@
 // mouse is and does. It reads the help every control already carries (its title, or data-info),
 // and asks providers for places that draw their own contents (the timeline, automation lanes).
 
+import { eachDoc } from './docs.js';
+
 // The heading and text for a help string: "Volume: drag up or down" → ["Volume", "drag up or
 // down"]; a sentence with no short name first stays whole, under `fallback`.
 export function infoParts(help, fallback = '') {
@@ -42,12 +44,12 @@ export function createInfo({ root, toast = () => {} }) {
     return infoParts(el.dataset.info || el.getAttribute('title'), nameOf(el));
   }
 
-  document.addEventListener('pointermove', (e) => {
+  eachDoc((doc) => doc.addEventListener('pointermove', (e) => {
     if (!on || e.target === last && !providers.some(([el]) => el.contains(e.target))) return;
     last = e.target;
     const p = at(e);
     if (p) show(p);
-  }, { passive: true });
+  }, { passive: true }));
 
   function setOpen(v = !on) {
     on = v;

@@ -6,6 +6,10 @@ import { Song } from './song.js';
 import { Timeline } from './timeline.js';
 import { View, RULER_H, LOOP_H, SECTION_Y, TEMPO_H, WARP_H, snap, barBeat, clock, grab, boxed, gridUnit, gridStep, tempoRange, tempoY, tempoAtY } from './view.js';
 import { Commands } from './commands.js';
+import { rankCommands, matchedAt, keyLabel, loadOverrides, loadRecent, saveRecent, pushRecent } from './keymap.js';
+import { createKeysEditor } from './keys-ui.js';
+import { createTracks } from './tracks-ui.js';
+import { createDetach } from './detach.js';
 import { knob, setKnobHook, dbText, panText } from './knob.js';
 import { createAutoRec } from './autorec.js';
 import { createAutoCapture, writePasses, CAPTURE_BARS } from './autocap.js';
@@ -635,12 +639,51 @@ layout();
 
 const meters = [];
 const heads = []; // lane → { vol, pan, t }: knobs that follow automation
+// Heads are made as rows at once and filled in (name, buttons, knobs, meter) when they come
+// into view: a 500-track song's heads cost what a screenful's do.
+const headFill = new Map(); // lane → fills its row in
+function fillHeads() {
+  if (!headFill.size) return 0;
+  const first = Math.max(0, view.lane(view.tracksTop) - 2), last = view.lane(view.height) + 3;
+  let n = 0;
+  for (let l = first; l <= last; l++) {
+    const fill = headFill.get(l);
+    if (fill) { headFill.delete(l); fill(); n++; }
+  }
+  return n;
+}
+// Each lane's row is kept while what it shows is the same (its kept settings: core/lite.js
+// keptOf; its place, group, fold, arm and automation choice): a change to one track of 500
+// makes one row again, and the rest stay as they are on the page.
+let headRows = new Map(); // lane → { key, els, filled }
+const keptIds = new WeakMap();
+let keptNext = 1;
+const keptId = (t) => { const k = L.keptOf(t); if (!k) return `x${keptNext++}`; if (!keptIds.has(k)) keptIds.set(k, keptNext++); return keptIds.get(k); };
+function headKey(t) {
+  const depth = L.groupsOf(ui.tracks, t.lane).length;
+  const g = ui.takeLanes.find((tl) => tl.lane === t.lane)?.groups[0];
+  return [keptId(t), t.lane, t.output, depth, depth ? ui.tracks[t.output].color : '', view.hidden(t.lane), view.takesOf(t.lane), g ? g.takes.map((x) => x.name).join('/') : '',
+    ui.armed.has(t.lane), ui.auto, ui.auto ? autoKey(t.lane) : '', t.name, t.mute, t.solo, t.monitor, !!t.frozen].join('|');
+}
 function renderHeads() {
   const rows = $('head-rows');
-  rows.replaceChildren();
-  meters.length = 0;
-  heads.length = 0;
+  const next = new Map();
+  const list = [];
+  headFill.clear();
+  meters.length = ui.tracks.length;
+  heads.length = ui.tracks.length;
   for (const t of ui.tracks) {
+    const key = headKey(t);
+    const old = headRows.get(t.lane);
+    if (old && old.key === key) {
+      next.set(t.lane, old);
+      old.els[0].classList.toggle('sel', ui.lanes.has(t.lane) || t.lane === ui.lane);
+      if (!old.filled()) headFill.set(t.lane, old.fill);
+      list.push(...old.els);
+      continue;
+    }
+    meters[t.lane] = undefined;
+    heads[t.lane] = undefined;
     const row = document.createElement('div');
     row.className = `head${ui.lanes.has(t.lane) || t.lane === ui.lane ? ' sel' : ''}${t.group ? ' group' : ''}`;
     row.dataset.lane = t.lane;
@@ -648,6 +691,42 @@ function renderHeads() {
     const depth = L.groupsOf(ui.tracks, t.lane).length;
     if (depth) { row.style.paddingLeft = `${depth * 12}px`; row.style.setProperty('--group', ui.tracks[t.output].color); row.classList.add('in-group'); }
     if (view.hidden(t.lane)) row.hidden = true;
+    row.onpointerdown = (e) => { selectLane(t.lane, e.shiftKey || e.ctrlKey || e.metaKey); tracksUi.dragHead(e, t.lane); };
+    const els = [row];
+    let filled = false;
+    const fill = () => { filled = true; fillHead(row, t); };
+    headFill.set(t.lane, fill);
+    // Its take lanes: a name each; a click selects that whole take (Enter puts it in the comp).
+    const n = view.takesOf(t.lane);
+    if (n) {
+      const g = ui.takeLanes.find((tl) => tl.lane === t.lane)?.groups[0];
+      const box = document.createElement('div');
+      box.className = 'take-heads';
+      for (let k = 0; k < n; k++) {
+        const th = document.createElement('div');
+        th.className = 'take-head';
+        th.textContent = g?.takes[k]?.name || `Take ${k + 1}`;
+        th.title = 'Click to select this take; Enter puts it in the comp, ↑ ↓ pick another';
+        th.onpointerdown = (e) => {
+          e.stopPropagation();
+          selectLane(t.lane);
+          if (g?.takes[k]) { ui.sel = new Set(); ui.takeSel = { lane: t.lane, group: g.id, take: k, from: g.origin, to: g.origin + g.length }; }
+        };
+        box.append(th);
+      }
+      els.push(box);
+    }
+    next.set(t.lane, { key, els, fill, filled: () => filled });
+    list.push(...els);
+  }
+  headRows = next;
+  // Put on the page only if the rows or their order changed.
+  const have = rows.children;
+  if (have.length !== list.length || list.some((el, i) => have[i] !== el)) rows.replaceChildren(...list);
+  fillHeads();
+}
+function fillHead(row, t) {
+  {
     row.innerHTML = '<span class="swatch"></span><span class="name"></span><button class="arm" title="Arm for recording (A)">●</button><button class="mute" title="Mute (M)">M</button><button class="solo" title="Solo (S)">S</button><div class="knobs"><span class="knob vol" title="Volume: drag up or down (Shift: finer), double-click for 0 dB"></span><span class="knob pan" title="Pan: drag left or right, double-click to centre"></span></div><div class="meter"><i></i></div>';
     const vol = row.querySelector('.vol'), pan = row.querySelector('.pan');
     knob(vol, {
@@ -743,29 +822,7 @@ function renderHeads() {
     solo.classList.toggle('on', t.solo);
     mute.onclick = (e) => { e.stopPropagation(); toggle(t.lane, 'mute'); };
     solo.onclick = (e) => { e.stopPropagation(); toggle(t.lane, 'solo'); };
-    row.onpointerdown = (e) => selectLane(t.lane, e.shiftKey || e.ctrlKey || e.metaKey);
     meters[t.lane] = row.querySelector('.meter i');
-    rows.append(row);
-    // Its take lanes: a name each; a click selects that whole take (Enter puts it in the comp).
-    const n = view.takesOf(t.lane);
-    if (n) {
-      const g = ui.takeLanes.find((tl) => tl.lane === t.lane)?.groups[0];
-      const box = document.createElement('div');
-      box.className = 'take-heads';
-      for (let k = 0; k < n; k++) {
-        const th = document.createElement('div');
-        th.className = 'take-head';
-        th.textContent = g?.takes[k]?.name || `Take ${k + 1}`;
-        th.title = 'Click to select this take; Enter puts it in the comp, ↑ ↓ pick another';
-        th.onpointerdown = (e) => {
-          e.stopPropagation();
-          selectLane(t.lane);
-          if (g?.takes[k]) { ui.sel = new Set(); ui.takeSel = { lane: t.lane, group: g.id, take: k, from: g.origin, to: g.origin + g.length }; }
-        };
-        box.append(th);
-      }
-      rows.append(box);
-    }
   }
 }
 
@@ -778,7 +835,7 @@ function rename(t, el) {
   const done = (keep) => {
     input.onblur = null;
     if (keep && input.value.trim() !== t.name) change('Rename track', (w, r) => L.setTrack(w, r, t.lane, { name: input.value }));
-    else renderHeads();
+    else { headRows.delete(t.lane); renderHeads(); } // the row the field was in, made again
   };
   input.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); };
   input.onblur = () => done(true);
@@ -805,6 +862,19 @@ function selectLane(lane, add = false) {
   }
   for (const row of $('head-rows').querySelectorAll('.head')) row.classList.toggle('sel', ui.lanes.has(Number(row.dataset.lane)));
 }
+
+// Inserting, moving (and dragging heads) and deleting tracks (tracks-ui.js).
+const tracksUi = createTracks({
+  ui, change, toast: (t) => toast(t), selectLane: (l, add) => selectLane(l, add), disarmAll: () => disarmAll(), rows: $('head-rows'),
+  // The lane a drop at clientY lands before: the first shown head whose middle is below it.
+  laneAtY: (y) => {
+    for (const row of $('head-rows').querySelectorAll('.head:not([hidden])')) {
+      const r = row.getBoundingClientRect();
+      if (y < r.top + r.height / 2) return Number(row.dataset.lane);
+    }
+    return ui.tracks.length;
+  },
+});
 
 // Ctrl+G: the selected tracks into a new group; Ctrl+Shift+G takes the selected group away.
 function groupSelected() {
@@ -965,6 +1035,8 @@ function frame() {
       overridden: (lane) => autorec.overridden(lane, autoKey(lane)),
     } : null,
   });
+  // Heads scrolled into view are filled in, greyed where overridden and marked where mapped.
+  if (fillHeads()) { showAutoState(); midimap?.decorate(); }
   // Knobs follow their automation.
   for (const h of heads) {
     if (!h) continue;
@@ -1002,9 +1074,16 @@ function frame() {
     const text = sync.state.link ? `Link ${peers}` : 'Link';
     if (lb.textContent !== text) lb.textContent = text;
   }
-  requestAnimationFrame(frame);
+  nextFrame();
 }
-requestAnimationFrame(frame);
+// One frame asked for at a time (a panel's window runs frame() too while this one is hidden).
+let frameAsked = false;
+function nextFrame() {
+  if (frameAsked) return;
+  frameAsked = true;
+  requestAnimationFrame(() => { frameAsked = false; frame(); });
+}
+nextFrame();
 // Animation frames stop while the page is hidden (a minimised window, another tab). Follow
 // actions, Repeat and scene tempos run in the engine's clock and the session follows its status;
 // this keeps slot recordings landing and the rest of the page in step meanwhile.
@@ -2219,7 +2298,7 @@ add({ id: 'midi-overdub', name: 'MIDI Arrangement Overdub on or off (record into
 add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run: () => toggleArm(ui.lane) });
 add({ id: 'add-section', name: 'Add a section at the playhead (Flowstate\'s sections; double-click the strip under the bar numbers)', run: () => addSection(snap(engine.position() / RATE, song.tempo(), view.pps, ui.gridPx)) });
 add({ id: 'master', name: 'Show the master chain (EQ, glue compressor, limiter, loudness)', keys: ['Ctrl+M'], run: () => showMaster() });
-add({ id: 'mixer', name: 'Mixer: every track, group, return and the master as channel strips', keys: ['Ctrl+Alt+M', 'Alt+M'], run: toggleMixer });
+add({ id: 'mixer', name: 'Mixer: every track, group, return and the master as channel strips', keys: ['Ctrl+Alt+M', 'Alt+M'], run: () => detach.focus('mixer') || toggleMixer() });
 add({ id: 'add-return', name: 'Insert a return track (reverb)', keys: ['Ctrl+Alt+T'], when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('reverb') });
 add({ id: 'add-return-delay', name: 'Insert a return track (delay)', when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('delay') });
 add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, i)); } });
@@ -2259,6 +2338,7 @@ add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggl
 add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Delete clips', (w) => { for (const id of ids) L.removeClip(w, id); }); } });
 add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); ui.range = null; ui.takeSel = null; ui.warpSel = null; ui.tempoSel = null; } });
 add({ id: 'select-all', name: 'Select every clip', keys: ['Ctrl+A'], run: () => { ui.sel = new Set(ui.clips.map((c) => c.id)); } });
+for (const c of tracksUi.commands) add(c);
 add({ id: 'group', name: 'Group the selected tracks', keys: ['Ctrl+G'], run: groupSelected });
 add({ id: 'ungroup', name: 'Ungroup', keys: ['Ctrl+Shift+G'], run: ungroupSelected });
 add({ id: 'fold', name: 'Fold or unfold the selected group', keys: ['Alt+Enter'], run: () => {
@@ -2304,7 +2384,8 @@ add({ id: 'countin', name: 'Count-in: none, 1 bar, 2 bars', keys: ['Shift+C'], r
 add({ id: 'grid-narrow', name: 'Narrower grid', keys: ['Ctrl+1', 'Alt+1'], run: () => grid(0.5) });
 add({ id: 'grid-wide', name: 'Wider grid', keys: ['Ctrl+2', 'Alt+2'], run: () => grid(2) });
 add({ id: 'snap', name: 'Snap to grid on or off', keys: ['Ctrl+4', 'Alt+4'], run: () => { ui.snap = !ui.snap; toast(ui.snap ? 'Snap on' : 'Snap off'); } });
-add({ id: 'palette', name: 'Show all commands', keys: ['Ctrl+K'], run: () => openPalette() });
+add({ id: 'palette', name: 'Show all commands (the command palette)', keys: ['Ctrl+K', 'Ctrl+Shift+P'], run: () => openPalette() });
+add({ id: 'keys', name: 'Keyboard shortcuts: change any command\'s keys…', keys: ['Ctrl+,'], run: () => keysEditor.setOpen(true) });
 add({ id: 'export', name: 'Export audio…', keys: ['Ctrl+Shift+R'], run: openExport });
 add({ id: 'import-midi', name: 'Import a MIDI file…', run: () => $('midi-file').click() });
 add({ id: 'export-midi-clip', name: 'Export the selected MIDI clip as a MIDI file', run: () => saveMidi('clip') });
@@ -2312,7 +2393,7 @@ add({ id: 'export-midi-track', name: 'Export the selected track as a MIDI file',
 add({ id: 'export-midi-song', name: 'Export the song as a MIDI file', keys: ['Ctrl+Alt+Shift+M'], run: () => saveMidi('song') });
 add({ id: 'save-version', name: 'Save a version of the project (a named snapshot you can go back to)', keys: ['Ctrl+Alt+S'], run: () => saveVersion('') });
 add({ id: 'versions', name: 'Project versions: save, list and restore named snapshots…', keys: ['Ctrl+Alt+V'], run: () => openVersions() });
-add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run: toggleDevices });
+add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run: () => detach.focus('devices') || toggleDevices() });
 add({ id: 'session', name: 'Session View: the clip-launch grid, or back to the arrangement', keys: ['Tab'], run: toggleSession });
 add({ id: 'session-full', name: 'Full-screen Session View: the clip grid fills the window (again: back)', keys: ['Ctrl+Shift+F'], run: () => setSessionFull(!document.body.classList.contains('session-full')) });
 add({ id: 'info', name: 'Info View: what the control under the mouse does', keys: ['?'], run: () => info.setOpen() });
@@ -2343,7 +2424,7 @@ add({ id: 'warp', name: 'Warp on or off (selected audio clips)', keys: ['Ctrl+Al
   toast(on ? 'Warp on: follows the song tempo' : 'Warp off');
 } });
 add({ id: 'midi-map', name: 'MIDI map mode: map a controller to any control', keys: ['Ctrl+Alt+K'], run: () => midimap.toggle() });
-add({ id: 'browser', name: 'Browser: sounds, samples, devices, plug-ins and clips', keys: ['Ctrl+Alt+B'], run: () => browser.toggle() });
+add({ id: 'browser', name: 'Browser: sounds, samples, devices, plug-ins and clips', keys: ['Ctrl+Alt+B'], run: () => detach.focus('browser') || browser.toggle() });
 add({ id: 'browser-search', name: 'Search the browser', keys: ['Ctrl+F'], run: () => browser.focusSearch() });
 add({
   id: 'save-preset', name: 'Save the selected track\'s instrument as a preset (synth, Sampler or Drum Rack)',
@@ -2433,11 +2514,26 @@ const selectedSlotId = () => { const id = session.open && session.sel.col === 't
 add({ id: 'clip-envelopes', name: 'Clip envelopes: volume and pan (audio) or device parameters (MIDI) of the selected clip or slot', keys: ['Alt+E'], when: () => hasSel() || !!selectedSlotId(), run: () => openClipEnv(selectedSlotId() || undefined) });
 
 // The piano roll's own commands, in the palette while it is open (its keys work while it has focus).
-for (const c of roll.commands) add({ id: `roll-${c.id}`, name: `Piano roll: ${c.name}`, hint: c.keys[0], when: () => !!roll.id && (!c.when || c.when()), run: () => roll.run(c.id) });
+for (const c of roll.commands) add({ id: `roll-${c.id}`, name: `Piano roll: ${c.name}`, ref: { commands: roll.registry, id: c.id }, when: () => !!roll.id && (!c.when || c.when()), run: () => roll.run(c.id) });
 
-document.addEventListener('keydown', (e) => {
+// ---- Keyboard shortcuts you choose (keymap.js, keys-ui.js) ----
+
+const keysEditor = createKeysEditor({ commands, scopeOf: (c) => (c.ref ? 'Piano roll' : ''), toast: (t) => toast(t) });
+// Buttons whose titles name their command's key follow it when it moves.
+const keyTitles = [['play', 'play'], ['home', 'home'], ['rec', 'record'], ['loop', 'loop'], ['metro', 'metronome'], ['countin', 'countin'], ['auto-arm', 'automation-arm'], ['reenable', 'reenable-automation'], ['capture', 'capture-midi'], ['open', 'open'], ['save', 'save'], ['add', 'add-audio'], ['export', 'export'], ['palette-btn', 'palette'], ['session-btn', 'session'], ['mixer-btn', 'mixer'], ['browser-btn', 'browser'], ['midimap-btn', 'midi-map'], ['tempo-lane-btn', 'tempo-lane']]
+  .map(([el, id]) => ({ el: $(el), c: commands.get(id) })).filter((x) => x.el && x.c).map((x) => ({ ...x, title: x.el.title, was: x.c.defaults[0] }));
+function showKeyTitles() {
+  for (const { el, c, title, was } of keyTitles) {
+    const now = c.keys[0];
+    el.title = !was ? title : now ? title.replace(was, now) : title.replace(` (${was})`, '').replace(was, '');
+  }
+  $('palette-btn').textContent = keyLabel(commands.get('palette').keys[0] || 'Commands');
+}
+commands.onKeys(showKeyTitles);
+
+function onKey(e) {
   if (e.target.closest?.('input') && e.target !== $('palette-input')) return;
-  if (!$('palette').hidden || !$('export-box').hidden || !$('audio-box').hidden) return;
+  if (!$('palette').hidden || !$('export-box').hidden || !$('audio-box').hidden || keysEditor.open) return;
   lastKey = e;
   if (midimap.key(e)) { e.preventDefault(); return; }
   if (browser.key(e)) { e.preventDefault(); return; }
@@ -2447,11 +2543,28 @@ document.addEventListener('keydown', (e) => {
   if (session.key(e)) { e.preventDefault(); return; }
   if (midi.key(e, true)) { e.preventDefault(); return; }
   if (commands.key(e)) e.preventDefault();
-});
-document.addEventListener('keyup', (e) => {
+}
+function onKeyUp(e) {
   if (session.keyUp(e)) { e.preventDefault(); return; }
   if (midi.key(e, false)) e.preventDefault();
+}
+document.addEventListener('keydown', onKey);
+document.addEventListener('keyup', onKeyUp);
+
+// ---- Panels in their own windows (detach.js): the mixer, devices and browser ----
+
+const detach = createDetach({
+  panels: {
+    mixer: { el: () => $('mixer'), title: 'Mixer', size: { width: 1280, height: 640 }, shown: () => { if (!mixer.open) toggleMixer(); }, back: () => { if (mixer.open) toggleMixer(); }, resized: () => mixer.render() },
+    devices: { el: () => $('devices'), title: 'Devices', size: { width: 1280, height: 360 }, shown: () => document.body.classList.remove('no-devices'), back: () => devices.render() },
+    browser: { el: () => $('browser'), title: 'Browser', size: { width: 420, height: 820 }, shown: () => browser.setOpen?.(true), back: () => browser.setOpen?.(false) },
+  },
+  onKey, onKeyUp, onFrame: () => frame(), toast: (t) => toast(t),
 });
+const panelNames = { mixer: 'the mixer', devices: 'the devices', browser: 'the browser' };
+for (const [name, key] of [['mixer', 'M'], ['devices', 'D'], ['browser', 'B']]) {
+  add({ id: `window-${name}`, name: `Open ${panelNames[name]} in its own window (again: back into this one)`, keys: [`Ctrl+Alt+Shift+${key}`], run: () => detach.toggle(name) });
+}
 
 $('play').onclick = playStop;
 $('tempo-lane-btn').onclick = () => commands.run('tempo-lane');
@@ -2532,33 +2645,65 @@ setInterval(() => { const t = audioText(); if ($('audio').textContent !== t) $('
 
 let paletteItems = [];
 let paletteIndex = 0;
+let recent = loadRecent();
 function openPalette() {
   $('palette').hidden = false;
   $('palette-input').value = '';
+  paletteIndex = 0;
   fillPalette();
   $('palette-input').focus();
 }
-function closePalette() { $('palette').hidden = true; }
+// Closed, and the keys go back to the song (a hidden input keeping focus would eat them).
+function closePalette() {
+  $('palette').hidden = true;
+  if (document.activeElement === $('palette-input')) $('palette-input').blur();
+}
+// Runs a command picked in the palette; it goes to the top of the recent ones.
+function runPicked(c) {
+  closePalette();
+  if (!c) return;
+  recent = pushRecent(recent, c.id);
+  saveRecent(recent);
+  commands.run(c.id);
+}
+// A name with the letters typed shown bold.
+function markedName(name, q) {
+  const at = new Set(q.trim() ? q.trim().split(/\s+/).flatMap((w) => matchedAt(w, name)) : []);
+  const span = document.createElement('span');
+  let run = '', bold = false;
+  const flush = () => { if (!run) return; const n = bold ? document.createElement('b') : document.createTextNode(run); if (bold) n.textContent = run; span.append(n); run = ''; };
+  [...name].forEach((ch, i) => { if (at.has(i) !== bold) { flush(); bold = at.has(i); } run += ch; });
+  flush();
+  return span;
+}
 function fillPalette() {
-  paletteItems = commands.search($('palette-input').value);
+  const q = $('palette-input').value;
+  // One entry per id (a command added twice, as Delete is for clips and devices, shows once).
+  const seen = new Set();
+  paletteItems = rankCommands(commands.list, q, { recent, available: (c) => commands.available(c) }).filter((c) => !seen.has(c.id) && seen.add(c.id));
   paletteIndex = Math.min(paletteIndex, Math.max(0, paletteItems.length - 1));
   const list = $('palette-list');
-  list.replaceChildren(...paletteItems.map((c, i) => {
+  const rec = new Set(recent);
+  list.replaceChildren(...paletteItems.slice(0, 200).map((c, i) => {
     const li = document.createElement('li');
-    li.className = `${i === paletteIndex ? 'on' : ''} ${commands.available(c) ? '' : 'off'}`;
-    li.innerHTML = '<span></span><kbd></kbd>';
-    li.firstChild.textContent = c.name;
-    li.lastChild.textContent = c.hint || (c.keys || [])[0] || '';
-    li.onpointerdown = (e) => { e.preventDefault(); closePalette(); commands.run(c.id); };
+    li.className = `${i === paletteIndex ? 'on' : ''} ${commands.available(c) ? '' : 'off'} ${!q.trim() && rec.has(c.id) ? 'recent' : ''}`;
+    li.dataset.id = c.id;
+    li.append(markedName(c.name, q));
+    const kbd = document.createElement('kbd');
+    kbd.textContent = c.keys.map(keyLabel).join('  ');
+    li.append(kbd);
+    li.onpointerdown = (e) => { e.preventDefault(); runPicked(c); };
     return li;
   }));
+  list.children[paletteIndex]?.scrollIntoView({ block: 'nearest' });
 }
 $('palette-input').oninput = () => { paletteIndex = 0; fillPalette(); };
 $('palette-input').onkeydown = (e) => {
   if (e.key === 'Escape') { closePalette(); e.preventDefault(); }
   else if (e.key === 'ArrowDown') { paletteIndex = Math.min(paletteItems.length - 1, paletteIndex + 1); fillPalette(); e.preventDefault(); }
   else if (e.key === 'ArrowUp') { paletteIndex = Math.max(0, paletteIndex - 1); fillPalette(); e.preventDefault(); }
-  else if (e.key === 'Enter') { const c = paletteItems[paletteIndex]; closePalette(); if (c) commands.run(c.id); e.preventDefault(); }
+  else if (e.key === 'Enter') { runPicked(paletteItems[paletteIndex]); e.preventDefault(); }
+  else if (e.key === 'PageDown' || e.key === 'PageUp') { paletteIndex = Math.max(0, Math.min(paletteItems.length - 1, paletteIndex + (e.key === 'PageDown' ? 10 : -10))); fillPalette(); e.preventDefault(); }
   e.stopPropagation();
 };
 $('palette-input').onblur = closePalette;
@@ -2676,6 +2821,9 @@ $('versions-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (
 
 // ---- Start ----
 
+// The keys chosen on this computer, now that every command is in (keymap.js).
+commands.applyOverrides(loadOverrides());
+
 song.newSong();
 view.fit(0);
 // ?demo opens the sample song from core/samples.
@@ -2685,4 +2833,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, retLanes, chainNav }; // for the console and the browser test
