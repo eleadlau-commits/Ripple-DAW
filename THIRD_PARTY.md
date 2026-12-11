@@ -108,3 +108,24 @@ published by Focusrite/Novation. Only the facts they document were used.
 The factory controller layouts of the knob controllers in `app/web/lite/surfaces/encoders.js`
 (DJ TechTools MIDI Fighter Twister, Behringer X-Touch Mini, Novation Launch Control XL, Arturia
 BeatStep) are from their makers' public user documentation.
+## Round three devices (`engine/crates/ripple-engine/src/autopan.rs`, `beatrepeat.rs`, `graindelay.rs`, `amp.rs`, `corpus.rs`, `spectral.rs`, `fx3.rs`; their pictures in `app/web/lite/fx3curves.js`)
+
+All written for Ripple from the published descriptions below; no code was copied, and nothing
+was taken from Ableton's devices or any other product (the device names and controls follow
+the common vocabulary of DAW effects). No recorded impulse responses are used: the Cabinet is
+modelled with filters.
+
+| What | Source |
+|---|---|
+| Auto Pan's constant-power (sine-law) levels | The constant-power pan law, e.g. C. Roads, *The Computer Music Tutorial* (MIT Press, 1996), "Spatialization" |
+| Grain Delay's grains (Hann windows overlapped by half, constant overlap-add) | U. Zölzer (ed.), *DAFX*, 2nd ed. (Wiley, 2011), ch. 7 "Time-segment processing"; C. Roads, *Microsound* (MIT Press, 2001) |
+| Grain Delay's read heads (4-point Hermite) | Olli Niemitalo, "Polynomial Interpolators for High-Quality Resampling of Oversampled Audio", 2001 (as for Echo) |
+| Amp's gain stages: antiderivative anti-aliasing of the clipper x/√(1+x²) (its first-order form simplifies to (x+x₁)/(√(1+x²)+√(1+x₁²))) | J. D. Parker, V. Zavalishin and E. Le Bivic, "Reducing the Aliasing of Nonlinear Waveshaping Using Continuous-Time Convolution", DAFx-16, 2016 |
+| Amp's tone stack (the Fender Bassman's treble/middle/bass network as a third-order transfer function, bilinear transform; Marshall parts in the same network) | D. T. Yeh and J. O. Smith, "Discretization of the '59 Fender Bassman Tone Stack", DAFx-06, 2006 |
+| Cabinet's speaker and microphone figures | J. Pakarinen and D. T. Yeh, "A Review of Digital Techniques for Modeling Vacuum-Tube Guitar Amplifiers", Computer Music Journal 33(2), 2009; the filters are Robert Bristow-Johnson's cookbook biquads (public) |
+| Corpus: modal synthesis with two-pole resonators, normalised for steady level | J.-M. Adrien, "The missing link: modal synthesis", in *Representations of Musical Signals* (MIT Press, 1991); J. O. Smith, *Physical Audio Signal Processing* (CCRMA, 2010), "Modal Representation" and "The Two-Pole Resonator" |
+| Corpus's mode ratios (free beam, tuned bar, closed pipe, circular membrane's Bessel zeros, simply supported rectangular plate) | N. H. Fletcher and T. D. Rossing, *The Physics of Musical Instruments*, 2nd ed. (Springer, 1998), ch. 2-3 |
+| The spectral devices' short-time transform (Hann windows, four times overlapped, weighted overlap-add) | J. B. Allen, "Short term spectral analysis, synthesis, and modification by discrete Fourier transform", IEEE Trans. ASSP 25(3), 1977; J. O. Smith, *Spectral Audio Signal Processing* (CCRMA, 2011) |
+| Spectral Time's freezer (each bin's true frequency from the phase difference between frames) and Spectral Resonator's resynthesis | J. L. Flanagan and R. M. Golden, "Phase vocoder", Bell System Technical Journal 45, 1966; M. Dolson, "The phase vocoder: a tutorial", Computer Music Journal 10(4), 1986 |
+| Spectral Time's per-bin delays with feedback | V. Verfaille, U. Zölzer and D. Arfib, "Adaptive Digital Audio Effects (A-DAFx)", IEEE Trans. ASLP 14(5), 2006; Zölzer (ed.), *DAFX*, ch. 7 |
+| Two real channels in one complex FFT | Oppenheim and Schafer, *Discrete-Time Signal Processing* (as for the convolution reverb); our own FFT (`convolution.rs`) |

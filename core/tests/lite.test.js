@@ -1090,3 +1090,53 @@ test('Drift and FM: instrument kinds with their own settings, held to range', ()
   assert.equal(t.fm.ops[1].level, 0.35, 'operators not given keep their defaults');
   assert.equal(t.drift.osc1, 'shark', 'Drift kept while FM plays');
 });
+
+const SOUND3 = ['autoPan', 'beatRepeat', 'grainDelay', 'amp', 'cabinet', 'corpus', 'spectralResonator', 'spectralTime'];
+
+test('round three devices are chain kinds with engine codes 22..29, held to range and kept', () => {
+  const { w, room } = song();
+  for (const k of SOUND3) assert.ok(L.insertDevice(w, room.id, 2, k), k);
+  let t = L.tracksOf(w, room.id)[2];
+  for (const k of SOUND3) assert.equal(L.findDevice(t.devices, k).on, true, k);
+  assert.deepEqual(SOUND3.map((k) => L.DEVICE_KINDS[k].code), [22, 23, 24, 25, 26, 27, 28, 29]);
+  assert.ok(SOUND3.every((k) => L.AUDIO_KINDS.includes(k)));
+  const set = {
+    autoPan: { amount: 3, shape: 'square', beats: 0 }, beatRepeat: { offset: 7.6, gate: 200, pitch: 5, mixMode: 'gate' },
+    grainDelay: { freq: 0, pitch: 40 }, amp: { model: 'heavy', gain: 2 }, cabinet: { speaker: '4x12', position: 'bogus' },
+    corpus: { body: 'plate', freq: 1e6 }, spectralResonator: { harmonics: 99.6, unison: 2.4 }, spectralTime: { freeze: true, time: 1 },
+  };
+  for (const k of SOUND3) L.setDevice(w, room.id, 2, k, set[k]);
+  t = L.tracksOf(w, room.id)[2];
+  const d = (id) => L.findDevice(t.devices, id);
+  assert.equal(d('autoPan').amount, 1);
+  assert.equal(d('autoPan').shape, 'square');
+  assert.equal(d('autoPan').beats, 1 / 32);
+  assert.equal(d('beatRepeat').offset, 8);
+  assert.equal(d('beatRepeat').gate, 64);
+  assert.equal(d('beatRepeat').pitch, 0);
+  assert.equal(d('beatRepeat').mixMode, 'gate');
+  assert.equal(d('grainDelay').freq, 1);
+  assert.equal(d('grainDelay').pitch, 12);
+  assert.equal(d('amp').model, 'heavy');
+  assert.equal(d('amp').gain, 1);
+  assert.equal(d('cabinet').speaker, '4x12');
+  assert.equal(d('cabinet').position, 'near');
+  assert.equal(d('corpus').body, 'plate');
+  assert.equal(d('corpus').freq, 4000);
+  assert.equal(d('spectralResonator').harmonics, 64);
+  assert.equal(d('spectralResonator').unison, 2);
+  assert.equal(d('spectralTime').freeze, true);
+  assert.equal(d('spectralTime').time, 20);
+  // The engine's numbers follow each kind's layout (ripple_engine::fx3's from_floats).
+  const lens = { autoPan: 10, beatRepeat: 17, grainDelay: 10, amp: 10, cabinet: 6, corpus: 17, spectralResonator: 11, spectralTime: 17 };
+  for (const k of SOUND3) assert.equal(L.deviceFloats(d(k)).length, lens[k], k);
+  assert.equal(L.deviceFloats(d('beatRepeat'))[15], L.REPEAT_MIXES.indexOf('gate'));
+  assert.equal(L.deviceFloats(d('amp'))[1], L.AMP_MODELS.indexOf('heavy'));
+  assert.equal(L.deviceFloats(d('cabinet'))[1], L.CABINET_SPEAKERS.indexOf('4x12'));
+  assert.equal(L.deviceFloats(d('corpus'))[1], L.CORPUS_BODIES.indexOf('plate'));
+  assert.equal(L.deviceFloats(d('spectralTime'))[1], 1);
+  // Every automatable parameter sits in its kind's layout.
+  for (const k of SOUND3) for (const p of L.kindParams(k)) assert.ok(L.layoutIndex(k, p.field) >= 0, `${k}.${p.field}`);
+  assert.ok(L.setAutomation(w, room.id, 2, L.devKey('corpus', 'freq'), [[0, 100], [4, 800]]));
+  assert.equal(L.autoName(t, L.devKey('spectralResonator', 'pitch')), 'Spectral Resonator pitch');
+});

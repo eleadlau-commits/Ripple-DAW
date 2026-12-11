@@ -1188,6 +1188,155 @@ export function hybridOf(x) {
 
 // ---- End of round two devices ----
 
+// ---- Round three devices: Auto Pan, Beat Repeat, Grain Delay, Amp, Cabinet, Corpus, Spectral
+// Resonator, Spectral Time ----
+// (engine autopan.rs, beatrepeat.rs, graindelay.rs, amp.rs, corpus.rs, spectral.rs; their
+// layouts below are each from_floats order.) Every one starts off, at its defaults.
+
+export function autoPanOf(x) {
+  return {
+    on: !!x?.on,
+    amount: clamp(num(x?.amount, 0.5), 0, 1),
+    shape: pick(LFO_SHAPES, x?.shape, 'sine'),
+    sync: x?.sync !== false,
+    rate: clamp(num(x?.rate, 1), 0.01, 40),
+    beats: clamp(num(x?.beats, 1), 1 / 32, 16),
+    phase: clamp(num(x?.phase, 180), 0, 360),
+    offset: clamp(num(x?.offset, 0), 0, 360),
+    push: clamp(num(x?.push, 0), 0, 1),
+    invert: !!x?.invert,
+  };
+}
+
+export const REPEAT_MIXES = ['mix', 'insert', 'gate'];
+export function beatRepeatOf(x) {
+  return {
+    on: !!x?.on,
+    interval: clamp(num(x?.interval, 4), 0.125, 16),
+    offset: Math.round(clamp(num(x?.offset, 8), 0, 15)),
+    grid: clamp(num(x?.grid, 0.25), 0.125, 4),
+    variation: clamp(num(x?.variation, 0), 0, 10),
+    auto: !!x?.auto,
+    chance: clamp(num(x?.chance, 1), 0, 1),
+    gate: Math.round(clamp(num(x?.gate, 8), 1, 64)),
+    pitch: clamp(num(x?.pitch, 0), -48, 0),
+    pitchDecay: clamp(num(x?.pitchDecay, 0), 0, 1),
+    filter: !!x?.filter,
+    freq: clamp(num(x?.freq, 1000), 50, 18000),
+    width: clamp(num(x?.width, 5), 0.5, 9),
+    volume: clamp(num(x?.volume, 0), -36, 6),
+    decay: clamp(num(x?.decay, 0), 0, 1),
+    mixMode: pick(REPEAT_MIXES, x?.mixMode, 'mix'),
+    repeat: !!x?.repeat,
+  };
+}
+
+export function grainDelayOf(x) {
+  return {
+    on: !!x?.on,
+    sync: !!x?.sync,
+    beats: clamp(num(x?.beats, 0.5), 0.125, 2),
+    time: clamp(num(x?.time, 100), 1, 2000),
+    freq: clamp(num(x?.freq, 60), 1, 150),
+    pitch: clamp(num(x?.pitch, 0), -36, 12),
+    random: clamp(num(x?.random, 0), 0, 1),
+    spray: clamp(num(x?.spray, 20), 0, 500),
+    feedback: clamp(num(x?.feedback, 0.3), 0, 0.95),
+    mix: clamp(num(x?.mix, 0.5), 0, 1),
+  };
+}
+
+export const AMP_MODELS = ['clean', 'boost', 'blues', 'rock', 'lead', 'heavy', 'bass'];
+export function ampOf(x) {
+  const u = (k, d) => clamp(num(x?.[k], d), 0, 1);
+  return {
+    on: !!x?.on,
+    model: pick(AMP_MODELS, x?.model, 'clean'),
+    gain: u('gain', 0.5), bass: u('bass', 0.5), middle: u('middle', 0.5), treble: u('treble', 0.5),
+    presence: u('presence', 0.5), volume: u('volume', 0.5),
+    output: clamp(num(x?.output, 0), -36, 12),
+    mix: u('mix', 1),
+  };
+}
+
+export const CABINET_SPEAKERS = ['1x12', '2x12', '4x12', '4x10', '4x10bass'];
+export const CABINET_MICS = ['dynamic', 'condenser'];
+export const CABINET_POSITIONS = ['near', 'offAxis', 'far'];
+export function cabinetOf(x) {
+  return {
+    on: !!x?.on,
+    speaker: pick(CABINET_SPEAKERS, x?.speaker, '2x12'),
+    mic: pick(CABINET_MICS, x?.mic, 'dynamic'),
+    position: pick(CABINET_POSITIONS, x?.position, 'near'),
+    mix: clamp(num(x?.mix, 1), 0, 1),
+    output: clamp(num(x?.output, 0), -36, 12),
+  };
+}
+
+export const CORPUS_BODIES = ['beam', 'marimba', 'string', 'membrane', 'plate', 'pipe', 'tube'];
+export function corpusOf(x) {
+  const u = (k, d) => clamp(num(x?.[k], d), 0, 1);
+  return {
+    on: !!x?.on,
+    body: pick(CORPUS_BODIES, x?.body, 'beam'),
+    freq: clamp(num(x?.freq, 220), 20, 4000),
+    fine: clamp(num(x?.fine, 0), -50, 50),
+    decay: u('decay', 0.5),
+    material: u('material', 0.3),
+    inharmonic: clamp(num(x?.inharmonic, 0), -1, 1),
+    ratio: u('ratio', 0.5),
+    hit: u('hit', 0.3),
+    listenL: u('listenL', 0.2),
+    listenR: u('listenR', 0.7),
+    brightness: clamp(num(x?.brightness, 0), -1, 1),
+    bleed: u('bleed', 0),
+    filterFreq: clamp(num(x?.filterFreq, 1000), 50, 16000),
+    filterWidth: clamp(num(x?.filterWidth, 10), 0.5, 10),
+    gain: clamp(num(x?.gain, 0), -36, 24),
+    mix: u('mix', 0.5),
+  };
+}
+
+export function spectralResonatorOf(x) {
+  return {
+    on: !!x?.on,
+    pitch: clamp(num(x?.pitch, 48), 24, 108),
+    decay: clamp(num(x?.decay, 800), 10, 20000),
+    harmonics: Math.round(clamp(num(x?.harmonics, 24), 1, 64)),
+    stretch: clamp(num(x?.stretch, 0), -1, 1),
+    shift: clamp(num(x?.shift, 0), -24, 24),
+    tilt: clamp(num(x?.tilt, -0.3), -1, 1),
+    sharpness: clamp(num(x?.sharpness, 0.6), 0, 1),
+    unison: Math.round(clamp(num(x?.unison, 1), 1, 4)),
+    detune: clamp(num(x?.detune, 12), 0, 50),
+    mix: clamp(num(x?.mix, 0.5), 0, 1),
+  };
+}
+
+export function spectralTimeOf(x) {
+  return {
+    on: !!x?.on,
+    freeze: !!x?.freeze,
+    retrigger: !!x?.retrigger,
+    freezeBeats: clamp(num(x?.freezeBeats, 1), 0.25, 16),
+    fade: clamp(num(x?.fade, 100), 0, 2000),
+    delay: x?.delay !== false,
+    sync: !!x?.sync,
+    beats: clamp(num(x?.beats, 0.5), 0.125, 4),
+    time: clamp(num(x?.time, 300), 20, 2000),
+    feedback: clamp(num(x?.feedback, 0.5), 0, 0.95),
+    tilt: clamp(num(x?.tilt, 0), -1, 1),
+    spray: clamp(num(x?.spray, 0), 0, 1),
+    mask: clamp(num(x?.mask, 0), -1, 1),
+    shift: clamp(num(x?.shift, 0), -1000, 1000),
+    stereo: clamp(num(x?.stereo, 0), 0, 1),
+    delayMix: clamp(num(x?.delayMix, 0.5), 0, 1),
+    mix: clamp(num(x?.mix, 0.5), 0, 1),
+  };
+}
+
+// ---- End of round three devices ----
+
 // The settings maker for each built-in device a track holds (by its key); `wet`: a return's.
 export const DEVICE_SETTINGS = {
   eq: (x) => eqOf(x), comp: (x) => compOf(x), saturator: (x) => saturatorOf(x), gate: (x) => gateOf(x), utility: (x) => utilityOf(x),
@@ -4036,6 +4185,47 @@ export const DEVICE_KINDS = {
     code: 21, name: 'Hybrid Reverb', role: 'audio', settings: (x) => hybridOf(x),
     layout: ['on', ['space', HYBRID_KINDS], 'decay', 'size', 'damp', 'predelay', 'width', 'lowCut', 'highCut', 'blend', 'mix', 'output'],
     params: [kp('predelay', 'Hybrid pre-delay', 0, 300, 'ms'), kp('blend', 'Hybrid blend', 0, 1), kp('mix', 'Hybrid dry/wet', 0, 1)],
+  },
+  // Effects round three (ripple_engine::fx3, codes 22..29).
+  autoPan: {
+    code: 22, name: 'Auto Pan', role: 'audio', settings: (x) => autoPanOf(x),
+    layout: ['on', 'amount', ['shape', LFO_SHAPES], 'sync', 'rate', 'beats', 'phase', 'offset', 'push', 'invert'],
+    params: [kp('amount', 'Auto Pan amount', 0, 1), kp('rate', 'Auto Pan rate', 0.01, 40, 'Hz', true), kp('phase', 'Auto Pan phase', 0, 360, '°'), kp('offset', 'Auto Pan offset', 0, 360, '°'), kp('push', 'Auto Pan shape', 0, 1)],
+  },
+  beatRepeat: {
+    code: 23, name: 'Beat Repeat', role: 'audio', settings: (x) => beatRepeatOf(x),
+    layout: ['on', 'interval', 'offset', 'grid', 'variation', 'auto', 'chance', 'gate', 'pitch', 'pitchDecay', 'filter', 'freq', 'width', 'volume', 'decay', ['mixMode', REPEAT_MIXES], 'repeat'],
+    params: [kp('chance', 'Beat Repeat chance', 0, 1), kp('variation', 'Beat Repeat variation', 0, 10), kp('pitch', 'Beat Repeat pitch', -48, 0, 'st'), kp('decay', 'Beat Repeat decay', 0, 1), kp('freq', 'Beat Repeat filter', 50, 18000, 'Hz', true), kp('volume', 'Beat Repeat volume', -36, 6, 'dB'), kp('repeat', 'Beat Repeat repeat', 0, 1)],
+  },
+  grainDelay: {
+    code: 24, name: 'Grain Delay', role: 'audio', settings: (x) => grainDelayOf(x),
+    layout: ['on', 'sync', 'beats', 'time', 'freq', 'pitch', 'random', 'spray', 'feedback', 'mix'],
+    params: [kp('time', 'Grain Delay time', 1, 2000, 'ms', true), kp('freq', 'Grain Delay frequency', 1, 150, 'Hz', true), kp('pitch', 'Grain Delay pitch', -36, 12, 'st'), kp('random', 'Grain Delay random pitch', 0, 1), kp('spray', 'Grain Delay spray', 0, 500, 'ms'), kp('feedback', 'Grain Delay feedback', 0, 0.95), kp('mix', 'Grain Delay dry/wet', 0, 1)],
+  },
+  amp: {
+    code: 25, name: 'Amp', role: 'audio', settings: (x) => ampOf(x),
+    layout: ['on', ['model', AMP_MODELS], 'gain', 'bass', 'middle', 'treble', 'presence', 'volume', 'output', 'mix'],
+    params: [kp('gain', 'Amp gain', 0, 1), kp('bass', 'Amp bass', 0, 1), kp('middle', 'Amp middle', 0, 1), kp('treble', 'Amp treble', 0, 1), kp('presence', 'Amp presence', 0, 1), kp('volume', 'Amp volume', 0, 1), kp('mix', 'Amp dry/wet', 0, 1)],
+  },
+  cabinet: {
+    code: 26, name: 'Cabinet', role: 'audio', settings: (x) => cabinetOf(x),
+    layout: ['on', ['speaker', CABINET_SPEAKERS], ['mic', CABINET_MICS], ['position', CABINET_POSITIONS], 'mix', 'output'],
+    params: [kp('mix', 'Cabinet dry/wet', 0, 1), kp('output', 'Cabinet output', -36, 12, 'dB')],
+  },
+  corpus: {
+    code: 27, name: 'Corpus', role: 'audio', settings: (x) => corpusOf(x),
+    layout: ['on', ['body', CORPUS_BODIES], 'freq', 'fine', 'decay', 'material', 'inharmonic', 'ratio', 'hit', 'listenL', 'listenR', 'brightness', 'bleed', 'filterFreq', 'filterWidth', 'gain', 'mix'],
+    params: [kp('freq', 'Corpus tune', 20, 4000, 'Hz', true), kp('decay', 'Corpus decay', 0, 1), kp('material', 'Corpus material', 0, 1), kp('hit', 'Corpus hit', 0, 1), kp('brightness', 'Corpus brightness', -1, 1), kp('inharmonic', 'Corpus inharmonics', -1, 1), kp('mix', 'Corpus dry/wet', 0, 1)],
+  },
+  spectralResonator: {
+    code: 28, name: 'Spectral Resonator', role: 'audio', settings: (x) => spectralResonatorOf(x),
+    layout: ['on', 'pitch', 'decay', 'harmonics', 'stretch', 'shift', 'tilt', 'sharpness', 'unison', 'detune', 'mix'],
+    params: [kp('pitch', 'Spectral Resonator pitch', 24, 108, 'st'), kp('decay', 'Spectral Resonator decay', 10, 20000, 'ms', true), kp('stretch', 'Spectral Resonator stretch', -1, 1), kp('shift', 'Spectral Resonator shift', -24, 24, 'st'), kp('mix', 'Spectral Resonator dry/wet', 0, 1)],
+  },
+  spectralTime: {
+    code: 29, name: 'Spectral Time', role: 'audio', settings: (x) => spectralTimeOf(x),
+    layout: ['on', 'freeze', 'retrigger', 'freezeBeats', 'fade', 'delay', 'sync', 'beats', 'time', 'feedback', 'tilt', 'spray', 'mask', 'shift', 'stereo', 'delayMix', 'mix'],
+    params: [kp('freeze', 'Spectral Time freeze', 0, 1), kp('time', 'Spectral Time delay', 20, 2000, 'ms', true), kp('feedback', 'Spectral Time feedback', 0, 0.95), kp('tilt', 'Spectral Time tilt', -1, 1), kp('spray', 'Spectral Time spray', 0, 1), kp('shift', 'Spectral Time shift', -1000, 1000, 'Hz'), kp('mix', 'Spectral Time dry/wet', 0, 1)],
   },
   midiArp: { code: 32, name: 'Arpeggiator', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiArp(x), layout: ['on', ['style', ARP_STYLES], 'rate', 'gate', 'octaves', 'hold'] },
   midiChord: { code: 33, name: 'Chord', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiChord(x), layout: ['on', 'shifts.0', 'shifts.1', 'shifts.2', 'shifts.3', 'shifts.4', 'shifts.5'] },

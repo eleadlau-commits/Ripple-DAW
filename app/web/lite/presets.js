@@ -258,6 +258,45 @@ export const FACTORY_FX = [
   fx('hybrid', 'Gated Drums', { space: 'gated', decay: 1, size: 0.5, mix: 0.4 }),
 ];
 
+// Round three effects' factory presets (each starts from the device's defaults).
+export const FACTORY_FX3 = [
+  fx('autoPan', 'Eighth Note Pan', { beats: 0.5, amount: 0.8 }),
+  fx('autoPan', 'Slow Wide Pan', { sync: false, rate: 0.25, amount: 1 }),
+  fx('autoPan', 'Tremolo Sixteenths', { beats: 0.25, phase: 0, shape: 'square', push: 0.3, amount: 0.7 }),
+  fx('autoPan', 'Random Pan', { beats: 0.25, shape: 'random', amount: 0.6 }),
+  fx('beatRepeat', 'Stutter Fill', { interval: 4, offset: 12, grid: 0.125, gate: 4, mixMode: 'insert' }),
+  fx('beatRepeat', 'Halftime Repeats', { grid: 0.5, pitch: -12, pitchDecay: 0.3, gate: 8, mixMode: 'insert' }),
+  fx('beatRepeat', 'Glitch Variation', { interval: 1, offset: 2, chance: 0.4, variation: 6, auto: true, gate: 2, mixMode: 'insert' }),
+  fx('beatRepeat', 'Filtered Roll', { grid: 0.25, decay: 0.3, filter: true, freq: 2000, width: 2, gate: 16 }),
+  fx('grainDelay', 'Shimmer', { pitch: 12, spray: 30, feedback: 0.6, freq: 40, mix: 0.35 }),
+  fx('grainDelay', 'Octave Down Cloud', { pitch: -12, spray: 200, random: 0.1, freq: 20, feedback: 0.4 }),
+  fx('grainDelay', 'Granular Smear', { time: 250, spray: 500, random: 0.4, freq: 100 }),
+  fx('grainDelay', 'Synced Sparkle', { sync: true, beats: 0.75, pitch: 7, random: 0.2, feedback: 0.5 }),
+  fx('amp', 'Clean Sparkle', { model: 'clean', gain: 0.3, treble: 0.7, presence: 0.6 }),
+  fx('amp', 'Blues Crunch', { model: 'blues', gain: 0.6, middle: 0.7 }),
+  fx('amp', 'Rock Rhythm', { model: 'rock', gain: 0.65, bass: 0.6, treble: 0.6 }),
+  fx('amp', 'Lead Sustain', { model: 'lead', gain: 0.85, middle: 0.65, presence: 0.6 }),
+  fx('amp', 'Heavy Chug', { model: 'heavy', gain: 0.9, bass: 0.7, middle: 0.3 }),
+  fx('amp', 'Bass Grit', { model: 'bass', gain: 0.45, bass: 0.7 }),
+  fx('cabinet', '4x12 Close', { speaker: '4x12' }),
+  fx('cabinet', '2x12 Room', { speaker: '2x12', mic: 'condenser', position: 'far' }),
+  fx('cabinet', '1x12 Off Axis', { speaker: '1x12', position: 'offAxis' }),
+  fx('cabinet', 'Bass 4x10', { speaker: '4x10bass' }),
+  fx('corpus', 'Marimba Body', { body: 'marimba', freq: 440, decay: 0.45, material: 0.7, mix: 0.6 }),
+  fx('corpus', 'Steel Plate', { body: 'plate', freq: 180, decay: 0.7, material: 0.05 }),
+  fx('corpus', 'Tuned String', { body: 'string', freq: 110, decay: 0.6, hit: 0.15 }),
+  fx('corpus', 'Drum Membrane', { body: 'membrane', freq: 90, decay: 0.35, mix: 0.7 }),
+  fx('corpus', 'Hollow Tube', { body: 'tube', freq: 330, decay: 0.5 }),
+  fx('spectralResonator', 'Harmonic Drone', { pitch: 36, decay: 4000, harmonics: 32, mix: 0.6 }),
+  fx('spectralResonator', 'Bell Shimmer', { pitch: 72, stretch: 0.6, harmonics: 16, decay: 2500 }),
+  fx('spectralResonator', 'Unison Choir', { pitch: 48, unison: 4, detune: 20, tilt: -0.5 }),
+  fx('spectralResonator', 'Metallic', { pitch: 60, stretch: -0.7, sharpness: 1 }),
+  fx('spectralTime', 'Frozen Pad', { freeze: true, delay: false, fade: 400, mix: 1 }),
+  fx('spectralTime', 'Spectral Echoes', { time: 375, feedback: 0.6, tilt: 0.4, delayMix: 0.6 }),
+  fx('spectralTime', 'Smeared Shimmer', { spray: 0.7, shift: 120, feedback: 0.7, mix: 0.4 }),
+  fx('spectralTime', 'Beat Freeze', { freeze: true, retrigger: true, freezeBeats: 1, fade: 30, delay: false, mix: 1 }),
+];
+
 // The Ripple Kit: the factory one-shots (kit.js) on the pads; their audio is made when loaded.
 export const FACTORY_KIT = makePreset('drums', 'Ripple Kit', {
   pads: Array.from({ length: L.PADS }, (_, i) => {

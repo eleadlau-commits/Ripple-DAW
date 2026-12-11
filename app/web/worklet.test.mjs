@@ -237,8 +237,12 @@ assert.equal(t.dropped, 0);
     for (let i = 0; i < 40; i++) q.process([], o);
     return out;
   };
-  for (const key of ['echo', 'drumBuss', 'roar', 'shifter', 'vocoder', 'hybrid']) {
-    const plain = run(key, false), shaped = run(key, true);
+  // Round three too (fx3): each, set to be heard, changes the sound.
+  const loud3 = { autoPan: { amount: 1, sync: false, rate: 5 }, beatRepeat: { interval: 0.5, offset: 0, grid: 0.125, gate: 2, mixMode: 'gate', pitch: -12 },
+    grainDelay: { mix: 1, pitch: 12 }, amp: { model: 'heavy', gain: 1 }, cabinet: { speaker: '4x12' }, corpus: { mix: 1, body: 'string', freq: 100 },
+    spectralResonator: { mix: 1, pitch: 40 }, spectralTime: { mix: 1, delayMix: 1, time: 100 } };
+  for (const key of ['echo', 'drumBuss', 'roar', 'shifter', 'vocoder', 'hybrid', ...Object.keys(loud3)]) {
+    const plain = run(key, false, loud3[key]), shaped = run(key, true, loud3[key]);
     assert.ok(shaped.every(Number.isFinite), `${key}: finite`);
     let diff = 0, ref = 0;
     for (let i = 128 * 50; i < plain.length; i++) { diff += Math.abs(shaped[i] - plain[i]); ref += Math.abs(plain[i]); }

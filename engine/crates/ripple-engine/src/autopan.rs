@@ -1,0 +1,383 @@
+//! Auto Pan: two LFOs move the left and right levels. Half a cycle apart (phase 180°) they pan
+//! the sound from side to side; together (phase 0°) they make a tremolo. The LFO runs free in
+//! Hz or locks to the song as a note value (it lands on the beat however playback got there),
+//! with an offset, six waves ([`crate::effects::Shape`]), a shape control that pushes the wave
+//! towards a square, and invert.
+//!
+//! The levels follow a sine law, so a full pan crosses the middle at -3 dB (equal power) rather
+//! than the -6 dB dip of a linear crossfade (the constant-power pan law; e.g. C. Roads, *The
+//! Computer Music Tutorial*, MIT Press 1996, "Spatialization"). The LFO is worked out every
+//! [`STEP`] frames and drawn straight between (it moves at most 40 times a second), and the
+//! levels glide over about a millisecond so square and random waves don't click.
+
+use crate::effects::{lfo_step, synced_phase, Clock, Shape};
+use crate::SAMPLE_RATE;
+
+const FS: f32 = SAMPLE_RATE as f32;
+/// How many numbers [`AutoPanSettings::from_floats`] reads.
+pub const AUTO_PAN_FLOATS: usize = 10;
+/// Frames between the LFO's worked-out points.
+const STEP: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoPanSettings {
+    pub on: bool,
+    /// How far the levels move, 0..1.
+    pub amount: f32,
+    pub shape: Shape,
+    /// The rate is a note value of the tempo (`beats`), not Hz.
+    pub sync: bool,
+    pub rate: f32,
+    pub beats: f32,
+    /// The right LFO's lead over the left, degrees (180: panning, 0: tremolo).
+    pub phase: f32,
+    /// Where in its cycle the LFO is on the beat, degrees.
+    pub offset: f32,
+    /// Pushes the wave towards a square, 0..1.
+    pub push: f32,
+    /// Turns the wave upside down.
+    pub invert: bool,
+}
+
+impl Default for AutoPanSettings {
+    fn default() -> Self {
+        Self {
+            on: false,
+            amount: 0.5,
+            shape: Shape::Sine,
+            sync: true,
+            rate: 1.0,
+            beats: 1.0,
+            phase: 180.0,
+            offset: 0.0,
+            push: 0.0,
+            invert: false,
+        }
+    }
+}
+
+impl AutoPanSettings {
+    /// on, amount, wave (sine triangle sawUp sawDown square random), sync, rate (Hz), beats,
+    /// phase (°), offset (°), shape, invert.
+    pub fn from_floats(v: &[f32]) -> Option<Self> {
+        if v.len() < AUTO_PAN_FLOATS {
+            return None;
+        }
+        Some(Self {
+            on: v[0] != 0.0,
+            amount: v[1].clamp(0.0, 1.0),
+            shape: Shape::from_index(v[2].max(0.0) as u32),
+            sync: v[3] != 0.0,
+            rate: v[4].clamp(0.01, 40.0),
+            beats: v[5].clamp(1.0 / 32.0, 16.0),
+            phase: v[6].clamp(0.0, 360.0),
+            offset: v[7].clamp(0.0, 360.0),
+            push: v[8].clamp(0.0, 1.0),
+            invert: v[9] != 0.0,
+        })
+    }
+
+    pub fn to_floats(&self) -> [f32; AUTO_PAN_FLOATS] {
+        let b = |x: bool| x as u32 as f32;
+        [
+            b(self.on),
+            self.amount,
+            Shape::ALL
+                .iter()
+                .position(|s| *s == self.shape)
+                .unwrap_or(0) as f32,
+            b(self.sync),
+            self.rate,
+            self.beats,
+            self.phase,
+            self.offset,
+            self.push,
+            b(self.invert),
+        ]
+    }
+}
+
+/// A wave value (-1..1) pushed towards a square by `push` (0..1): a soft clip whose gain grows
+/// with it, normalised so the peaks stay at ±1.
+#[inline]
+pub fn pushed(w: f32, push: f32) -> f32 {
+    if push <= 0.0 {
+        return w;
+    }
+    let k = 1.0 + 24.0 * push * push;
+    (k * w).tanh() / k.tanh()
+}
+
+/// One side's level for an LFO value `w` (-1..1) moving it by `amount`: 1 at the top of the
+/// wave, `cos(π/2·amount)` at the bottom, along a sine law.
+#[inline]
+pub fn side_gain(w: f32, amount: f32) -> f32 {
+    let depth = amount * 0.5 * (1.0 - w); // 0 (top) .. amount (bottom)
+    (std::f32::consts::FRAC_PI_2 * (1.0 - depth)).sin()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AutoPan {
+    s: AutoPanSettings,
+    /// The LFO's phase (cycles) and the random wave's held levels and generator.
+    phase: f64,
+    held: [f32; 2],
+    seed: u32,
+    /// The levels in use (they glide to the wave's).
+    gain: [f32; 2],
+    /// The wave at the last worked-out point, per side.
+    last: [f32; 2],
+    fresh: bool,
+}
+
+impl Default for AutoPan {
+    fn default() -> Self {
+        Self {
+            s: AutoPanSettings::default(),
+            phase: 0.0,
+            held: [1.0, -1.0],
+            seed: 0x6c07_8965,
+            gain: [1.0; 2],
+            last: [1.0; 2],
+            fresh: true,
+        }
+    }
+}
+
+impl AutoPan {
+    pub fn set(&mut self, s: &AutoPanSettings) {
+        self.s = *s;
+    }
+
+    pub fn on(&self) -> bool {
+        self.s.on
+    }
+
+    fn random(&mut self) -> f32 {
+        let mut x = self.seed;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.seed = x;
+        (x as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+
+    /// Both sides' wave values at the LFO's phase now.
+    fn wave(&self) -> [f32; 2] {
+        let s = &self.s;
+        let base = self.phase + s.offset as f64 / 360.0;
+        let sides = [base, base + s.phase as f64 / 360.0];
+        let mut out = [0.0; 2];
+        for (c, p) in sides.iter().enumerate() {
+            let w = pushed(s.shape.at(p.fract() as f32, self.held[c]), s.push);
+            out[c] = if s.invert { -w } else { w };
+        }
+        out
+    }
+
+    /// Moves the LFO on `step` cycles, drawing new random levels where a side's cycle turns.
+    fn advance(&mut self, step: f64) {
+        let s = self.s;
+        if s.shape == Shape::Random {
+            let base = self.phase + s.offset as f64 / 360.0;
+            for (c, off) in [0.0, s.phase as f64 / 360.0].into_iter().enumerate() {
+                let p = base + off;
+                if (p + step).floor() != p.floor() {
+                    self.held[c] = self.random();
+                }
+            }
+        }
+        self.phase = (self.phase + step).rem_euclid(1.0);
+    }
+
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32], clock: &Clock) {
+        if !self.s.on {
+            self.fresh = true;
+            return;
+        }
+        let s = self.s;
+        if s.sync && clock.playing {
+            self.phase = synced_phase(clock.quarters, s.beats);
+        }
+        let step = lfo_step(s.sync, s.rate, s.beats, clock.frames_per_beat);
+        if self.fresh {
+            let w = self.wave();
+            self.last = w;
+            self.gain = [side_gain(w[0], s.amount), side_gain(w[1], s.amount)];
+            self.fresh = false;
+        }
+        // Levels glide with a time constant of about a millisecond.
+        let glide = 1.0 - (-1.0 / (0.001 * FS)).exp();
+        let n = left.len().min(right.len());
+        let mut i = 0;
+        while i < n {
+            let len = STEP.min(n - i);
+            self.advance(step * len as f64);
+            let next = self.wave();
+            // The levels at the two points, drawn straight between (a sine per point, not per
+            // frame).
+            let from = [
+                side_gain(self.last[0], s.amount),
+                side_gain(self.last[1], s.amount),
+            ];
+            let to = [side_gain(next[0], s.amount), side_gain(next[1], s.amount)];
+            let inv = 1.0 / len as f32;
+            let dl = (to[0] - from[0]) * inv;
+            let dr = (to[1] - from[1]) * inv;
+            let [mut gl, mut gr] = self.gain;
+            let (mut tl, mut tr) = (from[0], from[1]);
+            for k in 0..len {
+                tl += dl;
+                tr += dr;
+                gl += glide * (tl - gl);
+                gr += glide * (tr - gr);
+                left[i + k] *= gl;
+                right[i + k] *= gr;
+            }
+            // Gliding towards silence must not crawl into denormals.
+            for g in [&mut gl, &mut gr] {
+                if *g < 1e-9 {
+                    *g = 0.0;
+                }
+            }
+            self.gain = [gl, gr];
+            self.last = next;
+            i += len;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clock(playing: bool, quarters: f64) -> Clock {
+        Clock {
+            playing,
+            quarters,
+            frames_per_beat: 24_000.0,
+        }
+    }
+
+    #[test]
+    fn levels_follow_a_sine_law() {
+        assert_eq!(side_gain(1.0, 1.0), 1.0);
+        assert!(side_gain(-1.0, 1.0).abs() < 1e-6);
+        // Half way: -3 dB.
+        assert!((side_gain(0.0, 1.0) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        // No amount: no change.
+        assert_eq!(side_gain(-1.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn push_squares_the_wave_and_keeps_its_peaks() {
+        assert_eq!(pushed(0.3, 0.0), 0.3);
+        assert!((pushed(1.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!(pushed(0.3, 1.0) > 0.95);
+        assert!(pushed(-0.3, 0.5) < -0.3);
+    }
+
+    #[test]
+    fn settings_come_back_from_their_numbers() {
+        let s = AutoPanSettings {
+            on: true,
+            shape: Shape::Square,
+            beats: 0.5,
+            invert: true,
+            ..Default::default()
+        };
+        assert_eq!(AutoPanSettings::from_floats(&s.to_floats()), Some(s));
+    }
+
+    /// The left and right levels over `frames` of constant input.
+    fn run(s: AutoPanSettings, c: Clock, frames: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut p = AutoPan::default();
+        p.set(&s);
+        let mut l = vec![1.0; frames];
+        let mut r = vec![1.0; frames];
+        for (bl, br) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            p.process(bl, br, &c);
+        }
+        (l, r)
+    }
+
+    #[test]
+    fn panning_moves_the_sides_in_turn_and_tremolo_together() {
+        let s = AutoPanSettings {
+            on: true,
+            amount: 1.0,
+            sync: false,
+            rate: 4.0,
+            ..Default::default()
+        };
+        let (l, r) = run(s, clock(false, 0.0), 24_000);
+        // At 4 Hz a quarter cycle is 3000 frames: the sine is at its top (left up, right down).
+        assert!(l[3000] > 0.99 && r[3000] < 0.05, "{} {}", l[3000], r[3000]);
+        assert!(l[9000] < 0.05 && r[9000] > 0.99, "{} {}", l[9000], r[9000]);
+        let (l, r) = run(
+            AutoPanSettings { phase: 0.0, ..s },
+            clock(false, 0.0),
+            24_000,
+        );
+        for i in (0..24_000).step_by(997) {
+            assert!((l[i] - r[i]).abs() < 1e-5);
+        }
+        assert!(l[9000] < 0.05);
+    }
+
+    #[test]
+    fn a_synced_lfo_lands_on_the_beat() {
+        // One cycle a beat, square: the first half of each beat is up on the left.
+        let s = AutoPanSettings {
+            on: true,
+            amount: 1.0,
+            shape: Shape::Square,
+            sync: true,
+            beats: 1.0,
+            ..Default::default()
+        };
+        // Starting a quarter beat in, playing: the wave is a quarter in too (still up).
+        let mut p = AutoPan::default();
+        p.set(&s);
+        let mut l = vec![1.0; 128];
+        let mut r = vec![1.0; 128];
+        p.process(&mut l, &mut r, &clock(true, 0.25));
+        assert!(l[127] > 0.99 && r[127] < 0.01);
+        // At 0.75 beats it is down on the left, wherever it was before.
+        let mut l = vec![1.0; 256];
+        let mut r = vec![1.0; 256];
+        p.process(&mut l, &mut r, &clock(true, 0.75));
+        assert!(l[255] < 0.01 && r[255] > 0.99, "{} {}", l[255], r[255]);
+        // An offset of half a cycle turns it round.
+        let mut p = AutoPan::default();
+        p.set(&AutoPanSettings { offset: 180.0, ..s });
+        let mut l = vec![1.0; 256];
+        let mut r = vec![1.0; 256];
+        p.process(&mut l, &mut r, &clock(true, 0.25));
+        assert!(l[255] < 0.01);
+    }
+
+    #[test]
+    fn square_edges_glide_instead_of_clicking() {
+        let s = AutoPanSettings {
+            on: true,
+            amount: 1.0,
+            shape: Shape::Square,
+            sync: false,
+            rate: 10.0,
+            ..Default::default()
+        };
+        let (l, _) = run(s, clock(false, 0.0), 9600);
+        let worst = l
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 0.05, "largest step {worst}");
+    }
+
+    #[test]
+    fn off_passes_the_sound_untouched() {
+        let (l, r) = run(AutoPanSettings::default(), clock(true, 0.0), 512);
+        assert!(l.iter().chain(&r).all(|&x| x == 1.0));
+    }
+}

@@ -10,8 +10,13 @@ fn main() {
     );
     // `-- round2`: only the round-two effects' and round-three instruments' rows.
     let only_round2 = std::env::args().nth(1).as_deref() == Some("round2");
-    round2();
-    if only_round2 {
+    // `-- round3`: only the round-three effects' rows.
+    let only_round3 = std::env::args().nth(1).as_deref() == Some("round3");
+    if !only_round3 {
+        round2();
+    }
+    round3();
+    if only_round2 || only_round3 {
         return;
     }
     for effects in [false, true] {
@@ -281,5 +286,13 @@ fn round2() {
         for &tracks in &[32, 64] {
             print(bench::run_synth2(tracks, 8, 128, 1000, fm));
         }
+    }
+}
+
+/// Effects round three, 64 tracks.
+fn round3() {
+    for (which, (what, _, _)) in bench::fx3_rows().iter().enumerate() {
+        println!("tracks each with a {what}:");
+        print(bench::run_fx3(64, 128, 1000, which));
     }
 }
