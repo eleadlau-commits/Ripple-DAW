@@ -599,7 +599,7 @@ export class Song {
     if (slot.kind === 'midi') {
       // A groove from the pool moves the slot's notes as an arrangement clip's (on its loop).
       const grooved = slot.groove ? L.slotTiming({ ...slot, notes: L.grooveNotes(slot.notes, slot.groove, L.groovePoolOf(this.room), 0) }, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 }) : t;
-      const notes = grooved.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]);
+      const notes = grooved.notes.map((n) => L.noteFrames(n, RATE));
       return { len, midi: { len, notes, controls: controlFrames(t.controls) }, ...env };
     }
     const a = await this.played({ media: slot.media, stretch: t.stretch });
@@ -738,7 +738,7 @@ export class Song {
     const seenMidi = new Set();
     for (const c of this.playedMidiClips()) {
       seenMidi.add(c.id);
-      const notes = c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]);
+      const notes = c.notes.map((n) => L.noteFrames(n, RATE));
       const controls = controlFrames(c.controls);
       const key = JSON.stringify([c.lane, c.len, notes, controls]);
       const was = this.midiPlaced.get(c.id);
@@ -1304,7 +1304,7 @@ export class Song {
     }
     const midi = this.playedMidiClips().map((c) => ({
       track: c.lane, start: Math.round(c.at * RATE), len: Math.round(c.len * RATE),
-      notes: c.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]),
+      notes: c.notes.map((n) => L.noteFrames(n, RATE)),
       controls: controlFrames(c.controls),
     }));
     const tempo = this.tempo();

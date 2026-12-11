@@ -23,6 +23,7 @@
 
 import * as L from '../../../core/lite.js';
 import * as N from './notes.js';
+import * as G from './notegen.js';
 import { Commands, keyName } from './commands.js';
 
 const KEYS_W = 52;
@@ -79,7 +80,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   let q = { grid: 0, amount: 100, start: true, end: false }; // grid 0: the roll's grid
   try { q = { ...q, ...JSON.parse(localStorage.getItem(Q_KEY) || '{}') }; } catch { /* defaults */ }
 
-  const st = { id: null, notes: [], cc: {}, sel: new Set(), grid: 0.25, scroll: 40, drag: null, focus: false, lastLen: 0.25, draw: false, fold: null, hint: null, lane: null, ccSel: null };
+  const st = { id: null, notes: [], cc: {}, sel: new Set(), grid: 0.25, scroll: 40, drag: null, focus: false, lastLen: 0.25, draw: false, fold: null, hint: null, lane: null, ccSel: null, expr: null };
   try { st.lane = localStorage.getItem(LANE_KEY_STORE) || null; } catch { /* private mode */ }
 
   // open(id, src) edits something other than an arrangement clip (a Session View slot): src =
@@ -193,6 +194,21 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     commit(label);
     draw();
   }
+
+  // A generator: adds notes even to an empty clip.
+  function generate(label, f) {
+    if (!st.id) return;
+    const out = f(st.notes);
+    st.notes = out.notes;
+    st.sel = out.ids;
+    commit(label);
+    draw();
+  }
+  // The span a generator fills: the clip's length in beats from its start (as shown).
+  const span = () => { const k = geo(); return { from: k.from, len: k.beats }; };
+  // The scale the generators keep to: the clip's when its scale is on.
+  const genScale = () => (scale().on ? scale() : null);
+  let seedCount = 0;
 
   function setScale(changes) {
     const s = { ...scale(), ...changes };
@@ -411,6 +427,34 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       g.fillStyle = out ? '#ffb547' : color;
       g.fillRect(x0 + 0.5, y + 0.5, x1 - x0 - 1, ROW - 1);
       g.globalAlpha = 1;
+      // A chance below 100%: a bar along the bottom, as long as the chance; a velocity range: a
+      // tick at the top end that goes up or down.
+      if (n.chance != null && n.chance < 1) {
+        g.fillStyle = 'rgba(0,0,0,0.55)';
+        g.fillRect(x0 + 1, y + ROW - 3, x1 - x0 - 2, 2);
+        g.fillStyle = '#ffffff';
+        g.fillRect(x0 + 1, y + ROW - 3, Math.max(1, (x1 - x0 - 2) * n.chance), 2);
+      }
+      if (n.velRange) {
+        g.fillStyle = 'rgba(255,255,255,0.85)';
+        g.fillRect(x1 - 3, n.velRange > 0 ? y + 1 : y + ROW / 2, 2, ROW / 2 - 1);
+      }
+      // Its own expression (MPE): the bend as a line from the note's middle (a row a
+      // semitone), slide and pressure as lines inside the note, low to high.
+      for (const [key, col] of [['bend', '#ffffff'], ['slide', '#7cf2ff'], ['pressure', '#ffd36b']]) {
+        const pts = n[key];
+        if (!pts?.length) continue;
+        const yOf = key === 'bend' ? (v) => y + ROW / 2 - v * ROW : (v) => y + ROW - 1 - v * (ROW - 2);
+        g.strokeStyle = col;
+        g.globalAlpha = st.expr && st.expr !== key ? 0.35 : 0.9;
+        g.lineWidth = 1.25;
+        g.beginPath();
+        g.moveTo(k.x(n.t + pts[0][0]), yOf(pts[0][1]));
+        for (const [t, v] of pts) g.lineTo(k.x(n.t + t), yOf(v));
+        g.lineTo(x1, yOf(pts[pts.length - 1][1]));
+        g.stroke();
+        g.globalAlpha = 1;
+      }
       if (st.sel.has(i)) { g.strokeStyle = '#ffffff'; g.lineWidth = 1.5; g.strokeRect(x0 + 0.75, y + 0.75, x1 - x0 - 1.5, ROW - 1.5); }
     });
     // The selection box.
@@ -522,6 +566,21 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     return moved.map((n, i) => (st.sel.has(i) && index.has(start[i].p) ? { ...n, p: list[index.get(start[i].p) + r] } : n));
   }
 
+  // A point of the note's expression being drawn at (x, y): time from the note's start (never
+  // back in time), the value from how far the pointer is above (or below) where it began: a
+  // row a semitone for a bend, 60 px the whole range for slide and pressure.
+  function exprPoint(d, k, x, y) {
+    const n = d.start[d.i];
+    const a = L.NOTE_EXPR[d.key];
+    const t = Math.max(0, Math.min(n.d, k.t(x) - n.t));
+    const v = d.key === 'bend' ? Math.round(((d.y0 - y) / ROW) * 100) / 100 : Math.max(a.min, Math.min(a.max, (d.y0 - y) / 60));
+    const last = d.pts[d.pts.length - 1];
+    if (last && t < last[0] + 1 / 256) { if (Math.abs(t - last[0]) < 1 / 256) last[1] = v; } else d.pts.push([t, v]);
+    const clean = L.noteExpr({ [d.key]: d.pts })[d.key];
+    st.notes = d.start.map((m, i) => (i === d.i ? { ...m, [d.key]: clean } : m));
+    st.hint = { x, y, text: d.key === 'bend' ? `${v > 0 ? '+' : ''}${v.toFixed(2)} st` : `${a.name} ${Math.round(v * 100)}%` };
+  }
+
   canvas.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || !clip()) return;
     st.focus = true;
@@ -563,6 +622,14 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       return;
     }
     const h = hit(x, y);
+    if (h && st.expr) {
+      // Expression mode (MPE): drawing over a note writes its bend, slide or pressure afresh.
+      st.sel = new Set([h.i]);
+      st.drag = { kind: 'expr', x0: x, y0: y, i: h.i, key: st.expr, start, moved: true, pts: [] };
+      exprPoint(st.drag, k, x, y);
+      draw();
+      return;
+    }
     if (h) {
       if (e.shiftKey && !e.altKey) { if (st.sel.has(h.i)) st.sel.delete(h.i); else st.sel.add(h.i); draw(); return; }
       if (!st.sel.has(h.i)) st.sel = new Set([h.i]);
@@ -612,6 +679,11 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       draw();
       return;
     }
+    if (d.kind === 'expr') {
+      exprPoint(d, k, x, y);
+      draw();
+      return;
+    }
     if (d.kind === 'box') {
       d.x = x;
       d.y = y;
@@ -650,6 +722,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     st.hint = null;
     if (!d) return;
     if (d.kind === 'box') { draw(); return; }
+    if (d.kind === 'expr') { commit(`Note ${L.NOTE_EXPR[d.key].name.toLowerCase()}`); return; }
     if (d.kind === 'cc-move' || d.kind === 'cc-paint') {
       setLane(lanePts());
       if (d.moved) commit(d.made ? 'Add controller point' : d.kind === 'cc-paint' ? 'Draw controller' : 'Move controller point');
@@ -773,6 +846,30 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   vel.title = 'The selection\'s velocity (Alt+V); Enter sets it';
   const velLabel = el('label', 'roll-label', 'Vel');
   velLabel.append(vel);
+  // Chance (Live 12's probability) and velocity range, for the selection; Enter sets them.
+  const numField = (min, max, title) => { const f = el('input', 'roll-vel'); f.type = 'number'; f.min = String(min); f.max = String(max); f.title = title; return f; };
+  const chanceIn = numField(0, 100, 'The selection\'s chance: how often in a hundred it plays (Alt+C); Enter sets it');
+  const chanceLabel = el('label', 'roll-label', 'Chance');
+  chanceLabel.append(chanceIn);
+  const rangeIn = numField(-127, 127, 'The selection\'s velocity range: how far each play\'s velocity can stray from its own, up or (below 0) down; Enter sets it');
+  const rangeLabel = el('label', 'roll-label', 'Vel ±');
+  rangeLabel.append(rangeIn);
+  // Generators and transformations (Live 12's MIDI tools), as lists that run what is picked.
+  const toolSel = (title, first, list) => {
+    const x = el('select', 'roll-select');
+    options(x, [['', first], ...list]);
+    x.title = title;
+    x.onchange = () => { const id = x.value; x.value = ''; x.blur(); if (id) run(id); };
+    return x;
+  };
+  // Expression mode (MPE): picks what drawing over a note writes.
+  const exprSel = el('select', 'roll-select');
+  options(exprSel, [['', 'Notes'], ...Object.entries(L.NOTE_EXPR).map(([key, a]) => [key, `Draw ${a.name.toLowerCase()}`])]);
+  exprSel.title = 'Per-note expression (MPE): draw a note\'s own bend, slide or pressure over it (Alt+X steps through)';
+  exprSel.onchange = () => { setExpr(exprSel.value || null); exprSel.blur(); };
+  function setExpr(key) { st.expr = key; exprSel.value = key || ''; draw(); }
+  const genSel = toolSel('Generate notes into the clip', 'Generate…', [['gen-euclid', 'Euclidean rhythm'], ['gen-seed', 'Seed (random in the scale)'], ['gen-stacks', 'Stacks (I–V–vi–IV)']]);
+  const xformSel = toolSel('Transform the selection, or every note', 'Transform…', [['strum', 'Strum up'], ['strum-down', 'Strum down'], ['flam', 'Flam'], ['arp-up', 'Arpeggiate up'], ['arp-updown', 'Arpeggiate up and down']]);
   const group = (...xs) => { const s = el('span', 'roll-group'); s.append(...xs); return s; };
   // Groove (Live's groove pool): one per clip, applied as it plays; Commit writes it into the notes.
   const grooveSel = el('select', 'roll-select roll-groove');
@@ -789,7 +886,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     if (st.src || !clip()?.groove) return;
     change('Commit groove', (w) => L.commitGroove(w, st.id));
   });
-  bar.append(name, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(grooveSel, gMore, commitBtn), group(legatoBtn, revBtn, invBtn), group(laneSel, clearLane), el('span', 'spacer'), velLabel, el('span', 'roll-hint', 'Esc closes'));
+  bar.append(name, group(drawBtn, gridSel), group(scaleBtn, rootSel, modeSel, foldBtn, foldScaleBtn), group(qBtn, qMore), group(grooveSel, gMore, commitBtn), group(legatoBtn, revBtn, invBtn), group(genSel, xformSel), group(exprSel), group(laneSel, clearLane), el('span', 'spacer'), velLabel, chanceLabel, rangeLabel, el('span', 'roll-hint', 'Esc closes'));
 
   // The groove pool's amounts: the global amount (0..130%) and the clip's groove's own.
   const slider = (max) => { const r = el('input', 'roll-amount'); r.type = 'range'; r.min = '0'; r.max = String(max); r.step = '1'; return r; };
@@ -840,7 +937,25 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     st.focus = true;
   });
 
+  const fieldEnter = (f, label, set) => f.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const v = Number(f.value);
+    if (Number.isFinite(v) && f.value !== '' && st.sel.size) edit(label, (n, s) => set(n, s, v));
+    f.blur();
+    st.focus = true;
+  });
+  fieldEnter(chanceIn, 'Chance', N.setChance);
+  fieldEnter(rangeIn, 'Velocity range', N.setVelRange);
+  const syncField = (f, r) => {
+    if (document.activeElement === f) return;
+    f.value = r && r.lo === r.hi ? String(r.lo) : '';
+    f.placeholder = r ? `${r.lo}–${r.hi}` : '—';
+    f.disabled = !st.sel.size;
+  };
+
   function syncVelocity() {
+    syncField(chanceIn, st.sel.size ? N.chanceOf(st.notes, st.sel) : null);
+    syncField(rangeIn, st.sel.size ? N.velRangeOf(st.notes, st.sel) : null);
     if (document.activeElement === vel) return;
     const v = st.sel.size ? N.velocityOf(st.notes, st.sel) : null;
     vel.value = v && v.lo === v.hi ? String(v.lo) : '';
@@ -957,6 +1072,38 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   add('legato', 'Legato: each note lasts until the next', ['Ctrl+L'], () => edit('Legato', N.legato));
   add('reverse', 'Reverse notes in time', ['Alt+R'], () => edit('Reverse', N.reverse));
   add('invert', 'Invert notes (upside down)', ['Alt+I'], () => edit('Invert', N.invert));
+  add('expr-mode', 'Expression mode: notes, then draw bend, slide, pressure', ['Alt+X'], () => {
+    const keys = [null, ...Object.keys(L.NOTE_EXPR)];
+    setExpr(keys[(keys.indexOf(st.expr) + 1) % keys.length]);
+  });
+  add('expr-clear', 'Clear the selection\'s expression (bend, slide and pressure)', [], () => edit('Clear expression', (n, s) => n.map((m, i) => {
+    if (!s.has(i)) return m;
+    const out = { ...m };
+    for (const key of Object.keys(L.NOTE_EXPR)) delete out[key];
+    return out;
+  })), has);
+  add('chance-field', 'Type the selection\'s chance', ['Alt+C'], () => { chanceIn.focus(); chanceIn.select(); }, has);
+  add('gen-euclid', 'Generate a Euclidean rhythm (5 hits in 16 steps) on the lowest selected pitch, or C1', [], () => {
+    const sel = [...st.sel].map((i) => st.notes[i]).filter(Boolean);
+    const pitch = sel.length ? Math.min(...sel.map((x) => x.p)) : 36;
+    generate('Euclidean rhythm', (n) => G.euclid(n, { ...span(), grid: Math.min(st.grid, 0.25), steps: 16, pulses: 5, pitch }));
+  });
+  add('gen-seed', 'Generate random notes in the scale (again for another set)', [], () => {
+    seedCount += 1;
+    const sc = genScale();
+    const root = 60 + (sc ? sc.root : 0);
+    generate('Seed', (n) => G.seed(n, { ...span(), grid: st.grid, count: Math.max(4, Math.round(span().len * 2)), lo: root, hi: root + 12, scale: sc, seed: ([...String(st.id)].reduce((h, ch) => Math.imul(h, 31) + ch.charCodeAt(0), 7) + seedCount) >>> 0 }));
+  });
+  add('gen-stacks', 'Generate chords on I–V–vi–IV in the scale', [], () => {
+    const sc = genScale() || { root: 0, mode: 'major' };
+    const each = Math.max(st.grid, span().len / 4);
+    generate('Stacks', (n) => G.stacks(n, { from: span().from, degrees: [1, 5, 6, 4], each, voices: 3, base: 48 + sc.root, scale: sc }));
+  });
+  add('strum', 'Strum chords upward', [], () => edit('Strum', (n, s) => G.strum(n, s, Math.min(st.grid, 1 / 32))));
+  add('strum-down', 'Strum chords downward', [], () => edit('Strum', (n, s) => G.strum(n, s, -Math.min(st.grid, 1 / 32))));
+  add('flam', 'Flam: a softer grace note before each note', [], () => edit('Flam', (n, s) => G.flam(n, s, { gap: 1 / 32 })));
+  add('arp-up', 'Arpeggiate chords upward on the grid', [], () => edit('Arpeggiate', (n, s) => G.arpeggiate(n, s, { grid: st.grid, style: 'up' })));
+  add('arp-updown', 'Arpeggiate chords up and down on the grid', [], () => edit('Arpeggiate', (n, s) => G.arpeggiate(n, s, { grid: st.grid, style: 'updown' })));
   add('split', 'Split notes at the grid', ['Ctrl+E'], () => edit('Split notes', (n, s) => N.split(n, s, st.grid)), has);
   add('join', 'Join notes of the same pitch', ['Ctrl+J'], () => edit('Join notes', N.join), has);
   add('select-all', 'Select all notes', ['Ctrl+A'], () => { st.sel = new Set(st.notes.map((_, i) => i)); draw(); });

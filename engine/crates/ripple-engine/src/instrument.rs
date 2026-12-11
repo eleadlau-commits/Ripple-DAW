@@ -3,7 +3,8 @@
 //! (on the control side), and plays the one chosen by `kind`; switching kinds lets go of what
 //! the old one held. Nothing here allocates, frees, locks or blocks once made.
 
-use crate::sampler::{DrumRack, Kind, Sampler};
+use crate::instparams as ip;
+use crate::sampler::{DrumRack, Kind, PadSettings, Sampler, SamplerSettings};
 use crate::wavetable::{Wavetable, WavetableSynth};
 use crate::{analog, drift, electric, fm, synth, EventKind, NoteEvent};
 use std::sync::Arc;
@@ -20,6 +21,23 @@ pub struct Builtin {
     pub fm: Box<fm::Fm>,
     pub analog: Box<analog::Analog>,
     pub electric: Box<electric::Electric>,
+    /// The settings each kind was last given, before its parameters ([`Builtin::set_params`])
+    /// are laid over them.
+    base: Box<Bases>,
+    /// The parameters automation, macros and clip envelopes move ([`crate::instparams`]):
+    /// the holder's kind code and numbers, or code 0 for none.
+    params: (u16, [f32; ip::MOST]),
+}
+
+/// See [`Builtin::base`].
+struct Bases {
+    synth: synth::SynthSettings,
+    sampler: SamplerSettings,
+    wavetable: crate::wavetable::WavetableSettings,
+    drift: drift::DriftSettings,
+    fm: fm::FmSettings,
+    /// The first pad's (a Drum Sampler is pad 0 of its chain's Drum Rack).
+    pad: PadSettings,
 }
 
 /// Room for the settings [`Builtin::set_synth3`] reads (the largest of the kinds it serves).
@@ -41,6 +59,129 @@ impl Builtin {
             fm: Box::new(fm::Fm::new(voices)),
             analog: Box::new(analog::Analog::new(voices)),
             electric: Box::new(electric::Electric::new(voices)),
+            base: Box::new(Bases {
+                synth: Default::default(),
+                sampler: Default::default(),
+                wavetable: Default::default(),
+                drift: Default::default(),
+                fm: Default::default(),
+                pad: Default::default(),
+            }),
+            params: (0, [0.0; ip::MOST]),
+        }
+    }
+
+    // ---- Settings, with the parameters laid over them (M19, crate::instparams) ----
+
+    pub fn set_synth(&mut self, s: &synth::SynthSettings) {
+        self.base.synth = *s;
+        self.apply(ip::SYNTH);
+    }
+
+    pub fn set_sampler(&mut self, s: &SamplerSettings) {
+        self.base.sampler = *s;
+        self.apply(ip::SAMPLER);
+    }
+
+    pub fn set_wavetable(&mut self, s: &crate::wavetable::WavetableSettings) {
+        self.base.wavetable = *s;
+        self.apply(ip::WAVETABLE);
+    }
+
+    pub fn set_drift(&mut self, s: &drift::DriftSettings) {
+        self.base.drift = *s;
+        self.apply(ip::DRIFT);
+    }
+
+    pub fn set_fm(&mut self, s: &fm::FmSettings) {
+        self.base.fm = *s;
+        self.apply(ip::FM);
+    }
+
+    /// A Drum Rack pad's settings; false if there is no such pad.
+    pub fn set_pad(&mut self, pad: usize, s: &PadSettings) -> bool {
+        if pad == 0 {
+            self.base.pad = *s;
+            self.apply(ip::DRUM_SAMPLER);
+            true
+        } else {
+            self.drums.set_pad(pad, s)
+        }
+    }
+
+    /// The parameters of a holder of kind `code` ([`crate::instparams`]), laid over that kind's
+    /// settings from now on (and over what it is given later); another code's go.
+    pub fn set_params(&mut self, code: u16, v: &[f32]) {
+        let n = ip::count(code);
+        if n == 0 || v.len() < n {
+            return;
+        }
+        let old = self.params.0;
+        self.params.0 = code;
+        self.params.1[..n].copy_from_slice(&v[..n]);
+        if old != code && old != 0 {
+            self.apply(old);
+        }
+        self.apply(code);
+    }
+
+    /// No parameters laid over the settings any more (the holder went).
+    pub fn clear_params(&mut self) {
+        let old = std::mem::replace(&mut self.params.0, 0);
+        if old != 0 {
+            self.apply(old);
+        }
+    }
+
+    /// Gives the kind of `code` its settings with the parameters over them, if they are its.
+    fn apply(&mut self, code: u16) {
+        let (pc, v) = (self.params.0, &self.params.1);
+        let over = pc == code;
+        let b = &*self.base;
+        match code {
+            ip::SYNTH => {
+                let mut s = b.synth;
+                if over {
+                    ip::apply_synth(&mut s, v);
+                }
+                self.synth.set(&s);
+            }
+            ip::SAMPLER => {
+                let mut s = b.sampler;
+                if over {
+                    ip::apply_sampler(&mut s, v);
+                }
+                self.sampler.set(&s);
+            }
+            ip::WAVETABLE => {
+                let mut s = b.wavetable;
+                if over {
+                    ip::apply_wavetable(&mut s, v);
+                }
+                self.wavetable.set(&s);
+            }
+            ip::DRIFT => {
+                let mut s = b.drift;
+                if over {
+                    ip::apply_drift(&mut s, v);
+                }
+                self.drift.set(&s);
+            }
+            ip::FM => {
+                let mut s = b.fm;
+                if over {
+                    ip::apply_fm(&mut s, v);
+                }
+                self.fm.set(&s);
+            }
+            ip::DRUM_SAMPLER => {
+                let mut s = b.pad;
+                if over {
+                    ip::apply_pad(&mut s, v);
+                }
+                self.drums.set_pad(0, &s);
+            }
+            _ => {}
         }
     }
 

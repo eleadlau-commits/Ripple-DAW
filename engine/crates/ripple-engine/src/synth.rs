@@ -284,6 +284,8 @@ struct Voice {
     filt: Env,
     /// The filter's two integrator states.
     ic: [f32; 2],
+    /// Its own expression (MPE).
+    x: crate::mpe::Expr,
 }
 
 impl Voice {
@@ -298,6 +300,7 @@ impl Voice {
         amp: Env::IDLE,
         filt: Env::IDLE,
         ic: [0.0; 2],
+        x: crate::mpe::Expr::REST,
     };
 
     fn active(&self) -> bool {
@@ -386,6 +389,7 @@ impl Synth {
         v.age = self.clock;
         v.amp.stage = Stage::Attack;
         v.filt.stage = Stage::Attack;
+        v.x = crate::mpe::Expr::REST;
         if fresh {
             *v = Voice {
                 phase: [0.0; 3],
@@ -421,6 +425,16 @@ impl Synth {
 
     /// A MIDI controller: pitch bend, the mod wheel, the sustain pedal.
     pub fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
+        if crate::mpe::per_note(kind) {
+            for v in self
+                .voices
+                .iter_mut()
+                .filter(|v| v.active() && v.note == number)
+            {
+                v.x.set(kind, value);
+            }
+            return;
+        }
         if self.controls.set(kind, number, value) {
             for v in &mut self.voices {
                 if v.gate && v.pedal {
@@ -481,10 +495,11 @@ impl Synth {
         let mut any = false;
         for v in self.voices.iter_mut().filter(|v| v.active()) {
             any = true;
-            let f1 = note_hz(v.note as f32) * ratio;
+            let f1 = note_hz(v.note as f32 + v.x.bend) * ratio;
             let dt = [f1 / FS, f1 * self.ratio2 / FS, f1 * 0.5 / FS];
-            let level = self.gain * (0.3 + 0.7 * v.velocity);
-            let base = s.cutoff.ln() + s.velocity_filter * v.velocity * std::f32::consts::LN_2;
+            let level = self.gain * (0.3 + 0.7 * v.velocity) * v.x.gain();
+            let base = s.cutoff.ln()
+                + (s.velocity_filter * v.velocity + v.x.octaves()) * std::f32::consts::LN_2;
             let n = left.len();
             let mut i = 0;
             while i < n {

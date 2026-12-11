@@ -198,3 +198,33 @@ export function inBox(notes, t0, t1, p0, p1) {
   const [pa, pb] = p0 < p1 ? [p0, p1] : [p1, p0];
   return new Set(notes.map((n, i) => (n.p >= pa && n.p <= pb && n.t < tb && n.t + n.d > ta ? i : -1)).filter((i) => i >= 0));
 }
+
+// ---- Chance and velocity range (core/lite.js noteOdds) ----
+
+// Sets the selection's chance (0..100 %); 100 takes it off.
+export const setChance = (notes, ids, pct) => mapSel(notes, ids, (n) => {
+  const rest = { ...n };
+  delete rest.chance;
+  const c = clamp(Math.round(pct), 0, 100);
+  return c >= 100 ? rest : { ...rest, chance: c / 100 };
+});
+
+// Sets the selection's velocity range (-127..127); 0 takes it off.
+export const setVelRange = (notes, ids, r) => mapSel(notes, ids, (n) => {
+  const rest = { ...n };
+  delete rest.velRange;
+  const v = clamp(Math.round(r), -127, 127);
+  return v === 0 ? rest : { ...rest, velRange: v };
+});
+
+// The selection's lowest and highest chance in per cent, or null for none.
+export function chanceOf(notes, ids) {
+  const cs = picked(notes, ids).map((n) => Math.round((n.chance ?? 1) * 100));
+  return cs.length ? { lo: Math.min(...cs), hi: Math.max(...cs) } : null;
+}
+
+// The selection's lowest and highest velocity range, or null for none.
+export function velRangeOf(notes, ids) {
+  const rs = picked(notes, ids).map((n) => n.velRange || 0);
+  return rs.length ? { lo: Math.min(...rs), hi: Math.max(...rs) } : null;
+}

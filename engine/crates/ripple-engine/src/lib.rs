@@ -33,12 +33,16 @@ pub mod fx;
 pub mod fx2;
 pub mod hybrid;
 pub mod inserts;
+pub mod instparams;
 pub mod instrument;
 pub mod master;
 pub mod midifx;
+pub mod mpe;
+pub mod odds;
 pub mod racks;
 pub mod session;
 pub mod shifter;
+mod simd;
 pub use clock::{Follow, FollowAction, Quant};
 pub use session::{NextView, PlayingView, SessionClip, SessionView, SlotEntry, SlotInfo, SCENES};
 pub mod autowarp;
@@ -215,6 +219,9 @@ pub struct Notes {
     longest: u64,
     /// Every lane's steps together, sorted by time.
     controls: Vec<Control>,
+    /// Each note's chance and velocity range ([`odds`]), beside `notes`; empty when every note
+    /// is sure.
+    odds: Vec<odds::Odds>,
 }
 
 impl Notes {
@@ -223,9 +230,26 @@ impl Notes {
     }
 
     /// Notes with controller lanes (pitch bend, CCs, pressure).
-    pub fn with_controls(mut notes: Vec<Note>, mut controls: Vec<Control>) -> Self {
-        notes.retain(|n| n.len > 0 && n.pitch < 128);
-        notes.sort_by_key(|n| n.start);
+    pub fn with_controls(notes: Vec<Note>, controls: Vec<Control>) -> Self {
+        Self::with_odds(notes, Vec::new(), controls)
+    }
+
+    /// Notes with their chances and velocity ranges (`odds[i]` is note `i`'s; missing ones are
+    /// sure) and controller lanes.
+    pub fn with_odds(notes: Vec<Note>, odds: Vec<odds::Odds>, mut controls: Vec<Control>) -> Self {
+        let mut both: Vec<(Note, odds::Odds)> = notes
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (n, odds.get(i).copied().unwrap_or_default()))
+            .filter(|(n, _)| n.len > 0 && n.pitch < 128)
+            .collect();
+        both.sort_by_key(|(n, _)| n.start);
+        let odds: Vec<odds::Odds> = if both.iter().all(|(_, o)| o.is_sure()) {
+            Vec::new()
+        } else {
+            both.iter().map(|(_, o)| *o).collect()
+        };
+        let notes: Vec<Note> = both.into_iter().map(|(n, _)| n).collect();
         let longest = notes.iter().map(|n| n.len).max().unwrap_or(0);
         controls.retain(|c| c.kind != EventKind::Note && c.number < 128 && c.value.is_finite());
         for c in &mut controls {
@@ -236,6 +260,16 @@ impl Notes {
             notes,
             longest,
             controls,
+            odds,
+        }
+    }
+
+    /// Note `i`'s velocity this pass (placed at `place`), or `None` when its chance skips it.
+    fn velocity_of(&self, i: usize, place: u64) -> Option<f32> {
+        let v = self.notes[i].velocity;
+        match self.odds.get(i) {
+            Some(o) if !o.is_sure() => odds::roll(*o, v, place, i as u64),
+            _ => Some(v),
         }
     }
 
@@ -452,16 +486,26 @@ pub enum EventKind {
     Bend,
     /// Channel pressure (aftertouch): `velocity` 0..1.
     Pressure,
+    /// A note's own pitch bend (MPE, [`mpe`]): `pitch` is the note, `velocity` semitones
+    /// (±[`mpe::BEND_RANGE`]).
+    NoteBend,
+    /// A note's own slide (MPE's timbre): `pitch` is the note, `velocity` 0..1.
+    NoteSlide,
+    /// A note's own pressure (polyphonic aftertouch): `pitch` is the note, `velocity` 0..1.
+    NotePressure,
 }
 
 impl EventKind {
     /// Its number across the engine's boundaries (wasm, the desktop's messages): 0 a CC, 1 pitch
-    /// bend, 2 channel pressure.
+    /// bend, 2 channel pressure, 3 a note's bend, 4 its slide, 5 its pressure.
     pub fn from_code(code: u32) -> Option<EventKind> {
         match code {
             0 => Some(EventKind::Cc),
             1 => Some(EventKind::Bend),
             2 => Some(EventKind::Pressure),
+            3 => Some(EventKind::NoteBend),
+            4 => Some(EventKind::NoteSlide),
+            5 => Some(EventKind::NotePressure),
             _ => None,
         }
     }
@@ -470,6 +514,7 @@ impl EventKind {
     pub fn clamp(self, value: f32) -> f32 {
         match self {
             EventKind::Bend => value.clamp(-1.0, 1.0),
+            EventKind::NoteBend => value.clamp(-mpe::BEND_RANGE, mpe::BEND_RANGE),
             _ => value.clamp(0.0, 1.0),
         }
     }
@@ -2565,6 +2610,38 @@ impl Track {
         }
     }
 
+    /// Lays the parameters its free chain's instrument holders changed over its instruments
+    /// (its own, its rack's chains'; crate::instparams). Cheap when none changed.
+    fn apply_inst_params(&mut self) {
+        let (inst, chains) = (&mut self.inst, &mut self.chain_insts);
+        self.units.take_params(|chain, code, eff, base| {
+            let v = instparams::moved(eff, base);
+            match chain {
+                None => inst.set_params(code, &v),
+                Some(c) => {
+                    if let Some(b) = chains.get_mut(c).and_then(|b| b.as_deref_mut()) {
+                        b.set_params(code, &v);
+                    }
+                }
+            }
+        });
+    }
+
+    /// The instrument a parameter holder in `slot` of its free chain stood for lets go of its
+    /// parameters (the holder went).
+    fn drop_inst_params(&mut self, slot: usize) {
+        let Some(k) = slot.checked_sub(self.units.slots()) else {
+            return;
+        };
+        let b = match k.checked_sub(1) {
+            None => Some(&mut self.inst),
+            Some(c) => self.chain_insts.get_mut(c).and_then(|b| b.as_deref_mut()),
+        };
+        if let Some(b) = b {
+            b.clear_params();
+        }
+    }
+
     /// Adds its built-in instrument's sound for one stretch of the block.
     fn builtin_process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
         self.inst.process(left, right)
@@ -3272,10 +3349,15 @@ impl Engine {
                 let returned = &mut self.returned;
                 let status = &self.status;
                 let mut free = |f: chain::Freed| give_back(returned, status, f.into());
+                let emptied = device.is_none();
                 let ok = if track == MASTER_SLOT {
                     self.master_units.set(slot, device, free)
                 } else if let Some(t) = self.tracks.get_mut(track) {
-                    t.units.set(slot, device, free)
+                    let ok = t.units.set(slot, device, free);
+                    if ok && emptied {
+                        t.drop_inst_params(slot);
+                    }
+                    ok
                 } else {
                     if let Some(d) = device {
                         free(chain::Freed::Instance(d));
@@ -4157,7 +4239,7 @@ impl Engine {
                 }
                 Command::SetInstrument { track, synth } if track >= racks::CHAIN_LANE => {
                     match (self.builtin_mut(track), synth) {
-                        (Some(b), Some(s)) => b.synth.set(&s),
+                        (Some(b), Some(s)) => b.set_synth(&s),
                         (Some(b), None) => b.release_all(),
                         _ => self.refuse(),
                     }
@@ -4181,7 +4263,7 @@ impl Engine {
                         match synth {
                             Some(s) => {
                                 t.instrument = true;
-                                t.inst.synth.set(&s);
+                                t.inst.set_synth(&s);
                             }
                             None => {
                                 t.instrument = false;
@@ -4427,7 +4509,7 @@ impl Engine {
                     None => self.refuse(),
                 },
                 Command::SetSampler { track, settings } => match self.builtin_mut(track) {
-                    Some(t) => t.sampler.set(&settings),
+                    Some(t) => t.set_sampler(&settings),
                     None => self.refuse(),
                 },
                 Command::SetSamplerZone {
@@ -4466,21 +4548,21 @@ impl Engine {
                 }
                 Command::SetWavetable { track, settings } => {
                     match self.builtin_mut(track) {
-                        Some(t) => t.wavetable.set(&settings),
+                        Some(t) => t.set_wavetable(&settings),
                         None => self.refuse(),
                     }
                     self.discard(Garbage::Settings(settings));
                 }
                 Command::SetDrift { track, settings } => {
                     match self.builtin_mut(track) {
-                        Some(t) => t.drift.set(&settings),
+                        Some(t) => t.set_drift(&settings),
                         None => self.refuse(),
                     }
                     self.discard(Garbage::Any(settings));
                 }
                 Command::SetFm { track, settings } => {
                     match self.builtin_mut(track) {
-                        Some(t) => t.fm.set(&settings),
+                        Some(t) => t.set_fm(&settings),
                         None => self.refuse(),
                     }
                     self.discard(Garbage::Any(settings));
@@ -4529,7 +4611,7 @@ impl Engine {
                 } => {
                     let ok = self
                         .builtin_mut(track)
-                        .is_some_and(|t| t.drums.set_pad(pad, &settings));
+                        .is_some_and(|t| t.set_pad(pad, &settings));
                     if !ok {
                         self.refuse();
                     }
@@ -5241,6 +5323,8 @@ fn render_track(
             &slot_units[..slot_device_count - slot_fixed],
         );
     }
+    // What automation, macros or the page changed of its instruments' parameters.
+    track.apply_inst_params();
     // A track that keys another before its fader still runs while muted or soloed away.
     // So does one whose MIDI another track plays.
     let pre_keying = (rt.heard_before_fader(ti) || rt.midi_heard[ti] > 0)
@@ -5350,8 +5434,11 @@ fn render_track(
         rt.take_midi(ti, monitoring, events);
         // In time order; at the same frame a note ends before one starts. Otherwise in the
         // order they came, so a controller's later step at a frame wins (a stable sort:
-        // the unstable one could swap a chased value with the step on the same frame).
-        dsp::sort_stable_by_key(events, &mut w.event_scratch, |e| (e.at, e.on));
+        // the unstable one could swap a chased value with the step on the same frame). A
+        // note's own expression comes after the note starts, so it reaches the note's voice.
+        dsp::sort_stable_by_key(events, &mut w.event_scratch, |e| {
+            (e.at, e.on as u8 + 2 * mpe::per_note(e.kind) as u8)
+        });
         // The MIDI effects change them before the instrument hears them.
         if track.midi_active() {
             let clock = midifx::FxClock {
@@ -5815,7 +5902,8 @@ fn chase_controls(clip: &MidiClip, from: u64, events: &mut Vec<NoteEvent>) {
     let mut seen = [(EventKind::Note, 0u8); CHASE];
     let mut count = 0;
     for c in all[..upto].iter().rev().take(CHASE_SCAN) {
-        if seen[..count].contains(&(c.kind, c.number)) {
+        // A note's own expression belongs to that note, not to the ones starting now.
+        if mpe::per_note(c.kind) || seen[..count].contains(&(c.kind, c.number)) {
             continue;
         }
         if events.len() == events.capacity() {
@@ -5857,6 +5945,7 @@ fn note_events_based(
     let to = from + n as u64;
     note_events_remapped(
         &clip.notes,
+        clip.start,
         at,
         rel,
         at(clip.len),
@@ -5895,11 +5984,14 @@ fn note_events_at(
     let skip_to = since.saturating_sub(start + notes.longest);
     let all = notes.as_slice();
     let first = all.partition_point(|n| n.start < skip_to);
-    for note in &all[first..] {
+    for (k, note) in all[first..].iter().enumerate() {
         let on = start + note.start;
         if on >= end || on >= to {
             break; // sorted by start: nothing later can start or end in this block
         }
+        let Some(velocity) = notes.velocity_of(first + k, start) else {
+            continue; // its chance skipped it this pass: neither on nor off
+        };
         let off = (on + note.len).min(end);
         // Missed (since `since`) but still sounding: it starts now.
         let on = if on >= since && on < from && off > from {
@@ -5916,7 +6008,7 @@ fn note_events_at(
                     (t - block) as u32,
                     is_on,
                     note.pitch,
-                    note.velocity,
+                    velocity,
                 ));
             }
         }
@@ -5950,10 +6042,12 @@ fn note_events_at(
 /// frame of theirs (from where they are placed) into a timeline frame now, `rel` the other
 /// way (fractional). Both keep the beat, so a note that sounds when the tempo changes ends on
 /// its beat, and none sounds twice or not at all. Notes end at `end` (a timeline frame now).
-/// A note never ends before it starts, however short the new tempo makes it.
+/// A note never ends before it starts, however short the new tempo makes it. `place` is where
+/// they were placed (their chances roll from it, so a tempo change can't re-roll a sounding note).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn note_events_remapped(
     notes: &Notes,
+    place: u64,
     at: impl Fn(u64) -> u64,
     rel: impl Fn(u64) -> f64,
     end: u64,
@@ -5974,7 +6068,7 @@ pub(crate) fn note_events_remapped(
     let lo_frame = if lo > 0.0 { lo as u64 } else { 0 };
     let all = notes.as_slice();
     let first = all.partition_point(|n| n.start < lo_frame.saturating_sub(notes.longest));
-    for note in &all[first..] {
+    for (k, note) in all[first..].iter().enumerate() {
         if note.start as f64 > hi {
             break;
         }
@@ -5982,6 +6076,11 @@ pub(crate) fn note_events_remapped(
         if on >= end || on >= to {
             break;
         }
+        // Placed where the tempo change can't move it: the arrangement's clip rolls the same
+        // way as [`note_events_at`] with its start, whatever the tempo did.
+        let Some(velocity) = notes.velocity_of(first + k, place) else {
+            continue;
+        };
         let off = at(note.start + note.len).max(on + 1).min(end);
         let on = if on >= since && on < from && off > from {
             from
@@ -5997,7 +6096,7 @@ pub(crate) fn note_events_remapped(
                     (t - block) as u32,
                     is_on,
                     note.pitch,
-                    note.velocity,
+                    velocity,
                 ));
             }
         }
