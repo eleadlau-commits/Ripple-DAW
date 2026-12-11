@@ -8,8 +8,14 @@ fn main() {
         "{:>7} {:>6} {:>10} {:>10} {:>8} {:>8}",
         "tracks", "block", "mean us", "worst us", "load", "worst"
     );
-    // `-- round2`: only the round-two effects' and round-three instruments' rows.
+    // `-- round2`: only the round-two effects' and round-three instruments' rows;
+    // `-- multicore`: only the worker pool's rows.
     let only_round2 = std::env::args().nth(1).as_deref() == Some("round2");
+    let only_multicore = std::env::args().nth(1).as_deref() == Some("multicore");
+    multicore();
+    if only_multicore {
+        return;
+    }
     // `-- round3`: only the round-three effects' rows.
     let only_round3 = std::env::args().nth(1).as_deref() == Some("round3");
     if !only_round3 {
@@ -269,6 +275,32 @@ fn report(effects: bool) {
                 r.worst_load() * 100.0
             );
         }
+    }
+}
+
+/// The worker pool: each row on the audio thread alone, then with the workers the desktop
+/// app uses (one fewer than the cores), best of 3.
+fn multicore() {
+    let workers = ripple_engine::pool::default_workers();
+    println!(
+        "multicore, 64 tracks x 128 frames: one thread against {workers} workers more (best of 3):"
+    );
+    for (what, run) in bench::MULTICORE_ROWS {
+        let best = |w: usize| {
+            (0..3)
+                .map(|_| bench::with_workers(w, || run(600)))
+                .min_by(|a, b| a.mean_us.total_cmp(&b.mean_us))
+                .unwrap()
+        };
+        let (one, many) = (best(0), best(workers));
+        println!(
+            "  {what}: {:.0} us ({:.0}%) -> {:.0} us ({:.0}%), {:.2}x",
+            one.mean_us,
+            one.load() * 100.0,
+            many.mean_us,
+            many.load() * 100.0,
+            one.mean_us / many.mean_us
+        );
     }
 }
 

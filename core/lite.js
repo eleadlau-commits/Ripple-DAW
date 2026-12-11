@@ -88,6 +88,12 @@
 //                it shares the audio) playing one take over a part of it, with short
 //                crossfades where two meet; every segment carries the same takeGroup.
 //   track        takeLanes?: true shows the track's takes as lanes under it
+//   track        frozen?: { media, at, len } Freeze (Live's Freeze Track): the track's own sound
+//                (its clips, instrument and devices, before its fader) rendered to a recording
+//                of the song (`media`, 48 kHz 32-bit float WAV) that plays from `at` for `len`
+//                seconds in place of them; its clips, instrument, devices and plug-ins are
+//                kept but bypassed until Unfreeze. Its fader, pan, sends and routing still play.
+//                Flatten turns the recording into a clip and drops what it was made from.
 //   track        midiChain?: ['midiArp' | 'midiChord' | 'midiScale' | 'midiLength' | 'midiRandom' |
 //                'midiVelocity', ...] the MIDI effects before the instrument, in order (Live's
 //                MIDI effects), each with its settings in the track field of that name:
@@ -1737,8 +1743,69 @@ export function instrumentMedia(world, roomId) {
       if (d.kind === 'sampler') for (const z of d.zones) out.add(z.media);
       if (d.kind === 'wavetable') for (const o of d.osc) if (o.table === 'user' && o.media) out.add(o.media);
     }
+    if (t.frozen) out.add(t.frozen.media);
   }
   return [...out];
+}
+
+// ---- Freeze and flatten ----
+
+// A track's frozen recording (see `frozen` above), or null.
+export function frozenOf(x) {
+  if (!x || !mediaOf(x.media)) return null;
+  return { media: x.media, at: Math.max(0, num(x.at, 0)), len: Math.max(0, num(x.len, 0)) };
+}
+
+// Whether a track can be frozen: an audio or instrument track (not a group: it plays its
+// tracks), not frozen already.
+export const canFreeze = (t) => !!t && !t.group && !t.frozen;
+
+// A frozen track as the engine plays it: its recording in place of its clips (the caller
+// leaves them out), with no instrument, MIDI effects, devices or plug-ins (bypassed, as Live
+// greys them); its fader, pan, sends and routing as they are.
+export function frozenTrack(t) {
+  if (!t?.frozen) return t;
+  return { ...t, instrument: null, plugins: [], devices: [], midiChain: [] };
+}
+
+// A track as a freeze renders it: its own sound at unity (√2 at the centre of the equal-power
+// pan law is 0 dB), unmuted, on no crossfader side, so the render's tap after its fader is its
+// sound before it.
+export function freezeRenderTrack(t) {
+  return { ...t, gain: Math.SQRT2, pan: 0, mute: false, solo: false, xfade: null };
+}
+
+// What a freeze renders: from the song's start to the end of the track's last clip, plus
+// `tail` seconds for its devices and instrument to ring out. `clips`: every clip of the song
+// (audio and MIDI, with lane, at and len). [start, end] seconds, or null with nothing to freeze.
+export function freezeSpan(clips, lane, tail = 4) {
+  const own = clips.filter((c) => c.lane === lane);
+  if (!own.length) return null;
+  const end = Math.max(...own.map((c) => c.at + c.len));
+  return [0, end + tail];
+}
+
+// Freezes track `lane` with its render `media` (`len` seconds from the song's start).
+export function setFrozen(world, roomId, lane, frozen) {
+  return setTrack(world, roomId, lane, { frozen: frozen ? frozenOf(frozen) : null });
+}
+
+// Flatten (Live's Flatten): a frozen track's recording becomes its one audio clip; its clips
+// go to the bin (recordings) or away (MIDI), and its instrument, MIDI effects, devices and
+// plug-ins are dropped, so it is an audio track playing what it played. Returns the new clip.
+export function flattenTrack(world, roomId, lane, { seconds } = {}) {
+  const t = tracksOf(world, roomId)[lane];
+  if (!t?.frozen) return null;
+  const f = t.frozen;
+  for (const c of clipsOf(world, roomId)) if (c.lane === lane) updateItem(world, c.id, { at: null });
+  const room = roomOf(world, roomId);
+  if (Array.isArray(room.midi)) updateRoom(world, roomId, { midi: room.midi.filter((c) => c.lane !== lane) });
+  const item = makeItem(world, roomId, {
+    kind: 'memo', media: f.media, mime: 'audio/wav', seconds: Math.round((seconds ?? f.len) * 1000) / 1000,
+    takeName: 'Take 1', text: `${t.name} (flattened)`, at: f.at, lane,
+  });
+  setTrack(world, roomId, lane, { frozen: null, instrument: null, instrumentKind: 'synth', plugins: [], devices: [], midiChain: [] });
+  return item;
 }
 
 // The effect slots a track has for plug-ins (after the instrument, before the EQ).
@@ -1875,6 +1942,7 @@ function normTrackFields(saved, lane) {
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
     takeLanes: !!saved?.takeLanes,
+    frozen: frozenOf(saved?.frozen),
     midiChain: midiChainOf(saved?.midiChain),
     ...Object.fromEntries(MIDI_FX.map((d) => [d.key, MIDI_FX_SETTINGS[d.key](saved?.[d.key])])),
   };
@@ -2124,7 +2192,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'plugins', 'automation', 'takeLanes', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });

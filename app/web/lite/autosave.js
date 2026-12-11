@@ -12,18 +12,29 @@
 // comments, media: [ids] }; files: media id → { mime, data } (base64, as the song keeps them).
 // A session is one open page; it holds a Web Lock while open, so another page never offers
 // (or deletes) a live page's record.
+//
+// Project versions (Save Version, as a versioned project folder keeps "Song 1", "Song 2"...):
+// named snapshots of the song, kept in the same store until deleted. A version holds what a
+// record holds (the song's text and its media ids) under its own id; its files share the
+// files store, so a version costs its text and only the audio added since. Versions:
+// { id, roomId, name, savedAt, title, room, items, links, comments, media }.
 
 export const EVERY = 30_000; // ms after a change
 const KEEP = 8; // records kept at most (the newest)
+export const MAX_VERSIONS = 100; // versions kept per song at most (the oldest go first)
 
 // The store, in IndexedDB. Each method returns a promise.
 export function idbStore(name = 'ripple-autosave') {
   let db = null;
   const open = () => db || (db = new Promise((resolve, reject) => {
-    const req = indexedDB.open(name, 1);
-    req.onupgradeneeded = () => {
-      req.result.createObjectStore('records', { keyPath: 'key' });
-      req.result.createObjectStore('files');
+    const req = indexedDB.open(name, 2);
+    req.onupgradeneeded = (e) => {
+      // 1: records and files; 2: project versions.
+      if (e.oldVersion < 1) {
+        req.result.createObjectStore('records', { keyPath: 'key' });
+        req.result.createObjectStore('files');
+      }
+      if (e.oldVersion < 2) req.result.createObjectStore('versions', { keyPath: 'id' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -46,14 +57,20 @@ export function idbStore(name = 'ripple-autosave') {
     file: (id) => run('files', 'readonly', (s) => s.get(id)),
     putFile: (id, f) => run('files', 'readwrite', (s) => s.put(f, id)),
     deleteFile: (id) => run('files', 'readwrite', (s) => s.delete(id)),
+    versions: () => run('versions', 'readonly', (s) => s.getAll()),
+    putVersion: (v) => run('versions', 'readwrite', (s) => s.put(v)),
+    deleteVersion: (id) => run('versions', 'readwrite', (s) => s.delete(id)),
   };
 }
 
 // The same, in memory (tests, and where IndexedDB is missing).
 export function memoryStore() {
-  const records = new Map(), files = new Map();
+  const records = new Map(), files = new Map(), versions = new Map();
   const copy = (x) => (x == null ? x : structuredClone(x));
   return {
+    versions: async () => [...versions.values()].map(copy),
+    putVersion: async (v) => { versions.set(v.id, copy(v)); },
+    deleteVersion: async (id) => { versions.delete(id); },
     records: async () => [...records.values()].map(copy),
     putRecord: async (r) => { records.set(r.key, copy(r)); },
     deleteRecord: async (key) => { records.delete(key); },
@@ -172,9 +189,55 @@ export class Autosave {
     await this.sweep();
   }
 
-  // Files no record names any more go.
+  // ---- Project versions ----
+
+  // Keeps the song as it is now as a version named `name` (a default name when empty):
+  // resolves with the version (without its text). Files first, each once, as a record's.
+  async saveVersion(name = '') {
+    if (!this.song.roomId) return null;
+    await this.writing;
+    const s = this.song.autosaveState();
+    for (const id of s.media) {
+      if (this.written.has(id)) continue;
+      const f = this.song.files[id];
+      if (f) await this.store.putFile(id, f);
+      this.written.add(id);
+    }
+    const mine = await this.versions();
+    const n = mine.length + 1;
+    const v = {
+      ...s, id: `${this.song.roomId}:${this.now()}:${Math.random().toString(36).slice(2, 8)}`,
+      roomId: this.song.roomId, name: String(name || '').trim().slice(0, 80) || `Version ${n}`, savedAt: this.now(),
+    };
+    await this.store.putVersion(v);
+    // The oldest go past MAX_VERSIONS.
+    const all = [...mine, v].sort((a, b) => b.savedAt - a.savedAt);
+    for (const old of all.slice(MAX_VERSIONS)) await this.store.deleteVersion(old.id);
+    if (all.length > MAX_VERSIONS) await this.sweep();
+    return versionInfo(v);
+  }
+
+  // The open song's versions, newest first: { id, name, savedAt, title } each.
+  async versions(roomId = this.song.roomId) {
+    const all = this.store.versions ? await this.store.versions() : [];
+    return all.filter((v) => v.roomId === roomId).sort((a, b) => b.savedAt - a.savedAt).map(versionInfo);
+  }
+
+  // A version's song as { room, items, links, comments, files }, as load() gives a record's.
+  async loadVersion(id) {
+    const v = (await this.store.versions()).find((x) => x.id === id);
+    return v ? { ...(await this.load(v)), name: v.name, savedAt: v.savedAt } : null;
+  }
+
+  async deleteVersion(id) {
+    await this.store.deleteVersion(id);
+    await this.sweep();
+  }
+
+  // Files no record or version names any more go.
   async sweep() {
-    const used = new Set((await this.store.records()).flatMap((r) => r.media || []));
+    const versions = this.store.versions ? await this.store.versions() : [];
+    const used = new Set([...(await this.store.records()), ...versions].flatMap((r) => r.media || []));
     for (const id of await this.store.fileKeys()) {
       if (used.has(id)) continue;
       await this.store.deleteFile(id);
@@ -182,6 +245,9 @@ export class Autosave {
     }
   }
 }
+
+// What a version list shows of a version.
+const versionInfo = (v) => ({ id: v.id, name: v.name, savedAt: v.savedAt, title: v.title });
 
 // "Today 14:32", "Yesterday 09:05", or "Dec 3, 18:40".
 export function when(t, now = Date.now()) {

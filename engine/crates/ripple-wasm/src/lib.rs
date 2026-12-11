@@ -233,6 +233,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
         max_latency: 0,
         returns: ripple_engine::RETURNS,
         voices: 16,
+        workers: 0,
     };
     let (engine, ctl) = new(config);
     let out = [vec![0.0; max_block as usize], vec![0.0; max_block as usize]];

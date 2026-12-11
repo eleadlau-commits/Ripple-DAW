@@ -6,6 +6,45 @@ use crate::{new, Clip, Command, Config, Engine, MidiClip, Note, Notes, Sample, S
 use std::sync::Arc;
 use std::time::Instant;
 
+thread_local! {
+    /// The worker threads the benchmark engines made on this thread get ([`with_workers`]).
+    static WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn workers() -> usize {
+    WORKERS.with(|w| w.get())
+}
+
+/// Runs `f` with every benchmark engine it makes using `workers` worker threads
+/// ([`Config::workers`]), then puts the count back.
+pub fn with_workers<R>(workers: usize, f: impl FnOnce() -> R) -> R {
+    let was = WORKERS.with(|w| w.replace(workers));
+    let r = f();
+    WORKERS.with(|w| w.set(was));
+    r
+}
+
+/// The multicore rows: 64 tracks at 128 frames of FM, Hybrid Reverb, Wavetable in unison
+/// and the whole mix, by name; each takes the number of blocks to time.
+#[allow(clippy::type_complexity)]
+pub const MULTICORE_ROWS: [(&str, fn(usize) -> Report); 6] = [
+    ("FM, 8 voices", |b| run_synth2(64, 8, 128, b, true)),
+    ("Instrument Rack, 8 synth chains with an EQ each", |b| {
+        run_instrument_rack(64, 128, b, 8, true)
+    }),
+    (
+        "Drum Rack, 16 pads with an EQ each, sending to a return",
+        |b| run_drum_rack(64, 128, b, true),
+    ),
+    ("Hybrid Reverb (convolution)", |b| run_fx2(64, 128, b, 7)),
+    ("Wavetable, 8 voices, unison 4", |b| {
+        run_wavetable(64, 8, 4, 128, b)
+    }),
+    ("the whole mix (groups, sidechains, sends)", |b| {
+        run_mix(64, 128, b)
+    }),
+];
+
 /// The result of one run.
 #[derive(Debug, Clone, Copy)]
 pub struct Report {
@@ -65,6 +104,7 @@ fn run_chain(
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let frames = SAMPLE_RATE as usize * 10;
     // A cheap deterministic noise so nothing can be optimised away.
@@ -264,6 +304,7 @@ fn mix(
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let frames = SAMPLE_RATE as usize * 40; // still sounding after the 12 s warm-up
     let mut x: u32 = 0x9e37_79b9;
@@ -434,6 +475,7 @@ pub fn run_long_midi(
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let step = SAMPLE_RATE as u64 / 8;
     for t in 0..tracks {
@@ -482,6 +524,7 @@ pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> R
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     for t in 0..tracks {
         let notes = (0..voices)
@@ -535,6 +578,7 @@ pub fn run_wavetable(
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let mut s = WavetableSettings::default();
     s.osc[1].on = true;
@@ -625,6 +669,7 @@ pub fn run_modulation(tracks: usize, block: usize, blocks: usize, space: bool) -
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let frames = SAMPLE_RATE as usize * 10;
     let mut x: u32 = 0x9e37_79b9;
@@ -717,6 +762,7 @@ pub fn run_inserts(tracks: usize, block: usize, blocks: usize, which: u32) -> Re
         max_latency: 256,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let frames = SAMPLE_RATE as usize * 10;
     let mut x: u32 = 0x9e37_79b9;
@@ -842,6 +888,7 @@ pub fn run_drums_tuned(tracks: usize, block: usize, blocks: usize, tuned: bool) 
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let mut x: u32 = 0x2545_f491;
     let mut noise = || {
@@ -962,6 +1009,7 @@ pub fn run_returns(tracks: usize, block: usize, blocks: usize) -> Report {
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let sample = noise_sample(0x51ed_270b, 0.2);
     for t in 0..tracks {
@@ -1188,6 +1236,7 @@ fn synth_tracks_with(
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     for t in 0..tracks {
         ctl.send(Command::SetInstrument {
@@ -1234,6 +1283,7 @@ pub fn run_follow_chain(tracks: usize, block: usize, blocks: usize) -> Report {
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let bar = SAMPLE_RATE as u64 * 2; // 4/4 at 120 bpm
     let sample = noise_sample(0x2f6b_1d3c, 0.2);
@@ -1342,6 +1392,7 @@ pub fn run_engine_follow_chain(tracks: usize, block: usize, blocks: usize) -> Re
         record_buffer: 4096,
         max_latency: 0,
         voices: 16,
+        workers: workers(),
         returns: crate::RETURNS,
     });
     let bar = SAMPLE_RATE as u64 * 2;
@@ -1483,6 +1534,7 @@ pub fn run_routing_burst(tracks: usize, tries: usize) -> f64 {
             max_latency: 0,
             returns: crate::RETURNS,
             voices: 16,
+            workers: workers(),
         });
         let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
         e.process(&mut l, &mut r);
@@ -1523,6 +1575,7 @@ pub fn run_shaped_clips(tracks: usize, block: usize, blocks: usize, shaped: bool
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let frames = SAMPLE_RATE as usize * 10;
     let sample = noise_sample(0x2545_f491, 0.2);
@@ -1574,6 +1627,7 @@ pub fn run_warped(
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let sample = noise_sample(0x3c6e_f372, 0.2);
     let beats = 16.0;
@@ -1639,6 +1693,7 @@ pub fn run_taps(tracks: usize, block: usize, blocks: usize, tapped: bool) -> Rep
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let sample = noise_sample(0x1357_9bdf, 0.2);
     for t in 0..tracks {
@@ -1705,6 +1760,7 @@ pub fn run_fx2(tracks: usize, block: usize, blocks: usize, which: u32) -> Report
         max_latency: 256,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let frames = SAMPLE_RATE as usize * 10;
     let mut x: u32 = 0x9e37_79b9;
@@ -1834,6 +1890,7 @@ pub fn run_synth2(tracks: usize, voices: usize, block: usize, blocks: usize, fm:
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     for t in 0..tracks {
         let notes = (0..voices)
@@ -1918,6 +1975,7 @@ pub fn run_rack(tracks: usize, block: usize, blocks: usize, chains: usize) -> Re
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let sample = noise_sample(0x2468_ace1, 0.2);
     let eq = [1.0, 40.0, 120.0, 2.0, 1000.0, -3.0, 0.9, 8000.0, 1.5];
@@ -2010,6 +2068,7 @@ pub fn run_instrument_rack(
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let eq = [1.0, 40.0, 120.0, 2.0, 1000.0, -3.0, 0.9, 8000.0, 1.5];
     for t in 0..tracks {
@@ -2104,6 +2163,7 @@ pub fn run_drum_rack(tracks: usize, block: usize, blocks: usize, fx: bool) -> Re
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let samples: Vec<Arc<Sample>> = (0..PADS as u32)
         .map(|i| noise_sample(0x2545_f491 ^ (i * 77_777), 0.2))
@@ -2305,6 +2365,7 @@ fn mix_with_sends(tracks: usize, block: usize, seed: u32) -> (Engine, crate::Con
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let sample = noise_sample(seed, 0.2);
     for t in 0..tracks {
@@ -2466,6 +2527,7 @@ pub fn run_device(tracks: usize, block: usize, blocks: usize, code: u16, effect:
         max_latency: 4096,
         returns: crate::RETURNS,
         voices: 16,
+        workers: workers(),
     });
     let frames = SAMPLE_RATE as usize * 10;
     let mut x: u32 = 0x9e37_79b9;

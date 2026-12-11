@@ -5,8 +5,14 @@ import { renderStems } from './stems.js';
 self.onmessage = async (e) => {
   // A job to render here (the master, or stems: { lanes, withFx, normalise }), or audio already
   // rendered (by the desktop engine) to encode.
-  const { wasm, job, format, target, rendered, stems } = e.data;
+  const { wasm, job, format, target, rendered, stems, raw } = e.data;
   try {
+    if (raw) {
+      // A freeze: the stems as rendered (no encoding), for the page to keep as WAV.
+      const out = renderStems(wasm, job, raw.lanes, {}, (p) => self.postMessage({ type: 'progress', p }));
+      self.postMessage({ type: 'done', stems: out.stems }, out.stems.flatMap((s) => [s.left.buffer, s.right.buffer]));
+      return;
+    }
     const mp3 = format.kind === 'mp3' ? await fetch(new URL('../ripple_mp3.wasm', import.meta.url)).then((r) => {
       if (!r.ok) throw new Error('the MP3 encoder is not built: run scripts/build-web.sh');
       return r.arrayBuffer();

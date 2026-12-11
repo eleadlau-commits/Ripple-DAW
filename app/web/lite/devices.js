@@ -118,7 +118,15 @@ export function createDevices({ root, song, engine, change, ui }) {
       const err = song.pluginErrors?.get(key);
       if (p) label.title = p.name;
       if (err) { label.classList.add('error'); label.title = err; }
+      const crashed = p && song.pluginCrashed?.has(key);
+      if (crashed) { row.classList.add('crashed'); label.title = `${p.name} crashed in its sandbox; the rest played on`; }
       row.append(h('small', null, slot === -1 ? 'Inst' : String(slot + 1)), label);
+      if (crashed) {
+        const re = h('button', 'dev-btn plug-crashed', 'crashed: reload');
+        re.title = `Load ${p.name} again, with its last settings`;
+        re.onclick = (e) => { e.stopPropagation(); song.reloadPlugin(t.lane, slot); };
+        row.append(re);
+      }
       if (p) {
         label.onclick = (e) => { e.stopPropagation(); open = open === key ? null : key; render(); };
         if (song.pluginEditors?.has(key)) {
@@ -2222,9 +2230,10 @@ export function createDevices({ root, song, engine, change, ui }) {
   }
 
   let shown = '';
-  const shownKey = () => (ui.master ? 'master' : ui.ret != null ? `ret${ui.ret}` : `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}`);
+  const shownKey = () => (ui.master ? 'master' : ui.ret != null ? `ret${ui.ret}` : `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}|${ui.tracks[ui.lane]?.frozen ? 'frozen' : ''}`);
   function render() {
     root.replaceChildren();
+    root.classList.remove('frozen');
     padEls = null;
     shown = shownKey();
     masterGr = limiterGr = null;
@@ -2242,6 +2251,22 @@ export function createDevices({ root, song, engine, change, ui }) {
     const t = ui.tracks[ui.lane];
     if (!t) return;
     const c = selectedClip();
+    if (t.frozen) {
+      // Frozen: the chain is bypassed and greyed, as in Live; it can't be changed until
+      // Unfreeze (its recording would no longer match it).
+      root.classList.add('frozen');
+      const banner = h('div', 'frozen-banner');
+      banner.append(h('span', 'frozen-text', `❄ ${t.name} is frozen: it plays its recording; its instrument and devices are bypassed.`));
+      const un = h('button', 'frozen-unfreeze', 'Unfreeze');
+      un.onclick = () => change('Unfreeze track', (w, r) => L.setFrozen(w, r, t.lane, null));
+      banner.append(un);
+      root.append(banner);
+      const chain = h('div', 'frozen-chain');
+      chain.inert = true;
+      chain.append(...trackFx(t));
+      root.append(chain, h('div', 'spacer'));
+      return;
+    }
     if (c) root.append(clipDevice(c));
     root.append(...trackFx(t), h('div', 'spacer'));
   }

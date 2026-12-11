@@ -71,6 +71,16 @@
   <input id="palette-input" placeholder="Type a command" spellcheck="false" autocomplete="off">
   <ul id="palette-list"></ul>
 </div>
+<div id="versions-box" class="dialog" role="dialog" aria-labelledby="versions-title" hidden>
+  <h2 id="versions-title">Project versions</h2>
+  <p class="hint">Named snapshots of the song, kept on this computer with its audio. Restoring one is a step you can undo.</p>
+  <label>Name
+    <input id="version-name" spellcheck="false" autocomplete="off" placeholder="Version 1">
+  </label>
+  <div class="row"><button id="version-save" class="on">Save version</button></div>
+  <ol id="versions-list" class="versions"></ol>
+  <div class="row"><button id="versions-close" class="ghost">Close</button></div>
+</div>
 <div id="export-box" class="dialog" hidden>
   <h2>Export audio</h2>
   <label>Format

@@ -182,6 +182,46 @@ pub fn order(feeds: &[Feeds], hears: &[Hears], s: &mut OrderScratch, out: &mut V
     out.len() == n
 }
 
+/// The routing levels of `order` (made by [`order`]): a track's level is one more than the
+/// highest level of what feeds it or what it hears (0 for a track that hears nothing). Puts in
+/// `ends` where each level ends in `order`. [`order`]'s queue already lists the tracks level by
+/// level (a track joins it when the last of what it depends on runs, and that is one of the
+/// highest level), so each level is one stretch of it; where one is not (never, but cheap to
+/// check), the stretch ends there, so a level never holds two tracks where one hears the
+/// other. Linear in the tracks and their edges; never allocates (`level` has room for every
+/// track, `ends` for one more).
+pub fn levels(
+    order: &[usize],
+    feeds: &[Feeds],
+    hears: &[Hears],
+    level: &mut [u32],
+    ends: &mut Vec<usize>,
+) {
+    let n = order.len();
+    level[..n].fill(0);
+    // What each track depends on is in `hears` (its sources) and in the others' `feeds`:
+    // push levels forward along the order.
+    for &v in order {
+        let mut l = level[v];
+        for &k in hears[v].iter().flatten() {
+            l = l.max(level[k] + 1);
+        }
+        level[v] = l;
+        for &g in feeds[v].iter().flatten() {
+            level[g] = level[g].max(l + 1);
+        }
+    }
+    ends.clear();
+    for i in 1..n {
+        if level[order[i]] != level[order[i - 1]] {
+            ends.push(i);
+        }
+    }
+    if n > 0 {
+        ends.push(n);
+    }
+}
+
 /// Whether track `t` may sound under solo: it is soloed, or a group it feeds (at any depth)
 /// is, or a track feeding it (at any depth) is, so a soloed track's groups carry it to the
 /// master and a soloed group brings its children.
@@ -224,6 +264,10 @@ pub(crate) struct Routing {
     pub crossfader: f32,
     /// Tracks in the order they run, then the returns.
     pub order: Vec<usize>,
+    /// Where each routing level of the tracks ends in `order` (the tracks of one level hear
+    /// nothing of each other, so they may run side by side; see [`levels`]).
+    pub level_ends: Vec<usize>,
+    level: Vec<u32>,
     scratch: Vec<usize>,
     graph: OrderScratch,
     feeds: Vec<Feeds>,
@@ -309,6 +353,8 @@ impl Routing {
             side: vec![None; all],
             crossfader: 0.0,
             order: Vec::with_capacity(all),
+            level_ends: Vec::with_capacity(all + 1),
+            level: vec![0; all],
             scratch: Vec::with_capacity(all),
             graph: OrderScratch::new(all),
             feeds: vec![[None; 2]; all],
@@ -349,6 +395,7 @@ impl Routing {
             pair: vec![[0; crate::RETURNS]; returns],
         };
         r.order.extend(0..all);
+        r.level_ends.push(tracks);
         r
     }
 
@@ -524,6 +571,13 @@ impl Routing {
         ) {
             return false;
         }
+        levels(
+            &self.scratch,
+            &self.feeds[..t],
+            &self.hears[..t],
+            &mut self.level,
+            &mut self.level_ends,
+        );
         // The returns come after every track, in their own order (each feeds only later ones).
         self.scratch.extend(t..self.outputs.len());
         std::mem::swap(&mut self.order, &mut self.scratch);
@@ -645,29 +699,6 @@ impl Routing {
                 .is_some_and(|r| self.late_heard[r][tap.index()])
     }
 
-    /// Keeps return t's tap (just written) for the tracks that hear it next block; nothing for
-    /// a track.
-    pub fn keep_late_tap(&mut self, t: usize, n: usize, tap: Tap) {
-        let Some(r) = t.checked_sub(self.tracks) else {
-            return;
-        };
-        let k = tap.index();
-        if !self.late_heard[r][k] || !self.tapped[k][t] {
-            return;
-        }
-        let m = self.max_block;
-        let a = self.at(t, 0);
-        let slot = self.late_slot(r, tap) * 2 * m;
-        let n = n.min(m);
-        for c in 0..2 {
-            let (src, dst) = (a + c * m, slot + c * m);
-            self.late[dst..dst + n].copy_from_slice(&self.taps[k][src..src + n]);
-            self.late[dst + n..dst + m].fill(0.0);
-        }
-        let ok = self.late_slot(r, tap);
-        self.late_ok[ok] = true;
-    }
-
     /// Whether anything listens to track t before its fader (it then runs while muted).
     pub fn heard_before_fader(&self, t: usize) -> bool {
         self.heard[t][Tap::PreFx.index()] + self.heard[t][Tap::PostFx.index()] > 0
@@ -682,23 +713,6 @@ impl Routing {
         let a = self.at(t, 0);
         let m = self.max_block;
         (&self.taps[k][a..a + n], &self.taps[k][a + m..a + m + n])
-    }
-
-    /// Writes track t's tap from l and r.
-    pub fn set_tap(&mut self, t: usize, l: &[f32], r: &[f32], tap: Tap) {
-        let (tl, tr) = self.tap_mut(t, l.len(), tap);
-        tl.copy_from_slice(l);
-        tr.copy_from_slice(r);
-    }
-
-    /// Track t's tap to write, n frames; counted as written.
-    pub fn tap_mut(&mut self, t: usize, n: usize, tap: Tap) -> (&mut [f32], &mut [f32]) {
-        let a = self.at(t, 0);
-        let m = self.max_block;
-        let k = tap.index();
-        self.tapped[k][t] = true;
-        let (l, r) = self.taps[k][a..a + 2 * m].split_at_mut(m);
-        (&mut l[..n], &mut r[..n])
     }
 
     /// Where a late source's tap (return `src`, or the master at `src == returns`) is kept.
@@ -784,28 +798,210 @@ impl Routing {
         }
         (l, r)
     }
+}
 
-    /// Hands track t's MIDI for this block to the tracks that hear it, if any do.
-    pub fn give_midi(&mut self, t: usize, events: &[crate::NoteEvent]) {
-        if self.midi_heard[t] == 0 {
-            return;
+/// The routing as the tracks of one level see it while they run side by side
+/// ([`crate::Engine`]'s worker pool): everything that only changes between blocks is read
+/// through [`Routing`] itself (this derefs to it), and the parts tracks write while they run
+/// (their taps, their MIDI for other tracks, their bus as they read it; a return's late taps)
+/// are reached through raw pointers, each track only its own. Made from `&mut Routing`, so
+/// nothing else touches the routing while it lives.
+///
+/// The methods here shadow [`Routing`]'s of the same names, so a track's code reads the same
+/// either way.
+pub(crate) struct RtView<'a> {
+    r: &'a Routing,
+    taps: [*mut f32; TAPS],
+    tapped: [*mut bool; TAPS],
+    late: *mut f32,
+    late_ok: *mut bool,
+    midi_out: *mut Vec<crate::NoteEvent>,
+    midi_made: *mut bool,
+    bus: *mut f32,
+}
+
+// SAFETY: the tracks of one level write only their own slots through the pointers (their own
+// tap, bus and MIDI rows; returns, which write the late taps, never run side by side), and
+// read only the slots of the tracks they hear, which ran at an earlier level and are not
+// written again this block. `Routing` itself is only read.
+unsafe impl Sync for RtView<'_> {}
+
+impl std::ops::Deref for RtView<'_> {
+    type Target = Routing;
+    fn deref(&self) -> &Routing {
+        self.r
+    }
+}
+
+impl<'a> RtView<'a> {
+    pub fn new(r: &'a mut Routing) -> Self {
+        let taps = [
+            r.taps[0].as_mut_ptr(),
+            r.taps[1].as_mut_ptr(),
+            r.taps[2].as_mut_ptr(),
+        ];
+        let tapped = [
+            r.tapped[0].as_mut_ptr(),
+            r.tapped[1].as_mut_ptr(),
+            r.tapped[2].as_mut_ptr(),
+        ];
+        let late = r.late.as_mut_ptr();
+        let late_ok = r.late_ok.as_mut_ptr();
+        let midi_out = r.midi_out.as_mut_ptr();
+        let midi_made = r.midi_made.as_mut_ptr();
+        let bus = r.bus.as_mut_ptr();
+        RtView {
+            r,
+            taps,
+            tapped,
+            late,
+            late_ok,
+            midi_out,
+            midi_made,
+            bus,
         }
-        let out = &mut self.midi_out[t];
-        out.clear();
-        let room = out.capacity();
-        out.extend_from_slice(&events[..events.len().min(room)]);
-        self.midi_made[t] = true;
     }
 
-    /// Adds to `events` the MIDI track t hears from other tracks this block: all of it while
-    /// it listens (`listening`), and otherwise only note-offs, so nothing hangs. Up to the
-    /// capacity of `events`.
+    /// Track t's tap (see [`Routing::tap`]).
+    pub fn tap(&self, t: usize, n: usize, tap: Tap) -> (&[f32], &[f32]) {
+        let k = tap.index();
+        let m = self.r.max_block;
+        let all = self.r.outputs.len();
+        assert!(t < all && n <= m);
+        // SAFETY: in bounds (t < all, n <= max_block); see the type's note on who writes.
+        unsafe {
+            if !*self.tapped[k].add(t) {
+                return (&self.r.zeros[..n], &self.r.zeros[..n]);
+            }
+            let a = self.taps[k].add(self.r.at(t, 0));
+            (
+                std::slice::from_raw_parts(a, n),
+                std::slice::from_raw_parts(a.add(m), n),
+            )
+        }
+    }
+
+    /// Writes track t's tap from l and r.
+    pub fn set_tap(&self, t: usize, l: &[f32], r: &[f32], tap: Tap) {
+        let (tl, tr) = self.tap_mut(t, l.len(), tap);
+        tl.copy_from_slice(l);
+        tr.copy_from_slice(r);
+    }
+
+    /// Track t's tap to write; only track t's own code calls it.
+    #[allow(clippy::mut_from_ref)]
+    pub fn tap_mut(&self, t: usize, n: usize, tap: Tap) -> (&mut [f32], &mut [f32]) {
+        let k = tap.index();
+        let m = self.r.max_block;
+        assert!(t < self.r.outputs.len() && n <= m);
+        // SAFETY: in bounds; track t's rows are written by track t alone.
+        unsafe {
+            *self.tapped[k].add(t) = true;
+            let a = self.taps[k].add(self.r.at(t, 0));
+            (
+                std::slice::from_raw_parts_mut(a, n),
+                std::slice::from_raw_parts_mut(a.add(m), n),
+            )
+        }
+    }
+
+    /// Track t's bus, as it reads what its children sent (see [`Routing::bus_mut`]).
+    #[allow(clippy::mut_from_ref)]
+    pub fn bus_mut(&self, t: usize, n: usize) -> (&mut [f32], &mut [f32]) {
+        let m = self.r.max_block;
+        assert!(t < self.r.outputs.len() && n <= m);
+        // SAFETY: in bounds; a bus is fed only after its track's level ran.
+        unsafe {
+            let a = self.bus.add(self.r.at(t, 0));
+            (
+                std::slice::from_raw_parts_mut(a, n),
+                std::slice::from_raw_parts_mut(a.add(m), n),
+            )
+        }
+    }
+
+    /// A late source's tap (see [`Routing::late`]).
+    pub fn late(&self, src: usize, tap: Tap, n: usize) -> (&[f32], &[f32]) {
+        let k = self.r.late_slot(src, tap);
+        let m = self.r.max_block;
+        assert!(k < self.r.late_ok.len() && n <= m);
+        // SAFETY: in bounds; late taps are written only by returns, which run one at a time.
+        unsafe {
+            if !*self.late_ok.add(k) {
+                return (&self.r.zeros[..n], &self.r.zeros[..n]);
+            }
+            let a = self.late.add(k * 2 * m);
+            (
+                std::slice::from_raw_parts(a, n),
+                std::slice::from_raw_parts(a.add(m), n),
+            )
+        }
+    }
+
+    /// Keeps return t's tap for the next block.
+    pub fn keep_late_tap(&self, t: usize, n: usize, tap: Tap) {
+        let Some(r) = t.checked_sub(self.r.tracks) else {
+            return;
+        };
+        let k = tap.index();
+        if !self.r.late_heard[r][k] {
+            return;
+        }
+        let m = self.r.max_block;
+        let n = n.min(m);
+        let slot = self.r.late_slot(r, tap);
+        // SAFETY: in bounds (the late rows are sized for every return's taps); returns run
+        // one at a time, and only they write these rows.
+        unsafe {
+            if !*self.tapped[k].add(t) {
+                return;
+            }
+            let src = self.taps[k].add(self.r.at(t, 0));
+            let dst = self.late.add(slot * 2 * m);
+            for c in 0..2 {
+                std::ptr::copy_nonoverlapping(src.add(c * m), dst.add(c * m), n);
+                std::slice::from_raw_parts_mut(dst.add(c * m + n), m - n).fill(0.0);
+            }
+            *self.late_ok.add(slot) = true;
+        }
+    }
+
+    /// What track t hears from its Audio From (see [`Routing::source`]).
+    pub fn source(&self, t: usize, n: usize) -> Option<(Stereo<'_>, bool)> {
+        let (src, tap) = self.r.from[t]?;
+        Some(match src {
+            Source::Lane(s) if s < self.r.tracks => (self.tap(s, n, tap), false),
+            Source::Lane(s) => (self.late(s - self.r.tracks, tap, n), true),
+            Source::Master => (self.late(self.r.returns(), Tap::PostMixer, n), true),
+        })
+    }
+
+    /// Hands track t's MIDI to the tracks that hear it.
+    pub fn give_midi(&self, t: usize, events: &[crate::NoteEvent]) {
+        if self.r.midi_heard[t] == 0 {
+            return;
+        }
+        assert!(t < self.r.outputs.len());
+        // SAFETY: track t's row, written by track t alone; within its capacity.
+        unsafe {
+            let out = &mut *self.midi_out.add(t);
+            out.clear();
+            let room = out.capacity();
+            out.extend_from_slice(&events[..events.len().min(room)]);
+            *self.midi_made.add(t) = true;
+        }
+    }
+
+    /// The MIDI track t hears from other tracks.
     pub fn take_midi(&self, t: usize, listening: bool, events: &mut Vec<crate::NoteEvent>) {
-        for s in self.midi_ins[t].iter().flatten() {
-            if !self.midi_made[*s] {
+        for &s in self.r.midi_ins[t].iter().flatten() {
+            assert!(s < self.r.outputs.len());
+            // SAFETY: the rows of tracks t hears, made at an earlier level.
+            let (made, out) = unsafe { (*self.midi_made.add(s), &*self.midi_out.add(s)) };
+            if !made {
                 continue;
             }
-            for e in &self.midi_out[*s] {
+            for e in out {
                 if events.len() == events.capacity() {
                     return;
                 }
@@ -981,6 +1177,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn each_level_is_one_stretch_of_the_order_and_none_hears_its_own_level() {
+        let mut seed = 11u64;
+        for _ in 0..500 {
+            let n = 1 + rng(&mut seed) % 40;
+            let pick = |seed: &mut u64| rng(seed).is_multiple_of(3).then(|| rng(seed) % n);
+            let mut r = Routing::new(n, 2, 4);
+            for t in 0..n {
+                r.outputs[t] = pick(&mut seed);
+                r.keys[t] = keys_of([pick(&mut seed), pick(&mut seed)]);
+                r.midi_from[t] = pick(&mut seed).filter(|_| rng(&mut seed).is_multiple_of(2));
+            }
+            if !r.reorder() {
+                continue;
+            }
+            assert_eq!(*r.level_ends.last().unwrap(), n);
+            let mut level = vec![0; n];
+            let mut start = 0;
+            for (l, &end) in r.level_ends.iter().enumerate() {
+                assert!(end > start);
+                for &t in &r.order[start..end] {
+                    level[t] = l;
+                }
+                start = end;
+            }
+            // Everything a track depends on is at a lower level.
+            for t in 0..n {
+                if let Some(g) = r.outputs[t] {
+                    assert!(level[t] < level[g]);
+                }
+                for &k in r.keys[t].iter().flatten().chain(r.midi_from[t].iter()) {
+                    assert!(level[k] < level[t]);
+                }
+            }
+            // And the levels are the longest paths: as few as can be.
+            let deepest = (0..n).map(|t| level[t]).max().unwrap();
+            assert_eq!(deepest + 1, r.level_ends.len());
         }
     }
 

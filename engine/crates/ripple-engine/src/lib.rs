@@ -42,12 +42,14 @@ pub mod shifter;
 pub use clock::{Follow, FollowAction, Quant};
 pub use session::{NextView, PlayingView, SessionClip, SessionView, SlotEntry, SlotInfo, SCENES};
 pub mod params;
+pub mod pool;
 pub mod roar;
 pub mod routing;
 pub mod sampler;
 pub mod stretch;
 pub mod synth;
 pub mod taps;
+use routing::{Routing, RtView};
 pub use routing::{Side, Source, Tap};
 pub mod vocoder;
 pub use taps::Taps;
@@ -1241,6 +1243,10 @@ pub struct Config {
     pub returns: usize,
     /// Voices of each track's Wavetable synth.
     pub voices: usize,
+    /// Worker threads that run independent tracks side by side (the desktop app: one fewer
+    /// than the cores, [`pool::default_workers`]). Zero runs everything on the audio thread,
+    /// as the browser's AudioWorklet does. The mix is bit for bit the same either way.
+    pub workers: usize,
 }
 
 impl Default for Config {
@@ -1254,6 +1260,7 @@ impl Default for Config {
             max_latency: 0,
             returns: RETURNS,
             voices: 16,
+            workers: 0,
         }
     }
 }
@@ -2611,17 +2618,17 @@ pub struct Engine {
     status: Arc<Status>,
     tracks: Vec<Track>,
     routing: routing::Routing,
-    scratch: [Vec<f32>; 2],
-    /// A track's sound for its sends (before its fader), and the same after its fader.
-    send_buf: [Vec<f32>; 2],
+    /// Each thread's working room (the audio thread's first, then each worker's).
+    scratch: Vec<Scratch>,
+    /// Each track's sound and send source as it leaves the track: one shared by every track
+    /// on one thread, one per track (and return) with workers.
+    lanes: Vec<LaneBuf>,
+    /// What each track left for its sum this block.
+    pending: Vec<Pending>,
+    /// A track's sound after its fader, for its post-fader sends.
     post_buf: [Vec<f32>; 2],
-    /// A track's sidechain keys while they are held back.
-    key_buf: [[Vec<f32>; 2]; routing::SIDECHAINS],
-    events: Vec<NoteEvent>,
-    /// Room for sorting `events` without allocating (as long as its capacity).
-    event_scratch: Vec<NoteEvent>,
-    /// The MIDI effects' second buffer of events (the same capacity as `events`).
-    fx_events: Vec<NoteEvent>,
+    /// The worker threads (none in the browser, or with `Config::workers` 0).
+    pool: Option<pool::Pool>,
     /// Whether the last block rolled: when it stops, held notes are let go.
     was_rolling: bool,
     /// A track's own latency or the routing changed: compensate again after the commands.
@@ -2780,6 +2787,9 @@ pub fn new(config: Config) -> (Engine, Controller) {
         })
         .collect();
     let buf = || [vec![0.0; config.max_block], vec![0.0; config.max_block]];
+    // The workers start now, on the control side; the audio thread only hands them tracks.
+    let pool = pool::Pool::new(config.workers);
+    let workers = pool.as_ref().map_or(0, pool::Pool::workers);
     let engine = Engine {
         config,
         commands: cmd_rx,
@@ -2787,13 +2797,15 @@ pub fn new(config: Config) -> (Engine, Controller) {
         status: status.clone(),
         tracks,
         routing: routing::Routing::new(config.tracks, config.returns, config.max_block),
-        scratch: buf(),
-        send_buf: buf(),
+        scratch: (0..=workers)
+            .map(|_| Scratch::new(config.max_block))
+            .collect(),
+        lanes: (0..if pool.is_some() { all } else { 1 })
+            .map(|_| LaneBuf::new(config.max_block))
+            .collect(),
+        pending: vec![Pending::RESTED; all],
         post_buf: buf(),
-        key_buf: std::array::from_fn(|_| buf()),
-        events: Vec::with_capacity(EVENTS),
-        event_scratch: vec![NoteEvent::note(0, false, 0, 0.0); EVENTS],
-        fx_events: Vec::with_capacity(EVENTS),
+        pool,
         was_rolling: false,
         pdc_dirty: false,
         master_gain: 1.0,
@@ -4586,12 +4598,6 @@ impl Engine {
         }
 
         let transport = self.transport_at(rolling, from);
-        let [sl, sr] = &mut self.scratch;
-        let (sl, sr) = (&mut sl[..n], &mut sr[..n]);
-        let [sbl, sbr] = &mut self.send_buf;
-        let (sbl, sbr) = (&mut sbl[..n], &mut sbr[..n]);
-        let [pbl, pbr] = &mut self.post_buf;
-        let (pbl, pbr) = (&mut pbl[..n], &mut pbr[..n]);
         let nt = self.config.tracks;
         let returns = self.config.returns;
         // Frames a beat, at the tempo where the block starts (the grid's own without a map).
@@ -4599,580 +4605,127 @@ impl Engine {
             None => self.tempo.beat,
             Some(_) => 60.0 * SAMPLE_RATE as f64 / transport.bpm,
         };
-        // The tempo the session's loops count in.
-        let tl = clock::Timeline::new(self.tempo, self.tempo_map.as_deref());
-        let rt = &mut self.routing;
+        // With workers, each track keeps its own buffers until its sound is summed.
+        let parallel = self.pool.is_some() && self.lanes.len() > 1;
+        let Engine {
+            tracks,
+            routing: rt,
+            scratch,
+            lanes,
+            pending,
+            post_buf,
+            pool,
+            taps,
+            status,
+            rec_data,
+            rec_chunks,
+            recording,
+            punch,
+            tempo,
+            tempo_map,
+            clock: engine_clock,
+            ..
+        } = self;
+        let cx = BlockCx {
+            input,
+            at,
+            n,
+            from,
+            rolling,
+            transport,
+            beat,
+            // The tempo the session's loops count in.
+            tl: clock::Timeline::new(*tempo, tempo_map.as_deref()),
+            clock: *engine_clock,
+            nt,
+            returns,
+            status,
+        };
+        let lane_of = |ti: usize| if parallel { ti } else { 0 };
         rt.begin_block();
-        for oi in 0..rt.order.len() {
-            let ti = rt.order[oi];
-            let ret = ti.checked_sub(nt);
-            if oi == nt {
-                // Every track has heard what the returns made last block: they make it again.
-                rt.forget_late_returns();
-                // Every track has run: the tracks' sends wait at each return's input to meet
-                // earlier returns' sends (delay compensation).
-                for r in 0..returns {
-                    let Some(fx) = self.tracks[nt + r].ret_in.as_deref_mut() else {
-                        continue;
+        // The tracks, level by level: a level's tracks hear nothing of each other, so with
+        // workers they run side by side; then each one's sound is summed in the routing order.
+        let mut start = 0;
+        for li in 0..rt.level_ends.len() {
+            let end = rt.level_ends[li];
+            if rolling && *recording {
+                for oi in start..end {
+                    let ti = rt.order[oi];
+                    let ring = (&mut *rec_data, &mut *rec_chunks);
+                    record_routed(&cx, rt, &tracks[ti], ti, ring, *punch);
+                }
+            }
+            match pool.as_ref().filter(|_| parallel && end - start > 1) {
+                Some(pool) => {
+                    let jobs = Jobs {
+                        tracks: tracks.as_mut_ptr(),
+                        lanes: lanes.as_mut_ptr(),
+                        pending: pending.as_mut_ptr(),
+                        scratch: scratch.as_mut_ptr(),
+                        all: tracks.len().min(lanes.len()).min(pending.len()),
+                        threads: scratch.len(),
                     };
-                    let fed = rt.fed[nt + r];
-                    if fx.input.len() > 0 && (fed || fx.input.ringing()) {
-                        let (bl, br) = rt.feed(nt + r, n);
-                        fx.input.process(bl, br, fed);
-                    }
-                }
-            }
-            let track = &mut self.tracks[ti];
-            let dry_ok = !track.mute && rt.solo_ok[ti];
-            // A track hearing a return sends to none, so nothing feeds back.
-            let hears_return = matches!(rt.from[ti], Some((Source::Lane(s), _)) if s >= nt);
-            let send_ok = !track.mute && rt.send_ok[ti] && !hears_return;
-            let group = rt.children[ti] > 0 || ret.is_some();
-            let fed = group && rt.fed[ti];
-            let monitoring = track.monitoring();
-            let ringing = track.instrument
-                && (match (track.rack(), &track.player) {
-                    // A rack's live notes wait in `live` until its block plays them.
-                    (Some(slot), _) => {
-                        track.units.rack_ringing(slot, &track.chain_insts) || !track.live.is_empty()
-                    }
-                    (None, Some(p)) => p.sounding(),
-                    (None, None) => track.builtin_active(),
-                } || track.midifx.busy()
-                    || track.units.midi_busy());
-            // A return's reverb and delay ring on after what was sent to it stops.
-            let tail = match ret {
-                Some(_) => {
-                    track.idle = if fed {
-                        0
-                    } else {
-                        track.idle.saturating_add(n as u64)
-                    };
-                    track.fx_ringing(beat, n)
-                }
-                None => false,
-            };
-            // A return is always there to be heard; a track while it plays or sounds.
-            let active = ret.is_some() || rolling || monitoring || ringing || fed;
-            // Automation, read where the block ends: the ramps below run from its value at the
-            // block's start, so a straight line is followed exactly.
-            let end = from + n as u64;
-            // A session clip's envelopes, while it plays, in place of the track's (Live's
-            // clip envelopes): read round their loop.
-            let slot_env = match ret {
-                None if rolling => track.session.envelopes(end, &tl),
-                _ => None,
-            };
-            let auto = |i: usize| {
-                let p = match i {
-                    0 => Param::Gain,
-                    1 => Param::Pan,
-                    s => Param::Send(s - 2),
-                };
-                slot_env
-                    .and_then(|(e, pos)| e.value(p, pos))
-                    .or_else(|| track.auto[i].as_ref().and_then(|e| e.at(end)))
-            };
-            let gain = auto(0).map_or(track.gain, |g| g.max(0.0)) * rt.crossfade(ti);
-            let pan = auto(1).map_or(track.pan, |p| p.clamp(-1.0, 1.0));
-            // An audio clip's own volume and pan, on the track's fader.
-            let (clip_gain, clip_pan) = slot_env.map_or((1.0, 0.0), |(e, pos)| e.clip_at(pos));
-            let fader = if active && (dry_ok || send_ok) {
-                let [l, r] = pan_gains(gain * clip_gain, pan);
-                let [bl, br] = dsp::balance(clip_pan);
-                [l * bl, r * br]
-            } else {
-                [0.0, 0.0]
-            };
-            let mut slot_devices = [(params::DeviceParam::EqCut, 0.0); session::SLOT_ENV_PARAMS];
-            let mut slot_units = [(0u16, 0u16, 0.0f32); session::SLOT_ENV_PARAMS];
-            let (slot_fixed, slot_device_count) = slot_env.map_or((0, 0), |(e, pos)| {
-                if e.moves_devices() {
-                    let (f, u) = e.devices_at(pos, &mut slot_devices, &mut slot_units);
-                    (f, f + u)
-                } else {
-                    (0, 0)
-                }
-            });
-            let target = if dry_ok { fader } else { [0.0, 0.0] };
-            let send_fader = if send_ok { fader } else { [0.0, 0.0] };
-            let hi = track.send_hi.min(returns);
-            let mut send_target = [0.0; RETURNS];
-            let mut sending = false;
-            if send_ok && active {
-                // A return sends only to later returns.
-                for s in ret.map_or(0, |r| r + 1)..hi {
-                    let v = auto(2 + s).map_or(track.sends[s], |a| a.max(0.0));
-                    send_target[s] = v;
-                    sending |= v != 0.0;
-                }
-            }
-            sending |= track.send_current[..hi].iter().any(|&v| v != 0.0);
-            // Audio From: an armed track records what it hears, muted or not; a return's or
-            // the master's from the last block, placed there.
-            if rolling && self.recording && track.arm && track.routed {
-                let late =
-                    rt.from[ti].is_some_and(|(s, _)| !matches!(s, Source::Lane(x) if x < nt));
-                let start = if late {
-                    rt.last_rolled.then_some(rt.last_from)
-                } else {
-                    Some(from)
-                };
-                let m = if late { rt.last_n.min(n) } else { n };
-                if let (Some(start), Some(((l, r), _))) = (start, rt.source(ti, m)) {
-                    let start = start.saturating_sub(rt.source_lateness(ti) as u64);
-                    let ring = (&mut self.rec_data, &mut self.rec_chunks, &*self.status);
-                    record_block(ring, ti, start, l, r, self.punch, true);
-                }
-            }
-            // A return nothing reaches, with no tail, no plug-ins and nothing held back, rests
-            // at once, its fader and sends where they will start from when it next sounds.
-            if ret.is_some()
-                && !fed
-                && !tail
-                && !track.pdc.ringing()
-                && !track.inserts.iter().any(Option::is_some)
-            {
-                track.current = target;
-                track.fader_current = send_fader;
-                track.send_current = send_target;
-                continue;
-            }
-            // Device and plug-in automation, out of line: most tracks have none.
-            // A slot's envelopes on devices count as automation; when they stop, the devices go
-            // back to what they were.
-            if slot_device_count > 0 || track.slot_devices {
-                if track.units.on {
-                    track.units.touch();
-                } else {
-                    track.devices_dirty = true;
-                }
-                track.slot_devices = slot_device_count > 0;
-            }
-            if track.device_autos > 0
-                || track.devices_dirty
-                || track.plugin_auto_count > 0
-                || track.units.moving()
-            {
-                track.automate_devices(
-                    from,
-                    n,
-                    &slot_devices[..slot_fixed],
-                    &slot_units[..slot_device_count - slot_fixed],
-                );
-            }
-            // A track that keys another before its fader still runs while muted or soloed away.
-            // So does one whose MIDI another track plays.
-            let pre_keying = (rt.heard_before_fader(ti) || rt.midi_heard[ti] > 0)
-                && (rolling || monitoring || ringing || fed);
-            let inserts = if track.units.on {
-                track.units.has_inserts() && track.inserts.iter().any(Option::is_some)
-            } else {
-                track.chain.has(devices::Device::Plugins)
-                    && track.inserts.iter().any(Option::is_some)
-            };
-            let holding = track.pdc.ringing() || track.send_delay.ringing();
-            let resting = match ret {
-                // A return with nothing coming in, no tail and no plug-ins has nothing to make.
-                Some(_) => !fed && !tail && !inserts && !holding,
-                None => track.current == [0.0, 0.0] && target == [0.0, 0.0] && !sending,
-            };
-            if resting && !pre_keying {
-                track.current = target;
-                track.fader_current = send_fader;
-                track.send_current = send_target;
-                // Its held-back tail is not to be heard later, nor its history read when a
-                // delay grows.
-                track.pdc.forget();
-                track.send_delay.forget();
-                if track.instrument {
-                    track.skip_notes(rolling, from, n, self.clock);
-                }
-                continue;
-            }
-            sl.fill(0.0);
-            sr.fill(0.0);
-            let mut any = false;
-            // Clips sound while playing, and for the one block a stopped track ramps out in.
-            if ret.is_none() && (rolling || !monitoring) {
-                if !track.session.active {
-                    // Up to the frame the session takes over, if it does this block.
-                    let upto = if rolling {
-                        track.session.switch(from, n)
-                    } else {
-                        None
-                    };
-                    let upto = upto.unwrap_or(n);
-                    for c in &mut track.clips {
-                        any |= c.mix(&tl, from, &mut sl[..upto], &mut sr[..upto]);
-                    }
-                }
-                if rolling && track.session.busy(from, n) {
-                    any |= track.session.mix(from, sl, sr, &tl);
-                }
-                any |= track.declick.run(self.clock, sl, sr);
-            }
-            if track.instrument {
-                let events = &mut self.events;
-                events.clear();
-                // The frame the session takes the track over on, if it is in this block: the
-                // arrangement's held notes end there, before the session's first notes start.
-                let takeover = if rolling && !track.session.active {
-                    track.session.switch(from, n)
-                } else {
-                    None
-                };
-                if rolling && !track.session.active {
-                    let upto = takeover.unwrap_or(n);
-                    // After a jump, the lanes of the clips under the playhead send where they
-                    // stand first.
-                    if std::mem::take(&mut track.chase) {
-                        for c in &track.midi {
-                            let at = match &c.base {
-                                Some(b) => clock::remap(&tl, &b.timeline(), from),
-                                None => from,
-                            };
-                            chase_controls(&c.clip, at, events);
-                        }
-                    }
-                    for c in &track.midi {
-                        let ok = match &c.base {
-                            None => note_events(&c.clip, from, upto, events),
-                            Some(b) => {
-                                note_events_based(&c.clip, &b.timeline(), &tl, from, upto, events)
-                            }
-                        };
-                        if !ok {
-                            self.status.refused.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-                if rolling
-                    && track.session.busy(from, n)
-                    && !track.session.notes(from, n, events, &tl)
-                {
-                    self.status.refused.fetch_add(1, Ordering::Relaxed);
-                }
-                // Live notes land at the block's start, before the timeline's.
-                for e in track.live.drain(..) {
-                    if events.len() < EVENTS {
-                        events.push(e);
-                    }
-                }
-                // Timed live notes due in this block, on their frames (late ones at its start).
-                if !track.timed.is_empty() {
-                    let clock = self.clock;
-                    track.timed.retain(|&(at, e)| {
-                        let Some(offset) = live_offset(at, clock, n) else {
-                            return true;
-                        };
-                        if events.len() < EVENTS {
-                            events.push(NoteEvent { at: offset, ..e });
-                        }
-                        false
+                    let view = RtView::new(rt);
+                    let order = &view.order[start..end];
+                    pool.run(end - start, &|j, w| {
+                        // SAFETY: each track of the level runs once (the pool hands each job
+                        // to one thread), and each thread has its own scratch.
+                        unsafe { jobs.run(&cx, &view, order[j], w) }
                     });
                 }
-                // MIDI from other tracks (MIDI From, their MIDI To), while it listens.
-                rt.take_midi(ti, monitoring, events);
-                // In time order; at the same frame a note ends before one starts. Otherwise in the
-                // order they came, so a controller's later step at a frame wins (a stable sort:
-                // the unstable one could swap a chased value with the step on the same frame).
-                dsp::sort_stable_by_key(events, &mut self.event_scratch, |e| (e.at, e.on));
-                // The MIDI effects change them before the instrument hears them.
-                if track.midi_active() {
-                    let clock = midifx::FxClock {
-                        clock: self.clock,
-                        quarters: if rolling {
-                            transport.quarters()
-                        } else {
-                            self.clock as f64 / beat
-                        },
-                        beat,
-                        rolling,
-                        frames: n,
-                    };
-                    if track.units.on {
-                        track.units.midi(
-                            events,
-                            &mut self.fx_events,
-                            &mut self.event_scratch,
-                            &clock,
-                        );
-                    } else {
-                        track.midifx.process(
-                            events,
-                            &mut self.fx_events,
-                            &mut self.event_scratch,
-                            &clock,
-                        );
+                None => {
+                    for oi in start..end {
+                        let ti = rt.order[oi];
+                        let (track, b) = (&mut tracks[ti], &mut lanes[lane_of(ti)]);
+                        let view = RtView::new(rt);
+                        pending[ti] = render_track(&cx, &view, track, ti, &mut scratch[0], b);
+                        let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
+                        let p = &pending[ti];
+                        let taps = taps.as_deref_mut();
+                        commit_track(&cx, rt, track, ti, p, b, post, key, taps, left, right);
                     }
-                }
-                // What it plays, for the tracks that hear its MIDI; with a MIDI To, its own
-                // instrument hears none of it.
-                rt.give_midi(ti, events);
-                if rt.midi_to[ti].is_some() {
-                    events.clear();
-                }
-                if let Some(slot) = track.rack() {
-                    let (made, hits) =
-                        track.play_rack(slot, &transport, beat, events, takeover, sl, sr);
-                    any |= made;
-                    if hits != 0 {
-                        self.status.track_pads[ti].fetch_or(hits, Ordering::Relaxed);
-                    }
-                } else if let Some(p) = &mut track.player {
-                    if takeover.is_some() {
-                        p.release_all(); // at the block's start: a plug-in takes no frame for it
-                    }
-                    p.process(&transport, events, sl, sr);
-                    any = true;
-                }
-                let mut pos = 0;
-                if track.player.is_none() && track.rack().is_none() {
-                    let mut cut = takeover;
-                    for e in events.iter() {
-                        let at = e.at as usize;
-                        if let Some(c) = cut.filter(|&c| at >= c) {
-                            if c > pos {
-                                any |= track.builtin_process(&mut sl[pos..c], &mut sr[pos..c]);
-                                pos = c;
-                            }
-                            track.builtin_release_all();
-                            cut = None;
-                        }
-                        if at > pos {
-                            any |= track.builtin_process(&mut sl[pos..at], &mut sr[pos..at]);
-                            pos = at;
-                        }
-                        track.builtin_event(e);
-                    }
-                    if let Some(c) = cut {
-                        if c > pos {
-                            any |= track.builtin_process(&mut sl[pos..c], &mut sr[pos..c]);
-                            pos = c;
-                        }
-                        track.builtin_release_all();
-                    }
-                    any |= track.builtin_process(&mut sl[pos..], &mut sr[pos..]);
-                    if track.inst.kind == sampler::Kind::Drums {
-                        let hits = track.inst.drums.take_hits();
-                        if hits != 0 {
-                            self.status.track_pads[ti].fetch_or(hits, Ordering::Relaxed);
-                        }
-                    }
+                    start = end;
+                    continue;
                 }
             }
-            if monitoring && track.routed {
-                // Audio From; resampling (the master) is recorded, not played on.
-                let master = matches!(rt.from[ti], Some((Source::Master, _)));
-                if let (false, Some(((l, r), _))) = (master, rt.source(ti, n)) {
-                    dsp::add(l, sl);
-                    dsp::add(r, sr);
-                    any = true;
-                }
-            } else if monitoring {
-                if let Some((l, r)) = track
-                    .input
-                    .and_then(|i| Self::track_input(&input, i, at, n))
-                {
-                    dsp::add(l, sl);
-                    dsp::add(r, sr);
-                    any = true;
-                }
+            for oi in start..end {
+                let ti = rt.order[oi];
+                let (track, b) = (&mut tracks[ti], &mut lanes[lane_of(ti)]);
+                let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
+                let (p, taps) = (&pending[ti], taps.as_deref_mut());
+                commit_track(&cx, rt, track, ti, p, b, post, key, taps, left, right);
             }
-            // A group plays what its tracks sent it, a return what was sent to it.
-            if fed {
-                let (bl, br) = rt.bus_mut(ti, n);
-                dsp::add(bl, sl);
-                dsp::add(br, sr);
-                any = true;
-            }
-            // Effects keep running while the track is heard, so their tails ring out.
-            any |= inserts || tail;
-            // A track's reverb, delay and modulation ring on for their tails, then stop (a
-            // return's are `tail`).
-            let fx_on = if track.units.on {
-                track.units.any_on()
-            } else {
-                track.fx_on != 0
-            };
-            if ret.is_none() && (fx_on || track.fx_tail != 0) {
-                track.fx_tail = if any && fx_on {
-                    if track.units.on {
-                        track.units.tail(beat)
-                    } else {
-                        track.fx.tail(&track.chain, beat)
-                    }
-                } else {
-                    track.fx_tail.saturating_sub(n as u64)
+            start = end;
+        }
+        if rt.order.len() > nt {
+            // Every track has heard what the returns made last block: they make it again.
+            rt.forget_late_returns();
+            // Every track has run: the tracks' sends wait at each return's input to meet
+            // earlier returns' sends (delay compensation).
+            for r in 0..returns {
+                let Some(fx) = tracks[nt + r].ret_in.as_deref_mut() else {
+                    continue;
                 };
-                any |= track.fx_tail > 0;
+                let fed = rt.fed[nt + r];
+                if fx.input.len() > 0 && (fed || fx.input.ringing()) {
+                    let (bl, br) = rt.feed(nt + r, n);
+                    fx.input.process(bl, br, fed);
+                }
             }
-            // What it holds back for delay compensation still comes out after its sound stops.
-            let flushing = !any && holding;
-            let peak = if any || flushing {
-                if any {
-                    // A sidechain hears its source's sound this block (silence if it made
-                    // none), held back to line up with what this track hears.
-                    // Several sources of one key are summed.
-                    if rt.wants(ti, Tap::PreFx) {
-                        rt.set_tap(ti, sl, sr, Tap::PreFx);
-                        rt.keep_late_tap(ti, n, Tap::PreFx);
-                    }
-                    let (keys, taps, kd) = (rt.keys[ti], rt.key_tap[ti], rt.kdelay[ti]);
-                    let mut key = [None; routing::SIDECHAINS];
-                    for (d, (kb, delay)) in self
-                        .key_buf
-                        .iter_mut()
-                        .zip(track.key_delay.iter_mut())
-                        .enumerate()
-                    {
-                        let slots = d * routing::KEY_SOURCES..(d + 1) * routing::KEY_SOURCES;
-                        let mut heard = slots
-                            .filter_map(|k| keys[k].map(|s| rt.tap(s, n, taps[k])))
-                            .peekable();
-                        let Some(first) = heard.next() else { continue };
-                        key[d] = Some(if kd[d] == 0 && heard.peek().is_none() {
-                            first
-                        } else {
-                            let [kl, kr] = kb;
-                            kl[..n].copy_from_slice(first.0);
-                            kr[..n].copy_from_slice(first.1);
-                            for (l, r) in heard {
-                                dsp::add(l, &mut kl[..n]);
-                                dsp::add(r, &mut kr[..n]);
-                            }
-                            if kd[d] > 0 {
-                                delay.process(&mut kl[..n], &mut kr[..n], true);
-                            }
-                            (&kl[..n], &kr[..n])
-                        });
-                    }
-                    track.run_chain(&transport, beat, sl, sr, key);
-                    // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
-                    raise_peak(&self.status.track_reduction[ti], 0.0 - track.comp.reduction);
+            // The returns, one after another (each may feed the later ones).
+            for oi in nt..rt.order.len() {
+                let ti = rt.order[oi];
+                if rolling && *recording {
+                    let ring = (&mut *rec_data, &mut *rec_chunks);
+                    record_routed(&cx, rt, &tracks[ti], ti, ring, *punch);
                 }
-                // Taps for the tracks it keys: after its devices, before its compensation
-                // delay, so they reach the keyed tracks on time.
-                if rt.wants(ti, Tap::PostFx) {
-                    rt.set_tap(ti, sl, sr, Tap::PostFx);
-                    rt.keep_late_tap(ti, n, Tap::PostFx);
-                }
-                if rt.wants(ti, Tap::PostMixer) {
-                    let (kl, kr) = rt.tap_mut(ti, n, Tap::PostMixer);
-                    kl.copy_from_slice(sl);
-                    kr.copy_from_slice(sr);
-                    dsp::ramp_pair_in_place(kl, kr, track.current, target);
-                    rt.keep_late_tap(ti, n, Tap::PostMixer);
-                }
-                // Sends: a return's go to later returns; a track's wait to meet every other
-                // track's at the returns, which is often just what its own compensation does.
-                let split = sending && (ret.is_some() || rt.sdelay[ti] != rt.comp[ti]);
-                if split {
-                    sbl.copy_from_slice(sl);
-                    sbr.copy_from_slice(sr);
-                    if ret.is_none() {
-                        track.send_delay.process(sbl, sbr, any);
-                    }
-                }
-                track.pdc.process(sl, sr, any);
-                let used = |s: usize| track.send_current[s] != 0.0 || send_target[s] != 0.0;
-                let pre_sends = sending && (0..hi).any(|s| track.send_pre[s] && used(s));
-                let post_sends = sending && (0..hi).any(|s| !track.send_pre[s] && used(s));
-                let same_fader = target == send_fader && track.current == track.fader_current;
-                let copied = sending && !split && (pre_sends || !same_fader);
-                if copied {
-                    sbl.copy_from_slice(sl);
-                    sbr.copy_from_slice(sr);
-                }
-                // Post-fader sends straight from its faded sound, when that is what they need.
-                let from_dry = sending && !split && !copied;
-                // Where it goes: its group's bus, or the master.
-                let p = match rt.outputs[ti] {
-                    Some(g) if from_dry => {
-                        let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
-                        let (bl, br) = rt.feed(g, n);
-                        dsp::add(sl, bl);
-                        dsp::add(sr, br);
-                        p
-                    }
-                    Some(g) => {
-                        let (bl, br) = rt.feed(g, n);
-                        dsp::apply_ramp_add(sl, sr, track.current, target, bl, br)
-                    }
-                    None if from_dry => {
-                        let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
-                        dsp::add(sl, left);
-                        dsp::add(sr, right);
-                        p
-                    }
-                    None => dsp::apply_ramp_add(sl, sr, track.current, target, left, right),
-                };
-                // A stem: what it just sent on, after its fader.
-                if let Some((taps, k)) = self
-                    .taps
-                    .as_deref_mut()
-                    .and_then(|t| t.of(ti).map(|k| (t, k)))
-                {
-                    let (tl, tr) = taps.block_mut(k, at, n);
-                    let m = tl.len();
-                    tl.copy_from_slice(&sl[..m]);
-                    tr.copy_from_slice(&sr[..m]);
-                    if !from_dry {
-                        dsp::ramp_pair_in_place(tl, tr, track.current, target);
-                    }
-                }
-                if post_sends && !from_dry {
-                    pbl.copy_from_slice(sbl);
-                    pbr.copy_from_slice(sbr);
-                    dsp::ramp_pair_in_place(pbl, pbr, track.fader_current, send_fader);
-                }
-                for s in 0..hi {
-                    if !sending {
-                        break;
-                    }
-                    let (a, b) = (track.send_current[s], send_target[s]);
-                    if a == 0.0 && b == 0.0 {
-                        continue;
-                    }
-                    let (srl, srr): (&[f32], &[f32]) = if track.send_pre[s] {
-                        (sbl, sbr)
-                    } else if from_dry {
-                        (sl, sr)
-                    } else {
-                        (pbl, pbr)
-                    };
-                    let delayed = match (ret, &mut track.ret_in) {
-                        (Some(r), Some(fx)) if rt.pair[r][s] > 0 => Some(&mut fx.pair[s]),
-                        _ => None,
-                    };
-                    match delayed {
-                        Some(delay) => {
-                            // A return's send waits to meet the later return's input.
-                            let [kl, kr] = &mut self.key_buf[0];
-                            let (kl, kr) = (&mut kl[..n], &mut kr[..n]);
-                            kl.fill(0.0);
-                            kr.fill(0.0);
-                            dsp::apply_ramp_add(srl, srr, [a, a], [b, b], kl, kr);
-                            delay.process(kl, kr, true);
-                            let (bl, br) = rt.feed(nt + s, n);
-                            dsp::add(kl, bl);
-                            dsp::add(kr, br);
-                        }
-                        None => {
-                            let (bl, br) = rt.feed(nt + s, n);
-                            dsp::apply_ramp_add(srl, srr, [a, a], [b, b], bl, br);
-                        }
-                    }
-                }
-                p
-            } else {
-                0.0
-            };
-            track.current = target;
-            track.fader_current = send_fader;
-            track.send_current = send_target;
-            raise_peak(&self.status.track_peaks[ti], peak);
+                let (track, b) = (&mut tracks[ti], &mut lanes[lane_of(ti)]);
+                let view = RtView::new(rt);
+                pending[ti] = render_track(&cx, &view, track, ti, &mut scratch[0], b);
+                let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
+                let (p, taps) = (&pending[ti], taps.as_deref_mut());
+                commit_track(&cx, rt, track, ti, p, b, post, key, taps, left, right);
+            }
         }
 
         // Session clips launched or stopped this block take over from here.
@@ -5240,6 +4793,768 @@ impl Engine {
         }
         if counting {
             self.counting -= n as u64;
+        }
+    }
+}
+
+/// What every track's code reads of one block (shared by the threads running it).
+struct BlockCx<'a> {
+    input: Input<'a>,
+    /// Where the block starts in the interface's input.
+    at: usize,
+    n: usize,
+    /// Where it starts on the timeline, and whether it rolls.
+    from: u64,
+    rolling: bool,
+    transport: Transport,
+    /// Frames a beat where the block starts.
+    beat: f64,
+    tl: clock::Timeline<'a>,
+    /// The engine's clock at the block's start.
+    clock: u64,
+    nt: usize,
+    returns: usize,
+    status: &'a Status,
+}
+
+/// One thread's working room for a track: its events and its sidechain keys.
+struct Scratch {
+    events: Vec<NoteEvent>,
+    /// Room for sorting `events` without allocating (as long as its capacity).
+    event_scratch: Vec<NoteEvent>,
+    /// The MIDI effects' second buffer of events (the same capacity as `events`).
+    fx_events: Vec<NoteEvent>,
+    /// A track's sidechain keys while they are held back.
+    key_buf: [[Vec<f32>; 2]; routing::SIDECHAINS],
+}
+
+impl Scratch {
+    fn new(max_block: usize) -> Self {
+        let buf = || [vec![0.0; max_block], vec![0.0; max_block]];
+        Scratch {
+            events: Vec::with_capacity(EVENTS),
+            event_scratch: vec![NoteEvent::note(0, false, 0, 0.0); EVENTS],
+            fx_events: Vec::with_capacity(EVENTS),
+            key_buf: std::array::from_fn(|_| buf()),
+        }
+    }
+}
+
+/// A track's sound as it leaves the track (before its fader), and its sends' source.
+struct LaneBuf {
+    sound: [Vec<f32>; 2],
+    send: [Vec<f32>; 2],
+}
+
+impl LaneBuf {
+    fn new(max_block: usize) -> Self {
+        let buf = || [vec![0.0; max_block], vec![0.0; max_block]];
+        LaneBuf {
+            sound: buf(),
+            send: buf(),
+        }
+    }
+}
+
+/// What [`render_track`] leaves for [`commit_track`].
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    /// False: the track rested this block (its fader and sends are already where they go).
+    run: bool,
+    /// It made sound (or let out what it held back).
+    sound: bool,
+    target: [f32; 2],
+    send_fader: [f32; 2],
+    send_target: [f32; RETURNS],
+    sending: bool,
+    /// Its post-fader sends take its faded sound itself.
+    from_dry: bool,
+    post_sends: bool,
+    /// One past its highest send in use.
+    hi: usize,
+}
+
+impl Pending {
+    const RESTED: Pending = Pending {
+        run: false,
+        sound: false,
+        target: [0.0; 2],
+        send_fader: [0.0; 2],
+        send_target: [0.0; RETURNS],
+        sending: false,
+        from_dry: false,
+        post_sends: false,
+        hi: 0,
+    };
+}
+
+/// The engine's per-track state as the workers reach it while a level runs.
+struct Jobs {
+    tracks: *mut Track,
+    lanes: *mut LaneBuf,
+    pending: *mut Pending,
+    scratch: *mut Scratch,
+    /// How many tracks (and lanes and pending slots) there are, and threads (scratches).
+    all: usize,
+    threads: usize,
+}
+
+// SAFETY: `run` is called for distinct tracks from distinct threads, each with its own scratch
+// (see `Jobs::run`); a track and everything in it may move between threads (`Track: Send`).
+unsafe impl Sync for Jobs {}
+const _: () = {
+    const fn sendable<T: Send>() {}
+    sendable::<Track>();
+};
+
+impl Jobs {
+    /// Runs track `ti` on thread `w`.
+    ///
+    /// # Safety
+    /// While a level runs, each `ti` is passed once and each `w` is used by one thread.
+    unsafe fn run(&self, cx: &BlockCx<'_>, rt: &RtView<'_>, ti: usize, w: usize) {
+        assert!(ti < self.all && w < self.threads);
+        // SAFETY: in bounds; no other thread touches this track, its lane, its slot or this
+        // thread's scratch meanwhile (the caller's promise).
+        unsafe {
+            let track = &mut *self.tracks.add(ti);
+            let b = &mut *self.lanes.add(ti);
+            let s = &mut *self.scratch.add(w);
+            *self.pending.add(ti) = render_track(cx, rt, track, ti, s, b);
+        }
+    }
+}
+
+/// Runs one track (or return) for the block, up to where its sound leaves it: its clips,
+/// instrument and input, its devices, its taps and its delay compensation, leaving its sound
+/// (and its sends' source) in `b`. What it then adds to its group, the master and the returns
+/// is [`commit_track`]'s, in the routing order, so the sums come out bit for bit the same
+/// however the tracks of a level are spread over threads. Touches only this track, `b`, `w`
+/// and this track's own parts of the routing (through `rt`), so the tracks of one routing
+/// level can run side by side.
+fn render_track(
+    cx: &BlockCx<'_>,
+    rt: &RtView<'_>,
+    track: &mut Track,
+    ti: usize,
+    w: &mut Scratch,
+    b: &mut LaneBuf,
+) -> Pending {
+    let (n, from, rolling, beat, nt, returns) =
+        (cx.n, cx.from, cx.rolling, cx.beat, cx.nt, cx.returns);
+    let (transport, tl) = (cx.transport, cx.tl);
+    let [sl, sr] = &mut b.sound;
+    let (sl, sr) = (&mut sl[..n], &mut sr[..n]);
+    let [sbl, sbr] = &mut b.send;
+    let (sbl, sbr) = (&mut sbl[..n], &mut sbr[..n]);
+    let ret = ti.checked_sub(nt);
+    let dry_ok = !track.mute && rt.solo_ok[ti];
+    // A track hearing a return sends to none, so nothing feeds back.
+    let hears_return = matches!(rt.from[ti], Some((Source::Lane(s), _)) if s >= nt);
+    let send_ok = !track.mute && rt.send_ok[ti] && !hears_return;
+    let group = rt.children[ti] > 0 || ret.is_some();
+    let fed = group && rt.fed[ti];
+    let monitoring = track.monitoring();
+    let ringing = track.instrument
+        && (match (track.rack(), &track.player) {
+            // A rack's live notes wait in `live` until its block plays them.
+            (Some(slot), _) => {
+                track.units.rack_ringing(slot, &track.chain_insts) || !track.live.is_empty()
+            }
+            (None, Some(p)) => p.sounding(),
+            (None, None) => track.builtin_active(),
+        } || track.midifx.busy()
+            || track.units.midi_busy());
+    // A return's reverb and delay ring on after what was sent to it stops.
+    let tail = match ret {
+        Some(_) => {
+            track.idle = if fed {
+                0
+            } else {
+                track.idle.saturating_add(n as u64)
+            };
+            track.fx_ringing(beat, n)
+        }
+        None => false,
+    };
+    // A return is always there to be heard; a track while it plays or sounds.
+    let active = ret.is_some() || rolling || monitoring || ringing || fed;
+    // Automation, read where the block ends: the ramps below run from its value at the
+    // block's start, so a straight line is followed exactly.
+    let end = from + n as u64;
+    // A session clip's envelopes, while it plays, in place of the track's (Live's
+    // clip envelopes): read round their loop.
+    let slot_env = match ret {
+        None if rolling => track.session.envelopes(end, &tl),
+        _ => None,
+    };
+    let auto = |i: usize| {
+        let p = match i {
+            0 => Param::Gain,
+            1 => Param::Pan,
+            s => Param::Send(s - 2),
+        };
+        slot_env
+            .and_then(|(e, pos)| e.value(p, pos))
+            .or_else(|| track.auto[i].as_ref().and_then(|e| e.at(end)))
+    };
+    let gain = auto(0).map_or(track.gain, |g| g.max(0.0)) * rt.crossfade(ti);
+    let pan = auto(1).map_or(track.pan, |p| p.clamp(-1.0, 1.0));
+    // An audio clip's own volume and pan, on the track's fader.
+    let (clip_gain, clip_pan) = slot_env.map_or((1.0, 0.0), |(e, pos)| e.clip_at(pos));
+    let fader = if active && (dry_ok || send_ok) {
+        let [l, r] = pan_gains(gain * clip_gain, pan);
+        let [bl, br] = dsp::balance(clip_pan);
+        [l * bl, r * br]
+    } else {
+        [0.0, 0.0]
+    };
+    let mut slot_devices = [(params::DeviceParam::EqCut, 0.0); session::SLOT_ENV_PARAMS];
+    let mut slot_units = [(0u16, 0u16, 0.0f32); session::SLOT_ENV_PARAMS];
+    let (slot_fixed, slot_device_count) = slot_env.map_or((0, 0), |(e, pos)| {
+        if e.moves_devices() {
+            let (f, u) = e.devices_at(pos, &mut slot_devices, &mut slot_units);
+            (f, f + u)
+        } else {
+            (0, 0)
+        }
+    });
+    let target = if dry_ok { fader } else { [0.0, 0.0] };
+    let send_fader = if send_ok { fader } else { [0.0, 0.0] };
+    let hi = track.send_hi.min(returns);
+    let mut send_target = [0.0; RETURNS];
+    let mut sending = false;
+    if send_ok && active {
+        // A return sends only to later returns.
+        for s in ret.map_or(0, |r| r + 1)..hi {
+            let v = auto(2 + s).map_or(track.sends[s], |a| a.max(0.0));
+            send_target[s] = v;
+            sending |= v != 0.0;
+        }
+    }
+    sending |= track.send_current[..hi].iter().any(|&v| v != 0.0);
+    // A return nothing reaches, with no tail, no plug-ins and nothing held back, rests
+    // at once, its fader and sends where they will start from when it next sounds.
+    if ret.is_some()
+        && !fed
+        && !tail
+        && !track.pdc.ringing()
+        && !track.inserts.iter().any(Option::is_some)
+    {
+        track.current = target;
+        track.fader_current = send_fader;
+        track.send_current = send_target;
+        return Pending::RESTED;
+    }
+    // Device and plug-in automation, out of line: most tracks have none.
+    // A slot's envelopes on devices count as automation; when they stop, the devices go
+    // back to what they were.
+    if slot_device_count > 0 || track.slot_devices {
+        if track.units.on {
+            track.units.touch();
+        } else {
+            track.devices_dirty = true;
+        }
+        track.slot_devices = slot_device_count > 0;
+    }
+    if track.device_autos > 0
+        || track.devices_dirty
+        || track.plugin_auto_count > 0
+        || track.units.moving()
+    {
+        track.automate_devices(
+            from,
+            n,
+            &slot_devices[..slot_fixed],
+            &slot_units[..slot_device_count - slot_fixed],
+        );
+    }
+    // A track that keys another before its fader still runs while muted or soloed away.
+    // So does one whose MIDI another track plays.
+    let pre_keying = (rt.heard_before_fader(ti) || rt.midi_heard[ti] > 0)
+        && (rolling || monitoring || ringing || fed);
+    let inserts = if track.units.on {
+        track.units.has_inserts() && track.inserts.iter().any(Option::is_some)
+    } else {
+        track.chain.has(devices::Device::Plugins) && track.inserts.iter().any(Option::is_some)
+    };
+    let holding = track.pdc.ringing() || track.send_delay.ringing();
+    let resting = match ret {
+        // A return with nothing coming in, no tail and no plug-ins has nothing to make.
+        Some(_) => !fed && !tail && !inserts && !holding,
+        None => track.current == [0.0, 0.0] && target == [0.0, 0.0] && !sending,
+    };
+    if resting && !pre_keying {
+        track.current = target;
+        track.fader_current = send_fader;
+        track.send_current = send_target;
+        // Its held-back tail is not to be heard later, nor its history read when a
+        // delay grows.
+        track.pdc.forget();
+        track.send_delay.forget();
+        if track.instrument {
+            track.skip_notes(rolling, from, n, cx.clock);
+        }
+        return Pending::RESTED;
+    }
+    sl.fill(0.0);
+    sr.fill(0.0);
+    let mut any = false;
+    // Clips sound while playing, and for the one block a stopped track ramps out in.
+    if ret.is_none() && (rolling || !monitoring) {
+        if !track.session.active {
+            // Up to the frame the session takes over, if it does this block.
+            let upto = if rolling {
+                track.session.switch(from, n)
+            } else {
+                None
+            };
+            let upto = upto.unwrap_or(n);
+            for c in &mut track.clips {
+                any |= c.mix(&tl, from, &mut sl[..upto], &mut sr[..upto]);
+            }
+        }
+        if rolling && track.session.busy(from, n) {
+            any |= track.session.mix(from, sl, sr, &tl);
+        }
+        any |= track.declick.run(cx.clock, sl, sr);
+    }
+    if track.instrument {
+        let events = &mut w.events;
+        events.clear();
+        // The frame the session takes the track over on, if it is in this block: the
+        // arrangement's held notes end there, before the session's first notes start.
+        let takeover = if rolling && !track.session.active {
+            track.session.switch(from, n)
+        } else {
+            None
+        };
+        if rolling && !track.session.active {
+            let upto = takeover.unwrap_or(n);
+            // After a jump, the lanes of the clips under the playhead send where they
+            // stand first.
+            if std::mem::take(&mut track.chase) {
+                for c in &track.midi {
+                    let at = match &c.base {
+                        Some(b) => clock::remap(&tl, &b.timeline(), from),
+                        None => from,
+                    };
+                    chase_controls(&c.clip, at, events);
+                }
+            }
+            for c in &track.midi {
+                let ok = match &c.base {
+                    None => note_events(&c.clip, from, upto, events),
+                    Some(b) => note_events_based(&c.clip, &b.timeline(), &tl, from, upto, events),
+                };
+                if !ok {
+                    cx.status.refused.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if rolling && track.session.busy(from, n) && !track.session.notes(from, n, events, &tl) {
+            cx.status.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        // Live notes land at the block's start, before the timeline's.
+        for e in track.live.drain(..) {
+            if events.len() < EVENTS {
+                events.push(e);
+            }
+        }
+        // Timed live notes due in this block, on their frames (late ones at its start).
+        if !track.timed.is_empty() {
+            let clock = cx.clock;
+            track.timed.retain(|&(at, e)| {
+                let Some(offset) = live_offset(at, clock, n) else {
+                    return true;
+                };
+                if events.len() < EVENTS {
+                    events.push(NoteEvent { at: offset, ..e });
+                }
+                false
+            });
+        }
+        // MIDI from other tracks (MIDI From, their MIDI To), while it listens.
+        rt.take_midi(ti, monitoring, events);
+        // In time order; at the same frame a note ends before one starts. Otherwise in the
+        // order they came, so a controller's later step at a frame wins (a stable sort:
+        // the unstable one could swap a chased value with the step on the same frame).
+        dsp::sort_stable_by_key(events, &mut w.event_scratch, |e| (e.at, e.on));
+        // The MIDI effects change them before the instrument hears them.
+        if track.midi_active() {
+            let clock = midifx::FxClock {
+                clock: cx.clock,
+                quarters: if rolling {
+                    transport.quarters()
+                } else {
+                    cx.clock as f64 / beat
+                },
+                beat,
+                rolling,
+                frames: n,
+            };
+            if track.units.on {
+                track
+                    .units
+                    .midi(events, &mut w.fx_events, &mut w.event_scratch, &clock);
+            } else {
+                track
+                    .midifx
+                    .process(events, &mut w.fx_events, &mut w.event_scratch, &clock);
+            }
+        }
+        // What it plays, for the tracks that hear its MIDI; with a MIDI To, its own
+        // instrument hears none of it.
+        rt.give_midi(ti, events);
+        if rt.midi_to[ti].is_some() {
+            events.clear();
+        }
+        if let Some(slot) = track.rack() {
+            let (made, hits) = track.play_rack(slot, &transport, beat, events, takeover, sl, sr);
+            any |= made;
+            if hits != 0 {
+                cx.status.track_pads[ti].fetch_or(hits, Ordering::Relaxed);
+            }
+        } else if let Some(p) = &mut track.player {
+            if takeover.is_some() {
+                p.release_all(); // at the block's start: a plug-in takes no frame for it
+            }
+            p.process(&transport, events, sl, sr);
+            any = true;
+        }
+        let mut pos = 0;
+        if track.player.is_none() && track.rack().is_none() {
+            let mut cut = takeover;
+            for e in events.iter() {
+                let at = e.at as usize;
+                if let Some(c) = cut.filter(|&c| at >= c) {
+                    if c > pos {
+                        any |= track.builtin_process(&mut sl[pos..c], &mut sr[pos..c]);
+                        pos = c;
+                    }
+                    track.builtin_release_all();
+                    cut = None;
+                }
+                if at > pos {
+                    any |= track.builtin_process(&mut sl[pos..at], &mut sr[pos..at]);
+                    pos = at;
+                }
+                track.builtin_event(e);
+            }
+            if let Some(c) = cut {
+                if c > pos {
+                    any |= track.builtin_process(&mut sl[pos..c], &mut sr[pos..c]);
+                    pos = c;
+                }
+                track.builtin_release_all();
+            }
+            any |= track.builtin_process(&mut sl[pos..], &mut sr[pos..]);
+            if track.inst.kind == sampler::Kind::Drums {
+                let hits = track.inst.drums.take_hits();
+                if hits != 0 {
+                    cx.status.track_pads[ti].fetch_or(hits, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    if monitoring && track.routed {
+        // Audio From; resampling (the master) is recorded, not played on.
+        let master = matches!(rt.from[ti], Some((Source::Master, _)));
+        if let (false, Some(((l, r), _))) = (master, rt.source(ti, n)) {
+            dsp::add(l, sl);
+            dsp::add(r, sr);
+            any = true;
+        }
+    } else if monitoring {
+        if let Some((l, r)) = track
+            .input
+            .and_then(|i| Engine::track_input(&cx.input, i, cx.at, n))
+        {
+            dsp::add(l, sl);
+            dsp::add(r, sr);
+            any = true;
+        }
+    }
+    // A group plays what its tracks sent it, a return what was sent to it.
+    if fed {
+        let (bl, br) = rt.bus_mut(ti, n);
+        dsp::add(bl, sl);
+        dsp::add(br, sr);
+        any = true;
+    }
+    // Effects keep running while the track is heard, so their tails ring out.
+    any |= inserts || tail;
+    // A track's reverb, delay and modulation ring on for their tails, then stop (a
+    // return's are `tail`).
+    let fx_on = if track.units.on {
+        track.units.any_on()
+    } else {
+        track.fx_on != 0
+    };
+    if ret.is_none() && (fx_on || track.fx_tail != 0) {
+        track.fx_tail = if any && fx_on {
+            if track.units.on {
+                track.units.tail(beat)
+            } else {
+                track.fx.tail(&track.chain, beat)
+            }
+        } else {
+            track.fx_tail.saturating_sub(n as u64)
+        };
+        any |= track.fx_tail > 0;
+    }
+    // What it holds back for delay compensation still comes out after its sound stops.
+    let flushing = !any && holding;
+    if !(any || flushing) {
+        return Pending {
+            run: true,
+            sound: false,
+            target,
+            send_fader,
+            send_target,
+            sending,
+            from_dry: false,
+            post_sends: false,
+            hi,
+        };
+    }
+    if any {
+        // A sidechain hears its source's sound this block (silence if it made
+        // none), held back to line up with what this track hears.
+        // Several sources of one key are summed.
+        if rt.wants(ti, Tap::PreFx) {
+            rt.set_tap(ti, sl, sr, Tap::PreFx);
+            rt.keep_late_tap(ti, n, Tap::PreFx);
+        }
+        let (keys, taps, kd) = (rt.keys[ti], rt.key_tap[ti], rt.kdelay[ti]);
+        let mut key = [None; routing::SIDECHAINS];
+        for (d, (kb, delay)) in w
+            .key_buf
+            .iter_mut()
+            .zip(track.key_delay.iter_mut())
+            .enumerate()
+        {
+            let slots = d * routing::KEY_SOURCES..(d + 1) * routing::KEY_SOURCES;
+            let mut heard = slots
+                .filter_map(|k| keys[k].map(|s| rt.tap(s, n, taps[k])))
+                .peekable();
+            let Some(first) = heard.next() else { continue };
+            key[d] = Some(if kd[d] == 0 && heard.peek().is_none() {
+                first
+            } else {
+                let [kl, kr] = kb;
+                kl[..n].copy_from_slice(first.0);
+                kr[..n].copy_from_slice(first.1);
+                for (l, r) in heard {
+                    dsp::add(l, &mut kl[..n]);
+                    dsp::add(r, &mut kr[..n]);
+                }
+                if kd[d] > 0 {
+                    delay.process(&mut kl[..n], &mut kr[..n], true);
+                }
+                (&kl[..n], &kr[..n])
+            });
+        }
+        track.run_chain(&transport, beat, sl, sr, key);
+        // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
+        raise_peak(&cx.status.track_reduction[ti], 0.0 - track.comp.reduction);
+    }
+    // Taps for the tracks it keys: after its devices, before its compensation
+    // delay, so they reach the keyed tracks on time.
+    if rt.wants(ti, Tap::PostFx) {
+        rt.set_tap(ti, sl, sr, Tap::PostFx);
+        rt.keep_late_tap(ti, n, Tap::PostFx);
+    }
+    if rt.wants(ti, Tap::PostMixer) {
+        let (kl, kr) = rt.tap_mut(ti, n, Tap::PostMixer);
+        kl.copy_from_slice(sl);
+        kr.copy_from_slice(sr);
+        dsp::ramp_pair_in_place(kl, kr, track.current, target);
+        rt.keep_late_tap(ti, n, Tap::PostMixer);
+    }
+    // Sends: a return's go to later returns; a track's wait to meet every other
+    // track's at the returns, which is often just what its own compensation does.
+    let split = sending && (ret.is_some() || rt.sdelay[ti] != rt.comp[ti]);
+    if split {
+        sbl.copy_from_slice(sl);
+        sbr.copy_from_slice(sr);
+        if ret.is_none() {
+            track.send_delay.process(sbl, sbr, any);
+        }
+    }
+    track.pdc.process(sl, sr, any);
+    let used = |s: usize| track.send_current[s] != 0.0 || send_target[s] != 0.0;
+    let pre_sends = sending && (0..hi).any(|s| track.send_pre[s] && used(s));
+    let post_sends = sending && (0..hi).any(|s| !track.send_pre[s] && used(s));
+    let same_fader = target == send_fader && track.current == track.fader_current;
+    let copied = sending && !split && (pre_sends || !same_fader);
+    if copied {
+        sbl.copy_from_slice(sl);
+        sbr.copy_from_slice(sr);
+    }
+    // Post-fader sends straight from its faded sound, when that is what they need.
+    let from_dry = sending && !split && !copied;
+    // Where it goes: its group's bus, or the master.
+    Pending {
+        run: true,
+        sound: true,
+        target,
+        send_fader,
+        send_target,
+        sending,
+        from_dry,
+        post_sends,
+        hi,
+    }
+}
+
+/// Adds what [`render_track`] left of track `ti` to its group's bus or the master, its stem
+/// (an export's taps) and its sends, then keeps its fader and sends for the next block. Run
+/// in the routing order, on the audio thread.
+#[allow(clippy::too_many_arguments)]
+fn commit_track(
+    cx: &BlockCx<'_>,
+    rt: &mut Routing,
+    track: &mut Track,
+    ti: usize,
+    p: &Pending,
+    b: &mut LaneBuf,
+    post: &mut [Vec<f32>; 2],
+    key: &mut [Vec<f32>; 2],
+    taps: Option<&mut Taps>,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    if !p.run {
+        return;
+    }
+    let (n, at, nt) = (cx.n, cx.at, cx.nt);
+    let ret = ti.checked_sub(nt);
+    let Pending {
+        target,
+        send_fader,
+        send_target,
+        sending,
+        from_dry,
+        post_sends,
+        hi,
+        ..
+    } = *p;
+    let peak = if p.sound {
+        let [sl, sr] = &mut b.sound;
+        let (sl, sr) = (&mut sl[..n], &mut sr[..n]);
+        let [sbl, sbr] = &mut b.send;
+        let (sbl, sbr) = (&sbl[..n], &sbr[..n]);
+        let [pbl, pbr] = post;
+        let (pbl, pbr) = (&mut pbl[..n], &mut pbr[..n]);
+        let peak = match rt.outputs[ti] {
+            Some(g) if from_dry => {
+                let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
+                let (bl, br) = rt.feed(g, n);
+                dsp::add(sl, bl);
+                dsp::add(sr, br);
+                p
+            }
+            Some(g) => {
+                let (bl, br) = rt.feed(g, n);
+                dsp::apply_ramp_add(sl, sr, track.current, target, bl, br)
+            }
+            None if from_dry => {
+                let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
+                dsp::add(sl, left);
+                dsp::add(sr, right);
+                p
+            }
+            None => dsp::apply_ramp_add(sl, sr, track.current, target, left, right),
+        };
+        // A stem: what it just sent on, after its fader.
+        if let Some((taps, k)) = taps.and_then(|t| t.of(ti).map(|k| (t, k))) {
+            let (tl, tr) = taps.block_mut(k, at, n);
+            let m = tl.len();
+            tl.copy_from_slice(&sl[..m]);
+            tr.copy_from_slice(&sr[..m]);
+            if !from_dry {
+                dsp::ramp_pair_in_place(tl, tr, track.current, target);
+            }
+        }
+        if post_sends && !from_dry {
+            pbl.copy_from_slice(sbl);
+            pbr.copy_from_slice(sbr);
+            dsp::ramp_pair_in_place(pbl, pbr, track.fader_current, send_fader);
+        }
+        for s in 0..hi {
+            if !sending {
+                break;
+            }
+            let (a, b) = (track.send_current[s], send_target[s]);
+            if a == 0.0 && b == 0.0 {
+                continue;
+            }
+            let (srl, srr): (&[f32], &[f32]) = if track.send_pre[s] {
+                (sbl, sbr)
+            } else if from_dry {
+                (sl, sr)
+            } else {
+                (pbl, pbr)
+            };
+            let delayed = match (ret, &mut track.ret_in) {
+                (Some(r), Some(fx)) if rt.pair[r][s] > 0 => Some(&mut fx.pair[s]),
+                _ => None,
+            };
+            match delayed {
+                Some(delay) => {
+                    // A return's send waits to meet the later return's input.
+                    let [kl, kr] = key;
+                    let (kl, kr) = (&mut kl[..n], &mut kr[..n]);
+                    kl.fill(0.0);
+                    kr.fill(0.0);
+                    dsp::apply_ramp_add(srl, srr, [a, a], [b, b], kl, kr);
+                    delay.process(kl, kr, true);
+                    let (bl, br) = rt.feed(nt + s, n);
+                    dsp::add(kl, bl);
+                    dsp::add(kr, br);
+                }
+                None => {
+                    let (bl, br) = rt.feed(nt + s, n);
+                    dsp::apply_ramp_add(srl, srr, [a, a], [b, b], bl, br);
+                }
+            }
+        }
+        peak
+    } else {
+        0.0
+    };
+    track.current = target;
+    track.fader_current = send_fader;
+    track.send_current = send_target;
+    raise_peak(&cx.status.track_peaks[ti], peak);
+}
+
+/// Audio From: an armed track records what it hears (a track's tap from this block, a
+/// return's or the master's from the last), before its level runs. In the routing order.
+fn record_routed(
+    cx: &BlockCx<'_>,
+    rt: &Routing,
+    track: &Track,
+    ti: usize,
+    ring: (&mut rtrb::Producer<f32>, &mut rtrb::Producer<RecordChunk>),
+    punch: (Option<u64>, Option<u64>),
+) {
+    let (n, from, nt) = (cx.n, cx.from, cx.nt);
+    // Audio From: an armed track records what it hears, muted or not; a return's or
+    // the master's from the last block, placed there.
+    if track.arm && track.routed {
+        let late = rt.from[ti].is_some_and(|(s, _)| !matches!(s, Source::Lane(x) if x < nt));
+        let start = if late {
+            rt.last_rolled.then_some(rt.last_from)
+        } else {
+            Some(from)
+        };
+        let m = if late { rt.last_n.min(n) } else { n };
+        if let (Some(start), Some(((l, r), _))) = (start, rt.source(ti, m)) {
+            let start = start.saturating_sub(rt.source_lateness(ti) as u64);
+            let ring = (ring.0, ring.1, cx.status);
+            record_block(ring, ti, start, l, r, punch, true);
         }
     }
 }

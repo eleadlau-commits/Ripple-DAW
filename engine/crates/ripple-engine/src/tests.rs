@@ -10,6 +10,7 @@ fn small_config() -> Config {
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: 0,
     }
 }
 
@@ -2332,6 +2333,7 @@ fn routes_sent_together_are_refused_exactly_as_one_by_one() {
         max_latency: 0,
         returns: crate::RETURNS,
         voices: 16,
+        workers: 0,
     };
     let mut seed = 0x2545_f491_u64;
     let mut rand = |m: usize| {
@@ -2419,6 +2421,7 @@ fn plugin_delays_are_compensated_through_groups_to_the_master() {
         max_latency: 4096,
         returns: crate::RETURNS,
         voices: 16,
+        workers: 0,
     };
     let (mut e, mut c) = new(config);
     // A click at frame 100 on tracks 0, 1 and 2. Track 0 has a 300-frame plug-in, both feed
@@ -3442,6 +3445,7 @@ fn pdc_config() -> Config {
         max_latency: 4096,
         returns: crate::RETURNS,
         voices: 16,
+        workers: 0,
     }
 }
 

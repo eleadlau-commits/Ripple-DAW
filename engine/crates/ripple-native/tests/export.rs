@@ -2,7 +2,8 @@
 //! streamed and measured, the song built a step at a time.
 
 use ripple_native::export::{
-    export_path, render_export, render_export_stems, write_export, OfflineBuild, Rendered,
+    export_path, project_path, render_export, render_export_stems, write_export, OfflineBuild,
+    Rendered,
 };
 use ripple_native::{config, Backend, Msg};
 use serde_json::json;
@@ -90,6 +91,7 @@ fn a_master_pass_streams_and_measures_as_the_whole_render_would() {
         max_latency: 0,
         returns: 0,
         voices: 16,
+        workers: 0,
     });
     for m in chain(6.0) {
         mb.handle(m);
@@ -183,5 +185,12 @@ fn exports_go_into_the_songs_folder_without_replacing_a_file() {
     assert_eq!(first, p);
     assert_eq!(second, p.with_file_name("Bass Gtr 2.wav"));
     assert_eq!(std::fs::read(&first).unwrap(), b"one");
+    // Frozen tracks' recordings go into the song's Frozen folder; no other folder is written.
+    assert_eq!(
+        project_path(&base, "My Song", "Frozen", "Bass.wav").unwrap(),
+        base.join("My Song").join("Frozen").join("Bass.wav")
+    );
+    assert!(project_path(&base, "My Song", "..", "x.wav").is_none());
+    assert!(project_path(&base, "My Song", "Samples", "x.wav").is_none());
     let _ = std::fs::remove_dir_all(&base);
 }

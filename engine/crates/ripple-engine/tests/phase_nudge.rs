@@ -16,6 +16,7 @@ fn engine() -> (Engine, Controller) {
         max_latency: 0,
         voices: 4,
         returns: 1,
+        workers: 0,
     })
 }
 

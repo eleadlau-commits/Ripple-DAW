@@ -1,0 +1,96 @@
+//! A plug-in's control half, run in the app itself or in a sandbox of its own (crash
+//! isolation, `ripple_vst3::sandbox`): the backend talks to either the same way.
+
+use ripple_vst3::sandbox::SandboxControl;
+use ripple_vst3::{ClassInfo, Edit, Error, Param, Vst3};
+
+pub enum Control {
+    Local(Vst3),
+    Sandboxed(SandboxControl),
+}
+
+impl Control {
+    pub fn info(&self) -> &ClassInfo {
+        match self {
+            Control::Local(p) => &p.info,
+            Control::Sandboxed(p) => &p.info,
+        }
+    }
+
+    /// Whether it runs in a sandbox.
+    pub fn sandboxed(&self) -> bool {
+        matches!(self, Control::Sandboxed(_))
+    }
+
+    /// Whether its sandbox crashed: it is silent until loaded again.
+    pub fn crashed(&self) -> bool {
+        match self {
+            Control::Local(_) => false,
+            Control::Sandboxed(p) => p.crashed(),
+        }
+    }
+
+    pub fn params(&self) -> Vec<Param> {
+        match self {
+            Control::Local(p) => p.params(),
+            Control::Sandboxed(p) => p.params(),
+        }
+    }
+
+    pub fn param_text(&self, id: u32, value: f64) -> String {
+        match self {
+            Control::Local(p) => p.param_text(id, value),
+            Control::Sandboxed(p) => p.param_text(id, value),
+        }
+    }
+
+    pub fn set_param(&self, id: u32, value: f64) {
+        match self {
+            Control::Local(p) => p.set_param(id, value),
+            Control::Sandboxed(p) => p.set_param(id, value),
+        }
+    }
+
+    pub fn show_param(&self, id: u32, value: f64) {
+        match self {
+            Control::Local(p) => p.show_param(id, value),
+            Control::Sandboxed(p) => p.show_param(id, value),
+        }
+    }
+
+    pub fn take_edits(&self) -> Vec<Edit> {
+        match self {
+            Control::Local(p) => p.take_edits(),
+            Control::Sandboxed(p) => p.take_edits(),
+        }
+    }
+
+    pub fn refresh_latency(&self) -> Option<u32> {
+        match self {
+            Control::Local(p) => p.refresh_latency(),
+            Control::Sandboxed(p) => p.refresh_latency(),
+        }
+    }
+
+    pub fn state(&self) -> Vec<u8> {
+        match self {
+            Control::Local(p) => p.state(),
+            Control::Sandboxed(p) => p.state(),
+        }
+    }
+
+    pub fn set_state(&self, bytes: &[u8]) -> Result<(), Error> {
+        match self {
+            Control::Local(p) => p.set_state(bytes),
+            Control::Sandboxed(p) => p.set_state(bytes),
+        }
+    }
+
+    /// Its own window (plug-ins in a sandbox show theirs as knobs on the page only).
+    pub fn local(&self) -> Option<&Vst3> {
+        match self {
+            Control::Local(p) => Some(p),
+            Control::Sandboxed(_) => None,
+        }
+    }
+}
