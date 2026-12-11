@@ -165,6 +165,7 @@ fn check(workers: usize) {
     ctl.send(Command::SetRecording(true)).unwrap();
     let mut left = vec![0.0f32; 512];
     let mut right = vec![0.0f32; 512];
+    let mut ext = [vec![0.0f32; 512], vec![0.0f32; 512]];
     let mut total = 0;
     let mut live = ctl.live_input().unwrap();
 
@@ -1804,9 +1805,28 @@ fn check(workers: usize) {
             channels: 2,
             frames: n,
         };
+        // External outputs (Ext. Out, Cue Out): tracks, a return and the cue to other pairs.
+        if round % 9 == 4 {
+            ctl.send(Command::SetTrackExtOut {
+                track: (round as usize / 9) % 10,
+                pair: (round % 4) as u8,
+            })
+            .unwrap();
+            ctl.send(Command::SetTrackExtOut {
+                track: ripple_engine::RETURN_LANE,
+                pair: (round % 3) as u8,
+            })
+            .unwrap();
+            ctl.send(Command::SetCueOutput((round % 2) as u8 * 3))
+                .unwrap();
+        }
+        let [el, er] = &mut ext;
         let ((), calls) = watched(|| {
             if round % 4 == 0 {
                 engine.process(&mut left[..n], &mut right[..n])
+            } else if round % 4 == 1 {
+                let mut outs = [[&mut el[..n], &mut er[..n]]];
+                engine.process_outputs(inp, &mut left[..n], &mut right[..n], &mut outs)
             } else {
                 engine.process_with_input(inp, &mut left[..n], &mut right[..n])
             }
@@ -1862,7 +1882,8 @@ fn racks_check(workers: usize) {
     let mut total = 0;
     let mut loud = 0.0f32;
     // Track 0: an Instrument Rack (slot 0) with a reverb (slot 1) in its second chain and a
-    // utility (slot 2) in its third; a plug-in in insert slot 0 in the first chain.
+    // utility (slot 2) in its third; a plug-in 24 frames late in insert slot 0 in the first
+    // chain (the other chains are held back to it, racks::Pdc).
     // Track 1: a Drum Rack (slot 0), a delay in its first return (slot 1), a utility in pad 3
     // (slot 2). Track 2: a MIDI Effect Rack (slot 0) with an arpeggiator (slot 1) and a chord
     // (slot 2) in its chains, then an Instrument Rack (slot 3).
@@ -1877,7 +1898,7 @@ fn racks_check(workers: usize) {
     ctl.send(Command::SetPlugin {
         track: 0,
         slot: Slot::Insert(0),
-        plugin: Some(Box::new(Plug(0, 0))),
+        plugin: Some(Box::new(Plug(0, 24))),
     })
     .unwrap();
     let put = |ctl: &mut ripple_engine::Controller, track, slot, code, floats: &[f32]| {
@@ -2045,6 +2066,14 @@ fn racks_check(workers: usize) {
             l.chains[0].order = Order::new(&[INSERT_BASE]);
             l.chains[1].order = Order::new(&[1]);
             l.chains[2].order = Order::new(&[2]);
+            // Chain 3's instrument: a plug-in 12 frames late, put in or taken out (the old one
+            // is handed back).
+            ctl.send(Command::SetPlugin {
+                track: chain_lane(0, 3),
+                slot: Slot::Instrument,
+                plugin: (round % 14 == 0).then(|| Box::new(Plug(0, 12)) as Box<dyn Plugin>),
+            })
+            .unwrap();
             ctl.send(Command::SetChainLayout {
                 track: 0,
                 slot: 0,

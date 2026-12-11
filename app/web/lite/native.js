@@ -63,6 +63,14 @@ export class NativeLink extends EngineLink {
     return { outMs: a?.outMs ?? null, inMs: a?.inMs ?? null, buffer, buffers: window.__RIPPLE_NATIVE__?.buffers || [], late: a?.late || 0, pdc: this.status.pdc || 0 };
   }
 
+  // The interface's output channels (2 and more: the pairs past 1/2 take Ext. Out and Cue Out).
+  outputs() { return this.status.audio?.outputs || 2; }
+  // Where a track or return plays instead of the master: the interface's pair `pair` (1: outputs
+  // 3/4, ...; 0: the master).
+  extOut(lane, pair) { this.send({ type: 'extout', track: lane, pair: pair | 0 }); }
+  // Where previews and the metronome play (Cue Out): a pair, or 0 for 1/2.
+  cueOut(pair) { this.send({ type: 'cueout', pair: pair | 0 }); }
+
   // The spectrum comes with the status while the analyser shows.
   showSpectrum(on) {
     if (this.spectrumOn === on) return;

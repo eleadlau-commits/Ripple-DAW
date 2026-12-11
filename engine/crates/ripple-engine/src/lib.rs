@@ -67,6 +67,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use dsp::{bend_value, curve_shape, pan_gains, BEND_RANGE};
+pub use dsp::{nudge_frames, NUDGE_EVERY, NUDGE_JUMP, NUDGE_STEP};
 pub use dsp::{Meter, TempoMap, TempoSeg};
 
 /// Where a track takes its input from: the interface's input channel `channel` (from 0), and
@@ -129,6 +130,10 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// before or after its fader; a return can send to the returns after it. Return A starts with
 /// the reverb and B with the delay, as the two fixed returns of older songs had.
 pub const RETURNS: usize = 8;
+/// The interface's stereo pairs past the main one that tracks, returns and the cue can play to
+/// ([`Command::SetTrackExtOut`], [`Command::SetCueOutput`]): pair `k` (1..=EXT_PAIRS) is outputs
+/// `2k + 1` and `2k + 2` (3/4, 5/6, ...), given back by [`Engine::process_outputs`].
+pub const EXT_PAIRS: usize = 8;
 
 /// Return `r` is addressed as track `RETURN_LANE + r` in every command that names a track
 /// (its gain, pan, mute, solo, sends, devices and plug-ins), and in [`Status`].
@@ -765,7 +770,8 @@ pub enum Command {
     Seek(u64),
     /// Move the playhead by this many frames while it plays, to bring its beat in phase with
     /// an outside clock (MIDI clock in, Ableton Link) without a seek: a small nudge goes at
-    /// most [`dsp::NUDGE_STEP`] a block (declicked, notes held), a large one at once. Each
+    /// most [`dsp::NUDGE_STEP`] every [`dsp::NUDGE_EVERY`] frames (each step declicked, notes
+    /// held: the playhead slews, as Live's sync does), a large one at once. Each
     /// nudge replaces what is left of the last (it is a fresh measure of the error, so
     /// repeated measures never add up); it waits while recording (a gap would split the takes)
     /// and through a count-in, and a stop or seek drops it.
@@ -1222,6 +1228,17 @@ pub enum Command {
         sample: Option<Arc<Sample>>,
         gain: f32,
     },
+    /// Where a track (or a return, by its lane) that feeds the master plays instead, as Live's
+    /// Audio To "Ext. Out": 0 the master, `k` in 1..=[`EXT_PAIRS`] the interface's pair `k`
+    /// (after its fader, pan, mute and solo; the master and its meters never hear it). Only
+    /// [`Engine::process_outputs`] gives those pairs out: a render hears the master alone.
+    SetTrackExtOut {
+        track: usize,
+        pair: u8,
+    },
+    /// Where the cue (a browser preview) and the metronome play, as Live's Cue Out: 0 the main
+    /// out, `k` the interface's pair `k` (see [`Command::SetTrackExtOut`]).
+    SetCueOutput(u8),
 }
 
 /// Sizes fixed when the engine is made. Nothing grows while audio runs.
@@ -1911,7 +1928,8 @@ impl Controller {
             | C::SetSidechainSource { track, .. }
             | C::SetMidiFrom { track, .. }
             | C::SetMidiTo { track, .. }
-            | C::SetCrossfade { track, .. } => *track = self.lane(*track),
+            | C::SetCrossfade { track, .. }
+            | C::SetTrackExtOut { track, .. } => *track = self.lane(*track),
             C::SetAudioFrom { track, from } => {
                 *track = self.lane(*track);
                 if let Some((lane, _)) = from {
@@ -2020,6 +2038,8 @@ struct Track {
     routed: bool,
     arm: bool,
     monitor: Monitor,
+    /// The interface's pair it plays to instead of the master (0: the master).
+    ext_out: u8,
     eq: fx::Eq,
     comp: fx::Compressor,
     saturator: devices::Saturator,
@@ -2060,6 +2080,9 @@ struct Track {
     /// The built-in instruments of its Instrument Rack's or Drum Rack's chains, by chain
     /// ([`racks::CHAINS`]; made on the control side, by [`Command::SetChainInstrument`]).
     chain_insts: Box<[Option<Box<instrument::Builtin>>]>,
+    /// Its racks' chains' VST3 instruments ([`Command::SetPlugin`] with [`Slot::Instrument`]
+    /// on a chain's lane), each playing in place of its chain's built-in instrument.
+    chain_players: Box<[Option<Box<dyn Plugin>>]>,
     /// A plug-in playing the notes in place of the synth.
     player: Option<Box<dyn Plugin>>,
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
@@ -2238,6 +2261,7 @@ impl Track {
             ctx: &ctx,
             cut,
             hits: 0,
+            players: &mut self.chain_players,
         };
         let made = self
             .units
@@ -2508,6 +2532,9 @@ impl Track {
         for b in self.chain_insts.iter_mut().flatten() {
             b.release_all();
         }
+        for p in self.chain_players.iter_mut().flatten() {
+            p.release_all();
+        }
     }
 
     /// Adds its built-in instrument's sound for one stretch of the block.
@@ -2658,6 +2685,8 @@ pub struct Engine {
     count_in: u64,
     /// Frames of phase nudge still to apply ([`Command::NudgePhase`]).
     nudge: i64,
+    /// Frames played since the last small nudge step (steps come [`dsp::NUDGE_EVERY`] apart).
+    nudge_since: usize,
     /// Count-in frames still to play before the transport rolls.
     counting: u64,
     rec_chunks: rtrb::Producer<RecordChunk>,
@@ -2679,6 +2708,11 @@ pub struct Engine {
     punch: (Option<u64>, Option<u64>),
     /// The cue bus: a preview playing to the output.
     cue: cue::Cue,
+    /// What plays to the interface's other pairs this block ([`EXT_PAIRS`]), which of them
+    /// anything played to (the rest are silence), and the cue's and click's pair.
+    ext: Box<[[Vec<f32>; 2]]>,
+    ext_used: u16,
+    cue_out: u8,
 }
 
 /// Makes the two halves of an engine.
@@ -2721,6 +2755,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             routed: false,
             arm: false,
             monitor: Monitor::Auto,
+            ext_out: 0,
             eq: fx::Eq::default(),
             comp: fx::Compressor::default(),
             saturator: devices::Saturator::default(),
@@ -2765,6 +2800,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             instrument: false,
             inst: instrument::Builtin::new(config.voices, basic_table.clone()),
             chain_insts: (0..racks::CHAINS).map(|_| None).collect(),
+            chain_players: (0..racks::CHAINS).map(|_| None).collect(),
             player: None,
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
@@ -2827,6 +2863,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         click: None,
         count_in: 0,
         nudge: 0,
+        nudge_since: dsp::NUDGE_EVERY,
         counting: 0,
         rec_chunks: chunk_tx,
         rec_data: data_tx,
@@ -2838,6 +2875,11 @@ pub fn new(config: Config) -> (Engine, Controller) {
         taps: None,
         punch: (None, None),
         cue: cue::Cue::default(),
+        ext: (0..EXT_PAIRS)
+            .map(|_| [vec![0.0; config.max_block], vec![0.0; config.max_block]])
+            .collect(),
+        ext_used: 0,
+        cue_out: 0,
     };
     (
         engine,
@@ -3027,6 +3069,19 @@ impl Engine {
     /// Like [`Engine::process`], with the interface's input for the same block: armed tracks
     /// record it and monitoring tracks play it through. Real-time safe.
     pub fn process_with_input(&mut self, input: Input<'_>, left: &mut [f32], right: &mut [f32]) {
+        self.process_outputs(input, left, right, &mut []);
+    }
+
+    /// Like [`Engine::process_with_input`], also giving out the interface's other stereo pairs
+    /// ([`EXT_PAIRS`]): `outs[k - 1]` is pair `k`, as long as `left` (a shorter pair is left
+    /// alone), silence where nothing plays to it. Real-time safe.
+    pub fn process_outputs(
+        &mut self,
+        input: Input<'_>,
+        left: &mut [f32],
+        right: &mut [f32],
+        outs: &mut [[&mut [f32]; 2]],
+    ) {
         debug_assert_eq!(left.len(), right.len());
         self.apply_commands();
         let n = left.len().min(right.len());
@@ -3046,7 +3101,12 @@ impl Engine {
                     }
                 }
             }
+            // A step of the phase nudge on its frame, and the block split at the next.
+            self.apply_nudge();
             let mut len = (n - done).min(self.config.max_block);
+            if self.nudge != 0 && self.nudge_since < dsp::NUDGE_EVERY {
+                len = len.min(dsp::NUDGE_EVERY - self.nudge_since);
+            }
             // Split at the count-in's end and at the loop's end, so each wraps on its frame.
             if self.playing && self.counting > 0 {
                 len = len.min(self.counting as usize);
@@ -3066,8 +3126,22 @@ impl Engine {
                 &mut left[done..done + len],
                 &mut right[done..done + len],
             );
+            for (k, [ol, or]) in outs.iter_mut().enumerate().take(EXT_PAIRS) {
+                if ol.len() < done + len || or.len() < done + len {
+                    continue;
+                }
+                let (ol, or) = (&mut ol[done..done + len], &mut or[done..done + len]);
+                if self.ext_used & (1 << k) != 0 {
+                    ol.copy_from_slice(&self.ext[k][0][..len]);
+                    or.copy_from_slice(&self.ext[k][1][..len]);
+                } else {
+                    ol.fill(0.0);
+                    or.fill(0.0);
+                }
+            }
             self.clock += len as u64;
             done += len;
+            self.nudge_since = self.nudge_since.saturating_add(len);
             if let (true, Some((a, b))) = (self.playing && self.counting == 0, self.loop_range) {
                 if self.position == b {
                     self.position = a;
@@ -3081,7 +3155,6 @@ impl Engine {
                 }
             }
         }
-        self.apply_nudge();
         self.status.position.store(self.position, Ordering::Relaxed);
         self.status.playing.store(self.playing, Ordering::Relaxed);
         // Each track's session for the page, while it has one (and once more as it ends).
@@ -3311,23 +3384,33 @@ impl Engine {
         self.retime_landing(grid, map, keep, None);
     }
 
-    /// A block's share of the pending phase nudge ([`Command::NudgePhase`]).
+    /// A step of the pending phase nudge ([`Command::NudgePhase`]), if one is due: a small one
+    /// [`dsp::NUDGE_EVERY`] frames after the last, bent over by each track's declick so audio
+    /// clips don't click; a large one at once, as a seek.
     fn apply_nudge(&mut self) {
         if self.nudge == 0 || !self.playing || self.counting > 0 || self.recording {
             return;
         }
         let step = dsp::nudge_step(self.nudge);
+        let jump = step.abs() > dsp::NUDGE_STEP;
+        if !jump && self.nudge_since < dsp::NUDGE_EVERY {
+            return;
+        }
         let Some(p) = dsp::nudged(self.position, step, self.loop_range) else {
             return;
         };
         self.position = p;
         self.nudge -= step;
-        if step.abs() > dsp::NUDGE_STEP {
+        self.nudge_since = 0;
+        if jump {
             // A jump, as a seek (the sessions keep their loops on the bars).
             self.release_all_notes();
             for t in &mut self.tracks {
                 t.session.seek(p);
             }
+        }
+        for t in &mut self.tracks {
+            t.declick.jump();
         }
     }
 
@@ -3706,6 +3789,11 @@ impl Engine {
                         self.give_back(old);
                     }
                 }
+                Command::SetTrackExtOut { track, pair } => match self.tracks.get_mut(track) {
+                    Some(t) => t.ext_out = pair.min(EXT_PAIRS as u8),
+                    None => self.refuse(),
+                },
+                Command::SetCueOutput(pair) => self.cue_out = pair.min(EXT_PAIRS as u8),
                 Command::AddClip { track, clip } => {
                     let room = self
                         .tracks
@@ -4171,6 +4259,28 @@ impl Engine {
                 }
                 Command::SetPlugin {
                     track,
+                    slot: Slot::Instrument,
+                    plugin,
+                } if racks::chain_of(track).is_some() => {
+                    // A VST3 instrument for a rack's chain.
+                    let place = racks::chain_of(track)
+                        .and_then(|(t, c)| self.tracks.get_mut(t)?.chain_players.get_mut(c));
+                    match place {
+                        Some(place) => {
+                            if let Some(old) = std::mem::replace(place, plugin) {
+                                self.discard(Garbage::Plugin(old));
+                            }
+                        }
+                        None => {
+                            self.refuse();
+                            if let Some(p) = plugin {
+                                self.discard(Garbage::Plugin(p));
+                            }
+                        }
+                    }
+                }
+                Command::SetPlugin {
+                    track,
                     slot,
                     plugin,
                 } => {
@@ -4624,8 +4734,11 @@ impl Engine {
             tempo,
             tempo_map,
             clock: engine_clock,
+            ext,
+            ext_used,
             ..
         } = self;
+        *ext_used = 0;
         let cx = BlockCx {
             input,
             at,
@@ -4682,7 +4795,8 @@ impl Engine {
                         let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
                         let p = &pending[ti];
                         let taps = taps.as_deref_mut();
-                        commit_track(&cx, rt, track, ti, p, b, post, key, taps, left, right);
+                        let (ol, or) = out_for(ext, ext_used, track.ext_out, n, left, right);
+                        commit_track(&cx, rt, track, ti, p, b, post, key, taps, ol, or);
                     }
                     start = end;
                     continue;
@@ -4693,7 +4807,8 @@ impl Engine {
                 let (track, b) = (&mut tracks[ti], &mut lanes[lane_of(ti)]);
                 let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
                 let (p, taps) = (&pending[ti], taps.as_deref_mut());
-                commit_track(&cx, rt, track, ti, p, b, post, key, taps, left, right);
+                let (ol, or) = out_for(ext, ext_used, track.ext_out, n, left, right);
+                commit_track(&cx, rt, track, ti, p, b, post, key, taps, ol, or);
             }
             start = end;
         }
@@ -4724,7 +4839,8 @@ impl Engine {
                 pending[ti] = render_track(&cx, &view, track, ti, &mut scratch[0], b);
                 let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
                 let (p, taps) = (&pending[ti], taps.as_deref_mut());
-                commit_track(&cx, rt, track, ti, p, b, post, key, taps, left, right);
+                let (ol, or) = out_for(ext, ext_used, track.ext_out, n, left, right);
+                commit_track(&cx, rt, track, ti, p, b, post, key, taps, ol, or);
             }
         }
 
@@ -4767,6 +4883,19 @@ impl Engine {
         // The metronome goes straight to the output, after the master and its meters. During a
         // count-in it counts its own bars from zero. It clicks as late as the song comes out
         // (the plug-ins' delay compensation), so it lines up with what is heard.
+        // Both go to the cue's pair when it has one (Live's Cue Out).
+        let (left, right) = out_for(
+            &mut self.ext,
+            &mut self.ext_used,
+            if self.metronome && self.playing || self.cue.playing() {
+                self.cue_out
+            } else {
+                0
+            },
+            n,
+            left,
+            right,
+        );
         if self.metronome && self.playing {
             let late = self.routing.latency as u64;
             let click = self.click;
@@ -4959,7 +5088,9 @@ fn render_track(
         && (match (track.rack(), &track.player) {
             // A rack's live notes wait in `live` until its block plays them.
             (Some(slot), _) => {
-                track.units.rack_ringing(slot, &track.chain_insts) || !track.live.is_empty()
+                track.units.rack_ringing(slot, &track.chain_insts)
+                    || track.chain_players.iter().flatten().any(|p| p.sounding())
+                    || !track.live.is_empty()
             }
             (None, Some(p)) => p.sounding(),
             (None, None) => track.builtin_active(),
@@ -5411,6 +5542,30 @@ fn render_track(
 /// Adds what [`render_track`] left of track `ti` to its group's bus or the master, its stem
 /// (an export's taps) and its sends, then keeps its fader and sends for the next block. Run
 /// in the routing order, on the audio thread.
+/// Where a track that feeds the master plays its block of `n` frames: the main out, or the
+/// interface's pair `pair` (1..=[`EXT_PAIRS`]; cleared on its first use in the block, and
+/// marked in `used`).
+fn out_for<'a>(
+    ext: &'a mut [[Vec<f32>; 2]],
+    used: &mut u16,
+    pair: u8,
+    n: usize,
+    left: &'a mut [f32],
+    right: &'a mut [f32],
+) -> (&'a mut [f32], &'a mut [f32]) {
+    let Some(k) = (pair as usize).checked_sub(1).filter(|&k| k < ext.len()) else {
+        return (left, right);
+    };
+    let [l, r] = &mut ext[k];
+    let n = n.min(l.len());
+    if *used & (1 << k) == 0 {
+        l[..n].fill(0.0);
+        r[..n].fill(0.0);
+        *used |= 1 << k;
+    }
+    (&mut l[..n], &mut r[..n])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_track(
     cx: &BlockCx<'_>,

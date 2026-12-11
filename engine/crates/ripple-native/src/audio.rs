@@ -8,7 +8,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig};
 use ripple_engine::{Engine, Input, SAMPLE_RATE};
-use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -247,6 +247,8 @@ pub struct Shared {
     /// The interface's latencies as the driver reports them, in nanoseconds.
     pub in_latency_ns: AtomicU64,
     pub out_latency_ns: AtomicU64,
+    /// The output's channels (2 and more: Ext. Out and Cue Out use the pairs past 1/2).
+    pub out_channels: AtomicU32,
     /// The engine's clock as of the last callback, for MIDI timestamps.
     pub clock: AudioClock,
 }
@@ -459,6 +461,16 @@ where
     let mut left = vec![0.0f32; max];
     let mut right = vec![0.0f32; max];
     let mut planar = vec![0.0f32; max * in_channels.max(1)];
+    // The interface's pairs past 1/2 (Ext. Out, Cue Out): 3/4 is pair 1, and so on.
+    let pairs = (channels / 2)
+        .saturating_sub(1)
+        .min(ripple_engine::EXT_PAIRS);
+    let mut ext: Vec<[Vec<f32>; 2]> = (0..pairs)
+        .map(|_| [vec![0.0f32; max], vec![0.0f32; max]])
+        .collect();
+    shared
+        .out_channels
+        .store(channels as u32, Ordering::Relaxed);
     let s = shared.clone();
     let e = shared.clone();
     device
@@ -475,6 +487,8 @@ where
                     return;
                 };
                 let frames = (out.len() / channels).min(max);
+                // One wait deadline for every sandboxed plug-in in this callback.
+                ripple_vst3::sandbox::begin_callback(frames);
                 // The input for this block, planar. Silence if it hasn't arrived.
                 let need = frames * in_channels;
                 let have = in_channels > 0 && ring.slots() >= need;
@@ -510,13 +524,26 @@ where
                     position: engine.position(),
                     rolling: engine.rolling(),
                 });
-                engine.process_with_input(input, &mut left[..frames], &mut right[..frames]);
+                {
+                    let mut it = ext.iter_mut();
+                    let mut outs: [[&mut [f32]; 2]; ripple_engine::EXT_PAIRS] =
+                        std::array::from_fn(|_| match it.next() {
+                            Some([l, r]) => [&mut l[..frames], &mut r[..frames]],
+                            None => [&mut [][..], &mut [][..]],
+                        });
+                    engine.process_outputs(
+                        input,
+                        &mut left[..frames],
+                        &mut right[..frames],
+                        &mut outs[..pairs],
+                    );
+                }
                 for (i, frame) in out.chunks_mut(channels).take(frames).enumerate() {
                     for (c, x) in frame.iter_mut().enumerate() {
                         *x = T::from_sample(match c {
                             0 => left[i],
                             1 => right[i],
-                            _ => 0.0,
+                            _ => ext.get(c / 2 - 1).map_or(0.0, |p| p[c % 2][i]),
                         });
                     }
                 }

@@ -16,7 +16,7 @@
 //! **Phase** ([`PhaseLock`]), as Live's: the beat grid lines up with the session's at a quantum
 //! of 1, 2, 4 or 8 beats (the bar, usually). With peers, the transport is moved into phase when
 //! it starts (at once: the start jumps into the bar where the session is) and kept there while
-//! it plays with small nudges ([`ripple_engine::Command::NudgePhase`], a millisecond a block).
+//! it plays with small nudges ([`ripple_engine::Command::NudgePhase`], slewed and declicked).
 //! Alone, the session's timeline follows the transport instead, so a newcomer lines up with us.
 //! Times are the app's own clock ([`crate::audio::now_ns`]), the one the audio callbacks
 //! stamp, so the session's beat and the engine's heard beat are read at the same instant.
@@ -786,10 +786,12 @@ impl PhaseLock {
         if frames.abs() < PHASE_DEADBAND {
             return 0;
         }
-        // Small nudges go 48 frames a block: wait for them to land before looking again.
-        let steps = (frames.abs() / 48.0).min(40.0);
-        self.hold_until = now + PHASE_SETTLE + (steps * 128.0 / 48.0 * 1000.0) as i64;
-        frames.round() as i64
+        // Small nudges slew (a frame every 64): wait for them to land before looking again.
+        let frames = frames.round() as i64;
+        let slew = ripple_engine::nudge_frames(frames) as i64 * 1_000_000
+            / ripple_engine::SAMPLE_RATE as i64;
+        self.hold_until = now + PHASE_SETTLE + slew;
+        frames
     }
 }
 

@@ -307,7 +307,13 @@ last clip for their tails.
 
 **Mixer:** Ctrl+Alt+M (or Alt+M) shows every track, group, return and the master as channel
 strips: input and output, a send per return with its pre/post switch, pan, the fader with its
-meter, and track on/off, solo and arm. **Monitor In / Auto / Off** (Live's switch, on each track
+meter, and track on/off, solo and arm. **Ext. Out and Cue Out** (desktop app, an interface with
+more than two outputs): a track's or return's Out can be an interface pair (Ext. Out 3/4 ...,
+saved as `extOut`; it then skips the master, as in Live, so a render leaves it out), and the
+master strip's Cue picks the pair previews and the metronome play to (this computer's setting).
+The Session View has the same mixer under its clips (sends, pan, volume with its meter,
+activator, solo, arm; the master under the scenes), sticky at the bottom, shown or hidden with
+its Mixer button. **Monitor In / Auto / Off** (Live's switch, on each track
 header and strip; the track's `monitor` field): In always plays what the track listens to (the
 interface's input, or its Audio From, so one track can be heard through another unarmed), Auto
 while it is armed, Off never.
@@ -325,7 +331,9 @@ names the one it hears in its last number (`chain::KEY_FLOAT`). Each track and r
 Loops are refused. **Punch-In/Punch-Out** (the buttons beside the loop) hold recording to the
 loop brace's ends. **Sync:** follow MIDI clock from any input (tempo, Start/Stop/Continue, song
 position), phase-locked: the tempo from a line fitted through 8 beats of ticks, and the beat kept
-on the clock's by small nudges of the transport (`Command::NudgePhase`); in the desktop app, send
+on the clock's by small nudges of the transport (`Command::NudgePhase`: slewed a frame every 64
+frames, each step declicked, so audio never clicks; the page leaves alone any error within the
+measured noise of its beat estimate); in the desktop app, send
 MIDI clock with song position to the MIDI outputs (with a sync delay in the Audio box), and
 Ableton Link (tempo, start/stop and the beat's phase at a quantum of 1, 2, 4 or 8 beats, set in
 the Audio box). Outside tempos never add undo steps: switching following off leaves one step back
@@ -450,9 +458,16 @@ A chain's instrument plays on the engine lane `racks::chain_lane(track, chain)`
 (`0x2000 + track * 128 + chain`), so every per-kind instrument command reaches it; the rack's
 layout comes by `Command::SetChainLayout` (`racks::ChainLayout::from_floats`, page side
 `chainLayoutFloats`). Limits, all preallocated: 128 chains and 6 returns per rack in the engine;
-a chain's effects hear no sidechains; chains get no latency compensation of their own; racks of
-chains do not nest (an Audio Effect Rack may sit in a chain); VST3 instruments do not go in
-chains yet; macros cannot map a built-in instrument's settings (they map effects and plug-ins).
+a chain's effects hear no sidechains; racks of chains do not nest (an Audio Effect Rack may sit
+in a chain); macros cannot map a built-in instrument's settings (they map effects and plug-ins).
+**Delay compensation inside racks:** every rack (Audio Effect, Instrument, Drum) holds its faster
+chains back to its slowest (built-in devices, VST3 inserts and a chain's VST3 instrument
+counted), so parallel chains sum sample-aligned (`racks::Pdc`: chains needing the same delay
+share one line; 4 different delays a rack, up to 4,096 frames; Drum Rack sends are taken before
+it). **VST3 instruments in chains** (desktop app): a chain of an Instrument or Drum Rack can be
+played by a VST3 instrument (the chain's VST3 button; saved as the chain's `plugin`), loaded on the
+chain's lane in the instrument slot (`Command::SetPlugin` on `chain_lane`); its automation lanes
+are not available yet (macros and its own window are).
 
 The engine gives each owner 64 preallocated slots (`ripple_engine::chain`), each holding any kind,
 set by `Command::SetDevice` and run in the order of `Command::SetDeviceOrder`; a rack's layout comes

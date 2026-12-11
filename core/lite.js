@@ -1825,6 +1825,15 @@ export function flattenTrack(world, roomId, lane, { seconds } = {}) {
   return item;
 }
 
+// The interface's stereo pairs past 1/2 a track, a return or the cue can play to (the engine's
+// EXT_PAIRS): pair k is outputs 2k+1 and 2k+2.
+export const EXT_PAIRS = 8;
+export const extOutOf = (v) => (Number.isInteger(v) && v >= 1 && v <= EXT_PAIRS ? v : 0);
+// A pair's name, as Live's Audio To shows it: "Ext. Out 3/4" (0: the master).
+export const extOutName = (k) => (k ? `Ext. Out ${2 * k + 1}/${2 * k + 2}` : 'Master');
+// The pairs an interface of `channels` outputs has past 1/2.
+export const extPairsOf = (channels) => Math.max(0, Math.min(EXT_PAIRS, Math.floor((Number(channels) || 2) / 2) - 1));
+
 // The effect slots a track has for plug-ins (after the instrument, before the EQ).
 export const INSERTS = 4;
 
@@ -1932,6 +1941,9 @@ function normTrackFields(saved, lane) {
     group: !!saved?.group,
     folded: !!saved?.folded,
     output: laneOrNull(saved?.output),
+    // Ext. Out: a track that would feed the master plays to the interface's pair `extOut`
+    // instead (1: outputs 3/4, ...; 0: the master). The desktop app only.
+    extOut: extOutOf(saved?.extOut),
     // compPre/gatePre: it listens before the source's fader and mute (a muted ghost kick keys).
     // compAlso/gateAlso: more tracks the same sidechain listens to, summed (up to two).
     sidechain: {
@@ -2209,7 +2221,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -2718,6 +2730,8 @@ function normReturnFields(x, i) {
     chain, plugins: pluginsOf(x?.plugins), automation: automationOf(x?.automation),
     // Its side of the crossfader (kept only once set).
     xfade: XFADE_SIDES.includes(x?.xfade) ? x.xfade : null,
+    // Ext. Out, as a track's.
+    extOut: extOutOf(x?.extOut),
     // What a track has that a return doesn't, so code for tracks can take either.
     output: null, sidechain: { comp: null, gate: null, compPre: false, gatePre: false, compAlso: [], gateAlso: [] }, instrument: null, group: false,
     input: { from: null, tap: 'mixer' }, midiFrom: null, midiTo: null,
@@ -2729,6 +2743,7 @@ function normReturnFields(x, i) {
 function storedReturn(r) {
   const { index, key, lane, ret, automation, output, sidechain, instrument, group, input, midiFrom, midiTo, ...rest } = r;
   if (rest.xfade == null) delete rest.xfade;
+  if (!rest.extOut) delete rest.extOut;
   for (const k of ['autoFilter', 'chorus', 'phaser', 'multiband', 'glue', 'limiter', 'eq8', 'redux']) if (same(rest[k], DEVICE_SETTINGS[k](null))) delete rest[k];
   // Automation only once there is some, so songs without it are saved as before.
   if (Object.keys(automation || {}).length) rest.automation = automation;
@@ -4503,6 +4518,9 @@ function rackChainOfKind(kind, c, i, wet, ids) {
   const inst = all.find((d) => isPlainInstrument(d.kind) && (kind === 'drumRack' || d.kind !== 'drumSampler'));
   const fx = all.filter((d) => ['audio', 'rack', 'plugin'].includes(DEVICE_KINDS[d.kind]?.role));
   const devices = inst ? [inst, ...fx] : fx;
+  // A VST3 instrument playing the chain (in place of a built-in one): { path, cid, name, state }.
+  const plug = c?.plugin ? pluginOf({ ...c.plugin, slot: -1, instrument: true }) : null;
+  if (plug) base.plugin = plug;
   if (kind === 'drumRack') {
     return {
       ...base, note: clamp(Math.round(num(c?.note, 36 + i)), 0, 127), choke: clamp(Math.round(num(c?.choke, 0)), 0, 16),
@@ -4646,15 +4664,16 @@ export function setInstrumentDevice(world, roomId, lane, id, changes) {
 // chain without one, so what it held goes).
 export function instrumentTargets(t) {
   if (!t?.instrument || t.group) return [];
-  const one = (lane, d, chain = true) => {
-    if (!d || (chain && !d.on)) return { lane, off: true };
+  const one = (lane, d, chain = true, plug = null) => {
+    // A chain played by a VST3 instrument: its built-in lane rests (the plug-in plays).
+    if (plug || !d || (chain && !d.on)) return { lane, off: true };
     // A Drum Sampler: pad 0 of a Drum Rack on its chain's lane (its chain chokes, not the pad).
     if (d.kind === 'drumSampler') return { lane, kind: 'drums', synth: synthOf(null), pads: [{ ...drumSamplerOf(d), choke: 0 }] };
     return { lane, kind: d.kind, synth: d.kind === 'synth' ? synthOf(d) : synthOf(t.instrument), settings: INST_SETTINGS[d.kind](d) };
   };
   const top = topInstrument(t.devices);
   if (top && (top.kind === 'instrumentRack' || top.kind === 'drumRack')) {
-    return [{ lane: t.lane, kind: 'synth', synth: synthOf(t.instrument), rack: true }, ...top.chains.map((c, i) => one(chainLane(t.lane, i), chainInstrument(c)))];
+    return [{ lane: t.lane, kind: 'synth', synth: synthOf(t.instrument), rack: true }, ...top.chains.map((c, i) => one(chainLane(t.lane, i), chainInstrument(c), true, c.plugin))];
   }
   return [one(t.lane, top || legacyInstrument(t, t.devices), false)];
 }
@@ -5040,6 +5059,36 @@ export function setRackChain(world, roomId, lane, rackId, index, changes) {
   const r = t && findDevice(t.devices, rackId);
   if (!isRackKind(r?.kind) || !r.chains[index]) return null;
   return setDevice(world, roomId, lane, rackId, { chains: r.chains.map((c, i) => (i === index ? { ...c, ...changes } : c)) });
+}
+// A VST3 instrument for chain `index` of an Instrument or Drum Rack ({ path, cid, name, state? }),
+// or none (null). It plays the chain's notes in place of the chain's built-in instrument, which
+// goes (as a track's built-in instrument goes for a VST3 one).
+export function setChainPlugin(world, roomId, lane, rackId, index, plugin) {
+  const t = ownerOf(world, roomId, lane);
+  const r = t && findDevice(t.devices, rackId);
+  const c = r?.chains?.[index];
+  if (!c || !['instrumentRack', 'drumRack'].includes(r.kind)) return null;
+  const next = plugin ? pluginOf({ ...plugin, slot: -1, instrument: true }) : null;
+  if (plugin && !next) return null;
+  const { plugin: _was, ...rest } = c;
+  const devices = next ? c.devices.filter((d) => !isPlainInstrument(d.kind)) : c.devices;
+  return setDevice(world, roomId, lane, rackId, { chains: r.chains.map((x, i) => (i === index ? (next ? { ...rest, devices, plugin: next } : rest) : x)) });
+}
+// Keeps a chain's VST3 instrument's settings (base64) in the song, without an undo step.
+export function setChainPluginState(world, roomId, lane, rackId, index, state) {
+  const t = ownerOf(world, roomId, lane);
+  const r = t && findDevice(t.devices, rackId);
+  const c = r?.chains?.[index];
+  if (!c?.plugin || c.plugin.state === state) return null;
+  return setDevice(world, roomId, lane, rackId, { chains: r.chains.map((x, i) => (i === index ? { ...x, plugin: { ...x.plugin, state } } : x)) });
+}
+// The VST3 instruments a track's Instrument or Drum Rack's chains play: [{ lane (the chain's
+// engine lane), slot (-1), rack, chain, plugin }].
+export function chainPlugins(t) {
+  if (!t?.instrument || t.group) return [];
+  const top = topInstrument(t.devices);
+  if (!top || !['instrumentRack', 'drumRack'].includes(top.kind)) return [];
+  return top.chains.map((c, i) => (c.plugin ? { lane: chainLane(t.lane, i), slot: -1, rack: top.id, chain: i, plugin: c.plugin } : null)).filter(Boolean);
 }
 export function removeRackChain(world, roomId, lane, rackId, index) {
   const t = ownerOf(world, roomId, lane);

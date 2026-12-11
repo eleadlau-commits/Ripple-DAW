@@ -381,7 +381,7 @@ const MODE_NAMES = { trigger: 'Trigger', gate: 'Gate', toggle: 'Toggle', repeat:
 
 // ---- The grid ----
 
-export function createSession({ root, song, engine, change, ui, toast, play, openRoll, openEnv = () => {}, quantEl = null, midiRec = null }) {
+export function createSession({ root, song, engine, change, ui, toast, play, openRoll, openEnv = () => {}, quantEl = null, midiRec = null, mixer = null }) {
   const st = emptyState();
   const sel = { lane: 0, scene: 0, col: 'track' }; // col: 'track' or 'scene'
   let open = false;
@@ -419,6 +419,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       <button class="ses-arr-rec" title="Record the Session into the Arrangement (Shift+F9): what plays is written as clips at their places">● Arrangement</button>
       <span class="ses-hint">Drag a clip from the arrangement onto a slot · Enter launches · 0 stops · Tab: arrangement</span>
       <span class="spacer"></span>
+      <button class="ghost small ses-mixer-btn" title="Show or hide the mixer under the clips (sends, pan, volume, activator, solo, arm)">Mixer</button>
       <button class="ghost small ses-add" title="Insert a scene below the selected one (Ctrl+I)">+ Scene</button>
     </div>
     <div class="ses-scroll"><div class="ses-grid"></div></div>
@@ -429,6 +430,9 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   const recBtn = root.querySelector('.ses-rec');
   const arrBtn = root.querySelector('.ses-arr-rec');
   recBtn.onclick = () => sessionRecord();
+  const mixBtn = root.querySelector('.ses-mixer-btn');
+  mixBtn.hidden = !mixer;
+  mixBtn.onclick = () => { mixer?.setShown(!mixer.shown); render(); };
   arrBtn.onclick = () => toggleArrangementRecord();
   // The properties panel's own keys stay in it.
   props.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape' || (e.key === 'Enter' && e.target.tagName === 'INPUT')) e.target.blur(); });
@@ -1103,6 +1107,8 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     stops = new Map();
     sceneButtons = new Map();
     grid.style.gridTemplateColumns = `repeat(${cols.length}, minmax(112px, 1fr)) 150px`;
+    // The names, the scenes and the stop buttons in rows of 30 px; the mixer under them.
+    grid.style.gridTemplateRows = `repeat(${ses.scenes.length + 2}, 30px) auto`;
     const frag = document.createDocumentFragment();
     const cell = (cls, html = '') => { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; frag.append(d); return d; };
     // Track names.
@@ -1175,6 +1181,10 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     b.title = 'Stop all clips';
     b.onclick = stopAllClips;
     all.append(b);
+    // The mixer section, under the columns (sticky at the bottom of the scroll).
+    const mix = mixer?.cells(cols) || [];
+    frag.append(...mix);
+    mixBtn.classList.toggle('on', !!mixer?.shown);
     grid.replaceChildren(frag);
     sel.scene = Math.min(sel.scene, ses.scenes.length - 1);
     if (!cols.some((t) => t.lane === sel.lane)) sel.lane = cols[0]?.lane ?? 0;
@@ -1356,6 +1366,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     if (ui.playing && now - lastRefresh > 1000 && !L.tempoMap(tempo()).steady) { lastRefresh = now; syncSlots({ skipBusy: true }); }
     if (recs.size) landRecordings();
     paint();
+    if (open) mixer?.frame();
   }
 
   // Recording into the arrangement after a jump from `from` to `to`: each playing clip's piece

@@ -539,6 +539,7 @@ body.midi-map [data-map].map-sel { outline: 2px solid #fff; outline-offset: 1px;
 body.midi-map [data-map][data-mapped]::after { content: attr(data-mapped); position: absolute; left: 50%; top: -2px; transform: translate(-50%, -100%); padding: 0 4px; border-radius: 3px; background: var(--map); color: #fff; font: 600 9px/14px system-ui; white-space: nowrap; pointer-events: none; z-index: 3; }
 #midimap-btn.on { color: var(--map); border-color: var(--map); }
 .midimap { position: fixed; right: 12px; top: calc(var(--bar-h) + 8px); width: 440px; max-height: 50vh; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--map); border-radius: 10px; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55); z-index: 9; overflow: hidden; }
+.midimap[hidden] { display: none; }
 .midimap .mm-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
 .midimap .mm-title { font-weight: 600; font-size: 12px; color: var(--map); }
 .midimap .mm-hint { flex: 1; font-size: 11px; color: #8a90a0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -703,7 +704,8 @@ button.dev-save:hover { color: var(--text); }
 
 /* Return and master automation lanes (retlanes.js), in automation mode. */
 .ret-row.auto { height: var(--track-h); }
-.ret-row.auto .ret-lane { padding: 0; background: none; }
+.ret-row.auto .ret-lane { padding: 0; background: none; position: relative; }
+.ret-ph { position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: #46d1e0; pointer-events: none; will-change: transform; }
 canvas.ret-auto { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
 .ret-row.master-row { border-top: 1px solid #2a2f3b; }
 .ret-row.master-row .ret-head .knobs { grid-column: 2 / 5; }
@@ -744,3 +746,29 @@ button.br-tag.on { color: #031316; background: var(--accent); border-color: var(
 .br-mcols { display: flex; gap: 4px; padding: 4px; }
 .br-mcol { width: 16px; height: 16px; padding: 0; border-radius: 50%; background: var(--dot); border: 2px solid transparent; }
 .br-mcol.on { border-color: #fff; }
+/* A rack chain's VST3 instrument (racks-ui.js chainPlugin). */
+.chain-plugin { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; align-self: flex-start; padding: 6px 8px; border-radius: 8px; background: #151922; font-size: 12px; max-width: 220px; }
+.chain-plugin:empty { display: none; }
+.chain-plugin > small { color: #8a91a3; font-weight: 600; }
+.chain-plugin .plug-name { color: #e6e9ef; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 120px; }
+.chain-plugin .plug-name.error { color: #ff6b6b; }
+.chain-plugin .plug-picker { flex-basis: 100%; }
+/* The mixer section under the Session grid (sesmixer.js): sticky at the bottom of the scroll. */
+.ses-mix { position: sticky; bottom: 0; z-index: 2; display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: 6px 6px 8px; background: var(--panel); border-top: 2px solid color-mix(in srgb, var(--c, #46d1e0) 55%, var(--line)); font-size: 11px; cursor: default; }
+.ses-mix.master { right: 0; z-index: 3; --c: #46d1e0; border-left: 1px solid var(--line); }
+.ses-mix .sm-name { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; font-weight: 600; }
+.ses-mix .sm-sends { display: flex; flex-wrap: wrap; gap: 2px 6px; }
+.ses-mix .sm-send-row { display: flex; align-items: center; gap: 3px; }
+.ses-mix .sm-send-row small { color: var(--muted); font-weight: 600; }
+.ses-mix .knob { font-size: 11px; padding: 1px 4px; min-width: 34px; text-align: center; }
+.ses-mix .sm-pan { align-self: center; }
+.ses-mix .sm-vol { display: flex; align-items: center; gap: 6px; justify-content: center; }
+.ses-mix .sm-meter { display: flex; gap: 2px; height: 46px; }
+.ses-mix .sm-meter span { position: relative; width: 5px; height: 100%; border-radius: 2px; overflow: hidden; background: linear-gradient(to top, #2fbf71 0%, #2fbf71 65%, #ffcc4d 85%, #ff4d5e 100%); }
+.ses-mix .sm-meter i { position: absolute; inset: 0; background: #0d0f14; transform-origin: top; transform: scaleY(1); will-change: transform; }
+.ses-mix .sm-btns { display: flex; gap: 3px; justify-content: center; }
+.ses-mix .sm-btns button { min-width: 24px; height: 20px; padding: 0 5px; font-size: 11px; border-radius: 4px; }
+.ses-mix .sm-act.on { background: #ffb547; border-color: #ffb547; color: #1a1205; }
+.ses-mix .sm-solo.on { background: #46b3ff; border-color: #46b3ff; color: #06131f; }
+.ses-mix .sm-arm.on { background: #ff4d5e; border-color: #ff4d5e; color: #fff; }
+button.ses-mixer-btn.on { border-color: var(--accent); color: var(--text); }
