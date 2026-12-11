@@ -59,8 +59,7 @@ fn plays_in_tune_across_the_range() {
         let out = v.render(1.0, |_| note(hz, 0.5));
         let (f, periodic) = pitch(&out[24_000..], hz);
         let cents = 1200.0 * (f / hz).log2();
-        // Within what a player hears as in tune. A duller string runs sharper (up to about 17
-        // cents at the top); correcting that is still to do.
+        // Within what a player hears as in tune. Duller strings are checked in tests/violin.rs.
         assert!(cents.abs() < 6.0, "{hz} Hz plays {f} Hz ({cents} cents)");
         assert!(periodic > 0.9, "{hz} Hz: periodicity {periodic}");
     }
@@ -130,6 +129,7 @@ fn never_blows_up() {
             bow_position: 0.02 + 0.48 * next(),
             vibrato_hz: 8.0 * next(),
             vibrato_cents: 60.0 * next(),
+            ..Default::default()
         })
         .collect();
     let out = v.render(8.0, |t| gestures[((t * 5.0) as usize).min(39)]);
