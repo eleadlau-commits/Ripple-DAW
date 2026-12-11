@@ -1,0 +1,8 @@
+[package]
+name = "ripple-physmod"
+description = "Physically modelled instruments, prototyped outside the engine: a bowed string first."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
