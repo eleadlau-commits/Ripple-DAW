@@ -187,9 +187,11 @@ pub struct Model {
     pub tracks: Vec<TrackModel>,
     pub sources: Vec<SourceModel>,
     pub regions: Vec<RegionModel>,
-    /// The song's tempo (bpm) and beats to the bar, for the musical context.
+    /// The song's tempo (bpm) and time signature (`beats`/`unit`; unit 0 is 4), for the
+    /// musical context.
     pub bpm: f64,
     pub beats: u32,
+    pub unit: u32,
 }
 
 struct SourceEntry {
@@ -292,6 +294,7 @@ struct Inner {
     context: ARAMusicalContextRef,
     bpm: f64,
     beats: u32,
+    unit: u32,
     sources: HashMap<String, Box<SourceEntry>>,
     mods: HashMap<String, Box<ModEntry>>,
     regions: HashMap<String, Box<RegionEntry>>,
@@ -332,6 +335,7 @@ impl Document {
             context: null_mut(),
             bpm: 120.0,
             beats: 4,
+            unit: 4,
             sources: HashMap::new(),
             mods: HashMap::new(),
             regions: HashMap::new(),
@@ -580,9 +584,13 @@ impl Inner {
     unsafe fn apply(&mut self, model: &Model) {
         call!(self, beginEditing());
         // The musical context: the song's tempo and bar.
-        if model.bpm > 0.0 && (model.bpm != self.bpm || model.beats != self.beats) {
+        let unit = ripple_engine::meter_unit(model.unit);
+        if model.bpm > 0.0
+            && (model.bpm != self.bpm || model.beats != self.beats || unit != self.unit)
+        {
             self.bpm = model.bpm;
             self.beats = model.beats.max(1);
+            self.unit = unit;
             call!(
                 self,
                 updateMusicalContextContent(
@@ -1192,10 +1200,11 @@ enum Content {
     None,
 }
 
-/// Seconds per beat at `bpm`, and the bar.
-pub fn tempo_content(bpm: f64, beats: u32) -> ([(f64, f64); 2], (i32, i32)) {
+/// Seconds per beat (a quarter note) at `bpm`, and the bar (`beats`/`unit`).
+pub fn tempo_content(bpm: f64, beats: u32, unit: u32) -> ([(f64, f64); 2], (i32, i32)) {
     let bpm = if bpm > 0.0 { bpm } else { 120.0 };
-    ([(0.0, 0.0), (60.0 / bpm, 1.0)], (beats.max(1) as i32, 4))
+    let unit = ripple_engine::meter_unit(unit) as i32;
+    ([(0.0, 0.0), (60.0 / bpm, 1.0)], (beats.max(1) as i32, unit))
 }
 
 unsafe extern "C" fn context_available(
@@ -1221,7 +1230,7 @@ unsafe extern "C" fn context_reader(
     _range: *const ARAContentTimeRange,
 ) -> ARAContentReaderHostRef {
     let d = inner(c);
-    let ([a, b], (num, den)) = tempo_content(d.bpm, d.beats);
+    let ([a, b], (num, den)) = tempo_content(d.bpm, d.beats, d.unit);
     let content = if t == kARAContentTypeTempoEntries {
         Content::Tempo([
             ARAContentTempoEntry {
@@ -1390,11 +1399,12 @@ mod tests {
 
     #[test]
     fn a_steady_tempo_is_two_entries_a_beat_apart() {
-        let ([a, b], bar) = tempo_content(90.0, 3);
+        let ([a, b], bar) = tempo_content(90.0, 3, 4);
         assert_eq!(a, (0.0, 0.0));
         assert!((b.0 - 60.0 / 90.0).abs() < 1e-12 && b.1 == 1.0);
         assert_eq!(bar, (3, 4));
-        assert_eq!(tempo_content(0.0, 0).1, (1, 4));
+        assert_eq!(tempo_content(0.0, 0, 0).1, (1, 4));
+        assert_eq!(tempo_content(120.0, 7, 8).1, (7, 8));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 // Sync, as Live's: following MIDI clock (any input; midiclock.js keeps the phase), sending it
 // (the desktop app, to every MIDI output, with a sync delay), and Ableton Link (the desktop app;
-// engine/crates/ripple-native/src/link.rs keeps the beat in phase at the quantum). Not saved
+// engine/crates/ripple-native/src/link.rs keeps the beat in phase at the quantum; with Link
+// Arrangement Sync on, as Live 13's, a start or jump in one app plays the others from the same
+// bar: the desktop app tells the session ours and sends `locate` for theirs). Not saved
 // with the song: the delay and the quantum are this computer's settings (localStorage), set in
 // the Audio box.
 //
@@ -19,7 +21,8 @@ import * as L from '../../../core/lite.js';
 export const SYNC_KEY = 'ripple.sync';
 export const QUANTA = [1, 2, 4, 8];
 
-// The saved settings: { clockDelay (ms, -500..500), quantum (1, 2, 4 or 8 beats) }.
+// The saved settings: { clockDelay (ms, -500..500), quantum (1, 2, 4 or 8 beats), arrange
+// (Link Arrangement Sync; off unless set) }.
 export function syncSettings(text) {
   let v = {};
   try { v = JSON.parse(text || '{}') || {}; } catch { v = {}; }
@@ -27,7 +30,14 @@ export function syncSettings(text) {
   return {
     clockDelay: Number.isFinite(d) ? Math.max(-500, Math.min(500, Math.round(d * 10) / 10)) : 0,
     quantum: QUANTA.includes(Number(v.quantum)) ? Number(v.quantum) : 4,
+    arrange: v.arrange === true,
   };
+}
+
+// Where Link Arrangement Sync puts the playhead: the arrangement's beat (quarter notes from bar
+// one) as seconds on the song's time scale, through its tempo map.
+export function locateTime(tempo, beat) {
+  return Math.max(0, L.timeAt(L.tempoMap(tempo), beat));
 }
 
 // engine, song, ui ({ playing }), playStop(), seek(seconds), toast(text), connect() (opens MIDI
@@ -66,12 +76,13 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
       link: st.link,
       clockDelay: st.clockDelay,
       quantum: st.quantum,
+      arrange: st.arrange,
     });
-    document.getElementById('link-btn')?.classList.toggle('on', st.link);
+    globalThis.document?.getElementById('link-btn')?.classList.toggle('on', st.link);
   }
 
   function save() {
-    try { storage?.setItem?.(SYNC_KEY, JSON.stringify({ clockDelay: st.clockDelay, quantum: st.quantum })); } catch { /* private mode */ }
+    try { storage?.setItem?.(SYNC_KEY, JSON.stringify({ clockDelay: st.clockDelay, quantum: st.quantum, arrange: st.arrange })); } catch { /* private mode */ }
   }
 
   // The Sync rows of the Audio box (made here, so the page's markup stays as it is).
@@ -82,12 +93,15 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
     wrap.innerHTML = `<h3>Sync</h3>
       <label>MIDI clock out sync delay <input id="sync-delay" type="number" min="-500" max="500" step="0.5"> ms</label>
       <label>Link quantum <select id="link-quantum">${QUANTA.map((q) => `<option value="${q}">${q} beat${q === 1 ? '' : 's'}</option>`).join('')}</select></label>
-      <p class="hint">Sync delay moves the clock sent to your MIDI gear later (positive) or earlier (negative), to line it up with what you hear. Link lines up the beat with the other apps' at the quantum.</p>`;
+      <label><input id="link-arrange" type="checkbox"> Link Arrangement Sync</label>
+      <p class="hint">Sync delay moves the clock sent to your MIDI gear later (positive) or earlier (negative), to line it up with what you hear. Link lines up the beat with the other apps' at the quantum; Arrangement Sync also plays every Ripple in the session from the same bar when one starts or jumps.</p>`;
     const row = box.querySelector('.row');
     box.insertBefore(wrap, row);
-    const delay = wrap.querySelector('#sync-delay'), quantum = wrap.querySelector('#link-quantum');
+    const delay = wrap.querySelector('#sync-delay'), quantum = wrap.querySelector('#link-quantum'), arrange = wrap.querySelector('#link-arrange');
     delay.value = st.clockDelay;
     quantum.value = String(st.quantum);
+    arrange.checked = st.arrange;
+    arrange.onchange = () => { st.arrange = arrange.checked; save(); send(); };
     delay.onchange = () => { st.clockDelay = syncSettings(JSON.stringify({ clockDelay: delay.value })).clockDelay; delay.value = st.clockDelay; save(); send(); };
     quantum.onchange = () => { st.quantum = syncSettings(JSON.stringify({ quantum: quantum.value })).quantum; save(); send(); };
   }
@@ -100,10 +114,12 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
     // One MIDI clock message (t seconds; `beat` the engine's heard beat at t when the desktop
     // app sent it).
     feed(data, t, beat) { if (st.clockIn) clockIn.feed(data, t, beat); },
-    // Link's news: the session's tempo and transport.
+    // Link's news: the session's tempo and transport, and (Arrangement Sync) where the
+    // arrangement plays from, which comes before a start it goes with.
     link(m) {
       if (!st.link) return;
       if (m.bpm) follow(m.bpm, 'Tempo (Link)');
+      if (m.locate != null && st.arrange && song.room) seek(locateTime(song.tempo(), m.locate));
       if (m.playing != null && m.playing !== ui.playing) playStop();
     },
     async setClockIn(on) {
@@ -120,6 +136,13 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
     },
     setClockDelay(ms) { st.clockDelay = syncSettings(JSON.stringify({ clockDelay: ms })).clockDelay; save(); send(); },
     setQuantum(q) { st.quantum = syncSettings(JSON.stringify({ quantum: q })).quantum; save(); send(); },
+    setArrange(on) {
+      st.arrange = !!on;
+      const box = globalThis.document?.getElementById('link-arrange');
+      if (box) box.checked = st.arrange;
+      save();
+      send();
+    },
     // Every frame: the song's tempo to Link, and a tempo held through a recording once it ends.
     frame() {
       if (song.followHeld) song.releaseFollow();

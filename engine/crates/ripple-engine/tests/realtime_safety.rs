@@ -420,16 +420,19 @@ fn check(workers: usize) {
             .unwrap();
             ctl.send(Command::SetTempo {
                 bpm: 90.0 + round as f32,
-                beats: 3 + round % 2,
+                beats: 3 + round % 5,
+                // Quarter-note and eighth-note meters (7/8 and the like) in turn.
+                unit: 4 << (round % 2),
                 offset: 10,
             })
             .unwrap();
-            // A tempo map with a step, a ramp and a change of time signature, on and off.
+            // A tempo map with a step, a ramp and changes of time signature (7/8 and 5/16
+            // among them: the metronome clicks eighths and sixteenths), on and off.
             let map = (round % 50 != 25).then(|| {
-                Arc::new(TempoMap::new(
+                Arc::new(TempoMap::with_units(
                     10,
                     &[(0.0, 140.0, false), (2.0, 90.0, true), (6.0, 170.0, false)],
-                    &[(1, 3), (3, 5)],
+                    &[(1, 3, 4), (2, 7, 8), (3, 5, 16)],
                 ))
             });
             ctl.send(Command::SetTempoMap(map)).unwrap();
@@ -1353,6 +1356,7 @@ fn check(workers: usize) {
             ctl.send(Command::Retime {
                 bpm: 100.0 + (round % 3) as f32 * 20.0,
                 beats: 4,
+                unit: 4,
                 offset: 0,
                 map: (round % 40 == 28).then(|| {
                     Arc::new(TempoMap::new(

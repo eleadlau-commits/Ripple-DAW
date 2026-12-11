@@ -35,14 +35,15 @@ impl<'a> Timeline<'a> {
         }
     }
 
-    /// The bar `beat` is in: its index (0 is bar one), the beat it starts on, its beats.
-    pub fn bar_at(&self, beat: f64) -> (i64, f64, u32) {
+    /// The bar `beat` is in: its index (0 is bar one), the beat it starts on, its length in
+    /// quarter notes.
+    pub fn bar_at(&self, beat: f64) -> (i64, f64, f64) {
         match self.map {
             Some(m) => m.bar_at(beat),
             None => {
-                let b = self.grid.beats;
-                let n = (beat / b as f64 + 1e-9).floor();
-                (n as i64, n * b as f64, b)
+                let q = self.grid.bar();
+                let n = (beat / q + 1e-9).floor();
+                (n as i64, n * q, q)
             }
         }
     }
@@ -51,7 +52,7 @@ impl<'a> Timeline<'a> {
     pub fn bar_beat(&self, bar: i64) -> f64 {
         match self.map {
             Some(m) => m.bar_beat(bar),
-            None => bar as f64 * self.grid.beats as f64,
+            None => bar as f64 * self.grid.bar(),
         }
     }
 
@@ -71,6 +72,7 @@ impl<'a> Timeline<'a> {
                 self.grid.beat == other.grid.beat
                     && self.grid.offset == other.grid.offset
                     && self.grid.beats == other.grid.beats
+                    && self.grid.unit == other.grid.unit
             }
             _ => false,
         }
@@ -312,6 +314,21 @@ mod tests {
         assert_eq!(next_line(&tl, 288_001, Quant::Bars(1)), Some(432_000));
         assert_eq!(next_line(&tl, 96_001, Quant::Beats(1.0)), Some(144_000));
         assert_eq!(next_line(&tl, 1, Quant::Bars(2)), Some(288_000));
+    }
+
+    #[test]
+    fn bars_of_seven_eighths_quantise_launches() {
+        // 7/8 at 120: a bar is 3.5 quarters, 84000 frames, on the grid and on a map.
+        let g = Grid::meter(120.0, 7, 8, 0);
+        let tl = Timeline::new(g, None);
+        assert_eq!(next_line(&tl, 1, Quant::Bars(1)), Some(84_000));
+        assert_eq!(next_line(&tl, 84_001, Quant::Bars(2)), Some(168_000));
+        assert_eq!(tl.bar_at(4.0), (1, 3.5, 3.5));
+        let map = TempoMap::with_units(0, &[(0.0, 120.0, false)], &[(1, 7, 8)]);
+        let tm = Timeline::new(Grid::default(), Some(&map));
+        assert_eq!(next_line(&tm, 1, Quant::Bars(1)), Some(96_000));
+        assert_eq!(next_line(&tm, 96_001, Quant::Bars(1)), Some(180_000));
+        assert!(!tl.same(&Timeline::new(Grid::meter(120.0, 7, 4, 0), None)));
     }
 
     #[test]

@@ -13,6 +13,13 @@
 //! start/stop by timestamp; founding a fresh session when the last peer goes. What it leaves
 //! out: IPv6 gateways, several interfaces and LinkAudio.
 //!
+//! **Arrangement Sync** (Live 13's name; [`Arrangement`], [`Locator`]): with it on, where the
+//! arrangement is travels with the session too, so when one app starts or jumps to bar 5 the
+//! others play from bar 5. It is an entry of Ripple's own (`rasy`) in the peer state: the
+//! arrangement's beat that a session beat falls on, by timestamp as start/stop is. Live 13's
+//! wire format for it isn't published (the clean-room spec doesn't cover it), so it syncs Ripple
+//! with Ripple; other Link apps skip the entry, as the spec says unknown entries are skipped.
+//!
 //! **Phase** ([`PhaseLock`]), as Live's: the beat grid lines up with the session's at a quantum
 //! of 1, 2, 4 or 8 beats (the bar, usually). With peers, the transport is moved into phase when
 //! it starts (at once: the start jumps into the bar where the session is) and kept there while
@@ -49,6 +56,7 @@ const TMLN: u32 = u32::from_be_bytes(*b"tmln");
 const SESS: u32 = u32::from_be_bytes(*b"sess");
 const STST: u32 = u32::from_be_bytes(*b"stst");
 const MEP4: u32 = u32::from_be_bytes(*b"mep4");
+const RASY: u32 = u32::from_be_bytes(*b"rasy");
 const HT: u32 = u32::from_be_bytes(*b"__ht");
 const GT: u32 = u32::from_be_bytes(*b"__gt");
 const PGT: u32 = u32::from_be_bytes(*b"_pgt");
@@ -174,6 +182,38 @@ impl StartStop {
     }
 }
 
+/// Arrangement Sync: the arrangement's beat `song` (µbeats from bar one) falls on the
+/// session's beat `beats` (µbeats), as of ghost time `timestamp` (the user's start or jump).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Arrangement {
+    pub song: i64,
+    pub beats: i64,
+    pub timestamp: i64,
+}
+
+impl Arrangement {
+    /// The arrangement's beat (µbeats) at session beat `beats` (µbeats).
+    pub fn song_at(&self, beats: i64) -> i64 {
+        self.song + (beats - self.beats)
+    }
+    /// The arrangement's beat less the session's: the same for two that agree.
+    fn offset(&self) -> i64 {
+        self.song - self.beats
+    }
+    fn encode(&self, out: &mut Vec<u8>) {
+        for v in [self.song, self.beats, self.timestamp] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    fn decode(v: &[u8]) -> Option<Self> {
+        (v.len() == 24).then(|| Self {
+            song: i64_at(v, 0),
+            beats: i64_at(v, 8),
+            timestamp: i64_at(v, 16),
+        })
+    }
+}
+
 /// What a peer tells the others about itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerState {
@@ -181,6 +221,8 @@ pub struct PeerState {
     pub session: Id,
     pub start_stop: StartStop,
     pub endpoint: Option<SocketAddrV4>,
+    /// Its arrangement against the session, when it has Arrangement Sync on.
+    pub arrangement: Option<Arrangement>,
 }
 
 fn entry(out: &mut Vec<u8>, key: u32, value: impl FnOnce(&mut Vec<u8>)) {
@@ -226,6 +268,9 @@ pub fn discovery(kind: u8, node: Id, state: Option<&PeerState>) -> Vec<u8> {
                 o.extend_from_slice(&e.port().to_be_bytes());
             });
         }
+        if let Some(a) = s.arrangement {
+            entry(&mut out, RASY, |o| a.encode(o));
+        }
     }
     out
 }
@@ -248,6 +293,7 @@ pub fn read_discovery(d: &[u8]) -> Option<(u8, u8, Id, Option<PeerState>)> {
         session: [0; 8],
         start_stop: StartStop::default(),
         endpoint: None,
+        arrangement: None,
     };
     for (key, v) in entries(&d[20..])? {
         match key {
@@ -259,6 +305,7 @@ pub fn read_discovery(d: &[u8]) -> Option<(u8, u8, Id, Option<PeerState>)> {
                 s.endpoint = Some(SocketAddrV4::new(ip, u16::from_be_bytes([v[4], v[5]])));
             }
             MEP4 => return None,
+            RASY => s.arrangement = Arrangement::decode(v),
             _ => {}
         }
     }
@@ -347,11 +394,13 @@ pub enum Out {
     Measure(SocketAddr, Vec<u8>),
 }
 
-/// For the page: the session's tempo or start/stop moved.
+/// For the page: the session's tempo or start/stop moved, or (Arrangement Sync) the
+/// arrangement is to play from this beat (quarter notes from bar one) now.
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Tempo(f64),
     Playing(bool),
+    Locate(f64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -417,6 +466,11 @@ pub struct Core {
     changed: bool,
     remeasure_at: i64,
     pub events: Vec<Event>,
+    /// Arrangement Sync on: the arrangement is shared ([`Core::set_arrangement`]) and
+    /// followed ([`Event::Locate`]).
+    pub arrange: bool,
+    /// The session's arrangement as last set or heard.
+    pub arrangement: Option<Arrangement>,
 }
 
 impl Core {
@@ -436,6 +490,8 @@ impl Core {
             changed: true,
             remeasure_at: i64::MAX,
             events: Vec::new(),
+            arrange: false,
+            arrangement: None,
         }
     }
 
@@ -458,6 +514,7 @@ impl Core {
             session: self.session,
             start_stop: self.start_stop,
             endpoint: self.endpoint,
+            arrangement: self.arrangement.filter(|_| self.arrange),
         }
     }
     pub fn bye(&self) -> Vec<u8> {
@@ -486,6 +543,35 @@ impl Core {
             time_origin: g,
         };
         self.changed = true;
+    }
+
+    /// Arrangement Sync: the app's arrangement is at beat `song` (quarter notes from bar one)
+    /// now, after its own start or jump; the session hears it and the others follow.
+    pub fn set_arrangement(&mut self, song: f64, now: i64) {
+        let g = self.ghost(now);
+        let last = self.arrangement.map_or(i64::MIN / 2, |a| a.timestamp);
+        self.arrangement = Some(Arrangement {
+            song: (song * 1e6).round() as i64,
+            beats: self.timeline.beats(g),
+            timestamp: g.max(last + 1),
+        });
+        self.changed = true;
+    }
+
+    /// Arrangement Sync: takes a peer's newer arrangement; while the session plays, the app is
+    /// to play from where it puts the arrangement now (unless it already agrees).
+    fn adopt(&mut self, a: Arrangement, playing: bool, now: i64) {
+        if self.arrangement.is_some_and(|m| m.timestamp >= a.timestamp) {
+            return;
+        }
+        let moved = self
+            .arrangement
+            .is_none_or(|m| (m.offset() - a.offset()).abs() > 15_625); // a 64th note
+        self.arrangement = Some(a);
+        if self.arrange && playing && moved {
+            let at = a.song_at(self.timeline.beats(self.ghost(now)));
+            self.events.push(Event::Locate(at as f64 / 1e6));
+        }
     }
 
     /// The app's tempo changed.
@@ -532,6 +618,10 @@ impl Core {
 
     fn heard(&mut self, node: Id, s: PeerState, now: i64, out: &mut Vec<Out>) {
         if s.session == self.session {
+            if let Some(a) = s.arrangement {
+                // Before start/stop: an app told to start finds its place first.
+                self.adopt(a, s.start_stop.playing, now);
+            }
             if s.timeline.beat_origin > self.timeline.beat_origin {
                 if s.timeline.tempo != self.timeline.tempo {
                     self.events.push(Event::Tempo(bpm_of(s.timeline.tempo)));
@@ -645,14 +735,25 @@ impl Core {
             self.timeline = t;
         }
         self.start_stop = StartStop::default();
-        if let Some(s) = self
+        let newest = self
             .peers
             .values()
             .filter(|p| p.state.session == session)
             .map(|p| p.state.start_stop)
             .max_by_key(|s| s.timestamp)
-            .filter(|s| s.timestamp != 0)
+            .filter(|s| s.timestamp != 0);
+        // The session's arrangement (the newest its members gossip), before its start/stop.
+        self.arrangement = None;
+        if let Some(a) = self
+            .peers
+            .values()
+            .filter(|p| p.state.session == session)
+            .filter_map(|p| p.state.arrangement)
+            .max_by_key(|a| a.timestamp)
         {
+            self.adopt(a, newest.is_some_and(|s| s.playing), now);
+        }
+        if let Some(s) = newest {
             self.start_stop = s;
             self.events.push(Event::Playing(s.playing));
         }
@@ -677,6 +778,7 @@ impl Core {
                 time_origin: 0,
             };
             self.start_stop = StartStop::default();
+            self.arrangement = None;
             self.known.clear();
             self.measuring = None;
             self.remeasure_at = i64::MAX;
@@ -795,6 +897,82 @@ impl PhaseLock {
     }
 }
 
+/// Arrangement Sync's ears on the app: notices its own starts and jumps while it plays, so
+/// [`Core::set_arrangement`] tells the session, and not the phase lock's nudges or the locates
+/// the session asked for. Pure: driven with the app's heard beat, the session's beat and the
+/// nudges sent.
+#[derive(Debug, Clone, Default)]
+pub struct Locator {
+    /// The app's beat less the session's when last judged (nudges sent since included); none
+    /// until the first look after a start or a locate has settled.
+    off: Option<f64>,
+    /// Nothing is judged before this host time (µs): a nudge or a locate is landing.
+    hold_until: i64,
+    /// The transport rolls (as last seen).
+    rolling: bool,
+    /// It started and hasn't told the session yet (it waits for the start's nudge to land).
+    starting: bool,
+    /// The next start or settle is one the session asked for.
+    quiet: bool,
+}
+
+/// A move of the app's beat against the session's larger than this (beats) is a jump.
+const JUMP: f64 = 0.25;
+/// How long a locate the session asked for takes to land in the engine (µs).
+const LOCATE_SETTLE: i64 = 400_000;
+
+impl Locator {
+    /// One look at host time `now`: the app's heard beat while it rolls (`None` stopped), the
+    /// session's beat, and the beats the phase lock just nudged it by (landing within `settle`
+    /// µs). Returns the app's beat to tell the session ([`Core::set_arrangement`]) after its
+    /// own start (`own`: not one the session asked for) or jump.
+    pub fn step(
+        &mut self,
+        now: i64,
+        app: Option<f64>,
+        session: f64,
+        nudged: f64,
+        settle: i64,
+        own: bool,
+    ) -> Option<f64> {
+        let Some(beat) = app else {
+            self.rolling = false;
+            self.starting = false;
+            self.off = None;
+            return None;
+        };
+        if !self.rolling {
+            self.rolling = true;
+            self.starting = own && !std::mem::take(&mut self.quiet);
+            self.off = None;
+        }
+        if nudged != 0.0 {
+            self.hold_until = self.hold_until.max(now + settle);
+        }
+        if now < self.hold_until {
+            // Landing: judged once it has, against where the nudges take it.
+            self.off = self.off.map(|o| o + nudged);
+            return None;
+        }
+        let off = beat - session;
+        let Some(was) = self.off.replace(off) else {
+            // Settled after a start or a locate: told if it was the app's own start.
+            self.quiet = false;
+            return std::mem::take(&mut self.starting).then_some(beat);
+        };
+        ((off - (was + nudged)).abs() > JUMP).then_some(beat)
+    }
+
+    /// The session asked the app to play from elsewhere (and maybe to start): not the app's
+    /// own move.
+    pub fn asked(&mut self, now: i64) {
+        self.hold_until = self.hold_until.max(now + LOCATE_SETTLE);
+        self.off = None;
+        self.starting = false;
+        self.quiet = true;
+    }
+}
+
 /// What the page sees, and asks for.
 #[derive(Default)]
 struct Shared {
@@ -807,6 +985,8 @@ struct Shared {
     off_ms: f64,
     tempo: Option<f64>,
     bpm: f64,
+    /// Arrangement Sync on.
+    arrange: bool,
     peers: usize,
     error: Option<String>,
     events: Vec<Value>,
@@ -882,6 +1062,13 @@ impl Link {
         }
     }
 
+    /// Arrangement Sync on or off: the arrangement's place shared with the session.
+    pub fn set_arrange(&mut self, on: bool) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.arrange = on;
+        }
+    }
+
     /// The quantum the beat lines up at (1, 2, 4 or 8 beats).
     pub fn set_quantum(&mut self, q: f64) {
         if let Ok(mut s) = self.shared.lock() {
@@ -897,7 +1084,7 @@ impl Link {
             .unwrap_or(0)
     }
 
-    /// What moved since last asked, for the page: `{ type: 'link', bpm?, playing? }`.
+    /// What moved since last asked, for the page: `{ type: 'link', bpm?, playing?, locate? }`.
     pub fn take_events(&self) -> Vec<Value> {
         self.shared
             .lock()
@@ -910,7 +1097,7 @@ impl Link {
         match s {
             Ok(s) => {
                 json!({ "enabled": self.enabled(), "peers": s.peers, "bpm": s.bpm, "error": s.error,
-                    "quantum": s.quantum, "phase": s.phase, "offMs": s.off_ms })
+                    "quantum": s.quantum, "phase": s.phase, "offMs": s.off_ms, "arrange": s.arrange })
             }
             Err(_) => json!({ "enabled": self.enabled() }),
         }
@@ -968,6 +1155,9 @@ fn run(
     // The app's clock, which the audio callbacks stamp too (see the module's notes on phase).
     let now = || crate::audio::now_ns() as i64 / 1000 + 1_000_000;
     let mut lock = PhaseLock::default();
+    let mut locator = Locator::default();
+    // Whether the transport's last start was the app's own (not one the session asked for).
+    let mut own = true;
     let mut next_look = 0;
     let bpm = shared
         .lock()
@@ -992,10 +1182,13 @@ fn run(
         if let Some(bpm) = shared.lock().ok().and_then(|mut s| s.tempo.take()) {
             core.set_tempo(bpm, now());
         }
+        core.arrange = shared.lock().map(|s| s.arrange).unwrap_or(false);
         let p = status.playing();
         if p != playing {
             playing = p;
-            if asked.take() != Some(p) && p != core.start_stop.playing {
+            let was_asked = asked.take() == Some(p);
+            own = !was_asked;
+            if !was_asked && p != core.start_stop.playing {
                 core.set_playing(p, now());
             }
         }
@@ -1013,6 +1206,19 @@ fn run(
                 rolling.then(|| (beat, status.beat().2))
             });
             nudge = lock.step(&mut core, t, app);
+            // Arrangement Sync: the app's own start or jump tells the session where it is.
+            if core.arrange {
+                let bpm = app.map_or(120.0, |a| a.1).max(1.0);
+                let nudged = nudge as f64 * bpm / (60.0 * ripple_engine::SAMPLE_RATE as f64);
+                let settle = PHASE_SETTLE
+                    + ripple_engine::nudge_frames(nudge) as i64 * 1_000_000
+                        / ripple_engine::SAMPLE_RATE as i64;
+                let session = core.beats_at(t);
+                if let Some(song) = locator.step(t, app.map(|a| a.0), session, nudged, settle, own)
+                {
+                    core.set_arrangement(song, t);
+                }
+            }
             if let Ok(mut s) = shared.lock() {
                 s.phase = phase(core.beats_at(t), lock.quantum);
                 s.off_ms = app.map_or(0.0, |(b, bpm)| {
@@ -1038,6 +1244,10 @@ fn run(
                     Event::Playing(p) => {
                         asked = Some(p);
                         json!({ "type": "link", "playing": p })
+                    }
+                    Event::Locate(beat) => {
+                        locator.asked(now());
+                        json!({ "type": "link", "locate": beat })
                     }
                 });
             }
@@ -1093,6 +1303,7 @@ mod tests {
                 timestamp: 99,
             },
             endpoint: Some(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 5), 50123)),
+            arrangement: None,
         };
         let d = discovery(ALIVE, *b"nodenode", Some(&s));
         // 20 header + tmln 32 + sess 16 + stst 25 + mep4 14, as the spec measures.
@@ -1219,6 +1430,146 @@ mod tests {
     }
 
     #[test]
+    fn the_arrangement_entry_round_trips_and_others_skip_it() {
+        let a = Arrangement {
+            song: 16_000_000,
+            beats: 1_234_567_890,
+            timestamp: 42,
+        };
+        let s = PeerState {
+            timeline: Timeline::new(120.0),
+            session: *b"sessionX",
+            start_stop: StartStop::default(),
+            endpoint: None,
+            arrangement: Some(a),
+        };
+        let d = discovery(ALIVE, *b"nodenode", Some(&s));
+        let (_, _, _, got) = read_discovery(&d).unwrap();
+        assert_eq!(got.unwrap().arrangement, Some(a));
+        assert_eq!(a.song_at(1_234_567_890 + 2_000_000), 18_000_000);
+        // Without it the datagram is as the spec measures; an app that doesn't know `rasy`
+        // reads the rest (unknown entries are skipped).
+        let plain = discovery(
+            ALIVE,
+            *b"nodenode",
+            Some(&PeerState {
+                arrangement: None,
+                ..s
+            }),
+        );
+        assert_eq!(d.len(), plain.len() + 8 + 24);
+        let mut unknown = d.clone();
+        let at = unknown.len() - 32;
+        unknown[at..at + 4].copy_from_slice(b"zzzz");
+        let (_, _, _, got) = read_discovery(&unknown).unwrap();
+        assert_eq!(got.unwrap().arrangement, None);
+    }
+
+    #[test]
+    fn a_peer_at_bar_five_positions_the_other_there() {
+        let ep = |p| match addr(p) {
+            SocketAddr::V4(a) => Some(a),
+            _ => None,
+        };
+        let skew = 7_000_000;
+        let t0 = 20_000_000;
+        let mut a = Core::new([1; 8], 120.0, 10_000_000, ep(1));
+        let mut b = Core::new([0; 8], 120.0, t0 - skew, ep(2));
+        a.arrange = true;
+        b.arrange = true;
+        run_two(&mut a, &mut b, t0, t0 + 2_000_000);
+        assert_eq!(b.session, a.session);
+        b.events.clear();
+        // a starts from bar 5 (beat 16 of 4/4) at t; b is told to locate there, and to start.
+        let t = t0 + 2_000_000;
+        a.set_arrangement(16.0, t);
+        a.set_playing(true, t);
+        run_two(&mut a, &mut b, t, t + 1_000_000);
+        let i = b.events.iter().position(|e| matches!(e, Event::Locate(_)));
+        let j = b.events.iter().position(|e| *e == Event::Playing(true));
+        let (Some(i), Some(j)) = (i, j) else {
+            panic!("b locates and starts: {:?}", b.events)
+        };
+        assert!(i < j, "it finds its place before it starts");
+        let Event::Locate(at) = b.events[i] else {
+            unreachable!()
+        };
+        // Heard within the pretend network's first round: still bar 5, a few ms in.
+        assert!((16.0..16.1).contains(&at), "bar 5: beat {at}");
+        // Where a's arrangement is, b's is too, at any moment after.
+        let now = t + 3_000_000;
+        let (sa, sb) = (a.arrangement.unwrap(), b.arrangement.unwrap());
+        let a_song = sa.song_at(a.timeline.beats(a.ghost(now)));
+        let b_song = sb.song_at(b.timeline.beats(b.ghost(now - skew)));
+        assert!((a_song - b_song).abs() < 2_000, "{a_song} {b_song} µbeats");
+        assert!(
+            (a_song as f64 / 1e6 - 22.0).abs() < 0.01,
+            "3 s at 120 after bar 5"
+        );
+        // The same place told again moves nothing; a jump to bar 9 does.
+        b.events.clear();
+        let t2 = t + 3_000_000;
+        a.set_arrangement(a_song as f64 / 1e6, t2);
+        run_two(&mut a, &mut b, t2, t2 + 500_000);
+        assert!(
+            !b.events.iter().any(|e| matches!(e, Event::Locate(_))),
+            "{:?}",
+            b.events
+        );
+        a.set_arrangement(32.0, t2 + 500_000);
+        run_two(&mut a, &mut b, t2 + 500_000, t2 + 1_000_000);
+        assert!(b
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Locate(x) if (32.0..32.1).contains(x))));
+        // With Arrangement Sync off, b neither follows nor tells.
+        b.arrange = false;
+        b.events.clear();
+        a.set_arrangement(48.0, t2 + 1_000_000);
+        run_two(&mut a, &mut b, t2 + 1_000_000, t2 + 1_500_000);
+        assert!(!b.events.iter().any(|e| matches!(e, Event::Locate(_))));
+        assert_eq!(b.state().arrangement, None);
+    }
+
+    #[test]
+    fn the_locator_hears_starts_and_jumps_but_not_nudges_or_asked_locates() {
+        let mut l = Locator::default();
+        let ms = 1_000;
+        // Stopped: nothing.
+        assert_eq!(l.step(0, None, 10.0, 0.0, 0, true), None);
+        // Its own start at beat 0 (session at 10.3), nudged 1.7 beats into the bar at once:
+        // told once the nudge has landed, with where it then is.
+        assert_eq!(l.step(5 * ms, Some(0.0), 10.3, 1.7, 60 * ms, true), None);
+        assert_eq!(
+            l.step(10 * ms, Some(0.01), 10.31, 0.0, 0, true),
+            None,
+            "landing"
+        );
+        assert_eq!(l.step(70 * ms, Some(1.84), 10.44, 0.0, 0, true), Some(1.84));
+        // Playing on, small nudges: nothing.
+        assert_eq!(l.step(75 * ms, Some(1.85), 10.45, 0.0, 0, true), None);
+        assert_eq!(
+            l.step(80 * ms, Some(1.86), 10.46, 0.002, 10 * ms, true),
+            None
+        );
+        assert_eq!(l.step(100 * ms, Some(1.902), 10.5, 0.0, 0, true), None);
+        // A jump to bar 9 (beat 32): told.
+        assert_eq!(
+            l.step(105 * ms, Some(32.0), 10.51, 0.0, 0, true),
+            Some(32.0)
+        );
+        assert_eq!(l.step(110 * ms, Some(32.01), 10.52, 0.0, 0, true), None);
+        // A locate the session asked for: not told back.
+        l.asked(115 * ms);
+        assert_eq!(l.step(120 * ms, Some(64.0), 10.53, 0.0, 0, true), None);
+        assert_eq!(l.step(600 * ms, Some(64.9), 11.5, 0.0, 0, true), None);
+        // Stopped, then started by the session: not told either.
+        assert_eq!(l.step(700 * ms, None, 11.7, 0.0, 0, true), None);
+        assert_eq!(l.step(705 * ms, Some(4.0), 11.71, 0.0, 0, false), None);
+        assert_eq!(l.step(800 * ms, Some(4.2), 11.91, 0.0, 0, false), None);
+    }
+
+    #[test]
     fn phase_offsets_take_the_nearer_way() {
         assert_eq!(phase(9.5, 4.0), 1.5);
         assert_eq!(phase(-0.5, 4.0), 3.5);
@@ -1298,6 +1649,7 @@ mod tests {
             session: a.session,
             start_stop: StartStop::default(),
             endpoint: None,
+            arrangement: None,
         };
         out.clear();
         a.discovery(

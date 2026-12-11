@@ -89,6 +89,9 @@ impl Sync {
                 if let Some(q) = v["quantum"].as_f64() {
                     self.link.set_quantum(q);
                 }
+                if let Some(on) = v["arrange"].as_bool() {
+                    self.link.set_arrange(on);
+                }
                 if let Some(on) = v["link"].as_bool() {
                     self.link.set_enabled(on);
                 }
@@ -117,7 +120,7 @@ impl Sync {
         self.link.take_nudge()
     }
 
-    /// Link's news for the page (`{ type: 'link', bpm?, playing? }`).
+    /// Link's news for the page (`{ type: 'link', bpm?, playing?, locate? }`).
     pub fn take_events(&self) -> Vec<Value> {
         self.link.take_events()
     }
@@ -208,6 +211,10 @@ mod tests {
         assert_eq!(sync.status()["clockDelay"], -3.5);
         assert_eq!(sync.status()["link"]["quantum"], 8.0);
         assert_eq!(sync.take_nudge(), 0);
+        // Arrangement Sync on, in the status.
+        assert_eq!(sync.status()["link"]["arrange"], false);
+        assert!(sync.handle(&json!({ "type": "sync", "arrange": true })));
+        assert_eq!(sync.status()["link"]["arrange"], true);
         // Link's tempo before it is on, and its state for the page.
         assert!(sync.handle(&json!({ "type": "linktempo", "bpm": 128.0 })));
         assert_eq!(sync.status()["link"]["enabled"], false);

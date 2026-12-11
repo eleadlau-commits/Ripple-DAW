@@ -142,7 +142,7 @@ export function render(wasm, job, progress = () => {}) {
     job.returns.forEach((r, i) => { const dm = devicesOf(r); if (dm) sendCmd(() => applyDevices(w, RETURN_LANE + i, dm)); });
   }
   for (const a of job.automation || []) sendCmd(() => setAutomation(w, a.track, a.param, a.points));
-  if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.offset);
+  if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.unit || 4, job.tempo.offset);
   if (job.tempoMap?.points?.length) sendCmd(() => setTempoMap(w, job.tempoMap.points, job.tempoMap.meters, job.tempoMap.offset));
   w.rl_master_gain(job.master ?? 1);
   if (job.crossfader && w.rl_crossfader) w.rl_crossfader(job.crossfader);

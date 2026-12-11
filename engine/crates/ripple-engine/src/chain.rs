@@ -1659,6 +1659,7 @@ mod tests {
             position: 0,
             bpm: 120.0,
             beats: 4,
+            unit: 4,
             offset: 0,
             anchor: (0, 0.0),
             bar_from: 0.0,

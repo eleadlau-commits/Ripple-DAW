@@ -161,3 +161,24 @@ test('the grid, snapping and bar.beat follow the tempo map', () => {
   assert.equal(snap(1.3, t, 100), 1.5);
   assert.deepEqual(gridUnit(t, 10, 0), { bars: 1 });
 });
+
+test('a 7/8 bar grid: bar lines every three and a half quarters, beats in eighths', () => {
+  // 4/4 for a bar, then 7/8 from bar 2, at 120: bar 2 starts at 2 s and lasts 1.75 s.
+  const t = { bpm: 120, beats: 4, startOffset: 0, sigs: [{ bar: 2, beats: 7, unit: 8 }] };
+  const bars = gridLines(t, 0, 6, 10).filter((g) => g.bar).map((g) => g.t);
+  assert.deepEqual(bars, [0, 2, 3.75, 5.5]);
+  // Zoomed in on bar 2: a line each eighth (0.25 s), the bar's first marked.
+  const lines = gridLines(t, 2, 3.75 - 1e-6, 60);
+  assert.deepEqual(lines.map((g) => g.t), [2, 2.25, 2.5, 2.75, 3, 3.25, 3.5]);
+  assert.deepEqual(lines.map((g) => g.bar), [true, false, false, false, false, false, false]);
+  assert.equal(gridUnit(t, 60, 2.1).beats, 0.5);
+  // Counted in eighths: 3.5 s is bar 2's seventh eighth; 3.75 s is bar 3.
+  assert.equal(barBeat(3.5, t), '2.7');
+  assert.equal(barBeat(3.75, t), '3.1');
+  // Snapping finds the bar line at 3.75 s (half a quarter off the quarter grid).
+  assert.equal(snap(3.74, t, 60), 3.75);
+  // A steady 7/8 song snaps to eighths too.
+  const s = { bpm: 120, beats: 7, unit: 8, startOffset: 0 };
+  assert.equal(gridStep(s, 60), 0.25);
+  assert.equal(snap(1.76, s, 60), 1.75);
+});

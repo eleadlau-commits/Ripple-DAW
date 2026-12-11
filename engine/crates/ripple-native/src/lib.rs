@@ -438,20 +438,33 @@ impl SlotEnvJson {
     }
 }
 
-/// A tempo map from the page's points (beat, bpm, ramp 0|1) and meters (bar, beats a bar),
-/// bar one at `offset` frames; none for no points.
+/// A tempo map from the page's points (beat, bpm, ramp 0|1) and meters (bar, beats, unit; a
+/// meter without a unit is in quarters, as before denominators), bar one at `offset` frames;
+/// none for no points.
 fn tempo_map(
     offset: f64,
     points: &[[f64; 3]],
-    meters: &[[f64; 2]],
+    meters: &[Vec<f64>],
 ) -> Option<Arc<ripple_engine::TempoMap>> {
     (!points.is_empty()).then(|| {
         let pts: Vec<(f64, f64, bool)> = points.iter().map(|p| (p[0], p[1], p[2] != 0.0)).collect();
-        let ms: Vec<(u32, u32)> = meters
+        let at = |m: &[f64], i: usize, d: f64| m.get(i).copied().unwrap_or(d);
+        let ms: Vec<(u32, u32, u32)> = meters
             .iter()
-            .map(|m| (m[0].max(0.0) as u32, m[1].max(1.0) as u32))
+            .map(|m| {
+                let bar = at(m, 0, 0.0).max(0.0) as u32;
+                (
+                    bar,
+                    at(m, 1, 4.0).max(1.0) as u32,
+                    at(m, 2, 4.0).max(0.0) as u32,
+                )
+            })
             .collect();
-        Arc::new(ripple_engine::TempoMap::new(frames(offset), &pts, &ms))
+        Arc::new(ripple_engine::TempoMap::with_units(
+            frames(offset),
+            &pts,
+            &ms,
+        ))
     })
 }
 
@@ -809,18 +822,21 @@ pub enum Msg {
         start: f64,
         end: f64,
     },
+    /// `unit`: the time signature's bottom (absent: 4).
     Tempo {
         bpm: f32,
         beats: u32,
+        #[serde(default)]
+        unit: u32,
         offset: f64,
     },
-    /// The tempo as it changes: points (beat, bpm, ramp 0|1) and meters (bar, beats a bar),
+    /// The tempo as it changes: points (beat, bpm, ramp 0|1) and meters (bar, beats, unit),
     /// bar one at `offset` frames; no points takes the map off.
     Tempomap {
         offset: f64,
         points: Vec<[f64; 3]>,
         #[serde(default)]
-        meters: Vec<[f64; 2]>,
+        meters: Vec<Vec<f64>>,
     },
     Metronome {
         on: bool,
@@ -1030,11 +1046,13 @@ pub enum Msg {
     Timing {
         bpm: f32,
         beats: u32,
+        #[serde(default)]
+        unit: u32,
         offset: f64,
         #[serde(default)]
         points: Vec<[f64; 3]>,
         #[serde(default)]
-        meters: Vec<[f64; 2]>,
+        meters: Vec<Vec<f64>>,
         #[serde(default)]
         keep: bool,
         #[serde(default)]
@@ -1116,6 +1134,8 @@ pub enum Msg {
         bpm: f64,
         #[serde(default)]
         beats: u32,
+        #[serde(default)]
+        unit: u32,
     },
     /// ARA: every document controller's archive (the plug-ins' edits), for the song.
     Araarchive,
@@ -1309,7 +1329,7 @@ pub struct Backend {
     /// plug-ins have told so far.
     ara: ara::Shared,
     ara_tracks: Vec<ara::AraTrack>,
-    ara_tempo: (f64, u32),
+    ara_tempo: (f64, (u32, u32)),
     ara_updates: ripple_vst3::Updates,
 }
 
@@ -1346,7 +1366,7 @@ impl Backend {
             devices: Default::default(),
             ara: Default::default(),
             ara_tracks: Vec::new(),
-            ara_tempo: (120.0, 4),
+            ara_tempo: (120.0, (4, 4)),
             ara_updates: Default::default(),
         };
         (b, engine)
@@ -1562,9 +1582,15 @@ impl Backend {
             Msg::Loop { start, end } => self.send(Command::SetLoop(
                 (end > start).then_some((frames(start), frames(end))),
             )),
-            Msg::Tempo { bpm, beats, offset } => self.send(Command::SetTempo {
+            Msg::Tempo {
                 bpm,
                 beats,
+                unit,
+                offset,
+            } => self.send(Command::SetTempo {
+                bpm,
+                beats,
+                unit,
                 offset: frames(offset),
             }),
             Msg::Tempomap {
@@ -1763,6 +1789,7 @@ impl Backend {
             Msg::Timing {
                 bpm,
                 beats,
+                unit,
                 offset,
                 points,
                 meters,
@@ -1777,6 +1804,7 @@ impl Backend {
                 self.send(Command::Retime {
                     bpm,
                     beats,
+                    unit,
                     offset: frames(offset),
                     map,
                     keep,
@@ -2120,10 +2148,15 @@ impl Backend {
                 self.send(Command::SetCue { sample, gain });
             }
             Msg::Sandbox { on } => self.sandbox = on,
-            Msg::Ara { tracks, bpm, beats } => {
+            Msg::Ara {
+                tracks,
+                bpm,
+                beats,
+                unit,
+            } => {
                 self.ara_tracks = tracks;
                 if bpm > 0.0 {
-                    self.ara_tempo = (bpm, beats.max(1));
+                    self.ara_tempo = (bpm, (beats.max(1), unit));
                 }
                 self.sync_ara();
             }

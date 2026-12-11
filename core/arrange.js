@@ -83,19 +83,21 @@ function editSigs(tempo, map, kind, Ba, Bb) {
   const onBar = Math.abs(A.b0 - Ba) < EPS && Math.abs(B.b0 - Bb) < EPS;
   if (!onBar) return sigs;
   const n = B.bar - A.bar; // whole bars in the range
-  const meterAt = (bar) => L.barAt(map, L.barBeatOf(map, bar)).beats;
+  // The meter of a bar (0-based) as saved ({ beats, unit? }), and a change to it at bar b.
+  const meterAt = (bar) => { const x = L.barAt(map, L.barBeatOf(map, bar)); return x.unit !== 4 ? { beats: x.num, unit: x.unit } : { beats: x.num }; };
+  const same = (x, y) => L.meterText(x) === L.meterText(y);
   // Bars here are 1-based, as saved; A.bar is 0-based.
   const a1 = A.bar + 1, b1 = B.bar + 1;
   if (kind === 'insert') return sigs.map((m) => (m.bar >= a1 ? { ...m, bar: m.bar + n } : m));
   if (kind === 'delete') {
     const out = sigs.filter((m) => m.bar < a1);
-    if (meterAt(B.bar) !== meterAt(A.bar - 1 >= 0 ? A.bar - 1 : 0) && a1 >= 2) out.push({ bar: a1, beats: meterAt(B.bar) });
+    if (!same(meterAt(B.bar), meterAt(A.bar - 1 >= 0 ? A.bar - 1 : 0)) && a1 >= 2) out.push({ bar: a1, ...meterAt(B.bar) });
     return out.concat(sigs.filter((m) => m.bar > b1).map((m) => ({ ...m, bar: m.bar - n })));
   }
   const out = sigs.filter((m) => m.bar <= b1 - 1 || m.bar < a1);
-  if (b1 >= 2) out.push({ bar: b1, beats: meterAt(A.bar) });
+  if (b1 >= 2) out.push({ bar: b1, ...meterAt(A.bar) });
   out.push(...sigs.filter((m) => m.bar > a1 && m.bar < b1).map((m) => ({ ...m, bar: m.bar + n })));
-  out.push({ bar: b1 + n, beats: meterAt(B.bar) });
+  out.push({ bar: b1 + n, ...meterAt(B.bar) });
   out.push(...sigs.filter((m) => m.bar >= b1).map((m) => ({ ...m, bar: m.bar + n })));
   const byBar = new Map();
   for (const m of out) byBar.set(m.bar, m);

@@ -440,10 +440,12 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     }
     // Grid
     const tempo = song.tempo();
+    // A bar in quarter notes (3.5 in 7/8), and the meter's beat (an eighth in 7/8).
+    const bq = L.barQuarters(tempo), bu = 4 / L.meterUnit(tempo.unit);
     for (let t = Math.ceil(k.from / st.grid - 1e-9) * st.grid; t <= k.from + k.beats + 1e-9; t += st.grid) {
       const x = Math.round(k.x(t));
-      const onBar = Math.abs(t / tempo.beats - Math.round(t / tempo.beats)) < 1e-6;
-      const onBeat = Math.abs(t - Math.round(t)) < 1e-6;
+      const onBar = Math.abs(t / bq - Math.round(t / bq)) < 1e-6;
+      const onBeat = Math.abs(t / bu - Math.round(t / bu)) < 1e-6;
       g.fillStyle = onBar ? 'rgba(255,255,255,0.16)' : onBeat ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.03)';
       g.fillRect(x, RULER, 1, k.bottom - RULER);
     }
@@ -501,11 +503,12 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     // Ruler
     g.fillStyle = '#0b0c10';
     g.fillRect(0, 0, k.W, RULER);
-    for (let t = Math.ceil(k.from); t <= k.from + k.beats; t += 1) {
+    for (let t = Math.ceil(k.from / bu - 1e-9) * bu; t <= k.from + k.beats; t += bu) {
       const x = Math.round(k.x(t));
-      g.fillStyle = t % tempo.beats === 0 ? '#8a90a0' : '#3a4050';
-      g.fillRect(x, RULER - (t % tempo.beats === 0 ? 8 : 4), 1, 8);
-      if (t % tempo.beats === 0) { g.font = '600 10px system-ui'; g.textBaseline = 'middle'; g.fillText(String(t / tempo.beats + 1), x + 3, RULER / 2 - 1); }
+      const bar = Math.abs(t / bq - Math.round(t / bq)) < 1e-6;
+      g.fillStyle = bar ? '#8a90a0' : '#3a4050';
+      g.fillRect(x, RULER - (bar ? 8 : 4), 1, 8);
+      if (bar) { g.font = '600 10px system-ui'; g.textBaseline = 'middle'; g.fillText(String(Math.round(t / bq) + 1), x + 3, RULER / 2 - 1); }
     }
     // Velocity lane
     const top = k.bottom;

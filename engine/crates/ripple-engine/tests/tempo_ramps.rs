@@ -168,3 +168,51 @@ fn the_metronome_plays_bar_100_on_that_sample_after_four_minutes_of_blocks() {
     );
     assert!((x(at + 2) - click(2)).abs() < 1e-6);
 }
+
+#[test]
+fn a_ramp_through_seven_eight_clicks_every_eighth_and_accents_each_bar() {
+    // A bar of 4/4, then 7/8 for three bars, gliding from 120 to 90 over the first 7/8 bar.
+    let map = TempoMap::with_units(
+        0,
+        &[(0.0, 120.0, false), (4.0, 120.0, true), (7.5, 90.0, false)],
+        &[(1, 7, 8), (4, 4, 4)],
+    );
+    let (mut e, mut c) = new(Config {
+        tracks: 1,
+        clips_per_track: 1,
+        max_block: 512,
+        returns: 0,
+        ..Config::default()
+    });
+    c.send(Command::SetTempoMap(Some(Arc::new(map.clone()))))
+        .unwrap();
+    c.send(Command::SetMetronome(true)).unwrap();
+    c.send(Command::Play).unwrap();
+    let end = map.frame_at(14.5) as usize;
+    let (mut l, mut r) = (vec![0.0f32; 509], vec![0.0f32; 509]);
+    let mut out = Vec::new();
+    while out.len() < end {
+        e.process(&mut l, &mut r);
+        out.extend_from_slice(&l);
+    }
+    // Where each click starts (a sine from 0: silence, then sound) and whether it is the
+    // accent (1568 Hz rises faster than 1046.5 Hz: about 0.28 three frames in, against 0.19).
+    let mut clicks = Vec::new();
+    let mut quiet = 2000;
+    for i in 1..end {
+        if out[i].abs() > 1e-9 {
+            if quiet >= 400 {
+                clicks.push((i - 1, out[i + 2] > 0.24));
+            }
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    let want: Vec<(usize, bool)> = (0..4)
+        .map(|k| (k as f64, k == 0))
+        .chain((0..21).map(|k| (4.0 + k as f64 * 0.5, k % 7 == 0)))
+        .map(|(b, a)| (map.frame_at(b).round() as usize, a))
+        .collect();
+    assert_eq!(clicks, want);
+}

@@ -1551,6 +1551,35 @@ const shot = process.argv[3];
       await ripple.song.change('Steady', (w, r) => { L.setTempoRamp(w, r, 0, false); L.removeClip(w, id); L.setInstrument(w, r, 6, null); });
     }, midiId);
     await page.waitForFunction(() => JSON.parse(ripple.song.timingKey).points.length === 0, null, { timeout: 5000 });
+    // A 7/8 time signature (M20 bug 4): a double-click on the lane's time-signature row at bar 2
+    // opens the field, "7/8" sets it; bar 3 then starts three and a half quarters after bar 2,
+    // the engine gets [bar, 7, 8], bar.beat counts eighths, and undo takes it off again.
+    const sigPt = await page.evaluate(async () => {
+      const L = await import('/core/lite.js');
+      const tm = L.tempoMapOf(ripple.song.room);
+      const r = document.getElementById('ink').getBoundingClientRect();
+      return { x: r.left + ripple.view.x(L.timeAt(tm, L.barBeatOf(tm, 1))) + 6, y: r.top + 50 + 64 - 6 };
+    });
+    await page.mouse.dblclick(sigPt.x, sigPt.y);
+    await page.waitForSelector('input.time-sig', { timeout: 5000 });
+    assert.equal(await page.inputValue('input.time-sig'), '4/4');
+    await page.fill('input.time-sig', '7/8');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => ripple.song.tempo().sigs?.length === 1, null, { timeout: 5000 });
+    const seven = await page.evaluate(async () => {
+      const L = await import('/core/lite.js'), V = await import('/app/web/lite/view.js');
+      const tm = L.tempoMapOf(ripple.song.room), t = ripple.song.tempo();
+      const bars = V.gridLines(t, 0, L.timeAt(tm, 20), ripple.view.pps).filter((g) => g.bar).map((g) => g.t);
+      return { sig: t.sigs[0], bar3: L.barBeatOf(tm, 2), bar4: L.barBeatOf(tm, 3), bars: bars.slice(0, 5).map((x) => +x.toFixed(4)), beat: 60 / t.bpm, at: V.barBeat(L.timeAt(tm, 4 + 3), t), sent: JSON.parse(ripple.song.timingKey).meters };
+    });
+    assert.deepEqual(seven.sig, { bar: 2, beats: 7, unit: 8 });
+    assert.equal(seven.bar3, 7.5, `bar 3 is 3.5 quarters after bar 2: ${JSON.stringify(seven)}`);
+    assert.equal(seven.bar4, 11);
+    assert.ok(Math.abs(seven.bars[2] - 7.5 * seven.beat) < 1e-3, `the bar lines follow: ${JSON.stringify(seven.bars)}`);
+    assert.equal(seven.at, '2.7', 'counted in eighths');
+    assert.deepEqual(seven.sent, [[0, 4, 4], [1, 7, 8]], 'the engine has the 7/8');
+    await page.evaluate(() => ripple.song.undo());
+    await page.waitForFunction(() => !ripple.song.tempo().sigs && JSON.parse(ripple.song.timingKey).meters.length === 0, null, { timeout: 5000 });
     await page.keyboard.press('Alt+T');
 
     // Warp markers: zoomed in on a warped clip, a double-click on its waveform adds one; its

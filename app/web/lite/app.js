@@ -1328,13 +1328,15 @@ async function addTempoChange(b, bpm) {
   ui.tempoSel = L.tempoPoints(song.room).findIndex((p) => Math.abs(p.b - b) < 1e-6);
   if (ui.tempoSel < 0) ui.tempoSel = null;
 }
-// Types a time signature (beats a bar, or "3/4") for bar `bar` (0 is bar one); empty removes it.
+// Types a time signature ("7/8", "3/4", or beats a bar in quarters: "5") for bar `bar` (0 is bar
+// one); empty removes it.
 function editTimeSig(bar) {
   const tm = L.tempoMapOf(song.room);
   const input = document.createElement('input');
   input.className = 'section-name time-sig';
-  input.value = `${L.barAt(tm, L.barBeatOf(tm, bar)).beats}/4`;
-  input.title = `Time signature from bar ${bar + 1} (beats a bar); empty to remove a change`;
+  const was = L.barAt(tm, L.barBeatOf(tm, bar));
+  input.value = `${was.num}/${was.unit}`;
+  input.title = `Time signature from bar ${bar + 1} (7/8, 3/4…); empty to remove a change`;
   input.style.left = `${Math.max(0, view.x(L.timeAt(tm, L.barBeatOf(tm, bar)))) + 2}px`;
   input.style.top = `${RULER_H + TEMPO_H - 20}px`;
   input.style.height = '18px';
@@ -1345,9 +1347,10 @@ function editTimeSig(bar) {
     input.onblur = null;
     input.remove();
     if (!keep) return;
-    const beats = parseInt(input.value, 10);
-    if (Number.isFinite(beats) && beats >= 1) change('Time signature', (w, r) => L.setTimeSig(w, r, bar + 1, Math.min(16, beats)));
-    else if (bar > 0) change('Remove time signature', (w, r) => L.removeTimeSig(w, r, bar + 1));
+    const m = L.parseMeter(input.value);
+    if (m) change('Time signature', (w, r) => L.setTimeSig(w, r, bar + 1, m.beats, m.unit));
+    else if (!input.value.trim() && bar > 0) change('Remove time signature', (w, r) => L.removeTimeSig(w, r, bar + 1));
+    else if (input.value.trim()) toast('A time signature is beats/unit: 7/8, 3/4, 5/16 (1 to 32 over 1, 2, 4, 8 or 16)');
   };
   input.onkeydown = (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') done(true); if (ev.key === 'Escape') done(false); };
   input.onblur = () => done(true);
@@ -2084,17 +2087,17 @@ async function captureMidi() {
     const w0 = Math.min(...ons);
     const wEnd = Math.max(...got.events.map((e) => e.w));
     const played = notesFrom(got.events.map((e) => ({ p: e.p, v: e.v, t: e.w })), w0, wEnd);
-    const found = detectTempo(ons, { beats: tempo.beats });
+    const found = detectTempo(ons, { beats: L.barQuarters(tempo) });
     const empty = !song.clips().length;
     const bpm = empty && found ? found.bpm : L.bpmAt(L.tempoMapOf(song.room), engine.position() / RATE);
     const beat = 60 / bpm;
     const notes = quantizeBeats(played.map((n) => ({ p: n.p, t: n.t / beat, d: Math.max(1 / 64, n.d / beat), v: n.v })), recGrid());
     const lastOn = (Math.max(...ons) - w0) / beat;
     const iois = onsetsGap(ons) / beat;
-    const bars = found && empty ? found.bars : barsOf((lastOn + iois) * beat, bpm, tempo.beats);
+    const bars = found && empty ? found.bars : barsOf((lastOn + iois) * beat, bpm, L.barQuarters(tempo));
     if (session.open) {
       if (empty && found) await change('Capture tempo', (w, r) => L.setTempo(w, r, { bpm }));
-      const slots = await session.captureInto(lanes, notes, bars * tempo.beats);
+      const slots = await session.captureInto(lanes, notes, bars * L.barQuarters(tempo));
       if (slots.length) toast(`Captured ${notes.length} notes into ${slots.length === 1 ? 'a slot' : `${slots.length} slots`}, ${bars} bar${bars > 1 ? 's' : ''}`);
       return;
     }

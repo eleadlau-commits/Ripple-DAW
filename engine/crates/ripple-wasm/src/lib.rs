@@ -666,15 +666,17 @@ pub extern "C" fn rl_loop(start: f64, end: f64) -> i32 {
     with(|st| send(st, Command::SetLoop(range)))
 }
 
-/// The tempo grid for the metronome: beats per minute, beats per bar, beat one's frame.
+/// The tempo grid for the metronome: beats per minute, the time signature (`beats`/`unit`;
+/// unit 0 is 4), beat one's frame.
 #[no_mangle]
-pub extern "C" fn rl_tempo(bpm: f32, beats: u32, offset: f64) -> i32 {
+pub extern "C" fn rl_tempo(bpm: f32, beats: u32, unit: u32, offset: f64) -> i32 {
     with(|st| {
         send(
             st,
             Command::SetTempo {
                 bpm,
                 beats,
+                unit,
                 offset: offset.max(0.0) as u64,
             },
         )
@@ -682,14 +684,14 @@ pub extern "C" fn rl_tempo(bpm: f32, beats: u32, offset: f64) -> i32 {
 }
 
 /// Room for a tempo map: `points` tempo changes (beat, bpm, ramp 0|1), then `meters`
-/// time-signature changes (bar, beats a bar), all f64. JavaScript writes them, then calls
+/// time-signature changes (bar, beats, unit: 7/8 is 7 and 8), all f64. JavaScript writes them, then calls
 /// `rl_tempo_map`.
 #[no_mangle]
 pub extern "C" fn rl_tempo_map_ptr(points: u32, meters: u32) -> usize {
     with(|st| {
         st.points.clear();
         st.points
-            .resize(points as usize * 3 + meters as usize * 2, 0.0);
+            .resize(points as usize * 3 + meters as usize * 3, 0.0);
         st.points.as_mut_ptr() as usize
     })
 }
@@ -713,17 +715,23 @@ fn tempo_map_of(
 ) -> Option<Arc<ripple_engine::TempoMap>> {
     {
         let (p, m) = (points as usize, meters as usize);
-        let map = (p > 0 && st.points.len() >= p * 3 + m * 2).then(|| {
+        let map = (p > 0 && st.points.len() >= p * 3 + m * 3).then(|| {
             let (pts, rest) = st.points.split_at(p * 3);
             let (pts, _) = pts.as_chunks::<3>();
-            let (ms, _) = rest[..m * 2].as_chunks::<2>();
+            let (ms, _) = rest[..m * 3].as_chunks::<3>();
             let pts: Vec<(f64, f64, bool)> =
                 pts.iter().map(|x| (x[0], x[1], x[2] != 0.0)).collect();
-            let ms: Vec<(u32, u32)> = ms
+            let ms: Vec<(u32, u32, u32)> = ms
                 .iter()
-                .map(|x| (x[0].max(0.0) as u32, x[1].max(1.0) as u32))
+                .map(|x| {
+                    (
+                        x[0].max(0.0) as u32,
+                        x[1].max(1.0) as u32,
+                        x[2].max(0.0) as u32,
+                    )
+                })
                 .collect();
-            Arc::new(ripple_engine::TempoMap::new(
+            Arc::new(ripple_engine::TempoMap::with_units(
                 offset.max(0.0) as u64,
                 &pts,
                 &ms,
@@ -1537,9 +1545,11 @@ pub extern "C" fn rl_session_seed(seed: f64) -> i32 {
 /// `rl_tempo_map_ptr` (no points: none). `keep` 1 keeps the music on its beat; `at` (negative:
 /// now) waits for the playhead to reach that frame.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn rl_retime(
     bpm: f32,
     beats: u32,
+    unit: u32,
     offset: f64,
     points: u32,
     meters: u32,
@@ -1553,6 +1563,7 @@ pub extern "C" fn rl_retime(
             Command::Retime {
                 bpm,
                 beats,
+                unit,
                 offset: offset.max(0.0) as u64,
                 map,
                 keep: keep != 0,
@@ -2858,7 +2869,7 @@ mod tests {
         // the session numbers; then a tempo change that keeps the beat.
         rl_stop();
         rl_seek(0.0);
-        rl_retime(120.0, 4, 0.0, 0, 0, 0, -1.0);
+        rl_retime(120.0, 4, 4, 0.0, 0, 0, 0, -1.0);
         rl_session_seed(3.0);
         for scene in 0..2 {
             assert_eq!(
@@ -2883,7 +2894,7 @@ mod tests {
         assert_eq!(t[0] as u32 & 0b10111, 0b10111, "playing, a follow waiting");
         assert_eq!((t[2], t[4], t[7], t[8]), (1.0, 24_000.0, 0.0, 48_000.0));
         assert_eq!(rl_repeat(3, 1, 2, 0.5), 0);
-        assert_eq!(rl_retime(60.0, 4, 0.0, 0, 0, 1, -1.0), 0);
+        assert_eq!(rl_retime(60.0, 4, 4, 0.0, 0, 0, 1, -1.0), 0);
         rl_process(128);
         assert_eq!(rl_position(), 2.0 * 25_600.0 + 128.0);
         assert_eq!(rl_slot_clear(3, 1), 0);

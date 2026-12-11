@@ -57,8 +57,12 @@ test('the engine status becomes the page state', () => {
 });
 
 test('the tempo goes to the engine all at once', () => {
-  assert.deepEqual(timingMessage(tempo), { bpm: 120, beats: 4, offset: 0, points: [], meters: [] });
+  assert.deepEqual(timingMessage(tempo), { bpm: 120, beats: 4, unit: 4, offset: 0, points: [], meters: [] });
   const m = timingMessage({ ...mapped, sigs: [{ bar: 3, beats: 3 }] });
   assert.deepEqual(m.points, [[0, 120, 0], [8, 60, 0]]);
-  assert.deepEqual(m.meters, [[0, 4], [2, 3]]);
+  // Meters as [bar, beats, unit]: quarter-note meters as before, 7/8 with its eighths.
+  assert.deepEqual(m.meters, [[0, 4, 4], [2, 3, 4]]);
+  const e = timingMessage({ ...mapped, unit: 8, beats: 7, sigs: [{ bar: 3, beats: 5, unit: 16 }] });
+  assert.equal(e.unit, 8);
+  assert.deepEqual(e.meters, [[0, 7, 8], [2, 5, 16]]);
 });

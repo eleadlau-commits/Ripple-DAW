@@ -153,7 +153,7 @@ export function fileTempo(events) {
 }
 
 // What a file brings into the song: { tempo: the song's tempo fields from its tempo map and
-// time signatures ({ bpm, beats, points, sigs }; null when it has none), tracks: [{ name,
+// time signatures ({ bpm, beats, unit, points, sigs }; null when it has none), tracks: [{ name,
 // channel, notes: [{ p, t, d, v }] (beats), cc: { [lane]: [[t, v]] }, first, last (beats) }],
 // notes (how many), warnings: [text] }. A type 0 file's channels become tracks of their own;
 // a type 1 file's tracks with notes are its tracks.
@@ -165,26 +165,27 @@ export function smfToSong(smf, fileName = 'MIDI') {
   let tempo = null;
   if (smf.ppq && (smf.tempos.length || smf.sigs.length)) {
     const pts = fileTempo(smf.tempos.map((t) => ({ b: smf.ppq ? t.tick / smf.ppq : 0, uspq: t.uspq })));
-    // Time signatures: bars counted through the signatures before; the song's bars are whole
-    // quarter notes (3/4, 6/8 as 3, 12/8 as 6...), others the nearest.
+    // Time signatures as they are (7/8, 6/8, 5/16...): bars counted through the signatures
+    // before. Only a bottom past 16 or a top past 32 is brought to the nearest the song keeps.
     const sigs = [];
-    let beats = 4, barAt0 = 0, beatAt0 = 0, per = 4;
+    let first = { beats: 4, unit: 4 }, barAt0 = 0, beatAt0 = 0, per = 4;
     for (const s of smf.sigs) {
-      const q = (s.num * 4) / s.den;
-      const whole = Math.max(1, Math.min(16, Math.round(q)));
-      if (Math.abs(q - whole) > 1e-9) warnings.push(`${s.num}/${s.den} is kept as ${whole} beats a bar`);
+      const m = { beats: Math.max(1, Math.min(32, s.num)), unit: L.meterUnit(s.den) };
+      if (m.beats !== s.num || m.unit !== s.den) warnings.push(`${s.num}/${s.den} is kept as ${m.beats}/${m.unit}`);
+      const q = L.barQuarters(m);
       const b = beatOf(s.tick);
-      if (b <= 0) { beats = whole; per = whole; continue; }
+      if (b <= 0) { first = m; per = q; continue; }
       const bars = Math.round((b - beatAt0) / per);
       if (Math.abs((b - beatAt0) / per - bars) > 1e-6) warnings.push('a time signature off the bar line is moved to the nearest bar');
       const bar = barAt0 + bars;
       beatAt0 += bars * per;
       barAt0 = bar;
-      per = whole;
-      if (sigs.length && sigs[sigs.length - 1].bar === bar + 1) sigs[sigs.length - 1].beats = whole;
-      else sigs.push({ bar: bar + 1, beats: whole });
+      per = q;
+      const sig = m.unit !== 4 ? { bar: bar + 1, ...m } : { bar: bar + 1, beats: m.beats };
+      if (sigs.length && sigs[sigs.length - 1].bar === bar + 1) sigs[sigs.length - 1] = sig;
+      else sigs.push(sig);
     }
-    tempo = { bpm: pts[0].bpm, beats, ramp: !!pts[0].ramp, points: pts.slice(1).map((p) => (p.ramp ? { b: p.b, bpm: p.bpm, ramp: true } : { b: p.b, bpm: p.bpm })), sigs: sigs.filter((x) => x.bar >= 2) };
+    tempo = { bpm: pts[0].bpm, beats: first.beats, unit: first.unit, ramp: !!pts[0].ramp, points: pts.slice(1).map((p) => (p.ramp ? { b: p.b, bpm: p.bpm, ramp: true } : { b: p.b, bpm: p.bpm })), sigs: sigs.filter((x) => x.bar >= 2) };
   } else if (smf.smpte) warnings.push('SMPTE time: placed at 120 bpm');
   // The parts: type 0 by channel, type 1 by track (a track's channels kept together).
   const parts = [];
@@ -321,10 +322,12 @@ export function writeSmf({ name = 'Ripple Workspace', tempo, tracks }) {
   const t = L.tempoOf({ tempo });
   const tick = (b) => Math.max(0, Math.round(b * PPQ));
   const conductor = [{ tick: 0, order: 0, bytes: text(0x03, name) }];
-  const sigAt = (beats) => [0xff, 0x58, 4, beats, 2, 24, 8]; // beats a bar of quarter notes
-  conductor.push({ tick: 0, order: 0, bytes: sigAt(t.beats) });
+  // A time signature: its top, its bottom as a power of two, MIDI clocks a click (one a note
+  // of the bottom: 24 a quarter), 8 thirty-seconds a quarter.
+  const sigAt = (m) => { const u = L.meterUnit(m.unit); return [0xff, 0x58, 4, m.beats, Math.log2(u), 96 / u, 8]; };
+  conductor.push({ tick: 0, order: 0, bytes: sigAt(t) });
   const map = L.tempoMap(t);
-  for (const s of t.sigs || []) conductor.push({ tick: tick(L.barBeatOf(map, s.bar - 1)), order: 0, bytes: sigAt(s.beats) });
+  for (const s of t.sigs || []) conductor.push({ tick: tick(L.barBeatOf(map, s.bar - 1)), order: 0, bytes: sigAt(s) });
   const until = Math.max(0, ...tracks.flatMap((tr) => tr.notes.map((n) => n.t + n.d)));
   for (const e of tempoEvents(t, until)) conductor.push({ tick: tick(e.b), order: 0, bytes: [0xff, 0x51, 3, (e.uspq >> 16) & 0xff, (e.uspq >> 8) & 0xff, e.uspq & 0xff] });
   const chunks = [trackChunk(conductor)];
@@ -408,7 +411,7 @@ export function midiExport(what, { room, clips, tracks }) {
     const bar = L.barAt(map, start);
     return {
       name: c.name || 'MIDI',
-      tempo: { bpm: Math.round(L.bpmAt(map, c.at) * 1e4) / 1e4, beats: bar.beats, startOffset: 0 },
+      tempo: { bpm: Math.round(L.bpmAt(map, c.at) * 1e4) / 1e4, beats: bar.num, unit: bar.unit, startOffset: 0 },
       tracks: [{
         name: c.name || 'MIDI', channel: channelOf(c.lane),
         notes: part.notes.map((n) => ({ ...n, t: shift(n.t) })),

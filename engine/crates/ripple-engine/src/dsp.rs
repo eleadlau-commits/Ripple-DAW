@@ -459,9 +459,11 @@ pub(crate) fn ramp_pair_in_place(
 /// The tempo grid, in frames.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Grid {
-    /// Frames per beat.
+    /// Frames per beat (a quarter note).
     pub beat: f64,
+    /// The time signature: `beats` notes of 1/`unit` a bar (7 and 8 for 7/8).
     pub beats: u32,
+    pub unit: u32,
     /// Where beat one of bar one falls.
     pub offset: f64,
 }
@@ -472,12 +474,37 @@ impl Default for Grid {
     }
 }
 
+/// A time signature's bottom as the engine takes it: 1, 2, 4, 8 or 16 (anything else rounds to
+/// the nearest of them; 0 is 4, as every song before denominators).
+pub fn meter_unit(unit: u32) -> u32 {
+    match unit {
+        0 => 4,
+        1 => 1,
+        2 => 2,
+        3..=5 => 4,
+        6..=11 => 8,
+        _ => 16,
+    }
+}
+
+/// Quarter notes in a bar of `beats`/`unit` (3.5 for 7/8).
+pub fn bar_quarters(beats: u32, unit: u32) -> f64 {
+    beats.max(1) as f64 * 4.0 / meter_unit(unit) as f64
+}
+
 impl Grid {
+    /// A grid in quarter-note meters (`beats`/4).
     pub fn new(bpm: f32, beats: u32, offset: u64) -> Self {
+        Self::meter(bpm, beats, 4, offset)
+    }
+
+    /// A grid in `beats`/`unit`.
+    pub fn meter(bpm: f32, beats: u32, unit: u32, offset: u64) -> Self {
         let bpm = (bpm as f64).clamp(20.0, 999.0);
         Self {
             beat: crate::SAMPLE_RATE as f64 * 60.0 / bpm,
             beats: beats.clamp(1, 32),
+            unit: meter_unit(unit),
             offset: offset as f64,
         }
     }
@@ -490,37 +517,37 @@ impl Grid {
         }
     }
 
-    /// The first beat starting at or after frame `at`: its frame and its index (beat 0 is bar
-    /// one's first; beats before the offset have negative indexes).
-    pub fn next_beat(&self, at: u64) -> (u64, i64) {
-        let mut k = ((at as f64 - self.offset) / self.beat).ceil() as i64;
+    /// Quarter notes a bar.
+    pub fn bar(&self) -> f64 {
+        bar_quarters(self.beats, self.unit)
+    }
+
+    /// The first click (a note of the time signature's unit: an eighth in 7/8) at or after frame
+    /// `at`: its frame and its index (click 0 is bar one's first; negative before the offset).
+    pub fn next_tick(&self, at: u64) -> (u64, i64) {
+        let tick = self.beat * 4.0 / self.unit as f64;
+        let mut k = ((at as f64 - self.offset) / tick).ceil() as i64;
         loop {
-            let f = (self.offset + k as f64 * self.beat).round();
+            let f = (self.offset + k as f64 * tick).round();
             if f >= at as f64 {
                 return (f as u64, k);
             }
             k += 1;
         }
     }
-
-    pub fn is_downbeat(&self, k: i64) -> bool {
-        k.rem_euclid(self.beats as i64) == 0
-    }
 }
 
-/// Where the beats fall: a steady [`Grid`] or a [`TempoMap`]. The metronome asks it.
+/// Where the clicks fall: a steady [`Grid`] or a [`TempoMap`]. The metronome asks it.
 pub(crate) trait Beats {
-    /// The first beat starting at or after frame `at`: its frame and its index from bar one.
-    fn next_beat(&self, at: u64) -> (u64, i64);
-    fn is_downbeat(&self, k: i64) -> bool;
+    /// The first click (one a note of the time signature's unit) at or after frame `at`: its
+    /// frame, and whether it starts a bar.
+    fn next_click(&self, at: u64) -> (u64, bool);
 }
 
 impl Beats for Grid {
-    fn next_beat(&self, at: u64) -> (u64, i64) {
-        Grid::next_beat(self, at)
-    }
-    fn is_downbeat(&self, k: i64) -> bool {
-        Grid::is_downbeat(self, k)
+    fn next_click(&self, at: u64) -> (u64, bool) {
+        let (f, k) = self.next_tick(at);
+        (f, k.rem_euclid(self.beats as i64) == 0)
     }
 }
 
@@ -558,12 +585,21 @@ pub struct TempoSeg {
     pub k: f64,
 }
 
-/// A time signature from bar `bar` (0 is bar one), which starts on `beat`: `beats` a bar.
+/// A time signature from bar `bar` (0 is bar one), which starts on `beat` (quarter notes):
+/// `beats` notes of 1/`unit` a bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Meter {
     pub bar: i64,
     pub beat: f64,
     pub beats: u32,
+    pub unit: u32,
+}
+
+impl Meter {
+    /// Quarter notes a bar.
+    pub fn quarters(&self) -> f64 {
+        bar_quarters(self.beats, self.unit)
+    }
 }
 
 /// The song's tempo as it changes: steps and ramps, and time-signature changes at bars. Made
@@ -578,9 +614,19 @@ pub struct TempoMap {
 impl TempoMap {
     /// `offset`: the frame bar one starts on. `points`: (beat, bpm, ramp) tempo changes, beats
     /// from bar one; `ramp` glides to the next point's tempo (the last one stays). A song
-    /// starts at the first point's tempo. `meters`: (bar, beats a bar), bar 0 being bar one;
-    /// before the first, 4.
+    /// starts at the first point's tempo. `meters`: (bar, beats a bar) in quarter notes, bar 0
+    /// being bar one; before the first, 4/4. [`TempoMap::with_units`] takes any n/d.
     pub fn new(offset: u64, points: &[(f64, f64, bool)], meters: &[(u32, u32)]) -> Self {
+        let ms: Vec<(u32, u32, u32)> = meters.iter().map(|&(bar, b)| (bar, b, 4)).collect();
+        Self::with_units(offset, points, &ms)
+    }
+
+    /// As [`TempoMap::new`], with meters (bar, beats, unit): 7/8 from bar 3 is (2, 7, 8).
+    pub fn with_units(
+        offset: u64,
+        points: &[(f64, f64, bool)],
+        meters: &[(u32, u32, u32)],
+    ) -> Self {
         let mut pts: Vec<(f64, f64, bool)> = points
             .iter()
             .filter(|p| p.0.is_finite() && p.1.is_finite())
@@ -620,7 +666,7 @@ impl TempoMap {
                 frame += ramp_frames(bpm, k, next.0 - beat);
             }
         }
-        let mut ms: Vec<(u32, u32)> = meters.to_vec();
+        let mut ms: Vec<(u32, u32, u32)> = meters.to_vec();
         ms.sort_by_key(|m| m.0);
         ms.dedup_by(|later, earlier| {
             if later.0 == earlier.0 {
@@ -631,19 +677,19 @@ impl TempoMap {
             }
         });
         if ms.first().is_none_or(|m| m.0 > 0) {
-            ms.insert(0, (0, 4));
+            ms.insert(0, (0, 4, 4));
         }
         let mut out: Vec<Meter> = Vec::with_capacity(ms.len());
-        for (bar, beats) in ms {
-            let beats = beats.clamp(1, 32);
+        for (bar, beats, unit) in ms {
             let beat = match out.last() {
-                Some(m) => m.beat + (bar as i64 - m.bar) as f64 * m.beats as f64,
+                Some(m) => m.beat + (bar as i64 - m.bar) as f64 * m.quarters(),
                 None => 0.0,
             };
             out.push(Meter {
                 bar: bar as i64,
                 beat,
-                beats,
+                beats: beats.clamp(1, 32),
+                unit: meter_unit(unit),
             });
         }
         Self { segs, meters: out }
@@ -652,6 +698,11 @@ impl TempoMap {
     /// One steady tempo (what [`Grid`] does), as a map.
     pub fn steady(bpm: f64, beats: u32, offset: u64) -> Self {
         Self::new(offset, &[(0.0, bpm, false)], &[(0, beats)])
+    }
+
+    /// The time signatures, from bar one on.
+    pub fn meters(&self) -> &[Meter] {
+        &self.meters
     }
 
     pub fn segments(&self) -> &[TempoSeg] {
@@ -695,7 +746,7 @@ impl TempoMap {
     }
 
     /// The time signature in force at `beat`.
-    fn meter_of(&self, beat: f64) -> &Meter {
+    pub fn meter_of(&self, beat: f64) -> &Meter {
         let i = self.meters.partition_point(|m| m.beat <= beat);
         &self.meters[i.saturating_sub(1)]
     }
@@ -704,32 +755,42 @@ impl TempoMap {
     pub fn bar_beat(&self, bar: i64) -> f64 {
         let i = self.meters.partition_point(|m| m.bar <= bar);
         let m = &self.meters[i.saturating_sub(1)];
-        m.beat + (bar - m.bar) as f64 * m.beats as f64
+        m.beat + (bar - m.bar) as f64 * m.quarters()
     }
 
-    /// The bar `beat` is in: its index (0 is bar one), the beat it starts on, and its beats.
-    pub fn bar_at(&self, beat: f64) -> (i64, f64, u32) {
+    /// The bar `beat` is in: its index (0 is bar one), the beat it starts on, and its length
+    /// in quarter notes.
+    pub fn bar_at(&self, beat: f64) -> (i64, f64, f64) {
         let m = self.meter_of(beat);
-        let n = ((beat - m.beat) / m.beats as f64 + 1e-9).floor();
-        (m.bar + n as i64, m.beat + n * m.beats as f64, m.beats)
+        let q = m.quarters();
+        let n = ((beat - m.beat) / q + 1e-9).floor();
+        (m.bar + n as i64, m.beat + n * q, q)
     }
 }
 
 impl Beats for TempoMap {
-    fn next_beat(&self, at: u64) -> (u64, i64) {
-        let mut k = (self.beat_at(at as f64) - 1e-6).ceil() as i64;
+    fn next_click(&self, at: u64) -> (u64, bool) {
+        let mut b = self.beat_at(at as f64) - 1e-6;
         loop {
-            let f = self.frame_at(k as f64).round();
-            if f >= at as f64 {
-                return (f.max(0.0) as u64, k);
+            let i = self
+                .meters
+                .partition_point(|m| m.beat <= b)
+                .saturating_sub(1);
+            let m = &self.meters[i];
+            let tick = 4.0 / m.unit as f64;
+            let mut c = m.beat + ((b - m.beat) / tick).ceil() * tick;
+            if let Some(next) = self.meters.get(i + 1) {
+                if c > next.beat - 1e-9 {
+                    c = next.beat;
+                }
             }
-            k += 1;
+            let f = self.frame_at(c).round();
+            if f >= at as f64 {
+                let (_, start, _) = self.bar_at(c);
+                return (f.max(0.0) as u64, (start - c).abs() < 1e-6);
+            }
+            b = c + 1e-6;
         }
-    }
-
-    fn is_downbeat(&self, k: i64) -> bool {
-        let (_, start, _) = self.bar_at(k as f64);
-        (start - k as f64).abs() < 1e-6
     }
 }
 
@@ -754,11 +815,11 @@ pub(crate) fn metronome(
     right: &mut [f32],
 ) -> Option<(u32, bool)> {
     let n = left.len();
-    let (mut next, mut k) = grid.next_beat(from);
+    let (mut next, mut accent) = grid.next_click(from);
     for o in 0..n {
         if from + o as u64 == next {
-            sounding = Some((0, grid.is_downbeat(k)));
-            (next, k) = grid.next_beat(next + 1);
+            sounding = Some((0, accent));
+            (next, accent) = grid.next_click(next + 1);
         }
         if let Some((i, accent)) = sounding {
             let x = click(i, accent);
@@ -1631,10 +1692,7 @@ mod tests {
             "before bar one"
         );
         for at in [0u64, 999, 1000, 1001, 25_000, 97_000, 1_000_000] {
-            assert_eq!(Beats::next_beat(&m, at), g.next_beat(at), "at {at}");
-        }
-        for k in -5..9 {
-            assert_eq!(Beats::is_downbeat(&m, k), g.is_downbeat(k));
+            assert_eq!(Beats::next_click(&m, at), g.next_click(at), "at {at}");
         }
         assert_eq!(m.bpm_at(5e5), 120.0);
     }
@@ -1693,15 +1751,65 @@ mod tests {
     fn time_signatures_change_at_bars() {
         // Two bars of 4, then 3/4 from bar three, then 7/8-ish (7 beats) from bar five.
         let m = TempoMap::new(0, &[(0.0, 120.0, false)], &[(2, 3), (4, 7)]);
-        assert_eq!(m.bar_at(0.0), (0, 0.0, 4));
-        assert_eq!(m.bar_at(7.5), (1, 4.0, 4));
-        assert_eq!(m.bar_at(8.0), (2, 8.0, 3));
-        assert_eq!(m.bar_at(11.0), (3, 11.0, 3));
-        assert_eq!(m.bar_at(14.0), (4, 14.0, 7));
-        assert_eq!(m.bar_at(21.0), (5, 21.0, 7));
-        assert_eq!(m.bar_at(-1.0), (-1, -4.0, 4));
-        let downs: Vec<i64> = (0..30).filter(|&k| Beats::is_downbeat(&m, k)).collect();
+        assert_eq!(m.bar_at(0.0), (0, 0.0, 4.0));
+        assert_eq!(m.bar_at(7.5), (1, 4.0, 4.0));
+        assert_eq!(m.bar_at(8.0), (2, 8.0, 3.0));
+        assert_eq!(m.bar_at(11.0), (3, 11.0, 3.0));
+        assert_eq!(m.bar_at(14.0), (4, 14.0, 7.0));
+        assert_eq!(m.bar_at(21.0), (5, 21.0, 7.0));
+        assert_eq!(m.bar_at(-1.0), (-1, -4.0, 4.0));
+        // Clicks every quarter (24000 frames at 120); accents on the bars' first beats.
+        let downs: Vec<i64> = (0..30)
+            .filter(|&k| Beats::next_click(&m, k as u64 * 24_000) == (k as u64 * 24_000, true))
+            .collect();
         assert_eq!(downs, vec![0, 4, 8, 11, 14, 21, 28]);
+    }
+
+    #[test]
+    fn eighth_note_meters_count_in_eighths() {
+        // A bar of 4/4, then 7/8 from bar two, then 6/8 from bar four, then 4/4 again.
+        let m = TempoMap::with_units(
+            0,
+            &[(0.0, 120.0, false)],
+            &[(1, 7, 8), (3, 6, 8), (4, 4, 4)],
+        );
+        assert_eq!(m.bar_at(4.0), (1, 4.0, 3.5));
+        assert_eq!(m.bar_at(7.4), (1, 4.0, 3.5));
+        assert_eq!(m.bar_at(7.5), (2, 7.5, 3.5));
+        assert_eq!(m.bar_beat(3), 11.0);
+        assert_eq!(m.bar_at(13.9), (3, 11.0, 3.0));
+        assert_eq!(m.bar_beat(4), 14.0);
+        assert_eq!(m.bar_at(14.0), (4, 14.0, 4.0));
+        let (bar, start, q) = m.bar_at(15.0);
+        assert_eq!((bar, start, q), (4, 14.0, 4.0));
+        assert_eq!((m.meter_of(5.0).beats, m.meter_of(5.0).unit), (7, 8));
+        // The metronome clicks each eighth in 7/8 and 6/8, each quarter in 4/4, and accents the
+        // bars' first beats: 4/4 (4 clicks), 7 + 7, 6, then 4/4.
+        let mut clicks = Vec::new();
+        let mut at = 0;
+        while clicks.len() < 28 {
+            let (f, accent) = Beats::next_click(&m, at);
+            clicks.push((f as f64 / 24_000.0, accent));
+            at = f + 1;
+        }
+        let want: Vec<(f64, bool)> = (0..4)
+            .map(|k| (k as f64, k == 0))
+            .chain((0..14).map(|k| (4.0 + k as f64 * 0.5, k % 7 == 0)))
+            .chain((0..6).map(|k| (11.0 + k as f64 * 0.5, k == 0)))
+            .chain((0..4).map(|k| (14.0 + k as f64, k == 0)))
+            .collect();
+        assert_eq!(clicks, want);
+        // The steady grid in 7/8 agrees.
+        let g = Grid::meter(120.0, 7, 8, 0);
+        assert_eq!(g.bar(), 3.5);
+        let s = TempoMap::with_units(0, &[(0.0, 120.0, false)], &[(0, 7, 8)]);
+        for at in [0u64, 1, 11_999, 12_000, 84_000, 84_001, 1_000_000] {
+            assert_eq!(Beats::next_click(&s, at), g.next_click(at), "at {at}");
+        }
+        assert_eq!(meter_unit(0), 4);
+        assert_eq!(meter_unit(8), 8);
+        assert_eq!(meter_unit(7), 8);
+        assert_eq!(meter_unit(99), 16);
     }
 
     #[test]

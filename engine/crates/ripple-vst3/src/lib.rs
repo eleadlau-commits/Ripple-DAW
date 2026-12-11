@@ -283,6 +283,10 @@ struct Core {
     /// The delay it reports adding, frames: read when it switches on and again when it says
     /// the delay changed ([`Vst3::refresh_latency`]); the audio half reads it.
     latency: std::sync::atomic::AtomicU32,
+    /// The audio half processed a block at a tempo other than the last one's: a plug-in whose
+    /// delay follows the tempo (a tempo-synced look-ahead) may have a new latency without
+    /// saying so, so [`Vst3::refresh_latency`] reads it again.
+    tempo_moved: std::sync::atomic::AtomicBool,
     /// Parameter changes the audio half made itself (outputParameterChanges), for the control
     /// side: the audio half pushes without waiting, the UI thread drains ([`Vst3::take_edits`]).
     output: std::sync::Mutex<rtrb::Consumer<(ParamID, ParamValue)>>,
@@ -449,23 +453,28 @@ impl Vst3 {
         out
     }
 
-    /// If the plug-in said its latency changed since the last call, reads it again and
-    /// returns it; then tell the engine ([`ripple_engine::Command::LatencyChanged`]). Call it
-    /// on the UI thread now and then (every frame is cheap: one atomic swap).
+    /// If the plug-in said its latency changed since the last call (restartComponent with
+    /// kLatencyChanged), or it has played at a new tempo since and its latency is not what it
+    /// was (a delay that follows the tempo, which plug-ins often don't announce), reads it
+    /// again and returns it; then tell the engine ([`ripple_engine::Command::LatencyChanged`]),
+    /// which lines up delay compensation again, crossfaded, within the next block. Call it on
+    /// the UI thread now and then (every frame is cheap: two atomic swaps, and one call into
+    /// the plug-in only after a tempo change).
     pub fn refresh_latency(&self) -> Option<u32> {
         use std::sync::atomic::Ordering;
-        if !self
+        let told = self
             .core
             .handler
             .latency_changed
-            .swap(false, Ordering::AcqRel)
-        {
+            .swap(false, Ordering::AcqRel);
+        let moved = self.core.tempo_moved.swap(false, Ordering::AcqRel);
+        if !told && !moved {
             return None;
         }
         let processor = self.core.component.cast::<IAudioProcessor>()?;
         let latency = unsafe { processor.getLatencySamples() };
-        self.core.latency.store(latency, Ordering::Relaxed);
-        Some(latency)
+        let was = self.core.latency.swap(latency, Ordering::Relaxed);
+        (told || latency != was).then_some(latency)
     }
 
     /// Everything the plug-in needs to come back as it is, for the song file.
@@ -688,6 +697,8 @@ pub struct Processor {
     /// input (which ARA renderers ignore) added to what it renders, so a track's Session
     /// clips and live input still pass through it.
     ara: Option<(Arc<ara::Gate>, [Vec<f32>; 2])>,
+    /// The tempo of the last block processed ([`Core::tempo_moved`]).
+    bpm: f64,
 }
 
 // SAFETY: the processor is used by one thread at a time (made and dropped on the control side,
@@ -974,7 +985,7 @@ impl Processor {
         c.barPositionMusic = t.bar_start();
         c.tempo = t.bpm;
         c.timeSigNumerator = t.beats as i32;
-        c.timeSigDenominator = 4;
+        c.timeSigDenominator = t.unit as i32;
         let events = self
             .events
             .as_com_ref::<IEventList>()
@@ -1006,6 +1017,14 @@ impl Processor {
             processContext: &mut self.context,
         };
         let ok = unsafe { self.processor.process(&mut data) } == kResultOk;
+        // A new tempo: once the plug-in has played a block at it, its latency may have moved
+        // with it. Flagged after the block, so the control side reads the latency it set there.
+        if t.bpm != self.bpm {
+            self.bpm = t.bpm;
+            self._core
+                .tempo_moved
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         // What the plug-in changed itself goes to the control side (dropped if it is full).
         let tx = &mut self.out_tx;
         self.out_changes.each_last(|id, v| {
@@ -1138,6 +1157,7 @@ unsafe fn make(
         handler,
         _module: module.clone(),
         latency: Default::default(),
+        tempo_moved: Default::default(),
         output: std::sync::Mutex::new(out_rx),
         read_only: Default::default(),
         ara: Default::default(),
@@ -1253,6 +1273,7 @@ unsafe fn make(
         release: false,
         mode: mode.vst3(),
         ara: gate,
+        bpm: 0.0,
     };
     Ok((Vst3 { core, info }, proc))
 }

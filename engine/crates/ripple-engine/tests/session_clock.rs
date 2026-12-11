@@ -39,6 +39,7 @@ fn tempo(c: &mut Controller, bpm: f32, map: Option<TempoMap>, keep: bool, at: Op
     c.send(Command::Retime {
         bpm,
         beats: 4,
+        unit: 4,
         offset: 0,
         map: map.map(Arc::new),
         keep,

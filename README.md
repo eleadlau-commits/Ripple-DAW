@@ -136,7 +136,9 @@ next, ←/→ move it.
 **Tempo map:** Alt+T (or **Tempo** above the track heads) shows the tempo lane. Double-click it
 for a tempo change, drag a change up and down (Shift: finer) and along the beats, double-click it
 (or Alt+R) to ramp to the next change, Delete removes it; double-click the row at its foot for a
-time signature from that bar. The grid, bar numbers, snapping, MIDI notes, the metronome, session
+time signature from that bar: any n/d with d 1, 2, 4, 8 or 16 (7/8, 5/16, 6/8...; a plain number is
+quarters, as before). Bars of eighths count and click in eighths (the metronome, bar.beat, the
+grid and the piano roll); songs saved before denominators keep their meters (`unit` absent is 4). The grid, bar numbers, snapping, MIDI notes, the metronome, session
 launches, synced delays and LFOs follow the map in the engine (`dsp.rs` TempoMap), and MIDI clips,
 warped clips, automation, sections and the loop keep their bars when it changes. A tempo change
 while playing (the header, the lane, a drag of the tempo field, a scene's tempo) never cuts a
@@ -192,7 +194,7 @@ skipped, so a click on beat one of the song is on the export's first beat, sampl
 
 **MIDI files:** drop a Standard MIDI File (type 0 or 1) on the timeline, or *Import a MIDI file*
 from the palette: each part becomes a MIDI track (a type 0 file's channels each their own), with
-its notes and controllers, and the file's tempo map and time signatures (one undo takes it all
+its notes and controllers, and the file's tempo map and time signatures as they are, 7/8 included (one undo takes it all
 back). *Export the selected MIDI clip / track / the song as a MIDI file* writes type 1 with the
 tempo map; tempo ramps go out as 1/16-beat steps that keep every beat where the song has it, and
 come back in as ramps. Tempo ramps are worked out in closed form, so bar 100 of a four-minute
@@ -362,7 +364,9 @@ in the device panel: the reverb or delay (the same devices a track has, all wet 
 with any other device and VST3 plug-ins beside them. A return can send to the returns after it, never back.
 Delay compensation lines sends up at the returns and the returns up at the master, and taps
 sidechain keys so they line up with the track they key; a plug-in that changes its latency is
-compensated again. Exports run the same returns, and a whole-song export keeps 3 s after the
+compensated again, mid-play and crossfaded: when it says so (VST3's kLatencyChanged) and when it
+has played at a new tempo, for tempo-synced look-aheads that don't say (`ripple-vst3`
+`refresh_latency`, `tests/tempo_latency.rs`). Exports run the same returns, and a whole-song export keeps 3 s after the
 last clip for their tails.
 
 **Mixer:** Ctrl+Alt+M (or Alt+M) shows every track, group, return and the master as channel
@@ -396,7 +400,9 @@ frames, each step declicked, so audio never clicks; the page leaves alone any er
 measured noise of its beat estimate); in the desktop app, send
 MIDI clock with song position to the MIDI outputs (with a sync delay in the Audio box), and
 Ableton Link (tempo, start/stop and the beat's phase at a quantum of 1, 2, 4 or 8 beats, set in
-the Audio box). Outside tempos never add undo steps: switching following off leaves one step back
+the Audio box; with **Link Arrangement Sync** ticked there, as in Live 13, a start or a jump in one
+app plays the others from the same bar. Live 13's wire format for it isn't published, so it runs
+between Ripples, in an entry of Ripple's own that other Link apps skip). Outside tempos never add undo steps: switching following off leaves one step back
 to the tempo the song had. While recording the outside tempo is held (the takes keep the beat
 they were played to) and lands when recording stops. **Control surfaces** (`app/web/lite/surfaces/`,
 controllers as data): a Launchpad X, Mini MK3 or Pro MK3 is put into programmer mode by SysEx
