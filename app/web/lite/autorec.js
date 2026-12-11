@@ -1,8 +1,16 @@
 // Recording automation, as Live's Automation Arm: with the arm on (the A button in the bar)
 // and the arrangement recording, moving any automatable control writes its envelope: a knob
-// or fader with the mouse, a MIDI-mapped controller, or a plug-in's own window. Writing is
-// touch-style: it writes while the control is held, then the envelope goes back to the line it
-// had. Each pass is thinned (core/lite.js thinPoints) and is one undo step.
+// or fader with the mouse, a MIDI-mapped controller, or a plug-in's own window. Tracks, return
+// tracks (RETURN_LANE + r) and the master (MASTER_LANE) alike. Two write modes, as Live's:
+// - Touch (the default): it writes while the control is held, then the envelope goes back to
+//   the line it had.
+// - Latch: once touched it keeps writing, holding the last value, until playback or recording
+//   stops (or the loop comes round).
+// Each pass is thinned (core/lite.js thinPoints) and is one undo step.
+//
+// Session View, as Live: recording the Session into the Arrangement writes the tracks'
+// automation as the arrangement does; Session Record writes a moved control into the clip that
+// plays on its track as a clip envelope (`clipTarget`), at its place round the clip's loop.
 //
 // Out of recording, moving an automated control overrides its automation, as in Live: the
 // envelope stops playing, the lane greys out, and the bar's Re-enable Automation button lights;
@@ -33,15 +41,29 @@ export function thinnedSoFar(cache, pts, key) {
   return cache.pts.length ? [...cache.pts, ...pts.slice(cache.upto + 1)] : pts;
 }
 
-export function createAutoRec({ song, engine, writing, now, onChange = () => {} }) {
-  const touches = new Map(); // `${lane}|${key}` → { lane, key, base, before, t0, pts, timer, held }
+export const WRITE_MODES = ['touch', 'latch'];
+
+// Where a moved control's pass goes in Session Record: the clip playing on its track, given by
+// `clipTarget(lane, key)` as { local(t): the clip's own time for timeline seconds t (null: not
+// playing), base: its envelope now, write(points): an undo step's change (w, r) => ... }.
+export function createAutoRec({ song, engine, writing, now, onChange = () => {}, clipTarget = () => null }) {
+  const touches = new Map(); // `${lane}|${key}` → { lane, key, base, before, t0, pts, timer, held, latched, clip }
   const overrides = new Set(); // `${lane}|${key}`
   const holding = new Set(); // `${lane}|${key}` held by a gesture that will say when it ends
   let armed = false;
+  let mode = 'touch';
 
   const id = (lane, key) => `${lane}|${key}`;
-  const ownerOf = (lane) => (L.isReturnLane(lane) ? L.returnsOf(song.room)[lane - L.RETURN_LANE] : song.tracks()[lane]);
+  const ownerOf = (lane) => (L.isReturnLane(lane) ? L.returnsOf(song.room)[lane - L.RETURN_LANE] : L.isMasterLane(lane) ? (song.room ? L.masterTrack(song.room) : null) : song.tracks()[lane]);
   const envelopeOf = (lane, key) => ownerOf(lane)?.automation?.[key] || [];
+  // Only what the owner can automate: a return's sends go only to later returns, the master
+  // has its fader and its devices (by instance, dev:<id>:<field>, as every owner's).
+  const automatable = (lane, key) => {
+    if (L.isMasterLane(lane)) return L.isMasterKey(key);
+    const a = L.AUTOMATABLE.find((x) => x.key === key);
+    if (a?.send != null && L.isReturnLane(lane)) return a.send > lane - L.RETURN_LANE && a.send < L.returnsOf(song.room).length;
+    return !!a || !!L.plugOfKey(key) || !!L.devOfKey(key);
+  };
 
   // The engine stops playing an envelope at once (and the next sync knows to send it again).
   song.autoMuted = (lane, key) => touches.has(id(lane, key)) || overrides.has(id(lane, key));
@@ -61,18 +83,22 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {} 
 
   // A live move of a control.
   function move(lane, key, value, { held = false } = {}) {
-    if (!Number.isFinite(value) || !ownerOf(lane)) return;
+    if (!Number.isFinite(value) || !ownerOf(lane) || !automatable(lane, key)) return;
     const k = id(lane, key);
     held ||= holding.has(k);
     if (armed && writing()) {
-      const t = now();
+      const clip = clipTarget(lane, key);
+      // In a clip, time is the clip's own (round its loop); else the timeline's.
+      const t = clip ? clip.local(now()) : now();
+      if (t == null) return;
       let tc = touches.get(k);
       if (tc && t < tc.last - LOOP_BACK_S) { finish(tc); tc = null; } // the loop came round
       if (!tc) {
-        tc = { lane, key, base: envelopeOf(lane, key).map((p) => [...p]), before: L.staticValue(ownerOf(lane), key), t0: t, last: t, pts: [], timer: 0, held };
+        const base = (clip ? clip.base : envelopeOf(lane, key)).map((p) => [...p]);
+        tc = { lane, key, base, before: L.staticValue(ownerOf(lane), key), t0: t, last: t, pts: [], timer: 0, held, latched: false, clip };
         touches.set(k, tc);
         if (overrides.delete(k)) onChange();
-        silence(lane, key);
+        if (!clip) silence(lane, key);
       }
       tc.held ||= held;
       tc.last = t;
@@ -80,7 +106,8 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {} 
       if (lastPt && Math.abs(lastPt[0] - t) < 1e-4) lastPt[1] = value;
       else tc.pts.push([t, value]);
       clearTimeout(tc.timer);
-      tc.timer = setTimeout(() => finish(tc), tc.held ? STALE_MS : HOLD_MS);
+      // Latch: nothing ends the pass but stopping (a controller's pause doesn't).
+      tc.timer = mode === 'latch' ? 0 : setTimeout(() => finish(tc), tc.held ? STALE_MS : HOLD_MS);
       onChange();
       return;
     }
@@ -98,8 +125,21 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {} 
     holding.delete(id(lane, key));
     const tc = touches.get(id(lane, key));
     if (!tc) return false;
-    finish(tc);
-    return true;
+    // Latch: let go, it goes on writing the last value until stopping.
+    if (mode === 'latch' && writing()) { tc.latched = true; tc.held = false; return true; }
+    return finish(tc);
+  }
+
+  // Each frame while playing: latched passes run on with the playhead, and end when the loop
+  // comes round or writing stops.
+  function tick() {
+    for (const tc of [...touches.values()]) {
+      if (!tc.latched) continue;
+      if (!writing()) { finish(tc); continue; }
+      const t = tc.clip ? tc.clip.local(now()) : now();
+      if (t == null || t < tc.last - LOOP_BACK_S) { finish(tc); continue; }
+      tc.last = t;
+    }
   }
 
   // A gesture that holds the control until end() (a plug-in window's beginEdit).
@@ -112,15 +152,19 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {} 
   // Merges a pass into the envelope as one undo step.
   function finish(tc) {
     clearTimeout(tc.timer);
-    if (touches.get(id(tc.lane, tc.key)) !== tc) return;
+    if (touches.get(id(tc.lane, tc.key)) !== tc) return false;
     touches.delete(id(tc.lane, tc.key));
-    const t1 = Math.max(tc.last, writing() ? now() : tc.last);
+    const nowT = tc.clip ? tc.clip.local(now()) : now();
+    const t1 = Math.max(tc.last, writing() && nowT != null && nowT >= tc.last ? nowT : tc.last);
     const points = L.writeAutomation(tc.base, tc.pts, tc.key, tc.t0, t1, tc.before);
-    const write = (w, r) => L.setAutomation(w, r, tc.lane, tc.key, points);
+    // Nothing would change (an owner that can't hold it): no empty undo step.
+    if (JSON.stringify(points) === JSON.stringify(tc.base)) { onChange(); return false; }
+    const write = tc.clip ? tc.clip.write(points) : (w, r) => L.setAutomation(w, r, tc.lane, tc.key, points);
     // A controller's glide may have an undo step under way (its own value moving): one step.
     if (song.liveStep) { song.liveStep.label = 'Record automation'; song.live('Record automation', write); song.settle(); }
     else song.change('Record automation', write);
     onChange({ wrote: tc });
+    return true;
   }
 
   // Recording or playback stopped: every pass is written.
@@ -142,12 +186,16 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {} 
     const tc = touches.get(id(lane, key));
     if (!tc || !tc.pts.length) return null;
     tc.thin ||= { upto: 0, pts: [] };
+    if (tc.clip) return null; // a clip's envelope shows in its own view
     return L.writeAutomation(tc.base, thinnedSoFar(tc.thin, tc.pts, key), key, tc.t0, Math.max(tc.last, now()), tc.before);
   }
 
   // A control named by its MIDI-mapping target ('track:<lane>:<key>'), for knobs (knob.js).
   const parts = (target) => {
+    const m = /^track:(\d+):(.+)$/.exec(String(target));
+    if (m && L.isMasterLane(Number(m[1]))) return L.isMasterKey(m[2]) ? { lane: L.MASTER_LANE, key: m[2] } : null; // the master's devices
     const p = L.targetParts(target);
+    if (p?.kind === 'continuous' && p.master) return { lane: L.MASTER_LANE, key: 'gain' }; // the master's fader
     return p?.kind === 'continuous' && p.lane != null && p.key ? p : null;
   };
 
@@ -158,6 +206,9 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {} 
     stopAll,
     reenable,
     preview,
+    tick,
+    get mode() { return mode; },
+    set mode(v) { mode = WRITE_MODES.includes(v) ? v : 'touch'; if (mode === 'touch') for (const tc of [...touches.values()]) if (tc.latched) finish(tc); onChange(); },
     overridden: (lane, key) => overrides.has(id(lane, key)),
     touching: (lane, key) => touches.has(id(lane, key)),
     get overrides() { return overrides.size; },

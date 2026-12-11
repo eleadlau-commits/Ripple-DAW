@@ -2,7 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { render, renderTo, toTarget, toTargetNative, masterPass, masterOff, analyse, encode, normalize, peakOf } from './render.js';
+import { render, renderTo, toTarget, toTargetNative, masterPass, masterOff, masterAutoAt, analyse, encode, normalize, peakOf } from './render.js';
+import { MASTER } from './mixwasm.js';
+import { MASTER_TRACK } from './engine.js';
 
 const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
 const flat = (n, v) => ({ left: new Float32Array(n).fill(v), right: new Float32Array(n).fill(v) });
@@ -226,6 +228,43 @@ test('the master chain on a pre-master render matches a full render', async () =
   for (let i = 0; i < n; i++) worst = Math.max(worst, Math.abs(full.left[i] - out.left[i]), Math.abs(full.right[i] - out.right[i]));
   assert.ok(worst < 1e-5, `differs by ${worst}`);
   assert.ok(Math.abs(analyse(wasm, full.left, full.right).lufs - out.lufs) < 1e-3);
+});
+
+test('the master is one lane everywhere', async () => {
+  const { MASTER_LANE } = await import('../../../core/lite.js');
+  assert.equal(MASTER, MASTER_LANE);
+  assert.equal(MASTER_TRACK, MASTER_LANE);
+});
+
+test('the master\'s automation (fader and devices by slot) plays in a pass over a pre-master render', async () => {
+  const L = await import('../../../core/lite.js');
+  const n = 48000;
+  const masterFx = L.masterOf({ master: { devices: [{ id: 'utility', kind: 'utility', on: true, gain: 0 }] } });
+  const util = L.unitParam(0, 'utility', 'gain');
+  const fx = {
+    ...masterFx,
+    slots: [['utility', 0]],
+    auto: [{ param: 0, points: [[0, 0.5, 0], [n, 1, 0]] }, { param: util, points: [[0, -24, 0], [n, 0, 0]] }],
+    autoAt: 12000,
+  };
+  const job = {
+    tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false }],
+    samples: [flat(n, 0.5)],
+    clips: [{ track: 0, sample: 0, start: 0, offset: 0, len: n, gain: 1, fadeIn: 0, fadeOut: 0 }],
+    master: 1, masterFx: fx, start: 12000, end: 36000,
+  };
+  const full = render(wasm, job);
+  // At 24000 (12000 into the render): the fader at 0.75, the Utility at -12 dB (the track's
+  // centre pan is -3 dB).
+  const want = 0.5 * Math.SQRT1_2 * 0.75 * 10 ** (-12 / 20);
+  assert.ok(Math.abs(full.left[12000] - want) < 0.01, `automated: ${full.left[12000]} vs ${want}`);
+  const pre = render(wasm, { ...job, masterFx: masterOff(fx), master: 1 });
+  assert.ok(Math.abs(pre.left[12000] - 0.5 * Math.SQRT1_2) < 1e-4, `none before the master: ${pre.left[12000]}`);
+  const out = masterPass(wasm, pre, fx, 1);
+  for (const i of [100, 6000, 12000, 23000]) assert.ok(Math.abs(full.left[i] - out.left[i]) < 0.01, `frame ${i}: ${full.left[i]} vs ${out.left[i]}`);
+  // Cut where the render starts: the value there, then the rest.
+  assert.deepEqual(masterAutoAt({ auto: [{ param: 0, points: [[0, 0, 0], [100, 1, 0], [300, 0, 0.5]] }] }, 50), [{ param: 0, points: [[0, 0.5, 0], [50, 1, 0], [250, 0, 0.5]] }]);
+  assert.deepEqual(masterAutoAt({ auto: [{ param: 0, points: [[0, 0.2, 0]] }] }, 50), [{ param: 0, points: [[0, 0.2, 0]] }]);
 });
 
 test('the export plays a Drum Rack and a Sampler from their samples', async () => {

@@ -1091,6 +1091,7 @@ fn process_never_allocates_or_frees() {
                     track: 2,
                     scene,
                     slot: Some(Box::new(SlotEntry {
+                        env: None,
                         clip,
                         info: SlotInfo {
                             follow: Follow {
@@ -1152,11 +1153,39 @@ fn process_never_allocates_or_frees() {
             // The playing slot edited (it takes over at its next loop) and one emptied.
             let mut audio = Clip::whole(round, 0, sample.clone());
             audio.len = 1000;
+            // With clip envelopes (volume, pan, the fader, a send and device parameters), linked
+            // and unlinked: read each block while they play.
+            use ripple_engine::params::DeviceParam;
+            use ripple_engine::session::SlotEnv;
             for scene in [0usize, 1] {
+                let env = |pts: &[(u64, f32)]| Envelope::new(pts.to_vec());
+                let slot_env = SlotEnv::new(
+                    if scene == 0 { 0 } else { 3000 },
+                    Some(env(&[(0, 0.2), (1200, 1.0)])),
+                    Some(env(&[(0, -1.0), (2000, 1.0)])),
+                    vec![
+                        (Param::Gain, env(&[(0, 0.5), (2400, 1.2)])),
+                        (Param::Send(0), env(&[(0, 0.0), (900, 0.8)])),
+                        (
+                            Param::Device(DeviceParam::EqLow),
+                            env(&[(0, -6.0), (1800, 6.0)]),
+                        ),
+                        (
+                            Param::Device(DeviceParam::SatDrive),
+                            env(&[(0, 0.0), (1800, 12.0)]),
+                        ),
+                        // A free-chain device's parameter (track 2's utility, slot 0).
+                        (
+                            Param::Unit { slot: 0, index: 1 },
+                            env(&[(0, -12.0), (1500, 0.0)]),
+                        ),
+                    ],
+                );
                 ctl.send(Command::SetSlot {
                     track: 2,
                     scene,
                     slot: Some(Box::new(SlotEntry {
+                        env: Some(Arc::new(slot_env)),
                         clip: SessionClip {
                             audio: Some(audio.clone()),
                             midi: None,
@@ -1203,6 +1232,28 @@ fn process_never_allocates_or_frees() {
             .unwrap();
             ctl.send(Command::SetMasterGain(0.5 + (round % 4) as f32 * 0.25))
                 .unwrap();
+            // The master's automation: its fader and its free chain's devices (by slot) come
+            // and go; ones it hasn't (pan, a fixed device's) are refused.
+            use ripple_engine::params::DeviceParam;
+            for param in [
+                Param::Gain,
+                Param::Unit { slot: 0, index: 1 },
+                Param::Unit { slot: 1, index: 2 },
+                Param::Device(DeviceParam::EqMid),
+                Param::Pan,
+            ] {
+                let envelope = (round % 30 != 0).then(|| {
+                    Arc::new(Envelope::new(vec![
+                        (round as u64 * 512, 0.4),
+                        (round as u64 * 512 + 20_000, 0.9),
+                    ]))
+                });
+                let _ = ctl.send(Command::SetAutomation {
+                    track: ripple_engine::MASTER_TRACK,
+                    param,
+                    envelope,
+                });
+            }
             if round % 60 == 0 {
                 ctl.send(Command::ResetLoudness).unwrap();
             }
@@ -1368,6 +1419,20 @@ fn process_never_allocates_or_frees() {
             ctl.send(Command::SetDeviceOrder {
                 track: 6,
                 order: Order::new(&[4]),
+            })
+            .unwrap();
+            // Track 2 (session slots with clip envelopes on it) runs a free chain too, some of
+            // the time.
+            let d = (k % 3 != 2).then(|| ctl.device(5, true, &util).unwrap());
+            ctl.send(Command::SetDevice {
+                track: 2,
+                slot: 0,
+                device: d,
+            })
+            .unwrap();
+            ctl.send(Command::SetDeviceOrder {
+                track: 2,
+                order: Order::new(&[0]),
             })
             .unwrap();
             ctl.send(Command::SetAutomation {

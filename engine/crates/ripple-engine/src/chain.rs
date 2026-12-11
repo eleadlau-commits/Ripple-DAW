@@ -761,8 +761,28 @@ impl FreeChain {
     /// values with the moved ones in their place, when they changed. Macros mapped to plug-in
     /// parameters set them on `inserts`.
     pub fn drive(&mut self, end: u64, inserts: &mut [Option<Box<dyn Plugin>>]) {
+        self.drive_over(end, inserts, &[]);
+    }
+
+    /// Settings must be worked out again at the next block, from the set values (a session
+    /// clip's envelopes started or stopped moving them).
+    pub fn touch(&mut self) {
+        self.dirty = true;
+    }
+
+    /// [`FreeChain::drive`], with `extra` values (slot, float index, value) over the
+    /// automation's: a playing session clip's envelopes. They feed a rack's macros as
+    /// automation does. While there are any, every device is worked out again; call
+    /// [`FreeChain::touch`] each block they play and once when they stop.
+    pub fn drive_over(
+        &mut self,
+        end: u64,
+        inserts: &mut [Option<Box<dyn Plugin>>],
+        extra: &[(u16, u16, f32)],
+    ) {
+        let over_all = !extra.is_empty();
         for inst in self.pool.iter_mut().flatten() {
-            if inst.driven {
+            if inst.driven || over_all {
                 inst.over = [f32::NAN; FLOATS];
             }
         }
@@ -775,6 +795,18 @@ impl FreeChain {
                     .and_then(|s| s.as_deref_mut()),
             ) {
                 inst.over[a.index as usize] = v;
+            }
+        }
+        // The clip's envelopes win over the track's automation.
+        for &(slot, index, v) in extra {
+            if let Some(inst) = self
+                .pool
+                .get_mut(slot as usize)
+                .and_then(|s| s.as_deref_mut())
+            {
+                if (index as usize) < FLOATS {
+                    inst.over[index as usize] = v;
+                }
             }
         }
         if self.macros {
@@ -812,11 +844,11 @@ impl FreeChain {
         }
         let all = std::mem::take(&mut self.dirty);
         for inst in self.pool.iter_mut().flatten() {
-            if !inst.driven && !all {
+            if !inst.driven && !all && !over_all {
                 continue;
             }
             let mut next = inst.base;
-            if inst.driven {
+            if inst.driven || over_all {
                 for (n, o) in next.iter_mut().zip(inst.over.iter()) {
                     if !o.is_nan() {
                         *n = *o;

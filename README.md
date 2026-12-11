@@ -129,6 +129,19 @@ pass is thinned and is one undo step, and no track needs to be armed. Out of rec
 an automated control overrides its automation (the lane greys) until Re-enable Automation (↺,
 Alt+Shift+A). A plug-in's own window follows its automation. The palette also has Simplify
 Envelope and Clear All Automation.
+Next to the arm, **Touch / Latch** picks the write mode: Latch keeps writing the last value after
+you let go, until playback stops or the loop comes round. Return tracks' faders, pans, sends and
+devices, and the master's fader and devices, are automated the same way, each device by
+instance (`dev:<id>:<field>`; the master is lane `MASTER_LANE`, the engine's `MASTER_TRACK`, and
+its automation saved before device chains moves to the first device of each kind). They are
+written with the arm and play back, exports too; they have no timeline lane yet. A session
+slot's envelopes move its track's devices by instance as well. **Shapes:**
+select a time range and run Insert shape (Ramp up, Ramp down, Sine, Triangle, Square, Sawtooth,
+ADSR) from the palette: it replaces the shown envelope over the range on each selected track.
+**Draw Mode** (B): drag across a lane to draw a step per grid cell. Moving clips takes the
+automation under them along (Live's Lock Envelopes off); the palette's Lock Envelopes keeps it in
+place. Clip envelopes can be **Unlinked** in the clip view (Alt+E): they then loop on a length of
+their own, in beats, across the clip.
 
 **Loop recording and comping:** loop a range (Ctrl+L or drag the brace) and record over it.
 Each pass becomes a take, and the takes show as lanes under the track, as in Ableton 12. The last
@@ -170,6 +183,13 @@ lane, a scene) keeps the playhead on its beat; while recording, tempo edits are 
 On an armed track an empty slot's ● records into it (audio, or MIDI on an instrument track)
 from the next quantisation line; press it again and it ends on a line a whole number of lines
 later, then loops. **Session Record** does it for every armed track in the selected scene.
+Slots have **clip envelopes** (Envelopes in the clip properties, or Alt+E): volume and pan of an
+audio clip, device parameters, volume, pan and sends of a MIDI clip, looping with the clip or
+unlinked on a length of their own. MIDI slots take a **groove** from the pool. **Capture MIDI**
+(Ctrl+Shift+C) in Session View puts what you played into the armed track's selected slot (or the
+next empty one) and launches it. With the Automation Arm on, Session Record writes the controls
+you move into the playing clips as clip envelopes, and recording the Session into the
+Arrangement (Shift+F9) writes them as the tracks' automation.
 Shift+F9 (or **● Arrangement**) records the session into the arrangement: what plays is written
 as clips at its places. Exports render the arrangement. The M0 engine
 check page is `app/web/engine-check.html`.

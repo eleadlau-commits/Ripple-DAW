@@ -4,9 +4,14 @@
 // its recording, so they stay with the sound when it is trimmed or moved; a MIDI clip's on its
 // beats. Click to add a point, drag one, double-click one to delete it; Delete clears the
 // envelope; Esc closes.
+//
+// Session slots have them too (id 'slot:<lane>:<scene id>'): they loop with the slot's clip.
+// Linked/Unlinked, as Live's: an unlinked envelope loops on its own length (in beats) from the
+// clip's start, whatever the clip's loop; the editor shows its loop and greys the repeats.
 
 import * as L from '../../../core/lite.js';
 import * as A from '../../../core/arrange.js';
+import * as M from '../../../core/model.js';
 
 const PAD = 10;
 const HIT = 7;
@@ -37,13 +42,35 @@ export function envText(key, v) {
   return L.autoText(key, v);
 }
 
-// The envelopes a clip offers: [[key, name]].
+// The envelopes a clip offers: [[key, name]]. A session slot's audio clip offers its track's
+// devices and sends too (the engine plays them while it plays).
 export function envKeys(c, track) {
-  if (!c.midi) return [['gain', 'Clip volume'], ['pan', 'Clip pan']];
   // Each device's parameters, by instance (dev:<id>:<field>).
   const dev = L.flatDevices(track?.devices || []).flatMap((d) => L.kindParams(d.kind).map((p) => L.devKey(d.id, p.field)).map((k) => [k, L.autoName(track, k)]));
-  const plugs = (track?.plugins || []).flatMap((p) => Object.entries(p.names || {}).map(([id, name]) => [L.plugKey(p.slot, Number(id)), `${p.name}: ${name}`]));
-  return [...dev, ...plugs, ['gain', 'Track volume'], ['pan', 'Track pan']];
+  if (!c.midi) return [['gain', 'Clip volume'], ['pan', 'Clip pan'], ...(c.slot ? dev : [])];
+  const plugs = c.slot ? [] : (track?.plugins || []).flatMap((p) => Object.entries(p.names || {}).map(([id, name]) => [L.plugKey(p.slot, Number(id)), `${p.name}: ${name}`]));
+  const sends = c.slot ? L.AUTOMATABLE.filter((a) => a.send != null && a.send < (track?.sends?.length ?? 2)).map((a) => [a.key, a.name]) : [];
+  return [...dev, ...plugs, ['gain', 'Track volume'], ['pan', 'Track pan'], ...sends];
+}
+
+// A session slot as the editor sees a clip: its loop from 0 (seconds at the song's tempo),
+// its notes in seconds, `span` the envelope's units across it (beats for MIDI, the recording's
+// seconds for audio).
+export function slotAsClip(slot, id, lane, tempo) {
+  const beat = 60 / tempo.bpm;
+  const len = slot.loop * beat;
+  const base = { id, lane, at: 0, len, name: slot.name, slot: true, envelopes: slot.envelopes || {}, envLoop: slot.envLoop || null };
+  if (slot.kind === 'midi') return { ...base, midi: true, notes: slot.notes.map((n) => ({ ...n, t: n.t * beat, d: n.d * beat })), span: [0, slot.loop] };
+  const f = slot.warp?.on ? slot.warp.bpm / tempo.bpm : 1;
+  return { ...base, media: slot.media, offset: slot.offset, raw: slot.seconds, map: [], span: [slot.offset, slot.offset + len / f], stretch: f };
+}
+
+// An unlinked envelope's loop in the envelope's own units (beats for MIDI, the recording's
+// seconds for audio), or null when linked.
+export function envLoopUnits(c, tempo) {
+  if (!(c.envLoop > 0)) return null;
+  if (c.midi) return c.envLoop;
+  return (c.envLoop * 60) / tempo.bpm / (c.stretch || 1);
 }
 
 export function createClipEnv({ root, song, change, ui, onClose }) {
@@ -56,14 +83,63 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
   const hint = el('small', 'dev-note', 'Click to add a point, drag to move, double-click to delete');
   const close = el('button', 'ghost small', 'Close');
   close.title = 'Back to the devices (Esc)';
-  bar.append(el('b', null, 'Envelopes'), name, keySel, clear, hint, close);
+  const linkSel = el('select', 'roll-select env-link');
+  linkSel.title = 'Linked: the envelopes loop with the clip. Unlinked: they loop on a length of their own';
+  linkSel.innerHTML = '<option value="linked">Linked</option><option value="unlinked">Unlinked</option>';
+  const loopIn = el('input', 'env-loop');
+  Object.assign(loopIn, { type: 'number', min: 0.25, max: 1024, step: 0.25, title: 'The unlinked envelopes\' length, in beats' });
+  const loopLabel = el('label', 'pp-field', null);
+  loopLabel.append(loopIn, ' beats');
+  bar.append(el('b', null, 'Envelopes'), name, keySel, linkSel, loopLabel, clear, hint, close);
   const body = el('div', 'roll-body');
   const canvas = el('canvas', 'roll-canvas');
   body.append(canvas);
   root.append(bar, body);
 
   const st = { id: null, key: 'gain', drag: null, points: null, hot: null };
-  const clip = () => song.clips().find((c) => c.id === st.id) || null;
+  // A slot's id: 'slot:<lane>:<scene id>'.
+  const slotRef = (id) => { const m = /^slot:(\d+):(.+)$/.exec(id || ''); return m ? { lane: Number(m[1]), scene: m[2] } : null; };
+  const clip = () => {
+    const ref = slotRef(st.id);
+    if (!ref) return song.clips().find((c) => c.id === st.id) || null;
+    const x = song.room && L.sessionSlot(song.room, ref.lane, ref.scene);
+    return x ? slotAsClip(x, st.id, ref.lane, song.tempo()) : null;
+  };
+  // Writes a change to the clip's envelopes or loop as one undo step.
+  const setEnv = (label, key, list) => {
+    const ref = slotRef(st.id);
+    if (!ref) return change(label, (w) => A.setClipEnvelope(w, st.id, key, list));
+    return change(label, (w, r) => {
+      const x = L.sessionSlot(M.roomOf(w, r), ref.lane, ref.scene);
+      const envelopes = { ...(x?.envelopes || {}) };
+      if (list?.length) envelopes[key] = list; else delete envelopes[key];
+      return L.updateSlot(w, r, ref.lane, ref.scene, { envelopes });
+    });
+  };
+  const setLoop = (beats) => {
+    const ref = slotRef(st.id);
+    if (!ref) return change(beats ? 'Unlinked envelopes' : 'Linked envelopes', (w) => A.setClipEnvLoop(w, st.id, beats || 0));
+    return change(beats ? 'Unlinked envelopes' : 'Linked envelopes', (w, r) => L.updateSlot(w, r, ref.lane, ref.scene, { envLoop: beats || 0 }));
+  };
+  linkSel.onchange = () => {
+    const c = clip();
+    if (!c) return;
+    const unlinked = linkSel.value === 'unlinked';
+    // Unlinked starts at the clip's own length (a slot's loop, or the clip in beats).
+    const beats = unlinked ? Math.max(0.25, Math.round((c.slot && c.midi ? c.span[1] : c.len / (60 / song.tempo().bpm)) * 4) / 4) : 0;
+    if (!Object.keys(c.envelopes || {}).length && unlinked) { toastless(); return; }
+    setLoop(beats);
+  };
+  loopIn.onchange = () => { const v = Number(loopIn.value); if (v > 0) setLoop(v); else showLink(); };
+  loopIn.addEventListener('keydown', (e) => e.stopPropagation());
+  // Unlinked is kept only with an envelope (core/lite.js): until then the menu says linked.
+  function toastless() { linkSel.value = 'linked'; hint.textContent = 'Draw an envelope first, then unlink it'; }
+  function showLink() {
+    const c = clip();
+    linkSel.value = c?.envLoop ? 'unlinked' : 'linked';
+    loopLabel.hidden = !c?.envLoop;
+    if (c?.envLoop) loopIn.value = String(c.envLoop);
+  }
   const track = (c) => song.tracks()[c.lane];
   const saved = (c) => c?.envelopes?.[st.key] || [];
   const pts = () => st.points || saved(clip());
@@ -77,6 +153,7 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
     keySel.replaceChildren(...keys.map(([k, n]) => { const o = el('option', null, `${n}${c.envelopes?.[k]?.length ? ' •' : ''}`); o.value = k; return o; }));
     keySel.value = st.key;
     name.textContent = c.name;
+    showLink();
     resize();
   }
   keySel.onchange = () => { st.key = keySel.value; st.points = null; draw(); };
@@ -84,7 +161,7 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
   close.onclick = () => onClose();
   function clearEnv() {
     if (!saved(clip()).length) return;
-    change('Clear clip envelope', (w) => A.setClipEnvelope(w, st.id, st.key, []));
+    setEnv('Clear clip envelope', st.key, []);
   }
 
   function size() { return { W: canvas.width / devicePixelRatio, H: canvas.height / devicePixelRatio }; }
@@ -97,10 +174,23 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
     canvas.style.height = `${r.height}px`;
     draw();
   }
-  // Point ↔ canvas: x across the clip's length on the time scale, y the value.
-  const xOf = (c, x) => { const { W } = size(); return PAD + ((A.envSeconds(c, x, song.tempo()) - c.at) / c.len) * (W - 2 * PAD); };
+  // Point ↔ canvas: x across the clip's length on the time scale, y the value. A slot's
+  // envelope units run straight across its loop.
+  const xOf = (c, x) => {
+    const { W } = size();
+    if (c.span) return PAD + ((x - c.span[0]) / (c.span[1] - c.span[0])) * (W - 2 * PAD);
+    return PAD + ((A.envSeconds(c, x, song.tempo()) - c.at) / c.len) * (W - 2 * PAD);
+  };
   const yOf = (v) => { const { H } = size(); return PAD + (1 - envY(st.key, v)) * (H - 2 * PAD); };
-  const atX = (c, px) => { const { W } = size(); return A.envTime(c, c.at + ((px - PAD) / (W - 2 * PAD)) * c.len, song.tempo()); };
+  const atX = (c, px) => {
+    const { W } = size();
+    const u = (px - PAD) / (W - 2 * PAD);
+    const t = c.span ? c.span[0] + u * (c.span[1] - c.span[0]) : A.envTime(c, c.at + u * c.len, song.tempo());
+    // Unlinked: a point goes into the envelope's own loop (the repeats show it again).
+    const lu = envLoopUnits(c, song.tempo());
+    const o = c.midi ? 0 : c.span ? c.span[0] : 0;
+    return lu ? o + ((((t - o) % lu) + lu) % lu) : t;
+  };
   const atY = (py) => { const { H } = size(); return envValue(st.key, 1 - (py - PAD) / (H - 2 * PAD)); };
 
   function draw() {
@@ -145,6 +235,30 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
       g.stroke();
       g.setLineDash([]);
     } else {
+      const lu = envLoopUnits(c, song.tempo());
+      if (lu) {
+        // Unlinked: the loop's end, and its repeats across the clip, greyed.
+        const o = c.midi ? 0 : c.span ? c.span[0] : 0;
+        g.save();
+        g.strokeStyle = 'rgba(255,207,90,0.35)';
+        g.setLineDash([3, 3]);
+        for (let k = 1; k < 64; k++) {
+          const x = xOf(c, o + k * lu);
+          if (x > W - PAD) break;
+          g.beginPath(); g.moveTo(x, PAD); g.lineTo(x, H - PAD); g.stroke();
+        }
+        g.setLineDash([]);
+        const inLoop = list.filter((p) => p[0] < o + lu);
+        if (inLoop.length) {
+          g.beginPath();
+          for (let k = 1; k < 64 && xOf(c, o + k * lu) < W - PAD; k++) {
+            inLoop.forEach((p, i) => (i ? g.lineTo : g.moveTo).call(g, xOf(c, p[0] + k * lu), yOf(p[1])));
+          }
+          g.stroke();
+        }
+        g.restore();
+        g.beginPath();
+      }
       g.moveTo(PAD, yOf(list[0][1]));
       for (const p of list) g.lineTo(xOf(c, p[0]), yOf(p[1]));
       g.lineTo(W - PAD, yOf(list[list.length - 1][1]));
@@ -197,7 +311,7 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
     st.drag = null;
     const list = st.points;
     st.points = null;
-    change('Clip envelope', (w) => A.setClipEnvelope(w, st.id, st.key, list));
+    setEnv('Clip envelope', st.key, list);
   });
   canvas.addEventListener('dblclick', (e) => {
     const c = clip();
@@ -207,7 +321,7 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
     if (i < 0) return;
     const list = pts().filter((_, k) => k !== i);
     st.hot = null;
-    change('Delete envelope point', (w) => A.setClipEnvelope(w, st.id, st.key, list));
+    setEnv('Delete envelope point', st.key, list);
   });
 
   function key(e) {
@@ -220,7 +334,7 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
   return {
     open, resize, key, draw,
     close() { st.id = null; st.points = null; st.drag = null; },
-    refresh() { if (st.id && !clip()) onClose(); else if (st.id) { name.textContent = clip().name; draw(); } },
+    refresh() { if (st.id && !clip()) onClose(); else if (st.id) { name.textContent = clip().name; showLink(); draw(); } },
     get id() { return st.id; },
     get envKey() { return st.key; },
     // For checks: a point at a fraction of the clip's length and of the panel's height.

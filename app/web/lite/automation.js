@@ -61,3 +61,77 @@ export function movePoint(points, i, t, v) {
 export function moveSegment(points, i, key, dy) {
   return points.map((p, k) => (k === i || k === i + 1 ? [p[0], L.autoValue(key, L.autoY(key, p[1]) + dy), ...p.slice(2)] : p));
 }
+
+// ---- Live 12's shapes and draw mode ----
+
+// The shapes Insert Shape puts over a time selection (Live 12's envelope shapes).
+export const SHAPES = [
+  { id: 'rampUp', name: 'Ramp up' },
+  { id: 'rampDown', name: 'Ramp down' },
+  { id: 'sine', name: 'Sine' },
+  { id: 'triangle', name: 'Triangle' },
+  { id: 'square', name: 'Square' },
+  { id: 'sawUp', name: 'Sawtooth' },
+  { id: 'adsr', name: 'ADSR' },
+];
+const EPS = 0.001;
+const SINE_STEPS = 16; // points a cycle: the lane draws it smooth, the engine plays the lines
+
+// A shape's points over a..b (seconds) for an envelope of `key`, between lo and hi (0..1 of the
+// lane, bottom to top): the repeating ones (sine, triangle, square, sawtooth) once every
+// `period` seconds (whole cycles, at least one), the ramps and ADSR once across.
+export function shapePoints(kind, a, b, key, { period = b - a, lo = 0, hi = 1 } = {}) {
+  if (!(b > a)) return [];
+  const v = (y) => L.autoValue(key, lo + (hi - lo) * Math.max(0, Math.min(1, y)));
+  const len = b - a;
+  const cycles = Math.max(1, Math.round(len / Math.max(EPS, period)));
+  const cl = len / cycles;
+  const pts = [];
+  const each = (f) => { for (let k = 0; k < cycles; k++) f(a + k * cl, k === cycles - 1); };
+  switch (kind) {
+    case 'rampUp': return [[a, v(0)], [b, v(1)]];
+    case 'rampDown': return [[a, v(1)], [b, v(0)]];
+    case 'sine':
+      each((s) => { for (let i = 0; i < SINE_STEPS; i++) pts.push([s + (i / SINE_STEPS) * cl, v(0.5 + 0.5 * Math.sin((2 * Math.PI * i) / SINE_STEPS))]); });
+      pts.push([b, v(0.5)]);
+      return pts;
+    case 'triangle':
+      each((s) => { pts.push([s, v(0)], [s + cl / 2, v(1)]); });
+      pts.push([b, v(0)]);
+      return pts;
+    case 'square':
+      each((s) => { pts.push([s, v(1)], [s + cl / 2 - EPS, v(1)], [s + cl / 2, v(0)], [s + cl - EPS, v(0)]); });
+      return pts;
+    case 'sawUp':
+      each((s, last) => { pts.push([s, v(0)], [s + cl - EPS, v(1)]); if (last) pts.push([b, v(1)]); });
+      return pts;
+    case 'adsr':
+      return [[a, v(0)], [a + len * 0.1, v(1)], [a + len * 0.3, v(0.6)], [a + len * 0.8, v(0.6)], [b, v(0)]];
+    default: return [];
+  }
+}
+
+// An envelope with `shape` (points inside a..b) in place of what it had over a..b: outside it
+// is kept, and just outside each edge the old line's value, so the rest still plays as before.
+// With no old envelope, the shape's last value holds after it.
+export function insertShape(points, shape, a, b, key) {
+  if (!shape.length) return points.map((p) => [...p]);
+  // (The old edge points are written again, so painting the same place twice adds nothing.)
+  const before = points.filter((p) => p[0] < a - EPS * 1.5).map((p) => [...p]);
+  const after = points.filter((p) => p[0] > b + EPS * 1.5).map((p) => [...p]);
+  const out = [...before];
+  if (points.length && a - EPS >= 0) out.push([a - EPS, L.valueAt(points, a - EPS)]);
+  out.push(...shape.map((p) => [Math.max(a, Math.min(b, p[0])), ...p.slice(1)]));
+  if (points.length) out.push([b + EPS, L.valueAt(points, b + EPS)]);
+  out.push(...after);
+  return L.pointsOf(out, key);
+}
+
+// Draw mode (Live's pencil with the grid on): a press dragged across a lane paints steps, one
+// per grid cell under the pointer, at the pointer's value. The cell holding `t` gets value v.
+export function paintStep(points, t, grid, v, key) {
+  if (!(grid > 0)) return points;
+  const k = Math.floor(t / grid + 1e-9);
+  const a = Math.max(0, k * grid), b = (k + 1) * grid;
+  return insertShape(points, [[a, v], [b - EPS, v]], a, b, key);
+}

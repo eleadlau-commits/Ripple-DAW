@@ -31,9 +31,18 @@
 //! - **A tempo change keeps the beat** ([`Session::retime`]): every frame held here moves to
 //!   the frame of the same beat under the new tempo, as the transport does.
 //! - [`Session::view`] says what plays, from where, and what waits, for the page to show.
+//! - **Clip envelopes** ([`SlotEnv`], Live's clip envelopes on session clips): a slot can carry
+//!   envelopes for its track's parameters and, an audio clip, its own volume and pan. While its
+//!   clip plays they loop with it (each time round its loop starts them again), or on their own
+//!   length from the launch (unlinked). [`Session::envelopes`] says where they are each block;
+//!   the engine puts their values in place of the track's (as automation, read where the block
+//!   ends).
+
+use std::sync::Arc;
 
 use crate::clock::{self, Quant, Rng, Target, Timeline};
-use crate::{Clip, MidiClip, NoteEvent};
+use crate::params::DeviceParam;
+use crate::{Clip, Envelope, MidiClip, NoteEvent, Param};
 
 /// Frames here are the timeline's moved this far on, so a loop's start can sit before the
 /// song's (after a jump back) without going below zero. Only differences of frames matter.
@@ -71,6 +80,111 @@ pub struct SlotInfo {
 pub struct SlotEntry {
     pub clip: SessionClip,
     pub info: SlotInfo,
+    /// Its clip envelopes, if it has any (made on the control side, handed back with it).
+    pub env: Option<Arc<SlotEnv>>,
+}
+
+/// At most this many track parameters a slot's envelopes move (more are left out when made).
+pub const SLOT_ENV_PARAMS: usize = 16;
+
+/// A slot's clip envelopes: points at frames from where they start (the clip's loop each time
+/// round, or their own loop).
+#[derive(Debug, Default)]
+pub struct SlotEnv {
+    /// Unlinked: they loop every `len` frames from the clip's launch. 0: with the clip's loop.
+    pub len: u64,
+    /// An audio clip's own volume (linear, times its gain) and pan (balance, -1..1).
+    pub clip_gain: Option<Envelope>,
+    pub clip_pan: Option<Envelope>,
+    /// Track parameters (fader, pan, sends, devices), in place of their values while it plays.
+    pub params: Vec<(Param, Envelope)>,
+}
+
+impl SlotEnv {
+    /// Envelopes for `params` (at most [`SLOT_ENV_PARAMS`]; the same parameter twice keeps the
+    /// first) and the clip's own volume and pan, looping every `len` frames (0: with the clip).
+    pub fn new(
+        len: u64,
+        clip_gain: Option<Envelope>,
+        clip_pan: Option<Envelope>,
+        mut params: Vec<(Param, Envelope)>,
+    ) -> Self {
+        let mut seen: Vec<Param> = Vec::with_capacity(params.len());
+        params.retain(|(p, e)| {
+            let keep = !e.points().is_empty() && !seen.contains(p) && seen.len() < SLOT_ENV_PARAMS;
+            if keep {
+                seen.push(*p);
+            }
+            keep
+        });
+        let some = |e: Option<Envelope>| e.filter(|e| !e.points().is_empty());
+        Self {
+            len,
+            clip_gain: some(clip_gain),
+            clip_pan: some(clip_pan),
+            params,
+        }
+    }
+
+    /// Whether it moves nothing.
+    pub fn is_empty(&self) -> bool {
+        self.clip_gain.is_none() && self.clip_pan.is_none() && self.params.is_empty()
+    }
+
+    /// Its value for `param` at `pos` frames into its loop, if it moves it.
+    pub fn value(&self, param: Param, pos: u64) -> Option<f32> {
+        self.params
+            .iter()
+            .find(|(p, _)| *p == param)
+            .and_then(|(_, e)| e.at(pos))
+    }
+
+    /// The clip's own gain and balance at `pos` (1 and 0 where it has none).
+    pub fn clip_at(&self, pos: u64) -> (f32, f32) {
+        let g = self
+            .clip_gain
+            .as_ref()
+            .and_then(|e| e.at(pos))
+            .unwrap_or(1.0);
+        let p = self
+            .clip_pan
+            .as_ref()
+            .and_then(|e| e.at(pos))
+            .unwrap_or(0.0);
+        (g.max(0.0), p.clamp(-1.0, 1.0))
+    }
+
+    /// Whether it moves any device's parameter (a built-in one's, or one in the free chain).
+    pub fn moves_devices(&self) -> bool {
+        self.params
+            .iter()
+            .any(|(p, _)| matches!(p, Param::Device(_) | Param::Unit { .. }))
+    }
+
+    /// The device parameters it moves and their values at `pos`: the fixed devices' into
+    /// `fixed`, the free chain's (slot, float index, value) into `units`; how many of each.
+    pub fn devices_at(
+        &self,
+        pos: u64,
+        fixed: &mut [(DeviceParam, f32); SLOT_ENV_PARAMS],
+        units: &mut [(u16, u16, f32); SLOT_ENV_PARAMS],
+    ) -> (usize, usize) {
+        let (mut f, mut u) = (0, 0);
+        for (p, e) in &self.params {
+            match (p, e.at(pos)) {
+                (Param::Device(d), Some(v)) => {
+                    fixed[f] = (*d, v);
+                    f += 1;
+                }
+                (Param::Unit { slot, index }, Some(v)) => {
+                    units[u] = (*slot, *index, v);
+                    u += 1;
+                }
+                _ => {}
+            }
+        }
+        (f, u)
+    }
 }
 
 /// A clip as the session holds it: one sent with its launch, a slot of the table, or a slot's
@@ -632,6 +746,37 @@ impl Session {
             follow: false,
             made: None,
         });
+    }
+
+    /// The playing slot's clip envelopes, and how far into their loop they are at timeline
+    /// frame `at` (round their own loop when unlinked, else round the clip's). None while it
+    /// plays the arrangement, plays a clip without them, or before its clip starts.
+    pub fn envelopes(&self, at: u64, tl: &Timeline) -> Option<(&SlotEnv, u64)> {
+        if !self.active {
+            return None;
+        }
+        let (env, clip, info) = match &self.playing.as_ref()?.held {
+            Held::Slot(i) => {
+                let s = self.slots.get(*i as usize)?.as_deref()?;
+                (s.env.as_deref()?, &s.clip, s.info)
+            }
+            Held::Retired(e) => (e.env.as_deref()?, &e.clip, e.info),
+            Held::Own(_) => return None,
+        };
+        let p = at + V;
+        if p < self.start {
+            return None;
+        }
+        let pos = if env.len > 0 {
+            let b = loop_base(self.base, env.len, p);
+            (p - b) % env.len
+        } else {
+            let (s, _) = iterations(clip.len, &info, self.base, p, p + 1, tl)
+                .filter(|&(s, _)| s <= p)
+                .last()?;
+            p - s
+        };
+        Some((env, pos))
     }
 
     /// What it does with the playhead at timeline frame `pos`, for the page.

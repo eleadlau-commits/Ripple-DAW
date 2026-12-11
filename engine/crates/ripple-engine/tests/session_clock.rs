@@ -56,6 +56,7 @@ fn slot(c: &mut Controller, track: usize, scene: usize, level: f32, beats: f64, 
         track,
         scene,
         slot: Some(Box::new(SlotEntry {
+            env: None,
             clip: SessionClip {
                 audio: Some(audio),
                 midi: None,
@@ -339,6 +340,7 @@ fn a_tempo_change_that_keeps_the_beat_does_not_click() {
                 track: 0,
                 scene: 0,
                 slot: Some(Box::new(SlotEntry {
+                    env: None,
                     clip: SessionClip {
                         audio: Some(audio),
                         midi: None,
@@ -577,6 +579,7 @@ fn a_session_note_made_at_the_old_tempo_ends_on_its_beat_not_never() {
         track: 0,
         scene: 0,
         slot: Some(Box::new(SlotEntry {
+            env: None,
             clip: SessionClip {
                 audio: None,
                 midi: Some(midi),

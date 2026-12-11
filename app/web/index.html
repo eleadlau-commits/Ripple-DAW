@@ -18,6 +18,7 @@
     <button id="metro" data-map="transport:metronome" class="icon" title="Metronome (C)">♩</button>
     <button id="countin" class="ghost small" title="Count-in before recording (Shift+C)">No count-in</button>
     <button id="auto-arm" class="icon auto-arm" title="Automation Arm (Alt+A): while recording, moving a control writes its automation">A</button>
+    <label class="quant" title="Automation write mode: Touch writes while you hold a control, then returns to the envelope; Latch keeps writing the last value until playback stops"><select id="auto-mode"><option value="touch">Touch</option><option value="latch">Latch</option></select></label>
     <button id="reenable" class="icon reenable" title="Re-enable Automation (Alt+Shift+A): play the envelopes you overrode by hand again" disabled>↺</button>
     <button id="overdub" class="icon small-icon" title="MIDI Arrangement Overdub: recording over a MIDI clip adds its notes to it">+</button>
     <button id="capture" class="icon" title="Capture MIDI: what you just played becomes a clip (Ctrl+Shift+C)">⤓</button>

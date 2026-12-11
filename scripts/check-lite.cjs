@@ -8,6 +8,12 @@ const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 
 const url = process.argv[2] || 'http://localhost:8765/app/web/';
+// An envelope's value at t (core/lite.js valueAt, straight segments), for checks run in Node.
+const ripple_value = (pts, t) => {
+  if (t <= pts[0][0]) return pts[0][1];
+  for (let i = 1; i < pts.length; i++) if (t <= pts[i][0]) { const [ta, va] = pts[i - 1], [tb, vb] = pts[i]; return tb > ta ? va + ((vb - va) * (t - ta)) / (tb - ta) : vb; }
+  return pts.at(-1)[1];
+};
 const shot = process.argv[3];
 
 (async () => {
@@ -1865,6 +1871,179 @@ const shot = process.argv[3];
       assert.ok(Math.max(0, ...edit.long) < 200, `no long task over 200 ms: ${JSON.stringify(edit)}`);
       assert.equal(edit.renders, 8, 'each clip plays its new render');
       await tctx.close();
+    }
+
+    // Session clips at parity and automation round two (M17), in a page of their own: a slot's
+    // clip volume envelope is heard on each time round its loop; Capture MIDI goes into the
+    // selected slot; Session to Arrangement with the Automation Arm writes an envelope; a return
+    // fader is automated and plays back; Latch holds the last value; a sine shape is inserted.
+    {
+      const sctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+      const q = await sctx.newPage();
+      q.on('pageerror', (e) => errors.push(`session: ${e.message}`));
+      q.on('console', (x) => { if (x.type() === 'error' && !/GL Driver/.test(x.text())) errors.push(`session: ${x.text()}`); });
+      await q.addInitScript(() => {
+        const access = { inputs: new Map(), outputs: new Map(), onstatechange: null };
+        Object.defineProperty(navigator, 'requestMIDIAccess', { value: async () => access, configurable: true });
+      });
+      await q.goto(`${url}?demo`);
+      await q.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
+
+      // A slot from the Pad (a held sound), two beats long, silent for the first half of its
+      // loop by its clip volume envelope: heard only in the second half, each time round.
+      const slotInfo = await q.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        const c = ripple.song.clips().find((k) => k.name === 'Pad');
+        const scene = L.sessionOf(ripple.song.room).scenes[0].id;
+        await ripple.song.change('Slot', (w, r) => {
+          L.clipToSlot(w, r, c.id, c.lane, scene);
+          const x = L.sessionSlot(ripple.song.room, c.lane, scene) || L.sessionOf(w.rooms.find((y) => y.id === r)).slots[c.lane][scene];
+          const half = (60 / ripple.song.tempo().bpm) * (x.warp.on ? ripple.song.tempo().bpm / x.warp.bpm : 1);
+          L.updateSlot(w, r, c.lane, scene, { loop: 2, envelopes: { gain: [[x.offset, 0], [x.offset + half - 0.01, 0], [x.offset + half, 1]] } });
+        });
+        return { lane: c.lane, scene };
+      });
+      await q.keyboard.press('Tab');
+      await q.waitForSelector('#session:not([hidden]) .slot');
+      await q.click(`.slot[data-lane="${slotInfo.lane}"][data-scene="${slotInfo.scene}"]`);
+      await q.waitForSelector('#session .ses-props [data-k=env]');
+      assert.match(await q.textContent('#session .ses-props [data-k=env]'), /Envelopes · 1/);
+      await q.evaluate(({ lane, scene }) => ripple.session.launchSlotOf(lane, scene), slotInfo);
+      await q.waitForFunction((l) => ripple.session.state.get(l)?.playing, slotInfo.lane, { timeout: 5000 });
+      const halves = await q.evaluate(async (lane) => {
+        const { phaseOfPlaying } = await import('/app/web/lite/session.js');
+        const quiet = [], loud = [];
+        const t0 = performance.now();
+        while (performance.now() - t0 < 3200) {
+          await new Promise((r) => setTimeout(r, 25));
+          const p = ripple.session.state.get(lane)?.playing;
+          const ph = p && phaseOfPlaying(p, ripple.engine.position());
+          const peak = ripple.engine.status.peaks[lane];
+          if (ph == null) continue;
+          if (ph > 0.15 && ph < 0.42) quiet.push(peak);
+          if (ph > 0.65 && ph < 0.92) loud.push(peak);
+        }
+        const mid = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)] ?? 0; };
+        return { quiet: mid(quiet), loud: mid(loud), n: [quiet.length, loud.length] };
+      }, slotInfo.lane);
+      assert.ok(halves.n[0] > 5 && halves.n[1] > 5, `heard both halves several times (${JSON.stringify(halves)})`);
+      assert.ok(halves.loud > 0.01 && halves.quiet < halves.loud * 0.3, `the envelope is heard on its loop (${JSON.stringify(halves)})`);
+
+      // Session to Arrangement with the Automation Arm: a move while it records writes the
+      // track's automation (S3).
+      await q.click('#auto-arm');
+      await q.evaluate(() => ripple.session.toggleArrangementRecord());
+      await q.waitForFunction(() => ripple.session.arrangementRecording && ripple.ui.playing);
+      await q.waitForTimeout(300);
+      for (let i = 0; i < 10; i++) {
+        await q.evaluate(([lane, i]) => ripple.autorec.move(lane, 'pan', -0.8 + i * 0.15, { held: true }), [slotInfo.lane, i]);
+        await q.waitForTimeout(40);
+      }
+      await q.evaluate((lane) => ripple.autorec.end(lane, 'pan'), slotInfo.lane);
+      await q.waitForFunction((lane) => ripple.song.tracks()[lane].automation.pan?.length >= 2, slotInfo.lane, { timeout: 3000 });
+      assert.equal(await q.evaluate(() => ripple.song.undos.at(-1).label), 'Record automation');
+      await q.evaluate(() => ripple.session.toggleArrangementRecord());
+      await q.waitForFunction(() => !ripple.session.arrangementRecording);
+      await q.waitForFunction(() => ripple.song.undos.some((u) => u.label === 'Record Session into Arrangement'), null, { timeout: 5000 });
+
+      // Capture MIDI in Session View: into the selected slot of the armed instrument track, and
+      // it launches.
+      await q.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Instrument', (w, r) => L.setTrack(w, r, 4, { instrument: L.synthOf(null) }));
+      });
+      await q.waitForSelector('.ses-head:not(.scenes) >> nth=4');
+      await q.click(`.slot[data-lane="4"][data-scene="${slotInfo.scene}"]`);
+      await q.evaluate(() => { ripple.ui.lane = 4; return ripple.ui.armed.has(4) ? null : ripple.commands.run('arm'); });
+      await q.waitForFunction(() => ripple.ui.armed.has(4));
+      await q.keyboard.press('Control+Shift+K');
+      for (const k of 'ASDF') { await q.keyboard.down(k); await q.waitForTimeout(120); await q.keyboard.up(k); await q.waitForTimeout(120); }
+      await q.evaluate(() => ripple.commands.run('capture-midi'));
+      await q.waitForFunction((scene) => ripple.song.room.session.slots[4]?.[scene]?.notes?.length === 4, slotInfo.scene, { timeout: 4000 });
+      await q.waitForFunction(() => ripple.session.state.get(4)?.playing || ripple.session.state.get(4)?.queued, null, { timeout: 4000 });
+      await q.keyboard.press('Control+Shift+K');
+      if (await q.evaluate(() => ripple.ui.playing)) await q.keyboard.press('Space');
+      await q.waitForFunction(() => !ripple.ui.playing);
+      await q.evaluate(() => ripple.session.backToArrangement());
+      await q.keyboard.press('Tab');
+      await q.waitForFunction(() => !ripple.session.open);
+
+      // A return fader (Return A) moved while recording with the arm: written (one step), kept
+      // in the song, and sent to the engine to play back (A1).
+      const RET = await q.evaluate(() => ripple.L.RETURN_LANE);
+      await q.keyboard.press('Home');
+      await q.evaluate(() => ripple.commands.run('record'));
+      await q.waitForFunction(() => ripple.ui.recording && ripple.ui.playing && !(ripple.engine.status.counting > 0) && ripple.engine.position() > 4800, null, { timeout: 8000 });
+      const undosR = await q.evaluate(() => ripple.song.undos.length);
+      for (let i = 0; i < 10; i++) {
+        await q.evaluate(([t, i]) => ripple.autorec.knobHook.move(t, 0.3 + i * 0.07), [`track:${RET}:gain`, i]);
+        await q.waitForTimeout(40);
+      }
+      assert.ok(await q.evaluate((t) => ripple.autorec.knobHook.end(t), `track:${RET}:gain`), 'the move was written');
+      await q.waitForFunction(() => ripple.song.returns()[0].automation.gain?.length >= 2, null, { timeout: 3000 });
+      assert.equal(await q.evaluate(() => ripple.song.undos.length), undosR + 1, 'one undo step');
+      assert.ok(await q.evaluate(() => ripple.song.room.returns[0].automation.gain.length >= 2), 'saved with the return');
+      await q.waitForFunction((k) => ripple.song.autoPlaced.has(k), `${RET}:0`, { timeout: 3000 });
+      await q.keyboard.press('Space');
+      await q.waitForFunction(() => !ripple.ui.playing && !ripple.ui.recording);
+      const job = await q.evaluate(() => ripple.song.renderJob(0, 4));
+      assert.ok(job.automation.some((a) => a.track === RET && a.param === 0), 'exports play it back');
+
+      // Devices on the master and on a return are automated by instance (dev:<id>:<field>) and
+      // played by their engine slots, as a track's; the master's knob shows it's automated.
+      const MASTER = await q.evaluate(() => ripple.L.MASTER_LANE);
+      const devAuto = await q.evaluate(async ([RET, MASTER]) => {
+        const L = ripple.L;
+        const rd = ripple.song.returns()[0].devices.find((d) => d.kind !== 'plugin' && L.kindParams(d.kind).length);
+        const p = L.kindParams(rd.kind)[0];
+        const rkey = L.devKey(rd.id, p.field);
+        await ripple.song.change('Automate', (w, r) => {
+          L.setAutomation(w, r, MASTER, 'dev:eq:low', [[0, -6], [2, 6]]);
+          L.setAutomation(w, r, RET, rkey, [[0, p.min], [2, p.max]]);
+        });
+        await ripple.song.sync();
+        return { rkey, master: ripple.engine.unitParam(MASTER, 'eq', 'low'), ret: ripple.engine.unitParam(RET, rd.id, p.field) };
+      }, [RET, MASTER]);
+      assert.ok(devAuto.master >= 0x10000 && devAuto.ret >= 0x10000, `by slot (${JSON.stringify(devAuto)})`);
+      assert.ok(await q.evaluate(([a, b]) => ripple.song.autoPlaced.has(a) && ripple.song.autoPlaced.has(b), [`${MASTER}:${devAuto.master}`, `${RET}:${devAuto.ret}`]), 'sent to the engine');
+      const job2 = await q.evaluate(() => ripple.song.renderJob(0, 4));
+      assert.ok(job2.masterFx.auto.some((a) => a.param === devAuto.master), 'the export plays the master device');
+      assert.ok(job2.automation.some((a) => a.track === RET && a.param === devAuto.ret), 'and the return device');
+      await q.evaluate(() => ripple.commands.run('master'));
+      await q.waitForSelector('#devices .dev-track.master');
+      const knob = await q.evaluate(() => { const k = document.querySelector('#devices [data-dev="eq"][data-field="low"]'); return k && { auto: k.classList.contains('auto'), map: k.dataset.map }; });
+      assert.deepEqual(knob, { auto: true, map: `track:${MASTER}:dev:eq:low` });
+      await q.evaluate(() => ripple.commands.run('master'));
+
+      // Latch: let go, it goes on writing the last value until playback stops.
+      await q.selectOption('#auto-mode', 'latch');
+      assert.equal(await q.evaluate(() => ripple.autorec.mode), 'latch');
+      await q.keyboard.press('Home');
+      await q.evaluate(() => ripple.commands.run('record'));
+      await q.waitForFunction(() => ripple.ui.recording && ripple.ui.playing && !(ripple.engine.status.counting > 0) && ripple.engine.position() > 4800, null, { timeout: 8000 });
+      for (let i = 0; i < 6; i++) { await q.evaluate((i) => ripple.autorec.move(1, 'pan', 0.1 * i, { held: true }), i); await q.waitForTimeout(40); }
+      const letGo = await q.evaluate(() => { ripple.autorec.end(1, 'pan'); return ripple.engine.position() / 48000; });
+      await q.waitForTimeout(1200);
+      assert.ok(await q.evaluate(() => ripple.autorec.touching(1, 'pan')), 'still writing after letting go');
+      const stopAt = await q.evaluate(() => ripple.engine.position() / 48000);
+      await q.keyboard.press('Space');
+      await q.waitForFunction(() => ripple.song.tracks()[1].automation.pan?.length >= 2, null, { timeout: 3000 });
+      const latched = await q.evaluate(() => ripple.song.tracks()[1].automation.pan);
+      const lastT = latched.at(-1)[0];
+      assert.ok(lastT > letGo + 0.8 && lastT >= stopAt - 0.05, `held on past the let-go (${letGo.toFixed(2)} → ${lastT.toFixed(2)})`);
+      assert.ok(Math.abs(ripple_value(latched, (letGo + stopAt) / 2) - 0.5) < 1e-6, 'at the last value');
+      await q.selectOption('#auto-mode', 'touch');
+
+      // A sine over a time selection on track 2's volume lane (Live 12's Insert Shape).
+      await q.evaluate(() => { ripple.ui.range = { start: 1, end: 3, lanes: new Set([1]) }; ripple.ui.autoKeys.set(1, 'gain'); });
+      await q.evaluate(() => ripple.commands.run('shape-sine'));
+      await q.waitForFunction(() => (ripple.song.tracks()[1].automation.gain?.length || 0) >= 16, null, { timeout: 3000 });
+      assert.match(await q.evaluate(() => ripple.song.undos.at(-1).label), /Insert sine/);
+      const sine = await q.evaluate(() => ripple.song.tracks()[1].automation.gain);
+      const vals = sine.filter((p) => p[0] >= 1 && p[0] <= 3).map((p) => p[1]);
+      assert.ok(Math.max(...vals) > 1.5 && Math.min(...vals) < 0.01, `it swings across the lane (${Math.min(...vals)}..${Math.max(...vals)})`);
+      await q.waitForFunction(() => ripple.song.autoPlaced.has('1:0'));
+      await sctx.close();
     }
 
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),

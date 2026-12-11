@@ -1418,6 +1418,7 @@ pub fn run_engine_follow_chain(tracks: usize, block: usize, blocks: usize) -> Re
                 track: t,
                 scene,
                 slot: Some(Box::new(SlotEntry {
+                    env: None,
                     clip,
                     info: SlotInfo {
                         follow,

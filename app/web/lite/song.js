@@ -57,7 +57,7 @@ export function timingMessage(tempo) {
 // (core/arrange.js crossfaded), equal-power where it crossfades, and its clip envelopes in
 // frames from where the engine's clip starts. [{ c, start, offset, len, gain, fadeIn, fadeOut,
 // powerIn?, powerOut?, gainEnv?, panEnv? }], times in frames.
-export function engineClips(clips) {
+export function engineClips(clips, tempo = null) {
   const xf = A.crossfaded(clips);
   return clips.filter((c) => !c.midi).map((c) => {
     const e = xf.get(c.id) || c;
@@ -66,7 +66,8 @@ export function engineClips(clips) {
     Object.defineProperty(out, 'seconds', { value: [e.at, e.len] }); // where it plays (s), not sent
     if (e.powerIn) out.powerIn = true;
     if (e.powerOut) out.powerOut = true;
-    const g = A.clipEnvelopeFrames(c, 'gain', RATE, c.at - e.at), p = A.clipEnvelopeFrames(c, 'pan', RATE, c.at - e.at);
+    const loop = tempo && c.envLoop ? A.envLoopSeconds(c, tempo) : 0; // unlinked: loops on its own
+    const g = A.clipEnvelopeFrames(c, 'gain', RATE, c.at - e.at, loop), p = A.clipEnvelopeFrames(c, 'pan', RATE, c.at - e.at, loop);
     if (g) out.gainEnv = g;
     if (p) out.panEnv = p;
     return out;
@@ -181,6 +182,22 @@ export class Song {
       if (param != null) out.push({ key: k, param });
     }
     return out;
+  }
+  // What a return's or the master's automation moves: as a track's, but the master has no pan
+  // or sends.
+  ownerTargets(o) {
+    return this.autoTargets(o).filter(({ key }) => !o.master || L.isMasterKey(key));
+  }
+  // Takes off the device envelopes placed on `lane` that aren't among `targets` any more (their
+  // device, or its slot, is gone).
+  dropStaleUnits(lane, targets) {
+    const live = new Set(targets.map((x) => `${lane}:${x.param}`));
+    for (const key of [...this.autoPlaced.keys()]) {
+      const [l, param] = key.split(':').map(Number);
+      if (l !== lane || param < L.UNIT_PARAMS_AT || live.has(key)) continue;
+      this.autoPlaced.delete(key);
+      this.engine.automation(lane, param, []);
+    }
   }
   returns() { return this.room ? L.returnsOf(this.room) : []; }
   // The tracks, then the return tracks (lanes RETURN_LANE + r): everything with a device chain.
@@ -431,13 +448,17 @@ export class Song {
   // when its audio can't be read.
   // Under a tempo map it takes the tempo at `frame` (where it launches; the playhead unless
   // given). `tempo`: another tempo than the song's (a scene's, about to start).
-  async sessionClip(slot, { frame = null, tempo = this.tempo() } = {}) {
+  // `lane`: its track, whose devices its envelopes move.
+  async sessionClip(slot, { frame = null, tempo = this.tempo(), lane = null } = {}) {
     const bpm = L.bpmAt(L.tempoMap(tempo), (frame ?? this.engine.position?.() ?? 0) / RATE);
     const t = L.slotTiming(slot, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 });
     const len = Math.max(1, Math.round(t.loop * RATE));
+    const env = this.slotEnvelopes(slot, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 }, lane);
     if (slot.kind === 'midi') {
-      const notes = t.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]);
-      return { len, midi: { len, notes, controls: controlFrames(t.controls) } };
+      // A groove from the pool moves the slot's notes as an arrangement clip's (on its loop).
+      const grooved = slot.groove ? L.slotTiming({ ...slot, notes: L.grooveNotes(slot.notes, slot.groove, L.groovePoolOf(this.room), 0) }, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 }) : t;
+      const notes = grooved.notes.map((n) => [Math.round(n.t * RATE), Math.max(1, Math.round(n.d * RATE)), n.p, n.v / 127]);
+      return { len, midi: { len, notes, controls: controlFrames(t.controls) }, ...env };
     }
     const a = await this.played({ media: slot.media, stretch: t.stretch });
     if (!a) return null;
@@ -447,7 +468,33 @@ export class Song {
         sample: a.sample, offset: Math.round(t.offset * RATE), len: Math.round(t.len * RATE), gain: slot.gain,
         fadeIn: Math.round(t.fadeIn * RATE), fadeOut: Math.round(t.fadeOut * RATE),
       },
+      ...env,
     };
+  }
+
+  // A slot's clip envelopes as the engine's slot takes them: { env: { loop (frames, 0: with the
+  // clip's loop), params: [[param, points]] (track parameters by engine number, as automation's;
+  // an audio slot's clip volume and pan as 'clipGain' and 'clipPan'; the devices of the track on
+  // `lane` by their engine slots, dev:<id>:<field>, an older key on the first of its kind) } },
+  // or nothing.
+  slotEnvelopes(slot, tempo, lane = null) {
+    if (!slot.envelopes) return {};
+    const { list, loop } = A.slotEnvelopeFrames(slot, tempo, RATE);
+    const track = lane != null ? this.tracks()[lane] : null;
+    const params = [];
+    for (const { key, points } of list) {
+      if (slot.kind === 'audio' && (key === 'gain' || key === 'pan')) { params.push([key === 'gain' ? 'clipGain' : 'clipPan', points]); continue; }
+      const k = track ? L.resolveKey(track, key) : key;
+      const d = L.devOfKey(k);
+      if (d) {
+        const param = track && this.engine.unitParam?.(lane, d.id, d.field);
+        if (param != null) params.push([param, points]);
+        continue;
+      }
+      const a = L.AUTOMATABLE.find((x) => x.key === k && !x.device);
+      if (a) params.push([a.param, points]);
+    }
+    return params.length ? { env: { loop, params } } : {};
   }
 
   // The tempo of a clip's recording, in bpm, or null when it has no clear beat.
@@ -478,7 +525,7 @@ export class Song {
     const seen = new Set();
     const renders = new Set();
     const rendering = new Set();
-    for (const e of engineClips(clips)) {
+    for (const e of engineClips(clips, tempo)) {
       const c = e.c;
       seen.add(c.id);
       const warp = warpOf(c, e, tempo);
@@ -610,13 +657,7 @@ export class Song {
         this.engine.automation(t.lane, param, points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]));
       }
       // Devices' envelopes placed before whose device (or slot) is gone: taken off.
-      const live = new Set(this.autoTargets(t, envMidi).map((x) => `${t.lane}:${x.param}`));
-      for (const key of [...this.autoPlaced.keys()]) {
-        const [lane, param] = key.split(':').map(Number);
-        if (lane !== t.lane || param < L.UNIT_PARAMS_AT || live.has(key)) continue;
-        this.autoPlaced.delete(key);
-        this.engine.automation(lane, param, []);
-      }
+      this.dropStaleUnits(t.lane, this.autoTargets(t, envMidi));
       // Plug-in parameters (the desktop app plays plug-ins; the browser keeps them in the song).
       if (this.engine.pluginAutomation) {
         const keys = new Set([...Object.keys(t.automation).filter((k) => L.plugOfKey(k)), ...laneMidi.flatMap((c) => Object.keys(c.envelopes || {})).filter((k) => L.plugOfKey(k)), ...[...this.plugAutoPlaced.keys()].filter((k) => k.startsWith(`${t.lane}|`)).map((k) => k.split('|')[1])]);
@@ -632,10 +673,25 @@ export class Song {
       }
     }
     if (this.engine.native) await this.syncPlugins();
-    this.engine.returns(L.returnsOf(this.room));
+    const returns = L.returnsOf(this.room).map((r) => this.withMidiFx(r));
+    this.engine.returns(returns);
     const master = L.masterOf(this.room);
     this.engine.master(master.gain);
-    this.engine.masterFx(master);
+    this.engine.masterFx(master, this.withMidiFx(master).devCtx);
+    // Return tracks' and the master's automation, as tracks' (no clips over them): their
+    // devices by slot, so after their chains are in the engine.
+    for (const o of [...returns, master]) {
+      const targets = this.ownerTargets(o);
+      for (const { key: k, param } of targets) {
+        const points = this.autoMuted(o.lane, k) ? [] : (o.automation[k] || []);
+        const key = `${o.lane}:${param}`, sig = JSON.stringify(points);
+        if ((this.autoPlaced.get(key) ?? '[]') === sig) continue;
+        if (points.length) this.autoPlaced.set(key, sig);
+        else this.autoPlaced.delete(key);
+        this.engine.automation(o.lane, param, points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]));
+      }
+      this.dropStaleUnits(o.lane, targets);
+    }
     this.sendTiming(this.tempo());
     const loop = L.loopOf(this.room);
     if (loop.on) this.engine.loop(Math.round(loop.start * RATE), Math.round(loop.end * RATE));
@@ -923,7 +979,7 @@ export class Song {
       }
       return index.get(k);
     };
-    for (const e of engineClips(this.audioClips())) {
+    for (const e of engineClips(this.audioClips(), this.tempo())) {
       const c = e.c;
       const a = await this.played(c);
       if (!a?.buffer) continue;
@@ -978,8 +1034,26 @@ export class Song {
           track: t.lane, param, points: points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]),
         }));
     });
+    // Return tracks' automation, as tracks' (their devices by the live engine's slots, which
+    // their chains are sent with too).
+    const frames = (points) => points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]);
+    const returns = this.returns().map((r) => {
+      const devicesMsg = L.devicesMessage(r.devices, this.engine.slotsOf?.(r.lane) || new L.DeviceSlots(), this.withMidiFx(r).devCtx);
+      for (const { key, param } of this.ownerTargets(r)) if (r.automation[key]?.length) automation.push({ track: r.lane, param, points: frames(r.automation[key]) });
+      return { ...r, devicesMsg };
+    });
+    // The master's goes with its chain (render.js applyMasterFx), so a pass over a pre-master
+    // render plays it too: `auto` in timeline frames, `autoAt` the frame the render starts on,
+    // `slots` its devices' engine slots.
+    const master = L.masterOf(this.room);
+    const masterFx = {
+      ...master,
+      slots: [...(this.engine.slotsOf?.(L.MASTER_LANE)?.map || [])],
+      auto: this.ownerTargets(master).filter(({ key }) => master.automation[key]?.length).map(({ key, param }) => ({ param, points: frames(master.automation[key]) })),
+      autoAt: Math.round(start * RATE),
+    };
     return {
-      tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, master: L.masterOf(this.room).gain, masterFx: L.masterOf(this.room), returns: L.returnsOf(this.room),
+      tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, master: master.gain, masterFx, returns,
       tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
       tempoMap: tempoMapMessage(tempo),
       start: Math.round(start * RATE), end: Math.round(end * RATE),

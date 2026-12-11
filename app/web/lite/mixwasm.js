@@ -235,10 +235,22 @@ export function setSlot(w, lane, scene, clip, info = {}) {
   if (!clip) return w.rl_slot_clear(lane, scene);
   const f = info || {};
   w.rl_slot_info(f.on ? 1 : 0, f.linked ? 1 : 0, f.times || 1, f.time || 0, f.a || 0, f.b || 0, f.chanceA ?? 0, f.chanceB ?? 0, f.jumpA ?? -1, f.jumpB ?? -1, f.legato ? 1 : 0, f.beats || 0);
+  slotEnv(w, clip.env);
   const a = clip.audio;
   if (a) return w.rl_slot_audio(lane, scene, a.sample, a.offset || 0, a.len, a.gain ?? 1, a.fadeIn || 0, a.fadeOut || 0, clip.len);
   writeNotes(w, clip.midi?.notes || [], clip.midi?.controls);
   return w.rl_slot_midi(lane, scene, clip.midi?.len ?? clip.len, clip.len);
+}
+
+// A slot's clip envelopes (song.js slotEnvelopes: { loop, params: [[param, points]] }) for the
+// next rl_slot_audio or rl_slot_midi: param an automation number, or 'clipGain' / 'clipPan'.
+export const SLOT_CLIP_CODES = { clipGain: 0xfffe, clipPan: 0xfffd };
+export function slotEnv(w, env) {
+  for (const [param, points] of env?.params || []) {
+    const buf = new Float64Array(w.memory.buffer, w.rl_auto_points_ptr(points.length), points.length * 3);
+    points.forEach((p, i) => buf.set([p[0], p[1], p[2] || 0], i * 3));
+    w.rl_slot_env(SLOT_CLIP_CODES[param] ?? param, env.loop || 0);
+  }
 }
 
 // The song's tempo all at once (engine.js timing): the grid and the map, kept on the beat
@@ -313,7 +325,7 @@ export function setAutomation(w, lane, param, points) {
 
 // The master chain (masterOf(room)): EQ and glue compressor by the MASTER track number, then the
 // limiter. The fader is separate (rl_master_gain).
-export const MASTER = 0xffff;
+export const MASTER = 0xffff; // core/lite.js MASTER_LANE (the worklet does not load core/)
 export function applyMaster(w, m) {
   const e = m.eq, c = m.comp, l = m.limiter;
   if (e) w.rl_track_eq(MASTER, e.on ? 1 : 0, e.cut, e.lowFreq, e.low, e.midFreq, e.mid, e.midQ, e.highFreq, e.high);
