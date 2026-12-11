@@ -257,6 +257,36 @@ const shot = process.argv[3];
     await page.mouse.up();
     await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes[0].v === 127);
     assert.deepEqual((await raw()).notes.map((n) => n.v), [127, 64, 64], 'the velocity lane sets one bar');
+    // A cancelled pointer (a pen or touch taken over) mid-drag: nothing is committed, the notes
+    // go back to the song's, and the roll keeps following the song.
+    const undos = () => page.evaluate(() => [ripple.song.undos.length, ripple.song.undos.at(-1)?.label]);
+    const undoBefore = await undos();
+    let at1 = null;
+    for (let i = 0; i < 60 && !(at1 = await page.evaluate(() => ripple.roll.noteAt(1))); i++) {
+      const dir = await page.evaluate(() => (ripple.roll.notes()[1].p < 60 ? 1 : -1)); // rows run high to low
+      await page.mouse.move(rb.x + rb.width / 2, rb.y + rb.height / 2);
+      await page.mouse.wheel(0, dir * 100);
+      await page.waitForTimeout(20);
+    }
+    assert.ok(at1, 'the second note scrolled into view');
+    const y1 = at1.y;
+    await page.mouse.move(at1.x, y1);
+    await page.mouse.down();
+    await page.mouse.move(at1.x + 3 * at1.ppb, y1 + 40, { steps: 4 });
+    assert.notDeepEqual(await page.evaluate(() => ripple.roll.notes()[1].t), 1.25, 'the drag moves the note on screen');
+    await page.evaluate(({ x, y }) => document.querySelector('#roll canvas').dispatchEvent(new PointerEvent('pointercancel', { clientX: x, clientY: y, pointerId: 1, bubbles: true })), { x: at1.x + 3 * at1.ppb, y: y1 + 40 });
+    await page.mouse.up();
+    await page.waitForTimeout(50);
+    assert.deepEqual((await raw()).notes.map((n) => [n.p, n.t]), [[49, 0.25], [53, 1.25], [56, 2.5]], 'a cancelled drag commits nothing');
+    assert.deepEqual(await undos(), undoBefore, 'and adds no undo step');
+    await page.evaluate(async () => {
+      const L = await import('../../core/lite.js');
+      await ripple.song.change('Test velocity', (w) => L.updateMidi(w, ripple.roll.id, { notes: ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes.map((n, i) => (i === 2 ? { ...n, v: 30 } : n)) }));
+    });
+    await page.waitForTimeout(50);
+    assert.equal(await page.evaluate(() => { ripple.roll.refresh(); return ripple.roll.notes?.()[2]?.v ?? null; }), 30, 'the roll follows the song after a cancel');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).notes[2].v === 64);
     await page.keyboard.press('Alt+k');
     await page.waitForFunction(() => ripple.song.room.midi.find((c) => c.id === ripple.roll.id).scale?.on === true);
     await page.keyboard.press('Control+z');

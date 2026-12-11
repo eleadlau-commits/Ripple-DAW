@@ -1,6 +1,20 @@
 //! The session view: each track can play one clip on a loop, launched on a frame of the
 //! timeline (the page quantises it to the bar) and stopped the same way. A track that has
 //! launched anything leaves the arrangement until [`crate::Command::BackToArrangement`].
+//!
+//! Timing follows Live's: session clips run on the song's clock.
+//! - **A late launch** (its frame already passed when the block that sees it starts, as when
+//!   the page's message arrives just after the bar line) starts at once, but its loop is
+//!   counted from the frame it was asked for: it plays from the right place in the clip and
+//!   stays on the bar grid. Notes that would have started in the frames it missed, and still
+//!   sound, start at once.
+//! - **A jump of the playhead** (a seek, the arrangement's loop coming round) keeps every loop
+//!   on the song's bars: its place is worked out from the frame it was launched on, so after a
+//!   jump it plays what it would have played had it been running there all along (and a jump
+//!   back before its launch counts its loop backwards). A request still waiting keeps its
+//!   distance from the playhead, so it neither waits for the old frame to come round nor
+//!   fires at once off the grid; the page then sends it again, quantised to the new
+//!   position's next bar (`app/web/lite/session.js`, `seeked`).
 
 use crate::{Clip, MidiClip, NoteEvent};
 
@@ -24,9 +38,11 @@ pub(crate) struct Session {
     /// It has launched something: the arrangement is not heard on it.
     pub active: bool,
     playing: Option<Box<SessionClip>>,
-    /// The timeline frame its loop began on (moved along with jumps of the playhead).
+    /// The timeline frame its loop is counted from: the frame it was launched for (even if
+    /// the launch came late), moved back only by whole loops. Jumps don't move it.
     base: u64,
-    /// Where the last block ended: a block starting anywhere else is a jump.
+    /// Where the last block ended: a block starting anywhere else is a jump. 0 until known
+    /// (frames here are at least `V`).
     last: u64,
     /// What happens next (a clip, or stop), and on which frame.
     next: Option<(Option<Box<SessionClip>>, u64)>,
@@ -65,16 +81,23 @@ impl Session {
         (s < n as u64).then_some(s as usize)
     }
 
-    /// Keeps the loop's place across a jump of the playhead.
+    /// The playhead was moved to `at` (a seek): see [`Session::follow`].
+    pub fn seek(&mut self, at: u64) {
+        self.follow(at + V);
+    }
+
+    /// Follows a jump of the playhead to `from` (if it moved): a waiting request keeps its
+    /// distance from the playhead, and the loop stays counted from where it was launched.
     fn follow(&mut self, from: u64) {
-        if self.playing.is_some() && from != self.last {
-            self.base = if from >= self.last {
-                self.base + (from - self.last)
-            } else {
-                self.base.saturating_sub(self.last - from)
-            };
+        if self.last != 0 && from != self.last {
+            if let Some((_, at)) = &mut self.next {
+                *at = (*at + from).saturating_sub(self.last).max(1);
+            }
         }
         self.last = from;
+        if let Some(c) = &self.playing {
+            self.base = loop_base(self.base, c.len, from);
+        }
     }
 
     /// Adds the block's audio. Returns whether anything sounded.
@@ -88,8 +111,9 @@ impl Session {
         if let Some(c) = &self.playing {
             any |= mix_loop(c, self.base, from, cut.unwrap_or(to), from, left, right);
         }
-        if let (Some(at), Some((Some(c), _))) = (cut, &self.next) {
-            any |= mix_loop(c, at, at, to, from, left, right);
+        if let (Some(cut), Some((Some(c), at))) = (cut, &self.next) {
+            // Counted from the frame it was asked for (earlier than `cut` if it came late).
+            any |= mix_loop(c, (*at).min(cut), cut, to, from, left, right);
         }
         any
     }
@@ -103,10 +127,14 @@ impl Session {
         let mut ok = true;
         if let Some(c) = &self.playing {
             // Cut where the next one starts: its notes end on that frame.
-            ok &= notes_loop(c, self.base, from, from, cut, to, events);
+            ok &= notes_loop(c, self.base, from, from, from, cut, to, events);
         }
-        if let (Some(at), Some((Some(c), _))) = (cut, &self.next) {
-            ok &= notes_loop(c, at, from, at, None, to, events);
+        if let (Some(cut), Some((Some(c), at))) = (cut, &self.next) {
+            // Late: notes it missed since its loop came round, still sounding, start now.
+            let at = (*at).min(cut);
+            let len = c.len.max(1);
+            let since = at + (cut - at) / len * len;
+            ok &= notes_loop(c, at, from, since, cut, None, to, events);
         }
         ok
     }
@@ -117,11 +145,23 @@ impl Session {
         self.follow(from);
         self.last = from + n as u64;
         let s = self.switch_v(from, n)?;
-        let (clip, _) = self.next.take()?;
+        let (clip, at) = self.next.take()?;
         self.active = true;
-        self.base = from + s as u64;
+        // Counted from the frame asked for, not the one it started on if that was later.
+        self.base = at.min(from + s as u64);
         std::mem::replace(&mut self.playing, clip)
     }
+}
+
+/// Where a loop of `len` frames counted from `base` is counted from for the playhead at
+/// `from`: `base` itself, or (when `from` is before it, after a jump back) moved back by whole
+/// loops to at or before `from`.
+fn loop_base(base: u64, len: u64, from: u64) -> u64 {
+    if from >= base {
+        return base;
+    }
+    let len = len.max(1);
+    base.saturating_sub((base - from).div_ceil(len) * len)
 }
 
 /// The loop iterations of `c` (begun at `base`) that touch `[from, to)`: (their start, how
@@ -161,10 +201,14 @@ fn mix_loop(
     any
 }
 
+/// The block's note events of `c` looping from `base`, from frame `from` on; notes that
+/// started from `since` (at most `from`) and still sound start on `from`.
+#[allow(clippy::too_many_arguments)]
 fn notes_loop(
     c: &SessionClip,
     base: u64,
     block: u64,
+    since: u64,
     from: u64,
     cut: Option<u64>,
     to: u64,
@@ -183,7 +227,24 @@ fn notes_loop(
         }
         // Up to and including the end frame, so a note cut off there ends on it.
         let hi = to.min(end + 1);
-        ok &= crate::note_events_at(&m.notes, s, end - s, block, from, hi, events);
+        ok &= crate::note_events_at(&m.notes, s, end - s, block, since, from, hi, events);
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_loop_counts_back_by_whole_loops_before_its_launch() {
+        assert_eq!(loop_base(1000, 100, 1500), 1000);
+        assert_eq!(loop_base(1000, 100, 1000), 1000);
+        assert_eq!(loop_base(1000, 100, 999), 900);
+        assert_eq!(loop_base(1000, 100, 950), 900);
+        assert_eq!(loop_base(1000, 100, 900), 900);
+        assert_eq!(loop_base(1000, 100, 0), 0);
+        assert_eq!(loop_base(V + 1000, 300, V + 5), V - 200);
+        assert_eq!(loop_base(1000, 0, 998), 998);
+    }
 }

@@ -1216,6 +1216,51 @@ impl Track {
         }
     }
 
+    /// A block it isn't heard in (muted, or soloed away): live notes played meanwhile are
+    /// dropped, not kept to start all at once when it is heard again, and the arrangement's
+    /// notes end if the session takes it over. Note-offs still reach the instrument, so
+    /// nothing hangs: a built-in one takes them now; a player's wait for it, one per key at
+    /// most, so however long the track stays silent they can't fill its queue.
+    fn skip_notes(&mut self, rolling: bool, from: u64, n: usize, clock: u64) {
+        let mut waiting = [false; 128];
+        self.live.retain(|e| {
+            let keep = !e.on && !waiting[e.pitch as usize & 127];
+            if keep {
+                waiting[e.pitch as usize & 127] = true;
+            }
+            keep
+        });
+        let mut i = 0;
+        while i < self.timed.len() {
+            let (at, e) = self.timed[i];
+            let p = e.pitch as usize & 127;
+            let keep = if live_offset(at, clock, n).is_none() {
+                true // for a later block
+            } else if e.on {
+                false
+            } else if self.player.is_none() {
+                self.builtin_note(false, e.pitch, 0.0);
+                false
+            } else if waiting[p] {
+                false
+            } else {
+                waiting[p] = true;
+                true
+            };
+            if keep {
+                i += 1;
+            } else {
+                self.timed.remove(i);
+            }
+        }
+        if rolling && !self.session.active && self.session.switch(from, n).is_some() {
+            self.builtin_release_all();
+            if let Some(p) = &mut self.player {
+                p.release_all();
+            }
+        }
+    }
+
     fn monitoring(&self) -> bool {
         // An instrument track hears live notes when armed (or set to In); an audio track
         // needs an input too.
@@ -1573,6 +1618,9 @@ impl Engine {
                 Command::Seek(at) => {
                     self.position = at;
                     self.release_all_notes();
+                    for t in &mut self.tracks {
+                        t.session.seek(at);
+                    }
                 }
                 Command::SetMasterGain(g) => self.master_gain = g.max(0.0),
                 Command::SetTrackGain { track, gain } => match self.tracks.get_mut(track) {
@@ -1941,8 +1989,8 @@ impl Engine {
                         let was = track.session.active || track.session.playing();
                         let [a, b] = track.session.leave();
                         if was && track.instrument {
-                            // Its notes stop with it.
-                            track.synth.release_all();
+                            // Its notes stop with it, whichever instrument plays them.
+                            track.builtin_release_all();
                             if let Some(p) = &mut track.player {
                                 p.release_all();
                             }
@@ -2207,6 +2255,9 @@ impl Engine {
                 if track.pdc.ringing() {
                     track.pdc.forget(); // its held-back tail is not to be heard later
                 }
+                if track.instrument {
+                    track.skip_notes(rolling, from, n, self.clock);
+                }
                 continue;
             }
             sl.fill(0.0);
@@ -2233,8 +2284,15 @@ impl Engine {
             if track.instrument {
                 let events = &mut self.events;
                 events.clear();
+                // The frame the session takes the track over on, if it is in this block: the
+                // arrangement's held notes end there, before the session's first notes start.
+                let takeover = if rolling && !track.session.active {
+                    track.session.switch(from, n)
+                } else {
+                    None
+                };
                 if rolling && !track.session.active {
-                    let upto = track.session.switch(from, n).unwrap_or(n);
+                    let upto = takeover.unwrap_or(n);
                     for clip in &track.midi {
                         if !note_events(clip, from, upto, events) {
                             self.status.refused.fetch_add(1, Ordering::Relaxed);
@@ -2268,18 +2326,37 @@ impl Engine {
                 // In time order; at the same frame a note ends before one starts.
                 events.sort_unstable_by_key(|e| (e.at, e.on));
                 if let Some(p) = &mut track.player {
+                    if takeover.is_some() {
+                        p.release_all(); // at the block's start: a plug-in takes no frame for it
+                    }
                     p.process(&transport, events, sl, sr);
                     any = true;
                 }
                 let mut pos = 0;
                 if track.player.is_none() {
+                    let mut cut = takeover;
                     for e in events.iter() {
                         let at = e.at as usize;
+                        if let Some(c) = cut.filter(|&c| at >= c) {
+                            if c > pos {
+                                any |= track.builtin_process(&mut sl[pos..c], &mut sr[pos..c]);
+                                pos = c;
+                            }
+                            track.builtin_release_all();
+                            cut = None;
+                        }
                         if at > pos {
                             any |= track.builtin_process(&mut sl[pos..at], &mut sr[pos..at]);
                             pos = at;
                         }
                         track.builtin_note(e.on, e.pitch, e.velocity);
+                    }
+                    if let Some(c) = cut {
+                        if c > pos {
+                            any |= track.builtin_process(&mut sl[pos..c], &mut sr[pos..c]);
+                            pos = c;
+                        }
+                        track.builtin_release_all();
                     }
                     any |= track.builtin_process(&mut sl[pos..], &mut sr[pos..]);
                     if track.kind == sampler::Kind::Drums {
@@ -2381,16 +2458,8 @@ impl Engine {
         // Session clips launched or stopped this block take over from here.
         if rolling {
             for t in 0..self.tracks.len() {
-                let track = &mut self.tracks[t];
-                let was = track.session.active;
-                let old = track.session.advance(from, n);
-                if !was && track.session.active && track.instrument {
-                    // The arrangement's notes stop where the session takes over.
-                    track.synth.release_all();
-                    if let Some(p) = &mut track.player {
-                        p.release_all();
-                    }
-                }
+                // (The arrangement's notes were let go on the frame it took over, above.)
+                let old = self.tracks[t].session.advance(from, n);
                 if let Some(old) = old {
                     self.discard(Garbage::Session(old));
                 }
@@ -2521,6 +2590,7 @@ fn note_events(clip: &MidiClip, from: u64, n: usize, events: &mut Vec<NoteEvent>
         clip.len,
         from,
         from,
+        from,
         from + n as u64,
         events,
     )
@@ -2530,21 +2600,27 @@ fn note_events(clip: &MidiClip, from: u64, n: usize, events: &mut Vec<NoteEvent>
 /// `[from, to)`, events counted from `block` (the block's first frame): a session clip's loop
 /// places its notes again each time round, and ends them where it stops. A note cut off at
 /// the end ends on that frame, which can be the next block's first.
+/// The note events of `notes` (placed at `start`, playing `len` frames) in `[from, to)`, at
+/// offsets from `block`. Notes that started from `since` (at most `from`) on and still sound
+/// at `from` start there (a late launch catching up).
+#[allow(clippy::too_many_arguments)]
 fn note_events_at(
     notes: &Notes,
     start: u64,
     len: u64,
     block: u64,
+    since: u64,
     from: u64,
     to: u64,
     events: &mut Vec<NoteEvent>,
 ) -> bool {
+    let since = since.min(from);
     if start >= to || start + len < from {
         return true;
     }
     let end = start + len;
     // Notes starting before this can't sound in the block: skip them in log time.
-    let skip_to = from.saturating_sub(start + notes.longest);
+    let skip_to = since.saturating_sub(start + notes.longest);
     let all = notes.as_slice();
     let first = all.partition_point(|n| n.start < skip_to);
     for note in &all[first..] {
@@ -2553,6 +2629,12 @@ fn note_events_at(
             break; // sorted by start: nothing later can start or end in this block
         }
         let off = (on + note.len).min(end);
+        // Missed (since `since`) but still sounding: it starts now.
+        let on = if on >= since && on < from && off > from {
+            from
+        } else {
+            on
+        };
         for (t, is_on) in [(on, true), (off, false)] {
             if t >= from && t < to {
                 if events.len() == events.capacity() {

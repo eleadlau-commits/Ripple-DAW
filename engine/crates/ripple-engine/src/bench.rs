@@ -438,6 +438,12 @@ pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> R
 /// are hit every 1/16 s (a 32nd note at 120 bpm), so all sixteen voices sound and the oldest is
 /// stolen all the time; every fourth pad is in a choke group.
 pub fn run_drums(tracks: usize, block: usize, blocks: usize) -> Report {
+    run_drums_tuned(tracks, block, blocks, true)
+}
+
+/// The same, with the pads tuned in half-semitone steps (`tuned`) or all at their own pitch,
+/// as most drum kits are.
+pub fn run_drums_tuned(tracks: usize, block: usize, blocks: usize, tuned: bool) -> Report {
     use crate::sampler::{Kind, PadSettings, FIRST_PAD, PADS};
     let (mut engine, mut ctl) = new(Config {
         max_block: block,
@@ -487,7 +493,7 @@ pub fn run_drums(tracks: usize, block: usize, blocks: usize) -> Report {
                 track: t,
                 pad,
                 settings: PadSettings {
-                    tune: (pad as f32 - 8.0) * 0.5,
+                    tune: if tuned { (pad as f32 - 8.0) * 0.5 } else { 0.0 },
                     pan: pad as f32 / 8.0 - 1.0,
                     choke: (pad % 4 == 3) as u8,
                     ..Default::default()

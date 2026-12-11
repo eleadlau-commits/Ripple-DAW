@@ -43,6 +43,7 @@ pub(crate) fn mix_clip(clip: &Clip, from: u64, left: &mut [f32], right: &mut [f3
 
 /// The same, with the clip placed at `start` and playing `len` frames (at most its own): a
 /// session clip's loop places it again each time round.
+#[inline(always)]
 pub(crate) fn mix_clip_at(
     clip: &Clip,
     start: u64,
@@ -325,11 +326,16 @@ impl Delay {
             self.pos = 0;
             self.stale = false;
         }
-        let mut p = self.pos;
-        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            (*l, bl[p]) = (bl[p], *l);
-            (*r, br[p]) = (br[p], *r);
-            p += 1;
+        // In runs up to the ring's end: each a swap of two slices (memory-speed), not a frame
+        // at a time with a wrap test.
+        let n = left.len().min(right.len());
+        let (mut p, mut i) = (self.pos, 0);
+        while i < n {
+            let k = (len - p).min(n - i);
+            left[i..i + k].swap_with_slice(&mut bl[p..p + k]);
+            right[i..i + k].swap_with_slice(&mut br[p..p + k]);
+            i += k;
+            p += k;
             if p == len {
                 p = 0;
             }
@@ -397,6 +403,29 @@ mod tests {
                     }
                     from += block as u64;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_delay_is_a_shift_whatever_the_blocks() {
+        for len in [1usize, 7, 64, 100] {
+            let mut d = Delay::new(100);
+            d.set(len);
+            let x: Vec<f32> = (1..=1000).map(|i| i as f32).collect();
+            let (mut l, mut r) = (x.clone(), x.clone());
+            let mut at = 0;
+            for &b in [1usize, 3, 128, 7, 64, 99, 100, 101, 2].iter().cycle() {
+                if at >= x.len() {
+                    break;
+                }
+                let e = (at + b).min(x.len());
+                d.process(&mut l[at..e], &mut r[at..e], true);
+                at = e;
+            }
+            for i in 0..x.len() {
+                let want = if i < len { 0.0 } else { x[i - len] };
+                assert_eq!((l[i], r[i]), (want, want), "delay {len}, frame {i}");
             }
         }
     }

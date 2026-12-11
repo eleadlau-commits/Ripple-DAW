@@ -2,7 +2,7 @@
 // states as the playhead moves. node --test app/web/lite/session.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { nextBar, launchAt, phaseOf, nextLoop, emptyState, request, tick, jump, stopAll, anyActive } from './session.js';
+import { nextBar, launchAt, phaseOf, nextLoop, emptyState, request, tick, jump, stopAll, anyActive, loopStart, seekTo, tickets } from './session.js';
 
 const tempo = { bpm: 120, beats: 4, startOffset: 0 }; // a bar is 2 s: 96000 frames
 
@@ -44,9 +44,10 @@ test('requests take over when the playhead reaches them; stops leave the track o
   // A newer request replaces the waiting one.
   request(st, 2, 'b', 192000);
   request(st, 2, null, 192000);
-  jump(st, -96000);
-  assert.equal(st.get(2).playing.at, 0, 'the loop keeps its place across a jump');
-  tick(st, 192000);
+  jump(st, -96000, 100000);
+  assert.equal(st.get(2).playing.at, 96000, 'the loop stays on the song across a jump');
+  assert.equal(st.get(2).queued.at, 96000, 'the waiting request keeps its distance');
+  tick(st, 96000);
   assert.equal(st.get(2).playing, null);
   assert.equal(anyActive(st), true, 'stopped, still in the session');
 });
@@ -59,4 +60,49 @@ test('stopping the transport stops what plays', () => {
   assert.deepEqual(stopAll(st), [0]);
   assert.equal(st.get(0).playing, null);
   assert.ok(st.get(1).queued, 'a launch not yet made still waits');
+});
+
+test('loops stay on the song: a jump back before the launch counts the loop backwards', () => {
+  assert.equal(loopStart(1000, 100, 1500), 1000);
+  assert.equal(loopStart(1000, 100, 999), 900);
+  assert.equal(loopStart(1000, 100, 900), 900);
+  assert.equal(loopStart(1000, 300, 5), -200);
+  const st = emptyState();
+  request(st, 0, 'a', 96000, 48000);
+  tick(st, 96000);
+  jump(st, -90000, 10000);
+  assert.equal(st.get(0).playing.at, 0, 'whole loops back from 96000, at or before 10000');
+  assert.equal(phaseOf(st.get(0).playing.at, 48000, 10000), 10000 / 48000);
+});
+
+test('a seek quantises waiting launches again from the new position', () => {
+  const tempo = { bpm: 120, beats: 4, startOffset: 0 }; // a bar is 96000 frames
+  const st = emptyState();
+  request(st, 0, 'a', 0, 96000, 'x', { id: 'clip' });
+  tick(st, 0);
+  request(st, 1, 'b', 50 * 96000, 96000, 'y', { id: 'b' });
+  request(st, 2, null, 50 * 96000);
+  const out = seekTo(st, 10.3 * 96000, { playing: true, tempo, loop: null });
+  assert.deepEqual(out, [
+    { lane: 1, clip: { id: 'b' }, at: 11 * 96000 },
+    { lane: 2, clip: null, at: 11 * 96000 },
+  ]);
+  assert.equal(st.get(1).queued.at, 11 * 96000);
+  assert.equal(st.get(0).playing.at, 0, 'the playing loop is not moved');
+});
+
+test('only the latest request for a track may send', async () => {
+  const t = tickets();
+  const sent = [];
+  const launch = async (lane, name, wait) => {
+    const n = t.take(lane);
+    await new Promise((r) => setTimeout(r, wait));
+    if (t.current(lane, n)) sent.push(name);
+  };
+  await Promise.all([launch(0, 'slow A', 30), launch(0, 'quick B', 1), launch(1, 'other track', 10)]);
+  assert.deepEqual(sent, ['quick B', 'other track']);
+  const n = t.take(3);
+  t.cancelAll();
+  assert.equal(t.current(3, n), false, 'cancelled (Back to Arrangement)');
+  assert.equal(t.current(9, t.peek(9)), true);
 });

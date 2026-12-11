@@ -71,6 +71,12 @@ fn main() {
             print(bench::run_drums(tracks, block, 1000));
         }
     }
+    println!("the same, every pad at its own pitch (untuned):");
+    for &block in &[32, 128] {
+        for &tracks in &[16, 32] {
+            print(bench::run_drums_tuned(tracks, block, 1000, false));
+        }
+    }
 }
 
 fn print(r: bench::Report) {

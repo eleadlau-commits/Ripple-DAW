@@ -454,6 +454,17 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     } else draw();
   });
 
+  // A gesture cancelled by the browser or the system (a pen or touch taken over, capture lost
+  // without a pointerup): nothing is committed, and the notes go back to what the song holds.
+  const cancelDrag = () => {
+    if (!st.drag) return;
+    st.drag = null;
+    st.hint = null;
+    refresh();
+  };
+  canvas.addEventListener('pointercancel', cancelDrag);
+  canvas.addEventListener('lostpointercapture', cancelDrag); // after a pointerup, nothing is left to cancel
+
   canvas.addEventListener('dblclick', (e) => {
     const { x, y } = local(e);
     if (x < KEYS_W || y < RULER || y >= geo().bottom || st.draw) return; // Draw mode: clicks do it
@@ -667,6 +678,13 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     resize: () => { size(); clampScroll(); draw(); },
     get id() { return st.id; },
     get selection() { return [...st.sel]; },
+    notes: () => st.notes.map((n) => ({ ...n })), // what it shows (for the browser test)
+    // Where note `i` is drawn, in page coordinates (for the browser test), or null if out of view.
+    noteAt(i) {
+      const n = st.notes[i], k = geo(), r = canvas.getBoundingClientRect();
+      const y = n && k.y(n.p);
+      return y == null || y < RULER || y + ROW > k.bottom ? null : { x: r.left + (k.x(n.t) + k.x(n.t + n.d)) / 2, y: r.top + y + ROW / 2, ppb: k.ppb };
+    },
     close() { st.id = null; st.src = null; st.focus = false; closePop(); },
     blur() { st.focus = false; },
   };

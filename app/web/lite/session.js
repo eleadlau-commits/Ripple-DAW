@@ -51,11 +51,32 @@ export function emptyState() { return new Map(); }
 const laneOf = (st, lane) => { if (!st.has(lane)) st.set(lane, { playing: null, queued: null, active: false }); return st.get(lane); };
 
 // Asks for a clip (or a stop: scene null) on frame `at`; one request waits per track, as in
-// the engine.
-export function request(st, lane, scene, at, len = 0, sig = '') {
+// the engine. `clip` is the engine's clip, kept to send again after a seek.
+export function request(st, lane, scene, at, len = 0, sig = '', clip = null) {
   const s = laneOf(st, lane);
-  s.queued = { scene, at, len, sig };
+  s.queued = { scene, at, len, sig, clip };
   return s;
+}
+
+// Where a loop of `len` frames launched on `at` is counted from with the playhead at `pos`:
+// `at`, or moved back by whole loops to at or before `pos` (after a jump back before it), as
+// the engine counts it (session.rs, loop_base).
+export function loopStart(at, len, pos) {
+  if (pos >= at || !(len > 0)) return at;
+  return at - Math.ceil((at - pos) / len) * len;
+}
+
+// Per-track request numbers: launching takes a number for each track before it waits for its
+// clips to be ready; only the latest number of a track may still send, so a slow clip clicked
+// first never wins over a quicker one clicked after it.
+export function tickets() {
+  const last = new Map();
+  return {
+    take(lane) { const n = (last.get(lane) || 0) + 1; last.set(lane, n); return n; },
+    peek: (lane) => last.get(lane) || 0, // the latest number, to see whether another comes
+    current: (lane, n) => (last.get(lane) || 0) === n,
+    cancelAll() { for (const l of last.keys()) last.set(l, last.get(l) + 1); },
+  };
 }
 
 // The playhead reached `pos`: requests due take over. Returns whether anything changed.
@@ -73,10 +94,33 @@ export function tick(st, pos) {
   return changed;
 }
 
-// The playhead jumped by `d` frames (a seek, the loop coming round): loops keep their place,
-// as the engine keeps them.
-export function jump(st, d) {
-  for (const s of st.values()) if (s.playing) s.playing = { ...s.playing, at: s.playing.at + d };
+// The playhead jumped by `d` frames to `pos` (the loop coming round, or a jump seen only
+// from the playhead), as the engine follows it (session.rs): loops stay on the song's bars,
+// counted from the frame they were launched on; a waiting request keeps its distance from the
+// playhead.
+export function jump(st, d, pos) {
+  for (const s of st.values()) {
+    if (s.playing && pos != null) {
+      const at = loopStart(s.playing.at, s.playing.len, pos);
+      if (at !== s.playing.at) s.playing = { ...s.playing, at };
+    }
+    if (s.queued) s.queued = { ...s.queued, at: Math.max(0, s.queued.at + d) };
+  }
+}
+
+// A seek to `pos` with the transport in `opts` (as launchAt takes it): loops follow as on any
+// jump, and each waiting request is quantised again, to the next bar from `pos`. Returns the
+// requests to send the engine again: [{ lane, clip (null: a stop), at }].
+export function seekTo(st, pos, opts) {
+  jump(st, 0, pos);
+  const out = [];
+  for (const [lane, s] of st) {
+    if (!s.queued) continue;
+    const at = launchAt(pos, opts);
+    s.queued = { ...s.queued, at };
+    out.push({ lane, clip: s.queued.scene == null ? null : s.queued.clip, at });
+  }
+  return out;
 }
 
 // The transport stopped: playing clips stop (the tracks stay out of the arrangement). Returns
@@ -101,7 +145,9 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   let room = null; // the room the state belongs to
   let clipboard = null;
   let last = null; // { pos, time } of the last frame, to see jumps
+  const asked = tickets(); // per-track request numbers: the latest click wins
   const cells = new Map(); // `${lane}:${sceneId}` → { el, bar }
+  const byLane = new Map(); // lane → its column's cells, so a frame touches each cell once
   let heads = new Map(); // lane → header element
   let stops = new Map(); // lane → stop button
   let sceneButtons = new Map(); // scene id → launch button
@@ -141,13 +187,15 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   // Launches (or stops) a set of lanes together: [{ lane, scene (id or null to stop) }].
   async function launch(list) {
     const ses = session();
-    const made = await Promise.all(list.map(async ({ lane, scene }) => {
+    const made = (await Promise.all(list.map(async ({ lane, scene }) => {
+      const n = asked.take(lane);
       const slot = scene != null ? ses.slots[lane]?.[scene] : null;
-      if (!slot) return { lane, scene: null };
-      if (!L.fitsTrack(ui.tracks[lane], slot)) return { lane, scene: null, skip: true };
+      if (!slot) return { lane, scene: null, n };
+      if (!L.fitsTrack(ui.tracks[lane], slot)) return { lane, scene: null, skip: true, n };
       const c = await clipFor(slot);
-      return c ? { lane, scene, ...c } : { lane, scene: null, skip: true };
-    }));
+      return c ? { lane, scene, n, ...c } : { lane, scene: null, skip: true, n };
+    }))).filter((m) => asked.current(m.lane, m.n)); // a later request for the track won
+    if (!made.length) return;
     const playing = ui.playing;
     const at = launchAt(pos(), { playing, tempo: tempo(), loop: loopFrames() });
     for (const m of made) {
@@ -160,7 +208,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
         request(st, m.lane, null, at);
       } else {
         engine.launch(m.lane, m.clip, at);
-        request(st, m.lane, m.scene, at, m.len, m.sig);
+        request(st, m.lane, m.scene, at, m.len, m.sig, m.clip);
       }
     }
     if (!playing && made.some((m) => m.scene != null && !m.skip)) await play();
@@ -187,6 +235,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   }
 
   function backToArrangement() {
+    asked.cancelAll(); // clips still being prepared are not launched after it
     engine.backToArrangement();
     st.clear();
     paint();
@@ -194,6 +243,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
 
   // The transport stopped: so do the clips.
   function stopped() {
+    asked.cancelAll();
     for (const lane of stopAll(st)) engine.launch(lane, null, 0);
     paint();
   }
@@ -212,11 +262,14 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       if (!p || s.queued) continue;
       const slot = ses.slots[lane]?.[p.scene];
       if (!slot || !L.fitsTrack(ui.tracks[lane], slot)) { launch([{ lane, scene: null }]); continue; }
+      const n = asked.peek(lane); // a click while it waits wins over this
       const c = await clipFor(slot);
-      if (!c || c.sig === p.sig || st.get(lane)?.playing !== p) continue;
-      const at = ui.playing ? nextLoop(p.at, p.len, pos()) : p.at;
+      if (!c || c.sig === p.sig || !asked.current(lane, n)) continue;
+      const now = st.get(lane);
+      if (now?.queued || now?.playing?.scene !== p.scene || now.playing.sig !== p.sig) continue;
+      const at = ui.playing ? nextLoop(now.playing.at, p.len, pos()) : now.playing.at;
       engine.launch(lane, c.clip, at);
-      request(st, lane, p.scene, at, c.len, c.sig);
+      request(st, lane, p.scene, at, c.len, c.sig, c.clip);
     }
   }
 
@@ -325,6 +378,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const ses = session();
     const cols = columns();
     cells.clear();
+    byLane.clear();
     heads = new Map();
     stops = new Map();
     sceneButtons = new Map();
@@ -361,7 +415,10 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
           if (slot?.kind === 'midi') editMidi(t.lane, sc.id);
           else if (!filled && !t.group) newMidi(t.lane, sc.id);
         };
-        cells.set(`${t.lane}:${sc.id}`, { el, bar: el.querySelector('.bar'), lane: t.lane, scene: sc.id });
+        const c = { el, bar: el.querySelector('.bar'), lane: t.lane, scene: sc.id };
+        cells.set(`${t.lane}:${sc.id}`, c);
+        if (!byLane.has(t.lane)) byLane.set(t.lane, []);
+        byLane.get(t.lane).push(c);
       }
       const s = cell('scene', '<span class="scene-name"></span><button class="go" tabindex="-1" title="Launch the scene (Enter): every track plays its slot; empty slots stop their track">▶</button>');
       s.querySelector('.scene-name').textContent = sc.name || String(i + 1);
@@ -430,8 +487,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       if (!t.group) continue;
       for (const l of children(t.lane)) {
         const s = st.get(l);
-        for (const c of cells.values()) {
-          if (c.lane !== t.lane) continue;
+        for (const c of byLane.get(t.lane) || []) {
           if (s?.playing?.scene === c.scene) setClass(c.el, 'playing', true);
           if (s?.queued?.scene === c.scene) setClass(c.el, 'queued', true);
         }
@@ -452,7 +508,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
         setClass(stop, 'queued', ss.some((s) => s.queued && s.queued.scene == null));
         setClass(stop, 'live', ss.some((s) => s.playing || s.queued));
       }
-      for (const c of cells.values()) if (c.lane === lane) setClass(c.el, 'stopped', stoppedNow);
+      for (const c of byLane.get(lane) || []) setClass(c.el, 'stopped', stoppedNow);
     }
     for (const [sid, b] of sceneButtons) {
       setClass(b, 'playing', playingScenes.has(sid));
@@ -466,11 +522,20 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const now = performance.now();
     if (ui.playing && last) {
       const expect = last.pos + ((now - last.time) / 1000) * RATE;
-      if (Math.abs(p - expect) > 0.05 * RATE) jump(st, p - expect);
+      if (Math.abs(p - expect) > 0.05 * RATE) jump(st, p - expect, p);
     }
     last = ui.playing ? { pos: p, time: now } : null;
     if (song.roomId !== room) { room = song.roomId; st.clear(); }
     tick(st, p);
+    paint();
+  }
+
+  // The playhead was moved (a seek): waiting launches are quantised again from there and sent
+  // again (the engine moved them with the playhead in the meantime; see session.rs).
+  function seeked() {
+    const p = pos();
+    for (const r of seekTo(st, p, { playing: ui.playing, tempo: tempo(), loop: loopFrames() })) engine.launch(r.lane, r.clip, r.at);
+    last = ui.playing ? { pos: p, time: performance.now() } : null; // not a jump to follow again
     paint();
   }
 
@@ -588,6 +653,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     frame,
     key,
     stopped,
+    seeked,
     hover,
     dropClip,
     launchScene: () => launchScene(sceneId(sel.scene)),

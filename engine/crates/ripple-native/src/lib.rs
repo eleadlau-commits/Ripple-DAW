@@ -40,6 +40,8 @@ pub fn render(
     frames: u64,
     mut progress: impl FnMut(f32),
 ) -> (Vec<f32>, Vec<f32>) {
+    // Denormals flushed on this thread too, as on the audio thread (put back afterwards).
+    let _flush = audio::FlushDenormals::new();
     let total = frames as usize;
     let mut left = vec![0.0f32; total];
     let mut right = vec![0.0f32; total];

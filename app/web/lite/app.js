@@ -790,6 +790,7 @@ async function addFiles(files, lane, at) {
 
 function seek(t) {
   engine.seek(Math.round(Math.max(0, t) * RATE));
+  session.seeked();
 }
 
 async function playStop() {
