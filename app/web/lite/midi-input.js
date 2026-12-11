@@ -245,6 +245,13 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
       onChange(state);
     },
     startRecording() { recording = { events: [], controls: [] }; },
+    // The tempo changed while recording: every time so far goes through `move` (seconds to
+    // seconds, keeping each one's beat).
+    retime(move) {
+      if (!recording) return;
+      for (const e of recording.events) e.t = move(e.t);
+      for (const e of recording.controls) e.t = move(e.t);
+    },
     // Capture MIDI: the last stretch played with the transport the same way (running or
     // stopped) that has notes in it, since the last capture: { playing, events } (events as
     // history keeps them), or null. Taken: it isn't captured twice.

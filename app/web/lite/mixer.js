@@ -9,6 +9,8 @@
 import { knob, knobHook, dbText, panText } from './knob.js';
 import { faderPos, faderDb, meterPos } from './fader.js';
 import * as L from '../../../core/lite.js';
+import { monitorSwitch, canMonitor } from './monitor.js';
+import { laneParams } from './retlanes.js';
 
 function h(tag, cls, text) {
   const e = document.createElement(tag);
@@ -145,6 +147,12 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       outRow.append(h('span', 'io-val', o.outputText || 'Master'));
     }
     io.append(...[inRow, tapRow].filter(Boolean), outRow);
+    // Live's Monitor switch (In, Auto, Off) under the input.
+    if (o.setMonitor) {
+      const row = h('div', 'io io-monitor');
+      row.append(h('small', null, ''), monitorSwitch(o.monitor, o.setMonitor));
+      io.append(row);
+    }
     // MIDI To: an instrument track's notes go to another track's instrument instead.
     if (o.midiTos) {
       const row = h('label', 'io io-midito');
@@ -283,6 +291,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       tap: t.input.tap, setTap: (tap) => set('Audio From tap', { input: { tap } }),
       midiTos: t.instrument ? midiTos : null, midiTo: t.midiTo, setMidiTo: (v) => set('MIDI To', { midiTo: v }),
       side: t.xfade, setSide: (xfade) => set('Crossfade assign', { xfade }),
+      monitor: t.monitor, setMonitor: canMonitor(t) ? (m) => actions.setMonitor(t.lane, m) : null,
       inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'MIDI From: every MIDI input and the computer keyboard when armed, or another track’s notes too' : 'Audio From: the audio interface’s input, another track (at a tap), a return, or the master (Resampling); heard when armed',
       outputs: [[null, 'Master'], ...groups.map((g) => [g.lane, g.name])], output: t.output,
       setOutput: (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, { output: v })),
@@ -392,17 +401,48 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
   return { get open() { return open; }, setOpen, render, frame };
 }
 
+// The automation lane's parameter picker in a return's or the master's header (automation
+// mode): its mixer controls, then each device's.
+function lanePicker(owner, lane, ui, onPick, returns) {
+  const pick = h('select', 'auto-param');
+  pick.title = 'The parameter this lane\'s automation shows';
+  for (const [label, list] of laneParams(owner, lane, returns)) {
+    const og = h('optgroup');
+    og.label = label;
+    for (const a of list) og.append(new Option(`${a.name}${owner.automation?.[a.key] ? ' •' : ''}`, a.key));
+    pick.append(og);
+  }
+  pick.value = ui.autoKeys.get(lane) || 'gain';
+  pick.onpointerdown = stop;
+  pick.onkeydown = stop;
+  pick.onchange = () => { ui.autoKeys.set(lane, pick.value); onPick(); pick.blur(); };
+  return pick;
+}
+
 // The return tracks under the arrangement, as Ableton has them: a row each (click: its devices
-// show below; M, S, volume, pan, and its meter), and a button to add one.
-export function createReturnRows({ root, song, engine, change, ui, actions }) {
+// show below; M, S, volume, pan, and its meter), a button to add one, and the master's row. In
+// automation mode each row grows an automation lane (retlanes.js) on the song's time scale.
+export function createReturnRows({ root, song, engine, change, ui, actions, lanes = null }) {
   const meters = [];
   let selKey = '';
   const rowEls = [];
+  let masterRow = null, masterMeter = null;
+
+  // In automation mode: a lane for `lane` in the row's lane cell, and the picker in its head.
+  function autoLane(row, head, laneCell, owner, lane) {
+    if (!ui.auto || !lanes) return;
+    row.classList.add('auto');
+    head.append(lanePicker(owner, lane, ui, render, L.returnsOf(song.room).length));
+    const c = document.createElement('canvas');
+    laneCell.replaceChildren(c);
+    lanes.attach(c, lane);
+  }
 
   function render() {
     meters.length = 0;
     rowEls.length = 0;
     selKey = '';
+    lanes?.detach();
     const list = song.room ? L.returnsOf(song.room) : [];
     const rows = list.map((r) => {
       const row = h('div', 'ret-row');
@@ -457,6 +497,7 @@ export function createReturnRows({ root, song, engine, change, ui, actions }) {
       const lane = h('div', 'ret-lane');
       lane.append(h('span', null, r.devices.map((d) => (d.kind === 'plugin' ? r.plugins.find((p) => p.slot === d.slot)?.name : L.deviceName(d))).filter(Boolean).join(' → ') || 'No devices'));
       row.append(head, lane);
+      autoLane(row, head, lane, r, r.lane);
       row.onpointerdown = (e) => { if (e.button === 0) actions.selectReturn(r.index); };
       rowEls[r.index] = row;
       return row;
@@ -469,15 +510,46 @@ export function createReturnRows({ root, song, engine, change, ui, actions }) {
       foot.append(add);
     }
     foot.append(h('span', 'hint', list.length ? 'Return tracks: send to them from a track’s Sends, or in the mixer (Ctrl+Alt+M)' : 'No return tracks'));
-    root.replaceChildren(...rows, foot);
+    root.replaceChildren(...rows, foot, masterRowOf());
+  }
+
+  // The master's row, last (as Live's Main track): its volume and meter, and its lane.
+  function masterRowOf() {
+    const m = L.masterOf(song.room);
+    const row = h('div', 'ret-row master-row');
+    row.style.setProperty('--c', '#46d1e0');
+    const head = h('div', 'ret-head');
+    const vol = h('span', 'knob vol');
+    knob(vol, {
+      get: () => Math.max(-70, L.toDb(m.gain)), set: (db) => engine.master(L.fromDb(db)),
+      commit: (db) => change('Master volume', (w, room) => L.setMaster(w, room, { gain: L.fromDb(db) })), min: -70, max: 6, step: 0.25, reset: 0, show: dbText, toParam: gainOf,
+    });
+    vol.title = 'Master volume: drag up or down, double-click for 0 dB';
+    vol.dataset.map = 'master:gain';
+    if (m.automation.gain) vol.classList.add('auto');
+    const meter = h('div', 'meter');
+    meter.append(h('i'));
+    masterMeter = meter.firstChild;
+    const knobs = h('div', 'knobs');
+    knobs.append(vol);
+    head.append(h('span', 'swatch'), h('span', 'name', 'Master'), knobs, meter);
+    const lane = h('div', 'ret-lane');
+    lane.append(h('span', null, m.devices.map((d) => L.deviceName(d)).join(' → ') || 'No devices'));
+    row.append(head, lane);
+    autoLane(row, head, lane, m, L.MASTER_LANE);
+    row.onpointerdown = (e) => { if (e.button === 0) actions.showMaster(); };
+    masterRow = row;
+    return row;
   }
 
   function frame(status) {
-    const key = ui.ret != null && !ui.master ? String(ui.ret) : '';
+    const key = ui.master ? 'm' : ui.ret != null ? String(ui.ret) : '';
     if (key !== selKey) {
       selKey = key;
       rowEls.forEach((el, i) => el?.classList.toggle('sel', String(i) === key));
+      masterRow?.classList.toggle('sel', key === 'm');
     }
+    if (masterMeter) setTransform(masterMeter, `scaleX(${Math.min(1, Math.max(status.master?.[0] || 0, status.master?.[1] || 0) * 1.4).toFixed(3)})`);
     for (let i = 0; i < meters.length; i++) if (meters[i]) setTransform(meters[i], `scaleX(${Math.min(1, (status.returns?.[i] || 0) * 1.4).toFixed(3)})`);
   }
 

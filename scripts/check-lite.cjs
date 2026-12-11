@@ -258,7 +258,7 @@ const shot = process.argv[3];
     await page.click('#returns .ret-add');
     await page.waitForSelector('#devices .dev-track.ret');
     assert.equal(await page.evaluate(() => ripple.song.room.returns.length), 3, 'a third return');
-    assert.equal(await page.locator('#returns .ret-row').count(), 3);
+    assert.equal(await page.locator('#returns .ret-row:not(.master-row)').count(), 3);
     // Its reverb is the same device a track has, switched on and all wet; "+" offers every effect.
     await page.waitForSelector('#devices .device.reverb-fx');
     assert.equal(await page.locator('#devices .device.reverb-fx .knob').last().textContent(), '100%', 'a return reverb starts all wet');
@@ -2311,6 +2311,274 @@ const shot = process.argv[3];
       assert.ok(Math.max(...vals) > 1.5 && Math.min(...vals) < 0.01, `it swings across the lane (${Math.min(...vals)}..${Math.max(...vals)})`);
       await q.waitForFunction(() => ripple.song.autoPlaced.has('1:0'));
       await sctx.close();
+    }
+
+    // M18 (lanes): return and master automation lanes drawn and heard in a render; Monitor In
+    // on an unarmed Audio From track; the tempo changing while recording MIDI (and locked while
+    // recording audio); tags, collections, a pack and hot-swap in the browser; preview Sync by
+    // warping; the Info View; a scene's follow action; full-screen Session; ← → along the chain.
+    {
+      const lctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+      const q = await lctx.newPage();
+      q.on('pageerror', (e) => errors.push(`lanes: ${e.message}`));
+      q.on('console', (x) => { if (x.type() === 'error' && !/GL Driver/.test(x.text())) errors.push(`lanes: ${x.text()}`); });
+      await q.addInitScript(() => {
+        const access = { inputs: new Map(), outputs: new Map(), onstatechange: null };
+        Object.defineProperty(navigator, 'requestMIDIAccess', { value: async () => access, configurable: true });
+      });
+      await q.goto(`${url}?demo`);
+      await q.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
+      const RET = await q.evaluate(() => ripple.L.RETURN_LANE);
+
+      // The Pad only through return A (its fader down, its send before the fader).
+      await q.evaluate(() => ripple.song.change('Pad to A', (w, r) => ripple.L.setTrack(w, r, 2, { gain: 0, sends: [1, 0], sendsPre: [true, false] })));
+      const retRms = () => q.evaluate(async () => {
+        const { render } = await import('./lite/render.js');
+        await ripple.song.sync();
+        const job = await ripple.song.renderJob(4, 6);
+        for (const t of job.tracks) t.mute = t.lane !== 2;
+        const out = render(ripple.engine.wasm, job);
+        let s = 0;
+        for (const v of out.left) s += v * v;
+        return Math.sqrt(s / out.left.length);
+      });
+      const before = await retRms();
+      assert.ok(before > 0.003, `return A sounds: ${before}`);
+      // Automation mode: lanes under return A, B and the master. Two points at the lane's
+      // bottom on return A's volume, drawn with the mouse.
+      await q.keyboard.press('Shift+A');
+      await q.waitForSelector(`canvas.ret-auto[data-lane="${RET}"]`);
+      assert.equal(await q.locator('canvas.ret-auto').count(), 3, 'a lane for each return and the master');
+      const laneAt = (lane, t, y) => q.evaluate(([lane, t, y]) => { const r = document.querySelector(`canvas.ret-auto[data-lane="${lane}"]`).getBoundingClientRect(); return { x: r.left + ripple.view.x(t), y: r.top + y }; }, [lane, t, y]);
+      for (const t of [0.2, 7]) {
+        const pt = await laneAt(RET, t, 63.5);
+        await q.mouse.click(pt.x, pt.y);
+        await q.waitForTimeout(150);
+      }
+      const drawn = await q.evaluate(() => ripple.song.returns()[0].automation.gain);
+      assert.equal(drawn?.length, 2, `two points: ${JSON.stringify(drawn)}`);
+      assert.ok(drawn.every((p) => p[1] < 0.01), `at silence: ${JSON.stringify(drawn)}`);
+      const after = await retRms();
+      assert.ok(after < before * 0.05, `the lane is heard in the render (${before} → ${after})`);
+      // A point dragged up, then deleted with a double-click.
+      const p0 = await laneAt(RET, drawn[1][0], 63.5);
+      await q.mouse.move(p0.x, p0.y);
+      await q.mouse.down();
+      await q.mouse.move(p0.x, p0.y - 30, { steps: 4 });
+      await q.mouse.up();
+      await q.waitForFunction(() => ripple.song.returns()[0].automation.gain[1][1] > 0.05);
+      await q.waitForTimeout(800);
+      const p1 = await laneAt(RET, drawn[1][0], 63.5 - 30);
+      await q.mouse.dblclick(p1.x, p1.y);
+      await q.waitForFunction(() => ripple.song.returns()[0].automation.gain?.length === 1, null, { timeout: 3000 });
+      // The master's lane: a ramp over a time selection dragged in its top strip; then
+      // Simplify and Clear with the master shown.
+      const MASTER = await q.evaluate(() => ripple.L.MASTER_LANE);
+      const s0 = await laneAt(MASTER, 1, 6), s1 = await laneAt(MASTER, 3, 6);
+      await q.mouse.move(s0.x, s0.y);
+      await q.mouse.down();
+      await q.mouse.move(s1.x, s1.y, { steps: 5 });
+      await q.mouse.up();
+      const range = await q.evaluate(() => ripple.ui.range && { start: ripple.ui.range.start, end: ripple.ui.range.end, lanes: [...ripple.ui.range.lanes] });
+      assert.ok(range && Math.abs(range.start - 1) < 0.05 && Math.abs(range.end - 3) < 0.05 && range.lanes[0] === MASTER, `a time selection on the master: ${JSON.stringify(range)}`);
+      await q.evaluate(() => ripple.commands.run('shape-sine'));
+      await q.waitForFunction(() => (ripple.L.masterOf(ripple.song.room).automation.gain?.length || 0) > 10, null, { timeout: 3000 });
+      assert.equal(await q.evaluate(() => ripple.ui.master), true, 'pressing the master lane shows the master');
+      assert.ok(await q.evaluate(() => ripple.commands.run('simplify-automation')), 'simplify runs on the master');
+      assert.ok(await q.evaluate(() => ripple.commands.run('clear-all-automation')), 'clear runs on the master');
+      await q.waitForFunction(() => !ripple.L.masterOf(ripple.song.room).automation.gain);
+      await q.keyboard.press('Shift+A');
+
+      // Monitor In on an unarmed Audio From track: track 4 listens to the Kick.
+      await q.evaluate(() => ripple.song.change('Audio From', (w, r) => ripple.L.setTrack(w, r, 3, { input: { from: 0, tap: 'mixer' } })));
+      const peak4 = async () => {
+        await q.evaluate(() => { ripple.engine.seek(0); });
+        await q.keyboard.press('Space');
+        let m = 0;
+        for (let i = 0; i < 12; i++) { await q.waitForTimeout(80); m = Math.max(m, await q.evaluate(() => ripple.engine.status.peaks[3] || 0)); }
+        await q.keyboard.press('Space');
+        await q.waitForFunction(() => !ripple.ui.playing);
+        return m;
+      };
+      const auto = await peak4();
+      await q.locator('.head[data-lane="3"] .mon-in').click();
+      await q.waitForFunction(() => ripple.song.tracks()[3].monitor === 'in' && ripple.song.monitorPlaced.get(3) === 'in');
+      assert.ok(!(await q.evaluate(() => ripple.ui.armed.has(3))), 'not armed');
+      const heard = await peak4();
+      assert.ok(auto < 0.001 && heard > 0.05, `Monitor In is heard unarmed (Auto ${auto}, In ${heard})`);
+      assert.ok(await q.evaluate(() => ripple.song.room.tracks.find((t) => t.lane === 3).monitor === 'in'), 'saved with the track');
+      await q.keyboard.press('Control+Alt+m');
+      assert.equal(await q.locator('#mixer .strip.track').nth(3).locator('.mon-in.on').count(), 1, 'the mixer strip shows it');
+      await q.keyboard.press('Control+Alt+m');
+
+      // The tempo changes while recording MIDI (notes keep their beats); recording audio, it's
+      // locked, and the toast says why.
+      await q.evaluate(() => ripple.song.change('Synth', (w, r) => ripple.L.setTrack(w, r, 4, { instrument: ripple.L.synthOf(null) })));
+      await q.locator('.head[data-lane="4"] .arm').click();
+      await q.waitForFunction(() => ripple.ui.armed.has(4));
+      await q.evaluate(() => { ripple.engine.seek(0); ripple.commands.run('record'); });
+      await q.waitForFunction(() => ripple.ui.recording && ripple.ui.playing && !(ripple.engine.status.counting > 0) && ripple.engine.position() > 0.4 * 48000, null, { timeout: 8000 });
+      const n1 = await q.evaluate(() => { const t = ripple.engine.position() / 48000; const from = ripple.ui.recording.from; ripple.midi.noteOn(60, 100); return { t, from }; });
+      await q.waitForTimeout(250);
+      await q.evaluate(() => ripple.midi.noteOff(60));
+      await q.evaluate(() => ripple.song.change('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: 90 })));
+      assert.equal(await q.evaluate(() => ripple.song.tempo().bpm), 90, 'the tempo changed while recording MIDI');
+      await q.waitForTimeout(400);
+      const t2 = await q.evaluate(() => { const t = ripple.engine.position() / 48000; ripple.midi.noteOn(64, 100); return t; });
+      await q.waitForTimeout(200);
+      await q.evaluate(() => ripple.midi.noteOff(64));
+      await q.keyboard.press('Space');
+      await q.waitForFunction(() => ripple.song.midiClips().some((c) => c.lane === 4), null, { timeout: 5000 });
+      const rec = await q.evaluate((t2) => {
+        const c = ripple.song.midiClips().find((x) => x.lane === 4);
+        const map = ripple.L.tempoMapOf(ripple.song.room);
+        // (The clip's notes in seconds from its start: back to beats at 90 bpm.)
+        return { notes: c.notes.map((n) => [n.p, ripple.L.beatAt(map, c.at + n.t) - ripple.L.beatAt(map, c.at)]), second: ripple.L.beatAt(map, t2) - ripple.L.beatAt(map, c.at) };
+      }, t2);
+      assert.equal(rec.notes.length, 2, JSON.stringify(rec));
+      assert.ok(Math.abs(rec.notes[0][1] - (n1.t - n1.from) * 2) < 0.1, `the first note keeps its beat: ${JSON.stringify(rec)} ${JSON.stringify(n1)}`);
+      assert.ok(Math.abs(rec.notes[1][1] - rec.second) < 0.1, `the second lands on its beat at 90 bpm: ${JSON.stringify(rec)}`);
+      await q.locator('.head[data-lane="4"] .arm').click();
+      await q.locator('.head[data-lane="3"] .arm').click();
+      await q.waitForFunction(() => ripple.ui.armed.has(3) && !ripple.ui.armed.has(4));
+      await q.evaluate(() => ripple.commands.run('record'));
+      await q.waitForFunction(() => ripple.ui.recording && ripple.ui.playing);
+      await q.evaluate(() => ripple.song.change('Tempo', (w, r) => ripple.L.setTempo(w, r, { bpm: 130 })));
+      assert.equal(await q.evaluate(() => ripple.song.tempo().bpm), 90, 'locked while recording audio');
+      assert.match(await q.textContent('#toast'), /locked while recording audio/);
+      await q.keyboard.press('Space');
+      await q.waitForFunction(() => !ripple.ui.recording && !ripple.ui.playing);
+      await q.locator('.head[data-lane="3"] .arm').click();
+
+      // Browser: tag a preset (T), put it in a collection (1), filter by the tag.
+      await q.keyboard.press('Control+Alt+b');
+      await q.waitForSelector('#browser:not([hidden])');
+      const PID = 'fpx-echo-Dub Delay';
+      await q.evaluate((id) => ripple.browser.select(id), PID);
+      await q.waitForFunction((id) => ripple.browser.selected?.id === id, PID);
+      await q.locator('#browser .br-list').focus();
+      await q.keyboard.press('t');
+      await q.waitForSelector('#browser input.br-rename');
+      await q.keyboard.type('Warm');
+      await q.keyboard.press('Enter');
+      await q.waitForFunction((id) => ripple.browser.marks.get(id)?.tags.includes('warm') && document.activeElement?.classList.contains('br-list'), PID);
+      await q.keyboard.press('1');
+      await q.waitForFunction((id) => ripple.browser.marks.get(id)?.colors.includes(1), PID);
+      await q.click('#browser .br-tag[data-tag="warm"]');
+      assert.deepEqual(await q.evaluate(() => ripple.browser.rows.map((r) => r.id)), [PID], 'the tag shows only what has it');
+      await q.click('#browser .br-tag[data-tag="warm"]');
+      assert.deepEqual(await q.evaluate(() => ripple.browser.search('#warm')), [PID], '#warm in the search too');
+      assert.deepEqual(await q.evaluate(() => ripple.browser.search('dub #warm')), [PID]);
+      assert.deepEqual(await q.evaluate(() => ripple.browser.search('tape #warm')), []);
+      await q.evaluate(() => ripple.browser.search(''));
+      assert.deepEqual(await q.evaluate(() => ripple.browser.showCollection(1)), [PID], 'and in the Favorites collection');
+      assert.ok(await q.evaluate(async () => (await (await import('./lite/library.js')).idbLibrary().all('tags')).some((r) => r.tags.includes('warm'))), 'kept in the library');
+
+      // Hot-swap: an Echo on track 1; its ⇄ opens the browser on Echo presets, ↓ and Enter
+      // load Dub Delay in its place (the same device, its place in the chain kept).
+      await q.evaluate(() => ripple.song.change('Echo', (w, r) => ripple.L.addDevice(w, r, 0, 'echo')));
+      await q.evaluate(() => { ripple.ui.master = false; ripple.ui.ret = null; ripple.ui.lane = 0; ripple.ui.sel = new Set(); });
+      await q.waitForSelector('#devices .device[data-kind="echo"] .dev-swap');
+      const chainBefore = await q.evaluate(() => ripple.song.tracks()[0].devices.map((d) => [d.id, d.kind]));
+      await q.click('#devices .device[data-kind="echo"] .dev-swap');
+      await q.waitForFunction(() => ripple.browser.hot?.kind === 'echo' && ripple.browser.selected?.kind === 'preset');
+      assert.ok(await q.evaluate(() => !document.querySelector('#browser .br-hot').hidden), 'the hot-swap bar shows');
+      await q.evaluate(() => ripple.browser.select('fpx-echo-Tape Slap'));
+      await q.locator('#browser .br-list').focus();
+      await q.keyboard.press('ArrowDown');
+      await q.waitForFunction(() => ripple.browser.selected?.name === 'Dub Delay');
+      await q.keyboard.press('Enter');
+      await q.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'echo')?.feedback === 0.8, null, { timeout: 3000 });
+      assert.deepEqual(await q.evaluate(() => ripple.song.tracks()[0].devices.map((d) => [d.id, d.kind])), chainBefore, 'in its place');
+      assert.ok(await q.evaluate(() => document.querySelector('#devices .device[data-kind="echo"]').classList.contains('hot')), 'the device shows it is hot-swapped');
+      await q.keyboard.press('Escape');
+      assert.equal(await q.evaluate(() => ripple.browser.hot), null, 'Esc ends hot-swap');
+
+      // Keyboard along the chain: a device clicked, → picks the next.
+      const devs = await q.evaluate(() => [...document.querySelectorAll('#devices .device[data-device]')].map((d) => d.dataset.device));
+      await q.click(`#devices .device[data-device="${devs[0]}"] .dev-head`, { position: { x: 4, y: 4 } });
+      assert.equal(await q.evaluate(() => ripple.ui.device?.id), devs[0]);
+      await q.keyboard.press('ArrowRight');
+      assert.equal(await q.evaluate(() => ripple.ui.device?.id), devs[1], '→ the next device');
+      await q.keyboard.press('End');
+      assert.equal(await q.evaluate(() => ripple.ui.device?.id), devs.at(-1));
+      await q.keyboard.press('ArrowLeft');
+      assert.equal(await q.evaluate(() => ripple.ui.device?.id), devs.at(-2), '← the one before');
+
+      // A pack from a .zip: its preset, sample and MIDI clip show under Packs and load.
+      const pk = await q.evaluate(async () => {
+        const { zip } = await import('./lite/zip.js');
+        const { makePreset } = await import('./lite/presets.js');
+        const { soundWav } = await import('./lite/kit.js');
+        const enc = new TextEncoder();
+        const bytes = zip([
+          { name: 'Test Pack/pack.json', bytes: enc.encode(JSON.stringify({ name: 'Test Pack', author: 'Check' })) },
+          { name: 'Test Pack/Presets/Glue.json', bytes: enc.encode(JSON.stringify(makePreset('glue', 'Pack Glue', { threshold: -20 }))) },
+          { name: 'Test Pack/Samples/Hit.wav', bytes: soundWav('kick') },
+          { name: 'Test Pack/Clips/Riff.json', bytes: enc.encode(JSON.stringify({ format: 'ripple-clip', name: 'Riff', loop: 4, notes: [{ p: 48, t: 0, d: 1, v: 100 }] })) },
+        ]);
+        const rec = await ripple.browser.importPack(bytes, 'test.zip');
+        const ids = [...ripple.browser.tree.nodes.keys()].filter((k) => k.startsWith(`pk-${rec.key}`));
+        return { key: rec.key, ids };
+      });
+      assert.equal(pk.ids.length, 7, `the pack, its 3 folders and 3 items: ${JSON.stringify(pk.ids)}`);
+      const glue = pk.ids.find((k) => k.endsWith('Glue.json'));
+      assert.ok(await q.evaluate(async (id) => { const n = ripple.browser.tree.get(id); return n.kind === 'preset' && n.preset.kind === 'glue'; }, glue));
+      const riff = pk.ids.find((k) => k.endsWith('Riff.json'));
+      assert.ok(await q.evaluate(async (id) => ripple.browser.load(id, { type: 'track', lane: 5, at: 0 }), riff), 'its MIDI clip loads');
+      await q.waitForFunction(() => ripple.song.midiClips().some((c) => c.lane === 5 && c.notes[0]?.p === 48));
+
+      // Preview Sync warps: a loop at another tempo plays at its speed with its pitch kept.
+      const pv = await q.evaluate(async () => {
+        const p = ripple.browser.preview;
+        p.setOn(true);
+        p.setSync(true);
+        const { soundWav, BEAT_BPM } = await import('./lite/kit.js');
+        await ripple.browser.preview.play('beat-check', 'Beat', async () => soundWav('beat'));
+        return { last: p.state.last, bpm: ripple.song.tempo().bpm, beat: BEAT_BPM };
+      });
+      assert.ok(pv.last && Math.abs(pv.last.rate - 1) > 0.01, `the loop needs speeding: ${JSON.stringify(pv)}`);
+      assert.equal(pv.last.playbackRate, 1, 'played at its own pitch');
+      assert.ok(Math.abs(pv.last.frames - pv.last.source / pv.last.rate) < 0.02 * pv.last.source, `warped to the tempo: ${JSON.stringify(pv)}`);
+      await q.evaluate(() => ripple.browser.preview.stop());
+      await q.keyboard.press('Control+Alt+b');
+
+      // The Info View (Shift+?): help for what is under the mouse.
+      await q.keyboard.press('Shift+?');
+      await q.waitForSelector('#info:not([hidden])');
+      const play = await q.locator('#play').boundingBox();
+      await q.mouse.move(play.x + 5, play.y + 5);
+      await q.mouse.move(play.x + 8, play.y + 8);
+      await q.waitForFunction(() => /Play or stop/.test(document.getElementById('info').textContent));
+      const kick = await q.evaluate(() => { const c = ripple.song.clips().find((x) => x.name === 'Kick'); const r = document.getElementById('ink').getBoundingClientRect(); return { x: r.left + ripple.view.x(c.at + 0.5), y: r.top + ripple.view.y(c.lane) + 40 }; });
+      await q.mouse.move(kick.x, kick.y);
+      await q.mouse.move(kick.x + 3, kick.y);
+      await q.waitForFunction(() => /Audio clip Kick/.test(document.getElementById('info').textContent));
+      await q.keyboard.press('Shift+?');
+      assert.ok(await q.evaluate(() => document.getElementById('info').hidden), 'Shift+? hides it');
+
+      // A scene's follow action: scene 1 (the Pad) goes on to scene 2 (the Kick) after a bar.
+      const scenes = await q.evaluate(async () => {
+        const L = ripple.L;
+        const ids = L.sessionOf(ripple.song.room).scenes.map((s) => s.id);
+        const pad = ripple.song.clips().find((c) => c.name === 'Pad'), k = ripple.song.clips().find((c) => c.name === 'Kick');
+        await ripple.song.change('Scenes', (w, r) => {
+          L.clipToSlot(w, r, pad.id, pad.lane, ids[0]);
+          L.clipToSlot(w, r, k.id, k.lane, ids[1]);
+          L.setSceneFollow(w, r, ids[0], { on: true, time: 4, a: 'next', chanceA: 100, chanceB: 0 });
+        });
+        return { ids, pad: pad.lane, kick: k.lane };
+      });
+      await q.keyboard.press('Tab');
+      await q.evaluate((id) => ripple.session.launchSceneOf(id), scenes.ids[0]);
+      await q.waitForFunction((l) => ripple.session.state.get(l)?.playing, scenes.pad, { timeout: 5000 });
+      await q.waitForFunction(({ l, id }) => ripple.session.state.get(l)?.playing?.scene === id, { l: scenes.kick, id: scenes.ids[1] }, { timeout: 6000 });
+      // Full-screen Session View.
+      await q.keyboard.press('Control+Shift+F');
+      assert.ok(await q.evaluate(() => document.body.classList.contains('session-full') && getComputedStyle(document.querySelector('main')).display === 'none'), 'the grid fills the window');
+      await q.keyboard.press('Control+Shift+F');
+      await q.keyboard.press('Space');
+      await lctx.close();
     }
 
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),

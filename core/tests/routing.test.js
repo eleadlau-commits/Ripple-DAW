@@ -119,3 +119,19 @@ test('punched MIDI keeps only the notes between the locators', () => {
   assert.deepEqual(L.punchNotes(notes, [2, 4]), [{ t: 2.5, d: 1 }, { t: 3.9, d: 0.10000000000000009 }]);
   assert.equal(L.punchNotes(notes, [-Infinity, Infinity]).length, 4);
 });
+
+test('the Monitor switch is kept per track, Auto by default, and only stored when set', () => {
+  const { w, room } = song();
+  assert.equal(L.tracksOf(w, room.id)[1].monitor, 'auto');
+  L.setTrack(w, room.id, 1, { monitor: 'in' });
+  L.setTrack(w, room.id, 2, { monitor: 'off' });
+  L.setTrack(w, room.id, 3, { monitor: 'loud' });
+  const t = L.tracksOf(w, room.id);
+  assert.deepEqual([t[0].monitor, t[1].monitor, t[2].monitor, t[3].monitor], ['auto', 'in', 'off', 'auto']);
+  const stored = (lane) => M.roomOf(w, room.id).tracks.find((x) => x.lane === lane);
+  assert.equal(stored(1).monitor, 'in');
+  assert.equal(stored(3)?.monitor, undefined, 'Auto is not written');
+  L.setTrack(w, room.id, 1, { monitor: 'auto' });
+  assert.equal(stored(1)?.monitor, undefined);
+  assert.deepEqual(L.MONITOR_MODES, ['in', 'auto', 'off']);
+});

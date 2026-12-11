@@ -678,3 +678,56 @@ button.dev-save:hover { color: var(--text); }
 .device.chain-rack.mapping .rack-chain-devices .knob[data-field] { outline: 1px dashed #c58cff; cursor: copy; }
 .device.drum-sampler { min-width: 320px; }
 .device.plugin-entry { min-width: 180px; }
+/* Live's Monitor switch (monitor.js): In, Auto, Off. */
+.monitor { display: inline-flex; gap: 0; margin-left: auto; }
+.monitor button.mon { width: auto; height: 18px; padding: 0 4px; font: 700 9px system-ui, sans-serif; border-radius: 0; color: var(--muted); }
+.monitor button.mon:first-child { border-radius: 4px 0 0 4px; }
+.monitor button.mon:last-child { border-radius: 0 4px 4px 0; }
+.monitor button.mon + button.mon { border-left: 0; }
+.monitor button.mon.on { background: #f5c542; border-color: #f5c542; color: #1a1400; }
+.monitor button.mon.mon-auto.on { background: #3a4050; border-color: #3a4050; color: var(--text); }
+.strip-io .io-monitor .monitor { margin-left: 0; }
+
+/* Return and master automation lanes (retlanes.js), in automation mode. */
+.ret-row.auto { height: var(--track-h); }
+.ret-row.auto .ret-lane { padding: 0; background: none; }
+canvas.ret-auto { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+.ret-row.master-row { border-top: 1px solid #2a2f3b; }
+.ret-row.master-row .ret-head .knobs { grid-column: 2 / 5; }
+.ret-row.auto .ret-head { grid-template-rows: auto auto auto; }
+.ret-row.auto .ret-head select.auto-param { position: static; grid-column: 2 / 5; justify-self: end; max-width: 100%; }
+
+/* Full-screen Session View (Ctrl+Shift+F): the grid takes the arrangement's place. */
+body.session-full.session-open { --ses-h: calc(100vh - var(--bar-h) - var(--dev-h)); }
+body.session-full.session-open main { display: none; }
+
+/* The Info View (info.js, Shift+?): bottom left, over the device panel's start. */
+.info { position: fixed; left: calc(var(--browser-w, 0px) + 8px); bottom: 8px; width: 240px; max-height: calc(var(--dev-h) - 16px); overflow: hidden; z-index: 7; padding: 10px 12px; background: #101218f2; border: 1px solid #2a2f3b; border-radius: 10px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5); pointer-events: none; }
+.info[hidden] { display: none; }
+.info h3 { margin: 0 0 4px; font: 700 12px system-ui, sans-serif; color: var(--accent); }
+.info p { margin: 0; font-size: 12px; line-height: 1.4; color: #c9ccd6; }
+body.info-open .devices { padding-left: 252px; }
+
+/* Hot-swap (chainnav.js) and keyboard selection in the device chain. */
+.dev-btn.dev-swap { font-size: 12px; }
+.device.hot { box-shadow: 0 0 0 2px #f5c542; }
+.device.hot .dev-swap { background: #f5c542; color: #1a1400; border-color: #f5c542; }
+
+/* Browser round two: collections, tags, the row menu, hot-swap's bar. */
+.br-hot { margin-top: 6px; padding: 4px 8px; border-radius: 6px; background: #f5c54222; border: 1px solid #f5c542; color: #f5c542; font-size: 11px; font-weight: 600; }
+.br-hot[hidden], .br-tags[hidden] { display: none; }
+.br-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+button.br-tag { padding: 1px 7px; border-radius: 10px; font-size: 11px; color: var(--muted); background: transparent; }
+button.br-tag.on { color: #031316; background: var(--accent); border-color: var(--accent); }
+.br-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dot); margin-right: 6px; vertical-align: 0; }
+.br-col small { float: right; color: #5b6070; }
+.br-marks { display: inline-flex; align-items: center; gap: 2px; margin-left: 6px; flex: none; }
+.br-marks .br-dot { width: 7px; height: 7px; margin: 0; }
+.br-marks .br-tagged { color: #737a8c; font-size: 10px; margin-left: 4px; }
+.br-menu { position: absolute; z-index: 20; min-width: 170px; padding: 4px; background: var(--panel); border: 1px solid #333949; border-radius: 8px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6); display: grid; gap: 2px; }
+.br-menu .br-mi { text-align: left; padding: 4px 8px; border: 0; background: transparent; font-size: 12px; }
+.br-menu .br-mi:hover { background: var(--panel-2); }
+.br-menu .br-mi.sub { padding-left: 16px; color: var(--muted); }
+.br-mcols { display: flex; gap: 4px; padding: 4px; }
+.br-mcol { width: 16px; height: 16px; padding: 0; border-radius: 50%; background: var(--dot); border: 2px solid transparent; }
+.br-mcol.on { border-color: #fff; }

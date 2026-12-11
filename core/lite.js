@@ -117,6 +117,11 @@
 //                absent: linked, looping with the clip) and, MIDI slots, groove (a GROOVES id).
 //                Arrangement clips (room.midi[], recordings) may have envLoop too.
 //   room.returns[] automation?: as a track's (absent when none)
+//   track        monitor?: 'in' | 'off' (absent: 'auto'), Live's Monitor switch: In plays the
+//                track's input (the interface's, or its Audio From) always, Auto while armed,
+//                Off never
+//   room.session scenes[].follow?: { on, time (beats after the scene launches), a, b
+//                (SCENE_FOLLOWS), chanceA, chanceB (0..100) }, a scene's follow action
 //   room.master  automation?: { gain?, [dev:<id>:<field>]: points } on MASTER_LANE (older songs'
 //                eqLow, compThreshold... keys move to the first device of their kind on read)
 //                room.session.quant: the global launch quantisation (LAUNCH_QUANTS, default '1':
@@ -1710,6 +1715,7 @@ function normTrackFields(saved, lane) {
     midiTo: laneOrNull(saved?.midiTo),
     // Its side of the crossfader: null, 'A' or 'B'.
     xfade: XFADE_SIDES.includes(saved?.xfade) ? saved.xfade : null,
+    monitor: MONITOR_MODES.includes(saved?.monitor) ? saved.monitor : 'auto',
     instrument: saved?.instrument ? synthOf(saved.instrument) : null,
     instrumentKind: INSTRUMENT_KINDS.includes(saved?.instrumentKind) ? saved.instrumentKind : 'synth',
     sampler: samplerOf(saved?.sampler),
@@ -1733,6 +1739,9 @@ const laneOrNull = (v) => (Number.isInteger(v) && v >= 0 && v < MAX_TRACKS ? v :
 // The taps a track can be heard at, as Live names them (the engine's codes are their indices).
 export const TAPS = [['pre', 'Pre FX'], ['post', 'Post FX'], ['mixer', 'Post Mixer']];
 export const XFADE_SIDES = ['A', 'B'];
+// Live's Monitor switch, as the engine names its modes (Monitor::In, Auto, Off).
+export const MONITOR_MODES = ['in', 'auto', 'off'];
+export const MONITOR_NAMES = { in: 'In', auto: 'Auto', off: 'Off' };
 // The master in the engine's commands (ripple_engine::MASTER_TRACK): its free chain, and as
 // an Audio From (resampling). The page names it MASTER_LANE.
 export const MASTER_TRACK = MASTER_LANE;
@@ -1966,7 +1975,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'plugins', 'automation', 'takeLanes', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'plugins', 'automation', 'takeLanes', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -3276,7 +3285,52 @@ function sceneOf(sc) {
   const out = { id: sc.id, name: typeof sc.name === 'string' ? sc.name.slice(0, 60) : '' };
   if (sc.bpm != null && Number.isFinite(Number(sc.bpm))) out.bpm = clamp(Math.round(Number(sc.bpm) * 100) / 100, 20, 999);
   if (sc.beats != null && Number.isFinite(Number(sc.beats))) out.beats = clamp(Math.round(Number(sc.beats)), 1, 16);
+  if (sc.follow && typeof sc.follow === 'object') out.follow = sceneFollowOf(sc.follow);
   return out;
+}
+
+// A scene's follow action (Live's, per scene): `time` beats after it launches, A or B by their
+// chances launches another scene (or stops).
+export const SCENE_FOLLOWS = ['none', 'stop', 'again', 'previous', 'next', 'first', 'last', 'any', 'other'];
+export function sceneFollowOf(x) {
+  const act = (a, d) => (SCENE_FOLLOWS.includes(a) ? a : d);
+  return {
+    on: !!x?.on,
+    time: clamp(Math.round(num(x?.time, 16) * 4) / 4, 0.25, 4096),
+    a: act(x?.a, 'next'), b: act(x?.b, 'none'),
+    chanceA: clamp(Math.round(num(x?.chanceA, 100)), 0, 100), chanceB: clamp(Math.round(num(x?.chanceB, 0)), 0, 100),
+  };
+}
+
+// Sets some of a scene's follow action ({ on?, time?, a?, b?, chanceA?, chanceB? }).
+export function setSceneFollow(world, roomId, id, changes) {
+  return writeSession(world, roomId, (ses) => {
+    const i = ses.scenes.findIndex((x) => x.id === id);
+    if (i < 0) return null;
+    const follow = sceneFollowOf({ ...sceneFollowOf(ses.scenes[i].follow), ...changes });
+    ses.scenes[i] = sceneOf({ ...ses.scenes[i], follow });
+    return ses.scenes[i].follow;
+  });
+}
+
+// Which scene a scene's follow action launches: its index in `count` scenes, -1 to stop, or
+// null for none. r (0..1) is the dice for the chances, r2 for Any and Other.
+export function sceneFollowTarget(follow, index, count, r = Math.random(), r2 = Math.random()) {
+  if (!follow?.on || count <= 0) return null;
+  const total = follow.chanceA + follow.chanceB;
+  if (total <= 0) return null;
+  const action = r * total < follow.chanceA ? follow.a : follow.b;
+  switch (action) {
+    case 'stop': return -1;
+    case 'again': return index;
+    case 'previous': return (index - 1 + count) % count;
+    case 'next': return (index + 1) % count;
+    case 'first': return 0;
+    case 'last': return count - 1;
+    case 'any': return Math.min(count - 1, Math.floor(r2 * count));
+    case 'other': return count < 2 ? index : (index + 1 + Math.min(count - 2, Math.floor(r2 * (count - 1)))) % count;
+    default: return null;
+  }
 }
 
 // The global launch quantisation (LAUNCH_QUANTS).

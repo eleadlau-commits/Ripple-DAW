@@ -634,8 +634,17 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   // While rolling, the tempo changes in the engine on the scene's launch frame (keeping the
   // beat there), together with its clips, made at the new tempo; the song takes it when the
   // engine says it landed. Stopped, it is the song's at once.
-  async function launchScene(scene) {
+  // A scene's follow action, waiting for its time: { scene, due (frame) }.
+  let sceneFollow = null;
+  // `at`: the frame it lands on, chosen already (a scene's follow action).
+  async function launchScene(scene, at = null) {
     const ses = session();
+    {
+      const sc0 = ses.scenes.find((x) => x.id === scene);
+      const lands = at ?? (ui.playing ? launchAt(pos(), { ...loopOpts(), quant: ses.quant }) : pos());
+      const map = L.tempoMap(sc0?.bpm != null ? L.tempoAfter(tempo(), { bpm: sc0.bpm }) : tempo());
+      sceneFollow = sc0?.follow?.on ? { scene, due: Math.round(L.timeAt(map, L.beatAt(map, lands / RATE) + sc0.follow.time) * RATE) } : null;
+    }
     const busy = new Set(ui.clips.map((c) => c.lane));
     const sc = ses.scenes.find((x) => x.id === scene);
     const lanes = ui.tracks.filter((t) => !t.group && (ses.slots[t.lane]?.[scene] || busy.has(t.lane) || st.get(t.lane)));
@@ -648,15 +657,15 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     else if (tempoToo && !ui.playing) await change('Scene tempo', (w, r) => L.setTempo(w, r, changes));
     else if (tempoToo) {
       const next = L.tempoAfter(was, changes);
-      const at = launchAt(pos(), { ...loopOpts(), quant: ses.quant });
-      const landed = Math.round(L.keepBeatAt(was, next, at / RATE) * RATE);
+      const lands = at ?? launchAt(pos(), { ...loopOpts(), quant: ses.quant });
+      const landed = Math.round(L.keepBeatAt(was, next, lands / RATE) * RATE);
       sceneTempo = { changes, next, mark: (engine.status.retimed || 0) + 1 };
-      engine.timing(timingMessage(next), { keep: true, at });
+      engine.timing(timingMessage(next), { keep: true, at: lands });
       // Launched on the same frame, made at the scene's tempo where it lands.
-      await launch(lanes.map((t) => ({ lane: t.lane, scene, at, made: { tempo: next, frame: landed } })));
+      await launch(lanes.map((t) => ({ lane: t.lane, scene, at: lands, made: { tempo: next, frame: landed } })));
       return;
     }
-    await launch(lanes.map((t) => ({ lane: t.lane, scene })));
+    await launch(lanes.map((t) => ({ lane: t.lane, scene, ...(at != null ? { at } : {}) })));
   }
   const stopTrack = (lane) => launch(lanesOf(lane).map((l) => ({ lane: l, scene: null })));
   // Stops a track at the quantisation of the slot it plays (Gate and Repeat let go).
@@ -1306,8 +1315,28 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
 
   // Each frame: requests due take over, jumps of the playhead are followed, held Repeat clips
   // go again, slot recordings that ended land, and it is drawn.
+  // A scene's follow action comes due: the scene it picks is launched on that frame (asked a
+  // little before, so it lands exactly), or every clip stops there.
+  const FOLLOW_LEAD = 0.3 * RATE;
+  function sceneFollowDue(p) {
+    if (!sceneFollow) return;
+    if (!ui.playing) { sceneFollow = null; return; }
+    if (p < sceneFollow.due - FOLLOW_LEAD) return;
+    const { scene, due } = sceneFollow;
+    sceneFollow = null;
+    const ses = session();
+    const i = ses.scenes.findIndex((x) => x.id === scene);
+    if (i < 0) return;
+    const to = L.sceneFollowTarget(ses.scenes[i].follow, i, ses.scenes.length);
+    if (to === -1) {
+      const lanes = [...st].filter(([, x]) => x.playing || x.queued).map(([l]) => l);
+      if (lanes.length) launch(lanes.map((lane) => ({ lane, scene: null, at: Math.max(due, p) })));
+    } else if (to != null) launchScene(ses.scenes[to].id, Math.max(due, p));
+  }
+
   function frame() {
     const p = pos();
+    sceneFollowDue(p);
     const now = performance.now();
     if (ui.playing && last) {
       const expect = last.pos + ((now - last.time) / 1000) * RATE;
@@ -1477,13 +1506,26 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const focusedKey = props.contains(document.activeElement) ? document.activeElement.dataset.k : null;
     const opt = (list, names, v) => list.map((x) => `<option value="${x}"${x === v ? ' selected' : ''}>${names[x] ?? x}</option>`).join('');
     const sceneOpts = (v) => `<option value="">Scene…</option>${ses.scenes.map((x, i) => `<option value="${x.id}"${x.id === v ? ' selected' : ''}>${esc(x.name || String(i + 1))}</option>`).join('')}`;
+    const sf = L.sceneFollowOf(sc?.follow);
     if (sel.col === 'scene' && sc) {
       props.innerHTML = `<div class="pp-title"><b>Scene ${esc(sc.name || String(sel.scene + 1))}</b><span>Launching it sets the song's tempo and meter when they are set here (empty: unchanged)</span></div>
         <div class="pp-group"><span class="pp-label">Tempo</span><label class="pp-field"><input data-k="bpm" type="number" min="20" max="999" step="0.01" placeholder="${t.bpm}" value="${sc.bpm ?? ''}"> bpm</label>
-        <span class="pp-label">Meter</span><label class="pp-field"><input data-k="beats" type="number" min="1" max="16" step="1" placeholder="${t.beats}" value="${sc.beats ?? ''}"> / 4</label></div>`;
+        <span class="pp-label">Meter</span><label class="pp-field"><input data-k="beats" type="number" min="1" max="16" step="1" placeholder="${t.beats}" value="${sc.beats ?? ''}"> / 4</label></div>
+        <div class="pp-group${sf.on ? '' : ' off'}"><label class="pp-check pp-label" title="The scene's follow action: after its time, launch another scene by the chances of A and B"><input data-k="fon" type="checkbox"${sf.on ? ' checked' : ''}> Follow</label>
+          <label class="pp-field" title="Bars.beats.sixteenths after the scene launches"><input data-k="ftime" class="bbs" value="${fmtBBS(sf.time, t.beats)}"></label>
+          <span class="pp-sub">A</span><select data-k="fa">${opt(L.SCENE_FOLLOWS, FOLLOW_NAMES, sf.a)}</select><label class="pp-field" title="Chance of A"><input data-k="fca" type="number" min="0" max="100" step="1" value="${sf.chanceA}">%</label>
+          <span class="pp-sub">B</span><select data-k="fb">${opt(L.SCENE_FOLLOWS, FOLLOW_NAMES, sf.b)}</select><label class="pp-field" title="Chance of B"><input data-k="fcb" type="number" min="0" max="100" step="1" value="${sf.chanceB}">%</label></div>`;
       const set = (k) => (e) => { const v = e.target.value.trim(); change('Scene tempo', (w, r) => L.setSceneTempo(w, r, sc.id, { [k]: v === '' ? null : Number(v) })); };
       props.querySelector('[data-k=bpm]').onchange = set('bpm');
       props.querySelector('[data-k=beats]').onchange = set('beats');
+      const follow = (changes) => change('Scene follow action', (w, r) => L.setSceneFollow(w, r, sc.id, changes));
+      const q = (k) => props.querySelector(`[data-k=${k}]`);
+      q('fon').onchange = () => follow({ on: q('fon').checked });
+      q('ftime').onchange = () => { const b = parseBBS(q('ftime').value, t.beats); if (b > 0) follow({ time: b }); else renderProps(); };
+      q('fa').onchange = () => follow({ a: q('fa').value });
+      q('fb').onchange = () => follow({ b: q('fb').value });
+      q('fca').onchange = () => follow({ chanceA: Number(q('fca').value) });
+      q('fcb').onchange = () => follow({ chanceB: Number(q('fcb').value) });
     } else if (!slot) {
       const rec = canRecord(sel.lane) ? 'Press ● to record into it (it starts and ends on the global quantisation, then loops)' : track?.group ? 'A group\'s slots launch its tracks\' clips' : 'Drag a clip here from the arrangement, double-click for a MIDI clip (instrument tracks), or arm the track (A) to record into it';
       props.innerHTML = `<div class="pp-title"><b>${esc(track?.name || 'Track')} · empty slot</b><span>${rec}</span></div>`;

@@ -23,6 +23,10 @@ import { createBrowser, DRAG_TYPE } from './browser.js';
 import { createArrange } from './arrange-ui.js';
 import { createClipEnv } from './clipenv.js';
 import { createExporter } from './exporter.js';
+import { monitorSwitch, canMonitor } from './monitor.js';
+import { createRetLanes } from './retlanes.js';
+import { createChainNav } from './chainnav.js';
+import { createInfo } from './info.js';
 import * as A from '../../../core/arrange.js';
 import { Autosave, idbStore, memoryStore, holdSession, when } from './autosave.js';
 import { pack } from '../../../core/bundle.js';
@@ -166,9 +170,12 @@ const mixActions = {
   selectReturn: (i) => selectReturn(i),
   showMaster: () => showMaster(true),
   toggleArm: (lane) => toggleArm(lane),
+  setMonitor: (lane, mode) => setMonitor(lane, mode),
   addReturn: () => addReturn(),
 };
-const returnRows = createReturnRows({ root: $('returns'), song, engine, change, ui, actions: mixActions });
+// Return and master automation lanes, under their rows (automation mode).
+const retLanes = createRetLanes({ view, song, change, ui, autorec, toast: (t) => toast(t) });
+const returnRows = createReturnRows({ root: $('returns'), song, engine, change, ui, actions: mixActions, lanes: retLanes });
 const mixer = createMixer({ root: $('mixer'), song, engine, change, ui, actions: mixActions });
 const roll = createPianoRoll({ root: $('roll'), song, change, ui, onClose: closeRoll });
 new ResizeObserver(() => { if (roll.id) roll.resize(); }).observe($('roll'));
@@ -195,11 +202,27 @@ const session = createSession({
   // Slot recordings use the page's MIDI capture (made just below).
   midiRec: { start: () => midi.startRecording(), recorded: (from, to) => midi.recorded(from, to), stop: () => midi.stopRecording(0, 0) },
 });
-// While anything records, the tempo stays (a change would move the beats under the takes).
-song.tempoLocked = () => ui.recording || session.recording;
+// While audio records, the tempo stays: an audio take is played to the beat as it is now, and
+// a tempo change would move the beats under it. Recording MIDI alone, the tempo may change (as
+// in Live): the notes are kept in beats. Session slots recording keep it too.
+const recordingAudio = () => !!ui.recording && [...ui.armed].some((l) => ui.tracks[l] && !ui.tracks[l].instrument && !ui.tracks[l].group);
+song.tempoLocked = () => recordingAudio() || session.recording;
 song.onTempoLocked = () => {
   $('bpm').value = song.tempo().bpm;
-  toast('Stop recording to change the tempo: the takes keep the beat they were played to');
+  toast(session.recording
+    ? 'The tempo waits while Session slots record: stop them to change it'
+    : 'The tempo is locked while recording audio: an audio take keeps the tempo it was played to. Recording only MIDI, the tempo can change');
+};
+// The tempo changed while recording MIDI: the notes played so far, where recording began and
+// the punch points move with their beats, as the playhead does in the engine.
+song.onTempoMoved = (before, after) => {
+  if (!ui.recording) return;
+  const a = L.tempoMap(before), b = L.tempoMap(after);
+  const move = (t) => (Number.isFinite(t) ? L.timeAt(b, L.beatAt(a, t)) : t);
+  midi.retime(move);
+  ui.recording.from = move(ui.recording.from);
+  ui.recording.punch = ui.recording.punch.map(move);
+  if (ui.recording.loop) ui.recording.loop = { start: Math.round(move(ui.recording.loop.start / RATE) * RATE), end: Math.round(move(ui.recording.loop.end / RATE) * RATE) };
 };
 // The browser (Ctrl+Alt+B): sounds, samples, devices, plug-ins and clips to load.
 const browser = createBrowser({
@@ -218,6 +241,14 @@ const browser = createBrowser({
   },
 });
 window.addEventListener('ripple:browser', (e) => $('browser-btn').classList.toggle('on', e.detail));
+// The device chain: ⇄ on a device hot-swaps it from the browser; ← → move along the chain.
+const chainNav = createChainNav({
+  root: $('devices'), ui,
+  lane: () => (ui.master ? L.MASTER_LANE : ui.ret != null ? L.RETURN_LANE + ui.ret : ui.lane),
+  onSwap: (t) => browser.hotSwap(t),
+});
+// The Info View (Shift+?): what the thing under the mouse is and does.
+const info = createInfo({ root: $('info'), toast: (t) => toast(t) });
 window.addEventListener('ripple:save-preset', (e) => browser.savePreset(e.detail.kind, e.detail.lane, e.detail.id));
 // Rows dragged from the browser: onto a track's head, a Session slot, or the device chain.
 browser.target($('heads'), (e) => {
@@ -236,7 +267,15 @@ browser.target($('devices'), (e) => {
   return { type: 'chain', lane: ui.ret != null ? L.RETURN_LANE + ui.ret : ui.lane, ...(into ? { into } : {}) };
 });
 
+// Full-screen Session View: the grid takes the arrangement's place too (the devices stay).
+function setSessionFull(on) {
+  if (on && !session.open) toggleSession();
+  document.body.classList.toggle('session-full', on);
+  $('session-full-btn')?.classList.toggle('on', on);
+  if (on) toast('Full-screen Session View (Ctrl+Shift+F to go back)');
+}
 function toggleSession() {
+  if (session.open) document.body.classList.remove('session-full');
   session.setOpen(!session.open);
   $('session-btn').classList.toggle('on', session.open);
   if (session.open) roll.blur();
@@ -505,6 +544,7 @@ function renderHeads() {
       el.title = `${label} is automated: moving it overrides the automation (Re-enable Automation plays it again)`;
     }
     heads[t.lane] = { vol, pan, t };
+    if (canMonitor(t)) row.querySelector('.knobs').append(monitorSwitch(t.monitor, (m) => setMonitor(t.lane, m)));
     vol.dataset.map = `track:${t.lane}:gain`; // MIDI mapping (midimap.js)
     pan.dataset.map = `track:${t.lane}:pan`;
     if (ui.auto) {
@@ -811,6 +851,7 @@ function frame() {
   for (let i = 0; i < meters.length; i++) if (meters[i]) setTransform(meters[i], `scaleX(${Math.min(1, (s.peaks[i] || 0) * 1.4)})`);
   devices.meter(s);
   returnRows.frame(s);
+  retLanes.draw(pos);
   mixer.frame(s, pos);
   ui.playhead = pos;
   if (roll.id && ui.playing) roll.tick();
@@ -837,6 +878,25 @@ setInterval(() => { if (document.hidden) session.frame(); }, 250);
 // ---- Pointer ----
 
 const ink = $('ink');
+// What the Info View says about the timeline under the mouse.
+info.provide(ink, (e) => {
+  const r = ink.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  if (y < LOOP_H) return 'Loop brace: drag to set the loop, Ctrl+L turns it on or off';
+  if (y >= SECTION_Y && y < RULER_H) return 'Sections: click one to jump there, drag its mark to move it, double-click to add or rename one';
+  if (y < RULER_H) return 'Ruler: click or drag to move the playhead';
+  if (inTempoLane(y)) return 'Tempo lane: double-click for a tempo change, drag one up and down, double-click it (or Alt+R) to ramp to the next';
+  const lane = view.lane(y);
+  if (ui.auto && autoLane(x, y) != null) return `Automation lane (${L.autoName(ui.tracks[lane], autoKey(lane))}): click to add a point, drag to move it (Shift: only its value), Alt-drag a line to curve it, double-click a point to delete it; B draws steps`;
+  const g = grab(ui.clips, view, x, y);
+  if (g) {
+    const c = g.clip;
+    const part = { start: 'drag to trim its start', end: 'drag to trim its end', fadeIn: 'drag to fade it in', fadeOut: 'drag to fade it out' }[g.part];
+    return `${c.midi ? 'MIDI clip' : 'Audio clip'} ${c.name}: ${part || `drag to move it (Alt: a copy), ${c.midi ? 'double-click to edit its notes' : 'double-click the waveform for a warp marker'}; Alt+E its envelopes`}`;
+  }
+  const t = ui.tracks[lane];
+  return t ? `${t.name}: drag across it for a time selection${t.instrument ? ', double-click for a new MIDI clip' : '; drop audio files here'}` : null;
+});
+info.provide($('returns'), (e) => (e.target.closest?.('canvas.ret-auto') ? `Automation lane (${e.target.closest('.ret-row')?.querySelector('.name')?.textContent || 'Master'}): click to add a point, drag to move, Alt-drag to curve, double-click to delete; drag in its top strip for a time selection (Insert Shape)` : null));
 const local = (e) => { const r = ink.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
 const snapped = (t, e) => (e?.altKey || !ui.snap ? Math.max(0, t) : snap(t, song.tempo(), view.pps, ui.gridPx));
 const laneAt = (y) => Math.max(0, Math.min(L.MAX_TRACKS - 1, view.lane(y)));
@@ -1172,13 +1232,13 @@ const ownerOfLane = (lane) => (L.isMasterLane(lane) ? L.masterTrack(song.room) :
 // A device knob's right-click: its automation lane, in automation mode.
 window.addEventListener('ripple:show-automation', (e) => {
   const { lane, key } = e.detail;
-  // Return tracks and the master have no lane on the timeline: their automation is written with
-  // the Automation Arm, and shapes go on the tracks.
-  if (L.isReturnLane(lane) || L.isMasterLane(lane)) {
-    const n = ownerOfLane(lane)?.automation?.[key]?.length || 0;
-    return toast(n ? `${L.autoName(ownerOfLane(lane), key)} is automated (${n} points): record over it with the Automation Arm, or move it to override` : 'Turn on the Automation Arm (A) and record to automate it');
-  }
+  // Return tracks and the master show theirs under their rows.
   ui.autoKeys.set(lane, key);
+  if (L.isReturnLane(lane) || L.isMasterLane(lane)) {
+    if (!ui.auto) toggleAutomation();
+    else returnRows.render();
+    return;
+  }
   timeline.dirty = true;
   if (!ui.auto) toggleAutomation();
   else renderHeads();
@@ -1199,12 +1259,12 @@ function autoLane(x, y) {
 function insertAutoShape(kind) {
   const r = ui.range;
   if (!r || !(r.end > r.start)) return toast('Select a time range first (drag across a lane)');
-  const lanes = [...(r.lanes || [ui.lane])].filter((l) => ui.tracks[l]);
+  const lanes = [...(r.lanes || [ui.lane])].filter((l) => ownerOfLane(l));
   const period = Math.min(60 / L.bpmAt(L.tempoMapOf(song.room), r.start), gridStep(song.tempo(), view.pps, ui.gridPx) * 4);
   change(`Insert ${SHAPES.find((x) => x.id === kind).name.toLowerCase()}`, (w, rid) => {
     for (const lane of lanes) {
       const key = autoKey(lane);
-      const t = L.tracksOf(w, rid)[lane];
+      const t = L.ownerOf(w, rid, lane);
       L.setAutomation(w, rid, lane, key, insertShape(t.automation[key] || [], shapePoints(kind, r.start, r.end, key, { period }), r.start, r.end, key));
     }
   });
@@ -1215,6 +1275,7 @@ function toggleAutomation() {
   ui.auto = !ui.auto;
   document.body.classList.toggle('automation', ui.auto);
   renderHeads();
+  returnRows.render();
   toast(ui.auto ? 'Automation mode: click a lane to add points, drag to move, double-click to delete (Shift+A to leave)' : 'Automation mode off');
 }
 
@@ -1577,6 +1638,22 @@ async function playStop() {
 function disarmAll() {
   for (const l of ui.armed) engine.arm(l, false);
   ui.armed.clear();
+}
+
+// Live's Monitor switch: In on an audio track listening to the interface opens the input
+// (Audio From needs none); the engine hears it from the song (song.js).
+async function setMonitor(lane, mode) {
+  const t = ui.tracks[lane];
+  if (!t || !L.MONITOR_MODES.includes(mode)) return;
+  if (mode === 'in' && !t.instrument && t.input.from == null) {
+    try {
+      await engine.openInput();
+      engine.trackInput(lane, 0, false);
+    } catch (e) {
+      toast(`No audio input: ${e.message}`);
+    }
+  }
+  await change(`Monitor ${L.MONITOR_NAMES[mode]}`, (w, r) => L.setTrack(w, r, lane, { monitor: mode }));
 }
 
 async function toggleArm(lane) {
@@ -1975,10 +2052,15 @@ add({ id: 'add-return', name: 'Insert a return track (reverb)', keys: ['Ctrl+Alt
 add({ id: 'add-return-delay', name: 'Insert a return track (delay)', when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('delay') });
 add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, i)); } });
 add({ id: 'automation', name: 'Automation mode: draw volume, pan, sends and device settings (right-click a device knob to automate it)', keys: ['Shift+A'], run: toggleAutomation });
+// The lane the automation commands act on: the master or the return shown, else the selected
+// track.
+const autoTarget = () => (ui.master ? L.MASTER_LANE : ui.ret != null ? L.RETURN_LANE + ui.ret : ui.lane);
+const autoOwner = () => ownerOfLane(autoTarget());
+const ownerName = () => (ui.master ? 'the master' : ui.ret != null ? 'the return' : 'the selected track');
 add({
-  id: 'clear-automation', name: 'Clear the selected track\'s automation (the parameter its lane shows)',
-  when: () => !!ui.tracks[ui.lane]?.automation[autoKey(ui.lane)],
-  run: () => change('Clear automation', (w, r) => L.setAutomation(w, r, ui.lane, autoKey(ui.lane), [])),
+  id: 'clear-automation', name: 'Clear the selected track\'s automation (the parameter its lane shows; the master or a return when shown)',
+  when: () => !!autoOwner()?.automation[autoKey(autoTarget())],
+  run: () => { const lane = autoTarget(); change('Clear automation', (w, r) => L.setAutomation(w, r, lane, autoKey(lane), [])); },
 });
 for (const sh of SHAPES) add({ id: `shape-${sh.id}`, name: `Insert shape: ${sh.name} over the time selection (automation)`, when: () => !!ui.range, run: () => insertAutoShape(sh.id) });
 add({ id: 'draw-mode', name: 'Draw Mode: drag across an automation lane to draw steps on the grid', keys: ['B'], run: () => { ui.drawMode = !ui.drawMode; document.body.classList.toggle('draw-mode', ui.drawMode); toast(ui.drawMode ? 'Draw Mode on: drag across a lane to draw steps on the grid (B)' : 'Draw Mode off'); } });
@@ -1986,19 +2068,19 @@ add({ id: 'lock-envelopes', name: 'Lock Envelopes: automation stays put when cli
 add({ id: 'automation-arm', name: 'Automation Arm: write automation from moves made while recording', keys: ['Alt+A'], run: toggleAutoArm });
 add({ id: 'reenable-automation', name: 'Re-enable Automation: play the envelopes overridden by hand again', keys: ['Alt+Shift+A'], when: () => autorec.overrides > 0, run: reenableAutomation });
 add({
-  id: 'simplify-automation', name: 'Simplify the selected track\'s envelope (the parameter its lane shows)',
-  when: () => (ui.tracks[ui.lane]?.automation[autoKey(ui.lane)]?.length || 0) > 2,
+  id: 'simplify-automation', name: 'Simplify the selected track\'s envelope (the parameter its lane shows; the master or a return when shown)',
+  when: () => (autoOwner()?.automation[autoKey(autoTarget())]?.length || 0) > 2,
   run: () => {
-    const key = autoKey(ui.lane), pts = ui.tracks[ui.lane].automation[key];
+    const lane = autoTarget(), key = autoKey(lane), pts = autoOwner().automation[key];
     const next = L.simplifyPoints(pts, key);
-    change('Simplify envelope', (w, r) => L.setAutomation(w, r, ui.lane, key, next));
+    change('Simplify envelope', (w, r) => L.setAutomation(w, r, lane, key, next));
     toast(`Envelope simplified: ${pts.length} points to ${next.length}`);
   },
 });
 add({
-  id: 'clear-all-automation', name: 'Clear all of the selected track\'s automation',
-  when: () => Object.keys(ui.tracks[ui.lane]?.automation || {}).length > 0,
-  run: () => change('Clear all automation', (w, r) => { for (const k of Object.keys(ui.tracks[ui.lane].automation)) L.setAutomation(w, r, ui.lane, k, []); }),
+  id: 'clear-all-automation', name: 'Clear all of the selected track\'s automation (the master or a return when shown)',
+  when: () => Object.keys(autoOwner()?.automation || {}).length > 0,
+  run: () => { const lane = autoTarget(), keys = Object.keys(autoOwner().automation); change('Clear all automation', (w, r) => { for (const k of keys) L.setAutomation(w, r, lane, k, []); }); toast(`Cleared ${ownerName()}'s automation`); },
 });
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
@@ -2054,6 +2136,8 @@ add({ id: 'palette', name: 'Show all commands', keys: ['Ctrl+K'], run: () => ope
 add({ id: 'export', name: 'Export audio…', keys: ['Ctrl+Shift+R'], run: openExport });
 add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run: toggleDevices });
 add({ id: 'session', name: 'Session View: the clip-launch grid, or back to the arrangement', keys: ['Tab'], run: toggleSession });
+add({ id: 'session-full', name: 'Full-screen Session View: the clip grid fills the window (again: back)', keys: ['Ctrl+Shift+F'], run: () => setSessionFull(!document.body.classList.contains('session-full')) });
+add({ id: 'info', name: 'Info View: what the control under the mouse does', keys: ['?'], run: () => info.setOpen() });
 add({ id: 'record-session', name: 'Record the Session into the Arrangement (again to stop)', keys: ['Shift+F9'], run: () => session.toggleArrangementRecord() });
 add({ id: 'session-record', name: 'Session Record: armed tracks record into the selected scene\'s slots', when: () => session.open, run: () => session.sessionRecord() });
 add({ id: 'stop-all', name: 'Stop all clips (Session View)', run: () => session.stopAllClips() });
@@ -2175,6 +2259,7 @@ document.addEventListener('keydown', (e) => {
   lastKey = e;
   if (midimap.key(e)) { e.preventDefault(); return; }
   if (browser.key(e)) { e.preventDefault(); return; }
+  if (chainNav.key(e)) { e.preventDefault(); return; }
   if (roll.key(e)) { e.preventDefault(); return; }
   if (clipenv.key(e)) { e.preventDefault(); return; }
   if (session.key(e)) { e.preventDefault(); return; }
@@ -2356,4 +2441,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap, browser, autorec, timeline, L, clipenv, arrange }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, ui, roll, session, mixer, autosave, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, info, retLanes, chainNav }; // for the console and the browser test
