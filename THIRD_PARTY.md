@@ -141,3 +141,29 @@ modelled with filters.
 | Running maximum in constant time per bin | M. van Herk, "A fast algorithm for local minimum and maximum filters on rectangular and octagonal kernels", Pattern Recognition Letters 13, 1992 |
 | Arctangent polynomial | M. Abramowitz and I. A. Stegun, *Handbook of Mathematical Functions*, 1964, formula 4.4.47 |
 | Auto-warp beat tracking | D. P. W. Ellis, "Beat Tracking by Dynamic Programming", Journal of New Music Research 36(1), 2007 |
+
+## Round four sound (`engine/crates/ripple-engine/src/fx4.rs`, `modulators.rs`, `analog.rs`, `electric.rs`, the Simpler modes in `sampler.rs`, the user impulse response in `hybrid.rs`; `core/sound4.js`, `app/web/lite/devices4.js`)
+
+All written for Ripple from the published descriptions below; no code was copied, and nothing
+was taken from Ableton's devices or any other product (device names and controls follow the
+common vocabulary of DAW effects and instruments). A user impulse response is the person's own
+file, converted to the project's 48 kHz float WAV and kept in the song.
+
+| What | Source |
+|---|---|
+| Pedal's curves (tanh, hard clip, biased tanh) anti-aliased by their antiderivatives | J. D. Parker, V. Zavalishin and E. Le Bivic, "Reducing the Aliasing of Nonlinear Waveshaping Using Continuous-Time Convolution", DAFx-16, 2016 |
+| Pedal's overdrive mid hump (high-pass before the clipper, low-pass after) | D. T. Yeh, J. S. Abel and J. O. Smith, "Simplified, physically-informed models of distortion and overdrive guitar effects pedals", DAFx-07, 2007 |
+| Pedal's tone stack, Resonators' input filter | Robert Bristow-Johnson, "Cookbook formulae for audio EQ biquad filter coefficients" (public) |
+| Erosion (a short delay moved by a sine or a band of noise: phase modulation) | J. O. Smith, *Physical Audio Signal Processing* (CCRMA, 2010), "Variable delay lines" and "Vibrato simulation" |
+| Vinyl Distortion's tracing (even-order) and pinch (odd-order, opposite per channel) distortion | J. G. Woodward, "Stereo playback distortion", JAES 11(2), 1963 |
+| Resonators: tuned feedback combs with a damping low-pass (Karplus-Strong), Mode B by negative feedback | K. Karplus and A. Strong, "Digital synthesis of plucked-string and drum timbres", Computer Music Journal 7(2), 1983; D. A. Jaffe and J. O. Smith, "Extensions of the Karplus-Strong plucked-string algorithm", same issue |
+| Tuner's pitch (YIN) | A. de Cheveigné and H. Kawahara, "YIN, a fundamental frequency estimator for speech and music", JASA 111(4), 2002 |
+| Spectrum's bands | the output analyser's own (`master.rs`) |
+| LFO, Envelope Follower, Shaper: waves and tempo sync as Auto Filter's; peak follower with separate rise and fall (one-pole) | U. Zölzer (ed.), *DAFX*, 2nd ed. (Wiley, 2011), ch. 4 "Nonlinear processing" |
+| Analog's oscillators (polyBLEP saw and pulse) | V. Välimäki and A. Huovilainen, "Antialiasing oscillators in subtractive synthesis", IEEE Signal Processing Magazine 24(2), 2007 |
+| Analog's filters (zero-delay-feedback state-variable filter) | V. Zavalishin, *The Art of VA Filter Design* (Native Instruments, 2012), ch. 4; A. Simper, "Linear trapezoidal integrated SVF" (Cytomic, 2013) |
+| Electric's hammer (a raised-cosine force pulse, shorter for harder felt and blows) | A. Stulov, "Hysteretic model of the grand piano hammer felt", JASA 97(4), 1995 |
+| Electric's tine and tone bar (modal resonators; the clamped-free beam's overtone ratio 6.27) | J. O. Smith, *Physical Audio Signal Processing*, "Modal representation"; N. H. Fletcher and T. D. Rossing, *The Physics of Musical Instruments*, 2nd ed. (Springer, 1998), ch. 2 |
+| Electric's pickup (asymmetric saturating function of the tine's displacement) | M. Shear, "Electric piano modelling", MSc thesis, UC Santa Barbara, 2011; F. Pfeifle and R. Bader, "Real-time finite-difference physical models of musical instruments on a FPGA", DAFx-12, 2012 |
+| The Sampler's slices at a song tempo (each slice cut to its length at the song's tempo, with a short fade) | the "beats" style of slice-based time stretching, e.g. U. Zölzer (ed.), *DAFX*, ch. 7 "Time-segment processing" |
+| Hybrid Reverb's user impulse response (energy-normalised, played by our own partitioned convolution) | W. G. Gardner, "Efficient convolution without input-output delay", JAES 43(3), 1995 (as for the convolution reverb) |

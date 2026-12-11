@@ -12,7 +12,7 @@ import { KIT_PADS, SOUND_NAMES, mediaId } from './kit.js';
 
 export const FORMAT = 'ripple-preset';
 export const VERSION = 1;
-export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm'];
+export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric'];
 // Devices whose settings a preset can hold: every kind of the chain (core/lite.js DEVICE_KINDS:
 // audio and MIDI effects, and the Audio Effect Rack with all it holds), not the plug-ins.
 // Instrument, Drum and MIDI Effect Racks are presets too (rack presets: chains, zones, macros,
@@ -20,7 +20,7 @@ export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', '
 export const RACK_PRESETS = ['instrumentRack', 'drumRack', 'midiRack'];
 export const DEVICE_KINDS = [...new Set([...Object.keys(L.DEVICE_SETTINGS), ...L.AUDIO_KINDS, ...L.MIDI_KINDS, 'rack', ...RACK_PRESETS])];
 export const KIND_NAMES = {
-  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM',
+  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric',
   ...Object.fromEntries(L.DEVICES.map((d) => [d.key, d.name])),
   ...Object.fromEntries(DEVICE_KINDS.filter((k) => !L.DEVICE_SETTINGS[k]).map((k) => [k, L.DEVICE_KINDS[k].name])),
 };
@@ -35,6 +35,8 @@ export function settingsOf(kind, x) {
   if (kind === 'wavetable') return L.wavetableOf(x);
   if (kind === 'drift') return L.driftOf(x);
   if (kind === 'fm') return L.fmOf(x);
+  if (kind === 'analog') return L.analogOf(x);
+  if (kind === 'electric') return L.electricOf(x);
   if (L.isRackKind(kind)) {
     // A rack as it would sit on a track, without its own id (each load gets fresh ids).
     const { id, kind: _k, ...rest } = L.deviceOf({ ...(x || {}), id: kind, kind }) || {};
@@ -123,7 +125,7 @@ export function applyPreset(world, roomId, lane, p) {
 // at the chain's end, an instrument preset (not a kit) as the chain's instrument. Returns the
 // track, or null when it can't go there.
 export function applyPresetInto(world, roomId, lane, p, into) {
-  const kind = { synth: 'synth', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm' }[p.kind] || (INSTRUMENTS.includes(p.kind) ? null : p.kind);
+  const kind = { synth: 'synth', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric' }[p.kind] || (INSTRUMENTS.includes(p.kind) ? null : p.kind);
   if (!kind) return null;
   return L.insertDevice(world, roomId, lane, kind, { into, settings: structuredClone(p.settings) })?.track ?? null;
 }
@@ -295,6 +297,48 @@ export const FACTORY_FX3 = [
   fx('spectralTime', 'Spectral Echoes', { time: 375, feedback: 0.6, tilt: 0.4, delayMix: 0.6 }),
   fx('spectralTime', 'Smeared Shimmer', { spray: 0.7, shift: 120, feedback: 0.7, mix: 0.4 }),
   fx('spectralTime', 'Beat Freeze', { freeze: true, retrigger: true, freezeBeats: 1, fade: 30, delay: false, mix: 1 }),
+];
+
+// Round four's effects and modulators (core/sound4.js).
+export const FACTORY_FX4 = [
+  fx('pedal', 'Warm Overdrive', { type: 'overdrive', gain: 0.4, mid: 0.3, treble: -0.1 }),
+  fx('pedal', 'Crunch Distortion', { type: 'distortion', gain: 0.6, bass: 0.2, treble: 0.2, output: -4 }),
+  fx('pedal', 'Fuzz Wall', { type: 'fuzz', gain: 0.85, mid: -0.4, sub: true, output: -6 }),
+  fx('pedal', 'Bass Drive', { type: 'overdrive', gain: 0.5, sub: true, midFreq: 'low', mix: 0.7 }),
+  fx('erosion', 'Digital Grit', { mode: 'noise', freq: 9000, width: 0.3, amount: 0.4 }),
+  fx('erosion', 'Ring Fizz', { mode: 'sine', freq: 3200, amount: 0.5 }),
+  fx('erosion', 'Wide Hiss', { mode: 'wide', freq: 12000, width: 0.8, amount: 0.25 }),
+  fx('vinyl', 'Old Record', { traceDrive: 0.5, crackle: 0.35, density: 0.4 }),
+  fx('vinyl', 'Dusty Loop', { traceDrive: 0.3, pinchDrive: 0.25, crackle: 0.5, density: 0.6 }),
+  fx('vinyl', 'Pinched Mids', { traceDrive: 0, pinchDrive: 0.6, pinchFreq: 1500, crackle: 0 }),
+  fx('resonators', 'Minor Chord', { note: 48, decay: 0.6, mix: 0.5 }),
+  fx('resonators', 'Octaves', { note: 36, res: [{ semis: 12 }, { semis: 24 }, { semis: -12 }, { semis: 19 }], decay: 0.7, color: 0.7 }),
+  fx('resonators', 'Hollow Mode B', { note: 55, modeB: true, decay: 0.5, filter: 'bandpass', filterFreq: 800 }),
+  fx('spectrum', 'Spectrum', {}),
+  fx('tuner', 'Tuner', {}),
+  fx('lfo', 'Slow Sine', { wave: 'sine', rate: 0.25, amount: 1 }),
+  fx('lfo', 'Eighth Square', { wave: 'square', sync: true, beats: 0.5, amount: 0.8 }),
+  fx('lfo', 'Random Steps', { wave: 'random', sync: true, beats: 0.25, smooth: 0.2 }),
+  fx('envFollower', 'Fast Follow', { rise: 3, fall: 80, gain: 6 }),
+  fx('envFollower', 'Ducking Follow', { rise: 5, fall: 250, invert: true }),
+  fx('shaper', 'Ramp Up', { sync: true, beats: 4, points: [{ x: 0, y: 0 }, { x: 1, y: 1 }] }),
+  fx('shaper', 'Pumping', { sync: true, beats: 1, points: [{ x: 0, y: 0 }, { x: 0.15, y: 1 }, { x: 1, y: 1 }] }),
+  fx('shaper', 'Stutter Gate', { sync: true, beats: 1, points: [{ x: 0, y: 1 }, { x: 0.25, y: 1 }, { x: 0.26, y: 0 }, { x: 0.5, y: 0 }, { x: 0.51, y: 1 }, { x: 0.75, y: 1 }, { x: 0.76, y: 0 }, { x: 1, y: 0 }] }),
+  fx('hybrid', 'Your Own Space', { space: 'user', decay: 2, mix: 0.3 }),
+];
+
+// Round four's instruments (core/sound4.js): Analog and Electric.
+export const FACTORY_ANALOG = [
+  makePreset('analog', 'Classic Bass', { osc: [{ wave: 'saw', level: 0.8 }, { wave: 'pulse', oct: -1, level: 0.6 }], filter: [{ type: 'lp24', cutoff: 380, res: 0.35, env: 3 }], filterEnv: { attack: 1, decay: 250, sustain: 0.1, release: 120 }, amp: { attack: 1, decay: 400, sustain: 0.8, release: 100 }, mono: true, glide: 30, gain: -10 }),
+  makePreset('analog', 'Brass Stab', { osc: [{ wave: 'saw' }, { wave: 'saw', detune: 9 }], filter: [{ type: 'lp12', cutoff: 900, env: 3.5 }], filterEnv: { attack: 40, decay: 300, sustain: 0.4, release: 200 }, amp: { attack: 20, decay: 400, sustain: 0.8, release: 200 }, gain: -14 }),
+  makePreset('analog', 'Wide Pad', { osc: [{ wave: 'saw', detune: -8 }, { wave: 'saw', detune: 8 }], filter: [{ type: 'lp24', cutoff: 1400, env: 1 }, { type: 'hp12', cutoff: 200 }], filter2: true, routing: 'serial', amp: { attack: 900, decay: 1500, sustain: 0.8, release: 1800 }, lfo: [{ wave: 'triangle', rate: 0.3, dest: 'filter1', amount: 0.2 }], gain: -16 }),
+  makePreset('analog', 'Sync Lead', { osc: [{ wave: 'pulse', width: 0.3 }, { wave: 'saw', oct: 1, level: 0.3 }], filter: [{ type: 'lp24', cutoff: 3000, res: 0.3 }], lfo: [{ wave: 'sine', rate: 5.5, dest: 'pitch', amount: 0.04 }, { wave: 'triangle', rate: 0.4, dest: 'width', amount: 0.5 }], mono: true, glide: 60, gain: -14 }),
+];
+export const FACTORY_ELECTRIC = [
+  makePreset('electric', 'Classic Tines', {}),
+  makePreset('electric', 'Bell Piano', { stiffness: 0.7, bar: 0.8, color: 0.7, decay: 0.7, distance: 0.6 }),
+  makePreset('electric', 'Bark Piano', { force: 0.9, symmetry: 0.7, distance: 0.15, gain: -9 }),
+  makePreset('electric', 'Soft Felt', { stiffness: 0.1, force: 0.3, noise: 0.05, damper: 0.3, color: 0.2 }),
 ];
 
 // The Ripple Kit: the factory one-shots (kit.js) on the pads; their audio is made when loaded.

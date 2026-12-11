@@ -41,16 +41,20 @@ pub enum IrKind {
     Chamber,
     Cathedral,
     Gated,
+    /// A response of the song's own (a WAV kept in the project, converted to 48 kHz): given to
+    /// the device by [`crate::Controller::device_ir`]; until then it is silent.
+    User,
 }
 
 impl IrKind {
-    pub const ALL: [IrKind; 6] = [
+    pub const ALL: [IrKind; 7] = [
         IrKind::Hall,
         IrKind::Room,
         IrKind::Plate,
         IrKind::Chamber,
         IrKind::Cathedral,
         IrKind::Gated,
+        IrKind::User,
     ];
 
     pub fn from_index(i: u32) -> IrKind {
@@ -67,6 +71,8 @@ impl IrKind {
             IrKind::Chamber => (12, 0.06, 0.6, 0.015, 0.05),
             IrKind::Cathedral => (16, 0.16, 0.45, 0.07, -0.2),
             IrKind::Gated => (6, 0.03, 0.5, 0.004, 0.2),
+            // Made only to check the response maker; a user response is the song's own.
+            IrKind::User => (14, 0.09, 0.5, 0.035, 0.0),
         }
     }
 }
@@ -344,6 +350,9 @@ pub struct HybridMemory {
     conv: Convolver,
     pre: [Vec<f32>; 2],
     verb: Reverb,
+    /// Frames the pre-delay is shortened by to put a user response's first hop back on time
+    /// (the convolver is a hop late; made responses leave their first hop empty instead).
+    early: usize,
 }
 
 impl HybridMemory {
@@ -356,7 +365,52 @@ impl HybridMemory {
             conv: Convolver::new(&l[HOP..], &r[HOP..], stagger),
             pre: [vec![0.0; PRE], vec![0.0; PRE]],
             verb: Reverb::new(),
+            early: 0,
         }
+    }
+
+    /// For a response of the song's own (48 kHz frames, left and right): at most
+    /// [`IR_MAX_S`] of it, its energy brought to the made responses' so it sounds as loud.
+    /// It sounds a hop ([`HOP`], 2.7 ms) late unless the pre-delay is at least that long (the
+    /// pre-delay is shortened by a hop to make up for it).
+    pub fn user(left: &[f32], right: &[f32], stagger: usize) -> Self {
+        let n = left
+            .len()
+            .min(right.len())
+            .min((IR_MAX_S * FS) as usize)
+            .max(1);
+        let (mut l, mut r) = (
+            left[..n.min(left.len())].to_vec(),
+            right[..n.min(right.len())].to_vec(),
+        );
+        l.resize(n, 0.0);
+        r.resize(n, 0.0);
+        for v in l.iter_mut().chain(r.iter_mut()) {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        let energy = [&l, &r]
+            .iter()
+            .map(|h| h.iter().map(|v| v * v).sum::<f32>())
+            .fold(0.0f32, f32::max);
+        if energy > 1e-12 {
+            let scale = (0.35 / energy).sqrt();
+            for v in l.iter_mut().chain(r.iter_mut()) {
+                *v *= scale;
+            }
+        }
+        Self {
+            conv: Convolver::new(&l, &r, stagger),
+            pre: [vec![0.0; PRE], vec![0.0; PRE]],
+            verb: Reverb::new(),
+            early: HOP,
+        }
+    }
+
+    /// A silent stand-in, while a user response is on its way.
+    pub fn silent(stagger: usize) -> Self {
+        Self::user(&[0.0; HOP], &[0.0; HOP], stagger)
     }
 
     pub fn ir_len(&self) -> usize {
@@ -439,7 +493,9 @@ impl Hybrid {
         let n = left.len();
         let to = Self::gains(&s);
         let from = self.gains;
-        let pre = ((s.predelay_ms * 0.001 * FS) as usize).min(PRE - 1);
+        let pre = ((s.predelay_ms * 0.001 * FS) as usize)
+            .saturating_sub(m.early)
+            .min(PRE - 1);
         let mut i0 = 0;
         while i0 < n {
             let len = (n - i0).min(CHUNK);
@@ -629,5 +685,50 @@ mod tests {
             a.process(x, y);
         }
         assert!(e(&l[2000..]) > 1e-4);
+    }
+
+    #[test]
+    fn a_user_response_is_heard_on_time_after_its_pre_delay() {
+        // A response with one tap at 10 ms.
+        let mut ir = vec![0.0f32; 4800];
+        ir[480] = 1.0;
+        let mut h = Hybrid::default();
+        h.set(&HybridSettings {
+            on: true,
+            kind: IrKind::User,
+            predelay_ms: 20.0,
+            mix: 1.0,
+            low_cut: 20.0,
+            high_cut: 20_000.0,
+            ..Default::default()
+        });
+        assert!(h.give(Box::new(HybridMemory::user(&ir, &ir, 0))).is_none());
+        let mut l = vec![0.0f32; 9600];
+        l[0] = 1.0;
+        let mut r = l.clone();
+        for (a, b) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            h.process(a, b);
+        }
+        let at = l
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap()
+            .0;
+        // 20 ms pre-delay + 10 ms: frame 1440, give or take the EQ's smear.
+        assert!((1438..=1444).contains(&at), "{at}");
+        // A silent stand-in makes nothing.
+        let mut h2 = Hybrid::default();
+        h2.set(&HybridSettings {
+            on: true,
+            kind: IrKind::User,
+            mix: 1.0,
+            ..Default::default()
+        });
+        h2.give(Box::new(HybridMemory::silent(0)));
+        let mut l = vec![0.5f32; 1024];
+        let mut r = l.clone();
+        h2.process(&mut l, &mut r);
+        assert!(l.iter().all(|v| v.abs() < 1e-6));
     }
 }

@@ -5,7 +5,7 @@
 
 use crate::sampler::{DrumRack, Kind, Sampler};
 use crate::wavetable::{Wavetable, WavetableSynth};
-use crate::{drift, fm, synth, EventKind, NoteEvent};
+use crate::{analog, drift, electric, fm, synth, EventKind, NoteEvent};
 use std::sync::Arc;
 
 /// Every built-in instrument kind, and which one plays.
@@ -18,7 +18,14 @@ pub struct Builtin {
     pub wavetable: Box<WavetableSynth>,
     pub drift: Box<drift::Drift>,
     pub fm: Box<fm::Fm>,
+    pub analog: Box<analog::Analog>,
+    pub electric: Box<electric::Electric>,
 }
+
+/// Room for the settings [`Builtin::set_synth3`] reads (the largest of the kinds it serves).
+pub const SYNTH3_FLOATS: usize = crate::sampler::SIMPLER_FLOATS;
+const _: () =
+    assert!(SYNTH3_FLOATS >= analog::ANALOG_FLOATS && SYNTH3_FLOATS >= electric::ELECTRIC_FLOATS);
 
 impl Builtin {
     /// Made on the control side: `voices` per polyphonic kind, the Wavetable synth starting on
@@ -32,7 +39,26 @@ impl Builtin {
             wavetable: Box::new(WavetableSynth::with_tables(voices, [table.clone(), table])),
             drift: Box::new(drift::Drift::new(voices)),
             fm: Box::new(fm::Fm::new(voices)),
+            analog: Box::new(analog::Analog::new(voices)),
+            electric: Box::new(electric::Electric::new(voices)),
         }
+    }
+
+    /// Settings given as numbers ([`crate::Command::SetSynth3`]): `kind` 1 the Sampler's mode
+    /// ([`crate::sampler::SimplerSettings`]), 6 the Analog synth's, 7 the Electric piano's.
+    /// False for any other kind.
+    pub fn set_synth3(&mut self, kind: u8, v: &[f32]) -> bool {
+        match kind {
+            1 => self
+                .sampler
+                .set_simpler(&crate::sampler::SimplerSettings::from_floats(v)),
+            6 => self.analog.set(&analog::AnalogSettings::from_floats(v)),
+            7 => self
+                .electric
+                .set(&electric::ElectricSettings::from_floats(v)),
+            _ => return false,
+        }
+        true
     }
 
     /// Plays `kind` from now on; what the one it leaves held is let go of.
@@ -52,6 +78,8 @@ impl Builtin {
             Kind::Wavetable => self.wavetable.active(),
             Kind::Drift => self.drift.active(),
             Kind::Fm => self.fm.active(),
+            Kind::Analog => self.analog.active(),
+            Kind::Electric => self.electric.active(),
         }
     }
 
@@ -70,6 +98,10 @@ impl Builtin {
             (Kind::Drift, false) => self.drift.note_off(pitch),
             (Kind::Fm, true) => self.fm.note_on(pitch, velocity),
             (Kind::Fm, false) => self.fm.note_off(pitch),
+            (Kind::Analog, true) => self.analog.note_on(pitch, velocity),
+            (Kind::Analog, false) => self.analog.note_off(pitch),
+            (Kind::Electric, true) => self.electric.note_on(pitch, velocity),
+            (Kind::Electric, false) => self.electric.note_off(pitch),
         }
     }
 
@@ -82,6 +114,8 @@ impl Builtin {
             Kind::Wavetable => self.wavetable.control(kind, number, value),
             Kind::Drift => self.drift.control(kind, number, value),
             Kind::Fm => self.fm.control(kind, number, value),
+            Kind::Analog => self.analog.control(kind, number, value),
+            Kind::Electric => self.electric.control(kind, number, value),
         }
     }
 
@@ -101,6 +135,8 @@ impl Builtin {
         self.wavetable.reset_controls();
         self.drift.reset_controls();
         self.fm.reset_controls();
+        self.analog.reset_controls();
+        self.electric.reset_controls();
     }
 
     /// Lets every held note go (one-shot pads play on).
@@ -112,6 +148,8 @@ impl Builtin {
             Kind::Wavetable => self.wavetable.release_all(),
             Kind::Drift => self.drift.release_all(),
             Kind::Fm => self.fm.release_all(),
+            Kind::Analog => self.analog.release_all(),
+            Kind::Electric => self.electric.release_all(),
         }
     }
 
@@ -133,6 +171,8 @@ impl Builtin {
             Kind::Wavetable => self.wavetable.process(left, right),
             Kind::Drift => self.drift.process(left, right),
             Kind::Fm => self.fm.process(left, right),
+            Kind::Analog => self.analog.process(left, right),
+            Kind::Electric => self.electric.process(left, right),
         }
     }
 

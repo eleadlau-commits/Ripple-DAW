@@ -774,3 +774,11 @@ button.br-tag.on { color: #031316; background: var(--accent); border-color: var(
 .ses-mix .sm-solo.on { background: #46b3ff; border-color: #46b3ff; color: #06131f; }
 .ses-mix .sm-arm.on { background: #ff4d5e; border-color: #ff4d5e; color: #fff; }
 button.ses-mixer-btn.on { border-color: var(--accent); color: var(--text); }
+/* Round four (devices4.js): modulators' maps, the Tuner, the Sampler's modes, Hybrid's own IR. */
+.mod-maps { flex-direction: column; align-items: stretch; min-width: 220px; }
+.mod-map { display: flex; align-items: flex-end; gap: 6px; }
+select.mod-target, select.smp-slice-by { font-size: 11px; max-width: 170px; height: 21px; padding: 0 3px; background: #0d0f14; color: var(--text); border: 1px solid var(--line); border-radius: 5px; }
+.tuner-note { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); text-align: center; }
+.shaper-edit { cursor: crosshair; touch-action: none; }
+.smp-modes { flex-wrap: wrap; }
+.hybrid-ir { align-items: center; gap: 8px; }

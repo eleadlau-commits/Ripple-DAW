@@ -145,6 +145,8 @@
 // track. Recordings free on the canvas (`at` null) are Lite's bin. Flowstate ignores the fields it
 // doesn't know, so a song saved by Lite still opens there unchanged.
 
+import * as S4 from './sound4.js';
+export * from './sound4.js';
 import { activeTake, addMarker, addTake, chooseTake, itemOf, itemsIn, makeItem, newId, removeItem, removeMarker, roomOf, updateItem, updateMarker, updateRoom } from './model.js';
 
 export const RATE = 48000; // Ripple's one sample rate
@@ -1181,11 +1183,13 @@ export function vocoderOf(x) {
 
 // Hybrid Reverb: a convolution reverb (its impulse response made from `space`, `decay`, `size`
 // and `damp`) blended with the algorithmic Reverb (`blend` 1: all algorithmic).
-export const HYBRID_KINDS = ['hall', 'room', 'plate', 'chamber', 'cathedral', 'gated'];
+// 'user': an impulse response of the person's own (`ir`, a WAV of the song, its name `irName`).
+export const HYBRID_KINDS = ['hall', 'room', 'plate', 'chamber', 'cathedral', 'gated', 'user'];
 export function hybridOf(x) {
   return {
     on: !!x?.on,
     space: pick(HYBRID_KINDS, x?.space, 'hall'),
+    ...(mediaOf(x?.ir) ? { ir: mediaOf(x.ir), irName: nameOf(x?.irName) } : {}),
     decay: clamp(num(x?.decay, 2.5), 0.2, 6),
     size: clamp(num(x?.size, 0.6), 0, 1),
     damp: clamp(num(x?.damp, 0.4), 0, 1),
@@ -1287,6 +1291,9 @@ export function cabinetOf(x) {
 }
 
 export const CORPUS_BODIES = ['beam', 'marimba', 'string', 'membrane', 'plate', 'pipe', 'tube'];
+// Corpus starts level-matched (E1): its wet sound 15 dB down, so a pad passes at about its own
+// level (corpus.rs CorpusSettings::default). Saved devices keep the gain they were saved with.
+export const CORPUS_GAIN = -15;
 export function corpusOf(x) {
   const u = (k, d) => clamp(num(x?.[k], d), 0, 1);
   return {
@@ -1305,7 +1312,7 @@ export function corpusOf(x) {
     bleed: u('bleed', 0),
     filterFreq: clamp(num(x?.filterFreq, 1000), 50, 16000),
     filterWidth: clamp(num(x?.filterWidth, 10), 0.5, 10),
-    gain: clamp(num(x?.gain, 0), -36, 24),
+    gain: clamp(num(x?.gain, CORPUS_GAIN), -36, 24),
     mix: u('mix', 0.5),
   };
 }
@@ -1579,7 +1586,7 @@ export function fmOf(x) {
 
 // ---- The Sampler and the Drum Rack (engine sampler.rs) ----
 
-export const INSTRUMENT_KINDS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm'];
+export const INSTRUMENT_KINDS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric'];
 export const FILTERS = ['off', 'lowpass', 'highpass'];
 export const PADS = 16;
 export const FIRST_PAD = 36; // the first pad's note (C1)
@@ -1609,6 +1616,7 @@ export function samplerOf(x) {
     gain: clamp(num(x?.gain, 0), -48, 12),
     pan: clamp(num(x?.pan, 0), -1, 1),
     loopXfade: share(x?.loopXfade, 0),
+    ...S4.simplerOf(x),
     zones: (Array.isArray(x?.zones) ? x.zones : []).map(zoneOf).filter(Boolean).slice(0, ZONES),
   };
 }
@@ -1753,6 +1761,10 @@ export function instrumentMedia(world, roomId) {
     if (t.frozen?.media) out.add(t.frozen.media);
     for (const f of Object.values(t.frozen?.slots || {})) out.add(f.media);
   }
+  // Hybrid Reverbs' own impulse responses, on any track, return or the master.
+  const room = roomOf(world, roomId);
+  const owners = [...tracksOf(world, roomId), ...(room ? returnsOf(room) : []), ...(room ? [{ devices: masterDevices(masterOf(room)) }] : [])];
+  for (const o of owners) for (const d of flatDevices(o.devices || [])) if (d.kind === 'hybrid' && d.ir) out.add(d.ir);
   return [...out];
 }
 
@@ -2139,6 +2151,8 @@ function normTrackFields(saved, lane) {
     wavetable: wavetableOf(saved?.wavetable),
     drift: driftOf(saved?.drift),
     fm: fmOf(saved?.fm),
+    analog: S4.analogOf(saved?.analog),
+    electric: S4.electricOf(saved?.electric),
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
     takeLanes: !!saved?.takeLanes,
@@ -2383,7 +2397,7 @@ export function setTrack(world, roomId, lane, changes) {
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
   if (changes.sampler) merged.sampler = { ...now.sampler, ...changes.sampler, amp: { ...now.sampler.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.sampler.filterAmp, ...(changes.sampler.filterAmp || {}) } };
   if (changes.wavetable) merged.wavetable = { ...now.wavetable, ...changes.wavetable };
-  for (const k of ['drift', 'fm']) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
+  for (const k of ['drift', 'fm', 'analog', 'electric']) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
   if (changes.sidechain) merged.sidechain = { ...now.sidechain, ...changes.sidechain };
   if (changes.input) merged.input = { ...now.input, ...changes.input };
   for (const d of MIDI_FX) if (changes[d.key]) merged[d.key] = { ...now[d.key], ...changes[d.key] };
@@ -2392,7 +2406,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normTrack(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -4377,7 +4391,7 @@ export const RACK_KINDS = ['rack', ...CHAIN_RACKS];
 export const isRackKind = (kind) => RACK_KINDS.includes(kind);
 export const isChainRack = (kind) => CHAIN_RACKS.includes(kind);
 // The built-in instruments a chain (or an instrument track) can hold, as device kinds.
-export const INSTRUMENT_DEVICES = ['synth', 'sampler', 'wavetable', 'drift', 'fm', 'drumSampler'];
+export const INSTRUMENT_DEVICES = ['synth', 'sampler', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSampler'];
 export const isPlainInstrument = (kind) => INSTRUMENT_DEVICES.includes(kind);
 // What plays an instrument track's notes: a built-in instrument, an Instrument Rack or a Drum Rack.
 export const isInstrumentKind = (kind) => isPlainInstrument(kind) || kind === 'instrumentRack' || kind === 'drumRack';
@@ -4395,6 +4409,11 @@ function chainRackKind(code, name, role) {
 
 // An automatable parameter of a kind (DEVICE_KINDS `params`).
 const kp = (field, name, min, max, unit = '', log = false) => ({ field, name, min, max, unit, log });
+// Round four (core/sound4.js): a meter's second number is its probe (devicesMessage hands them
+// out); a Shaper's points go after its first eight numbers.
+const meterKind = (code, name) => ({ code, name, role: 'audio', settings: (x) => S4.meterOf(x), layout: ['on'], floats: (x, ctx) => [x.on ? 1 : 0, ctx?.probe ?? 0] });
+const RES_FIELDS = [0, 1, 2, 3].flatMap((i) => [`res.${i}.on`, `res.${i}.semis`, `res.${i}.cents`, `res.${i}.gain`]);
+const MOD_PARAMS = (name) => [kp('rate', `${name} rate`, 0.01, 40, 'Hz', true), kp('amount', `${name} amount`, 0, 1), kp('offset', `${name} offset`, 0, 1)];
 
 export const DEVICE_KINDS = {
   eq: { code: 1, name: 'EQ', role: 'audio', settings: (x) => eqOf(x), layout: ['on', 'cut', 'lowFreq', 'low', 'midFreq', 'mid', 'midQ', 'highFreq', 'high'] },
@@ -4503,6 +4522,46 @@ export const DEVICE_KINDS = {
     layout: ['on', 'freeze', 'retrigger', 'freezeBeats', 'fade', 'delay', 'sync', 'beats', 'time', 'feedback', 'tilt', 'spray', 'mask', 'shift', 'stereo', 'delayMix', 'mix'],
     params: [kp('freeze', 'Spectral Time freeze', 0, 1), kp('time', 'Spectral Time delay', 20, 2000, 'ms', true), kp('feedback', 'Spectral Time feedback', 0, 0.95), kp('tilt', 'Spectral Time tilt', -1, 1), kp('spray', 'Spectral Time spray', 0, 1), kp('shift', 'Spectral Time shift', -1000, 1000, 'Hz'), kp('mix', 'Spectral Time dry/wet', 0, 1)],
   },
+  // Round four (core/sound4.js; engine fx4.rs and modulators.rs, codes from 78: 68..77 are kept
+  // for instruments' kinds).
+  pedal: {
+    code: 78, name: 'Pedal', role: 'audio', settings: (x) => S4.pedalOf(x),
+    layout: ['on', ['type', S4.PEDAL_KINDS], 'gain', 'output', 'bass', 'mid', ['midFreq', S4.PEDAL_MIDS], 'treble', 'sub', 'mix'],
+    params: [kp('gain', 'Pedal gain', 0, 1), kp('output', 'Pedal output', -36, 12, 'dB'), kp('bass', 'Pedal bass', -1, 1), kp('mid', 'Pedal mid', -1, 1), kp('treble', 'Pedal treble', -1, 1), kp('mix', 'Pedal dry/wet', 0, 1)],
+  },
+  erosion: {
+    code: 79, name: 'Erosion', role: 'audio', settings: (x) => S4.erosionOf(x),
+    layout: ['on', ['mode', S4.EROSION_MODES], 'freq', 'width', 'amount'],
+    params: [kp('freq', 'Erosion frequency', 800, 18000, 'Hz', true), kp('width', 'Erosion width', 0.01, 1), kp('amount', 'Erosion amount', 0, 1)],
+  },
+  vinyl: {
+    code: 80, name: 'Vinyl Distortion', role: 'audio', settings: (x) => S4.vinylOf(x),
+    layout: ['on', 'traceDrive', 'traceFreq', 'traceWidth', 'pinchDrive', 'pinchFreq', 'pinchWidth', 'pinchSoft', 'pinchStereo', 'crackle', 'density'],
+    params: [kp('traceDrive', 'Vinyl tracing drive', 0, 1), kp('traceFreq', 'Vinyl tracing frequency', 50, 18000, 'Hz', true), kp('pinchDrive', 'Vinyl pinch drive', 0, 1), kp('pinchFreq', 'Vinyl pinch frequency', 50, 18000, 'Hz', true), kp('crackle', 'Vinyl crackle', 0, 1), kp('density', 'Vinyl crackle density', 0, 1)],
+  },
+  resonators: {
+    code: 81, name: 'Resonators', role: 'audio', settings: (x) => S4.resonatorsOf(x),
+    layout: ['on', ['filter', S4.RESONATOR_FILTERS], 'filterFreq', 'modeB', 'decay', 'color', 'width', 'note', 'fine', 'gain1', ...RES_FIELDS, 'mix', 'output'],
+    params: [kp('filterFreq', 'Resonators filter', 20, 18000, 'Hz', true), kp('decay', 'Resonators decay', 0, 1), kp('color', 'Resonators color', 0, 1), kp('width', 'Resonators width', 0, 1), kp('note', 'Resonators note', 24, 108, 'st'), kp('mix', 'Resonators dry/wet', 0, 1)],
+  },
+  spectrum: meterKind(82, 'Spectrum'),
+  tuner: meterKind(83, 'Tuner'),
+  lfo: {
+    code: 84, name: 'LFO', role: 'audio', settings: (x) => S4.lfoOf(x),
+    layout: ['on', ['wave', S4.LFO_WAVES], 'sync', 'rate', 'beats', 'amount', 'offset', 'jitter', 'smooth', 'invert'],
+    params: [...MOD_PARAMS('LFO'), kp('jitter', 'LFO jitter', 0, 1), kp('smooth', 'LFO smooth', 0, 1)],
+  },
+  envFollower: {
+    code: 85, name: 'Envelope Follower', role: 'audio', settings: (x) => S4.envFollowerOf(x),
+    layout: ['on', 'gain', 'rise', 'fall', 'amount', 'invert'],
+    params: [kp('gain', 'Envelope Follower gain', -24, 24, 'dB'), kp('rise', 'Envelope Follower rise', 0.1, 1000, 'ms', true), kp('fall', 'Envelope Follower fall', 1, 5000, 'ms', true), kp('amount', 'Envelope Follower amount', 0, 1)],
+  },
+  shaper: {
+    code: 86, name: 'Shaper', role: 'audio', settings: (x) => S4.shaperOf(x),
+    layout: ['on', 'sync', 'rate', 'beats', 'amount', 'offset', 'count', 'smooth'],
+    params: MOD_PARAMS('Shaper'),
+    floats: (x, ctx, v) => [...v.slice(0, 6), x.points.length, x.smooth, ...x.points.flatMap((p) => [p.x, p.y]), ...new Array(2 * (S4.SHAPER_POINTS - x.points.length)).fill(0)],
+  },
   midiArp: { code: 32, name: 'Arpeggiator', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiArp(x), layout: ['on', ['style', ARP_STYLES], 'rate', 'gate', 'octaves', 'hold'] },
   midiChord: { code: 33, name: 'Chord', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiChord(x), layout: ['on', 'shifts.0', 'shifts.1', 'shifts.2', 'shifts.3', 'shifts.4', 'shifts.5'] },
   midiScale: {
@@ -4535,6 +4594,8 @@ export const DEVICE_KINDS = {
   wavetable: { code: null, name: 'Wavetable', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...wavetableOf(x) }), layout: [] },
   drift: { code: null, name: 'Drift', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...driftOf(x) }), layout: [] },
   fm: { code: null, name: 'FM', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...fmOf(x) }), layout: [] },
+  analog: { code: null, name: 'Analog', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...S4.analogOf(x) }), layout: [] },
+  electric: { code: null, name: 'Electric', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...S4.electricOf(x) }), layout: [] },
   drumSampler: { code: null, name: 'Drum Sampler', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...drumSamplerOf(x) }), layout: [] },
   plugin: { code: null, name: 'Plug-in', role: 'plugin', settings: (x) => ({ on: x?.on !== false }), layout: [] },
 };
@@ -4767,8 +4828,8 @@ export function drumsFromRack(rack) {
   }
   return { pads };
 }
-const INST_FIELD = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm' };
-const INST_SETTINGS = { synth: synthOf, sampler: samplerOf, wavetable: wavetableOf, drift: driftOf, fm: fmOf };
+const INST_FIELD = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric' };
+const INST_SETTINGS = { synth: synthOf, sampler: samplerOf, wavetable: wavetableOf, drift: driftOf, fm: fmOf, analog: S4.analogOf, electric: S4.electricOf };
 // The per-kind track fields an instrument device writes (for older versions).
 function instrumentFields(d) {
   if (!d) return {};
@@ -4828,7 +4889,7 @@ export function setInstrumentDevice(world, roomId, lane, id, changes) {
   let next = d;
   if (d.kind === 'synth' && changes.instrument) next = { ...d, ...synthOf({ ...synthOf(d), ...changes.instrument }) };
   if (d.kind === 'sampler' && changes.sampler) { const now = samplerOf(d); next = { ...d, ...samplerOf({ ...now, ...changes.sampler, amp: { ...now.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.filterAmp, ...(changes.sampler.filterAmp || {}) } }) }; }
-  for (const k of ['wavetable', 'drift', 'fm']) if (d.kind === k && changes[k]) next = { ...d, ...INST_SETTINGS[k]({ ...INST_SETTINGS[k](d), ...changes[k] }) };
+  for (const k of ['wavetable', 'drift', 'fm', 'analog', 'electric']) if (d.kind === k && changes[k]) next = { ...d, ...INST_SETTINGS[k]({ ...INST_SETTINGS[k](d), ...changes[k] }) };
   if (d.kind === 'drumSampler' && changes.pad) { const now = drumSamplerOf(d); next = { ...d, ...drumSamplerOf({ ...now, ...changes.pad, amp: { ...now.amp, ...(changes.pad.amp || {}) } }) }; }
   return setDevice(world, roomId, lane, id, next);
 }
@@ -5355,26 +5416,39 @@ export function devicesMessage(devices, slots, ctx = {}) {
   const entry = (d) => (d.kind === 'plugin' ? (d.on ? INSERT_BASE + d.slot : null) : DEVICE_KINDS[d.kind]?.code == null ? null : slots.slot(d.id));
   const order = (l) => l.map(entry).filter((x) => x != null);
   const keyed = ctx.sidechains === false ? [] : sidechainsOf(devices).map((d) => d.id);
-  const units = flat.filter((d) => slots.slot(d.id) != null).map((d) => ({ slot: slots.slot(d.id), code: DEVICE_KINDS[d.kind].code, on: !!d.on, floats: deviceFloats(d, { ...ctx, automated: ctx.automated?.get(d.id), key: keyed.indexOf(d.id) + 1 }) }));
+  // Spectrum and Tuner meters each get a probe of the engine's to write what they hear to.
+  const probes = S4.keepProbes(slots, flat.filter((d) => d.kind === 'spectrum' || d.kind === 'tuner').map((d) => d.id));
+  const units = flat.filter((d) => slots.slot(d.id) != null).map((d) => ({ slot: slots.slot(d.id), code: DEVICE_KINDS[d.kind].code, on: !!d.on, floats: deviceFloats(d, { ...ctx, automated: ctx.automated?.get(d.id), key: keyed.indexOf(d.id) + 1, probe: probes.get(d.id) ?? 0 }) }));
   const plugs = allPlugins(devices);
-  const racks = flat.filter((d) => isRackKind(d.kind)).map((r) => ({
-    slot: slots.slot(r.id),
-    chains: r.kind === 'rack' ? r.chains.map((c) => order(c.devices)) : [],
-    maps: r.macros.flatMap((m, mi) => m.maps.map((p) => {
-      const inside = subChains(r).flatMap((c) => c.devices);
-      // A plug-in's parameter (`param:<id>`, 0..1) by its insert slot.
-      const pm = /^param:(\d+)$/.exec(p.field);
-      if (pm) {
-        const plug = plugs.find((x) => x.id === p.device) || inside.find((x) => x.id === p.device && x.kind === 'plugin');
-        return plug ? [mi, INSERT_BASE + plug.slot, Number(pm[1]), clamp(p.min, 0, 1), clamp(p.max, 0, 1), 0] : null;
-      }
-      const target = findDevice(inside, p.device);
-      const index = target ? layoutIndex(target.kind, p.field) : -1;
-      const log = !!kindParams(target?.kind).find((x) => x.field === p.field)?.log;
-      const slot = target ? slots.slot(target.id) : null;
-      return index < 0 || slot == null ? null : [mi, slot, index, p.min, p.max, log ? 1 : 0];
-    }).filter(Boolean)).slice(0, MACRO_MAPS),
-  }));
+  // A mapping of macro `mi` to one parameter of a device among `inside` (a VST3's as
+  // `param:<n>`, 0..1, by its insert slot), as [macro, target slot, float index, min, max, log].
+  const mapping = (mi, p, inside) => {
+    const pm = /^param:(\d+)$/.exec(p.field);
+    if (pm) {
+      const plug = plugs.find((x) => x.id === p.device) || inside.find((x) => x.id === p.device && x.kind === 'plugin');
+      return plug ? [mi, INSERT_BASE + plug.slot, Number(pm[1]), clamp(p.min, 0, 1), clamp(p.max, 0, 1), 0] : null;
+    }
+    const target = findDevice(inside, p.device);
+    const index = target ? layoutIndex(target.kind, p.field) : -1;
+    const log = !!kindParams(target?.kind).find((x) => x.field === p.field)?.log;
+    // A device without an engine slot (an instrument) can't be reached this way.
+    const slot = target ? slots.slot(target.id) : null;
+    return index < 0 || slot == null ? null : [mi, slot, index, p.min, p.max, log ? 1 : 0];
+  };
+  const racks = flat.filter((d) => isRackKind(d.kind)).map((r) => {
+    const inside = subChains(r).flatMap((c) => c.devices);
+    return {
+      slot: slots.slot(r.id),
+      chains: r.kind === 'rack' ? r.chains.map((c) => order(c.devices)) : [],
+      maps: r.macros.flatMap((m, mi) => m.maps.map((p) => mapping(mi, p, inside)).filter(Boolean)).slice(0, MACRO_MAPS),
+    };
+  });
+  // Modulators (LFO, Envelope Follower, Shaper) run as racks without chains whose every macro
+  // is their value: their maps reach any device of the same owner (ripple_engine::chain).
+  for (const d of flat) {
+    if (!S4.isModulator(d.kind) || slots.slot(d.id) == null) continue;
+    racks.push({ slot: slots.slot(d.id), chains: [], maps: d.maps.map((p) => mapping(0, p, flat)).filter(Boolean).slice(0, MACRO_MAPS) });
+  }
   // Instrument, Drum and MIDI Effect Racks' chains (ripple_engine::racks::ChainLayout).
   const chains = flat.filter((d) => isChainRack(d.kind) && slots.slot(d.id) != null).map((r) => ({
     slot: slots.slot(r.id), chains: r.chains.length, returns: (r.returns || []).length, floats: chainLayoutFloats(r, order),

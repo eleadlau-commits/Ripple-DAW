@@ -21,8 +21,10 @@ use crate::effects::{self, AutoFilter, Chorus, DelayFx, Effect, Multiband, Phase
 use crate::fx::{CompSettings, Compressor, Eq, EqSettings};
 use crate::fx2;
 use crate::fx3;
+use crate::fx4;
 use crate::inserts::{Eq8, Glue, InsertLimiter, Redux};
 use crate::midifx::{FxClock, MidiFx, MidiFxSettings};
+use crate::modulators;
 pub use crate::routing::SIDECHAINS;
 use crate::{dsp, Envelope, NoteEvent, Plugin, Transport};
 use std::sync::Arc;
@@ -143,6 +145,11 @@ pub trait Unit: Send {
     fn give(&mut self, m: Box<dyn std::any::Any + Send>) -> Option<Box<dyn std::any::Any + Send>> {
         Some(m)
     }
+    /// A modulator ([`crate::modulators`]): its value now, 0..1, which its mappings carry to
+    /// parameters as a rack's macro 0 carries its own.
+    fn modulation(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// What [`make`] needs to know.
@@ -172,7 +179,9 @@ impl std::fmt::Debug for KindInfo {
 /// Every kind, by code. Codes 1..15 are the built-in devices' [`crate::devices::Device`] codes;
 /// 16..21 are effects round two ([`crate::fx2`]), 22..29 effects round three ([`crate::fx3`]),
 /// 30 and 31 are free for new audio effects,
-/// 32..47 are MIDI effects, 64 the Audio Effect Rack.
+/// 32..47 are MIDI effects, 64 the Audio Effect Rack, 65..67 the racks of chains; 68..77 are
+/// kept for instrument parameter kinds, 78..83 are effects round four ([`crate::fx4`]) and
+/// 84..86 the modulators ([`crate::modulators`]).
 pub const KINDS: &[KindInfo] = &[
     KindInfo {
         code: 1,
@@ -386,6 +395,71 @@ pub const KINDS: &[KindInfo] = &[
         role: Role::Audio,
         make: |_| fx3::spectral_time_unit(),
     },
+    // Effects round four (crate::fx4), codes 78..83.
+    KindInfo {
+        code: fx4::PEDAL,
+        name: "pedal",
+        floats: fx4::PEDAL_N,
+        role: Role::Audio,
+        make: |_| Box::<fx4::PedalUnit>::default(),
+    },
+    KindInfo {
+        code: fx4::EROSION,
+        name: "erosion",
+        floats: fx4::EROSION_N,
+        role: Role::Audio,
+        make: |_| Box::<fx4::ErosionUnit>::default(),
+    },
+    KindInfo {
+        code: fx4::VINYL,
+        name: "vinyl",
+        floats: fx4::VINYL_N,
+        role: Role::Audio,
+        make: |_| Box::<fx4::VinylUnit>::default(),
+    },
+    KindInfo {
+        code: fx4::RESONATORS,
+        name: "resonators",
+        floats: fx4::RESONATORS_N,
+        role: Role::Audio,
+        make: |_| fx4::resonators_unit(),
+    },
+    KindInfo {
+        code: fx4::SPECTRUM,
+        name: "spectrum",
+        floats: fx4::PROBE_N,
+        role: Role::Audio,
+        make: |_| Box::<fx4::ProbeUnit>::default(),
+    },
+    KindInfo {
+        code: fx4::TUNER,
+        name: "tuner",
+        floats: fx4::PROBE_N,
+        role: Role::Audio,
+        make: |_| Box::<fx4::ProbeUnit>::default(),
+    },
+    // Modulators (crate::modulators), codes 84..86.
+    KindInfo {
+        code: modulators::LFO,
+        name: "lfo",
+        floats: modulators::LFO_N,
+        role: Role::Audio,
+        make: |_| Box::<modulators::LfoUnit>::default(),
+    },
+    KindInfo {
+        code: modulators::FOLLOWER,
+        name: "envFollower",
+        floats: modulators::FOLLOWER_N,
+        role: Role::Audio,
+        make: |_| Box::<modulators::FollowerUnit>::default(),
+    },
+    KindInfo {
+        code: modulators::SHAPER,
+        name: "shaper",
+        floats: modulators::SHAPER_N,
+        role: Role::Audio,
+        make: |_| Box::<modulators::ShaperUnit>::default(),
+    },
     KindInfo {
         code: 32,
         name: "midiArp",
@@ -494,6 +568,7 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
         }
     }
     let chained = matches!(info.role, Role::Instrument | Role::MidiRack);
+    let modulator = modulators::is_modulator(code);
     let mut unit = (info.make)(m);
     unit.set(&floats);
     // Buffers that follow its settings (a Hybrid Reverb's impulse response) come with it.
@@ -512,9 +587,11 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
         // Racks of every kind map macros (a rack of chains keeps no audio in its RackState).
         rack: match info.role {
             Role::Rack => Some(Box::new(RackState::new(m.max_block))),
-            _ if chained => Some(Box::new(RackState::new(0))),
+            // A modulator maps its value as a rack maps a macro.
+            _ if chained || modulator => Some(Box::new(RackState::new(0))),
             _ => None,
         },
+        modulator,
         chains: chained.then(|| Box::new(crate::racks::RackChains::new(m.max_block))),
     }))
 }
@@ -544,6 +621,8 @@ pub struct Instance {
     rack: Option<Box<RackState>>,
     /// An Instrument, Drum or MIDI Effect Rack's chains.
     chains: Option<Box<crate::racks::RackChains>>,
+    /// A modulator: runs as a device, and its value drives its mappings ([`Unit::modulation`]).
+    modulator: bool,
 }
 
 impl std::fmt::Debug for Instance {
@@ -1123,9 +1202,17 @@ impl FreeChain {
                     continue;
                 };
                 let mut macro_at = [0.0f32; MACROS];
-                for (k, m) in macro_at.iter_mut().enumerate() {
-                    let o = inst.over[k];
-                    *m = if o.is_nan() { inst.base[k] } else { o };
+                if inst.modulator {
+                    // A modulator's value is its every macro; switched off, it moves nothing.
+                    match inst.unit.modulation() {
+                        Some(v) if inst.on => macro_at = [v; MACROS],
+                        _ => continue,
+                    }
+                } else {
+                    for (k, m) in macro_at.iter_mut().enumerate() {
+                        let o = inst.over[k];
+                        *m = if o.is_nan() { inst.base[k] } else { o };
+                    }
                 }
                 let maps = *rack.layout;
                 for map in maps.maps() {
@@ -1346,7 +1433,9 @@ pub(crate) fn run_list(
         };
         match place.as_deref_mut() {
             Some(inst) if !inst.on || !matches!(inst.role, Role::Audio | Role::Rack) => {}
-            Some(inst) if inst.rack.is_none() => inst.unit.process(left, right, ctx),
+            Some(inst) if inst.rack.is_none() || inst.modulator => {
+                inst.unit.process(left, right, ctx)
+            }
             Some(_) if depth < DEPTH => {
                 // A rack runs its chains over the slots around it: it steps out of the pool
                 // while it does (a move, no allocation), so a chain can't reach it.

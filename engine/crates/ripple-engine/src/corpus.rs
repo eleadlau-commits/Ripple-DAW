@@ -107,7 +107,9 @@ impl Default for CorpusSettings {
             bleed: 0.0,
             filter_freq: 1000.0,
             filter_width: 10.0,
-            gain_db: 0.0,
+            // Level-matched (E1): a body rings far louder than what strikes it, so the wet
+            // sound starts well down and a pad passes at about its own level.
+            gain_db: -15.0,
             mix: 0.5,
         }
     }
@@ -551,5 +553,54 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(CorpusSettings::from_floats(&s.to_floats()), Some(s));
+    }
+
+    /// A pad: a minor chord of saws through a gentle low-pass, peaking near 0.31 (as the demo
+    /// song's Pad does).
+    fn pad(frames: usize) -> Vec<f32> {
+        let notes = [57.0f32, 60.0, 64.0, 69.0];
+        let mut lp = 0.0f32;
+        let a = 1.0 - (-std::f32::consts::TAU * 2000.0 / FS).exp();
+        let mut x: Vec<f32> = (0..frames)
+            .map(|i| {
+                let v: f32 = notes
+                    .iter()
+                    .map(|n| {
+                        let f = 440.0 * ((n - 69.0) / 12.0).exp2();
+                        2.0 * (i as f32 * f / FS).fract() - 1.0
+                    })
+                    .sum();
+                lp += a * (v - lp);
+                lp
+            })
+            .collect();
+        let p = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for v in &mut x {
+            *v *= 0.31 / p;
+        }
+        x
+    }
+
+    /// E1: at its defaults Corpus leaves a pad about as loud as it came in (it raised it
+    /// 14 dB before).
+    #[test]
+    fn the_defaults_are_level_matched() {
+        for body in Body::ALL {
+            let mut c = Corpus::default();
+            c.set(&CorpusSettings {
+                on: true,
+                body,
+                ..Default::default()
+            });
+            let mut l = pad(96_000);
+            let mut r = l.clone();
+            for (a, b) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+                c.process(a, b);
+            }
+            let p = l[24_000..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let db = 20.0 * (p / 0.31).log10();
+            eprintln!("{body:?}: {db:.1} dB");
+            assert!(db.abs() < 4.0, "{body:?}: {db:.1} dB");
+        }
     }
 }

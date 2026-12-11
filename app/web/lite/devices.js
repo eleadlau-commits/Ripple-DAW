@@ -13,6 +13,7 @@ import { builtinFrame, userFrame, framesIn, BUILTIN_FRAMES } from './wavetables.
 import { soundCards, synthCards } from './devices2.js';
 import { rackCards } from './racks-ui.js';
 import { soundCards3 } from './devices3.js';
+import { soundCards4, instrumentCards4, withUserIr } from './devices4.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -114,7 +115,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       const key = `${t.lane}:${slot}`;
       const row = h('div', `plug-slot${open === key ? ' open' : ''}`);
       row.dataset.slot = slot;
-      const label = h('span', 'plug-name', p ? p.name : slot === -1 ? `Instrument: ${{ sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM' }[t.instrumentKind] || 'built-in synth'}` : 'Empty');
+      const label = h('span', 'plug-name', p ? p.name : slot === -1 ? `Instrument: ${{ sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric' }[t.instrumentKind] || 'built-in synth'}` : 'Empty');
       const err = song.pluginErrors?.get(key);
       if (p) label.title = p.name;
       if (err) { label.classList.add('error'); label.title = err; }
@@ -365,6 +366,8 @@ export function createDevices({ root, song, engine, change, ui }) {
       else if (t.instrumentKind === 'wavetable') out.push(wavetableDevice(t));
       else if (t.instrumentKind === 'drift') out.push(synth2().driftDevice(t));
       else if (t.instrumentKind === 'fm') out.push(synth2().fmDevice(t));
+      else if (t.instrumentKind === 'analog') out.push(synth4().analogDevice(t));
+      else if (t.instrumentKind === 'electric') out.push(synth4().electricDevice(t));
       else out.push(synthDevice(t));
     }
 
@@ -538,10 +541,10 @@ export function createDevices({ root, song, engine, change, ui }) {
     let el;
     if (d.kind === 'drumSampler') el = racksUi().drumSampler(t, d, lane);
     else {
-      const settings = { synth: L.synthOf, sampler: L.samplerOf, wavetable: L.wavetableOf, drift: L.driftOf, fm: L.fmOf }[d.kind](d);
-      const field = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm' }[d.kind];
+      const settings = { synth: L.synthOf, sampler: L.samplerOf, wavetable: L.wavetableOf, drift: L.driftOf, fm: L.fmOf, analog: L.analogOf, electric: L.electricOf }[d.kind](d);
+      const field = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric' }[d.kind];
       const p = into ? { ...t, __dev: d.id, engineLane: lane, instrumentKind: d.kind, [field]: settings, instrument: d.kind === 'synth' ? settings : t.instrument } : t;
-      el = d.kind === 'sampler' ? samplerDevice(p) : d.kind === 'wavetable' ? wavetableDevice(p) : d.kind === 'drift' ? synth2().driftDevice(p) : d.kind === 'fm' ? synth2().fmDevice(p) : synthDevice(p);
+      el = d.kind === 'sampler' ? samplerDevice(p) : d.kind === 'wavetable' ? wavetableDevice(p) : d.kind === 'drift' ? synth2().driftDevice(p) : d.kind === 'fm' ? synth2().fmDevice(p) : d.kind === 'analog' ? synth4().analogDevice(p) : d.kind === 'electric' ? synth4().electricDevice(p) : synthDevice(p);
     }
     el.dataset.device = d.id;
     el.dataset.kind = d.kind;
@@ -996,12 +999,15 @@ export function createDevices({ root, song, engine, change, ui }) {
   const setInst = (w, r, t, changes) => (t.__dev ? L.setInstrumentDevice(w, r, t.lane, t.__dev, changes) : L.setTrack(w, r, t.lane, changes));
   const laneOf = (t) => t.engineLane ?? t.lane;
   // Round two's cards (devices2.js), from this panel's pieces.
-  const kit2 = () => ({ h, device, fxKit, param, scope, grid, line, sidechainSelect, xOfFreq, engine, change, saveButton, setInst, laneOf });
+  const kit2 = () => ({ h, device, fxKit, param, scope, grid, line, sidechainSelect, xOfFreq, engine, change, saveButton, setInst, laneOf, song });
+  let synths4 = null;
+  const synth4 = () => (synths4 ||= instrumentCards4(kit2()));
   let synths2 = null;
   const synth2 = () => (synths2 ||= synthCards(kit2()));
   const EFFECT_CARDS = {
     ...soundCards(kit2()),
     ...soundCards3(kit2()),
+    ...soundCards4(kit2()),
     autoFilter(x, live, commit) {
       const d = device('Auto Filter', 'autofilter', x.on, () => commit('Auto Filter on/off', 'on', !x.on));
       const curve = scope('filter-curve', 200, 72);
@@ -1341,6 +1347,8 @@ export function createDevices({ root, song, engine, change, ui }) {
       return d;
     },
   };
+  // A Hybrid Reverb in space 'User' plays an impulse response of the person's own (devices4.js).
+  EFFECT_CARDS.hybrid = withUserIr(EFFECT_CARDS.hybrid, kit2());
   const EQ8_NAMES = { lowCut48: 'Cut 48', lowCut12: 'Cut 12', lowShelf: 'Low shelf', bell: 'Bell', notch: 'Notch', highShelf: 'High shelf', highCut12: 'Hi cut 12', highCut48: 'Hi cut 48' };
   const eq8Sel = new Map(); // lane → the band whose knobs show
   let eq8Spec = null; // the EQ Eight card on show: its canvas, and where the spectrum goes
@@ -1682,7 +1690,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const vst = t.plugins.find((p) => p.slot === -1);
     const top = t.instrument ? L.topInstrument(t.devices) : null;
     const now = !t.instrument ? 'audio' : vst ? 'vst3' : top?.kind === 'instrumentRack' ? 'instrumentRack' : t.instrumentKind;
-    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['drift', 'Drift'], ['fm', 'FM'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['instrumentRack', 'Inst Rack'], ['vst3', 'VST3']];
+    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['drift', 'Drift'], ['fm', 'FM'], ['analog', 'Analog'], ['electric', 'Electric'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['instrumentRack', 'Inst Rack'], ['vst3', 'VST3']];
     for (const [k, text] of choices) {
       const b = h('button', `inst-choice${now === k ? ' on' : ''}`, text);
       b.dataset.kind = k;
@@ -1956,7 +1964,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         sp('Env decay', 'filterAmp.decay', { min: 1, max: 20000, step: 0.03, reset: 400, show: ms, log: true }),
       );
     }
-    body.append(left, zoneStrip(t, commit), row);
+    body.append(left, synth4().simplerControls(t, x, commit), zoneStrip(t, commit), row);
     d.append(body);
     return d;
   }

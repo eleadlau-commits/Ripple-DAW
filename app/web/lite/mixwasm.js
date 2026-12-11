@@ -120,7 +120,7 @@ const WAVE = { sine: 0, triangle: 1, saw: 2, square: 3 };
 
 // A track's instrument: synthOf(...) settings, or null for an audio track; `kind` picks which
 // built-in instrument plays its notes ('synth', 'sampler' or 'drums').
-const KIND = { synth: 0, sampler: 1, drums: 2, wavetable: 3, drift: 4, fm: 5 };
+const KIND = { synth: 0, sampler: 1, drums: 2, wavetable: 3, drift: 4, fm: 5, analog: 6, electric: 7 };
 export function applyInstrument(w, lane, x, kind = 'synth') {
   if (!x) return w.rl_instrument_off(lane);
   const p = new Float32Array(w.memory.buffer, w.rl_synth_ptr(), 20);
@@ -200,6 +200,15 @@ export function applySynth2(w, lane, kind, floats) {
   if (!w.rl_synth2_ptr) return -1;
   new Float32Array(w.memory.buffer, w.rl_synth2_ptr(), floats.length).set(floats);
   return kind === 'fm' ? w.rl_fm(lane) : w.rl_drift(lane);
+}
+
+// Round four (core/sound4.js): kind 1 the Sampler's Simpler mode and slices (simplerFloats),
+// 6 Analog (analogFloats), 7 Electric (electricFloats).
+export function applySynth3(w, lane, kind, floats) {
+  if (!w.rl_synth3_ptr) return -1;
+  const at = w.rl_synth3_ptr(); // first: it may grow the memory
+  new Float32Array(w.memory.buffer, at, floats.length).set(floats);
+  return w.rl_synth3(lane, kind);
 }
 
 const FILTER = { off: 0, lowpass: 1, highpass: 2 };

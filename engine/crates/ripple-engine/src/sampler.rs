@@ -41,11 +41,15 @@ pub enum Kind {
     /// Instruments round three: the Drift analogue synth (`drift.rs`) and the FM synth (`fm.rs`).
     Drift,
     Fm,
+    /// Instruments round four: the Analog synth (`analog.rs`) and the Electric piano
+    /// (`electric.rs`).
+    Analog,
+    Electric,
 }
 
 impl Kind {
-    /// 0 synth, 1 sampler, 2 drums, 3 wavetable, 4 drift, 5 FM (the code across the engine's
-    /// boundaries).
+    /// 0 synth, 1 sampler, 2 drums, 3 wavetable, 4 drift, 5 FM, 6 analog, 7 electric (the code
+    /// across the engine's boundaries).
     pub fn from_index(i: u32) -> Kind {
         match i {
             1 => Kind::Sampler,
@@ -53,6 +57,8 @@ impl Kind {
             3 => Kind::Wavetable,
             4 => Kind::Drift,
             5 => Kind::Fm,
+            6 => Kind::Analog,
+            7 => Kind::Electric,
             _ => Kind::Synth,
         }
     }
@@ -215,6 +221,154 @@ impl ZoneSettings {
     }
 }
 
+// ---- Simpler modes ----
+
+/// The most slices Slice mode cuts a sample into (notes from [`FIRST_PAD`] up).
+pub const MAX_SLICES: usize = 128;
+/// How many numbers [`SimplerSettings::from_floats`] reads.
+pub const SIMPLER_FLOATS: usize = 8 + MAX_SLICES;
+/// The fade at a warped slice's cut, frames (4 ms): no click where it is cut short.
+const SLICE_CUT: f64 = 192.0;
+
+/// How the Sampler plays its sample (Live's Simpler modes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SimplerMode {
+    /// Across the keyboard around the root key, polyphonic, gate or one-shot, looping.
+    #[default]
+    Classic,
+    /// The whole sample, one note at a time, with a fade in and out.
+    OneShot,
+    /// Cut into slices, one a key from C1 up.
+    Slice,
+}
+
+impl SimplerMode {
+    pub fn from_index(i: u32) -> Self {
+        match i {
+            1 => SimplerMode::OneShot,
+            2 => SimplerMode::Slice,
+            _ => SimplerMode::Classic,
+        }
+    }
+}
+
+/// The Sampler's mode and what One-Shot and Slice need: fades, trigger or gate, the slices
+/// (shares of the sample, in order) and how they follow the song's tempo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimplerSettings {
+    pub mode: SimplerMode,
+    pub fade_in_ms: f32,
+    pub fade_out_ms: f32,
+    /// One-Shot and Slice: a note plays to the end whatever its note-off (trigger), or stops
+    /// with it (gate, fading out over `fade_out_ms`).
+    pub trigger: bool,
+    /// Slice: several slices at once (poly), or each cutting the last (mono).
+    pub poly: bool,
+    /// Slice with warp: each slice is heard for its length times this (the sample's tempo over
+    /// the song's), cut short with a fade when the song is faster, leaving a gap when slower;
+    /// 1 plays each slice whole (warp off).
+    pub warp: f32,
+    pub count: usize,
+    pub starts: [f32; MAX_SLICES],
+}
+
+impl Default for SimplerSettings {
+    fn default() -> Self {
+        Self {
+            mode: SimplerMode::Classic,
+            fade_in_ms: 0.0,
+            fade_out_ms: 0.1,
+            trigger: true,
+            poly: false,
+            warp: 1.0,
+            count: 0,
+            starts: [0.0; MAX_SLICES],
+        }
+    }
+}
+
+impl SimplerSettings {
+    /// mode (classic one-shot slice), fade in (ms), fade out (ms), trigger, poly, warp (the
+    /// slices' length factor), count, unused, then the slices' starts (shares, in order).
+    pub fn from_floats(v: &[f32]) -> SimplerSettings {
+        let at = |i: usize| v.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+        let count = (at(6).max(0.0) as usize).min(MAX_SLICES);
+        let mut starts = [0.0f32; MAX_SLICES];
+        let mut last = 0.0f32;
+        for (k, st) in starts.iter_mut().enumerate().take(count) {
+            let x = at(8 + k).clamp(last, 1.0);
+            *st = x;
+            last = x;
+        }
+        SimplerSettings {
+            mode: SimplerMode::from_index(at(0).max(0.0) as u32),
+            fade_in_ms: at(1).clamp(0.0, 2000.0),
+            fade_out_ms: at(2).clamp(0.0, 2000.0),
+            trigger: at(3) != 0.0,
+            poly: at(4) != 0.0,
+            warp: if at(5) > 0.0 {
+                at(5).clamp(0.05, 20.0)
+            } else {
+                1.0
+            },
+            count,
+            starts,
+        }
+    }
+
+    pub fn to_floats(&self) -> [f32; SIMPLER_FLOATS] {
+        let mut v = [0.0; SIMPLER_FLOATS];
+        v[..7].copy_from_slice(&[
+            self.mode as u32 as f32,
+            self.fade_in_ms,
+            self.fade_out_ms,
+            self.trigger as u32 as f32,
+            self.poly as u32 as f32,
+            self.warp,
+            self.count as f32,
+        ]);
+        v[8..8 + MAX_SLICES].copy_from_slice(&self.starts);
+        v
+    }
+
+    /// Slice `i`'s span as shares of the sample: its start to the next's (the last to `end`).
+    pub fn slice(&self, i: usize, end: f32) -> Option<(f32, f32)> {
+        (i < self.count).then(|| {
+            let a = self.starts[i];
+            let b = if i + 1 < self.count {
+                self.starts[i + 1]
+            } else {
+                end.max(a)
+            };
+            (a, b)
+        })
+    }
+}
+
+/// How many frames of a span of `len` frames a warped slice is heard for (`warp`: the sample's
+/// tempo over the song's; at or above 1 the slice plays whole).
+pub fn warped_len(len: f64, warp: f32) -> f64 {
+    if warp >= 1.0 {
+        len
+    } else {
+        (len * warp as f64).max(1.0)
+    }
+}
+
+/// The gain of the fades at the span's edges at frame `pos`: rising over `fade_in` frames from
+/// `start`, falling over `fade_out` frames to `end`.
+#[inline]
+pub fn edge_gain(pos: f64, start: f64, end: f64, fade_in: f64, fade_out: f64) -> f32 {
+    let mut g = 1.0f64;
+    if fade_in > 0.0 && pos < start + fade_in {
+        g = ((pos - start) / fade_in).clamp(0.0, 1.0);
+    }
+    if fade_out > 0.0 && pos > end - fade_out {
+        g = g.min(((end - pos) / fade_out).clamp(0.0, 1.0));
+    }
+    g as f32
+}
+
 /// One Drum Rack pad's settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PadSettings {
@@ -349,6 +503,9 @@ struct Zone {
     velocity: f32,
     /// Its choke group (pads), 0 for none.
     choke: u8,
+    /// Fades at the span's start and end, frames of the sample (One-Shot, Slice).
+    fade_in: f64,
+    fade_out: f64,
 }
 
 impl Zone {
@@ -379,6 +536,8 @@ impl Zone {
         gain: [0.0; 2],
         velocity: 0.0,
         choke: 0,
+        fade_in: 0.0,
+        fade_out: 0.0,
     };
 
     fn sampler(s: &SamplerSettings, frames: usize) -> Zone {
@@ -406,7 +565,51 @@ impl Zone {
             gain: crate::pan_gains(crate::fx::db_to_gain(s.gain_db), s.pan),
             velocity: s.velocity,
             choke: 0,
+            fade_in: 0.0,
+            fade_out: 0.0,
         }
+    }
+
+    /// The Sampler's zone in One-Shot mode: the whole span, fading in and out, no loop; a
+    /// gated note-off fades out over the fade-out time.
+    fn one_shot(s: &SamplerSettings, sim: &SimplerSettings, frames: usize) -> Zone {
+        let mut z = Zone::sampler(s, frames);
+        z.looping = None;
+        z.xfade = 0.0;
+        z.one_shot = sim.trigger;
+        z.amp = Rates::of(&crate::synth::Adsr {
+            attack_ms: 0.1,
+            decay_ms: 1.0,
+            sustain: 1.0,
+            release_ms: sim.fade_out_ms.max(5.0),
+        });
+        let len = z.end - z.start;
+        z.fade_in = (sim.fade_in_ms as f64 * 0.001 * FS as f64).min(0.5 * len);
+        z.fade_out = (sim.fade_out_ms as f64 * 0.001 * FS as f64).min(0.5 * len);
+        z
+    }
+
+    /// Slice `i`'s zone: its span (shortened by the warp), at the sample's own pitch plus the
+    /// transpose, the Sampler's envelopes and filter.
+    fn slice(s: &SamplerSettings, sim: &SimplerSettings, i: usize, frames: usize) -> Zone {
+        let Some((a, b)) = sim.slice(i, s.end) else {
+            return Zone::EMPTY;
+        };
+        let mut z = Zone::sampler(s, frames);
+        let (start, end) = span(a, b, frames);
+        let heard = warped_len(end - start, sim.warp);
+        z.start = start;
+        z.end = start + heard;
+        z.looping = None;
+        z.xfade = 0.0;
+        z.one_shot = sim.trigger;
+        z.root = None;
+        z.fade_in = (sim.fade_in_ms as f64 * 0.001 * FS as f64).min(0.5 * heard);
+        let cut = if heard < end - start { SLICE_CUT } else { 0.0 };
+        z.fade_out = (sim.fade_out_ms as f64 * 0.001 * FS as f64)
+            .max(cut)
+            .min(0.5 * heard);
+        z
     }
 
     fn pad(p: &PadSettings, frames: usize) -> Zone {
@@ -670,10 +873,10 @@ fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], righ
             // The common case, in a tight loop: not choked, and far enough from the sample's
             // (or the loop's) end that four frames can be read straight and nothing ends or
             // wraps.
-            if v.fade == 1.0 && v.pos >= 1.0 {
+            if v.fade == 1.0 && v.pos >= 1.0 && v.pos >= z.start + z.fade_in {
                 // A frame of slack below the last straight read, and none inside the loop's
-                // crossfade.
-                let mut bound = ((limit as f64) - 3.0).min(end);
+                // crossfade or the fade-out.
+                let mut bound = ((limit as f64) - 3.0).min(end - z.fade_out);
                 if let (Some((_, b)), true) = (z.looping, z.xfade > 0.0) {
                     bound = bound.min(b - z.xfade - 1.0);
                 }
@@ -754,7 +957,10 @@ fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], righ
                 x0 = svf(&mut v.ic, 0, x0, [a1, a2, a3], k, hp);
                 x1 = svf(&mut v.ic, 1, x1, [a1, a2, a3], k, hp);
             }
-            let g = amp * v.fade;
+            let mut g = amp * v.fade;
+            if z.fade_in > 0.0 || z.fade_out > 0.0 {
+                g *= edge_gain(v.pos, z.start, end, z.fade_in, z.fade_out);
+            }
             left[j] += x0 * g * gain[0];
             right[j] += x1 * g * gain[1];
             v.pos += rate;
@@ -804,6 +1010,29 @@ pub struct Sampler {
     voices: [Voice; SLOTS],
     clock: u64,
     controls: Controls,
+    /// The mode (Simpler's), and the slices' zones (voice `pad` [`SLICE_PAD`] + the slice).
+    simpler: SimplerSettings,
+    slices: Box<[Zone; MAX_SLICES]>,
+}
+
+/// A voice's `pad` for slice 0 (0 is the Sampler's own sample, 1..=ZONES its zones).
+const SLICE_PAD: u8 = ZONES as u8 + 1;
+
+/// The zone and sample a Sampler voice plays (by its `pad`).
+#[inline]
+fn voice_zone<'a>(
+    pad: u8,
+    zone: &'a Zone,
+    sample: &'a Option<Arc<Sample>>,
+    zones: &'a [Zone; ZONES],
+    zone_samples: &'a [Option<Arc<Sample>>; ZONES],
+    slices: &'a [Zone; MAX_SLICES],
+) -> (&'a Zone, &'a Option<Arc<Sample>>) {
+    match pad {
+        0 => (zone, sample),
+        p if p >= SLICE_PAD => (&slices[(p - SLICE_PAD) as usize], sample),
+        p => (&zones[p as usize - 1], &zone_samples[p as usize - 1]),
+    }
 }
 
 impl Default for Sampler {
@@ -819,11 +1048,42 @@ impl Default for Sampler {
             voices: [Voice::IDLE; SLOTS],
             clock: 0,
             controls: Controls::default(),
+            simpler: SimplerSettings::default(),
+            slices: Box::new([Zone::EMPTY; MAX_SLICES]),
         }
     }
 }
 
 impl Sampler {
+    /// The mode and its settings (One-Shot's fades, Slice's slices). A change of mode lets
+    /// sounding notes go.
+    pub fn set_simpler(&mut self, sim: &SimplerSettings) {
+        if sim.mode != self.simpler.mode {
+            self.release_all();
+        }
+        self.simpler = *sim;
+        self.prepare();
+    }
+
+    pub fn simpler(&self) -> &SimplerSettings {
+        &self.simpler
+    }
+
+    /// Whether a note-off leaves its notes to play on.
+    fn plays_on(&self) -> bool {
+        match self.simpler.mode {
+            SimplerMode::Classic => self.zone.one_shot,
+            _ => self.simpler.trigger,
+        }
+    }
+
+    /// Cuts every sounding note quickly (a mono mode's new note).
+    fn cut_all(&mut self) {
+        for v in self.voices.iter_mut().filter(|v| v.sounding()) {
+            v.cut();
+        }
+    }
+
     pub fn set(&mut self, s: &SamplerSettings) {
         self.settings = *s;
         self.prepare();
@@ -843,7 +1103,18 @@ impl Sampler {
 
     fn prepare(&mut self) {
         let frames = self.sample.as_ref().map_or(0, |s| s.frames() as usize);
-        self.zone = Zone::sampler(&self.settings, frames);
+        let sim = self.simpler;
+        self.zone = match sim.mode {
+            SimplerMode::OneShot => Zone::one_shot(&self.settings, &sim, frames),
+            _ => Zone::sampler(&self.settings, frames),
+        };
+        for i in 0..MAX_SLICES {
+            self.slices[i] = if sim.mode == SimplerMode::Slice {
+                Zone::slice(&self.settings, &sim, i, frames)
+            } else {
+                Zone::EMPTY
+            };
+        }
         for i in 0..ZONES {
             self.prepare_zone(i);
         }
@@ -900,6 +1171,39 @@ impl Sampler {
         if self.sample.is_none() && !self.zoned {
             return;
         }
+        match self.simpler.mode {
+            SimplerMode::OneShot if self.sample.is_some() => {
+                self.cut_all();
+                self.clock += 1;
+                let i = take_voice(&mut self.voices);
+                self.voices[i].start(0, note, velocity, self.clock, &self.zone);
+                return;
+            }
+            SimplerMode::Slice if self.sample.is_some() => {
+                let Some(k) = note
+                    .checked_sub(FIRST_PAD)
+                    .map(usize::from)
+                    .filter(|&k| k < self.simpler.count)
+                else {
+                    return;
+                };
+                if self.simpler.poly {
+                    for v in self.voices.iter_mut() {
+                        if v.gate && v.note == note {
+                            v.cut();
+                        }
+                    }
+                } else {
+                    self.cut_all();
+                }
+                self.clock += 1;
+                let i = take_voice(&mut self.voices);
+                let z = self.slices[k];
+                self.voices[i].start(SLICE_PAD + k as u8, note, velocity, self.clock, &z);
+                return;
+            }
+            _ => {}
+        }
         // The same note again lets its last one go (it rings out under the new one).
         for v in self.voices.iter_mut() {
             if v.gate && v.note == note {
@@ -923,7 +1227,7 @@ impl Sampler {
     }
 
     pub fn note_off(&mut self, note: u8) {
-        if self.zone.one_shot {
+        if self.plays_on() {
             for v in self.voices.iter_mut().filter(|v| v.note == note) {
                 v.gate = false;
             }
@@ -962,7 +1266,7 @@ impl Sampler {
 
     /// Lets every held note go (stop, seek, a loop's wrap); one-shots play on.
     pub fn release_all(&mut self) {
-        let one_shot = self.zone.one_shot;
+        let one_shot = self.plays_on();
         for v in self.voices.iter_mut().filter(|v| v.active()) {
             v.pedal = false;
             if one_shot {
@@ -981,13 +1285,14 @@ impl Sampler {
         if self.controls.still() {
             let mut any = false;
             for v in self.voices.iter_mut().filter(|v| v.active()) {
-                let (z, s) = match v.pad {
-                    0 => (&self.zone, &self.sample),
-                    p => (
-                        &self.zones[p as usize - 1],
-                        &self.zone_samples[p as usize - 1],
-                    ),
-                };
+                let (z, s) = voice_zone(
+                    v.pad,
+                    &self.zone,
+                    &self.sample,
+                    &self.zones,
+                    &self.zone_samples,
+                    &self.slices,
+                );
                 let Some(s) = s else {
                     *v = Voice::IDLE;
                     continue;
@@ -1007,13 +1312,14 @@ impl Sampler {
         for (l, r) in left.chunks_mut(step).zip(right.chunks_mut(step)) {
             let ratio = self.controls.ratio(l.len()) as f64;
             for v in self.voices.iter_mut().filter(|v| v.active()) {
-                let (z, s) = match v.pad {
-                    0 => (&self.zone, &self.sample),
-                    p => (
-                        &self.zones[p as usize - 1],
-                        &self.zone_samples[p as usize - 1],
-                    ),
-                };
+                let (z, s) = voice_zone(
+                    v.pad,
+                    &self.zone,
+                    &self.sample,
+                    &self.zones,
+                    &self.zone_samples,
+                    &self.slices,
+                );
                 let Some(s) = s else {
                     *v = Voice::IDLE;
                     continue;
@@ -1795,5 +2101,137 @@ mod tests {
             step < one * 0.1,
             "no click: largest step {step}, a voice {one}"
         );
+    }
+
+    /// A sample of steps: frame i holds the level of the eighth it is in (0.1, 0.2, ...).
+    fn steps(frames: usize) -> Arc<Sample> {
+        let x: Vec<f32> = (0..frames)
+            .map(|i| 0.1 * (1 + i * 8 / frames) as f32)
+            .collect();
+        Arc::new(Sample::new(x.clone(), x))
+    }
+
+    fn sliced(count: usize, warp: f32, poly: bool) -> SimplerSettings {
+        let mut sim = SimplerSettings {
+            mode: SimplerMode::Slice,
+            count,
+            warp,
+            poly,
+            fade_out_ms: 0.0,
+            ..Default::default()
+        };
+        for (k, st) in sim.starts.iter_mut().enumerate().take(count) {
+            *st = k as f32 / count as f32;
+        }
+        sim
+    }
+
+    #[test]
+    fn simpler_settings_come_back_from_their_numbers() {
+        let sim = sliced(8, 0.5, true);
+        assert_eq!(SimplerSettings::from_floats(&sim.to_floats()), sim);
+        assert_eq!(sim.slice(7, 1.0), Some((0.875, 1.0)));
+        assert_eq!(sim.slice(8, 1.0), None);
+        // Out-of-order starts are put in order; a warp of 0 means off.
+        let mut v = sim.to_floats();
+        v[8 + 3] = 0.1;
+        v[5] = 0.0;
+        let back = SimplerSettings::from_floats(&v);
+        assert!(back.starts[..8].windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(back.warp, 1.0);
+        assert_eq!(warped_len(1000.0, 0.5), 500.0);
+        assert_eq!(warped_len(1000.0, 2.0), 1000.0);
+        assert_eq!(edge_gain(5.0, 0.0, 100.0, 10.0, 0.0), 0.5);
+        assert_eq!(edge_gain(95.0, 0.0, 100.0, 0.0, 10.0), 0.5);
+    }
+
+    #[test]
+    fn slice_mode_plays_a_slice_a_key_from_c1() {
+        let mut s = Sampler::default();
+        s.set_sample(Some(steps(48_000)));
+        s.set_simpler(&sliced(8, 1.0, false));
+        // Slice 2 (D1): the third eighth, level 0.3, for 6000 frames, then silence.
+        s.note_on(FIRST_PAD + 2, 1.0);
+        let out = run(&mut |l, r| s.process(l, r), 9000);
+        let g = out[1000] / 0.3;
+        assert!(g > 0.3, "it plays slice 2 ({})", out[1000]);
+        assert!(out[200..5900].iter().all(|v| (v / g - 0.3).abs() < 0.02));
+        assert!(
+            out[6100..].iter().all(|v| v.abs() < 1e-6),
+            "and stops at its end"
+        );
+        // Past the slices: nothing.
+        s.note_on(FIRST_PAD + 8, 1.0);
+        s.note_on(FIRST_PAD - 1, 1.0);
+        assert!(!s.active());
+    }
+
+    #[test]
+    fn mono_slices_cut_each_other_and_poly_ones_layer() {
+        for poly in [false, true] {
+            let mut s = Sampler::default();
+            s.set_sample(Some(steps(48_000)));
+            s.set_simpler(&sliced(8, 1.0, poly));
+            s.note_on(FIRST_PAD, 1.0);
+            run(&mut |l, r| s.process(l, r), 256);
+            s.note_on(FIRST_PAD + 4, 1.0);
+            run(&mut |l, r| s.process(l, r), 2048);
+            let n = s.voices.iter().filter(|v| v.active()).count();
+            assert_eq!(n, if poly { 2 } else { 1 }, "poly {poly}");
+        }
+    }
+
+    #[test]
+    fn a_warped_slice_is_cut_to_the_song_tempo_without_a_click() {
+        let mut s = Sampler::default();
+        s.set_sample(Some(steps(48_000)));
+        // The song twice as fast as the sample: each slice heard for half its length.
+        s.set_simpler(&sliced(8, 0.5, false));
+        s.note_on(FIRST_PAD + 1, 1.0);
+        let out = run(&mut |l, r| s.process(l, r), 6000);
+        assert!(out[2000].abs() > 0.05);
+        assert!(out[3100..].iter().all(|v| v.abs() < 1e-6), "cut at half");
+        let step = out
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.01, "faded, not clicked: {step}");
+    }
+
+    #[test]
+    fn one_shot_mode_is_mono_and_fades() {
+        let mut s = Sampler::default();
+        s.set_sample(Some(steps(4800)));
+        s.set_simpler(&SimplerSettings {
+            mode: SimplerMode::OneShot,
+            fade_in_ms: 10.0,
+            fade_out_ms: 10.0,
+            trigger: true,
+            ..Default::default()
+        });
+        s.note_on(60, 1.0);
+        s.note_off(60);
+        let out = run(&mut |l, r| s.process(l, r), 6000);
+        // Fades in over 480 frames, plays on past its note-off, fades out at its end.
+        assert!(out[10].abs() < out[2000].abs() * 0.1);
+        assert!(out[3000].abs() > 0.1);
+        assert!(out[4790].abs() < 0.05 && out[4900..].iter().all(|v| *v == 0.0));
+        s.note_on(60, 1.0);
+        run(&mut |l, r| s.process(l, r), 256);
+        s.note_on(64, 1.0);
+        run(&mut |l, r| s.process(l, r), 1024);
+        assert_eq!(s.voices.iter().filter(|v| v.active()).count(), 1);
+        // Gate: a note-off fades it out.
+        s.set_simpler(&SimplerSettings {
+            mode: SimplerMode::OneShot,
+            trigger: false,
+            fade_out_ms: 5.0,
+            ..Default::default()
+        });
+        s.note_on(60, 1.0);
+        run(&mut |l, r| s.process(l, r), 256);
+        s.note_off(60);
+        run(&mut |l, r| s.process(l, r), 1024);
+        assert!(!s.active());
     }
 }

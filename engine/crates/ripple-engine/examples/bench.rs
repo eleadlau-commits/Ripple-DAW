@@ -18,6 +18,11 @@ fn main() {
         browser_latency();
         return;
     }
+    // `-- round4`: only round four's rows (effects, modulators, instruments).
+    if std::env::args().nth(1).as_deref() == Some("round4") {
+        round4();
+        return;
+    }
     multicore();
     if only_multicore {
         return;
@@ -28,6 +33,7 @@ fn main() {
         round2();
     }
     round3();
+    round4();
     if only_round2 || only_round3 {
         return;
     }
@@ -347,6 +353,34 @@ fn round2() {
         println!("instrument tracks, {what}, 8 voices each:");
         for &tracks in &[32, 64] {
             print(bench::run_synth2(tracks, 8, 128, 1000, fm));
+        }
+    }
+}
+
+/// Round four: effects, modulators and instruments, 64 tracks.
+fn round4() {
+    for (which, (what, _, _)) in bench::fx4_rows().iter().enumerate() {
+        println!("tracks each with a {what}:");
+        print(bench::run_fx4(64, 128, 1000, which));
+    }
+    for (which, (what, _, _)) in bench::modulator_rows().iter().enumerate() {
+        println!("tracks each with an {what}:");
+        print(bench::run_modulator(64, 128, 1000, which));
+    }
+    for (kind, what) in [
+        (
+            6u8,
+            "Analog (two filters in series, two LFOs), 8 voices each",
+        ),
+        (7, "Electric (8 keys held each)"),
+        (
+            1,
+            "Sampler in Slice mode (16 warped slices, a hit every 1/8)",
+        ),
+    ] {
+        println!("instrument tracks, {what}:");
+        for &tracks in &[32, 64] {
+            print(bench::run_synth3(tracks, 8, 128, 1000, kind));
         }
     }
 }

@@ -2432,3 +2432,335 @@ fn effects_round_three_never_allocate() {
     assert_eq!(ctl.status().leaked(), 0);
     drop(engine);
 }
+
+/// Round four: Pedal, Erosion, Vinyl Distortion, Resonators, Spectrum and Tuner, the three
+/// modulators driving devices through their mappings, a Hybrid Reverb with a user impulse
+/// response coming and going, and the Analog synth, the Electric piano and the Sampler's
+/// One-Shot and Slice modes playing, all taking new settings every few blocks of odd sizes:
+/// never an allocation or a free inside `process`.
+#[test]
+fn sound_round_four_never_allocates() {
+    use ripple_engine::analog::AnalogSettings;
+    use ripple_engine::chain::{DeviceParams, MacroMap, Order, RackLayout};
+    use ripple_engine::electric::ElectricSettings;
+    use ripple_engine::fx4::*;
+    use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::modulators::*;
+    use ripple_engine::sampler::{Kind, SimplerMode, SimplerSettings};
+
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 512,
+        tracks: 4,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    let frames = 48_000;
+    let sample = Arc::new(Sample::new(
+        (0..frames)
+            .map(|i| ((i * 31) % 97) as f32 / 97.0 - 0.5)
+            .collect(),
+        (0..frames)
+            .map(|i| ((i * 17) % 89) as f32 / 89.0 - 0.5)
+            .collect(),
+    ));
+    let ir = Sample::new(
+        (0..4800)
+            .map(|i| (-(i as f32) / 800.0).exp() * 0.3)
+            .collect(),
+        (0..4800)
+            .map(|i| (-(i as f32) / 900.0).exp() * 0.3)
+            .collect(),
+    );
+    ctl.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, sample.clone()),
+    })
+    .unwrap();
+    // Instruments on tracks 1..3, each with a held chord.
+    for (track, kind) in [(1, Kind::Analog), (2, Kind::Electric), (3, Kind::Sampler)] {
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::SetInstrumentKind { track, kind })
+            .unwrap();
+        let notes = (0..24)
+            .map(|i| Note {
+                start: i * 2000,
+                len: 3000,
+                pitch: 36 + (i % 12) as u8,
+                velocity: 0.8,
+            })
+            .collect();
+        ctl.send(Command::AddMidiClip {
+            track,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: 48_000,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetSamplerSample {
+        track: 3,
+        sample: Some(sample.clone()),
+    })
+    .unwrap();
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    let devices = |round: u32| -> Vec<(u16, Vec<f32>)> {
+        let on = round % 11 != 5;
+        let x = (round % 10) as f32 / 10.0;
+        let mut shaper = ShaperSettings {
+            on,
+            sync: round.is_multiple_of(2),
+            count: 2 + (round % 15) as usize,
+            ..Default::default()
+        };
+        for (k, p) in shaper.points.iter_mut().enumerate() {
+            *p = (k as f32 / 15.0, ((k as u32 * 7 + round) % 10) as f32 / 10.0);
+        }
+        vec![
+            (
+                PEDAL,
+                PedalSettings {
+                    on,
+                    kind: PedalKind::from_index(round % 3),
+                    gain: x,
+                    bass: 2.0 * x - 1.0,
+                    mid_freq: round % 3,
+                    sub: round.is_multiple_of(2),
+                    mix: 1.0 - x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                EROSION,
+                ErosionSettings {
+                    on,
+                    mode: ErosionMode::from_index(round % 3),
+                    freq: 800.0 + 17_000.0 * x,
+                    width: x,
+                    amount: x,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                VINYL,
+                VinylSettings {
+                    on,
+                    trace_drive: x,
+                    pinch_drive: 1.0 - x,
+                    pinch_soft: round.is_multiple_of(2),
+                    crackle: x,
+                    density: x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                RESONATORS,
+                ResonatorsSettings {
+                    on,
+                    filter: round % 5,
+                    mode_b: round.is_multiple_of(3),
+                    decay: x,
+                    note: 24.0 + 84.0 * x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (SPECTRUM, vec![on as u32 as f32, 1.0 + (round % 16) as f32]),
+            (TUNER, vec![1.0, 2.0]),
+            (
+                LFO,
+                LfoSettings {
+                    on,
+                    wave: round % 7,
+                    sync: round.is_multiple_of(2),
+                    hz: 0.1 + 30.0 * x,
+                    jitter: x,
+                    smooth: x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                FOLLOWER,
+                FollowerSettings {
+                    on,
+                    rise_ms: 1.0 + 100.0 * x,
+                    invert: round.is_multiple_of(2),
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (SHAPER, shaper.to_floats().to_vec()),
+            (
+                21,
+                fx2::hybrid_floats(&HybridSettings {
+                    on: true,
+                    kind: if round % 40 < 30 {
+                        IrKind::User
+                    } else {
+                        IrKind::Room
+                    },
+                    decay: 0.5 + x,
+                    mix: 0.3,
+                    ..Default::default()
+                })
+                .to_vec(),
+            ),
+        ]
+    };
+    let synth3 = |round: u32, kind: u8| -> Box<[f32; SYNTH3_FLOATS]> {
+        let x = (round % 10) as f32 / 10.0;
+        let v: Vec<f32> = match kind {
+            6 => {
+                let mut s = AnalogSettings {
+                    routing: round % 3,
+                    filter2_on: !round.is_multiple_of(3),
+                    mono: round % 7 == 3,
+                    glide_ms: 50.0 * x,
+                    noise: x,
+                    ..Default::default()
+                };
+                s.filter[0].kind = round % 6;
+                s.filter[1].kind = (round + 2) % 6;
+                s.lfo[0].amount = x;
+                s.lfo[1].dest = round % 6;
+                s.lfo[1].amount = x;
+                s.to_floats().to_vec()
+            }
+            7 => ElectricSettings {
+                stiffness: x,
+                distance: 1.0 - x,
+                symmetry: 2.0 * x - 1.0,
+                ..Default::default()
+            }
+            .to_floats()
+            .to_vec(),
+            _ => {
+                let mut s = SimplerSettings {
+                    mode: SimplerMode::from_index(round % 3),
+                    fade_in_ms: 5.0 * x,
+                    fade_out_ms: 10.0 * x,
+                    trigger: round.is_multiple_of(2),
+                    poly: round % 4 < 2,
+                    warp: 0.3 + x,
+                    count: 1 + (round % 40) as usize,
+                    ..Default::default()
+                };
+                let count = s.count;
+                for (k, st) in s.starts.iter_mut().enumerate().take(count) {
+                    *st = k as f32 / count as f32;
+                }
+                s.to_floats().to_vec()
+            }
+        };
+        let mut b = Box::new([0.0f32; SYNTH3_FLOATS]);
+        b[..v.len()].copy_from_slice(&v);
+        b
+    };
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut total = 0;
+    let mut loud = 0.0f32;
+    ctl.send(Command::Play).unwrap();
+    for round in 0..600u32 {
+        if round.is_multiple_of(3) {
+            let fresh = round.is_multiple_of(60);
+            for (slot, (code, v)) in devices(round).iter().enumerate() {
+                if fresh {
+                    let device = ctl.device(*code, true, v);
+                    ctl.send(Command::SetDevice {
+                        track: 0,
+                        slot,
+                        device,
+                    })
+                    .unwrap();
+                } else {
+                    ctl.send(Command::SetDeviceParams {
+                        track: 0,
+                        slot,
+                        params: Box::new(DeviceParams::new(round % 9 != 4, v)),
+                    })
+                    .unwrap();
+                }
+            }
+            if fresh {
+                ctl.send(Command::SetDeviceOrder {
+                    track: 0,
+                    order: Order::new(&[6, 7, 8, 0, 1, 2, 3, 4, 9, 5]),
+                })
+                .unwrap();
+                // Each modulator moves two devices' settings.
+                for (slot, targets) in [
+                    (6, [(0, 2), (3, 4)]),
+                    (7, [(1, 4), (2, 9)]),
+                    (8, [(9, 9), (0, 9)]),
+                ] {
+                    let mut layout = RackLayout::default();
+                    for (k, (target, param)) in targets.into_iter().enumerate() {
+                        layout.maps[k] = MacroMap {
+                            macro_index: 0,
+                            target,
+                            param,
+                            min: 0.0,
+                            max: 1.0,
+                            log: false,
+                        };
+                    }
+                    layout.map_count = 2;
+                    ctl.send(Command::SetRackLayout {
+                        track: 0,
+                        slot,
+                        layout: Box::new(layout),
+                    })
+                    .unwrap();
+                }
+            }
+            if round % 30 == 3 {
+                ctl.device_ir(0, 9, &ir).unwrap();
+            }
+            for (track, kind) in [(1, 6u8), (2, 7), (3, 1)] {
+                ctl.send(Command::SetSynth3 {
+                    track,
+                    kind,
+                    floats: synth3(round, kind),
+                })
+                .unwrap();
+            }
+        }
+        if round % 100 == 70 {
+            ctl.send(Command::Stop).unwrap();
+        }
+        if round % 100 == 80 {
+            ctl.send(Command::Play).unwrap();
+        }
+        let n = [128, 64, 512, 1, 333][round as usize % 5];
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        loud = left[..n].iter().fold(loud, |m, x| m.max(x.abs()));
+        ctl.collect();
+    }
+    assert!(loud > 0.01, "it played");
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert_eq!(ctl.status().leaked(), 0);
+    drop(engine);
+}

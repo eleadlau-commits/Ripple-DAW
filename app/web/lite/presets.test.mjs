@@ -155,3 +155,29 @@ test('round three factory presets: each new effect has some, and each loads as a
   }
   assert.equal(KIND_NAMES.spectralTime, 'Spectral Time');
 });
+
+test('round four factory presets: every new device and instrument has some, and each loads', async () => {
+  const { FACTORY_FX4, FACTORY_ANALOG, FACTORY_ELECTRIC } = await import('./presets.js');
+  const kinds = [...new Set(FACTORY_FX4.map((p) => p.kind))];
+  for (const k of ['pedal', 'erosion', 'vinyl', 'resonators', 'spectrum', 'tuner', 'lfo', 'envFollower', 'shaper']) assert.ok(kinds.includes(k), k);
+  let w = null;
+  for (const [i, p] of FACTORY_FX4.entries()) {
+    if (i % 16 === 0) w = world();
+    assert.deepEqual(decodePreset(encodePreset(p)), p, p.name);
+    const t = applyPreset(w, 'r1', 1, p);
+    const { id, kind, ...settings } = t.devices.at(-1);
+    assert.equal(kind, p.kind, p.name);
+    assert.deepEqual(settings, p.settings, p.name);
+  }
+  assert.ok(FACTORY_ANALOG.length >= 4 && FACTORY_ELECTRIC.length >= 4);
+  for (const p of [...FACTORY_ANALOG, ...FACTORY_ELECTRIC]) {
+    w = world();
+    assert.deepEqual(decodePreset(encodePreset(p)), p, p.name);
+    const t = applyPreset(w, 'r1', 1, p);
+    assert.equal(t.instrumentKind, p.kind, p.name);
+    assert.deepEqual(t[p.kind], p.settings, p.name);
+    assert.equal(L.topInstrument(t.devices).kind, p.kind);
+  }
+  assert.equal(KIND_NAMES.analog, 'Analog');
+  assert.equal(KIND_NAMES.envFollower, 'Envelope Follower');
+});

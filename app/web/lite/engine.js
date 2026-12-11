@@ -4,6 +4,7 @@
 
 import { createWarper } from './warp.js';
 import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats } from './mixwasm.js';
+import { analogFloats, electricFloats, simplerFloats } from '../../../core/sound4.js';
 import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE } from '../../../core/lite.js';
 
 // The master, in the device and automation messages and as an Audio From
@@ -59,6 +60,9 @@ export class EngineLink {
       this.scopeBuf = m.buf;
       this.scopeWait?.(m.buf);
       this.scopeWait = null;
+    } else if (m.type === 'probe') {
+      this.probeWait?.(m.buf);
+      this.probeWait = null;
     } else if (m.type === 'sample') {
       this.waiting.get(m.ref)?.(m.id);
       this.waiting.delete(m.ref);
@@ -198,6 +202,56 @@ export class EngineLink {
     if (this.synth2s.get(track) === key) return;
     this.synth2s.set(track, key);
     this.send({ type: 'synth2', track, kind, floats });
+  }
+  // Round four: a track's Analog ('analog', analogOf) or Electric ('electric', electricOf), or
+  // its Sampler's Simpler mode ('simpler', samplerOf, at the song's tempo `bpm`); sent when it
+  // changes.
+  synth3(track, kind, settings, bpm = 120) {
+    const code = { simpler: 1, analog: 6, electric: 7 }[kind];
+    if (!code) return;
+    const floats = kind === 'analog' ? analogFloats(settings) : kind === 'electric' ? electricFloats(settings) : simplerFloats(settings, bpm);
+    const key = `${kind}:${floats.join(',')}`;
+    this.synth3s ||= new Map();
+    if (this.synth3s.get(track) === key) return;
+    this.synth3s.set(track, key);
+    this.send({ type: 'synth3', track, kind: code, floats });
+  }
+  // Hybrid Reverbs' own impulse responses on one owner (a track, a return or MASTER_LANE):
+  // `irs` maps a device's slot to the engine's sample for it. A response is sent when it is new
+  // for its slot; slots left out are forgotten (so one switched back to 'user' gets its
+  // response again).
+  deviceIrs(track, irs) {
+    this.irs ||= new Map();
+    const was = this.irs.get(track) || new Map();
+    for (const [slot, sample] of irs) if (was.get(slot) !== sample) this.send({ type: 'deviceir', track, slot, sample });
+    this.irs.set(track, irs);
+  }
+  // What a Spectrum or Tuner (its probe, 1..PROBES) hears: { bands (BANDS levels in dB, as
+  // spectrum()), pitch: [Hz (0: none), clarity 0..1] }, or null. One at a time.
+  probe(p) {
+    if (!this.ctx || !this.wasm || !(p > 0)) return Promise.resolve(null);
+    this.probeChain = (this.probeChain || Promise.resolve()).then(() => this.readProbe(p), () => null);
+    return this.probeChain;
+  }
+  async readProbe(p) {
+    const buf = this.probeBuf || new Float32Array(SCOPE);
+    this.probeBuf = null;
+    const frames = await new Promise((resolve) => {
+      this.probeWait = resolve;
+      this.node.port.postMessage({ type: 'probe', probe: p - 1, buf }, [buf.buffer]);
+    });
+    this.probeBuf = frames;
+    // An analyser of its own, so the output's spectrum keeps its smoothing.
+    this.probeAnalyser ||= new WebAssembly.Instance(new WebAssembly.Module(this.wasm), {}).exports;
+    const a = this.probeAnalyser;
+    // Each pointer first: making the analyser's room may grow its memory.
+    const at = a.rl_spectrum_in_ptr();
+    new Float32Array(a.memory.buffer, at, SCOPE).set(frames);
+    const bandsAt = a.rl_spectrum();
+    const bands = new Float32Array(a.memory.buffer, bandsAt, BANDS).slice();
+    const pitchAt = a.rl_pitch ? a.rl_pitch() : 0;
+    const pitch = pitchAt ? Array.from(new Float32Array(a.memory.buffer, pitchAt, 2)) : [0, 0];
+    return { bands, pitch };
   }
   // One Sampler zone (0..31): its sample and settings (zoneOf), or null for none.
   zone(track, zone, sample, settings) { this.sendSampled('zone', `${track}:${zone}`, { track, zone }, sample, settings); }
