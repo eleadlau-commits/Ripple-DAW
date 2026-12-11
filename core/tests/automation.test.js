@@ -154,3 +154,41 @@ test('relative encoders: two\'s complement, sign-magnitude and offset', () => {
   assert.ok(near(L.takeoverPosition(enc, 126 / 127, 0.3, 0.5), 0.5 - 2 * L.ENCODER_STEP));
   assert.equal(L.takeoverPosition(enc, 127 / 127, null, 0), 0, 'held to its range');
 });
+
+test('return tracks and the master keep their automation (A1)', () => {
+  const w = { rooms: [{ id: 'r', returns: [{}, {}] }], items: [] };
+  L.setAutomation(w, 'r', L.RETURN_LANE, 'gain', [[0, 0.5], [1, 1]]);
+  assert.deepEqual(L.returnsOf(w.rooms[0])[0].automation.gain, [[0, 0.5], [1, 1]]);
+  assert.deepEqual(w.rooms[0].returns[0].automation, { gain: [[0, 0.5], [1, 1]] }, 'saved');
+  assert.equal(w.rooms[0].returns[1].automation, undefined, 'none saved where there is none');
+  // The master: its fader and its devices by instance (an old key lands on the first EQ), not pan.
+  L.setAutomation(w, 'r', L.MASTER_LANE, 'gain', [[0, 0.25]]);
+  L.setAutomation(w, 'r', L.MASTER_LANE, 'eqLow', [[0, 3]]);
+  L.setAutomation(w, 'r', L.MASTER_LANE, 'dev:comp:threshold', [[0, -20]]);
+  L.setAutomation(w, 'r', L.MASTER_LANE, 'pan', [[0, 1]]);
+  assert.deepEqual(Object.keys(L.masterOf(w.rooms[0]).automation).sort(), ['dev:comp:threshold', 'dev:eq:low', 'gain']);
+  assert.equal(L.staticValue(L.masterTrack(w.rooms[0]), 'gain'), 1);
+  assert.equal(L.masterTrack(w.rooms[0]).lane, L.MASTER_LANE);
+  L.setAutomation(w, 'r', L.MASTER_LANE, 'gain', []);
+  L.setAutomation(w, 'r', L.MASTER_LANE, 'dev:eq:low', []);
+  L.setAutomation(w, 'r', L.MASTER_LANE, 'dev:comp:threshold', []);
+  assert.equal(w.rooms[0].master.automation, undefined);
+});
+
+test('the master\'s and returns\' automation saved before device chains moves to device keys', () => {
+  const room = {
+    id: 'r',
+    // A song from PR 49 before chains: the fixed master's EQ and glue compressor by kind.
+    master: { automation: { gain: [[0, 0.5]], eqMid: [[0, 6]], compThreshold: [[0, -18]] } },
+    returns: [{ chain: ['eq', 'reverb'], automation: { eqHigh: [[0, -3]], sendB: [[0, 0.2]] } }, {}],
+  };
+  const m = L.masterOf(room);
+  assert.deepEqual(m.automation, { gain: [[0, 0.5]], 'dev:eq:mid': [[0, 6]], 'dev:comp:threshold': [[0, -18]] });
+  const r = L.returnsOf(room)[0];
+  assert.deepEqual(r.automation['dev:eq:high'], [[0, -3]]);
+  assert.deepEqual(r.automation.sendB, [[0, 0.2]]);
+  assert.equal(r.automation.eqHigh, undefined);
+  // A master whose devices were moved about: the key follows the first device of its kind.
+  const moved = L.masterOf({ master: { devices: [{ id: 'comp-2', kind: 'comp' }, { id: 'eq', kind: 'eq' }], automation: { compRatio: [[0, 4]] } } });
+  assert.deepEqual(Object.keys(moved.automation), ['dev:comp-2:ratio']);
+});

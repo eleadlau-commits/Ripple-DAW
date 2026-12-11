@@ -17,6 +17,7 @@ use ripple_engine::fx::{CompSettings, EqSettings};
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::midifx::{MidiFxSettings, MIDIFX_FLOATS};
 use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings, ZoneSettings};
+use ripple_engine::session::{SlotEnv, SLOT_ENV_PARAMS};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
 use ripple_engine::wavetable::{Wavetable, WavetableSettings, WAVETABLE_FLOATS};
 use ripple_engine::{
@@ -86,7 +87,14 @@ struct State {
     zone: [f32; ZONE_SETTINGS],
     /// Settings for the next `rl_wavetable`.
     wavetable: [f32; WAVETABLE_FLOATS],
+    /// The next slot's clip envelopes (`rl_slot_env`), taken by `rl_slot_audio` or
+    /// `rl_slot_midi`.
+    slot_env: Option<SlotEnv>,
 }
+
+/// `rl_slot_env`'s codes for an audio clip's own volume and pan (else automation's numbers).
+const SLOT_CLIP_GAIN: u32 = 0xfffe;
+const SLOT_CLIP_PAN: u32 = 0xfffd;
 
 /// How many numbers `rl_session_ptr` gives a track.
 pub const SESSION_FIELDS: usize = 9;
@@ -243,6 +251,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             taps: Vec::new(),
             zone: [0.0; ZONE_SETTINGS],
             wavetable: [0.0; WAVETABLE_FLOATS],
+            slot_env: None,
         })
     });
     0
@@ -1387,14 +1396,44 @@ pub extern "C" fn rl_slot_clear(track: u32, scene: u32) -> i32 {
 
 fn set_slot(st: &mut State, track: u32, scene: u32, clip: Option<SessionClip>) -> i32 {
     let info = std::mem::take(&mut st.slot_info);
+    let env = st.slot_env.take().filter(|e| !e.is_empty()).map(Arc::new);
     send(
         st,
         Command::SetSlot {
             track: track as usize,
             scene: scene as usize,
-            slot: clip.map(|clip| Box::new(SlotEntry { clip, info })),
+            slot: clip.map(|clip| Box::new(SlotEntry { clip, info, env })),
         },
     )
+}
+
+/// One of the next slot's clip envelopes (taken by `rl_slot_audio` or `rl_slot_midi`), the
+/// points just written at `rl_auto_points_ptr` (frame from the loop's start, value, curve):
+/// `code` an automation number (0 the fader, 1 pan, 2.. sends, then devices) or 0xfffe / 0xfffd
+/// an audio clip's own volume / pan. `len`: the envelopes' own loop in frames (0: with the
+/// clip's).
+#[no_mangle]
+pub extern "C" fn rl_slot_env(code: u32, len: f64) -> i32 {
+    with(|st| {
+        let (chunks, _) = st.points.as_chunks::<3>();
+        let points: Vec<(u64, f32, f32)> = chunks
+            .iter()
+            .map(|p| (p[0].max(0.0) as u64, p[1] as f32, p[2] as f32))
+            .collect();
+        st.points.clear();
+        let env = st.slot_env.get_or_insert_with(SlotEnv::default);
+        env.len = len.max(0.0) as u64;
+        let e = Envelope::with_curves(points);
+        match code {
+            SLOT_CLIP_GAIN => env.clip_gain = Some(e),
+            SLOT_CLIP_PAN => env.clip_pan = Some(e),
+            c => match Param::from_index(c as usize) {
+                Some(p) if env.params.len() < SLOT_ENV_PARAMS => env.params.push((p, e)),
+                _ => return -2,
+            },
+        }
+        0
+    })
 }
 
 /// Session view: plays slot `scene` of `track`'s table from frame `at`, its loop counted from

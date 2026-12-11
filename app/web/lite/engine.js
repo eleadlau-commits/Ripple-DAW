@@ -4,10 +4,11 @@
 
 import { createWarper } from './warp.js';
 import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables } from './mixwasm.js';
-import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices } from '../../../core/lite.js';
+import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE } from '../../../core/lite.js';
 
-// The master, in the device messages (ripple_engine::MASTER_TRACK).
-export const MASTER_TRACK = 0xffff;
+// The master, in the device and automation messages (ripple_engine::MASTER_TRACK): the song's
+// MASTER_LANE.
+export const MASTER_TRACK = MASTER_LANE;
 export const RATE = 48000;
 // The analyser: frames it looks at, and bands it gives (as engine/…/master.rs SCOPE and BANDS).
 export const SCOPE = 4096;
@@ -356,7 +357,8 @@ export class EngineLink {
   countIn(frames) { this.send({ type: 'countin', frames }); }
   master(gain) { this.send({ type: 'master', gain }); }
   // The master chain (masterOf(room)); sent only when it changes.
-  masterFx(m) {
+  // ctx: as devices takes it (which of its devices' parameters are automated).
+  masterFx(m, ctx = {}) {
     const { eq, comp, limiter } = m;
     const key = JSON.stringify([eq, comp, limiter]);
     if (key !== this.masterKey) {
@@ -364,7 +366,7 @@ export class EngineLink {
       this.send({ type: 'masterfx', eq, comp, limiter });
     }
     // The master's devices, its free chain (the fixed chain's settings on their first devices).
-    this.devices(MASTER_TRACK, masterDevices(m));
+    this.devices(MASTER_TRACK, masterDevices(m), ctx);
   }
   resetLoudness() { this.send({ type: 'loudreset' }); }
   trackInput(lane, channel, stereo = false) { this.send({ type: 'input', track: lane, channel, stereo }); }

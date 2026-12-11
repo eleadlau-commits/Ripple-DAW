@@ -1776,6 +1776,8 @@ struct Track {
     applied: Box<params::DeviceSettings>,
     device_autos: u32,
     devices_dirty: bool,
+    /// A playing session clip's envelopes moved its devices last block.
+    slot_devices: bool,
     /// Boxed: rarely touched, and kept out of the track's hot fields.
     plugin_autos: Box<[PluginAuto; PLUGIN_AUTOS]>,
     /// How many of those are in use, so a track without any skips them.
@@ -2011,10 +2013,18 @@ impl Track {
     /// last got) and at its last frame, at their offsets, so the plug-in can ramp between them.
     #[inline(never)]
     #[cold]
-    fn automate_devices(&mut self, from: u64, n: usize) {
+    /// `slot` and `slot_units`: a playing session clip's envelope values (on the fixed devices
+    /// and on the free chain's), over the track's automation.
+    fn automate_devices(
+        &mut self,
+        from: u64,
+        n: usize,
+        slot: &[(params::DeviceParam, f32)],
+        slot_units: &[(u16, u16, f32)],
+    ) {
         let end = from + n as u64;
         if self.units.moving() {
-            self.units.drive(end, &mut self.inserts);
+            self.units.drive_over(end, &mut self.inserts, slot_units);
         }
         if self.device_autos > 0 || self.devices_dirty {
             let mut d = *self.base;
@@ -2022,6 +2032,9 @@ impl Track {
                 if let Some(v) = e.as_ref().and_then(|e| e.at(end)) {
                     p.apply(&mut d, v);
                 }
+            }
+            for (p, v) in slot {
+                p.apply(&mut d, *v);
             }
             self.devices_dirty = false;
             self.apply_devices(&d);
@@ -2285,6 +2298,10 @@ pub struct Engine {
     /// A track's own latency or the routing changed: compensate again after the commands.
     pdc_dirty: bool,
     master_gain: f32,
+    /// The master fader's automation (its devices' is their free chain's).
+    master_gain_auto: Option<Arc<Envelope>>,
+    /// How far [`Engine::master_offline`] has gone.
+    offline_at: u64,
     master_current: f32,
     master_eq: fx::Eq,
     master_comp: fx::Compressor,
@@ -2426,6 +2443,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             applied: Box::new(settings(i)),
             device_autos: 0,
             devices_dirty: false,
+            slot_devices: false,
             plugin_autos: Default::default(),
             plugin_auto_count: 0,
             units: Box::new(chain::FreeChain::new(chain::SLOTS)),
@@ -2452,6 +2470,8 @@ pub fn new(config: Config) -> (Engine, Controller) {
         was_rolling: false,
         pdc_dirty: false,
         master_gain: 1.0,
+        master_gain_auto: None,
+        offline_at: 0,
         master_current: 0.0,
         master_eq: fx::Eq::default(),
         master_comp: fx::Compressor::default(),
@@ -2532,9 +2552,10 @@ impl Engine {
     }
 
     /// The master chain, then the fader; the meters read what leaves.
-    fn master_chain(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool) {
+    /// `end`: the timeline frame the block ends on (the master's automation is read there).
+    fn master_chain(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool, end: u64) {
         if self.master_units.on {
-            self.master_free(left, right, lookahead);
+            self.master_free(left, right, lookahead, end);
             return;
         }
         self.master_eq.process(left, right);
@@ -2548,11 +2569,19 @@ impl Engine {
             &self.status.master_reduction[1],
             0.0 - self.limiter.reduction,
         );
-        let mg = self.master_gain;
+        let mg = self.master_gain_at(end);
         let peaks = dsp::ramp_in_place(left, right, self.master_current, mg);
         self.master_current = mg;
         raise_peak(&self.status.master_peak[0], peaks[0]);
         raise_peak(&self.status.master_peak[1], peaks[1]);
+    }
+
+    /// The master fader at timeline frame `frame`: its automation's value there, if any.
+    fn master_gain_at(&self, frame: u64) -> f32 {
+        self.master_gain_auto
+            .as_ref()
+            .and_then(|e| e.at(frame))
+            .map_or(self.master_gain, |g| g.max(0.0))
     }
 
     /// The stems being tapped ([`Command::SetTaps`]): each holds the last call to
@@ -2588,12 +2617,13 @@ impl Engine {
 
     /// The master's free chain, then the fader (out of line: most songs use the fixed one).
     #[inline(never)]
-    fn master_free(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool) {
+    fn master_free(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool, end: u64) {
         let transport = self.transport_at(self.rolling(), self.position);
         let beat = 60.0 * SAMPLE_RATE as f64 / transport.bpm.max(1.0);
+        let mg = self.master_gain_at(end);
         let units = &mut self.master_units;
         if units.moving() {
-            units.drive(self.position + left.len() as u64, &mut []);
+            units.drive(end, &mut []);
         }
         let ctx = chain::Ctx {
             clock: effects::Clock {
@@ -2614,7 +2644,6 @@ impl Engine {
             &self.status.master_reduction[1],
             0.0 - units.reduction(true),
         );
-        let mg = self.master_gain;
         let peaks = dsp::ramp_in_place(left, right, self.master_current, mg);
         self.master_current = mg;
         raise_peak(&self.status.master_peak[0], peaks[0]);
@@ -2625,13 +2654,25 @@ impl Engine {
     /// at one) through the master chain and fader, in place, as playing would. An export that
     /// tries several master settings renders the song once and only this again. Applies
     /// queued commands first. Offline only: the master's state carries on from wherever it
-    /// was, so use a fresh engine for each pass.
+    /// was, so use a fresh engine for each pass. The master's automation is read as if the
+    /// render started at frame 0; calls one after another carry on from where the last ended.
     pub fn master_offline(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.apply_commands();
-        self.master_current = self.master_gain;
+        let (mut left, mut right) = (left, right);
+        if self.offline_at == 0 && !left.is_empty() {
+            self.master_current = self.master_gain_at(0);
+            // A first block of one frame, as a render's: automated devices start where their
+            // automation does instead of gliding there over a whole block.
+            let (l0, l) = left.split_at_mut(1);
+            let (r0, r) = right.split_at_mut(1);
+            self.offline_at = 1;
+            self.master_chain(l0, r0, true, 1);
+            (left, right) = (l, r);
+        }
         let b = self.config.max_block.max(1);
         for (l, r) in left.chunks_mut(b).zip(right.chunks_mut(b)) {
-            self.master_chain(l, r, true);
+            self.offline_at += l.len() as u64;
+            self.master_chain(l, r, true, self.offline_at);
         }
     }
 
@@ -3839,6 +3880,23 @@ impl Engine {
                 Command::SetMasterComp(comp) => self.master_comp.set(&comp),
                 Command::SetLimiter(l) => self.limiter.set(&l),
                 Command::ResetLoudness => self.loudness.reset(),
+                // The master's fader (its devices' parameters are `Param::Unit`, above).
+                Command::SetAutomation {
+                    track: MASTER_SLOT,
+                    param,
+                    envelope,
+                } => {
+                    if param == Param::Gain {
+                        if let Some(old) = std::mem::replace(&mut self.master_gain_auto, envelope) {
+                            self.discard(Garbage::Envelope(old));
+                        }
+                    } else {
+                        self.refuse();
+                        if let Some(e) = envelope {
+                            self.discard(Garbage::Envelope(e));
+                        }
+                    }
+                }
                 Command::SetAutomation {
                     track,
                     param,
@@ -4063,14 +4121,43 @@ impl Engine {
             // Automation, read where the block ends: the ramps below run from its value at the
             // block's start, so a straight line is followed exactly.
             let end = from + n as u64;
-            let auto = |i: usize| track.auto[i].as_ref().and_then(|e| e.at(end));
+            // A session clip's envelopes, while it plays, in place of the track's (Live's
+            // clip envelopes): read round their loop.
+            let slot_env = match ret {
+                None if rolling => track.session.envelopes(end, &tl),
+                _ => None,
+            };
+            let auto = |i: usize| {
+                let p = match i {
+                    0 => Param::Gain,
+                    1 => Param::Pan,
+                    s => Param::Send(s - 2),
+                };
+                slot_env
+                    .and_then(|(e, pos)| e.value(p, pos))
+                    .or_else(|| track.auto[i].as_ref().and_then(|e| e.at(end)))
+            };
             let gain = auto(0).map_or(track.gain, |g| g.max(0.0));
             let pan = auto(1).map_or(track.pan, |p| p.clamp(-1.0, 1.0));
+            // An audio clip's own volume and pan, on the track's fader.
+            let (clip_gain, clip_pan) = slot_env.map_or((1.0, 0.0), |(e, pos)| e.clip_at(pos));
             let fader = if active && (dry_ok || send_ok) {
-                pan_gains(gain, pan)
+                let [l, r] = pan_gains(gain * clip_gain, pan);
+                let [bl, br] = dsp::balance(clip_pan);
+                [l * bl, r * br]
             } else {
                 [0.0, 0.0]
             };
+            let mut slot_devices = [(params::DeviceParam::EqCut, 0.0); session::SLOT_ENV_PARAMS];
+            let mut slot_units = [(0u16, 0u16, 0.0f32); session::SLOT_ENV_PARAMS];
+            let (slot_fixed, slot_device_count) = slot_env.map_or((0, 0), |(e, pos)| {
+                if e.moves_devices() {
+                    let (f, u) = e.devices_at(pos, &mut slot_devices, &mut slot_units);
+                    (f, f + u)
+                } else {
+                    (0, 0)
+                }
+            });
             let target = if dry_ok { fader } else { [0.0, 0.0] };
             let send_fader = if send_ok { fader } else { [0.0, 0.0] };
             let hi = track.send_hi.min(returns);
@@ -4099,12 +4186,27 @@ impl Engine {
                 continue;
             }
             // Device and plug-in automation, out of line: most tracks have none.
+            // A slot's envelopes on devices count as automation; when they stop, the devices go
+            // back to what they were.
+            if slot_device_count > 0 || track.slot_devices {
+                if track.units.on {
+                    track.units.touch();
+                } else {
+                    track.devices_dirty = true;
+                }
+                track.slot_devices = slot_device_count > 0;
+            }
             if track.device_autos > 0
                 || track.devices_dirty
                 || track.plugin_auto_count > 0
                 || track.units.moving()
             {
-                track.automate_devices(from, n);
+                track.automate_devices(
+                    from,
+                    n,
+                    &slot_devices[..slot_fixed],
+                    &slot_units[..slot_device_count - slot_fixed],
+                );
             }
             // A track that keys another before its fader still runs while muted or soloed away.
             let pre_keying = rt.keyed_pre[ti] > 0 && (rolling || monitoring || ringing || fed);
@@ -4492,7 +4594,7 @@ impl Engine {
 
         // Reduced latency while anything monitors: no look-ahead delay on what's heard live.
         let monitoring = self.tracks.iter().any(Track::monitoring);
-        self.master_chain(left, right, !monitoring);
+        self.master_chain(left, right, !monitoring, from + n as u64);
         self.loudness.process(left, right);
         let at = self.status.scope_at.load(Ordering::Relaxed);
         for i in 0..n {

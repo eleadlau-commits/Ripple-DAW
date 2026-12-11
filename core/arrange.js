@@ -279,13 +279,113 @@ export function setCrossfade(world, itemId, seconds) {
 
 // ---- Clip envelopes ----
 
+// An envelope's points [[t, v, curve?]] played on a loop (Live's clip envelopes looping with
+// their clip, or on their own when unlinked): what is in [0, len) comes round every `len`, over
+// [from, to). Each time round starts with the loop's value at 0 straight after the last one's
+// value at its end, so the jump is exact. Times in any unit (beats, seconds, frames).
+export function loopPoints(points, len, from, to) {
+  if (!points?.length || !(len > 0) || !(to > from)) return [];
+  const inside = points.filter((p) => p[0] >= 0 && p[0] < len - EPS);
+  const v0 = L.valueAt(points, 0), vEnd = L.valueAt(points, len - EPS);
+  const out = [];
+  for (let k = Math.floor(from / len); k * len < to; k++) {
+    const s = k * len;
+    if (out.length) out.push([s - EPS, vEnd]);
+    if (!inside.length || inside[0][0] > EPS) out.push([s, v0]);
+    for (const p of inside) out.push([s + p[0], ...p.slice(1)]);
+  }
+  // Cut to [from, to], with the values at the edges.
+  const at = (t) => L.valueAt(out, t);
+  const kept = out.filter((p) => p[0] > from + EPS && p[0] < to - EPS);
+  const a = at(from), b = at(to);
+  // A curve that started before `from` is dropped with its point: the cut edge is straight.
+  return [[from, a], ...kept, [to, b]];
+}
+
+// A clip's envelope as it plays, in its own unit and from its own start, over [0, span): its
+// points, or looped every `loop` when its envelopes are unlinked (null: as they are).
+export const playedEnvelope = (points, loop, span) => (loop > 0 ? loopPoints(points, loop, 0, span) : points);
+
 // An audio clip's envelope (key 'gain' or 'pan') as the engine takes it: [[frames from where
 // the clip starts playing, value]], through its warp (its points are at seconds of the
 // recording). `start`: the seconds the engine's clip starts before the clip (a crossfade's).
-export function clipEnvelopeFrames(c, key, rate, start = 0) {
+// `loopSeconds`: an unlinked envelope's length on the time scale (it loops from the clip's start).
+export function clipEnvelopeFrames(c, key, rate, start = 0, loopSeconds = 0) {
   const pts = c.envelopes?.[key];
   if (!pts?.length) return null;
+  if (loopSeconds > 0) {
+    const local = pts.map((p) => [L.clipOffset(c, p[0]) - c.offset, p[1]]);
+    return loopPoints(local, loopSeconds, 0, c.len).map((p) => [Math.max(0, Math.round((p[0] + start) * rate)), p[1]]);
+  }
   return pts.map((p) => [Math.max(0, Math.round((L.clipOffset(c, p[0]) - c.offset + start) * rate)), p[1]]);
+}
+
+// An unlinked envelope's length in seconds on the time scale for a clip (its envLoop is in
+// beats, at the tempo where the clip starts), or 0 when linked.
+export function envLoopSeconds(c, tempo) {
+  if (!(c.envLoop > 0)) return 0;
+  const map = L.tempoMap(tempo);
+  const b = L.beatAt(map, c.at);
+  return L.timeAt(map, b + c.envLoop) - c.at;
+}
+
+// Sets (beats) or clears (0 or null: linked) a clip's unlinked envelope length.
+export function setClipEnvLoop(world, itemId, beats) {
+  const loop = L.envLoopOf(beats);
+  if (L.isMidi(world, itemId)) return L.updateMidi(world, itemId, { envLoop: loop || 0 });
+  return updateItem(world, itemId, { envLoop: loop || undefined });
+}
+
+// A session slot's clip envelopes as the engine plays them, for a slot made at `tempo` (its
+// bpm as slotTiming takes it): [{ key, points: [[frame from the loop's start, value, curve?]] }],
+// over one time round its loop; and the envelopes' own loop in frames (0: with the clip's).
+// An audio slot's points are at seconds of its recording (through its warp, from its trim
+// start), a MIDI slot's at beats.
+export function slotEnvelopeFrames(slot, tempo, rate) {
+  const env = slot.envelopes || {};
+  const beat = 60 / tempo.bpm;
+  const f = slot.kind === 'audio' && slot.warp?.on ? slot.warp.bpm / tempo.bpm : 1;
+  const sec = (t) => (slot.kind === 'audio' ? (t - slot.offset) * f : t * beat);
+  const loop = slot.envLoop > 0 ? slot.envLoop * beat * rate : 0;
+  const list = Object.entries(env).filter(([, ps]) => ps?.length).map(([key, ps]) => ({
+    key, points: ps.map((p) => [Math.max(0, Math.round(sec(p[0]) * rate)), p[1], p[2] || 0]),
+  }));
+  return { list, loop: Math.round(loop) };
+}
+
+// Live's "lock envelopes" off: automation moves with the clips that move. For clips moved
+// from (lane, a..b) by dt seconds to lane + dl, the envelopes of every key on the old lane over
+// a..b go with them (left as they were on the old lane, as Live does, only when copying). Returns
+// [[lane, key, points]] to set. `tracks` are the song's tracks; `moves` [{ lane, at, len }].
+export function movedAutomation(tracks, moves, dt, dl, copy = false) {
+  const out = new Map(); // `${lane}|${key}` → points
+  const get = (lane, key) => out.get(`${lane}|${key}`) ?? (tracks[lane]?.automation?.[key] || []);
+  if (!dt && !dl) return [];
+  // Ranges are taken first from what was there, so moves don't feed each other.
+  const taken = moves.map((m) => ({ ...m, env: Object.fromEntries(Object.entries(tracks[m.lane]?.automation || {}).map(([k, ps]) => [k, ps])) }));
+  for (const m of taken) {
+    const a = m.at, b = m.at + m.len;
+    for (const [key, ps] of Object.entries(m.env)) {
+      if (!ps.length) continue;
+      const inside = ps.filter((p) => p[0] > a + EPS && p[0] < b - EPS);
+      const edge = [[a, L.valueAt(ps, a)], ...inside, [b, L.valueAt(ps, b)]];
+      if (!copy) {
+        // The old place keeps its line across the gap, as if the stretch had never been there.
+        const from = get(m.lane, key);
+        const before = from.filter((p) => p[0] < a - EPS), after = from.filter((p) => p[0] > b + EPS);
+        const va = L.valueAt(from, a), vb = L.valueAt(from, b);
+        out.set(`${m.lane}|${key}`, [...before, [a, va], [b, vb], ...after]);
+      }
+      const to = m.lane + dl;
+      if (!tracks[to]) continue;
+      const dest = get(to, key);
+      const na = a + dt, nb = b + dt;
+      const destBefore = dest.filter((p) => p[0] < na - EPS), destAfter = dest.filter((p) => p[0] > nb + EPS);
+      const keep = (t) => (dest.length ? [[t, L.valueAt(dest, t)]] : []);
+      out.set(`${to}|${key}`, [...destBefore, ...keep(na - 2 * EPS), ...edge.map((p) => [Math.max(0, p[0] + dt), ...p.slice(1)]), ...keep(nb + 2 * EPS), ...destAfter]);
+    }
+  }
+  return [...out].map(([k, ps]) => { const i = k.indexOf('|'); return [Number(k.slice(0, i)), k.slice(i + 1), ps]; });
 }
 
 // Sets one envelope of a clip: points [[t, v]] at seconds of its recording (audio) or beats of
@@ -329,7 +429,12 @@ export function playedAutomation(points, key, midiClips, tempo) {
   let out = [...(points || [])];
   for (const c of clips) {
     const s = c.at, e = c.at + c.len;
-    const env = c.envelopes[key].map((p) => [envSeconds(c, p[0], tempo), ...p.slice(1)]);
+    // Unlinked, the envelope loops every envLoop beats of the clip's content (from beat 0, so
+    // a clip trimmed at its start is still on the loop's grid).
+    const map = L.tempoMap(tempo);
+    const b0 = c.beatOffset || 0, span = L.beatAt(map, e) - L.beatAt(map, s);
+    const src = c.envLoop > 0 ? loopPoints(c.envelopes[key], c.envLoop, b0, b0 + span) : c.envelopes[key];
+    const env = src.map((p) => [envSeconds(c, p[0], tempo), ...p.slice(1)]);
     const inside = env.filter((p) => p[0] > s + EPS && p[0] < e - EPS);
     const own = (t) => L.valueAt(env, t);
     const track = (t) => (out.length ? L.valueAt(out, t) : null);

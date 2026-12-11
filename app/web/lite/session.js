@@ -26,6 +26,7 @@
 // to the arrangement.
 
 import * as L from '../../../core/lite.js';
+import * as M from '../../../core/model.js';
 import { RATE } from './engine.js';
 import { timingMessage } from './song.js';
 
@@ -380,7 +381,7 @@ const MODE_NAMES = { trigger: 'Trigger', gate: 'Gate', toggle: 'Toggle', repeat:
 
 // ---- The grid ----
 
-export function createSession({ root, song, engine, change, ui, toast, play, openRoll, quantEl = null, midiRec = null }) {
+export function createSession({ root, song, engine, change, ui, toast, play, openRoll, openEnv = () => {}, quantEl = null, midiRec = null }) {
   const st = emptyState();
   const sel = { lane: 0, scene: 0, col: 'track' }; // col: 'track' or 'scene'
   let open = false;
@@ -454,7 +455,8 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   // ---- Launching ----
 
   // The engine's clip for a slot, and its signature (what it plays), or null. `vel` (0..1, the
-  // launch's velocity) scales its level by the slot's velocity amount.
+  // launch's velocity) scales its level by the slot's velocity amount; opts.lane its track (its
+  // envelopes move that track's devices).
   async function clipFor(slot, vel = 1, opts = {}) {
     let c = await song.sessionClip(slot, opts);
     if (!c) return null;
@@ -476,7 +478,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       const slot = scene != null ? ses.slots[lane]?.[scene] : null;
       if (!slot) return { ...it, scene: null, n };
       if (!L.fitsTrack(ui.tracks[lane], slot)) return { ...it, scene: null, skip: true, n };
-      const c = await clipFor(slot, it.vel ?? 1, it.made || {});
+      const c = await clipFor(slot, it.vel ?? 1, { ...(it.made || {}), lane });
       return c ? { ...it, n, slot, ...c } : { ...it, scene: null, skip: true, n };
     }))).filter((m) => asked.current(m.lane, m.n)); // a later request for the track won
     if (!made.length) return;
@@ -568,7 +570,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
         const slot = id != null ? ses.slots[lane]?.[id] : null;
         if (skipBusy && s && id != null && (s.playing?.scene === id || s.queued?.scene === id)) continue;
         if (!slot || !L.fitsTrack(t, slot)) { if (rows[i]) putSlot(lane, i, id, null, null); continue; }
-        const c = await clipFor(slot);
+        const c = await clipFor(slot, 1, { lane });
         if (gen !== slotGen) return; // a later sync does the rest
         putSlot(lane, i, id, c, slot);
       }
@@ -755,7 +757,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       if (!slot || !L.fitsTrack(ui.tracks[lane], slot)) { launch([{ lane, scene: null }]); continue; }
       if (engine.slot && views.get(lane)?.playing?.scene != null) continue;
       const n = asked.peek(lane); // a click while it waits wins over this
-      const c = await clipFor(slot);
+      const c = await clipFor(slot, 1, { lane });
       if (!c || c.sig === p.sig || !asked.current(lane, n)) continue;
       const now = st.get(lane);
       if (now?.queued || now?.playing?.scene !== p.scene || now.playing.sig !== p.sig) continue;
@@ -869,7 +871,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     // Each plays at once, in its loop counted from where it began (the engine catches up).
     for (const x of made) {
       const slot = session().slots[x.lane]?.[x.r.scene];
-      const c = slot && await clipFor(slot);
+      const c = slot && await clipFor(slot, 1, { lane: x.lane });
       if (!c || recs.has(x.lane)) continue;
       asked.take(x.lane); // a launch still being prepared for the track loses to it
       // It starts where the recording ended (already passed: at once), its loop counted from
@@ -896,6 +898,64 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     }
     if (!list.length) return toast('No empty slot below the selected scene: insert one (Ctrl+I)');
     recordSlots(list);
+  }
+
+  // ---- Capture MIDI into a slot (Live's Capture in Session View) ----
+
+  // Notes ([{ p, t, d, v }] in beats) captured on `lanes` become a clip `beats` long in each
+  // lane's selected slot (or the next empty one below; a new scene when there is none), and
+  // launch. Returns the slots made, [{ lane, scene }].
+  async function captureInto(lanes, notes, beats) {
+    const list = [];
+    const made = await change('Capture MIDI', (w, r) => {
+      for (const lane of lanes) {
+        if (!L.tracksOf(w, r)[lane]?.instrument) continue;
+        let ses = L.sessionOf(M.roomOf(w, r));
+        let i = ses.scenes.findIndex((sc, k) => k >= sel.scene && !ses.slots[lane]?.[sc.id]);
+        if (i < 0) {
+          L.addScene(w, r, { index: ses.scenes.length });
+          ses = L.sessionOf(M.roomOf(w, r));
+          i = ses.scenes.length - 1;
+        }
+        const scene = ses.scenes[i].id;
+        if (L.setSlot(w, r, lane, scene, { kind: 'midi', name: 'Captured', notes, loop: beats })) list.push({ lane, scene, row: i });
+      }
+      return list;
+    });
+    if (!made?.length) return [];
+    select(made[0].lane, made[0].row);
+    await syncSlots();
+    launch(made.map(({ lane, scene }) => ({ lane, scene })));
+    return made;
+  }
+
+  // ---- Session Record writing automation into clips (autorec.js clipTarget) ----
+
+  // Where Session Record writes a moved control of `lane`: the clip playing there, as a clip
+  // envelope at its place round the clip's loop (beats for MIDI, the recording's seconds for
+  // audio). Null when the track plays no slot.
+  function clipTarget(lane, key) {
+    const p = st.get(lane)?.playing;
+    if (!p || p.scene == null || recs.has(lane)) return null;
+    const slot = session().slots[lane]?.[p.scene];
+    if (!slot || L.plugOfKey(key)) return null;
+    const scene = p.scene;
+    const beat = 60 / tempo().bpm;
+    const f = slot.kind === 'audio' && slot.warp?.on ? slot.warp.bpm / tempo().bpm : 1;
+    return {
+      base: slot.envelopes?.[key] || [],
+      local: (t) => {
+        const ph = phaseOfPlaying(p, t * RATE);
+        if (ph == null) return null;
+        const sec = (ph * p.len) / RATE;
+        return slot.kind === 'midi' ? sec / beat : slot.offset + sec / f;
+      },
+      write: (points) => (w, r) => {
+        const x = L.sessionSlot(M.roomOf(w, r), lane, scene);
+        if (!x) return null;
+        return L.updateSlot(w, r, lane, scene, { envelopes: { ...(x.envelopes || {}), [key]: points } });
+      },
+    };
   }
 
   // ---- Recording the session into the arrangement (Shift+F9) ----
@@ -1398,7 +1458,9 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
           <select data-k="linked" title="Linked: after the clip's own length; Unlinked: after a time of its own">${opt(['linked', 'unlinked'], { linked: 'Linked', unlinked: 'Unlinked' }, f.linked ? 'linked' : 'unlinked')}</select>${after}
           <span class="pp-sub">A</span>${action('a')}<span class="pp-sub">B</span>${action('b')}</div>
         <div class="pp-group"><span class="pp-label">Loop</span><label class="pp-field" title="Loop length: bars.beats.sixteenths"><input data-k="loop" class="bbs" value="${fmtBBS(slot.loop, t.beats)}"></label>
-          ${slot.kind === 'audio' ? `<label class="pp-field" title="Clip gain"><span>Gain</span><input data-k="gain" type="number" min="-70" max="12" step="0.5" value="${(20 * Math.log10(Math.max(1e-4, slot.gain))).toFixed(1)}"> dB</label>` : ''}</div>`;
+          ${slot.kind === 'audio' ? `<label class="pp-field" title="Clip gain"><span>Gain</span><input data-k="gain" type="number" min="-70" max="12" step="0.5" value="${(20 * Math.log10(Math.max(1e-4, slot.gain))).toFixed(1)}"> dB</label>` : ''}
+          ${slot.kind === 'midi' ? `<select data-k="groove" title="Groove: swing from the groove pool, applied as the clip plays (the notes stay where they are)">${opt(['', ...L.GROOVES.map((g) => g.id)], { '': 'No groove', ...Object.fromEntries(L.GROOVES.map((g) => [g.id, g.name])) }, slot.groove || '')}</select>` : ''}
+          <button class="ghost small" data-k="env" title="Clip envelopes: ${slot.kind === 'midi' ? 'device parameters, volume, pan and sends' : 'volume, pan and device parameters'} that loop with the clip (Alt+E)">Envelopes${Object.keys(slot.envelopes || {}).length ? ` · ${Object.keys(slot.envelopes).length}${slot.envLoop ? ' unlinked' : ''}` : ''}</button></div>`;
       const lane = sel.lane, scene = id;
       const upd = (label, changes) => change(label, (w, r) => L.updateSlot(w, r, lane, scene, changes));
       const on = (k, fn) => { const el = props.querySelector(`[data-k=${k}]`); if (el) el.onchange = () => fn(el); };
@@ -1419,6 +1481,9 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       }
       on('loop', (el) => { const b = parseBBS(el.value, t.beats); if (b != null && b > 0) upd('Loop length', { loop: b }); else { propsKey = ''; renderProps(); } });
       on('gain', (el) => upd('Clip gain', { gain: 10 ** (Number(el.value) / 20) }));
+      on('groove', (el) => upd(el.value ? 'Groove' : 'No groove', { groove: el.value }));
+      const envBtn = props.querySelector('[data-k=env]');
+      if (envBtn) envBtn.onclick = () => openEnv(`slot:${lane}:${scene}`);
     }
     if (focusedKey) props.querySelector(`[data-k="${focusedKey}"]`)?.focus();
   }
@@ -1443,6 +1508,8 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     keyUp,
     sessionRecord,
     toggleArrangementRecord,
+    captureInto,
+    clipTarget,
     get recording() { return recs.size > 0; },
     get arrangementRecording() { return !!arr; },
     recordings: recs,

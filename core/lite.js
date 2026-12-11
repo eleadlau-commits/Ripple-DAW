@@ -106,6 +106,14 @@
 //                and follow { on, linked, times (linked: after this many loops), time (beats,
 //                unlinked), a, b (FOLLOW_ACTIONS), chanceA, chanceB (0..100), jumpA, jumpB (scene
 //                ids for 'jump') }, as Ableton's clip launch and follow action settings.
+//                Slots may have envelopes { [key]: [[t, v, curve?]] } (clip envelopes: an
+//                audio slot's gain and pan at seconds of its recording, a MIDI slot's automation
+//                keys at beats of its clip), envLoop (beats: the envelopes' unlinked length;
+//                absent: linked, looping with the clip) and, MIDI slots, groove (a GROOVES id).
+//                Arrangement clips (room.midi[], recordings) may have envLoop too.
+//   room.returns[] automation?: as a track's (absent when none)
+//   room.master  automation?: { gain?, [dev:<id>:<field>]: points } on MASTER_LANE (older songs'
+//                eqLow, compThreshold... keys move to the first device of their kind on read)
 //                room.session.quant: the global launch quantisation (LAUNCH_QUANTS, default '1':
 //                a bar). A scene may have bpm and beats: launching it sets the song's tempo
 //                and meter (Ableton's scene tempo and time signature).
@@ -738,6 +746,12 @@ export const MAX_RETURNS = 8;
 export const RETURN_LANE = 0x1000;
 export const RETURN_KEYS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 export const isReturnLane = (lane) => Number.isInteger(lane) && lane >= RETURN_LANE && lane < RETURN_LANE + MAX_RETURNS;
+// The master, as a lane: an owner of devices (the device helpers), of automation, and the
+// engine's track number for it (ripple_engine::MASTER_TRACK, engine.js MASTER_TRACK, mixwasm.js
+// MASTER). Its automation moves its fader and its devices' parameters (dev:<id>:<field>).
+export const MASTER_LANE = 0xffff;
+export const isMasterLane = (lane) => lane === MASTER_LANE;
+export const isMasterKey = (key) => key === 'gain' || DEV_KEY.test(key);
 const RETURN_COLORS = ['#7d8cff', '#5ee3a1', '#ffb547', '#ff7ac6', '#46d1e0', '#b77dff', '#ff6b6b', '#f5e663'];
 
 export function eqOf(e) {
@@ -1506,8 +1520,8 @@ export function hiddenLanes(tracks) {
 
 // The track on `lane`, or the return on RETURN_LANE + r.
 export function ownerOf(world, roomId, lane) {
-  if (lane === MASTER_LANE) return roomOf(world, roomId) ? masterOf(roomOf(world, roomId)) : null;
   if (isReturnLane(lane)) return returnsOf(roomOf(world, roomId))[lane - RETURN_LANE] || null;
+  if (isMasterLane(lane)) return roomOf(world, roomId) ? masterTrack(roomOf(world, roomId)) : null;
   return tracksOf(world, roomId)[lane] || null;
 }
 
@@ -1523,8 +1537,8 @@ export function tracksOf(world, roomId) {
 
 // Changes one track's settings; only what differs from the defaults is stored.
 export function setTrack(world, roomId, lane, changes) {
-  if (lane === MASTER_LANE) return setMaster(world, roomId, changes);
   if (isReturnLane(lane)) return setReturn(world, roomId, lane - RETURN_LANE, changes);
+  if (isMasterLane(lane)) return setMaster(world, roomId, changes) && masterTrack(roomOf(world, roomId));
   const room = roomOf(world, roomId);
   if (!room || !Number.isInteger(lane) || lane < 0 || lane >= MAX_TRACKS) return null;
   const list = Array.isArray(room.tracks) ? room.tracks.filter((t) => t?.lane !== lane) : [];
@@ -1838,6 +1852,7 @@ export function clipOf(item, room = null) {
     name: (item.text || take.name || 'Recording').slice(0, 80),
     xfade: clamp(num(item.xfade, 0), 0, 60),
     envelopes: clipEnvelopesOf(item.envelopes),
+    envLoop: envLoopOf(item.envLoop),
     stretch: raw > 0 ? length / raw : 1,
     warp: w,
     map,
@@ -1920,8 +1935,6 @@ export const limiterOf = (l) => ({
   ceiling: clamp(num(l?.ceiling, -1), -12, 0),
   release: clamp(num(l?.release, 100), 1, 1000),
 });
-// The master as an owner of devices (the device helpers take it as lane MASTER_LANE).
-export const MASTER_LANE = 0x2000;
 export const masterOf = (room) => {
   const m = room?.master || {};
   const eq = eqOf(m.eq), comp = compOf({ ...GLUE, ...(m.comp || {}) }), limiter = limiterOf(m.limiter);
@@ -1937,9 +1950,22 @@ export const masterOf = (room) => {
     eq: first('eq') ? eqOf(first('eq')) : { ...eq, on: false },
     comp: first('comp') ? compOf(first('comp')) : { ...comp, on: false },
     limiter: first('limiter') ? limiterOf(first('limiter')) : { ...limiter, on: false },
-    devices, lane: MASTER_LANE, master: true, name: 'Master', automation: {}, plugins: [], instrument: null,
+    devices, lane: MASTER_LANE, master: true, name: 'Master', plugins: [], instrument: null,
+    // What a track has that the master doesn't, so code for tracks can take it.
+    pan: 0, sends: [], sendsPre: [],
+    automation: masterAutomationOf(m.automation, devices),
   };
 };
+// The master's automation: its fader and its devices' parameters. Keys saved before devices[]
+// (eqLow, compThreshold...) move to the first device of their kind, as a track's do.
+function masterAutomationOf(saved, devices) {
+  const all = migrateAutomation(automationOf(saved), devices);
+  return Object.fromEntries(Object.entries(all).filter(([k]) => isMasterKey(k)));
+}
+
+// The master as a track-like owner of automation (MASTER_LANE): what staticValue, setAutomation
+// and the Automation Arm read. masterOf already is one.
+export const masterTrack = (room) => masterOf(room);
 
 // Changes the master: { gain?, eq?: {...}, comp?: {...}, limiter?: {...} }, each merged into
 // what is there.
@@ -1967,6 +1993,11 @@ export function setMaster(world, roomId, changes) {
     if (first('comp')) next.comp = compOf(first('comp'));
     if (first('limiter')) next.limiter = limiterOf(first('limiter'));
   }
+  if (changes.automation) {
+    const a = masterAutomationOf(changes.automation, next.devices || now.devices);
+    if (Object.keys(a).length) next.automation = a;
+    else delete next.automation;
+  }
   updateRoom(world, roomId, { master: next });
   return masterOf(room);
 }
@@ -1974,7 +2005,7 @@ export function setMaster(world, roomId, changes) {
 // The return tracks, as tracks are: { index, key 'A'.., lane (RETURN_LANE + index), ret: true,
 // name, color, gain, pan, mute, solo, sends and sendsPre (to later returns only), eq, comp,
 // saturator, gate, utility, reverb, delay (on and all wet unless saved otherwise), autoFilter,
-// chorus, phaser, multiband, chain, plugins, automation (none yet) }.
+// chorus, phaser, multiband, chain, plugins, automation (as a track's) }.
 export function returnsOf(room) {
   const saved = Array.isArray(room?.returns) ? room.returns.slice(0, MAX_RETURNS) : [{}, {}];
   return saved.map((x, i) => normReturn(x, i));
@@ -1985,6 +2016,8 @@ function normReturn(x, i) {
   const r = normReturnFields(x, i);
   r.devices = devicesOf(x, { wet: true, legacyChain: returnChainOf(x?.chain, i), plugins: r.plugins });
   Object.assign(r, legacyOf(r.devices, x, true));
+  // Its devices' automation by instance (older keys, eqLow..., move to the first of the kind).
+  r.automation = migrateAutomation(r.automation, r.devices);
   delete r.midiChain;
   for (const d of MIDI_FX) delete r[d.key];
   return r;
@@ -2003,7 +2036,7 @@ function normReturnFields(x, i) {
     reverb: reverbOf(x?.reverb, true), delay: delayOf(x?.delay, true),
     autoFilter: autoFilterOf(x?.autoFilter), chorus: chorusOf(x?.chorus), phaser: phaserOf(x?.phaser), multiband: multibandOf(x?.multiband),
     glue: glueOf(x?.glue), limiter: trackLimiterOf(x?.limiter), eq8: eq8Of(x?.eq8), redux: reduxOf(x?.redux),
-    chain, plugins: pluginsOf(x?.plugins), automation: {},
+    chain, plugins: pluginsOf(x?.plugins), automation: automationOf(x?.automation),
     // What a track has that a return doesn't, so code for tracks can take either.
     output: null, sidechain: { comp: null, gate: null, compPre: false, gatePre: false }, instrument: null, group: false,
   };
@@ -2014,6 +2047,8 @@ function normReturnFields(x, i) {
 function storedReturn(r) {
   const { index, key, lane, ret, automation, output, sidechain, instrument, group, ...rest } = r;
   for (const k of ['autoFilter', 'chorus', 'phaser', 'multiband', 'glue', 'limiter', 'eq8', 'redux']) if (same(rest[k], DEVICE_SETTINGS[k](null))) delete rest[k];
+  // Automation only once there is some, so songs without it are saved as before.
+  if (Object.keys(automation || {}).length) rest.automation = automation;
   return rest;
 }
 
@@ -2069,7 +2104,7 @@ export function removeReturn(world, roomId, index) {
     if (!t.sends.some((v) => v > 0) && !t.sendsPre.some(Boolean) && !keys.some((a) => t.automation[a.key])) continue;
     setTrack(world, roomId, t.lane, { sends: drop(t.sends), sendsPre: drop(t.sendsPre), automation: moveAuto(t.automation) });
   }
-  const rest = list.filter((_, j) => j !== index).map((r) => ({ ...r, sends: drop(r.sends), sendsPre: drop(r.sendsPre) }));
+  const rest = list.filter((_, j) => j !== index).map((r) => ({ ...r, sends: drop(r.sends), sendsPre: drop(r.sendsPre), automation: moveAuto(r.automation) }));
   writeReturns(world, roomId, rest);
   return true;
 }
@@ -2211,6 +2246,7 @@ function normMidi(c) {
     notes: (Array.isArray(c.notes) ? c.notes : []).map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p),
     ...withLanes(c.cc),
     ...withEnvelopes(c.envelopes),
+    ...(c.envelopes && envLoopOf(c.envLoop) ? { envLoop: envLoopOf(c.envLoop) } : {}),
   };
 }
 
@@ -2267,6 +2303,7 @@ export function updateMidi(world, id, changes) {
   const defined = Object.fromEntries(Object.entries(changes).filter(([, v]) => v != null));
   m.list[m.i] = normMidi({ ...c, ...defined });
   if (changes.groove === '') delete m.list[m.i].groove;
+  if (changes.envLoop === 0) delete m.list[m.i].envLoop;
   updateRoom(world, m.room.id, { midi: m.list });
   return m.list[m.i];
 }
@@ -2314,7 +2351,7 @@ export function midiView(c, tempo, pool = null) {
     controls = controlSteps(c.cc, c.offset, beatAt(map, c.at + c.len) - a0, 1)
       .map(([b, kind, number, value]) => [Math.max(0, timeAt(map, a0 + b) - c.at), kind, number, value]);
   }
-  return { id: c.id, lane: c.lane, at: c.at, len: c.len, name: c.name, midi: true, notes, controls, offset: 0, fadeIn: 0, fadeOut: 0, beatOffset: c.offset, envelopes: c.envelopes || {} };
+  return { id: c.id, lane: c.lane, at: c.at, len: c.len, name: c.name, midi: true, notes, controls, offset: 0, fadeIn: 0, fadeOut: 0, beatOffset: c.offset, envelopes: c.envelopes || {}, ...(c.envLoop ? { envLoop: c.envLoop } : {}) };
 }
 
 // ---- Controller lanes (pitch bend, CCs, pressure) in MIDI clips ----
@@ -2719,6 +2756,20 @@ export function followOf(x) {
   };
 }
 
+// A clip's unlinked envelope length (Live's Linked/Unlinked clip envelopes), in beats: the
+// envelopes loop on their own every `envLoop` beats from the clip's start; none (linked): they
+// play with the clip (a slot's loop with its loop).
+export const envLoopOf = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(clamp(Number(v), 1 / 16, 1024) * 1000) / 1000 : null);
+// What any slot may carry besides its clip: clip envelopes (an audio slot's gain and pan at
+// seconds of its recording, a MIDI slot's automation keys at beats of its clip) and their
+// unlinked length.
+function slotEnvelopes(x) {
+  const out = withEnvelopes(x?.envelopes);
+  const loop = envLoopOf(x?.envLoop);
+  if (out.envelopes && loop) out.envLoop = loop;
+  return out;
+}
+
 // A slot as saved, made valid; null if it holds nothing playable.
 export function slotOf(x) {
   if (x?.kind === 'midi') {
@@ -2728,6 +2779,8 @@ export function slotOf(x) {
       notes: (Array.isArray(x.notes) ? x.notes : []).map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p),
       loop: loopBeats(x.loop),
       ...withLanes(x.cc),
+      ...(GROOVES.some((g) => g.id === x.groove) ? { groove: x.groove } : {}),
+      ...slotEnvelopes(x),
       launch: launchOf(x.launch),
       follow: followOf(x.follow),
     };
@@ -2748,6 +2801,7 @@ export function slotOf(x) {
       fadeOut: ms(clamp(num(x.fadeOut, 0), 0, len)),
       warp: warpOf(x),
       loop: loopBeats(x.loop),
+      ...slotEnvelopes(x),
       launch: launchOf(x.launch),
       follow: followOf(x.follow),
     };
@@ -2912,7 +2966,8 @@ export function slotFromClip(world, clipId) {
       .map((n) => ({ ...n, t: n.t - c.offset }))
       .filter((n) => n.t >= -1e-9 && n.t < len)
       .map((n) => ({ ...n, t: Math.max(0, n.t), d: Math.min(n.d, len - Math.max(0, n.t)) }));
-    return slotOf({ kind: 'midi', name: c.name, notes, loop: len, cc: lanesIn(c.cc, c.offset, c.offset + len, -c.offset) });
+    const envelopes = c.envelopes && Object.fromEntries(Object.entries(c.envelopes).map(([k, ps]) => [k, ps.map((p) => [Math.max(0, p[0] - c.offset), ...p.slice(1)])]));
+    return slotOf({ kind: 'midi', name: c.name, notes, loop: len, cc: lanesIn(c.cc, c.offset, c.offset + len, -c.offset), groove: c.groove, envelopes, envLoop: c.envLoop });
   }
   const item = itemOf(world, clipId);
   const room = item ? roomOf(world, item.room) : null;
@@ -2924,6 +2979,7 @@ export function slotFromClip(world, clipId) {
   return slotOf({
     kind: 'audio', media: c.media, name: c.name, offset: start, len: end - start, seconds: c.raw,
     gain: c.gain, fadeIn: c.fadeIn / f, fadeOut: c.fadeOut / f, warp: c.warp, loop: beatAt(tm, c.at + c.len) - beatAt(tm, c.at),
+    envelopes: c.envelopes, envLoop: c.envLoop,
   });
 }
 
@@ -2940,13 +2996,14 @@ export function emptyMidiSlot(room, name = 'MIDI') {
   return slotOf({ kind: 'midi', name, notes: [], loop: tempoOf(room).beats });
 }
 
-// A slot's notes, its name, its loop, its gain, or some of its launch or follow settings:
-// { notes?, name?, loop?, gain?, launch?, follow? }.
+// A slot's notes, its name, its loop, its gain, its groove ('' none), its clip envelopes, their
+// unlinked length (0: linked), or some of its launch or follow settings:
+// { notes?, name?, loop?, gain?, groove?, envelopes?, envLoop?, launch?, follow? }.
 export function updateSlot(world, roomId, lane, sceneId, changes) {
   const room = roomOf(world, roomId);
   const x = room && sessionSlot(room, lane, sceneId);
   if (!x) return null;
-  const defined = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v != null && ['notes', 'name', 'loop', 'gain', 'cc'].includes(k)));
+  const defined = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v != null && ['notes', 'name', 'loop', 'gain', 'cc', 'groove', 'envelopes', 'envLoop'].includes(k)));
   // Launch and follow settings change a field or more at a time.
   if (changes.launch) defined.launch = { ...x.launch, ...changes.launch };
   if (changes.follow) defined.follow = { ...x.follow, ...changes.follow };
@@ -2995,6 +3052,13 @@ export function slotToArrangement(world, roomId, slot, { lane, at, base = at, en
       }
     }
     const c = addMidiClip(world, roomId, { lane, at: ms(at), len: end - at, name: x.name, notes });
+    // Its envelopes keep looping as they did in the slot: with its loop, or on their own. The
+    // clip starts `at - base` into the loop, so its points move back by that much.
+    if (c && x.envelopes) {
+      const into = ((at - base) / beat) % (x.envLoop || x.loop);
+      return [updateMidi(world, c.id, { offset: into, notes: c.notes.map((n) => ({ ...n, t: n.t + into })), envelopes: x.envelopes, envLoop: x.envLoop || x.loop, groove: x.groove })];
+    }
+    if (c && x.groove) return [updateMidi(world, c.id, { groove: x.groove })];
     return c ? [c] : [];
   }
   const f = t.stretch;
@@ -3006,7 +3070,7 @@ export function slotToArrangement(world, roomId, slot, { lane, at, base = at, en
     const item = makeItem(world, roomId, { kind: 'memo', media: x.media, mime, seconds: x.seconds, takeName: 'Take 1', text: x.name, at: ms(from), lane });
     setWarp(world, item.id, x.warp);
     trimClip(world, item.id, { start: x.offset + (from - s) / f, end: x.offset + (to - s) / f });
-    updateItem(world, item.id, { gain: x.gain, fade: { in: from === s ? x.fadeIn : 0, out: to === s + t.len ? x.fadeOut : 0 } });
+    updateItem(world, item.id, { gain: x.gain, fade: { in: from === s ? x.fadeIn : 0, out: to === s + t.len ? x.fadeOut : 0 }, ...(x.envelopes ? { envelopes: x.envelopes } : {}), ...(x.envLoop ? { envLoop: x.envLoop } : {}) });
     made.push(itemOf(world, item.id));
   }
   return made;

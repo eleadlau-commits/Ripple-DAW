@@ -31,10 +31,32 @@ import { DeviceSlots, devicesMessage, masterDevices } from '../../../core/lite.j
 const devicesOf = (x) => x.devicesMsg || (Array.isArray(x.devices) ? devicesMessage(x.devices, new DeviceSlots(), x.devCtx) : null);
 // The master chain: the fixed one's messages, and its devices (masterDevices puts the fixed
 // chain's settings, an export's loudness search's limiter among them, on its devices).
-const masterDevicesMsg = (fx) => devicesMessage(masterDevices(fx), new DeviceSlots());
-function applyMasterFx(w, fx) {
+// `fx.slots` ([[device id, slot]]): the slots the page's engine gave them, which its automation
+// addresses.
+const masterDevicesMsg = (fx) => {
+  const slots = new DeviceSlots();
+  for (const [id, slot] of fx.slots || []) slots.map.set(id, slot);
+  return devicesMessage(masterDevices(fx), slots);
+};
+// The master's automation (`fx.auto`: [{ param, points }] in timeline frames) for an engine whose
+// time starts at timeline frame `at` (a pass over a pre-master render starts at the render's
+// start): each envelope from its value there on. The curve of the segment cut is left out.
+export function masterAutoAt(fx, at = 0) {
+  return (fx?.auto || []).map(({ param, points }) => {
+    if (!at) return { param, points };
+    const i = points.findIndex((p) => p[0] >= at);
+    const later = (i < 0 ? [] : points.slice(i)).map(([f, v, c]) => [f - at, v, c]);
+    if (i === 0) return { param, points: later };
+    const a = points[(i < 0 ? points.length : i) - 1], b = points[i];
+    const v = b ? a[1] + ((b[1] - a[1]) * (at - a[0])) / Math.max(1, b[0] - a[0]) : a[1];
+    return { param, points: [[0, v, 0], ...later.filter((p) => p[0] > 0)] };
+  });
+}
+// After the devices: putting a device in a slot takes its slot's automation off.
+function applyMasterFx(w, fx, at = 0) {
   applyMaster(w, fx);
   if (Array.isArray(fx.devices)) applyDevices(w, MASTER, masterDevicesMsg(fx));
+  for (const a of masterAutoAt(fx, at)) setAutomation(w, MASTER, a.param, a.points);
 }
 
 const BLOCK = 4096;
@@ -74,11 +96,12 @@ export function render(wasm, job, progress = () => {}) {
   for (const x of job.zones || []) sendCmd(() => applyZone(w, x.track, x.zone, { sample: ids[x.sample], settings: x.settings }));
   for (const x of job.pads || []) sendCmd(() => applyPad(w, x.track, x.pad, { sample: ids[x.sample], settings: x.settings }));
   (job.midi || []).forEach((c, i) => sendCmd(() => addMidiClip(w, c.track, i + 1, c.start, c.len, c.notes, c.controls)));
-  for (const a of job.automation || []) sendCmd(() => setAutomation(w, a.track, a.param, a.points));
+  // Returns' devices before the automation: putting a device in a slot takes its automation off.
   if (job.returns) {
     applyReturns(w, job.returns);
     job.returns.forEach((r, i) => { const dm = devicesOf(r); if (dm) sendCmd(() => applyDevices(w, RETURN_LANE + i, dm)); });
   }
+  for (const a of job.automation || []) sendCmd(() => setAutomation(w, a.track, a.param, a.points));
   if (job.tempo) w.rl_tempo(job.tempo.bpm, job.tempo.beats, job.tempo.offset);
   if (job.tempoMap?.points?.length) sendCmd(() => setTempoMap(w, job.tempoMap.points, job.tempoMap.meters, job.tempoMap.offset));
   w.rl_master_gain(job.master ?? 1);
@@ -96,7 +119,7 @@ export function render(wasm, job, progress = () => {}) {
   // one-frame first block reaches full level on the very first frame: no fade-in on the export.
   let done = 0;
   while (done < total) {
-    const n = Math.min(done === 0 ? 1 : job.automation?.length || shaped ? AUTO_BLOCK : BLOCK, total - done);
+    const n = Math.min(done === 0 ? 1 : job.automation?.length || job.masterFx?.auto?.length || shaped ? AUTO_BLOCK : BLOCK, total - done);
     w.rl_process(n);
     left.set(view(w.rl_out_ptr(0), n), done);
     right.set(view(w.rl_out_ptr(1), n), done);
@@ -160,7 +183,7 @@ export const masterOff = (fx = {}) => ({
 export function masterPass(wasm, pre, fx, gain = 1) {
   const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
   w.rl_init(BLOCK, 1, 1);
-  applyMasterFx(w, fx);
+  applyMasterFx(w, fx, fx.autoAt || 0);
   w.rl_master_gain(gain);
   const n = pre.left.length;
   const at = w.rl_analyse_ptr(n); // may grow memory: take the buffer after
@@ -237,17 +260,22 @@ export async function toTargetNative(link, messages, job, target = { kind: 'none
     ...(Array.isArray(masterFx.devices) ? [{ type: 'devices', track: MASTER, ...masterDevicesMsg(masterFx) }] : []),
     ...(g == null ? [] : [{ type: 'master', gain: g }]),
   ];
+  // The master's automation goes with its chain, by the slots `fx.slots` gives its devices (the
+  // song's messages' own is left out): from the timeline's start in a whole render, from the
+  // render's start in a pass over one; none in a render before the master.
+  const withAuto = (masterFx, g, at) => [...chainOf(masterFx, g), ...masterAutoAt(masterFx, at).map((a) => ({ type: 'automation', track: MASTER, ...a }))];
+  const song = messages.filter((m) => !(m.type === 'automation' && m.track === MASTER));
   if (target.kind !== 'lufs') {
-    await link.renderKeep([...messages, ...chainOf(fx)], job.start, frames, (p) => progress(p * SONG_SHARE));
+    await link.renderKeep([...song, ...withAuto(fx, undefined, 0)], job.start, frames, (p) => progress(p * SONG_SHARE));
     const m = await link.masterPass({ normalize: target.kind === 'peak' });
     progress(1);
     return { ...(await link.rendered()), ...m, passes: 1 };
   }
-  await link.renderKeep([...messages, ...chainOf(masterOff(fx), 1)], job.start, frames, (p) => progress(p * SONG_SHARE));
+  await link.renderKeep([...song, ...chainOf(masterOff(fx), 1)], job.start, frames, (p) => progress(p * SONG_SHARE));
   const search = targetSearch(fx, target);
   let m;
   for (;;) {
-    const chain = chainOf(search.fx(), gain), last = search.last;
+    const chain = withAuto(search.fx(), gain, fx.autoAt || 0), last = search.last;
     m = await link.masterPass({ chain, keep: last });
     const done = search.done(m);
     progress(SONG_SHARE + ((1 - SONG_SHARE) * search.passes) / PASSES);

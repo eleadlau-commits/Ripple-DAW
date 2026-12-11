@@ -437,9 +437,10 @@ export function createDevices({ root, song, engine, change, ui }) {
   // chains), controls(el, d, into) its head's drag, save and remove, live/commit a setting of
   // one device by id, withAuto(d, fn) builds fn's knobs as d's (automation, MIDI mapping).
   function chainKit(t) {
-    const auto = !t.ret && !t.master;
+    // Tracks', returns' and the master's devices are automated alike (by instance).
+    const auto = true;
     const with_ = (devices) => song.withMidiFx({ ...t, devices });
-    const sound = (devices) => (t.master ? engine.devices(0xffff, devices) : engine.fx(t.lane, with_(devices)));
+    const sound = (devices) => (t.master ? engine.devices(L.MASTER_LANE, devices) : engine.fx(t.lane, with_(devices)));
     const kit = {
       live: (id, k, v) => sound(L.mapDevices(t.devices, (d) => (d.id === id ? { ...d, [k]: v } : d))),
       commit: (label, id, k, v) => change(label, (w, r) => L.setDevice(w, r, t.lane, id, { [k]: v })),

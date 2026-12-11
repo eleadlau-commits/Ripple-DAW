@@ -4,12 +4,12 @@ import { EngineLink, RATE } from './engine.js';
 import { NativeLink, isNative } from './native.js';
 import { Song } from './song.js';
 import { Timeline } from './timeline.js';
-import { View, RULER_H, LOOP_H, SECTION_Y, TEMPO_H, WARP_H, snap, barBeat, clock, grab, boxed, gridUnit, tempoRange, tempoY, tempoAtY } from './view.js';
+import { View, RULER_H, LOOP_H, SECTION_Y, TEMPO_H, WARP_H, snap, barBeat, clock, grab, boxed, gridUnit, gridStep, tempoRange, tempoY, tempoAtY } from './view.js';
 import { Commands } from './commands.js';
 import { knob, setKnobHook, dbText, panText } from './knob.js';
 import { createAutoRec } from './autorec.js';
 import { createDevices } from './devices.js';
-import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band } from './automation.js';
+import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom } from './midi-input.js';
 import { detectTempo, barsOf, passesOf, quantizeBeats, capturedSpan } from './capture.js';
@@ -64,9 +64,12 @@ let midimap = null; // MIDI mapping (made below, once the controls it moves exis
 
 const autorec = createAutoRec({
   song, engine,
-  // Live writes automation while the arrangement records (with the Automation Arm on).
-  writing: () => !!ui.recording && ui.playing && !(engine.status.counting > 0),
+  // Live writes automation while the arrangement records (with the Automation Arm on), while
+  // the Session is recorded into the Arrangement, and in Session Record (into the clips).
+  writing: () => (!!ui.recording || !!session?.arrangementRecording || !!session?.recording) && ui.playing && !(engine.status.counting > 0),
   now: () => engine.position() / RATE,
+  // Session Record alone: moves go into the clips that play (nothing else records).
+  clipTarget: (lane, key) => (session?.recording && !ui.recording && !session.arrangementRecording ? session.clipTarget(L.isReturnLane(lane) || L.isMasterLane(lane) ? -1 : lane, key) || { local: () => null } : null),
   onChange: (e) => {
     if (e?.wrote) ui.autoKeys.set(e.wrote.lane, e.wrote.key); // the lane shows what was written
     timeline.dirty = true;
@@ -87,6 +90,8 @@ function showAutoState() {
     el.classList.toggle('overridden', !!p?.key && autorec.overridden(p.lane, p.key));
   }
 }
+$('auto-mode').onchange = () => { autorec.mode = $('auto-mode').value; $('auto-mode').blur(); toast(autorec.mode === 'latch' ? 'Latch: a touched control keeps writing its last value until playback stops' : 'Touch: writing stops when you let go'); };
+$('auto-mode').addEventListener('keydown', (e) => e.stopPropagation());
 function toggleAutoArm() {
   autorec.armed = !autorec.armed;
   toast(autorec.armed ? 'Automation Arm on: moves you make while recording are written as automation' : 'Automation Arm off');
@@ -168,7 +173,7 @@ const clipenv = createClipEnv({ root: $('clipenv'), song, change, ui, onClose: (
 new ResizeObserver(() => { if (clipenv.id) clipenv.resize(); }).observe($('clipenv'));
 const arrange = createArrange({ song, engine, change, ui, toast: (t) => toast(t), now: () => engine.position() / RATE });
 function openClipEnv(id = [...ui.sel][0]) {
-  if (!ui.clips.some((c) => c.id === id)) return toast('Select a clip to edit its envelopes');
+  if (!ui.clips.some((c) => c.id === id) && !String(id || '').startsWith('slot:')) return toast('Select a clip to edit its envelopes');
   if (roll.id) closeRoll();
   document.body.classList.add('roll-open');
   $('clipenv').hidden = false;
@@ -180,7 +185,7 @@ function closeClipEnv() {
   if (!roll.id) document.body.classList.remove('roll-open');
 }
 const session = createSession({
-  root: $('session'), song, engine, change, ui, toast: (t) => toast(t), openRoll: (id, src) => openRoll(id, src),
+  root: $('session'), song, engine, change, ui, toast: (t) => toast(t), openRoll: (id, src) => openRoll(id, src), openEnv: (id) => openClipEnv(id),
   play: async () => { if (!ui.playing) await playStop(); },
   quantEl: $('quant'),
   // Slot recordings use the page's MIDI capture (made just below).
@@ -734,6 +739,7 @@ function frame() {
   if (roll.id && ui.playing) roll.tick();
   setTransform($('master').firstChild, `scaleX(${Math.min(1, Math.max(s.master[0], s.master[1]))})`);
   session.frame();
+  autorec.tick();
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
@@ -778,8 +784,11 @@ function startDrag(kind, c, x, y, e) {
     d.finish = () => {
       if (!d.dt && !d.dl) return selectLane(c.lane);
       const moved = ui.clips.filter((k) => d.ids.has(k.id));
-      change(d.ids.size > 1 ? 'Move clips' : 'Move clip', (w) => {
+      // Lock Envelopes off (Live's default): the automation under the clips goes with them.
+      const autoMoves = ui.lockEnvelopes ? [] : A.movedAutomation(ui.tracks, moved.map((k) => ({ lane: k.lane, at: k.at, len: k.len })), d.dt, d.dl);
+      change(d.ids.size > 1 ? 'Move clips' : 'Move clip', (w, r) => {
         for (const k of moved) L.moveClip(w, k.id, { at: k.at + d.dt, lane: k.lane + d.dl });
+        for (const [lane, key, points] of autoMoves) L.setAutomation(w, r, lane, key, points);
       });
       selectLane(c.lane + d.dl);
     };
@@ -1073,9 +1082,16 @@ function selectWarp(dir) {
 // ---- Automation ----
 
 const autoKey = (lane) => ui.autoKeys.get(lane) || 'gain';
+const ownerOfLane = (lane) => (L.isMasterLane(lane) ? L.masterTrack(song.room) : L.isReturnLane(lane) ? L.returnsOf(song.room)[lane - L.RETURN_LANE] : ui.tracks[lane]);
 // A device knob's right-click: its automation lane, in automation mode.
 window.addEventListener('ripple:show-automation', (e) => {
   const { lane, key } = e.detail;
+  // Return tracks and the master have no lane on the timeline: their automation is written with
+  // the Automation Arm, and shapes go on the tracks.
+  if (L.isReturnLane(lane) || L.isMasterLane(lane)) {
+    const n = ownerOfLane(lane)?.automation?.[key]?.length || 0;
+    return toast(n ? `${L.autoName(ownerOfLane(lane), key)} is automated (${n} points): record over it with the Automation Arm, or move it to override` : 'Turn on the Automation Arm (A) and record to automate it');
+  }
   ui.autoKeys.set(lane, key);
   timeline.dirty = true;
   if (!ui.auto) toggleAutomation();
@@ -1090,6 +1106,23 @@ function autoLane(x, y) {
   if (y - view.y(lane) >= 18) return lane;
   const key = autoKey(lane);
   return grabAuto(ui.tracks[lane].automation[key] || [], view, lane, key, x, y) ? lane : null;
+}
+
+// Live 12's Insert Shape over the time selection, on each selected track's shown envelope
+// (in automation mode): its repeating shapes once a beat (or the grid, when finer).
+function insertAutoShape(kind) {
+  const r = ui.range;
+  if (!r || !(r.end > r.start)) return toast('Select a time range first (drag across a lane)');
+  const lanes = [...(r.lanes || [ui.lane])].filter((l) => ui.tracks[l]);
+  const period = Math.min(60 / L.bpmAt(L.tempoMapOf(song.room), r.start), gridStep(song.tempo(), view.pps, ui.gridPx) * 4);
+  change(`Insert ${SHAPES.find((x) => x.id === kind).name.toLowerCase()}`, (w, rid) => {
+    for (const lane of lanes) {
+      const key = autoKey(lane);
+      const t = L.tracksOf(w, rid)[lane];
+      L.setAutomation(w, rid, lane, key, insertShape(t.automation[key] || [], shapePoints(kind, r.start, r.end, key, { period }), r.start, r.end, key));
+    }
+  });
+  if (!ui.auto) toggleAutomation();
 }
 
 function toggleAutomation() {
@@ -1107,6 +1140,19 @@ function startAuto(lane, x, y, e) {
   const base = ui.tracks[lane].automation[key] || [];
   const g = grabAuto(base, view, lane, key, x, y);
   const d = { kind: 'auto', lane, key, x0: x, y0: y, moved: false, points: base };
+  if (ui.drawMode && g?.point == null) {
+    // Draw mode: a step per grid cell under the pointer, at its value (Alt: off the grid,
+    // a point where it is).
+    const step = gridStep(song.tempo(), view.pps, ui.gridPx);
+    const paint = (x2, y2) => { d.points = paintStep(d.points, Math.max(0, view.time(x2)), step, valueAtY(view, lane, key, y2), key); };
+    paint(x, y);
+    d.update = (x2, y2) => paint(x2, y2);
+    const commitDraw = () => change('Draw automation', (w, r) => L.setAutomation(w, r, lane, key, d.points));
+    d.finish = commitDraw;
+    d.click = commitDraw;
+    ui.drag = d;
+    return;
+  }
   if (g?.segment != null && e.altKey) {
     // Alt-drag bends the segment into a curve (Live's curved envelope segments).
     const { top, bottom } = band(view, lane);
@@ -1597,6 +1643,14 @@ async function captureMidi() {
       range = [L.timeAt(tm, span.from), L.timeAt(tm, span.to)];
     }
     const grid = recGrid();
+    // Session View: into the armed tracks' selected slots (Live's Capture there), launched.
+    if (session.open) {
+      const beats = L.beatAt(tm, range[1]) - L.beatAt(tm, range[0]);
+      const slots = await session.captureInto(lanes, clipNotes(notes, range[0], tm, grid), Math.max(0.25, beats));
+      if (slots.length) toast(`Captured ${notes.length} notes into ${slots.length === 1 ? 'a slot' : `${slots.length} slots`}`);
+      else toast('Capture into a slot needs an instrument track');
+      return;
+    }
     made = await change('Capture MIDI', (w, r) => lanes.map((lane) => {
       if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
       const under = ui.overdub && L.midiClipsOf(w, r).find((c) => c.lane === lane && c.at < range[1] - 1e-6 && c.at + c.len > range[0] + 1e-6);
@@ -1618,6 +1672,12 @@ async function captureMidi() {
     const lastOn = (Math.max(...ons) - w0) / beat;
     const iois = onsetsGap(ons) / beat;
     const bars = found && empty ? found.bars : barsOf((lastOn + iois) * beat, bpm, tempo.beats);
+    if (session.open) {
+      if (empty && found) await change('Capture tempo', (w, r) => L.setTempo(w, r, { bpm }));
+      const slots = await session.captureInto(lanes, notes, bars * tempo.beats);
+      if (slots.length) toast(`Captured ${notes.length} notes into ${slots.length === 1 ? 'a slot' : `${slots.length} slots`}, ${bars} bar${bars > 1 ? 's' : ''}`);
+      return;
+    }
     made = await change('Capture MIDI', (w, r) => {
       if (empty && found) L.setTempo(w, r, { bpm });
       const tm = L.tempoMapOf(M.roomOf(w, r));
@@ -1824,6 +1884,9 @@ add({
   when: () => !!ui.tracks[ui.lane]?.automation[autoKey(ui.lane)],
   run: () => change('Clear automation', (w, r) => L.setAutomation(w, r, ui.lane, autoKey(ui.lane), [])),
 });
+for (const sh of SHAPES) add({ id: `shape-${sh.id}`, name: `Insert shape: ${sh.name} over the time selection (automation)`, when: () => !!ui.range, run: () => insertAutoShape(sh.id) });
+add({ id: 'draw-mode', name: 'Draw Mode: drag across an automation lane to draw steps on the grid', keys: ['B'], run: () => { ui.drawMode = !ui.drawMode; document.body.classList.toggle('draw-mode', ui.drawMode); toast(ui.drawMode ? 'Draw Mode on: drag across a lane to draw steps on the grid (B)' : 'Draw Mode off'); } });
+add({ id: 'lock-envelopes', name: 'Lock Envelopes: automation stays put when clips move (off: it moves with them)', run: () => { ui.lockEnvelopes = !ui.lockEnvelopes; toast(ui.lockEnvelopes ? 'Lock Envelopes on: automation stays where it is when clips move' : 'Lock Envelopes off: automation moves with its clips'); } });
 add({ id: 'automation-arm', name: 'Automation Arm: write automation from moves made while recording', keys: ['Alt+A'], run: toggleAutoArm });
 add({ id: 'reenable-automation', name: 'Re-enable Automation: play the envelopes overridden by hand again', keys: ['Alt+Shift+A'], when: () => autorec.overrides > 0, run: reenableAutomation });
 add({
@@ -1972,12 +2035,13 @@ for (const c of arrange.commands) add({ ...c, when: c.id === 'insert-time' ? () 
 const pickedDevice = () => {
   const p = ui.device;
   if (!p) return null;
-  const owner = p.lane === L.MASTER_LANE ? L.masterOf(song.room) : ownerOf(p.lane);
+  const owner = ownerOfLane(p.lane);
   return owner && L.findDevice(owner.devices, p.id) ? p : null;
 };
 add({ id: 'device-duplicate', name: 'Duplicate the picked device', keys: ['Ctrl+D'], when: () => !!pickedDevice(), run: async () => { const p = pickedDevice(); const made = await change('Duplicate device', (w, r) => L.duplicateDevice(w, r, p.lane, p.id)?.track); if (made) ui.device = null; } });
 add({ id: 'device-delete', name: 'Delete the picked device', keys: ['Delete', 'Backspace'], when: () => !!pickedDevice(), run: () => { const p = pickedDevice(); ui.device = null; change('Remove device', (w, r) => L.deleteDevice(w, r, p.lane, p.id)); } });
-add({ id: 'clip-envelopes', name: 'Clip envelopes: volume and pan (audio) or device parameters (MIDI) of the selected clip', keys: ['Alt+E'], when: hasSel, run: () => openClipEnv() });
+const selectedSlotId = () => { const id = session.open && session.sel.col === 'track' ? L.sessionOf(song.room).scenes[session.sel.scene]?.id : null; return id && L.sessionSlot(song.room, session.sel.lane, id) ? `slot:${session.sel.lane}:${id}` : null; };
+add({ id: 'clip-envelopes', name: 'Clip envelopes: volume and pan (audio) or device parameters (MIDI) of the selected clip or slot', keys: ['Alt+E'], when: () => hasSel() || !!selectedSlotId(), run: () => openClipEnv(selectedSlotId() || undefined) });
 
 // The piano roll's own commands, in the palette while it is open (its keys work while it has focus).
 for (const c of roll.commands) add({ id: `roll-${c.id}`, name: `Piano roll: ${c.name}`, hint: c.keys[0], when: () => !!roll.id && (!c.when || c.when()), run: () => roll.run(c.id) });

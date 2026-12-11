@@ -210,3 +210,30 @@ test('cut time keeps what it took out, and paste time puts it back', () => {
   const lane0 = L.clipsOf(w, room.id).filter((c) => c.lane === 0).sort((x, y) => x.at - y.at);
   assert.deepEqual(lane0.map((c) => [Math.round(c.at), Math.round(c.len)]), [[1, 3], [4, 1]]);
 });
+
+test('clip envelopes loop: unlinked lengths, slot frames, and envelopes moving with clips', () => {
+  // A loop of 2 over 0..5: each time round starts again, with an exact jump.
+  const pts = A.loopPoints([[0, 0], [1, 1]], 2, 0, 5);
+  assert.equal(L.valueAt(pts, 0.5), 0.5);
+  assert.equal(L.valueAt(pts, 2.5), 0.5);
+  assert.equal(L.valueAt(pts, 4.5), 0.5);
+  assert.equal(L.valueAt(pts, 1.5), 1);
+  // A MIDI clip's unlinked envelope loops across it as track automation.
+  const tempo = { bpm: 120, beats: 4, startOffset: 0 };
+  const clip = { id: 'm', lane: 0, at: 0, len: 4, midi: true, beatOffset: 0, envLoop: 2, envelopes: { pan: [[0, -1], [1, 1]] } };
+  const played = A.playedAutomation([], 'pan', [clip], tempo);
+  assert.ok(Math.abs(L.valueAt(played, 0.25) - 0) < 1e-6, 'half a beat in');
+  assert.ok(Math.abs(L.valueAt(played, 1.25) - 0) < 1e-6, 'again two beats on');
+  // A slot's envelope in frames from its loop: MIDI beats, audio seconds of its recording.
+  const midi = { kind: 'midi', loop: 4, envelopes: { pan: [[1, 0.5]] } };
+  assert.deepEqual(A.slotEnvelopeFrames(midi, tempo, 48000), { list: [{ key: 'pan', points: [[24000, 0.5, 0]] }], loop: 0 });
+  const audio = { kind: 'audio', offset: 1, warp: { on: false }, loop: 4, envLoop: 1, envelopes: { gain: [[1.5, 0.25]] } };
+  assert.deepEqual(A.slotEnvelopeFrames(audio, tempo, 48000), { list: [{ key: 'gain', points: [[24000, 0.25, 0]] }], loop: 24000 });
+  // Lock envelopes off: moving a clip takes its stretch of automation along.
+  const tracks = [{ automation: { pan: [[0, 0], [1, 1], [2, 0]] } }, { automation: {} }];
+  const moves = A.movedAutomation(tracks, [{ lane: 0, at: 0.5, len: 1 }], 2, 1);
+  const to = moves.find(([lane]) => lane === 1)[2];
+  assert.equal(L.valueAt(to, 3), 1, 'the peak went with the clip');
+  const from = moves.find(([lane]) => lane === 0)[2];
+  assert.equal(L.valueAt(from, 1), 0.5, 'the old place keeps a straight line across');
+});

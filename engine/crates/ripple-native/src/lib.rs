@@ -371,6 +371,44 @@ pub struct LaunchClip {
     pub audio: Option<LaunchAudio>,
     #[serde(default)]
     pub midi: Option<LaunchMidi>,
+    /// A slot's clip envelopes (song.js slotEnvelopes).
+    #[serde(default)]
+    pub env: Option<SlotEnvJson>,
+}
+
+/// A slot's clip envelopes: their own loop (frames, 0: with the clip's) and [param, points]
+/// pairs, param an automation number or "clipGain" / "clipPan" (an audio clip's own).
+#[derive(Debug, Deserialize, Default)]
+pub struct SlotEnvJson {
+    #[serde(default, rename = "loop")]
+    pub len: f64,
+    #[serde(default)]
+    pub params: Vec<(Value, Vec<Vec<f64>>)>,
+}
+
+impl SlotEnvJson {
+    /// The engine's envelopes, or none when they move nothing.
+    pub fn env(&self) -> Option<Arc<ripple_engine::session::SlotEnv>> {
+        let take = |p: &[Vec<f64>]| envelope_of(p).and_then(|e| Arc::try_unwrap(e).ok());
+        let (mut gain, mut pan, mut params) = (None, None, Vec::new());
+        for (param, points) in &self.params {
+            match param.as_str() {
+                Some("clipGain") => gain = take(points),
+                Some("clipPan") => pan = take(points),
+                Some(_) => {}
+                None => {
+                    if let (Some(p), Some(e)) = (
+                        param.as_u64().and_then(|i| Param::from_index(i as usize)),
+                        take(points),
+                    ) {
+                        params.push((p, e));
+                    }
+                }
+            }
+        }
+        let env = ripple_engine::session::SlotEnv::new(frames(self.len), gain, pan, params);
+        (!env.is_empty()).then(|| Arc::new(env))
+    }
 }
 
 /// A tempo map from the page's points (beat, bpm, ramp 0|1) and meters (bar, beats a bar),
@@ -1569,6 +1607,7 @@ impl Backend {
             } => {
                 let slot = match clip {
                     Some(c) => Some(Box::new(SlotEntry {
+                        env: c.env.as_ref().and_then(SlotEnvJson::env),
                         clip: *self.session_clip(c)?,
                         info: info.info(),
                     })),
