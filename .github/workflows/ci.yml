@@ -37,6 +37,43 @@ jobs:
           cargo run --release -p ripple-engine --example bench >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
+  simhw:
+    # The manual hardware checks that can run without hardware (manual-checks.md in the project
+    # files): the app's audio callbacks on a virtual loopback interface paced in real time, MIDI
+    # scripted through the app's own input path, two Link peers on loopback UDP. Release, one
+    # test at a time; the timing bounds are generous for a shared runner, and the measured
+    # numbers go in the job's summary.
+    name: Simulated hardware (audio interface, MIDI, Link)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audio headers for the host crate
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+          key: simhw
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Audio interface, MIDI and Link, simulated (release)
+        run: cargo test --release -p ripple-native --test sim_audio --test sim_midi --test sim_link -- --nocapture --test-threads 1 2>&1 | tee sim.log
+      - name: The page's MIDI, simulated (Web MIDI)
+        working-directory: .
+        run: node --test app/web/lite/simhw.test.mjs 2>&1 | tee engine/simweb.log
+      - name: Report
+        if: always()
+        run: |
+          echo '## Simulated hardware (CI machine: a shared runner, not a tuned studio PC)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -ohE "(record alignment|Monitor In|multicore load|keyboard|clock (in|out)|Link|attempt).*" sim.log simweb.log >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
   web:
     name: Browser build (WebAssembly)
     runs-on: ubuntu-latest

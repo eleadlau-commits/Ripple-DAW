@@ -2090,6 +2090,7 @@ dependencies = [
  "cpal",
  "midir",
  "ripple-engine",
+ "ripple-native",
  "ripple-vst3",
  "rtrb",
  "serde",

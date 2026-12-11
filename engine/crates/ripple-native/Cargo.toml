@@ -17,6 +17,12 @@ socket2 = { version = "0.6", features = ["all"] }
 [features]
 # The standard setup: ASIO (see ripple-host's Cargo.toml for what building it needs).
 asio = ["cpal/asio"]
+# Simulated hardware for tests (src/sim.rs): a loopback audio interface and virtual MIDI ports.
+sim = []
+
+[dev-dependencies]
+# The simulated hardware tests (tests/sim_*.rs) use the `sim` module.
+ripple-native = { path = ".", features = ["sim"] }
 
 # MIDI keyboards straight into the engine (WinMM), not through the page.
 [target.'cfg(windows)'.dependencies]
