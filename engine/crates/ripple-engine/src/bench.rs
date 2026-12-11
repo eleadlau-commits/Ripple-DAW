@@ -46,6 +46,7 @@ pub fn run_with(tracks: usize, clips: usize, block: usize, blocks: usize, effect
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     });
     let frames = SAMPLE_RATE as usize * 10;
     // A cheap deterministic noise so nothing can be optimised away.
@@ -216,6 +217,7 @@ fn mix(
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     });
     let frames = SAMPLE_RATE as usize * 40; // still sounding after the 12 s warm-up
     let mut x: u32 = 0x9e37_79b9;
@@ -385,6 +387,7 @@ pub fn run_long_midi(
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     });
     let step = SAMPLE_RATE as u64 / 8;
     for t in 0..tracks {
@@ -432,6 +435,7 @@ pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> R
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     });
     for t in 0..tracks {
         let notes = (0..voices)
@@ -445,6 +449,101 @@ pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> R
         ctl.send(Command::SetInstrument {
             track: t,
             synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::AddMidiClip {
+            track: t,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: SAMPLE_RATE as u64 * 600,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
+/// Instrument tracks playing the Wavetable synth: `voices` held notes each, both oscillators
+/// on (`unison` voices each, spread), sub, a ladder into a band-pass in series, and LFO and
+/// envelope modulation of the positions and the cutoff.
+pub fn run_wavetable(
+    tracks: usize,
+    voices: usize,
+    unison: u32,
+    block: usize,
+    blocks: usize,
+) -> Report {
+    use crate::wavetable::*;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 6 + 16,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let mut s = WavetableSettings::default();
+    s.osc[1].on = true;
+    s.osc[1].semis = 7.0;
+    for o in s.osc.iter_mut() {
+        o.unison = unison;
+        o.spread = 0.6;
+    }
+    s.sub = 0.3;
+    s.filter[0].kind = FilterType::Ladder;
+    s.filter[0].resonance = 0.5;
+    s.filter[1].kind = FilterType::BandPass;
+    s.mods[0] = ModSlot {
+        source: ModSource::Lfo1,
+        dest: ModDest::PosA,
+        amount: 0.4,
+    };
+    s.mods[1] = ModSlot {
+        source: ModSource::Env3,
+        dest: ModDest::PosB,
+        amount: 0.5,
+    };
+    s.mods[2] = ModSlot {
+        source: ModSource::Lfo2,
+        dest: ModDest::Cutoff1,
+        amount: 0.2,
+    };
+    for t in 0..tracks {
+        let notes = (0..voices)
+            .map(|i| Note {
+                start: 0,
+                len: SAMPLE_RATE as u64 * 600,
+                pitch: 36 + (i * 5 % 48) as u8,
+                velocity: 0.8,
+            })
+            .collect();
+        ctl.send(Command::SetInstrument {
+            track: t,
+            synth: Some(crate::synth::SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::SetInstrumentKind {
+            track: t,
+            kind: crate::sampler::Kind::Wavetable,
+        })
+        .unwrap();
+        ctl.send(Command::SetWavetable {
+            track: t,
+            settings: s,
+        })
+        .unwrap();
+        ctl.send(Command::SetWavetableTable {
+            track: t,
+            osc: 1,
+            table: Wavetable::shared(2),
         })
         .unwrap();
         ctl.send(Command::AddMidiClip {
@@ -479,6 +578,7 @@ pub fn run_modulation(tracks: usize, block: usize, blocks: usize, space: bool) -
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     });
     let frames = SAMPLE_RATE as usize * 10;
     let mut x: u32 = 0x9e37_79b9;
@@ -554,6 +654,128 @@ pub fn run_modulation(tracks: usize, block: usize, blocks: usize, space: bool) -
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
 
+/// The inserts added with the Wavetable synth, one kind on every track over noise: `which` 0
+/// the Saturator at 2x, 1 at 4x, 2 Glue Compressor (auto release, soft clip, parallel), 3 the
+/// Limiter (looking ahead), 4 EQ Eight (all eight bands on, the cuts 48 dB), 5 Redux, 6 Utility
+/// with its DC blocker.
+pub fn run_inserts(tracks: usize, block: usize, blocks: usize, which: u32) -> Report {
+    use crate::devices::{Chain, Curve, Device, SaturatorSettings, UtilitySettings};
+    use crate::effects::Effect;
+    use crate::inserts::*;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: block,
+        tracks,
+        clips_per_track: 1,
+        queue: tracks * 8 + 16,
+        record_buffer: 4096,
+        max_latency: 256,
+        returns: crate::RETURNS,
+        voices: 16,
+    });
+    let frames = SAMPLE_RATE as usize * 10;
+    let mut x: u32 = 0x9e37_79b9;
+    let mut noise = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x as f32 / u32::MAX as f32) * 0.8 - 0.4
+    };
+    let sample = Arc::new(Sample::new(
+        (0..frames).map(|_| noise()).collect(),
+        (0..frames).map(|_| noise()).collect(),
+    ));
+    let device = [
+        Device::Saturator,
+        Device::Saturator,
+        Device::Glue,
+        Device::Limiter,
+        Device::Eq8,
+        Device::Redux,
+        Device::Utility,
+    ][which as usize];
+    for t in 0..tracks {
+        let clip = Clip::whole(1, 0, sample.clone());
+        ctl.send(Command::AddClip { track: t, clip }).unwrap();
+        ctl.send(Command::SetTrackChain {
+            track: t,
+            chain: Chain::new(&[device]).unwrap(),
+        })
+        .unwrap();
+        let effect = match which {
+            0 | 1 => {
+                ctl.send(Command::SetTrackSaturator {
+                    track: t,
+                    saturator: SaturatorSettings {
+                        on: true,
+                        curve: Curve::Warm,
+                        drive_db: 12.0,
+                        mix: 0.8,
+                        oversample: if which == 0 { 2 } else { 4 },
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+                None
+            }
+            2 => Some(Effect::Glue(GlueSettings {
+                on: true,
+                threshold_db: -20.0,
+                soft_clip: true,
+                mix: 0.7,
+                ..Default::default()
+            })),
+            3 => Some(Effect::Limiter(crate::master::LimiterSettings {
+                on: true,
+                gain_db: 6.0,
+                ..Default::default()
+            })),
+            4 => {
+                let mut s = Eq8Settings {
+                    on: true,
+                    ..Default::default()
+                };
+                for (i, b) in s.bands.iter_mut().enumerate() {
+                    *b = Eq8Band {
+                        on: true,
+                        kind: BandKind::ALL[i],
+                        freq: 40.0 * 2f32.powi(i as i32),
+                        gain_db: 3.0,
+                        q: 1.0,
+                    };
+                }
+                Some(Effect::Eq8(s))
+            }
+            5 => Some(Effect::Redux(ReduxSettings {
+                on: true,
+                mix: 0.5,
+                ..Default::default()
+            })),
+            _ => {
+                ctl.send(Command::SetTrackUtility {
+                    track: t,
+                    utility: UtilitySettings {
+                        on: true,
+                        width: 1.2,
+                        dc: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+                None
+            }
+        };
+        if let Some(effect) = effect {
+            ctl.send(Command::SetTrackEffect { track: t, effect })
+                .unwrap();
+        }
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0; block];
+    let mut right = vec![0.0; block];
+    warm_up(&mut engine, &mut left, &mut right);
+    time(&mut engine, tracks, block, blocks, &mut left, &mut right)
+}
+
 /// Drum Rack tracks with busy MIDI: every pad holds its own half-second sample, and three pads
 /// are hit every 1/16 s (a 32nd note at 120 bpm), so all sixteen voices sound and the oldest is
 /// stolen all the time; every fourth pad is in a choke group.
@@ -573,6 +795,7 @@ pub fn run_drums_tuned(tracks: usize, block: usize, blocks: usize, tuned: bool) 
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     });
     let mut x: u32 = 0x2545_f491;
     let mut noise = || {
@@ -692,6 +915,7 @@ pub fn run_returns(tracks: usize, block: usize, blocks: usize) -> Report {
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     });
     let sample = noise_sample(0x51ed_270b, 0.2);
     for t in 0..tracks {
@@ -917,6 +1141,7 @@ fn synth_tracks_with(
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     });
     for t in 0..tracks {
         ctl.send(Command::SetInstrument {
@@ -962,6 +1187,7 @@ pub fn run_follow_chain(tracks: usize, block: usize, blocks: usize) -> Report {
         record_buffer: 4096,
         max_latency: 0,
         returns: crate::RETURNS,
+        voices: 16,
     });
     let bar = SAMPLE_RATE as u64 * 2; // 4/4 at 120 bpm
     let sample = noise_sample(0x2f6b_1d3c, 0.2);
@@ -1069,6 +1295,7 @@ pub fn run_engine_follow_chain(tracks: usize, block: usize, blocks: usize) -> Re
         queue: tracks * 8 + 16,
         record_buffer: 4096,
         max_latency: 0,
+        voices: 16,
         returns: crate::RETURNS,
     });
     let bar = SAMPLE_RATE as u64 * 2;
@@ -1208,6 +1435,7 @@ pub fn run_routing_burst(tracks: usize, tries: usize) -> f64 {
             record_buffer: 1024,
             max_latency: 0,
             returns: crate::RETURNS,
+            voices: 16,
         });
         let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
         e.process(&mut l, &mut r);

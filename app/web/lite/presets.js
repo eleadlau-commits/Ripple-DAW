@@ -12,11 +12,11 @@ import { KIT_PADS, SOUND_NAMES, mediaId } from './kit.js';
 
 export const FORMAT = 'ripple-preset';
 export const VERSION = 1;
-export const INSTRUMENTS = ['synth', 'sampler', 'drums'];
+export const INSTRUMENTS = ['synth', 'sampler', 'drums', 'wavetable'];
 // Devices whose settings a preset can hold (every built-in device but the plug-in slots).
 export const DEVICE_KINDS = Object.keys(L.DEVICE_SETTINGS);
 export const KIND_NAMES = {
-  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack',
+  synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable',
   ...Object.fromEntries(L.DEVICES.map((d) => [d.key, d.name])),
 };
 
@@ -27,6 +27,7 @@ export function settingsOf(kind, x) {
   if (kind === 'synth') return L.synthOf(x);
   if (kind === 'sampler') return L.samplerOf(x);
   if (kind === 'drums') return L.drumsOf(x);
+  if (kind === 'wavetable') return L.wavetableOf(x);
   if (DEVICE_KINDS.includes(kind)) return { ...L.DEVICE_SETTINGS[kind](x), on: true };
   throw new Error(`Not a preset kind: ${kind}`);
 }
@@ -35,6 +36,7 @@ export function settingsOf(kind, x) {
 export function mediaOf(kind, settings) {
   if (kind === 'sampler') return settings.media ? [settings.media] : [];
   if (kind === 'drums') return [...new Set(settings.pads.map((p) => p.media).filter(Boolean))];
+  if (kind === 'wavetable') return [...new Set(settings.osc.filter((o) => o.table === 'user' && o.media).map((o) => o.media))];
   return [];
 }
 
@@ -66,7 +68,7 @@ export function decodePreset(text) {
 
 // A track's settings for `kind` as a preset (samples: the song's files, by media id).
 export function capture(track, kind, name, files = {}) {
-  const settings = kind === 'synth' ? track.instrument : kind === 'sampler' ? track.sampler : kind === 'drums' ? track.drums : track[kind];
+  const settings = kind === 'synth' ? track.instrument : kind === 'sampler' ? track.sampler : kind === 'drums' ? track.drums : kind === 'wavetable' ? track.wavetable : track[kind];
   if (!settings) throw new Error(`This track has no ${KIND_NAMES[kind] || kind}.`);
   return makePreset(kind, name, settings, files);
 }
@@ -116,6 +118,56 @@ export const FACTORY = [
   synth('Keys', {
     osc1: 'triangle', osc2: 'sine', semis: 12, cents: 2, mix: 0.25, sub: 0.2, cutoff: 2600, resonance: 0.1, filterEnv: 1.2,
     amp: { attack: 2, decay: 900, sustain: 0.35, release: 400 }, filter: { attack: 1, decay: 600, sustain: 0.2, release: 400 }, gain: -12,
+  }),
+];
+
+// Wavetable factory presets: each starts from the defaults (wavetableOf) and changes a few things.
+const osc = (a, b = {}) => [{ on: true, ...a }, { on: false, ...b }];
+const mod = (source, dest, amount) => ({ source, dest, amount });
+const wt = (name, x) => makePreset('wavetable', name, x);
+export const FACTORY_WAVETABLE = [
+  wt('Morph Pad', {
+    osc: osc({ table: 'basic', position: 0.2, unison: 4, detune: 0.3, spread: 0.8, level: 0.7 }, { on: true, table: 'harmonics', position: 0.3, semis: 12, level: 0.4 }),
+    filter: [{ type: 'lowpass', cutoff: 1800, resonance: 0.15, env: 1 }, { type: 'off' }],
+    env: [{ attack: 900, decay: 1500, sustain: 0.8, release: 2200 }, { attack: 1200, decay: 2000, sustain: 0.5, release: 2000 }, { attack: 3000, decay: 2000, sustain: 1, release: 2000 }],
+    lfo: [{ shape: 'sine', rate: 0.15 }, { shape: 'triangle', rate: 0.07 }],
+    mods: [mod('lfo1', 'posA', 0.35), mod('env3', 'posB', 0.6), mod('lfo2', 'cutoff1', 0.1)],
+    gain: -16,
+  }),
+  wt('Formant Lead', {
+    osc: osc({ table: 'formant', position: 0, unison: 2, detune: 0.15, spread: 0.3 }),
+    filter: [{ type: 'lowpass', cutoff: 6000, resonance: 0.2, env: 0.5 }, { type: 'off' }],
+    env: [{ attack: 5, decay: 300, sustain: 0.85, release: 200 }],
+    lfo: [{ shape: 'triangle', rate: 0.6 }],
+    mods: [mod('lfo1', 'posA', 0.5), mod('modwheel', 'pitch', 0.02)],
+    gain: -14,
+  }),
+  wt('Ladder Bass', {
+    osc: osc({ table: 'basic', position: 0.66, level: 0.8 }, { on: true, table: 'pwm', position: 0.3, semis: -12, level: 0.5 }),
+    sub: 0.5,
+    filter: [{ type: 'ladder', cutoff: 280, resonance: 0.55, env: 3.2, key: 0.5 }, { type: 'off' }],
+    env: [{ attack: 1, decay: 260, sustain: 0.75, release: 90 }, { attack: 1, decay: 180, sustain: 0.05, release: 120 }],
+    gain: -10,
+  }),
+  wt('Supersaw', {
+    osc: osc({ table: 'basic', position: 0.66, unison: 8, detune: 0.45, spread: 1, level: 0.8 }),
+    filter: [{ type: 'lowpass', cutoff: 5200, resonance: 0.1, env: 0.8 }, { type: 'highpass', cutoff: 120 }],
+    env: [{ attack: 8, decay: 600, sustain: 0.8, release: 400 }],
+    gain: -16,
+  }),
+  wt('Sync Pluck', {
+    osc: osc({ table: 'sync', position: 0.1, level: 0.8 }),
+    filter: [{ type: 'lowpass', cutoff: 900, resonance: 0.35, env: 4 }, { type: 'off' }],
+    env: [{ attack: 0.5, decay: 380, sustain: 0, release: 260 }, { attack: 0.5, decay: 220, sustain: 0, release: 200 }],
+    mods: [mod('env2', 'posA', 0.7), mod('velocity', 'cutoff1', 0.2)],
+    gain: -12,
+  }),
+  wt('Fold Growl', {
+    osc: osc({ table: 'fold', position: 0.2, unison: 2, detune: 0.1 }),
+    filter: [{ type: 'bandpass', cutoff: 1200, resonance: 0.4 }, { type: 'lowpass', cutoff: 3000 }],
+    lfo: [{ shape: 'saw', rate: 4 }],
+    mods: [mod('lfo1', 'posA', 0.4), mod('lfo1', 'cutoff1', 0.25)],
+    gain: -14,
   }),
 ];
 

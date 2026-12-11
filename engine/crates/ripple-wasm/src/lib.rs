@@ -16,8 +16,9 @@ use ripple_engine::effects::{Effect, EFFECT_FLOATS};
 use ripple_engine::fx::{CompSettings, EqSettings};
 use ripple_engine::master::LimiterSettings;
 use ripple_engine::midifx::{MidiFxSettings, MIDIFX_FLOATS};
-use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings};
+use ripple_engine::sampler::{FilterKind, Kind, PadSettings, SamplerSettings, ZoneSettings};
 use ripple_engine::synth::{Adsr, SynthSettings, Wave};
+use ripple_engine::wavetable::{Wavetable, WavetableSettings, WAVETABLE_FLOATS};
 use ripple_engine::{
     new, Clip, ClipShape, Command, Config, Control, Controller, Engine, Envelope, EventKind,
     Follow, FollowAction, Input, MidiClip, Monitor, Note, Notes, Param, Quant, Recording, Sample,
@@ -78,13 +79,17 @@ struct State {
     shape: NextShape,
     /// Stems being tapped (`rl_taps`): pointers to read, as the engine's taps were made.
     taps: Vec<[usize; 2]>,
+    zone: [f32; ZONE_SETTINGS],
+    /// Settings for the next `rl_wavetable`.
+    wavetable: [f32; WAVETABLE_FLOATS],
 }
 
 /// How many numbers `rl_session_ptr` gives a track.
 pub const SESSION_FIELDS: usize = 9;
 
 /// How many f32 settings `rl_sampler` and `rl_pad` read.
-const SAMPLER_SETTINGS: usize = 24;
+const SAMPLER_SETTINGS: usize = 25;
+const ZONE_SETTINGS: usize = 9;
 const PAD_SETTINGS: usize = 12;
 
 thread_local! {
@@ -204,6 +209,7 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
         record_buffer: 16 * 48_000,
         max_latency: 0,
         returns: ripple_engine::RETURNS,
+        voices: 16,
     };
     let (engine, ctl) = new(config);
     let out = [vec![0.0; max_block as usize], vec![0.0; max_block as usize]];
@@ -230,6 +236,8 @@ pub extern "C" fn rl_init(max_block: u32, tracks: u32, clips_per_track: u32) -> 
             midifx: [0.0; MIDIFX_FLOATS],
             shape: Default::default(),
             taps: Vec::new(),
+            zone: [0.0; ZONE_SETTINGS],
+            wavetable: [0.0; WAVETABLE_FLOATS],
         })
     });
     0
@@ -858,8 +866,10 @@ pub extern "C" fn rl_track_comp(
     })
 }
 
-/// A track's saturator. curve: 0 warm, 1 soft, 2 hard.
+/// A track's saturator. curve: 0 warm, 1 soft, 2 hard, 3 tape, 4 fold; oversample: 1, 2 or 4
+/// (0 is 1).
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn rl_track_saturator(
     track: u32,
     on: u32,
@@ -868,6 +878,7 @@ pub extern "C" fn rl_track_saturator(
     tone_db: f32,
     mix: f32,
     output_db: f32,
+    oversample: u32,
 ) -> i32 {
     let saturator = SaturatorSettings {
         on: on != 0,
@@ -876,6 +887,7 @@ pub extern "C" fn rl_track_saturator(
         tone_db,
         mix,
         output_db,
+        oversample: oversample.max(1),
     };
     with(|st| {
         send(
@@ -920,7 +932,7 @@ pub extern "C" fn rl_track_gate(
     })
 }
 
-/// A track's utility. flags: 1 mono, 2 invert left, 4 invert right.
+/// A track's utility. flags: 1 mono, 2 invert left, 4 invert right, 8 DC blocker.
 #[no_mangle]
 pub extern "C" fn rl_track_utility(
     track: u32,
@@ -938,6 +950,7 @@ pub extern "C" fn rl_track_utility(
         bass_mono_hz,
         invert_left: flags & 2 != 0,
         invert_right: flags & 4 != 0,
+        dc: flags & 8 != 0,
     };
     with(|st| {
         send(
@@ -1001,16 +1014,23 @@ pub extern "C" fn rl_track_midifx(track: u32) -> i32 {
 }
 
 /// The order of a track's devices: up to twelve device codes (0 plug-ins, 1 EQ, 2 compressor,
+/// The order of a track's devices: up to sixteen device codes (0 plug-ins, 1 EQ, 2 compressor,
 /// 3 saturator, 4 gate, 5 utility, 6 reverb, 7 delay, 8 auto filter, 9 chorus, 10 phaser,
-/// 11 multiband), packed four bits each from the lowest (a float: up to 48 bits, exact),
+/// 11 multiband, 12 glue, 13 limiter, 14 EQ Eight, 15 redux), packed four bits each from the
+/// lowest: the first twelve in `packed`, the rest in `more` (floats: up to 48 bits, exact),
 /// `count` of them. Returns -2 for a code that doesn't exist or appears twice.
 #[no_mangle]
-pub extern "C" fn rl_track_chain(track: u32, packed: f64, count: u32) -> i32 {
-    let packed = packed.max(0.0) as u64;
+pub extern "C" fn rl_track_chain(track: u32, packed: f64, more: f64, count: u32) -> i32 {
+    let (packed, more) = (packed.max(0.0) as u64, more.max(0.0) as u64);
     let mut list = [Device::Plugins; DEVICES];
     let count = (count as usize).min(DEVICES);
     for (i, d) in list.iter_mut().enumerate().take(count) {
-        match Device::from_code(((packed >> (4 * i)) & 0xf) as u32) {
+        let code = if i < 12 {
+            packed >> (4 * i)
+        } else {
+            more >> (4 * (i - 12))
+        };
+        match Device::from_code((code & 0xf) as u32) {
             Some(x) => *d = x,
             None => return -2,
         }
@@ -1803,11 +1823,12 @@ fn adsr_at(p: &[f32]) -> Adsr {
     }
 }
 
-/// Where to write the 24 Sampler settings for `rl_sampler`, in this order: root note,
+/// Where to write the 25 Sampler settings for `rl_sampler`, in this order: root note,
 /// transpose (semitones), fine (cents), start, end (0..1 of the sample), loop on (0/1), loop
 /// start, loop end, one-shot (0/1), amp attack, decay (ms), sustain (0..1), release (ms),
 /// velocity to volume (0..1), filter (0 off, 1 low-pass, 2 high-pass), cutoff (Hz),
-/// resonance, filter envelope (octaves), filter attack, decay, sustain, release, gain (dB), pan.
+/// resonance, filter envelope (octaves), filter attack, decay, sustain, release, gain (dB), pan,
+/// loop crossfade (0..1 of the loop).
 #[no_mangle]
 pub extern "C" fn rl_sampler_ptr() -> usize {
     with(|st| st.sampler.as_mut_ptr() as usize)
@@ -1837,6 +1858,7 @@ pub extern "C" fn rl_sampler(track: u32) -> i32 {
             filter_adsr: adsr_at(&p[18..22]),
             gain_db: p[22],
             pan: p[23],
+            loop_xfade: p[24],
         };
         send(
             st,
@@ -1857,6 +1879,59 @@ pub extern "C" fn rl_sampler_sample(track: u32, sample: i32) -> i32 {
             st,
             Command::SetSamplerSample {
                 track: track as usize,
+                sample,
+            },
+        ),
+        Err(e) => e,
+    })
+}
+
+/// Where to write the 9 zone settings for `rl_sampler_zone`, in this order: lowest key,
+/// highest key, lowest velocity, highest velocity (1..127), root key, start, end (0..1 of its
+/// sample), tune (semitones), gain (dB).
+#[no_mangle]
+pub extern "C" fn rl_sampler_zone_ptr() -> usize {
+    with(|st| st.zone.as_mut_ptr() as usize)
+}
+
+/// Gives Sampler zone `zone` (0..32) of a track the settings at `rl_sampler_zone_ptr`.
+#[no_mangle]
+pub extern "C" fn rl_sampler_zone(track: u32, zone: u32) -> i32 {
+    with(|st| {
+        let p = st.zone;
+        let key = |x: f32| x.clamp(0.0, 127.0) as u8;
+        let settings = ZoneSettings {
+            lo: key(p[0]),
+            hi: key(p[1]),
+            vlo: key(p[2]),
+            vhi: key(p[3]),
+            root: key(p[4]),
+            start: p[5],
+            end: p[6],
+            tune: p[7],
+            gain_db: p[8],
+        };
+        send(
+            st,
+            Command::SetSamplerZone {
+                track: track as usize,
+                zone: zone as usize,
+                settings,
+            },
+        )
+    })
+}
+
+/// Loads a committed sample into a Sampler zone, or empties it (-1). Returns as
+/// `rl_sampler_sample`.
+#[no_mangle]
+pub extern "C" fn rl_sampler_zone_sample(track: u32, zone: u32, sample: i32) -> i32 {
+    with(|st| match ready(st, sample) {
+        Ok(sample) => send(
+            st,
+            Command::SetSamplerZoneSample {
+                track: track as usize,
+                zone: zone as usize,
                 sample,
             },
         ),
@@ -2073,6 +2148,70 @@ pub extern "C" fn rl_detect_tempo() -> f32 {
     })
 }
 
+// ---- The Wavetable synth ----
+
+/// Where to write the Wavetable synth's settings for `rl_wavetable` (`WAVETABLE_FLOATS`
+/// numbers, in the order `WavetableSettings::from_floats` reads).
+#[no_mangle]
+pub extern "C" fn rl_wavetable_ptr() -> usize {
+    with(|st| st.wavetable.as_mut_ptr() as usize)
+}
+
+/// Gives a track's Wavetable synth the settings written at `rl_wavetable_ptr`.
+#[no_mangle]
+pub extern "C" fn rl_wavetable(track: u32) -> i32 {
+    with(|st| {
+        let settings = WavetableSettings::from_floats(&st.wavetable);
+        send(
+            st,
+            Command::SetWavetable {
+                track: track as usize,
+                settings,
+            },
+        )
+    })
+}
+
+/// Puts built-in table `index` (`wavetable::BUILTINS`) on oscillator `osc` (0 or 1) of a
+/// track's Wavetable synth. Each built-in is made once and shared. -2 for no such table.
+#[no_mangle]
+pub extern "C" fn rl_wavetable_builtin(track: u32, osc: u32, index: u32) -> i32 {
+    with(|st| {
+        let Some(table) = Wavetable::shared(index as usize) else {
+            return -2;
+        };
+        send(
+            st,
+            Command::SetWavetableTable {
+                track: track as usize,
+                osc: osc as usize,
+                table: Some(table),
+            },
+        )
+    })
+}
+
+/// Makes a table from a committed sample (its left channel: cycles of 2048 samples, a
+/// wavetable WAV) and puts it on oscillator `osc`. Returns as `rl_sampler_sample`.
+#[no_mangle]
+pub extern "C" fn rl_wavetable_sample(track: u32, osc: u32, sample: i32) -> i32 {
+    with(|st| match ready(st, sample) {
+        Ok(Some(s)) => {
+            let table = Arc::new(Wavetable::from_samples(&s.left));
+            send(
+                st,
+                Command::SetWavetableTable {
+                    track: track as usize,
+                    osc: osc as usize,
+                    table: Some(table),
+                },
+            )
+        }
+        Ok(None) => -2,
+        Err(e) => e,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2163,7 +2302,7 @@ mod tests {
         let f = 0x1000 + 5;
         assert_eq!(rl_track_send(0, 5, 1.0), 0);
         assert_eq!(rl_send_pre(0, 5, 1), 0);
-        assert_eq!(rl_track_chain(f, (1 | (6 << 4)) as f64, 2), 0);
+        assert_eq!(rl_track_chain(f, (1 | (6 << 4)) as f64, 0.0, 2), 0);
         assert_eq!(effect(f, 6, &[1.0, 0.5, 0.5, 1.0, 0.0, 0.7]), 0);
         assert_eq!(
             effect(f, 7, &[1.0, 1.0, 0.5, 375.0, 0.3, 0.0, 5000.0, 1.0]),
@@ -2308,11 +2447,11 @@ mod tests {
         assert_eq!(rl_track_pads(3), 1);
         // The Sampler on the same track.
         assert_eq!(rl_instrument_kind(3, 1), 0);
-        // SAFETY: 24 settings at rl_sampler_ptr.
-        let p = unsafe { std::slice::from_raw_parts_mut(rl_sampler_ptr() as *mut f32, 24) };
+        // SAFETY: 25 settings at rl_sampler_ptr.
+        let p = unsafe { std::slice::from_raw_parts_mut(rl_sampler_ptr() as *mut f32, 25) };
         p.copy_from_slice(&[
             60.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 500.0, 1.0, 200.0, 0.5, 1.0, 8000.0,
-            0.2, 0.0, 1.0, 400.0, 0.0, 300.0, 0.0, 0.0,
+            0.2, 0.0, 1.0, 400.0, 0.0, 300.0, 0.0, 0.0, 0.0,
         ]);
         assert_eq!(rl_sampler(3), 0);
         assert_eq!(rl_sampler_sample(3, kick as i32), 0);
@@ -2321,7 +2460,54 @@ mod tests {
         rl_process(128);
         assert!(rl_track_peak(3) > 0.1, "the sampler played");
         assert_eq!(rl_sampler_sample(3, -1), 0);
+        // A zone: the kick on keys 60..72 only.
+        // SAFETY: 9 settings at rl_sampler_zone_ptr.
+        let z = unsafe { std::slice::from_raw_parts_mut(rl_sampler_zone_ptr() as *mut f32, 9) };
+        z.copy_from_slice(&[60.0, 72.0, 1.0, 127.0, 60.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(rl_sampler_zone(3, 0), 0);
+        assert_eq!(rl_sampler_zone_sample(3, 0, kick as i32), 0);
+        rl_track_peak(3);
+        assert_eq!(rl_audition(3, 40, 1.0), 0);
+        rl_process(128);
+        assert!(rl_track_peak(3) < 1e-6, "no zone there");
+        assert_eq!(rl_audition(3, 64, 1.0), 0);
+        rl_process(128);
+        rl_process(128);
+        assert!(rl_track_peak(3) > 0.1, "the zone played");
+        assert_eq!(rl_sampler_zone_sample(3, 0, -1), 0);
         assert_eq!(rl_pad_sample(3, 0, -1), 0);
+
+        // The Wavetable synth on the same track: a built-in table, then one from the kick.
+        assert_eq!(rl_instrument_kind(3, 3), 0);
+        // SAFETY: WAVETABLE_FLOATS settings at rl_wavetable_ptr.
+        let p = unsafe {
+            std::slice::from_raw_parts_mut(rl_wavetable_ptr() as *mut f32, WAVETABLE_FLOATS)
+        };
+        let defaults = [
+            1.0, 0.5, 0.0, 0.0, 0.8, 0.0, 4.0, 0.3, 0.5, // A
+            0.0, 0.0, 0.0, 0.0, 0.8, 0.0, 1.0, 0.0, 0.0, // B
+            0.0, 0.0, 1.0, 6000.0, 0.2, 0.0, 0.0, 0.0, 0.0, 200.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        p.fill(0.0);
+        p[..defaults.len()].copy_from_slice(&defaults);
+        for e in 0..3 {
+            p[33 + 4 * e..37 + 4 * e].copy_from_slice(&[2.0, 300.0, 0.8, 200.0]);
+        }
+        p[73] = 0.0;
+        p[74] = -6.0;
+        assert_eq!(rl_wavetable(3), 0);
+        assert_eq!(rl_wavetable_builtin(3, 0, 2), 0);
+        assert_eq!(rl_wavetable_builtin(3, 0, 99), -2);
+        rl_track_peak(3);
+        assert_eq!(rl_audition(3, 60, 1.0), 0);
+        for _ in 0..4 {
+            rl_process(128);
+        }
+        assert!(rl_track_peak(3) > 0.05, "the wavetable synth played");
+        assert_eq!(rl_wavetable_sample(3, 1, kick as i32), 0);
+        assert_eq!(rl_wavetable_sample(3, 1, -1), -2);
+        assert_eq!(rl_audition(3, 60, 0.0), 0);
+        assert_eq!(rl_instrument_kind(3, 1), 0);
 
         // Warping: twice as long.
         // SAFETY: rl_warp_in gives two channels of 4800 frames.

@@ -36,14 +36,17 @@ pub enum Kind {
     Synth,
     Sampler,
     Drums,
+    /// The Wavetable synth (`wavetable.rs`).
+    Wavetable,
 }
 
 impl Kind {
-    /// 0 synth, 1 sampler, 2 drums (the code across the engine's boundaries).
+    /// 0 synth, 1 sampler, 2 drums, 3 wavetable (the code across the engine's boundaries).
     pub fn from_index(i: u32) -> Kind {
         match i {
             1 => Kind::Sampler,
             2 => Kind::Drums,
+            3 => Kind::Wavetable,
             _ => Kind::Synth,
         }
     }
@@ -83,6 +86,9 @@ pub struct SamplerSettings {
     pub loop_on: bool,
     pub loop_start: f32,
     pub loop_end: f32,
+    /// A crossfade into the loop's end from just before its start, as a share of the loop's
+    /// length (0 none, up to 1), so a loop of any sample wraps without a click.
+    pub loop_xfade: f32,
     /// One-shot: plays to the end whatever the note-off. Otherwise (gate) a note-off releases.
     pub one_shot: bool,
     pub amp: Adsr,
@@ -111,6 +117,7 @@ impl Default for SamplerSettings {
             loop_on: false,
             loop_start: 0.0,
             loop_end: 1.0,
+            loop_xfade: 0.0,
             one_shot: false,
             amp: Adsr {
                 attack_ms: 1.0,
@@ -131,6 +138,73 @@ impl Default for SamplerSettings {
             },
             gain_db: 0.0,
             pan: 0.0,
+        }
+    }
+}
+
+/// How many key/velocity zones the Sampler holds (a multisample, or slices).
+pub const ZONES: usize = 32;
+
+/// One Sampler zone: a sample of its own played over a range of keys and velocities, around
+/// its own root key, from `start` to `end` (shares of its sample). The Sampler's other settings
+/// (envelopes, filter, loop: its positions as shares of the zone's part) apply to every zone.
+/// While any zone has a sample, the zones play in place of the Sampler's own sample; each
+/// zone that hears a note plays it (zones may overlap, to layer).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoneSettings {
+    /// Lowest and highest key, inclusive.
+    pub lo: u8,
+    pub hi: u8,
+    /// Lowest and highest velocity, 1..127 inclusive.
+    pub vlo: u8,
+    pub vhi: u8,
+    pub root: u8,
+    pub start: f32,
+    pub end: f32,
+    /// Semitones on top.
+    pub tune: f32,
+    pub gain_db: f32,
+}
+
+impl Default for ZoneSettings {
+    fn default() -> Self {
+        Self {
+            lo: 0,
+            hi: 127,
+            vlo: 1,
+            vhi: 127,
+            root: 60,
+            start: 0.0,
+            end: 1.0,
+            tune: 0.0,
+            gain_db: 0.0,
+        }
+    }
+}
+
+impl ZoneSettings {
+    /// Whether it plays `note` at `velocity` (0..1).
+    pub fn hears(&self, note: u8, velocity: f32) -> bool {
+        let v = (velocity.clamp(0.0, 1.0) * 127.0).round().max(1.0) as u8;
+        (self.lo..=self.hi).contains(&note) && (self.vlo..=self.vhi).contains(&v)
+    }
+
+    /// The Sampler's settings as this zone plays them.
+    fn apply(&self, s: &SamplerSettings) -> SamplerSettings {
+        let (a, b) = (
+            self.start.clamp(0.0, 1.0),
+            self.end.clamp(0.0, 1.0).max(self.start),
+        );
+        let at = |x: f32| a + x.clamp(0.0, 1.0) * (b - a);
+        SamplerSettings {
+            root: self.root.min(127),
+            transpose: s.transpose + self.tune,
+            start: a,
+            end: b,
+            loop_start: at(s.loop_start),
+            loop_end: at(s.loop_end),
+            gain_db: s.gain_db + self.gain_db,
+            ..*s
         }
     }
 }
@@ -217,6 +291,15 @@ pub fn span(start: f32, end: f32, frames: usize) -> (f64, f64) {
     (a, b)
 }
 
+/// The loop crossfade's length in frames: `share` of the loop `a..b`, no longer than what lies
+/// before the loop's start (the fade reads that far back).
+pub fn loop_xfade(a: f64, b: f64, share: f32) -> f64 {
+    ((b - a) * share.clamp(0.0, 1.0) as f64)
+        .min(a - 1.0)
+        .max(0.0)
+        .floor()
+}
+
 /// The pad a note plays, if any.
 pub fn pad_of(note: u8) -> Option<usize> {
     note.checked_sub(FIRST_PAD)
@@ -240,6 +323,9 @@ struct Zone {
     end: f64,
     /// Looping frames, when it loops.
     looping: Option<(f64, f64)>,
+    /// Frames of the loop's crossfade (0 none): within them of its end, the sound blends into
+    /// what lies the loop's length earlier.
+    xfade: f64,
     one_shot: bool,
     amp: Rates,
     filt: Rates,
@@ -264,6 +350,7 @@ impl Zone {
         start: 0.0,
         end: 0.0,
         looping: None,
+        xfade: 0.0,
         one_shot: true,
         amp: Rates {
             attack: 1.0,
@@ -300,6 +387,7 @@ impl Zone {
             start,
             end,
             looping,
+            xfade: looping.map_or(0.0, |(a, b)| loop_xfade(a, b, s.loop_xfade)),
             one_shot: s.one_shot,
             amp: Rates::of(&s.amp),
             filt: Rates::of(&s.filter_adsr),
@@ -577,8 +665,12 @@ fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], righ
             // (or the loop's) end that four frames can be read straight and nothing ends or
             // wraps.
             if v.fade == 1.0 && v.pos >= 1.0 {
-                // A frame of slack below the last straight read.
-                let bound = ((limit as f64) - 3.0).min(end);
+                // A frame of slack below the last straight read, and none inside the loop's
+                // crossfade.
+                let mut bound = ((limit as f64) - 3.0).min(end);
+                if let (Some((_, b)), true) = (z.looping, z.xfade > 0.0) {
+                    bound = bound.min(b - z.xfade - 1.0);
+                }
                 let run = (((bound - v.pos) / rate).ceil().max(0.0) as usize).min(stop - j);
                 if run > 0 {
                     let (l, r) = (&mut left[j..j + run], &mut right[j..j + run]);
@@ -634,6 +726,22 @@ fn render(v: &mut Voice, z: &Zone, s: &Sample, rate: f64, left: &mut [f32], righ
                     hermite(sr[q0], sr[q1], sr[q2], sr[q3], t),
                 )
             };
+            if let (Some((a, b)), true) = (z.looping, z.xfade > 0.0) {
+                if v.pos >= b - z.xfade {
+                    // Crossfading: blend towards what lies a loop's length back, which is
+                    // where the sound goes on from once it wraps to the loop's start.
+                    let w = ((v.pos - (b - z.xfade)) / z.xfade).clamp(0.0, 1.0) as f32;
+                    let back = v.pos - (b - a);
+                    let at = back as usize;
+                    let t = (back - at as f64) as f32;
+                    let p = |d: isize| index(at as isize + d, None, len);
+                    let (q0, q1, q2, q3) = (p(-1), p(0), p(1), p(2));
+                    let y0 = hermite(sl[q0], sl[q1], sl[q2], sl[q3], t);
+                    let y1 = hermite(sr[q0], sr[q1], sr[q2], sr[q3], t);
+                    x0 += (y0 - x0) * w;
+                    x1 += (y1 - x1) * w;
+                }
+            }
             if filtered {
                 v.filt.next(&z.filt);
                 let hp = z.filter == FilterKind::HighPass;
@@ -681,6 +789,12 @@ pub struct Sampler {
     settings: SamplerSettings,
     sample: Option<Arc<Sample>>,
     zone: Zone,
+    /// The key/velocity zones, their samples, and what each voice of theirs needs.
+    zone_settings: [ZoneSettings; ZONES],
+    zone_samples: [Option<Arc<Sample>>; ZONES],
+    zones: [Zone; ZONES],
+    /// Whether any zone has a sample: the zones play in place of `sample`.
+    zoned: bool,
     voices: [Voice; SLOTS],
     clock: u64,
     controls: Controls,
@@ -692,6 +806,10 @@ impl Default for Sampler {
             settings: SamplerSettings::default(),
             sample: None,
             zone: Zone::EMPTY,
+            zone_settings: [ZoneSettings::default(); ZONES],
+            zone_samples: Default::default(),
+            zones: [Zone::EMPTY; ZONES],
+            zoned: false,
             voices: [Voice::IDLE; SLOTS],
             clock: 0,
             controls: Controls::default(),
@@ -720,6 +838,49 @@ impl Sampler {
     fn prepare(&mut self) {
         let frames = self.sample.as_ref().map_or(0, |s| s.frames() as usize);
         self.zone = Zone::sampler(&self.settings, frames);
+        for i in 0..ZONES {
+            self.prepare_zone(i);
+        }
+    }
+
+    fn prepare_zone(&mut self, i: usize) {
+        let frames = self.zone_samples[i]
+            .as_ref()
+            .map_or(0, |s| s.frames() as usize);
+        self.zones[i] = Zone::sampler(&self.zone_settings[i].apply(&self.settings), frames);
+        self.zoned = self.zone_samples.iter().any(Option::is_some);
+    }
+
+    /// Sets zone `zone`'s keys, velocities and the rest; false if there is no such zone.
+    pub fn set_zone(&mut self, zone: usize, z: &ZoneSettings) -> bool {
+        if zone >= ZONES {
+            return false;
+        }
+        self.zone_settings[zone] = *z;
+        self.prepare_zone(zone);
+        true
+    }
+
+    /// Loads zone `zone`'s sample (or none), handing back the one it held, or the new one if
+    /// there is no such zone (`Err`). The zone's sounding notes stop.
+    pub fn set_zone_sample(
+        &mut self,
+        zone: usize,
+        sample: Option<Arc<Sample>>,
+    ) -> Result<Option<Arc<Sample>>, Option<Arc<Sample>>> {
+        if zone >= ZONES {
+            return Err(sample);
+        }
+        for v in self
+            .voices
+            .iter_mut()
+            .filter(|v| v.pad as usize == zone + 1)
+        {
+            *v = Voice::IDLE;
+        }
+        let old = std::mem::replace(&mut self.zone_samples[zone], sample);
+        self.prepare_zone(zone);
+        Ok(old)
     }
 
     pub fn active(&self) -> bool {
@@ -730,7 +891,7 @@ impl Sampler {
         if velocity <= 0.0 {
             return self.note_off(note);
         }
-        if self.sample.is_none() {
+        if self.sample.is_none() && !self.zoned {
             return;
         }
         // The same note again lets its last one go (it rings out under the new one).
@@ -739,9 +900,20 @@ impl Sampler {
                 v.release();
             }
         }
-        self.clock += 1;
-        let i = take_voice(&mut self.voices);
-        self.voices[i].start(0, note, velocity, self.clock, &self.zone);
+        if !self.zoned {
+            self.clock += 1;
+            let i = take_voice(&mut self.voices);
+            self.voices[i].start(0, note, velocity, self.clock, &self.zone);
+            return;
+        }
+        // Every zone that hears it plays it (voice `pad` is the zone's number plus one).
+        for z in 0..ZONES {
+            if self.zone_samples[z].is_some() && self.zone_settings[z].hears(note, velocity) {
+                self.clock += 1;
+                let i = take_voice(&mut self.voices);
+                self.voices[i].start(z as u8 + 1, note, velocity, self.clock, &self.zones[z]);
+            }
+        }
     }
 
     pub fn note_off(&mut self, note: u8) {
@@ -797,15 +969,25 @@ impl Sampler {
 
     /// Adds the voices into `left` and `right`. Returns whether anything sounded.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
-        let Some(s) = &self.sample else {
+        if self.sample.is_none() && !self.zoned {
             return false;
-        };
+        }
         if self.controls.still() {
             let mut any = false;
             for v in self.voices.iter_mut().filter(|v| v.active()) {
+                let (z, s) = match v.pad {
+                    0 => (&self.zone, &self.sample),
+                    p => (
+                        &self.zones[p as usize - 1],
+                        &self.zone_samples[p as usize - 1],
+                    ),
+                };
+                let Some(s) = s else {
+                    *v = Voice::IDLE;
+                    continue;
+                };
                 any = true;
-                let rate = self.zone.rate(v.note);
-                render(v, &self.zone, s, rate, left, right);
+                render(v, z, s, z.rate(v.note), left, right);
             }
             return any;
         }
@@ -819,9 +1001,19 @@ impl Sampler {
         for (l, r) in left.chunks_mut(step).zip(right.chunks_mut(step)) {
             let ratio = self.controls.ratio(l.len()) as f64;
             for v in self.voices.iter_mut().filter(|v| v.active()) {
+                let (z, s) = match v.pad {
+                    0 => (&self.zone, &self.sample),
+                    p => (
+                        &self.zones[p as usize - 1],
+                        &self.zone_samples[p as usize - 1],
+                    ),
+                };
+                let Some(s) = s else {
+                    *v = Voice::IDLE;
+                    continue;
+                };
                 any = true;
-                let rate = self.zone.rate(v.note) * ratio;
-                render(v, &self.zone, s, rate, l, r);
+                render(v, z, s, z.rate(v.note) * ratio, l, r);
             }
         }
         any
@@ -1092,6 +1284,158 @@ mod tests {
         assert_eq!(pad_of(52), None);
         assert_eq!(velocity_gain(0.5, 0.0), 1.0);
         assert_eq!(velocity_gain(0.5, 1.0), 0.5);
+    }
+
+    #[test]
+    fn zones_split_the_keyboard_each_around_its_own_root() {
+        // Three samples (220, 440 and 880 Hz), each mapped to a third of the keyboard with its
+        // root where it sounds at its own pitch, as a chromatic drag maps them.
+        let mut s = Sampler::default();
+        s.set(&SamplerSettings::default());
+        for (i, (hz, lo, hi, root)) in [
+            (220.0, 0, 59, 57),
+            (440.0, 60, 71, 69),
+            (880.0, 72, 127, 81),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(s.set_zone(
+                i,
+                &ZoneSettings {
+                    lo,
+                    hi,
+                    root,
+                    ..Default::default()
+                }
+            ));
+            assert!(s
+                .set_zone_sample(i, Some(sine(hz, 96_000)))
+                .unwrap()
+                .is_none());
+        }
+        assert!(!s.set_zone(ZONES, &ZoneSettings::default()));
+        assert!(s.set_zone_sample(ZONES, Some(sine(1.0, 10))).is_err());
+        // Each key plays its zone: at the root, the sample's own pitch; a fifth up, 1.5 times.
+        for (note, hz) in [
+            (57, 220.0),
+            (69, 440.0),
+            (81, 880.0),
+            (64, 440.0 * 0.7491),
+            (52, 220.0 * 0.7491),
+        ] {
+            s.note_on(note, 1.0);
+            let out = run(&mut |l, r| s.process(l, r), 24_000);
+            let p = pitch(&out[2400..]);
+            assert!(
+                (p - hz).abs() < hz * 0.01 + 3.0,
+                "note {note}: {p} Hz, not {hz}"
+            );
+            s.note_off(note);
+            run(&mut |l, r| s.process(l, r), 24_000);
+        }
+        // Velocity zones: a layer only loud notes reach.
+        s.set_zone(
+            3,
+            &ZoneSettings {
+                lo: 60,
+                hi: 71,
+                vlo: 100,
+                root: 69,
+                ..Default::default()
+            },
+        );
+        s.set_zone_sample(3, Some(sine(440.0, 96_000))).unwrap();
+        s.note_on(69, 0.5);
+        assert_eq!(s.voices.iter().filter(|v| v.sounding()).count(), 1);
+        s.note_on(69, 1.0);
+        assert_eq!(
+            s.voices.iter().filter(|v| v.sounding() && v.gate).count(),
+            2,
+            "both layers"
+        );
+        // Taking every zone's sample away goes back to the Sampler's own (here none).
+        s.release_all();
+        for i in 0..4 {
+            assert!(s.set_zone_sample(i, None).unwrap().is_some());
+        }
+        s.note_on(60, 1.0);
+        assert!(!s.active());
+    }
+
+    #[test]
+    fn a_zone_plays_only_its_part_of_the_sample() {
+        // A slice: the second half of a sample that is silent in its first half.
+        let mut x = vec![0.0f32; 4800];
+        x[2400..].fill(0.5);
+        let smp = Arc::new(Sample::new(x.clone(), x));
+        let mut s = Sampler::default();
+        s.set(&SamplerSettings {
+            one_shot: true,
+            ..Default::default()
+        });
+        s.set_zone(
+            0,
+            &ZoneSettings {
+                lo: 36,
+                hi: 36,
+                root: 36,
+                start: 0.5,
+                end: 1.0,
+                ..Default::default()
+            },
+        );
+        s.set_zone_sample(0, Some(smp)).unwrap();
+        s.note_on(36, 1.0);
+        let out = run(&mut |l, r| s.process(l, r), 4800);
+        assert!(out[100] > 0.1, "starts in the sound: {}", out[100]);
+        assert!(
+            out[2500..].iter().all(|v| v.abs() < 1e-6),
+            "and stops at the end"
+        );
+        s.note_on(37, 1.0);
+        assert!(!s.active(), "no zone on that key");
+    }
+
+    #[test]
+    fn a_loop_crossfade_takes_the_click_out_of_the_wrap() {
+        assert_eq!(loop_xfade(1000.0, 2000.0, 0.5), 500.0);
+        assert_eq!(
+            loop_xfade(100.0, 2000.0, 0.5),
+            99.0,
+            "no further back than the start"
+        );
+        assert_eq!(loop_xfade(1000.0, 2000.0, 0.0), 0.0);
+        // A 100 Hz sine looped over a length that isn't whole cycles (12.75 of them): without
+        // a crossfade it jumps at the wrap; with one, the steps stay small.
+        let largest_step = |xfade: f32| {
+            let mut s = Sampler::default();
+            s.set_sample(Some(sine(100.0, 9600)));
+            s.set(&SamplerSettings {
+                loop_on: true,
+                loop_start: 0.25,
+                loop_end: 0.25 + 6120.0 / 9600.0,
+                loop_xfade: xfade,
+                amp: crate::synth::Adsr {
+                    attack_ms: 0.1,
+                    decay_ms: 1.0,
+                    sustain: 1.0,
+                    release_ms: 10.0,
+                },
+                ..Default::default()
+            });
+            s.note_on(60, 1.0);
+            let out = run(&mut |l, r| s.process(l, r), 24_000);
+            out[200..]
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f32, f32::max)
+        };
+        // A 100 Hz sine at 0.5 moves at most 2 pi 100 / 48k * 0.5 = 0.0065 a frame (times the
+        // pan law's 0.71).
+        let (hard, soft) = (largest_step(0.0), largest_step(0.3));
+        assert!(hard > 0.2, "{hard}");
+        assert!(soft < 0.01, "{soft}");
     }
 
     #[test]

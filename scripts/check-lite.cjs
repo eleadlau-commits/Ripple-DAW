@@ -339,6 +339,63 @@ const shot = process.argv[3];
       await page.click(`#devices .device.${cls} .dev-remove`);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].chain.includes(k), key);
     }
+    // The new inserts: Glue Compressor, Limiter, EQ Eight, Redux (and the Saturator at 4x with
+    // its fold curve): each is added from "+", its card shows, and set hard it changes the level
+    // of what plays through it; then it comes out again.
+    const levelOf = async () => {
+      await page.keyboard.press('Home');
+      await page.keyboard.press('Space');
+      const m = await page.evaluate(async () => {
+        await new Promise((r) => setTimeout(r, 150));
+        let top = 0;
+        const t0 = performance.now();
+        while (performance.now() - t0 < 700) { top = Math.max(top, ripple.engine.status.peaks[0] || 0); await new Promise((r) => setTimeout(r, 15)); }
+        return top;
+      });
+      await page.keyboard.press('Space');
+      return m;
+    };
+    const plain = await levelOf();
+    assert.ok(plain > 0.02, `track 1 plays: ${plain}`);
+    const hard = {
+      glue: { threshold: -40, ratio: 10, attack: 0.01, range: -70 },
+      limiter: { ceiling: -18 },
+      eq8: { bands: [{ type: 'lowCut48', freq: 3000, on: true }] },
+      redux: { bits: 1, rate: 2000 },
+      saturator: { curve: 'fold', oversample: 4, drive: 20, output: -12 },
+    };
+    for (const [key, cls] of [['glue', 'glue'], ['limiter', 'limiter'], ['eq8', 'eq8'], ['redux', 'redux'], ['saturator', 'saturator']]) {
+      await page.click('#devices .add-device-btn');
+      await page.click(`#devices .add-device-menu [data-add="${key}"]`);
+      await page.waitForSelector(`#devices .device.${cls}`);
+      assert.ok(await page.evaluate((k) => ripple.song.tracks()[0][k].on && ripple.song.tracks()[0].chain.at(-1) === k, key), `${key} on, last`);
+      await page.evaluate(async ([k, x]) => {
+        const L = await import('/core/lite.js');
+        const t = ripple.song.tracks()[0];
+        const v = k === 'eq8' ? { bands: L.eq8Of({ bands: x.bands }).bands } : x;
+        await ripple.song.change(k, (w, r) => L.setTrack(w, r, t.lane, { [k]: v }));
+      }, [key, hard[key]]);
+      const level = await levelOf();
+      const change = 20 * Math.log10(level / plain);
+      // (Redux at one bit rounds the kick's peak up to full scale: a smaller step.)
+      assert.ok(Math.abs(change) > (key === 'redux' ? 1 : 3), `${key} changes the level: ${plain} → ${level}`);
+      if (shot && key === 'eq8') await page.screenshot({ path: shot.replace(/\.png$/, '-eq8.png') });
+      await page.click(`#devices .device.${cls} .dev-remove`);
+      await page.waitForFunction((k) => !ripple.song.tracks()[0].chain.includes(k), key);
+    }
+    // EQ Eight's dots drag: a bell's gain follows the mouse.
+    await page.click('#devices .add-device-btn');
+    await page.click('#devices .add-device-menu [data-add="eq8"]');
+    await page.waitForSelector('#devices .device.eq8 canvas.eq8-curve');
+    const eqc = await page.locator('#devices .device.eq8 canvas.eq8-curve').boundingBox();
+    const band = await page.evaluate(async () => { const L = await import('/core/lite.js'); const b = ripple.song.tracks()[0].eq8.bands[4]; return { x: Math.log10(b.freq / 20) / 3 }; });
+    await page.mouse.move(eqc.x + band.x * eqc.width, eqc.y + eqc.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(eqc.x + band.x * eqc.width, eqc.y + eqc.height * 0.2, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForFunction(() => ripple.song.tracks()[0].eq8.bands.some((b) => b.gain > 3), null, { timeout: 3000 });
+    await page.click('#devices .device.eq8 .dev-remove');
+    await page.waitForFunction(() => !ripple.song.tracks()[0].chain.includes('eq8'));
     assert.deepEqual(errors, [], 'no errors from the new devices');
     await page.keyboard.press('Shift+Tab');
     assert.ok(await page.evaluate(() => document.body.classList.contains('no-devices')), 'Shift+Tab hides');
@@ -601,6 +658,94 @@ const shot = process.argv[3];
     await page.waitForFunction(() => !ripple.song.tracks()[5].drums.pads[0].media);
     await page.keyboard.press('Control+z');
     await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+
+    // Wavetable: track 6 picks it; held notes sound; dragging the table's picture moves the
+    // position (the engine gets it); another table and a Ladder filter; undo walks it back.
+    await page.click('#devices .inst-choice[data-kind="wavetable"]');
+    await page.waitForSelector('#devices .device.wavetable canvas.wt-table[data-osc="0"]', { timeout: 5000 });
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[5].instrumentKind), 'wavetable');
+    await page.waitForFunction(() => ripple.engine.wavetables?.get(5)?.floats, null, { timeout: 5000 });
+    await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0.9); });
+    await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+    const table = await page.locator('#devices canvas.wt-table[data-osc="0"]').boundingBox();
+    await page.mouse.move(table.x + table.width / 2, table.y + table.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(table.x + table.width / 2, table.y + table.height / 2 - 60, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForFunction(() => ripple.song.tracks()[5].wavetable.osc[0].position > 0.3);
+    await page.waitForFunction(() => JSON.parse(ripple.engine.wavetables.get(5).floats)[1] > 0.3, null, { timeout: 5000 });
+    await page.click('#devices .device.wavetable [data-table="0"]');
+    await page.waitForFunction(() => ripple.song.tracks()[5].wavetable.osc[0].table === 'pwm');
+    await page.click('#devices .device.wavetable [data-choice="filter.0.type"]');
+    await page.waitForFunction(() => ripple.song.tracks()[5].wavetable.filter[0].type === 'highpass');
+    await page.selectOption('#devices .device.wavetable select[data-mod="mods.0.source"]', 'lfo1');
+    await page.selectOption('#devices .device.wavetable select[data-mod="mods.0.dest"]', 'posA');
+    await page.waitForFunction(() => ripple.song.tracks()[5].wavetable.mods[0].dest === 'posA');
+    await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
+    await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.01, null, { timeout: 5000 });
+    if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-wavetable.png') });
+    await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
+    for (let i = 0; i < 6; i++) await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+
+    // Sampler zones: three samples dropped together map a key each from the root (C3) and each
+    // key plays its own; a key outside them is silent. Then a loop's transients slice it into
+    // zones, and Slice to Drum Rack puts the slices on the pads.
+    await page.click('#devices .inst-choice[data-kind="sampler"]');
+    await page.waitForSelector('#devices .device.sampler .smp-left', { timeout: 5000 });
+    await page.evaluate(() => {
+      const wav = (n, fill) => {
+        const buf = new ArrayBuffer(44 + 2 * n), v = new DataView(buf);
+        const str = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+        str(0, 'RIFF'); v.setUint32(4, 36 + 2 * n, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+        v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 48000, true); v.setUint32(28, 96000, true);
+        v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, 2 * n, true);
+        for (let i = 0; i < n; i++) v.setInt16(44 + 2 * i, Math.round(fill(i) * 30000), true);
+        return buf;
+      };
+      window.__wav = wav;
+      const dt = new DataTransfer();
+      [220, 330, 440].forEach((f, k) => dt.items.add(new File([wav(24000, (i) => Math.sin((i * 2 * Math.PI * f) / 48000) * 0.8)], `Tone ${k + 1}.wav`, { type: 'audio/wav' })));
+      document.querySelector('#devices .device.sampler .smp-left').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForFunction(() => ripple.song.tracks()[5].sampler.zones.length === 3, null, { timeout: 10000 });
+    assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[5].sampler.zones.map((z) => [z.lo, z.hi, z.root, z.name])), [[60, 60, 60, 'Tone 1'], [61, 61, 61, 'Tone 2'], [62, 62, 62, 'Tone 3']]);
+    await page.waitForFunction(() => [0, 1, 2].every((i) => ripple.engine.sampled?.get(`zone5:${i}`)?.sample >= 0), null, { timeout: 10000 });
+    await page.waitForSelector('#devices .zone-bar .zone[data-zone="2"]');
+    for (const key of [60, 61, 62]) {
+      await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
+      await page.evaluate((k) => ripple.engine.audition(5, k, 0.9), key);
+      await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.05, null, { timeout: 5000 });
+      await page.evaluate((k) => ripple.engine.audition(5, k, 0), key);
+    }
+    await page.waitForTimeout(700);
+    await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 70, 0.9); });
+    await page.waitForTimeout(300);
+    assert.ok(await page.evaluate(() => ripple.engine.status.peaks[5] < 0.005), 'a key with no zone is silent');
+    await page.evaluate(() => ripple.engine.audition(5, 70, 0));
+    if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-zones.png') });
+    // A loop of four hits, half a second apart, sliced by its transients.
+    await page.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([window.__wav(96000, (i) => { const j = i % 24000; return Math.sin((j * 2 * Math.PI * 180) / 48000) * Math.exp(-j / 1500); })], 'Loop.wav', { type: 'audio/wav' }));
+      document.querySelector('#devices .device.sampler .smp-left').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForFunction(() => ripple.song.tracks()[5].sampler.name === 'Loop', null, { timeout: 10000 });
+    await page.waitForSelector('#devices .zone-tools select[data-slice]:not([disabled])');
+    await page.selectOption('#devices .zone-tools select[data-slice]', 'transients');
+    await page.waitForFunction(() => ripple.song.tracks()[5].sampler.zones.length >= 3 && ripple.song.tracks()[5].sampler.zones[0].name.startsWith('Loop'), null, { timeout: 10000 });
+    const slices = await page.evaluate(() => ripple.song.tracks()[5].sampler.zones.map((z) => [z.lo, Math.round(z.start * 4 * 100) / 100]));
+    assert.deepEqual(slices.map((s) => s[0]), slices.map((_, i) => 36 + i), 'a key each from C1');
+    assert.ok(slices.length === 4 && slices.every((s, i) => Math.abs(s[1] - i) < 0.05), `sliced at the hits: ${JSON.stringify(slices)}`);
+    await page.click('#devices .zone-tools [data-zone-rack]');
+    await page.waitForFunction(() => ripple.song.tracks()[5].instrumentKind === 'drums');
+    assert.deepEqual(await page.evaluate(() => ripple.song.tracks()[5].drums.pads.slice(0, 5).map((p) => !!p.media)), [true, true, true, true, false]);
+    await page.waitForFunction(() => ripple.engine.sampled?.get('pad5:3')?.sample >= 0, null, { timeout: 5000 });
+    await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 38, 0.9); });
+    await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.05, null, { timeout: 5000 });
+    await page.evaluate(() => ripple.engine.audition(5, 38, 0));
+    for (let i = 0; i < 5; i++) await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => !ripple.song.tracks()[5].instrument, null, { timeout: 5000 });
 
     // Warp: a selected recording follows the tempo, stretched in the worker; the Clip device shows.
     const warpId = await page.evaluate(() => { const c = ripple.song.audioClips()[0]; ripple.ui.sel = new Set([c.id]); return c.id; });

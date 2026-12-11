@@ -197,6 +197,17 @@ assert.equal(t.dropped, 0);
     for (const x of o[0][0]) { assert.ok(Number.isFinite(x)); peak = Math.max(peak, Math.abs(x)); }
   }
   assert.ok(peak > 0.1, `all six devices keep it sounding: ${peak}`);
+  // All sixteen devices in a chain (it packs into two numbers): Redux, last, still runs. One
+  // bit rounds the constant 0.5 up to 1.
+  const off = Object.fromEntries(L.EFFECT_KEYS.map((k) => [k, { ...L.DEVICE_SETTINGS[k](null), on: false }]));
+  const level = () => { for (let i = 0; i < 10; i++) q.process([], o); return o[0][0][127]; };
+  const keys = L.DEVICES.map((d) => d.key).filter((k) => k !== 'redux');
+  q.port.onmessage({ data: { type: 'fx', track: 0, effects: effectsOf(off), chain: [...keys, 'redux'] } });
+  const plain = level();
+  q.port.onmessage({ data: { type: 'fx', track: 0, effects: effectsOf({ redux: { ...L.reduxOf(null), on: true, bits: 1, rate: 48000 } }) } });
+  const crushed = level();
+  assert.equal(keys.length + 1, 16);
+  assert.ok(Math.abs(crushed / plain - 2) < 1e-3, `the 16th device ran: ${plain} → ${crushed}`);
 }
 
 // A tempo map: the metronome clicks where it says (120 bpm for a bar, then 60).

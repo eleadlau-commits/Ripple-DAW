@@ -23,6 +23,7 @@ pub mod devices;
 mod dsp;
 pub mod effects;
 pub mod fx;
+pub mod inserts;
 pub mod master;
 pub mod midifx;
 pub mod session;
@@ -35,6 +36,7 @@ pub mod stretch;
 pub mod synth;
 pub mod taps;
 pub use taps::Taps;
+pub mod wavetable;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -348,6 +350,8 @@ enum Garbage {
     Shape(Arc<ClipShape>),
     #[allow(dead_code)]
     Taps(Box<Taps>),
+    #[allow(dead_code)]
+    Wavetable(Arc<wavetable::Wavetable>),
 }
 
 /// What a [`NoteEvent`] is: a note, or a MIDI controller moving.
@@ -943,6 +947,30 @@ pub enum Command {
         track: usize,
         settings: sampler::SamplerSettings,
     },
+    /// One of the Sampler's key/velocity zones (`zone` 0..[`sampler::ZONES`]).
+    SetSamplerZone {
+        track: usize,
+        zone: usize,
+        settings: sampler::ZoneSettings,
+    },
+    /// One Sampler zone's sample, or none. The one it held goes back to the controller.
+    SetSamplerZoneSample {
+        track: usize,
+        zone: usize,
+        sample: Option<Arc<Sample>>,
+    },
+    /// The Wavetable synth's settings (an instrument track playing [`sampler::Kind::Wavetable`]).
+    SetWavetable {
+        track: usize,
+        settings: wavetable::WavetableSettings,
+    },
+    /// One of the Wavetable synth's oscillators' tables (`osc` 0 or 1), made on the control
+    /// side, or none. The one it held goes back to the controller.
+    SetWavetableTable {
+        track: usize,
+        osc: usize,
+        table: Option<Arc<wavetable::Wavetable>>,
+    },
     /// The Sampler's sample, or none. The one it held goes back to the controller.
     SetSamplerSample {
         track: usize,
@@ -1005,6 +1033,8 @@ pub struct Config {
     pub max_latency: usize,
     /// How many return tracks there are (up to [`RETURNS`]); each keeps its reverb and delay.
     pub returns: usize,
+    /// Voices of each track's Wavetable synth.
+    pub voices: usize,
 }
 
 impl Default for Config {
@@ -1017,6 +1047,7 @@ impl Default for Config {
             record_buffer: 8 * 2 * SAMPLE_RATE as usize,
             max_latency: 0,
             returns: RETURNS,
+            voices: 16,
         }
     }
 }
@@ -1347,6 +1378,9 @@ impl Controller {
         })
     }
 
+    // A refused command comes back whole (no allocation on either side), so the error is as
+    // big as the largest command (the Wavetable's settings).
+    #[allow(clippy::result_large_err)]
     pub fn send(&mut self, command: Command) -> Result<(), QueueFull> {
         let command = match self.place_returns(command) {
             Command::AddClip { track, clip } => Command::AddClip {
@@ -1461,6 +1495,10 @@ impl Controller {
             | C::NoteOff { track, .. }
             | C::SetInstrumentKind { track, .. }
             | C::SetSampler { track, .. }
+            | C::SetWavetable { track, .. }
+            | C::SetSamplerZone { track, .. }
+            | C::SetSamplerZoneSample { track, .. }
+            | C::SetWavetableTable { track, .. }
             | C::SetSamplerSample { track, .. }
             | C::SetDrumPad { track, .. }
             | C::SetDrumPadSample { track, .. }
@@ -1576,7 +1614,7 @@ struct Track {
     fx_tail: u64,
     /// Which of those devices are on ([`params::DeviceSettings::effects_on`]): the rest are
     /// skipped without touching their (cold) state.
-    fx_on: u8,
+    fx_on: u16,
     sends: [f32; RETURNS],
     /// The send gains in use at the end of the last block.
     send_current: [f32; RETURNS],
@@ -1604,6 +1642,7 @@ struct Track {
     kind: sampler::Kind,
     sampler: Box<sampler::Sampler>,
     drums: Box<sampler::DrumRack>,
+    wavetable: Box<wavetable::WavetableSynth>,
     /// A plug-in playing the notes in place of the synth.
     player: Option<Box<dyn Plugin>>,
     inserts: [Option<Box<dyn Plugin>>; INSERTS],
@@ -1683,7 +1722,7 @@ impl Track {
                 devices::Device::Utility => self.utility.process(sl, sr),
                 d => {
                     let bit = (*d as u8).wrapping_sub(devices::Device::Reverb as u8);
-                    if self.fx_on & (1 << bit.min(7)) == 0 {
+                    if self.fx_on & (1 << bit.min(15)) == 0 {
                         continue;
                     }
                     let clock = effects::Clock {
@@ -1718,7 +1757,17 @@ impl Track {
         } else {
             0
         };
-        instrument.saturating_add(inserts)
+        // The built-in devices that look ahead or oversample.
+        let mut own = 0;
+        if self.chain.has(devices::Device::Limiter) {
+            own += self.fx.limiter.latency();
+        }
+        if self.chain.has(devices::Device::Saturator) {
+            own += self.saturator.latency();
+        }
+        instrument
+            .saturating_add(inserts)
+            .saturating_add(own as u32)
     }
 
     /// Device automation: the set values with the automated ones in their place (a device is
@@ -1802,6 +1851,18 @@ impl Track {
         if d.midi != self.applied.midi {
             self.midifx.set(&d.midi);
         }
+        if d.glue != self.applied.glue {
+            self.fx.glue.set(&d.glue);
+        }
+        if d.limiter != self.applied.limiter {
+            self.fx.limiter.set(&d.limiter);
+        }
+        if d.eq8 != self.applied.eq8 {
+            self.fx.eq8.set(&d.eq8);
+        }
+        if d.redux != self.applied.redux {
+            self.fx.redux.set(&d.redux);
+        }
         self.fx_on = d.effects_on();
         *self.applied = *d;
     }
@@ -1812,6 +1873,7 @@ impl Track {
             sampler::Kind::Synth => self.synth.active(),
             sampler::Kind::Sampler => self.sampler.active(),
             sampler::Kind::Drums => self.drums.active(),
+            sampler::Kind::Wavetable => self.wavetable.active(),
         }
     }
 
@@ -1824,6 +1886,8 @@ impl Track {
             (sampler::Kind::Sampler, false) => self.sampler.note_off(pitch),
             (sampler::Kind::Drums, true) => self.drums.note_on(pitch, velocity),
             (sampler::Kind::Drums, false) => self.drums.note_off(pitch),
+            (sampler::Kind::Wavetable, true) => self.wavetable.note_on(pitch, velocity),
+            (sampler::Kind::Wavetable, false) => self.wavetable.note_off(pitch),
         }
     }
 
@@ -1833,6 +1897,7 @@ impl Track {
             sampler::Kind::Synth => self.synth.control(kind, number, value),
             sampler::Kind::Sampler => self.sampler.control(kind, number, value),
             sampler::Kind::Drums => {}
+            sampler::Kind::Wavetable => self.wavetable.control(kind, number, value),
         }
     }
 
@@ -1849,6 +1914,7 @@ impl Track {
     fn builtin_reset_controls(&mut self) {
         self.synth.reset_controls();
         self.sampler.reset_controls();
+        self.wavetable.reset_controls();
     }
 
     fn builtin_release_all(&mut self) {
@@ -1856,6 +1922,7 @@ impl Track {
             sampler::Kind::Synth => self.synth.release_all(),
             sampler::Kind::Sampler => self.sampler.release_all(),
             sampler::Kind::Drums => self.drums.release_all(),
+            sampler::Kind::Wavetable => self.wavetable.release_all(),
         }
     }
 
@@ -1865,6 +1932,7 @@ impl Track {
             sampler::Kind::Synth => self.synth.process(left, right),
             sampler::Kind::Sampler => self.sampler.process(left, right),
             sampler::Kind::Drums => self.drums.process(left, right),
+            sampler::Kind::Wavetable => self.wavetable.process(left, right),
         }
     }
 
@@ -2010,10 +2078,13 @@ pub fn new(config: Config) -> (Engine, Controller) {
     let (ret_tx, ret_rx) =
         rtrb::RingBuffer::new(2 * config.tracks * config.clips_per_track + config.queue);
     let config = Config {
+        voices: 16,
         returns: config.returns.min(RETURNS),
         ..config
     };
     let all = config.tracks + config.returns;
+    // Every track's Wavetable synth starts on the same built-in table.
+    let basic_table = wavetable::Wavetable::shared(0);
     let status = Arc::new(Status::new(config.tracks, config.returns));
     let (chunk_tx, chunk_rx) =
         rtrb::RingBuffer::new(config.record_buffer / config.max_block.max(1) + config.tracks * 4);
@@ -2057,10 +2128,16 @@ pub fn new(config: Config) -> (Engine, Controller) {
                 .expect("a valid chain"),
                 None => devices::Chain::default(),
             },
-            fx: Box::new(match i.checked_sub(config.tracks) {
-                // A return's reverb and delay are all wet, and have their buffers from the start.
-                Some(_) => effects::Effects::send(),
-                None => effects::Effects::default(),
+            fx: Box::new({
+                let mut fx = match i.checked_sub(config.tracks) {
+                    // A return's reverb and delay are all wet, and have their buffers from the
+                    // start.
+                    Some(_) => effects::Effects::send(),
+                    None => effects::Effects::default(),
+                };
+                // The Limiter looks ahead only where its latency can be compensated.
+                fx.limiter.lookahead = config.max_latency >= master::LOOKAHEAD;
+                fx
             }),
             fx_tail: 0,
             fx_on: settings(i).effects_on(),
@@ -2082,6 +2159,10 @@ pub fn new(config: Config) -> (Engine, Controller) {
             kind: sampler::Kind::Synth,
             sampler: Box::default(),
             drums: Box::default(),
+            wavetable: Box::new(wavetable::WavetableSynth::with_tables(
+                config.voices,
+                [basic_table.clone(), basic_table.clone()],
+            )),
             player: None,
             inserts: Default::default(),
             live: Vec::with_capacity(LIVE),
@@ -2646,7 +2727,9 @@ impl Engine {
                         Some(t) => {
                             t.base.saturator = saturator;
                             t.applied.saturator = saturator;
+                            let late = t.saturator.latency();
                             t.saturator.set(&saturator);
+                            self.pdc_dirty |= late != t.saturator.latency();
                             t.devices_dirty |= t.device_autos > 0;
                         }
                         None => self.refuse(),
@@ -2698,6 +2781,24 @@ impl Engine {
                             E::Multiband(s) => {
                                 (b.multiband, a.multiband) = (s, s);
                                 fx.multiband.set(&s);
+                            }
+                            E::Glue(s) => {
+                                (b.glue, a.glue) = (s, s);
+                                fx.glue.set(&s);
+                            }
+                            E::Limiter(s) => {
+                                // Looking ahead makes it late: compensate again.
+                                self.pdc_dirty |= fx.limiter.lookahead && s.on != a.limiter.on;
+                                (b.limiter, a.limiter) = (s, s);
+                                fx.limiter.set(&s);
+                            }
+                            E::Eq8(s) => {
+                                (b.eq8, a.eq8) = (s, s);
+                                fx.eq8.set(&s);
+                            }
+                            E::Redux(s) => {
+                                (b.redux, a.redux) = (s, s);
+                                fx.redux.set(&s);
                             }
                         }
                         t.fx_on = t.applied.effects_on();
@@ -3020,6 +3121,57 @@ impl Engine {
                     Some(t) => t.sampler.set(&settings),
                     None => self.refuse(),
                 },
+                Command::SetSamplerZone {
+                    track,
+                    zone,
+                    settings,
+                } => {
+                    let ok = self
+                        .tracks
+                        .get_mut(track)
+                        .is_some_and(|t| t.sampler.set_zone(zone, &settings));
+                    if !ok {
+                        self.refuse();
+                    }
+                }
+                Command::SetSamplerZoneSample {
+                    track,
+                    zone,
+                    sample,
+                } => {
+                    let old = match self.tracks.get_mut(track) {
+                        Some(t) => match t.sampler.set_zone_sample(zone, sample) {
+                            Ok(old) => old,
+                            Err(back) => {
+                                self.refuse();
+                                back
+                            }
+                        },
+                        None => {
+                            self.refuse();
+                            sample
+                        }
+                    };
+                    if let Some(old) = old {
+                        self.give_back(old);
+                    }
+                }
+                Command::SetWavetable { track, settings } => match self.tracks.get_mut(track) {
+                    Some(t) => t.wavetable.set(&settings),
+                    None => self.refuse(),
+                },
+                Command::SetWavetableTable { track, osc, table } => {
+                    let old = match self.tracks.get_mut(track) {
+                        Some(t) if osc < 2 => t.wavetable.set_table(osc, table),
+                        _ => {
+                            self.refuse();
+                            table
+                        }
+                    };
+                    if let Some(old) = old {
+                        self.discard(Garbage::Wavetable(old));
+                    }
+                }
                 Command::SetSamplerSample { track, sample } => {
                     let old = match self.tracks.get_mut(track) {
                         Some(t) => t.sampler.set_sample(sample),

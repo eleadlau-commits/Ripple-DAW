@@ -9,6 +9,7 @@ import { eqDb, freqAt, xOfFreq, filterDb, lfoAt, bandsAt } from './eqcurve.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 import { midiFxCards } from './midifx-ui.js';
+import { builtinFrame, userFrame, framesIn, BUILTIN_FRAMES } from './wavetables.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -326,6 +327,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (t.instrument && !t.plugins.some((p) => p.slot === -1)) {
       if (t.instrumentKind === 'sampler') out.push(samplerDevice(t));
       else if (t.instrumentKind === 'drums') out.push(drumDevice(t));
+      else if (t.instrumentKind === 'wavetable') out.push(wavetableDevice(t));
       else out.push(synthDevice(t));
     }
 
@@ -537,11 +539,20 @@ export function createDevices({ root, song, engine, change, ui }) {
     const curve = h('label', 'param');
     curve.append(h('small', null, 'Curve'));
     const cb = h('button', 'wave', x.curve);
-    cb.title = 'Curve: warm (smooth, analogue), soft (gentle, then flat), hard (clipping). Click for the next';
+    cb.title = 'Curve: warm (smooth, analogue), soft (gentle, then flat), hard (clipping), tape (soft knee, keeps rising), fold (folds back past full level). Click for the next';
+    cb.dataset.choice = 'curve';
     cb.onclick = (e) => { e.stopPropagation(); commit('Saturator curve', 'curve', L.CURVES[(L.CURVES.indexOf(x.curve) + 1) % L.CURVES.length]); };
     curve.append(cb);
+    const hq = h('label', 'param');
+    hq.append(h('small', null, 'Quality'));
+    const ob = h('button', 'wave', `${x.oversample}x`);
+    ob.dataset.choice = 'oversample';
+    ob.title = 'Oversampling: 1x (anti-aliased), 2x or 4x the rate (cleaner highs when driven hard; a little latency, compensated). Click for the next';
+    ob.onclick = (e) => { e.stopPropagation(); commit('Saturator quality', 'oversample', L.OVERSAMPLE[(L.OVERSAMPLE.indexOf(x.oversample) + 1) % L.OVERSAMPLE.length]); };
+    hq.append(ob);
     row.append(
       curve,
+      hq,
       sp('Drive', 'drive', { min: 0, max: 36, step: 0.1, reset: 6, show: db }),
       sp('Tone', 'tone', { min: -12, max: 12, step: 0.1, reset: 0, show: db }),
       sp('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
@@ -551,12 +562,15 @@ export function createDevices({ root, song, engine, change, ui }) {
     body.append(canvas, row);
     d.append(body);
     // The curve at this drive, levelled as the engine levels it (a -12 dB peak stays put).
-    const shape = { warm: Math.tanh, soft: (v) => (Math.abs(v) >= 1 ? Math.sign(v) : 1.5 * (v - v ** 3 / 3)), hard: (v) => Math.max(-1, Math.min(1, v)) };
+    const shape = {
+      warm: Math.tanh, soft: (v) => (Math.abs(v) >= 1 ? Math.sign(v) : 1.5 * (v - v ** 3 / 3)), hard: (v) => Math.max(-1, Math.min(1, v)),
+      tape: (v) => (2 / Math.PI) * Math.atan((v * Math.PI) / 2), fold: (v) => Math.sin((v * Math.PI) / 2),
+    };
     const draw = (s) => {
       const g = canvas.getContext('2d');
       const W = canvas.width, H = canvas.height;
       const f = shape[s.curve] || Math.tanh, drive = 10 ** (s.drive / 20);
-      const makeup = 0.25 / Math.max(1e-6, Math.abs(f(0.25 * drive)));
+      const makeup = 0.25 / Math.max(0.0625, Math.abs(f(0.25 * drive)));
       g.clearRect(0, 0, W, H);
       g.strokeStyle = '#22262f';
       g.lineWidth = 1;
@@ -606,6 +620,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       flag('Mono', 'mono', 'Sum to mono'),
       flag('Ø L', 'invertLeft', 'Flip the left channel’s phase'),
       flag('Ø R', 'invertRight', 'Flip the right channel’s phase'),
+      flag('DC', 'dc', 'Take out DC (a 5 Hz high-pass)'),
     );
     row.append(
       up('Gain', 'gain', { min: -36, max: 36, step: 0.1, reset: 0, show: db }),
@@ -875,7 +890,161 @@ export function createDevices({ root, song, engine, change, ui }) {
       draw(x);
       return d;
     },
+    glue(x, live, commit) {
+      const d = device('Glue Compressor', 'glue', x.on, () => commit('Glue Compressor on/off', 'on', !x.on));
+      const { num, choice, flag } = fxKit(x, live, commit, 'Glue Compressor');
+      const row = h('div', 'params');
+      const flags = h('div', 'dev-buttons');
+      flags.append(flag('Soft clip', 'clip', 'Round off what would go over 0 dBFS'));
+      row.append(
+        num('Threshold', 'threshold', { min: -40, max: 0, step: 0.1, reset: -12, show: db }),
+        choice('Ratio', 'ratio', L.GLUE_RATIOS, { 2: '2:1', 4: '4:1', 10: '10:1' }, 'The ratio: 2, 4 or 10 to 1'),
+        num('Attack', 'attack', { min: 0.01, max: 30, step: 0.03, reset: 3, show: ms, log: true }),
+        num('Release', 'release', { min: 0, max: 1200, step: 2, reset: 0, show: (v) => (v <= 0 ? 'Auto' : ms(v)) }),
+        num('Makeup', 'makeup', { min: 0, max: 24, step: 0.1, reset: 0, show: db }),
+        num('Range', 'range', { min: -70, max: 0, step: 0.2, reset: -40, show: db }),
+        num('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
+        flags,
+      );
+      d.append(row);
+      return d;
+    },
+    limiter(x, live, commit) {
+      const d = device('Limiter', 'limiter', x.on, () => commit('Limiter on/off', 'on', !x.on));
+      const { num } = fxKit(x, live, commit, 'Limiter');
+      const row = h('div', 'params');
+      row.append(
+        num('Gain', 'gain', { min: 0, max: 24, step: 0.1, reset: 0, show: db }),
+        num('Ceiling', 'ceiling', { min: -24, max: 0, step: 0.1, reset: -0.3, show: db }),
+        num('Release', 'release', { min: 1, max: 1000, step: 0.03, reset: 100, show: ms, log: true }),
+      );
+      d.append(row, h('small', 'dev-note', 'Brickwall; looks ahead 1.3 ms in the desktop app'));
+      return d;
+    },
+    eq8(x, live, commit, t) {
+      const d = device('EQ Eight', 'eq8', x.on, () => commit('EQ Eight on/off', 'on', !x.on));
+      const sel = Math.min(eq8Sel.get(t?.lane) ?? 1, L.EQ8_BANDS - 1);
+      const canvas = scope('eq8-curve', 260, 96);
+      canvas.title = 'The EQ’s curve over the song’s output spectrum (while it plays). Drag a band’s dot: left/right is its frequency, up/down its gain';
+      const colors = ['#ff6b6b', '#ffb547', '#f5e663', '#5ee3a1', '#46d1e0', '#7d8cff', '#b77dff', '#ff7ac6'];
+      const Y = 15;
+      let spec = null, shown = x;
+      const draw = (s = shown) => {
+        shown = s;
+        const g = canvas.getContext('2d');
+        const W = canvas.width, H = canvas.height;
+        grid(g, W, H);
+        const y = (v) => H / 2 - (v / Y) * (H / 2 - 4);
+        if (spec) {
+          // The output spectrum, -90..0 dB, faint behind the curve.
+          g.beginPath();
+          g.moveTo(0, H);
+          for (let i = 0; i < spec.length; i++) g.lineTo(((i + 0.5) / spec.length) * W, H - (Math.max(0, spec[i] + 90) / 90) * H);
+          g.lineTo(W, H);
+          g.closePath();
+          g.fillStyle = 'rgba(70, 209, 224, 0.12)';
+          g.fill();
+        }
+        line(g, W, (fx) => Math.max(-Y, Math.min(Y, L.eq8Db(s, freqAt(fx)))), y, s.on ? '#e8eaf0' : '#5b6070');
+        s.bands.forEach((b, i) => {
+          if (!b.on) return;
+          const px = xOfFreq(b.freq) * W, py = y(Math.max(-Y, Math.min(Y, /Cut|notch/.test(b.type) ? 0 : b.gain)));
+          g.fillStyle = colors[i];
+          g.beginPath();
+          g.arc(px, py, (i === sel ? 5 : 3.5) * devicePixelRatio, 0, 2 * Math.PI);
+          g.fill();
+        });
+      };
+      eq8Spec = { canvas, spectrum: (b) => { spec = b; draw(); } };
+      const set = (i, k, v) => x.bands.map((b, j) => (j === i ? { ...b, [k]: v } : b));
+      // Drag a dot: its band's frequency and gain.
+      canvas.onpointerdown = (e) => {
+        e.stopPropagation();
+        const r = canvas.getBoundingClientRect();
+        const at = (ev) => [Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)), (ev.clientY - r.top) / r.height];
+        const [fx0, fy0] = at(e);
+        let best = -1, bestD = 1e9;
+        x.bands.forEach((b, i) => {
+          if (!b.on) return;
+          const dx = xOfFreq(b.freq) - fx0, dy = 0.5 - (/Cut|notch/.test(b.type) ? 0 : b.gain) / Y / 2 - fy0;
+          const dd = dx * dx + dy * dy;
+          if (dd < bestD) { bestD = dd; best = i; }
+        });
+        if (best < 0) return;
+        eq8Sel.set(t?.lane, best);
+        let bands = x.bands;
+        canvas.setPointerCapture(e.pointerId);
+        canvas.onpointermove = (ev) => {
+          const [fx, fy] = at(ev);
+          const b = x.bands[best];
+          const gain = /Cut|notch/.test(b.type) ? b.gain : Math.round(Math.max(-15, Math.min(15, (0.5 - fy) * 2 * Y)) * 10) / 10;
+          bands = x.bands.map((q, j) => (j === best ? { ...q, freq: Math.round(freqAt(fx)), gain } : q));
+          live('bands', bands);
+          draw({ ...x, bands });
+        };
+        canvas.onpointerup = () => {
+          canvas.onpointermove = canvas.onpointerup = null;
+          if (bands !== x.bands) commit('EQ Eight', 'bands', bands);
+          else render();
+        };
+      };
+      // The bands: a button each (on/off with a click, chosen with a click on the dot).
+      const tabs = h('div', 'eq8-bands');
+      x.bands.forEach((b, i) => {
+        const btn = h('button', `eq8-band${b.on ? ' on' : ''}${i === sel ? ' sel' : ''}`, String(i + 1));
+        btn.dataset.band = i;
+        btn.style.setProperty('--c', colors[i]);
+        btn.title = `Band ${i + 1}: click to show it, again to switch it ${b.on ? 'off' : 'on'}`;
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          if (i !== sel) { eq8Sel.set(t?.lane, i); render(); } else commit('EQ Eight band', 'bands', set(i, 'on', !b.on));
+        };
+        tabs.append(btn);
+      });
+      const b = x.bands[sel];
+      const bp = (label, k, o) => param(label, {
+        get: () => b[k], set: (v) => { const bands = set(sel, k, v); live('bands', bands); draw({ ...x, bands }); },
+        commit: (v) => commit('EQ Eight', 'bands', set(sel, k, v)), ...o,
+      });
+      const type = h('label', 'param');
+      type.append(h('small', null, 'Type'));
+      const tb = h('button', 'wave', EQ8_NAMES[b.type]);
+      tb.dataset.choice = 'eq8type';
+      tb.title = 'The band’s shape: low cut 48 or 12 dB/oct, low shelf, bell, notch, high shelf, high cut 12 or 48. Click for the next';
+      tb.onclick = (e) => { e.stopPropagation(); commit('EQ Eight band', 'bands', set(sel, 'type', L.EQ8_TYPES[(L.EQ8_TYPES.indexOf(b.type) + 1) % L.EQ8_TYPES.length])); };
+      type.append(tb);
+      const row = h('div', 'params');
+      row.append(
+        type,
+        bp('Freq', 'freq', { min: 10, max: 22000, step: 0.02, reset: 1000, show: hz, log: true }),
+        bp('Gain', 'gain', { min: -15, max: 15, step: 0.1, reset: 0, show: db }),
+        bp('Q', 'q', { min: 0.1, max: 18, step: 0.03, reset: 0.71, show: (v) => v.toFixed(2), log: true }),
+        param('Output', { get: () => x.output, set: (v) => { live('output', v); draw({ ...x, output: v }); }, commit: (v) => commit('EQ Eight', 'output', v), min: -24, max: 24, step: 0.1, reset: 0, show: db, field: 'output' }),
+      );
+      const left = h('div', 'eq8-left');
+      left.append(canvas, tabs);
+      const body = h('div', 'plug-body');
+      body.append(left, row);
+      d.append(body);
+      draw(x);
+      return d;
+    },
+    redux(x, live, commit) {
+      const d = device('Redux', 'redux', x.on, () => commit('Redux on/off', 'on', !x.on));
+      const { num } = fxKit(x, live, commit, 'Redux');
+      const row = h('div', 'params');
+      row.append(
+        num('Bits', 'bits', { min: 1, max: 16, step: 0.02, reset: 8, show: (v) => `${v.toFixed(1)} bit` }),
+        num('Rate', 'rate', { min: 100, max: 48000, step: 0.02, reset: 8000, show: hz, log: true }),
+        num('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
+      );
+      d.append(row);
+      return d;
+    },
   };
+  const EQ8_NAMES = { lowCut48: 'Cut 48', lowCut12: 'Cut 12', lowShelf: 'Low shelf', bell: 'Bell', notch: 'Notch', highShelf: 'High shelf', highCut12: 'Hi cut 12', highCut48: 'Hi cut 48' };
+  const eq8Sel = new Map(); // lane → the band whose knobs show
+  let eq8Spec = null; // the EQ Eight card on show: its canvas, and where the spectrum goes
 
   // An EQ: its settings, a live preview and an undo step per change, and its curve in `color`.
   function eqDevice(e0, color, live, commit) {
@@ -990,6 +1159,221 @@ export function createDevices({ root, song, engine, change, ui }) {
     return d;
   }
 
+  // ---- The Wavetable synth (instrument tracks) ----
+
+  const WT_TABLE_NAMES = { basic: 'Basic', pwm: 'PWM', formant: 'Formant', harmonics: 'Harmonics', sync: 'Sync', fold: 'Fold', user: 'WAV' };
+  const WT_FILTER_NAMES = { off: 'Off', lowpass: 'Low 12', highpass: 'High 12', bandpass: 'Band', notch: 'Notch', ladder: 'Ladder 24' };
+  const WT_SHAPE_NAMES = { sine: 'Sine', triangle: 'Triangle', saw: 'Saw', square: 'Square', random: 'S&H' };
+  const MOD_SOURCE_NAMES = { none: '—', env2: 'Env 2', env3: 'Env 3', lfo1: 'LFO 1', lfo2: 'LFO 2', velocity: 'Velocity', key: 'Key', modwheel: 'Mod wheel', pressure: 'Pressure', random: 'Random' };
+  const MOD_DEST_NAMES = { none: '—', posA: 'A position', posB: 'B position', pitchA: 'A pitch', pitchB: 'B pitch', pitch: 'Pitch', cutoff1: 'Cutoff 1', cutoff2: 'Cutoff 2', res1: 'Res 1', res2: 'Res 2', levelA: 'A level', levelB: 'B level', volume: 'Volume', pan: 'Pan' };
+  const getPath = (o, path) => path.split('.').reduce((a, k) => a[k], o);
+  const setPath = (o, path, v) => {
+    const c = structuredClone(o);
+    const ks = path.split('.');
+    ks.slice(0, -1).reduce((a, k) => a[k], c)[ks.at(-1)] = v;
+    return c;
+  };
+
+  // A wavetable's frames, stacked back to front like Ableton's Wavetable display; the frame at
+  // the oscillator's position is drawn bright. `frame(pos)` gives a frame (128 points).
+  function drawTable(canvas, frame, frames, pos, on) {
+    const g = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height, dpr = devicePixelRatio;
+    g.clearRect(0, 0, W, H);
+    const rows = Math.min(frames, 16);
+    const depthX = W * 0.22, depthY = H * 0.42, w = W - depthX - 4 * dpr, amp = H * 0.2;
+    const path = (f, ox, oy) => {
+      g.beginPath();
+      f.forEach((v, i) => { const px = ox + (i / (f.length - 1)) * w, py = oy - v * amp; if (i === 0) g.moveTo(px, py); else g.lineTo(px, py); });
+    };
+    for (let r = rows - 1; r >= 0; r--) {
+      const p = rows === 1 ? 0 : r / (rows - 1);
+      const ox = 2 * dpr + p * depthX, oy = H - amp - 4 * dpr - p * depthY;
+      path(frame(p), ox, oy);
+      g.strokeStyle = `rgba(70, 209, 224, ${0.12 + 0.18 * (1 - p)})`;
+      g.lineWidth = dpr;
+      g.stroke();
+    }
+    const ox = 2 * dpr + pos * depthX, oy = H - amp - 4 * dpr - pos * depthY;
+    path(frame(pos), ox, oy);
+    g.strokeStyle = on ? '#ffb547' : '#5b6070';
+    g.lineWidth = 2 * dpr;
+    g.stroke();
+  }
+
+  const wtEnvTab = new Map(); // lane → the envelope shown
+  function wavetableDevice(t) {
+    const x = t.wavetable;
+    const ids = async (next) => Promise.all(next.osc.map(async (o) => (o.table === 'user' && o.media ? (await song.wavetableMedia(o.media))?.sample ?? null : null)));
+    const live = async (next) => engine.wavetable(t.lane, L.wavetableOf(next), await ids(next));
+    const commit = (label, next) => change(label, (w, r) => L.setTrack(w, r, t.lane, { wavetable: next }));
+    const redraws = [];
+    const kp = (label, path, o) => param(label, {
+      get: () => getPath(x, path),
+      set: (v) => { const next = setPath(x, path, v); live(next); for (const f of redraws) f(next); },
+      commit: (v) => commit('Wavetable', setPath(x, path, v)), ...o,
+    });
+    const cycle = (label, path, list, names, hint) => {
+      const box = h('label', 'param');
+      box.append(h('small', null, label));
+      const b = h('button', 'wave', names[getPath(x, path)] ?? getPath(x, path));
+      b.dataset.choice = path;
+      b.title = `${hint}. Click for the next`;
+      b.onclick = (e) => { e.stopPropagation(); commit(`Wavetable ${label.toLowerCase()}`, setPath(x, path, list[(list.indexOf(getPath(x, path)) + 1) % list.length])); };
+      box.append(b);
+      return box;
+    };
+    const section = (title, cls) => { const el = h('div', `wt-sec ${cls || ''}`); el.append(h('div', 'wt-sec-title', title)); return el; };
+
+    const d = device('Wavetable', 'wavetable');
+    d.querySelector('.dev-head').append(saveButton('wavetable', t.lane));
+    const body = h('div', 'wt-body');
+
+    // The two oscillators: the table's picture (drag it to move through the table), the
+    // table, and its knobs beside it.
+    ['A', 'B'].forEach((name, i) => {
+      const o = x.osc[i];
+      const sec = section(`Osc ${name}`, `wt-osc${o.on ? '' : ' off'}`);
+      const head = sec.firstChild;
+      const on = toggle('', o.on, `Oscillator ${name} on or off`, () => commit(`Osc ${name} on/off`, setPath(x, `osc.${i}.on`, !o.on)));
+      on.dataset.osc = String(i);
+      head.prepend(on);
+      const canvas = h('canvas', 'wt-table');
+      canvas.width = 150 * devicePixelRatio;
+      canvas.height = 92 * devicePixelRatio;
+      canvas.dataset.osc = String(i);
+      let userData = null;
+      const frameOf = (oo) => (p) => (oo.table === 'user'
+        ? (userData ? userFrame(userData, Math.round(p * (framesIn(userData.length) - 1))) : new Float32Array(128))
+        : builtinFrame(oo.table, p));
+      const countOf = (oo) => (oo.table === 'user' ? (userData ? framesIn(userData.length) : 1) : BUILTIN_FRAMES[oo.table] || 4);
+      const draw = (next) => { const oo = next.osc[i]; drawTable(canvas, frameOf(oo), countOf(oo), oo.position, oo.on); };
+      redraws.push(draw);
+      if (o.table === 'user' && o.media) song.wavetableMedia(o.media).then((a) => { userData = a?.data || null; draw(x); });
+      draw(x);
+      canvas.title = 'Drag up or down to move through the table; drop a wavetable WAV here';
+      canvas.onpointerdown = (e) => {
+        e.stopPropagation();
+        canvas.setPointerCapture(e.pointerId);
+        const y0 = e.clientY, p0 = o.position;
+        let v = p0;
+        canvas.onpointermove = (m) => { v = Math.max(0, Math.min(1, p0 + (y0 - m.clientY) / 120)); const next = setPath(x, `osc.${i}.position`, v); live(next); for (const f of redraws) f(next); };
+        canvas.onpointerup = () => { canvas.onpointermove = canvas.onpointerup = null; if (v !== p0) commit('Wavetable position', setPath(x, `osc.${i}.position`, v)); };
+      };
+      const loadTable = (m) => commit('Load wavetable', setPath(setPath(setPath(x, `osc.${i}.table`, 'user'), `osc.${i}.media`, m.media), `osc.${i}.name`, m.name));
+      sampleDrop(canvas, loadTable, { lane: t.lane });
+      const pickT = h('button', 'wave', o.table === 'user' ? (o.name || 'WAV') : WT_TABLE_NAMES[o.table]);
+      pickT.dataset.table = String(i);
+      pickT.title = 'The table: click for the next built-in one';
+      pickT.onclick = (e) => {
+        e.stopPropagation();
+        const k = o.table === 'user' ? -1 : L.WAVETABLES.indexOf(o.table);
+        commit('Wavetable table', setPath(x, `osc.${i}.table`, L.WAVETABLES[(k + 1) % L.WAVETABLES.length]));
+      };
+      head.append(pickT, loadButton('WAV…', 'Load a wavetable WAV (cycles of 2048 samples, as Serum and Vital save them)', loadTable));
+      const grid = h('div', 'wt-grid');
+      grid.append(
+        kp('Position', `osc.${i}.position`, { min: 0, max: 1, step: 0.004, reset: i ? 0.5 : 0, show: pct }),
+        kp('Semi', `osc.${i}.semis`, { min: -48, max: 48, step: 0.1, reset: 0, show: semis }),
+        kp('Fine', `osc.${i}.cents`, { min: -100, max: 100, step: 0.5, reset: 0, show: cents }),
+        kp('Level', `osc.${i}.level`, { min: 0, max: 1, step: 0.005, reset: 0.8, show: pct }),
+        kp('Unison', `osc.${i}.unison`, { min: 1, max: L.UNISON, step: 0.05, reset: 1, show: (v) => `${Math.round(v)}` }),
+        kp('Detune', `osc.${i}.detune`, { min: 0, max: 1, step: 0.005, reset: 0.25, show: pct }),
+        kp('Spread', `osc.${i}.spread`, { min: 0, max: 1, step: 0.005, reset: 0.5, show: pct }),
+        kp('Pan', `osc.${i}.pan`, { min: -1, max: 1, step: 0.01, reset: 0, show: (v) => panText(v * 50), horizontal: true }),
+      );
+      const row = h('div', 'wt-osc-row');
+      row.append(canvas, grid);
+      sec.append(row);
+      body.append(sec);
+    });
+
+    const mix = section('Mix');
+    const mgrid = h('div', 'wt-grid two');
+    mgrid.append(
+      kp('Sub', 'sub', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
+      kp('Noise', 'noise', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
+      kp('Velocity', 'velocity', { min: 0, max: 1, step: 0.005, reset: 0.6, show: pct }),
+      kp('Volume', 'gain', { min: -48, max: 12, step: 0.2, reset: -12, show: db }),
+    );
+    mix.append(mgrid);
+    body.append(mix);
+
+    // The filters, and how they're wired.
+    const filt = section('Filters', 'wt-filters');
+    const route = toggle(x.parallel ? 'Parallel' : 'Serial', x.parallel, 'Serial: filter 1 into filter 2. Parallel: side by side', () => commit('Filter routing', { ...x, parallel: !x.parallel }));
+    route.classList.add('text');
+    route.dataset.flag = 'parallel';
+    filt.firstChild.append(route);
+    [0, 1].forEach((i) => {
+      const row = h('div', 'params wt-row');
+      row.append(
+        cycle(`Filter ${i + 1}`, `filter.${i}.type`, L.WT_FILTERS, WT_FILTER_NAMES, 'Its kind: 12 dB state-variable low, high, band or notch, or a 24 dB ladder'),
+        kp('Cutoff', `filter.${i}.cutoff`, { min: 20, max: 20000, step: 0.02, reset: i ? 200 : 4000, show: hz, log: true }),
+        kp('Res', `filter.${i}.resonance`, { min: 0, max: 1, step: 0.005, reset: 0.2, show: pct }),
+        kp('Env 2', `filter.${i}.env`, { min: -8, max: 8, step: 0.02, reset: i ? 0 : 2, show: octs }),
+        kp('Key', `filter.${i}.key`, { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
+        kp('Drive', `filter.${i}.drive`, { min: 0, max: 24, step: 0.1, reset: 0, show: db }),
+      );
+      filt.append(row);
+    });
+    body.append(filt);
+
+    // The envelopes, one at a time (tabs; 1 is the volume's), and the two LFOs.
+    const envs = section('Envelope', 'wt-envs');
+    const tab = wtEnvTab.get(t.lane) ?? 0;
+    ['1', '2', '3'].forEach((n, i) => {
+      const b = h('button', `wt-tab${i === tab ? ' on' : ''}`, n);
+      b.dataset.env = String(i);
+      b.title = i ? `Envelope ${n}: for the filters (Env 2) and the matrix` : 'Envelope 1: the volume';
+      b.onclick = (e) => { e.stopPropagation(); wtEnvTab.set(t.lane, i); render(); };
+      envs.firstChild.append(b);
+    });
+    const erow = h('div', 'params wt-row');
+    erow.append(
+      kp('Attack', `env.${tab}.attack`, { min: 0.1, max: 10000, step: 0.03, reset: [2, 2, 500][tab], show: ms, log: true }),
+      kp('Decay', `env.${tab}.decay`, { min: 1, max: 20000, step: 0.03, reset: [400, 500, 1000][tab], show: ms, log: true }),
+      kp('Sustain', `env.${tab}.sustain`, { min: 0, max: 1, step: 0.005, reset: [0.8, 0.3, 0.5][tab], show: pct }),
+      kp('Release', `env.${tab}.release`, { min: 1, max: 20000, step: 0.03, reset: [300, 400, 500][tab], show: ms, log: true }),
+    );
+    const lrow = h('div', 'params wt-row');
+    [0, 1].forEach((i) => lrow.append(
+      cycle(`LFO ${i + 1}`, `lfo.${i}.shape`, L.WT_LFO_SHAPES, WT_SHAPE_NAMES, 'Its shape'),
+      kp('Rate', `lfo.${i}.rate`, { min: 0.01, max: 40, step: 0.02, reset: [2, 0.3][i], show: (v) => `${v < 10 ? v.toFixed(2) : v.toFixed(1)} Hz`, log: true }),
+    ));
+    envs.append(erow, lrow);
+    body.append(envs);
+
+    // The matrix: eight slots of source, destination and amount.
+    const modSec = section('Matrix', 'wt-mods');
+    const grid = h('div', 'wt-matrix');
+    const select = (path, list, names, title) => {
+      const sel = h('select', 'wt-select');
+      sel.title = title;
+      sel.dataset.mod = path;
+      for (const k of list) { const opt = new Option(names[k], k); opt.selected = getPath(x, path) === k; sel.append(opt); }
+      sel.onpointerdown = (e) => e.stopPropagation();
+      sel.onkeydown = (e) => e.stopPropagation();
+      sel.onchange = () => { commit('Modulation', setPath(x, path, sel.value)); sel.blur(); };
+      return sel;
+    };
+    x.mods.forEach((m, i) => {
+      const amt = h('span', 'knob wt-amt');
+      amt.title = 'Amount: drag up or down';
+      knob(amt, {
+        get: () => m.amount, set: (v) => live(setPath(x, `mods.${i}.amount`, v)), commit: (v) => commit('Modulation', setPath(x, `mods.${i}.amount`, v)),
+        min: -1, max: 1, step: 0.005, reset: 0, show: (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`,
+      });
+      const cell = h('div', `wt-slot${m.source !== 'none' && m.dest !== 'none' && m.amount ? ' on' : ''}`);
+      cell.append(select(`mods.${i}.source`, L.MOD_SOURCES, MOD_SOURCE_NAMES, 'What moves it'), select(`mods.${i}.dest`, L.MOD_DESTS, MOD_DEST_NAMES, 'What it moves'), amt);
+      grid.append(cell);
+    });
+    modSec.append(grid);
+    body.append(modSec);
+    d.append(body);
+    return d;
+  }
+
   // ---- What plays the track: audio, the synth, the Sampler, the Drum Rack or a VST3 ----
 
   function instrumentPicker(t) {
@@ -998,7 +1382,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     box.title = 'What this track plays (Ctrl+Alt+I switches audio and instrument)';
     const vst = t.plugins.find((p) => p.slot === -1);
     const now = !t.instrument ? 'audio' : vst ? 'vst3' : t.instrumentKind;
-    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['vst3', 'VST3']];
+    const choices = [['audio', 'Audio'], ['synth', 'Synth'], ['wavetable', 'Wavetable'], ['sampler', 'Sampler'], ['drums', 'Drum Rack'], ['vst3', 'VST3']];
     for (const [k, text] of choices) {
       const b = h('button', `inst-choice${now === k ? ' on' : ''}`, text);
       b.dataset.kind = k;
@@ -1019,7 +1403,7 @@ export function createDevices({ root, song, engine, change, ui }) {
           else render();
           return;
         }
-        const label = { audio: 'Audio track', synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack' }[k];
+        const label = { audio: 'Audio track', synth: 'Synth', sampler: 'Sampler', drums: 'Drum Rack', wavetable: 'Wavetable' }[k];
         change(label, (w, r) => {
           if (vst) L.setPlugin(w, r, t.lane, -1, null);
           return L.setInstrument(w, r, t.lane, k === 'audio' ? null : k);
@@ -1036,7 +1420,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   // arrangement clip dragged here (app.js sends 'ripple:clip-drop'). `load` gets
   // { media, name, start?, end? } (start and end: shares of the file, from a clip's trim).
   // `at`: { lane, pad? } the Sampler's or the pad's, for a row dragged from the browser.
-  function sampleDrop(el, load, at) {
+  function sampleDrop(el, load, at, many = null) {
     el.dataset.sampleDrop = '';
     el.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'copy'; el.classList.add('drop-hot'); });
     el.addEventListener('dragleave', () => el.classList.remove('drop-hot'));
@@ -1054,9 +1438,18 @@ export function createDevices({ root, song, engine, change, ui }) {
         if (media) load({ media, name: (item.text || take?.name || 'Recording').slice(0, 80) });
         return;
       }
-      const file = [...e.dataTransfer.files].find((f) => /^audio\//.test(f.type) || /\.(wav|aiff?|flac|mp3|ogg|m4a)$/i.test(f.name));
-      if (!file) return;
-      try { load(await song.addSampleFile(file)); } catch (err) { window.dispatchEvent(new CustomEvent('ripple:toast', { detail: err.message })); }
+      const files = [...e.dataTransfer.files].filter((f) => /^audio\//.test(f.type) || /\.(wav|aiff?|flac|mp3|ogg|m4a)$/i.test(f.name));
+      if (!files.length) return;
+      try {
+        // Several files at once on a Sampler map one key each (sorted by name, as a folder of
+        // numbered samples is meant).
+        if (files.length > 1 && many) {
+          files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+          const list = [];
+          for (const f of files.slice(0, L.ZONES)) list.push(await song.addSampleFile(f));
+          many(list);
+        } else load(await song.addSampleFile(files[0]));
+      } catch (err) { window.dispatchEvent(new CustomEvent('ripple:toast', { detail: err.message })); }
     });
     el.addEventListener('ripple:clip-drop', (e) => {
       const c = e.detail.clip;
@@ -1208,7 +1601,7 @@ export function createDevices({ root, song, engine, change, ui }) {
 
     const d = device('Sampler', 'sampler');
     const head = d.querySelector('.dev-head');
-    const name = h('span', 'smp-name', x.media ? x.name || 'Sample' : 'No sample');
+    const name = h('span', 'smp-name', x.zones.length ? `${x.zones.length} zone${x.zones.length > 1 ? 's' : ''}` : x.media ? x.name || 'Sample' : 'No sample');
     name.title = x.media ? `${x.name}: drop another file or clip to replace it` : 'Drop an audio file, a recording from the bin, or drag a clip from the arrangement';
     const play = h('button', 'dev-btn smp-play', '▶');
     play.title = 'Hold to hear it at its root note';
@@ -1238,7 +1631,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     filt.dataset.flag = 'filter';
     flags.append(mode, loop, filt);
     left.append(flags);
-    sampleDrop(left, load, { lane: t.lane });
+    sampleDrop(left, load, { lane: t.lane }, (list) => commit('Map samples', { zones: L.chromaticZones(list, Math.round(x.root)) }));
 
     const row = h('div', 'params');
     row.append(
@@ -1253,6 +1646,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       sp('Sustain', 'amp.sustain', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
       sp('Release', 'amp.release', { min: 1, max: 20000, step: 0.03, reset: 200, show: ms, log: true }),
     );
+    if (x.loop && !x.oneShot) row.append(sp('Crossfade', 'loopXfade', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }));
     if (x.filter !== 'off') {
       row.append(
         sp('Cutoff', 'cutoff', { min: 20, max: 20000, step: 0.02, reset: 8000, show: hz, log: true }),
@@ -1261,9 +1655,88 @@ export function createDevices({ root, song, engine, change, ui }) {
         sp('Env decay', 'filterAmp.decay', { min: 1, max: 20000, step: 0.03, reset: 400, show: ms, log: true }),
       );
     }
-    body.append(left, row);
+    body.append(left, zoneStrip(t, commit), row);
     d.append(body);
     return d;
+  }
+
+  // The Sampler's zones: a strip of keys with a block per zone (click one to edit it), its
+  // knobs, and slicing: by the sample's transients or by beats, the slices as zones a key each
+  // from C1; Slice to Drum Rack puts them on the pads.
+  const selZones = new Map(); // lane → the zone whose knobs show
+  function zoneStrip(t, commit) {
+    const x = t.sampler;
+    const zones = x.zones;
+    const wrap = h('div', 'smp-zones');
+    const sel = Math.min(selZones.get(t.lane) ?? 0, Math.max(0, zones.length - 1));
+    const bar = h('div', 'zone-bar');
+    bar.title = zones.length ? 'Zones: each its own sample over its keys. Click one to edit it' : 'Drop several samples to map them a key each, or slice the sample';
+    const lo = zones.length ? Math.min(...zones.map((z) => z.lo)) : 36, hi = zones.length ? Math.max(...zones.map((z) => z.hi)) : 84;
+    const from = Math.max(0, Math.min(lo, hi - 11)), span = Math.max(12, hi - from + 1);
+    zones.forEach((z, i) => {
+      const b = h('button', `zone${i === sel ? ' sel' : ''}`);
+      b.dataset.zone = i;
+      b.style.left = `${((z.lo - from) / span) * 100}%`;
+      b.style.width = `${((z.hi - z.lo + 1) / span) * 100}%`;
+      b.title = `${z.name || 'Zone'}: ${L.noteName(z.lo)}–${L.noteName(z.hi)}, root ${L.noteName(z.root)}`;
+      b.onclick = (e) => { e.stopPropagation(); selZones.set(t.lane, i); render(); };
+      bar.append(b);
+    });
+    const tools = h('div', 'dev-buttons zone-tools');
+    const slice = h('select', 'zone-slice');
+    slice.dataset.slice = '';
+    slice.title = 'Slice the sample into zones, one key each from C1';
+    for (const [v, text] of [['', 'Slice…'], ['transients', 'Transients'], ['4', '1 bar'], ['2', '1/2'], ['1', '1/4'], ['0.5', '1/8'], ['0.25', '1/16']]) {
+      const o = h('option', '', text);
+      o.value = v;
+      slice.append(o);
+    }
+    slice.disabled = !x.media;
+    slice.onchange = async () => {
+      const how = slice.value;
+      if (!how || !x.media) return;
+      const a = await song.media(x.media);
+      if (!a) return;
+      const cuts = how === 'transients'
+        ? L.transientSlices(Array.from(await song.transients(x.media), (f) => f / 48000), a.seconds, x.start, x.end)
+        : L.beatSlices(a.seconds, song.tempo().bpm, Number(how), x.start, x.end);
+      selZones.set(t.lane, 0);
+      commit('Slice', { zones: L.sliceZones(x.media, x.name, cuts) });
+    };
+    const rack = h('button', 'dev-btn', '→ Drum Rack');
+    rack.dataset.zoneRack = '';
+    rack.title = 'Slice to Drum Rack: the zones on the pads, one-shot';
+    rack.disabled = !zones.length;
+    rack.onclick = (e) => { e.stopPropagation(); change('Slice to Drum Rack', (w, r) => L.slicesToDrumRack(w, r, t.lane)); };
+    const clear = h('button', 'dev-btn', 'Clear');
+    clear.dataset.zoneClear = '';
+    clear.title = 'Take the zones away (the Sampler plays its sample again)';
+    clear.disabled = !zones.length;
+    clear.onclick = (e) => { e.stopPropagation(); commit('Clear zones', { zones: [] }); };
+    tools.append(slice, rack, clear);
+    wrap.append(bar, tools);
+    const z = zones[sel];
+    if (z) {
+      const set = (k, v) => zones.map((q, i) => (i === sel ? { ...q, [k]: v } : q));
+      const zp = (label, k, o) => param(label, {
+        get: () => z[k],
+        set: async (v) => { const q = L.zoneOf({ ...z, [k]: v }); engine.zone(t.lane, sel, (await song.media(q.media))?.sample ?? null, q); },
+        commit: (v) => commit('Zone', { zones: set(k, v) }), ...o,
+      });
+      const knobs = h('div', 'params zone-params');
+      const key = (v) => L.noteName(Math.round(v));
+      knobs.append(
+        zp('Low', 'lo', { min: 0, max: 127, step: 0.15, reset: z.lo, show: key }),
+        zp('High', 'hi', { min: 0, max: 127, step: 0.15, reset: z.hi, show: key }),
+        zp('Root', 'root', { min: 0, max: 127, step: 0.15, reset: 60, show: key }),
+        zp('Vel low', 'vlo', { min: 1, max: 127, step: 0.15, reset: 1, show: (v) => String(Math.round(v)) }),
+        zp('Vel high', 'vhi', { min: 1, max: 127, step: 0.15, reset: 127, show: (v) => String(Math.round(v)) }),
+        zp('Tune', 'tune', { min: -48, max: 48, step: 0.1, reset: 0, show: semis }),
+        zp('Gain', 'gain', { min: -48, max: 12, step: 0.2, reset: 0, show: db }),
+      );
+      wrap.append(knobs);
+    }
+    return wrap;
   }
 
   // ---- The Drum Rack ----
@@ -1515,11 +1988,12 @@ export function createDevices({ root, song, engine, change, ui }) {
     // Only while there's sound, plus a second to fall to silence: no FFT for a quiet song.
     const sounding = (status.master?.[0] || 0) + (status.master?.[1] || 0) > 0;
     specIdle = sounding ? 0 : specIdle + 1;
-    const wanted = !!ui.master && specIdle < 60;
+    const eq8 = eq8Spec?.canvas.isConnected ? eq8Spec : null;
+    const wanted = (!!ui.master || !!eq8) && specIdle < 60;
     engine.showSpectrum?.(wanted);
-    if (wanted && specCanvas && !specBusy) {
+    if (wanted && (specCanvas || eq8) && !specBusy) {
       specBusy = true;
-      engine.spectrum().then((b) => { specBusy = false; if (b) drawSpectrum(b); }, () => { specBusy = false; });
+      engine.spectrum().then((b) => { specBusy = false; if (b) { drawSpectrum(b); eq8?.spectrum(b); } }, () => { specBusy = false; });
     }
     if (ui.master) {
       const r = status.masterReductions || [0, 0];

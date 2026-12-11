@@ -89,6 +89,7 @@ fn a_master_pass_streams_and_measures_as_the_whole_render_would() {
         record_buffer: 0,
         max_latency: 0,
         returns: 0,
+        voices: 16,
     });
     for m in chain(6.0) {
         mb.handle(m);

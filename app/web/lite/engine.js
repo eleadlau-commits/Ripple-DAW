@@ -3,7 +3,7 @@
 // never waits for the page.
 
 import { createWarper } from './warp.js';
-import { effectsOf, sessionView, SESSION_FIELDS } from './mixwasm.js';
+import { effectsOf, sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables } from './mixwasm.js';
 import { midiFxFloats } from '../../../core/lite.js';
 export const RATE = 48000;
 // The analyser: frames it looks at, and bands it gives (as engine/…/master.rs SCOPE and BANDS).
@@ -160,6 +160,22 @@ export class EngineLink {
   // A track's Sampler: its sample (an id from addSample, or null) and settings (samplerOf).
   // Only what changed is sent.
   sampler(track, sample, settings) { this.sendSampled('sampler', `${track}`, { track }, sample, settings); }
+  // A track's Wavetable synth: its settings (wavetableOf) and, per oscillator, the engine's
+  // sample of its user table's cycles (or null). Only what changed is sent.
+  wavetable(track, settings, ids = []) {
+    this.wavetables ||= new Map();
+    const was = this.wavetables.get(track) || {};
+    const floats = wavetableFloats(settings), tables = wavetableTables(settings, ids);
+    const fk = JSON.stringify(floats), tk = JSON.stringify(tables);
+    const m = { type: 'wavetable', track };
+    if (was.floats !== fk) m.floats = floats;
+    if (was.tables !== tk) m.tables = tables;
+    if (!m.floats && !m.tables) return;
+    this.wavetables.set(track, { floats: fk, tables: tk });
+    this.send(m);
+  }
+  // One Sampler zone (0..31): its sample and settings (zoneOf), or null for none.
+  zone(track, zone, sample, settings) { this.sendSampled('zone', `${track}:${zone}`, { track, zone }, sample, settings); }
   // One Drum Rack pad (0..15): its sample and settings (padOf).
   pad(track, pad, sample, settings) { this.sendSampled('pad', `${track}:${pad}`, { track, pad }, sample, settings); }
   sendSampled(type, at, base, sample, settings) {

@@ -27,12 +27,17 @@ pub struct DeviceSettings {
     pub multiband: MultibandSettings,
     /// The MIDI effects before the instrument.
     pub midi: MidiFxSettings,
+    pub glue: crate::inserts::GlueSettings,
+    pub limiter: crate::master::LimiterSettings,
+    pub eq8: crate::inserts::Eq8Settings,
+    pub redux: crate::inserts::ReduxSettings,
 }
 
 impl DeviceSettings {
-    /// Which of the Reverb, Delay, Auto Filter, Chorus, Phaser and Multiband are on, a bit each
-    /// in that order (bit `code - 6` of [`Device`]), so a track can skip the rest cheaply.
-    pub fn effects_on(&self) -> u8 {
+    /// Which of the Reverb, Delay, Auto Filter, Chorus, Phaser, Multiband, Glue, Limiter, EQ
+    /// Eight and Redux are on, a bit each in that order (bit `code - 6` of [`Device`]), so a
+    /// track can skip the rest cheaply.
+    pub fn effects_on(&self) -> u16 {
         [
             self.reverb.on,
             self.delay.on,
@@ -40,10 +45,14 @@ impl DeviceSettings {
             self.chorus.on,
             self.phaser.on,
             self.multiband.on,
+            self.glue.on,
+            self.limiter.on,
+            self.eq8.on,
+            self.redux.on,
         ]
         .iter()
         .enumerate()
-        .fold(0, |m, (i, on)| m | ((*on as u8) << i))
+        .fold(0, |m, (i, on)| m | ((*on as u16) << i))
     }
 }
 

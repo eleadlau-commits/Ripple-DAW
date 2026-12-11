@@ -168,6 +168,7 @@ fn pass_config() -> Config {
         record_buffer: 0,
         max_latency: 0,
         returns: 0,
+        voices: 16,
     }
 }
 

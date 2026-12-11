@@ -18,6 +18,7 @@ fn engine() -> (Engine, Controller) {
         queue: 256,
         record_buffer: 1024,
         max_latency: 0,
+        voices: 16,
         returns: 2,
     })
 }

@@ -334,6 +334,32 @@ button.inst-choice:disabled { opacity: 0.35; cursor: default; }
 button.smp-play { padding: 1px 8px; font-size: 10px; }
 button.held, .pad.held { border-color: var(--accent); }
 .device.sampler { width: 760px; }
+.device.wavetable { width: auto; }
+.wt-body { display: flex; gap: 10px; min-height: 0; }
+.wt-sec { display: flex; flex-direction: column; gap: 4px; padding-right: 10px; border-right: 1px solid var(--line); min-width: 0; }
+.wt-sec:last-child { border-right: none; padding-right: 0; }
+.wt-sec-title { display: flex; align-items: center; gap: 5px; height: 16px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; white-space: nowrap; }
+.wt-sec-title button.dev-on.text { margin-left: auto; align-self: auto; padding: 0 6px; font-size: 10px; }
+.wt-sec-title button.wave { min-width: 0; max-width: 90px; overflow: hidden; text-overflow: ellipsis; margin-left: auto; padding: 0 6px; text-transform: none; }
+.wt-sec-title .dev-btn { padding: 0 6px; font-size: 10px; }
+.wt-osc.off .wt-grid, .wt-osc.off canvas { opacity: 0.45; }
+.wt-osc-row { display: flex; gap: 8px; }
+.wt-table { display: block; width: 150px; height: 92px; background: #0d0f14; border: 1px solid var(--line); border-radius: 6px; cursor: ns-resize; }
+.wt-grid { display: grid; grid-template-columns: repeat(3, 50px); gap: 4px 6px; align-content: start; }
+.wt-grid.two { grid-template-columns: repeat(2, 56px); }
+.wt-body .param { min-width: 0; gap: 2px; }
+.wt-body .param small { font-size: 9px; }
+.wt-body .param .knob { min-width: 0; padding: 1px 3px; font-size: 10px; }
+.wt-row { flex-wrap: nowrap; gap: 6px; align-items: end; }
+.wt-row .param { width: 52px; }
+.wt-row button.wave { min-width: 0; width: 62px; padding: 1px 4px; font-size: 10px; }
+button.wt-tab { padding: 0 6px; font-size: 10px; border-radius: 4px; background: #0d0f14; color: var(--muted); }
+button.wt-tab.on { background: var(--accent); border-color: var(--accent); color: #031316; }
+.wt-matrix { display: grid; grid-template-columns: auto auto; gap: 3px 8px; }
+.wt-slot { display: flex; gap: 3px; align-items: center; opacity: 0.7; }
+.wt-slot.on { opacity: 1; }
+select.wt-select { font-size: 10px; padding: 0 1px; height: 19px; background: #0d0f14; color: var(--text); border: 1px solid var(--line); border-radius: 4px; width: 78px; }
+.wt-amt { min-width: 44px; font-size: 10px; padding: 1px 3px; }
 .smp-body { display: flex; gap: 12px; min-height: 0; }
 .smp-left { display: flex; flex-direction: column; gap: 6px; border-radius: 8px; padding: 2px; transition: box-shadow 0.12s; }
 .dev-buttons.smp-flags { flex-direction: row; gap: 6px; justify-content: start; }
@@ -552,3 +578,22 @@ button.dev-save:hover { color: var(--text); }
 .dialog label[hidden] { display: none; }
 /* The clip view's envelopes (Alt+E), in the bottom panel like the piano roll */
 .clipenv .roll-bar b { font-size: 12px; }
+
+/* The Sampler's zones: a strip of keys with a block per zone, slicing, the zone's knobs. */
+.smp-zones { display: flex; flex-direction: column; gap: 5px; width: 250px; flex: none; }
+.zone-bar { position: relative; height: 22px; border-radius: 5px; background: repeating-linear-gradient(90deg, rgba(255,255,255,0.05) 0 calc(100% / 24 - 1px), transparent calc(100% / 24 - 1px) calc(100% / 24)); box-shadow: inset 0 0 0 1px rgba(255,255,255,0.08); }
+.zone-bar .zone { position: absolute; top: 3px; bottom: 3px; min-width: 3px; padding: 0; border: 0; border-radius: 3px; background: rgba(255,181,71,0.45); cursor: pointer; }
+.zone-bar .zone:hover { background: rgba(255,181,71,0.7); }
+.zone-bar .zone.sel { background: #ffb547; box-shadow: 0 0 0 1px #fff4; }
+.dev-buttons.zone-tools { flex-direction: row; gap: 4px; justify-content: start; }
+.zone-tools select, .zone-tools button { font-size: 10px; padding: 1px 6px; }
+.zone-tools select { background: rgba(255,255,255,0.06); color: var(--text); border: 1px solid rgba(255,255,255,0.12); border-radius: 5px; }
+.params.zone-params { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px 4px; }
+
+/* EQ Eight: the curve over the spectrum, and a button per band in its colour. */
+.eq8-left { display: flex; flex-direction: column; gap: 4px; }
+.eq8-left canvas { border-radius: 6px; cursor: crosshair; }
+.eq8-bands { display: flex; gap: 3px; }
+.eq8-bands .eq8-band { flex: 1; padding: 1px 0; font-size: 10px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.1); background: transparent; color: var(--muted, #8a90a0); cursor: pointer; }
+.eq8-bands .eq8-band.on { color: var(--c); border-color: color-mix(in srgb, var(--c) 45%, transparent); }
+.eq8-bands .eq8-band.sel { background: color-mix(in srgb, var(--c) 22%, transparent); }
