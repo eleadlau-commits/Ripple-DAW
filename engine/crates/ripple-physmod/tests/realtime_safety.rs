@@ -42,6 +42,7 @@ fn process_never_allocates() {
             bow_position: 0.05 + (i % 10) as f32 * 0.02,
             vibrato_hz: 5.0,
             vibrato_cents: 20.0,
+            ..Default::default()
         };
         v.process(&g, &mut out);
     }
