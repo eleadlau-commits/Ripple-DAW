@@ -9,6 +9,7 @@
 
 pub mod body;
 pub mod bowed;
+pub mod flute;
 pub mod friction;
 pub mod reed;
 pub mod wav;
