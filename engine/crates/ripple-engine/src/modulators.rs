@@ -497,6 +497,7 @@ mod tests {
             },
             keys: [None; crate::chain::SIDECHAINS],
             lookahead: false,
+            cpu: None,
         }
     }
 

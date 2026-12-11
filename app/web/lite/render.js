@@ -36,6 +36,7 @@ import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
 import { wavFloat32, wavPcm } from './wav.js';
 import { applyDevices, MASTER, RETURN_LANE } from './mixwasm.js';
 import { DeviceSlots, devicesMessage, masterDevices } from '../../../core/lite.js';
+import { WASM_ENV } from './wasmenv.js';
 
 // An owner's free device chain as the engine message: the one the page sent (`devicesMsg`, by
 // the slots its automation uses) or made here from `devices`.
@@ -88,7 +89,7 @@ export function linedUp(a, n, lag, total) {
 }
 
 export function render(wasm, job, progress = () => {}) {
-  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
   const tracks = Math.max(1, ...job.tracks.map((t) => t.lane + 1), ...job.clips.map((c) => c.track + 1), ...(job.midi || []).map((c) => c.track + 1));
   const perTrack = Math.max(1, ...countBy(job.clips.map((c) => c.track)), ...countBy((job.midi || []).map((c) => c.track)));
   w.rl_init(BLOCK, tracks, perTrack, RENDER_LATENCY);
@@ -201,7 +202,7 @@ export function peakOf(left, right) {
 // A render's integrated loudness (LUFS; -Infinity when too short or quiet) and true peak (a
 // gain, 4x oversampled), measured by the engine's own meter (BS.1770).
 export function analyse(wasm, left, right) {
-  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
   const n = left.length;
   const at = w.rl_analyse_ptr(n); // may grow memory: take the buffer after
   const buf = new Float32Array(w.memory.buffer, at, 2 * n);
@@ -233,7 +234,7 @@ export const masterOff = (fx = {}) => ({
 // Runs a pre-master render through the master chain `fx` and fader `gain`, in the engine's
 // own code, and measures it. Returns { left, right, lufs, truePeak }; `pre` is left as it was.
 export function masterPass(wasm, pre, fx, gain = 1) {
-  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
   w.rl_init(BLOCK, 1, 1, RENDER_LATENCY);
   applyMasterFx(w, fx, fx.autoAt || 0);
   w.rl_master_gain(gain);

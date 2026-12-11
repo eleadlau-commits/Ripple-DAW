@@ -24,6 +24,7 @@ import { createSync } from './sync.js';
 import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
 import { createMixer, createReturnRows } from './mixer.js';
+import { cpuMeter } from './cpumeter.js';
 import { createSessionMixer } from './sesmixer.js';
 import { createBrowser, DRAG_TYPE } from './browser.js';
 import { createArrange } from './arrange-ui.js';
@@ -1002,6 +1003,8 @@ function crossfadeRegions(clips) {
   return regions;
 }
 
+// The top bar's CPU meter (cpumeter.js).
+const cpuTop = cpuMeter($('cpu'));
 function frame() {
   const pos = engine.position() / RATE;
   if (ui.playing && !ui.drag) view.follow(pos);
@@ -1063,6 +1066,7 @@ function frame() {
   ui.playhead = pos;
   if (roll.id && ui.playing) roll.tick();
   setTransform($('master').firstChild, `scaleX(${Math.min(1, Math.max(s.master[0], s.master[1]))})`);
+  cpuTop(s);
   session.frame();
   autorec.tick();
   gridCtl.refresh();

@@ -100,6 +100,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         if (m.type === 'stop') playing = false;
         if (m.type === 'seek') position = m.frame;
         if (m.type === 'plugin') window.__crashed = []; // a plug-in loaded again runs again
+        if (m.type === 'cpuwatch') window.__cpuWatch = m.lane; // the lane whose devices' loads come back
         // A seek, or a tempo change that moves the playhead: statuses from before are skipped.
         if (m.seq != null) window.__seq = m.seq;
         const answer = {
@@ -129,9 +130,12 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         if (answer) setTimeout(() => window.__ripple(answer), 5);
       },
     };
+    // The CPU meters as the desktop app's status carries them (ripple-native cpu_status): the
+    // watched lane's row has its plug-in in insert slot 1 at 7%.
+    const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120 } } });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120 } }, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -167,6 +171,10 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => ripple.song.tracks()[0].plugins.some((p) => p.slot === 1 && p.name === 'Verb'));
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3'));
     await page.waitForSelector('#devices .plug-params .param >> text=Mix');
+    // The CPU meters: the top bar's reads the app's load, and the plug-in's slot its own.
+    await page.waitForFunction(() => document.querySelector('#cpu .cpu-text')?.textContent === '42%', null, { timeout: 5000 });
+    await page.waitForFunction(() => window.__cpuWatch === 0, null, { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector('#devices .plug-slot[data-slot="1"] .dev-cpu')?.textContent === '7%', null, { timeout: 5000 });
     // Right-click the plug-in's knob: its automation lane, named after it; a point there goes to
     // the engine as plug-in automation.
     await page.click('#devices .plug-params .param:has-text("Mix") .knob', { button: 'right' });

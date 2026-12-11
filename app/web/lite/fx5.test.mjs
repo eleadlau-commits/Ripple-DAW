@@ -16,6 +16,7 @@ import { autoShiftOf, nearestInScale, AUTO_SHIFT_SCALES } from '../../../core/de
 import { midiShaperOf, midiShaperValue } from '../../../core/devices/midi-shaper.js';
 import { warpOf, warpSound, transposeOf } from './song.js';
 import { renderWith } from './warp.js';
+import { WASM_ENV } from './wasmenv.js';
 
 const KINDS = { filterDelay: 30, looper: 31, channelEq: 87, eqThree: 88, dynamicTube: 89, autoShift: 90, midiShaper: 38 };
 // The engine's float counts (src/kinds/*.rs FLOATS).
@@ -146,7 +147,7 @@ test('Texture: a warp mode of its own, with grain size and flux, sent as the eng
 
 test('Texture renders through the wasm engine: grains that keep the pitch', () => {
   const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
-  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
   const n = 48000;
   const x = Float32Array.from({ length: n }, (_, i) => Math.sin((2 * Math.PI * 330 * i) / 48000));
   const out = renderWith(w, x, x, { points: [[0, 0], [2 * n, n]], mode: 'texture', from: 0, to: 2 * n, envelope: 0.4, formants: 0.2 });

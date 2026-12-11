@@ -377,7 +377,15 @@ saved as `extOut`; it then skips the master, as in Live, so a render leaves it o
 master strip's Cue picks the pair previews and the metronome play to (this computer's setting).
 The Session View has the same mixer under its clips (sends, pan, volume with its meter,
 activator, solo, arm; the master under the scenes), sticky at the bottom, shown or hidden with
-its Mixer button. **Monitor In / Auto / Off** (Live's switch, on each track
+its Mixer button. **CPU meters** (as Live's): the top bar's CPU shows how much of each block's
+time the audio engine takes (amber past 50%, red past 85%); each mixer and Session mixer strip
+shows its track's **Performance Impact** in five bars (0.5%, 2%, 5%, 10% and 20% of the deadline;
+the exact share on hover); each device card's title, and each loaded plug-in slot, shows that
+device's load. The engine times one callback every 4,096 frames (about 12 a second), and each
+device, instrument and track in it, with the CPU's cycle counter (`ripple_engine::cpu`), so the
+meters cost under 1% even with hundreds of tracks; in the browser the AudioWorklet's clock is
+whole milliseconds, so there the readings average over about a second and a light device reads 0.
+**Monitor In / Auto / Off** (Live's switch, on each track
 header and strip; the track's `monitor` field): In always plays what the track listens to (the
 interface's input, or its Audio From, so one track can be heard through another unarmed), Auto
 while it is armed, Off never.

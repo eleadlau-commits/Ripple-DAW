@@ -21,6 +21,7 @@ pub mod bench;
 pub mod chain;
 pub mod clock;
 pub mod convolution;
+pub mod cpu;
 mod cue;
 pub mod devices;
 pub mod drift;
@@ -1442,6 +1443,15 @@ pub struct Status {
     session: Box<[SessionWords]>,
     /// Tempo changes that waited for their frame ([`Command::Retime`] with `at`) and came.
     retimed: AtomicU32,
+    /// The CPU meters ([`cpu`]): ticks the timed callbacks took, and per lane (tracks,
+    /// returns, the master) a row of [`cpu::ROW`] running totals.
+    cpu_ticks: AtomicU64,
+    cpu: Box<[AtomicU64]>,
+    /// Frames since a callback was last timed, whether this one is ([`cpu::sampled`]), and
+    /// the frames the timed ones played.
+    cpu_since: AtomicU64,
+    cpu_on: AtomicBool,
+    cpu_sampled: AtomicU64,
 }
 
 /// A track's [`SessionView`] in words, behind a sequence number: odd while it is written, so
@@ -1490,7 +1500,58 @@ impl Status {
             scope_at: AtomicU64::new(0),
             session: (0..tracks).map(|_| SessionWords::default()).collect(),
             retimed: AtomicU32::new(0),
+            cpu_ticks: AtomicU64::new(0),
+            cpu_since: AtomicU64::new(cpu::EVERY),
+            cpu_on: AtomicBool::new(false),
+            cpu_sampled: AtomicU64::new(0),
+            cpu: (0..(all + 1) * cpu::ROW)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
         }
+    }
+
+    /// How many lanes the CPU meters have: the tracks, the returns, then the master.
+    pub fn cpu_lanes(&self) -> usize {
+        self.cpu.len() / cpu::ROW
+    }
+
+    /// Where a lane (a track, `RETURN_LANE + r`, [`MASTER_TRACK`]) is in the CPU meters.
+    pub fn cpu_slot(&self, lane: usize) -> Option<usize> {
+        if lane == MASTER_TRACK {
+            return Some(self.cpu_lanes() - 1);
+        }
+        Some(self.slot(lane)).filter(|&i| i < self.cpu_lanes() - 1)
+    }
+
+    /// Running total `j` ([`cpu::ROW`]) of the CPU meters' lane `i` ([`Status::cpu_slot`]).
+    pub fn cpu_total(&self, i: usize, j: usize) -> u64 {
+        self.cpu
+            .get(i * cpu::ROW + j)
+            .map_or(0, |a| a.load(Ordering::Relaxed))
+    }
+
+    /// The running totals of a lane's row, for the audio side to add to.
+    fn cpu_row(&self, lane: usize) -> Option<&[AtomicU64]> {
+        self.cpu_at(self.cpu_slot(lane)?)
+    }
+
+    /// The row of the engine's lane `i` (tracks, then returns: the engine's own order), while
+    /// this block times its tracks and devices.
+    fn cpu_at(&self, i: usize) -> Option<&[AtomicU64]> {
+        if !self.cpu_on.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.cpu.get(i * cpu::ROW..(i + 1) * cpu::ROW)
+    }
+
+    /// Starts a callback of `frames`: whether it times its tracks and devices (the audio
+    /// thread's).
+    fn cpu_begin(&self, frames: usize) -> bool {
+        let since = self.cpu_since.load(Ordering::Relaxed);
+        let (on, next) = cpu::sampled(since, frames as u64);
+        self.cpu_since.store(next, Ordering::Relaxed);
+        self.cpu_on.store(on, Ordering::Relaxed);
+        on
     }
 
     /// Writes a track's session view (the audio thread, once a block).
@@ -2425,6 +2486,7 @@ impl Track {
         cut: Option<usize>,
         sl: &mut [f32],
         sr: &mut [f32],
+        cpu: Option<&[AtomicU64]>,
     ) -> (bool, u32) {
         let ctx = chain::Ctx {
             clock: effects::Clock {
@@ -2434,6 +2496,7 @@ impl Track {
             },
             keys: [None; routing::SIDECHAINS],
             lookahead: self.fx.limiter.lookahead,
+            cpu,
         };
         let mut play = racks::Play {
             inserts: &mut self.inserts,
@@ -2460,6 +2523,7 @@ impl Track {
         sl: &mut [f32],
         sr: &mut [f32],
         keys: [Option<(&[f32], &[f32])>; routing::SIDECHAINS],
+        cpu: Option<&[AtomicU64]>,
     ) {
         if self.units.on {
             let ctx = chain::Ctx {
@@ -2470,6 +2534,7 @@ impl Track {
                 },
                 keys,
                 lookahead: self.fx.limiter.lookahead,
+                cpu,
             };
             self.units
                 .process(&mut self.inserts, transport, sl, sr, &ctx);
@@ -2480,8 +2545,9 @@ impl Track {
         for d in self.chain.devices() {
             match d {
                 devices::Device::Plugins => {
-                    for p in self.inserts.iter_mut().flatten() {
-                        p.process(transport, &[], sl, sr);
+                    for (s, p) in self.inserts.iter_mut().enumerate() {
+                        let Some(p) = p else { continue };
+                        chain::timed(cpu, cpu::insert(s), || p.process(transport, &[], sl, sr));
                     }
                 }
                 devices::Device::Eq => self.eq.process(sl, sr),
@@ -3163,6 +3229,20 @@ impl Engine {
     /// The master chain, then the fader; the meters read what leaves.
     /// `end`: the timeline frame the block ends on (the master's automation is read there).
     fn master_chain(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool, end: u64) {
+        let row = self.status.cpu_row(MASTER_TRACK).is_some();
+        let started = if row { cpu::now() } else { 0 };
+        self.master_lane(left, right, lookahead, end);
+        if let Some(total) = self
+            .status
+            .cpu_row(MASTER_TRACK)
+            .and_then(|r| r.get(cpu::LANE))
+        {
+            cpu::add(total, cpu::now().wrapping_sub(started));
+        }
+    }
+
+    /// [`Engine::master_chain`]'s work.
+    fn master_lane(&mut self, left: &mut [f32], right: &mut [f32], lookahead: bool, end: u64) {
         if self.master_units.on {
             self.master_free(left, right, lookahead, end);
             return;
@@ -3246,6 +3326,7 @@ impl Engine {
             },
             keys: [None; routing::SIDECHAINS],
             lookahead,
+            cpu: self.status.cpu_row(MASTER_TRACK),
         };
         units.process(&mut [], &transport, left, right, &ctx);
         raise_peak(
@@ -3427,6 +3508,9 @@ impl Engine {
         outs: &mut [[&mut [f32]; 2]],
     ) {
         debug_assert_eq!(left.len(), right.len());
+        // The CPU meter: the whole call against the time its audio lasts (cpu).
+        let sampled = self.status.cpu_begin(left.len().min(right.len()));
+        let started = if sampled { cpu::now() } else { 0 };
         if let Some(p) = &self.pool {
             p.enter();
         }
@@ -3532,6 +3616,10 @@ impl Engine {
             .recording
             .store(self.recording, Ordering::Relaxed);
         self.status.counting.store(self.counting, Ordering::Relaxed);
+        if sampled {
+            cpu::add(&self.status.cpu_ticks, cpu::now().wrapping_sub(started));
+            cpu::add(&self.status.cpu_sampled, n as u64);
+        }
         // The next block's tracks that nothing live reaches, on the workers until it comes.
         self.ahead_launch(n);
         pool::leave();
@@ -5538,6 +5626,21 @@ fn render_track(
     w: &mut Scratch,
     b: &mut LaneBuf,
 ) -> Pending {
+    // The whole lane's time is its Performance Impact (cpu).
+    let row = cx.status.cpu_at(ti);
+    chain::timed(row, cpu::LANE, || render_lane(cx, rt, track, ti, w, b, row))
+}
+
+/// [`render_track`]'s work; `cpu` is the lane's row of CPU totals.
+fn render_lane(
+    cx: &BlockCx<'_>,
+    rt: &RtView<'_>,
+    track: &mut Track,
+    ti: usize,
+    w: &mut Scratch,
+    b: &mut LaneBuf,
+    cpu: Option<&[AtomicU64]>,
+) -> Pending {
     let (n, from, rolling, beat, nt, returns) =
         (cx.n, cx.from, cx.rolling, cx.beat, cx.nt, cx.returns);
     let (transport, tl) = (cx.transport, cx.tl);
@@ -5815,8 +5918,11 @@ fn render_track(
         if rt.midi_to[ti].is_some() {
             events.clear();
         }
+        // The instrument's time, for its card (cpu::INSTRUMENT).
+        let inst_from = cpu.map_or(0, |_| cpu::now());
         if let Some(slot) = track.rack() {
-            let (made, hits) = track.play_rack(slot, &transport, beat, events, takeover, sl, sr);
+            let (made, hits) =
+                track.play_rack(slot, &transport, beat, events, takeover, sl, sr, cpu);
             any |= made;
             if hits != 0 {
                 cx.status.track_pads[ti].fetch_or(hits, Ordering::Relaxed);
@@ -5861,6 +5967,9 @@ fn render_track(
                     cx.status.track_pads[ti].fetch_or(hits, Ordering::Relaxed);
                 }
             }
+        }
+        if let Some(total) = cpu.and_then(|r| r.get(cpu::INSTRUMENT)) {
+            cpu::add(total, cpu::now().wrapping_sub(inst_from));
         }
     }
     if monitoring && track.routed {
@@ -5965,7 +6074,7 @@ fn render_track(
                 (&kl[..n], &kr[..n])
             });
         }
-        track.run_chain(&transport, beat, sl, sr, key);
+        track.run_chain(&transport, beat, sl, sr, key, cpu);
         // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
         raise_peak(&cx.status.track_reduction[ti], 0.0 - track.comp.reduction);
     }

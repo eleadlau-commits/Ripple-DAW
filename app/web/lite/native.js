@@ -127,6 +127,13 @@ export class NativeLink extends EngineLink {
     window.ipc.postMessage(JSON.stringify(m));
   }
   ready() { return true; }
+  // Which lane's devices the status's CPU row is for (engine.js cpuWatch).
+  cpuWatch(lane) {
+    lane = lane ?? null;
+    if (this.cpuWatched === lane) return;
+    this.cpuWatched = lane;
+    this.send({ type: 'cpuwatch', lane });
+  }
   sendDevices(lane, m) { this.send({ type: 'devices', track: lane, ...m }); }
 
   // Sends a message and waits for the answer of type `type`.
@@ -163,6 +170,8 @@ export class NativeLink extends EngineLink {
       this.status.loudness = (m.loudness || [null, null, null]).map((v) => (v == null ? -Infinity : v));
       this.status.counting = m.counting || 0;
       this.status.retimed = m.retimed || 0;
+      // The CPU meters (cpumeter.js): { load, tracks, inst, returns, master, watch, row }.
+      this.status.cpu = m.cpu || null;
       // Each track in the session: [lane, then mixwasm.js sessionView's numbers]; the others idle.
       this.status.session = Array.from({ length: this.tracks }, () => null);
       for (const row of m.session || []) this.status.session[row[0]] = sessionView(row, 1);

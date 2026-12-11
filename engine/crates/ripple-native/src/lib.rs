@@ -782,6 +782,12 @@ pub enum Msg {
     Spectrum {
         on: bool,
     },
+    /// The lane whose devices' CPU loads the status carries (a track, `RETURN_LANE + r`,
+    /// `0xffff` the master), or none.
+    Cpuwatch {
+        #[serde(default)]
+        lane: Option<usize>,
+    },
     Gain {
         track: usize,
         gain: f32,
@@ -1331,6 +1337,9 @@ pub struct Backend {
     ara_tracks: Vec<ara::AraTrack>,
     ara_tempo: (f64, (u32, u32)),
     ara_updates: ripple_vst3::Updates,
+    /// The CPU meters, and the lane whose devices the status carries (`cpuwatch`).
+    cpu: ripple_engine::cpu::Meters,
+    cpu_watch: Option<usize>,
 }
 
 impl Backend {
@@ -1341,6 +1350,7 @@ impl Backend {
         // The engine's workers run as audio threads do.
         ripple_engine::pool::set_thread_init(audio::worker_init);
         let (engine, ctl) = ripple_engine::new(config);
+        let cpu = ripple_engine::cpu::Meters::new(ctl.status());
         let b = Backend {
             ctl,
             samples: HashMap::new(),
@@ -1368,6 +1378,8 @@ impl Backend {
             ara_tracks: Vec::new(),
             ara_tempo: (120.0, (4, 4)),
             ara_updates: Default::default(),
+            cpu,
+            cpu_watch: None,
         };
         (b, engine)
     }
@@ -1723,6 +1735,10 @@ impl Backend {
                 }
             }
             Msg::Loudreset => self.send(Command::ResetLoudness),
+            Msg::Cpuwatch { lane } => {
+                self.cpu.watch(self.ctl.status(), lane);
+                self.cpu_watch = lane;
+            }
             Msg::Spectrum { on } => {
                 self.spectrum = on.then(|| {
                     use ripple_engine::master::{Spectrum, BANDS, SCOPE};
@@ -2472,8 +2488,33 @@ impl Backend {
         self.ctl.status().clone()
     }
 
+    /// The CPU meters for the status (engine.js `status.cpu`): the engine's load, each
+    /// track's, return's and the master's Performance Impact, each track's instrument's, and
+    /// the watched lane's devices ([`ripple_engine::cpu::ROW`]), as shares of the deadline.
+    fn cpu_status(&mut self) -> Value {
+        let st = self.ctl.status().clone();
+        self.cpu.update(&st);
+        let r = |v: f32| (v * 10_000.0).round() / 10_000.0;
+        let m = &self.cpu;
+        let tracks: Vec<f32> = (0..self.tracks).map(|t| r(m.lane(t, &st))).collect();
+        let inst: Vec<f32> = (0..self.tracks).map(|t| r(m.instrument(t, &st))).collect();
+        let returns: Vec<f32> = (0..ripple_engine::RETURNS)
+            .map(|i| r(m.lane(ripple_engine::RETURN_LANE + i, &st)))
+            .collect();
+        json!({
+            "load": r(m.load()),
+            "tracks": tracks,
+            "inst": inst,
+            "returns": returns,
+            "master": r(m.lane(ripple_engine::MASTER_TRACK, &st)),
+            "watch": self.cpu_watch,
+            "row": self.cpu_watch.map(|_| m.row().iter().map(|&v| r(v)).collect::<Vec<f32>>()),
+        })
+    }
+
     /// What the page shows: the worklet's `status` message.
     pub fn status(&mut self) -> Value {
+        let cpu = self.cpu_status();
         let st = self.ctl.status();
         // Sandboxed plug-ins whose process crashed: the page shows them as "crashed: reload".
         let crashed: Vec<[i64; 2]> = self
@@ -2556,6 +2597,7 @@ impl Backend {
                 .collect()
         };
         json!({
+            "cpu": cpu,
             "probes": probes,
             "spectrum": spectrum,
             "type": "status",

@@ -7,6 +7,8 @@ import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFlo
 import { simplerFloats } from '../../../core/sound4.js';
 import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
 import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE } from '../../../core/lite.js';
+import { WASM_ENV } from './wasmenv.js';
+import { CPU_ROW } from './cpumeter.js';
 
 // The master, in the device and automation messages and as an Audio From
 // (ripple_engine::MASTER_TRACK): the song's MASTER_LANE.
@@ -88,6 +90,7 @@ export class EngineLink {
       this.status.counting = st.counting;
       this.status.session = st.session;
       this.status.retimed = st.retimed; // scene tempos that landed on their frames
+      this.status.cpu = st.cpu; // cpumeter.js
       for (const fn of this.listeners) fn(this.status);
     }
   }
@@ -293,7 +296,7 @@ export class EngineLink {
     });
     this.probeBuf = frames;
     // An analyser of its own, so the output's spectrum keeps its smoothing.
-    this.probeAnalyser ||= new WebAssembly.Instance(new WebAssembly.Module(this.wasm), {}).exports;
+    this.probeAnalyser ||= new WebAssembly.Instance(new WebAssembly.Module(this.wasm), WASM_ENV).exports;
     const a = this.probeAnalyser;
     // Each pointer first: making the analyser's room may grow its memory.
     const at = a.rl_spectrum_in_ptr();
@@ -412,6 +415,13 @@ export class EngineLink {
       if (this.ready()) this.sendsSent.set(lane, key);
     }
     if (t.devices) this.devices(lane, t.devices, t.devCtx);
+  }
+  // Which lane's devices the CPU meters read (status.cpu.row; null: none): the device view's.
+  cpuWatch(lane) {
+    lane = lane ?? null;
+    if (this.cpuWatched === lane || !this.node) return;
+    this.cpuWatched = lane;
+    this.send({ type: 'cpuwatch', lane });
   }
   // The engine slots of an owner's devices (kept per device while it lives).
   slotsOf(lane) {
@@ -564,7 +574,7 @@ export class EngineLink {
       this.scopeWait = resolve;
       this.node.port.postMessage({ type: 'scope', buf }, [buf.buffer]);
     });
-    this.analyser ||= new WebAssembly.Instance(new WebAssembly.Module(this.wasm), {}).exports;
+    this.analyser ||= new WebAssembly.Instance(new WebAssembly.Module(this.wasm), WASM_ENV).exports;
     const a = this.analyser;
     new Float32Array(a.memory.buffer, a.rl_spectrum_in_ptr(), SCOPE).set(frames);
     return new Float32Array(a.memory.buffer, a.rl_spectrum(), BANDS).slice();
@@ -589,9 +599,19 @@ export function keepPads(status, pads) {
 }
 
 export function readStatus(s) {
-  const t = (s.length - HEAD) / (3 + SESSION_FIELDS);
+  const t = (s.length - HEAD - RETURNS - 2 - CPU_ROW) / (5 + SESSION_FIELDS);
   const ses = HEAD + 3 * t;
+  const c = ses + SESSION_FIELDS * t;
   return {
+    cpu: {
+      load: s[6],
+      tracks: Float32Array.from(s.subarray(c, c + t)),
+      inst: Float32Array.from(s.subarray(c + t, c + 2 * t)),
+      returns: Float32Array.from(s.subarray(c + 2 * t, c + 2 * t + RETURNS)),
+      master: s[c + 2 * t + RETURNS],
+      row: Float32Array.from(s.subarray(c + 2 * t + RETURNS + 1, c + 2 * t + RETURNS + 1 + CPU_ROW)),
+      watch: s[c + 2 * t + RETURNS + 1 + CPU_ROW] >= 0 ? s[c + 2 * t + RETURNS + 1 + CPU_ROW] : null,
+    },
     session: Array.from({ length: t }, (_, i) => sessionView(s, ses + i * SESSION_FIELDS)),
     position: s[0], master: [s[1], s[2]], counting: s[3], seq: s[4], retimed: s[5],
     masterReductions: [s[7], s[8]], loudness: [s[9], s[10], s[11]],

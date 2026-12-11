@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stretchWith, detectWith, renderWith, transientsWith, autoWarpWith, changedRegion, splice, srcAt } from './warp.js';
 import { clipWarp } from './mixwasm.js';
+import { WASM_ENV } from './wasmenv.js';
 
 const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
-const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
 
 test('stretching keeps the level and changes the length', () => {
   const n = 48000;
@@ -129,7 +130,7 @@ test('auto-warp puts a marker on each bar of a long recording, on its hits', () 
 
 test('the worklet\'s clip warp hands the engine a live Complex clip with its hits and sound', () => {
   // An engine of its own (another instance), a recording, a clip warped as it plays.
-  const e = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+  const e = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
   e.rl_init(128, 2, 2, 4096);
   const n = 48000 * 4;
   const id = e.rl_sample_new(n);

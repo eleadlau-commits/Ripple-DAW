@@ -340,6 +340,7 @@ mod tests {
                 clock: crate::effects::Clock::STOPPED,
                 keys: [None; crate::routing::SIDECHAINS],
                 lookahead: false,
+                cpu: None,
             };
             for _ in 0..40 {
                 u.process(&mut l, &mut r, &ctx);

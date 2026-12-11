@@ -905,3 +905,23 @@ body.panel-window > [hidden] { display: none; }
 .macro-curve path { fill: none; stroke: #c58cff; stroke-width: 1.5; }
 button.macro-shape.on { color: #c58cff; border-color: #c58cff; }
 .chain-rack .macro-panel .rack-macros { grid-template-columns: repeat(4, auto); }
+/* CPU meters (cpumeter.js): the top bar's, Performance Impact on the strips, a device's load in its title. */
+.cpu-meter { display: flex; align-items: center; gap: 5px; font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); white-space: nowrap; }
+.cpu-meter .cpu-label { font: inherit; letter-spacing: 0.04em; }
+.cpu-meter i { display: block; width: 34px; height: 6px; border-radius: 3px; background: var(--panel-2); position: relative; overflow: hidden; transform: none !important; }
+.cpu-meter i::after { content: ''; position: absolute; inset: 0; background: var(--accent); transform-origin: left; transform: scaleX(var(--load, 0)); }
+.cpu-meter .cpu-text { min-width: 3.2em; text-align: right; color: var(--text); }
+.cpu-meter.busy .cpu-text { color: #e0b446; }
+.cpu-meter.hot .cpu-text { color: #ff5f56; }
+.cpu-meter.busy i::after { background: #e0b446; }
+.cpu-meter.hot i::after { background: #ff5f56; }
+.impact { display: flex; gap: 2px; align-items: flex-end; height: 8px; margin: 2px auto; justify-content: center; }
+.impact i { display: block; width: 4px; background: var(--panel-2); border-radius: 1px; }
+.impact i:nth-child(1) { height: 3px; } .impact i:nth-child(2) { height: 4px; } .impact i:nth-child(3) { height: 5px; }
+.impact i:nth-child(4) { height: 6px; } .impact i:nth-child(5) { height: 8px; }
+.impact i.on { background: var(--accent); }
+.impact[data-bars="4"] i.on, .impact[data-bars="5"] i.on { background: #e0b446; }
+.dev-cpu { margin-left: auto; padding: 0 4px; font: 600 10px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); white-space: nowrap; }
+.dev-cpu:empty { display: none; }
+.dev-cpu.busy { color: #e0b446; }
+.plug-slot .dev-cpu { margin-left: 6px; }

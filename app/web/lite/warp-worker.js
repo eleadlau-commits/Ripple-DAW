@@ -1,13 +1,14 @@
 // Runs warp.js's stretch, warp renders, detection and auto-warp off the page's thread. Recordings given
 // with an id are kept for the next request about them.
 import { stretchWith, detectWith, renderWith, transientsWith, autoWarpWith } from './warp.js';
+import { WASM_ENV } from './wasmenv.js';
 
 let w = null;
 const kept = new Map(); // id → { left, right }
 let staged = null; // the id whose audio is in the module now
 self.onmessage = (e) => {
   const m = e.data;
-  if (m.type === 'init') { w = new WebAssembly.Instance(new WebAssembly.Module(m.wasm), {}).exports; return; }
+  if (m.type === 'init') { w = new WebAssembly.Instance(new WebAssembly.Module(m.wasm), WASM_ENV).exports; return; }
   try {
     if (m.id != null && m.left) kept.set(m.id, { left: m.left, right: m.right });
     const src = m.id != null ? kept.get(m.id) : m;

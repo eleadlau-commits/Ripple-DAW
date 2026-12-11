@@ -1,4 +1,5 @@
 import { applyRoute, applySynth2, applySynth3, applyInstrumentSample, applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip, setTempoMap, setSlot, retime, SESSION_FIELDS, clipShape, clipWarp, applyZone, applyWavetable, applyDevices } from './lite/mixwasm.js';
+import { WASM_ENV } from './lite/wasmenv.js';
 // Ripple's engine on the browser's audio thread. The page passes the WebAssembly module's bytes
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
@@ -10,7 +11,7 @@ class RippleEngine extends AudioWorkletProcessor {
   constructor(options) {
     super();
     const { wasm, maxBlock, tracks, clipsPerTrack } = options.processorOptions;
-    this.w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+    this.w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
     // Room for 4096 frames of delay compensation (ripple-wasm BROWSER_LATENCY): the spectral
     // devices are 2048 frames late, and the other tracks wait for them.
     this.w.rl_init(maxBlock, tracks, clipsPerTrack, 4096);
@@ -69,7 +70,7 @@ class RippleEngine extends AudioWorkletProcessor {
         // blocks to copy in).
         if (m.left.length <= CHUNK || m.now) while (this.imports.length) this.importSlice();
         break;
-      case 'status-back': if (m.s?.length === HEAD + (3 + SESSION_FIELDS) * this.tracks && (this.statusPool ||= []).length < 4) this.statusPool.push(m.s); break;
+      case 'status-back': if (m.s?.length === statusSize(this.tracks) && (this.statusPool ||= []).length < 4) this.statusPool.push(m.s); break;
       case 'scope': {
         // The page's own buffer comes and goes back, so this makes no garbage.
         m.buf.set(this.view(w.rl_scope_ptr(), m.buf.length));
@@ -98,6 +99,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'offset': w.rl_record_offset(m.frames); break;
       case 'loop': w.rl_loop(m.start, m.end); break;
       case 'tempo': w.rl_tempo(m.bpm, m.beats, m.unit || 4, m.offset); break;
+      case 'cpuwatch': this.cpuLane = m.lane ?? -1; if (w.rl_cpu_watch) w.rl_cpu_watch(this.cpuLane); break;
       case 'tempomap': setTempoMap(w, m.points, m.meters, m.offset); break;
       // The tempo kept on the beat: the engine moves the playhead, so it counts as a seek.
       case 'timing': retime(w, m); if (m.seq != null) this.seq = m.seq; break;
@@ -182,15 +184,18 @@ class RippleEngine extends AudioWorkletProcessor {
 }
 
 // The status, packed in one Float64Array the page hands back ('status-back'), so the audio
-// thread makes no arrays: [position, master L, master R, counting, seq, tempo changes landed, (unused),
+// thread makes no arrays: [position, master L, master R, counting, seq, tempo changes landed, CPU load,
 // glue reduction, limiter reduction, momentary, short-term, integrated, the RETURNS returns'
 // peaks…, peaks…, reductions…, Drum Rack pads hit (bits)…, each track's session (SESSION_FIELDS
-// numbers)…] (engine.js readStatus).
+// numbers)…, then the CPU meters: each track's Performance Impact…, its instrument's…, each
+// return's…, the master's, the watched lane's row (CPU_ROW), the watched lane (-1 none)] (engine.js readStatus).
 const RETURNS = 8;
 const HEAD = 12 + RETURNS;
+const CPU_ROW = 70; // ripple_engine::cpu::ROW (cpumeter.js)
+const statusSize = (t) => HEAD + (5 + SESSION_FIELDS) * t + RETURNS + 2 + CPU_ROW;
 RippleEngine.prototype.postStatus = function (w) {
   const t = this.tracks;
-  const s = (this.statusPool ||= []).pop() || new Float64Array(HEAD + (3 + SESSION_FIELDS) * t);
+  const s = (this.statusPool ||= []).pop() || new Float64Array(statusSize(t));
   s[0] = w.rl_position(); s[1] = w.rl_master_peak(0); s[2] = w.rl_master_peak(1);
   s[3] = w.rl_counting(); s[4] = this.seq || 0; s[5] = w.rl_retimed();
   s[7] = w.rl_master_reduction(0); s[8] = w.rl_master_reduction(1);
@@ -206,6 +211,22 @@ RippleEngine.prototype.postStatus = function (w) {
   const ptr = w.rl_session_ptr(t);
   if (this.sesView?.buffer !== w.memory.buffer || this.sesView.byteOffset !== ptr) this.sesView = new Float64Array(w.memory.buffer, ptr, SESSION_FIELDS * t);
   s.set(this.sesView, HEAD + 3 * t);
+  // The CPU meters (ripple-wasm cpu.rs), worked out since the last status.
+  if (w.rl_cpu_update) {
+    w.rl_cpu_update();
+    s[6] = w.rl_cpu_load();
+    const c = HEAD + (3 + SESSION_FIELDS) * t;
+    for (let i = 0; i < t; i++) {
+      s[c + i] = w.rl_cpu_track(i);
+      s[c + t + i] = w.rl_cpu_instrument(i);
+    }
+    for (let r = 0; r < RETURNS; r++) s[c + 2 * t + r] = w.rl_cpu_track(0x1000 + r);
+    s[c + 2 * t + RETURNS] = w.rl_cpu_track(0xffff);
+    const ptr = w.rl_cpu_row_ptr();
+    if (this.cpuView?.buffer !== w.memory.buffer || this.cpuView.byteOffset !== ptr) this.cpuView = new Float32Array(w.memory.buffer, ptr, CPU_ROW);
+    s.set(this.cpuView, c + 2 * t + RETURNS + 1);
+    s[c + 2 * t + RETURNS + 1 + CPU_ROW] = this.cpuLane ?? -1;
+  }
   this.port.postMessage({ type: 'status', s }, [s.buffer]);
 };
 

@@ -301,6 +301,19 @@ const shot = process.argv[3];
     // Meters move in the frame: play, and the return's meter rises.
     await page.keyboard.press('Space');
     await page.waitForFunction(() => /scaleY\(0\.[0-8]/.test(document.querySelector('#mixer .strip.ret:nth-child(3) .meter-v i')?.style.transform || ''), null, { timeout: 5000 });
+    // The CPU meters (cpumeter.js), while it plays: the top bar's, Performance Impact on each
+    // strip, and the device cards' loads in their titles. (The browser's clock is whole
+    // milliseconds, so a light track's reading is mostly 0 here; worklet.test.mjs checks
+    // readings, the desktop app's are exact.)
+    await page.waitForFunction(() => Number(document.getElementById('cpu').dataset.load) > 0, null, { timeout: 15000 });
+    assert.match(await page.textContent('#cpu .cpu-text'), /^(<1|\d+)%$/);
+    assert.match(await page.getAttribute('#cpu', 'title'), /^CPU: the audio engine takes/);
+    assert.equal(await page.locator('#mixer .strip .impact').count(), strips[0], 'Performance Impact on every strip');
+    await page.waitForFunction(() => document.querySelector('#mixer .strip.track .impact')?.dataset.load != null, null, { timeout: 5000 });
+    assert.match(await page.getAttribute('#mixer .strip.track >> nth=0 >> .impact', 'title'), /^Performance Impact: (<1|\d+)% of the audio deadline$/);
+    assert.equal(await page.evaluate(() => ripple.engine.status.cpu.watch), 0, 'the device view’s lane is watched');
+    await page.waitForFunction(() => ['eq', 'comp'].every((k) => /%$/.test(document.querySelector(`#devices .device[data-device="${k}"] .dev-cpu`)?.textContent || '')), null, { timeout: 15000 });
+    assert.match(await page.textContent('#devices .device[data-device="eq"] .dev-cpu'), /^(<1|\d+)%$/);
     await page.keyboard.press('Space');
     await page.keyboard.press('Alt+m');
     await page.waitForTimeout(100);

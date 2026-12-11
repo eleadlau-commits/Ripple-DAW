@@ -13,7 +13,7 @@ const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
 // Where a click on track 0 comes out (frames) when track 1 has Spectral Time, in an engine
 // made with `room` frames for delay compensation.
 function clickAt(room) {
-  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
   w.rl_init(128, 2, 2, room);
   const n = 48000;
   const id = w.rl_sample_new(n);
@@ -46,6 +46,7 @@ test('the browser engine waits for a track with a spectral device', () => {
 // lead: the null test is that the export with the delays is the plain one, sample for sample.
 import { render, renderTo, masterPass, masterOff, linedUp } from './render.js';
 import { renderStems } from './stems.js';
+import { WASM_ENV } from './wasmenv.js';
 
 function clickJob(late) {
   const n = 20000;
