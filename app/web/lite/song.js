@@ -156,6 +156,9 @@ export const frozenClip = (lane, f, room = null) => L.frozenClipOf(lane, f, room
 // Recordings at least this long (seconds) get auto-warp markers when they come in.
 export const AUTO_WARP_SECONDS = 30;
 
+// A track's own automation targets (fader, pan, sends), worked out once.
+let TRACK_TARGETS = null;
+
 export class Song {
   constructor(engine) {
     this.engine = engine;
@@ -198,7 +201,7 @@ export class Song {
   clips() { return [...this.audioClips(), ...this.midiClips()]; }
   audioClips() { return this.roomId ? L.clipsOf(this.world, this.roomId) : []; }
   // Grooves from the pool move the notes as the clips play.
-  midiClips() { const t = this.tempo(), pool = L.groovePoolOf(this.room); return this.roomId ? L.midiClipsOf(this.world, this.roomId).map((c) => L.midiView(c, t, pool)) : []; }
+  midiClips() { return this.roomId ? L.midiViewsOf(this.world, this.roomId, this.tempo(), L.groovePoolOf(this.room)) : []; }
   // A track with its MIDI effects as the engine's numbers (a following Scale takes its clips' key).
   // With devCtx, what its devices' numbers need: the clip scale a following Scale takes, and
   // which of their parameters are automated (an automated delay time leaves the tempo).
@@ -244,7 +247,7 @@ export class Song {
   // and for each device parameter that has an envelope (its own, or a MIDI clip's), by the
   // device's slot (engine.unitParam). The engine must have the devices first (engine.fx).
   autoTargets(t, clips = []) {
-    const out = L.AUTOMATABLE.filter((a) => !a.device).map((a) => ({ key: a.key, param: a.param }));
+    const out = (TRACK_TARGETS ||= L.AUTOMATABLE.filter((a) => !a.device).map((a) => ({ key: a.key, param: a.param })).map(Object.freeze)).slice();
     const keys = new Set([...Object.keys(t.automation || {}), ...clips.flatMap((c) => Object.keys(c.envelopes || {}))]);
     for (const k of keys) {
       const d = L.devOfKey(k);
@@ -299,6 +302,7 @@ export class Song {
 
   reset() {
     this.audio = new Map();
+    this.laneSynced = new Map(); // another song: every track is sent again
     this.rendered = new Map();
     this.ready = new Map();
     this.inflight = new Map();
@@ -775,7 +779,8 @@ export class Song {
     // groups never looks like a loop to the engine half way through.
     const tracks = this.engineTracks();
     const midi = this.playedMidiClips(), tempoNow = this.tempo();
-    const routeKey = (t) => JSON.stringify([t.output, L.routeOf(t)]);
+    const routeKeys = new Map(); // each track's, worked out once this sync
+    const routeKey = (t) => { let k = routeKeys.get(t); if (k == null) routeKeys.set(t, (k = JSON.stringify([t.output, L.routeOf(t)]))); return k; };
     const changedRoutes = tracks.filter((t) => this.routePlaced.get(t.lane) !== routeKey(t));
     for (const t of changedRoutes) this.engine.route(t.lane, null, null);
     for (const t of changedRoutes) { this.engine.route(t.lane, t.output, L.routeOf(t)); this.routePlaced.set(t.lane, routeKey(t)); }
@@ -792,17 +797,37 @@ export class Song {
     for (const t of tracks) {
       if (this.monitorPlaced.get(t.lane) !== t.monitor) { this.engine.monitor?.(t.lane, t.monitor); this.monitorPlaced.set(t.lane, t.monitor); }
     }
+    // MIDI clips by lane, once (not a pass over them all per track).
+    const midiOf = new Map();
+    for (const c of midi) midiOf.set(c.lane, [...(midiOf.get(c.lane) || []), c]);
+    this.laneSynced ||= new Map();
     for (const t of tracks) {
       this.engine.track(t.lane, t);
+      // A plain track (no automation, plug-ins, racks, samples or clip envelopes) that is as it
+      // was at the last sync (the same kept settings, routes and clip scale) has nothing new for
+      // the engine: a 500-track song syncs only what changed.
+      const laneClips = midiOf.get(t.lane) || [];
+      const kept = L.keptOf(t);
+      const plain = kept && !this.offline && this.freezing == null && !Object.keys(t.automation).length && !t.plugins.length
+        && (!t.instrument || (t.instrumentKind || 'synth') === 'synth') && L.flatDevices(t.devices).length === t.devices.length
+        && !t.devices.some((d) => d.kind === 'hybrid' || L.isRackKind?.(d.kind)) && !laneClips.some((c) => c.envelopes && Object.keys(c.envelopes).length);
+      const sig = plain ? `${routeKey(t)}|${JSON.stringify(laneClips.map((c) => (c.scale?.on ? c.scale : 0)))}` : null;
+      const was = this.laneSynced.get(t.lane);
+      if (plain && was?.kept === kept && was.sig === sig && was.gen === this.engine.generation) continue;
+      this.laneSynced.delete(t.lane);
       this.engine.fx(t.lane, this.withMidiFx(t));
       await this.syncIrs(t.lane, t.devices);
       // What plays its notes: its instrument, or its Instrument or Drum Rack's chains'
       // instruments on their chain lanes (core/lite.js instrumentTargets).
       await this.syncInstruments(t);
-      const laneMidi = midi.filter((c) => c.lane === t.lane);
+      const laneMidi = laneClips;
       // Clip envelopes saved under a device's old key move the device that key names now.
       const envMidi = laneMidi.map((c) => (c.envelopes ? { ...c, envelopes: Object.fromEntries(Object.entries(c.envelopes).map(([k, v]) => [L.resolveKey(t, k), v])) } : c));
-      for (const { key: k, param } of this.autoTargets(t, envMidi)) {
+      const targets = this.autoTargets(t, envMidi);
+      const envelopes = envMidi.some((c) => c.envelopes && Object.keys(c.envelopes).length);
+      for (const { key: k, param } of targets) {
+        // Nothing to play and nothing placed before: nothing to send (most of a big song's).
+        if (!t.automation[k] && !envelopes && !this.autoPlaced.has(`${t.lane}:${param}`)) continue;
         // An envelope overridden by hand, or being written over, isn't played (autorec.js); MIDI
         // clips' envelopes take the track's place while they play.
         const points = this.autoMuted(t.lane, k) ? [] : A.playedAutomation(t.automation[k], k, envMidi, tempoNow);
@@ -813,7 +838,7 @@ export class Song {
         this.engine.automation(t.lane, param, points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]));
       }
       // Devices' envelopes placed before whose device (or slot) is gone: taken off.
-      this.dropStaleUnits(t.lane, this.autoTargets(t, envMidi));
+      this.dropStaleUnits(t.lane, targets);
       // Plug-in parameters (the desktop app plays plug-ins; the browser keeps them in the song).
       if (this.engine.pluginAutomation) {
         const keys = new Set([...Object.keys(t.automation).filter((k) => L.plugOfKey(k)), ...laneMidi.flatMap((c) => Object.keys(c.envelopes || {})).filter((k) => L.plugOfKey(k)), ...[...this.plugAutoPlaced.keys()].filter((k) => k.startsWith(`${t.lane}|`)).map((k) => k.split('|')[1])]);
@@ -827,6 +852,8 @@ export class Song {
           this.engine.pluginAutomation(t.lane, slot, id, points.map(([s, v, c]) => [Math.round(s * RATE), v, c || 0]));
         }
       }
+      // Heard by an engine: kept as synced.
+      if (plain && this.engine.ready?.()) this.laneSynced.set(t.lane, { kept, sig, gen: this.engine.generation });
     }
     if (this.engine.native) {
       await this.syncPlugins();

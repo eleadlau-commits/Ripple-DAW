@@ -1178,6 +1178,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     key,
     run,
     commands: cmds.list,
+    registry: cmds, // its keys, which the shortcut editor changes
     resize: () => { size(); clampScroll(); draw(); },
     get id() { return st.id; },
     get selection() { return [...st.sel]; },

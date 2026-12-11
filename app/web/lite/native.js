@@ -126,6 +126,8 @@ export class NativeLink extends EngineLink {
   send(m) {
     window.ipc.postMessage(JSON.stringify(m));
   }
+  ready() { return true; }
+  sendDevices(lane, m) { this.send({ type: 'devices', track: lane, ...m }); }
 
   // Sends a message and waits for the answer of type `type`.
   ask(m, type = m.type) {

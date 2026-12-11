@@ -177,6 +177,12 @@ struct EditorWindow {
 }
 
 /// Shows a message box with what went wrong (there is no console).
+/// Whether a window the page asks for is one of its panel windows: an empty one (about:blank),
+/// which the page fills with a panel (app/web/lite/detach.js).
+pub fn panel_window(url: &str) -> bool {
+    matches!(url, "" | "about:blank")
+}
+
 pub fn fail(msg: &str) {
     let text: Vec<u16> = format!("{msg}\0").encode_utf16().collect();
     let title: Vec<u16> = "Ripple Workspace\0".encode_utf16().collect();
@@ -671,6 +677,16 @@ pub fn run() -> Result<(), String> {
             }
         })
         .with_url("http://ripple.localhost/app/web/index.html")
+        // The page's own panel windows (the mixer, devices or browser on another screen:
+        // app/web/lite/detach.js) are empty windows it fills itself; WebView2 makes them as
+        // windows of its own, sharing the page's process. Nothing else opens a window.
+        .with_new_window_req_handler(|url, _features| {
+            if panel_window(&url) {
+                wry::NewWindowResponse::Allow
+            } else {
+                wry::NewWindowResponse::Deny
+            }
+        })
         .with_devtools(cfg!(debug_assertions))
         .build(&window)
         .map_err(|e| format!("WebView2 could not start: {e}"))?;
@@ -890,4 +906,17 @@ pub fn run() -> Result<(), String> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::panel_window;
+
+    #[test]
+    fn only_the_pages_own_empty_windows_open() {
+        assert!(panel_window("about:blank"));
+        assert!(panel_window(""));
+        assert!(!panel_window("https://example.com/"));
+        assert!(!panel_window("http://ripple.localhost/app/web/index.html"));
+    }
 }

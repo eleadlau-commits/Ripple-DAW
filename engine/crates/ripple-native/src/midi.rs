@@ -232,16 +232,16 @@ pub fn record_seconds(played_ns: u64, clock: &ClockPoint) -> f64 {
 /// that listen change while it is held.
 #[derive(Debug, Clone)]
 pub struct Router {
-    held: [u64; 128],
+    held: [Tracks; 128],
     /// The tracks the sustain pedal went down on.
-    pedal: u64,
+    pedal: Tracks,
 }
 
 impl Default for Router {
     fn default() -> Self {
         Self {
-            held: [0; 128],
-            pedal: 0,
+            held: [Tracks::default(); 128],
+            pedal: Tracks::default(),
         }
     }
 }
@@ -254,18 +254,18 @@ impl Router {
         kind: EventKind,
         number: u8,
         value: f32,
-        targets: u64,
+        targets: Tracks,
         mut out: impl FnMut(usize),
     ) {
         let mut to = targets;
         if kind == EventKind::Cc && number == 64 {
             if value >= 0.5 {
-                self.pedal |= targets;
+                self.pedal = self.pedal.or(targets);
             } else {
-                to |= std::mem::take(&mut self.pedal);
+                to = to.or(std::mem::take(&mut self.pedal));
             }
         }
-        for t in bits(to) {
+        for t in to.iter() {
             out(t);
         }
     }
@@ -277,40 +277,82 @@ impl Router {
         &mut self,
         pitch: u8,
         velocity: u8,
-        targets: u64,
+        targets: Tracks,
         mut out: impl FnMut(usize, f32),
     ) {
         let p = pitch as usize & 127;
         let held = std::mem::take(&mut self.held[p]);
-        for t in bits(held) {
+        for t in held.iter() {
             out(t, 0.0);
         }
         if velocity > 0 {
             self.held[p] = targets;
-            for t in bits(targets) {
+            for t in targets.iter() {
                 out(t, velocity as f32 / 127.0);
             }
         }
     }
 }
 
-fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
+/// The most tracks the keyboard can play at once (the page's `MAX_TRACKS`).
+pub const MIDI_TRACKS: usize = 512;
+const WORDS: usize = MIDI_TRACKS / 64;
+
+/// A set of tracks, one bit each (tracks 0..[`MIDI_TRACKS`]); copied, never allocated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tracks([u64; WORDS]);
+
+impl Tracks {
+    pub fn or(self, other: Tracks) -> Tracks {
+        let mut out = self;
+        for (a, b) in out.0.iter_mut().zip(other.0) {
+            *a |= b;
         }
-        let t = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        Some(t)
-    })
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
+    /// The tracks in it, lowest first.
+    pub fn iter(self) -> impl Iterator<Item = usize> {
+        self.0.into_iter().enumerate().flat_map(|(i, mut w)| {
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let t = w.trailing_zeros() as usize;
+                w &= w - 1;
+                Some(i * 64 + t)
+            })
+        })
+    }
 }
 
-/// The tracks listening to the keyboard as a bit mask (tracks 0..63).
-pub fn targets_mask(tracks: &[usize]) -> u64 {
-    tracks
-        .iter()
-        .filter(|&&t| t < 64)
-        .fold(0, |m, &t| m | 1 << t)
+/// [`Tracks`] shared between the page's thread and the MIDI callbacks, without a lock.
+#[derive(Debug, Default)]
+pub struct SharedTracks([AtomicU64; WORDS]);
+
+impl SharedTracks {
+    pub fn load(&self) -> Tracks {
+        Tracks(std::array::from_fn(|i| self.0[i].load(Ordering::Relaxed)))
+    }
+
+    pub fn store(&self, t: Tracks) {
+        for (a, w) in self.0.iter().zip(t.0) {
+            a.store(w, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The tracks listening to the keyboard (those past [`MIDI_TRACKS`] left out).
+pub fn targets_mask(tracks: &[usize]) -> Tracks {
+    let mut out = Tracks::default();
+    for &t in tracks.iter().filter(|&&t| t < MIDI_TRACKS) {
+        out.0[t / 64] |= 1 << (t % 64);
+    }
+    out
 }
 
 /// Told of each note played: the device's name, channel (0..15), pitch, velocity (0..127, 0
@@ -335,7 +377,7 @@ struct State {
     on_clock: Option<OnClock>,
     live: LiveInput,
     router: Router,
-    targets: Arc<AtomicU64>,
+    targets: Arc<SharedTracks>,
     mapped: Arc<Mapped>,
     clock: Arc<audio::Shared>,
     on_note: OnNote,
@@ -361,12 +403,12 @@ impl State {
         });
         let at = frame_for(played, &clock);
         let live = &mut self.live;
-        let targets = self.targets.load(Ordering::Relaxed);
+        let targets = self.targets.load();
         match m {
             Message::Note { pitch, velocity } => {
                 // A mapped note presses its control; a note-off still ends one held from before.
                 let targets = if self.mapped.note(device, channel, pitch) {
-                    0
+                    Tracks::default()
                 } else {
                     targets
                 };
@@ -429,7 +471,7 @@ impl MidiInputs {
     /// callbacks').
     pub fn new(
         live: LiveInput,
-        targets: Arc<AtomicU64>,
+        targets: Arc<SharedTracks>,
         mapped: Arc<Mapped>,
         clock: Arc<audio::Shared>,
         on_note: OnNote,
@@ -786,6 +828,15 @@ mod tests {
         r.route(61, 64, targets_mask(&[2]), |_, _| {});
         r.route(61, 100, targets_mask(&[2]), |t, v| got.push((t, v)));
         assert_eq!(got, vec![(2, 0.0), (2, 100.0 / 127.0)]);
-        assert_eq!(targets_mask(&[0, 63, 64, 99]), 1 | 1 << 63);
+        assert_eq!(
+            targets_mask(&[0, 63, 64, 511, 512])
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![0, 63, 64, 511]
+        );
+        assert!(targets_mask(&[]).is_empty());
+        let shared = SharedTracks::default();
+        shared.store(targets_mask(&[3, 300]));
+        assert_eq!(shared.load().iter().collect::<Vec<_>>(), vec![3, 300]);
     }
 }

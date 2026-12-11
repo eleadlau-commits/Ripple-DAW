@@ -320,7 +320,10 @@ check page is `app/web/engine-check.html`.
 | Ctrl+Alt+W | Warp on or off on the selected audio clips |
 | Ctrl+Alt+M, Alt+M | Mixer |
 | Ctrl+Alt+T | Insert a return track |
-| Ctrl+K | All commands |
+| Ctrl+K, Ctrl+Shift+P | All commands: fuzzy search, the ones you ran last first, each with its keys |
+| Ctrl+, | Keyboard shortcuts: change any command's keys (a key in use says where; Reset; Export and Import as JSON; kept on this computer) |
+| Ctrl+T, Ctrl+Alt+Shift+T | Insert an audio or MIDI track after the selected one; drag a track's head to move it, Ctrl+Alt+↑ ↓; Ctrl+Delete deletes |
+| Ctrl+Alt+Shift+M, D, B | The mixer, the devices or the browser in a window of their own (again, or closing it: back) |
 
 The devices along the bottom belong to the selected track: an EQ (low cut, low and high shelves,
 a bell, with its curve), a compressor (with its gain reduction) and a send to each return track,
