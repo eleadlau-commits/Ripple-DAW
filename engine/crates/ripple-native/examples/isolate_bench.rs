@@ -76,8 +76,8 @@ fn stats(mut v: Vec<Duration>) -> (f64, f64, f64) {
     (mean, us(v[v.len() * 99 / 100]), us(*v.last().unwrap()))
 }
 
-/// Times `BLOCKS` blocks of `n` frames: paced (a block every period, the callback marked) and
-/// back to back.
+/// Times `BLOCKS` blocks of `n` frames: paced (a block every period, the callback marked at its
+/// start and end) and back to back (no callback running: an export's or a worker's waits).
 fn time(n: usize, mut block: impl FnMut(&mut [f32], &mut [f32])) -> [(f64, f64, f64); 2] {
     let period = Duration::from_secs_f64(n as f64 / 48_000.0);
     let (mut l, mut r) = (vec![0.25f32; n], vec![0.25f32; n]);
@@ -95,6 +95,7 @@ fn time(n: usize, mut block: impl FnMut(&mut [f32], &mut [f32])) -> [(f64, f64, 
         let t = Instant::now();
         block(&mut l, &mut r);
         paced.push(t.elapsed());
+        sandbox::end_callback();
     }
     let mut busy = Vec::with_capacity(BLOCKS);
     for _ in 0..BLOCKS {
@@ -431,6 +432,9 @@ fn main() {
         let mut four: Vec<_> = (0..4)
             .map(|_| sandbox::spawn(&path, info.clone(), n, Mode::Realtime).unwrap())
             .collect();
+        let lost = |four: &[(sandbox::SandboxControl, sandbox::Sandboxed)]| {
+            four.iter().map(|(c, _)| c.late()).sum::<u64>()
+        };
         row(
             "4 VST3 gains in a row, one by one",
             n,
@@ -440,6 +444,8 @@ fn main() {
                 }
             }),
         );
+        let apart = lost(&four);
+        println!("  {apart} late");
         let runs = sandbox::runs();
         row(
             "4 VST3 gains in a row, as a run",
@@ -461,7 +467,7 @@ fn main() {
             "  {} of {} blocks as a run; {} late",
             sandbox::runs() - runs,
             2 * BLOCKS + 200,
-            four.iter().map(|(c, _)| c.late()).sum::<u64>()
+            lost(&four) - apart
         );
         drop(four);
 
