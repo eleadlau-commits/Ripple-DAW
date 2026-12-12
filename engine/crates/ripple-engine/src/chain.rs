@@ -1524,14 +1524,23 @@ pub(crate) fn run_list(
     depth: usize,
 ) {
     let row = ctx.cpu;
-    for &e in list {
+    let mut i = 0;
+    while i < list.len() {
+        let e = list[i];
+        i += 1;
         if e >= INSERT_BASE {
-            let s = (e - INSERT_BASE) as usize;
-            if let Some(p) = inserts.get_mut(s).and_then(Option::as_mut) {
-                timed(row, crate::cpu::insert(s), || {
-                    p.process(transport, &[], left, right)
-                });
+            // This insert and the ones right after it, together: plug-ins that can run as one
+            // ([`crate::Plugin::process_run`], sandboxes handing the block on) do.
+            let mut slots = [0usize; crate::INSERTS];
+            let mut k = 0;
+            slots[k] = (e - INSERT_BASE) as usize;
+            k += 1;
+            while k < crate::INSERTS && i < list.len() && list[i] >= INSERT_BASE {
+                slots[k] = (list[i] - INSERT_BASE) as usize;
+                k += 1;
+                i += 1;
             }
+            crate::run_inserts(inserts, &slots[..k], transport, left, right, row);
             continue;
         }
         let Some(place) = pool.get_mut(e as usize) else {

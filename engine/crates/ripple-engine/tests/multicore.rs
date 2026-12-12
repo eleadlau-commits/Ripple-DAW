@@ -614,7 +614,7 @@ fn workers_make_the_same_mix_bit_for_bit() {
 /// anticipative processing; every frame of the output and the stems, and how many tracks were
 /// rendered ahead.
 fn play_steady(workers: usize, ahead: bool, block: usize) -> (Vec<f32>, Vec<f32>, u64) {
-    let (out, stems, s) = play_deep(workers, ahead, block, 1, false, true);
+    let (out, stems, s, _) = play_deep(workers, ahead, block, 1, false, true, false);
     (out, stems, s.tracks)
 }
 
@@ -629,10 +629,16 @@ fn play_deep(
     depth: usize,
     map: bool,
     live: bool,
-) -> (Vec<f32>, Vec<f32>, ripple_engine::ahead::AheadStats) {
+    size: bool,
+) -> (Vec<f32>, Vec<f32>, ripple_engine::ahead::AheadStats, usize) {
     let (mut e, mut ctl) = engine(workers, 256);
     e.set_anticipative(ahead);
-    e.set_anticipative_depth(depth);
+    if size {
+        // Rings for this block and depth (M25), not for the engine's 256 frames.
+        e.size_ahead(depth, block);
+    } else {
+        e.set_anticipative_depth(depth);
+    }
     for cmd in song(&ctl) {
         if !live
             && matches!(
@@ -700,7 +706,7 @@ fn play_deep(
     }
     let s = e.ahead_stats();
     assert_eq!(s.missed, 0, "every block came as predicted");
-    (out, stems, s)
+    (out, stems, s, e.ahead_ring_bytes())
 }
 
 #[test]
@@ -737,8 +743,8 @@ fn tracks_rendered_ahead_make_the_same_mix_bit_for_bit() {
 #[test]
 fn tracks_rendered_several_blocks_ahead_make_the_same_mix_bit_for_bit() {
     for (block, depth, map) in [(128, 4, false), (64, 8, false), (128, 8, true)] {
-        let (one, one_stems, _) = play_deep(0, false, block, 1, map, false);
-        let (many, many_stems, s) = play_deep(3, true, block, depth, map, false);
+        let (one, one_stems, _, _) = play_deep(0, false, block, 1, map, false, false);
+        let (many, many_stems, s, _) = play_deep(3, true, block, depth, map, false, false);
         assert!(s.tracks > 10 * 300, "tracks went ahead: {s:?}");
         assert!(s.deepest > 1, "more than a block ahead: {s:?}");
         let first = one
@@ -755,6 +761,32 @@ fn tracks_rendered_several_blocks_ahead_make_the_same_mix_bit_for_bit() {
                 .zip(&many_stems)
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
             "{block} frames, {depth} deep: the stems differ"
+        );
+    }
+}
+
+/// M25: rings sized for the block and the depth (and its growth) hold what the engine's own
+/// did, for a fraction of the memory, bit for bit; the depth reported is at least the one asked.
+#[test]
+fn rings_sized_by_depth_make_the_same_mix_bit_for_bit() {
+    for (block, depth, map) in [(64, 4, false), (128, 2, true)] {
+        let (one, _, _, _) = play_deep(0, false, block, 1, map, false, false);
+        let (_, _, _, full) = play_deep(3, true, block, depth, map, false, false);
+        let (many, _, s, sized) = play_deep(3, true, block, depth, map, false, true);
+        assert!(s.tracks > 10 * 300, "tracks went ahead: {s:?}");
+        assert!(s.deepest > 1, "more than a block ahead: {s:?}");
+        assert!(s.depth as usize >= depth, "{s:?}");
+        assert!(
+            sized * 2 <= full,
+            "{block} frames, {depth} deep: {sized} bytes against {full}"
+        );
+        let first = one
+            .iter()
+            .zip(&many)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(
+            first, None,
+            "{block} frames, {depth} deep: differs at {first:?}"
         );
     }
 }
@@ -1284,4 +1316,21 @@ fn a_track_sending_cv_goes_one_block_ahead_and_stays_the_same() {
         ahead > 0 && deep >= 4,
         "with no interface it goes ahead ({ahead}, {deep})"
     );
+}
+
+/// M25: the depth adapts. Callbacks back to back leave the workers no gap, so they fall behind
+/// and the depth grows past the two blocks asked (by [`ripple_engine::ahead::ADAPT_EXTRA`] at
+/// most); the mix is the same whatever the depth.
+#[test]
+fn the_depth_grows_while_the_workers_fall_behind() {
+    let (mut e, _ctl) = lone_track(true);
+    e.set_anticipative_depth(2);
+    let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+    for _ in 0..200 {
+        e.process(&mut l, &mut r);
+    }
+    let s = e.ahead_stats();
+    assert!(s.behind > 0, "{s:?}");
+    assert!(s.depth > 2, "{s:?}");
+    assert!(s.depth as usize <= 2 + ripple_engine::ahead::ADAPT_EXTRA);
 }

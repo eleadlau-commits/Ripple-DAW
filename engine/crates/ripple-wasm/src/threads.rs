@@ -51,6 +51,9 @@ pub extern "C" fn rl_workers() -> u32 {
     crate::with(|st| st.engine.config().workers as u32)
 }
 
+/// The Web Audio render quantum: the worklet's blocks.
+const QUANTUM: usize = 128;
+
 /// Renders the tracks nothing live reaches `depth` blocks ahead on the workers (0: off), as
 /// the desktop app does ([`ripple_engine::Engine::set_anticipative_depth`]). Nothing without
 /// workers.
@@ -58,7 +61,9 @@ pub extern "C" fn rl_workers() -> u32 {
 pub extern "C" fn rl_anticipative(depth: u32) -> i32 {
     crate::with(|st| {
         st.engine.set_anticipative(depth > 0);
-        st.engine.set_anticipative_depth(depth.max(1) as usize);
+        // Rings for the worklet's 128-frame quanta at this depth (M25; asked once, as the
+        // engine is set up, before it plays).
+        st.engine.size_ahead(depth.max(1) as usize, QUANTUM);
         0
     })
 }
