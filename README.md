@@ -193,7 +193,17 @@ many it leaves, with a search or on its own. **Contextual Browsing** (Live 13's)
 title and the browser shows only what fits in its place (that device and its presets first,
 then the others of its kind of device, then plug-ins); ↑ ↓ pick, ← → jump to the previous or
 next device, Enter loads it there, Esc ends. A mixer slot opens it the same way
-(`app/web/lite/contextual.js` `openContextual(target)`).
+(`app/web/lite/contextual.js` `openContextual(target)`), and so do the end of the chain
+(right-click or Alt-click its "+", or double-click the empty space after it: what fits there)
+and a track's header (right-click: a MIDI track's instrument, an audio track's chain end).
+**Swap to similar** (Live 12's): ‹ › on the Sampler, the Drum Sampler and the selected Drum Rack
+pad load the sample before or after in the list of sounds most like the one the swapping began
+from; each swap is one undo step, and after Ctrl+Z › goes on from the sample now loaded
+(`swap.js`). The background analysis covers everything in the browser, Packs and Places
+included, and shows its progress in the browser's foot (*Analysing 37 of 200*); factory sounds
+are made and analysed in the worker, so the page stays free. A row dragged onto a mixer strip's
+device slots goes where the line shows (an audio effect or its preset at that place in the
+chain; anything else as a drop on the track).
 
 **Master chain:** click the master meter (top right) or press Ctrl+M. The device panel then
 shows the master's EQ, glue compressor and limiter (look-ahead, brickwall at its ceiling), then
