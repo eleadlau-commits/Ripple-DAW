@@ -3,11 +3,18 @@
 //
 // The card names the patch and shows a knob for each of its parameters (named, ranged and
 // united by the patch: core/devices/pd-patch.js), each automatable and mappable as any device's.
-// Load… takes a .pd file from the computer. In the desktop app, Edit in Pd writes the patch into
-// the song's Patches folder and opens it there in Pd (whatever opens .pd files); when the window
-// comes back to the front the patch is read back, and Reload reads it on demand: a changed
-// patch is one undo step, its parameters keeping their positions by name. The browser has no
-// Pd: a note on the card says the sound passes through (an instrument is silent).
+// Load… takes a .pd file from the computer, Library picks one of the bundled patches
+// (app/web/patches). In the desktop app, Edit in Pd writes the patch into the song's Patches
+// folder and opens it there in Pd (whatever opens .pd files); when the window comes back to the
+// front the patch is read back, and Reload reads it on demand: a changed patch is one undo step,
+// its parameters keeping their positions by name. The browser plays patches too, through Pd
+// built as a module of its own (pd-bridge.js), loaded when a song first needs it; while it loads,
+// or if it can't, a note on the card says so (the sound then passes through).
+//
+// Three views, one at a time: Knobs; Parameters (each [r param-NAME] receiver with its range,
+// default, unit and value now); Console (what Pd said when the patch loaded, what it prints as it
+// plays, and a warning if it makes Pd allocate memory on the audio thread: message-rate objects
+// such as [list], [pipe] or [text] do, which can glitch the sound under load).
 //
 // The Patches folder mirrors the song's patches (writePatches, on Save and Edit): one file per
 // patch, a name taken by two different patches made unique (patchFiles). The song carries every
@@ -16,33 +23,16 @@
 import * as L from '../../../core/lite.js';
 import { DEVICE_MODULES, INSTRUMENTS } from '../../../core/devices/registry.js';
 import * as P from '../../../core/devices/pd-patch.js';
-import { roomOf } from '../../../core/model.js';
+import { libraryFor } from '../../../core/devices/pd-library.js';
 import { projectFolder } from './autosave.js';
+import { songPatches } from './pd-web.js';
 
+export { songPatches };
 export const PATCH_FOLDER = 'Patches';
-const PATCH_KINDS = ['pdEffect', 'pdMidi', 'pdInstrument'];
 const utf8 = (s) => new TextEncoder().encode(s);
 // A message at the bottom of the window (app.js listens).
 const toast = (text) => window.dispatchEvent(new CustomEvent('ripple:toast', { detail: text }));
 const text8 = (b) => new TextDecoder().decode(b);
-
-// Every patch in the song: [{ lane, id (the device's), kind, settings }], tracks, returns and
-// the master alike, racks' chains included (a track's own instrument is its chain's first
-// device, kept as one with the track's settings).
-export function songPatches(world, roomId) {
-  const room = roomOf(world, roomId);
-  if (!room) return [];
-  const owners = [
-    ...L.tracksOf(world, roomId),
-    ...L.returnsOf(room).map((r, i) => ({ ...r, lane: L.RETURN_LANE + i })),
-    { ...L.masterTrack(room), lane: L.MASTER_LANE },
-  ];
-  const out = [];
-  for (const t of owners) {
-    for (const d of L.flatDevices(t.devices || [])) if (PATCH_KINDS.includes(d.kind)) out.push({ lane: t.lane, id: d.id, kind: d.kind, settings: d });
-  }
-  return out;
-}
 
 // The file each patch is kept in: its own name, unless a different patch has it already (then
 // "Name 2.pd", ...). The same patch on two devices shares its file. Returns a Map entry → name.
@@ -181,24 +171,91 @@ const fmt = (p, share) => {
   return p.unit ? `${t} ${p.unit}` : t;
 };
 
-// The card's body for settings `x`: the patch's name and buttons, a note in the browser, and a
-// knob per parameter. `knob(label, field, opts)` makes a knob bound to the settings; `load(s)`
-// sets new settings as one undo step; `entryOf()` finds this patch in the song.
+// ---- Consoles: what each patch said, by its number (ripple_pd::console) ----
+
+// hash (16 hex digits) → { errors, text (kept to its last CONSOLE_KEEP characters),
+// allocating (ticks that made Pd allocate), dropped }
+export const consoles = new Map();
+const CONSOLE_KEEP = 20000;
+export const hashHex = (text) => P.pdHash(text).toString(16).padStart(16, '0');
+
+// Adds an engine's console reports to `consoles` (pure: the tests feed it).
+export function takeReports(list) {
+  for (const r of list || []) {
+    const c = consoles.get(r.hash) || { errors: '', text: '', allocating: 0, dropped: 0 };
+    c.errors = r.errors || '';
+    c.text = (c.text + (r.text || '')).slice(-CONSOLE_KEEP);
+    c.allocating = Math.max(c.allocating, r.allocating || 0);
+    c.dropped = r.dropped || 0;
+    consoles.set(r.hash, c);
+  }
+}
+
+// The cards showing a patch's console or warning, each with its update(); the engine is asked
+// once a second while any is on screen.
+const watchers = new Set();
+let polling = null;
+function watch(engine, w) {
+  watchers.add(w);
+  if (polling || !engine?.pdConsole) return;
+  const tick = async () => {
+    for (const x of [...watchers]) if (!x.el.isConnected) watchers.delete(x);
+    if (!watchers.size) { polling = null; return; }
+    try { takeReports(await engine.pdConsole()); } catch { /* the next tick asks again */ }
+    for (const x of watchers) x.update();
+    polling = setTimeout(tick, 1000);
+  };
+  polling = setTimeout(tick, 0);
+}
+
+// Which view each patch device's card shows ('knobs', 'params', 'console'), by device.
+const views = new Map();
+
+// The note for the browser while Pd loads or when it couldn't: null when it plays.
+function pdNote(engine, kind) {
+  const state = engine?.pdStatus?.() || 'none';
+  if (state === 'ready' || engine?.native) return null;
+  const away = kind === 'pdInstrument' ? 'the instrument is silent' : kind === 'pdMidi' ? 'the notes pass through' : 'the sound passes through';
+  if (state === 'missing') return `Pure Data couldn’t load here (${engine.pdError || 'not built'}): ${away}.`;
+  return `Loading Pure Data… until it plays, ${away}.`;
+}
+
+// The card's body for settings `x`: the patch's name and buttons, a note while Pd isn't playing
+// here, and the view chosen: knobs, the parameters' table or the console. `knob(label, field,
+// opts)` makes a knob bound to the settings; `load(s)` sets new settings as one undo step;
+// `entryOf()` finds this patch in the song.
 function patchBody(kit, x, { knob, load, entryOf, kind }) {
   const { h, group, buttons, engine, song } = kit;
   const native = !!engine?.native;
   const params = P.pdParams(x.patch?.text);
+  const hash = typeof x.patch?.text === 'string' ? hashHex(x.patch.text) : null;
   const head = h('div', 'pd-patch');
   const name = h('span', 'pd-name', x.patch?.name || 'Patch');
   name.title = `${params.length} parameter${params.length === 1 ? '' : 's'} ([r param-NAME] in the patch)`;
-  head.append(name);
+  const warn = h('span', 'pd-warn', '⚠');
+  warn.hidden = true;
+  head.append(name, warn);
   const button = (text, title, fn, cls = '') => {
     const b = h('button', `dev-on text pd-${cls || text.toLowerCase()}`, text);
     b.title = title;
     b.onclick = (e) => { e.stopPropagation(); fn(); };
     return b;
   };
+  // The bundled library's patches of this kind.
+  const lib = libraryFor(kind);
+  const pick = h('select', 'pd-library');
+  pick.title = 'Load a patch from Ripple’s library (CC0): it is kept with the song';
+  pick.append(new Option('Library…', ''), ...lib.map((p) => new Option(p.name, p.file)));
+  pick.onclick = (e) => e.stopPropagation();
+  pick.onchange = async () => {
+    const p = lib.find((q) => q.file === pick.value);
+    pick.value = '';
+    if (!p) return;
+    await load(P.withPatch(p.file, p.text), `Load ${p.name}`);
+    if (native) syncPatchFolder(song).catch(() => {});
+  };
   const bar = buttons(
+    lib.length ? pick : null,
     button('Load…', 'Load a Pure Data patch (.pd) from the computer: it is kept with the song', async () => {
       const got = await choosePatch();
       if (!got) return;
@@ -214,18 +271,89 @@ function patchBody(kit, x, { knob, load, entryOf, kind }) {
   const top = h('div', 'pd-top');
   top.append(head, bar);
   const els = [top];
-  if (!native) {
-    const note = h('small', 'pd-note', kind === 'pdInstrument'
-      ? 'Patches play in the desktop app (Pure Data inside). Here the instrument is silent.'
-      : kind === 'pdMidi'
-        ? 'Patches play in the desktop app (Pure Data inside). Here the notes pass through.'
-        : 'Patches play in the desktop app (Pure Data inside). Here the sound passes through.');
+  const noteText = pdNote(engine, kind);
+  if (noteText) {
+    const note = h('small', 'pd-note', noteText);
     els.push(note);
+    // Shown again when Pd has loaded (or failed).
+    if (typeof window !== 'undefined') {
+      const done = () => { const t = pdNote(engine, kind); if (t) note.textContent = t; else note.remove(); };
+      window.addEventListener('ripple:pd', done, { once: true });
+    }
   }
-  const knobs = params.map((p, i) => knob(p.name, P.PARAM_FIELDS[i], {
-    min: 0, max: 1, step: 0.002, reset: P.paramShare(p, p.default), show: (v) => fmt(p, v),
-  }));
-  els.push(knobs.length ? group('Parameters', ...knobs) : h('small', 'pd-note', 'This patch has no parameters: add [r param-NAME] receivers to it.'));
+  // The three views.
+  const e0 = entryOf();
+  const key = `${kind}:${e0.lane}:${e0.id}`;
+  const view = views.get(key) || 'knobs';
+  const tabs = h('div', 'pd-tabs');
+  const body = h('div', 'pd-view');
+  const show = (v) => {
+    views.set(key, v);
+    for (const t of tabs.children) t.classList.toggle('on', t.dataset.view === v);
+    body.replaceChildren(...render(v));
+    update();
+  };
+  for (const [v, label] of [['knobs', 'Knobs'], ['params', 'Parameters'], ['console', 'Console']]) {
+    const t = h('button', `pd-tab${v === view ? ' on' : ''}`, label);
+    t.dataset.view = v;
+    t.onclick = (e) => { e.stopPropagation(); show(v); };
+    tabs.append(t);
+  }
+  let consoleEls = null;
+  function render(v) {
+    consoleEls = null;
+    if (v === 'params') {
+      if (!params.length) return [h('small', 'pd-note', 'This patch has no parameters: add [r param-NAME] receivers to it.')];
+      const table = h('table', 'pd-params');
+      const headRow = h('tr');
+      for (const c of ['Parameter', 'Receiver', 'Range', 'Default', 'Now']) headRow.append(h('th', null, c));
+      table.append(headRow);
+      params.forEach((p, i) => {
+        const row = h('tr');
+        const unit = p.unit ? ` ${p.unit}` : '';
+        row.append(h('td', null, p.name), h('td', 'pd-recv', `[r param-${p.name}]`), h('td', null, `${p.min} – ${p.max}${unit}`),
+          h('td', null, `${p.default}${unit}`), h('td', 'pd-now', fmt(p, x[P.PARAM_FIELDS[i]])));
+        table.append(row);
+      });
+      return [table];
+    }
+    if (v === 'console') {
+      const pre = h('pre', 'pd-console');
+      const alloc = h('small', 'pd-alloc');
+      const clear = button('Clear', 'Clear what the console shows (what the patch prints next still comes in)', () => {
+        const c = consoles.get(hash);
+        if (c) c.text = '';
+        update();
+      }, 'clear');
+      consoleEls = { pre, alloc };
+      return [alloc, pre, clear];
+    }
+    const knobs = params.map((p, i) => knob(p.name, P.PARAM_FIELDS[i], {
+      min: 0, max: 1, step: 0.002, reset: P.paramShare(p, p.default), show: (v) => fmt(p, v),
+    }));
+    return [knobs.length ? group('Parameters', ...knobs) : h('small', 'pd-note', 'This patch has no parameters: add [r param-NAME] receivers to it.')];
+  }
+  // Shows what the console knows of this patch: its text, and the warning.
+  function update() {
+    const c = hash ? consoles.get(hash) : null;
+    const allocating = c?.allocating || 0;
+    warn.hidden = !allocating;
+    warn.title = allocating ? `This patch made Pd allocate memory on the audio thread in ${allocating} tick${allocating === 1 ? '' : 's'}: see its Console` : '';
+    if (consoleEls) {
+      const said = [c?.errors ? `Loading:\n${c.errors.trim()}` : '', c?.text || ''].filter(Boolean).join('\n');
+      consoleEls.pre.textContent = said || (c ? 'Nothing printed yet. [print] in the patch writes here.' : 'The patch isn’t playing yet.');
+      consoleEls.pre.scrollTop = consoleEls.pre.scrollHeight;
+      consoleEls.alloc.textContent = allocating
+        ? `⚠ Allocates on the audio thread (${allocating} tick${allocating === 1 ? '' : 's'} so far): message-rate objects such as [list], [pipe] or [text] reserve memory as they run, which can glitch under load. Prefer fixed-size tables and signal objects.`
+        : 'No allocation on the audio thread.';
+      consoleEls.alloc.classList.toggle('bad', !!allocating);
+      if (c?.dropped) consoleEls.alloc.textContent += ` (${c.dropped} bytes of text were too many to keep.)`;
+    }
+  }
+  body.append(...render(view));
+  update();
+  els.push(tabs, body);
+  if (hash) watch(engine, { el: top, update });
   return els;
 }
 

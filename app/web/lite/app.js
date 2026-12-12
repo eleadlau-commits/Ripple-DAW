@@ -18,8 +18,8 @@ import { syncPatchFolder } from './pd-card.js'; // also gives the patch devices 
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom } from './midi-input.js';
-import { attachExpression, exprInBeats } from './mpe.js';
-import { detectTempo, barsOf, passesOf, quantizeBeats, capturedSpan } from './capture.js';
+import { exprInBeats } from './mpe.js';
+import { detectTempo, barsOf, passesOf, takeNotes, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
 import { createSurfaces } from './surfaces/index.js';
 import { createSync } from './sync.js';
@@ -226,9 +226,9 @@ const mixActions = {
   // Audio From changed: an armed or monitoring track listens to its new input at once.
   inputChanged: (lane) => { if (ui.armed.has(lane) || ui.tracks[lane]?.monitor === 'in') listenToInput(lane); },
   // The mixer's device slots (mixslots.js): one shown in the devices panel, and the browser
-  // opened on one (browser.js openContextual where it has it; else hot-swap).
+  // opened on one or on an empty strip's slot (browser.js contextual: Contextual Browsing).
   showDevice: (lane, id) => showDevice(lane, id),
-  openContextual: (target) => (browser.openContextual ? browser.openContextual(target) : browser.hotSwap(target)),
+  openContextual: (target) => browser.contextual(target),
 };
 // Shows a device of a track, return or the master in the devices panel, flashed into view.
 function showDevice(lane, id) {
@@ -2078,11 +2078,11 @@ async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
   const tm = L.tempoMapOf(song.room);
   const grid = recGrid();
   const S = loop ? loop.start / RATE : 0, E = loop ? loop.end / RATE : 0;
-  const passes = passesOf(events, loop ? E : to, to, loop ? E - S : 0);
+  // The punch locators keep only what was played between them. Each note keeps its own
+  // expression (MPE, poly aftertouch) played while it was held: two fingers on one pitch are
+  // two notes, each with its own (capture.js takeNotes).
+  const { passes, notes } = takeNotes(events, midi.recordedExpression(), { loopEnd: loop ? E : to, to, loopLen: loop ? E - S : 0, punch });
   const looped = !!loop && passes.length > 1;
-  // The punch locators keep only what was played between them.
-  // Each note keeps its own expression (MPE, poly aftertouch) played while it was held.
-  const notes = attachExpression(L.punchNotes(passes.flat(), punch), midi.recordedExpression());
   let range = looped ? [Math.min(from, S), E] : [from, to];
   range = [Math.max(range[0], punch[0]), Math.min(range[1], punch[1])];
   // Controllers, unless the loop wrapped (their times would fold).

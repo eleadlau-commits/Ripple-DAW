@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { realFft, stft, istft, resample } from './spectral.js';
-import { specInput, ispecChannel, applyModel, segmentPlan, segmentWeights, separate, SOURCES, NFFT, runsFor } from './demucs.js';
+import { specInput, ispecChannel, applyModel, segmentPlan, segmentWeights, separate, shareResidual, SOURCES, NFFT, runsFor } from './demucs.js';
 
 const ref = JSON.parse(readFileSync(new URL('./fixtures/ml-reference.json', import.meta.url)));
 const close = (a, b, tol, what) => {
@@ -129,8 +129,8 @@ test('the whole separation, with a stand-in network that splits the mix in four,
     const sum = new Float32Array(n);
     for (const k of SOURCES) { const y = out[k][ch]; assert.equal(y.length, n); for (let i = 0; i < n; i++) sum[i] += y[i]; }
     let worst = 0;
-    for (let i = 2000; i < n - 2000; i++) worst = Math.max(worst, Math.abs(sum[i] - x[i]));
-    assert.ok(worst < 2e-3, `${ch} off by ${worst}`);
+    for (let i = 0; i < n; i++) worst = Math.max(worst, Math.abs(sum[i] - x[i]));
+    assert.ok(worst < 1e-5, `${ch} off by ${worst}: the residual is shared out`);
   }
 });
 
@@ -140,4 +140,19 @@ test('a cancelled separation stops before the next segment', async () => {
   const x = Float32Array.from({ length: 48000 * 9 }, (_, i) => Math.sin(i * 0.02));
   await assert.rejects(separate(x, x, run, { cancelled: () => calls >= 1 }), /cancelled/);
   assert.equal(calls, 1);
+});
+
+test("the residual is shared by loudness, so the stems add up (as the desktop's demucs.rs)", () => {
+  const n = 5000;
+  const mix = Float32Array.from({ length: n }, (_, i) => Math.sin(i * 0.05));
+  const a = Float32Array.from(mix, (v, i) => (i < n / 2 ? 0.9 * v : 0));
+  const b = Float32Array.from(mix, (v, i) => (i >= n / 2 ? 0.9 * v : 0));
+  const c = new Float32Array(n);
+  shareResidual(mix, [a, b, c], 256);
+  for (let i = 0; i < n; i++) assert.ok(Math.abs(a[i] + b[i] + c[i] - mix[i]) < 1e-6, `${i}`);
+  assert.ok(Math.abs(a[100] - mix[100]) < 1e-6 && b[100] === 0 && c[100] === 0);
+  assert.ok(Math.abs(b[4900] - mix[4900]) < 1e-6 && a[4900] === 0);
+  const x = new Float32Array(10), y = new Float32Array(10);
+  shareResidual(new Float32Array(10).fill(0.3), [x, y], 4);
+  assert.ok([...x, ...y].every((v) => Math.abs(v - 0.15) < 1e-7));
 });
