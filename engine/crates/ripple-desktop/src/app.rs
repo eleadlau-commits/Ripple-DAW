@@ -863,6 +863,22 @@ pub fn run() -> Result<(), String> {
         *flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(UserEvent::Editor(track, slot)) => {
+                // A sandboxed plug-in's window is its sandbox's own, owned by this one (so it
+                // stays above it) and placed over it; a second click brings it to the front.
+                // If it can't open there, the page offers to run the plug-in in the app.
+                let sandboxed = backend
+                    .lock()
+                    .unwrap()
+                    .open_sandboxed_editor(track, slot, main_hwnd);
+                if let Some(opened) = sandboxed {
+                    if let Err(e) = opened {
+                        let _ = webview.evaluate_script(&format!(
+                            "window.__ripple && window.__ripple({})",
+                            json!({ "type": "editorfailed", "track": track, "slot": slot, "message": e })
+                        ));
+                    }
+                    return;
+                }
                 // One window per plug-in: a second click brings it to the front.
                 if let Some(e) = editors.values().find(|e| e.key == (track, slot)) {
                     e.window.set_focus();

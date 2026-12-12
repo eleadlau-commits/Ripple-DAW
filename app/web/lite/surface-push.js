@@ -25,7 +25,9 @@
 // and buttons sit where Push 2's do and Ripple reads them with Push 2's map. It is put into User
 // mode with its own User button (no SysEx is sent), and its pads are lit through the documented
 // default palette entries only (122 white, 123 light grey, 124 dark grey, 125 blue, 126 green,
-// 127 red).
+// 127 red). M25: Ableton's Push 3 manual and its Push 3 MIDI FAQ (help.ableton.com) still name
+// only the three ports (Live, User, External) and the expression modes (MPE, poly or mono
+// aftertouch, set on Push itself), and no SysEx, so nothing more is sent to it.
 
 export const PUSH_SYSEX = [0xf0, 0x00, 0x21, 0x1d, 0x01, 0x01];
 export const pushMode = (mode) => [...PUSH_SYSEX, 0x0a, mode, 0xf7];

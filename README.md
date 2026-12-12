@@ -63,7 +63,9 @@ another track) are rendered **a block ahead**, between callbacks (Live's
 anticipative processing, `src/ahead.rs`): the callback then only sums them beside the live tracks.
 On the desktop they go several blocks ahead (four blocks at 64 and 128 frames, two from 256:
 at most 10.7 ms), so a moment in which the workers fall behind is made up in the next gaps instead of on the
-audio thread; a track with an audio input stays one block ahead, so arming it is heard in the next
+audio thread; the depth grows by up to two blocks while they fall behind (or a sandboxed plug-in
+ahead misses blocks) and comes back after two calm seconds, and each track's ring is sized for the
+interface's buffer and that depth; a track with an audio input stays one block ahead, so arming it is heard in the next
 block, and while anything is armed or monitoring every track goes back to one block. So does a
 track whose device sends to the interface (a CV device's levels, a CV Instrument); one whose device
 hears the interface (an External device, CV In) runs live.
@@ -83,8 +85,12 @@ to the plug-in's process and back inside the block, so it adds no latency; one t
 answer in time (a hung plug-in) is bypassed for that block, and the callback never waits past
 its share. A sandboxed plug-in's track is still rendered ahead, so while the song plays its
 round trip happens on a worker between callbacks; the sandbox's process is an audio thread as
-the app's are (MMCSS on Windows). A plug-in's **In app** button runs it in the app instead (its own window opens there;
-sandboxed plug-ins show their knobs on the page), one undo step, kept in the song. ARA plug-ins
+the app's are (MMCSS on Windows). Sandboxed plug-ins next to each other in a chain play a block
+with one round trip: each plug-in's process hands its result straight to the next one's. A
+sandboxed plug-in's **Edit** opens its own window in its sandbox: a window of the sandbox's
+process, owned by the app's (so it stays above it), placed over it and resizable both ways; a
+crash closes only that window. If it can't open there, a card offers **Run in the app**. A
+plug-in's **In app** button runs it in the app instead, one undo step, kept in the song. ARA plug-ins
 always run in the app. **Isolate patches** (palette, off by default) does the same for Pure
 Data patches: each in a process of its own, moved there (and back) while it plays, at the same
 64-frame latency; a patch that crashes is bypassed with a card and **Restart**. The cost is

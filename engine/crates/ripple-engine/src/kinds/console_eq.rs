@@ -2,14 +2,19 @@
 //! design (no particular desk is modelled). A high pass and a low pass, a low band and a high
 //! band that are shelves or bells, two sweepable mid bells whose width narrows as their gain
 //! grows, a drive stage that rounds the peaks as a console's line amplifier does when pushed,
-//! and an output gain.
+//! and an output gain. M25 voices the drive as the class A amplifier of a British console
+//! (the character Live 13's release notes give its console EQ and drive): a single-ended
+//! stage is biased off centre, so it rounds one side of the wave before the other and adds
+//! mostly the second harmonic, rather than a symmetric clip's odd ones.
 //!
 //! Sources (published; no code copied):
 //! * every section is R. Bristow-Johnson's cookbook biquad ("Audio EQ Cookbook");
 //! * the gain-dependent ("proportional") Q of console bells: D. Self, *Small Signal Audio
 //!   Design*, 3rd ed. (Focal Press 2020), ch. 15 "Variable-frequency equalisers";
-//! * the drive stage is a tanh soft clip scaled to unity gain for small signals (U. Zölzer
-//!   (ed.), *DAFX*, 2nd ed., Wiley 2011, ch. 4 "Nonlinear processing").
+//! * the drive stage is a biased tanh soft clip scaled to unity gain for small signals, with a
+//!   DC blocker after it (U. Zölzer (ed.), *DAFX*, 2nd ed., Wiley 2011, ch. 4 "Nonlinear
+//!   processing": asymmetric clipping and its even harmonics); a single-ended class A stage's
+//!   even-order distortion: D. Self, *Small Signal Audio Design*, ch. 2.
 //!
 //! Nothing is allocated.
 
@@ -169,16 +174,37 @@ pub fn console_q(q: f32, db: f32) -> f32 {
     q * (0.6 + (db.abs() / 16.0).clamp(0.0, 1.0))
 }
 
-/// The drive stage's curve: a tanh soft clip whose small-signal gain is 1, harder as `drive`
-/// (0..1) grows; 0 passes the sound untouched.
+/// The drive stage's bias for a drive of 0..1 (how far off centre the class A stage sits).
 #[inline]
-pub fn console_drive(x: f32, drive: f32) -> f32 {
+pub fn console_bias(drive: f32) -> f32 {
+    0.6 * drive.clamp(0.0, 1.0)
+}
+
+/// The drive stage's numbers for a drive of 0..1: its gain into the curve, its bias, tanh of
+/// the bias and the scale that brings its small-signal gain back to 1 (d/dx tanh(g x + b) at
+/// 0 is g (1 - tanh² b)).
+#[inline]
+pub fn console_stage(drive: f32) -> [f32; 4] {
+    let g = 1.0 + 3.0 * drive.clamp(0.0, 1.0);
+    let b = console_bias(drive);
+    let bt = crate::devices::fast_tanh(b);
+    [g, b, bt, 1.0 / (g * (1.0 - bt * bt))]
+}
+
+/// The drive stage's curve before its DC blocker (`stage` from [`console_stage`]): a tanh
+/// soft clip biased by [`console_bias`], its small-signal gain held at 1, harder as the drive
+/// grows. A drive of 0 passes the sound untouched.
+#[inline]
+pub fn console_drive(x: f32, drive: f32, stage: &[f32; 4]) -> f32 {
     if drive <= 0.0 {
         return x;
     }
-    let g = 1.0 + 3.0 * drive;
-    crate::devices::fast_tanh(x * g) / g
+    let [g, b, bt, scale] = *stage;
+    (crate::devices::fast_tanh(g * x + b) - bt) * scale
 }
+
+/// The DC blocker's pole after the drive (about 5 Hz).
+const DC_POLE: f32 = 0.999_35;
 
 /// The sections for `s`, in order: high pass, low pass, low, low-mid, high-mid, high.
 pub fn sections(s: &ConsoleEqSettings) -> [Coefs; 6] {
@@ -219,6 +245,9 @@ pub struct ConsoleEq {
     filters: [Biquad; 6],
     gain: f32,
     target: f32,
+    stage: [f32; 4],
+    /// The DC blocker's last input and output, per channel.
+    dc: [[f32; 2]; 2],
 }
 
 impl ConsoleEq {
@@ -229,6 +258,10 @@ impl ConsoleEq {
         self.target = db_to_gain(s.output_db);
         if self.gain == 0.0 {
             self.gain = self.target;
+        }
+        self.stage = console_stage(s.drive);
+        if s.drive <= 0.0 {
+            self.dc = [[0.0; 2]; 2];
         }
         self.s = *s;
     }
@@ -241,14 +274,35 @@ impl ConsoleEq {
         Biquad::cascade(&mut self.filters, left, right);
         let (from, to, drive) = (self.gain, self.target, self.s.drive);
         let n = left.len().max(1);
-        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
-            let g = if from == to {
+        let ramp = |i: usize| {
+            if from == to {
                 to
             } else {
                 from + (to - from) * (i + 1) as f32 / n as f32
-            };
-            *l = console_drive(*l, drive) * g;
-            *r = console_drive(*r, drive) * g;
+            }
+        };
+        if drive <= 0.0 {
+            for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+                let g = ramp(i);
+                *l *= g;
+                *r *= g;
+            }
+        } else {
+            let st = self.stage;
+            let [[lx, ly], [rx, ry]] = &mut self.dc;
+            for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+                let g = ramp(i);
+                let (a, b) = (console_drive(*l, drive, &st), console_drive(*r, drive, &st));
+                let (oa, ob) = (a - *lx + DC_POLE * *ly, b - *rx + DC_POLE * *ry);
+                (*lx, *ly, *rx, *ry) = (a, oa, b, ob);
+                *l = oa * g;
+                *r = ob * g;
+            }
+            for v in [ly, ry] {
+                if !v.is_finite() || v.abs() < 1e-20 {
+                    *v = 0.0;
+                }
+            }
         }
         self.gain = to;
     }
@@ -287,9 +341,12 @@ mod tests {
         let w = ConsoleEqSettings::from_floats(&[1.0, 0.0, 1.0, 1e6, 99.0, f32::NAN]);
         assert_eq!((w.hp_freq, w.lp_freq, w.low_db, w.low_freq), (20.0, 20_000.0, 16.0, 30.0));
         assert!(console_q(1.0, 16.0) > console_q(1.0, 2.0));
-        assert_eq!(console_drive(0.3, 0.0), 0.3);
-        assert!((console_drive(0.001, 1.0) - 0.001).abs() < 1e-5);
-        assert!(console_drive(2.0, 1.0) < 0.3);
+        let st = console_stage(1.0);
+        assert_eq!(console_drive(0.3, 0.0, &console_stage(0.0)), 0.3);
+        assert!((console_drive(0.001, 1.0, &st) - 0.001).abs() < 1e-5);
+        assert!(console_drive(2.0, 1.0, &st) < 0.3);
+        // Class A: one side gives way before the other.
+        assert!(console_drive(-2.0, 1.0, &st).abs() > 1.5 * console_drive(2.0, 1.0, &st));
     }
 
     #[test]
@@ -333,5 +390,39 @@ mod tests {
         let driven = ConsoleEqSettings { drive: 1.0, ..flat };
         assert!(level(driven, 1000.0, 1.0) < -6.0);
         assert!(level(driven, 1000.0, 0.01).abs() < 0.1);
+    }
+
+    #[test]
+    fn the_drive_adds_mostly_the_second_harmonic() {
+        // A 1 kHz sine at -6 dBFS, driven halfway: the second harmonic stands above the third.
+        let mut eq = ConsoleEq::default();
+        eq.set(&ConsoleEqSettings {
+            drive: 0.5,
+            ..ConsoleEqSettings::default()
+        });
+        let n = 48_000;
+        let mut l: Vec<f32> = (0..n)
+            .map(|i| 0.5 * (std::f32::consts::TAU * 1000.0 * i as f32 / FS).sin())
+            .collect();
+        let mut r = l.clone();
+        for (a, b) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            eq.process(a, b);
+        }
+        let tail = &l[24_000..];
+        let at = |f: f32| {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, &v) in tail.iter().enumerate() {
+                let p = std::f64::consts::TAU * f as f64 * i as f64 / FS as f64;
+                re += v as f64 * p.cos();
+                im += v as f64 * p.sin();
+            }
+            (re * re + im * im).sqrt()
+        };
+        let (h1, h2, h3) = (at(1000.0), at(2000.0), at(3000.0));
+        assert!(h2 > h3, "{h2} {h3}");
+        assert!(h2 / h1 > 0.01 && h2 / h1 < 0.2, "{}", h2 / h1);
+        // No DC is left.
+        let mean = tail.iter().sum::<f32>() / tail.len() as f32;
+        assert!(mean.abs() < 1e-3, "{mean}");
     }
 }

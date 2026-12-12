@@ -5,6 +5,17 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 
 ## M25 · December 2026
 
+- The top bar fits any window from 1280 px: controls that have no room move into a ⋯ menu, and come back as it grows.
+- Open, Save, Add audio and Export are icons with names on hover. The Bin shows only when it holds something.
+- The + menu is a searchable popover with categories and Recent. The device panel's height is yours to drag, and kept.
+- The instrument picker is a readable list, cut-short labels show their full text, and the patch editor opens larger.
+- Edit opens a sandboxed plug-in's own window, kept in its sandbox. If it can't, Run in the app moves the plug-in.
+- Live set's first Space launches a scene. Every template track has a name, and the levels no longer clip.
+- The tour points at what is on screen, and empty views say where the clips are.
+- Lessons in Help: five short hands-on lessons on the templates, with Show me.
+- Sandboxed plug-ins next to each other play as a run, in one round trip, and render ahead as far as needed.
+- Drum Synth gets Rimshot and FX, 42 models, MPE and 130 presets. Looplet gets ping-pong and a tape motor.
+- Console EQ's drive is a class A stage, and Opto Compressor's makeup a gentle tube stage.
 - The manual is up to date: the first run, templates, Push, the patch view, sandboxes, real-time renders and recovery.
 - The manual's shortcuts and palette names are checked against the app's commands, so they stay right.
 

@@ -91,6 +91,12 @@
   {"id":"session","name":"Session View: the clip-launch grid, or back to the arrangement","keys":["Tab"]},
   {"id":"session-full","name":"Full-screen Session View: the clip grid fills the window (again: back)","keys":["Ctrl+Shift+F"]},
   {"id":"info","name":"Info View: what the control under the mouse does","keys":["?"]},
+  {"id":"lessons","name":"Lessons: short hands-on lessons on the templates","keys":[]},
+  {"id":"lesson-play-and-loop","name":"Lesson: Play and loop","keys":[]},
+  {"id":"lesson-make-a-beat","name":"Lesson: Make a beat","keys":[]},
+  {"id":"lesson-record-a-take","name":"Lesson: Record a take","keys":[]},
+  {"id":"lesson-launch-scenes","name":"Lesson: Launch scenes","keys":[]},
+  {"id":"lesson-mix-and-export","name":"Lesson: Mix and export","keys":[]},
   {"id":"help","name":"Help: the manual, every device and the keyboard shortcuts","keys":["F1"]},
   {"id":"record-session","name":"Record the Session into the Arrangement (again to stop)","keys":["Shift+F9"]},
   {"id":"session-record","name":"Session Record: armed tracks record into the selected scene's slots","keys":[]},
@@ -233,5 +239,6 @@
   {"id":"template-beat","name":"New song: Beat","keys":[]},
   {"id":"template-song","name":"New song: Song","keys":[]},
   {"id":"template-live","name":"New song: Live set","keys":[]},
-  {"id":"template-empty","name":"New song: Empty","keys":[]}
+  {"id":"template-empty","name":"New song: Empty","keys":[]},
+  {"id":"show-bin","name":"Show or hide the Bin (recordings from Flowstate)","keys":[]}
 ]

@@ -401,7 +401,12 @@ impl Returning {
         // Its callbacks keep one length: the tracks nothing live reaches go ahead, several
         // blocks deep (fewer while anything is armed or monitoring).
         engine.set_anticipative(ANTICIPATIVE.load(Ordering::Relaxed));
-        engine.set_anticipative_depth(depth_for(buffer));
+        // The rings sized for the interface's buffer and the depth (M25), here on the control
+        // side before the callback has it.
+        match buffer {
+            Some(b) => engine.size_ahead(depth_for(buffer), b as usize),
+            None => engine.set_anticipative_depth(depth_for(buffer)),
+        }
         // On an interface: the External and CV devices reach its channels.
         engine.set_interface(true);
         Self {

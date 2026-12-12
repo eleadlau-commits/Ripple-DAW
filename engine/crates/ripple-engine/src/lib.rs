@@ -645,6 +645,105 @@ pub trait Plugin: Send {
     fn live_only(&self) -> bool {
         false
     }
+    /// A plug-in that can run a run of its own kind at once (M25): the ones next to it in a
+    /// chain, with nothing between them, handed to the first's [`Plugin::process_run`]. `Some`
+    /// with itself, for that one to recognise; `None` (the default) runs alone.
+    fn run_member(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+    /// Processes itself, then each of `rest` in order, over the block, exactly as one
+    /// [`Plugin::process`] after another would (`rest` are the plug-ins after it whose
+    /// [`Plugin::run_member`] is `Some`; inserts hear no notes). Whether it did: if not, nothing
+    /// was touched and the engine processes them one by one. Same rules as `process`.
+    fn process_run(
+        &mut self,
+        rest: &mut [Option<&mut (dyn Plugin + 'static)>],
+        transport: &Transport,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        let _ = (rest, transport, left, right);
+        false
+    }
+}
+
+/// Processes the plug-ins of insert slots `slots` (in that order, empty slots skipped) over a
+/// block: runs of plug-ins that can go together ([`Plugin::process_run`]) at once, the rest one
+/// by one, each slot's time added to its total in the CPU row (a run's shared evenly).
+/// Real-time safe.
+pub(crate) fn run_inserts(
+    inserts: &mut [Option<Box<dyn Plugin>>],
+    slots: &[usize],
+    transport: &Transport,
+    left: &mut [f32],
+    right: &mut [f32],
+    cpu: Option<&[AtomicU64]>,
+) {
+    let mut lent: [Option<&mut (dyn Plugin + 'static)>; INSERTS] = Default::default();
+    for (s, p) in inserts.iter_mut().enumerate().take(INSERTS) {
+        lent[s] = p.as_deref_mut();
+    }
+    let mut i = 0;
+    while i < slots.len() {
+        let s = slots[i];
+        i += 1;
+        let Some(first) = lent.get_mut(s).and_then(Option::take) else {
+            continue;
+        };
+        // The run after it: the next plug-ins that can join (empty slots between don't count).
+        let mut rest: [Option<&mut (dyn Plugin + 'static)>; INSERTS] = Default::default();
+        let mut run = [0usize; INSERTS];
+        let mut k = 0;
+        if first.run_member().is_some() {
+            while i < slots.len() && k < INSERTS {
+                let Some(slot) = lent.get_mut(slots[i]) else {
+                    i += 1;
+                    continue;
+                };
+                let joins = match slot.as_deref_mut() {
+                    None => {
+                        i += 1;
+                        continue;
+                    }
+                    Some(p) => p.run_member().is_some(),
+                };
+                if !joins {
+                    break;
+                }
+                rest[k] = slot.take();
+                run[k] = slots[i];
+                k += 1;
+                i += 1;
+            }
+        }
+        let t0 = cpu.map(|_| cpu::now());
+        let ran = k > 0 && first.process_run(&mut rest[..k], transport, left, right);
+        if !ran {
+            if k > 0 {
+                // One by one after all: each its own time.
+                chain::timed(cpu, cpu::insert(s), || {
+                    first.process(transport, &[], left, right)
+                });
+                for (p, &slot) in rest[..k].iter_mut().zip(&run) {
+                    if let Some(p) = p {
+                        chain::timed(cpu, cpu::insert(slot), || {
+                            p.process(transport, &[], left, right)
+                        });
+                    }
+                }
+                continue;
+            }
+            first.process(transport, &[], left, right);
+        }
+        if let (Some(row), Some(t0)) = (cpu, t0) {
+            let each = cpu::now().wrapping_sub(t0) / (k as u64 + 1);
+            for slot in std::iter::once(s).chain(run[..k].iter().copied()) {
+                if let Some(total) = row.get(cpu::insert(slot)) {
+                    cpu::add(total, each);
+                }
+            }
+        }
+    }
 }
 
 /// How many plug-in parameters one track can automate at once.
@@ -2661,10 +2760,16 @@ impl Track {
         for d in self.chain.devices() {
             match d {
                 devices::Device::Plugins => {
-                    for (s, p) in self.inserts.iter_mut().enumerate() {
-                        let Some(p) = p else { continue };
-                        chain::timed(cpu, cpu::insert(s), || p.process(transport, &[], sl, sr));
-                    }
+                    const ALL: [usize; INSERTS] = {
+                        let mut a = [0; INSERTS];
+                        let mut i = 0;
+                        while i < INSERTS {
+                            a[i] = i;
+                            i += 1;
+                        }
+                        a
+                    };
+                    run_inserts(&mut self.inserts, &ALL, transport, sl, sr, cpu);
                 }
                 devices::Device::Eq => self.eq.process(sl, sr),
                 devices::Device::Comp => self.comp.process_keyed(sl, sr, keys[0]),
@@ -3570,6 +3675,27 @@ impl Engine {
         self.ahead.depth = blocks.clamp(1, ahead::MAX_DEPTH);
     }
 
+    /// Sizes the tracks' rings for blocks of `block` frames, `depth` deep and its growth
+    /// ([`ahead::ring_for`], M25: rather than [`ahead::ring_frames`] of `max_block`, which
+    /// the engine starts with), and asks for that depth. On the control side, before the
+    /// engine plays (it allocates the rings and frees the old ones); what was rendered ahead
+    /// is dropped. Callbacks of another length go ahead as their ring allows, or run live.
+    pub fn size_ahead(&mut self, depth: usize, block: usize) {
+        self.set_anticipative_depth(depth);
+        if self.pool.is_none() || self.ahead.batch.done.is_empty() {
+            return;
+        }
+        self.ahead_settle();
+        self.ahead.drop_all();
+        let ring = ahead::ring_for(depth, block, self.config.max_block);
+        self.ahead.batch.resize(ring);
+    }
+
+    /// The bytes the tracks' rings take (each track's four channels).
+    pub fn ahead_ring_bytes(&self) -> usize {
+        self.ahead.batch.rings.len() * std::mem::size_of::<f32>()
+    }
+
     /// Whether it plays on an audio interface (the desktop app's callback sets it): devices
     /// then reach the interface's own channels ([`external`]). Off in the browser, offline
     /// renders and tests, where the External devices pass their sound through.
@@ -3613,6 +3739,16 @@ impl Engine {
     /// At a callback's start: stops the workers rendering ahead (each finishes the block it
     /// is on; the rest wait for the next gap) and sees which tracks have this block.
     fn ahead_pause(&mut self) {
+        // The depth adapts (M25): it grows when the workers fell behind or a plug-in rendered
+        // ahead missed blocks.
+        if self.ahead.on {
+            let behind = self.ahead.behind();
+            self.ahead.stats.behind += behind as u64;
+            let a = &mut *self.ahead;
+            a.adapt.update(self.clock, behind, ahead::late_count());
+            a.stats.depth = a.adapt.depth(a.depth) as u64;
+        }
+        self.ahead.launched = false;
         if let Some(p) = &self.pool {
             p.pause(self.ahead.batch.first);
         }
@@ -3649,7 +3785,12 @@ impl Engine {
         let live_input = self.tracks[..nt]
             .iter()
             .any(|t| t.active && (t.arm || t.monitoring()));
-        let depth = if live_input { 1 } else { a.depth }.min(cap);
+        let depth = if live_input {
+            1
+        } else {
+            a.adapt.depth(a.depth)
+        }
+        .min(cap);
         let mut starts = [0u64; ahead::MAX_DEPTH];
         let h = ahead::predict(
             n,
@@ -3770,6 +3911,7 @@ impl Engine {
         }));
         b.arm();
         b.out = true;
+        self.ahead.launched = true;
         let ctx = b as *const ahead::AheadBatch as *const ();
         // SAFETY: the batch, the tracks, rings, slots and scratches it points at live in the
         // engine, which pauses the workers (`ahead_pause`) before it touches any of them

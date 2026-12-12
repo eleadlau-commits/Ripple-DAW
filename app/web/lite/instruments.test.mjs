@@ -135,4 +135,34 @@ test('Looplet plays its sample with each head where it is set', () => {
   // Grains at speed 2 keep the pitch.
   const grain = crossings(play1({ start: 0, length: 0.5, speed: 2, mode: 'grain' }));
   assert.ok(Math.abs(grain / one - 1) < 0.1, `${one} -> ${grain}`);
+  // M25: ping-pong over the tone half and the silent half, from the tone's end: it comes
+  // back into the tone (a plain loop over the same place would run on into the silence and
+  // wrap). A slow turn dips the level at each end.
+  assert.ok(rms(play1({ start: 0.25, length: 0.5, pingpong: true })) > 0.05, 'ping-pong sounds');
+});
+
+test('Looplet\'s tape stop holds a let-go note while the tape slows (M25)', () => {
+  const n = 48000;
+  const left = new Float32Array(n).map((_, i) => 0.5 * Math.sin((2 * Math.PI * 220 * i) / 48000));
+  const play = (stop) => {
+    const w = M.emptyWorld();
+    const room = M.makeRoom(w, { title: 'Looplet' }, 1000);
+    M.updateRoom(w, room.id, { tracks: [{ lane: 0, instrument: {} }] });
+    L.setInstrument(w, room.id, 0, 'looplet');
+    L.setTrack(w, room.id, 0, { looplet: { media: 'm1', name: 'Tone', attack: 0, release: 5, stop, heads: [{ on: true }, { on: false }, { on: false }, { on: false }] } });
+    const t = L.tracksOf(w, room.id)[0];
+    const job = {
+      tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false, devicesMsg: L.devicesMessage(t.devices, new L.DeviceSlots()) }],
+      clips: [], midi: [{ track: 0, start: 0, len: 48000, notes: [[0, 12000, 60, 1]] }],
+      master: 1, start: 0, end: 48000, samples: [{ left, right: left }], instruments: [], pads: [], samplers: [],
+    };
+    for (const x of L.instrumentTargets(t)) if (!x.off) job.instruments.push({ track: x.lane, synth: x.synth, kind: x.kind, settings: x.settings, sample: 0 });
+    return render(wasm, job).left;
+  };
+  const rms = (a) => Math.sqrt(a.reduce((s, x) => s + x * x, 0) / a.length);
+  // 100 ms after the note ends: gone without a tape stop, still turning (lower) with one.
+  const plain = rms(play(0).slice(16800, 19200));
+  const stopped = rms(play(1000).slice(16800, 19200));
+  assert.ok(plain < 1e-3, `${plain}`);
+  assert.ok(stopped > 0.05, `${stopped}`);
 });

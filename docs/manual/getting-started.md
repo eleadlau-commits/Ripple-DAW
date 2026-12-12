@@ -20,11 +20,11 @@ Each template is a small song made from Ripple's own sounds, so it plays straigh
 - **Live set**: four scenes of loops at 124 bpm, ready to launch in the [Session View](session.md).
 - **Empty**: eight tracks and two returns, with nothing on them.
 
-Beat and Song play with **Space**. Live set opens in the Session View: launch a scene to hear it. Each template is also in the palette as **New song: Beat**, **New song: Song** and so on.
+Every track of a template has a name (Drums, Bass, Chords, Lead, Pad, Keys, Vocals and so on), and the levels are set so the master peaks a little under 0 dB. Beat and Song play with **Space**. Live set opens in the Session View, and its first **Space** launches the first scene, Intro; launch or play something else first and that takes over. When a template opens, a note says what **Space** does in it. Each template is also in the palette as **New song: Beat**, **New song: Song** and so on.
 
 ## The tour
 
-After the first template, a six-step tour points at the parts of the screen: the transport, the Arrangement, the browser, the Session View, the device panel and the palette. **Next** (or →) moves on, **Back** (or ←) goes back, and **Skip tour** (or Esc) ends it. Run **Take the tour** from the palette to see it again.
+After the first template, a six-step tour points at the parts of the screen: the transport, the Arrangement, the browser, the Session View, the device panel and the palette. **Next** (or →) moves on, **Back** (or ←) goes back, and **Skip tour** (or Esc) ends it. If a part is out of view (a small window), the tour points at the group it sits in, or shows its note in the middle. Run **Take the tour** from the palette to see it again.
 
 ## What's new
 
@@ -32,7 +32,9 @@ After an update, a note at the bottom says so, with a **What's new** button. It 
 
 ## The screen
 
-- **The top bar** holds the transport (start, play, record, loop, metronome), the position, the tempo and the song's title. After them come the buttons for the browser, the Session View and the mixer; Open, Save, Export and Help; and the CPU meter and the master volume.
+- **The top bar** holds the transport (start, play, record, loop, metronome), the position, the tempo and the song's title. After them come the buttons for the browser, the Session View and the mixer; Open, Save, Export (icons: rest the mouse on one for its name) and Help; and the CPU meter and the master volume.
+- **The ⋯ menu.** The top bar always keeps one line. When the window is too narrow, the least used controls move into the **⋯** button at the bar's end: the automation and punch buttons, Link, the computer keyboard, MIDI map, count-in, the CPU meter and so on. They come back as the window grows. They work the same from the menu. Play, record, loop, the metronome, the tempo, the views, Help, Open, Save, Export and the palette always stay in the bar.
+- **The Bin** beside the timeline holds recordings you deleted. It shows only when it has something in it, or the song came from Flowstate. **Show or hide the Bin** (palette) shows or hides it yourself.
 - **The track heads** on the left show each track's name, arm, mute and solo buttons, volume and pan.
 - **The timeline** in the middle is the Arrangement: each track's clips laid out in time. See [The Arrangement](arrangement.md).
 - **The device panel** at the bottom shows the selected track's devices. **Shift+Tab** shows or hides it. See [Devices](devices.md).
@@ -65,7 +67,11 @@ Press **?** (Shift+/) for the Info View. It tells you what the control under the
 
 ## Help
 
-Press **F1**, or click **Help** in the top bar, for this manual. It opens on the page for what you are working on: the picked device, the piano roll, the mixer or the Session View. Type in its search box to find a section. **Shortcuts** lists every key, as you have set them. Rest the mouse on a device's title to read what it does.
+Press **F1**, or click **Help** in the top bar, for this manual. It opens on the page for what you are working on: the picked device, the piano roll, the mixer or the Session View. Type in its search box to find a section, or a lesson's step. **Shortcuts** lists every key, as you have set them. Rest the mouse on a device's title to read what it does.
+
+## Lessons
+
+**Lessons**, the first tab of Help (or **Lessons** in the palette), has five short lessons you do in the app: Play and loop, Make a beat, Record a take, Launch scenes, and Mix and export. **Start** opens the lesson's template (asking first if your song isn't saved) and shows one step at a time on a card, with a ring round the control to use. Each step ticks itself off when you do it. **Show me** does the step for you, **Skip** passes it, and **×** ends the lesson. Finished lessons show a ✓ and **Again**; **Next lesson** starts the next one. The keys a step names follow your own shortcuts.
 
 ## Undo
 

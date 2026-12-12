@@ -30,13 +30,19 @@
 //!   last callback) are woken at each callback's start ([`begin_callback`]), so a chain of
 //!   them doesn't pay a wake each, in series.
 //!
+//! - Sandboxed plug-ins next to each other in a chain (M25) go as a run, with one round trip
+//!   for the block ([`Sandboxed::process_run`]): the host writes what each child needs, starts
+//!   the first, and each child hands its result straight to the next one's memory ([`Head::next`]
+//!   names it; the child's control side opens it) and wakes it; the host waits for the last.
+//!
 //! Everything else (parameters, their text, the state, the plug-in's own edits and latency
 //! changes) goes over the child's standard input and output as lines of text, on the control
 //! side. The child's output closing is how the host hears a crash.
 //!
-//! Plug-in windows stay with plug-ins run in the app itself: a sandboxed plug-in shows its
-//! parameters as knobs only. Plug-ins run in sandboxes by default (the desktop's setting, with
-//! a per-plug-in "run in the app"); see the README for the cost measured.
+//! A sandboxed plug-in's own window opens in its sandbox ([`view`]): the child makes the
+//! plug-in on a UI thread of its own, which pumps the window's messages and serves the control
+//! lines. Plug-ins run in sandboxes by default (the desktop's setting, with a per-plug-in "run
+//! in the app"); see the README for the cost measured.
 
 use crate::{ClassInfo, Edit, Error, Gesture, Mode, Module, Param};
 use ripple_engine::{EventKind, NoteEvent, Plugin, Transport};
@@ -50,6 +56,7 @@ use std::time::{Duration, Instant};
 /// Shared memory and the wake-up between two processes (also the desktop's isolated Pd
 /// patches').
 pub mod shm;
+pub mod view;
 pub mod wake;
 
 /// The most notes and parameter points one block carries across.
@@ -84,7 +91,7 @@ pub fn begin_callback(frames: usize) {
     let period = frames as u64 * 1_000_000_000 / ripple_engine::SAMPLE_RATE as u64;
     CALLBACK_PERIOD.store(period, Ordering::Relaxed);
     CALLBACK_START.store(now_ns().max(1), Ordering::Release);
-    prewake();
+    prewake(false);
 }
 
 /// The sandboxes made, for [`prewake`]: each slot holds one strong count of its [`Shared`]
@@ -100,7 +107,17 @@ static PREWAKING: AtomicU32 = AtomicU32::new(0);
 /// asleep: each then spins for its block ([`wait_for_job`]) instead of being woken when the
 /// block comes, which a chain of plug-ins on one track pays in series (M24 referee). One
 /// system call for each such child; nothing for the tracks rendered ahead. Real-time safe.
-fn prewake() {
+///
+/// With `leads`, only the first plug-ins of runs played live ([`Sandboxed::process_run`]),
+/// at the end of a callback: their children spin from there for the next block, so a live
+/// chain's block finds its first child awake (the others are woken as it starts).
+fn prewake(leads: bool) {
+    // How long the child spins for its block (µs): within this callback, or (a run's first,
+    // at its end) until a millisecond past the next one's start.
+    let spin = match leads {
+        false => PREWAKE_SPIN.as_micros() as u32,
+        true => (CALLBACK_PERIOD.load(Ordering::Relaxed) / 1000 + 1000).min(25_000) as u32,
+    };
     PREWAKING.fetch_add(1, Ordering::SeqCst);
     for slot in &SANDBOXES {
         let p = slot.load(Ordering::SeqCst);
@@ -111,12 +128,12 @@ fn prewake() {
         // thread is in this loop (`unregister` waits for `PREWAKING` to fall to zero after
         // clearing the slot; SeqCst on both sides).
         let sh = unsafe { &*p };
-        if !sh.live.load(Ordering::Relaxed) {
+        if !sh.live.load(Ordering::Relaxed) || (leads && !sh.lead.load(Ordering::Relaxed)) {
             continue;
         }
         let h = sh.head();
         if h.sleeping.load(Ordering::SeqCst) != 0 {
-            h.prewake.store(1, Ordering::SeqCst);
+            h.prewake.store(spin, Ordering::SeqCst);
             sh.wake.wake(&h.job);
         }
     }
@@ -159,6 +176,7 @@ fn unregister(i: usize) {
 /// of its blocks after its start.
 pub fn end_callback() {
     CALLBACK_END.store(now_ns().max(1), Ordering::Release);
+    prewake(true);
 }
 
 /// The share's end of the callback marked at `start` (and, if it has ended, at `end`), `period`
@@ -252,8 +270,19 @@ struct Head {
     playing: AtomicU32,
     beats: AtomicU32,
     t64: [AtomicU64; 6],
-    /// The host woke the child ahead of its job ([`begin_callback`]): it spins for it longer.
+    /// The host woke the child ahead of its job ([`begin_callback`], [`end_callback`]): it
+    /// spins for it this long (µs).
     prewake: AtomicU32,
+    /// A run of sandboxes in a chain ([`Sandboxed::process_run`], M25): the sandbox this
+    /// child is to hand its blocks to (its number + 1; 0 none), which the host asks for, and
+    /// the one it has opened, which the child says.
+    next: AtomicU32,
+    linked: AtomicU32,
+    /// This job's hand-off: the next sandbox's number + 1 (0: answer the host only), and the
+    /// job number to give it. The child takes it (swapping it to 0) before it hands on; a
+    /// host that gives up on the run takes it back first, and then the block isn't handed on.
+    forward: AtomicU32,
+    fwd_job: AtomicU32,
 }
 
 /// One note or controller of a block, as it crosses.
@@ -331,6 +360,14 @@ struct Shared {
     /// (Host side.) Its last block was waited for inside an audio callback: a track playing
     /// live, whose child [`begin_callback`] wakes ahead of the block.
     live: AtomicBool,
+    /// (Host side.) It led a run played live in its last block ([`prewake`] at a callback's
+    /// end).
+    lead: AtomicBool,
+    /// Its number (the last part of its name).
+    id: u32,
+    /// (Child side.) The next sandbox of a run, opened ([`Head::linked`]): kept until the child
+    /// ends, so the audio loop may hold it while the control thread links another.
+    link: AtomicPtr<Shared>,
 }
 
 // SAFETY: everything in the mapping both sides touch at once is an atomic; the audio, notes and
@@ -481,6 +518,48 @@ impl Sandboxed {
         }
     }
 
+    /// Whether it can join a run this block: answered its last job, not crashed, in the same
+    /// mode as the run's first, the block fits.
+    fn ready_for_run(&self, n: usize, offline: bool) -> bool {
+        self.offline == offline
+            && self.missed == 0
+            && n <= self.shared.max_block
+            && !self.crashed.load(Ordering::Relaxed)
+            && self.shared.head().done.load(Ordering::Acquire) == self.job
+    }
+
+    /// Whether its child hands its blocks to `next`'s: asks for it if not (the child's control
+    /// side links it within a few tens of ms; until then the run goes one by one).
+    fn linked_to(&self, next: &Sandboxed) -> bool {
+        let h = self.shared.head();
+        let want = next.shared.id.wrapping_add(1);
+        if h.next.load(Ordering::Relaxed) != want {
+            h.next.store(want, Ordering::Release);
+        }
+        h.linked.load(Ordering::Acquire) == want
+    }
+
+    /// Writes this block's parameter points, notes (none: inserts), length, release and
+    /// transport, and its hand-off (`forward`, `fwd_job`), but not its audio or job number:
+    /// the child is idle.
+    fn stage(&mut self, n: usize, transport: &Transport, forward: u32, fwd_job: u32) {
+        let sh = &*self.shared;
+        let h = sh.head();
+        // SAFETY: the child has answered its last job and waits for the next.
+        unsafe {
+            sh.points()[..self.npoints].copy_from_slice(&self.points[..self.npoints]);
+        }
+        h.events.store(0, Ordering::Relaxed);
+        h.points.store(self.npoints as u32, Ordering::Relaxed);
+        self.npoints = 0;
+        h.frames.store(n as u32, Ordering::Relaxed);
+        h.release
+            .store(std::mem::take(&mut self.release) as u32, Ordering::Relaxed);
+        sh.set_transport(transport);
+        h.fwd_job.store(fwd_job, Ordering::Relaxed);
+        h.forward.store(forward, Ordering::Relaxed);
+    }
+
     /// A block without the plug-in's answer: an effect is bypassed (its input passes on, still
     /// in `left` and `right`), an instrument is silent.
     fn silence(&self, left: &mut [f32], right: &mut [f32]) {
@@ -512,10 +591,11 @@ impl Plugin for Sandboxed {
         // tightens to it when the next callback starts and waits for it).
         let start = now_ns();
         // Waited for inside a callback (its track plays live): woken ahead of its next block.
-        sh.live.store(
-            !self.offline && wait_limit(start, u64::MAX) != u64::MAX,
-            Ordering::Relaxed,
-        );
+        let live = !self.offline && wait_limit(start, u64::MAX) != u64::MAX;
+        sh.live.store(live, Ordering::Relaxed);
+        sh.lead.store(false, Ordering::Relaxed);
+        // Rendered ahead and late: the engine renders deeper for a while (M25).
+        let ahead = !live && !self.offline;
         let own = if self.offline {
             start + 2_000_000_000
         } else {
@@ -531,6 +611,9 @@ impl Plugin for Sandboxed {
             self.npoints = 0;
             self.missed = self.missed.saturating_add(1);
             self.late.fetch_add(1, Ordering::Relaxed);
+            if ahead {
+                ripple_engine::ahead::note_late();
+            }
             return self.silence(left, right);
         }
         // SAFETY: the child doesn't touch the block between its answer and the next job.
@@ -559,6 +642,7 @@ impl Plugin for Sandboxed {
         h.release
             .store(std::mem::take(&mut self.release) as u32, Ordering::Relaxed);
         sh.set_transport(transport);
+        h.forward.store(0, Ordering::Relaxed);
         self.job = self.job.wrapping_add(1);
         h.job.store(self.job, Ordering::SeqCst);
         if h.sleeping.load(Ordering::SeqCst) != 0 {
@@ -573,6 +657,9 @@ impl Plugin for Sandboxed {
         } else {
             self.missed = self.missed.saturating_add(1);
             self.late.fetch_add(1, Ordering::Relaxed);
+            if ahead {
+                ripple_engine::ahead::note_late();
+            }
             self.silence(left, right);
         }
     }
@@ -601,6 +688,165 @@ impl Plugin for Sandboxed {
             && self.shared.head().sounding.load(Ordering::Relaxed) != 0
     }
 
+    fn run_member(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    /// A run of sandboxed plug-ins in a chain, with one round trip for the block (M25): the
+    /// host writes the block to the first child and what each of the others needs to theirs,
+    /// and each child hands its result straight to the next one's memory and wakes it
+    /// ([`hand_on`]); the host waits for the last. Bit for bit what one after another makes.
+    /// If the run doesn't answer in time, the host takes back the hand-off where it has got
+    /// to: the plug-ins that answered are heard, the rest are bypassed (or silent) for the
+    /// block, as each would be alone. A run whose members aren't all ready (one late, crashed,
+    /// or not yet linked to the next) goes one by one.
+    fn process_run(
+        &mut self,
+        rest: &mut [Option<&mut (dyn Plugin + 'static)>],
+        transport: &Transport,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        const RUN: usize = 8;
+        let n = left.len().min(right.len());
+        let offline = self.offline;
+        if rest.is_empty() || rest.len() >= RUN {
+            return false;
+        }
+        let mut m: [Option<&mut Sandboxed>; RUN] = Default::default();
+        let k = rest.len() + 1;
+        m[0] = Some(self);
+        for (slot, p) in m[1..].iter_mut().zip(rest.iter_mut()) {
+            let Some(s) = p
+                .as_deref_mut()
+                .and_then(|p| p.run_member())
+                .and_then(|a| a.downcast_mut::<Sandboxed>())
+            else {
+                return false;
+            };
+            *slot = Some(s);
+        }
+        let m = &mut m[..k];
+        // Every member ready, each linked to the next (asking for the links it lacks).
+        let mut ok = true;
+        for i in 0..k {
+            let s = m[i].as_deref().expect("a member");
+            ok &= s.ready_for_run(n, offline);
+            if i + 1 < k {
+                ok &= s.linked_to(m[i + 1].as_deref().expect("a member"));
+            }
+        }
+        if !ok {
+            return false;
+        }
+        let start = now_ns();
+        let live = !offline && wait_limit(start, u64::MAX) != u64::MAX;
+        // Its own limit: each member's, end to end, as one after another would have.
+        let each = if offline {
+            2_000_000_000
+        } else {
+            1_000_000 + n as u64 * 1_000_000_000 / ripple_engine::SAMPLE_RATE as u64
+        };
+        let own = start + each * k as u64;
+        // Stage each (the last answers the host), the first last of all: its job starts the run.
+        for i in (0..k).rev() {
+            let (forward, fwd_job) = match m.get(i + 1).and_then(|x| x.as_deref()) {
+                Some(next) => (next.shared.id.wrapping_add(1), next.job),
+                None => (0, 0),
+            };
+            let s = m[i].as_deref_mut().expect("a member");
+            s.shared.live.store(live, Ordering::Relaxed);
+            s.shared.lead.store(live && i == 0, Ordering::Relaxed);
+            s.stage(n, transport, forward, fwd_job);
+            s.job = s.job.wrapping_add(1);
+        }
+        {
+            let first = m[0].as_deref().expect("a member");
+            let sh = &*first.shared;
+            // SAFETY: the child is idle (ready_for_run).
+            unsafe {
+                let (l, r) = sh.audio(n);
+                l.copy_from_slice(&left[..n]);
+                r.copy_from_slice(&right[..n]);
+            }
+            let h = sh.head();
+            h.job.store(first.job, Ordering::SeqCst);
+            if h.sleeping.load(Ordering::SeqCst) != 0 {
+                sh.wake.wake(&h.job);
+            }
+        }
+        // Wait for the last.
+        let share_core = m[0].as_deref().is_some_and(|s| s.share_core);
+        let answered = {
+            let last = m[k - 1].as_deref().expect("a member");
+            let lh = last.shared.head();
+            let mut spins = 0u32;
+            loop {
+                if lh.done.load(Ordering::Acquire) == last.job {
+                    break true;
+                }
+                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(256) {
+                    let now = now_ns();
+                    let limit = if offline { own } else { wait_limit(now, own) };
+                    if now > limit
+                        || m.iter()
+                            .flatten()
+                            .any(|s| s.crashed.load(Ordering::Relaxed))
+                    {
+                        break false;
+                    }
+                    if share_core || now - start > YIELD_AFTER_NS {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        };
+        if answered {
+            RUNS.fetch_add(1, Ordering::Relaxed);
+            for s in m.iter_mut().flatten() {
+                s.missed = 0;
+            }
+            let last = m[k - 1].as_deref().expect("a member");
+            // SAFETY: the last child has answered and waits for its next job.
+            let (l, r) = unsafe { last.shared.audio(n) };
+            left[..n].copy_from_slice(l);
+            right[..n].copy_from_slice(r);
+            return true;
+        }
+        // Too late: walk the run from the first. The members that answered are heard (the
+        // last of them's result is in its own memory). From the first that hasn't, each is
+        // late; at each, take back its hand-off if its child hasn't taken it yet: then the
+        // ones after it never get this block (their job numbers go back), else go on to the
+        // next, which has it or will (late too).
+        let mut late = false;
+        let mut cut = false;
+        for s in m.iter_mut().flatten() {
+            let h = s.shared.head();
+            if cut {
+                s.job = s.job.wrapping_sub(1);
+            } else if !late && h.done.load(Ordering::Acquire) == s.job {
+                s.missed = 0;
+                // SAFETY: it answered; its memory holds its result until its next job.
+                let (l, r) = unsafe { s.shared.audio(n) };
+                left[..n].copy_from_slice(l);
+                right[..n].copy_from_slice(r);
+                continue;
+            } else {
+                late = true;
+                s.missed = s.missed.saturating_add(1);
+                cut = h.forward.swap(0, Ordering::AcqRel) != 0;
+            }
+            s.late.fetch_add(1, Ordering::Relaxed);
+            s.silence(left, right);
+        }
+        if !live && !offline {
+            ripple_engine::ahead::note_late();
+        }
+        true
+    }
+
     // Not `live_only` (M24 referee): its track may be rendered ahead on a worker between
     // callbacks, where the wait for the child is off the audio callback; a wait the next
     // callback catches is held to that callback's share (`wait_limit`).
@@ -608,6 +854,15 @@ impl Plugin for Sandboxed {
     fn latency(&self) -> u32 {
         self.shared.head().latency.load(Ordering::Relaxed)
     }
+}
+
+/// Blocks a run of sandboxes played with one round trip ([`Sandboxed::process_run`]).
+static RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// How many blocks runs of sandboxed plug-ins have played handing the block on child to child
+/// (in this process, so far): for tests and the isolate bench.
+pub fn runs() -> u64 {
+    RUNS.load(Ordering::Relaxed)
 }
 
 /// The control half of a sandboxed plug-in, on the UI thread: as [`crate::Vst3`]'s methods,
@@ -630,6 +885,8 @@ pub struct SandboxControl {
 
 /// How long a control request waits for the child's answer.
 const ASK: Duration = Duration::from_secs(5);
+/// How long opening the plug-in's window may take.
+const EDITOR_ASK: Duration = Duration::from_secs(30);
 
 impl SandboxControl {
     /// Whether the child is gone (crashed, or killed): the plug-in is silent until reloaded.
@@ -648,6 +905,10 @@ impl SandboxControl {
     }
 
     fn ask(&self, line: &str) -> Option<String> {
+        self.ask_for(line, ASK)
+    }
+
+    fn ask_for(&self, line: &str, wait: Duration) -> Option<String> {
         if self.crashed() {
             return None;
         }
@@ -658,7 +919,7 @@ impl SandboxControl {
             writeln!(w, "{line}").ok()?;
             w.flush().ok()?;
         }
-        rx.recv_timeout(ASK).ok()
+        rx.recv_timeout(wait).ok()
     }
 
     pub fn params(&self) -> Vec<Param> {
@@ -724,6 +985,45 @@ impl SandboxControl {
         }
     }
 
+    /// Whether the plug-in has a window of its own that its sandbox can show (on Windows;
+    /// elsewhere only the test plug-in's headless one).
+    pub fn has_editor(&self) -> bool {
+        self.ask("haseditor").as_deref() == Some("1")
+    }
+
+    /// Opens the plug-in's window in its sandbox, owned by `owner` (the app's main window, an
+    /// HWND; 0: none) and placed over it, the `cascade`th opened; or brings it to the front if
+    /// open. Gives its size (client area, physical pixels).
+    pub fn open_editor(&self, owner: isize, cascade: u32) -> Result<(i32, i32), Error> {
+        view::allow_foreground(self.pid());
+        // A big plug-in's window can take a while to build.
+        match self.ask_for(&format!("editor {owner} {cascade}"), EDITOR_ASK) {
+            Some(a) => match a.strip_prefix("open ").and_then(view::parse_size) {
+                Some(s) => Ok(s),
+                None => Err(Error(a)),
+            },
+            None => Err(Error("the plug-in's sandbox didn't answer".into())),
+        }
+    }
+
+    /// The window's size while it is open.
+    pub fn editor_size(&self) -> Option<(i32, i32)> {
+        self.ask("editor?").as_deref().and_then(view::parse_size)
+    }
+
+    /// Resizes the open window as a person dragging its edge would; gives the size the
+    /// plug-in settled on.
+    pub fn drag_editor(&self, width: i32, height: i32) -> Option<(i32, i32)> {
+        self.ask(&format!("editorsize {width} {height}"))
+            .as_deref()
+            .and_then(view::parse_size)
+    }
+
+    /// Closes the window, if open.
+    pub fn close_editor(&self) {
+        let _ = self.ask("close");
+    }
+
     pub fn set_state(&self, bytes: &[u8]) -> Result<(), Error> {
         if let Ok(mut l) = self.last_state.lock() {
             *l = bytes.to_vec();
@@ -770,11 +1070,8 @@ pub fn spawn(
     mode: Mode,
 ) -> Result<(SandboxControl, Sandboxed), Error> {
     let lay = layout(max_block);
-    let name = format!(
-        "ripple-sbx-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("ripple-sbx-{}-{id}", std::process::id());
     let map =
         shm::Mapping::create(&name, lay.len).map_err(|e| Error(format!("shared memory: {e}")))?;
     let wake = wake::Waker::create(&name).map_err(|e| Error(format!("signal: {e}")))?;
@@ -784,6 +1081,9 @@ pub fn spawn(
         max_block,
         wake,
         live: AtomicBool::new(false),
+        lead: AtomicBool::new(false),
+        id,
+        link: AtomicPtr::new(std::ptr::null_mut()),
     });
     let h = shared.head();
     h.max_block.store(max_block as u32, Ordering::Relaxed);
@@ -905,13 +1205,7 @@ pub fn child_main(args: &[String]) -> ! {
             }
         }
     };
-    let fail = |msg: String| -> ! {
-        // The host's first request is "hello": answer it with why, then go.
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        say(&format!("= {}", msg.replace('\n', " ")));
-        std::process::exit(2)
-    };
+    let fail = |msg: String| -> ! { fail_with(&say, msg) };
     let [name, path, cid, max_block, mode] = args else {
         fail("bad arguments".into())
     };
@@ -939,34 +1233,51 @@ pub fn child_main(args: &[String]) -> ! {
         max_block,
         wake,
         live: AtomicBool::new(false),
+        lead: AtomicBool::new(false),
+        id: id_of(name).unwrap_or(u32::MAX),
+        link: AtomicPtr::new(std::ptr::null_mut()),
     });
     if shared.head().magic.load(Ordering::Acquire) != MAGIC {
         fail("the shared memory isn't the host's".into());
     }
-    let module = match Module::load(Path::new(path)) {
-        Ok(m) => m,
-        Err(e) => fail(e.to_string()),
-    };
-    let (ctl, mut proc) = match module.instantiate_in(&cid, max_block, mode) {
-        Ok(x) => x,
-        Err(e) => fail(e.to_string()),
-    };
-    shared
-        .head()
-        .latency
-        .store(proc.latency(), Ordering::Relaxed);
-    shared.head().ready.store(1, Ordering::Release);
-
-    // The control side: requests on standard input, one a line; the plug-in's own edits and
-    // latency changes polled between them.
+    // The plug-in is made on its UI thread, which then serves the control side (requests on
+    // standard input, one a line; the plug-in's own edits and latency changes polled between
+    // them) and pumps its window's messages ([`view`]). Its audio half comes back here.
+    let (made, proc) = mpsc::sync_channel(1);
     {
         let say = say.clone();
         let shared = shared.clone();
+        let path = PathBuf::from(path);
+        let name = name.clone();
         std::thread::Builder::new()
-            .name("ripple-sandbox-control".into())
-            .spawn(move || control(ctl, shared, say))
+            .name("ripple-sandbox-ui".into())
+            .spawn(move || {
+                view::ui_thread();
+                let module = match Module::load(&path) {
+                    Ok(m) => m,
+                    Err(e) => fail_with(&say, e.to_string()),
+                };
+                let (ctl, proc) = match module.instantiate_in(&cid, max_block, mode) {
+                    Ok(x) => x,
+                    Err(e) => fail_with(&say, e.to_string()),
+                };
+                shared
+                    .head()
+                    .latency
+                    .store(proc.latency(), Ordering::Relaxed);
+                let _ = made.send(proc);
+                // The module stays loaded: this never returns.
+                control(module, ctl, shared, name, say)
+            })
             .expect("a thread");
     }
+    // (If the plug-in can't be made, its UI thread ends the process with why.)
+    let Ok(mut proc) = proc.recv() else {
+        loop {
+            std::thread::park();
+        }
+    };
+    shared.head().ready.store(1, Ordering::Release);
 
     // The audio side: blocks as they come, on a thread raised as the host's audio thread is.
     audio_thread();
@@ -1006,7 +1317,106 @@ pub fn child_main(args: &[String]) -> ! {
         }
         h.sounding.store(proc.sounding() as u32, Ordering::Relaxed);
         h.latency.store(proc.latency(), Ordering::Relaxed);
+        // A run: hand the block straight to the next sandbox, unless the host took the
+        // hand-off back (it gave up on the run) or the link isn't the one it names. Its block
+        // is written before this one answers, and started after: the host, once it sees an
+        // answer, may write this memory again, and a run's last answer comes after every
+        // other's.
+        let to = h.forward.load(Ordering::Acquire);
+        let next = if to != 0 && h.forward.swap(0, Ordering::AcqRel) == to {
+            let next = shared.link.load(Ordering::Acquire);
+            // SAFETY: a linked sandbox stays mapped until this process ends (`control`).
+            unsafe { next.as_ref() }.filter(|x| x.id.wrapping_add(1) == to)
+        } else {
+            None
+        };
+        let fwd_job = h.fwd_job.load(Ordering::Relaxed);
+        if let Some(next) = next {
+            pass_on(&shared, next, n);
+        }
         h.done.store(job, Ordering::Release);
+        if let Some(next) = next {
+            start(next, fwd_job);
+        }
+    }
+}
+
+/// Copies the block in `from` (`n` frames, processed) into the sandbox `to`, whose notes,
+/// points and transport the host has already written.
+fn pass_on(from: &Shared, to: &Shared, n: usize) {
+    let n = n.min(to.max_block);
+    // SAFETY: the host wrote `to`'s block but its audio, and waits: nothing else touches it.
+    unsafe {
+        let (l, r) = from.audio(n);
+        let (tl, tr) = to.audio(n);
+        tl.copy_from_slice(l);
+        tr.copy_from_slice(r);
+    }
+}
+
+/// Gives the sandbox `to` its job `job` (its block written), waking its child if it sleeps.
+fn start(to: &Shared, job: u32) {
+    let h = to.head();
+    h.job.store(job, Ordering::SeqCst);
+    if h.sleeping.load(Ordering::SeqCst) != 0 {
+        to.wake.wake(&h.job);
+    }
+}
+
+/// A sandbox's number, the last part of its name.
+fn id_of(name: &str) -> Option<u32> {
+    name.rsplit_once('-')?.1.parse().ok()
+}
+
+/// The name of sandbox `id` made by the same host as the one named `name`.
+fn sibling(name: &str, id: u32) -> Option<String> {
+    Some(format!("{}-{id}", name.rsplit_once('-')?.0))
+}
+
+/// The most sandboxes a child links to in its life (each stays mapped until it ends).
+const LINKS: usize = 64;
+
+/// On the child's control thread: opens the sandbox the host asks this one to hand its blocks
+/// on to ([`Head::next`]), if it isn't the one linked, and says so ([`Head::linked`]).
+fn relink(shared: &Shared, name: &str, kept: &mut Vec<Arc<Shared>>) {
+    let h = shared.head();
+    let want = h.next.load(Ordering::Acquire);
+    if want == h.linked.load(Ordering::Acquire) {
+        return;
+    }
+    let opened = (want != 0 && kept.len() < LINKS)
+        .then(|| sibling(name, want - 1))
+        .flatten()
+        .and_then(|other| {
+            let lay = layout(shared.max_block);
+            let map = shm::Mapping::open(&other, lay.len).ok()?;
+            let wake = wake::Waker::open(&other).ok()?;
+            let next = Arc::new(Shared {
+                map,
+                lay,
+                max_block: shared.max_block,
+                wake,
+                live: AtomicBool::new(false),
+                lead: AtomicBool::new(false),
+                id: want - 1,
+                link: AtomicPtr::new(std::ptr::null_mut()),
+            });
+            (next.head().magic.load(Ordering::Acquire) == MAGIC
+                && next.head().max_block.load(Ordering::Relaxed) as usize == shared.max_block)
+                .then_some(next)
+        });
+    match opened {
+        Some(next) => {
+            shared
+                .link
+                .store(Arc::as_ptr(&next) as *mut Shared, Ordering::Release);
+            kept.push(next);
+            h.linked.store(want, Ordering::Release);
+        }
+        None => {
+            shared.link.store(std::ptr::null_mut(), Ordering::Release);
+            h.linked.store(0, Ordering::Release);
+        }
     }
 }
 
@@ -1023,13 +1433,14 @@ pub const YIELD_AFTER_NS: u64 = 20_000;
 /// for. A raised child ([`audio_thread`]) wakes in a few µs.
 pub const CHILD_SPIN: Duration = Duration::from_micros(40);
 
-/// How long a child the host woke ahead of its job ([`begin_callback`]) spins for it: the
-/// job comes within the callback, before its share's end.
+/// How long a child the host woke ahead of its job at a callback's start ([`begin_callback`])
+/// spins for it: the job comes within the callback, before its share's end. (A run's first,
+/// woken at a callback's end, spins until a millisecond past the next one's start.)
 pub const PREWAKE_SPIN: Duration = Duration::from_millis(2);
 
 /// Waits for a job after `last` on `job`: spinning for [`CHILD_SPIN`] (the next may come at
 /// once), then asleep (`sleeping` set) until the host wakes it through `wake`. Woken ahead of
-/// its job (`prewake` set by the host), it spins for [`PREWAKE_SPIN`] before sleeping again.
+/// its job (`prewake` set by the host to a time in µs), it spins that long before sleeping again.
 pub fn wait_for_job(
     job: &AtomicU32,
     sleeping: &AtomicU32,
@@ -1062,7 +1473,7 @@ pub fn wait_for_job(
         }
         sleeping.store(0, Ordering::SeqCst);
         (start, spin) = match prewake.map(|p| p.swap(0, Ordering::SeqCst)) {
-            Some(1) => (Instant::now(), PREWAKE_SPIN),
+            Some(us @ 1..) => (Instant::now(), Duration::from_micros(us as u64)),
             _ => (start, CHILD_SPIN),
         };
     }
@@ -1150,8 +1561,28 @@ pub fn set_fifo(priority: i32) -> bool {
     unsafe { pthread_setschedparam(pthread_self(), SCHED_FIFO, &p) == 0 }
 }
 
-fn control(ctl: crate::Vst3, shared: Arc<Shared>, say: impl Fn(&str)) {
+/// Says why the child couldn't start, as the answer to the host's first request ("hello"),
+/// then ends.
+fn fail_with(say: &dyn Fn(&str), msg: String) -> ! {
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    say(&format!("= {}", msg.replace('\n', " ")));
+    std::process::exit(2)
+}
+
+/// The child's UI thread, for ever: the control lines (and the window's messages) as they
+/// come, and the plug-in's own edits and latency changes every 20 ms.
+fn control(
+    _module: Arc<Module>,
+    ctl: crate::Vst3,
+    shared: Arc<Shared>,
+    name: String,
+    say: impl Fn(&str) + 'static,
+) -> ! {
+    let pump = view::Pump::new();
+    let mut kept = Vec::new();
     let (tx, rx) = mpsc::channel::<Option<String>>();
+    let nudge = pump.nudger();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             match line {
@@ -1159,30 +1590,45 @@ fn control(ctl: crate::Vst3, shared: Arc<Shared>, say: impl Fn(&str)) {
                     if tx.send(Some(l)).is_err() {
                         return;
                     }
+                    nudge.nudge();
                 }
                 Err(_) => break,
             }
         }
         let _ = tx.send(None);
+        nudge.nudge();
     });
+    pump.run(move || serve(&ctl, &shared, &say, &rx, &name, &mut kept))
+}
+
+/// One turn of the UI thread's service: the plug-in's own edits and latency changes, then
+/// every control line waiting.
+fn serve(
+    ctl: &crate::Vst3,
+    shared: &Shared,
+    say: &impl Fn(&str),
+    rx: &mpsc::Receiver<Option<String>>,
+    name: &str,
+    kept: &mut Vec<Arc<Shared>>,
+) {
+    for e in ctl.take_edits() {
+        let g = match e.gesture {
+            Gesture::Begin => "begin",
+            Gesture::Move => "move",
+            Gesture::End => "end",
+        };
+        say(&format!("edit {} {} {g}", e.id, e.value));
+    }
+    if let Some(l) = ctl.refresh_latency() {
+        shared.head().latency.store(l, Ordering::Relaxed);
+        say("latency");
+    }
+    relink(shared, name, kept);
     loop {
-        // The plug-in's own edits and latency changes, every 20 ms.
-        for e in ctl.take_edits() {
-            let g = match e.gesture {
-                Gesture::Begin => "begin",
-                Gesture::Move => "move",
-                Gesture::End => "end",
-            };
-            say(&format!("edit {} {} {g}", e.id, e.value));
-        }
-        if let Some(l) = ctl.refresh_latency() {
-            shared.head().latency.store(l, Ordering::Relaxed);
-            say("latency");
-        }
-        let line = match rx.recv_timeout(Duration::from_millis(20)) {
+        let line = match rx.try_recv() {
             Ok(Some(l)) => l,
-            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => std::process::exit(0),
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => std::process::exit(0),
+            Err(mpsc::TryRecvError::Empty) => return,
         };
         let mut f = line.splitn(3, ' ');
         let cmd = f.next().unwrap_or("");
@@ -1224,7 +1670,25 @@ fn control(ctl: crate::Vst3, shared: Arc<Shared>, say: impl Fn(&str)) {
                 Some(Err(e)) => e.to_string(),
                 None => "bad state".into(),
             },
-            "quit" => std::process::exit(0),
+            "haseditor" => if ctl.has_editor() { "1" } else { "0" }.into(),
+            // The plug-in's window: "open W H", or why not.
+            "editor" => match view::open(ctl, a.parse().unwrap_or(0), b.parse().unwrap_or(0)) {
+                Ok((w, h)) => format!("open {w} {h}"),
+                Err(e) => e.replace('\n', " "),
+            },
+            "editor?" => view::size().map_or(String::new(), |(w, h)| format!("{w} {h}")),
+            "editorsize" => {
+                let (w, h) = view::parse_size(&format!("{a} {b}")).unwrap_or((0, 0));
+                view::drag_to(w, h).map_or(String::new(), |(w, h)| format!("{w} {h}"))
+            }
+            "close" => {
+                view::close();
+                String::new()
+            }
+            "quit" => {
+                view::close();
+                std::process::exit(0)
+            }
             _ => "unknown".into(),
         };
         if answer.is_empty() {
@@ -1377,18 +1841,27 @@ mod tests {
             max_block: 64,
             wake: wake::Waker::create(&name).unwrap(),
             live: AtomicBool::new(false),
+            lead: AtomicBool::new(false),
+            id: 0,
+            link: AtomicPtr::new(std::ptr::null_mut()),
         });
         let slot = register(&shared).expect("a free slot");
         assert_eq!(Arc::strong_count(&shared), 2);
         let h = shared.head();
         h.sleeping.store(1, Ordering::SeqCst);
         // Not live (rendered ahead): left asleep.
-        prewake();
+        prewake(false);
         assert_eq!(h.prewake.load(Ordering::SeqCst), 0);
-        // Live: woken, told why.
+        // Live but no run's first: left asleep at a callback's end.
         shared.live.store(true, Ordering::Relaxed);
-        prewake();
-        assert_eq!(h.prewake.load(Ordering::SeqCst), 1);
+        prewake(true);
+        assert_eq!(h.prewake.load(Ordering::SeqCst), 0);
+        // Live: woken at its start, told why.
+        prewake(false);
+        assert_eq!(
+            h.prewake.load(Ordering::SeqCst) as u128,
+            PREWAKE_SPIN.as_micros()
+        );
         // A child that spun for it sees the flag once and spins the longer time.
         let job = AtomicU32::new(7);
         let (sleeping, flag) = (AtomicU32::new(0), AtomicU32::new(1));

@@ -117,9 +117,13 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       const i = L.INSTRUMENTS[k];
       if (k === 'sampler' || k === 'drums') continue;
       add({ id: `inst-${k}`, name: i.name, kind: 'instrument', inst: k, parent: 'instruments', children: [], tags: i.tags || 'instrument' });
+      // An instrument with many presets files them in folders of its own (presetFolders: [id,
+      // name] in order; presetFolder(preset) -> id), as the Drum Synth does by sound type.
+      for (const [id, name] of i.presetFolders || []) add({ id: `inst-${k}-${id}`, name, kind: 'folder', parent: `inst-${k}`, children: [], unsearchable: true });
       for (const p of FACTORY_INSTRUMENTS[k] || []) {
         const tags = typeof i.presetTags === 'function' ? i.presetTags(p) : i.presetTags || `${k} preset`;
-        add({ id: `${i.presetId || `fp-${k}`}-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: `inst-${k}`, tags });
+        const folder = i.presetFolders && i.presetFolder?.(p);
+        add({ id: `${i.presetId || `fp-${k}`}-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: folder ? `inst-${k}-${folder}` : `inst-${k}`, tags });
       }
     }
     add({ id: 'inst-sampler', name: 'Sampler', kind: 'instrument', inst: 'sampler', parent: 'instruments', children: [], tags: 'instrument' });

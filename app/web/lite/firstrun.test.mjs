@@ -68,9 +68,17 @@ test('each template builds a song that opens, plays the kit it carries and keeps
     // Every pad sample the kit plays is in the file.
     for (const p of drums.drums.pads.filter((x) => x?.media)) assert.ok(b.files[p.media]?.data, `${t.id}: ${p.name}'s sound`);
     assert.ok(b.files[mediaId('kick')]);
-    const named = tracks.filter((x) => !/^Track \d+$/.test(x.name));
-    assert.ok(named.length >= 3, `${t.id}: its tracks are named`);
-    for (const x of named.filter((y) => y.name !== 'Vocals')) assert.ok(x.instrument, `${t.id}: ${x.name} plays an instrument`);
+    // No stray "Track 6": every track has a name of its own, and its fader at or under 0 dB.
+    assert.equal(tracks.length, L.MIN_TRACKS, `${t.id}: no more tracks than a new song`);
+    for (const x of tracks) {
+      assert.doesNotMatch(x.name, /^Track \d+$/, `${t.id}: lane ${x.lane} is named`);
+      assert.ok(x.gain > 0 && x.gain <= 1, `${t.id}: ${x.name}'s fader is at or under 0 dB`);
+    }
+    assert.equal(new Set(tracks.map((x) => x.name)).size, tracks.length, `${t.id}: names are unique`);
+    assert.match(t.hint, /Space/, `${t.id}: the toast says what Space does`);
+    // Every track that plays something plays an instrument; the rest are for audio or to come.
+    const playing = new Set([...L.midiClipsOf(world, roomId).map((c) => c.lane), ...Object.keys(L.sessionOf(room).slots).map(Number)]);
+    for (const x of tracks.filter((y) => playing.has(y.lane))) assert.ok(x.instrument, `${t.id}: ${x.name} plays an instrument`);
     const clips = L.midiClipsOf(world, roomId);
     const slots = Object.values(L.sessionOf(room).slots).flatMap((row) => Object.values(row));
     if (t.session) {
@@ -95,14 +103,18 @@ test('each template builds a song that opens, plays the kit it carries and keeps
 });
 
 test('empty views and their words', () => {
-  assert.deepEqual(emptyViews({ clips: 0, slots: 0, chainDevices: 0, rows: 0, query: 'zz' }), { arrangement: true, session: true, chain: true, browser: 'search' });
-  assert.deepEqual(emptyViews({ clips: 3, slots: 1, chainDevices: 2, rows: 5 }), { arrangement: false, session: false, chain: false, browser: null });
+  assert.deepEqual(emptyViews({ clips: 0, slots: 0, chainDevices: 0, rows: 0, query: 'zz' }), { arrangement: true, inSession: false, session: true, chain: true, browser: 'search' });
+  assert.deepEqual(emptyViews({ clips: 3, slots: 1, chainDevices: 2, rows: 5 }), { arrangement: false, inSession: false, session: false, chain: false, browser: null });
+  // A Live set: nothing on the time scale, but clips in the Session; the Arrangement says so.
+  assert.deepEqual([emptyViews({ clips: 0, slots: 9 }).arrangement, emptyViews({ clips: 0, slots: 9 }).inSession], [true, true]);
+  assert.equal(emptyViews({ clips: 0, slots: 0 }).inSession, false);
+  assert.match(WORDS.inSession.title, /Session/);
   assert.equal(emptyViews({ rows: 0, collection: true }).browser, 'collection');
   assert.equal(emptyViews({ rows: 0 }).browser, 'list');
   assert.equal(emptyViews({}).chain, false, 'no chain shown: nothing to say');
   assert.equal(emptyViews({}).browser, null);
   assert.match(WORDS.browser.search(' kik ').title, /“kik”/);
-  for (const w of [WORDS.arrangement, WORDS.session, WORDS.chain]) for (const l of w.lines) assert.ok(l.length <= 70, l);
+  for (const w of [WORDS.arrangement, WORDS.inSession, WORDS.session, WORDS.chain]) for (const l of w.lines) assert.ok(l.length <= 70, l);
 });
 
 test('desktop-only devices: greyed in the browser with a reason, never on the desktop', () => {

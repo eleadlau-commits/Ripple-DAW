@@ -16,12 +16,13 @@ import beat from './beat.js';
 import song from './song.js';
 import live from './live.js';
 
-// [{ id, name, about, title, build? }]: the order the flow shows them in. Empty has no build.
+// [{ id, name, about, title, hint, build? }]: the order the flow shows them in. Empty has no
+// build. `hint`: what the toast says once it opens (what Space really does).
 export const TEMPLATES = [
   beat,
   song,
   live,
-  { id: 'empty', name: 'Empty', about: 'Eight tracks, two returns, nothing on them.', title: 'Untitled song' },
+  { id: 'empty', name: 'Empty', about: 'Eight tracks, two returns, nothing on them.', title: 'Untitled song', hint: 'New song' },
 ];
 
 export const templateOf = (id) => TEMPLATES.find((t) => t.id === id) || null;
@@ -37,9 +38,9 @@ export function kit(world, roomId) {
     secs,
     tempo: (bpm) => L.setTempo(world, roomId, { bpm }),
     // A track at `lane`: its name, a preset ('kit' or a synth preset's name; none: audio), and
-    // any other settings (sends, gain, color).
-    track(lane, name, presetName, extra = {}) {
-      L.setTrack(world, roomId, lane, { name, ...extra });
+    // any other settings (sends, color; `db`: its fader in dB, as the mixer shows it).
+    track(lane, name, presetName, { db, ...extra } = {}) {
+      L.setTrack(world, roomId, lane, { name, ...extra, ...(db != null ? { gain: L.fromDb(db) } : {}) });
       if (presetName) applyPreset(world, roomId, lane, preset(presetName));
       return lane;
     },
