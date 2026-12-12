@@ -3020,6 +3020,100 @@ const shot = process.argv[3];
       await tctx.close();
     }
 
+    // Browser round four (M23), in a page of its own: a fixture library of 200 sounds analysed
+    // in the background, then Swap to similar on a Sampler over it.
+    {
+      const bctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+      const q = await bctx.newPage();
+      q.on('pageerror', (e) => errors.push(`browser4: ${e.message}`));
+      await q.goto(`${url}?demo`);
+      await q.waitForFunction(() => window.ripple?.song.placed.size === 3 && window.ripple.browser, null, { timeout: 15000 });
+      // The factory's sounds, analysed in the background soon after the page opens, first.
+      await q.waitForFunction(() => ripple.browser.scanner.size >= 12 && !ripple.browser.scanner.progress.total, null, { timeout: 30000 });
+      await q.waitForTimeout(500);
+      // A fixture library of 200 sounds (a pack) is analysed in the background, with its
+      // progress in the browser's foot, and no long task over 50 ms on the page meanwhile.
+      const lib200 = await q.evaluate(async () => {
+        const { zip } = await import('./lite/zip.js');
+        const { wavFloat32 } = await import('./lite/wav.js');
+        const files = [{ name: 'Fixture 200/pack.json', bytes: new TextEncoder().encode(JSON.stringify({ name: 'Fixture 200' })) }];
+        let seed = 7;
+        const rnd = () => { seed = (seed * 1103515245 + 12345) >>> 0; return seed / 4294967296; };
+        for (let i = 0; i < 200; i++) {
+          const n = 12000, x = new Float32Array(n);
+          const f = 40 * 2 ** (i % 25 / 3.5), decay = 4 + (i % 7) * 6, noisy = (i % 4) / 3;
+          let ph = 0, lp = 0;
+          for (let j = 0; j < n; j++) {
+            const t = j / 48000;
+            ph += (2 * Math.PI * f * (1 + 2 * Math.exp(-t * 30) * (i % 3 === 0))) / 48000;
+            lp += 0.2 * (rnd() * 2 - 1 - lp);
+            x[j] = Math.exp(-t * decay) * ((1 - noisy) * Math.sin(ph) + noisy * (i % 2 ? lp * 3 : rnd() * 2 - 1)) * 0.7;
+          }
+          files.push({ name: `Fixture 200/Samples/Sound ${String(i).padStart(3, '0')}.wav`, bytes: wavFloat32(x) });
+        }
+        const bytes = zip(files);
+        // Watched from here: the progress shown, and every long task until the library is through.
+        const long = [];
+        const obs = new PerformanceObserver((l) => { for (const e of l.getEntries()) long.push(Math.round(e.duration)); });
+        const rec = await ripple.browser.importPack(bytes, 'fixture.zip');
+        // (The import's own task, which lists the pack, ends first: what follows is the analysis.)
+        await new Promise((r) => setTimeout(r, 0));
+        obs.observe({ type: 'longtask' });
+        const ids = [...ripple.browser.tree.nodes.values()].filter((n) => n.kind === 'sample' && n.id.startsWith(`pk-${rec.key}`)).map((n) => n.id);
+        let shown = 0, most = 0;
+        const t0 = performance.now();
+        while (performance.now() - t0 < 120000) {
+          const box = document.querySelector('#browser .br-scan');
+          if (!box.hidden) { shown++; most = Math.max(most, ripple.browser.scanner.progress.total); }
+          if (ids.every((id) => ripple.browser.scanner.has(id)) && !ripple.browser.scanner.progress.total) break;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        const seconds = (performance.now() - t0) / 1000;
+        await new Promise((r) => setTimeout(r, 200));
+        obs.disconnect();
+        return { n: ids.length, analysed: ids.filter((id) => ripple.browser.scanner.has(id)).length, shown, most, long, seconds: Math.round(seconds * 10) / 10, hidden: document.querySelector('#browser .br-scan').hidden };
+      });
+      console.log(`  200 sounds analysed in the background in ${lib200.seconds} s; long tasks: ${JSON.stringify(lib200.long)}`);
+      assert.equal(lib200.n, 200);
+      assert.equal(lib200.analysed, 200, `every sound analysed: ${JSON.stringify(lib200)}`);
+      assert.ok(lib200.shown > 0 && lib200.most >= 200, `the progress showed: ${JSON.stringify(lib200)}`);
+      assert.ok(lib200.hidden, 'and went once through');
+      assert.ok(!lib200.long.some((d) => d > 50), `no long task over 50 ms: ${JSON.stringify(lib200.long)}`);
+
+      // Swap to similar (Live 12): the Sampler's › loads the nearest sample to the one it began
+      // from, then the next; ‹ steps back; Ctrl+Z undoes a step and › goes on from there.
+      const sl = await q.evaluate(async () => { const n = ripple.song.tracks().length; await ripple.song.change('MIDI track', (w, r) => ripple.L.insertTrack(w, r, n, { midi: true })); return n; });
+      assert.ok(await q.evaluate((l) => !!ripple.song.tracks()[l]?.instrument, sl), 'a MIDI track');
+      await q.evaluate((l) => ripple.browser.load('smp-kick', { type: 'sampler', lane: l }), sl);
+      await q.waitForFunction((l) => ripple.song.tracks()[l].instrumentKind === 'sampler' && ripple.song.tracks()[l].sampler.name === 'Kick', sl);
+      await q.evaluate((l) => { ripple.ui.master = false; ripple.ui.ret = null; ripple.ui.lane = l; ripple.ui.sel = new Set(); }, sl);
+      await q.waitForSelector('#devices .device.sampler .swap-next:not([disabled])');
+      const order = await q.evaluate(async (l) => (await ripple.browser.similarSamples(ripple.song.tracks()[l].sampler.media)).map((id) => ripple.browser.tree.get(id).name), sl);
+      assert.ok(order.length >= 20 && !order.includes('Kick'), `the nearest, without itself: ${order.slice(0, 5)}`);
+      const smpName = () => q.evaluate((l) => ripple.song.tracks()[l].sampler.name, sl);
+      const swap = async (dir, want) => {
+        await q.waitForSelector(`#devices .device.sampler .swap-${dir}:not([disabled])`);
+        await q.click(`#devices .device.sampler .swap-${dir}`);
+        await q.waitForFunction(([l, w]) => ripple.song.tracks()[l].sampler.name === w, [sl, want], { timeout: 10000 });
+        await q.waitForTimeout(60);
+      };
+      await swap('next', order[0]);
+      await swap('next', order[1]);
+      await swap('next', order[2]);
+      await swap('prev', order[1]);
+      await q.evaluate(() => ripple.commands.run('undo'));
+      await q.waitForFunction(([l, w]) => ripple.song.tracks()[l].sampler.name === w, [sl, order[2]]);
+      await q.waitForTimeout(60);
+      await swap('next', order[3]);
+      for (let i = 0; i < 4; i++) await q.evaluate(() => ripple.commands.run('undo'));
+      await q.waitForFunction((l) => ripple.song.tracks()[l].sampler.name === 'Kick', sl);
+      assert.equal(await smpName(), 'Kick', 'undone back to where it began');
+      await q.evaluate(() => ripple.commands.run('undo'));
+      await q.waitForFunction((l) => ripple.song.tracks()[l].sampler?.name !== 'Kick', sl);
+
+      await bctx.close();
+    }
+
     // Session clips at parity and automation round two (M17), in a page of their own: a slot's
     // clip volume envelope is heard on each time round its loop; Capture MIDI goes into the
     // selected slot; Session to Arrangement with the Automation Arm writes an envelope; a return
@@ -3622,6 +3716,61 @@ const shot = process.argv[3];
       assert.ok(await q.evaluate(() => ripple.browser.search('kick').includes('smp-kick')), 'and with a search');
       assert.ok(!(await q.evaluate(() => ripple.browser.search('snare').length)), 'a search the filters leave nothing of');
       await q.evaluate(() => { ripple.browser.search(''); ripple.browser.filter([]); ripple.browser.showFilters(false); });
+
+      // Browser round four (M23). Contextual Browsing from a track's header (right-click): an
+      // audio track's opens on its chain's end, a MIDI track's on its instrument.
+      await q.evaluate(() => ripple.browser.setOpen(false));
+      await q.click('#heads .head[data-lane="0"] .name', { button: 'right' });
+      await q.waitForFunction(() => ripple.browser.context?.lane === 0 && ripple.browser.rows.length > 3);
+      const headCtx = await q.evaluate(() => ({ c: ripple.browser.context, t: ripple.song.tracks()[0] }));
+      assert.equal(headCtx.c.side, headCtx.t.instrument ? 'instrument' : 'audio', `the track's side: ${JSON.stringify(headCtx.c)}`);
+      await q.locator('#browser .br-list').focus();
+      await q.keyboard.press('Escape');
+      assert.equal(await q.evaluate(() => ripple.browser.context), null);
+      // Into the chain's end: right-click the chain's "+"; Utility, picked, goes last.
+      await q.evaluate(() => { ripple.ui.master = false; ripple.ui.ret = null; ripple.ui.lane = 0; });
+      await q.waitForSelector('#devices > .add-device > .add-device-btn');
+      const endBefore = await q.evaluate(() => ripple.song.tracks()[0].devices.map((d) => d.kind));
+      await q.click('#devices > .add-device > .add-device-btn', { button: 'right' });
+      await q.waitForFunction(() => ripple.browser.context?.side === 'audio' && ripple.browser.context.id === null && ripple.browser.rows.some((r) => r.id === 'dev-utility'));
+      assert.ok(/Into the empty slot/.test(await q.evaluate(() => document.querySelector('#browser .br-mode').textContent)));
+      await q.evaluate(() => ripple.browser.select('dev-utility'));
+      await q.locator('#browser .br-list').focus();
+      await q.keyboard.press('Enter');
+      await q.waitForFunction((n) => ripple.song.tracks()[0].devices.length === n + 1, endBefore.length);
+      assert.equal(await q.evaluate(() => ripple.song.tracks()[0].devices.at(-1).kind), 'utility', 'at the end of the chain');
+      await q.keyboard.press('Escape');
+      await q.evaluate(() => ripple.commands.run('undo'));
+      await q.waitForFunction((n) => ripple.song.tracks()[0].devices.length === n, endBefore.length);
+
+      // A row dropped on a mixer strip's device slots goes where the line shows: Utility on the
+      // upper half of the Echo's slot lands just before the Echo (one undo step).
+      await q.keyboard.press('Control+Alt+m');
+      await q.waitForSelector('.mix-slots[data-lane="0"] .mix-slot[data-device]');
+      const dropped = await q.evaluate(async () => {
+        const kinds = () => ripple.song.tracks()[0].devices.map((d) => d.kind);
+        const before = kinds();
+        const echo = ripple.song.tracks()[0].devices.find((d) => d.kind === 'echo');
+        const slot = document.querySelector(`.mix-slots[data-lane="0"] .mix-slot[data-device="${echo.id}"]`);
+        const r = slot.getBoundingClientRect();
+        const dt = new DataTransfer();
+        dt.setData('text/x-ripple-browser', 'dev-utility');
+        const at = { bubbles: true, cancelable: true, dataTransfer: dt, clientX: r.left + 5, clientY: r.top + 3 };
+        const over = new DragEvent('dragover', at);
+        slot.dispatchEvent(over);
+        const marked = slot.classList.contains('drop-before') && over.defaultPrevented;
+        slot.dispatchEvent(new DragEvent('drop', at));
+        const t0 = performance.now();
+        while (kinds().length === before.length && performance.now() - t0 < 3000) await new Promise((res) => setTimeout(res, 20));
+        return { before, after: kinds(), marked, cleared: !document.querySelector('.mix-slot.drop-before') };
+      });
+      assert.ok(dropped.marked && dropped.cleared, `the drop line shows, then goes: ${JSON.stringify(dropped)}`);
+      const echoAt = dropped.after.indexOf('echo');
+      assert.equal(dropped.after[echoAt - 1], 'utility', `just before the Echo: ${JSON.stringify(dropped)}`);
+      assert.equal(dropped.after.length, dropped.before.length + 1);
+      await q.evaluate(() => ripple.commands.run('undo'));
+      await q.waitForFunction((n) => ripple.song.tracks()[0].devices.length === n, dropped.before.length);
+      await q.keyboard.press('Control+Alt+m');
 
       // Keyboard along the chain: a device clicked, → picks the next.
       const devs = await q.evaluate(() => [...document.querySelectorAll('#devices .device[data-device]')].map((d) => d.dataset.device));

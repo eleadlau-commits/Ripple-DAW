@@ -24,7 +24,8 @@ import { tensionCard } from './devices-tension.js';
 import { splitStrip } from './racks-split-ui.js';
 import { araLanes } from './ara.js';
 import { cardMeters } from './cpumeter.js';
-import { openContextual } from './contextual.js';
+import { openContextual, chainEndTarget } from './contextual.js';
+import { swapButtons } from './swap.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -725,6 +726,18 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
   }
 
+  // The browser on what fits at the end of `t`'s chain (contextual.js), from the "+" or a
+  // double-click on the empty space after the chain.
+  const browseEnd = (t) => { const x = chainEndTarget(t, t.lane); if (x) openContextual(x); };
+  function chainEnd(t) {
+    const s = h('div', 'spacer');
+    if (t && !t.group) {
+      s.title = 'Double-click to browse for what fits at the end of the chain';
+      s.ondblclick = (e) => { e.stopPropagation(); browseEnd(t); };
+    }
+    return s;
+  }
+
   // "+": any device, any number of times (into a rack's chain: `into`), or an Audio Effect Rack.
   let adding = null; // the "+" whose menu is open: 'top' or `${rack}:${chain}`
   function addDeviceButton(t, into) {
@@ -732,7 +745,12 @@ export function createDevices({ root, song, engine, change, ui }) {
     const here = into ? `${into.rack}:${into.chain}` : 'top';
     const b = h('button', 'dev-btn add-device-btn', '+');
     b.title = into ? 'Add a device to this chain' : `Add a device to this ${t.master ? 'master' : t.ret ? 'return' : 'track'}`;
-    b.onclick = (e) => { e.stopPropagation(); adding = adding === here ? null : here; render(); };
+    b.onclick = (e) => { e.stopPropagation(); if (!into && e.altKey) { browseEnd(t); return; } adding = adding === here ? null : here; render(); };
+    // Contextual Browsing into the chain's end (right-click or Alt-click the "+").
+    if (!into) {
+      b.title += '; right-click or Alt-click to browse for what fits at the end';
+      b.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); browseEnd(t); };
+    }
     box.append(b);
     if (adding === here) {
       const menu = h('div', 'add-device-menu');
@@ -2017,7 +2035,10 @@ export function createDevices({ root, song, engine, change, ui }) {
     const play = h('button', 'dev-btn smp-play', '▶');
     play.title = 'Hold to hear it at its root note';
     holdNote(play, t.lane, () => x.root);
-    head.append(name, play, loadButton('Load…', 'Load an audio file', load), saveButton('sampler', t.lane, t.__dev ?? null));
+    head.append(name);
+    // Swap to similar (swap.js): ‹ › load the samples most like this one.
+    if (!x.zones.length) head.append(swapButtons({ key: `smp:${t.lane}:${t.__dev ?? ''}`, media: x.media, name: x.name }, load));
+    head.append(play, loadButton('Load…', 'Load an audio file', load), saveButton('sampler', t.lane, t.__dev ?? null));
 
     const body = h('div', 'smp-body');
     const left = h('div', 'smp-left');
@@ -2206,6 +2227,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     const label = h('span', 'smp-name', p.media ? p.name || 'Sample' : 'Empty pad');
     label.title = p.media ? p.name : 'Drop audio or a clip on a pad to load it';
     head.append(h('b', null, `${L.noteName(L.FIRST_PAD + sel)}`), label);
+    if (p.media) head.append(swapButtons({ key: `pad:${t.lane}:${sel}`, media: p.media, name: p.name }, loadPad(sel)));
     const moved = {};
     if (p.media) {
       head.append(waveform(p.media, 150, 26, [{ key: 'start', value: p.start, color: '#e8eaf0' }, { key: 'end', value: p.end, color: '#e8eaf0' }], null,
@@ -2366,12 +2388,12 @@ export function createDevices({ root, song, engine, change, ui }) {
     masterGr = limiterGr = null;
     if (!song.room) return;
     if (ui.master) {
-      root.append(...masterDevices(), h('div', 'spacer'));
+      root.append(...masterDevices(), chainEnd(L.masterOf(song.room)));
       return;
     }
     if (ui.ret != null) {
       const r = L.returnsOf(song.room)[ui.ret];
-      if (r) { root.append(...trackFx(r), h('div', 'spacer')); return; }
+      if (r) { root.append(...trackFx(r), chainEnd(r)); return; }
       ui.ret = null;
       shown = shownKey();
     }
@@ -2403,7 +2425,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       return;
     }
     if (c) root.append(clipDevice(c));
-    root.append(...trackFx(t), h('div', 'spacer'));
+    root.append(...trackFx(t), chainEnd(t));
   }
 
   // Called every frame: follows the selected track however it was selected, and moves the meters.
