@@ -8,7 +8,7 @@ test('drum synth settings hold to range and keep each voice its defaults', () =>
   assert.equal(s.voice, 'kick');
   assert.equal(s.tune, 36);
   assert.equal(s.tone, 0);
-  assert.equal(s.model, 1);
+  assert.equal(s.model, 2); // the kick's last model (M22: three)
   assert.equal(s.gain, 12);
   assert.equal(D.drumSynthOf({ voice: 'cymbal' }).model, 1);
   assert.equal(D.drumSynthOf({ voice: 'hihat' }).decay, 0.3);
@@ -34,10 +34,10 @@ test('engine numbers are in drumsynth.rs and modal.rs order and length', () => {
   assert.equal(D.MODAL_FX_LAYOUT.length, 12);
 });
 
-test('every voice names its knobs for both models', () => {
+test('every voice names its knobs for each of its models', () => {
   for (const v of D.DRUM_VOICES) {
-    assert.equal(D.DRUM_MODELS[v].length, 2, v);
-    assert.equal(D.DRUM_KNOBS[v].length, 2, v);
+    assert.ok(D.DRUM_MODELS[v].length >= 2, v);
+    assert.equal(D.DRUM_KNOBS[v].length, D.DRUM_MODELS[v].length, v);
     for (const k of D.DRUM_KNOBS[v]) assert.equal(k.length, 3, v);
     assert.ok(D.DRUM_VOICE_NAMES[v]);
   }

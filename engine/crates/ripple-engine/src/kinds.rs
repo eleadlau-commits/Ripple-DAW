@@ -57,6 +57,8 @@ registry! {
         looplet,
         collision,
         meld,
+        poli,
+        bass,
         console_eq,
         program_eq,
         fet_comp,

@@ -5173,3 +5173,163 @@ fn effects_round_six_never_allocate() {
     assert_eq!(ctl.status().leaked(), 0);
     drop(engine);
 }
+
+/// M22 (workstream 8): Meld through all seventeen engines, in and out of key, its matrix moved by
+/// MPE (each note's pressure, slide and bend), the channel's pressure and CC 74; the Drum Synth
+/// through all 24 models; Poli in each chorus mode, poly and mono; Bass sliding legato and not.
+#[test]
+fn instruments_m22_never_allocate() {
+    use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::kinds::bass::{self, BassSettings, BASS_FLOATS};
+    use ripple_engine::kinds::drum_synth::{self as ds, DrumKind, DrumSettings, DRUM_FLOATS};
+    use ripple_engine::kinds::meld::{
+        self, Engine, MeldSettings, Mod, Scale, Source, Target, MELD_FLOATS,
+    };
+    use ripple_engine::kinds::poli::{self, PoliSettings, POLI_FLOATS};
+    use ripple_engine::sampler::Kind;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 4,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    let codes = [meld::CODE, ds::CODE, poli::CODE, bass::CODE];
+    for (track, code) in codes.into_iter().enumerate() {
+        ctl.send(Command::SetTrackArm { track, arm: true }).unwrap();
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::SetInstrumentKind {
+            track,
+            kind: Kind::from_index(code as u32),
+        })
+        .unwrap();
+    }
+    let engines: Vec<(DrumKind, u8)> = DrumKind::engines().collect();
+    let send = |ctl: &mut ripple_engine::Controller, track: usize, kind: u8, v: &[f32]| {
+        let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
+        floats[..v.len()].copy_from_slice(v);
+        ctl.send(Command::SetSynth3 {
+            track,
+            kind,
+            floats,
+        })
+        .unwrap();
+    };
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut total = 0;
+    let mut heard = 0;
+    for round in 0..480u32 {
+        if round.is_multiple_of(12) {
+            let k = round as usize / 12;
+            let mut m = MeldSettings {
+                cutoff: [20.0, 800.0, 20_000.0][k % 3],
+                resonance: (k % 4) as f32 / 3.0,
+                scale: Scale {
+                    on: k % 2 == 1,
+                    root: (k % 12) as u8,
+                    mode: (k % 14) as u8,
+                },
+                lfo_rate: [0.1, 8.0, 40.0][k % 3],
+                ..Default::default()
+            };
+            m.osc[0].engine = Engine::from_index(k % 17);
+            m.osc[1].engine = Engine::from_index((k + 7) % 17);
+            m.osc[0].macro1 = (k % 5) as f32 / 4.0;
+            m.osc[1].macro2 = ((k + 2) % 5) as f32 / 4.0;
+            for (i, slot) in m.mods.iter_mut().enumerate() {
+                *slot = Mod {
+                    source: Source::from_index((k + i) % 10),
+                    target: Target::from_index((k + 3 * i) % 12),
+                    amount: [1.0, -1.0, 0.5][(k + i) % 3],
+                };
+            }
+            debug_assert_eq!(m.to_floats().len(), MELD_FLOATS);
+            send(&mut ctl, 0, meld::CODE, &m.to_floats());
+            let (kind, model) = engines[k % engines.len()];
+            let d = DrumSettings {
+                model,
+                decay: (k % 3) as f32 / 2.0,
+                ..DrumSettings::for_kind(kind)
+            };
+            debug_assert_eq!(d.to_floats().len(), DRUM_FLOATS);
+            send(&mut ctl, 1, ds::CODE, &d.to_floats());
+            let p = PoliSettings {
+                chorus: (k % 4) as u8,
+                mono: k % 3 == 2,
+                glide_ms: [0.0, 100.0][k % 2],
+                detune: [0.0, 20.0][(k / 2) % 2],
+                hpf: [0.0, 0.5][k % 2],
+                gate: k.is_multiple_of(5),
+                pwm: 0.7,
+                pulse: 0.5,
+                noise: 0.1,
+                ..Default::default()
+            };
+            debug_assert_eq!(p.to_floats().len(), POLI_FLOATS);
+            send(&mut ctl, 2, poli::CODE, &p.to_floats());
+            let b = BassSettings {
+                legato: k.is_multiple_of(2),
+                glide_ms: [0.0, 80.0][(k / 2) % 2],
+                resonance: (k % 4) as f32 / 3.0,
+                osc2: 0.5,
+                noise: 0.1,
+                ..Default::default()
+            };
+            debug_assert_eq!(b.to_floats().len(), BASS_FLOATS);
+            send(&mut ctl, 3, bass::CODE, &b.to_floats());
+        }
+        for track in 0..4 {
+            let pitch = 36 + (round % 30) as u8;
+            ctl.send(Command::NoteOn {
+                track,
+                pitch,
+                velocity: [0.5, 0.95][round as usize % 2],
+            })
+            .unwrap();
+            for (kind, number, value) in [
+                (EventKind::NotePressure, pitch, 0.7),
+                (EventKind::NoteSlide, pitch, 0.4),
+                (EventKind::NoteBend, pitch, 2.0),
+                (EventKind::Pressure, 0, 0.3),
+                (EventKind::Cc, 74, 0.6),
+                (EventKind::Cc, 1, 0.5),
+                (EventKind::Bend, 0, -0.2),
+            ] {
+                ctl.send(Command::Control {
+                    track,
+                    kind,
+                    number,
+                    value,
+                })
+                .unwrap();
+            }
+            if round % 2 == 0 {
+                ctl.send(Command::NoteOff {
+                    track,
+                    pitch: 36 + ((round + 29) % 30) as u8,
+                })
+                .unwrap();
+            }
+        }
+        let n = [128, 64, 256, 1, 333][round as usize % 5].min(256);
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        heard += left[..n].iter().any(|x| x.abs() > 1e-4) as u32;
+        ctl.collect();
+    }
+    assert_eq!(
+        total, 0,
+        "Meld, the Drum Synth, Poli or Bass allocated on the audio thread"
+    );
+    assert!(heard > 200, "they played ({heard} blocks)");
+}

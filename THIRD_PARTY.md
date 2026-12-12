@@ -399,6 +399,22 @@ the public Live 12 manual's chapters of the same names; nothing was taken from A
 | Meld's FM engine | J. Chowning, "The synthesis of complex audio spectra by means of frequency modulation", JAES 21(7), 1973 |
 | Meld's filter (zero-delay-feedback state-variable filter) | A. Simper, "Linear trapezoidal integrated SVF" (Cytomic, 2013) |
 
+## Instruments, M22 (`kinds/meld.rs`, `drum_synth.rs`, `poli.rs`, `bass.rs`; `core/devices/meld.js`, `poli.js`, `bass.js`, `core/drumsynth.js`)
+
+| What | Source |
+|---|---|
+| Meld's further engines' ideas (swarm, chord, formant, string, modal, particle) | Mutable Instruments Plaits' engines of those names, for what they do (MIT licence, Copyright 2016 Emilie Gillet, https://github.com/pichenettes/eurorack); the arithmetic is Ripple's own, no Plaits code |
+| Meld's scale awareness and MPE-driven modulation matrix | Ableton's public Live 12 manual, Meld chapter, for what it does; no code |
+| Meld's phase distortion engine | M. Ishibashi, US patent 4,658,691 (Casio, 1987) |
+| Meld's formant engine (vowel formants) | G. E. Peterson and H. L. Barney, "Control methods used in a study of the vowels", JASA 24(2), 1952 |
+| Meld's string engine | K. Karplus and A. Strong, "Digital synthesis of plucked-string and drum timbres", and D. Jaffe and J. O. Smith, "Extensions of the Karplus-Strong plucked-string algorithm", Computer Music Journal 7(2), 1983 |
+| The Drum Synth's new models' ideas (FM kick, noise snare and hat, modal tom, FM cymbal, clave, conga, shaker, clang, zap) | Ableton's public descriptions of Live 12 Suite's DS devices and Live 13's Drum Synth, for what they do; no code |
+| The modal tom's mode ratios (an ideal circular membrane's) | P. M. Morse, *Vibration and Sound* (McGraw-Hill, 1948) |
+| Poli's and Bass's ideas | Ableton's public descriptions of Live 12 Suite's Poli and Bass, for what they do; no code |
+| Poli's and Bass's oscillators (polyBLEP saw, pulse from two saws) | V. Välimäki and A. Huovilainen, IEEE SPM 24(2), 2007 |
+| Bass's ladder filter (four trapezoidal one-poles, the feedback solved in closed form, the input soft clipped) | V. Zavalishin, *The Art of VA Filter Design*, rev. 2.1.2 (2020), ch. 5; A. Huovilainen, "Non-linear digital implementation of the Moog ladder filter", DAFx-04, 2004 |
+| Poli's chorus (two taps of one delay line swept in opposite phases) | the bucket-brigade chorus's well-known structure (J. Dattorro, "Effect design, part 2: delay-line modulation and chorus", JAES 45(10), 1997) |
+
 ## Link Audio and the Tempo Follower (M22: `engine/crates/ripple-native/src/link.rs` `audio`, `tap.rs`, `tempo_follow.rs`; `engine/crates/ripple-engine/src/dsp.rs` `Onsets`, `tempo_of_onsets`)
 
 | What | Source |
