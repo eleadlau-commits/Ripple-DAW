@@ -3,6 +3,11 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M25 · December 2026
+
+- The manual is up to date: the first run, templates, Push, the patch view, sandboxes, real-time renders and recovery.
+- The manual's shortcuts and palette names are checked against the app's commands, so they stay right.
+
 ## M24 · December 2026
 
 - A first-run flow: pick your audio and MIDI, then start from Beat, Song, Live set or Empty.
@@ -11,6 +16,17 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 - Empty Arrangement, Session, browser and chain views now say what to do.
 - In the browser, devices that need the desktop app are greyed in the + menu, with the reason.
 - This What's new panel.
+- Help in the app (F1): the manual, a reference for every device, hover help and a shortcut sheet.
+- Push 2's display in the desktop app, the touch strip, Repeat, Duplicate, Quantize and Fixed Length.
+- Push's Mute, Solo, Stop Clip, Delete, Select and Master buttons, and pad pressure.
+- The patch view: see and edit a Pd patch's boxes and wires in the app, with its abstractions.
+- Plug-ins run in sandboxes by default: one that crashes is bypassed, with Restart. "In app" opts one out.
+- Isolate patches: each Pd patch in a process of its own, on the desktop.
+- Freeze and export a song with outboard gear in real time, through the audio interface.
+- A closed or crashed app brings your unsaved song back when it opens again.
+- Damaged songs open or are refused with a message, and undo and redo are tested at random.
+- Two tracks' devices no longer share a meter or a ping. The bundled Pd effects keep their level.
+- Sandboxed plug-ins render ahead on the desktop, so they cost less.
 
 ## M23 · December 2026
 

@@ -76,6 +76,8 @@ To record automation, turn on the Automation Arm (**Alt+A**) and record. Every c
 - **Flatten** (in the palette) makes the frozen audio the track's clip for good.
 - **Ctrl+Alt+0** switches tracks off: no sound and no cost, until you switch them on.
 
+A track that plays outboard gear freezes in real time, through the audio interface. See [The desktop app](desktop.md#outboard-gear).
+
 ## Groups
 
 **Ctrl+G** groups the selected tracks, **Ctrl+Shift+G** ungroups them, and **Alt+Enter** folds a group.

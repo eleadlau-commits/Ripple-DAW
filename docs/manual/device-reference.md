@@ -1100,7 +1100,7 @@ Presets: Screamer, Bass Grit, Fuzzy Lead, Edge of Breakup, Telephone Crunch.
 
 ### Patch Effect
 
-A Pure Data patch as an audio effect. The patch hears the track and plays back what it makes, and its param receivers become the device’s knobs. Pick one from the bundled library or load your own .pd file; in the desktop app, Edit in Pd opens it in Pure Data.
+A Pure Data patch as an audio effect. The patch hears the track and plays back what it makes, and its param receivers become the device’s knobs. Pick one from the bundled library or load your own .pd file. Its Patch tab shows the patch, and Edit patch changes its boxes and wires in the app; in the desktop app, Edit in Pd opens it in Pure Data.
 
 Parameters you can automate, map and modulate:
 

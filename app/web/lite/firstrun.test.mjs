@@ -32,7 +32,7 @@ test('the CHANGELOG reads as releases, newest first, and the repo file parses', 
   assert.deepEqual(parseChangelog(''), []);
   const entries = parseChangelog(readFileSync(new URL('../../../CHANGELOG.md', import.meta.url), 'utf8'));
   assert.ok(entries.length >= 3 && entries.every((e) => e.items.length), 'every release lists its changes');
-  assert.match(entries[0].title, /^M24/);
+  assert.match(entries[0].title, /^M\d+ · /); // the newest milestone (help.test.mjs checks which)
   assert.deepEqual(unseen(entries, entries[0].title), []);
   assert.deepEqual(unseen(entries, entries[1].title).map((e) => e.title), [entries[0].title]);
   assert.equal(unseen(entries, null).length, entries.length);
