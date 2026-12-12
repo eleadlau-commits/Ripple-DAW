@@ -22,12 +22,18 @@ export default {
   about: 'Four scenes of loops at 124 bpm, ready to launch in Session View.',
   title: 'New live set',
   session: true,
+  // Its clips are all in the Session: the first Space launches the first scene (app.js).
+  hint: 'Live set: Space launches the first scene',
   build(k) {
     k.tempo(124);
-    k.track(0, 'Drums', 'kit');
-    k.track(1, 'Bass', 'Bass');
-    k.track(2, 'Chords', 'Pluck', { sends: [0.2, 0.2] });
-    k.track(3, 'Lead', 'Lead', { sends: [0.25, 0.2] });
+    k.track(0, 'Drums', 'kit', { db: -4 });
+    k.track(1, 'Bass', 'Bass', { db: 0 });
+    k.track(2, 'Chords', 'Pluck', { db: -4, sends: [0.2, 0.2] });
+    k.track(3, 'Lead', 'Lead', { db: 0, sends: [0.25, 0.2] });
+    k.track(4, 'Pad', 'Pad', { db: -10, sends: [0.3, 0] });
+    k.track(5, 'Keys', 'Keys', { db: -10, sends: [0.2, 0.1] });
+    k.track(6, 'Vocals', null, { db: -4, sends: [0.2, 0.1] });
+    k.track(7, 'Samples', null, { db: -6 });
     const [intro, groove, brk, drop] = k.scenes(['Intro', 'Groove', 'Break', 'Drop']);
     k.slot(0, intro, 1, 'Hats', hats);
     k.slot(2, intro, 4, 'Pad', PAD);

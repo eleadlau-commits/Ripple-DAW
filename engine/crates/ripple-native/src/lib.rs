@@ -2512,6 +2512,7 @@ impl Backend {
         let name = control.info().name.clone();
         let instrument = control.info().is_instrument();
         let sandboxed = control.sandboxed();
+        let editor = control.has_editor();
         self.send(Command::SetPlugin {
             track,
             slot: s,
@@ -2531,7 +2532,7 @@ impl Backend {
             self.sync_ara();
         }
         Ok(
-            json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument, "sandboxed": sandboxed, "ara": ara }),
+            json!({ "type": "plugin", "track": track, "slot": slot, "name": name, "cid": cid_hex(&cid), "instrument": instrument, "sandboxed": sandboxed, "editor": editor, "ara": ara }),
         )
     }
 
@@ -2572,6 +2573,29 @@ impl Backend {
         self.ara.lock().ok().and_then(|d| d.document_of(factory))
     }
 
+    /// Opens a sandboxed plug-in's own window in its sandbox, owned by `owner` (the app's main
+    /// window, an HWND) so it stays above it, and placed over it; or brings it to the front.
+    /// `None` when the plug-in there runs in the app (its window is [`Self::open_editor`]'s).
+    pub fn open_sandboxed_editor(
+        &self,
+        track: usize,
+        slot: i32,
+        owner: isize,
+    ) -> Option<Result<(), String>> {
+        let plugin::Control::Sandboxed(p) = self.plugins.get(&(track, slot))? else {
+            return None;
+        };
+        // Each window opened a step down and right of the last (eight places, then over).
+        static OPENED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(p.open_editor(owner, n).map(|_| ()).map_err(|e| {
+            format!(
+                "{}'s window didn't open in its sandbox: {}",
+                p.info.name, e.0
+            )
+        }))
+    }
+
     /// Opens a plug-in's own window inside `parent` (an HWND); returns it, its size and name.
     ///
     /// # Safety
@@ -2586,7 +2610,7 @@ impl Backend {
         let p = self.plugins.get(&(track, slot)).ok_or("no plug-in there")?;
         let p = p
             .local()
-            .ok_or("this plug-in runs in a sandbox: its window stays closed")?;
+            .ok_or("this plug-in's window opens in its sandbox")?;
         let (editor, size) = p
             .open_editor(parent, on_resize)
             .map_err(|e| e.to_string())?;

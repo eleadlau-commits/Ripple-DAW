@@ -86,8 +86,11 @@ answer in time (a hung plug-in) is bypassed for that block, and the callback nev
 its share. A sandboxed plug-in's track is still rendered ahead, so while the song plays its
 round trip happens on a worker between callbacks; the sandbox's process is an audio thread as
 the app's are (MMCSS on Windows). Sandboxed plug-ins next to each other in a chain play a block
-with one round trip: each plug-in's process hands its result straight to the next one's. A plug-in's **In app** button runs it in the app instead (its own window opens there;
-sandboxed plug-ins show their knobs on the page), one undo step, kept in the song. ARA plug-ins
+with one round trip: each plug-in's process hands its result straight to the next one's. A
+sandboxed plug-in's **Edit** opens its own window in its sandbox: a window of the sandbox's
+process, owned by the app's (so it stays above it), placed over it and resizable both ways; a
+crash closes only that window. If it can't open there, a card offers **Run in the app**. A
+plug-in's **In app** button runs it in the app instead, one undo step, kept in the song. ARA plug-ins
 always run in the app. **Isolate patches** (palette, off by default) does the same for Pure
 Data patches: each in a process of its own, moved there (and back) while it plays, at the same
 64-frame latency; a patch that crashes is bypassed with a card and **Restart**. The cost is
