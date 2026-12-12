@@ -68,6 +68,19 @@ impl Console {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// The text printed since the last call, into `buf` (as much as fits; the rest stays for
+    /// the next call): how many bytes. No allocation (an isolated patch's process sends it on).
+    pub fn take_into(&self, buf: &mut [u8]) -> usize {
+        let h = self.head.load(Acquire);
+        let t = self.tail.load(Relaxed);
+        let n = (h - t).min(buf.len());
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            *b = self.ring[(t + i) % SIZE].load(Relaxed);
+        }
+        self.tail.store(t + n, Release);
+        n
+    }
+
     /// Ticks that made Pd allocate so far.
     pub fn allocating(&self) -> u32 {
         self.allocating.load(Relaxed)
@@ -196,6 +209,12 @@ mod tests {
         assert_eq!(c.take().len(), SIZE);
         c.print(b"again");
         assert_eq!(c.take(), "again");
+        c.print(b"in parts");
+        let mut buf = [0u8; 3];
+        assert_eq!(c.take_into(&mut buf), 3);
+        assert_eq!(&buf, b"in ");
+        assert_eq!(c.take(), "parts");
+        assert_eq!(c.take_into(&mut buf), 0);
     }
 
     #[test]

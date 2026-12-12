@@ -18,6 +18,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("--plughost") {
         ripple_native::ripple_vst3::sandbox::child_main(&args[1..]);
     }
+    // An isolated Pd patch ("Isolate patches"): the app runs itself to host one patch.
+    if args.first().map(String::as_str) == Some("--pdhost") {
+        ripple_native::pd_host::child_main(&args[1..]);
+    }
     if let Err(e) = app::run() {
         app::fail(&e);
     }

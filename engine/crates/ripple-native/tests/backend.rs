@@ -316,7 +316,7 @@ fn an_export_runs_its_plug_ins_offline() {
             msg(
                 json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 48_000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
             ),
-            msg(json!({ "type": "plugin", "track": 0, "slot": 0, "path": path })),
+            msg(json!({ "type": "plugin", "track": 0, "slot": 0, "path": path, "inApp": true })),
         ]
     };
     for m in song() {
@@ -346,7 +346,7 @@ fn an_export_runs_its_plug_ins_offline() {
 }
 
 #[test]
-fn a_sandboxed_plug_in_that_crashes_goes_silent_says_so_and_reloads_with_its_state() {
+fn a_sandboxed_plug_in_that_crashes_is_bypassed_says_so_and_reloads_with_its_state() {
     let (dir, path) = test_plugin();
     // The sandbox's program (the desktop app runs itself with --plughost instead).
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -419,8 +419,8 @@ fn a_sandboxed_plug_in_that_crashes_goes_silent_says_so_and_reloads_with_its_sta
     assert!(state["state"].as_array().is_some_and(|s| !s.is_empty()));
     assert_eq!(b.status()["crashed"], json!([]));
 
-    // It crashes (the test plug-in's hidden parameter 5): the engine keeps going, the track is
-    // silent, and the status says which plug-in crashed.
+    // It crashes (the test plug-in's hidden parameter 5): the engine keeps going, the effect is
+    // bypassed (the track plays dry), and the status says which plug-in crashed.
     b.handle(msg(
         json!({ "type": "param", "track": 0, "slot": 0, "id": 5, "value": 1.0 }),
     ));
@@ -436,7 +436,7 @@ fn a_sandboxed_plug_in_that_crashes_goes_silent_says_so_and_reloads_with_its_sta
     for _ in 0..4 {
         engine.process(&mut l, &mut r);
     }
-    assert!(l.iter().all(|x| *x == 0.0), "silent: {}", l[200]);
+    assert!((l[200] - 0.5 * centre).abs() < 1e-4, "dry: {}", l[200]);
     assert!(b.status()["playing"] == true, "the song plays on");
     // Its state is still there (the last one read), and loading it again brings it back.
     let after = b
@@ -459,8 +459,9 @@ fn a_sandboxed_plug_in_that_crashes_goes_silent_says_so_and_reloads_with_its_sta
 fn a_plug_ins_window_follows_its_automation_and_its_edits_reach_the_page() {
     let (dir, path) = test_plugin();
     let (mut b, mut live) = Backend::new(config(256));
+    // Its window: run in the app (a sandboxed plug-in shows its knobs only).
     b.handle(msg(
-        json!({ "type": "plugin", "track": 0, "slot": 0, "path": path }),
+        json!({ "type": "plugin", "track": 0, "slot": 0, "path": path, "inApp": true }),
     ));
     // A curved ramp of the Gain from 0 to 1 over 48000 frames.
     b.handle(msg(json!({ "type": "pluginauto", "track": 0, "slot": 0, "id": 0, "points": [[0, 0.0, 0.5], [48_000, 1.0]] })));

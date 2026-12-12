@@ -405,28 +405,47 @@ if (engine.native) {
       else if (e.value != null) { autorec.move(e.track, key, e.value, { held: false }); devices.pluginValue?.(e.track, e.slot, e.id, e.value); }
     }
   };
-  // A sandboxed plug-in crashed: it is silent with a "crashed: reload" badge; the rest plays on.
+  // A sandboxed plug-in crashed: it is bypassed with a card that offers Restart; the rest plays on.
   engine.onPluginsCrashed = (list) => {
     const before = song.pluginCrashed.size;
     song.setCrashed(list);
-    if (song.pluginCrashed.size > before) toast('A plug-in crashed in its sandbox and went silent; the song plays on. Reload it from its slot (Plug-ins)');
+    if (song.pluginCrashed.size > before) toast('A plug-in crashed and is bypassed. The song plays on: Restart it from its card');
+  };
+  // An isolated patch's process crashed: its devices are bypassed with a card that offers Restart.
+  engine.onPatchesCrashed = (list) => {
+    const before = song.pdCrashed.size;
+    song.setPdCrashed(list);
+    if (song.pdCrashed.size > before) toast('A patch crashed and is bypassed. The song plays on: Restart it from its card');
   };
   // ARA plug-ins (ara.js): their edits are the song's, kept in its ARA folder when it is saved.
   song.araFolder = () => projectFolder(song.room?.title, 'ARA');
   engine.onAraEdits = () => { song.dirty = true; song.emit(); };
   song.onAraMissing = (a) => toast(a.error ? `${a.name}'s edits could not be written to the song's ARA folder` : `${a.name}'s edits (${a.file}) are missing from the song's ARA folder: it starts afresh`);
-  // Plug-in sandboxes (crash isolation): opt-in, kept on this computer.
-  engine.sandbox(localStorage.getItem('ripple-lite:sandbox') === '1');
+  // Plug-in sandboxes (crash isolation): on unless turned off, kept on this computer.
+  engine.sandbox(sandboxOn());
+  // Isolated patches: opt-in, kept on this computer.
+  if (patchesIsolated()) engine.pdIsolate?.(true);
   engine.onStatus(() => midi.syncTargets());
 }
 
-// Plug-in sandboxes on or off: every plug-in is loaded again, keeping its settings.
+// Plug-in sandboxes on (the default) or off: every plug-in is loaded again, keeping its settings.
+function sandboxOn() { return localStorage.getItem('ripple-lite:sandbox') !== '0'; }
 async function togglePluginSandbox() {
-  const on = localStorage.getItem('ripple-lite:sandbox') !== '1';
+  const on = !sandboxOn();
   localStorage.setItem('ripple-lite:sandbox', on ? '1' : '0');
   engine.sandbox(on);
   await song.reloadPlugins();
-  toast(on ? 'Plug-ins run in sandboxes: one that crashes goes silent and the song plays on. Their windows stay closed; their knobs are in Plug-ins' : 'Plug-ins run in the app again');
+  toast(on ? 'Plug-ins run in sandboxes: one that crashes is bypassed and the song plays on' : 'Plug-ins run in the app: a crashing plug-in can close it');
+}
+
+// Isolated patches on or off (desktop): every patch moves while it plays, at the same latency.
+function patchesIsolated() { return localStorage.getItem('ripple-lite:pdisolate') === '1'; }
+async function togglePatchIsolation() {
+  const on = !patchesIsolated();
+  localStorage.setItem('ripple-lite:pdisolate', on ? '1' : '0');
+  const r = await engine.pdIsolate(on);
+  if (r?.failed?.length) toast(`${r.failed.length} patch${r.failed.length > 1 ? 'es' : ''} couldn't move and play on where they were`);
+  else toast(on ? 'Patches run in processes of their own: one that crashes is bypassed and the song plays on' : 'Patches run in the app again');
 }
 
 // ---- MIDI mapping (midimap.js): how a mapped control is read, moved and pressed ----
@@ -2544,7 +2563,8 @@ add({ id: 'insert-scene', name: 'Insert a scene (Session View)', when: () => ses
 add({ id: 'midi-clip', name: 'New MIDI clip at the playhead (one bar)', keys: ['Ctrl+Shift+M'], run: () => newMidiClip() });
 add({ id: 'instrument', name: 'Instrument track or audio track (selected track)', keys: ['Ctrl+Alt+I'], run: () => toggleInstrument() });
 add({ id: 'freeze', name: 'Freeze or unfreeze the selected track or group (its sound as a recording; its instrument, devices and a group\'s tracks bypassed)', keys: ['Ctrl+Alt+Shift+F'], run: () => freeze() });
-add({ id: 'plugin-sandbox', name: 'Run plug-ins in sandboxes on or off (a crashing plug-in goes silent instead of closing the app; costs a little time each block)', when: () => !!engine.native, run: () => togglePluginSandbox() });
+add({ id: 'plugin-sandbox', name: 'Run plug-ins in sandboxes on or off (on: a crashing plug-in is bypassed instead of closing the app)', when: () => !!engine.native, run: () => togglePluginSandbox() });
+add({ id: 'pd-isolate', name: 'Isolate patches on or off (each Pd patch in a process of its own: a crashing patch is bypassed)', when: () => !!engine.native, run: () => togglePatchIsolation() });
 add({ id: 'flatten', name: 'Flatten the selected track (freeze it, then make the recording its clip; a group becomes one audio track)', run: () => flatten() });
 add({ id: 'deactivate', name: 'Switch the selected tracks off or on (off: no sound and no cost, its voices let go; a group takes its tracks with it)', keys: ['Ctrl+Alt+0'], run: () => toggleActive() });
 add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', keys: ['Ctrl+Shift+T'], run: () => toggleTakeLanes() });

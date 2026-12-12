@@ -1,6 +1,6 @@
 //! The plug-in sandbox (crash isolation): the test plug-in run in a child process sounds as it
 //! does in the app itself; when it crashes (hidden parameter 5), the host keeps going, the
-//! plug-in falls silent and says it crashed, and a new sandbox brings its state back.
+//! plug-in is bypassed and says it crashed, and a new sandbox brings its state back.
 
 use ripple_engine::{NoteEvent, Plugin, Transport};
 use ripple_vst3::{find, sandbox, Mode, Module};
@@ -179,11 +179,15 @@ fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
         ctl.late()
     );
 
-    // It crashes: the host goes on, the block is silence, and the control half says so.
+    // It crashes: the host goes on, the effect is bypassed (its input passes on), and the
+    // control half says so.
     ctl.set_param(5, 1.0);
     let start = Instant::now();
     let (l, r) = block(&mut boxed, 1.0, &[]);
-    assert!(l.iter().chain(&r).all(|x| *x == 0.0), "silence");
+    assert!(
+        l.iter().all(|x| *x == 1.0) && r.iter().all(|x| *x == -1.0),
+        "bypassed"
+    );
     assert!(start.elapsed() < Duration::from_millis(50), "bounded wait");
     let until = Instant::now() + Duration::from_secs(5);
     while !ctl.crashed() && Instant::now() < until {
@@ -193,7 +197,7 @@ fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
     for _ in 0..10 {
         let start = Instant::now();
         let (l, _) = block(&mut boxed, 1.0, &[]);
-        assert!(l.iter().all(|x| *x == 0.0));
+        assert!(l.iter().all(|x| *x == 1.0));
         assert!(
             start.elapsed() < Duration::from_millis(5),
             "no wait once it's gone"

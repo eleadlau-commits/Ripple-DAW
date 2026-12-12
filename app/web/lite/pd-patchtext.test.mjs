@@ -87,10 +87,11 @@ function edits(text) {
   const comment = c.boxes.findIndex((b) => b.kind === 'text');
   out.push({ ops: [`retext ${comment} edited \\, with 1.50 and $1`], run: (q) => T.retext(q, [], comment, 'edited, with 1.50 and $1').patch });
   const sink = c.boxes.findIndex((b) => b.kind === 'obj' && ['dac~', 'noteout', '*~'].includes(b.atoms[0].v));
-  out.push({ ops: ['obj 40 500 osc~ 220.0', `connect ${n} 0 ${sink} 0`, `connect ${n} 0 ${n - 1} 0`], run: (q) => {
+  const note = c.boxes.findLastIndex((b) => b.kind === 'text'); // a comment: it takes no wire
+  out.push({ ops: ['obj 40 500 osc~ 220.0', `connect ${n} 0 ${sink} 0`, `connect ${n} 0 ${note} 0`], run: (q) => {
     const a = T.addBox(q, [], 'obj', 40, 500, 'osc~ 220.0');
     const wired = T.connect(a.patch, [], { a: a.index, o: 0, b: sink, i: 0 });
-    assert.equal(T.connect(wired, [], { a: a.index, o: 0, b: n - 1, i: 0 }), wired, 'a comment takes no wire');
+    assert.equal(T.connect(wired, [], { a: a.index, o: 0, b: note, i: 0 }), wired, 'a comment takes no wire');
     return wired;
   } });
   out.push({ ops: ['msg 60 520 1 2 \\, 3', `floatatom 80 540 5 0 0 0 - - - 0`, `param ${n + 1} 7 -1 1.5 lvl 0 - out 0`],

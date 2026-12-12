@@ -29,6 +29,7 @@
 pub mod console;
 pub mod patch;
 mod pool;
+pub mod remote;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -177,13 +178,14 @@ pub enum Midi {
 }
 
 /// A patch loaded into a Pd instance of its own. Made and dropped on the control side; run on
-/// the audio thread.
+/// the audio thread. The instance is in this process, or in a process of its own when patches
+/// are isolated ([`remote`]); the control side can move it between the two (or restart a
+/// crashed one) while it plays, through its [`remote::Cell`].
 pub struct Loaded {
-    inst: *mut ffi::Instance,
-    canvas: *mut c_void,
+    run: Box<Run>,
+    cell: Arc<remote::Cell>,
     hash: u64,
     params: Vec<Param>,
-    syms: [*mut c_void; MAX_PARAMS],
     /// Each parameter's position 0..1 as last set, and as last sent to the patch.
     want: [f32; MAX_PARAMS],
     sent: [f32; MAX_PARAMS],
@@ -192,10 +194,89 @@ pub struct Loaded {
     console: Arc<Console>,
     /// Where what the patch printed is read into on the audio side.
     printed: Box<[u8; console::CHUNK]>,
+    /// What a patch in another process sent, until [`Loaded::midi_out`] takes it.
+    heard: Box<[Midi; ffi::EVENTS]>,
+    nheard: usize,
 }
 
-// SAFETY: an instance is only ever used by the one thread that holds its `Loaded`.
-unsafe impl Send for Loaded {}
+/// Where a patch runs: a Pd instance in this process, or one in another ([`remote::Remote`]).
+pub(crate) enum Run {
+    Local(Local),
+    Remote(Box<dyn remote::Remote>),
+}
+
+/// A patch open in an instance of this process's Pd.
+pub(crate) struct Local {
+    inst: *mut ffi::Instance,
+    canvas: *mut c_void,
+    syms: [*mut c_void; MAX_PARAMS],
+}
+
+// SAFETY: an instance is only ever used by the one thread that holds its `Local`.
+unsafe impl Send for Local {}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        let mut g = pool::control();
+        // SAFETY: the engine gave this instance back (or never had it); no other thread uses
+        // it.
+        unsafe {
+            ffi::rpd_close(self.inst, self.canvas);
+            let mut scratch = [ffi::Event::default(); ffi::EVENTS];
+            ffi::rpd_midi_out(self.inst, scratch.as_mut_ptr(), ffi::EVENTS as c_int);
+        }
+        pool::give(&mut g, self.inst);
+    }
+}
+
+/// Opens a patch in an instance of this process (control side: allocates): the instance, and
+/// what Pd printed while it loaded. `None` if Pd can't run here (yet) or the patch won't open.
+pub(crate) fn open_local(text: &str, params: &[Param]) -> Option<(Local, String)> {
+    // The first use of an abstraction makes a class of it, which Pd shares between its
+    // instances: done while others tick, as the pool grows (src/pool.rs).
+    let carries = text.contains('\0');
+    let mut g = pool::control();
+    let inst = pool::take(&mut g)?;
+    let name = CString::new("patch.pd").unwrap();
+    let dir = CString::new(NO_FOLDER).unwrap();
+    // SAFETY: an instance from the pool, which no other thread uses; held under the control
+    // lock.
+    let (canvas, errors, syms) = unsafe {
+        ffi::rpd_clear_log(inst);
+        if carries {
+            ffi::rpd_defer_frees(1);
+        }
+        let canvas = ffi::rpd_open(
+            inst,
+            text.as_ptr() as *const c_char,
+            text.len(),
+            name.as_ptr(),
+            dir.as_ptr(),
+        );
+        if carries {
+            ffi::rpd_defer_frees(0);
+            pool::settle();
+        }
+        let mut log = vec![0u8; ffi::LOG];
+        let n = ffi::rpd_log_take(inst, log.as_mut_ptr() as *mut c_char, log.len());
+        let errors = String::from_utf8_lossy(&log[..n.min(log.len())]).into_owned();
+        let mut syms = [std::ptr::null_mut(); MAX_PARAMS];
+        for (s, p) in syms.iter_mut().zip(params) {
+            if let Ok(n) = CString::new(format!("param-{}", p.name)) {
+                *s = ffi::rpd_symbol(inst, n.as_ptr());
+            }
+        }
+        // Drop whatever MIDI it sent while loading (a loadbang's).
+        let mut scratch = [ffi::Event::default(); ffi::EVENTS];
+        ffi::rpd_midi_out(inst, scratch.as_mut_ptr(), ffi::EVENTS as c_int);
+        (canvas, errors, syms)
+    };
+    if canvas.is_null() {
+        pool::give(&mut g, inst);
+        return None;
+    }
+    Some((Local { inst, canvas, syms }, errors))
+}
 
 impl std::fmt::Debug for Loaded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -212,6 +293,12 @@ impl std::fmt::Debug for Loaded {
 /// abstractions it carries).
 const NO_FOLDER: &str = "<no folder>";
 
+const NO_MIDI: Midi = Midi::Note {
+    channel: 0,
+    pitch: 0,
+    velocity: 0,
+};
+
 impl Loaded {
     /// The registered patch with this number, loaded (allocates; control side only). `None` if
     /// no patch has that number or Pd can't run here (yet).
@@ -219,54 +306,44 @@ impl Loaded {
         Self::load_text(&text_of(hash)?)
     }
 
-    /// A patch from its text (and the abstractions it carries: [`patch::split`]), loaded
-    /// (allocates; control side only).
+    /// A patch from its text, loaded (allocates; control side only): in a process of its own
+    /// while patches are isolated ([`remote::set_isolation`]), else (or if that fails, which its
+    /// console says) in this one.
     pub fn load_text(text: &str) -> Option<Loaded> {
-        let hash = patch::hash(text);
         let params = patch::params(text);
-        // The first use of an abstraction makes a class of it, which Pd shares between its
-        // instances: done while others tick, as the pool grows (src/pool.rs).
-        let carries = text.contains('\0');
-        let mut g = pool::control();
-        let inst = pool::take(&mut g)?;
-        let name = CString::new("patch.pd").unwrap();
-        let dir = CString::new(NO_FOLDER).unwrap();
-        // SAFETY: an instance from the pool, which no other thread uses; held under the
-        // control lock.
-        let (canvas, errors, syms) = unsafe {
-            ffi::rpd_clear_log(inst);
-            if carries {
-                ffi::rpd_defer_frees(1);
+        let (run, errors, crashed) = match remote::spawn(text) {
+            Some(Ok(s)) => (Run::Remote(s.remote), s.errors, Some(s.crashed)),
+            other => {
+                let (l, errors) = open_local(text, &params)?;
+                let errors = match other {
+                    Some(Err(e)) => {
+                        format!("couldn't isolate the patch ({e}): it runs in the app\n{errors}")
+                    }
+                    _ => errors,
+                };
+                (Run::Local(l), errors, None)
             }
-            let canvas = ffi::rpd_open(
-                inst,
-                text.as_ptr() as *const c_char,
-                text.len(),
-                name.as_ptr(),
-                dir.as_ptr(),
-            );
-            if carries {
-                ffi::rpd_defer_frees(0);
-                pool::settle();
-            }
-            let mut log = vec![0u8; ffi::LOG];
-            let n = ffi::rpd_log_take(inst, log.as_mut_ptr() as *mut c_char, log.len());
-            let errors = String::from_utf8_lossy(&log[..n.min(log.len())]).into_owned();
-            let mut syms = [std::ptr::null_mut(); MAX_PARAMS];
-            for (s, p) in syms.iter_mut().zip(&params) {
-                if let Ok(n) = CString::new(format!("param-{}", p.name)) {
-                    *s = ffi::rpd_symbol(inst, n.as_ptr());
-                }
-            }
-            // Drop whatever MIDI it sent while loading (a loadbang's).
-            let mut scratch = [ffi::Event::default(); ffi::EVENTS];
-            ffi::rpd_midi_out(inst, scratch.as_mut_ptr(), ffi::EVENTS as c_int);
-            (canvas, errors, syms)
         };
-        if canvas.is_null() {
-            pool::give(&mut g, inst);
-            return None;
-        }
+        Some(Self::made(text, params, run, errors, crashed, true))
+    }
+
+    /// A patch from its text, loaded in this process whatever the isolation setting, and kept
+    /// there (the isolated patch's own process uses it).
+    pub fn load_here(text: &str) -> Option<Loaded> {
+        let params = patch::params(text);
+        let (l, errors) = open_local(text, &params)?;
+        Some(Self::made(text, params, Run::Local(l), errors, None, false))
+    }
+
+    fn made(
+        text: &str,
+        params: Vec<Param>,
+        run: Run,
+        errors: String,
+        crashed: Option<Arc<std::sync::atomic::AtomicBool>>,
+        follows: bool,
+    ) -> Loaded {
+        let hash = patch::hash(text);
         let mut want = [f32::NAN; MAX_PARAMS];
         for (w, p) in want.iter_mut().zip(&params) {
             let span = p.max - p.min;
@@ -279,19 +356,20 @@ impl Loaded {
         let console = Console::new(hash, errors.clone());
         console::keep(&console);
         LOADED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Some(Loaded {
-            inst,
-            canvas,
+        Loaded {
+            cell: remote::Cell::new(hash, text, crashed, follows),
+            run: Box::new(run),
             hash,
             params,
-            syms,
             want,
             sent: [f32::NAN; MAX_PARAMS],
             errors,
             out: Box::new([ffi::Event::default(); ffi::EVENTS]),
             console,
             printed: Box::new([0; console::CHUNK]),
-        })
+            heard: Box::new([NO_MIDI; ffi::EVENTS]),
+            nheard: 0,
+        }
     }
 
     /// The patch's number ([`patch::hash`] of its text).
@@ -313,6 +391,11 @@ impl Loaded {
         &self.console
     }
 
+    /// Whether it runs in a process of its own now (audio side, or the thread holding it).
+    pub fn isolated(&self) -> bool {
+        matches!(*self.run, Run::Remote(_))
+    }
+
     /// Sets parameter `i` to a position 0..1 along its range; the patch hears it at the next
     /// tick (and only if it changed).
     pub fn set_param(&mut self, i: usize, share: f32) {
@@ -325,8 +408,21 @@ impl Loaded {
         }
     }
 
+    /// Takes the instance the control side moved this patch to (isolated, back in the app, or
+    /// restarted), handing the old one back to it. Audio side: no allocation, no waiting.
+    fn follow(&mut self) {
+        if let Some(next) = self.cell.take_next() {
+            let old = std::mem::replace(&mut self.run, next);
+            self.cell.retire(old);
+            // The new instance starts from the patch's defaults: every parameter goes again.
+            self.sent = [f32::NAN; MAX_PARAMS];
+            self.nheard = 0;
+        }
+    }
+
     /// Delivers the parameters that changed. Audio side; inside [`Self::inside`].
     fn send_params(&mut self) {
+        let Run::Local(l) = &*self.run else { return };
         for i in 0..self.params.len() {
             let w = self.want[i];
             if w.to_bits() != self.sent[i].to_bits() && !w.is_nan() {
@@ -334,24 +430,32 @@ impl Loaded {
                 let v = self.params[i].value(w);
                 // SAFETY: this instance is ours; the symbol is one of its own.
                 unsafe {
-                    ffi::rpd_float(self.inst, self.syms[i], v);
+                    ffi::rpd_float(l.inst, l.syms[i], v);
                 }
             }
+        }
+    }
+
+    /// The instance in this process, if it runs here.
+    fn inst(&self) -> Option<*mut ffi::Instance> {
+        match &*self.run {
+            Run::Local(l) => Some(l.inst),
+            Run::Remote(_) => None,
         }
     }
 
     /// Runs `f` as an audio-side call into Pd: counted for the pool, its parameters delivered
     /// first, and afterwards what it printed moved to the console and any allocation it made
     /// Pd do counted there.
-    fn inside(&mut self, f: impl FnOnce(&mut Self)) {
+    fn inside(&mut self, inst: *mut ffi::Instance, f: impl FnOnce()) {
         pool::enter();
         let before = allocations();
         self.send_params();
-        f(self);
+        f();
         // SAFETY: as above; `printed` holds CHUNK bytes.
         let n = unsafe {
             ffi::rpd_log_take(
-                self.inst,
+                inst,
                 self.printed.as_mut_ptr() as *mut c_char,
                 console::CHUNK,
             )
@@ -365,92 +469,152 @@ impl Loaded {
         pool::leave();
     }
 
-    /// Runs one tick: `input` and `output` are two planar channels of [`BLOCK`] frames. Audio
-    /// side. (Always true: the pool no longer stops the patches while it grows.)
-    pub fn tick(&mut self, input: &[f32; 2 * BLOCK], output: &mut [f32; 2 * BLOCK]) -> bool {
-        let inst = self.inst;
-        self.inside(|_| {
-            // SAFETY: as above; the buffers are the sizes rpd_tick reads and writes.
-            unsafe { ffi::rpd_tick(inst, input.as_ptr(), output.as_mut_ptr()) };
+    /// One call into a patch in another process: the parameters that changed, then `midi`, then
+    /// a tick of `audio`. False if it didn't answer in time (or is gone): nothing happened.
+    fn call_remote(&mut self, midi: Option<Midi>, audio: Option<remote::Audio<'_>>) -> bool {
+        let mut changed = [(0u8, 0f32); MAX_PARAMS];
+        let mut n = 0;
+        for i in 0..self.params.len() {
+            let w = self.want[i];
+            if w.to_bits() != self.sent[i].to_bits() && !w.is_nan() {
+                changed[n] = (i as u8, w);
+                n += 1;
+            }
+        }
+        let Run::Remote(r) = &mut *self.run else {
+            return false;
+        };
+        let (console, heard, nheard) = (&self.console, &mut self.heard, &mut self.nheard);
+        let ok = r.call(&changed[..n], midi, audio, &mut |reply| match reply {
+            remote::Reply::Midi(m) => {
+                if *nheard < heard.len() {
+                    heard[*nheard] = m;
+                    *nheard += 1;
+                }
+            }
+            remote::Reply::Printed(b) => console.print(b),
+            remote::Reply::Allocated => console.allocated(),
         });
+        if ok {
+            for &(i, w) in &changed[..n] {
+                self.sent[i as usize] = w;
+            }
+        }
+        ok
+    }
+
+    /// Runs one tick: `input` and `output` are two planar channels of [`BLOCK`] frames. Audio
+    /// side. A patch in another process that doesn't answer in time (or has crashed) is
+    /// bypassed: its input comes out. (Always true: the pool no longer stops the patches while
+    /// it grows.)
+    pub fn tick(&mut self, input: &[f32; 2 * BLOCK], output: &mut [f32; 2 * BLOCK]) -> bool {
+        self.follow();
+        match self.inst() {
+            Some(inst) => self.inside(inst, || {
+                // SAFETY: as above; the buffers are the sizes rpd_tick reads and writes.
+                unsafe { ffi::rpd_tick(inst, input.as_ptr(), output.as_mut_ptr()) };
+            }),
+            None => {
+                if !self.call_remote(None, Some((input, &mut *output))) {
+                    output.copy_from_slice(input);
+                }
+            }
+        }
         true
     }
 
     /// Plays a MIDI message into the patch now. Audio side.
     pub fn midi_in(&mut self, m: Midi) {
-        let (kind, ch, a, b) = match m {
-            Midi::Note {
-                channel,
-                pitch,
-                velocity,
-            } => (0, channel, pitch as i32, velocity as i32),
-            Midi::Cc {
-                channel,
-                number,
-                value,
-            } => (1, channel, number as i32, value as i32),
-            Midi::Bend { channel, value } => (2, channel, value as i32, 0),
-            Midi::Pressure { channel, value } => (3, channel, value as i32, 0),
-            Midi::PolyPressure {
-                channel,
-                pitch,
-                value,
-            } => (4, channel, pitch as i32, value as i32),
+        self.follow();
+        let Some(inst) = self.inst() else {
+            self.call_remote(Some(m), None);
+            return;
         };
-        let inst = self.inst;
-        self.inside(|_| {
+        let (kind, ch, a, b) = m.raw();
+        self.inside(inst, || {
             // SAFETY: as above.
-            unsafe { ffi::rpd_midi_in(inst, kind, ch as i32, a, b) };
+            unsafe { ffi::rpd_midi_in(inst, kind, ch, a, b) };
         });
     }
 
     /// The MIDI the patch sent since the last call, in order. Audio side.
     pub fn midi_out(&mut self, mut f: impl FnMut(Midi)) {
+        let Some(inst) = self.inst() else {
+            for m in &self.heard[..self.nheard] {
+                f(*m);
+            }
+            self.nheard = 0;
+            return;
+        };
         // SAFETY: as above; `out` holds EVENTS.
-        let n = unsafe { ffi::rpd_midi_out(self.inst, self.out.as_mut_ptr(), ffi::EVENTS as c_int) }
+        let n = unsafe { ffi::rpd_midi_out(inst, self.out.as_mut_ptr(), ffi::EVENTS as c_int) }
             as usize;
         for e in &self.out[..n.min(ffi::EVENTS)] {
-            let channel = e.channel.clamp(0, 15) as u8;
-            let b7 = |v: c_int| v.clamp(0, 127) as u8;
-            f(match e.kind {
-                0 => Midi::Note {
-                    channel,
-                    pitch: b7(e.a),
-                    velocity: b7(e.b),
-                },
-                1 => Midi::Cc {
-                    channel,
-                    number: b7(e.a),
-                    value: b7(e.b),
-                },
-                2 => Midi::Bend {
-                    channel,
-                    value: e.a.clamp(-8192, 8191) as i16,
-                },
-                3 => Midi::Pressure {
-                    channel,
-                    value: b7(e.a),
-                },
-                _ => Midi::PolyPressure {
-                    channel,
-                    pitch: b7(e.a),
-                    value: b7(e.b),
-                },
-            });
+            f(Midi::from_raw(e.kind, e.channel, e.a, e.b));
+        }
+    }
+}
+
+impl Midi {
+    /// As libpd's numbers: (kind, channel, a, b).
+    pub fn raw(self) -> (c_int, c_int, c_int, c_int) {
+        match self {
+            Midi::Note {
+                channel,
+                pitch,
+                velocity,
+            } => (0, channel as c_int, pitch as c_int, velocity as c_int),
+            Midi::Cc {
+                channel,
+                number,
+                value,
+            } => (1, channel as c_int, number as c_int, value as c_int),
+            Midi::Bend { channel, value } => (2, channel as c_int, value as c_int, 0),
+            Midi::Pressure { channel, value } => (3, channel as c_int, value as c_int, 0),
+            Midi::PolyPressure {
+                channel,
+                pitch,
+                value,
+            } => (4, channel as c_int, pitch as c_int, value as c_int),
+        }
+    }
+
+    /// From libpd's numbers, clamped to MIDI's ranges.
+    pub fn from_raw(kind: c_int, channel: c_int, a: c_int, b: c_int) -> Midi {
+        let channel = channel.clamp(0, 15) as u8;
+        let b7 = |v: c_int| v.clamp(0, 127) as u8;
+        match kind {
+            0 => Midi::Note {
+                channel,
+                pitch: b7(a),
+                velocity: b7(b),
+            },
+            1 => Midi::Cc {
+                channel,
+                number: b7(a),
+                value: b7(b),
+            },
+            2 => Midi::Bend {
+                channel,
+                value: a.clamp(-8192, 8191) as i16,
+            },
+            3 => Midi::Pressure {
+                channel,
+                value: b7(a),
+            },
+            _ => Midi::PolyPressure {
+                channel,
+                pitch: b7(a),
+                value: b7(b),
+            },
         }
     }
 }
 
 impl Drop for Loaded {
     fn drop(&mut self) {
-        let mut g = pool::control();
-        // SAFETY: the engine gave this instance back; no other thread uses it.
-        unsafe {
-            ffi::rpd_close(self.inst, self.canvas);
-            let mut scratch = [ffi::Event::default(); ffi::EVENTS];
-            ffi::rpd_midi_out(self.inst, scratch.as_mut_ptr(), ffi::EVENTS as c_int);
-        }
-        pool::give(&mut g, self.inst);
+        // Its instance (`run`) closes as it drops; one the control side was moving it to, or
+        // one it moved from, goes with the cell.
         LOADED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
@@ -580,7 +744,7 @@ impl Voice {
 /// a quarter of the way in. The output's two planar channels, tick after tick; `None` if the
 /// patch doesn't load.
 pub fn probe(text: &str, ticks: usize) -> Option<Vec<f32>> {
-    let mut p = Loaded::load_text(text)?;
+    let mut p = Loaded::load_here(text)?;
     let mut out = Vec::with_capacity(ticks * 2 * BLOCK);
     let mut input = [0.0f32; 2 * BLOCK];
     let mut output = [0.0f32; 2 * BLOCK];

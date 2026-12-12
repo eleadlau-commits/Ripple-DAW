@@ -66,6 +66,9 @@ const PLUGIN_NAME: &str = "Ripple Test Gain";
 
 struct GainProcessor {
     gain: AtomicU64,
+    /// Blocks processed so far, and the block to crash on (0: none; hidden parameter 6).
+    blocks: AtomicU64,
+    crash_at: AtomicU64,
     /// The tempo-synced delay's history (left, right) and where the next frame goes; made
     /// before processing starts, so processing never allocates.
     ring: std::sync::Mutex<(Vec<f32>, Vec<f32>, usize)>,
@@ -89,6 +92,8 @@ impl GainProcessor {
     fn new() -> GainProcessor {
         GainProcessor {
             gain: AtomicU64::new(1.0f64.to_bits()),
+            blocks: AtomicU64::new(0),
+            crash_at: AtomicU64::new(0),
             ring: std::sync::Mutex::new((vec![0.0; RING], vec![0.0; RING], 0)),
         }
     }
@@ -318,7 +323,12 @@ impl IAudioProcessorTrait for GainProcessor {
         // (outputParameterChanges), as a plug-in's own sequencer or randomiser would.
         let mut echo = None;
         // Hidden parameter 5: crash on demand (a value of 0.5 or more aborts the process), for
-        // the host's plug-in sandbox tests.
+        // the host's plug-in sandbox tests. Hidden parameter 6: crash on the block numbered its
+        // value times 1000, counted from the plug-in's first (0.1: its 100th).
+        let block = self.blocks.fetch_add(1, Ordering::Relaxed) + 1;
+        if block == self.crash_at.load(Ordering::Relaxed) {
+            std::process::abort();
+        }
         if let Some(param_changes) = ComRef::from_raw(process_data.inputParameterChanges) {
             let param_count = param_changes.getParameterCount();
             for param_index in 0..param_count {
@@ -346,6 +356,19 @@ impl IAudioProcessorTrait for GainProcessor {
                                 && value >= 0.5
                             {
                                 std::process::abort();
+                            }
+                        }
+                        6 if point_count > 0 => {
+                            let mut sample_offset = 0;
+                            let mut value = 0.0;
+                            if param_queue.getPoint(point_count - 1, &mut sample_offset, &mut value)
+                                == kResultTrue
+                            {
+                                let at = (value * 1000.0).round() as u64;
+                                self.crash_at.store(at, Ordering::Relaxed);
+                                if at > 0 && at <= block {
+                                    std::process::abort();
+                                }
                             }
                         }
                         0 => {

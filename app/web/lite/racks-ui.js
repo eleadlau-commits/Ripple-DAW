@@ -266,7 +266,8 @@ export function rackCards(kit) {
       if (err) { name.classList.add('error'); name.title = err; }
       box.append(h('small', null, 'VST3'), name);
       if (song.pluginCrashed?.has(key)) {
-        const re = h('button', 'dev-btn plug-crashed', 'crashed: reload');
+        const re = h('button', 'dev-btn plug-restart', 'Restart');
+        re.title = `${p.name} crashed and is bypassed: load it again with its last settings`;
         re.onclick = (e) => { e.stopPropagation(); song.reloadPlugin(lane, -1); };
         box.append(re);
       }
