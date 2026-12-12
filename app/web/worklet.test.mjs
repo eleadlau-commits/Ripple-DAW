@@ -1,6 +1,6 @@
 // Runs the AudioWorklet processor under Node with a stand-in for the browser's worklet globals,
 // to check the page-to-engine messages and the output copy. node app/web/worklet.test.mjs
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import assert from 'node:assert/strict';
 
 let Processor;
@@ -416,6 +416,117 @@ assert.equal(t.dropped, 0);
   assert.equal(dry.st.returnSession.length, 8);
   assert.equal(dry.st.returnSession[0]?.playing?.scene, 0, 'return A plays its envelope clip');
   assert.equal(wet.st.returnSession[0]?.playing ?? null, null);
+}
+
+// Threads (M23): the threads build on shared memory, its worker threads started as the page
+// starts them (here Node workers running lite/wasi-threads.js), the tracks rendered side by side
+// and several blocks ahead. The same song comes out bit for bit as on one thread of the same
+// build, and as the plain build's within float rounding (its maths library differs).
+{
+  const { Worker } = await import('node:worker_threads');
+  const { threadsMemory } = await import('./lite/wasi-threads.js');
+  const module = new WebAssembly.Module(readFileSync(new URL('./ripple_wasm_threads.wasm', import.meta.url)));
+  const lib = new URL('./lite/wasi-threads.js', import.meta.url).href;
+  const src = `const { parentPort } = require('node:worker_threads');
+parentPort.once('message', async (d) => { const { startThread } = await import(${JSON.stringify(lib)}); startThread(d); });`;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const tracks = 8;
+  const render = async (threads, patch = null) => {
+    const memory = threads && threadsMemory();
+    const opts = { wasm, maxBlock: 1024, tracks, clipsPerTrack: 4 };
+    if (threads) opts.threads = { module, memory, workers: threads.workers, depth: threads.depth };
+    const q = new Processor({ processorOptions: opts });
+    if (patch) {
+      // A patch device on track 0 (Pure Data, M23 W4): Pd lives on this thread alone.
+      q.port.onmessage({ data: { type: 'pdmodule', module: patch.module } });
+      assert.equal(q.port.posted.find((m) => m.type === 'pdready')?.ok, true, `Pd loads (${threads ? 'threads' : 'plain'} build)`);
+      q.port.onmessage({ data: { type: 'pdpatch', text: patch.text } });
+      q.port.onmessage({ data: { type: 'devices', track: 0, json: patch.json } });
+    }
+    const started = [];
+    const answer = () => {
+      for (const m of q.port.posted) {
+        if (m.type !== 'spawn' || m.answered) continue;
+        m.answered = true;
+        const w = new Worker(src, { eval: true });
+        w.postMessage({ module, memory, tid: m.tid, arg: m.arg });
+        started.push(w);
+      }
+    };
+    answer();
+    for (let t = 0; t < tracks; t++) {
+      const len = 48000 * 3;
+      const left = new Float32Array(len).map((_, i) => Math.sin(i * (0.01 + 0.003 * t)) * 0.2);
+      q.port.onmessage({ data: { type: 'sample', ref: 100 + t, left, right: left.map((x, i) => x * Math.cos(i * 0.0007)), now: true } });
+      const sid = q.port.posted.find((m) => m.type === 'sample' && m.ref === 100 + t).id;
+      q.port.onmessage({ data: { type: 'clip', track: t, clip: 1, sample: sid, start: 0, len, fadeIn: 64, fadeOut: 64 } });
+      q.port.onmessage({ data: { type: 'gain', track: t, gain: 0.3 + 0.07 * t } });
+      q.port.onmessage({ data: { type: 'pan', track: t, pan: -0.8 + 0.2 * t } });
+    }
+    q.port.onmessage({ data: { type: 'loop', start: 1000, end: 1000 + 128 * 700 + 50 } });
+    q.port.onmessage({ data: { type: 'play' } });
+    const o = [[new Float32Array(128), new Float32Array(128)]];
+    const out = [];
+    for (let i = 0; i < 900; i++) {
+      q.process([], o);
+      out.push(o[0][0].slice(), o[0][1].slice());
+      if (threads && i % 4 === 0) { answer(); await sleep(1); } // a gap: the workers get ahead
+    }
+    const w = q.w;
+    const r = { out, workers: w.rl_workers(), threaded: w.rl_threaded(), ahead: w.rl_ahead_tracks(), spawned: started.length };
+    for (const t of started) await t.terminate();
+    return r;
+  };
+  const plain = await render(null);
+  const one = await render({ workers: 0, depth: 4 });
+  const many = await render({ workers: 3, depth: 4 });
+  assert.equal(plain.threaded, 0);
+  assert.equal(one.threaded, 1);
+  assert.equal(one.workers, 0);
+  assert.equal(many.workers, 3, 'three worker threads');
+  assert.equal(many.spawned, 3, 'each started as a worker');
+  assert.ok(many.ahead > 1000, `tracks went ahead on the workers (${many.ahead})`);
+  assert.equal(one.ahead, 0);
+  let diff = 0, sound = 0;
+  for (let b = 0; b < one.out.length; b++) {
+    for (let i = 0; i < 128; i++) {
+      assert.ok(Object.is(one.out[b][i], many.out[b][i]), `threads: block ${b} frame ${i}: ${one.out[b][i]} against ${many.out[b][i]}`);
+      diff = Math.max(diff, Math.abs(one.out[b][i] - plain.out[b][i]));
+      sound = Math.max(sound, Math.abs(plain.out[b][i]));
+    }
+  }
+  assert.ok(sound > 0.1, 'the song sounds');
+  assert.ok(diff < 1e-5, `the threads build sounds as the plain one (${diff})`);
+  console.log(`worklet threads: ${many.workers} workers, ${many.ahead} track blocks ahead, plain build within ${diff.toExponential(1)}`);
+
+  // A song with a patch device plays in both builds: the threads build keeps it on the
+  // AudioWorklet's thread (where the PdBridge is), so it sounds as the plain one does.
+  const pdPath = new URL('./ripple_pd.wasm', import.meta.url);
+  if (existsSync(pdPath)) {
+    const { devicesMessage, DeviceSlots } = await import('../../core/lite.js');
+    const { withPatch } = await import('../../core/devices/pd-patch.js');
+    const patches = new URL('./patches/', import.meta.url);
+    const ring = JSON.parse(readFileSync(new URL('index.json', patches), 'utf8')).find((x) => x.name === 'Ring Modulator');
+    const text = readFileSync(new URL(ring.file, patches), 'utf8');
+    const dev = { id: 'pd1', kind: 'pdEffect', on: true, ...withPatch(ring.file, text) };
+    const patch = { module: new WebAssembly.Module(readFileSync(pdPath)), text, json: JSON.stringify(devicesMessage([dev], new DeviceSlots(), {})) };
+    const pPlain = await render(null, patch);
+    const pMany = await render({ workers: 3, depth: 4 }, patch);
+    assert.equal(pMany.workers, 3);
+    assert.equal(pMany.ahead, 0, 'nothing goes ahead while a patch is loaded');
+    let pd = 0, moved = 0;
+    for (let b = 0; b < pPlain.out.length; b++) {
+      for (let i = 0; i < 128; i++) {
+        pd = Math.max(pd, Math.abs(pMany.out[b][i] - pPlain.out[b][i]));
+        moved = Math.max(moved, Math.abs(pPlain.out[b][i] - plain.out[b][i]));
+      }
+    }
+    assert.ok(moved > 0.01, `the patch is heard (${moved})`);
+    assert.ok(pd < 1e-5, `a song with a patch sounds the same in the threads build (${pd})`);
+    console.log(`worklet threads: a patch device plays on the worklet's thread, plain build within ${pd.toExponential(1)}`);
+  } else {
+    console.log('worklet threads: ripple_pd.wasm not built, patch check skipped');
+  }
 }
 
 console.log('worklet: ok');

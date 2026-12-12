@@ -101,6 +101,16 @@ pub fn available() -> bool {
     }
 }
 
+/// Patches loaded now, in every engine of this process ([`Loaded`]s alive).
+static LOADED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many patches are loaded now ([`Loaded`]s alive, wherever they are). In the browser Pd
+/// lives on the page's audio thread alone, so the engine keeps a song with a patch there
+/// (`ripple_engine`'s `pd_on_caller`). Real-time safe (one atomic load).
+pub fn loaded() -> usize {
+    LOADED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Pd's allocator calls made on this thread so far (the real-time tests check none happen
 /// while the engine processes; a tick that makes some is counted on its patch's console).
 pub fn allocations() -> usize {
@@ -253,6 +263,7 @@ impl Loaded {
         }
         let console = Console::new(hash, errors.clone());
         console::keep(&console);
+        LOADED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Some(Loaded {
             inst,
             canvas,
@@ -425,6 +436,7 @@ impl Drop for Loaded {
             ffi::rpd_midi_out(self.inst, scratch.as_mut_ptr(), ffi::EVENTS as c_int);
         }
         pool::give(&mut g, self.inst);
+        LOADED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 

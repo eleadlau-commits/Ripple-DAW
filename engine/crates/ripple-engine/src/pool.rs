@@ -207,10 +207,11 @@ impl std::fmt::Debug for Pool {
 }
 
 impl Pool {
-    /// Starts `workers` threads; `None` for none (or where threads can't be made: the
-    /// browser's AudioWorklet stays on one thread).
+    /// Starts `workers` threads; `None` for none (or where threads can't be made: the plain
+    /// browser build stays on the AudioWorklet's thread; the threads build, with shared memory,
+    /// starts Web Workers: `ripple-wasm`'s `threads.rs`).
     pub fn new(workers: usize) -> Option<Pool> {
-        if workers == 0 || cfg!(target_arch = "wasm32") {
+        if workers == 0 || cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
             return None;
         }
         let shared = Arc::new(Shared {
@@ -226,10 +227,12 @@ impl Pool {
         let mut threads = Vec::with_capacity(workers);
         for w in 0..workers {
             let s = shared.clone();
-            let h = std::thread::Builder::new()
-                .name(format!("ripple-audio-{}", w + 1))
-                .spawn(move || worker(s, w))
-                .ok()?;
+            let mut b = std::thread::Builder::new().name(format!("ripple-audio-{}", w + 1));
+            if cfg!(target_arch = "wasm32") {
+                // A Web Worker's stack is what this asks for (the desktop's threads have 2 MB).
+                b = b.stack_size(2 << 20);
+            }
+            let h = b.spawn(move || worker(s, w)).ok()?;
             threads.push((h.thread().clone(), h));
         }
         let _ = shared
@@ -303,6 +306,35 @@ impl Pool {
         let sh = &*self.shared;
         sh.main.work(0);
         sh.wait(&sh.main, 0);
+    }
+
+    /// Finishes the first `keep` jobs of the batch [`Pool::start`] gave out (running what is
+    /// left of them on this thread) and the jobs already under way, and drops the rest. Nothing
+    /// if none is out. Real-time safe. (M23: the tracks rendered several blocks ahead need
+    /// the block that plays now; the blocks after it wait for the next gap.)
+    pub fn pause(&self, keep: usize) {
+        if !self.started.replace(false) {
+            return;
+        }
+        let sh = &*self.shared;
+        let b = &sh.main;
+        let mut s = b.state.0.load(Ordering::Acquire);
+        // The batch's size becomes the jobs claimed so far, or `keep`: no more are claimed,
+        // and it is done once those are.
+        while next_of(s).max(keep as u64) < count_of(s) {
+            let size = next_of(s).max(keep as u64);
+            let cut = (s & !(IDX_MASK << IDX_BITS)) | (size << IDX_BITS);
+            match b
+                .state
+                .0
+                .compare_exchange_weak(s, cut, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(now) => s = now,
+            }
+        }
+        b.work(0);
+        sh.wait(b, 0);
     }
 
     /// Makes this pool the one [`fork`] uses on this thread (the audio thread, before it hands

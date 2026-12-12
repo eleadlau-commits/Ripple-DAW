@@ -409,6 +409,41 @@ fn scheduling() {
             );
         }
     }
+    // M23: the tracks several blocks ahead. The worst callback is what depth buys: a gap the
+    // workers fall behind in is made up in the next ones instead of on the audio thread.
+    let deep = ripple_engine::ahead::default_depth(64);
+    println!(
+        "anticipative depth, 64 heavy tracks (Instrument Rack, 8 synth chains with an EQ each), 64 frames paced, {workers} workers: one block -> {deep} blocks ahead (best of 3):"
+    );
+    {
+        let blocks = 96_000 / 64;
+        let one = |depth: usize| {
+            bench::paced(|| {
+                bench::with_workers(workers, || {
+                    bench::with_ahead_depth(depth, || bench::run_heavy(64, blocks))
+                })
+            })
+        };
+        let (mut a, mut b) = (one(1), one(deep));
+        for _ in 0..2 {
+            let (x, y) = (one(1), one(deep));
+            if x.mean_us < a.mean_us {
+                a = x;
+            }
+            if y.mean_us < b.mean_us {
+                b = y;
+            }
+        }
+        println!(
+            "  callback {:.0} us ({:.0}%, worst {:.0}) -> {:.0} us ({:.0}%, worst {:.0})",
+            a.mean_us,
+            a.load() * 100.0,
+            a.worst_us,
+            b.mean_us,
+            b.load() * 100.0,
+            b.worst_us
+        );
+    }
     println!("one heavy rack on one track, 2048 frames: one thread -> {workers} workers (chains side by side):");
     for (what, run) in [
         (

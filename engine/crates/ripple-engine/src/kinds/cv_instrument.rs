@@ -692,6 +692,9 @@ impl Instrument for CvInstrument {
         self.io = io;
         self.at = 0;
     }
+    fn sends_io(&self) -> bool {
+        self.s.pitch_out != 0 || self.s.gate_out != 0 || self.s.mod_out != 0
+    }
     fn live_only(&self) -> bool {
         // Calibrating, it hears the oscillator: inside the callback.
         self.cal.state == CalState::Running

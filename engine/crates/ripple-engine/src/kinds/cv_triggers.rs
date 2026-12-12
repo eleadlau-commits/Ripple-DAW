@@ -180,6 +180,9 @@ impl Instrument for CvTriggers {
         self.io = io;
         self.at = 0;
     }
+    fn sends_io(&self) -> bool {
+        self.s.outs.iter().any(|&o| o != 0)
+    }
     fn active(&self) -> bool {
         self.s.outs.iter().any(|&o| o != 0) || self.s.slot != 0.0
     }

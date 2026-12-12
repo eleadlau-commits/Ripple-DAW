@@ -53,6 +53,12 @@ pub trait Instrument: Send {
     fn live_only(&self) -> bool {
         false
     }
+    /// It sends to the interface's outputs (CV, M23): its track goes no more than one block
+    /// ahead ([`crate::ahead`]), so what it sent for a block that is never heard (a seek) is
+    /// as little as it is for the CV effects.
+    fn sends_io(&self) -> bool {
+        false
+    }
     /// Whether it still sounds.
     fn active(&self) -> bool;
     /// Adds its sound for one stretch of a block; whether it made any.
@@ -464,6 +470,11 @@ impl Builtin {
     /// Whether its instrument must run inside the callback ([`Instrument::live_only`]).
     pub fn live_only(&self) -> bool {
         self.unit_ref().is_some_and(|u| u.live_only())
+    }
+
+    /// Whether its instrument sends to the interface ([`Instrument::sends_io`]).
+    pub fn sends_io(&self) -> bool {
+        self.unit_ref().is_some_and(|u| u.sends_io())
     }
 
     /// Plays `kind` from now on; what the one it leaves held is let go of.

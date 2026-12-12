@@ -81,7 +81,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, wasm32-wasip1-threads
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -94,6 +94,9 @@ jobs:
         run: cargo clippy -p ripple-wasm -p ripple-mp3 --target wasm32-unknown-unknown -- -D warnings
       - name: WASI toolchain for libpd in the browser (scripts/build-pd-wasm.sh)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32 >/dev/null
+      - name: Lint the browser's threads build (M23)
+        working-directory: engine
+        run: cargo clippy -p ripple-wasm --target wasm32-wasip1-threads -- -D warnings
       - name: Build the engine for the browser
         # The runner's default clang is newer than the wasm32 builtins Ubuntu packages (18).
         env:

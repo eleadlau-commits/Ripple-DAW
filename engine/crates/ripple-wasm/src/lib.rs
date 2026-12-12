@@ -129,6 +129,8 @@ const ZONE_SETTINGS: usize = 9;
 const PAD_SETTINGS: usize = 12;
 
 mod sound4;
+// The browser's worker pool (M23): Web Workers on shared memory, in the threads build.
+mod threads;
 // The CV set's and MIDI Monitor's board (M23).
 mod cv;
 
@@ -263,7 +265,7 @@ pub extern "C" fn rl_init(
         max_latency: (max_latency as usize).min(BROWSER_LATENCY),
         returns: ripple_engine::RETURNS,
         voices: 16,
-        workers: 0,
+        workers: threads::workers(),
     };
     let (engine, ctl) = new(config);
     let out = [vec![0.0; max_block as usize], vec![0.0; max_block as usize]];
