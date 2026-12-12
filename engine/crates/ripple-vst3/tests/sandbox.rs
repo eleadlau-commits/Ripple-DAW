@@ -297,7 +297,8 @@ fn a_plugin_that_wont_load_says_why() {
 }
 
 /// M24 referee: a track with a sandboxed plug-in is rendered ahead on the workers, between
-/// callbacks, like any other, and sounds bit for bit as with the plug-in in the app.
+/// callbacks, like any other, and sounds bit for bit as with the plug-in in the app; so does
+/// one with three in a row, played as a run (M25).
 #[test]
 fn a_sandboxed_track_goes_ahead_and_sounds_the_same() {
     let _one = serial();
@@ -337,23 +338,27 @@ fn a_sandboxed_track_goes_ahead_and_sounds_the_same() {
             })
             .unwrap();
             // Offline: the waits are patient, so a slow machine can't make a block late here.
-            let plugin: Box<dyn Plugin> = if boxed {
-                let (c, mut p) = sandbox::spawn(&path, info.clone(), n, Mode::Offline).unwrap();
-                p.set_param_at(0, 0, 0.3 + 0.1 * t as f64);
-                controls.push(c);
-                Box::new(p)
-            } else {
-                let (c, mut p) = module.instantiate_in(&info.cid, n, Mode::Offline).unwrap();
-                p.set_param_at(0, 0, 0.3 + 0.1 * t as f64);
-                keep.push(c);
-                Box::new(p)
-            };
-            ctl.send(Command::SetPlugin {
-                track: t,
-                slot: Slot::Insert(0),
-                plugin: Some(plugin),
-            })
-            .unwrap();
+            // Track 0 has three in a row (M25: a run, handing the block on).
+            for slot in 0..if t == 0 { 3 } else { 1 } {
+                let g = 0.3 + 0.1 * t as f64 + 0.2 * slot as f64;
+                let plugin: Box<dyn Plugin> = if boxed {
+                    let (c, mut p) = sandbox::spawn(&path, info.clone(), n, Mode::Offline).unwrap();
+                    p.set_param_at(0, 0, g);
+                    controls.push(c);
+                    Box::new(p)
+                } else {
+                    let (c, mut p) = module.instantiate_in(&info.cid, n, Mode::Offline).unwrap();
+                    p.set_param_at(0, 0, g);
+                    keep.push(c);
+                    Box::new(p)
+                };
+                ctl.send(Command::SetPlugin {
+                    track: t,
+                    slot: Slot::Insert(slot),
+                    plugin: Some(plugin),
+                })
+                .unwrap();
+            }
         }
         ctl.send(Command::Play).unwrap();
         engine.set_anticipative(true);
@@ -361,7 +366,11 @@ fn a_sandboxed_track_goes_ahead_and_sounds_the_same() {
         let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
         let mut out = Vec::new();
         // (No callbacks marked: the other test here times its own; offline waits ignore them.)
-        for _ in 0..(48_000 / n + 200) {
+        for i in 0..(48_000 / n + 200) {
+            if i % 100 == 0 {
+                // Time for the children to link up (their control side, every 20 ms).
+                std::thread::sleep(Duration::from_millis(5));
+            }
             engine.process(&mut l, &mut r);
             out.extend_from_slice(&l);
             out.extend_from_slice(&r);
@@ -369,10 +378,162 @@ fn a_sandboxed_track_goes_ahead_and_sounds_the_same() {
         (out, engine.ahead_stats().tracks)
     };
     let (here, here_ahead) = play(false);
+    let runs = sandbox::runs();
     let (there, there_ahead) = play(true);
+    assert!(sandbox::runs() > runs, "track 0's three went as one");
     assert!(here_ahead > 0, "the tracks went ahead in the app");
     assert!(there_ahead > 0, "and sandboxed");
     assert!(here.iter().any(|x| *x != 0.0));
     assert!(here == there, "the same sound, bit for bit");
     assert!(controls.iter().all(|c| c.late() == 0));
+}
+
+/// M25: sandboxed plug-ins next to each other in a chain play a block with one round trip, each
+/// child handing its result straight to the next; bit for bit what one after another makes,
+/// without allocating. A stall in the middle loses that block from there on only, and the run
+/// plays again after.
+#[test]
+fn a_run_of_sandboxes_hands_the_block_on_and_sounds_the_same() {
+    let _one = serial();
+    sandbox::set_host_exe(env!("CARGO_BIN_EXE_ripple-plughost").into(), vec![]);
+    let path = bundle();
+    let module = Module::load(&path).expect("loads");
+    let info = module.classes().remove(0);
+    let n = 128;
+    let gains = [0.3, 0.7, 0.45];
+    let mut keep = Vec::new();
+    // (Offline, as the first sandboxes: the test plug-in adds an offset offline.)
+    let mut locals = Vec::new();
+    for g in gains {
+        let (c, mut p) = module
+            .instantiate_in(&info.cid, 256, Mode::Offline)
+            .unwrap();
+        p.set_param_at(0, 0, g);
+        keep.push(c);
+        locals.push(p);
+    }
+    let run = |mode: Mode| {
+        let (mut ctls, mut boxed) = (Vec::new(), Vec::new());
+        for g in gains {
+            let (c, mut p) = sandbox::spawn(&path, info.clone(), 256, mode).unwrap();
+            p.set_param_at(0, 0, g);
+            ctls.push(c);
+            boxed.push(p);
+        }
+        (ctls, boxed)
+    };
+    // Offline first (patient waits: a busy machine can't make a block late), then in real time.
+    let (ctls, mut boxed) = run(Mode::Offline);
+    let t = Transport::steady(true, 0, 120.0, 4, 0);
+    let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+    let y: Vec<f32> = (0..n).map(|i| (i as f32 * 0.07).cos() * 0.5).collect();
+    let mut expect = || {
+        let (mut l, mut r) = (x.clone(), y.clone());
+        for p in locals.iter_mut() {
+            p.process(&t, &[], &mut l, &mut r);
+        }
+        (l, r)
+    };
+    let want = expect();
+    // One block through the run (one by one when it can't go together); whether it went
+    // together. Nothing here allocates.
+    let play = |boxed: &mut [ripple_vst3::sandbox::Sandboxed], l: &mut [f32], r: &mut [f32]| {
+        let [a, b, c] = boxed else { unreachable!() };
+        let mut rest: [Option<&mut dyn Plugin>; 2] = [Some(b), Some(c)];
+        sandbox::begin_callback(256);
+        let ran = a.process_run(&mut rest, &t, l, r);
+        if !ran {
+            a.process(&t, &[], l, r);
+            for p in rest.iter_mut().flatten() {
+                p.process(&t, &[], l, r);
+            }
+        }
+        sandbox::end_callback();
+        ran
+    };
+    // The children link to the next within a few tens of ms; until then, one by one.
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut together = false;
+    while !together && Instant::now() < until {
+        let (mut l, mut r) = (x.clone(), y.clone());
+        together = play(&mut boxed, &mut l, &mut r);
+        assert_eq!((l, r), want, "the same, together or not");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(together, "the run plays together");
+    let runs = sandbox::runs();
+    let (mut l, mut r) = (x.clone(), y.clone());
+    let (mut apart, mut wrong) = (0, 0);
+    WATCHING.with(|w| w.set(true));
+    for _ in 0..50 {
+        l.copy_from_slice(&x);
+        r.copy_from_slice(&y);
+        apart += !play(&mut boxed, &mut l, &mut r) as u32;
+        wrong += ((&l, &r) != (&want.0, &want.1)) as u32;
+    }
+    WATCHING.with(|w| w.set(false));
+    assert_eq!(CALLS.with(|c| c.get()), 0, "the run allocated");
+    assert_eq!((apart, wrong), (0, 0), "together, and the same");
+    assert!(sandbox::runs() >= runs + 50);
+    assert!(ctls.iter().all(|c| c.late() == 0));
+
+    drop(ctls);
+    let (ctls, mut boxed) = run(Mode::Realtime);
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut together = false;
+    while !together && Instant::now() < until {
+        let (mut l, mut r) = (x.clone(), y.clone());
+        together = play(&mut boxed, &mut l, &mut r);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(together, "the run plays together in real time");
+    let before: Vec<u64> = ctls.iter().map(|c| c.late()).collect();
+
+    // The middle one stalls (8 ms): the first is heard, the middle is late and the last
+    // never gets the block; both bypassed (gains: the first's result passes on).
+    boxed[1].set_param_at(7, 0, 0.8);
+    let (mut l, mut r) = (x.clone(), y.clone());
+    let start = Instant::now();
+    play(&mut boxed, &mut l, &mut r);
+    assert!(
+        start.elapsed() < Duration::from_millis(8),
+        "within the share"
+    );
+    let first = {
+        let (c, mut p) = module
+            .instantiate_in(&info.cid, 256, Mode::Realtime)
+            .unwrap();
+        p.set_param_at(0, 0, gains[0]);
+        let (mut l, mut r) = (x.clone(), y.clone());
+        p.process(&t, &[], &mut l, &mut r);
+        drop(c);
+        (l, r)
+    };
+    assert_eq!((l, r), first, "the first's result");
+    let late: Vec<u64> = ctls.iter().map(|c| c.late()).collect();
+    let lost: Vec<u64> = late.iter().zip(&before).map(|(a, b)| a - b).collect();
+    assert_eq!(lost, [0, 1, 1], "the middle late, the last never asked");
+    // Then it plays again (once the late answer is in, so a busy machine can't make the next
+    // block's one wait miss): one by one, then together.
+    std::thread::sleep(Duration::from_millis(10));
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut again = 0;
+    while again < 5 && Instant::now() < until {
+        let (mut l, mut r) = (x.clone(), y.clone());
+        if play(&mut boxed, &mut l, &mut r) {
+            again += 1;
+            assert!(l
+                .iter()
+                .zip(&x)
+                .all(|(a, b)| (a - b * 0.3 * 0.7 * 0.45).abs() < 1e-3));
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(again, 5, "together again");
+    let after: u64 = ctls.iter().map(|c| c.late()).sum();
+    assert_eq!(
+        after,
+        late.iter().sum::<u64>(),
+        "only the stalled block lost"
+    );
 }

@@ -10,7 +10,7 @@
 //! blocks the sandboxes missed (bypassed).
 //!
 //! `cargo run --release -p ripple-native --example isolate_bench` (`-- song` for the song
-//! alone; `-- song rt` raises the audio thread and the workers as the desktop does: MMCSS on
+//! alone, `-- song chain` for its armed chain rows alone; `-- song rt` raises the audio thread and the workers as the desktop does: MMCSS on
 //! Windows, where the sandboxes' children join it too; on Linux `SCHED_FIFO` for both, so the
 //! busy loops compete as a browser playing video does on Windows)
 
@@ -280,6 +280,7 @@ fn song(
     let late0: u64 = controls.iter().map(|c| c.late()).sum();
     let mut late_at_warm = late0;
     let mut chain_at_warm = 0;
+    let mut runs_at_warm = sandbox::runs();
     let rt = RT.load(Ordering::Relaxed);
     if rt {
         sched(1, 30);
@@ -290,6 +291,7 @@ fn song(
             std::thread::sleep(Duration::from_micros(100).min(next - Instant::now()));
         }
         if b == warm {
+            runs_at_warm = sandbox::runs();
             late_at_warm = controls.iter().map(|c| c.late()).sum();
             if armed && boxed {
                 chain_at_warm = controls[..4].iter().map(|c| c.late()).sum();
@@ -306,6 +308,7 @@ fn song(
     if rt {
         sched(0, 0);
     }
+    let runs = sandbox::runs() - runs_at_warm;
     let late: u64 = controls.iter().map(|c| c.late()).sum::<u64>() - late_at_warm;
     let chain_late: u64 = if armed && boxed {
         controls[..4].iter().map(|c| c.late()).sum()
@@ -327,7 +330,11 @@ fn song(
         },
         blocks as u64 * (tracks as u64 + if armed { 3 } else { 0 }),
         if armed && boxed {
-            format!(" (armed chain {} of {})", chain_late - chain_at_warm, blocks * 4)
+            format!(
+                " (armed chain {} of {}, {runs} blocks as one run)",
+                chain_late - chain_at_warm,
+                blocks * 4
+            )
         } else {
             String::new()
         },
@@ -351,11 +358,26 @@ fn songs(path: &std::path::Path, module: &Arc<Module>) {
         ripple_engine::pool::default_workers(),
         if rt { ", real time" } else { "" }
     );
+    let only_chain = std::env::args().any(|a| a == "chain");
     for busy in [0usize, 2] {
         for n in [64usize, 128] {
+            if only_chain {
+                break;
+            }
             song(path, module, tracks, n, (false, true), busy, false);
             song(path, module, tracks, n, (true, false), busy, false);
             song(path, module, tracks, n, (true, true), busy, false);
+        }
+    }
+    if !only_chain {
+        // W7 (M25): what the callback costs with 8, 16 and 32 sandboxed plug-ins (32 above).
+        println!("by count, quiet: in app, then sandboxed (ahead)");
+        for count in [8usize, 16] {
+            for n in [64usize, 128] {
+                println!(" {count} tracks:");
+                song(path, module, count, n, (false, true), 0, false);
+                song(path, module, count, n, (true, true), 0, false);
+            }
         }
     }
     println!("the same with track 0 armed, monitoring its input through four plug-ins in a row (every track then one block ahead):");
@@ -403,6 +425,45 @@ fn main() {
             "  latency: {a} frames in the app, {b} in a sandbox; {} blocks late",
             ctl.late()
         );
+
+        // Four in a row (a live chain): one after another, and as one run (M25: each child
+        // hands the block to the next; one round trip).
+        let mut four: Vec<_> = (0..4)
+            .map(|_| sandbox::spawn(&path, info.clone(), n, Mode::Realtime).unwrap())
+            .collect();
+        row(
+            "4 VST3 gains in a row, one by one",
+            n,
+            time(n, |l, r| {
+                for (_, p) in four.iter_mut() {
+                    p.process(&t, &[], l, r);
+                }
+            }),
+        );
+        let runs = sandbox::runs();
+        row(
+            "4 VST3 gains in a row, as a run",
+            n,
+            time(n, |l, r| {
+                let [(_, a), (_, b), (_, c), (_, d)] = &mut four[..] else {
+                    unreachable!()
+                };
+                let mut rest: [Option<&mut dyn Plugin>; 3] = [Some(b), Some(c), Some(d)];
+                if !a.process_run(&mut rest, &t, l, r) {
+                    a.process(&t, &[], l, r);
+                    for p in rest.iter_mut().flatten() {
+                        p.process(&t, &[], l, r);
+                    }
+                }
+            }),
+        );
+        println!(
+            "  {} of {} blocks as a run; {} late",
+            sandbox::runs() - runs,
+            2 * BLOCKS + 200,
+            four.iter().map(|(c, _)| c.late()).sum::<u64>()
+        );
+        drop(four);
 
         let text = ripple_engine::kinds::pd_effect::GAIN_PATCH;
         let mut local = Loaded::load_here(text).unwrap();
