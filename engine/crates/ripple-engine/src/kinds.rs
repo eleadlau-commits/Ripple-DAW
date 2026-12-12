@@ -59,6 +59,11 @@ registry! {
         meld,
         poli,
         bass,
+        console_eq,
+        program_eq,
+        fet_comp,
+        opto_comp,
+        bus_comp,
         // Effects round six (M22).
         overdrive,
         align_delay,

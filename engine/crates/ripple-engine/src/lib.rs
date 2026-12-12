@@ -37,6 +37,7 @@ pub mod inserts;
 pub mod instparams;
 pub mod instrument;
 pub mod kinds;
+pub mod linphase;
 pub mod master;
 pub mod midifx;
 pub mod mpe;
@@ -1546,7 +1547,7 @@ impl Status {
             loudness: [0, 1, 2].map(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
             scope: (0..master::SCOPE).map(|_| AtomicU32::new(0)).collect(),
             scope_at: AtomicU64::new(0),
-            session: (0..tracks).map(|_| SessionWords::default()).collect(),
+            session: (0..all).map(|_| SessionWords::default()).collect(),
             retimed: AtomicU32::new(0),
             cpu_ticks: AtomicU64::new(0),
             cpu_since: AtomicU64::new(cpu::EVERY),
@@ -1642,8 +1643,9 @@ impl Status {
 
     /// What a track's session does: what plays (from which slot, its loop's base and the
     /// time round it is in) and what waits, as of the last block. Readable from any thread.
+    /// A return's (its envelope clips) is at `RETURN_LANE + r`.
     pub fn session(&self, track: usize) -> SessionView {
-        let Some(r) = self.session.get(track) else {
+        let Some(r) = self.session.get(self.slot(track)) else {
             return SessionView::default();
         };
         let mut w = [0u64; 7];
@@ -3752,7 +3754,9 @@ impl Engine {
         st.beat.store(tl.beat_at(at).to_bits(), Ordering::Release);
         st.bpm.store(bpm.to_bits(), Ordering::Release);
         st.beat_at.store(self.position, Ordering::Release);
-        for (t, track) in self.tracks.iter_mut().take(self.config.tracks).enumerate() {
+        // (A return's envelope clips are in its session too: its row is after the tracks'.)
+        let lanes = self.config.tracks + self.config.returns;
+        for (t, track) in self.tracks.iter_mut().take(lanes).enumerate() {
             let s = &mut track.session;
             let idle = s.idle();
             if idle && !s.shown {
@@ -5028,7 +5032,14 @@ impl Engine {
                     }
                 }
                 Command::SetSlot { track, scene, slot } => {
-                    let fits = track < self.config.tracks && scene < SCENES;
+                    // A return's slots hold envelope clips only (Live 13's): no audio, no notes.
+                    let envelopes_only = slot
+                        .as_deref()
+                        .is_none_or(|e| e.clip.audio.is_none() && e.clip.midi.is_none());
+                    let fits = scene < SCENES
+                        && (track < self.config.tracks
+                            || (track < self.config.tracks + self.config.returns
+                                && envelopes_only));
                     let old = match self.tracks.get_mut(track) {
                         Some(t) if fits => t.session.set_slot(scene, slot),
                         _ => {
@@ -5882,10 +5893,11 @@ fn render_lane(
     // block's start, so a straight line is followed exactly.
     let end = from + n as u64;
     // A session clip's envelopes, while it plays, in place of the track's (Live's
-    // clip envelopes): read round their loop.
-    let slot_env = match ret {
-        None if rolling => track.session.envelopes(end, &tl),
-        _ => None,
+    // clip envelopes): read round their loop. A return's envelope clips (Live 13's) too.
+    let slot_env = if rolling {
+        track.session.envelopes(end, &tl)
+    } else {
+        None
     };
     let auto = |i: usize| {
         let p = match i {

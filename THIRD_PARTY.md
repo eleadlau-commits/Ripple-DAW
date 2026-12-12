@@ -415,6 +415,18 @@ the public Live 12 manual's chapters of the same names; nothing was taken from A
 | Bass's ladder filter (four trapezoidal one-poles, the feedback solved in closed form, the input soft clipped) | V. Zavalishin, *The Art of VA Filter Design*, rev. 2.1.2 (2020), ch. 5; A. Huovilainen, "Non-linear digital implementation of the Moog ladder filter", DAFx-04, 2004 |
 | Poli's chorus (two taps of one delay line swept in opposite phases) | the bucket-brigade chorus's well-known structure (J. Dattorro, "Effect design, part 2: delay-line modulation and chorus", JAES 45(10), 1997) |
 
+## Live 13 surface (M22 W7: `engine/crates/ripple-engine/src/linphase.rs`, `splitter.rs`; `kinds/console_eq.rs`, `program_eq.rs`, `fet_comp.rs`, `opto_comp.rs`, `bus_comp.rs`, `clipper.rs` Delta, `transient_shaper.rs` sidechain; `core/devices/{console-eq,program-eq,fet-comp,opto-comp,bus-comp,classic-math}.js`; `app/web/lite/mixslots.js`, the returns' envelope clips in `session.js`)
+
+| What | Source |
+|---|---|
+| What the features do (envelope clips on returns, device slots in the mixer, linear-phase crossovers, Clipper Delta, Transient Shaper sidechain) | Ableton's public announcement of Live 13, for what they do; no code |
+| Linear-phase crossovers: windowed-sinc low passes (Blackman window), bands as complementary differences | J. O. Smith, *Spectral Audio Signal Processing* (W3K, 2011), "The window method for FIR filter design"; A. V. Oppenheim and R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., §7.5 |
+| Their convolution: uniformly partitioned overlap-save with a frequency-domain delay line | W. G. Gardner, "Efficient convolution without input-output delay", JAES 43(3), 1995; the FFT is the engine's own (`convolution.rs`) |
+| Console EQ, Program EQ, the compressors' detector high pass and emphasis shelf | R. Bristow-Johnson, "Cookbook formulae for audio EQ biquad filter coefficients" (public domain) |
+| FET, Opto and Bus Compressor: soft-knee static curves, smoothing in the dB domain, feedback detection | D. Giannoulis, M. Massberg and J. D. Reiss, "Digital dynamic range compressor design: a tutorial and analysis", JAES 60(6), 2012 |
+| Drive and gain-cell colour (tanh and cubic soft clips) | U. Zölzer (ed.), *DAFX*, 2nd ed. (Wiley, 2011), ch. 4 |
+| The five classic effects | Ripple's own designs in the general manner of console, program-EQ, FET, optical and bus dynamics; no named product is modelled, no circuit or code taken |
+
 ## Effects round six (M22: `engine/crates/ripple-engine/src/kinds/overdrive.rs` to `envelope_midi.rs`, `auto_shift.rs`, `effects.rs` Chorus and Phaser; `core/devices/overdrive.js` to `envelope-midi.js`; `app/web/lite/notegen.js` LFO and Ornament)
 
 No code was copied: each device follows the public Live 12 manual for what it does, and the

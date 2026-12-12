@@ -120,8 +120,9 @@ assert.equal(t.dropped, 0);
   assert.ok(peak > 0.2, `the drum hit rendered: ${peak}`);
   const st = p.port.posted.slice(from).find((m) => m.type === 'status').s;
   // Peaks, reductions, pads and 9 session numbers a track, then the CPU meters (two a track,
-  // the returns', the master's, the watched lane's 70 and the lane).
-  const tracks = (st.length - HEAD - 8 - 2 - 70) / (5 + 9);
+  // the returns', the master's, the watched lane's 70 and the lane), then the 8 returns'
+  // sessions (9 numbers each).
+  const tracks = (st.length - HEAD - 8 - 2 - 70 - 8 * 9) / (5 + 9);
   assert.equal(tracks, 4);
   assert.ok(st[HEAD + 3] > 0.2, 'track 3 metered');
   assert.equal(st[HEAD + 2 * tracks + 3], 2, 'pad 1 lit');
@@ -294,7 +295,7 @@ assert.equal(t.dropped, 0);
   const o = [[new Float32Array(128), new Float32Array(128)]];
   for (let f = 0; f < 50000; f += 128) q.process([], o);
   const st = q.port.posted.filter((m) => m.type === 'status').at(-1).s;
-  const HEAD2 = 12 + 8, t = (st.length - HEAD2 - 8 - 2 - 70) / 14;
+  const HEAD2 = 12 + 8, t = (st.length - HEAD2 - 8 - 2 - 70 - 8 * 9) / 14;
   const ses = st.subarray(HEAD2 + 3 * t + 2 * 9, HEAD2 + 3 * t + 3 * 9); // track 2
   assert.equal(ses[2], 0, 'round to the first slot again after the second');
   assert.equal(ses[4], 48000, 'on beat 3');
@@ -369,6 +370,52 @@ assert.equal(t.dropped, 0);
   q.port.onmessage({ data: { type: 'cpuwatch', lane: null } });
   for (let i = 0; i < 8; i++) q.process([], o);
   assert.equal(readStatus(q.port.posted.findLast((m) => m.type === 'status').s).cpu.watch, null);
+}
+
+// A return's envelope clip (Live 13's): a Session clip with nothing but envelopes, on a return
+// track, moves its devices while it plays. Here its reverb's dry/wet goes to dry: the tail after
+// a burst sent to it is gone. The returns' session comes back in the status.
+{
+  const L = await import('../../core/lite.js');
+  const { readStatus } = await import('./lite/engine.js');
+  const tail = (withEnv) => {
+    const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 2, clipsPerTrack: 2 } });
+    const len = 4800;
+    q.port.onmessage({ data: { type: 'sample', ref: 1, left: new Float32Array(len).fill(0.5), right: new Float32Array(len).fill(0.5) } });
+    const o = [[new Float32Array(128), new Float32Array(128)]];
+    for (let i = 0; i < 4; i++) q.process([], o);
+    const sid = q.port.posted.find((m) => m.type === 'sample' && m.ref === 1).id;
+    q.port.onmessage({ data: { type: 'clip', track: 0, clip: 1, sample: sid, start: 0, len } });
+    q.w.rl_track_send(0, 0, 1);
+    const slots = new L.DeviceSlots();
+    const devs = [{ ...L.DEVICE_KINDS.reverb.settings(null, true), id: 'reverb', kind: 'reverb', on: true, mix: 1 }];
+    q.port.onmessage({ data: { type: 'devices', track: L.RETURN_LANE, ...L.devicesMessage(devs, slots) } });
+    if (withEnv) {
+      const param = L.unitParam(slots.slot('reverb'), 'reverb', 'mix');
+      assert.ok(param != null, 'the reverb\'s dry/wet has an automation code');
+      q.port.onmessage({ data: { type: 'slot', track: L.RETURN_LANE, scene: 0, clip: { len: 96000, env: { loop: 0, params: [[param, [[0, 0, 0]]]] } }, info: {} } });
+      q.port.onmessage({ data: { type: 'launchslot', track: L.RETURN_LANE, scene: 0, at: 0, origin: null } });
+    }
+    q.port.onmessage({ data: { type: 'play' } });
+    let peak = 0, st = null;
+    for (let i = 0; i < 375; i++) { // 1 s
+      q.process([], o);
+      const m = q.port.posted.at(-1);
+      if (m?.type === 'status') {
+        q.port.posted.length = 0;
+        st = readStatus(m.s);
+        if (i > 190) peak = Math.max(peak, st.returns[0]);
+        q.port.onmessage({ data: { type: 'status-back', s: m.s } });
+      }
+    }
+    return { peak, st };
+  };
+  const wet = tail(false), dry = tail(true);
+  assert.ok(wet.peak > 1e-3, `the reverb rings on after the burst (${wet.peak})`);
+  assert.ok(dry.peak < wet.peak * 0.05, `the envelope clip took its dry/wet to dry (${dry.peak} against ${wet.peak})`);
+  assert.equal(dry.st.returnSession.length, 8);
+  assert.equal(dry.st.returnSession[0]?.playing?.scene, 0, 'return A plays its envelope clip');
+  assert.equal(wet.st.returnSession[0]?.playing ?? null, null);
 }
 
 console.log('worklet: ok');

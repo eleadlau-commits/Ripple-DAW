@@ -1,7 +1,9 @@
 // Transient Shaper (engine src/kinds/transient_shaper.rs, code 92): sharper or softer attacks,
 // longer or shorter sustain, whatever the level, by differential envelope followers (the method
 // the SPL Transient Designer's manual describes; Reiss and McPherson, Audio Effects, ch. 6), with
-// an optional 2 ms lookahead and a dry/wet mix. Its kind, card and factory presets
+// an optional 2 ms lookahead and a dry/wet mix. With a sidechain (Live 13's) its followers hear
+// other tracks (its `sidechain` in devices[], as a compressor's) and shape this one's sound by
+// their hits. Its kind, card and factory presets
 // (docs/devices.md), registered by one line in index.js.
 
 import { registerDevice, kp, num, clamp } from './registry.js';
@@ -43,8 +45,8 @@ const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFi
 const pct = (v) => `${Math.round(v * 100)}%`;
 const signed = (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`;
 
-function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on }) {
-  return (x, live, commit) => {
+function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on, sidechainSelect }) {
+  return (x, live, commit, t) => {
     const d = device('Transient Shaper', 'transient', x.on, () => commit('Transient Shaper on/off', 'on', !x.on));
     const pic = scope('transient-shape', 140, 72);
     pic.title = 'A drum hit’s level over its first half second: as it comes in (faint) and shaped';
@@ -67,6 +69,8 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on 
       knob('Output', 'output', { min: -24, max: 24, step: 0.1, reset: 0, show: db }),
       knob('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
       buttons(flag('Lookahead', 'lookahead', 'Hear each hit 2 ms early so the very first cycle is shaped (adds 2 ms of latency)')),
+      // Its sidechain: other tracks' hits shape this one (a track's own chain only).
+      t && !t.ret && !t.master && sidechainSelect ? sidechainSelect(t, x) : null,
     );
     lay(d, pic, main, out);
     draw(x);
@@ -80,6 +84,10 @@ export default registerDevice({
     code: 92, name: 'Transient Shaper', role: 'audio', settings: (x) => transientOf(x),
     // TransientSettings::from_floats order.
     layout: ['on', 'attack', 'sustain', 'speed', 'length', 'lookahead', 'output', 'mix'],
+    // It can listen to other tracks (core/lite.js KEYED_KINDS): then the track sidechain it
+    // hears (1 + its index in sidechainsOf), 0 its own sound.
+    keyed: true,
+    floats: (x, ctx, v) => [...v, ctx?.key ?? 0],
     params: [kp('attack', 'Transient attack', -1, 1), kp('sustain', 'Transient sustain', -1, 1), kp('speed', 'Transient speed', 1, 100, 'ms', true), kp('length', 'Transient length', 20, 2000, 'ms', true), kp('output', 'Transient output', -24, 24, 'dB'), kp('mix', 'Transient dry/wet', 0, 1)],
   },
   card,

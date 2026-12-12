@@ -307,6 +307,8 @@ export function setSlot(w, lane, scene, clip, info = {}) {
   slotEnv(w, clip.env);
   const a = clip.audio;
   if (a) return w.rl_slot_audio(lane, scene, a.sample, a.offset || 0, a.len, a.gain ?? 1, a.fadeIn || 0, a.fadeOut || 0, clip.len);
+  // A return's envelope clip: only its envelopes, looping on its length.
+  if (!clip.midi) return w.rl_slot_envelope(lane, scene, clip.len);
   writeNotes(w, clip.midi?.notes || [], clip.midi?.controls);
   return w.rl_slot_midi(lane, scene, clip.midi?.len ?? clip.len, clip.len);
 }

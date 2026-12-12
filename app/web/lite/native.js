@@ -4,8 +4,8 @@
 // through window.__ripple. Audio for clips goes up as raw floats (POST /sample) and finished
 // takes come down the same way (GET /takes). See engine.js for the shared part.
 
-import { EngineLink, RATE, keepPads } from './engine.js';
-import { sessionView } from './mixwasm.js';
+import { EngineLink, RATE, RETURNS, keepPads } from './engine.js';
+import { sessionView, RETURN_LANE } from './mixwasm.js';
 import { flatDevices } from '../../../core/lite.js';
 import { pdHash } from '../../../core/devices/pd-patch.js';
 import { INSTRUMENTS } from '../../../core/devices/registry.js';
@@ -202,7 +202,12 @@ export class NativeLink extends EngineLink {
       this.status.cpu = m.cpu || null;
       // Each track in the session: [lane, then mixwasm.js sessionView's numbers]; the others idle.
       this.status.session = Array.from({ length: this.tracks }, () => null);
-      for (const row of m.session || []) this.status.session[row[0]] = sessionView(row, 1);
+      // A return's (its envelope clips) on lane RETURN_LANE + r.
+      this.status.returnSession = Array.from({ length: RETURNS }, () => null);
+      for (const row of m.session || []) {
+        if (row[0] >= RETURN_LANE) this.status.returnSession[row[0] - RETURN_LANE] = sessionView(row, 1);
+        else this.status.session[row[0]] = sessionView(row, 1);
+      }
       if (m.audio) this.status.audio = m.audio;
       this.status.spectrum = m.spectrum || null;
       this.status.probes = m.probes || [];

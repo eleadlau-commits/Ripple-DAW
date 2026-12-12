@@ -13,6 +13,7 @@ import * as L from '../../../core/lite.js';
 import { monitorSwitch, canMonitor } from './monitor.js';
 import { laneParams } from './retlanes.js';
 import { impactMeter } from './cpumeter.js';
+import { deviceSlots } from './mixslots.js';
 
 function h(tag, cls, text) {
   const e = document.createElement(tag);
@@ -142,6 +143,8 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     // Performance Impact: how much of the audio deadline it takes (cpumeter.js).
     const impact = impactMeter();
     s.append(impact.el);
+    // Its devices, a slot each (mixslots.js).
+    if (o.owner) s.append(deviceSlots({ owner: o.owner, lane: o.lane ?? L.MASTER_LANE, change, engine, song, actions }));
     s.onpointerdown = (e) => { if (e.button === 0) o.select(); };
 
     // Input and output.
@@ -314,7 +317,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     const midiTos = [[null, 'Own instrument'], ...others.filter((x) => x.instrument && reach.fits(t.lane, 'midiTo', x.lane)).map((x) => [x.lane, name(x)])];
     const set = (label, c) => change(label, (w, r) => L.setTrack(w, r, t.lane, c));
     const s = strip(t.group ? 'group' : 'track', {
-      name: t.name, color: t.color, lane: t.lane, number: t.lane + 1,
+      name: t.name, color: t.color, lane: t.lane, number: t.lane + 1, owner: t,
       input: 'Its tracks',
       inputs: t.group ? null : t.instrument ? midiFroms : audioFroms,
       inputValue: t.instrument ? t.midiFrom : t.input.from,
@@ -350,7 +353,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
 
   function returnStrip(r, returns) {
     return strip('ret', {
-      name: `${r.key} ${r.name}`, color: r.color, lane: r.lane, ret: true, index: r.index, key: r.key,
+      name: `${r.key} ${r.name}`, color: r.color, lane: r.lane, ret: true, index: r.index, key: r.key, owner: r,
       input: 'Sends', inputTitle: 'What the tracks (and earlier returns) send it', outputText: 'Master',
       outputs: extChoices().length ? [[null, 'Master'], ...extChoices()] : null, output: r.extOut ? `ext:${r.extOut}` : null,
       outputTitle: 'Where its sound goes: the master, or another output of the audio interface (Ext. Out)',
@@ -372,7 +375,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
   function masterStrip(returns) {
     const m = L.masterOf(song.room);
     return strip('master', {
-      name: 'Master', color: '#46d1e0', input: 'Mix', outputText: 'Out 1/2', returns, sends: null,
+      name: 'Master', color: '#46d1e0', input: 'Mix', outputText: 'Out 1/2', returns, sends: null, owner: L.masterTrack(song.room),
       cues: extChoices().length ? [[0, '1/2'], ...extChoices().map(([v, text]) => [extOf(v), text.replace('Ext. Out ', '')])] : null,
       cue: cueOut(), setCue: (k) => { setCueOut(k); engine.cueOut?.(k); render(); },
       gain: m.gain, pan: null, mute: null,
@@ -394,7 +397,9 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     selKey = '';
     const returns = song.room ? L.returnsOf(song.room) : [];
     // The faders take the height the rest of the strip leaves (one read, when the strips are built).
-    travel = Math.max(110, Math.min(420, root.clientHeight - 300 - returns.length * 22));
+    // The device slots above take up to the longest chain's rows (mixslots.js, at most 132 px).
+    const chainRows = Math.max(1, ...[...ui.tracks, ...returns].map((t) => t.devices?.length || 0));
+    travel = Math.max(110, Math.min(420, root.clientHeight - 300 - returns.length * 22 - Math.min(136, chainRows * 19 + 6)));
     const hidden = L.hiddenLanes(ui.tracks);
     const lane = h('div', 'mix-tracks');
     // Past a screenful, each track's strip is a blank of its width until it scrolls near (a

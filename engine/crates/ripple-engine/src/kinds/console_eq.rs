@@ -1,0 +1,337 @@
+//! Console EQ: the full equaliser of a large-format console's channel strip, of Ripple's own
+//! design (no particular desk is modelled). A high pass and a low pass, a low band and a high
+//! band that are shelves or bells, two sweepable mid bells whose width narrows as their gain
+//! grows, a drive stage that rounds the peaks as a console's line amplifier does when pushed,
+//! and an output gain.
+//!
+//! Sources (published; no code copied):
+//! * every section is R. Bristow-Johnson's cookbook biquad ("Audio EQ Cookbook");
+//! * the gain-dependent ("proportional") Q of console bells: D. Self, *Small Signal Audio
+//!   Design*, 3rd ed. (Focal Press 2020), ch. 15 "Variable-frequency equalisers";
+//! * the drive stage is a tanh soft clip scaled to unity gain for small signals (U. Zölzer
+//!   (ed.), *DAFX*, 2nd ed., Wiley 2011, ch. 4 "Nonlinear processing").
+//!
+//! Nothing is allocated.
+
+use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
+use crate::fx::{db_to_gain, Biquad, Coefs};
+use crate::instrument::InstrumentInfo;
+
+/// Its code: saved by the page in songs (`core/devices/console-eq.js` has the same). Never
+/// change it.
+pub const CODE: u16 = 122;
+pub const FLOATS: usize = CONSOLE_EQ_FLOATS;
+
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "consoleEq", FLOATS, Role::Audio, |_| {
+    Box::<ConsoleEqUnit>::default()
+})
+.bench("Console EQ (filters, four bands, drive)", || {
+    ConsoleEqSettings {
+        high_pass: true,
+        low_db: 4.0,
+        lm_db: -5.0,
+        hm_db: 3.0,
+        high_db: 2.0,
+        drive: 0.6,
+        ..Default::default()
+    }
+    .to_floats()
+    .to_vec()
+})];
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+#[derive(Default)]
+pub struct ConsoleEqUnit(ConsoleEq);
+
+impl Unit for ConsoleEqUnit {
+    fn set(&mut self, v: &[f32]) {
+        self.0.set(&ConsoleEqSettings::from_floats(&clean::<FLOATS>(v)));
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
+        self.0.process(l, r);
+    }
+}
+
+// ---- Settings ----
+
+pub const CONSOLE_EQ_FLOATS: usize = 18;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConsoleEqSettings {
+    pub on: bool,
+    pub high_pass: bool,
+    /// The high pass (20..400 Hz) and the low pass (3..20 kHz; 20 kHz is off).
+    pub hp_freq: f32,
+    pub lp_freq: f32,
+    /// The low band: dB (-16..16), Hz (30..450), a bell rather than a shelf.
+    pub low_db: f32,
+    pub low_freq: f32,
+    pub low_bell: bool,
+    /// The low-mid bell: dB (-16..16), Hz (200..2500), Q (0.4..4).
+    pub lm_db: f32,
+    pub lm_freq: f32,
+    pub lm_q: f32,
+    /// The high-mid bell: dB (-16..16), Hz (600..7000), Q (0.4..4).
+    pub hm_db: f32,
+    pub hm_freq: f32,
+    pub hm_q: f32,
+    /// The high band: dB (-16..16), Hz (1.5..16 kHz), a bell rather than a shelf.
+    pub high_db: f32,
+    pub high_freq: f32,
+    pub high_bell: bool,
+    /// The drive stage, 0..1, and the output (-18..18 dB).
+    pub drive: f32,
+    pub output_db: f32,
+}
+
+impl Default for ConsoleEqSettings {
+    fn default() -> Self {
+        Self {
+            on: true,
+            high_pass: false,
+            hp_freq: 80.0,
+            lp_freq: 20_000.0,
+            low_db: 0.0,
+            low_freq: 100.0,
+            low_bell: false,
+            lm_db: 0.0,
+            lm_freq: 600.0,
+            lm_q: 1.0,
+            hm_db: 0.0,
+            hm_freq: 2500.0,
+            hm_q: 1.0,
+            high_db: 0.0,
+            high_freq: 8000.0,
+            high_bell: false,
+            drive: 0.0,
+            output_db: 0.0,
+        }
+    }
+}
+
+impl ConsoleEqSettings {
+    /// on, high pass, hp freq, lp freq, low dB, low freq, low bell, low-mid dB, freq, Q,
+    /// high-mid dB, freq, Q, high dB, high freq, high bell, drive, output.
+    pub fn to_floats(&self) -> [f32; CONSOLE_EQ_FLOATS] {
+        let b = |x: bool| x as u32 as f32;
+        [
+            b(self.on),
+            b(self.high_pass),
+            self.hp_freq,
+            self.lp_freq,
+            self.low_db,
+            self.low_freq,
+            b(self.low_bell),
+            self.lm_db,
+            self.lm_freq,
+            self.lm_q,
+            self.hm_db,
+            self.hm_freq,
+            self.hm_q,
+            self.high_db,
+            self.high_freq,
+            b(self.high_bell),
+            self.drive,
+            self.output_db,
+        ]
+    }
+
+    pub fn from_floats(v: &[f32]) -> Self {
+        let at = |i: usize| v.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+        Self {
+            on: at(0) >= 0.5,
+            high_pass: at(1) >= 0.5,
+            hp_freq: at(2).clamp(20.0, 400.0),
+            lp_freq: at(3).clamp(3000.0, 20_000.0),
+            low_db: at(4).clamp(-16.0, 16.0),
+            low_freq: at(5).clamp(30.0, 450.0),
+            low_bell: at(6) >= 0.5,
+            lm_db: at(7).clamp(-16.0, 16.0),
+            lm_freq: at(8).clamp(200.0, 2500.0),
+            lm_q: at(9).clamp(0.4, 4.0),
+            hm_db: at(10).clamp(-16.0, 16.0),
+            hm_freq: at(11).clamp(600.0, 7000.0),
+            hm_q: at(12).clamp(0.4, 4.0),
+            high_db: at(13).clamp(-16.0, 16.0),
+            high_freq: at(14).clamp(1500.0, 16_000.0),
+            high_bell: at(15) >= 0.5,
+            drive: at(16).clamp(0.0, 1.0),
+            output_db: at(17).clamp(-18.0, 18.0),
+        }
+    }
+}
+
+// ---- Pure arithmetic ----
+
+/// A bell's Q for its set Q and gain: wider than set when gentle, up to 1.6 times narrower
+/// at full gain (proportional Q).
+pub fn console_q(q: f32, db: f32) -> f32 {
+    q * (0.6 + (db.abs() / 16.0).clamp(0.0, 1.0))
+}
+
+/// The drive stage's curve: a tanh soft clip whose small-signal gain is 1, harder as `drive`
+/// (0..1) grows; 0 passes the sound untouched.
+#[inline]
+pub fn console_drive(x: f32, drive: f32) -> f32 {
+    if drive <= 0.0 {
+        return x;
+    }
+    let g = 1.0 + 3.0 * drive;
+    crate::devices::fast_tanh(x * g) / g
+}
+
+/// The sections for `s`, in order: high pass, low pass, low, low-mid, high-mid, high.
+pub fn sections(s: &ConsoleEqSettings) -> [Coefs; 6] {
+    [
+        if s.high_pass {
+            Coefs::high_pass(s.hp_freq)
+        } else {
+            Coefs::IDENTITY
+        },
+        Coefs::low_pass(s.lp_freq),
+        if s.low_bell {
+            Coefs::peak(s.low_freq, s.low_db, console_q(0.9, s.low_db))
+        } else {
+            Coefs::low_shelf(s.low_freq, s.low_db)
+        },
+        Coefs::peak(s.lm_freq, s.lm_db, console_q(s.lm_q, s.lm_db)),
+        Coefs::peak(s.hm_freq, s.hm_db, console_q(s.hm_q, s.hm_db)),
+        if s.high_bell {
+            Coefs::peak(s.high_freq, s.high_db, console_q(0.9, s.high_db))
+        } else {
+            Coefs::high_shelf(s.high_freq, s.high_db)
+        },
+    ]
+}
+
+/// The filters' response at `freq`, dB, with the output gain (the drive left out): for tests
+/// and the card.
+pub fn response_db(s: &ConsoleEqSettings, freq: f32) -> f32 {
+    let g: f32 = sections(s).iter().map(|c| c.magnitude(freq)).product();
+    crate::fx::gain_to_db(g * db_to_gain(s.output_db))
+}
+
+// ---- The DSP ----
+
+#[derive(Debug, Clone, Default)]
+pub struct ConsoleEq {
+    s: ConsoleEqSettings,
+    filters: [Biquad; 6],
+    gain: f32,
+    target: f32,
+}
+
+impl ConsoleEq {
+    pub fn set(&mut self, s: &ConsoleEqSettings) {
+        for (f, c) in self.filters.iter_mut().zip(sections(s)) {
+            f.set(c);
+        }
+        self.target = db_to_gain(s.output_db);
+        if self.gain == 0.0 {
+            self.gain = self.target;
+        }
+        self.s = *s;
+    }
+
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if !self.s.on {
+            self.gain = self.target;
+            return;
+        }
+        Biquad::cascade(&mut self.filters, left, right);
+        let (from, to, drive) = (self.gain, self.target, self.s.drive);
+        let n = left.len().max(1);
+        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            let g = if from == to {
+                to
+            } else {
+                from + (to - from) * (i + 1) as f32 / n as f32
+            };
+            *l = console_drive(*l, drive) * g;
+            *r = console_drive(*r, drive) * g;
+        }
+        self.gain = to;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const FS: f32 = crate::SAMPLE_RATE as f32;
+
+    fn level(s: ConsoleEqSettings, f: f32, amp: f32) -> f32 {
+        let x: Vec<f32> = (0..24_000)
+            .map(|i| amp * (std::f32::consts::TAU * f * i as f32 / FS).sin())
+            .collect();
+        let mut e = ConsoleEq::default();
+        e.set(&s);
+        let (mut l, mut r) = (x.clone(), x.clone());
+        for (a, b) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            e.process(a, b);
+        }
+        let rms = |v: &[f32]| (v.iter().map(|y| y * y).sum::<f32>() / v.len() as f32).sqrt();
+        crate::fx::gain_to_db(rms(&l[8000..]) / rms(&x[8000..]))
+    }
+
+    #[test]
+    fn settings_round_trip_and_hold_to_range() {
+        let s = ConsoleEqSettings {
+            high_pass: true,
+            low_bell: true,
+            lm_db: 5.0,
+            hm_q: 2.5,
+            drive: 0.4,
+            ..Default::default()
+        };
+        assert_eq!(ConsoleEqSettings::from_floats(&s.to_floats()), s);
+        let w = ConsoleEqSettings::from_floats(&[1.0, 0.0, 1.0, 1e6, 99.0, f32::NAN]);
+        assert_eq!((w.hp_freq, w.lp_freq, w.low_db, w.low_freq), (20.0, 20_000.0, 16.0, 30.0));
+        assert!(console_q(1.0, 16.0) > console_q(1.0, 2.0));
+        assert_eq!(console_drive(0.3, 0.0), 0.3);
+        assert!((console_drive(0.001, 1.0) - 0.001).abs() < 1e-5);
+        assert!(console_drive(2.0, 1.0) < 0.3);
+    }
+
+    #[test]
+    fn flat_at_rest_and_each_band_where_it_should_be() {
+        let flat = ConsoleEqSettings::default();
+        for f in [40.0, 1000.0, 15_000.0] {
+            assert!(level(flat, f, 0.5).abs() < 0.05, "{f}");
+            assert!(response_db(&flat, f).abs() < 0.01);
+        }
+        let hp = ConsoleEqSettings {
+            high_pass: true,
+            hp_freq: 200.0,
+            ..flat
+        };
+        assert!(level(hp, 60.0, 0.5) < -15.0);
+        let lp = ConsoleEqSettings {
+            lp_freq: 4000.0,
+            ..flat
+        };
+        assert!(level(lp, 14_000.0, 0.5) < -15.0);
+        let lm = ConsoleEqSettings {
+            lm_db: -12.0,
+            lm_freq: 500.0,
+            ..flat
+        };
+        assert!((level(lm, 500.0, 0.5) + 12.0).abs() < 0.5);
+        assert!(level(lm, 8000.0, 0.5).abs() < 0.5);
+        let shelf = ConsoleEqSettings {
+            high_db: 10.0,
+            high_freq: 6000.0,
+            ..flat
+        };
+        assert!(level(shelf, 16_000.0, 0.2) > 8.0);
+        let bell = ConsoleEqSettings {
+            high_bell: true,
+            ..shelf
+        };
+        assert!(level(bell, 6000.0, 0.2) > 8.0);
+        assert!(level(bell, 19_000.0, 0.2) < level(shelf, 19_000.0, 0.2) - 3.0);
+        // Driven hard, loud peaks are held down; quiet ones pass.
+        let driven = ConsoleEqSettings { drive: 1.0, ..flat };
+        assert!(level(driven, 1000.0, 1.0) < -6.0);
+        assert!(level(driven, 1000.0, 0.01).abs() < 0.1);
+    }
+}

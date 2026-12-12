@@ -298,6 +298,26 @@ const shot = process.argv[3];
     const gainAfter = await page.evaluate(() => ripple.song.tracks()[0].gain);
     assert.ok(gainAfter < gainBefore * 0.7, `fader down: ${gainBefore} to ${gainAfter}`);
     assert.match(await page.locator('#mixer .strip >> nth=0 >> .knob.vol').textContent(), /^-\d+\.\d dB$/);
+    // Device slots (Live 13's): each strip lists its devices; dragging the last above the first
+    // moves it in the chain, one undo step; a click shows it in the devices panel.
+    const chainOf = () => page.evaluate(() => ripple.song.tracks()[0].devices.map((d) => d.id));
+    const chain0 = await chainOf();
+    assert.ok(chain0.length >= 2, `track 1 has devices to move (${chain0})`);
+    assert.deepEqual(await page.$$eval('#mixer .strip.track:first-child .mix-slot', (els) => els.map((e) => e.dataset.device)), chain0, 'a slot per device, in order');
+    assert.ok(await page.locator('#mixer .strip.master .mix-slot').count() >= 1, 'the master lists its devices');
+    assert.ok(await page.locator('#mixer .strip.ret .mix-slot').count() >= 2, 'the returns list theirs');
+    const firstSlot = await page.locator('#mixer .strip.track:first-child .mix-slot >> nth=0').boundingBox();
+    const lastSlot = await page.locator(`#mixer .strip.track:first-child .mix-slot >> nth=${chain0.length - 1}`).boundingBox();
+    await page.mouse.move(lastSlot.x + 10, lastSlot.y + lastSlot.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(firstSlot.x + 10, firstSlot.y + 2, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForFunction((want) => JSON.stringify(ripple.song.tracks()[0].devices.map((d) => d.id)) === want, JSON.stringify([chain0.at(-1), ...chain0.slice(0, -1)]), { timeout: 3000 });
+    assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Move device');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction((want) => JSON.stringify(ripple.song.tracks()[0].devices.map((d) => d.id)) === want, JSON.stringify(chain0), { timeout: 3000 });
+    await page.click(`#mixer .strip.track:first-child .mix-slot[data-device="${chain0[1]}"]`);
+    await page.waitForFunction((id) => ripple.ui.lane === 0 && ripple.ui.ret == null && !!document.querySelector(`#devices .device[data-device="${id}"]`), chain0[1], { timeout: 3000 });
     // Meters move in the frame: play, and the return's meter rises.
     await page.keyboard.press('Space');
     await page.waitForFunction(() => /scaleY\(0\.[0-8]/.test(document.querySelector('#mixer .strip.ret:nth-child(3) .meter-v i')?.style.transform || ''), null, { timeout: 5000 });
@@ -462,6 +482,14 @@ const shot = process.argv[3];
     m0 = await sent0();
     assert.ok(m0.units.find((u) => u.code === 64).floats[66] > 260, 'the crossover reaches the engine');
     assert.ok((await loud()) > low, 'a split rack still sounds');
+    // Linear-phase crossovers (Live 13's): the toggle reaches the engine and it still sounds.
+    await page.click('#devices .device.rack [data-split-linear]');
+    await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').split?.linear === true);
+    m0 = await sent0();
+    assert.equal(m0.units.find((u) => u.code === 64).floats[69], 1, 'linear phase reaches the engine');
+    assert.ok((await loud()) > low, 'a linear-phase split still sounds');
+    await page.click('#devices .device.rack [data-split-linear]');
+    await page.waitForFunction(() => !ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').split?.linear);
     if (shot) await page.locator('#devices .device.rack').screenshot({ path: shot.replace(/\.png$/, '-split-rack.png') });
     await page.click('#devices .device.rack [data-split-layout="midSide"]');
     await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'rack').split?.kind === 'midSide');
@@ -626,6 +654,26 @@ const shot = process.argv[3];
       // Undone, so the steps leave the (capped) undo list as it was, however many modules there are.
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
+    }
+    // Clipper's Delta and the Transient Shaper's sidechain (Live 13's): the Delta button and a
+    // sidechain source reach the engine; then both go again.
+    {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      for (const key of ['clipper', 'transientShaper']) {
+        await page.click('#devices .add-device-btn');
+        await page.click(`#devices .add-device-menu [data-add="${key}"]`);
+      }
+      await page.click('#devices .device.clipper button:has-text("Delta")');
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'clipper')?.delta === true);
+      assert.equal((await sent0()).units.find((u) => u.code === 91).floats[8], 1, 'Delta reaches the engine');
+      assert.equal(await page.locator('#devices .device.transient .sc-sources').count(), 1, 'the Transient Shaper picks a sidechain');
+      await page.evaluate(async () => {
+        const d = ripple.song.tracks()[0].devices.find((x) => x.kind === 'transientShaper');
+        await ripple.song.change('Sidechain', (w, r) => ripple.L.setDevice(w, r, 0, d.id, { sidechain: { from: [1], pre: false } }));
+      });
+      await page.waitForFunction(() => JSON.parse(ripple.engine.devicesKey.get(0)).units.find((u) => u.code === 92)?.floats.at(-1) > 0, null, { timeout: 3000 });
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'clipper' || d.kind === 'transientShaper'));
     }
     // A Patch Effect in the browser (no Pd here): its card says the sound passes through, has a
     // knob for each of its patch's parameters and no Edit in Pd, and the level stays as it was.
@@ -2074,11 +2122,12 @@ const shot = process.argv[3];
     await page.keyboard.press('Escape');
     await page.keyboard.press('Tab');
     await page.waitForSelector('#session:not([hidden]) .slot');
-    assert.equal(await page.locator('.ses-head:not(.scenes)').count(), await page.evaluate(() => ripple.ui.tracks.length), 'a column per track');
+    assert.equal(await page.locator('.ses-head:not(.scenes)').count(), await page.evaluate(() => ripple.ui.tracks.length + ripple.song.returns().length), 'a column per track and per return');
     assert.equal(await page.locator('.scene').count(), 8, 'eight scenes');
     // The mixer under the clips (M19): a strip under each column and the master's, sticky at the
     // bottom; the activator mutes, the Mixer button hides it and shows it again.
-    assert.equal(await page.locator('.ses-mix:not(.master)').count(), await page.evaluate(() => ripple.ui.tracks.length), 'a mixer cell per column');
+    assert.equal(await page.locator('.ses-mix:not(.master)').count(), await page.evaluate(() => ripple.ui.tracks.length + ripple.song.returns().length), 'a mixer cell per column');
+    assert.equal(await page.locator('.ses-mix.ret').count(), await page.evaluate(() => ripple.song.returns().length), 'a cell per return');
     assert.equal(await page.locator('.ses-mix.master').count(), 1);
     assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.ses-mix')).position), 'sticky');
     const mixLane = await page.evaluate(() => Number(document.querySelector('.ses-mix:not(.master)').dataset.lane));
@@ -2097,6 +2146,34 @@ const shot = process.argv[3];
     await page.click('.ses-mixer-btn');
     await page.waitForSelector('.ses-mix.master');
     await page.evaluate(() => ripple.song.undo());
+    // Envelope clips on returns (Live 13's): double-clicking an empty slot of return A makes one
+    // and opens its envelopes; with its reverb's dry/wet drawn, it launches and the engine plays
+    // it on the return (the returns' session in the status); then it is undone.
+    {
+      const RET = await page.evaluate(async () => (await import('/core/lite.js')).RETURN_LANE);
+      const sc0 = await page.evaluate(() => ripple.L.sessionOf(ripple.song.room).scenes[0].id);
+      const undos0 = await page.evaluate(() => ripple.song.undos.length);
+      await page.dblclick(`.slot.ret[data-lane="${RET}"][data-scene="${sc0}"]`);
+      await page.waitForFunction(({ RET, sc0 }) => ripple.song.room.session?.slots?.[RET]?.[sc0]?.kind === 'env', { RET, sc0 }, { timeout: 3000 });
+      await page.waitForSelector('#clipenv:not([hidden])');
+      assert.match(await page.textContent('#clipenv .roll-select'), /Reverb dry\/wet/, 'the return\'s devices are its envelopes');
+      await page.evaluate(async ({ RET, sc0 }) => {
+        const L = await import('/core/lite.js');
+        const rev = ripple.song.returns()[0].devices.find((d) => d.kind === 'reverb');
+        await ripple.song.change('Clip envelope', (w, r) => L.updateSlot(w, r, RET, sc0, { envelopes: { [L.devKey(rev.id, 'mix')]: [[0, 0], [4, 1]] } }));
+      }, { RET, sc0 });
+      await page.click('#clipenv button:has-text("Close")');
+      assert.ok(await page.locator(`.slot.ret.env[data-lane="${RET}"][data-scene="${sc0}"]`).count() === 1, 'shown as an envelope clip');
+      await page.evaluate(({ RET, sc0 }) => ripple.session.launchSlotOf(RET, sc0), { RET, sc0 });
+      await page.waitForFunction(() => ripple.engine.status.returnSession?.[0]?.playing?.scene === 0, null, { timeout: 5000 });
+      await page.waitForFunction((RET) => !!ripple.session.state.get(RET)?.playing, RET, { timeout: 5000 });
+      await page.waitForFunction((RET) => document.querySelector(`.slot.ret.playing[data-lane="${RET}"]`), RET, { timeout: 3000 });
+      await page.evaluate(() => ripple.session.backToArrangement());
+      if (await page.evaluate(() => ripple.ui.playing)) await page.keyboard.press('Space');
+      await page.waitForFunction(() => !ripple.engine.status.returnSession?.[0]?.playing, null, { timeout: 5000 });
+      while (await page.evaluate(() => ripple.song.undos.length) > undos0) await page.evaluate(() => ripple.song.undo());
+      assert.equal(await page.evaluate(({ RET }) => ripple.song.room.session?.slots?.[RET] ?? null, { RET }), null, 'undone');
+    }
     const drag = await page.evaluate(() => {
       const c = ripple.song.clips().find((k) => !k.midi && !ripple.ui.tracks[k.lane].instrument);
       ripple.view.scrollX = Math.max(0, c.at - 0.2);
