@@ -217,6 +217,8 @@ export class NativeLink extends EngineLink {
       this.status.midi = m.midi ?? null;
       // MIDI outputs, whether clock goes out, and Link ({ enabled, peers, bpm }).
       this.status.sync = m.sync ?? null;
+      // The External devices' meters and pings, and the interface's channels (external.rs).
+      this.status.external = m.external ?? null;
       for (const fn of this.listeners) fn(this.status);
       return;
     }
