@@ -4,7 +4,7 @@ Play the Live set template's loops one scene at a time in the Session View.
 
 ## Launch a scene
 
-Each row is a scene: loops that go together. Click ▶ beside Intro to start it.
+Each row is a scene: loops that go together. Click ▶ beside Intro to start it (in this template the first **Space** does it too).
 
 ## Change scenes
 

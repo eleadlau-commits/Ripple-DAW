@@ -6,6 +6,7 @@
 //   node scripts/check-lite.cjs [http://localhost:8765/app/web/] [screenshot.png]
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
+const { barClick, barSelect } = require('./bar.cjs');
 
 const url = process.argv[2] || 'http://localhost:8765/app/web/';
 // An envelope's value at t (core/lite.js valueAt, straight segments), for checks run in Node.
@@ -1273,7 +1274,7 @@ const shot = process.argv[3];
     await page.click('.head >> nth=1 >> .mute');
     await page.evaluate(() => { window.__midiIn([0x90, 36, 100]); window.__midiIn([0x80, 36, 0]); });
     await page.waitForFunction(() => ripple.song.room.midiMap?.length === 2);
-    await page.click('#midimap-btn');
+    await barClick(page, '#midimap-btn');
     const muted = await page.evaluate(() => ripple.song.tracks()[1].mute);
     await page.evaluate(() => window.__midiIn([0x90, 36, 100]));
     await page.waitForFunction((m) => ripple.song.tracks()[1].mute === !m, muted);
@@ -1557,13 +1558,20 @@ const shot = process.argv[3];
       await page.waitForFunction(() => ripple.song.tracks()[5].looplet.heads[1].on && ripple.engine.synth3s.get(5).split(',')[17] === '1', null, { timeout: 5000 });
       await page.click('#devices .device.looplet [data-choice="heads.0.mode"]');
       await page.waitForFunction(() => ripple.song.tracks()[5].looplet.heads[0].mode === 'grain' && ripple.engine.synth3s.get(5).split(',')[14] === '1', null, { timeout: 5000 });
+      // M25: ping-pong and the tape motor reach the engine after the heads' numbers.
+      await page.click('#devices .device.looplet [data-flag="heads.0.pingpong"]');
+      await page.waitForFunction(() => ripple.song.tracks()[5].looplet.heads[0].pingpong && ripple.engine.synth3s.get(5).split(',')[47] === '1', null, { timeout: 5000 });
+      const stopMap = await page.evaluate(() => document.querySelector('#devices .device.looplet .knob[data-field="stop"]')?.dataset.map || '');
+      assert.ok(/^track:5:dev:looplet.*:stop$/.test(stopMap), `Looplet's tape stop is automatable (${stopMap})`);
+      await page.evaluate(() => ripple.song.change('Tape stop', (w, r) => ripple.L.setTrack(w, r, 5, { looplet: { ...ripple.song.tracks()[5].looplet, stop: 1500 } })));
+      await page.waitForFunction(() => ripple.engine.synth3s.get(5).split(',')[45] === '1500', null, { timeout: 5000 });
       const lvol = await page.evaluate(() => document.querySelector('#devices .device.looplet .knob[data-field="heads.1.speed"]')?.dataset.map || '');
       assert.ok(/^track:5:dev:looplet.*:heads\.1\.speed$/.test(lvol), `Looplet's head 2 speed is automatable (${lvol})`);
       await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
       await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
       if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-looplet.png') });
       await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
-      for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
+      for (let i = 0; i < 6; i++) await page.keyboard.press('Control+z');
       await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
       assert.deepEqual(errors, [], 'no errors from Looplet');
     }
@@ -1589,13 +1597,32 @@ const shot = process.argv[3];
       await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
       await page.evaluate(() => ripple.engine.audition(5, 60, 0));
       const choice = kind === 'drumSynth' ? 'voice' : 'body';
-      await page.click(`#devices .device.${kind} [data-choice="${choice}"]`);
+      // The Drum Synth picks its sound type and model from menus (M25); the Mallet's body cycles.
+      if (kind === 'drumSynth') await page.selectOption(`#devices .device.${kind} select[data-choice="voice"]`, 'snare');
+      else await page.click(`#devices .device.${kind} [data-choice="${choice}"]`);
       await page.waitForFunction(([k, c]) => ripple.song.tracks()[5][k][c] === (c === 'voice' ? 'snare' : 'membrane') && ripple.engine.synth3s.get(5).startsWith(`${k}:${c === 'voice' ? 1 : 3},`), [kind, choice], { timeout: 5000 });
       // Its knobs are its device's parameters: right-click automates one, a controller maps it.
       const knob = await page.evaluate((k) => document.querySelector(`#devices .device.${k} .knob[data-field="decay"]`)?.dataset.map || '', kind);
       assert.ok(/^track:5:dev:.+:decay$/.test(knob), `${kind} decay is automatable (${knob})`);
       if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${kind}.png`) });
       if (kind === 'drumSynth') {
+        // M25: Live 13's nine sound types; FX's Laser model reaches the engine (voice 8,
+        // model 3) and its knobs take the model's names; one undo step each.
+        const voices = await page.$$eval('#devices .device.drumSynth select[data-choice="voice"] option', (os) => os.map((o) => o.textContent));
+        assert.deepEqual(voices, ['Kick', 'Snare', 'Rimshot', 'Hi-Hat', 'Clap', 'Tom', 'Percussion', 'Cymbal', 'FX']);
+        await page.selectOption('#devices .device.drumSynth select[data-choice="voice"]', 'fx');
+        await page.waitForFunction(() => ripple.engine.synth3s.get(5).startsWith('drumSynth:8,0,'), null, { timeout: 5000 });
+        await page.selectOption('#devices .device.drumSynth select[data-choice="model"]', '3');
+        await page.waitForFunction(() => ripple.song.tracks()[5].drumSynth.model === 3 && ripple.engine.synth3s.get(5).startsWith('drumSynth:8,3,'), null, { timeout: 5000 });
+        const names = await page.$$eval('#devices .device.drumSynth .param small', (xs) => xs.map((x) => x.textContent));
+        assert.ok(['Sweep', 'Speed', 'Ring'].every((n) => names.includes(n)), `the Laser's knobs: ${names}`);
+        await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 60, 0.9); });
+        await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+        await page.evaluate(() => ripple.engine.audition(5, 60, 0));
+        if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-drum-synth-fx.png') });
+        await page.keyboard.press('Control+z');
+        await page.keyboard.press('Control+z');
+        await page.waitForFunction(() => ripple.song.tracks()[5].drumSynth.voice === 'snare' && ripple.engine.synth3s.get(5).startsWith('drumSynth:1,'), null, { timeout: 5000 });
         await page.evaluate(() => ripple.song.change('Hits', (w, r) => ripple.L.addMidiClip(w, r, { lane: 5, at: 0, len: 2, notes: [0, 0.5, 1, 1.5].map((t) => ({ p: 60, t, d: 0.25, v: 110 })) })));
         const plain = await dsLoud();
         assert.ok(plain > 0.005, `the Drum Synth renders (${plain})`);
@@ -2100,7 +2127,7 @@ const shot = process.argv[3];
     // shows it. Then, out of recording, a hand on it overrides it (greyed, the engine stops
     // playing it) until Re-enable Automation.
     await page.evaluate(() => { for (const l of [...ripple.ui.armed]) ripple.engine.arm(l, false); ripple.ui.armed.clear(); });
-    await page.click('#auto-arm');
+    await barClick(page, '#auto-arm');
     assert.ok(await page.evaluate(() => document.getElementById('auto-arm').classList.contains('on')));
     await page.keyboard.press('Home');
     await page.evaluate(() => ripple.commands.run('record'));
@@ -2121,7 +2148,7 @@ const shot = process.argv[3];
     await page.waitForFunction(() => ripple.song.autoPlaced.has('2:0'));
     await page.keyboard.press('Space');
     await page.waitForFunction(() => !ripple.ui.playing && !ripple.ui.recording);
-    await page.click('#auto-arm');
+    await barClick(page, '#auto-arm');
     // Out of recording: an override.
     await page.keyboard.press('Space');
     await page.waitForFunction(() => ripple.ui.playing);
@@ -2132,7 +2159,7 @@ const shot = process.argv[3];
     await page.waitForFunction(() => document.querySelectorAll('.head')[2].querySelector('.vol').classList.contains('overridden'), null, { timeout: 3000 });
     assert.ok(await page.evaluate(() => !ripple.song.autoPlaced.has('2:0')), 'the engine stops playing it');
     assert.ok(await page.evaluate(() => !document.getElementById('reenable').disabled));
-    await page.click('#reenable');
+    await barClick(page, '#reenable');
     await page.waitForFunction(() => ripple.song.autoPlaced.has('2:0') && !document.querySelectorAll('.head')[2].querySelector('.vol').classList.contains('overridden'), null, { timeout: 3000 });
     await page.keyboard.press('Space');
     await page.waitForFunction(() => !ripple.ui.playing);
@@ -2159,7 +2186,7 @@ const shot = process.argv[3];
     const captured = await page.evaluate(() => ripple.song.tracks()[2].automation.gain);
     assert.ok(captured.at(-1)[1] > captured[0][1], 'it went up, as the knob did');
     assert.equal(await page.evaluate(() => ripple.ui.autoKeys.get(2)), 'gain', 'the lane shows what was captured');
-    await page.click('#capture-auto'); // nothing new since: a toast, no change
+    await barClick(page, '#capture-auto'); // nothing new since: a toast, no change
     assert.equal(await page.evaluate(() => ripple.song.undos.length), capUndos + 1);
     await page.keyboard.press('Space');
     await page.waitForFunction(() => !ripple.ui.playing);
@@ -2386,7 +2413,7 @@ const shot = process.argv[3];
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Control+v');
     await page.waitForFunction(({ lane, s }) => !!ripple.song.room.session.slots[lane]?.[s], { lane: drag.lane, s: sc[1] });
-    await page.selectOption('#quant', '1/4');
+    await barSelect(page, '#quant', '1/4');
     await page.waitForFunction(() => ripple.song.room.session.quant === '1/4');
     const followOf = () => page.evaluate(({ lane, s }) => ripple.song.room.session.slots[lane][s].follow, { lane: drag.lane, s: sc[0] });
     await page.click(`${slotSel} .clip-name`);
@@ -2671,8 +2698,8 @@ const shot = process.argv[3];
     await page.waitForFunction(() => !ripple.song.clips().some((c) => c.lane === 3));
     // Punch: the loop brace on 0.5-1.5 s (loop off), Punch-In and Punch-Out on, record 2.2 s.
     await page.evaluate(() => ripple.song.change('Loop', (w, r) => ripple.L.setLoop(w, r, { start: 0.5, end: 1.5, on: false })));
-    await page.click('#punch-in');
-    await page.click('#punch-out');
+    await barClick(page, '#punch-in');
+    await barClick(page, '#punch-out');
     await page.waitForFunction(() => ripple.song.loop().punchIn && ripple.song.loop().punchOut && !ripple.song.loop().on);
     assert.ok(await page.evaluate(() => document.getElementById('punch-in').classList.contains('on')), 'the punch buttons light');
     await page.evaluate(() => ripple.engine.seek(0));
@@ -2932,7 +2959,7 @@ const shot = process.argv[3];
       assert.ok(live.notes[0].t >= 0.3, `the first note where it was played (${live.notes[0].t})`);
 
       // MIDI overdub (+): recording over that clip puts the new notes into it.
-      await m.click('#overdub');
+      await barClick(m, '#overdub');
       assert.ok(await m.evaluate(() => ripple.ui.overdub));
       await m.evaluate(() => ripple.engine.seek(48000 * 2));
       await m.keyboard.press('r');
@@ -2942,7 +2969,7 @@ const shot = process.argv[3];
       await m.keyboard.press('Space');
       await m.waitForFunction((id) => ripple.song.room.midi.find((c) => c.id === id).notes.length === 6, live.id, { timeout: 3000 });
       assert.equal((await midiOn(4)).length, 1, 'merged, not a new clip');
-      await m.click('#overdub');
+      await barClick(m, '#overdub');
 
       // Loop recording: each pass adds notes to one clip over the loop (track 6).
       await m.evaluate(() => { ripple.commands.run('arm'); });
@@ -2956,7 +2983,7 @@ const shot = process.argv[3];
         ripple.engine.seek(0);
       });
       await m.waitForTimeout(200);
-      await m.selectOption('#rec-quant', '1/8');
+      await barSelect(m, '#rec-quant', '1/8');
       await m.keyboard.press('r');
       await m.waitForFunction(() => ripple.engine.position() > 48000 * 0.4, null, { timeout: 5000 });
       await play('A', 200);
@@ -2972,7 +2999,7 @@ const shot = process.argv[3];
       assert.deepEqual([looped[0].at, looped[0].len], [0, 2], 'over the loop');
       assert.deepEqual(looped[0].notes.map((n) => n.p).sort(), [60, 67], 'a note from each pass');
       assert.ok(looped[0].notes.every((n) => Math.abs(n.t * 2 - Math.round(n.t * 2)) < 1e-6), 'on the eighths (record quantisation)');
-      await m.selectOption('#rec-quant', 'none');
+      await barSelect(m, '#rec-quant', 'none');
 
       // An arpeggiator on a synth track plays a held chord at its rate: its meter pulses at
       // each sixteenth (a short, plucked synth, gate 30%).
@@ -3394,7 +3421,7 @@ const shot = process.argv[3];
 
       // Session to Arrangement with the Automation Arm: a move while it records writes the
       // track's automation (S3).
-      await q.click('#auto-arm');
+      await barClick(q, '#auto-arm');
       await q.evaluate(() => ripple.session.toggleArrangementRecord());
       await q.waitForFunction(() => ripple.session.arrangementRecording && ripple.ui.playing);
       await q.waitForTimeout(300);
@@ -3479,7 +3506,7 @@ const shot = process.argv[3];
       await q.evaluate(() => ripple.commands.run('master'));
 
       // Latch: let go, it goes on writing the last value until playback stops.
-      await q.selectOption('#auto-mode', 'latch');
+      await barSelect(q, '#auto-mode', 'latch');
       assert.equal(await q.evaluate(() => ripple.autorec.mode), 'latch');
       await q.keyboard.press('Home');
       await q.evaluate(() => ripple.commands.run('record'));
@@ -3495,7 +3522,7 @@ const shot = process.argv[3];
       const lastT = latched.at(-1)[0];
       assert.ok(lastT > letGo + 0.8 && lastT >= stopAt - 0.05, `held on past the let-go (${letGo.toFixed(2)} → ${lastT.toFixed(2)})`);
       assert.ok(Math.abs(ripple_value(latched, (letGo + stopAt) / 2) - 0.5) < 1e-6, 'at the last value');
-      await q.selectOption('#auto-mode', 'touch');
+      await barSelect(q, '#auto-mode', 'touch');
 
       // A sine over a time selection on track 2's volume lane (Live 12's Insert Shape).
       await q.evaluate(() => { ripple.ui.range = { start: 1, end: 3, lanes: new Set([1]) }; ripple.ui.autoKeys.set(1, 'gain'); });
@@ -4578,6 +4605,10 @@ const shot = process.argv[3];
     // states and the "+" menu's desktop-only devices, on a fresh profile of its own.
     await require('./check-firstrun.cjs')(browser, url, errors);
 
+    // A layout that fits (M25): the top bar and the tour's targets on screen from 1280 px, the
+    // "⋯" menu, the Bin hidden while empty, the folded Plug-ins card.
+    await require('./check-layout.cjs')(browser, url, errors);
+
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
     // and a page opened after this one is gone (crashed) offers it back.
     await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Kept safe'; }));
@@ -4628,6 +4659,9 @@ const shot = process.argv[3];
     await fresh.waitForFunction(async () => !ripple.song.dirty && ripple.song.clips().length === 0 && (await ripple.autosave.store.records()).length === 0, null, { timeout: 10000 });
     assert.ok(await fresh.evaluate(() => document.getElementById('recover').hidden), 'nothing left to recover');
     await fresh.close();
+
+    // The device panel (M25): the "+" popover, the splitter, the instrument list.
+    await require('./check-devpanel.cjs').checkDevPanel(browser, url);
 
     // The engine's worker threads in the browser (M23), in a context of their own.
     await require('./check-threads.cjs').checkThreads(browser, url);

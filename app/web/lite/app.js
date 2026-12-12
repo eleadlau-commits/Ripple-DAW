@@ -50,6 +50,7 @@ import * as A from '../../../core/arrange.js';
 import { Autosave, idbStore, memoryStore, holdSession, when, projectFolder, recoveryPlan } from './autosave.js';
 import { pack } from '../../../core/bundle.js';
 import * as handoff from './handoff.js';
+import { createLayout } from './layout.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 
@@ -1076,6 +1077,7 @@ knob($('master-vol'), {
 
 // ---- Bin ----
 
+let barLayout = null; // layout.js: the top bar that fits, and whether the Bin shows
 function renderBin() {
   const list = $('bin');
   list.replaceChildren();
@@ -1089,6 +1091,7 @@ function renderBin() {
     li.ondragstart = (e) => e.dataTransfer.setData('text/x-ripple-item', item.id);
     list.append(li);
   }
+  barLayout?.bin(list.children.length);
   if (!list.children.length) list.innerHTML = '<li style="cursor:default;color:#5b6070">Empty</li>';
 }
 
@@ -2404,7 +2407,7 @@ function setMetronome(on) {
 function setCountIn(bars) {
   ui.countIn = bars;
   engine.countIn(Math.round(bars * L.barLength(L.tempoMapOf(song.room), now()) * RATE));
-  $('countin').textContent = bars ? `${bars} bar${bars > 1 ? 's' : ''}` : 'No count-in';
+  $('countin').textContent = bars ? `${bars} bar${bars > 1 ? 's' : ''}` : 'Count-in';
   $('countin').classList.toggle('on', bars > 0);
 }
 
@@ -2415,7 +2418,7 @@ function grid(factor) {
 
 let lastKey = null;
 const add = (c) => commands.add(c);
-add({ id: 'play', name: 'Play or stop', keys: ['Space'], run: playStop });
+add({ id: 'play', name: 'Play or stop', keys: ['Space'], run: () => playOrScene() });
 add({ id: 'home', name: 'Back to the start', keys: ['Home', 'Enter'], run: () => { seek(0); view.scrollX = 0; } });
 add({ id: 'end', name: 'Go to the end of the song', keys: ['End'], run: () => seek(L.endOf(ui.clips)) });
 add({ id: 'open', name: 'Open a song…', keys: ['Ctrl+O'], run: () => $('open-file').click() });
@@ -2736,7 +2739,7 @@ for (const [name, key] of [['mixer', 'M'], ['devices', 'D'], ['browser', 'B']]) 
   add({ id: `window-${name}`, name: `Open ${panelNames[name]} in its own window (again: back into this one)`, keys: [`Ctrl+Alt+Shift+${key}`], run: () => detach.toggle(name) });
 }
 
-$('play').onclick = playStop;
+$('play').onclick = () => playOrScene();
 $('tempo-lane-btn').onclick = () => commands.run('tempo-lane');
 $('rec').onclick = () => commands.run('record');
 $('capture').onclick = () => commands.run('capture-midi');
@@ -2747,7 +2750,7 @@ function setOverdub(on) {
   toast(on ? 'MIDI overdub on: recording over a MIDI clip adds to it' : 'MIDI overdub off: recording makes new clips');
 }
 $('overdub').onclick = () => setOverdub(!ui.overdub);
-for (const [name] of L.REC_QUANTS) $('rec-quant').append(new Option(name === 'none' ? 'No quantise' : `Rec ${name}`, name));
+for (const [name] of L.REC_QUANTS) $('rec-quant').append(new Option(name === 'none' ? 'Rec Q off' : `Rec ${name}`, name));
 $('rec-quant').onchange = () => { ui.recQuant = $('rec-quant').value; $('rec-quant').blur(); };
 $('loop').onclick = () => commands.run('loop');
 $('punch-in').onclick = () => commands.run('punchin');
@@ -3043,8 +3046,22 @@ async function openTemplate(id, ask = false) {
   view.fit(L.endOf(song.clips()));
   view.scrollY = 0;
   if (!!tpl.session !== session.open) toggleSession();
-  toast(tpl.build ? `${tpl.name}: press Space to play` : 'New song');
+  // A Live set is all Session: it opens full, every scene and the mixer in view, and its first
+  // Space (or ▶) launches the first scene.
+  if (tpl.session) setSessionFull(true);
+  const first = tpl.session && L.sessionOf(song.room).scenes[0];
+  sceneOnPlay = first ? { room: song.room.id, scene: first.id } : null;
+  toast(tpl.hint || tpl.name);
   return true;
+}
+// { room, scene } while a template's first Space should launch a scene rather than play the
+// Arrangement; anything played or launched first takes its place.
+let sceneOnPlay = null;
+function playOrScene() {
+  const s = sceneOnPlay;
+  sceneOnPlay = null;
+  if (s && !ui.playing && song.room?.id === s.room && L.sessionOf(song.room).scenes.some((x) => x.id === s.scene)) return session.launchSceneOf(s.scene);
+  return playStop();
 }
 const firstRun = createFirstRun({ engine, midi, toast: (t) => toast(t), openTemplate });
 // The browser's chosen output, once its engine runs.
@@ -3057,6 +3074,11 @@ add({ id: 'new-from-template', name: 'New song from a template…', run: () => f
 for (const t of TEMPLATES) add({ id: `template-${t.id}`, name: `New song: ${t.name}`, run: () => openTemplate(t.id, true) });
 const emptyStates = createEmptyStates({ song, commands, stage: $('stage'), session: $('session'), devices: $('devices'), browser: $('browser') });
 
+// The top bar fits the window (the "⋯" menu takes what has no room); the Bin shows when it has
+// something to show.
+barLayout = createLayout();
+add({ id: 'show-bin', name: 'Show or hide the Bin (recordings from Flowstate)', run: () => toast(barLayout.toggleBin() ? 'The Bin shows' : 'The Bin is hidden') });
+
 // The keys chosen on this computer, now that every command is in (keymap.js).
 commands.applyOverrides(loadOverrides());
 
@@ -3067,7 +3089,8 @@ if (new URLSearchParams(location.search).has('demo')) {
   fetch('../../core/samples/demo.briktion').then((r) => r.text()).then((t) => openText(t, 'demo.briktion'));
 }
 // ?from=flowstate: Flowstate opened this window and hands its song over.
-handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
+handoff.listen(window, ({ text }) => { barLayout.handoff(); openText(text, 'from Flowstate'); });
 // A song brought back after a crash comes first: the first-run flow waits for another start.
 offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
 window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav, firstRun, emptyStates }; // for the console and the browser test
+window.ripple.layout = barLayout;

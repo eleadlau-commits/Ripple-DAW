@@ -93,10 +93,7 @@ module.exports = async function checkLessons(browser, url, errors, { width = 160
       await p.waitForFunction((t) => ripple.song.room.title === t, title, { timeout: 10000 });
       c = await card();
       assert.equal(c.title, first);
-      // The top bar's Mixer button is past the right edge below 1600 px until the layout that
-      // fits (M25 W2) lands; the card still says which keys to press.
-      const offBar = id === 'mix-and-export' && await p.evaluate(() => document.getElementById('mixer-btn').getBoundingClientRect().right > innerWidth);
-      assert.ok(c.cardIn && (offBar ? !c.ring : c.ring && c.ringIn), `${id}: its first step in the window: ${JSON.stringify(c)}`);
+      assert.ok(c.cardIn && c.ring && c.ringIn, `${id}: its first step in the window: ${JSON.stringify(c)}`);
       await shot(id);
     }
     // Launch scenes by Show me: a scene plays, another takes over, all stop.

@@ -58,6 +58,34 @@ impl Plugin for Plug {
     }
 }
 
+/// A plug-in that runs with its neighbours as one (M25: `Plugin::process_run`, as sandboxed
+/// plug-ins do), without allocating.
+struct RunPlug(f32);
+
+impl Plugin for RunPlug {
+    fn process(&mut self, _: &Transport, _: &[NoteEvent], left: &mut [f32], right: &mut [f32]) {
+        for x in left.iter_mut().chain(right.iter_mut()) {
+            *x *= self.0;
+        }
+    }
+    fn run_member(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+    fn process_run(
+        &mut self,
+        rest: &mut [Option<&mut (dyn Plugin + 'static)>],
+        t: &Transport,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        self.process(t, &[], left, right);
+        for p in rest.iter_mut().flatten() {
+            p.process(t, &[], left, right);
+        }
+        true
+    }
+}
+
 thread_local! {
     static WATCHING: Cell<bool> = const { Cell::new(false) };
     static CALLS: Cell<u64> = const { Cell::new(0) };
@@ -129,6 +157,8 @@ fn process_with_workers_never_allocates_or_frees() {
     WORKER_CALLS.store(0, Ordering::Relaxed);
     ahead_check(3, 1);
     WORKER_CALLS.store(0, Ordering::Relaxed);
+    ahead_check(3, 4);
+    WORKER_CALLS.store(0, Ordering::Relaxed);
     ahead_check(3, 8);
 }
 
@@ -152,8 +182,22 @@ fn ahead_check(workers: usize, depth: usize) {
         workers,
     });
     engine.set_anticipative(true);
-    engine.set_anticipative_depth(depth);
+    if depth > 1 {
+        // Rings sized for the block and the depth (M25).
+        engine.size_ahead(depth, block);
+    } else {
+        engine.set_anticipative_depth(depth);
+    }
     let sample = Arc::new(Sample::new(vec![0.25; 480_000], vec![0.25; 480_000]));
+    // Two plug-ins that run as one on track 0 (M25), rendered ahead.
+    for slot in 0..2 {
+        ctl.send(Command::SetPlugin {
+            track: 0,
+            slot: ripple_engine::Slot::Insert(slot),
+            plugin: Some(Box::new(RunPlug(0.9))),
+        })
+        .unwrap();
+    }
     for track in 0..8 {
         if track % 2 == 0 {
             ctl.send(Command::AddClip {
@@ -218,8 +262,12 @@ fn ahead_check(workers: usize, depth: usize) {
         if let Some(c) = cmd {
             ctl.send(c).unwrap();
         }
-        // Now and then a shorter callback than predicted.
+        // Now and then a shorter callback than predicted; now and then a plug-in rendered
+        // ahead misses a block, and the depth grows (M25).
         let n = if round % 97 == 50 { block / 2 } else { block };
+        if round % 150 == 7 {
+            ripple_engine::ahead::note_late();
+        }
         let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
         total += calls;
         ctl.collect();
@@ -4469,7 +4517,13 @@ fn looplet_collision_and_meld_never_allocate() {
                 h.length = [1.0, 0.5, 0.001, 0.2][(i + k) % 4];
                 h.speed = [0.0, 0.5, 1.0, 4.0][(i + k) % 4];
                 h.pitch = [-24.0, 0.0, 7.0, 24.0][(i + k) % 4];
+                // M25: ping-pong heads, turning at once or slowly.
+                h.pingpong = (i + k) % 4 < 2;
             }
+            // M25: the tape motor spinning up, stopping and turning, or off.
+            l.spin_ms = [0.0, 30.0, 400.0][k % 3];
+            l.stop_ms = [0.0, 50.0, 2000.0][(k + 1) % 3];
+            l.turn_ms = [0.0, 20.0, 600.0][(k + 2) % 3];
             let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
             floats[..LOOPLET_FLOATS].copy_from_slice(&l.to_floats());
             ctl.send(Command::SetSynth3 {
@@ -5187,7 +5241,7 @@ fn effects_round_six_never_allocate() {
 
 /// M22 (workstream 8): Meld through all seventeen engines, in and out of key, its matrix moved by
 /// MPE (each note's pressure, slide and bend), the channel's pressure and CC 74; the Drum Synth
-/// through all 24 models; Poli in each chorus mode, poly and mono; Bass sliding legato and not.
+/// through all 42 models (M25: rimshot and FX, the new models, the wheel and MPE); Poli in each chorus mode, poly and mono; Bass sliding legato and not.
 #[test]
 fn instruments_m22_never_allocate() {
     use ripple_engine::instrument::SYNTH3_FLOATS;
@@ -5238,7 +5292,7 @@ fn instruments_m22_never_allocate() {
     let mut right = vec![0.0f32; 512];
     let mut total = 0;
     let mut heard = 0;
-    for round in 0..480u32 {
+    for round in 0..528u32 {
         if round.is_multiple_of(12) {
             let k = round as usize / 12;
             let mut m = MeldSettings {

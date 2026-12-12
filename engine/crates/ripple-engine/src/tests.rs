@@ -4314,3 +4314,76 @@ fn commands_stay_small_in_the_queue() {
 }
 
 mod routing;
+
+/// M25: plug-ins that can run together ([`Plugin::process_run`]) are handed their runs, empty
+/// slots between them skipped and any other plug-in ending a run; the sound is what one after
+/// another makes, and a run that declines goes one by one.
+#[test]
+fn inserts_next_to_each_other_run_together() {
+    use std::sync::atomic::AtomicUsize;
+    struct Scale {
+        by: f32,
+        joins: bool,
+        decline: bool,
+        runs: Arc<AtomicUsize>,
+    }
+    impl Plugin for Scale {
+        fn process(&mut self, _: &Transport, _: &[NoteEvent], l: &mut [f32], r: &mut [f32]) {
+            l.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= self.by);
+        }
+        fn run_member(&mut self) -> Option<&mut dyn std::any::Any> {
+            self.joins.then_some(self as &mut dyn std::any::Any)
+        }
+        fn process_run(
+            &mut self,
+            rest: &mut [Option<&mut (dyn Plugin + 'static)>],
+            t: &Transport,
+            l: &mut [f32],
+            r: &mut [f32],
+        ) -> bool {
+            if self.decline {
+                return false;
+            }
+            self.runs.fetch_add(rest.len(), Ordering::Relaxed);
+            self.process(t, &[], l, r);
+            for p in rest.iter_mut().flatten() {
+                let s = p.run_member().unwrap().downcast_mut::<Scale>().unwrap();
+                l.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= s.by);
+            }
+            true
+        }
+    }
+    let runs = Arc::new(AtomicUsize::new(0));
+    let scale = |by: f32, joins: bool, decline: bool| -> Option<Box<dyn Plugin>> {
+        Some(Box::new(Scale {
+            by,
+            joins,
+            decline,
+            runs: runs.clone(),
+        }))
+    };
+    let t = Transport::steady(true, 0, 120.0, 4, 0);
+    // 2 and 3 together (the empty slot between doesn't count), then 5 alone.
+    let mut inserts: [Option<Box<dyn Plugin>>; INSERTS] = [
+        scale(2.0, true, false),
+        None,
+        scale(3.0, true, false),
+        scale(5.0, false, false),
+    ];
+    let (mut l, mut r) = (vec![1.0f32; 8], vec![-1.0f32; 8]);
+    let row: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
+    run_inserts(&mut inserts, &[0, 1, 2, 3], &t, &mut l, &mut r, Some(&row));
+    assert_eq!((l[0], r[7]), (30.0, -30.0));
+    assert_eq!(runs.load(Ordering::Relaxed), 1, "one run of two");
+    // In another order (a free chain's), the plain one between: no run.
+    let (mut l, mut r) = (vec![1.0f32; 8], vec![-1.0f32; 8]);
+    run_inserts(&mut inserts, &[0, 3, 2], &t, &mut l, &mut r, None);
+    assert_eq!(l[0], 30.0);
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+    // A run that declines goes one by one.
+    inserts[0] = scale(7.0, true, true);
+    let (mut l, mut r) = (vec![1.0f32; 8], vec![-1.0f32; 8]);
+    run_inserts(&mut inserts, &[0, 1, 2, 3], &t, &mut l, &mut r, None);
+    assert_eq!((l[0], r[0]), (105.0, -105.0));
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+}

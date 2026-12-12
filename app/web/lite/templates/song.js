@@ -31,13 +31,17 @@ export default {
   name: 'Song',
   about: 'Intro, verse and chorus at 100 bpm, and a track for vocals.',
   title: 'New song',
+  hint: 'Song: press Space to play',
   build(k) {
     k.tempo(100);
-    k.track(0, 'Drums', 'kit');
-    k.track(1, 'Bass', 'Bass');
-    k.track(2, 'Pad', 'Pad', { sends: [0.3, 0] });
-    k.track(3, 'Lead', 'Lead', { sends: [0.2, 0.15] });
-    k.track(4, 'Vocals', null, { sends: [0.2, 0] });
+    k.track(0, 'Drums', 'kit', { db: -3 });
+    k.track(1, 'Bass', 'Bass', { db: 0 });
+    k.track(2, 'Pad', 'Pad', { db: -2, sends: [0.3, 0] });
+    k.track(3, 'Lead', 'Lead', { db: -2, sends: [0.2, 0.15] });
+    k.track(4, 'Vocals', null, { db: -4, sends: [0.2, 0] });
+    k.track(5, 'Keys', 'Keys', { db: -10, sends: [0.2, 0] });
+    k.track(6, 'Guitar', null, { db: -6, sends: [0.15, 0] });
+    k.track(7, 'Harmonies', null, { db: -8, sends: [0.3, 0] });
     k.section(1, 'Intro');
     k.section(3, 'Verse');
     k.section(7, 'Chorus');

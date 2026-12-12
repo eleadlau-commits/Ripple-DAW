@@ -24,11 +24,18 @@ export default {
   name: 'Beat',
   about: 'Drums, bass and chords. A four-bar loop at 92 bpm.',
   title: 'New beat',
+  hint: 'Beat: press Space to play',
   build(k) {
     k.tempo(92);
-    k.track(0, 'Drums', 'kit');
-    k.track(1, 'Bass', 'Sub Bass');
-    k.track(2, 'Chords', 'Keys', { sends: [0.25, 0] });
+    k.track(0, 'Drums', 'kit', { db: -4 });
+    k.track(1, 'Bass', 'Sub Bass', { db: -3 });
+    k.track(2, 'Chords', 'Keys', { db: -10, sends: [0.25, 0] });
+    // Room to add to: named, ready, and quieter than the loop until they play something.
+    k.track(3, 'Lead', 'Lead', { db: -8, sends: [0.2, 0.15] });
+    k.track(4, 'Pad', 'Pad', { db: -10, sends: [0.3, 0] });
+    k.track(5, 'Keys', 'Keys', { db: -10, sends: [0.2, 0] });
+    k.track(6, 'Vocals', null, { db: -4, sends: [0.2, 0] });
+    k.track(7, 'Samples', null, { db: -6 });
     k.clip(0, 1, 4, 'Beat', DRUMS, 8);
     k.clip(1, 1, 4, 'Bassline', BASS);
     k.clip(2, 1, 4, 'Chords', CHORDS);

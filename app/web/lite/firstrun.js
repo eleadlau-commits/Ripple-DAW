@@ -55,7 +55,8 @@ export function unseen(entries, seen) {
   return i < 0 ? entries.slice() : entries.slice(0, i);
 }
 
-// The tour: what each step points at (a selector), its title and its words.
+// The tour: what each step points at (a selector, or several: the first showing wins), its
+// title and its words.
 export const TOUR = [
   { at: '.transport', title: 'Play and record', text: 'Space plays and stops. Arm a track, then R records.' },
   { at: '#stage', title: 'Arrangement', text: 'Your song on a timeline. Drag clips to move them. Double-click an instrument track for a MIDI clip.' },
@@ -64,6 +65,26 @@ export const TOUR = [
   { at: '#devices', title: 'Devices', text: 'The selected track’s instrument and effects. + adds one.' },
   { at: '#palette-btn', title: 'Every command', text: 'Ctrl+K finds any command, this tour and What’s new too.' },
 ];
+
+// The element a tour step points at: the first of its selectors that shows wholly inside the
+// window; else the nearest showing ancestor of the first (a control tucked away in a menu or
+// past the window's edge: its group, or the bar), when it is small enough to point at; else
+// none, and the bubble sits in the middle.
+export function tourTarget(at, doc = document, W = innerWidth, H = innerHeight) {
+  const list = Array.isArray(at) ? at : [at];
+  const inside = (e) => {
+    if (!e?.getClientRects().length) return false;
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && r.right <= W + 0.5 && r.bottom <= H + 0.5;
+  };
+  for (const sel of list) { const e = doc.querySelector(sel); if (inside(e)) return e; }
+  for (let e = doc.querySelector(list[0])?.parentElement; e && e !== doc.body; e = e.parentElement) {
+    if (!inside(e)) continue;
+    const r = e.getBoundingClientRect();
+    return r.width * r.height <= W * H * 0.25 ? e : null;
+  }
+  return null;
+}
 
 // ---- The page ----
 
@@ -377,9 +398,10 @@ export function createFirstRun({ engine, midi, openTemplate, toast, store = glob
   function place() {
     if (!tour) return;
     const spot = tour.root.querySelector('.fr-spot'), b = tour.root.querySelector('.fr-bubble');
-    const target = document.querySelector(TOUR[tour.i].at);
-    const r = target && target.getClientRects().length ? target.getBoundingClientRect() : null;
     const W = innerWidth, H = innerHeight, pad = 6;
+    const target = tourTarget(TOUR[tour.i].at, document, W, H);
+    const r = target ? target.getBoundingClientRect() : null;
+    tour.root.dataset.target = target ? (target.id ? `#${target.id}` : target.className || target.tagName) : '';
     if (r && r.width && r.height) {
       const x = Math.max(4, r.left - pad), y = Math.max(4, r.top - pad);
       const w = Math.min(W - 8, r.right + pad) - x, h = Math.min(H - 8, r.bottom + pad) - y;

@@ -30,6 +30,8 @@ use crate::fx2::Noise;
 use crate::instrument::{Instrument, InstrumentInfo};
 use crate::SAMPLE_RATE;
 
+mod more;
+
 // ---- In the device registry ([`crate::kinds`]) ----
 
 /// The Drum Synth's code (the page's `rl_instrument_kind` and `rl_synth3` kind).
@@ -70,6 +72,12 @@ impl Instrument for DrumSynth {
     }
     fn note_off(&mut self, pitch: u8) {
         DrumSynth::note_off(self, pitch);
+    }
+    fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
+        DrumSynth::control(self, kind, number, value);
+    }
+    fn reset_controls(&mut self) {
+        self.bend = 0.0;
     }
     fn release_all(&mut self) {
         // Drums ring out when the notes are let go; a choke is a note on another pad.
@@ -1339,10 +1347,13 @@ pub enum DrumKind {
     Tom,
     Cymbal,
     Perc,
+    /// M25: Live 13's nine sound types (saved after the first seven).
+    Rim,
+    Fx,
 }
 
 impl DrumKind {
-    pub const ALL: [DrumKind; 7] = [
+    pub const ALL: [DrumKind; 9] = [
         DrumKind::Kick,
         DrumKind::Snare,
         DrumKind::HiHat,
@@ -1350,6 +1361,8 @@ impl DrumKind {
         DrumKind::Tom,
         DrumKind::Cymbal,
         DrumKind::Perc,
+        DrumKind::Rim,
+        DrumKind::Fx,
     ];
 
     pub fn from_index(i: usize) -> DrumKind {
@@ -1360,9 +1373,11 @@ impl DrumKind {
     /// new ones go at the end.
     pub fn models(self) -> u8 {
         match self {
-            DrumKind::Clap => 2,
-            DrumKind::Perc => 7,
-            _ => 3,
+            DrumKind::Kick | DrumKind::Clap | DrumKind::Cymbal => 4,
+            DrumKind::Snare | DrumKind::HiHat | DrumKind::Fx => 5,
+            DrumKind::Tom => 3,
+            DrumKind::Perc => 10,
+            DrumKind::Rim => 2,
         }
     }
 
@@ -1376,7 +1391,20 @@ impl DrumKind {
     /// The pitch a voice sits at with its tune at 0, Hz.
     pub fn base_hz(self, model: u8) -> f32 {
         match (self, model) {
-            (DrumKind::Kick, 2) => 55.0,
+            (DrumKind::Kick, 2 | 3) => 55.0,
+            (DrumKind::Snare, 3) => 185.0,
+            (DrumKind::Snare, 4) => 190.0,
+            (DrumKind::Rim, 0) => 455.0,
+            (DrumKind::Rim, _) => 900.0,
+            (DrumKind::Clap, 3) => 1800.0,
+            (DrumKind::Perc, 7) => 380.0,
+            (DrumKind::Perc, 8) => 98.0,
+            (DrumKind::Perc, 9) => 200.0,
+            (DrumKind::Fx, 0) => 220.0,
+            (DrumKind::Fx, 1) => 600.0,
+            (DrumKind::Fx, 2) => 330.0,
+            (DrumKind::Fx, 3) => 150.0,
+            (DrumKind::Fx, _) => 1000.0,
             (DrumKind::Snare, 2) => 190.0,
             (DrumKind::Tom, 2) => 120.0,
             (DrumKind::Cymbal, 2) => 520.0,
@@ -1400,6 +1428,20 @@ impl DrumKind {
     /// The output level that brings each voice to about the same loudness.
     fn trim(self, model: u8) -> f32 {
         match (self, model) {
+            (DrumKind::Kick, 3) => 1.0,
+            (DrumKind::Snare, 3) => 0.2,
+            (DrumKind::Snare, 4) => 1.0,
+            (DrumKind::Rim, 0) => 1.6,
+            (DrumKind::Rim, _) => 1.0,
+            (DrumKind::HiHat, 3) => 1.0,
+            (DrumKind::HiHat, 4) => 0.3,
+            (DrumKind::Clap, 2) => 4.5,
+            (DrumKind::Clap, 3) => 1.0,
+            (DrumKind::Cymbal, 3) => 1.0,
+            (DrumKind::Perc, 7) => 1.0,
+            (DrumKind::Perc, 8) => 1.0,
+            (DrumKind::Perc, 9) => 1.0,
+            (DrumKind::Fx, _) => 1.0,
             (DrumKind::Kick, 2) => 0.75,
             (DrumKind::Snare, 2) => 1.0,
             (DrumKind::HiHat, 2) => 1.0,
@@ -1512,6 +1554,18 @@ impl DrumSettings {
                 ..base
             },
             DrumKind::Perc => DrumSettings { decay: 0.3, ..base },
+            DrumKind::Rim => DrumSettings {
+                tone: 0.6,
+                decay: 0.2,
+                a: 0.6,
+                ..base
+            },
+            DrumKind::Fx => DrumSettings {
+                decay: 0.4,
+                a: 0.3,
+                c: 0.0,
+                ..base
+            },
         }
     }
 
@@ -1578,12 +1632,17 @@ enum Engine {
     ModalTom(ModalTom, Svf, f32),
     FmCymbal(FmCymbal),
     PercMore(PercMore),
+    /// M25's models ([`more`]).
+    More(more::More),
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Voice {
     engine: Engine,
     params: DrumParams,
+    /// The note that struck it, and its own expression (MPE: bend, slide, pressure).
+    note: u8,
+    expr: crate::mpe::Expr,
     gain: f32,
     age: u64,
     /// Frames played (a voice is let go once quiet, and at the latest after 12 s).
@@ -1602,6 +1661,8 @@ impl Voice {
             c: 0.0,
             accent: 0.0,
         },
+        note: 0,
+        expr: crate::mpe::Expr::REST,
         gain: 0.0,
         age: 0,
         played: 0,
@@ -1621,6 +1682,8 @@ pub struct DrumSynth {
     voices: Box<[Voice]>,
     clock: u64,
     noise: Noise,
+    /// The pitch wheel, -1..1.
+    bend: f32,
 }
 
 impl Default for DrumSynth {
@@ -1637,6 +1700,7 @@ impl DrumSynth {
             voices: vec![Voice::IDLE; voices.max(1)].into_boxed_slice(),
             clock: 0,
             noise: Noise(0x2545_f491),
+            bend: 0.0,
         };
         d.set(&DrumSettings::default());
         d
@@ -1703,6 +1767,9 @@ impl DrumSynth {
         let f0 = s.f0(note);
         let p = Self::params(&s, f0, accent);
         let engine = match s.kind {
+            kind if more::handles(kind, s.model) => {
+                Engine::More(more::More::start(kind, s.model, accent, &mut self.noise))
+            }
             DrumKind::Kick if s.model == 2 => {
                 let mut k = FmKick::default();
                 k.trigger(accent);
@@ -1773,7 +1840,8 @@ impl DrumSynth {
                 k.trigger(accent);
                 Engine::SynthTom(k, Svf::default(), accent)
             }
-            DrumKind::Perc => {
+            // The rimshot's analog model is the percussion's rim.
+            DrumKind::Perc | DrumKind::Rim | DrumKind::Fx => {
                 let mut k = Perc::default();
                 k.trigger(accent);
                 Engine::Perc(k)
@@ -1784,10 +1852,28 @@ impl DrumSynth {
         self.voices[i] = Voice {
             engine,
             params: p,
+            note,
+            expr: crate::mpe::Expr::REST,
             gain: level,
             age: self.clock,
             played: 0,
         };
+    }
+
+    /// The pitch wheel bends every ringing hit; a note's own bend, slide and pressure (MPE)
+    /// bend it, brighten it (its tone) and make it louder, as Live 13's Drum Synth takes slide
+    /// as a timbre source. Reset all controllers (CC 121) puts the wheel back.
+    pub fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
+        match kind {
+            crate::EventKind::Bend => self.bend = value.clamp(-1.0, 1.0),
+            crate::EventKind::Cc if number == 121 => self.bend = 0.0,
+            k if crate::mpe::per_note(k) => {
+                for v in self.voices.iter_mut().filter(|v| v.active() && v.note == number) {
+                    v.expr.set(k, value);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Drums ring out; a note-off does nothing.
@@ -1809,6 +1895,7 @@ impl DrumSynth {
         let gain = self.gain;
         let s = self.s;
         let noise = &mut self.noise;
+        let wheel = crate::dsp::bend_semitones(self.bend, 0.0, 0.0);
         let mut buf = [0.0f32; CHUNK];
         for v in self.voices.iter_mut().filter(|v| v.active()) {
             let mut start = 0;
@@ -1816,7 +1903,7 @@ impl DrumSynth {
             while start < n {
                 let len = (n - start).min(CHUNK);
                 let out = &mut buf[..len];
-                let p = v.params;
+                let p = expressed(&v.params, wheel + v.expr.bend, v.expr.slide);
                 match &mut v.engine {
                     Engine::Idle => {}
                     Engine::AnalogKick(k) => k.render(&p, out),
@@ -1842,7 +1929,9 @@ impl DrumSynth {
                         k.render(&body, noise, out);
                         tom_skin(skin, env, &p, noise, out);
                     }
-                    Engine::Perc(k) => k.render(&p, s.model, out),
+                    Engine::Perc(k) => {
+                        k.render(&p, if s.kind == DrumKind::Rim { 1 } else { s.model }, out)
+                    }
                     Engine::FmKick(k) => k.render(&p, noise, out),
                     Engine::NoiseSnare(k) => k.render(&p, noise, out),
                     Engine::NoiseHat(k) => k.render(&p, noise, out),
@@ -1852,8 +1941,9 @@ impl DrumSynth {
                     }
                     Engine::FmCymbal(k) => k.render(&p, noise, out),
                     Engine::PercMore(k) => k.render(&p, s.model, noise, out),
+                    Engine::More(k) => k.render(&p, noise, out),
                 }
-                let g = gain * v.gain;
+                let g = gain * v.gain * v.expr.gain();
                 for (i, x) in out.iter().enumerate() {
                     let o = x * g;
                     left[start + i] += o;
@@ -1874,6 +1964,19 @@ impl DrumSynth {
         }
         true
     }
+}
+
+/// A hit's knobs with the bend (semitones) and the slide (0..1, up to half the tone's range
+/// brighter) on them.
+pub fn expressed(p: &DrumParams, bend: f32, slide: f32) -> DrumParams {
+    let mut q = *p;
+    if bend != 0.0 {
+        q.f0 = (p.f0 * semis(bend)).clamp(10.0 / FS, 0.45);
+    }
+    if slide > 0.0 {
+        q.tone = (p.tone + 0.5 * slide).min(1.0);
+    }
+    q
 }
 
 /// The tom's skin: band-passed noise at the tom's pitch with a fast decay, level `b`.
@@ -1934,11 +2037,13 @@ mod tests {
         assert_eq!(DrumSettings::from_floats(&s.to_floats()), s);
         let wild = DrumSettings::from_floats(&[99.0, 7.0, 500.0, f32::NAN, -2.0]);
         assert_eq!(wild.kind, DrumKind::Kick);
-        assert_eq!(wild.model, 2);
+        assert_eq!(wild.model, 3);
         let perc = DrumSettings::from_floats(&[6.0, 6.0]);
         assert_eq!((perc.kind, perc.model), (DrumKind::Perc, 6));
         let clap = DrumSettings::from_floats(&[3.0, 6.0]);
-        assert_eq!(clap.model, 1);
+        assert_eq!(clap.model, 3);
+        let fx = DrumSettings::from_floats(&[8.0, 4.0]);
+        assert_eq!((fx.kind, fx.model), (DrumKind::Fx, 4));
         assert_eq!(wild.tune, 36.0);
         assert_eq!(wild.tone, 0.0);
         assert_eq!(wild.decay, 0.0);
@@ -1946,7 +2051,7 @@ mod tests {
 
     #[test]
     fn every_voice_sounds_finite_and_ends() {
-        assert!(DrumKind::engines().count() >= 20);
+        assert_eq!(DrumKind::engines().count(), 42);
         for (kind, model) in DrumKind::engines() {
             let s = DrumSettings {
                 model,
@@ -2035,6 +2140,65 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_and_a_notes_own_bend_move_the_pitch_and_slide_brightens() {
+        let p = DrumParams {
+            f0: 0.01,
+            tone: 0.4,
+            decay: 0.5,
+            a: 0.5,
+            b: 0.5,
+            c: 0.5,
+            accent: 1.0,
+        };
+        assert!((expressed(&p, 12.0, 0.0).f0 - 0.02).abs() < 1e-6);
+        assert_eq!(expressed(&p, 0.0, 1.0).tone, 0.9);
+        assert_eq!(expressed(&p, 0.0, 0.0), p);
+        // A bent hit rings an octave up: count the tail's crossings.
+        let crossings = |bend: f32| {
+            let mut d = DrumSynth::new(2);
+            d.set(&DrumSettings {
+                decay: 0.8,
+                a: 0.0,
+                b: 0.0,
+                ..DrumSettings::for_kind(DrumKind::Kick)
+            });
+            d.note_on(60, 1.0);
+            d.control(crate::EventKind::NoteBend, 60, bend);
+            d.control(crate::EventKind::NoteBend, 61, -24.0);
+            let mut l = vec![0.0; 24_000];
+            let mut r = vec![0.0; 24_000];
+            for (cl, cr) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+                d.process(cl, cr);
+            }
+            l[9600..].windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32
+        };
+        let ratio = crossings(12.0) / crossings(0.0);
+        assert!((ratio - 2.0).abs() < 0.2, "{ratio}");
+        let mut d = DrumSynth::new(2);
+        d.control(crate::EventKind::Bend, 0, 1.0);
+        assert_eq!(d.bend, 1.0);
+        Instrument::reset_controls(&mut d);
+        assert_eq!(d.bend, 0.0);
+    }
+
+    #[test]
+    fn nine_sound_types_as_live_13_has() {
+        assert_eq!(DrumKind::ALL.len(), 9);
+        assert_eq!(DrumKind::from_index(7), DrumKind::Rim);
+        assert_eq!(DrumKind::from_index(8), DrumKind::Fx);
+        // The rimshot's analog model rings like the percussion's rim.
+        let rim = hit(DrumSettings::for_kind(DrumKind::Rim), 4800);
+        let perc = hit(
+            DrumSettings {
+                model: 1,
+                ..DrumSettings::for_kind(DrumKind::Rim)
+            },
+            4800,
+        );
+        assert!(peak(&rim) > 0.05 && peak(&perc) > 0.05);
+    }
+
+    #[test]
     fn velocity_scales_the_hit() {
         let mut d = DrumSynth::new(4);
         d.set(&DrumSettings {
@@ -2118,7 +2282,7 @@ mod tests {
         let mut drums: Vec<DrumSynth> = (0..64)
             .map(|i| {
                 let mut d = DrumSynth::new(4);
-                d.set(&DrumSettings::for_kind(DrumKind::from_index(i % 7)));
+                d.set(&DrumSettings::for_kind(DrumKind::from_index(i % 9)));
                 d
             })
             .collect();

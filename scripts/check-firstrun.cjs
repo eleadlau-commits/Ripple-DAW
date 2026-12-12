@@ -4,6 +4,33 @@
 // desktop-only devices, What's new and the palette's commands. Called from check-lite.cjs.
 const assert = require('node:assert/strict');
 
+// Steps through the tour from where it is, asserting each step's spotlight shows wholly inside
+// the window (a target tucked away falls back to one that shows), then ends it.
+async function walkTour(page, label) {
+  const { width: W, height: H } = page.viewportSize();
+  for (let i = 0; i < 6; i++) {
+    await page.waitForFunction((i) => document.querySelector('.fr-tour')?.dataset.step === String(i), i);
+    await page.waitForTimeout(350); // the spotlight's move
+    const spot = await page.$eval('.fr-tour .fr-spot', (e) => { const r = e.getBoundingClientRect(); return { x: r.left, y: r.top, r: r.right, b: r.bottom, o: getComputedStyle(e).opacity, target: e.parentElement.dataset.target }; });
+    assert.ok(Number(spot.o) > 0.9 && spot.r - spot.x > 4, `${label}: tour step ${i + 1} spotlights something (${spot.target})`);
+    assert.ok(spot.x >= 0 && spot.y >= 0 && spot.r <= W && spot.b <= H, `${label}: tour step ${i + 1}'s target is in the window (${JSON.stringify(spot)})`);
+    const bubble = await page.$eval('.fr-tour .fr-bubble', (e) => { const r = e.getBoundingClientRect(); return { x: r.left, y: r.top, r: r.right, b: r.bottom }; });
+    assert.ok(bubble.x >= 0 && bubble.y >= 0 && bubble.r <= W && bubble.b <= H, `${label}: tour step ${i + 1}'s words are in the window`);
+    await page.click('.fr-tour .fr-tour-next');
+  }
+  assert.equal(await page.locator('.fr-tour').count(), 0, `${label}: Done ends the tour`);
+}
+
+// The master's highest peak over `ms` while it plays.
+async function peakFor(page, ms) {
+  let peak = 0;
+  for (let t = 0; t < ms; t += 100) {
+    await page.waitForTimeout(100);
+    peak = Math.max(peak, await page.evaluate(() => Math.max(...ripple.engine.status.master)));
+  }
+  return peak;
+}
+
 module.exports = async function checkFirstRun(browser, url, errors) {
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
   const page = await ctx.newPage();
@@ -30,30 +57,69 @@ module.exports = async function checkFirstRun(browser, url, errors) {
     assert.equal(await page.locator('.fr-flow').count(), 0, 'the flow is done');
     assert.equal(await page.evaluate(() => localStorage.getItem('ripple-lite:firstrun')), 'done');
     assert.equal(await page.textContent('.fr-tour .fr-count'), '1 of 6');
-    await page.click('.fr-tour .fr-tour-next');
-    assert.equal(await page.textContent('.fr-tour .fr-count'), '2 of 6');
-    await page.click('.fr-tour .fr-tour-skip');
-    assert.equal(await page.locator('.fr-tour').count(), 0, 'the tour is skipped');
+    // The toast says what Space does.
+    assert.match(await page.textContent('#toast'), /Beat: press Space to play/);
+    await walkTour(page, '1600');
     assert.equal(await page.evaluate(() => localStorage.getItem('ripple-lite:tour')), 'done');
+    // The template's tracks all have names.
+    assert.deepEqual(await page.evaluate(() => ripple.song.tracks().filter((t) => /^Track \d+$/.test(t.name)).map((t) => t.name)), [], 'no stray Track N');
     assert.equal(await page.locator('[data-empty="arrangement"]').count(), 0, 'a song with clips says nothing');
     // The template plays: the drums, bass and chords reach the master.
     await page.keyboard.press('Space');
     await page.waitForFunction(() => ripple.engine.status.position > 48000, null, { timeout: 10000 });
-    let peak = 0;
-    for (let i = 0; i < 20 && peak <= 0; i++) {
-      await page.waitForTimeout(100);
-      peak = await page.evaluate(() => Math.max(...ripple.engine.status.master));
-    }
-    assert.ok(peak > 0, `the template plays (${peak})`);
+    let peak = await peakFor(page, 2000);
+    assert.ok(peak > 0.05 && peak < 0.95, `the Beat template plays, with headroom (${peak})`);
     await page.keyboard.press('Space');
+    // Song plays at once too; Live set's first Space launches its first scene (its clips are all
+    // in the Session), and stopping and playing again then plays as usual.
+    for (const id of ['song', 'live']) {
+      await page.evaluate((id) => ripple.commands.run(`template-${id}`), id);
+      await page.waitForFunction((id) => ripple.song.room?.title === { song: 'New song', live: 'New live set' }[id], id, { timeout: 15000 });
+      await page.waitForTimeout(300);
+      assert.match(await page.textContent('#toast'), id === 'live' ? /Space launches the first scene/ : /press Space to play/);
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press('Space');
+      await page.waitForFunction(() => ripple.ui.playing && ripple.engine.status.position > 24000, null, { timeout: 10000 });
+      peak = await peakFor(page, 2500);
+      assert.ok(peak > 0.05 && peak < 0.95, `${id} plays on Space, with headroom (${peak})`);
+      if (id === 'live') {
+        const scenes = await page.$$eval('#session .scene', (els) => els.map((e) => [e.textContent.replace('▶', '').trim(), e.querySelector('.go')?.classList.contains('playing') || e.classList.contains('playing')]));
+        assert.deepEqual(scenes.filter(([, on]) => on).map(([n]) => n), ['Intro'], `Space launched the first scene (${JSON.stringify(scenes)})`);
+        const hidden = await page.evaluate(() => {
+          const mix = [...document.querySelectorAll('#session .ses-mix')].find((m) => m.getClientRects().length)?.getBoundingClientRect().top ?? innerHeight;
+          return [...document.querySelectorAll('#session .scene')].filter((e) => e.getBoundingClientRect().bottom > mix + 1).map((e) => e.textContent.replace('▶', '').trim());
+        });
+        assert.deepEqual(hidden, [], 'every scene shows above the mixer');
+        assert.ok(await page.evaluate(() => document.body.classList.contains('session-full')), 'a Live set opens in the full Session View');
+      }
+      await page.keyboard.press('Space');
+      await page.waitForFunction(() => !ripple.ui.playing);
+    }
+    // The Live set's Arrangement says its clips are in the Session, and offers it.
+    await page.evaluate(() => ripple.commands.run('session'));
+    await page.waitForSelector('#stage [data-empty="arrangement"]');
+    assert.match(await page.textContent('#stage [data-empty="arrangement"]'), /in the Session/);
+    await page.click('#stage [data-empty="arrangement"] button');
+    await page.waitForFunction(() => ripple.session.open);
+    await page.evaluate(() => ripple.commands.run('session'));
 
     // Empty states: an empty song, its Session, a chain without devices, a search with no rows.
     await page.evaluate(() => ripple.commands.run('template-empty'));
     await page.waitForFunction(() => ripple.song.clips().length === 0);
     await page.waitForSelector('#stage [data-empty="arrangement"]');
     assert.match(await page.textContent('#stage [data-empty="arrangement"]'), /Browser/);
+    assert.match(await page.textContent('#stage [data-empty="arrangement"]'), /An empty song/);
     await page.evaluate(() => ripple.commands.run('session'));
     await page.waitForSelector('#session [data-empty="session"]');
+    // Its note sits over the slots, clear of the mixer strips' meters.
+    await page.waitForTimeout(200);
+    const over = await page.evaluate(() => {
+      const n = document.querySelector('#session [data-empty="session"]').getBoundingClientRect();
+      const head = document.querySelector('#session .ses-head').getBoundingClientRect();
+      const mix = [...document.querySelectorAll('#session .ses-mix')].find((m) => m.getClientRects().length)?.getBoundingClientRect();
+      return { top: n.top, bottom: n.bottom, head: head.bottom, mix: mix ? mix.top : null };
+    });
+    assert.ok(over.top >= over.head && (over.mix == null || over.bottom <= over.mix + 1), `the Session's note is over the slots (${JSON.stringify(over)})`);
     await page.evaluate(() => ripple.commands.run('session'));
     await page.waitForFunction(() => !document.querySelector('[data-empty="session"]'));
     await page.evaluate(async () => { for (const d of ripple.song.tracks()[0].devices) await ripple.song.change('Remove', (w, r) => ripple.L.deleteDevice(w, r, 0, d.id)); });
@@ -98,6 +164,11 @@ module.exports = async function checkFirstRun(browser, url, errors) {
     await page.waitForSelector('.fr-tour');
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('.fr-tour').count(), 0, 'Esc ends the tour');
+    // At 1366 × 768 too, every step points at something in the window.
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await page.evaluate(() => ripple.commands.run('tour'));
+    await walkTour(page, '1366');
+    await page.setViewportSize({ width: 1600, height: 900 });
     // ?firstrun shows the flow anyway, and Esc skips it.
     await page.goto(`${url}?firstrun`);
     await page.waitForSelector('.fr-flow');

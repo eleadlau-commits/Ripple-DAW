@@ -105,10 +105,10 @@ export const LESSONS = [
         id: 'arm-the-lead', at: ['#heads'], cmd: 'arm', done: (s) => s.armed > 0,
         show: (r, cmds) => { r.ui.lane = laneNamed(r, 'Lead'); cmds.run('arm'); },
       },
-      { id: 'play-from-the-keyboard', at: ['#midi-status', '#heads'], cmd: 'computer-midi', done: (s) => s.computer },
+      { id: 'play-from-the-keyboard', at: ['#midi-status', '#more-btn', '#heads'], cmd: 'computer-midi', done: (s) => s.computer },
       { id: 'record', at: ['#rec'], cmd: 'record', done: (s) => s.recording },
       { id: 'play-then-stop', at: ['#play'], cmd: 'play', done: (s, a, first) => !s.recording && s.clips > first.clips, show: false },
-      { id: 'keyboard-off', at: ['#midi-status', '#heads'], cmd: 'computer-midi', done: (s) => !s.computer },
+      { id: 'keyboard-off', at: ['#midi-status', '#more-btn', '#heads'], cmd: 'computer-midi', done: (s) => !s.computer },
     ],
   },
   {

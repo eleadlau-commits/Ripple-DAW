@@ -230,6 +230,81 @@ pub fn ring_depth(n: usize, ring: usize) -> usize {
     ring.checked_div(n).map_or(0, |d| d.min(MAX_DEPTH))
 }
 
+/// The most blocks the depth grows by past what was asked, while the workers fall behind
+/// ([`Adapt`], M25).
+pub const ADAPT_EXTRA: usize = 2;
+
+/// How long rendering ahead must go without falling behind before the depth comes back one
+/// block toward what was asked: two seconds (frames).
+pub const CALM: u64 = 2 * crate::SAMPLE_RATE as u64;
+
+/// Blocks plug-ins in other processes missed while rendered ahead (a sandboxed plug-in's child
+/// too slow: [`note_late`]), in this process so far.
+static LATE: AtomicU64 = AtomicU64::new(0);
+
+/// Says a block rendered ahead (on a worker, between callbacks) missed its plug-in's answer, so
+/// the depth grows ([`Adapt`]). Real-time safe (one atomic add).
+pub fn note_late() {
+    LATE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The depth that adapts (M25; the M23 and M24 referees' suggestion): what was asked, plus up
+/// to [`ADAPT_EXTRA`] blocks (when more than one was asked) while the workers fall behind (a callback found a track's block
+/// not rendered yet) or a plug-in rendered ahead misses blocks ([`note_late`]); one block back
+/// after each [`CALM`] without either. Commands to tracks ahead are heard that much later only
+/// while the machine needs it. Pure: the engine feeds it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Adapt {
+    /// Blocks past the asked depth now.
+    pub extra: usize,
+    /// The clock (frames) of the last fall-behind, or of the last step back.
+    pub since: u64,
+    /// [`note_late`]'s count when last looked at.
+    pub late_seen: u64,
+}
+
+impl Adapt {
+    /// At a callback's start, at `clock`: whether the workers were `behind`, and the count of
+    /// late blocks ahead so far (`late`).
+    pub fn update(&mut self, clock: u64, behind: bool, late: u64) {
+        let missed = behind || late != self.late_seen;
+        self.late_seen = late;
+        if missed {
+            self.extra = (self.extra + 1).min(ADAPT_EXTRA);
+            self.since = clock;
+        } else if self.extra > 0 && clock.saturating_sub(self.since) >= CALM {
+            self.extra -= 1;
+            self.since = clock;
+        }
+    }
+
+    /// The depth to render at, asked for `asked`: one block asked stays one (a command to a
+    /// track ahead is then heard in the next block, always).
+    pub fn depth(&self, asked: usize) -> usize {
+        match asked {
+            0 | 1 => asked,
+            _ => (asked + self.extra).min(MAX_DEPTH),
+        }
+    }
+}
+
+/// [`note_late`]'s count.
+pub fn late_count() -> u64 {
+    LATE.load(Ordering::Relaxed)
+}
+
+/// The frames of each channel of a track's ring for blocks of `block` frames, rendered up to
+/// `depth` blocks ahead and the depth's growth ([`ADAPT_EXTRA`]), in an engine of blocks up to
+/// `max_block` (M25: rings by use, the M23 referee's suggestion 4): no more than
+/// [`ring_frames`] of `max_block`, and one block at least.
+pub fn ring_for(depth: usize, block: usize, max_block: usize) -> usize {
+    let block = block.clamp(1, max_block.max(1));
+    let blocks = (depth.max(1) + ADAPT_EXTRA).min(MAX_DEPTH);
+    (blocks * block)
+        .min(ring_frames(max_block))
+        .max(block.min(RING_FRAMES))
+}
+
 /// The most blocks [`default_depth`] asks for.
 pub const DEFAULT_MAX_DEPTH: usize = 4;
 
@@ -284,6 +359,10 @@ pub struct AheadStats {
     pub tracks: u64,
     pub missed: u64,
     pub deepest: u64,
+    /// Callbacks that found a track's block not yet rendered ahead (the workers fell behind),
+    /// and the depth now (what was asked and what it grew by: [`Adapt`]).
+    pub behind: u64,
+    pub depth: u64,
 }
 
 /// One block rendered ahead: what [`crate::render_track`] left for the commit, and the
@@ -364,6 +443,9 @@ pub(crate) struct Ahead {
     /// Per track, as a batch goes out: it goes one block ahead only (an audio input, a device
     /// sending to the interface).
     pub shallow: Vec<bool>,
+    /// The depth's growth ([`Adapt`]), and whether a batch went out since the last callback.
+    pub adapt: Adapt,
+    pub launched: bool,
 }
 
 impl Ahead {
@@ -383,7 +465,19 @@ impl Ahead {
             batch: Box::new(AheadBatch::new(tracks, ring)),
             live: Vec::with_capacity(all),
             shallow: vec![false; all],
+            adapt: Adapt::default(),
+            launched: false,
         }
+    }
+
+    /// Before the workers are paused at a callback's start: whether any job of the block it
+    /// plays isn't rendered yet (the callback waits for it, or renders it).
+    pub fn behind(&self) -> bool {
+        let b = &self.batch;
+        self.launched
+            && b.list[..b.first.min(b.count)]
+                .iter()
+                .any(|&(t, number)| b.done[t as usize].load(Ordering::Acquire) <= number)
     }
 
     /// Keeps what a command reaches live for [`HOLD`] frames from `clock`.
@@ -523,6 +617,14 @@ impl AheadBatch {
             returns: 0,
             status: std::ptr::null(),
         }
+    }
+
+    /// Lays the rings out anew at `ring` frames a channel (control side; nothing waiting).
+    pub fn resize(&mut self, ring: usize) {
+        let tracks = self.done.len();
+        self.rings = vec![0.0; tracks * 4 * ring];
+        self.ring = ring;
+        self.ring_ptr = std::ptr::null_mut();
     }
 
     /// Track `t`'s ring slot for block `number` (the workers paused): its sound and send
@@ -676,6 +778,45 @@ mod tests {
         assert_eq!(ring_depth(512, 2048), 4);
         assert_eq!(ring_depth(4096, 2048), 0);
         assert_eq!(ring_depth(0, 2048), 0);
+    }
+
+    #[test]
+    fn depth_grows_while_behind_and_comes_back_when_calm() {
+        let mut a = Adapt::default();
+        a.update(0, false, 0);
+        assert_eq!(a.depth(4), 4);
+        a.update(100, true, 0);
+        assert_eq!(a.depth(4), 5);
+        a.update(200, false, 3); // late blocks ahead
+        assert_eq!(a.depth(4), 6);
+        a.update(300, true, 3);
+        assert_eq!(a.depth(4), 6, "no more than ADAPT_EXTRA");
+        assert_eq!(a.depth(7), MAX_DEPTH);
+        assert_eq!(a.depth(1), 1, "one block asked stays one");
+        a.update(300 + CALM - 1, false, 3);
+        assert_eq!(a.depth(4), 6);
+        a.update(300 + CALM, false, 3);
+        assert_eq!(a.depth(4), 5);
+        a.update(300 + 2 * CALM, false, 3);
+        assert_eq!(a.depth(4), 4);
+        a.update(300 + 5 * CALM, false, 3);
+        assert_eq!(a.depth(4), 4);
+    }
+
+    #[test]
+    fn rings_hold_the_depth_and_its_growth() {
+        // 64 frames, four deep: six blocks (384 frames) where max_block 256 gave 2,048.
+        assert_eq!(ring_for(4, 64, 256), 384);
+        assert_eq!(ring_frames(256), 2048);
+        assert_eq!(ring_for(8, 64, 256), MAX_DEPTH * 64);
+        assert_eq!(ring_for(4, 1024, 1024), 2048);
+        assert_eq!(ring_for(1, 4096, 4096), RING_FRAMES);
+        assert_eq!(
+            ring_for(4, 512, 256),
+            6 * 256,
+            "a block past max_block: max_block"
+        );
+        assert_eq!(ring_depth(64, ring_for(4, 64, 256)), 6);
     }
 
     #[test]

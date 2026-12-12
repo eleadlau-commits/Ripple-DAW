@@ -14,6 +14,9 @@ import * as M from '../../../core/model.js';
 import { midiFxCards } from './midifx-ui.js';
 import { builtinFrame, userFrame, framesIn, BUILTIN_FRAMES } from './wavetables.js';
 import { soundCards, synthCards } from './devices2.js';
+import { audioCategory, buildPopover } from './addmenu.js';
+import { installSplitter } from './splitter.js';
+import { installFullTitles } from './fulltitle.js';
 import { rackCards } from './racks-ui.js';
 import { macroPanel } from './macros-ui.js';
 import { soundCards3 } from './devices3.js';
@@ -59,6 +62,8 @@ function h(tag, cls, text) {
 }
 
 export function createDevices({ root, song, engine, change, ui }) {
+  // The panel's splitter (remembered height) and whole names on hover for cut-short labels.
+  if (typeof document !== 'undefined' && root?.ownerDocument === document) { installSplitter(document); installFullTitles(document); }
   let grMeter = null;
 
   // While a track's device is being built: the track and the device, so its knobs know what
@@ -113,11 +118,31 @@ export function createDevices({ root, song, engine, change, ui }) {
   const params = new Map(); // `${lane}:${slot}` → the plug-in's parameters, once read
   let open = null; // the slot whose parameters show: `${lane}:${slot}`
   let picking = null; // the slot the plug-in list is open for
+  let pluginsUnfolded = false; // the browser build's folded Plug-ins card, unfolded
+  // Sandboxed plug-ins whose window didn't open in their sandbox: `${lane}:${slot}` → why. Its
+  // card offers to run it in the app (one undo step), and its window opens once it has loaded.
+  const windowFailed = new Map();
+  let openOnLoad = null;
+  engine.onEditorFailed = (m) => { windowFailed.set(`${m.track}:${m.slot}`, m.message); render(); };
 
   // The plug-ins a track holds, one row per slot; the open one shows its parameters as knobs.
   function pluginsDevice(t) {
     const native = !!engine.native;
+    // The browser build with no plug-ins in the song: folded to one line, as Live folds a device.
+    if (!native && !t.plugins.length && !pluginsUnfolded) {
+      const f = h('button', 'device plugins folded');
+      f.append(h('span', 'dev-title', 'Plug-ins'));
+      f.title = 'VST3 plug-ins work in Ripple Workspace for Windows. Click to unfold';
+      f.onclick = () => { pluginsUnfolded = true; render(); };
+      return f;
+    }
     const d = device('Plug-ins', 'plugins');
+    if (!native && !t.plugins.length) {
+      const fold = h('button', 'dev-btn plug-fold', '‹');
+      fold.title = 'Fold';
+      fold.onclick = () => { pluginsUnfolded = false; render(); };
+      d.firstChild.append(fold);
+    }
     if (!native) {
       d.append(h('small', 'dev-note', t.plugins.length ? 'Plug-ins play in the desktop app; they stay in the song here.' : 'VST3 plug-ins work in Ripple Workspace for Windows.'));
     }
@@ -172,10 +197,29 @@ export function createDevices({ root, song, engine, change, ui }) {
       if (p) {
         label.onclick = (e) => { e.stopPropagation(); open = open === key ? null : key; render(); };
         if (song.pluginEditors?.has(key)) {
+          // Sandboxed or not: a sandboxed plug-in's window opens in its sandbox.
           const ed = h('button', 'dev-btn plug-edit', 'Edit');
           ed.title = `Open ${p.name}'s window`;
-          ed.onclick = (e) => { e.stopPropagation(); engine.editor(t.lane, slot); };
+          ed.onclick = (e) => { e.stopPropagation(); windowFailed.delete(key); engine.editor(t.lane, slot); };
           row.append(ed);
+          if (openOnLoad === key && p.inApp) { openOnLoad = null; engine.editor(t.lane, slot); }
+        }
+        if (windowFailed.has(key) && !p.inApp && !card) {
+          card = h('div', 'plug-crash plug-nowindow');
+          card.dataset.slot = slot;
+          card.title = windowFailed.get(key);
+          card.append(h('span', null, 'No window in its sandbox.'));
+          const run = h('button', 'dev-btn plug-runapp', 'Run in the app');
+          run.title = 'Run it in the app to show its window (a crash can then close the app)';
+          run.onclick = async (e) => {
+            e.stopPropagation();
+            windowFailed.delete(key);
+            openOnLoad = key;
+            song.pluginEditors?.delete(key); // until the plug-in, loaded in the app, says so
+            await song.keepPluginStates?.();
+            change('Run plug-in in the app', (w, r) => L.setPlugin(w, r, t.lane, slot, { ...p, inApp: true }));
+          };
+          card.append(run);
         }
         const x = h('button', 'dev-btn plug-remove', '×');
         x.title = `Remove ${p.name}`;
@@ -758,66 +802,84 @@ export function createDevices({ root, song, engine, change, ui }) {
     return s;
   }
 
-  // "+": any device, any number of times (into a rack's chain: `into`), or an Audio Effect Rack.
+  // "+": any device, any number of times (into a rack's chain: `into`), or an Audio Effect Rack,
+  // from a popover over the page that filters as you type (addmenu.js).
   let adding = null; // the "+" whose menu is open: 'top' or `${rack}:${chain}`
+  let addState = { query: '', category: '' }; // kept while the panel redraws under it
+  let addPop = null; // the open popover
+  const closeAdd = () => {
+    adding = null;
+    addState = { query: '', category: '' };
+    addPop?.detach();
+    addPop?.element.remove();
+    addPop = null;
+  };
   function addDeviceButton(t, into) {
     const box = h('div', 'add-device');
     const here = into ? `${into.rack}:${into.chain}` : 'top';
     const b = h('button', 'dev-btn add-device-btn', '+');
     b.title = into ? 'Add a device to this chain' : `Add a device to this ${t.master ? 'master' : t.ret ? 'return' : 'track'}`;
-    b.onclick = (e) => { e.stopPropagation(); if (!into && e.altKey) { browseEnd(t); return; } adding = adding === here ? null : here; render(); };
+    b.setAttribute('aria-haspopup', 'dialog');
+    b.onclick = (e) => {
+      e.stopPropagation();
+      if (!into && e.altKey) { browseEnd(t); return; }
+      if (adding === here) { closeAdd(); render(); return; }
+      closeAdd();
+      adding = here;
+      render();
+    };
     // Contextual Browsing into the chain's end (right-click or Alt-click the "+").
     if (!into) {
       b.title += '; right-click or Alt-click to browse for what fits at the end';
       b.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); browseEnd(t); };
     }
     box.append(b);
-    if (adding === here) {
-      const menu = h('div', 'add-device-menu');
-      const add = (kind, name, data) => {
-        // In the browser build, what needs the desktop app is greyed, with the reason
-        // (desktop-only.js); it can still be added, for a song played there later.
-        const why = desktopReason(kind, engine.native);
-        const c = h('button', `plug-choice${why ? ' desktop-only' : ''}`, name);
-        if (why) { c.title = `${why}. You can add it here; it plays in the desktop app.`; c.append(h('small', 'why', why)); }
-        Object.assign(c.dataset, data);
-        c.onclick = (e) => { e.stopPropagation(); adding = null; change(`Add ${name}`, (w, r) => L.insertDevice(w, r, t.lane, kind, { into })?.track); };
-        menu.append(c);
-      };
-      const host = into ? L.findDevice(t.devices, into.rack) : null;
-      const chain = host ? L.subChains(host)[into.chain] : null;
-      if (host?.kind === 'midiRack') {
-        for (const k of L.MIDI_KINDS) add(k, L.DEVICE_KINDS[k].name, { addMidi: k });
-      } else {
-        // An Instrument or Drum Rack's chain takes an instrument first (a return takes none).
-        const isReturn = host?.kind === 'drumRack' && into.chain >= host.chains.length;
-        if (host && L.isChainRack(host.kind) && !isReturn && !L.chainInstrument(chain)) {
-          menu.append(h('small', 'dev-note', 'Instrument'));
-          for (const k of L.INSTRUMENT_DEVICES) if (k !== 'drumSampler' || host.kind === 'drumRack') add(k, L.DEVICE_KINDS[k].name, { addInst: k });
-          menu.append(h('small', 'dev-note', 'Audio effects'));
-        }
-        for (const k of L.AUDIO_KINDS) add(k, L.DEVICE_KINDS[k].name, { add: k });
-        add('rack', 'Audio Effect Rack', { add: 'rack' });
-        // The track's plug-ins can go into an Instrument or Drum Rack's chain (a macro can then move them).
-        if (host && L.isChainRack(host.kind)) {
-          for (const p of L.allPlugins(t.devices)) {
-            if (L.placeOf(t.devices, p.id)?.rack != null) continue;
-            const name = t.plugins.find((x) => x.slot === p.slot)?.name || `Plug-in ${p.slot + 1}`;
-            const c = h('button', 'plug-choice', name);
-            c.dataset.addPlug = p.slot;
-            c.onclick = (e) => { e.stopPropagation(); adding = null; change('Move plug-in', (w, r) => L.placeDevice(w, r, t.lane, p.id, chain.devices.length, into)); };
-            menu.append(c);
-          }
+    if (adding !== here) return box;
+    b.classList.add('on');
+    b.setAttribute('aria-expanded', 'true');
+    const entries = [];
+    const add = (kind, name, data, category) => {
+      // In the browser build, what needs the desktop app is greyed, with the reason
+      // (desktop-only.js); it can still be added, for a song played there later.
+      const why = desktopReason(kind, engine.native);
+      entries.push({ key: kind, name, data, category, why, pick: () => change(`Add ${name}`, (w, r) => L.insertDevice(w, r, t.lane, kind, { into })?.track) });
+    };
+    const host = into ? L.findDevice(t.devices, into.rack) : null;
+    const chain = host ? L.subChains(host)[into.chain] : null;
+    if (host?.kind === 'midiRack') {
+      for (const k of L.MIDI_KINDS) add(k, L.DEVICE_KINDS[k].name, { addMidi: k }, 'MIDI effects');
+    } else {
+      // An Instrument or Drum Rack's chain takes an instrument first (a return takes none).
+      const isReturn = host?.kind === 'drumRack' && into.chain >= host.chains.length;
+      if (host && L.isChainRack(host.kind) && !isReturn && !L.chainInstrument(chain)) {
+        for (const k of L.INSTRUMENT_DEVICES) if (k !== 'drumSampler' || host.kind === 'drumRack') add(k, L.DEVICE_KINDS[k].name, { addInst: k }, 'Instruments');
+      }
+      for (const k of L.AUDIO_KINDS) add(k, L.DEVICE_KINDS[k].name, { add: k }, audioCategory(k));
+      add('rack', 'Audio Effect Rack', { add: 'rack' }, audioCategory('rack'));
+      // The track's plug-ins can go into an Instrument or Drum Rack's chain (a macro can then move them).
+      if (host && L.isChainRack(host.kind)) {
+        for (const p of L.allPlugins(t.devices)) {
+          if (L.placeOf(t.devices, p.id)?.rack != null) continue;
+          const name = t.plugins.find((x) => x.slot === p.slot)?.name || `Plug-in ${p.slot + 1}`;
+          entries.push({ key: `plug:${p.slot}`, name, data: { addPlug: p.slot }, category: 'Plug-ins', recent: false, pick: () => change('Move plug-in', (w, r) => L.placeDevice(w, r, t.lane, p.id, chain.devices.length, into)) });
         }
       }
-      // An instrument track takes MIDI effects too (they go before its instrument).
-      if (!into && t.instrument && !t.ret && !t.group && !t.master) {
-        menu.append(h('small', 'dev-note', 'MIDI effects'));
-        for (const k of L.MIDI_KINDS) add(k, L.DEVICE_KINDS[k].name, { addMidi: k });
-        add('midiRack', 'MIDI Effect Rack', { addMidi: 'midiRack' });
-      }
-      box.append(menu);
     }
+    // An instrument track takes MIDI effects too (they go before its instrument).
+    if (!into && t.instrument && !t.ret && !t.group && !t.master) {
+      for (const k of L.MIDI_KINDS) add(k, L.DEVICE_KINDS[k].name, { addMidi: k }, 'MIDI effects');
+      add('midiRack', 'MIDI Effect Rack', { addMidi: 'midiRack' }, 'MIDI effects');
+    }
+    addPop?.detach();
+    addPop = buildPopover({ h, entries, state: addState, anchor: b, close: () => { b.classList.remove('on'); b.removeAttribute('aria-expanded'); closeAdd(); } });
+    box.append(addPop.element);
+    const pop = addPop;
+    // Placed and focused once the panel is in the page.
+    queueMicrotask(() => {
+      if (addPop !== pop) return;
+      if (pop.element.isConnected) pop.attach();
+      else closeAdd();
+    });
     return box;
   }
 
@@ -1834,9 +1896,12 @@ export function createDevices({ root, song, engine, change, ui }) {
     const top = t.instrument ? L.topInstrument(t.devices) : null;
     const now = !t.instrument ? 'audio' : vst ? 'vst3' : top?.kind === 'instrumentRack' ? 'instrumentRack' : t.instrumentKind;
     // Every instrument (core/devices/registry.js INSTRUMENTS, in picker order).
-    const choices = [['audio', 'Audio'], ...L.INSTRUMENT_KINDS.map((k) => [k, L.INSTRUMENTS[k].short || L.INSTRUMENTS[k].name]), ['instrumentRack', 'Inst Rack'], ['vst3', 'VST3']];
-    for (const [k, text] of choices) {
+    // A list, one row each: the full name where it fits, and always in its title.
+    const named = (k) => { const n = L.INSTRUMENTS[k].name; return [n.length <= 16 ? n : L.INSTRUMENTS[k].short || n, n]; };
+    const choices = [['audio', 'Audio', 'Audio: the track plays its recordings'], ...L.INSTRUMENT_KINDS.map((k) => [k, ...named(k)]), ['instrumentRack', 'Instrument Rack'], ['vst3', 'VST3 plug-in', 'A VST3 instrument']];
+    for (const [k, text, full] of choices) {
       const b = h('button', `inst-choice${now === k ? ' on' : ''}`, text);
+      b.title = full || text;
       b.dataset.kind = k;
       b.setAttribute('role', 'radio');
       b.setAttribute('aria-checked', String(now === k));
@@ -1864,6 +1929,12 @@ export function createDevices({ root, song, engine, change, ui }) {
       };
       box.append(b);
     }
+    // The chosen one in view once the list is in the page.
+    queueMicrotask(() => {
+      const on = box.querySelector('.inst-choice.on');
+      if (!on || !box.isConnected || box.clientHeight >= box.scrollHeight) return;
+      if (on.offsetTop < box.scrollTop || on.offsetTop + on.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = on.offsetTop - (box.clientHeight - on.offsetHeight) / 2;
+    });
     return box;
   }
 
