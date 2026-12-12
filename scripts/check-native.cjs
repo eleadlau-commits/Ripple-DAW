@@ -712,7 +712,18 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.clockDelay === -4.5));
     await page.selectOption('#link-quantum', '8');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.quantum === 8));
+    // Link Arrangement Sync: ticked in the same box, it goes to the app; then, with Link on, a
+    // peer at bar 5 positions the song there (a seek to beat 16's frame) before it starts.
+    await page.check('#link-arrange');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.arrange === true));
     await page.click('#audio-close');
+    await page.evaluate(() => { window.__sent.length = 0; ripple.commands.run('link'); });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.link === true && m.arrange === true));
+    const bar5 = await page.evaluate(() => Math.round(ripple.L.timeAt(ripple.L.tempoMapOf(ripple.song.room), 16) * 48000));
+    await page.evaluate(() => { window.__sent.length = 0; window.__ripple({ type: 'link', locate: 16 }); });
+    await page.waitForFunction((f) => window.__sent.some((m) => m.type === 'seek' && m.frame === f), bar5, { timeout: 5000 });
+    await page.waitForFunction(() => document.getElementById('barbeat').textContent === '5.1', null, { timeout: 5000 }); // the playhead at bar 5
+    await page.evaluate(() => ripple.commands.run('link'));
 
     assert.deepEqual(errors, []);
     console.log('native: ok');

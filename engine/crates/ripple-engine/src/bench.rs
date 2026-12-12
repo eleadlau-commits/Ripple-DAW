@@ -1463,6 +1463,7 @@ pub fn run_engine_follow_chain(tracks: usize, block: usize, blocks: usize) -> Re
     ctl.send(Command::Retime {
         bpm: 120.0,
         beats: 4,
+        unit: 4,
         offset: 0,
         map: Some(Arc::new(crate::TempoMap::new(
             0,
@@ -1714,6 +1715,7 @@ pub fn run_warped(
             ctl.send(Command::Retime {
                 bpm: 118.0 + (i % 5) as f32,
                 beats: 4,
+                unit: 4,
                 offset: 0,
                 map: None,
                 keep: true,

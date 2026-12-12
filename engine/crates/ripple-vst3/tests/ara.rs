@@ -157,6 +157,7 @@ fn model(sample: &Arc<Sample>, clips: &[(&str, f64, f64, f64)]) -> Model {
             .collect(),
         bpm: 120.0,
         beats: 4,
+        unit: 4,
     }
 }
 

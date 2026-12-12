@@ -37,7 +37,7 @@ import { timingMessage } from './song.js';
 export function nextBar(frame, tempo) {
   const map = L.tempoMap(tempo);
   if (map.steady) {
-    const bar = (60 / tempo.bpm) * tempo.beats * RATE;
+    const bar = (60 / tempo.bpm) * L.barQuarters(tempo) * RATE;
     const off = tempo.startOffset * RATE;
     const k = Math.ceil((frame - off) / bar - 1e-9);
     return Math.max(0, Math.round(off + k * bar));
@@ -50,7 +50,7 @@ export function nextBar(frame, tempo) {
 // A launch quantisation's grid in frames (null for none), for tempo { bpm, beats, startOffset };
 // under a tempo map, at the tempo at `frame`.
 export function gridFrames(quant, tempo, frame = 0) {
-  const b = L.quantBeats(quant, tempo.beats);
+  const b = L.quantBeats(quant, L.barQuarters(tempo));
   if (b == null) return null;
   const map = L.tempoMap(tempo);
   return b * (60 / (map.steady ? tempo.bpm : L.bpmAt(map, frame / RATE))) * RATE;
@@ -60,7 +60,7 @@ export function gridFrames(quant, tempo, frame = 0) {
 // `quant`: the first line after `now` a whole number of lines (at least one) from its start,
 // counted in the tempo map's beats; now for none.
 export function recordEndAt(start, now, quant, tempo) {
-  const q = L.quantBeats(quant, tempo.beats);
+  const q = L.quantBeats(quant, L.barQuarters(tempo));
   if (q == null) return Math.max(start + 1, Math.round(now));
   const map = L.tempoMap(tempo);
   const b0 = L.beatAt(map, start / RATE), b = L.beatAt(map, now / RATE);
@@ -142,7 +142,7 @@ export function nextLine(frame, quant, tempo) {
     bar = Math.ceil(bar / n) * n;
     return at(L.barBeatOf(map, bar));
   }
-  const q = L.quantBeats(quant, tempo.beats);
+  const q = L.quantBeats(quant, L.barQuarters(tempo));
   return at(Math.ceil(b / q) * q);
 }
 
@@ -656,7 +656,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const was = tempo();
     const changes = {};
     if (sc?.bpm != null && sc.bpm !== was.bpm) changes.bpm = sc.bpm;
-    if (sc?.beats != null && sc.beats !== was.beats) changes.beats = sc.beats;
+    if (sc?.beats != null && (sc.beats !== was.beats || L.meterUnit(sc.unit) !== L.meterUnit(was.unit))) Object.assign(changes, { beats: sc.beats, unit: L.meterUnit(sc.unit) });
     const tempoToo = Object.keys(changes).length > 0;
     if (tempoToo && song.tempoLocked?.()) toast('The scene\'s tempo waits: the song is recording');
     else if (tempoToo && !ui.playing) await change('Scene tempo', (w, r) => L.setTempo(w, r, changes));
@@ -696,7 +696,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     // Repeat runs in the engine: the held clip goes again on each line of its quantisation.
     if (mode === 'repeat' && who && engine.repeat) {
       const row = rowOf(scene);
-      if (row >= 0 && row < SLOT_ROWS) for (const l of lanes) engine.repeat(l, row, repeatQuant(quantOf(ses.slots[l]?.[scene], ses.quant), tempo().beats));
+      if (row >= 0 && row < SLOT_ROWS) for (const l of lanes) engine.repeat(l, row, repeatQuant(quantOf(ses.slots[l]?.[scene], ses.quant), L.barQuarters(tempo())));
     }
     return launchSlot(lane, scene);
   }
@@ -1523,18 +1523,23 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     if (sel.col === 'scene' && sc) {
       props.innerHTML = `<div class="pp-title"><b>Scene ${esc(sc.name || String(sel.scene + 1))}</b><span>Launching it sets the song's tempo and meter when they are set here (empty: unchanged)</span></div>
         <div class="pp-group"><span class="pp-label">Tempo</span><label class="pp-field"><input data-k="bpm" type="number" min="20" max="999" step="0.01" placeholder="${t.bpm}" value="${sc.bpm ?? ''}"> bpm</label>
-        <span class="pp-label">Meter</span><label class="pp-field"><input data-k="beats" type="number" min="1" max="16" step="1" placeholder="${t.beats}" value="${sc.beats ?? ''}"> / 4</label></div>
+        <span class="pp-label">Meter</span><label class="pp-field"><input data-k="beats" class="meter" title="The scene's time signature: 7/8, 3/4…" placeholder="${L.meterText(t)}" value="${sc.beats != null ? L.meterText(sc) : ''}"></label></div>
         <div class="pp-group${sf.on ? '' : ' off'}"><label class="pp-check pp-label" title="The scene's follow action: after its time, launch another scene by the chances of A and B"><input data-k="fon" type="checkbox"${sf.on ? ' checked' : ''}> Follow</label>
-          <label class="pp-field" title="Bars.beats.sixteenths after the scene launches"><input data-k="ftime" class="bbs" value="${fmtBBS(sf.time, t.beats)}"></label>
+          <label class="pp-field" title="Bars.beats.sixteenths after the scene launches"><input data-k="ftime" class="bbs" value="${fmtBBS(sf.time, L.barQuarters(t))}"></label>
           <span class="pp-sub">A</span><select data-k="fa">${opt(L.SCENE_FOLLOWS, FOLLOW_NAMES, sf.a)}</select><label class="pp-field" title="Chance of A"><input data-k="fca" type="number" min="0" max="100" step="1" value="${sf.chanceA}">%</label>
           <span class="pp-sub">B</span><select data-k="fb">${opt(L.SCENE_FOLLOWS, FOLLOW_NAMES, sf.b)}</select><label class="pp-field" title="Chance of B"><input data-k="fcb" type="number" min="0" max="100" step="1" value="${sf.chanceB}">%</label></div>`;
       const set = (k) => (e) => { const v = e.target.value.trim(); change('Scene tempo', (w, r) => L.setSceneTempo(w, r, sc.id, { [k]: v === '' ? null : Number(v) })); };
       props.querySelector('[data-k=bpm]').onchange = set('bpm');
-      props.querySelector('[data-k=beats]').onchange = set('beats');
+      props.querySelector('[data-k=beats]').onchange = (e) => {
+        const v = e.target.value.trim(), m = L.parseMeter(v);
+        if (v === '') change('Scene tempo', (w, r) => L.setSceneTempo(w, r, sc.id, { beats: null }));
+        else if (m) change('Scene tempo', (w, r) => L.setSceneTempo(w, r, sc.id, m));
+        else { propsKey = ''; renderProps(); }
+      };
       const follow = (changes) => change('Scene follow action', (w, r) => L.setSceneFollow(w, r, sc.id, changes));
       const q = (k) => props.querySelector(`[data-k=${k}]`);
       q('fon').onchange = () => follow({ on: q('fon').checked });
-      q('ftime').onchange = () => { const b = parseBBS(q('ftime').value, t.beats); if (b > 0) follow({ time: b }); else renderProps(); };
+      q('ftime').onchange = () => { const b = parseBBS(q('ftime').value, L.barQuarters(t)); if (b > 0) follow({ time: b }); else renderProps(); };
       q('fa').onchange = () => follow({ a: q('fa').value });
       q('fb').onchange = () => follow({ b: q('fb').value });
       q('fca').onchange = () => follow({ chanceA: Number(q('fca').value) });
@@ -1545,7 +1550,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     } else {
       const l = slot.launch, f = slot.follow;
       const after = f.linked ? `<label class="pp-field" title="After this many times round its loop"><input data-k="times" type="number" min="1" max="999" step="1" value="${f.times}"> × loop</label>`
-        : `<label class="pp-field" title="Bars.beats.sixteenths after it starts"><input data-k="time" class="bbs" value="${fmtBBS(f.time, t.beats)}"></label>`;
+        : `<label class="pp-field" title="Bars.beats.sixteenths after it starts"><input data-k="time" class="bbs" value="${fmtBBS(f.time, L.barQuarters(t))}"></label>`;
       const action = (w) => `<select data-k="${w}">${opt(L.FOLLOW_ACTIONS, FOLLOW_NAMES, f[w])}</select>${f[w] === 'jump' ? `<select data-k="jump${w.toUpperCase()}">${sceneOpts(f[`jump${w.toUpperCase()}`])}</select>` : ''}<label class="pp-field" title="Chance"><input data-k="chance${w.toUpperCase()}" type="number" min="0" max="100" step="1" value="${f[`chance${w.toUpperCase()}`]}">%</label>`;
       props.innerHTML = `<div class="pp-title"><i class="sw" style="--c:${track?.color || '#888'}"></i><input data-k="name" class="pp-name" value="${esc(slot.name)}" spellcheck="false" aria-label="Clip name"><span>${slot.kind === 'midi' ? `MIDI · ${slot.notes.length} notes` : 'Audio'}</span></div>
         <div class="pp-group"><span class="pp-label">Launch</span>
@@ -1556,7 +1561,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
         <div class="pp-group${f.on ? '' : ' off'}"><label class="pp-check pp-label" title="Follow action on or off"><input data-k="on" type="checkbox"${f.on ? ' checked' : ''}> Follow</label>
           <select data-k="linked" title="Linked: after the clip's own length; Unlinked: after a time of its own">${opt(['linked', 'unlinked'], { linked: 'Linked', unlinked: 'Unlinked' }, f.linked ? 'linked' : 'unlinked')}</select>${after}
           <span class="pp-sub">A</span>${action('a')}<span class="pp-sub">B</span>${action('b')}</div>
-        <div class="pp-group"><span class="pp-label">Loop</span><label class="pp-field" title="Loop length: bars.beats.sixteenths"><input data-k="loop" class="bbs" value="${fmtBBS(slot.loop, t.beats)}"></label>
+        <div class="pp-group"><span class="pp-label">Loop</span><label class="pp-field" title="Loop length: bars.beats.sixteenths"><input data-k="loop" class="bbs" value="${fmtBBS(slot.loop, L.barQuarters(t))}"></label>
           ${slot.kind === 'audio' ? `<label class="pp-field" title="Clip gain"><span>Gain</span><input data-k="gain" type="number" min="-70" max="12" step="0.5" value="${(20 * Math.log10(Math.max(1e-4, slot.gain))).toFixed(1)}"> dB</label>` : ''}
           ${slot.kind === 'midi' ? `<select data-k="groove" title="Groove: swing from the groove pool, applied as the clip plays (the notes stay where they are)">${opt(['', ...L.GROOVES.map((g) => g.id)], { '': 'No groove', ...Object.fromEntries(L.GROOVES.map((g) => [g.id, g.name])) }, slot.groove || '')}</select>` : ''}
           <button class="ghost small" data-k="env" title="Clip envelopes: ${slot.kind === 'midi' ? 'device parameters, volume, pan and sends' : 'volume, pan and device parameters'} that loop with the clip (Alt+E)">Envelopes${Object.keys(slot.envelopes || {}).length ? ` · ${Object.keys(slot.envelopes).length}${slot.envLoop ? ' unlinked' : ''}` : ''}</button></div>`;
@@ -1571,14 +1576,14 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       on('on', (el) => upd('Follow action', { follow: { on: el.checked } }));
       on('linked', (el) => upd('Follow action', { follow: { linked: el.value === 'linked' } }));
       on('times', (el) => upd('Follow action', { follow: { times: Number(el.value) } }));
-      on('time', (el) => { const b = parseBBS(el.value, t.beats); if (b != null) upd('Follow action', { follow: { time: b } }); else { propsKey = ''; renderProps(); } });
+      on('time', (el) => { const b = parseBBS(el.value, L.barQuarters(t)); if (b != null) upd('Follow action', { follow: { time: b } }); else { propsKey = ''; renderProps(); } });
       for (const w of ['a', 'b']) {
         const W = w.toUpperCase();
         on(w, (el) => upd('Follow action', { follow: { [w]: el.value } }));
         on(`jump${W}`, (el) => upd('Follow action', { follow: { [`jump${W}`]: el.value || null } }));
         on(`chance${W}`, (el) => upd('Follow action', { follow: { [`chance${W}`]: Number(el.value) } }));
       }
-      on('loop', (el) => { const b = parseBBS(el.value, t.beats); if (b != null && b > 0) upd('Loop length', { loop: b }); else { propsKey = ''; renderProps(); } });
+      on('loop', (el) => { const b = parseBBS(el.value, L.barQuarters(t)); if (b != null && b > 0) upd('Loop length', { loop: b }); else { propsKey = ''; renderProps(); } });
       on('gain', (el) => upd('Clip gain', { gain: 10 ** (Number(el.value) / 20) }));
       on('groove', (el) => upd(el.value ? 'Groove' : 'No groove', { groove: el.value }));
       const envBtn = props.querySelector('[data-k=env]');
@@ -1634,7 +1639,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
 }
 
 const fmtBeats = (b, tempo) => {
-  const bars = Math.floor(b / tempo.beats), rest = b - bars * tempo.beats;
+  const q = L.barQuarters(tempo), bars = Math.floor(b / q + 1e-9), rest = b - bars * q;
   return `${bars ? `${bars} bar${bars === 1 ? '' : 's'}` : ''}${bars && rest ? ' ' : ''}${rest ? `${+rest.toFixed(2)} beat${rest === 1 ? '' : 's'}` : ''}` || '0 beats';
 };
 

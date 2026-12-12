@@ -32,7 +32,7 @@ test('a type 0 file: its channels become tracks, with its tempo and time signatu
   assert.equal(smf.format, 0);
   assert.equal(smf.ppq, 96);
   const s = smfToSong(smf, 'riff');
-  assert.deepEqual(s.tempo, { bpm: 100, beats: 3, ramp: false, points: [{ b: 4, bpm: 120 }], sigs: [] });
+  assert.deepEqual(s.tempo, { bpm: 100, beats: 3, unit: 4, ramp: false, points: [{ b: 4, bpm: 120 }], sigs: [] });
   assert.equal(s.tracks.length, 2);
   assert.equal(s.tracks[0].name, 'Riff 1');
   assert.equal(s.tracks[1].name, 'Riff 10');
@@ -53,12 +53,44 @@ test('a type 1 file round-trips through writing: notes, controllers, tempo steps
   assert.equal(smf.ppq, PPQ);
   assert.equal(smf.tracks.length, 3, 'a conductor track, then a track a part');
   const s = smfToSong(smf);
-  assert.deepEqual(s.tempo, { bpm: 97, beats: 4, ramp: false, points: [{ b: 16, bpm: 133.5 }], sigs: [{ bar: 5, beats: 3 }, { bar: 7, beats: 4 }] });
+  assert.deepEqual(s.tempo, { bpm: 97, beats: 4, unit: 4, ramp: false, points: [{ b: 16, bpm: 133.5 }], sigs: [{ bar: 5, beats: 3 }, { bar: 7, beats: 4 }] });
   assert.deepEqual(s.tracks.map((t) => t.name), ['Keys', 'Drums']);
   assert.deepEqual(s.tracks[0].notes, [...notes].sort((a, b) => a.t - b.t || a.p - b.p));
   assert.deepEqual(s.tracks[0].cc.cc74, [[0, 10]]);
   assert.deepEqual(s.tracks[0].cc.press, [[1, 50]]);
   assert.equal(s.tracks[1].channel, 9);
+});
+
+// The referee's repro (M20 bug 4): a type 0 file at 120 bpm in 7/8 with a note on each downbeat.
+const sevenEight = () => file(0, 96, [[
+  0, 0xff, 0x51, 3, 0x07, 0xa1, 0x20, // 120 bpm
+  0, 0xff, 0x58, 4, 7, 3, 12, 8, // 7/8
+  ...[0, 1, 2, 3].flatMap((i) => [...vlq(i ? 336 - 48 : 0), 0x90, 60, 100, ...vlq(48), 0x80, 60, 0]),
+  0, 0xff, 0x2f, 0,
+]]);
+
+test('a 7/8 file imports on the grid, every downbeat on a bar line, and round-trips', () => {
+  const s = smfToSong(parseSmf(sevenEight()), 'odd');
+  assert.deepEqual(s.warnings, []);
+  assert.deepEqual(s.tempo, { bpm: 120, beats: 7, unit: 8, ramp: false, points: [], sigs: [] });
+  assert.deepEqual(s.tracks[0].notes.map((n) => n.t), [0, 3.5, 7, 10.5]);
+  const tempo = L.tempoOf({ tempo: s.tempo });
+  const map = L.tempoMap(tempo);
+  for (const n of s.tracks[0].notes) assert.equal(L.barAt(map, n.t).b0, n.t, `beat ${n.t} starts a bar`);
+  assert.deepEqual(s.tracks[0].notes.map((n) => L.barAt(map, n.t).bar), [0, 1, 2, 3]);
+  // Written back: 7/8 (bottom 2^3, 12 clocks a click), then 5/16 and 3/4 from later bars.
+  const more = L.tempoOf({ tempo: { ...s.tempo, sigs: [{ bar: 3, beats: 5, unit: 16 }, { bar: 4, beats: 3 }] } });
+  const bytes = writeSmf({ name: 'Odd', tempo: more, tracks: [{ name: 'Keys', channel: 0, notes: s.tracks[0].notes }] });
+  const back = parseSmf(bytes);
+  assert.deepEqual(back.sigs.map((x) => [x.num, x.den]), [[7, 8], [5, 16], [3, 4]]);
+  assert.deepEqual(back.sigs.map((x) => x.tick / PPQ), [0, 7, 8.25]);
+  const again = smfToSong(back);
+  assert.deepEqual(again.tempo.sigs, [{ bar: 3, beats: 5, unit: 16 }, { bar: 4, beats: 3 }]);
+  assert.equal(again.tempo.unit, 8);
+  assert.deepEqual(again.tracks[0].notes, s.tracks[0].notes);
+  // A bottom the song doesn't keep is brought to the nearest, and says so.
+  const odd = smfToSong({ ...parseSmf(sevenEight()), sigs: [{ tick: 0, num: 7, den: 32 }] });
+  assert.deepEqual(odd.warnings, ['7/32 is kept as 7/16']);
 });
 
 test('an imported part lands on its bars', () => {

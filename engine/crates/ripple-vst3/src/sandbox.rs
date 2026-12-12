@@ -102,7 +102,7 @@ struct Head {
     sounding: AtomicU32,
     /// The child has its plug-in and waits for blocks.
     ready: AtomicU32,
-    /// The transport: playing, beats, then position, offset, anchor frame (u64s) and bpm,
+    /// The transport: playing, beats (the unit in its top 16 bits), then position, offset, anchor frame (u64s) and bpm,
     /// anchor beat, bar_from (f64 bits).
     playing: AtomicU32,
     beats: AtomicU32,
@@ -222,7 +222,8 @@ impl Shared {
     fn set_transport(&self, t: &Transport) {
         let h = self.head();
         h.playing.store(t.playing as u32, Ordering::Relaxed);
-        h.beats.store(t.beats, Ordering::Relaxed);
+        h.beats
+            .store(t.beats & 0xffff | t.unit << 16, Ordering::Relaxed);
         let v = [
             t.position,
             t.offset,
@@ -239,11 +240,13 @@ impl Shared {
     fn transport(&self) -> Transport {
         let h = self.head();
         let v: [u64; 6] = std::array::from_fn(|i| h.t64[i].load(Ordering::Relaxed));
+        let beats = h.beats.load(Ordering::Relaxed);
         Transport {
             playing: h.playing.load(Ordering::Relaxed) != 0,
             position: v[0],
             bpm: f64::from_bits(v[3]),
-            beats: h.beats.load(Ordering::Relaxed),
+            beats: beats & 0xffff,
+            unit: ripple_engine::meter_unit(beats >> 16),
             offset: v[1],
             anchor: (v[2], f64::from_bits(v[4])),
             bar_from: f64::from_bits(v[5]),

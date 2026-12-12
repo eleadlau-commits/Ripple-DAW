@@ -34,6 +34,7 @@ fn retime(bpm: f32) -> Command {
     Command::Retime {
         bpm,
         beats: 4,
+        unit: 4,
         offset: 0,
         map: None,
         keep: true,

@@ -3,7 +3,10 @@
 //! through each block's points, sample-accurately, as hosts expect), adds
 //! 0.1 for every note-on in a block (so tests can hear notes arrive), adds 1 when it is run
 //! offline (so tests can hear the process mode), and keeps the gain as its state. Its controller
-//! maps MIDI CC 7 to the Gain (IMidiMapping). Not shipped.
+//! maps MIDI CC 7 to the Gain (IMidiMapping). A hidden parameter (id 6) makes it a tempo-synced
+//! look-ahead: it then really delays its audio by a sixty-fourth note at the tempo it is played
+//! at, and reports that as its latency without telling the host (as such plug-ins often don't).
+//! Not shipped.
 
 #![allow(non_upper_case_globals)]
 // The VST3 enum types differ between Windows and other systems, so casts that are no-ops here
@@ -63,6 +66,17 @@ const PLUGIN_NAME: &str = "Ripple Test Gain";
 
 struct GainProcessor {
     gain: AtomicU64,
+    /// The tempo-synced delay's history (left, right) and where the next frame goes; made
+    /// before processing starts, so processing never allocates.
+    ring: std::sync::Mutex<(Vec<f32>, Vec<f32>, usize)>,
+}
+
+/// The tempo-synced delay's longest, frames.
+const RING: usize = 1 << 15;
+
+/// The tempo-synced delay at `bpm`: a sixty-fourth note (a sixteenth of a beat) at 48 kHz.
+fn tempo_latency(bpm: f64) -> u32 {
+    (48_000.0 * 60.0 / bpm.clamp(20.0, 999.0) / 16.0).round() as u32
 }
 
 impl Class for GainProcessor {
@@ -75,6 +89,7 @@ impl GainProcessor {
     fn new() -> GainProcessor {
         GainProcessor {
             gain: AtomicU64::new(1.0f64.to_bits()),
+            ring: std::sync::Mutex::new((vec![0.0; RING], vec![0.0; RING], 0)),
         }
     }
 }
@@ -276,7 +291,11 @@ impl IAudioProcessorTrait for GainProcessor {
 
     unsafe fn getLatencySamples(&self) -> u32 {
         // Says it adds a delay (it doesn't), so hosts' delay compensation can be tested; a
-        // hidden parameter (id 1) changes it, as a look-ahead switch would.
+        // hidden parameter (id 1) changes it, as a look-ahead switch would. In its tempo-synced
+        // mode (id 6), the delay it really adds at the last tempo it played at.
+        if TEMPO_SYNC.load(Ordering::Relaxed) {
+            return TEMPO_LATENCY.load(Ordering::Relaxed);
+        }
         LATENCY.load(Ordering::Relaxed)
     }
 
@@ -421,6 +440,28 @@ impl IAudioProcessorTrait for GainProcessor {
         let output_l = slice::from_raw_parts_mut(output_channels[0], num_samples);
         let output_r = slice::from_raw_parts_mut(output_channels[1], num_samples);
 
+        if TEMPO_SYNC.load(Ordering::Relaxed) {
+            // The delay follows the tempo the host says (ProcessContext), from this block on.
+            let ctx = process_data.processContext;
+            if !ctx.is_null()
+                && (*ctx).state & ProcessContext_::StatesAndFlags_::kTempoValid as u32 != 0
+            {
+                TEMPO_LATENCY.store(tempo_latency((*ctx).tempo), Ordering::Relaxed);
+            }
+            let late = (TEMPO_LATENCY.load(Ordering::Relaxed) as usize).min(RING - 1);
+            let mut ring = self.ring.lock().unwrap();
+            let (rl, rr, pos) = &mut *ring;
+            for i in 0..num_samples {
+                rl[*pos] = input_l[i];
+                rr[*pos] = input_r[i];
+                let from = (*pos + RING - late) % RING;
+                let gain = gain_at(i);
+                output_l[i] = gain * rl[from] + dc;
+                output_r[i] = gain * rr[from] + dc;
+                *pos = (*pos + 1) % RING;
+            }
+            return kResultOk;
+        }
         for i in 0..num_samples {
             let gain = gain_at(i);
             output_l[i] = gain * input_l[i] + dc;
@@ -443,6 +484,10 @@ impl IProcessContextRequirementsTrait for GainProcessor {
 
 /// The delay it says it adds, frames.
 static LATENCY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
+/// Its tempo-synced mode (hidden parameter 6), and the delay that mode adds now (120 bpm's
+/// until it has played).
+static TEMPO_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEMPO_LATENCY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1500);
 
 struct GainController {
     gain: Cell<f64>,
@@ -607,6 +652,11 @@ impl IEditControllerTrait for GainController {
                     h.performEdit(0, value);
                     h.endEdit(0);
                 }
+                kResultOk
+            }
+            // Hidden: the tempo-synced look-ahead on (0.5 and up) or off. Says nothing to the host.
+            6 => {
+                TEMPO_SYNC.store(value >= 0.5, Ordering::Relaxed);
                 kResultOk
             }
             // Hidden: its latency, value * 1000 frames; it tells the host to read it again.

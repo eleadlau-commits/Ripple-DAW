@@ -128,11 +128,12 @@ export class View {
 }
 
 export const beatSeconds = (tempo) => 60 / tempo.bpm;
-export const barSeconds = (tempo) => beatSeconds(tempo) * tempo.beats;
+export const barSeconds = (tempo) => beatSeconds(tempo) * L.barQuarters(tempo);
 
-// The grid step to draw at this zoom: beats, or bars, or several bars, never closer than `minPx`.
+// The grid step to draw at this zoom: the meter's beats (eighths in 7/8), or bars, or several
+// bars, never closer than `minPx`.
 export function gridStep(tempo, pps, minPx = 14) {
-  const beat = beatSeconds(tempo);
+  const beat = beatSeconds(tempo) * 4 / L.meterUnit(tempo.unit);
   const bar = barSeconds(tempo);
   if (beat * pps >= minPx) {
     // Zoomed in: halve the beat (down to 1/16 of it) while lines stay comfortably apart.
@@ -147,13 +148,15 @@ export function gridStep(tempo, pps, minPx = 14) {
 
 // The same step under the tempo map, around time t: { beats } (a fraction or a whole beat) or
 // { bars } (how many bars).
+// A beat is the meter's (an eighth in 7/8); `beats` are quarter notes all the same.
 export function gridUnit(tempo, pps, t = tempo.startOffset, minPx = 14) {
   const map = L.tempoMap(tempo);
-  const beat = L.beatLength(map, t);
+  const q = 4 / L.barAt(map, L.beatAt(map, t)).unit;
+  const beat = L.beatLength(map, t) * q;
   if (beat * pps >= minPx) {
     let step = 1;
     while ((step / 2) * beat * pps >= minPx * 2 && step > 1 / 16) step /= 2;
-    return { beats: step };
+    return { beats: step * q };
   }
   const bar = L.barLength(map, t);
   let bars = 1;
@@ -169,13 +172,15 @@ export function gridLines(tempo, t0, t1, pps, minPx = 14) {
   const out = [];
   const b1 = L.beatAt(map, t1);
   if (unit.beats) {
-    let b = Math.floor(L.beatAt(map, Math.max(0, t0)) / unit.beats) * unit.beats;
-    for (; b <= b1 && out.length < 4000; b += unit.beats) {
-      const t = L.timeAt(map, b);
-      if (t < 0) continue;
-      const bar = L.barAt(map, b);
-      const isBar = Math.abs(bar.b0 - b) < 1e-6;
-      out.push({ t, bar: isBar, n: bar.bar + 1 });
+    // Bar by bar, each counted from its first beat (a 7/8 bar starts half a quarter in).
+    const b0 = L.beatAt(map, Math.max(0, t0));
+    let bar = L.barAt(map, b0);
+    const lo = bar.b0 + Math.floor((b0 - bar.b0) / unit.beats + 1e-9) * unit.beats - 1e-9;
+    for (; bar.b0 <= b1 && out.length < 4000; bar = L.barAt(map, bar.b0 + bar.beats + 1e-9)) {
+      for (let b = bar.b0; b < bar.b0 + bar.beats - 1e-9 && b <= b1; b += unit.beats) {
+        const t = L.timeAt(map, b);
+        if (t >= 0 && b >= lo) out.push({ t, bar: b === bar.b0, n: bar.bar + 1 });
+      }
     }
     return out;
   }
@@ -199,7 +204,11 @@ export function snap(t, tempo, pps, minPx = 14) {
   }
   const unit = gridUnit(tempo, pps, t, minPx);
   const b = L.beatAt(map, t);
-  if (unit.beats) return Math.max(0, L.timeAt(map, Math.round(b / unit.beats) * unit.beats));
+  if (unit.beats) {
+    const bar = L.barAt(map, b);
+    const k = Math.round((b - bar.b0) / unit.beats);
+    return Math.max(0, L.timeAt(map, Math.min(bar.b0 + bar.beats, bar.b0 + k * unit.beats)));
+  }
   const { bar } = L.barAt(map, b);
   const lo = Math.floor(bar / unit.bars) * unit.bars;
   const [ta, tb] = [L.timeAt(map, L.barBeatOf(map, lo)), L.timeAt(map, L.barBeatOf(map, lo + unit.bars))];
@@ -212,7 +221,7 @@ export function barBeat(t, tempo) {
   // Half a millisecond's grace: times are kept to the millisecond.
   const b = Math.max(0, L.beatAt(map, t + 5e-4));
   const bar = L.barAt(map, b);
-  return `${bar.bar + 1}.${Math.floor(b - bar.b0) + 1}`;
+  return `${bar.bar + 1}.${Math.floor(((b - bar.b0) * bar.unit) / 4 + 1e-9) + 1}`;
 }
 
 // The tempo lane's scale: the bpm range it shows for these points, a little past their tempos.

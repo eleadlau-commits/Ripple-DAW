@@ -16,11 +16,14 @@
 //                beats, time (ms), feedback, pingPong, tone, mix }: the same devices everywhere. A
 //                return's without `on` or `mix` (all saved before they had them) is on and all
 //                wet; a track's is off, 30% wet.
-//   room.tempo   { bpm, beats, startOffset }                           seconds stay the stored unit
+//   room.tempo   { bpm, beats, unit?, startOffset }                    seconds stay the stored unit
+//                The time signature is beats/unit (7/8: beats 7, unit 8; unit is 1, 2, 4, 8 or
+//                16 and absent for 4, so every song saved before denominators keeps its meter,
+//                its beats being quarter notes). bpm counts quarter notes whatever the unit.
 //                The tempo map, when the song has one (Ableton's tempo automation): ramp? (the
 //                first tempo glides to the first change), points? [{ b, bpm, ramp? }] tempo
 //                changes at beat b (quarter notes from bar one, > 0), each gliding to the next
-//                when ramp; sigs? [{ bar, beats }] time signatures from bar `bar` (counted from
+//                when ramp; sigs? [{ bar, beats, unit? }] time signatures from bar `bar` (counted from
 //                1, >= 2) on. Things on the time scale stay in seconds and are moved to keep
 //                their bars when the map changes.
 //   room.loop    { start, end, on }                                    seconds; the loop brace
@@ -188,13 +191,35 @@ const share = (v, d) => clamp(num(v, d), 0, 1);
 
 export const TRACK_COLORS = ['#46d1e0', '#6f8cff', '#b77dff', '#ff7ac6', '#ff6b6b', '#ffb547', '#f5e663', '#5ee3a1'];
 
+// A time signature's bottom: 1, 2, 4, 8 or 16 (anything else is the nearest of them; none is 4).
+export const METER_UNITS = [1, 2, 4, 8, 16];
+export function meterUnit(u) {
+  const v = num(u, 4);
+  if (!(v > 0)) return 4;
+  return METER_UNITS.reduce((best, x) => (Math.abs(Math.log2(x / v)) < Math.abs(Math.log2(best / v)) ? x : best), 4);
+}
+// A time signature's top: 1 to 32.
+const meterBeats = (b, d = 4) => clamp(Math.round(num(b, d)), 1, 32);
+// Quarter notes in a bar of beats/unit (3.5 for 7/8); `t` is a tempo or a sig ({ beats, unit? }).
+export const barQuarters = (t) => (meterBeats(t?.beats) * 4) / meterUnit(t?.unit);
+// A meter as text: '7/8'; and back from text ('7/8', '7', '7 8'), or null.
+export const meterText = (t) => `${meterBeats(t?.beats)}/${meterUnit(t?.unit)}`;
+export function parseMeter(text) {
+  const m = String(text ?? '').trim().match(/^(\d+)\s*(?:[/\s]\s*(\d+))?$/);
+  if (!m) return null;
+  const beats = Number(m[1]), unit = m[2] == null ? 4 : Number(m[2]);
+  if (!(beats >= 1 && beats <= 32) || !METER_UNITS.includes(unit)) return null;
+  return { beats, unit };
+}
+
 export function tempoOf(room) {
   const t = room?.tempo || {};
   const out = {
     bpm: clamp(num(t.bpm, 120), 20, 999),
-    beats: clamp(Math.round(num(t.beats, 4)), 1, 16),
+    beats: meterBeats(t.beats),
     startOffset: Math.max(0, num(t.startOffset, 0)),
   };
+  if (meterUnit(t.unit) !== 4) out.unit = meterUnit(t.unit);
   // The tempo map (only songs that have one carry these): the first stretch glides to the
   // first change when `ramp`; changes at beats from bar one; time signatures from a bar on.
   if (t.ramp) out.ramp = true;
@@ -206,7 +231,7 @@ export function tempoOf(room) {
     .map((p) => (p.ramp ? p : { b: p.b, bpm: p.bpm }));
   if (points.length) out.points = points;
   const sigs = (Array.isArray(t.sigs) ? t.sigs : [])
-    .map((m) => ({ bar: Math.round(num(m?.bar, 0)), beats: clamp(Math.round(num(m?.beats, 4)), 1, 16) }))
+    .map((m) => (meterUnit(m?.unit) !== 4 ? { bar: Math.round(num(m?.bar, 0)), beats: meterBeats(m?.beats), unit: meterUnit(m?.unit) } : { bar: Math.round(num(m?.bar, 0)), beats: meterBeats(m?.beats) }))
     .filter((m) => m.bar >= 2)
     .sort((a, b) => a.bar - b.bar)
     .filter((m, i, a) => i === a.length - 1 || a[i + 1].bar !== m.bar);
@@ -276,12 +301,15 @@ export function tempoMap(tempo) {
     segs.push({ b: p.b, t, bpm: p.bpm, k });
     if (next) t += rampSeconds(p.bpm, k, next.b - p.b);
   });
-  const sigs = [{ bar: 0, b: 0, beats: tempo.beats }];
+  // Each: from bar `bar` (0 is bar one), starting on beat b: `beats` quarter notes a bar,
+  // being `num` notes of 1/`unit`.
+  const sig = (bar, b, m) => ({ bar, b, beats: barQuarters(m), num: meterBeats(m.beats), unit: meterUnit(m.unit) });
+  const sigs = [sig(0, 0, tempo)];
   for (const m of tempo.sigs || []) {
     const last = sigs[sigs.length - 1];
     const bar = m.bar - 1;
     if (bar <= last.bar) continue;
-    sigs.push({ bar, b: last.b + (bar - last.bar) * last.beats, beats: m.beats });
+    sigs.push(sig(bar, last.b + (bar - last.bar) * last.beats, m));
   }
   const map = { tempo, segs, sigs, steady: segs.length === 1 && sigs.length === 1 };
   if (maps.size > 64) maps.clear();
@@ -324,11 +352,18 @@ export function bpmAt(map, t) {
 }
 // Seconds a beat lasts at time t.
 export const beatLength = (map, t) => 60 / bpmAt(map, t);
-// The bar beat b is in: { bar (0 is bar one), b0 (its first beat), beats }.
+// The bar beat b is in: { bar (0 is bar one), b0 (its first beat), beats (its length in quarter
+// notes), num and unit (its time signature: 7 and 8 for 7/8) }.
 export function barAt(map, b) {
   const m = segAt(map.sigs, 'b', b);
   const n = Math.floor((b - m.b) / m.beats + 1e-9);
-  return { bar: m.bar + n, b0: m.b + n * m.beats, beats: m.beats };
+  return { bar: m.bar + n, b0: m.b + n * m.beats, beats: m.beats, num: m.num, unit: m.unit };
+}
+// The counted beats of the bar beat b is in (one a note of its unit: eighths in 7/8), as beats
+// from bar one: where the bar grid and the metronome put their lines.
+export function barTicks(map, b) {
+  const { b0, num, unit } = barAt(map, b);
+  return Array.from({ length: num }, (_, i) => b0 + (i * 4) / unit);
 }
 // The beat bar `bar` (0 is bar one) starts on.
 export function barBeatOf(map, bar) {
@@ -407,13 +442,19 @@ export function tempoPoints(room) {
   return [{ b: 0, bpm: tempo.bpm, ramp: !!tempo.ramp }, ...(tempo.points || [])].map((p, i) => ({ i, b: p.b, bpm: p.bpm, ramp: !!p.ramp, t: timeAt(map, p.b) }));
 }
 
-// A time signature of `beats` a bar from bar `bar` (counted from 1) on; bar 1 sets the song's.
-export function setTimeSig(world, roomId, bar, beats) {
+// A time signature of `beats`/`unit` (unit 4 when not given) from bar `bar` (counted from 1)
+// on; bar 1 sets the song's. Null beats takes a change off.
+export function setTimeSig(world, roomId, bar, beats, unit = 4) {
   bar = Math.max(1, Math.round(num(bar, 1)));
+  const u = meterUnit(unit);
   return setTempoMap(world, roomId, (t) => {
-    if (bar === 1) return { ...t, beats };
+    if (bar === 1) {
+      const next = { ...t, beats };
+      if (u !== 4) next.unit = u; else delete next.unit;
+      return next;
+    }
     const sigs = (t.sigs || []).filter((m) => m.bar !== bar);
-    if (beats != null) sigs.push({ bar, beats });
+    if (beats != null) sigs.push(u !== 4 ? { bar, beats, unit: u } : { bar, beats });
     return { ...t, sigs };
   });
 }
@@ -4255,7 +4296,8 @@ export function sessionOf(room) {
 function sceneOf(sc) {
   const out = { id: sc.id, name: typeof sc.name === 'string' ? sc.name.slice(0, 60) : '' };
   if (sc.bpm != null && Number.isFinite(Number(sc.bpm))) out.bpm = clamp(Math.round(Number(sc.bpm) * 100) / 100, 20, 999);
-  if (sc.beats != null && Number.isFinite(Number(sc.beats))) out.beats = clamp(Math.round(Number(sc.beats)), 1, 16);
+  if (sc.beats != null && Number.isFinite(Number(sc.beats))) out.beats = meterBeats(sc.beats);
+  if (out.beats != null && meterUnit(sc.unit) !== 4) out.unit = meterUnit(sc.unit);
   if (sc.follow && typeof sc.follow === 'object') out.follow = sceneFollowOf(sc.follow);
   return out;
 }
@@ -4310,14 +4352,16 @@ export function setSessionQuant(world, roomId, quant) {
   return writeSession(world, roomId, (ses) => { ses.quant = quant; return quant; });
 }
 
-// A scene's tempo and meter ({ bpm, beats }; null takes one off): launching it sets the song's.
-export function setSceneTempo(world, roomId, id, { bpm, beats } = {}) {
+// A scene's tempo and meter ({ bpm, beats, unit }; null takes one off): launching it sets the
+// song's.
+export function setSceneTempo(world, roomId, id, { bpm, beats, unit } = {}) {
   return writeSession(world, roomId, (ses) => {
     const i = ses.scenes.findIndex((x) => x.id === id);
     if (i < 0) return null;
     const next = { ...ses.scenes[i] };
     if (bpm !== undefined) { if (bpm == null) delete next.bpm; else next.bpm = bpm; }
-    if (beats !== undefined) { if (beats == null) delete next.beats; else next.beats = beats; }
+    if (beats !== undefined) { if (beats == null) { delete next.beats; delete next.unit; } else next.beats = beats; }
+    if (unit !== undefined && beats !== null) { if (unit == null) delete next.unit; else next.unit = unit; }
     ses.scenes[i] = sceneOf(next);
     return ses.scenes[i];
   });
@@ -4458,7 +4502,7 @@ export function clipToSlot(world, roomId, clipId, lane, sceneId) {
 
 // An empty MIDI clip of one bar, for a slot on an instrument track.
 export function emptyMidiSlot(room, name = 'MIDI') {
-  return slotOf({ kind: 'midi', name, notes: [], loop: tempoOf(room).beats });
+  return slotOf({ kind: 'midi', name, notes: [], loop: barQuarters(tempoOf(room)) });
 }
 
 // A slot's notes, its name, its loop, its gain, its groove ('' none), its clip envelopes, their

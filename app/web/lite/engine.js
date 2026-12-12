@@ -499,7 +499,7 @@ export class EngineLink {
     this.loopRange = end > start ? [start, end] : null;
     this.send({ type: 'loop', start, end });
   }
-  tempo(bpm, beats, offset) { this.send({ type: 'tempo', bpm, beats, offset }); }
+  tempo(bpm, beats, offset, unit = 4) { this.send({ type: 'tempo', bpm, beats, unit, offset }); }
   // The tempo map: points [[beat, bpm, ramp 0|1], ...] (the first on beat 0), meters [[bar
   // (0 is bar one), beats], ...], bar one at `offset` frames; no points takes it off. Sent only
   // when it changes.

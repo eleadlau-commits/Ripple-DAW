@@ -82,9 +82,9 @@ pub mod spectral;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
+pub use dsp::{bar_quarters, meter_unit, Meter, TempoMap, TempoSeg};
 pub use dsp::{bend_value, curve_shape, pan_gains, BEND_RANGE};
 pub use dsp::{nudge_frames, NUDGE_EVERY, NUDGE_JUMP, NUDGE_STEP};
-pub use dsp::{Meter, TempoMap, TempoSeg};
 
 /// Where a track takes its input from: the interface's input channel `channel` (from 0), and
 /// `channel + 1` too when `stereo`.
@@ -657,14 +657,16 @@ pub struct Transport {
     pub position: u64,
     /// The tempo at the block's start.
     pub bpm: f64,
-    /// Beats in the current bar (the time signature's top; the beat is a quarter note).
+    /// The current bar's time signature: `beats` notes of 1/`unit` (the beat counted in
+    /// [`Transport::quarters`] is a quarter note whatever the unit).
     pub beats: u32,
+    pub unit: u32,
     /// The frame where bar one starts.
     pub offset: u64,
     /// A frame and the beat on it (quarter notes from bar one) that the beat at `position` is
     /// counted from at `bpm`: bar one with a steady tempo, the block's start under a tempo map.
     pub anchor: (u64, f64),
-    /// A beat a bar starts on, at or before `position`; bars are `beats` long from there.
+    /// A beat a bar starts on, at or before `position`; bars are `beats`/`unit` long from there.
     pub bar_from: f64,
 }
 
@@ -676,9 +678,18 @@ impl Transport {
             position,
             bpm,
             beats,
+            unit: 4,
             offset,
             anchor: (offset, 0.0),
             bar_from: 0.0,
+        }
+    }
+
+    /// The same, in `beats`/`unit` (7/8: 7 and 8).
+    pub fn with_unit(self, unit: u32) -> Self {
+        Self {
+            unit: dsp::meter_unit(unit),
+            ..self
         }
     }
 
@@ -690,8 +701,8 @@ impl Transport {
 
     /// Where the current bar starts, in quarter notes from bar one.
     pub fn bar_start(&self) -> f64 {
-        let beats = self.beats.max(1) as f64;
-        self.bar_from + ((self.quarters() - self.bar_from) / beats).floor() * beats
+        let bar = dsp::bar_quarters(self.beats, self.unit);
+        self.bar_from + ((self.quarters() - self.bar_from) / bar).floor() * bar
     }
 }
 
@@ -910,11 +921,13 @@ pub enum Command {
     SetRecording(bool),
     /// Playback wraps from `end` back to `start` (frames) while set; `None` turns looping off.
     SetLoop(Option<(u64, u64)>),
-    /// The tempo grid the metronome follows: beats per minute, beats per bar, and where beat
-    /// one of bar one falls (frames).
+    /// The tempo grid the metronome follows: beats (quarter notes) per minute, the time
+    /// signature (`beats`/`unit`: 7 and 8 for 7/8; `unit` 4 for every song before
+    /// denominators), and where beat one of bar one falls (frames).
     SetTempo {
         bpm: f32,
         beats: u32,
+        unit: u32,
         offset: u64,
     },
     /// The tempo as it changes (steps, ramps, time signatures), which then takes the place of
@@ -1053,6 +1066,7 @@ pub enum Command {
     Retime {
         bpm: f32,
         beats: u32,
+        unit: u32,
         offset: u64,
         map: Option<Arc<TempoMap>>,
         keep: bool,
@@ -3194,14 +3208,18 @@ impl Engine {
                 60.0 * SAMPLE_RATE as f64 / self.tempo.beat,
                 self.tempo.beats,
                 self.tempo.offset as u64,
-            ),
+            )
+            .with_unit(self.tempo.unit),
             Some(map) => {
-                let (_, bar_from, beats) = map.bar_at(map.beat_at(from as f64));
+                let beat = map.beat_at(from as f64);
+                let (_, bar_from, _) = map.bar_at(beat);
+                let m = map.meter_of(beat);
                 Transport {
                     playing: rolling,
                     position: from,
                     bpm: map.bpm_at(from as f64),
-                    beats,
+                    beats: m.beats,
+                    unit: m.unit,
                     offset: map.frame_at(0.0).max(0.0) as u64,
                     anchor: (from, map.beat_at(from as f64)),
                     bar_from,
@@ -4239,8 +4257,13 @@ impl Engine {
                 Command::SetLoop(range) => {
                     self.loop_range = range.filter(|(a, b)| b > a);
                 }
-                Command::SetTempo { bpm, beats, offset } => {
-                    self.tempo = dsp::Grid::new(bpm, beats, offset);
+                Command::SetTempo {
+                    bpm,
+                    beats,
+                    unit,
+                    offset,
+                } => {
+                    self.tempo = dsp::Grid::meter(bpm, beats, unit, offset);
                 }
                 Command::SetTempoMap(map) => {
                     if let Some(old) = std::mem::replace(&mut self.tempo_map, map) {
@@ -4709,12 +4732,13 @@ impl Engine {
                 Command::Retime {
                     bpm,
                     beats,
+                    unit,
                     offset,
                     map,
                     keep,
                     at,
                 } => {
-                    let grid = dsp::Grid::new(bpm, beats, offset);
+                    let grid = dsp::Grid::meter(bpm, beats, unit, offset);
                     match at {
                         None => self.retime(grid, map, keep),
                         Some(at) => {
@@ -5888,6 +5912,10 @@ fn render_track(
     // What it holds back for delay compensation still comes out after its sound stops.
     let flushing = !any && holding;
     if !(any || flushing) {
+        // Silence goes by unwritten: what its delays hold from before is no longer what came
+        // just before, so a delay that grows (a plug-in's latency changing) must not read it.
+        track.pdc.forget();
+        track.send_delay.forget();
         return Pending {
             run: true,
             sound: false,

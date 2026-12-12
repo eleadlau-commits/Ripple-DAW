@@ -272,7 +272,7 @@ export class Timeline {
     for (const m of map.sigs) {
       const x = m.bar === 0 ? Math.max(4, v.x(L.timeAt(map, 0)) + 4) : v.x(L.timeAt(map, m.b)) + 4;
       if (x > v.width) continue;
-      g.fillText(`${m.beats}/4`, x, RULER_H + TEMPO_H - 14);
+      g.fillText(`${m.num}/${m.unit}`, x, RULER_H + TEMPO_H - 14);
     }
     g.restore();
   }

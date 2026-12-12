@@ -97,7 +97,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'record': w.rl_recording(m.on ? 1 : 0); break;
       case 'offset': w.rl_record_offset(m.frames); break;
       case 'loop': w.rl_loop(m.start, m.end); break;
-      case 'tempo': w.rl_tempo(m.bpm, m.beats, m.offset); break;
+      case 'tempo': w.rl_tempo(m.bpm, m.beats, m.unit || 4, m.offset); break;
       case 'tempomap': setTempoMap(w, m.points, m.meters, m.offset); break;
       // The tempo kept on the beat: the engine moves the playhead, so it counts as a seek.
       case 'timing': retime(w, m); if (m.seq != null) this.seq = m.seq; break;

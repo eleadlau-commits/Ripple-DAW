@@ -17,7 +17,7 @@ test('a steady tempo map is the old arithmetic', () => {
   assert.equal(L.timeAt(m, 8), 5);
   assert.equal(L.beatAt(m, 3), 4);
   assert.equal(L.beatAt(m, 0), -2, 'before bar one');
-  assert.deepEqual(L.barAt(m, 9), { bar: 2, b0: 8, beats: 4 });
+  assert.deepEqual(L.barAt(m, 9), { bar: 2, b0: 8, beats: 4, num: 4, unit: 4 });
   assert.equal(L.barLength(m, 3), 2);
 });
 
@@ -41,10 +41,66 @@ test('beats and seconds round-trip through steps and ramps', () => {
 
 test('time signatures change at bars', () => {
   const m = L.tempoMap(L.tempoOf({ tempo: { bpm: 120, beats: 4, sigs: [{ bar: 3, beats: 3 }, { bar: 5, beats: 7 }] } }));
-  assert.deepEqual(L.barAt(m, 8), { bar: 2, b0: 8, beats: 3 });
-  assert.deepEqual(L.barAt(m, 13.5), { bar: 3, b0: 11, beats: 3 });
-  assert.deepEqual(L.barAt(m, 14), { bar: 4, b0: 14, beats: 7 });
+  assert.deepEqual(L.barAt(m, 8), { bar: 2, b0: 8, beats: 3, num: 3, unit: 4 });
+  assert.deepEqual(L.barAt(m, 13.5), { bar: 3, b0: 11, beats: 3, num: 3, unit: 4 });
+  assert.deepEqual(L.barAt(m, 14), { bar: 4, b0: 14, beats: 7, num: 7, unit: 4 });
   assert.equal(L.barBeatOf(m, 5), 21);
+});
+
+test('eighth-note meters: 7/8 bars are three and a half quarters, and old songs keep theirs', () => {
+  // A song saved before denominators: its beats are quarters, and nothing new is written.
+  const old = L.tempoOf({ tempo: { bpm: 120, beats: 3, startOffset: 0, sigs: [{ bar: 2, beats: 5 }] } });
+  assert.deepEqual(old, { bpm: 120, beats: 3, startOffset: 0, sigs: [{ bar: 2, beats: 5 }] });
+  assert.equal(L.barQuarters(old), 3);
+  // 7/8 from bar one, 6/8 from bar 3, 4/4 from bar 4 (unit 4 is not written).
+  const t = L.tempoOf({ tempo: { bpm: 120, beats: 7, unit: 8, sigs: [{ bar: 3, beats: 6, unit: 8 }, { bar: 4, beats: 4, unit: 4 }] } });
+  assert.deepEqual(t.sigs, [{ bar: 3, beats: 6, unit: 8 }, { bar: 4, beats: 4 }]);
+  assert.equal(t.unit, 8);
+  const m = L.tempoMap(t);
+  assert.ok(!m.steady);
+  assert.deepEqual(L.barAt(m, 3.6), { bar: 1, b0: 3.5, beats: 3.5, num: 7, unit: 8 });
+  assert.equal(L.barBeatOf(m, 2), 7);
+  assert.deepEqual(L.barAt(m, 9.9), { bar: 2, b0: 7, beats: 3, num: 6, unit: 8 });
+  assert.equal(L.barBeatOf(m, 3), 10);
+  assert.deepEqual(L.barTicks(m, 0), [0, 0.5, 1, 1.5, 2, 2.5, 3]);
+  assert.deepEqual(L.barTicks(m, 10), [10, 11, 12, 13]);
+  assert.equal(L.barLength(m, 0), 1.75, '3.5 quarters at 120');
+  // Steady 7/8 alone is a steady map (the engine's grid carries the unit).
+  assert.ok(L.tempoMap(L.tempoOf({ tempo: { bpm: 120, beats: 7, unit: 8 } })).steady);
+  // Text both ways; units round to 1, 2, 4, 8 or 16.
+  assert.equal(L.meterText(t), '7/8');
+  assert.equal(L.meterText(old), '3/4');
+  assert.deepEqual(L.parseMeter('7/8'), { beats: 7, unit: 8 });
+  assert.deepEqual(L.parseMeter(' 5 '), { beats: 5, unit: 4 });
+  assert.equal(L.parseMeter('7/6'), null);
+  assert.equal(L.parseMeter('0/4'), null);
+  assert.equal(L.meterUnit(6), 8);
+  assert.equal(L.meterUnit(undefined), 4);
+});
+
+test('setTimeSig writes a unit, keeps the bars of what follows the tempo, and undoes to old songs', () => {
+  const { w, room } = song();
+  L.setTempo(w, room.id, { bpm: 120 });
+  const mc = L.addMidiClip(w, room.id, { lane: 1, at: 4, len: 1, notes: [{ p: 60, t: 0, d: 1, v: 100 }] });
+  L.setTimeSig(w, room.id, 2, 7, 8);
+  assert.deepEqual(L.tempoOf(room).sigs, [{ bar: 2, beats: 7, unit: 8 }]);
+  // A time signature doesn't move the beats: the clip on beat 8 stays at 4 s.
+  assert.equal(L.midiClipsOf(w, room.id).find((c) => c.id === mc.id).at, 4);
+  const m = L.tempoMapOf(room);
+  assert.equal(L.barBeatOf(m, 2), 7.5, 'bar 3 starts after 4 + 3.5 quarters');
+  L.setTimeSig(w, room.id, 1, 5, 16);
+  assert.equal(L.tempoOf(room).unit, 16);
+  assert.equal(L.barBeatOf(L.tempoMapOf(room), 1), 1.25);
+  L.setTimeSig(w, room.id, 1, 4);
+  assert.equal(L.tempoOf(room).unit, undefined, 'back to quarters: no unit saved');
+  L.removeTimeSig(w, room.id, 2);
+  assert.equal(L.tempoOf(room).sigs, undefined);
+  // A scene's meter carries its unit; an old scene's beats stay quarters.
+  const sc = L.sessionOf(room).scenes[0];
+  L.setSceneTempo(w, room.id, sc.id, { beats: 7, unit: 8 });
+  assert.deepEqual([L.sessionOf(room).scenes[0].beats, L.sessionOf(room).scenes[0].unit], [7, 8]);
+  L.setSceneTempo(w, room.id, sc.id, { beats: null });
+  assert.equal(L.sessionOf(room).scenes[0].unit, undefined);
 });
 
 test('tempo points: add, move, ramp, remove, and everything keeps its bars', () => {

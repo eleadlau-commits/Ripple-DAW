@@ -70,7 +70,7 @@ export function warpMarks(c, hits, frames) {
 // The song's tempo as the engine takes it all at once (engine.js timing).
 export function timingMessage(tempo) {
   const tm = tempoMapMessage(tempo);
-  return { bpm: tempo.bpm, beats: tempo.beats, offset: tm.offset, points: tm.points, meters: tm.meters };
+  return { bpm: tempo.bpm, beats: tempo.beats, unit: L.meterUnit(tempo.unit), offset: tm.offset, points: tm.points, meters: tm.meters };
 }
 
 // What the engine plays for each audio clip: its place, trim and fades with its crossfades
@@ -146,7 +146,7 @@ export function tempoMapMessage(tempo) {
   const offset = Math.round(tempo.startOffset * RATE);
   if (map.steady) return { points: [], meters: [], offset };
   const points = [[0, tempo.bpm, tempo.ramp ? 1 : 0], ...(tempo.points || []).map((p) => [p.b, p.bpm, p.ramp ? 1 : 0])];
-  return { points, meters: map.sigs.map((m) => [m.bar, m.beats]), offset };
+  return { points, meters: map.sigs.map((m) => [m.bar, m.num, m.unit]), offset };
 }
 
 // A frozen track's recording as a clip the engine plays (song.playedAudioClips): warped by
@@ -895,7 +895,7 @@ export class Song {
   sendTiming(tempo) {
     const m = timingMessage(tempo);
     if (!this.engine.timing) {
-      this.engine.tempo(m.bpm, m.beats, m.offset);
+      this.engine.tempo(m.bpm, m.beats, m.offset, m.unit);
       this.engine.tempoMap?.(m.points, m.meters, m.offset);
       return;
     }
@@ -934,7 +934,7 @@ export class Song {
       names.set(c.media, c.name);
     }
     const t = this.tempo();
-    const m = { tracks: araTracks(tracks, clips, lanes, samples, names), bpm: t.bpm, beats: t.beats };
+    const m = { tracks: araTracks(tracks, clips, lanes, samples, names), bpm: t.bpm, beats: t.beats, unit: L.meterUnit(t.unit) };
     const key = JSON.stringify(m);
     if (key !== this.araKey) {
       this.araKey = key;
@@ -1468,7 +1468,7 @@ export class Song {
     };
     return {
       tracks, samples, clips, midi, automation, samplers, pads, wavetables, zones, instruments, irs, master: master.gain, crossfader: master.crossfader, masterFx, returns,
-      tempo: { bpm: tempo.bpm, beats: tempo.beats, offset: Math.round(tempo.startOffset * RATE) },
+      tempo: { bpm: tempo.bpm, beats: tempo.beats, unit: L.meterUnit(tempo.unit), offset: Math.round(tempo.startOffset * RATE) },
       tempoMap: tempoMapMessage(tempo),
       start: Math.round(start * RATE), end: Math.round(end * RATE),
     };

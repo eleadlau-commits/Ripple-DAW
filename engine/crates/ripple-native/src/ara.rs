@@ -135,7 +135,7 @@ impl AraDocs {
 pub fn models(
     tracks: &[AraTrack],
     bpm: f64,
-    beats: u32,
+    (beats, unit): (u32, u32),
     factory_of: impl Fn(usize, i32) -> Option<String>,
     sample_of: impl Fn(i64) -> Option<Arc<Sample>>,
 ) -> HashMap<String, Model> {
@@ -147,6 +147,7 @@ pub fn models(
         let m = out.entry(f).or_insert_with(|| Model {
             bpm,
             beats,
+            unit,
             ..Model::default()
         });
         m.tracks.push(TrackModel {
@@ -278,7 +279,7 @@ mod tests {
         let m = models(
             &tracks,
             100.0,
-            3,
+            (3, 4),
             |t, _| match t {
                 0 | 1 => Some(format!("f{t}")),
                 _ => None, // no ARA plug-in loaded there

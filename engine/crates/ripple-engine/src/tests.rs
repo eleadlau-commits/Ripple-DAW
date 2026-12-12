@@ -459,16 +459,22 @@ fn an_input_channel_the_interface_lacks_is_silent() {
 
 #[test]
 fn grid_finds_beats_and_downbeats() {
+    use dsp::Beats;
     let g = dsp::Grid::new(120.0, 4, 0); // 24000 frames a beat
-    assert_eq!(g.next_beat(0), (0, 0));
-    assert_eq!(g.next_beat(1), (24_000, 1));
-    assert_eq!(g.next_beat(24_000), (24_000, 1));
-    assert!(g.is_downbeat(0) && g.is_downbeat(4) && g.is_downbeat(-4));
-    assert!(!g.is_downbeat(1));
+    assert_eq!(g.next_tick(0), (0, 0));
+    assert_eq!(g.next_tick(1), (24_000, 1));
+    assert_eq!(g.next_tick(24_000), (24_000, 1));
+    assert_eq!(g.next_click(0), (0, true));
+    assert_eq!(g.next_click(1), (24_000, false));
+    assert_eq!(g.next_click(72_001), (96_000, true));
     // An offset puts beat one later; beats before it count back from -1.
     let g = dsp::Grid::new(120.0, 4, 1000);
-    assert_eq!(g.next_beat(0), (1000, 0));
-    assert_eq!(g.next_beat(1001), (25_000, 1));
+    assert_eq!(g.next_tick(0), (1000, 0));
+    assert_eq!(g.next_tick(1001), (25_000, 1));
+    // 6/8: a click each eighth, accented every six.
+    let g = dsp::Grid::meter(120.0, 6, 8, 0);
+    assert_eq!(g.next_click(1), (12_000, false));
+    assert_eq!(g.next_click(60_001), (72_000, true));
 }
 
 #[test]
@@ -529,6 +535,7 @@ fn metronome_clicks_on_beats_louder_on_the_bar() {
     c.send(Command::SetTempo {
         bpm: 960.0,
         beats: 4,
+        unit: 4,
         offset: 0,
     })
     .unwrap();
@@ -593,12 +600,13 @@ fn transport_under_a_tempo_map() {
     let at = 1000 + 8 * 24_000 + 48_000 + 12_000; // a beat and a quarter past beat 8
     let beat = map.beat_at(at as f64);
     assert!((beat - 9.25).abs() < 1e-9);
-    let (_, bar_from, beats) = map.bar_at(beat);
+    let (_, bar_from, _) = map.bar_at(beat);
     let t = Transport {
         playing: true,
         position: at,
         bpm: map.bpm_at(at as f64),
-        beats,
+        beats: map.meter_of(beat).beats,
+        unit: 4,
         offset: 1000,
         anchor: (at, beat),
         bar_from,
@@ -634,6 +642,7 @@ fn count_in_clicks_first_then_rolls() {
     c.send(Command::SetTempo {
         bpm: 960.0,
         beats: 4,
+        unit: 4,
         offset: 0,
     })
     .unwrap();
@@ -764,6 +773,7 @@ fn the_delay_echoes_on_the_tempo() {
     c.send(Command::SetTempo {
         bpm: 120.0,
         beats: 4,
+        unit: 4,
         offset: 0,
     })
     .unwrap();
@@ -3354,6 +3364,7 @@ fn an_old_song_still_hears_reverb_on_a_and_delay_on_b() {
     c.send(Command::SetTempo {
         bpm: 120.0,
         beats: 4,
+        unit: 4,
         offset: 0,
     })
     .unwrap();
@@ -3406,6 +3417,7 @@ fn a_returns_delay_has_dry_wet_and_its_automation_like_a_tracks() {
             Command::SetTempo {
                 bpm: 120.0,
                 beats: 4,
+                unit: 4,
                 offset: 0,
             },
             Command::Play,
@@ -3633,6 +3645,42 @@ fn a_latency_change_is_compensated_again() {
     let (l, _) = run(&mut e, 1024);
     assert_eq!(c.status().latency(), 400);
     assert_eq!(hits(&l), [500]);
+}
+
+#[test]
+fn a_latency_change_between_sounds_hears_no_old_sound_again() {
+    // Mid-play, while every track is silent, a plug-in's latency grows (a tempo-synced
+    // look-ahead after a tempo change): the next click is heard once, aligned, and nothing from
+    // before the silence comes back out of the longer delay.
+    let (mut e, mut c) = new(pdc_config());
+    let frames = Arc::new(std::sync::atomic::AtomicU32::new(50));
+    let mut d = dsp::Delay::new(4096);
+    d.set(50);
+    c.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(Box::new(Shifty {
+            d,
+            frames: frames.clone(),
+        })),
+    })
+    .unwrap();
+    click_on(&mut c, 0, 1, 100);
+    click_on(&mut c, 1, 2, 100);
+    click_on(&mut c, 0, 3, 3000);
+    click_on(&mut c, 1, 4, 3000);
+    c.send(Command::Play).unwrap();
+    let mut l = Vec::new();
+    for _ in 0..24 {
+        l.extend(run(&mut e, 64).0);
+    }
+    frames.store(1200, Ordering::Relaxed);
+    c.send(Command::LatencyChanged).unwrap();
+    for _ in 0..48 {
+        l.extend(run(&mut e, 64).0);
+    }
+    assert_eq!(c.status().latency(), 1200);
+    assert_eq!(hits(&l), [150, 4200]);
 }
 
 #[test]
@@ -3920,6 +3968,7 @@ fn metronome_with_latency(frames: u32) -> Vec<usize> {
     c.send(Command::SetTempo {
         bpm: 960.0,
         beats: 4,
+        unit: 4,
         offset: 0,
     })
     .unwrap();
