@@ -186,6 +186,10 @@ pub struct KindInfo {
     /// A registered instrument's parameters' holder ([`KindInfo::instrument_params`]): that
     /// instrument's code.
     pub params_for: Option<u8>,
+    /// A registered instrument's parameters' holder: buffers its instrument needs that follow
+    /// its settings (a Patch Instrument's loaded patch; [`instrument_memory`]). The holder
+    /// itself never gets them.
+    pub instrument_memory: Option<Memory>,
 }
 
 /// A kind's bench row: what it is doing, and how to make its numbers.
@@ -219,6 +223,7 @@ impl KindInfo {
             memory: None,
             bench: None,
             params_for: None,
+            instrument_memory: None,
         }
     }
 
@@ -237,6 +242,15 @@ impl KindInfo {
         Self {
             params_for: Some(instrument),
             ..Self::new(code, name, floats, Role::Params, |_| Box::new(Passthrough))
+        }
+    }
+
+    /// A holder whose instrument takes buffers that follow its settings
+    /// ([`crate::instrument::Instrument::give`], sent by the controller ahead of its settings).
+    pub const fn instrument_memory(self, memory: Memory) -> Self {
+        Self {
+            instrument_memory: Some(memory),
+            ..self
         }
     }
 
@@ -346,6 +360,23 @@ pub fn memory_key(code: u16, v: &[f32]) -> Option<u64> {
 /// The buffers a device of kind `code` needs for these numbers (made here: allocates).
 pub fn memory(code: u16, v: &[f32]) -> Option<Box<dyn std::any::Any + Send>> {
     (kind(code)?.memory?.make)(v)
+}
+
+/// When registered instrument `code`'s settings need new buffers: its parameters' holder's
+/// [`Memory::key`] ([`KindInfo::instrument_memory`]).
+pub fn instrument_memory_key(code: u8, v: &[f32]) -> Option<u64> {
+    (kinds()
+        .find(|k| k.params_for == Some(code))?
+        .instrument_memory?
+        .key)(v)
+}
+
+/// The buffers registered instrument `code` needs for these settings (made here: allocates).
+pub fn instrument_memory(code: u8, v: &[f32]) -> Option<Box<dyn std::any::Any + Send>> {
+    (kinds()
+        .find(|k| k.params_for == Some(code))?
+        .instrument_memory?
+        .make)(v)
 }
 
 /// A device of `code`'s kind with these settings, on or bypassed, made on the control side

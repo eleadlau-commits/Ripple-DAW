@@ -157,6 +157,46 @@ fn a_track_can_record_a_return_a_block_late_and_in_place() {
 }
 
 #[test]
+fn a_track_heard_only_through_its_sends_feeds_its_return_and_nothing_else() {
+    // Track 0 sends fully to return A (no devices on it): with its output, the master hears
+    // it twice; sends only (a frozen group's track, M21 referee bug 1), once, through the
+    // return; with no send, not at all.
+    let master = |sends_only: bool, amount: f32| {
+        let (mut e, mut c) = small();
+        clip_on(&mut c, 0, 0.5);
+        c.send(Command::SetTrackSend {
+            track: 0,
+            send: 0,
+            amount,
+        })
+        .unwrap();
+        c.send(Command::SetTrackChain {
+            track: RETURN_LANE,
+            chain: devices::Chain::new(&[]).unwrap(),
+        })
+        .unwrap();
+        c.send(Command::SetTrackSendsOnly {
+            track: 0,
+            on: sends_only,
+        })
+        .unwrap();
+        c.send(Command::Play).unwrap();
+        let (l, _) = run(&mut e, 1024);
+        assert_eq!(c.status().refused(), 0);
+        l[600]
+    };
+    let g = pan_gains(1.0, 0.0)[0];
+    let both = master(false, 1.0);
+    let only = master(true, 1.0);
+    assert!(approx(only, 0.5 * g * g), "through the return only: {only}");
+    assert!(
+        approx(both, only + 0.5 * g),
+        "its output and the return: {both}"
+    );
+    assert_eq!(master(true, 0.0), 0.0, "no send: silent");
+}
+
+#[test]
 fn audio_and_midi_routes_that_loop_are_refused() {
     let (mut e, mut c) = small();
     audio_from(&mut c, 1, Some((0, Tap::PostMixer)));

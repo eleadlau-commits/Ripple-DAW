@@ -62,6 +62,9 @@ registry! {
         fet_comp,
         opto_comp,
         bus_comp,
+        pd_effect,
+        pd_midi,
+        pd_instrument,
     ],
 }
 

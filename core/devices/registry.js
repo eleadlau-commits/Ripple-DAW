@@ -6,8 +6,10 @@
 // A leaf module: it imports nothing, so a device module can import it (and core/lite.js
 // import the devices) without a cycle.
 
-// key -> { code, name, role, settings(x, wet), layout, params?, floats?(x, ctx, v) }: what
-// core/lite.js DEVICE_KINDS always held (core/lite.js re-exports this same object).
+// key -> { code, name, role, settings(x, wet), layout, params?, floats?(x, ctx, v),
+// paramName?(device, field) }: what core/lite.js DEVICE_KINDS always held (core/lite.js
+// re-exports this same object). paramName names a parameter after what the device holds (a
+// patch device's parameters are its patch's), or null for the kind's own name.
 export const DEVICE_KINDS = {};
 // key -> the module's whole entry: { key, kind, card?(kit), presets?: [[name, settings]],
 // check?: { card, heard } } (docs/devices.md).
@@ -50,14 +52,16 @@ function addKind(key, kind) {
 //     device?        { code, layout, params }: its parameters' holder (ripple_engine::chain::
 //                    KindInfo::instrument_params: the settings' numbers in from_floats order as
 //                    `layout`, what automation, macros, clip envelopes and knob surfaces move
-//                    as `params`); the device kind is registered from it
+//                    as `params`; paramName? and floats? as a device kind's); the device kind
+//                    is registered from it
 //     order          its place in the instrument picker and the browser
 //     short?         the picker's label when it differs from `name`
 //     tags?          the browser's search words
 //     card?(kit)     its card maker, as a device module's (devices.js cardKit): (t) => element,
 //                    t the track (or a proxy of it for an instrument in a rack's chain)
 //     presets?       [[name, settings over the defaults]]: the browser and Preset > Load
-//     check?         { heard: settings that make it sound for check-lite } }
+//     check?         { heard: settings that make it sound for check-lite }
+//     desktop?       true when it plays only in the desktop app (silent in the browser) }
 export const INSTRUMENTS = {};
 
 // Registers one instrument; returns it. Its key and its engine code must be new.
@@ -74,6 +78,8 @@ export function registerInstrument(m) {
     code: m.device.code ?? null, name: m.name, role: 'instrument',
     settings: (x) => ({ on: x?.on !== false, ...m.of(x) }),
     layout: m.device.layout || [], ...(m.device.params ? { params: m.device.params } : {}),
+    ...(m.device.paramName ? { paramName: m.device.paramName } : {}),
+    ...(m.device.floats ? { floats: m.device.floats } : {}),
   });
   return entry;
 }

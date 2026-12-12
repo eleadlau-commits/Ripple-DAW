@@ -402,3 +402,65 @@ export const FACTORY_KIT = makePreset('drums', 'Ripple Kit', {
     return k ? { media: mediaId(k[1]), name: SOUND_NAMES[k[1]], choke: k[2] || 0, oneShot: true } : null;
   }),
 });
+
+// ---- Character tags (the browser's tag filters, tags.js TAG_GROUPS) ----
+
+// What a built-in preset sounds like, from its name and a few of its settings: a sound type
+// for an instrument's preset (bass, pad, lead, keys, pluck, a drum) and character words for
+// any (warm, bright, dark, ...). Plain words from the filters' groups; [] when nothing fits.
+const NAME_WORDS = [
+  [/\b(sub|bass|808|boom|growl)\b/i, ['bass']],
+  [/\b(pad|choir|drone|cloud|strings?|texture|wash)\b/i, ['pad']],
+  [/\b(lead|solo|scream)/i, ['lead']],
+  [/\bpluck|\bharp|\bpizz/i, ['pluck', 'short']],
+  [/\b(keys|piano|tines|organ|felt|rhodes|clav)/i, ['keys']],
+  [/\b(bell|marimba|mallet|vibe|glock|metal|steel|ring)/i, ['metallic']],
+  [/\bkick\b/i, ['kick']], [/\b(snare|clap|rim)\b/i, ['snare']], [/\b(hat|hihat|cymbal|crash|ride)\b/i, ['hat']],
+  [/\b(tom|conga|bongo|cowbell|perc|shaker|wood|block)\b/i, ['perc']], [/\bkit\b/i, ['drums']],
+  [/\b(warm|tube|tape|analog|vintage|dusty|old|felt)\b/i, ['warm']],
+  [/\b(bright|air|sparkle|shimmer|glass|crisp)\b/i, ['bright']],
+  [/\b(dark|deep|low|muffled|dub)\b/i, ['dark']],
+  [/\b(soft|gentle|smooth|whisper)\b/i, ['soft']],
+  [/\b(hard|punch|punchy|heavy|stab|brass)\b/i, ['hard']],
+  [/\b(wide|super|unison|ping-pong|stereo|hall|cathedral)\b/i, ['wide']],
+  [/\b(clean)\b/i, ['clean']],
+  [/\b(grit|crush|crushed|fuzz|distortion|drive|overdrive|crunch|dirty|erosion|growl|fold|bark|hiss|noise|glitch|fizz)\b/i, ['dirty']],
+  [/\b(morph|sweep|evolving|frozen|freeze|drone|cloud|smear|shimmer)\b/i, ['evolving']],
+  [/\b(slap|gated|room|short|stutter|stab)\b/i, ['short']],
+  [/\b(hall|cathedral|long|drone|frozen|sustain)\b/i, ['long']],
+  [/\b(fx|riser|sweep|noise sweep|glitch)\b/i, ['fx']],
+];
+const firstNumber = (x, keys) => {
+  for (const k of keys) {
+    const v = k.split('.').reduce((o, p) => (o == null ? undefined : o[p]), x);
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+  }
+  return null;
+};
+export function presetCharacter(p) {
+  const tags = new Set();
+  for (const [re, add] of NAME_WORDS) if (re.test(p?.name || '')) for (const t of add) tags.add(t);
+  const s = p?.settings || {};
+  const instrument = INSTRUMENTS.includes(p?.kind) || RACK_PRESETS.includes(p?.kind);
+  if (instrument) {
+    // Slow to start: a pad's; a long release: long; a cutoff low or high: dark or bright.
+    const attack = firstNumber(s, ['amp.attack', 'env.0.attack', 'ops.0.amp.attack']);
+    const release = firstNumber(s, ['amp.release', 'env.0.release', 'ops.0.amp.release']);
+    const sustain = firstNumber(s, ['amp.sustain', 'env.0.sustain']);
+    const cutoff = firstNumber(s, ['cutoff', 'filter.0.cutoff']);
+    const unison = firstNumber(s, ['osc.0.unison']);
+    if (attack != null && attack >= 300) { tags.add('evolving'); tags.add('soft'); if (![...tags].some((t) => ['bass', 'lead', 'keys', 'pluck'].includes(t))) tags.add('pad'); }
+    if (release != null && release >= 1500) tags.add('long');
+    if (sustain === 0 && attack != null && attack < 5) tags.add('short');
+    if (cutoff != null && cutoff <= 600 && !tags.has('bright')) tags.add('dark');
+    if (cutoff != null && cutoff >= 3000 && !tags.has('dark')) tags.add('bright');
+    if (unison != null && unison >= 4) tags.add('wide');
+    if (p.kind === 'drums' || p.kind === 'drumRack') tags.add('drums');
+  } else {
+    // An effect has no type, only characters.
+    for (const t of ['bass', 'pad', 'lead', 'keys', 'pluck', 'kick', 'snare', 'hat', 'perc', 'drums']) tags.delete(t);
+    const mix = firstNumber(s, ['mix']);
+    if (mix != null && mix <= 0.3 && !tags.has('dirty')) tags.add('clean');
+  }
+  return [...tags].sort();
+}

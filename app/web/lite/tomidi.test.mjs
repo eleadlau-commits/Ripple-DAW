@@ -90,3 +90,31 @@ test('a band too quiet against the loudest finds nothing, on each band', () => {
   assert.equal(sn.filter((n) => n.p === SNARE).length, 4);
   assert.deepEqual(drumsToNotes(new Float32Array(RATE)), []);
 });
+
+// The demo song's Kick (core/samples/demo.briktion: 11.025 kHz 16-bit WAV), at 48 kHz.
+async function demoKick() {
+  const fs = await import('node:fs');
+  const { resample } = await import('./spectral.js');
+  const song = JSON.parse(fs.readFileSync(new URL('../../../core/samples/demo.briktion', import.meta.url), 'utf8'));
+  const b = Buffer.from(song.files['m-kick'].data, 'base64');
+  assert.equal(b.toString('ascii', 0, 4), 'RIFF');
+  const rate = b.readUInt32LE(24), n = b.readUInt32LE(40) / 2;
+  const x = new Float32Array(n);
+  for (let i = 0; i < n; i++) x[i] = b.readInt16LE(44 + 2 * i) / 32768;
+  return resample(x, rate, RATE);
+}
+
+test("the demo's Kick comes back as kicks only (M21 referee bug 2: 8 kicks and 7 snares)", async () => {
+  const got = drumsToNotes(await demoKick());
+  assert.deepEqual([...new Set(got.map((n) => n.p))], [KICK]);
+  assert.equal(got.length, 8);
+});
+
+test('a snare on the same step as a louder kick is still found above the kick\'s leakage', () => {
+  const got = drumsToNotes(loop({ kick: [0, 4, 8, 12, 16, 22], snare: [4, 12, 20, 28] }, { kick: 1, snare: 0.7, hatClosed: 0 }));
+  const sn = got.filter((n) => n.p === SNARE).map((n) => n.t);
+  const want = [4, 12, 20, 28].map((s) => 0.1 + s * 0.125);
+  assert.ok(want.every((t) => sn.some((h) => Math.abs(h - t) < 0.02)), `snares: ${sn.map((t) => t.toFixed(3))}`);
+  assert.equal(sn.length, 4, 'no snares on the kicks alone');
+  assert.equal(got.filter((n) => n.p === KICK).length, 6);
+});

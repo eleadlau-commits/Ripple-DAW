@@ -801,6 +801,12 @@ pub enum Msg {
         track: usize,
         on: bool,
     },
+    /// A track heard only through its sends (a frozen group's track that sends to returns).
+    #[serde(rename = "sendsOnly")]
+    SendsOnly {
+        track: usize,
+        on: bool,
+    },
     /// A track switched on or off (deactivated: no sound, no cost).
     Active {
         track: usize,
@@ -984,6 +990,12 @@ pub enum Msg {
         code: u8,
         sample: i64,
     },
+    /// A patch device's Pure Data patch (its text): kept by its number, which the device's
+    /// numbers name (`ripple_pd::register`), so a device made later loads it. Sent ahead of the
+    /// devices and instruments that name it.
+    Pdpatch {
+        text: String,
+    },
     /// A Hybrid Reverb's own impulse response: the sample `sample` to the device in `slot`.
     Deviceir {
         track: usize,
@@ -1022,6 +1034,9 @@ pub enum Msg {
         track: usize,
         pitch: u8,
         velocity: f32,
+        /// Its MPE channel plus one (0: none): two fingers on one pitch are two notes.
+        #[serde(default)]
+        channel: u8,
     },
     /// A controller moved live: kind 0 a CC (`number`), 1 pitch bend, 2 channel pressure;
     /// `value` in the kind's range (0..1, a bend's -1..1).
@@ -1031,6 +1046,9 @@ pub enum Msg {
         #[serde(default)]
         number: u8,
         value: f32,
+        /// A note's own expression's MPE channel plus one (0: none).
+        #[serde(default)]
+        channel: u8,
     },
     /// The messages the page maps to its controls: native MIDI doesn't play them. `maps` says
     /// each one's kind, channel and device ([`midi::MapEntry`]); without it, `ccs` and `notes`
@@ -1579,6 +1597,7 @@ impl Backend {
             Msg::Gain { track, gain } => self.send(Command::SetTrackGain { track, gain }),
             Msg::Pan { track, pan } => self.send(Command::SetTrackPan { track, pan }),
             Msg::Mute { track, on } => self.send(Command::SetTrackMute { track, mute: on }),
+            Msg::SendsOnly { track, on } => self.send(Command::SetTrackSendsOnly { track, on }),
             Msg::Active { track, on } => self.send(Command::SetTrackActive {
                 track,
                 active: on,
@@ -1961,6 +1980,9 @@ impl Backend {
                     sample,
                 });
             }
+            Msg::Pdpatch { text } => {
+                ripple_engine::kinds::pd_effect::register(&text);
+            }
             Msg::Deviceir {
                 track,
                 slot,
@@ -2070,6 +2092,24 @@ impl Backend {
                 track,
                 pitch,
                 velocity,
+                channel,
+            } if channel > 0 => {
+                let event = ripple_engine::NoteEvent::note(
+                    0,
+                    velocity > 0.0,
+                    pitch.min(127),
+                    velocity.max(0.0),
+                );
+                self.send(Command::Played {
+                    track,
+                    event: event.on_channel(channel.min(16)),
+                });
+            }
+            Msg::Note {
+                track,
+                pitch,
+                velocity,
+                ..
             } => {
                 if velocity > 0.0 {
                     self.send(Command::NoteOn {
@@ -2086,14 +2126,24 @@ impl Backend {
                 kind,
                 number,
                 value,
+                channel,
             } => {
                 if let Some(kind) = EventKind::from_code(kind) {
-                    self.send(Command::Control {
-                        track,
-                        kind,
-                        number: number.min(127),
-                        value,
-                    });
+                    if channel > 0 {
+                        let event =
+                            ripple_engine::NoteEvent::control(0, kind, number.min(127), value);
+                        self.send(Command::Played {
+                            track,
+                            event: event.on_channel(channel.min(16)),
+                        });
+                    } else {
+                        self.send(Command::Control {
+                            track,
+                            kind,
+                            number: number.min(127),
+                            value,
+                        });
+                    }
                 }
             }
             Msg::Midimpe { on } => self
