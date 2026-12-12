@@ -107,6 +107,77 @@ test('a USB keyboard played while recording: notes, bend and mod wheel land wher
   assert.equal(played.filter((p) => p[0] === 'cc' && p[2] === 1).length, 8);
 });
 
+test('an MPE controller (Seaboard-like) through Web MIDI: each channel bends, slides and presses its own note, played and recorded into it (M20 bug 3)', async () => {
+  const midi = new VirtualMidi().install();
+  const played = [];
+  const engine = {
+    noteOn: (l, p, v) => played.push(['on', l, p, v]),
+    noteOff: (l, p) => played.push(['off', l, p]),
+    control: (l, kind, n, v) => played.push(['cc', l, kind, n, v]),
+  };
+  const start = 1000;
+  const input = createMidiInput({ engine, targets: () => [2], now: () => (midi.now - start) / 1000, playing: () => true, clock: () => midi.now / 1000 });
+  await input.connect();
+  const sea = midi.input('Seaboard RISE 2');
+  input.startRecording();
+  // The controller configures itself first (MPE Configuration Message: lower zone, 15
+  // members), as a Seaboard does: no setting needed. Then the referee's repro: a note on
+  // channel 2 and one on channel 3, then +2 semitones on channel 2 only (48 a full bend), a
+  // slide on channel 3, pressure on both; poly aftertouch on a third note on the master channel.
+  const bend = (semis) => { const v = Math.round(8192 + (semis / 48) * 8192); return [v & 127, v >> 7]; };
+  const rand = rng(5);
+  const script = [
+    { at: start + 100, bytes: [0xb0, 101, 0] }, { at: start + 100, bytes: [0xb0, 100, 6] }, { at: start + 100, bytes: [0xb0, 6, 15] },
+    { at: start + 1000, bytes: [0x91, 60, 100] },
+    { at: start + 1010, bytes: [0x92, 64, 90] },
+  ];
+  // The bend rises over 200 ms in 2 ms steps (an MPE stream is dense).
+  for (let k = 0; k <= 100; k++) script.push({ at: start + 1200 + k * 2, bytes: [0xe1, ...bend((2 * k) / 100)] });
+  script.push({ at: start + 1300, bytes: [0xb2, 74, 100] });
+  script.push({ at: start + 1350, bytes: [0xd1, 80] }, { at: start + 1350, bytes: [0xd2, 40] });
+  script.push({ at: start + 1500, bytes: [0x90, 67, 100] }, { at: start + 1600, bytes: [0xa0, 67, 127] }, { at: start + 1700, bytes: [0x80, 67, 0] });
+  script.push({ at: start + 2000, bytes: [0x81, 60, 0] }, { at: start + 2000, bytes: [0x82, 64, 0] });
+  for (const m of script) m.late = rand() * 6;
+  midi.play(sea, script);
+  assert.ok(input.mpe, 'the configuration message turned MPE on');
+  // Played: the bends went to note 60 only, as its own (code 3), and nothing to the track.
+  const exprs = played.filter((p) => p[0] === 'cc');
+  assert.ok(exprs.every((p) => p[1] === 2 && p[2] >= 3), `only per-note events: ${JSON.stringify(exprs.filter((p) => p[2] < 3))}`);
+  const bends = exprs.filter((p) => p[2] === 3);
+  assert.ok(bends.length === 101 && bends.every((p) => p[3] === 60), 'every bend on note 60');
+  assert.ok(Math.abs(bends.at(-1)[4] - 2) < 0.01, '+2 semitones');
+  assert.deepEqual(exprs.filter((p) => p[2] === 4).map((p) => p[3]), [64], 'the slide on note 64');
+  assert.deepEqual(exprs.filter((p) => p[2] === 5).map((p) => p[3]), [60, 64, 67], 'pressure on each, poly aftertouch on 67');
+  // Recorded: each note keeps its own expression, from its start.
+  const notes = input.stopRecording(0, 3);
+  const by = Object.fromEntries(notes.map((n) => [n.p, n]));
+  assert.deepEqual(Object.keys(by).map(Number).sort(), [60, 64, 67]);
+  assert.ok(by[60].x.bend.length >= 100, 'the bend kept');
+  assert.ok(Math.abs(by[60].x.bend[0][0] - 0.2) < 1e-9 && Math.abs(by[60].x.bend.at(-1)[1] - 2) < 0.01, 'from 200 ms in, to +2');
+  assert.equal(by[64].x.bend, undefined, 'note 64 never bent');
+  assert.deepEqual(by[64].x.slide.map(([t, v]) => [+t.toFixed(6), +v.toFixed(4)]), [[0.29, +(100 / 127).toFixed(4)]]);
+  assert.ok(Math.abs(by[60].x.pressure[0][1] - 80 / 127) < 1e-9 && Math.abs(by[64].x.pressure[0][1] - 40 / 127) < 1e-9);
+  assert.deepEqual(by[67].x.pressure, [[+(0.1).toFixed(9), 1]].map(([t, v]) => [by[67].x.pressure[0][0], v]));
+  assert.ok(Math.abs(by[67].x.pressure[0][0] - 0.1) < 1e-9);
+  // No track bend or pressure lane: it is all the notes' own.
+  assert.deepEqual(input.recordedLanes(0, 0.5), {});
+});
+
+test('MPE off: a plain keyboard on channel 2 still bends the whole track', async () => {
+  const midi = new VirtualMidi().install();
+  const played = [];
+  const engine = { noteOn() {}, noteOff() {}, control: (l, kind, n, v) => played.push([kind, n, v]) };
+  const input = createMidiInput({ engine, targets: () => [0], now: () => 0 });
+  await input.connect();
+  const kb = midi.input('Keys');
+  midi.play(kb, [{ at: 0, bytes: [0x91, 60, 100] }, { at: 1, bytes: [0xe1, 0, 96] }]);
+  assert.deepEqual(played, [[1, 0, 0.5]]);
+  // On by the setting: now the same bend is the note's own, ±48 semitones.
+  input.setMpe(true);
+  midi.play(kb, [{ at: 2, bytes: [0xe1, 0, 96] }]);
+  assert.deepEqual(played.at(-1), [3, 60, 24]);
+});
+
 // The engine's transport as the page's clock follower drives it: its tempo set at once, its
 // phase nudged (a frame every 64, slewed; more than 2400 frames at once), heard 20 ms after a
 // nudge is sent, as the desktop app's are.

@@ -132,6 +132,13 @@ export function melodyToNotes(left, right = null, opts = {}) {
 
 const DRUM_N = 2048, DRUM_HOP = 256; // 43 ms frames (23 Hz apart, so the kick's band is its own) every 5.3 ms at 48 kHz
 const BANDS = [[30, 110], [180, 3000], [6000, 18000]]; // kick, snare, hats (Hz)
+// The least share of the loudest band's energy a band needs before any hit is found in it.
+// Each band's flux is normalised by its own loudest hits, so a band with almost nothing in it
+// (a kick's leakage into the snare and hat bands) would otherwise reach 1.0 on that leakage.
+// Measured on the kit's sounds (tomidi.test.mjs): a kick alone leaves 0.009 of its energy in the
+// snare band and 0.0005 in the hat band; a real snare under a loud kick has 0.035 or more, quiet
+// closed hats 0.0065 or more; a snare's or hat's leakage into the kick band is under 0.006.
+export const BAND_FLOOR = [0.02, 0.02, 0.002];
 
 // Each band's onset strength per frame: half-wave rectified flux of the log magnitude.
 export function bandFlux(x, rate = 48000) {
@@ -141,6 +148,7 @@ export function bandFlux(x, rate = 48000) {
   const bins = BANDS.map(([lo, hi]) => [Math.max(1, Math.round((lo * DRUM_N) / rate)), Math.min(DRUM_N / 2, Math.round((hi * DRUM_N) / rate))]);
   const prev = new Float64Array(DRUM_N / 2 + 1);
   const flux = BANDS.map(() => new Float32Array(frames));
+  const energy = BANDS.map(() => 0); // each band's power, summed over its bins and the frames
   for (let f = 0; f < frames; f++) {
     for (let i = 0; i < DRUM_N; i++) buf[i] = x[f * DRUM_HOP + i] * w[i];
     fft.forward(buf, re, im);
@@ -148,6 +156,7 @@ export function bandFlux(x, rate = 48000) {
       let s = 0;
       for (let j = a; j <= b; j++) {
         const m = Math.hypot(re[j], im[j]);
+        energy[k] += m * m;
         const rise = m - prev[j];
         if (rise > 0 && f > 0) s += rise;
       }
@@ -155,7 +164,7 @@ export function bandFlux(x, rate = 48000) {
     });
     for (let j = 0; j <= DRUM_N / 2; j++) prev[j] = Math.hypot(re[j], im[j]);
   }
-  return { flux, hop: DRUM_HOP / rate, frames };
+  return { flux, energy, hop: DRUM_HOP / rate, frames };
 }
 
 // Peaks of an onset function: local maxima above a moving median plus `delta` of its 99th
@@ -190,10 +199,17 @@ export function pickPeaks(o, { delta = 0.2, gap = 10, span = 24 } = {}) {
 // Drum hits of 48 kHz audio: [{ t, d, p, v }] on the kick, snare and hi-hat pads.
 export function drumsToNotes(left, right = null, rate = 48000) {
   const x = mono(left, right);
-  const { flux, hop } = bandFlux(x, rate);
-  const peaks = flux.map((o) => pickPeaks(o));
+  const { flux, energy, hop } = bandFlux(x, rate);
+  // A band too quiet against the loudest has no hits of its own (bug 5 of the M20 referee: a
+  // kick alone gave snares and hats).
+  const loudest = Math.max(...energy);
+  const heard = energy.map((e, k) => loudest > 0 && e >= BAND_FLOOR[k] * loudest);
+  const peaks = flux.map((o, k) => (heard[k] ? pickPeaks(o) : []));
   const norm = flux.map((o) => { const s = Float32Array.from(o).sort(); return s[Math.floor(0.99 * (s.length - 1))] || 1; });
-  const at = (k, i) => { let m = 0; for (let j = Math.max(0, i - 2); j <= Math.min(flux[k].length - 1, i + 2); j++) m = Math.max(m, flux[k][j]); return m / norm[k]; };
+  const rel = (k, i) => { let m = 0; for (let j = Math.max(0, i - 2); j <= Math.min(flux[k].length - 1, i + 2); j++) m = Math.max(m, flux[k][j]); return m / norm[k]; };
+  // A band that isn't heard has no hits to mistake another band's for; its shape still shows a
+  // kick's click (`rel`), which is how a kick's top is told from a hat.
+  const at = (k, i) => (heard[k] ? rel(k, i) : 0);
   const notes = [];
   const pitches = [KICK, SNARE, HAT];
   peaks.forEach((list, k) => {
@@ -201,7 +217,7 @@ export function drumsToNotes(left, right = null, rate = 48000) {
       // A kick's click reaches the upper bands and a snare's body the lowest: a hit in a band
       // counts when that band rose as much, relative to its own hits, as the band below.
       if (k === 1 && at(0, i) > 0.9 * at(1, i)) continue; // a kick's click
-      if (k === 2 && at(1, i) > 1.6 * at(2, i)) continue; // a snare's or kick's top
+      if (k === 2 && rel(1, i) > 1.6 * at(2, i)) continue; // a snare's or kick's top
       if (k === 0 && at(1, i) > 2.5 * at(0, i)) continue; // a snare's low end
       // A kick's low end swells in a little after its click: its time is the click's.
       if (k === 0) {

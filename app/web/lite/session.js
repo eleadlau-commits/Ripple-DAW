@@ -29,6 +29,7 @@ import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 import { RATE } from './engine.js';
 import { timingMessage } from './song.js';
+import { exprInBeats } from './mpe.js';
 
 // ---- Pure timing, tested on its own (session.test.mjs) ----
 
@@ -873,7 +874,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       const loop = beatOf(r.end) - b0;
       if (r.kind === 'midi') {
         const played = notes.get(lane);
-        made.push({ lane, r, slot: { kind: 'midi', name: 'Recorded', loop, notes: played.map((n) => ({ p: n.p, t: beatOf(r.at + n.t * RATE) - b0, d: beatOf(r.at + (n.t + n.d) * RATE) - beatOf(r.at + n.t * RATE), v: n.v })) } });
+        made.push({ lane, r, slot: { kind: 'midi', name: 'Recorded', loop, notes: played.map((n) => ({ p: n.p, t: beatOf(r.at + n.t * RATE) - b0, d: beatOf(r.at + (n.t + n.d) * RATE) - beatOf(r.at + n.t * RATE), v: n.v, ...exprInBeats(n, (s) => beatOf(r.at + (n.t + s) * RATE) - beatOf(r.at + n.t * RATE)) })) } });
       } else {
         const { left, right } = cutTakes(kept, lane, r.at, r.end);
         const m = await song.keepAudio(left, right);

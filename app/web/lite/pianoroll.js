@@ -20,6 +20,14 @@
 // Ctrl+D duplicate, Ctrl+L legato, Ctrl+E split at the grid, Ctrl+J join, Alt+R reverse, Alt+I
 // invert, Alt+F fold, Alt+Shift+F fold to scale, Alt+K scale mode, Ctrl+A select all, Delete.
 // Every edit is one undo step; the maths is in notes.js.
+//
+// Several clips at once (Live 11's multi-clip editing): with more than one MIDI clip selected
+// in the arrangement, opening one opens them all, on the song's own beats from the first one's
+// start to the last one's end. Each clip's notes are drawn in its track's colour, with the
+// clips' spans marked along the ruler; a selection, a move, a transformation or a quantise
+// works on notes of every clip at once, and each note stays in its own clip. A note drawn or
+// made by a generator goes into the clip it lands in. The controller lane, the step view and
+// the groove are one clip's at a time (open that clip alone).
 
 import * as L from '../../../core/lite.js';
 import * as N from './notes.js';
@@ -83,7 +91,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   let q = { grid: 0, amount: 100, start: true, end: false }; // grid 0: the roll's grid
   try { q = { ...q, ...JSON.parse(localStorage.getItem(Q_KEY) || '{}') }; } catch { /* defaults */ }
 
-  const st = { id: null, notes: [], cc: {}, sel: new Set(), grid: 0.25, scroll: 40, drag: null, focus: false, lastLen: 0.25, draw: false, fold: null, hint: null, lane: null, ccSel: null, expr: null };
+  const st = { id: null, multi: null, notes: [], cc: {}, sel: new Set(), grid: 0.25, scroll: 40, drag: null, focus: false, lastLen: 0.25, draw: false, fold: null, hint: null, lane: null, ccSel: null, expr: null };
   try { st.lane = localStorage.getItem(LANE_KEY_STORE) || null; } catch { /* private mode */ }
 
   // open(id, src) edits something other than an arrangement clip (a Session View slot): src =
@@ -114,11 +122,12 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   function geo(list = rows()) {
     const c = clip();
     const W = canvas.width / devicePixelRatio, H = canvas.height / devicePixelRatio;
-    const beats = c ? clipBeats(c) : 4;
-    const from = c ? c.offset : 0;
+    const span = st.multi ? multiSpan() : null;
+    const beats = span ? span.to - span.from : c ? clipBeats(c) : 4;
+    const from = span ? span.from : c ? c.offset : 0;
     const ppb = (W - KEYS_W - 8) / Math.max(1, beats);
     // The controller lane at the bottom (when one is picked), the velocity lane above it.
-    const velBottom = st.lane ? Math.max(RULER + ROW + VEL_H, H - CC_H) : H;
+    const velBottom = laneOn() ? Math.max(RULER + ROW + VEL_H, H - CC_H) : H;
     const bottom = Math.max(RULER + ROW, velBottom - VEL_H);
     const index = new Map(list.map((p, i) => [p, i]));
     const row = (y) => Math.max(0, Math.min(list.length - 1, Math.floor((y - RULER) / ROW) + st.scroll));
@@ -130,6 +139,52 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       p: (y) => list[row(y)],
     };
   }
+
+  // ---- Several clips (multi-clip editing) ----
+
+  // The clips open together, in time order, each with where its beat 0 falls on the song's
+  // beats (`origin`: a note at clip beat t shows at origin + t) and its span there.
+  function multiClips() {
+    if (!st.multi) return [];
+    const tm = tmap();
+    const all = L.midiClipsOf(song.world, song.roomId);
+    return st.multi.map((id) => all.find((c) => c.id === id)).filter(Boolean).map((c) => {
+      const start = L.beatAt(tm, c.at);
+      return { c, origin: start - c.offset, start, end: L.beatAt(tm, c.at + c.len) };
+    }).sort((a, b) => a.start - b.start);
+  }
+  function multiSpan() {
+    const list = multiClips();
+    if (!list.length) return { from: 0, to: 4 };
+    return { from: Math.min(...list.map((x) => x.start)), to: Math.max(...list.map((x) => x.end)) };
+  }
+  // The notes of every open clip on the song's beats, each with its clip's id (`_c`).
+  function multiNotes() {
+    return multiClips().flatMap(({ c, origin }) => c.notes.map((n) => ({ ...n, t: origin + n.t, _c: c.id })));
+  }
+  // The clip a note belongs to: its own, or (a new note) the one it lands in, else the nearest.
+  function ownerOf(n, list) {
+    if (n._c && list.some((x) => x.c.id === n._c)) return n._c;
+    const inside = list.find((x) => n.t >= x.start - 1e-9 && n.t < x.end - 1e-9);
+    if (inside) return inside.c.id;
+    let best = list[0];
+    for (const x of list) if (Math.min(Math.abs(n.t - x.start), Math.abs(n.t - x.end)) < Math.min(Math.abs(n.t - best.start), Math.abs(n.t - best.end))) best = x;
+    return best.c.id;
+  }
+  // The shown notes back into their clips: { id: notes in that clip's beats }.
+  function splitNotes(notes) {
+    const list = multiClips();
+    const out = Object.fromEntries(list.map((x) => [x.c.id, []]));
+    for (const n of notes) {
+      const id = ownerOf(n, list);
+      const x = list.find((y) => y.c.id === id);
+      const { _c, ...rest } = n;
+      out[id].push({ ...rest, t: Math.max(0, n.t - x.origin) });
+    }
+    return out;
+  }
+  // The controller lane shows for one clip only.
+  const laneOn = () => !!st.lane && !st.multi;
 
   function clampScroll(k = geo()) {
     const visible = Math.floor((k.bottom - RULER) / ROW);
@@ -147,17 +202,20 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     clampScroll(k);
   }
 
-  function open(id, src = null) {
+  // ids: more clips to open with it (multi-clip editing; arrangement clips only).
+  function open(id, src = null, ids = null) {
     st.id = id;
     st.src = src;
+    const more = !src && ids ? [...new Set([id, ...ids])] : [];
+    st.multi = more.length > 1 ? more : null;
     st.sel.clear();
     const c = clip();
     if (!c) return;
-    st.notes = c.notes.map((n) => ({ ...n }));
+    st.notes = st.multi ? multiNotes() : c.notes.map((n) => ({ ...n }));
     st.cc = L.ccLanesOf(c.cc);
     st.ccSel = null;
     // A clip with a step pattern opens as steps (Live 13 keeps the clip's view).
-    showSteps(!!c.seq);
+    showSteps(!!c.seq && !st.multi);
     // A clip with lanes shows its first, if none is picked.
     if (!st.lane && Object.keys(st.cc).length) st.lane = Object.keys(st.cc)[0];
     st.focus = true;
@@ -168,15 +226,22 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   }
 
   function refresh() {
-    const c = clip();
     if (!st.id) return;
+    if (st.multi) {
+      // Clips deleted meanwhile leave; one left is edited alone.
+      const ids = multiClips().map((x) => x.c.id);
+      if (ids.length < 2) st.multi = null;
+      else st.multi = ids;
+      if (!ids.includes(st.id) && ids.length) st.id = ids[0];
+    }
+    const c = clip();
     if (!c) { onClose(); return; }
     if (!st.drag) {
       // The song keeps notes sorted: find the selected ones again by what they are.
       const picked = [...st.sel].map((i) => st.notes[i]).filter(Boolean);
-      st.notes = c.notes.map((n) => ({ ...n }));
+      st.notes = st.multi ? multiNotes() : c.notes.map((n) => ({ ...n }));
       st.cc = L.ccLanesOf(c.cc);
-      const same = (a, b) => a.p === b.p && Math.abs(a.t - b.t) < 1e-9;
+      const same = (a, b) => a.p === b.p && Math.abs(a.t - b.t) < 1e-9 && (!a._c || !b._c || a._c === b._c);
       st.sel = new Set(st.notes.map((n, i) => (picked.some((x) => same(n, x)) ? i : -1)).filter((i) => i >= 0));
     }
     syncBar();
@@ -185,6 +250,12 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
 
   // extra: more of the clip's fields to change with the notes (its step pattern: seq).
   function commit(label, extra = {}) {
+    if (st.multi) {
+      // Each clip gets its own notes back, all in one undo step.
+      const by = splitNotes(st.notes);
+      change(label, (w) => Object.entries(by).map(([id, notes]) => L.updateMidi(w, id, { notes })));
+      return;
+    }
     const notes = st.notes.map((n) => ({ ...n }));
     const cc = L.ccLanesOf(st.cc);
     if (st.src) st.src.commit(label, notes, cc, extra);
@@ -237,7 +308,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   const span = () => { const k = geo(); return { from: k.from, len: k.beats }; };
   // The scale the generators keep to: the clip's when its scale is on.
   const genScale = () => (scale().on ? scale() : null);
-  let seedCount = 0;
+  let seedCount = 0, rhythmCount = 0, shapeCount = 0, shuffleCount = 0;
 
   function setScale(changes) {
     const s = { ...scale(), ...changes };
@@ -411,6 +482,10 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     g.fillStyle = '#0d0f14';
     g.fillRect(0, 0, k.W, k.H);
     const color = ui.tracks[c?.lane]?.color || '#46d1e0';
+    // Several clips: each note in its own clip's track colour.
+    const spans = st.multi ? multiClips() : [];
+    const laneOfClip = new Map(spans.map((x) => [x.c.id, x.c.lane]));
+    const colorOf = (n) => (n._c ? ui.tracks[laneOfClip.get(n._c)]?.color || color : color);
     const folded = !!st.fold;
     g.save();
     g.beginPath();
@@ -449,6 +524,25 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       g.fillStyle = onBar ? 'rgba(255,255,255,0.16)' : onBeat ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.03)';
       g.fillRect(x, RULER, 1, k.bottom - RULER);
     }
+    // Several clips: what lies outside every clip is shaded, and each clip starts with a line.
+    if (spans.length) {
+      g.fillStyle = 'rgba(0,0,0,0.45)';
+      let at = k.from;
+      for (const x of spans) {
+        if (x.start > at) g.fillRect(k.x(at), RULER, k.x(x.start) - k.x(at), k.bottom - RULER);
+        at = Math.max(at, x.end);
+      }
+      for (const x of spans) {
+        g.fillStyle = ui.tracks[x.c.lane]?.color || color;
+        g.globalAlpha = 0.6;
+        g.fillRect(Math.round(k.x(x.start)), RULER, 1, k.bottom - RULER);
+        g.globalAlpha = 1;
+        g.font = '600 9px system-ui';
+        g.textBaseline = 'top';
+        g.fillStyle = 'rgba(200,204,214,0.7)';
+        g.fillText(x.c.name || 'Clip', k.x(x.start) + 4, RULER + 3, Math.max(0, k.x(x.end) - k.x(x.start) - 8));
+      }
+    }
     // Notes
     st.notes.forEach((n, i) => {
       const y = k.y(n.p);
@@ -456,7 +550,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       const x0 = k.x(n.t), x1 = Math.max(x0 + 3, k.x(n.t + n.d));
       const out = sc.on && !N.inScale(n.p, sc);
       g.globalAlpha = 0.45 + 0.55 * (n.v / 127);
-      g.fillStyle = out ? '#ffb547' : color;
+      g.fillStyle = out ? '#ffb547' : colorOf(n);
       g.fillRect(x0 + 0.5, y + 0.5, x1 - x0 - 1, ROW - 1);
       g.globalAlpha = 1;
       // A chance below 100%: a bar along the bottom, as long as the chance; a velocity range: a
@@ -510,6 +604,14 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       g.fillRect(x, RULER - (bar ? 8 : 4), 1, 8);
       if (bar) { g.font = '600 10px system-ui'; g.textBaseline = 'middle'; g.fillText(String(Math.round(t / bq) + 1), x + 3, RULER / 2 - 1); }
     }
+    // Several clips: each one's span and name along the ruler, in its track's colour.
+    for (const x of spans) {
+      const x0 = k.x(x.start), x1 = k.x(x.end);
+      g.fillStyle = ui.tracks[x.c.lane]?.color || color;
+      g.globalAlpha = 0.85;
+      g.fillRect(x0, RULER - 3, Math.max(2, x1 - x0 - 1), 3);
+      g.globalAlpha = 1;
+    }
     // Velocity lane
     const top = k.bottom;
     g.fillStyle = '#0b0c10';
@@ -535,7 +637,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       g.fillRect(x - 1, k.velBottom - 6 - h - 1, 5, 3);
       g.globalAlpha = 1;
     }
-    if (st.lane) drawLane(k, color);
+    if (laneOn()) drawLane(k, color);
     // A readout while dragging (velocity, or the note under a moved note).
     if (st.hint) {
       g.font = '600 10px ui-monospace, Consolas, monospace';
@@ -552,7 +654,8 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     bgg.setTransform(1, 0, 0, 1, 0, 0);
     bgg.clearRect(0, 0, bg.width, bg.height);
     bgg.drawImage(canvas, 0, 0);
-    shown = c ? { at: c.at, offset: c.offset, from: k.from, beats: k.beats, ppb: k.ppb, H: k.H } : null;
+    // On several clips the view is the song's beats: the playhead's beat is the song's.
+    shown = c ? { at: st.multi ? 0 : c.at, offset: st.multi ? 0 : c.offset, from: k.from, beats: k.beats, ppb: k.ppb, H: k.H } : null;
     drawPlayhead();
     syncVelocity();
   }
@@ -624,7 +727,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     canvas.setPointerCapture(e.pointerId);
     const k = geo();
     const start = st.notes.map((n) => ({ ...n }));
-    if (st.lane && y >= k.velBottom) {
+    if (laneOn() && y >= k.velBottom) {
       const info = L.laneInfo(st.lane);
       const base = lanePts().map((p) => [...p]);
       const i = hitCc(x, y, k, info);
@@ -686,7 +789,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     if (!d) {
       const k = geo();
       const h = x >= KEYS_W && y >= RULER ? hit(x, y) : null;
-      if (st.lane && y >= k.velBottom && x >= KEYS_W) { canvas.style.cursor = hitCc(x, y, k, L.laneInfo(st.lane)) != null ? 'move' : st.draw ? 'crosshair' : 'copy'; return; }
+      if (laneOn() && y >= k.velBottom && x >= KEYS_W) { canvas.style.cursor = hitCc(x, y, k, L.laneInfo(st.lane)) != null ? 'move' : st.draw ? 'crosshair' : 'copy'; return; }
       const lane = y >= k.bottom && x >= KEYS_W;
       canvas.style.cursor = lane ? (hitVel(x) != null ? 'ns-resize' : 'default') : h ? (h.edge ? 'ew-resize' : 'grab') : st.draw ? 'crosshair' : 'default';
       return;
@@ -788,7 +891,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   canvas.addEventListener('dblclick', (e) => {
     const { x, y } = local(e);
     const kk = geo();
-    if (st.lane && y >= kk.velBottom) {
+    if (laneOn() && y >= kk.velBottom) {
       const i = hitCc(x, y, kk, L.laneInfo(st.lane));
       if (i == null) return;
       setLane(lanePts().filter((_, j) => j !== i));
@@ -827,7 +930,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   const name = el('span', 'roll-name');
   const stepsBtn = btn('Steps', 'Step sequencer view of this clip (Alt+S): steps write ordinary notes', () => toggleSteps(), 'roll-steps');
   function syncStepsBtn() { stepsBtn.classList.toggle('on', !!st.steps); }
-  function toggleSteps() { showSteps(!st.steps); syncStepsBtn(); if (!st.steps) { size(); draw(); } }
+  function toggleSteps() { if (st.multi) return; showSteps(!st.steps); syncStepsBtn(); if (!st.steps) { size(); draw(); } }
   const drawBtn = btn('Draw', 'Draw notes with a click (B)', () => toggleDraw());
   const gridSel = el('select', 'roll-select');
   options(gridSel, GRIDS.map((x) => [x, gridName(x)]));
@@ -905,8 +1008,16 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   exprSel.title = 'Per-note expression (MPE): draw a note\'s own bend, slide or pressure over it (Alt+X steps through)';
   exprSel.onchange = () => { setExpr(exprSel.value || null); exprSel.blur(); };
   function setExpr(key) { st.expr = key; exprSel.value = key || ''; draw(); }
-  const genSel = toolSel('Generate notes into the clip', 'Generate…', [['gen-euclid', 'Euclidean rhythm'], ['gen-seed', 'Seed (random in the scale)'], ['gen-stacks', 'Stacks (I–V–vi–IV)']]);
-  const xformSel = toolSel('Transform the selection, or every note', 'Transform…', [['strum', 'Strum up'], ['strum-down', 'Strum down'], ['flam', 'Flam'], ['arp-up', 'Arpeggiate up'], ['arp-updown', 'Arpeggiate up and down']]);
+  const genSel = toolSel('Generate notes into the clip', 'Generate…', [['gen-rhythm', 'Rhythm (again for another)'], ['gen-euclid', 'Euclidean rhythm'], ['gen-seed', 'Seed (random in the scale)'], ['gen-shape', 'Shape (again for the next shape)'], ['gen-stacks', 'Stacks (I–V–vi–IV)']]);
+  const xformSel = toolSel('Transform the selection, or every note', 'Transform…', [
+    ['strum', 'Strum up'], ['strum-down', 'Strum down'], ['flam', 'Flam'], ['arp-up', 'Arpeggiate up'], ['arp-updown', 'Arpeggiate up and down'],
+    ['connect', 'Connect (fill the gaps)'], ['recombine-pitch', 'Recombine: rotate pitches'], ['recombine-shuffle', 'Recombine: shuffle pitches'], ['recombine-velocity', 'Recombine: mirror velocities'],
+    ['span-legato', 'Span: legato'], ['span-tenuto', 'Span: tenuto'], ['span-staccato', 'Span: staccato'],
+    ['warp-slow', 'Time Warp: slowing down'], ['warp-fast', 'Time Warp: speeding up'],
+    ['velshape-rise', 'Velocity Shaper: crescendo'], ['velshape-fall', 'Velocity Shaper: diminuendo'], ['velshape-arch', 'Velocity Shaper: swell'],
+    ['chop-2', 'Chop in 2'], ['chop-4', 'Chop in 4'], ['chop-gate', 'Chop in 4, every other'],
+    ['glissando', 'Glissando (each note bends into the next)'],
+  ]);
   const group = (...xs) => { const s = el('span', 'roll-group'); s.append(...xs); return s; };
   // Groove (Live's groove pool): one per clip, applied as it plays; Commit writes it into the notes.
   const grooveSel = el('select', 'roll-select roll-groove');
@@ -1005,7 +1116,9 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   function syncBar() {
     const c = clip();
     const sc = scale();
-    name.textContent = c?.name || '';
+    name.textContent = st.multi ? `${st.multi.length} clips` : c?.name || '';
+    name.title = st.multi ? multiClips().map((x) => x.c.name || 'Clip').join(', ') : '';
+    stepsBtn.disabled = laneSel.disabled = !!st.multi;
     drawBtn.classList.toggle('on', st.draw);
     if (!GRIDS.includes(st.grid)) options(gridSel, [...GRIDS, st.grid].sort((a, b) => b - a).map((x) => [x, gridName(x)]));
     gridSel.value = String(st.grid);
@@ -1018,10 +1131,10 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     laneOptions();
     laneSel.value = st.lane || '';
     grooveSel.value = c?.groove || '';
-    grooveSel.disabled = gMore.disabled = !!st.src; // a Session slot has no groove (yet)
-    commitBtn.disabled = !c?.groove || !!st.src;
+    grooveSel.disabled = gMore.disabled = !!st.src || !!st.multi; // a Session slot has no groove (yet)
+    commitBtn.disabled = !c?.groove || !!st.src || !!st.multi;
     if (!gpop.hidden) syncGroovePop();
-    clearLane.disabled = !st.lane || !lanePts().length;
+    clearLane.disabled = !laneOn() || !lanePts().length;
   }
 
   function toggleDraw() { st.draw = !st.draw; syncBar(); draw(); }
@@ -1100,7 +1213,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   add('duplicate', 'Duplicate notes (and the controller lanes under them) after the selection', ['Ctrl+D'], () => {
     // The lanes under the notes' span go with them, by the same distance.
     const sel = [...st.sel].map((i) => st.notes[i]).filter(Boolean);
-    if (sel.length) {
+    if (sel.length && !st.multi) {
       const from = Math.min(...sel.map((n) => n.t));
       const span = Math.max(...sel.map((n) => n.t + n.d)) - from;
       const by = Math.max(st.grid, Math.ceil(span / st.grid - 1e-6) * st.grid);
@@ -1138,6 +1251,35 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     const each = Math.max(st.grid, span().len / 4);
     generate('Stacks', (n) => G.stacks(n, { from: span().from, degrees: [1, 5, 6, 4], each, voices: 3, base: 48 + sc.root, scale: sc }));
   });
+  add('gen-rhythm', 'Generate a rhythm on the lowest selected pitch, or C1 (again for another)', [], () => {
+    rhythmCount += 1;
+    const sel = [...st.sel].map((i) => st.notes[i]).filter(Boolean);
+    const pitch = sel.length ? Math.min(...sel.map((x) => x.p)) : 36;
+    generate('Rhythm', (n) => G.rhythm(n, { ...span(), grid: Math.min(st.grid, 0.25), steps: 16, density: 0.5, pattern: rhythmCount, pitch }));
+  });
+  add('gen-shape', 'Generate a line of notes along a shape, in the scale (again for the next shape)', [], () => {
+    const names = Object.keys(G.SHAPES);
+    const name = names[shapeCount++ % names.length];
+    const sc = genScale();
+    const root = 60 + (sc ? sc.root : 0);
+    generate(`Shape (${name})`, (n) => G.shape(n, { ...span(), grid: Math.max(st.grid, 0.125), shape: name, lo: root - 5, hi: root + 12, scale: sc, seed: shapeCount }));
+  });
+  add('connect', 'Connect: fill the gaps between notes with steps toward the next', [], () => edit('Connect', (n, s) => G.connect(n, s, { rate: st.grid, scale: genScale() })));
+  add('recombine-pitch', 'Recombine: rotate the pitches one note on', [], () => edit('Recombine', (n, s) => G.recombine(n, s, { what: 'pitch', mode: 'rotate', by: 1 })));
+  add('recombine-shuffle', 'Recombine: shuffle the pitches (again for another order)', [], () => { shuffleCount += 1; edit('Recombine', (n, s) => G.recombine(n, s, { what: 'pitch', mode: 'shuffle', seed: shuffleCount })); });
+  add('recombine-velocity', 'Recombine: mirror the velocities in time', [], () => edit('Recombine', (n, s) => G.recombine(n, s, { what: 'velocity', mode: 'mirror' })));
+  add('span-legato', 'Span: each note to the next start', [], () => edit('Span', (n, s) => G.span(n, s, { mode: 'legato' })));
+  add('span-tenuto', 'Span: each note three quarters of the way to the next', [], () => edit('Span', (n, s) => G.span(n, s, { mode: 'tenuto', amount: 0.75 })));
+  add('span-staccato', 'Span: each note half as long', [], () => edit('Span', (n, s) => G.span(n, s, { mode: 'staccato', amount: 0.5 })));
+  add('warp-slow', 'Time Warp: the notes bunch at the start and spread out (slowing down)', [], () => edit('Time Warp', (n, s) => G.timeWarp(n, s, { amount: 0.6 })));
+  add('warp-fast', 'Time Warp: the notes spread at the start and bunch up (speeding up)', [], () => edit('Time Warp', (n, s) => G.timeWarp(n, s, { amount: -0.6 })));
+  add('velshape-rise', 'Velocity Shaper: a crescendo across the notes', [], () => edit('Velocity Shaper', (n, s) => G.velocityShaper(n, s, { shape: 'rise', lo: 40, hi: 127 })));
+  add('velshape-fall', 'Velocity Shaper: a diminuendo across the notes', [], () => edit('Velocity Shaper', (n, s) => G.velocityShaper(n, s, { shape: 'fall', lo: 40, hi: 127 })));
+  add('velshape-arch', 'Velocity Shaper: a swell up and back across the notes', [], () => edit('Velocity Shaper', (n, s) => G.velocityShaper(n, s, { shape: 'arch', lo: 50, hi: 127 })));
+  add('chop-2', 'Chop each note in two', [], () => edit('Chop', (n, s) => G.chop(n, s, { parts: 2 })));
+  add('chop-4', 'Chop each note in four', [], () => edit('Chop', (n, s) => G.chop(n, s, { parts: 4 })));
+  add('chop-gate', 'Chop each note in four, keeping every other piece', [], () => edit('Chop', (n, s) => G.chop(n, s, { parts: 4, pattern: 'x-' })));
+  add('glissando', 'Glissando: each note bends into the next one\'s pitch (its own pitch bend)', [], () => edit('Glissando', (n, s) => G.glissando(n, s, { start: 0.5 })));
   add('strum', 'Strum chords upward', [], () => edit('Strum', (n, s) => G.strum(n, s, Math.min(st.grid, 1 / 32))));
   add('strum-down', 'Strum chords downward', [], () => edit('Strum', (n, s) => G.strum(n, s, -Math.min(st.grid, 1 / 32))));
   add('flam', 'Flam: a softer grace note before each note', [], () => edit('Flam', (n, s) => G.flam(n, s, { gap: 1 / 32 })));
@@ -1184,13 +1326,15 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     registry: cmds, // its keys, which the shortcut editor changes
     resize: () => { size(); clampScroll(); draw(); },
     get id() { return st.id; },
+    // The clips open together (multi-clip editing), or null for one.
+    get clips() { return st.multi ? [...st.multi] : null; },
     get selection() { return [...st.sel]; },
-    notes: () => st.notes.map((n) => ({ ...n })), // what it shows (for the browser test)
+    notes: () => st.notes.map(({ _c, ...n }) => (_c ? { ...n, clip: _c } : n)), // what it shows (for the browser test); on several clips, each note's clip
     lanes: () => JSON.parse(JSON.stringify(st.cc)),
     pickLane,
     // The controller lane's box, in page coordinates (for the browser test), or null.
     laneBox() {
-      if (!st.lane) return null;
+      if (!laneOn()) return null;
       const k = geo(), r = canvas.getBoundingClientRect();
       return { left: r.left + k.x(k.from), right: r.left + k.x(k.from + k.beats), top: r.top + laneTop(k), bottom: r.top + laneBottom(k), ppb: k.ppb };
     },
@@ -1201,7 +1345,7 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
       return y == null || y < RULER || y + ROW > k.bottom ? null : { x: r.left + (k.x(n.t) + k.x(n.t + n.d)) / 2, y: r.top + y + ROW / 2, ppb: k.ppb };
     },
     steps: () => (st.steps ? steps.pattern() : null), // the step pattern shown (for the browser test)
-    close() { st.id = null; st.src = null; st.focus = false; closePop(); },
+    close() { st.id = null; st.src = null; st.multi = null; st.focus = false; closePop(); },
     blur() { st.focus = false; },
   };
 }

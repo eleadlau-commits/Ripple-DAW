@@ -113,6 +113,9 @@ export class NativeLink extends EngineLink {
     this.send(maps ? { type: 'midimapped', ccs, notes, maps } : { type: 'midimapped', ccs, notes });
   }
 
+  // MPE input on or off for the app's MIDI inputs (ripple-native mpe.rs).
+  midiMpe(on) { this.send({ type: 'midimpe', on: !!on }); }
+
   // One message to the MIDI output named `device` (a grid controller's lights).
   midiOut(device, data) { this.send({ type: 'midiout', device, data: [...data] }); }
   // Sync: the outputs that get MIDI clock (names; none: off), and Link on or off.
