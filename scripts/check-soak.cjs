@@ -164,7 +164,7 @@ const MB = 1 << 20;
     const report = [
       `Soak: ${MINUTES} min, seed ${SEED}: ${counts.steps} steps (${counts.edits} edits, ${counts.undos} undos, ${counts.redos} redos, ${counts.seeks} seeks, ${counts.stops} stops and starts)`,
       `Heap after GC (the same song): ${(samples[0].heap / MB).toFixed(1)} MB at the start, ${(base.heap / MB).toFixed(1)} MB at ${base.min.toFixed(1)} min, ${(last.heap / MB).toFixed(1)} MB at the end; nodes ${base.nodes} → ${last.nodes}; listeners ${base.listeners} → ${last.listeners}`,
-      `Long tasks after the warm-up: ${after.length} (median ${pct(0.5).toFixed(0)} ms, 95% ${pct(0.95).toFixed(0)} ms, longest ${pct(1).toFixed(0)} ms), ${(busy * 100).toFixed(1)}% of the time`,
+      `Long tasks after the warm-up: ${after.length} (median ${pct(0.5).toFixed(0)} ms, 95% ${pct(0.95).toFixed(0)} ms, longest ${pct(1).toFixed(0)} ms), ${(busy * 100).toFixed(1)}% of the time (${long.length} in all, the warm-up's included)`,
     ];
     console.log(report.join('\n'));
     if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Soak\n\n${report.map((l) => `- ${l}`).join('\n')}\n`);
