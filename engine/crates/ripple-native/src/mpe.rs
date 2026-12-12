@@ -1,7 +1,10 @@
 //! MPE input (MIDI Polyphonic Expression, the MMA's RP-053) and polyphonic aftertouch, for the
 //! desktop app's own MIDI input: a controller's channel messages turned into notes and each
 //! note's own expression ([`EventKind::NoteBend`], [`EventKind::NoteSlide`],
-//! [`EventKind::NotePressure`], numbered by the note's pitch), as Live does since 11.
+//! [`EventKind::NotePressure`], numbered by the note's pitch), as Live does since 11. A note
+//! played on an MPE member channel is (channel, pitch) from here to the engine's voice
+//! (`channel`, [`ripple_engine::NoteEvent::channel`]), so two fingers on one pitch sound, bend
+//! and end apart (M21 referee bug 3).
 //!
 //! An MPE controller plays each note on a member channel of its own and bends, slides (CC 74)
 //! and presses (channel pressure) that channel; a zone's master channel (1 for the lower zone,
@@ -25,8 +28,12 @@ pub const SLIDE_CC: u8 = 74;
 /// What one message becomes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
-    /// A note-on or -off (velocity 0).
-    Note { pitch: u8, velocity: u8 },
+    /// A note-on or -off (velocity 0). `channel`: its MPE channel plus one (0: not MPE).
+    Note {
+        pitch: u8,
+        velocity: u8,
+        channel: u8,
+    },
     /// A controller for the whole track: [`EventKind::Cc`], [`EventKind::Bend`] or
     /// [`EventKind::Pressure`], `value` in the kind's range.
     Control {
@@ -35,11 +42,12 @@ pub enum Action {
         value: f32,
     },
     /// A note's own expression: `kind` a per-note kind, `value` in its range (a bend in
-    /// semitones).
+    /// semitones); `channel` the note's MPE channel plus one (0: polyphonic aftertouch off MPE).
     Expr {
         kind: EventKind,
         pitch: u8,
         value: f32,
+        channel: u8,
     },
 }
 
@@ -114,7 +122,12 @@ impl Mpe {
     fn each(&self, ch: u8, kind: EventKind, value: f32, out: &mut impl FnMut(Action)) {
         let c = &self.chan[ch as usize];
         for &pitch in &c.notes[..c.held] {
-            out(Action::Expr { kind, pitch, value });
+            out(Action::Expr {
+                kind,
+                pitch,
+                value,
+                channel: ch + 1,
+            });
         }
     }
 
@@ -159,12 +172,15 @@ impl Mpe {
         let (kind, ch) = (status & 0xf0, status & 0x0f);
         let mpe = self.active(on) && self.is_member(ch);
         let c = ch as usize;
+        // The note's id with its pitch: its channel, where MPE plays it.
+        let id = if mpe { ch + 1 } else { 0 };
         match kind {
             0x90 | 0x80 => {
                 let velocity = if kind == 0x90 { d2 } else { 0 };
                 out(Action::Note {
                     pitch: d1,
                     velocity,
+                    channel: id,
                 });
                 // Held notes are kept on every member channel, so MPE turned on mid-note
                 // reaches them.
@@ -184,6 +200,7 @@ impl Mpe {
                                 kind,
                                 pitch: d1,
                                 value,
+                                channel: id,
                             });
                         }
                     }
@@ -195,6 +212,7 @@ impl Mpe {
                 kind: EventKind::NotePressure,
                 pitch: d1,
                 value: d2 as f32 / 127.0,
+                channel: id,
             }),
             0xb0 => {
                 // An RPN's selectors are kept here, not played.
@@ -267,7 +285,9 @@ mod tests {
     fn exprs(v: &[Action]) -> Vec<(EventKind, u8, f32)> {
         v.iter()
             .filter_map(|a| match *a {
-                Action::Expr { kind, pitch, value } => Some((kind, pitch, value)),
+                Action::Expr {
+                    kind, pitch, value, ..
+                } => Some((kind, pitch, value)),
                 _ => None,
             })
             .collect()

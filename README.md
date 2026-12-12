@@ -175,6 +175,20 @@ the desktop app). **Hot-swap:** ⇄ on a device (or an instrument) opens the bro
 presets; Enter or a double-click loads the selected one in its place (same kind: its settings,
 so its automation stays; another device: it takes the device's place in the chain), until Esc.
 With a device clicked, ← → (Home, End) move along the chain.
+**Show Similar** (Live 12's similar sample search): right-click a sample, a clip or a preset
+(or press S on it, or *Show similar sounds* in the palette for the selected clip) and the browser
+lists it, then what sounds most like it. Every sound in the browser is analysed in the background
+in the ML worker (13 MFCC means and deviations, spectral centroid and flatness, onset rate,
+length, loudness, the drums-to-MIDI bands' shares; the same at any sample rate) and kept in the
+library, so it is done once; a preset is compared by its settings and its character tags, a MIDI
+clip by its notes. **Tag filters** (Filters, by the search): the sounds' own types (kick, snare,
+hat, perc, drums, bass, pad, lead, vocal), loop or one-shot, and the built-in presets'
+characters (warm, bright, dark, wide, evolving…); any tag of a group, every group, each with how
+many it leaves, with a search or on its own. **Contextual Browsing** (Live 13's): click a device's
+title and the browser shows only what fits in its place (that device and its presets first,
+then the others of its kind of device, then plug-ins); ↑ ↓ pick, ← → jump to the previous or
+next device, Enter loads it there, Esc ends. A mixer slot opens it the same way
+(`app/web/lite/contextual.js` `openContextual(target)`).
 
 **Master chain:** click the master meter (top right) or press Ctrl+M. The device panel then
 shows the master's EQ, glue compressor and limiter (look-ahead, brickwall at its ceiling), then

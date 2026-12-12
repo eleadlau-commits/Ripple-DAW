@@ -14,6 +14,7 @@ import { knob, setKnobHook, dbText, panText } from './knob.js';
 import { createAutoRec } from './autorec.js';
 import { createAutoCapture, writePasses, CAPTURE_BARS } from './autocap.js';
 import { createDevices } from './devices.js';
+import { syncPatchFolder } from './pd-card.js'; // also gives the patch devices their cards
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom } from './midi-input.js';
@@ -577,9 +578,9 @@ let freezing = null; // the lane being frozen, one at a time
 async function freeze(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
-  if (t.frozen) return unfreeze(lane);
   const inside = L.frozenGroupAbove(ui.tracks, lane);
   if (inside != null) return toast(`${t.name} is inside ${ui.tracks[inside].name}, which is frozen`);
+  if (t.frozen) return unfreeze(lane);
   const block = L.groupFreezeBlock(song.world, song.roomId, lane);
   if (block) return toast(block);
   if (freezing != null) return toast('Still freezing another track');
@@ -588,7 +589,9 @@ async function freeze(lane = ui.lane) {
   try {
     await engine.start();
     const f = await freezeTrack(song, lane);
-    toast(f ? `Froze ${t.name}${t.group ? ' (its bus; its tracks rest)' : ''}` : `${t.name} has no clips to freeze`);
+    const sending = t.group ? L.groupMembers(ui.tracks, lane).filter((l) => L.sendsOnly(song.tracks()[l])).length : 0;
+    const how = sending ? `its bus; ${sending === 1 ? 'a track plays into its sends' : `${sending} tracks play into their sends`}, the rest rest` : 'its bus; its tracks rest';
+    toast(f ? `Froze ${t.name}${t.group ? ` (${how})` : ''}` : `${t.name} has no clips to freeze`);
   } catch (err) {
     toast(`Freeze failed: ${err.message}`);
   } finally {
@@ -2204,6 +2207,7 @@ async function openText(text, name = '') {
 async function saveFile() {
   await song.keepPluginStates();
   await song.keepAraArchives();
+  await syncPatchFolder(song).catch((e) => console.warn('patches:', e)); // the song's Patches folder
   const { name, text } = song.save();
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
@@ -2489,6 +2493,11 @@ add({
 add({
   id: 'save-clip', name: 'Save the selected clip to the browser (User Clips)', when: () => ui.sel.size === 1,
   run: () => browser.saveClip([...ui.sel][0]),
+});
+add({
+  id: 'show-similar', name: 'Show similar sounds: the selected clip\'s (or the browser\'s selected row\'s)',
+  when: () => ui.sel.size === 1 || !!browser.selected,
+  run: () => browser.showSimilar(ui.sel.size === 1 ? `sc-${[...ui.sel][0]}` : browser.selected.id),
 });
 add({ id: 'comp', name: 'Compressor on or off (selected track)', keys: ['Ctrl+Alt+C'], run: () => toggleFx('comp', 'Compressor on/off') });
 // Tempo map and warping.

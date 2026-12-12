@@ -497,6 +497,20 @@ pub extern "C" fn rl_track_active(track: u32, active: u32) -> i32 {
     })
 }
 
+/// Plays a track into its sends only (a frozen group's track that sends to returns).
+#[no_mangle]
+pub extern "C" fn rl_track_sends_only(track: u32, on: u32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackSendsOnly {
+                track: track as usize,
+                on: on != 0,
+            },
+        )
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn rl_track_mute(track: u32, mute: u32) -> i32 {
     with(|st| {
@@ -1258,6 +1272,31 @@ pub extern "C" fn rl_control(track: u32, kind: u32, number: u32, value: f32) -> 
                 kind,
                 number: number.min(127) as u8,
                 value,
+            },
+        )
+    })
+}
+
+/// A note or controller played live on MPE channel `channel` (plus one; 0: none), so two
+/// fingers on one pitch are two notes (Command::Played): `kind` 255 a note (on while `value`,
+/// its velocity, is above 0), else a controller as `rl_control`.
+#[no_mangle]
+pub extern "C" fn rl_played(track: u32, kind: u32, number: u32, value: f32, channel: u32) -> i32 {
+    with(|st| {
+        let number = number.min(127) as u8;
+        let event = if kind == 255 {
+            ripple_engine::NoteEvent::note(0, value > 0.0, number, value.max(0.0))
+        } else {
+            let Some(kind) = EventKind::from_code(kind) else {
+                return -2;
+            };
+            ripple_engine::NoteEvent::control(0, kind, number, value)
+        };
+        send(
+            st,
+            Command::Played {
+                track: track as usize,
+                event: event.on_channel(channel.min(16) as u8),
             },
         )
     })

@@ -1336,6 +1336,7 @@ fn live_notes_on_a_muted_track_dont_pile_up() {
                 velocity,
                 at: at + d,
                 kind: EventKind::Note,
+                channel: 0,
             });
         }
         run(&mut e, 64);
@@ -1384,6 +1385,7 @@ fn timed_live_notes_land_on_their_frames() {
         velocity,
         at,
         kind: EventKind::Note,
+        channel: 0,
     };
     // Two blocks ahead, on their frames; one already late lands at the next block's start.
     assert!(live.send(note(60, 0.5, 164)));
@@ -1449,6 +1451,7 @@ fn the_synth_starts_a_timed_live_note_on_its_frame() {
         velocity: 1.0,
         at: 64 + 40,
         kind: EventKind::Note,
+        channel: 0,
     });
     let (l, _) = run(&mut e, 64);
     assert!(l[..40].iter().all(|x| *x == 0.0), "silent before its frame");
