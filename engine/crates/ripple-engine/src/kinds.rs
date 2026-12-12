@@ -82,6 +82,17 @@ registry! {
         pd_effect,
         pd_midi,
         pd_instrument,
+        // The CV set and MIDI Monitor (M23, W3).
+        cv_io,
+        cv_utility,
+        cv_lfo,
+        cv_shaper,
+        cv_follower,
+        cv_in,
+        cv_clock,
+        cv_instrument,
+        cv_triggers,
+        midi_monitor,
     ],
 }
 
