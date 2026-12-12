@@ -61,7 +61,7 @@ module.exports = async function checkLayout(browser, url, errors, shots = null) 
       const hidden = await page.evaluate(() => ripple.layout.hidden());
       const inMenu = hidden.filter((id) => id !== 'logo');
       assert.equal(await page.isVisible('#more-btn'), inMenu.length > 0, `${width}: "⋯" shows only when something gave way`);
-      if (width === 1920) assert.deepEqual(inMenu, [], 'at 1920 every control fits');
+      if (width === 1920) assert.deepEqual(inMenu, [], `at 1920 every control fits: ${JSON.stringify(await page.evaluate(() => ripple.layout.measure()))}`);
       // A desktop-sized status (Link on, a long latency) still fits.
       await page.evaluate(() => { document.getElementById('link-btn').hidden = false; document.getElementById('audio').textContent = '12.3 ms'; });
       await frames(page);

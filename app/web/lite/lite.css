@@ -637,11 +637,14 @@ button.dev-save:hover { color: var(--text); }
 .bar .readout { min-width: 140px; }
 /* M25: a bar that fits (layout.js). Tighter gaps, icons for the file buttons, the logo's mark
    when room is short, and the "⋯" menu for what gives way. */
-.bar { gap: 6px; padding: 0 10px; }
+.bar { gap: 5px; padding: 0 8px; }
+.bar .title { min-width: 96px; }
+.bar #master-vol { min-width: 54px; }
+.bar .cpu-meter { gap: 4px; }
 .bar .transport { gap: 3px; align-items: center; }
 .bar .transport button.icon { width: 30px; }
 .bar .transport #play, .bar .transport #rec { width: 34px; }
-.bar .readout { min-width: 122px; gap: 8px; }
+.bar .readout { min-width: 114px; gap: 7px; }
 .bar button.ghost.small, .bar #palette-btn { padding: 6px 8px; }
 .bar .tempo input { width: 56px; }
 .bar .logo { height: 40px; }
@@ -651,7 +654,7 @@ button.dev-save:hover { color: var(--text); }
 .bar #countin { padding: 6px 8px; }
 .bar #countin.on { color: var(--accent); border-color: var(--accent); }
 .bar .meter.master { width: 56px; }
-.bar .cpu-meter i { width: 24px; }
+.bar .cpu-meter i { width: 18px; }
 button.more-btn { flex: none; width: 30px; font-size: 16px; line-height: 1; }
 button.more-btn.on { background: rgba(70, 209, 224, 0.12); border-color: var(--accent); color: var(--accent); }
 .more-menu { position: fixed; z-index: 13; min-width: 220px; max-height: calc(100vh - 80px); overflow-y: auto; padding: 6px; display: grid; gap: 4px; background: var(--panel); border: 1px solid #333949; border-radius: 10px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55); }
