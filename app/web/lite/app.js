@@ -585,6 +585,7 @@ gridCtl = createSurfaces({
   mixer: surfaceHost.mixer,
   transport: surfaceHost.transport,
   fast: surfaceHost.fast,
+  depth: surfaceHost.depth,
 });
 surfacePanel = createSurfacePanel({ song, change, surfaces: gridCtl, toast: (t) => toast(t) });
 window.rippleSurface = { surfaces: gridCtl, panel: surfacePanel, host: surfaceHost }; // for the browser test

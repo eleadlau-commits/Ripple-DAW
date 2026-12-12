@@ -18,6 +18,7 @@ pub mod link;
 pub mod midi;
 pub mod mpe;
 pub mod plugin;
+pub mod push_display;
 pub mod routing;
 #[cfg(feature = "sim")]
 pub mod sim;
@@ -1088,6 +1089,12 @@ pub enum Msg {
         #[serde(default)]
         tracks: Vec<usize>,
     },
+    /// A frame for Push 2's display ([`push_display`]): its pixels packed as runs, in base64;
+    /// empty lets the display go dark.
+    Pushdisplay {
+        #[serde(default)]
+        data: String,
+    },
     /// MPE input on or off for every MIDI input (one that sends its MPE Configuration Message
     /// is MPE anyway): [`mpe`].
     Midimpe {
@@ -1376,6 +1383,8 @@ pub struct Backend {
     midi_mapped: Arc<midi::Mapped>,
     /// Grid controllers' pads as notes (`surfacepads`).
     surface_pads: Arc<surface::Pads>,
+    /// Push 2's display over USB (`pushdisplay`).
+    pub push_display: push_display::Display,
     /// Where plug-ins are looked for.
     pub folders: Vec<PathBuf>,
     takes: Vec<Recording>,
@@ -1428,6 +1437,7 @@ impl Backend {
             midi_targets: Default::default(),
             midi_mapped: Default::default(),
             surface_pads: Default::default(),
+            push_display: Default::default(),
             folders: ripple_vst3::standard_folders(),
             takes: Vec::new(),
             spectrum: None,
@@ -2202,6 +2212,16 @@ impl Backend {
                 pads,
                 tracks,
             } => self.surface_pads.set(&device, &pads, &tracks),
+            Msg::Pushdisplay { data } => {
+                let runs = if data.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    ara::unbase64(&data)
+                };
+                if let Some(runs) = runs {
+                    self.push_display.show(&runs);
+                }
+            }
             Msg::Midimapped { ccs, notes, maps } => match maps {
                 Some(list) => self.midi_mapped.set_entries(list),
                 None => self.midi_mapped.set(&ccs, &notes),

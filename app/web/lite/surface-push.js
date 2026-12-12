@@ -38,6 +38,34 @@ export function pushPaletteEntry(i, [r, g, b]) {
   return [...PUSH_SYSEX, 0x03, i & 127, ...two(r), ...two(g), ...two(b), ...two(w), 0xf7];
 }
 
+// The touch strip: touching it sends note 12 (127 touched, 0 let go); its position comes as
+// pitch bend (14 bits, 8 used; 8192 the centre) or as the mod wheel (CC 1), as its
+// configuration says (SysEx 17h, one byte of flags):
+//   bit 0 LEDs by Push (0) or host, 1 host sends values (0) or SysEx, 2 pitch bend (0) or mod
+//   wheel, 3 LEDs a bar (0) or a point, 4 bar from the bottom (0) or centre, 5 autoreturn,
+//   6 autoreturn to the bottom (0) or centre.
+// Ripple uses the manual's two examples: 0x68 (a point that springs back to the centre, pitch
+// bend: the default) and 0x0C (a bar from the bottom that stays, mod wheel).
+export const TOUCH_STRIP_NOTE = 12;
+export const STRIP_CONFIG = { bend: 0x68, mod: 0x0c };
+export const pushStripConfig = (mode) => [...PUSH_SYSEX, 0x17, STRIP_CONFIG[mode] ?? STRIP_CONFIG.bend, 0xf7];
+// The display's backlight (SysEx 08h, 0..255 as 7 low bits and 1 high bit): off until set.
+export const pushDisplayBrightness = (b) => [...PUSH_SYSEX, 0x08, b & 127, (b >> 7) & 1, 0xf7];
+
+// Note repeat's rates, by scene button (Push 2's map labels them: CC 36 1/4 at the bottom to
+// CC 43 1/32t at the top), in beats.
+export const REPEAT_RATES = [
+  { cc: 36, name: '1/4', beats: 1 }, { cc: 37, name: '1/4t', beats: 2 / 3 },
+  { cc: 38, name: '1/8', beats: 1 / 2 }, { cc: 39, name: '1/8t', beats: 1 / 3 },
+  { cc: 40, name: '1/16', beats: 1 / 4 }, { cc: 41, name: '1/16t', beats: 1 / 6 },
+  { cc: 42, name: '1/32', beats: 1 / 8 }, { cc: 43, name: '1/32t', beats: 1 / 12 },
+];
+
+// Push 2's display over USB (vendor 0x2982, product 0x1967, interface 0, bulk OUT endpoint 1):
+// 960 × 160 pixels; the desktop app sends the frames (ripple-native push_display.rs), the page
+// draws them (push-display.js).
+export const DISPLAY = { width: 960, height: 160 };
+
 // The buttons Ripple uses, by CC (Push 2's MIDI mapping).
 export const PUSH_BUTTONS = {
   up: 46, down: 47, left: 44, right: 45,
@@ -46,6 +74,8 @@ export const PUSH_BUTTONS = {
   device: 110, mix: 112, clip: 113, browse: 111,
   play: 85, record: 86, undo: 119, delete: 118, shift: 49, select: 48,
   mute: 60, solo: 61, stopClip: 29, metronome: 9, master: 28,
+  // Push depth (surface-depth.js): Repeat, Duplicate, Quantize, Fixed Length.
+  repeat: 56, duplicate: 88, quantize: 116, fixedLength: 90,
   // The display's upper row (CC 102..109) and lower row (CC 20..27) of buttons.
   ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`upper${i}`, 102 + i])),
   ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`lower${i}`, 20 + i])),
@@ -60,10 +90,12 @@ export const PUSHES = [
     kind: 'grid',
     match: /push ?2/i,
     port: /midi(in|out)2|user port|:1$/i,
-    init: [pushMode(1), [0xfa]],
-    exit: [pushMode(0)],
+    init: [pushMode(1), [0xfa], pushStripConfig('bend'), pushDisplayBrightness(255)],
+    exit: [pushStripConfig('bend'), pushMode(0)],
     grid: PUSH_GRID,
     rgb: { kind: 'push' },
+    strip: true,
+    display: true,
   },
   {
     id: 'push-3',
@@ -75,8 +107,19 @@ export const PUSHES = [
     exit: [],
     grid: PUSH_GRID,
     rgb: { kind: 'push-default' },
+    strip: true,
   },
 ];
+
+// Push 3 with its full palette: Push 2's palette SysEx (03h entries, 05h reapply), which
+// Ableton documents for Push 2; Push 3's own manual documents no SysEx, so this is the user's
+// choice (the Control Surface panel's "Push 3: full colours"), off by default. Off, its pads
+// keep to the documented default entries below.
+export function push3Colours(full) {
+  const p3 = PUSHES.find((s) => s.id === 'push-3');
+  p3.rgb = { kind: full ? 'push' : 'push-default' };
+  return p3;
+}
 
 // The documented default palette entries (Push 3, and Push 2 before its palette is written).
 export const PUSH_DEFAULTS = [[0, [0, 0, 0]], [122, [204, 204, 204]], [123, [64, 64, 64]], [124, [20, 20, 20]], [125, [0, 0, 255]], [126, [0, 255, 0]], [127, [255, 0, 0]]];

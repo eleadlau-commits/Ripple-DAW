@@ -181,3 +181,51 @@ fn push_pads_play_a_scale_from_the_pages_table() {
         "a note outside the table plays nothing"
     );
 }
+
+/// Push 2's display from the page: a frame packed as runs (as `push-display.js` packs it) goes
+/// through the `pushdisplay` message and comes out in the manual's format: 160 lines of 2,048
+/// bytes, each pixel 16 bits little endian (red low, blue high), XORed with E7 F3 E7 FF; an
+/// empty message lets the display go dark. Without a Push 2 here, nothing is written.
+#[test]
+fn push_display_frames_come_out_in_the_manuals_format() {
+    use ripple_native::push_display::{pixel, FRAME_BYTES, HEIGHT, LINE_BYTES, WIDTH, XOR};
+    let (mut b, _engine) = Backend::new(config(512));
+    // The top line red, the rest black: two runs.
+    let mut runs = Vec::new();
+    for (n, p) in [(WIDTH as u16, pixel(255, 0, 0)), (0xffff, 0), (0xffff, 0)] {
+        runs.extend_from_slice(&n.to_le_bytes());
+        runs.extend_from_slice(&p.to_le_bytes());
+    }
+    let rest = (WIDTH * HEIGHT - WIDTH - 2 * 0xffff) as u16;
+    runs.extend_from_slice(&rest.to_le_bytes());
+    runs.extend_from_slice(&0u16.to_le_bytes());
+    b.handle(msg(
+        json!({ "type": "pushdisplay", "data": ripple_native::ara::base64(&runs) }),
+    ));
+    let f = b.push_display.current().expect("a frame");
+    assert_eq!(f.len(), FRAME_BYTES);
+    assert_eq!(FRAME_BYTES, 160 * 2048);
+    // Red is 0x001F: 1F 00 on the wire before the XOR.
+    assert_eq!(&f[0..4], &[0x1f ^ XOR[0], XOR[1], 0x1f ^ XOR[2], XOR[3]]);
+    assert_eq!(
+        &f[1918..1920],
+        &[0x1f ^ XOR[2], XOR[3]],
+        "the last pixel of the top line"
+    );
+    assert!(
+        f[1920..LINE_BYTES].chunks(4).all(|c| c == XOR),
+        "the filler"
+    );
+    assert!(
+        f[LINE_BYTES..].chunks(4).all(|c| c == XOR),
+        "black lines are the pattern itself"
+    );
+    // Not one frame: the last stays.
+    b.handle(msg(
+        json!({ "type": "pushdisplay", "data": ripple_native::ara::base64(&runs[..8]) }),
+    ));
+    assert!(b.push_display.current().is_some());
+    b.handle(msg(json!({ "type": "pushdisplay", "data": "" })));
+    assert!(b.push_display.current().is_none(), "dark");
+    assert!(!b.push_display.open());
+}

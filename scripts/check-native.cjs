@@ -968,6 +968,33 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     });
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'surfacepads' && m.pads.length === 0), null, { timeout: 5000 });
 
+    // Push depth (M24): the page draws Push 2's display and the app writes it over USB
+    // (pushdisplay: 16-bit pixels packed as runs, a whole 960 × 160 frame); the strip's touch is
+    // taken (not played); Repeat takes the pads back from the app while it is on.
+    // (A frame goes out when the picture changes: ask for one now.)
+    await page.evaluate(() => { window.rippleSurface.surfaces.display.state.key = ''; });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pushdisplay' && m.data), null, { timeout: 5000 });
+    const px = await page.evaluate(() => {
+      const b = atob(window.__sent.filter((m) => m.type === 'pushdisplay' && m.data).at(-1).data);
+      let n = 0;
+      for (let i = 0; i + 3 < b.length; i += 4) n += b.charCodeAt(i) | (b.charCodeAt(i + 1) << 8);
+      return { n, bytes: b.length };
+    });
+    assert.equal(px.n, 960 * 160, 'one whole frame');
+    assert.ok(px.bytes < 200000, `packed (${px.bytes} bytes)`);
+    console.log(`  native: Push 2 display frame, ${px.bytes} bytes packed (307,200 raw)`);
+    assert.ok(await page.evaluate(() => window.rippleSurface.surfaces.taken().some((x) => x.device === 'MIDIIN2 (Ableton Push 2)' && x.type === 'note' && x.number === 12)), 'the strip\'s touch is mapped away from the app\'s keyboard path');
+    await page.evaluate(() => {
+      window.__sent.length = 0;
+      const cc = (n) => { window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: n, value: 1 }); window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: n, value: 0 }); };
+      cc(50); // Note
+    });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'surfacepads' && m.pads.length === 64), null, { timeout: 5000 });
+    await page.evaluate(() => { window.__sent.length = 0; window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 56, value: 1 }); window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 56, value: 0 }); });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'surfacepads' && m.pads.length === 0), null, { timeout: 5000 });
+    await page.evaluate(() => { window.__sent.length = 0; window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 56, value: 1 }); window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 56, value: 0 }); });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'surfacepads' && m.pads.length === 64), null, { timeout: 5000 });
+
     // The first-run flow's audio step in the desktop app (palette: Audio and MIDI setup): the
     // ASIO drivers to pick from, a pick that opens, and the MIDI inputs switched on or off.
     await page.evaluate(() => { window.__sent.length = 0; ripple.commands.run('audio-setup'); });
