@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ripple-engine", "crates/ripple-wasm", "crates/ripple-host", "crates/ripple-mp3", "crates/ripple-vst3", "crates/ripple-testplug", "crates/ripple-native", "crates/ripple-desktop", "crates/ripple-physmod", "crates/ripple-ara", "crates/ripple-testara"]
+members = ["crates/ripple-engine", "crates/ripple-wasm", "crates/ripple-host", "crates/ripple-mp3", "crates/ripple-vst3", "crates/ripple-testplug", "crates/ripple-native", "crates/ripple-desktop", "crates/ripple-physmod", "crates/ripple-ara", "crates/ripple-testara", "crates/ripple-plugin", "crates/ripple-plugin-spectral"]
 
 [workspace.package]
 version = "0.1.0"

@@ -398,3 +398,11 @@ the public Live 12 manual's chapters of the same names; nothing was taken from A
 | Meld's analog engine (polyBLEP saw and pulse) | V. Välimäki and A. Huovilainen, "Antialiasing oscillators in subtractive synthesis", IEEE Signal Processing Magazine 24(2), 2007 |
 | Meld's FM engine | J. Chowning, "The synthesis of complex audio spectra by means of frequency modulation", JAES 21(7), 1973 |
 | Meld's filter (zero-delay-feedback state-variable filter) | A. Simper, "Linear trapezoidal integrated SVF" (Cytomic, 2013) |
+
+## Ripple's plug-ins (M22: `engine/crates/ripple-plugin`, `ripple-plugin-spectral`; `docs/plugin.md`)
+
+| What | Source |
+|---|---|
+| The VST3 interfaces the wrapper implements (a single-component effect: `IComponent`, `IAudioProcessor`, `IEditController`, `IProcessContextRequirements`; `IPluginFactory2`) | The `vst3` crate's bindings (coupler-rs/vst3-rs, MIT or Apache-2.0) of Steinberg's VST 3 SDK headers (MIT since VST 3.8); the SDK's documentation for how a single-component plug-in, its parameters and its state behave. No SDK code |
+| The CLAP plug-in API (entry, plug-in factory, `params`, `state`, `audio-ports`, `latency`, `tail`) | The `clap-sys` crate (MIT or Apache-2.0), Rust bindings of free-audio/clap (MIT); the CLAP headers' documentation for threading and event rules |
+| The check run in CI | free-audio/clap-validator (MIT), downloaded by the workflow, not shipped |
