@@ -4631,6 +4631,9 @@ const shot = process.argv[3];
     assert.ok(await fresh.evaluate(() => document.getElementById('recover').hidden), 'nothing left to recover');
     await fresh.close();
 
+    // The device panel (M25): the "+" popover, the splitter, the instrument list.
+    await require('./check-devpanel.cjs').checkDevPanel(browser, url);
+
     // The engine's worker threads in the browser (M23), in a context of their own.
     await require('./check-threads.cjs').checkThreads(browser, url);
 
