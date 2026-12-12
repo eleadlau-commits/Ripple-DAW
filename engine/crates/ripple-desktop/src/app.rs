@@ -287,6 +287,60 @@ fn write_takes(takes: &[ripple_engine::Recording]) -> Vec<u8> {
     out
 }
 
+/// Separate to Stems (ripple_plugin_stems::jobs): GET /stems/model says whether Demucs is here
+/// yet; POST /stems?quality= with a recording (as POST /sample's body) starts a separation and
+/// answers its job; GET /stems?job= its progress; GET /stems/result?job= its four stems (once);
+/// DELETE /stems?job= cancels it.
+fn stems_route(
+    jobs: &ripple_plugin_stems::jobs::Jobs,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+) -> Response<Cow<'static, [u8]>> {
+    use ripple_plugin_stems::demucs::Quality;
+    let json = |v: Value| {
+        respond(
+            StatusCode::OK,
+            "application/json",
+            v.to_string().into_bytes(),
+        )
+    };
+    let gone = || {
+        respond(
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            b"no such separation".to_vec(),
+        )
+    };
+    let job = places::query_param(query, "job")
+        .and_then(|j| j.parse::<u64>().ok())
+        .unwrap_or(0);
+    match (method, path) {
+        ("GET", "/stems/model") => json(ripple_plugin_stems::jobs::model_status()),
+        ("POST", "/stems") => match read_sample(body) {
+            Some((l, r)) => {
+                let q = Quality::parse(&places::query_param(query, "quality").unwrap_or_default());
+                json(json!({ "job": jobs.start(l, r, q) }))
+            }
+            None => respond(
+                StatusCode::BAD_REQUEST,
+                "text/plain",
+                b"bad recording".to_vec(),
+            ),
+        },
+        ("GET", "/stems") => jobs.status(job).map_or_else(gone, json),
+        ("GET", "/stems/result") => jobs.take(job).map_or_else(gone, |b| {
+            respond(StatusCode::OK, "application/octet-stream", b)
+        }),
+        ("DELETE", "/stems") => {
+            jobs.cancel(job);
+            json(json!({}))
+        }
+        _ => gone(),
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let root = web_root()?;
     let (backend, engine) = Backend::new(config(4096));
@@ -428,6 +482,8 @@ pub fn run() -> Result<(), String> {
     let rendered_proto = rendered.clone();
     let rendered_ipc = rendered.clone();
     let rendered_loop = rendered.clone();
+    // Separate to Stems: Demucs through ONNX Runtime on this machine, a job per recording.
+    let stem_jobs = Arc::new(ripple_plugin_stems::jobs::Jobs::default());
     let webview = WebViewBuilder::new()
         .with_initialization_script(format!(
             "window.__RIPPLE_NATIVE__ = {};",
@@ -533,6 +589,9 @@ pub fn run() -> Result<(), String> {
                         Ok(bytes) => respond(StatusCode::OK, "application/octet-stream", bytes),
                         Err(e) => respond(StatusCode::FORBIDDEN, "text/plain", e.into_bytes()),
                     }
+                }
+                (method, "/stems" | "/stems/model" | "/stems/result") => {
+                    stems_route(&stem_jobs, method, &path, req.uri().query().unwrap_or(""), req.body())
                 }
                 ("GET", "/takes") => {
                     let takes = b_proto.lock().unwrap().take_takes();

@@ -507,3 +507,14 @@ THE POSSIBILITY OF SUCH DAMAGE.
 | The VST3 interfaces the wrapper implements (a single-component effect: `IComponent`, `IAudioProcessor`, `IEditController`, `IProcessContextRequirements`; `IPluginFactory2`) | The `vst3` crate's bindings (coupler-rs/vst3-rs, MIT or Apache-2.0) of Steinberg's VST 3 SDK headers (MIT since VST 3.8); the SDK's documentation for how a single-component plug-in, its parameters and its state behave. No SDK code |
 | The CLAP plug-in API (entry, plug-in factory, `params`, `state`, `audio-ports`, `latency`, `tail`) | The `clap-sys` crate (MIT or Apache-2.0), Rust bindings of free-audio/clap (MIT); the CLAP headers' documentation for threading and event rules |
 | The check run in CI | free-audio/clap-validator (MIT), downloaded by the workflow, not shipped |
+
+## Ripple Stems (M23 W5: `engine/crates/ripple-plugin-stems`; the desktop's Separate to Stems; `app/web/lite/stems-native.js`)
+
+| What | Source |
+|---|---|
+| Demucs v4 (htdemucs) and the processing around it, ported again to Rust (`demucs.rs`, `dsp.rs`) from the page's `demucs.js` and `spectral.js`, step for step | As in *Stem separation and audio to MIDI* above (Demucs 4.0.1, **MIT licence**, Meta Platforms, Inc.; the same published methods for the FFT, STFT and resampler). Checked against the same PyTorch fixture (`app/web/lite/fixtures/ml-reference.json`) |
+| Sharing the residual among the stems by their loudness (`share_residual`, `shareResidual`) | Ripple's own |
+| ONNX Runtime 1.31.1, Microsoft's release build (`onnxruntime.dll`, `libonnxruntime.so`), loaded at run time; shipped beside `ripple-workspace.exe` and inside the Ripple Stems bundle with its `LICENSE` and `ThirdPartyNotices.txt` (`scripts/onnxruntime.sh`) | https://github.com/microsoft/onnxruntime, **MIT licence**, Copyright (c) Microsoft Corporation |
+| The `ort` crate 2.0.0-rc.15 (Rust bindings of ONNX Runtime's C API, `load-dynamic`) | pykeio/ort, https://github.com/pykeio/ort, **MIT OR Apache-2.0** |
+| The ARA 2 plug-in side (document controller, playback renderer) | The ARA API headers (Celemony, **Apache-2.0**; `ripple-ara`), modelled on Ripple's own `ripple-testara` |
+| The tests' stand-in model (`tests/fixtures/tiny-demucs.onnx`, `tools/models/make_tiny_demucs.py`) | Ripple's own, made with the `onnx` Python package (Apache-2.0), not shipped |
