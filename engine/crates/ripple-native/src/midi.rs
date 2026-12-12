@@ -429,6 +429,8 @@ struct State {
     on_control: OnControl,
     /// Each device's MPE state, by its name.
     mpe: Vec<(String, Mpe)>,
+    /// Grid controllers' pads played as notes ([`crate::surface`]).
+    pads: Option<Arc<crate::surface::Pads>>,
 }
 
 impl State {
@@ -489,6 +491,30 @@ impl State {
                 velocity,
                 channel: id,
             } => {
+                // A grid controller's pad: the note it stands for, on its tracks; the page hears
+                // the press (its light) and the note (to record it).
+                if let Some(p) = self
+                    .pads
+                    .as_ref()
+                    .and_then(|p| p.press(device, pitch, velocity))
+                {
+                    self.router
+                        .route_channel(p.pitch, velocity, 0, p.tracks, |track, v| {
+                            live.send(LiveNote {
+                                track,
+                                pitch: p.pitch,
+                                velocity: v,
+                                at,
+                                kind: EventKind::Note,
+                                channel: 0,
+                            });
+                        });
+                    let t = record_seconds(played, clock);
+                    (self.on_note)(device, channel, pitch, velocity, t);
+                    let named = format!("{device}{}", crate::surface::PADS_SUFFIX);
+                    (self.on_note)(&named, channel, p.pitch, velocity, t);
+                    return;
+                }
                 // A mapped note presses its control; a note-off still ends one held from before.
                 let targets = if self.mapped.note(device, channel, pitch) {
                     Tracks::default()
@@ -608,6 +634,7 @@ impl MidiInputs {
                 on_note,
                 on_control,
                 mpe: Vec::new(),
+                pads: None,
             })),
             names: Vec::new(),
             #[cfg(windows)]
@@ -619,6 +646,14 @@ impl MidiInputs {
     pub fn on_clock(&self, f: OnClock) {
         if let Ok(mut s) = self.state.lock() {
             s.on_clock = Some(f);
+        }
+    }
+
+    /// Where grid controllers' pads are looked up ([`crate::surface`]; the backend's
+    /// [`crate::Backend::surface_pads`]).
+    pub fn set_pads(&self, pads: Arc<crate::surface::Pads>) {
+        if let Ok(mut s) = self.state.lock() {
+            s.pads = Some(pads);
         }
     }
 

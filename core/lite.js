@@ -193,6 +193,8 @@ export * from './steps.js';
 export { GRAIN_MODES, GRANULATOR_FLOATS, GRANULATOR_PRESETS, granulatorOf, granulatorFloats, granulatorPreset, grainWindow } from './granular.js';
 import { granulatorOf } from './granular.js';
 export * from './tension.js';
+// Control surface Custom Layouts (room.surfaceLayouts): see core/surface.js.
+export * from './surface.js';
 import { activeTake, addMarker, addTake, chooseTake, itemOf, itemsIn, makeItem, newId, removeItem, removeMarker, roomOf, updateItem, updateMarker, updateRoom } from './model.js';
 
 export const RATE = 48000; // Ripple's one sample rate
