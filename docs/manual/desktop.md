@@ -21,7 +21,8 @@ Each song has a folder in `Documents\Ripple Workspace`. Its exports, frozen trac
 Ripple finds VST3 plug-ins in `C:\Program Files\Common Files\VST3`.
 
 - Add one from the **Plug-ins** device on the selected track: up to four effects, and an instrument on an instrument track.
-- Click a plug-in's name for its parameters. **Edit** opens its own window, for a plug-in that runs **In app** (see below).
+- Click a plug-in's name for its parameters. **Edit** opens the plug-in's own window, sandboxed or not. It opens over the app (each new one a step down and to the right), stays above it, and can be resized from its edge or by the plug-in. **Edit** again brings it to the front. A sandboxed plug-in's window belongs to its sandbox: if the plug-in crashes, only its window closes.
+- If a sandboxed plug-in's window can't open, a card offers **Run in the app**: it moves the plug-in into the app (one undo step) and opens its window there.
 - Plug-ins are saved in the song with their settings.
 
 **ARA plug-ins**, such as Melodyne, work on audio tracks: they play the track's clips and let you edit them in their window. Their edits are saved with the song.
@@ -30,11 +31,11 @@ Ripple finds VST3 plug-ins in `C:\Program Files\Common Files\VST3`.
 
 Each plug-in runs in a sandbox: a process of its own. If it crashes, it goes silent and the song plays on. An effect is bypassed and an instrument goes quiet. A card under its slot says so: **Restart** loads it again with its last settings.
 
-- **In app** on a plug-in's row runs that one plug-in inside the app instead. Its own window then opens with **Edit**, but a crash can close the app. Click it again to put the plug-in back in a sandbox. The choice is kept in the song and can be undone.
+- **In app** on a plug-in's row runs that one plug-in inside the app instead. A crash can then close the app. Click it again to put the plug-in back in a sandbox. The choice is kept in the song and can be undone.
 - **Run plug-ins in sandboxes** (palette) turns sandboxes off or on for every plug-in on this computer. Each plug-in is loaded again with its settings.
 - ARA plug-ins always run in the app.
 
-A sandboxed plug-in adds a little work to each block, so a song with many of them takes more of the CPU.
+A sandboxed plug-in adds a little work to each block, so a song with many of them takes more of the CPU. Sandboxed plug-ins next to each other in a chain play each block in one round trip, each handing its sound straight to the next, so a chain of them costs little more than one. Tracks with sandboxed plug-ins render a few blocks ahead while the song plays; when the computer falls behind, Ripple renders a block or two further ahead for a while.
 
 ### Isolate patches
 

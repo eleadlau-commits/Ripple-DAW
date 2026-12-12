@@ -211,7 +211,14 @@ const MERGED = {
     ['W8 Crash isolation', /sandboxes by default/],
   ],
   M25: [
+    ['W1 Plug-in windows in the sandbox', /sandboxed plug-in's own window/],
+    ['W2 A layout that fits', /⋯ menu/],
+    ['W3 The device panel', /searchable popover/],
+    ['W4 First use', /first Space launches a scene/],
+    ['W5 Lessons', /Lessons in Help/],
     ['W6 Docs that stay current', /manual is up to date/],
+    ['W7 Sandbox cost', /play as a run/],
+    ['W8 Live 13\'s small gaps', /Drum Synth gets Rimshot/],
   ],
 };
 

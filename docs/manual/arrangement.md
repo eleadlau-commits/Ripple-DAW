@@ -16,7 +16,7 @@ The Arrangement is the song laid out in time: a row per track, clips along it, b
 - Drag a clip's edges to trim it, and the small squares at its top corners to fade it in or out.
 - **←** and **→** nudge the selection by a beat (with Shift, a bar).
 - **Ctrl+E** splits at the playhead, **Ctrl+D** duplicates, **Ctrl+C**, **Ctrl+X** and **Ctrl+V** copy, cut and paste at the playhead.
-- **Delete** removes the selected clips. Recordings go to the bin on the right, so nothing is lost.
+- **Delete** removes the selected clips. Recordings go to the Bin on the right, so nothing is lost; the Bin shows once it holds something.
 - **Ctrl+J** consolidates clips into one, **Ctrl+Alt+F** crossfades clips where they meet, **Ctrl+Alt+R** reverses audio, and **Ctrl+Shift+J** crops clips to what they show.
 
 The grid follows the zoom. **Ctrl+1** and **Ctrl+2** make it narrower or wider, and **Ctrl+4** turns snapping on or off. Hold Alt while dragging to move freely.

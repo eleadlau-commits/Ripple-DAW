@@ -186,6 +186,11 @@ export function withKeys(text, cmd) {
   }).join('');
 }
 
+// A parsed lesson as Markdown again (for Help's search): its title, about and steps.
+export function lessonMarkdown(t) {
+  return [`# ${t.title}`, t.about, ...t.steps.flatMap((s) => [`## ${s.title}`, s.text])].filter(Boolean).join('\n\n');
+}
+
 // The `sel@n` target syntax: [selector, n].
 export function splitTarget(t) {
   const m = /^(.*)@(\d+)$/.exec(t);
@@ -456,8 +461,18 @@ export function createLessons({ commands, probe = () => globalThis.ripple, base 
     card.style.top = `${y}px`;
   }
 
+  // Every lesson as a page for Help's search: [{ id, title, md }] (ids `lesson-<id>`).
+  async function pages() {
+    const out = [];
+    for (const l of LESSONS) {
+      try { const t = await textOf(l.id); out.push({ id: `lesson-${l.id}`, title: `Lesson: ${t.title}`, md: lessonMarkdown(t) }); } catch { /* left out */ }
+    }
+    return out;
+  }
+
   return {
     list,
+    pages,
     start,
     stop,
     showMe,

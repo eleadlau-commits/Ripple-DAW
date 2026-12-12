@@ -112,6 +112,11 @@ module.exports = async function checkHelp(browser, url, errors) {
     await p.click('#help .help-hit');
     assert.equal((await shown()).page, 'mixer');
     assert.equal(await p.inputValue('#help .help-search'), '');
+    // It finds the lessons' steps too: a hit opens the Lessons tab.
+    await p.fill('#help .help-search', 'solo the drums');
+    await p.waitForFunction(() => [...document.querySelectorAll('#help .help-hit')].some((a) => /Lesson: Make a beat/.test(a.textContent)), null, { timeout: 5000 });
+    await p.click('#help .help-hit:has-text("Lesson: Make a beat")');
+    await p.waitForSelector('#help .help-page[data-page="lessons"] .ls-item[data-lesson="make-a-beat"]', { timeout: 5000 });
 
     // Keys still reach the song while Help is open: Space plays.
     await p.focus('#help .help-page');
