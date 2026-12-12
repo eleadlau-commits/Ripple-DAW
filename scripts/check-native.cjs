@@ -924,6 +924,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     // Push depth (M24): the page draws Push 2's display and the app writes it over USB
     // (pushdisplay: 16-bit pixels packed as runs, a whole 960 × 160 frame); the strip's touch is
     // taken (not played); Repeat takes the pads back from the app while it is on.
+    // (A frame goes out when the picture changes: ask for one now.)
+    await page.evaluate(() => { window.rippleSurface.surfaces.display.state.key = ''; });
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pushdisplay' && m.data), null, { timeout: 5000 });
     const px = await page.evaluate(() => {
       const b = atob(window.__sent.filter((m) => m.type === 'pushdisplay' && m.data).at(-1).data);
