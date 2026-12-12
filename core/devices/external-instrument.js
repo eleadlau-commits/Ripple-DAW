@@ -68,9 +68,10 @@ function card(kit) {
     const { x, num: knob } = kitFor(t, FIELD, externalInstrumentOf, 'External Instrument');
     const native = !!engine?.native;
     const commit = (label, next) => change(label, (w, r) => setInst(w, r, t, { [FIELD]: externalInstrumentOf(next) }));
-    // Its device's id (a rack chain's proxy names it), whose key finds its meter.
+    // Its device (a rack chain's proxy names it), whose song-unique key (its uid) finds its meter.
     const id = t.__dev ?? L?.topInstrument?.(t.devices || [])?.id ?? null;
-    const key = id ? keyOf(id) : 0;
+    const dev = id ? L?.findDevice?.(t.devices || [], id) : null;
+    const key = id ? keyOf(dev?.uid || id) : 0;
     const ins = engine?.status?.external?.ins || engine?.status?.audio?.inputs || 2;
     const names = engine?.status?.sync?.outputs || [];
     const port = portSelect(h, x.midiTo, names, (v) => commit('External Instrument: MIDI To', { ...x, midiTo: v }));
@@ -126,7 +127,7 @@ export default registerInstrument({
     code: 112, layout: EXTERNAL_INSTRUMENT_LAYOUT,
     params: [kp('gain', 'External Instrument gain', GAIN_MIN, GAIN_MAX, 'dB')],
     // The holder's numbers are the instrument's, with the key of the device's id.
-    floats: (dv) => externalInstrumentFloats(externalInstrumentOf(dv), dv.id),
+    floats: (dv) => externalInstrumentFloats(externalInstrumentOf(dv), dv.uid || dv.id),
   },
   card,
   desktop: true,

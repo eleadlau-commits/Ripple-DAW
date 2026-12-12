@@ -37,7 +37,7 @@ function card(kit) {
       knob('Level', 'level', { min: 0, max: 10, step: 0.01, reset: 5, show: volts }),
       knob('Offset', 'cvOffset', { min: -10, max: 10, step: 0.01, reset: 0, show: volts }),
       channelPick(kit, 'Out', 'out', x.out, 'Out', (v) => commit('CV Envelope Follower out', 'out', v)),
-      reading(kit, boardSlot(x.id), (w) => volts(w[0])));
+      reading(kit, boardSlot(x), (w) => volts(w[0])));
     lay(kit, d, follow, out, desktopNote(kit), kit.mapList(x, commit, t, 'CV Envelope Follower'));
     return d;
   };
@@ -55,7 +55,7 @@ export default registerDevice({
       kp('fall', 'CV Envelope Follower fall', 1, 5000, 'ms', true), kp('level', 'CV Envelope Follower level', 0, 10, 'V'),
       kp('cvOffset', 'CV Envelope Follower offset', -10, 10, 'V'),
     ],
-    floats: (d, _ctx, v) => [...v, boardSlot(d.id)],
+    floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card,
   check: { card: 'cv-follower' },

@@ -17,7 +17,7 @@ import { createDevices } from './devices.js';
 import { syncPatchFolder } from './pd-card.js'; // also gives the patch devices their cards
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
-import { createMidiInput, notesFrom } from './midi-input.js';
+import { createMidiInput, notesFrom, EXPR_CODE } from './midi-input.js';
 import { exprInBeats } from './mpe.js';
 import { detectTempo, barsOf, passesOf, takeNotes, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
@@ -43,8 +43,11 @@ import { createInfo } from './info.js';
 import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import { createConvert } from './convert.js';
+import { createFirstRun } from './firstrun.js';
+import { TEMPLATES, templateOf, buildTemplate } from './templates/index.js';
+import { createEmptyStates } from './empty.js';
 import * as A from '../../../core/arrange.js';
-import { Autosave, idbStore, memoryStore, holdSession, when, projectFolder } from './autosave.js';
+import { Autosave, idbStore, memoryStore, holdSession, when, projectFolder, recoveryPlan } from './autosave.js';
 import { pack } from '../../../core/bundle.js';
 import * as handoff from './handoff.js';
 import * as L from '../../../core/lite.js';
@@ -543,6 +546,11 @@ const padNotes = {
     padHeld.set(p, ui.lane);
     engine.noteOn(ui.lane, p, v / 127);
   },
+  // A pad's pressure (Push's polyphonic aftertouch) on the note it holds.
+  pressure(p, v) {
+    if (padHeld.has(p)) engine.control?.(padHeld.get(p), EXPR_CODE.pressure, p, v);
+    else midi.expression('pressure', p, v);
+  },
   off(p) {
     if (padHeld.has(p)) { engine.noteOff(padHeld.get(p), p); padHeld.delete(p); } else midi.noteOff(p);
   },
@@ -620,7 +628,7 @@ async function freeze(lane = ui.lane) {
   const inside = L.frozenGroupAbove(ui.tracks, lane);
   if (inside != null) return toast(`${t.name} is inside ${ui.tracks[inside].name}, which is frozen`);
   if (t.frozen) return unfreeze(lane);
-  const block = L.groupFreezeBlock(song.world, song.roomId, lane);
+  const block = L.freezeRefusal(t, ui.tracks, { desktop: !!engine.native }) || L.groupFreezeBlock(song.world, song.roomId, lane);
   if (block) return toast(block);
   if (freezing != null) return toast('Still freezing another track');
   freezing = lane;
@@ -632,7 +640,7 @@ async function freeze(lane = ui.lane) {
     const how = sending ? `its bus; ${sending === 1 ? 'a track plays into its sends' : `${sending} tracks play into their sends`}, the rest rest` : 'its bus; its tracks rest';
     toast(f ? `Froze ${t.name}${t.group ? ` (${how})` : ''}` : `${t.name} has no clips to freeze`);
   } catch (err) {
-    toast(`Freeze failed: ${err.message}`);
+    toast(err.message === 'cancelled' ? 'Freeze cancelled' : `Freeze failed: ${err.message}`);
   } finally {
     freezing = null;
   }
@@ -657,7 +665,7 @@ song.onFrozenEdit = (lane) => {
 async function flatten(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
-  const block = !t.frozen && L.groupFreezeBlock(song.world, song.roomId, lane);
+  const block = !t.frozen && (L.freezeRefusal(t, ui.tracks, { desktop: !!engine.native }) || L.groupFreezeBlock(song.world, song.roomId, lane));
   if (block) return toast(block);
   if (freezing != null) return toast('Still freezing another track');
   freezing = lane;
@@ -666,7 +674,7 @@ async function flatten(lane = ui.lane) {
     const made = await flattenTrack(song, lane);
     toast(made ? `Flattened ${t.name}: it plays its recording as a clip${t.group ? '; its tracks are gone (undo brings them back)' : ''}` : `${t.name} has nothing to flatten`);
   } catch (err) {
-    toast(`Flatten failed: ${err.message}`);
+    toast(err.message === 'cancelled' ? 'Flatten cancelled' : `Flatten failed: ${err.message}`);
   } finally {
     freezing = null;
   }
@@ -2874,23 +2882,61 @@ song.onChange(() => autosave.changed());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') autosave.flush(); });
 window.addEventListener('pagehide', () => autosave.flush());
 
-// Offers what a crashed (or closed) page kept: the newest first, one at a time.
+// What a crashed, killed or closed page kept, the newest first, one at a time. Opened empty,
+// the page brings it back at once with a "Recovered" note (Discard goes back to an empty
+// song); opened with a song of its own (?demo, Flowstate's), it offers it instead.
+const startQuery = new URLSearchParams(location.search);
+let recoveryAsked = false;
 async function offerRecovery() {
   const [r] = await autosave.pending().catch(() => []);
   const box = $('recover');
-  if (!r) { box.hidden = true; return; }
-  $('recover-text').textContent = `Recover unsaved changes to “${r.title}” from ${when(r.savedAt)}?`;
-  box.hidden = false;
-  $('recover-go').onclick = async () => {
-    if (song.dirty && !confirm('Recovering replaces the open song, which has unsaved changes. Recover anyway?')) return;
-    box.hidden = true;
+  const first = !recoveryAsked;
+  recoveryAsked = true;
+  const plan = recoveryPlan({
+    pending: r ? [r] : [],
+    opening: startQuery.has('demo') || startQuery.get('from') === 'flowstate',
+    untouched: first && !song.dirty && !song.undos.length && !song.clips().length,
+  });
+  if (plan === 'none') { box.hidden = true; return; }
+  // Opens the record's song as this page's: unsaved, kept by this page before the old copy goes.
+  const recover = async () => {
     const b = await autosave.load(r);
     await openText(pack({ room: b.room, items: b.items, links: b.links, comments: b.comments }, b.files), `recovered from ${when(r.savedAt)}`);
-    // Still not in a file: unsaved, and kept by this page from now on before the old copy goes.
+    if (!song.roomId || song.room?.id !== b.room?.id) return false;
     song.dirty = true;
     song.emit();
     await autosave.flush();
     await autosave.discard(r);
+    return true;
+  };
+  if (plan === 'restore') {
+    box.hidden = true;
+    if (!(await recover())) return offerRecovery();
+    box.classList.add('recovered');
+    $('recover-text').textContent = `Recovered “${song.room.title}” from ${when(r.savedAt)}. It isn't saved yet.`;
+    $('recover-go').textContent = 'OK';
+    $('recover-discard').textContent = 'Discard';
+    box.hidden = false;
+    $('recover-go').onclick = () => { box.hidden = true; box.classList.remove('recovered'); offerRecovery(); };
+    $('recover-discard').onclick = async () => {
+      if (!confirm(`Discard the recovered “${song.room.title}”? It can't be recovered after this.`)) return;
+      box.hidden = true;
+      box.classList.remove('recovered');
+      await autosave.saved();
+      song.newSong();
+      view.fit(0);
+      offerRecovery();
+    };
+    return;
+  }
+  $('recover-text').textContent = `Recover unsaved changes to “${r.title}” from ${when(r.savedAt)}?`;
+  $('recover-go').textContent = 'Recover';
+  $('recover-discard').textContent = 'Discard';
+  box.hidden = false;
+  $('recover-go').onclick = async () => {
+    if (song.dirty && !confirm('Recovering replaces the open song, which has unsaved changes. Recover anyway?')) return;
+    box.hidden = true;
+    await recover();
     offerRecovery();
   };
   $('recover-discard').onclick = async () => {
@@ -2962,6 +3008,34 @@ $('versions-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (
 
 // ---- Start ----
 
+// The first run (firstrun.js): audio and MIDI, then a template (templates/); the tour and
+// What's new, also from the palette. Empty views say what to do (empty.js).
+async function openTemplate(id, ask = false) {
+  const tpl = templateOf(id);
+  if (!tpl) return false;
+  if (ask && song.dirty && !confirm('Start a new song? Unsaved changes will be lost.')) return false;
+  autosave.saved();
+  await engine.start();
+  if (tpl.build) await song.open(buildTemplate(id));
+  else { song.newSong(); await song.sync(); }
+  ui.sel = new Set();
+  view.fit(L.endOf(song.clips()));
+  view.scrollY = 0;
+  if (!!tpl.session !== session.open) toggleSession();
+  toast(tpl.build ? `${tpl.name}: press Space to play` : 'New song');
+  return true;
+}
+const firstRun = createFirstRun({ engine, midi, toast: (t) => toast(t), openTemplate });
+// The browser's chosen output, once its engine runs.
+const startEngine = engine.start.bind(engine);
+engine.start = async (...a) => { await startEngine(...a); await firstRun.applyOutput(); };
+add({ id: 'tour', name: 'Take the tour', run: () => firstRun.tour() });
+add({ id: 'whats-new', name: 'What’s new', run: () => firstRun.news() });
+add({ id: 'audio-setup', name: engine.native ? 'Audio and MIDI setup…' : 'Audio output and MIDI…', run: () => firstRun.open({ only: 'audio' }) });
+add({ id: 'new-from-template', name: 'New song from a template…', run: () => firstRun.open({ at: 'start' }) });
+for (const t of TEMPLATES) add({ id: `template-${t.id}`, name: `New song: ${t.name}`, run: () => openTemplate(t.id, true) });
+const emptyStates = createEmptyStates({ song, commands, stage: $('stage'), session: $('session'), devices: $('devices'), browser: $('browser') });
+
 // The keys chosen on this computer, now that every command is in (keymap.js).
 commands.applyOverrides(loadOverrides());
 
@@ -2974,4 +3048,5 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav }; // for the console and the browser test
+firstRun.start();
+window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav, firstRun, emptyStates }; // for the console and the browser test

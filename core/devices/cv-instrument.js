@@ -12,7 +12,7 @@
 //     legato, attack, decay (ms), sustain, release (ms), calIn (input), calRun, slot,
 //     calibrated, calA (octaves a volt), calB (log2 Hz at 0 V), cal0..cal10 (cents) }
 import { registerInstrument, kp, num, clamp, pick } from './registry.js';
-import { channelOf, channelPick, volts, ms, pct, desktopNote, poll, lay, noteName, calibrationOf, claimSlot, boardSlot, CAL_POINTS } from './cv-card.js';
+import { channelOf, channelPick, volts, ms, pct, desktopNote, poll, lay, noteName, calibrationOf, claimSlot, reserveSlot, boardSlot, CAL_POINTS } from './cv-card.js';
 
 export const CV_MOD_SOURCES = ['velocity', 'modWheel', 'pressure', 'envelope', 'bend'];
 const MOD_NAMES = { velocity: 'Velocity', modWheel: 'Mod Wheel', pressure: 'Pressure', envelope: 'Envelope', bend: 'Pitch Bend' };
@@ -88,8 +88,12 @@ function card(kit) {
     head(d, t, 'cvInstrument');
     const { x, num: knob, choice, flag } = kitFor(t, 'cvInstrument', cvInstrumentOf, 'CV Instrument');
     const commit = (label, next) => change(label, (w, r) => setInst(w, r, t, { cvInstrument: { ...x, ...next } }));
-    const key = `cvInstrument:${t.lane}:${t.__dev ?? ''}`;
-    claimSlot(key, x.slot);
+    // Its device's song-unique key (uid), which holds its board slot.
+    const id = t.__dev ?? kit.L?.topInstrument?.(t.devices || [])?.id ?? '';
+    const key = kit.L?.findDevice?.(t.devices || [], id)?.uid || `cvInstrument:${t.lane}:${id}`;
+    // A copy that saved the same slot as another (a preset, a duplicate) doesn't read it; its
+    // Calibrate takes a slot of its own.
+    const own = claimSlot(key, x.slot);
     const chan = (label, f, word, hint) => channelPick(kit, label, f, x[f], word, (v) => commit(`CV Instrument ${label.toLowerCase()}`, { [f]: v }), hint);
     const k = (label, f, o = {}) => knob(label, f, { min: RANGES[f][0], max: RANGES[f][1], step: 0.005, reset: D[f], ...o });
     const outs = group('Outputs',
@@ -117,14 +121,14 @@ function card(kit) {
     go.title = native ? 'Patch the oscillator’s output to the Calibrate input and the pitch output to its 1 V/oct input, then press: it steps −2 to +8 V and measures each' : 'Calibration needs the desktop app and a DC-coupled interface';
     go.onclick = (e) => {
       e.stopPropagation();
-      const slot = x.slot || boardSlot(key);
+      const slot = own ? x.slot : boardSlot(key, true);
       commit('CV Instrument calibrate', { calRun: x.calRun + 1, slot });
     };
     const clear = h('button', 'dev-on text', 'By hand');
     clear.title = 'Forget the calibration: a note is (note − zero note) / 12 × volts an octave';
     clear.disabled = !x.calibrated;
     clear.onclick = (e) => { e.stopPropagation(); commit('CV Instrument calibration', { calibrated: false }); };
-    if (x.slot > 0 && kit.engine?.cvBoard) {
+    if (own && kit.engine?.cvBoard) {
       poll(status, () => kit.engine.cvBoard(x.slot).then((w) => {
         const c = calibrationOf(w);
         if (!c || c.run !== x.calRun || x.calRun === 0) return;
@@ -150,8 +154,9 @@ export default registerInstrument({
   key: 'cvInstrument', name: 'CV Instrument', short: 'CV', code: 19, order: 40, desktop: true,
   about: 'Plays a modular voice from the track’s notes: a pitch CV, a gate and a modulation CV, each to an interface output. It plays one note at a time, with glide, bend range and tuning. Calibrate measures your oscillator and corrects its tuning. Desktop app only.',
   of: (x) => cvInstrumentOf(x),
-  floats: (s) => cvInstrumentFloats(s),
-  device: { code: 127, layout: CV_INSTRUMENT_LAYOUT, params: CV_INSTRUMENT_PARAMS },
+  // Its saved board slot is held from the first sync, so no other device is handed it.
+  floats: (s) => { reserveSlot(s.slot); return cvInstrumentFloats(s); },
+  device: { code: 127, layout: CV_INSTRUMENT_LAYOUT, params: CV_INSTRUMENT_PARAMS, floats: (d, _ctx, v) => { reserveSlot(d.slot); return v; } },
   card,
   presets: [
     ['Mono Voice', { pitchOut: 3, gateOut: 4 }],

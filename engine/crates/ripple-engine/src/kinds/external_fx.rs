@@ -299,6 +299,9 @@ impl ExternalFx {
         if self.meter_key != s.key {
             self.meter_key = s.key;
             self.meter = bus.meter(s.key, io.frame);
+            // A ping asked before this device met its meter is not its own (another engine's
+            // device of the same key, a real-time render's or the live one's): never re-run it.
+            self.asked = self.meter.map_or(self.asked, |m| m.wanted());
         }
         // A new ping the page asked for goes out with this block.
         if let Some(m) = self.meter {

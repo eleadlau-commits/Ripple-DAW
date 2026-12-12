@@ -78,6 +78,12 @@ export function createSurfaceHost({ song, ui, change, engine, roll = null, sessi
     selected: () => ui.lane,
     select: (lane) => selectLane(lane),
     sends: () => (song.room ? L.returnsOf(song.room).length : 2),
+    // Push's Mute and Solo (surface.js): one track's, as one undo step; Master shows the master.
+    toggle: (lane, key) => change(key === 'mute' ? 'Mute (controller)' : 'Solo (controller)', (w, r) => {
+      const t = L.tracksOf(w, r)[lane];
+      return t ? L.setTrack(w, r, lane, { [key]: !t[key] }) : null;
+    }),
+    master: () => commands?.run('master'),
   };
 
   const transport = {

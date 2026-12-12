@@ -46,9 +46,14 @@ const PUSH = {
 export const LAYOUTS = { programmer: PROGRAMMER, push: PUSH };
 export const layoutOf = (surface) => LAYOUTS[surface?.grid?.layout] || PROGRAMMER;
 
-// What a message is on `layout`: { kind: 'pad', col, row } (row 0 the top), { kind: 'scene',
-// row }, { kind: 'button', name }, { kind: 'encoder', i }, { kind: 'touch', i }, or null.
+// What a message is on `layout`: { kind: 'pad', col, row } (row 0 the top), { kind: 'pressure',
+// col, row } (a pad's polyphonic aftertouch), { kind: 'scene', row }, { kind: 'button', name },
+// { kind: 'encoder', i }, { kind: 'touch', i }, or null.
 export function pressOf(layout, type, number) {
+  if (type === 'pressure') {
+    const p = layout.padAt(number);
+    return p ? { kind: 'pressure', ...p } : null;
+  }
   if (type === 'note') {
     const p = layout.padAt(number);
     if (p) return { kind: 'pad', ...p };

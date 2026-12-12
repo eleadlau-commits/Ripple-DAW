@@ -355,16 +355,29 @@ devices write DC to an output pair).
   before the engine plays a callback the input channels devices asked for go onto the bus at the
   callback's frames; after, what devices sent is added to each output channel. A thread
   (`MidiSender`) sends queued MIDI as its frame is heard (the audio clock and the output latency).
-- **Meters and pings.** A device's settings carry a key (`external::key_of` its device's id; the
-  page's `keyOf` gives the same); `Bus::meter(key)` keeps its peaks and its last ping, which the
+- **Meters and pings.** A device's settings carry a key (`external::key_of` its device's `uid`,
+  unique across the song, where ids are unique only within a track; the page's `keyOf` gives the
+  same); `Bus::meter(key)` keeps its peaks and its last ping, which the
   desktop status lists (`external.meters`). The page asks for a ping with the `externalping`
   message (`Bus::ask_ping`); the effect sends a 63-frame m-sequence and finds its echo by
   cross-correlation, the instrument plays a note and times its attack. The page saves the round
   trip as the device's `latency`, which delay compensation counts on.
+- **Renders with hardware** (Export, Freeze, Flatten). A song whose render hears the interface
+  (`core/lite.js` `hearsInterface`: an External device on, or CV In, CV Clock In or CV Utility
+  reading an input; `rendersHardware` for the lanes rendered) can't be rendered offline. The
+  desktop app builds its engine as for any export (`OfflineBuild::realtime`) and hands it to the
+  audio callback (`external::begin_render`, one slot of atomics): each callback, once the inputs
+  are in and before the live engine plays, it plays the same frames on the live engine's clock
+  (`Engine::set_clock`), so its devices send and hear with the callback, and delay compensation
+  lines the hardware up (`export::render_realtime`, with progress and a cancel flag; the page's
+  `render` message with `realtime`, and `rendercancel`). A device that meets its meter takes
+  the ping asked last as seen, so the render's devices never re-run the live device's ping. The
+  browser refuses (`L.HARDWARE_REFUSAL`; `canFreeze`/`freezeRefusal` with `desktop: false`).
 - **Tests.** `tests/sim_external.rs` (the effect's ping on the simulated interface with a cable
   through outboard gear, to the frame, and a click through the hardware cancelling its inverted
   dry copy under delay compensation; the instrument's ping against a simulated synth and its
-  notes on their frames), `realtime_safety.rs` `external_devices_never_allocate`, the engine's
+  notes on their frames; a real-time render recording the hardware on the click's frame where
+  offline passes it dry, Cancel, and no interface), `realtime_safety.rs` `external_devices_never_allocate`, the engine's
   unit tests (`external.rs`, `kinds/external_*.rs`) and `app/web/lite/external.test.mjs`.
 
 ## The CV set and MIDI Monitor (`kinds/cv_*.rs`, `kinds/midi_monitor.rs`, `core/devices/cv-*.js`)
@@ -390,8 +403,9 @@ code 46) lists what reaches it.
   `b` and the eleven residuals in the song; notes then go out on that curve.
 - **The board.** Readings for the cards (volts, the clock's tempo and pulses, calibration
   progress, the Monitor's list) go through a lock-free board of atomics (`cv_io`, 32 slots of
-  256 words): the page gives each device that shows one a slot (`cv-card.js` `boardSlot`, the
-  last float) and reads it with `engine.cvBoard(slot)` (worklet `cvboard`, desktop `cvboards`).
+  256 words): the page gives each device that shows one a slot by its song-unique `uid`
+  (`cv-card.js` `boardSlot`, the last float; CV Instrument keeps its slot in its settings and
+  claims it with `claimSlot`) and reads it with `engine.cvBoard(slot)` (worklet `cvboard`, desktop `cvboards`).
 - **Clock.** Clock Out sends 1..48 PPQN pulses from the song's position, a reset pulse at the
   start and a run gate; Clock In measures pulses and, with Follow on, sets the song's tempo.
 - **Tests.** `ripple-native/tests/sim_cv.rs` (DC within 0.1 % through the simulated interface,

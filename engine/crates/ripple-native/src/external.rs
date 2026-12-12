@@ -32,7 +32,7 @@ use crate::midi::MidiOutputs;
 use ripple_engine::external::{self, Bus, MidiOut};
 use ripple_engine::SAMPLE_RATE;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,6 +71,9 @@ impl Interface {
             }
         }
         self.bus.input_until(frame + frames as u64);
+        // A real-time render plays the same frames now: its devices hear these inputs, and
+        // what they send goes out with this callback ([`render_step`]).
+        render_step(self.opened, frame, frames);
     }
 
     /// After the engine played the callback: what devices sent, added to each output channel
@@ -96,7 +99,164 @@ impl Interface {
 
 impl Drop for Interface {
     fn drop(&mut self) {
+        // A render this interface played can go no further: its callbacks are over.
+        if SLOT.owner.load(Ordering::Acquire) == self.opened {
+            let _ = SLOT.state.compare_exchange(
+                PLAYING,
+                ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
         self.bus.detach(self.opened);
+    }
+}
+
+// ---- Real-time renders: a second engine played in step with the interface ----
+//
+// An export or freeze whose song holds a device that hears the interface (an External device,
+// CV In) can't be rendered offline: the hardware's sound exists only as the interface plays.
+// So its engine ([`crate::export::render_realtime`]) is handed to the audio callback here, and
+// each callback, once the inputs are in and before the live engine plays, it plays the same
+// frames on the same engine clock: its External devices send out with the callback's outputs
+// and hear the callback's inputs, as the live song's do. The hand-off is one slot of atomics:
+// the callback never allocates, frees, locks or waits for it, and the job goes back to the
+// control side (which frees it) when it finishes, is cancelled or its interface closes.
+
+/// A render the callback plays ([`begin_render`]). Its [`Played::play`] runs on the audio
+/// thread: real-time safe, like the engine's own blocks.
+pub trait Played: Send {
+    /// Plays `frames` frames from engine frame `frame` (the live engine's clock for this
+    /// callback). True once it has finished (or was cancelled): it is then handed back.
+    fn play(&mut self, frame: u64, frames: usize) -> bool;
+    /// The job as itself, once it is back on the control side.
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
+}
+
+const IDLE: u8 = 0;
+const READY: u8 = 1;
+const CLAIMING: u8 = 2;
+const PLAYING: u8 = 3;
+const DONE: u8 = 4;
+const ABANDONED: u8 = 5;
+
+struct Slot {
+    job: AtomicPtr<Box<dyn Played>>,
+    state: AtomicU8,
+    /// The interface playing it ([`Interface`]'s number from [`Bus::attach`]).
+    owner: AtomicU64,
+}
+
+static SLOT: Slot = Slot {
+    job: AtomicPtr::new(std::ptr::null_mut()),
+    state: AtomicU8::new(IDLE),
+    owner: AtomicU64::new(0),
+};
+
+/// The callback's turn (from [`Interface::before`]): a waiting render is taken by the first
+/// interface to see it, and played by that one only.
+fn render_step(opened: u64, frame: u64, frames: usize) {
+    match SLOT.state.load(Ordering::Acquire) {
+        READY => {
+            if SLOT
+                .state
+                .compare_exchange(READY, CLAIMING, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+            SLOT.owner.store(opened, Ordering::Release);
+            SLOT.state.store(PLAYING, Ordering::Release);
+        }
+        PLAYING if SLOT.owner.load(Ordering::Acquire) == opened => {}
+        _ => return,
+    }
+    let job = SLOT.job.load(Ordering::Acquire);
+    // SAFETY: while the slot is PLAYING and this interface owns it, nothing else touches the
+    // job: the control side takes it back only once it is DONE or ABANDONED.
+    if !job.is_null() && unsafe { (*job).play(frame, frames) } {
+        SLOT.state.store(DONE, Ordering::Release);
+    }
+}
+
+/// How a render handed to the callback ended ([`Rendering::poll`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// It played to its end (or saw its cancel and stopped).
+    Finished,
+    /// Its interface closed before it finished.
+    Closed,
+}
+
+/// Why [`begin_render`] gave the job back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    /// No interface is open to play it.
+    NoInterface,
+    /// Another render is playing.
+    Rendering,
+}
+
+/// A render handed to the callback: [`Rendering::poll`] until it comes back.
+pub struct Rendering {
+    _one: (),
+}
+
+/// Hands `job` to the audio callback (control side). Refused while no interface is open or
+/// another render plays; the job comes back with the reason.
+pub fn begin_render(job: Box<dyn Played>) -> Result<Rendering, (Box<dyn Played>, Busy)> {
+    // One left behind (its interface closed while nobody waited for it) is freed here.
+    if matches!(SLOT.state.load(Ordering::Acquire), DONE | ABANDONED) {
+        drop(take_back());
+    }
+    if !external::bus().is_some_and(Bus::attached) {
+        return Err((job, Busy::NoInterface));
+    }
+    if SLOT
+        .state
+        .compare_exchange(IDLE, CLAIMING, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return Err((job, Busy::Rendering));
+    }
+    SLOT.job
+        .store(Box::into_raw(Box::new(job)), Ordering::Release);
+    SLOT.owner.store(0, Ordering::Release);
+    SLOT.state.store(READY, Ordering::Release);
+    Ok(Rendering { _one: () })
+}
+
+/// The job, once the callback has let go of it (DONE or ABANDONED), the slot made idle.
+fn take_back() -> Option<Box<dyn Played>> {
+    let p = SLOT.job.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    SLOT.state.store(IDLE, Ordering::Release);
+    // SAFETY: `p` came from Box::into_raw in begin_render, and the callback no longer uses it.
+    (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
+}
+
+impl Rendering {
+    /// The job back, and how it ended, once the callback has let go of it.
+    pub fn poll(&self) -> Option<(Box<dyn Played>, Ended)> {
+        let ended = match SLOT.state.load(Ordering::Acquire) {
+            DONE => Ended::Finished,
+            ABANDONED => Ended::Closed,
+            _ => return None,
+        };
+        take_back().map(|j| (j, ended))
+    }
+
+    /// Takes the job back before any callback started it (no interface is playing): None
+    /// once one has.
+    pub fn withdraw(&self) -> Option<Box<dyn Played>> {
+        SLOT.state
+            .compare_exchange(READY, CLAIMING, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .and_then(|_| take_back())
+    }
+
+    /// Whether a callback has started playing it.
+    pub fn started(&self) -> bool {
+        SLOT.state.load(Ordering::Acquire) != READY
     }
 }
 

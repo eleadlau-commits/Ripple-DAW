@@ -110,7 +110,8 @@ export function externalFxOf(x) {
   };
 }
 
-// The engine's numbers (ExternalFxSettings::from_floats), its key from its id.
+// The engine's numbers (ExternalFxSettings::from_floats), its key from its song-unique key (its
+// uid; ids are unique only within a track).
 export function externalFxFloats(s, id) {
   return [
     s.on ? 1 : 0, ...channelFloats(s.audioTo), ...channelFloats(s.audioFrom),
@@ -225,7 +226,7 @@ function card(kit) {
     const ext = engine?.status?.external;
     const outs = ext?.outs || engine?.status?.audio?.outputs || 2;
     const ins = ext?.ins || engine?.status?.audio?.inputs || 2;
-    const key = keyOf(x.id);
+    const key = keyOf(x.uid || x.id);
     const to = channelSelect(h, 'Audio To', x.audioTo, outs, (v) => commit('External Audio Effect: Audio To', 'audioTo', v),
       'The interface’s outputs that feed the hardware');
     to.dataset.route = 'audioTo';
@@ -272,7 +273,7 @@ export default registerDevice({
       kp('gainIn', 'External Audio Effect gain in', GAIN_MIN, GAIN_MAX, 'dB'),
       kp('mix', 'External Audio Effect dry/wet', 0, 1),
     ],
-    floats: (d) => externalFxFloats(externalFxOf(d), d.id),
+    floats: (d) => externalFxFloats(externalFxOf(d), d.uid || d.id),
   },
   card,
   // The browser passes the sound through (late by its latency, 0 here), so check-lite only

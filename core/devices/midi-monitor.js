@@ -30,7 +30,7 @@ function card(kit) {
       });
       list.replaceChildren(...(rows.length ? rows : [kit.h('div', 'midi-monitor-row empty', 'Nothing yet: play some notes')]));
     };
-    const slot = boardSlot(x.id);
+    const slot = boardSlot(x);
     if (slot > 0 && kit.engine?.cvBoard) poll(list, () => kit.engine.cvBoard(slot).then((w) => w && show(w)));
     show(null);
     const freeze = kit.h('button', 'dev-on text', 'Freeze');
@@ -53,7 +53,7 @@ export default registerDevice({
     code: 46, name: 'MIDI Monitor', role: 'midi', settings: (x) => midiMonitorOf(x),
     // on, then its board slot.
     layout: ['on'],
-    floats: (d, _ctx, v) => [...v, boardSlot(d.id)],
+    floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card,
   check: { card: 'midi-monitor' },
