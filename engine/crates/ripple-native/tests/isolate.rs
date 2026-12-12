@@ -92,6 +92,14 @@ fn a_plug_in_that_crashes_on_its_100th_block_is_bypassed_and_reported_and_the_so
         ))
         .unwrap();
     assert_eq!(loaded["sandboxed"], true, "{loaded}");
+    // Its window opens in its sandbox (Edit shows on Windows, where that window is real; the
+    // test plug-in's headless view elsewhere).
+    assert_eq!(loaded["editor"], cfg!(windows), "{loaded}");
+    assert_eq!(b.open_sandboxed_editor(0, 0, 0), Some(Ok(())));
+    assert!(
+        b.open_sandboxed_editor(0, 9, 0).is_none(),
+        "no plug-in there"
+    );
     b.handle(msg(
         json!({ "type": "param", "track": 0, "slot": 0, "id": 0, "value": 0.5 }),
     ));
