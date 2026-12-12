@@ -179,7 +179,7 @@ Parameters you can automate, map and modulate:
 
 ### Drum Synth
 
-Synthesized drums with no samples: kick, snare, hi-hat, clap, tom, cymbal and percussion, each with a few models. Tune, Tone and Decay work on every voice; three more knobs change their meaning with the voice and model. Put one on each pad of a Drum Rack to build a kit.
+Synthesized drums with no samples: nine kinds of drum (kick, snare, rimshot, hi-hat, clap, tom, percussion, cymbal and FX) and 42 models, from classic drum machines to acoustic and physical ones. Tune, Tone and Decay work on every voice; three more knobs change with the model. Velocity, the pitch wheel and MPE play it: a note’s slide brightens it. Put one on each pad of a Drum Rack to build a kit.
 
 Parameters you can automate, map and modulate:
 
@@ -269,7 +269,7 @@ Parameters you can automate, map and modulate:
 
 ### Looplet
 
-Plays one sample with four playheads at once. Each loops its own part of the sample at its own speed and pitch, forwards or backwards, as tape or as grains. Layering them turns a short sound into a moving texture.
+Plays one sample with four playheads at once. Each loops its own part of the sample at its own speed and pitch, forwards, backwards or back and forth, as tape or as grains. The tape motor spins up, stops and turns round with the pitch dips real tape makes. Layering the heads turns a short sound into a moving texture.
 
 Parameters you can automate, map and modulate:
 
@@ -279,6 +279,9 @@ Parameters you can automate, map and modulate:
 - Sustain: 0 to 1
 - Release: 1 to 20000 ms
 - Grain size: 10 to 500 ms
+- Spin up: 0 to 5000 ms
+- Tape stop: 0 to 10000 ms
+- Turn: 0 to 2000 ms
 - Head 1 start: 0 to 1
 - Head 1 length: 0.001 to 1
 - Head 1 speed: 0 to 4
@@ -304,7 +307,7 @@ Parameters you can automate, map and modulate:
 - Head 4 level: 0 to 1
 - Head 4 pan: -1 to 1
 
-Presets: Four Speeds, Reverse Shimmer, Stutter Grid, Frozen Cloud.
+Presets: Four Speeds, Reverse Shimmer, Stutter Grid, Tape Stop, Ping-Pong Tape, Wobbly Reels, Frozen Cloud.
 
 ### Mallet
 
@@ -683,7 +686,7 @@ Parameters you can automate, map and modulate:
 
 ### Console EQ
 
-A large console’s channel EQ: high and low pass, low and high bands that are shelves or bells, and two sweepable mids that narrow as you boost. A drive stage adds colour, and an output gain sets the level.
+A large British console’s channel EQ: high and low pass, low and high bands that are shelves or bells, and two sweepable mids that narrow as you boost. Its class A drive warms the sound with mostly even harmonics, and an output gain sets the level.
 
 Parameters you can automate, map and modulate:
 
@@ -700,7 +703,7 @@ Parameters you can automate, map and modulate:
 - Drive: 0 to 1
 - Output: -18 to 18 dB
 
-Presets: Vocal Presence, Kick Punch, Snare Crack, Acoustic Air, Driven Bus, Lo-Fi Band.
+Presets: Vocal Presence, Kick Punch, Snare Crack, Acoustic Air, Driven Bus, Class A Drive, Warm Console, Lo-Fi Band.
 
 ### Corpus
 
@@ -1072,7 +1075,7 @@ Parameters you can automate, map and modulate:
 
 ### Opto Compressor
 
-A smooth leveller of the optical kind. Peak Reduction sets how much it works and Gain makes up the level; Compress or Limit picks the curve. Its release is fast, then slow, and grows longer the longer it works. Emphasis makes it react more to the upper mids.
+A smooth, warm leveller of the optical tube kind, for vocals, bass and guitar. Peak Reduction sets how much it works and Gain makes up the level through a tube stage; Compress or Limit picks the curve. Its release is fast, then slow, and grows longer the longer it works. Emphasis makes it react more to the upper mids.
 
 Parameters you can automate, map and modulate:
 
@@ -1081,7 +1084,7 @@ Parameters you can automate, map and modulate:
 - Opto emphasis: 0 to 1
 - Opto dry/wet: 0 to 1
 
-Presets: Smooth Vocal, Bass Leveller, Gentle Mix, De-Essy Limit, Squeezed Room.
+Presets: Smooth Vocal, Bass Leveller, Guitar Sustain, Clean Guitar Even, Gentle Mix, De-Essy Limit, Squeezed Room.
 
 ### Overdrive
 

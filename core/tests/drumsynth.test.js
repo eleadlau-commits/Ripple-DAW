@@ -8,7 +8,7 @@ test('drum synth settings hold to range and keep each voice its defaults', () =>
   assert.equal(s.voice, 'kick');
   assert.equal(s.tune, 36);
   assert.equal(s.tone, 0);
-  assert.equal(s.model, 2); // the kick's last model (M22: three)
+  assert.equal(s.model, 3); // the kick's last model (M25: four)
   assert.equal(s.gain, 12);
   assert.equal(D.drumSynthOf({ voice: 'cymbal' }).model, 1);
   assert.equal(D.drumSynthOf({ voice: 'hihat' }).decay, 0.3);
@@ -160,4 +160,19 @@ test('a Drum Rack macro maps a pad\'s Drum Synth parameter onto its holder', asy
   assert.equal(holder.slot, L.DEVICE_SLOTS + 1);
   const map = m.racks[0].maps[0];
   assert.deepEqual(map.slice(0, 3), [0, L.DEVICE_SLOTS + 1, 4]);
+});
+
+test('M25: Live 13\'s nine sound types, in the picker\'s order, saved after the first seven', () => {
+  assert.deepEqual(D.DRUM_VOICES.slice(0, 7), ['kick', 'snare', 'hihat', 'clap', 'tom', 'cymbal', 'perc']);
+  assert.equal(D.DRUM_VOICES.indexOf('rim'), 7);
+  assert.equal(D.DRUM_VOICES.indexOf('fx'), 8);
+  assert.deepEqual([...D.DRUM_VOICE_ORDER].sort(), [...D.DRUM_VOICES].sort());
+  assert.equal(D.DRUM_VOICE_ORDER[2], 'rim');
+  const fx = D.drumSynthOf({ voice: 'fx', model: 3, a: 0.6 });
+  assert.deepEqual(D.drumSynthFloats(fx).slice(0, 2), [8, 3]);
+  assert.equal(D.drumSynthOf({ voice: 'rim' }).tone, 0.6);
+  // Every sound type has at least three presets, and every model one.
+  for (const v of D.DRUM_VOICES) assert.ok(D.FACTORY_DRUM_SYNTH.filter(([, p]) => p.voice === v).length >= 3, v);
+  // Old songs keep their models.
+  assert.equal(D.drumSynthOf({ voice: 'perc', model: 6 }).model, 6);
 });

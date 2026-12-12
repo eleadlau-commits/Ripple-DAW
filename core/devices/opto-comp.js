@@ -1,7 +1,8 @@
 // Opto Compressor (engine src/kinds/opto_comp.rs, code 125): a smooth, program-dependent
 // leveller of the optical kind, of Ripple's own design: Peak Reduction and Gain, Compress or
 // Limit, a release that is fast then slow and lengthens the longer it has worked, an Emphasis
-// that makes the detector hear the upper mids louder, and a dry/wet mix. One of the five
+// that makes the detector hear the upper mids louder, and a dry/wet mix. M25: its makeup goes
+// through a tube stage that adds a little second harmonic (opto_comp.rs opto_tube). One of the five
 // Classic dynamics and EQ devices (these model no named product). Its kind, card and factory
 // presets (docs/devices.md).
 //
@@ -56,7 +57,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'optoComp',
-  about: 'A smooth leveller of the optical kind. Peak Reduction sets how much it works and Gain makes up the level; Compress or Limit picks the curve. Its release is fast, then slow, and grows longer the longer it works. Emphasis makes it react more to the upper mids.',
+  about: 'A smooth, warm leveller of the optical tube kind, for vocals, bass and guitar. Peak Reduction sets how much it works and Gain makes up the level through a tube stage; Compress or Limit picks the curve. Its release is fast, then slow, and grows longer the longer it works. Emphasis makes it react more to the upper mids.',
   kind: {
     code: 125, name: 'Opto Compressor', role: 'audio', settings: (x) => optoCompOf(x),
     // OptoSettings::from_floats order.
@@ -71,6 +72,8 @@ export default registerDevice({
   presets: [
     ['Smooth Vocal', { reduction: 55, gain: 8 }],
     ['Bass Leveller', { reduction: 65, gain: 10 }],
+    ['Guitar Sustain', { reduction: 70, gain: 12 }],
+    ['Clean Guitar Even', { reduction: 40, gain: 5, emphasis: 0.3 }],
     ['Gentle Mix', { reduction: 30, gain: 3, mix: 0.7 }],
     ['De-Essy Limit', { reduction: 60, gain: 9, limit: true, emphasis: 0.8 }],
     ['Squeezed Room', { reduction: 90, gain: 18, limit: true }],

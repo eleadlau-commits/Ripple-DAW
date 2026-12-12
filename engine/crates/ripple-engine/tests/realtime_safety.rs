@@ -4469,7 +4469,13 @@ fn looplet_collision_and_meld_never_allocate() {
                 h.length = [1.0, 0.5, 0.001, 0.2][(i + k) % 4];
                 h.speed = [0.0, 0.5, 1.0, 4.0][(i + k) % 4];
                 h.pitch = [-24.0, 0.0, 7.0, 24.0][(i + k) % 4];
+                // M25: ping-pong heads, turning at once or slowly.
+                h.pingpong = (i + k) % 4 < 2;
             }
+            // M25: the tape motor spinning up, stopping and turning, or off.
+            l.spin_ms = [0.0, 30.0, 400.0][k % 3];
+            l.stop_ms = [0.0, 50.0, 2000.0][(k + 1) % 3];
+            l.turn_ms = [0.0, 20.0, 600.0][(k + 2) % 3];
             let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
             floats[..LOOPLET_FLOATS].copy_from_slice(&l.to_floats());
             ctl.send(Command::SetSynth3 {
@@ -5187,7 +5193,7 @@ fn effects_round_six_never_allocate() {
 
 /// M22 (workstream 8): Meld through all seventeen engines, in and out of key, its matrix moved by
 /// MPE (each note's pressure, slide and bend), the channel's pressure and CC 74; the Drum Synth
-/// through all 24 models; Poli in each chorus mode, poly and mono; Bass sliding legato and not.
+/// through all 42 models (M25: rimshot and FX, the new models, the wheel and MPE); Poli in each chorus mode, poly and mono; Bass sliding legato and not.
 #[test]
 fn instruments_m22_never_allocate() {
     use ripple_engine::instrument::SYNTH3_FLOATS;
@@ -5238,7 +5244,7 @@ fn instruments_m22_never_allocate() {
     let mut right = vec![0.0f32; 512];
     let mut total = 0;
     let mut heard = 0;
-    for round in 0..480u32 {
+    for round in 0..528u32 {
         if round.is_multiple_of(12) {
             let k = round as usize / 12;
             let mut m = MeldSettings {

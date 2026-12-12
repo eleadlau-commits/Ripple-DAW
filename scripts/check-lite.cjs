@@ -1557,13 +1557,20 @@ const shot = process.argv[3];
       await page.waitForFunction(() => ripple.song.tracks()[5].looplet.heads[1].on && ripple.engine.synth3s.get(5).split(',')[17] === '1', null, { timeout: 5000 });
       await page.click('#devices .device.looplet [data-choice="heads.0.mode"]');
       await page.waitForFunction(() => ripple.song.tracks()[5].looplet.heads[0].mode === 'grain' && ripple.engine.synth3s.get(5).split(',')[14] === '1', null, { timeout: 5000 });
+      // M25: ping-pong and the tape motor reach the engine after the heads' numbers.
+      await page.click('#devices .device.looplet [data-flag="heads.0.pingpong"]');
+      await page.waitForFunction(() => ripple.song.tracks()[5].looplet.heads[0].pingpong && ripple.engine.synth3s.get(5).split(',')[47] === '1', null, { timeout: 5000 });
+      const stopMap = await page.evaluate(() => document.querySelector('#devices .device.looplet .knob[data-field="stop"]')?.dataset.map || '');
+      assert.ok(/^track:5:dev:looplet.*:stop$/.test(stopMap), `Looplet's tape stop is automatable (${stopMap})`);
+      await page.evaluate(() => ripple.song.change('Tape stop', (w, r) => ripple.L.setTrack(w, r, 5, { looplet: { ...ripple.song.tracks()[5].looplet, stop: 1500 } })));
+      await page.waitForFunction(() => ripple.engine.synth3s.get(5).split(',')[45] === '1500', null, { timeout: 5000 });
       const lvol = await page.evaluate(() => document.querySelector('#devices .device.looplet .knob[data-field="heads.1.speed"]')?.dataset.map || '');
       assert.ok(/^track:5:dev:looplet.*:heads\.1\.speed$/.test(lvol), `Looplet's head 2 speed is automatable (${lvol})`);
       await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
       await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
       if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-looplet.png') });
       await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
-      for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
+      for (let i = 0; i < 6; i++) await page.keyboard.press('Control+z');
       await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
       assert.deepEqual(errors, [], 'no errors from Looplet');
     }
@@ -1589,13 +1596,32 @@ const shot = process.argv[3];
       await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
       await page.evaluate(() => ripple.engine.audition(5, 60, 0));
       const choice = kind === 'drumSynth' ? 'voice' : 'body';
-      await page.click(`#devices .device.${kind} [data-choice="${choice}"]`);
+      // The Drum Synth picks its sound type and model from menus (M25); the Mallet's body cycles.
+      if (kind === 'drumSynth') await page.selectOption(`#devices .device.${kind} select[data-choice="voice"]`, 'snare');
+      else await page.click(`#devices .device.${kind} [data-choice="${choice}"]`);
       await page.waitForFunction(([k, c]) => ripple.song.tracks()[5][k][c] === (c === 'voice' ? 'snare' : 'membrane') && ripple.engine.synth3s.get(5).startsWith(`${k}:${c === 'voice' ? 1 : 3},`), [kind, choice], { timeout: 5000 });
       // Its knobs are its device's parameters: right-click automates one, a controller maps it.
       const knob = await page.evaluate((k) => document.querySelector(`#devices .device.${k} .knob[data-field="decay"]`)?.dataset.map || '', kind);
       assert.ok(/^track:5:dev:.+:decay$/.test(knob), `${kind} decay is automatable (${knob})`);
       if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${kind}.png`) });
       if (kind === 'drumSynth') {
+        // M25: Live 13's nine sound types; FX's Laser model reaches the engine (voice 8,
+        // model 3) and its knobs take the model's names; one undo step each.
+        const voices = await page.$$eval('#devices .device.drumSynth select[data-choice="voice"] option', (os) => os.map((o) => o.textContent));
+        assert.deepEqual(voices, ['Kick', 'Snare', 'Rimshot', 'Hi-Hat', 'Clap', 'Tom', 'Percussion', 'Cymbal', 'FX']);
+        await page.selectOption('#devices .device.drumSynth select[data-choice="voice"]', 'fx');
+        await page.waitForFunction(() => ripple.engine.synth3s.get(5).startsWith('drumSynth:8,0,'), null, { timeout: 5000 });
+        await page.selectOption('#devices .device.drumSynth select[data-choice="model"]', '3');
+        await page.waitForFunction(() => ripple.song.tracks()[5].drumSynth.model === 3 && ripple.engine.synth3s.get(5).startsWith('drumSynth:8,3,'), null, { timeout: 5000 });
+        const names = await page.$$eval('#devices .device.drumSynth .param small', (xs) => xs.map((x) => x.textContent));
+        assert.ok(['Sweep', 'Speed', 'Ring'].every((n) => names.includes(n)), `the Laser's knobs: ${names}`);
+        await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 60, 0.9); });
+        await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+        await page.evaluate(() => ripple.engine.audition(5, 60, 0));
+        if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-drum-synth-fx.png') });
+        await page.keyboard.press('Control+z');
+        await page.keyboard.press('Control+z');
+        await page.waitForFunction(() => ripple.song.tracks()[5].drumSynth.voice === 'snare' && ripple.engine.synth3s.get(5).startsWith('drumSynth:1,'), null, { timeout: 5000 });
         await page.evaluate(() => ripple.song.change('Hits', (w, r) => ripple.L.addMidiClip(w, r, { lane: 5, at: 0, len: 2, notes: [0, 0.5, 1, 1.5].map((t) => ({ p: 60, t, d: 0.25, v: 110 })) })));
         const plain = await dsLoud();
         assert.ok(plain > 0.005, `the Drum Synth renders (${plain})`);

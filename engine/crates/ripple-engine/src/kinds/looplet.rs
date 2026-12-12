@@ -4,6 +4,17 @@
 //! their pitch). After Live 13's Looplet as Ableton's announcement describes it (four playheads
 //! on one sample); nothing is taken from Ableton beyond that public description.
 //!
+//! M25 adds what Live 13's release notes name beyond that: ping-pong loops (a head runs back
+//! and forth through its loop) and the artifacts of tape stop and reverse playback, from a
+//! tape motor per note: it spins up from a stop at each new note, slows to a halt when the
+//! note is let go, and slows through zero at each change of direction (a reverse, or a
+//! ping-pong head's turn). A tape head's pitch follows the motor (the tape moves slower), and
+//! so does its level: a playback head's output is proportional to the tape's speed (Faraday's
+//! law: the voltage induced is the rate of change of flux, as any magnetic recording text
+//! has it, e.g. M. Camras, *Magnetic Recording Handbook*, 1988, ch. 1), so a stopping tape
+//! fades as it falls and a turn dips through silence. Grain heads keep their pitch; only their
+//! playheads slow.
+//!
 //! The grain mode is plain overlap-add: two Hann-windowed grains half a grain apart, which sum
 //! to one (J. O. Smith, *Spectral Audio Signal Processing*, "Overlap-Add (OLA) STFT
 //! Processing", W3K 2011, the Hann window's constant overlap-add at 50%). The tape mode reads
@@ -82,8 +93,15 @@ pub const HEADS: usize = 4;
 pub const HEAD_FLOATS: usize = 9;
 /// Numbers before the heads: root, gain, attack, decay, sustain, release, velocity, grain.
 pub const GLOBAL_FLOATS: usize = 8;
+/// Numbers after the heads (M25, so the older ones keep their places): spin, stop and turn
+/// (ms), then each head's ping-pong.
+pub const TAPE_FLOATS: usize = 3 + HEADS;
 /// How many numbers [`LoopletSettings::from_floats`] reads.
-pub const LOOPLET_FLOATS: usize = GLOBAL_FLOATS + HEADS * HEAD_FLOATS;
+pub const LOOPLET_FLOATS: usize = GLOBAL_FLOATS + HEADS * HEAD_FLOATS + TAPE_FLOATS;
+/// The longest spin up and turn, and the longest tape stop, ms.
+pub const MAX_SPIN_MS: f32 = 5000.0;
+pub const MAX_STOP_MS: f32 = 10_000.0;
+pub const MAX_TURN_MS: f32 = 2000.0;
 /// Voices made by [`Looplet::default`].
 pub const VOICES: usize = 8;
 /// Frames rendered at a time (an envelope's worth on the stack).
@@ -108,6 +126,8 @@ pub struct Head {
     /// Semitones on top of the key (-24..24).
     pub pitch: f32,
     pub reverse: bool,
+    /// Back and forth through its loop (ping-pong) rather than round it.
+    pub pingpong: bool,
     /// Grains (true: the speed moves the playhead, the grains keep their pitch) or tape.
     pub grain: bool,
     /// Its level 0..1 and its place left to right -1..1.
@@ -123,6 +143,7 @@ impl Head {
         speed: 1.0,
         pitch: 0.0,
         reverse: false,
+        pingpong: false,
         grain: false,
         level: 1.0,
         pan: 0.0,
@@ -143,6 +164,11 @@ pub struct LoopletSettings {
     /// A grain's length in grain mode, ms (10..500).
     pub grain_ms: f32,
     pub heads: [Head; HEADS],
+    /// The tape motor (0: off, at once): how long it takes to come up to speed at a new note,
+    /// to stop when the note is let go, and to turn round, ms.
+    pub spin_ms: f32,
+    pub stop_ms: f32,
+    pub turn_ms: f32,
 }
 
 impl Default for LoopletSettings {
@@ -158,6 +184,9 @@ impl Default for LoopletSettings {
             release_ms: 300.0,
             velocity: 0.5,
             grain_ms: 80.0,
+            spin_ms: 0.0,
+            stop_ms: 0.0,
+            turn_ms: 0.0,
             heads: [
                 Head {
                     on: true,
@@ -225,6 +254,11 @@ impl LoopletSettings {
                 h.pan,
             ]);
         }
+        let t = GLOBAL_FLOATS + HEADS * HEAD_FLOATS;
+        v[t..t + 3].copy_from_slice(&[self.spin_ms, self.stop_ms, self.turn_ms]);
+        for (k, h) in self.heads.iter().enumerate() {
+            v[t + 3 + k] = h.pingpong as u8 as f32;
+        }
         v
     }
 
@@ -246,8 +280,10 @@ impl LoopletSettings {
                 grain: at(b + 6) >= 0.5,
                 level: u(b + 7),
                 pan: at(b + 8).clamp(-1.0, 1.0),
+                pingpong: at(GLOBAL_FLOATS + HEADS * HEAD_FLOATS + 3 + k) >= 0.5,
             };
         }
+        let t = GLOBAL_FLOATS + HEADS * HEAD_FLOATS;
         LoopletSettings {
             root: at(0).round().clamp(0.0, 127.0) as u8,
             gain_db: at(1).clamp(-60.0, 12.0),
@@ -258,6 +294,9 @@ impl LoopletSettings {
             velocity: u(6),
             grain_ms: at(7).clamp(10.0, 500.0),
             heads,
+            spin_ms: at(t).clamp(0.0, MAX_SPIN_MS),
+            stop_ms: at(t + 1).clamp(0.0, MAX_STOP_MS),
+            turn_ms: at(t + 2).clamp(0.0, MAX_TURN_MS),
         }
     }
 }
@@ -289,6 +328,43 @@ pub fn wrap(p: f64, n: f64) -> f64 {
 pub fn splice_gain(p: f64, n: f64) -> f32 {
     let f = SPLICE.min(0.25 * n).max(1.0);
     (p / f).min((n - p) / f).clamp(0.0, 1.0) as f32
+}
+
+/// One frame of a ramp from `x` toward `target` that covers `full` (the ramp's whole span) in
+/// `ms`; 0 ms (or less) is there at once.
+#[inline]
+pub fn ramp_toward(x: f32, target: f32, full: f32, ms: f32) -> f32 {
+    if ms <= 0.0 {
+        return target;
+    }
+    let step = full / (ms * 0.001 * FS);
+    if x < target {
+        (x + step).min(target)
+    } else {
+        (x - step).max(target)
+    }
+}
+
+/// A ping-pong head at `pos` in a loop of `n` frames, `forward` while it runs up the loop:
+/// past an end it turns round there, coming back by as far as it went past.
+#[inline]
+pub fn bounce(pos: f64, n: f64, forward: bool) -> (f64, bool) {
+    if pos >= n && forward {
+        ((2.0 * n - pos).max(0.0), false)
+    } else if pos < 0.0 && !forward {
+        ((-pos).min(n), true)
+    } else {
+        (pos, forward)
+    }
+}
+
+/// How far (frames) a tape head moving `rate` frames a frame at direction `dir` (-1..1) runs
+/// on while a turn of `turn_ms` (from -1 to 1) slows it to a stop: a ping-pong head starts
+/// its turn that far from the end, so it turns inside its loop.
+#[inline]
+pub fn brake_frames(rate: f64, dir: f32, turn_ms: f32) -> f64 {
+    let step = 2.0 / (turn_ms.max(1e-3) as f64 * 0.001 * FS as f64);
+    rate * (dir * dir) as f64 / (2.0 * step)
 }
 
 /// The Hann window at `phase` 0..1 (two half a grain apart sum to one).
@@ -350,6 +426,11 @@ impl Grain {
 struct Play {
     /// Frames into its loop (tape: where it reads; grain: where the next grain starts).
     pos: f64,
+    /// Its direction now, -1..1 (it passes through zero as it turns), whether it has started,
+    /// and whether a ping-pong head is running up its loop.
+    dir: f32,
+    started: bool,
+    forward: bool,
     /// Frames to the next grain.
     next: f32,
     grains: [Grain; 2],
@@ -358,6 +439,9 @@ struct Play {
 impl Play {
     const START: Play = Play {
         pos: 0.0,
+        dir: 0.0,
+        started: false,
+        forward: true,
         next: 0.0,
         grains: [Grain::IDLE; 2],
     };
@@ -372,6 +456,10 @@ struct Voice {
     level: f32,
     amp: Env,
     heads: [Play; HEADS],
+    /// The tape motor's speed 0..1, and whether it is stopping (let go with a tape stop: the
+    /// envelope's release waits for it).
+    motor: f32,
+    stopping: bool,
 }
 
 impl Voice {
@@ -383,16 +471,23 @@ impl Voice {
         level: 0.0,
         amp: Env::IDLE,
         heads: [Play::START; HEADS],
+        motor: 0.0,
+        stopping: false,
     };
 
     fn active(&self) -> bool {
         self.amp.stage != Stage::Idle
     }
 
-    fn release(&mut self) {
+    /// Lets the note go: at once, or (`tape_stop`) once the tape has stopped.
+    fn release(&mut self, tape_stop: bool) {
         self.gate = false;
         self.pedal = false;
-        self.amp.stage = Stage::Release;
+        if tape_stop {
+            self.stopping = true;
+        } else {
+            self.amp.stage = Stage::Release;
+        }
     }
 }
 
@@ -482,7 +577,9 @@ impl Looplet {
         if !(v.active() && v.note == note) {
             v.heads = [Play::START; HEADS];
             v.amp = Env::IDLE;
+            v.motor = if self.s.spin_ms > 0.0 { 0.0 } else { 1.0 };
         }
+        v.stopping = false;
         v.note = note;
         v.gate = true;
         v.pedal = false;
@@ -493,11 +590,12 @@ impl Looplet {
 
     pub fn note_off(&mut self, note: u8) {
         let held = self.controls.sustain;
+        let stop = self.s.stop_ms > 0.0;
         for v in self.voices.iter_mut().filter(|v| v.gate && v.note == note) {
             if held {
                 v.pedal = true;
             } else {
-                v.release();
+                v.release(stop);
             }
         }
     }
@@ -505,8 +603,9 @@ impl Looplet {
     /// Pitch bend and the sustain pedal.
     pub fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
         if self.controls.set(kind, number, value) {
+            let stop = self.s.stop_ms > 0.0;
             for v in self.voices.iter_mut().filter(|v| v.gate && v.pedal) {
-                v.release();
+                v.release(stop);
             }
         }
     }
@@ -517,8 +616,9 @@ impl Looplet {
     }
 
     pub fn release_all(&mut self) {
+        let stop = self.s.stop_ms > 0.0;
         for v in self.voices.iter_mut().filter(|v| v.active()) {
-            v.release();
+            v.release(stop);
         }
     }
 
@@ -532,6 +632,10 @@ impl Looplet {
         let Some(sample) = self.sample.as_deref() else {
             // No sample: the envelopes still run, so notes end as they should.
             for v in self.voices.iter_mut().filter(|v| v.active()) {
+                if v.stopping {
+                    v.stopping = false;
+                    v.amp.stage = Stage::Release;
+                }
                 for _ in 0..n {
                     v.amp.next(&amp);
                 }
@@ -554,7 +658,23 @@ impl Looplet {
             while done < n {
                 let m = (n - done).min(CHUNK);
                 let mut env = [0.0f32; CHUNK];
-                for e in env.iter_mut().take(m) {
+                let mut motor = [0.0f32; CHUNK];
+                // Whether the motor runs at speed the whole chunk (the usual case).
+                let mut flat = true;
+                for (e, mo) in env.iter_mut().zip(motor.iter_mut()).take(m) {
+                    // The motor: up to speed while the note is held, down to a halt once a
+                    // tape stop lets it go; then the envelope's release.
+                    if v.stopping {
+                        v.motor = ramp_toward(v.motor, 0.0, 1.0, s.stop_ms);
+                        if v.motor <= 0.0 {
+                            v.stopping = false;
+                            v.amp.stage = Stage::Release;
+                        }
+                    } else if v.motor < 1.0 {
+                        v.motor = ramp_toward(v.motor, 1.0, 1.0, s.spin_ms);
+                    }
+                    *mo = v.motor;
+                    flat &= v.motor == 1.0;
                     *e = v.amp.next(&amp) * v.level * self.gain;
                 }
                 let (ol, or) = (&mut left[done..done + m], &mut right[done..done + m]);
@@ -563,15 +683,42 @@ impl Looplet {
                         continue;
                     }
                     let (lo, span) = loop_frames(h.start, h.length, len);
-                    let dir = if h.reverse { -1.0 } else { 1.0 };
                     let ratio = ((key + h.pitch) / 12.0).exp2() as f64;
                     let (gl, gr) = pan_gains(h.pan);
                     let (gl, gr) = (gl * h.level, gr * h.level);
+                    // A turn takes at most half a pass through the loop, so a short loop
+                    // still turns inside itself.
+                    let pass_ms = (span / (h.speed.max(MIN_TAPE) as f64 * ratio) / FS as f64
+                        * 1000.0) as f32;
+                    let turn_ms = s.turn_ms.min(0.5 * pass_ms);
+                    let reflect = turn_ms <= 0.0;
+                    let target = |p: &Play| {
+                        let forward = if h.pingpong { p.forward } else { !h.reverse };
+                        if forward {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    };
+                    if !p.started {
+                        p.started = true;
+                        p.forward = !h.reverse;
+                        p.dir = target(p);
+                    }
                     if h.grain {
-                        // The playhead moves at the speed; each grain reads at the key's pitch.
-                        let step = h.speed as f64 * dir;
-                        let read_step = ratio * dir;
+                        // The playhead moves at the speed; each grain reads at the key's pitch,
+                        // the way the head is going.
+                        let steady = flat && !h.pingpong && p.dir == target(p);
                         for i in 0..m {
+                            let (step, read_step) = if steady {
+                                (h.speed as f64 * p.dir as f64, ratio * p.dir as f64)
+                            } else {
+                                let aim = target(p);
+                                if p.dir != aim {
+                                    p.dir = ramp_toward(p.dir, aim, 2.0, turn_ms);
+                                }
+                                (h.speed as f64 * (p.dir * motor[i]) as f64, ratio * aim as f64)
+                            };
                             if p.next <= 0.0 {
                                 let g = if p.grains[0].on { 1 } else { 0 };
                                 let g = if p.grains[g].on { 1 - g } else { g };
@@ -596,13 +743,19 @@ impl Looplet {
                                     g.on = false;
                                 }
                             }
-                            p.pos = wrap(p.pos + step, span);
+                            if h.pingpong {
+                                (p.pos, p.forward) = bounce(p.pos + step, span, p.forward);
+                                p.pos = p.pos.clamp(0.0, span);
+                            } else {
+                                p.pos = wrap(p.pos + step, span);
+                            }
                             ol[i] += a * gl * env[i];
                             or[i] += b * gr * env[i];
                         }
-                    } else {
-                        // Tape: speed and pitch together, the splice softened.
-                        let rate = (h.speed.max(MIN_TAPE) as f64) * ratio * dir;
+                    } else if flat && !h.pingpong && p.dir == target(p) {
+                        // Tape at speed, going one way: speed and pitch together, the splice
+                        // softened (what it was before the motor; the same sound, cheaper).
+                        let rate = (h.speed.max(MIN_TAPE) as f64) * ratio * p.dir as f64;
                         for i in 0..m {
                             let at = wrap(lo + p.pos, lenf);
                             let g = splice_gain(p.pos, span);
@@ -610,6 +763,41 @@ impl Looplet {
                             ol[i] += x * g * gl * env[i];
                             or[i] += y * g * gr * env[i];
                             p.pos = wrap(p.pos + rate, span);
+                        }
+                    } else {
+                        // Tape: speed and pitch together, the splice softened; the motor and
+                        // a turn slow it, and its level follows its speed.
+                        let rate = (h.speed.max(MIN_TAPE) as f64) * ratio;
+                        for i in 0..m {
+                            let aim = target(p);
+                            if p.dir != aim {
+                                p.dir = ramp_toward(p.dir, aim, 2.0, turn_ms);
+                            }
+                            let moving = p.dir * motor[i];
+                            let at = wrap(lo + p.pos, lenf);
+                            let g = if h.pingpong {
+                                moving.abs()
+                            } else {
+                                splice_gain(p.pos, span) * moving.abs()
+                            };
+                            let (x, y) = read(sl, sr, at);
+                            ol[i] += x * g * gl * env[i];
+                            or[i] += y * g * gr * env[i];
+                            let next = p.pos + rate * moving as f64;
+                            if h.pingpong && reflect {
+                                (p.pos, p.forward) = bounce(next, span, p.forward);
+                            } else if h.pingpong {
+                                // Turn early enough to stop at the end.
+                                p.pos = next;
+                                let brake = brake_frames(rate, p.dir, turn_ms);
+                                if p.forward && p.pos + brake >= span {
+                                    p.forward = false;
+                                } else if !p.forward && p.pos - brake <= 0.0 {
+                                    p.forward = true;
+                                }
+                            } else {
+                                p.pos = wrap(next, span);
+                            }
                         }
                     }
                 }
@@ -719,7 +907,22 @@ mod tests {
         let big = LoopletSettings::from_floats(&[1e9; LOOPLET_FLOATS]);
         assert_eq!(big.heads[3].speed, 4.0);
         assert_eq!(big.grain_ms, 500.0);
-        assert_eq!(LOOPLET_FLOATS, 44);
+        assert_eq!(LOOPLET_FLOATS, 51);
+        let mut t = LoopletSettings {
+            spin_ms: 300.0,
+            stop_ms: 1200.0,
+            turn_ms: 80.0,
+            ..LoopletSettings::default()
+        };
+        t.heads[2].pingpong = true;
+        let f = t.to_floats();
+        assert_eq!(LoopletSettings::from_floats(&f), t);
+        // The older numbers keep their places; the new ones follow the heads.
+        assert_eq!(f[44..48], [300.0, 1200.0, 80.0, 0.0]);
+        assert_eq!(f[49], 1.0);
+        // An older song's numbers (44 of them) read as no motor and no ping-pong.
+        let old = LoopletSettings::from_floats(&f[..44]);
+        assert_eq!((old.spin_ms, old.stop_ms, old.heads[2].pingpong), (0.0, 0.0, false));
     }
 
     #[test]
@@ -808,6 +1011,120 @@ mod tests {
                 assert!(if reverse { falling > rising * 3 } else { rising > falling * 3 });
             }
         }
+    }
+
+    #[test]
+    fn the_motor_and_bounce_arithmetic() {
+        assert_eq!(ramp_toward(0.3, 1.0, 1.0, 0.0), 1.0);
+        // 1000 ms from 0 to 1: a 48,000th of the way a frame.
+        assert!((ramp_toward(0.0, 1.0, 1.0, 1000.0) - 1.0 / 48_000.0).abs() < 1e-9);
+        assert_eq!(ramp_toward(0.5, 0.0, 1.0, 1e-9), 0.0);
+        // A turn from -1 to 1 covers 2.
+        let mut d = -1.0;
+        for _ in 0..4800 {
+            d = ramp_toward(d, 1.0, 2.0, 100.0);
+        }
+        assert!((d - 1.0).abs() < 1e-3);
+        assert_eq!(bounce(5.0, 10.0, true), (5.0, true));
+        assert_eq!(bounce(12.0, 10.0, true), (8.0, false));
+        assert_eq!(bounce(-2.0, 10.0, false), (2.0, true));
+        // Going the way it is already turned does nothing.
+        assert_eq!(bounce(-1.0, 10.0, true), (-1.0, true));
+        // At full speed (one frame a frame), a 100 ms turn (4,800 frames from -1 to 1, so
+        // 2,400 to stop) runs on half of that: 1,200 frames.
+        assert!((brake_frames(1.0, 1.0, 100.0) - 1200.0).abs() < 1e-6);
+        assert_eq!(brake_frames(1.0, 0.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn ping_pong_runs_back_and_forth_inside_its_loop() {
+        let frames = 48_000;
+        let mut l = Looplet::new(2);
+        l.set_sample(Some(ramp(frames)));
+        for (turn, reverse) in [(0.0, false), (0.0, true), (40.0, false)] {
+            let mut s = only(Head {
+                start: 0.5,
+                length: 0.25,
+                pingpong: true,
+                reverse,
+                ..Head::OFF
+            });
+            s.turn_ms = turn;
+            l.set(&s);
+            l.note_on(60, 1.0);
+            let (a, _) = play(&mut l, 40_000);
+            l.choke();
+            let w = &a[100..];
+            let rising = w.windows(2).filter(|p| p[1] > p[0] + 1e-6).count();
+            let falling = w.windows(2).filter(|p| p[1] < p[0] - 1e-6).count();
+            // About as long each way (a 12,000-frame loop, 40,000 frames: three passes).
+            assert!(rising > 9000 && falling > 9000, "{turn}: {rising} {falling}");
+            // It never jumps: no splice, every step small.
+            let jump = w.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0f32, f32::max);
+            assert!(jump < 1e-3, "{turn} {reverse}: {jump}");
+            let top = w.iter().cloned().fold(0.0f32, f32::max);
+            assert!(top <= 0.751 && top > 0.7, "{turn}: {top}");
+            // Turning at once, it reads the loop at full level all the way; turning slowly,
+            // its level dips through each turn (the tape stops there).
+            let low = w.iter().cloned().fold(1.0f32, f32::min);
+            if turn == 0.0 {
+                assert!(low >= 0.499, "{low}");
+            } else {
+                assert!(low < 0.05, "{low}");
+            }
+        }
+    }
+
+    #[test]
+    fn tape_stop_slows_drops_and_ends_and_spin_up_starts_from_still() {
+        let mut l = Looplet::new(2);
+        l.set_sample(Some(sine(440.0, 2.0)));
+        let mut s = only(Head::OFF);
+        s.stop_ms = 500.0;
+        s.release_ms = 5.0;
+        l.set(&s);
+        l.note_on(60, 1.0);
+        play(&mut l, 4800);
+        l.note_off(60);
+        // Still sounding a quarter second on (the envelope waits for the tape), lower and
+        // quieter.
+        let (a, _) = play(&mut l, 12_000);
+        assert!(l.active());
+        let early = strongest(&a[..4800], 100.0, 600.0);
+        assert!(early < 430.0 && early > 250.0, "{early}");
+        let late = a[9600..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let first = a[..2400].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(late < 0.7 * first, "{late} {first}");
+        // Stopped by half a second, then released.
+        play(&mut l, 14_400);
+        assert!(!l.active());
+        // Spin up: silent at the start, up to pitch after.
+        s.stop_ms = 0.0;
+        s.spin_ms = 200.0;
+        l.set(&s);
+        l.note_on(60, 1.0);
+        let (a, _) = play(&mut l, 19_200);
+        let start = a[..240].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(start < 0.05, "{start}");
+        assert!((strongest(&a[12_000..], 100.0, 1000.0) - 440.0).abs() < 4.0);
+    }
+
+    #[test]
+    fn a_turn_dips_through_silence_when_reversed() {
+        let mut l = Looplet::new(2);
+        l.set_sample(Some(sine(440.0, 2.0)));
+        let mut s = only(Head::OFF);
+        s.turn_ms = 200.0;
+        l.set(&s);
+        l.note_on(60, 1.0);
+        play(&mut l, 4800);
+        s.heads[0].reverse = true;
+        l.set(&s);
+        let (a, _) = play(&mut l, 9600);
+        // Halfway through the turn (100 ms) it is all but still and silent.
+        let mid = a[4600..5000].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let after = a[9000..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(mid < 0.1 * after, "{mid} {after}");
     }
 
     #[test]

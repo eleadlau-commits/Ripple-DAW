@@ -36,7 +36,25 @@ export function drumSynthCards(kit) {
       box.append(b);
       return box;
     };
-    return { x, num, choice };
+    // A drop-down (Live 13's Drum Synth picks its sound type and model from menus).
+    const menu = (label, k, list, names, hint, apply = (v) => ({ ...x, [k]: v })) => {
+      const box = h('label', 'param');
+      box.append(h('small', null, label));
+      const sel = h('select', 'wt-select');
+      sel.dataset.choice = k;
+      sel.title = hint;
+      for (const v of list) {
+        const o = h('option', null, names[v] ?? String(v));
+        o.value = String(v);
+        o.selected = v === x[k];
+        sel.append(o);
+      }
+      sel.onclick = (e) => e.stopPropagation();
+      sel.onchange = () => { const v = list.find((w) => String(w) === sel.value); if (v != null) commit(apply(v)); };
+      box.append(sel);
+      return box;
+    };
+    return { x, num, choice, menu };
   }
   function drumSynthDevice(t) {
     const d = device('Drum Synth', 'drumSynth');
@@ -47,15 +65,15 @@ export function drumSynthCards(kit) {
       const g = pic.getContext('2d');
       const W = pic.width, H = pic.height;
       grid(g, W, H, false);
-      const long = s.voice === 'cymbal' ? 4 : 1;
+      const long = s.voice === 'cymbal' || (s.voice === 'perc' && s.model === 8) ? 4 : 1;
       const tau = (0.02 + 0.6 * s.decay * s.decay) * long;
       line(g, W, (fx) => Math.exp(-fx / tau), (v) => H - 3 - v * (H - 6), '#ff7a59');
     };
-    const { x, num, choice } = instKit(t, 'drumSynth', D.drumSynthOf, 'Drum Synth', draw);
+    const { x, num, menu } = instKit(t, 'drumSynth', D.drumSynthOf, 'Drum Synth', draw);
     const knobs = D.DRUM_KNOBS[x.voice][x.model] || [null, null, null];
     const voice = group('Voice',
-      choice('Voice', 'voice', D.DRUM_VOICES, D.DRUM_VOICE_NAMES, 'The drum: kick, snare, hi-hat, clap, tom, cymbal or perc', (v) => D.drumSynthOf({ voice: v, tune: x.tune, velocity: x.velocity, key: x.key, gain: x.gain })),
-      choice('Model', 'model', D.DRUM_MODELS[x.voice].map((_, i) => i), D.DRUM_MODELS[x.voice], 'How it is made'),
+      menu('Voice', 'voice', D.DRUM_VOICE_ORDER, D.DRUM_VOICE_NAMES, 'The kind of drum', (v) => D.drumSynthOf({ voice: v, tune: x.tune, velocity: x.velocity, key: x.key, gain: x.gain })),
+      menu('Model', 'model', D.DRUM_MODELS[x.voice].map((_, i) => i), D.DRUM_MODELS[x.voice], 'How it is made'),
       num('Tune', 'tune', { min: -36, max: 36, step: 0.1, reset: 0, show: semis }),
     );
     const shape = group('Sound',
