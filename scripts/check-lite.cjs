@@ -712,6 +712,35 @@ const shot = process.argv[3];
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
     }
+    // The External Audio Effect and External Instrument in the browser (no interface here): the
+    // effect's card says it needs the desktop app, Ping is off, Audio To and Audio From list the
+    // interface's channels and a choice is one undo step reaching the engine, and the sound
+    // passes through at its level; the instrument's card says it is silent here.
+    {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="externalFx"]');
+      await page.waitForSelector('#devices .device.external-fx .ext-desktop');
+      assert.match(await page.textContent('#devices .device.external-fx .ext-desktop'), /desktop app.*passes through/);
+      assert.ok(await page.locator('#devices .device.external-fx .ext-ping').isDisabled(), 'no Ping in the browser');
+      const opts = await page.$$eval('#devices .device.external-fx [data-route="audioTo"] option', (o) => o.map((x) => x.textContent));
+      assert.deepEqual(opts.slice(0, 2), ['None', '1/2'], opts.join());
+      const before = await page.evaluate(() => ripple.song.undos.length);
+      await page.selectOption('#devices .device.external-fx [data-route="audioTo"] select', '1/2');
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx')?.audioTo === '1/2');
+      assert.equal(await page.evaluate(() => ripple.song.undos.length), before + 1, 'Audio To is one undo step');
+      await page.waitForFunction(() => JSON.parse(ripple.engine.devicesKey.get(0)).units.find((u) => u.code === 69)?.floats[1] === 0, null, { timeout: 3000 });
+      const level = await levelOf();
+      assert.ok(Math.abs(20 * Math.log10(Math.max(level, 1e-6) / plain)) < 1, `the External Audio Effect passes the sound through: ${plain} → ${level}`);
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'externalFx'));
+      await page.evaluate(async () => { await ripple.song.change('External Instrument', (w, r) => ripple.L.setInstrument(w, r, 0, 'externalInstrument')); });
+      await page.waitForSelector('#devices .device.external-instrument .ext-desktop');
+      assert.match(await page.textContent('#devices .device.external-instrument .ext-desktop'), /silent/);
+      assert.equal(await page.locator('#devices .device.external-instrument [data-route="midiTo"] option').first().textContent(), 'None');
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => ripple.song.tracks()[0].instrumentKind !== 'externalInstrument' || !ripple.song.tracks()[0].instrument);
+    }
     // Round four (devices4.js cards): each comes in from "+" with its card and picture, on and
     // last; the ones that colour the sound loudly change the level; then each goes again.
     const hard4 = {

@@ -498,6 +498,7 @@ mod tests {
             keys: [None; crate::chain::SIDECHAINS],
             lookahead: false,
             cpu: None,
+            io: crate::external::Io::NONE,
         }
     }
 

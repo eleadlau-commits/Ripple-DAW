@@ -54,3 +54,5 @@ export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS, registerDevice, registerInst
 import './pd-effect.js';
 import './pd-midi.js';
 import './pd-instrument.js';
+import './external-fx.js';
+import './external-instrument.js';

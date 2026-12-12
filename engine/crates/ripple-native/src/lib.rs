@@ -12,6 +12,7 @@ pub mod audio;
 pub mod clock;
 pub mod devices;
 pub mod export;
+pub mod external;
 pub mod files;
 pub mod link;
 pub mod midi;
@@ -1006,6 +1007,12 @@ pub enum Msg {
         track: usize,
         slot: usize,
         sample: i64,
+    },
+    /// Ping number `ping` for the External device with key `key` (its round trip, measured;
+    /// the result comes back in the status, [`external::status`]).
+    Externalping {
+        key: u32,
+        ping: u32,
     },
     /// Which probes (Spectrum and Tuner devices, 0..`fx4::PROBES`) the status carries.
     Probes {
@@ -2002,6 +2009,10 @@ impl Backend {
                     let _ = self.ctl.device_ir(track, slot, &s);
                 }
             }
+            Msg::Externalping { key, ping } => {
+                let ok = ripple_engine::external::bus().is_some_and(|b| b.ask_ping(key, ping));
+                return Some(serde_json::json!({ "type": "externalping", "key": key, "ok": ok }));
+            }
             Msg::Probes { ids } => {
                 self.probes = ids
                     .into_iter()
@@ -2703,6 +2714,8 @@ impl Backend {
             "crashed": crashed,
             // What ARA plug-ins told so far: their edits (the song changed) and analyses.
             "ara": { "edits": self.ara_updates.edits, "analysed": self.ara_updates.analysed },
+            // The External devices' meters and pings, and the interface's channels.
+            "external": external::status(),
         })
     }
 }

@@ -446,6 +446,13 @@ pub fn run() -> Result<(), String> {
             midi::MidiOutputs::default(),
         )))
     };
+    // The External Instrument's MIDI, sent as its frames are heard (ripple_native::external).
+    let _external_midi = {
+        let shared = audio.lock().unwrap().shared.clone();
+        let outputs: Arc<Mutex<dyn ripple_native::external::PortOut>> =
+            sync.lock().unwrap().outputs.clone();
+        ripple_native::external::MidiSender::start(shared, outputs)
+    };
     let sync_ipc = sync.clone();
     let mut ticks: u64 = 0;
     let window = WindowBuilder::new()
