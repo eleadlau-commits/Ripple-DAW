@@ -2961,7 +2961,8 @@ pub fn run_modulator(tracks: usize, block: usize, blocks: usize, which: usize) -
 
 /// Round four's instruments: Analog (`kind` 6: both filters in series, both LFOs), Electric
 /// (7), Tension (8: bowed, a cello body and sympathetic strings), the Granulator (its code: a
-/// cloud of 120 ms grains, 30 a second, from a noise sample, scanning), or the Sampler in Slice
+/// cloud of 120 ms grains, 30 a second, from a noise sample, scanning), Looplet (its code: four
+/// heads on a noise sample, two tape, two grains), or the Sampler in Slice
 /// mode (1: 16 slices of a noise sample, poly), each track
 /// holding `voices` notes (Slice: retriggered every 1/16 at 120 bpm).
 pub fn run_synth3(tracks: usize, voices: usize, block: usize, blocks: usize, kind: u8) -> Report {
@@ -3013,6 +3014,14 @@ pub fn run_synth3(tracks: usize, voices: usize, block: usize, blocks: usize, kin
         }
         .to_floats()
         .to_vec(),
+        // Looplet: all four heads, two as tape, two as grains.
+        crate::kinds::looplet::CODE => {
+            let mut s = crate::kinds::looplet::LoopletSettings::default();
+            for h in s.heads.iter_mut() {
+                h.on = true;
+            }
+            s.to_floats().to_vec()
+        }
         _ => {
             let mut s = crate::sampler::SimplerSettings {
                 mode: crate::sampler::SimplerMode::Slice,
@@ -3033,7 +3042,8 @@ pub fn run_synth3(tracks: usize, voices: usize, block: usize, blocks: usize, kin
             synth: Some(crate::synth::SynthSettings::default()),
         })
         .unwrap();
-        let granular = kind == crate::kinds::granulator::CODE;
+        let granular =
+            kind == crate::kinds::granulator::CODE || kind == crate::kinds::looplet::CODE;
         let k = match kind {
             1 => Kind::Sampler,
             _ => Kind::from_index(kind as u32),

@@ -101,8 +101,8 @@ Then one line in `src/kinds.rs`:
   kind, with `maps` in its settings and `kit.mapList` on its card): `kinds/midi_shaper.rs` and
   `core/devices/midi-shaper.js` are the example. The page shows a MIDI module's card among the
   MIDI effects (`midifx-ui.js`).
-- **Codes.** Taken: 1..38, 64..67, 78..94, 96..105, 120, 121. Free: 95 for audio effects and
-  modulators, 39..47 for MIDI effects, 106 on for anything. A collision fails
+- **Codes.** Taken: 1..38, 64..67, 78..94, 96..108, 120, 121. Free: 95 for audio effects and
+  modulators, 39..47 for MIDI effects, 109 on for anything. A collision fails
   `kinds::tests::codes_and_names_are_unique` (and the page's `registry.test.js`) as soon as two
   branches meet: take the next free one.
 
@@ -148,7 +148,7 @@ page sends (`Builtin::set_params`). A `.bench(what, floats)` on it gives the ins
 `kinds/drum_synth.rs` and `kinds/modal.rs` (the Mallet) are the examples, and an instrument
 should always have one (`kinds::tests::every_registered_instrument_has_parameters`). Parameter
 holders taken: 96..101 (`instparams.rs`), 102 Analog, 103 Electric, 104 Granulator, 105 Tension,
-120 Drum Synth, 121 Mallet.
+106 Looplet, 107 Collision, 108 Meld, 120 Drum Synth, 121 Mallet.
 
 ## 2. The page: `core/devices/<name>.js`
 

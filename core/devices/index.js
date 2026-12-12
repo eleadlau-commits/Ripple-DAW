@@ -20,5 +20,9 @@ import './eq-three.js';
 import './dynamic-tube.js';
 import './auto-shift.js';
 import './midi-shaper.js';
+// Instruments round five.
+import './looplet.js';
+import './collision.js';
+import './meld.js';
 
 export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS, registerDevice, registerInstrument, instrumentFloats } from './registry.js';

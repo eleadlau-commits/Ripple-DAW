@@ -568,7 +568,8 @@ a chain's effects hear no sidechains; racks of chains do not nest (an Audio Effe
 in a chain). Macros map a built-in instrument's parameters as they map effects' and plug-ins':
 every instrument has a parameters' holder (`instparams.rs` for the six first kinds,
 `KindInfo::instrument_params` for each registered one: Analog 102, Electric 103, Granulator 104,
-Tension 105, Drum Synth 120, Mallet 121), so automation, clip envelopes and knob surfaces reach them too.
+Tension 105, Looplet 106, Collision 107, Meld 108, Drum Synth 120, Mallet 121), so automation, clip
+envelopes and knob surfaces reach them too.
 **Delay compensation inside racks:** every rack (Audio Effect, Instrument, Drum) holds its faster
 chains back to its slowest (built-in devices, VST3 inserts and a chain's VST3 instrument
 counted), so parallel chains sum sample-aligned (`racks::Pdc`: chains needing the same delay

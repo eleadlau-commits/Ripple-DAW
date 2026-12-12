@@ -385,3 +385,16 @@ the public Live 12 manual's chapters of the same names; nothing was taken from A
 | The Vocoder's voiced/unvoiced decision (share of energy above about 4 kHz) and Enhance (per-band gain control of the carrier) | B. Gold and C. M. Rader, "The channel vocoder", IEEE Trans. Audio and Electroacoustics 15(4), 1967; Zölzer, *DAFX*, section 8.3 |
 | Texture warp mode (Hann grains at half-grain hops that sum to one, read from where the warp map puts them, scattered by a fixed hash per grain) | C. Roads, *Microsound* (MIT Press, 2001), ch. 3 and 5; B. Truax, "Real-time granular synthesis with a digital signal processor", Computer Music Journal 12(2), 1988 |
 | The MIDI Shaper's curve (piecewise-linear breakpoints, as the Shaper modulator's) | standard breakpoint envelope; no source code |
+
+## Looplet, Collision and Meld (M21: `engine/crates/ripple-engine/src/kinds/looplet.rs`, `collision.rs`, `meld.rs`; `core/devices/looplet.js`, `collision.js`, `meld.js`)
+
+| What | Source |
+|---|---|
+| Looplet's idea (four playheads on one sample, each looping its own region) | Ableton's public announcement of Live 13's Looplet, for what it does; no code |
+| Looplet's grain mode (two Hann-windowed grains half a grain apart, summing to one) | J. O. Smith, *Spectral Audio Signal Processing* (W3K, 2011), "Overlap-Add (OLA) STFT Processing" |
+| Collision's structure (mallet and noise exciters, two resonators, "1 > 2" or "1 + 2") | Ableton's public Live manual, Collision chapter; no code |
+| Collision's resonators | The modal bank of `kinds/modal.rs` (after Mutable Instruments Rings, MIT; see above) |
+| Meld's idea (two macro oscillators, each an engine with two macro knobs, into a filter) | Ableton's public Live 12 manual, Meld chapter, for what it does; Mutable Instruments Plaits' macro-oscillator idea (MIT licence, https://github.com/pichenettes/eurorack); no code from either |
+| Meld's analog engine (polyBLEP saw and pulse) | V. Välimäki and A. Huovilainen, "Antialiasing oscillators in subtractive synthesis", IEEE Signal Processing Magazine 24(2), 2007 |
+| Meld's FM engine | J. Chowning, "The synthesis of complex audio spectra by means of frequency modulation", JAES 21(7), 1973 |
+| Meld's filter (zero-delay-feedback state-variable filter) | A. Simper, "Linear trapezoidal integrated SVF" (Cytomic, 2013) |

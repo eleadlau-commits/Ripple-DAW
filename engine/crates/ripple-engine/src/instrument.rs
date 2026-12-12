@@ -597,9 +597,12 @@ mod tests {
             late.set_kind(Kind::Unit(i));
             let heard = played(&mut early);
             assert!(heard == played(&mut late), "{info:?}");
-            // Every one sounds but the Granulator, which has no sample here.
+            // Every one sounds but the Granulator and Looplet, which have no sample here.
             let loud = heard.iter().any(|&x| f32::from_bits(x).abs() > 1e-6);
-            assert!(loud || info.name == "granulator", "{info:?} was silent");
+            assert!(
+                loud || info.name == "granulator" || info.name == "looplet",
+                "{info:?} was silent"
+            );
             // One never given settings starts as made.
             let mut fresh = Builtin::new(4, None);
             fresh.make_unit(i, 4);

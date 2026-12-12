@@ -1148,7 +1148,7 @@ const shot = process.argv[3];
 
     // Round four's instruments, Analog and Electric (and Tension): picked, held notes sound, a choice reaches
     // the engine; undo takes the track back to audio. And the Sampler's Simpler modes.
-    for (const kind of ['analog', 'electric', 'tension']) {
+    for (const kind of ['analog', 'electric', 'tension', 'collision', 'meld']) {
       await page.click(`#devices .inst-choice[data-kind="${kind}"]`);
       await page.waitForSelector(`#devices .device.${kind} canvas.fx-scope`, { timeout: 5000 });
       assert.equal(await page.evaluate(() => ripple.song.tracks()[5].instrumentKind), kind);
@@ -1165,6 +1165,24 @@ const shot = process.argv[3];
         await page.click('#devices .device.analog [data-flag="filter2"]');
         await page.waitForFunction(() => ripple.song.tracks()[5].analog.filter2 && ripple.engine.synth3s.get(5).split(',')[27] === '1', null, { timeout: 5000 });
         undos = 3;
+      }
+      if (kind === 'collision') {
+        // Collision (M21): the coupling steps from parallel to series and reaches the engine.
+        await page.click('#devices .device.collision [data-choice="structure"]');
+        await page.waitForFunction(() => ripple.song.tracks()[5].collision.structure === 'series' && ripple.engine.synth3s.get(5).split(',')[18] === '1', null, { timeout: 5000 });
+        await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 60, 0.9); });
+        await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
+        undos = 2;
+      }
+      if (kind === 'meld') {
+        // Meld (M21): oscillator 1's engine steps from analog to FM, reaches the engine, and its
+        // macro knobs take the FM engine's names.
+        await page.click('#devices .device.meld [data-choice="a.engine"]');
+        await page.waitForFunction(() => ripple.song.tracks()[5].meld.a.engine === 'fm' && ripple.engine.synth3s.get(5).startsWith('meld:1,'), null, { timeout: 5000 });
+        await page.waitForFunction(() => /Ratio/.test(document.querySelector('#devices .device.meld .knob[data-field="a.macro1"]')?.closest('.param, label, .knob-wrap')?.textContent || document.querySelector('#devices .device.meld')?.textContent || ''), null, { timeout: 5000 });
+        await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 60, 0.9); });
+        await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
+        undos = 2;
       }
       if (kind === 'tension') {
         // Tension (a physical-model string): the exciter steps from the bow to the hammer.
@@ -1215,6 +1233,39 @@ const shot = process.argv[3];
       for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
       await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
       assert.deepEqual(errors, [], 'no errors from the Granulator');
+    }
+    // Looplet (M21): picked, a sample loaded from its card (48 kHz float WAV, sent as the
+    // instrument's sample), held notes sound, a second head switched on and its mode stepped
+    // reach the engine, its knobs are automatable; undo goes back to audio.
+    {
+      await page.click('#devices .inst-choice[data-kind="looplet"]');
+      await page.waitForSelector('#devices .device.looplet canvas.fx-scope', { timeout: 5000 });
+      assert.equal(await page.evaluate(() => ripple.song.tracks()[5].instrumentKind), 'looplet');
+      await page.waitForFunction(() => ripple.engine.synth3s?.get(5)?.startsWith('looplet:'), null, { timeout: 5000 });
+      const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('#devices .device.looplet [data-looplet-load]')]);
+      const n = 44100, buf = Buffer.alloc(44 + 2 * n);
+      buf.write('RIFF', 0); buf.writeUInt32LE(36 + 2 * n, 4); buf.write('WAVEfmt ', 8); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+      buf.writeUInt32LE(44100, 24); buf.writeUInt32LE(88200, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34); buf.write('data', 36); buf.writeUInt32LE(2 * n, 40);
+      for (let i = 0; i < n; i++) buf.writeInt16LE(Math.round(Math.sin((i * 2 * Math.PI * 330) / 44100) * 20000), 44 + 2 * i);
+      await chooser.setFiles({ name: 'Loop.wav', mimeType: 'audio/wav', buffer: buf });
+      await page.waitForFunction(() => ripple.song.tracks()[5].looplet.media, null, { timeout: 10000 });
+      await page.waitForFunction(() => /^9:\d+$/.test(ripple.engine.instSamples?.get(5) || '') && !ripple.engine.instSamples.get(5).endsWith(':-1'), null, { timeout: 10000 });
+      assert.equal(await page.evaluate(() => document.querySelector('#devices .device.looplet [data-looplet-sample]').textContent), 'Loop');
+      await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0.9); });
+      await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.02, null, { timeout: 5000 });
+      await page.click('#devices .device.looplet [data-flag="heads.1.on"]');
+      await page.waitForFunction(() => ripple.song.tracks()[5].looplet.heads[1].on && ripple.engine.synth3s.get(5).split(',')[17] === '1', null, { timeout: 5000 });
+      await page.click('#devices .device.looplet [data-choice="heads.0.mode"]');
+      await page.waitForFunction(() => ripple.song.tracks()[5].looplet.heads[0].mode === 'grain' && ripple.engine.synth3s.get(5).split(',')[14] === '1', null, { timeout: 5000 });
+      const lvol = await page.evaluate(() => document.querySelector('#devices .device.looplet .knob[data-field="heads.1.speed"]')?.dataset.map || '');
+      assert.ok(/^track:5:dev:looplet.*:heads\.1\.speed$/.test(lvol), `Looplet's head 2 speed is automatable (${lvol})`);
+      await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
+      await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, '-looplet.png') });
+      await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
+      for (let i = 0; i < 4; i++) await page.keyboard.press('Control+z');
+      await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+      assert.deepEqual(errors, [], 'no errors from Looplet');
     }
     assert.deepEqual(errors, [], 'no errors from Analog and Electric');
 

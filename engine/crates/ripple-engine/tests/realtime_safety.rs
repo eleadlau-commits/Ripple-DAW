@@ -4281,3 +4281,172 @@ fn cpu_meters_never_allocate() {
     }
     assert!(meters.instrument(1, ctl.status()) > 0.0);
 }
+
+/// M21: Looplet (a registered instrument playing a sample with four heads, tape and grains,
+/// forwards and backwards, its loops anywhere, through the end of the sample too) with its
+/// settings and its sample changing while notes play, Collision in series and parallel, and Meld
+/// through every engine.
+#[test]
+fn looplet_collision_and_meld_never_allocate() {
+    use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::kinds::collision::{self, CollisionSettings, COLLISION_FLOATS};
+    use ripple_engine::kinds::looplet::{self, LoopletSettings, LOOPLET_FLOATS};
+    use ripple_engine::kinds::meld::{self, Engine, MeldSettings, MELD_FLOATS};
+    use ripple_engine::sampler::Kind;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 3,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    let sample = |freq: f32| {
+        let x: Vec<f32> = (0..24_000)
+            .map(|i| (i as f32 * freq * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        Some(Arc::new(Sample::new(x.clone(), x)))
+    };
+    // Track 0 plays Looplet, track 1 Collision, track 2 Meld.
+    for (track, code) in [(0, looplet::CODE), (1, collision::CODE), (2, meld::CODE)] {
+        ctl.send(Command::SetTrackArm { track, arm: true }).unwrap();
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        ctl.send(Command::SetInstrumentKind {
+            track,
+            kind: Kind::from_index(code as u32),
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetInstrumentSample {
+        track: 0,
+        code: looplet::CODE,
+        sample: sample(220.0),
+    })
+    .unwrap();
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut total = 0;
+    let mut heard = 0;
+    for round in 0..300u32 {
+        if round.is_multiple_of(30) {
+            let k = round as usize / 30;
+            let mut l = LoopletSettings {
+                grain_ms: [10.0, 80.0, 500.0][k % 3],
+                ..Default::default()
+            };
+            for (i, h) in l.heads.iter_mut().enumerate() {
+                h.on = true;
+                h.grain = (i + k).is_multiple_of(2);
+                h.reverse = (i + k).is_multiple_of(3);
+                h.start = [0.0, 0.9, 0.5, 0.99][(i + k) % 4];
+                h.length = [1.0, 0.5, 0.001, 0.2][(i + k) % 4];
+                h.speed = [0.0, 0.5, 1.0, 4.0][(i + k) % 4];
+                h.pitch = [-24.0, 0.0, 7.0, 24.0][(i + k) % 4];
+            }
+            let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
+            floats[..LOOPLET_FLOATS].copy_from_slice(&l.to_floats());
+            ctl.send(Command::SetSynth3 {
+                track: 0,
+                kind: looplet::CODE,
+                floats,
+            })
+            .unwrap();
+            // A new sample now and then (the old goes back), none for a moment.
+            ctl.send(Command::SetInstrumentSample {
+                track: 0,
+                code: looplet::CODE,
+                sample: if k % 4 == 3 {
+                    None
+                } else {
+                    sample(110.0 + round as f32)
+                },
+            })
+            .unwrap();
+            let c = CollisionSettings {
+                series: k % 2 == 1,
+                mix: (k % 3) as f32 / 2.0,
+                noise: 0.5,
+                tune_b: 7.0,
+                ..Default::default()
+            };
+            let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
+            floats[..COLLISION_FLOATS].copy_from_slice(&c.to_floats());
+            ctl.send(Command::SetSynth3 {
+                track: 1,
+                kind: collision::CODE,
+                floats,
+            })
+            .unwrap();
+            // Meld through every engine pair, the filter swept.
+            let mut m = MeldSettings {
+                cutoff: [20.0, 800.0, 20_000.0][k % 3],
+                resonance: (k % 4) as f32 / 3.0,
+                filter_env: [-8.0, 0.0, 8.0][k % 3],
+                ..Default::default()
+            };
+            m.osc[0].engine = Engine::from_index(k % 5);
+            m.osc[1].engine = Engine::from_index((k + 2) % 5);
+            m.osc[1].tune = 24.0;
+            let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
+            floats[..MELD_FLOATS].copy_from_slice(&m.to_floats());
+            ctl.send(Command::SetSynth3 {
+                track: 2,
+                kind: meld::CODE,
+                floats,
+            })
+            .unwrap();
+        }
+        for track in 0..3 {
+            let pitch = 48 + (round % 24) as u8;
+            ctl.send(Command::NoteOn {
+                track,
+                pitch,
+                velocity: 0.8,
+            })
+            .unwrap();
+            for (kind, value) in [(EventKind::Bend, 0.25), (EventKind::Cc, 1.0)] {
+                ctl.send(Command::Control {
+                    track,
+                    kind,
+                    number: 64,
+                    value,
+                })
+                .unwrap();
+            }
+            if round % 3 == 0 {
+                ctl.send(Command::NoteOff {
+                    track,
+                    pitch: 48 + ((round + 13) % 24) as u8,
+                })
+                .unwrap();
+            }
+            if round % 17 == 0 {
+                ctl.send(Command::Control {
+                    track,
+                    kind: EventKind::Cc,
+                    number: 64,
+                    value: 0.0,
+                })
+                .unwrap();
+            }
+        }
+        let n = [128, 64, 256, 1, 333][round as usize % 5].min(256);
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        heard += left[..n].iter().any(|x| x.abs() > 1e-4) as u32;
+        ctl.collect();
+    }
+    assert_eq!(
+        total, 0,
+        "Looplet, Collision or Meld allocated on the audio thread"
+    );
+    assert!(heard > 100, "they played ({heard} blocks)");
+}
