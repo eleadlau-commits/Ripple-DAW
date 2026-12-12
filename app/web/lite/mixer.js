@@ -129,6 +129,10 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
   let strips = [];
   let selKey = '';
   let travel = 150;
+  // The mixer's height, kept as it changes: read in each render, it made every song change with
+  // the mixer open lay the page out once more (it is placed absolutely: its strips never size it).
+  let height = 0;
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => { height = root.clientHeight; }).observe(root);
 
   function strip(kind, o) {
     const s = h('div', `strip ${kind}`);
@@ -307,14 +311,25 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     return s;
   }
 
+  // What every strip's route menus are made of, once a render (not once a strip): the tracks
+  // as [lane, "n name"], the instrument tracks among them, and the groups.
+  let menus = null;
+  function menusOf() {
+    if (menus?.tracks === ui.tracks) return menus;
+    const named = ui.tracks.map((x) => [x.lane, `${x.lane + 1} ${x.name}`]);
+    menus = { tracks: ui.tracks, named, instruments: named.filter((_, i) => ui.tracks[i].instrument), groups: ui.tracks.filter((g) => g.group) };
+    return menus;
+  }
+
   function trackStrip(t, returns, hidden) {
     const reach = L.routeReach(ui.tracks); // every choice from one walk of the routes
-    const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && reach.fits(t.lane, 'output', g.lane));
-    const others = ui.tracks.filter((x) => x.lane !== t.lane);
-    const name = (x) => `${x.lane + 1} ${x.name}`;
-    const audioFroms = [[null, 'Audio in'], ...others.filter((x) => reach.fits(t.lane, 'input', x.lane)).map((x) => [x.lane, name(x)]), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling'], ...(engine.native || t.input.from === 'link' ? [['link', 'Link Audio']] : [])];
-    const midiFroms = [[null, 'All ins'], ...others.filter((x) => x.instrument && reach.fits(t.lane, 'midiFrom', x.lane)).map((x) => [x.lane, name(x)])];
-    const midiTos = [[null, 'Own instrument'], ...others.filter((x) => x.instrument && reach.fits(t.lane, 'midiTo', x.lane)).map((x) => [x.lane, name(x)])];
+    const { named, instruments, groups: allGroups } = menusOf();
+    const groups = allGroups.filter((g) => g.lane !== t.lane && reach.fits(t.lane, 'output', g.lane));
+    // Only the menus this strip shows (an instrument track's MIDI From and To, another's Audio From).
+    const pick = (list, kind) => list.filter(([lane]) => lane !== t.lane && reach.fits(t.lane, kind, lane));
+    const audioFroms = t.group || t.instrument ? null : [[null, 'Audio in'], ...pick(named, 'input'), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling'], ...(engine.native || t.input.from === 'link' ? [['link', 'Link Audio']] : [])];
+    const midiFroms = t.instrument ? [[null, 'All ins'], ...pick(instruments, 'midiFrom')] : null;
+    const midiTos = t.instrument ? [[null, 'Own instrument'], ...pick(instruments, 'midiTo')] : null;
     const set = (label, c) => change(label, (w, r) => L.setTrack(w, r, t.lane, c));
     const s = strip(t.group ? 'group' : 'track', {
       name: t.name, color: t.color, lane: t.lane, number: t.lane + 1, owner: t,
@@ -399,7 +414,8 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     // The faders take the height the rest of the strip leaves (one read, when the strips are built).
     // The device slots above take up to the longest chain's rows (mixslots.js, at most 132 px).
     const chainRows = Math.max(1, ...[...ui.tracks, ...returns].map((t) => t.devices?.length || 0));
-    travel = Math.max(110, Math.min(420, root.clientHeight - 300 - returns.length * 22 - Math.min(136, chainRows * 19 + 6)));
+    if (!height) height = root.clientHeight;
+    travel = Math.max(110, Math.min(420, height - 300 - returns.length * 22 - Math.min(136, chainRows * 19 + 6)));
     const hidden = L.hiddenLanes(ui.tracks);
     const lane = h('div', 'mix-tracks');
     // Past a screenful, each track's strip is a blank of its width until it scrolls near (a

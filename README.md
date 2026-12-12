@@ -56,8 +56,8 @@ in the same order as on one core, so the mix is bit-for-bit the same (`tests/mul
 the song plays, the tracks nothing live reaches (not armed or monitoring, not keyed, not hearing
 another track, no sandboxed plug-in) are rendered **a block ahead**, between callbacks (Live's
 anticipative processing, `src/ahead.rs`): the callback then only sums them beside the live tracks.
-On the desktop they go several blocks ahead (about 10.7 ms: eight blocks at 64 frames, four at
-128), so a moment in which the workers fall behind is made up in the next gaps instead of on the
+On the desktop they go several blocks ahead (four blocks at 64 and 128 frames, two from 256:
+at most 10.7 ms), so a moment in which the workers fall behind is made up in the next gaps instead of on the
 audio thread; a track with an audio input stays one block ahead, so arming it is heard in the next
 block, and while anything is armed or monitoring every track goes back to one block. So does a
 track whose device sends to the interface (a CV device's levels, a CV Instrument); one whose device

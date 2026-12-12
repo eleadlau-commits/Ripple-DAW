@@ -320,7 +320,7 @@ pub fn set_anticipative(on: bool) {
 }
 
 /// How many blocks ahead engines put on an interface from now on render (M23); 0, the
-/// default, picks by the buffer ([`ripple_engine::ahead::default_depth`]: about 10.7 ms).
+/// default, picks by the buffer ([`ripple_engine::ahead::default_depth`]: up to 10.7 ms, four blocks at most).
 static ANTICIPATIVE_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Sets how many blocks ahead (1 to 8; 0 by the buffer) engines put on an interface from now

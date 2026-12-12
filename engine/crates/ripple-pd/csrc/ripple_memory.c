@@ -17,6 +17,21 @@
 #define RPD_THREAD __thread
 #endif
 
+/* A release fence: what was written before (a moved table's contents) is seen by any thread
+ * that sees what is written after (the table's new address, stored by Pd as resizebytes()
+ * returns). A tick reads through that address, so the address dependency orders its side. On
+ * x86 stores are already seen in order; on ARM it is a barrier. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+#if defined(_M_ARM64) || defined(_M_ARM)
+#define RPD_RELEASE() __dmb(_ARM64_BARRIER_ISH)
+#else
+#define RPD_RELEASE() _ReadWriteBarrier()
+#endif
+#else
+#define RPD_RELEASE() __atomic_thread_fence(__ATOMIC_RELEASE)
+#endif
+
 static RPD_THREAD size_t calls;
 static RPD_THREAD int deferring;
 /* The kept blocks: only the control side touches these (under ripple-pd's control lock). */
@@ -110,6 +125,10 @@ void *resizebytes(void *old, size_t oldsize, size_t newsize)
         memset(((char *)ret) + oldsize, 0, newsize - oldsize);
     if (!ret)
         post("pd: resizebytes() failed -- out of memory");
+    /* While the pool grows a ticking instance may read the block as soon as Pd stores its
+     * address: its contents first. */
+    if (deferring)
+        RPD_RELEASE();
     return ret;
 }
 

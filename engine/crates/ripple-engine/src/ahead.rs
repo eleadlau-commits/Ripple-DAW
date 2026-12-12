@@ -22,7 +22,7 @@
 //! ahead ([`reshapes`]), and the callback after runs live, so nothing is heard out of place.
 //!
 //! **Several blocks deep (M23).** With [`crate::Engine::set_anticipative_depth`] the tracks go
-//! up to [`MAX_DEPTH`] blocks ahead (the desktop asks for about 10.7 ms: [`default_depth`]), so
+//! up to [`MAX_DEPTH`] blocks ahead (the desktop asks for up to 10.7 ms, four blocks at most: [`default_depth`]), so
 //! a gap in which the workers fall behind (another program, a burst of notes) is made up in the
 //! next gaps instead of on the audio thread. The blocks are predicted together ([`predict`]:
 //! up to the loop's end, a waiting tempo change or a nudge), and a track's are rendered one
@@ -226,11 +226,21 @@ pub fn ring_depth(n: usize, ring: usize) -> usize {
     ring.checked_div(n).map_or(0, |d| d.min(MAX_DEPTH))
 }
 
-/// The depth the desktop app asks for at a buffer of `block` frames: about 10.7 ms of audio
-/// (512 frames) rendered ahead, two blocks at least and eight at most. A command to a track
-/// that is ahead (and the transport, while tracks are ahead) is heard that much later at most.
+/// The most blocks [`default_depth`] asks for.
+pub const DEFAULT_MAX_DEPTH: usize = 4;
+
+/// The depth the desktop app asks for at a buffer of `block` frames: up to 10.7 ms of audio
+/// (512 frames) rendered ahead, two blocks at least and [`DEFAULT_MAX_DEPTH`] at most (5.3 ms
+/// at 64 frames, 2.7 ms at 32). A command to a track that is ahead (and the transport, while
+/// tracks are ahead) is heard that much later at most.
+///
+/// Four, not eight (the M23 referee): at 64 frames under load, eight blocks missed the
+/// deadline two to five times as often as four (the callback waits for each worker to finish
+/// the block it is on, and with eight queued they are nearly always on one), four already made
+/// up the gaps one block couldn't, and a quiet machine measured them the same. Eight also
+/// doubled the latency of a command to a track ahead.
 pub fn default_depth(block: usize) -> usize {
-    (512 / block.max(1)).clamp(2, MAX_DEPTH)
+    (512 / block.max(1)).clamp(2, DEFAULT_MAX_DEPTH)
 }
 
 /// The starts of the next blocks of `n` frames from `position` that can be rendered ahead,
@@ -643,8 +653,8 @@ mod tests {
 
     #[test]
     fn depth_follows_the_buffer_and_the_ring() {
-        assert_eq!(default_depth(32), 8);
-        assert_eq!(default_depth(64), 8);
+        assert_eq!(default_depth(32), 4);
+        assert_eq!(default_depth(64), 4);
         assert_eq!(default_depth(128), 4);
         assert_eq!(default_depth(256), 2);
         assert_eq!(default_depth(1024), 2);

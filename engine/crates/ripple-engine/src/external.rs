@@ -377,10 +377,18 @@ impl Bus {
         if channel >= CHANNELS {
             return;
         }
+        // A load, and a store only where something was sent: no device writes these frames now
+        // (one on the audio thread wrote them before; the workers rendering ahead write later
+        // frames, at most a ring of blocks on, far inside [`RING`]), so no add is lost, and a
+        // channel once used but silent now costs a read a frame instead of a locked swap.
         let base = channel * RING;
         for (i, o) in out.iter_mut().enumerate() {
-            let at = ((frame + i as u64) & MASK) as usize;
-            *o += f32::from_bits(self.out[base + at].swap(0, Ordering::Relaxed));
+            let cell = &self.out[base + ((frame + i as u64) & MASK) as usize];
+            let bits = cell.load(Ordering::Relaxed);
+            if bits != 0 {
+                cell.store(0, Ordering::Relaxed);
+            }
+            *o += f32::from_bits(bits);
         }
     }
 
