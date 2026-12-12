@@ -3415,6 +3415,7 @@ impl Engine {
     /// was, so use a fresh engine for each pass. The master's automation is read as if the
     /// render started at frame 0; calls one after another carry on from where the last ended.
     pub fn master_offline(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.ahead_settle();
         self.apply_commands();
         let (mut left, mut right) = (left, right);
         if self.offline_at == 0 && !left.is_empty() {
@@ -3573,15 +3574,23 @@ impl Engine {
         outs: &mut [[&mut [f32]; 2]],
     ) {
         debug_assert_eq!(left.len(), right.len());
-        // The CPU meter: the whole call against the time its audio lasts (cpu).
-        let sampled = self.status.cpu_begin(left.len().min(right.len()));
-        let started = if sampled { cpu::now() } else { 0 };
+        // The CPU meter: the whole call against the time its audio lasts (cpu), the wait for
+        // the tracks rendered ahead included.
+        let waited = self.ahead.pending.then(cpu::now);
         if let Some(p) = &self.pool {
             p.enter();
         }
         // What the workers rendered ahead for this block is finished first (a track they
-        // haven't reached is rendered here), before any command changes a track.
+        // haven't reached is rendered here), before any command changes a track, and before
+        // the meters decide whether this block is timed: a worker still rendering ahead then
+        // times all of its track or none of it.
         self.ahead_settle();
+        let sampled = self.status.cpu_begin(left.len().min(right.len()));
+        let started = match (sampled, waited) {
+            (false, _) => 0,
+            (true, Some(t)) => t,
+            (true, None) => cpu::now(),
+        };
         self.apply_commands();
         let n = left.len().min(right.len());
         if let Some(t) = self.taps.as_deref_mut() {
@@ -6720,7 +6729,9 @@ impl Drop for Engine {
 /// it runs (see [`ahead`]).
 fn ahead_eligible(t: &Track, rt: &Routing, ti: usize) -> bool {
     // Something to play: a track with neither clips nor an instrument costs next to nothing.
+    // An inactive track is skipped whole (a job for it would only cost the hand-off).
     (!t.clips.is_empty() || !t.midi.is_empty() || t.instrument)
+        && t.active
         && !t.monitoring()
         && t.session.idle()
         && t.live.is_empty()

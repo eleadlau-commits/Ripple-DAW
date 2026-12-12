@@ -1428,6 +1428,15 @@ pub(crate) fn timed<R>(row: Option<&[AtomicU64]>, at: usize, f: impl FnOnce() ->
     }
 }
 
+/// One chain of a heavy rack, run side by side with the others ([`crate::parchains`]): its
+/// buffer and its devices, lent out of the rack's pool for the block.
+#[derive(Default)]
+struct ChainJob<'a> {
+    c: usize,
+    buf: Option<(&'a mut [f32], &'a mut [f32])>,
+    lent: crate::parchains::Lent,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rack(
     pool: &mut [Option<Box<Instance>>],
@@ -1533,37 +1542,47 @@ fn run_rack(
             pool,
             runs[..running].iter().map(|&c| layout.chains[c].entries()),
         );
-    {
-        let pool_at = crate::parchains::Shared(pool as *mut [Option<Box<Instance>>]);
-        let inserts_at = crate::parchains::Shared(inserts as *mut [Option<Box<dyn Plugin>>]);
-        let bufs_at = crate::parchains::Shared(
-            &mut bufs as *mut [Option<(&mut [f32], &mut [f32])>; RACK_CHAINS],
+    let run = |pool: &mut [Option<Box<Instance>>],
+               inserts: &mut [Option<Box<dyn Plugin>>],
+               c: usize,
+               buf: &mut Option<(&mut [f32], &mut [f32])>| {
+        let Some((wl, wr)) = buf.as_mut() else { return };
+        run_list(
+            pool,
+            inserts,
+            transport,
+            layout.chains[c].entries(),
+            wl,
+            wr,
+            ctx,
+            depth + 1,
         );
-        let runs = &runs;
-        crate::parchains::run(running, parallel, cost, &|j| {
-            let c = runs[j];
-            // SAFETY: job j alone reaches chain c's buffer and devices (each chain runs once,
-            // and with more than one thread the chains share none: `apart`).
-            let (pool, inserts, buf) = unsafe {
-                (
-                    &mut *pool_at.get(),
-                    &mut *inserts_at.get(),
-                    (*bufs_at.get())[c].as_mut(),
-                )
-            };
-            let Some((wl, wr)) = buf else { return };
-            run_list(
-                pool,
-                inserts,
-                transport,
-                layout.chains[c].entries(),
-                wl,
-                wr,
-                ctx,
-                depth + 1,
-            );
-            if mid_side {
-                crate::splitter::fold_mid_side(wl, wr, c == 1);
+        if mid_side {
+            crate::splitter::fold_mid_side(wl, wr, c == 1);
+        }
+    };
+    if parallel {
+        // Each chain's job holds its own buffer and its devices, lent (moved) out of the pool
+        // and back after: the jobs share nothing they change (crate::parchains::run_each).
+        let mut jobs: [ChainJob; RACK_CHAINS] = Default::default();
+        for (job, &c) in jobs.iter_mut().zip(&runs[..running]) {
+            job.c = c;
+            job.buf = bufs[c].take();
+            job.lent.take(pool, inserts, layout.chains[c].entries());
+        }
+        crate::parchains::run_each(&mut jobs[..running], cost, &|job: &mut ChainJob| {
+            let ChainJob { c, buf, lent } = job;
+            run(&mut lent.pool, &mut lent.inserts, *c, buf);
+        });
+        for job in &mut jobs[..running] {
+            job.lent
+                .give_back(pool, inserts, layout.chains[job.c].entries());
+            bufs[job.c] = job.buf.take();
+        }
+    } else {
+        crate::parchains::in_order(cost, || {
+            for &c in &runs[..running] {
+                run(pool, inserts, c, &mut bufs[c]);
             }
         });
     }

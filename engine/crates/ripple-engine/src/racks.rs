@@ -776,7 +776,7 @@ pub fn play(
         }
         let mut out = [Rendered::Silent; PAR_CHAINS];
         let chain_of = |c: usize| ChainCx {
-            spec: layout.chains[c],
+            spec: &layout.chains[c],
             c,
             open_target: open_target(&layout.chains[c], heard, c, selector, rr),
             n,
@@ -784,62 +784,71 @@ pub fn play(
             rr,
         };
         if parallel {
-            // Each chain of the wave its own buffer, its own column of held notes and its own
-            // event list; the rack's per-chain state is reached by its own index alone.
-            let mut cols = [0u128; PAR_CHAINS];
-            for j in 0..k {
-                cols[j] = column(&st.held, wave[j]);
+            // Each chain of the wave a job that holds what it changes: its buffer and event
+            // list (borrowed apart), its column of held notes and its state slots (copied),
+            // its instrument, player and devices (lent: moved out and back). The jobs share
+            // nothing they change (crate::parchains::run_each).
+            let mut jobs: [WaveJob; PAR_CHAINS] = Default::default();
+            let bufs = st.par_work.iter_mut().zip(st.par_events.iter_mut());
+            for ((job, &c), (work, evs)) in jobs.iter_mut().zip(&wave[..k]).zip(bufs) {
+                job.c = c;
+                job.work = Some(work);
+                job.events = Some(evs);
+                job.col = column(&st.held, c);
+                job.current = st.current[c];
+                job.sends = st.send_current[c];
+                job.ring = st.ring[c];
+                job.inst = insts[c].take();
+                job.player = p.players.get_mut(c).and_then(Option::take);
+                job.lent
+                    .take(pool, p.inserts, layout.chains[c].order.entries());
             }
-            let (groups, picks, insts_at) = (
-                &st.groups[..],
-                &st.picks[..],
-                crate::parchains::Shared(insts as *mut [Option<Box<Builtin>>]),
-            );
-            let players_at = crate::parchains::Shared(p.players as *mut [Option<Box<dyn Plugin>>]);
-            let pool_at = crate::parchains::Shared(pool as *mut [Option<Box<Instance>>]);
-            let inserts_at = crate::parchains::Shared(p.inserts as *mut [Option<Box<dyn Plugin>>]);
-            let work_at = crate::parchains::Shared(&mut st.par_work[..] as *mut [[Vec<f32>; 2]]);
-            let ev_at = crate::parchains::Shared(&mut st.par_events[..] as *mut [Vec<NoteEvent>]);
-            let state_at = crate::parchains::Shared(&mut st.current as *mut [[f32; 2]; CHAINS]);
-            let sends_at =
-                crate::parchains::Shared(&mut st.send_current as *mut [[f32; RETURNS]; CHAINS]);
-            let ring_at = crate::parchains::Shared(&mut st.ring as *mut [u64; CHAINS]);
-            let cols_at = crate::parchains::Shared(&mut cols as *mut [u128; PAR_CHAINS]);
-            let out_at = crate::parchains::Shared(&mut out as *mut [Rendered; PAR_CHAINS]);
+            let (groups, picks) = (&st.groups[..], &st.picks[..]);
             let (transport, ctx, cut) = (p.transport, p.ctx, p.cut);
-            let spread = crate::parchains::run(k, true, &mut st.cost, &|j| {
-                let c = wave[j];
-                // SAFETY: job j alone reaches chain c's instrument, player, devices (`apart`),
-                // its state slots, and wave slot j's buffer, events, column and result.
-                unsafe {
-                    let [wl, wr] = &mut (*work_at.get())[j];
-                    (*out_at.get())[j] = render_chain(
-                        &chain_of(c),
+            let spread =
+                crate::parchains::run_each(&mut jobs[..k], &mut st.cost, &|job: &mut WaveJob| {
+                    let (Some([wl, wr]), Some(evs)) =
+                        (job.work.as_deref_mut(), job.events.as_deref_mut())
+                    else {
+                        return;
+                    };
+                    job.out = render_chain(
+                        &chain_of(job.c),
                         events,
                         groups,
                         picks,
                         cut,
-                        &mut (*cols_at.get())[j],
-                        (*insts_at.get())[c].as_deref_mut(),
-                        (&mut *players_at.get()).get_mut(c).and_then(Option::as_mut),
-                        &mut *pool_at.get(),
-                        &mut *inserts_at.get(),
+                        &mut job.col,
+                        job.inst.as_deref_mut(),
+                        job.player.as_mut(),
+                        &mut job.lent.pool,
+                        &mut job.lent.inserts,
                         transport,
                         ctx,
-                        &mut (*ev_at.get())[j],
+                        evs,
                         &mut wl[..n],
                         &mut wr[..n],
-                        &mut (*state_at.get())[c],
-                        &mut (*sends_at.get())[c],
-                        &mut (*ring_at.get())[c],
+                        &mut job.current,
+                        &mut job.sends,
+                        &mut job.ring,
                     );
-                }
-            });
+                });
             if spread {
                 crate::parchains::note_wave();
             }
-            for j in 0..k {
-                set_column(&mut st.held, wave[j], cols[j]);
+            for (j, job) in jobs.iter_mut().enumerate().take(k) {
+                let c = job.c;
+                job.lent
+                    .give_back(pool, p.inserts, layout.chains[c].order.entries());
+                insts[c] = job.inst.take();
+                if let Some(pl) = p.players.get_mut(c) {
+                    *pl = job.player.take();
+                }
+                set_column(&mut st.held, c, job.col);
+                st.current[c] = job.current;
+                st.send_current[c] = job.sends;
+                st.ring[c] = job.ring;
+                out[j] = job.out;
             }
         } else {
             let c = wave[0];
@@ -881,8 +890,8 @@ pub fn play(
             if hits != 0 && c < 32 {
                 p.hits |= 1 << c;
             }
-            let spec = layout.chains[c];
-            let (open, sel, target) = open_target(&spec, heard, c, selector, rr);
+            let spec = &layout.chains[c];
+            let (open, sel, target) = open_target(spec, heard, c, selector, rr);
             let [wl, wr] = if parallel {
                 &mut st.par_work[j]
             } else {
@@ -972,6 +981,40 @@ pub fn play(
     any
 }
 
+/// One chain of a wave run side by side ([`crate::parchains`]): what its job changes, held
+/// by the job alone for the wave.
+struct WaveJob<'a> {
+    c: usize,
+    work: Option<&'a mut [Vec<f32>; 2]>,
+    events: Option<&'a mut Vec<NoteEvent>>,
+    col: u128,
+    current: [f32; 2],
+    sends: [f32; RETURNS],
+    ring: u64,
+    inst: Option<Box<Builtin>>,
+    player: Option<Box<dyn Plugin>>,
+    lent: crate::parchains::Lent,
+    out: Rendered,
+}
+
+impl Default for WaveJob<'_> {
+    fn default() -> Self {
+        WaveJob {
+            c: 0,
+            work: None,
+            events: None,
+            col: 0,
+            current: [0.0; 2],
+            sends: [0.0; RETURNS],
+            ring: 0,
+            inst: None,
+            player: None,
+            lent: Default::default(),
+            out: Rendered::Silent,
+        }
+    }
+}
+
 /// What one chain of an Instrument or Drum Rack did this block ([`render_chain`]).
 #[derive(Debug, Clone, Copy)]
 enum Rendered {
@@ -982,8 +1025,8 @@ enum Rendered {
 }
 
 /// A chain as [`render_chain`] needs it.
-struct ChainCx {
-    spec: ChainSpec,
+struct ChainCx<'a> {
+    spec: &'a ChainSpec,
     c: usize,
     /// Whether it is heard (its zone and solo), its selector gain, its gains.
     open_target: (bool, f32, [f32; 2]),
@@ -1119,7 +1162,7 @@ fn render_chain<H: Held>(
             return true;
         }
         if e.on {
-            open && note_gain(&spec, e.pitch, e.velocity) > 0.0
+            open && note_gain(spec, e.pitch, e.velocity) > 0.0
                 && (!cc.rr || picks.get(i).is_some_and(|m| m & bit != 0))
         } else {
             held.has(e.pitch)
@@ -1156,7 +1199,7 @@ fn render_chain<H: Held>(
             if !e.is_note() {
                 ev_chain.push(*e);
             } else if e.on {
-                let g = note_gain(&spec, e.pitch, e.velocity);
+                let g = note_gain(spec, e.pitch, e.velocity);
                 ev_chain.push(NoteEvent {
                     pitch: play_note(e.pitch),
                     velocity: (e.velocity * g).max(1.0 / 127.0),
@@ -1237,7 +1280,7 @@ fn render_chain<H: Held>(
             } else if !e.is_note() {
                 inst.control(e.kind, e.pitch, e.velocity);
             } else if e.on {
-                let g = note_gain(&spec, e.pitch, e.velocity);
+                let g = note_gain(spec, e.pitch, e.velocity);
                 inst.note(true, play_note(e.pitch), (e.velocity * g).max(1.0 / 127.0));
                 held.put(e.pitch, true);
             } else {

@@ -139,7 +139,8 @@ pub fn touches(c: &Command) -> Touch {
         | C::SetMidiFrom { track, .. }
         | C::SetMidiTo { track, .. }
         | C::SetCrossfade { track, .. }
-        | C::SetTrackExtOut { track, .. } => {
+        | C::SetTrackExtOut { track, .. }
+        | C::SetTrackActive { track, .. } => {
             Touch::Track(crate::racks::chain_of(*track).map_or(*track, |(t, _)| t))
         }
         // Anything else (a command added later) may reach any track.
@@ -308,6 +309,13 @@ mod tests {
         };
         assert_eq!(touches(&c), Touch::Track(5));
         assert_eq!(touches(&Command::SetMasterGain(1.0)), Touch::Nothing);
+        // Turning one track off or on keeps only that track live, not the whole set.
+        let c = Command::SetTrackActive {
+            track: 7,
+            active: false,
+            rings: None,
+        };
+        assert_eq!(touches(&c), Touch::Track(7));
         assert!(reshapes(&Command::Seek(0)));
         assert!(!reshapes(&c));
         let mut a = Ahead::new(8);

@@ -388,12 +388,28 @@ fn a_sandboxed_plug_in_that_crashes_goes_silent_says_so_and_reloads_with_its_sta
     b.handle(msg(json!({ "type": "play" })));
     let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     let centre = 0.5f32.sqrt();
-    for _ in 0..8 {
-        engine.process(&mut l, &mut r);
-        b.collect();
-    }
+    // A block the sandbox misses its deadline for is silent (the engine never waits for it):
+    // on a busy runner the first blocks after a load can be, so the sound (exactly the gain
+    // set) must come through within 2 s of blocks.
+    let heard = |engine: &mut ripple_engine::Engine,
+                 b: &mut Backend,
+                 l: &mut Vec<f32>,
+                 r: &mut Vec<f32>| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for k in 0.. {
+            engine.process(l, r);
+            b.collect();
+            if k >= 7 && (l[200] - 0.25 * centre).abs() < 1e-4 {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+        }
+        false
+    };
     assert!(
-        (l[200] - 0.25 * centre).abs() < 1e-4,
+        heard(&mut engine, &mut b, &mut l, &mut r),
         "through the sandbox: {}",
         l[200]
     );
@@ -431,16 +447,9 @@ fn a_sandboxed_plug_in_that_crashes_goes_silent_says_so_and_reloads_with_its_sta
         .handle(msg(json!({ "type": "plugin", "track": 0, "slot": 0, "path": path, "state": state["state"] })))
         .unwrap();
     assert!(reloaded["error"].is_null(), "{reloaded}");
-    for _ in 0..8 {
-        engine.process(&mut l, &mut r);
-        b.collect();
-    }
+    let back = heard(&mut engine, &mut b, &mut l, &mut r);
     assert_eq!(b.status()["crashed"], json!([]));
-    assert!(
-        (l[200] - 0.25 * centre).abs() < 1e-4,
-        "back, gain kept: {}",
-        l[200]
-    );
+    assert!(back, "back, gain kept: {}", l[200]);
     drop(engine);
     drop(b);
     let _ = std::fs::remove_dir_all(dir);
