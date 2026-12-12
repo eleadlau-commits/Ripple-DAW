@@ -105,6 +105,74 @@ module.exports = async function checkSurface(browser, url, errors) {
     await p.keyboard.press('Escape');
     assert.ok(await p.evaluate(() => document.getElementById('surface-box').hidden), 'Esc closes the panel');
     console.log('  surface: Push 2 User mode, scale, steps into a clip, mixer encoder, Custom Layout');
+
+    // Push depth (M24 W3). The touch strip: its touch plays no note; with track 5 armed its bend
+    // plays (and records) as a keyboard's; Shift + touch makes it the mod wheel (SysEx 17h 0Ch).
+    await tap([0xb0, 50, 127]);
+    assert.equal(await p.evaluate(() => window.rippleSurface.surfaces.state.mode), 'note');
+    await p.evaluate(() => { window.__notes.length = 0; window.__ctl = []; const c = ripple.engine.control.bind(ripple.engine); ripple.engine.control = (...x) => { window.__ctl.push(x); return c(...x); }; });
+    await p.evaluate(() => { window.__push([0x90, 12, 127]); window.__push([0xe0, 0, 96]); window.__push([0x90, 12, 0]); });
+    assert.deepEqual(await p.evaluate(() => window.__notes), [], 'the strip\'s touch is not a note');
+    assert.ok(await p.evaluate(() => window.__ctl.some((x) => x[0] === 4 && x[1] === 1 && x[3] > 0.4)), 'pitch bend on the armed track');
+    await p.evaluate(() => { window.__pushOut.length = 0; window.__push([0xb0, 49, 127]); window.__push([0x90, 12, 127]); window.__push([0xb0, 49, 0]); });
+    assert.equal(await p.evaluate(() => window.rippleSurface.surfaces.depth.state.strip), 'mod');
+    assert.ok(await p.evaluate(() => window.__pushOut.some((m) => m[1].join() === [0xf0, 0, 0x21, 0x1d, 1, 1, 0x17, 0x0c, 0xf7].join())));
+    await p.evaluate(() => window.rippleSurface.surfaces.depth.setStrip('bend'));
+
+    // Repeat at 1/32 (scene button CC 42): a held pad plays more than once.
+    await tap([0xb0, 56, 127]);
+    await tap([0xb0, 42, 127]);
+    assert.equal(await p.evaluate(() => window.rippleSurface.surfaces.depth.state.rate), 6);
+    await p.evaluate(() => { window.__notes.length = 0; window.__push([0x90, 36, 100]); });
+    await p.waitForTimeout(400);
+    await p.evaluate(() => window.__push([0x80, 36, 0]));
+    const reps = await p.evaluate(() => window.__notes.filter((x) => x[1] === 48).length);
+    assert.ok(reps >= 3, `the pad repeated (${reps} hits in 0.4 s)`);
+    await tap([0xb0, 56, 127]);
+    assert.equal(await p.evaluate(() => window.rippleSurface.surfaces.depth.state.repeat), false);
+
+    // Duplicate: the steps' clip on track 5 again right after itself, one undo step.
+    const n0 = await p.evaluate(() => ripple.song.room.midi.filter((c) => c.lane === 4).length);
+    await tap([0xb0, 88, 127]);
+    await p.waitForFunction((n) => ripple.song.room.midi.filter((c) => c.lane === 4).length === n + 1, n0, { timeout: 3000 });
+    assert.equal(await p.evaluate(() => ripple.song.undos.at(-1).label), 'Duplicate clip (controller)');
+    // Fixed Length: a press turns Session recording's fixed length on (1 bar), held + the
+    // second lower button picks 2 bars.
+    await p.evaluate(() => ripple.session?.setRecLength?.(0));
+    await tap([0xb0, 90, 127]);
+    assert.equal(await p.evaluate(() => window.rippleSurface.surfaces.depth.state && ripple.session.recLength.bars), 1);
+    await p.evaluate(() => { window.__push([0xb0, 90, 127]); window.__push([0xb0, 21, 127]); window.__push([0xb0, 21, 0]); window.__push([0xb0, 90, 0]); });
+    assert.equal(await p.evaluate(() => ripple.session.recLength.bars), 2);
+
+    // The display, as the panel shows it: the device bank or mixer above, the clip below; the
+    // frame the desktop app would get is the same picture in 16-bit runs.
+    await p.evaluate(() => ripple.commands.run('control-surface'));
+    await p.waitForSelector('#surface-box .push-display');
+    await p.waitForFunction(() => window.rippleSurface.surfaces.display.state.frames > 0);
+    const lit = await p.evaluate(async () => {
+      const cv = document.querySelector('#surface-box .push-display');
+      const d = cv.getContext('2d').getImageData(0, 0, 960, 160).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 60) n++;
+      const { to565, pack, unpack } = await import('/app/web/lite/push-display.js');
+      const px = to565(d);
+      const back = unpack(pack(px));
+      return { n, w: cv.width, h: cv.height, same: back.length === px.length && back.every((v, i) => v === px[i]), model: window.rippleSurface.surfaces.display.state.model };
+    });
+    assert.equal(lit.w, 960);
+    assert.equal(lit.h, 160);
+    assert.ok(lit.n > 2000, `the picture is drawn (${lit.n} lit pixels)`);
+    assert.ok(lit.same, 'packed and unpacked, the same pixels');
+    assert.match(lit.model.head, /Mixer/);
+    assert.ok(lit.model.clip, 'the target track\'s clip');
+    await p.click('#surface-box .push-strip');
+    assert.equal(await p.evaluate(() => window.rippleSurface.surfaces.depth.state.strip), 'mod');
+    await p.click('#surface-box .push-strip');
+    await p.selectOption('#surface-box .push-rate', '2');
+    assert.equal(await p.evaluate(() => window.rippleSurface.surfaces.depth.state.rate), 2);
+    await p.evaluate(() => ripple.commands.run('control-surface'));
+    assert.equal(await p.evaluate(() => window.rippleSurface.surfaces.display.state.preview), false);
+    console.log('  surface: touch strip, note repeat, Duplicate, Fixed Length, the Push 2 display');
   } finally {
     await ctx.close();
   }

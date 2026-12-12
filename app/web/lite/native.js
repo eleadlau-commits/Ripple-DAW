@@ -136,6 +136,8 @@ export class NativeLink extends EngineLink {
   // A grid controller's pads as notes, played by the app itself (ripple-native surface.rs):
   // `pads` [[pad note, note it plays]...] (none: the pads play nothing), on `tracks`.
   surfacePads(device, pads, tracks) { this.send({ type: 'surfacepads', device, pads, tracks }); }
+  // A frame for Push 2's display (push-display.js), written over USB by ripple-native push_display.rs.
+  pushDisplay(data) { this.send({ type: 'pushdisplay', data }); }
   // Sync: the outputs that get MIDI clock (names; none: off), and Link on or off.
   sync(settings) { this.send({ type: 'sync', ...settings }); }
   // The song's tempo for Link's session.
