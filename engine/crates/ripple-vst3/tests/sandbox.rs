@@ -44,6 +44,14 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
+/// The tests here one at a time: the first times its blocks against their limits, which the
+/// other's engines and children would compete with on a small machine.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Builds the test plug-in and lays it out as a .vst3 bundle; returns the bundle.
 fn bundle() -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -63,7 +71,13 @@ fn bundle() -> PathBuf {
         ("libripple_testplug.so", "x86_64-linux", "so")
     };
     let built = root.join("target/debug").join(lib);
-    let dir = std::env::temp_dir().join(format!("ripple-sandbox-test-{}", std::process::id()));
+    // A bundle of its own for each test (Windows won't overwrite a plug-in another has loaded).
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ripple-sandbox-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let contents = dir.join("Test Gain.vst3/Contents").join(arch);
     std::fs::create_dir_all(&contents).unwrap();
     let mut dest = contents.join("Test Gain");
@@ -84,6 +98,7 @@ fn block(p: &mut dyn Plugin, x: f32, events: &[NoteEvent]) -> (Vec<f32>, Vec<f32
 
 #[test]
 fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
+    let _one = serial();
     sandbox::set_host_exe(env!("CARGO_BIN_EXE_ripple-plughost").into(), vec![]);
     let path = bundle();
     let module = Module::load(&path).expect("loads");
@@ -154,34 +169,39 @@ fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
     WATCHING.with(|w| w.set(false));
     assert_eq!(CALLS.with(|c| c.get()), 0, "the audio half allocated");
 
-    // A plug-in that stalls once (5 ms, hidden parameter 7) inside a callback: that block is
-    // bypassed at its limit (the callback stays on time), and the next waits for the late
-    // answer and then plays, rather than being lost too. Nothing allocates.
+    // A plug-in that stalls once (8 ms, hidden parameter 7) inside a callback: that block is
+    // bypassed at its limit (256 frames and a millisecond: 6.3 ms; the callback's share is
+    // longer here), and the next waits for the late answer and then plays, rather than being
+    // lost too. Nothing allocates.
     let late = ctl.late();
-    let x = vec![0.5f32; 128];
+    let x = vec![0.5f32; 256];
+    let y: Vec<f32> = x.iter().map(|v| -v).collect();
     for p in [&mut local as &mut dyn Plugin, &mut boxed] {
         p.set_param_at(0, 0, 0.5);
-        p.set_param_at(7, 0, 0.5);
+        p.set_param_at(7, 0, 0.8);
     }
-    let _ = block(&mut local, 0.5, &[]);
-    let expect = block(&mut local, 0.5, &[]);
-    let (mut l2, mut r2) = (x.clone(), x.iter().map(|v| -v).collect::<Vec<_>>());
-    let (mut l3, mut r3) = (l2.clone(), r2.clone());
+    let mut expect = [(x.clone(), y.clone()), (x.clone(), y.clone())];
+    for (l, r) in expect.iter_mut() {
+        local.process(&t, &[], l, r);
+    }
+    let [_, expect] = expect;
+    let (mut l2, mut r2) = (x.clone(), y.clone());
+    let (mut l3, mut r3) = (x.clone(), y.clone());
     WATCHING.with(|w| w.set(true));
-    sandbox::begin_callback(256);
+    sandbox::begin_callback(1024);
     let start = Instant::now();
     boxed.process(&t, &[], &mut l2, &mut r2);
     let first = start.elapsed();
     sandbox::end_callback();
     let dry = l2 == x;
-    sandbox::begin_callback(256);
+    sandbox::begin_callback(1024);
     boxed.process(&t, &[], &mut l3, &mut r3);
     sandbox::end_callback();
     WATCHING.with(|w| w.set(false));
     assert_eq!(CALLS.with(|c| c.get()), 0, "the audio half allocated");
-    assert!(dry, "the stalled block is bypassed");
+    assert!(dry, "the stalled block is bypassed ({first:?})");
     assert!(
-        first < Duration::from_millis(5),
+        first < Duration::from_millis(8),
         "within its limit: {first:?}"
     );
     assert_eq!(ctl.late(), late + 1, "only the stalled block is lost");
@@ -280,6 +300,7 @@ fn a_plugin_that_wont_load_says_why() {
 /// callbacks, like any other, and sounds bit for bit as with the plug-in in the app.
 #[test]
 fn a_sandboxed_track_goes_ahead_and_sounds_the_same() {
+    let _one = serial();
     use ripple_engine::{new, Clip, Command, Config, Sample, Slot};
     sandbox::set_host_exe(env!("CARGO_BIN_EXE_ripple-plughost").into(), vec![]);
     let path = bundle();
