@@ -93,6 +93,18 @@ module.exports = async function checkHelp(browser, url, errors) {
     assert.match(await sheet(), /Alt\+9: Metronome on or off/);
     await p.evaluate(() => ripple.commands.setKeys('metronome', ['C']));
 
+    // The commands as help.test.mjs reads them (fixtures/commands.json: id, name and default
+    // keys), so the manual's shortcuts and palette names are checked against the real app. When
+    // the commands change, the file is written anew here: commit it with the change.
+    const fixture = require('node:path').join(__dirname, '../app/web/lite/fixtures/commands.json');
+    const live = await p.evaluate(() => ripple.commands.list.map((c) => ({ id: c.id, name: c.name, keys: [...(c.defaults || [])] })));
+    const text = `[\n${live.map((c) => `  ${JSON.stringify(c)}`).join(',\n')}\n]\n`;
+    const fs = require('node:fs');
+    if (fs.readFileSync(fixture, 'utf8') !== text) {
+      fs.writeFileSync(fixture, text);
+      assert.fail('app/web/lite/fixtures/commands.json was out of date with the app\'s commands; it has been written anew: run node --test app/web/lite/help.test.mjs and commit it');
+    }
+
     // Search across the manual: a result opens its section.
     await p.fill('#help .help-search', 'return tracks');
     await p.waitForSelector('#help .help-hit', { timeout: 5000 });
@@ -100,6 +112,11 @@ module.exports = async function checkHelp(browser, url, errors) {
     await p.click('#help .help-hit');
     assert.equal((await shown()).page, 'mixer');
     assert.equal(await p.inputValue('#help .help-search'), '');
+    // It finds the lessons' steps too: a hit opens the Lessons tab.
+    await p.fill('#help .help-search', 'solo the drums');
+    await p.waitForFunction(() => [...document.querySelectorAll('#help .help-hit')].some((a) => /Lesson: Make a beat/.test(a.textContent)), null, { timeout: 5000 });
+    await p.click('#help .help-hit:has-text("Lesson: Make a beat")');
+    await p.waitForSelector('#help .help-page[data-page="lessons"] .ls-item[data-lesson="make-a-beat"]', { timeout: 5000 });
 
     // Keys still reach the song while Help is open: Space plays.
     await p.focus('#help .help-page');

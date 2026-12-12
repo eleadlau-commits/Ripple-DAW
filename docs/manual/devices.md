@@ -2,10 +2,13 @@
 
 Devices shape a track's sound. They sit in a chain in the device panel at the bottom, which shows the selected track's devices. **Shift+Tab** shows or hides it.
 
+Drag the panel's top edge to make it taller or shorter; double-click the edge to reset it. With the edge focused, the arrow keys, Page Up and Page Down, Home and End move it. The device panel and the piano roll (with the step sequencer and clip envelopes) each keep their own height, and both come back the next time the app opens. The timeline always keeps some room above. A label cut short with "…" anywhere in the app shows its whole text when you rest the mouse on it.
+
 ## The chain
 
 - MIDI effects come first, then the instrument (on an instrument track), then audio effects.
-- **+** at the end of the chain adds a device. You can also drag one from the browser.
+- The **+** button at the end of the chain adds a device. It opens a menu over the page with a search box: type part of a name and the best matches come first. The arrow keys move through the list, Enter adds, and Esc closes it. Categories (Dynamics, EQ & Filters, Delay & Loop, Reverb & Resonance, Modulators, Patches, Racks, Instruments and so on) sit down its side, and **Recent** lists the last devices you added. You can also drag one from the browser.
+- An instrument's picker on its card is a list that scrolls, with each instrument's full name.
 - Click a device's title to see what else fits in its place. Drag the title to move the device along the chain or into a rack.
 - Click a device to pick it. Then **Ctrl+D** duplicates it, **Delete** removes it, and **←** and **→** pick the next one.
 - The switch on a device's title bar turns it off. A device that is off costs nothing.
@@ -42,13 +45,29 @@ LFO, Envelope Follower, Shaper and the MIDI modulators (MIDI Shaper, Expression 
 - Drag a row onto a track, a Drum Rack pad, a slot or the device chain.
 - **1** to **7** put a row in a coloured collection; **T** tags it.
 - Right-click a sound for **Show Similar**: the sounds most like it.
+- Drum Synth's presets are filed by sound type (kick, snare, rimshot and so on); its card picks the sound type and model from menus.
 
 ## Patch devices
 
-Patch Effect, Patch MIDI Effect and Patch Instrument run Pure Data patches. Each `param` receiver in the patch becomes a knob. Ripple comes with a library of patches, and you can load your own `.pd` files.
+Patch Effect, Patch MIDI Effect and Patch Instrument run Pure Data patches. Each `param` receiver in the patch becomes a knob. Pick a patch from Ripple's library, or press **Load…** for your own `.pd` file. Choose the abstractions it uses at the same time: the song keeps them with the patch.
+
+The card has four tabs: **Knobs**, **Patch**, **Parameters** and **Console** (what the patch prints).
+
+### The patch view
+
+**Patch** shows the patch as boxes and wires; it grows as you make the device panel taller. Click it, or **Edit patch**, to open it large over the page (drag its corner to resize it):
+
+- Double-click a box to type in it. Enter keeps the change and Esc leaves it as it was. A number box opens its settings.
+- **Object** (**Ctrl+1**), **Message** (**Ctrl+2**), **Number** (**Ctrl+3**) and **Comment** (**Ctrl+5**) add a box.
+- Drag a box to move it. Drag from an outlet to an inlet to wire them.
+- **Delete** removes the selected boxes or wire.
+- **Open** goes into a subpatch, or into an abstraction the patch carries. **Add…** brings more abstractions in from the computer.
+- **Close** (or Esc) closes the editor.
+
+Each change is one undo step, and the patch is saved as Pure Data itself would write it. In the desktop app, **Edit in Pd** opens the patch in Pure Data from the song's Patches folder; save it there and **Reload** reads it back.
 
 ## Plug-ins
 
-VST3 plug-ins play in the desktop app. See [The desktop app](desktop.md#plug-ins).
+VST3 plug-ins play in the desktop app, each in a sandbox of its own. See [The desktop app](desktop.md#plug-ins). In the browser, a track's Plug-ins card folds to a thin strip while it holds none; click it to open it, and **‹** folds it again.
 
 For every device, see the [device reference](device-reference.md).

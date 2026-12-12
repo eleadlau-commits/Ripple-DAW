@@ -231,7 +231,7 @@ export function createHelp({ commands, params = () => [], context = () => ({}), 
     page.scrollTop = 0;
   }
 
-  // Search results across the manual, the device reference and the shortcuts.
+  // Search results across the manual, the device reference, the shortcuts and the lessons.
   let searching = 0;
   async function find(q) {
     const my = ++searching;
@@ -240,6 +240,7 @@ export function createHelp({ commands, params = () => [], context = () => ({}), 
     for (const [id, , name] of [...PAGES, [SHORTCUTS, null, 'Shortcuts']]) {
       try { pages.push({ id, title: name, md: await textOf(id) }); } catch { /* a page that can't be read is left out */ }
     }
+    try { pages.push(...await lessons.pages()); } catch { /* no lessons to search */ }
     if (my !== searching) return;
     const hits = search(pages, q);
     page.replaceChildren(h(doc, 'h1', null, hits.length ? `Results for “${q.trim()}”` : `Nothing found for “${q.trim()}”`));
@@ -247,7 +248,8 @@ export function createHelp({ commands, params = () => [], context = () => ({}), 
       const a = h(doc, 'a', 'help-hit');
       a.href = '#';
       a.append(h(doc, 'strong', null, r.heading), h(doc, 'small', null, `${r.title}${r.snippet ? `: ${r.snippet}` : ''}`));
-      a.onclick = (e) => { e.preventDefault(); input.value = ''; go(r.page, r.anchor); };
+      // A lesson's hit opens the Lessons tab, where it starts.
+      a.onclick = (e) => { e.preventDefault(); input.value = ''; if (r.page.startsWith('lesson-')) go(LESSONS_PAGE); else go(r.page, r.anchor); };
       page.append(a);
     }
     delete page.dataset.device;

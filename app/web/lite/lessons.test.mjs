@@ -5,8 +5,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { LESSONS, parseLesson, withKeys, splitTarget, snapshot, finished, KEY } from './lessons.js';
-import { plain } from './manual.js';
+import { LESSONS, parseLesson, lessonMarkdown, withKeys, splitTarget, snapshot, finished, KEY } from './lessons.js';
+import { plain, search } from './manual.js';
 import { TEMPLATES } from './templates/index.js';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -128,4 +128,16 @@ test('the lessons finished are kept', () => {
   assert.deepEqual([...finished(store)], ['play-and-loop']);
   m.set(KEY, 'not json');
   assert.equal(finished(store).size, 0);
+});
+
+test("Help's search finds a lesson's steps", () => {
+  const pages = LESSONS.map((l) => {
+    const t = parseLesson(fs.readFileSync(`${docs}${l.id}.md`, 'utf8'));
+    const md = lessonMarkdown(t);
+    assert.deepEqual(parseLesson(md), t, `${l.id}: the same lesson again`);
+    return { id: `lesson-${l.id}`, title: `Lesson: ${t.title}`, md };
+  });
+  const hits = search(pages, 'solo the drums');
+  assert.equal(hits[0]?.page, 'lesson-make-a-beat');
+  assert.equal(hits[0].heading, 'Solo the drums');
 });

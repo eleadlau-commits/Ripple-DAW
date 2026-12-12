@@ -16,7 +16,7 @@ The Arrangement is the song laid out in time: a row per track, clips along it, b
 - Drag a clip's edges to trim it, and the small squares at its top corners to fade it in or out.
 - **←** and **→** nudge the selection by a beat (with Shift, a bar).
 - **Ctrl+E** splits at the playhead, **Ctrl+D** duplicates, **Ctrl+C**, **Ctrl+X** and **Ctrl+V** copy, cut and paste at the playhead.
-- **Delete** removes the selected clips. Recordings go to the bin on the right, so nothing is lost.
+- **Delete** removes the selected clips. Recordings go to the Bin on the right, so nothing is lost; the Bin shows once it holds something.
 - **Ctrl+J** consolidates clips into one, **Ctrl+Alt+F** crossfades clips where they meet, **Ctrl+Alt+R** reverses audio, and **Ctrl+Shift+J** crops clips to what they show.
 
 The grid follows the zoom. **Ctrl+1** and **Ctrl+2** make it narrower or wider, and **Ctrl+4** turns snapping on or off. Hold Alt while dragging to move freely.
@@ -75,6 +75,8 @@ To record automation, turn on the Automation Arm (**Alt+A**) and record. Every c
 - **Ctrl+Alt+Shift+F** freezes a track: its instrument and devices are rendered to audio, and it costs almost nothing to play. Do it again to unfreeze.
 - **Flatten** (in the palette) makes the frozen audio the track's clip for good.
 - **Ctrl+Alt+0** switches tracks off: no sound and no cost, until you switch them on.
+
+A track that plays outboard gear freezes in real time, through the audio interface. See [The desktop app](desktop.md#outboard-gear).
 
 ## Groups
 

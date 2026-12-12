@@ -31,7 +31,36 @@ A Launchpad X, Mini MK3 or Pro MK3 is set up when you plug it in.
 
 ### Push 2 and Push 3
 
-Ripple uses Push in User mode. The pads work in the same modes as a Launchpad. The eight encoders move the selected device's parameters (**Device**) or the mix (**Mix**). Play, Record, Undo and Metronome work as in the app.
+Ripple uses Push in User mode. Push 2 is switched to it for you; on Push 3, press its own User button.
+
+- **Pads** work in the same modes as a Launchpad: **Session**, **Note** (back to the last pad mode), and **Layout** for the next pad mode. **Scale** switches between in key and chromatic. Pad pressure presses the note the pad holds.
+- **Encoders.** The eight encoders move the selected device's parameters (**Device**) or the mix (**Mix**: volume, pan or a send of the box's eight tracks). The buttons above the display pick the bank or the page. The buttons below it select the tracks.
+- **Transport.** Play, Record, Undo and Metronome work as in the app.
+- **Track buttons.** **Mute** and **Solo** act on the selected track. **Stop Clip** stops its clip (with Shift, every clip). **Delete** deletes the selected device. **Master** selects the master. Hold one of them and press a lower button or a Session pad to act on that track or clip instead. Hold **Select** and press a pad to pick a slot without launching it.
+
+#### The display
+
+In the desktop app, Push 2's display shows the device's bank or the mixer, with each encoder's name and value. Under them it shows the target track's clip with its playhead, the pad mode, and what Repeat, the touch strip and Fixed Length are doing. The Control surface panel shows the same picture, so you can see it without a Push. In the browser the display stays dark.
+
+#### Touch strip
+
+The touch strip bends pitch (it springs back to the centre) or moves the mod wheel (it stays where you leave it). Shift and a touch switches between them, as does the **Strip** button in the Control surface panel. It plays the armed tracks, or the selected track when none is armed.
+
+#### Repeat
+
+Press **Repeat** and hold pads: they play again and again on the song's grid. The scene buttons pick the rate, from 1/4 at the bottom to 1/32 triplets at the top. Hold **Repeat** for more than half a second and it is on only while you hold it.
+
+#### Duplicate, Quantize and Fixed Length
+
+- **Duplicate** copies the target track's clip into the next empty slot below. In the Session, hold it and press a clip, then the slot to copy it to, or a scene button to copy the scene.
+- **Quantize** quantises the target track's clip with the piano roll's settings. In the Session, hold it and press a pad to quantise that clip.
+- **Fixed Length** turns a fixed length for Session recording on or off. Hold it and press a lower button to pick 1, 2, 4, 8 or 16 bars.
+
+Each of these is one undo step.
+
+#### Push 3 colours
+
+Push 3's manual documents only a few pad colours, so Ripple uses those. **Push 3: full colours** in the Control surface panel lights its pads in every colour, as on Push 2. Turn it off if the colours look wrong.
 
 ### Knob controllers
 

@@ -21,12 +21,25 @@ Each song has a folder in `Documents\Ripple Workspace`. Its exports, frozen trac
 Ripple finds VST3 plug-ins in `C:\Program Files\Common Files\VST3`.
 
 - Add one from the **Plug-ins** device on the selected track: up to four effects, and an instrument on an instrument track.
-- Click a plug-in's name for its parameters, or **Edit** to open its own window.
+- Click a plug-in's name for its parameters. **Edit** opens the plug-in's own window, sandboxed or not. It opens over the app (each new one a step down and to the right), stays above it, and can be resized from its edge or by the plug-in. **Edit** again brings it to the front. A sandboxed plug-in's window belongs to its sandbox: if the plug-in crashes, only its window closes.
+- If a sandboxed plug-in's window can't open, a card offers **Run in the app**: it moves the plug-in into the app (one undo step) and opens its window there.
 - Plug-ins are saved in the song with their settings.
 
-**Run plug-ins in sandboxes** (palette) runs each plug-in in a process of its own. A plug-in that crashes then goes silent with a reload button, and the song plays on. Each block then takes a little longer.
-
 **ARA plug-ins**, such as Melodyne, work on audio tracks: they play the track's clips and let you edit them in their window. Their edits are saved with the song.
+
+### Sandboxes
+
+Each plug-in runs in a sandbox: a process of its own. If it crashes, it goes silent and the song plays on. An effect is bypassed and an instrument goes quiet. A card under its slot says so: **Restart** loads it again with its last settings.
+
+- **In app** on a plug-in's row runs that one plug-in inside the app instead. A crash can then close the app. Click it again to put the plug-in back in a sandbox. The choice is kept in the song and can be undone.
+- **Run plug-ins in sandboxes** (palette) turns sandboxes off or on for every plug-in on this computer. Each plug-in is loaded again with its settings.
+- ARA plug-ins always run in the app.
+
+A sandboxed plug-in adds a little work to each block, so a song with many of them takes more of the CPU. Sandboxed plug-ins next to each other in a chain play each block in one round trip, each handing its sound straight to the next, so a chain of them costs little more than one. Tracks with sandboxed plug-ins render a few blocks ahead while the song plays; when the computer falls behind, Ripple renders a block or two further ahead for a while.
+
+### Isolate patches
+
+**Isolate patches** (palette) runs each Pure Data patch in a process of its own, as plug-ins are. It is off unless you turn it on. Patches move while they play, at the same latency. A patch that crashes is bypassed, and its card offers **Restart**.
 
 ## Outboard gear
 
@@ -34,6 +47,8 @@ Ripple finds VST3 plug-ins in `C:\Program Files\Common Files\VST3`.
 - The **External Instrument** plays a hardware synth over USB MIDI and hears it back.
 
 **Ping** on either card measures the round trip, so delay compensation keeps the hardware in time.
+
+The hardware's sound only exists while the interface plays, so a song or track that uses it can't be rendered faster than real time. Freeze, Flatten and Export then play it through the interface in real time, which takes as long as the song. A bar shows the progress and the time left, and **Cancel** stops it. CV In counts as hardware too. The browser can't do this, so it says to render in the desktop app.
 
 ## Control voltages
 
