@@ -97,6 +97,12 @@ fn grow(free: &mut Free) {
     }
     // SAFETY: as above.
     unsafe { ffi::rpd_defer_frees(0) };
+    settle();
+}
+
+/// After frees were deferred (with [`control`] held): frees what was kept once no tick could
+/// be reading it.
+pub(crate) fn settle() {
     // Pd's new tables are in place: once no tick runs, none can be reading the old ones (a tick
     // that starts after this fence finds the new tables).
     fence(SeqCst);
@@ -104,7 +110,7 @@ fn grow(free: &mut Free) {
         // SAFETY: no tick runs that could hold the blocks kept.
         unsafe { ffi::rpd_free_deferred() };
     }
-    // Else they are kept until the next growth frees them (a few kilobytes).
+    // Else they are kept until the next growth (or settling) frees them (a few kilobytes).
 }
 
 /// Waits (yielding, at most `limit`) for a moment when no audio-side call is inside Pd.

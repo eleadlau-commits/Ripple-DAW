@@ -9,7 +9,8 @@ import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 import { pack, unpack } from '../../../core/bundle.js';
 import * as P from '../../../core/devices/pd-patch.js';
-import { songPatches, patchFiles, writePatches, readPatches, setPatch, reloaded, PATCH_FOLDER } from './pd-card.js';
+import { songPatches, patchFiles, writePatches, readPatches, setPatch, reloaded, pickPatch, usedFiles, PATCH_FOLDER } from './pd-card.js';
+import * as T from './pd-patchtext.js';
 import { memoryFolder } from './autosave.js';
 
 const text8 = (b) => new TextDecoder().decode(b);
@@ -113,4 +114,54 @@ test('a reloaded patch without a parameter lets its position go', () => {
   const next = reloaded(s, '#N canvas 0 50 400 300 12;\n#X obj 30 30 adc~ 1 2;\n#X obj 30 90 dac~ 1 2;\n#X connect 0 0 1 0;\n');
   assert.equal(next.p1, 0);
   assert.equal(P.pdParams(next.patch.text).length, 0);
+});
+
+const VOICE = '#N canvas 0 50 450 300 12;\n#X obj 30 30 inlet~;\n#X obj 30 90 *~ 0.5;\n#X obj 30 150 outlet~;\n#X connect 0 0 1 0;\n#X connect 1 0 2 0;\n';
+const USES = '#N canvas 0 50 450 300 12;\n#X obj 30 30 adc~ 1 2;\n#X obj 30 90 voice~;\n#X obj 30 150 dac~ 1 2;\n#X connect 0 0 1 0;\n#X connect 1 0 2 0;\n#X connect 1 0 2 1;\n';
+
+test('abstractions: carried with the patch, in its number, written beside it and read back', async () => {
+  const { w, room, fx } = song();
+  let list = songPatches(w, room.id);
+  const e = list.find((x) => x.id === fx);
+  setPatch(w, room.id, e, P.withPatch('Uses.pd', USES, { 'voice~.pd': VOICE, 'bad/name.pd': 'x', 'nul.pd': 'a\0b' }));
+  let s = songPatches(w, room.id).find((x) => x.id === fx).settings;
+  assert.deepEqual(s.patch.files, { 'voice~.pd': VOICE }, 'only valid files are kept');
+  // The engine is given both, and the number is theirs.
+  assert.equal(P.patchSource(s.patch), `${USES}\0voice~.pd\0${VOICE}`);
+  assert.notDeepEqual(P.hashFloats(s.patch), P.hashFloats(USES));
+  assert.deepEqual(L.DEVICE_KINDS.pdEffect.floats(s, {}, new Array(30).fill(0)).slice(1, 5), P.hashFloats(s.patch));
+  // The folder holds it beside the patch; Pd's edit of the abstraction comes back.
+  const folder = memoryFolder();
+  list = songPatches(w, room.id);
+  await writePatches(folder, list);
+  assert.equal(text8(await folder.read('voice~.pd')), VOICE);
+  const louder = VOICE.replace('*~ 0.5', '*~ 0.8');
+  await folder.write('voice~.pd', new TextEncoder().encode(louder));
+  const changed = await readPatches(folder, list);
+  assert.equal(changed.length, 1);
+  assert.equal(changed[0].settings.patch.text, USES);
+  assert.deepEqual(changed[0].settings.patch.files, { 'voice~.pd': louder });
+  // A patch that stops using it lets it go.
+  assert.deepEqual(usedFiles(P.PATCHES.gain[1], { 'voice~.pd': VOICE }), {});
+  // Several files chosen at once: the patch, and what it uses.
+  const got = pickPatch([{ name: 'voice~.pd', text: VOICE }, { name: 'Uses.pd', text: USES }, { name: 'Other.pd', text: VOICE }]);
+  assert.deepEqual(got, { name: 'Uses.pd', text: USES, files: { 'voice~.pd': VOICE } });
+  // The song file keeps it.
+  const snap = { room: M.roomOf(w, room.id), items: [], links: [], comments: [] };
+  const b = unpack(pack(JSON.parse(JSON.stringify(snap)), {}));
+  const w2 = M.mend({ format: 2, rooms: [b.room], items: b.items, links: b.links, comments: b.comments });
+  assert.deepEqual(songPatches(w2, room.id).find((x) => x.id === fx).settings.patch.files, { 'voice~.pd': VOICE });
+});
+
+test('an edit in the patch view keeps the parameters by name, as one change of the patch', () => {
+  const lib = P.PATCHES.tremolo;
+  const s = { ...P.withPatch(lib[0], lib[1]), p1: 0.7 };
+  const p = T.parsePatch(s.patch.text);
+  const k = p.root.boxes.findIndex((b) => T.boxText(b.atoms) === 'osc~ 4');
+  const r = T.retext(p, [], k, 'osc~ 5');
+  const next = reloaded(s, T.writePatch(r.patch), {});
+  assert.equal(next.p1, 0.7, 'rate keeps its place');
+  assert.match(next.patch.text, /#X obj 250 30 osc~ 5;\n#X connect /, 'retyped, it is the last box (as in Pd)');
+  // Reading the written text again gives the same text.
+  assert.equal(T.writePatch(T.parsePatch(next.patch.text)), next.patch.text);
 });

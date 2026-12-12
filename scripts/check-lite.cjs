@@ -723,6 +723,98 @@ const shot = process.argv[3];
       await page.waitForSelector('#devices .device.pdpatch .param >> text=freq');
       assert.equal(await page.evaluate(() => ripple.song.undos.length), before + 1, 'the library patch is one undo step');
       assert.equal(await page.textContent('#devices .device.pdpatch .pd-name'), 'Ring Modulator.pd');
+      await page.evaluate(async () => ripple.song.undo());
+      await page.waitForSelector('#devices .device.pdpatch .param >> text=gain');
+      // The patch view (pd-view.js): the Patch tab draws the patch; Edit patch opens it over the
+      // page, where a box retyped, a box added and wired, a number box set and a box deleted are
+      // each one undo step, write the text Pd would (pd-patchtext.js, held to Pd by ripple-pd's
+      // edit_tests) and reach the engine; Ctrl+Z in the editor undoes. Every library patch opens.
+      {
+        const patchText = () => page.evaluate(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text);
+        const undos = () => page.evaluate(() => ripple.song.undos.length);
+        await page.click('#devices .device.pdpatch .pd-tab >> text=Patch');
+        const boxes = await page.evaluate(async (t) => (await import('/app/web/lite/pd-patchtext.js')).parsePatch(t).root.boxes.length, await patchText());
+        assert.equal(await page.locator('#devices .device.pdpatch .pdv-preview [data-box]').count(), boxes, 'the preview draws every box');
+        await page.click('#devices .device.pdpatch .pd-open');
+        await page.waitForSelector('.pdv-overlay .pdv-svg [data-box]');
+        assert.equal(await page.locator('.pdv-overlay .pdv-svg [data-box]').count(), boxes);
+        const original = await patchText();
+        // [dbtorms] retyped as [expr $f1*1] (the gain then goes straight through): as in Pd, the
+        // retyped box moves to the end.
+        const k = await page.evaluate(async (t) => (await import('/app/web/lite/pd-patchtext.js')).parsePatch(t).root.boxes.findIndex((b) => b.atoms[0]?.v === 'dbtorms'), original);
+        let u = await undos();
+        await page.dblclick(`.pdv-overlay [data-box="${k}"]`);
+        await page.waitForSelector('.pdv-overlay .pdv-edit');
+        await page.fill('.pdv-overlay .pdv-edit', 'expr $f1*1');
+        await page.keyboard.press('Enter');
+        await page.waitForFunction((o) => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text !== o, original);
+        const retyped = await page.evaluate(async ([t, k]) => { const T = await import('/app/web/lite/pd-patchtext.js'); return T.writePatch(T.retext(T.parsePatch(t), [], k, 'expr $f1*1').patch); }, [original, k]);
+        assert.equal(await patchText(), retyped, 'the retyped box is the text Pd writes');
+        assert.match(retyped, /#X obj 220 60 expr \$f1\*1;\n#X connect/, 'the last box');
+        assert.equal(await undos(), u + 1, 'one undo step');
+        await page.waitForFunction((t) => ripple.engine.pdSent?.has(t), retyped, { timeout: 3000 });
+        assert.ok(await page.locator('.pdv-overlay .pdv-svg text >> text=expr $f1*1').count(), 'the view shows it');
+        // Ctrl+Z in the editor undoes it, and the view follows.
+        await page.keyboard.press('Control+z');
+        await page.waitForFunction((o) => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text === o, original);
+        await page.waitForSelector('.pdv-overlay .pdv-svg text >> text=dbtorms');
+        // A new [print], wired from [r param-gain]'s outlet.
+        u = await undos();
+        const sb = await page.locator('.pdv-overlay .pdv-svg').boundingBox();
+        await page.mouse.click(sb.x + 600, sb.y + 330); // nowhere: deselects, and new boxes go about here
+        await page.click('.pdv-overlay [data-tool="Object"]');
+        await page.waitForSelector('.pdv-overlay .pdv-edit');
+        await page.keyboard.type('print gain');
+        await page.keyboard.press('Enter');
+        await page.waitForFunction((n) => document.querySelectorAll('.pdv-overlay .pdv-svg [data-box]').length === n + 1, boxes);
+        assert.equal(await undos(), u + 1);
+        const recv = await page.evaluate(async (t) => (await import('/app/web/lite/pd-patchtext.js')).parsePatch(t).root.boxes.findIndex((b) => b.atoms[1]?.v === 'param-gain'), original);
+        const out = await page.locator(`.pdv-overlay [data-box="${recv}"] .pdv-outhit`).first().boundingBox();
+        const inl = await page.locator(`.pdv-overlay [data-box="${boxes}"] .pdv-in`).first().boundingBox();
+        await page.mouse.move(out.x + out.width / 2, out.y + out.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(inl.x + 3, inl.y + 2, { steps: 5 });
+        await page.mouse.up();
+        await page.waitForFunction((w) => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text.includes(w), `#X connect ${recv} 0 ${boxes} 0;`);
+        assert.equal(await undos(), u + 2);
+        // A number box, its settings set; then deleted with the Delete key.
+        await page.click('.pdv-overlay [data-tool="Number"]');
+        await page.waitForFunction((n) => document.querySelectorAll('.pdv-overlay .pdv-svg [data-box]').length === n + 2, boxes);
+        await page.dblclick(`.pdv-overlay [data-box="${boxes + 1}"]`);
+        await page.fill('.pdv-overlay .pdv-form input[name="width"]', '7');
+        await page.fill('.pdv-overlay .pdv-form input[name="max"]', '127');
+        await page.click('.pdv-overlay .pdv-form button[type="submit"]');
+        await page.waitForFunction(() => / 7 0 127 0 - - - 0;/.test(ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text));
+        u = await undos();
+        const tracks = await page.evaluate(() => ripple.song.tracks().length);
+        await page.click(`.pdv-overlay [data-box="${boxes + 1}"] .pdv-frame`);
+        await page.keyboard.press('Delete');
+        await page.waitForFunction((n) => document.querySelectorAll('.pdv-overlay .pdv-svg [data-box]').length === n + 1, boxes);
+        assert.equal(await undos(), u + 1);
+        assert.equal(await page.evaluate(() => ripple.song.tracks().length), tracks, 'Delete stayed in the editor');
+        assert.ok(!/floatatom/.test(await patchText()));
+        // Esc closes it; the parameter still plays.
+        await page.keyboard.press('Escape');
+        await page.waitForSelector('.pdv-overlay', { state: 'detached' });
+        await page.click('#devices .device.pdpatch .pd-tab >> text=Knobs');
+        await page.waitForSelector('#devices .device.pdpatch .param >> text=gain');
+        // The 15 library patches open in the editor, every box drawn.
+        const opened = await page.evaluate(async () => {
+          const T = await import('/app/web/lite/pd-patchtext.js');
+          const V = await import('/app/web/lite/pd-view.js');
+          const index = await (await fetch('/app/web/patches/index.json')).json();
+          const out = [];
+          for (const e of index) {
+            const text = await (await fetch(`/app/web/patches/${encodeURIComponent(e.file)}`)).text();
+            const ed = V.openEditor({ song: null, title: e.name, getPatch: () => ({ name: e.file, text }), save: async () => {} });
+            out.push([e.file, document.querySelectorAll('.pdv-overlay .pdv-svg [data-box]').length, T.parsePatch(text).root.boxes.length, document.querySelectorAll('.pdv-overlay .pdv-svg .pdv-wire').length, T.parsePatch(text).root.wires.length]);
+            ed.close();
+          }
+          return out;
+        });
+        assert.equal(opened.length, 15);
+        for (const [file, drawn, n, wires, m] of opened) assert.ok(drawn === n && wires === m && n > 5, `${file}: ${drawn}/${n} boxes, ${wires}/${m} wires`);
+      }
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
     }

@@ -15,13 +15,17 @@
 
 import * as L from '../../../core/lite.js';
 import { roomOf } from '../../../core/model.js';
+import { patchSource } from '../../../core/devices/pd-patch.js';
+
+export { patchSource };
 
 const PATCH_KINDS = ['pdEffect', 'pdMidi', 'pdInstrument'];
 
-// The patches' texts in a chain (racks' chains included).
+// The patches in a chain as the engine is given them (racks' chains included): each one's
+// text with the abstractions it carries (patchSource).
 export function patchTexts(devices) {
   const out = [];
-  for (const d of L.flatDevices(devices || [])) if (typeof d.patch?.text === 'string' && d.patch.text) out.push(d.patch.text);
+  for (const d of L.flatDevices(devices || [])) { const s = patchSource(d.patch); if (s) out.push(s); }
   return out;
 }
 
@@ -46,7 +50,7 @@ export function songPatches(world, roomId) {
 // What a render job carries for the song's patches: { wasm (Pd's bytes), texts }, or null when
 // the song has none (or Pd isn't built).
 export async function pdJobOf(engine, world, roomId) {
-  const texts = [...new Set(songPatches(world, roomId).map((e) => e.settings.patch?.text).filter((t) => typeof t === 'string' && t))];
+  const texts = [...new Set(songPatches(world, roomId).map((e) => patchSource(e.settings.patch)).filter(Boolean))];
   if (!texts.length || !engine?.pdBytes) return null;
   const wasm = await engine.pdBytes();
   return wasm ? { wasm, texts } : null;
