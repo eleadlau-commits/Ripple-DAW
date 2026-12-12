@@ -43,6 +43,13 @@ module.exports = async function checkLayout(browser, url, errors, shots = null) 
       await page.waitForFunction(() => window.ripple?.layout && document.getElementById('help-btn'), null, { timeout: 15000 });
       await frames(page);
       assert.deepEqual(await page.evaluate(offscreen), [], `${width}: every control of the bar is on screen`);
+      // It settles: nothing flaps between the bar and the menu.
+      const settled = await page.evaluate(async () => {
+        const a = ripple.layout.measure().applied;
+        for (let i = 0; i < 12; i++) await new Promise((r) => requestAnimationFrame(r));
+        return ripple.layout.measure().applied - a;
+      });
+      assert.equal(settled, 0, `${width}: the bar settles`);
       // The tour's targets.
       const tour = await page.evaluate(async () => {
         const { TOUR } = await import('./lite/firstrun.js');

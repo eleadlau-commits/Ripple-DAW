@@ -1,7 +1,7 @@
 // The top bar that fits and the Bin that shows when it has something (layout.js).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { plan, binShown, GIVE_WAY, LABELS } from './layout.js';
+import { plan, binShown, GIVE_WAY, LABELS, SPARE } from './layout.js';
 
 const items = (saves, hidden = []) => saves.map(([id, save, menu = true]) => ({ id, save, menu, hidden: hidden.includes(id) }));
 const bar = items([['logo', 60, false], ['a', 40], ['b', 40], ['c', 80]]);
@@ -33,6 +33,12 @@ test('the last to go comes back first, once it fits again', () => {
   assert.deepEqual([...plan(was, 800, 1000, 40)], []);
   // No room for any: the same.
   assert.deepEqual([...plan(was, 959, 1000, 40)].sort(), ['a', 'b', 'logo']);
+});
+
+test('a control comes back only with a little to spare, so it never flaps', () => {
+  const was = items([['logo', 57, false], ['a', 40]], ['logo']);
+  assert.deepEqual([...plan(was, 1000 - 57, 1000, 40)], ['logo'], 'an exact fit stays put');
+  assert.deepEqual([...plan(was, 1000 - 57 - SPARE, 1000, 40)], [], 'with room to spare it comes back');
 });
 
 test('a plan is stable: planning its own result changes nothing', () => {

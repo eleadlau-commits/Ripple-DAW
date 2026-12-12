@@ -24,7 +24,9 @@ export const LABELS = {
 // frees, 0 when it isn't shown at all; menu: false for the logo, which shrinks in place); need:
 // the bar's width as it stands without the "⋯" button; room: the width it has; reserve: what
 // the "⋯" button takes once anything is in its menu. Gives way in order until it fits, then
-// brings back, the last to go first, what fits again. What is hidden is always a prefix.
+// brings back, the last to go first, what fits again with a pixel or two to spare (so a
+// rounding never makes it flap). What is hidden is always a prefix.
+export const SPARE = 2;
 export function plan(items, need, room, reserve = 0) {
   const hidden = new Set(items.filter((i) => i.hidden).map((i) => i.id));
   const inMenu = () => items.some((i) => i.menu !== false && hidden.has(i.id));
@@ -40,7 +42,7 @@ export function plan(items, need, room, reserve = 0) {
     const it = items[k];
     if (!hidden.has(it.id)) continue;
     hidden.delete(it.id);
-    if (!fits(n + it.save)) { hidden.add(it.id); break; }
+    if (!fits(n + it.save + SPARE)) { hidden.add(it.id); break; }
     n += it.save;
   }
   return hidden;
@@ -53,6 +55,8 @@ export function binShown({ items = 0, handoff = false, choice = null } = {}) {
   return items > 0 || handoff;
 }
 
+// The logo's mark, when room is short (lite.css .bar.tight .logo: 34 px, no margin).
+const TIGHT_LOGO = 34;
 const BIN_KEY = 'ripple-lite:bin';
 const px = (v) => parseFloat(v) || 0;
 
@@ -65,6 +69,7 @@ export function createLayout({ doc = document, store = globalThis.localStorage }
   const items = new Map(); // id → { el, mark (where it goes back), w (its last width in the bar), row }
   let hidden = new Set();
   let queued = false;
+  let applied = 0; // how many times the bar changed (the checks watch it settle)
 
   const watch = new win.ResizeObserver(() => queue());
 
@@ -85,6 +90,7 @@ export function createLayout({ doc = document, store = globalThis.localStorage }
 
   const shownIn = (el) => el.offsetParent !== null || win.getComputedStyle(el).display !== 'none';
   const gapOf = (el) => px(win.getComputedStyle(el).columnGap);
+  const outer = (el) => { const s = win.getComputedStyle(el); return el.offsetWidth + px(s.marginLeft) + px(s.marginRight); };
 
   // The bar's width with nothing shrunk past its minimum, without the "⋯" button.
   function need() {
@@ -111,14 +117,15 @@ export function createLayout({ doc = document, store = globalThis.localStorage }
       const it = itemOf(id);
       if (!it) continue;
       const out = hidden.has(id);
-      if (!out && bar.contains(it.el) && shownIn(it.el) && !it.el.hidden) it.w = it.el.offsetWidth;
+      if (!out && bar.contains(it.el) && shownIn(it.el) && !it.el.hidden) it.w = outer(it.el);
       const visible = !it.el.hidden && it.w > 0;
-      const save = !visible ? 0 : id === 'logo' ? Math.max(0, it.w - 34) : it.w + gapOf(it.mark.parentNode);
+      const save = !visible ? 0 : id === 'logo' ? Math.max(0, it.w - TIGHT_LOGO) : it.w + gapOf(it.mark.parentNode);
       list.push({ id, save, hidden: out, menu: id !== 'logo' });
     }
     const next = plan(list, need(), bar.clientWidth, (more.offsetWidth || 30) + gapOf(bar));
     if (same(next, hidden)) return;
     hidden = next;
+    applied++;
     apply();
   }
 
@@ -212,7 +219,7 @@ export function createLayout({ doc = document, store = globalThis.localStorage }
     close,
     hidden: () => [...hidden],
     // The width the bar needs as it stands, and the width it has.
-    measure: () => ({ need: need(), room: bar.clientWidth, widths: Object.fromEntries([...items].map(([id, it]) => [id, it.w])) }),
+    measure: () => ({ need: need(), room: bar.clientWidth, applied, widths: Object.fromEntries([...items].map(([id, it]) => [id, it.w])) }),
     get menuOpen() { return !menu.hidden; },
     // The song's Bin holds this many recordings.
     bin(n) { binItems = n; return showBin(); },
