@@ -1018,6 +1018,11 @@ pub enum Msg {
     Probes {
         ids: Vec<usize>,
     },
+    /// Which board slots (the CV devices' and MIDI Monitors', 0..`cv_io::BOARD_SLOTS`) the
+    /// status carries.
+    CvBoards {
+        ids: Vec<usize>,
+    },
     /// One Sampler zone (0..32), as `sampler`.
     Zone {
         track: usize,
@@ -1368,6 +1373,8 @@ pub struct Backend {
     /// The probes the status carries (Spectrum and Tuner devices), and room to read one.
     probes: Vec<usize>,
     probe_frames: Vec<f32>,
+    /// The CV devices' and MIDI Monitors' board slots the status carries.
+    cv_boards: Vec<usize>,
     probe_an: Option<(Box<ripple_engine::master::Spectrum>, Vec<f32>)>,
     /// The free device chains as last sent.
     devices: devices::Devices,
@@ -1413,6 +1420,7 @@ impl Backend {
             spectrum: None,
             probes: Vec::new(),
             probe_frames: Vec::new(),
+            cv_boards: Vec::new(),
             probe_an: None,
             devices: Default::default(),
             ara: Default::default(),
@@ -2008,6 +2016,11 @@ impl Backend {
                 if let Some(s) = self.sample_of(sample) {
                     let _ = self.ctl.device_ir(track, slot, &s);
                 }
+            }
+            Msg::CvBoards { ids } => {
+                use ripple_engine::kinds::cv_io::BOARD_SLOTS;
+                self.cv_boards = ids.into_iter().filter(|&i| i < BOARD_SLOTS).collect();
+                self.cv_boards.truncate(BOARD_SLOTS);
             }
             Msg::Externalping { key, ping } => {
                 let ok = ripple_engine::external::bus().is_some_and(|b| b.ask_ping(key, ping));
@@ -2690,8 +2703,19 @@ impl Backend {
                 })
                 .collect()
         };
+        // Each CV board slot asked for: its numbers.
+        let cv_boards: Vec<serde_json::Value> = self
+            .cv_boards
+            .iter()
+            .map(|&i| {
+                let mut words = [0.0f32; ripple_engine::kinds::cv_io::BOARD_WORDS];
+                ripple_engine::kinds::cv_io::board_read(i, &mut words);
+                json!({ "id": i, "words": words.to_vec() })
+            })
+            .collect();
         json!({
             "cpu": cpu,
+            "cvBoards": cv_boards,
             "probes": probes,
             "spectrum": spectrum,
             "type": "status",

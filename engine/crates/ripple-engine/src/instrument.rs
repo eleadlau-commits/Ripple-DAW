@@ -732,15 +732,17 @@ mod tests {
             let heard = played(&mut early);
             assert!(heard == played(&mut late), "{info:?}");
             // Every one sounds but the Granulator and Looplet, which have no sample here, the
-            // Patch Instrument, which has no patch, and the External Instrument, which has no
-            // interface.
+            // Patch Instrument, which has no patch, and the External Instrument, CV Instrument
+            // and CV Triggers, which play through an interface (none here).
             let loud = heard.iter().any(|&x| f32::from_bits(x).abs() > 1e-6);
             assert!(
                 loud || [
                     "granulator",
                     "looplet",
                     "pdInstrument",
-                    "externalInstrument"
+                    "externalInstrument",
+                    "cvInstrument",
+                    "cvTriggers"
                 ]
                 .contains(&info.name),
                 "{info:?} was silent"

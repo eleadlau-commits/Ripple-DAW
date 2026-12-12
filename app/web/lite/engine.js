@@ -69,6 +69,9 @@ export class EngineLink {
       this.scopeBuf = m.buf;
       this.scopeWait?.(m.buf);
       this.scopeWait = null;
+    } else if (m.type === 'cvboard') {
+      this.cvWait?.(m.buf);
+      this.cvWait = null;
     } else if (m.type === 'probe') {
       this.probeWait?.(m.buf);
       this.probeWait = null;
@@ -285,6 +288,17 @@ export class EngineLink {
     const was = this.irs.get(track) || new Map();
     for (const [slot, sample] of irs) if (was.get(slot) !== sample) this.send({ type: 'deviceir', track, slot, sample });
     this.irs.set(track, irs);
+  }
+  // What a CV device or MIDI Monitor put on its board slot (1..BOARD_SLOTS, cv-card.js):
+  // BOARD_WORDS numbers, or null. One at a time.
+  cvBoard(slot) {
+    if (!this.ctx || !this.node || !(slot > 0)) return Promise.resolve(null);
+    this.cvChain = (this.cvChain || Promise.resolve()).then(() => new Promise((resolve) => {
+      this.cvWait = resolve;
+      const buf = new Float32Array(256);
+      this.node.port.postMessage({ type: 'cvboard', slot: slot - 1, buf }, [buf.buffer]);
+    }), () => null);
+    return this.cvChain;
   }
   // What a Spectrum or Tuner (its probe, 1..PROBES) hears: { bands (BANDS levels in dB, as
   // spectrum()), pitch: [Hz (0: none), clarity 0..1] }, or null. One at a time.

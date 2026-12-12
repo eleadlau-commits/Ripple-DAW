@@ -5913,6 +5913,8 @@ fn render_lane(
     let group = rt.children[ti] > 0 || ret.is_some();
     let fed = group && rt.fed[ti];
     let monitoring = track.monitoring();
+    // A device sending to the interface every block (the CV set's levels) keeps it running.
+    let always = !off && track.units.on && track.units.always();
     let ringing = track.instrument
         && (match (track.rack(), &track.player) {
             // A rack's live notes wait in `live` until its block plays them.
@@ -5947,7 +5949,7 @@ fn render_lane(
                 && track.rack().is_none()
                 && track.inst.live_only()));
     // A return is always there to be heard; a track while it plays or sounds.
-    let active = ret.is_some() || rolling || monitoring || ringing || fed || live_fx;
+    let active = ret.is_some() || rolling || monitoring || ringing || fed || live_fx || always;
     // Automation, read where the block ends: the ramps below run from its value at the
     // block's start, so a straight line is followed exactly.
     let end = from + n as u64;
@@ -6060,7 +6062,7 @@ fn render_lane(
         Some(_) => !fed && !tail && !inserts && !holding,
         None => track.current == [0.0, 0.0] && target == [0.0, 0.0] && !sending,
     };
-    if resting && !pre_keying {
+    if resting && !pre_keying && !always {
         track.current = target;
         track.fader_current = send_fader;
         track.send_current = send_target;
@@ -6298,7 +6300,7 @@ fn render_lane(
         any = true;
     }
     // Effects keep running while the track is heard, so their tails ring out.
-    any |= inserts || tail || live_fx;
+    any |= inserts || tail || live_fx || always;
     // A track's reverb, delay and modulation ring on for their tails, then stop (a
     // return's are `tail`).
     let fx_on = if track.units.on {

@@ -130,6 +130,11 @@ pub trait Unit: Send {
     fn live_only(&self) -> bool {
         false
     }
+    /// It sends to the interface whether or not the track sounds (a CV device's levels,
+    /// `kinds/cv_*.rs`): its track runs every block, silent or not.
+    fn always(&self) -> bool {
+        false
+    }
     /// Its gain reduction now, dB (0 or below), for the meters.
     fn reduction(&self) -> f32 {
         0.0
@@ -1403,6 +1408,14 @@ impl FreeChain {
     /// Whether the top level runs any VST3 insert.
     pub fn has_inserts(&self) -> bool {
         self.order.entries().iter().any(|&e| e >= INSERT_BASE)
+    }
+
+    /// Whether a device here, on, sends to the interface every block ([`Unit::always`]).
+    pub fn always(&self) -> bool {
+        self.pool[..self.used.min(self.pool.len())]
+            .iter()
+            .flatten()
+            .any(|i| i.on && i.unit.always())
     }
 
     /// Whether a device here, on, must run inside the callback ([`Unit::live_only`]).
