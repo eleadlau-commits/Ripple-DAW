@@ -25,25 +25,48 @@ const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 
 // A note's name as Live writes it (C3 = 60).
 export const noteName = (n) => `${NOTE_NAMES[((Math.round(n) % 12) + 12) % 12]}${Math.floor(Math.round(n) / 12) - 2}`;
 
-// ---- Board slots: one per device that shows a reading, by its id ----
+// ---- Board slots: one per device that shows a reading, by its song-unique key ----
+//
+// A device's key is its uid (core/lite.js uidsFix: unique across the song), or its id where it
+// has none yet; ids alone are unique only within a track, so two tracks' MIDI Monitors would
+// share a slot.
 
-const slots = new Map(); // id -> 1..BOARD_SLOTS
-// The slot device `id` reads (and its numbers name), taken the first time it is asked for; 0 when
-// all are taken. Slots stay with their device while the page lives.
-export function boardSlot(id) {
+const slots = new Map(); // key -> 1..BOARD_SLOTS
+const SAVED = 'saved:'; // a slot an instrument's saved settings name, held for it (reserveSlot)
+// A device's key: its uid, else its id (a device object, or the key itself as a string).
+export const slotKey = (x) => (x && typeof x === 'object' ? x.uid || x.id || '' : x || '');
+// The slot device `x` (a device, or its key) reads (and its numbers name), taken the first time
+// it is asked for; 0 when all are taken. Slots stay with their device while the page lives.
+// Readings take them from the top down; a slot to keep in settings (`saved`: CV Instrument's)
+// from the bottom up, so a saved one and a reading given out before it was seen rarely meet.
+export function boardSlot(x, saved = false) {
+  const id = slotKey(x);
   if (!id) return 0;
   if (slots.has(id)) return slots.get(id);
   const used = new Set(slots.values());
-  for (let s = 1; s <= BOARD_SLOTS; s++) {
+  for (let k = 0; k < BOARD_SLOTS; k++) {
+    const s = saved ? 1 + k : BOARD_SLOTS - k;
     if (!used.has(s)) { slots.set(id, s); return s; }
   }
   return 0;
 }
-// A slot an instrument keeps in its settings (CV Instrument's), so no other device takes it.
-export function claimSlot(id, slot) {
+// A slot saved in an instrument's settings (CV Instrument's), held so that no other device is
+// handed it, before its card claims it (the engine reads it as soon as the song plays).
+export function reserveSlot(slot) {
   if (!(slot > 0)) return;
-  for (const [k, s] of slots) if (s === slot && k !== id) slots.delete(k);
+  for (const s of slots.values()) if (s === slot) return;
+  slots.set(`${SAVED}${slot}`, slot);
+}
+// A slot an instrument keeps in its settings (CV Instrument's), claimed by its key so no other
+// device takes it. False (nothing changes) when another device has it already: a copy that
+// saved the same slot, which then takes a slot of its own (boardSlot) when it next needs one.
+export function claimSlot(x, slot) {
+  const id = slotKey(x);
+  if (!id || !(slot > 0)) return false;
+  for (const [k, s] of slots) if (s === slot && k !== id && !k.startsWith(SAVED)) return false;
+  slots.delete(`${SAVED}${slot}`);
   slots.set(id, slot);
+  return true;
 }
 
 // ---- Pure readings of a board slot (the engine writes them; tested in node) ----
@@ -163,7 +186,7 @@ export function followClocks(kit) {
     const clocks = devices.filter((d) => d.kind === 'cvClockIn' && d.on && d.follow && d.input > 0);
     let bpm = 0;
     for (const d of clocks) {
-      const w = await kit.engine.cvBoard(boardSlot(d.id));
+      const w = await kit.engine.cvBoard(boardSlot(d));
       if (w && w[0] >= 20 && w[0] <= 999) { bpm = Math.round(w[0] * 100) / 100; break; }
     }
     if (bpm > 0) { song.followTempo(bpm, 'Tempo (CV Clock In)'); following = true; } else if (following) { following = false; song.endFollow?.(); }

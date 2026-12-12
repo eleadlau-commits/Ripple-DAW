@@ -22,9 +22,9 @@
 #X obj 20 200 r param-mix;
 #X obj 200 200 sig~ 0.5;
 #X obj 380 200 lop~ 20;
-#X obj 560 200 expr~ 1-\$v1;
-#X obj 20 236 *~;
-#X obj 200 236 *~;
+#X obj 560 200 expr~ cos(1.5707963*\$v1);
+#X obj 20 236 expr~ \$v1*sin(1.5707963*\$v2)*0.35;
+#X obj 200 236 expr~ \$v1*sin(1.5707963*\$v2)*0.35;
 #X obj 380 236 *~;
 #X obj 560 236 *~;
 #X obj 20 272 +~;

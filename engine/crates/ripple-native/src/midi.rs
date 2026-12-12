@@ -571,6 +571,12 @@ impl State {
                 value,
                 channel: id,
             } => {
+                // A grid controller's pad held down (Push's pad pressure): the note it plays.
+                let pitch = self
+                    .pads
+                    .as_ref()
+                    .and_then(|p| p.held_note(device, pitch))
+                    .unwrap_or(pitch);
                 // To where the note went, whatever listens now.
                 for track in self.router.held(pitch).iter() {
                     live.send(LiveNote {

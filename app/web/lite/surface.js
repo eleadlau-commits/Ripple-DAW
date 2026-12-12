@@ -26,7 +26,13 @@
 // Drum (again: drum pads / steps), 98 Custom (again: the next layout). Push: Session, Note (back
 // to the last pad mode), Layout (the next pad mode), Scale (in key / chromatic), Octave ‹ ›
 // (octave, or drum bank), Page ‹ › (steps page, or encoder bank), Device, Mix, the arrows (the
-// box in Session, the selected track otherwise).
+// box in Session, the selected track otherwise). Push's track buttons, as on Live's Push: Mute
+// and Solo the selected track (held, with the lower buttons: those tracks; in Session, with a
+// pad: its track), Stop Clip stops the selected track's clip (with Shift: all; held: a lower
+// button's or a pad's track), Delete deletes the selected device (held: a Session pad's clip, a
+// step), Select held picks a Session pad's slot without launching it, Master selects the master.
+// A held one acts on what is pressed with it; tapped, it acts on the selected track. Pad
+// pressure (Push's polyphonic aftertouch) presses the note its pad holds.
 //
 // In the desktop app the pads' notes are played by the app itself, as a keyboard is
 // (ripple-native surface.rs): the page sends the pad → note table whenever it changes
@@ -39,6 +45,9 @@ import { stepPad, velocityLevel, levelOf, drumOf, stepNow, PAGE } from './surfac
 
 export const PAD_MODES = ['note', 'drum', 'steps', 'custom'];
 export const MODES = ['session', ...PAD_MODES];
+// Push's track buttons that act on what is pressed while they are held (or, tapped, on the
+// selected track).
+export const HOLDS = ['mute', 'solo', 'stopClip', 'delete', 'select'];
 export const MIX_PAGES = [['gain', 'Volume'], ['pan', 'Pan'], ...'ABCDEF'.split('').map((k) => [`send${k}`, `Send ${k}`])];
 
 // Colours of the lights.
@@ -58,7 +67,9 @@ export const encoderDelta = (raw, fine = false) => {
 // song's Custom Layouts, mixer ({ lanes() → lanes in box order, color(lane), selected(),
 // select(lane) }), device() and control (devices.js), transport ({ run(id), playing(),
 // recording(), metronome() }), fast ({ active(), tracks(), set(device, pairs, tracks) }) for the
-// desktop app.
+// desktop app. The track buttons use session's stopTrackOf(lane), stopAllClips(),
+// clearSlotOf(lane, scene) and selectSlotOf(lane, scene), mixer's toggle(lane, 'mute' | 'solo')
+// and master(), notes' pressure(pitch, value), and transport's run('device-delete').
 export function createSurface({ session, send, toast = () => {}, notes = null, steps = null, layouts = () => [], mixer = null, device = () => null, control = null, transport = null, fast = null }) {
   const st = {
     device: null, surface: null, on: true,
@@ -69,6 +80,8 @@ export function createSurface({ session, send, toast = () => {}, notes = null, s
     custom: 0,
     enc: 'device', bank: 0, devId: null, mix: 0,
     shift: false,
+    // Track buttons held down (HOLDS), and those that acted on something pressed with them.
+    hold: new Set(), used: new Set(),
   };
   let layout = layoutOf(null), driver = createDriver(null);
   const shown = new Map();
@@ -122,6 +135,19 @@ export function createSurface({ session, send, toast = () => {}, notes = null, s
 
   // ---- Pads ----
 
+  // A Session pad pressed with a track button held: what that button does to its slot or track.
+  function heldOnSlot(lane, id) {
+    const name = ['delete', 'select', 'stopClip', 'mute', 'solo'].find((n) => st.hold.has(n));
+    if (!name) return false;
+    st.used.add(name);
+    if (name === 'delete') { session.clearSlotOf?.(lane, id); toast('Surface: clip deleted'); }
+    else if (name === 'select') session.selectSlotOf?.(lane, id);
+    else if (name === 'stopClip') session.stopTrackOf?.(lane);
+    else trackButton(name, lane);
+    refresh();
+    return true;
+  }
+
   function pad(p, m) {
     const key = layout.pad(p.col, p.row);
     if (st.mode === 'session') {
@@ -129,7 +155,7 @@ export function createSurface({ session, send, toast = () => {}, notes = null, s
       const g = session.gridCells?.();
       if (!g) return;
       const lane = g.cols[st.box.track + p.col], id = g.scenes[st.box.scene + p.row];
-      if (lane != null && id) session.launchSlotOf(lane, id);
+      if (lane != null && id && !heldOnSlot(lane, id)) session.launchSlotOf(lane, id);
       return;
     }
     if (st.mode === 'steps') {
@@ -141,7 +167,12 @@ export function createSurface({ session, send, toast = () => {}, notes = null, s
       if (sp.kind === 'step') {
         if (!(m.value > 0)) return;
         const pitch = drumOf(st.seq.pad, st.seq.offset);
-        if (pitch != null) steps?.press(pitch, st.seq.page * PAGE + sp.s, velocityLevel(st.seq.level));
+        const s = st.seq.page * PAGE + sp.s;
+        // With Delete held, a step that is on goes off (and one that is off stays off).
+        if (st.hold.has('delete')) {
+          st.used.add('delete');
+          if (pitch != null && steps?.view(pitch)?.hits.has(s)) steps.press(pitch, s, velocityLevel(st.seq.level));
+        } else if (pitch != null) steps?.press(pitch, s, velocityLevel(st.seq.level));
         refresh();
         return;
       }
@@ -160,6 +191,13 @@ export function createSurface({ session, send, toast = () => {}, notes = null, s
       if (!h.native) notes?.off(h.pitch);
     }
     refresh();
+  }
+
+  // A pad's pressure (polyphonic aftertouch): to the note it holds (the desktop app's own pads
+  // are pressed there, ripple-native midi.rs).
+  function pressure(p, value) {
+    const h = held.get(layout.pad(p.col, p.row));
+    if (h && !h.native) notes?.pressure?.(h.pitch, Math.max(0, Math.min(1, value)));
   }
 
   function scene(row) {
@@ -243,17 +281,48 @@ export function createSurface({ session, send, toast = () => {}, notes = null, s
 
   // ---- Buttons ----
 
+  // Mute or Solo on `lane`.
+  function trackButton(name, lane) {
+    if (lane == null || !mixer?.toggle) return;
+    mixer.toggle(lane, name);
+    toast(`Surface: ${name === 'mute' ? 'mute' : 'solo'} track ${lane + 1}`);
+  }
+
+  // A track button tapped (let go without anything pressed with it): on the selected track.
+  function tap(name) {
+    const lane = mixer?.selected?.();
+    if (name === 'mute' || name === 'solo') trackButton(name, lane);
+    else if (name === 'stopClip') {
+      if (st.shift) { session.stopAllClips?.(); toast('Surface: stop all clips'); }
+      else if (lane != null) session.stopTrackOf?.(lane);
+    } else if (name === 'delete') {
+      toast(transport?.run('device-delete') ? 'Surface: device deleted' : 'Surface: select a device to delete it, or hold Delete and press a clip');
+    }
+    refresh();
+  }
+
   function button(name, m) {
     const down = m.value > 0;
     if (name === 'shift') { st.shift = down; return; }
+    if (HOLDS.includes(name)) {
+      if (down) { st.hold.add(name); st.used.delete(name); refresh(); return; }
+      if (!st.hold.delete(name)) return;
+      if (!st.used.has(name)) tap(name); else refresh();
+      return;
+    }
     if (!down) return;
     const upper = /^upper(\d)$/.exec(name), lower = /^lower(\d)$/.exec(name);
     if (upper) { bank(0, Number(upper[1])); return; }
     if (lower) {
       const lane = (mixer?.lanes() || [])[st.box.track + Number(lower[1])];
-      if (lane != null) { mixer.select(lane); refresh(); }
+      if (lane == null) return;
+      // With Mute, Solo or Stop Clip held: that track's; else it is selected.
+      const holding = ['mute', 'solo', 'stopClip'].find((n) => st.hold.has(n));
+      if (holding) { st.used.add(holding); if (holding === 'stopClip') session.stopTrackOf?.(lane); else trackButton(holding, lane); refresh(); return; }
+      mixer.select(lane); refresh();
       return;
     }
+    if (name === 'master') { mixer?.master?.(); toast('Surface: master'); refresh(); return; }
     const nav = ['up', 'down', 'left', 'right'].includes(name);
     switch (name) {
       case 'session': setMode('session'); return;
@@ -309,6 +378,7 @@ export function createSurface({ session, send, toast = () => {}, notes = null, s
     if (!p) return false;
     if (p.kind === 'pad') pad(p, m);
     else if (p.kind === 'scene') { if (m.value > 0) scene(p.row); }
+    else if (p.kind === 'pressure') pressure(p, m.value);
     else if (p.kind === 'button') button(p.name, m);
     else if (p.kind === 'encoder') encoder(p.i, m.value * 127);
     return true;
@@ -393,6 +463,9 @@ export function createSurface({ session, send, toast = () => {}, notes = null, s
       lit('record', !!transport?.recording?.(), C.red);
       lit('metronome', !!transport?.metronome?.());
       lit('undo', true);
+      // The track buttons: lit while held.
+      for (const name of HOLDS) lit(name, st.hold.has(name));
+      lit('master', false);
       // The upper row: the banks (Device) or the mixer's pages (Mix); the lower: the tracks.
       const t = encTargets();
       const pages = st.enc === 'mix' ? Math.min(MIX_PAGES.length, 2 + (mixer?.sends?.() ?? 2)) : t?.banks || 0;

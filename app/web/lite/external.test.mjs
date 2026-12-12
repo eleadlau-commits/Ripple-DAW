@@ -118,3 +118,23 @@ test('in the browser the External Instrument is silent', () => {
   const o = play([], 'externalInstrument');
   assert.equal(peak(o), 0);
 });
+
+test('two External Audio Effects on two tracks keep their own keys, meters and latencies', () => {
+  const w = M.emptyWorld();
+  const room = M.makeRoom(w, { title: 'Two' }, 1000);
+  M.updateRoom(w, room.id, { tracks: [{ lane: 0 }, { lane: 1 }] });
+  for (const lane of [0, 1]) L.insertDevice(w, room.id, lane, 'externalFx', { settings: { audioTo: '3/4', audioFrom: '3/4' } });
+  const fx = (lane) => L.tracksOf(w, room.id)[lane].devices.find((d) => d.kind === 'externalFx');
+  assert.equal(fx(0).id, fx(1).id, 'the same id on each track');
+  assert.notEqual(fx(0).uid, fx(1).uid, 'song-unique uids');
+  // The ping's answer for the second is saved on the second only.
+  L.setDevice(w, room.id, 1, fx(1).id, { latency: 854 });
+  const [a, b] = [L.deviceFloats(fx(0)), L.deviceFloats(fx(1))];
+  const key = (v) => v[10] * 65536 + v[11];
+  assert.notEqual(key(a), key(b), 'the engine finds each one\'s own meter');
+  assert.equal(key(a), keyOf(fx(0).uid));
+  assert.deepEqual([a[9], b[9]], [0, 854], 'each keeps its own latency');
+  const status = { external: { meters: [{ key: key(a), out: 0.1, in: 0.1, ping: 0, result: 0 }, { key: key(b), out: 0.5, in: 0.25, ping: 1, result: 854 }] } };
+  assert.equal(meterOf(status, key(a)).out, 0.1);
+  assert.equal(meterOf(status, key(b)).result, 854);
+});

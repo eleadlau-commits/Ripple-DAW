@@ -154,7 +154,12 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
         if (onMessage({ type: 'note', channel, number: a.p, value: a.v / 127, device })) { if (!a.v) off(a.p, ago, a.id); continue; }
         if (a.v > 0) on(a.p, a.v, ago, a.id);
         else off(a.p, ago, a.id);
-      } else if (a.type === 'expr') expr(a.key, a.p, a.value, ago, a.id);
+      } else if (a.type === 'expr') {
+        // A note's pressure (polyphonic aftertouch) is offered first: a grid controller's pad
+        // (Push) presses the note it plays, not its own number.
+        if (a.key === 'pressure' && onMessage({ type: 'pressure', channel, number: a.p, value: a.value, device })) continue;
+        expr(a.key, a.p, a.value, ago, a.id);
+      }
       else if (a.kind === 0) {
         if (onMessage({ type: 'cc', channel, number: a.number, value: a.value, device })) continue;
         control(0, a.number, a.value, ago);
@@ -298,6 +303,8 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
     key,
     noteOn: on,
     noteOff: off,
+    // A held note's own expression ('bend', 'slide', 'pressure'), as its controller would send.
+    expression: (key, p, value) => expr(key, p, value),
     setComputer(v) {
       state.computer = v;
       if (!v) for (const h of [...held.values()]) off(h.p, 0, h.id);

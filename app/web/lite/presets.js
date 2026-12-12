@@ -40,7 +40,7 @@ export function settingsOf(kind, x) {
   if (L.INSTRUMENTS[kind]) return L.INSTRUMENTS[kind].of(x);
   if (L.isRackKind(kind)) {
     // A rack as it would sit on a track, without its own id (each load gets fresh ids).
-    const { id, kind: _k, ...rest } = L.deviceOf({ ...(x || {}), id: kind, kind }) || {};
+    const { id, kind: _k, uid: _u, ...rest } = L.deviceOf({ ...(x || {}), id: kind, kind }) || {};
     return { ...rest, on: true };
   }
   if (L.DEVICE_SETTINGS[kind]) return { ...L.DEVICE_SETTINGS[kind](x), on: true };

@@ -43,7 +43,7 @@ function card(kit) {
       knob('Level', 'level', { min: 0, max: 10, step: 0.01, reset: 5, show: volts }),
       knob('Offset', 'cvOffset', { min: -10, max: 10, step: 0.01, reset: 0, show: volts }),
       channelPick(kit, 'Out', 'out', x.out, 'Out', (v) => commit('CV LFO out', 'out', v)),
-      reading(kit, boardSlot(x.id), (w) => volts(w[0])));
+      reading(kit, boardSlot(x), (w) => volts(w[0])));
     lay(kit, d, pic, wave, out, desktopNote(kit), kit.mapList(x, commit, t, 'CV LFO'));
     draw(x);
     return d;
@@ -61,7 +61,7 @@ export default registerDevice({
       kp('rate', 'CV LFO rate', 0.01, 40, 'Hz', true), kp('amount', 'CV LFO amount', 0, 1), kp('offset', 'CV LFO phase', 0, 1),
       kp('jitter', 'CV LFO jitter', 0, 1), kp('smooth', 'CV LFO smooth', 0, 1), kp('level', 'CV LFO level', 0, 10, 'V'), kp('cvOffset', 'CV LFO offset', -10, 10, 'V'),
     ],
-    floats: (d, _ctx, v) => [...v, boardSlot(d.id)],
+    floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card,
   check: { card: 'cv-lfo' },
