@@ -60,9 +60,11 @@ test('every registered instrument has parameters, laid out as its engine numbers
     if (!inst.floats) continue;
     const kind = L.DEVICE_KINDS[key];
     assert.ok(kind && kind.code != null, `${key} has a parameters' holder`);
-    assert.ok(L.kindParams(key).length >= 8, `${key} has parameters`);
+    // A desktop-only instrument that plays hardware (the External Instrument) has few.
+    assert.ok(L.kindParams(key).length >= (key === 'externalInstrument' ? 1 : 8), `${key} has parameters`);
     const d = { id: key, kind: key, ...kind.settings({}) };
-    assert.deepEqual(L.deviceFloats(d), inst.floats(inst.of({})), `${key}'s layout is its numbers`);
+    // (The External Instrument's holder also gives the key of its device's id: its second argument.)
+    assert.deepEqual(L.deviceFloats(d), inst.floats(inst.of({}), d.id), `${key}'s layout is its numbers`);
     // Each parameter is a number of its settings, inside its range.
     for (const p of L.kindParams(key)) {
       const i = L.layoutIndex(key, p.field);

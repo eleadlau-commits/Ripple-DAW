@@ -36,6 +36,15 @@ used at once; exports and Freeze play the edits too. Session clips and the track
 through the plug-in unedited. ARA plug-ins always run in the app's own process (not in a
 sandbox). `crates/ripple-testara` is the small ARA plug-in the tests host on Linux and Windows.
 
+**Outboard gear** (desktop app): the **External Audio Effect** sends a track's sound out of a
+pair (or one) of the interface's outputs and brings it back from its inputs, with a gain each
+way, Dry/Wet and a phase invert; the **External Instrument** plays a hardware synth over USB
+MIDI (an output and a channel) and hears it back. Each card's **Ping** measures the round trip
+(the effect by a cross-correlated burst, the instrument by timing a note's attack) and saves it
+as the device's latency, so delay compensation lines the hardware up with every other track.
+Meters show what goes out and comes back. In the browser the effect passes its sound through
+and the instrument is silent. See `docs/devices.md` (the interface's own channels).
+
 **Ripple's devices as plug-ins.** Ripple Spectral (Spectral Resonator into Spectral Time) is
 also a VST3 and a CLAP plug-in for other hosts, built from the engine's own devices by one
 wrapper (`engine/crates/ripple-plugin`) that can export any device; `ripple-plugins-windows.zip`

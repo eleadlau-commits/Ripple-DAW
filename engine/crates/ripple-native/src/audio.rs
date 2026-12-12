@@ -323,6 +323,8 @@ impl Returning {
     fn new(mut engine: Engine, back: &mpsc::Sender<Engine>) -> Self {
         // Its callbacks keep one length: the tracks nothing live reaches go a block ahead.
         engine.set_anticipative(ANTICIPATIVE.load(Ordering::Relaxed));
+        // On an interface: the External and CV devices reach its channels.
+        engine.set_interface(true);
         Self {
             engine: Some(engine),
             back: back.clone(),
@@ -563,6 +565,8 @@ pub struct OutputCallback {
     ext: Vec<[Vec<f32>; 2]>,
     /// Link Audio coming in, interleaved, before it is split into the planar input.
     link: Vec<f32>,
+    /// The interface's channels for devices ([`crate::external`]).
+    io: crate::external::Interface,
 }
 
 impl OutputCallback {
@@ -604,6 +608,7 @@ impl OutputCallback {
                 .map(|_| [vec![0.0f32; max], vec![0.0f32; max]])
                 .collect(),
             link: vec![0.0f32; max * 2],
+            io: crate::external::Interface::open(in_channels, channels),
         }
     }
 
@@ -704,6 +709,9 @@ impl OutputCallback {
             position: engine.position(),
             rolling: engine.rolling(),
         });
+        // The input channels devices hear ([`crate::external`]), at this callback's frames.
+        let frame0 = engine.clock();
+        self.io.before(frame0, input.data, input.channels, frames);
         let (left, right, ext, pairs) =
             (&mut self.left, &mut self.right, &mut self.ext, self.pairs);
         {
@@ -719,6 +727,20 @@ impl OutputCallback {
                 &mut right[..frames],
                 &mut outs[..pairs],
             );
+        }
+        // What devices sent to the interface's outputs.
+        {
+            let (mut l, mut r) = (Some(&mut left[..frames]), Some(&mut right[..frames]));
+            let mut ext_it: [[Option<&mut [f32]>; 2]; ripple_engine::EXT_PAIRS] =
+                std::array::from_fn(|_| [None, None]);
+            for (slot, [el, er]) in ext_it.iter_mut().zip(ext.iter_mut()) {
+                *slot = [Some(&mut el[..frames]), Some(&mut er[..frames])];
+            }
+            self.io.after(frame0, frames, |c| match c {
+                0 => l.take(),
+                1 => r.take(),
+                _ => ext_it.get_mut(c / 2 - 1).and_then(|p| p[c % 2].take()),
+            });
         }
         // Link Audio going out: the master, to the peers that asked for it.
         if s.link_send.on.load(Ordering::Relaxed) {

@@ -29,6 +29,7 @@ pub mod drumbuss;
 mod dsp;
 pub mod echo;
 pub mod effects;
+pub mod external;
 pub mod fm;
 pub mod fx;
 pub mod fx2;
@@ -2597,6 +2598,7 @@ impl Track {
         sl: &mut [f32],
         sr: &mut [f32],
         cpu: Option<&[AtomicU64]>,
+        io: external::Io,
     ) -> (bool, u32) {
         let ctx = chain::Ctx {
             clock: effects::Clock {
@@ -2607,6 +2609,7 @@ impl Track {
             keys: [None; routing::SIDECHAINS],
             lookahead: self.fx.limiter.lookahead,
             cpu,
+            io,
         };
         let mut play = racks::Play {
             inserts: &mut self.inserts,
@@ -2634,6 +2637,7 @@ impl Track {
         sr: &mut [f32],
         keys: [Option<(&[f32], &[f32])>; routing::SIDECHAINS],
         cpu: Option<&[AtomicU64]>,
+        io: external::Io,
     ) {
         if self.units.on {
             let ctx = chain::Ctx {
@@ -2645,6 +2649,7 @@ impl Track {
                 keys,
                 lookahead: self.fx.limiter.lookahead,
                 cpu,
+                io,
             };
             self.units
                 .process(&mut self.inserts, transport, sl, sr, &ctx);
@@ -2699,6 +2704,7 @@ impl Track {
     fn latency(&self) -> u32 {
         let instrument = match (&self.player, self.instrument) {
             (Some(p), true) => p.latency(),
+            (None, true) if self.rack().is_none() => self.inst.latency() as u32,
             _ => 0,
         };
         if self.units.on {
@@ -3056,6 +3062,9 @@ impl Track {
 /// The audio-thread half.
 pub struct Engine {
     config: Config,
+    /// It plays on an audio interface ([`Engine::set_interface`]): devices reach the
+    /// interface's channels ([`external`]).
+    io_on: bool,
     commands: rtrb::Consumer<Command>,
     returned: rtrb::Producer<Garbage>,
     status: Arc<Status>,
@@ -3297,6 +3306,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
         rec_data: data_tx,
         live_in: live_rx,
         clock: 0,
+        io_on: false,
         rng: clock::Rng::default(),
         retime_at: None,
         swapping: 0,
@@ -3470,6 +3480,7 @@ impl Engine {
             keys: [None; routing::SIDECHAINS],
             lookahead,
             cpu: self.status.cpu_row(MASTER_TRACK),
+            io: external::Io::at(self.clock, self.io_on),
         };
         units.process(&mut [], &transport, left, right, &ctx);
         raise_peak(
@@ -3529,6 +3540,18 @@ impl Engine {
             self.ahead.clear_ready();
         }
         self.ahead.on = on;
+    }
+
+    /// Whether it plays on an audio interface (the desktop app's callback sets it): devices
+    /// then reach the interface's own channels ([`external`]). Off in the browser, offline
+    /// renders and tests, where the External devices pass their sound through.
+    pub fn set_interface(&mut self, on: bool) {
+        self.io_on = on;
+    }
+
+    /// Whether it plays on an audio interface ([`Engine::set_interface`]).
+    pub fn on_interface(&self) -> bool {
+        self.io_on
     }
 
     /// How anticipative processing has gone so far.
@@ -3605,6 +3628,7 @@ impl Engine {
             .as_deref()
             .map_or(std::ptr::null(), |m| m as *const TempoMap);
         b.clock = clock;
+        b.io_on = self.io_on;
         b.nt = nt;
         b.returns = self.config.returns;
         b.status = Arc::as_ptr(&self.status);
@@ -4817,7 +4841,12 @@ impl Engine {
                 }
                 Command::SetUnitInstrument { track, index, unit } => {
                     let back = match self.builtin_mut(track) {
-                        Some(b) => b.put_unit(index, unit),
+                        Some(b) => {
+                            let was = b.latency();
+                            let back = b.put_unit(index, unit);
+                            self.pdc_dirty |= was != b.latency();
+                            back
+                        }
                         None => {
                             self.refuse();
                             Some(unit)
@@ -5075,7 +5104,11 @@ impl Engine {
                 },
                 Command::SeedSession(seed) => self.rng = clock::Rng::new(seed),
                 Command::SetInstrumentKind { track, kind } => match self.builtin_mut(track) {
-                    Some(b) => b.set_kind(kind),
+                    Some(b) => {
+                        let was = b.latency();
+                        b.set_kind(kind);
+                        self.pdc_dirty |= was != b.latency();
+                    }
                     None => self.refuse(),
                 },
                 Command::SetSampler { track, settings } => match self.builtin_mut(track) {
@@ -5142,9 +5175,15 @@ impl Engine {
                     kind,
                     floats,
                 } => {
-                    let done = self
-                        .builtin_mut(track)
-                        .is_some_and(|t| t.set_synth3(kind, &floats[..]));
+                    let (done, moved) = match self.builtin_mut(track) {
+                        Some(t) => {
+                            let was = t.latency();
+                            (t.set_synth3(kind, &floats[..]), was != t.latency())
+                        }
+                        None => (false, false),
+                    };
+                    // An External Instrument's latency moved (a ping): delay compensation.
+                    self.pdc_dirty |= moved;
                     if !done {
                         self.refuse();
                     }
@@ -5473,6 +5512,7 @@ impl Engine {
             tempo,
             tempo_map,
             clock: engine_clock,
+            io_on,
             ext,
             ext_used,
             ahead,
@@ -5494,6 +5534,7 @@ impl Engine {
             // The tempo the session's loops count in.
             tl: clock::Timeline::new(*tempo, tempo_map.as_deref()),
             clock: *engine_clock,
+            io_on: *io_on,
             nt,
             returns,
             status,
@@ -5703,9 +5744,18 @@ struct BlockCx<'a> {
     tl: clock::Timeline<'a>,
     /// The engine's clock at the block's start.
     clock: u64,
+    /// The engine plays on an audio interface ([`Engine::set_interface`]).
+    io_on: bool,
     nt: usize,
     returns: usize,
     status: &'a Status,
+}
+
+impl BlockCx<'_> {
+    /// Where the block falls on the interface's clock, for its devices.
+    fn io(&self) -> external::Io {
+        external::Io::at(self.clock, self.io_on)
+    }
 }
 
 /// One thread's working room for a track: its events and its sidechain keys.
@@ -5888,8 +5938,16 @@ fn render_lane(
         }
         None => false,
     };
+    // A device hearing the interface's inputs (an External Audio Effect) plays them like a
+    // monitored input: whenever its track is heard, rolling or not.
+    let live_fx = cx.io_on
+        && ((track.units.on && track.units.live_only())
+            || (track.instrument
+                && track.player.is_none()
+                && track.rack().is_none()
+                && track.inst.live_only()));
     // A return is always there to be heard; a track while it plays or sounds.
-    let active = ret.is_some() || rolling || monitoring || ringing || fed;
+    let active = ret.is_some() || rolling || monitoring || ringing || fed || live_fx;
     // Automation, read where the block ends: the ramps below run from its value at the
     // block's start, so a straight line is followed exactly.
     let end = from + n as u64;
@@ -6144,8 +6202,17 @@ fn render_lane(
         // The instrument's time, for its card (cpu::INSTRUMENT).
         let inst_from = cpu.map_or(0, |_| cpu::now());
         if let Some(slot) = track.rack() {
-            let (made, hits) =
-                track.play_rack(slot, &transport, beat, events, takeover, sl, sr, cpu);
+            let (made, hits) = track.play_rack(
+                slot,
+                &transport,
+                beat,
+                events,
+                takeover,
+                sl,
+                sr,
+                cpu,
+                cx.io(),
+            );
             any |= made;
             if hits != 0 {
                 cx.status.track_pads[ti].fetch_or(hits, Ordering::Relaxed);
@@ -6159,6 +6226,7 @@ fn render_lane(
         }
         let mut pos = 0;
         if track.player.is_none() && track.rack().is_none() {
+            track.inst.block(cx.io());
             let mut cut = takeover;
             for e in events.iter() {
                 let at = e.at as usize;
@@ -6230,7 +6298,7 @@ fn render_lane(
         any = true;
     }
     // Effects keep running while the track is heard, so their tails ring out.
-    any |= inserts || tail;
+    any |= inserts || tail || live_fx;
     // A track's reverb, delay and modulation ring on for their tails, then stop (a
     // return's are `tail`).
     let fx_on = if track.units.on {
@@ -6306,7 +6374,7 @@ fn render_lane(
                 (&kl[..n], &kr[..n])
             });
         }
-        track.run_chain(&transport, beat, sl, sr, key, cpu);
+        track.run_chain(&transport, beat, sl, sr, key, cpu, cx.io());
         // 0.0 - x, not -x: a negative zero would win fetch_max on its bits.
         raise_peak(&cx.status.track_reduction[ti], 0.0 - track.comp.reduction);
     }
@@ -6892,6 +6960,9 @@ fn ahead_eligible(t: &Track, rt: &Routing, ti: usize) -> bool {
             .chain(t.chain_players.iter())
             .flatten()
             .any(|p| p.live_only())
+        // Devices hearing the interface's inputs ([`external`]).
+        && !(t.units.on && t.units.live_only())
+        && !(t.instrument && t.inst.live_only())
 }
 
 /// The next block's tracks rendered ahead on the workers: their list and the block's context
@@ -6908,6 +6979,7 @@ pub(crate) struct AheadBatch {
     tempo: dsp::Grid,
     map: *const TempoMap,
     clock: u64,
+    io_on: bool,
     nt: usize,
     returns: usize,
     status: *const Status,
@@ -6932,6 +7004,7 @@ impl AheadBatch {
             tempo: dsp::Grid::default(),
             map: std::ptr::null(),
             clock: 0,
+            io_on: false,
             nt: 0,
             returns: 0,
             status: std::ptr::null(),
@@ -6957,6 +7030,7 @@ impl AheadBatch {
             beat: b.beat,
             tl: clock::Timeline::new(b.tempo, map),
             clock: b.clock,
+            io_on: b.io_on,
             nt: b.nt,
             returns: b.returns,
             status,

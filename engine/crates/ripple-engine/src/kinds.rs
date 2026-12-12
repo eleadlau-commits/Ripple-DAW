@@ -82,6 +82,9 @@ registry! {
         pd_effect,
         pd_midi,
         pd_instrument,
+        // External devices (M23 W2): the interface's own channels (crate::external).
+        external_fx,
+        external_instrument,
     ],
 }
 
