@@ -170,8 +170,12 @@ export function watchMeter(engine, el, key, each) {
   return () => clearInterval(timer);
 }
 
+// The last ping's report by device key, so the card (made again when the result is saved)
+// still shows it.
+const reports = new Map();
+
 // The latency row: the value in ms or samples, the unit's switch, and Ping. `ping()` starts
-// one and returns its number; `measured(frames)` saves a result.
+// one and returns its number; `measured(frames)` saves a result; `key` is the device's.
 export function latencyRow(kit, x, knob, opts) {
   const { h, engine } = kit;
   const native = !!engine?.native;
@@ -186,7 +190,7 @@ export function latencyRow(kit, x, knob, opts) {
   unit.onclick = (e) => { e.stopPropagation(); opts.unit(x.latencyUnit === 'samples' ? 'ms' : 'samples'); };
   const ping = h('button', 'dev-on text ext-ping', 'Ping');
   ping.dataset.ping = '';
-  const note = h('small', 'dev-note ext-ping-note', native ? '' : 'Needs the desktop app');
+  const note = h('small', 'dev-note ext-ping-note', native ? reports.get(opts.key) ?? '' : 'Needs the desktop app');
   ping.disabled = !native;
   ping.title = native
     ? 'Measures the round trip: a short burst goes out of Audio To and the time it takes to come back in is saved as the latency'
@@ -208,6 +212,7 @@ export function latencyRow(kit, x, knob, opts) {
       ping.classList.remove('on');
       const r = pingReport(m.result);
       note.textContent = r.text;
+      reports.set(opts.key, r.text);
       if (r.ok) opts.measured(r.frames);
     },
   };
@@ -232,6 +237,7 @@ function card(kit) {
       unit: (u) => commit('External Audio Effect: latency unit', 'latencyUnit', u),
       ready: () => x.on && x.audioTo != null && x.audioFrom != null,
       notReady: 'Choose Audio To and Audio From first',
+      key,
       ping: () => { const p = nextPing(); askPing(engine, key, p); return p; },
       measured: (f) => commit('External Audio Effect: Ping', 'latency', f),
     });

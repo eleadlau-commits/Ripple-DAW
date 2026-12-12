@@ -22,9 +22,9 @@ test('round four devices are chain kinds with codes 78..86 (68..76 are effects r
   const used = Object.values(L.DEVICE_KINDS).map((k) => k.code).filter((c) => c != null);
   assert.equal(new Set(used).size, used.length, 'codes are unique');
   // 68..76 went to effects round six (M22) once the instruments' holders moved to 96 on.
-  const six = ['overdrive', 'alignDelay', 'spectralBlur', 'reEnveloper', 'pitchHack', 'gatedDelay', 'colorLimiter', 'pitchLoop89'];
-  // 69, free after round six, went to the External Audio Effect (M23).
-  assert.ok(used.filter((c) => c >= 68 && c <= 77).every((c) => [...six, 'externalFx'].some((k) => L.DEVICE_KINDS[k]?.code === c)), 'only round six (and External Audio Effect) in 68..77');
+  // (69 was kept for the External Audio Effect, M23.)
+  const six = ['overdrive', 'alignDelay', 'spectralBlur', 'reEnveloper', 'pitchHack', 'gatedDelay', 'colorLimiter', 'pitchLoop89', 'externalFx'];
+  assert.ok(used.filter((c) => c >= 68 && c <= 77).every((c) => six.some((k) => L.DEVICE_KINDS[k].code === c)), 'only round six (and the External Audio Effect) in 68..77');
   const set = {
     pedal: { type: 'fuzz', gain: 4, midFreq: 'bogus' }, erosion: { freq: 1, mode: 'wide' }, vinyl: { crackle: -1 },
     resonators: { note: 200, res: [{ semis: 99 }] }, lfo: { wave: 'smooth', rate: 1000 }, envFollower: { rise: 0 },

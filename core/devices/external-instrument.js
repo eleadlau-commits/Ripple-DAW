@@ -95,6 +95,7 @@ function card(kit) {
       unit: (u) => commit('External Instrument: latency unit', { ...x, latencyUnit: u }),
       ready: () => !!x.midiTo && x.audioFrom != null && !!key,
       notReady: 'Choose MIDI To and Audio From first',
+      key,
       ping: () => { const p = nextPing(); askPing(engine, key, p); return p; },
       measured: (f) => commit('External Instrument: Ping', { ...x, latency: f }),
     });
