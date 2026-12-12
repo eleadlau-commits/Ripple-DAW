@@ -96,6 +96,7 @@ function card({ h, device, fxKit, group, buttons, change, L }) {
 
 export default registerDevice({
   key: 'looper',
+  about: 'Records what passes through it into a loop and plays it back, adding layers on top, like a looper pedal. While the song plays, Record, Overdub, Play and Stop wait for the next beat or bar. Speed, Reverse, Double, Half and Clear change the loop. The loop is not saved with the song.',
   kind: {
     code: 31, name: 'Looper', role: 'audio', settings: (x) => looperOf(x),
     // LooperSettings::from_floats order; the choices go as their index (bars as its number).

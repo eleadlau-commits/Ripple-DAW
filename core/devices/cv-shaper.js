@@ -98,6 +98,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'cvShaper',
+  about: 'A shape you draw, sent to an interface output as a control voltage. It runs free, starts again with each note, or plays once per note and holds its end, which makes a multi-stage envelope for a modular voice. Desktop app only.',
   kind: {
     code: 115, name: 'CV Shaper', role: 'audio', modulator: true, settings: (x) => cvShaperOf(x),
     // CvShaperSettings::from_floats order: the Shaper's (on, sync, rate, beats, amount, offset,

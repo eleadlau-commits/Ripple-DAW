@@ -101,6 +101,7 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on 
 
 export default registerDevice({
   key: 'channelEq',
+  about: 'A quick console-style EQ: an 80 Hz high pass, a low shelf at 100 Hz, a sweepable mid bell and a high shelf at 8 kHz, then an output gain. The mid narrows as you boost it. Use it for fast tone fixes on a track.',
   kind: {
     code: 87, name: 'Channel EQ', role: 'audio', settings: (x) => channelEqOf(x),
     // ChannelEqSettings::from_floats order.

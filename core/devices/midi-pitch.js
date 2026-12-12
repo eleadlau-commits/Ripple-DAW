@@ -45,6 +45,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'midiPitch',
+  about: 'Transposes notes by up to four octaves either way and keeps them inside a range. A note outside Lowest and Range is blocked, folded by octaves into the range, or held at its edge. Each note’s own expression goes with it.',
   kind: {
     code: 41, name: 'Pitch', role: 'midi', settings: (x) => midiPitchOf(x),
     // PitchSettings::from_floats order.

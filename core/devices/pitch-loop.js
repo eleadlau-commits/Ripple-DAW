@@ -60,6 +60,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'pitchLoop89',
+  about: 'Two pitch-shifting delays, one left and one right, after the early digital delays that could transpose their loop. Each voice has its own time, pitch and feedback. Cross feeds each into the other, Flutter wobbles the time, Lo-Fi darkens and crushes, and Freeze holds the loop.',
   kind: {
     code: 76, name: 'PitchLoop89', role: 'audio', settings: (x) => pitchLoopOf(x),
     // LoopSettings::from_floats order.

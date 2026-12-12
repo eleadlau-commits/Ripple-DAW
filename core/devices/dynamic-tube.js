@@ -89,6 +89,7 @@ function card({ device, fxKit, scope, grid, line, group, card: lay, on }) {
 
 export default registerDevice({
   key: 'dynamicTube',
+  about: 'Tube-style saturation whose bias moves with the input level. Tube A stays clean until it is pushed hard, B bends sooner, C is rough. Bias pushes the curve off centre, Envelope makes the level move the bias, and Tone tilts the result brighter or darker.',
   kind: {
     code: 89, name: 'Dynamic Tube', role: 'audio', settings: (x) => dynamicTubeOf(x),
     // TubeSettings::from_floats order; the tube goes as its index.

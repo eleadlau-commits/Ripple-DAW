@@ -59,6 +59,7 @@ function card({ device, fxKit, scope, grid, line, group, card: lay, on }) {
 
 export default registerDevice({
   key: 'tape',
+  about: 'Tape saturation, ported from Airwindows Tape. Slam drives the sound into a gentle tape curve with a low-end head bump and a soft clip at the top. Output sets the level and Dry/Wet blends in the clean sound.',
   kind: {
     code: 93, name: 'Tape', role: 'audio', settings: (x) => tapeOf(x),
     // TapeSettings::from_floats order.

@@ -66,6 +66,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'cvUtility',
+  about: 'Takes two control voltages from interface inputs (or just their offsets), scales and offsets them, and combines them: mix, add, multiply, min, max or A minus B. It can slew and quantise the result to semitones. The result goes to interface outputs and can move mapped controls. Desktop app only.',
   kind: {
     code: 113, name: 'CV Utility', role: 'audio', modulator: true, settings: (x) => cvUtilityOf(x),
     // CvUtilitySettings::from_floats order; its board slot goes last.

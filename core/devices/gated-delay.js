@@ -65,6 +65,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'gatedDelay',
+  about: 'A delay fed through a step gate. Each lit step lets the sound into the delay for that step, and the echoes then ring on through feedback. Use it for rhythmic echoes that follow a pattern you set.',
   kind: {
     code: 74, name: 'Gated Delay', role: 'audio', settings: (x) => gatedDelayOf(x),
     // GatedSettings::from_floats order.

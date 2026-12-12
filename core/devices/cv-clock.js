@@ -63,6 +63,7 @@ function inCard(kit) {
 
 registerDevice({
   key: 'cvClockIn',
+  about: 'Listens to a clock pulse from a modular on an interface input. When it follows, the song’s tempo follows the clock. A rising edge past the threshold counts as a pulse. Desktop app only.',
   kind: {
     code: 118, name: 'CV Clock In', role: 'audio', settings: (x) => cvClockInOf(x),
     // ClockInSettings::from_floats order; the board slot last.
@@ -77,6 +78,7 @@ registerDevice({
 
 export default registerDevice({
   key: 'cvClockOut',
+  about: 'Sends the song’s beat to a modular as clock pulses on an interface output, with a reset pulse when playback starts and a run gate while it plays. Set the pulses per quarter note and their width. Desktop app only.',
   kind: {
     code: 119, name: 'CV Clock Out', role: 'audio', settings: (x) => cvClockOutOf(x),
     // ClockOutSettings::from_floats order; the board slot last.

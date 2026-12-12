@@ -125,6 +125,7 @@ export const POLI_PRESETS = [
 
 export default registerInstrument({
   key: 'poli', name: 'Poli', code: 16, order: 13,
+  about: 'A polyphonic analogue-style synth: one oscillator per voice mixing saw, pulse, sub and noise. The sound goes through a high pass and a resonant 24 dB low pass with one envelope. A delayed LFO and a stereo chorus finish it.',
   of: (x) => poliOf(x),
   floats: (s) => poliFloats(s),
   device: { code: 110, layout: POLI_LAYOUT, params: POLI_PARAMS },

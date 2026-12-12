@@ -45,6 +45,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'cvEnvFollower',
+  about: 'Follows how loud the track is and sends it to an interface output as a control voltage. Rise and Fall set how quickly it follows. The sound passes on untouched, and the value can also move mapped controls. Desktop app only.',
   kind: {
     code: 116, name: 'CV Envelope Follower', role: 'audio', modulator: true, settings: (x) => cvFollowerOf(x),
     // CvFollowerSettings::from_floats order; the board slot last.
