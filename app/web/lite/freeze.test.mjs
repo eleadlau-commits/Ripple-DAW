@@ -14,9 +14,10 @@ import { parseWav } from './wavetables.js';
 import { freezeTrack, unfreezeTrack, flattenTrack, frozenName } from './freeze.js';
 import { renderWith } from './warp.js';
 import { warpOf, engineClips } from './song.js';
+import { WASM_ENV } from './wasmenv.js';
 
 const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
-const warpWasm = new WebAssembly.Instance(new WebAssembly.Module(wasm), {}).exports;
+const warpWasm = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
 
 // An engine with no audio: decoding is the WAV parser, every message is dropped.
 function fakeEngine() {

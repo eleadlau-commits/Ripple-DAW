@@ -20,6 +20,7 @@ use crate::effects;
 use crate::midifx::FxClock;
 pub use crate::routing::SIDECHAINS;
 use crate::{dsp, Envelope, NoteEvent, Plugin, Transport};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 /// Device slots per track, return and the master (made with the engine; a rack's devices take
@@ -100,6 +101,9 @@ pub struct Ctx<'a> {
     pub keys: [Option<(&'a [f32], &'a [f32])>; SIDECHAINS],
     /// Whether the limiters may look ahead this block.
     pub lookahead: bool,
+    /// The owner's row of CPU totals ([`crate::cpu::ROW`]), where each device's time adds up;
+    /// `None` times nothing (offline renders).
+    pub cpu: Option<&'a [AtomicU64]>,
 }
 
 /// One device's processing. Made on the control side, run on the audio thread: nothing here
@@ -1376,33 +1380,51 @@ pub(crate) fn run_list(
     ctx: &Ctx,
     depth: usize,
 ) {
+    let row = ctx.cpu;
     for &e in list {
         if e >= INSERT_BASE {
-            if let Some(p) = inserts
-                .get_mut((e - INSERT_BASE) as usize)
-                .and_then(Option::as_mut)
-            {
-                p.process(transport, &[], left, right);
+            let s = (e - INSERT_BASE) as usize;
+            if let Some(p) = inserts.get_mut(s).and_then(Option::as_mut) {
+                timed(row, crate::cpu::insert(s), || {
+                    p.process(transport, &[], left, right)
+                });
             }
             continue;
         }
         let Some(place) = pool.get_mut(e as usize) else {
             continue;
         };
+        let at = crate::cpu::device(e as usize);
         match place.as_deref_mut() {
             Some(inst) if !inst.on || !matches!(inst.role, Role::Audio | Role::Rack) => {}
             Some(inst) if inst.rack.is_none() || inst.modulator => {
-                inst.unit.process(left, right, ctx)
+                timed(row, at, || inst.unit.process(left, right, ctx))
             }
             Some(_) if depth < DEPTH => {
                 // A rack runs its chains over the slots around it: it steps out of the pool
                 // while it does (a move, no allocation), so a chain can't reach it.
                 let mut inst = place.take().expect("a rack");
-                run_rack(pool, inserts, transport, &mut inst, left, right, ctx, depth);
+                timed(row, at, || {
+                    run_rack(pool, inserts, transport, &mut inst, left, right, ctx, depth)
+                });
                 pool[e as usize] = Some(inst);
             }
             _ => {}
         }
+    }
+}
+
+/// Runs `f`, adding the time it took to total `at` of the CPU row, if there is one.
+#[inline(always)]
+pub(crate) fn timed<R>(row: Option<&[AtomicU64]>, at: usize, f: impl FnOnce() -> R) -> R {
+    match row.and_then(|r| r.get(at)) {
+        Some(total) => {
+            let t0 = crate::cpu::now();
+            let r = f();
+            crate::cpu::add(total, crate::cpu::now().wrapping_sub(t0));
+            r
+        }
+        None => f(),
     }
 }
 
@@ -1650,6 +1672,7 @@ mod tests {
             clock: effects::Clock::STOPPED,
             keys: [None; SIDECHAINS],
             lookahead: false,
+            cpu: None,
         }
     }
 

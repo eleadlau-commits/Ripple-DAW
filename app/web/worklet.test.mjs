@@ -119,7 +119,9 @@ assert.equal(t.dropped, 0);
   for (let i = 0; i < 8; i++) { p.process([], out); for (const x of out[0][0]) peak = Math.max(peak, Math.abs(x)); }
   assert.ok(peak > 0.2, `the drum hit rendered: ${peak}`);
   const st = p.port.posted.slice(from).find((m) => m.type === 'status').s;
-  const tracks = (st.length - HEAD) / (3 + 9); // peaks, reductions, pads, then 9 session numbers a track
+  // Peaks, reductions, pads and 9 session numbers a track, then the CPU meters (two a track,
+  // the returns', the master's, the watched lane's 70 and the lane).
+  const tracks = (st.length - HEAD - 8 - 2 - 70) / (5 + 9);
   assert.equal(tracks, 4);
   assert.ok(st[HEAD + 3] > 0.2, 'track 3 metered');
   assert.equal(st[HEAD + 2 * tracks + 3], 2, 'pad 1 lit');
@@ -292,7 +294,7 @@ assert.equal(t.dropped, 0);
   const o = [[new Float32Array(128), new Float32Array(128)]];
   for (let f = 0; f < 50000; f += 128) q.process([], o);
   const st = q.port.posted.filter((m) => m.type === 'status').at(-1).s;
-  const HEAD2 = 12 + 8, t = (st.length - HEAD2) / 12;
+  const HEAD2 = 12 + 8, t = (st.length - HEAD2 - 8 - 2 - 70) / 14;
   const ses = st.subarray(HEAD2 + 3 * t + 2 * 9, HEAD2 + 3 * t + 3 * 9); // track 2
   assert.equal(ses[2], 0, 'round to the first slot again after the second');
   assert.equal(ses[4], 48000, 'on beat 3');
@@ -328,6 +330,45 @@ assert.equal(t.dropped, 0);
   assert.ok(oneByOne[0] > 0.1 && oneByOne[0] < 0.45 && oneByOne[1] === 0, `the utility turns it down, panned left (${oneByOne})`);
   assert.deepEqual(heard((q, list, devices) => { q.port.onmessage({ data: { type: 'devices', track: 0, json: JSON.stringify(devices) } }); q.port.onmessage({ data: { type: 'batch', json: JSON.stringify(list) } }); }), oneByOne, 'a JSON batch');
   assert.deepEqual(heard((q, list, devices) => q.port.onmessage({ data: { type: 'batch', list: [{ type: 'devices', track: 0, ...devices }, ...list] } })), oneByOne, 'a list batch');
+}
+
+// The CPU meters (cpumeter.js): the engine's load, the track's Performance Impact and its
+// devices' loads, timed with the page's clock one block in 16, read back by engine.js.
+{
+  const L = await import('../../core/lite.js');
+  const { readStatus } = await import('./lite/engine.js');
+  const { CPU_ROW, rowDevice } = await import('./lite/cpumeter.js');
+  const q = new Processor({ processorOptions: { wasm, maxBlock: 1024, tracks: 2, clipsPerTrack: 2 } });
+  assert.equal(q.w.rl_cpu_row_len(), CPU_ROW, 'the row is ripple_engine::cpu::ROW long');
+  const len = 96000;
+  const noise = new Float32Array(len).map(() => Math.random() * 0.2 - 0.1);
+  q.port.onmessage({ data: { type: 'sample', ref: 1, left: noise, right: noise.slice() } });
+  const o = [[new Float32Array(128), new Float32Array(128)]];
+  for (let i = 0; i < 8; i++) q.process([], o);
+  const sid = q.port.posted.find((m) => m.type === 'sample' && m.ref === 1).id;
+  q.port.onmessage({ data: { type: 'clip', track: 0, clip: 1, sample: sid, start: 0, len } });
+  const slots = new L.DeviceSlots();
+  const devs = ['utility', 'reverb'].map((k) => ({ ...L.DEVICE_KINDS[k].settings(null), id: k, kind: k, on: true }));
+  q.port.onmessage({ data: { type: 'devices', track: 0, ...L.devicesMessage(devs, slots) } });
+  q.port.onmessage({ data: { type: 'cpuwatch', lane: 0 } });
+  q.port.onmessage({ data: { type: 'play' } });
+  for (let i = 0; i < 640; i++) {
+    q.process([], o);
+    const m = q.port.posted.at(-1);
+    if (m?.type === 'status') { q.port.posted.length = 0; q.port.onmessage({ data: { type: 'status-back', s: m.s } }); q.last = m.s; }
+  }
+  const st = readStatus(q.last);
+  assert.equal(st.peaks.length, 2);
+  assert.ok(st.cpu.load > 0, `the engine's load: ${st.cpu.load}`);
+  assert.ok(st.cpu.tracks[0] > 0, `track 0's Performance Impact: ${st.cpu.tracks[0]}`);
+  assert.equal(st.cpu.watch, 0);
+  assert.equal(st.cpu.row.length, CPU_ROW);
+  const reverb = st.cpu.row[rowDevice(slots.slot('reverb'))];
+  assert.ok(reverb > 0, `the reverb's load: ${reverb}`);
+  assert.ok(st.cpu.master >= 0 && st.cpu.returns.length === 8);
+  q.port.onmessage({ data: { type: 'cpuwatch', lane: null } });
+  for (let i = 0; i < 8; i++) q.process([], o);
+  assert.equal(readStatus(q.port.posted.findLast((m) => m.type === 'status').s).cpu.watch, null);
 }
 
 console.log('worklet: ok');

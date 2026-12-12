@@ -7,6 +7,7 @@
 import { knob, dbText, panText } from './knob.js';
 import { meterPos } from './fader.js';
 import * as L from '../../../core/lite.js';
+import { impactMeter } from './cpumeter.js';
 
 export const SES_MIXER_KEY = 'ripple.sessionMixer';
 
@@ -32,6 +33,7 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
   let shown = sessionMixerShown(storage);
   let meters = []; // { cover(s), peak(status, ch) }
   let arms = []; // { el, lane }: lit from ui.armed each frame
+  let impacts = []; // { set(v), cpu(status) }: Performance Impact (cpumeter.js)
 
   // A volume knob with a meter beside it.
   function volume(get, live, commit, map, stereo = false) {
@@ -104,7 +106,9 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
       arms.push({ el: arm, lane: t.lane });
       btns.append(arm);
     }
-    cell.append(sends, pan, vol.el, btns);
+    const impact = impactMeter();
+    impacts.push({ set: impact.set, cpu: (st) => st.cpu?.tracks?.[t.lane] || 0 });
+    cell.append(sends, pan, vol.el, impact.el, btns);
     return cell;
   }
 
@@ -115,7 +119,9 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     cell.append(h('div', 'sm-name', 'Master'));
     const vol = volume(() => m.gain, (g) => engine.master(g), (g) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: g })), 'master:gain', true);
     meters.push({ covers: vol.covers, peak: (st, ch) => st.master?.[ch] || 0 });
-    cell.append(vol.el);
+    const impact = impactMeter();
+    impacts.push({ set: impact.set, cpu: (st) => st.cpu?.master || 0 });
+    cell.append(vol.el, impact.el);
     return cell;
   }
 
@@ -129,6 +135,7 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     cells(cols) {
       meters = [];
       arms = [];
+      impacts = [];
       if (!shown || !song.room) return [];
       const returns = L.returnsOf(song.room);
       return [...cols.map((t) => trackCell(t, returns)), masterCell()];
@@ -138,6 +145,7 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
       if (!shown || !status) return;
       for (const a of arms) { const on = !!ui.armed?.has(a.lane); if (a.el.classList.contains('on') !== on) a.el.classList.toggle('on', on); }
       for (const m of meters) m.covers.forEach((c, ch) => setTransform(c, `scaleY(${(1 - meterPos(m.peak(status, ch))).toFixed(3)})`));
+      for (const m of impacts) m.set(m.cpu(status));
     },
   };
 }

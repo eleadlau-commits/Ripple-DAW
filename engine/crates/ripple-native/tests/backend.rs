@@ -44,6 +44,51 @@ fn a_clip_plays_and_the_status_reports_it() {
     assert_eq!(b.status()["seq"], 3);
 }
 
+/// The CPU meters in the status (cpumeter.js reads them): the engine's load, each track's
+/// Performance Impact, and the watched lane's devices.
+#[test]
+fn the_status_carries_the_cpu_meters() {
+    let (mut b, mut engine) = Backend::new(config(256));
+    let id = b.add_sample(vec![0.3; 96_000], vec![0.3; 96_000]);
+    for m in [
+        json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 96000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+        json!({ "type": "play" }),
+    ] {
+        assert!(b.handle(msg(m)).is_none());
+    }
+    let s = b.status();
+    assert!(
+        s["cpu"]["row"].is_null() && s["cpu"]["watch"].is_null(),
+        "no row unless watched"
+    );
+    assert!(b
+        .handle(msg(json!({ "type": "cpuwatch", "lane": 0 })))
+        .is_none());
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..3 {
+        for _ in 0..16 {
+            engine.process(&mut l, &mut r);
+        }
+        b.status();
+    }
+    let s = b.status();
+    let cpu = &s["cpu"];
+    assert!(cpu["load"].as_f64().unwrap() > 0.0, "{cpu}");
+    assert_eq!(cpu["tracks"].as_array().unwrap().len(), config(256).tracks);
+    assert_eq!(
+        cpu["returns"].as_array().unwrap().len(),
+        ripple_engine::RETURNS
+    );
+    assert!(cpu["master"].is_number());
+    assert_eq!(cpu["watch"], 0);
+    assert_eq!(
+        cpu["row"].as_array().unwrap().len(),
+        ripple_engine::cpu::ROW
+    );
+    b.handle(msg(json!({ "type": "cpuwatch", "lane": null })));
+    assert!(b.status()["cpu"]["row"].is_null());
+}
+
 #[test]
 fn every_message_the_page_sends_is_understood() {
     let (mut b, mut engine) = Backend::new(config(128));

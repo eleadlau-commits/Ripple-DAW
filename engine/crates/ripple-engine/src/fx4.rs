@@ -1219,6 +1219,7 @@ mod tests {
             clock: crate::effects::Clock::STOPPED,
             keys: [None; crate::chain::SIDECHAINS],
             lookahead: false,
+            cpu: None,
         };
         for (bl, br) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
             u.process(bl, br, &ctx);

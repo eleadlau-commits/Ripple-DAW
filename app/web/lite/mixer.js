@@ -12,6 +12,7 @@ import { faderPos, faderDb, meterPos } from './fader.js';
 import * as L from '../../../core/lite.js';
 import { monitorSwitch, canMonitor } from './monitor.js';
 import { laneParams } from './retlanes.js';
+import { impactMeter } from './cpumeter.js';
 
 function h(tag, cls, text) {
   const e = document.createElement(tag);
@@ -138,6 +139,9 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     name.append(h('span', 'swatch'), h('span', 'label', o.name));
     name.title = `${o.name}: click to show its devices`;
     s.append(name);
+    // Performance Impact: how much of the audio deadline it takes (cpumeter.js).
+    const impact = impactMeter();
+    s.append(impact.el);
     s.onpointerdown = (e) => { if (e.button === 0) o.select(); };
 
     // Input and output.
@@ -296,7 +300,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       xf.append(h('small', null, 'A'), range, h('small', null, 'B'));
       s.append(xf);
     }
-    strips.push({ el: s, bars: f.bars, place: f.place, vol, arm, lane: o.lane, sel: o.selKey, peak: o.peak, gainAuto: o.gainAuto });
+    strips.push({ el: s, bars: f.bars, place: f.place, vol, arm, lane: o.lane, sel: o.selKey, peak: o.peak, gainAuto: o.gainAuto, impact: impact.set, cpu: o.cpu });
     return s;
   }
 
@@ -336,6 +340,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       arm: t.group ? null : () => actions.toggleArm(t.lane),
       select: () => actions.selectLane(t.lane), selKey: `t${t.lane}`,
       peak: (st) => st.peaks[t.lane] || 0,
+      cpu: (st) => st.cpu?.tracks?.[t.lane] || 0,
     });
     if (hidden.has(t.lane)) s.hidden = true;
     const depth = L.groupsOf(ui.tracks, t.lane).length;
@@ -360,6 +365,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       side: r.xfade, setSide: (xfade) => change('Crossfade assign', (w, room) => L.setReturn(w, room, r.index, { xfade })),
       select: () => actions.selectReturn(r.index), selKey: `r${r.index}`,
       peak: (st) => st.returns?.[r.index] || 0,
+      cpu: (st) => st.cpu?.returns?.[r.index] || 0,
     });
   }
 
@@ -376,6 +382,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       setCrossfader: (crossfader) => change('Crossfader', (w, r) => L.setMaster(w, r, { crossfader })),
       select: () => actions.showMaster(), selKey: 'm',
       peak: (st, ch) => st.master?.[ch] || 0,
+      cpu: (st) => st.cpu?.master || 0,
     });
   }
 
@@ -448,6 +455,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       }
       if (s.el.hidden) continue;
       s.bars.forEach((b, ch) => setTransform(b, `scaleY(${(1 - meterPos(s.peak(status, ch))).toFixed(3)})`));
+      if (s.cpu && status) s.impact(s.cpu(status));
       if (s.gainAuto && !ui.overridden?.(s.lane, 'gain') && !s.el.querySelector('.fader-track.held')) {
         const g = L.valueAt(s.gainAuto, pos);
         if (g != null) { const db = Math.max(-70, L.toDb(g)); s.place(db); setText(s.vol, dbText(db)); }

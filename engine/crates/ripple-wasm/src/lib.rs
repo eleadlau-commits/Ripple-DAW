@@ -31,6 +31,7 @@ use ripple_engine::{
 use std::cell::RefCell;
 use std::sync::Arc;
 
+mod cpu;
 mod devices;
 
 enum Slot {
@@ -293,6 +294,7 @@ pub extern "C" fn rl_init(
             probe: vec![0.0; ripple_engine::fx4::PROBE_FRAMES],
         })
     });
+    with(|st| cpu::init(st.ctl.status()));
     0
 }
 

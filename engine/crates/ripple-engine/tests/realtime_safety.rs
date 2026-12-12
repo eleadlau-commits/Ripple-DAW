@@ -4140,3 +4140,122 @@ fn effects_round_five_never_allocate() {
     assert_eq!(ctl.status().leaked(), 0);
     drop(engine);
 }
+
+/// The CPU meters (M21): every device, rack, plug-in insert, instrument, track, the master and
+/// the engine timed on every block, and the control side's look at them (which the browser
+/// makes on its audio thread) touch the allocator neither.
+#[test]
+fn cpu_meters_never_allocate() {
+    use ripple_engine::chain::{self, Order, RackLayout, RACK, RACK_FLOATS};
+    use ripple_engine::cpu::Meters;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 128,
+        tracks: 4,
+        clips_per_track: 4,
+        ..Config::default()
+    });
+    let utility = chain::kind_named("utility").unwrap().code;
+    let put =
+        |ctl: &mut ripple_engine::Controller, track: usize, slot: usize, code: u16, v: &[f32]| {
+            let device = ctl.device(code, true, v);
+            ctl.send(Command::SetDevice {
+                track,
+                slot,
+                device,
+            })
+            .unwrap();
+        };
+    ctl.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(
+            1,
+            0,
+            Arc::new(Sample::new(vec![0.1; 48_000], vec![0.1; 48_000])),
+        ),
+    })
+    .unwrap();
+    put(&mut ctl, 0, 0, utility, &[]);
+    put(&mut ctl, 0, 1, RACK, &[0.5; RACK_FLOATS]);
+    put(&mut ctl, 0, 2, utility, &[]);
+    let mut layout = RackLayout {
+        count: 1,
+        ..Default::default()
+    };
+    layout.chains[0] = Order::new(&[2, ripple_engine::chain::INSERT_BASE]);
+    ctl.send(Command::SetRackLayout {
+        track: 0,
+        slot: 1,
+        layout: Box::new(layout),
+    })
+    .unwrap();
+    ctl.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Insert(0),
+        plugin: Some(Box::new(Plug(0, 0))),
+    })
+    .unwrap();
+    ctl.send(Command::SetDeviceOrder {
+        track: 0,
+        order: Order::new(&[0, 1]),
+    })
+    .unwrap();
+    ctl.send(Command::SetInstrument {
+        track: 1,
+        synth: Some(SynthSettings::default()),
+    })
+    .unwrap();
+    ctl.send(Command::SetTrackArm {
+        track: 1,
+        arm: true,
+    })
+    .unwrap();
+    ctl.send(Command::NoteOn {
+        track: 1,
+        pitch: 60,
+        velocity: 1.0,
+    })
+    .unwrap();
+    put(&mut ctl, ripple_engine::MASTER_TRACK, 0, utility, &[]);
+    ctl.send(Command::SetDeviceOrder {
+        track: ripple_engine::MASTER_TRACK,
+        order: Order::new(&[0]),
+    })
+    .unwrap();
+    ctl.send(Command::Play).unwrap();
+    let mut meters = Meters::new(ctl.status());
+    let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+    engine.process(&mut l, &mut r); // the commands' first block
+    for lane in [
+        Some(0),
+        Some(ripple_engine::MASTER_TRACK),
+        Some(RETURN_LANE),
+        None,
+    ] {
+        meters.watch(ctl.status(), lane);
+        let (_, calls) = watched(|| {
+            for _ in 0..32 {
+                engine.process(&mut l, &mut r);
+                meters.update(ctl.status());
+            }
+        });
+        assert_eq!(calls, 0, "watching {lane:?}");
+    }
+    assert!(meters.load() > 0.0);
+    // The rack, the utility in its chain, and the plug-in in its chain have readings.
+    meters.watch(ctl.status(), Some(0));
+    for _ in 0..160 {
+        engine.process(&mut l, &mut r);
+        meters.update(ctl.status());
+    }
+    let row = meters.row();
+    use ripple_engine::cpu;
+    for at in [
+        cpu::device(0),
+        cpu::device(1),
+        cpu::device(2),
+        cpu::insert(0),
+    ] {
+        assert!(row[at] > 0.0, "{at}: {row:?}");
+    }
+    assert!(meters.instrument(1, ctl.status()) > 0.0);
+}

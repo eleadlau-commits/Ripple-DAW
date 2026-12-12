@@ -23,6 +23,7 @@ import { drumSynthCards } from './drumsynth-ui.js';
 import { tensionCard } from './devices-tension.js';
 import { splitStrip } from './racks-split-ui.js';
 import { araLanes } from './ara.js';
+import { cardMeters } from './cpumeter.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -2329,6 +2330,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   let shown = '';
   const shownKey = () => (ui.master ? 'master' : ui.ret != null ? `ret${ui.ret}` : `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}|${ui.tracks[ui.lane]?.frozen ? 'frozen' : ''}`);
   function render() {
+    cards = null; // the CPU readings' places (cpumeter.js), found again on the next frame
     root.replaceChildren();
     root.classList.remove('frozen');
     padEls = null;
@@ -2370,9 +2372,25 @@ export function createDevices({ root, song, engine, change, ui }) {
 
   // Called every frame: follows the selected track however it was selected, and moves the meters.
   let specIdle = 0;
+  let cards = null;
+  function cpuCards(status) {
+    const lane = ui.master ? L.MASTER_LANE : ui.ret != null ? L.RETURN_LANE + ui.ret : ui.lane;
+    engine.cpuWatch?.(lane);
+    if (!cards?.live) {
+      const slots = engine.slotsOf?.(lane);
+      cards = cardMeters(root, {
+        slotOf: (id) => slots?.slot(id) ?? null,
+        instrument: (k) => L.isInstrumentKind(k),
+        midi: (k) => k === 'midiRack' || L.isMidiKind(k),
+      });
+    }
+    cards.update(status.cpu, lane);
+  }
+
   function meter(status) {
     // Not while a clip is dragged: it may be on its way to a Sampler or a pad here.
     if (shown !== shownKey() && ui.drag?.kind !== 'move') render();
+    cpuCards(status);
     lightPads(status);
     if (grMeter) grMeter.style.transform = `scaleX(${Math.min(1, (ui.ret != null ? 0 : status.reductions?.[ui.lane] || 0) / 24)})`;
     // Only while there's sound, plus a second to fall to silence: no FFT for a quiet song.
