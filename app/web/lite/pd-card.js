@@ -29,6 +29,7 @@ import { projectFolder } from './autosave.js';
 import { songPatches } from './pd-web.js';
 import { namesUsed } from './pd-patchtext.js';
 import { patchPreview as patchView, openEditor } from './pd-view.js';
+import { crashCard } from './pd-crash.js';
 
 export { songPatches };
 export const PATCH_FOLDER = 'Patches';
@@ -331,6 +332,8 @@ function patchBody(kit, x, { knob, load, entryOf, kind }) {
   const top = h('div', 'pd-top');
   top.append(head, bar);
   const els = [top];
+  const crashed = crashCard(kit, hash, x.patch?.name || 'The patch');
+  if (crashed) els.push(crashed);
   const noteText = pdNote(engine, kind);
   if (noteText) {
     const note = h('small', 'pd-note', noteText);

@@ -17,17 +17,21 @@ extern "C" {
 /// `text` loaded in Pd, edited by Pd's editor (`ops`, as rpd_test_edit takes them), and
 /// written as Pd writes its files.
 pub fn pd_edited(text: &str, ops: &[&str]) -> String {
-    let p = Loaded::load_text(text).expect("loads");
+    let p = Loaded::load_here(text).expect("loads");
+    let (inst, canvas) = match &*p.run {
+        Run::Local(l) => (l.inst, l.canvas),
+        Run::Remote(_) => unreachable!("load_here keeps the patch in this process"),
+    };
     let g = pool::control();
     for op in ops {
         let c = CString::new(*op).unwrap();
         // SAFETY: the patch's own instance and canvas, under the control lock.
-        let ok = unsafe { rpd_test_edit(p.inst, p.canvas, c.as_ptr()) };
+        let ok = unsafe { rpd_test_edit(inst, canvas, c.as_ptr()) };
         assert_eq!(ok, 1, "{op}");
     }
     let mut out = vec![0u8; 1 << 20];
     // SAFETY: as above; `out` holds `out.len()` bytes.
-    let n = unsafe { rpd_test_save(p.inst, p.canvas, out.as_mut_ptr() as *mut c_char, out.len()) };
+    let n = unsafe { rpd_test_save(inst, canvas, out.as_mut_ptr() as *mut c_char, out.len()) };
     out.truncate(n.min(out.len()));
     drop(g);
     // A second for what the editor left on the instance's clock (rpd_test_edit), so the next

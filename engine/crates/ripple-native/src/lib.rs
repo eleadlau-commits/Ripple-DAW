@@ -17,6 +17,7 @@ pub mod files;
 pub mod link;
 pub mod midi;
 pub mod mpe;
+pub mod pd_host;
 pub mod plugin;
 pub mod push_display;
 pub mod routing;
@@ -1004,6 +1005,16 @@ pub enum Msg {
     /// Every loaded patch's console (what it printed, ticks it allocated in): answered as
     /// `{ type: 'pdconsole', list }` (ripple_pd::console::reports).
     Pdconsole,
+    /// "Isolate patches": every patch in a process of its own (`pd_host`), or back in the app.
+    /// Answered as `{ type: 'pdisolate', on, failed }`.
+    Pdisolate {
+        on: bool,
+    },
+    /// Restarts the crashed copies of the patch numbered `hash` (16 hex digits). Answered as
+    /// `{ type: 'pdrestart', hash, restarted, error }`.
+    Pdrestart {
+        hash: String,
+    },
     /// A Hybrid Reverb's own impulse response: the sample `sample` to the device in `slot`.
     Deviceir {
         track: usize,
@@ -1173,6 +1184,9 @@ pub enum Msg {
         path: Option<String>,
         cid: Option<String>,
         state: Option<Vec<u8>>,
+        /// Runs in the app even while plug-ins run in sandboxes (the plug-in's own opt-out).
+        #[serde(default, rename = "inApp")]
+        in_app: bool,
     },
     /// A plug-in's parameters, or one changed.
     Params {
@@ -1427,7 +1441,7 @@ impl Backend {
             seq: 0,
             tracks,
             plugins: HashMap::new(),
-            sandbox: false,
+            sandbox: plugin::SANDBOX_BY_DEFAULT,
             plug_auto: HashMap::new(),
             followed: std::time::Instant::now(),
             edits: Vec::new(),
@@ -1494,6 +1508,8 @@ impl Backend {
             self.send(Command::LatencyChanged);
         }
         self.gather_edits();
+        // Instances isolated patches moved from (into or out of their processes) close here.
+        ripple_pd::remote::maintain();
         // ARA plug-ins tell their analysis and edits (the live backend only).
         if self.mode == ripple_vst3::Mode::Realtime {
             if let Ok(docs) = self.ara.lock() {
@@ -2026,6 +2042,19 @@ impl Backend {
             Msg::Pdpatch { text } => {
                 ripple_engine::kinds::pd_effect::register(&text);
             }
+            Msg::Pdisolate { on } => {
+                let failed = pd_host::set_isolated(on);
+                return Some(json!({ "type": "pdisolate", "on": on, "failed": failed }));
+            }
+            Msg::Pdrestart { hash } => {
+                let r = u64::from_str_radix(&hash, 16)
+                    .map_err(|_| "no such patch".to_string())
+                    .and_then(ripple_pd::remote::restart);
+                return Some(match r {
+                    Ok(n) => json!({ "type": "pdrestart", "hash": hash, "restarted": n }),
+                    Err(e) => json!({ "type": "pdrestart", "hash": hash, "error": e }),
+                });
+            }
             Msg::Pdconsole => {
                 let list = ripple_engine::kinds::pd_effect::consoles_json();
                 let list: Value = serde_json::from_str(&list).unwrap_or_else(|_| json!([]));
@@ -2238,11 +2267,16 @@ impl Backend {
                 path,
                 cid,
                 state,
+                in_app,
             } => {
-                return Some(match self.set_plugin(track, slot, path, cid, state) {
-                    Ok(v) => v,
-                    Err(e) => json!({ "type": "plugin", "track": track, "slot": slot, "error": e }),
-                });
+                return Some(
+                    match self.set_plugin(track, slot, path, cid, state, in_app) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            json!({ "type": "plugin", "track": track, "slot": slot, "error": e })
+                        }
+                    },
+                );
             }
             Msg::Params { track, slot } => {
                 let list: Vec<Value> = self.plugins.get(&(track, slot)).map_or(Vec::new(), |p| {
@@ -2408,6 +2442,7 @@ impl Backend {
         path: Option<String>,
         cid: Option<String>,
         state: Option<Vec<u8>>,
+        in_app: bool,
     ) -> Result<Value, String> {
         let is_return = track
             .checked_sub(ripple_engine::RETURN_LANE)
@@ -2455,7 +2490,7 @@ impl Backend {
                     .instantiate_ara(&cid, self.max_block, self.mode, doc)
                     .map_err(|e| e.to_string())?;
                 (plugin::Control::Local(c), Box::new(p))
-            } else if self.sandbox {
+            } else if self.sandbox && !in_app {
                 let info = module
                     .classes()
                     .into_iter()
@@ -2665,6 +2700,10 @@ impl Backend {
         let cpu = self.cpu_status();
         let st = self.ctl.status();
         // Sandboxed plug-ins whose process crashed: the page shows them as "crashed: reload".
+        let pd_crashed: Vec<String> = ripple_pd::remote::crashed()
+            .iter()
+            .map(|h| format!("{h:016x}"))
+            .collect();
         let crashed: Vec<[i64; 2]> = self
             .plugins
             .iter()
@@ -2780,6 +2819,9 @@ impl Backend {
             "retimed": st.retimed(),
             "edits": std::mem::take(&mut self.edits),
             "crashed": crashed,
+            // Isolated patches whose process crashed (by number): the page shows a card with
+            // Restart on each of their devices.
+            "pdCrashed": pd_crashed,
             // What ARA plug-ins told so far: their edits (the song changed) and analyses.
             "ara": { "edits": self.ara_updates.edits, "analysed": self.ara_updates.analysed },
             // The External devices' meters and pings, and the interface's channels.

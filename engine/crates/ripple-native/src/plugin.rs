@@ -2,6 +2,10 @@
 //! isolation, `ripple_vst3::sandbox`): the backend talks to either the same way.
 
 use ripple_vst3::sandbox::SandboxControl;
+
+/// Plug-ins run in sandboxes unless the page says otherwise (its setting, kept on the computer,
+/// on by default) or the plug-in is set to run in the app; ARA plug-ins always run in the app.
+pub const SANDBOX_BY_DEFAULT: bool = true;
 use ripple_vst3::{ClassInfo, Edit, Error, Param, Vst3};
 
 pub enum Control {

@@ -194,6 +194,9 @@ export class NativeLink extends EngineLink {
       // Sandboxed plug-ins whose process crashed ([[track, slot]]): told when the list changes.
       const crashed = JSON.stringify(m.crashed || []);
       if (crashed !== (this.crashedKey || '[]')) { this.crashedKey = crashed; this.onPluginsCrashed?.(m.crashed || []); }
+      // Isolated patches whose process crashed (their numbers, hex): told when the list changes.
+      const pdCrashed = JSON.stringify(m.pdCrashed || []);
+      if (pdCrashed !== (this.pdCrashedKey || '[]')) { this.pdCrashedKey = pdCrashed; this.onPatchesCrashed?.(m.pdCrashed || []); }
       // ARA plug-ins' edits so far (a count): one made in a plug-in's window changes the song.
       const araEdits = m.ara?.edits ?? 0;
       if (this.araEdits != null && araEdits > this.araEdits) this.onAraEdits?.();
@@ -348,11 +351,16 @@ export class NativeLink extends EngineLink {
   // [{ path, cid, name, vendor, categories, instrument }]
   async plugins() { await this.start(); return (await this.ask({ type: 'plugins' })).list; }
   // slot: -1 the instrument, 0..3 effects. No path empties it. state: bytes from pluginState.
-  setPlugin(track, slot, path = null, cid = null, state = null) {
-    return this.ask({ type: 'plugin', track, slot, path, cid, state: state ? [...state] : null });
+  // inApp: run in the app even while plug-ins run in sandboxes (the plug-in's own opt-out).
+  setPlugin(track, slot, path = null, cid = null, state = null, inApp = false) {
+    return this.ask({ type: 'plugin', track, slot, path, cid, state: state ? [...state] : null, ...(inApp ? { inApp: true } : {}) });
   }
   // Whether plug-ins loaded from now on run each in a sandbox of its own (crash isolation).
   sandbox(on) { this.send({ type: 'sandbox', on: !!on }); }
+  // Isolate patches: each Pd patch in a process of its own, moved while it plays ({ failed }).
+  pdIsolate(on) { return this.ask({ type: 'pdisolate', on: !!on }); }
+  // Restarts the crashed copies of a patch (its 16 hex digits): { restarted } or { error }.
+  pdRestart(hash) { return this.ask({ type: 'pdrestart', hash }); }
   // Opens the plug-in's own window (the app makes it; nothing comes back).
   editor(track, slot) { this.send({ type: 'editor', track, slot }); }
   async params(track, slot) { return (await this.ask({ type: 'params', track, slot })).list; }

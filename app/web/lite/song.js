@@ -228,7 +228,8 @@ export class Song {
     this.pluginPlaced = new Map(); // `${lane}:${slot}` → `${path}|${cid}` as the engine holds it
     this.pluginErrors = new Map(); // `${lane}:${slot}` → why it couldn't load
     this.pluginEditors = new Set(); // `${lane}:${slot}` whose plug-in has its own window
-    this.pluginCrashed = new Set(); // `${lane}:${slot}` whose sandbox crashed (silent until reloaded)
+    this.pluginCrashed = new Set(); // `${lane}:${slot}` whose sandbox crashed (bypassed until restarted)
+    this.pdCrashed = new Set(); // isolated patches (hex numbers) whose process crashed (bypassed until restarted)
     this.pluginAra = new Map(); // `${lane}:${slot}` → the ARA factory its plug-in joined (ara.js)
     this.autoPlaced = new PlacedByLane(); // `${lane}:${param}` → its points as the engine holds them (JSON)
     this.plugAutoPlaced = new Map(); // `${lane}|plug:${slot}:${id}` → the same, for plug-ins
@@ -1099,11 +1100,11 @@ export class Song {
     // Racks' chains' VST3 instruments, on their chains' lanes.
     for (const t of this.engineTracks()) for (const c of L.chainPlugins(t)) want.set(`${c.lane}:-1`, c.plugin);
     for (const [key, p] of want) {
-      const id = `${p.path}|${p.cid || ''}`;
+      const id = `${p.path}|${p.cid || ''}${p.inApp ? '|app' : ''}`;
       if (this.pluginPlaced.get(key) === id) continue;
       const [lane, slot] = key.split(':').map(Number);
       this.pluginPlaced.set(key, id);
-      const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, p.state ? fromBase64(p.state) : null);
+      const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, p.state ? fromBase64(p.state) : null, !!p.inApp);
       if (r?.error) this.pluginErrors.set(key, r.error);
       else this.pluginErrors.delete(key);
       // An export's recorder answers nothing: it keeps the live engine's ARA tracks.
@@ -1150,10 +1151,27 @@ export class Song {
     if (!p) return false;
     const kept = await this.engine.pluginState?.(lane, slot);
     const state = kept?.length ? kept : p.state ? fromBase64(p.state) : null;
-    const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, state);
+    const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, state, !!p.inApp);
     this.pluginCrashed.delete(key);
     if (r?.error) this.pluginErrors.set(key, r.error);
     else this.pluginErrors.delete(key);
+    this.emit();
+    return !r?.error;
+  }
+
+  // The isolated patches whose process crashed, as the engine says (their hex numbers): their
+  // devices show a card with Restart.
+  setPdCrashed(list) {
+    const next = new Set(list);
+    const same = next.size === this.pdCrashed.size && [...next].every((k) => this.pdCrashed.has(k));
+    this.pdCrashed = next;
+    if (!same) this.emit();
+  }
+
+  // Restarts a crashed patch (every device playing it) in a fresh process.
+  async restartPatch(hash) {
+    const r = await this.engine.pdRestart?.(hash);
+    if (!r?.error) this.pdCrashed.delete(hash);
     this.emit();
     return !r?.error;
   }

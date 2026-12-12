@@ -2395,6 +2395,8 @@ function pluginOf(p) {
     cid: typeof p.cid === 'string' && /^[0-9a-f]{32}$/.test(p.cid) ? p.cid : null,
     name: typeof p.name === 'string' && p.name ? p.name.slice(0, 80) : p.path.split(/[\\/]/).pop().replace(/\.vst3$/i, ''),
     instrument: !!p.instrument,
+    // Runs in the app even while plug-ins run in sandboxes (its own opt-out; absent: sandboxed).
+    ...(p.inApp === true ? { inApp: true } : {}),
     state: typeof p.state === 'string' ? p.state : null,
     // The names of its automated parameters, and their values as last set (0..1), by id.
     names: idMap(p.names, (v) => (typeof v === 'string' ? v.slice(0, 60) : null)),
