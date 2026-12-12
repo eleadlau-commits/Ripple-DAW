@@ -16,6 +16,12 @@
 // (quantised, ending on a boundary, then looping), and Shift+F9 writes what the session plays
 // into the arrangement.
 //
+// Session loop recording (M22): with a record length set (Length in the bar: bars), a slot
+// recording ends after that many bars, or, with Takes on, goes on round them until it is
+// stopped, and each pass is a take of the slot (core/lite.js slot `takes`). The slot plays the
+// last full pass; its clip view shows the takes as lanes to comp from (slottakes-ui.js), to
+// audition, to consolidate into a slot of their own, or to put in the arrangement as take lanes.
+//
 // Under a tempo map, a slot's loop is counted in beats from its launch: each time round starts
 // on the map's grid, and plays the clip as made at the tempo where it launched.
 //
@@ -30,6 +36,8 @@ import * as M from '../../../core/model.js';
 import { RATE } from './engine.js';
 import { timingMessage } from './song.js';
 import { exprInBeats } from './mpe.js';
+import { slotPasses, playedPass, renderComp } from './takes.js';
+import { createSlotTakes } from './slottakes-ui.js';
 
 // ---- Pure timing, tested on its own (session.test.mjs) ----
 
@@ -67,6 +75,15 @@ export function recordEndAt(start, now, quant, tempo) {
   const b0 = L.beatAt(map, start / RATE), b = L.beatAt(map, now / RATE);
   const k = Math.max(1, Math.ceil((b - b0) / q - 1e-9));
   return Math.round(L.timeAt(map, b0 + k * q) * RATE);
+}
+
+// A record length of `bars` bars from frame `start`, in frames (under a tempo map, its beats
+// from there), or null for Free.
+export function recordLength(start, bars, tempo) {
+  if (!(bars > 0)) return null;
+  const map = L.tempoMap(tempo);
+  const b0 = L.beatAt(map, start / RATE);
+  return Math.round(L.timeAt(map, b0 + bars * L.barQuarters(tempo)) * RATE) - start;
 }
 
 // How many rows (scenes) the engine's slot tables hold (session.rs SCENES).
@@ -417,6 +434,8 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       <button class="ses-stop-all" title="Stop all clips (at the next bar)">■ Stop all clips</button>
       <button class="ses-back" title="Back to Arrangement: every track plays the arrangement again">Back to Arrangement</button>
       <button class="ses-rec" title="Session Record: each armed track records into the selected scene's slot (or the next empty one below); again to stop, on a boundary">● Session Record</button>
+      <select class="ses-len" title="Record length: Free ends a slot recording when you press it again; a number of bars ends it there (Ableton's Fixed Length), or with Takes on records round them, each pass a take"><option value="0">Free</option>${[1, 2, 4, 8, 16].map((b) => `<option value="${b}">${b} bar${b > 1 ? 's' : ''}</option>`).join('')}</select>
+      <label class="ses-takes-l" title="Takes: with a record length, a slot recording goes round it until stopped, and each pass is a take you can comp from in the clip view"><input type="checkbox" class="ses-takes"> Takes</label>
       <button class="ses-arr-rec" title="Record the Session into the Arrangement (Shift+F9): what plays is written as clips at their places">● Arrangement</button>
       <span class="ses-hint">Drag a clip from the arrangement onto a slot · Enter launches · 0 stops · Tab: arrangement</span>
       <span class="spacer"></span>
@@ -435,6 +454,17 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   mixBtn.hidden = !mixer;
   mixBtn.onclick = () => { mixer?.setShown(!mixer.shown); render(); };
   arrBtn.onclick = () => toggleArrangementRecord();
+  // The record length and Takes switch: this computer's own, as Live's Fixed Length.
+  const lenEl = root.querySelector('.ses-len');
+  const takesEl = root.querySelector('.ses-takes');
+  const pref = (k, d) => { try { return localStorage.getItem(`ripple-lite:${k}`) ?? d; } catch { return d; } };
+  const keepPref = (k, v) => { try { localStorage.setItem(`ripple-lite:${k}`, v); } catch { /* private mode */ } };
+  lenEl.value = String([0, 1, 2, 4, 8, 16].includes(Number(pref('session-rec-bars', '0'))) ? Number(pref('session-rec-bars', '0')) : 0);
+  takesEl.checked = pref('session-rec-takes', '1') === '1';
+  lenEl.onchange = () => { keepPref('session-rec-bars', lenEl.value); paint(); };
+  takesEl.onchange = () => { keepPref('session-rec-takes', takesEl.checked ? '1' : '0'); paint(); };
+  for (const el of [lenEl, takesEl]) el.addEventListener('keydown', (e) => e.stopPropagation());
+  const recBars = () => Number(lenEl.value) || 0;
   // The properties panel's own keys stay in it.
   props.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape' || (e.key === 'Enter' && e.target.tagName === 'INPUT')) e.target.blur(); });
   if (quantEl) {
@@ -481,6 +511,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   // repeat), auto?, follow?, vel? }].
   async function launch(list) {
     const ses = session();
+    if (audition && list.some((it) => it.lane === audition.lane)) audition = null;
     const made = (await Promise.all(list.map(async (it) => {
       const { lane, scene } = it;
       const n = asked.take(lane);
@@ -748,6 +779,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
   // The transport stopped: so do the clips, and recording into the arrangement ends.
   function stopped() {
     asked.cancelAll();
+    audition = null;
     releaseRepeats();
     releaseAfter.clear();
     sceneTempo = null; // the engine drops a tempo still waiting when it stops
@@ -802,9 +834,12 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     if (!list.length) return;
     const playing = ui.playing;
     const at = launchAt(pos(), { ...loopOpts(), quant: globalQuant() });
+    // A record length: it ends there, or (Takes) goes round it, a take per pass.
+    const len = recordLength(at, recBars(), tempo());
+    const passes = len && takesEl.checked;
     for (const { lane, scene } of list) {
       asked.take(lane); // a clip still being prepared for the track doesn't start over it
-      recs.set(lane, { scene, at, end: null, kind: ui.tracks[lane].instrument ? 'midi' : 'audio' });
+      recs.set(lane, { scene, at, end: len && !passes ? at + len : null, kind: ui.tracks[lane].instrument ? 'midi' : 'audio', pass: passes ? len : null });
       sendLaunch(lane, null, at);
       request(st, lane, null, at);
     }
@@ -878,6 +913,13 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const made = [];
     for (const [i, [lane, r]] of due.entries()) {
       const b0 = beatOf(r.at);
+      // Loop recording: two passes or more are the slot's takes; one is a plain recording.
+      const passes = r.pass ? slotPasses(r.at, r.end, r.pass) : [];
+      if (passes.length > 1) {
+        made.push({ lane, r, slot: await passesSlot(r, passes, r.kind === 'midi' ? notes.get(lane) : kept, lane, beatOf, `Recording ${count + i + 1}`) });
+        continue;
+      }
+      if (passes.length === 1 && passes[0].full) r.end = passes[0].to;
       const loop = beatOf(r.end) - b0;
       if (r.kind === 'midi') {
         const played = notes.get(lane);
@@ -888,7 +930,10 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
         made.push({ lane, r, slot: { kind: 'audio', media: m.media, name: `Recording ${count + i + 1}`, seconds: m.seconds, offset: 0, len: m.seconds, warp: { on: true, bpm: Math.round(L.bpmAt(map, r.at / RATE) * 1000) / 1000 }, loop } });
       }
     }
-    const ok = await change(made.length > 1 ? 'Record into slots' : 'Record into slot', (w, room) => made.map((x) => L.setSlot(w, room, x.lane, x.r.scene, x.slot)));
+    const label = made.some((x) => x.slot.takes) ? 'Loop record into slot' : made.length > 1 ? 'Record into slots' : 'Record into slot';
+    const ok = await change(label, (w, room) => made.map((x) => L.setSlot(w, room, x.lane, x.r.scene, x.slot)));
+    const most = made.reduce((n, x) => Math.max(n, x.slot.takes?.length || 0), 0);
+    if (ok && most) toast(`Recorded ${most} takes: the clip view shows them as lanes. Drag across a take to comp it`);
     if (!ok || stopping) return paint();
     // Each plays at once, in its loop counted from where it began (the engine catches up).
     for (const x of made) {
@@ -904,6 +949,39 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     }
     advance(Math.round(pos()));
     paint();
+  }
+
+  // A slot recording's passes as a slot with a take each, playing the last full pass.
+  // `source`: the recorded audio (engine.takes) or the notes played (seconds from r.at).
+  async function passesSlot(r, passes, source, lane, beatOf, name) {
+    const loop = beatOf(r.at + r.pass) - beatOf(r.at);
+    const k = playedPass(passes);
+    if (r.kind === 'midi') {
+      const takes = passes.map((ps, j) => {
+        const b0 = beatOf(ps.from);
+        const notes = (source || []).filter((n) => { const f = r.at + n.t * RATE; return f >= ps.from && f < ps.to; })
+          .map((n) => ({ p: n.p, t: beatOf(r.at + n.t * RATE) - b0, d: beatOf(r.at + (n.t + n.d) * RATE) - beatOf(r.at + n.t * RATE), v: n.v, ...exprInBeats(n, (s) => beatOf(r.at + (n.t + s) * RATE) - beatOf(r.at + n.t * RATE)) }));
+        return { id: `t${j + 1}`, name: `Take ${j + 1}`, notes };
+      });
+      return { kind: 'midi', name, loop, notes: takes[k].notes, takes, comp: [{ from: 0, to: loop, take: takes[k].id }] };
+    }
+    const takes = [];
+    for (const [j, ps] of passes.entries()) {
+      // What was played after the recording was stopped is not part of its last pass.
+      const cut = cutTakes(source, lane, ps.from, Math.min(ps.to, r.end));
+      const left = new Float32Array(r.pass), right = new Float32Array(r.pass);
+      left.set(cut.left);
+      right.set(cut.right);
+      const m = await song.keepAudio(left, right);
+      takes.push({ id: `t${j + 1}`, name: `Take ${j + 1}`, media: m.media, seconds: m.seconds });
+    }
+    const map = L.tempoMap(tempo());
+    const t = takes[k];
+    return {
+      kind: 'audio', media: t.media, name, seconds: t.seconds, offset: 0, len: t.seconds, loop,
+      warp: { on: true, bpm: Math.round(L.bpmAt(map, r.at / RATE) * 1000) / 1000 },
+      takes, comp: [{ from: 0, to: t.seconds, take: t.id }],
+    };
   }
 
   // Session Record: each armed track records into the selected scene's slot, or the next empty
@@ -1005,6 +1083,114 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     })));
     if (made?.length) toast(`Wrote ${made.length} clip${made.length === 1 ? '' : 's'} into the arrangement: Back to Arrangement plays them`);
   }
+
+  // ---- Takes: comping a slot's loop recording (slottakes-ui.js draws the lanes) ----
+
+  let audition = null; // { lane, scene, take }: a take playing in its slot in place of the comp
+  let compChain = Promise.resolve(); // comps render one after another, in the order made
+
+  // The range `from` to `to` (the takes' unit: seconds, or beats for MIDI) of slot (lane,
+  // scene) plays take `take`: one undo step. An audio comp is rendered to a recording of its
+  // own (crossfades where two takes meet) that the slot then plays, as any slot.
+  function compSlot(lane, scene, take, from, to) {
+    compChain = compChain.then(() => compNow(lane, scene, take, from, to)).catch(() => toast('The comp could not be made'));
+    return compChain;
+  }
+  async function compNow(lane, scene, take, from, to) {
+    const x = session().slots[lane]?.[scene];
+    if (!x?.takes) return null;
+    const comp = L.compSpans(x, take, from, to);
+    if (!comp) return null;
+    if (audition?.lane === lane) audition = null;
+    if (x.kind === 'midi') return change('Comp', (w, r) => L.setSlotComp(w, r, lane, scene, { comp, notes: L.compNotesIn(x, take, from, to) }));
+    const made = await compAudio(x, comp);
+    if (!made) { toast('The takes\' recordings could not be read'); return null; }
+    return change('Comp', (w, r) => L.setSlotComp(w, r, lane, scene, { comp, ...made }));
+  }
+  // The recording an audio comp plays: one take's own when it plays them all, else rendered.
+  async function compAudio(x, comp) {
+    const whole = comp.length === 1 && x.takes.find((t) => t.id === comp[0].take);
+    if (whole) return { media: whole.media, seconds: whole.seconds };
+    const bufs = new Map();
+    for (const id of new Set(comp.map((c) => c.take))) {
+      const a = await song.media(x.takes.find((t) => t.id === id).media);
+      const b = a?.buffer;
+      if (!b) return null;
+      bufs.set(id, { left: b.getChannelData(0), right: b.getChannelData(Math.min(1, b.numberOfChannels - 1)) });
+    }
+    const { left, right } = renderComp(comp, bufs, Math.round(L.slotTakeLength(x) * RATE), RATE, L.COMP_FADE);
+    const m = await song.keepAudio(left, right);
+    return { media: m.media, seconds: m.seconds };
+  }
+
+  // Plays `x` (the slot, or one take of it) in slot (lane, scene) from the next line of the
+  // global quantisation; a slot already playing there carries on from where its loop has got
+  // to (the takes are as long as each other), so switching takes keeps the place.
+  async function playInSlot(lane, scene, x) {
+    const n = asked.take(lane);
+    const c = await clipFor(x, 1, { lane });
+    if (!c || !asked.current(lane, n)) return false;
+    const playing = ui.playing;
+    const p = pos();
+    const s = st.get(lane);
+    const at = launchAt(p, { ...loopOpts(), quant: globalQuant() });
+    const base = playing && s?.playing?.scene === scene && s.playing.at < at ? s.playing.at : null;
+    const clip = base != null ? { ...c.clip, origin: base } : c.clip;
+    sendLaunch(lane, clip, at);
+    request(st, lane, scene, at, c.len, c.sig, clip, base != null ? { base } : {});
+    if (!playing) { await play(); advance(Math.round(p)); }
+    paint();
+    return true;
+  }
+
+  // Audition: take `take` plays in its slot (again: back to the comp).
+  async function auditionTake(lane, scene, take) {
+    const x = session().slots[lane]?.[scene];
+    const t = x?.takes?.find((y) => y.id === take);
+    if (!t) return;
+    if (audition && audition.lane === lane && audition.scene === scene && audition.take === take) {
+      audition = null;
+      await playInSlot(lane, scene, x);
+      return;
+    }
+    audition = { lane, scene, take };
+    const one = x.kind === 'midi' ? { ...x, notes: t.notes } : { ...x, media: t.media, seconds: t.seconds, offset: 0, len: t.seconds };
+    if (!await playInSlot(lane, scene, one)) audition = null;
+    takesUi.refresh();
+  }
+
+  // Consolidate comp to a new slot: the comp as a clip of its own in the next empty slot below.
+  async function consolidateComp(lane, scene) {
+    const made = await change('Consolidate comp to a new slot', (w, r) => L.consolidateComp(w, r, lane, scene));
+    if (!made) return;
+    select(lane, session().scenes.findIndex((x) => x.id === made.scene));
+    toast('The comp is a clip of its own in the slot below');
+  }
+
+  // Comp to Arrangement: the slot's takes onto its track from the bar the playhead is in (audio:
+  // take lanes, the main lane playing the comp; MIDI: a clip of the comp's notes).
+  async function compToArrangement(lane, scene) {
+    const map = L.tempoMap(tempo());
+    const bar = L.barAt(map, L.beatAt(map, pos() / RATE));
+    const at = Math.max(0, L.timeAt(map, bar.b0));
+    const made = await change('Comp to Arrangement', (w, r) => L.compToArrangement(w, r, lane, scene, at));
+    if (made?.length) toast(`The comp is in the arrangement at bar ${bar.bar + 1}${session().slots[lane]?.[scene]?.kind === 'audio' ? ', its takes in lanes under the track' : ''}`);
+  }
+
+  const takesUi = createSlotTakes({
+    song,
+    comp: compSlot,
+    audition: auditionTake,
+    auditioning: (lane, scene) => (audition?.lane === lane && audition.scene === scene ? audition.take : null),
+    consolidate: consolidateComp,
+    toArrangement: compToArrangement,
+    // How far round its loop the slot is (0..1) while it plays, else null.
+    phase: (lane, scene) => {
+      const s = st.get(lane);
+      if (!ui.playing || s?.playing?.scene !== scene) return null;
+      return phaseOfPlaying(s.playing, pos());
+    },
+  });
 
   // ---- Editing ----
 
@@ -1151,8 +1337,9 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
         el.dataset.scene = sc.id;
         if (!t.group) el.dataset.map = `slot:${t.lane}:${sc.id}`; // MIDI mapping (midimap.js)
         el.querySelector('.clip-name').textContent = slot ? slot.name : filled ? '…' : '';
-        if (slot) el.title = `${slot.name} · ${fmtBeats(slot.loop, tempo())}${slot.kind === 'midi' ? ` · ${slot.notes.length} notes · double-click to edit` : slot.kind === 'env' ? ` · ${Object.keys(slot.envelopes || {}).length} envelopes · double-click to edit` : ''}`;
+        if (slot) el.title = `${slot.name} · ${fmtBeats(slot.loop, tempo())}${slot.kind === 'midi' ? ` · ${slot.notes.length} notes · double-click to edit` : slot.kind === 'env' ? ` · ${Object.keys(slot.envelopes || {}).length} envelopes · double-click to edit` : ''}${slot.takes ? ` · ${slot.takes.length} takes (comp them in the clip view)` : ''}`;
         else if (t.ret) el.title = 'Double-click for an envelope clip: it moves this return\'s devices while it plays';
+        if (slot?.takes) el.classList.add('has-takes');
         // Launches on press, as Ableton's do (Gate and Repeat hold until let go).
         el.querySelector('.go').onpointerdown = (e) => {
           if (e.button !== 0) return;
@@ -1169,7 +1356,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
           else if (!filled && t.ret) newEnv(t.lane, sc.id);
           else if (!filled && !t.group) newMidi(t.lane, sc.id);
         };
-        const c = { el, bar: el.querySelector('.bar'), go: el.querySelector('.go'), lane: t.lane, scene: sc.id, filled: !!filled };
+        const c = { el, bar: el.querySelector('.bar'), go: el.querySelector('.go'), name: el.querySelector('.clip-name'), lane: t.lane, scene: sc.id, filled: !!filled };
         cells.set(`${t.lane}:${sc.id}`, c);
         if (!byLane.has(t.lane)) byLane.set(t.lane, []);
         byLane.get(t.lane).push(c);
@@ -1293,11 +1480,14 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
         const txt = armed || mine ? '●' : '■';
         if (c.go.textContent !== txt) c.go.textContent = txt;
         if (mine && p >= r.at) {
-          // How far into the bar it has got (its own loop isn't known until it ends).
-          const g = gridFrames(globalQuant(), tempo(), r.at) || gridFrames('1', tempo(), r.at);
+          // How far into the bar it has got (its own loop isn't known until it ends), or
+          // into its pass.
+          const g = r.pass || (r.end != null && !r.pass ? r.end - r.at : 0) || gridFrames(globalQuant(), tempo(), r.at) || gridFrames('1', tempo(), r.at);
           const t = `scaleX(${(((p - r.at) % g) / g).toFixed(4)})`;
           if (c.bar.style.transform !== t) c.bar.style.transform = t;
         }
+        const label = mine && r.pass && p >= r.at ? `Take ${Math.floor((p - r.at) / r.pass) + 1}` : '';
+        if (c.name.textContent !== label) c.name.textContent = label;
       }
       if (isPlaying) {
         playingScenes.add(c.scene);
@@ -1386,7 +1576,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     if (ui.playing && now - lastRefresh > 1000 && !L.tempoMap(tempo()).steady) { lastRefresh = now; syncSlots({ skipBusy: true }); }
     if (recs.size) landRecordings();
     paint();
-    if (open) mixer?.frame();
+    if (open) { mixer?.frame(); takesUi.frame(); }
   }
 
   // Recording into the arrangement after a jump from `from` to `to`: each playing clip's piece
@@ -1534,6 +1724,7 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     const key = JSON.stringify([sel.col, sel.lane, id, slot, sel.col === 'scene' ? sc : null, ses.scenes.map((x) => [x.id, x.name]), t, track?.name, track?.color, canRecord(sel.lane)]);
     if (key === propsKey) return;
     propsKey = key;
+    takesUi.hide();
     const focusedKey = props.contains(document.activeElement) ? document.activeElement.dataset.k : null;
     const opt = (list, names, v) => list.map((x) => `<option value="${x}"${x === v ? ' selected' : ''}>${names[x] ?? x}</option>`).join('');
     const sceneOpts = (v) => `<option value="">Scene…</option>${ses.scenes.map((x, i) => `<option value="${x.id}"${x.id === v ? ' selected' : ''}>${esc(x.name || String(i + 1))}</option>`).join('')}`;
@@ -1606,6 +1797,8 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
       on('groove', (el) => upd(el.value ? 'Groove' : 'No groove', { groove: el.value }));
       const envBtn = props.querySelector('[data-k=env]');
       if (envBtn) envBtn.onclick = () => openEnv(`slot:${lane}:${scene}`);
+      // Loop recording's takes: lanes to comp from.
+      if (slot.takes) takesUi.show(props, { lane, scene, slot, color: track?.color || '#888' });
     }
     if (focusedKey) props.querySelector(`[data-k="${focusedKey}"]`)?.focus();
   }
@@ -1651,6 +1844,14 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     get box() { return box; },
     stopAllClips,
     backToArrangement,
+    // Loop recording's takes (slottakes-ui.js), by slot.
+    compSlot,
+    auditionTake,
+    consolidateComp,
+    compToArrangement,
+    get auditioning() { return audition; },
+    get recLength() { return { bars: recBars(), takes: takesEl.checked }; },
+    setRecLength(bars, takes = takesEl.checked) { lenEl.value = String(bars); takesEl.checked = !!takes; keepPref('session-rec-bars', lenEl.value); keepPref('session-rec-takes', takes ? '1' : '0'); paint(); },
     state: st,
     sel,
   };

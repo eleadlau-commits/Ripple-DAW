@@ -3129,6 +3129,141 @@ const shot = process.argv[3];
       await sctx.close();
     }
 
+    // Comping across Session takes (M22), in a page of its own: Session loop recording with a
+    // one-bar length and Takes keeps each pass as a take of the slot; a swipe across a take in
+    // the clip view comps that stretch; a take is auditioned in the slot; the comp is
+    // consolidated into a slot of its own and put in the arrangement as take lanes; each step
+    // undoes. MIDI passes are takes too.
+    {
+      const tctx = await browser.newContext({ viewport: { width: 1600, height: 900 } });
+      const q = await tctx.newPage();
+      q.on('pageerror', (e) => errors.push(`session takes: ${e.message}`));
+      q.on('console', (x) => { if (x.type() === 'error' && !/GL Driver/.test(x.text())) errors.push(`session takes: ${x.text()}`); });
+      await q.addInitScript(() => {
+        const access = { inputs: new Map(), outputs: new Map(), onstatechange: null };
+        Object.defineProperty(navigator, 'requestMIDIAccess', { value: async () => access, configurable: true });
+      });
+      await q.goto(`${url}?demo`);
+      await q.waitForFunction(() => window.ripple?.song.placed.size === 3, null, { timeout: 15000 });
+      // 240 bpm: a bar is a second. Track 4 armed (the fake microphone).
+      await q.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Tempo', (w, r) => { L.setTempo(w, r, { bpm: 240 }); L.setTrack(w, r, 4, { instrument: L.synthOf(null) }); });
+      });
+      const lane = 3;
+      await q.click('.head >> nth=3 >> .name');
+      await q.waitForFunction((l) => ripple.ui.lane === l, lane);
+      await q.evaluate(() => ripple.commands.run('arm'));
+      await q.waitForFunction((l) => ripple.ui.armed.has(l), lane);
+      await q.keyboard.press('Tab');
+      await q.waitForSelector('#session:not([hidden]) .slot');
+      // The mixer under the clips off, so the slots have the room.
+      if (await q.locator('#session .ses-mixer-btn.on').count()) await q.click('#session .ses-mixer-btn');
+      await q.selectOption('#session .ses-len', '1');
+      await q.evaluate(() => ripple.session.setRecLength(1, true));
+      assert.deepEqual(await q.evaluate(() => ripple.session.recLength), { bars: 1, takes: true });
+      const scene = await q.evaluate(() => ripple.L.sessionOf(ripple.song.room).scenes[1].id);
+      const cellSel = (l, s) => `.slot[data-lane="${l}"][data-scene="${s}"]`;
+      const undoMark = await q.evaluate(() => ripple.song.undos.length);
+      await q.click(`${cellSel(lane, scene)} .go`);
+      await q.waitForSelector(`${cellSel(lane, scene)}.recording`, { timeout: 5000 });
+      // Each pass is named as it records; stopped in the third, it ends with that pass.
+      await q.waitForFunction((sel) => document.querySelector(`${sel} .clip-name`)?.textContent === 'Take 3', cellSel(lane, scene), { timeout: 8000 });
+      await q.click(`${cellSel(lane, scene)} .go`);
+      await q.waitForFunction(({ l, s }) => ripple.L.sessionSlot(ripple.song.room, l, s)?.takes, { l: lane, s: scene }, { timeout: 8000 });
+      const rec = await q.evaluate(({ l, s }) => ripple.L.sessionSlot(ripple.song.room, l, s), { l: lane, s: scene });
+      assert.equal(rec.takes.length, 3, `three loop passes make three takes: ${JSON.stringify(rec.takes)}`);
+      assert.equal(rec.loop, 4, 'a bar loop');
+      assert.ok(rec.takes.every((t) => Math.abs(t.seconds - 1) < 0.002), 'each take is the loop');
+      assert.deepEqual(rec.comp, [{ from: 0, to: rec.takes[2].seconds, take: rec.takes[2].id }], 'the last pass plays');
+      assert.equal(rec.media, rec.takes[2].media);
+      assert.equal(await q.evaluate(() => ripple.song.undos.at(-1).label), 'Loop record into slot');
+      await q.waitForFunction((l) => ripple.session.state.get(l)?.playing, lane, { timeout: 5000 });
+      // The clip view shows the takes as lanes under the comp.
+      await q.click(`${cellSel(lane, scene)} .clip-name`);
+      await q.waitForSelector('#session .pp-takes');
+      assert.equal(await q.locator('#session .pt-row[data-take]').count(), 3, 'a lane per take');
+      if (shot) await q.screenshot({ path: shot.replace(/\.png$/, '-session-takes.png') });
+      // Swipe across the first take from a quarter to a half: that stretch plays it.
+      const box = await q.locator('#session .pt-row[data-take] canvas').first().boundingBox();
+      await q.mouse.move(box.x + box.width * 0.25, box.y + box.height / 2);
+      await q.mouse.down();
+      await q.mouse.move(box.x + box.width * 0.5, box.y + box.height / 2, { steps: 6 });
+      await q.mouse.up();
+      await q.waitForFunction(({ l, s }) => ripple.L.sessionSlot(ripple.song.room, l, s).comp.length === 3, { l: lane, s: scene }, { timeout: 5000 });
+      const comped = await q.evaluate(({ l, s }) => { const x = ripple.L.sessionSlot(ripple.song.room, l, s); return { comp: x.comp.map((c) => [c.from, c.to, x.takes.findIndex((t) => t.id === c.take)]), media: x.media, takes: x.takes.map((t) => t.media), seconds: x.seconds, file: !!ripple.song.files[x.media] }; }, { l: lane, s: scene });
+      assert.deepEqual(comped.comp, [[0, 0.25, 2], [0.25, 0.5, 0], [0.5, 1, 2]], `the swipe comps the stretch (snapped to sixteenths): ${JSON.stringify(comped.comp)}`);
+      assert.ok(!comped.takes.includes(comped.media) && comped.file, 'the comp plays a recording rendered from the takes');
+      assert.ok(Math.abs(comped.seconds - 1) < 0.002);
+      assert.equal(await q.evaluate(() => ripple.song.undos.at(-1).label), 'Comp');
+      // A click on the third take: the comp's stretch under it (0.25..0.5) plays it.
+      await q.mouse.click(box.x + box.width * 0.4, box.y + box.height / 2 + 2 * (box.height + 2));
+      await q.waitForFunction(({ l, s }) => { const x = ripple.L.sessionSlot(ripple.song.room, l, s); return x.comp.length === 1; }, { l: lane, s: scene }, { timeout: 5000 });
+      await q.keyboard.press('Control+z');
+      await q.waitForFunction(({ l, s }) => ripple.L.sessionSlot(ripple.song.room, l, s).comp.length === 3, { l: lane, s: scene }, { timeout: 5000 });
+      // Audition the second take: it plays in the slot; again, the comp.
+      await q.click('#session .pt-row[data-take] >> nth=1 >> .pt-aud');
+      await q.waitForFunction(() => ripple.session.auditioning?.take === 't2');
+      await q.waitForSelector('#session .pt-row[data-take="t2"] .pt-aud.on');
+      await q.click('#session .pt-row[data-take] >> nth=1 >> .pt-aud');
+      await q.waitForFunction(() => !ripple.session.auditioning);
+      // Consolidate: the comp in the slot below, with no takes.
+      await q.click('#session .pp-takes [data-k=consolidate]');
+      const below = await q.evaluate(() => ripple.L.sessionOf(ripple.song.room).scenes[2].id);
+      await q.waitForFunction(({ l, s }) => !!ripple.L.sessionSlot(ripple.song.room, l, s), { l: lane, s: below }, { timeout: 5000 });
+      const cons = await q.evaluate(({ l, s }) => ripple.L.sessionSlot(ripple.song.room, l, s), { l: lane, s: below });
+      assert.equal(cons.media, comped.media);
+      assert.equal(cons.takes, undefined, 'no takes');
+      // Comp to Arrangement: the takes in take lanes on track 4, the main lane playing the comp.
+      await q.evaluate(({ l, s }) => ripple.session.compToArrangement(l, s), { l: lane, s: scene });
+      await q.waitForFunction((l) => ripple.ui.takeGroups.some((g) => g.lane === l), lane, { timeout: 5000 });
+      const g = await q.evaluate((l) => { const x = ripple.ui.takeGroups.find((y) => y.lane === l); return { takes: x.takes.length, ranges: x.ranges.map((r) => [Math.round((r.from - x.origin) * 1000) / 1000, Math.round((r.to - x.origin) * 1000) / 1000, x.takes.findIndex((t) => t.id === r.take)]) }; }, lane);
+      assert.equal(g.takes, 3);
+      assert.deepEqual(g.ranges, [[0, 0.25, 2], [0.25, 0.5, 0], [0.5, 1, 2]], `the arrangement's comp is the slot's: ${JSON.stringify(g)}`);
+      // Undo each step: the arrangement, the consolidated slot, the comp, the recording.
+      await q.keyboard.press('Control+z');
+      await q.waitForFunction((l) => !ripple.ui.takeGroups.some((x) => x.lane === l), lane, { timeout: 5000 });
+      await q.keyboard.press('Control+z');
+      await q.waitForFunction(({ l, s }) => !ripple.L.sessionSlot(ripple.song.room, l, s), { l: lane, s: below }, { timeout: 5000 });
+      await q.keyboard.press('Control+z');
+      await q.waitForFunction(({ l, s }) => ripple.L.sessionSlot(ripple.song.room, l, s)?.comp.length === 1, { l: lane, s: scene }, { timeout: 5000 });
+      await q.keyboard.press('Control+z');
+      await q.waitForFunction(({ l, s }) => !ripple.L.sessionSlot(ripple.song.room, l, s), { l: lane, s: scene }, { timeout: 5000 });
+      assert.equal(await q.evaluate(() => ripple.song.undos.length), undoMark, 'back as it was');
+      await q.evaluate(() => ripple.commands.run('arm'));
+      await q.waitForFunction((l) => !ripple.ui.armed.has(l), lane);
+
+      // MIDI takes: track 5 (an instrument) records two passes from the computer keyboard.
+      await q.keyboard.press('Space');
+      await q.waitForFunction(() => !ripple.ui.playing);
+      await q.click('.head >> nth=4 >> .name');
+      await q.waitForFunction(() => ripple.ui.lane === 4);
+      await q.evaluate(() => ripple.commands.run('arm'));
+      await q.waitForFunction(() => ripple.ui.armed.has(4));
+      await q.keyboard.press('Control+Shift+K');
+      await q.waitForFunction(() => ripple.midi.state.computer);
+      await q.click(`${cellSel(4, scene)} .go`);
+      await q.waitForSelector(`${cellSel(4, scene)}.recording`, { timeout: 5000 });
+      const key = async (k) => { await q.keyboard.down(k); await q.waitForTimeout(120); await q.keyboard.up(k); };
+      await q.waitForFunction((sel) => document.querySelector(`${sel} .clip-name`)?.textContent === 'Take 1', cellSel(4, scene));
+      await key('a');
+      await q.waitForFunction((sel) => document.querySelector(`${sel} .clip-name`)?.textContent === 'Take 2', cellSel(4, scene), { timeout: 5000 });
+      await q.waitForTimeout(100);
+      await key('g');
+      await q.click(`${cellSel(4, scene)} .go`);
+      await q.waitForFunction(({ s }) => ripple.L.sessionSlot(ripple.song.room, 4, s)?.takes, { s: scene }, { timeout: 8000 });
+      const mid = await q.evaluate(({ s }) => ripple.L.sessionSlot(ripple.song.room, 4, s), { s: scene });
+      assert.equal(mid.kind, 'midi');
+      assert.equal(mid.takes.length, 2, `two passes, two takes: ${JSON.stringify(mid.takes)}`);
+      assert.ok(mid.takes[0].notes.length === 1 && mid.takes[1].notes.length === 1 && mid.takes[0].notes[0].p !== mid.takes[1].notes[0].p, `each pass its own note: ${JSON.stringify(mid.takes)}`);
+      assert.deepEqual(mid.notes.map((n) => n.p), mid.takes[1].notes.map((n) => n.p), 'the last pass plays');
+      // Comp the whole of the first take in.
+      const ok = await q.evaluate(async ({ s }) => { await ripple.session.compSlot(4, s, 't1', 0, 4); return ripple.L.sessionSlot(ripple.song.room, 4, s).notes.map((n) => n.p); }, { s: scene });
+      assert.deepEqual(ok, mid.takes[0].notes.map((n) => n.p), 'the comp plays the first take\'s notes');
+      await q.keyboard.press('Space');
+      await tctx.close();
+    }
+
     // M18 (lanes): return and master automation lanes drawn and heard in a render; Monitor In
     // on an unarmed Audio From track; the tempo changing while recording MIDI (and locked while
     // recording audio); tags, collections, a pack and hot-swap in the browser; preview Sync by

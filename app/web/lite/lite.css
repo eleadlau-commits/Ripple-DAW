@@ -969,3 +969,21 @@ button.br-fclear { justify-self: start; color: var(--muted); }
 .br-marks .br-auto { color: #5f8fb8; font-size: 10px; margin-left: 4px; }
 .br-row.ctx-here .br-name { color: #8cc4ff; }
 .dev-title.grab.ctx-able:hover { text-decoration: underline dotted; }
+/* Session take lanes (slottakes-ui.js): a slot's loop recording's passes, comped in the clip view. */
+.ses-top select.ses-len { background: #0d0f14; color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 2px 4px; font: 500 12px system-ui, sans-serif; height: 24px; }
+.ses-takes-l { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.slot.has-takes .clip-name::after { content: ' ≡'; opacity: 0.6; }
+.pp-takes { flex: 1 0 100%; display: flex; flex-direction: column; gap: 4px; }
+.pt-head { display: flex; align-items: center; gap: 8px; }
+.pt-head .pt-hint { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.pt-head .spacer { flex: 1; }
+.pt-lanes { position: relative; max-height: 212px; overflow-y: auto; display: grid; grid-template-columns: 24px calc(var(--nw) - 24px) 1fr; row-gap: 2px; user-select: none; }
+.pt-row { display: contents; }
+.pt-row canvas { width: 100%; height: 26px; border-radius: 3px; cursor: crosshair; display: block; }
+.pt-row.comp canvas { height: 16px; cursor: default; }
+.pt-name { align-self: center; padding: 0 6px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px; }
+.pt-row.comp .pt-name { color: var(--text); font-weight: 600; }
+button.pt-aud { width: 22px; height: 22px; padding: 0; align-self: center; font-size: 10px; border-radius: 4px; background: transparent; border: 1px solid var(--line); color: var(--muted); }
+button.pt-aud.on { background: var(--c); border-color: var(--c); color: #0d0f14; }
+.pt-sel { position: absolute; background: rgba(255, 255, 255, 0.18); outline: 1px solid rgba(255, 255, 255, 0.6); pointer-events: none; border-radius: 2px; }
+.pt-ph { position: absolute; top: 0; bottom: 0; width: 1px; left: calc(var(--nw) + (100% - var(--nw)) * var(--ph, 0)); background: #fff; opacity: 0.8; pointer-events: none; }
