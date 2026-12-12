@@ -52,3 +52,54 @@ export function splitPasses(recs, loop) {
   }
   return { groups, plain };
 }
+
+// ---- Session takes (session.js): a slot recording looping round a fixed length ----
+// The Session records without the transport looping, so a slot's passes are simply stretches
+// of one recording, `len` frames each from where it began. Each pass is a take of the slot
+// (core/lite.js slot `takes`), and the comp the slot plays is rendered from them here.
+
+// The passes of a slot recording from frame `at` to `end`, `len` frames each: [{ from, to,
+// full }]. The last, cut short by stopping, is kept when it holds `shortest` frames or more
+// (it is padded with silence to the loop's length as a take).
+export function slotPasses(at, end, len, shortest = SHORTEST) {
+  const out = [];
+  if (!(len > 0) || !(end > at)) return out;
+  for (let from = at; from < end; from += len) {
+    const to = Math.min(from + len, end);
+    const full = to - from >= len - 1;
+    if (full || to - from >= shortest) out.push({ from, to: from + len, full });
+  }
+  return out;
+}
+
+// The pass the slot plays when the recording lands: the last full one (Ableton puts the last
+// pass in the main lane), or the last one when none is full.
+export function playedPass(passes) {
+  for (let k = passes.length - 1; k >= 0; k--) if (passes[k].full) return k;
+  return passes.length - 1;
+}
+
+// A comp as one recording: `comp` [{ from, to, take }] in seconds of the takes, `takes` a Map
+// of take id → { left, right } (Float32Array at `rate`), `n` frames long. Where two spans meet
+// they crossfade over `fade` seconds centred on the cut, with equal power (sin/cos, as the
+// engine's fades: dsp.rs fade_gain), as the arrangement's comp segments do.
+export function renderComp(comp, takes, n, rate = 48_000, fade = 0.01) {
+  const left = new Float32Array(n), right = new Float32Array(n);
+  const h = Math.max(1, Math.round((fade * rate) / 2));
+  const cut = (t) => Math.max(0, Math.min(n, Math.round(t * rate)));
+  comp.forEach((c, i) => {
+    const src = takes.get(c.take);
+    if (!src) return;
+    const A = cut(c.from), B = i === comp.length - 1 ? n : cut(c.to);
+    const lo = i > 0 ? Math.max(0, A - h) : A, hi = i < comp.length - 1 ? Math.min(n, B + h) : B;
+    const sl = src.left, sr = src.right || src.left;
+    for (let k = lo; k < hi; k++) {
+      let g = 1;
+      if (i > 0 && k < A + h) g *= Math.sin(((k - (A - h) + 0.5) / (2 * h)) * (Math.PI / 2));
+      if (i < comp.length - 1 && k >= B - h) g *= Math.cos(((k - (B - h) + 0.5) / (2 * h)) * (Math.PI / 2));
+      if (k < sl.length) left[k] += sl[k] * g;
+      if (k < sr.length) right[k] += sr[k] * g;
+    }
+  });
+  return { left, right };
+}
