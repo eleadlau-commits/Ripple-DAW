@@ -59,7 +59,7 @@ The desktop app spreads the mix over every core but one: tracks that don't hear 
 side by side on a pool of audio workers (made at start; they wait without locks), then are summed
 in the same order as on one core, so the mix is bit-for-bit the same (`tests/multicore.rs`). While
 the song plays, the tracks nothing live reaches (not armed or monitoring, not keyed, not hearing
-another track, no sandboxed plug-in) are rendered **a block ahead**, between callbacks (Live's
+another track) are rendered **a block ahead**, between callbacks (Live's
 anticipative processing, `src/ahead.rs`): the callback then only sums them beside the live tracks.
 On the desktop they go several blocks ahead (four blocks at 64 and 128 frames, two from 256:
 at most 10.7 ms), so a moment in which the workers fall behind is made up in the next gaps instead of on the
@@ -81,7 +81,9 @@ bypassed (an effect passes its sound on, an instrument is silent), a card under 
 with **Restart** (it comes back with its last settings), and the song plays on. A block crosses
 to the plug-in's process and back inside the block, so it adds no latency; one that doesn't
 answer in time (a hung plug-in) is bypassed for that block, and the callback never waits past
-its share. A plug-in's **In app** button runs it in the app instead (its own window opens there;
+its share. A sandboxed plug-in's track is still rendered ahead, so while the song plays its
+round trip happens on a worker between callbacks; the sandbox's process is an audio thread as
+the app's are (MMCSS on Windows). A plug-in's **In app** button runs it in the app instead (its own window opens there;
 sandboxed plug-ins show their knobs on the page), one undo step, kept in the song. ARA plug-ins
 always run in the app. **Isolate patches** (palette, off by default) does the same for Pure
 Data patches: each in a process of its own, moved there (and back) while it plays, at the same

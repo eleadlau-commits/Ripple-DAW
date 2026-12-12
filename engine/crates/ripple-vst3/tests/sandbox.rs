@@ -8,6 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::Command as Run;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Counting;
@@ -43,6 +44,14 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
+/// The tests here one at a time: the first times its blocks against their limits, which the
+/// other's engines and children would compete with on a small machine.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Builds the test plug-in and lays it out as a .vst3 bundle; returns the bundle.
 fn bundle() -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -62,7 +71,13 @@ fn bundle() -> PathBuf {
         ("libripple_testplug.so", "x86_64-linux", "so")
     };
     let built = root.join("target/debug").join(lib);
-    let dir = std::env::temp_dir().join(format!("ripple-sandbox-test-{}", std::process::id()));
+    // A bundle of its own for each test (Windows won't overwrite a plug-in another has loaded).
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ripple-sandbox-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let contents = dir.join("Test Gain.vst3/Contents").join(arch);
     std::fs::create_dir_all(&contents).unwrap();
     let mut dest = contents.join("Test Gain");
@@ -83,6 +98,7 @@ fn block(p: &mut dyn Plugin, x: f32, events: &[NoteEvent]) -> (Vec<f32>, Vec<f32
 
 #[test]
 fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
+    let _one = serial();
     sandbox::set_host_exe(env!("CARGO_BIN_EXE_ripple-plughost").into(), vec![]);
     let path = bundle();
     let module = Module::load(&path).expect("loads");
@@ -134,17 +150,62 @@ fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
     ctl.set_state(&state).unwrap();
     let saved = ctl.state();
 
-    // Its audio half allocates nothing, while it waits as when it gets an answer.
+    // Its audio half allocates nothing, while it waits as when it gets an answer, inside a
+    // marked callback as between callbacks (rendered ahead).
     let t = Transport::steady(true, 0, 120.0, 4, 0);
     let mut l = vec![0.5f32; 128];
     let mut r = vec![0.5f32; 128];
     WATCHING.with(|w| w.set(true));
-    for _ in 0..50 {
+    for i in 0..50 {
+        if i % 2 == 0 {
+            sandbox::begin_callback(256);
+        }
         boxed.set_param_at(0, 3, 0.5);
         boxed.process(&t, &[on], &mut l, &mut r);
+        if i % 2 == 0 {
+            sandbox::end_callback();
+        }
     }
     WATCHING.with(|w| w.set(false));
     assert_eq!(CALLS.with(|c| c.get()), 0, "the audio half allocated");
+
+    // A plug-in that stalls once (8 ms, hidden parameter 7) inside a callback: that block is
+    // bypassed at its limit (256 frames and a millisecond: 6.3 ms; the callback's share is
+    // longer here), and the next waits for the late answer and then plays, rather than being
+    // lost too. Nothing allocates.
+    let late = ctl.late();
+    let x = vec![0.5f32; 256];
+    let y: Vec<f32> = x.iter().map(|v| -v).collect();
+    for p in [&mut local as &mut dyn Plugin, &mut boxed] {
+        p.set_param_at(0, 0, 0.5);
+        p.set_param_at(7, 0, 0.8);
+    }
+    let mut expect = [(x.clone(), y.clone()), (x.clone(), y.clone())];
+    for (l, r) in expect.iter_mut() {
+        local.process(&t, &[], l, r);
+    }
+    let [_, expect] = expect;
+    let (mut l2, mut r2) = (x.clone(), y.clone());
+    let (mut l3, mut r3) = (x.clone(), y.clone());
+    WATCHING.with(|w| w.set(true));
+    sandbox::begin_callback(1024);
+    let start = Instant::now();
+    boxed.process(&t, &[], &mut l2, &mut r2);
+    let first = start.elapsed();
+    sandbox::end_callback();
+    let dry = l2 == x;
+    sandbox::begin_callback(1024);
+    boxed.process(&t, &[], &mut l3, &mut r3);
+    sandbox::end_callback();
+    WATCHING.with(|w| w.set(false));
+    assert_eq!(CALLS.with(|c| c.get()), 0, "the audio half allocated");
+    assert!(dry, "the stalled block is bypassed ({first:?})");
+    assert!(
+        first < Duration::from_millis(8),
+        "within its limit: {first:?}"
+    );
+    assert_eq!(ctl.late(), late + 1, "only the stalled block is lost");
+    assert_eq!((l3, r3), expect, "the next block plays");
 
     // How long a block takes there and back, against the plug-in in the app itself.
     let mut time = |p: &mut dyn Plugin| {
@@ -160,7 +221,7 @@ fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
     };
     let (a, b) = (time(&mut local), time(&mut boxed));
     println!("a 128-frame block: {a:?} in the app, {b:?} in a sandbox");
-    assert_eq!(ctl.late(), 0, "no block went unanswered");
+    assert_eq!(ctl.late(), late + 1, "no other block went unanswered");
     // And paced as the audio interface paces it (a block every 2.7 ms: the child has gone to
     // sleep by the next one, so this counts waking it).
     let mut worst = Duration::ZERO;
@@ -233,4 +294,85 @@ fn a_plugin_that_wont_load_says_why() {
     .err()
     .expect("fails");
     assert!(!e.0.is_empty());
+}
+
+/// M24 referee: a track with a sandboxed plug-in is rendered ahead on the workers, between
+/// callbacks, like any other, and sounds bit for bit as with the plug-in in the app.
+#[test]
+fn a_sandboxed_track_goes_ahead_and_sounds_the_same() {
+    let _one = serial();
+    use ripple_engine::{new, Clip, Command, Config, Sample, Slot};
+    sandbox::set_host_exe(env!("CARGO_BIN_EXE_ripple-plughost").into(), vec![]);
+    let path = bundle();
+    let module = Module::load(&path).expect("loads");
+    let info = module.classes().remove(0);
+    let n = 64;
+    let mut keep = Vec::new();
+    let mut controls = Vec::new();
+    let mut play = |boxed: bool| {
+        let (mut engine, mut ctl) = new(Config {
+            max_block: n,
+            tracks: 3,
+            clips_per_track: 1,
+            queue: 64,
+            record_buffer: 1024,
+            max_latency: 256,
+            returns: ripple_engine::RETURNS,
+            voices: 8,
+            workers: 2,
+        });
+        for t in 0..3 {
+            let k = t as f32 + 1.0;
+            let sample = Arc::new(Sample::new(
+                (0..48_000)
+                    .map(|i| ((i as f32) * 0.01 * k).sin() * 0.3)
+                    .collect(),
+                (0..48_000)
+                    .map(|i| ((i as f32) * 0.013 * k).cos() * 0.3)
+                    .collect(),
+            ));
+            ctl.send(Command::AddClip {
+                track: t,
+                clip: Clip::whole(1, 0, sample),
+            })
+            .unwrap();
+            // Offline: the waits are patient, so a slow machine can't make a block late here.
+            let plugin: Box<dyn Plugin> = if boxed {
+                let (c, mut p) = sandbox::spawn(&path, info.clone(), n, Mode::Offline).unwrap();
+                p.set_param_at(0, 0, 0.3 + 0.1 * t as f64);
+                controls.push(c);
+                Box::new(p)
+            } else {
+                let (c, mut p) = module.instantiate_in(&info.cid, n, Mode::Offline).unwrap();
+                p.set_param_at(0, 0, 0.3 + 0.1 * t as f64);
+                keep.push(c);
+                Box::new(p)
+            };
+            ctl.send(Command::SetPlugin {
+                track: t,
+                slot: Slot::Insert(0),
+                plugin: Some(plugin),
+            })
+            .unwrap();
+        }
+        ctl.send(Command::Play).unwrap();
+        engine.set_anticipative(true);
+        engine.set_anticipative_depth(4);
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let mut out = Vec::new();
+        // (No callbacks marked: the other test here times its own; offline waits ignore them.)
+        for _ in 0..(48_000 / n + 200) {
+            engine.process(&mut l, &mut r);
+            out.extend_from_slice(&l);
+            out.extend_from_slice(&r);
+        }
+        (out, engine.ahead_stats().tracks)
+    };
+    let (here, here_ahead) = play(false);
+    let (there, there_ahead) = play(true);
+    assert!(here_ahead > 0, "the tracks went ahead in the app");
+    assert!(there_ahead > 0, "and sandboxed");
+    assert!(here.iter().any(|x| *x != 0.0));
+    assert!(here == there, "the same sound, bit for bit");
+    assert!(controls.iter().all(|c| c.late() == 0));
 }

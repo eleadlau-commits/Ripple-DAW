@@ -11,11 +11,12 @@
 //! - The audio side writes the parameters that changed, a MIDI message and the tick's input
 //!   into the shared block, bumps the job number, wakes the child if it sleeps (one system
 //!   call, no lock) and spins until the child answers or a deadline passes
-//!   ([`ripple_vst3::sandbox::call_deadline`]: within the audio callback's share, its own 2.3 ms
+//!   ([`ripple_vst3::sandbox::call_limit`]: within the audio callback's share, its own 2.3 ms
 //!   between callbacks, and patient when nothing plays live, as in an export). A call without an
 //!   answer bypasses the tick; while the child is still on an old job (stuck) every call does so
 //!   at once, without waiting.
-//! - The child spins briefly after each job for the next, then sleeps on the job number.
+//! - The child spins briefly after each job for the next ([`ripple_vst3::sandbox::CHILD_SPIN`]),
+//!   then sleeps on the job number; its loop is an audio thread (`sandbox::audio_thread`).
 //! - The patch's text goes over the child's standard input once, at the start; what Pd printed
 //!   while it loaded comes back on its standard output. The output closing is how the app hears
 //!   a crash (a hung child is bypassed by the deadlines without being "crashed").
@@ -25,7 +26,7 @@
 
 use ripple_pd::remote::{Audio, Remote, Reply, Spawned};
 use ripple_pd::{Loaded, Midi, BLOCK, MAX_PARAMS};
-use ripple_vst3::sandbox::{call_deadline, clock_ns, from_hex, shm, to_hex, wake};
+use ripple_vst3::sandbox::{call_limit, clock_ns, from_hex, shm, to_hex, wake};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -195,15 +196,22 @@ impl Remote for PdRemote {
         if h.sleeping.load(Ordering::SeqCst) != 0 {
             self.link.wake.wake(&h.job);
         }
-        let deadline = call_deadline(OWN_NS);
+        // Asked again as it waits: a tick rendered ahead that the next callback catches waits
+        // no longer than that callback's share (the callback waits for it).
+        let began = clock_ns();
         let mut spins = 0u32;
         while h.done.load(Ordering::Acquire) != self.job {
             std::hint::spin_loop();
             spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(256)
-                && (clock_ns() > deadline || self.crashed.load(Ordering::Relaxed))
-            {
-                return false;
+            if spins.is_multiple_of(256) {
+                let now = clock_ns();
+                if now > call_limit(began, OWN_NS) || self.crashed.load(Ordering::Relaxed) {
+                    return false;
+                }
+                // The child may need this core ([`ripple_vst3::sandbox::YIELD_AFTER_NS`]).
+                if now - began > ripple_vst3::sandbox::YIELD_AFTER_NS {
+                    std::thread::yield_now();
+                }
             }
         }
         // SAFETY: the child has answered this job and waits for the next.
@@ -374,7 +382,8 @@ pub fn child_main(args: &[String]) -> ! {
         }
         std::process::exit(0);
     });
-    crate::audio::worker_init(0);
+    // An audio thread, as the app's own (MMCSS on Windows) and with denormals flushed.
+    ripple_vst3::sandbox::audio_thread();
     let h = link.head();
     // The last job answered: the app's first job comes after it (perhaps already, before
     // this line runs).
@@ -419,24 +428,7 @@ pub fn child_main(args: &[String]) -> ! {
 /// until the app wakes it.
 fn wait_job(link: &Link, last: u32) -> u32 {
     let h = link.head();
-    let start = Instant::now();
-    let mut spins = 0u32;
-    loop {
-        let job = h.job.load(Ordering::Acquire);
-        if job != last {
-            return job;
-        }
-        spins = spins.wrapping_add(1);
-        std::hint::spin_loop();
-        if !spins.is_multiple_of(128) || start.elapsed() < Duration::from_micros(300) {
-            continue;
-        }
-        h.sleeping.store(1, Ordering::SeqCst);
-        if h.job.load(Ordering::SeqCst) == last {
-            link.wake.wait(&h.job, last, Duration::from_millis(50));
-        }
-        h.sleeping.store(0, Ordering::SeqCst);
-    }
+    ripple_vst3::sandbox::wait_for_job(&h.job, &h.sleeping, None, &link.wake, last)
 }
 
 #[cfg(test)]

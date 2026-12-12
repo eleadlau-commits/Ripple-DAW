@@ -639,8 +639,9 @@ pub trait Plugin: Send {
     fn latency(&self) -> u32 {
         0
     }
-    /// It must run inside the audio callback (a plug-in in another process, whose waits are
-    /// timed against the callback): its track is never rendered ahead ([`ahead`]).
+    /// It must run inside the audio callback: its track is never rendered ahead ([`ahead`]).
+    /// (A plug-in in another process, `ripple_vst3::sandbox`, no longer says so since the M24
+    /// referee: its waits are timed against the callback wherever it runs.)
     fn live_only(&self) -> bool {
         false
     }

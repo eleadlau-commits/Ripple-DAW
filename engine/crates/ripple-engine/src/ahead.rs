@@ -41,6 +41,10 @@
 use crate::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Spins a deep job waits for its track's previous block before it starts yielding its core
+/// (M24 referee; a few µs).
+const YIELD_SPINS: u32 = 4096;
+
 /// How long a track stays live after a command names it: one second.
 pub const HOLD: u64 = crate::SAMPLE_RATE as u64;
 
@@ -555,10 +559,18 @@ impl AheadBatch {
         let (t, number) = b.list[j];
         let t = t as usize;
         // The track's block before this one was claimed earlier (the jobs go block by block):
-        // it is done or under way on another thread.
+        // it is done or under way on another thread. A long wait (a heavy rack, a sandboxed
+        // plug-in's round trip) yields a worker's core after a short spin, so the thread it
+        // waits for (or the sandbox's child) can have it. The audio thread (thread 0) only
+        // spins.
         let done = &b.done[t];
+        let mut spins = 0u32;
         while done.load(Ordering::Acquire) != number {
             std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if w != 0 && spins >= YIELD_SPINS && spins.is_multiple_of(256) {
+                std::thread::yield_now();
+            }
         }
         let plan = &b.plans[(number % MAX_DEPTH as u64) as usize];
         // SAFETY: the engine's status and tempo map outlive the batch (see `ahead_launch`).
