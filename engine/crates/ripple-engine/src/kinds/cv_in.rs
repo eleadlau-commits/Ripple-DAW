@@ -140,13 +140,19 @@ impl Unit for CvInUnit {
             self.step = cv_io::slew_step(s.smooth_ms);
         }
     }
-    fn process(&mut self, l: &mut [f32], _r: &mut [f32], _ctx: &Ctx) {
+    fn always(&self) -> bool {
+        self.s.on && self.s.input != 0
+    }
+    fn live_only(&self) -> bool {
+        self.s.on && self.s.input != 0
+    }
+    fn process(&mut self, l: &mut [f32], _r: &mut [f32], ctx: &Ctx) {
         if !self.s.on {
             return;
         }
         let n = l.len().min(self.buf.len());
         let mut buf = std::mem::take(&mut self.buf);
-        cv_io::receive(self.s.input, &mut buf[..n]);
+        cv_io::receive(ctx.io, self.s.input, &mut buf[..n]);
         let v = self.follow(&buf[..n]);
         self.buf = buf;
         if let Some(slot) = board_slot(self.s.slot) {

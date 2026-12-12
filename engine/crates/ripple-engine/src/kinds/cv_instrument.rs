@@ -490,6 +490,9 @@ pub struct CvInstrument {
     cal: Calibrator,
     out: [[f32; 256]; 3],
     input: [f32; 256],
+    /// The block's place on the interface's clock, and how far into it this stretch starts.
+    io: crate::external::Io,
+    at: usize,
 }
 
 impl CvInstrument {
@@ -514,6 +517,8 @@ impl CvInstrument {
             cal: Calibrator::default(),
             out: [[0.0; 256]; 3],
             input: [0.0; 256],
+            io: crate::external::Io::NONE,
+            at: 0,
         };
         i.apply(CvInstrumentSettings::default());
         i
@@ -683,6 +688,14 @@ impl Instrument for CvInstrument {
     fn release_all(&mut self) {
         self.nheld = 0;
     }
+    fn block(&mut self, io: crate::external::Io) {
+        self.io = io;
+        self.at = 0;
+    }
+    fn live_only(&self) -> bool {
+        // Calibrating, it hears the oscillator: inside the callback.
+        self.cal.state == CalState::Running
+    }
     fn active(&self) -> bool {
         // Its outputs hold their levels, so it runs whenever it has one.
         self.s.pitch_out != 0 || self.s.gate_out != 0 || self.s.mod_out != 0 || self.s.slot != 0.0
@@ -694,7 +707,7 @@ impl Instrument for CvInstrument {
             let listen = self.cal.state == CalState::Running;
             if listen {
                 let mut input = self.input;
-                cv_io::receive(s.cal_in, &mut input[..n]);
+                cv_io::receive(self.io.later(self.at + start), s.cal_in, &mut input[..n]);
                 self.render(n, Some(&input[..n]));
             } else {
                 self.render(n, None);
@@ -705,11 +718,12 @@ impl Instrument for CvInstrument {
                     for (o, v) in buf.iter_mut().zip(&self.out[k][..n]) {
                         *o = cv_io::volts_to_sample(*v);
                     }
-                    cv_io::send(ch, buf);
+                    cv_io::send(self.io.later(self.at + start), ch, buf);
                 }
             }
         }
         self.report();
+        self.at += left.len();
         false
     }
 }

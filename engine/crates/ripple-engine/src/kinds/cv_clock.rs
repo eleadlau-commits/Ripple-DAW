@@ -198,6 +198,9 @@ impl ClockOutUnit {
 }
 
 impl Unit for ClockOutUnit {
+    fn always(&self) -> bool {
+        self.s.on && (self.s.out != 0 || self.s.reset != 0 || self.s.run != 0)
+    }
     fn set(&mut self, v: &[f32]) {
         if let Some(s) = ClockOutSettings::from_floats(&clean::<OUT_FLOATS>(v)) {
             self.s = s;
@@ -219,7 +222,7 @@ impl Unit for ClockOutUnit {
                 for x in &mut buf[..n] {
                     *x = cv_io::volts_to_sample(*x);
                 }
-                cv_io::send(ch, &buf[..n]);
+                cv_io::send(ctx.io, ch, &buf[..n]);
             }
         }
         if let Some(slot) = board_slot(s.slot) {
@@ -396,13 +399,19 @@ impl Unit for ClockInUnit {
             self.s = s;
         }
     }
-    fn process(&mut self, l: &mut [f32], _r: &mut [f32], _ctx: &Ctx) {
+    fn live_only(&self) -> bool {
+        self.s.on && self.s.input != 0
+    }
+    fn always(&self) -> bool {
+        self.s.on && self.s.input != 0
+    }
+    fn process(&mut self, l: &mut [f32], _r: &mut [f32], ctx: &Ctx) {
         if !self.s.on {
             return;
         }
         let s = self.s;
         let n = l.len().min(self.buf.len());
-        cv_io::receive(s.input, &mut self.buf[..n]);
+        cv_io::receive(ctx.io, s.input, &mut self.buf[..n]);
         for x in &mut self.buf[..n] {
             *x = cv_io::sample_to_volts(*x);
         }

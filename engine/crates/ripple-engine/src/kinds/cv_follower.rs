@@ -130,7 +130,10 @@ impl Unit for CvFollowerUnit {
             self.fall = slew_step(s.follow.fall_ms);
         }
     }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
+    fn always(&self) -> bool {
+        self.s.follow.on && self.s.out != 0
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
         if !self.s.follow.on {
             return;
         }
@@ -141,7 +144,7 @@ impl Unit for CvFollowerUnit {
             for x in &mut self.buf[..n] {
                 *x = cv_io::volts_to_sample(*x);
             }
-            cv_io::send(s.out, &self.buf[..n]);
+            cv_io::send(ctx.io, s.out, &self.buf[..n]);
         }
         if let Some(slot) = board_slot(s.slot) {
             board_write(slot, 0, last.unwrap_or(0.0));

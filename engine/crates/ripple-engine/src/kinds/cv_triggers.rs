@@ -105,6 +105,9 @@ pub struct CvTriggers {
     /// Hits since it was made, each trigger (for the card's lights).
     hits: [u32; TRIGGERS],
     buf: [f32; 256],
+    /// The block's place on the interface's clock, and how far into it this stretch starts.
+    io: crate::external::Io,
+    at: usize,
 }
 
 impl Default for CvTriggers {
@@ -115,6 +118,8 @@ impl Default for CvTriggers {
             level: [0.0; TRIGGERS],
             hits: [0; TRIGGERS],
             buf: [0.0; 256],
+            io: crate::external::Io::NONE,
+            at: 0,
         }
     }
 }
@@ -171,6 +176,10 @@ impl Instrument for CvTriggers {
             }
         }
     }
+    fn block(&mut self, io: crate::external::Io) {
+        self.io = io;
+        self.at = 0;
+    }
     fn active(&self) -> bool {
         self.s.outs.iter().any(|&o| o != 0) || self.s.slot != 0.0
     }
@@ -192,7 +201,7 @@ impl Instrument for CvTriggers {
                 for x in &mut buf[..n] {
                     *x = cv_io::volts_to_sample(*x);
                 }
-                cv_io::send(ch, &buf[..n]);
+                cv_io::send(self.io.later(self.at + start), ch, &buf[..n]);
             }
         }
         if let Some(slot) = board_slot(self.s.slot) {
@@ -200,6 +209,7 @@ impl Instrument for CvTriggers {
                 board_write(slot, k, *h as f32);
             }
         }
+        self.at += left.len();
         false
     }
 }

@@ -15,6 +15,7 @@
 
 use crate::chain::KindInfo;
 use crate::instrument::InstrumentInfo;
+use crate::external::Io;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const KINDS: &[KindInfo] = &[];
@@ -22,10 +23,10 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
 /// Volts at a sample of 1.0 (see the module's note).
 pub const VOLTS_FULL_SCALE: f32 = 10.0;
-/// The highest output channel a device may name: the main pair and every Ext. Out pair.
-pub const OUT_CHANNELS: u8 = 2 + 2 * crate::EXT_PAIRS as u8;
-/// The highest input channel a device may name.
-pub const IN_CHANNELS: u8 = 32;
+/// The highest output and input channels a device may name (the interface's channels devices
+/// reach, [`crate::external::CHANNELS`]).
+pub const OUT_CHANNELS: u8 = crate::external::CHANNELS as u8;
+pub const IN_CHANNELS: u8 = crate::external::CHANNELS as u8;
 
 /// Volts as the sample that makes them, held to the converter's range.
 #[inline]
@@ -70,35 +71,27 @@ pub fn slew_step(ms: f32) -> f32 {
 
 // ---- The adapter: the one place the CV set meets the interface ----
 
-/// Writes the next `frames` of output `channel` (1-based; 0 writes nothing), in time order:
-/// a device calls it once per block (an instrument once per stretch). On the audio thread:
-/// it never allocates, locks or blocks.
+/// Adds the next `frames` of output `channel` (1-based; 0 writes nothing) on the block `io`
+/// names: a device calls it once per block (an instrument once per stretch, with `io` moved
+/// on to the stretch). On the audio thread: it never allocates, locks or blocks. Nothing goes
+/// out off an interface (the browser, renders). Through [`crate::external`] (W2's bus).
 #[inline]
-pub fn send(channel: u8, frames: &[f32]) {
+pub fn send(io: Io, channel: u8, frames: &[f32]) {
     if channel == 0 || frames.is_empty() {
         return;
     }
-    route::send(channel, frames);
+    io.write(channel as usize - 1, frames);
 }
 
-/// Reads this block's frames of input `channel` (1-based) into `out`; false (and silence)
-/// when the channel is not there (no interface, the browser, 0).
+/// Reads the block's frames of input `channel` (1-based) into `out`; false (and silence)
+/// when the channel is not there (no interface, the browser, 0, or not arrived yet).
 #[inline]
-pub fn receive(channel: u8, out: &mut [f32]) -> bool {
-    if channel == 0 || !route::receive(channel, out) {
+pub fn receive(io: Io, channel: u8, out: &mut [f32]) -> bool {
+    if channel == 0 || !io.read(channel as usize - 1, out) {
         out.fill(0.0);
         return false;
     }
     true
-}
-
-/// The routing behind [`send`] and [`receive`]. Until the native side carries a device's
-/// signal to the interface, nothing goes out and nothing comes in.
-mod route {
-    pub fn send(_channel: u8, _frames: &[f32]) {}
-    pub fn receive(_channel: u8, _out: &mut [f32]) -> bool {
-        false
-    }
 }
 
 // ---- The board: what the devices measured, for their cards ----
@@ -155,6 +148,7 @@ mod tests {
         assert_eq!(out_channel(0.0), 0);
         assert_eq!(out_channel(3.0), 3);
         assert_eq!(out_channel(99.0), OUT_CHANNELS);
+        assert!(!receive(Io::NONE, 1, &mut [1.0; 4]));
         assert_eq!(out_channel(f32::NAN), 0);
         assert_eq!(in_channel(-1.0), 0);
         assert_eq!(in_channel(5.0), 5);

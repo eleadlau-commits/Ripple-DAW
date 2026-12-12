@@ -205,11 +205,11 @@ impl CvUtilityUnit {
     }
 
     /// One block's outputs (volts) into its own buffers: A's result, then B alone.
-    pub fn render(&mut self, n: usize) -> (&[f32], &[f32]) {
+    pub fn render(&mut self, n: usize, io: crate::external::Io) -> (&[f32], &[f32]) {
         let s = self.s;
         let n = n.min(self.a.len());
-        cv_io::receive(s.in_a, &mut self.a[..n]);
-        cv_io::receive(s.in_b, &mut self.b[..n]);
+        cv_io::receive(io, s.in_a, &mut self.a[..n]);
+        cv_io::receive(io, s.in_b, &mut self.b[..n]);
         let [rise, fall] = self.steps;
         let [mut la, mut lb] = self.level;
         for (a, b) in self.a[..n].iter_mut().zip(&mut self.b[..n]) {
@@ -232,20 +232,26 @@ impl Unit for CvUtilityUnit {
             self.steps = [slew_step(s.rise_ms), slew_step(s.fall_ms)];
         }
     }
-    fn process(&mut self, l: &mut [f32], _r: &mut [f32], _ctx: &Ctx) {
+    fn always(&self) -> bool {
+        self.s.on && (self.s.out_a != 0 || self.s.out_b != 0 || self.s.in_a != 0 || self.s.in_b != 0)
+    }
+    fn live_only(&self) -> bool {
+        self.s.on && (self.s.in_a != 0 || self.s.in_b != 0)
+    }
+    fn process(&mut self, l: &mut [f32], _r: &mut [f32], ctx: &Ctx) {
         if !self.s.on {
             return;
         }
         let s = self.s;
         let n = l.len().min(self.a.len());
-        let (a, b) = self.render(n);
+        let (a, b) = self.render(n, ctx.io);
         let (last_a, last_b) = (a.last().copied(), b.last().copied());
         for (buf, ch) in [(&mut self.a, s.out_a), (&mut self.b, s.out_b)] {
             if ch != 0 {
                 for x in &mut buf[..n] {
                     *x = cv_io::volts_to_sample(*x);
                 }
-                cv_io::send(ch, &buf[..n]);
+                cv_io::send(ctx.io, ch, &buf[..n]);
             }
         }
         if let Some(slot) = board_slot(s.slot) {
@@ -303,13 +309,13 @@ mod tests {
             ..Default::default()
         };
         u.set(&s.to_floats());
-        let (a, b) = u.render(64);
+        let (a, b) = u.render(64, crate::external::Io::NONE);
         assert!(a.iter().all(|&x| x == 2.5));
         assert!(b.iter().all(|&x| x == -1.0));
         s.offset_a = 5.0;
         s.rise_ms = 10.0;
         u.set(&s.to_floats());
-        let (a, _) = u.render(480);
+        let (a, _) = u.render(480, crate::external::Io::NONE);
         // 480 frames is one time constant: 63% of the way.
         assert!((a[479] - (2.5 + 2.5 * 0.632)).abs() < 0.02, "{}", a[479]);
         assert!(a.windows(2).all(|w| w[1] >= w[0]));
