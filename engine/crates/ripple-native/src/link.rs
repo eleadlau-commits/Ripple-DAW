@@ -11,7 +11,7 @@
 //! on 224.76.78.75:20808); the measurement responder and initiator (ping/pong, median of the
 //! offsets); session election and merging (the older session wins); timelines by beat origin;
 //! start/stop by timestamp; founding a fresh session when the last peer goes. What it leaves
-//! out: IPv6 gateways, several interfaces and LinkAudio.
+//! out: IPv6 gateways and several interfaces. Link Audio is Ripple's own ([`audio`]).
 //!
 //! **Arrangement Sync** (Live 13's name; [`Arrangement`], [`Locator`]): with it on, where the
 //! arrangement is travels with the session too, so when one app starts or jumps to bar 5 the
@@ -990,6 +990,12 @@ struct Shared {
     peers: usize,
     error: Option<String>,
     events: Vec<Value>,
+    /// Link Audio: sending our master (as this name), the channel we play, and what the page
+    /// sees of it ([`audio`]).
+    audio_send: bool,
+    audio_name: String,
+    audio_from: Option<Id>,
+    audio_status: Value,
 }
 
 /// Link on its own thread, following the engine's transport ([`Status::playing`]).
@@ -1011,6 +1017,7 @@ impl Link {
             shared: Arc::new(Mutex::new(Shared {
                 bpm: 120.0,
                 quantum: 4.0,
+                audio_name: "Ripple Workspace".into(),
                 ..Default::default()
             })),
             stop: Arc::new(AtomicBool::new(false)),
@@ -1076,6 +1083,22 @@ impl Link {
         }
     }
 
+    /// Link Audio: send our master as `name` or not, and play `from`'s channel (a node id as
+    /// [`audio::id_text`] writes it; empty for none). Each is left as it is when missing.
+    pub fn set_audio(&mut self, send: Option<bool>, name: Option<&str>, from: Option<&str>) {
+        if let Ok(mut s) = self.shared.lock() {
+            if let Some(on) = send {
+                s.audio_send = on;
+            }
+            if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty()) {
+                s.audio_name = n.chars().take(40).collect();
+            }
+            if let Some(f) = from {
+                s.audio_from = audio::id_of(f);
+            }
+        }
+    }
+
     /// Frames to nudge the transport by since last asked ([`PhaseLock`]).
     pub fn take_nudge(&self) -> i64 {
         self.shared
@@ -1096,8 +1119,16 @@ impl Link {
         let s = self.shared.lock();
         match s {
             Ok(s) => {
+                let mut audio = s.audio_status.clone();
+                if !audio.is_object() {
+                    audio = json!({ "channels": [], "listeners": 0 });
+                }
+                audio["send"] = json!(s.audio_send);
+                audio["name"] = json!(s.audio_name);
+                audio["from"] = json!(s.audio_from.as_ref().map(audio::id_text));
                 json!({ "enabled": self.enabled(), "peers": s.peers, "bpm": s.bpm, "error": s.error,
-                    "quantum": s.quantum, "phase": s.phase, "offMs": s.off_ms, "arrange": s.arrange })
+                    "quantum": s.quantum, "phase": s.phase, "offMs": s.off_ms, "arrange": s.arrange,
+                    "audio": audio })
             }
             Err(_) => json!({ "enabled": self.enabled() }),
         }
@@ -1151,6 +1182,11 @@ fn run(
     let measure = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     measure.set_read_timeout(Some(Duration::from_millis(1)))?;
     let endpoint = SocketAddrV4::new(local_ip(), measure.local_addr()?.port());
+    // Link Audio's socket: announces go to the group from it, so peers know where to ask.
+    let aud = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    aud.set_multicast_loop_v4(true)?;
+    aud.set_multicast_ttl_v4(1)?;
+    aud.set_nonblocking(true)?;
 
     // The app's clock, which the audio callbacks stamp too (see the module's notes on phase).
     let now = || crate::audio::now_ns() as i64 / 1000 + 1_000_000;
@@ -1170,15 +1206,21 @@ fn run(
     let mut out = Vec::new();
     let mut buf = [0u8; MAX_MESSAGE];
     let group: SocketAddr = (GROUP, PORT).into();
+    let mut link_audio = LinkAudio::new(core.node);
     while !stop.load(Ordering::Relaxed) {
         if let Ok((n, from)) = measure.recv_from(&mut buf) {
             core.measurement(from, &buf[..n], now(), &mut out);
         }
         for s in [&listen, &talk] {
             while let Ok((n, from)) = s.recv_from(&mut buf) {
-                core.discovery(from, &buf[..n], now(), &mut out);
+                if buf[..n].starts_with(audio::MAGIC) {
+                    link_audio.heard(from, &buf[..n], &core, now());
+                } else {
+                    core.discovery(from, &buf[..n], now(), &mut out);
+                }
             }
         }
+        link_audio.step(&aud, group, &core, audio.as_deref(), &shared, now());
         if let Some(bpm) = shared.lock().ok().and_then(|mut s| s.tempo.take()) {
             core.set_tempo(bpm, now());
         }
@@ -1254,7 +1296,717 @@ fn run(
         }
     }
     let _ = talk.send_to(&core.bye(), group);
+    link_audio.stop(&aud, group, audio.as_deref());
     Ok(())
+}
+
+/// Link Audio on the Link thread: its socket's datagrams in, the master's tap out to the
+/// subscribers, the chosen channel into the receiving tap ([`audio`]).
+struct LinkAudio {
+    sender: audio::Sender,
+    receiver: audio::Receiver,
+    sends: Vec<audio::Send>,
+    play: Vec<f32>,
+    chunk: Vec<f32>,
+    packet: Vec<u8>,
+    was_wanted: bool,
+    last_status: i64,
+}
+
+/// The most the receiving tap holds before packets are dropped (100 ms of stereo): bounds how
+/// late the peer's channel plays when the two interfaces' clocks drift apart.
+const AUDIO_HELD: usize = 9_600;
+
+impl LinkAudio {
+    fn new(node: Id) -> Self {
+        Self {
+            sender: audio::Sender::new(node, "Ripple Workspace"),
+            receiver: audio::Receiver::new(node),
+            sends: Vec::new(),
+            play: Vec::with_capacity(audio::FRAMES * 2 * (audio::WAIT + 2)),
+            chunk: vec![0.0; 8192],
+            packet: vec![0u8; audio::MAX_PACKET],
+            was_wanted: false,
+            last_status: i64::MIN / 2,
+        }
+    }
+
+    /// A datagram with Link Audio's magic.
+    fn heard(&mut self, from: SocketAddr, d: &[u8], core: &Core, now: i64) {
+        if let Some(m) = audio::Msg::decode(d) {
+            self.sender.heard(from, &m, now);
+            self.receiver
+                .heard(from, m, core.ghost(now), now, &mut self.play);
+        }
+    }
+
+    fn step(
+        &mut self,
+        sock: &UdpSocket,
+        group: SocketAddr,
+        core: &Core,
+        taps: Option<&crate::audio::Shared>,
+        shared: &Mutex<Shared>,
+        now: i64,
+    ) {
+        while let Ok((n, from)) = sock.recv_from(&mut self.packet) {
+            let d = self.packet[..n].to_vec();
+            self.heard(from, &d, core, now);
+        }
+        let (send, name, from) = shared
+            .lock()
+            .map(|s| (s.audio_send, s.audio_name.clone(), s.audio_from))
+            .unwrap_or((false, String::new(), None));
+        if !send && self.sender.on {
+            self.sender.stop(&mut self.sends);
+        }
+        self.sender.on = send;
+        if !name.is_empty() && name != self.sender.name {
+            self.sender.name = name;
+        }
+        self.receiver.choose(from, &mut self.sends);
+        self.sender.tick(core.session, now, &mut self.sends);
+        self.receiver.tick(now, &mut self.sends);
+        if let Some(t) = taps {
+            // Out: the master, once someone listens.
+            let wanted = self.sender.wanted();
+            if wanted && !self.was_wanted {
+                t.link_send.clear();
+            }
+            self.was_wanted = wanted;
+            t.link_send.on.store(wanted, Ordering::Relaxed);
+            loop {
+                let n = t.link_send.read(&mut self.chunk);
+                if n == 0 {
+                    break;
+                }
+                let latency = crate::audio::ns_to_frames(t.out_latency_ns.load(Ordering::Relaxed));
+                let behind = t.link_send.len() / 2 + latency as usize;
+                self.sender
+                    .push(&self.chunk[..n], core.ghost(now), behind, &mut self.sends);
+            }
+            // In: the chosen channel, in order, at most AUDIO_HELD waiting.
+            t.link_recv
+                .on
+                .store(self.receiver.from.is_some(), Ordering::Relaxed);
+            if !self.play.is_empty() {
+                if t.link_recv.len() + self.play.len() <= AUDIO_HELD {
+                    t.link_recv.write(self.play.iter().copied());
+                } else {
+                    self.receiver.lost += (self.play.len() / (audio::FRAMES * 2)) as u64;
+                }
+                self.play.clear();
+            }
+        } else {
+            self.play.clear();
+        }
+        for o in self.sends.drain(..) {
+            let _ = match o {
+                audio::Send::Group(d) => sock.send_to(&d, group),
+                audio::Send::To(to, d) => sock.send_to(&d, to),
+            };
+        }
+        if now - self.last_status >= 250_000 {
+            self.last_status = now;
+            let channels: Vec<Value> = self
+                .receiver
+                .channels()
+                .map(|c| {
+                    json!({ "id": audio::id_text(&c.node), "name": c.name,
+                        "inSession": c.session == core.session })
+                })
+                .collect();
+            let held_ms = taps.map_or(0.0, |t| t.link_recv.len() as f64 / 96.0);
+            if let Ok(mut s) = shared.lock() {
+                s.audio_status = json!({
+                    "channels": channels,
+                    "listeners": self.sender.subscribers(),
+                    "lost": self.receiver.lost,
+                    "lateMs": self.receiver.late as f64 / 1000.0 + held_ms,
+                    "channel": taps.map(|t| crate::audio::link_audio_channel(
+                        t.in_channels.load(Ordering::Relaxed) as usize)),
+                });
+            }
+        }
+    }
+
+    fn stop(&mut self, sock: &UdpSocket, group: SocketAddr, taps: Option<&crate::audio::Shared>) {
+        self.sender.stop(&mut self.sends);
+        self.receiver.choose(None, &mut self.sends);
+        for o in self.sends.drain(..) {
+            let _ = match o {
+                audio::Send::Group(d) => sock.send_to(&d, group),
+                audio::Send::To(to, d) => sock.send_to(&d, to),
+            };
+        }
+        if let Some(t) = taps {
+            t.link_send.on.store(false, Ordering::Relaxed);
+            t.link_recv.on.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// **Link Audio**: a channel of audio shared between the apps in the session, as Live 12.3's
+/// Link Audio does. Ableton's own wire format for it ships only in their GPL Link library, so
+/// this is Ripple's own (`_rlau_v1` datagrams) and, like Arrangement Sync, works between copies
+/// of Ripple Workspace. Each app may send its master as a named channel; announcing it on the
+/// Link group (other Link apps skip datagrams without their magic) and streaming it to the
+/// peers that subscribe. Audio packets carry 128 stereo frames, a sequence number and the
+/// session's ghost time of their first frame, so a receiver knows which beat it is hearing and
+/// how late. A receiver plays one peer's channel as two more input channels
+/// ([`crate::audio::link_audio_channel`]), which a track records or monitors as Audio From
+/// "Link Audio". The state here is driven with explicit times, so the tests run two peers
+/// without a network (`tests/sim_link_audio.rs` runs them over loopback sockets).
+pub mod audio {
+    use super::Id;
+    use std::collections::{BTreeMap, HashMap};
+    use std::net::SocketAddr;
+
+    pub const MAGIC: &[u8; 8] = b"_rlau_v1";
+    const ANNOUNCE: u8 = 1;
+    const SUBSCRIBE: u8 = 2;
+    const AUDIO: u8 = 3;
+    const BYE: u8 = 4;
+    /// Stereo frames a packet (1024 bytes of samples: one datagram under any Ethernet MTU).
+    pub const FRAMES: usize = 128;
+    /// The longest datagram.
+    pub const MAX_PACKET: usize = 64 + FRAMES * 2 * 4;
+    /// Microseconds: announcing, renewing a subscription, and forgetting a quiet one.
+    pub const ANNOUNCE_EVERY: i64 = 1_000_000;
+    pub const RENEW_EVERY: i64 = 1_000_000;
+    pub const FORGET_AFTER: i64 = 3_500_000;
+    /// Packets a gap is waited on before it is played as silence (about 21 ms).
+    pub const WAIT: usize = 8;
+
+    fn micros_of(frames: usize) -> i64 {
+        (frames as i64 * 1_000_000) / ripple_engine::SAMPLE_RATE as i64
+    }
+
+    /// One datagram.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Msg {
+        /// A channel on offer: its sender's session and name.
+        Announce { node: Id, session: Id, name: String },
+        /// Send me your channel (to the address this came from), for a while.
+        Subscribe { node: Id },
+        /// Frames (stereo, interleaved) from the ghost time `ghost` on.
+        Audio {
+            node: Id,
+            seq: u32,
+            ghost: i64,
+            samples: Vec<f32>,
+        },
+        /// The channel ends, or the subscriber stops listening.
+        Bye { node: Id },
+    }
+
+    impl Msg {
+        pub fn encode(&self) -> Vec<u8> {
+            let mut v = Vec::with_capacity(MAX_PACKET);
+            v.extend_from_slice(MAGIC);
+            let (kind, node) = match self {
+                Msg::Announce { node, .. } => (ANNOUNCE, node),
+                Msg::Subscribe { node } => (SUBSCRIBE, node),
+                Msg::Audio { node, .. } => (AUDIO, node),
+                Msg::Bye { node } => (BYE, node),
+            };
+            v.push(kind);
+            v.extend_from_slice(node);
+            match self {
+                Msg::Announce { session, name, .. } => {
+                    v.extend_from_slice(session);
+                    let name = name.as_bytes();
+                    let n = name.len().min(63);
+                    // Cut on a character boundary.
+                    let n = (0..=n)
+                        .rev()
+                        .find(|&i| std::str::from_utf8(&name[..i]).is_ok())
+                        .unwrap_or(0);
+                    v.push(n as u8);
+                    v.extend_from_slice(&name[..n]);
+                }
+                Msg::Audio {
+                    seq,
+                    ghost,
+                    samples,
+                    ..
+                } => {
+                    v.extend_from_slice(&seq.to_be_bytes());
+                    v.extend_from_slice(&ghost.to_be_bytes());
+                    let frames = (samples.len() / 2).min(FRAMES);
+                    v.extend_from_slice(&(frames as u16).to_be_bytes());
+                    for x in &samples[..frames * 2] {
+                        v.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                Msg::Subscribe { .. } | Msg::Bye { .. } => {}
+            }
+            v
+        }
+
+        pub fn decode(d: &[u8]) -> Option<Msg> {
+            if d.len() < 17 || &d[..8] != MAGIC {
+                return None;
+            }
+            let node: Id = d[9..17].try_into().ok()?;
+            let rest = &d[17..];
+            Some(match d[8] {
+                ANNOUNCE => {
+                    let session: Id = rest.get(..8)?.try_into().ok()?;
+                    let n = *rest.get(8)? as usize;
+                    let name = std::str::from_utf8(rest.get(9..9 + n)?).ok()?.to_string();
+                    Msg::Announce {
+                        node,
+                        session,
+                        name,
+                    }
+                }
+                SUBSCRIBE => Msg::Subscribe { node },
+                AUDIO => {
+                    let seq = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?);
+                    let ghost = i64::from_be_bytes(rest.get(4..12)?.try_into().ok()?);
+                    let frames = u16::from_be_bytes(rest.get(12..14)?.try_into().ok()?) as usize;
+                    if frames > FRAMES {
+                        return None;
+                    }
+                    let bytes = rest.get(14..14 + frames * 8)?;
+                    let samples = bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
+                        .map(|x| if x.is_finite() { x } else { 0.0 })
+                        .collect();
+                    Msg::Audio {
+                        node,
+                        seq,
+                        ghost,
+                        samples,
+                    }
+                }
+                BYE => Msg::Bye { node },
+                _ => return None,
+            })
+        }
+    }
+
+    /// Where a datagram goes: the Link group, or one peer's Link Audio socket.
+    #[derive(Debug, PartialEq)]
+    pub enum Send {
+        Group(Vec<u8>),
+        To(SocketAddr, Vec<u8>),
+    }
+
+    /// Our channel going out: announced while on, streamed to whoever subscribed.
+    pub struct Sender {
+        pub node: Id,
+        pub name: String,
+        pub on: bool,
+        subscribers: HashMap<SocketAddr, i64>,
+        held: Vec<f32>,
+        seq: u32,
+        /// The ghost time of the next frame to go out (None until the first).
+        next_ghost: Option<i64>,
+        last_announce: i64,
+    }
+
+    impl Sender {
+        pub fn new(node: Id, name: &str) -> Self {
+            Self {
+                node,
+                name: name.to_string(),
+                on: false,
+                subscribers: HashMap::new(),
+                held: Vec::with_capacity(FRAMES * 4),
+                seq: 0,
+                next_ghost: None,
+                last_announce: i64::MIN / 2,
+            }
+        }
+
+        /// Whether anyone listens (the audio callback fills the tap only then).
+        pub fn wanted(&self) -> bool {
+            self.on && !self.subscribers.is_empty()
+        }
+
+        pub fn subscribers(&self) -> usize {
+            self.subscribers.len()
+        }
+
+        /// A peer's request (or its Bye).
+        pub fn heard(&mut self, from: SocketAddr, m: &Msg, now: i64) {
+            match m {
+                Msg::Subscribe { .. } if self.on => {
+                    self.subscribers.insert(from, now + FORGET_AFTER);
+                }
+                Msg::Bye { .. } => {
+                    self.subscribers.remove(&from);
+                }
+                _ => {}
+            }
+        }
+
+        /// The master's frames (stereo, interleaved), the last of them `behind` frames before
+        /// `ghost_now` (the output's latency, and what is still in the tap): packets to send.
+        pub fn push(&mut self, xs: &[f32], ghost_now: i64, behind: usize, out: &mut Vec<Send>) {
+            if !self.wanted() {
+                self.held.clear();
+                self.next_ghost = None;
+                return;
+            }
+            // Where these frames were in ghost time; re-anchored if the stream drifted past
+            // 5 ms (a gap, or the two clocks' difference built up).
+            self.held.extend_from_slice(&xs[..xs.len() & !1]);
+            let start = ghost_now - micros_of(behind + self.held.len() / 2);
+            match self.next_ghost {
+                Some(g) if (g - start).abs() <= 5_000 => {}
+                _ => self.next_ghost = Some(start),
+            }
+            let mut at = 0;
+            while self.held.len() - at >= FRAMES * 2 {
+                let ghost = self.next_ghost.unwrap_or(start);
+                let m = Msg::Audio {
+                    node: self.node,
+                    seq: self.seq,
+                    ghost,
+                    samples: self.held[at..at + FRAMES * 2].to_vec(),
+                };
+                let d = m.encode();
+                for &to in self.subscribers.keys() {
+                    out.push(Send::To(to, d.clone()));
+                }
+                self.seq = self.seq.wrapping_add(1);
+                self.next_ghost = Some(ghost + micros_of(FRAMES));
+                at += FRAMES * 2;
+            }
+            self.held.drain(..at);
+        }
+
+        /// Announces the channel now and then, and forgets quiet subscribers.
+        pub fn tick(&mut self, session: Id, now: i64, out: &mut Vec<Send>) {
+            self.subscribers.retain(|_, until| *until > now);
+            if self.on && now - self.last_announce >= ANNOUNCE_EVERY {
+                self.last_announce = now;
+                out.push(Send::Group(
+                    Msg::Announce {
+                        node: self.node,
+                        session,
+                        name: self.name.clone(),
+                    }
+                    .encode(),
+                ));
+            }
+        }
+
+        /// Off: a Bye to the group and to each subscriber.
+        pub fn stop(&mut self, out: &mut Vec<Send>) {
+            if !self.on {
+                return;
+            }
+            self.on = false;
+            let bye = Msg::Bye { node: self.node }.encode();
+            for &to in self.subscribers.keys() {
+                out.push(Send::To(to, bye.clone()));
+            }
+            out.push(Send::Group(bye));
+            self.subscribers.clear();
+            self.held.clear();
+            self.next_ghost = None;
+        }
+    }
+
+    /// A channel on offer, as heard.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Channel {
+        pub node: Id,
+        pub name: String,
+        pub session: Id,
+        /// The sender's Link Audio socket.
+        pub at: SocketAddr,
+        until: i64,
+    }
+
+    /// The channels on offer, and the one we play: subscribed to, its packets put back in
+    /// order, a lost one played as silence once later ones have waited [`WAIT`] packets.
+    pub struct Receiver {
+        pub node: Id,
+        channels: BTreeMap<Id, Channel>,
+        /// The channel we play.
+        pub from: Option<Id>,
+        last_renew: i64,
+        waiting: BTreeMap<u32, (i64, Vec<f32>)>,
+        next: Option<u32>,
+        /// Packets played as silence, and how late the last one played was (µs of ghost time
+        /// from its first frame to its arrival).
+        pub lost: u64,
+        pub late: i64,
+    }
+
+    impl Receiver {
+        pub fn new(node: Id) -> Self {
+            Self {
+                node,
+                channels: BTreeMap::new(),
+                from: None,
+                last_renew: i64::MIN / 2,
+                waiting: BTreeMap::new(),
+                next: None,
+                lost: 0,
+                late: 0,
+            }
+        }
+
+        pub fn channels(&self) -> impl Iterator<Item = &Channel> {
+            self.channels.values()
+        }
+
+        /// Play `node`'s channel (None: none); a Bye to the one before.
+        pub fn choose(&mut self, node: Option<Id>, out: &mut Vec<Send>) {
+            if node == self.from {
+                return;
+            }
+            if let Some(c) = self.from.and_then(|n| self.channels.get(&n)) {
+                out.push(Send::To(c.at, Msg::Bye { node: self.node }.encode()));
+            }
+            self.from = node;
+            self.waiting.clear();
+            self.next = None;
+            self.last_renew = i64::MIN / 2;
+        }
+
+        /// A datagram from `from` (`audio_at` is where its sender's Link Audio socket is for
+        /// an announce, which comes over the group from another socket); frames to play, in
+        /// order, appended to `play`.
+        pub fn heard(
+            &mut self,
+            from: SocketAddr,
+            m: Msg,
+            ghost_now: i64,
+            now: i64,
+            play: &mut Vec<f32>,
+        ) {
+            match m {
+                Msg::Announce {
+                    node,
+                    session,
+                    name,
+                } if node != self.node => {
+                    self.channels.insert(
+                        node,
+                        Channel {
+                            node,
+                            name,
+                            session,
+                            at: from,
+                            until: now + FORGET_AFTER,
+                        },
+                    );
+                }
+                Msg::Bye { node } if self.channels.get(&node).is_some_and(|c| c.at == from) => {
+                    self.channels.remove(&node);
+                }
+                Msg::Audio {
+                    node,
+                    seq,
+                    ghost,
+                    samples,
+                } if Some(node) == self.from => {
+                    let next = *self.next.get_or_insert(seq);
+                    // Behind what was played already (late, or repeated): dropped.
+                    if seq.wrapping_sub(next) >= u32::MAX / 2 {
+                        return;
+                    }
+                    self.waiting.insert(seq, (ghost, samples));
+                    self.release(ghost_now, play);
+                }
+                _ => {}
+            }
+        }
+
+        fn release(&mut self, ghost_now: i64, play: &mut Vec<f32>) {
+            while let Some(next) = self.next {
+                if let Some((ghost, s)) = self.waiting.remove(&next) {
+                    self.late = ghost_now - ghost;
+                    play.extend_from_slice(&s);
+                } else if self.waiting.len() >= WAIT {
+                    self.lost += 1;
+                    play.extend(std::iter::repeat_n(0.0, FRAMES * 2));
+                } else {
+                    return;
+                }
+                self.next = Some(next.wrapping_add(1));
+            }
+        }
+
+        /// Renews the subscription now and then, and forgets channels gone quiet.
+        pub fn tick(&mut self, now: i64, out: &mut Vec<Send>) {
+            self.channels.retain(|_, c| c.until > now);
+            if let Some(c) = self.from.and_then(|n| self.channels.get(&n)) {
+                if now - self.last_renew >= RENEW_EVERY {
+                    self.last_renew = now;
+                    out.push(Send::To(c.at, Msg::Subscribe { node: self.node }.encode()));
+                }
+            }
+        }
+    }
+
+    /// The node id as the page names it (hex).
+    pub fn id_text(id: &Id) -> String {
+        id.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn id_of(text: &str) -> Option<Id> {
+        if text.len() != 16 {
+            return None;
+        }
+        let mut id = [0u8; 8];
+        for (i, b) in id.iter_mut().enumerate() {
+            *b = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+        }
+        Some(id)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn addr(p: u16) -> SocketAddr {
+            SocketAddr::from(([127, 0, 0, 1], p))
+        }
+
+        #[test]
+        fn messages_round_trip_and_others_are_skipped() {
+            let a = [1u8; 8];
+            for m in [
+                Msg::Announce {
+                    node: a,
+                    session: [2; 8],
+                    name: "Ripple — main".into(),
+                },
+                Msg::Subscribe { node: a },
+                Msg::Bye { node: a },
+                Msg::Audio {
+                    node: a,
+                    seq: 7,
+                    ghost: -12_345,
+                    samples: (0..FRAMES * 2).map(|i| i as f32 * 0.01).collect(),
+                },
+            ] {
+                let d = m.encode();
+                assert!(d.len() <= MAX_PACKET);
+                assert_eq!(Msg::decode(&d), Some(m));
+            }
+            // A Link discovery datagram, or a cut one, is not ours.
+            assert_eq!(Msg::decode(b"_asdp_v\x01\x01\x05\x00\x00abcdefgh"), None);
+            let d = Msg::Audio {
+                node: a,
+                seq: 1,
+                ghost: 0,
+                samples: vec![0.5; 8],
+            }
+            .encode();
+            assert_eq!(Msg::decode(&d[..d.len() - 1]), None);
+            assert_eq!(
+                id_of(&id_text(&[0xab, 1, 2, 3, 4, 5, 6, 0xff])),
+                Some([0xab, 1, 2, 3, 4, 5, 6, 0xff])
+            );
+        }
+
+        #[test]
+        fn a_sender_streams_only_to_subscribers_with_ghost_stamps_a_packet_apart() {
+            let mut s = Sender::new([1; 8], "A");
+            let mut out = Vec::new();
+            s.push(&[0.1; 512], 1_000_000, 0, &mut out);
+            assert!(out.is_empty(), "nobody asked");
+            s.on = true;
+            s.tick([9; 8], 0, &mut out);
+            assert!(matches!(out.pop(), Some(Send::Group(_))));
+            s.heard(addr(5000), &Msg::Subscribe { node: [2; 8] }, 0);
+            assert!(s.wanted());
+            // 300 frames: two packets, 44 frames held for the next.
+            let xs: Vec<f32> = (0..600).map(|i| i as f32).collect();
+            s.push(&xs, 1_000_000, 0, &mut out);
+            assert_eq!(out.len(), 2);
+            let ghosts: Vec<i64> = out
+                .iter()
+                .map(|o| match o {
+                    Send::To(to, d) => {
+                        assert_eq!(*to, addr(5000));
+                        match Msg::decode(d) {
+                            Some(Msg::Audio { ghost, samples, .. }) => {
+                                assert_eq!(samples.len(), FRAMES * 2);
+                                ghost
+                            }
+                            m => panic!("{m:?}"),
+                        }
+                    }
+                    o => panic!("{o:?}"),
+                })
+                .collect();
+            assert_eq!(ghosts[0], 1_000_000 - 6_250);
+            assert_eq!(ghosts[1] - ghosts[0], 2_666);
+            // The subscription lapses unless renewed.
+            s.tick([9; 8], FORGET_AFTER + 1, &mut out);
+            assert!(!s.wanted());
+        }
+
+        #[test]
+        fn a_receiver_puts_packets_in_order_and_plays_a_lost_one_as_silence() {
+            let mut r = Receiver::new([2; 8]);
+            let a = [1u8; 8];
+            let mut play = Vec::new();
+            r.heard(
+                addr(6000),
+                Msg::Announce {
+                    node: a,
+                    session: [9; 8],
+                    name: "A".into(),
+                },
+                0,
+                0,
+                &mut play,
+            );
+            assert_eq!(r.channels().count(), 1);
+            let mut out = Vec::new();
+            r.choose(Some(a), &mut out);
+            r.tick(0, &mut out);
+            assert_eq!(
+                out,
+                vec![Send::To(
+                    addr(6000),
+                    Msg::Subscribe { node: [2; 8] }.encode()
+                )]
+            );
+            let packet = |seq: u32| Msg::Audio {
+                node: a,
+                seq,
+                ghost: seq as i64 * 2_666,
+                samples: vec![seq as f32 + 1.0; FRAMES * 2],
+            };
+            // 0, then 2 before 1, then 4..: 3 never comes.
+            for seq in [0, 2, 1, 4, 5, 6, 7, 8, 9, 10, 11] {
+                r.heard(addr(6000), packet(seq), 40_000, 0, &mut play);
+            }
+            let firsts: Vec<f32> = play.chunks(FRAMES * 2).map(|c| c[0]).collect();
+            assert_eq!(
+                firsts,
+                vec![1.0, 2.0, 3.0, 0.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+            );
+            assert_eq!(r.lost, 1);
+            assert_eq!(r.late, 40_000 - 11 * 2_666);
+            // A late 3 is dropped; another peer's audio is not played.
+            r.heard(addr(6000), packet(3), 0, 0, &mut play);
+            let mut other = packet(12);
+            if let Msg::Audio { node, .. } = &mut other {
+                *node = [7; 8];
+            }
+            r.heard(addr(6001), other, 0, 0, &mut play);
+            assert_eq!(play.len(), 12 * FRAMES * 2);
+            // A Bye from the channel's sender forgets it; quiet channels are forgotten too.
+            r.heard(addr(6000), Msg::Bye { node: a }, 0, 0, &mut play);
+            assert_eq!(r.channels().count(), 0);
+        }
+    }
 }
 
 #[cfg(test)]
