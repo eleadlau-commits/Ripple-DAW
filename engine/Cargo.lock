@@ -2200,6 +2200,7 @@ dependencies = [
  "midir",
  "ripple-engine",
  "ripple-native",
+ "ripple-pd",
  "ripple-vst3",
  "rtrb",
  "serde",

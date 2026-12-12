@@ -558,6 +558,14 @@ test('VST3 plug-ins sit in a track\'s slots and keep their settings', () => {
   L.setPluginState(w, room.id, 0, 1, 'AAEC');
   t = L.tracksOf(w, room.id)[0];
   assert.equal(t.plugins[1].state, 'AAEC');
+  // Its own opt-out of the sandbox: kept with its settings, absent (sandboxed) by default.
+  assert.equal(t.plugins[1].inApp, undefined);
+  L.setPlugin(w, room.id, 0, 1, { ...t.plugins[1], inApp: true });
+  t = L.tracksOf(w, room.id)[0];
+  assert.equal(t.plugins[1].inApp, true);
+  assert.equal(t.plugins[1].state, 'AAEC', 'its settings stay');
+  L.setPlugin(w, room.id, 0, 1, { ...t.plugins[1], inApp: false });
+  assert.equal(L.tracksOf(w, room.id)[0].plugins[1].inApp, undefined, 'back in a sandbox');
   L.setPlugin(w, room.id, 0, 1, { ...verb, name: 'Other' }); // replaces what was there
   assert.equal(L.tracksOf(w, room.id)[0].plugins.length, 2);
   L.setPlugin(w, room.id, 0, 1, null);

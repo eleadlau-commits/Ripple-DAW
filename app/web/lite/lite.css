@@ -247,7 +247,12 @@ button.dev-btn { padding: 3px 9px; border-radius: 6px; font-size: 11px; }
 .plug-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
 .plug-name.error { color: #ff7a7a; }
 .plug-slot.crashed .plug-name { color: #ff7a7a; text-decoration: line-through; opacity: 0.8; }
-button.plug-crashed { font-size: 11px; padding: 1px 6px; color: #ffb3b3; border-color: #ff7a7a; background: color-mix(in srgb, #ff4d4d 18%, transparent); }
+button.plug-restart { font-size: 11px; padding: 1px 6px; color: #ffb3b3; border-color: #ff7a7a; background: color-mix(in srgb, #ff4d4d 18%, transparent); }
+/* A crashed plug-in's or patch's card: what happened, and Restart. */
+.plug-crash, .pd-crash { display: flex; align-items: center; gap: 8px; margin: 2px 0 4px; padding: 4px 8px; border: 1px solid #ff7a7a; border-radius: 6px; font-size: 11px; color: #ffd0d0; background: color-mix(in srgb, #ff4d4d 12%, transparent); }
+.plug-crash span, .pd-crash span { flex: 1; }
+button.plug-inapp { font-size: 10px; padding: 1px 5px; opacity: 0.55; }
+button.plug-inapp.on { opacity: 1; border-color: #ffb066; color: #ffd2a6; }
 button.plug-edit { font-size: 11px; padding: 1px 6px; }
 .plug-ara { font-size: 10px; font-weight: 600; letter-spacing: 0.04em; padding: 0 5px; border-radius: 3px; color: #9aa3b2; border: 1px solid #4a5160; }
 .plug-ara.plays { color: #ffd38a; border-color: #c99a45; background: color-mix(in srgb, #ffb84d 14%, transparent); }

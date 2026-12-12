@@ -134,6 +134,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         if (m.type === 'stop') playing = false;
         if (m.type === 'seek') position = m.frame;
         if (m.type === 'plugin') window.__crashed = []; // a plug-in loaded again runs again
+        if (m.type === 'sandbox') (window.__sandboxSaid ||= []).push(m.on);
+        if (m.type === 'pdrestart') window.__pdCrashed = (window.__pdCrashed || []).filter((h) => h !== m.hash);
         if (m.type === 'cpuwatch') window.__cpuWatch = m.lane; // the lane whose devices' loads come back
         // A seek, or a tempo change that moves the playhead: statuses from before are skipped.
         if (m.seq != null) window.__seq = m.seq;
@@ -145,6 +147,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
+          pdisolate: { type: 'pdisolate', on: m.on, failed: [] },
+          pdrestart: { type: 'pdrestart', hash: m.hash, restarted: 1 },
           buffer: m.type === 'buffer' ? { type: 'buffer', frames: (buffer = m.frames), error: null } : null,
           render: { type: 'render', frames: m.frames },
           // Edit in Pd: the app opens the patch from the song's Patches folder.
@@ -171,7 +175,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], pdCrashed: window.__pdCrashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -255,23 +259,39 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.evaluate(() => ripple.song.keepPluginStates());
     assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).state), 'AQID', 'bytes 1 2 3');
 
-    // Plug-in sandboxes (crash isolation): turning them on tells the engine and loads every
-    // plug-in again with its settings; a crash the status reports shows "crashed: reload" on
-    // the slot, and the button loads it again with its last state.
-    await page.evaluate(() => { localStorage.removeItem('ripple-lite:sandbox'); window.__sent.length = 0; });
-    await page.evaluate(() => ripple.commands.run('plugin-sandbox'));
-    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sandbox' && m.on === true));
-    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.track === 0 && m.slot === 1 && m.path === 'C:/x/Verb.vst3' && m.state?.join() === '1,2,3'));
-    assert.equal(await page.evaluate(() => localStorage.getItem('ripple-lite:sandbox')), '1', 'kept on this computer');
-    await page.evaluate(() => { window.__sent.length = 0; window.__crashed = [[0, 1]]; });
-    await page.waitForSelector('#devices .plug-slot.crashed[data-slot="1"] .plug-crashed >> text=crashed: reload');
+    // Plug-in sandboxes (crash isolation): on by default, so the app says so at the start;
+    // turning them off tells the engine and loads every plug-in again with its settings. A crash
+    // the status reports shows a card with Restart under the slot, which loads it again with
+    // its last state. A plug-in's own "In app" opt-out is one undo step and reloads it so.
+    assert.equal(await page.evaluate(() => window.__sandboxSaid?.[0]), true, 'sandboxes on at the start');
+    await page.evaluate(() => { localStorage.removeItem('ripple-lite:sandbox'); window.__sent.length = 0; window.__crashed = [[0, 1]]; });
+    await page.waitForSelector('#devices .plug-slot.crashed[data-slot="1"]');
+    await page.waitForSelector('#devices .plug-crash[data-slot="1"] .plug-restart >> text=Restart');
+    assert.match(await page.locator('#devices .plug-crash[data-slot="1"]').innerText(), /crashed\. It is bypassed; the song plays on\./);
     assert.ok(await page.evaluate(() => ripple.song.pluginCrashed.has('0:1')));
-    await page.click('#devices .plug-slot[data-slot="1"] .plug-crashed');
+    await page.click('#devices .plug-crash[data-slot="1"] .plug-restart');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'state' && m.slot === 1));
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3' && m.state?.join() === '1,2,3'));
-    await page.waitForFunction(() => !document.querySelector('#devices .plug-slot.crashed'));
+    await page.waitForFunction(() => !document.querySelector('#devices .plug-slot.crashed, #devices .plug-crash'));
+    // In app: the song keeps it, the engine is told, undo takes it back.
+    const inAppMark = await page.evaluate(() => ripple.song.undos.length);
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.click('#devices .plug-slot[data-slot="1"] .plug-inapp');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3' && m.inApp === true));
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).inApp), true, 'kept in the song');
+    await page.waitForSelector('#devices .plug-slot[data-slot="1"] .plug-inapp.on');
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, inAppMark);
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3' && !m.inApp));
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).inApp), undefined, 'undone');
+    // Off, then on again (the default), each loading the plug-ins again.
+    await page.evaluate(() => { window.__sent.length = 0; });
     await page.evaluate(() => ripple.commands.run('plugin-sandbox'));
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sandbox' && m.on === false));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.track === 0 && m.slot === 1 && m.path === 'C:/x/Verb.vst3' && m.state?.join() === '1,2,3'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('ripple-lite:sandbox')), '0', 'kept on this computer');
+    await page.evaluate(() => ripple.commands.run('plugin-sandbox'));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sandbox' && m.on === true));
     await page.keyboard.press('Control+Z');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && !m.path), null, { timeout: 5000 });
 
@@ -860,6 +880,25 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.ok(await page.evaluate(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text.includes('param-mix')), 'the edit is in the song');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pdpatch' && m.text.includes('param-mix')), null, { timeout: 5000 });
     await page.waitForSelector('#devices .device.pdpatch .param >> text=mix');
+    // Isolate patches: the engine is told and the choice is kept on this computer. A patch
+    // whose process crashed shows a card with Restart, which asks the engine to restart it.
+    await page.evaluate(() => { window.__sent.length = 0; localStorage.removeItem('ripple-lite:pdisolate'); });
+    await page.evaluate(() => ripple.commands.run('pd-isolate'));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pdisolate' && m.on === true));
+    assert.equal(await page.evaluate(() => localStorage.getItem('ripple-lite:pdisolate')), '1');
+    const pdHex = await page.evaluate(async () => {
+      const P = await import('/core/devices/pd-patch.js');
+      const text = ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text;
+      return P.pdHash(text).toString(16).padStart(16, '0');
+    });
+    await page.evaluate((h) => { window.__pdCrashed = [h]; }, pdHex);
+    await page.waitForSelector('#devices .device.pdpatch .pd-crash .pd-restart >> text=Restart', { timeout: 5000 });
+    assert.match(await page.locator('#devices .device.pdpatch .pd-crash').innerText(), /crashed\. It is bypassed; the song plays on\./);
+    await page.click('#devices .device.pdpatch .pd-restart');
+    await page.waitForFunction((h) => window.__sent.some((m) => m.type === 'pdrestart' && m.hash === h), pdHex);
+    await page.waitForFunction(() => !document.querySelector('#devices .pd-crash'), null, { timeout: 5000 });
+    await page.evaluate(() => ripple.commands.run('pd-isolate'));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pdisolate' && m.on === false));
     await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, pdMark);
     await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
 

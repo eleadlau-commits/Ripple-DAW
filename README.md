@@ -70,13 +70,18 @@ the browser the same pool runs on Web Workers when the page is cross-origin isol
 service worker, `app/web/coi-sw.js`, adds the headers GitHub Pages can't; the engine is then the
 threads build, `ripple_wasm_threads.wasm`, on shared memory); otherwise, or with `?nothreads`,
 the AudioWorklet stays on one thread. Pure Data lives on the AudioWorklet's thread alone, so
-while a song has a patch device the threads build plays on that thread too. **Plug-in sandboxes** (palette: *Run plug-ins in
-sandboxes*) run each plug-in in a process of its own: one that crashes goes silent with a
-**crashed: reload** button on its slot, and the song plays on; reload brings it back with its last
-settings. It is off by default: each block then crosses to the plug-in's process and back
-(a few microseconds when it is busy, tens of microseconds and on a loaded machine up to a
-millisecond or two to wake it), and sandboxed plug-ins show their knobs on the page, not their own
-windows.
+while a song has a patch device the threads build plays on that thread too. **Crash isolation.** Plug-ins run in sandboxes by default (palette: *Run plug-ins in
+sandboxes* turns it off): each VST3 plug-in in a process of its own. One that crashes is
+bypassed (an effect passes its sound on, an instrument is silent), a card under its slot says so
+with **Restart** (it comes back with its last settings), and the song plays on. A block crosses
+to the plug-in's process and back inside the block, so it adds no latency; one that doesn't
+answer in time (a hung plug-in) is bypassed for that block, and the callback never waits past
+its share. A plug-in's **In app** button runs it in the app instead (its own window opens there;
+sandboxed plug-ins show their knobs on the page), one undo step, kept in the song. ARA plug-ins
+always run in the app. **Isolate patches** (palette, off by default) does the same for Pure
+Data patches: each in a process of its own, moved there (and back) while it plays, at the same
+64-frame latency; a patch that crashes is bypassed with a card and **Restart**. The cost is
+measured by `cargo run --release -p ripple-native --example isolate_bench`.
 
 **Freeze** (Ctrl+Alt+Shift+F) renders a track's instrument and devices to a recording, kept with
 the song (and in the project's `Frozen` folder in the desktop app); the track then plays it with

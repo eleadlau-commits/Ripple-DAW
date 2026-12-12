@@ -13,8 +13,9 @@
 //!   ([`begin_callback`]) the deadline is the callback's own, shared by every sandboxed
 //!   plug-in in it (70% of the block's length from its start), so one stuck child, or several
 //!   slow ones in series, can't make the callback late; elsewhere it is the block's length plus
-//!   a millisecond. A block that times out is silence (the child's answer, if it comes later,
-//!   is dropped), and so is every block once the child is gone.
+//!   a millisecond. A block that times out is skipped (the child's answer, if it comes later,
+//!   is dropped), and so is every block once the child is gone. An effect is bypassed through
+//!   such a block (its input passes on, dry), an instrument is silent.
 //! - The child spins briefly after each block for the next (the next block comes within
 //!   milliseconds), then sleeps on the job number.
 //!
@@ -23,8 +24,8 @@
 //! side. The child's output closing is how the host hears a crash.
 //!
 //! Plug-in windows stay with plug-ins run in the app itself: a sandboxed plug-in shows its
-//! parameters as knobs only. Running in a sandbox is opt-in (see the README's note on the cost
-//! measured).
+//! parameters as knobs only. Plug-ins run in sandboxes by default (the desktop's setting, with
+//! a per-plug-in "run in the app"); see the README for the cost measured.
 
 use crate::{ClassInfo, Edit, Error, Gesture, Mode, Module, Param};
 use ripple_engine::{EventKind, NoteEvent, Plugin, Transport};
@@ -35,8 +36,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-mod shm;
-mod wake;
+/// Shared memory and the wake-up between two processes (also the desktop's isolated Pd
+/// patches').
+pub mod shm;
+pub mod wake;
 
 /// The most notes and parameter points one block carries across.
 pub const EVENTS: usize = 512;
@@ -80,6 +83,40 @@ pub fn wait_deadline(now: u64, own: u64, start: u64, period: u64) -> u64 {
         return mine;
     }
     mine.min(start + (period as f64 * CALLBACK_SHARE) as u64)
+}
+
+/// How long one more call to another process (an isolated Pd patch's tick) may wait, if it
+/// starts now (ns since [`epoch`]) and would take at most `own` ns on its own: inside a marked
+/// callback's share, no later than that share's end; between callbacks (rendering ahead on a
+/// worker), its own limit; and when no callback has been marked for 100 ms (nothing plays
+/// live: an export, a test), up to two seconds, as a sandboxed plug-in's export waits.
+pub fn call_deadline(own: u64) -> u64 {
+    let now = now_ns();
+    let (start, period) = (
+        CALLBACK_START.load(Ordering::Acquire),
+        CALLBACK_PERIOD.load(Ordering::Relaxed),
+    );
+    call_deadline_at(now, own, start, period)
+}
+
+/// [`call_deadline`] at `now` for a callback marked at `start`, `period` ns long.
+pub fn call_deadline_at(now: u64, own: u64, start: u64, period: u64) -> u64 {
+    const IDLE: u64 = 100_000_000;
+    const PATIENT: u64 = 2_000_000_000;
+    if start == 0 || period == 0 || now >= start.saturating_add(IDLE) {
+        return now.saturating_add(PATIENT);
+    }
+    let share = start + (period as f64 * CALLBACK_SHARE) as u64;
+    if now < share {
+        now.saturating_add(own).min(share)
+    } else {
+        now.saturating_add(own)
+    }
+}
+
+/// The clock [`call_deadline`] is on, in ns.
+pub fn clock_ns() -> u64 {
+    now_ns()
 }
 
 /// The shared header. Every field is an atomic: two processes read and write it.
@@ -281,13 +318,15 @@ fn host_exe() -> Result<Program, Error> {
 pub struct Sandboxed {
     shared: Arc<Shared>,
     crashed: Arc<AtomicBool>,
-    /// Blocks that got no answer in time (silence), for the status.
+    /// Blocks that got no answer in time (bypassed, or silent), for the status.
     late: Arc<AtomicU64>,
     job: u32,
     /// Rendering an export: it waits as long as the plug-in takes (up to two seconds a block).
     offline: bool,
     /// The machine has one core: the wait gives the child the core now and then.
     share_core: bool,
+    /// An instrument: silent through a block without an answer (an effect passes its input).
+    instrument: bool,
     /// Parameter points set before this block's `process`.
     points: [RawPoint; POINTS],
     npoints: usize,
@@ -295,9 +334,13 @@ pub struct Sandboxed {
 }
 
 impl Sandboxed {
-    fn silence(left: &mut [f32], right: &mut [f32]) {
-        left.fill(0.0);
-        right.fill(0.0);
+    /// A block without the plug-in's answer: an effect is bypassed (its input passes on, still
+    /// in `left` and `right`), an instrument is silent.
+    fn silence(&self, left: &mut [f32], right: &mut [f32]) {
+        if self.instrument {
+            left.fill(0.0);
+            right.fill(0.0);
+        }
     }
 }
 
@@ -314,13 +357,13 @@ impl Plugin for Sandboxed {
         let h = sh.head();
         if self.crashed.load(Ordering::Relaxed) || n > sh.max_block {
             self.npoints = 0;
-            return Self::silence(left, right);
+            return self.silence(left, right);
         }
         // The last block's answer never came: the child is still on it (or stuck).
         if h.done.load(Ordering::Acquire) != self.job {
             self.npoints = 0;
             self.late.fetch_add(1, Ordering::Relaxed);
-            return Self::silence(left, right);
+            return self.silence(left, right);
         }
         // SAFETY: the child doesn't touch the block between its answer and the next job.
         unsafe {
@@ -380,7 +423,7 @@ impl Plugin for Sandboxed {
             if spins.is_multiple_of(256) {
                 if now_ns() > deadline || self.crashed.load(Ordering::Relaxed) {
                     self.late.fetch_add(1, Ordering::Relaxed);
-                    return Self::silence(left, right);
+                    return self.silence(left, right);
                 }
                 // Let the child have the core if the two share one (a single-core machine:
                 // with more, the child runs on another core and a system call only costs).
@@ -450,7 +493,7 @@ impl SandboxControl {
         self.crashed.load(Ordering::Relaxed)
     }
 
-    /// Blocks the audio half filled with silence because no answer came in time.
+    /// Blocks the audio half bypassed (or left silent) because no answer came in time.
     pub fn late(&self) -> u64 {
         self.late.load(Ordering::Relaxed)
     }
@@ -686,6 +729,7 @@ pub fn spawn(
         job: 0,
         offline: mode == Mode::Offline,
         share_core: std::thread::available_parallelism().map_or(true, |n| n.get() < 2),
+        instrument: ctl.info.is_instrument(),
         points: [RawPoint::default(); POINTS],
         npoints: 0,
         release: false,
@@ -773,7 +817,9 @@ pub fn child_main(args: &[String]) -> ! {
 
     // The audio side: blocks as they come.
     let mut events: Vec<NoteEvent> = Vec::with_capacity(EVENTS);
-    let mut last = shared.head().job.load(Ordering::Acquire);
+    // The last job answered: the host's first comes after it, perhaps already (once the control
+    // thread has said hello, before this line runs), so it isn't missed.
+    let mut last = shared.head().done.load(Ordering::Acquire);
     loop {
         let h = shared.head();
         let job = wait_job(&shared, last);
@@ -919,7 +965,8 @@ fn control(ctl: crate::Vst3, shared: Arc<Shared>, say: impl Fn(&str)) {
     }
 }
 
-pub(crate) fn to_hex(b: &[u8]) -> String {
+/// Bytes as hex digits (the control lines carry states and patches so).
+pub fn to_hex(b: &[u8]) -> String {
     const D: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(2 * b.len());
     for &x in b {
@@ -929,7 +976,8 @@ pub(crate) fn to_hex(b: &[u8]) -> String {
     s
 }
 
-pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
+/// Hex digits as bytes; `None` if they aren't.
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }
@@ -969,6 +1017,27 @@ mod tests {
         assert_eq!(wait_deadline(30 * ms, own, 10 * ms, period), 30 * ms + own);
         // A short own limit still wins.
         assert_eq!(wait_deadline(10 * ms, 100, 10 * ms, period), 10 * ms + 100);
+    }
+
+    #[test]
+    fn a_call_waits_within_the_callback_its_own_time_between_and_long_offline() {
+        let ms = 1_000_000;
+        let period = 64 * 1_000_000_000 / 48_000; // 1.33 ms
+        let share = 10 * ms + (period as f64 * CALLBACK_SHARE) as u64;
+        // Inside the callback: no later than its share.
+        assert_eq!(call_deadline_at(10 * ms, 5 * ms, 10 * ms, period), share);
+        assert_eq!(
+            call_deadline_at(10 * ms, 100, 10 * ms, period),
+            10 * ms + 100
+        );
+        // After its share (a worker rendering ahead): its own limit.
+        assert_eq!(
+            call_deadline_at(share + 1, ms, 10 * ms, period),
+            share + 1 + ms
+        );
+        // Nothing marked lately, or ever: patient (an export).
+        assert_eq!(call_deadline_at(500 * ms, ms, 10 * ms, period), 2500 * ms);
+        assert_eq!(call_deadline_at(5 * ms, ms, 0, 0), 2005 * ms);
     }
 
     #[test]

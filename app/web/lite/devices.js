@@ -134,7 +134,7 @@ export function createDevices({ root, song, engine, change, ui }) {
       if (p) label.title = p.name;
       if (err) { label.classList.add('error'); label.title = err; }
       const crashed = p && song.pluginCrashed?.has(key);
-      if (crashed) { row.classList.add('crashed'); label.title = `${p.name} crashed in its sandbox; the rest played on`; }
+      if (crashed) { row.classList.add('crashed'); label.title = `${p.name} crashed and is bypassed; the song plays on`; }
       row.append(h('small', null, slot === -1 ? 'Inst' : String(slot + 1)), label);
       if (p && song.pluginAra?.has(key)) {
         const plays = ara?.slot === slot;
@@ -144,11 +144,29 @@ export function createDevices({ root, song, engine, change, ui }) {
           : `${p.name} speaks ARA, but ${t.plugins.find((x) => x.slot === ara?.slot)?.name || 'an earlier plug-in'} plays this track's clips`;
         row.append(badge);
       }
+      // Crashed: a card under the slot says so and offers Restart (its last settings).
+      let card = null;
       if (crashed) {
-        const re = h('button', 'dev-btn plug-crashed', 'crashed: reload');
+        card = h('div', 'plug-crash');
+        card.dataset.slot = slot;
+        card.append(h('span', null, `${p.name} crashed. It is bypassed; the song plays on.`));
+        const re = h('button', 'dev-btn plug-restart', 'Restart');
         re.title = `Load ${p.name} again, with its last settings`;
         re.onclick = (e) => { e.stopPropagation(); song.reloadPlugin(t.lane, slot); };
-        row.append(re);
+        card.append(re);
+      }
+      // Its own opt-out of the sandbox (ARA plug-ins always run in the app).
+      if (p && native && !song.pluginAra?.has(key)) {
+        const app = h('button', `dev-btn plug-inapp${p.inApp ? ' on' : ''}`, 'In app');
+        app.title = p.inApp
+          ? `${p.name} runs in the app: its own window opens, but a crash can close the app. Click to sandbox it`
+          : `${p.name} runs in a sandbox: a crash only bypasses it. Click to run it in the app (for its own window)`;
+        app.onclick = async (e) => {
+          e.stopPropagation();
+          await song.keepPluginStates?.();
+          change(p.inApp ? 'Sandbox plug-in' : 'Run plug-in in the app', (w, r) => L.setPlugin(w, r, t.lane, slot, { ...p, inApp: !p.inApp }));
+        };
+        row.append(app);
       }
       if (p) {
         label.onclick = (e) => { e.stopPropagation(); open = open === key ? null : key; render(); };
@@ -169,6 +187,7 @@ export function createDevices({ root, song, engine, change, ui }) {
         row.append(add);
       }
       list.append(row);
+      if (card) list.append(card);
       if (picking === key) list.append(picker(t, slot));
     }
     // Slots on the left, the open plug-in's parameters beside them.
