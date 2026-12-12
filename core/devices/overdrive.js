@@ -61,6 +61,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'overdrive',
+  about: 'A pedal-style distortion. A band pass picks the part of the sound that breaks up (Freq and Width), and Drive pushes it into a soft clipper. Tone opens or darkens it, and Dynamics brings back the rise and fall of what you played.',
   kind: {
     code: 68, name: 'Overdrive', role: 'audio', settings: (x) => overdriveOf(x),
     // OverdriveSettings::from_floats order.

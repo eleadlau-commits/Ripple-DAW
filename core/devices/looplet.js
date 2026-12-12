@@ -186,6 +186,7 @@ export const LOOPLET_PRESETS = [
 
 export default registerInstrument({
   key: 'looplet', name: 'Looplet', code: 9, order: 10,
+  about: 'Plays one sample with four playheads at once. Each loops its own part of the sample at its own speed and pitch, forwards or backwards, as tape or as grains. Layering them turns a short sound into a moving texture.',
   of: (x) => loopletOf(x),
   floats: (s) => loopletFloats(s),
   media: true,

@@ -26,6 +26,7 @@ import { araLanes } from './ara.js';
 import { cardMeters } from './cpumeter.js';
 import { openContextual, chainEndTarget } from './contextual.js';
 import { swapButtons } from './swap.js';
+import { desktopReason } from './desktop-only.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -774,7 +775,11 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (adding === here) {
       const menu = h('div', 'add-device-menu');
       const add = (kind, name, data) => {
-        const c = h('button', 'plug-choice', name);
+        // In the browser build, what needs the desktop app is greyed, with the reason
+        // (desktop-only.js); it can still be added, for a song played there later.
+        const why = desktopReason(kind, engine.native);
+        const c = h('button', `plug-choice${why ? ' desktop-only' : ''}`, name);
+        if (why) { c.title = `${why}. You can add it here; it plays in the desktop app.`; c.append(h('small', 'why', why)); }
         Object.assign(c.dataset, data);
         c.onclick = (e) => { e.stopPropagation(); adding = null; change(`Add ${name}`, (w, r) => L.insertDevice(w, r, t.lane, kind, { into })?.track); };
         menu.append(c);

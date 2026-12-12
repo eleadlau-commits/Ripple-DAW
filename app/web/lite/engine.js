@@ -10,7 +10,7 @@ import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER
 import { WASM_ENV } from './wasmenv.js';
 import { CPU_ROW } from './cpumeter.js';
 import { threadsOption, spawner } from './threads.js';
-import { installPd, patchTexts } from './pd-web.js';
+import { installPd, patchTexts, patchSource } from './pd-web.js';
 
 // The master, in the device and automation messages and as an Audio From
 // (ripple_engine::MASTER_TRACK): the song's MASTER_LANE.
@@ -268,7 +268,7 @@ export class EngineLink {
   synth3(track, kind, settings, bpm = 120) {
     const code = kind === 'simpler' ? 1 : INSTRUMENTS[kind]?.floats ? INSTRUMENTS[kind].code : null;
     if (!code) return;
-    if (kind === 'pdInstrument') this.sendPatches([INSTRUMENTS.pdInstrument.of(settings).patch.text]);
+    if (kind === 'pdInstrument') this.sendPatches([patchSource(INSTRUMENTS.pdInstrument.of(settings).patch)]);
     const floats = kind === 'simpler' ? simplerFloats(settings, bpm) : instrumentFloats(kind, settings);
     const key = `${kind}:${floats.join(',')}`;
     this.synth3s ||= new Map();

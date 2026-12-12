@@ -26,6 +26,8 @@ import { looksLikeGrid } from '../grid.js';
 import { createSurface } from '../surface.js';
 import { layoutOf, layoutMessages } from '../surface-hw.js';
 import { createDeviceControl } from './devices.js';
+import { createPushDepth } from '../surface-depth.js';
+import { createPushDisplay } from '../push-display.js';
 
 export const SURFACES = [...PUSHES, ...LAUNCHPADS, ...ENCODER_SURFACES];
 
@@ -47,9 +49,15 @@ export const portBase = (name) => String(name || '').replace(/midi(in|out)(\d)/g
 
 // session (session.js), send(device, bytes), toast(text), device() and control (devices.js),
 // outputs() → the MIDI outputs' names, onTaken() (what taken() says has changed); and for the
-// grid (surface.js): notes, steps, layouts, mixer, transport, fast.
-export function createSurfaces({ session, send, toast = () => {}, notes = null, device = () => null, control = null, outputs = () => [], onTaken = () => {}, steps = null, layouts = () => [], mixer = null, transport = null, fast = null }) {
-  const grid = createSurface({ session, send, toast, notes, steps, layouts, mixer, device, control, transport, fast });
+// grid (surface.js): notes, steps, layouts, mixer, transport, fast; and Push's own buttons and
+// touch strip (surface-depth.js): depth (surface-app.js's actions), now(), timers.
+export function createSurfaces({ session, send, toast = () => {}, notes = null, device = () => null, control = null, outputs = () => [], onTaken = () => {}, steps = null, layouts = () => [], mixer = null, transport = null, fast = null, depth: actions = {}, now, timers, displayCanvas }) {
+  // Push depth sees each message before surface.js, and plays the pads' notes (note repeat).
+  let grid = null;
+  const ref = { get state() { return grid.state; }, get layout() { return grid.layout; }, padTable: () => grid.padTable(), lights: () => grid.lights() };
+  const depth = createPushDepth({ grid: ref, session, send, toast, notes, fast, actions, ...(now ? { now } : {}), ...(timers ? { timers } : {}) });
+  grid = createSurface({ session, send, toast, notes: depth.notes, steps, layouts, mixer, device, control, transport, fast: depth.fast });
+  const display = createPushDisplay({ grid, depth, device, control, mixer, clip: () => actions.clip?.() ?? null, out: actions.displayOut || null, ...(displayCanvas !== undefined ? { canvas: displayCanvas } : {}), ...(now ? { now } : {}) });
   const knobs = control ? createDeviceControl({ device, control, send, toast }) : null;
   const inited = new Set(); // output names that have had their init
   let outKey = '', takenKey = '';
@@ -88,7 +96,7 @@ export function createSurfaces({ session, send, toast = () => {}, notes = null, 
     }
     const now = grid.state.device;
     if (now && m.device !== now && portBase(m.device) === portBase(now)) m = { ...m, device: now };
-    return grid.handle(m);
+    return depth.handle(m) || grid.handle(m);
   }
 
   // The messages the surfaces take from `device` (for the desktop app's mapped list).
@@ -98,7 +106,8 @@ export function createSurfaces({ session, send, toast = () => {}, notes = null, 
     if (dev) {
       // The input's own name too, where it differs from the output's ("MIDIIN2 (...)").
       const names = [dev, dev.replace(/midiout(\d)/i, 'MIDIIN$1')].filter((n, i, a) => a.indexOf(n) === i);
-      for (const name of names) for (const m of layoutMessages(layoutOf(grid.state.surface))) out.push({ ...m, channel: -1, device: name });
+      const own = [...layoutMessages(layoutOf(grid.state.surface)), ...depth.taken()];
+      for (const name of names) for (const m of own) out.push({ ...m, channel: -1, device: name });
     }
     for (const [name, s] of knobs?.state.seen || []) {
       for (const cc of s.encoders.ccs) out.push({ type: 'cc', number: cc, channel: s.encoders.channel, device: name });
@@ -109,6 +118,8 @@ export function createSurfaces({ session, send, toast = () => {}, notes = null, 
 
   return {
     grid,
+    depth,
+    display,
     knobs,
     state: grid.state,
     handle,
@@ -116,8 +127,10 @@ export function createSurfaces({ session, send, toast = () => {}, notes = null, 
     refresh() {
       scan();
       grid.refresh();
+      depth.refresh();
+      display.frame();
       knobs?.refresh();
-      const key = `${grid.state.device}|${[...(knobs?.state.seen.keys() || [])].join('|')}`;
+      const key = `${grid.state.device}|${depth.state.strip}|${[...(knobs?.state.seen.keys() || [])].join('|')}`;
       if (key !== takenKey) { takenKey = key; onTaken(); }
     },
     move: (dir, page) => grid.move(dir, page),
@@ -128,6 +141,7 @@ export function createSurfaces({ session, send, toast = () => {}, notes = null, 
       const s = surfaceFor(dev);
       if (!on && dev) for (const msg of s?.exit || []) send(dev, msg);
       if (on) { inited.clear(); outKey = ''; }
+      if (!on) depth.reset();
       grid.setOn(on);
     },
   };

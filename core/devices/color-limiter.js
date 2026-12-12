@@ -46,6 +46,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'colorLimiter',
+  about: 'A look-ahead limiter with character. Gain pushes the sound into the Ceiling, Saturation rounds the peaks before the limiter catches them, and Color picks which end of the spectrum breaks up first.',
   kind: {
     code: 75, name: 'Color Limiter', role: 'audio', settings: (x) => colorLimiterOf(x),
     // ColorSettings::from_floats order.

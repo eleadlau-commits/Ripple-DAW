@@ -116,6 +116,7 @@ export const BASS_PRESETS = [
 
 export default registerInstrument({
   key: 'bass', name: 'Bass', code: 17, order: 14,
+  about: 'A mono bass synth: a saw-to-square oscillator, a detuned second saw, a sub and noise into a resonant ladder filter with its own decay. Notes played harder than 100 accent, and overlapping notes slide with glide. Drive adds grit.',
   of: (x) => bassOf(x),
   floats: (s) => bassFloats(s),
   device: { code: 111, layout: BASS_LAYOUT, params: BASS_PARAMS },

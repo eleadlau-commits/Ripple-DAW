@@ -46,6 +46,7 @@ function card({ device, fxKit, scope, grid, group, card: lay, on }) {
 
 export default registerDevice({
   key: 'modalFx',
+  about: 'Lets any sound strike a bank of up to 64 resonating modes, shaped like a string, a beam, a marimba bar, a membrane, a plate or a pipe. Tune it to a note and drums or noise ring like a pitched instrument. Odd and even modes are spread to the left and right.',
   kind: {
     code: 94, name: 'Modal Resonator', role: 'audio', settings: (x) => D.modalFxOf(x),
     layout: D.MODAL_FX_LAYOUT,

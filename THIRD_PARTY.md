@@ -131,6 +131,16 @@ default palette entries, from Ableton's "Ableton Push 2 MIDI and Display Interfa
 (github.com/Ableton/push-interface, published by Ableton for developers). Push 3's port names
 from Ableton's public "Push 3 MIDI FAQ". Nothing was taken from Live's control surface scripts.
 
+Push depth (`surface-depth.js`, `push-display.js`, `ripple-native/src/push_display.rs`), from the
+same manual: the Repeat, Duplicate, Quantize and Fixed Length button numbers and the scene
+buttons' rate labels (its `Push2-map.json`), the touch strip's touch note, its pitch bend and mod
+wheel messages and the Set Touch Strip Configuration SysEx (17h) with the manual's two example
+configurations, the Set Display Brightness SysEx (08h), and the display interface: the USB ids
+and bulk endpoint, the 16-byte frame header, 160 lines of 960 16-bit pixels plus 128 filler
+bytes, the pixel layout and the XOR signal-shaping pattern. The display is opened with WinUSB
+through Microsoft's `windows` crate (MIT or Apache-2.0); libusb (LGPL), which the manual's
+example uses, is not used.
+
 The Launchpad Pro MK3 and the other MK3s' RGB LED SysEx (03h, lighting type 03h) from
 `LPP3_prog_ref_guide_200415.pdf`; the first Launchpad Pro's layout select (2Ch, 03h Programmer)
 and RGB LED SysEx (0Bh) from Novation's "Launchpad Pro Programmers Reference Guide 1.01". Public
@@ -504,7 +514,10 @@ with its `LICENSE.txt`. Every vendored file was checked: none carries a GPL, LGP
 Files with their own notice: `x_vexp*.c` (expr, IRCAM; points to the BSD `LICENSE.txt`),
 `d_fft_fftsg.c` (Takuya Ooura's FFT, free use with notice), `s_utf8.c` (public domain), and
 `extra/choice` and `extra/loop~` (permissive notices in the files). Ripple's own code around them
-(`csrc/`, `src/`) is Ripple's.
+(`csrc/`, `src/`) is Ripple's; `csrc/ripple_pd.c`'s abstraction loader and `csrc/ripple_pd_edit.c`
+(Pd's editor driven by the tests) follow Pd's `s_loader.c`, `m_class.c`, `g_editor.c`,
+`g_text.c` and `m_binbuf.c` under the same licence. The patch view's reader and writer of Pd's
+file format (`app/web/lite/pd-patchtext.js`) are written afresh after the same files.
 
 ```
 This software is copyrighted by Miller Puckette and others.  The following

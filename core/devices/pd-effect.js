@@ -19,13 +19,14 @@ export const pdEffectOf = (x) => ({ on: x?.on !== false, ...patchSettingsOf(x, D
 
 export default registerDevice({
   key: 'pdEffect',
+  about: 'A Pure Data patch as an audio effect. The patch hears the track and plays back what it makes, and its param receivers become the device’s knobs. Pick one from the bundled library or load your own .pd file; in the desktop app, Edit in Pd opens it in Pure Data.',
   kind: {
     code: 95, name: 'Patch Effect', role: 'audio', settings: (x) => pdEffectOf(x),
     // On, the patch's number (filled in by floats), each parameter's position.
     layout: ['on', ...HASH_FIELDS, ...PARAM_FIELDS],
     params: PATCH_PARAMS,
     paramName: patchParamName,
-    floats: (d, _ctx, v) => { v.splice(1, 4, ...hashFloats(d.patch?.text)); return v; },
+    floats: (d, _ctx, v) => { v.splice(1, 4, ...hashFloats(d.patch)); return v; },
   },
   // check-lite adds it, shows its card and takes it away here; its own block hears the patch.
   check: { card: 'pdpatch' },

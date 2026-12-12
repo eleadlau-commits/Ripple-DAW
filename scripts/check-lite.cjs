@@ -723,6 +723,98 @@ const shot = process.argv[3];
       await page.waitForSelector('#devices .device.pdpatch .param >> text=freq');
       assert.equal(await page.evaluate(() => ripple.song.undos.length), before + 1, 'the library patch is one undo step');
       assert.equal(await page.textContent('#devices .device.pdpatch .pd-name'), 'Ring Modulator.pd');
+      await page.evaluate(async () => ripple.song.undo());
+      await page.waitForSelector('#devices .device.pdpatch .param >> text=gain');
+      // The patch view (pd-view.js): the Patch tab draws the patch; Edit patch opens it over the
+      // page, where a box retyped, a box added and wired, a number box set and a box deleted are
+      // each one undo step, write the text Pd would (pd-patchtext.js, held to Pd by ripple-pd's
+      // edit_tests) and reach the engine; Ctrl+Z in the editor undoes. Every library patch opens.
+      {
+        const patchText = () => page.evaluate(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text);
+        const undos = () => page.evaluate(() => ripple.song.undos.length);
+        await page.click('#devices .device.pdpatch .pd-tab >> text=Patch');
+        const boxes = await page.evaluate(async (t) => (await import('/app/web/lite/pd-patchtext.js')).parsePatch(t).root.boxes.length, await patchText());
+        assert.equal(await page.locator('#devices .device.pdpatch .pdv-preview [data-box]').count(), boxes, 'the preview draws every box');
+        await page.click('#devices .device.pdpatch .pd-open');
+        await page.waitForSelector('.pdv-overlay .pdv-svg [data-box]');
+        assert.equal(await page.locator('.pdv-overlay .pdv-svg [data-box]').count(), boxes);
+        const original = await patchText();
+        // [dbtorms] retyped as [expr $f1*1] (the gain then goes straight through): as in Pd, the
+        // retyped box moves to the end.
+        const k = await page.evaluate(async (t) => (await import('/app/web/lite/pd-patchtext.js')).parsePatch(t).root.boxes.findIndex((b) => b.atoms[0]?.v === 'dbtorms'), original);
+        let u = await undos();
+        await page.dblclick(`.pdv-overlay [data-box="${k}"]`);
+        await page.waitForSelector('.pdv-overlay .pdv-edit');
+        await page.fill('.pdv-overlay .pdv-edit', 'expr $f1*1');
+        await page.keyboard.press('Enter');
+        await page.waitForFunction((o) => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text !== o, original);
+        const retyped = await page.evaluate(async ([t, k]) => { const T = await import('/app/web/lite/pd-patchtext.js'); return T.writePatch(T.retext(T.parsePatch(t), [], k, 'expr $f1*1').patch); }, [original, k]);
+        assert.equal(await patchText(), retyped, 'the retyped box is the text Pd writes');
+        assert.match(retyped, /#X obj 220 60 expr \$f1\*1;\n#X connect/, 'the last box');
+        assert.equal(await undos(), u + 1, 'one undo step');
+        await page.waitForFunction((t) => ripple.engine.pdSent?.has(t), retyped, { timeout: 3000 });
+        assert.ok(await page.locator('.pdv-overlay .pdv-svg text >> text=expr $f1*1').count(), 'the view shows it');
+        // Ctrl+Z in the editor undoes it, and the view follows.
+        await page.keyboard.press('Control+z');
+        await page.waitForFunction((o) => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text === o, original);
+        await page.waitForSelector('.pdv-overlay .pdv-svg text >> text=dbtorms');
+        // A new [print], wired from [r param-gain]'s outlet.
+        u = await undos();
+        const sb = await page.locator('.pdv-overlay .pdv-svg').boundingBox();
+        await page.mouse.click(sb.x + 600, sb.y + 330); // nowhere: deselects, and new boxes go about here
+        await page.click('.pdv-overlay [data-tool="Object"]');
+        await page.waitForSelector('.pdv-overlay .pdv-edit');
+        await page.keyboard.type('print gain');
+        await page.keyboard.press('Enter');
+        await page.waitForFunction((n) => document.querySelectorAll('.pdv-overlay .pdv-svg [data-box]').length === n + 1, boxes);
+        assert.equal(await undos(), u + 1);
+        const recv = await page.evaluate(async (t) => (await import('/app/web/lite/pd-patchtext.js')).parsePatch(t).root.boxes.findIndex((b) => b.atoms[1]?.v === 'param-gain'), original);
+        const out = await page.locator(`.pdv-overlay [data-box="${recv}"] .pdv-outhit`).first().boundingBox();
+        const inl = await page.locator(`.pdv-overlay [data-box="${boxes}"] .pdv-in`).first().boundingBox();
+        await page.mouse.move(out.x + out.width / 2, out.y + out.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(inl.x + 3, inl.y + 2, { steps: 5 });
+        await page.mouse.up();
+        await page.waitForFunction((w) => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text.includes(w), `#X connect ${recv} 0 ${boxes} 0;`);
+        assert.equal(await undos(), u + 2);
+        // A number box, its settings set; then deleted with the Delete key.
+        await page.click('.pdv-overlay [data-tool="Number"]');
+        await page.waitForFunction((n) => document.querySelectorAll('.pdv-overlay .pdv-svg [data-box]').length === n + 2, boxes);
+        await page.dblclick(`.pdv-overlay [data-box="${boxes + 1}"]`);
+        await page.fill('.pdv-overlay .pdv-form input[name="width"]', '7');
+        await page.fill('.pdv-overlay .pdv-form input[name="max"]', '127');
+        await page.click('.pdv-overlay .pdv-form button[type="submit"]');
+        await page.waitForFunction(() => / 7 0 127 0 - - - 0;/.test(ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text));
+        u = await undos();
+        const tracks = await page.evaluate(() => ripple.song.tracks().length);
+        await page.click(`.pdv-overlay [data-box="${boxes + 1}"] .pdv-frame`);
+        await page.keyboard.press('Delete');
+        await page.waitForFunction((n) => document.querySelectorAll('.pdv-overlay .pdv-svg [data-box]').length === n + 1, boxes);
+        assert.equal(await undos(), u + 1);
+        assert.equal(await page.evaluate(() => ripple.song.tracks().length), tracks, 'Delete stayed in the editor');
+        assert.ok(!/floatatom/.test(await patchText()));
+        // Esc closes it; the parameter still plays.
+        await page.keyboard.press('Escape');
+        await page.waitForSelector('.pdv-overlay', { state: 'detached' });
+        await page.click('#devices .device.pdpatch .pd-tab >> text=Knobs');
+        await page.waitForSelector('#devices .device.pdpatch .param >> text=gain');
+        // The 15 library patches open in the editor, every box drawn.
+        const opened = await page.evaluate(async () => {
+          const T = await import('/app/web/lite/pd-patchtext.js');
+          const V = await import('/app/web/lite/pd-view.js');
+          const index = await (await fetch('/app/web/patches/index.json')).json();
+          const out = [];
+          for (const e of index) {
+            const text = await (await fetch(`/app/web/patches/${encodeURIComponent(e.file)}`)).text();
+            const ed = V.openEditor({ song: null, title: e.name, getPatch: () => ({ name: e.file, text }), save: async () => {} });
+            out.push([e.file, document.querySelectorAll('.pdv-overlay .pdv-svg [data-box]').length, T.parsePatch(text).root.boxes.length, document.querySelectorAll('.pdv-overlay .pdv-svg .pdv-wire').length, T.parsePatch(text).root.wires.length]);
+            ed.close();
+          }
+          return out;
+        });
+        assert.equal(opened.length, 15);
+        for (const [file, drawn, n, wires, m] of opened) assert.ok(drawn === n && wires === m && n > 5, `${file}: ${drawn}/${n} boxes, ${wires}/${m} wires`);
+      }
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
     }
@@ -2975,6 +3067,33 @@ const shot = process.argv[3];
         await m.waitForFunction(() => /Note On/.test(document.querySelector('#devices [data-midi-monitor]')?.textContent || ''), null, { timeout: 5000 });
         await m.evaluate(() => ripple.midi.noteOff(60));
         assert.ok(/C3/.test(await m.textContent('#devices [data-midi-monitor]')), 'the note is named');
+        // M24: a second track's MIDI Monitor (not armed, nothing played) lists only its own
+        // notes: none. Each device has a song-unique uid, and its own board slot.
+        {
+          const other = await m.evaluate(async () => {
+            const L = await import('/core/lite.js');
+            let t = ripple.song.tracks().find((x) => x.instrument && !x.group && x.lane !== 5 && !ripple.ui.armed.has(x.lane));
+            if (!t) {
+              const lane = ripple.song.tracks().find((x) => !x.group && x.lane !== 5 && !ripple.ui.armed.has(x.lane)).lane;
+              await ripple.song.change('Instrument', (w, r) => L.setTrack(w, r, lane, { instrument: L.synthOf(null) }));
+              t = ripple.song.tracks()[lane];
+            }
+            await ripple.song.change('MIDI Monitor', (w, r) => L.insertDevice(w, r, t.lane, 'midiMonitor'));
+            return t.lane;
+          });
+          const uids = await m.evaluate((lane) => [5, lane].map((l) => ripple.song.tracks()[l].devices.find((d) => d.kind === 'midiMonitor')), other);
+          assert.equal(uids[0].id, uids[1].id, 'the same id on both tracks');
+          assert.notEqual(uids[0].uid, uids[1].uid, 'but song-unique uids');
+          const slots = await m.evaluate(async (ds) => { const { boardSlot } = await import('/core/devices/cv-card.js'); return ds.map((d) => boardSlot(d)); }, uids);
+          assert.ok(slots[0] > 0 && slots[1] > 0 && slots[0] !== slots[1], `board slots ${slots}`);
+          await m.evaluate((lane) => { ripple.ui.master = false; ripple.ui.ret = null; ripple.ui.lane = lane; ripple.song.emit(); }, other);
+          await m.waitForFunction((lane) => ripple.ui.lane === lane && !!document.querySelector('#devices [data-midi-monitor]'), other, { timeout: 3000 });
+          await m.waitForTimeout(400);
+          const text = await m.textContent('#devices [data-midi-monitor]');
+          assert.ok(!/Note On/.test(text) && /Nothing yet/.test(text), `the other track's Monitor lists only its own notes: ${text}`);
+          await m.evaluate(() => { ripple.ui.lane = 5; ripple.song.emit(); });
+          await m.waitForFunction(() => /Note On/.test(document.querySelector('#devices [data-midi-monitor]')?.textContent || ''), null, { timeout: 3000 });
+        }
         if (!armed) { await m.evaluate(() => ripple.commands.run('arm')); await m.waitForFunction(() => !ripple.ui.armed.has(5)); }
         await m.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
         await m.waitForFunction(() => !ripple.song.tracks()[5].devices.some((d) => d.kind === 'midiMonitor'));
@@ -4028,6 +4147,28 @@ const shot = process.argv[3];
       assert.ok(await page.evaluate(() => !document.querySelector('.head.frozen')), 'no head shows frozen');
     }
 
+    // Hardware in renders (M23 bug 2): a track with an External Audio Effect can't be frozen
+    // or exported in the browser (its hardware isn't there): the refusal says so, the export
+    // dialog says it before Export, and nothing is frozen or rendered.
+    {
+      const lane = await page.evaluate(() => ripple.song.audioClips()[0].lane);
+      await page.evaluate((l) => ripple.song.change('Add device', (w, r) => ripple.L.insertDevice(w, r, l, 'externalFx')), lane);
+      await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
+      await page.waitForFunction(() => /This track plays hardware: render it in the desktop app/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
+      await page.waitForTimeout(300);
+      assert.ok(await page.evaluate((l) => !ripple.song.tracks()[l].frozen, lane), 'not frozen');
+      await page.keyboard.press('Control+Shift+R');
+      await page.waitForSelector('#export-box:not([hidden]) .export-hw:not([hidden])', { timeout: 5000 });
+      assert.match(await page.evaluate(() => document.querySelector('.export-hw').textContent), /export it in the desktop app/);
+      const exported = await page.evaluate(() => ripple.lastExport);
+      await page.click('#export-go');
+      await page.waitForFunction(() => /This song plays hardware/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => ripple.lastExport), exported, 'nothing exported');
+      await page.click('#export-cancel');
+      await page.evaluate(() => ripple.song.undo());
+      await page.waitForFunction((l) => !ripple.L.flatDevices(ripple.song.tracks()[l].devices).some((d) => d.kind === 'externalFx'), lane);
+    }
+
     // Group freeze (M21): a group of one audio track freezes its bus; the track inside rests
     // (the engine skips it: its head is dimmed and its devices show the group's banner), and
     // Unfreeze brings it back. Then Deactivate: Ctrl+Alt+0 switches a track off (dimmed, ⏻ in
@@ -4424,8 +4565,15 @@ const shot = process.argv[3];
       if (mainPlayed) await page.evaluate(() => ripple.commands.run('play'));
     }
 
+    // Help (M24): the manual, the device reference and the shortcuts, in a page of its own.
+    await require('./check-lite-help.cjs')(browser, url, errors);
+
     // The controller surface (M23): a stand-in Push 2, in a page of its own.
     await require('./check-lite-surface.cjs')(browser, url, errors);
+
+    // The first run (M24): the flow, a template that plays, the tour skipped for good, empty
+    // states and the "+" menu's desktop-only devices, on a fresh profile of its own.
+    await require('./check-firstrun.cjs')(browser, url, errors);
 
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
     // and a page opened after this one is gone (crashed) offers it back.
@@ -4448,6 +4596,35 @@ const shot = process.argv[3];
     assert.ok(await again.evaluate(() => ripple.song.dirty), 'still unsaved');
     assert.ok(await again.evaluate(() => ripple.song.room.finished?.media && !!ripple.song.files[ripple.song.room.finished.media]), 'and its files');
     assert.ok(await again.evaluate(() => document.getElementById('recover').hidden), 'nothing more to recover');
+
+    // Crash recovery (M24): the app is killed with unsaved changes; opened again empty, it
+    // brings the song back by itself, with a "Recovered" note, unsaved and kept from then on.
+    await again.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'After the crash'; }));
+    await again.evaluate(() => ripple.autosave.flush());
+    await again.close({ runBeforeUnload: false });
+    const back = await ctx.newPage();
+    back.on('pageerror', (e) => errors.push(`recovered: ${e.message}`));
+    await back.goto(url);
+    await back.waitForSelector('#recover.recovered:not([hidden])', { timeout: 15000 });
+    assert.match(await back.textContent('#recover-text'), /^Recovered “After the crash” from today at .*It isn't saved yet\.$/);
+    assert.equal(await back.textContent('#recover-go'), 'OK');
+    assert.ok(await back.evaluate(() => ripple.song.room.title === 'After the crash' && ripple.song.dirty), 'opened, unsaved');
+    assert.equal(await back.evaluate(() => ripple.song.clips().length), keptClips, 'with every clip');
+    await back.waitForFunction(async () => (await ripple.autosave.pending()).length === 0 && (await ripple.autosave.store.records()).length === 1, null, { timeout: 10000 });
+    await back.click('#recover-go');
+    assert.ok(await back.evaluate(() => document.getElementById('recover').hidden), 'the note goes');
+    // Discard from the note goes back to an empty song and keeps nothing.
+    await back.evaluate(() => ripple.autosave.flush());
+    await back.close({ runBeforeUnload: false });
+    const fresh = await ctx.newPage();
+    fresh.on('pageerror', (e) => errors.push(`discard recovered: ${e.message}`));
+    await fresh.goto(url);
+    await fresh.waitForSelector('#recover.recovered:not([hidden])', { timeout: 15000 });
+    fresh.once('dialog', (d) => d.accept());
+    await fresh.click('#recover-discard');
+    await fresh.waitForFunction(async () => !ripple.song.dirty && ripple.song.clips().length === 0 && (await ripple.autosave.store.records()).length === 0, null, { timeout: 10000 });
+    assert.ok(await fresh.evaluate(() => document.getElementById('recover').hidden), 'nothing left to recover');
+    await fresh.close();
 
     // The engine's worker threads in the browser (M23), in a context of their own.
     await require('./check-threads.cjs').checkThreads(browser, url);

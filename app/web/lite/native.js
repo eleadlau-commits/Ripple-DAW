@@ -136,6 +136,8 @@ export class NativeLink extends EngineLink {
   // A grid controller's pads as notes, played by the app itself (ripple-native surface.rs):
   // `pads` [[pad note, note it plays]...] (none: the pads play nothing), on `tracks`.
   surfacePads(device, pads, tracks) { this.send({ type: 'surfacepads', device, pads, tracks }); }
+  // A frame for Push 2's display (push-display.js), written over USB by ripple-native push_display.rs.
+  pushDisplay(data) { this.send({ type: 'pushdisplay', data }); }
   // Sync: the outputs that get MIDI clock (names; none: off), and Link on or off.
   sync(settings) { this.send({ type: 'sync', ...settings }); }
   // The song's tempo for Link's session.
@@ -285,14 +287,18 @@ export class NativeLink extends EngineLink {
   // start (song.offlineMessages), rendered from frame `start` for `frames` frames on the app's
   // own thread and kept there (render.js toTargetNative). Resolves with the frames.
   // With `stems` (tracks; return r as RETURN_LANE + r) each is tapped after its fader in the
-  // same pass, to fetch with stem(i).
-  async renderKeep(messages, start, frames, progress = () => {}, stems = []) {
+  // same pass, to fetch with stem(i). With `realtime` (a song that plays hardware: core/lite.js
+  // rendersHardware) it plays through the audio interface in real time instead
+  // (ripple_native::export::render_realtime), as long as the song; cancelRender() stops it.
+  async renderKeep(messages, start, frames, progress = () => {}, stems = [], { realtime = false } = {}) {
     this.onRenderProgress = progress;
-    const done = await this.ask({ type: 'render', messages, start, frames, ...(stems.length ? { stems } : {}) });
-    this.onRenderProgress = null;
+    const done = await this.ask({ type: 'render', messages, start, frames, ...(stems.length ? { stems } : {}), ...(realtime ? { realtime: true } : {}) })
+      .finally(() => { this.onRenderProgress = null; });
     if (done.error) throw new Error(done.error);
     return done.frames;
   }
+  // Stops a real-time render: its renderKeep fails with "cancelled".
+  cancelRender() { this.send({ type: 'rendercancel' }); }
 
   // A pass over the kept render, run natively: through the master chain `chain` (masterfx and
   // master messages; none: as it is), or normalized to -0.3 dBFS; with `keep` the result

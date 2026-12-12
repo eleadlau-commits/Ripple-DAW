@@ -175,3 +175,32 @@ test('the worklet\'s own UTF-8 matches the browser\'s (a patch\'s number is of i
   assert.deepEqual([...utf8.encode(s)], [...new TextEncoder().encode(s)]);
   assert.equal(utf8.decode(new TextEncoder().encode(s)), s);
 });
+
+// A patch that plays through [scale~ 2] and [scale~ 3], an abstraction it carries (as
+// ripple-pd's edit_tests: the desktop's Pd loads the same).
+const MAIN = '#N canvas 0 50 450 300 12;\n#X obj 30 30 adc~ 1 2;\n#X obj 30 90 scale~ 2;\n#X obj 120 90 scale~ 3;\n#X obj 30 150 dac~ 1 2;\n#X connect 0 0 1 0;\n#X connect 0 1 2 0;\n#X connect 1 0 3 0;\n#X connect 2 0 3 1;\n';
+const SCALE = '#N canvas 0 50 450 300 12;\n#X obj 30 30 inlet~;\n#X obj 30 90 *~ \\$1;\n#X obj 30 150 outlet~;\n#X obj 120 30 loadbang;\n#X obj 120 60 f \\$1;\n#X obj 120 90 s \\$0-k;\n#X obj 200 90 r \\$0-k;\n#X connect 0 0 1 0;\n#X connect 1 0 2 0;\n#X connect 3 0 4 0;\n#X connect 4 0 5 0;\n#X connect 6 0 1 1;\n';
+const OFFSET = '#N canvas 0 50 450 300 12;\n#X obj 30 30 inlet~;\n#X obj 30 90 +~ \\$1;\n#X obj 30 150 outlet~;\n#X connect 0 0 1 0;\n#X connect 1 0 2 0;\n';
+
+test('an abstraction the song carries loads in the browser’s Pd, each patch its own', { skip }, async () => {
+  const { patchSource } = await import('../../../core/devices/pd-patch.js');
+  const { w } = engine();
+  // probe's input (ripple_pd::probe): two saws.
+  const input = (t, i) => { const n = t * 64 + (i % 64); return i < 64 ? ((n % 109) / 54.5 - 1) * 0.5 : ((n % 173) / 86.5 - 1) * 0.25; };
+  const check = (got, f, g) => {
+    for (let t = 2; t < 6; t++) {
+      for (let i = 0; i < 128; i++) {
+        const want = i < 64 ? f(input(t, i)) : g(input(t, i));
+        assert.ok(Math.abs(got[t * 128 + i] - want) < 1e-5, `tick ${t} sample ${i}: ${got[t * 128 + i]} ${want}`);
+      }
+    }
+  };
+  const scaled = probe(w, patchSource({ text: MAIN, files: { 'scale~.pd': SCALE } }), 8);
+  assert.ok(scaled, 'loads');
+  check(scaled, (x) => Math.fround(x) * 2, (x) => Math.fround(x) * 3);
+  const offset = probe(w, patchSource({ text: MAIN, files: { 'scale~.pd': OFFSET } }), 8);
+  check(offset, (x) => Math.fround(x) + 2, (x) => Math.fround(x) + 3);
+  // Without it, Pd can't make [scale~]: nothing reaches [dac~].
+  const bare = probe(w, MAIN, 8);
+  assert.ok(bare && bare.every((x) => x === 0), 'silent without its abstraction');
+});

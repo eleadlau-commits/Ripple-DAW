@@ -52,6 +52,10 @@ typedef struct
     rpd_event ev[RPD_EVENTS];
     size_t loglen;
     char log[RPD_LOG];
+    /* The abstractions the patch open now carries (rpd_open): "name.pd" NUL text NUL ...;
+     * `nfiles` bytes, or none. */
+    char *files;
+    size_t nfiles;
 } rpd_data;
 
 struct rpd_instance
@@ -100,12 +104,104 @@ static void on_print(const char *s)
 
 static void drop_print(const char *s) { (void)s; }
 
+/* ---- Abstractions carried with the patch (no folder: Pd finds no files) ----
+ *
+ * A patch's text may be followed by the abstractions it uses (ripple_pd::patch::split): a NUL,
+ * then each file's name and text, each ended by a NUL. rpd_open keeps them with the instance, and
+ * a loader of Pd's (sys_register_loader) answers an unknown object `[foo]` with `foo.pd` from
+ * them, as Pd's own abstraction loader (s_loader.c sys_do_load_abs, BSD-3) answers it from a
+ * folder: it makes a class `foo` whose creator reads the instance's own `foo.pd` each time (Pd's
+ * classes are shared by every instance, the files are each patch's own). */
+
+int pd_setloadingabstraction(t_symbol *sym);
+void canvas_popabstraction(t_canvas *x);
+
+/* The text of `name` (".pd" added) among the current instance's files, and its length. */
+static const char *file_of(const char *name, size_t *len)
+{
+    rpd_data *d = data_now();
+    size_t at = 0, want = strlen(name);
+    if (!d || !d->files)
+        return 0;
+    while (at < d->nfiles)
+    {
+        const char *n = d->files + at;
+        size_t nl = strnlen(n, d->nfiles - at);
+        const char *t;
+        size_t tl;
+        if (at + nl + 1 >= d->nfiles)
+            break;
+        t = n + nl + 1;
+        tl = strnlen(t, d->nfiles - (size_t)(t - d->files));
+        if (nl == want + 3 && !strncmp(n, name, want) && !strcmp(n + want, ".pd"))
+        {
+            *len = tl;
+            return t;
+        }
+        at = (size_t)(t - d->files) + tl + 1;
+    }
+    return 0;
+}
+
+/* Makes an abstraction from the carried file, as m_class.c's do_create_abstraction from a
+ * file (BSD-3, Miller Puckette and others). */
+static void *carried_abstraction(t_symbol *s, int argc, t_atom *argv)
+{
+    size_t len = 0;
+    const char *text = file_of(s->s_name, &len);
+    char name[MAXPDSTRING];
+    if (!text)
+        pd_error(0, "%s: no such abstraction in the song", s->s_name);
+    else if (!pd_setloadingabstraction(s))
+    {
+        t_pd *was = s__X.s_thing, *bounda = gensym("#A")->s_thing, *boundn = s__N.s_thing;
+        t_binbuf *b = binbuf_new();
+        int dspstate = canvas_suspend_dsp();
+        pd_snprintf(name, MAXPDSTRING, "%s.pd", s->s_name);
+        canvas_setargs(argc, argv);
+        glob_setfilename(0, gensym(name), canvas_getcurrentdir());
+        binbuf_text(b, text, (int)len);
+        gensym("#A")->s_thing = 0;
+        s__N.s_thing = &pd_canvasmaker;
+        binbuf_eval(b, 0, 0, 0);
+        if (s__X.s_thing && *s__X.s_thing == canvas_class)
+            canvas_initbang((t_canvas *)(s__X.s_thing));
+        gensym("#A")->s_thing = bounda;
+        s__N.s_thing = boundn;
+        glob_setfilename(0, &s_, &s_);
+        binbuf_free(b);
+        canvas_resume_dsp(dspstate);
+        if (s__X.s_thing && was != s__X.s_thing)
+            canvas_popabstraction((t_canvas *)(s__X.s_thing));
+        else
+            s__X.s_thing = was;
+        canvas_setargs(0, 0);
+        return (pd_this->pd_newest);
+    }
+    else
+        pd_error(0, "%s: can't load abstraction within itself\n", s->s_name);
+    pd_this->pd_newest = 0;
+    return 0;
+}
+
+/* Pd's loaders are asked, folder by folder, for an object it doesn't know. */
+static int carried_loader(t_canvas *canvas, const char *classname, const char *path)
+{
+    size_t len;
+    (void)canvas;
+    (void)path;
+    if (strchr(classname, '/') || !file_of(classname, &len))
+        return 0;
+    return class_new(gensym(classname), (t_newmethod)carried_abstraction, 0, 0, 0, A_GIMME, 0) != 0;
+}
+
 int rpd_init(void)
 {
     if (libpd_init() != 0)
         return 0;
     /* The main instance only owns the classes; it never plays. */
     libpd_set_printhook(drop_print);
+    sys_register_loader(carried_loader);
     bob_tilde_setup();
     bonk_tilde_setup();
     choice_setup();
@@ -155,7 +251,19 @@ void *rpd_open(rpd_instance *x, const char *text, size_t len, const char *name, 
     t_pd *top = 0, *boundx, *bounda, *boundn;
     t_binbuf *b;
     int dspstate;
+    size_t main = strnlen(text, len);
+    rpd_data *d = x->data;
     libpd_set_instance(x->pd);
+    /* The abstractions after the patch's text, kept for its loading (and any made later). */
+    free(d->files);
+    d->files = 0;
+    d->nfiles = 0;
+    if (main + 1 < len && (d->files = (char *)malloc(len - main - 1)))
+    {
+        memcpy(d->files, text + main + 1, len - main - 1);
+        d->nfiles = len - main - 1;
+    }
+    len = main;
     sys_lock();
     pd_globallock();
     dspstate = canvas_suspend_dsp();

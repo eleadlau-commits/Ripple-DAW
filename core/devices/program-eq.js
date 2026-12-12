@@ -88,6 +88,7 @@ function card({ device, fxKit, scope, grid, line, group, card: lay, on }) {
 
 export default registerDevice({
   key: 'programEq',
+  about: 'A broad, gentle EQ of the passive kind. Boost and cut the lows at the same frequency to lift the deep end and scoop just above it. A high bell with a width, a high cut and a warm output stage finish it.',
   kind: {
     code: 123, name: 'Program EQ', role: 'audio', settings: (x) => programEqOf(x),
     // ProgramEqSettings::from_floats order; the frequencies go as their index.

@@ -209,6 +209,10 @@ Then one line in `core/devices/index.js`: `import './your-device.js';`.
   node. Without a card the device gets the generic one (a knob per parameter).
 - **`presets`**: `[name, settings over the defaults]`; they appear in the browser under the
   device and load with Preset > Load (`app/web/lite/presets.js` `FACTORY_DEVICES`).
+- **`about`**: one plain paragraph on what the device is for (a module's and an instrument's
+  entry both take it). The Help panel (F1) and the card title's hover show it, and
+  `core/tests/registry.test.js` fails without it. Then run `node scripts/manual.mjs` to bring
+  `docs/manual/device-reference.md` up to date (`app/web/lite/help.test.mjs` checks it).
 - **Saved data**: the device saves as `{ id, kind: key, ...settings }` in a track's `devices`.
   Never rename the key or a field; `core/model.js` and `core/bundle.js` are not touched.
 
@@ -279,14 +283,31 @@ Pd instance.
   through `[noteout]`, `[ctlout]`, `[bendout]`, .... Each `[r param-NAME]` is a parameter (at
   most 16, in the order they appear): `p1..p16` on the device, 0..1, automatable, mappable to
   macros and modulatable as any device's. A comment `param NAME MIN MAX [DEFAULT [UNIT]]` gives
-  its range (the default 0..1); the receiver gets MIN + position × (MAX − MIN). Abstractions
-  and externals are not loaded (one folder per project, no outside references); Pd's own
-  objects and the `extra` ones (`bob~`, `bonk~`, `fiddle~`, `sigmund~`, ...) are there.
+  its range (the default 0..1); the receiver gets MIN + position × (MAX − MIN). Externals are
+  not loaded (one folder per project, no outside references); Pd's own objects and the `extra`
+  ones (`bob~`, `bonk~`, `fiddle~`, `sigmund~`, ...) are there. **Abstractions** travel with the
+  patch (`patch.files: { 'name.pd': text }`): `[name args]` loads the `name.pd` its patch
+  carries, with its own `$0` and arguments. The engine is given the patch's text followed by
+  each file (NUL-separated, `patchSource`, `ripple_pd::patch::split`), and that is what its
+  number is the hash of, so editing an abstraction reloads the patch. A loader of Pd's
+  (`csrc/ripple_pd.c carried_loader`) answers an unknown object from the loading instance's own
+  files, before any folder. Load… takes several `.pd` files at once (the patch and what it
+  uses); the desktop app writes them beside the patch in `Patches/` and reads back any that the
+  patch uses from there.
 - **Where it lives.** The song carries every patch's text (`patch: { name, text }`); in the
   desktop app the project's `Patches/` folder mirrors them (on Save and Edit in Pd), and the
   card's **Edit in Pd** opens the file in whatever opens `.pd` files. When the window comes back
   to the front (or on **Reload**) edited patches are read back as one undo step, each parameter
   keeping its position by name (`app/web/lite/pd-card.js`).
+- **Editing in the app** (both builds). The card's **Patch** view draws the patch as boxes and
+  wires; **Edit patch** opens it over the page (`pd-view.js`): retype a box, set a number box,
+  add an object, message, number box or comment, wire an outlet to an inlet, move or delete,
+  and go into subpatches and carried abstractions. Each change is one undo step. The text is
+  read and written as Pd 0.56 does (`pd-patchtext.js`): numbers as `%g` of a 32-bit float, Pd's
+  escapes, wires in Pd's order, and a retyped box moved to the end of its canvas with its wires
+  made again, as Pd's editor does. `ripple-pd`'s `edit_tests.rs` makes the same edits with Pd's
+  own editor (`csrc/ripple_pd_edit.c`, native tests only) and checks the text is the same
+  (`app/web/lite/fixtures/pd-edits.json`).
 - **The engine.** The page names a patch by its FNV-1a hash in four 16-bit numbers
   (`patch0..patch3`); the desktop sends each patch's text first (`Msg::Pdpatch`). Loading and
   parsing happen on the control side (`chain::Memory`, `Command::SetInstrumentMemory`); the audio
@@ -351,16 +372,29 @@ devices write DC to an output pair).
   before the engine plays a callback the input channels devices asked for go onto the bus at the
   callback's frames; after, what devices sent is added to each output channel. A thread
   (`MidiSender`) sends queued MIDI as its frame is heard (the audio clock and the output latency).
-- **Meters and pings.** A device's settings carry a key (`external::key_of` its device's id; the
-  page's `keyOf` gives the same); `Bus::meter(key)` keeps its peaks and its last ping, which the
+- **Meters and pings.** A device's settings carry a key (`external::key_of` its device's `uid`,
+  unique across the song, where ids are unique only within a track; the page's `keyOf` gives the
+  same); `Bus::meter(key)` keeps its peaks and its last ping, which the
   desktop status lists (`external.meters`). The page asks for a ping with the `externalping`
   message (`Bus::ask_ping`); the effect sends a 63-frame m-sequence and finds its echo by
   cross-correlation, the instrument plays a note and times its attack. The page saves the round
   trip as the device's `latency`, which delay compensation counts on.
+- **Renders with hardware** (Export, Freeze, Flatten). A song whose render hears the interface
+  (`core/lite.js` `hearsInterface`: an External device on, or CV In, CV Clock In or CV Utility
+  reading an input; `rendersHardware` for the lanes rendered) can't be rendered offline. The
+  desktop app builds its engine as for any export (`OfflineBuild::realtime`) and hands it to the
+  audio callback (`external::begin_render`, one slot of atomics): each callback, once the inputs
+  are in and before the live engine plays, it plays the same frames on the live engine's clock
+  (`Engine::set_clock`), so its devices send and hear with the callback, and delay compensation
+  lines the hardware up (`export::render_realtime`, with progress and a cancel flag; the page's
+  `render` message with `realtime`, and `rendercancel`). A device that meets its meter takes
+  the ping asked last as seen, so the render's devices never re-run the live device's ping. The
+  browser refuses (`L.HARDWARE_REFUSAL`; `canFreeze`/`freezeRefusal` with `desktop: false`).
 - **Tests.** `tests/sim_external.rs` (the effect's ping on the simulated interface with a cable
   through outboard gear, to the frame, and a click through the hardware cancelling its inverted
   dry copy under delay compensation; the instrument's ping against a simulated synth and its
-  notes on their frames), `realtime_safety.rs` `external_devices_never_allocate`, the engine's
+  notes on their frames; a real-time render recording the hardware on the click's frame where
+  offline passes it dry, Cancel, and no interface), `realtime_safety.rs` `external_devices_never_allocate`, the engine's
   unit tests (`external.rs`, `kinds/external_*.rs`) and `app/web/lite/external.test.mjs`.
 
 ## The CV set and MIDI Monitor (`kinds/cv_*.rs`, `kinds/midi_monitor.rs`, `core/devices/cv-*.js`)
@@ -386,8 +420,9 @@ code 46) lists what reaches it.
   `b` and the eleven residuals in the song; notes then go out on that curve.
 - **The board.** Readings for the cards (volts, the clock's tempo and pulses, calibration
   progress, the Monitor's list) go through a lock-free board of atomics (`cv_io`, 32 slots of
-  256 words): the page gives each device that shows one a slot (`cv-card.js` `boardSlot`, the
-  last float) and reads it with `engine.cvBoard(slot)` (worklet `cvboard`, desktop `cvboards`).
+  256 words): the page gives each device that shows one a slot by its song-unique `uid`
+  (`cv-card.js` `boardSlot`, the last float; CV Instrument keeps its slot in its settings and
+  claims it with `claimSlot`) and reads it with `engine.cvBoard(slot)` (worklet `cvboard`, desktop `cvboards`).
 - **Clock.** Clock Out sends 1..48 PPQN pulses from the song's position, a reset pulse at the
   start and a run gate; Clock In measures pulses and, with Follow on, sets the song's tempo.
 - **Tests.** `ripple-native/tests/sim_cv.rs` (DC within 0.1 % through the simulated interface,

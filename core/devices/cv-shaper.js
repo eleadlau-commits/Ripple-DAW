@@ -89,7 +89,7 @@ function card(kit) {
       knob('Level', 'level', { min: 0, max: 10, step: 0.01, reset: 5, show: volts }),
       knob('Offset', 'cvOffset', { min: -10, max: 10, step: 0.01, reset: 0, show: volts }),
       channelPick(kit, 'Out', 'out', x.out, 'Out', (v) => commit('CV Shaper out', 'out', v)),
-      reading(kit, boardSlot(x.id), (w) => volts(w[0])));
+      reading(kit, boardSlot(x), (w) => volts(w[0])));
     lay(kit, d, pic, shape, out, desktopNote(kit), kit.mapList(x, commit, t, 'CV Shaper'));
     draw();
     return d;
@@ -98,6 +98,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'cvShaper',
+  about: 'A shape you draw, sent to an interface output as a control voltage. It runs free, starts again with each note, or plays once per note and holds its end, which makes a multi-stage envelope for a modular voice. Desktop app only.',
   kind: {
     code: 115, name: 'CV Shaper', role: 'audio', modulator: true, settings: (x) => cvShaperOf(x),
     // CvShaperSettings::from_floats order: the Shaper's (on, sync, rate, beats, amount, offset,
@@ -107,7 +108,7 @@ export default registerDevice({
     params: [kp('rate', 'CV Shaper rate', 0.01, 40, 'Hz', true), kp('amount', 'CV Shaper amount', 0, 1), kp('offset', 'CV Shaper phase', 0, 1), kp('smooth', 'CV Shaper smooth', 0, 1)],
     floats: (d, _ctx, v) => [
       ...v.slice(0, 6), d.points.length, d.smooth, ...d.points.flatMap((p) => [p.x, p.y]),
-      ...new Array(2 * (SHAPER_POINTS - d.points.length)).fill(0), ...v.slice(8), boardSlot(d.id),
+      ...new Array(2 * (SHAPER_POINTS - d.points.length)).fill(0), ...v.slice(8), boardSlot(d),
     ],
   },
   card,

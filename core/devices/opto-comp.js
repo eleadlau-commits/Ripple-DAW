@@ -56,6 +56,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'optoComp',
+  about: 'A smooth leveller of the optical kind. Peak Reduction sets how much it works and Gain makes up the level; Compress or Limit picks the curve. Its release is fast, then slow, and grows longer the longer it works. Emphasis makes it react more to the upper mids.',
   kind: {
     code: 125, name: 'Opto Compressor', role: 'audio', settings: (x) => optoCompOf(x),
     // OptoSettings::from_floats order.

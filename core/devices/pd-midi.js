@@ -18,12 +18,13 @@ export const pdMidiOf = (x) => ({ on: x?.on !== false, ...patchSettingsOf(x, DEF
 
 export default registerDevice({
   key: 'pdMidi',
+  about: 'A Pure Data patch among the MIDI effects. Notes and controllers go into the patch, and what it sends out plays on to the instrument. Its param receivers become the device’s knobs. It plays in the browser and the desktop app.',
   kind: {
     code: 39, name: 'Patch MIDI Effect', role: 'midi', settings: (x) => pdMidiOf(x),
     layout: ['on', ...HASH_FIELDS, ...PARAM_FIELDS],
     params: PATCH_PARAMS,
     paramName: patchParamName,
-    floats: (d, _ctx, v) => { v.splice(1, 4, ...hashFloats(d.patch?.text)); return v; },
+    floats: (d, _ctx, v) => { v.splice(1, 4, ...hashFloats(d.patch)); return v; },
   },
   presets: [['Octave Doubler', factory('octaves')], ['Transpose', DEFAULT], ...libraryPresets('pdMidi')],
 });
