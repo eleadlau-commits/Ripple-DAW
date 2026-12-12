@@ -2975,6 +2975,33 @@ const shot = process.argv[3];
         await m.waitForFunction(() => /Note On/.test(document.querySelector('#devices [data-midi-monitor]')?.textContent || ''), null, { timeout: 5000 });
         await m.evaluate(() => ripple.midi.noteOff(60));
         assert.ok(/C3/.test(await m.textContent('#devices [data-midi-monitor]')), 'the note is named');
+        // M24: a second track's MIDI Monitor (not armed, nothing played) lists only its own
+        // notes: none. Each device has a song-unique uid, and its own board slot.
+        {
+          const other = await m.evaluate(async () => {
+            const L = await import('/core/lite.js');
+            let t = ripple.song.tracks().find((x) => x.instrument && !x.group && x.lane !== 5 && !ripple.ui.armed.has(x.lane));
+            if (!t) {
+              const lane = ripple.song.tracks().find((x) => !x.group && x.lane !== 5 && !ripple.ui.armed.has(x.lane)).lane;
+              await ripple.song.change('Instrument', (w, r) => L.setTrack(w, r, lane, { instrument: L.synthOf(null) }));
+              t = ripple.song.tracks()[lane];
+            }
+            await ripple.song.change('MIDI Monitor', (w, r) => L.insertDevice(w, r, t.lane, 'midiMonitor'));
+            return t.lane;
+          });
+          const uids = await m.evaluate((lane) => [5, lane].map((l) => ripple.song.tracks()[l].devices.find((d) => d.kind === 'midiMonitor')), other);
+          assert.equal(uids[0].id, uids[1].id, 'the same id on both tracks');
+          assert.notEqual(uids[0].uid, uids[1].uid, 'but song-unique uids');
+          const slots = await m.evaluate(async (ds) => { const { boardSlot } = await import('/core/devices/cv-card.js'); return ds.map((d) => boardSlot(d)); }, uids);
+          assert.ok(slots[0] > 0 && slots[1] > 0 && slots[0] !== slots[1], `board slots ${slots}`);
+          await m.evaluate((lane) => { ripple.ui.master = false; ripple.ui.ret = null; ripple.ui.lane = lane; ripple.song.emit(); }, other);
+          await m.waitForFunction((lane) => ripple.ui.lane === lane && !!document.querySelector('#devices [data-midi-monitor]'), other, { timeout: 3000 });
+          await m.waitForTimeout(400);
+          const text = await m.textContent('#devices [data-midi-monitor]');
+          assert.ok(!/Note On/.test(text) && /Nothing yet/.test(text), `the other track's Monitor lists only its own notes: ${text}`);
+          await m.evaluate(() => { ripple.ui.lane = 5; ripple.song.emit(); });
+          await m.waitForFunction(() => /Note On/.test(document.querySelector('#devices [data-midi-monitor]')?.textContent || ''), null, { timeout: 3000 });
+        }
         if (!armed) { await m.evaluate(() => ripple.commands.run('arm')); await m.waitForFunction(() => !ripple.ui.armed.has(5)); }
         await m.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
         await m.waitForFunction(() => !ripple.song.tracks()[5].devices.some((d) => d.kind === 'midiMonitor'));
@@ -4026,6 +4053,28 @@ const shot = process.argv[3];
       await page.click('#toast .toast-action');
       await page.waitForFunction((l) => !ripple.song.tracks()[l].frozen && !ripple.song.placed.has(`frozen-${l}`), lane, { timeout: 10000 });
       assert.ok(await page.evaluate(() => !document.querySelector('.head.frozen')), 'no head shows frozen');
+    }
+
+    // Hardware in renders (M23 bug 2): a track with an External Audio Effect can't be frozen
+    // or exported in the browser (its hardware isn't there): the refusal says so, the export
+    // dialog says it before Export, and nothing is frozen or rendered.
+    {
+      const lane = await page.evaluate(() => ripple.song.audioClips()[0].lane);
+      await page.evaluate((l) => ripple.song.change('Add device', (w, r) => ripple.L.insertDevice(w, r, l, 'externalFx')), lane);
+      await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
+      await page.waitForFunction(() => /This track plays hardware: render it in the desktop app/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
+      await page.waitForTimeout(300);
+      assert.ok(await page.evaluate((l) => !ripple.song.tracks()[l].frozen, lane), 'not frozen');
+      await page.keyboard.press('Control+Shift+R');
+      await page.waitForSelector('#export-box:not([hidden]) .export-hw:not([hidden])', { timeout: 5000 });
+      assert.match(await page.evaluate(() => document.querySelector('.export-hw').textContent), /export it in the desktop app/);
+      const exported = await page.evaluate(() => ripple.lastExport);
+      await page.click('#export-go');
+      await page.waitForFunction(() => /This song plays hardware/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => ripple.lastExport), exported, 'nothing exported');
+      await page.click('#export-cancel');
+      await page.evaluate(() => ripple.song.undo());
+      await page.waitForFunction((l) => !ripple.L.flatDevices(ripple.song.tracks()[l].devices).some((d) => d.kind === 'externalFx'), lane);
     }
 
     // Group freeze (M21): a group of one audio track freezes its bus; the track inside rests

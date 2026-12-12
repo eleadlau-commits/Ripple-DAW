@@ -2169,8 +2169,55 @@ export const FROZEN_WARP_MODE = 'complex';
 
 // Whether a track can be frozen: an audio or instrument track, or a group (its bus: what its
 // tracks play through its devices), not frozen already and not inside a frozen group (`tracks`,
-// when given, to tell).
-export const canFreeze = (t, tracks = null) => !!t && !t.frozen && !(tracks && frozenGroupAbove(tracks, t.lane) != null);
+// when given, to tell). In the browser (`desktop: false`) not one that plays hardware either
+// (playsHardware: it would freeze to silence or dry). freezeRefusal says why not, for the card
+// or the toast; canFreeze is whether it says nothing.
+export const canFreeze = (t, tracks = null, env = {}) => !freezeRefusal(t, tracks, env);
+export function freezeRefusal(t, tracks = null, { desktop = true } = {}) {
+  if (!t) return 'There is no track to freeze';
+  if (t.frozen) return `${t.name || 'The track'} is frozen already`;
+  const above = tracks ? frozenGroupAbove(tracks, t.lane) : null;
+  if (above != null) return `${t.name || 'The track'} is inside ${tracks[above]?.name || 'a group'}, which is frozen`;
+  const lanes = tracks ? [t.lane, ...groupMembers(tracks, t.lane)] : [t.lane];
+  if (!desktop && lanes.some((l) => playsHardware(tracks ? tracks[l] : t))) return HARDWARE_REFUSAL;
+  return null;
+}
+
+// ---- Hardware in renders (M23 referee bug 2) ----
+// A device that hears the audio interface (the engine's live_only) makes a sound that exists only
+// while the interface plays: an External Audio Effect or External Instrument, and CV In, CV Clock
+// In or CV Utility reading an input. An offline render (the browser's, or an export's engine)
+// would leave the hardware out, so the desktop app renders a song with one in real time through
+// the interface (ripple_native::export::render_realtime) and the browser refuses.
+export const HARDWARE_REFUSAL = 'This track plays hardware: render it in the desktop app';
+export const HARDWARE_EXPORT_REFUSAL = 'This song plays hardware: export it in the desktop app';
+export function hearsInterface(d) {
+  if (!d || d.on === false) return false;
+  switch (d.kind) {
+    case 'externalFx': case 'externalInstrument': return true;
+    case 'cvIn': case 'cvClockIn': return Number(d.input) > 0;
+    case 'cvUtility': return Number(d.inA) > 0 || Number(d.inB) > 0;
+    default: return false;
+  }
+}
+// Whether a track plays hardware: switched on, not frozen (its recording plays), with such a
+// device in its chain or as its instrument.
+export function playsHardware(t) {
+  if (!t || !isActive(t) || t.frozen) return false;
+  return flatDevices(t.devices).some(hearsInterface) || instrumentTargets(t).some((x) => !x.off && x.kind === 'externalInstrument');
+}
+// Whether a render hears hardware: of `lanes` (tracks, with a group's tracks; RETURN_LANE + r a
+// return) or, with none, of the whole mix: every track, the returns and the master. Tracks resting
+// in a frozen group make no sound.
+export function rendersHardware(room, tracks, lanes = null) {
+  const returns = returnsOf(room);
+  const ret = (l) => l >= RETURN_LANE && flatDevices(returns[l - RETURN_LANE]?.devices).some(hearsInterface);
+  const track = (l) => !!tracks[l] && frozenGroupAbove(tracks, l) == null && playsHardware(tracks[l]);
+  if (lanes == null) {
+    return tracks.some((t) => t && track(t.lane)) || returns.some((_, r) => ret(RETURN_LANE + r)) || flatDevices(masterOf(room).devices).some(hearsInterface);
+  }
+  return lanes.some((l) => ret(l) || [l, ...groupMembers(tracks, l)].some(track));
+}
 
 // The frozen group a track is inside (the outermost, if several), or null.
 export function frozenGroupAbove(tracks, lane) {
@@ -2750,13 +2797,32 @@ export function tracksOf(world, roomId) {
   // every track); copies of what it made are handed out.
   const last = fixedKept.get(room);
   if (last && last.views.length === views.length && last.views.every((v, i) => v === views[i])) return last.fixed.map(handedOut);
-  const fixed = fixRoutes(views.map(workingTrack));
+  const fixed = withUids(fixRoutes(views.map(workingTrack)));
   // Its devices are frozen and shared from here on (fixRoutes was the last to change them).
   for (const t of fixed) if (!Object.isFrozen(t.devices)) { for (const d of t.devices) Object.freeze(d); Object.freeze(t.devices); }
   fixedKept.set(room, { views, fixed: fixed.map(handedOut) });
   return fixed;
 }
 const fixedKept = new WeakMap(); // room → { views, fixed } of the last tracksOf
+
+// The tracks with song-unique device uids (uidsFix). A track whose uids it fills is handed out
+// with a kept stand-in of its own for those uids, so a sync that skips an unchanged track
+// (song.js) still sends the new keys; the same uids give the same stand-in.
+const uidKept = new WeakMap(); // kept track → Map(uids → stand-in)
+function withUids(tracks) {
+  const lists = uidsFix(tracks.map((t) => ({ prefix: `t${t.lane}.`, devices: t.devices })));
+  return tracks.map((t, i) => {
+    if (lists[i] === t.devices) return t;
+    const out = { ...t, devices: lists[i] };
+    const kept = t[KEPT] || t;
+    const sig = flatDevices(lists[i]).map((d) => d.uid).join(',');
+    let byUids = uidKept.get(kept);
+    if (!byUids) uidKept.set(kept, (byUids = new Map()));
+    if (!byUids.has(sig)) { if (byUids.size > 8) byUids.clear(); byUids.set(sig, Object.freeze({})); }
+    Object.defineProperty(out, KEPT, { value: byUids.get(sig) });
+    return out;
+  });
+}
 
 // Normalising a track is most of tracksOf's time (a tenth of a millisecond each: every device's
 // defaults), so each saved track's is kept, by its text without its lane, name and colour
@@ -3507,9 +3573,10 @@ export const masterOf = (room) => {
   const m = room?.master || {};
   const eq = eqOf(m.eq), comp = compOf({ ...GLUE, ...(m.comp || {}) }), limiter = limiterOf(m.limiter);
   // Songs from before devices[]: the EQ, the glue compressor and the limiter, in that order.
-  const devices = Array.isArray(m.devices)
+  let devices = Array.isArray(m.devices)
     ? chainFix(listOf(m.devices, false, new Set()))
     : [{ id: 'eq', kind: 'eq', ...eq }, { id: 'comp', kind: 'comp', ...comp }, { id: 'limiter', kind: 'limiter', ...limiter }];
+  devices = uidsFix([{ prefix: 'm.', devices }])[0];
   const first = (k) => devices.find((d) => d.kind === k);
   return {
     gain: clamp(num(m.gain, 1), 0, 4),
@@ -3579,7 +3646,10 @@ export function setMaster(world, roomId, changes) {
 // chorus, phaser, multiband, chain, plugins, automation (as a track's) }.
 export function returnsOf(room) {
   const saved = Array.isArray(room?.returns) ? room.returns.slice(0, MAX_RETURNS) : [{}, {}];
-  return saved.map((x, i) => normReturn(x, i));
+  const out = saved.map((x, i) => normReturn(x, i));
+  // Song-unique device uids (uidsFix), as tracks have.
+  uidsFix(out.map((r) => ({ prefix: `r${r.index}.`, devices: r.devices }))).forEach((l, i) => { out[i].devices = l; });
+  return out;
 }
 
 const FX_NAMES = { reverb: 'Reverb', delay: 'Delay' };
@@ -5828,6 +5898,12 @@ const withMacroCount = (out, d) => {
 // One device as saved, made valid (null when it isn't one). `ids` collects the ids seen, so a
 // repeat is dropped; `wet`: a return's defaults (its reverb and delay all wet).
 export function deviceOf(d, wet = false, ids = new Set(), depth = 0) {
+  const out = deviceBodyOf(d, wet, ids, depth);
+  // Its song-unique key (uidsFix), kept as saved.
+  if (out && out.kind !== 'plugin' && isUid(d.uid)) out.uid = d.uid;
+  return out;
+}
+function deviceBodyOf(d, wet, ids, depth) {
   const k = DEVICE_KINDS[d?.kind];
   if (!k || typeof d.id !== 'string' || !ID.test(d.id) || ids.has(d.id)) return null;
   ids.add(d.id);
@@ -6122,11 +6198,67 @@ export function flatDevices(list) {
 export const findDevice = (list, id) => flatDevices(list).find((d) => d.id === id) || (list || []).find((d) => d.id === id) || null;
 const allIds = (list) => new Set([...flatDevices(list).map((d) => d.id), ...allPlugins(list).map((d) => d.id), ...flatDevices(list).filter((d) => isRackKind(d.kind)).flatMap((r) => subChains(r).map((c) => c.id))]);
 // An id for a new device of `kind` that the chain doesn't use: the kind itself, then kind-2...
+// (unique within its track only; `uid` is the song-unique key).
 export function newDeviceId(list, kind) {
   const used = allIds(list);
   if (!used.has(kind)) return kind;
   for (let n = 2; ; n++) if (!used.has(`${kind}-${n}`)) return `${kind}-${n}`;
 }
+
+// ---- Song-unique device keys ----
+//
+// A device's `id` is unique within its track only, so two tracks' MIDI Monitors are both
+// `midiMonitor`. What must tell devices apart across the song (a CV device's or MIDI Monitor's
+// board slot, an External device's meter, ping and latency) keys by `uid` instead: a field of its
+// own (no saved field renamed), kept as saved, left off when a device is made or copied, and
+// filled in (uidsFix) wherever one is missing or already taken, so a song from before has unique
+// keys as soon as it loads and keeps them the next time its track is saved. A filled uid is its
+// place and id (`t3.midiMonitor`, `r0.eq`, `m.limiter`), so the same song gives the same keys.
+const UID = /^[\w.~-]{1,64}$/;
+export const isUid = (u) => typeof u === 'string' && UID.test(u);
+// The key a device is told apart by across the song: its uid, or (a device not yet in a song)
+// its id.
+export const deviceKey = (d) => (isUid(d?.uid) ? d.uid : d?.id ?? '');
+// A device (a rack: with what it holds) without uids, as a copy or a new device starts.
+function withoutUids(d) {
+  return mapDevices([d], (x) => { if (!('uid' in x)) return x; const { uid: _u, ...rest } = x; return rest; })[0];
+}
+// Owners' devices ([{ prefix, devices }], in order) with every device's uid unique among them:
+// the first of a uid keeps it; one missing or taken gets `${prefix}${id}` (then ~2, ~3...).
+// Returns the devices lists, the same list where nothing changed.
+export function uidsFix(owners) {
+  const seen = new Set();
+  const flats = owners.map(({ devices }) => flatDevices(devices));
+  // Whether each device keeps its uid (the first of each); an owner all of whose devices do is
+  // left as it is.
+  const keeps = flats.map((all) => all.map((d) => isUid(d.uid) && !seen.has(d.uid) && !!seen.add(d.uid)));
+  return owners.map(({ prefix, devices }, i) => {
+    if (keeps[i].every(Boolean)) return devices;
+    // The same list filled the same way as last time, while none of its uids is taken.
+    const kept = keeps[i].map(Number).join('');
+    const done = filledOf.get(devices)?.get(prefix);
+    if (done && done.kept === kept && done.uids.every((u) => !seen.has(u))) { for (const u of done.uids) seen.add(u); return done.list; }
+    const keep = new Set(flats[i].filter((_, j) => keeps[i][j]));
+    const uids = [];
+    const list = mapDevices(devices, (d) => {
+      if (d.kind === 'plugin' || keep.has(d)) return d;
+      const base = `${prefix}${d.id}`.slice(0, 60);
+      let uid = base;
+      for (let n = 2; seen.has(uid); n++) uid = `${base}~${n}`;
+      seen.add(uid);
+      uids.push(uid);
+      return { ...d, uid };
+    });
+    if (Object.isFrozen(devices)) {
+      let byPrefix = filledOf.get(devices);
+      if (!byPrefix) filledOf.set(devices, (byPrefix = new Map()));
+      if (byPrefix.size > 64) byPrefix.clear();
+      byPrefix.set(prefix, { kept, uids, list });
+    }
+    return list;
+  });
+}
+const filledOf = new WeakMap(); // a (frozen, shared) devices list → Map(prefix → { uids, list })
 
 // A chain made valid: MIDI effects first (only on instrument tracks), at most DEVICE_SLOTS devices
 // for the engine, and one entry per plug-in in a slot (`plugins`), added at the end if missing.
@@ -6262,6 +6394,8 @@ export function insertDevice(world, roomId, lane, kind, { index, into, settings,
   if (!host && kind === 'drumSampler') return null;
   if (host?.kind === 'instrumentRack' && kind === 'drumSampler') return null;
   if (flatDevices(t.devices).length >= DEVICE_SLOTS) return null;
+  // A new device: never the uid of what its settings came from (a preset, a copy).
+  if (settings && 'uid' in settings) { const { uid: _u, ...rest } = settings; settings = rest; }
   const id = wantId && !allIds(t.devices).has(wantId) && kindOfId(wantId) === kind ? wantId : newDeviceId(t.devices, kind);
   // A rack's chains and devices (a preset's, say) get ids of their own on this track.
   const fresh = isRackKind(kind) && settings?.chains ? copyDevice({ ...settings, id, kind, chains: settings.chains.map((c) => ({ ...c, devices: c.devices || [] })), returns: (settings.returns || []).map((c) => ({ ...c, devices: c.devices || [] })) }, [...t.devices, { id, kind: 'plugin' }]) : null;
@@ -6321,7 +6455,8 @@ function copyDevice(d, list) {
     if (!isRackKind(x.kind)) return { ...x, id };
     return withSubChains({ ...x, id }, subChains(x).map((c) => ({ ...c, id: fresh('chain'), devices: c.devices.map(walk) })));
   };
-  const out = walk(d);
+  // The copy is told apart from the original: its uids are filled in afresh (uidsFix).
+  const out = withoutUids(walk(d));
   // Its macros now move the copies.
   return mapDevices([out], (x) => (isRackKind(x.kind) && x.macros ? { ...x, macros: x.macros.map((m) => ({ ...m, maps: (m.maps || []).map((p) => ({ ...p, device: map.get(p.device) || p.device })) })) } : x))[0];
 }

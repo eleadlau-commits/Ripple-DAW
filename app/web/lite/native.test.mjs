@@ -48,3 +48,24 @@ test("the app's own MIDI input: targets sent once per change, notes handed on, n
   link.receive({ type: 'midiin', pitch: 64, velocity: 90, t: 1.5 });
   assert.deepEqual(heard, [64]);
 });
+
+test('a render that plays hardware asks the app for a real-time render, and Cancel stops it (M23 bug 2)', async () => {
+  const link = new NativeLink({ tracks: 4 });
+  const out = [];
+  link.send = (m) => out.push(m);
+  const seen = [];
+  const done = link.renderKeep([], 0, 4800, (p) => seen.push(p), [2], { realtime: true });
+  assert.deepEqual(out[0], { type: 'render', messages: [], start: 0, frames: 4800, stems: [2], realtime: true });
+  link.receive({ type: 'renderprogress', p: 0.5 });
+  link.cancelRender();
+  assert.deepEqual(out[1], { type: 'rendercancel' });
+  link.receive({ type: 'render', error: 'cancelled' });
+  await assert.rejects(done, { message: 'cancelled' });
+  assert.deepEqual(seen, [0.5]);
+  assert.equal(link.onRenderProgress, null, 'progress let go of');
+  // An offline one says nothing of real time.
+  const off = link.renderKeep([], 0, 10);
+  assert.equal(out[2].realtime, undefined);
+  link.receive({ type: 'render', frames: 10 });
+  assert.equal(await off, 10);
+});

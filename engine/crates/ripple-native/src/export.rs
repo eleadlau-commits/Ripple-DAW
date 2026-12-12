@@ -6,10 +6,13 @@
 //! back, in place. For a 10-minute song that is one 230 MB buffer, where rendering into two
 //! vectors and copying them into a third took three.
 
-use crate::{Backend, Msg};
+use crate::{lined_up, Backend, Msg, RENDER_BLOCK};
 use ripple_engine::master::{Loudness, TruePeak};
 use ripple_engine::{Command, Config, Engine, Taps};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Frames a master pass reads at a time.
 const PASS_BLOCK: usize = 4096;
@@ -232,6 +235,186 @@ pub fn render_export_stems(
     (out, stems)
 }
 
+/// Why a real-time render ([`render_realtime`]) gave no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealtimeError {
+    /// No audio interface is open to play it through.
+    NoInterface,
+    /// Another real-time render is playing.
+    Busy,
+    /// Cancelled.
+    Cancelled,
+    /// The interface stopped (or was changed) before it finished.
+    Stopped,
+}
+
+impl RealtimeError {
+    /// What the page shows.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoInterface => "no audio interface is open to render the hardware through",
+            Self::Busy => "another real-time render is playing",
+            Self::Cancelled => "cancelled",
+            Self::Stopped => "the audio interface stopped during the render",
+        }
+    }
+}
+
+/// A render played by the audio callback ([`crate::external::Played`]): everything it writes
+/// to is made before it starts, so a callback only plays the engine and copies.
+struct Realtime {
+    engine: Engine,
+    out: Rendered,
+    stems: Vec<Rendered>,
+    lag: usize,
+    tap_lags: Vec<usize>,
+    total: usize,
+    /// Frames to play (the export and the longest delay compensation), and played so far.
+    end: usize,
+    at: usize,
+    sl: Vec<f32>,
+    sr: Vec<f32>,
+    /// Frames played, for the control side's progress.
+    played: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    cancelled: bool,
+}
+
+impl crate::external::Played for Realtime {
+    fn play(&mut self, frame: u64, frames: usize) -> bool {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.cancelled = true;
+            return true;
+        }
+        // On the callback's clock: its External devices send out with this callback's
+        // outputs and hear its inputs. One callback's frames a callback, so it stays there.
+        if self.engine.clock() != frame {
+            self.engine.set_clock(frame);
+        }
+        let mut done = 0;
+        while done < frames && self.at < self.end {
+            // The first block is one frame, so the faders start at full level (as offline).
+            let first = if self.at == 0 { 1 } else { RENDER_BLOCK };
+            let n = first.min(self.end - self.at).min(frames - done);
+            self.engine.process(&mut self.sl[..n], &mut self.sr[..n]);
+            if let Some((from, at, len)) = lined_up(self.at, n, self.lag, self.total) {
+                self.out.write(0, at, &self.sl[from..from + len]);
+                self.out.write(1, at, &self.sr[from..from + len]);
+            }
+            if let Some(taps) = self.engine.taps() {
+                for (i, &tl) in self.tap_lags.iter().enumerate() {
+                    if let Some((from, at, len)) = lined_up(self.at, n, tl, self.total) {
+                        let to = &mut self.stems[i];
+                        to.write(0, at, &taps.channel(i, 0)[from..from + len]);
+                        to.write(1, at, &taps.channel(i, 1)[from..from + len]);
+                    }
+                }
+            }
+            self.at += n;
+            done += n;
+        }
+        self.played.store(self.at, Ordering::Relaxed);
+        self.at >= self.end
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        self
+    }
+}
+
+/// How often [`render_realtime`] looks at the render.
+const POLL: Duration = Duration::from_millis(20);
+/// How long a render may wait for its first callback before the interface counts as stopped.
+const FIRST_CALLBACK: Duration = Duration::from_secs(3);
+
+/// Renders like [`render_export_stems`], but in real time through the audio interface: for a
+/// song with a device that hears it (an External Audio Effect or Instrument, CV In), whose
+/// sound exists only as the interface plays (Live renders such a set in real time too). The
+/// engine (from an [`OfflineBuild`], made [`OfflineBuild::realtime`]) is handed to the audio
+/// callback ([`crate::external::begin_render`]) and played in step with the live engine, on
+/// its clock: its devices send out and hear back with each callback, and the delay
+/// compensation their saved latencies ask for lines the hardware up, as live. It takes as long
+/// as the song (plus the compensation); `progress` hears 0..1 now and then, and `cancel`
+/// stops it within a callback. Blocks this thread until it ends. The engine is freed here.
+pub fn render_realtime(
+    mut engine: Engine,
+    frames: u64,
+    mut progress: impl FnMut(f32),
+    cancel: &Arc<AtomicBool>,
+) -> Result<(Rendered, Vec<Rendered>), RealtimeError> {
+    use crate::external::{begin_render, Busy, Ended};
+    let total = frames as usize;
+    let lag = engine.render_latency() as usize;
+    let tap_lags: Vec<usize> = engine.taps().map_or(Vec::new(), |t| {
+        (0..t.len())
+            .map(|i| engine.tap_latency(t.lane(i)) as usize)
+            .collect()
+    });
+    let end = total + tap_lags.iter().copied().fold(lag, usize::max);
+    let stems = (0..tap_lags.len())
+        .map(|_| Rendered::with_frames(total))
+        .collect();
+    engine.set_interface(true);
+    let played = Arc::new(AtomicUsize::new(0));
+    let job = Box::new(Realtime {
+        engine,
+        out: Rendered::with_frames(total),
+        stems,
+        lag,
+        tap_lags,
+        total,
+        end,
+        at: 0,
+        sl: vec![0.0; RENDER_BLOCK],
+        sr: vec![0.0; RENDER_BLOCK],
+        played: played.clone(),
+        cancel: cancel.clone(),
+        cancelled: false,
+    });
+    let rendering = match begin_render(job) {
+        Ok(r) => r,
+        Err((_, Busy::NoInterface)) => return Err(RealtimeError::NoInterface),
+        Err((_, Busy::Rendering)) => return Err(RealtimeError::Busy),
+    };
+    let asked = std::time::Instant::now();
+    progress(0.0);
+    let (job, ended) = loop {
+        std::thread::sleep(POLL);
+        if let Some(back) = rendering.poll() {
+            break back;
+        }
+        if !rendering.started() && asked.elapsed() > FIRST_CALLBACK {
+            if let Some(job) = rendering.withdraw() {
+                drop(job);
+                return Err(RealtimeError::Stopped);
+            }
+        }
+        progress(played.load(Ordering::Relaxed) as f32 / end.max(1) as f32);
+    };
+    // The job made above.
+    let job: Box<Realtime> = match job.into_any().downcast() {
+        Ok(j) => j,
+        Err(_) => return Err(RealtimeError::Stopped),
+    };
+    let Realtime {
+        engine,
+        out,
+        stems,
+        cancelled,
+        at,
+        ..
+    } = *job;
+    drop(engine); // its plug-ins' audio halves, before their control halves
+    match ended {
+        Ended::Closed => Err(RealtimeError::Stopped),
+        Ended::Finished if cancelled => Err(RealtimeError::Cancelled),
+        Ended::Finished if at < end => Err(RealtimeError::Stopped),
+        Ended::Finished => {
+            progress(1.0);
+            Ok((out, stems))
+        }
+    }
+}
+
 /// Where an export's files go on the desktop: the song's own folder (`base`, the app's
 /// projects folder, then the song's title), in its Exports folder; the file's name made safe
 /// for Windows. None for a name with nothing left in it.
@@ -348,6 +531,13 @@ impl OfflineBuild {
             start,
             stems: Vec::new(),
         }
+    }
+
+    /// For [`render_realtime`]: its plug-ins load in VST3's real-time mode (each block has a
+    /// callback's time, not as long as it takes). Before any message is handled.
+    pub fn realtime(mut self) -> Self {
+        self.backend.mode = ripple_vst3::Mode::Realtime;
+        self
     }
 
     /// Taps these tracks (return r as `RETURN_LANE + r`) after their faders while it renders:

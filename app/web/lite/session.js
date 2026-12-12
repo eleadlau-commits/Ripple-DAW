@@ -1838,6 +1838,11 @@ export function createSession({ root, song, engine, change, ui, toast, play, ope
     // A slot or a scene by id (MIDI mapping): as clicking its ▶.
     launchSlotOf: (lane, scene) => (session().slots[lane]?.[scene] || ownerOf(lane)?.group ? launchSlot(lane, scene) : stopTrack(lane)),
     launchSceneOf: (scene) => launchScene(scene),
+    // A controller's track buttons (surface.js): a track's clip stopped, a slot cleared or
+    // selected without launching it, by lane and scene id.
+    stopTrackOf: (lane) => stopTrack(lane),
+    clearSlotOf: (lane, scene) => clear(lane, scene),
+    selectSlotOf: (lane, scene) => { const i = session().scenes.findIndex((s) => s.id === scene); if (i >= 0) select(lane, i); },
     insertScene,
     setBox,
     gridCells,
