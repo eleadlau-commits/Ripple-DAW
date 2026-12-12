@@ -260,12 +260,18 @@ export function soundCards(kit) {
           g.fillRect(xOfFreq(Math.min(20000, f)) * W - devicePixelRatio, 4, 2 * devicePixelRatio, H - 8);
         }
       };
-      const { num, choice } = fxKit(x, live, commit, 'Vocoder', draw);
+      const { num, choice, flag } = fxKit(x, live, commit, 'Vocoder', draw);
       const carrier = group('Carrier',
-        choice('Carrier', 'carrier', L.VOCODER_CARRIERS, { noise: 'Noise', saw: 'Saw', external: 'Track', modulator: 'Itself' }, 'What gets shaped: noise, a saw, another track (pick it below) or the sound itself'),
+        choice('Carrier', 'carrier', L.VOCODER_CARRIERS, { noise: 'Noise', saw: 'Saw', external: 'Track', modulator: 'Itself', tracking: 'Pitch Track' }, 'What gets shaped: noise, a saw, another track (pick it below), the sound itself, or a saw that follows the sound’s own pitch'),
         ...(x.carrier === 'saw' ? [num('Pitch', 'pitch', { min: 12, max: 108, step: 0.1, reset: 48, show: noteName })] : []),
+        ...(x.carrier === 'tracking' ? [
+          num('Low', 'trackLow', { min: 50, max: 500, step: 0.02, reset: 70, show: hz, log: true }),
+          num('High', 'trackHigh', { min: 75, max: 1500, step: 0.02, reset: 800, show: hz, log: true }),
+        ] : []),
         ...(x.carrier === 'external' && t && !t.ret && !t.master ? [sidechainSelect(t, x, true)] : []),
         num('Unvoiced', 'unvoiced', { min: 0, max: 1, step: 0.005, reset: 0, show: pct }),
+        num('Sens.', 'sensitivity', { min: 0, max: 1, step: 0.005, reset: 0.5, show: pct }),
+        buttons(flag('Enhance', 'enhance', 'Even out the carrier’s own spectrum, so a dull or uneven carrier still speaks clearly')),
       );
       const bands = group('Bands',
         param('Bands', { get: () => x.bands, set: (v) => live('bands', Math.round(v)), commit: (v) => commit('Vocoder', 'bands', Math.round(v)), min: 8, max: 40, step: 0.1, reset: 20, show: (v) => String(Math.round(v)) }),

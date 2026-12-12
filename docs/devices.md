@@ -97,8 +97,12 @@ Then one line in `src/kinds.rs`:
   Hybrid Reverb's impulse response: `fx2::HYBRID_MEMORY`).
 - **A MIDI effect**: `Role::Midi`, and implement `Unit::midi` (events in place, in time order,
   with `spare`/`scratch` already sized), `midi_active`, `midi_busy`, `midi_reset`.
-- **Codes.** Taken: 1..29, 32..37, 64..67, 78..86, 91..94, 96..105, 120, 121. Free: 30, 31, 87..90
-  and 95 for audio effects and modulators, 38..47 for MIDI effects, 106 on for anything. A collision fails
+  A MIDI effect can be a modulator too (`.modulator()`, and `modulator: true` on the page's
+  kind, with `maps` in its settings and `kit.mapList` on its card): `kinds/midi_shaper.rs` and
+  `core/devices/midi-shaper.js` are the example. The page shows a MIDI module's card among the
+  MIDI effects (`midifx-ui.js`).
+- **Codes.** Taken: 1..38, 64..67, 78..94, 96..105, 120, 121. Free: 95 for audio effects and
+  modulators, 39..47 for MIDI effects, 106 on for anything. A collision fails
   `kinds::tests::codes_and_names_are_unique` (and the page's `registry.test.js`) as soon as two
   branches meet: take the next free one.
 

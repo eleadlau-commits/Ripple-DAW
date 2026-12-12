@@ -13,15 +13,24 @@ const nearestRate = (beats) => L.ARP_RATES.reduce((best, r) => (Math.abs(Math.lo
 const semis = (v) => (Math.round(v) === 0 ? '—' : `${v > 0 ? '+' : ''}${Math.round(v)} st`);
 
 // ui: { h, param, device, toggle, withAuto(device, fn) (builds fn's knobs as that device's, for
-// automation), controls(el, device) (its place in the chain: drag, duplicate, save, remove) };
+// automation), controls(el, device) (its place in the chain: drag, duplicate, save, remove),
+// own(device) (a registered module's card maker, (live, commit) => element, if it has one) };
 // live(id, field, value) sounds a change, commit(label, id, field, value) makes it one undo step.
-export function midiFxCards(t, { h, param, device, toggle, withAuto, controls }, live0, commit0) {
+export function midiFxCards(t, { h, param, device, toggle, withAuto, controls, own }, live0, commit0) {
   const cards = [];
   t.devices.filter((d) => L.isMidiKind(d.kind)).forEach((x) => {
     const key = x.kind, id = x.id;
     const name = L.deviceName(x);
     const live = (_k, field, v) => live0(id, field, v);
     const commit = (label, _k, field, v) => commit0(label, id, field, v);
+    const mine = own?.(x);
+    if (mine) {
+      const el = withAuto(x, () => mine((field, v) => live0(id, field, v), (label, field, v) => commit0(label, id, field, v)));
+      el.dataset.midifx = key;
+      controls(el, x);
+      cards.push(el);
+      return;
+    }
     const el = withAuto(x, () => {
       const p = (label, field, o) => param(label, { get: () => x[field], set: (v) => live(key, field, v), commit: (v) => commit(name, key, field, v), field, ...o });
       const d = device(name, `midifx ${key}`, x.on, () => commit(`${name} on/off`, key, 'on', !x.on));

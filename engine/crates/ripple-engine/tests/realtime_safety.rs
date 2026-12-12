@@ -331,13 +331,14 @@ fn check(workers: usize) {
             .unwrap();
         }
         // Warped clips: warped as they play (Tones, Re-Pitch with a shape, Complex, Complex
-        // Pro transposed, Beats with an envelope and transposed), and a render that moves with
+        // Pro transposed, Beats with an envelope and transposed, Texture), and a render that moves with
         // its beat; some refused on a full track, their warps going back.
         {
             use ripple_engine::stretch::{ClipWarp, Mode, Sound};
             let pick = round as usize % 3;
             let mode = [Mode::Tones, Mode::Repitch, Mode::Beats][pick];
-            let spectral = [Mode::Complex, Mode::ComplexPro, Mode::Beats][(round as usize / 3) % 3];
+            let spectral = [Mode::Complex, Mode::ComplexPro, Mode::Beats, Mode::Texture]
+                [(round as usize / 3) % 4];
             let b0 = (round % 4) as f64;
             let pts = [(0.0, 0.0), (8.0, 40_000.0)];
             let warp = if mode == Mode::Beats && round % 2 == 0 {
@@ -3857,6 +3858,280 @@ fn instruments_made_when_first_asked_for_never_allocate() {
         ctl.collect();
     }
     assert!(heard > 60, "the instruments sounded in {heard} blocks");
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert_eq!(ctl.status().leaked(), 0);
+    drop(engine);
+}
+
+/// Effects round five (M21): Filter Delay, Looper (recording, playing, overdubbing, doubling,
+/// halving and clearing at odd speeds), Channel EQ, EQ Three, Dynamic Tube and Auto Shift on an
+/// instrument track, a Vocoder with its pitch-tracking carrier, unvoiced detection and Enhance,
+/// and a MIDI Shaper in each of its triggers sending a CC and driving the EQ through its map, all
+/// taking new settings every few blocks of odd sizes: never an allocation or a free inside
+/// `process`.
+#[test]
+fn effects_round_five_never_allocate() {
+    use ripple_engine::chain::{DeviceParams, MacroMap, Order, RackLayout};
+    use ripple_engine::kinds::{
+        auto_shift, channel_eq, dynamic_tube, eq_three, filter_delay, looper, midi_shaper,
+    };
+    use ripple_engine::modulators::ShaperSettings;
+
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 512,
+        tracks: 1,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    ctl.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(SynthSettings::default()),
+    })
+    .unwrap();
+    let notes = (0..24)
+        .map(|i| Note {
+            start: i * 2000,
+            len: 1500,
+            pitch: 48 + (i % 12) as u8,
+            velocity: 0.8,
+        })
+        .collect();
+    ctl.send(Command::AddMidiClip {
+        track: 0,
+        clip: MidiClip {
+            id: 1,
+            start: 0,
+            len: 48_000,
+            notes: Arc::new(Notes::new(notes)),
+        },
+    })
+    .unwrap();
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    let settings = |round: u32| -> [(u16, Vec<f32>); 8] {
+        let on = round % 11 != 5;
+        let x = (round % 10) as f32 / 10.0;
+        let mut fd = filter_delay::FilterDelaySettings {
+            on,
+            dry: x,
+            ..Default::default()
+        };
+        for (k, l) in fd.lines.iter_mut().enumerate() {
+            l.on = !(round + k as u32).is_multiple_of(3);
+            l.sync = round.is_multiple_of(2);
+            l.sixteenths = 1.0 + (round % 16) as f32;
+            l.ms = 1.0 + 2999.0 * x;
+            l.feedback = 0.95 * x;
+            l.freq = 50.0 + 17_000.0 * x;
+        }
+        let mut shape = ShaperSettings {
+            on,
+            sync: round.is_multiple_of(2),
+            beats: 0.25,
+            hz: 8.0,
+            amount: x,
+            smooth: x,
+            ..ShaperSettings::default()
+        };
+        shape.count = 2 + (round % 3) as usize;
+        [
+            (filter_delay::CODE, fd.to_floats().to_vec()),
+            (
+                looper::CODE,
+                looper::LooperSettings {
+                    on,
+                    // Record, play, overdub, stop, in turn, with the odd edit between.
+                    state: looper::State::from_index(
+                        [1, 1, 2, 3, 3, 2, 0, 1][(round / 7) as usize % 8],
+                    ),
+                    bars: [0, 1, 0, 2][(round / 20) as usize % 4],
+                    quantize: round / 30 % 3,
+                    feedback: x,
+                    speed: 24.0 * x - 12.0,
+                    reverse: round % 13 < 4,
+                    monitor: [
+                        looper::Monitor::Always,
+                        looper::Monitor::Never,
+                        looper::Monitor::Recording,
+                    ][(round % 3) as usize],
+                    clear: (round / 90) as f32,
+                    double: (round / 25) as f32,
+                    half: (round / 37) as f32,
+                    output_db: -12.0 * x,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                channel_eq::CODE,
+                channel_eq::ChannelEqSettings {
+                    on,
+                    high_pass: round.is_multiple_of(2),
+                    low_db: 30.0 * x - 15.0,
+                    mid_db: 12.0 - 24.0 * x,
+                    mid_freq: 120.0 + 7000.0 * x,
+                    high_db: 30.0 * x - 15.0,
+                    output_db: 6.0 * x,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                eq_three::CODE,
+                eq_three::EqThreeSettings {
+                    on,
+                    low_db: -70.0 + 76.0 * x,
+                    mid_db: 6.0 - 76.0 * x,
+                    high_db: 6.0 * x,
+                    freq_low: 50.0 + 1000.0 * x,
+                    freq_high: 200.0 + 10_000.0 * x,
+                    mid_on: round % 4 != 1,
+                    slope48: round % 6 < 3,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                dynamic_tube::CODE,
+                dynamic_tube::TubeSettings {
+                    on,
+                    drive_db: 36.0 * x,
+                    tube: dynamic_tube::TubeKind::from_index(round % 3),
+                    bias: x,
+                    envelope: 6.0 * x - 3.0,
+                    tone: 2.0 * x - 1.0,
+                    mix: x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                auto_shift::CODE,
+                auto_shift::AutoShiftSettings {
+                    on,
+                    root: round % 12,
+                    scale: round % 12,
+                    retune_ms: 400.0 * x,
+                    amount: x,
+                    semis: (round % 25) as f32 - 12.0,
+                    vibrato: x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                fx2::VOCODER,
+                fx2::vocoder_floats(
+                    &VocoderSettings {
+                        on,
+                        carrier: [Carrier::Tracking, Carrier::Noise, Carrier::Saw]
+                            [(round % 3) as usize],
+                        bands: 8 + round % 33,
+                        unvoiced: x,
+                        sensitivity: 1.0 - x,
+                        enhance: round % 4 < 2,
+                        track_low: 60.0 + 100.0 * x,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .to_vec(),
+            ),
+            (
+                midi_shaper::CODE,
+                midi_shaper::MidiShaperSettings {
+                    shape,
+                    trigger: [
+                        midi_shaper::Trigger::Free,
+                        midi_shaper::Trigger::Retrigger,
+                        midi_shaper::Trigger::OneShot,
+                    ][(round / 3) as usize % 3],
+                    cc: [0, 1, 74][(round % 3) as usize],
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+        ]
+    };
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut total = 0;
+    for round in 0..900u32 {
+        if round.is_multiple_of(3) {
+            let fresh = round.is_multiple_of(150);
+            for (slot, (code, v)) in settings(round).iter().enumerate() {
+                if fresh {
+                    let device = ctl.device(*code, true, v);
+                    assert!(device.is_some(), "kind {code}");
+                    ctl.send(Command::SetDevice {
+                        track: 0,
+                        slot,
+                        device,
+                    })
+                    .unwrap();
+                } else {
+                    ctl.send(Command::SetDeviceParams {
+                        track: 0,
+                        slot,
+                        params: Box::new(DeviceParams::new(round % 9 != 4, v)),
+                    })
+                    .unwrap();
+                }
+            }
+            if fresh {
+                ctl.send(Command::SetDeviceOrder {
+                    track: 0,
+                    order: Order::new(&[7, 0, 1, 2, 3, 4, 5, 6]),
+                })
+                .unwrap();
+                // The MIDI Shaper moves the Channel EQ's mid gain and the EQ Three's low gain.
+                let mut maps = RackLayout::default();
+                maps.maps[0] = MacroMap {
+                    macro_index: 0,
+                    target: 2,
+                    param: 3,
+                    min: -12.0,
+                    max: 12.0,
+                    log: false,
+                    ..MacroMap::default()
+                };
+                maps.maps[1] = MacroMap {
+                    macro_index: 0,
+                    target: 3,
+                    param: 1,
+                    min: -70.0,
+                    max: 6.0,
+                    log: false,
+                    ..MacroMap::default()
+                };
+                maps.map_count = 2;
+                ctl.send(Command::SetRackLayout {
+                    track: 0,
+                    slot: 7,
+                    layout: Box::new(maps),
+                })
+                .unwrap();
+            }
+        }
+        if round % 100 == 10 {
+            ctl.send(Command::Play).unwrap();
+        }
+        if round % 100 == 95 {
+            ctl.send(Command::Stop).unwrap();
+        }
+        let n = [128, 64, 512, 1, 333][round as usize % 5];
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        ctl.collect();
+    }
     assert_eq!(total, 0, "process touched the allocator {total} times");
     assert_eq!(ctl.status().leaked(), 0);
     drop(engine);

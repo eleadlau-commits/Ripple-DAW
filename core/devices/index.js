@@ -12,5 +12,13 @@ import './drum-synth.js';
 import './mallet.js';
 import './granulator.js';
 import './tension.js';
+// Effects round five.
+import './filter-delay.js';
+import './looper.js';
+import './channel-eq.js';
+import './eq-three.js';
+import './dynamic-tube.js';
+import './auto-shift.js';
+import './midi-shaper.js';
 
 export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS, registerDevice, registerInstrument, instrumentFloats } from './registry.js';

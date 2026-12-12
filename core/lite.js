@@ -1233,8 +1233,11 @@ export function shifterOf(x) {
 }
 
 // Vocoder: the track's sound (the modulator) shapes a carrier: noise, a saw at `pitch` (MIDI
-// note), other tracks (its `sidechain` in devices[], as a compressor's) or itself.
-export const VOCODER_CARRIERS = ['noise', 'saw', 'external', 'modulator'];
+// note), other tracks (its `sidechain` in devices[], as a compressor's), itself, or a saw at its
+// own pitch ('tracking', looked for between `trackLow` and `trackHigh` Hz). `unvoiced` lets noise
+// through where the modulator is a hiss (`sensitivity`: how easily); `enhance` evens out the
+// carrier's spectrum.
+export const VOCODER_CARRIERS = ['noise', 'saw', 'external', 'modulator', 'tracking'];
 export function vocoderOf(x) {
   return {
     on: !!x?.on,
@@ -1251,6 +1254,10 @@ export function vocoderOf(x) {
     depth: clamp(num(x?.depth, 1), 0, 1),
     mix: clamp(num(x?.mix, 1), 0, 1),
     output: clamp(num(x?.output, 0), -36, 24),
+    sensitivity: clamp(num(x?.sensitivity, 0.5), 0, 1),
+    trackLow: clamp(num(x?.trackLow, 70), 50, 500),
+    trackHigh: clamp(num(x?.trackHigh, 800), clamp(num(x?.trackLow, 70), 50, 500) * 1.5, 1500),
+    enhance: !!x?.enhance,
   };
 }
 
@@ -2943,7 +2950,7 @@ export function moveDevice(world, roomId, lane, idOrKind, index) {
 
 // ---- Warping: warp markers, modes and the clip's time map ----
 
-export const WARP_MODES = ['beats', 'tones', 'complex', 'repitch', 'complexpro'];
+export const WARP_MODES = ['beats', 'tones', 'complex', 'repitch', 'complexpro', 'texture'];
 const r5 = (x) => Math.round(x * 1e5) / 1e5;
 
 // A recording's warp: on, the tempo it was played at (bpm), its mode (Ableton's: Beats,
@@ -2969,6 +2976,9 @@ export function warpOf(item) {
   const tr = Math.round(clamp(num(w.transpose, 0), -48, 48) * 100) / 100;
   if (tr) out.transpose = tr;
   if (w.formants != null) out.formants = clamp(Math.round(num(w.formants, 100)), 0, 100);
+  // Texture's grain size and flux (0..100; engine stretch.rs texture_grain: 10 to 250 ms).
+  if (w.grain != null) out.grain = clamp(Math.round(num(w.grain, 40)), 0, 100);
+  if (w.flux != null) out.flux = clamp(Math.round(num(w.flux, 0)), 0, 100);
   if (kept.length) out.markers = kept;
   return out;
 }
@@ -5077,8 +5087,8 @@ Object.assign(DEVICE_KINDS, {
   },
   vocoder: {
     code: 20, name: 'Vocoder', role: 'audio', settings: (x) => vocoderOf(x),
-    layout: ['on', ['carrier', VOCODER_CARRIERS], 'bands', 'low', 'high', 'bandwidth', 'formant', 'attack', 'release', 'pitch', 'unvoiced', 'depth', 'mix', 'output'],
-    params: [kp('formant', 'Vocoder formant', -12, 12, 'st'), kp('depth', 'Vocoder depth', 0, 1), kp('mix', 'Vocoder dry/wet', 0, 1)],
+    layout: ['on', ['carrier', VOCODER_CARRIERS], 'bands', 'low', 'high', 'bandwidth', 'formant', 'attack', 'release', 'pitch', 'unvoiced', 'depth', 'mix', 'output', 'sensitivity', 'trackLow', 'trackHigh', 'enhance'],
+    params: [kp('formant', 'Vocoder formant', -12, 12, 'st'), kp('depth', 'Vocoder depth', 0, 1), kp('mix', 'Vocoder dry/wet', 0, 1), kp('unvoiced', 'Vocoder unvoiced', 0, 1), kp('sensitivity', 'Vocoder sensitivity', 0, 1)],
     // Then the track sidechain it hears as its carrier (1 + its index in sidechainsOf), 0 none.
     floats: (x, ctx, v) => [...v, ctx?.key ?? 0],
   },

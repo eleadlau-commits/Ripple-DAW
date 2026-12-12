@@ -47,6 +47,13 @@ registry! {
         drum_synth,
         modal,
         tension,
+        filter_delay,
+        looper,
+        channel_eq,
+        eq_three,
+        dynamic_tube,
+        auto_shift,
+        midi_shaper,
     ],
 }
 

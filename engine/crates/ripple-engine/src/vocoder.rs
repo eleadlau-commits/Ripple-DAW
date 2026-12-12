@@ -1,8 +1,12 @@
 //! Vocoder: the track's sound (the modulator) is split into 8 to 40 bands; each band's level
 //! opens the same band of a carrier: the sidechain (another track, say a synth), noise, a saw
-//! at a set pitch, or the modulator itself. Formant shift moves the carrier's bands against the
-//! modulator's; unvoiced adds noise where the modulator is bright (sibilants); depth blends
-//! towards a flat spectrum.
+//! at a set pitch, a saw that follows the modulator's own pitch (pitch tracking, within a
+//! range), or the modulator itself. Formant shift moves the carrier's bands against the
+//! modulator's; depth blends towards a flat spectrum. Unvoiced detection hears when the
+//! modulator is a hiss rather than a tone (its energy mostly high: an s, a t, breath) and lets
+//! noise through there, so consonants stay clear whatever the carrier; its sensitivity sets how
+//! easily. Enhance evens out the carrier's own spectrum (each carrier band divided by its own
+//! level), so a dull or uneven carrier still speaks clearly.
 //!
 //! Sources (published descriptions; no code was copied):
 //! * the channel vocoder is Homer Dudley's ("The Vocoder", Bell Labs Record, 1939), in its
@@ -11,7 +15,14 @@
 //! * the band passes are Robert Bristow-Johnson's cookbook band pass (constant 0 dB peak), their
 //!   Q from the bandwidth in octaves: Q = 1 / (2 sinh(ln 2 / 2 · BW));
 //! * the saw is band-limited with polyBLEP (Välimäki & Huovilainen, "Antialiasing oscillators in
-//!   subtractive synthesis", IEEE Signal Processing Magazine, 2007).
+//!   subtractive synthesis", IEEE Signal Processing Magazine, 2007);
+//! * pitch tracking is YIN (de Cheveigné & Kawahara, JASA 2002), Auto Shift's tracker
+//!   ([`crate::kinds::auto_shift::PitchTracker`]);
+//! * the voiced/unvoiced decision by the share of energy above about 4 kHz is the classic
+//!   channel-vocoder one (B. Gold and C. M. Rader, "The channel vocoder", IEEE Trans. Audio and
+//!   Electroacoustics 15(4), 1967; Zölzer, DAFX, section 8.3.2);
+//! * Enhance is per-band automatic gain control of the carrier (spectral flattening), as in
+//!   Zölzer, DAFX, section 8.3.
 //!
 //! The bands are kept as arrays side by side (one array per coefficient and state), so the
 //! compiler runs several bands per instruction.
@@ -21,7 +32,7 @@ use crate::fx2::{flush, note_hz, one_pole, Noise};
 use crate::SAMPLE_RATE;
 
 const FS: f32 = SAMPLE_RATE as f32;
-pub const VOCODER_FLOATS: usize = 14;
+pub const VOCODER_FLOATS: usize = 18;
 pub const MAX_BANDS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,6 +42,8 @@ pub enum Carrier {
     Saw,
     External,
     Modulator,
+    /// A saw at the modulator's own pitch.
+    Tracking,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +67,13 @@ pub struct VocoderSettings {
     pub depth: f32,
     pub mix: f32,
     pub output_db: f32,
+    /// How easily the modulator counts as unvoiced, 0..1.
+    pub sensitivity: f32,
+    /// The pitch-tracking carrier's range, Hz.
+    pub track_low: f32,
+    pub track_high: f32,
+    /// Evens out the carrier's spectrum.
+    pub enhance: bool,
 }
 
 impl Default for VocoderSettings {
@@ -73,6 +93,10 @@ impl Default for VocoderSettings {
             depth: 1.0,
             mix: 1.0,
             output_db: 0.0,
+            sensitivity: 0.5,
+            track_low: 70.0,
+            track_high: 800.0,
+            enhance: false,
         }
     }
 }
@@ -80,7 +104,7 @@ impl Default for VocoderSettings {
 impl VocoderSettings {
     /// on, carrier (noise saw external modulator), bands, low (Hz), high (Hz), bandwidth,
     /// formant (semitones), attack (ms), release (ms), pitch (MIDI note), unvoiced, depth,
-    /// mix, output (dB).
+    /// mix, output (dB), sensitivity, tracking low (Hz), tracking high (Hz), enhance.
     pub fn from_floats(v: &[f32]) -> Option<Self> {
         if v.len() < VOCODER_FLOATS {
             return None;
@@ -91,6 +115,7 @@ impl VocoderSettings {
                 1 => Carrier::Saw,
                 2 => Carrier::External,
                 3 => Carrier::Modulator,
+                4 => Carrier::Tracking,
                 _ => Carrier::Noise,
             },
             bands: (v[2].max(0.0) as u32).clamp(8, MAX_BANDS as u32),
@@ -105,6 +130,10 @@ impl VocoderSettings {
             depth: v[11].clamp(0.0, 1.0),
             mix: v[12].clamp(0.0, 1.0),
             output_db: v[13].clamp(-36.0, 24.0),
+            sensitivity: v[14].clamp(0.0, 1.0),
+            track_low: v[15].clamp(50.0, 500.0),
+            track_high: v[16].clamp(v[15].clamp(50.0, 500.0) * 1.5, 1500.0),
+            enhance: v[17] != 0.0,
         })
     }
 }
@@ -129,6 +158,18 @@ pub fn band_pass(freq: f32, q: f32) -> (f32, f32, f32) {
     let alpha = w.sin() / (2.0 * q);
     let a0 = 1.0 + alpha;
     (alpha / a0, -2.0 * w.cos() / a0, (1.0 - alpha) / a0)
+}
+
+/// How unvoiced the modulator sounds, 0..1: its share of energy above the split (`high` over
+/// `full`, two followers' levels) against a threshold that `sensitivity` lowers. A soft step,
+/// so the noise fades in rather than switching.
+pub fn unvoiced_share(high: f32, full: f32, sensitivity: f32) -> f32 {
+    if full < 1e-6 {
+        return 0.0;
+    }
+    let ratio = (high / full).clamp(0.0, 1.0);
+    let thr = 0.65 - 0.55 * sensitivity.clamp(0.0, 1.0);
+    ((ratio - thr) / 0.15 + 0.5).clamp(0.0, 1.0)
 }
 
 /// The bands' coefficients and states, side by side.
@@ -181,9 +222,17 @@ impl Bank {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Vocoder {
     s: VocoderSettings,
+    /// The modulator's pitch, for the tracking carrier, and the saw's step now.
+    tracker: crate::kinds::auto_shift::PitchTracker,
+    track_step: f32,
+    /// The carrier's own band levels (Enhance).
+    c_env: crate::fx2::Floats<MAX_BANDS>,
+    full_env: f32,
+    /// How unvoiced the modulator was at the end of the last block.
+    share: f32,
     modulator: Bank,
     carrier: [Bank; 2],
     env: crate::fx2::Floats<MAX_BANDS>,
@@ -228,6 +277,7 @@ impl Vocoder {
             self.noise = noise;
             self.gains = Self::gains(s);
         }
+        self.tracker.range(s.track_low, s.track_high);
         let n = s.bands.clamp(8, MAX_BANDS as u32);
         let spacing = (s.high.max(s.low * 2.0) / s.low).log2() / (n - 1) as f32;
         let q = band_q(spacing * s.bw);
@@ -247,6 +297,27 @@ impl Vocoder {
         self.s = *s;
     }
 
+    /// Enhance: the carrier's own band levels (followed on the left's bands, used for both) and
+    /// each band divided by its level, so the carrier is flat. Kept out of line, off the hot
+    /// path when Enhance is off.
+    #[inline(never)]
+    fn enhance(&mut self, follow: bool, nb: usize, c_out: &mut [f32; MAX_BANDS]) {
+        if follow {
+            for k in 0..nb {
+                let level = c_out[k].abs();
+                let a = if level > self.c_env.0[k] {
+                    self.att
+                } else {
+                    self.rel
+                };
+                self.c_env.0[k] += a * (level - self.c_env.0[k]);
+            }
+        }
+        for k in 0..nb {
+            c_out[k] *= 0.3 / (self.c_env.0[k] + 1e-3);
+        }
+    }
+
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>) {
         if !self.s.on {
             return;
@@ -260,8 +331,16 @@ impl Vocoder {
             (Carrier::External, None) => Carrier::Noise,
             (c, _) => c,
         };
-        let saw_step = note_hz(s.pitch) / FS;
+        let mut saw_step = note_hz(s.pitch) / FS;
+        if self.track_step == 0.0 {
+            self.track_step = (s.track_low * 2.0).min(s.track_high) / FS;
+        }
         let a_hi = one_pole(4000.0);
+        // How unvoiced, from the followers' levels: once a block (they move over milliseconds),
+        // glided across it.
+        let share_from = self.share;
+        let share_to = unvoiced_share(self.hi_env, self.full_env, s.sensitivity);
+        self.share = share_to;
         let mut m_out = [0.0f32; MAX_BANDS];
         let mut c_out = [0.0f32; MAX_BANDS];
         for i in 0..n {
@@ -270,6 +349,14 @@ impl Vocoder {
             let dry = from[1] + (to[1] - from[1]) * t;
             let (l, r) = (left[i], right[i]);
             let m = 0.5 * (l + r);
+            if carrier == Carrier::Tracking {
+                if self.tracker.push(m) {
+                    if let Some(hz) = self.tracker.pitch() {
+                        self.track_step = hz / FS;
+                    }
+                }
+                saw_step = self.track_step;
+            }
             // Analyse: each band's level.
             self.modulator.tick(nb, m, &mut m_out);
             let mut mean = 0.0f32;
@@ -287,7 +374,7 @@ impl Vocoder {
             // The carrier this frame.
             let (cl, cr) = match carrier {
                 Carrier::Noise => (self.noise.sample(), self.noise.sample()),
-                Carrier::Saw => {
+                Carrier::Saw | Carrier::Tracking => {
                     let v = 2.0 * self.saw - 1.0 - poly_blep(self.saw, saw_step);
                     self.saw = (self.saw + saw_step).fract();
                     (v, v)
@@ -304,6 +391,9 @@ impl Vocoder {
             let mut out = [0.0f32; 2];
             for (c, x) in [cl, cr].into_iter().enumerate() {
                 self.carrier[c].tick(nb, x, &mut c_out);
+                if s.enhance {
+                    self.enhance(c == 0, nb, &mut c_out);
+                }
                 let mut sum = 0.0f32;
                 for k in 0..nb {
                     let g = s.depth * self.env.0[k] + (1.0 - s.depth) * mean;
@@ -311,13 +401,21 @@ impl Vocoder {
                 }
                 out[c] = sum * self.makeup;
             }
-            // Unvoiced: noise where the modulator is bright.
+            // Unvoiced: noise where the modulator is a hiss rather than a tone.
             if s.unvoiced > 0.0 {
                 self.hi_lp += a_hi * (m - self.hi_lp);
                 let hi = (m - self.hi_lp).abs();
                 let a = if hi > self.hi_env { self.att } else { self.rel };
                 self.hi_env += a * (hi - self.hi_env);
-                let u = s.unvoiced * self.hi_env * 2.0;
+                let full = m.abs();
+                let a = if full > self.full_env {
+                    self.att
+                } else {
+                    self.rel
+                };
+                self.full_env += a * (full - self.full_env);
+                let share = share_from + (share_to - share_from) * t;
+                let u = s.unvoiced * share * self.full_env * 2.0;
                 out[0] += u * self.noise.sample();
                 out[1] += u * self.noise.sample();
             }
@@ -334,6 +432,10 @@ impl Vocoder {
         }
         flush(&mut self.hi_lp);
         flush(&mut self.hi_env);
+        flush(&mut self.full_env);
+        for e in &mut self.c_env.0 {
+            flush(e);
+        }
     }
 }
 
@@ -454,5 +556,92 @@ mod tests {
         v[0] = 1.0;
         v[2] = 99.0;
         assert_eq!(VocoderSettings::from_floats(&v).unwrap().bands, 40);
+    }
+
+    #[test]
+    fn the_tracking_carrier_follows_the_modulators_pitch() {
+        // A modulator at 220 Hz (with harmonics): the tracking saw sits on 220 Hz, so the
+        // output's energy is at its harmonics, not between them.
+        let m: Vec<f32> = (0..48_000)
+            .map(|i| {
+                let t = i as f32 / FS;
+                0.3 * (std::f32::consts::TAU * 220.0 * t).sin()
+                    + 0.2 * (std::f32::consts::TAU * 440.0 * t).sin()
+                    + 0.1 * (std::f32::consts::TAU * 660.0 * t).sin()
+            })
+            .collect();
+        let y = run(
+            VocoderSettings {
+                on: true,
+                carrier: Carrier::Tracking,
+                bands: 32,
+                ..Default::default()
+            },
+            &m,
+            None,
+        );
+        let tail = &y[12_000..];
+        assert!(energy(tail, 440.0) > 10.0 * energy(tail, 330.0));
+        assert!(energy(tail, 220.0) > 10.0 * energy(tail, 275.0));
+        let mut v = [0.0f32; VOCODER_FLOATS];
+        v[1] = 4.0;
+        v[15] = 100.0;
+        v[16] = 120.0;
+        let s = VocoderSettings::from_floats(&v).unwrap();
+        assert_eq!(s.carrier, Carrier::Tracking);
+        assert_eq!((s.track_low, s.track_high), (100.0, 150.0));
+    }
+
+    #[test]
+    fn unvoiced_detection_lets_noise_through_only_for_hiss() {
+        assert_eq!(unvoiced_share(0.0, 0.0, 1.0), 0.0);
+        assert_eq!(unvoiced_share(0.05, 1.0, 0.5), 0.0);
+        assert_eq!(unvoiced_share(0.9, 1.0, 0.5), 1.0);
+        assert!(unvoiced_share(0.3, 1.0, 1.0) > unvoiced_share(0.3, 1.0, 0.0));
+        // A low tone through a saw carrier: unvoiced adds (almost) nothing. A hiss: noise.
+        let s = VocoderSettings {
+            on: true,
+            carrier: Carrier::Saw,
+            unvoiced: 1.0,
+            ..Default::default()
+        };
+        let tone = sine(200.0, 0.5, 24_000);
+        let mut n = Noise(3);
+        let mut hp = 0.0f32;
+        let hiss: Vec<f32> = (0..24_000)
+            .map(|_| {
+                let x = n.sample();
+                let y = x - hp;
+                hp = x;
+                0.3 * y
+            })
+            .collect();
+        let with =
+            |x: &[f32], u: f32| rms(&run(VocoderSettings { unvoiced: u, ..s }, x, None)[8000..]);
+        assert!(with(&tone, 1.0) < 1.1 * with(&tone, 0.0));
+        assert!(with(&hiss, 1.0) > 1.5 * with(&hiss, 0.0));
+    }
+
+    #[test]
+    fn enhance_evens_out_a_dull_carrier() {
+        // An external carrier that is loud low and quiet high: with Enhance the high band
+        // the modulator asks for comes through far stronger.
+        let m = sine(4000.0, 0.5, 48_000);
+        let key: Vec<f32> = (0..48_000)
+            .map(|i| {
+                let t = i as f32 / FS;
+                0.5 * (std::f32::consts::TAU * 200.0 * t).sin()
+                    + 0.005 * (std::f32::consts::TAU * 4000.0 * t).sin()
+            })
+            .collect();
+        let s = VocoderSettings {
+            on: true,
+            carrier: Carrier::External,
+            bands: 32,
+            ..Default::default()
+        };
+        let plain = run(s, &m, Some(&key));
+        let even = run(VocoderSettings { enhance: true, ..s }, &m, Some(&key));
+        assert!(energy(&even[12_000..], 4000.0) > 10.0 * energy(&plain[12_000..], 4000.0));
     }
 }

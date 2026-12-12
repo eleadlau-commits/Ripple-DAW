@@ -361,3 +361,27 @@ MIT licence (Plaits, Rings, stmlib; DaisySP's is the same text):
 | ARA's VST3 interfaces (`IMainFactory`, `IPlugInEntryPoint`, `IPlugInEntryPoint2`, their IIDs and the "ARA Main Factory Class" category) | `ARAVST3.h` of the same release (Apache-2.0), written out in Rust in the style of the `vst3` crate's bindings (MIT/Apache-2.0) |
 | How a host drives ARA (document controller and its editing cycles, playback renderer roles, region changes only while a renderer is switched off, partial persistence) | The headers' own documentation and `ARA_API.pdf` of the same release; no code from Celemony's ARA_Library or examples was used |
 
+
+## Effects round five (M21: `engine/crates/ripple-engine/src/kinds/{filter_delay,looper,channel_eq,eq_three,dynamic_tube,auto_shift,midi_shaper}.rs`, `vocoder.rs`, `stretch.rs` Texture; `core/devices/{filter-delay,looper,channel-eq,eq-three,dynamic-tube,auto-shift,midi-shaper}.js`)
+
+No third-party code was copied or translated for these: each is written from the published
+descriptions below. (Airwindows, DaisySP and Signalsmith were considered; none had a module that
+matched these devices closely enough to port as it stands.) The controls each device has follow
+the public Live 12 manual's chapters of the same names; nothing was taken from Ableton's software.
+
+| What | Source |
+|---|---|
+| EQ Three's crossovers (Linkwitz-Riley, 24 dB as two Butterworth second-order sections, 48 dB as two fourth-order Butterworth filters) and the allpass that keeps the low band in phase | S. H. Linkwitz, "Active crossover networks for noncoincident drivers", JAES 24(1), 1976; D. Self, *The Design of Active Crossovers* (Focal Press, 2011), ch. 4 |
+| Channel EQ's and EQ Three's sections (shelves, bell, Butterworth high and low passes, allpass) | R. Bristow-Johnson, "Cookbook formulae for audio EQ biquad filter coefficients" (the "Audio EQ Cookbook") |
+| Channel EQ's mid band narrowing as its gain grows (proportional Q) | D. Self, *Small Signal Audio Design*, 3rd ed. (Focal Press, 2020), ch. 15 |
+| Dynamic Tube's biased, asymmetric soft-clipping curve as a tube stage | J. Pakarinen and D. T. Yeh, "A review of digital techniques for modeling vacuum-tube guitar amplifiers", Computer Music Journal 33(2), 2009; D. T. Yeh, J. S. Abel and J. O. Smith, "Simplified, physically-informed models of distortion and overdrive guitar effects pedals", DAFx-07 |
+| Envelope followers (Dynamic Tube's bias envelope, the Vocoder's unvoiced detector) | U. Zölzer (ed.), *DAFX: Digital Audio Effects*, 2nd ed. (Wiley, 2011), ch. 4 |
+| DC blockers | J. O. Smith, *Introduction to Digital Filters* (CCRMA), "DC blocker" |
+| Filter Delay's band passes (topology-preserving state-variable filter) | V. Zavalishin, *The Art of VA Filter Design*, rev. 2.1.2 (2020), ch. 4 |
+| Filter Delay's and Looper's delay lines and interpolated reads | J. O. Smith, *Physical Audio Signal Processing* (CCRMA, 2010), "Delay lines" |
+| Auto Shift's and the Vocoder's pitch tracker (YIN: difference function, cumulative mean normalised difference, absolute threshold, parabolic interpolation) | A. de Cheveigné and H. Kawahara, "YIN, a fundamental frequency estimator for speech and music", JASA 111(4), 2002 |
+| Auto Shift's correction (a glide of the shift towards the nearest scale note, at a retune speed) | H. A. Hildebrand, US patent 5,973,252 (1999, expired): its description only |
+| Auto Shift's shifting (Shifter's grains, each started where it best continues the other) | W. Verhelst and M. Roelands, "An overlap-add technique based on waveform similarity (WSOLA)", ICASSP 1993 |
+| The Vocoder's voiced/unvoiced decision (share of energy above about 4 kHz) and Enhance (per-band gain control of the carrier) | B. Gold and C. M. Rader, "The channel vocoder", IEEE Trans. Audio and Electroacoustics 15(4), 1967; Zölzer, *DAFX*, section 8.3 |
+| Texture warp mode (Hann grains at half-grain hops that sum to one, read from where the warp map puts them, scattered by a fixed hash per grain) | C. Roads, *Microsound* (MIT Press, 2001), ch. 3 and 5; B. Truax, "Real-time granular synthesis with a digital signal processor", Computer Music Journal 12(2), 1988 |
+| The MIDI Shaper's curve (piecewise-linear breakpoints, as the Shaper modulator's) | standard breakpoint envelope; no source code |

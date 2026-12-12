@@ -1013,7 +1013,7 @@ test('round two devices: Echo, Drum Buss, Roar, Shifter, Vocoder, Hybrid Reverb 
   assert.equal(v[4 + 8 * 2 + 1], L.ROAR_SHAPES.indexOf('crush'));
   assert.equal(L.deviceFloats(d('echo')).length, 25);
   assert.equal(L.deviceFloats(d('hybrid'))[1], L.HYBRID_KINDS.indexOf('plate'));
-  assert.equal(L.deviceFloats(d('vocoder')).length, 15, 'settings, then the sidechain it hears as its carrier');
+  assert.equal(L.deviceFloats(d('vocoder')).length, 19, 'settings, then the sidechain it hears as its carrier');
   // Automation by instance: dev:<id>:<field>, in the kind's float layout.
   assert.deepEqual(L.kindParams('hybrid').map((p) => p.field), ['predelay', 'blend', 'mix']);
   assert.equal(L.layoutIndex('echo', 'mix'), 23);
@@ -1041,7 +1041,7 @@ test('each Vocoder hears a sidechain of its own as its carrier; a loop lets it g
   assert.deepEqual(r.keyTaps, [2, 1, 2, 1], 'pre listens before the faders');
   const m = L.devicesMessage(t[3].devices, new L.DeviceSlots());
   assert.equal('carriers' in m, false, 'no carriers of their own: the routes carry them');
-  assert.deepEqual(m.units.filter((u) => u.code === 20).map((u) => u.floats[14]), [2, 3, 4, 0]);
+  assert.deepEqual(m.units.filter((u) => u.code === 20).map((u) => u.floats[18]), [2, 3, 4, 0]);
   const slots = new L.DeviceSlots();
   const m2 = L.devicesMessage(t[3].devices, slots);
   assert.equal(m2.units.find((u) => u.slot === slots.slot('comp-2')).floats[7], 1, 'the keyed compressor hears sidechain 0');

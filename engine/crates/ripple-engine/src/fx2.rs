@@ -355,6 +355,10 @@ pub fn vocoder_floats(s: &VocoderSettings, key: Option<usize>) -> [f32; VOCODER_
         s.depth,
         s.mix,
         s.output_db,
+        s.sensitivity,
+        s.track_low,
+        s.track_high,
+        s.enhance as u32 as f32,
         key.map_or(0.0, |k| (k + 1) as f32),
     ]
 }
