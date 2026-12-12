@@ -308,9 +308,11 @@ its takes.
 
 **Autosave:** while the song has unsaved changes it is kept in the app's own storage
 (IndexedDB) about 30 s after each change and whenever the window is hidden. If Workspace
-crashes or is closed without saving, the next start offers **Recover unsaved changes** with
-the time they were kept. Nothing is replaced without asking, and saving the song (Ctrl+S)
-clears the kept copy.
+crashes, is killed or is closed without saving, the next start that opens empty brings the song
+back by itself with a **Recovered** note (OK keeps it, still unsaved; Discard goes back to an
+empty song); a start that opens another song (the demo, Flowstate's) offers **Recover unsaved
+changes** instead. Nothing is replaced without asking, and saving the song (Ctrl+S) clears the
+kept copy. A damaged song file is refused with a message and the open song stays as it was.
 
 **Session View:** Tab (or **Session** in the header) opens Ableton's clip-launch grid above the
 arrangement: a column per track, a row per scene, scene launch buttons on the right. Drag a clip
@@ -691,6 +693,14 @@ cd ..
 scripts/build-web.sh && node app/web/worklet.test.mjs
 node --test core/tests/*.test.js app/web/lite/*.test.mjs
 node scripts/check-lite.cjs                  # headless browser check; serve the repo root on :8765 first
+SOAK_MINUTES=30 node scripts/check-soak.cjs  # the soak (nightly in CI: .github/workflows/soak.yml)
 ```
+
+The robustness sweeps (M24) are seeded and bounded on every PR, and run longer on request:
+`FUZZ_RUNS=5000 node --test core/tests/fuzz.test.js` (damaged songs open or are refused cleanly),
+`PROPS_RUNS=200 node --test app/web/lite/props.test.mjs` (random edits undo and redo to the same
+song, and the engine holds what a fresh open does), `AHEAD_RANDOM_SEEDS=20 cargo test --release
+-p ripple-engine --test ahead_random` (tracks ahead and the worker threads under random arm and
+disarm, bit for bit).
 
 See `CLAUDE.md` for the standard setup and the rules.

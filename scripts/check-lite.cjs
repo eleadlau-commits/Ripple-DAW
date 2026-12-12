@@ -4449,6 +4449,35 @@ const shot = process.argv[3];
     assert.ok(await again.evaluate(() => ripple.song.room.finished?.media && !!ripple.song.files[ripple.song.room.finished.media]), 'and its files');
     assert.ok(await again.evaluate(() => document.getElementById('recover').hidden), 'nothing more to recover');
 
+    // Crash recovery (M24): the app is killed with unsaved changes; opened again empty, it
+    // brings the song back by itself, with a "Recovered" note, unsaved and kept from then on.
+    await again.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'After the crash'; }));
+    await again.evaluate(() => ripple.autosave.flush());
+    await again.close({ runBeforeUnload: false });
+    const back = await ctx.newPage();
+    back.on('pageerror', (e) => errors.push(`recovered: ${e.message}`));
+    await back.goto(url);
+    await back.waitForSelector('#recover.recovered:not([hidden])', { timeout: 15000 });
+    assert.match(await back.textContent('#recover-text'), /^Recovered “After the crash” from today at .*It isn't saved yet\.$/);
+    assert.equal(await back.textContent('#recover-go'), 'OK');
+    assert.ok(await back.evaluate(() => ripple.song.room.title === 'After the crash' && ripple.song.dirty), 'opened, unsaved');
+    assert.equal(await back.evaluate(() => ripple.song.clips().length), keptClips, 'with every clip');
+    await back.waitForFunction(async () => (await ripple.autosave.pending()).length === 0 && (await ripple.autosave.store.records()).length === 1, null, { timeout: 10000 });
+    await back.click('#recover-go');
+    assert.ok(await back.evaluate(() => document.getElementById('recover').hidden), 'the note goes');
+    // Discard from the note goes back to an empty song and keeps nothing.
+    await back.evaluate(() => ripple.autosave.flush());
+    await back.close({ runBeforeUnload: false });
+    const fresh = await ctx.newPage();
+    fresh.on('pageerror', (e) => errors.push(`discard recovered: ${e.message}`));
+    await fresh.goto(url);
+    await fresh.waitForSelector('#recover.recovered:not([hidden])', { timeout: 15000 });
+    fresh.once('dialog', (d) => d.accept());
+    await fresh.click('#recover-discard');
+    await fresh.waitForFunction(async () => !ripple.song.dirty && ripple.song.clips().length === 0 && (await ripple.autosave.store.records()).length === 0, null, { timeout: 10000 });
+    assert.ok(await fresh.evaluate(() => document.getElementById('recover').hidden), 'nothing left to recover');
+    await fresh.close();
+
     // The engine's worker threads in the browser (M23), in a context of their own.
     await require('./check-threads.cjs').checkThreads(browser, url);
 
