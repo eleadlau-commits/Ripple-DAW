@@ -6,6 +6,7 @@
 //! maps MIDI CC 7 to the Gain (IMidiMapping). A hidden parameter (id 6) makes it a tempo-synced
 //! look-ahead: it then really delays its audio by a sixty-fourth note at the tempo it is played
 //! at, and reports that as its latency without telling the host (as such plug-ins often don't).
+//! Its window is a headless stub (`StubView`), for the host's window plumbing.
 //! Not shipped.
 
 #![allow(non_upper_case_globals)]
@@ -530,6 +531,111 @@ static TEMPO_LATENCY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 struct GainController {
     gain: Cell<f64>,
     handler: Cell<*mut IComponentHandler>,
+    /// Its window, while one is made.
+    view: std::cell::RefCell<Option<std::rc::Rc<ViewShared>>>,
+}
+
+/// Its window: a headless stub (it draws nothing and takes any parent, of any platform type),
+/// so a host's window plumbing can be tested anywhere. It tells the host when it is attached
+/// and removed (an edit of hidden parameter 9: 1, then 0), asks for a new size when hidden
+/// parameter 8 is set (its value times 1000 pixels wide, half as tall), is 320 × 200 at
+/// first, and is never smaller than 200 × 100.
+struct ViewShared {
+    frame: Cell<*mut IPlugFrame>,
+    me: Cell<*mut IPlugView>,
+    size: Cell<(i32, i32)>,
+    handler: Cell<*mut IComponentHandler>,
+}
+
+impl ViewShared {
+    unsafe fn say(&self, value: f64) {
+        if let Some(h) = ComRef::from_raw(self.handler.get()) {
+            h.performEdit(9, value);
+        }
+    }
+
+    unsafe fn ask_size(&self, w: i32, h: i32) {
+        let mut r = ViewRect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        if let Some(f) = ComRef::from_raw(self.frame.get()) {
+            f.resizeView(self.me.get(), &mut r);
+        }
+    }
+}
+
+struct StubView {
+    s: std::rc::Rc<ViewShared>,
+}
+
+impl Class for StubView {
+    type Interfaces = (IPlugView,);
+}
+
+impl IPlugViewTrait for StubView {
+    unsafe fn isPlatformTypeSupported(&self, _type: FIDString) -> tresult {
+        kResultTrue
+    }
+    unsafe fn attached(&self, _parent: *mut c_void, _type: FIDString) -> tresult {
+        self.s.say(1.0);
+        kResultOk
+    }
+    unsafe fn removed(&self) -> tresult {
+        self.s.say(0.0);
+        kResultOk
+    }
+    unsafe fn onWheel(&self, _distance: f32) -> tresult {
+        kResultFalse
+    }
+    unsafe fn onKeyDown(&self, _key: char16, _code: int16, _mods: int16) -> tresult {
+        kResultFalse
+    }
+    unsafe fn onKeyUp(&self, _key: char16, _code: int16, _mods: int16) -> tresult {
+        kResultFalse
+    }
+    unsafe fn getSize(&self, size: *mut ViewRect) -> tresult {
+        if size.is_null() {
+            return kInvalidArgument;
+        }
+        let (w, h) = self.s.size.get();
+        *size = ViewRect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        kResultOk
+    }
+    unsafe fn onSize(&self, size: *mut ViewRect) -> tresult {
+        if size.is_null() {
+            return kInvalidArgument;
+        }
+        let r = *size;
+        self.s.size.set((r.right - r.left, r.bottom - r.top));
+        kResultOk
+    }
+    unsafe fn onFocus(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setFrame(&self, frame: *mut IPlugFrame) -> tresult {
+        self.s.frame.set(frame);
+        kResultOk
+    }
+    unsafe fn canResize(&self) -> tresult {
+        kResultTrue
+    }
+    unsafe fn checkSizeConstraint(&self, rect: *mut ViewRect) -> tresult {
+        if rect.is_null() {
+            return kInvalidArgument;
+        }
+        let r = &mut *rect;
+        r.right = r.left + (r.right - r.left).max(200);
+        r.bottom = r.top + (r.bottom - r.top).max(100);
+        kResultOk
+    }
 }
 
 impl Class for GainController {
@@ -562,6 +668,7 @@ impl GainController {
         GainController {
             gain: Cell::new(1.0),
             handler: Cell::new(ptr::null_mut()),
+            view: std::cell::RefCell::new(None),
         }
     }
 }
@@ -692,6 +799,15 @@ impl IEditControllerTrait for GainController {
                 }
                 kResultOk
             }
+            // Hidden: its window asks the host for a new size (value * 1000 wide, half as tall).
+            8 => {
+                let w = (value * 1000.0).round() as i32;
+                let view = self.view.borrow().clone();
+                if let Some(v) = view {
+                    v.ask_size(w, w / 2);
+                }
+                kResultOk
+            }
             // Hidden: the tempo-synced look-ahead on (0.5 and up) or off. Says nothing to the host.
             6 => {
                 TEMPO_SYNC.store(value >= 0.5, Ordering::Relaxed);
@@ -715,7 +831,19 @@ impl IEditControllerTrait for GainController {
     }
 
     unsafe fn createView(&self, _name: *const c_char) -> *mut IPlugView {
-        ptr::null_mut()
+        let s = std::rc::Rc::new(ViewShared {
+            frame: Cell::new(ptr::null_mut()),
+            me: Cell::new(ptr::null_mut()),
+            size: Cell::new((320, 200)),
+            handler: Cell::new(self.handler.get()),
+        });
+        *self.view.borrow_mut() = Some(s.clone());
+        let Some(view) = ComWrapper::new(StubView { s: s.clone() }).to_com_ptr::<IPlugView>()
+        else {
+            return ptr::null_mut();
+        };
+        s.me.set(view.as_ptr());
+        view.into_raw()
     }
 }
 
