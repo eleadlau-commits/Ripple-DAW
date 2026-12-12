@@ -1278,13 +1278,14 @@ fn render_chain<H: Held>(
             if choke {
                 inst.choke();
             } else if !e.is_note() {
-                inst.control(e.kind, e.pitch, e.velocity);
+                inst.control_on_channel(e.kind, e.pitch, e.velocity, e.channel);
             } else if e.on {
                 let g = note_gain(spec, e.pitch, e.velocity);
-                inst.note(true, play_note(e.pitch), (e.velocity * g).max(1.0 / 127.0));
+                let v = (e.velocity * g).max(1.0 / 127.0);
+                inst.note_on_channel(true, play_note(e.pitch), v, e.channel);
                 held.put(e.pitch, true);
             } else {
-                inst.note(false, play_note(e.pitch), 0.0);
+                inst.note_on_channel(false, play_note(e.pitch), 0.0, e.channel);
                 held.put(e.pitch, false);
             }
         }

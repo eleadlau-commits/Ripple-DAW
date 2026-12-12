@@ -34,6 +34,13 @@ pub trait Instrument: Send {
     fn reset_controls(&mut self) {}
     /// Lets every held note go.
     fn release_all(&mut self);
+    /// The MPE channel (plus one; 0: none) of the notes and per-note expression that follow,
+    /// until it is set again: with the pitch, which note they are (M21 referee bug 3: two
+    /// fingers on one pitch are two notes). True if it keys its voices by it; one that doesn't
+    /// keeps one voice a pitch, and [`Builtin`] holds that voice until the last finger lifts.
+    fn set_channel(&mut self, _ch: u8) -> bool {
+        false
+    }
     /// Whether it still sounds.
     fn active(&self) -> bool;
     /// Adds its sound for one stretch of a block; whether it made any.
@@ -104,6 +111,9 @@ pub struct Builtin {
     /// The parameters automation, macros and clip envelopes move ([`crate::instparams`]):
     /// the holder's kind code and numbers, or code 0 for none.
     params: (u16, [f32; ip::MOST]),
+    /// The MPE channels (bit `ch - 1`) holding each pitch, for a kind that keeps one voice a
+    /// pitch: its note-off waits for the last of them ([`Instrument::set_channel`]).
+    fingers: [u16; 128],
 }
 
 /// See [`Builtin::base`].
@@ -150,6 +160,7 @@ impl Builtin {
                 pad: Default::default(),
             }),
             params: (0, [0.0; ip::MOST]),
+            fingers: [0; 128],
         }
     }
 
@@ -420,6 +431,52 @@ impl Builtin {
 
     /// A note on (velocity above 0) or off.
     pub fn note(&mut self, on: bool, pitch: u8, velocity: f32) {
+        self.note_on_channel(on, pitch, velocity, 0);
+    }
+
+    /// Sets the playing kind's channel ([`Instrument::set_channel`]): whether it keys its
+    /// voices by it.
+    fn set_channel(&mut self, ch: u8) -> bool {
+        match self.kind {
+            Kind::Synth => self.synth.ch = ch,
+            Kind::Wavetable => self.wavetable.ch = ch,
+            Kind::Drift => self.drift.ch = ch,
+            Kind::Fm => self.fm.ch = ch,
+            Kind::Sampler | Kind::Drums => return false,
+            Kind::Unit(i) => return self.unit(i).is_some_and(|u| u.set_channel(ch)),
+        }
+        true
+    }
+
+    /// A note on or off played on MPE channel `ch` (plus one; 0: none): two on one pitch on
+    /// two channels are two notes, each ended by its own note-off. A kind that keeps one voice
+    /// a pitch holds it until the last of them lets go.
+    pub fn note_on_channel(&mut self, on: bool, pitch: u8, velocity: f32, ch: u8) {
+        if ch == 0 {
+            return self.note_plain(on, pitch, velocity);
+        }
+        let keyed = self.set_channel(ch);
+        let p = pitch as usize & 127;
+        let bit = 1u16 << ((ch - 1) & 15);
+        let play = if keyed {
+            true
+        } else if on && velocity > 0.0 {
+            self.fingers[p] |= bit;
+            true
+        } else {
+            // The last finger lifts (or a note-off for a note it never saw).
+            self.fingers[p] &= !bit;
+            self.fingers[p] == 0
+        };
+        if play {
+            self.note_plain(on, pitch, velocity);
+        }
+        if keyed {
+            self.set_channel(0);
+        }
+    }
+
+    fn note_plain(&mut self, on: bool, pitch: u8, velocity: f32) {
         match (self.kind, on) {
             (Kind::Synth, true) => self.synth.note_on(pitch, velocity),
             (Kind::Synth, false) => self.synth.note_off(pitch),
@@ -448,6 +505,20 @@ impl Builtin {
 
     /// A controller (the Drum Rack takes none).
     pub fn control(&mut self, kind: EventKind, number: u8, value: f32) {
+        self.control_on_channel(kind, number, value, 0);
+    }
+
+    /// A controller from MPE channel `ch` (plus one; 0: none): a per-note one moves the note
+    /// played on that channel.
+    pub fn control_on_channel(&mut self, kind: EventKind, number: u8, value: f32, ch: u8) {
+        let keyed = ch > 0 && crate::mpe::per_note(kind) && self.set_channel(ch);
+        self.control_plain(kind, number, value);
+        if keyed {
+            self.set_channel(0);
+        }
+    }
+
+    fn control_plain(&mut self, kind: EventKind, number: u8, value: f32) {
         match self.kind {
             Kind::Synth => self.synth.control(kind, number, value),
             Kind::Sampler => self.sampler.control(kind, number, value),
@@ -466,9 +537,9 @@ impl Builtin {
     /// One event.
     pub fn event(&mut self, e: &NoteEvent) {
         if e.is_note() {
-            self.note(e.on, e.pitch, e.velocity);
+            self.note_on_channel(e.on, e.pitch, e.velocity, e.channel);
         } else {
-            self.control(e.kind, e.pitch, e.velocity);
+            self.control_on_channel(e.kind, e.pitch, e.velocity, e.channel);
         }
     }
 
@@ -486,6 +557,7 @@ impl Builtin {
 
     /// Lets every held note go (one-shot pads play on).
     pub fn release_all(&mut self) {
+        self.fingers = [0; 128];
         match self.kind {
             Kind::Synth => self.synth.release_all(),
             Kind::Sampler => self.sampler.release_all(),

@@ -438,3 +438,86 @@ test('a switched-off track is skipped by the engine and the song sounds as witho
   const silent = await groupRender(s2, g);
   assert.ok(silent.left.every((x) => x === 0), 'the group and its tracks are silent');
 });
+
+// ---- M22: a frozen group's tracks still feed the returns (M21 referee bug 1) ----
+
+// The referee's repro: a synth track (lane 0) with one note at 0.5 s, grouped (group 0, synth
+// 1), a reverb return, the synth sending to it.
+async function sendingGroup() {
+  const song = new Song(fakeEngine());
+  song.newSong('Group sends');
+  const { world, roomId } = song;
+  L.setTrack(world, roomId, 0, { instrument: L.synthOf(null), name: 'Synth' });
+  L.addMidiClip(world, roomId, { lane: 0, at: 0.5, len: 1, notes: [{ p: 60, t: 0, d: 0.5, v: 110 }] });
+  const g = L.groupTracks(world, roomId, [0], 'Bus');
+  L.addReturn(world, roomId, 'reverb');
+  L.setTrack(world, roomId, 1, { sends: [1] });
+  await song.syncNow();
+  return { song, g, member: 1 };
+}
+
+const sound = async (song) => render(wasm, await song.renderJob(0, 5));
+const peak = (x, from = 0) => { let m = 0; for (let i = Math.round(from * 48000); i < x.left.length; i++) m = Math.max(m, Math.abs(x.left[i]), Math.abs(x.right[i])); return m; };
+
+test('a frozen group with a send sounds as live: its tracks feed the returns (M21 bug 1)', async () => {
+  const { song, g, member } = await sendingGroup();
+  assert.equal(g, 0);
+  const live = await sound(song);
+  assert.ok(peak(live, 2.5) > 1e-4, `the reverb's tail is heard live: ${peak(live, 2.5)}`);
+  const f = await freezeTrack(song, g);
+  assert.ok(f?.media, 'frozen');
+  const m = song.tracks()[member];
+  assert.ok(m.frozen?.sends && m.frozen.media, 'the sending track is frozen with its group, for its sends');
+  assert.equal(L.sendsOnly(m), true);
+  const job = await song.renderJob(0, 5);
+  const jt = job.tracks.find((t) => t.lane === member);
+  assert.notEqual(jt.active, false, 'it plays (its recording, into its sends)');
+  assert.equal((job.midi || []).filter((c) => c.track === member).length, 0, 'not its notes');
+  assert.equal(job.clips.filter((c) => c.track === member).length, 1, 'its recording');
+  assert.ok(!jt.instrument, 'its instrument is bypassed');
+  const frozen = render(wasm, job);
+  let worst = 0, tail = 0;
+  for (let i = 0; i < live.left.length; i++) {
+    const d = Math.max(Math.abs(live.left[i] - frozen.left[i]), Math.abs(live.right[i] - frozen.right[i]));
+    worst = Math.max(worst, d);
+    if (i >= 2.5 * 48000) tail = Math.max(tail, d);
+  }
+  assert.ok(Math.abs(peak(live) - peak(frozen)) < 1e-4, `peak: live ${peak(live)}, frozen ${peak(frozen)}`);
+  assert.ok(tail < 1e-5, `the tail within 1e-5 of live: ${tail} (live tail ${peak(live, 2.5)}, frozen ${peak(frozen, 2.5)})`);
+  assert.ok(worst < 1e-4, `frozen against live: ${worst}`);
+  // Its sends stay live: turned down, the return goes quiet.
+  let told = null;
+  song.onFrozenEdit = (lane) => { told = lane; };
+  await song.change('Send', (w, r) => L.setTrack(w, r, member, { sends: [0] }));
+  assert.equal(told, null, 'its send is not an edit of the recording');
+  assert.ok(peak(await sound(song), 2.5) < 1e-6, 'no send, no tail');
+  // It unfreezes and flattens with its group only; the group's unfreeze takes it back.
+  assert.equal(await unfreezeTrack(song, member), false);
+  assert.equal(await flattenTrack(song, member), null);
+  await unfreezeTrack(song, g);
+  assert.equal(song.tracks()[member].frozen, null);
+  assert.equal(L.sendsOnly(song.tracks()[member]), false);
+  // Undo brings the freeze back, both tracks; redo of the unfreeze takes it again.
+  await song.undo();
+  assert.ok(song.tracks()[g].frozen && song.tracks()[member].frozen?.sends);
+});
+
+test('a frozen group\'s track that sent nothing keeps its sends locked (none of it is recorded)', async () => {
+  const { song, g } = await groupSong();
+  await freezeTrack(song, g);
+  assert.ok([4, 5].every((l) => !song.tracks()[l].frozen), 'no recording without a send');
+  let told = null;
+  song.onFrozenEdit = (lane) => { told = lane; };
+  await song.change('Send', (w, r) => L.setTrack(w, r, 4, { sends: [0.5] }));
+  assert.equal(told, g, 'refused: the group would have to be frozen again');
+  assert.deepEqual(song.tracks()[4].sends.filter((v) => v > 0), []);
+});
+
+test('frozenOf keeps a group track\'s `sends` mark only with a recording', () => {
+  assert.equal(L.frozenOf({ media: 'm', at: 0, len: 1, sends: true }).sends, true);
+  assert.equal(L.frozenOf({ media: 'm', at: 0, len: 1 }).sends, undefined);
+  assert.equal(L.frozenOf({ media: 'm', at: 0, len: 1, sends: 1 }).sends, undefined);
+  assert.equal(L.sendsUsed({ sends: [0, 0.2] }), true);
+  assert.equal(L.sendsUsed({ sends: [0], automation: { sendB: [[0, 1]] } }), true);
+  assert.equal(L.sendsUsed({ sends: [0], automation: { gain: [[0, 1]] } }), false);
+});

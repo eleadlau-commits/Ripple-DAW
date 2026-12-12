@@ -82,12 +82,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Lint the browser build (the target that ships)
+        working-directory: engine
+        run: cargo clippy -p ripple-wasm -p ripple-mp3 --target wasm32-unknown-unknown -- -D warnings
       - name: Build the engine for the browser
         run: scripts/build-web.sh
       - name: Worklet test

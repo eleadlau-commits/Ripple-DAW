@@ -554,6 +554,10 @@ pub struct NoteEvent {
     /// A note's velocity 0..1, or the controller's value (see [`EventKind`]).
     pub velocity: f32,
     pub kind: EventKind,
+    /// The MPE channel a note (or its own expression) was played on, plus one; 0 for none
+    /// (every note of a clip). A note is (channel, pitch): two fingers on one pitch on two
+    /// channels sound, bend and end apart (M21 referee bug 3).
+    pub channel: u8,
 }
 
 impl NoteEvent {
@@ -564,6 +568,7 @@ impl NoteEvent {
             pitch,
             velocity,
             kind: EventKind::Note,
+            channel: 0,
         }
     }
 
@@ -574,7 +579,13 @@ impl NoteEvent {
             pitch: number,
             velocity: value,
             kind,
+            channel: 0,
         }
+    }
+
+    /// The same event, played on MPE channel `channel` (plus one; 0: none).
+    pub fn on_channel(self, channel: u8) -> Self {
+        Self { channel, ..self }
     }
 
     pub fn is_note(&self) -> bool {
@@ -738,6 +749,8 @@ pub struct LiveNote {
     pub at: u64,
     /// A note, or a controller moving.
     pub kind: EventKind,
+    /// Its MPE channel, plus one; 0 for none ([`NoteEvent::channel`]).
+    pub channel: u8,
 }
 
 /// Sends timed live notes to the engine from a thread of their own (a MIDI input), through a
@@ -878,6 +891,14 @@ pub enum Command {
     SetTrackMute {
         track: usize,
         mute: bool,
+    },
+    /// Plays a track into its sends only: its own output (to its group's bus or the master) is
+    /// left out, its sends as they are. A frozen group's tracks that send to returns play
+    /// their own frozen recordings this way, since the group's recording holds what they gave
+    /// its bus (the page's `frozen.sends`, core/lite.js).
+    SetTrackSendsOnly {
+        track: usize,
+        on: bool,
     },
     SetTrackSolo {
         track: usize,
@@ -1057,6 +1078,14 @@ pub enum Command {
         track: usize,
         pitch: u8,
         velocity: f32,
+    },
+    /// A note on or off, or a controller, played live as [`Command::NoteOn`],
+    /// [`Command::NoteOff`] and [`Command::Control`] are, with its MPE channel
+    /// ([`NoteEvent::channel`]): two fingers on one pitch on two channels are two notes, each
+    /// bent and ended by its own channel. `event.at` is not used.
+    Played {
+        track: usize,
+        event: NoteEvent,
     },
     /// Session view: plays `clip` on a loop on a track from timeline frame `at` (now, if that
     /// has passed), or stops it there (`None`); the transport must be rolling. From then on
@@ -2135,6 +2164,7 @@ impl Controller {
             C::SetTrackGain { track, .. }
             | C::SetTrackPan { track, .. }
             | C::SetTrackMute { track, .. }
+            | C::SetTrackSendsOnly { track, .. }
             | C::SetTrackSolo { track, .. }
             | C::SetTrackActive { track, .. }
             | C::AddClip { track, .. }
@@ -2167,6 +2197,7 @@ impl Controller {
             | C::SetPluginAutomation { track, .. }
             | C::SetPlugin { track, .. }
             | C::NoteOff { track, .. }
+            | C::Played { track, .. }
             | C::SetInstrumentKind { track, .. }
             | C::SetSampler { track, .. }
             | C::SetWavetable { track, .. }
@@ -2295,6 +2326,8 @@ struct Track {
     gain: f32,
     pan: f32,
     mute: bool,
+    /// Heard only through its sends ([`Command::SetTrackSendsOnly`]).
+    sends_only: bool,
     solo: bool,
     /// Off ([`Command::SetTrackActive`]): skipped whole once its fader has ramped out.
     active: bool,
@@ -2785,11 +2818,6 @@ impl Track {
         self.inst.note(on, pitch, velocity);
     }
 
-    /// A controller for its built-in instrument (the Drum Rack takes none).
-    fn builtin_control(&mut self, kind: EventKind, number: u8, value: f32) {
-        self.inst.control(kind, number, value);
-    }
-
     /// One event for its built-in instrument.
     fn builtin_event(&mut self, e: &NoteEvent) {
         self.inst.event(e);
@@ -2874,12 +2902,15 @@ impl Track {
     /// nothing hangs: a built-in one takes them now; a player's wait for it, one per key at
     /// most, so however long the track stays silent they can't fill its queue.
     fn skip_notes(&mut self, rolling: bool, from: u64, n: usize, clock: u64) {
-        let mut waiting = [false; 128];
+        // Per pitch, the channels (MPE, bit `channel`) with a note-off waiting.
+        let mut waiting = [0u32; 128];
+        let bit = |e: &NoteEvent| 1u32 << (e.channel & 31);
         self.live.retain(|e| {
             // A player's controllers are dropped; its note-offs wait.
-            let keep = e.is_note() && !e.on && !waiting[e.pitch as usize & 127];
+            let w = &mut waiting[e.pitch as usize & 127];
+            let keep = e.is_note() && !e.on && *w & bit(e) == 0;
             if keep {
-                waiting[e.pitch as usize & 127] = true;
+                *w |= bit(e);
             }
             keep
         });
@@ -2892,18 +2923,18 @@ impl Track {
             } else if !e.is_note() {
                 // A built-in instrument takes its controllers now (a pedal let go lets go).
                 if self.player.is_none() && self.rack().is_none() {
-                    self.builtin_control(e.kind, e.pitch, e.velocity);
+                    self.builtin_event(&e);
                 }
                 false
             } else if e.on {
                 false
             } else if self.player.is_none() && self.rack().is_none() {
-                self.builtin_note(false, e.pitch, 0.0);
+                self.builtin_event(&e);
                 false
-            } else if waiting[p] {
+            } else if waiting[p] & bit(&e) != 0 {
                 false
             } else {
-                waiting[p] = true;
+                waiting[p] |= bit(&e);
                 true
             };
             if keep {
@@ -3091,6 +3122,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             gain: 1.0,
             pan: 0.0,
             mute: false,
+            sends_only: false,
             solo: false,
             active: true,
             wind: 0,
@@ -4037,7 +4069,7 @@ impl Engine {
                         NoteEvent::control(0, n.kind, n.pitch, n.kind.clamp(n.velocity))
                     };
                     if t.timed.len() < LIVE {
-                        t.timed.push((n.at, e));
+                        t.timed.push((n.at, e.on_channel(n.channel)));
                     } else {
                         self.status.refused.fetch_add(1, Ordering::Relaxed);
                     }
@@ -4193,6 +4225,10 @@ impl Engine {
                 },
                 Command::SetTrackMute { track, mute } => match self.tracks.get_mut(track) {
                     Some(t) => t.mute = mute,
+                    None => self.refuse(),
+                },
+                Command::SetTrackSendsOnly { track, on } => match self.tracks.get_mut(track) {
+                    Some(t) => t.sends_only = on,
                     None => self.refuse(),
                 },
                 Command::SetTrackActive {
@@ -4747,51 +4783,36 @@ impl Engine {
                     track,
                     pitch,
                     velocity,
-                } => match self.tracks.get_mut(track) {
-                    // Heard only on a track that is listening (armed, or monitoring In).
-                    Some(t) if t.instrument && pitch < 128 => {
-                        if t.monitoring() {
-                            if t.queued() {
-                                live_note(&mut t.live, pitch, true, velocity, &self.status);
-                            } else {
-                                t.builtin_note(true, pitch, velocity);
-                            }
-                        }
+                } => {
+                    let e = NoteEvent::note(0, true, pitch, velocity);
+                    if !play_live(self.tracks.get_mut(track), e, &self.status) {
+                        self.refuse();
                     }
-                    _ => self.refuse(),
-                },
-                Command::NoteOff { track, pitch } => match self.tracks.get_mut(track) {
-                    Some(t) if t.instrument => {
-                        if t.queued() {
-                            live_note(&mut t.live, pitch, false, 0.0, &self.status);
-                        } else {
-                            t.builtin_note(false, pitch, 0.0);
-                        }
+                }
+                Command::NoteOff { track, pitch } => {
+                    let e = NoteEvent::note(0, false, pitch, 0.0);
+                    if !play_live(self.tracks.get_mut(track), e, &self.status) {
+                        self.refuse();
                     }
-                    _ => self.refuse(),
-                },
+                }
                 Command::Control {
                     track,
                     kind,
                     number,
                     value,
-                } => match self.tracks.get_mut(track) {
-                    Some(t) if t.instrument && number < 128 && kind != EventKind::Note => {
-                        let value = kind.clamp(value);
-                        if hears_control(t.monitoring(), kind, number, value) {
-                            if t.queued() {
-                                live_event(
-                                    &mut t.live,
-                                    NoteEvent::control(0, kind, number, value),
-                                    &self.status,
-                                );
-                            } else {
-                                t.builtin_control(kind, number, value);
-                            }
-                        }
+                } => {
+                    let e = NoteEvent::control(0, kind, number, value);
+                    if kind == EventKind::Note
+                        || !play_live(self.tracks.get_mut(track), e, &self.status)
+                    {
+                        self.refuse();
                     }
-                    _ => self.refuse(),
-                },
+                }
+                Command::Played { track, event } => {
+                    if !play_live(self.tracks.get_mut(track), event, &self.status) {
+                        self.refuse();
+                    }
+                }
                 Command::SetPluginAutomation {
                     track,
                     slot,
@@ -5762,7 +5783,7 @@ fn render_lane(
     let ret = ti.checked_sub(nt);
     // Off (deactivated): heard nowhere, and skipped whole once its fader has ramped out.
     let off = !track.active;
-    let dry_ok = !track.mute && !off && rt.solo_ok[ti];
+    let dry_ok = !track.mute && !off && !track.sends_only && rt.solo_ok[ti];
     // A track hearing a return sends to none, so nothing feeds back.
     let hears_return = matches!(rt.from[ti], Some((Source::Lane(s), _)) if s >= nt);
     let send_ok = !track.mute && !off && rt.send_ok[ti] && !hears_return;
@@ -6457,6 +6478,43 @@ fn live_offset(at: u64, clock: u64, n: usize) -> Option<u32> {
 }
 
 /// Queues a live note for a track's player; counts it as refused when the queue is full.
+/// A note or controller played live ([`Command::NoteOn`], [`Command::NoteOff`],
+/// [`Command::Control`], [`Command::Played`]) on track `t`: false if refused. A note-on is
+/// heard only on a track that is listening (armed, or monitoring In); a note-off always, so
+/// none hangs; a controller as [`hears_control`] says.
+fn play_live(t: Option<&mut Track>, e: NoteEvent, status: &Status) -> bool {
+    let Some(t) = t.filter(|t| t.instrument) else {
+        return false;
+    };
+    let e = if e.is_note() {
+        if e.on && e.pitch >= 128 {
+            return false;
+        }
+        if e.on && !t.monitoring() {
+            return true;
+        }
+        e
+    } else {
+        if e.pitch >= 128 {
+            return false;
+        }
+        let e = NoteEvent {
+            velocity: e.kind.clamp(e.velocity),
+            ..e
+        };
+        if !hears_control(t.monitoring(), e.kind, e.pitch, e.velocity) {
+            return true;
+        }
+        e
+    };
+    if t.queued() {
+        live_event(&mut t.live, NoteEvent { at: 0, ..e }, status);
+    } else {
+        t.builtin_event(&e);
+    }
+    true
+}
+
 fn live_note(live: &mut Vec<NoteEvent>, pitch: u8, on: bool, velocity: f32, status: &Status) {
     live_event(live, NoteEvent::note(0, on, pitch, velocity), status);
 }

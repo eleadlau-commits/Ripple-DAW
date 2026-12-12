@@ -2360,7 +2360,9 @@ export function createDevices({ root, song, engine, change, ui }) {
       const banner = h('div', 'frozen-banner');
       const g = inside != null ? ui.tracks[inside] : null;
       banner.append(h('span', 'frozen-text', g
-        ? `❄ ${t.name} is in ${g.name}, which is frozen: the group plays its recording; this track rests.`
+        ? (L.sendsOnly(t)
+          ? `❄ ${t.name} is in ${g.name}, which is frozen: the group plays its recording; this track plays its own into its sends.`
+          : `❄ ${t.name} is in ${g.name}, which is frozen: the group plays its recording; this track rests.`)
         : `❄ ${t.name} is frozen: it plays its recording; its instrument and devices${t.group ? ' and its tracks' : ''} are bypassed.`));
       const un = h('button', 'frozen-unfreeze', g ? `Unfreeze ${g.name}` : 'Unfreeze');
       un.onclick = () => change('Unfreeze track', (w, r) => L.setFrozen(w, r, g ? inside : t.lane, null));

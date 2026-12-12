@@ -194,6 +194,7 @@ impl Unit for MidiShaperUnit {
                         pitch: self.s.cc,
                         velocity: v as f32 / 127.0,
                         kind: EventKind::Cc,
+                        channel: 0,
                     },
                 );
             }
