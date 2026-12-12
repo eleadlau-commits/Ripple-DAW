@@ -17,7 +17,7 @@ Drag a fader or knob; Shift is finer and a double-click resets it. Click a strip
 
 ## Return tracks
 
-Return tracks take the sends of every track and add a shared effect. A new song has two: **A**, a reverb, and **B**, a delay on the beat. **Ctrl+Alt+T** adds one, up to eight. A return can send to the returns after it.
+Return tracks take the sends of every track and add a shared effect. A new song has two: A, a reverb, and B, a delay on the beat. **Ctrl+Alt+T** adds one, up to eight. A return can send to the returns after it.
 
 ## The master
 

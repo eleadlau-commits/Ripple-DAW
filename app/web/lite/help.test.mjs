@@ -1,6 +1,8 @@
 // The manual (docs/manual) and the Help panel's rules (manual.js, help.js): every page is listed,
 // every link reaches a page and a heading that exist, the device reference file is the text the
-// panel makes, and the shortcut sheet comes from the commands.
+// panel makes, and the shortcut sheet comes from the commands. The manual's keys and palette
+// names are the app's commands' (fixtures/commands.json), and What's new names every merged
+// workstream of each milestone.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,6 +11,8 @@ import * as L from '../../../core/lite.js';
 import { referenceMarkdown } from '../../../core/devices/about.js';
 import { PAGES, parseBlocks, inline, linksOf, resolveLink, anchorsOf, search, shortcutsMarkdown, plain, slug } from './manual.js';
 import { shortcutGroup } from './help.js';
+import { keyLabel } from './keymap.js';
+import { parseChangelog } from './firstrun.js';
 
 const dir = fileURLToPath(new URL('../../../docs/manual/', import.meta.url));
 const read = (file) => fs.readFileSync(dir + file, 'utf8');
@@ -101,4 +105,126 @@ test('the shortcut sheet lists the commands that have keys, grouped, with their 
   assert.equal(shortcutGroup({ id: 'help' }), 'Views and panels');
   assert.equal(shortcutGroup({ id: 'save' }), 'Song and files');
   assert.equal(shortcutGroup({ id: 'export-midi-song' }), 'Song and files');
+});
+
+// ---- Docs that stay current (M25): the manual against the app's commands, and the CHANGELOG ----
+
+// The app's commands: id, name and default keys, as check-lite-help.cjs reads them from the
+// running app (it writes this file anew when they change).
+const COMMANDS = JSON.parse(fs.readFileSync(new URL('./fixtures/commands.json', import.meta.url), 'utf8'));
+const prose = PAGES.filter(([id]) => id !== 'device-reference');
+
+// Bold text that is a key: modifiers and a letter, digit, F-key, sign, arrow or named key.
+const KEY = /^(?:(?:Ctrl|Alt|Shift)\+)*(?:[A-Z0-9]|F\d{1,2}|[=\-,?./←→↑↓]|Space|Tab|Home|End|Enter|Esc|Delete|Backspace)$/;
+// The manual writes Esc; the commands say Escape.
+const asKeyLabel = (b) => b.replace(/(^|\+)Esc$/, '$1Escape');
+
+// Keys a view takes for itself while it has the focus, not commands: page, section, file, and
+// for each key the code that takes it (so a key named here must still be handled there).
+const VIEW_KEYS = [
+  { page: 'session.md', sections: ['The grid', 'Scenes'], file: 'session.js', keys: {
+    Enter: /k === 'Enter'/, 0: /k === '0'/, Delete: /k === 'Delete'/,
+    'Ctrl+I': /ctrl && !e\.shiftKey && k\.toLowerCase\(\) === 'i'/, 'Ctrl+D': /ctrl && !e\.shiftKey && k\.toLowerCase\(\) === 'd'/, F2: /k === 'F2'/,
+  } },
+  { page: 'devices.md', sections: ['The browser'], file: 'browser.js', keys: {
+    '↑': /navigate\(tree, rows, sel, e\.key/, '↓': /navigate\(tree, rows, sel, e\.key/, Enter: /if \(e\.key === 'Enter'\) \{ if \(hot/,
+    1: /\^\[0-7\]\$/, 7: /\^\[0-7\]\$/, T: /e\.key\.toLowerCase\(\) === 't'/,
+  } },
+  { page: 'devices.md', sections: ['The patch view'], file: 'pd-view.js', keys: {
+    'Ctrl+1': /mod && \['1', '2', '3', '5'\]/, 'Ctrl+2': /mod && \['1', '2', '3', '5'\]/, 'Ctrl+3': /mod && \['1', '2', '3', '5'\]/, 'Ctrl+5': /mod && \['1', '2', '3', '5'\]/,
+    Delete: /e\.key === 'Delete'/,
+  } },
+];
+
+// Every bold run of a page with the heading it sits under: [{ text, section }].
+function boldRuns(md) {
+  const out = [];
+  let section = '';
+  for (const b of parseBlocks(md)) {
+    if (b.type === 'h') { section = b.text; continue; }
+    for (const t of b.type === 'ul' || b.type === 'ol' ? b.items : b.type === 'p' ? [b.text] : []) {
+      for (const r of inline(t)) if (r.b != null) out.push({ text: r.b, section });
+    }
+  }
+  return out;
+}
+
+test('every key the manual names in bold is a command\'s default key, or one a view takes', () => {
+  const byKey = new Map();
+  for (const c of COMMANDS) for (const k of c.keys) byKey.set(keyLabel(k), [...(byKey.get(keyLabel(k)) || []), c.id]);
+  const src = new Map();
+  let n = 0;
+  for (const [, file] of prose) {
+    for (const { text, section } of boldRuns(read(file))) {
+      if (!KEY.test(text)) continue;
+      n++;
+      const view = VIEW_KEYS.find((v) => v.page === file && v.sections.includes(section) && text in v.keys);
+      if (view) {
+        if (!src.has(view.file)) src.set(view.file, fs.readFileSync(new URL(`./${view.file}`, import.meta.url), 'utf8'));
+        assert.match(src.get(view.file), view.keys[text], `${file} (${section}): ${view.file} no longer takes ${text}`);
+        continue;
+      }
+      assert.ok(byKey.has(asKeyLabel(text)), `${file} (${section}): **${text}** is on no command (change the manual with the keys)`);
+    }
+  }
+  assert.ok(n >= 100, `the manual names keys (${n})`);
+  // The check sees what it should: a key on no command is caught.
+  assert.ok(!byKey.has('Ctrl+Alt+Shift+F12'));
+  assert.ok(KEY.test('Ctrl+Shift+Delete') && KEY.test('?') && KEY.test('←') && !KEY.test('Mix') && !KEY.test('+'));
+});
+
+test('every command the manual sends you to the palette for exists', () => {
+  // A bold name followed by "(palette)" or "(in the palette)", or "run **Name**": a command whose
+  // name starts with it (its id is what the palette runs).
+  const names = COMMANDS.map((c) => [c.id, c.name.toLowerCase()]);
+  let n = 0;
+  for (const [, file] of prose) {
+    const text = read(file);
+    const named = [
+      ...[...text.matchAll(/\*\*([^*]+)\*\*\s*\((?:in the )?palette\)/g)].map((m) => m[1]),
+      ...[...text.matchAll(/\b[Rr]un \*\*([^*]+)\*\*/g)].map((m) => m[1]),
+    ];
+    for (const name of named) {
+      n++;
+      const want = name.toLowerCase().replace(/[’']/g, '’');
+      const ids = names.filter(([, nm]) => nm.replace(/'/g, '’').startsWith(want)).map(([id]) => id);
+      assert.ok(ids.length, `${file}: **${name}** names no command in the palette`);
+    }
+  }
+  assert.ok(n >= 10, `the manual names palette commands (${n})`);
+  // The ids the commands fixture holds are unique and every one has a name.
+  assert.equal(new Set(COMMANDS.map((c) => c.id)).size, COMMANDS.length);
+  for (const c of COMMANDS) assert.ok(c.name, c.id);
+});
+
+// What each milestone's workstreams merged, so What's new names each: milestone, then
+// [workstream, a pattern one of its CHANGELOG lines matches]. Add a line as each one merges.
+const MERGED = {
+  M24: [
+    ['W1 Fixes first', /Stop Clip|share a meter/],
+    ['W2 Hardware in freeze and export', /outboard gear in real time/],
+    ['W3 Push depth', /touch strip/],
+    ['W4 First run', /first-run flow/],
+    ['W5 Help in the app', /Help in the app/],
+    ['W6 Robustness sweeps', /Damaged songs|brings your unsaved song back/],
+    ['W7 Patch editing in the app', /patch view/],
+    ['W8 Crash isolation', /sandboxes by default/],
+  ],
+  M25: [
+    ['W6 Docs that stay current', /manual is up to date/],
+  ],
+};
+
+test('What\'s new names every workstream merged in each milestone', () => {
+  const entries = parseChangelog(fs.readFileSync(new URL('../../../CHANGELOG.md', import.meta.url), 'utf8'));
+  const byMilestone = new Map(entries.map((e) => [e.title.split(' ')[0], e]));
+  for (const [m, list] of Object.entries(MERGED)) {
+    const e = byMilestone.get(m);
+    assert.ok(e, `CHANGELOG.md has a ## ${m} entry`);
+    for (const [ws, re] of list) assert.ok(e.items.some((i) => re.test(i)), `CHANGELOG.md ${m} names ${ws}`);
+  }
+  // The newest entry is the newest milestone listed here, and every line is short and plain.
+  const newest = Object.keys(MERGED).sort((a, b) => Number(b.slice(1)) - Number(a.slice(1)))[0];
+  assert.equal(entries[0].title.split(' ')[0], newest);
+  for (const e of entries) for (const i of e.items) assert.ok(i.split(/\s+/).length <= 30, `${e.title}: a long line: ${i}`);
 });
