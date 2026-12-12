@@ -154,6 +154,14 @@
 //                keys at beats of its clip), envLoop (beats: the envelopes' unlinked length;
 //                absent: linked, looping with the clip) and, MIDI slots, groove (a GROOVES id).
 //                Arrangement clips (room.midi[], recordings) may have envLoop too.
+//                Session loop recording's takes (M22): a slot may have takes [{ id, name,
+//                media, seconds }] (audio: one recording per pass, each the loop's length) or
+//                [{ id, name, notes }] (MIDI: each pass's notes in beats from the pass's start),
+//                and comp [{ from, to, take }]: which take plays where (seconds of the takes
+//                for audio, beats for MIDI), back to back from 0. The slot's own media (or
+//                notes) is the comp as it plays: a recording rendered from the takes with
+//                short crossfades where two meet (or one take's own recording), so everything
+//                that plays a slot plays it unchanged. Slots without takes have neither field.
 //   room.returns[] automation?: as a track's (absent when none)
 //   track        monitor?: 'in' | 'off' (absent: 'auto'), Live's Monitor switch: In plays the
 //                track's input (the interface's, or its Audio From) always, Auto while armed,
@@ -4443,6 +4451,7 @@ export function slotOf(x) {
       ...(GROOVES.some((g) => g.id === x.groove) ? { groove: x.groove } : {}),
       ...(seqOf(x.seq) ? { seq: seqOf(x.seq) } : {}),
       ...slotEnvelopes(x),
+      ...slotTakesOf(x, 'midi'),
       launch: launchOf(x.launch),
       follow: followOf(x.follow),
     };
@@ -4464,11 +4473,189 @@ export function slotOf(x) {
       warp: warpOf(x),
       loop: loopBeats(x.loop),
       ...slotEnvelopes(x),
+      ...slotTakesOf(x, 'audio'),
       launch: launchOf(x.launch),
       follow: followOf(x.follow),
     };
   }
   return null;
+}
+
+// ---- Session takes and comping (loop recording into a slot keeps each pass) ----
+
+export const MAX_SLOT_TAKES = 64;
+const SLOT_EPS = 1e-6;
+
+// A slot's takes and comp as saved, made valid: {} when it has none (so slots from before
+// takes stay exactly as they were).
+function slotTakesOf(x, kind) {
+  if (!Array.isArray(x?.takes)) return {};
+  const seen = new Set();
+  const takes = [];
+  for (const t of x.takes) {
+    if (takes.length >= MAX_SLOT_TAKES || !t || typeof t.id !== 'string' || !t.id || seen.has(t.id)) continue;
+    const name = typeof t.name === 'string' && t.name ? t.name.slice(0, 60) : `Take ${takes.length + 1}`;
+    if (kind === 'audio') {
+      if (typeof t.media !== 'string' || !t.media) continue;
+      takes.push({ id: t.id, name, media: t.media, seconds: ms(Math.max(0, num(t.seconds, 0))) });
+    } else {
+      takes.push({ id: t.id, name, notes: (Array.isArray(t.notes) ? t.notes : []).map(noteOf).sort((a, b) => a.t - b.t || a.p - b.p) });
+    }
+    seen.add(t.id);
+  }
+  if (!takes.length) return {};
+  const length = slotTakeLength({ kind, takes, loop: loopBeats(x.loop) });
+  const comp = slotCompOf(x.comp, takes, length);
+  return { takes, comp };
+}
+
+// How long a slot's takes are in the comp's unit: the shortest take's seconds (audio), the
+// loop's beats (MIDI).
+export function slotTakeLength(slot) {
+  if (!slot?.takes?.length) return 0;
+  if (slot.kind === 'midi') return slot.loop;
+  return Math.min(...slot.takes.map((t) => t.seconds));
+}
+
+// A comp made valid: spans of known takes, in order, back to back from 0 to `length` (a gap is
+// filled by the span before it, or the last take at the start).
+function slotCompOf(comp, takes, length) {
+  const ids = new Set(takes.map((t) => t.id));
+  const list = (Array.isArray(comp) ? comp : [])
+    .filter((c) => c && ids.has(c.take) && Number.isFinite(Number(c.from)) && Number.isFinite(Number(c.to)))
+    .map((c) => ({ from: clamp(Number(c.from), 0, length), to: clamp(Number(c.to), 0, length), take: c.take }))
+    .filter((c) => c.to - c.from > SLOT_EPS)
+    .sort((a, b) => a.from - b.from);
+  const out = [];
+  for (const c of list) {
+    const last = out[out.length - 1];
+    const from = last ? last.to : 0;
+    if (c.to <= from + SLOT_EPS) continue;
+    if (last && last.take === c.take) { last.to = c.to; continue; }
+    out.push({ from: ms6(from), to: ms6(c.to), take: c.take });
+  }
+  if (!out.length) return [{ from: 0, to: ms6(length), take: takes[takes.length - 1].id }];
+  out[out.length - 1].to = ms6(length);
+  return out;
+}
+const ms6 = (t) => Math.round(t * 1e6) / 1e6;
+
+// The comp with the range `from` to `to` (in the takes' unit) played by take `take`: the
+// spans around it keep their takes, and neighbours on the same take join up. Null when nothing
+// would change (no such take, or a range too short).
+export function compSpans(slot, take, from, to) {
+  if (!slot?.takes?.some((t) => t.id === take)) return null;
+  const length = slotTakeLength(slot);
+  const a = clamp(Math.min(from, to), 0, length), b = clamp(Math.max(from, to), 0, length);
+  if (b - a < (slot.kind === 'midi' ? 1 / 64 : 0.005)) return null;
+  const now = slotCompOf(slot.comp, slot.takes, length);
+  const next = [];
+  for (const c of now) {
+    if (c.to <= a + SLOT_EPS || c.from >= b - SLOT_EPS) { next.push(c); continue; }
+    if (c.from < a - SLOT_EPS) next.push({ ...c, to: a });
+    if (c.to > b + SLOT_EPS) next.push({ ...c, from: b });
+  }
+  next.push({ from: a, to: b, take });
+  const out = slotCompOf(next, slot.takes, length);
+  return JSON.stringify(out) === JSON.stringify(now) ? null : out;
+}
+
+// The take that plays at `t` (the takes' unit) of a slot's comp, or null.
+export function compTakeOf(slot, t) {
+  return (slot?.comp || []).find((c) => t >= c.from - SLOT_EPS && t < c.to)?.take ?? null;
+}
+
+// A MIDI comp's notes: each span's notes from its take (a note belongs where it starts).
+export function compNotes(slot, comp = slot?.comp) {
+  const byId = new Map((slot?.takes || []).map((t) => [t.id, t]));
+  const out = [];
+  for (const c of comp || []) {
+    for (const n of byId.get(c.take)?.notes || []) if (n.t >= c.from - SLOT_EPS && n.t < c.to - SLOT_EPS) out.push({ ...n });
+  }
+  return out.sort((a, b) => a.t - b.t || a.p - b.p);
+}
+
+// A MIDI slot's notes after `from` to `to` was comped from take `take`: the notes outside the
+// range stay as they are (edits to the comp are kept), those inside come from the take.
+export function compNotesIn(slot, take, from, to) {
+  const src = slot?.takes?.find((t) => t.id === take);
+  if (!src) return slot?.notes || [];
+  const inside = (n) => n.t >= from - SLOT_EPS && n.t < to - SLOT_EPS;
+  return [...(slot.notes || []).filter((n) => !inside(n)), ...src.notes.filter(inside).map((n) => ({ ...n }))].sort((a, b) => a.t - b.t || a.p - b.p);
+}
+
+// The one take a whole comp plays, or null when it plays more than one.
+export const compWhole = (slot) => (slot?.comp?.length === 1 ? slot.comp[0].take : null);
+
+// Sets a slot's comp, and what plays it: { comp, media?, seconds? } (audio: the comp's
+// recording) or { comp, notes? } (MIDI). One step. Returns the slot as stored, or null.
+export function setSlotComp(world, roomId, lane, sceneId, { comp, media, seconds, notes }) {
+  const room = roomOf(world, roomId);
+  const x = room && sessionSlot(room, lane, sceneId);
+  if (!x?.takes) return null;
+  const next = { ...x, comp };
+  if (x.kind === 'audio' && media) Object.assign(next, { media, seconds, offset: 0, len: Math.min(seconds, slotTakeLength(x)) });
+  if (x.kind === 'midi') next.notes = notes ?? compNotes(x, comp);
+  return setSlot(world, roomId, lane, sceneId, next);
+}
+
+// The slot as a plain clip, without its takes (Consolidate: the comp as a slot of its own).
+export function slotWithoutTakes(slot) {
+  if (!slot) return null;
+  const { takes: _t, comp: _c, ...rest } = slot;
+  return slotOf(rest);
+}
+
+// The first empty slot of `lane` below scene `sceneId` (a new scene at the end when there is
+// none): its scene id. Used by Consolidate.
+export function emptySlotBelow(world, roomId, lane, sceneId, now = Date.now()) {
+  const room = roomOf(world, roomId);
+  if (!room) return null;
+  let ses = sessionOf(room);
+  const from = Math.max(0, ses.scenes.findIndex((sc) => sc.id === sceneId));
+  const hit = ses.scenes.find((sc, k) => k > from && !ses.slots[lane]?.[sc.id]);
+  if (hit) return hit.id;
+  const made = addScene(world, roomId, { index: from + 1 }, now);
+  return made?.id ?? null;
+}
+
+// Consolidate comp to a new slot: the comp of slot (lane, sceneId) as a clip of its own (no
+// takes) in the next empty slot below. Returns { scene, slot } or null.
+export function consolidateComp(world, roomId, lane, sceneId, now = Date.now()) {
+  const room = roomOf(world, roomId);
+  const x = room && sessionSlot(room, lane, sceneId);
+  if (!x?.takes) return null;
+  const scene = emptySlotBelow(world, roomId, lane, sceneId, now);
+  const plain = slotWithoutTakes({ ...x, name: `${x.name} comp`.slice(0, 80) });
+  const slot = scene && setSlot(world, roomId, lane, scene, plain);
+  return slot ? { scene, slot } : null;
+}
+
+// Comp to Arrangement: the slot's takes onto its track at `at` (seconds), comped as in the
+// slot. Audio: a take group (take lanes, shown) whose main lane plays the comp; MIDI: a clip
+// holding the comp's notes, a loop long. Returns the clips made.
+export function compToArrangement(world, roomId, lane, sceneId, at, now = Date.now()) {
+  const room = roomOf(world, roomId);
+  const x = room && sessionSlot(room, lane, sceneId);
+  if (!x) return [];
+  const tempo = tempoOf(room);
+  if (x.kind === 'midi') {
+    const loop = slotTiming(x, tempo).loop;
+    return slotToArrangement(world, roomId, x, { lane, at, end: at + loop });
+  }
+  if (!x.takes) return slotToArrangement(world, roomId, x, { lane, at, end: at + Math.min(slotTiming(x, tempo).loop, slotTiming(x, tempo).len) });
+  const item = addTakeGroup(world, roomId, {
+    lane, at, text: x.name, bpm: x.warp.on ? x.warp.bpm : null,
+    takes: x.takes.map((t) => ({ media: t.media, mime: 'audio/wav', seconds: t.seconds, name: t.name })),
+  }, now);
+  if (!item) return [];
+  setTrack(world, roomId, lane, { takeLanes: true });
+  const g = takeGroupOf(world, roomId, item.id);
+  const ids = new Map(x.takes.map((t, i) => [t.id, g.takes[i]?.id]));
+  const f = g.stretch || 1;
+  for (const c of x.comp) compRange(world, roomId, g.id, ids.get(c.take), g.origin + c.from * f, g.origin + c.to * f, now);
+  if (x.gain !== 1) for (const s of takeGroupOf(world, roomId, g.id)?.segments || []) updateItem(world, s.id, { gain: x.gain }, now);
+  return takeGroupOf(world, roomId, g.id)?.segments || [];
 }
 
 // The song's session: scenes in order, and the slots that hold a clip, by lane then scene.
@@ -4573,7 +4760,7 @@ export const sessionSlot = (room, lane, sceneId) => sessionOf(room).slots[lane]?
 // Lanes with a clip in a slot.
 const sessionLanes = (room) => (room?.session ? Object.keys(sessionOf(room).slots).map(Number) : []);
 // The recordings session slots play (kept with the song when saved).
-export const sessionMedia = (room) => new Set(Object.values(sessionOf(room).slots).flatMap((row) => Object.values(row)).filter((x) => x.kind === 'audio').map((x) => x.media));
+export const sessionMedia = (room) => new Set(Object.values(sessionOf(room).slots).flatMap((row) => Object.values(row)).filter((x) => x.kind === 'audio').flatMap((x) => [x.media, ...(x.takes || []).map((t) => t.media)]));
 
 function writeSession(world, roomId, fn) {
   const room = roomOf(world, roomId);

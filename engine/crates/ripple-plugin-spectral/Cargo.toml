@@ -1,0 +1,19 @@
+[package]
+name = "ripple-plugin-spectral"
+description = "Ripple Spectral: Spectral Resonator and Spectral Time in one VST3 and CLAP plug-in (ripple-plugin)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ripple-plugin = { path = "../ripple-plugin" }
+
+[dev-dependencies]
+ripple-engine = { path = "../ripple-engine" }
+ripple-vst3 = { path = "../ripple-vst3" }
+vst3 = "0.3"
+clap-sys = "0.6"
+libloading = "0.8"
