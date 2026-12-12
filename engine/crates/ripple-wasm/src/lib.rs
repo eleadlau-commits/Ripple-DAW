@@ -481,6 +481,22 @@ pub extern "C" fn rl_track_pan(track: u32, pan: f32) -> i32 {
     })
 }
 
+/// Switches a track (or return) on (1) or off (0): off, it makes no sound and costs nothing
+/// (core/lite.js `active`).
+#[no_mangle]
+pub extern "C" fn rl_track_active(track: u32, active: u32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackActive {
+                track: track as usize,
+                active: active != 0,
+                rings: None,
+            },
+        )
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn rl_track_mute(track: u32, mute: u32) -> i32 {
     with(|st| {

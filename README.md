@@ -55,11 +55,18 @@ windows.
 
 **Freeze** (Ctrl+Alt+Shift+F) renders a track's instrument and devices to a recording, kept with
 the song (and in the project's `Frozen` folder in the desktop app); the track then plays it with
-its chain bypassed and greyed, until **Unfreeze**. The recording is warped by beats, so it follows
-tempo changes; each Session slot is rendered too and plays frozen, and a track with only Session
-clips can be frozen. A frozen track's clips, slots and devices can't be edited (the toast offers
-Unfreeze). **Flatten** makes the frozen recording the track's clip (and its frozen slots audio
-slots) for good. **Versions** (Ctrl+Alt+S saves one with a name, Ctrl+Alt+V lists them) keep
+its chain bypassed and greyed, until **Unfreeze**. The recording is warped by beats (in Complex,
+starting afresh on its notes' exact starts, so at another tempo every attack lands on its frame),
+so it follows tempo changes; each Session slot is rendered too and plays frozen, and a track with
+only Session clips can be frozen. A **group** freezes its bus (its tracks through its devices);
+its tracks then rest, costing nothing (a group whose tracks have Session clips is not frozen yet).
+A frozen track's clips, slots and devices can't be edited (the toast offers Unfreeze), nor a
+frozen group's tracks. **Flatten** makes the frozen recording the track's clip (and its frozen
+slots audio slots) for good; a flattened group becomes one audio track and its tracks go.
+**Deactivate** (Ctrl+Alt+0) switches the selected tracks off: no sound and no cost (the engine
+skips them whole, their voices let go of, their delay-compensation rings handed back), a group
+taking its tracks with it; ⏻ in the head switches one on again. A device or instrument switched
+off is skipped too, its voices let go of. **Versions** (Ctrl+Alt+S saves one with a name, Ctrl+Alt+V lists them) keep
 named snapshots of the song, to go back to at any time (undoable); in the desktop app they are
 files in the project's `Versions` folder, so copying the folder takes them along.
 

@@ -554,6 +554,18 @@ pub fn run_long_midi(
 /// Instrument tracks: each plays the built-in synth with `voices` notes held at once (a long
 /// chord, so every voice sounds the whole time), then times `blocks` blocks of `block` frames.
 pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> Report {
+    run_synth_off(tracks, voices, block, blocks, 0)
+}
+
+/// [`run_synth`] with the first `off` tracks switched off ([`Command::SetTrackActive`]) once
+/// they sound: what deactivated tracks still cost (nothing, past their voices' ring-out).
+pub fn run_synth_off(
+    tracks: usize,
+    voices: usize,
+    block: usize,
+    blocks: usize,
+    off: usize,
+) -> Report {
     let (mut engine, mut ctl) = new(Config {
         max_block: block,
         tracks,
@@ -594,6 +606,21 @@ pub fn run_synth(tracks: usize, voices: usize, block: usize, blocks: usize) -> R
     let mut left = vec![0.0; block];
     let mut right = vec![0.0; block];
     warm_up(&mut engine, &mut left, &mut right);
+    if off > 0 {
+        for track in 0..off.min(tracks) {
+            ctl.send(Command::SetTrackActive {
+                track,
+                active: false,
+                rings: None,
+            })
+            .unwrap();
+        }
+        // Past their voices' ring-out.
+        let frames = crate::rings::WIND_OUT as usize + SAMPLE_RATE as usize / 10;
+        for _ in 0..frames.div_ceil(block) {
+            engine.process(&mut left, &mut right);
+        }
+    }
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
 

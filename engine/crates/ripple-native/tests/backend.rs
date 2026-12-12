@@ -90,6 +90,29 @@ fn the_status_carries_the_cpu_meters() {
 }
 
 #[test]
+fn a_track_switched_off_is_silent_and_back_on_plays() {
+    let (mut b, mut engine) = Backend::new(config(256));
+    let id = b.add_sample(vec![0.5; 96_000], vec![0.5; 96_000]);
+    for m in [
+        json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 96000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+        json!({ "type": "active", "track": 0, "on": false }),
+        json!({ "type": "play" }),
+    ] {
+        assert!(b.handle(msg(m)).is_none());
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..8 {
+        engine.process(&mut l, &mut r);
+        assert!(l.iter().all(|&x| x == 0.0), "silent while off");
+    }
+    b.handle(msg(json!({ "type": "active", "track": 0, "on": true })));
+    for _ in 0..4 {
+        engine.process(&mut l, &mut r);
+    }
+    assert!(l[200] > 0.3, "plays again: {}", l[200]);
+}
+
+#[test]
 fn every_message_the_page_sends_is_understood() {
     let (mut b, mut engine) = Backend::new(config(128));
     let synth = json!({ "osc1": "saw", "osc2": "square", "semis": 0, "cents": 7, "mix": 0.5, "sub": 0, "cutoff": 2000, "resonance": 0.2, "filterEnv": 0.5, "velocityFilter": 0.3, "amp": { "attack": 5, "decay": 200, "sustain": 0.7, "release": 300 }, "filter": { "attack": 5, "decay": 300, "sustain": 0.3, "release": 300 }, "gain": -6 });
@@ -101,6 +124,8 @@ fn every_message_the_page_sends_is_understood() {
         json!({ "type": "stop" }),
         json!({ "type": "master", "gain": 0.8 }),
         json!({ "type": "solo", "track": 1, "on": true }),
+        json!({ "type": "active", "track": 1, "on": false }),
+        json!({ "type": "active", "track": 1, "on": true }),
         json!({ "type": "input", "track": 1, "channel": 0, "stereo": true }),
         json!({ "type": "input", "track": 1, "channel": -1 }),
         json!({ "type": "arm", "track": 1, "on": true }),

@@ -12,7 +12,7 @@ import { render } from './render.js';
 import { wavFloat32 } from './wav.js';
 import { parseWav } from './wavetables.js';
 import { freezeTrack, unfreezeTrack, flattenTrack, frozenName } from './freeze.js';
-import { renderWith } from './warp.js';
+import { renderWith, transientsWith } from './warp.js';
 import { warpOf, engineClips } from './song.js';
 import { WASM_ENV } from './wasmenv.js';
 
@@ -33,6 +33,8 @@ function fakeEngine() {
     bufferOf: async (l, r) => buffer(l, r),
     // The page's warp renders (warp.js), here and not in workers.
     warpRender: async (_id, l, r, opts) => renderWith(warpWasm, l, r, opts),
+    // The page's transient detector (warp.js), as the workers run it.
+    transients: async (_id, l, r) => transientsWith(warpWasm, l, r),
     stretch: async (l, r, factor) => { const { stretchWith } = await import('./warp.js'); return stretchWith(warpWasm, l, r, factor); },
   };
   return new Proxy(own, { get: (t, k) => (k in t ? t[k] : () => undefined) });
@@ -124,11 +126,12 @@ test('unfreeze brings the chain back; flatten makes the recording a clip', async
   assert.ok(worst < 1e-5, `flattened against live: ${worst}`);
 });
 
-test('groups and empty tracks are not frozen; names are safe for the Frozen folder', async () => {
+test('empty tracks and groups are not frozen; names are safe for the Frozen folder', async () => {
   const song = await songWithTwoTracks();
   assert.equal(await freezeTrack(song, 5), null, 'nothing on it');
   L.setTrack(song.world, song.roomId, 6, { group: true });
-  assert.equal(L.canFreeze(song.tracks()[6]), false);
+  assert.equal(L.canFreeze(song.tracks()[6]), true, 'a group can be frozen (M21)');
+  assert.equal(await freezeTrack(song, 6), null, 'an empty group has nothing to freeze');
   assert.equal(frozenName({ name: 'Bass: Low/Sub', lane: 0 }), 'Bass  Low Sub (frozen).wav');
   assert.deepEqual(L.freezeSpan([{ lane: 0, at: 1, len: 2 }, { lane: 1, at: 0, len: 9 }], 0, 4), [0, 7]);
 });
@@ -167,7 +170,7 @@ test('a frozen track follows the tempo: half the tempo, twice as late (F1)', asy
   assert.ok(Math.abs(song.midiClips()[0].at - 2) < 1e-6, 'the MIDI clip moved to 2 s');
   c = song.playedAudioClips().find((x) => x.frozen);
   const k = warpOf(c, engineClips([c])[0], song.tempo());
-  assert.equal(k.mode, 1, 'the engine warps it as it plays (Tones), placed by beats');
+  assert.equal(k.mode, 2, 'the engine warps it as it plays (Complex), placed by beats');
   assert.ok(Math.abs(c.len - 2 * f.len) < 1e-3, 'twice as long');
   const slow = await soloRender(song, 0, 6);
   assert.ok(Math.abs(onset(slow) - 2) < 0.02, `frozen at 60 bpm sounds at ${onset(slow)}`);
@@ -276,4 +279,162 @@ test('flattening a Session-only track makes its frozen slots audio slots', async
   assert.equal(s.kind, 'audio');
   assert.ok(s.warp.on && s.warp.bpm === 120);
   assert.ok(song.usedMedia().has(s.media));
+});
+
+// ---- M21: frozen audio in Complex on its exact hits, groups freeze, tracks switch off ----
+
+test('frozen audio at half the tempo starts its notes within 0.5 ms of the live track (bug 8)', async () => {
+  const song = await instrumentSong({ at: 4 });
+  L.addMidiClip(song.world, song.roomId, { lane: 0, at: 6, len: 1, notes: [{ p: 67, t: 0, d: 0.25, v: 100 }, { p: 72, t: 0.5, d: 0.25, v: 90 }] });
+  await song.syncNow();
+  const f = await freezeTrack(song, 0);
+  // Its hits are where its notes start, exactly (not where a detector heard them).
+  for (const s of [4, 6, 6.25]) assert.ok(f.hits.some((h) => Math.abs(h - s) < 1e-4), `a hit at ${s} s: ${f.hits}`);
+  await song.change('Tempo', (w, r) => L.setTempo(w, r, { bpm: 60 }));
+  const c = song.playedAudioClips().find((x) => x.frozen);
+  assert.equal(L.warpMode(c.warp), 'complex');
+  const frozen = await soloRender(song, 0, 16);
+  await unfreezeTrack(song, 0);
+  const live = await soloRender(song, 0, 16);
+  // Each note's onset (the first frame above a level, in a window around it), frozen against live.
+  const onsetIn = (r, from, to, level) => { for (let i = Math.round(from * 48000); i < to * 48000; i++) if (Math.abs(r.left[i]) > level) return i / 48000; return null; };
+  for (const [from, to] of [[7.5, 8.5], [11.5, 12.25], [12.25, 13]]) {
+    for (const level of [0.005, 0.02]) {
+      const a = onsetIn(frozen, from, to, level), b = onsetIn(live, from, to, level);
+      assert.ok(a != null && b != null, `sounds near ${from} s`);
+      assert.ok(Math.abs(a - b) < 0.0005, `onset near ${from} s at ${level}: frozen ${a}, live ${b} (${((a - b) * 1000).toFixed(2)} ms)`);
+    }
+  }
+  // No smear before the first attack (the vocoder's frames stop short of a hit).
+  let pre = 0;
+  for (let i = Math.round(7.9 * 48000); i < Math.round(7.999 * 48000); i++) pre = Math.max(pre, Math.abs(frozen.left[i]));
+  assert.ok(pre < 1e-3, `before the attack: ${pre}`);
+});
+
+test('freezeHits: exact notes and clip starts, and the detector\'s other hits', () => {
+  const lanes = new Set([1, 2]);
+  const hits = L.freezeHits({
+    midi: [{ lane: 1, at: 2, len: 1, notes: [{ t: 0 }, { t: 0.5 }, { t: 1.5 }] }, { lane: 0, at: 0, len: 4, notes: [{ t: 0 }] }],
+    audio: [{ lane: 2, at: 3.25, len: 1 }],
+    lanes, found: [2.004, 2.9, 3.26, 9], seconds: 5,
+  });
+  assert.deepEqual(hits, [2, 2.5, 2.9, 3.25]);
+  assert.deepEqual(L.frozenOf({ media: 'm', at: 0, len: 3, hits: [2, 1, 1, 7, -1] }).hits, [1, 2]);
+});
+
+// A group (lane 2) of an instrument track (3) and an audio track (4), with a device of its own
+// and turned down; track 0 plays outside it.
+async function groupSong() {
+  const song = await songWithTwoTracks();
+  const { world, roomId } = song;
+  L.setTrack(world, roomId, 3, { instrument: L.synthOf(null), name: 'Keys' });
+  L.addMidiClip(world, roomId, { lane: 3, at: 0.5, len: 1, notes: [{ p: 60, t: 0, d: 0.5, v: 110 }] });
+  const id = M.newId('m');
+  song.files[id] = { mime: 'audio/wav', data: toBase64(wavFloat32(noise(48000, 0.3, 7), noise(48000, 0.3, 8))) };
+  M.makeItem(world, roomId, { kind: 'memo', media: id, mime: 'audio/wav', seconds: 1, takeName: 'Take 1', text: 'noise', at: 0.2, lane: 4 });
+  const g = L.groupTracks(world, roomId, [3, 4], 'Bus');
+  assert.equal(g, 3);
+  L.insertDevice(world, roomId, g, 'saturator');
+  L.setTrack(world, roomId, g, { gain: 0.7, pan: -0.2 });
+  await song.syncNow();
+  return { song, g, members: [4, 5] };
+}
+
+// The song with only a group and its tracks heard.
+async function groupRender(song, g, end = 3) {
+  const lanes = new Set([g, ...L.groupMembers(song.tracks(), g)]);
+  const job = await song.renderJob(0, end);
+  job.tracks = job.tracks.map((t) => ({ ...t, mute: !lanes.has(t.lane) }));
+  return render(wasm, job);
+}
+
+test('a frozen group sounds as the live group did, and its tracks rest', async () => {
+  const { song, g, members } = await groupSong();
+  const live = await groupRender(song, g);
+  assert.ok(live.left.some((x) => Math.abs(x) > 0.05), 'the group sounds');
+  const f = await freezeTrack(song, g);
+  assert.ok(f?.media, 'frozen');
+  const job = await song.renderJob(0, 3);
+  for (const l of members) {
+    assert.equal(job.tracks.find((t) => t.lane === l).active, false, `track ${l} rests`);
+    assert.equal(job.clips.filter((c) => c.track === l).length, 0);
+    assert.equal((job.midi || []).filter((c) => c.track === l).length, 0);
+  }
+  assert.equal(job.clips.filter((c) => c.track === g).length, 1, 'the group plays its recording');
+  assert.equal(job.tracks.find((t) => t.lane === g).devicesMsg.units?.length ?? 0, 0, 'its devices are bypassed');
+  const played = await groupRender(song, g);
+  let worst = 0;
+  for (let i = 0; i < live.left.length; i++) worst = Math.max(worst, Math.abs(live.left[i] - played.left[i]), Math.abs(live.right[i] - played.right[i]));
+  assert.ok(worst < 1e-5, `frozen group against live: ${worst}`);
+  // Its tracks can't be edited, nor frozen on their own; after its fader it can.
+  let told = null;
+  song.onFrozenEdit = (lane) => { told = lane; };
+  await song.change('Notes', (w, r) => L.setTrack(w, r, members[0], { gain: 0.1 }));
+  assert.equal(told, g, 'a track\'s fader is inside the group\'s sound');
+  assert.equal(L.canFreeze(song.tracks()[members[0]], song.tracks()), false);
+  told = null;
+  await song.change('Rename', (w, r) => L.setTrack(w, r, members[0], { name: 'Pad' }));
+  await song.change('Volume', (w, r) => L.setTrack(w, r, g, { gain: 0.5 }));
+  assert.equal(told, null);
+  // Unfreeze: everything plays again.
+  await unfreezeTrack(song, g);
+  const back = await song.renderJob(0, 3);
+  for (const l of members) assert.notEqual(back.tracks.find((t) => t.lane === l).active, false);
+});
+
+test('flattening a group makes it an audio track playing its bus, its tracks gone', async () => {
+  const { song, g } = await groupSong();
+  const live = await groupRender(song, g);
+  const before = song.tracks().length;
+  assert.ok(await flattenTrack(song, g));
+  const t = song.tracks()[g];
+  assert.equal(t.group, false);
+  assert.equal(t.frozen, null);
+  assert.equal(L.flatDevices(t.devices).length, 0);
+  assert.ok(song.tracks().length <= before);
+  assert.equal(L.groupMembers(song.tracks(), g).length, 0);
+  const clips = song.audioClips().filter((c) => c.lane === g);
+  assert.equal(clips.length, 1);
+  assert.equal(L.warpMode(clips[0].warp), 'complex');
+  const job = await song.renderJob(0, 3);
+  job.tracks = job.tracks.map((x) => ({ ...x, mute: x.lane !== g }));
+  const flat = render(wasm, job);
+  let worst = 0;
+  for (let i = 0; i < live.left.length; i++) worst = Math.max(worst, Math.abs(live.left[i] - flat.left[i]));
+  assert.ok(worst < 1e-5, `flattened against live: ${worst}`);
+});
+
+test('a group whose tracks have Session clips is not frozen, and says why', async () => {
+  const { song, g, members } = await groupSong();
+  const sc = L.sessionOf(song.room).scenes[0].id;
+  L.setSlot(song.world, song.roomId, members[0], sc, { kind: 'midi', name: 'Riff', notes: [{ p: 64, t: 0, d: 1, v: 110 }], loop: 4 });
+  assert.match(L.groupFreezeBlock(song.world, song.roomId, g), /Keys has Session clips/);
+  assert.equal(await freezeTrack(song, g), null);
+});
+
+test('a switched-off track is skipped by the engine and the song sounds as without it', async () => {
+  const song = await songWithTwoTracks();
+  const without = await soloRender(song, 1);
+  await song.change('Deactivate', (w, r) => L.setTrack(w, r, 0, { active: false }));
+  assert.equal(song.tracks()[0].active, false);
+  assert.equal(M.roomOf(song.world, song.roomId).tracks.find((t) => t.lane === 0).active, false, 'saved');
+  const job = await song.renderJob(0, 2);
+  assert.equal(job.tracks[0].active, false);
+  const out = render(wasm, job);
+  let worst = 0;
+  for (let i = 0; i < out.left.length; i++) worst = Math.max(worst, Math.abs(out.left[i] - without.left[i]));
+  assert.ok(worst < 1e-6, `the song without it: ${worst}`);
+  // Switching it off is not an edit of its sound: a frozen track can be switched off.
+  await freezeTrack(song, 1);
+  let told = null;
+  song.onFrozenEdit = (lane) => { told = lane; };
+  await song.change('Deactivate', (w, r) => L.setTrack(w, r, 1, { active: false }));
+  assert.equal(told, null);
+  // A group switched off takes its tracks with it.
+  const { song: s2, g, members } = await groupSong();
+  await s2.change('Deactivate', (w, r) => L.setTrack(w, r, g, { active: false }));
+  const resting = L.restingLanes(s2.tracks());
+  assert.deepEqual([...resting].sort(), [g, ...members].sort());
+  const silent = await groupRender(s2, g);
+  assert.ok(silent.left.every((x) => x === 0), 'the group and its tracks are silent');
 });

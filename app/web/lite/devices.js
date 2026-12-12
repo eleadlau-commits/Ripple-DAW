@@ -2328,7 +2328,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   }
 
   let shown = '';
-  const shownKey = () => (ui.master ? 'master' : ui.ret != null ? `ret${ui.ret}` : `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}|${ui.tracks[ui.lane]?.frozen ? 'frozen' : ''}`);
+  const shownKey = () => (ui.master ? 'master' : ui.ret != null ? `ret${ui.ret}` : `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}|${ui.tracks[ui.lane]?.frozen ? 'frozen' : ''}|${ui.tracks[ui.lane] ? L.frozenGroupAbove(ui.tracks, ui.lane) ?? '' : ''}`);
   function render() {
     cards = null; // the CPU readings' places (cpumeter.js), found again on the next frame
     root.replaceChildren();
@@ -2350,14 +2350,20 @@ export function createDevices({ root, song, engine, change, ui }) {
     const t = ui.tracks[ui.lane];
     if (!t) return;
     const c = selectedClip();
-    if (t.frozen) {
+    // A track inside a frozen group rests (the group's recording plays for it), and is shown
+    // as the frozen group's own chain is.
+    const inside = L.frozenGroupAbove(ui.tracks, t.lane);
+    if (t.frozen || inside != null) {
       // Frozen: the chain is bypassed and greyed, as in Live; it can't be changed until
       // Unfreeze (its recording would no longer match it).
       root.classList.add('frozen');
       const banner = h('div', 'frozen-banner');
-      banner.append(h('span', 'frozen-text', `❄ ${t.name} is frozen: it plays its recording; its instrument and devices are bypassed.`));
-      const un = h('button', 'frozen-unfreeze', 'Unfreeze');
-      un.onclick = () => change('Unfreeze track', (w, r) => L.setFrozen(w, r, t.lane, null));
+      const g = inside != null ? ui.tracks[inside] : null;
+      banner.append(h('span', 'frozen-text', g
+        ? `❄ ${t.name} is in ${g.name}, which is frozen: the group plays its recording; this track rests.`
+        : `❄ ${t.name} is frozen: it plays its recording; its instrument and devices${t.group ? ' and its tracks' : ''} are bypassed.`));
+      const un = h('button', 'frozen-unfreeze', g ? `Unfreeze ${g.name}` : 'Unfreeze');
+      un.onclick = () => change('Unfreeze track', (w, r) => L.setFrozen(w, r, g ? inside : t.lane, null));
       banner.append(un);
       root.append(banner);
       const chain = h('div', 'frozen-chain');

@@ -13,6 +13,11 @@ fn main() {
     let only_round2 = std::env::args().nth(1).as_deref() == Some("round2");
     let only_multicore = std::env::args().nth(1).as_deref() == Some("multicore");
     // `-- warp`: only the warped clips' rows and the browser's delay compensation (M19).
+    // `-- deactivate`: only the deactivated tracks' rows (M21).
+    if std::env::args().nth(1).as_deref() == Some("deactivate") {
+        deactivated();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("warp") {
         warp();
         browser_latency();
@@ -279,6 +284,7 @@ fn main() {
         print(bench::run_drum_rack(32, block, 1000, false));
         print(bench::run_drum_rack(32, block, 1000, true));
     }
+    deactivated();
 }
 
 fn print(r: bench::Report) {
@@ -630,6 +636,17 @@ fn browser_latency() {
                 worst_us: worst,
                 budget_us: block as f64 / 48_000.0 * 1e6,
             });
+        }
+    }
+}
+
+/// 64 synth tracks holding 8-note chords: all playing, half switched off, all switched off
+/// (deactivated tracks cost nothing once their voices have rung out).
+fn deactivated() {
+    println!("64 synth tracks (8 voices each): all on, 32 switched off, all 64 switched off:");
+    for &block in &[64, 128] {
+        for off in [0, 32, 64] {
+            print(bench::run_synth_off(64, 8, block, 1000, off));
         }
     }
 }

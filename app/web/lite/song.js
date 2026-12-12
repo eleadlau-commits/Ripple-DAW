@@ -227,31 +227,40 @@ export class Song {
   tracks() { return this.roomId ? L.tracksOf(this.world, this.roomId) : []; }
   // The tracks as the engine plays them: a frozen one bypassed (its recording plays in place
   // of its clips, instrument and devices), and while a freeze renders (`freezing`, set on the
-  // offline copy that renders it), that track at unity and nothing soloed.
+  // offline copy that renders it), that track at unity and nothing soloed. `active`: false for
+  // the lanes the engine skips whole (core/lite.js restingLanes: deactivated tracks and groups'
+  // tracks, a frozen group's tracks; not those of a group being frozen).
   engineTracks() {
-    return this.tracks().map((t) => {
-      if (this.freezing == null) return L.frozenTrack(t);
+    const tracks = this.tracks();
+    const resting = L.restingLanes(tracks, this.freezing);
+    return tracks.map((t) => {
+      const active = !resting.has(t.lane);
+      if (this.freezing == null) return L.engineActive(L.frozenTrack(t), active);
       const r = t.lane === this.freezing ? L.freezeRenderTrack(t) : L.frozenTrack(t);
       const automation = t.lane === this.freezing ? Object.fromEntries(Object.entries(r.automation).filter(([k]) => k !== 'gain' && k !== 'pan')) : r.automation;
-      return { ...r, solo: false, automation };
+      return { ...r, solo: false, automation, active };
     });
   }
   // The lanes frozen now, with their recordings.
   // (Read from the saved tracks, without normalising them all: a sync asks for it twice.)
   frozenLanes() { return this.roomId ? L.frozenLanesOf(this.world, this.roomId) : new Map(); }
-  // The audio clips the engine plays: a frozen track's recording in place of its own clips.
+  // The audio clips the engine plays: a frozen track's (or group's) recording in place of its
+  // own clips (and a frozen group's tracks').
   playedAudioClips() {
     const frozen = this.frozenLanes();
     const clips = this.audioClips();
     if (!frozen.size) return clips;
     const room = this.room;
-    return [...clips.filter((c) => !frozen.has(c.lane)), ...[...frozen].filter(([, f]) => f.media).map(([lane, f]) => frozenClip(lane, f, room))];
+    const away = this.roomId ? L.frozenAway(this.world, this.roomId) : new Set();
+    return [...clips.filter((c) => !away.has(c.lane)), ...[...frozen].filter(([, f]) => f.media).map(([lane, f]) => frozenClip(lane, f, room))];
   }
-  // The MIDI clips the engine plays (none of a frozen track's).
+  // The MIDI clips the engine plays (none of a frozen track's, or a frozen group's tracks').
   playedMidiClips() {
     const frozen = this.frozenLanes();
     const clips = this.midiClips();
-    return frozen.size ? clips.filter((c) => !frozen.has(c.lane)) : clips;
+    if (!frozen.size) return clips;
+    const away = L.frozenAway(this.world, this.roomId);
+    return clips.filter((c) => !away.has(c.lane));
   }
   // What a track's automation moves in the engine: { key, param } for its fader, pan and sends,
   // and for each device parameter that has an envelope (its own, or a MIDI clip's), by the
@@ -558,8 +567,16 @@ export class Song {
   }
 
   // The hits in a recording (frames), found once per recording off the page's thread.
+  // A frozen recording's are known exactly (core/lite.js freezeHits): its notes' and clips'
+  // starts, so it plays warped with its attacks on the frame.
   transients(media) {
     if (!this.hits.has(media)) {
+      const f = [...this.frozenLanes().values()].find((x) => x.media === media && x.hits);
+      if (f) {
+        const frames = Uint32Array.from(f.hits, (x) => Math.round(x * RATE));
+        this.hits.set(media, Promise.resolve(frames));
+        return this.hits.get(media);
+      }
       this.hits.set(media, (async () => {
         const a = await this.media(media);
         if (!a?.buffer) return new Uint32Array(0);
@@ -1396,7 +1413,7 @@ export class Song {
       const { c: _, start: at, ...rest } = e;
       clips.push({ track: c.lane, sample: index.get(k), start: at, ...rest, lane: c.lane, id: c.id });
     }
-    const tracks = this.engineTracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, drift: t.drift, fm: t.fm, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
+    const tracks = this.engineTracks().map(this.withMidiFx.bind(this)).map((t) => ({ midifx: t.midifx, lane: t.lane, gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo, active: t.active, sends: t.sends, sendsPre: t.sendsPre, eq: t.eq, comp: t.comp, saturator: t.saturator, gate: t.gate, utility: t.utility, autoFilter: t.autoFilter, chorus: t.chorus, phaser: t.phaser, reverb: t.reverb, delay: t.delay, multiband: t.multiband, glue: t.glue, limiter: t.limiter, eq8: t.eq8, redux: t.redux, chain: t.chain, output: t.output, route: L.routeOf(t), instrument: t.instrument, instrumentKind: t.instrumentKind, drift: t.drift, fm: t.fm, devicesMsg: L.devicesMessage(t.devices, this.engine.slotsOf?.(t.lane) || new L.DeviceSlots(), t.devCtx) }));
     // The Sampler's and the pads' samples, by their index in `samples`.
     const samplers = [], pads = [], wavetables = [], zones = [], instruments = [];
     for (const t of this.engineTracks()) {

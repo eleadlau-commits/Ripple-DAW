@@ -800,6 +800,11 @@ pub enum Msg {
         track: usize,
         on: bool,
     },
+    /// A track switched on or off (deactivated: no sound, no cost).
+    Active {
+        track: usize,
+        on: bool,
+    },
     Solo {
         track: usize,
         on: bool,
@@ -1568,6 +1573,11 @@ impl Backend {
             Msg::Gain { track, gain } => self.send(Command::SetTrackGain { track, gain }),
             Msg::Pan { track, pan } => self.send(Command::SetTrackPan { track, pan }),
             Msg::Mute { track, on } => self.send(Command::SetTrackMute { track, mute: on }),
+            Msg::Active { track, on } => self.send(Command::SetTrackActive {
+                track,
+                active: on,
+                rings: None,
+            }),
             Msg::Solo { track, on } => self.send(Command::SetTrackSolo { track, solo: on }),
             Msg::Input {
                 track,

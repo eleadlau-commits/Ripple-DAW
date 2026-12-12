@@ -144,6 +144,39 @@ pub fn anchored(p: f64, c: f64, marks: &[f64], out_of: impl Fn(f64) -> f64) -> O
     best.map(|(_, m, o)| (m - (o - p)).round() as isize)
 }
 
+/// Where a frame that holds no hit (see [`anchored`]), laid down from output frame `p` and
+/// analysed from source frame `a`, must stop hearing the recording: the first hit inside its
+/// window that the map puts after the frame's stretch of output. That hit comes out whole in a
+/// later frame, lined up; heard here too, it would sound early, smeared over the window before
+/// it (pre-echo: a slowed-down attack heard up to a quarter of a window ahead of itself). The
+/// frame is faded out over [`CUT_FADE`] frames before it. `None`: no such hit.
+pub fn cut_at(p: f64, a: isize, marks: &[f64], out_of: impl Fn(f64) -> f64) -> Option<isize> {
+    let (lo, hi) = (a as f64, a as f64 + PN as f64);
+    let i = marks.partition_point(|&m| m <= lo);
+    marks[i..]
+        .iter()
+        .take_while(|&&m| m < hi)
+        .find(|&&m| out_of(m) >= p + PN as f64)
+        .map(|&m| m.round() as isize)
+}
+
+/// Frames a cut window ([`cut_at`]) fades out over before the hit.
+pub const CUT_FADE: usize = 64;
+
+/// The gain of source frame `i` in a window cut at `cut` (see [`cut_at`]): 1 up to
+/// [`CUT_FADE`] frames before it, then a straight fade to 0 at the hit.
+#[inline]
+pub fn cut_gain(i: isize, cut: isize) -> f32 {
+    let d = cut - i;
+    if d >= CUT_FADE as isize {
+        1.0
+    } else if d <= 0 {
+        0.0
+    } else {
+        d as f32 / CUT_FADE as f32
+    }
+}
+
 /// The shared FFT tables (made once, on the control side, by the first [`Pvoc::new`]).
 fn shared_fft() -> Arc<Fft> {
     static FFT: OnceLock<Arc<Fft>> = OnceLock::new();
@@ -180,6 +213,9 @@ pub struct Pvoc {
     /// The frame made: windowed, to be overlapped and added.
     pub left: Vec<f32>,
     pub right: Vec<f32>,
+    /// The source frame the next frame stops hearing the recording at ([`cut_at`];
+    /// `isize::MAX`: none). Set by [`Pvoc::frame_cut`].
+    cut: isize,
 }
 
 impl Pvoc {
@@ -204,12 +240,31 @@ impl Pvoc {
             env: z(),
             left: vec![0.0; PN],
             right: vec![0.0; PN],
+            cut: isize::MAX,
         }
     }
 
     /// The window (frames are weighted by it twice: analysis and synthesis).
     pub fn window(&self) -> &[f32] {
         &self.win
+    }
+
+    /// [`Pvoc::frame`] for a frame that stops hearing the recording at source frame `cut` (a
+    /// hit a later frame plays: [`cut_at`]), or the whole window with `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_cut(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        a: isize,
+        reset: bool,
+        ratio: f32,
+        formants: f32,
+        cut: Option<isize>,
+    ) {
+        self.cut = cut.unwrap_or(isize::MAX);
+        self.frame(left, right, a, reset, ratio, formants);
+        self.cut = isize::MAX;
     }
 
     /// Makes the frame analysed at source frame `a` (its first frame) into [`Pvoc::left`] and
@@ -247,7 +302,9 @@ impl Pvoc {
     fn analyse(&mut self, left: &[f32], right: &[f32], a: isize) {
         let len = left.len().min(right.len());
         let win = &self.win;
-        let inside = a >= PD as isize && (a as usize) + PN <= len;
+        let cut = self.cut;
+        let inside =
+            a >= PD as isize && (a as usize) + PN <= len && cut >= a + (PN + CUT_FADE) as isize;
         if inside {
             let a = a as usize;
             let (l, r) = (&left[a..a + PN], &right[a..a + PN]);
@@ -261,8 +318,10 @@ impl Pvoc {
             }
         } else {
             let at = |x: &[f32], i: isize| -> f32 {
-                if i < 0 || i as usize >= len {
+                if i < 0 || i as usize >= len || i >= cut {
                     0.0
+                } else if cut - i < CUT_FADE as isize {
+                    x[i as usize] * cut_gain(i, cut)
                 } else {
                     x[i as usize]
                 }
@@ -623,14 +682,21 @@ impl LiveVoc {
         formants: f32,
     ) {
         let c = src_at(p as f64 + (PN / 2) as f64);
-        let (a, reset) = match anchored(p as f64, c, marks, out_of) {
-            Some(a) => (a, true),
+        let (a, reset, plain) = match anchored(p as f64, c, marks, out_of) {
+            Some(a) => (a, true, false),
             None => (
                 (c - (PN / 2) as f64).round() as isize,
                 resets(self.prev_c, c, marks),
+                true,
             ),
         };
-        self.pv.frame(left, right, a, reset, ratio, formants);
+        let cut = if plain {
+            cut_at(p as f64, a, marks, out_of)
+        } else {
+            None
+        };
+        self.pv
+            .frame_cut(left, right, a, reset, ratio, formants, cut);
         for j in 0..PN {
             self.acc[0][j] += self.pv.left[j];
             self.acc[1][j] += self.pv.right[j];
@@ -665,6 +731,23 @@ impl Default for LiveVoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_stops_short_of_a_hit_a_later_frame_plays() {
+        // Twice as slow: output frame o hears source frame o / 2.
+        let out_of = |m: f64| 2.0 * m;
+        let marks = [10_000.0, 30_000.0];
+        // A frame laid down from 15 000 (output ending before 20 000, where the hit is heard),
+        // analysed from 9 000: it would hear the hit at 10 000 early, so it stops there.
+        assert_eq!(cut_at(15_000.0, 9_000, &marks, out_of), Some(10_000));
+        // One whose stretch of output holds the hit is anchored instead: no cut.
+        assert_eq!(cut_at(18_000.0, 9_500, &marks, out_of), None);
+        // No hit inside its window: no cut.
+        assert_eq!(cut_at(1_000.0, 500, &marks, out_of), None);
+        assert_eq!(cut_gain(9_000, 10_000), 1.0);
+        assert_eq!(cut_gain(10_000, 10_000), 0.0);
+        assert_eq!(cut_gain(10_000 - CUT_FADE as isize / 2, 10_000), 0.5);
+    }
 
     #[test]
     fn the_fast_arctangent_is_within_a_hundred_thousandth_of_a_radian() {
