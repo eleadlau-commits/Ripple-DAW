@@ -116,7 +116,7 @@ function style() {
   styled = true;
   const s = document.createElement('style');
   s.textContent = `
-.pdv-preview { display: block; width: 260px; height: 92px; background: rgba(0,0,0,0.22); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; cursor: zoom-in; }
+.pdv-preview { display: block; height: clamp(92px, calc(var(--dev-h, 190px) - 104px), 560px); width: clamp(260px, calc((var(--dev-h, 190px) - 104px) * 2.8), 1100px); background: rgba(0,0,0,0.22); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; cursor: zoom-in; }
 .pdv-previewrow { display: flex; align-items: flex-start; gap: 8px; }
 .pdv-svg text, .pdv-preview text { font: 12px/1 ui-monospace, "DejaVu Sans Mono", Menlo, monospace; fill: var(--text, #e8eaf0); white-space: pre; }
 .pdv-text { pointer-events: none; }
@@ -135,7 +135,7 @@ function style() {
 .pdv-wirehit { stroke: transparent; stroke-width: 8; cursor: pointer; }
 .pdv-drag { stroke: var(--accent, #46d1e0); stroke-width: 1.5; stroke-dasharray: 4 3; }
 .pdv-overlay { position: fixed; inset: 0; background: rgba(5,6,9,0.55); z-index: 20; display: flex; align-items: center; justify-content: center; }
-.pdv-panel { width: min(1200px, 94vw); height: min(820px, 90vh); background: var(--panel, #12141a); border: 1px solid #333949; border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); display: grid; grid-template-rows: auto auto 1fr auto; overflow: hidden; }
+.pdv-panel { width: min(1600px, 96vw); height: min(1000px, 92vh); min-width: min(640px, 96vw); min-height: min(360px, 92vh); max-width: 98vw; max-height: 96vh; resize: both; background: var(--panel, #12141a); border: 1px solid #333949; border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); display: grid; grid-template-rows: auto auto 1fr auto; overflow: hidden; }
 .pdv-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line, #22262f); flex-wrap: wrap; }
 .pdv-head h2 { margin: 0 8px 0 0; font-size: 14px; font-weight: 600; }
 .pdv-crumbs { display: flex; gap: 4px; align-items: center; font-size: 12px; color: var(--muted, #8a90a0); }
