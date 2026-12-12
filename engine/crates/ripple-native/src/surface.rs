@@ -126,6 +126,14 @@ impl Pads {
             tracks: t.tracks,
         })
     }
+
+    /// The note pad `pad` of `device` is holding down, if it is: a pad's own expression (Push's
+    /// polyphonic aftertouch, numbered by the pad) goes to that note.
+    pub fn held_note(&self, device: &str, pad: u8) -> Option<u8> {
+        let base = port_base(device);
+        let held = self.held.lock().ok()?;
+        held.iter().find(|h| h.0 == base && h.1 == pad).map(|h| h.2)
+    }
 }
 
 #[cfg(test)]
@@ -177,5 +185,25 @@ mod tests {
         pads.set("MIDIOUT2 (Ableton Push 2)", &[], &[]);
         assert!(!pads.any());
         assert_eq!(pads.press("MIDIIN2 (Ableton Push 2)", 36, 100), None);
+    }
+
+    #[test]
+    fn a_held_pads_pressure_finds_its_note() {
+        let pads = Pads::default();
+        pads.set("MIDIOUT2 (Ableton Push 2)", &[(36, 48), (37, 50)], &[2]);
+        assert_eq!(
+            pads.held_note("MIDIIN2 (Ableton Push 2)", 37),
+            None,
+            "not held"
+        );
+        pads.press("MIDIIN2 (Ableton Push 2)", 37, 100).unwrap();
+        assert_eq!(pads.held_note("MIDIIN2 (Ableton Push 2)", 37), Some(50));
+        assert_eq!(pads.held_note("Keys", 37), None, "another device");
+        pads.press("MIDIIN2 (Ableton Push 2)", 37, 0).unwrap();
+        assert_eq!(
+            pads.held_note("MIDIIN2 (Ableton Push 2)", 37),
+            None,
+            "let go"
+        );
     }
 }

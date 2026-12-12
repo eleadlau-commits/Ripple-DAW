@@ -42,10 +42,11 @@ function app() {
   const device = () => ({ id: '0:eq', name: 'EQ Eight', params: Array.from({ length: 10 }, (_, i) => ({ name: `P${i + 1}`, target: `track:0:dev:eq:p${i}` })) });
   let outs = [OUT, 'Ableton Push 2'];
   const hub = createSurfaces({
-    session: { gridCells: () => ({ cols: [0, 1, 2], scenes: ['s1', 's2'], cell: (lane) => ({ state: lane === 0 ? 'playing' : 'full', color: '#ff7ac6' }), scene: () => 'scene' }), setBox() {}, launchSlotOf: (l, id) => played.push(['slot', l, id]), launchSceneOf: (id) => played.push(['scene', id]) },
+    session: { gridCells: () => ({ cols: [0, 1, 2], scenes: ['s1', 's2'], cell: (lane) => ({ state: lane === 0 ? 'playing' : 'full', color: '#ff7ac6' }), scene: () => 'scene' }), setBox() {}, launchSlotOf: (l, id) => played.push(['slot', l, id]), launchSceneOf: (id) => played.push(['scene', id]),
+      stopTrackOf: (l) => played.push(['stop', l]), stopAllClips: () => played.push(['stopAll']), clearSlotOf: (l, id) => played.push(['clear', l, id]), selectSlotOf: (l, id) => played.push(['selectSlot', l, id]) },
     send: (d, m) => { sent.push([d, m]); log.push([d, m]); },
     toast: (t) => toasts.push(t),
-    notes: { on: (p, v) => played.push(['on', p, v]), off: (p) => played.push(['off', p]), scale: () => ({ root: 0, steps: L.SCALES.major.steps }), color: () => '#46d1e0' },
+    notes: { on: (p, v) => played.push(['on', p, v]), off: (p) => played.push(['off', p]), pressure: (p, v) => played.push(['pressure', p, v]), scale: () => ({ root: 0, steps: L.SCALES.major.steps }), color: () => '#46d1e0' },
     device, control,
     outputs: () => outs,
     steps: host.steps, layouts: host.layouts, mixer: host.mixer, transport: host.transport, fast: host.fast,
@@ -152,6 +153,78 @@ test('Push 2 steps a 16-step drum pattern into the armed track\'s clip, one undo
   assert.equal(lights.get('n76')[0], null, 'step 17: past the lane\'s 16');
   assert.equal(lights.get('n84')[0], '#ffffff', 'step 9 is playing (beat 2)');
   assert.equal(stepNow(2, 16), 8);
+});
+
+test('Push 2 track buttons: Mute, Solo, Stop Clip, Delete, Select and Master', async () => {
+  const a = app();
+  a.hub.refresh();
+  const B = { mute: 60, solo: 61, stopClip: 29, delete: 118, select: 48, master: 28, shift: 49, lower1: 21 };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const track = (lane) => L.tracksOf(a.world, a.room.id)[lane];
+  // Tapped: the selected track (0).
+  a.cc(B.mute); await tick();
+  assert.equal(track(0).mute, true, 'Mute: the selected track');
+  assert.ok(a.song.labels.includes('Mute (controller)'), 'one undo step');
+  a.cc(B.mute); await tick();
+  assert.equal(track(0).mute, false, 'again: unmuted');
+  a.cc(B.solo); await tick();
+  assert.equal(track(0).solo, true, 'Solo: the selected track');
+  // Held with a lower button: that track, and the selected one is left alone.
+  a.press('cc', B.mute, 1); a.cc(B.lower1); a.press('cc', B.mute, 0); await tick();
+  assert.equal(track(1).mute, true, 'Mute held + lower button 2: track 2');
+  assert.equal(track(0).mute, false, 'the selected track is left alone');
+  assert.equal(a.ui.lane, 0, 'and not selected away');
+  // Held, its LED lights; let go, it dims.
+  a.press('cc', B.solo, 1);
+  assert.equal(a.hub.grid.lights().get(`c${B.solo}`)[0], '#ffffff');
+  a.press('cc', B.solo, 0); await tick();
+  assert.notEqual(a.hub.grid.lights().get(`c${B.solo}`)[0], '#ffffff');
+  assert.equal(track(0).solo, false, 'Solo tapped again: off');
+  // Stop Clip: the selected track's; with Shift every clip; held with a Session pad, its track.
+  a.cc(B.stopClip);
+  assert.deepEqual(a.played.at(-1), ['stop', 0]);
+  a.press('cc', B.shift, 1); a.cc(B.stopClip); a.press('cc', B.shift, 0);
+  assert.deepEqual(a.played.at(-1), ['stopAll']);
+  assert.equal(a.hub.state.mode, 'session');
+  a.press('cc', B.stopClip, 1); a.press('note', 92 + 1, 1); a.press('note', 93, 0); a.press('cc', B.stopClip, 0);
+  assert.deepEqual(a.played.at(-1), ['stop', 1], 'Stop Clip held + the top row\'s second pad: track 2');
+  // Delete held + a Session pad clears its slot (not launching it); Select held picks it.
+  a.press('cc', B.delete, 1); a.press('note', 92, 1); a.press('note', 92, 0); a.press('cc', B.delete, 0);
+  assert.deepEqual(a.played.at(-1), ['clear', 0, 's1']);
+  a.press('cc', B.select, 1); a.press('note', 84, 1); a.press('note', 84, 0); a.press('cc', B.select, 0);
+  assert.deepEqual(a.played.at(-1), ['selectSlot', 0, 's2']);
+  assert.ok(!a.played.some((p) => p[0] === 'slot'), 'no pad launched its slot');
+  // Delete tapped: the picked device (the app's command).
+  a.cc(B.delete);
+  assert.equal(a.ran.at(-1), 'device-delete');
+  // Master: the master (the app's command).
+  a.cc(B.master);
+  assert.equal(a.ran.at(-1), 'master');
+  // Delete held in Steps: a step that is on goes off; one that is off stays off.
+  a.cc(50); a.cc(31); a.cc(31);
+  assert.equal(a.hub.state.mode, 'steps');
+  a.press('note', 92, 1); await tick();
+  let clip = L.midiClipsOf(a.world, a.room.id)[0];
+  assert.deepEqual(clip.seq.lanes.find((l) => l.p === 36).hits.map((h) => h.s), [0]);
+  a.press('cc', B.delete, 1); a.press('note', 92, 1); a.press('note', 96, 1); a.press('cc', B.delete, 0); await tick();
+  clip = L.midiClipsOf(a.world, a.room.id)[0];
+  assert.deepEqual(clip.seq.lanes.find((l) => l.p === 36).hits, [], 'step 1 off, step 5 not turned on');
+  assert.equal(a.ran.filter((r) => r === 'device-delete').length, 1, 'Delete used on steps deletes no device');
+});
+
+test('Push 2 pad pressure (polyphonic aftertouch) presses the note its pad holds', () => {
+  const a = app();
+  a.hub.refresh();
+  a.cc(50); // Note: the bottom row is C major from C3 (48)
+  a.press('note', 37, 100 / 127);
+  assert.deepEqual(a.played.at(-1), ['on', 50, 100]);
+  assert.equal(a.hub.handle({ type: 'pressure', number: 37, value: 0.5, device: IN }), true, 'the surface takes it');
+  assert.deepEqual(a.played.at(-1), ['pressure', 50, 0.5], 'to the note the pad plays, not the pad\'s number');
+  a.press('note', 37, 0);
+  a.hub.handle({ type: 'pressure', number: 37, value: 0.9, device: IN });
+  assert.deepEqual(a.played.at(-1), ['off', 50], 'a pad let go presses nothing');
+  assert.deepEqual(pressOf(LAYOUTS.push, 'pressure', 36), { kind: 'pressure', col: 0, row: 7 });
+  assert.equal(pressOf(LAYOUTS.push, 'pressure', 20), null, 'not a pad');
 });
 
 test('Push 2 encoders: Device moves the selected device eight a bank, Mix the box\'s tracks', () => {

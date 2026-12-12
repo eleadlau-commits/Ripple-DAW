@@ -351,8 +351,9 @@ devices write DC to an output pair).
   before the engine plays a callback the input channels devices asked for go onto the bus at the
   callback's frames; after, what devices sent is added to each output channel. A thread
   (`MidiSender`) sends queued MIDI as its frame is heard (the audio clock and the output latency).
-- **Meters and pings.** A device's settings carry a key (`external::key_of` its device's id; the
-  page's `keyOf` gives the same); `Bus::meter(key)` keeps its peaks and its last ping, which the
+- **Meters and pings.** A device's settings carry a key (`external::key_of` its device's `uid`,
+  unique across the song, where ids are unique only within a track; the page's `keyOf` gives the
+  same); `Bus::meter(key)` keeps its peaks and its last ping, which the
   desktop status lists (`external.meters`). The page asks for a ping with the `externalping`
   message (`Bus::ask_ping`); the effect sends a 63-frame m-sequence and finds its echo by
   cross-correlation, the instrument plays a note and times its attack. The page saves the round
@@ -398,8 +399,9 @@ code 46) lists what reaches it.
   `b` and the eleven residuals in the song; notes then go out on that curve.
 - **The board.** Readings for the cards (volts, the clock's tempo and pulses, calibration
   progress, the Monitor's list) go through a lock-free board of atomics (`cv_io`, 32 slots of
-  256 words): the page gives each device that shows one a slot (`cv-card.js` `boardSlot`, the
-  last float) and reads it with `engine.cvBoard(slot)` (worklet `cvboard`, desktop `cvboards`).
+  256 words): the page gives each device that shows one a slot by its song-unique `uid`
+  (`cv-card.js` `boardSlot`, the last float; CV Instrument keeps its slot in its settings and
+  claims it with `claimSlot`) and reads it with `engine.cvBoard(slot)` (worklet `cvboard`, desktop `cvboards`).
 - **Clock.** Clock Out sends 1..48 PPQN pulses from the song's position, a reset pulse at the
   start and a run gate; Clock In measures pulses and, with Follow on, sets the song's tempo.
 - **Tests.** `ripple-native/tests/sim_cv.rs` (DC within 0.1 % through the simulated interface,

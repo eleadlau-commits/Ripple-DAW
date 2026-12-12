@@ -344,7 +344,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.evaluate(() => { window.__probes = []; });
     await page.click('#devices .device.tuner .dev-remove');
     // The External Audio Effect on the interface (4 in, 4 out): Audio To and From, then Ping
-    // asks the app ('externalping', by the key of its id); the round trip the status brings is
+    // asks the app ('externalping', by the key of its uid); the round trip the status brings is
     // saved as its latency (one undo step), and its number reaches the engine.
     {
       await page.evaluate(() => { window.__external = { open: true, ins: 4, outs: 4, meters: [] }; });
@@ -363,9 +363,13 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       const ask = await page.waitForFunction(() => window.__sent.findLast((m) => m.type === 'externalping'), null, { timeout: 5000 }).then((h) => h.jsonValue());
       const want = await page.evaluate(async () => {
         const { keyOf } = await import('/core/devices/external-fx.js');
-        return keyOf(ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx').id);
+        const d = ripple.song.tracks()[0].devices.find((x) => x.kind === 'externalFx');
+        return d.uid && keyOf(d.uid);
       });
-      assert.equal(ask.key, want, 'the ping names the device by its key');
+      assert.equal(ask.key, want, 'the ping names the device by its key (of its song-unique uid)');
+      // The engine's meter is found by the same key (the last two of its numbers).
+      const keyFloats = await page.evaluate(() => window.__sent.findLast((m) => m.type === 'devices' && m.track === 0).units.find((u) => u.code === 69).floats.slice(-2));
+      assert.equal(keyFloats[0] * 65536 + keyFloats[1], want, 'the engine\'s meter has the same key');
       await page.evaluate((m) => { window.__external.meters = [{ key: m.key, out: 0.5, in: 0.25, ping: m.ping, result: 854 }]; }, ask);
       await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx')?.latency === 854, null, { timeout: 5000 });
       await page.waitForFunction(() => window.__sent.some((m) => m.type === 'devices' && m.track === 0 && m.units.some((u) => u.code === 69 && u.floats[9] === 854)), null, { timeout: 5000 });
