@@ -241,20 +241,32 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
     if (n !== state.devices) { state.devices = n; onChange(state); }
   }
 
+  // The MPE id of a note the app's own input played on `channel` (0..15; -1 not known): its
+  // channel plus one while MPE is on (the setting, or a controller that configured itself, as
+  // ripple-native mpe.rs plays it), else 0. Its note-on, note-off and expression all get the
+  // same one, so two fingers on one pitch are recorded as two notes, each with its own bends.
+  const nativeId = (channel) => (channel >= 0 && channel < 16 && (state.mpe || engine.status?.midi?.mpe) ? channel + 1 : 0);
+
   // A note the app played from its own MIDI input (velocity 0..127, 0 an off; t: seconds on
   // the time scale where it landed; its channel, if known): written down while recording,
   // unless mapping takes it (then the app didn't play it either, or it was learning).
   function nativeNote(p, v, t, channel = -1, device) {
     if (onMessage({ type: 'note', channel, number: p, value: v / 127, native: true, device })) return;
-    recording?.events.push({ p, v, t, w: clock() });
+    const id = nativeId(channel);
+    recording?.events.push({ p, v, t, w: clock(), ...(id ? { id } : {}) });
     remember(p, v, targets(), t);
   }
 
   // A controller from the app's MIDI input ({ channel, kind, number, value }): played already
   // unless it is mapped; offered to mapping, and written down while recording. A note's own
-  // expression (kind 3 bend, 4 slide, 5 pressure; number its pitch) is only written down.
+  // expression (kind 3 bend, 4 slide, 5 pressure; number its pitch) is only written down, with
+  // its note's MPE id.
   function nativeControl(m) {
-    if (EXPR_KEY[m.kind]) { recording?.exprs.push({ key: EXPR_KEY[m.kind], p: m.number, value: m.value, t: m.t ?? now() }); return; }
+    if (EXPR_KEY[m.kind]) {
+      const id = nativeId(m.channel ?? -1);
+      recording?.exprs.push({ key: EXPR_KEY[m.kind], p: m.number, value: m.value, t: m.t ?? now(), ...(id ? { id } : {}) });
+      return;
+    }
     const type = m.kind === 0 ? 'cc' : m.kind === 1 ? 'bend' : null;
     if (type && onMessage({ type, channel: m.channel ?? -1, number: m.number || 0, value: m.value, native: true, device: m.device })) return;
     recording?.controls.push({ kind: m.kind, number: m.number || 0, value: m.value, t: now() });

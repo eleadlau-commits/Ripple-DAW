@@ -138,6 +138,18 @@ pub fn drive_gain(drive: f32) -> f32 {
     db_to_gain(46.0 * drive.clamp(0.0, 1.0))
 }
 
+/// The level the make-up is matched at: a peak in the band of 0.3 (about -10 dBFS), where a
+/// mix's parts sit.
+pub const MAKEUP_REF: f32 = 0.3;
+
+/// The make-up gain after the clipper for a drive of 0..1: what brings a peak of
+/// [`MAKEUP_REF`] back out at its own level, so Output 0 dB is about as loud as the dry sound at
+/// any drive (M22 referee bug 4: dividing by the square root of the drive's gain left the
+/// default 8.5 dB down). About 1 at drive 0; the clipped top's at full drive.
+pub fn makeup_gain(drive: f32) -> f32 {
+    MAKEUP_REF / clip(drive_gain(drive) * MAKEUP_REF)
+}
+
 /// The tone's low pass, Hz: 800 Hz dark to 18 kHz open, evenly in octaves.
 pub fn tone_hz(tone: f32) -> f32 {
     800.0 * (22.5f32).powf(tone.clamp(0.0, 1.0))
@@ -199,8 +211,8 @@ impl Overdrive {
         self.lp = SvfCoefs::new(svf_g(hi), k);
         self.tone = SvfCoefs::new(svf_g(tone_hz(s.tone)), k);
         self.drive = drive_gain(s.drive);
-        // The clipper's top is 1: what the drive adds is mostly made up for.
-        self.out = db_to_gain(s.output_db) / self.drive.sqrt().max(1.0);
+        // What the drive adds is made up for (level-matched; makeup_gain).
+        self.out = db_to_gain(s.output_db) * makeup_gain(s.drive);
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -302,12 +314,47 @@ mod tests {
         let hard = OverdriveSettings { drive: 1.0, tone: 1.0, ..Default::default() };
         let (a, b) = (h3(hard), h3(soft));
         assert!(a > 4.0 * b.max(1e-6), "{a} {b}");
-        // A narrow band far above the tone lets little of it through.
-        let narrow = OverdriveSettings { freq: 6000.0, width: 0.5, ..hard };
-        assert!(level_at(&run(narrow, &x)[6000..], 300.0) < 0.3 * level_at(&run(hard, &x)[6000..], 300.0));
+        // A narrow band far above the tone lets little of it through (Dynamics, which brings
+        // the input's level back, off).
+        let flat = OverdriveSettings { dynamics: 0.0, ..hard };
+        let narrow = OverdriveSettings { freq: 6000.0, width: 0.5, ..flat };
+        assert!(level_at(&run(narrow, &x)[6000..], 300.0) < 0.3 * level_at(&run(flat, &x)[6000..], 300.0));
         // Dry is dry.
         let dry = run(OverdriveSettings { mix: 0.0, ..hard }, &x);
         assert!(dry.iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+
+    /// A C3-G3-C4-E4 chord of bright tones (a saw's first eight partials), peaking at `peak`.
+    fn chord(peak: f32, n: usize) -> Vec<f32> {
+        let mut x: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / FS;
+                [130.81f32, 196.0, 261.63, 329.63]
+                    .iter()
+                    .map(|f| (1..=8).map(|h| (std::f32::consts::TAU * f * h as f32 * t).sin() / h as f32).sum::<f32>())
+                    .sum()
+            })
+            .collect();
+        let m = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        x.iter_mut().for_each(|v| *v *= peak / m);
+        x
+    }
+
+    #[test]
+    fn output_0_db_is_about_as_loud_as_the_dry_sound_at_any_drive() {
+        // M22 referee bug 4: the default came out 8.5 dB down. A loud chord (peak 0.69, as a
+        // synth's at its defaults) comes out within 1.5 dB of its own loudness at every drive.
+        let rms = |a: &[f32]| (a.iter().map(|v| v * v).sum::<f32>() / a.len() as f32).sqrt();
+        let x = chord(0.69, 48_000);
+        for drive in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let y = run(OverdriveSettings { drive, ..Default::default() }, &x);
+            let db = 20.0 * (rms(&y[12_000..]) / rms(&x[12_000..])).log10();
+            assert!(db.abs() < 1.5, "drive {drive}: {db:.1} dB");
+        }
+        // Clean, the make-up is about none; driven, about the clipped top's.
+        assert!((makeup_gain(0.0) - 1.0).abs() < 0.1, "{}", makeup_gain(0.0));
+        assert!(makeup_gain(1.0) < makeup_gain(0.5) && makeup_gain(0.5) < makeup_gain(0.0));
+        assert!((makeup_gain(1.0) * clip(1e3) - MAKEUP_REF).abs() < 0.01);
     }
 
     #[test]

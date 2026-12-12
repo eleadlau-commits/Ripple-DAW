@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as L from '../../../core/lite.js';
 import { Song } from './song.js';
-import { slotEntries, slotMove } from './mixslots.js';
+import { slotEntries, slotMove, slotTarget } from './mixslots.js';
 
 const engine = () => new Proxy({ native: false }, { get: (t, k) => (k in t ? t[k] : () => undefined) });
 
@@ -22,6 +22,15 @@ test('slot rows: the instrument and MIDI effects stay put, effects move among th
   assert.equal(slotMove(e, 'analog', 4), null, 'the instrument does not move');
   assert.equal(slotMove(e, 'eq', 2), null, 'where it is');
   assert.equal(slotMove(e, 'eq', 3), null, 'just after itself');
+});
+
+test('a slot opens Contextual Browsing on its device by name, the instrument as the instrument, an empty chain at 0', () => {
+  const t = { devices: [{ id: 'analog', kind: 'analog' }, { id: 'eq', kind: 'eq' }] };
+  const [inst, eq] = slotEntries(t);
+  assert.deepEqual(slotTarget(t, 2, eq), { lane: 2, id: 'eq', kind: 'eq', inst: false, name: eq.name });
+  assert.ok(eq.name && eq.name !== 'undefined');
+  assert.deepEqual(slotTarget(t, 2, inst), { lane: 2, id: null, kind: 'analog', inst: true, name: inst.name });
+  assert.deepEqual(slotTarget({ devices: [] }, 3, null), { lane: 3, id: null, index: 0, side: 'audio', name: 'Empty slot' });
 });
 
 test('a mixer slot drag reorders the chain in one undo step', async () => {

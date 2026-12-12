@@ -3,6 +3,10 @@
 // folds each pass onto the loop, and record quantisation and overdub put the notes in a clip.
 // node --test app/web/lite/capture.test.mjs
 
+import { punchNotes } from '../../../core/lite.js';
+import { attachExpression } from './mpe.js';
+import { noteKey } from './midi-input.js';
+
 // Onsets closer than this (seconds) are one chord.
 const CHORD = 0.03;
 
@@ -68,19 +72,21 @@ export function barsOf(seconds, bpm, beats = 4) {
 // on, w?: seconds on a steady clock }) split into loop passes: each time the loop wraps a new
 // pass begins. With `loopLen` (seconds) and steady times, the wraps are counted from the time
 // that went by (a pass with nothing played in it counts too); else a playhead jumping back is
-// a wrap. Returns each pass's notes [{ p, t, d, v }] with t and d in song seconds; a note held
-// over a wrap ends at the loop's end (`loopEnd`), or at `to` in the last pass.
+// a wrap. Returns each pass's notes [{ p, t, d, v, id? }] with t and d in song seconds; a note
+// held over a wrap ends at the loop's end (`loopEnd`), or at `to` in the last pass. An event's
+// `id` (an MPE note's channel plus one) keeps two fingers on one pitch two notes (noteKey), and
+// stays on the note so attachExpression gives each its own expression (M22 referee bug 2).
 export function passesOf(events, loopEnd, to, loopLen = 0) {
   const passes = [];
   let open = new Map(), notes = [], last = null;
-  const close = (p, at) => {
-    const n = open.get(p);
+  const close = (k, at) => {
+    const n = open.get(k);
     if (!n) return;
-    open.delete(p);
-    notes.push({ p, t: n.t, d: Math.max(0.01, at - n.t), v: n.v });
+    open.delete(k);
+    notes.push({ p: n.p, t: n.t, d: Math.max(0.01, at - n.t), v: n.v, ...(n.id ? { id: n.id } : {}) });
   };
   const end = (at) => {
-    for (const p of [...open.keys()]) close(p, at);
+    for (const k of [...open.keys()]) close(k, at);
     passes.push(notes.sort((a, b) => a.t - b.t || a.p - b.p));
     notes = [];
     open = new Map();
@@ -93,10 +99,22 @@ export function passesOf(events, loopEnd, to, loopLen = 0) {
       for (let i = 0; i < wraps; i++) end(loopEnd);
     }
     last = e;
-    if (e.v > 0) { close(e.p, e.t); open.set(e.p, { t: e.t, v: e.v }); } else close(e.p, e.t);
+    const k = noteKey(e.p, e.id);
+    if (e.v > 0) { close(k, e.t); open.set(k, { p: e.p, t: e.t, v: e.v, id: e.id || 0 }); } else close(k, e.t);
   }
   end(Math.max(to, last?.t ?? to));
   return passes;
+}
+
+// An Arrangement take's notes (what recordMidi writes): the note events split into passes
+// (passesOf), kept between the punch locators [in, out) (core/lite.js punchNotes), each with
+// its own expression played while it was held (mpe.js attachExpression; `exprs` as
+// midi-input.js records them, with their MPE ids). Returns { passes, notes }, notes in song
+// seconds and without their ids (the song's notes don't keep them).
+export function takeNotes(events, exprs, { loopEnd, to, loopLen = 0, punch = [-Infinity, Infinity] }) {
+  const passes = passesOf(events, loopEnd, to, loopLen);
+  const notes = attachExpression(punchNotes(passes.flat(), punch), exprs || []);
+  return { passes, notes: notes.map((n) => { if (!('id' in n)) return n; const { id: _id, ...rest } = n; return rest; }) };
 }
 
 // Note starts in beats on a grid of `grid` beats (0: as played), counted from `origin` (the
