@@ -139,6 +139,22 @@ const BANDS = [[30, 110], [180, 3000], [6000, 18000]]; // kick, snare, hats (Hz)
 // snare band and 0.0005 in the hat band; a real snare under a loud kick has 0.035 or more, quiet
 // closed hats 0.0065 or more; a snare's or hat's leakage into the kick band is under 0.006.
 export const BAND_FLOOR = [0.02, 0.02, 0.002];
+// A snare hit must also stand above the kick's own leakage into the snare band at that frame
+// (M21 referee bug 2: the demo's Kick leaves 0.0208 of its energy in the snare band, just over
+// the floor, and gave 7 snares). The leakage is measured on the audio's own kick hits: the snare
+// band's flux over the kick band's at each, their median (a kick that lands with a snare has a
+// larger share, so the median stays on the kicks alone while fewer than half carry one).
+// Measured (tomidi.test.mjs): a kick's leakage frames read 0.033-0.057 of the kick band (the
+// kit's kick 0.049, the demo's Kick 0.038-0.040); a snare at 0.7 of a full kick on the same step
+// reads 0.097, twice the leakage; a snare alone 1.3 or more.
+export const LEAK_QUANTILE = 0.5, LEAK_MARGIN = 1.3;
+
+// The kick band's leakage into the snare band: the snare band's flux over the kick band's at the
+// kick hits, their `LEAK_QUANTILE`; 0 without kick hits. `raw(k, i)` is band k's flux near i.
+export function kickLeak(kicks, raw) {
+  const r = kicks.map(([i]) => raw(1, i) / Math.max(1e-12, raw(0, i))).sort((a, b) => a - b);
+  return r.length ? r[Math.floor(LEAK_QUANTILE * (r.length - 1))] : 0;
+}
 
 // Each band's onset strength per frame: half-wave rectified flux of the log magnitude.
 export function bandFlux(x, rate = 48000) {
@@ -206,7 +222,9 @@ export function drumsToNotes(left, right = null, rate = 48000) {
   const heard = energy.map((e, k) => loudest > 0 && e >= BAND_FLOOR[k] * loudest);
   const peaks = flux.map((o, k) => (heard[k] ? pickPeaks(o) : []));
   const norm = flux.map((o) => { const s = Float32Array.from(o).sort(); return s[Math.floor(0.99 * (s.length - 1))] || 1; });
-  const rel = (k, i) => { let m = 0; for (let j = Math.max(0, i - 2); j <= Math.min(flux[k].length - 1, i + 2); j++) m = Math.max(m, flux[k][j]); return m / norm[k]; };
+  const raw = (k, i) => { let m = 0; for (let j = Math.max(0, i - 2); j <= Math.min(flux[k].length - 1, i + 2); j++) m = Math.max(m, flux[k][j]); return m; };
+  const rel = (k, i) => raw(k, i) / norm[k];
+  const leak = kickLeak(peaks[0], raw);
   // A band that isn't heard has no hits to mistake another band's for; its shape still shows a
   // kick's click (`rel`), which is how a kick's top is told from a hat.
   const at = (k, i) => (heard[k] ? rel(k, i) : 0);
@@ -217,6 +235,7 @@ export function drumsToNotes(left, right = null, rate = 48000) {
       // A kick's click reaches the upper bands and a snare's body the lowest: a hit in a band
       // counts when that band rose as much, relative to its own hits, as the band below.
       if (k === 1 && at(0, i) > 0.9 * at(1, i)) continue; // a kick's click
+      if (k === 1 && raw(1, i) < LEAK_MARGIN * leak * raw(0, i)) continue; // only the kick's leakage
       if (k === 2 && rel(1, i) > 1.6 * at(2, i)) continue; // a snare's or kick's top
       if (k === 0 && at(1, i) > 2.5 * at(0, i)) continue; // a snare's low end
       // A kick's low end swells in a little after its click: its time is the click's.

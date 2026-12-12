@@ -2228,16 +2228,22 @@ const shot = process.argv[3];
     await page.waitForFunction((l) => !ripple.ui.armed.has(l), recLane);
     await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, undoMark);
     assert.equal(await page.evaluate(() => ripple.song.room.session.quant), '1');
-    // The engine's session status confirms it a moment later. On a slow runner a launch from
-    // the steps above (the slot recording's loop) can still be landing when Back is pressed;
-    // pressing again, as a person would, settles it.
-    // A launch still waiting for its bar is let land first (up to 6 s), as a person would.
-    await page.waitForFunction(() => ![...ripple.session.state.values()].some((s) => s.queued), null, { timeout: 6000 }).catch(() => {});
-    for (let i = 0; i < 3; i++) {
+    // Driven by the engine's own session status, not by time: a launch still waiting for its
+    // bar is let land, then Back is pressed, and the engine's next statuses must show every
+    // track off. If a launch from the steps above (the slot recording's loop) was still on its
+    // way and lands after Back, the engine reports it playing again; Back is pressed once more,
+    // as a person would.
+    for (let i = 0; i < 4; i++) {
+      await page.waitForFunction(() => ![...ripple.session.state.values()].some((s) => s.queued), null, { timeout: 20000 });
       await page.click('.ses-back');
-      const done = await page.waitForFunction(() => !document.querySelector('.ses-back.lit'), null, { timeout: 3000 }).then(() => true, () => false);
-      if (done) break;
+      // The engine confirms every track off, or reports a launch that landed after Back.
+      const off = await page.waitForFunction(() => {
+        if ((ripple.engine.status.session || []).every((v) => !v || !(v.active || v.playing || v.next))) return 'off';
+        return document.querySelector('.ses-back.lit') ? 'again' : false;
+      }, null, { timeout: 20000 }).then((h) => h.jsonValue());
+      if (off === 'off') break;
     }
+    await page.waitForFunction(() => !document.querySelector('.ses-back.lit'), null, { timeout: 20000 });
     const stillOn = await page.evaluate(() => JSON.stringify([...ripple.session.state].filter(([, s]) => s.active || s.playing || s.queued)));
     assert.equal(await page.locator('.ses-back.lit').count(), 0, `back to the arrangement (still on: ${stillOn})`);
     await page.keyboard.press('Space');
@@ -3388,6 +3394,8 @@ const shot = process.argv[3];
       // isn't frozen, since they could not play while it is.)
       const g = await page.evaluate((l) => ripple.song.change('Group', (w, r) => {
         for (const id of Object.keys(ripple.L.sessionOf(ripple.song.room).slots[l] || {})) ripple.L.clearSlot(w, r, l, id);
+        // (No sends either, first: a track that sends is frozen with the group, below.)
+        ripple.L.setTrack(w, r, l, { sends: [], automation: Object.fromEntries(Object.entries(ripple.L.tracksOf(w, r)[l].automation || {}).filter(([k]) => !/^send[A-Z]/.test(k))) });
         return ripple.L.groupTracks(w, r, [l], 'Bus');
       }), lane);
       const member = g + 1;
@@ -3409,8 +3417,20 @@ const shot = process.argv[3];
       assert.ok(gm[0] > 0, `a frozen group still plays (${gm})`);
       await page.evaluate((x) => { ripple.ui.lane = x; ripple.commands.run('freeze'); }, g);
       await page.waitForFunction(([x, m]) => !ripple.song.tracks()[x].frozen && ripple.engine.trackSent.get(m)?.on !== false, [g, member], { timeout: 10000 });
+      // A track that sends to a return is frozen with its group, for its sends (M21 referee
+      // bug 1): it plays its own recording into them only, and its banner says so.
+      await page.evaluate((m) => ripple.song.change('Send', (w, r) => ripple.L.setTrack(w, r, m, { sends: [0.5] })), member);
+      await page.evaluate((x) => { ripple.ui.lane = x; ripple.commands.run('freeze'); }, g);
+      await page.waitForFunction(([x, m]) => !!ripple.song.tracks()[x].frozen && ripple.song.tracks()[m].frozen?.sends, [g, member], { timeout: 30000 });
+      await page.waitForFunction((m) => ripple.engine.trackSent.get(m)?.on !== false && ripple.engine.trackSent.get(m)?.only === true, member, { timeout: 5000 });
+      if (await page.evaluate(() => !document.body.classList.contains('no-devices'))) {
+        await page.evaluate((m) => { ripple.ui.lane = m; ripple.song.emit(); }, member);
+        await page.waitForFunction(() => /into its sends/.test(document.querySelector('#devices .frozen-banner')?.textContent || ''), null, { timeout: 5000 });
+      }
+      await page.evaluate((x) => { ripple.ui.lane = x; ripple.commands.run('freeze'); }, g);
+      await page.waitForFunction(([x, m]) => !ripple.song.tracks()[x].frozen && !ripple.song.tracks()[m].frozen && ripple.engine.trackSent.get(m)?.only === false, [g, member], { timeout: 10000 });
       // Unfreeze, Freeze and Group undone (the history may be at its cap: by what they did).
-      for (let i = 0; i < 3 && await page.evaluate(() => ripple.song.tracks().some((t) => t.group && t.name === 'Bus')); i++) await page.evaluate(() => ripple.song.undo());
+      for (let i = 0; i < 6 && await page.evaluate(() => ripple.song.tracks().some((t) => t.group && t.name === 'Bus')); i++) await page.evaluate(() => ripple.song.undo());
       assert.ok(await page.evaluate(() => !ripple.song.tracks().some((t) => t.group && t.name === 'Bus')), 'the group is undone');
 
       await page.evaluate((l) => { ripple.ui.lane = l; ripple.ui.lanes = new Set([l]); }, lane);

@@ -603,6 +603,8 @@ fn sine(p: f32) -> f32 {
 #[derive(Debug, Clone, Copy)]
 struct Voice {
     note: u8,
+    /// The MPE channel it was played on, plus one (0: none); with `note`, which note it is.
+    ch: u8,
     velocity: f32,
     gate: bool,
     pedal: bool,
@@ -630,6 +632,7 @@ struct Voice {
 impl Voice {
     const IDLE: Voice = Voice {
         note: 0,
+        ch: 0,
         velocity: 0.0,
         gate: false,
         pedal: false,
@@ -674,6 +677,9 @@ pub struct Fm {
     gain: f32,
     voices: Box<[Voice]>,
     clock: u64,
+    /// The channel of the note being played or moved now (MPE, plus one; 0: none), set
+    /// around each call ([`crate::instrument::Instrument::set_channel`]).
+    pub(crate) ch: u8,
     controls: Controls,
     lfo: f32,
     last: f32,
@@ -697,6 +703,7 @@ impl Fm {
             gain: 0.0,
             voices: vec![Voice::IDLE; voices.max(1)].into_boxed_slice(),
             clock: 0,
+            ch: 0,
             controls: Controls::default(),
             lfo: 0.0,
             last: f32::NAN,
@@ -743,7 +750,7 @@ impl Fm {
         let i = pick_voice(
             vs.len(),
             |i| vs[i].active_for(c),
-            |i| vs[i].note == note,
+            |i| vs[i].note == note && vs[i].ch == self.ch,
             |i| vs[i].gate,
             |i| vs[i].env[0].level,
             |i| vs[i].age,
@@ -756,6 +763,7 @@ impl Fm {
             v.pitch = if glide { last } else { note as f32 };
         }
         v.note = note;
+        v.ch = self.ch;
         v.target = note as f32;
         if !glide {
             v.pitch = note as f32;
@@ -775,7 +783,7 @@ impl Fm {
     pub fn note_off(&mut self, note: u8) {
         let held = self.controls.sustain;
         for v in self.voices.iter_mut() {
-            if v.gate && v.note == note {
+            if v.gate && v.note == note && v.ch == self.ch {
                 if held {
                     v.pedal = true;
                 } else {
@@ -787,7 +795,11 @@ impl Fm {
 
     pub fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
         if crate::mpe::per_note(kind) {
-            for v in self.voices.iter_mut().filter(|v| v.note == number) {
+            for v in self
+                .voices
+                .iter_mut()
+                .filter(|v| v.note == number && v.ch == self.ch)
+            {
                 v.x.set(kind, value);
             }
             return;
@@ -886,7 +898,7 @@ impl Fm {
             voices,
             rates,
             frates,
-            avx,
+            avx: _avx,
             ..
         } = self;
         // Whether each operator runs: one whose level is 0 and is not heard is skipped (its
@@ -996,7 +1008,7 @@ impl Fm {
             gain,
         };
         #[cfg(target_arch = "x86_64")]
-        if *avx {
+        if *_avx {
             // SAFETY: `avx` is true only where this machine runs AVX (crate::simd::avx).
             unsafe { frames_avx(&args, &mut evs, b, left, right) };
         } else {

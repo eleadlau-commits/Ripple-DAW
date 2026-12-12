@@ -297,6 +297,12 @@ fn check(workers: usize) {
             mute: round % 5 == 0,
         })
         .unwrap();
+        // A frozen group's track heard only through its sends.
+        ctl.send(Command::SetTrackSendsOnly {
+            track,
+            on: round % 3 == 1,
+        })
+        .unwrap();
         ctl.send(Command::SetTrackSolo {
             track,
             solo: round % 7 == 0,
@@ -979,6 +985,29 @@ fn check(workers: usize) {
             })
             .unwrap();
         }
+        // MPE: two fingers on one pitch (channels 4 and 5), bent and ended apart.
+        let p = 40 + (round % 30) as u8;
+        for (ch, e) in [
+            (5, ripple_engine::NoteEvent::note(0, true, p, 0.6)),
+            (6, ripple_engine::NoteEvent::note(0, true, p, 0.6)),
+            (
+                5,
+                ripple_engine::NoteEvent::control(0, EventKind::NoteBend, p, 2.0),
+            ),
+            (
+                6,
+                ripple_engine::NoteEvent::control(0, EventKind::NotePressure, p, 0.5),
+            ),
+            (6, ripple_engine::NoteEvent::note(0, false, p, 0.0)),
+        ] {
+            let event = e.on_channel(ch);
+            ctl.send(Command::Played { track: 7, event }).unwrap();
+            ctl.send(Command::Played { track: 6, event }).unwrap();
+        }
+        if round % 2 == 0 {
+            let event = ripple_engine::NoteEvent::note(0, false, p, 0.0).on_channel(5);
+            ctl.send(Command::Played { track: 7, event }).unwrap();
+        }
         // MIDI effects on the synth / sampler track, the player track and the automated track:
         // every kind, in changing orders, switched on and off (what they leave sounding ends),
         // with the arpeggiator holding and played live and by the clips.
@@ -1579,6 +1608,8 @@ fn check(workers: usize) {
                     4 => EventKind::Cc,
                     _ => EventKind::Note,
                 },
+                // MPE channels (two fingers on one pitch) as well as none.
+                channel: (i % 3) as u8 * 4,
             });
         }
         // Free device chains: devices put in and taken out of slots, new settings, orders with

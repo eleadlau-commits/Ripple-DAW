@@ -61,6 +61,10 @@ impl crate::instrument::Instrument for Granulator {
     fn note_off(&mut self, pitch: u8) {
         Granulator::note_off(self, pitch);
     }
+    fn set_channel(&mut self, ch: u8) -> bool {
+        self.ch = ch;
+        true
+    }
     fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
         Granulator::control(self, kind, number, value);
     }
@@ -385,6 +389,8 @@ impl Grain {
 #[derive(Debug, Clone)]
 struct Voice {
     note: u8,
+    /// The MPE channel it was played on, plus one (0: none); with `note`, which note it is.
+    ch: u8,
     gate: bool,
     pedal: bool,
     age: u64,
@@ -403,6 +409,7 @@ impl Voice {
     fn idle(seed: u32) -> Voice {
         Voice {
             note: 0,
+            ch: 0,
             gate: false,
             pedal: false,
             age: 0,
@@ -454,6 +461,9 @@ pub struct Granulator {
     sample: Option<Arc<Sample>>,
     voices: Box<[Voice]>,
     clock: u64,
+    /// The channel of the note being played or moved now (MPE, plus one; 0: none), set
+    /// around each call ([`crate::instrument::Instrument::set_channel`]).
+    pub(crate) ch: u8,
     controls: Controls,
     table: [f32; TABLE + 1],
 }
@@ -480,6 +490,7 @@ impl Granulator {
             sample: None,
             voices: voices.into_boxed_slice(),
             clock: 0,
+            ch: 0,
             controls: Controls::default(),
             table,
         };
@@ -550,7 +561,7 @@ impl Granulator {
         let i = pick_voice(
             vs.len(),
             |i| vs[i].active(),
-            |i| vs[i].note == note,
+            |i| vs[i].note == note && vs[i].ch == self.ch,
             |i| vs[i].gate,
             |i| vs[i].amp.level,
             |i| vs[i].age,
@@ -559,7 +570,7 @@ impl Granulator {
         let vel = velocity.clamp(0.0, 1.0);
         let level = 1.0 - self.s.velocity * (1.0 - vel * vel);
         let v = &mut self.voices[i];
-        let keep = v.active() && v.note == note;
+        let keep = v.active() && v.note == note && v.ch == self.ch;
         if !keep {
             v.grains = [Grain::IDLE; GRAINS];
             v.amp = Env::IDLE;
@@ -567,6 +578,7 @@ impl Granulator {
             v.next = 0.0;
         }
         v.note = note;
+        v.ch = self.ch;
         v.gate = true;
         v.pedal = false;
         v.age = self.clock;
@@ -578,7 +590,7 @@ impl Granulator {
     pub fn note_off(&mut self, note: u8) {
         let held = self.controls.sustain;
         for v in self.voices.iter_mut() {
-            if v.gate && v.note == note {
+            if v.gate && v.note == note && v.ch == self.ch {
                 if held {
                     v.pedal = true;
                 } else {
@@ -594,7 +606,7 @@ impl Granulator {
             for v in self
                 .voices
                 .iter_mut()
-                .filter(|v| v.active() && v.note == number)
+                .filter(|v| v.active() && v.note == number && v.ch == self.ch)
             {
                 v.x.set(kind, value);
             }

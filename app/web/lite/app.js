@@ -577,9 +577,9 @@ let freezing = null; // the lane being frozen, one at a time
 async function freeze(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
-  if (t.frozen) return unfreeze(lane);
   const inside = L.frozenGroupAbove(ui.tracks, lane);
   if (inside != null) return toast(`${t.name} is inside ${ui.tracks[inside].name}, which is frozen`);
+  if (t.frozen) return unfreeze(lane);
   const block = L.groupFreezeBlock(song.world, song.roomId, lane);
   if (block) return toast(block);
   if (freezing != null) return toast('Still freezing another track');
@@ -588,7 +588,9 @@ async function freeze(lane = ui.lane) {
   try {
     await engine.start();
     const f = await freezeTrack(song, lane);
-    toast(f ? `Froze ${t.name}${t.group ? ' (its bus; its tracks rest)' : ''}` : `${t.name} has no clips to freeze`);
+    const sending = t.group ? L.groupMembers(ui.tracks, lane).filter((l) => L.sendsOnly(song.tracks()[l])).length : 0;
+    const how = sending ? `its bus; ${sending === 1 ? 'a track plays into its sends' : `${sending} tracks play into their sends`}, the rest rest` : 'its bus; its tracks rest';
+    toast(f ? `Froze ${t.name}${t.group ? ` (${how})` : ''}` : `${t.name} has no clips to freeze`);
   } catch (err) {
     toast(`Freeze failed: ${err.message}`);
   } finally {
