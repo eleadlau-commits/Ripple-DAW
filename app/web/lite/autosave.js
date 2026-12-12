@@ -1,8 +1,10 @@
 // Autosave and crash recovery. While the song has unsaved changes it is kept in IndexedDB
 // (the browser's and the desktop app's own storage, never the song's file): about 30 s after a
 // change, and at once when the page is hidden or closed. A save to the file (Ctrl+S) clears it.
-// Opening Workspace again after a crash, or after leaving with unsaved changes, offers what was
-// kept ("Recover unsaved changes"); nothing is ever replaced without asking.
+// Opening Workspace again after a crash, or after leaving with unsaved changes, brings the
+// newest kept song back by itself with a "Recovered" note when the page opens empty
+// (recoveryPlan), and offers it ("Recover unsaved changes") when another song is opening;
+// nothing is ever replaced without asking.
 //
 // Cheap on purpose: the song's text is small (its rooms and items, a few hundred kB at most)
 // and is written when the page is idle; audio files are written once each, one per idle turn,
@@ -392,6 +394,18 @@ export class Autosave {
       this.written.delete(id);
     }
   }
+}
+
+// Crash recovery at start (M24 W6): what to do with what a crashed or killed page (or app)
+// left, the newest record first. `opening`: the page was opened with a song of its own (?demo,
+// Flowstate's hand-off); `untouched`: the song open now is a new, unchanged one.
+//   'restore' it at once, with a "Recovered" note (nothing is replaced: the page holds only an
+//             empty new song);
+//   'offer'   it ("Recover unsaved changes?"), as another song is open or opening;
+//   'none'    there is nothing to recover.
+export function recoveryPlan({ pending = [], opening = false, untouched = true } = {}) {
+  if (!pending.length) return 'none';
+  return !opening && untouched ? 'restore' : 'offer';
 }
 
 // What a version list shows of a version.

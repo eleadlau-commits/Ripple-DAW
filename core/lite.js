@@ -2830,8 +2830,13 @@ function withUids(tracks) {
 // in place, and inserting or moving a track renumbers and names the rest). The lane, name and
 // colour are laid over the kept one. The kept ones are frozen, so nothing changes one by
 // accident; tracksOf hands out copies of the parts its routing fix changes (workingTrack).
-// A few thousand are kept at most.
-const NORM_KEEP = 4096;
+// The most recently used are kept, a full song's (MAX_TRACKS) and a few more at most: each is
+// some 30 kB (every device's defaults), and every value a fader passes through as it is
+// dragged makes one, so a long session must not keep thousands (M24 W6: the soak's heap grew
+// by 1 MB a minute, towards 120 MB, when 4096 were kept).
+const NORM_KEEP = MAX_TRACKS + 64;
+// Each one's lane, name and colour laid over it (a shallow copy each, small): a few thousand.
+const LAID_KEEP = 4096;
 const normByText = new Map(); // saved track's JSON without lane, name and colour → { base on lane 0, laid: lane|name|colour → track }
 function deepFreeze(o) {
   if (o && typeof o === 'object' && !Object.isFrozen(o)) {
@@ -2863,8 +2868,12 @@ function normCached(saved, lane) {
   const real = saved && typeof saved === 'object';
   const key = real ? `{${savedKey(saved)}` : '';
   let kept = normByText.get(key);
-  if (!kept) {
-    if (normByText.size >= NORM_KEEP) normByText.clear();
+  if (kept) {
+    // Used now: it goes last, so the oldest unused go first.
+    normByText.delete(key);
+    normByText.set(key, kept);
+  } else {
+    if (normByText.size >= NORM_KEEP) normByText.delete(normByText.keys().next().value);
     let rest = saved;
     if (real) { const { lane: _, name: _n, color: _c, ...others } = saved; rest = { ...others, lane: 0 }; }
     kept = { base: deepFreeze(normTrack(rest, 0)), laid: new Map() };
@@ -2877,7 +2886,7 @@ function normCached(saved, lane) {
   const at = `${lane}|${name}|${color}`;
   let t = kept.laid.get(at);
   if (!t) {
-    if (kept.laid.size >= NORM_KEEP) kept.laid.clear();
+    if (kept.laid.size >= LAID_KEEP) kept.laid.clear();
     t = Object.freeze({ ...kept.base, lane, name, color });
     kept.laid.set(at, t);
   }
@@ -3430,7 +3439,8 @@ export function clipOf(item, room = null) {
   if (item?.kind !== 'memo' || item.at == null) return null;
   const take = activeTake(item);
   if (!take?.media) return null;
-  const raw = Math.max(0, num(take.seconds, num(item.seconds, 0)));
+  // At most a day: a damaged length must not make the engine slice forever (song.js warpMarks).
+  const raw = clamp(num(take.seconds, num(item.seconds, 0)), 0, 86_400);
   const w = warpOf(item);
   const at = Math.max(0, num(item.at, 0));
   const trimStart = clamp(num(item.trim?.start, 0), 0, raw);
@@ -3458,7 +3468,7 @@ export function clipOf(item, room = null) {
     gain: clamp(num(item.gain, 1), 0, 4),
     fadeIn: clamp(num(item.fade?.in, 0), 0, len),
     fadeOut: clamp(num(item.fade?.out, 0), 0, len),
-    name: (item.text || take.name || 'Recording').slice(0, 80),
+    name: String(item.text || take.name || 'Recording').slice(0, 80),
     xfade: clamp(num(item.xfade, 0), 0, 60),
     envelopes: clipEnvelopesOf(item.envelopes),
     envLoop: envLoopOf(item.envLoop),
