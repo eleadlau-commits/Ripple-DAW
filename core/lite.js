@@ -2811,13 +2811,20 @@ const fixedKept = new WeakMap(); // room → { views, fixed } of the last tracks
 // with a kept stand-in of its own for those uids, so a sync that skips an unchanged track
 // (song.js) still sends the new keys; the same uids give the same stand-in.
 const uidKept = new WeakMap(); // kept track → Map(uids → stand-in)
+const uidKeyed = (d) => /^(cv|external)/.test(d.kind) || d.kind === 'midiMonitor';
 function withUids(tracks) {
   const lists = uidsFix(tracks.map((t) => ({ prefix: `t${t.lane}.`, devices: t.devices })));
   return tracks.map((t, i) => {
     if (lists[i] === t.devices) return t;
     const out = { ...t, devices: lists[i] };
     const kept = t[KEPT] || t;
-    const sig = flatDevices(lists[i]).map((d) => d.uid).join(',');
+    // By the uids as filled in, but for the lane they were filled in on (`t<lane>.`): a track
+    // renumbered as it is (song.js relaneNow) keeps its stand-in, so a sync skips it. Not where
+    // a device keys what the engine gets by its uid (CV devices, the MIDI Monitor, External
+    // devices: their board slots and meters).
+    const flat = flatDevices(lists[i]);
+    const prefix = `t${t.lane}.`;
+    const sig = flat.some(uidKeyed) ? flat.map((d) => d.uid).join(',') : flat.map((d) => (d.uid?.startsWith(prefix) ? d.uid.slice(prefix.length) : d.uid)).join(',');
     let byUids = uidKept.get(kept);
     if (!byUids) uidKept.set(kept, (byUids = new Map()));
     if (!byUids.has(sig)) { if (byUids.size > 8) byUids.clear(); byUids.set(sig, Object.freeze({})); }
@@ -2889,7 +2896,11 @@ function normCached(saved, lane) {
   let t = kept.laid.get(at);
   if (!t) {
     if (kept.laid.size >= LAID_KEEP) kept.laid.clear();
-    t = Object.freeze({ ...kept.base, lane, name, color });
+    t = { ...kept.base, lane, name, color };
+    // What it was made from is the kept settings themselves, whatever its lane, name and
+    // colour (keptOf): a track renumbered or renamed is the same to the engine (song.js).
+    Object.defineProperty(t, KEPT, { value: kept.base });
+    Object.freeze(t);
     kept.laid.set(at, t);
   }
   return t;
@@ -2978,6 +2989,7 @@ function shiftLanes(world, roomId, at, by) {
 // One pass over each list, so a 500-track song renumbers in a millisecond or two.
 function remapLanes(world, roomId, to) {
   const room = roomOf(world, roomId);
+  noteRelane(world, roomId, to);
   const move = (l) => (Number.isInteger(l) && l >= 0 && l < RETURN_LANE ? to(l) : l);
   const moveList = (v) => v.map(move).filter((l) => l != null);
   for (const i of itemsIn(world, roomId)) {
@@ -3040,6 +3052,58 @@ function remapLanes(world, roomId, to) {
     }
     updateRoom(world, roomId, { session: { ...ses, slots } });
   }
+}
+
+// Renumberings as they happen (M25 referee), for the page to move what the engine holds per
+// lane in one step instead of sending every renumbered track again (song.js relaneNow). Kept
+// per world, never saved; takeRelanes hands them out and forgets them.
+const relanesOf = new WeakMap(); // world → [{ roomId, n, map: Int32Array (old lane → new, -1 gone) }]
+const RELANES_KEPT = 64;
+function noteRelane(world, roomId, to) {
+  let list = relanesOf.get(world);
+  if (!list) relanesOf.set(world, (list = []));
+  if (list.length >= RELANES_KEPT) { list.length = 0; list.push(null); return; } // too many: unknown
+  const n = trackCount(world, roomId);
+  const map = new Int32Array(n);
+  for (let l = 0; l < n; l++) { const t = to(l); map[l] = Number.isInteger(t) && t >= 0 && t < MAX_TRACKS ? t : -1; }
+  list.push({ roomId, n, map });
+}
+// The renumberings noted on `world` since last asked (null in the list: some were lost).
+export function takeRelanes(world) {
+  const list = relanesOf.get(world) || [];
+  relanesOf.delete(world);
+  return list;
+}
+// The renumberings `moves` (takeRelanes, one room's, in order) as one permutation of lanes
+// 0..D-1 (old lane → new), D the larger of the track counts before and after (`after`): every
+// track that stays goes where they put it; the lanes taken away, and those past the song,
+// fill the lanes no track came to (new tracks), in order. Null if it can't be made (none, a
+// lost one, another room's, or two tracks landing on one lane).
+export function relaneTable(moves, roomId, after) {
+  if (!moves.length || moves.some((m) => !m || m.roomId !== roomId)) return null;
+  const before = moves[0].n;
+  const D = Math.max(before, after);
+  if (D > MAX_TRACKS) return null;
+  const cur = Int32Array.from({ length: D }, (_, l) => (l < before ? l : -1));
+  for (const m of moves) for (let l = 0; l < D; l++) if (cur[l] >= 0) cur[l] = cur[l] < m.n ? m.map[cur[l]] : -1;
+  const hit = new Uint8Array(D);
+  for (let l = 0; l < D; l++) {
+    if (cur[l] < 0) continue;
+    if (cur[l] >= D || hit[cur[l]]) return null;
+    hit[cur[l]] = 1;
+  }
+  const free = [];
+  for (let l = 0; l < D; l++) if (!hit[l]) free.push(l);
+  let k = 0;
+  const to = new Array(D);
+  for (let l = 0; l < D; l++) to[l] = cur[l] >= 0 ? cur[l] : free[k++];
+  return to.every((t, l) => t === l) ? null : to;
+}
+// A table's inverse (relaneTable's: new lane → old).
+export function relaneInverse(to) {
+  const back = new Array(to.length);
+  to.forEach((t, l) => { back[t] = l; });
+  return back;
 }
 
 // ---- Inserting, moving and deleting tracks (Ctrl+T, Ctrl+Shift+Alt+T, Alt+Up/Down, Ctrl+Delete) ----

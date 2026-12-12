@@ -486,3 +486,18 @@ export function applyDevices(w, lane, m) {
     st.chains.delete(slot);
   }
 }
+
+// The tracks renumbered (ripple_engine::Command::Relane, M25 referee): lane `i` (i < to.length)
+// becomes lane to[i], with everything it holds. What each chain last got moves with it.
+export function relane(w, to) {
+  if (!w.rl_relane) return 1;
+  new Uint32Array(w.memory.buffer, w.rl_relane_ptr(to.length), to.length).set(to);
+  const done = w.rl_relane(to.length);
+  const all = deviceState.get(w);
+  if (done === 0 && all) {
+    const moved = [];
+    for (const [lane, st] of all) if (lane < to.length) { moved.push([to[lane], st]); all.delete(lane); }
+    for (const [lane, st] of moved) all.set(lane, st);
+  }
+  return done;
+}

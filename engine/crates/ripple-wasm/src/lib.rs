@@ -445,6 +445,36 @@ pub extern "C" fn rl_clip_clear() -> i32 {
     with(|st| send(st, Command::RemoveAllClips))
 }
 
+thread_local! {
+    /// A renumbering of the tracks as the page writes it (`rl_relane_ptr`).
+    static RELANE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Where to write a renumbering of `len` lanes for [`rl_relane`]: lane `i` goes to the
+/// `i`th number (u32).
+#[no_mangle]
+pub extern "C" fn rl_relane_ptr(len: u32) -> usize {
+    RELANE.with(|r| {
+        let mut r = r.borrow_mut();
+        r.clear();
+        r.resize(len as usize, 0);
+        r.as_mut_ptr() as usize
+    })
+}
+
+/// Renumbers the tracks (ripple_engine::Command::Relane): every track moves, as it is, to its
+/// new lane. 0 done, 1 refused (not a renumbering of the engine's tracks: nothing changed),
+/// -1 the queue is full.
+#[no_mangle]
+pub extern "C" fn rl_relane(len: u32) -> i32 {
+    let to = RELANE.with(|r| r.borrow()[..(len as usize).min(r.borrow().len())].to_vec());
+    with(|st| match st.ctl.relane(&to) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => -1,
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn rl_play() -> i32 {
     with(|st| send(st, Command::Play))

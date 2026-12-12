@@ -286,12 +286,14 @@ fn song(
     if rt {
         sched(1, 30);
     }
+    let mut cpu_at_warm = None;
     for b in 0..warm + blocks {
         next += period;
         while Instant::now() < next {
             std::thread::sleep(Duration::from_micros(100).min(next - Instant::now()));
         }
         if b == warm {
+            cpu_at_warm = busy_jiffies().map(|j| (j, Instant::now()));
             runs_at_warm = sandbox::runs();
             late_at_warm = controls.iter().map(|c| c.late()).sum();
             if armed && boxed {
@@ -309,6 +311,15 @@ fn song(
     if rt {
         sched(0, 0);
     }
+    // The cores this process and its sandboxes kept busy while it played, quiet (M25 referee:
+    // what a live run's lead spinning for its next block costs).
+    let cores = match (cpu_at_warm, busy_jiffies()) {
+        (Some((a, at)), Some(b)) if busy == 0 => format!(
+            "  cores {:4.2}",
+            (b - a) as f64 / jiffies_per_second() / at.elapsed().as_secs_f64()
+        ),
+        _ => String::new(),
+    };
     let runs = sandbox::runs() - runs_at_warm;
     let late: u64 = controls.iter().map(|c| c.late()).sum::<u64>() - late_at_warm;
     let chain_late: u64 = if armed && boxed {
@@ -323,7 +334,7 @@ fn song(
     let budget = n as f64 * 1000.0 / 48.0;
     let (mean, p99, p999, worst, over, share) = dist(times, budget);
     println!(
-        "  {:15} {n:4} {busy:2} busy  {mean:7.1} {p99:7.1} {p999:7.1} {worst:8.1}  over budget {over:4}, over 70% {share:4}  late {late:5} of {}{}  ahead {} blocks",
+        "  {:15} {n:4} {busy:2} busy  {mean:7.1} {p99:7.1} {p999:7.1} {worst:8.1}  over budget {over:4}, over 70% {share:4}  late {late:5} of {}{}  ahead {} blocks{cores}",
         match (boxed, ahead) {
             (false, _) => "in app",
             (true, false) => "sandboxed, live",
@@ -343,6 +354,41 @@ fn song(
     );
     drop(engine);
     drop(controls);
+}
+
+/// The jiffies this process and its children (the sandboxes) have run so far
+/// (`/proc/<pid>/stat`: user and system time), on Linux.
+fn busy_jiffies() -> Option<u64> {
+    let me = std::process::id();
+    // Past the command's name (in parentheses, perhaps with spaces): state, ppid, ... utime is
+    // the 12th field after it, stime the 13th.
+    let read = |pid: &str| -> Option<(u32, u64)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest: Vec<&str> = stat[stat.rfind(')')? + 2..].split(' ').collect();
+        let ppid = rest.get(1)?.parse().ok()?;
+        Some((
+            ppid,
+            rest.get(11)?.parse::<u64>().ok()? + rest.get(12)?.parse::<u64>().ok()?,
+        ))
+    };
+    let mut sum = read("self")?.1;
+    for e in std::fs::read_dir("/proc").ok()?.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some((ppid, t)) = read(&name) {
+                if ppid == me {
+                    sum += t;
+                }
+            }
+        }
+    }
+    Some(sum)
+}
+
+/// Jiffies a second (`USER_HZ`, 100 on every Linux the bench runs on).
+fn jiffies_per_second() -> f64 {
+    100.0
 }
 
 fn songs(path: &std::path::Path, module: &Arc<Module>) {

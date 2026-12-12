@@ -118,6 +118,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   const params = new Map(); // `${lane}:${slot}` → the plug-in's parameters, once read
   let open = null; // the slot whose parameters show: `${lane}:${slot}`
   let picking = null; // the slot the plug-in list is open for
+  let instScroll = null; // the instrument list's track and choice, and how far it was scrolled
   let pluginsUnfolded = false; // the browser build's folded Plug-ins card, unfolded
   // Sandboxed plug-ins whose window didn't open in their sandbox: `${lane}:${slot}` → why. Its
   // card offers to run it in the app (one undo step), and its window opens once it has loaded.
@@ -1929,8 +1930,19 @@ export function createDevices({ root, song, engine, change, ui }) {
       };
       box.append(b);
     }
-    // The chosen one in view once the list is in the page.
-    queueMicrotask(() => {
+    // The chosen one in view once the list is in the page: read at the next frame, when the
+    // page is laid out anyway (in a microtask the read laid out the whole page mid-change,
+    // 4-5 ms of every edit in a 500-track song: M25 referee), and only when the list is new
+    // for this track or its choice changed (a list made again as it was keeps its scroll).
+    const scrollKey = `${t.lane}:${now}`;
+    const was = instScroll;
+    const kept = (instScroll = { key: scrollKey, top: was?.key === scrollKey ? was.top : 0 });
+    box.addEventListener('scroll', () => { kept.top = box.scrollTop; }, { passive: true });
+    if (was?.key === scrollKey) {
+      if (kept.top) requestAnimationFrame(() => { if (box.isConnected) box.scrollTop = kept.top; });
+      return box;
+    }
+    requestAnimationFrame(() => {
       const on = box.querySelector('.inst-choice.on');
       if (!on || !box.isConnected || box.clientHeight >= box.scrollHeight) return;
       if (on.offsetTop < box.scrollTop || on.offsetTop + on.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = on.offsetTop - (box.clientHeight - on.offsetHeight) / 2;
