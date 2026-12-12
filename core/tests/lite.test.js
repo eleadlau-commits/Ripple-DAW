@@ -486,6 +486,20 @@ test('a MIDI clip keeps its scale, checked, and only when it has one', () => {
   assert.ok(Object.values(L.SCALES).every((x) => x.steps[0] === 0 && x.steps.every((v, i, a) => i === 0 || v > a[i - 1])));
 });
 
+test('every lane\'s clip scale at once is each lane\'s own (a sync asks for all 500)', () => {
+  const { w, room } = song();
+  const a = L.addMidiClip(w, room.id, { lane: 2, at: 0, len: 2 });
+  const b = L.addMidiClip(w, room.id, { lane: 2, at: 4, len: 2 });
+  const c = L.addMidiClip(w, room.id, { lane: 5, at: 0, len: 2 });
+  L.addMidiClip(w, room.id, { lane: 1, at: 0, len: 2 });
+  L.updateMidi(w, a.id, { scale: { on: false, root: 2, mode: 'minor' } });
+  L.updateMidi(w, b.id, { scale: { on: true, root: 9, mode: 'minor' } });
+  L.updateMidi(w, c.id, { scale: { on: true, root: 4, mode: 'dorian' } });
+  const all = L.clipScalesOf(w, room.id);
+  for (let lane = 0; lane < 8; lane++) assert.deepEqual(all.get(lane) ?? null, L.clipScaleOf(w, room.id, lane), `lane ${lane}`);
+  assert.deepEqual([...all.keys()].sort(), [2, 5]);
+});
+
 test('instrument tracks keep the synth settings that differ', () => {
   const { w, room } = song();
   assert.equal(L.tracksOf(w, room.id)[1].instrument, null);

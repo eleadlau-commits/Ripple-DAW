@@ -169,6 +169,28 @@ export const AUTO_WARP_SECONDS = 30;
 // A track's own automation targets (fader, pan, sends), worked out once.
 let TRACK_TARGETS = null;
 
+// What the engine holds of each lane's envelopes (song.autoPlaced): `${lane}:${param}` → its
+// points (JSON), a Map that also counts its keys by lane, so a sync asks in O(1) whether a lane
+// has any (a 500-track song's tracks mostly have none).
+export class PlacedByLane extends Map {
+  #lanes = new Map();
+  static laneOf(key) { return Number(String(key).slice(0, String(key).indexOf(':'))); }
+  set(key, v) {
+    if (!super.has(key)) { const l = PlacedByLane.laneOf(key); this.#lanes.set(l, (this.#lanes.get(l) || 0) + 1); }
+    return super.set(key, v);
+  }
+  delete(key) {
+    if (!super.delete(key)) return false;
+    const l = PlacedByLane.laneOf(key), n = this.#lanes.get(l) - 1;
+    if (n > 0) this.#lanes.set(l, n);
+    else this.#lanes.delete(l);
+    return true;
+  }
+  clear() { this.#lanes.clear(); super.clear(); }
+  // Whether any of `lane`'s envelopes are in the engine.
+  hasLane(lane) { return this.#lanes.has(lane); }
+}
+
 export class Song {
   constructor(engine) {
     this.engine = engine;
@@ -191,7 +213,7 @@ export class Song {
     this.pluginEditors = new Set(); // `${lane}:${slot}` whose plug-in has its own window
     this.pluginCrashed = new Set(); // `${lane}:${slot}` whose sandbox crashed (silent until reloaded)
     this.pluginAra = new Map(); // `${lane}:${slot}` → the ARA factory its plug-in joined (ara.js)
-    this.autoPlaced = new Map(); // `${lane}:${param}` → its points as the engine holds them (JSON)
+    this.autoPlaced = new PlacedByLane(); // `${lane}:${param}` → its points as the engine holds them (JSON)
     this.plugAutoPlaced = new Map(); // `${lane}|plug:${slot}:${id}` → the same, for plug-ins
     this.routePlaced = new Map(); // lane → its output and sidechain as the engine holds them (JSON)
     // Whether a lane's envelope is kept from the engine for now (overridden by hand, or being
@@ -216,13 +238,19 @@ export class Song {
   // With devCtx, what its devices' numbers need: the clip scale a following Scale takes, and
   // which of their parameters are automated (an automated delay time leaves the tempo).
   withMidiFx(t) {
+    const devCtx = this.devCtxOf(t);
+    return { ...t, devCtx, ...(t.instrument ? { midifx: L.midiFxFloats(t, devCtx.clipScale) } : {}) };
+  }
+  // What a track's devices' numbers need (withMidiFx's devCtx). `scales`: every lane's clip
+  // scale (core/lite.js clipScalesOf), when the caller worked them out once for every track.
+  devCtxOf(t, scales = null) {
     const automated = new Map();
     for (const k of Object.keys(t.automation || {})) {
       const d = L.devOfKey(k);
       if (d) automated.set(d.id, (automated.get(d.id) || new Set()).add(d.field));
     }
-    const clipScale = t.instrument ? L.clipScaleOf(this.world, this.roomId, t.lane) : null;
-    return { ...t, devCtx: { clipScale, automated }, ...(t.instrument ? { midifx: L.midiFxFloats(t, clipScale) } : {}) };
+    const clipScale = !t.instrument ? null : scales ? scales.get(t.lane) ?? null : L.clipScaleOf(this.world, this.roomId, t.lane);
+    return { clipScale, automated };
   }
   tracks() { return this.roomId ? L.tracksOf(this.world, this.roomId) : []; }
   // The tracks as the engine plays them: a frozen one bypassed (its recording plays in place
@@ -283,6 +311,7 @@ export class Song {
   // Takes off the device envelopes placed on `lane` that aren't among `targets` any more (their
   // device, or its slot, is gone).
   dropStaleUnits(lane, targets) {
+    if (!this.placedOn(lane)) return; // nothing of its in the engine
     const live = new Set(targets.map((x) => `${lane}:${x.param}`));
     for (const key of [...this.autoPlaced.keys()]) {
       const [l, param] = key.split(':').map(Number);
@@ -291,6 +320,9 @@ export class Song {
       this.engine.automation(lane, param, []);
     }
   }
+  // Whether any of `lane`'s envelopes are in the engine (true when autoPlaced, set from
+  // outside, is a plain Map that can't say).
+  placedOn(lane) { return this.autoPlaced.hasLane ? this.autoPlaced.hasLane(lane) : true; }
   returns() { return this.room ? L.returnsOf(this.room) : []; }
   // The tracks, then the return tracks (lanes RETURN_LANE + r): everything with a device chain.
   owners() { return [...this.tracks(), ...this.returns()]; }
@@ -348,7 +380,7 @@ export class Song {
       const [lane, param] = key.split(':').map(Number);
       this.engine.automation(lane, param, []);
     }
-    this.autoPlaced = new Map();
+    this.autoPlaced = new PlacedByLane();
     this.engine.clearDevices?.();
     for (const key of this.plugAutoPlaced?.keys() || []) {
       const [lane, k] = key.split('|');
@@ -832,6 +864,7 @@ export class Song {
     const midiOf = new Map();
     for (const c of midi) midiOf.set(c.lane, [...(midiOf.get(c.lane) || []), c]);
     this.laneSynced ||= new Map();
+    let clipScales = null; // every lane's clip scale, worked out once (when a lane needs it)
     for (const t of tracks) {
       this.engine.track(t.lane, t);
       // A plain track (no automation, plug-ins, racks, samples or clip envelopes) that is as it
@@ -846,7 +879,8 @@ export class Song {
       const was = this.laneSynced.get(t.lane);
       if (plain && was?.kept === kept && was.sig === sig && was.gen === this.engine.generation) continue;
       this.laneSynced.delete(t.lane);
-      this.engine.fx(t.lane, this.withMidiFx(t));
+      // Only what engine.fx reads: a 500-track renumbering sync copies no track whole here.
+      this.engine.fx(t.lane, { sends: t.sends, sendsPre: t.sendsPre, devices: t.devices, devCtx: this.devCtxOf(t, clipScales ||= L.clipScalesOf(this.world, this.roomId)) });
       await this.syncIrs(t.lane, t.devices);
       // What plays its notes: its instrument, or its Instrument or Drum Rack's chains'
       // instruments on their chain lanes (core/lite.js instrumentTargets).
@@ -854,8 +888,10 @@ export class Song {
       const laneMidi = laneClips;
       // Clip envelopes saved under a device's old key move the device that key names now.
       const envMidi = laneMidi.map((c) => (c.envelopes ? { ...c, envelopes: Object.fromEntries(Object.entries(c.envelopes).map(([k, v]) => [L.resolveKey(t, k), v])) } : c));
-      const targets = this.autoTargets(t, envMidi);
       const envelopes = envMidi.some((c) => c.envelopes && Object.keys(c.envelopes).length);
+      // No envelope to play and none in the engine (most of a big song's tracks, and every
+      // lane a renumbering sync goes over): nothing to send or take off.
+      const targets = envelopes || Object.keys(t.automation).length || this.placedOn(t.lane) ? this.autoTargets(t, envMidi) : [];
       for (const { key: k, param } of targets) {
         // Nothing to play and nothing placed before: nothing to send (most of a big song's).
         if (!t.automation[k] && !envelopes && !this.autoPlaced.has(`${t.lane}:${param}`)) continue;
@@ -1099,7 +1135,7 @@ export class Song {
     const s = Object.assign(Object.create(Object.getPrototypeOf(this)), this, {
       engine: rec, syncing: null, emit: () => {}, offline: true, freezing, ...(world ? { world, numbers: new Map(this.numbers) } : {}),
       placed: new Map(), midiPlaced: new Map(), pluginPlaced: new Map(), pluginErrors: new Map(),
-      pluginEditors: new Set(), pluginAra: new Map(this.pluginAra), araKey: null, autoPlaced: new Map(), plugAutoPlaced: new Map(), routePlaced: new Map(), monitorPlaced: new Map(), extPlaced: new Map(),
+      pluginEditors: new Set(), pluginAra: new Map(this.pluginAra), araKey: null, autoPlaced: new PlacedByLane(), plugAutoPlaced: new Map(), routePlaced: new Map(), monitorPlaced: new Map(), extPlaced: new Map(),
       timingKey: null, timingTempo: null, // the offline engine starts with no tempo
     });
     await s.syncNow();

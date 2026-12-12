@@ -30,7 +30,12 @@ export function createTracks({ ui, change, toast, selectLane, disarmAll, rows, l
       if (t.group && t.folded) group = t.output ?? null;
     }
     let made = null;
-    await change(midi ? 'Insert MIDI track' : 'Insert audio track', (w, r) => { made = L.insertTrack(w, r, at, { midi, group }); });
+    // Selected as it is made, so the page draws the new track's devices once (not the old
+    // track's, then the new one's on the next frame).
+    await change(midi ? 'Insert MIDI track' : 'Insert audio track', (w, r) => {
+      made = L.insertTrack(w, r, at, { midi, group });
+      if (made != null) { ui.lane = made; ui.lanes.clear(); ui.lanes.add(made); }
+    });
     if (made == null) return toast(`No room for another track (${L.MAX_TRACKS} at most)`);
     relane((l) => (l >= made ? l + 1 : l));
     selectLane(made);

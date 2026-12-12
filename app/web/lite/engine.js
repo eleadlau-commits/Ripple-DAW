@@ -421,10 +421,16 @@ export class EngineLink {
   // page worked them out (song.js withMidiFx).
   fx(lane, t) {
     const { sends, sendsPre } = t;
-    if (sends || sendsPre) {
+    // The very lists sent last (a normalised track's are shared and frozen while unchanged):
+    // nothing to work out (a 500-track renumbering sync asks for every lane).
+    const was = this.ready() && this.sendsSent.has(lane) ? this.sendsRefs?.get(lane) : null;
+    if ((sends || sendsPre) && !(was && was[0] === sends && was[1] === sendsPre)) {
       const key = JSON.stringify([sends, sendsPre]);
       if (!this.ready() || this.sendsSent.get(lane) !== key) this.send({ type: 'fx', track: lane, sends, sendsPre });
-      if (this.ready()) this.sendsSent.set(lane, key);
+      if (this.ready()) {
+        this.sendsSent.set(lane, key);
+        (this.sendsRefs ||= new Map()).set(lane, [sends, sendsPre]);
+      }
     }
     if (t.devices) this.devices(lane, t.devices, t.devCtx);
   }
