@@ -1219,6 +1219,7 @@ mod tests {
             keys: [None; crate::chain::SIDECHAINS],
             lookahead: false,
             cpu: None,
+            io: crate::external::Io::NONE,
         };
         for (bl, br) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
             u.process(bl, br, &ctx);
