@@ -5333,3 +5333,88 @@ fn instruments_m22_never_allocate() {
     );
     assert!(heard > 200, "they played ({heard} blocks)");
 }
+
+/// Bug 3 (M22 referee): eight patch devices play while another thread loads enough patches to
+/// make Pd's pool of instances grow several times (as adding patch devices during playback
+/// does). Growing never stops a patch: every block is the patches' steady sound, and nothing
+/// allocates on the audio thread, Pd included.
+#[test]
+fn patches_play_on_while_the_pool_grows() {
+    use ripple_engine::chain::Order;
+    use ripple_engine::kinds::pd_effect;
+    use ripple_pd::patch::hash_floats;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 4,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    let gain = hash_floats(ripple_pd::register(pd_effect::GAIN_PATCH));
+    let mut v = vec![0.0; pd_effect::FLOATS];
+    v[0] = 1.0;
+    v[1..5].copy_from_slice(&gain);
+    v[5] = 0.5; // unity
+    let sample = Arc::new(Sample::new(vec![0.25; 480_000], vec![0.25; 480_000]));
+    for track in 0..4 {
+        ctl.send(Command::AddClip {
+            track,
+            clip: Clip::whole(1, 0, sample.clone()),
+        })
+        .unwrap();
+        for slot in 0..2 {
+            let d = ctl.device(pd_effect::CODE, true, &v);
+            ctl.send(Command::SetDevice {
+                track,
+                slot,
+                device: d,
+            })
+            .unwrap();
+        }
+        ctl.send(Command::SetDeviceOrder {
+            track,
+            order: Order::new(&[0, 1]),
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let (mut left, mut right) = (vec![0.0f32; 128], vec![0.0f32; 128]);
+    for _ in 0..8 {
+        engine.process(&mut left, &mut right);
+        ctl.collect();
+    }
+    let steady = left[127];
+    assert!(steady > 0.1, "the patches play ({steady})");
+    let made = ripple_pd::pool_counts().1;
+    let loader = std::thread::spawn(|| {
+        (0..3 * ripple_pd::GROW)
+            .map(|_| ripple_pd::Loaded::load_text(pd_effect::GAIN_PATCH).unwrap())
+            .collect::<Vec<_>>()
+    });
+    let (mut calls, mut pd_calls, mut blocks) = (0, 0, 0);
+    while !loader.is_finished() || blocks < 50 {
+        let pd_before = ripple_pd::allocations();
+        let ((), c) = watched(|| engine.process(&mut left, &mut right));
+        pd_calls += ripple_pd::allocations() - pd_before;
+        calls += c;
+        blocks += 1;
+        for x in &left {
+            assert!(
+                (x - steady).abs() < 1e-5,
+                "block {blocks}: {x} (steady {steady})"
+            );
+        }
+    }
+    let more = loader.join().unwrap();
+    assert!(
+        ripple_pd::pool_counts().1 >= made + 2 * ripple_pd::GROW,
+        "the pool grew"
+    );
+    assert_eq!(calls, 0, "allocated on the audio thread");
+    assert_eq!(pd_calls, 0, "Pd allocated on the audio thread");
+    drop(more);
+}

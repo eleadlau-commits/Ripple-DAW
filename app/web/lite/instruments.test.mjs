@@ -6,12 +6,15 @@
 // engine numbers' order (bug 2).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { render } from './render.js';
 import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 
 const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
+// Pure Data for the Patch Instrument (built by build-web.sh where wasi-libc is installed).
+const pdUrl = new URL('../ripple_pd.wasm', import.meta.url);
+const pdWasm = existsSync(pdUrl) ? readFileSync(pdUrl) : null;
 const V = 100 / 127;
 const peak = (o) => { let m = 0; for (const a of [o.left, o.right]) for (const x of a) m = Math.max(m, Math.abs(x)); return m; };
 
@@ -29,12 +32,14 @@ function play(kind, pitches) {
     master: 1, start: 0, end: 96000, samples: [], instruments: [], pads: [], samplers: [],
   };
   for (const x of L.instrumentTargets(t)) if (!x.off) job.instruments.push({ track: x.lane, synth: x.synth, kind: x.kind, settings: x.settings });
+  const texts = job.instruments.map((x) => x.settings?.patch?.text).filter(Boolean);
+  if (texts.length && pdWasm) job.pd = { wasm: pdWasm, texts };
   return peak(render(wasm, job));
 }
 
 // Those that play a sample of the song are silent without one.
-// Those that play only in the desktop app (a Pd patch) are silent here.
-const SAMPLED = new Set(['sampler', 'drums', ...Object.values(L.INSTRUMENTS).filter((i) => i.media || i.desktop).map((i) => i.key)]);
+// Those that play only in the desktop app are silent here; a Pd patch plays when Pd is built.
+const SAMPLED = new Set(['sampler', 'drums', ...Object.values(L.INSTRUMENTS).filter((i) => i.media || i.desktop || (i.key === 'pdInstrument' && !pdWasm)).map((i) => i.key)]);
 
 test('every instrument\'s default chord peaks under full scale, one note near the synth\'s', () => {
   const synth = play('synth', [60]);

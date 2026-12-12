@@ -987,3 +987,15 @@ button.pt-aud { width: 22px; height: 22px; padding: 0; align-self: center; font-
 button.pt-aud.on { background: var(--c); border-color: var(--c); color: #0d0f14; }
 .pt-sel { position: absolute; background: rgba(255, 255, 255, 0.18); outline: 1px solid rgba(255, 255, 255, 0.6); pointer-events: none; border-radius: 2px; }
 .pt-ph { position: absolute; top: 0; bottom: 0; width: 1px; left: calc(var(--nw) + (100% - var(--nw)) * var(--ph, 0)); background: #fff; opacity: 0.8; pointer-events: none; }
+.pd-warn { color: #e8a33a; margin-left: 6px; font-size: 12px; cursor: help; }
+.pd-library { font-size: 11px; max-width: 130px; }
+.pd-tabs { display: flex; gap: 2px; margin: 6px 0 4px; }
+.pd-tab { font-size: 11px; padding: 2px 8px; border-radius: 4px; background: transparent; border: 1px solid rgba(255,255,255,0.12); color: inherit; opacity: 0.7; cursor: pointer; }
+.pd-tab.on { opacity: 1; background: rgba(255,255,255,0.1); }
+.pd-params { border-collapse: collapse; font-size: 11px; }
+.pd-params th { text-align: left; font-weight: 500; opacity: 0.6; padding: 1px 8px 3px 0; }
+.pd-params td { padding: 1px 8px 1px 0; white-space: nowrap; }
+.pd-params .pd-recv { font-family: ui-monospace, monospace; opacity: 0.75; }
+.pd-console { font: 11px/1.35 ui-monospace, monospace; max-height: 140px; width: 300px; overflow: auto; margin: 4px 0; padding: 4px 6px; background: rgba(0,0,0,0.25); border-radius: 4px; white-space: pre-wrap; }
+.pd-alloc { display: block; font-size: 11px; opacity: 0.7; max-width: 300px; }
+.pd-alloc.bad { color: #e8a33a; opacity: 1; }

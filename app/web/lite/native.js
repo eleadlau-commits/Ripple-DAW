@@ -6,9 +6,7 @@
 
 import { EngineLink, RATE, RETURNS, keepPads } from './engine.js';
 import { sessionView, RETURN_LANE } from './mixwasm.js';
-import { flatDevices } from '../../../core/lite.js';
 import { pdHash } from '../../../core/devices/pd-patch.js';
-import { INSTRUMENTS } from '../../../core/devices/registry.js';
 
 // True inside the desktop app.
 export const isNative = () => typeof window !== 'undefined' && !!window.__RIPPLE_NATIVE__ && !!window.ipc;
@@ -145,26 +143,21 @@ export class NativeLink extends EngineLink {
   sendDevices(lane, m) { this.send({ type: 'devices', track: lane, ...m }); }
 
   // Patch devices' patches (core/devices/pd-*.js) go ahead of the devices and instruments that
-  // name them by number: the app keeps each by its number (ripple-native Msg::Pdpatch), once.
+  // name them by number (EngineLink's devices and synth3 call this): the app keeps each by its
+  // number (ripple-native Msg::Pdpatch), once. Pd is always inside the app.
   sendPatches(texts) {
     this.pdSent ||= new Set();
     for (const text of texts) {
+      if (typeof text !== 'string' || !text) continue;
       const h = pdHash(text);
       if (this.pdSent.has(h)) continue;
       this.pdSent.add(h);
       this.send({ type: 'pdpatch', text });
     }
   }
-  devices(lane, devices, ctx = {}) {
-    const texts = [];
-    for (const d of flatDevices(devices || [])) if (typeof d.patch?.text === 'string' && d.patch.text) texts.push(d.patch.text);
-    if (texts.length) this.sendPatches(texts);
-    return super.devices(lane, devices, ctx);
-  }
-  synth3(track, kind, settings, bpm) {
-    if (kind === 'pdInstrument') this.sendPatches([INSTRUMENTS.pdInstrument.of(settings).patch.text]);
-    return super.synth3(track, kind, settings, bpm);
-  }
+  pdStatus() { return 'ready'; }
+  // Every loaded patch's console (ripple-native Msg::Pdconsole).
+  pdConsole() { return this.ask({ type: 'pdconsole' }).then((m) => m?.list || []); }
 
   // Sends a message and waits for the answer of type `type`.
   ask(m, type = m.type) {
