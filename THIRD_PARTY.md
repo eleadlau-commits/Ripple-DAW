@@ -399,6 +399,16 @@ the public Live 12 manual's chapters of the same names; nothing was taken from A
 | Meld's FM engine | J. Chowning, "The synthesis of complex audio spectra by means of frequency modulation", JAES 21(7), 1973 |
 | Meld's filter (zero-delay-feedback state-variable filter) | A. Simper, "Linear trapezoidal integrated SVF" (Cytomic, 2013) |
 
+## Link Audio and the Tempo Follower (M22: `engine/crates/ripple-native/src/link.rs` `audio`, `tap.rs`, `tempo_follow.rs`; `engine/crates/ripple-engine/src/dsp.rs` `Onsets`, `tempo_of_onsets`)
+
+| What | Source |
+|---|---|
+| Link Audio's idea (an app's audio shared as named channels with the apps in a Link session) | Ableton's public announcement of Link Audio, for what it does. Its wire format ships only in Ableton's GPL Link library, which was not read or used: Ripple's datagrams (`_rlau_v1`) are its own, so Link Audio works between copies of Ripple Workspace |
+| Stamping each packet with the session's ghost time | F. Goltz, "Ableton Link: A technology to synchronize music software", LAC 2018 (ghost time; as for Link above) |
+| The Tempo Follower's idea (the tempo set by what an audio input plays) | Ableton's public Live manual, "Tempo Follower", for what it does; no code |
+| The onset strength (a hop's rise in log energy after a first difference) | J. P. Bello, L. Daudet, S. Abdallah, C. Duxbury, M. Davies and M. B. Sandler, "A tutorial on onset detection in music signals", IEEE Trans. Speech and Audio Processing 13(5), 2005 |
+| The tempo (autocorrelation of the onset strength weighed by a log-Gaussian preference around 120 bpm) | D. P. W. Ellis, "Beat tracking by dynamic programming", Journal of New Music Research 36(1), 2007 |
+
 ## Live 13 surface (M22 W7: `engine/crates/ripple-engine/src/linphase.rs`, `splitter.rs`; `kinds/console_eq.rs`, `program_eq.rs`, `fet_comp.rs`, `opto_comp.rs`, `bus_comp.rs`, `clipper.rs` Delta, `transient_shaper.rs` sidechain; `core/devices/{console-eq,program-eq,fet-comp,opto-comp,bus-comp,classic-math}.js`; `app/web/lite/mixslots.js`, the returns' envelope clips in `session.js`)
 
 | What | Source |

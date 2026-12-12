@@ -88,6 +88,7 @@ use std::sync::Arc;
 pub use dsp::{bar_quarters, meter_unit, Meter, TempoMap, TempoSeg};
 pub use dsp::{bend_value, curve_shape, pan_gains, BEND_RANGE};
 pub use dsp::{nudge_frames, NUDGE_EVERY, NUDGE_JUMP, NUDGE_STEP};
+pub use dsp::{tempo_of_onsets, Onsets, FOLLOW_FASTEST, FOLLOW_SLOWEST, ONSET_HOP, ONSET_HOPS};
 
 /// Where a track takes its input from: the interface's input channel `channel` (from 0), and
 /// `channel + 1` too when `stereo`.

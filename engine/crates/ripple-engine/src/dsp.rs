@@ -1237,6 +1237,197 @@ pub fn nudged(position: u64, step: i64, loop_range: Option<(u64, u64)>) -> Optio
     }
 }
 
+// ---- Tempo Follower: tempo from an audio input (ripple-native's tempo_follow.rs runs it) ----
+//
+// An onset strength (the rise of a hop's log energy, after a first difference that leans on
+// the attacks), its autocorrelation over the lags of 60 to 200 bpm weighed by a log-Gaussian
+// preference around 120 bpm, and the peak's lag refined by a parabola through its neighbours:
+// D. P. W. Ellis, "Beat tracking by dynamic programming", Journal of New Music Research 36(1),
+// 2007 (the onset envelope, the tempo prior and the autocorrelation), and J. P. Bello et al., "A
+// tutorial on onset detection in music signals", IEEE TSAP 13(5), 2005 (the energy rise).
+
+/// Frames a hop of the onset strength (5.3 ms at 48 kHz).
+pub const ONSET_HOP: usize = 256;
+/// Hops the onset strength keeps: about 5.5 s.
+pub const ONSET_HOPS: usize = 1024;
+/// The tempo range followed, bpm.
+pub const FOLLOW_SLOWEST: f64 = 60.0;
+pub const FOLLOW_FASTEST: f64 = 200.0;
+
+/// The onset strength of a stream of samples, a value a hop, kept in a fixed ring.
+#[derive(Debug, Clone)]
+pub struct Onsets {
+    hops: Box<[f32]>,
+    /// Hops written in all (the next goes at `written % ONSET_HOPS`).
+    written: usize,
+    energy: f32,
+    filled: usize,
+    last_x: f32,
+    last_log: f32,
+}
+
+impl Default for Onsets {
+    fn default() -> Self {
+        Onsets {
+            hops: vec![0.0; ONSET_HOPS].into_boxed_slice(),
+            written: 0,
+            energy: 0.0,
+            filled: 0,
+            last_x: 0.0,
+            last_log: 0.0,
+        }
+    }
+}
+
+impl Onsets {
+    /// Takes samples (mono, 48 kHz).
+    pub fn push(&mut self, xs: &[f32]) {
+        for &x in xs {
+            // The first difference leans on the attacks (a high shelf of +6 dB an octave).
+            let d = x - self.last_x;
+            self.last_x = x;
+            self.energy += d * d;
+            self.filled += 1;
+            if self.filled == ONSET_HOP {
+                let log = (self.energy / ONSET_HOP as f32 + 1e-9).ln();
+                let rise = (log - self.last_log).max(0.0);
+                self.last_log = log;
+                self.hops[self.written % ONSET_HOPS] = rise;
+                self.written += 1;
+                self.energy = 0.0;
+                self.filled = 0;
+            }
+        }
+    }
+
+    /// Seconds of onset strength held.
+    pub fn seconds(&self) -> f64 {
+        self.written.min(ONSET_HOPS) as f64 * ONSET_HOP as f64 / crate::SAMPLE_RATE as f64
+    }
+
+    /// The last `n` hops, oldest first, into `out` (its first `n`); how many there were.
+    pub fn last(&self, out: &mut [f32]) -> usize {
+        let n = out.len().min(self.written).min(ONSET_HOPS);
+        for (i, o) in out[..n].iter_mut().enumerate() {
+            *o = self.hops[(self.written - n + i) % ONSET_HOPS];
+        }
+        n
+    }
+
+    pub fn clear(&mut self) {
+        *self = Onsets {
+            hops: std::mem::take(&mut self.hops),
+            ..Default::default()
+        };
+        self.hops.fill(0.0);
+    }
+}
+
+/// The tempo an onset strength (`o`, one value every `hop_s` seconds) beats at, and how sure
+/// (the autocorrelation at the beat over the energy: near 1 for a steady pulse, near 0 for
+/// noise), or None for too little or silence.
+pub fn tempo_of_onsets(o: &[f32], hop_s: f64) -> Option<(f64, f64)> {
+    let lag_of = |bpm: f64| 60.0 / bpm / hop_s;
+    let (lo, hi) = (
+        lag_of(FOLLOW_FASTEST).floor() as usize,
+        lag_of(FOLLOW_SLOWEST).ceil() as usize,
+    );
+    // At least a beat and a half of the slowest tempo (2 s holds 375 hops).
+    if o.len() < hi + hi / 2 || lo < 2 {
+        return None;
+    }
+    // Smoothed a little (a triangle 5 hops wide), so a beat that falls between hops still
+    // lines up with the next one at a whole lag: without it a period of 91.4 hops correlates
+    // better at its double, and the tempo comes out halved.
+    let smooth: Vec<f64> = (0..o.len())
+        .map(|i| {
+            let at = |d: isize| {
+                let j = i as isize + d;
+                if j < 0 || j >= o.len() as isize {
+                    0.0
+                } else {
+                    o[j as usize] as f64
+                }
+            };
+            (at(-2) + 2.0 * at(-1) + 3.0 * at(0) + 2.0 * at(1) + at(2)) / 9.0
+        })
+        .collect();
+    let o = &smooth[..];
+    let mean = o.iter().sum::<f64>() / o.len() as f64;
+    let acf = |lag: usize| -> f64 {
+        let n = o.len() - lag;
+        (0..n)
+            .map(|i| (o[i] - mean) * (o[i + lag] - mean))
+            .sum::<f64>()
+            / n as f64
+    };
+    // The prior: a log-Gaussian around 120 bpm, an octave wide (Ellis's).
+    let weight = |lag: f64| {
+        let bpm = 60.0 / (lag * hop_s);
+        let x = (bpm / 120.0).log2();
+        (-0.5 * x * x).exp()
+    };
+    let mut score = vec![0.0f64; hi + 2];
+    for (lag, s) in score.iter_mut().enumerate().take(hi + 2).skip(lo - 1) {
+        // A beat's lag and its double both ring with a steady pulse: count them together,
+        // so a tempo and its half are told apart by what falls between.
+        let twice = if 2 * lag < o.len() { acf(2 * lag) } else { 0.0 };
+        *s = (acf(lag) + 0.5 * twice) * weight(lag as f64);
+    }
+    let mut best = (lo..=hi).max_by(|&a, &b| score[a].total_cmp(&score[b]))?;
+    // The prior leans to 120: a steady 174 can lose to its half. Where the pulse at half the
+    // lag is as strong as at the lag itself, every beat is there and the faster is the tempo
+    // (a half-time feel leaves the in-between beats weak, and keeps the slower).
+    let half = best.div_ceil(2);
+    if half > lo {
+        let top = (half - 1..=half + 1)
+            .filter(|l| (lo..=hi).contains(l))
+            .max_by(|&a, &b| acf(a).total_cmp(&acf(b)));
+        if let Some(top) = top {
+            if acf(top) >= 0.9 * acf(best) {
+                best = top;
+            }
+        }
+    }
+    let peak = score[best];
+    if peak.is_nan() || peak <= 0.0 {
+        return None;
+    }
+    let energy = acf(0);
+    // A parabola through the peak and its neighbours.
+    let (a, b, c) = (score[best - 1], peak, score[best + 1]);
+    let den = a - 2.0 * b + c;
+    let shift = if den.abs() > 1e-12 {
+        (0.5 * (a - c) / den).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    // The beat's later multiples pin the period down finer (a hop is 1.3 bpm at 174): find the
+    // autocorrelation's peak near the farthest multiple that still overlaps by a third, and
+    // divide.
+    let mut period = best as f64 + shift;
+    let far = (2 * o.len() / 3) / best.max(1);
+    if far >= 2 {
+        let k = far as f64;
+        let at = (k * period).round() as usize;
+        let reach = far.min(at - 1);
+        let from = at - reach;
+        let to = (at + reach).min(o.len() - 2);
+        if let Some(top) = (from..=to).max_by(|&a, &b| acf(a).total_cmp(&acf(b))) {
+            let (a, b, c) = (acf(top - 1), acf(top), acf(top + 1));
+            let den = a - 2.0 * b + c;
+            let shift = if den.abs() > 1e-12 {
+                (0.5 * (a - c) / den).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            period = (top as f64 + shift) / k;
+        }
+    }
+    let bpm = 60.0 / (period * hop_s);
+    Some((bpm, (acf(best) / energy.max(1e-12)).clamp(0.0, 1.0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{curve_shape, envelope_at, envelope_curve_at};
@@ -1843,5 +2034,74 @@ mod tests {
             begins,
             vec![0, 24_000, 48_000, 72_000, 96_000, 144_000, 192_000, 240_000]
         );
+    }
+
+    /// A click (a 1 ms burst) at `bpm` with a little noise, `secs` long.
+    fn clicks(bpm: f64, secs: f64, noise: f32) -> Vec<f32> {
+        let n = (secs * 48_000.0) as usize;
+        let period = 60.0 / bpm * 48_000.0;
+        let mut seed = 0x1234_5678u32;
+        (0..n)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let r = (seed as f32 / u32::MAX as f32 - 0.5) * noise;
+                let k = (i as f64 / period).floor();
+                let since = i as f64 - k * period;
+                let click = if since < 48.0 {
+                    (std::f64::consts::TAU * 2000.0 * since / 48_000.0).sin() as f32 * 0.8
+                } else {
+                    0.0
+                };
+                click + r
+            })
+            .collect()
+    }
+
+    fn follow(x: &[f32]) -> Option<(f64, f64)> {
+        let mut o = Onsets::default();
+        o.push(x);
+        let mut hops = vec![0.0; ONSET_HOPS];
+        let n = o.last(&mut hops);
+        tempo_of_onsets(&hops[..n], ONSET_HOP as f64 / 48_000.0)
+    }
+
+    #[test]
+    fn the_tempo_follower_locks_to_a_123_bpm_click_within_two_seconds() {
+        let x = clicks(123.0, 2.0, 0.02);
+        let (bpm, sure) = follow(&x).expect("a tempo");
+        assert!((bpm - 123.0).abs() < 0.5, "{bpm}");
+        assert!(sure > 0.5, "{sure}");
+        // Other tempos, and longer listening.
+        for t in [72.0, 96.0, 140.0, 174.0] {
+            for secs in [2.5, 5.0] {
+                let (bpm, _) = follow(&clicks(t, secs, 0.02)).unwrap();
+                assert!((bpm - t).abs() < 0.8, "{t} after {secs} s: {bpm}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tempo_follower_says_nothing_of_silence_or_too_little() {
+        assert!(follow(&vec![0.0; 96_000]).is_none());
+        assert!(follow(&clicks(120.0, 0.5, 0.0)).is_none());
+        // Noise alone: no confident tempo.
+        let noise = clicks(120.0, 3.0, 0.5)
+            .iter()
+            .enumerate()
+            .map(|(i, x)| if i % 24_000 < 48 { 0.0 } else { *x })
+            .collect::<Vec<_>>();
+        if let Some((_, sure)) = follow(&noise) {
+            assert!(sure < 0.3, "{sure}");
+        }
+        // The ring keeps the newest hops, oldest first.
+        let mut o = Onsets::default();
+        o.push(&vec![0.0; ONSET_HOP * (ONSET_HOPS + 10)]);
+        let mut last = vec![1.0; 4];
+        assert_eq!(o.last(&mut last), 4);
+        assert!((o.seconds() - ONSET_HOPS as f64 * ONSET_HOP as f64 / 48_000.0).abs() < 1e-9);
+        o.clear();
+        assert_eq!(o.last(&mut last), 0);
     }
 }

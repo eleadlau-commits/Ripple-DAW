@@ -312,7 +312,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     const groups = ui.tracks.filter((g) => g.group && g.lane !== t.lane && reach.fits(t.lane, 'output', g.lane));
     const others = ui.tracks.filter((x) => x.lane !== t.lane);
     const name = (x) => `${x.lane + 1} ${x.name}`;
-    const audioFroms = [[null, 'Audio in'], ...others.filter((x) => reach.fits(t.lane, 'input', x.lane)).map((x) => [x.lane, name(x)]), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling']];
+    const audioFroms = [[null, 'Audio in'], ...others.filter((x) => reach.fits(t.lane, 'input', x.lane)).map((x) => [x.lane, name(x)]), ...returns.map((r) => [r.lane, `${r.key} ${r.name}`]), ['master', 'Resampling'], ...(engine.native || t.input.from === 'link' ? [['link', 'Link Audio']] : [])];
     const midiFroms = [[null, 'All ins'], ...others.filter((x) => x.instrument && reach.fits(t.lane, 'midiFrom', x.lane)).map((x) => [x.lane, name(x)])];
     const midiTos = [[null, 'Own instrument'], ...others.filter((x) => x.instrument && reach.fits(t.lane, 'midiTo', x.lane)).map((x) => [x.lane, name(x)])];
     const set = (label, c) => change(label, (w, r) => L.setTrack(w, r, t.lane, c));
@@ -321,13 +321,13 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       input: 'Its tracks',
       inputs: t.group ? null : t.instrument ? midiFroms : audioFroms,
       inputValue: t.instrument ? t.midiFrom : t.input.from,
-      setInput: t.instrument ? (v) => set('MIDI From', { midiFrom: v }) : (v) => set('Audio From', { input: { from: v } }),
-      taps: !t.group && !t.instrument && t.input.from != null && t.input.from !== 'master' ? L.TAPS : null,
+      setInput: t.instrument ? (v) => set('MIDI From', { midiFrom: v }) : (v) => Promise.resolve(set('Audio From', { input: { from: v } })).then(() => actions.inputChanged?.(t.lane)),
+      taps: !t.group && !t.instrument && t.input.from != null && t.input.from !== 'master' && t.input.from !== 'link' ? L.TAPS : null,
       tap: t.input.tap, setTap: (tap) => set('Audio From tap', { input: { tap } }),
       midiTos: t.instrument ? midiTos : null, midiTo: t.midiTo, setMidiTo: (v) => set('MIDI To', { midiTo: v }),
       side: t.xfade, setSide: (xfade) => set('Crossfade assign', { xfade }),
       monitor: t.monitor, setMonitor: canMonitor(t) ? (m) => actions.setMonitor(t.lane, m) : null,
-      inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'MIDI From: every MIDI input and the computer keyboard when armed, or another track’s notes too' : 'Audio From: the audio interface’s input, another track (at a tap), a return, or the master (Resampling); heard when armed',
+      inputTitle: t.group ? 'A group plays the tracks routed to it' : t.instrument ? 'MIDI From: every MIDI input and the computer keyboard when armed, or another track’s notes too' : 'Audio From: the audio interface’s input, another track (at a tap), a return, the master (Resampling), or Link Audio (the channel chosen in Sync); heard when armed',
       outputs: [[null, 'Master'], ...groups.map((g) => [g.lane, g.name]), ...extChoices()], output: t.extOut && t.output == null ? `ext:${t.extOut}` : t.output,
       outputTitle: 'Where its sound goes: the master, a group, or another output of the audio interface (Ext. Out)',
       setOutput: (v) => change('Audio to', (w, r) => L.setTrack(w, r, t.lane, extOf(v) ? { output: null, extOut: extOf(v) } : { output: v, extOut: 0 })),

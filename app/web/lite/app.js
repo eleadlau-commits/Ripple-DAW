@@ -223,6 +223,8 @@ const mixActions = {
   toggleArm: (lane) => toggleArm(lane),
   setMonitor: (lane, mode) => setMonitor(lane, mode),
   addReturn: () => addReturn(),
+  // Audio From changed: an armed or monitoring track listens to its new input at once.
+  inputChanged: (lane) => { if (ui.armed.has(lane) || ui.tracks[lane]?.monitor === 'in') listenToInput(lane); },
   // The mixer's device slots (mixslots.js): one shown in the devices panel, and the browser
   // opened on one (browser.js openContextual where it has it; else hot-swap).
   showDevice: (lane, id) => showDevice(lane, id),
@@ -511,6 +513,7 @@ const sync = createSync({ engine, song, ui, playStop: () => playStop(), seek: (t
 sync.mountSettings($('audio-box'));
 engine.onMidiClock = (m) => sync.feed(m.data, m.t / 1e9, m.beat ?? null); // the app stamps its own beat
 engine.onLink = (m) => sync.link(m);
+engine.onTempoFollow = (m) => sync.tempoFollow(m);
 // Control surfaces (surfaces/): a Launchpad (programmer mode by SysEx; session box, note and
 // drum modes) and knob controllers (the selected device's parameters, eight a bank, with LED
 // feedback). What they take, the desktop app doesn't play.
@@ -1949,6 +1952,13 @@ async function playStop() {
 
 // ---- Recording ----
 
+// The input a track records and monitors: input 1, mono (a mic or instrument), or Link
+// Audio's two channels, stereo, past the interface's (sync.js).
+function listenToInput(lane) {
+  if (ui.tracks[lane]?.input?.from === 'link') engine.trackInput(lane, sync.audioChannel(), true);
+  else engine.trackInput(lane, 0, false);
+}
+
 // Arms or disarms a track. The first arm asks the browser for the audio input.
 function disarmAll() {
   for (const l of ui.armed) engine.arm(l, false);
@@ -1960,10 +1970,10 @@ function disarmAll() {
 async function setMonitor(lane, mode) {
   const t = ui.tracks[lane];
   if (!t || !L.MONITOR_MODES.includes(mode)) return;
-  if (mode === 'in' && !t.instrument && t.input.from == null) {
+  if (mode === 'in' && !t.instrument && (t.input.from == null || t.input.from === 'link')) {
     try {
       await engine.openInput();
-      engine.trackInput(lane, 0, false);
+      listenToInput(lane);
     } catch (e) {
       toast(`No audio input: ${e.message}`);
     }
@@ -1984,7 +1994,7 @@ async function toggleArm(lane) {
     engine.arm(lane, true);
     ui.armed.add(lane);
     if (!midi.state.devices && !midi.state.computer) toast('No MIDI keyboard found: Ctrl+Shift+K plays notes on the computer keyboard');
-  } else if (ui.tracks[lane]?.input?.from != null) {
+  } else if (ui.tracks[lane]?.input?.from != null && ui.tracks[lane].input.from !== 'link') {
     // Audio From another track, a return or the master: no audio input needed.
     engine.arm(lane, true);
     ui.armed.add(lane);
@@ -1994,7 +2004,7 @@ async function toggleArm(lane) {
     } catch (e) {
       return toast(`No audio input: ${e.message}`);
     }
-    engine.trackInput(lane, 0, false); // input 1, mono: a mic or instrument
+    listenToInput(lane);
     engine.arm(lane, true);
     ui.armed.add(lane);
   }

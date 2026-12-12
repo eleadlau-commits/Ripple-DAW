@@ -98,7 +98,7 @@ button.ghost.on { background: transparent; color: var(--accent); border-color: v
 .head .knobs .vol { min-width: 64px; }
 .head .knobs .pan { min-width: 40px; cursor: ew-resize; }
 #master-vol { min-width: 64px; }
-.dialog { position: fixed; top: 90px; left: 50%; transform: translateX(-50%); width: 380px; background: var(--panel); border: 1px solid #333949; border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); padding: 18px 20px; z-index: 11; display: grid; gap: 12px; }
+.dialog { position: fixed; top: 90px; left: 50%; transform: translateX(-50%); width: 380px; background: var(--panel); border: 1px solid #333949; border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); padding: 18px 20px; z-index: 11; display: grid; gap: 12px; max-height: calc(100vh - 110px); overflow-y: auto; }
 .dialog h2 { margin: 0; font-size: 15px; }
 .dialog label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
 .dialog label.check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
