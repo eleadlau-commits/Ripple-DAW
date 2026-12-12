@@ -334,7 +334,8 @@ impl Plugin for Sandboxed {
                     at: e.at,
                     on: e.on as u32,
                     pitch: e.pitch as u32,
-                    kind: kind_code(e.kind),
+                    // The MPE channel rides above the kind (the block's layout is unchanged).
+                    kind: kind_code(e.kind) | (e.channel as u32) << 8,
                     velocity: e.velocity,
                 };
             }
@@ -788,7 +789,8 @@ pub fn child_main(args: &[String]) -> ! {
                     on: e.on != 0,
                     pitch: e.pitch.min(127) as u8,
                     velocity: e.velocity,
-                    kind: kind_of(e.kind),
+                    kind: kind_of(e.kind & 0xff),
+                    channel: (e.kind >> 8) as u8,
                 });
             }
             let np = (h.points.load(Ordering::Relaxed) as usize).min(POINTS);

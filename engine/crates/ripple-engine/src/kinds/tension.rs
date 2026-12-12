@@ -475,6 +475,8 @@ pub struct NoteExpr {
 #[derive(Debug, Clone, Copy)]
 struct Voice {
     note: u8,
+    /// The MPE channel it was played on, plus one (0: none); with `note`, which note it is.
+    ch: u8,
     gate: bool,
     pedal: bool,
     age: u64,
@@ -521,6 +523,7 @@ struct Voice {
 impl Voice {
     const IDLE: Voice = Voice {
         note: 0,
+        ch: 0,
         gate: false,
         pedal: false,
         age: 0,
@@ -587,6 +590,9 @@ pub struct Tension {
     /// Each voice's two lines, `2·LINE` floats per voice: neck, then bridge.
     lines: Box<[f32]>,
     clock: u64,
+    /// The channel of the note being played or moved now (MPE, plus one; 0: none), set
+    /// around each call ([`crate::instrument::Instrument::set_channel`]).
+    pub(crate) ch: u8,
     /// The pitch wheel (semitones), the mod wheel (0..1), the sustain pedal.
     wheel: f32,
     modwheel: f32,
@@ -633,6 +639,7 @@ impl Tension {
             voices: vec![Voice::IDLE; n].into_boxed_slice(),
             lines: vec![0.0; n * 2 * LINE].into_boxed_slice(),
             clock: 0,
+            ch: 0,
             wheel: 0.0,
             modwheel: 0.0,
             sustain: false,
@@ -727,7 +734,7 @@ impl Tension {
         for v in self
             .voices
             .iter_mut()
-            .filter(|v| v.active() && v.note == note)
+            .filter(|v| v.active() && v.note == note && v.ch == self.ch)
         {
             v.x = NoteExpr {
                 bend: x.bend.clamp(-NOTE_BEND_RANGE, NOTE_BEND_RANGE),
@@ -742,7 +749,7 @@ impl Tension {
         for v in self
             .voices
             .iter_mut()
-            .filter(|v| v.active() && v.note == note)
+            .filter(|v| v.active() && v.note == note && v.ch == self.ch)
         {
             match which {
                 0 => v.x.bend = value.clamp(-NOTE_BEND_RANGE, NOTE_BEND_RANGE),
@@ -758,7 +765,7 @@ impl Tension {
         let vs = &self.voices;
         let n = vs.len();
         (0..n)
-            .find(|&i| vs[i].active() && vs[i].note == note)
+            .find(|&i| vs[i].active() && vs[i].note == note && vs[i].ch == self.ch)
             .or_else(|| (0..n).find(|&i| !vs[i].active()))
             .or_else(|| {
                 (0..n)
@@ -776,13 +783,14 @@ impl Tension {
         self.clock += 1;
         let s = self.s;
         let vel = velocity.clamp(0.0, 1.0);
-        let keep = self.voices[i].active() && self.voices[i].note == note;
+        let keep = self.voices[i].active() && self.voices[i].note == note && self.voices[i].ch == self.ch;
         if !keep {
             self.voices[i] = Voice::IDLE;
             self.lines[i * 2 * LINE..(i + 1) * 2 * LINE].fill(0.0);
         }
         let v = &mut self.voices[i];
         v.note = note;
+        v.ch = self.ch;
         v.gate = true;
         v.pedal = false;
         v.age = self.clock;
@@ -837,7 +845,7 @@ impl Tension {
     pub fn note_off(&mut self, note: u8) {
         let held = self.sustain;
         for v in self.voices.iter_mut() {
-            if v.gate && v.note == note {
+            if v.gate && v.note == note && v.ch == self.ch {
                 if held {
                     v.pedal = true;
                 } else {
@@ -1208,6 +1216,10 @@ impl crate::instrument::Instrument for Tension {
     }
     fn note_off(&mut self, pitch: u8) {
         Tension::note_off(self, pitch);
+    }
+    fn set_channel(&mut self, ch: u8) -> bool {
+        self.ch = ch;
+        true
     }
     fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
         Tension::control(self, kind, number, value);

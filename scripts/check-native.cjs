@@ -113,6 +113,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
           buffer: m.type === 'buffer' ? { type: 'buffer', frames: (buffer = m.frames), error: null } : null,
           render: { type: 'render', frames: m.frames },
+          // Edit in Pd: the app opens the patch from the song's Patches folder.
+          pdopen: m.type === 'pdopen' ? { type: 'pdopen', path: `C:\\Users\\me\\Documents\\Ripple Workspace\\${m.song}\\Patches\\${m.name}` } : null,
           // The browser's Places: one folder added by the picker, with a sub-folder and a file.
           places: { type: 'places', list: window.__places || [] },
           addplace: m.type === 'addplace' ? { type: 'addplace', list: (window.__places = ['C:\\Samples']), path: 'C:\\Samples' } : null,
@@ -764,6 +766,37 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction((f) => window.__sent.some((m) => m.type === 'seek' && m.frame === f), bar5, { timeout: 5000 });
     await page.waitForFunction(() => document.getElementById('barbeat').textContent === '5.1', null, { timeout: 5000 }); // the playhead at bar 5
     await page.evaluate(() => ripple.commands.run('link'));
+
+    // A Patch Effect (Pure Data inside the app): its patch's text goes to the engine before the
+    // devices that name it by its hash; the card shows Edit in Pd and Reload (no browser note).
+    // Edit in Pd writes the patch into the song's Patches folder and asks the app to open it;
+    // the file edited there is read back when the window comes to the front, as one undo step
+    // whose new patch goes to the engine again.
+    await page.evaluate(() => { window.__sent.length = 0; ripple.ui.lane = 0; ripple.ui.sel = new Set(); });
+    const pdMark = await page.evaluate(() => ripple.song.undos.length);
+    await page.click('#devices .add-device-btn');
+    await page.click('#devices .add-device-menu [data-add="pdEffect"]');
+    await page.waitForSelector('#devices .device.pdpatch .pd-edit');
+    assert.equal(await page.locator('#devices .device.pdpatch .pd-note').count(), 0, 'no browser note in the app');
+    await page.waitForFunction(() => {
+      const i = window.__sent.findIndex((m) => m.type === 'pdpatch' && /r param-gain/.test(m.text));
+      const j = window.__sent.findIndex((m, k) => k > i && m.type === 'devices' && m.track === 0);
+      return i >= 0 && j > i;
+    }, null, { timeout: 5000 });
+    const songName = await page.evaluate(() => ripple.song.room.title);
+    await page.click('#devices .device.pdpatch .pd-edit');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pdopen' && m.name === 'Gain.pd'), null, { timeout: 5000 });
+    const patchKey = `${songName}/Patches/Gain.pd`;
+    assert.ok(projectFiles.has(patchKey), `the patch is in the song's Patches folder (${[...projectFiles.keys()].filter((k) => k.includes('Patches'))})`);
+    const edited = `${projectFiles.get(patchKey).toString('utf8')}#X obj 400 30 r param-mix;\n#X text 400 60 param mix 0 100 50 %;\n`;
+    projectFiles.set(patchKey, Buffer.from(edited, 'utf8'));
+    await page.evaluate(() => { window.__sent.length = 0; window.dispatchEvent(new Event('focus')); });
+    await page.waitForFunction(() => ripple.song.undos.at(-1)?.label === 'Reload patch', null, { timeout: 5000 });
+    assert.ok(await page.evaluate(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text.includes('param-mix')), 'the edit is in the song');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pdpatch' && m.text.includes('param-mix')), null, { timeout: 5000 });
+    await page.waitForSelector('#devices .device.pdpatch .param >> text=mix');
+    await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, pdMark);
+    await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
 
     assert.deepEqual(errors, []);
     console.log('native: ok');

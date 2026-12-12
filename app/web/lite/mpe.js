@@ -45,9 +45,12 @@ export function isMember(d, ch) {
 }
 
 // The tracker. feed(device, bytes, on) → the actions it makes, in order:
-//   { type: 'note', p, v (0..127, 0 an off), channel }
+//   { type: 'note', p, v (0..127, 0 an off), channel, id }
 //   { type: 'control', kind (0 a CC, 1 bend, 2 channel pressure), number, value, channel }
-//   { type: 'expr', key ('bend' | 'slide' | 'pressure'), p, value, channel }
+//   { type: 'expr', key ('bend' | 'slide' | 'pressure'), p, value, channel, id }
+// `id`: the note's MPE channel plus one where MPE plays it (0: not MPE). A note is (id, p) from
+// here to the engine's voice, so two fingers on one pitch sound, bend and end apart (M21
+// referee bug 3).
 // (clock and system messages make none: the caller handles them first).
 export function createMpe() {
   const devices = new Map();
@@ -61,12 +64,13 @@ export function createMpe() {
   // made before the note-on (as MPE controllers do) is heard on it.
   function initial(d, ch, p, out) {
     const c = d.chan[ch];
-    if (c.bend) out.push({ type: 'expr', key: 'bend', p, value: c.bend, channel: ch });
-    if (c.slide) out.push({ type: 'expr', key: 'slide', p, value: c.slide, channel: ch });
-    if (c.pressure) out.push({ type: 'expr', key: 'pressure', p, value: c.pressure, channel: ch });
+    const id = ch + 1;
+    if (c.bend) out.push({ type: 'expr', key: 'bend', p, value: c.bend, channel: ch, id });
+    if (c.slide) out.push({ type: 'expr', key: 'slide', p, value: c.slide, channel: ch, id });
+    if (c.pressure) out.push({ type: 'expr', key: 'pressure', p, value: c.pressure, channel: ch, id });
   }
   function each(d, ch, key, value, out) {
-    for (const p of d.chan[ch].notes) out.push({ type: 'expr', key, p, value, channel: ch });
+    for (const p of d.chan[ch].notes) out.push({ type: 'expr', key, p, value, channel: ch, id: ch + 1 });
   }
 
   // RPN data entry: the bend range (RPN 0) and the MPE Configuration Message (RPN 6).
@@ -94,16 +98,17 @@ export function createMpe() {
     const d = of(name);
     const kind = status & 0xf0, ch = status & 0x0f;
     const mpe = (on || d.mcm) && isMember(d, ch);
+    const id = mpe ? ch + 1 : 0;
     const out = [];
     if (kind === 0x90 || kind === 0x80) {
       const v = kind === 0x90 ? d2 : 0;
-      out.push({ type: 'note', p: d1, v, channel: ch });
+      out.push({ type: 'note', p: d1, v, channel: ch, id });
       // Held notes are kept on every member channel, so MPE turned on mid-note reaches them.
       if (isMember(d, ch)) {
         if (v > 0) { d.chan[ch].notes.add(d1); if (mpe) initial(d, ch, d1, out); } else d.chan[ch].notes.delete(d1);
       }
     } else if (kind === 0xa0) {
-      out.push({ type: 'expr', key: 'pressure', p: d1, value: d2 / 127, channel: ch });
+      out.push({ type: 'expr', key: 'pressure', p: d1, value: d2 / 127, channel: ch, id });
     } else if (kind === 0xb0) {
       // An RPN's selectors are kept here, not played or recorded as lanes of their own.
       if (d1 === 101 || d1 === 100) { d.rpn[ch][d1 === 101 ? 0 : 1] = d2; return out; }
@@ -149,7 +154,10 @@ export function attachExpression(notes, events) {
   }
   for (const l of byPitch.values()) l.sort((a, b) => a.t - b.t);
   return notes.map((n) => {
-    const list = byPitch.get(n.p);
+    // A note that knows its MPE id (channel plus one) takes only its own channel's: two
+    // fingers on one pitch keep their own. One without takes its pitch's, as before.
+    const all = byPitch.get(n.p);
+    const list = all && n.id ? all.filter((e) => (e.id || 0) === n.id) : all;
     if (!list) return n;
     const x = {};
     const eps = 1e-6;

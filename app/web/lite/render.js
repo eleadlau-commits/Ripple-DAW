@@ -35,7 +35,7 @@ import { simplerFloats } from '../../../core/sound4.js';
 import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
 import { wavFloat32, wavPcm } from './wav.js';
 import { applyDevices, MASTER, RETURN_LANE } from './mixwasm.js';
-import { DeviceSlots, devicesMessage, masterDevices } from '../../../core/lite.js';
+import { DeviceSlots, devicesMessage, masterDevices, sendsOnly } from '../../../core/lite.js';
 import { WASM_ENV } from './wasmenv.js';
 
 // An owner's free device chain as the engine message: the one the page sent (`devicesMsg`, by
@@ -112,6 +112,7 @@ export function render(wasm, job, progress = () => {}) {
     sendCmd(() => w.rl_track_mute(t.lane, t.mute ? 1 : 0));
     sendCmd(() => w.rl_track_solo(t.lane, t.solo ? 1 : 0));
     if (t.active === false) sendCmd(() => w.rl_track_active(t.lane, 0));
+    if (sendsOnly(t)) sendCmd(() => w.rl_track_sends_only(t.lane, 1));
     sendCmd(() => applyTrackFx(w, t.lane, t));
     const dm = devicesOf(t);
     if (dm) sendCmd(() => applyDevices(w, t.lane, dm));

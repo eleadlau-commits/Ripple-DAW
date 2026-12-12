@@ -5,15 +5,22 @@
 // the device chain. Presets of devices and instruments are saved here too (presets.js).
 // The list is virtual: only the rows in view exist, so a folder of thousands scrolls freely.
 // Rules (tree, keys, search, the virtual window) are in browser-index.js, with their tests.
+// Round three (Live 12 and 13): Show Similar on a sample, a preset or a clip (similar.js, the
+// sounds analysed in the ML worker by soundscan.js), the tag filters (sound types, forms and
+// characters: tags.js TAG_GROUPS), and Contextual Browsing (contextual.js: the browser opened
+// from a device's title or a mixer slot, showing only what fits there).
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
 import { eachDoc } from './docs.js';
-import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS } from './presets.js';
+import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS, presetCharacter } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
 import { wavFloat32 } from './wav.js';
-import { COLLECTIONS, markOf, toggleColor, addTag, removeTag, allTags, parseQuery, matches, isBlank, normTag } from './tags.js';
+import { COLLECTIONS, markOf, toggleColor, addTag, removeTag, allTags, parseQuery, matches, isBlank, normTag, TAG_GROUPS, passesFilters, filterCounts, groupOf } from './tags.js';
+import { embed, soundTags, createIndex, similarPresets, midiVector } from './similar.js';
+import { createScanner, decodeBytes, fromBuffer } from './soundscan.js';
+import { CONTEXT_EVENT, contextOf, contextRows, stepGroup } from './contextual.js';
 import { readZip, packOf } from './pack.js';
 import { knob } from './knob.js';
 import { toBase64, fromBase64 } from '../../../core/bundle.js';
@@ -53,13 +60,17 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   const packs = new Map(); // imported Packs: key → { key, name, files }
   let tagFilter = null; // the tag clicked in the tag bar: only items with it show
   let hot = null; // hot-swap: { lane, id, kind, inst, name } the device Enter loads into
+  let similar = null; // Show Similar: { id } the row the list is like
+  let ctx = null; // Contextual Browsing: contextual.js contextOf(target)
+  const picked = new Set(); // the tag filters picked (tags.js TAG_GROUPS)
+  let filtersShown = false;
   const markKey = (n) => n?.markKey || n?.id;
   const preview = createPreview({ engine, tempo: () => song.tempo(), position: () => actions.position(), playing: () => ui.playing });
 
   // ---- The panel ----
 
   root.innerHTML = `
-    <div class="br-top"><input class="br-search" type="search" placeholder="Search (Ctrl+F; #tag)" spellcheck="false" autocomplete="off" aria-label="Search the browser"><div class="br-hot" hidden></div><div class="br-tags"></div></div>
+    <div class="br-top"><div class="br-line"><input class="br-search" type="search" placeholder="Search (Ctrl+F; #tag)" spellcheck="false" autocomplete="off" aria-label="Search the browser"><button class="br-ftoggle" title="Tag filters: sound types, loops and one-shots, characters (Live 12's)">Filters</button></div><div class="br-hot" hidden></div><div class="br-mode" hidden></div><div class="br-filters" hidden></div><div class="br-tags"></div></div>
     <div class="br-body">
       <nav class="br-cats" aria-label="Categories"></nav>
       <div class="br-list" tabindex="0" role="tree" aria-label="Browser"><div class="br-spacer"></div></div>
@@ -73,6 +84,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   const $ = (s) => root.querySelector(s);
   const input = $('.br-search'), cats = $('.br-cats'), list = $('.br-list'), spacer = $('.br-spacer'), now = $('.br-now');
   const pvBtn = $('.br-pv'), syncBtn = $('.br-sync'), hotBar = $('.br-hot'), tagBar = $('.br-tags');
+  const modeBar = $('.br-mode'), filterBox = $('.br-filters'), filterBtn = $('.br-ftoggle');
   const packInput = h('input');
   Object.assign(packInput, { type: 'file', accept: '.zip,application/zip', hidden: true });
   packInput.onchange = async () => { const f = packInput.files[0]; packInput.value = ''; if (f) importPack(new Uint8Array(await f.arrayBuffer()), f.name); };
@@ -88,7 +100,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
 
   // ---- The tree ----
 
-  const add = (n) => { index = null; return tree.add(n); };
+  const add = (n) => { index = null; simIndex = null; return tree.add(n); };
   const note = (parent, id, name) => add({ id, name, kind: 'note', parent, unsearchable: true });
 
   function build() {
@@ -322,6 +334,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   // Hot-swap mode (a device's ⇄): the browser shows that device's presets, and Enter (or a
   // double-click) loads the selected one in its place, until Esc or ⇄ again.
   function hotSwap(target) {
+    ctx = null;
+    similar = null;
     if (hot && target && hot.lane === target.lane && hot.id === target.id && hot.kind === target.kind) { endHot(); return; }
     hot = target;
     if (!hot) { endHot(); return; }
@@ -336,7 +350,10 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   }
   function endHot() {
     hot = null;
+    const was = ctx;
+    ctx = null;
     hotBar.hidden = true;
+    if (was) refresh();
     window.dispatchEvent(new CustomEvent('ripple:hotswap', { detail: null }));
   }
 
@@ -347,13 +364,28 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     if (!t || !loadable(n)) return false;
     if (t.inst) {
       if ((n.kind === 'preset' && INSTRUMENTS.includes(n.preset.kind)) || n.kind === 'instrument' || (n.kind === 'plugin' && n.plugin.instrument)) return load(n, { type: 'track', lane: t.lane });
+      // A Sampler's context: a sample loads into it.
+      if (ctx && n.kind === 'sample') return load(n, { type: 'sampler', lane: t.lane });
       toast('Hot-Swap: pick an instrument or one of its presets');
       return false;
     }
-    const kind = n.kind === 'preset' ? n.preset.kind : n.kind === 'device' ? n.device : null;
+    // A plug-in goes into the track's plug-in slots (the device stays).
+    if (ctx && n.kind === 'plugin') return loadPlugin(n.plugin, t.lane);
+    const kind = n.kind === 'preset' ? n.preset.kind : n.kind === 'device' || (ctx && n.kind === 'midifx') ? n.device : null;
     if (!kind || INSTRUMENTS.includes(kind)) { toast('Hot-Swap: pick an audio effect or one of its presets'); return false; }
     const settings = n.kind === 'preset' ? structuredClone(n.preset.settings) : null;
     if (n.kind === 'preset') await presetSamples(n.preset);
+    // An empty slot (a mixer's): the device goes there, and is then the one Enter replaces.
+    if (!t.id) {
+      let made = null;
+      await change(`Add ${n.name}`, (w, r) => { made = L.insertDevice(w, r, t.lane, kind, { ...(t.index != null ? { index: t.index } : {}), settings: settings || undefined }); return made; });
+      if (!made?.id) { toast(`${n.name} can't go there`); return false; }
+      hot = { ...t, id: made.id, kind, name: n.name };
+      toast(`${n.name} added`);
+      window.dispatchEvent(new CustomEvent('ripple:hotswap', { detail: hot }));
+      renderMode();
+      return true;
+    }
     let id = t.id;
     const done = await change(`Hot-Swap ${n.name}`, (w, r) => {
       const owner = L.ownerOf(w, r, t.lane);
@@ -369,7 +401,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     });
     if (!done) { toast('That device is gone: Hot-Swap ended'); endHot(); return false; }
     hot = { ...t, id, kind, name: n.name };
-    hotBar.textContent = `Hot-Swap: ${hot.name} · Enter loads in its place · Esc ends`;
+    if (!ctx) hotBar.textContent = `Hot-Swap: ${hot.name} · Enter loads in its place · Esc ends`;
+    renderMode();
     toast(`${n.name} in place of ${t.name}`);
     window.dispatchEvent(new CustomEvent('ripple:hotswap', { detail: hot }));
     return true;
@@ -404,6 +437,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     }
     if (!bin.length) note('place-rec', 'rec-note', 'Recordings from Flowstate that aren\'t on the time scale');
     index = null;
+    if (shown) scanSounds();
     return true;
   }
 
@@ -804,6 +838,225 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     return rec;
   }
 
+
+  // ---- Sounds analysed: Show Similar and the tag filters ----
+
+  let simIndex = null; // { idx, ids: Map key → row id } over the sounds analysed (rebuilt when stale)
+  let soonTimer = null;
+  const refreshSoon = () => { if (!soonTimer) soonTimer = setTimeout(() => { soonTimer = null; refresh(); }, 150); };
+  const scanner = createScanner({
+    lib,
+    onUpdate: () => {
+      simIndex = null;
+      if (!shown) return;
+      if (similar || picked.size || filtersShown || query.includes('#')) refreshSoon();
+      else paint(true);
+    },
+  });
+
+  const isSound = (n) => n?.kind === 'sample' || (n?.kind === 'clip' && n.clip?.kind === 'audio');
+  const isMidiClip = (n) => n?.kind === 'clip' && n.clip?.kind === 'midi';
+  const similarable = (n) => isSound(n) || isMidiClip(n) || n?.kind === 'preset';
+  // A sound's key in the scanner: its row's (a song's clip with what it plays, so a clip that
+  // was trimmed or given other audio is analysed afresh).
+  function featKey(n) {
+    if (n.clip?.songClip) {
+      const x = L.slotFromClip(song.world, n.clip.songClip);
+      return x?.media ? `sc-${n.clip.songClip}@${x.media}:${x.offset.toFixed(3)}:${x.len.toFixed(3)}` : null;
+    }
+    return markKey(n);
+  }
+  // What stays where it is is kept in the library; dropped files and this song's in memory.
+  const keeps = (n) => !(n.id.startsWith('drop-') || n.id.startsWith('rec-') || n.clip?.songClip);
+  function readerOf(n) {
+    return async () => {
+      if (n.clip?.songClip) {
+        const x = L.slotFromClip(song.world, n.clip.songClip);
+        const a = x && (await song.media(x.media));
+        if (!a) throw new Error('not loaded');
+        return fromBuffer(a.buffer, x.offset, x.len);
+      }
+      if (n.src?.media) {
+        const a = await song.media(n.src.media);
+        if (!a) throw new Error('not loaded');
+        return fromBuffer(a.buffer);
+      }
+      if (n.kind === 'clip') return decodeBytes(fromBase64(n.clip.data));
+      return decodeBytes((await readSample(n)).bytes);
+    };
+  }
+  // Analyses a sound's row: `first`, ahead of the rest (resolves with its record).
+  function analyseNode(n, first = false) {
+    const key = featKey(n);
+    if (!key) return Promise.resolve(null);
+    if (first) return scanner.want(key, readerOf(n), { first: true, persist: keeps(n) });
+    scanner.add(key, readerOf(n), keeps(n));
+    return null;
+  }
+  // The loadable rows, one per item (a User Library copy is its item's row): every one, or
+  // those under `under`.
+  function items(under = null, test = loadable) {
+    const out = [], seen = new Set();
+    const list = under == null ? tree.nodes.values() : tree.all(under).map((r) => tree.get(r.id));
+    for (const n of list) {
+      if (!n || n.unsearchable || n.kind === 'note' || !test(n)) continue;
+      const k = markKey(n);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(n);
+    }
+    return out;
+  }
+  // Every sound in the browser, analysed in the background (soon after the browser opens).
+  let scanTimer = null;
+  function scanSounds(now = false) {
+    clearTimeout(scanTimer);
+    scanTimer = setTimeout(() => { for (const n of items(null, isSound)) analyseNode(n); }, now ? 0 : 1500);
+  }
+
+  // The tags the browser gives a row: a preset's character (presets.js), a sound's type and form
+  // (similar.js); and with the person's own, every tag it has.
+  const presetTagsOf = new WeakMap();
+  function autoTags(n) {
+    if (!n) return [];
+    if (n.kind === 'preset') {
+      if (!presetTagsOf.has(n.preset)) presetTagsOf.set(n.preset, presetCharacter(n.preset));
+      return presetTagsOf.get(n.preset);
+    }
+    if (isSound(n)) {
+      const k = featKey(n);
+      const r = k && scanner.get(k);
+      return r ? soundTags(r) : [];
+    }
+    return [];
+  }
+  const tagsOf = (n) => [...(marks.get(markKey(n))?.tags || []), ...autoTags(n)];
+
+  // Show Similar: the row, then the items most like it (a sound by its features, a preset by its
+  // settings and character, a MIDI clip by its notes).
+  async function showSimilar(id) {
+    if (!tree.get(id) && id?.startsWith('sc-')) fillSong();
+    const n = tree.get(id);
+    if (!similarable(n)) { toast('Show Similar works on samples, presets and clips'); return []; }
+    if (hot) endHot();
+    similar = { id, name: n.name };
+    if (query) { query = ''; input.value = ''; }
+    sel = 0;
+    setOpen(true);
+    refresh();
+    if (isSound(n)) {
+      scanSounds(true);
+      await analyseNode(n, true);
+      if (similar?.id !== id) return rows.map((r) => r.id);
+      refresh();
+    }
+    list.focus({ preventScroll: true });
+    return rows.map((r) => r.id);
+  }
+  function endSimilar() { similar = null; sel = 0; refresh(); }
+  function similarRows() {
+    const n = tree.get(similar.id);
+    if (!n) return [];
+    let near = [];
+    if (isSound(n)) {
+      const key = featKey(n);
+      if (!scanner.has(key)) return [{ id: n.id, depth: 0, hit: true }];
+      if (!simIndex) {
+        const entries = [], ids = new Map();
+        for (const x of items(null, isSound)) {
+          const k = featKey(x);
+          const r = k && scanner.get(k);
+          if (!r || r.silent || ids.has(k)) continue;
+          ids.set(k, x.id);
+          entries.push({ key: k, vec: embed(r) });
+        }
+        if (!ids.has(key)) { ids.set(key, n.id); entries.push({ key, vec: embed(scanner.get(key)) }); }
+        simIndex = { idx: createIndex(entries), ids };
+      }
+      near = simIndex.idx.nearest(key, 60).map((r) => simIndex.ids.get(r.key));
+    } else if (n.kind === 'preset') {
+      const all = items(null, (x) => x.kind === 'preset').map((x) => ({ key: x.id, kind: x.preset.kind, settings: x.preset.settings, tags: tagsOf(x) }));
+      const me = all.find((x) => x.key === n.id) || { key: n.id, kind: n.preset.kind, settings: n.preset.settings, tags: tagsOf(n) };
+      near = similarPresets(me, all, 60).map((r) => r.key);
+    } else {
+      const notesOf = (x) => (x.clip.songClip ? L.slotFromClip(song.world, x.clip.songClip) : x.clip) || { notes: [], loop: 4 };
+      const entries = items(null, isMidiClip).map((x) => { const c = notesOf(x); return { key: x.id, vec: midiVector(c.notes, c.loop) }; });
+      if (!entries.some((e) => e.key === n.id)) { const c = notesOf(n); entries.push({ key: n.id, vec: midiVector(c.notes, c.loop) }); }
+      near = createIndex(entries).nearest(n.id, 60).map((r) => r.key);
+    }
+    return [n.id, ...near].filter((x) => x && tree.get(x)).map((x) => ({ id: x, depth: 0, hit: true }));
+  }
+
+  // The tag filters: groups of tags (Type, Form, Character) under the search; each shows how
+  // many of the items in view it would leave.
+  function renderFilters(base) {
+    filterBtn.classList.toggle('on', filtersShown || picked.size > 0);
+    filterBtn.textContent = picked.size ? `Filters (${picked.size})` : 'Filters';
+    filterBox.hidden = !filtersShown || !!ctx || !!similar;
+    if (filterBox.hidden) return;
+    // The items in view before the filters: a search's, a collection's, or the category's.
+    const scope = (query || tagFilter || top.startsWith('col-') || picked.size ? base.map((r) => tree.get(r.id)) : items(top)).filter(Boolean);
+    const counts = filterCounts(scope.map(tagsOf), picked);
+    filterBox.replaceChildren();
+    for (const g of TAG_GROUPS) {
+      const line = h('div', 'br-fgroup');
+      line.append(h('span', 'br-fname', g.name));
+      for (const t of g.tags) {
+        const n = counts.get(t) || 0;
+        const b = h('button', `br-ftag${picked.has(t) ? ' on' : ''}${n || picked.has(t) ? '' : ' none'}`);
+        b.append(document.createTextNode(t), h('small', null, n ? String(n) : ''));
+        b.dataset.tag = t;
+        b.title = `${t}: ${n} item${n === 1 ? '' : 's'} here (any picked tag of a group; every group)`;
+        b.onclick = () => { if (picked.has(t)) picked.delete(t); else picked.add(t); sel = 0; scanSounds(true); refresh(); };
+        line.append(b);
+      }
+      filterBox.append(line);
+    }
+    if (picked.size) {
+      const c = h('button', 'br-ftag br-fclear', 'Clear');
+      c.onclick = () => { picked.clear(); sel = 0; refresh(); };
+      filterBox.append(c);
+    }
+  }
+  filterBtn.onclick = () => { filtersShown = !filtersShown; if (filtersShown) scanSounds(true); refresh(); };
+
+  // ---- Contextual Browsing (contextual.js) ----
+
+  // Opens the browser on what fits `target` (a device's title, a mixer slot): Enter loads the
+  // row there, in the device's place (as hot-swap does) or into the empty slot.
+  function contextual(target) {
+    if (!target) { endHot(); return []; }
+    similar = null;
+    ctx = contextOf(target);
+    const name = target.name || (target.kind ? KIND_NAMES[target.kind] || target.kind : 'Empty slot');
+    hot = { lane: target.lane, id: target.id ?? null, kind: target.kind ?? null, inst: !!target.inst, name, index: target.index ?? null };
+    hotBar.hidden = true;
+    if (query) { query = ''; input.value = ''; }
+    setOpen(true);
+    refresh();
+    // The row of what is there (the device, or its first preset) is picked.
+    const here = rows.findIndex((r) => r.rank === 0);
+    select(Math.max(0, here), false);
+    list.focus({ preventScroll: true });
+    window.dispatchEvent(new CustomEvent('ripple:hotswap', { detail: hot }));
+    return rows.map((r) => r.id);
+  }
+  window.addEventListener(CONTEXT_EVENT, (e) => contextual(e.detail));
+
+  // The bar over the list in Show Similar and Contextual Browsing.
+  function renderMode() {
+    if (ctx) {
+      const track = L.isReturnLane(hot?.lane) ? song.returns()[hot.lane - L.RETURN_LANE]?.name : hot?.lane === L.MASTER_LANE ? 'Master' : ui.tracks[hot?.lane]?.name;
+      modeBar.textContent = `${hot?.id || hot?.inst ? `In place of ${hot.name}` : 'Into the empty slot'}${track ? ` on ${track}` : ''} · ↑↓ pick · ←→ kind · Enter loads · Esc ends`;
+      modeBar.hidden = false;
+    } else if (similar) {
+      const n = tree.get(similar.id);
+      const left = isSound(n) && scanner.backlog ? ` · analysing ${scanner.backlog} more` : '';
+      modeBar.textContent = `≈ Similar to ${similar.name}${left} · Esc ends`;
+      modeBar.hidden = false;
+    } else modeBar.hidden = true;
+  }
+
   // ---- Showing it ----
 
   function setOpen(on = !shown) {
@@ -816,7 +1069,9 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       fillSong();
       fillPlugins();
       refresh();
+      scanSounds();
     } else {
+      similar = null;
       preview.stop();
       if (hot) endHot();
       closeMenu();
@@ -889,6 +1144,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   function runSearch() {
     const q = parseQuery(query);
     const tags = [...q.tags, ...(tagFilter ? [tagFilter] : [])];
+    // The person's own tags (the browser's own are the Filters panel's).
     const ok = (id) => matches(marks.get(markKey(tree.get(id))), { tags });
     if (!q.text) { rows = idsMarked().filter(ok).map((id) => ({ id, depth: 0, hit: true })); return; }
     if (!index) index = buildIndex(tree);
@@ -898,10 +1154,17 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   // Rebuilds the rows (and the categories) and paints the window of them in view.
   function refresh() {
     if (!shown) return;
-    if (query || tagFilter) runSearch();
+    if (ctx) rows = contextRows(tree.all().map((r) => tree.get(r.id)), ctx).map((r) => ({ ...r, depth: 0, hit: true }));
+    else if (similar) rows = similarRows();
+    else if (query || tagFilter) runSearch();
     else if (top.startsWith('col-')) rows = idsMarked().filter((id) => matches(marks.get(markKey(tree.get(id))), { color: Number(top.slice(4)) })).map((id) => ({ id, depth: 0, hit: true }));
+    else if (picked.size) rows = items(top).map((n) => ({ id: n.id, depth: 0, hit: true }));
     else rows = visibleRows(tree, top, open);
+    const before = rows;
+    if (picked.size && !ctx && !similar) rows = rows.filter((r) => passesFilters(tagsOf(tree.get(r.id)), picked));
     renderTags();
+    renderFilters(before);
+    renderMode();
     sel = Math.max(0, Math.min(sel, rows.length - 1));
     renderCats();
     spacer.style.height = `${rows.length * ROW_H}px`;
@@ -949,8 +1212,13 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       const m = marks.get(markKey(n));
       const dots = el.children[4];
       dots.replaceChildren(...(m?.colors || []).map((c) => { const i = h('i', 'br-dot'); i.style.setProperty('--dot', COLLECTIONS[c - 1].color); return i; }));
-      dots.title = m?.tags.length ? m.tags.map((t) => `#${t}`).join(' ') : '';
+      const auto = autoTags(n);
+      dots.title = [...(m?.tags || []).map((t) => `#${t}`), ...auto].join(' ');
       if (m?.tags.length) dots.append(h('small', 'br-tagged', `#${m.tags[0]}${m.tags.length > 1 ? ` +${m.tags.length - 1}` : ''}`));
+      // The sound's type (or a preset's), as the browser heard or read it.
+      const kind = auto.find((t) => groupOf(t) === 'type');
+      if (kind) dots.append(h('small', 'br-auto', kind));
+      if (r.rank === 0 && ctx) el.classList.add('ctx-here');
     }
     for (; k < pool.length; k++) { pool[k].hidden = true; delete pool[k].dataset.id; }
   }
@@ -1084,6 +1352,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       cols.append(b);
     }
     menu.append(cols);
+    if (similarable(n)) item('Show Similar (S)', () => showSimilar(n.id));
     item('Add Tag… (T)', () => startTag(n.id));
     for (const t of m?.tags || []) item(`Remove #${t}`, () => untagItem(n, t), 'sub');
     if (n.id === 'user' || n.folder) item('New Folder', async () => { const f = await newFolder('New Folder', n.folder?.key || null); show(`uf-${f.key}`); startRename(`uf-${f.key}`); });
@@ -1135,7 +1404,10 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     }
     const n = selected();
     if (e.key === 'Enter') { if (hot && loadable(n)) swapIn(n); else if (loadable(n)) load(n, defaultTarget(n)); else if (isFolder(n)) toggleFolder(n); return true; }
-    if (e.key === 'Escape') { if (hot) { endHot(); return true; } preview.stop(); showNow(); list.blur(); return true; }
+    if (e.key === 'Escape') { if (hot) { endHot(); return true; } if (similar) { endSimilar(); return true; } preview.stop(); showNow(); list.blur(); return true; }
+    // Contextual Browsing: ← → jump to the previous or next kind.
+    if (ctx && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { select(stepGroup(rows, sel, e.key === 'ArrowRight' ? 1 : -1)); return true; }
+    if (e.key.toLowerCase() === 's' && similarable(n)) { showSimilar(n.id); return true; }
     // Collections: 1 to 7 put the row in one (or take it out), 0 out of all; T tags it.
     if (/^[0-7]$/.test(e.key) && n && n.kind !== 'note' && n.kind !== 'cat') { collect(n, Number(e.key)); return true; }
     if (e.key.toLowerCase() === 't' && n && n.kind !== 'note') { startTag(n.id); return true; }
@@ -1265,6 +1537,17 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     endHot,
     get hot() { return hot; },
     swapIn: (id) => swapIn(tree.get(id)),
+    // Round three: Show Similar, the tag filters, Contextual Browsing.
+    showSimilar,
+    endSimilar,
+    get similar() { return similar; },
+    filter: (tags) => { picked.clear(); for (const t of tags || []) picked.add(normTag(t)); sel = 0; scanSounds(true); refresh(); return rows.map((r) => r.id); },
+    showFilters: (on = !filtersShown) => { filtersShown = on; refresh(); },
+    autoTags: (id) => autoTags(tree.get(id)),
+    analyse: (id) => analyseNode(tree.get(id), true),
+    scanner,
+    contextual,
+    get context() { return ctx; },
     select: (id) => show(id),
   };
 }

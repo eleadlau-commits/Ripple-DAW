@@ -318,6 +318,8 @@ fn lfo(shape: u32, p: f32, held: f32) -> f32 {
 #[derive(Debug, Clone, Copy)]
 struct Voice {
     note: u8,
+    /// The MPE channel it was played on, plus one (0: none); with `note`, which note it is.
+    ch: u8,
     velocity: f32,
     gate: bool,
     pedal: bool,
@@ -345,6 +347,7 @@ struct Voice {
 impl Voice {
     const IDLE: Voice = Voice {
         note: 0,
+        ch: 0,
         velocity: 0.0,
         gate: false,
         pedal: false,
@@ -406,6 +409,9 @@ pub struct Drift {
     gain: f32,
     voices: Box<[Voice]>,
     clock: u64,
+    /// The channel of the note being played or moved now (MPE, plus one; 0: none), set
+    /// around each call ([`crate::instrument::Instrument::set_channel`]).
+    pub(crate) ch: u8,
     controls: Controls,
     pressure: f32,
     lfo_phase: f32,
@@ -431,6 +437,7 @@ impl Drift {
             gain: 0.0,
             voices: vec![Voice::IDLE; voices.max(2)].into_boxed_slice(),
             clock: 0,
+            ch: 0,
             controls: Controls::default(),
             pressure: 0.0,
             lfo_phase: 0.0,
@@ -474,6 +481,7 @@ impl Drift {
             };
         }
         v.note = note;
+        v.ch = self.ch;
         v.target = note as f32;
         if !glide {
             v.pitch = note as f32;
@@ -499,6 +507,7 @@ impl Drift {
                 let v = &mut self.voices[0];
                 if v.gate {
                     v.note = note;
+                    v.ch = self.ch;
                     v.target = note as f32;
                     if self.s.glide_ms <= 0.0 {
                         v.pitch = note as f32;
@@ -517,7 +526,11 @@ impl Drift {
                     let i = pick_voice(
                         n,
                         |i| vs[i].active(),
-                        |i| vs[i].note == note && vs[i].pan.signum() == side * sp.signum(),
+                        |i| {
+                            vs[i].note == note
+                                && vs[i].ch == self.ch
+                                && vs[i].pan.signum() == side * sp.signum()
+                        },
                         |i| vs[i].gate,
                         |i| vs[i].amp.level,
                         |i| vs[i].age,
@@ -531,7 +544,7 @@ impl Drift {
                 let i = pick_voice(
                     n,
                     |i| vs[i].active(),
-                    |i| vs[i].note == note,
+                    |i| vs[i].note == note && vs[i].ch == self.ch,
                     |i| vs[i].gate,
                     |i| vs[i].amp.level,
                     |i| vs[i].age,
@@ -545,7 +558,7 @@ impl Drift {
     pub fn note_off(&mut self, note: u8) {
         let held = self.controls.sustain;
         for v in self.voices.iter_mut() {
-            if v.gate && v.note == note {
+            if v.gate && v.note == note && v.ch == self.ch {
                 if held {
                     v.pedal = true;
                 } else {
@@ -560,7 +573,7 @@ impl Drift {
             for v in self
                 .voices
                 .iter_mut()
-                .filter(|v| v.active() && v.note == number)
+                .filter(|v| v.active() && v.note == number && v.ch == self.ch)
             {
                 v.x.set(kind, value);
             }

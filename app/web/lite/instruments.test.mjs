@@ -33,7 +33,8 @@ function play(kind, pitches) {
 }
 
 // Those that play a sample of the song are silent without one.
-const SAMPLED = new Set(['sampler', 'drums', ...Object.values(L.INSTRUMENTS).filter((i) => i.media).map((i) => i.key)]);
+// Those that play only in the desktop app (a Pd patch) are silent here.
+const SAMPLED = new Set(['sampler', 'drums', ...Object.values(L.INSTRUMENTS).filter((i) => i.media || i.desktop).map((i) => i.key)]);
 
 test('every instrument\'s default chord peaks under full scale, one note near the synth\'s', () => {
   const synth = play('synth', [60]);

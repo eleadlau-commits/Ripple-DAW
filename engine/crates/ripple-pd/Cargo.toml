@@ -1,0 +1,12 @@
+[package]
+name = "ripple-pd"
+description = "Pure Data patches as Ripple devices: libpd (BSD-3, vendored) built as a multi-instance library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+links = "ripple_pd"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"

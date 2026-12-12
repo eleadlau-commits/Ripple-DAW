@@ -866,6 +866,8 @@ impl FilterCoefs {
 #[derive(Debug, Clone, Copy)]
 struct Voice {
     note: u8,
+    /// The MPE channel it was played on, plus one (0: none); with `note`, which note it is.
+    ch: u8,
     velocity: f32,
     gate: bool,
     pedal: bool,
@@ -892,6 +894,7 @@ struct Voice {
 impl Voice {
     const IDLE: Voice = Voice {
         note: 0,
+        ch: 0,
         velocity: 0.0,
         gate: false,
         pedal: false,
@@ -1029,6 +1032,9 @@ pub struct WavetableSynth {
     stereo: bool,
     voices: Box<[Voice]>,
     clock: u64,
+    /// The channel of the note being played or moved now (MPE, plus one; 0: none), set
+    /// around each call ([`crate::instrument::Instrument::set_channel`]).
+    pub(crate) ch: u8,
     controls: Controls,
     pressure: f32,
     lfos: Lfos,
@@ -1068,6 +1074,7 @@ impl WavetableSynth {
             stereo: false,
             voices: vec![Voice::IDLE; voices.max(1)].into_boxed_slice(),
             clock: 0,
+            ch: 0,
             controls: Controls::default(),
             pressure: 0.0,
             lfos: Lfos {
@@ -1155,7 +1162,7 @@ impl WavetableSynth {
         let i = self
             .voices
             .iter()
-            .position(|v| v.active() && v.note == note)
+            .position(|v| v.active() && v.note == note && v.ch == self.ch)
             .or_else(|| self.voices.iter().position(|v| !v.active()))
             .or_else(|| {
                 self.voices
@@ -1185,6 +1192,7 @@ impl WavetableSynth {
             }
         }
         v.note = note;
+        v.ch = self.ch;
         v.velocity = velocity.clamp(0.0, 1.0);
         v.gate = true;
         v.pedal = false;
@@ -1200,7 +1208,7 @@ impl WavetableSynth {
     pub fn note_off(&mut self, note: u8) {
         let held = self.controls.sustain;
         for v in self.voices.iter_mut() {
-            if v.gate && v.note == note {
+            if v.gate && v.note == note && v.ch == self.ch {
                 if held {
                     v.pedal = true;
                 } else {
@@ -1214,7 +1222,11 @@ impl WavetableSynth {
     /// source in the matrix).
     pub fn control(&mut self, kind: crate::EventKind, number: u8, value: f32) {
         if crate::mpe::per_note(kind) {
-            for v in self.voices.iter_mut().filter(|v| v.note == number) {
+            for v in self
+                .voices
+                .iter_mut()
+                .filter(|v| v.note == number && v.ch == self.ch)
+            {
                 v.x.set(kind, value);
             }
             return;
