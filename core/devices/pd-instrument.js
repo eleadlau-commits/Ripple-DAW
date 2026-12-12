@@ -16,7 +16,7 @@ const DEFAULT = factory('monoSynth');
 
 export const pdInstrumentOf = (x) => patchSettingsOf(x, DEFAULT.patch);
 // The engine's numbers: the patch's number, then each parameter's position.
-export const pdInstrumentFloats = (s) => [...hashFloats(s.patch?.text), ...PARAM_FIELDS.map((f) => num(s[f], 0))];
+export const pdInstrumentFloats = (s) => [...hashFloats(s.patch), ...PARAM_FIELDS.map((f) => num(s[f], 0))];
 
 export default registerInstrument({
   key: 'pdInstrument', name: 'Patch Instrument', short: 'Patch', code: 15, order: 30,
@@ -26,7 +26,7 @@ export default registerInstrument({
   device: {
     code: 109, layout: [...HASH_FIELDS, ...PARAM_FIELDS], params: PATCH_PARAMS, paramName: patchParamName,
     // The holder's numbers start with the patch's number, as the instrument's do.
-    floats: (d, ctx, v) => { v.splice(0, 4, ...hashFloats(pdInstrumentOf(d).patch?.text)); return v; },
+    floats: (d, ctx, v) => { v.splice(0, 4, ...hashFloats(pdInstrumentOf(d).patch)); return v; },
   },
   tags: 'instrument patch pure data pd max for live synth', presetId: 'fpp', presetTags: 'patch pure data preset',
   presets: [['Mono Synth', DEFAULT], ...libraryPresets('pdInstrument')],

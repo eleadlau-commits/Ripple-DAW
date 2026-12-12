@@ -52,6 +52,7 @@ fn main() {
     }
     b.file(root.join("csrc/ripple_pd.c"))
         .file(root.join("csrc/ripple_memory.c"))
+        .file(root.join("csrc/ripple_pd_edit.c"))
         .include(root.join("csrc"))
         .include(vendor.join("libpd_wrapper"))
         .include(&src)

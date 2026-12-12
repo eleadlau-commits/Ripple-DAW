@@ -29,6 +29,19 @@ impl Param {
     }
 }
 
+/// A patch's text and the abstractions it carries (`core/devices/pd-patch.js` patchSource):
+/// the patch's own text, then for each abstraction a NUL, its file's name (`foo.pd`), a NUL and
+/// its text. A patch with none is its text alone. (A Pd file never holds a NUL.)
+pub fn split(source: &str) -> (&str, Vec<(&str, &str)>) {
+    let mut parts = source.split('\0');
+    let main = parts.next().unwrap_or("");
+    let mut files = Vec::new();
+    while let (Some(name), Some(text)) = (parts.next(), parts.next()) {
+        files.push((name, text));
+    }
+    (main, files)
+}
+
 /// The number a patch is known by: FNV-1a (64 bits) of its text's bytes.
 pub fn hash(text: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -102,7 +115,7 @@ pub fn messages(text: &str) -> Vec<Vec<String>> {
 
 /// The patch's parameters, in the order their receivers first appear.
 pub fn params(text: &str) -> Vec<Param> {
-    let msgs = messages(text);
+    let msgs = messages(split(text).0);
     let num = |w: Option<&String>| {
         w.and_then(|s| s.parse::<f32>().ok())
             .filter(|x| x.is_finite())

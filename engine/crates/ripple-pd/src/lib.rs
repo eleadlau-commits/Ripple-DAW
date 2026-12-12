@@ -17,7 +17,10 @@
 //! Patches are single files: their audio comes in through `[adc~ 1 2]` and goes out through
 //! `[dac~ 1 2]`, their parameters are `[r param-NAME]` (see [`patch`]), MIDI comes in through
 //! `[notein]`, `[ctlin]`, `[bendin]`, `[touchin]` and `[polytouchin]` and goes out through their
-//! `*out` objects. They can't load abstractions or externals: a patch has no folder of its own.
+//! `*out` objects. A patch has no folder of its own, so it loads no externals; its abstractions
+//! travel with it ([`patch::split`]: the song carries them, and on the desktop the song's
+//! Patches folder is where Pd edits them), and Pd finds `[foo]` in the `foo.pd` its patch
+//! carries, before any folder (csrc/ripple_pd.c `carried_loader`).
 //!
 //! The desktop links libpd; the browser's engine reaches libpd built for `wasm32-wasi` as a
 //! second module (scripts/build-pd-wasm.sh, app/web/lite/pd-bridge.js), loaded when a song
@@ -205,7 +208,8 @@ impl std::fmt::Debug for Loaded {
     }
 }
 
-/// Where a patch is opened from: no folder (so it finds no abstractions or externals).
+/// Where a patch is opened from: no folder (so it finds no externals, and only the
+/// abstractions it carries).
 const NO_FOLDER: &str = "<no folder>";
 
 impl Loaded {
@@ -215,10 +219,14 @@ impl Loaded {
         Self::load_text(&text_of(hash)?)
     }
 
-    /// A patch from its text, loaded (allocates; control side only).
+    /// A patch from its text (and the abstractions it carries: [`patch::split`]), loaded
+    /// (allocates; control side only).
     pub fn load_text(text: &str) -> Option<Loaded> {
         let hash = patch::hash(text);
         let params = patch::params(text);
+        // The first use of an abstraction makes a class of it, which Pd shares between its
+        // instances: done while others tick, as the pool grows (src/pool.rs).
+        let carries = text.contains('\0');
         let mut g = pool::control();
         let inst = pool::take(&mut g)?;
         let name = CString::new("patch.pd").unwrap();
@@ -227,6 +235,9 @@ impl Loaded {
         // control lock.
         let (canvas, errors, syms) = unsafe {
             ffi::rpd_clear_log(inst);
+            if carries {
+                ffi::rpd_defer_frees(1);
+            }
             let canvas = ffi::rpd_open(
                 inst,
                 text.as_ptr() as *const c_char,
@@ -234,6 +245,10 @@ impl Loaded {
                 name.as_ptr(),
                 dir.as_ptr(),
             );
+            if carries {
+                ffi::rpd_defer_frees(0);
+                pool::settle();
+            }
             let mut log = vec![0u8; ffi::LOG];
             let n = ffi::rpd_log_take(inst, log.as_mut_ptr() as *mut c_char, log.len());
             let errors = String::from_utf8_lossy(&log[..n.min(log.len())]).into_owned();
@@ -606,3 +621,6 @@ pub fn probe(text: &str, ticks: usize) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod edit_tests;

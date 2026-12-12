@@ -283,14 +283,31 @@ Pd instance.
   through `[noteout]`, `[ctlout]`, `[bendout]`, .... Each `[r param-NAME]` is a parameter (at
   most 16, in the order they appear): `p1..p16` on the device, 0..1, automatable, mappable to
   macros and modulatable as any device's. A comment `param NAME MIN MAX [DEFAULT [UNIT]]` gives
-  its range (the default 0..1); the receiver gets MIN + position × (MAX − MIN). Abstractions
-  and externals are not loaded (one folder per project, no outside references); Pd's own
-  objects and the `extra` ones (`bob~`, `bonk~`, `fiddle~`, `sigmund~`, ...) are there.
+  its range (the default 0..1); the receiver gets MIN + position × (MAX − MIN). Externals are
+  not loaded (one folder per project, no outside references); Pd's own objects and the `extra`
+  ones (`bob~`, `bonk~`, `fiddle~`, `sigmund~`, ...) are there. **Abstractions** travel with the
+  patch (`patch.files: { 'name.pd': text }`): `[name args]` loads the `name.pd` its patch
+  carries, with its own `$0` and arguments. The engine is given the patch's text followed by
+  each file (NUL-separated, `patchSource`, `ripple_pd::patch::split`), and that is what its
+  number is the hash of, so editing an abstraction reloads the patch. A loader of Pd's
+  (`csrc/ripple_pd.c carried_loader`) answers an unknown object from the loading instance's own
+  files, before any folder. Load… takes several `.pd` files at once (the patch and what it
+  uses); the desktop app writes them beside the patch in `Patches/` and reads back any that the
+  patch uses from there.
 - **Where it lives.** The song carries every patch's text (`patch: { name, text }`); in the
   desktop app the project's `Patches/` folder mirrors them (on Save and Edit in Pd), and the
   card's **Edit in Pd** opens the file in whatever opens `.pd` files. When the window comes back
   to the front (or on **Reload**) edited patches are read back as one undo step, each parameter
   keeping its position by name (`app/web/lite/pd-card.js`).
+- **Editing in the app** (both builds). The card's **Patch** view draws the patch as boxes and
+  wires; **Edit patch** opens it over the page (`pd-view.js`): retype a box, set a number box,
+  add an object, message, number box or comment, wire an outlet to an inlet, move or delete,
+  and go into subpatches and carried abstractions. Each change is one undo step. The text is
+  read and written as Pd 0.56 does (`pd-patchtext.js`): numbers as `%g` of a 32-bit float, Pd's
+  escapes, wires in Pd's order, and a retyped box moved to the end of its canvas with its wires
+  made again, as Pd's editor does. `ripple-pd`'s `edit_tests.rs` makes the same edits with Pd's
+  own editor (`csrc/ripple_pd_edit.c`, native tests only) and checks the text is the same
+  (`app/web/lite/fixtures/pd-edits.json`).
 - **The engine.** The page names a patch by its FNV-1a hash in four 16-bit numbers
   (`patch0..patch3`); the desktop sends each patch's text first (`Msg::Pdpatch`). Loading and
   parsing happen on the control side (`chain::Memory`, `Command::SetInstrumentMemory`); the audio
