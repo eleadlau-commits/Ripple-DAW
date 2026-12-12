@@ -146,6 +146,7 @@ unsafe extern "C" fn factory_create(
             get_extension: Some(plugin_extension),
             on_main_thread: Some(plugin_main_thread),
         },
+        host,
         shared: Arc::new(Shared::new(lib.plugins[i])),
         dsp: UnsafeCell::new(None),
         changes: UnsafeCell::new(vec![Change::default(); CHANGES].into_boxed_slice()),
@@ -159,6 +160,7 @@ unsafe extern "C" fn factory_create(
 #[repr(C)]
 struct Plugin {
     raw: clap_plugin,
+    host: *const clap_host,
     shared: Arc<Shared>,
     dsp: UnsafeCell<Option<Box<Dsp>>>,
     changes: UnsafeCell<Box<[Change]>>,
@@ -511,7 +513,19 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, s: *const clap_istream) -
             return false;
         }
     }
-    this(p).shared.load(&bytes)
+    let me = this(p);
+    if !me.shared.load(&bytes) {
+        return false;
+    }
+    // The values changed: the host reads them again (main thread, as state loads are).
+    let host = &*me.host;
+    if let Some(get) = host.get_extension {
+        let ext = get(host, CLAP_EXT_PARAMS.as_ptr()) as *const clap_host_params;
+        if let Some(rescan) = ext.as_ref().and_then(|e| e.rescan) {
+            rescan(host, CLAP_PARAM_RESCAN_VALUES);
+        }
+    }
+    true
 }
 
 // Ports, latency, tail.

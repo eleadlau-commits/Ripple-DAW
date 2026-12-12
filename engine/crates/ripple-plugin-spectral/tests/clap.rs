@@ -75,8 +75,26 @@ static HOST: clap_host = clap_host {
     request_callback: Some(host_nothing),
 };
 
-unsafe extern "C" fn host_extension(_h: *const clap_host, _id: *const c_char) -> *const c_void {
-    null()
+/// How many times the plug-in asked the host to read its parameters' values again.
+static RESCANS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "C" fn host_rescan(_h: *const clap_host, flags: u32) {
+    assert_eq!(flags, CLAP_PARAM_RESCAN_VALUES);
+    RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+static HOST_PARAMS: clap_host_params = clap_host_params {
+    rescan: Some(host_rescan),
+    clear: None,
+    request_flush: None,
+};
+
+unsafe extern "C" fn host_extension(_h: *const clap_host, id: *const c_char) -> *const c_void {
+    if CStr::from_ptr(id) == CLAP_EXT_PARAMS {
+        &HOST_PARAMS as *const clap_host_params as *const c_void
+    } else {
+        null()
+    }
 }
 unsafe extern "C" fn host_nothing(_h: *const clap_host) {}
 
@@ -398,7 +416,12 @@ fn state_goes_and_comes_back_in_pieces() {
     let state = a.save(7);
     assert_eq!(a.save(1 << 20), state);
     let b = Plugin::new();
+    let rescans = RESCANS.load(std::sync::atomic::Ordering::Relaxed);
     assert!(b.load(&state, 3));
+    assert!(
+        RESCANS.load(std::sync::atomic::Ordering::Relaxed) > rescans,
+        "a loaded state asks the host to read the values again"
+    );
     for i in &infos {
         assert_eq!(b.value(i.id), a.value(i.id));
     }
