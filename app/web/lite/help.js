@@ -11,6 +11,10 @@ import { eachDoc } from './docs.js';
 import { keyLabel } from './keymap.js';
 import { PAGES, SHORTCUTS, parseBlocks, inline, resolveLink, search, shortcutsMarkdown, fileOfPage } from './manual.js';
 import { aboutOf, nameOf, desktopOnly, deviceMarkdown, referenceMarkdown, slug } from '../../../core/devices/about.js';
+import { createLessons, LESSONS } from './lessons.js';
+
+// The Lessons tab (lessons.js): short hands-on lessons on the templates.
+export const LESSONS_PAGE = 'lessons';
 
 const CSS = `
 .help { position: fixed; top: calc(var(--bar-h) + 6px); right: 8px; bottom: 8px; width: min(560px, calc(100vw - 16px)); z-index: 12; display: grid; grid-template-rows: auto 1fr; background: var(--panel); border: 1px solid #333949; border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); overflow: hidden; user-select: text; }
@@ -108,6 +112,7 @@ export function createHelp({ commands, params = () => [], context = () => ({}), 
   let open = false;
   let current = null; // { page, anchor, device? }
   let seq = 0;
+  const lessons = createLessons({ commands, before: () => hide() });
 
   async function textOf(id) {
     if (id === 'device-reference') return referenceMarkdown(params);
@@ -169,7 +174,7 @@ export function createHelp({ commands, params = () => [], context = () => ({}), 
   // ---- Pages ----
 
   function fillNav() {
-    const items = [...PAGES.map(([id, , name]) => [id, name]), [SHORTCUTS, 'Shortcuts']];
+    const items = [[LESSONS_PAGE, 'Lessons'], ...PAGES.map(([id, , name]) => [id, name]), [SHORTCUTS, 'Shortcuts']];
     nav.replaceChildren(...items.map(([id, name]) => {
       const li = h(doc, 'li');
       const b = h(doc, 'button', current?.page === id && !current.device ? 'on' : '', name);
@@ -183,6 +188,19 @@ export function createHelp({ commands, params = () => [], context = () => ({}), 
   // Shows a page of the manual (an id of PAGES, or SHORTCUTS), at a heading's anchor.
   async function go(id, anchor = '') {
     const my = ++seq;
+    if (id === LESSONS_PAGE) {
+      current = { page: id, anchor: '' };
+      page.dataset.page = id;
+      delete page.dataset.device;
+      const frag = draw('# Lessons\n\nShort lessons you do in the app, each on a template song. Every step waits for you to do it. **Show me** does it for you.', id);
+      const box = doc.createElement('div');
+      await lessons.list(box);
+      if (my !== seq) return;
+      page.replaceChildren(frag, box);
+      fillNav();
+      page.scrollTop = 0;
+      return;
+    }
     let md;
     try { md = await textOf(id); } catch (e) { md = `# Not found\n\nThis page could not be read (${e.message}).`; }
     if (my !== seq) return;
@@ -285,8 +303,12 @@ export function createHelp({ commands, params = () => [], context = () => ({}), 
     show(hovered && aboutOf(hovered) ? { device: hovered } : null);
   }
 
+  // The palette finds the lessons: the list, and each one by name.
+  commands.add({ id: 'lessons', name: 'Lessons: short hands-on lessons on the templates', run: () => show({ page: LESSONS_PAGE }) });
+  for (const l of LESSONS) commands.add({ id: `lesson-${l.id}`, name: `Lesson: ${l.id.replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase())}`, run: () => lessons.start(l.id) });
+
   return {
-    toggle, show, hide, go, device,
+    toggle, show, hide, go, device, lessons,
     get open() { return open; },
     get current() { return current; },
   };
