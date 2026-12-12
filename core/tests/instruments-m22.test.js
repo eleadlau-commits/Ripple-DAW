@@ -66,12 +66,16 @@ test('Meld\'s scale and chords on the page match the engine\'s', () => {
   }
 });
 
-test('the Drum Synth\'s 24 models, each with its knobs named, and its presets', () => {
+test('the Drum Synth\'s 42 models, each with its knobs named, and its presets', () => {
   const src = rust('kinds/drum_synth.rs');
   const count = Object.values(D.DRUM_MODELS).reduce((a, m) => a + m.length, 0);
-  assert.equal(count, 24);
-  // drum_synth.rs DrumKind::models: clap 2, perc 7, the rest 3.
-  assert.match(src, /DrumKind::Clap => 2,\s*DrumKind::Perc => 7,\s*_ => 3,/);
+  assert.equal(count, 42);
+  // drum_synth.rs DrumKind::models (M25: Live 13's nine sound types).
+  assert.match(src, /DrumKind::Kick \| DrumKind::Clap \| DrumKind::Cymbal => 4,\s*DrumKind::Snare \| DrumKind::HiHat \| DrumKind::Fx => 5,\s*DrumKind::Tom => 3,\s*DrumKind::Perc => 10,\s*DrumKind::Rim => 2,/);
+  const want = { kick: 4, clap: 4, cymbal: 4, snare: 5, hihat: 5, fx: 5, tom: 3, perc: 10, rim: 2 };
+  for (const [v, n] of Object.entries(want)) assert.equal(D.DRUM_MODELS[v].length, n, v);
+  // The engine's voices in the saved order (DrumKind::ALL).
+  assert.match(src, /DrumKind::Perc,\s*DrumKind::Rim,\s*DrumKind::Fx,\s*\];/);
   for (const [voice, models] of Object.entries(D.DRUM_MODELS)) {
     assert.equal(D.DRUM_KNOBS[voice].length, models.length, voice);
     assert.equal(D.drumSynthOf({ voice, model: 99 }).model, models.length - 1);
@@ -79,7 +83,7 @@ test('the Drum Synth\'s 24 models, each with its knobs named, and its presets', 
   // Old songs' models are kept.
   assert.equal(D.drumSynthOf({ voice: 'kick', model: 1 }).model, 1);
   assert.equal(D.drumSynthOf({ voice: 'perc', model: 0.4 }).model, 0);
-  assert.ok(D.FACTORY_DRUM_SYNTH.length >= 35);
+  assert.ok(D.FACTORY_DRUM_SYNTH.length >= 120);
   for (const [voice, models] of Object.entries(D.DRUM_MODELS)) {
     models.forEach((_, m) => assert.ok(D.FACTORY_DRUM_SYNTH.some(([, s]) => s.voice === voice && (s.model ?? 0) === m), `${voice} ${m} has a preset`));
   }

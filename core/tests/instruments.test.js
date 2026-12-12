@@ -28,7 +28,8 @@ test('every instrument is registered once, in picker order, with its engine code
 
 test('Looplet\'s settings: held to their ranges, in the engine\'s order', () => {
   const src = rust('kinds/looplet.rs');
-  const n = constOf(src, 'GLOBAL_FLOATS') + constOf(src, 'HEADS') * constOf(src, 'HEAD_FLOATS');
+  // M25: the tape motor (3) and each head's ping-pong after the heads.
+  const n = constOf(src, 'GLOBAL_FLOATS') + constOf(src, 'HEADS') * constOf(src, 'HEAD_FLOATS') + 3 + constOf(src, 'HEADS');
   const s = loopletOf({ root: 200, grain: 1, heads: [{ start: 2, length: 0, speed: 9, mode: 'bogus', pan: -3 }] });
   assert.equal(s.root, 127);
   assert.equal(s.grain, 10);
@@ -38,6 +39,12 @@ test('Looplet\'s settings: held to their ranges, in the engine\'s order', () => 
   assert.equal(loopletFloats(s).length, n);
   assert.equal(LOOPLET_LAYOUT.length, n);
   assert.equal(L.layoutIndex('looplet', 'heads.1.speed'), 8 + 9 + 3);
+  // The new numbers keep the old ones in place (songs' automation and the engine agree).
+  assert.equal(L.layoutIndex('looplet', 'spin'), 44);
+  assert.equal(L.layoutIndex('looplet', 'heads.3.pingpong'), 50);
+  const t = loopletOf({ spin: 9e9, stop: -1, turn: 120, heads: [{}, {}, { pingpong: 1 }] });
+  assert.deepEqual([t.spin, t.stop, t.turn, t.heads[2].pingpong, t.heads[0].pingpong], [5000, 0, 120, true, false]);
+  assert.deepEqual(loopletFloats(t).slice(44), [5000, 0, 120, 0, 0, 1, 0]);
   // The picture's loops: one past the end is two pieces.
   const r = loopletRegions(loopletOf({ heads: [{ start: 0.9, length: 0.3 }] })).filter((x) => x.head === 0);
   assert.equal(r.length, 2);
