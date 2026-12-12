@@ -178,6 +178,7 @@ mod tests {
             keys: [None; crate::chain::SIDECHAINS],
             lookahead: false,
             cpu: None,
+            io: crate::external::Io::NONE,
         };
         // Without its patch yet: through, 64 frames late.
         let (mut l, mut r) = (vec![0.5; 256], vec![0.5; 256]);

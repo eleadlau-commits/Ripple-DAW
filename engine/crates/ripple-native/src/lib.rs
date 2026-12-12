@@ -12,6 +12,7 @@ pub mod audio;
 pub mod clock;
 pub mod devices;
 pub mod export;
+pub mod external;
 pub mod files;
 pub mod link;
 pub mod midi;
@@ -2695,6 +2696,8 @@ impl Backend {
             "crashed": crashed,
             // What ARA plug-ins told so far: their edits (the song changed) and analyses.
             "ara": { "edits": self.ara_updates.edits, "analysed": self.ara_updates.analysed },
+            // The External devices' meters and pings, and the interface's channels.
+            "external": external::status(),
         })
     }
 }

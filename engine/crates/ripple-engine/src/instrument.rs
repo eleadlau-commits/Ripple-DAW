@@ -41,6 +41,18 @@ pub trait Instrument: Send {
     fn set_channel(&mut self, _ch: u8) -> bool {
         false
     }
+    /// A block starts at this place on the audio interface's clock ([`crate::external`]):
+    /// called before the block's first stretch, for an instrument that plays through the
+    /// interface (the External Instrument).
+    fn block(&mut self, _io: crate::external::Io) {}
+    /// Frames it makes its sound late (for delay compensation).
+    fn latency(&self) -> usize {
+        0
+    }
+    /// It hears the interface's inputs, so its track must run inside the callback.
+    fn live_only(&self) -> bool {
+        false
+    }
     /// Whether it still sounds.
     fn active(&self) -> bool;
     /// Adds its sound for one stretch of a block; whether it made any.
@@ -425,6 +437,33 @@ impl Builtin {
     /// The registered instrument [`Kind::Unit`] `i` plays, once made.
     fn unit(&mut self, i: u8) -> Option<&mut (dyn Instrument + 'static)> {
         self.units.get_mut(i as usize)?.as_deref_mut()
+    }
+
+    /// A block starts at this place on the interface's clock ([`Instrument::block`]).
+    pub fn block(&mut self, io: crate::external::Io) {
+        if let Kind::Unit(i) = self.kind {
+            if let Some(u) = self.unit(i) {
+                u.block(io);
+            }
+        }
+    }
+
+    /// The registered instrument it plays, if any.
+    fn unit_ref(&self) -> Option<&(dyn Instrument + 'static)> {
+        match self.kind {
+            Kind::Unit(i) => self.units.get(i as usize)?.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Frames its instrument makes the sound late ([`Instrument::latency`]).
+    pub fn latency(&self) -> usize {
+        self.unit_ref().map_or(0, |u| u.latency())
+    }
+
+    /// Whether its instrument must run inside the callback ([`Instrument::live_only`]).
+    pub fn live_only(&self) -> bool {
+        self.unit_ref().is_some_and(|u| u.live_only())
     }
 
     /// Plays `kind` from now on; what the one it leaves held is let go of.
