@@ -38,7 +38,13 @@ sandbox). `crates/ripple-testara` is the small ARA plug-in the tests host on Lin
 
 The desktop app spreads the mix over every core but one: tracks that don't hear each other render
 side by side on a pool of audio workers (made at start; they wait without locks), then are summed
-in the same order as on one core, so the mix is bit-for-bit the same (`tests/multicore.rs`). The
+in the same order as on one core, so the mix is bit-for-bit the same (`tests/multicore.rs`). While
+the song plays, the tracks nothing live reaches (not armed or monitoring, not keyed, not hearing
+another track, no sandboxed plug-in) are rendered **a block ahead**, between callbacks (Live's
+anticipative processing, `src/ahead.rs`): the callback then only sums them beside the live tracks.
+A track you touch (a fader, a device, an arm, a note) is live from the next block, for a second.
+A heavy rack (Instrument, Drum, Audio Effect, Multiband or Mid-Side) runs its chains side by side
+on the same workers (`src/parchains.rs`), still summed in chain order. The
 browser's AudioWorklet stays on one thread. **Plug-in sandboxes** (palette: *Run plug-ins in
 sandboxes*) run each plug-in in a process of its own: one that crashes goes silent with a
 **crashed: reload** button on its slot, and the song plays on; reload brings it back with its last

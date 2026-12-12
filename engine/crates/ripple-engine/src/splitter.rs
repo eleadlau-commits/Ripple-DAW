@@ -240,6 +240,17 @@ impl Splitter {
         (&mut b.l[..n], &mut b.r[..n])
     }
 
+    /// Every branch's audio at once (see [`Splitter::branch`]), so the bands' chains can run
+    /// side by side.
+    pub fn branches_mut(&mut self) -> [(&mut [f32], &mut [f32]); MAX_BANDS] {
+        let n = self.frames;
+        let mut it = self.branches.iter_mut();
+        std::array::from_fn(|_| {
+            let b = it.next().expect("MAX_BANDS branches");
+            (&mut b.l[..n], &mut b.r[..n])
+        })
+    }
+
     /// Splits `l`/`r` (at most the `max_frames` it was made with) into the branches.
     pub fn split(&mut self, l: &[f32], r: &[f32]) {
         let n = l.len().min(r.len()).min(self.branches[0].l.len());

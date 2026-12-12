@@ -411,6 +411,11 @@ impl Plugin for Sandboxed {
             && self.shared.head().sounding.load(Ordering::Relaxed) != 0
     }
 
+    fn live_only(&self) -> bool {
+        // Its waits are timed against the audio callback (`begin_callback`).
+        true
+    }
+
     fn latency(&self) -> u32 {
         self.shared.head().latency.load(Ordering::Relaxed)
     }

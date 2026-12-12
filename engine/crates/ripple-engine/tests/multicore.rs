@@ -609,3 +609,416 @@ fn workers_make_the_same_mix_bit_for_bit() {
         );
     }
 }
+
+/// The song at one callback length (as an audio interface calls), with a loop, with or without
+/// anticipative processing; every frame of the output and the stems, and how many tracks were
+/// rendered ahead.
+fn play_steady(workers: usize, ahead: bool, block: usize) -> (Vec<f32>, Vec<f32>, u64) {
+    let (mut e, mut ctl) = engine(workers, 256);
+    e.set_anticipative(ahead);
+    for cmd in song(&ctl) {
+        assert!(ctl.send(cmd).is_ok());
+    }
+    // Half the keyed tracks lose their key (a keyed track runs live): they go ahead.
+    for t in (4..30)
+        .filter(|t| t % 4 != 1 && t % 2 == 0)
+        .chain([5, 11, 17])
+    {
+        let cmd = Command::SetSidechainSource {
+            track: t,
+            key: 0,
+            index: 0,
+            source: None,
+            tap: Tap::PostMixer,
+        };
+        assert!(ctl.send(cmd).is_ok());
+    }
+    // A loop whose end falls inside a callback (that callback runs live) and on one.
+    assert!(ctl
+        .send(Command::SetLoop(Some((
+            3_000,
+            3_000 + 97 * block as u64 + 41
+        ))))
+        .is_ok());
+    let input: Vec<f32> = (0..2 * block)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.3)
+        .collect();
+    let (mut out, mut stems) = (Vec::new(), Vec::new());
+    let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
+    // Past the second the setup's commands keep their tracks live, then 300 blocks more.
+    for _ in 0..ripple_engine::ahead::HOLD as usize / block + 300 {
+        let inp = Input {
+            data: &input,
+            channels: 2,
+            frames: block,
+        };
+        e.process_with_input(inp, &mut l, &mut r);
+        out.extend_from_slice(&l);
+        out.extend_from_slice(&r);
+        if let Some(t) = e.taps() {
+            for k in 0..t.len() {
+                stems.extend_from_slice(t.channel(k, 0));
+                stems.extend_from_slice(t.channel(k, 1));
+            }
+        }
+    }
+    let s = e.ahead_stats();
+    assert_eq!(s.missed, 0, "every block came as predicted");
+    (out, stems, s.tracks)
+}
+
+#[test]
+fn tracks_rendered_ahead_make_the_same_mix_bit_for_bit() {
+    for block in [128, 64] {
+        let (one, one_stems, none) = play_steady(0, false, block);
+        assert_eq!(none, 0);
+        assert!(one.iter().any(|&x| x.abs() > 0.01), "the song sounds");
+        for workers in [1, 3] {
+            let (many, many_stems, ahead) = play_steady(workers, true, block);
+            assert!(
+                ahead > 10 * 300,
+                "{workers} workers: tracks went ahead ({ahead})"
+            );
+            let first = one
+                .iter()
+                .zip(&many)
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(
+                first, None,
+                "{workers} workers, {block} frames: differs at sample {first:?}"
+            );
+            assert!(
+                one_stems
+                    .iter()
+                    .zip(&many_stems)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{workers} workers: the stems differ"
+            );
+        }
+    }
+}
+
+/// A clip of noise on every track, every fader down, the song rolling at 128 frames, every
+/// track ahead.
+fn lone_track(ahead: bool) -> (Engine, ripple_engine::Controller) {
+    let (mut e, mut ctl) = engine(3, 128);
+    e.set_anticipative(ahead);
+    for t in 0..TRACKS {
+        ctl.send(Command::SetTrackGain {
+            track: t,
+            gain: 0.0,
+        })
+        .unwrap();
+    }
+    // Every track has the clip; only track 0 is heard.
+    let sample = noise(7, 48_000 * 20, 0.5);
+    for t in 0..TRACKS {
+        ctl.send(Command::AddClip {
+            track: t,
+            clip: Clip::whole(1, 0, sample.clone()),
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+    // Past the HOLD of the setup's commands, so the track is ahead.
+    for _ in 0..(ripple_engine::ahead::HOLD as usize / 128 + 4) {
+        e.process(&mut l, &mut r);
+    }
+    (e, ctl)
+}
+
+#[test]
+fn a_touch_or_an_arm_is_heard_in_the_next_block() {
+    let (mut e, mut ctl) = lone_track(true);
+    let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+    let before = e.ahead_stats().tracks;
+    e.process(&mut l, &mut r);
+    assert!(e.ahead_stats().tracks > before, "the tracks are ahead");
+    // Track 0 comes up: the block already rendered plays as it was, the next has it.
+    let (mut same, _cs) = lone_track(true);
+    let (mut l2, mut r2) = (vec![0.0; 128], vec![0.0; 128]);
+    same.process(&mut l2, &mut r2);
+    ctl.send(Command::SetTrackGain {
+        track: 0,
+        gain: 1.0,
+    })
+    .unwrap();
+    e.process(&mut l, &mut r);
+    same.process(&mut l2, &mut r2);
+    assert!(l.iter().all(|&x| x == 0.0) && l2.iter().all(|&x| x == 0.0));
+    e.process(&mut l, &mut r);
+    let mid = l[64].abs() + l[127].abs();
+    assert!(mid > 0.0, "the gain is heard in the next block");
+    // It was touched: it stays live (not rendered ahead) for a while.
+    let n = e.ahead_stats().tracks;
+    e.process(&mut l, &mut r);
+    assert_eq!(e.ahead_stats().tracks - n, (TRACKS - 1) as u64);
+    // An arm with monitoring (a live input) takes a track out of the ahead set at once.
+    let (mut e, mut ctl) = lone_track(true);
+    ctl.send(Command::SetTrackMonitor {
+        track: 5,
+        monitor: Monitor::In,
+    })
+    .unwrap();
+    ctl.send(Command::SetTrackInput {
+        track: 5,
+        input: Some(TrackInput {
+            channel: 0,
+            stereo: true,
+        }),
+    })
+    .unwrap();
+    e.process(&mut l, &mut r);
+    let n = e.ahead_stats().tracks;
+    e.process(&mut l, &mut r);
+    assert_eq!(e.ahead_stats().tracks - n, (TRACKS - 1) as u64);
+    // The same engine without ahead and with: the same output while nothing changes.
+    let (mut a, _ca) = lone_track(false);
+    let (mut b, _cb) = lone_track(true);
+    let (mut l2, mut r2) = (vec![0.0; 128], vec![0.0; 128]);
+    for _ in 0..50 {
+        a.process(&mut l, &mut r);
+        b.process(&mut l2, &mut r2);
+        assert!(l.iter().zip(&l2).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+}
+
+#[test]
+fn a_seek_while_tracks_are_ahead_waits_a_block_and_runs_live() {
+    let (mut e, mut ctl) = lone_track(true);
+    let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+    let at = e.position();
+    ctl.send(Command::Seek(10_000)).unwrap();
+    e.process(&mut l, &mut r);
+    // The block rendered ahead played on from where it was.
+    assert_eq!(e.position(), at + 128);
+    let n = e.ahead_stats();
+    e.process(&mut l, &mut r);
+    assert_eq!(e.position(), 10_000 + 128);
+    assert_eq!(e.ahead_stats().blocks, n.blocks, "that block ran live");
+    assert_eq!(e.ahead_stats().missed, 0);
+}
+
+/// Heavy racks on a few tracks: an Audio Effect Rack of six chains, a Multiband Rack of four
+/// bands and a Mid-Side Rack, each chain with six EQs (heavy enough unoptimised; the bench's
+/// rows time it in release). Each rack's 32 macros move its chains' EQs on curves (macro 1
+/// modulating macro 32), and the macros move while it plays.
+fn heavy_racks(workers: usize, ahead: bool) -> Vec<f32> {
+    use ripple_engine::chain::{
+        rack_defaults, DeviceParams, MacroMap, RackLayout, FLOATS, MACROS, RACK, SPLIT_AT,
+    };
+    let mut racks = Vec::new();
+    let (mut e, mut ctl) = engine(workers, 128);
+    e.set_anticipative(ahead);
+    let eq = [1.0, 40.0, 120.0, 2.0, 1000.0, -3.0, 0.9, 8000.0, 1.5];
+    let splits: [[f32; 5]; 3] = [
+        [0.0; 5],
+        [1.0, 4.0, 200.0, 1000.0, 5000.0],
+        [2.0, 0.0, 0.0, 0.0, 0.0],
+    ];
+    for (t, split) in splits.iter().enumerate() {
+        let chains = [6usize, 4, 2][t];
+        ctl.send(Command::AddClip {
+            track: t,
+            clip: Clip::whole(1, 0, noise(t as u32 * 31 + 3, 48_000 * 10, 0.3)),
+        })
+        .unwrap();
+        let mut rack = [0.0f32; FLOATS];
+        rack_defaults(&mut rack);
+        rack[SPLIT_AT..SPLIT_AT + 5].copy_from_slice(split);
+        let device = ctl.device(RACK, true, &rack);
+        ctl.send(Command::SetDevice {
+            track: t,
+            slot: 0,
+            device,
+        })
+        .unwrap();
+        let mut layout = RackLayout {
+            count: chains as u8,
+            ..Default::default()
+        };
+        for (c, chain) in layout.chains.iter_mut().enumerate().take(chains) {
+            let mut order = [0u16; 6];
+            for (k, o) in order.iter_mut().enumerate() {
+                let mut eq = eq;
+                eq[4] = 300.0 * (1 + c + k) as f32;
+                let slot = 1 + 6 * c + k;
+                let device = ctl.device(1, true, &eq);
+                ctl.send(Command::SetDevice {
+                    track: t,
+                    slot,
+                    device,
+                })
+                .unwrap();
+                *o = slot as u16;
+            }
+            *chain = Order::new(&order);
+        }
+        // Macro 32 sets the first chain's first EQ's gain on a power curve, macro 1 adds to
+        // macro 32, macro 2 sweeps the second chain's last EQ on an S-curve (log).
+        layout.map_count = 3;
+        layout.maps[0] = MacroMap {
+            macro_index: MACROS as u8 - 1,
+            target: 1,
+            param: 5,
+            min: -9.0,
+            max: 9.0,
+            curve: 1.0 / 3.0,
+            ..Default::default()
+        };
+        layout.maps[1] = MacroMap {
+            macro_index: 0,
+            target: 0,
+            param: MACROS as u32 - 1,
+            min: 0.0,
+            max: 0.5,
+            ..Default::default()
+        };
+        layout.maps[2] = MacroMap {
+            macro_index: 1,
+            target: 12,
+            param: 4,
+            min: 200.0,
+            max: 6000.0,
+            log: true,
+            curve: 0.4,
+            s_curve: true,
+        };
+        racks.push(rack);
+        ctl.send(Command::SetRackLayout {
+            track: t,
+            slot: 0,
+            layout: Box::new(layout),
+        })
+        .unwrap();
+        ctl.send(Command::SetDeviceOrder {
+            track: t,
+            order: Order::new(&[0]),
+        })
+        .unwrap();
+        let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+        e.process(&mut l, &mut r);
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut out = Vec::new();
+    let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+    for block in 0..ripple_engine::ahead::HOLD as usize / 128 + 100 {
+        if block % 50 == 25 {
+            for (t, rack) in racks.iter_mut().enumerate() {
+                let x = (block / 50 + t) as f32;
+                rack[0] = (x * 0.37).fract();
+                rack[1] = (x * 0.61).fract();
+                rack[MACROS - 1] = (x * 0.23).fract();
+                ctl.send(Command::SetDeviceParams {
+                    track: t,
+                    slot: 0,
+                    params: Box::new(DeviceParams::new(true, rack)),
+                })
+                .unwrap();
+            }
+        }
+        e.process(&mut l, &mut r);
+        out.extend_from_slice(&l);
+        out.extend_from_slice(&r);
+        ctl.collect();
+    }
+    out
+}
+
+#[test]
+fn heavy_racks_run_their_chains_side_by_side_bit_for_bit() {
+    let one = heavy_racks(0, false);
+    assert!(one.iter().any(|&x| x.abs() > 0.01), "the racks sound");
+    let before = ripple_engine::parchains::spread();
+    for (workers, ahead) in [(3, false), (3, true)] {
+        let many = heavy_racks(workers, ahead);
+        let first = one
+            .iter()
+            .zip(&many)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(first, None, "{workers} workers, ahead {ahead}: differs");
+    }
+    assert!(
+        ripple_engine::parchains::spread() > before,
+        "some racks ran their chains on more than one thread"
+    );
+}
+
+/// Track 39: a Round Robin Instrument Rack of six chains (synths, wavetables and FM synths
+/// taking turns), each with an EQ, playing overlapping chords: each note-on's chain is picked
+/// before the chains run, so the picks hold however the chains are spread over threads.
+fn round_robin_rack(ctl: &ripple_engine::Controller, c: &mut Vec<Command>) {
+    let mut l = ChainLayout {
+        count: 6,
+        round_robin: true,
+        ..Default::default()
+    };
+    for (i, spec) in l.chains.iter_mut().take(6).enumerate() {
+        spec.pan = i as f32 * 0.4 - 1.0;
+        spec.volume = 0.7;
+        spec.order = Order::new(&[1 + i as u16]);
+    }
+    // Chain 6 takes only the low notes (Round Robin passes it over for the others).
+    l.chains[5].key = Zone::new(0.0, 55.0, 0.0, 0.0);
+    let notes = (0..120)
+        .map(|i| Note {
+            start: (i / 3) * 3_100 + (i % 3) * 7,
+            len: 1_500 + (i % 5) * 1_100,
+            pitch: 48 + ((i * 7) % 24) as u8,
+            velocity: 0.5 + (i % 4) as f32 * 0.1,
+        })
+        .collect();
+    rack(ctl, c, 39, INSTRUMENT_RACK, l, notes);
+    for i in 0..6 {
+        let track = chain_lane(39, i);
+        c.push(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        });
+        let kind = [Kind::Synth, Kind::Wavetable, Kind::Fm][i % 3];
+        c.push(Command::SetInstrumentKind { track, kind });
+    }
+}
+
+/// The song's Instrument Rack and Drum Rack alone (tracks 40 and 41), and a Round Robin
+/// Instrument Rack (track 39), played steadily.
+fn instrument_racks(workers: usize, ahead: bool) -> Vec<f32> {
+    let (mut e, mut ctl) = engine(workers, 128);
+    e.set_anticipative(ahead);
+    let mut c = Vec::new();
+    racks(&ctl, &mut c, 48_000 * 3);
+    round_robin_rack(&ctl, &mut c);
+    for cmd in c {
+        assert!(ctl.send(cmd).is_ok());
+    }
+    ctl.send(Command::Play).unwrap();
+    let mut out = Vec::new();
+    let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+    for _ in 0..ripple_engine::ahead::HOLD as usize / 128 + 200 {
+        e.process(&mut l, &mut r);
+        out.extend_from_slice(&l);
+        out.extend_from_slice(&r);
+        ctl.collect();
+    }
+    out
+}
+
+#[test]
+fn instrument_and_drum_rack_chains_side_by_side_bit_for_bit() {
+    let one = instrument_racks(0, false);
+    assert!(one.iter().any(|&x| x.abs() > 0.01), "the racks sound");
+    let before = ripple_engine::parchains::waves();
+    for (workers, ahead) in [(3, false), (3, true)] {
+        let many = instrument_racks(workers, ahead);
+        let first = one
+            .iter()
+            .zip(&many)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(first, None, "{workers} workers, ahead {ahead}: differs");
+    }
+    assert!(
+        ripple_engine::parchains::waves() > before,
+        "the racks' chains ran on more than one thread"
+    );
+}

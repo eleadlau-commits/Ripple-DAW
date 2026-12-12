@@ -425,6 +425,11 @@ impl Instance {
         self.on
     }
 
+    /// Whether it runs chains of its own over the slots around it (a rack, not a modulator).
+    pub fn holds_chains(&self) -> bool {
+        (self.rack.is_some() && !self.modulator) || self.chains.is_some()
+    }
+
     /// The settings as given to it now (with automation and macros).
     pub fn values(&self) -> &[f32] {
         &self.eff
@@ -607,7 +612,6 @@ pub fn chains_heard(v: &[f32], count: usize) -> u8 {
 pub struct RackState {
     layout: Box<RackLayout>,
     input: [Vec<f32>; 2],
-    work: [Vec<f32>; 2],
     sum: [Vec<f32>; 2],
     /// Each chain's gains at the end of the last block.
     current: [[f32; 2]; RACK_CHAINS],
@@ -617,15 +621,22 @@ pub struct RackState {
     /// last block (one that starts again starts clean, at its crossovers).
     split: crate::splitter::Splitter,
     splitting: bool,
+    /// Each chain's own buffer and the chains' time, to run them side by side when heavy
+    /// ([`crate::parchains`]).
+    chain_bufs: Box<[[Vec<f32>; 2]]>,
+    cost: crate::parchains::Cost,
 }
 
 impl RackState {
     fn new(max_block: usize) -> Self {
         let buf = || [vec![0.0; max_block], vec![0.0; max_block]];
         Self {
+            chain_bufs: (0..if max_block == 0 { 0 } else { RACK_CHAINS })
+                .map(|_| buf())
+                .collect(),
+            cost: crate::parchains::Cost::default(),
             layout: Box::default(),
             input: buf(),
-            work: buf(),
             sum: buf(),
             current: [[0.0; 2]; RACK_CHAINS],
             pdc: crate::racks::Pdc::new(max_block),
@@ -1441,13 +1452,17 @@ fn run_rack(
         rack.split.split(&il[..n], &ir[..n]);
     }
     rack.splitting = split.is_some();
-    let [sl, sr] = &mut rack.sum;
-    sl[..n].fill(0.0);
-    sr[..n].fill(0.0);
-    for (c, chain) in layout.chains().iter().enumerate() {
-        if split.is_some() && c >= branches {
-            break; // a split feeds only as many chains as it has bands
-        }
+    // Each chain's gains, and the chains that run this block (a split feeds only as many
+    // chains as it has bands).
+    let chains = if split.is_some() {
+        count.min(branches)
+    } else {
+        count
+    };
+    let mut gains = [([0.0f32; 2], [0.0f32; 2]); RACK_CHAINS];
+    let mut runs = [0usize; RACK_CHAINS];
+    let mut running = 0;
+    for c in 0..chains {
         let target = if heard & (1 << c) != 0 {
             if split.is_some() {
                 crate::splitter::band_gains(v[MACROS + 4 * c], v[MACROS + 4 * c + 1])
@@ -1462,44 +1477,102 @@ fn run_rack(
         if from == [0.0, 0.0] && target == [0.0, 0.0] {
             continue;
         }
-        let (wl, wr) = if split.is_some() {
-            rack.split.branch(c)
-        } else {
-            let [wl, wr] = &mut rack.work;
-            wl[..n].copy_from_slice(&il[..n]);
-            wr[..n].copy_from_slice(&ir[..n]);
-            (&mut wl[..n], &mut wr[..n])
-        };
-        run_list(
-            pool,
-            inserts,
-            transport,
-            chain.entries(),
-            wl,
-            wr,
-            ctx,
-            depth + 1,
-        );
-        if mid_side {
-            crate::splitter::fold_mid_side(wl, wr, c == 1);
+        gains[c] = (from, target);
+        runs[running] = c;
+        running += 1;
+    }
+    // Each chain's buffer: its band, or a copy of the input.
+    let RackState {
+        split: splitter,
+        chain_bufs,
+        sum,
+        pdc,
+        cost,
+        ..
+    } = rack;
+    let mut bufs: [Option<(&mut [f32], &mut [f32])>; RACK_CHAINS] = Default::default();
+    if split.is_some() {
+        for (c, b) in splitter.branches_mut().into_iter().enumerate() {
+            bufs[c] = Some(b);
         }
-        match rack.pdc.bus(most - lat[c], n) {
+    } else {
+        for (c, [wl, wr]) in chain_bufs.iter_mut().enumerate().take(chains) {
+            if gains[c] != ([0.0; 2], [0.0; 2]) {
+                wl[..n].copy_from_slice(&il[..n]);
+                wr[..n].copy_from_slice(&ir[..n]);
+            }
+            bufs[c] = Some((&mut wl[..n], &mut wr[..n]));
+        }
+    }
+    // The chains, side by side when heavy and apart (crate::parchains).
+    let parallel = running > 1
+        && cost.heavy()
+        && crate::parchains::apart(
+            pool,
+            runs[..running].iter().map(|&c| layout.chains[c].entries()),
+        );
+    {
+        let pool_at = crate::parchains::Shared(pool as *mut [Option<Box<Instance>>]);
+        let inserts_at = crate::parchains::Shared(inserts as *mut [Option<Box<dyn Plugin>>]);
+        let bufs_at = crate::parchains::Shared(
+            &mut bufs as *mut [Option<(&mut [f32], &mut [f32])>; RACK_CHAINS],
+        );
+        let runs = &runs;
+        crate::parchains::run(running, parallel, cost, &|j| {
+            let c = runs[j];
+            // SAFETY: job j alone reaches chain c's buffer and devices (each chain runs once,
+            // and with more than one thread the chains share none: `apart`).
+            let (pool, inserts, buf) = unsafe {
+                (
+                    &mut *pool_at.get(),
+                    &mut *inserts_at.get(),
+                    (*bufs_at.get())[c].as_mut(),
+                )
+            };
+            let Some((wl, wr)) = buf else { return };
+            run_list(
+                pool,
+                inserts,
+                transport,
+                layout.chains[c].entries(),
+                wl,
+                wr,
+                ctx,
+                depth + 1,
+            );
+            if mid_side {
+                crate::splitter::fold_mid_side(wl, wr, c == 1);
+            }
+        });
+    }
+    // Summed in chain order.
+    let [sl, sr] = sum;
+    sl[..n].fill(0.0);
+    sr[..n].fill(0.0);
+    for &c in &runs[..running] {
+        let Some((wl, wr)) = bufs[c].as_mut() else {
+            continue;
+        };
+        let (from, target) = gains[c];
+        match pdc.bus(most - lat[c], n) {
             Some((bl, br)) => dsp::apply_ramp_add(wl, wr, from, target, bl, br),
             None => dsp::apply_ramp_add(wl, wr, from, target, &mut sl[..n], &mut sr[..n]),
         };
     }
     // Bands with no chain of their own pass as they are (held back as the slowest chain).
-    for c in count..branches {
-        let (wl, wr) = rack.split.branch(c);
+    for (c, buf) in bufs.iter_mut().enumerate().take(branches).skip(count) {
+        let Some((wl, wr)) = buf.as_mut() else {
+            continue;
+        };
         if mid_side {
             crate::splitter::fold_mid_side(wl, wr, c == 1);
         }
-        match rack.pdc.bus(most, n) {
+        match pdc.bus(most, n) {
             Some((bl, br)) => dsp::apply_ramp_add(wl, wr, [1.0; 2], [1.0; 2], bl, br),
             None => dsp::apply_ramp_add(wl, wr, [1.0; 2], [1.0; 2], &mut sl[..n], &mut sr[..n]),
         };
     }
-    rack.pdc.finish(&mut sl[..n], &mut sr[..n]);
+    pdc.finish(&mut sl[..n], &mut sr[..n]);
     left[..n].copy_from_slice(&sl[..n]);
     right[..n].copy_from_slice(&sr[..n]);
 }

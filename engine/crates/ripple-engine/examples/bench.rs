@@ -28,12 +28,18 @@ fn main() {
         tension();
         return;
     }
+    // `-- scheduling`: only anticipative processing's and the parallel racks' rows (M21).
+    if std::env::args().nth(1).as_deref() == Some("scheduling") {
+        scheduling();
+        return;
+    }
     // `-- round4`: only round four's rows (effects, modulators, instruments).
     if std::env::args().nth(1).as_deref() == Some("round4") {
         round4();
         return;
     }
     multicore();
+    scheduling();
     if only_multicore {
         return;
     }
@@ -349,6 +355,73 @@ fn multicore() {
             many.worst_us,
             one.mean_us / many.mean_us
         );
+    }
+}
+
+/// Anticipative processing (M21): 64 tracks paced as the interface calls, at 64 and 128
+/// frames, without and with the tracks rendered a block ahead; then one heavy rack on one
+/// track, on the audio thread alone and with its chains on the workers.
+fn scheduling() {
+    let workers = ripple_engine::pool::default_workers();
+    println!(
+        "anticipative processing, 64 tracks paced, {workers} workers: callback without -> with lookahead (best of 3):"
+    );
+    for block in [64, 128] {
+        for (what, run) in bench::AHEAD_ROWS {
+            let blocks = 96_000 / block;
+            let one = |ahead: bool| {
+                bench::paced(|| {
+                    bench::with_workers(workers, || {
+                        if ahead {
+                            bench::with_ahead(|| run(block, blocks))
+                        } else {
+                            run(block, blocks)
+                        }
+                    })
+                })
+            };
+            // Interleaved, best of 3 each (the machine may be shared).
+            let (mut off, mut on) = (one(false), one(true));
+            for _ in 0..2 {
+                let (a, b) = (one(false), one(true));
+                if a.mean_us < off.mean_us {
+                    off = a;
+                }
+                if b.mean_us < on.mean_us {
+                    on = b;
+                }
+            }
+            println!(
+                "  {what}, {block} frames: {:.0} us ({:.0}%, worst {:.0}) -> {:.0} us ({:.0}%, worst {:.0}), {:.2}x",
+                off.mean_us,
+                off.load() * 100.0,
+                off.worst_us,
+                on.mean_us,
+                on.load() * 100.0,
+                on.worst_us,
+                off.mean_us / on.mean_us
+            );
+        }
+    }
+    println!("one heavy rack on one track, 2048 frames: one thread -> {workers} workers (chains side by side):");
+    for (what, run) in [
+        (
+            "Drum Rack, 16 pads with an EQ each",
+            (|b| bench::run_drum_rack(1, 2048, b, true)) as fn(usize) -> bench::Report,
+        ),
+        ("Instrument Rack, 8 synth chains with an EQ each", |b| {
+            bench::run_instrument_rack(1, 2048, b, 8, true)
+        }),
+        ("Multiband Rack, 4 bands", |b| {
+            bench::run_split_rack(1, 2048, b, 4, [1.0, 4.0, 200.0, 1000.0, 5000.0])
+        }),
+    ] {
+        let (mut one, mut many) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            one = one.min(bench::with_workers(0, || run(400)).mean_us);
+            many = many.min(bench::with_workers(workers, || run(400)).mean_us);
+        }
+        println!("  {what}: {one:.1} us -> {many:.1} us, {:.2}x", one / many);
     }
 }
 
