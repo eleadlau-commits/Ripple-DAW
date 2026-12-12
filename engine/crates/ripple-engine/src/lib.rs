@@ -3371,6 +3371,18 @@ impl Engine {
         self.clock
     }
 
+    /// Puts the running clock ([`Engine::clock`]) at `frame`, between blocks: a render
+    /// played in step with the live engine's callbacks (`ripple_native::export::
+    /// render_realtime`) so its devices meet the audio interface on the callbacks' frames
+    /// ([`external::Io::frame`]). Not with anticipative processing on. Real-time safe.
+    pub fn set_clock(&mut self, frame: u64) {
+        debug_assert!(
+            !self.ahead.on,
+            "the tracks ahead are stamped with the clock"
+        );
+        self.clock = frame;
+    }
+
     /// Where the transport is on the timeline, frames (as of the last block).
     pub fn position(&self) -> u64 {
         self.position

@@ -358,10 +358,22 @@ devices write DC to an output pair).
   message (`Bus::ask_ping`); the effect sends a 63-frame m-sequence and finds its echo by
   cross-correlation, the instrument plays a note and times its attack. The page saves the round
   trip as the device's `latency`, which delay compensation counts on.
+- **Renders with hardware** (Export, Freeze, Flatten). A song whose render hears the interface
+  (`core/lite.js` `hearsInterface`: an External device on, or CV In, CV Clock In or CV Utility
+  reading an input; `rendersHardware` for the lanes rendered) can't be rendered offline. The
+  desktop app builds its engine as for any export (`OfflineBuild::realtime`) and hands it to the
+  audio callback (`external::begin_render`, one slot of atomics): each callback, once the inputs
+  are in and before the live engine plays, it plays the same frames on the live engine's clock
+  (`Engine::set_clock`), so its devices send and hear with the callback, and delay compensation
+  lines the hardware up (`export::render_realtime`, with progress and a cancel flag; the page's
+  `render` message with `realtime`, and `rendercancel`). A device that meets its meter takes
+  the ping asked last as seen, so the render's devices never re-run the live device's ping. The
+  browser refuses (`L.HARDWARE_REFUSAL`; `canFreeze`/`freezeRefusal` with `desktop: false`).
 - **Tests.** `tests/sim_external.rs` (the effect's ping on the simulated interface with a cable
   through outboard gear, to the frame, and a click through the hardware cancelling its inverted
   dry copy under delay compensation; the instrument's ping against a simulated synth and its
-  notes on their frames), `realtime_safety.rs` `external_devices_never_allocate`, the engine's
+  notes on their frames; a real-time render recording the hardware on the click's frame where
+  offline passes it dry, Cancel, and no interface), `realtime_safety.rs` `external_devices_never_allocate`, the engine's
   unit tests (`external.rs`, `kinds/external_*.rs`) and `app/web/lite/external.test.mjs`.
 
 ## The CV set and MIDI Monitor (`kinds/cv_*.rs`, `kinds/midi_monitor.rs`, `core/devices/cv-*.js`)

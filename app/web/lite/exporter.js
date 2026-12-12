@@ -8,18 +8,28 @@
 // the time selection, every section) and tracks (the master, all stems, any track, group or
 // return) and every range × track file renders in one go, each range in one pass when it can
 // (the stems tapped while the master renders). What was ticked is kept with the song.
+//
+// A render that hears hardware (an External device, CV In: L.rendersHardware) plays through
+// the audio interface in real time in the desktop app (hwrender.js), the bar showing the time
+// left and Cancel stopping it; the browser refuses it (L.HARDWARE_EXPORT_REFUSAL).
 
 import * as L from '../../../core/lite.js';
 import { usesReturns } from './mixwasm.js';
 import { toTargetNative } from './render.js';
 import { stemList, stemName, soloMessages } from './stems.js';
 import { zip } from './zip.js';
+import { renderMode, realtimeLink, timeLeft } from './hwrender.js';
 
 const NAME_KEY = 'ripple-lite:export-name';
 
 export function createExporter({ $, song, engine, ui, toast, range, makeDraft }) {
   let exporting = null; // the worker of the export in progress
   let rendering = null; // the desktop engine's render in progress
+  let realtime = false; // this export plays through the interface (it hears hardware)
+  let began = 0; // when it started (the time left)
+  // The desktop engine's renders, in real time when the export hears hardware.
+  const keep = (messages, start, frames, progress, stems = []) => engine.renderKeep(messages, start, frames, progress, stems, { realtime });
+  const link = () => (realtime ? realtimeLink(engine) : engine);
 
   const tracksChoice = $('export-track');
   function fillTracks() {
@@ -43,6 +53,7 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     $('export-zip').closest('label').hidden = !stems || !!engine.native;
     if (!$('export-name').value) $('export-name').value = localStorage.getItem(NAME_KEY) || '{song} {track}';
     if (mx) countMatrix();
+    hardwareNote();
   }
   tracksChoice.onchange = showOptions;
   $('export-matrix').onchange = () => {
@@ -102,6 +113,34 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     const r = picked('mx-range').length, src = matrixSources(picked('mx-source'));
     const n = r * ((src.master ? 1 : 0) + src.list.length);
     $('export-mx-count').textContent = n ? `${n} file${n === 1 ? '' : 's'}: ${r} range${r === 1 ? '' : 's'} × ${n / r} track${n / r === 1 ? '' : 's'}` : 'Tick at least one range and one track';
+    hardwareNote();
+  }
+
+  // Whether the export as set up hears hardware: the stems' tracks alone when they are rendered
+  // without the returns and the master, else the whole mix.
+  function hearsHardware() {
+    const withFx = $('export-fx').checked;
+    let lanes = null;
+    if (matrixOn()) {
+      const src = matrixSources(picked('mx-source'));
+      if (!src.master && !withFx) lanes = src.list.map((s) => s.lane);
+    } else if (tracksChoice.value !== 'master' && !withFx) {
+      lanes = stemList(ui.tracks, L.returnsOf(song.room), ui.clips.map((c) => c.lane), tracksChoice.value, ui.lanes).map((s) => s.lane);
+    }
+    return L.rendersHardware(song.room, song.tracks(), lanes);
+  }
+  // The note under the options: how hardware will be rendered, or that it can't be here.
+  function hardwareNote() {
+    let note = $('export-box').querySelector('.export-hw');
+    if (!note) {
+      note = document.createElement('p');
+      note.className = 'hint export-hw';
+      progressBar().before(note);
+    }
+    const mode = renderMode(hearsHardware(), !!engine.native);
+    note.hidden = mode === 'offline';
+    note.textContent = mode === 'refuse' ? L.HARDWARE_EXPORT_REFUSAL : 'This song plays hardware: it exports in real time, through the audio interface';
+    return mode;
   }
 
   function open() {
@@ -122,6 +161,8 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     $('export-go').focus();
   }
   function close() {
+    // A real-time render stops at once (an offline one runs to its end, unheard).
+    if (rendering && realtime) engine.cancelRender?.();
     exporting?.terminate?.();
     exporting = null;
     $('export-box').hidden = true;
@@ -139,7 +180,11 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
 
   const title = () => (song.room?.title || 'Untitled').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Untitled';
   const progressBar = () => $('export-box').querySelector('.progress');
-  const setProgress = (p) => { progressBar().firstChild.style.width = `${Math.round(p * 100)}%`; };
+  const setProgress = (p) => {
+    progressBar().firstChild.style.width = `${Math.round(p * 100)}%`;
+    const note = $('export-box').querySelector('.export-hw');
+    if (realtime && note) note.textContent = `Playing through the audio interface · ${timeLeft(p, (performance.now() - began) / 1000)}`;
+  };
 
   // Hands a finished file over: into the song's Exports folder on the desktop (a download if
   // that can't be done), else a download. Resolves with where it went.
@@ -183,6 +228,10 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     if (!(end > start) && !matrixOn()) return toast('Nothing to export yet');
     const choice = tracksChoice.value;
     const mx = matrixOn();
+    const mode = hardwareNote();
+    if (mode === 'refuse') return toast(L.HARDWARE_EXPORT_REFUSAL);
+    realtime = mode === 'realtime';
+    began = performance.now();
     if (!mx && L.renderMatrixOf(song.room).on) { L.setRenderMatrix(song.world, song.roomId, { ...L.renderMatrixOf(song.room), on: false }); song.dirty = true; }
     $('export-go').disabled = true;
     progressBar().hidden = false;
@@ -219,7 +268,7 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
       // target's passes there too; the page only fetches the result, and the worker encodes it.
       const messages = await song.offlineMessages();
       exporting = {};
-      rendering = toTargetNative(engine, messages, job, target, setProgress);
+      rendering = toTargetNative(link(), messages, job, target, setProgress);
       const out = await rendering.finally(() => { rendering = null; });
       if (!exporting) return; // cancelled while it rendered
       m = await work({ format, target, rendered: out }, [out.buffer]);
@@ -278,13 +327,13 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
       exporting = {};
     };
     if (!withFx) {
-      rendering = engine.renderKeep(soloMessages(messages), job.start, frames, setProgress, lanes);
+      rendering = keep(soloMessages(messages), job.start, frames, setProgress, lanes);
       await rendering.finally(() => { rendering = null; });
       for (let i = 0; i < lanes.length; i++) await encode(await engine.stem(i), i);
       return out;
     }
     for (let i = 0; i < lanes.length; i++) {
-      rendering = engine.renderKeep(soloMessages(messages, lanes[i]), job.start, frames, (p) => setProgress((i + p) / lanes.length));
+      rendering = keep(soloMessages(messages, lanes[i]), job.start, frames, (p) => setProgress((i + p) / lanes.length));
       await rendering.finally(() => { rendering = null; });
       await encode(await engine.rendered(), i);
     }
@@ -361,11 +410,11 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     if (src.master) {
       stemNames = names.slice(1);
       if (target.kind === 'lufs' || withFx || !lanes.length) {
-        rendering = toTargetNative(engine, messages, job, target, setProgress);
+        rendering = toTargetNative(link(), messages, job, target, setProgress);
         const r = await rendering.finally(() => { rendering = null; });
         await encode(r, names[0], false, target);
       } else {
-        rendering = engine.renderKeep(soloMessages(messages), job.start, frames, setProgress, lanes);
+        rendering = keep(soloMessages(messages), job.start, frames, setProgress, lanes);
         await rendering.finally(() => { rendering = null; });
         await encode(await engine.rendered(), names[0], target.kind === 'peak' || normalise);
         for (let i = 0; i < lanes.length; i++) await encode(await engine.stem(i), stemNames[i], normalise);
@@ -376,6 +425,7 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     return out;
   }
 
+  $('export-fx').addEventListener('change', () => hardwareNote());
   $('export-go').onclick = run;
   $('export-cancel').onclick = close;
   $('export-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Escape') close(); if (e.key === 'Enter' && !$('export-go').disabled && e.target.tagName !== 'INPUT') run(); });
