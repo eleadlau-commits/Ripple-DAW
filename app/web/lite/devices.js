@@ -113,6 +113,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   const params = new Map(); // `${lane}:${slot}` → the plug-in's parameters, once read
   let open = null; // the slot whose parameters show: `${lane}:${slot}`
   let picking = null; // the slot the plug-in list is open for
+  let pluginsUnfolded = false; // the browser build's folded Plug-ins card, unfolded
   // Sandboxed plug-ins whose window didn't open in their sandbox: `${lane}:${slot}` → why. Its
   // card offers to run it in the app (one undo step), and its window opens once it has loaded.
   const windowFailed = new Map();
@@ -122,7 +123,21 @@ export function createDevices({ root, song, engine, change, ui }) {
   // The plug-ins a track holds, one row per slot; the open one shows its parameters as knobs.
   function pluginsDevice(t) {
     const native = !!engine.native;
+    // The browser build with no plug-ins in the song: folded to one line, as Live folds a device.
+    if (!native && !t.plugins.length && !pluginsUnfolded) {
+      const f = h('button', 'device plugins folded');
+      f.append(h('span', 'dev-title', 'Plug-ins'));
+      f.title = 'VST3 plug-ins work in Ripple Workspace for Windows. Click to unfold';
+      f.onclick = () => { pluginsUnfolded = true; render(); };
+      return f;
+    }
     const d = device('Plug-ins', 'plugins');
+    if (!native && !t.plugins.length) {
+      const fold = h('button', 'dev-btn plug-fold', '‹');
+      fold.title = 'Fold';
+      fold.onclick = () => { pluginsUnfolded = false; render(); };
+      d.firstChild.append(fold);
+    }
     if (!native) {
       d.append(h('small', 'dev-note', t.plugins.length ? 'Plug-ins play in the desktop app; they stay in the song here.' : 'VST3 plug-ins work in Ripple Workspace for Windows.'));
     }

@@ -6,6 +6,7 @@
 // Usage: serve the repo root on :8765, then node scripts/check-native.cjs [url]
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
+const { barClick, barSelect } = require('./bar.cjs');
 
 const url = process.argv[2] || 'http://localhost:8765/app/web/';
 
@@ -235,10 +236,10 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.evaluate(() => { window.__sent.length = 0; window.__ripple({ type: 'status', seq: -1, edits: [{ track: 0, slot: 1, id: 1, value: null, gesture: 'begin' }, { track: 0, slot: 1, id: 1, value: 0.8, gesture: 'move' }, { track: 0, slot: 1, id: 1, value: null, gesture: 'end' }] }); });
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pluginauto' && m.slot === 1 && m.id === 1 && m.points.length === 0));
     assert.ok(await page.evaluate(() => !document.getElementById('reenable').disabled), 'Re-enable Automation lights');
-    await page.click('#reenable');
+    await barClick(page, '#reenable');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pluginauto' && m.slot === 1 && m.id === 1 && m.points.length === 1));
     // While recording with the Automation Arm on, the window's moves are written.
-    await page.click('#auto-arm');
+    await barClick(page, '#auto-arm');
     await page.keyboard.press('r');
     await page.waitForFunction(() => ripple.ui.playing && ripple.ui.recording && ripple.engine.position() > 4800, null, { timeout: 5000 });
     await page.evaluate(async () => {
@@ -249,7 +250,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => ripple.song.undos.at(-1)?.label === 'Record automation', null, { timeout: 3000 });
     assert.ok(await page.evaluate(() => ripple.song.tracks()[0].automation['plug:1:1'].some((p) => Math.abs(p[1] - 0.8) < 1e-9)), 'the window\'s move was written');
     await page.keyboard.press('Space');
-    await page.click('#auto-arm');
+    await barClick(page, '#auto-arm');
     await page.waitForFunction(() => !ripple.ui.playing);
     await page.waitForFunction(() => ripple.song.undos.at(-1)?.label === 'Record'); // the recording's take
     await page.keyboard.press('Control+Z'); // the take
@@ -865,7 +866,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
 
     // Audio: the header shows the latency; the dialog changes the buffer size.
     await page.waitForFunction(() => document.querySelector('#audio').textContent === '6.1 ms');
-    await page.click('#audio');
+    await barClick(page, '#audio');
     await page.selectOption('#audio-buffer', '64');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'buffer' && m.frames === 64));
     await page.waitForFunction(() => document.querySelector('#audio').textContent === '4.7 ms');
