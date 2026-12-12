@@ -3275,6 +3275,70 @@ const shot = process.argv[3];
       await q.keyboard.press('Escape');
       assert.equal(await q.evaluate(() => ripple.browser.hot), null, 'Esc ends hot-swap');
 
+      // Contextual Browsing (Live 13): a click on the Echo's title opens the browser on what fits
+      // there (Echo and its presets first, then the other audio effects, no instruments); → jumps
+      // to the next kind, ← back; ↓ and Enter load Tape Slap in its place; Esc ends.
+      await q.click('#devices .device[data-kind="echo"] .dev-head .dev-title');
+      await q.waitForFunction(() => ripple.browser.context?.kind === 'echo' && ripple.browser.rows.length > 5 && document.activeElement?.classList.contains('br-list'));
+      const ctxIds = await q.evaluate(() => ripple.browser.rows.map((r) => r.id));
+      assert.equal(ctxIds[0], 'dev-echo', 'its own kind first');
+      assert.ok(ctxIds.some((id) => id.startsWith('dev-') && id !== 'dev-echo'), 'other effects');
+      assert.ok(!ctxIds.some((id) => /^(inst-|mfx-|smp-|fp-)/.test(id)), 'nothing that doesn\'t fit');
+      assert.ok(await q.evaluate(() => !document.querySelector('#browser .br-mode').hidden), 'the contextual bar shows');
+      assert.equal(await q.evaluate(() => ripple.browser.selected?.id), 'dev-echo');
+      await q.keyboard.press('ArrowRight');
+      assert.notEqual(await q.evaluate(() => ripple.browser.selected?.preset?.kind ?? ripple.browser.selected?.device), 'echo', '→ the next kind');
+      await q.keyboard.press('ArrowLeft');
+      assert.equal(await q.evaluate(() => ripple.browser.selected?.id), 'dev-echo', '← back');
+      await q.keyboard.press('ArrowDown');
+      assert.equal(await q.evaluate(() => ripple.browser.selected?.name), 'Tape Slap');
+      await q.keyboard.press('Enter');
+      await q.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'echo')?.timeL === 110, null, { timeout: 3000 });
+      assert.deepEqual(await q.evaluate(() => ripple.song.tracks()[0].devices.map((d) => [d.id, d.kind])), chainBefore, 'in its place');
+      await q.keyboard.press('Escape');
+      assert.equal(await q.evaluate(() => ripple.browser.context), null, 'Esc ends it');
+      // The mixer slots' hook: an empty slot (index 0) takes the device Enter picks there.
+      const devCount = await q.evaluate(() => ripple.song.tracks()[0].devices.length);
+      await q.evaluate(async () => (await import('./lite/contextual.js')).openContextual({ lane: 0, id: null, index: 0 }));
+      await q.waitForFunction(() => ripple.browser.context?.side === 'audio' && ripple.browser.rows.some((r) => r.id === 'dev-utility'));
+      await q.evaluate(() => ripple.browser.select('dev-utility'));
+      await q.evaluate(() => ripple.browser.swapIn('dev-utility'));
+      await q.waitForFunction((n) => ripple.song.tracks()[0].devices.length === n + 1 && ripple.song.tracks()[0].devices[0].kind === 'utility', devCount);
+      assert.equal(await q.evaluate(() => ripple.browser.hot?.kind), 'utility', 'then it is the one Enter replaces');
+      await q.evaluate(() => ripple.browser.endHot());
+      await q.evaluate(() => ripple.commands.run('undo'));
+      await q.waitForFunction((n) => ripple.song.tracks()[0].devices.length === n, devCount);
+
+      // Show Similar (Live 12): the factory Kick, analysed in the ML worker; the list starts with
+      // it, then the sounds most like it. Its features are kept in the library.
+      const simIds = await q.evaluate(() => ripple.browser.showSimilar('smp-kick'));
+      assert.equal(simIds[0], 'smp-kick');
+      await q.waitForFunction(() => ripple.browser.rows.length > 4 && ripple.browser.rows[0].id === 'smp-kick', null, { timeout: 20000 });
+      assert.ok(await q.evaluate(() => !document.querySelector('#browser .br-mode').hidden && /Similar to Kick/.test(document.querySelector('#browser .br-mode').textContent)));
+      assert.deepEqual(await q.evaluate(() => ripple.browser.autoTags('smp-kick')), ['one-shot', 'kick'], 'tagged a kick');
+      assert.equal(await q.evaluate(() => ripple.browser.scanner.get('smp-kick')?.f.length), 34);
+      await q.waitForFunction(async () => (await (await import('./lite/library.js')).idbLibrary().all('features')).some((r) => r.key === 'smp-kick'));
+      await q.locator('#browser .br-list').focus();
+      await q.keyboard.press('Escape');
+      assert.equal(await q.evaluate(() => ripple.browser.similar), null, 'Esc ends it');
+      // A preset's: its own kind's closest settings first.
+      const presetSim = await q.evaluate(() => ripple.browser.showSimilar('fp-Bass'));
+      assert.equal(presetSim[0], 'fp-Bass');
+      assert.ok(presetSim.slice(1, 4).includes('fp-Sub Bass'), `Sub Bass near Bass: ${presetSim.slice(0, 5)}`);
+      await q.evaluate(() => ripple.browser.endSimilar());
+
+      // The tag filters: the drum hits, analysed, filtered to hats; then the Type group's chips
+      // (kick or hat) in the panel.
+      await q.evaluate(() => ripple.browser.select('smp-kick'));
+      await q.evaluate(() => ripple.browser.filter(['hat']));
+      await q.waitForFunction(() => { const ids = ripple.browser.rows.map((r) => r.id); return ids.includes('smp-hatClosed') && ids.includes('smp-hatOpen') && !ids.includes('smp-kick'); }, null, { timeout: 20000 });
+      await q.evaluate(() => ripple.browser.showFilters(true));
+      await q.click('#browser .br-ftag[data-tag="kick"]');
+      await q.waitForFunction(() => { const ids = ripple.browser.rows.map((r) => r.id); return ids.includes('smp-kick') && ids.includes('smp-hatClosed') && !ids.includes('smp-snare'); });
+      assert.ok(await q.evaluate(() => ripple.browser.search('kick').includes('smp-kick')), 'and with a search');
+      assert.ok(!(await q.evaluate(() => ripple.browser.search('snare').length)), 'a search the filters leave nothing of');
+      await q.evaluate(() => { ripple.browser.search(''); ripple.browser.filter([]); ripple.browser.showFilters(false); });
+
       // Keyboard along the chain: a device clicked, → picks the next.
       const devs = await q.evaluate(() => [...document.querySelectorAll('#devices .device[data-device]')].map((d) => d.dataset.device));
       await q.click(`#devices .device[data-device="${devs[0]}"] .dev-head`, { position: { x: 4, y: 4 } });

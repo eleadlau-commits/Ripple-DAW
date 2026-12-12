@@ -1,12 +1,13 @@
 // The person's own library, kept by this browser (IndexedDB, in the desktop app too: WebView2
 // keeps it per user): presets, clips saved from songs, and the folders added to Places in the
 // browser (File System Access handles), the browser's collections and tags (tags.js), the
-// folders of the User Library, and imported Packs (pack.js). Records are { key, ... }; nothing
+// folders of the User Library, imported Packs (pack.js), and each sound's features for Show
+// Similar and the tag filters (similar.js: { key, v, f, seconds, ... }). Records are { key, ... }; nothing
 // here belongs to a song.
 
 const DB = 'ripple-library';
-const STORES = ['presets', 'clips', 'places', 'tags', 'folders', 'packs'];
-const VERSION = 2; // 2: tags, folders, packs
+const STORES = ['presets', 'clips', 'places', 'tags', 'folders', 'packs', 'features'];
+const VERSION = 3; // 2: tags, folders, packs; 3: features
 
 const req = (r) => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
 
