@@ -38,8 +38,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 const FS: f32 = SAMPLE_RATE as f32;
 
-/// The kinds' codes in [`crate::chain::KINDS`] (68..77 are kept for the instruments' own
-/// parameter kinds).
+/// The kinds' codes in [`crate::chain::KINDS`] (68..76 are effects round six's).
 pub const PEDAL: u16 = 78;
 pub const EROSION: u16 = 79;
 pub const VINYL: u16 = 80;

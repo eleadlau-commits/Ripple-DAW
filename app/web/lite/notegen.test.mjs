@@ -228,3 +228,36 @@ test('Glissando bends each note into the next one\'s pitch with its own bend', (
   // It survives the song's note check.
   assert.deepEqual(L.noteOf(out[0]).bend, a);
 });
+
+test('LFO moves the velocities, pitches, lengths and chance of the notes in a wave', () => {
+  const src = [0, 1, 2, 3, 4].map((t) => n(60, t, 1, 64));
+  // Sine, one cycle in four beats from the first note: 0, 0.5, 1, 0.5, 0.
+  assert.deepEqual(G.lfo(src, new Set(), { target: 'velocity', rate: 0.25, lo: 20, hi: 100 }).map((m) => m.v), [20, 60, 100, 60, 20]);
+  assert.deepEqual(G.lfo(src, new Set(), { target: 'pitch', rate: 0.25, depth: 12 }).map((m) => m.p), [48, 60, 72, 60, 48]);
+  assert.deepEqual(G.lfo(src, new Set(), { target: 'length', wave: 'sawUp', rate: 0.25, lo: 0.5, hi: 1 }).map((m) => m.d), [0.5, 0.625, 0.75, 0.875, 0.5]);
+  const ch = G.lfo(src, new Set(), { target: 'chance', rate: 0.25, lo: 0.2, hi: 1 });
+  assert.deepEqual(ch.map((m) => m.chance), [0.2, 0.6, undefined, 0.6, 0.2], 'a sure note keeps no chance');
+  assert.deepEqual(G.lfo(src, new Set([1]), { lo: 1, hi: 1 }).map((m) => m.v), [64, 1, 64, 64, 64], 'only the selection');
+  assert.deepEqual(G.lfo(src, new Set(), { target: 'velocity', amount: 0, lo: 1, hi: 1 }).map((m) => m.v), [64, 64, 64, 64, 64]);
+  // In a scale (C major) a pitch lands on its notes.
+  const sc = { root: 0, mode: 'major' };
+  for (const m of G.lfo(src, new Set(), { target: 'pitch', rate: 0.3, depth: 7, scale: sc })) assert.ok(N.inScale(m.p, sc), String(m.p));
+  // Its output survives the song's note check.
+  assert.equal(L.noteOf(ch[0]).chance, 0.2);
+});
+
+test('Ornament adds grace notes, mordents, turns and trills', () => {
+  const g = G.ornament([n(60, 1, 1, 100)], new Set(), { type: 'grace', gap: 0.125, interval: 1, soft: 0.5 });
+  assert.deepEqual(g.notes.map((m) => [m.p, m.t, m.d, m.v]), [[60, 1, 1, 100], [59, 0.875, 0.125, 50]]);
+  const mo = G.ornament([n(60, 0, 1, 100)], new Set(), { type: 'mordent', gap: 0.125, interval: 2, soft: 0.5 });
+  assert.deepEqual(mo.notes.map((m) => [m.p, m.t, m.d]), [[60, 0, 0.125], [62, 0.125, 0.125], [60, 0.25, 0.75]]);
+  assert.equal(mo.ids.size, 3);
+  const tu = G.ornament([n(60, 0, 1)], new Set(), { type: 'turn', gap: 0.125, interval: 2 });
+  assert.deepEqual(tu.notes.map((m) => m.p), [62, 60, 58, 60]);
+  assert.equal(tu.notes[3].t, 0.375);
+  const tr = G.ornament([n(60, 0, 1), n(72, 4, 1)], new Set([0]), { type: 'trill', gap: 0.25, interval: 1 });
+  assert.deepEqual(tr.notes.map((m) => [m.p, m.t]), [[60, 0], [61, 0.25], [60, 0.5], [61, 0.75], [72, 4]]);
+  assert.equal(tr.notes.slice(0, 4).reduce((a, m) => a + m.d, 0), 1, 'the trill fills the note');
+  // A note too short for the turn is left as it is.
+  assert.deepEqual(G.ornament([n(60, 0, 0.25)], new Set(), { type: 'turn', gap: 0.125 }).notes.map((m) => m.p), [60]);
+});
