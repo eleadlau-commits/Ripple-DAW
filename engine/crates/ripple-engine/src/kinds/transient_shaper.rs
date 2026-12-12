@@ -15,7 +15,10 @@
 //! louder channel, so both sides get the same gain and the image holds. With `lookahead` the
 //! sound is delayed a little ([`LOOKAHEAD`] frames) while the followers hear it early, so a
 //! boost or a cut lands on the very first cycle of a hit (the device reports the latency for
-//! delay compensation). Nothing is allocated: the delay line lives in the device.
+//! delay compensation). With a **sidechain** (the track's sidechain its last number names, as
+//! a compressor's) the followers hear that sound instead of the device's own, so another
+//! track's hits shape this one (a kick's attack opening up a pad, say): the gain still moves
+//! this track's sound. Nothing is allocated: the delay line lives in the device.
 
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, fast_db, fast_gain};
@@ -27,7 +30,8 @@ use crate::SAMPLE_RATE;
 /// Its code: saved by the page in songs (`core/devices/transient-shaper.js` has the same).
 /// Never change it.
 pub const CODE: u16 = 92;
-pub const FLOATS: usize = TRANSIENT_FLOATS;
+/// Its settings, then the track sidechain it hears (`1 +` its index, 0 its own sound).
+pub const FLOATS: usize = TRANSIENT_FLOATS + 1;
 
 /// Its kind, with its row in the bench and the speed gate.
 pub const KINDS: &[KindInfo] = &[KindInfo::new(
@@ -51,14 +55,16 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
 /// How the free chain runs it. Nothing here allocates, locks or blocks.
 #[derive(Default)]
-pub struct TransientUnit(TransientShaper);
+pub struct TransientUnit(TransientShaper, Option<usize>);
 
 impl Unit for TransientUnit {
     fn set(&mut self, v: &[f32]) {
-        self.0.set(&TransientSettings::from_floats(&clean::<FLOATS>(v)));
+        let v = clean::<FLOATS>(v);
+        self.0.set(&TransientSettings::from_floats(&v));
+        self.1 = crate::chain::key_at(&v, TRANSIENT_FLOATS);
     }
-    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
-        self.0.process(l, r);
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
+        self.0.process_keyed(l, r, ctx.key(self.1));
     }
     fn tail(&self, _frames_per_beat: f64) -> u64 {
         if self.0.settings().on {
@@ -238,6 +244,17 @@ impl TransientShaper {
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_keyed(left, right, None);
+    }
+
+    /// As [`TransientShaper::process`], its followers hearing `key` (a sidechain's left and
+    /// right, at least as long as the block) in place of its own sound when there is one.
+    pub fn process_keyed(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        key: Option<(&[f32], &[f32])>,
+    ) {
         if !self.s.on {
             self.last_db = 0.0;
             return;
@@ -249,7 +266,10 @@ impl TransientShaper {
         let mut db = 0.0;
         for i in 0..n {
             let (l, r) = (left[i], right[i]);
-            let x = l.abs().max(r.abs());
+            let x = match key {
+                Some((kl, kr)) => kl.get(i).map_or(0.0, |v| v.abs()).max(kr.get(i).map_or(0.0, |v| v.abs())),
+                None => l.abs().max(r.abs()),
+            };
             self.att[0] = follow(self.att[0], x, self.fast_up, self.att_down);
             self.att[1] = follow(self.att[1], x, self.slow_up, self.att_down);
             self.sus[0] = follow(self.sus[0], x, self.fast_up, self.sus_slow);
@@ -437,6 +457,45 @@ mod tests {
         );
         let first = |y: &[f32], late: usize| rms(&y[12_000 + late..12_000 + late + 48]);
         assert!(first(&y, LOOKAHEAD) > first(&plain, 0) * 1.1);
+    }
+
+    #[test]
+    fn a_sidechain_shapes_the_sound_by_another_tracks_hits() {
+        // A steady tone shaped by itself has no attacks to find: little changes.
+        let tone: Vec<f32> = (0..60_000)
+            .map(|i| 0.3 * (std::f32::consts::TAU * 330.0 * i as f32 / FS).sin())
+            .collect();
+        let s = TransientSettings {
+            attack: 1.0,
+            ..TransientSettings::default()
+        };
+        let (own, _) = run(s, &tone);
+        let lift = |y: &[f32]| {
+            let mut most = 0.0f32;
+            for k in 1..4 {
+                let at = k * 12_000;
+                most = most.max(rms(&y[at..at + 240]) / rms(&tone[at..at + 240]));
+            }
+            most
+        };
+        let alone = lift(&own[..]);
+        // Keyed by drum hits, the tone is lifted where each hit starts.
+        let key = hits(60_000);
+        let mut t = TransientShaper::default();
+        t.set(&s);
+        let (mut l, mut r) = (tone.clone(), tone.clone());
+        for ((bl, br), k) in l.chunks_mut(128).zip(r.chunks_mut(128)).zip(key.chunks(128)) {
+            t.process_keyed(bl, br, Some((k, k)));
+        }
+        assert!(lift(&l) > alone * 1.3, "{} {alone}", lift(&l));
+        // The unit reads its sidechain from its last number.
+        let mut u = TransientUnit::default();
+        let mut v = s.to_floats().to_vec();
+        v.push(2.0);
+        u.set(&v);
+        assert_eq!(u.1, Some(1));
+        u.set(&s.to_floats());
+        assert_eq!(u.1, None);
     }
 
     #[test]

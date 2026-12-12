@@ -509,6 +509,18 @@ fn tension() {
             print(bench::run_split_rack(64, block, 1000, chains, split));
         }
     }
+    // Linear-phase crossovers (FIR, partitioned convolution; M22).
+    println!("tracks each with a Multiband Rack of 4 bands, linear phase (an EQ in each chain):");
+    for &block in &[32, 128] {
+        print(bench::run_split_rack_with(
+            64,
+            block,
+            1000,
+            4,
+            [1.0, 4.0, 120.0, 1000.0, 6000.0],
+            true,
+        ));
+    }
 }
 
 /// Effects round three, 64 tracks.

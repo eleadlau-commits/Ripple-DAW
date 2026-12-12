@@ -156,6 +156,10 @@ pub trait Unit: Send {
     fn modulation(&self) -> Option<f32> {
         None
     }
+    /// An audio effect that follows notes ([`KindInfo::notes`]: Auto Shift's MIDI sidechain):
+    /// the block's notes on its track, before its `process` (in time order, frames inside the
+    /// block). Called only for kinds marked so.
+    fn notes(&mut self, _events: &[NoteEvent]) {}
 }
 
 /// What [`make`] needs to know.
@@ -186,6 +190,8 @@ pub struct KindInfo {
     /// A registered instrument's parameters' holder ([`KindInfo::instrument_params`]): that
     /// instrument's code.
     pub params_for: Option<u8>,
+    /// An audio effect that hears its track's notes ([`Unit::notes`]).
+    pub notes: bool,
     /// A registered instrument's parameters' holder: buffers its instrument needs that follow
     /// its settings (a Patch Instrument's loaded patch; [`instrument_memory`]). The holder
     /// itself never gets them.
@@ -223,6 +229,7 @@ impl KindInfo {
             memory: None,
             bench: None,
             params_for: None,
+            notes: false,
             instrument_memory: None,
         }
     }
@@ -242,6 +249,16 @@ impl KindInfo {
         Self {
             params_for: Some(instrument),
             ..Self::new(code, name, floats, Role::Params, |_| Box::new(Passthrough))
+        }
+    }
+
+    /// This kind (an audio effect) hearing its track's notes ([`Unit::notes`]): those an
+    /// instrument track plays, after its MIDI effects, or those another track sends an audio
+    /// track (its MIDI From).
+    pub const fn notes(self) -> Self {
+        Self {
+            notes: true,
+            ..self
         }
     }
 
@@ -290,12 +307,17 @@ impl std::fmt::Debug for KindInfo {
 /// [`crate::kinds`], the device registry). Codes 1..15 are the round-one devices
 /// ([`crate::units`]); 16..21 are effects round two ([`crate::fx2`]), 22..29 effects round three
 /// ([`crate::fx3`], [`crate::kinds::auto_pan`]), 30 and 31 are free for new audio effects,
-/// 32..47 are MIDI effects, 64 the Audio Effect Rack, 65..67 the racks of chains; 68..77 are
-/// kept for instrument parameter kinds ([`crate::instparams`]), 78..83 are effects round four
+/// 32..47 are MIDI effects, 64 the Audio Effect Rack, 65..67 the racks of chains; 68..76 are
+/// effects round six (instrument parameter kinds, [`crate::instparams`], take 96 on), 78..83 are effects round four
 /// ([`crate::fx4`]) and 84..86 the modulators ([`crate::modulators`]); new kinds take 87 on.
 pub const KINDS: &[KindInfo] = &[
+    // A Multiband Rack's linear-phase filters follow its numbers (crate::splitter).
     KindInfo::new(RACK, "rack", RACK_FLOATS, Role::Rack, |_| {
         Box::new(Passthrough)
+    })
+    .memory(Memory {
+        key: crate::splitter::linear_memory_key,
+        make: crate::splitter::linear_memory,
     }),
     KindInfo::new(
         INSTRUMENT_RACK,
@@ -391,9 +413,13 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
     let modulator = info.modulator;
     let mut unit = (info.make)(m);
     unit.set(&floats);
-    // Buffers that follow its settings (a Hybrid Reverb's impulse response) come with it.
-    if let Some(mem) = memory(code, &floats) {
-        drop(unit.give(mem));
+    // Buffers that follow its settings (a Hybrid Reverb's impulse response, a Multiband
+    // Rack's linear-phase filters) come with it.
+    let mut mem = memory(code, &floats);
+    if info.role != Role::Rack {
+        if let Some(mem) = mem.take() {
+            drop(unit.give(mem));
+        }
     }
     Some(Box::new(Instance {
         kind: code,
@@ -407,13 +433,20 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
         unit,
         // Racks of every kind map macros (a rack of chains keeps no audio in its RackState).
         rack: match info.role {
-            Role::Rack => Some(Box::new(RackState::new(m.max_block))),
+            Role::Rack => {
+                let mut r = Box::new(RackState::new(m.max_block));
+                if let Some(mem) = mem {
+                    drop(r.give(mem));
+                }
+                Some(r)
+            }
             // A modulator maps its value as a rack maps a macro.
             _ if chained || modulator => Some(Box::new(RackState::new(0))),
             _ => None,
         },
         modulator,
         chains: chained.then(|| Box::new(crate::racks::RackChains::new(m.max_block))),
+        hears: info.notes,
     }))
 }
 
@@ -447,6 +480,8 @@ pub struct Instance {
     chains: Option<Box<crate::racks::RackChains>>,
     /// A modulator: runs as a device, and its value drives its mappings ([`Unit::modulation`]).
     modulator: bool,
+    /// It hears its track's notes ([`KindInfo::notes`]).
+    hears: bool,
 }
 
 impl std::fmt::Debug for Instance {
@@ -663,6 +698,18 @@ pub struct RackState {
 }
 
 impl RackState {
+    /// Takes buffers made for it on the control side (a Multiband Rack's linear-phase
+    /// filters), giving back what they replace; anything else comes straight back.
+    fn give(&mut self, m: Box<dyn std::any::Any + Send>) -> Option<Box<dyn std::any::Any + Send>> {
+        match m.downcast::<crate::linphase::LinearBands>() {
+            Ok(b) => self
+                .split
+                .give_linear(b)
+                .map(|old| old as Box<dyn std::any::Any + Send>),
+            Err(m) => Some(m),
+        }
+    }
+
     fn new(max_block: usize) -> Self {
         let buf = || [vec![0.0; max_block], vec![0.0; max_block]];
         Self {
@@ -881,6 +928,10 @@ impl FreeChain {
         m: Box<dyn std::any::Any + Send>,
     ) -> Result<Option<Box<dyn std::any::Any + Send>>, Box<dyn std::any::Any + Send>> {
         match self.pool.get_mut(slot).and_then(|s| s.as_deref_mut()) {
+            Some(inst) if inst.role == Role::Rack => match inst.rack.as_deref_mut() {
+                Some(r) => Ok(r.give(m)),
+                None => Ok(Some(m)),
+            },
             Some(inst) => Ok(inst.unit.give(m)),
             None => Err(m),
         }
@@ -1316,6 +1367,21 @@ impl FreeChain {
         })
     }
 
+    /// Whether any device on it, on, hears the track's notes ([`KindInfo::notes`]).
+    pub fn hears_notes(&self) -> bool {
+        self.pool.iter().flatten().any(|i| i.hears && i.on)
+    }
+
+    /// Hands the block's notes to the devices that hear them (in racks too: they live in the
+    /// same pool), before the audio runs.
+    pub fn notes(&mut self, events: &[NoteEvent]) {
+        for inst in self.pool.iter_mut().flatten() {
+            if inst.hears && inst.on {
+                inst.unit.notes(events);
+            }
+        }
+    }
+
     pub fn midi_reset(&mut self) {
         for inst in self.pool.iter_mut().flatten() {
             inst.unit.midi_reset();
@@ -1508,6 +1574,8 @@ fn run_rack(
     ir[..n].copy_from_slice(&right[..n]);
     if let Some((s, freqs)) = split {
         rack.split.set(s, &freqs);
+        rack.split
+            .set_linear(crate::splitter::linear_of(&v[SPLIT_AT..]));
         if !rack.splitting {
             rack.split.reset();
         }
@@ -1695,13 +1763,21 @@ pub(crate) fn latency_of(pool: &[Option<Box<Instance>>], list: &[u16], depth: us
             continue;
         }
         t += match &inst.rack {
-            Some(r) if depth < DEPTH => r
-                .layout
-                .chains()
-                .iter()
-                .map(|c| latency_of(pool, c.entries(), depth + 1))
-                .max()
-                .unwrap_or(0),
+            Some(r) if depth < DEPTH => {
+                // A Multiband Rack's linear-phase bands come late by their filters' delay.
+                let split = if inst.role == Role::Rack {
+                    crate::splitter::split_latency(&inst.eff[SPLIT_AT..])
+                } else {
+                    0
+                };
+                split
+                    + r.layout
+                        .chains()
+                        .iter()
+                        .map(|c| latency_of(pool, c.entries(), depth + 1))
+                        .max()
+                        .unwrap_or(0)
+            }
             _ => inst.unit.latency(),
         };
     }

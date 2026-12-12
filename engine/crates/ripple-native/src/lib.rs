@@ -2604,7 +2604,10 @@ impl Backend {
             pads.push(st.take_track_pads(t));
         }
         // Each track in (or once in) the session: [lane, then as rl_session_ptr's numbers].
-        let session: Vec<[f64; 10]> = (0..self.tracks)
+        // The returns' rows (their envelope clips) at `RETURN_LANE + r`.
+        let lanes = (0..self.tracks)
+            .chain((0..ripple_engine::RETURNS).map(|r| ripple_engine::RETURN_LANE + r));
+        let session: Vec<[f64; 10]> = lanes
             .filter_map(|t| {
                 let v = st.session(t);
                 if !v.active && v.launches == 0 && v.playing.is_none() && v.next.is_none() {

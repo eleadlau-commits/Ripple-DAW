@@ -1477,6 +1477,65 @@ fn check(workers: usize) {
             })
             .unwrap();
             let _ = ctl.status().session(2);
+            // M22: an envelope clip on return A (Live 13's): its fader and a send, launched
+            // and stopped; an audio slot there is refused (handed back).
+            let ret = ripple_engine::RETURN_LANE;
+            let env = |pts: &[(u64, f32)]| Envelope::new(pts.to_vec());
+            ctl.send(Command::SetSlot {
+                track: ret,
+                scene: 0,
+                slot: Some(Box::new(SlotEntry {
+                    env: Some(Arc::new(ripple_engine::session::SlotEnv::new(
+                        0,
+                        None,
+                        None,
+                        vec![
+                            (Param::Gain, env(&[(0, 0.3), (2000, 1.0)])),
+                            (Param::Send(1), env(&[(0, 0.0), (1000, 0.5)])),
+                        ],
+                    ))),
+                    clip: SessionClip {
+                        audio: None,
+                        midi: None,
+                        len: 2400,
+                        origin: None,
+                    },
+                    info: SlotInfo::default(),
+                })),
+            })
+            .unwrap();
+            ctl.send(Command::SetSlot {
+                track: ret,
+                scene: 1,
+                slot: Some(Box::new(SlotEntry {
+                    env: None,
+                    clip: SessionClip {
+                        audio: Some(audio.clone()),
+                        midi: None,
+                        len: 2400,
+                        origin: None,
+                    },
+                    info: SlotInfo::default(),
+                })),
+            })
+            .unwrap();
+            if round % 40 == 11 {
+                ctl.send(Command::LaunchSlot {
+                    track: ret,
+                    scene: 0,
+                    at: round as u64 * 512,
+                    origin: None,
+                })
+                .unwrap();
+            } else {
+                ctl.send(Command::Launch {
+                    track: ret,
+                    clip: None,
+                    at: round as u64 * 512 + 700,
+                })
+                .unwrap();
+            }
+            let _ = ctl.status().session(ret);
         }
         if round % 60 == 37 {
             ctl.send(Command::BackToArrangement).unwrap();
@@ -3326,6 +3385,15 @@ fn granulator_and_its_effects_never_allocate() {
                 })
                 .unwrap();
             }
+            // Track 0's sidechain 0 hears track 1 (the Transient Shaper's key).
+            ctl.send(Command::SetSidechainSource {
+                track: 0,
+                key: 0,
+                index: 0,
+                source: Some(1),
+                tap: ripple_engine::Tap::PostMixer,
+            })
+            .unwrap();
             ctl.send(Command::SetInstrumentSample {
                 track: 99, // no such track: refused, and handed back
                 code: granulator::CODE,
@@ -3343,6 +3411,8 @@ fn granulator_and_its_effects_never_allocate() {
                         oversample: os,
                         input_db: 18.0,
                         mix: 0.7,
+                        // M22: Delta, what the clipping takes away, now and then.
+                        delta: round % 90 == 30,
                         ..Default::default()
                     }
                     .to_floats()
@@ -3350,15 +3420,20 @@ fn granulator_and_its_effects_never_allocate() {
                 ),
                 (
                     transient_shaper::CODE,
-                    TransientSettings {
-                        attack: 0.8,
-                        sustain: -0.5,
-                        lookahead: round % 60 == 0,
-                        mix: 0.8,
-                        ..Default::default()
-                    }
-                    .to_floats()
-                    .to_vec(),
+                    // M22: keyed by the other track's sound half the time (its sidechain 0).
+                    {
+                        let mut v = TransientSettings {
+                            attack: 0.8,
+                            sustain: -0.5,
+                            lookahead: round % 60 == 0,
+                            mix: 0.8,
+                            ..Default::default()
+                        }
+                        .to_floats()
+                        .to_vec();
+                        v.push((round % 60 == 30) as u32 as f32);
+                        v
+                    },
                 ),
                 (
                     tape::CODE,
@@ -3698,20 +3773,23 @@ fn tension_and_split_racks_never_allocate() {
         .unwrap();
     }
     ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
-    // A split rack on each track: three bands, four, mid and side, a plain rack; each chain a
-    // Utility, one chain fewer than bands on track 2.
+    // A split rack on each track: three bands, four, mid and side, a plain rack, and three
+    // and four linear-phase bands (their filters made on the control side as the option comes
+    // on); each chain a Utility, one chain fewer than bands on track 2.
     let util = [1.0, -3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let splits: [[f32; 5]; 4] = [
-        [1.0, 3.0, 200.0, 2000.0, 8000.0],
-        [1.0, 4.0, 100.0, 600.0, 5000.0],
-        [2.0, 0.0, 0.0, 0.0, 0.0],
-        [0.0; 5],
+    let splits: [[f32; 6]; 6] = [
+        [1.0, 3.0, 200.0, 2000.0, 8000.0, 0.0],
+        [1.0, 4.0, 100.0, 600.0, 5000.0, 1.0],
+        [2.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0; 6],
+        [1.0, 3.0, 150.0, 1500.0, 8000.0, 1.0],
+        [1.0, 4.0, 100.0, 600.0, 5000.0, 0.0],
     ];
     let rack_floats = |round: u32, track: usize| {
         let mut v = [0.0f32; FLOATS];
         rack_defaults(&mut v);
-        let s = splits[(round as usize / 30 + track) % 4];
-        v[SPLIT_AT..SPLIT_AT + 5].copy_from_slice(&s);
+        let s = splits[(round as usize / 30 + track) % 6];
+        v[SPLIT_AT..SPLIT_AT + 6].copy_from_slice(&s);
         // The crossovers glide, a band mutes now and then.
         v[SPLIT_AT + 2] *= 1.0 + (round % 13) as f32 / 10.0;
         v[MACROS_AT + 4 * (round as usize % 4) + 2] = (round % 9 == 4) as u32 as f32;
@@ -4663,4 +4741,435 @@ fn patches_never_allocate() {
     assert_eq!(total, 0, "a patch device allocated on the audio thread");
     assert_eq!(pd_total, 0, "Pd allocated on the audio thread");
     assert!(heard > 200, "they played ({heard} blocks)");
+}
+
+/// Effects round six (M22): Overdrive, Align Delay, Spectral Blur, Re-Enveloper, Pitch Hack,
+/// Gated Delay, Color Limiter and PitchLoop89; the Chorus's Vibrato and the Phaser's Flanger
+/// and Doubler; Auto Shift with its MIDI sidechain and formants, on the instrument track and on
+/// an audio track hearing it through MIDI From; and the MIDI effects CC Control, Pitch, Note
+/// Echo, MPE Control, Expression Control and Envelope MIDI (the modulators driving the Overdrive
+/// through their maps), all taking new settings every few blocks of odd sizes, the transport
+/// starting and stopping: never an allocation or a free inside `process`.
+#[test]
+fn effects_round_six_never_allocate() {
+    use ripple_engine::chain::{DeviceParams, MacroMap, Order, RackLayout};
+    use ripple_engine::kinds::{
+        align_delay, auto_shift, cc_control, color_limiter, envelope_midi, expression_control,
+        gated_delay, midi_pitch, mpe_control, note_echo, overdrive, pitch_hack, pitch_loop,
+        re_enveloper, spectral_blur,
+    };
+
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 512,
+        tracks: 2,
+        clips_per_track: 2,
+        queue: 2048,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    ctl.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(SynthSettings::default()),
+    })
+    .unwrap();
+    let notes = (0..24)
+        .map(|i| Note {
+            start: i * 2000,
+            len: 1500,
+            pitch: 48 + (i % 12) as u8,
+            velocity: 0.8,
+        })
+        .collect();
+    ctl.send(Command::AddMidiClip {
+        track: 0,
+        clip: MidiClip {
+            id: 1,
+            start: 0,
+            len: 48_000,
+            notes: Arc::new(Notes::new(notes)),
+        },
+    })
+    .unwrap();
+    // Track 1 plays a tone and hears track 0's notes (Auto Shift's MIDI sidechain).
+    ctl.send(Command::AddClip {
+        track: 1,
+        clip: Clip::whole(
+            1,
+            0,
+            Arc::new(Sample::new(
+                (0..48_000).map(|i| 0.3 * (i as f32 * 0.06).sin()).collect(),
+                (0..48_000).map(|i| 0.3 * (i as f32 * 0.06).sin()).collect(),
+            )),
+        ),
+    })
+    .unwrap();
+    ctl.send(Command::SetMidiFrom {
+        track: 1,
+        from: Some(0),
+    })
+    .unwrap();
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    let settings = |round: u32| -> Vec<(u16, Vec<f32>)> {
+        let on = round % 11 != 5;
+        let x = (round % 10) as f32 / 10.0;
+        let flag = |k: u32| round.is_multiple_of(k);
+        let mut cc = cc_control::CcSettings {
+            on,
+            modwheel: x,
+            bend: 2.0 * x - 1.0,
+            sustain: flag(2),
+            ..Default::default()
+        };
+        cc.slots[(round % 8) as usize] = ((round % 127) as u8 + 1, x);
+        vec![
+            (
+                overdrive::CODE,
+                overdrive::OverdriveSettings {
+                    on,
+                    drive: x,
+                    freq: 50.0 + 19_000.0 * x,
+                    width: 0.5 + 8.0 * x,
+                    dynamics: x,
+                    tone: x,
+                    mix: x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                align_delay::CODE,
+                align_delay::AlignSettings {
+                    on,
+                    mode: [
+                        align_delay::AlignMode::Time,
+                        align_delay::AlignMode::Samples,
+                        align_delay::AlignMode::Distance,
+                    ][(round % 3) as usize],
+                    link: flag(4),
+                    left_ms: 1000.0 * x,
+                    right_ms: 3.0,
+                    left_samples: 48_000.0 * x,
+                    right_samples: 0.5,
+                    left_dist: 300.0 * x,
+                    right_dist: 1.0,
+                    celsius: 70.0 * x - 20.0,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                spectral_blur::CODE,
+                spectral_blur::BlurSettings {
+                    on,
+                    low: 20.0 + 5000.0 * x,
+                    high: 20_000.0 * x,
+                    halo: x,
+                    residual: x,
+                    freeze: round % 7 < 2,
+                    mix: x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                re_enveloper::CODE,
+                re_enveloper::ReEnvSettings {
+                    on,
+                    low: 30.0 + 1900.0 * x,
+                    high: 100.0 + 15_000.0 * x,
+                    amount: [2.0 * x - 1.0, 1.0 - 2.0 * x, x],
+                    attack_ms: 0.1 + 100.0 * x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                pitch_hack::CODE,
+                pitch_hack::PitchHackSettings {
+                    on,
+                    sync: flag(2),
+                    beats: 0.03 + 3.9 * x,
+                    ms: 10.0 + 1990.0 * x,
+                    transpose: 72.0 * x - 36.0,
+                    interval: 24.0 - 48.0 * x,
+                    random: x,
+                    reverse: 1.0 - x,
+                    feedback: 0.95 * x,
+                    mix: x,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                gated_delay::CODE,
+                gated_delay::GatedSettings {
+                    on,
+                    sync: flag(2),
+                    beats: 0.02 + 7.9 * x,
+                    ms: 1.0 + 2400.0 * x,
+                    feedback: 0.95 * x,
+                    steps: 1 + round % 16,
+                    rate: 0.04 + 3.9 * x,
+                    pattern: round * 2654 % 65_536,
+                    fade_ms: 0.5 + 49.0 * x,
+                    mix: x,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                color_limiter::CODE,
+                color_limiter::ColorLimiterSettings {
+                    on,
+                    gain_db: 24.0 * x,
+                    ceiling_db: -24.0 * x,
+                    release_ms: 1.0 + 999.0 * x,
+                    lookahead: round % 3,
+                    saturation: x,
+                    color: 2.0 * x - 1.0,
+                    mix: x,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                pitch_loop::CODE,
+                pitch_loop::PitchLoopSettings {
+                    on,
+                    sync: flag(2),
+                    beats: [0.04 + 3.9 * x, 0.5],
+                    ms: [5.0 + 1995.0 * x, 30.0],
+                    pitch: [48.0 * x - 24.0, 24.0 - 48.0 * x],
+                    feedback: [0.98 * x, 0.5],
+                    cross: 0.9 * x,
+                    flutter: x,
+                    lofi: x,
+                    freeze: round % 13 < 3,
+                    window_ms: 20.0 + 180.0 * x,
+                    mix: x,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            // Chorus: on, ensemble, rate, depth, feedback, mix, vibrato.
+            (
+                9,
+                vec![
+                    on as u32 as f32,
+                    flag(3) as u32 as f32,
+                    0.1 + 10.0 * x,
+                    x,
+                    0.9 * x,
+                    x,
+                    flag(2) as u32 as f32,
+                ],
+            ),
+            // Phaser: on, poles, freq, rate, sync, beats, depth, feedback, mix, mode, time.
+            (
+                10,
+                vec![
+                    on as u32 as f32,
+                    4.0,
+                    800.0,
+                    5.0 * x,
+                    (round % 2) as f32,
+                    1.0,
+                    x,
+                    0.9 * x,
+                    x,
+                    (round % 3) as f32,
+                    0.1 + 39.9 * x,
+                ],
+            ),
+            (
+                auto_shift::CODE,
+                auto_shift::AutoShiftSettings {
+                    on,
+                    midi: flag(2),
+                    formant: 24.0 * x - 12.0,
+                    keep: flag(3),
+                    semis: (round % 25) as f32 - 12.0,
+                    mix: x,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (cc_control::CODE, cc.to_floats().to_vec()),
+            (
+                midi_pitch::CODE,
+                midi_pitch::PitchSettings {
+                    on,
+                    pitch: (round % 97) as i32 - 48,
+                    lowest: (round % 60) as u8,
+                    range: (round % 40) as u8,
+                    mode: [
+                        midi_pitch::RangeMode::Block,
+                        midi_pitch::RangeMode::Fold,
+                        midi_pitch::RangeMode::Limit,
+                    ][(round % 3) as usize],
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                note_echo::CODE,
+                note_echo::EchoSettings {
+                    on,
+                    sync: flag(2),
+                    beats: 0.04 + x,
+                    ms: 1.0 + 300.0 * x,
+                    feedback: x,
+                    pitch: (round % 49) as i32 - 24,
+                    repeats: 1 + round % 16,
+                    thru: flag(3),
+                    floor: 0.1 * x,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                mpe_control::CODE,
+                mpe_control::MpeSettings {
+                    on,
+                    press_curve: 2.0 * x - 1.0,
+                    slide_max: x,
+                    bend: 4.0 * x - 2.0,
+                    smooth_ms: 100.0 * x,
+                    cc: (round % 3) as u8 * 30,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                expression_control::CODE,
+                expression_control::ExprSettings {
+                    on,
+                    source: expression_control::Source::from_index((round % 9) as i32),
+                    curve: 2.0 * x - 1.0,
+                    min: x,
+                    max: 1.0 - x,
+                    smooth_ms: 50.0 * x,
+                    cc: (round % 2) as u8 * 7,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                envelope_midi::CODE,
+                envelope_midi::EnvSettings {
+                    on,
+                    attack_ms: 50.0 * x,
+                    decay_ms: 1.0 + 200.0 * x,
+                    sustain: x,
+                    release_ms: 1.0 + 300.0 * x,
+                    velocity: x,
+                    retrigger: flag(2),
+                    cc: (round % 2) as u8 * 74,
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+        ]
+    };
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut total = 0;
+    for round in 0..900u32 {
+        if round.is_multiple_of(3) {
+            let fresh = round.is_multiple_of(150);
+            let all = settings(round);
+            for (slot, (code, v)) in all.iter().enumerate() {
+                if fresh {
+                    let device = ctl.device(*code, true, v);
+                    assert!(device.is_some(), "kind {code}");
+                    ctl.send(Command::SetDevice {
+                        track: 0,
+                        slot,
+                        device,
+                    })
+                    .unwrap();
+                } else {
+                    ctl.send(Command::SetDeviceParams {
+                        track: 0,
+                        slot,
+                        params: Box::new(DeviceParams::new(round % 9 != 4, v)),
+                    })
+                    .unwrap();
+                }
+            }
+            // Auto Shift on the audio track, hearing track 0's notes.
+            let (code, v) = &all[10];
+            if fresh {
+                let device = ctl.device(*code, true, v);
+                ctl.send(Command::SetDevice {
+                    track: 1,
+                    slot: 0,
+                    device,
+                })
+                .unwrap();
+                ctl.send(Command::SetDeviceOrder {
+                    track: 1,
+                    order: Order::new(&[0]),
+                })
+                .unwrap();
+            } else {
+                ctl.send(Command::SetDeviceParams {
+                    track: 1,
+                    slot: 0,
+                    params: Box::new(DeviceParams::new(true, v)),
+                })
+                .unwrap();
+            }
+            if fresh {
+                let order: Vec<u16> = (11..all.len() as u16).chain(0..11).collect();
+                ctl.send(Command::SetDeviceOrder {
+                    track: 0,
+                    order: Order::new(&order),
+                })
+                .unwrap();
+                // Each modulator moves the Overdrive's drive.
+                for slot in [14usize, 15, 16] {
+                    let mut maps = RackLayout::default();
+                    maps.maps[0] = MacroMap {
+                        macro_index: 0,
+                        target: 0,
+                        param: 3,
+                        min: 0.0,
+                        max: 1.0,
+                        log: false,
+                        ..MacroMap::default()
+                    };
+                    maps.map_count = 1;
+                    ctl.send(Command::SetRackLayout {
+                        track: 0,
+                        slot,
+                        layout: Box::new(maps),
+                    })
+                    .unwrap();
+                }
+            }
+        }
+        if round % 100 == 10 {
+            ctl.send(Command::Play).unwrap();
+        }
+        if round % 100 == 95 {
+            ctl.send(Command::Stop).unwrap();
+        }
+        let n = [128, 64, 512, 1, 333][round as usize % 5];
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        ctl.collect();
+    }
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert_eq!(ctl.status().leaked(), 0);
+    drop(engine);
 }

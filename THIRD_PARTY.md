@@ -408,6 +408,35 @@ the public Live 12 manual's chapters of the same names; nothing was taken from A
 | The Tempo Follower's idea (the tempo set by what an audio input plays) | Ableton's public Live manual, "Tempo Follower", for what it does; no code |
 | The onset strength (a hop's rise in log energy after a first difference) | J. P. Bello, L. Daudet, S. Abdallah, C. Duxbury, M. Davies and M. B. Sandler, "A tutorial on onset detection in music signals", IEEE Trans. Speech and Audio Processing 13(5), 2005 |
 | The tempo (autocorrelation of the onset strength weighed by a log-Gaussian preference around 120 bpm) | D. P. W. Ellis, "Beat tracking by dynamic programming", Journal of New Music Research 36(1), 2007 |
+
+## Live 13 surface (M22 W7: `engine/crates/ripple-engine/src/linphase.rs`, `splitter.rs`; `kinds/console_eq.rs`, `program_eq.rs`, `fet_comp.rs`, `opto_comp.rs`, `bus_comp.rs`, `clipper.rs` Delta, `transient_shaper.rs` sidechain; `core/devices/{console-eq,program-eq,fet-comp,opto-comp,bus-comp,classic-math}.js`; `app/web/lite/mixslots.js`, the returns' envelope clips in `session.js`)
+
+| What | Source |
+|---|---|
+| What the features do (envelope clips on returns, device slots in the mixer, linear-phase crossovers, Clipper Delta, Transient Shaper sidechain) | Ableton's public announcement of Live 13, for what they do; no code |
+| Linear-phase crossovers: windowed-sinc low passes (Blackman window), bands as complementary differences | J. O. Smith, *Spectral Audio Signal Processing* (W3K, 2011), "The window method for FIR filter design"; A. V. Oppenheim and R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., §7.5 |
+| Their convolution: uniformly partitioned overlap-save with a frequency-domain delay line | W. G. Gardner, "Efficient convolution without input-output delay", JAES 43(3), 1995; the FFT is the engine's own (`convolution.rs`) |
+| Console EQ, Program EQ, the compressors' detector high pass and emphasis shelf | R. Bristow-Johnson, "Cookbook formulae for audio EQ biquad filter coefficients" (public domain) |
+| FET, Opto and Bus Compressor: soft-knee static curves, smoothing in the dB domain, feedback detection | D. Giannoulis, M. Massberg and J. D. Reiss, "Digital dynamic range compressor design: a tutorial and analysis", JAES 60(6), 2012 |
+| Drive and gain-cell colour (tanh and cubic soft clips) | U. Zölzer (ed.), *DAFX*, 2nd ed. (Wiley, 2011), ch. 4 |
+| The five classic effects | Ripple's own designs in the general manner of console, program-EQ, FET, optical and bus dynamics; no named product is modelled, no circuit or code taken |
+
+## Effects round six (M22: `engine/crates/ripple-engine/src/kinds/overdrive.rs` to `envelope_midi.rs`, `auto_shift.rs`, `effects.rs` Chorus and Phaser; `core/devices/overdrive.js` to `envelope-midi.js`; `app/web/lite/notegen.js` LFO and Ornament)
+
+No code was copied: each device follows the public Live 12 manual for what it does, and the
+published sources below for how.
+
+| What | Source |
+|---|---|
+| What each device does (Overdrive, Align Delay, Spectral Blur, Re-Enveloper, Pitch Hack, Gated Delay, Color Limiter, PitchLoop89, CC Control, Pitch, Note Echo, MPE Control, Expression Control, Envelope MIDI; Chorus's Vibrato; Phaser's Flanger and Doubler; Auto Shift's formants and MIDI; the LFO and Ornament MIDI tools) | Ableton's public Live 12 manual, for the controls and behaviour; no code |
+| Overdrive's soft clipper (a biased tanh, as a diode clipper's shape) and band pass | D. T. Yeh, J. S. Abel and J. O. Smith, "Simplified, physically-informed models of distortion and overdrive guitar effects pedals", DAFx-07; V. Zavalishin, *The Art of VA Filter Design*, rev. 2.1.2 (2020), ch. 4 |
+| Align Delay's speed of sound | the ideal-gas formula c = 331.3·sqrt(1 + T/273.15) m/s |
+| Spectral Blur (averaging each bin's power over time, with random phases) | U. Zölzer (ed.), *DAFX*, 2nd ed. (Wiley, 2011), ch. 7; T. Wishart, *Audible Design* (Orpheus the Pantomime, 1994) |
+| Re-Enveloper (a quick and a slow follower per band; their ratio raised to a power as the gain) | Zölzer, *DAFX*, ch. 4 |
+| Pitch Hack's and PitchLoop89's shifting (two crossfaded taps on a delay line sweeping at the shift's rate; grains read forwards or backwards) | Zölzer, *DAFX*, ch. 6; C. Roads, *Microsound* (MIT Press, 2001), ch. 5 |
+| Color Limiter's look-ahead (a running minimum over the window, then a box average) | D. Lemire, "Streaming maximum-minimum filter using no more than three comparisons per element", Nordic Journal of Computing 13(4), 2006 |
+| Auto Shift's formants (linear prediction by autocorrelation and the Levinson-Durbin recursion; whitening and re-colouring with a stretched envelope) | J. Makhoul, "Linear prediction: a tutorial review", Proc. IEEE 63(4), 1975 |
+| The Phaser's Flanger and Doubler (a swept fractional delay, with feedback for the Flanger) | J. O. Smith, *Physical Audio Signal Processing* (CCRMA, 2010), "Flanging" and "Delay lines" |
 ## Pure Data and libpd (`engine/crates/ripple-pd/vendor/libpd`; the Patch devices)
 
 Vendored source, built by `engine/crates/ripple-pd/build.rs`; desktop only (not in the browser

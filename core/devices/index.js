@@ -24,6 +24,27 @@ import './midi-shaper.js';
 import './looplet.js';
 import './collision.js';
 import './meld.js';
+// Classic dynamics and EQ (Live 13's Suite set, of Ripple's own design).
+import './console-eq.js';
+import './program-eq.js';
+import './fet-comp.js';
+import './opto-comp.js';
+import './bus-comp.js';
+// Effects round six (M22).
+import './overdrive.js';
+import './align-delay.js';
+import './spectral-blur.js';
+import './re-enveloper.js';
+import './pitch-hack.js';
+import './gated-delay.js';
+import './color-limiter.js';
+import './pitch-loop.js';
+import './cc-control.js';
+import './midi-pitch.js';
+import './note-echo.js';
+import './mpe-control.js';
+import './expression-control.js';
+import './envelope-midi.js';
 
 export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS, registerDevice, registerInstrument, instrumentFloats } from './registry.js';
 // Patch devices (Pure Data patches through libpd: Max for Live's analogue).

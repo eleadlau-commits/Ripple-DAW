@@ -1115,9 +1115,15 @@ export function chorusOf(x) {
     depth: clamp(num(x?.depth, 0.5), 0, 1),
     feedback: clamp(num(x?.feedback, 0), -0.9, 0.9),
     mix: clamp(num(x?.mix, 0.5), 0, 1),
+    // Vibrato (M22): one voice a side, both in step, no feedback: the pitch wobbles, unmixed.
+    vibrato: !!x?.vibrato,
   };
 }
 
+// The Phaser's modes (M22): Phaser (all-pass stages), Flanger (a short swept delay mixed with
+// the dry) and Doubler (a slower, longer swept delay). `time` is the Flanger's and Doubler's
+// delay, ms.
+export const PHASER_MODES = ['phaser', 'flanger', 'doubler'];
 export const PHASER_POLES = [2, 4, 6, 8, 10, 12];
 export function phaserOf(x) {
   return {
@@ -1130,6 +1136,8 @@ export function phaserOf(x) {
     depth: clamp(num(x?.depth, 0.6), 0, 1),
     feedback: clamp(num(x?.feedback, 0.3), -0.95, 0.95),
     mix: clamp(num(x?.mix, 0.5), 0, 1),
+    mode: pick(PHASER_MODES, x?.mode, 'phaser'),
+    time: clamp(num(x?.time, 2.5), 0.1, 40),
   };
 }
 
@@ -2509,9 +2517,10 @@ export const keysOf = (t, k) => [t.sidechain?.[k], ...(t.sidechain?.[`${k}Also`]
 // first compressor and the first gate at the top of the chain, and read into them when they
 // have none of their own (songs from before).
 export const SIDECHAIN_KINDS = ['comp', 'gate'];
-// The devices that can have a sidechain of their own: the compressor and gate (their key) and
-// the Vocoder (its external carrier). Each that listens takes one of its track's SIDECHAINS.
-export const KEYED_KINDS = [...SIDECHAIN_KINDS, 'vocoder'];
+// The devices that can have a sidechain of their own: the compressor and gate (their key), the
+// Vocoder (its external carrier) and any registered device whose kind says `keyed` (the
+// Transient Shaper). Each that listens takes one of its track's SIDECHAINS.
+export const KEYED_KINDS = [...SIDECHAIN_KINDS, 'vocoder', ...Object.keys(DEVICE_MODULES).filter((k) => DEVICE_MODULES[k].kind?.keyed)];
 // Whether a device listens to its sidechain now: a Vocoder only while its carrier is 'external'.
 const listens = (d) => KEYED_KINDS.includes(d.kind) && (d.kind !== 'vocoder' || d.carrier === 'external');
 // How many tracks one sidechain hears, and how many devices of one track can be keyed
@@ -2947,8 +2956,8 @@ function remapLanes(world, roomId, to) {
     const ses = sessionOf(room);
     const slots = {};
     for (const [lane, row] of Object.entries(ses.slots)) {
-      const l = move(Number(lane));
-      if (l != null && l >= 0 && l < MAX_TRACKS) slots[l] = row;
+      const l = isReturnLane(Number(lane)) ? Number(lane) : move(Number(lane));
+      if (l != null && slotLane(l)) slots[l] = row;
     }
     updateRoom(world, roomId, { session: { ...ses, slots } });
   }
@@ -3663,6 +3672,20 @@ export function removeReturn(world, roomId, index) {
   }
   const rest = list.filter((_, j) => j !== index).map((r) => ({ ...r, sends: drop(r.sends), sendsPre: drop(r.sendsPre), automation: moveAuto(r.automation) }));
   writeReturns(world, roomId, rest);
+  // Its envelope clips go with it; later returns' move up a lane.
+  if (room.session?.slots) {
+    writeSession(world, roomId, (ses) => {
+      const slots = {};
+      for (const [lane, row] of Object.entries(ses.slots)) {
+        const l = Number(lane);
+        if (!isReturnLane(l)) slots[l] = row;
+        else if (l - RETURN_LANE > index) slots[l - 1] = row;
+        else if (l - RETURN_LANE < index) slots[l] = row;
+      }
+      ses.slots = slots;
+      return true;
+    });
+  }
   return true;
 }
 
@@ -4432,8 +4455,20 @@ function slotEnvelopes(x) {
   return out;
 }
 
-// A slot as saved, made valid; null if it holds nothing playable.
+// A slot as saved, made valid; null if it holds nothing playable. An envelope clip (kind 'env',
+// Live 13's on return tracks) holds clip envelopes only, on beats, looping every `loop` beats:
+// it moves its return's devices and mixer while it plays.
 export function slotOf(x) {
+  if (x?.kind === 'env') {
+    return {
+      kind: 'env',
+      name: typeof x.name === 'string' ? x.name.slice(0, 60) : 'Envelopes',
+      loop: loopBeats(x.loop),
+      ...slotEnvelopes(x),
+      launch: launchOf(x.launch),
+      follow: followOf(x.follow),
+    };
+  }
   if (x?.kind === 'midi') {
     return {
       kind: 'midi',
@@ -4664,10 +4699,10 @@ export function sessionOf(room) {
   const slots = {};
   for (const [lane, row] of Object.entries(saved?.slots && typeof saved.slots === 'object' ? saved.slots : {})) {
     const l = Number(lane);
-    if (!Number.isInteger(l) || l < 0 || l >= MAX_TRACKS || !row || typeof row !== 'object') continue;
+    if (!slotLane(l) || !row || typeof row !== 'object') continue;
     for (const [id, x] of Object.entries(row)) {
       const slot = ids.has(id) ? slotOf(x) : null;
-      if (slot) (slots[l] ||= {})[id] = slot;
+      if (slot && (slot.kind === 'env') === isReturnLane(l)) (slots[l] ||= {})[id] = slot;
     }
   }
   return { scenes, slots, quant: LAUNCH_QUANTS.includes(saved?.quant) ? saved.quant : '1' };
@@ -4748,10 +4783,15 @@ export function setSceneTempo(world, roomId, id, { bpm, beats, unit } = {}) {
   });
 }
 
+// Lanes that hold slots: the tracks', and the returns' (RETURN_LANE + r: envelope clips only).
+const slotLane = (l) => Number.isInteger(l) && ((l >= 0 && l < MAX_TRACKS) || isReturnLane(l));
+// The track or return a slot's lane belongs to.
+export const slotOwner = (world, roomId, lane) => (isReturnLane(lane) ? returnsOf(roomOf(world, roomId))[lane - RETURN_LANE] : tracksOf(world, roomId)[lane]);
+
 // The slot of a lane in a scene, or null.
 export const sessionSlot = (room, lane, sceneId) => sessionOf(room).slots[lane]?.[sceneId] || null;
 // Lanes with a clip in a slot.
-const sessionLanes = (room) => (room?.session ? Object.keys(sessionOf(room).slots).map(Number) : []);
+const sessionLanes = (room) => (room?.session ? Object.keys(sessionOf(room).slots).map(Number).filter((l) => l < MAX_TRACKS) : []);
 // The recordings session slots play (kept with the song when saved).
 export const sessionMedia = (room) => new Set(Object.values(sessionOf(room).slots).flatMap((row) => Object.values(row)).filter((x) => x.kind === 'audio').flatMap((x) => [x.media, ...(x.takes || []).map((t) => t.media)]));
 
@@ -4811,7 +4851,7 @@ export function duplicateScene(world, roomId, id, now = Date.now()) {
 // Puts a clip in a slot (replacing what was there). Returns it as stored.
 export function setSlot(world, roomId, lane, sceneId, slot) {
   const x = slotOf(slot);
-  if (!x || !Number.isInteger(lane) || lane < 0 || lane >= MAX_TRACKS) return null;
+  if (!x || !slotLane(lane) || (x.kind === 'env') !== isReturnLane(lane)) return null;
   return writeSession(world, roomId, (ses) => {
     if (!ses.scenes.some((sc) => sc.id === sceneId)) return null;
     (ses.slots[lane] ||= {})[sceneId] = x;
@@ -4833,7 +4873,7 @@ export function copySlot(world, roomId, from, to, move = false) {
   const room = roomOf(world, roomId);
   const x = room && sessionSlot(room, from.lane, from.scene);
   if (!x || (from.lane === to.lane && from.scene === to.scene)) return null;
-  if (!fitsTrack(tracksOf(world, roomId)[to.lane], x)) return null;
+  if (!fitsTrack(slotOwner(world, roomId, to.lane), x)) return null;
   const made = setSlot(world, roomId, to.lane, to.scene, x);
   if (made && move) clearSlot(world, roomId, from.lane, from.scene);
   return made;
@@ -4841,8 +4881,13 @@ export function copySlot(world, roomId, from, to, move = false) {
 export const moveSlot = (world, roomId, from, to) => copySlot(world, roomId, from, to, true);
 
 // Whether a track can hold the clip: notes on an instrument track, audio on any other (and
-// nothing on a group track).
-export const fitsTrack = (track, slot) => !!track && !track.group && (slot.kind === 'midi') === !!track.instrument;
+// nothing on a group track); a return track holds envelope clips only.
+export const fitsTrack = (track, slot) => !!track && !track.group && (track.ret ? slot.kind === 'env' : slot.kind !== 'env' && (slot.kind === 'midi') === !!track.instrument);
+
+// An envelope clip of one bar for a return's slot (it moves the return's devices and mixer).
+export function emptyEnvSlot(room, name = 'Envelopes') {
+  return slotOf({ kind: 'env', name, loop: barQuarters(tempoOf(room)) });
+}
 
 // An arrangement clip (a recording or a MIDI clip on the time scale) as a slot, looping its
 // length; null if there is no such clip.
@@ -4905,6 +4950,7 @@ export function updateSlot(world, roomId, lane, sceneId, changes) {
 export function slotTiming(slot, tempo) {
   const beat = 60 / tempo.bpm;
   const out = { loop: slot.loop * beat };
+  if (slot.kind === 'env') return out;
   if (slot.kind === 'audio') {
     const f = slot.warp.on ? slot.warp.bpm / tempo.bpm : 1;
     Object.assign(out, { stretch: f, offset: slot.offset * f, len: slot.len * f, fadeIn: slot.fadeIn * f, fadeOut: slot.fadeOut * f });
@@ -5461,8 +5507,8 @@ Object.assign(DEVICE_KINDS, {
     floats: (x, ctx, v) => { if (ctx?.automated?.has('time')) v[1] = 0; return v; },
   },
   autoFilter: { code: 8, name: 'Auto Filter', role: 'audio', settings: (x) => autoFilterOf(x), layout: ['on', ['type', FILTER_TYPES], 'cutoff', 'resonance', 'drive', 'lfoAmount', ['lfoShape', LFO_SHAPES], 'lfoSync', 'lfoRate', 'lfoBeats', 'lfoStereo', 'envAmount', 'envAttack', 'envRelease', 'mix'] },
-  chorus: { code: 9, name: 'Chorus', role: 'audio', settings: (x) => chorusOf(x), layout: ['on', 'ensemble', 'rate', 'depth', 'feedback', 'mix'] },
-  phaser: { code: 10, name: 'Phaser', role: 'audio', settings: (x) => phaserOf(x), layout: ['on', 'poles', 'freq', 'rate', 'sync', 'beats', 'depth', 'feedback', 'mix'] },
+  chorus: { code: 9, name: 'Chorus', role: 'audio', settings: (x) => chorusOf(x), layout: ['on', 'ensemble', 'rate', 'depth', 'feedback', 'mix', 'vibrato'] },
+  phaser: { code: 10, name: 'Phaser', role: 'audio', settings: (x) => phaserOf(x), layout: ['on', 'poles', 'freq', 'rate', 'sync', 'beats', 'depth', 'feedback', 'mix', ['mode', PHASER_MODES], 'time'] },
   multiband: { code: 11, name: 'Multiband', role: 'audio', settings: (x) => multibandOf(x), layout: ['on', 'lowFreq', 'highFreq', 'amount', 'output', ...MB_FIELDS] },
   glue: { code: 12, name: 'Glue Compressor', role: 'audio', settings: (x) => glueOf(x), layout: ['on', 'threshold', 'ratio', 'attack', 'release', 'makeup', 'range', 'clip', 'mix'] },
   limiter: { code: 13, name: 'Limiter', role: 'audio', settings: (x) => trackLimiterOf(x), layout: ['on', 'gain', 'ceiling', 'release'] },

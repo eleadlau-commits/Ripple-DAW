@@ -1,7 +1,7 @@
 // Note generators and transformations, after Live 12's MIDI tools: generators Euclidean rhythm,
 // Seed, Stacks, Rhythm and Shape; transformations Strum, Flam, Arpeggiate, Connect, Recombine,
-// Span, Time Warp, Velocity Shaper, Chop and Glissando (as Live 12's manual describes each; the
-// maths is our own). Pure functions on
+// Span, Time Warp, Velocity Shaper, Chop, Glissando, LFO and Ornament (as Live 12's manual
+// describes each; the maths is our own). Pure functions on
 // notes { p, t, d, v } (beats), tested in notegen.test.mjs. Generators add notes in a span and
 // return { notes, ids } with the new ones selected; transformations work on the selection (or
 // every note when nothing is selected), as notes.js does.
@@ -390,4 +390,82 @@ export function glissando(notes, ids, { start = 0.5, curve = 1, steps = 8 } = {}
     out[sel[k]] = { ...n, bend: pts.filter((p, i) => i === 0 || p[0] > pts[i - 1][0] + EPS) };
   }
   return out;
+}
+
+// ---- LFO and Ornament (M22) ----
+
+// The LFO's shapes, each 0..1 over one cycle (x 0..1).
+export const LFO_WAVES = {
+  sine: (x) => 0.5 - 0.5 * Math.cos(2 * Math.PI * x),
+  triangle: (x) => 1 - Math.abs(2 * x - 1),
+  sawUp: (x) => x,
+  sawDown: (x) => 1 - x,
+  square: (x) => (x < 0.5 ? 1 : 0),
+};
+
+// LFO: a wave across time moves one quality of each selected note, read at its start.
+// `target` velocity (lo..hi), pitch (±`depth` semitones around the note's own, snapped to
+// `scale` when given), length (the note's own times 2^(±depth/12·…): `lo`..`hi` as factors) or
+// chance (lo..hi, 0..1). `rate` is cycles per beat, `phase` 0..1 where it starts (at the
+// selection's first start), `amount` (0..1) how far each note moves from its own value.
+export function lfo(notes, ids, { target = 'velocity', wave = 'sine', rate = 0.25, phase = 0, amount = 1, lo = 40, hi = 127, depth = 12, scale = null } = {}) {
+  const sel = selected(notes, ids);
+  if (!sel.length) return notes;
+  const f = LFO_WAVES[wave] || LFO_WAVES.sine;
+  const a = notes[sel[0]].t;
+  const m = clamp(amount, 0, 1);
+  const out = notes.slice();
+  for (const i of sel) {
+    const n = notes[i];
+    const x = (((n.t - a) * rate + phase) % 1 + 1) % 1;
+    const y = f(x);
+    if (target === 'pitch') {
+      let p = Math.round(n.p + m * depth * (2 * y - 1));
+      if (scale) p = snapToScale(p, scale);
+      out[i] = { ...n, p: clamp(p, 0, 127) };
+    } else if (target === 'length') {
+      const k = lo + y * (hi - lo);
+      out[i] = { ...n, d: Math.max(MIN_LEN, n.d * (1 + m * (k - 1))) };
+    } else if (target === 'chance') {
+      const c = clamp(n.chance ?? 1, 0, 1);
+      const want = clamp(lo + y * (hi - lo), 0, 1);
+      const next = Math.round((c + m * (want - c)) * 100) / 100;
+      const { chance, ...rest } = n;
+      out[i] = next >= 1 ? rest : { ...rest, chance: next };
+    } else {
+      out[i] = { ...n, v: vel(n.v + m * (lo + y * (hi - lo) - n.v)) };
+    }
+  }
+  return out;
+}
+
+// Ornament: decorations added before or on each selected note. `type` grace (one note `gap`
+// beats before, `interval` semitones away, `soft` of its velocity: Flam's), mordent (the note,
+// a neighbour `interval` away and the note again, each `gap` long, at its start; the note itself
+// starts after them), trill (the note and its neighbour alternating every `gap` for its whole
+// length) or turn (above, the note, below, the note, each `gap` at its start). The new notes
+// and the originals stay selected.
+export function ornament(notes, ids, { type = 'grace', gap = 1 / 32, interval = 1, soft = 0.8 } = {}) {
+  if (type === 'grace') return flam(notes, ids, { gap, interval: -interval, soft });
+  const s = scope(notes, ids);
+  const out = [];
+  const sel = new Set();
+  const push = (m) => { sel.add(out.length); out.push(m); };
+  notes.forEach((n, i) => {
+    if (!s.has(i) || !n) { out.push(n); return; }
+    const g = Math.max(MIN_LEN, gap);
+    const up = clamp(n.p + interval, 0, 127), down = clamp(n.p - interval, 0, 127);
+    const { bend, slide, pressure, ...rest } = n;
+    const piece = (p, t, d, v = n.v) => push({ ...rest, p, t, d: Math.max(MIN_LEN, d), v: vel(v) });
+    if (type === 'trill') {
+      const count = Math.max(1, Math.floor(n.d / g + EPS));
+      for (let k = 0; k < count; k++) piece(k % 2 ? up : n.p, n.t + k * g, k === count - 1 ? n.d - k * g : g, k ? n.v * soft : n.v);
+      return;
+    }
+    const steps = type === 'turn' ? [up, n.p, down] : [n.p, up];
+    if (n.d <= steps.length * g + EPS) { push(n); return; }
+    steps.forEach((p, k) => piece(p, n.t + k * g, g, k ? n.v * soft : n.v));
+    push({ ...n, t: n.t + steps.length * g, d: n.d - steps.length * g });
+  });
+  return { notes: out, ids: sel };
 }

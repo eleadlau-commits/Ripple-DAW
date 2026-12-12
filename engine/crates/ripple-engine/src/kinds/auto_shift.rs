@@ -8,6 +8,19 @@
 //! The pitch is found by YIN ([`PitchTracker`], shared with the Vocoder's pitch-tracking
 //! carrier) on a 12 kHz copy of the input, every 256 frames.
 //!
+//! **MIDI sidechain** (MIDI on): the notes it hears set the target instead of the scale (the
+//! last one still held; with none held it lets go), the voice moved to that note in its nearest
+//! octave. On an instrument track the notes are the track's own; on an audio track, those of
+//! its MIDI From ([`crate::chain::KindInfo::notes`]).
+//!
+//! **Formants**: Formant moves the voice's formants (±12 semitones), and Keep Formants holds them
+//! where they were while the pitch moves (else they move with the pitch, as a plain shift does).
+//! Either way it works by linear prediction: the input's spectral envelope (LPC, order
+//! [`LPC_ORDER`], every 256 frames by the autocorrelation method and Levinson-Durbin) is taken out
+//! before the shift (whitening, an FIR) and an envelope put back after it (an all-pole filter):
+//! the input's own envelope read at a stretched time scale, which is the same envelope moved up
+//! or down in frequency. With neither control in use it is skipped.
+//!
 //! Sources (published; no code copied):
 //! * YIN: A. de Cheveigné and H. Kawahara, "YIN, a fundamental frequency estimator for speech
 //!   and music", JASA 111(4), 2002 (the difference function, its cumulative mean normalised
@@ -15,7 +28,12 @@
 //! * the correction as a glide of the shift towards the nearest scale note, its speed set by a
 //!   retune time: H. A. Hildebrand's description in US patent 5,973,252 (1999, expired), and
 //!   the "Auto Shift" chapter of Ableton's public Live 12 manual for which controls it has;
-//! * the shifter: WSOLA (Verhelst & Roelands, ICASSP 1993), as `shifter.rs` cites.
+//! * the shifter: WSOLA (Verhelst & Roelands, ICASSP 1993), as `shifter.rs` cites;
+//! * linear prediction and its use to keep or move formants: J. Makhoul, "Linear prediction: a
+//!   tutorial review", Proc. IEEE 63(4), 1975 (autocorrelation method, Levinson-Durbin); the
+//!   source-filter shift as in Zölzer (ed.), *DAFX*, 2nd ed., ch. 8 ("formant preservation");
+//! * the MIDI sidechain and formant controls: the "Auto Shift" chapter of Ableton's public
+//!   Live 12 manual.
 //!
 //! Its rings are made with the device (control side); nothing is allocated after.
 
@@ -31,6 +49,7 @@ pub const FLOATS: usize = AUTO_SHIFT_FLOATS;
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoShift", FLOATS, Role::Audio, |_| {
     Box::new(AutoShiftUnit(AutoShift::new()))
 })
+.notes()
 .bench("Auto Shift (C major, fast retune, vibrato)", || {
     AutoShiftSettings {
         scale: 1,
@@ -50,6 +69,9 @@ impl Unit for AutoShiftUnit {
     }
     fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
         self.0.process(l, r);
+    }
+    fn notes(&mut self, events: &[crate::NoteEvent]) {
+        self.0.notes(events);
     }
     fn tail(&self, _frames_per_beat: f64) -> u64 {
         if self.0.s.on {
@@ -219,7 +241,7 @@ pub fn yin(x: &[f32], w: usize, lo: usize, hi: usize) -> Option<(f32, f32)> {
 
 // ---- Settings ----
 
-pub const AUTO_SHIFT_FLOATS: usize = 12;
+pub const AUTO_SHIFT_FLOATS: usize = 15;
 
 /// The scales, as twelve bits from the root (bit k: k semitones up is in it), in the page's
 /// order (`core/devices/auto-shift.js` AUTO_SHIFT_SCALES).
@@ -258,6 +280,12 @@ pub struct AutoShiftSettings {
     pub low: f32,
     pub high: f32,
     pub mix: f32,
+    /// MIDI sidechain: the notes it hears set the target.
+    pub midi: bool,
+    /// Formant shift, semitones (-12..12).
+    pub formant: f32,
+    /// Formants stay where they were while the pitch moves.
+    pub keep: bool,
 }
 
 impl Default for AutoShiftSettings {
@@ -275,13 +303,16 @@ impl Default for AutoShiftSettings {
             low: 70.0,
             high: 1000.0,
             mix: 1.0,
+            midi: false,
+            formant: 0.0,
+            keep: false,
         }
     }
 }
 
 impl AutoShiftSettings {
     /// on, root, scale, retune (ms), amount, semitones, cents, vibrato, vibrato rate (Hz), low
-    /// (Hz), high (Hz), mix.
+    /// (Hz), high (Hz), mix, MIDI, formant (semitones), keep formants.
     pub fn to_floats(&self) -> [f32; AUTO_SHIFT_FLOATS] {
         [
             self.on as u32 as f32,
@@ -296,6 +327,9 @@ impl AutoShiftSettings {
             self.low,
             self.high,
             self.mix,
+            self.midi as u32 as f32,
+            self.formant,
+            self.keep as u32 as f32,
         ]
     }
 
@@ -315,6 +349,9 @@ impl AutoShiftSettings {
             low,
             high: at(10).clamp(low * 1.5, 1500.0),
             mix: at(11).clamp(0.0, 1.0),
+            midi: at(12) >= 0.5,
+            formant: at(13).clamp(-12.0, 12.0),
+            keep: at(14) >= 0.5,
         }
     }
 }
@@ -356,6 +393,164 @@ pub fn retune_step(ms: f32, n: usize) -> f32 {
     }
 }
 
+/// The correction that takes `note` (fractional) to MIDI note `target` in its nearest octave.
+pub fn to_note(note: f32, target: u8) -> f32 {
+    let d = target as f32 - note;
+    d - 12.0 * (d / 12.0).round()
+}
+
+/// The LPC order the formant control uses.
+pub const LPC_ORDER: usize = 24;
+/// The analysis window, frames, and the ring it is read from (room for a stretch of 2).
+const LPC_WINDOW: usize = 1024;
+const LPC_RING: usize = 4096;
+
+/// Levinson-Durbin: the prediction coefficients `a[1..=p]` (a[0] = 1) of an autocorrelation
+/// `r[0..=p]`, and the prediction error's power. A silent input gives a = (1, 0, ...).
+pub fn levinson(r: &[f32; LPC_ORDER + 1], a: &mut [f32; LPC_ORDER + 1]) -> f32 {
+    *a = [0.0; LPC_ORDER + 1];
+    a[0] = 1.0;
+    let mut err = r[0];
+    if err <= 1e-9 {
+        return 0.0;
+    }
+    let mut tmp = [0.0f32; LPC_ORDER + 1];
+    for i in 1..=LPC_ORDER {
+        let mut acc = r[i];
+        for j in 1..i {
+            acc += a[j] * r[i - j];
+        }
+        let k = (-acc / err).clamp(-0.999, 0.999);
+        tmp[..i].copy_from_slice(&a[..i]);
+        for j in 1..i {
+            a[j] = tmp[j] + k * tmp[i - j];
+        }
+        a[i] = k;
+        err *= 1.0 - k * k;
+        if err <= 1e-12 {
+            break;
+        }
+    }
+    err
+}
+
+/// The formant stage: the whitening and colouring filters and their analysis.
+pub struct Formants {
+    ring: Box<[f32]>,
+    write: usize,
+    count: usize,
+    win: Box<[f32]>,
+    /// The input's envelope (whitening) and the one put back (colouring), and the gain
+    /// between them.
+    a_in: [f32; LPC_ORDER + 1],
+    a_out: [f32; LPC_ORDER + 1],
+    gain: f32,
+    /// Per channel: the whitening FIR's past inputs and the colouring filter's past outputs.
+    fir: [[f32; LPC_ORDER]; 2],
+    iir: [[f32; LPC_ORDER]; 2],
+}
+
+impl Formants {
+    fn new() -> Self {
+        let mut a = [0.0; LPC_ORDER + 1];
+        a[0] = 1.0;
+        Self {
+            ring: vec![0.0; LPC_RING].into_boxed_slice(),
+            write: 0,
+            count: 0,
+            win: (0..LPC_WINDOW)
+                .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / LPC_WINDOW as f32).cos())
+                .collect(),
+            a_in: a,
+            a_out: a,
+            gain: 1.0,
+            fir: [[0.0; LPC_ORDER]; 2],
+            iir: [[0.0; LPC_ORDER]; 2],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.fir = [[0.0; LPC_ORDER]; 2];
+        self.iir = [[0.0; LPC_ORDER]; 2];
+    }
+
+    /// The envelope of the window read `stretch` times faster (formants moved up by it).
+    fn analyse(&self, stretch: f32, a: &mut [f32; LPC_ORDER + 1]) -> f32 {
+        let mask = LPC_RING - 1;
+        let mut x = [0.0f32; LPC_WINDOW];
+        for (i, v) in x.iter_mut().enumerate() {
+            let back = (LPC_WINDOW - 1 - i) as f32 * stretch + 1.0;
+            let w = back as usize;
+            let t = back - w as f32;
+            let p = self.ring[self.write.wrapping_sub(w) & mask];
+            let q = self.ring[self.write.wrapping_sub(w + 1) & mask];
+            *v = (p + (q - p) * t) * self.win[i];
+        }
+        let mut r = [0.0f32; LPC_ORDER + 1];
+        for (lag, rv) in r.iter_mut().enumerate() {
+            let mut acc = 0.0f32;
+            for j in lag..LPC_WINDOW {
+                acc += x[j] * x[j - lag];
+            }
+            *rv = acc;
+        }
+        // A touch of white noise and lag windowing keep the filter well-behaved.
+        r[0] *= 1.0 + 1e-4;
+        for (lag, rv) in r.iter_mut().enumerate().skip(1) {
+            let g = lag as f32 * 0.002;
+            *rv *= (-0.5 * g * g).exp();
+        }
+        levinson(&r, a)
+    }
+
+    /// Takes in one frame of the (mono) input; every 256 frames the envelopes are found again,
+    /// the put-back one stretched by `stretch`.
+    #[inline]
+    fn listen(&mut self, x: f32, stretch: f32) {
+        self.ring[self.write] = x;
+        self.write = (self.write + 1) & (LPC_RING - 1);
+        self.count += 1;
+        if self.count >= HOP {
+            self.count = 0;
+            let (mut a, mut b) = ([0.0; LPC_ORDER + 1], [0.0; LPC_ORDER + 1]);
+            let e_in = self.analyse(1.0, &mut a);
+            let e_out = self.analyse(stretch, &mut b);
+            if e_in > 1e-9 && e_out > 1e-9 {
+                self.a_in = a;
+                self.a_out = b;
+                self.gain = (e_out / e_in).sqrt().clamp(0.1, 10.0);
+            }
+        }
+    }
+
+    /// Takes the envelope out of channel `c`'s frame.
+    #[inline]
+    fn whiten(&mut self, c: usize, x: f32) -> f32 {
+        let h = &mut self.fir[c];
+        let mut y = x;
+        for j in 0..LPC_ORDER {
+            y += self.a_in[j + 1] * h[j];
+        }
+        h.copy_within(0..LPC_ORDER - 1, 1);
+        h[0] = x;
+        y
+    }
+
+    /// Puts the (moved) envelope back on channel `c`'s frame.
+    #[inline]
+    fn colour(&mut self, c: usize, e: f32) -> f32 {
+        let h = &mut self.iir[c];
+        let mut y = e * self.gain;
+        for j in 0..LPC_ORDER {
+            y -= self.a_out[j + 1] * h[j];
+        }
+        let y = if y.is_finite() { y.clamp(-8.0, 8.0) } else { 0.0 };
+        h.copy_within(0..LPC_ORDER - 1, 1);
+        h[0] = y;
+        y
+    }
+}
+
 // ---- The DSP ----
 
 /// Frames between updates of the shift.
@@ -365,6 +560,10 @@ pub struct AutoShift {
     s: AutoShiftSettings,
     tracker: PitchTracker,
     shifter: Shifter,
+    formants: Formants,
+    /// MIDI sidechain: the notes held, the one it aims at.
+    held: [bool; 128],
+    target: Option<u8>,
     /// The correction aimed at and applied now, semitones.
     aim: f32,
     corr: f32,
@@ -386,6 +585,9 @@ impl AutoShift {
             s: AutoShiftSettings::default(),
             tracker: PitchTracker::default(),
             shifter,
+            formants: Formants::new(),
+            held: [false; 128],
+            target: None,
             aim: 0.0,
             corr: 0.0,
             vib: 0.0,
@@ -400,9 +602,41 @@ impl AutoShift {
     }
 
     pub fn set(&mut self, s: &AutoShiftSettings) {
+        if self.formant_stage() != (s.keep || s.formant != 0.0) {
+            self.formants.clear();
+        }
+        if !s.midi {
+            self.held = [false; 128];
+            self.target = None;
+        }
         self.s = *s;
         self.tracker.range(s.low, s.high);
         self.shift(0.0);
+    }
+
+    /// The MIDI sidechain's notes for this block: the last one still held is the target.
+    pub fn notes(&mut self, events: &[crate::NoteEvent]) {
+        if !self.s.midi {
+            return;
+        }
+        for e in events.iter().filter(|e| e.is_note()) {
+            let p = e.pitch & 127;
+            self.held[p as usize] = e.on;
+            if e.on {
+                self.target = Some(p);
+            } else if self.target == Some(p) {
+                self.target = (0..128u8).rev().find(|&q| self.held[q as usize]);
+            }
+        }
+    }
+
+    /// The note it aims at (MIDI sidechain), for tests and the card.
+    pub fn target(&self) -> Option<u8> {
+        self.target
+    }
+
+    fn formant_stage(&self) -> bool {
+        self.s.keep || self.s.formant != 0.0
     }
 
     fn shift(&mut self, semis: f32) {
@@ -413,7 +647,8 @@ impl AutoShift {
             semis: semis.clamp(-24.0, 24.0),
             fine: 0.0,
             window_ms: 30.0,
-            mix: s.mix,
+            // With the formant stage, the dry sound is mixed after it.
+            mix: if self.formant_stage() { 1.0 } else { s.mix },
             ..ShifterSettings::default()
         });
     }
@@ -430,13 +665,16 @@ impl AutoShift {
             let m = (n - done).min(STEP);
             for i in done..done + m {
                 if self.tracker.push(0.5 * (left[i] + right[i])) {
-                    self.aim = match self.tracker.pitch() {
-                        Some(hz) => {
+                    self.aim = match (self.tracker.pitch(), s.midi, self.target) {
+                        (Some(hz), true, Some(t)) => to_note(note_of(hz), t),
+                        // MIDI with no note held: let go.
+                        (_, true, None) => 0.0,
+                        (Some(hz), false, _) => {
                             let note = note_of(hz);
                             nearest_in_scale(note, s.root, mask) - note
                         }
                         // Unvoiced: let go of the correction.
-                        None => 0.0,
+                        (None, ..) => 0.0,
                     };
                 }
             }
@@ -445,8 +683,28 @@ impl AutoShift {
             let vibrato = s.vibrato * (std::f32::consts::TAU * self.vib).sin();
             let semis = s.amount * self.corr + s.semis + s.cents * 0.01 + vibrato;
             self.shift(semis);
-            self.shifter
-                .process(&mut left[done..done + m], &mut right[done..done + m]);
+            if self.formant_stage() {
+                // Formants moved by Formant, and with the pitch unless kept.
+                let moved = s.formant + if s.keep { 0.0 } else { semis };
+                let stretch = (moved / 12.0).exp2().clamp(0.5, 2.0);
+                let mut dry = [[0.0f32; 2]; STEP];
+                for (k, i) in (done..done + m).enumerate() {
+                    dry[k] = [left[i], right[i]];
+                    self.formants.listen(0.5 * (left[i] + right[i]), stretch);
+                    left[i] = self.formants.whiten(0, left[i]);
+                    right[i] = self.formants.whiten(1, right[i]);
+                }
+                self.shifter
+                    .process(&mut left[done..done + m], &mut right[done..done + m]);
+                for (k, i) in (done..done + m).enumerate() {
+                    let (wl, wr) = (self.formants.colour(0, left[i]), self.formants.colour(1, right[i]));
+                    left[i] = dry[k][0] + s.mix * (wl - dry[k][0]);
+                    right[i] = dry[k][1] + s.mix * (wr - dry[k][1]);
+                }
+            } else {
+                self.shifter
+                    .process(&mut left[done..done + m], &mut right[done..done + m]);
+            }
             done += m;
         }
         crate::fx2::flush(&mut self.corr);
@@ -559,5 +817,104 @@ mod tests {
             a.process(x, y);
         }
         assert!((crossings_hz(&l[24_000..]) - 452.0).abs() < 4.0);
+    }
+
+    #[test]
+    fn the_midi_sidechain_sets_the_note() {
+        // 452 Hz (A4 + 47 cents) with G4 (67) held: it goes to 392 Hz; let go, it is left alone.
+        let mut a = AutoShift::new();
+        a.set(&AutoShiftSettings { retune_ms: 0.0, midi: true, ..Default::default() });
+        a.notes(&[crate::NoteEvent::note(0, true, 67, 0.8)]);
+        assert_eq!(a.target(), Some(67));
+        let mut l = sine(452.0, 48_000);
+        let mut r = l.clone();
+        for (x, y) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            a.process(x, y);
+        }
+        let hz = crossings_hz(&l[24_000..]);
+        assert!((hz - 392.0).abs() < 4.0, "{hz}");
+        // An octave away is the nearest octave.
+        assert!((to_note(69.47, 43) - (-2.47)).abs() < 1e-3);
+        a.notes(&[crate::NoteEvent::note(0, false, 67, 0.0)]);
+        assert_eq!(a.target(), None);
+        let mut l = sine(452.0, 48_000);
+        let mut r = l.clone();
+        for (x, y) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            a.process(x, y);
+        }
+        assert!((crossings_hz(&l[24_000..]) - 452.0).abs() < 4.0);
+        // Old songs (12 numbers) have neither.
+        let old = AutoShiftSettings::from_floats(&AutoShiftSettings::default().to_floats()[..12]);
+        assert!(!old.midi && !old.keep && old.formant == 0.0);
+    }
+
+    /// A 150 Hz buzz through a resonance at `formant` Hz.
+    fn vowel(formant: f32, n: usize) -> Vec<f32> {
+        let w = std::f32::consts::TAU * formant / FS;
+        let (r, mut y1, mut y2) = (0.995f32, 0.0f32, 0.0f32);
+        (0..n)
+            .map(|i| {
+                let x = if i % 320 == 0 { 1.0 } else { 0.0 };
+                let y = x + 2.0 * r * w.cos() * y1 - r * r * y2;
+                y2 = y1;
+                y1 = y;
+                0.02 * y
+            })
+            .collect()
+    }
+
+    /// The frequency of the strongest of the first 30 harmonics of `f0` in `x`.
+    fn loudest_harmonic(x: &[f32], f0: f32) -> f32 {
+        (1..30)
+            .map(|h| {
+                let f = f0 * h as f32;
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for (i, &v) in x.iter().enumerate() {
+                    let p = std::f64::consts::TAU * f as f64 * i as f64 / FS as f64;
+                    re += v as f64 * p.cos();
+                    im += v as f64 * p.sin();
+                }
+                (f, re * re + im * im)
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn keep_formants_holds_the_resonance_while_the_pitch_moves() {
+        // Up 7 semitones: a plain shift moves the 1 kHz resonance to 1.5 kHz; kept, it stays.
+        let x = vowel(1000.0, 48_000);
+        let run = |keep: bool| {
+            let mut a = AutoShift::new();
+            a.set(&AutoShiftSettings { amount: 0.0, semis: 7.0, keep, ..Default::default() });
+            let (mut l, mut r) = (x.clone(), x.clone());
+            for (p, q) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+                a.process(p, q);
+            }
+            assert!(l.iter().all(|v| v.is_finite()));
+            loudest_harmonic(&l[24_000..], 150.0 * ratio7())
+        };
+        let moved = run(false);
+        let kept = run(true);
+        assert!((moved - 1500.0).abs() < 250.0, "{moved}");
+        assert!((kept - 1000.0).abs() < 250.0, "{kept}");
+    }
+
+    fn ratio7() -> f32 {
+        (7.0f32 / 12.0).exp2()
+    }
+
+    #[test]
+    fn levinson_finds_a_one_pole_process() {
+        // r[k] = 0.9^k: the process x[n] = 0.9 x[n-1] + e, so a1 = -0.9 and the rest 0.
+        let mut r = [0.0f32; LPC_ORDER + 1];
+        for (k, v) in r.iter_mut().enumerate() {
+            *v = 0.9f32.powi(k as i32);
+        }
+        let mut a = [0.0; LPC_ORDER + 1];
+        let e = levinson(&r, &mut a);
+        assert!((a[1] + 0.9).abs() < 1e-3 && a[2].abs() < 1e-3, "{a:?}");
+        assert!((e - 0.19).abs() < 1e-3);
     }
 }
