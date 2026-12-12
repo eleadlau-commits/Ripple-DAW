@@ -220,6 +220,19 @@ void rpd_clear_log(rpd_instance *x)
     x->data->log[0] = 0;
 }
 
+size_t rpd_log_take(rpd_instance *x, char *buf, size_t max)
+{
+    rpd_data *d = x->data;
+    size_t n = d->loglen < max ? d->loglen : max;
+    if (!n)
+        return 0;
+    memcpy(buf, d->log, n);
+    memmove(d->log, d->log + n, d->loglen - n);
+    d->loglen -= n;
+    d->log[d->loglen] = 0;
+    return n;
+}
+
 /* sched_tick() without the message queue (its mutex) or polling a GUI. */
 static void tick_now(void)
 {

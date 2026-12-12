@@ -376,7 +376,7 @@ button.ses-rec.on, button.ses-arr-rec.on { background: #ff4d5e; border-color: #f
 .pp-field, .pp-check { display: flex; align-items: center; gap: 4px; color: var(--muted); }
 .pp-check input { accent-color: var(--accent); margin: 0; }
 /* ---- What a track plays; the Sampler and the Drum Rack ---- */
-.inst-pick { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3px; margin-top: 2px; }
+.inst-pick { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3px; margin-top: 2px; /* It scrolls in its column once the instruments outgrow the panel. */ flex: 0 1 auto; min-height: 0; overflow-y: auto; align-content: start; }
 button.inst-choice { padding: 2px 3px; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; text-align: center; border-radius: 5px; background: #0d0f14; color: var(--muted); border-color: transparent; }
 button.inst-choice:hover:not(:disabled) { color: var(--text); border-color: var(--line); }
 button.inst-choice.on { background: var(--accent); color: #031316; border-color: var(--accent); font-weight: 600; }
@@ -987,3 +987,44 @@ button.pt-aud { width: 22px; height: 22px; padding: 0; align-self: center; font-
 button.pt-aud.on { background: var(--c); border-color: var(--c); color: #0d0f14; }
 .pt-sel { position: absolute; background: rgba(255, 255, 255, 0.18); outline: 1px solid rgba(255, 255, 255, 0.6); pointer-events: none; border-radius: 2px; }
 .pt-ph { position: absolute; top: 0; bottom: 0; width: 1px; left: calc(var(--nw) + (100% - var(--nw)) * var(--ph, 0)); background: #fff; opacity: 0.8; pointer-events: none; }
+.pd-warn { color: #e8a33a; margin-left: 6px; font-size: 12px; cursor: help; }
+.pd-library { font-size: 11px; max-width: 130px; }
+.pd-tabs { display: flex; gap: 2px; margin: 6px 0 4px; }
+.pd-tab { font-size: 11px; padding: 2px 8px; border-radius: 4px; background: transparent; border: 1px solid rgba(255,255,255,0.12); color: inherit; opacity: 0.7; cursor: pointer; }
+.pd-tab.on { opacity: 1; background: rgba(255,255,255,0.1); }
+.pd-params { border-collapse: collapse; font-size: 11px; }
+.pd-params th { text-align: left; font-weight: 500; opacity: 0.6; padding: 1px 8px 3px 0; }
+.pd-params td { padding: 1px 8px 1px 0; white-space: nowrap; }
+.pd-params .pd-recv { font-family: ui-monospace, monospace; opacity: 0.75; }
+.pd-console { font: 11px/1.35 ui-monospace, monospace; max-height: 140px; width: 300px; overflow: auto; margin: 4px 0; padding: 4px 6px; background: rgba(0,0,0,0.25); border-radius: 4px; white-space: pre-wrap; }
+.pd-alloc { display: block; font-size: 11px; opacity: 0.7; max-width: 300px; }
+.pd-alloc.bad { color: #e8a33a; opacity: 1; }
+/* External Audio Effect and External Instrument (core/devices/external-*.js) */
+.ext-route select.ext-select { background: #1c1f27; color: inherit; border: 1px solid #343a48; border-radius: 4px; font: inherit; font-size: 11px; padding: 2px 4px; max-width: 150px; }
+.ext-peak { display: flex; flex-direction: column; gap: 3px; min-width: 56px; }
+.ext-peak-bar { height: 6px; background: #20242d; border-radius: 3px; overflow: hidden; }
+.ext-peak-fill { height: 100%; width: 0; background: #7ee081; transition: width 80ms linear; }
+.ext-ping.on { background: #3b6c8f; }
+.ext-ping-note { min-width: 120px; }
+
+/* The CV set and MIDI Monitor (core/devices/cv-*.js, midi-monitor.js). */
+.cv-select { font-size: 11px; max-width: 84px; padding: 2px 4px; background: #0d0f14; color: var(--text); border: 1px solid var(--line); border-radius: 5px; }
+.cv-reading { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); align-self: center; white-space: nowrap; }
+.cv-note { font-size: 11px; color: var(--muted, #8a90a0); max-width: 260px; align-self: center; }
+.cv-triggers { display: grid; grid-template-columns: repeat(4, auto); gap: 4px 10px; }
+.cv-trigger { display: flex; gap: 4px; align-items: end; }
+.midi-monitor-list { display: flex; flex-direction: column; min-width: 380px; max-height: 220px; overflow-y: auto; font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.midi-monitor-row { display: grid; grid-template-columns: 150px 120px 60px 50px; gap: 6px; padding: 1px 4px; color: var(--text); }
+.midi-monitor-row:nth-child(odd) { background: rgba(255, 255, 255, 0.03); }
+.midi-monitor-row.empty { display: block; color: var(--muted, #8a90a0); }
+/* Browser round four: the background analysis's progress, Swap to similar's ‹ ›, a row dragged
+   onto the mixer's device slots. */
+.br-scan { flex: none; display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; }
+.br-scan[hidden] { display: none; }
+.br-scan i { display: block; width: 46px; height: 4px; border-radius: 2px; background: #222632; overflow: hidden; }
+.br-scan b { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.2s; }
+.swap-sim { display: inline-flex; flex: none; gap: 1px; }
+.swap-sim .dev-btn { padding: 0 6px; font-size: 13px; line-height: 16px; }
+.swap-sim .swap-prev { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.swap-sim .swap-next { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.mix-slots.drop-hot { outline: 1px dashed var(--accent); outline-offset: 1px; }

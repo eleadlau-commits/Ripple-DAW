@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as L from '../../../core/lite.js';
-import { sideOf, rowKind, rowSide, contextOf, fit, contextRows, stepGroup, openContextual, CONTEXT_EVENT } from './contextual.js';
+import { sideOf, rowKind, rowSide, contextOf, fit, contextRows, stepGroup, openContextual, CONTEXT_EVENT, chainEndTarget, trackTarget, dropIndex } from './contextual.js';
 
 const rows = [
   { id: 'inst-synth', kind: 'instrument', inst: 'synth' },
@@ -83,4 +83,46 @@ test('openContextual sends the target to the browser', () => {
     if (was) globalThis.dispatchEvent = was; else delete globalThis.dispatchEvent;
   }
   assert.deepEqual(got, [{ lane: 2, id: null, index: 1 }]);
+});
+
+test('the chain\'s end: audio effects, or an instrument for a MIDI track without one', () => {
+  const audio = { lane: 2, devices: [{ id: 'echo', kind: 'echo' }] };
+  assert.deepEqual(chainEndTarget(audio, 2), { lane: 2, id: null, index: null, side: 'audio', name: 'End of the chain' });
+  assert.equal(contextOf(chainEndTarget(audio, 2)).side, 'audio');
+  const bare = { lane: 1, instrument: {}, devices: [] };
+  const t = chainEndTarget(bare, 1);
+  assert.equal(t.inst, true);
+  assert.equal(contextOf(t).side, 'instrument');
+  // With its instrument, the end takes audio effects.
+  assert.equal(chainEndTarget({ ...bare, devices: [{ id: 'synth', kind: 'synth' }] }, 1).side, 'audio');
+  const master = { lane: L.MASTER_LANE, master: true, devices: [] };
+  assert.ok(contextOf(chainEndTarget(master, L.MASTER_LANE)).master);
+  assert.equal(chainEndTarget({ group: true, devices: [] }, 3), null, 'a group has no chain');
+  assert.equal(chainEndTarget(null, 0), null);
+});
+
+test('the track header browses for the instrument in its place, or into the chain', () => {
+  const midi = { lane: 0, instrument: {}, devices: [{ id: 'arp', kind: 'midiArp' }, { id: 'drift', kind: 'drift' }] };
+  const t = trackTarget(midi);
+  assert.equal(t.inst, true);
+  assert.equal(t.kind, 'drift');
+  assert.equal(t.id, null);
+  const c = contextOf(t);
+  const r = contextRows(rows, c).map((x) => x.id);
+  assert.deepEqual(r.slice(0, 2), ['inst-drift', 'fpd-Warm Pad'], 'its own instrument first');
+  assert.ok(!r.includes('dev-echo'));
+  const audio = trackTarget({ lane: 4, devices: [] });
+  assert.equal(audio.side, 'audio');
+  assert.equal(audio.lane, 4);
+  assert.equal(trackTarget({ lane: 5, group: true }), null);
+  assert.equal(trackTarget(undefined), null);
+});
+
+test('a drop on the mixer\'s slots lands before the row under its upper half', () => {
+  const rects = [{ top: 0, bottom: 18 }, { top: 19, bottom: 37 }, { top: 38, bottom: 56 }];
+  assert.equal(dropIndex(rects, 2), 0);
+  assert.equal(dropIndex(rects, 12), 1);
+  assert.equal(dropIndex(rects, 30), 2);
+  assert.equal(dropIndex(rects, 50), 3, 'the lower half of the last: the end');
+  assert.equal(dropIndex([], 5), 0);
 });

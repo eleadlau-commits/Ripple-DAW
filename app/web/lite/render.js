@@ -25,6 +25,8 @@
 //   returns: returnsOf(room) (optional: every return track, as tracks are), tempo: { bpm, beats, offset } (optional; the delay follows it),
 //   tempoMap: { points, meters, offset } (optional: the tempo as it changes, engine.js tempoMap),
 //   start, end: frames to render,
+//   pd: { wasm, texts } (optional): Pure Data (ripple_pd.wasm's bytes) and the song's patches'
+//          texts, so its patch devices play (pd-web.js pdJobOf); without it they pass through
 //   stems: [lane] (optional): tracks, groups and returns (RETURN_LANE + r) tapped after their
 //          faders in the same pass; the result's `stems` holds each one's { lane, left, right }
 // }
@@ -36,7 +38,8 @@ import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
 import { wavFloat32, wavPcm } from './wav.js';
 import { applyDevices, MASTER, RETURN_LANE } from './mixwasm.js';
 import { DeviceSlots, devicesMessage, masterDevices, sendsOnly } from '../../../core/lite.js';
-import { WASM_ENV } from './wasmenv.js';
+import { WASM_ENV, wasmEnv } from './wasmenv.js';
+import { PdBridge, registerPatch } from './pd-bridge.js';
 
 // An owner's free device chain as the engine message: the one the page sent (`devicesMsg`, by
 // the slots its automation uses) or made here from `devices`.
@@ -88,8 +91,24 @@ export function linedUp(a, n, lag, total) {
   return len > 0 ? [from, at, len] : null;
 }
 
+// An engine for rendering `job`: with Pd of its own and the song's patches when it has some.
+export function engineFor(wasm, job) {
+  if (!job?.pd?.wasm) return new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
+  const pd = new PdBridge();
+  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), wasmEnv(pd)).exports;
+  pd.attach(w);
+  try {
+    pd.load(job.pd.wasm);
+    w.rl_pd_ready();
+  } catch (e) {
+    console.warn('Pd did not load for the render:', e); // the patches pass through
+  }
+  for (const text of job.pd.texts || []) registerPatch(w, text);
+  return w;
+}
+
 export function render(wasm, job, progress = () => {}) {
-  const w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
+  const w = engineFor(wasm, job);
   const tracks = Math.max(1, ...job.tracks.map((t) => t.lane + 1), ...job.clips.map((c) => c.track + 1), ...(job.midi || []).map((c) => c.track + 1));
   const perTrack = Math.max(1, ...countBy(job.clips.map((c) => c.track)), ...countBy((job.midi || []).map((c) => c.track)));
   w.rl_init(BLOCK, tracks, perTrack, RENDER_LATENCY);

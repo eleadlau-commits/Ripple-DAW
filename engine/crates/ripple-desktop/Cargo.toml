@@ -16,6 +16,8 @@ asio = ["ripple-native/asio"]
 [dependencies]
 ripple-native = { path = "../ripple-native" }
 ripple-engine = { path = "../ripple-engine" }
+# Separate to Stems on the desktop: Demucs through ONNX Runtime (ripple-plugin-stems's jobs).
+ripple-plugin-stems = { path = "../ripple-plugin-stems" }
 serde_json = "1"
 
 # The window and its web view: Windows only (WebView2). Elsewhere the binary only says so, so
