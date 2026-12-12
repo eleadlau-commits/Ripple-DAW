@@ -41,3 +41,7 @@ import './expression-control.js';
 import './envelope-midi.js';
 
 export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS, registerDevice, registerInstrument, instrumentFloats } from './registry.js';
+// Patch devices (Pure Data patches through libpd: Max for Live's analogue).
+import './pd-effect.js';
+import './pd-midi.js';
+import './pd-instrument.js';

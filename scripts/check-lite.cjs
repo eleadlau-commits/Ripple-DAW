@@ -626,6 +626,22 @@ const shot = process.argv[3];
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
     }
+    // A Patch Effect in the browser (no Pd here): its card says the sound passes through, has a
+    // knob for each of its patch's parameters and no Edit in Pd, and the level stays as it was.
+    {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="pdEffect"]');
+      await page.waitForSelector('#devices .device.pdpatch .pd-note');
+      assert.match(await page.textContent('#devices .device.pdpatch .pd-note'), /passes through/);
+      assert.equal(await page.locator('#devices .device.pdpatch .pd-edit').count(), 0, 'no Edit in Pd in the browser');
+      assert.ok(await page.locator('#devices .device.pdpatch .pd-load').count() === 1, 'Load… is there');
+      await page.waitForSelector('#devices .device.pdpatch .param >> text=gain');
+      const level = await levelOf();
+      assert.ok(Math.abs(20 * Math.log10(Math.max(level, 1e-6) / plain)) < 1, `the patch passes the sound through: ${plain} → ${level}`);
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
+    }
     // Round four (devices4.js cards): each comes in from "+" with its card and picture, on and
     // last; the ones that colour the sound loudly change the level; then each goes again.
     const hard4 = {
@@ -1112,6 +1128,7 @@ const shot = process.argv[3];
     await page.click('#devices .smp-flags [data-flag="loop"]');
     await page.waitForFunction(() => ripple.song.tracks()[5].sampler.loop);
     await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
+    await page.locator('#devices .smp-play').scrollIntoViewIfNeeded(); // the card may be taller than the panel
     const play = await page.locator('#devices .smp-play').boundingBox();
     await page.mouse.move(play.x + 5, play.y + 5);
     await page.mouse.down();
@@ -2228,16 +2245,22 @@ const shot = process.argv[3];
     await page.waitForFunction((l) => !ripple.ui.armed.has(l), recLane);
     await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, undoMark);
     assert.equal(await page.evaluate(() => ripple.song.room.session.quant), '1');
-    // The engine's session status confirms it a moment later. On a slow runner a launch from
-    // the steps above (the slot recording's loop) can still be landing when Back is pressed;
-    // pressing again, as a person would, settles it.
-    // A launch still waiting for its bar is let land first (up to 6 s), as a person would.
-    await page.waitForFunction(() => ![...ripple.session.state.values()].some((s) => s.queued), null, { timeout: 6000 }).catch(() => {});
-    for (let i = 0; i < 3; i++) {
+    // Driven by the engine's own session status, not by time: a launch still waiting for its
+    // bar is let land, then Back is pressed, and the engine's next statuses must show every
+    // track off. If a launch from the steps above (the slot recording's loop) was still on its
+    // way and lands after Back, the engine reports it playing again; Back is pressed once more,
+    // as a person would.
+    for (let i = 0; i < 4; i++) {
+      await page.waitForFunction(() => ![...ripple.session.state.values()].some((s) => s.queued), null, { timeout: 20000 });
       await page.click('.ses-back');
-      const done = await page.waitForFunction(() => !document.querySelector('.ses-back.lit'), null, { timeout: 3000 }).then(() => true, () => false);
-      if (done) break;
+      // The engine confirms every track off, or reports a launch that landed after Back.
+      const off = await page.waitForFunction(() => {
+        if ((ripple.engine.status.session || []).every((v) => !v || !(v.active || v.playing || v.next))) return 'off';
+        return document.querySelector('.ses-back.lit') ? 'again' : false;
+      }, null, { timeout: 20000 }).then((h) => h.jsonValue());
+      if (off === 'off') break;
     }
+    await page.waitForFunction(() => !document.querySelector('.ses-back.lit'), null, { timeout: 20000 });
     const stillOn = await page.evaluate(() => JSON.stringify([...ripple.session.state].filter(([, s]) => s.active || s.playing || s.queued)));
     assert.equal(await page.locator('.ses-back.lit').count(), 0, `back to the arrangement (still on: ${stillOn})`);
     await page.keyboard.press('Space');
@@ -3291,6 +3314,70 @@ const shot = process.argv[3];
       await q.keyboard.press('Escape');
       assert.equal(await q.evaluate(() => ripple.browser.hot), null, 'Esc ends hot-swap');
 
+      // Contextual Browsing (Live 13): a click on the Echo's title opens the browser on what fits
+      // there (Echo and its presets first, then the other audio effects, no instruments); → jumps
+      // to the next kind, ← back; ↓ and Enter load Tape Slap in its place; Esc ends.
+      await q.click('#devices .device[data-kind="echo"] .dev-head .dev-title');
+      await q.waitForFunction(() => ripple.browser.context?.kind === 'echo' && ripple.browser.rows.length > 5 && document.activeElement?.classList.contains('br-list'));
+      const ctxIds = await q.evaluate(() => ripple.browser.rows.map((r) => r.id));
+      assert.equal(ctxIds[0], 'dev-echo', 'its own kind first');
+      assert.ok(ctxIds.some((id) => id.startsWith('dev-') && id !== 'dev-echo'), 'other effects');
+      assert.ok(!ctxIds.some((id) => /^(inst-|mfx-|smp-|fp-)/.test(id)), 'nothing that doesn\'t fit');
+      assert.ok(await q.evaluate(() => !document.querySelector('#browser .br-mode').hidden), 'the contextual bar shows');
+      assert.equal(await q.evaluate(() => ripple.browser.selected?.id), 'dev-echo');
+      await q.keyboard.press('ArrowRight');
+      assert.notEqual(await q.evaluate(() => ripple.browser.selected?.preset?.kind ?? ripple.browser.selected?.device), 'echo', '→ the next kind');
+      await q.keyboard.press('ArrowLeft');
+      assert.equal(await q.evaluate(() => ripple.browser.selected?.id), 'dev-echo', '← back');
+      await q.keyboard.press('ArrowDown');
+      assert.equal(await q.evaluate(() => ripple.browser.selected?.name), 'Tape Slap');
+      await q.keyboard.press('Enter');
+      await q.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'echo')?.timeL === 110, null, { timeout: 3000 });
+      assert.deepEqual(await q.evaluate(() => ripple.song.tracks()[0].devices.map((d) => [d.id, d.kind])), chainBefore, 'in its place');
+      await q.keyboard.press('Escape');
+      assert.equal(await q.evaluate(() => ripple.browser.context), null, 'Esc ends it');
+      // The mixer slots' hook: an empty slot (index 0) takes the device Enter picks there.
+      const devCount = await q.evaluate(() => ripple.song.tracks()[0].devices.length);
+      await q.evaluate(async () => (await import('./lite/contextual.js')).openContextual({ lane: 0, id: null, index: 0 }));
+      await q.waitForFunction(() => ripple.browser.context?.side === 'audio' && ripple.browser.rows.some((r) => r.id === 'dev-utility'));
+      await q.evaluate(() => ripple.browser.select('dev-utility'));
+      await q.evaluate(() => ripple.browser.swapIn('dev-utility'));
+      await q.waitForFunction((n) => ripple.song.tracks()[0].devices.length === n + 1 && ripple.song.tracks()[0].devices[0].kind === 'utility', devCount);
+      assert.equal(await q.evaluate(() => ripple.browser.hot?.kind), 'utility', 'then it is the one Enter replaces');
+      await q.evaluate(() => ripple.browser.endHot());
+      await q.evaluate(() => ripple.commands.run('undo'));
+      await q.waitForFunction((n) => ripple.song.tracks()[0].devices.length === n, devCount);
+
+      // Show Similar (Live 12): the factory Kick, analysed in the ML worker; the list starts with
+      // it, then the sounds most like it. Its features are kept in the library.
+      const simIds = await q.evaluate(() => ripple.browser.showSimilar('smp-kick'));
+      assert.equal(simIds[0], 'smp-kick');
+      await q.waitForFunction(() => ripple.browser.rows.length > 4 && ripple.browser.rows[0].id === 'smp-kick', null, { timeout: 20000 });
+      assert.ok(await q.evaluate(() => !document.querySelector('#browser .br-mode').hidden && /Similar to Kick/.test(document.querySelector('#browser .br-mode').textContent)));
+      assert.deepEqual(await q.evaluate(() => ripple.browser.autoTags('smp-kick')), ['one-shot', 'kick'], 'tagged a kick');
+      assert.equal(await q.evaluate(() => ripple.browser.scanner.get('smp-kick')?.f.length), 34);
+      await q.waitForFunction(async () => (await (await import('./lite/library.js')).idbLibrary().all('features')).some((r) => r.key === 'smp-kick'));
+      await q.locator('#browser .br-list').focus();
+      await q.keyboard.press('Escape');
+      assert.equal(await q.evaluate(() => ripple.browser.similar), null, 'Esc ends it');
+      // A preset's: its own kind's closest settings first.
+      const presetSim = await q.evaluate(() => ripple.browser.showSimilar('fp-Bass'));
+      assert.equal(presetSim[0], 'fp-Bass');
+      assert.ok(presetSim.slice(1, 4).includes('fp-Sub Bass'), `Sub Bass near Bass: ${presetSim.slice(0, 5)}`);
+      await q.evaluate(() => ripple.browser.endSimilar());
+
+      // The tag filters: the drum hits, analysed, filtered to hats; then the Type group's chips
+      // (kick or hat) in the panel.
+      await q.evaluate(() => ripple.browser.select('smp-kick'));
+      await q.evaluate(() => ripple.browser.filter(['hat']));
+      await q.waitForFunction(() => { const ids = ripple.browser.rows.map((r) => r.id); return ids.includes('smp-hatClosed') && ids.includes('smp-hatOpen') && !ids.includes('smp-kick'); }, null, { timeout: 20000 });
+      await q.evaluate(() => ripple.browser.showFilters(true));
+      await q.click('#browser .br-ftag[data-tag="kick"]');
+      await q.waitForFunction(() => { const ids = ripple.browser.rows.map((r) => r.id); return ids.includes('smp-kick') && ids.includes('smp-hatClosed') && !ids.includes('smp-snare'); });
+      assert.ok(await q.evaluate(() => ripple.browser.search('kick').includes('smp-kick')), 'and with a search');
+      assert.ok(!(await q.evaluate(() => ripple.browser.search('snare').length)), 'a search the filters leave nothing of');
+      await q.evaluate(() => { ripple.browser.search(''); ripple.browser.filter([]); ripple.browser.showFilters(false); });
+
       // Keyboard along the chain: a device clicked, → picks the next.
       const devs = await q.evaluate(() => [...document.querySelectorAll('#devices .device[data-device]')].map((d) => d.dataset.device));
       await q.click(`#devices .device[data-device="${devs[0]}"] .dev-head`, { position: { x: 4, y: 4 } });
@@ -3427,6 +3514,8 @@ const shot = process.argv[3];
       // isn't frozen, since they could not play while it is.)
       const g = await page.evaluate((l) => ripple.song.change('Group', (w, r) => {
         for (const id of Object.keys(ripple.L.sessionOf(ripple.song.room).slots[l] || {})) ripple.L.clearSlot(w, r, l, id);
+        // (No sends either, first: a track that sends is frozen with the group, below.)
+        ripple.L.setTrack(w, r, l, { sends: [], automation: Object.fromEntries(Object.entries(ripple.L.tracksOf(w, r)[l].automation || {}).filter(([k]) => !/^send[A-Z]/.test(k))) });
         return ripple.L.groupTracks(w, r, [l], 'Bus');
       }), lane);
       const member = g + 1;
@@ -3448,8 +3537,20 @@ const shot = process.argv[3];
       assert.ok(gm[0] > 0, `a frozen group still plays (${gm})`);
       await page.evaluate((x) => { ripple.ui.lane = x; ripple.commands.run('freeze'); }, g);
       await page.waitForFunction(([x, m]) => !ripple.song.tracks()[x].frozen && ripple.engine.trackSent.get(m)?.on !== false, [g, member], { timeout: 10000 });
+      // A track that sends to a return is frozen with its group, for its sends (M21 referee
+      // bug 1): it plays its own recording into them only, and its banner says so.
+      await page.evaluate((m) => ripple.song.change('Send', (w, r) => ripple.L.setTrack(w, r, m, { sends: [0.5] })), member);
+      await page.evaluate((x) => { ripple.ui.lane = x; ripple.commands.run('freeze'); }, g);
+      await page.waitForFunction(([x, m]) => !!ripple.song.tracks()[x].frozen && ripple.song.tracks()[m].frozen?.sends, [g, member], { timeout: 30000 });
+      await page.waitForFunction((m) => ripple.engine.trackSent.get(m)?.on !== false && ripple.engine.trackSent.get(m)?.only === true, member, { timeout: 5000 });
+      if (await page.evaluate(() => !document.body.classList.contains('no-devices'))) {
+        await page.evaluate((m) => { ripple.ui.lane = m; ripple.song.emit(); }, member);
+        await page.waitForFunction(() => /into its sends/.test(document.querySelector('#devices .frozen-banner')?.textContent || ''), null, { timeout: 5000 });
+      }
+      await page.evaluate((x) => { ripple.ui.lane = x; ripple.commands.run('freeze'); }, g);
+      await page.waitForFunction(([x, m]) => !ripple.song.tracks()[x].frozen && !ripple.song.tracks()[m].frozen && ripple.engine.trackSent.get(m)?.only === false, [g, member], { timeout: 10000 });
       // Unfreeze, Freeze and Group undone (the history may be at its cap: by what they did).
-      for (let i = 0; i < 3 && await page.evaluate(() => ripple.song.tracks().some((t) => t.group && t.name === 'Bus')); i++) await page.evaluate(() => ripple.song.undo());
+      for (let i = 0; i < 6 && await page.evaluate(() => ripple.song.tracks().some((t) => t.group && t.name === 'Bus')); i++) await page.evaluate(() => ripple.song.undo());
       assert.ok(await page.evaluate(() => !ripple.song.tracks().some((t) => t.group && t.name === 'Bus')), 'the group is undone');
 
       await page.evaluate((l) => { ripple.ui.lane = l; ripple.ui.lanes = new Set([l]); }, lane);

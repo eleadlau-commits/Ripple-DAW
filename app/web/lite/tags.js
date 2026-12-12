@@ -67,3 +67,43 @@ export function matches(rec, { tags = [], color = null } = {}) {
 export function filterIds(order, marks, filter) {
   return order.filter((id) => matches(marks.get(id), filter));
 }
+
+// ---- Tag filters (Live 12's): the tags the browser gives on its own ----
+
+// Sound types and forms come from a sound's features (similar.js soundTags) or a preset's name
+// and settings (presets.js presetCharacter); characters from presets. Shown as groups of
+// filters: within a group any of the picked tags will do, across groups each group must match.
+export const TAG_GROUPS = [
+  { key: 'type', name: 'Type', tags: ['kick', 'snare', 'hat', 'perc', 'drums', 'bass', 'keys', 'pad', 'lead', 'pluck', 'vocal', 'fx'] },
+  { key: 'form', name: 'Form', tags: ['loop', 'one-shot'] },
+  { key: 'character', name: 'Character', tags: ['warm', 'bright', 'dark', 'soft', 'hard', 'wide', 'clean', 'dirty', 'evolving', 'metallic', 'short', 'long'] },
+];
+const GROUP_OF = new Map(TAG_GROUPS.flatMap((g) => g.tags.map((t) => [t, g.key])));
+export const groupOf = (tag) => GROUP_OF.get(tag) || null;
+
+// Whether an item with `tags` (its own and the browser's) passes the picked filters (a Set or
+// an array of tags; none picked passes everything).
+export function passesFilters(tags, picked) {
+  const want = new Map();
+  for (const t of picked) { const g = groupOf(t) || `own:${t}`; if (!want.has(g)) want.set(g, []); want.get(g).push(t); }
+  if (!want.size) return true;
+  const have = new Set(tags);
+  for (const list of want.values()) if (!list.some((t) => have.has(t))) return false;
+  return true;
+}
+
+// How many of `items` (arrays of tags) each filter tag would show, given the others picked:
+// Map tag → count. Used to grey out filters that would show nothing.
+export function filterCounts(items, picked) {
+  const out = new Map();
+  const pickedList = [...picked];
+  for (const g of TAG_GROUPS) {
+    const others = pickedList.filter((t) => groupOf(t) !== g.key);
+    for (const t of g.tags) {
+      let n = 0;
+      for (const tags of items) if (tags.includes(t) && passesFilters(tags, others)) n++;
+      out.set(t, n);
+    }
+  }
+  return out;
+}

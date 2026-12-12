@@ -297,6 +297,12 @@ fn check(workers: usize) {
             mute: round % 5 == 0,
         })
         .unwrap();
+        // A frozen group's track heard only through its sends.
+        ctl.send(Command::SetTrackSendsOnly {
+            track,
+            on: round % 3 == 1,
+        })
+        .unwrap();
         ctl.send(Command::SetTrackSolo {
             track,
             solo: round % 7 == 0,
@@ -979,6 +985,29 @@ fn check(workers: usize) {
             })
             .unwrap();
         }
+        // MPE: two fingers on one pitch (channels 4 and 5), bent and ended apart.
+        let p = 40 + (round % 30) as u8;
+        for (ch, e) in [
+            (5, ripple_engine::NoteEvent::note(0, true, p, 0.6)),
+            (6, ripple_engine::NoteEvent::note(0, true, p, 0.6)),
+            (
+                5,
+                ripple_engine::NoteEvent::control(0, EventKind::NoteBend, p, 2.0),
+            ),
+            (
+                6,
+                ripple_engine::NoteEvent::control(0, EventKind::NotePressure, p, 0.5),
+            ),
+            (6, ripple_engine::NoteEvent::note(0, false, p, 0.0)),
+        ] {
+            let event = e.on_channel(ch);
+            ctl.send(Command::Played { track: 7, event }).unwrap();
+            ctl.send(Command::Played { track: 6, event }).unwrap();
+        }
+        if round % 2 == 0 {
+            let event = ripple_engine::NoteEvent::note(0, false, p, 0.0).on_channel(5);
+            ctl.send(Command::Played { track: 7, event }).unwrap();
+        }
         // MIDI effects on the synth / sampler track, the player track and the automated track:
         // every kind, in changing orders, switched on and off (what they leave sounding ends),
         // with the arpeggiator holding and played live and by the clips.
@@ -1579,6 +1608,8 @@ fn check(workers: usize) {
                     4 => EventKind::Cc,
                     _ => EventKind::Note,
                 },
+                // MPE channels (two fingers on one pitch) as well as none.
+                channel: (i % 3) as u8 * 4,
             });
         }
         // Free device chains: devices put in and taken out of slots, new settings, orders with
@@ -4449,6 +4480,189 @@ fn looplet_collision_and_meld_never_allocate() {
         "Looplet, Collision or Meld allocated on the audio thread"
     );
     assert!(heard > 100, "they played ({heard} blocks)");
+}
+
+/// Patches whose objects only run perform routines and pass numbers on ([`*~`], `[osc~]`,
+/// `[mtof]`, `[+]`): what the patch devices do on the audio thread is Pd's ticks and the
+/// parameters and MIDI they send in, none of which allocates. Pd's own allocator calls are
+/// counted too (ripple_pd::allocations, per thread).
+#[test]
+fn patches_never_allocate() {
+    use ripple_engine::chain::{DeviceParams, Order, SLOTS};
+    use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::kinds::{pd_effect, pd_instrument, pd_midi};
+    use ripple_engine::sampler::Kind;
+    use ripple_pd::patch::hash_floats;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 2,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    let gain = hash_floats(ripple_pd::register(pd_effect::GAIN_PATCH));
+    let shift = hash_floats(ripple_pd::register(pd_midi::SHIFT_PATCH));
+    let sine = hash_floats(ripple_pd::register(pd_instrument::SINE_PATCH));
+    let device = |h: [f32; 4], share: f32| {
+        let mut v = vec![0.0; pd_effect::FLOATS];
+        v[0] = 1.0;
+        v[1..5].copy_from_slice(&h);
+        v[5] = share;
+        v
+    };
+    // Track 0: the Patch Instrument, its holder automated, a Patch MIDI Effect before it and a
+    // Patch Effect after it. Track 1: the synth with two Patch Effects.
+    ctl.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(SynthSettings::default()),
+    })
+    .unwrap();
+    ctl.send(Command::SetInstrument {
+        track: 1,
+        synth: Some(SynthSettings::default()),
+    })
+    .unwrap();
+    ctl.send(Command::SetInstrumentKind {
+        track: 0,
+        kind: Kind::named("pdInstrument"),
+    })
+    .unwrap();
+    let synth3 = |share: f32| {
+        let mut f = Box::new([0.0f32; SYNTH3_FLOATS]);
+        f[..4].copy_from_slice(&sine);
+        f[4] = share;
+        f
+    };
+    ctl.send(Command::SetSynth3 {
+        track: 0,
+        kind: pd_instrument::CODE,
+        floats: synth3(0.5),
+    })
+    .unwrap();
+    for (track, slot, code, v) in [
+        (0, 0, pd_midi::CODE, device(shift, 0.5)),
+        (0, 1, pd_effect::CODE, device(gain, 0.5)),
+        (1, 0, pd_effect::CODE, device(gain, 0.4)),
+        (1, 1, pd_effect::CODE, device(gain, 0.6)),
+    ] {
+        let d = ctl.device(code, true, &v);
+        ctl.send(Command::SetDevice {
+            track,
+            slot,
+            device: d,
+        })
+        .unwrap();
+    }
+    let holder = ctl.device(
+        pd_instrument::PARAMS,
+        true,
+        &synth3(0.5)[..pd_instrument::FLOATS],
+    );
+    ctl.send(Command::SetDevice {
+        track: 0,
+        slot: SLOTS,
+        device: holder,
+    })
+    .unwrap();
+    for (track, entries) in [(0, [0u16, 1]), (1, [0, 1])] {
+        ctl.send(Command::SetDeviceOrder {
+            track,
+            order: Order::new(&entries),
+        })
+        .unwrap();
+    }
+    for track in 0..2 {
+        ctl.send(Command::AddMidiClip {
+            track,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: 48_000,
+                notes: Arc::new(Notes::new(
+                    (0..24)
+                        .map(|i| Note {
+                            start: i * 2000,
+                            len: 1500,
+                            pitch: 48 + (i % 12) as u8,
+                            velocity: 0.8,
+                        })
+                        .collect(),
+                )),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    ctl.send(Command::SetAutomation {
+        track: 1,
+        param: Param::Unit { slot: 1, index: 5 },
+        envelope: Some(Arc::new(Envelope::new(vec![(0, 0.0), (48_000, 1.0)]))),
+    })
+    .unwrap();
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let (mut total, mut pd_total, mut heard) = (0, 0, 0);
+    for round in 0..400u32 {
+        let share = (round % 10) as f32 / 10.0;
+        if round.is_multiple_of(7) {
+            // New parameter values from the page, the instrument's through its settings and
+            // its holder.
+            ctl.send(Command::SetDeviceParams {
+                track: 0,
+                slot: 1,
+                params: Box::new(DeviceParams::new(true, &device(gain, share))),
+            })
+            .unwrap();
+            ctl.send(Command::SetDeviceParams {
+                track: 0,
+                slot: 0,
+                params: Box::new(DeviceParams::new(true, &device(shift, share))),
+            })
+            .unwrap();
+            ctl.send(Command::SetSynth3 {
+                track: 0,
+                kind: pd_instrument::CODE,
+                floats: synth3(share),
+            })
+            .unwrap();
+        }
+        if round % 50 == 25 {
+            // Another patch for an effect (its loaded patch arrives ahead and the old one goes
+            // back), and back again.
+            let h = if round % 100 == 25 { sine } else { gain };
+            ctl.send(Command::SetDeviceParams {
+                track: 1,
+                slot: 0,
+                params: Box::new(DeviceParams::new(true, &device(h, 0.5))),
+            })
+            .unwrap();
+        }
+        if round % 40 == 39 {
+            ctl.send(Command::Control {
+                track: 0,
+                kind: EventKind::Bend,
+                number: 0,
+                value: 0.5,
+            })
+            .unwrap();
+        }
+        let n = [128, 64, 256, 1, 333][round as usize % 5].min(256);
+        let pd_before = ripple_pd::allocations();
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        pd_total += ripple_pd::allocations() - pd_before;
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        heard += left[..n].iter().any(|x| x.abs() > 1e-4) as u32;
+        ctl.collect();
+    }
+    assert_eq!(total, 0, "a patch device allocated on the audio thread");
+    assert_eq!(pd_total, 0, "Pd allocated on the audio thread");
+    assert!(heard > 200, "they played ({heard} blocks)");
 }
 
 /// Effects round six (M22): Overdrive, Align Delay, Spectral Blur, Re-Enveloper, Pitch Hack,

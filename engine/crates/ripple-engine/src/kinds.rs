@@ -72,6 +72,9 @@ registry! {
         mpe_control,
         expression_control,
         envelope_midi,
+        pd_effect,
+        pd_midi,
+        pd_instrument,
     ],
 }
 

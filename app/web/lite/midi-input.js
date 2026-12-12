@@ -12,7 +12,9 @@
 // MPE (mpe.js): with MPE on for a device (the setting, or the controller's own MPE
 // Configuration Message), each note's channel bends, slides and presses that note only: they
 // are played as its own expression (the engine's per-note events) and recorded into the note
-// (core/lite.js NOTE_EXPR). Polyphonic aftertouch is a note's pressure, MPE or not.
+// (core/lite.js NOTE_EXPR). Polyphonic aftertouch is a note's pressure, MPE or not. A note
+// played by MPE is (its channel, its pitch) all the way to the engine's voice, so two fingers
+// on one pitch sound, bend and end apart (M21 referee bug 3).
 
 import { createMpe, attachExpression } from './mpe.js';
 
@@ -30,26 +32,34 @@ export function keyNote(key, base) {
 
 // Turns note-on/off events with times (seconds on the time scale) into notes: [{ p, t, d, v }],
 // t from `from`, held notes ending at `to`. `exprs`: the notes' own expression played
-// meanwhile ({ key, p, value, t }), kept on each note as `x` (mpe.js attachExpression).
+// meanwhile ({ key, p, value, t }), kept on each note as `x` (mpe.js attachExpression). An
+// event's `id` (an MPE note's channel plus one) keeps two fingers on one pitch two notes, each
+// with its own expression.
 export function notesFrom(events, from, to, exprs = []) {
   const open = new Map();
   const out = [];
-  const close = (p, at) => {
-    const n = open.get(p);
+  const close = (k, at) => {
+    const n = open.get(k);
     if (!n) return;
-    open.delete(p);
-    out.push({ p, t: n.t - from, d: Math.max(0.01, at - n.t), v: n.v });
+    open.delete(k);
+    out.push({ p: n.p, t: n.t - from, d: Math.max(0.01, at - n.t), v: n.v, ...(n.id ? { id: n.id } : {}) });
   };
   for (const e of events) {
+    const k = noteKey(e.p, e.id);
     if (e.v > 0) {
-      close(e.p, e.t);
-      open.set(e.p, { t: e.t, v: e.v });
-    } else close(e.p, e.t);
+      close(k, e.t);
+      open.set(k, { p: e.p, t: e.t, v: e.v, id: e.id || 0 });
+    } else close(k, e.t);
   }
-  for (const p of [...open.keys()]) close(p, to);
+  for (const k of [...open.keys()]) close(k, to);
   const kept = out.filter((n) => n.t + n.d > 0).map((n) => (n.t < 0 ? { ...n, d: n.d + n.t, t: 0 } : n)).sort((a, b) => a.t - b.t || a.p - b.p);
-  return exprs.length ? attachExpression(kept, exprs.map((e) => ({ ...e, t: e.t - from }))) : kept;
+  const done = exprs.length ? attachExpression(kept, exprs.map((e) => ({ ...e, t: e.t - from }))) : kept;
+  // The id is the input's: the song's notes don't keep it.
+  return done.map((n) => { if (!('id' in n)) return n; const { id: _id, ...rest } = n; return rest; });
 }
+
+// A held note's key: its pitch, and its MPE channel plus one (`id`, 0: none) above it.
+export const noteKey = (p, id = 0) => (id || 0) * 128 + p;
 
 // A 14-bit pitch bend (two 7-bit halves) as -1..1, 0 the centre.
 export const bendValue = (lsb, msb) => ((((msb & 127) << 7) | (lsb & 127)) - 8192) / 8192;
@@ -89,7 +99,7 @@ const HISTORY_S = 600; // seconds
 export function createMidiInput({ engine, targets, now, playing = () => false, clock = () => performance.now() / 1000, onChange = () => {}, onMessage = () => false, onClock = () => {} }) {
   const state = { computer: false, octave: 60, velocity: 100, devices: 0, mpe: false };
   const mpe = createMpe();
-  const held = new Map(); // pitch → lanes it was sent to
+  const held = new Map(); // note key (noteKey: pitch and MPE id) → { p, id, lanes } it was sent to
   let pedal = new Set(); // the lanes the sustain pedal went down on
   let recording = null; // { events: [], controls: [], exprs: [] }
   let recorded = []; // the last recording's controller events
@@ -122,9 +132,11 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
 
   // A note's own expression (key: bend in semitones, slide or pressure 0..1) to the tracks the
   // note went to; written down while recording.
-  function expr(key, p, value, ago = 0) {
-    for (const lane of held.get(p) || []) engine.control?.(lane, EXPR_CODE[key], p, value);
-    recording?.exprs.push({ key, p, value, t: now() - ago });
+  function expr(key, p, value, ago = 0, id = 0) {
+    // The note on that channel; or one played before MPE was on (it reaches those too).
+    const h = held.get(noteKey(p, id)) || held.get(noteKey(p, 0));
+    for (const lane of h?.lanes || []) engine.control?.(lane, EXPR_CODE[key], p, value, h.id);
+    recording?.exprs.push({ key, p, value, t: now() - ago, ...(id ? { id } : {}) });
   }
 
   // One Web MIDI message: [status, data1, data2], from the input named `device`, played at
@@ -139,10 +151,10 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
     for (const a of mpe.feed(device, data, state.mpe)) {
       const channel = a.channel;
       if (a.type === 'note') {
-        if (onMessage({ type: 'note', channel, number: a.p, value: a.v / 127, device })) { if (!a.v) off(a.p, ago); continue; }
-        if (a.v > 0) on(a.p, a.v, ago);
-        else off(a.p, ago);
-      } else if (a.type === 'expr') expr(a.key, a.p, a.value, ago);
+        if (onMessage({ type: 'note', channel, number: a.p, value: a.v / 127, device })) { if (!a.v) off(a.p, ago, a.id); continue; }
+        if (a.v > 0) on(a.p, a.v, ago, a.id);
+        else off(a.p, ago, a.id);
+      } else if (a.type === 'expr') expr(a.key, a.p, a.value, ago, a.id);
       else if (a.kind === 0) {
         if (onMessage({ type: 'cc', channel, number: a.number, value: a.value, device })) continue;
         control(0, a.number, a.value, ago);
@@ -155,22 +167,26 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
     if (!was && mpe.active(device, state.mpe)) onChange(state);
   }
 
-  function on(p, v, ago = 0) {
-    if (held.has(p)) off(p, ago);
+  // A note on or off; `id`: its MPE channel plus one (0: none), so two fingers on one pitch
+  // are two notes.
+  function on(p, v, ago = 0, id = 0) {
+    const k = noteKey(p, id);
+    if (held.has(k)) off(p, ago, id);
     const lanes = targets();
-    held.set(p, lanes);
-    for (const lane of lanes) engine.noteOn(lane, p, v / 127);
-    recording?.events.push({ p, v, t: now() - ago, w: clock() - ago });
+    held.set(k, { p, id, lanes });
+    for (const lane of lanes) engine.noteOn(lane, p, v / 127, id);
+    recording?.events.push({ p, v, t: now() - ago, w: clock() - ago, ...(id ? { id } : {}) });
     remember(p, v, lanes, now() - ago);
   }
 
-  function off(p, ago = 0) {
-    const lanes = held.get(p);
-    if (!lanes) return;
-    held.delete(p);
-    for (const lane of lanes) engine.noteOff(lane, p);
-    recording?.events.push({ p, v: 0, t: now() - ago, w: clock() - ago });
-    remember(p, 0, lanes, now() - ago);
+  function off(p, ago = 0, id = 0) {
+    const k = noteKey(p, id);
+    const h = held.get(k);
+    if (!h) return;
+    held.delete(k);
+    for (const lane of h.lanes) engine.noteOff(lane, p, id);
+    recording?.events.push({ p, v: 0, t: now() - ago, w: clock() - ago, ...(id ? { id } : {}) });
+    remember(p, 0, h.lanes, now() - ago);
   }
 
   let access = null;
@@ -272,7 +288,7 @@ export function createMidiInput({ engine, targets, now, playing = () => false, c
     noteOff: off,
     setComputer(v) {
       state.computer = v;
-      if (!v) for (const p of [...held.keys()]) off(p);
+      if (!v) for (const h of [...held.values()]) off(h.p, 0, h.id);
       onChange(state);
     },
     startRecording() { recording = { events: [], controls: [], exprs: [] }; },
