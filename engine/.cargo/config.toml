@@ -2,3 +2,12 @@
 # sums) compile to 128-bit vector code with it.
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=+simd128"]
+
+# The browser's threads build (M23, ripple_wasm_threads.wasm): shared memory, imported from the
+# page (64 MB to start, up to 4 GB), and the Web Workers' start (wasi-threads).
+[target.wasm32-wasip1-threads]
+rustflags = [
+  "-C", "target-feature=+simd128",
+  "-C", "link-arg=--initial-memory=67108864",
+  "-C", "link-arg=--max-memory=4294967296",
+]

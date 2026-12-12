@@ -614,10 +614,43 @@ fn workers_make_the_same_mix_bit_for_bit() {
 /// anticipative processing; every frame of the output and the stems, and how many tracks were
 /// rendered ahead.
 fn play_steady(workers: usize, ahead: bool, block: usize) -> (Vec<f32>, Vec<f32>, u64) {
+    let (out, stems, s) = play_deep(workers, ahead, block, 1, false, true);
+    (out, stems, s.tracks)
+}
+
+/// [`play_steady`] with the tracks up to `depth` blocks ahead (M23); with `map`, under a tempo
+/// map that ramps (the blocks ahead each have their own tempo); without `live`, with no track
+/// monitoring or armed (one that is keeps every track one block ahead). The callbacks come with
+/// a short gap after each when `depth` is over one, so the workers get ahead.
+fn play_deep(
+    workers: usize,
+    ahead: bool,
+    block: usize,
+    depth: usize,
+    map: bool,
+    live: bool,
+) -> (Vec<f32>, Vec<f32>, ripple_engine::ahead::AheadStats) {
     let (mut e, mut ctl) = engine(workers, 256);
     e.set_anticipative(ahead);
+    e.set_anticipative_depth(depth);
     for cmd in song(&ctl) {
+        if !live
+            && matches!(
+                cmd,
+                Command::SetTrackArm { .. } | Command::SetTrackMonitor { .. }
+            )
+        {
+            continue;
+        }
         assert!(ctl.send(cmd).is_ok());
+    }
+    if map {
+        let m = ripple_engine::TempoMap::new(
+            0,
+            &[(0.0, 120.0, true), (16.0, 97.0, false), (40.0, 133.0, true)],
+            &[(4, 4)],
+        );
+        assert!(ctl.send(Command::SetTempoMap(Some(Arc::new(m)))).is_ok());
     }
     // Half the keyed tracks lose their key (a keyed track runs live): they go ahead.
     for t in (4..30)
@@ -661,10 +694,13 @@ fn play_steady(workers: usize, ahead: bool, block: usize) -> (Vec<f32>, Vec<f32>
                 stems.extend_from_slice(t.channel(k, 1));
             }
         }
+        if ahead && depth > 1 {
+            std::thread::sleep(std::time::Duration::from_micros(1500));
+        }
     }
     let s = e.ahead_stats();
     assert_eq!(s.missed, 0, "every block came as predicted");
-    (out, stems, s.tracks)
+    (out, stems, s)
 }
 
 #[test]
@@ -696,6 +732,116 @@ fn tracks_rendered_ahead_make_the_same_mix_bit_for_bit() {
             );
         }
     }
+}
+
+#[test]
+fn tracks_rendered_several_blocks_ahead_make_the_same_mix_bit_for_bit() {
+    for (block, depth, map) in [(128, 4, false), (64, 8, false), (128, 8, true)] {
+        let (one, one_stems, _) = play_deep(0, false, block, 1, map, false);
+        let (many, many_stems, s) = play_deep(3, true, block, depth, map, false);
+        assert!(s.tracks > 10 * 300, "tracks went ahead: {s:?}");
+        assert!(s.deepest > 1, "more than a block ahead: {s:?}");
+        let first = one
+            .iter()
+            .zip(&many)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(
+            first, None,
+            "{block} frames, {depth} deep, map {map}: differs at sample {first:?}"
+        );
+        assert!(
+            one_stems
+                .iter()
+                .zip(&many_stems)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{block} frames, {depth} deep: the stems differ"
+        );
+    }
+}
+
+/// Every track ahead eight blocks deep (with gaps between the callbacks), track 5 with an
+/// input. Arming it (Monitor Auto) puts its input on the air from the second block, and the
+/// other tracks fall back to one block ahead.
+#[test]
+fn arming_switches_a_track_to_live_within_one_block() {
+    let (mut e, mut ctl) = engine(3, 128);
+    e.set_anticipative(true);
+    e.set_anticipative_depth(8);
+    let sample = noise(7, 48_000 * 20, 0.5);
+    for t in 0..TRACKS {
+        ctl.send(Command::SetTrackGain {
+            track: t,
+            gain: if t == 5 { 1.0 } else { 0.0 },
+        })
+        .unwrap();
+        if t != 5 {
+            ctl.send(Command::AddClip {
+                track: t,
+                clip: Clip::whole(1, 0, sample.clone()),
+            })
+            .unwrap();
+        }
+    }
+    // Track 5 plays an empty clip far off, so it is rendered ahead too.
+    ctl.send(Command::AddClip {
+        track: 5,
+        clip: Clip::whole(1, 48_000 * 60, noise(3, 64, 0.0)),
+    })
+    .unwrap();
+    ctl.send(Command::SetTrackInput {
+        track: 5,
+        input: Some(TrackInput {
+            channel: 0,
+            stereo: true,
+        }),
+    })
+    .unwrap();
+    ctl.send(Command::Play).unwrap();
+    let input = vec![0.25f32; 2 * 128];
+    let inp = || Input {
+        data: &input,
+        channels: 2,
+        frames: 128,
+    };
+    let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+    let gap = || std::thread::sleep(std::time::Duration::from_micros(400));
+    let mut deepest = 0;
+    for _ in 0..(ripple_engine::ahead::HOLD as usize / 128 + 40) {
+        e.process_with_input(inp(), &mut l, &mut r);
+        gap();
+        deepest = deepest.max(e.ahead_depth_now());
+    }
+    assert!(deepest >= 4, "the tracks went deep ({deepest})");
+    assert!(l.iter().all(|&x| x == 0.0), "nothing heard yet");
+    let before = e.ahead_stats().tracks;
+    e.process_with_input(inp(), &mut l, &mut r);
+    assert_eq!(
+        e.ahead_stats().tracks - before,
+        TRACKS as u64,
+        "track 5 is ahead too, one block deep"
+    );
+    gap();
+    ctl.send(Command::SetTrackArm {
+        track: 5,
+        arm: true,
+    })
+    .unwrap();
+    // The block rendered before the arm plays; the next hears the input.
+    e.process_with_input(inp(), &mut l, &mut r);
+    assert!(l.iter().all(|&x| x == 0.0));
+    gap();
+    let n = e.ahead_stats().tracks;
+    e.process_with_input(inp(), &mut l, &mut r);
+    assert!(l[127] != 0.0, "the input is heard in the next block");
+    assert_eq!(e.ahead_stats().tracks - n, (TRACKS - 1) as u64);
+    // The others drain to one block ahead, and stay there while it is armed.
+    for _ in 0..12 {
+        gap();
+        e.process_with_input(inp(), &mut l, &mut r);
+    }
+    gap();
+    assert!(e.ahead_depth_now() <= 1, "one block ahead while armed");
+    assert_eq!(e.ahead_stats().missed, 0);
 }
 
 /// A clip of noise on every track, every fader down, the song rolling at 128 frames, every

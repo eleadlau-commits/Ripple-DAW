@@ -1,5 +1,6 @@
 import { applyRoute, applySynth2, applySynth3, applyInstrumentSample, applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip, setTempoMap, setSlot, retime, SESSION_FIELDS, clipShape, clipWarp, applyZone, applyWavetable, applyDevices } from './lite/mixwasm.js';
 import { WASM_ENV } from './lite/wasmenv.js';
+import { wasiImports } from './lite/wasi-threads.js';
 // Ripple's engine on the browser's audio thread. The page passes the WebAssembly module's bytes
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
@@ -10,15 +11,36 @@ const CHUNK = 16384;
 class RippleEngine extends AudioWorkletProcessor {
   constructor(options) {
     super();
-    const { wasm, maxBlock, tracks, clipsPerTrack } = options.processorOptions;
-    this.w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
+    const { wasm, maxBlock, tracks, clipsPerTrack, threads } = options.processorOptions;
+    this.w = (threads && this.threaded(threads)) || new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
     // Room for 4096 frames of delay compensation (ripple-wasm BROWSER_LATENCY): the spectral
     // devices are 2048 frames late, and the other tracks wait for them.
     this.w.rl_init(maxBlock, tracks, clipsPerTrack, 4096);
+    if (this.w.rl_workers?.() > 0) this.w.rl_anticipative(threads.depth ?? 4);
     this.tracks = tracks;
     this.blocks = 0;
     this.imports = []; // samples being copied in, a slice per block
     this.port.onmessage = (e) => this.message(e.data);
+  }
+
+  // Threads (M23): the threads build on the page's shared memory, its worker threads started by
+  // the page ('spawn' → lite/threads.js → engine-thread.js). Its exports, or null to stay on
+  // one thread (the plain build), saying why.
+  threaded({ module, memory, workers }) {
+    try {
+      this.tid = 0;
+      const spawn = (arg) => {
+        this.port.postMessage({ type: 'spawn', tid: ++this.tid, arg });
+        return this.tid;
+      };
+      const w = new WebAssembly.Instance(module, wasiImports(memory, spawn)).exports;
+      w._initialize();
+      w.rl_set_workers(workers);
+      return w;
+    } catch (e) {
+      this.port.postMessage({ type: 'threads', error: String(e) });
+      return null;
+    }
   }
 
   // A view into the module's memory. Memory can grow, which detaches old views.

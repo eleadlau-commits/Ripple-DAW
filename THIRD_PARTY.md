@@ -507,3 +507,34 @@ THE POSSIBILITY OF SUCH DAMAGE.
 | The VST3 interfaces the wrapper implements (a single-component effect: `IComponent`, `IAudioProcessor`, `IEditController`, `IProcessContextRequirements`; `IPluginFactory2`) | The `vst3` crate's bindings (coupler-rs/vst3-rs, MIT or Apache-2.0) of Steinberg's VST 3 SDK headers (MIT since VST 3.8); the SDK's documentation for how a single-component plug-in, its parameters and its state behave. No SDK code |
 | The CLAP plug-in API (entry, plug-in factory, `params`, `state`, `audio-ports`, `latency`, `tail`) | The `clap-sys` crate (MIT or Apache-2.0), Rust bindings of free-audio/clap (MIT); the CLAP headers' documentation for threading and event rules |
 | The check run in CI | free-audio/clap-validator (MIT), downloaded by the workflow, not shipped |
+
+## Cross-origin isolation for the browser's engine threads (M23: `app/web/coi-sw.js`, `app/web/lite/threads.js`)
+
+| What | Source |
+|---|---|
+| A service worker that adds `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` to the pages it controls (and `Cross-Origin-Resource-Policy` to their subresources), registered by the page and taking hold after one reload, for hosts that can't send headers (GitHub Pages) | coi-serviceworker by Guido Zuidhof, <https://github.com/gzuidhof/coi-serviceworker>, MIT licence (below). Written again for Ripple after its approach: Ripple's leaves a page Flowstate opened alone (it needs its opener), and registers only where the page would use threads |
+| WebAssembly threads on shared memory (`wasi.thread-spawn`, `wasi_thread_start`), the engine's threads build | the WASI threads proposal, <https://github.com/WebAssembly/wasi-threads> (Apache-2.0 specification); Rust's `wasm32-wasip1-threads` target and wasi-libc start the threads; the page's side is `app/web/lite/wasi-threads.js` |
+
+```
+MIT License
+
+Copyright (c) 2021 Guido Zuidhof
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

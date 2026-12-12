@@ -319,10 +319,31 @@ pub fn set_anticipative(on: bool) {
     ANTICIPATIVE.store(on, Ordering::Relaxed);
 }
 
+/// How many blocks ahead engines put on an interface from now on render (M23); 0, the
+/// default, picks by the buffer ([`ripple_engine::ahead::default_depth`]: about 10.7 ms).
+static ANTICIPATIVE_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets how many blocks ahead (1 to 8; 0 by the buffer) engines put on an interface from now
+/// on render the tracks nothing live reaches.
+pub fn set_anticipative_depth(blocks: usize) {
+    ANTICIPATIVE_DEPTH.store(blocks, Ordering::Relaxed);
+}
+
+/// The depth for an interface at `buffer` frames (a simulated device without one: a block).
+fn depth_for(buffer: Option<u32>) -> usize {
+    match (ANTICIPATIVE_DEPTH.load(Ordering::Relaxed), buffer) {
+        (0, Some(b)) => ripple_engine::ahead::default_depth(b as usize),
+        (0, None) => 1,
+        (d, _) => d,
+    }
+}
+
 impl Returning {
-    fn new(mut engine: Engine, back: &mpsc::Sender<Engine>) -> Self {
-        // Its callbacks keep one length: the tracks nothing live reaches go a block ahead.
+    fn new(mut engine: Engine, back: &mpsc::Sender<Engine>, buffer: Option<u32>) -> Self {
+        // Its callbacks keep one length: the tracks nothing live reaches go ahead, several
+        // blocks deep (fewer while anything is armed or monitoring).
         engine.set_anticipative(ANTICIPATIVE.load(Ordering::Relaxed));
+        engine.set_anticipative_depth(depth_for(buffer));
         Self {
             engine: Some(engine),
             back: back.clone(),
@@ -414,7 +435,7 @@ pub fn open(
         out_cfg.sample_format()
     );
 
-    let holder = Returning::new(engine, back);
+    let holder = Returning::new(engine, back, Some(o.buffer));
     // The input first: cpal's ASIO runs the streams' callbacks in the order they were made, each
     // buffer switch, so this way the output's block finds this same switch's input waiting
     // instead of the one before it (a whole buffer of monitoring latency).
@@ -618,7 +639,7 @@ impl OutputCallback {
         shared: Arc<Shared>,
     ) -> Self {
         Self::new(
-            Returning::new(engine, back),
+            Returning::new(engine, back, None),
             channels,
             in_channels,
             ring,

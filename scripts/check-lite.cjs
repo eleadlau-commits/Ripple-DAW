@@ -4167,6 +4167,9 @@ const shot = process.argv[3];
     assert.ok(await again.evaluate(() => ripple.song.room.finished?.media && !!ripple.song.files[ripple.song.room.finished.media]), 'and its files');
     assert.ok(await again.evaluate(() => document.getElementById('recover').hidden), 'nothing more to recover');
 
+    // The engine's worker threads in the browser (M23), in a context of their own.
+    await require('./check-threads.cjs').checkThreads(browser, url);
+
     assert.deepEqual(errors, []);
     console.log('lite: ok');
   } finally {

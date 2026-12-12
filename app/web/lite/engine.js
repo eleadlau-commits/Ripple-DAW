@@ -9,6 +9,7 @@ import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
 import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE, sendsOnly } from '../../../core/lite.js';
 import { WASM_ENV } from './wasmenv.js';
 import { CPU_ROW } from './cpumeter.js';
+import { threadsOption, spawner } from './threads.js';
 
 // The master, in the device and automation messages and as an Audio From
 // (ripple_engine::MASTER_TRACK): the song's MASTER_LANE.
@@ -38,13 +39,16 @@ export class EngineLink {
     if (this.ctx) return;
     // The context's rate is the standard 48 kHz, so decodeAudioData converts everything to it.
     this.ctx = new AudioContext({ sampleRate: RATE, latencyHint: 'interactive' });
-    const [wasm] = await Promise.all([
+    const [wasm, threads] = await Promise.all([
       fetch(`${base}ripple_wasm.wasm`).then((r) => {
         if (!r.ok) throw new Error('The engine is not built yet: run scripts/build-web.sh');
         return r.arrayBuffer();
       }),
+      threadsOption(base), // the worker pool, where the page is cross-origin isolated (M23)
       this.ctx.audioWorklet.addModule(`${base}engine-worklet.js`),
     ]);
+    this.threads = threads;
+    this.spawn = spawner(base, threads);
     this.wasm = wasm; // kept for offline renders (exports)
     this.trackSentMap = new Map(); // a new engine has heard nothing yet
     this.generation = (this.generation || 0) + 1; // what song.js synced before was for another
@@ -53,14 +57,18 @@ export class EngineLink {
     this.node = new AudioWorkletNode(this.ctx, 'ripple-engine', {
       numberOfInputs: 1,
       outputChannelCount: [2],
-      processorOptions: { wasm, maxBlock: 1024, tracks: this.tracks, clipsPerTrack: this.clipsPerTrack },
+      processorOptions: { wasm, threads, maxBlock: 1024, tracks: this.tracks, clipsPerTrack: this.clipsPerTrack },
     });
     this.node.connect(this.ctx.destination);
     this.node.port.onmessage = (e) => this.receive(e.data);
   }
 
   receive(m) {
-    if (m.type === 'takes') {
+    if (this.spawn?.(m)) return;
+    if (m.type === 'threads') {
+      console.warn('Ripple: the engine stays on one thread:', m.error);
+      this.threads = null;
+    } else if (m.type === 'takes') {
       this.waiting.get(`t${m.ref}`)?.(m);
       this.waiting.delete(`t${m.ref}`);
     } else if (m.type === 'scope') {

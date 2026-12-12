@@ -127,14 +127,18 @@ fn process_with_workers_never_allocates_or_frees() {
     WORKER_CALLS.store(0, Ordering::Relaxed);
     racks_check(3);
     WORKER_CALLS.store(0, Ordering::Relaxed);
-    ahead_check(3);
+    ahead_check(3, 1);
+    WORKER_CALLS.store(0, Ordering::Relaxed);
+    ahead_check(3, 8);
 }
 
 /// Anticipative processing ([`ripple_engine::ahead`]): tracks rendered a block ahead on the
 /// workers between callbacks, finished at the next callback, commands touching them (a fader,
 /// an arm, a device), a seek and a loop waiting a block, a callback of another length: no
-/// allocation on the audio thread or a worker.
-fn ahead_check(workers: usize) {
+/// allocation on the audio thread or a worker. With `depth` over one (M23), the tracks go
+/// several blocks ahead (the callbacks come with gaps for the workers to fill), and are paused
+/// at each callback.
+fn ahead_check(workers: usize, depth: usize) {
     let block = 256;
     let (mut engine, mut ctl) = new(Config {
         max_block: block,
@@ -148,6 +152,7 @@ fn ahead_check(workers: usize) {
         workers,
     });
     engine.set_anticipative(true);
+    engine.set_anticipative_depth(depth);
     let sample = Arc::new(Sample::new(vec![0.25; 480_000], vec![0.25; 480_000]));
     for track in 0..8 {
         if track % 2 == 0 {
@@ -218,10 +223,16 @@ fn ahead_check(workers: usize) {
         let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
         total += calls;
         ctl.collect();
+        if depth > 1 {
+            std::thread::sleep(std::time::Duration::from_micros(300));
+        }
     }
     assert_eq!(total, 0, "process touched the allocator {total} times");
     let s = engine.ahead_stats();
     assert!(s.tracks > 500, "tracks went ahead: {s:?}");
+    if depth > 1 {
+        assert!(s.deepest > 1, "tracks went more than a block ahead: {s:?}");
+    }
     assert!(s.missed > 0, "a callback of another length was met");
     assert_eq!(
         WORKER_CALLS.load(Ordering::Relaxed),

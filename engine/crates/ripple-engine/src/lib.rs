@@ -3260,7 +3260,16 @@ pub fn new(config: Config) -> (Engine, Controller) {
             config.returns,
             config.max_block,
         )),
-        ahead: Box::new(ahead::Ahead::new(all)),
+        // Rings for the tracks rendered ahead, with workers to render them.
+        ahead: Box::new(ahead::Ahead::new(
+            all,
+            config.tracks,
+            if pool.is_some() {
+                ahead::ring_frames(config.max_block)
+            } else {
+                0
+            },
+        )),
         scratch: (0..=workers)
             .map(|_| Scratch::new(config.max_block))
             .collect(),
@@ -3518,22 +3527,41 @@ impl Engine {
     }
 
     /// Turns anticipative processing on or off ([`ahead`]): with workers, the tracks nothing
-    /// live reaches are rendered a block ahead between callbacks. For a live audio device
-    /// (whose callbacks keep one length), not for offline renders. The mix is bit for bit the
-    /// same; a command to a track is heard a block later while it is ahead.
+    /// live reaches are rendered ahead between callbacks (one block deep, unless
+    /// [`Engine::set_anticipative_depth`] asks for more). For a live audio device (whose
+    /// callbacks keep one length), not for offline renders. The mix is bit for bit the same; a
+    /// command to a track is heard as many blocks later as it has rendered ahead.
     pub fn set_anticipative(&mut self, on: bool) {
         self.ahead_settle();
-        if self.ahead.pending {
-            // Not heard: the playhead stays put, so the tracks go on from their state.
-            self.ahead.stats.missed += 1;
-            self.ahead.clear_ready();
-        }
+        // Blocks waiting are not heard: the tracks go on from where they rendered.
+        self.ahead.drop_all();
         self.ahead.on = on;
+    }
+
+    /// How many blocks ahead (1 to [`ahead::MAX_DEPTH`]) the tracks are rendered while
+    /// anticipative processing is on; fewer where a track's ring can't hold them (blocks
+    /// over [`ahead::RING_FRAMES`] / depth frames), one for a track with an audio input, and
+    /// one for every track while any is armed or monitoring. Real-time safe.
+    pub fn set_anticipative_depth(&mut self, blocks: usize) {
+        self.ahead.depth = blocks.clamp(1, ahead::MAX_DEPTH);
     }
 
     /// How anticipative processing has gone so far.
     pub fn ahead_stats(&self) -> ahead::AheadStats {
         self.ahead.stats
+    }
+
+    /// The most blocks one track has rendered (or is rendering) ahead of the block the next
+    /// callback plays, now.
+    pub fn ahead_depth_now(&self) -> u64 {
+        let head = self.ahead.head;
+        self.ahead
+            .batch
+            .done
+            .iter()
+            .map(|d| d.load(Ordering::Acquire).saturating_sub(head))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Waits for the tracks the workers are rendering ahead (rendering the ones they haven't
@@ -3543,69 +3571,125 @@ impl Engine {
             p.finish();
         }
         self.ahead.batch.view = None;
+        self.ahead.taken = false;
     }
 
-    /// After a callback of `n` frames: hands the next block's tracks that nothing live reaches
-    /// to the workers, if the next callback is predictably one block ([`ahead::one_block`]).
-    fn ahead_launch(&mut self, n: usize) {
-        if self.ahead.pending {
-            // Rendered for a block that never came (a callback of no frames): lost.
-            self.ahead.stats.missed += 1;
-            self.ahead.clear_ready();
+    /// At a callback's start: stops the workers rendering ahead (each finishes the block it
+    /// is on; the rest wait for the next gap) and sees which tracks have this block.
+    fn ahead_pause(&mut self) {
+        if let Some(p) = &self.pool {
+            p.pause(self.ahead.batch.first);
         }
+        self.ahead.batch.view = None;
+        self.ahead.take_ready();
+    }
+
+    /// After a callback of `n` frames: hands the workers the next blocks of the tracks that
+    /// nothing live reaches, as many as are predictable ([`ahead::predict`]) up to the depth,
+    /// each track's in order, block by block.
+    fn ahead_launch(&mut self, n: usize) {
         let Some(pool) = self.pool.as_ref() else {
             return;
         };
+        let a = &mut *self.ahead;
+        let cap = ahead::ring_depth(n, a.batch.ring);
         let rolling = self.playing && self.counting == 0;
-        if !self.ahead.on
+        if !a.on
+            || a.batch.done.is_empty()
             || self.lanes.len() <= 1
             || !rolling
             || self.swapping > 0
-            || !ahead::one_block(
-                n,
-                self.config.max_block,
-                self.position,
-                self.loop_range,
-                self.nudge,
-                self.retime_at.as_ref().map(|r| r.0),
-            )
+            || cap == 0
+            // The rings are laid out for one length: with blocks of another waiting, none
+            // are added until they are heard.
+            || (a.batch.out && a.batch.n != n)
             || self.commands.peek().is_ok_and(ahead::reshapes)
         {
             return;
         }
-        let nt = self.config.tracks;
-        let clock = self.clock;
-        let a = &mut *self.ahead;
-        let mut count = 0;
+        let nt = self.config.tracks.min(a.batch.done.len());
+        // One block while anything listens live (armed or monitoring).
+        let live_input = self.tracks[..nt]
+            .iter()
+            .any(|t| t.active && (t.arm || t.monitoring()));
+        let depth = if live_input { 1 } else { a.depth }.min(cap);
+        let mut starts = [0u64; ahead::MAX_DEPTH];
+        let h = ahead::predict(
+            n,
+            self.config.max_block,
+            self.position,
+            self.loop_range,
+            self.nudge,
+            self.retime_at.as_ref().map(|r| r.0),
+            &mut starts[..depth],
+        );
+        if h == 0 {
+            return;
+        }
+        let (clock, head) = (self.clock, a.head);
+        // The tracks that go ahead; one starting afresh starts at this block.
+        a.live.clear();
         for (ti, t) in self.tracks.iter().enumerate().take(nt) {
             if a.untouched(ti, clock) && ahead_eligible(t, &self.routing, ti) {
-                a.batch.list[count] = ti;
-                count += 1;
-                a.ready[ti] = true;
+                a.live.push(ti);
+                let d = &a.batch.done[ti];
+                if d.load(Ordering::Relaxed) < head {
+                    d.store(head, Ordering::Relaxed);
+                }
             }
+        }
+        // Block by block, so every track's next block comes before any track's one after.
+        let mut count = 0;
+        for k in 0..h as u64 {
+            if k == 1 {
+                a.batch.first = count;
+            }
+            let number = head + k;
+            for &ti in &a.live {
+                // A track with an audio input goes one block ahead, so arming it is heard in
+                // the next block.
+                let deep = if self.tracks[ti].input.is_some() {
+                    1
+                } else {
+                    h as u64
+                };
+                if k < deep && a.batch.done[ti].load(Ordering::Relaxed) <= number {
+                    a.batch.list[count] = (ti as u32, number);
+                    count += 1;
+                }
+            }
+        }
+        if h == 1 {
+            a.batch.first = count;
         }
         a.batch.count = count;
         if count == 0 {
             return;
         }
-        let from = self.position;
-        let transport = self.transport_at(true, from);
-        let a = &mut *self.ahead;
-        let b = &mut *a.batch;
+        for (k, &from) in starts[..h].iter().enumerate() {
+            let transport = self.transport_at(true, from);
+            let beat = match self.tempo_map {
+                None => self.tempo.beat,
+                Some(_) => 60.0 * SAMPLE_RATE as f64 / transport.bpm,
+            };
+            let number = self.ahead.head + k as u64;
+            self.ahead.batch.plans[(number % ahead::MAX_DEPTH as u64) as usize] = ahead::Plan {
+                n,
+                from,
+                transport,
+                beat,
+                clock: clock + (k * n) as u64,
+            };
+        }
+        let b = &mut *self.ahead.batch;
         b.n = n;
-        b.from = from;
-        b.transport = transport;
-        b.beat = match self.tempo_map {
-            None => self.tempo.beat,
-            Some(_) => 60.0 * SAMPLE_RATE as f64 / transport.bpm,
-        };
+        b.cap = cap;
         b.tempo = self.tempo;
         b.map = self
             .tempo_map
             .as_deref()
             .map_or(std::ptr::null(), |m| m as *const TempoMap);
-        b.clock = clock;
-        b.nt = nt;
+        b.nt = self.config.tracks;
         b.returns = self.config.returns;
         b.status = Arc::as_ptr(&self.status);
         b.jobs = Some(Jobs {
@@ -3620,19 +3704,19 @@ impl Engine {
                 .min(self.pending.len()),
             threads: self.scratch.len(),
         });
-        // SAFETY: the routing is boxed and nothing touches it until `ahead_settle` drops this
-        // view, at the start of the next callback (or as the engine goes).
+        // SAFETY: the routing is boxed and nothing touches it until `ahead_pause` (or
+        // `ahead_settle`) drops this view, at the start of the next callback (or as the
+        // engine goes).
         b.view = Some(RtView::new(unsafe {
             &mut *(&mut *self.routing as *mut routing::Routing)
         }));
-        a.pending = true;
-        a.n = n;
-        a.from = from;
-        let ctx = &*a.batch as *const AheadBatch as *const ();
-        // SAFETY: the batch, the tracks, lanes, pending slots and scratches it points at live
-        // in the engine, which waits for the workers (`ahead_settle`) before it touches any of
-        // them again, or drops them.
-        unsafe { pool.start(a.batch.count, ctx, AheadBatch::job) };
+        b.arm();
+        b.out = true;
+        let ctx = b as *const ahead::AheadBatch as *const ();
+        // SAFETY: the batch, the tracks, rings, slots and scratches it points at live in the
+        // engine, which pauses the workers (`ahead_pause`) before it touches any of them
+        // again, or waits for them before it drops them.
+        unsafe { pool.start(count, ctx, ahead::AheadBatch::job) };
     }
 
     /// Like [`Engine::process`], with the interface's input for the same block: armed tracks
@@ -3654,15 +3738,16 @@ impl Engine {
         debug_assert_eq!(left.len(), right.len());
         // The CPU meter: the whole call against the time its audio lasts (cpu), the wait for
         // the tracks rendered ahead included.
-        let waited = self.ahead.pending.then(cpu::now);
+        let waited = self.ahead.batch.out.then(cpu::now);
         if let Some(p) = &self.pool {
             p.enter();
         }
         // What the workers rendered ahead for this block is finished first (a track they
         // haven't reached is rendered here), before any command changes a track, and before
         // the meters decide whether this block is timed: a worker still rendering ahead then
-        // times all of its track or none of it.
-        self.ahead_settle();
+        // times all of its track or none of it. With tracks several blocks ahead, the workers
+        // only finish the block each is on; the rest go on after this callback.
+        self.ahead_pause();
         let sampled = self.status.cpu_begin(left.len().min(right.len()));
         let started = match (sampled, waited) {
             (false, _) => 0,
@@ -5436,25 +5521,40 @@ impl Engine {
         };
         // With workers, each track keeps its own buffers until its sound is summed.
         let parallel = self.pool.is_some() && self.lanes.len() > 1;
-        // The tracks the workers rendered for this block, if this is it: they are only
-        // committed. A callback of another length than predicted hears them cut, or padded
-        // with silence (the host changed its buffer size).
+        // The tracks the workers rendered for this block: they are only committed, from
+        // their rings. A block of another length than predicted (the host changed its buffer
+        // size) hears them cut, or padded with silence, from their lanes.
+        if !std::mem::take(&mut self.ahead.taken) {
+            self.ahead.take_ready();
+        }
+        self.ahead.taken = false;
         let pre = self.ahead.pending;
+        let head = self.ahead.head;
+        self.ahead.head += 1;
+        let mut copied = false;
         if pre {
             let a = &mut *self.ahead;
-            if n != a.n || from != a.from {
+            let plan = a.batch.plans[(head % ahead::MAX_DEPTH as u64) as usize];
+            let mut count = 0;
+            if n != plan.n || from != plan.from {
                 a.stats.missed += 1;
-                if n > a.n {
-                    for &t in &a.batch.list[..a.batch.count] {
-                        let b = &mut self.lanes[t];
-                        for v in b.sound.iter_mut().chain(b.send.iter_mut()) {
-                            v[a.n..n].fill(0.0);
-                        }
+                copied = true;
+            }
+            for (t, _) in a.ready.iter().enumerate().filter(|(_, &r)| r) {
+                count += 1;
+                if copied {
+                    let (src, _) = a.batch.slot(t, head);
+                    let m = n.min(plan.n);
+                    let b = &mut self.lanes[t];
+                    let dst = b.sound.iter_mut().chain(b.send.iter_mut());
+                    for (d, s) in dst.zip(src.sound.iter().chain(src.send.iter())) {
+                        d[..m].copy_from_slice(&s[..m]);
+                        d[m..n].fill(0.0);
                     }
                 }
             }
             a.stats.blocks += 1;
-            a.stats.tracks += a.batch.count as u64;
+            a.stats.tracks += count;
         }
         let Engine {
             tracks,
@@ -5483,6 +5583,7 @@ impl Engine {
         let ready: &[bool] = if pre { &ahead.ready } else { &[] };
         let is_ready = |ti: usize| ready.get(ti).copied().unwrap_or(false);
         let live = &mut ahead.live;
+        let batch = &mut *ahead.batch;
         let cx = BlockCx {
             input,
             at,
@@ -5545,10 +5646,20 @@ impl Engine {
                 None => {
                     for oi in start..end {
                         let ti = rt.order[oi];
+                        if is_ready(ti) {
+                            let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
+                            let taps = taps.as_deref_mut();
+                            let (ol, or) =
+                                out_for(ext, ext_used, tracks[ti].ext_out, n, left, right);
+                            let (lane, slot) = ahead_lane(batch, lanes, ti, head, copied);
+                            commit_ahead(&cx, rt, ti, &slot, lane, post, key, taps, ol, or);
+                            continue;
+                        }
                         let (track, b) = (&mut tracks[ti], &mut lanes[lane_of(ti)]);
-                        if !is_ready(ti) {
+                        {
                             let view = RtView::new(rt);
-                            pending[ti] = render_track(&cx, &view, track, ti, &mut scratch[0], b);
+                            pending[ti] =
+                                render_track(&cx, &view, track, ti, &mut scratch[0], b.lane());
                         }
                         let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
                         let p = &pending[ti];
@@ -5562,8 +5673,15 @@ impl Engine {
             }
             for oi in start..end {
                 let ti = rt.order[oi];
-                let (track, b) = (&mut tracks[ti], &mut lanes[lane_of(ti)]);
                 let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
+                if is_ready(ti) {
+                    let taps = taps.as_deref_mut();
+                    let (ol, or) = out_for(ext, ext_used, tracks[ti].ext_out, n, left, right);
+                    let (lane, slot) = ahead_lane(batch, lanes, ti, head, copied);
+                    commit_ahead(&cx, rt, ti, &slot, lane, post, key, taps, ol, or);
+                    continue;
+                }
+                let (track, b) = (&mut tracks[ti], &mut lanes[lane_of(ti)]);
                 let (p, taps) = (&pending[ti], taps.as_deref_mut());
                 let (ol, or) = out_for(ext, ext_used, track.ext_out, n, left, right);
                 commit_track(&cx, rt, track, ti, p, b, post, key, taps, ol, or);
@@ -5594,7 +5712,7 @@ impl Engine {
                 }
                 let (track, b) = (&mut tracks[ti], &mut lanes[lane_of(ti)]);
                 let view = RtView::new(rt);
-                pending[ti] = render_track(&cx, &view, track, ti, &mut scratch[0], b);
+                pending[ti] = render_track(&cx, &view, track, ti, &mut scratch[0], b.lane());
                 let (post, key) = (&mut *post_buf, &mut scratch[0].key_buf[0]);
                 let (p, taps) = (&pending[ti], taps.as_deref_mut());
                 let (ol, or) = out_for(ext, ext_used, track.ext_out, n, left, right);
@@ -5745,6 +5863,22 @@ impl LaneBuf {
             send: buf(),
         }
     }
+
+    fn lane(&mut self) -> LaneMut<'_> {
+        let [a, b] = &mut self.sound;
+        let [c, d] = &mut self.send;
+        LaneMut {
+            sound: [&mut a[..], &mut b[..]],
+            send: [&mut c[..], &mut d[..]],
+        }
+    }
+}
+
+/// Where [`render_track`] leaves a track's sound and its sends' source: its [`LaneBuf`], or a
+/// slot of its ring when it is rendered ahead ([`ahead`]).
+struct LaneMut<'a> {
+    sound: [&'a mut [f32]; 2],
+    send: [&'a mut [f32]; 2],
 }
 
 /// What [`render_track`] leaves for [`commit_track`].
@@ -5811,7 +5945,42 @@ impl Jobs {
             let track = &mut *self.tracks.add(ti);
             let b = &mut *self.lanes.add(ti);
             let s = &mut *self.scratch.add(w);
-            *self.pending.add(ti) = render_track(cx, rt, track, ti, s, b);
+            *self.pending.add(ti) = render_track(cx, rt, track, ti, s, b.lane());
+        }
+    }
+
+    /// Renders track `ti` ahead on thread `w` into `lane`, leaving in `slot` what its commit
+    /// needs; then makes the fader step its commit makes, so its next block starts where the
+    /// engine's would.
+    ///
+    /// # Safety
+    /// As [`Jobs::run`]: no other thread touches this track or this thread's scratch.
+    unsafe fn run_ahead(
+        &self,
+        cx: &BlockCx<'_>,
+        rt: &RtView<'_>,
+        ti: usize,
+        w: usize,
+        lane: LaneMut<'_>,
+        slot: &mut ahead::Slot,
+    ) {
+        assert!(ti < self.all && w < self.threads);
+        // SAFETY: as in `run`.
+        let (track, s) = unsafe { (&mut *self.tracks.add(ti), &mut *self.scratch.add(w)) };
+        // Where its commit ramps from (a block that runs leaves them as they were).
+        let (current, fader, sends) = (track.current, track.fader_current, track.send_current);
+        let p = render_track(cx, rt, track, ti, s, lane);
+        *slot = ahead::Slot {
+            p,
+            current,
+            fader,
+            sends,
+            pre: track.send_pre,
+        };
+        if p.run {
+            track.current = p.target;
+            track.fader_current = p.send_fader;
+            track.send_current = p.send_target;
         }
     }
 }
@@ -5829,7 +5998,7 @@ fn render_track(
     track: &mut Track,
     ti: usize,
     w: &mut Scratch,
-    b: &mut LaneBuf,
+    b: LaneMut<'_>,
 ) -> Pending {
     // The whole lane's time is its Performance Impact (cpu).
     let row = cx.status.cpu_at(ti);
@@ -5843,7 +6012,7 @@ fn render_lane(
     track: &mut Track,
     ti: usize,
     w: &mut Scratch,
-    b: &mut LaneBuf,
+    mut b: LaneMut<'_>,
     cpu: Option<&[AtomicU64]>,
 ) -> Pending {
     let (n, from, rolling, beat, nt, returns) =
@@ -6403,6 +6572,95 @@ fn commit_track(
     if !p.run {
         return;
     }
+    let [sl, sr] = &mut b.sound;
+    let [sbl, sbr] = &b.send;
+    let ramps = (track.current, track.fader_current);
+    let peak = commit_sound(
+        cx,
+        rt,
+        ti,
+        p,
+        ramps,
+        (&track.send_current, &track.send_pre),
+        &mut track.ret_in,
+        [&mut sl[..], &mut sr[..]],
+        [&sbl[..], &sbr[..]],
+        post,
+        key,
+        taps,
+        left,
+        right,
+    );
+    track.current = p.target;
+    track.fader_current = p.send_fader;
+    track.send_current = p.send_target;
+    raise_peak(&cx.status.track_peaks[ti], peak);
+}
+
+/// Commits a block of track `ti` rendered ahead ([`ahead`]): as [`commit_track`], ramping from
+/// where its faders and sends were when the block was rendered (the track has already moved
+/// on).
+#[allow(clippy::too_many_arguments)]
+fn commit_ahead(
+    cx: &BlockCx<'_>,
+    rt: &mut Routing,
+    ti: usize,
+    slot: &ahead::Slot,
+    lane: LaneMut<'_>,
+    post: &mut [Vec<f32>; 2],
+    key: &mut [Vec<f32>; 2],
+    taps: Option<&mut Taps>,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    if !slot.p.run {
+        return;
+    }
+    let LaneMut {
+        sound: [sl, sr],
+        send: [sbl, sbr],
+    } = lane;
+    let peak = commit_sound(
+        cx,
+        rt,
+        ti,
+        &slot.p,
+        (slot.current, slot.fader),
+        (&slot.sends, &slot.pre),
+        &mut None,
+        [sl, sr],
+        [&*sbl, &*sbr],
+        post,
+        key,
+        taps,
+        left,
+        right,
+    );
+    raise_peak(&cx.status.track_peaks[ti], peak);
+}
+
+/// [`commit_track`]'s sums, ramping from `current` and `fader` (the track's fader where the
+/// block starts, for its sound and for its sends) and `sends` (each send's level, `pre`
+/// before the fader). Its peak. (Inlined into both: a call of fourteen arguments costs every
+/// track every block.)
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn commit_sound(
+    cx: &BlockCx<'_>,
+    rt: &mut Routing,
+    ti: usize,
+    p: &Pending,
+    (current, fader): ([f32; 2], [f32; 2]),
+    (sends, pre): (&[f32; RETURNS], &[bool; RETURNS]),
+    ret_in: &mut Option<Box<ReturnIn>>,
+    sound: [&mut [f32]; 2],
+    send: [&[f32]; 2],
+    post: &mut [Vec<f32>; 2],
+    key: &mut [Vec<f32>; 2],
+    taps: Option<&mut Taps>,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> f32 {
     let (n, at, nt) = (cx.n, cx.at, cx.nt);
     let ret = ti.checked_sub(nt);
     let Pending {
@@ -6415,16 +6673,16 @@ fn commit_track(
         hi,
         ..
     } = *p;
-    let peak = if p.sound {
-        let [sl, sr] = &mut b.sound;
+    if p.sound {
+        let [sl, sr] = sound;
         let (sl, sr) = (&mut sl[..n], &mut sr[..n]);
-        let [sbl, sbr] = &mut b.send;
+        let [sbl, sbr] = send;
         let (sbl, sbr) = (&sbl[..n], &sbr[..n]);
         let [pbl, pbr] = post;
         let (pbl, pbr) = (&mut pbl[..n], &mut pbr[..n]);
         let peak = match rt.outputs[ti] {
             Some(g) if from_dry => {
-                let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
+                let p = dsp::ramp_pair_in_place(sl, sr, current, target);
                 let (bl, br) = rt.feed(g, n);
                 dsp::add(sl, bl);
                 dsp::add(sr, br);
@@ -6432,15 +6690,15 @@ fn commit_track(
             }
             Some(g) => {
                 let (bl, br) = rt.feed(g, n);
-                dsp::apply_ramp_add(sl, sr, track.current, target, bl, br)
+                dsp::apply_ramp_add(sl, sr, current, target, bl, br)
             }
             None if from_dry => {
-                let p = dsp::ramp_pair_in_place(sl, sr, track.current, target);
+                let p = dsp::ramp_pair_in_place(sl, sr, current, target);
                 dsp::add(sl, left);
                 dsp::add(sr, right);
                 p
             }
-            None => dsp::apply_ramp_add(sl, sr, track.current, target, left, right),
+            None => dsp::apply_ramp_add(sl, sr, current, target, left, right),
         };
         // A stem: what it just sent on, after its fader.
         if let Some((taps, k)) = taps.and_then(|t| t.of(ti).map(|k| (t, k))) {
@@ -6449,30 +6707,30 @@ fn commit_track(
             tl.copy_from_slice(&sl[..m]);
             tr.copy_from_slice(&sr[..m]);
             if !from_dry {
-                dsp::ramp_pair_in_place(tl, tr, track.current, target);
+                dsp::ramp_pair_in_place(tl, tr, current, target);
             }
         }
         if post_sends && !from_dry {
             pbl.copy_from_slice(sbl);
             pbr.copy_from_slice(sbr);
-            dsp::ramp_pair_in_place(pbl, pbr, track.fader_current, send_fader);
+            dsp::ramp_pair_in_place(pbl, pbr, fader, send_fader);
         }
         for s in 0..hi {
             if !sending {
                 break;
             }
-            let (a, b) = (track.send_current[s], send_target[s]);
+            let (a, b) = (sends[s], send_target[s]);
             if a == 0.0 && b == 0.0 {
                 continue;
             }
-            let (srl, srr): (&[f32], &[f32]) = if track.send_pre[s] {
+            let (srl, srr): (&[f32], &[f32]) = if pre[s] {
                 (sbl, sbr)
             } else if from_dry {
                 (sl, sr)
             } else {
                 (pbl, pbr)
             };
-            let delayed = match (ret, &mut track.ret_in) {
+            let delayed = match (ret, &mut *ret_in) {
                 (Some(r), Some(fx)) if rt.pair[r][s] > 0 => Some(&mut fx.pair[s]),
                 _ => None,
             };
@@ -6498,11 +6756,7 @@ fn commit_track(
         peak
     } else {
         0.0
-    };
-    track.current = target;
-    track.fader_current = send_fader;
-    track.send_current = send_target;
-    raise_peak(&cx.status.track_peaks[ti], peak);
+    }
 }
 
 /// Audio From: an armed track records what it hears (a track's tap from this block, a
@@ -6866,6 +7120,23 @@ impl Drop for Engine {
     }
 }
 
+/// Where track `ti`'s block `head`, rendered ahead, is: its ring's slot, or (`copied`, cut or
+/// padded to another length) its lane; and what its commit needs.
+fn ahead_lane<'a>(
+    batch: &'a mut ahead::AheadBatch,
+    lanes: &'a mut [LaneBuf],
+    ti: usize,
+    head: u64,
+    copied: bool,
+) -> (LaneMut<'a>, ahead::Slot) {
+    if copied {
+        let slot = batch.slot(ti, head).1;
+        (lanes[ti].lane(), slot)
+    } else {
+        batch.slot(ti, head)
+    }
+}
+
 /// Whether track `ti` can be rendered ahead: nothing live reaches it and nothing reads it while
 /// it runs (see [`ahead`]).
 fn ahead_eligible(t: &Track, rt: &Routing, ti: usize) -> bool {
@@ -6892,77 +7163,4 @@ fn ahead_eligible(t: &Track, rt: &Routing, ti: usize) -> bool {
             .chain(t.chain_players.iter())
             .flatten()
             .any(|p| p.live_only())
-}
-
-/// The next block's tracks rendered ahead on the workers: their list and the block's context
-/// (what [`BlockCx`] holds, kept in the engine across the gap between callbacks).
-pub(crate) struct AheadBatch {
-    pub list: Vec<usize>,
-    pub count: usize,
-    jobs: Option<Jobs>,
-    pub view: Option<RtView<'static>>,
-    n: usize,
-    from: u64,
-    transport: Transport,
-    beat: f64,
-    tempo: dsp::Grid,
-    map: *const TempoMap,
-    clock: u64,
-    nt: usize,
-    returns: usize,
-    status: *const Status,
-}
-
-// SAFETY: the workers only read it, and each renders the tracks it claims (see `Jobs`).
-unsafe impl Sync for AheadBatch {}
-// SAFETY: the pointers are into the engine that owns it, which moves with it.
-unsafe impl Send for AheadBatch {}
-
-impl AheadBatch {
-    pub fn new(all: usize) -> Self {
-        AheadBatch {
-            list: vec![0; all],
-            count: 0,
-            jobs: None,
-            view: None,
-            n: 0,
-            from: 0,
-            transport: Transport::steady(false, 0, 120.0, 4, 0),
-            beat: 1.0,
-            tempo: dsp::Grid::default(),
-            map: std::ptr::null(),
-            clock: 0,
-            nt: 0,
-            returns: 0,
-            status: std::ptr::null(),
-        }
-    }
-
-    /// Renders the batch's track `j` on thread `w` (a [`pool::Trampoline`]).
-    unsafe fn job(ctx: *const (), j: usize, w: usize) {
-        // SAFETY: `ctx` is the engine's batch, alive and unchanged until the pool is finished.
-        let b = unsafe { &*(ctx as *const AheadBatch) };
-        let (Some(jobs), Some(view)) = (b.jobs.as_ref(), b.view.as_ref()) else {
-            return;
-        };
-        // SAFETY: the engine's status and tempo map outlive the batch (see `ahead_launch`).
-        let (status, map) = unsafe { (&*b.status, b.map.as_ref()) };
-        let cx = BlockCx {
-            input: Input::NONE,
-            at: 0,
-            n: b.n,
-            from: b.from,
-            rolling: true,
-            transport: b.transport,
-            beat: b.beat,
-            tl: clock::Timeline::new(b.tempo, map),
-            clock: b.clock,
-            nt: b.nt,
-            returns: b.returns,
-            status,
-        };
-        // SAFETY: each listed track once, each thread with its own scratch (the pool's
-        // promise); the audio thread is away until it finishes the pool.
-        unsafe { jobs.run(&cx, view, b.list[j], w) }
-    }
 }

@@ -47,10 +47,18 @@ in the same order as on one core, so the mix is bit-for-bit the same (`tests/mul
 the song plays, the tracks nothing live reaches (not armed or monitoring, not keyed, not hearing
 another track, no sandboxed plug-in) are rendered **a block ahead**, between callbacks (Live's
 anticipative processing, `src/ahead.rs`): the callback then only sums them beside the live tracks.
-A track you touch (a fader, a device, an arm, a note) is live from the next block, for a second.
+On the desktop they go several blocks ahead (about 10.7 ms: eight blocks at 64 frames, four at
+128), so a moment in which the workers fall behind is made up in the next gaps instead of on the
+audio thread; a track with an audio input stays one block ahead, so arming it is heard in the next
+block, and while anything is armed or monitoring every track goes back to one block.
+A track you touch (a fader, a device, an arm, a note) is live once the blocks it has ahead are
+heard, for a second.
 A heavy rack (Instrument, Drum, Audio Effect, Multiband or Mid-Side) runs its chains side by side
-on the same workers (`src/parchains.rs`), still summed in chain order. The
-browser's AudioWorklet stays on one thread. **Plug-in sandboxes** (palette: *Run plug-ins in
+on the same workers (`src/parchains.rs`), still summed in chain order. In
+the browser the same pool runs on Web Workers when the page is cross-origin isolated (a small
+service worker, `app/web/coi-sw.js`, adds the headers GitHub Pages can't; the engine is then the
+threads build, `ripple_wasm_threads.wasm`, on shared memory); otherwise, or with `?nothreads`,
+the AudioWorklet stays on one thread. **Plug-in sandboxes** (palette: *Run plug-ins in
 sandboxes*) run each plug-in in a process of its own: one that crashes goes silent with a
 **crashed: reload** button on its slot, and the song plays on; reload brings it back with its last
 settings. It is off by default: each block then crosses to the plug-in's process and back
