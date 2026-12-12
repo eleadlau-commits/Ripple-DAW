@@ -731,11 +731,18 @@ mod tests {
             late.set_kind(Kind::Unit(i));
             let heard = played(&mut early);
             assert!(heard == played(&mut late), "{info:?}");
-            // Every one sounds but the Granulator and Looplet, which have no sample here, and
-            // the Patch Instrument, which has no patch.
+            // Every one sounds but the Granulator and Looplet, which have no sample here, the
+            // Patch Instrument, which has no patch, and the External Instrument, which has no
+            // interface.
             let loud = heard.iter().any(|&x| f32::from_bits(x).abs() > 1e-6);
             assert!(
-                loud || ["granulator", "looplet", "pdInstrument"].contains(&info.name),
+                loud || [
+                    "granulator",
+                    "looplet",
+                    "pdInstrument",
+                    "externalInstrument"
+                ]
+                .contains(&info.name),
                 "{info:?} was silent"
             );
             // One never given settings starts as made.

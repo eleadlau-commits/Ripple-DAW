@@ -137,7 +137,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, cpu: cpuOf(window.__cpuWatch ?? null) });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -307,6 +307,36 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => document.querySelector('#devices .device.tuner [data-tuner]')?.textContent.startsWith('A3 0c'), null, { timeout: 5000 });
     await page.evaluate(() => { window.__probes = []; });
     await page.click('#devices .device.tuner .dev-remove');
+    // The External Audio Effect on the interface (4 in, 4 out): Audio To and From, then Ping
+    // asks the app ('externalping', by the key of its id); the round trip the status brings is
+    // saved as its latency (one undo step), and its number reaches the engine.
+    {
+      await page.evaluate(() => { window.__external = { open: true, ins: 4, outs: 4, meters: [] }; });
+      await new Promise((r) => setTimeout(r, 300));
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="externalFx"]');
+      await page.waitForSelector('#devices .device.external-fx [data-route="audioTo"] select');
+      const outs = await page.$$eval('#devices .device.external-fx [data-route="audioTo"] option', (o) => o.map((x) => x.value));
+      assert.ok(outs.includes('3/4') && outs.includes('4'), outs.join());
+      await page.selectOption('#devices .device.external-fx [data-route="audioTo"] select', '3/4');
+      await page.waitForSelector('#devices .device.external-fx [data-route="audioFrom"] select');
+      await page.selectOption('#devices .device.external-fx [data-route="audioFrom"] select', '3/4');
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx')?.audioFrom === '3/4');
+      assert.ok(!(await page.locator('#devices .device.external-fx .ext-ping').isDisabled()), 'Ping works in the desktop app');
+      await page.click('#devices .device.external-fx .ext-ping');
+      const ask = await page.waitForFunction(() => window.__sent.findLast((m) => m.type === 'externalping'), null, { timeout: 5000 }).then((h) => h.jsonValue());
+      const want = await page.evaluate(async () => {
+        const { keyOf } = await import('/core/devices/external-fx.js');
+        return keyOf(ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx').id);
+      });
+      assert.equal(ask.key, want, 'the ping names the device by its key');
+      await page.evaluate((m) => { window.__external.meters = [{ key: m.key, out: 0.5, in: 0.25, ping: m.ping, result: 854 }]; }, ask);
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx')?.latency === 854, null, { timeout: 5000 });
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'devices' && m.track === 0 && m.units.some((u) => u.code === 69 && u.floats[9] === 854)), null, { timeout: 5000 });
+      assert.match(await page.textContent('#devices .device.external-fx .ext-ping-note'), /Round trip 17\.79 ms/);
+      await page.click('#devices .device.external-fx .dev-remove');
+      await page.evaluate(() => { window.__external = null; });
+    }
     await page.click('.head >> nth=1 >> .name');
     await page.waitForFunction(() => ripple.ui.lane === 1);
     await page.click('#devices .inst-choice[data-kind="analog"]');

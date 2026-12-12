@@ -5358,7 +5358,7 @@ fn external_devices_never_allocate() {
         workers: 0,
     });
     let bus = external::open();
-    bus.attach(4, 4);
+    let opened = bus.attach(4, 4);
     engine.set_interface(true);
     let fx = |mix: f32| ExternalFxSettings {
         to: Some(2),
@@ -5506,7 +5506,7 @@ fn external_devices_never_allocate() {
         ctl.collect();
     }
     engine.set_interface(false);
-    bus.detach();
+    bus.detach(opened);
     assert_eq!(total, 0, "an External device allocated on the audio thread");
     assert!(sent > 100, "the effect sent ({sent} blocks)");
     assert!(midi > 20, "the instrument played MIDI ({midi} messages)");

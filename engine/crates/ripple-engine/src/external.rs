@@ -235,6 +235,8 @@ pub struct Bus {
     pub in_channels: AtomicU32,
     pub out_channels: AtomicU32,
     attached: AtomicBool,
+    /// Counts the times an interface opened it (a closing one only closes its own).
+    opened: AtomicU64,
     /// Input has been put in for the frames before this one.
     in_until: AtomicU64,
     midi: Box<[MidiSlot]>,
@@ -285,6 +287,7 @@ impl Bus {
             in_channels: AtomicU32::new(0),
             out_channels: AtomicU32::new(0),
             attached: AtomicBool::new(false),
+            opened: AtomicU64::new(0),
             in_until: AtomicU64::new(0),
             midi: (0..MIDI_QUEUE)
                 .map(|_| MidiSlot {
@@ -312,8 +315,9 @@ impl Bus {
 
     // ---- The interface's side (ripple_native::external) ----
 
-    /// An interface with these channels opened: the rings start clean.
-    pub fn attach(&self, in_channels: usize, out_channels: usize) {
+    /// An interface with these channels opened: the rings start clean. Returns its number,
+    /// for [`Bus::detach`].
+    pub fn attach(&self, in_channels: usize, out_channels: usize) -> u64 {
         self.attached.store(false, Ordering::Relaxed);
         for c in self.out.iter().chain(self.inp.iter()) {
             c.store(0, Ordering::Relaxed);
@@ -324,11 +328,15 @@ impl Bus {
         self.out_channels
             .store(out_channels.min(CHANNELS) as u32, Ordering::Relaxed);
         self.attached.store(true, Ordering::Release);
+        self.opened.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// The interface closed: devices pass their sound through until one opens again.
-    pub fn detach(&self) {
-        self.attached.store(false, Ordering::Release);
+    /// The interface `opened` (what [`Bus::attach`] returned) closed: devices pass their sound
+    /// through until one opens again. One opened since stays open.
+    pub fn detach(&self, opened: u64) {
+        if self.opened.load(Ordering::Acquire) == opened {
+            self.attached.store(false, Ordering::Release);
+        }
     }
 
     pub fn attached(&self) -> bool {

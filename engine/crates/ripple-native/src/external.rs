@@ -40,14 +40,15 @@ use std::time::Duration;
 /// the bus, and devices pass their sound through until an interface opens again.
 pub struct Interface {
     bus: &'static Bus,
+    opened: u64,
 }
 
 impl Interface {
     /// The bus opened for an interface with these channels (the rings start clean).
     pub fn open(in_channels: usize, out_channels: usize) -> Self {
         let bus = external::open();
-        bus.attach(in_channels, out_channels);
-        Self { bus }
+        let opened = bus.attach(in_channels, out_channels);
+        Self { bus, opened }
     }
 
     pub fn bus(&self) -> &'static Bus {
@@ -95,7 +96,7 @@ impl Interface {
 
 impl Drop for Interface {
     fn drop(&mut self) {
-        self.bus.detach();
+        self.bus.detach(self.opened);
     }
 }
 
