@@ -29,6 +29,7 @@ import { createMixer, createReturnRows } from './mixer.js';
 import { cpuMeter } from './cpumeter.js';
 import { createSessionMixer } from './sesmixer.js';
 import { createBrowser, DRAG_TYPE } from './browser.js';
+import { wireTrackHeads } from './contextual.js';
 import { createArrange } from './arrange-ui.js';
 import { createClipEnv } from './clipenv.js';
 import { createExporter } from './exporter.js';
@@ -332,6 +333,8 @@ browser.target($('heads'), (e) => {
   const row = e.target.closest?.('.head');
   return row ? { type: 'track', lane: Number(row.dataset.lane) } : null;
 });
+// Contextual Browsing from a track's header (right-click): its instrument, or its chain's end.
+wireTrackHeads($('heads'), (lane) => ui.tracks[lane]);
 browser.target($('session'), (e) => {
   const slot = e.target.closest?.('.slot:not(.group)');
   return slot ? { type: 'slot', lane: Number(slot.dataset.lane), scene: slot.dataset.scene } : null;
