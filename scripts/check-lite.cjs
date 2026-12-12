@@ -482,6 +482,7 @@ const shot = process.argv[3];
       const before = await page.evaluate((k) => JSON.stringify(ripple.song.tracks()[0][k]), key);
       assert.ok(JSON.parse(before).on, `${key} starts on`);
       assert.equal(await page.evaluate((k) => ripple.song.tracks()[0].chain.at(-1), key), key);
+      await page.locator(`#devices .device.${cls} .knob`).first().scrollIntoViewIfNeeded(); // the card may have scrolled inside the panel
       const kb = await page.locator(`#devices .device.${cls} .knob`).first().boundingBox();
       await page.mouse.move(kb.x + kb.width / 2, kb.y + kb.height / 2);
       await page.mouse.down();
