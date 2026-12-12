@@ -113,6 +113,11 @@ export function createDevices({ root, song, engine, change, ui }) {
   const params = new Map(); // `${lane}:${slot}` → the plug-in's parameters, once read
   let open = null; // the slot whose parameters show: `${lane}:${slot}`
   let picking = null; // the slot the plug-in list is open for
+  // Sandboxed plug-ins whose window didn't open in their sandbox: `${lane}:${slot}` → why. Its
+  // card offers to run it in the app (one undo step), and its window opens once it has loaded.
+  const windowFailed = new Map();
+  let openOnLoad = null;
+  engine.onEditorFailed = (m) => { windowFailed.set(`${m.track}:${m.slot}`, m.message); render(); };
 
   // The plug-ins a track holds, one row per slot; the open one shows its parameters as knobs.
   function pluginsDevice(t) {
@@ -172,10 +177,29 @@ export function createDevices({ root, song, engine, change, ui }) {
       if (p) {
         label.onclick = (e) => { e.stopPropagation(); open = open === key ? null : key; render(); };
         if (song.pluginEditors?.has(key)) {
+          // Sandboxed or not: a sandboxed plug-in's window opens in its sandbox.
           const ed = h('button', 'dev-btn plug-edit', 'Edit');
           ed.title = `Open ${p.name}'s window`;
-          ed.onclick = (e) => { e.stopPropagation(); engine.editor(t.lane, slot); };
+          ed.onclick = (e) => { e.stopPropagation(); windowFailed.delete(key); engine.editor(t.lane, slot); };
           row.append(ed);
+          if (openOnLoad === key && p.inApp) { openOnLoad = null; engine.editor(t.lane, slot); }
+        }
+        if (windowFailed.has(key) && !p.inApp && !card) {
+          card = h('div', 'plug-crash plug-nowindow');
+          card.dataset.slot = slot;
+          card.title = windowFailed.get(key);
+          card.append(h('span', null, 'No window in its sandbox.'));
+          const run = h('button', 'dev-btn plug-runapp', 'Run in the app');
+          run.title = 'Run it in the app to show its window (a crash can then close the app)';
+          run.onclick = async (e) => {
+            e.stopPropagation();
+            windowFailed.delete(key);
+            openOnLoad = key;
+            song.pluginEditors?.delete(key); // until the plug-in, loaded in the app, says so
+            await song.keepPluginStates?.();
+            change('Run plug-in in the app', (w, r) => L.setPlugin(w, r, t.lane, slot, { ...p, inApp: true }));
+          };
+          card.append(run);
         }
         const x = h('button', 'dev-btn plug-remove', '×');
         x.title = `Remove ${p.name}`;

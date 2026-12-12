@@ -459,10 +459,14 @@ fn a_sandboxed_plug_in_that_crashes_is_bypassed_says_so_and_reloads_with_its_sta
 fn a_plug_ins_window_follows_its_automation_and_its_edits_reach_the_page() {
     let (dir, path) = test_plugin();
     let (mut b, mut live) = Backend::new(config(256));
-    // Its window: run in the app (a sandboxed plug-in shows its knobs only).
-    b.handle(msg(
-        json!({ "type": "plugin", "track": 0, "slot": 0, "path": path, "inApp": true }),
-    ));
+    // Run in the app: the page is told it has a window (Edit), which opens in the app's own.
+    let loaded = b
+        .handle(msg(
+            json!({ "type": "plugin", "track": 0, "slot": 0, "path": path, "inApp": true }),
+        ))
+        .unwrap();
+    assert_eq!(loaded["editor"], true, "{loaded}");
+    assert!(b.open_sandboxed_editor(0, 0, 0).is_none(), "not sandboxed");
     // A curved ramp of the Gain from 0 to 1 over 48000 frames.
     b.handle(msg(json!({ "type": "pluginauto", "track": 0, "slot": 0, "id": 0, "points": [[0, 0.0, 0.5], [48_000, 1.0]] })));
     let gain = |b: &mut Backend| {

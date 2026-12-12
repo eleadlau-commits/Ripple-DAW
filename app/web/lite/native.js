@@ -239,6 +239,8 @@ export class NativeLink extends EngineLink {
       return;
     }
     if (m.type === 'error') { console.error(m.message); return; }
+    // A sandboxed plug-in's window didn't open in its sandbox ({ track, slot, message }).
+    if (m.type === 'editorfailed') { this.onEditorFailed?.(m); return; }
     if (m.type === 'renderprogress') { this.onRenderProgress?.(m.p); return; }
     // A note from a MIDI keyboard the app opened itself: already playing; told for recording.
     if (m.type === 'midiin') { this.onMidiIn?.(m); return; }

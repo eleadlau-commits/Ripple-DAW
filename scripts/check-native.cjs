@@ -143,7 +143,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         const answer = {
           plugins: { type: 'plugins', list: [{ path: 'C:/x/Verb.vst3', cid: '00'.repeat(16), name: 'Verb', vendor: 'V', categories: 'Fx|Reverb', instrument: false }, { path: 'C:/x/Organ.vst3', cid: '11'.repeat(16), name: 'Organ', vendor: 'O', categories: 'Instrument|Synth', instrument: true }, { path: 'C:/x/Tune.vst3', cid: '22'.repeat(16), name: 'Tune', vendor: 'T', categories: 'Fx', instrument: false }] },
           // An ARA plug-in (Tune) joins its factory's document when it loads.
-          plugin: m.path === 'C:/x/Tune.vst3' ? { type: 'plugin', track: m.track, slot: m.slot, name: 'Tune', editor: true, ara: 'org.example.tune' } : { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb', editor: true },
+          plugin: m.path === 'C:/x/Tune.vst3' ? { type: 'plugin', track: m.track, slot: m.slot, name: 'Tune', editor: true, ara: 'org.example.tune' } : { type: 'plugin', track: m.track, slot: m.slot, name: 'Verb', editor: true, sandboxed: !m.inApp },
           araarchive: { type: 'araarchive', list: window.__araList || [] },
           params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
@@ -289,6 +289,27 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, inAppMark);
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3' && !m.inApp));
     assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).inApp), undefined, 'undone');
+    // Plug-in windows in the sandbox (M25): Edit shows on the sandboxed plug-in and asks the
+    // engine for its window. If that window can't open in its sandbox, a card offers to run it
+    // in the app: one undo step, and its window opens once it has loaded there.
+    await page.waitForSelector('#devices .plug-slot[data-slot="1"] .plug-edit');
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).inApp), undefined, 'sandboxed');
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.click('#devices .plug-slot[data-slot="1"] .plug-edit');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'editor' && m.track === 0 && m.slot === 1));
+    await page.evaluate(() => window.__ripple({ type: 'editorfailed', track: 0, slot: 1, message: "Verb's window didn't open in its sandbox: no" }));
+    await page.waitForSelector('#devices .plug-nowindow[data-slot="1"] .plug-runapp >> text=Run in the app');
+    const runMark = await page.evaluate(() => ripple.song.undos.length);
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.click('#devices .plug-nowindow[data-slot="1"] .plug-runapp');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.inApp === true));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'editor' && m.track === 0 && m.slot === 1));
+    assert.equal(await page.evaluate(() => ripple.song.undos.length), runMark + 1, 'one undo step');
+    assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Run plug-in in the app');
+    assert.equal(await page.locator('#devices .plug-nowindow').count(), 0, 'the card goes');
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, runMark);
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3' && !m.inApp));
     // Off, then on again (the default), each loading the plug-ins again.
     await page.evaluate(() => { window.__sent.length = 0; });
     await page.evaluate(() => ripple.commands.run('plugin-sandbox'));
