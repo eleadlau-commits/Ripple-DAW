@@ -289,14 +289,40 @@ Pd instance.
   thread only runs 64-frame Pd ticks and passes parameters and MIDI through preallocated buffers.
   The effect is 64 frames late (reported as its latency); Pd's timing inside a patch is
   64-frame grained. Making a Pd instance renumbers the others, so instances are pooled and never
-  freed, and a tick while the pool grows plays silence.
-- **The browser** has no Pd (desktop only): an effect passes audio through, a MIDI effect
-  passes notes through, an instrument is silent, and the card says so.
+  freed. The pool grows ahead (8 more whenever fewer than 2 are free) and growing never stops a
+  patch: the tables Pd moves while it makes an instance are copied and the old ones kept until
+  no tick can be reading them (`csrc/ripple_memory.c`, `src/pool.rs`).
+- **The browser** plays patches too: libpd built for `wasm32-wasi` as a module of its own
+  (`app/web/ripple_pd.wasm`, `scripts/build-pd-wasm.sh`, run by `build-web.sh`; it needs clang,
+  `wasm-ld`, wasi-libc and compiler-rt's wasm32 builtins). `ripple-pd`'s calls into Pd are the
+  engine module's imports, which `app/web/lite/pd-bridge.js` forwards to the Pd module, copying
+  what the pointers point at (a tick's samples, the MIDI out) between the two memories with no
+  garbage. The page fetches and compiles it the first time a song needs a patch, holding its
+  messages to the engine until it is there (`pd-web.js`); offline renders get a Pd of their own
+  (`render.js engineFor`). Without the module (not built, or it failed) patches pass through
+  and the card says so.
+- **The console.** What a patch prints as it plays (`[print]`, Pd's errors) goes through a
+  lock-free ring per patch (`src/console.rs`), and every tick in which the patch made Pd allocate
+  on the audio thread is counted (message-rate objects such as `[list]`, `[pipe]` and `[text]`
+  do; Ripple can't prevent it, as Max can't). The card's **Console** view shows the loading
+  errors and the printed text, and a ⚠ by the name warns when the patch allocates; the
+  **Parameters** view lists each receiver with its range, default and value now.
+- **The library.** `app/web/patches/` holds Ripple's own patches (CC0): eight effects
+  (Granular Delay, Ping-Pong Delay, Ring Modulator, Bit Crusher, Auto-Wah, Chorus, Comb
+  Resonator, Chaos Filter), four MIDI effects (Arpeggiator, Chord, Humanize, LFO to CC) and
+  three instruments (Karplus-Strong String, FM Bell, Drone Pad). `node scripts/pd-library.mjs`
+  writes them into `core/devices/pd-library.js`, from which they are the devices' presets and
+  the card's **Library** menu.
 - **Tests.** `ripple-pd`'s own (`src/tests.rs`: loading, parameters, MIDI, the factory patches
-  in `core/devices/pd-patch.js`, threads), `tests/patches.rs` (a gain automated to 0 is
-  silent; the instrument and MIDI effect play), `realtime_safety.rs` `patches_never_allocate`
-  (Pd's allocator counted too), bench rows for 16 patch instances, and
-  `app/web/lite/pd-card.test.mjs` (the folder and file round trip).
+  in `core/devices/pd-patch.js`, threads, the pool growing while eight patches play without a
+  silent tick, the console, each library patch loading and sounding, and the library's renders
+  as the shared fixture `app/web/lite/fixtures/pd-probe.f32`), `tests/patches.rs` (a gain
+  automated to 0 is silent; the instrument and MIDI effect play), `realtime_safety.rs`
+  `patches_never_allocate` (Pd's allocator counted too) and `patches_play_on_while_the_pool_grows`,
+  bench rows for 16 patch instances, `app/web/lite/pd.test.mjs` (the browser's Pd renders the
+  library as the fixture within 1e-6, a Patch Effect plays in the engine and in the worklet,
+  the library module is current), `app/web/lite/pd-card.test.mjs` (the folder and file round
+  trip) and check-lite (a Patch Effect heard in the browser, its views and Library menu).
 
 ## Not yet
 

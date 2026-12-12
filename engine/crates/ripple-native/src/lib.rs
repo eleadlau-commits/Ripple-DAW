@@ -998,6 +998,9 @@ pub enum Msg {
     Pdpatch {
         text: String,
     },
+    /// Every loaded patch's console (what it printed, ticks it allocated in): answered as
+    /// `{ type: 'pdconsole', list }` (ripple_pd::console::reports).
+    Pdconsole,
     /// A Hybrid Reverb's own impulse response: the sample `sample` to the device in `slot`.
     Deviceir {
         track: usize,
@@ -1984,6 +1987,11 @@ impl Backend {
             }
             Msg::Pdpatch { text } => {
                 ripple_engine::kinds::pd_effect::register(&text);
+            }
+            Msg::Pdconsole => {
+                let list = ripple_engine::kinds::pd_effect::consoles_json();
+                let list: Value = serde_json::from_str(&list).unwrap_or_else(|_| json!([]));
+                return Some(json!({ "type": "pdconsole", "list": list }));
             }
             Msg::Deviceir {
                 track,

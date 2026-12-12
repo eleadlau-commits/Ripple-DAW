@@ -1,5 +1,6 @@
 import { applyRoute, applySynth2, applySynth3, applyInstrumentSample, applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip, setTempoMap, setSlot, retime, SESSION_FIELDS, clipShape, clipWarp, applyZone, applyWavetable, applyDevices } from './lite/mixwasm.js';
-import { WASM_ENV } from './lite/wasmenv.js';
+import { wasmEnv } from './lite/wasmenv.js';
+import { PdBridge, registerPatch, consoleOf } from './lite/pd-bridge.js';
 // Ripple's engine on the browser's audio thread. The page passes the WebAssembly module's bytes
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
@@ -11,7 +12,10 @@ class RippleEngine extends AudioWorkletProcessor {
   constructor(options) {
     super();
     const { wasm, maxBlock, tracks, clipsPerTrack } = options.processorOptions;
-    this.w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
+    // Pure Data: a second module, loaded when a song first needs a patch ('pdmodule').
+    this.pd = new PdBridge();
+    this.w = new WebAssembly.Instance(new WebAssembly.Module(wasm), wasmEnv(this.pd)).exports;
+    this.pd.attach(this.w);
     // Room for 4096 frames of delay compensation (ripple-wasm BROWSER_LATENCY): the spectral
     // devices are 2048 frames late, and the other tracks wait for them.
     this.w.rl_init(maxBlock, tracks, clipsPerTrack, 4096);
@@ -132,6 +136,18 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'synth2': applySynth2(w, m.track, m.kind, m.floats); break;
       case 'synth3': applySynth3(w, m.track, m.kind, m.floats); break;
       case 'instsample': applyInstrumentSample(w, m.track, m.code, m.sample); break;
+      // ---- Patch devices: Pure Data (pd-bridge.js) ----
+      // The Pd module (a compiled module, or its bytes; once), then each patch's text ahead of
+      // the devices that name it, and on request every patch's console.
+      case 'pdmodule': {
+        let ok = false;
+        try { ok = !!m.module && this.pd.load(m.module) && w.rl_pd_ready() === 1; } catch (e) { this.pdError = String(e?.message || e); }
+        this.port.postMessage({ type: 'pdready', ok, error: ok ? null : this.pdError || 'not built' });
+        break;
+      }
+      case 'pdpatch': registerPatch(w, m.text); break;
+      case 'pdconsole': this.port.postMessage({ type: 'pdconsole', list: consoleOf(w) }); break;
+      // ---- end of the Pd block ----
       case 'deviceir': if (w.rl_device_ir) w.rl_device_ir(m.track, m.slot, m.sample); break;
       case 'probe': {
         // A Spectrum's or Tuner's last frames, in the page's own buffer (as 'scope').
