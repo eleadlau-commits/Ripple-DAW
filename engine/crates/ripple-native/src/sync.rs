@@ -7,6 +7,7 @@ use crate::audio;
 use crate::clock;
 use crate::link::Link;
 use crate::midi::MidiOutputs;
+use crate::tempo_follow::TempoFollower;
 use ripple_engine::Status;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -20,6 +21,7 @@ pub struct Sync {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     pub link: Link,
+    pub follower: TempoFollower,
 }
 
 impl Sync {
@@ -46,7 +48,8 @@ impl Sync {
             clock_delay,
             stop,
             thread,
-            link: Link::new(status, Some(shared)),
+            link: Link::new(status, Some(shared.clone())),
+            follower: TempoFollower::new(shared),
         }
     }
 
@@ -95,6 +98,21 @@ impl Sync {
                 if let Some(on) = v["link"].as_bool() {
                     self.link.set_enabled(on);
                 }
+                // Link Audio: { send, name, from } (from: a channel's id, '' for none).
+                let a = &v["linkAudio"];
+                if a.is_object() {
+                    self.link.set_audio(
+                        a["send"].as_bool(),
+                        a["name"].as_str(),
+                        a["from"].as_str(),
+                    );
+                }
+                true
+            }
+            // The Tempo Follower: { channel } (0 is input 1; null or missing: off).
+            Some("tempofollow") => {
+                let channel = v["channel"].as_u64().map(|c| c.min(255) as usize);
+                self.follower.set(channel);
                 true
             }
             Some("linktempo") => {
@@ -120,9 +138,12 @@ impl Sync {
         self.link.take_nudge()
     }
 
-    /// Link's news for the page (`{ type: 'link', bpm?, playing?, locate? }`).
+    /// Link's news for the page (`{ type: 'link', bpm?, playing?, locate? }`), and the Tempo
+    /// Follower's (`{ type: 'tempofollow', bpm, sure }`).
     pub fn take_events(&self) -> Vec<Value> {
-        self.link.take_events()
+        let mut e = self.link.take_events();
+        e.extend(self.follower.take_events());
+        e
     }
 
     /// For the page's status: the MIDI outputs, and Link's state.
@@ -137,6 +158,7 @@ impl Sync {
             "clock": self.clock_on.load(Ordering::Relaxed),
             "clockDelay": self.clock_delay.load(Ordering::Relaxed) as f64 / 1000.0,
             "link": self.link.status(),
+            "follow": self.follower.status(),
         })
     }
 }

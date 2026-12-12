@@ -21,6 +21,8 @@ pub mod routing;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod sync;
+pub mod tap;
+pub mod tempo_follow;
 pub use ripple_vst3;
 
 use ripple_engine::devices::{

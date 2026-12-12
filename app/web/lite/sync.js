@@ -13,6 +13,11 @@
 // so the take keeps the tempo it began with, the phase lock holds the beat on the clock's
 // meanwhile (the engine defers its nudges while it records, so takes are never split; at most
 // a few milliseconds build up over a long take), and the held tempo lands when recording stops.
+//
+// Link Audio (the desktop app; link.rs `audio`): our master sent as a named channel to the
+// Ripples in the session that ask for it, and one of theirs played as two more inputs, which a
+// track records or monitors with Audio From "Link Audio". The Tempo Follower (the desktop app;
+// tempo_follow.rs) listens to an input and moves the song's tempo, as Link's tempo does.
 
 import { createClockIn } from './midiclock.js';
 import { RATE } from './engine.js';
@@ -22,7 +27,11 @@ export const SYNC_KEY = 'ripple.sync';
 export const QUANTA = [1, 2, 4, 8];
 
 // The saved settings: { clockDelay (ms, -500..500), quantum (1, 2, 4 or 8 beats), arrange
-// (Link Arrangement Sync; off unless set) }.
+// (Link Arrangement Sync; off unless set), audioName (Link Audio's channel name), followChannel
+// (the Tempo Follower's input, 0 for input 1) }.
+export const AUDIO_NAME = 'Ripple Workspace';
+export const FOLLOW_INPUTS = 8;
+
 export function syncSettings(text) {
   let v = {};
   try { v = JSON.parse(text || '{}') || {}; } catch { v = {}; }
@@ -31,7 +40,20 @@ export function syncSettings(text) {
     clockDelay: Number.isFinite(d) ? Math.max(-500, Math.min(500, Math.round(d * 10) / 10)) : 0,
     quantum: QUANTA.includes(Number(v.quantum)) ? Number(v.quantum) : 4,
     arrange: v.arrange === true,
+    audioName: typeof v.audioName === 'string' && v.audioName.trim() ? v.audioName.trim().slice(0, 40) : AUDIO_NAME,
+    followChannel: Number.isInteger(v.followChannel) ? Math.max(0, Math.min(FOLLOW_INPUTS - 1, v.followChannel)) : 0,
   };
+}
+
+// The label on Arrangement Sync: it is Ripple's own entry in Link's session.
+export const ARRANGE_NOTE = 'Arrangement Sync works between copies of Ripple Workspace (Live 13’s format isn’t published).';
+// Link Audio likewise: Ripple's own format.
+export const AUDIO_NOTE = 'Link Audio works between copies of Ripple Workspace: it sends the master as a channel, and plays one of theirs as the Audio From “Link Audio”.';
+
+// The Link Audio channels on offer (status.sync.link.audio.channels) as select choices:
+// [[id, label]], none first; a channel in another Link session is marked (its timing differs).
+export function audioChoices(channels = []) {
+  return [['', 'None'], ...channels.map((c) => [c.id, c.inSession ? c.name : `${c.name} (other session)`])];
 }
 
 // Where Link Arrangement Sync puts the playhead: the arrangement's beat (quarter notes from bar
@@ -43,7 +65,7 @@ export function locateTime(tempo, beat) {
 // engine, song, ui ({ playing }), playStop(), seek(seconds), toast(text), connect() (opens MIDI
 // inputs), storage (localStorage).
 export function createSync({ engine, song, ui, playStop, seek, toast = () => {}, connect = async () => {}, storage = globalThis.localStorage }) {
-  const st = { clockIn: false, clockOut: false, link: false, sentBpm: null, ...syncSettings(storage?.getItem?.(SYNC_KEY)) };
+  const st = { clockIn: false, clockOut: false, link: false, sentBpm: null, audioSend: false, audioFrom: '', follow: false, ...syncSettings(storage?.getItem?.(SYNC_KEY)) };
 
   function follow(bpm, label) {
     if (song.followTempo(bpm, label)) st.sentBpm = song.tempo().bpm;
@@ -77,12 +99,54 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
       clockDelay: st.clockDelay,
       quantum: st.quantum,
       arrange: st.arrange,
+      linkAudio: { send: st.audioSend, name: st.audioName, from: st.audioFrom },
     });
     globalThis.document?.getElementById('link-btn')?.classList.toggle('on', st.link);
   }
 
   function save() {
-    try { storage?.setItem?.(SYNC_KEY, JSON.stringify({ clockDelay: st.clockDelay, quantum: st.quantum, arrange: st.arrange })); } catch { /* private mode */ }
+    try { storage?.setItem?.(SYNC_KEY, JSON.stringify({ clockDelay: st.clockDelay, quantum: st.quantum, arrange: st.arrange, audioName: st.audioName, followChannel: st.followChannel })); } catch { /* private mode */ }
+  }
+
+  function sendFollow() {
+    engine.tempoFollow?.(st.follow ? st.followChannel : null);
+  }
+
+  // The Link Audio and Tempo Follower rows, kept up to date with the desktop app's status.
+  let shown = '', frames = 0;
+  function refresh() {
+    const doc = globalThis.document;
+    const pick = doc?.getElementById('link-audio-from');
+    if (!pick) return;
+    const link = engine.status?.sync?.link;
+    const channels = link?.audio?.channels || [];
+    const key = JSON.stringify([channels, st.audioFrom]);
+    if (key !== shown) {
+      shown = key;
+      const choices = audioChoices(channels);
+      // The chosen one stays listed while it is quiet, so the choice isn't lost.
+      if (st.audioFrom && !choices.some(([id]) => id === st.audioFrom)) choices.push([st.audioFrom, 'Gone quiet']);
+      pick.replaceChildren(...choices.map(([id, label]) => {
+        const o = doc.createElement('option');
+        o.value = id;
+        o.textContent = label;
+        return o;
+      }));
+      pick.value = st.audioFrom;
+    }
+    const a = link?.audio;
+    const info = doc.getElementById('link-audio-info');
+    if (info) {
+      const parts = [];
+      if (st.audioSend) parts.push(`${a?.listeners || 0} listening`);
+      if (st.audioFrom && a?.lateMs != null) parts.push(`playing ${Math.round(a.lateMs)} ms behind${a.lost ? `, ${a.lost} lost` : ''}`);
+      const t = !st.link && (st.audioSend || st.audioFrom) ? 'Turn Link on to use Link Audio' : parts.join(' · ');
+      if (info.textContent !== t) info.textContent = t;
+    }
+    const f = engine.status?.sync?.follow;
+    const fInfo = doc.getElementById('follow-info');
+    const text = (el, t) => { if (el && el.textContent !== t) el.textContent = t; };
+    text(fInfo, st.follow ? (f?.bpm ? `Hearing ${f.bpm.toFixed(2)} bpm` : 'Listening…') : '');
   }
 
   // The Sync rows of the Audio box (made here, so the page's markup stays as it is).
@@ -94,7 +158,12 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
       <label>MIDI clock out sync delay <input id="sync-delay" type="number" min="-500" max="500" step="0.5"> ms</label>
       <label>Link quantum <select id="link-quantum">${QUANTA.map((q) => `<option value="${q}">${q} beat${q === 1 ? '' : 's'}</option>`).join('')}</select></label>
       <label><input id="link-arrange" type="checkbox"> Link Arrangement Sync</label>
-      <p class="hint">Sync delay moves the clock sent to your MIDI gear later (positive) or earlier (negative), to line it up with what you hear. Link lines up the beat with the other apps' at the quantum; Arrangement Sync also plays every Ripple in the session from the same bar when one starts or jumps.</p>`;
+      <p class="hint" id="link-arrange-note">${ARRANGE_NOTE}</p>
+      <label><input id="link-audio-send" type="checkbox"> Link Audio: send the master as <input id="link-audio-name" type="text" maxlength="40" size="16"></label>
+      <label>Link Audio in <select id="link-audio-from"></select> <small id="link-audio-info"></small></label>
+      <p class="hint">${AUDIO_NOTE}</p>
+      <label><input id="follow-on" type="checkbox"> Tempo Follower, listening to input <select id="follow-channel">${Array.from({ length: FOLLOW_INPUTS }, (_, i) => `<option value="${i}">${i + 1}</option>`).join('')}</select> <small id="follow-info"></small></label>
+      <p class="hint">Sync delay moves the clock sent to your MIDI gear later (positive) or earlier (negative), to line it up with what you hear. Link lines up the beat with the other apps' at the quantum; Arrangement Sync also plays every Ripple in the session from the same bar when one starts or jumps. The Tempo Follower moves the song's tempo to the beat it hears on that input (a drummer, a band).</p>`;
     const row = box.querySelector('.row');
     box.insertBefore(wrap, row);
     const delay = wrap.querySelector('#sync-delay'), quantum = wrap.querySelector('#link-quantum'), arrange = wrap.querySelector('#link-arrange');
@@ -104,9 +173,21 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
     arrange.onchange = () => { st.arrange = arrange.checked; save(); send(); };
     delay.onchange = () => { st.clockDelay = syncSettings(JSON.stringify({ clockDelay: delay.value })).clockDelay; delay.value = st.clockDelay; save(); send(); };
     quantum.onchange = () => { st.quantum = syncSettings(JSON.stringify({ quantum: quantum.value })).quantum; save(); send(); };
+    const aSend = wrap.querySelector('#link-audio-send'), aName = wrap.querySelector('#link-audio-name'), aFrom = wrap.querySelector('#link-audio-from');
+    aSend.checked = st.audioSend;
+    aName.value = st.audioName;
+    aSend.onchange = () => api.setAudioSend(aSend.checked);
+    aName.onchange = () => { api.setAudioName(aName.value); aName.value = st.audioName; };
+    aFrom.onchange = () => api.setAudioFrom(aFrom.value);
+    const fOn = wrap.querySelector('#follow-on'), fCh = wrap.querySelector('#follow-channel');
+    fOn.checked = st.follow;
+    fCh.value = String(st.followChannel);
+    fOn.onchange = () => api.setFollow(fOn.checked);
+    fCh.onchange = () => api.setFollowChannel(Number(fCh.value));
+    refresh();
   }
 
-  return {
+  const api = {
     state: st,
     clock: clockIn,
     send,
@@ -125,17 +206,33 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
     async setClockIn(on) {
       st.clockIn = on;
       if (on) await connect();
-      else if (!st.link) song.endFollow();
+      else if (!st.link && !st.follow) song.endFollow();
     },
     setClockOut(on) { st.clockOut = on; send(); },
     setLink(on) {
       st.link = on;
       if (on) { st.sentBpm = song.tempo().bpm; engine.linkTempo?.(st.sentBpm); }
-      else if (!st.clockIn) song.endFollow();
+      else if (!st.clockIn && !st.follow) song.endFollow();
       send();
     },
     setClockDelay(ms) { st.clockDelay = syncSettings(JSON.stringify({ clockDelay: ms })).clockDelay; save(); send(); },
     setQuantum(q) { st.quantum = syncSettings(JSON.stringify({ quantum: q })).quantum; save(); send(); },
+    // Link Audio: our master out (as the channel name), and one of theirs in ('' none).
+    setAudioSend(on) { st.audioSend = !!on; send(); refresh(); },
+    setAudioName(name) { st.audioName = syncSettings(JSON.stringify({ audioName: name })).audioName; save(); send(); },
+    setAudioFrom(id) { st.audioFrom = typeof id === 'string' ? id : ''; send(); refresh(); },
+    // The input channel Link Audio plays on (for a track's Audio From "Link Audio").
+    audioChannel() { return engine.status?.sync?.link?.audio?.channel ?? 2; },
+    // The Tempo Follower: on or off, and the input it listens to.
+    setFollow(on) {
+      st.follow = !!on;
+      if (!st.follow && !st.link && !st.clockIn) song.endFollow();
+      sendFollow();
+      refresh();
+    },
+    setFollowChannel(c) { st.followChannel = syncSettings(JSON.stringify({ followChannel: c })).followChannel; save(); if (st.follow) sendFollow(); },
+    // The Tempo Follower's news: the tempo it hears.
+    tempoFollow(m) { if (st.follow && m.bpm) follow(m.bpm, 'Tempo (Follower)'); },
     setArrange(on) {
       st.arrange = !!on;
       const box = globalThis.document?.getElementById('link-arrange');
@@ -147,6 +244,8 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
     frame() {
       if (song.followHeld) song.releaseFollow();
       if (st.link && song.room && song.tempo().bpm !== st.sentBpm) { st.sentBpm = song.tempo().bpm; engine.linkTempo?.(st.sentBpm); }
+      if (++frames % 15 === 0) refresh();
     },
   };
+  return api;
 }

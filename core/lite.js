@@ -2447,12 +2447,13 @@ export const MONITOR_NAMES = { in: 'In', auto: 'Auto', off: 'Off' };
 export const MASTER_TRACK = MASTER_LANE;
 const alsoOf = (v) => (Array.isArray(v) ? v.map(laneOrNull).filter((l) => l != null).slice(0, 2) : []);
 export function inputOf(x) {
-  const from = x?.from === 'master' ? 'master' : laneOrNull(x?.from) ?? (isReturnLane(x?.from) ? x.from : null);
+  // 'link': Link Audio's channel in the desktop app (an input of its own, not a track).
+  const from = x?.from === 'master' || x?.from === 'link' ? x.from : laneOrNull(x?.from) ?? (isReturnLane(x?.from) ? x.from : null);
   return { from, tap: TAPS.some(([k]) => k === x?.tap) ? x.tap : 'mixer' };
 }
 // What the engine takes for a track's Audio From: [lane (-1 none), tap code].
 export function audioFromLane(input) {
-  if (input?.from == null) return [-1, 2];
+  if (input?.from == null || input.from === 'link') return [-1, 2];
   const lane = input.from === 'master' ? MASTER_TRACK : input.from;
   return [lane, Math.max(0, TAPS.findIndex(([k]) => k === input.tap))];
 }

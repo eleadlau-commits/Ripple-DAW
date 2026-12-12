@@ -135,7 +135,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120 } }, cpu: cpuOf(window.__cpuWatch ?? null) });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -724,7 +724,39 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     // peer at bar 5 positions the song there (a seek to beat 16's frame) before it starts.
     await page.check('#link-arrange');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.arrange === true));
+    assert.match(await page.textContent('#link-arrange-note'), /between copies of Ripple Workspace/, 'the Arrangement Sync label');
+    // Link Audio: send the master as a named channel; play a peer's channel (listed from the
+    // app's status).
+    await page.evaluate(() => { window.__linkAudio = { channels: [{ id: '0011223344556677', name: 'Peer Keys', inSession: true }], listeners: 1, channel: 2, lateMs: 12, lost: 0 }; });
+    await page.check('#link-audio-send');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.linkAudio?.send === true && m.linkAudio.name === 'Ripple Workspace'));
+    await page.waitForFunction(() => [...document.querySelectorAll('#link-audio-from option')].some((o) => o.textContent === 'Peer Keys'), null, { timeout: 5000 });
+    await page.selectOption('#link-audio-from', '0011223344556677');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.linkAudio?.from === '0011223344556677'));
+    // The Tempo Follower: on, listening to input 2; what it hears moves the song's tempo.
+    await page.selectOption('#follow-channel', { value: '1' });
+    await page.check('#follow-on');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'tempofollow' && m.channel === 1));
+    await page.evaluate(() => window.__ripple({ type: 'tempofollow', bpm: 123, sure: 0.9 }));
+    await page.waitForFunction(() => Math.abs(ripple.song.tempo().bpm - 123) < 0.01, null, { timeout: 5000 });
+    await page.evaluate(() => { window.__follow = { channel: 1, bpm: 123, sure: 0.9 }; });
+    await page.waitForFunction(() => document.getElementById('follow-info').textContent === 'Hearing 123.00 bpm', null, { timeout: 5000 });
+    await page.uncheck('#follow-on');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'tempofollow' && m.channel === null));
     await page.click('#audio-close');
+    // A track takes Audio From "Link Audio": monitoring it listens to Link Audio's two
+    // channels, stereo, past the interface's.
+    await page.evaluate(() => { if (!ripple.mixer.open) ripple.commands.run('mixer'); });
+    await page.waitForSelector('#mixer .strip');
+    const linkFrom = page.locator('#mixer .strip.track').nth(3).locator('.io-in select');
+    const linkOption = await linkFrom.evaluate((s) => [...s.options].find((o) => o.text === 'Link Audio').value);
+    await linkFrom.selectOption(linkOption);
+    await page.waitForFunction(() => ripple.song.tracks()[3].input?.from === 'link');
+    await page.evaluate(() => { if (ripple.mixer.open) ripple.commands.run('mixer'); });
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.locator('.head[data-lane="3"] .mon-in').click();
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'input' && m.track === 3 && m.channel === 2 && m.stereo === true), null, { timeout: 5000 });
+    await page.locator('.head[data-lane="3"] .mon-auto').click();
     await page.evaluate(() => { window.__sent.length = 0; ripple.commands.run('link'); });
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.link === true && m.arrange === true));
     const bar5 = await page.evaluate(() => Math.round(ripple.L.timeAt(ripple.L.tempoMapOf(ripple.song.room), 16) * 48000));

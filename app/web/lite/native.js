@@ -122,6 +122,8 @@ export class NativeLink extends EngineLink {
   sync(settings) { this.send({ type: 'sync', ...settings }); }
   // The song's tempo for Link's session.
   linkTempo(bpm) { this.send({ type: 'linktempo', bpm }); }
+  // The Tempo Follower listening to input `channel` (0 is input 1), or off (null).
+  tempoFollow(channel) { this.send({ type: 'tempofollow', channel: Number.isInteger(channel) ? channel : null }); }
 
   // Opens the interface again with another buffer size; resolves with { frames, error }.
   setBuffer(frames) { return this.ask({ type: 'buffer', frames }); }
@@ -198,6 +200,7 @@ export class NativeLink extends EngineLink {
     if (m.type === 'midiclock') { this.onMidiClock?.(m); return; }
     // Link moved the tempo or the transport ({ bpm?, playing? }).
     if (m.type === 'link') { this.onLink?.(m); return; }
+    if (m.type === 'tempofollow') { this.onTempoFollow?.(m); return; }
     const q = this.asks.get(m.type);
     if (q?.length) q.shift()(m);
   }

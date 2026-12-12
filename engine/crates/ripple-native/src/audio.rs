@@ -5,6 +5,7 @@
 //! The engine lives in the output callback. When the driver asks for a reset the stream is
 //! reopened and the engine carries on where it was ([`Audio::poll`]).
 
+use crate::tap::{Choice, Tap};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig};
 use ripple_engine::{Engine, Input, SAMPLE_RATE};
@@ -251,6 +252,23 @@ pub struct Shared {
     pub out_channels: AtomicU32,
     /// The engine's clock as of the last callback, for MIDI timestamps.
     pub clock: AudioClock,
+    /// The interface's input channels (Link Audio's come after them, from
+    /// [`link_audio_channel`]).
+    pub in_channels: AtomicU32,
+    /// The Tempo Follower's input ([`crate::tempo_follow`]): the chosen channel, mono.
+    pub follow: Tap,
+    pub follow_channel: Choice,
+    /// Link Audio ([`crate::link::audio`]): the master going out, stereo interleaved, and the
+    /// peer's channel coming in, played as two more input channels.
+    pub link_send: Tap,
+    pub link_recv: Tap,
+}
+
+/// The first of Link Audio's two input channels (left, right) for an interface with
+/// `in_channels` inputs: past them, and never input 1 or 2, so a track left on input 1 never
+/// records a peer by mistake.
+pub fn link_audio_channel(in_channels: usize) -> usize {
+    in_channels.max(2)
 }
 
 impl Shared {
@@ -543,6 +561,8 @@ pub struct OutputCallback {
     planar: Vec<f32>,
     pairs: usize,
     ext: Vec<[Vec<f32>; 2]>,
+    /// Link Audio coming in, interleaved, before it is split into the planar input.
+    link: Vec<f32>,
 }
 
 impl OutputCallback {
@@ -565,6 +585,10 @@ impl OutputCallback {
         shared
             .out_channels
             .store(channels as u32, Ordering::Relaxed);
+        shared
+            .in_channels
+            .store(in_channels as u32, Ordering::Relaxed);
+        let with_link = link_audio_channel(in_channels) + 2;
         Self {
             holder,
             channels,
@@ -574,11 +598,12 @@ impl OutputCallback {
             max,
             left: vec![0.0f32; max],
             right: vec![0.0f32; max],
-            planar: vec![0.0f32; max * in_channels.max(1)],
+            planar: vec![0.0f32; max * with_link],
             pairs,
             ext: (0..pairs)
                 .map(|_| [vec![0.0f32; max], vec![0.0f32; max]])
                 .collect(),
+            link: vec![0.0f32; max * 2],
         }
     }
 
@@ -642,9 +667,34 @@ impl OutputCallback {
                 s.input_gaps.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // The Tempo Follower's channel.
+        if s.follow.on.load(Ordering::Relaxed) {
+            if let Some(c) = s.follow_channel.get().filter(|&c| c < in_channels) {
+                s.follow
+                    .write(planar[c * frames..(c + 1) * frames].iter().copied());
+            }
+        }
+        // Link Audio's channels, past the interface's (silence where the peer's are late).
+        let mut channels_in = in_channels;
+        if s.link_recv.on.load(Ordering::Relaxed) {
+            let lc = link_audio_channel(in_channels);
+            planar[need..lc * frames].fill(0.0);
+            let got = s.link_recv.read(&mut self.link[..frames * 2]) / 2;
+            let (l, r) = planar[lc * frames..(lc + 2) * frames].split_at_mut(frames);
+            for f in 0..frames {
+                let (a, b) = if f < got {
+                    (self.link[2 * f], self.link[2 * f + 1])
+                } else {
+                    (0.0, 0.0)
+                };
+                l[f] = a;
+                r[f] = b;
+            }
+            channels_in = lc + 2;
+        }
         let input = Input {
-            data: &planar[..need],
-            channels: in_channels,
+            data: &planar[..frames * channels_in],
+            channels: channels_in,
             frames,
         };
         s.clock.publish(ClockPoint {
@@ -669,6 +719,16 @@ impl OutputCallback {
                 &mut right[..frames],
                 &mut outs[..pairs],
             );
+        }
+        // Link Audio going out: the master, to the peers that asked for it.
+        if s.link_send.on.load(Ordering::Relaxed) {
+            s.link_send.write((0..frames * 2).map(|i| {
+                if i % 2 == 0 {
+                    left[i / 2]
+                } else {
+                    right[i / 2]
+                }
+            }));
         }
         for (i, frame) in out.chunks_mut(channels).take(frames).enumerate() {
             for (c, x) in frame.iter_mut().enumerate() {

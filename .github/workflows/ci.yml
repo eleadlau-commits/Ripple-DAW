@@ -62,7 +62,7 @@ jobs:
         with:
           node-version: 22
       - name: Audio interface, MIDI and Link, simulated (release)
-        run: cargo test --release -p ripple-native --test sim_audio --test sim_midi --test sim_link -- --nocapture --test-threads 1 2>&1 | tee sim.log
+        run: cargo test --release -p ripple-native --test sim_audio --test sim_midi --test sim_link --test sim_link_audio -- --nocapture --test-threads 1 2>&1 | tee sim.log
       - name: The page's MIDI, simulated (Web MIDI)
         working-directory: .
         run: node --test app/web/lite/simhw.test.mjs 2>&1 | tee engine/simweb.log
