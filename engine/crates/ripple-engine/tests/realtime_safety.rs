@@ -58,6 +58,34 @@ impl Plugin for Plug {
     }
 }
 
+/// A plug-in that runs with its neighbours as one (M25: `Plugin::process_run`, as sandboxed
+/// plug-ins do), without allocating.
+struct RunPlug(f32);
+
+impl Plugin for RunPlug {
+    fn process(&mut self, _: &Transport, _: &[NoteEvent], left: &mut [f32], right: &mut [f32]) {
+        for x in left.iter_mut().chain(right.iter_mut()) {
+            *x *= self.0;
+        }
+    }
+    fn run_member(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+    fn process_run(
+        &mut self,
+        rest: &mut [Option<&mut (dyn Plugin + 'static)>],
+        t: &Transport,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        self.process(t, &[], left, right);
+        for p in rest.iter_mut().flatten() {
+            p.process(t, &[], left, right);
+        }
+        true
+    }
+}
+
 thread_local! {
     static WATCHING: Cell<bool> = const { Cell::new(false) };
     static CALLS: Cell<u64> = const { Cell::new(0) };
@@ -129,6 +157,8 @@ fn process_with_workers_never_allocates_or_frees() {
     WORKER_CALLS.store(0, Ordering::Relaxed);
     ahead_check(3, 1);
     WORKER_CALLS.store(0, Ordering::Relaxed);
+    ahead_check(3, 4);
+    WORKER_CALLS.store(0, Ordering::Relaxed);
     ahead_check(3, 8);
 }
 
@@ -152,8 +182,22 @@ fn ahead_check(workers: usize, depth: usize) {
         workers,
     });
     engine.set_anticipative(true);
-    engine.set_anticipative_depth(depth);
+    if depth > 1 {
+        // Rings sized for the block and the depth (M25).
+        engine.size_ahead(depth, block);
+    } else {
+        engine.set_anticipative_depth(depth);
+    }
     let sample = Arc::new(Sample::new(vec![0.25; 480_000], vec![0.25; 480_000]));
+    // Two plug-ins that run as one on track 0 (M25), rendered ahead.
+    for slot in 0..2 {
+        ctl.send(Command::SetPlugin {
+            track: 0,
+            slot: ripple_engine::Slot::Insert(slot),
+            plugin: Some(Box::new(RunPlug(0.9))),
+        })
+        .unwrap();
+    }
     for track in 0..8 {
         if track % 2 == 0 {
             ctl.send(Command::AddClip {
@@ -218,8 +262,12 @@ fn ahead_check(workers: usize, depth: usize) {
         if let Some(c) = cmd {
             ctl.send(c).unwrap();
         }
-        // Now and then a shorter callback than predicted.
+        // Now and then a shorter callback than predicted; now and then a plug-in rendered
+        // ahead misses a block, and the depth grows (M25).
         let n = if round % 97 == 50 { block / 2 } else { block };
+        if round % 150 == 7 {
+            ripple_engine::ahead::note_late();
+        }
         let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
         total += calls;
         ctl.collect();
