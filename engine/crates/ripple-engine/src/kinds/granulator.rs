@@ -33,10 +33,17 @@ use crate::instrument::InstrumentInfo;
 
 // ---- The instrument as the registry sees it ----
 
-/// No effect kinds here.
-pub const KINDS: &[KindInfo] = &[];
 /// Its code (the page's `rl_instrument_kind` and `rl_synth3` kind; songs keep its name).
 pub const CODE: u8 = 10;
+/// Its parameters' holder's code ([`KindInfo::instrument_params`]): the page's `granulator`
+/// kind code.
+pub const PARAMS: u16 = 104;
+pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
+    PARAMS,
+    "granulatorParams",
+    CODE,
+    GRANULATOR_FLOATS,
+)];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "granulator",

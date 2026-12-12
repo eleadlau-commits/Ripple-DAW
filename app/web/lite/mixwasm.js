@@ -1,6 +1,9 @@
 // Track effects and returns, from the song's settings (core/lite.js) to the engine's exports.
 // Shared by the AudioWorklet (what you hear) and the export worker (what you render).
 
+// The registered instruments (core/devices/: Analog, Electric, Tension, ...), by their keys.
+import { INSTRUMENTS } from '../../../core/devices/index.js';
+
 // Return r is track RETURN_LANE + r in every engine export (core/lite.js RETURN_LANE).
 export const RETURN_LANE = 0x1000;
 
@@ -119,11 +122,11 @@ export const usesReturns = (tracks, returns) => tracks.some((t) => !t.mute && t.
 const WAVE = { sine: 0, triangle: 1, saw: 2, square: 3 };
 
 // A track's instrument: synthOf(...) settings, or null for an audio track; `kind` picks which
-// built-in instrument plays its notes ('synth', 'sampler' or 'drums').
-const KIND = { synth: 0, sampler: 1, drums: 2, wavetable: 3, drift: 4, fm: 5, analog: 6, electric: 7, granulator: 10, drumSynth: 12, mallet: 13, tension: 8 };
-// The registered instruments' codes (ripple_engine::kinds: rl_instrument_kind, rl_synth3 and
-// rl_instrument_sample take them).
-export const INSTRUMENT_CODES = { analog: 6, electric: 7, granulator: 10, tension: 8 };
+// instrument plays its notes ('synth', 'sampler', 'drums', ..., or a registered one's key).
+const KIND = { synth: 0, sampler: 1, drums: 2, wavetable: 3, drift: 4, fm: 5 };
+// An instrument's engine code (ripple_engine::kinds: rl_instrument_kind, rl_synth3 and
+// rl_instrument_sample take them), or undefined.
+export const instrumentCode = (kind) => KIND[kind] ?? INSTRUMENTS[kind]?.code;
 export function applyInstrument(w, lane, x, kind = 'synth') {
   if (!x) return w.rl_instrument_off(lane);
   const p = new Float32Array(w.memory.buffer, w.rl_synth_ptr(), 20);
@@ -132,7 +135,7 @@ export function applyInstrument(w, lane, x, kind = 'synth') {
     x.amp.attack, x.amp.decay, x.amp.sustain, x.amp.release, x.filter.attack, x.filter.decay, x.filter.sustain, x.filter.release, x.gain, 0,
   ]);
   const r = w.rl_instrument(lane);
-  w.rl_instrument_kind(lane, KIND[kind] ?? 0);
+  w.rl_instrument_kind(lane, instrumentCode(kind) ?? 0);
   return r;
 }
 
@@ -205,9 +208,8 @@ export function applySynth2(w, lane, kind, floats) {
   return kind === 'fm' ? w.rl_fm(lane) : w.rl_drift(lane);
 }
 
-// Round four (core/sound4.js): kind 1 the Sampler's Simpler mode and slices (simplerFloats),
-// 6 Analog (analogFloats), 7 Electric (electricFloats), 10 the Granulator (granulatorFloats),
-// 8 Tension (tensionFloats), 12 Drum Synth and 13 Mallet (core/drumsynth.js DS_INSTRUMENTS).
+// Round four (core/sound4.js): kind 1 the Sampler's Simpler mode and slices (simplerFloats), or
+// a registered instrument's code with its numbers (core/devices/registry.js instrumentFloats).
 // A registered instrument's sample (the Granulator's): the engine's sample id, or -1 for none.
 export function applyInstrumentSample(w, lane, code, sample) {
   if (!w.rl_instrument_sample) return -1;

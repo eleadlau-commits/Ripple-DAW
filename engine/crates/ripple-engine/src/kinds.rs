@@ -34,7 +34,7 @@ macro_rules! registry {
 
 registry! {
     // Kinds in the shared files they were first written in (each has `pub const KINDS`).
-    kinds: [chain, units, fx2, fx3, fx4, modulators, instparams],
+    kinds: [chain, units, fx2, fx3, fx4, modulators, instparams, analog, electric],
     // Instruments in files of their own at the crate root (each has `pub const INSTRUMENTS`).
     instruments: [analog, electric],
     // Devices in files of their own under src/kinds/: one line each.
@@ -93,6 +93,17 @@ mod tests {
             assert!(k.floats <= crate::instparams::MOST, "{k:?}");
             assert_eq!(k.role, crate::chain::Role::Params, "{k:?}");
             assert_eq!(kinds().filter(|o| o.params_for == k.params_for).count(), 1);
+        }
+    }
+
+    #[test]
+    fn every_registered_instrument_has_parameters() {
+        // Automation, macros, clip envelopes and knob surfaces reach every instrument (M20
+        // referee bug 2): each has a holder of all its settings' numbers.
+        for i in instruments() {
+            let holder = kinds().find(|k| k.params_for == Some(i.code));
+            let holder = holder.unwrap_or_else(|| panic!("{i:?} has no parameters' holder"));
+            assert_eq!(holder.floats, i.floats, "{i:?}");
         }
     }
 }

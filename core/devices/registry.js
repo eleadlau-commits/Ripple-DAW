@@ -18,13 +18,72 @@ export const DEVICE_MODULES = {};
 // reads the code, and neither ever changes once released).
 export function registerDevice(m) {
   if (typeof m?.key !== 'string' || !m.kind) throw new Error('A device needs a key and a kind');
-  if (DEVICE_KINDS[m.key]) throw new Error(`Device ${m.key} is registered twice`);
-  const same = Object.entries(DEVICE_KINDS).find(([, k]) => m.kind.code != null && k.code === m.kind.code);
-  if (same) throw new Error(`Device ${m.key} has ${same[0]}'s code ${m.kind.code}`);
-  DEVICE_KINDS[m.key] = m.kind;
+  addKind(m.key, m.kind);
   DEVICE_MODULES[m.key] = m;
   return m;
 }
+function addKind(key, kind) {
+  if (DEVICE_KINDS[key]) throw new Error(`Device ${key} is registered twice`);
+  const same = Object.entries(DEVICE_KINDS).find(([, k]) => kind.code != null && k.code === kind.code);
+  if (same) throw new Error(`Device ${key} has ${same[0]}'s code ${kind.code}`);
+  DEVICE_KINDS[key] = kind;
+}
+
+// ---- Instruments ----
+//
+// key -> an instrument's entry: what plays an instrument track's notes (its `instrumentKind`)
+// and, but for the Drum Rack, an instrument device a rack's chain can hold. core/lite.js
+// registers the six it was born with (synth, sampler, drums, wavetable, drift, fm); every other
+// is a module of its own (core/devices/<name>.js) with one line in core/devices/index.js.
+//
+//   { key            the saved instrumentKind and device kind: never rename it
+//     name           what the picker, the browser and the card call it
+//     code           the engine's instrument code (ripple_engine::kinds: rl_instrument_kind,
+//                    rl_synth3, rl_instrument_sample; the desktop's Msg::Instrument takes the key)
+//     field?         the track's settings field (default: the key)
+//     of(x)          its settings, every saved value held to its range
+//     deep?          its nested objects that a change merges into rather than replaces (['amp'])
+//     floats?(s)     the numbers rl_synth3 sends (a registered engine instrument; the six
+//                    first kinds have messages of their own)
+//     media?         true when its settings' `media` is a sample of the song it plays
+//                    (rl_instrument_sample)
+//     device?        { code, layout, params }: its parameters' holder (ripple_engine::chain::
+//                    KindInfo::instrument_params: the settings' numbers in from_floats order as
+//                    `layout`, what automation, macros, clip envelopes and knob surfaces move
+//                    as `params`); the device kind is registered from it
+//     order          its place in the instrument picker and the browser
+//     short?         the picker's label when it differs from `name`
+//     tags?          the browser's search words
+//     card?(kit)     its card maker, as a device module's (devices.js cardKit): (t) => element,
+//                    t the track (or a proxy of it for an instrument in a rack's chain)
+//     presets?       [[name, settings over the defaults]]: the browser and Preset > Load
+//     check?         { heard: settings that make it sound for check-lite } }
+export const INSTRUMENTS = {};
+
+// Registers one instrument; returns it. Its key and its engine code must be new.
+export function registerInstrument(m) {
+  if (typeof m?.key !== 'string' || typeof m.of !== 'function' || !Number.isInteger(m.code)) throw new Error('An instrument needs a key, a code and a settings maker');
+  if (INSTRUMENTS[m.key]) throw new Error(`Instrument ${m.key} is registered twice`);
+  const same = Object.values(INSTRUMENTS).find((i) => i.code === m.code);
+  if (same) throw new Error(`Instrument ${m.key} has ${same.key}'s code ${m.code}`);
+  const entry = { field: m.key, deep: [], order: 100 + m.code, ...m };
+  INSTRUMENTS[m.key] = entry;
+  // Its device kind (an instrument in a rack's chain, its parameters' holder), as the kinds
+  // core/lite.js writes for the first six.
+  if (m.device) addKind(m.key, {
+    code: m.device.code ?? null, name: m.name, role: 'instrument',
+    settings: (x) => ({ on: x?.on !== false, ...m.of(x) }),
+    layout: m.device.layout || [], ...(m.device.params ? { params: m.device.params } : {}),
+  });
+  return entry;
+}
+// The instruments' keys in picker order.
+export const instrumentKeys = () => Object.values(INSTRUMENTS).sort((a, b) => a.order - b.order).map((i) => i.key);
+// An instrument's settings in their engine numbers, or null for one with messages of its own.
+export const instrumentFloats = (key, s) => {
+  const i = INSTRUMENTS[key];
+  return i?.floats ? i.floats(i.of(s)) : null;
+};
 
 // ---- Small pieces every settings maker uses ----
 

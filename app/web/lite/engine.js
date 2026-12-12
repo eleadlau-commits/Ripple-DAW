@@ -3,11 +3,9 @@
 // never waits for the page.
 
 import { createWarper } from './warp.js';
-import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats, INSTRUMENT_CODES } from './mixwasm.js';
-import { analogFloats, electricFloats, simplerFloats } from '../../../core/sound4.js';
-import { granulatorFloats } from '../../../core/granular.js';
-import { DS_INSTRUMENTS } from '../../../core/drumsynth.js';
-import { tensionFloats } from '../../../core/tension.js';
+import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats } from './mixwasm.js';
+import { simplerFloats } from '../../../core/sound4.js';
+import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
 import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE } from '../../../core/lite.js';
 
 // The master, in the device and automation messages and as an Audio From
@@ -245,16 +243,13 @@ export class EngineLink {
     this.synth2s.set(track, key);
     this.send({ type: 'synth2', track, kind, floats });
   }
-  // Round four: a track's Analog ('analog', analogOf), Electric ('electric', electricOf) or
-  // Tension ('tension', tensionOf), or
-  // its Sampler's Simpler mode ('simpler', samplerOf, at the song's tempo `bpm`); sent when it
-  // changes. The Drum Synth ('drumSynth') and Mallet ('mallet') too (core/drumsynth.js
-  // DS_INSTRUMENTS).
+  // A registered instrument's settings (core/devices/registry.js INSTRUMENTS: Analog, Electric,
+  // the Drum Synth, Tension, ...: `kind` its key), or its Sampler's Simpler mode ('simpler',
+  // samplerOf, at the song's tempo `bpm`); sent when they change.
   synth3(track, kind, settings, bpm = 120) {
-    const ds = DS_INSTRUMENTS[kind];
-    const code = ds?.code ?? { simpler: 1, ...INSTRUMENT_CODES }[kind];
+    const code = kind === 'simpler' ? 1 : INSTRUMENTS[kind]?.floats ? INSTRUMENTS[kind].code : null;
     if (!code) return;
-    const floats = ds ? ds.floats(ds.of(settings)) : kind === 'analog' ? analogFloats(settings) : kind === 'electric' ? electricFloats(settings) : kind === 'granulator' ? granulatorFloats(settings) : kind === 'tension' ? tensionFloats(settings) : simplerFloats(settings, bpm);
+    const floats = kind === 'simpler' ? simplerFloats(settings, bpm) : instrumentFloats(kind, settings);
     const key = `${kind}:${floats.join(',')}`;
     this.synth3s ||= new Map();
     if (this.synth3s.get(track) === key) return;
@@ -264,7 +259,7 @@ export class EngineLink {
   // A registered instrument's sample (the Granulator's: `kind` 'granulator'): an id from
   // addSample, or null for none; sent when it changes.
   instrumentSample(track, kind, sample) {
-    const code = INSTRUMENT_CODES[kind];
+    const code = INSTRUMENTS[kind]?.media ? INSTRUMENTS[kind].code : null;
     if (!code) return;
     this.instSamples ||= new Map();
     const key = `${code}:${sample ?? -1}`;

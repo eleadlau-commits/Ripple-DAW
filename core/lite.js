@@ -162,9 +162,9 @@ import * as DS from './drumsynth.js';
 import * as TS from './tension.js';
 // The device registry: devices in modules of their own (core/devices/, docs/devices.md).
 import { DEVICE_KINDS, DEVICE_MODULES } from './devices/index.js';
-import { LFO_SHAPES } from './devices/registry.js';
-export { DEVICE_KINDS, DEVICE_MODULES };
-export { registerDevice } from './devices/registry.js';
+import { LFO_SHAPES, INSTRUMENTS, registerInstrument, instrumentKeys } from './devices/registry.js';
+export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS };
+export { registerDevice, registerInstrument, instrumentFloats } from './devices/registry.js';
 export { autoPanOf } from './devices/auto-pan.js';
 export * from './sound4.js';
 import { seqOf } from './steps.js';
@@ -1644,7 +1644,26 @@ export function fmOf(x) {
 
 // ---- The Sampler and the Drum Rack (engine sampler.rs) ----
 
-export const INSTRUMENT_KINDS = ['synth', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'tension'];
+// The instruments a track can play (core/devices/registry.js INSTRUMENTS): the six first ones
+// here, every later one a module of its own (core/devices/, docs/devices.md), in picker order.
+registerInstrument({ key: 'synth', name: 'Synth', code: 0, field: 'instrument', of: (x) => synthOf(x), order: 0, tags: 'instrument', presetId: 'fp', presetTags: 'synth preset' });
+registerInstrument({ key: 'wavetable', name: 'Wavetable', code: 3, of: (x) => wavetableOf(x), order: 1, tags: 'instrument synth wavetable', presetId: 'fpw', presetTags: 'wavetable synth preset' });
+registerInstrument({ key: 'drift', name: 'Drift', code: 4, of: (x) => driftOf(x), order: 2, tags: 'instrument synth analog drift', presetId: 'fpd', presetTags: 'drift synth preset' });
+registerInstrument({ key: 'fm', name: 'FM', code: 5, of: (x) => fmOf(x), order: 3, tags: 'instrument synth fm operator', presetId: 'fpf', presetTags: 'fm synth preset' });
+registerInstrument({ key: 'sampler', name: 'Sampler', code: 1, of: (x) => samplerOf(x), deep: ['amp', 'filterAmp'], order: 50, tags: 'instrument' });
+registerInstrument({ key: 'drums', name: 'Drum Rack', code: 2, of: (x) => drumsOf(x), order: 60, tags: 'instrument kit drums', rack: true });
+export const INSTRUMENT_KINDS = instrumentKeys();
+// The registered engine instruments (rl_synth3): every instrument after the first six.
+export const isSynth3 = (kind) => !!INSTRUMENTS[kind]?.floats;
+const SYNTH3 = Object.values(INSTRUMENTS).filter((i) => i.floats);
+// The track fields instruments keep their settings in (but the synth's, `instrument`).
+const INSTRUMENT_FIELDS = INSTRUMENT_KINDS.map((k) => INSTRUMENTS[k].field).filter((f) => f !== 'instrument');
+// An instrument's settings `now` with `changes` over them, its nested objects (`deep`) merged.
+function mergeDeep(inst, now, changes) {
+  const out = { ...now, ...changes };
+  for (const k of inst.deep) out[k] = { ...(now?.[k] || {}), ...(changes[k] || {}) };
+  return out;
+}
 export const FILTERS = ['off', 'lowpass', 'highpass'];
 export const PADS = 16;
 export const FIRST_PAD = 36; // the first pad's note (C1)
@@ -1810,10 +1829,10 @@ export function instrumentMedia(world, roomId) {
     for (const z of t.sampler.zones) out.add(z.media);
     for (const p of t.drums.pads) if (p.media) out.add(p.media);
     for (const o of t.wavetable.osc) if (o.table === 'user' && o.media) out.add(o.media);
-    if (t.granulator.media) out.add(t.granulator.media);
+    for (const i of SYNTH3) if (i.media && t[i.field]?.media) out.add(t[i.field].media);
     // Instruments in racks' chains.
     for (const d of flatDevices(t.devices)) {
-      if ((d.kind === 'sampler' || d.kind === 'drumSampler' || d.kind === 'granulator') && d.media) out.add(d.media);
+      if ((d.kind === 'sampler' || d.kind === 'drumSampler' || INSTRUMENTS[d.kind]?.media) && d.media) out.add(d.media);
       if (d.kind === 'sampler') for (const z of d.zones) out.add(z.media);
       if (d.kind === 'wavetable') for (const o of d.osc) if (o.table === 'user' && o.media) out.add(o.media);
     }
@@ -2210,12 +2229,8 @@ function normTrackFields(saved, lane) {
     wavetable: wavetableOf(saved?.wavetable),
     drift: driftOf(saved?.drift),
     fm: fmOf(saved?.fm),
-    analog: S4.analogOf(saved?.analog),
-    electric: S4.electricOf(saved?.electric),
-    granulator: granulatorOf(saved?.granulator),
-    drumSynth: DS.drumSynthOf(saved?.drumSynth),
-    mallet: DS.malletOf(saved?.mallet),
-    tension: TS.tensionOf(saved?.tension),
+    // Every registered instrument's settings (Analog, Electric, the Granulator, ...).
+    ...Object.fromEntries(SYNTH3.map((i) => [i.field, i.of(saved?.[i.field])])),
     plugins: pluginsOf(saved?.plugins),
     automation: automationOf(saved?.automation),
     takeLanes: !!saved?.takeLanes,
@@ -2602,10 +2617,8 @@ export function setTrack(world, roomId, lane, changes) {
   if (changes.eq) merged.eq = { ...now.eq, ...changes.eq };
   for (const k of ['comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS]) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
   if (changes.instrument) merged.instrument = { ...(now.instrument || {}), ...changes.instrument };
-  if (changes.sampler) merged.sampler = { ...now.sampler, ...changes.sampler, amp: { ...now.sampler.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.sampler.filterAmp, ...(changes.sampler.filterAmp || {}) } };
-  if (changes.wavetable) merged.wavetable = { ...now.wavetable, ...changes.wavetable };
-  for (const k of ['drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'tension']) if (changes[k]) merged[k] = { ...now[k], ...changes[k] };
-  if (changes.granulator) merged.granulator = { ...now.granulator, ...changes.granulator, amp: { ...now.granulator.amp, ...(changes.granulator.amp || {}) } };
+  // Each instrument's settings (but the synth's and the Drum Rack's), its nested ones merged too.
+  for (const i of Object.values(INSTRUMENTS)) if (i.field !== 'instrument' && !i.rack && changes[i.field]) merged[i.field] = mergeDeep(i, now[i.field], changes[i.field]);
   if (changes.sidechain) merged.sidechain = { ...now.sidechain, ...changes.sidechain };
   if (changes.input) merged.input = { ...now.input, ...changes.input };
   for (const d of MIDI_FX) if (changes[d.key]) merged[d.key] = { ...now[d.key], ...changes[d.key] };
@@ -2614,7 +2627,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normCached(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', 'sampler', 'drums', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'tension', 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', ...INSTRUMENT_FIELDS, 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -4918,7 +4931,7 @@ export const RACK_KINDS = ['rack', ...CHAIN_RACKS];
 export const isRackKind = (kind) => RACK_KINDS.includes(kind);
 export const isChainRack = (kind) => CHAIN_RACKS.includes(kind);
 // The built-in instruments a chain (or an instrument track) can hold, as device kinds.
-export const INSTRUMENT_DEVICES = ['synth', 'sampler', 'wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'granulator', 'tension', 'drumSampler'];
+export const INSTRUMENT_DEVICES = [...INSTRUMENT_KINDS.filter((k) => !INSTRUMENTS[k].rack), 'drumSampler'];
 export const isPlainInstrument = (kind) => INSTRUMENT_DEVICES.includes(kind);
 // What plays an instrument track's notes: a built-in instrument, an Instrument Rack or a Drum Rack.
 export const isInstrumentKind = (kind) => isPlainInstrument(kind) || kind === 'instrumentRack' || kind === 'drumRack';
@@ -5178,20 +5191,8 @@ Object.assign(DEVICE_KINDS, {
   wavetable: instrumentKind(98, 'Wavetable', (x) => ({ on: x?.on !== false, ...wavetableOf(x) }), INST_PARAMS.wavetable),
   drift: instrumentKind(99, 'Drift', (x) => ({ on: x?.on !== false, ...driftOf(x) }), INST_PARAMS.drift),
   fm: instrumentKind(100, 'FM', (x) => ({ on: x?.on !== false, ...fmOf(x) }), INST_PARAMS.fm),
-  analog: { code: null, name: 'Analog', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...S4.analogOf(x) }), layout: [] },
-  electric: { code: null, name: 'Electric', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...S4.electricOf(x) }), layout: [] },
-  granulator: { code: null, name: 'Granulator', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...granulatorOf(x) }), layout: [] },
-  // Registered instruments' parameters' holders (ripple_engine::chain::KindInfo::
-  // instrument_params): the instrument's whole settings in from_floats order are its layout.
-  drumSynth: {
-    code: 120, name: 'Drum Synth', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...DS.drumSynthOf(x) }),
-    layout: DS.DRUM_SYNTH_LAYOUT, params: DS.DRUM_SYNTH_PARAMS.map(([f, name, min, max, unit]) => kp(f, name, min, max, unit)),
-  },
-  mallet: {
-    code: 121, name: 'Mallet', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...DS.malletOf(x) }),
-    layout: DS.MALLET_LAYOUT, params: DS.MALLET_KIND_PARAMS.map(([f, name, min, max, unit]) => kp(f, name, min, max, unit)),
-  },
-  tension: { code: null, name: 'Tension', role: 'instrument', settings: (x) => ({ on: x?.on !== false, ...TS.tensionOf(x) }), layout: [] },
+  // The registered instruments' (Analog, Electric, Drum Synth, ...) are written by their
+  // modules (core/devices/registry.js registerInstrument).
   drumSampler: instrumentKind(101, 'Drum Sampler', (x) => ({ on: x?.on !== false, ...drumSamplerOf(x) }), INST_PARAMS.drumSampler),
   plugin: { code: null, name: 'Plug-in', role: 'plugin', settings: (x) => ({ on: x?.on !== false }), layout: [] },
 });
@@ -5443,8 +5444,9 @@ export function drumsFromRack(rack) {
   }
   return { pads };
 }
-const INST_FIELD = { synth: 'instrument', sampler: 'sampler', wavetable: 'wavetable', drift: 'drift', fm: 'fm', analog: 'analog', electric: 'electric', drumSynth: 'drumSynth', mallet: 'mallet', granulator: 'granulator', tension: 'tension' };
-const INST_SETTINGS = { synth: synthOf, sampler: samplerOf, wavetable: wavetableOf, drift: driftOf, fm: fmOf, analog: S4.analogOf, electric: S4.electricOf, drumSynth: DS.drumSynthOf, mallet: DS.malletOf, granulator: granulatorOf, tension: TS.tensionOf };
+// Each instrument device's track field and settings maker (but the Drum Rack's), from the registry.
+const INST_FIELD = Object.fromEntries(Object.values(INSTRUMENTS).filter((i) => !i.rack).map((i) => [i.key, i.field]));
+const INST_SETTINGS = Object.fromEntries(Object.values(INSTRUMENTS).filter((i) => !i.rack).map((i) => [i.key, i.of]));
 // The per-kind track fields an instrument device writes (for older versions).
 function instrumentFields(d) {
   if (!d) return {};
@@ -5503,9 +5505,8 @@ export function setInstrumentDevice(world, roomId, lane, id, changes) {
   if (!d || !isPlainInstrument(d.kind)) return null;
   let next = d;
   if (d.kind === 'synth' && changes.instrument) next = { ...d, ...synthOf({ ...synthOf(d), ...changes.instrument }) };
-  if (d.kind === 'sampler' && changes.sampler) { const now = samplerOf(d); next = { ...d, ...samplerOf({ ...now, ...changes.sampler, amp: { ...now.amp, ...(changes.sampler.amp || {}) }, filterAmp: { ...now.filterAmp, ...(changes.sampler.filterAmp || {}) } }) }; }
-  for (const k of ['wavetable', 'drift', 'fm', 'analog', 'electric', 'drumSynth', 'mallet', 'tension']) if (d.kind === k && changes[k]) next = { ...d, ...INST_SETTINGS[k]({ ...INST_SETTINGS[k](d), ...changes[k] }) };
-  if (d.kind === 'granulator' && changes.granulator) { const now = granulatorOf(d); next = { ...d, ...granulatorOf({ ...now, ...changes.granulator, amp: { ...now.amp, ...(changes.granulator.amp || {}) } }) }; }
+  const inst = INSTRUMENTS[d.kind];
+  if (inst && d.kind !== 'synth' && changes[inst.field]) next = { ...d, ...inst.of(mergeDeep(inst, inst.of(d), changes[inst.field])) };
   if (d.kind === 'drumSampler' && changes.pad) { const now = drumSamplerOf(d); next = { ...d, ...drumSamplerOf({ ...now, ...changes.pad, amp: { ...now.amp, ...(changes.pad.amp || {}) } }) }; }
   return setDevice(world, roomId, lane, id, next);
 }

@@ -5,5 +5,12 @@ import './clipper.js';
 import './transient-shaper.js';
 import './tape.js';
 import './modal-fx.js';
+// Instruments (registerInstrument): one line each too.
+import './analog.js';
+import './electric.js';
+import './drum-synth.js';
+import './mallet.js';
+import './granulator.js';
+import './tension.js';
 
-export { DEVICE_KINDS, DEVICE_MODULES, registerDevice } from './registry.js';
+export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS, registerDevice, registerInstrument, instrumentFloats } from './registry.js';

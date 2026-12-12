@@ -97,8 +97,8 @@ Then one line in `src/kinds.rs`:
   Hybrid Reverb's impulse response: `fx2::HYBRID_MEMORY`).
 - **A MIDI effect**: `Role::Midi`, and implement `Unit::midi` (events in place, in time order,
   with `spare`/`scratch` already sized), `midi_active`, `midi_busy`, `midi_reset`.
-- **Codes.** Taken: 1..29, 32..37, 64..67, 78..86, 91..94, 96..101, 120, 121. Free: 30, 31, 87..90
-  and 95 for audio effects and modulators, 38..47 for MIDI effects, 102 on for anything. A collision fails
+- **Codes.** Taken: 1..29, 32..37, 64..67, 78..86, 91..94, 96..105, 120, 121. Free: 30, 31, 87..90
+  and 95 for audio effects and modulators, 38..47 for MIDI effects, 106 on for anything. A collision fails
   `kinds::tests::codes_and_names_are_unique` (and the page's `registry.test.js`) as soon as two
   branches meet: take the next free one.
 
@@ -141,8 +141,10 @@ order; the page gives the device kind that code and `layout` in the same order, 
 naming the ones that move. Whatever automation or a macro moves is laid over the settings the
 page sends (`Builtin::set_params`). A `.bench(what, floats)` on it gives the instrument a row:
 64 tracks playing a hit every 1/16 (`bench::instrument_rows`, gated at 16 tracks).
-`kinds/drum_synth.rs` and `kinds/modal.rs` (the Mallet) are the examples. On the page, the
-instrument side is not yet a module of its own: see "Not yet" below.
+`kinds/drum_synth.rs` and `kinds/modal.rs` (the Mallet) are the examples, and an instrument
+should always have one (`kinds::tests::every_registered_instrument_has_parameters`). Parameter
+holders taken: 96..101 (`instparams.rs`), 102 Analog, 103 Electric, 104 Granulator, 105 Tension,
+120 Drum Synth, 121 Mallet.
 
 ## 2. The page: `core/devices/<name>.js`
 
@@ -190,6 +192,41 @@ Then one line in `core/devices/index.js`: `import './your-device.js';`.
 - **Saved data**: the device saves as `{ id, kind: key, ...settings }` in a track's `devices`.
   Never rename the key or a field; `core/model.js` and `core/bundle.js` are not touched.
 
+### An instrument on the page
+
+An instrument is a module too (`core/devices/tension.js` is the example), registered with
+`registerInstrument` and imported by one line in `core/devices/index.js`:
+
+```js
+import { registerInstrument, kp } from './registry.js';
+import * as TS from '../tension.js';
+
+export default registerInstrument({
+  key: 'tension', name: 'Tension',  // the saved instrumentKind and device kind: never rename it
+  code: 8,                          // the engine's instrument code (InstrumentInfo::code)
+  order: 9,                         // its place in the picker and the browser
+  of: (x) => TS.tensionOf(x),       // its settings, every saved value held to its range
+  floats: (s) => TS.tensionFloats(s), // the numbers rl_synth3 / Msg::Synth3 send
+  device: {                         // its parameters' holder (KindInfo::instrument_params)
+    code: 105, layout: TS.TENSION_LAYOUT,
+    params: TS.TENSION_PARAMS.map(([f, name, min, max, unit]) => kp(f, name, min, max, unit)),
+  },
+  tags: 'instrument tension string ...', presetId: 'fpt', presetTags: 'tension string preset',
+  // optional: deep: ['amp'] (nested settings a change merges into), media: true (it plays a
+  // sample of the song: rl_instrument_sample), card(kit), presets: [[name, settings]]
+});
+```
+
+From that entry the picker, the "+" menu of a rack's chain, the browser (with its presets),
+Preset > Save and Load, the track's settings field (saved, merged, undone), the instrument device
+in racks, hot-swap, the engine messages (`engine.js`, `render.js`, `song.js`, `mixwasm.js`, the
+desktop's `Msg::Instrument`/`Msg::Synth3`), the song's media and automation all follow.
+`app/web/lite/instruments.test.mjs` renders every registered instrument: its default chord must
+peak under full scale and it must have parameters laid out as its numbers. A module's
+`card(kit)` gets `devices.js` `cardKit()` with devices4.js's `kitFor` (number boxes bound to the
+track's settings: heard while dragging, one undo step when let go, right-click automates) and
+`head` (the card's Save button), and returns `(t) => element`.
+
 ## 3. The checks that cover it without being edited
 
 | Check | How a new device is in it |
@@ -211,12 +248,9 @@ shared), and put the numbers in the PR.
 
 ## Not yet
 
-- **A new instrument on the page** still edits the instrument lists (`core/lite.js`
-  `INSTRUMENT_KINDS`, `INSTRUMENT_DEVICES`, the track's settings field and `setTrack`'s merge,
-  `app/web/lite/devices.js` instrument choices and card switch, `presets.js` `INSTRUMENTS`,
-  `browser.js`, `chainnav.js`, `mixwasm.js` `KIND`, `song.js`, `engine.js`/`render.js`'s
-  `rl_synth3` floats; the Drum Synth and Mallet share one table for the last three,
-  `core/drumsynth.js` `DS_INSTRUMENTS`). The engine side is a module of its own already.
 - The fixed devices of the old chain (`eq`, `comp`, `saturator`, `gate`, `utility`, and the
   round-one effects) keep their cards in `devices.js` and their kinds in `core/lite.js`; the
   engine's are in `units.rs`. They can move to modules of their own one by one, as Auto Pan did.
+- The cards of the instruments made before the registry (Synth to Tension) stay in
+  `app/web/lite/` (`devices.js` `INSTRUMENT_CARDS` names each by its key); a new instrument brings
+  its card in its module.

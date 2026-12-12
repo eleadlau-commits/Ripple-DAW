@@ -91,6 +91,20 @@ impl Exciter {
     pub fn from_index(i: u32) -> Self {
         Self::ALL.get(i as usize).copied().unwrap_or_default()
     }
+
+    /// The pickup's output level for this exciter: one C3 at velocity 100 with the default
+    /// settings (-6 dB) peaks near the synth's 0.19 on a track, and a four-note chord stays
+    /// under full scale even before the track's centre pan (M20 referee bug 1: one note
+    /// peaked at 2.5, a chord at 6.2). The bow sits lowest: its low chords add up most.
+    /// Measured per exciter (`tests::a_note_at_the_defaults_is_as_loud_as_the_synths`, and
+    /// `app/web/lite/instruments.test.mjs` on a track).
+    pub const fn level(self) -> f32 {
+        match self {
+            Exciter::Bow => 0.085,
+            Exciter::Hammer => 0.2,
+            Exciter::Plectrum => 0.33,
+        }
+    }
 }
 
 /// The resonating body.
@@ -931,11 +945,7 @@ impl Tension {
         let hammer_k = 0.001 * (1000.0f32).powf(s.hammer_stiffness);
         let hammer_m = 20.0 * (15.0f32).powf(s.hammer_mass);
         let pick_k = 0.1 + 0.8 * s.pick_stiffness;
-        let level = match s.exciter {
-            Exciter::Bow => 1.5,
-            Exciter::Hammer => 4.0,
-            Exciter::Plectrum => 2.5,
-        };
+        let level = s.exciter.level();
         let phase0 = self.vib_phase;
         for (vi, v) in self.voices.iter_mut().enumerate() {
             if !v.active() {
@@ -1172,7 +1182,15 @@ impl Tension {
 /// Tension as a registered instrument ([`crate::kinds`]): code 8 (the page's
 /// `rl_instrument_kind` and `rl_synth3` kind), named "tension".
 pub const CODE: u8 = 8;
-pub const KINDS: &[crate::chain::KindInfo] = &[];
+/// Its parameters' holder's code ([`crate::chain::KindInfo::instrument_params`]): the page's
+/// `tension` kind code.
+pub const PARAMS: u16 = 105;
+pub const KINDS: &[crate::chain::KindInfo] = &[crate::chain::KindInfo::instrument_params(
+    PARAMS,
+    "tensionParams",
+    CODE,
+    TENSION_FLOATS,
+)];
 pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
     &[crate::instrument::InstrumentInfo {
         code: CODE,
@@ -1275,6 +1293,33 @@ mod tests {
 
     fn rms(x: &[f32]) -> f32 {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn a_note_at_the_defaults_is_as_loud_as_the_synths() {
+        // One C3 at velocity 100 near the synth's level, and chords under full scale before
+        // the track's centre pan takes 3 dB more (M20 referee bug 1), for each exciter.
+        let v = 100.0 / 127.0;
+        let loudest = |exciter: Exciter, notes: &[u8]| {
+            let mut t = Tension::new(8);
+            t.set(&TensionSettings {
+                exciter,
+                ..TensionSettings::default()
+            });
+            for &p in notes {
+                t.note_on(p, v);
+            }
+            let (l, r) = play(&mut t, 72_000);
+            peak(&l).max(peak(&r))
+        };
+        for e in Exciter::ALL {
+            let one = loudest(e, &[60]);
+            assert!((0.08..0.35).contains(&one), "{e:?}: one C3 peaks at {one}");
+            for chord in [[48, 55, 60, 64], [36, 43, 48, 52]] {
+                let all = loudest(e, &chord);
+                assert!(all < 1.0, "{e:?}: {chord:?} peaks at {all}");
+            }
+        }
     }
 
     fn dry(exciter: Exciter) -> TensionSettings {

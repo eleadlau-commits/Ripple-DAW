@@ -8,7 +8,7 @@
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
 import { eachDoc } from './docs.js';
-import { FACTORY, FACTORY_KIT, FACTORY_WAVETABLE, FACTORY_DRIFT, FACTORY_FM, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_ANALOG, FACTORY_ELECTRIC, FACTORY_GRANULATOR, FACTORY_TENSION, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH, FACTORY_MALLET, FACTORY_DRUM_SYNTH_KIT } from './presets.js';
+import { FACTORY_KIT, FACTORY_FX, INSTRUMENTS, KIND_NAMES, RACK_PRESETS, decodePreset, capture, applyPreset, applyPresetInto, mediaOf, FACTORY_FX3, FACTORY_FX4, FACTORY_SPLIT_RACKS, FACTORY_DEVICES, FACTORY_DRUM_SYNTH_KIT, FACTORY_INSTRUMENTS } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId, BEAT_BPM } from './kit.js';
 import { createPreview } from './preview.js';
 import { library as openLibrary } from './library.js';
@@ -93,26 +93,17 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
 
   function build() {
     add({ id: 'instruments', name: 'Instruments', kind: 'cat', parent: null, children: [], unsearchable: true });
-    add({ id: 'inst-synth', name: 'Synth', kind: 'instrument', inst: 'synth', parent: 'instruments', children: [], tags: 'instrument' });
-    for (const p of FACTORY) add({ id: `fp-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-synth', tags: 'synth preset' });
-    add({ id: 'inst-wavetable', name: 'Wavetable', kind: 'instrument', inst: 'wavetable', parent: 'instruments', children: [], tags: 'instrument synth wavetable' });
-    for (const p of FACTORY_WAVETABLE) add({ id: `fpw-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-wavetable', tags: 'wavetable synth preset' });
-    add({ id: 'inst-drift', name: 'Drift', kind: 'instrument', inst: 'drift', parent: 'instruments', children: [], tags: 'instrument synth analog drift' });
-    for (const p of FACTORY_DRIFT) add({ id: `fpd-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-drift', tags: 'drift synth preset' });
-    add({ id: 'inst-fm', name: 'FM', kind: 'instrument', inst: 'fm', parent: 'instruments', children: [], tags: 'instrument synth fm operator' });
-    for (const p of FACTORY_FM) add({ id: `fpf-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-fm', tags: 'fm synth preset' });
-    add({ id: 'inst-analog', name: 'Analog', kind: 'instrument', inst: 'analog', parent: 'instruments', children: [], tags: 'instrument synth analog subtractive' });
-    for (const p of FACTORY_ANALOG) add({ id: `fpa-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-analog', tags: 'analog synth preset' });
-    add({ id: 'inst-electric', name: 'Electric', kind: 'instrument', inst: 'electric', parent: 'instruments', children: [], tags: 'instrument electric piano tines physical model' });
-    for (const p of FACTORY_ELECTRIC) add({ id: `fpe-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-electric', tags: 'electric piano preset' });
-    add({ id: 'inst-granulator', name: 'Granulator', kind: 'instrument', inst: 'granulator', parent: 'instruments', children: [], tags: 'instrument granular granulator grains sample cloud texture' });
-    for (const p of FACTORY_GRANULATOR) add({ id: `fpg-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-granulator', tags: 'granulator granular preset' });
-    add({ id: 'inst-drumSynth', name: 'Drum Synth', kind: 'instrument', inst: 'drumSynth', parent: 'instruments', children: [], tags: 'instrument drum synth kick snare hihat clap tom cymbal perc 808 909' });
-    for (const p of FACTORY_DRUM_SYNTH) add({ id: `fpds-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-drumSynth', tags: `drum synth preset ${p.settings.voice}` });
-    add({ id: 'inst-mallet', name: 'Mallet', kind: 'instrument', inst: 'mallet', parent: 'instruments', children: [], tags: 'instrument mallet modal physical model marimba vibraphone bell' });
-    for (const p of FACTORY_MALLET) add({ id: `fpm-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-mallet', tags: 'mallet preset' });
-    add({ id: 'inst-tension', name: 'Tension', kind: 'instrument', inst: 'tension', parent: 'instruments', children: [], tags: 'instrument tension string strings bowed plucked hammered physical model cello violin guitar' });
-    for (const p of FACTORY_TENSION) add({ id: `fpt-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'inst-tension', tags: 'tension string preset' });
+    // Every instrument (core/devices/registry.js INSTRUMENTS, in picker order) with its factory
+    // presets; the Sampler and the Drum Rack after them, with the kits.
+    for (const k of L.INSTRUMENT_KINDS) {
+      const i = L.INSTRUMENTS[k];
+      if (k === 'sampler' || k === 'drums') continue;
+      add({ id: `inst-${k}`, name: i.name, kind: 'instrument', inst: k, parent: 'instruments', children: [], tags: i.tags || 'instrument' });
+      for (const p of FACTORY_INSTRUMENTS[k] || []) {
+        const tags = typeof i.presetTags === 'function' ? i.presetTags(p) : i.presetTags || `${k} preset`;
+        add({ id: `${i.presetId || `fp-${k}`}-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: `inst-${k}`, tags });
+      }
+    }
     add({ id: 'inst-sampler', name: 'Sampler', kind: 'instrument', inst: 'sampler', parent: 'instruments', children: [], tags: 'instrument' });
     add({ id: 'inst-drums', name: 'Drum Rack', kind: 'instrument', inst: 'drums', parent: 'instruments', children: [], tags: 'instrument kit drums' });
     add({ id: 'fp-kit', name: FACTORY_KIT.name, kind: 'preset', preset: FACTORY_KIT, parent: 'inst-drums', tags: 'drum kit' });

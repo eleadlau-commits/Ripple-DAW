@@ -409,12 +409,13 @@ export class Song {
       this.engine.wavetable(x.lane, x.settings, ids);
     } else if (x.kind === 'drift' || x.kind === 'fm') {
       this.engine.synth2(x.lane, x.kind, x.settings);
-    } else if (x.kind === 'analog' || x.kind === 'electric' || x.kind === 'drumSynth' || x.kind === 'mallet' || x.kind === 'tension') {
-      this.engine.synth3?.(x.lane, x.kind, x.settings);
-    } else if (x.kind === 'granulator') {
-      // Its sample (the song's 48 kHz float WAV, handed over like a clip's), then its settings.
-      const a = x.settings.media ? await this.media(x.settings.media) : null;
-      this.engine.instrumentSample?.(x.lane, 'granulator', a?.sample ?? null);
+    } else if (L.isSynth3(x.kind)) {
+      // A registered instrument (core/devices/registry.js): its sample if it plays one (the
+      // song's 48 kHz float WAV, handed over like a clip's), then its settings.
+      if (L.INSTRUMENTS[x.kind].media) {
+        const a = x.settings.media ? await this.media(x.settings.media) : null;
+        this.engine.instrumentSample?.(x.lane, x.kind, a?.sample ?? null);
+      }
       this.engine.synth3?.(x.lane, x.kind, x.settings);
     }
     // The Sampler's Simpler mode, its slices warped to the song's tempo.
@@ -1391,8 +1392,8 @@ export class Song {
       for (const x of L.instrumentTargets(t)) {
         if (x.off) continue;
         const inst = { track: x.lane, synth: x.synth, kind: x.kind, settings: x.settings };
-        // The Granulator's sample rides with it.
-        if (x.kind === 'granulator' && x.settings.media) {
+        // A sample a registered instrument plays (the Granulator's) rides with it.
+        if (L.INSTRUMENTS[x.kind]?.media && x.settings.media) {
           const a = await this.media(x.settings.media);
           if (a?.buffer) inst.sample = keep(`${x.settings.media}@1`, a.buffer);
         }

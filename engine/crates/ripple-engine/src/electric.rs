@@ -395,6 +395,16 @@ impl Electric {
 
 // ---- In the device registry ----
 
+/// Its parameters' holder's code ([`crate::chain::KindInfo::instrument_params`]): the page's
+/// `electric` kind code.
+pub const PARAMS: u16 = 103;
+pub const KINDS: &[crate::chain::KindInfo] = &[crate::chain::KindInfo::instrument_params(
+    PARAMS,
+    "electricParams",
+    7,
+    ELECTRIC_FLOATS,
+)];
+
 /// The Electric as a registered instrument ([`crate::kinds`]): code 7 (the page's
 /// `rl_instrument_kind` and `rl_synth3` kind), named "electric".
 pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =

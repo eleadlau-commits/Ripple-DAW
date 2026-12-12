@@ -3,7 +3,10 @@
 // selected (clicked), ← and → move along the chain, Home and End to its ends. Works on the
 // device panel's cards (devices.js) without changing how they are built.
 
-const INSTRUMENT_CARDS = { synth: 'Synth', wavetable: 'Wavetable', sampler: 'Sampler', drums: 'Drum Rack', drift: 'Drift', fm: 'FM', analog: 'Analog', electric: 'Electric', drumSynth: 'Drum Synth', mallet: 'Mallet', granulator: 'Granulator', tension: 'Tension' };
+import { INSTRUMENTS } from '../../../core/lite.js';
+
+// An instrument track's own card carries its kind as a class (core/devices/registry.js keys).
+const cardKind = (el) => Object.keys(INSTRUMENTS).find((k) => el.classList.contains(k));
 
 // Which card ← or → (or Home, End) picks from `i` of `n` cards: an index, or -1 for none.
 export function stepDevice(i, n, key) {
@@ -41,9 +44,9 @@ export function createChainNav({ root, ui, lane, onSwap }) {
         swapButton(el, target);
         continue;
       }
-      const kind = Object.keys(INSTRUMENT_CARDS).find((k) => el.classList.contains(k));
+      const kind = cardKind(el);
       if (kind && !el.dataset.device) {
-        const target = () => ({ lane: lane(), id: null, kind, inst: true, name: INSTRUMENT_CARDS[kind] });
+        const target = () => ({ lane: lane(), id: null, kind, inst: true, name: INSTRUMENTS[kind].name });
         target.inst = true;
         swapButton(el, target);
       }

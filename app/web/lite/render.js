@@ -14,10 +14,10 @@
 //            place of the tracks' instrument fields: core/lite.js instrumentTargets)
 //   wavetables: [{ track, settings: wavetableOf, samples: [per oscillator: index of its user table's cycles, or null] }]
 //            (optional; tracks then carry instrumentKind)
-//   instruments' kind may be 'analog' or 'electric' (core/sound4.js), 'drumSynth' or 'mallet'
-//            (core/drumsynth.js), 'tension' (core/tension.js), or 'granulator' (core/granular.js, with `sample`: the index of
-//            its sample); a Sampler's settings carry
-//            its Simpler mode (played at tempo.bpm)
+//   instruments' kind may be any registered instrument's key (core/devices/registry.js
+//            INSTRUMENTS: 'analog', 'tension', ...; one that plays a sample, as the Granulator,
+//            with `sample`: the index of its sample); a Sampler's settings carry its Simpler
+//            mode (played at tempo.bpm)
 //   irs: [{ track (a lane, RETURN_LANE + r or MASTER), slot, sample (index) }] (optional):
 //            Hybrid Reverbs' own impulse responses, after the devices
 //   automation: [{ track, param (0 fader, 1 pan, 2.. sends), points: [[frame, value]] }] (optional)
@@ -30,11 +30,9 @@
 // }
 
 import { flacEncode, quantise } from './flac.js';
-import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps, applyZone, applyWavetable, wavetableFloats, wavetableTables, applySynth2, driftFloats, fmFloats, applySynth3, applyInstrumentSample, INSTRUMENT_CODES } from './mixwasm.js';
-import { analogFloats, electricFloats, simplerFloats } from '../../../core/sound4.js';
-import { granulatorFloats } from '../../../core/granular.js';
-import { DS_INSTRUMENTS } from '../../../core/drumsynth.js';
-import { tensionFloats } from '../../../core/tension.js';
+import { applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, setTempoMap, clipShape, setTaps, applyZone, applyWavetable, wavetableFloats, wavetableTables, applySynth2, driftFloats, fmFloats, applySynth3, applyInstrumentSample } from './mixwasm.js';
+import { simplerFloats } from '../../../core/sound4.js';
+import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
 import { wavFloat32, wavPcm } from './wav.js';
 import { applyDevices, MASTER, RETURN_LANE } from './mixwasm.js';
 import { DeviceSlots, devicesMessage, masterDevices } from '../../../core/lite.js';
@@ -125,14 +123,10 @@ export function render(wasm, job, progress = () => {}) {
   for (const x of job.instruments || []) {
     sendCmd(() => applyInstrument(w, x.track, x.synth, x.kind));
     if (x.kind === 'drift' || x.kind === 'fm') sendCmd(() => applySynth2(w, x.track, x.kind, x.kind === 'fm' ? fmFloats(x.settings) : driftFloats(x.settings)));
-    if (x.kind === 'analog' || x.kind === 'electric') sendCmd(() => applySynth3(w, x.track, x.kind === 'analog' ? 6 : 7, x.kind === 'analog' ? analogFloats(x.settings) : electricFloats(x.settings)));
-    if (x.kind === 'granulator') {
-      sendCmd(() => applyInstrumentSample(w, x.track, INSTRUMENT_CODES.granulator, x.sample == null ? -1 : ids[x.sample]));
-      sendCmd(() => applySynth3(w, x.track, INSTRUMENT_CODES.granulator, granulatorFloats(x.settings)));
-    }
-    const ds = DS_INSTRUMENTS[x.kind];
-    if (ds) sendCmd(() => applySynth3(w, x.track, ds.code, ds.floats(ds.of(x.settings))));
-    if (x.kind === 'tension') sendCmd(() => applySynth3(w, x.track, INSTRUMENT_CODES.tension, tensionFloats(x.settings)));
+    // A registered instrument (core/devices/registry.js): its sample, then its numbers.
+    const inst = INSTRUMENTS[x.kind];
+    if (inst?.media) sendCmd(() => applyInstrumentSample(w, x.track, inst.code, x.sample == null ? -1 : ids[x.sample]));
+    if (inst?.floats) sendCmd(() => applySynth3(w, x.track, inst.code, instrumentFloats(x.kind, x.settings)));
   }
   for (const x of job.samplers || []) {
     sendCmd(() => applySampler(w, x.track, { sample: ids[x.sample], settings: x.settings }));

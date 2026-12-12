@@ -54,6 +54,18 @@ export function tensionOf(x) {
 
 // Tension's numbers for the engine.
 export const tensionFloats = (s) => TENSION_FIELDS.map(([k]) => (CHOICES[k] ? CHOICES[k].indexOf(s[k]) : s[k]));
+// The same numbers as its device kind's layout (its parameters' holder, code 105), and what
+// automation, macros, clip envelopes and knob surfaces move: [field, name, min, max, unit].
+export const TENSION_LAYOUT = TENSION_FIELDS.map(([k]) => (CHOICES[k] ? [k, CHOICES[k]] : k));
+const TENSION_NAMES = {
+  position: 'excite position', velocity: 'excite force', bowPressure: 'bow pressure', bowSpeed: 'bow speed', bowAttack: 'bow attack',
+  hammerMass: 'hammer mass', hammerStiffness: 'hammer stiffness', pickProtrusion: 'pick protrusion', pickStiffness: 'pick stiffness',
+  decay: 'decay', damping: 'damping', inharmonic: 'inharmonicity', termination: 'termination', fine: 'fine tune', pickup: 'pickup',
+  damper: 'damper', damperTone: 'damper tone', bodySize: 'body size', bodyDecay: 'body decay', bodyMix: 'body mix',
+  vibRate: 'vibrato rate', vibDepth: 'vibrato depth', sympathetic: 'sympathetic', gain: 'volume',
+};
+const TENSION_UNITS = { fine: 'ct', vibRate: 'Hz', vibDepth: 'ct', gain: 'dB' };
+export const TENSION_PARAMS = TENSION_FIELDS.filter(([k]) => TENSION_NAMES[k]).map(([k, , lo, hi]) => [k, `Tension ${TENSION_NAMES[k]}`, lo, hi, TENSION_UNITS[k] || '']);
 
 // Where the exciter and the pickup sit on the string, fractions of it from the bridge (engine
 // TensionSettings::excite_at, and the pickup's reach in Tension::block).
