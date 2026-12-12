@@ -19,7 +19,8 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor");
     println!("cargo:rerun-if-changed=build.rs");
     if target.contains("wasm32") {
-        // The browser build has no libpd (the devices pass their sound through there).
+        // The browser's engine doesn't link libpd: it imports the calls from the page, which
+        // forwards them to libpd built as a module of its own (scripts/build-pd-wasm.sh).
         return;
     }
     if msvc && !host.contains("windows") && std::env::var_os("CC_x86_64_pc_windows_msvc").is_none()

@@ -2177,6 +2177,7 @@ name = "ripple-wasm"
 version = "0.1.0"
 dependencies = [
  "ripple-engine",
+ "ripple-pd",
 ]
 
 [[package]]

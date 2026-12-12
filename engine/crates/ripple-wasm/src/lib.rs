@@ -10,6 +10,9 @@
 //! usable by clips.
 
 mod routing;
+// ---- Patch devices: Pure Data in a module of its own (pd.rs) ----
+mod pd;
+// ---- end of the Pd block ----
 
 use ripple_engine::devices::{
     Chain, Curve, Device, GateSettings, SaturatorSettings, UtilitySettings, DEVICES,

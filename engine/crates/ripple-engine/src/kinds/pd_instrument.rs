@@ -6,7 +6,8 @@
 //! holder, [`PARAMS`]: automation, macros, clip envelopes and knob surfaces move them).
 //!
 //! The patch is loaded on the control side and sent ahead of the settings that name it
-//! ([`crate::Command::SetInstrumentMemory`]); in the browser, which has no libpd, it is silent.
+//! ([`crate::Command::SetInstrumentMemory`]); in the browser, until the page has loaded Pd (or if
+//! it isn't built), it is silent.
 
 use super::pd_effect::{load_at, patch_at, Held};
 use crate::chain::{KindInfo, Memory};
