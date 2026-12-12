@@ -5576,6 +5576,13 @@ fn external_devices_never_allocate() {
         if round % 200 == 160 {
             ctl.send(Command::Play).unwrap();
         }
+        if round == 400 {
+            // A real-time render's engine is put on the live engine's clock between blocks
+            // (Engine::set_clock, from the callback): an hour on, between pings.
+            let c = engine.clock() + 48_000 * 3600;
+            let ((), calls) = watched(|| engine.set_clock(c));
+            total += calls;
+        }
         let n = [128, 64, 256, 1, 333][round as usize % 5].min(256);
         let f0 = engine.clock();
         for c in 0..4 {

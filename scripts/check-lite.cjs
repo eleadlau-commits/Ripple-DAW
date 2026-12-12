@@ -4055,6 +4055,28 @@ const shot = process.argv[3];
       assert.ok(await page.evaluate(() => !document.querySelector('.head.frozen')), 'no head shows frozen');
     }
 
+    // Hardware in renders (M23 bug 2): a track with an External Audio Effect can't be frozen
+    // or exported in the browser (its hardware isn't there): the refusal says so, the export
+    // dialog says it before Export, and nothing is frozen or rendered.
+    {
+      const lane = await page.evaluate(() => ripple.song.audioClips()[0].lane);
+      await page.evaluate((l) => ripple.song.change('Add device', (w, r) => ripple.L.insertDevice(w, r, l, 'externalFx')), lane);
+      await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
+      await page.waitForFunction(() => /This track plays hardware: render it in the desktop app/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
+      await page.waitForTimeout(300);
+      assert.ok(await page.evaluate((l) => !ripple.song.tracks()[l].frozen, lane), 'not frozen');
+      await page.keyboard.press('Control+Shift+R');
+      await page.waitForSelector('#export-box:not([hidden]) .export-hw:not([hidden])', { timeout: 5000 });
+      assert.match(await page.evaluate(() => document.querySelector('.export-hw').textContent), /export it in the desktop app/);
+      const exported = await page.evaluate(() => ripple.lastExport);
+      await page.click('#export-go');
+      await page.waitForFunction(() => /This song plays hardware/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => ripple.lastExport), exported, 'nothing exported');
+      await page.click('#export-cancel');
+      await page.evaluate(() => ripple.song.undo());
+      await page.waitForFunction((l) => !ripple.L.flatDevices(ripple.song.tracks()[l].devices).some((d) => d.kind === 'externalFx'), lane);
+    }
+
     // Group freeze (M21): a group of one audio track freezes its bus; the track inside rests
     // (the engine skips it: its head is dimmed and its devices show the group's banner), and
     // Unfreeze brings it back. Then Deactivate: Ctrl+Alt+0 switches a track off (dimmed, ⏻ in

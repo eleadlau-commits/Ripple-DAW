@@ -21,12 +21,18 @@
 // the track at unity, nothing soloed, tapped after the track's fader (core/lite.js
 // freezeRenderTrack). In the browser it runs in the export worker; in the desktop app through
 // the app's engine, with the plug-ins, and the file also goes into the song's Frozen folder.
+//
+// A track that plays hardware (an External device, CV In: L.playsHardware) is rendered in real
+// time through the audio interface in the desktop app, with a progress panel and Cancel
+// (hwrender.js); the browser refuses to freeze it (L.HARDWARE_REFUSAL), since it would freeze to
+// silence or play the outboard effect dry.
 
 import * as M from '../../../core/model.js';
 import * as L from '../../../core/lite.js';
 import { RATE } from './engine.js';
 import { renderStems } from './stems.js';
 import { fromBase64 } from '../../../core/bundle.js';
+import { renderMode, realtimePanel } from './hwrender.js';
 
 // Renders lane `lane` of `job` (song.renderJob with the track frozen-for-render) in a worker
 // where there are workers (else here): { left, right }.
@@ -50,6 +56,10 @@ export function renderLane(wasm, job, lane, progress = () => {}) {
 // The lanes a freeze of `lane` renders the clips of: the track's, or a group's tracks'.
 const freezeLanes = (song, lane) => new Set([lane, ...L.groupMembers(song.tracks(), lane)]);
 
+// How a freeze of `lane` renders: 'offline', 'realtime' (it plays hardware, in the desktop app)
+// or 'refuse' (the same in the browser).
+export const freezeMode = (song, lane) => renderMode(L.rendersHardware(song.room, song.tracks(), [lane]), !!song.engine.native);
+
 // The track's sound for a freeze, from the song's start: { left, right, seconds }.
 export async function renderFreeze(song, lane, progress = () => {}) {
   const span = L.freezeSpan(song.clips(), freezeLanes(song, lane));
@@ -58,14 +68,16 @@ export async function renderFreeze(song, lane, progress = () => {}) {
 }
 
 // Track `lane` rendered at unity from `start` to `end` seconds of `world` (the song's own
-// when null): { left, right, seconds }.
+// when null): { left, right, seconds }. Through the interface in real time when it plays hardware.
 async function renderSpan(song, lane, start, end, world, progress) {
   const engine = song.engine;
+  const mode = freezeMode(song, lane);
+  if (mode === 'refuse') throw new Error(L.HARDWARE_REFUSAL);
   let out;
   if (engine.native) {
     const messages = await song.offlineMessages({ freezing: lane, world });
     const from = Math.round(start * RATE), frames = Math.round(end * RATE) - from;
-    await engine.renderKeep(messages, from, frames, progress, [lane]);
+    await engine.renderKeep(messages, from, frames, progress, [lane], { realtime: mode === 'realtime' });
     out = await engine.stem(0);
   } else {
     // A copy of the song that renders the track at unity (the live one plays on unchanged).
@@ -123,7 +135,22 @@ export const frozenName = (t) => `${(t.name || `Track ${t.lane + 1}`).replace(/[
 // was nothing to freeze.
 export async function freezeTrack(song, lane, progress = () => {}) {
   const t = song.tracks()[lane];
-  if (!L.canFreeze(t, song.tracks()) || L.groupFreezeBlock(song.world, song.roomId, lane)) return null;
+  const why = L.freezeRefusal(t, song.tracks(), { desktop: !!song.engine.native });
+  if (why === L.HARDWARE_REFUSAL) throw new Error(why);
+  if (why || L.groupFreezeBlock(song.world, song.roomId, lane)) return null;
+  // Hardware plays in real time: a panel shows how far it is, and Cancel stops it.
+  if (freezeMode(song, lane) === 'realtime' && typeof document !== 'undefined') {
+    const panel = realtimePanel({ title: `Freezing ${t.name || `Track ${lane + 1}`}`, onCancel: () => song.engine.cancelRender?.() });
+    try {
+      return await freezeRendered(song, lane, t, (p) => { panel.progress(p); progress(p); });
+    } finally {
+      panel.close();
+    }
+  }
+  return freezeRendered(song, lane, t, progress);
+}
+
+async function freezeRendered(song, lane, t, progress) {
   const tempo = song.tempo();
   const hasSlots = Object.keys(L.sessionOf(song.room).slots[lane] || {}).length > 0;
   const r = await renderFreeze(song, lane, hasSlots ? (p) => progress(p / 2) : progress);
