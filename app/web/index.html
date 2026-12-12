@@ -20,27 +20,27 @@
     <button id="punch-out" data-map="transport:punchout" class="icon small-icon punch" title="Punch-Out: arrangement recording stops at the loop's end">⇥</button>
     <button id="metro" data-map="transport:metronome" class="icon" title="Metronome (C)">♩</button>
     <button id="link-btn" class="ghost small link-btn" title="Ableton Link: share tempo and start/stop with apps on this network" hidden>Link</button>
-    <button id="countin" class="ghost small" title="Count-in before recording (Shift+C)">No count-in</button>
+    <button id="countin" class="ghost small" title="Count-in before recording (Shift+C)">Count-in</button>
     <button id="auto-arm" class="icon auto-arm" title="Automation Arm (Alt+A): while recording, moving a control writes its automation">A</button>
-    <label class="quant" title="Automation write mode: Touch writes while you hold a control, then returns to the envelope; Latch keeps writing the last value until playback stops"><select id="auto-mode"><option value="touch">Touch</option><option value="latch">Latch</option></select></label>
+    <label id="auto-mode-box" class="quant" title="Automation write mode: Touch writes while you hold a control, then returns to the envelope; Latch keeps writing the last value until playback stops"><select id="auto-mode"><option value="touch">Touch</option><option value="latch">Latch</option></select></label>
     <button id="reenable" class="icon reenable" title="Re-enable Automation (Alt+Shift+A): play the envelopes you overrode by hand again" disabled>↺</button>
     <button id="overdub" class="icon small-icon" title="MIDI Arrangement Overdub: recording over a MIDI clip adds its notes to it">+</button>
     <button id="capture" class="icon" title="Capture MIDI: what you just played becomes a clip (Ctrl+Shift+C)">⤓</button>
     <button id="capture-auto" class="icon capture-auto" title="Capture Automation: the knob, fader and macro moves of the last bars (played, not recorded) become automation, or a playing Session clip's envelopes (Ctrl+Alt+A)">⤓A</button>
-    <label class="quant" title="Record quantisation: notes you record land on this grid"><select id="rec-quant"></select></label>
+    <label id="rec-quant-box" class="quant" title="Record quantisation: notes you record land on this grid"><select id="rec-quant"></select></label>
   </div>
   <div class="readout"><span id="barbeat">1.1</span><span id="clock">0:00.000</span></div>
   <label class="tempo" title="Tempo (beats per minute)"><input id="bpm" type="number" min="20" max="999" step="1" value="120"><span>bpm</span></label>
-  <label class="quant" title="Global launch quantisation: where Session View clips start and stop"><select id="quant"></select></label>
+  <label id="quant-box" class="quant" title="Global launch quantisation: where Session View clips start and stop"><select id="quant"></select></label>
   <input id="title" class="title" value="" placeholder="Untitled song" spellcheck="false" aria-label="Song title">
   <button id="browser-btn" class="ghost small" title="Browser: sounds, samples, devices, plug-ins and clips (Ctrl+Alt+B)">Browser</button>
   <button id="session-btn" class="ghost small" title="Session View: launch clips and scenes (Tab)">Session</button>
   <button id="mixer-btn" class="ghost small" title="Mixer: every track, return and the master as channel strips (Ctrl+Alt+M)">Mixer</button>
   <div class="spacer"></div>
-  <button id="open" title="Open a song (Ctrl+O)">Open</button>
-  <button id="save" title="Save the song (Ctrl+S)">Save</button>
-  <button id="add" title="Add audio files at the playhead (Ctrl+I)">Add audio</button>
-  <button id="export" title="Export audio: WAV, FLAC or MP3 (Ctrl+Shift+R)">Export</button>
+  <button id="open" class="icon file" title="Open a song (Ctrl+O)" aria-label="Open"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 4V13h11.5l1.5-6H4.5L3 13"/><path d="M1.5 4V2.75h4l1.25 1.5H12.5V7"/></svg></button>
+  <button id="save" class="icon file" title="Save the song (Ctrl+S)" aria-label="Save"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 2.5h9l2 2v9h-11z"/><path d="M5 2.5v3.5h5.5V2.5"/><rect x="5" y="9" width="6" height="4.5"/></svg></button>
+  <button id="add" class="icon file" title="Add audio files at the playhead (Ctrl+I)" aria-label="Add audio"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8h1.5M4.5 5v6M7 3v10M9.5 6v4"/><path d="M13 2.5v5M10.5 5h5"/></svg></button>
+  <button id="export" class="icon file" title="Export audio: WAV, FLAC or MP3 (Ctrl+Shift+R)" aria-label="Export"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10V1.75M5 4.5 8 1.5l3 3"/><path d="M3 7.5v6h10v-6"/></svg></button>
   <button id="audio" class="ghost small" title="Audio: latency and buffer size">Audio</button>
   <button id="palette-btn" class="ghost" title="All commands (Ctrl+K)">Ctrl+K</button>
   <span id="midi-status" class="midi-status" title="Computer MIDI keyboard (Ctrl+Shift+K)"></span>
@@ -48,7 +48,9 @@
   <div id="cpu" class="cpu-meter" title="CPU: how much of each block's time the audio engine takes"></div>
   <span id="master-vol" data-map="master:gain" class="knob" title="Master volume: drag up or down, double-click for 0 dB">0.0 dB</span>
   <div class="meter master" id="master"><i></i></div>
+  <button id="more-btn" class="icon more-btn" title="More controls: the ones the window has no room for" aria-label="More controls" aria-haspopup="true" aria-expanded="false" hidden>⋯</button>
 </header>
+<div id="more-menu" class="more-menu" role="menu" aria-label="More controls" hidden></div>
 <aside id="browser" class="browser" aria-label="Browser (Ctrl+Alt+B)" hidden></aside>
 <section id="session" class="session" aria-label="Session View (Tab)" hidden></section>
 <main>
