@@ -152,6 +152,17 @@ fn pick_folder(owner: isize) -> Option<PathBuf> {
     }
 }
 
+/// A JSON list of names (MIDI inputs), skipping anything else.
+fn names_of(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The buffer size saved last time, if it is one we offer.
 fn saved_buffer() -> u32 {
     read_settings()["buffer"]
@@ -172,6 +183,10 @@ enum UserEvent {
     Resize(WindowId, i32, i32),
     /// The page asked for another buffer size.
     Buffer(u32),
+    /// The page asked for another ASIO driver, by name.
+    Device(String),
+    /// The page switched these MIDI inputs off (and every other on).
+    MidiOff(Vec<String>),
     /// The page asked to add a folder to the browser's Places (the folder picker).
     AddPlace,
     /// An export finished rendering: its frames (left then right) wait at GET /render.
@@ -347,28 +362,32 @@ pub fn run() -> Result<(), String> {
     let backend = Arc::new(Mutex::new(backend));
     let buffer = saved_buffer();
 
-    // The interface: inputs too where there are any.
-    let audio = audio::Audio::start(
-        None,
-        audio::Options {
-            buffer,
-            record: true,
-        },
-        engine,
-    )
-    .or_else(|_| {
-        let (b, e) = Backend::new(config(4096));
-        *backend.lock().unwrap() = b;
-        audio::Audio::start(
-            None,
-            audio::Options {
-                buffer,
-                record: false,
-            },
-            e,
-        )
-    })
-    .map_err(|e| format!("The audio interface could not be opened: {e}"))?;
+    // The interface: the driver chosen last time (the first-run flow), else the default;
+    // inputs too where there are any.
+    let saved_device = read_settings()["device"].as_str().map(str::to_string);
+    let mut engine = Some(engine);
+    let mut tries = Vec::new();
+    if saved_device.is_some() {
+        tries.extend([
+            (saved_device.as_deref(), true),
+            (saved_device.as_deref(), false),
+        ]);
+    }
+    tries.extend([(None, true), (None, false)]);
+    let mut opened = Err(String::new());
+    for (name, record) in tries {
+        // An engine that went into a failed attempt is gone with it: a fresh one.
+        let e = engine.take().unwrap_or_else(|| {
+            let (b, e) = Backend::new(config(4096));
+            *backend.lock().unwrap() = b;
+            e
+        });
+        opened = audio::Audio::start(name, audio::Options { buffer, record }, e);
+        if opened.is_ok() {
+            break;
+        }
+    }
+    let audio = opened.map_err(|e| format!("The audio interface could not be opened: {e}"))?;
     let audio = Arc::new(Mutex::new(audio));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -418,6 +437,10 @@ pub fn run() -> Result<(), String> {
     // A grid controller's pads play as notes here too, as the page's table says (surface.rs).
     if let Some(m) = midi_in.as_ref() {
         m.set_pads(backend.lock().unwrap().surface_pads());
+    }
+    // The inputs switched off last time (the first-run flow) stay off.
+    if let Some(m) = midi_in.as_mut() {
+        m.set_off(names_of(&read_settings()["midiOff"]));
     }
     let mut midi_ok = midi_in.as_mut().is_some_and(|m| m.refresh().is_ok());
     // MIDI clock in: to the page, which follows it (midiclock.js).
@@ -498,7 +521,13 @@ pub fn run() -> Result<(), String> {
     let webview = WebViewBuilder::new()
         .with_initialization_script(format!(
             "window.__RIPPLE_NATIVE__ = {};",
-            json!({ "buffer": buffer, "buffers": BUFFERS })
+            json!({
+                "buffer": buffer,
+                "buffers": BUFFERS,
+                // The ASIO drivers there are and the one open (the first-run flow picks).
+                "devices": audio::device_names().unwrap_or_default(),
+                "device": audio.lock().unwrap().device_name(),
+            })
         ))
         .with_custom_protocol("ripple".into(), move |_id, req: Request<Vec<u8>>| {
             let path = req.uri().path().to_string();
@@ -632,6 +661,15 @@ pub fn run() -> Result<(), String> {
             // Plug-in windows are made on the event loop, which owns the windows.
             if let Ok(v) = serde_json::from_str::<Value>(req.body()) {
                 if sync_ipc.lock().is_ok_and(|mut s| s.handle(&v)) {
+                    return;
+                }
+                if v["type"] == "audiodevice" {
+                    let name = v["name"].as_str().unwrap_or("").to_string();
+                    let _ = reply.send_event(UserEvent::Device(name));
+                    return;
+                }
+                if v["type"] == "midiinputs" {
+                    let _ = reply.send_event(UserEvent::MidiOff(names_of(&v["off"])));
                     return;
                 }
                 if v["type"] == "buffer" {
@@ -858,6 +896,23 @@ pub fn run() -> Result<(), String> {
                     }
                 }
             }
+            Event::UserEvent(UserEvent::Device(name)) => {
+                let result = audio.lock().unwrap().set_device(&name);
+                let now = audio.lock().unwrap().device_name();
+                if result.is_ok() {
+                    write_setting("device", json!(now));
+                }
+                let answer = json!({ "type": "audiodevice", "name": now, "error": result.err() });
+                let _ = webview
+                    .evaluate_script(&format!("window.__ripple && window.__ripple({answer})"));
+            }
+            Event::UserEvent(UserEvent::MidiOff(off)) => {
+                write_setting("midiOff", json!(off));
+                if let Some(m) = midi_in.as_mut() {
+                    m.set_off(off);
+                    midi_ok = m.refresh().is_ok();
+                }
+            }
             Event::UserEvent(UserEvent::Buffer(frames)) => {
                 let result = audio.lock().unwrap().set_buffer(frames);
                 let now = audio.lock().unwrap().options.buffer;
@@ -903,7 +958,7 @@ pub fn run() -> Result<(), String> {
                         midi_ok = m.refresh().is_ok();
                     }
                     status["midi"] = if midi_ok {
-                        json!({ "devices": m.count(), "mpe": m.mpe() })
+                        json!({ "devices": m.count(), "mpe": m.mpe(), "inputs": m.inputs(), "off": m.off() })
                     } else {
                         Value::Null
                     };

@@ -120,7 +120,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     return route.fulfill({ contentType: 'application/octet-stream', body: b });
   });
   await page.addInitScript(() => {
-    window.__RIPPLE_NATIVE__ = { buffer: 128, buffers: [32, 64, 128, 256, 512] };
+    window.__RIPPLE_NATIVE__ = { buffer: 128, buffers: [32, 64, 128, 256, 512], devices: ['Focusrite USB ASIO', 'ASIO4ALL v2'], device: 'Focusrite USB ASIO' };
     let buffer = 128;
     window.__sent = [];
     let position = 0;
@@ -134,6 +134,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         if (m.type === 'stop') playing = false;
         if (m.type === 'seek') position = m.frame;
         if (m.type === 'plugin') window.__crashed = []; // a plug-in loaded again runs again
+        if (m.type === 'midiinputs') window.__midiOff = m.off; // the first-run flow's MIDI inputs
         if (m.type === 'cpuwatch') window.__cpuWatch = m.lane; // the lane whose devices' loads come back
         // A seek, or a tempo change that moves the playhead: statuses from before are skipped.
         if (m.seq != null) window.__seq = m.seq;
@@ -145,6 +146,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           params: { type: 'params', track: m.track, slot: m.slot, list: [{ id: 1, name: 'Mix', value: 0.5, text: '50%' }] },
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
+          // Another ASIO driver (the first-run flow): one that won't open keeps the old one.
+          audiodevice: m.type === 'audiodevice' ? (m.name === 'ASIO4ALL v2' ? { type: 'audiodevice', name: m.name, error: null } : { type: 'audiodevice', name: 'Focusrite USB ASIO', error: 'no such driver' }) : null,
           buffer: m.type === 'buffer' ? { type: 'buffer', frames: (buffer = m.frames), error: null } : null,
           render: { type: 'render', frames: m.frames },
           // Edit in Pd: the app opens the patch from the song's Patches folder.
@@ -171,7 +174,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1, inputs: ['Keys', 'MIDIIN2 (Ableton Push 2)'], off: window.__midiOff || [] }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -920,6 +923,28 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 51, value: 1 });
     });
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'surfacepads' && m.pads.length === 0), null, { timeout: 5000 });
+
+    // The first-run flow's audio step in the desktop app (palette: Audio and MIDI setup): the
+    // ASIO drivers to pick from, a pick that opens, and the MIDI inputs switched on or off.
+    await page.evaluate(() => { window.__sent.length = 0; ripple.commands.run('audio-setup'); });
+    await page.waitForSelector('.fr-flow .fr-driver');
+    assert.deepEqual(await page.$$eval('.fr-flow .fr-driver option', (o) => o.map((x) => x.value)), ['Focusrite USB ASIO', 'ASIO4ALL v2']);
+    assert.equal(await page.inputValue('.fr-flow .fr-driver'), 'Focusrite USB ASIO', 'the driver open now');
+    await page.selectOption('.fr-flow .fr-driver', 'ASIO4ALL v2');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'audiodevice' && m.name === 'ASIO4ALL v2'));
+    await page.waitForSelector('.fr-flow .fr-note:has-text("ASIO4ALL v2 is open")');
+    assert.equal(await page.locator('.fr-flow .fr-output').count(), 0, 'no browser output picker in the app');
+    await page.waitForSelector('.fr-flow input[data-input="Keys"]');
+    assert.equal(await page.locator('.fr-flow input[data-input]').count(), 2, 'every MIDI input');
+    await page.uncheck('.fr-flow input[data-input="MIDIIN2 (Ableton Push 2)"]');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midiinputs' && m.off.join() === 'MIDIIN2 (Ableton Push 2)'));
+    await page.waitForFunction(() => !document.querySelector('.fr-flow input[data-input="MIDIIN2 (Ableton Push 2)"]').checked);
+    await page.click('.fr-flow .fr-next');
+    assert.equal(await page.locator('.fr-flow').count(), 0, 'Done closes it');
+    // The "+" menu on the desktop: nothing greyed.
+    await page.click('#devices .add-device-btn');
+    assert.equal(await page.locator('#devices .add-device-menu .desktop-only').count(), 0, 'the desktop app plays every device');
+    await page.click('#devices .add-device-btn');
 
     assert.deepEqual(errors, []);
     console.log('native: ok');

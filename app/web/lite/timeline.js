@@ -623,12 +623,6 @@ export class Timeline {
     }
     if (s.auto) this.drawAutomation(s);
     if (s.tempoLane) this.drawTempo(s);
-    if (!s.clips.length && !s.auto) {
-      g.fillStyle = '#5b6070';
-      g.font = '14px system-ui, sans-serif';
-      g.textAlign = 'center';
-      g.fillText('Open a Flowstate song (Ctrl+O), or drop audio files here', v.width / 2, RULER_H + 2.5 * TRACK_H);
-      g.textAlign = 'start';
-    }
+    // An empty arrangement's words are the page's (empty.js).
   }
 }
