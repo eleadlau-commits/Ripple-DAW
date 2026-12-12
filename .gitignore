@@ -4,3 +4,4 @@ app/web/ripple_wasm.wasm
 app/web/ripple_mp3.wasm
 /models/
 /dist/
+app/web/ripple_pd.wasm

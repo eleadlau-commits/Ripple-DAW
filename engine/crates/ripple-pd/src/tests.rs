@@ -243,3 +243,230 @@ fn the_pages_factory_patches_load_cleanly() {
     }
     assert!(found >= 6, "{found} patches");
 }
+
+/// Bug 3 (M22 referee): adding a patch past the pool's size used to silence every patch that
+/// played while new instances were made. Now the pool grows ahead and growing never stops a
+/// tick: eight patches play on a thread of their own, never allocating there and never
+/// silent, while this thread loads enough patches to make the pool grow several times.
+#[test]
+fn the_pool_grows_while_eight_patches_play_without_a_silent_tick() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let mut playing: Vec<Loaded> = (0..8).map(|_| Loaded::load_text(GAIN).unwrap()).collect();
+    let player = {
+        let (stop, started) = (stop.clone(), started.clone());
+        std::thread::spawn(move || {
+            let input = [0.5; 2 * BLOCK];
+            let mut out = [0.0; 2 * BLOCK];
+            let (mut ticks, mut silent) = (0usize, 0usize);
+            let before = allocations();
+            while !stop.load(Ordering::SeqCst) {
+                for p in playing.iter_mut() {
+                    p.tick(&input, &mut out);
+                    ticks += 1;
+                    if out.iter().any(|x| (x - 0.5).abs() > 1e-6) {
+                        silent += 1;
+                    }
+                }
+                started.store(true, Ordering::SeqCst);
+            }
+            (ticks, silent, allocations() - before, playing)
+        })
+    };
+    while !started.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    let made_before = pool_counts().1;
+    let more: Vec<Loaded> = (0..3 * GROW)
+        .map(|_| Loaded::load_text(GAIN).unwrap())
+        .collect();
+    assert!(pool_counts().1 >= made_before + 2 * GROW, "the pool grew");
+    assert!(pool_counts().0 >= 1, "and keeps some ahead");
+    stop.store(true, Ordering::SeqCst);
+    let (ticks, silent, allocated, playing) = player.join().unwrap();
+    assert!(ticks > 100, "{ticks} ticks");
+    assert_eq!(
+        silent, 0,
+        "{silent} of {ticks} ticks were not the patch's sound"
+    );
+    assert_eq!(allocated, 0, "Pd allocated on the playing thread");
+    drop(more);
+    drop(playing);
+}
+
+/// What a patch prints while it plays reaches its console, and a tick in which it makes Pd
+/// allocate (here `[pipe]`, which allocates a cell per message) is counted there; a patch that
+/// only computes sound counts none.
+#[test]
+fn the_console_hears_prints_and_counts_allocating_ticks() {
+    const CHATTY: &str = "#N canvas 0 50 450 300 12;\n\
+#X obj 30 30 loadbang;\n\
+#X obj 30 60 metro 5;\n\
+#X obj 30 90 pipe 0;\n\
+#X obj 30 120 print chatty;\n\
+#X connect 0 0 1 0;\n\
+#X connect 1 0 2 0;\n\
+#X connect 2 0 3 0;\n";
+    let mut p = Loaded::load_text(CHATTY).unwrap();
+    let mut q = Loaded::load_text(GAIN).unwrap();
+    let input = ramp();
+    let mut out = [0.0; 2 * BLOCK];
+    for _ in 0..20 {
+        p.tick(&input, &mut out);
+        q.tick(&input, &mut out);
+    }
+    assert!(p.console().allocating() > 0, "pipe allocates");
+    assert_eq!(q.console().allocating(), 0);
+    let all = console::reports();
+    let r = all.iter().find(|r| r.hash == p.hash()).expect("its report");
+    assert!(r.text.contains("chatty: 0\n"), "{:?}", r.text);
+    assert!(r.allocating > 0);
+    let g = all.iter().find(|r| r.hash == q.hash()).expect("the gain's");
+    assert_eq!(g.allocating, 0);
+    // Read once: the next report has only what came after.
+    p.tick(&input, &mut out);
+    let again = console::reports();
+    let r2 = again.iter().find(|r| r.hash == p.hash()).unwrap();
+    assert!(r2.text.len() < r.text.len(), "{:?}", r2.text);
+    assert!(console::reports_json().contains(&format!("\"{:016x}\"", p.hash())));
+}
+
+/// The bundled library (app/web/patches, index.json): its patches with their kinds.
+pub fn library() -> Vec<(String, String, String)> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../app/web/patches");
+    let index = std::fs::read_to_string(format!("{dir}/index.json")).expect("index.json");
+    let field = |entry: &str, key: &str| {
+        let at = entry.find(&format!("\"{key}\": \"")).unwrap() + key.len() + 5;
+        entry[at..at + entry[at..].find('"').unwrap()].to_string()
+    };
+    index
+        .split('{')
+        .skip(1)
+        .map(|e| {
+            let file = field(e, "file");
+            let text = std::fs::read_to_string(format!("{dir}/{file}")).expect("patch");
+            (file, field(e, "kind"), text)
+        })
+        .collect()
+}
+
+/// Each bundled patch loads without an error, declares a range for each of its parameters, and
+/// does what its kind does at its defaults: an effect changes the sound it is given, a MIDI
+/// effect sends notes for a note, an instrument sounds a note. None allocates while it plays.
+#[test]
+fn each_bundled_patch_loads_and_sounds() {
+    let lib = library();
+    assert!(lib.len() >= 12, "{} patches", lib.len());
+    for (file, kind, text) in &lib {
+        let mut p = Loaded::load_text(text).unwrap_or_else(|| panic!("{file} loads"));
+        assert_eq!(p.errors(), "", "{file}");
+        assert!(!p.params().is_empty(), "{file}");
+        let declared = patch::messages(text)
+            .iter()
+            .filter(|m| m.len() > 4 && m[1] == "text" && m[4] == "param")
+            .count();
+        assert_eq!(
+            declared,
+            p.params().len(),
+            "{file}: every parameter has a range"
+        );
+        let mut input = [0.0f32; 2 * BLOCK];
+        let mut out = [0.0f32; 2 * BLOCK];
+        let (mut notes, mut diff, mut loud) = (0, 0.0f32, 0.0f32);
+        let before = allocations();
+        for t in 0..400 {
+            for (i, x) in input.iter_mut().enumerate() {
+                let n = t * BLOCK + i % BLOCK;
+                *x = ((n % 109) as f32 / 54.5 - 1.0) * 0.3;
+            }
+            if t == 1 {
+                p.midi_in(Midi::Note {
+                    channel: 0,
+                    pitch: 57,
+                    velocity: 100,
+                });
+            }
+            if t == 300 {
+                p.midi_in(Midi::Note {
+                    channel: 0,
+                    pitch: 57,
+                    velocity: 0,
+                });
+            }
+            p.tick(&input, &mut out);
+            p.midi_out(|m| {
+                if matches!(m, Midi::Note { velocity, .. } if velocity > 0) {
+                    notes += 1
+                }
+            });
+            if t > 20 {
+                for (o, x) in out.iter().zip(&input) {
+                    diff = diff.max((o - x).abs());
+                    loud = loud.max(o.abs());
+                }
+            }
+            assert!(
+                out.iter().all(|x| x.is_finite() && x.abs() < 4.0),
+                "{file}: {out:?}"
+            );
+        }
+        let allocated = allocations() - before;
+        match kind.as_str() {
+            "pdEffect" => assert!(
+                diff > 0.01 && loud > 0.01,
+                "{file}: diff {diff} loud {loud}"
+            ),
+            "pdMidi" => assert!(notes > 0, "{file}: {notes} notes"),
+            _ => assert!(loud > 0.02, "{file}: loud {loud}"),
+        }
+        println!(
+            "{file}: {kind} notes {notes} diff {diff:.3} loud {loud:.3} allocations {allocated}"
+        );
+        assert_eq!(
+            p.console().allocating(),
+            0,
+            "{file} allocated while it played"
+        );
+    }
+}
+
+/// Ticks of each bundled patch in the shared fixture.
+pub const PROBE_TICKS: usize = 24;
+
+/// The desktop's Pd renders each bundled patch through [`probe`] as the fixture
+/// (app/web/lite/fixtures/pd-probe.f32) says, within 1e-6; the browser's Pd is held to the same
+/// fixture (app/web/lite/pd.test.mjs), so the two builds play a patch alike. `RIPPLE_BLESS=1`
+/// writes the fixture again (after a patch in the library changes).
+#[test]
+fn the_library_renders_as_the_shared_fixture() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../app/web/lite/fixtures/pd-probe.f32"
+    );
+    let mut all = Vec::new();
+    for (file, _, text) in library() {
+        let v = probe(&text, PROBE_TICKS).unwrap_or_else(|| panic!("{file}"));
+        assert_eq!(v.len(), PROBE_TICKS * 2 * BLOCK);
+        all.extend(v);
+    }
+    if std::env::var_os("RIPPLE_BLESS").is_some() {
+        let bytes: Vec<u8> = all.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let bytes = std::fs::read(path).expect("the fixture (RIPPLE_BLESS=1 writes it)");
+    let want: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(want.len(), all.len(), "the library changed: RIPPLE_BLESS=1");
+    let worst = want
+        .iter()
+        .zip(&all)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst <= 1e-6, "{worst}");
+    assert!(all.iter().any(|x| x.abs() > 0.01), "the fixture has sound");
+}

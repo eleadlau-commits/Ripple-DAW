@@ -341,6 +341,7 @@ mod tests {
                 keys: [None; crate::routing::SIDECHAINS],
                 lookahead: false,
                 cpu: None,
+                io: crate::external::Io::NONE,
             };
             for _ in 0..40 {
                 u.process(&mut l, &mut r, &ctx);

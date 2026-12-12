@@ -1,0 +1,92 @@
+[
+  {
+    "file": "Granular Delay.pd",
+    "kind": "pdEffect",
+    "name": "Granular Delay",
+    "about": "Two grains, half a grain apart, each under a Hann window, read the delayed input from a point that wanders and is held for the grain. Feedback into the delay."
+  },
+  {
+    "file": "Ping-Pong Delay.pd",
+    "kind": "pdEffect",
+    "name": "Ping-Pong Delay",
+    "about": "The input (summed to mono) echoes left, then right, then left: each echo crosses to the other side, quieter by the feedback."
+  },
+  {
+    "file": "Ring Modulator.pd",
+    "kind": "pdEffect",
+    "name": "Ring Modulator",
+    "about": "The input times a sine: sum and difference tones, bell-like at low mix, metallic at full."
+  },
+  {
+    "file": "Bit Crusher.pd",
+    "kind": "pdEffect",
+    "name": "Bit Crusher",
+    "about": "Holds every Nth sample (rate) and rounds it to a number of levels (bits): aliasing and grit."
+  },
+  {
+    "file": "Auto-Wah.pd",
+    "kind": "pdEffect",
+    "name": "Auto-Wah",
+    "about": "An envelope follower opens a resonant band pass: the louder the input, the higher it sweeps."
+  },
+  {
+    "file": "Chorus.pd",
+    "kind": "pdEffect",
+    "name": "Chorus",
+    "about": "Each side read from a short delay whose time a sine sways, the right a quarter cycle behind the left: width and shimmer."
+  },
+  {
+    "file": "Comb Resonator.pd",
+    "kind": "pdEffect",
+    "name": "Comb Resonator",
+    "about": "A tuned feedback comb on each side: the input rings at a note and its harmonics, darker as damping rises."
+  },
+  {
+    "file": "Chaos Filter.pd",
+    "kind": "pdEffect",
+    "name": "Chaos Filter",
+    "about": "A chaotic modulator: the logistic map (x = r x (1 - x)) steps at a rate and glides a resonant low pass between its values. Near r = 4 it never repeats; lower r settles into cycles."
+  },
+  {
+    "file": "Arpeggiator.pd",
+    "kind": "pdMidi",
+    "name": "Arpeggiator",
+    "about": "While a note is held, plays an arpeggio from it at a rate: the root, a third up, a fifth up, then the same an octave higher, over one to three octaves, ending on the top octave. Each step lets the last go (after the gate)."
+  },
+  {
+    "file": "Chord.pd",
+    "kind": "pdMidi",
+    "name": "Chord",
+    "about": "Each note plays with two more above it: a third (minor or major) and a fifth, or any intervals you set. Note offs follow the same intervals."
+  },
+  {
+    "file": "Humanize.pd",
+    "kind": "pdMidi",
+    "name": "Humanize",
+    "about": "Varies each note-on velocity by a random amount (the same sequence every time the song plays from its start) and passes note offs untouched."
+  },
+  {
+    "file": "LFO to CC.pd",
+    "kind": "pdMidi",
+    "name": "LFO to CC",
+    "about": "Notes pass through; a sine LFO sends a MIDI controller (CC 1, the mod wheel, by default) a hundred times a second, only when its value changes. Map any device parameter to that CC to modulate it."
+  },
+  {
+    "file": "Karplus-Strong String.pd",
+    "kind": "pdInstrument",
+    "name": "Karplus-Strong String",
+    "about": "A plucked string (Karplus and Strong, 1983): each note fills a delay one period long with a burst of noise, which a low pass in the loop damps as it circulates. One voice: the last note wins."
+  },
+  {
+    "file": "FM Bell.pd",
+    "kind": "pdInstrument",
+    "name": "FM Bell",
+    "about": "Two-operator FM (Chowning, 1973): a sine modulates a sine at a ratio of its pitch, the index falling with the amplitude, so each note strikes bright and fades pure. One voice: the last note wins."
+  },
+  {
+    "file": "Drone Pad.pd",
+    "kind": "pdInstrument",
+    "name": "Drone Pad",
+    "about": "Three detuned saws an octave apart through a slowly breathing low pass, swelling in and out with each note: a pad that holds while a key does."
+  }
+]

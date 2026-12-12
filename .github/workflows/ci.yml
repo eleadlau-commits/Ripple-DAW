@@ -92,8 +92,14 @@ jobs:
       - name: Lint the browser build (the target that ships)
         working-directory: engine
         run: cargo clippy -p ripple-wasm -p ripple-mp3 --target wasm32-unknown-unknown -- -D warnings
+      - name: WASI toolchain for libpd in the browser (scripts/build-pd-wasm.sh)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32 >/dev/null
       - name: Build the engine for the browser
-        run: scripts/build-web.sh
+        # The runner's default clang is newer than the wasm32 builtins Ubuntu packages (18).
+        env:
+          CC_WASM: clang-18
+          WASM_LD: wasm-ld-18
+        run: scripts/build-web.sh && test -f app/web/ripple_pd.wasm
       - name: Worklet test
         run: node app/web/worklet.test.mjs
       - name: Song format tests (core)
@@ -164,6 +170,46 @@ jobs:
           name: ripple-plugins-linux
           path: dist/plugins/
 
+  stems:
+    # Ripple Stems (docs/plugin.md): Demucs itself through ONNX Runtime on 10 s of a mix (the
+    # other jobs run the tiny stand-in model). The model (174 MB, checked against its SHA-256)
+    # and ONNX Runtime are cached between runs.
+    name: Stems (Demucs through ONNX Runtime)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engine
+    env:
+      RIPPLE_STEMS_FULL: '1'
+      RIPPLE_MODELS_DIR: ${{ github.workspace }}/.models
+      ORT_DYLIB_PATH: ${{ github.workspace }}/.ort/libonnxruntime.so
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+          key: stems
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .models
+            .ort
+          key: stems-htdemucs-v1-c897e0cb-ort-1.31.1
+      - name: ONNX Runtime
+        run: '[ -f "$ORT_DYLIB_PATH" ] || ../scripts/onnxruntime.sh "$(dirname "$ORT_DYLIB_PATH")"'
+      - name: Demucs on 10 s, the stand-in, ARA hosting and the offline pass (release)
+        run: |
+          set -o pipefail
+          cargo test --release -p ripple-plugin-stems -- --nocapture 2>&1 | tee stems.log
+      - name: Report
+        if: always()
+        run: |
+          echo '## Ripple Stems (CI machine)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "Demucs|sum against|energies|55 Hz|skipped" stems.log >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
   windows:
     name: Windows host (ASIO)
     runs-on: windows-latest
@@ -183,7 +229,7 @@ jobs:
       - name: VST3 host tests (hosts the test plug-in as a Windows DLL)
         run: cargo test -p ripple-vst3
       - name: Plug-in tests (Ripple's plug-ins as Windows DLLs, hosted)
-        run: cargo test -p ripple-plugin -p ripple-plugin-spectral
+        run: cargo test -p ripple-plugin -p ripple-plugin-spectral -p ripple-plugin-stems
       - name: Speed gate (release)
         run: cargo test --release -p ripple-engine --test benchmark -- --nocapture
       - name: Fetch the ASIO SDK
@@ -202,12 +248,21 @@ jobs:
           "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build ripple-host and the desktop app with ASIO
         run: cargo build --release -p ripple-host -p ripple-desktop --features ripple-host/asio,ripple-desktop/asio
+      - name: Ripple Stems' offline pass and ONNX Runtime beside the app (Separate to Stems)
+        shell: bash
+        run: |
+          cargo build --release -p ripple-plugin-stems --bin ripple-stems
+          ../scripts/onnxruntime.sh target/release
       - uses: actions/upload-artifact@v4
         with:
           name: ripple-host-windows
           path: |
             engine/target/release/ripple-host.exe
             engine/target/release/ripple-workspace.exe
+            engine/target/release/ripple-stems.exe
+            engine/target/release/onnxruntime.dll
+            engine/target/release/onnxruntime-LICENSE.txt
+            engine/target/release/onnxruntime-ThirdPartyNotices.txt
       - name: Build and bundle the plug-ins (release)
         working-directory: .
         shell: bash
@@ -238,6 +293,8 @@ jobs:
           # The desktop app: ripple-workspace.exe with the page beside it in web/.
           mkdir -p ripple-workspace-windows/web
           cp ripple-host-windows/ripple-workspace.exe ripple-workspace-windows/
+          # Separate to Stems runs in the app: ONNX Runtime beside it, and the offline pass.
+          cp ripple-host-windows/ripple-stems.exe ripple-host-windows/onnxruntime* ripple-workspace-windows/
           cp -r ripple-workspace-web/. ripple-workspace-windows/web/
           (cd ripple-workspace-windows && zip -qr ../ripple-workspace-windows.zip .)
           # Ripple's plug-ins for Windows: the .vst3 bundles and .clap files (docs/plugin.md).

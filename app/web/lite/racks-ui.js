@@ -8,6 +8,7 @@
 
 import * as L from '../../../core/lite.js';
 import { macroPanel } from './macros-ui.js';
+import { swapButtons } from './swap.js';
 
 // kit: devices.js's pieces (h, device, param, toggle, change, engine, song, ui, render, root,
 // addDeviceButton(t, into), instrumentCard(t, d, lane, into, ck), midiCards(t, devices, ck,
@@ -394,7 +395,12 @@ export function rackCards(kit) {
     mute.classList.add('text', 'rack-mute');
     const solo = toggle('S', c.solo, 'Solo this pad', () => set('Pad solo', { solo: !c.solo }));
     solo.classList.add('text', 'rack-solo');
-    head.append(name, mute, solo,
+    // The pad's sample swapped for similar ones (its name follows), as its Drum Sampler's ‹ › do.
+    const ds = L.chainInstrument(c);
+    if (ds?.kind === 'drumSampler' && ds.media) {
+      head.append(name, swapButtons({ key: `ds:${t.lane}:${ds.id}`, media: ds.media, name: ds.name }, (m) => change('Load pad', (w, rr) => L.setDrumPad(w, rr, t.lane, r.id, note, { media: m.media, name: m.name, start: 0, end: 1 }))));
+    } else head.append(name);
+    head.append(mute, solo,
       param('Vol', { get: () => L.toDb(Math.max(1e-4, c.volume)), set: (v) => live({ volume: L.fromDb(v) }), commit: (v) => set('Pad volume', { volume: L.fromDb(v) }), min: -70, max: 6, step: 0.1, reset: 0, show: (v) => (v <= -70 ? '-inf' : fmt.db(v)) }),
       param('Pan', { get: () => c.pan, set: (v) => live({ pan: v }), commit: (v) => set('Pad pan', { pan: v }), min: -1, max: 1, step: 0.01, reset: 0, show: panShow }),
       param('Choke', { get: () => c.choke, set: () => {}, commit: (v) => set('Choke group', { choke: Math.round(v) }), min: 0, max: 16, step: 0.08, reset: 0, show: (v) => (Math.round(v) ? `Group ${Math.round(v)}` : 'None') }),
@@ -464,6 +470,8 @@ export function rackCards(kit) {
     const label = h('span', 'smp-name', p.media ? p.name || 'Sample' : 'No sample');
     head.append(label);
     const load = (m) => commit('Load pad', { media: m.media, name: m.name, start: m.start ?? 0, end: m.end ?? 1 });
+    // Swap to similar (swap.js): ‹ › load the samples most like this one.
+    if (p.media) head.append(swapButtons({ key: `ds:${t.lane}:${d.id}`, media: p.media, name: p.name }, load));
     const moved = {};
     if (p.media) {
       head.append(kit.waveform(p.media, 150, 26, [{ key: 'start', value: p.start, color: '#e8eaf0' }, { key: 'end', value: p.end, color: '#e8eaf0' }], null,

@@ -10,6 +10,9 @@
 //! usable by clips.
 
 mod routing;
+// ---- Patch devices: Pure Data in a module of its own (pd.rs) ----
+mod pd;
+// ---- end of the Pd block ----
 
 use ripple_engine::devices::{
     Chain, Curve, Device, GateSettings, SaturatorSettings, UtilitySettings, DEVICES,
@@ -126,6 +129,8 @@ const ZONE_SETTINGS: usize = 9;
 const PAD_SETTINGS: usize = 12;
 
 mod sound4;
+// The CV set's and MIDI Monitor's board (M23).
+mod cv;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };

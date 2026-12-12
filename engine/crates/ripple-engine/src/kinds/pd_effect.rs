@@ -11,7 +11,9 @@
 //! thread there are only Pd's ticks of 64 frames and the parameters' new values, sent before
 //! the tick that hears them. Pd works in ticks of 64 frames, so the sound comes out 64 frames
 //! late whatever the block size ([`ripple_pd::Stream`]); that latency is reported for delay
-//! compensation. The browser's engine has no libpd: there the device passes its sound through.
+//! compensation. The browser's engine reaches libpd as a second module the page loads when a
+//! song first needs a patch (ripple-pd, app/web/lite/pd-bridge.js); until it is there (or if it
+//! isn't built) the device passes its sound through.
 
 use crate::chain::{KindInfo, Memory, Role, Unit};
 use crate::instrument::InstrumentInfo;
@@ -64,6 +66,11 @@ const TAIL_SECONDS: u64 = 4;
 /// Keeps a patch's text for the devices that name it (the desktop's `Msg::Pdpatch`); its number.
 pub fn register(text: &str) -> u64 {
     ripple_pd::register(text)
+}
+
+/// Every loaded patch's console as JSON, for the page (the desktop's `Msg::Pdconsole`).
+pub fn consoles_json() -> String {
+    ripple_pd::console::reports_json()
 }
 
 // ---- What the three patch devices share (pd_midi.rs, pd_instrument.rs) ----
@@ -178,6 +185,7 @@ mod tests {
             keys: [None; crate::chain::SIDECHAINS],
             lookahead: false,
             cpu: None,
+            io: crate::external::Io::NONE,
         };
         // Without its patch yet: through, 64 frames late.
         let (mut l, mut r) = (vec![0.5; 256], vec![0.5; 256]);
