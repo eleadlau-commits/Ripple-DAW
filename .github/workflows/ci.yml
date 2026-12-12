@@ -128,9 +128,12 @@ jobs:
           name: ripple-workspace-web
           path: |
             app/web/
+            CHANGELOG.md
             core/*.js
+            core/devices/
             core/package.json
             core/samples/
+            docs/manual/
 
   plugins:
     # Ripple's plug-ins (docs/plugin.md): built and bundled as .vst3 and .clap, and the .clap

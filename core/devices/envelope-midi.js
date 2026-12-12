@@ -61,6 +61,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'envelopeMidi',
+  about: 'An ADSR envelope that the notes start and release, used to move other controls. Map it to any parameter on the track, or send it as a CC. Velocity scales it by how hard a note is played, and Retrigger starts it again on every note. The notes pass through.',
   kind: {
     code: 45, name: 'Envelope MIDI', role: 'midi', modulator: true, settings: (x) => envelopeMidiOf(x),
     // EnvSettings::from_floats order.

@@ -93,6 +93,7 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on,
 
 export default registerDevice({
   key: 'eqThree',
+  about: 'A DJ-style EQ with three bands: low, mid and high. Each band goes from fully off (a kill) to +6 dB and has its own switch. The crossovers set where the bands meet, at 24 or 48 dB per octave.',
   kind: {
     code: 88, name: 'EQ Three', role: 'audio', settings: (x) => eqThreeOf(x),
     // EqThreeSettings::from_floats order; the slope goes as 0 (24 dB) or 1 (48 dB).

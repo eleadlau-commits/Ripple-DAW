@@ -64,6 +64,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'busComp',
+  about: 'A clean compressor for gluing a mix or a group together. Ratio is 2, 4 or 10, attack 0.1 to 30 ms, and release 0.1 to 1.2 s or Auto. A high pass keeps the low end from pumping it, and Dry/Wet blends in the uncompressed sound.',
   kind: {
     code: 126, name: 'Bus Compressor', role: 'audio', settings: (x) => busCompOf(x),
     // BusSettings::from_floats order; the ratio, attack and release go as their index.

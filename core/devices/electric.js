@@ -12,6 +12,7 @@ const NAMES = {
 
 export default registerInstrument({
   key: 'electric', name: 'Electric', code: 7, order: 5,
+  about: 'A modelled electric piano. A hammer strikes a tine beside a tone bar, and a pickup hears them, as in the real instrument. Stiffness and Force shape the hammer, the pickup’s symmetry and distance shape its tone, and the damper sets how notes stop.',
   of: (x) => S4.electricOf(x),
   floats: (s) => S4.electricFloats(s),
   device: {

@@ -48,6 +48,7 @@ for (let i = 0; i < CC_SLOTS; i += 1) LAYOUT.push(`cc${i}`, `value${i}`);
 
 export default registerDevice({
   key: 'ccControl',
+  about: 'Sends MIDI controller values to the instrument from knobs you can automate: Mod Wheel, Pitch Bend, Pressure, Expression, Sustain and eight controllers of your choosing. It sends a value only when it changes.',
   kind: {
     code: 40, name: 'CC Control', role: 'midi', settings: (x) => ccControlOf(x),
     // CcSettings::from_floats order: the five, then eight (controller, value).

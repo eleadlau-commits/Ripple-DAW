@@ -133,6 +133,7 @@ function card({ h, device, fxKit, scope, group, buttons, card: lay, param, on, m
 
 export default registerDevice({
   key: 'autoShift',
+  about: 'Pitch correction for voices and lead lines. It follows the pitch, finds the nearest note of a scale and moves the sound there, at once for the hard stepped effect or over a retune time. It can follow the notes held on another track instead of a scale, and Formant keeps the voice’s character when it moves.',
   kind: {
     code: 90, name: 'Auto Shift', role: 'audio', settings: (x) => autoShiftOf(x),
     // AutoShiftSettings::from_floats order; the scale goes as its index.

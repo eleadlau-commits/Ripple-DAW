@@ -48,7 +48,7 @@ function card(kit) {
     const gain = { min: -2, max: 2, step: 0.005, reset: 1, show: (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%` };
     const off = (r) => ({ min: -10, max: 10, step: 0.01, reset: r, show: volts });
     const chan = (label, f, word) => channelPick(kit, label, f, x[f], word, (v) => commit(`CV Utility ${label}`, f, v));
-    const slot = boardSlot(x.id);
+    const slot = boardSlot(x);
     const now = reading(kit, slot, (w) => `A ${volts(w[0])} · B ${volts(w[1])}`);
     const a = kit.group('A', chan('In', 'inA', 'In'), knob('Gain', 'gainA', gain), knob('Offset', 'offsetA', off(0)));
     const b = kit.group('B', chan('In', 'inB', 'In'), knob('Gain', 'gainB', gain), knob('Offset', 'offsetB', off(0)));
@@ -66,6 +66,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'cvUtility',
+  about: 'Takes two control voltages from interface inputs (or just their offsets), scales and offsets them, and combines them: mix, add, multiply, min, max or A minus B. It can slew and quantise the result to semitones. The result goes to interface outputs and can move mapped controls. Desktop app only.',
   kind: {
     code: 113, name: 'CV Utility', role: 'audio', modulator: true, settings: (x) => cvUtilityOf(x),
     // CvUtilitySettings::from_floats order; its board slot goes last.
@@ -75,7 +76,7 @@ export default registerDevice({
       kp('gainB', 'CV Utility gain B', -2, 2), kp('offsetB', 'CV Utility offset B', -10, 10, 'V'),
       kp('mix', 'CV Utility mix', 0, 1), kp('rise', 'CV Utility rise', 0, 5000, 'ms'), kp('fall', 'CV Utility fall', 0, 5000, 'ms'),
     ],
-    floats: (d, _ctx, v) => [...v, boardSlot(d.id)],
+    floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card,
   check: { card: 'cv-utility' },

@@ -80,6 +80,7 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on,
 
 export default registerDevice({
   key: 'transientShaper',
+  about: 'Makes attacks sharper or softer, and the sustain after them longer or shorter, whatever the level. A 2 ms lookahead lets it catch the very start of a hit. With a sidechain it listens to other tracks and shapes this one by their hits.',
   kind: {
     code: 92, name: 'Transient Shaper', role: 'audio', settings: (x) => transientOf(x),
     // TransientSettings::from_floats order.

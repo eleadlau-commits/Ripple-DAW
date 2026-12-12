@@ -131,6 +131,61 @@ impl Audio {
         }
     }
 
+    /// The driver open now, by name.
+    pub fn device_name(&self) -> String {
+        name_of(&self.device)
+    }
+
+    /// Moves the engine to the driver named like `name` (the first-run flow's choice). If it
+    /// can't be opened (with its inputs, else without), the old one is opened again and the
+    /// error returned.
+    pub fn set_device(&mut self, name: &str) -> Res<()> {
+        let host = host();
+        let next = pick_device(&host, Some(&name.to_lowercase()))?;
+        if name_of(&next) == self.device_name() {
+            return Ok(());
+        }
+        drop(self.streams.take()); // the engine comes back through back_rx
+        let back = |rx: &mpsc::Receiver<Engine>| {
+            rx.recv_timeout(Duration::from_secs(2))
+                .map_err(|_| "the driver kept the engine".to_string())
+        };
+        let mut engine = back(&self.back_rx)?;
+        let record = self.options.record;
+        let mut tries = if record {
+            vec![true, false]
+        } else {
+            vec![false]
+        };
+        let mut last = String::new();
+        for rec in tries.drain(..) {
+            let o = Options {
+                record: rec,
+                ..self.options
+            };
+            match open(&next, &o, engine, &self.shared, &self.back_tx) {
+                Ok(st) => {
+                    self.streams = Some(st);
+                    self.device = next;
+                    self.options = o;
+                    return Ok(());
+                }
+                Err(e) => {
+                    last = e;
+                    engine = back(&self.back_rx)?;
+                }
+            }
+        }
+        self.streams = Some(open(
+            &self.device,
+            &self.options,
+            engine,
+            &self.shared,
+            &self.back_tx,
+        )?);
+        Err(last)
+    }
+
     /// Stops the device; the engine is handed back.
     pub fn stop(mut self) -> Option<Engine> {
         drop(self.streams.take());
@@ -144,12 +199,15 @@ pub fn device_names() -> Res<Vec<String>> {
     Ok(host
         .output_devices()
         .map_err(|e| e.to_string())?
-        .map(|d| {
-            d.description()
-                .map(|x| x.name().to_string())
-                .unwrap_or_default()
-        })
+        .map(|d| name_of(&d))
         .collect())
+}
+
+/// A driver's name as the device list shows it.
+pub fn name_of(d: &cpal::Device) -> String {
+    d.description()
+        .map(|x| x.name().to_string())
+        .unwrap_or_default()
 }
 
 pub const NO_DRIVER: &str =
@@ -373,16 +431,24 @@ pub fn pick_device(host: &cpal::Host, name: Option<&str>) -> Res<cpal::Device> {
     if devices.is_empty() {
         return Err(NO_DRIVER.into());
     }
-    let name_of = |d: &cpal::Device| {
-        d.description()
-            .map(|x| x.name().to_string())
-            .unwrap_or_default()
-    };
     match name {
-        Some(want) => devices
-            .into_iter()
-            .find(|d| name_of(d).to_lowercase().contains(want))
-            .ok_or_else(|| format!("no driver named like \"{want}\"; the device list shows them")),
+        // The one named exactly (as the device list shows it), else the first named like it.
+        Some(want) => {
+            let exact = devices
+                .iter()
+                .position(|d| name_of(d).to_lowercase() == want);
+            let like = || {
+                devices
+                    .iter()
+                    .position(|d| name_of(d).to_lowercase().contains(want))
+            };
+            exact
+                .or_else(like)
+                .map(|i| devices[i].clone())
+                .ok_or_else(|| {
+                    format!("no driver named like \"{want}\"; the device list shows them")
+                })
+        }
         None => Ok(host
             .default_output_device()
             .unwrap_or_else(|| devices.into_iter().next().expect("not empty"))),

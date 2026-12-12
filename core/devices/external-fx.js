@@ -110,7 +110,8 @@ export function externalFxOf(x) {
   };
 }
 
-// The engine's numbers (ExternalFxSettings::from_floats), its key from its id.
+// The engine's numbers (ExternalFxSettings::from_floats), its key from its song-unique key (its
+// uid; ids are unique only within a track).
 export function externalFxFloats(s, id) {
   return [
     s.on ? 1 : 0, ...channelFloats(s.audioTo), ...channelFloats(s.audioFrom),
@@ -225,7 +226,7 @@ function card(kit) {
     const ext = engine?.status?.external;
     const outs = ext?.outs || engine?.status?.audio?.outputs || 2;
     const ins = ext?.ins || engine?.status?.audio?.inputs || 2;
-    const key = keyOf(x.id);
+    const key = keyOf(x.uid || x.id);
     const to = channelSelect(h, 'Audio To', x.audioTo, outs, (v) => commit('External Audio Effect: Audio To', 'audioTo', v),
       'The interface’s outputs that feed the hardware');
     to.dataset.route = 'audioTo';
@@ -262,6 +263,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'externalFx',
+  about: 'Sends the track’s sound out of your audio interface to a hardware effect and brings it back through the interface’s inputs. Set the gain each way, Dry/Wet and phase. Ping measures the round trip so delay compensation keeps the hardware in time. It works in the desktop app; in the browser the sound passes through.',
   kind: {
     code: 69, name: 'External Audio Effect', role: 'audio', settings: (x) => externalFxOf(x),
     // ExternalFxSettings::from_floats order (the choices, the ping and the key from `floats`).
@@ -271,7 +273,7 @@ export default registerDevice({
       kp('gainIn', 'External Audio Effect gain in', GAIN_MIN, GAIN_MAX, 'dB'),
       kp('mix', 'External Audio Effect dry/wet', 0, 1),
     ],
-    floats: (d) => externalFxFloats(externalFxOf(d), d.id),
+    floats: (d) => externalFxFloats(externalFxOf(d), d.uid || d.id),
   },
   card,
   // The browser passes the sound through (late by its latency, 0 here), so check-lite only

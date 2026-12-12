@@ -18,6 +18,7 @@ export const pdMidiOf = (x) => ({ on: x?.on !== false, ...patchSettingsOf(x, DEF
 
 export default registerDevice({
   key: 'pdMidi',
+  about: 'A Pure Data patch among the MIDI effects. Notes and controllers go into the patch, and what it sends out plays on to the instrument. Its param receivers become the device’s knobs. It plays in the browser and the desktop app.',
   kind: {
     code: 39, name: 'Patch MIDI Effect', role: 'midi', settings: (x) => pdMidiOf(x),
     layout: ['on', ...HASH_FIELDS, ...PARAM_FIELDS],

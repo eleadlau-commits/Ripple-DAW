@@ -133,6 +133,7 @@ export const COLLISION_PRESETS = [
 
 export default registerInstrument({
   key: 'collision', name: 'Collision', code: 11, order: 11,
+  about: 'A mallet and a noise source strike two modelled resonators: a string, beam, marimba bar, membrane, plate or pipe. The two can sound side by side, or the first can drive the second. Good for mallets, bells and metallic percussion.',
   of: (x) => collisionOf(x),
   floats: (s) => collisionFloats(s),
   deep: ['a', 'b'],

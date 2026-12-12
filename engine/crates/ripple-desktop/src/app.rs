@@ -1,12 +1,13 @@
 use ripple_native::export::{
-    list_project, project_path, render_export_stems, write_export, write_project, OfflineBuild,
-    Rendered,
+    list_project, project_path, render_export_stems, render_realtime, write_export, write_project,
+    OfflineBuild, Rendered,
 };
 use ripple_native::{audio, config, files as places, midi, sync, Backend, Msg};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tao::dpi::PhysicalSize;
@@ -152,6 +153,17 @@ fn pick_folder(owner: isize) -> Option<PathBuf> {
     }
 }
 
+/// A JSON list of names (MIDI inputs), skipping anything else.
+fn names_of(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The buffer size saved last time, if it is one we offer.
 fn saved_buffer() -> u32 {
     read_settings()["buffer"]
@@ -172,10 +184,15 @@ enum UserEvent {
     Resize(WindowId, i32, i32),
     /// The page asked for another buffer size.
     Buffer(u32),
+    /// The page asked for another ASIO driver, by name.
+    Device(String),
+    /// The page switched these MIDI inputs off (and every other on).
+    MidiOff(Vec<String>),
     /// The page asked to add a folder to the browser's Places (the folder picker).
     AddPlace,
-    /// An export finished rendering: its frames (left then right) wait at GET /render.
-    Rendered(usize),
+    /// An export finished rendering: its frames (left then right) wait at GET /render; or why
+    /// it didn't (a real-time render cancelled, or without an interface).
+    Rendered(Result<usize, String>),
     /// An export's song is being built: the next few of its messages (plug-ins load here).
     OfflineStep,
 }
@@ -347,28 +364,32 @@ pub fn run() -> Result<(), String> {
     let backend = Arc::new(Mutex::new(backend));
     let buffer = saved_buffer();
 
-    // The interface: inputs too where there are any.
-    let audio = audio::Audio::start(
-        None,
-        audio::Options {
-            buffer,
-            record: true,
-        },
-        engine,
-    )
-    .or_else(|_| {
-        let (b, e) = Backend::new(config(4096));
-        *backend.lock().unwrap() = b;
-        audio::Audio::start(
-            None,
-            audio::Options {
-                buffer,
-                record: false,
-            },
-            e,
-        )
-    })
-    .map_err(|e| format!("The audio interface could not be opened: {e}"))?;
+    // The interface: the driver chosen last time (the first-run flow), else the default;
+    // inputs too where there are any.
+    let saved_device = read_settings()["device"].as_str().map(str::to_string);
+    let mut engine = Some(engine);
+    let mut tries = Vec::new();
+    if saved_device.is_some() {
+        tries.extend([
+            (saved_device.as_deref(), true),
+            (saved_device.as_deref(), false),
+        ]);
+    }
+    tries.extend([(None, true), (None, false)]);
+    let mut opened = Err(String::new());
+    for (name, record) in tries {
+        // An engine that went into a failed attempt is gone with it: a fresh one.
+        let e = engine.take().unwrap_or_else(|| {
+            let (b, e) = Backend::new(config(4096));
+            *backend.lock().unwrap() = b;
+            e
+        });
+        opened = audio::Audio::start(name, audio::Options { buffer, record }, e);
+        if opened.is_ok() {
+            break;
+        }
+    }
+    let audio = opened.map_err(|e| format!("The audio interface could not be opened: {e}"))?;
     let audio = Arc::new(Mutex::new(audio));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -418,6 +439,10 @@ pub fn run() -> Result<(), String> {
     // A grid controller's pads play as notes here too, as the page's table says (surface.rs).
     if let Some(m) = midi_in.as_ref() {
         m.set_pads(backend.lock().unwrap().surface_pads());
+    }
+    // The inputs switched off last time (the first-run flow) stay off.
+    if let Some(m) = midi_in.as_mut() {
+        m.set_off(names_of(&read_settings()["midiOff"]));
     }
     let mut midi_ok = midi_in.as_mut().is_some_and(|m| m.refresh().is_ok());
     // MIDI clock in: to the page, which follows it (midiclock.js).
@@ -479,12 +504,17 @@ pub fn run() -> Result<(), String> {
     // keeps running while its plug-ins load), then the offline song (its plug-ins' control
     // halves stay on this thread until the render is done), and the render waiting for the
     // page's master passes and GET /render (see ripple_native::export).
-    type Build = std::rc::Rc<std::cell::RefCell<Option<(OfflineBuild, u64)>>>;
+    // (the song, its frames, whether it renders in real time through the interface)
+    type Build = std::rc::Rc<std::cell::RefCell<Option<(OfflineBuild, u64, bool)>>>;
     let building: Build = Default::default();
     let building_ipc = building.clone();
     let offline: std::rc::Rc<std::cell::RefCell<Option<Backend>>> = Default::default();
     let offline_ipc = offline.clone();
     let rendered: Arc<Mutex<Option<Rendered>>> = Default::default();
+    // Cancel for a real-time render (the page's "rendercancel").
+    let render_cancel: Arc<AtomicBool> = Default::default();
+    let cancel_ipc = render_cancel.clone();
+    let cancel_loop = render_cancel.clone();
     // An export's stems, rendered with it in one pass, each fetched once (GET /stem?i=k).
     let stems: Arc<Mutex<Vec<Option<Rendered>>>> = Default::default();
     let stems_proto = stems.clone();
@@ -498,7 +528,13 @@ pub fn run() -> Result<(), String> {
     let webview = WebViewBuilder::new()
         .with_initialization_script(format!(
             "window.__RIPPLE_NATIVE__ = {};",
-            json!({ "buffer": buffer, "buffers": BUFFERS })
+            json!({
+                "buffer": buffer,
+                "buffers": BUFFERS,
+                // The ASIO drivers there are and the one open (the first-run flow picks).
+                "devices": audio::device_names().unwrap_or_default(),
+                "device": audio.lock().unwrap().device_name(),
+            })
         ))
         .with_custom_protocol("ripple".into(), move |_id, req: Request<Vec<u8>>| {
             let path = req.uri().path().to_string();
@@ -634,6 +670,15 @@ pub fn run() -> Result<(), String> {
                 if sync_ipc.lock().is_ok_and(|mut s| s.handle(&v)) {
                     return;
                 }
+                if v["type"] == "audiodevice" {
+                    let name = v["name"].as_str().unwrap_or("").to_string();
+                    let _ = reply.send_event(UserEvent::Device(name));
+                    return;
+                }
+                if v["type"] == "midiinputs" {
+                    let _ = reply.send_event(UserEvent::MidiOff(names_of(&v["off"])));
+                    return;
+                }
                 if v["type"] == "buffer" {
                     let frames = v["frames"].as_u64().unwrap_or(0) as u32;
                     if BUFFERS.contains(&frames) {
@@ -686,6 +731,10 @@ pub fn run() -> Result<(), String> {
                     }
                     _ => {}
                 }
+                if v["type"] == "rendercancel" {
+                    cancel_ipc.store(true, Ordering::Relaxed);
+                    return;
+                }
                 if v["type"] == "render" {
                     // An export through this engine (with the plug-ins): built here, rendered
                     // on its own thread, then fetched from /render.
@@ -699,6 +748,9 @@ pub fn run() -> Result<(), String> {
                         })
                         .unwrap_or_default();
                     let start = v["start"].as_u64().unwrap_or(0);
+                    // A song with a device that hears the interface (External, CV In) plays
+                    // through it in real time (ripple_native::export::render_realtime).
+                    let realtime = v["realtime"].as_bool().unwrap_or(false);
                     let stem_lanes: Vec<usize> = v["stems"]
                         .as_array()
                         .map(|l| l.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect())
@@ -716,8 +768,10 @@ pub fn run() -> Result<(), String> {
                     let parts = b_ipc.lock().unwrap().offline_parts();
                     *rendered_ipc.lock().unwrap() = None;
                     stems_ipc.lock().unwrap().clear();
-                    *building_ipc.borrow_mut() =
-                        Some((OfflineBuild::new(parts, messages, start).with_stems(stem_lanes), frames));
+                    let build = OfflineBuild::new(parts, messages, start).with_stems(stem_lanes);
+                    let build = if realtime { build.realtime() } else { build };
+                    cancel_ipc.store(false, Ordering::Relaxed);
+                    *building_ipc.borrow_mut() = Some((build, frames, realtime));
                     let _ = reply.send_event(UserEvent::OfflineStep);
                     return;
                 }
@@ -858,6 +912,23 @@ pub fn run() -> Result<(), String> {
                     }
                 }
             }
+            Event::UserEvent(UserEvent::Device(name)) => {
+                let result = audio.lock().unwrap().set_device(&name);
+                let now = audio.lock().unwrap().device_name();
+                if result.is_ok() {
+                    write_setting("device", json!(now));
+                }
+                let answer = json!({ "type": "audiodevice", "name": now, "error": result.err() });
+                let _ = webview
+                    .evaluate_script(&format!("window.__ripple && window.__ripple({answer})"));
+            }
+            Event::UserEvent(UserEvent::MidiOff(off)) => {
+                write_setting("midiOff", json!(off));
+                if let Some(m) = midi_in.as_mut() {
+                    m.set_off(off);
+                    midi_ok = m.refresh().is_ok();
+                }
+            }
             Event::UserEvent(UserEvent::Buffer(frames)) => {
                 let result = audio.lock().unwrap().set_buffer(frames);
                 let now = audio.lock().unwrap().options.buffer;
@@ -903,7 +974,7 @@ pub fn run() -> Result<(), String> {
                         midi_ok = m.refresh().is_ok();
                     }
                     status["midi"] = if midi_ok {
-                        json!({ "devices": m.count(), "mpe": m.mpe() })
+                        json!({ "devices": m.count(), "mpe": m.mpe(), "inputs": m.inputs(), "off": m.off() })
                     } else {
                         Value::Null
                     };
@@ -954,31 +1025,47 @@ pub fn run() -> Result<(), String> {
                 // A few milliseconds of the export's song a turn; status and the page's other
                 // messages go on in between.
                 let done = match building.borrow_mut().as_mut() {
-                    Some((b, _)) => b.step(Duration::from_millis(8)),
+                    Some((b, ..)) => b.step(Duration::from_millis(8)),
                     None => return,
                 };
                 if !done {
                     let _ = steps.send_event(UserEvent::OfflineStep);
                     return;
                 }
-                let Some((build, frames)) = building.borrow_mut().take() else {
+                let Some((build, frames, realtime)) = building.borrow_mut().take() else {
                     return;
                 };
                 let (song, mut engine) = build.finish();
                 *offline.borrow_mut() = Some(song);
-                let (proxy, out, stem_out) =
-                    (steps.clone(), rendered_loop.clone(), stems_loop.clone());
+                let (proxy, out, stem_out, cancel) = (
+                    steps.clone(),
+                    rendered_loop.clone(),
+                    stems_loop.clone(),
+                    cancel_loop.clone(),
+                );
                 std::thread::spawn(move || {
-                    let (r, s) = render_export_stems(&mut engine, frames, |p| {
+                    let progress = |p: f32| {
                         let _ = proxy.send_event(UserEvent::Reply(
                             json!({ "type": "renderprogress", "p": p }),
                         ));
+                    };
+                    let done = if realtime {
+                        // Played by the audio callback, beside the live song; the engine is
+                        // freed on this thread before the event below.
+                        render_realtime(engine, frames, progress, &cancel)
+                            .map_err(|e| e.message().to_string())
+                    } else {
+                        let r = render_export_stems(&mut engine, frames, progress);
+                        drop(engine); // its plug-ins' audio halves, before their control halves
+                        Ok(r)
+                    };
+                    let done = done.map(|(r, s)| {
+                        let n = r.frames();
+                        *out.lock().unwrap() = Some(r);
+                        *stem_out.lock().unwrap() = s.into_iter().map(Some).collect();
+                        n
                     });
-                    let n = r.frames();
-                    *out.lock().unwrap() = Some(r);
-                    *stem_out.lock().unwrap() = s.into_iter().map(Some).collect();
-                    drop(engine); // its plug-ins' audio halves, before their control halves
-                    let _ = proxy.send_event(UserEvent::Rendered(n));
+                    let _ = proxy.send_event(UserEvent::Rendered(done));
                 });
             }
             Event::UserEvent(UserEvent::AddPlace) => {
@@ -992,9 +1079,12 @@ pub fn run() -> Result<(), String> {
                 let _ =
                     webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
             }
-            Event::UserEvent(UserEvent::Rendered(frames)) => {
+            Event::UserEvent(UserEvent::Rendered(done)) => {
                 offline.borrow_mut().take(); // the export's plug-ins, now their audio is gone
-                let v = json!({ "type": "render", "frames": frames });
+                let v = match done {
+                    Ok(frames) => json!({ "type": "render", "frames": frames }),
+                    Err(e) => json!({ "type": "render", "error": e }),
+                };
                 let _ =
                     webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
             }
