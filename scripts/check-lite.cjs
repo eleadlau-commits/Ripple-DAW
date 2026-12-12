@@ -2755,6 +2755,45 @@ const shot = process.argv[3];
         await ripple.song.change('Tidy', (w, r) => { L.removeDevice(w, r, 5, 'midiShaper'); L.removeDevice(w, r, 5, 'channelEq'); });
       });
       await m.waitForFunction(() => !ripple.song.tracks()[5].devices.some((d) => d.kind === 'midiShaper' || d.kind === 'channelEq'));
+      // Effects round six's MIDI devices (M22): each from "+" with its card, before the
+      // instrument, then gone again; MPE Control, a modulator, maps to a device on the track.
+      for (const key of ['ccControl', 'midiPitch', 'noteEcho', 'mpeControl', 'expressionControl', 'envelopeMidi']) {
+        const mark = await m.evaluate(() => ripple.song.undos.length);
+        await m.click('#devices .add-device-btn');
+        await m.click(`#devices [data-add-midi="${key}"]`);
+        await m.waitForSelector(`#devices .device[data-midifx="${key}"]`, { timeout: 3000 });
+        assert.ok(await m.evaluate((k) => { const d = [...document.querySelectorAll('#devices .device')]; return d.findIndex((x) => x.dataset.midifx === k) < d.findIndex((x) => x.classList.contains('synth')); }, key), `${key} sits before the synth`);
+        if (key === 'mpeControl') {
+          await m.evaluate(async () => {
+            const L = await import('/core/lite.js');
+            await ripple.song.change('Utility', (w, r) => L.insertDevice(w, r, 5, 'utility'));
+          });
+          await m.click('#devices .device[data-midifx="mpeControl"] [data-map-add]');
+          await m.waitForFunction(() => ripple.song.tracks()[5].devices.find((d) => d.kind === 'mpeControl')?.maps.length === 1, null, { timeout: 3000 });
+        }
+        await m.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+        await m.waitForFunction((k) => !ripple.song.tracks()[5].devices.some((d) => d.kind === k || d.kind === 'utility'), key);
+      }
+      // Auto Shift's MIDI sidechain (M22): on an audio track with MIDI on, its card offers the
+      // synth track as "Notes from", and picking it sets the track's MIDI From.
+      {
+        const mark = await m.evaluate(() => ripple.song.undos.length);
+        const lane = await m.evaluate(async () => {
+          const L = await import('/core/lite.js');
+          const t = ripple.song.tracks().find((x) => !x.instrument && !x.group && x.lane !== 5);
+          await ripple.song.change('Auto Shift', (w, r) => L.insertDevice(w, r, t.lane, 'autoShift', { settings: { midi: true } }));
+          ripple.ui.master = false; ripple.ui.ret = null; ripple.ui.lane = t.lane; ripple.ui.sel = new Set(); ripple.song.emit();
+          return t.lane;
+        });
+        await m.waitForSelector('#devices .device.auto-shift [data-midi-from] select', { timeout: 3000 });
+        const pick = await m.evaluate(() => [...document.querySelectorAll('#devices .device.auto-shift [data-midi-from] option')].findIndex((o) => o.textContent.startsWith('6 ')));
+        assert.ok(pick > 0, 'the synth track is offered');
+        await m.selectOption('#devices .device.auto-shift [data-midi-from] select', String(pick));
+        await m.waitForFunction((l) => ripple.song.tracks()[l].midiFrom === 5, lane, { timeout: 3000 });
+        await m.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+        await m.waitForFunction((l) => !ripple.song.tracks()[l].devices.some((d) => d.kind === 'autoShift') && ripple.song.tracks()[l].midiFrom == null, lane);
+        await m.evaluate(() => { ripple.ui.lane = 5; ripple.song.emit(); });
+      }
 
       // A groove moves the off-beats as the clip plays (what goes to the engine), and Commit
       // writes it into the notes.

@@ -1,12 +1,16 @@
 // Auto Shift (engine src/kinds/auto_shift.rs, code 90): pitch correction. It follows the pitch
 // of a voice or a lead line (YIN), finds the nearest note of a scale and moves the sound there,
 // at once (the hard, stepped effect) or over a retune time; Amount sets how much, Transpose and
-// Fine move the result, Vibrato adds its own. Shifting is Shifter's pitch engine. Its kind,
-// card and factory presets (docs/devices.md), registered by one line in index.js.
+// Fine move the result, Vibrato adds its own. Shifting is Shifter's pitch engine. MIDI (M22)
+// aims it at the notes held on another track (the track's MIDI From) instead of the scale;
+// Formant moves the voice's resonances and Keep holds them where they were as the pitch
+// moves (linear prediction). Its kind, card and factory presets (docs/devices.md), registered
+// by one line in index.js.
 //
 // Sources (published; no code copied): A. de Cheveigné and H. Kawahara, "YIN, a fundamental
 // frequency estimator for speech and music", JASA 111(4), 2002; Verhelst and Roelands, WSOLA,
-// ICASSP 1993. See THIRD_PARTY.md.
+// ICASSP 1993; Makhoul, "Linear prediction: a tutorial review", Proc. IEEE 63(4), 1975 (the
+// formants). See THIRD_PARTY.md.
 
 import { registerDevice, kp, num, clamp, pick } from './registry.js';
 
@@ -42,6 +46,9 @@ export function autoShiftOf(x) {
     low,
     high: clamp(num(x?.high, 1000), low * 1.5, 1500),
     mix: clamp(num(x?.mix, 1), 0, 1),
+    midi: !!x?.midi,
+    formant: clamp(num(x?.formant, 0), -12, 12),
+    keep: !!x?.keep,
   };
 }
 
@@ -68,8 +75,8 @@ const pct = (v) => `${Math.round(v * 100)}%`;
 const ms = (v) => (v <= 0 ? 'Instant' : `${Math.round(v)} ms`);
 const hz = (f) => `${Math.round(f)} Hz`;
 
-function card({ h, device, fxKit, scope, group, card: lay, param, on }) {
-  return (x, live, commit) => {
+function card({ h, device, fxKit, scope, group, buttons, card: lay, param, on, midiFromSelect }) {
+  return (x, live, commit, t) => {
     const d = device('Auto Shift', 'auto-shift', x.on, () => commit('Auto Shift on/off', 'on', !x.on));
     const pic = scope('auto-shift-keys', 168, 40);
     pic.title = 'The notes it corrects to (lit), the root marked';
@@ -87,7 +94,7 @@ function card({ h, device, fxKit, scope, group, card: lay, param, on }) {
         if (k === s.root) { g.fillStyle = '#e8eaf0'; g.fillRect(k * w + w / 2 - 2 * r, H - 8 * r, 4 * r, 4 * r); }
       }
     };
-    const { num: knob } = fxKit(x, live, commit, 'Auto Shift', draw);
+    const { num: knob, flag } = fxKit(x, live, commit, 'Auto Shift', draw);
     const scaleBox = h('label', 'param');
     scaleBox.append(h('small', null, 'Scale'));
     const sel = h('select');
@@ -112,7 +119,13 @@ function card({ h, device, fxKit, scope, group, card: lay, param, on }) {
       knob('High', 'high', { min: 75, max: 1500, step: 0.02, reset: 1000, show: hz, log: true }),
       knob('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 1, show: pct }),
     );
-    lay(d, pic, tune, pitch);
+    const voice = group('Voice',
+      knob('Formant', 'formant', { min: -12, max: 12, step: 0.05, reset: 0, show: (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} st` }),
+      buttons(flag('Keep', 'keep', 'Keep the voice’s formants where they were as the pitch moves (no chipmunk)'),
+        flag('MIDI', 'midi', 'Follow the notes held on another track (pick it in Notes from) instead of the scale')),
+      x.midi ? midiFromSelect?.(t) : null,
+    );
+    lay(d, pic, tune, pitch, voice);
     draw(x);
     return d;
   };
@@ -123,10 +136,10 @@ export default registerDevice({
   kind: {
     code: 90, name: 'Auto Shift', role: 'audio', settings: (x) => autoShiftOf(x),
     // AutoShiftSettings::from_floats order; the scale goes as its index.
-    layout: ['on', 'root', ['scale', AUTO_SHIFT_SCALES], 'retune', 'amount', 'semis', 'cents', 'vibrato', 'vibratoRate', 'low', 'high', 'mix'],
+    layout: ['on', 'root', ['scale', AUTO_SHIFT_SCALES], 'retune', 'amount', 'semis', 'cents', 'vibrato', 'vibratoRate', 'low', 'high', 'mix', 'midi', 'formant', 'keep'],
     params: [
       kp('amount', 'Auto Shift amount', 0, 1), kp('retune', 'Auto Shift retune', 0, 500, 'ms'), kp('semis', 'Auto Shift transpose', -12, 12, 'st'),
-      kp('vibrato', 'Auto Shift vibrato', 0, 1, 'st'), kp('mix', 'Auto Shift dry/wet', 0, 1),
+      kp('vibrato', 'Auto Shift vibrato', 0, 1, 'st'), kp('mix', 'Auto Shift dry/wet', 0, 1), kp('formant', 'Auto Shift formant', -12, 12, 'st'),
     ],
   },
   card,
@@ -137,5 +150,7 @@ export default registerDevice({
     ['Minor Robot', { retune: 0, scale: 'minorPentatonic', root: 9 }],
     ['Octave Down Voice', { semis: -12, amount: 0.5 }],
     ['Wide Vibrato', { retune: 40, vibrato: 0.5, vibratoRate: 5 }],
+    ['Natural Octave Down', { semis: -12, keep: true }],
+    ['Played Harmony', { midi: true, retune: 0 }],
   ],
 });

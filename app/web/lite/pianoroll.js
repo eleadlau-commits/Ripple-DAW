@@ -1017,6 +1017,8 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
     ['velshape-rise', 'Velocity Shaper: crescendo'], ['velshape-fall', 'Velocity Shaper: diminuendo'], ['velshape-arch', 'Velocity Shaper: swell'],
     ['chop-2', 'Chop in 2'], ['chop-4', 'Chop in 4'], ['chop-gate', 'Chop in 4, every other'],
     ['glissando', 'Glissando (each note bends into the next)'],
+    ['lfo-velocity', 'LFO: velocities in waves'], ['lfo-pitch', 'LFO: pitches in waves (in the scale)'], ['lfo-length', 'LFO: lengths in waves'], ['lfo-chance', 'LFO: chance in waves'],
+    ['ornament-grace', 'Ornament: grace notes'], ['ornament-mordent', 'Ornament: mordent'], ['ornament-turn', 'Ornament: turn'], ['ornament-trill', 'Ornament: trill'],
   ]);
   const group = (...xs) => { const s = el('span', 'roll-group'); s.append(...xs); return s; };
   // Groove (Live's groove pool): one per clip, applied as it plays; Commit writes it into the notes.
@@ -1280,6 +1282,16 @@ export function createPianoRoll({ root, song, change, ui, onClose }) {
   add('chop-4', 'Chop each note in four', [], () => edit('Chop', (n, s) => G.chop(n, s, { parts: 4 })));
   add('chop-gate', 'Chop each note in four, keeping every other piece', [], () => edit('Chop', (n, s) => G.chop(n, s, { parts: 4, pattern: 'x-' })));
   add('glissando', 'Glissando: each note bends into the next one\'s pitch (its own pitch bend)', [], () => edit('Glissando', (n, s) => G.glissando(n, s, { start: 0.5 })));
+  // LFO and Ornament (M22): one cycle a bar, and decorations a grid step (at most 1/16) long.
+  add('lfo-velocity', 'LFO: the velocities rise and fall in a wave, one cycle a bar', [], () => edit('LFO', (n, s) => G.lfo(n, s, { target: 'velocity', rate: 0.25, lo: 40, hi: 127 })));
+  add('lfo-pitch', 'LFO: the pitches rise and fall an octave in a wave, in the scale', [], () => edit('LFO', (n, s) => G.lfo(n, s, { target: 'pitch', rate: 0.25, depth: 12, scale: genScale() })));
+  add('lfo-length', 'LFO: the lengths grow and shrink in a wave', [], () => edit('LFO', (n, s) => G.lfo(n, s, { target: 'length', wave: 'triangle', rate: 0.25, lo: 0.25, hi: 1 })));
+  add('lfo-chance', 'LFO: each note\'s chance rises and falls in a wave', [], () => edit('LFO', (n, s) => G.lfo(n, s, { target: 'chance', rate: 0.25, lo: 0.3, hi: 1 })));
+  const orn = () => Math.min(st.grid, 1 / 16) / 2;
+  add('ornament-grace', 'Ornament: a grace note a semitone below each note', [], () => edit('Ornament', (n, s) => G.ornament(n, s, { type: 'grace', gap: orn() })));
+  add('ornament-mordent', 'Ornament: a mordent (the note, a step up, the note) at each start', [], () => edit('Ornament', (n, s) => G.ornament(n, s, { type: 'mordent', gap: orn(), interval: 2 })));
+  add('ornament-turn', 'Ornament: a turn (above, the note, below) at each start', [], () => edit('Ornament', (n, s) => G.ornament(n, s, { type: 'turn', gap: orn(), interval: 2 })));
+  add('ornament-trill', 'Ornament: a trill with the step above for each note\'s length', [], () => edit('Ornament', (n, s) => G.ornament(n, s, { type: 'trill', gap: orn(), interval: 2 })));
   add('strum', 'Strum chords upward', [], () => edit('Strum', (n, s) => G.strum(n, s, Math.min(st.grid, 1 / 32))));
   add('strum-down', 'Strum chords downward', [], () => edit('Strum', (n, s) => G.strum(n, s, -Math.min(st.grid, 1 / 32))));
   add('flam', 'Flam: a softer grace note before each note', [], () => edit('Flam', (n, s) => G.flam(n, s, { gap: 1 / 32 })));
