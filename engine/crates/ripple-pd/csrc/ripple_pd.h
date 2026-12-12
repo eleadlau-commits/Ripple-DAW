@@ -38,6 +38,9 @@ void *rpd_symbol(rpd_instance *x, const char *name);
 /* What the patch printed while it loaded (errors), NUL-terminated. */
 const char *rpd_log(rpd_instance *x);
 void rpd_clear_log(rpd_instance *x);
+/* Moves up to `max` bytes of what the patch printed into `buf` (not NUL-terminated): how many.
+ * Audio side too (no allocation): what a patch prints while it plays goes to its console. */
+size_t rpd_log_take(rpd_instance *x, char *buf, size_t max);
 
 /* Audio side. `in` and `out` are two planar channels of RPD_BLOCK frames each. */
 void rpd_tick(rpd_instance *x, const float *in, float *out);
@@ -50,5 +53,11 @@ void rpd_midi_in(rpd_instance *x, int kind, int channel, int a, int b);
 int rpd_midi_out(rpd_instance *x, rpd_event *out, int max);
 /* Pd's allocator calls made on this thread so far (getbytes, resizebytes, freebytes). */
 size_t rpd_allocations(void);
+/* Control side, while the pool grows: on (1), the blocks this thread's Pd lets go of (freed or
+ * moved by a resize) are kept instead of freed, since an instance ticking on another thread may
+ * still read them (a class's table of methods, the list of instances); off (0) stops keeping
+ * them. rpd_free_deferred() frees those kept, once no tick that could read them runs. */
+void rpd_defer_frees(int on);
+void rpd_free_deferred(void);
 
 #endif

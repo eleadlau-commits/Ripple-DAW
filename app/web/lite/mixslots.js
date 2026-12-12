@@ -1,8 +1,8 @@
 // Device slots in the mixer (Live 13's): under each strip's name, the devices of its chain, one
 // row each, as in the device view's order. Click one to show it in the devices panel; drag one
 // up or down to move it in the chain (one undo step); a plug-in opens its window; right-click or
-// Alt-click opens the browser on it (browser.js openContextual, where there is one; else the
-// browser's hot-swap for it).
+// Alt-click opens the browser on it (Contextual Browsing: browser.js contextual). An empty
+// strip's "No devices" slot opens the browser into the empty chain the same way, or on a click.
 //
 // The rules are pure (slotEntries, slotMove) and tested (mixslots.test.mjs).
 
@@ -44,6 +44,14 @@ function h(tag, cls, text) {
   return e;
 }
 
+// What Contextual Browsing opens on (contextual.js has the shape): the slot's device in its
+// place (the track's own instrument as the instrument), or, with no entry, the empty chain.
+export function slotTarget(owner, lane, e) {
+  if (!e) return { lane, id: null, index: 0, side: 'audio', name: 'Empty slot' };
+  const inst = L.topInstrument(owner?.devices)?.id === e.id;
+  return { lane, id: inst ? null : e.id, kind: e.kind, inst, name: e.name };
+}
+
 // The slots of the chain on `lane` (a track, RETURN_LANE + r or MASTER_LANE), as an element.
 // owner: the track, return or master as core/lite.js gives it. actions: { showDevice(lane, id),
 // openContextual(target) }.
@@ -53,7 +61,10 @@ export function deviceSlots({ owner, lane, change, engine, song, actions = {} })
   box.dataset.lane = lane;
   if (!entries.length) {
     const none = h('div', 'mix-slot empty', 'No devices');
-    none.title = 'Drop a device here from the browser, or add one in the devices panel';
+    none.title = 'Drop a device here from the browser, or add one in the devices panel; click, right-click or Alt-click to browse for one';
+    const browse = (ev) => { ev.preventDefault(); ev.stopPropagation(); actions.openContextual?.(slotTarget(owner, lane, null)); };
+    none.oncontextmenu = browse;
+    none.onpointerdown = (ev) => { if (ev.button === 0) browse(ev); };
     box.append(none);
     return box;
   }
@@ -65,7 +76,7 @@ export function deviceSlots({ owner, lane, change, engine, song, actions = {} })
     return row;
   });
   box.append(...rows);
-  const contextual = (e) => actions.openContextual?.({ type: 'device', lane, id: e.id, kind: e.kind });
+  const contextual = (e) => actions.openContextual?.(slotTarget(owner, lane, e));
   rows.forEach((row, i) => {
     const e = entries[i];
     row.oncontextmenu = (ev) => { ev.preventDefault(); ev.stopPropagation(); contextual(e); };
