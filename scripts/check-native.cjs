@@ -171,7 +171,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -894,6 +894,32 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       assert.equal(await page.evaluate(() => ripple.song.clips().length), clips);
     }
+
+    // The controller surface in the desktop app: Push 2's User port output appears in the
+    // status, it is put in User mode, its pads and buttons are taken (not played as themselves),
+    // and in Note mode the page hands the app the pads' notes (surfacepads), so the app plays a
+    // pad itself: the page then only lights it and doesn't play it again.
+    await page.evaluate(() => { window.__sent.length = 0; window.__midiOuts = ['Synth', 'MIDIOUT2 (Ableton Push 2)']; });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midiout' && m.device === 'MIDIOUT2 (Ableton Push 2)' && m.data.join() === '240,0,33,29,1,1,10,1,247'), null, { timeout: 5000 });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midimapped' && m.maps?.some((x) => x.device === 'MIDIIN2 (Ableton Push 2)' && x.type === 'note' && x.number === 36)), null, { timeout: 5000 });
+    await page.evaluate(() => {
+      window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 50, value: 1 });
+      window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 50, value: 0 });
+    });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'surfacepads' && m.device === 'MIDIOUT2 (Ableton Push 2)' && m.pads.length === 64 && m.pads.some((x) => x[0] === 36 && x[1] === 48)), null, { timeout: 5000 });
+    await page.evaluate(() => {
+      window.__sent.length = 0;
+      window.__ripple({ type: 'midiin', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, pitch: 36, velocity: 100, t: 0 });
+      window.__ripple({ type: 'midiin', device: 'MIDIIN2 (Ableton Push 2) (pads)', channel: 0, pitch: 48, velocity: 100, t: 0 });
+    });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midiout' && m.device === 'MIDIOUT2 (Ableton Push 2)' && m.data[0] === 0x90 && m.data[1] === 36), null, { timeout: 5000 });
+    assert.ok(await page.evaluate(() => !window.__sent.some((m) => m.type === 'note')), 'the app played the pad: the page doesn\'t');
+    await page.evaluate(() => {
+      window.__ripple({ type: 'midiin', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, pitch: 36, velocity: 0, t: 0.1 });
+      window.__ripple({ type: 'midiin', device: 'MIDIIN2 (Ableton Push 2) (pads)', channel: 0, pitch: 48, velocity: 0, t: 0.1 });
+      window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 51, value: 1 });
+    });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'surfacepads' && m.pads.length === 0), null, { timeout: 5000 });
 
     assert.deepEqual(errors, []);
     console.log('native: ok');

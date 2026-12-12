@@ -120,6 +120,21 @@ published by Focusrite/Novation. Only the facts they document were used.
 The factory controller layouts of the knob controllers in `app/web/lite/surfaces/encoders.js`
 (DJ TechTools MIDI Fighter Twister, Behringer X-Touch Mini, Novation Launch Control XL, Arturia
 BeatStep) are from their makers' public user documentation.
+
+## Push-class controller surface (`app/web/lite/surface*.js`, `ripple-native/src/surface.rs`)
+
+Push 2's User-mode MIDI: its port names, the Set MIDI Mode SysEx (F0 00 21 1D 01 01 0A mode F7),
+the pad, button, scene and encoder numbers (its MIDI mapping chart), the encoders' two's
+complement relative values and touch notes, the LED colour indices and animation channels, and
+the Set LED Color Palette Entry (03h) and Reapply Color Palette (05h) SysEx with the documented
+default palette entries, from Ableton's "Ableton Push 2 MIDI and Display Interface Manual"
+(github.com/Ableton/push-interface, published by Ableton for developers). Push 3's port names
+from Ableton's public "Push 3 MIDI FAQ". Nothing was taken from Live's control surface scripts.
+
+The Launchpad Pro MK3 and the other MK3s' RGB LED SysEx (03h, lighting type 03h) from
+`LPP3_prog_ref_guide_200415.pdf`; the first Launchpad Pro's layout select (2Ch, 03h Programmer)
+and RGB LED SysEx (0Bh) from Novation's "Launchpad Pro Programmers Reference Guide 1.01". Public
+documentation published by Focusrite/Novation; only the facts they document were used.
 ## Round three devices (`engine/crates/ripple-engine/src/autopan.rs`, `beatrepeat.rs`, `graindelay.rs`, `amp.rs`, `corpus.rs`, `spectral.rs`, `fx3.rs`; their pictures in `app/web/lite/fx3curves.js`)
 
 All written for Ripple from the published descriptions below; no code was copied, and nothing

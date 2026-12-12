@@ -22,6 +22,8 @@ import { exprInBeats } from './mpe.js';
 import { detectTempo, barsOf, passesOf, takeNotes, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
 import { createSurfaces } from './surfaces/index.js';
+import { createSurfaceHost } from './surface-app.js';
+import { createSurfacePanel } from './surface-ui.js';
 import { createSync } from './sync.js';
 import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
@@ -517,11 +519,14 @@ sync.mountSettings($('audio-box'));
 engine.onMidiClock = (m) => sync.feed(m.data, m.t / 1e9, m.beat ?? null); // the app stamps its own beat
 engine.onLink = (m) => sync.link(m);
 engine.onTempoFollow = (m) => sync.tempoFollow(m);
-// Control surfaces (surfaces/): a Launchpad (programmer mode by SysEx; session box, note and
-// drum modes) and knob controllers (the selected device's parameters, eight a bank, with LED
-// feedback). What they take, the desktop app doesn't play.
+// Control surfaces (surfaces/, surface.js): Push 2 and 3 in User mode and the Launchpads (session
+// box, note grid in key or chromatic, drum pads, 16-step sequencing, Custom Layouts, Push's
+// encoders on the device or the mixer, colour feedback) and knob controllers (the selected
+// device's parameters, eight a bank, with LED feedback). What they take, the desktop app doesn't
+// play; in the desktop app the pads' notes are played by the app itself (surfacePads).
 let lastMapped = [[], [], null];
 let gridCtl = null;
+let surfacePanel = null;
 function sendMapped() {
   const [ccs, notes, maps] = lastMapped;
   const extra = gridCtl?.taken() || [];
@@ -541,11 +546,12 @@ const padNotes = {
     if (padHeld.has(p)) { engine.noteOff(padHeld.get(p), p); padHeld.delete(p); } else midi.noteOff(p);
   },
   scale() {
-    const sc = song.room ? L.clipScaleOf(song.world, song.roomId, ui.lane) : null;
+    const sc = song.room ? L.clipScaleOf(song.world, song.roomId, surfaceHost.target() ?? ui.lane) : null;
     return { root: sc?.root ?? 0, steps: (L.SCALES[sc?.mode] || L.SCALES.major).steps };
   },
-  color: () => ui.tracks[ui.lane]?.color,
+  color: () => ui.tracks[surfaceHost.target() ?? ui.lane]?.color,
 };
+const surfaceHost = createSurfaceHost({ song, ui, change, engine, roll, session, commands, selectLane: (lane) => selectLane(lane), toast: (t) => toast(t) });
 // The selected device for the knobs: the one picked in the device panel, or the selected track's
 // first; its parameters as MIDI-map targets (midimap.js moves them).
 function surfaceDevice() {
@@ -559,13 +565,20 @@ function surfaceDevice() {
 gridCtl = createSurfaces({
   session,
   send: (device, data) => (engine.midiOut ? engine.midiOut(device, data) : midi.send(device, data)),
-  toast: (t) => { toast(t); sendMapped(); },
+  toast: (t) => { toast(t); sendMapped(); surfacePanel?.render(); },
   notes: padNotes,
   device: surfaceDevice,
   control: midimap.control,
   outputs: () => (engine.native ? engine.status.sync?.outputs || [] : midi.outputs()),
   onTaken: () => sendMapped(),
+  steps: surfaceHost.steps,
+  layouts: surfaceHost.layouts,
+  mixer: surfaceHost.mixer,
+  transport: surfaceHost.transport,
+  fast: surfaceHost.fast,
 });
+surfacePanel = createSurfacePanel({ song, change, surfaces: gridCtl, toast: (t) => toast(t) });
+window.rippleSurface = { surfaces: gridCtl, panel: surfacePanel, host: surfaceHost }; // for the browser test
 
 // A song that maps controllers opens the MIDI inputs at once where the browser already allows it.
 navigator.permissions?.query({ name: 'midi' }).then((p) => { if (p.state === 'granted') midi.connect(); }).catch(() => {});
@@ -2460,6 +2473,7 @@ function togglePunch(key) {
 for (const dir of ['up', 'down', 'left', 'right']) {
   add({ id: `box${dir}`, name: `Session box ${dir} (grid controller)`, run: () => gridCtl.move(dir) });
 }
+add({ id: 'control-surface', name: 'Control surface: Push or Launchpad modes and Custom Layouts…', run: () => surfacePanel.toggle() });
 add({ id: 'grid-controller', name: 'Grid controller on or off', run: () => { gridCtl.setOn(!gridCtl.state.on); toast(gridCtl.state.on ? 'Grid controller on: press a pad on a Launchpad-style controller' : 'Grid controller off'); } });
 add({ id: 'midi-clock-in', name: 'Follow MIDI clock (tempo, start, stop and position from a MIDI input)', run: async () => {
   await sync.setClockIn(!sync.state.clockIn);

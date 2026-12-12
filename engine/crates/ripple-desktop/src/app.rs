@@ -415,6 +415,10 @@ pub fn run() -> Result<(), String> {
             )
         })
     };
+    // A grid controller's pads play as notes here too, as the page's table says (surface.rs).
+    if let Some(m) = midi_in.as_ref() {
+        m.set_pads(backend.lock().unwrap().surface_pads());
+    }
     let mut midi_ok = midi_in.as_mut().is_some_and(|m| m.refresh().is_ok());
     // MIDI clock in: to the page, which follows it (midiclock.js).
     // Each message carries the beat the engine was heard on at its stamp (`beat`, while the
