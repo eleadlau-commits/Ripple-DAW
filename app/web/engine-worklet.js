@@ -1,5 +1,7 @@
 import { applyRoute, applySynth2, applySynth3, applyInstrumentSample, applyTrackFx, applyReturns, applyInstrument, applySampler, applyPad, addMidiClip, setAutomation, applyMaster, launchClip, setTempoMap, setSlot, retime, SESSION_FIELDS, clipShape, clipWarp, applyZone, applyWavetable, applyDevices } from './lite/mixwasm.js';
-import { WASM_ENV } from './lite/wasmenv.js';
+import { wasmEnv } from './lite/wasmenv.js';
+import { PdBridge, registerPatch, consoleOf } from './lite/pd-bridge.js';
+import { wasiImports } from './lite/wasi-threads.js';
 // Ripple's engine on the browser's audio thread. The page passes the WebAssembly module's bytes
 // in processorOptions; everything after that arrives as messages on the port. The engine itself
 // (ripple-wasm) never allocates while it makes audio; this file only copies its output out.
@@ -10,15 +12,41 @@ const CHUNK = 16384;
 class RippleEngine extends AudioWorkletProcessor {
   constructor(options) {
     super();
-    const { wasm, maxBlock, tracks, clipsPerTrack } = options.processorOptions;
-    this.w = new WebAssembly.Instance(new WebAssembly.Module(wasm), WASM_ENV).exports;
+    const { wasm, maxBlock, tracks, clipsPerTrack, threads } = options.processorOptions;
+    // Pure Data: a second module, loaded when a song first needs a patch ('pdmodule'). Either
+    // build reaches it through the same imports; in the threads build only this thread can
+    // (the engine keeps a song with a patch on it: ripple-engine `pd_on_caller`).
+    this.pd = new PdBridge();
+    this.w = (threads && this.threaded(threads)) || new WebAssembly.Instance(new WebAssembly.Module(wasm), wasmEnv(this.pd)).exports;
+    this.pd.attach(this.w);
     // Room for 4096 frames of delay compensation (ripple-wasm BROWSER_LATENCY): the spectral
     // devices are 2048 frames late, and the other tracks wait for them.
     this.w.rl_init(maxBlock, tracks, clipsPerTrack, 4096);
+    if (this.w.rl_workers?.() > 0) this.w.rl_anticipative(threads.depth ?? 4);
     this.tracks = tracks;
     this.blocks = 0;
     this.imports = []; // samples being copied in, a slice per block
     this.port.onmessage = (e) => this.message(e.data);
+  }
+
+  // Threads (M23): the threads build on the page's shared memory, its worker threads started by
+  // the page ('spawn' → lite/threads.js → engine-thread.js). Its exports, or null to stay on
+  // one thread (the plain build), saying why.
+  threaded({ module, memory, workers }) {
+    try {
+      this.tid = 0;
+      const spawn = (arg) => {
+        this.port.postMessage({ type: 'spawn', tid: ++this.tid, arg });
+        return this.tid;
+      };
+      const w = new WebAssembly.Instance(module, wasiImports(memory, spawn, this.pd)).exports;
+      w._initialize();
+      w.rl_set_workers(workers);
+      return w;
+    } catch (e) {
+      this.port.postMessage({ type: 'threads', error: String(e) });
+      return null;
+    }
   }
 
   // A view into the module's memory. Memory can grow, which detaches old views.
@@ -132,11 +160,29 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'synth2': applySynth2(w, m.track, m.kind, m.floats); break;
       case 'synth3': applySynth3(w, m.track, m.kind, m.floats); break;
       case 'instsample': applyInstrumentSample(w, m.track, m.code, m.sample); break;
+      // ---- Patch devices: Pure Data (pd-bridge.js) ----
+      // The Pd module (a compiled module, or its bytes; once), then each patch's text ahead of
+      // the devices that name it, and on request every patch's console.
+      case 'pdmodule': {
+        let ok = false;
+        try { ok = !!m.module && this.pd.load(m.module) && w.rl_pd_ready() === 1; } catch (e) { this.pdError = String(e?.message || e); }
+        this.port.postMessage({ type: 'pdready', ok, error: ok ? null : this.pdError || 'not built' });
+        break;
+      }
+      case 'pdpatch': registerPatch(w, m.text); break;
+      case 'pdconsole': this.port.postMessage({ type: 'pdconsole', list: consoleOf(w) }); break;
+      // ---- end of the Pd block ----
       case 'deviceir': if (w.rl_device_ir) w.rl_device_ir(m.track, m.slot, m.sample); break;
       case 'probe': {
         // A Spectrum's or Tuner's last frames, in the page's own buffer (as 'scope').
         if (w.rl_probe_ptr) m.buf.set(this.view(w.rl_probe_ptr(m.probe), m.buf.length));
         this.port.postMessage({ type: 'probe', buf: m.buf }, [m.buf.buffer]);
+        break;
+      }
+      case 'cvboard': {
+        // A CV device's or MIDI Monitor's board slot (core/devices/cv-*.js), as 'probe'.
+        if (w.rl_cv_board_ptr) m.buf.set(this.view(w.rl_cv_board_ptr(m.slot), m.buf.length));
+        this.port.postMessage({ type: 'cvboard', buf: m.buf }, [m.buf.buffer]);
         break;
       }
       case 'audition': w.rl_audition(m.track, m.pitch, m.velocity); break;

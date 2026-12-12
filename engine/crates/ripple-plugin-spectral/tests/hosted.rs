@@ -84,6 +84,7 @@ fn engine(kind: &str, floats: &[f32], block: usize, l: &mut [f32], r: &mut [f32]
         keys: Default::default(),
         lookahead: false,
         cpu: None,
+        io: ripple_engine::external::Io::NONE,
     };
     for (a, b) in l.chunks_mut(block).zip(r.chunks_mut(block)) {
         u.process(a, b, &ctx);

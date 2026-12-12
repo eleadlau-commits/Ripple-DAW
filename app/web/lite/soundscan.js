@@ -25,13 +25,17 @@ export function fromBuffer(buf, from = 0, len = Infinity) {
   return { left, right, rate };
 }
 
-export function createScanner({ lib, workerUrl = new URL('./ml-worker.js', import.meta.url), onUpdate = () => {} }) {
+// onUpdate(): records were added (now and then, not after each). onProgress({ done, total }):
+// after each sound of a batch (the sounds queued since the queue was last empty), and once with
+// done === total when the batch is through.
+export function createScanner({ lib, workerUrl = new URL('./ml-worker.js', import.meta.url), onUpdate = () => {}, onProgress = () => {} }) {
   const recs = new Map(); // key → record
   const queue = []; // [{ key, read, persist }]
   const queued = new Set(); // their keys
   const waits = new Map(); // key → [resolve]
   const failed = new Set();
   let worker = null, noWorker = false, running = false;
+  const batch = { done: 0, total: 0 };
   let seq = 0;
   const pending = new Map(); // worker message id → { resolve, reject }
 
@@ -54,15 +58,22 @@ export function createScanner({ lib, workerUrl = new URL('./ml-worker.js', impor
     return worker;
   }
 
+  // `audio`: { left, right, rate }, or { factory } (a kit.js sound, made in the worker).
   function inWorker(audio) {
+    const here = async () => {
+      if (!audio.factory) return analyse(audio.left, audio.right, audio.rate);
+      const { SOUNDS, beat } = await import('./kit.js');
+      return analyse(audio.factory === 'beat' ? beat() : SOUNDS[audio.factory](), null, 48000);
+    };
     const w = startWorker();
-    if (!w) return Promise.resolve().then(() => analyse(audio.left, audio.right, audio.rate));
+    if (!w) return Promise.resolve().then(here);
     const id = ++seq;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
+      if (audio.factory) { w.postMessage({ type: 'features', id, factory: audio.factory }); return; }
       const transfer = [audio.left.buffer, ...(audio.right ? [audio.right.buffer] : [])];
       w.postMessage({ type: 'features', id, left: audio.left, right: audio.right, rate: audio.rate }, transfer);
-    }).catch(() => analyse(audio.left, audio.right, audio.rate));
+    }).catch(here);
   }
 
   async function pump() {
@@ -73,6 +84,7 @@ export function createScanner({ lib, workerUrl = new URL('./ml-worker.js', impor
     while (queue.length) {
       const job = queue.shift();
       queued.delete(job.key);
+      batch.done++;
       if (recs.has(job.key) || failed.has(job.key)) { settle(job.key); continue; }
       try {
         const audio = await job.read();
@@ -84,12 +96,15 @@ export function createScanner({ lib, workerUrl = new URL('./ml-worker.js', impor
         failed.add(job.key);
       }
       settle(job.key);
+      onProgress({ ...batch });
       // Tell the browser now and then (not after each of a thousand).
       if (changed && (performance.now() - last > 400 || !queue.length || waits.size)) { onUpdate(); changed = 0; last = performance.now(); }
       await new Promise((r) => setTimeout(r, 0));
     }
     if (changed) onUpdate();
     running = false;
+    if (batch.total) onProgress({ done: batch.total, total: batch.total });
+    batch.done = batch.total = 0;
   }
 
   function settle(key) {
@@ -105,6 +120,8 @@ export function createScanner({ lib, workerUrl = new URL('./ml-worker.js', impor
     has: (key) => recs.has(key),
     get size() { return recs.size; },
     get backlog() { return queue.length; },
+    // The batch under way: { done, total } (both 0 when the queue is empty).
+    get progress() { return { ...batch }; },
     // Asks for `key`'s record, read by read() (→ { left, right, rate }) if it isn't known.
     // `first` puts it at the front. Resolves with the record (null if it can't be read).
     want(key, read, { first = false, persist = true } = {}) {
@@ -115,6 +132,7 @@ export function createScanner({ lib, workerUrl = new URL('./ml-worker.js', impor
         if (at > 0) queue.unshift(...queue.splice(at, 1));
       } else {
         queued.add(key);
+        batch.total++;
         if (first) queue.unshift({ key, read, persist }); else queue.push({ key, read, persist });
       }
       const p = new Promise((resolve) => { if (!waits.has(key)) waits.set(key, []); waits.get(key).push(resolve); });
@@ -125,6 +143,7 @@ export function createScanner({ lib, workerUrl = new URL('./ml-worker.js', impor
     add(key, read, persist = true) {
       if (recs.has(key) || failed.has(key) || queued.has(key)) return;
       queued.add(key);
+      batch.total++;
       queue.push({ key, read, persist });
       pump();
     },

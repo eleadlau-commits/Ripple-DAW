@@ -3,7 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SURFACES, surfaceFor, createSurfaces, portBase } from './surfaces/index.js';
 import { programmerMode, LAUNCHPADS } from './surfaces/launchpad.js';
-import { notePad, drumPad, noteRole, padNote, createGrid, MODE_CC } from './grid.js';
+import { notePad, drumPad, noteRole, padNote, MODE_CC } from './grid.js';
+import { createSurface } from './surface.js';
 import { bankOf, knobPosition, createDeviceControl } from './surfaces/devices.js';
 
 test("programmer mode SysEx is Novation's, byte for byte", () => {
@@ -15,7 +16,10 @@ test("programmer mode SysEx is Novation's, byte for byte", () => {
   assert.deepEqual(surfaceFor('LPProMK3 MIDI').init[0], [240, 0, 32, 41, 2, 14, 14, 1, 247]);
   assert.deepEqual(surfaceFor('LPX MIDI').exit[0], [240, 0, 32, 41, 2, 12, 14, 0, 247], 'back to Live mode');
   assert.deepEqual(programmerMode(0x0d, false), [0xf0, 0, 0x20, 0x29, 2, 0x0d, 0x0e, 0, 0xf7]);
-  assert.equal(LAUNCHPADS.length, 3);
+  assert.equal(LAUNCHPADS.length, 4);
+  assert.equal(surfaceFor('LPProMK3 MIDI').id, 'launchpad-pro-mk3');
+  assert.equal(surfaceFor('MIDIIN2 (Launchpad Pro)').id, 'launchpad-pro');
+  assert.deepEqual(surfaceFor('Launchpad Pro').init[0], [240, 0, 32, 41, 2, 16, 44, 3, 247], 'the first Pro: programmer layout');
   // The port the lights go to, not the DAW or DIN ones.
   const lpx = surfaceFor('LPX MIDI');
   assert.ok(lpx.port.test('LPX MIDI'));
@@ -61,8 +65,8 @@ test("drum mode: Novation's four 4 × 4 blocks from 36", () => {
 test('the grid switches modes and plays the pads as notes', () => {
   const played = [], sent = [];
   const session = { gridCells: () => ({ cols: [0], scenes: ['s1'], cell: () => ({ state: 'empty' }), scene: () => 'scene' }), setBox() {}, launchSlotOf() { played.push('slot'); } };
-  const g = createGrid({ session, send: (d, m) => sent.push(m), notes: { on: (p, v) => played.push(['on', p, v]), off: (p) => played.push(['off', p]), scale: () => ({ root: 0, steps: [0, 2, 4, 5, 7, 9, 11] }) } });
-  g.setDevice('LPX MIDI');
+  const g = createSurface({ session, send: (d, m) => sent.push(m), notes: { on: (p, v) => played.push(['on', p, v]), off: (p) => played.push(['off', p]), scale: () => ({ root: 0, steps: [0, 2, 4, 5, 7, 9, 11] }) } });
+  g.setDevice('LPX MIDI', surfaceFor('LPX MIDI'));
   const msg = (type, number, value) => g.handle({ type, number, value, device: 'LPX MIDI' });
   assert.ok(msg('cc', MODE_CC.note, 1));
   assert.equal(g.state.mode, 'note');
@@ -76,9 +80,11 @@ test('the grid switches modes and plays the pads as notes', () => {
   assert.deepEqual(played.at(-1), ['off', 60], 'held notes end with the mode');
   msg('note', padNote(4, 7), 1);
   assert.deepEqual(played.at(-1), ['on', 52, 127]);
-  // The lights: the pressed pad green, the mode button lit.
-  assert.ok(sent.some((m) => m[0] === 0x90 && m[1] === padNote(4, 7) && m[2] === 21));
-  assert.ok(sent.some((m) => m[0] === 0xb0 && m[1] === MODE_CC.drum && m[2] === 21));
+  // The lights (Launchpad X: RGB SysEx, 03h <led> r g b): the pressed pad green, the mode
+  // button lit.
+  const rgb = (led) => sent.filter((m) => m[0] === 0xf0 && m[6] === 0x03).flatMap((m) => { const o = []; for (let i = 7; i + 4 < m.length; i += 5) if (m[i + 1] === led) o.push(m.slice(i + 2, i + 5)); return o; });
+  assert.deepEqual(rgb(padNote(4, 7)).at(-1), [0, 127, 0]);
+  assert.deepEqual(rgb(MODE_CC.drum).at(-1), [0, 127, 0]);
   msg('cc', MODE_CC.session, 1);
   msg('note', padNote(0, 0), 1);
   assert.equal(played.at(-1), 'slot', 'back to the session box');
@@ -94,7 +100,9 @@ test('a Launchpad goes into programmer mode when its output appears, and out whe
   outs = ['Synth', 'LPX MIDI', 'MIDIOUT2 (LPX MIDI)'];
   hub.refresh();
   hub.refresh();
-  assert.deepEqual(sent, [['LPX MIDI', [240, 0, 32, 41, 2, 12, 14, 1, 247]]], 'once, to the lights port');
+  assert.deepEqual(sent[0], ['LPX MIDI', [240, 0, 32, 41, 2, 12, 14, 1, 247]], 'to the lights port');
+  assert.equal(sent.filter((m) => m[1][6] === 14).length, 1, 'once');
+  assert.ok(sent.every((m) => m[0] === 'LPX MIDI'), 'its lights there too');
   assert.equal(hub.state.device, 'LPX MIDI');
   assert.ok(hub.taken().some((m) => m.type === 'cc' && m.number === MODE_CC.note));
   hub.setOn(false);

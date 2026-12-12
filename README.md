@@ -36,6 +36,15 @@ used at once; exports and Freeze play the edits too. Session clips and the track
 through the plug-in unedited. ARA plug-ins always run in the app's own process (not in a
 sandbox). `crates/ripple-testara` is the small ARA plug-in the tests host on Linux and Windows.
 
+**Outboard gear** (desktop app): the **External Audio Effect** sends a track's sound out of a
+pair (or one) of the interface's outputs and brings it back from its inputs, with a gain each
+way, Dry/Wet and a phase invert; the **External Instrument** plays a hardware synth over USB
+MIDI (an output and a channel) and hears it back. Each card's **Ping** measures the round trip
+(the effect by a cross-correlated burst, the instrument by timing a note's attack) and saves it
+as the device's latency, so delay compensation lines the hardware up with every other track.
+Meters show what goes out and comes back. In the browser the effect passes its sound through
+and the instrument is silent. See `docs/devices.md` (the interface's own channels).
+
 **Ripple's devices as plug-ins.** Ripple Spectral (Spectral Resonator into Spectral Time) is
 also a VST3 and a CLAP plug-in for other hosts, built from the engine's own devices by one
 wrapper (`engine/crates/ripple-plugin`) that can export any device; `ripple-plugins-windows.zip`
@@ -47,10 +56,21 @@ in the same order as on one core, so the mix is bit-for-bit the same (`tests/mul
 the song plays, the tracks nothing live reaches (not armed or monitoring, not keyed, not hearing
 another track, no sandboxed plug-in) are rendered **a block ahead**, between callbacks (Live's
 anticipative processing, `src/ahead.rs`): the callback then only sums them beside the live tracks.
-A track you touch (a fader, a device, an arm, a note) is live from the next block, for a second.
+On the desktop they go several blocks ahead (about 10.7 ms: eight blocks at 64 frames, four at
+128), so a moment in which the workers fall behind is made up in the next gaps instead of on the
+audio thread; a track with an audio input stays one block ahead, so arming it is heard in the next
+block, and while anything is armed or monitoring every track goes back to one block. So does a
+track whose device sends to the interface (a CV device's levels, a CV Instrument); one whose device
+hears the interface (an External device, CV In) runs live.
+A track you touch (a fader, a device, an arm, a note) is live once the blocks it has ahead are
+heard, for a second.
 A heavy rack (Instrument, Drum, Audio Effect, Multiband or Mid-Side) runs its chains side by side
-on the same workers (`src/parchains.rs`), still summed in chain order. The
-browser's AudioWorklet stays on one thread. **Plug-in sandboxes** (palette: *Run plug-ins in
+on the same workers (`src/parchains.rs`), still summed in chain order. In
+the browser the same pool runs on Web Workers when the page is cross-origin isolated (a small
+service worker, `app/web/coi-sw.js`, adds the headers GitHub Pages can't; the engine is then the
+threads build, `ripple_wasm_threads.wasm`, on shared memory); otherwise, or with `?nothreads`,
+the AudioWorklet stays on one thread. Pure Data lives on the AudioWorklet's thread alone, so
+while a song has a patch device the threads build plays on that thread too. **Plug-in sandboxes** (palette: *Run plug-ins in
 sandboxes*) run each plug-in in a process of its own: one that crashes goes silent with a
 **crashed: reload** button on its slot, and the song plays on; reload brings it back with its last
 settings. It is off by default: each block then crosses to the plug-in's process and back
@@ -84,10 +104,15 @@ track muted; one undo. Fast is one pass, Best two (about twice as long). **Conve
 Melody / Drums to New MIDI Track** transcribes what the clip plays onto a new MIDI track below
 it: harmony with Spotify's Basic Pitch (Apache-2.0) on Keys, melody with our own pitch tracker
 (YIN) on Lead, drums with our own onset detector as kick, snare and hi-hat on the Ripple Kit's
-Drum Rack. Everything runs in a worker with progress and Cancel, through ONNX Runtime Web
-(WebGPU, else WebAssembly), in the browser and the desktop app alike. The first separation
-downloads the model and ONNX Runtime (about 200 MB) after asking, checks them against their
-SHA-256 and keeps them on the computer; Basic Pitch's model (230 kB) ships with the app. The
+Drum Rack. Everything runs with progress and Cancel: in the browser in a worker, through ONNX
+Runtime Web (WebGPU, else WebAssembly); in the desktop app the separation is the app's own
+(**Ripple Stems**, `engine/crates/ripple-plugin-stems`: the same Demucs through ONNX Runtime on
+every core but one). The stems always add up to the recording (what Demucs misses is shared
+out among them by loudness). The first separation downloads the model (and in the browser ONNX
+Runtime, about 200 MB in all) after asking, checks them against their SHA-256 and keeps them on
+the computer; Basic Pitch's model (230 kB) ships with the app. Ripple Stems is also an **ARA 2
+VST3 plug-in** for other hosts (each clip played back as its stems, with a level for each) and
+a terminal program, `ripple-stems song.wav` (see `docs/plugin.md`). The
 Demucs model is exported by `tools/models/export_htdemucs.py` (the **Models** workflow) and
 served with the app under `/models/`. Also in the palette (Ctrl+K).
 
@@ -193,7 +218,17 @@ many it leaves, with a search or on its own. **Contextual Browsing** (Live 13's)
 title and the browser shows only what fits in its place (that device and its presets first,
 then the others of its kind of device, then plug-ins); ↑ ↓ pick, ← → jump to the previous or
 next device, Enter loads it there, Esc ends. A mixer slot opens it the same way
-(`app/web/lite/contextual.js` `openContextual(target)`).
+(`app/web/lite/contextual.js` `openContextual(target)`), and so do the end of the chain
+(right-click or Alt-click its "+", or double-click the empty space after it: what fits there)
+and a track's header (right-click: a MIDI track's instrument, an audio track's chain end).
+**Swap to similar** (Live 12's): ‹ › on the Sampler, the Drum Sampler and the selected Drum Rack
+pad load the sample before or after in the list of sounds most like the one the swapping began
+from; each swap is one undo step, and after Ctrl+Z › goes on from the sample now loaded
+(`swap.js`). The background analysis covers everything in the browser, Packs and Places
+included, and shows its progress in the browser's foot (*Analysing 37 of 200*); factory sounds
+are made and analysed in the worker, so the page stays free. A row dragged onto a mixer strip's
+device slots goes where the line shows (an audio effect or its preset at that place in the
+chain; anything else as a drop on the track).
 
 **Master chain:** click the master meter (top right) or press Ctrl+M. The device panel then
 shows the master's EQ, glue compressor and limiter (look-ahead, brickwall at its ceiling), then

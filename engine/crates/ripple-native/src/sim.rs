@@ -46,6 +46,18 @@ pub struct Options {
     pub real_time: bool,
     /// Device frames of output kept (and of input, from the sources).
     pub capture: usize,
+    /// Cables from outputs to inputs through outboard gear ([`Cable`]), past the 1/2 loopback.
+    pub cables: Vec<Cable>,
+}
+
+/// A cable from output channel `out` to input channel `inp` (0-based) through outboard gear
+/// that adds `delay` frames and multiplies by `gain` (an External Audio Effect's hardware).
+#[derive(Debug, Clone, Copy)]
+pub struct Cable {
+    pub out: usize,
+    pub inp: usize,
+    pub delay: usize,
+    pub gain: f32,
 }
 
 impl Default for Options {
@@ -59,6 +71,7 @@ impl Default for Options {
             loopback: false,
             real_time: true,
             capture: SAMPLE_RATE as usize * 4,
+            cables: Vec::new(),
         }
     }
 }
@@ -206,6 +219,11 @@ impl Loopback {
                                     .unwrap_or(0.0);
                                 if o.loopback && ch < 2 {
                                     x += out_wire[ch].get(c).copied().unwrap_or(0.0);
+                                }
+                                for k in o.cables.iter().filter(|k| k.inp == ch) {
+                                    let at = c.checked_sub(k.delay);
+                                    let y = at.and_then(|a| out_wire.get(k.out)?.get(a).copied());
+                                    x += k.gain * y.unwrap_or(0.0);
                                 }
                                 if let Some(v) = in_seen[ch].get_mut(c) {
                                     *v = x;

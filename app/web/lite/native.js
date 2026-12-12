@@ -6,9 +6,7 @@
 
 import { EngineLink, RATE, RETURNS, keepPads } from './engine.js';
 import { sessionView, RETURN_LANE } from './mixwasm.js';
-import { flatDevices } from '../../../core/lite.js';
 import { pdHash } from '../../../core/devices/pd-patch.js';
-import { INSTRUMENTS } from '../../../core/devices/registry.js';
 
 // True inside the desktop app.
 export const isNative = () => typeof window !== 'undefined' && !!window.__RIPPLE_NATIVE__ && !!window.ipc;
@@ -95,6 +93,20 @@ export class NativeLink extends EngineLink {
     return got ? { bands: Float32Array.from(got.bands), pitch: got.pitch || [0, 0] } : null;
   }
 
+  // A CV device's or MIDI Monitor's board slot (1..32) as engine.js cvBoard() gives it: the
+  // status carries the slots asked for in the last two seconds.
+  async cvBoard(slot) {
+    if (!(slot > 0)) return null;
+    const now = performance.now();
+    this.cvAsked ||= new Map();
+    this.cvAsked.set(slot - 1, now);
+    for (const [i, t] of this.cvAsked) if (now - t > 2000) this.cvAsked.delete(i);
+    const ids = [...this.cvAsked.keys()].sort((a, b) => a - b);
+    if (ids.join(',') !== this.cvKey) { this.cvKey = ids.join(','); this.send({ type: 'cvboards', ids }); }
+    const got = (this.status.cvBoards || []).find((x) => x.id === slot - 1);
+    return got ? Float32Array.from(got.words) : null;
+  }
+
   // Whether the app opens the MIDI keyboards itself (so the page's Web MIDI stays out of it).
   nativeMidi() { return this.status.midi != null; }
 
@@ -121,6 +133,9 @@ export class NativeLink extends EngineLink {
 
   // One message to the MIDI output named `device` (a grid controller's lights).
   midiOut(device, data) { this.send({ type: 'midiout', device, data: [...data] }); }
+  // A grid controller's pads as notes, played by the app itself (ripple-native surface.rs):
+  // `pads` [[pad note, note it plays]...] (none: the pads play nothing), on `tracks`.
+  surfacePads(device, pads, tracks) { this.send({ type: 'surfacepads', device, pads, tracks }); }
   // Sync: the outputs that get MIDI clock (names; none: off), and Link on or off.
   sync(settings) { this.send({ type: 'sync', ...settings }); }
   // The song's tempo for Link's session.
@@ -145,26 +160,21 @@ export class NativeLink extends EngineLink {
   sendDevices(lane, m) { this.send({ type: 'devices', track: lane, ...m }); }
 
   // Patch devices' patches (core/devices/pd-*.js) go ahead of the devices and instruments that
-  // name them by number: the app keeps each by its number (ripple-native Msg::Pdpatch), once.
+  // name them by number (EngineLink's devices and synth3 call this): the app keeps each by its
+  // number (ripple-native Msg::Pdpatch), once. Pd is always inside the app.
   sendPatches(texts) {
     this.pdSent ||= new Set();
     for (const text of texts) {
+      if (typeof text !== 'string' || !text) continue;
       const h = pdHash(text);
       if (this.pdSent.has(h)) continue;
       this.pdSent.add(h);
       this.send({ type: 'pdpatch', text });
     }
   }
-  devices(lane, devices, ctx = {}) {
-    const texts = [];
-    for (const d of flatDevices(devices || [])) if (typeof d.patch?.text === 'string' && d.patch.text) texts.push(d.patch.text);
-    if (texts.length) this.sendPatches(texts);
-    return super.devices(lane, devices, ctx);
-  }
-  synth3(track, kind, settings, bpm) {
-    if (kind === 'pdInstrument') this.sendPatches([INSTRUMENTS.pdInstrument.of(settings).patch.text]);
-    return super.synth3(track, kind, settings, bpm);
-  }
+  pdStatus() { return 'ready'; }
+  // Every loaded patch's console (ripple-native Msg::Pdconsole).
+  pdConsole() { return this.ask({ type: 'pdconsole' }).then((m) => m?.list || []); }
 
   // Sends a message and waits for the answer of type `type`.
   ask(m, type = m.type) {
@@ -213,10 +223,13 @@ export class NativeLink extends EngineLink {
       if (m.audio) this.status.audio = m.audio;
       this.status.spectrum = m.spectrum || null;
       this.status.probes = m.probes || [];
+      this.status.cvBoards = m.cvBoards || [];
       // Native MIDI input ({ devices }), or null where the app has none (Web MIDI then).
       this.status.midi = m.midi ?? null;
       // MIDI outputs, whether clock goes out, and Link ({ enabled, peers, bpm }).
       this.status.sync = m.sync ?? null;
+      // The External devices' meters and pings, and the interface's channels (external.rs).
+      this.status.external = m.external ?? null;
       for (const fn of this.listeners) fn(this.status);
       return;
     }

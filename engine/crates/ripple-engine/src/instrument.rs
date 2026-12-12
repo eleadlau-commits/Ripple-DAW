@@ -41,6 +41,24 @@ pub trait Instrument: Send {
     fn set_channel(&mut self, _ch: u8) -> bool {
         false
     }
+    /// A block starts at this place on the audio interface's clock ([`crate::external`]):
+    /// called before the block's first stretch, for an instrument that plays through the
+    /// interface (the External Instrument).
+    fn block(&mut self, _io: crate::external::Io) {}
+    /// Frames it makes its sound late (for delay compensation).
+    fn latency(&self) -> usize {
+        0
+    }
+    /// It hears the interface's inputs, so its track must run inside the callback.
+    fn live_only(&self) -> bool {
+        false
+    }
+    /// It sends to the interface's outputs (CV, M23): its track goes no more than one block
+    /// ahead ([`crate::ahead`]), so what it sent for a block that is never heard (a seek) is
+    /// as little as it is for the CV effects.
+    fn sends_io(&self) -> bool {
+        false
+    }
     /// Whether it still sounds.
     fn active(&self) -> bool;
     /// Adds its sound for one stretch of a block; whether it made any.
@@ -427,6 +445,38 @@ impl Builtin {
         self.units.get_mut(i as usize)?.as_deref_mut()
     }
 
+    /// A block starts at this place on the interface's clock ([`Instrument::block`]).
+    pub fn block(&mut self, io: crate::external::Io) {
+        if let Kind::Unit(i) = self.kind {
+            if let Some(u) = self.unit(i) {
+                u.block(io);
+            }
+        }
+    }
+
+    /// The registered instrument it plays, if any.
+    fn unit_ref(&self) -> Option<&(dyn Instrument + 'static)> {
+        match self.kind {
+            Kind::Unit(i) => self.units.get(i as usize)?.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Frames its instrument makes the sound late ([`Instrument::latency`]).
+    pub fn latency(&self) -> usize {
+        self.unit_ref().map_or(0, |u| u.latency())
+    }
+
+    /// Whether its instrument must run inside the callback ([`Instrument::live_only`]).
+    pub fn live_only(&self) -> bool {
+        self.unit_ref().is_some_and(|u| u.live_only())
+    }
+
+    /// Whether its instrument sends to the interface ([`Instrument::sends_io`]).
+    pub fn sends_io(&self) -> bool {
+        self.unit_ref().is_some_and(|u| u.sends_io())
+    }
+
     /// Plays `kind` from now on; what the one it leaves held is let go of.
     pub fn set_kind(&mut self, kind: Kind) {
         if self.kind != kind {
@@ -692,11 +742,20 @@ mod tests {
             late.set_kind(Kind::Unit(i));
             let heard = played(&mut early);
             assert!(heard == played(&mut late), "{info:?}");
-            // Every one sounds but the Granulator and Looplet, which have no sample here, and
-            // the Patch Instrument, which has no patch.
+            // Every one sounds but the Granulator and Looplet, which have no sample here, the
+            // Patch Instrument, which has no patch, and the External Instrument, CV Instrument
+            // and CV Triggers, which play through an interface (none here).
             let loud = heard.iter().any(|&x| f32::from_bits(x).abs() > 1e-6);
             assert!(
-                loud || ["granulator", "looplet", "pdInstrument"].contains(&info.name),
+                loud || [
+                    "granulator",
+                    "looplet",
+                    "pdInstrument",
+                    "externalInstrument",
+                    "cvInstrument",
+                    "cvTriggers"
+                ]
+                .contains(&info.name),
                 "{info:?} was silent"
             );
             // One never given settings starts as made.

@@ -372,7 +372,7 @@ test('a Launchpad: programmer mode and the session box lights out, a pad launche
     gridCells: () => ({
       cols: [0, 1, 2],
       scenes: ['s1', 's2'],
-      cell: (lane, id) => ({ state: cells.get(`${lane}:${id}`) || 'empty', color: 3 }),
+      cell: (lane, id) => ({ state: cells.get(`${lane}:${id}`) || 'empty', color: '#ff7ac6' }),
       scene: () => 'scene',
     }),
     setBox() {},
@@ -398,12 +398,20 @@ test('a Launchpad: programmer mode and the session box lights out, a pad launche
   assert.ok(midi.sent.every((s) => s.device === 'LPX MIDI'), 'nothing to the second port');
   hub.refresh();
   const lights = out().slice(1);
-  // Every pad of the 8 × 8 box lit once: the two full slots in their colour, the rest off.
-  const padLights = lights.filter((m) => (m[0] & 0xf0) === 0x90);
-  assert.equal(padLights.length, 64);
-  assert.ok(padLights.some((m) => m[1] === padNote(0, 0) && m[2] !== 0), 'track 1, scene 1');
-  assert.ok(padLights.some((m) => m[1] === padNote(1, 1) && m[2] !== 0), 'track 2, scene 2');
-  assert.ok(lights.some((m) => m[0] === 0xb0 && m[1] === MODE_CC.session && m[2] === COLOR.playing), 'Session lit');
+  // Each LED a message sets: a note-on or CC (palette index) or a spec in the Launchpad X's RGB
+  // SysEx (F0 00 20 29 02 0C 03 (03 led r g b)... F7).
+  const leds = (msgs) => msgs.flatMap((m) => {
+    if (m[0] !== 0xf0) return [{ led: m[1], kind: m[0] & 0xf0, anim: m[0] & 0x0f, v: m[2] }];
+    const o = [];
+    for (let i = 7; i + 4 < m.length; i += 5) o.push({ led: m[i + 1], rgb: m.slice(i + 2, i + 5) });
+    return o;
+  });
+  // Every pad of the 8 × 8 box lit once: the two full slots in their colour (RGB), the rest off.
+  const pads64 = leds(lights).filter((l) => l.led % 10 >= 1 && l.led % 10 <= 8 && l.led >= 11 && l.led <= 88);
+  assert.equal(pads64.length, 64);
+  assert.deepEqual(pads64.find((l) => l.led === padNote(0, 0)).rgb, [127, 61, 99], 'track 1, scene 1 in its colour');
+  assert.ok(pads64.find((l) => l.led === padNote(1, 1)).rgb, 'track 2, scene 2');
+  assert.deepEqual(leds(lights).find((l) => l.led === MODE_CC.session).rgb, [0, 127, 0], 'Session lit');
   // A pad pressed: its clip launches and its light pulses green; only that light is resent.
   const before = midi.sent.length;
   midi.play(pads, [{ at: 50, bytes: [0x90, padNote(0, 0), 100] }, { at: 120, bytes: [0x90, padNote(0, 0), 0] }]);
@@ -413,6 +421,7 @@ test('a Launchpad: programmer mode and the session box lights out, a pad launche
   assert.deepEqual(sent, [[0x92, padNote(0, 0), COLOR.playing]], 'pulsing green, and nothing else resent');
   // Drum mode from its button: the pads light by block.
   midi.play(pads, [{ at: 200, bytes: [0xb0, MODE_CC.drum, 127] }]);
-  const drum = midi.sent.slice(before + 1).map((s) => s.data).filter((m) => (m[0] & 0xf0) === 0x90);
+  const drum = leds(midi.sent.slice(before + 1).map((s) => s.data)).filter((l) => l.led >= 11 && l.led <= 88 && l.led % 10 >= 1 && l.led % 10 <= 8);
   assert.equal(drum.length, 64, 'every pad relit for drum mode');
+  assert.equal(new Set(drum.map((l) => l.rgb.join())).size, 4, 'four blocks, four colours');
 });

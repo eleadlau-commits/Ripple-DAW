@@ -319,10 +319,33 @@ pub fn set_anticipative(on: bool) {
     ANTICIPATIVE.store(on, Ordering::Relaxed);
 }
 
+/// How many blocks ahead engines put on an interface from now on render (M23); 0, the
+/// default, picks by the buffer ([`ripple_engine::ahead::default_depth`]: about 10.7 ms).
+static ANTICIPATIVE_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets how many blocks ahead (1 to 8; 0 by the buffer) engines put on an interface from now
+/// on render the tracks nothing live reaches.
+pub fn set_anticipative_depth(blocks: usize) {
+    ANTICIPATIVE_DEPTH.store(blocks, Ordering::Relaxed);
+}
+
+/// The depth for an interface at `buffer` frames (a simulated device without one: a block).
+fn depth_for(buffer: Option<u32>) -> usize {
+    match (ANTICIPATIVE_DEPTH.load(Ordering::Relaxed), buffer) {
+        (0, Some(b)) => ripple_engine::ahead::default_depth(b as usize),
+        (0, None) => 1,
+        (d, _) => d,
+    }
+}
+
 impl Returning {
-    fn new(mut engine: Engine, back: &mpsc::Sender<Engine>) -> Self {
-        // Its callbacks keep one length: the tracks nothing live reaches go a block ahead.
+    fn new(mut engine: Engine, back: &mpsc::Sender<Engine>, buffer: Option<u32>) -> Self {
+        // Its callbacks keep one length: the tracks nothing live reaches go ahead, several
+        // blocks deep (fewer while anything is armed or monitoring).
         engine.set_anticipative(ANTICIPATIVE.load(Ordering::Relaxed));
+        engine.set_anticipative_depth(depth_for(buffer));
+        // On an interface: the External and CV devices reach its channels.
+        engine.set_interface(true);
         Self {
             engine: Some(engine),
             back: back.clone(),
@@ -414,7 +437,7 @@ pub fn open(
         out_cfg.sample_format()
     );
 
-    let holder = Returning::new(engine, back);
+    let holder = Returning::new(engine, back, Some(o.buffer));
     // The input first: cpal's ASIO runs the streams' callbacks in the order they were made, each
     // buffer switch, so this way the output's block finds this same switch's input waiting
     // instead of the one before it (a whole buffer of monitoring latency).
@@ -563,6 +586,8 @@ pub struct OutputCallback {
     ext: Vec<[Vec<f32>; 2]>,
     /// Link Audio coming in, interleaved, before it is split into the planar input.
     link: Vec<f32>,
+    /// The interface's channels for devices ([`crate::external`]).
+    io: crate::external::Interface,
 }
 
 impl OutputCallback {
@@ -604,6 +629,7 @@ impl OutputCallback {
                 .map(|_| [vec![0.0f32; max], vec![0.0f32; max]])
                 .collect(),
             link: vec![0.0f32; max * 2],
+            io: crate::external::Interface::open(in_channels, channels),
         }
     }
 
@@ -618,7 +644,7 @@ impl OutputCallback {
         shared: Arc<Shared>,
     ) -> Self {
         Self::new(
-            Returning::new(engine, back),
+            Returning::new(engine, back, None),
             channels,
             in_channels,
             ring,
@@ -704,6 +730,9 @@ impl OutputCallback {
             position: engine.position(),
             rolling: engine.rolling(),
         });
+        // The input channels devices hear ([`crate::external`]), at this callback's frames.
+        let frame0 = engine.clock();
+        self.io.before(frame0, input.data, input.channels, frames);
         let (left, right, ext, pairs) =
             (&mut self.left, &mut self.right, &mut self.ext, self.pairs);
         {
@@ -719,6 +748,20 @@ impl OutputCallback {
                 &mut right[..frames],
                 &mut outs[..pairs],
             );
+        }
+        // What devices sent to the interface's outputs.
+        {
+            let (mut l, mut r) = (Some(&mut left[..frames]), Some(&mut right[..frames]));
+            let mut ext_it: [[Option<&mut [f32]>; 2]; ripple_engine::EXT_PAIRS] =
+                std::array::from_fn(|_| [None, None]);
+            for (slot, [el, er]) in ext_it.iter_mut().zip(ext.iter_mut()) {
+                *slot = [Some(&mut el[..frames]), Some(&mut er[..frames])];
+            }
+            self.io.after(frame0, frames, |c| match c {
+                0 => l.take(),
+                1 => r.take(),
+                _ => ext_it.get_mut(c / 2 - 1).and_then(|p| p[c % 2].take()),
+            });
         }
         // Link Audio going out: the master, to the peers that asked for it.
         if s.link_send.on.load(Ordering::Relaxed) {

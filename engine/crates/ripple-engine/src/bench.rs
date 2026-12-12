@@ -14,6 +14,23 @@ thread_local! {
     static PACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the benchmark engines render tracks ahead ([`with_ahead`]).
     static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many blocks ahead ([`with_ahead_depth`]).
+    static AHEAD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+}
+
+/// [`with_ahead`], `depth` blocks deep ([`crate::Engine::set_anticipative_depth`], M23).
+pub fn with_ahead_depth<R>(depth: usize, f: impl FnOnce() -> R) -> R {
+    let was = AHEAD_DEPTH.with(|a| a.replace(depth));
+    let r = with_ahead(f);
+    AHEAD_DEPTH.with(|a| a.set(was));
+    r
+}
+
+/// The deep anticipative row (M23): 64 heavy tracks (an Instrument Rack of 8 synth chains, each
+/// with an EQ) at `block` frames; takes the number of blocks to time. Run paced, with
+/// [`with_ahead_depth`] 1 and deeper.
+pub fn run_heavy(block: usize, blocks: usize) -> Report {
+    run_instrument_rack(64, block, blocks, 8, true)
 }
 
 /// Runs `f` with every benchmark engine rendering the tracks nothing live reaches a block ahead
@@ -1047,6 +1064,7 @@ fn time(
     let period = std::time::Duration::from_secs_f64(block as f64 / SAMPLE_RATE as f64);
     if AHEAD.with(|a| a.get()) {
         engine.set_anticipative(true);
+        engine.set_anticipative_depth(AHEAD_DEPTH.with(|d| d.get()));
         // Until the setup's commands stop holding the tracks live.
         for _ in 0..crate::ahead::HOLD as usize / block + 2 {
             engine.process(left, right);

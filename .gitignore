@@ -1,6 +1,8 @@
 engine/target/
 app/web/ripple_wasm.wasm
+app/web/ripple_wasm_threads.wasm
 .DS_Store
 app/web/ripple_mp3.wasm
 /models/
 /dist/
+app/web/ripple_pd.wasm
