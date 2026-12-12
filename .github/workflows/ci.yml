@@ -123,6 +123,47 @@ jobs:
             core/package.json
             core/samples/
 
+  plugins:
+    # Ripple's plug-ins (docs/plugin.md): built and bundled as .vst3 and .clap, and the .clap
+    # checked by clap-validator (free-audio, MIT).
+    name: Plug-ins (VST3 and CLAP, clap-validator)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+          key: plugins
+      - name: Build and bundle the plug-ins (release)
+        run: scripts/bundle-plugins.sh
+      - name: Fetch clap-validator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cv" && cd "$RUNNER_TEMP/cv"
+          if gh release download --repo free-audio/clap-validator --pattern '*ubuntu*' \
+            || gh release download --repo free-audio/clap-validator --pattern '*linux*'; then
+            for f in *; do case "$f" in *.tar.gz) tar xzf "$f" ;; *.zip) unzip -qo "$f" ;; esac; done
+          fi
+          bin=$(find . -type f -name clap-validator | head -n1)
+          if [ -z "$bin" ]; then
+            cargo install --locked --git https://github.com/free-audio/clap-validator clap-validator --root .
+            bin=./bin/clap-validator
+          fi
+          chmod +x "$bin"
+          echo "CLAP_VALIDATOR=$PWD/${bin#./}" >> "$GITHUB_ENV"
+      - name: clap-validator
+        run: |
+          for p in dist/plugins/*.clap; do
+            echo "== $p"
+            "$CLAP_VALIDATOR" validate "$p"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ripple-plugins-linux
+          path: dist/plugins/
+
   windows:
     name: Windows host (ASIO)
     runs-on: windows-latest
@@ -141,6 +182,8 @@ jobs:
         run: cargo test -p ripple-engine
       - name: VST3 host tests (hosts the test plug-in as a Windows DLL)
         run: cargo test -p ripple-vst3
+      - name: Plug-in tests (Ripple's plug-ins as Windows DLLs, hosted)
+        run: cargo test -p ripple-plugin -p ripple-plugin-spectral
       - name: Speed gate (release)
         run: cargo test --release -p ripple-engine --test benchmark -- --nocapture
       - name: Fetch the ASIO SDK
@@ -165,6 +208,14 @@ jobs:
           path: |
             engine/target/release/ripple-host.exe
             engine/target/release/ripple-workspace.exe
+      - name: Build and bundle the plug-ins (release)
+        working-directory: .
+        shell: bash
+        run: scripts/bundle-plugins.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ripple-plugins-windows
+          path: dist/plugins/
 
   release:
     # Every merge to main publishes the newest build, so it is always at
@@ -189,6 +240,8 @@ jobs:
           cp ripple-host-windows/ripple-workspace.exe ripple-workspace-windows/
           cp -r ripple-workspace-web/. ripple-workspace-windows/web/
           (cd ripple-workspace-windows && zip -qr ../ripple-workspace-windows.zip .)
+          # Ripple's plug-ins for Windows: the .vst3 bundles and .clap files (docs/plugin.md).
+          (cd ripple-plugins-windows && zip -qr ../ripple-plugins-windows.zip .)
           ls -l
       - name: Release
         env:
@@ -197,10 +250,10 @@ jobs:
           tag="build-${{ github.run_number }}"
           hash=$(sha256sum dist/ripple-host.exe | cut -d' ' -f1)
           sha="${{ github.sha }}"
-          gh release create "$tag" dist/ripple-workspace-windows.zip dist/ripple-host.exe dist/ripple-workspace-web.zip \
+          gh release create "$tag" dist/ripple-workspace-windows.zip dist/ripple-host.exe dist/ripple-workspace-web.zip dist/ripple-plugins-windows.zip \
             --repo "${{ github.repository }}" --target "$sha" --latest \
             --title "Ripple Workspace build ${{ github.run_number }}" \
-            --notes "Built from ${sha:0:7}. ripple-workspace-windows.zip: Ripple Workspace for Windows (unzip, run ripple-workspace.exe; ASIO, VST3). ripple-host.exe: the Windows engine host (ASIO). ripple-workspace-web.zip: the browser app; serve the folder and open app/web/. SHA-256 of ripple-host.exe: $hash"
+            --notes "Built from ${sha:0:7}. ripple-workspace-windows.zip: Ripple Workspace for Windows (unzip, run ripple-workspace.exe; ASIO, VST3). ripple-host.exe: the Windows engine host (ASIO). ripple-workspace-web.zip: the browser app; serve the folder and open app/web/. ripple-plugins-windows.zip: Ripple Spectral as VST3 and CLAP. SHA-256 of ripple-host.exe: $hash"
 
   pages:
     # The browser app, live at https://eleadlau-commits.github.io/Ripple-DAW/ on every merge to
