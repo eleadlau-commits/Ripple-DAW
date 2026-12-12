@@ -148,6 +148,7 @@ function card(kit) {
 
 export default registerInstrument({
   key: 'cvInstrument', name: 'CV Instrument', short: 'CV', code: 19, order: 40, desktop: true,
+  about: 'Plays a modular voice from the track’s notes: a pitch CV, a gate and a modulation CV, each to an interface output. It plays one note at a time, with glide, bend range and tuning. Calibrate measures your oscillator and corrects its tuning. Desktop app only.',
   of: (x) => cvInstrumentOf(x),
   floats: (s) => cvInstrumentFloats(s),
   device: { code: 127, layout: CV_INSTRUMENT_LAYOUT, params: CV_INSTRUMENT_PARAMS },

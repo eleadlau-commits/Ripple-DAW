@@ -42,6 +42,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'cvIn',
+  about: 'Reads a control voltage from an interface input and uses it to move Ripple’s controls. Scale, offset and smoothing shape it, and its mappings carry it to any parameter on the track. The sound passes on untouched. Desktop app only.',
   kind: {
     code: 117, name: 'CV In', role: 'audio', modulator: true, settings: (x) => cvInOf(x),
     // CvInSettings::from_floats order; the board slot last.

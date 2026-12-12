@@ -4424,6 +4424,9 @@ const shot = process.argv[3];
       if (mainPlayed) await page.evaluate(() => ripple.commands.run('play'));
     }
 
+    // Help (M24): the manual, the device reference and the shortcuts, in a page of its own.
+    await require('./check-lite-help.cjs')(browser, url, errors);
+
     // The controller surface (M23): a stand-in Push 2, in a page of its own.
     await require('./check-lite-surface.cjs')(browser, url, errors);
 

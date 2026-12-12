@@ -52,6 +52,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'cvLfo',
+  about: 'An LFO sent to an interface output as a control voltage, to move a modular synth. It runs free in hertz or on the song’s beat, with seven waves, a level and an offset. Its value can also move mapped controls. Desktop app only.',
   kind: {
     code: 114, name: 'CV LFO', role: 'audio', modulator: true, settings: (x) => cvLfoOf(x),
     // CvLfoSettings::from_floats order (the LFO's, then level, offset, bipolar, out); the board

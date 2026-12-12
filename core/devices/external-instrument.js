@@ -118,6 +118,7 @@ function card(kit) {
 
 export default registerInstrument({
   key: FIELD, name: 'External Instrument', short: 'External', code: 18, order: 40,
+  about: 'Plays a hardware synth from the track: notes and controllers go out over USB MIDI, and its sound comes back through the audio interface’s inputs. Ping times a note’s round trip so delay compensation keeps it in time. It plays in the desktop app only.',
   of: (x) => externalInstrumentOf(x),
   // (With a device's id, the key its holder gives: instruments.test.mjs compares the two.)
   floats: (s, id) => externalInstrumentFloats(s, id),

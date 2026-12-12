@@ -209,6 +209,10 @@ Then one line in `core/devices/index.js`: `import './your-device.js';`.
   node. Without a card the device gets the generic one (a knob per parameter).
 - **`presets`**: `[name, settings over the defaults]`; they appear in the browser under the
   device and load with Preset > Load (`app/web/lite/presets.js` `FACTORY_DEVICES`).
+- **`about`**: one plain paragraph on what the device is for (a module's and an instrument's
+  entry both take it). The Help panel (F1) and the card title's hover show it, and
+  `core/tests/registry.test.js` fails without it. Then run `node scripts/manual.mjs` to bring
+  `docs/manual/device-reference.md` up to date (`app/web/lite/help.test.mjs` checks it).
 - **Saved data**: the device saves as `{ id, kind: key, ...settings }` in a track's `devices`.
   Never rename the key or a field; `core/model.js` and `core/bundle.js` are not touched.
 

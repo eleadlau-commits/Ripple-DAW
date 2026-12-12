@@ -89,6 +89,7 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on 
 
 export default registerDevice({
   key: 'clipper',
+  about: 'Holds peaks under a ceiling. Hard cuts them flat, Soft rounds them off, and Analog adds a slightly uneven curve. Oversampling keeps the clipping from adding harsh, unrelated tones. Input and Output set the levels, and Dry/Wet blends in the untouched sound.',
   kind: {
     code: 91, name: 'Clipper', role: 'audio', settings: (x) => clipperOf(x),
     // ClipperSettings::from_floats order; the oversampling goes as its factor (1, 2, 4), Delta

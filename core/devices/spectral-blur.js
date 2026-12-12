@@ -52,6 +52,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'spectralBlur',
+  about: 'Smears a band of the spectrum, from Freq 1 to Freq 2, over time into a reverb-like cloud at the sound’s own pitches. Halo sets how long it holds, from 50 ms to 20 s. Residual keeps some of the band’s own sound, and Freeze holds the cloud.',
   kind: {
     code: 71, name: 'Spectral Blur', role: 'audio', settings: (x) => spectralBlurOf(x),
     // BlurSettings::from_floats order.

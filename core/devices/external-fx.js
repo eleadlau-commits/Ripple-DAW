@@ -262,6 +262,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'externalFx',
+  about: 'Sends the track’s sound out of your audio interface to a hardware effect and brings it back through the interface’s inputs. Set the gain each way, Dry/Wet and phase. Ping measures the round trip so delay compensation keeps the hardware in time. It works in the desktop app; in the browser the sound passes through.',
   kind: {
     code: 69, name: 'External Audio Effect', role: 'audio', settings: (x) => externalFxOf(x),
     // ExternalFxSettings::from_floats order (the choices, the ping and the key from `floats`).

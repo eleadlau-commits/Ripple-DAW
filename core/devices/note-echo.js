@@ -48,6 +48,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'noteEcho',
+  about: 'Repeats each note as MIDI, a set time apart (a note value when synced). Each repeat is quieter by Feedback and can move in pitch, until it falls below the floor or the repeats run out. Thru lets the note you played sound as well.',
   kind: {
     code: 42, name: 'Note Echo', role: 'midi', settings: (x) => noteEchoOf(x),
     // EchoSettings::from_floats order.

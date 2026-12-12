@@ -64,6 +64,7 @@ function card(kit) {
 
 export default registerInstrument({
   key: 'cvTriggers', name: 'CV Triggers', short: 'CV Trig', code: 20, order: 41, desktop: true,
+  about: 'Plays modular drum modules from the track’s notes. Each of eight triggers answers one note with a pulse on an interface output: a short trigger, or a gate held as long as the note, at a level that can follow velocity. Desktop app only.',
   of: (x) => cvTriggersOf(x),
   floats: (s) => cvTriggersFloats(s),
   device: { code: 128, layout: CV_TRIGGERS_LAYOUT, params: CV_TRIGGERS_PARAMS },

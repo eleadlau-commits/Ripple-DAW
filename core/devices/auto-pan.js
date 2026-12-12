@@ -84,6 +84,7 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on 
 
 export default registerDevice({
   key: 'autoPan',
+  about: 'Moves the sound between left and right with two LFOs, one for each side. Amount sets how deep it goes, and Sync puts the rate on the song’s beat. Phase sets how far apart the two sides move: at 0 both move together, which makes a tremolo. Push squares the wave off for a harder switch.',
   kind: {
     code: 22, name: 'Auto Pan', role: 'audio', settings: (x) => autoPanOf(x),
     // The engine's numbers, in AutoPanSettings::from_floats order ([field, list] sends a

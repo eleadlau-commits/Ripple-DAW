@@ -95,6 +95,7 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on 
 
 export default registerDevice({
   key: 'consoleEq',
+  about: 'A large console’s channel EQ: high and low pass, low and high bands that are shelves or bells, and two sweepable mids that narrow as you boost. A drive stage adds colour, and an output gain sets the level.',
   kind: {
     code: 122, name: 'Console EQ', role: 'audio', settings: (x) => consoleEqOf(x),
     // ConsoleEqSettings::from_floats order.

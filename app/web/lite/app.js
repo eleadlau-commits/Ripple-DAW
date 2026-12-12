@@ -40,6 +40,7 @@ import { monitorSwitch, canMonitor } from './monitor.js';
 import { createRetLanes } from './retlanes.js';
 import { createChainNav } from './chainnav.js';
 import { createInfo } from './info.js';
+import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import { createConvert } from './convert.js';
 import * as A from '../../../core/arrange.js';
@@ -2510,6 +2511,21 @@ add({ id: 'devices', name: 'Show or hide the devices', keys: ['Shift+Tab'], run:
 add({ id: 'session', name: 'Session View: the clip-launch grid, or back to the arrangement', keys: ['Tab'], run: toggleSession });
 add({ id: 'session-full', name: 'Full-screen Session View: the clip grid fills the window (again: back)', keys: ['Ctrl+Shift+F'], run: () => setSessionFull(!document.body.classList.contains('session-full')) });
 add({ id: 'info', name: 'Info View: what the control under the mouse does', keys: ['?'], run: () => info.setOpen() });
+// The Help panel (help.js): the manual, the device reference and the shortcuts. F1 opens on the
+// device under the mouse or the one last clicked, else on the view in front.
+const help = createHelp({
+  commands, params: (k) => L.kindParams(k), toast: (t) => toast(t),
+  context: () => {
+    const p = ui.device && ownerOfLane(ui.device.lane);
+    const d = p && L.findDevice(p.devices, ui.device.id);
+    if (d) return { device: d.kind };
+    if (roll.id) return { page: 'arrangement', anchor: 'midi-clips-and-the-piano-roll' };
+    if (mixer.open) return { page: 'mixer' };
+    if (session.open) return { page: 'session' };
+    return null;
+  },
+});
+add({ id: 'help', name: 'Help: the manual, every device and the keyboard shortcuts', keys: ['F1'], run: () => help.toggle() });
 add({ id: 'record-session', name: 'Record the Session into the Arrangement (again to stop)', keys: ['Shift+F9'], run: () => session.toggleArrangementRecord() });
 add({ id: 'session-record', name: 'Session Record: armed tracks record into the selected scene\'s slots', when: () => session.open, run: () => session.sessionRecord() });
 add({ id: 'stop-all', name: 'Stop all clips (Session View)', run: () => session.stopAllClips() });
@@ -2958,4 +2974,4 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, retLanes, chainNav }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav }; // for the console and the browser test
