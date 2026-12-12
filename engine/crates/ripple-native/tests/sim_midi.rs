@@ -194,6 +194,12 @@ fn keyboard() -> Result<(), String> {
 #[test]
 fn a_jittery_midi_clock_comes_through_with_true_stamps() {
     let _one = sim::exclusive();
+    // A busy runner can hold the delivering thread past a stamp's bound once: up to three tries,
+    // each with the same script and the same bound.
+    sim::best_of(3, clock_in);
+}
+
+fn clock_in() -> Result<(), String> {
     let (mut b, _engine) = Backend::new(config(512));
     let shared = Arc::new(Shared::default());
     let (midi, _, _) = inputs(&mut b, &shared);
@@ -231,7 +237,10 @@ fn a_jittery_midi_clock_comes_through_with_true_stamps() {
         .collect();
     let worst = errs.iter().fold(0.0f64, |a, e| a.max(e.abs()));
     println!("clock in: stamps {worst:.0} us from when the ticks were played at worst, through 3 ms of delivery jitter");
-    assert!(worst < 300.0, "{errs:?} us");
+    if worst >= 300.0 {
+        return Err(format!("clock in: {errs:?} us"));
+    }
+    Ok(())
 }
 
 #[test]

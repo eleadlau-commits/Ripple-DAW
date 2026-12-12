@@ -163,15 +163,21 @@ impl Shared {
         self.main.has_work() || self.nest.has_work()
     }
 
-    /// Wakes up to `n` parked workers.
+    /// Wakes up to `n` parked workers: whichever are parked, not only the first `n` (a worker
+    /// that forks, or one still busy, is skipped over rather than counted).
     fn wake(&self, n: usize) {
         let Some(threads) = self.threads.get() else {
             return;
         };
-        for (w, t) in threads.iter().enumerate().take(n) {
+        let mut woken = 0;
+        for (w, t) in threads.iter().enumerate() {
+            if woken >= n {
+                break;
+            }
             let flag = &self.sleeping[w].0;
             if flag.load(Ordering::SeqCst) && flag.swap(false, Ordering::SeqCst) {
                 t.unpark();
+                woken += 1;
             }
         }
     }
