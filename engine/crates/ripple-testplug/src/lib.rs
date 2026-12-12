@@ -324,7 +324,8 @@ impl IAudioProcessorTrait for GainProcessor {
         let mut echo = None;
         // Hidden parameter 5: crash on demand (a value of 0.5 or more aborts the process), for
         // the host's plug-in sandbox tests. Hidden parameter 6: crash on the block numbered its
-        // value times 1000, counted from the plug-in's first (0.1: its 100th).
+        // value times 1000, counted from the plug-in's first (0.1: its 100th). Hidden parameter
+        // 7: a stall (below).
         let block = self.blocks.fetch_add(1, Ordering::Relaxed) + 1;
         if block == self.crash_at.load(Ordering::Relaxed) {
             std::process::abort();
@@ -369,6 +370,20 @@ impl IAudioProcessorTrait for GainProcessor {
                                 if at > 0 && at <= block {
                                     std::process::abort();
                                 }
+                            }
+                        }
+                        // Hidden parameter 7: this block takes its value times 10 ms (a
+                        // plug-in that stalls once), for the sandbox's late-answer tests.
+                        7 if point_count > 0 => {
+                            let mut sample_offset = 0;
+                            let mut value = 0.0;
+                            if param_queue.getPoint(point_count - 1, &mut sample_offset, &mut value)
+                                == kResultTrue
+                                && value > 0.0
+                            {
+                                std::thread::sleep(std::time::Duration::from_secs_f64(
+                                    value * 0.01,
+                                ));
                             }
                         }
                         0 => {

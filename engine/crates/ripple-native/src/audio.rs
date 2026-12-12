@@ -848,6 +848,9 @@ impl OutputCallback {
                 });
             }
         }
+        // Waits for sandboxed plug-ins begun from here on (workers rendering ahead) have their
+        // own limits again, until the next callback starts.
+        ripple_vst3::sandbox::end_callback();
         let ns = start.elapsed().as_nanos() as u64;
         s.callbacks.fetch_add(1, Ordering::Relaxed);
         s.busy_ns.fetch_add(ns, Ordering::Relaxed);
