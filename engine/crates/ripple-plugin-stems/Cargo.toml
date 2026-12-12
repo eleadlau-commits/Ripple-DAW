@@ -1,0 +1,29 @@
+[package]
+name = "ripple-plugin-stems"
+description = "Ripple Stems: Demucs v4 stem separation through ONNX Runtime, as an ARA 2 VST3 plug-in, an offline render-stems pass (ripple-stems) and the desktop app's Separate to Stems."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "ripple-stems"
+path = "src/bin/ripple-stems.rs"
+
+[dependencies]
+ripple-ara = { path = "../ripple-ara" }
+ripple-plugin = { path = "../ripple-plugin" }
+vst3 = "0.3"
+serde_json = "1"
+sha2 = "0.11"
+# ONNX Runtime (MIT) through pyke's `ort` (MIT OR Apache-2.0), loaded at run time from
+# Microsoft's own build of the library (onnxruntime.dll beside the app or the plug-in), so
+# nothing is downloaded or linked while building.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+
+[dev-dependencies]
+ripple-engine = { path = "../ripple-engine" }
+ripple-vst3 = { path = "../ripple-vst3" }
+libloading = "0.8"

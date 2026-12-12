@@ -84,10 +84,15 @@ track muted; one undo. Fast is one pass, Best two (about twice as long). **Conve
 Melody / Drums to New MIDI Track** transcribes what the clip plays onto a new MIDI track below
 it: harmony with Spotify's Basic Pitch (Apache-2.0) on Keys, melody with our own pitch tracker
 (YIN) on Lead, drums with our own onset detector as kick, snare and hi-hat on the Ripple Kit's
-Drum Rack. Everything runs in a worker with progress and Cancel, through ONNX Runtime Web
-(WebGPU, else WebAssembly), in the browser and the desktop app alike. The first separation
-downloads the model and ONNX Runtime (about 200 MB) after asking, checks them against their
-SHA-256 and keeps them on the computer; Basic Pitch's model (230 kB) ships with the app. The
+Drum Rack. Everything runs with progress and Cancel: in the browser in a worker, through ONNX
+Runtime Web (WebGPU, else WebAssembly); in the desktop app the separation is the app's own
+(**Ripple Stems**, `engine/crates/ripple-plugin-stems`: the same Demucs through ONNX Runtime on
+every core but one). The stems always add up to the recording (what Demucs misses is shared
+out among them by loudness). The first separation downloads the model (and in the browser ONNX
+Runtime, about 200 MB in all) after asking, checks them against their SHA-256 and keeps them on
+the computer; Basic Pitch's model (230 kB) ships with the app. Ripple Stems is also an **ARA 2
+VST3 plug-in** for other hosts (each clip played back as its stems, with a level for each) and
+a terminal program, `ripple-stems song.wav` (see `docs/plugin.md`). The
 Demucs model is exported by `tools/models/export_htdemucs.py` (the **Models** workflow) and
 served with the app under `/models/`. Also in the palette (Ctrl+K).
 

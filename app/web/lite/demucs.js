@@ -16,7 +16,11 @@
 //    hops, the STFT, the Nyquist bin and two frames each side dropped) and its complex-as-
 //    channels form (_magnitude) go to the network with the segment (time branch); what comes
 //    back is turned into audio (_mask, _ispec) and the two branches added;
-// 5. the stems are scaled back and resampled to 48 kHz.
+// 5. the stems are scaled back and resampled to 48 kHz;
+// 6. what the four stems miss of the mix (Demucs's stems never add up exactly) is shared out
+//    among them in proportion to each one's loudness at that moment (shareResidual), so they
+//    always add back up to the recording. The desktop app's separation
+//    (engine/crates/ripple-plugin-stems, demucs.rs) is this file in Rust, step for step.
 //
 // The network itself (tools/models/export_htdemucs.py) runs in ONNX Runtime; `run` is handed
 // in, so the tests drive all of this with a stand-in.
@@ -192,6 +196,34 @@ function seeded(seed) {
   };
 }
 
+// Shares out what `stems` (Float32Arrays) miss of `mix` (one channel), so they add up to it:
+// each sample's residual goes to the stems in proportion to their energy around it (per window
+// of `window` samples, the proportions eased linearly from one window's centre to the next, an
+// equal share where all are silent). The proportions add to 1 at every sample.
+export function shareResidual(mix, stems, window = RESIDUAL_WINDOW) {
+  const n = mix.length, S = stems.length;
+  if (!n || !S) return;
+  const windows = Math.ceil(n / window);
+  const share = new Float64Array(windows * S);
+  for (let w = 0; w < windows; w++) {
+    const a = w * window, b = Math.min(n, (w + 1) * window);
+    const e = stems.map((x) => { let t = 0; for (let i = a; i < b; i++) t += x[i] * x[i]; return t; });
+    const total = e.reduce((p, q) => p + q, 0);
+    for (let k = 0; k < S; k++) share[w * S + k] = total > 1e-20 ? e[k] / total : 1 / S;
+  }
+  const centre = (w) => w * window + (Math.min(n, (w + 1) * window) - w * window) / 2;
+  for (let i = 0; i < n; i++) {
+    let residual = mix[i];
+    for (const x of stems) residual -= x[i];
+    const w = Math.floor(i / window);
+    const [w0, w1] = i < centre(w) && w > 0 ? [w - 1, w] : [w, Math.min(w + 1, windows - 1)];
+    const c0 = centre(w0), c1 = centre(w1);
+    const t = w1 === w0 ? 0 : Math.min(1, Math.max(0, (i - c0) / (c1 - c0)));
+    for (let k = 0; k < S; k++) stems[k][i] += residual * (share[w0 * S + k] * (1 - t) + share[w1 * S + k] * t);
+  }
+}
+export const RESIDUAL_WINDOW = 1024;
+
 // The whole separation of a 48 kHz recording: { drums, bass, other, vocals } each
 // { left, right } at 48 kHz, as long as the input. `run` is the network (see separateSegment);
 // `progress(share)` reports 0..1; `cancelled()` stops between segments (throws 'cancelled').
@@ -227,6 +259,8 @@ export async function separate(left, right, run, { quality = 'fast', rate = 4800
     const a = resample(stems[s][0], MODEL_RATE, rate), b = resample(stems[s][1], MODEL_RATE, rate);
     out[name] = { left: fit(a, left.length), right: fit(b, left.length) };
   });
+  shareResidual(left, SOURCES.map((k) => out[k].left));
+  shareResidual(right || left, SOURCES.map((k) => out[k].right));
   progress(1);
   return out;
 }
