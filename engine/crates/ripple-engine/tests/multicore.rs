@@ -1169,25 +1169,11 @@ fn instrument_and_drum_rack_chains_side_by_side_bit_for_bit() {
     );
 }
 
-/// Track 0 plays a clip through a CV LFO sending to the interface's output 1 (M23 W3, on W2's
-/// bus); with `out` 0 it sends nothing. Every callback's mix and what reached output 1, and
-/// how deep the track went ahead (eight blocks asked, with gaps between the callbacks).
-fn cv_track(workers: usize, ahead: bool, out: u8) -> (Vec<f32>, Vec<f32>, u64) {
-    use ripple_engine::external;
+/// The CV LFO's settings, sending to output `out` (0: none).
+fn lfo_floats(out: u8) -> (u16, Vec<f32>) {
     use ripple_engine::kinds::cv_lfo;
     use ripple_engine::modulators::LfoSettings;
-    let bus = external::open();
-    bus.attach(2, 4);
-    let (mut e, mut ctl) = engine(workers, 128);
-    e.set_interface(true);
-    e.set_anticipative(ahead);
-    e.set_anticipative_depth(8);
-    ctl.send(Command::AddClip {
-        track: 0,
-        clip: Clip::whole(1, 0, noise(11, 48_000 * 20, 0.4)),
-    })
-    .unwrap();
-    let lfo = cv_lfo::CvLfoSettings {
+    let s = cv_lfo::CvLfoSettings {
         lfo: LfoSettings {
             on: true,
             hz: 3.0,
@@ -1195,9 +1181,32 @@ fn cv_track(workers: usize, ahead: bool, out: u8) -> (Vec<f32>, Vec<f32>, u64) {
         },
         out,
         ..Default::default()
-    }
-    .to_floats();
-    let device = ctl.device(cv_lfo::CODE, true, &lfo);
+    };
+    (cv_lfo::CODE, s.to_floats().to_vec())
+}
+
+/// Track 0 plays a clip through `device` (M23 W3's CV set, on W2's bus); the engine on an
+/// interface (`io`) or not. Every callback's mix and what reached output 1, how deep the track
+/// went ahead (eight blocks asked, with gaps between the callbacks) and its blocks ahead.
+fn cv_track(
+    workers: usize,
+    ahead: bool,
+    device: (u16, Vec<f32>),
+    io: bool,
+) -> (Vec<f32>, Vec<f32>, u64, u64) {
+    use ripple_engine::external;
+    let bus = external::open();
+    bus.attach(2, 4);
+    let (mut e, mut ctl) = engine(workers, 128);
+    e.set_interface(io);
+    e.set_anticipative(ahead);
+    e.set_anticipative_depth(8);
+    ctl.send(Command::AddClip {
+        track: 0,
+        clip: Clip::whole(1, 0, noise(11, 48_000 * 20, 0.4)),
+    })
+    .unwrap();
+    let device = ctl.device(device.0, true, &device.1);
     assert!(device.is_some());
     ctl.send(Command::SetDevice {
         track: 0,
@@ -1227,17 +1236,20 @@ fn cv_track(workers: usize, ahead: bool, out: u8) -> (Vec<f32>, Vec<f32>, u64) {
         }
         deepest = deepest.max(e.ahead_depth_now());
     }
-    assert_eq!(e.ahead_stats().missed, 0);
-    (mix, cv, deepest)
+    let s = e.ahead_stats();
+    assert_eq!(s.missed, 0);
+    (mix, cv, deepest, s.tracks)
 }
 
-/// A track whose CV device sends to the interface every block (`Unit::always`) goes one block
-/// ahead at most, and what it sends and plays is bit for bit the one-thread run's; without the
-/// output the same track goes deep.
+/// On an interface, a track whose CV device sends to it every block (`Unit::always`) goes one
+/// block ahead at most, and what it sends and plays is bit for bit the one-thread run's;
+/// without the output the same track goes deep. One whose device hears the interface (CV In:
+/// `Unit::live_only`) runs in the callback; with no interface it may go ahead (it hears
+/// silence there).
 #[test]
 fn a_track_sending_cv_goes_one_block_ahead_and_stays_the_same() {
-    let (one, one_cv, _) = cv_track(0, false, 1);
-    let (many, many_cv, deepest) = cv_track(3, true, 1);
+    let (one, one_cv, _, _) = cv_track(0, false, lfo_floats(1), true);
+    let (many, many_cv, deepest, _) = cv_track(3, true, lfo_floats(1), true);
     assert!(one_cv.iter().any(|&x| x != 0.0), "the LFO reaches output 1");
     assert!(one.iter().any(|&x| x.abs() > 0.01), "the clip sounds");
     assert!(deepest <= 1, "one block ahead at most ({deepest})");
@@ -1251,7 +1263,25 @@ fn a_track_sending_cv_goes_one_block_ahead_and_stays_the_same() {
         .zip(&many_cv)
         .position(|(a, b)| a.to_bits() != b.to_bits());
     assert_eq!(first, None, "the CV differs at sample {first:?}");
-    let (_, quiet, deep) = cv_track(3, true, 0);
+    let (_, quiet, deep, _) = cv_track(3, true, lfo_floats(0), true);
     assert!(quiet.iter().all(|&x| x == 0.0));
     assert!(deep >= 4, "without an output the track goes deep ({deep})");
+
+    use ripple_engine::kinds::cv_in;
+    let cv_in = cv_in::CvInSettings {
+        on: true,
+        input: 1,
+        ..Default::default()
+    };
+    let cv_in = (cv_in::CODE, cv_in.to_floats().to_vec());
+    let (_, _, _, ahead) = cv_track(3, true, cv_in.clone(), true);
+    assert_eq!(
+        ahead, 0,
+        "a track hearing the interface runs in the callback"
+    );
+    let (_, _, deep, ahead) = cv_track(3, true, cv_in, false);
+    assert!(
+        ahead > 0 && deep >= 4,
+        "with no interface it goes ahead ({ahead}, {deep})"
+    );
 }

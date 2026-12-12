@@ -3651,15 +3651,41 @@ impl Engine {
             return;
         }
         let (clock, head) = (self.clock, a.head);
-        // The tracks that go ahead; one starting afresh starts at this block.
+        // The tracks that go ahead; one starting afresh starts at this block. A track with an
+        // audio input goes one block ahead, so arming it is heard in the next block; so does
+        // one whose devices send to the interface (a CV device's levels, a CV Instrument,
+        // [`external`]): no more than a block before it is heard, as with one block ahead.
         a.live.clear();
         for (ti, t) in self.tracks.iter().enumerate().take(nt) {
-            if a.untouched(ti, clock) && ahead_eligible(t, &self.routing, ti) {
-                a.live.push(ti);
-                let d = &a.batch.done[ti];
-                if d.load(Ordering::Relaxed) < head {
-                    d.store(head, Ordering::Relaxed);
+            if !a.untouched(ti, clock) || !ahead_eligible(t, &self.routing, ti) {
+                continue;
+            }
+            // The interface's devices only matter on one: without it the External devices
+            // pass their sound through, CV In hears silence and nothing is sent.
+            let (live_io, sends_io) = match self.io_on {
+                false => (false, false),
+                true => {
+                    let (live, always) = if t.units.on {
+                        t.units.io_use()
+                    } else {
+                        (false, false)
+                    };
+                    let inst = t.instrument;
+                    (
+                        live || (inst && t.inst.live_only()),
+                        always || (inst && t.inst.sends_io()),
+                    )
                 }
+            };
+            // Devices hearing the interface's inputs run in the callback ([`external`]).
+            if live_io {
+                continue;
+            }
+            a.live.push(ti);
+            a.shallow[ti] = h > 1 && (t.input.is_some() || sends_io);
+            let d = &a.batch.done[ti];
+            if d.load(Ordering::Relaxed) < head {
+                d.store(head, Ordering::Relaxed);
             }
         }
         // Block by block, so every track's next block comes before any track's one after.
@@ -3670,18 +3696,7 @@ impl Engine {
             }
             let number = head + k;
             for &ti in &a.live {
-                // A track with an audio input goes one block ahead, so arming it is heard in
-                // the next block; so does one whose devices send to the interface (a CV
-                // device's levels, a CV Instrument, [`external`]): no more than a block before
-                // it is heard, as with one block ahead.
-                let t = &self.tracks[ti];
-                let io_out =
-                    (t.units.on && t.units.always()) || (t.instrument && t.inst.sends_io());
-                let deep = if t.input.is_some() || io_out {
-                    1
-                } else {
-                    h as u64
-                };
+                let deep = if a.shallow[ti] { 1 } else { h as u64 };
                 if k < deep && a.batch.done[ti].load(Ordering::Relaxed) <= number {
                     a.batch.list[count] = (ti as u32, number);
                     count += 1;
@@ -7248,7 +7263,5 @@ fn ahead_eligible(t: &Track, rt: &Routing, ti: usize) -> bool {
             .chain(t.chain_players.iter())
             .flatten()
             .any(|p| p.live_only())
-        // Devices hearing the interface's inputs ([`external`]).
-        && !(t.units.on && t.units.live_only())
-        && !(t.instrument && t.inst.live_only())
+    // (And no device hearing the interface's inputs: `ahead_launch` asks that on an interface.)
 }

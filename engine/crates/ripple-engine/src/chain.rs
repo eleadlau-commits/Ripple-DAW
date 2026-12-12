@@ -1410,6 +1410,19 @@ impl FreeChain {
         self.order.entries().iter().any(|&e| e >= INSERT_BASE)
     }
 
+    /// [`FreeChain::live_only`] and [`FreeChain::always`] in one pass (for anticipative
+    /// processing, which asks both of every track as it hands out blocks).
+    pub fn io_use(&self) -> (bool, bool) {
+        let (mut live, mut always) = (false, false);
+        for i in self.pool[..self.used.min(self.pool.len())].iter().flatten() {
+            if i.on {
+                live |= i.unit.live_only();
+                always |= i.unit.always();
+            }
+        }
+        (live, always)
+    }
+
     /// Whether a device here, on, sends to the interface every block ([`Unit::always`]).
     pub fn always(&self) -> bool {
         self.pool[..self.used.min(self.pool.len())]

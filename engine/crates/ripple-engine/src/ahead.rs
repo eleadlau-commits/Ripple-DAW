@@ -347,6 +347,9 @@ pub(crate) struct Ahead {
     pub batch: Box<AheadBatch>,
     /// A routing level's tracks that are not ahead (room for every track).
     pub live: Vec<usize>,
+    /// Per track, as a batch goes out: it goes one block ahead only (an audio input, a device
+    /// sending to the interface).
+    pub shallow: Vec<bool>,
 }
 
 impl Ahead {
@@ -365,6 +368,7 @@ impl Ahead {
             stats: AheadStats::default(),
             batch: Box::new(AheadBatch::new(tracks, ring)),
             live: Vec::with_capacity(all),
+            shallow: vec![false; all],
         }
     }
 
