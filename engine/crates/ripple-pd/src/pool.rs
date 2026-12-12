@@ -137,12 +137,22 @@ pub fn counts() -> (usize, usize) {
 }
 
 /// Before any audio-side call into Pd.
+///
+/// The count must be seen before the call reads any of Pd's tables, or [`grow`] could find it
+/// at zero and free a table this tick is about to read (a store-buffering race: the control
+/// side stores the new table, fences and reads the count; this side adds to the count and
+/// reads the table). Each side needs a full fence between its write and its read. On x86 the
+/// locked add is one; elsewhere (ARM: an `ldaxr`/`stlxr` pair lets a later load pass the store)
+/// it takes a fence of its own.
 #[inline]
 pub(crate) fn enter() {
     INSIDE.fetch_add(1, SeqCst);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    fence(SeqCst);
 }
 
-/// After an audio-side call.
+/// After an audio-side call: its reads of Pd's tables are done before the count drops (the
+/// release half of the subtraction), so the control side that sees zero may free them.
 #[inline]
 pub(crate) fn leave() {
     INSIDE.fetch_sub(1, SeqCst);
