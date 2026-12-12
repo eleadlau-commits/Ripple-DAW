@@ -24,6 +24,7 @@ import { tensionCard } from './devices-tension.js';
 import { splitStrip } from './racks-split-ui.js';
 import { araLanes } from './ara.js';
 import { cardMeters } from './cpumeter.js';
+import { openContextual } from './contextual.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -653,11 +654,18 @@ export function createDevices({ root, song, engine, change, ui }) {
     if (!plug && !head.querySelector('.dev-save') && d.kind !== 'drumSampler') head.append(saveButton(d.kind, t.lane, d.id));
     const title = head.querySelector('.dev-title');
     title.classList.add('grab');
-    title.title = 'Drag to move this device along the chain (or into a rack’s chain)';
+    // Contextual Browsing (contextual.js): a click (no drag) on the title opens the browser on
+    // what fits in this device's place. Not a plug-in's, nor an instrument inside a rack.
+    const topInst = L.topInstrument(t.devices)?.id === d.id;
+    const browsable = !plug && !(into && L.isPlainInstrument(d.kind)) && d.kind !== 'drumSampler';
+    title.title = browsable ? 'Click to browse what fits here (Contextual Browsing); drag to move this device along the chain (or into a rack’s chain)' : 'Drag to move this device along the chain (or into a rack’s chain)';
+    if (browsable) title.classList.add('ctx-able');
     title.onpointerdown = (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      const x0 = e.clientX, y0 = e.clientY;
+      let moved = false;
       el.classList.add('moving');
       const mark = h('div', 'chain-mark');
       let drop = null; // { list: the container, before: the device element or null (the end) }
@@ -687,12 +695,16 @@ export function createDevices({ root, song, engine, change, ui }) {
         if (!mark.isConnected) root.append(mark);
       };
       const win = el.ownerDocument.defaultView; // this window, or the panel's own (detach.js)
-      const move = (ev) => place(ev.clientX, ev.clientY);
+      const move = (ev) => { if (Math.abs(ev.clientX - x0) + Math.abs(ev.clientY - y0) > 4) moved = true; if (moved) place(ev.clientX, ev.clientY); };
       const up = () => {
         win.removeEventListener('pointermove', move);
         win.removeEventListener('pointerup', up);
         mark.remove();
         el.classList.remove('moving');
+        if (!moved) {
+          if (browsable) openContextual({ lane: t.lane, id: topInst && !into ? null : d.id, kind: d.kind, inst: topInst && !into, name: L.deviceName(d) });
+          return;
+        }
         if (!drop || drop.before === el) return;
         const target = drop.box === root ? null : { rack: drop.box.dataset.rack, chain: Number(drop.box.dataset.chain) };
         const list = target ? L.subChains(L.findDevice(t.devices, target.rack))[target.chain].devices : t.devices;
@@ -2360,7 +2372,9 @@ export function createDevices({ root, song, engine, change, ui }) {
       const banner = h('div', 'frozen-banner');
       const g = inside != null ? ui.tracks[inside] : null;
       banner.append(h('span', 'frozen-text', g
-        ? `❄ ${t.name} is in ${g.name}, which is frozen: the group plays its recording; this track rests.`
+        ? (L.sendsOnly(t)
+          ? `❄ ${t.name} is in ${g.name}, which is frozen: the group plays its recording; this track plays its own into its sends.`
+          : `❄ ${t.name} is in ${g.name}, which is frozen: the group plays its recording; this track rests.`)
         : `❄ ${t.name} is frozen: it plays its recording; its instrument and devices${t.group ? ' and its tracks' : ''} are bypassed.`));
       const un = h('button', 'frozen-unfreeze', g ? `Unfreeze ${g.name}` : 'Unfreeze');
       un.onclick = () => change('Unfreeze track', (w, r) => L.setFrozen(w, r, g ? inside : t.lane, null));

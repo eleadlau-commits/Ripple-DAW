@@ -2074,6 +2074,7 @@ dependencies = [
 name = "ripple-engine"
 version = "0.1.0"
 dependencies = [
+ "ripple-pd",
  "rtrb",
 ]
 
@@ -2110,6 +2111,13 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+]
+
+[[package]]
+name = "ripple-pd"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

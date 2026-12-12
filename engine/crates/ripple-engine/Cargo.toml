@@ -7,3 +7,5 @@ license.workspace = true
 
 [dependencies]
 rtrb = "0.3"
+# Pure Data patches as devices (kinds/pd_*.rs); the browser build has no libpd.
+ripple-pd = { path = "../ripple-pd" }

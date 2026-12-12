@@ -240,6 +240,9 @@ pub fn record_seconds(played_ns: u64, clock: &ClockPoint) -> f64 {
 #[derive(Debug, Clone)]
 pub struct Router {
     held: [Tracks; 128],
+    /// The MPE channels (bit `channel`, plus one) holding each pitch: one finger's note-off
+    /// leaves the others' notes sounding (M21 referee bug 3).
+    fingers: [u32; 128],
     /// The tracks the sustain pedal went down on.
     pedal: Tracks,
 }
@@ -248,6 +251,7 @@ impl Default for Router {
     fn default() -> Self {
         Self {
             held: [Tracks::default(); 128],
+            fingers: [0; 128],
             pedal: Tracks::default(),
         }
     }
@@ -285,14 +289,43 @@ impl Router {
     /// The (track, velocity) pairs a note becomes, given the tracks listening (`targets`, one
     /// bit per track): a note-on goes to them (ending the same pitch first where it still
     /// sounds), a note-off to where its note-on went.
-    pub fn route(
+    pub fn route(&mut self, pitch: u8, velocity: u8, targets: Tracks, out: impl FnMut(usize, f32)) {
+        self.route_channel(pitch, velocity, 0, targets, out)
+    }
+
+    /// [`Router::route`] for a note on MPE channel `channel` (plus one; 0: none, as `route`).
+    /// A note-on on a channel ends only that channel's note on the pitch; a note-off goes
+    /// where the pitch was sent, and the pitch is let go once its last channel lifts.
+    pub fn route_channel(
         &mut self,
         pitch: u8,
         velocity: u8,
+        channel: u8,
         targets: Tracks,
         mut out: impl FnMut(usize, f32),
     ) {
         let p = pitch as usize & 127;
+        if channel > 0 {
+            let bit = 1u32 << (channel & 31);
+            let had = self.fingers[p] & bit != 0;
+            if had {
+                // Its own channel's note ends (a note-on again, or its note-off).
+                for t in self.held[p].iter() {
+                    out(t, 0.0);
+                }
+                self.fingers[p] &= !bit;
+            }
+            if velocity > 0 {
+                self.fingers[p] |= bit;
+                self.held[p] = self.held[p].or(targets);
+                for t in targets.iter() {
+                    out(t, velocity as f32 / 127.0);
+                }
+            } else if self.fingers[p] == 0 {
+                self.held[p] = Tracks::default();
+            }
+            return;
+        }
         let held = std::mem::take(&mut self.held[p]);
         for t in held.iter() {
             out(t, 0.0);
@@ -451,22 +484,28 @@ impl State {
         let live = &mut self.live;
         let targets = self.targets.load();
         match a {
-            Action::Note { pitch, velocity } => {
+            Action::Note {
+                pitch,
+                velocity,
+                channel: id,
+            } => {
                 // A mapped note presses its control; a note-off still ends one held from before.
                 let targets = if self.mapped.note(device, channel, pitch) {
                     Tracks::default()
                 } else {
                     targets
                 };
-                self.router.route(pitch, velocity, targets, |track, v| {
-                    live.send(LiveNote {
-                        track,
-                        pitch,
-                        velocity: v,
-                        at,
-                        kind: EventKind::Note,
+                self.router
+                    .route_channel(pitch, velocity, id, targets, |track, v| {
+                        live.send(LiveNote {
+                            track,
+                            pitch,
+                            velocity: v,
+                            at,
+                            kind: EventKind::Note,
+                            channel: id,
+                        });
                     });
-                });
                 (self.on_note)(
                     device,
                     channel,
@@ -494,12 +533,18 @@ impl State {
                                 velocity: value,
                                 at,
                                 kind,
+                                channel: 0,
                             });
                         });
                 }
                 (self.on_control)(device, channel, kind, number, value);
             }
-            Action::Expr { kind, pitch, value } => {
+            Action::Expr {
+                kind,
+                pitch,
+                value,
+                channel: id,
+            } => {
                 // To where the note went, whatever listens now.
                 for track in self.router.held(pitch).iter() {
                     live.send(LiveNote {
@@ -508,6 +553,7 @@ impl State {
                         velocity: value,
                         at,
                         kind,
+                        channel: id,
                     });
                 }
                 (self.on_control)(device, channel, kind, pitch, value);

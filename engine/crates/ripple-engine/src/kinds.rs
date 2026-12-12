@@ -57,6 +57,9 @@ registry! {
         looplet,
         collision,
         meld,
+        pd_effect,
+        pd_midi,
+        pd_instrument,
     ],
 }
 

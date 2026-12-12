@@ -77,6 +77,7 @@ pub fn touches(c: &Command) -> Touch {
         C::SetTrackGain { track, .. }
         | C::SetTrackPan { track, .. }
         | C::SetTrackMute { track, .. }
+        | C::SetTrackSendsOnly { track, .. }
         | C::SetTrackSolo { track, .. }
         | C::AddClip { track, .. }
         | C::AddWarpedClip { track, .. }
@@ -110,6 +111,7 @@ pub fn touches(c: &Command) -> Touch {
         | C::SetPlugin { track, .. }
         | C::NoteOff { track, .. }
         | C::Control { track, .. }
+        | C::Played { track, .. }
         | C::SetInstrumentKind { track, .. }
         | C::SetSampler { track, .. }
         | C::SetSamplerZone { track, .. }

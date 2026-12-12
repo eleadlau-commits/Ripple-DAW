@@ -399,6 +399,53 @@ the public Live 12 manual's chapters of the same names; nothing was taken from A
 | Meld's FM engine | J. Chowning, "The synthesis of complex audio spectra by means of frequency modulation", JAES 21(7), 1973 |
 | Meld's filter (zero-delay-feedback state-variable filter) | A. Simper, "Linear trapezoidal integrated SVF" (Cytomic, 2013) |
 
+## Pure Data and libpd (`engine/crates/ripple-pd/vendor/libpd`; the Patch devices)
+
+Vendored source, built by `engine/crates/ripple-pd/build.rs`; desktop only (not in the browser
+build). Pure Data 0.56.5 (https://github.com/pure-data/pure-data, commit
+f009fd8d7b537e209e09898d487fdf1bf547da2b): `src/` (the core, without `m_memory.c`, which
+`csrc/ripple_memory.c` replaces) and `extra/` (`bob~`, `bonk~`, `choice`, `fiddle~`, `loop~`,
+`lrshift~`, `pique`, `sigmund~`). libpd (https://github.com/libpd/libpd, commit
+ba0dc63262901d658af8bbda5e619a60fa975e78): `libpd_wrapper/` (`z_libpd`, `z_hooks`,
+`x_libpdreceive`, `s_libpdmidi`). Both are under the Standard Improved BSD License (BSD-3), each
+with its `LICENSE.txt`. Every vendored file was checked: none carries a GPL, LGPL or AGPL notice.
+Files with their own notice: `x_vexp*.c` (expr, IRCAM; points to the BSD `LICENSE.txt`),
+`d_fft_fftsg.c` (Takuya Ooura's FFT, free use with notice), `s_utf8.c` (public domain), and
+`extra/choice` and `extra/loop~` (permissive notices in the files). Ripple's own code around them
+(`csrc/`, `src/`) is Ripple's.
+
+```
+This software is copyrighted by Miller Puckette and others.  The following
+terms (the "Standard Improved BSD License") apply to all files associated with
+the software unless explicitly disclaimed in individual files:
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above  
+   copyright notice, this list of conditions and the following 
+   disclaimer in the documentation and/or other materials provided
+   with the distribution.
+3. The name of the author may not be used to endorse or promote
+   products derived from this software without specific prior 
+   written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHOR
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,   
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
+IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+THE POSSIBILITY OF SUCH DAMAGE.
+```
 ## Ripple's plug-ins (M22: `engine/crates/ripple-plugin`, `ripple-plugin-spectral`; `docs/plugin.md`)
 
 | What | Source |

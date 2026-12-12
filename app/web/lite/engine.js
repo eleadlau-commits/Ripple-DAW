@@ -6,7 +6,7 @@ import { createWarper } from './warp.js';
 import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats } from './mixwasm.js';
 import { simplerFloats } from '../../../core/sound4.js';
 import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
-import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE } from '../../../core/lite.js';
+import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE, sendsOnly } from '../../../core/lite.js';
 import { WASM_ENV } from './wasmenv.js';
 import { CPU_ROW } from './cpumeter.js';
 
@@ -328,11 +328,13 @@ export class EngineLink {
     if (velocity > 0) { await this.start(); await this.ctx.resume?.(); }
     this.send({ type: 'audition', track, pitch, velocity });
   }
-  noteOn(track, pitch, velocity) { this.send({ type: 'note', track, pitch, velocity }); }
-  noteOff(track, pitch) { this.send({ type: 'note', track, pitch, velocity: 0 }); }
+  // `channel`: an MPE note's channel plus one (0: none), so two fingers on one pitch are two
+  // notes (Command::Played).
+  noteOn(track, pitch, velocity, channel = 0) { this.send({ type: 'note', track, pitch, velocity, ...(channel ? { channel } : {}) }); }
+  noteOff(track, pitch, channel = 0) { this.send({ type: 'note', track, pitch, velocity: 0, ...(channel ? { channel } : {}) }); }
   // A controller played live: kind 0 a CC (`number`), 1 pitch bend, 2 channel pressure; value
   // 0..1 (a bend's -1..1). Heard on a track that is listening, as notes are.
-  control(track, kind, number, value) { this.send({ type: 'control', track, kind, number, value }); }
+  control(track, kind, number, value, channel = 0) { this.send({ type: 'control', track, kind, number, value, ...(channel ? { channel } : {}) }); }
   // The notes and CCs mapped to the page's controls (the desktop app doesn't play them).
   midiMapped() {}
   // Session view: plays `clip` on a loop on a track from timeline frame `at`, or stops it there
@@ -393,15 +395,20 @@ export class EngineLink {
   // 500-track song would otherwise post 2000 messages to say nothing).
   // `active` false: the engine skips the track whole (deactivated; core/lite.js restingLanes).
   // An engine starts with every track on, so only a change from that is sent.
-  track(lane, { gain, pan, mute, solo, active }) {
+  // A frozen group's track with its own recording (`frozen.sends`, core/lite.js sendsOnly) is
+  // heard only through its sends: the group's recording holds what it gave the bus.
+  track(lane, t) {
+    const { gain, pan, mute, solo, active } = t;
     const was = this.ready() ? this.trackSent.get(lane) : null;
     const on = active !== false;
+    const only = sendsOnly(t);
     if (was?.gain !== gain) this.send({ type: 'gain', track: lane, gain });
     if (was?.pan !== pan) this.send({ type: 'pan', track: lane, pan });
     if (was?.mute !== mute) this.send({ type: 'mute', track: lane, on: mute });
     if (was?.solo !== solo) this.send({ type: 'solo', track: lane, on: solo });
     if ((was ? was.on : true) !== on) this.send({ type: 'active', track: lane, on });
-    if (this.ready()) this.trackSent.set(lane, { gain, pan, mute, solo, on });
+    if (!!was?.only !== only) this.send({ type: 'sendsOnly', track: lane, on: only });
+    if (this.ready()) this.trackSent.set(lane, { gain, pan, mute, solo, on, only });
   }
   // Whether what is sent reaches an engine (the worklet once made; the desktop app's always).
   ready() { return !!this.node; }
