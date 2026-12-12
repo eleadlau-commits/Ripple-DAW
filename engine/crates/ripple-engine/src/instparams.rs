@@ -185,9 +185,20 @@ pub fn count(code: u16) -> usize {
     }
 }
 
-/// The most numbers any holder takes: Analog's settings, the largest registered instrument's
-/// (`kinds::tests` checks every holder against it).
-pub const MOST: usize = crate::analog::ANALOG_FLOATS;
+/// The most numbers any holder takes: the largest registered instrument's settings (M25:
+/// Looplet's, with its tape motor and ping-pong; before, Analog's), checked against every
+/// holder in `kinds::tests`.
+pub const MOST: usize = {
+    let (a, l) = (
+        crate::analog::ANALOG_FLOATS,
+        crate::kinds::looplet::LOOPLET_FLOATS,
+    );
+    if a > l {
+        a
+    } else {
+        l
+    }
+};
 
 /// What automation and macros move of a holder's numbers: `eff` where it differs from the
 /// numbers as set (`base`), NaN (left alone) elsewhere. The instrument's own settings, which

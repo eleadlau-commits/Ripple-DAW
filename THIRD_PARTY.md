@@ -440,6 +440,19 @@ the public Live 12 manual's chapters of the same names; nothing was taken from A
 | Bass's ladder filter (four trapezoidal one-poles, the feedback solved in closed form, the input soft clipped) | V. Zavalishin, *The Art of VA Filter Design*, rev. 2.1.2 (2020), ch. 5; A. Huovilainen, "Non-linear digital implementation of the Moog ladder filter", DAFx-04, 2004 |
 | Poli's chorus (two taps of one delay line swept in opposite phases) | the bucket-brigade chorus's well-known structure (J. Dattorro, "Effect design, part 2: delay-line modulation and chorus", JAES 45(10), 1997) |
 
+## Live 13's small gaps, M25 (`kinds/drum_synth/more.rs`, `kinds/looplet.rs`, `kinds/console_eq.rs`, `kinds/opto_comp.rs`; `core/drumsynth.js`, `core/devices/looplet.js`)
+
+No code from anyone: the arithmetic is Ripple's own, from the published sources below.
+
+| What | Source |
+|---|---|
+| The Drum Synth's nine sound types (rimshot and FX added) and the kinds of model added (vintage kick, acoustic and modal snare, digital hat and cymbal, crackle, guiro, marbles, bongo, timpani, simple drum, FM tone, liquid, metallic, laser, noise sweep); Looplet's ping-pong and its tape stop and reverse artifacts; the classic devices' tube and British class A voicing | Ableton's public Live 13 Beta release notes (https://www.ableton.com/en/release-notes/live-13-beta/), for what they name and describe; no code, no presets, no names copied |
+| Struck bodies as decaying sinusoids (modal synthesis), run as rotating phasors | J. O. Smith, *Physical Audio Signal Processing* (W3K, 2010), "Modal Representation" |
+| The kettle drum's air-loaded modes, the free bar's Euler-Bernoulli modes, snare wires driven by the head | N. H. Fletcher and T. D. Rossing, *The Physics of Musical Instruments*, 2nd ed. (Springer, 1998), §2.15 and §18.2; T. D. Rossing, "Acoustics of percussion instruments" (1992) |
+| The drip (a damped sine whose pitch rises) | K. van den Doel, "Physically-based models for liquid sounds", ACM Transactions on Applied Perception 2(4), 2005 |
+| Looplet's head output following tape speed | Faraday's law of induction, as in M. Camras, *Magnetic Recording Handbook* (1988), ch. 1 |
+| Console EQ's class A drive (biased soft clip, DC blocker) and the Opto's tube stage (a square term) | U. Zölzer (ed.), *DAFX*, 2nd ed. (Wiley, 2011), ch. 4; D. Self, *Small Signal Audio Design*, ch. 2 |
+
 ## Link Audio and the Tempo Follower (M22: `engine/crates/ripple-native/src/link.rs` `audio`, `tap.rs`, `tempo_follow.rs`; `engine/crates/ripple-engine/src/dsp.rs` `Onsets`, `tempo_of_onsets`)
 
 | What | Source |

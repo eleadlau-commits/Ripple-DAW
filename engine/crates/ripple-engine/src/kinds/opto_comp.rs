@@ -7,6 +7,12 @@
 //! detector hears the compressor's own output (feedback), with an optional lift of the upper
 //! mids (Emphasis) so sibilant or bright sounds are held down sooner.
 //!
+//! M25 voices it as the tube compressor-limiter Live 13's release notes describe ("smooth and
+//! warm"): the makeup goes through a tube stage that adds a little second harmonic, more as
+//! the level rises (about 1% at -6 dBFS, 2.5% at full scale; a single-ended triode's even
+//! distortion), with a DC blocker after it; its level and its gain are unchanged. The cell's 10 ms attack and its fast-then-slow,
+//! remembering release were already that kind's.
+//!
 //! Sources (published; no code copied):
 //! * feedback detection and the soft-knee static curve: D. Giannoulis, M. Massberg and
 //!   J. D. Reiss, "Digital dynamic range compressor design: a tutorial and analysis", JAES
@@ -14,7 +20,9 @@
 //! * the two-stage, history-dependent release of photoresistive cells: J. D. Reiss and
 //!   A. P. McPherson, *Audio Effects: Theory, Implementation and Application*, CRC Press 2014,
 //!   ch. 6; manufacturers' published LDR decay curves (resistance recovers fast, then slowly);
-//! * the Emphasis shelf is R. Bristow-Johnson's cookbook high shelf.
+//! * the Emphasis shelf is R. Bristow-Johnson's cookbook high shelf;
+//! * the tube stage's even harmonics: U. Zölzer (ed.), *DAFX*, 2nd ed., Wiley 2011, ch. 4
+//!   ("tube simulation": a square term for the second harmonic).
 //!
 //! Nothing is allocated.
 
@@ -143,6 +151,21 @@ pub fn opto_release_ms(gap: f32, charge: f32) -> f32 {
     }
 }
 
+/// How much square term the tube stage adds (the second harmonic over the first is half
+/// this times the level).
+const TUBE_EVEN: f32 = 0.05;
+
+/// The tube makeup stage's curve before its DC blocker: the sound plus a little of its square
+/// (its peaks held below 1 first, so loud ones add no more than full scale's).
+#[inline]
+pub fn opto_tube(x: f32) -> f32 {
+    let c = crate::kinds::drum_synth::soft_clip(x);
+    x + TUBE_EVEN * c * c
+}
+
+/// The DC blocker's pole after the tube stage (about 5 Hz).
+const DC_POLE: f32 = 0.999_35;
+
 // ---- The DSP ----
 
 /// The cell's attack, ms.
@@ -165,6 +188,8 @@ pub struct OptoComp {
     /// The last frame's gain (the detector hears the output).
     last: f32,
     pub reduction: f32,
+    /// The DC blocker's last input and output, per channel.
+    dc: [[f32; 2]; 2],
 }
 
 impl Default for OptoComp {
@@ -183,6 +208,7 @@ impl Default for OptoComp {
             charge: Default::default(),
             last: Default::default(),
             reduction: Default::default(),
+            dc: [[0.0; 2]; 2],
         }
     }
 }
@@ -205,6 +231,7 @@ impl OptoComp {
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         if !self.s.on {
             (self.env, self.charge, self.last, self.reduction) = (0.0, 0.0, 1.0, 0.0);
+            self.dc = [[0.0; 2]; 2];
             return;
         }
         let (th, limit, mix, gain, att) = (
@@ -246,8 +273,14 @@ impl OptoComp {
             deepest = deepest.min(self.env);
             let g = fast_gain(self.env);
             self.last = g;
-            *l += mix * (*l * g * gain - *l);
-            *r += mix * (*r * g * gain - *r);
+            for (c, v) in [&mut *l, &mut *r].into_iter().enumerate() {
+                let [x1, y1] = &mut self.dc[c];
+                let y = opto_tube(*v * g * gain);
+                let wet = y - *x1 + DC_POLE * *y1;
+                *x1 = y;
+                *y1 = if wet.abs() < 1e-20 { 0.0 } else { wet };
+                *v += mix * (wet - *v);
+            }
         }
         for v in self.z.iter_mut() {
             if !v.is_finite() || v.abs() < 1e-20 {
@@ -284,6 +317,18 @@ mod tests {
 
     fn rms(x: &[f32]) -> f32 {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn the_tube_stage_is_clean_when_quiet_and_warm_when_loud() {
+        assert_eq!(opto_tube(0.0), 0.0);
+        assert!((opto_tube(0.001) - 0.001).abs() < 1e-6);
+        // Loud: the two sides differ (even harmonics), by a little.
+        let d = opto_tube(0.9) + opto_tube(-0.9);
+        assert!(d > 0.03 && d < 0.1, "{d}");
+        // At rest (no reduction, no gain) a quiet sine passes at its level.
+        let (y, _) = run(OptoSettings::default(), &sine(0.05, 48_000));
+        assert!((rms(&y[24_000..]) / rms(&sine(0.05, 24_000)) - 1.0).abs() < 0.01);
     }
 
     #[test]

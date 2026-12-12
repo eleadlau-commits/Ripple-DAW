@@ -1,7 +1,7 @@
 // Console EQ (engine src/kinds/console_eq.rs, code 122): a large-format console channel's full
 // EQ, of Ripple's own design: high and low pass, a low and a high band that are shelves or
-// bells, two sweepable mid bells whose width narrows as their gain grows, a drive stage and an
-// output gain. One of the five Classic dynamics and EQ devices (Live 13's Suite has such a
+// bells, two sweepable mid bells whose width narrows as their gain grows, a drive stage (M25:
+// a class A stage, biased so it adds mostly the second harmonic) and an output gain. One of the five Classic dynamics and EQ devices (Live 13's Suite has such a
 // set; these model no named product). Its kind, card and factory presets (docs/devices.md).
 //
 // Sources (published; no code copied): R. Bristow-Johnson, "Audio EQ Cookbook"; D. Self, Small
@@ -95,7 +95,7 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on 
 
 export default registerDevice({
   key: 'consoleEq',
-  about: 'A large console’s channel EQ: high and low pass, low and high bands that are shelves or bells, and two sweepable mids that narrow as you boost. A drive stage adds colour, and an output gain sets the level.',
+  about: 'A large British console’s channel EQ: high and low pass, low and high bands that are shelves or bells, and two sweepable mids that narrow as you boost. Its class A drive warms the sound with mostly even harmonics, and an output gain sets the level.',
   kind: {
     code: 122, name: 'Console EQ', role: 'audio', settings: (x) => consoleEqOf(x),
     // ConsoleEqSettings::from_floats order.
@@ -117,6 +117,8 @@ export default registerDevice({
     ['Snare Crack', { highPass: true, hpFreq: 70, low: 2, lowFreq: 200, lowBell: true, lowMid: -3, lowMidFreq: 700, high: 4, highFreq: 6000 }],
     ['Acoustic Air', { highPass: true, hpFreq: 60, lowMid: -2, lowMidFreq: 250, high: 3, highFreq: 12000 }],
     ['Driven Bus', { drive: 0.6, low: 1.5, high: 1.5, output: -2 }],
+    ['Class A Drive', { drive: 0.75, output: -3 }],
+    ['Warm Console', { drive: 0.35, low: 1, lowFreq: 100, high: 1, highFreq: 12000 }],
     ['Lo-Fi Band', { highPass: true, hpFreq: 300, lpFreq: 4000, highMid: 4, highMidFreq: 1800, drive: 0.5 }],
   ],
 });
