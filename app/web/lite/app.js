@@ -42,6 +42,9 @@ import { createChainNav } from './chainnav.js';
 import { createInfo } from './info.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import { createConvert } from './convert.js';
+import { createFirstRun } from './firstrun.js';
+import { TEMPLATES, templateOf, buildTemplate } from './templates/index.js';
+import { createEmptyStates } from './empty.js';
 import * as A from '../../../core/arrange.js';
 import { Autosave, idbStore, memoryStore, holdSession, when, projectFolder, recoveryPlan } from './autosave.js';
 import { pack } from '../../../core/bundle.js';
@@ -2989,6 +2992,34 @@ $('versions-box').addEventListener('keydown', (e) => { e.stopPropagation(); if (
 
 // ---- Start ----
 
+// The first run (firstrun.js): audio and MIDI, then a template (templates/); the tour and
+// What's new, also from the palette. Empty views say what to do (empty.js).
+async function openTemplate(id, ask = false) {
+  const tpl = templateOf(id);
+  if (!tpl) return false;
+  if (ask && song.dirty && !confirm('Start a new song? Unsaved changes will be lost.')) return false;
+  autosave.saved();
+  await engine.start();
+  if (tpl.build) await song.open(buildTemplate(id));
+  else { song.newSong(); await song.sync(); }
+  ui.sel = new Set();
+  view.fit(L.endOf(song.clips()));
+  view.scrollY = 0;
+  if (!!tpl.session !== session.open) toggleSession();
+  toast(tpl.build ? `${tpl.name}: press Space to play` : 'New song');
+  return true;
+}
+const firstRun = createFirstRun({ engine, midi, toast: (t) => toast(t), openTemplate });
+// The browser's chosen output, once its engine runs.
+const startEngine = engine.start.bind(engine);
+engine.start = async (...a) => { await startEngine(...a); await firstRun.applyOutput(); };
+add({ id: 'tour', name: 'Take the tour', run: () => firstRun.tour() });
+add({ id: 'whats-new', name: 'What’s new', run: () => firstRun.news() });
+add({ id: 'audio-setup', name: engine.native ? 'Audio and MIDI setup…' : 'Audio output and MIDI…', run: () => firstRun.open({ only: 'audio' }) });
+add({ id: 'new-from-template', name: 'New song from a template…', run: () => firstRun.open({ at: 'start' }) });
+for (const t of TEMPLATES) add({ id: `template-${t.id}`, name: `New song: ${t.name}`, run: () => openTemplate(t.id, true) });
+const emptyStates = createEmptyStates({ song, commands, stage: $('stage'), session: $('session'), devices: $('devices'), browser: $('browser') });
+
 // The keys chosen on this computer, now that every command is in (keymap.js).
 commands.applyOverrides(loadOverrides());
 
@@ -3001,4 +3032,5 @@ if (new URLSearchParams(location.search).has('demo')) {
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
 offerRecovery();
-window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, retLanes, chainNav }; // for the console and the browser test
+firstRun.start();
+window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, retLanes, chainNav, firstRun, emptyStates }; // for the console and the browser test

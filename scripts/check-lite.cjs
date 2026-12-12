@@ -4476,6 +4476,10 @@ const shot = process.argv[3];
     // The controller surface (M23): a stand-in Push 2, in a page of its own.
     await require('./check-lite-surface.cjs')(browser, url, errors);
 
+    // The first run (M24): the flow, a template that plays, the tour skipped for good, empty
+    // states and the "+" menu's desktop-only devices, on a fresh profile of its own.
+    await require('./check-firstrun.cjs')(browser, url, errors);
+
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
     // and a page opened after this one is gone (crashed) offers it back.
     await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Kept safe'; }));
