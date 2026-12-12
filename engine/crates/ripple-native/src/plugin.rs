@@ -90,7 +90,17 @@ impl Control {
         }
     }
 
-    /// Its own window (plug-ins in a sandbox show theirs as knobs on the page only).
+    /// Whether it has a window of its own that can be shown: in the app, or in its sandbox
+    /// (Windows only: the sandbox's window is a Windows window).
+    pub fn has_editor(&self) -> bool {
+        match self {
+            Control::Local(p) => p.has_editor(),
+            Control::Sandboxed(p) => cfg!(windows) && p.has_editor(),
+        }
+    }
+
+    /// The plug-in run in the app itself (its window opens in the app's own; a sandboxed one's
+    /// opens in its sandbox: `SandboxControl::open_editor`).
     pub fn local(&self) -> Option<&Vst3> {
         match self {
             Control::Local(p) => Some(p),

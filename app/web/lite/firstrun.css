@@ -71,7 +71,12 @@
 .empty-actions button { border-color: var(--line); color: #9aa0ad; }
 .empty-actions button:hover { color: var(--text); border-color: #3a4050; }
 .empty-arrangement { left: 50%; top: 46%; transform: translate(-50%, -50%); }
-.empty-session { left: 50%; top: 150px; transform: translateX(-50%); z-index: 2; padding: 14px 18px; border-radius: 12px; background: rgba(11, 12, 16, 0.78); }
+.empty-session { left: 50%; top: 80px; transform: translateX(-50%); z-index: 2; padding: 14px 18px; border-radius: 12px; background: rgba(11, 12, 16, 0.78); }
+.empty-session.compact { padding: 8px 14px; }
+.empty-session.compact span:not(:first-of-type) { display: none; }
+.empty-session.tiny { padding: 4px 12px; gap: 0; }
+.empty-session.tiny b { font-size: 13px; margin: 0; }
+.empty-session.tiny span { display: none; }
 .empty-chain { position: static; align-self: center; flex: none; max-width: 220px; justify-items: start; text-align: left; padding: 0 8px; }
 .empty-browser { position: absolute; left: 0; right: 0; top: 40px; padding: 0 16px; }
 
