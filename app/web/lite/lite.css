@@ -1017,3 +1017,14 @@ button.pt-aud.on { background: var(--c); border-color: var(--c); color: #0d0f14;
 .midi-monitor-row { display: grid; grid-template-columns: 150px 120px 60px 50px; gap: 6px; padding: 1px 4px; color: var(--text); }
 .midi-monitor-row:nth-child(odd) { background: rgba(255, 255, 255, 0.03); }
 .midi-monitor-row.empty { display: block; color: var(--muted, #8a90a0); }
+/* Browser round four: the background analysis's progress, Swap to similar's ‹ ›, a row dragged
+   onto the mixer's device slots. */
+.br-scan { flex: none; display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; }
+.br-scan[hidden] { display: none; }
+.br-scan i { display: block; width: 46px; height: 4px; border-radius: 2px; background: #222632; overflow: hidden; }
+.br-scan b { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.2s; }
+.swap-sim { display: inline-flex; flex: none; gap: 1px; }
+.swap-sim .dev-btn { padding: 0 6px; font-size: 13px; line-height: 16px; }
+.swap-sim .swap-prev { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.swap-sim .swap-next { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.mix-slots.drop-hot { outline: 1px dashed var(--accent); outline-offset: 1px; }

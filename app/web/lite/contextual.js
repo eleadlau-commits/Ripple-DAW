@@ -110,3 +110,49 @@ export function stepGroup(rows, i, dir) {
   while (j > 0 && rows[j - 1].group === prev) j--;
   return j;
 }
+
+// ---- Round four: the chain's end, the track header, the mixer's slots ----
+
+// The empty place at the end of `owner`'s chain (a track, a return, the master; on `lane`):
+// a MIDI track without an instrument takes one there; otherwise audio effects, after the rest.
+export function chainEndTarget(owner, lane) {
+  if (!owner || owner.group) return null;
+  const midi = !!owner.instrument && !owner.ret && !owner.master;
+  if (midi && !L.topInstrument(owner.devices || [])) return { lane, id: null, inst: true, kind: null, name: 'Instrument' };
+  return { lane, id: null, index: null, side: 'audio', name: 'End of the chain' };
+}
+
+// The arrangement's track header: a MIDI track browses for its instrument (in its place), an
+// audio track (or a return) into its chain's end. A group track has no chain of its own: null.
+export function trackTarget(t, lane = t?.lane) {
+  if (!t || t.group) return null;
+  if (t.instrument && !t.ret && !t.master) {
+    const top = L.topInstrument(t.devices || []);
+    const kind = top?.kind ?? t.instrumentKind ?? 'synth';
+    return { lane, id: null, inst: true, kind, name: top ? L.deviceName(top) : L.INSTRUMENTS[kind]?.name || 'Instrument' };
+  }
+  return chainEndTarget(t, lane);
+}
+
+// Where a drop at height `y` lands among rows whose [top, bottom] are `rects` (in the chain's
+// order): before the first row whose middle is below it, else at the end. An index into the
+// chain (insertDevice keeps an audio effect after the instrument and MIDI effects).
+export function dropIndex(rects, y) {
+  const i = rects.findIndex((r) => y < (r.top + r.bottom) / 2);
+  return i < 0 ? rects.length : i;
+}
+
+// Right-click on a track's header (`.head[data-lane]` inside `el`) browses for that track.
+// `trackOf(lane)` gives the track. Returns a function that undoes the wiring.
+export function wireTrackHeads(el, trackOf) {
+  const on = (e) => {
+    const row = e.target.closest?.('.head[data-lane]');
+    if (!row || e.target.closest('.knob, button, input, select')) return;
+    const t = trackTarget(trackOf(Number(row.dataset.lane)), Number(row.dataset.lane));
+    if (!t) return;
+    e.preventDefault();
+    openContextual(t);
+  };
+  el.addEventListener('contextmenu', on);
+  return () => el.removeEventListener('contextmenu', on);
+}

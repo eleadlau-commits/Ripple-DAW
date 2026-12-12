@@ -9,6 +9,10 @@
 // sounds analysed in the ML worker by soundscan.js), the tag filters (sound types, forms and
 // characters: tags.js TAG_GROUPS), and Contextual Browsing (contextual.js: the browser opened
 // from a device's title or a mixer slot, showing only what fits there).
+// Round four (M23): Swap to similar (swap.js: ‹ › on the Sampler, the Drum Sampler and the
+// Drum Rack's pads), every sound analysed in the background with its progress in the foot,
+// Contextual Browsing from the chain's end and a track's header, and rows dropped on the
+// mixer's device slots.
 
 import { Tree, visibleRows, navigate, buildIndex, search, windowOf, scrollTo, isFolder } from './browser-index.js';
 import { eachDoc } from './docs.js';
@@ -20,7 +24,8 @@ import { wavFloat32 } from './wav.js';
 import { COLLECTIONS, markOf, toggleColor, addTag, removeTag, allTags, parseQuery, matches, isBlank, normTag, TAG_GROUPS, passesFilters, filterCounts, groupOf } from './tags.js';
 import { embed, soundTags, createIndex, similarPresets, midiVector } from './similar.js';
 import { createScanner, decodeBytes, fromBuffer } from './soundscan.js';
-import { CONTEXT_EVENT, contextOf, contextRows, stepGroup } from './contextual.js';
+import { CONTEXT_EVENT, contextOf, contextRows, stepGroup, sideOf, dropIndex } from './contextual.js';
+import { SWAP_EVENT, createSwaps, swapOrder } from './swap.js';
 import { readZip, packOf } from './pack.js';
 import { knob } from './knob.js';
 import { toBase64, fromBase64 } from '../../../core/bundle.js';
@@ -80,6 +85,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
       <span class="knob br-vol" title="Preview volume: drag up or down"></span>
       <button class="br-sync on" title="Sync: loops preview at the song's tempo, starting on the beat">Sync</button>
       <span class="br-now"></span>
+      <span class="br-scan" hidden title="Sounds analysed for Show Similar, Swap to similar and the tag filters (in the background, once each)"><i><b></b></i><small></small></span>
     </div>`;
   const $ = (s) => root.querySelector(s);
   const input = $('.br-search'), cats = $('.br-cats'), list = $('.br-list'), spacer = $('.br-spacer'), now = $('.br-now');
@@ -249,6 +255,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     await lib.put('packs', rec).catch(() => {});
     packs.set(rec.key, rec);
     fillPacks();
+    backgroundScan(300);
     setOpen(true);
     show(`pk-${rec.key}`);
     toast(`Imported ${p.name}: ${p.items.length} item${p.items.length === 1 ? '' : 's'}${p.skipped ? ` (${p.skipped} files skipped)` : ''}`);
@@ -568,6 +575,15 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     }
     scanning = false;
     if (query) runSearch();
+    // Then every sound, analysed in the background (the library keeps each record, so a sound
+    // is analysed once): Show Similar and Swap to similar find what is in your Places.
+    backgroundScan();
+  }
+  // Waits for a quiet moment of the page, then queues every sound the browser has.
+  function backgroundScan(wait = 2000) {
+    const idle = globalThis.requestIdleCallback || ((fn) => setTimeout(fn, 200));
+    clearTimeout(scanTimer);
+    scanTimer = setTimeout(() => idle(() => { for (const n of items(null, isSound)) analyseNode(n); }, { timeout: 3000 }), wait);
   }
 
   // ---- What a row is ----
@@ -844,8 +860,24 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
   let simIndex = null; // { idx, ids: Map key → row id } over the sounds analysed (rebuilt when stale)
   let soonTimer = null;
   const refreshSoon = () => { if (!soonTimer) soonTimer = setTimeout(() => { soonTimer = null; refresh(); }, 150); };
+  // The background analysis's progress, in the browser's foot: a bar and "Analysing 37 of 200".
+  const scanBox = $('.br-scan'), scanBar = scanBox.querySelector('b'), scanText = scanBox.querySelector('small');
+  let scanShown = 0;
+  function showScan({ done, total }) {
+    const busy = total > 0 && done < total;
+    scanBox.hidden = !busy;
+    if (!busy) return;
+    // The text changes at most every 100 ms (a batch of small files goes quickly).
+    const t = performance.now();
+    if (t - scanShown < 100 && done > 1) return;
+    scanShown = t;
+    scanBar.style.width = `${Math.round((100 * done) / total)}%`;
+    scanText.textContent = `Analysing ${done} of ${total}`;
+    if (similar) renderMode();
+  }
   const scanner = createScanner({
     lib,
+    onProgress: showScan,
     onUpdate: () => {
       simIndex = null;
       if (!shown) return;
@@ -882,6 +914,8 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
         return fromBuffer(a.buffer);
       }
       if (n.kind === 'clip') return decodeBytes(fromBase64(n.clip.data));
+      // A factory sound is made (and analysed) in the worker: the page makes none of it.
+      if (n.src?.factory) return { factory: n.src.factory };
       return decodeBytes((await readSample(n)).bytes);
     };
   }
@@ -1469,6 +1503,121 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     });
   }
 
+  // ---- Round four: drops on the mixer's device slots ----
+
+  // Loads `n` into the chain on `lane` (a track, a return, the master) at `index` (null: its
+  // end): an audio effect or its preset there; an instrument, a MIDI effect, a sample or a clip
+  // as a drop on the track does.
+  async function loadInto(n, lane, index = null) {
+    if (!loadable(n)) return false;
+    const kind = n.kind === 'device' ? n.device : n.kind === 'preset' ? n.preset.kind : null;
+    if (kind && sideOf(kind) === 'audio') {
+      if (n.kind === 'preset') await presetSamples(n.preset);
+      const settings = n.kind === 'preset' ? structuredClone(n.preset.settings) : undefined;
+      let made = null;
+      await change(`Add ${n.name}`, (w, r) => { made = L.insertDevice(w, r, lane, kind, { index, settings }); return made?.track ?? null; });
+      if (!made) { toast(`${n.name} can't go there`); return false; }
+      return true;
+    }
+    const owner = L.isReturnLane(lane) || lane === L.MASTER_LANE ? null : ui.tracks[lane];
+    if (lane === L.MASTER_LANE || owner?.group || (L.isReturnLane(lane) && n.kind !== 'plugin')) { toast(lane === L.MASTER_LANE || L.isReturnLane(lane) ? 'Only audio effects go there' : 'A group track plays no instrument or device of its own'); return false; }
+    if (n.kind === 'plugin') return loadPlugin(n.plugin, lane);
+    return load(n, { type: 'track', lane });
+  }
+
+  // A browser row dragged over a mixer strip's device slots (mixslots.js draws them): a line
+  // shows where it goes, and the drop puts it there.
+  function slotDrop(e) {
+    const box = e.target.closest?.('.mix-slots[data-lane]');
+    if (!box) return null;
+    const rows = [...box.querySelectorAll('.mix-slot[data-device]')];
+    const i = dropIndex(rows.map((r) => r.getBoundingClientRect()), e.clientY);
+    return { box, rows, lane: Number(box.dataset.lane), index: rows.length ? i : null, at: i };
+  }
+  const clearSlotMarks = (doc) => doc.querySelectorAll('.mix-slot.drop-before, .mix-slot.drop-after, .mix-slots.drop-hot').forEach((el) => el.classList.remove('drop-before', 'drop-after', 'drop-hot'));
+  eachDoc((doc) => {
+    doc.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer?.types.includes(DRAG_TYPE)) return;
+      const d = slotDrop(e);
+      clearSlotMarks(doc);
+      if (!d) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      d.box.classList.add('drop-hot');
+      if (d.rows.length) d.rows[Math.min(d.at, d.rows.length - 1)].classList.add(d.at < d.rows.length ? 'drop-before' : 'drop-after');
+    });
+    doc.addEventListener('dragleave', (e) => { if (!e.relatedTarget) clearSlotMarks(doc); });
+    doc.addEventListener('dragend', () => clearSlotMarks(doc));
+    doc.addEventListener('drop', (e) => {
+      if (!e.dataTransfer?.types.includes(DRAG_TYPE)) return;
+      const d = slotDrop(e);
+      clearSlotMarks(doc);
+      if (!d) return;
+      e.preventDefault();
+      e.stopPropagation();
+      loadInto(tree.get(e.dataTransfer.getData(DRAG_TYPE)), d.lane, d.index);
+    });
+  });
+
+  // ---- Round four: swap to similar (swap.js) ----
+
+  const swaps = createSwaps();
+  // The record of what a card plays (song media), analysed as any sound is (kept in memory).
+  function mediaRecord(media) {
+    return scanner.want(`media:${media}`, async () => {
+      const a = await song.media(media);
+      if (!a) throw new Error('not loaded');
+      return fromBuffer(a.buffer);
+    }, { first: true, persist: false });
+  }
+  // The browser's samples most like song media `media`, best first (row ids).
+  async function similarSamples(media) {
+    const rec = await mediaRecord(media);
+    if (!rec || rec.silent) return [];
+    const entries = [], ids = new Map();
+    for (const x of items(null, (n) => n.kind === 'sample')) {
+      const k = featKey(x);
+      const r = k && scanner.get(k);
+      if (!r || r.silent || ids.has(k)) continue;
+      ids.set(k, x.id);
+      entries.push({ key: k, vec: embed(r) });
+    }
+    if (!entries.length) return [];
+    return swapOrder(createIndex(entries), embed(rec)).map((k) => ids.get(k));
+  }
+  // ‹ or › on a card: { key, media, name, dir, take(m) }.
+  async function swapSimilar({ key, media, name, dir, take }) {
+    if (!media) { toast('Load a sample first'); return null; }
+    const at = swaps.at(key, media, name);
+    const origin = swaps.origin(key);
+    scanSounds(true);
+    const order = await similarSamples(origin);
+    const n = swaps.step(at, dir, order.length);
+    if (n == null) {
+      toast(order.length ? (dir < 0 ? 'This is the sample the swapping began from' : 'No more similar samples') : `Analysing the library${scanner.backlog ? ` (${scanner.backlog} to go)` : ''}: no similar samples yet`);
+      return null;
+    }
+    let m;
+    if (n < 0) m = { media: origin, name: swaps.originName(key) || 'Sample' };
+    else {
+      const row = tree.get(order[n]);
+      try { m = await sampleMedia(row); } catch (err) { toast(err.message); return null; }
+    }
+    await take({ media: m.media, name: m.name });
+    swaps.loaded(key, m.media, n);
+    toast(n < 0 ? `${m.name}: the sample the swapping began from` : `Swapped to ${m.name} (${n + 1} of ${order.length} similar)`);
+    return { media: m.media, name: m.name, step: n };
+  }
+  // One swap at a time for each card (a second click while one loads would step from the same
+  // sample again): it is let go of once the card shows what it loaded.
+  const swapBusy = new Set();
+  window.addEventListener(SWAP_EVENT, async (e) => {
+    const k = e.detail.key;
+    if (swapBusy.has(k)) return;
+    swapBusy.add(k);
+    try { await swapSimilar(e.detail); } finally { requestAnimationFrame(() => requestAnimationFrame(() => swapBusy.delete(k))); }
+  });
+
   // Asked by a Sampler or a pad (devices.js sampleDrop) for a dragged row's sample.
   window.addEventListener('ripple:browser-sample', (e) => {
     const n = tree.get(e.detail.id);
@@ -1498,6 +1647,7 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     fillPresets();
     fillUserClips();
     refresh();
+    backgroundScan();
   })();
   loadPlaces();
   let songTimer = null;
@@ -1541,12 +1691,17 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     showSimilar,
     endSimilar,
     get similar() { return similar; },
+    // Round four: swap to similar, drops on the mixer's slots, the background analysis.
+    swapSimilar,
+    similarSamples,
+    loadInto: (id, lane, index) => loadInto(tree.get(id), lane, index),
     filter: (tags) => { picked.clear(); for (const t of tags || []) picked.add(normTag(t)); sel = 0; scanSounds(true); refresh(); return rows.map((r) => r.id); },
     showFilters: (on = !filtersShown) => { filtersShown = on; refresh(); },
     autoTags: (id) => autoTags(tree.get(id)),
     analyse: (id) => analyseNode(tree.get(id), true),
     scanner,
     contextual,
+    openContextual: contextual,
     get context() { return ctx; },
     select: (id) => show(id),
   };
