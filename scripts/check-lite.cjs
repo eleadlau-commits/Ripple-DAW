@@ -147,12 +147,14 @@ const shot = process.argv[3];
     recT.push(Date.now());
     const rec = await page.evaluate(() => {
       const c = ripple.song.clips().find((x) => x.name.startsWith('Recording'));
-      return { lane: c.lane, at: c.at, len: c.len, mime: ripple.song.files[c.media].mime, countIn: ripple.ui.countIn, quant: ripple.ui.recQuant };
+      return { lane: c.lane, at: c.at, len: c.len, mime: ripple.song.files[c.media].mime };
     });
     rec.ms = recT.slice(1).map((t, i) => t - recT[i]);
     assert.equal(rec.lane, 3, 'recorded onto track 4');
     assert.ok(rec.at < 0.2, `starts near the playhead (${rec.at})`);
-    assert.ok(rec.len > 0.8 && rec.len < 2.5, `about a second long (${JSON.stringify(rec)})`);
+    // As long as R to Space took (CI's screenshot while recording can add a second or more).
+    const span = (rec.ms[0] + rec.ms[1]) / 1000;
+    assert.ok(rec.len > 0.8 && Math.abs(rec.len - span) < 0.6, `as long as it was recorded for, ${span.toFixed(2)} s (${JSON.stringify(rec)})`);
     assert.equal(rec.mime, 'audio/wav');
     await page.keyboard.press('Control+z');
     await page.waitForTimeout(200);
