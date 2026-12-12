@@ -11,7 +11,8 @@
 // built as a module of its own (pd-bridge.js), loaded when a song first needs it; while it loads,
 // or if it can't, a note on the card says so (the sound then passes through).
 //
-// Three views, one at a time: Knobs; Parameters (each [r param-NAME] receiver with its range,
+// Four views, one at a time: Knobs; Patch (the patch drawn as boxes and wires; a click opens
+// it to edit in the app: pd-view.js); Parameters (each [r param-NAME] receiver with its range,
 // default, unit and value now); Console (what Pd said when the patch loaded, what it prints as it
 // plays, and a warning if it makes Pd allocate memory on the audio thread: message-rate objects
 // such as [list], [pipe] or [text] do, which can glitch the sound under load).
@@ -26,6 +27,8 @@ import * as P from '../../../core/devices/pd-patch.js';
 import { libraryFor } from '../../../core/devices/pd-library.js';
 import { projectFolder } from './autosave.js';
 import { songPatches } from './pd-web.js';
+import { namesUsed } from './pd-patchtext.js';
+import { patchPreview as patchView, openEditor } from './pd-view.js';
 
 export { songPatches };
 export const PATCH_FOLDER = 'Patches';
@@ -51,25 +54,33 @@ export function patchFiles(list) {
 }
 
 // Writes the song's patches into `folder` (autosave.js projectFolder or memoryFolder): each
-// file whose text differs. Returns the changes that make the song's names match the files'
-// ([{ entry, name }]: a patch renamed because its name was taken).
+// file whose text differs, and the abstractions each carries beside it. Returns the changes
+// that make the song's names match the files' ([{ entry, name }]: a patch renamed because its
+// name was taken).
 export async function writePatches(folder, list) {
   const files = patchFiles(list);
   const renamed = [];
   const there = new Set(await folder.list()); // read only what is there (no failed requests)
-  for (const [e, name] of files) {
+  const put = async (name, text) => {
     const was = there.has(name) ? await folder.read(name) : null;
-    if (!was || text8(was) !== e.settings.patch.text) await folder.write(name, utf8(e.settings.patch.text));
+    if (!was || text8(was) !== text) await folder.write(name, utf8(text));
+    there.add(name);
+  };
+  for (const [e, name] of files) {
+    await put(name, e.settings.patch.text);
+    for (const [f, text] of Object.entries(e.settings.patch.files || {})) if (!files.has(f)) await put(f, text);
     if (name !== e.settings.patch.name) renamed.push({ entry: e, name });
   }
   return renamed;
 }
 
-// A patch's settings with its text replaced (edited in Pd): each parameter keeps its position
-// by name; a new one starts at its default.
-export function reloaded(s, text) {
+// A patch's settings with its text (and the abstractions it carries) replaced: each parameter
+// keeps its position by name; a new one starts at its default. `files` undefined keeps them.
+export function reloaded(s, text, files = s.patch.files) {
   const before = P.pdParams(s.patch.text), after = P.pdParams(text);
-  const next = { ...s, patch: { ...s.patch, text } };
+  const next = { ...s, patch: { name: s.patch.name, text } };
+  const f = P.filesOf(files);
+  if (f) next.patch.files = f;
   P.PARAM_FIELDS.forEach((f, i) => {
     const p = after[i];
     if (!p) { next[f] = 0; return; }
@@ -79,7 +90,38 @@ export function reloaded(s, text) {
   return next;
 }
 
-// The patches whose file in `folder` was changed: [{ entry, settings }] (the settings to set).
+// The abstractions a patch uses that `folder` holds (and those they use): { 'name.pd': text }.
+async function abstractionsIn(folder, there, text, own) {
+  const out = {};
+  const todo = [...namesUsed(text)];
+  while (todo.length) {
+    const file = `${todo.shift()}.pd`;
+    if (file === own || out[file] != null || !there.has(file) || P.patchName(file) !== file) continue;
+    const bytes = await folder.read(file);
+    if (!bytes) continue;
+    out[file] = text8(bytes);
+    todo.push(...namesUsed(out[file]));
+  }
+  return out;
+}
+
+// Of `files`, those `text` uses, and those they use.
+export function usedFiles(text, files) {
+  const out = {};
+  const todo = [...namesUsed(text)];
+  while (todo.length) {
+    const f = `${todo.shift()}.pd`;
+    if (out[f] != null || files?.[f] == null) continue;
+    out[f] = files[f];
+    todo.push(...namesUsed(files[f]));
+  }
+  return out;
+}
+
+const sameFiles = (a, b) => JSON.stringify(P.filesOf(a) || {}) === JSON.stringify(P.filesOf(b) || {});
+
+// The patches whose file in `folder` was changed, or an abstraction they use: [{ entry,
+// settings }] (the settings to set). Each patch carries the abstractions it uses from there.
 export async function readPatches(folder, list) {
   const out = [];
   const there = new Set(await folder.list());
@@ -87,7 +129,13 @@ export async function readPatches(folder, list) {
     const bytes = there.has(name) ? await folder.read(name) : null;
     if (!bytes) continue;
     const text = text8(bytes);
-    if (text !== e.settings.patch.text && text.trim()) out.push({ entry: e, settings: reloaded({ ...e.settings, patch: { ...e.settings.patch, name } }, text) });
+    if (!text.trim()) continue;
+    const found = await abstractionsIn(folder, there, text, name);
+    // An abstraction it carries that isn't in the folder stays with it, while it is used.
+    const files = usedFiles(text, { ...e.settings.patch.files, ...found });
+    if (text !== e.settings.patch.text || !sameFiles(files, e.settings.patch.files)) {
+      out.push({ entry: e, settings: reloaded({ ...e.settings, patch: { ...e.settings.patch, name } }, text, files) });
+    }
   }
   return out;
 }
@@ -148,18 +196,30 @@ async function editInPd(song, entryOf, toast) {
   else toast(`${name} is open in Pd: save it there, then come back here`);
 }
 
-// A .pd file chosen from the computer: { name, text }, or null.
+// .pd files chosen from the computer (one patch, with the abstractions it uses if chosen
+// along with it): { name, text, files }, or null.
 function choosePatch() {
   return new Promise((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = '.pd';
+    input.multiple = true;
     input.onchange = async () => {
-      const f = input.files?.[0];
-      resolve(f ? { name: f.name, text: await f.text() } : null);
+      const got = await Promise.all([...(input.files || [])].map(async (f) => ({ name: P.patchName(f.name), text: await f.text() })));
+      resolve(pickPatch(got));
     };
     input.click();
   });
+}
+
+// Of several .pd files, the patch (the first that no other one uses) with the others it uses
+// as its abstractions: { name, text, files }, or null.
+export function pickPatch(list) {
+  if (!list.length) return null;
+  const usedBy = (f) => list.some((g) => g !== f && namesUsed(g.text).includes(f.name.replace(/\.pd$/i, '')));
+  const main = list.find((f) => !usedBy(f)) || list[0];
+  const files = usedFiles(main.text, Object.fromEntries(list.filter((f) => f !== main).map((f) => [f.name, f.text])));
+  return { name: main.name, text: main.text, files };
 }
 
 // ---- The card ----
@@ -228,7 +288,7 @@ function patchBody(kit, x, { knob, load, entryOf, kind }) {
   const { h, group, buttons, engine, song } = kit;
   const native = !!engine?.native;
   const params = P.pdParams(x.patch?.text);
-  const hash = typeof x.patch?.text === 'string' ? hashHex(x.patch.text) : null;
+  const hash = typeof x.patch?.text === 'string' ? hashHex(P.patchSource(x.patch)) : null;
   const head = h('div', 'pd-patch');
   const name = h('span', 'pd-name', x.patch?.name || 'Patch');
   name.title = `${params.length} parameter${params.length === 1 ? '' : 's'} ([r param-NAME] in the patch)`;
@@ -254,12 +314,12 @@ function patchBody(kit, x, { knob, load, entryOf, kind }) {
     await load(P.withPatch(p.file, p.text), `Load ${p.name}`);
     if (native) syncPatchFolder(song).catch(() => {});
   };
-  const bar = buttons(
+  const bar = buttons(...[
     lib.length ? pick : null,
-    button('Load…', 'Load a Pure Data patch (.pd) from the computer: it is kept with the song', async () => {
+    button('Load…', 'Load a Pure Data patch (.pd) from the computer, with any abstractions it uses (choose them too): the song keeps them', async () => {
       const got = await choosePatch();
       if (!got) return;
-      await load(P.withPatch(got.name, got.text), 'Load patch');
+      await load(P.withPatch(got.name, got.text, got.files), 'Load patch');
       if (native) syncPatchFolder(song).catch(() => {});
     }, 'load'),
     native ? button('Edit in Pd', 'Open the patch in Pure Data from the song’s Patches folder. Save it there: it is read back when you come back here', () => editInPd(song, entryOf, toast), 'edit') : null,
@@ -267,7 +327,7 @@ function patchBody(kit, x, { knob, load, entryOf, kind }) {
       const n = await reloadPatchFolder(song);
       toast(n ? 'Patch reloaded' : 'The patch in the Patches folder is the same');
     }, 'reload') : null,
-  );
+  ].filter(Boolean));
   const top = h('div', 'pd-top');
   top.append(head, bar);
   const els = [top];
@@ -293,15 +353,34 @@ function patchBody(kit, x, { knob, load, entryOf, kind }) {
     body.replaceChildren(...render(v));
     update();
   };
-  for (const [v, label] of [['knobs', 'Knobs'], ['params', 'Parameters'], ['console', 'Console']]) {
+  for (const [v, label] of [['knobs', 'Knobs'], ['patch', 'Patch'], ['params', 'Parameters'], ['console', 'Console']]) {
     const t = h('button', `pd-tab${v === view ? ' on' : ''}`, label);
     t.dataset.view = v;
     t.onclick = (e) => { e.stopPropagation(); show(v); };
     tabs.append(t);
   }
   let consoleEls = null;
+  // The patch as it is in the song now (the card may be older), and its settings.
+  const live = () => {
+    const want = entryOf();
+    return song ? songPatches(song.world, song.roomId).find((e) => e.lane === want.lane && e.id === want.id)?.settings : x;
+  };
+  const edit = () => openEditor({
+    song,
+    title: { pdEffect: 'Patch Effect', pdMidi: 'Patch MIDI Effect', pdInstrument: 'Patch Instrument' }[kind] || 'Patch',
+    getPatch: () => live()?.patch || null,
+    save: async (patch, label) => {
+      const now = live();
+      if (!now) return;
+      const base = { patch: now.patch };
+      for (const f of P.PARAM_FIELDS) base[f] = now[f];
+      await load(reloaded(base, patch.text, patch.files || {}), label);
+      if (native) syncPatchFolder(song).catch(() => {});
+    },
+  });
   function render(v) {
     consoleEls = null;
+    if (v === 'patch') return [patchView({ h, patch: x.patch, open: edit })];
     if (v === 'params') {
       if (!params.length) return [h('small', 'pd-note', 'This patch has no parameters: add [r param-NAME] receivers to it.')];
       const table = h('table', 'pd-params');

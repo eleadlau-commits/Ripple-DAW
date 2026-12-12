@@ -907,6 +907,23 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     assert.ok(await page.evaluate(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.text.includes('param-mix')), 'the edit is in the song');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pdpatch' && m.text.includes('param-mix')), null, { timeout: 5000 });
     await page.waitForSelector('#devices .device.pdpatch .param >> text=mix');
+    // An abstraction saved in Pd beside the patch, which the patch now uses: read back with it
+    // (the song carries it), sent to the engine with the patch, and shown in the patch editor.
+    {
+      const voice = '#N canvas 0 50 450 300 12;\n#X obj 30 30 inlet~;\n#X obj 30 90 *~ 0.5;\n#X obj 30 150 outlet~;\n#X connect 0 0 1 0;\n#X connect 1 0 2 0;\n';
+      projectFiles.set(`${songName}/Patches/voice~.pd`, Buffer.from(voice, 'utf8'));
+      projectFiles.set(patchKey, Buffer.from(`${edited}#X obj 400 120 voice~;\n`, 'utf8'));
+      await page.evaluate(() => { window.__sent.length = 0; window.dispatchEvent(new Event('focus')); });
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').patch.files?.['voice~.pd'], null, { timeout: 5000 });
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'pdpatch' && m.text.includes('\0voice~.pd\0#N canvas')), null, { timeout: 5000 });
+      await page.click('#devices .device.pdpatch .pd-tab >> text=Patch');
+      await page.click('#devices .device.pdpatch .pd-open');
+      await page.waitForSelector('.pdv-overlay .pdv-file >> text=voice~.pd');
+      await page.click('.pdv-overlay .pdv-file >> text=voice~.pd');
+      await page.waitForSelector('.pdv-overlay .pdv-svg text >> text=*~ 0.5');
+      await page.keyboard.press('Escape');
+      await page.click('#devices .device.pdpatch .pd-tab >> text=Knobs');
+    }
     await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, pdMark);
     await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
 

@@ -26,7 +26,7 @@ export default registerDevice({
     layout: ['on', ...HASH_FIELDS, ...PARAM_FIELDS],
     params: PATCH_PARAMS,
     paramName: patchParamName,
-    floats: (d, _ctx, v) => { v.splice(1, 4, ...hashFloats(d.patch?.text)); return v; },
+    floats: (d, _ctx, v) => { v.splice(1, 4, ...hashFloats(d.patch)); return v; },
   },
   // check-lite adds it, shows its card and takes it away here; its own block hears the patch.
   check: { card: 'pdpatch' },

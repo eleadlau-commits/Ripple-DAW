@@ -24,7 +24,7 @@ export default registerDevice({
     layout: ['on', ...HASH_FIELDS, ...PARAM_FIELDS],
     params: PATCH_PARAMS,
     paramName: patchParamName,
-    floats: (d, _ctx, v) => { v.splice(1, 4, ...hashFloats(d.patch?.text)); return v; },
+    floats: (d, _ctx, v) => { v.splice(1, 4, ...hashFloats(d.patch)); return v; },
   },
   presets: [['Octave Doubler', factory('octaves')], ['Transpose', DEFAULT], ...libraryPresets('pdMidi')],
 });

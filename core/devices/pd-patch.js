@@ -6,6 +6,10 @@
 //   patch.name  the file's name in the song's Patches folder (the desktop app writes it there
 //               to open in Pd, and reads it back)
 //   patch.text  the patch itself: the song carries it, so the song needs no outside file
+//   patch.files the abstractions it uses, when it uses any: { 'name.pd': text } (an object
+//               [name] in the patch is the patch name.pd). The song carries them too; the
+//               desktop app writes them into the Patches folder beside the patch, and reads
+//               back any that Pd saves there for it (app/web/lite/pd-card.js)
 //   pN          parameter N's position along its range (what automation, macros, clip envelopes
 //               and modulators move); the patch's own value is min + pN × (max − min)
 //
@@ -89,9 +93,22 @@ export function pdHash(text) {
   HASH_MEMO.set(text, h);
   return h;
 }
-// The number as the engine reads it: four numbers of 16 bits, low first (all 0: no patch).
-export const hashFloats = (text) => {
-  if (typeof text !== 'string' || !text) return [0, 0, 0, 0];
+// What the engine is given for a patch (ripple_pd::patch::split): its text, then for each
+// abstraction it carries a NUL, the file's name, a NUL and its text (in name order). A patch
+// with none is its text alone, so its number is its text's.
+export function patchSource(patch) {
+  const text = typeof patch === 'string' ? patch : patch?.text;
+  if (typeof text !== 'string' || !text) return '';
+  const files = typeof patch === 'object' ? patch.files : null;
+  const names = files ? Object.keys(files).sort() : [];
+  return names.length ? text + names.map((n) => `\0${n}\0${files[n]}`).join('') : text;
+}
+
+// The number as the engine reads it: four numbers of 16 bits, low first (all 0: no patch). Of
+// a patch ({ text, files }) or a patch's text.
+export const hashFloats = (x) => {
+  const text = patchSource(x);
+  if (!text) return [0, 0, 0, 0];
   const h = pdHash(text);
   return [0, 1, 2, 3].map((i) => Number((h >> BigInt(16 * i)) & 0xffffn));
 };
@@ -108,10 +125,30 @@ export function patchName(name) {
   return `${stem}.pd`;
 }
 
+// The abstractions a patch carries, made valid: { 'name.pd': text } (names as patchName
+// makes them, texts without a NUL, at most 64 files and 4 MB), or undefined for none.
+export function filesOf(x) {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return undefined;
+  const out = {};
+  let n = 0, size = 0;
+  for (const [k, v] of Object.entries(x)) {
+    if (typeof v !== 'string' || v.includes('\0') || n >= 64 || (size += v.length) > 4_000_000) continue;
+    const name = patchName(k);
+    if (name !== k) continue;
+    out[name] = v;
+    n++;
+  }
+  return n ? out : undefined;
+}
+
 // A saved patch, made valid.
 export function patchOf(x, d) {
-  const text = typeof x?.text === 'string' && x.text.length <= 1_000_000 ? x.text : d.text;
-  return { name: patchName(typeof x?.name === 'string' ? x.name : d.name), text };
+  const usesOwn = typeof x?.text === 'string' && x.text.length <= 1_000_000;
+  const text = usesOwn ? x.text : d.text;
+  const out = { name: patchName(typeof x?.name === 'string' ? x.name : d.name), text };
+  const files = filesOf(usesOwn ? x.files : d.files);
+  if (files) out.files = files;
+  return out;
 }
 
 // A device's settings: its patch and each parameter's position (a new device starts at the
@@ -127,10 +164,13 @@ export function patchSettingsOf(x, d) {
   return out;
 }
 
-// The settings for a newly loaded patch: its parameters at its defaults.
-export function withPatch(name, text) {
+// The settings for a newly loaded patch (with the abstractions it carries, if any): its
+// parameters at its defaults.
+export function withPatch(name, text, files) {
   const params = pdParams(text);
   const out = { patch: { name: patchName(name), text } };
+  const f = filesOf(files);
+  if (f) out.patch.files = f;
   PARAM_FIELDS.forEach((f, i) => { out[f] = params[i] ? paramShare(params[i], params[i].default) : 0; });
   return out;
 }
