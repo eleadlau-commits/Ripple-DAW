@@ -156,6 +156,10 @@ pub trait Unit: Send {
     fn modulation(&self) -> Option<f32> {
         None
     }
+    /// An audio effect that follows notes ([`KindInfo::notes`]: Auto Shift's MIDI sidechain):
+    /// the block's notes on its track, before its `process` (in time order, frames inside the
+    /// block). Called only for kinds marked so.
+    fn notes(&mut self, _events: &[NoteEvent]) {}
 }
 
 /// What [`make`] needs to know.
@@ -186,6 +190,8 @@ pub struct KindInfo {
     /// A registered instrument's parameters' holder ([`KindInfo::instrument_params`]): that
     /// instrument's code.
     pub params_for: Option<u8>,
+    /// An audio effect that hears its track's notes ([`Unit::notes`]).
+    pub notes: bool,
 }
 
 /// A kind's bench row: what it is doing, and how to make its numbers.
@@ -219,6 +225,7 @@ impl KindInfo {
             memory: None,
             bench: None,
             params_for: None,
+            notes: false,
         }
     }
 
@@ -237,6 +244,16 @@ impl KindInfo {
         Self {
             params_for: Some(instrument),
             ..Self::new(code, name, floats, Role::Params, |_| Box::new(Passthrough))
+        }
+    }
+
+    /// This kind (an audio effect) hearing its track's notes ([`Unit::notes`]): those an
+    /// instrument track plays, after its MIDI effects, or those another track sends an audio
+    /// track (its MIDI From).
+    pub const fn notes(self) -> Self {
+        Self {
+            notes: true,
+            ..self
         }
     }
 
@@ -276,8 +293,8 @@ impl std::fmt::Debug for KindInfo {
 /// [`crate::kinds`], the device registry). Codes 1..15 are the round-one devices
 /// ([`crate::units`]); 16..21 are effects round two ([`crate::fx2`]), 22..29 effects round three
 /// ([`crate::fx3`], [`crate::kinds::auto_pan`]), 30 and 31 are free for new audio effects,
-/// 32..47 are MIDI effects, 64 the Audio Effect Rack, 65..67 the racks of chains; 68..77 are
-/// kept for instrument parameter kinds ([`crate::instparams`]), 78..83 are effects round four
+/// 32..47 are MIDI effects, 64 the Audio Effect Rack, 65..67 the racks of chains; 68..76 are
+/// effects round six (instrument parameter kinds, [`crate::instparams`], take 96 on), 78..83 are effects round four
 /// ([`crate::fx4`]) and 84..86 the modulators ([`crate::modulators`]); new kinds take 87 on.
 pub const KINDS: &[KindInfo] = &[
     KindInfo::new(RACK, "rack", RACK_FLOATS, Role::Rack, |_| {
@@ -383,6 +400,7 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
         },
         modulator,
         chains: chained.then(|| Box::new(crate::racks::RackChains::new(m.max_block))),
+        hears: info.notes,
     }))
 }
 
@@ -416,6 +434,8 @@ pub struct Instance {
     chains: Option<Box<crate::racks::RackChains>>,
     /// A modulator: runs as a device, and its value drives its mappings ([`Unit::modulation`]).
     modulator: bool,
+    /// It hears its track's notes ([`KindInfo::notes`]).
+    hears: bool,
 }
 
 impl std::fmt::Debug for Instance {
@@ -1283,6 +1303,21 @@ impl FreeChain {
             }
             _ => false,
         })
+    }
+
+    /// Whether any device on it, on, hears the track's notes ([`KindInfo::notes`]).
+    pub fn hears_notes(&self) -> bool {
+        self.pool.iter().flatten().any(|i| i.hears && i.on)
+    }
+
+    /// Hands the block's notes to the devices that hear them (in racks too: they live in the
+    /// same pool), before the audio runs.
+    pub fn notes(&mut self, events: &[NoteEvent]) {
+        for inst in self.pool.iter_mut().flatten() {
+            if inst.hears && inst.on {
+                inst.unit.notes(events);
+            }
+        }
     }
 
     pub fn midi_reset(&mut self) {

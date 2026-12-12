@@ -57,6 +57,21 @@ registry! {
         looplet,
         collision,
         meld,
+        // Effects round six (M22).
+        overdrive,
+        align_delay,
+        spectral_blur,
+        re_enveloper,
+        pitch_hack,
+        gated_delay,
+        color_limiter,
+        pitch_loop,
+        cc_control,
+        midi_pitch,
+        note_echo,
+        mpe_control,
+        expression_control,
+        envelope_midi,
     ],
 }
 

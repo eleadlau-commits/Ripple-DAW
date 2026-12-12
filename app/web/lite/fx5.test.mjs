@@ -20,7 +20,7 @@ import { WASM_ENV } from './wasmenv.js';
 
 const KINDS = { filterDelay: 30, looper: 31, channelEq: 87, eqThree: 88, dynamicTube: 89, autoShift: 90, midiShaper: 38 };
 // The engine's float counts (src/kinds/*.rs FLOATS).
-const FLOATS = { filterDelay: 29, looper: 12, channelEq: 7, eqThree: 10, dynamicTube: 10, autoShift: 12, midiShaper: 42, vocoder: 19 };
+const FLOATS = { filterDelay: 29, looper: 12, channelEq: 7, eqThree: 10, dynamicTube: 10, autoShift: 15, midiShaper: 42, vocoder: 19 };
 
 test('round five devices are registered with their codes, and their numbers match the engine\'s', () => {
   for (const [k, code] of Object.entries(KINDS)) {

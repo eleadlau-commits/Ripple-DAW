@@ -1101,9 +1101,15 @@ export function chorusOf(x) {
     depth: clamp(num(x?.depth, 0.5), 0, 1),
     feedback: clamp(num(x?.feedback, 0), -0.9, 0.9),
     mix: clamp(num(x?.mix, 0.5), 0, 1),
+    // Vibrato (M22): one voice a side, both in step, no feedback: the pitch wobbles, unmixed.
+    vibrato: !!x?.vibrato,
   };
 }
 
+// The Phaser's modes (M22): Phaser (all-pass stages), Flanger (a short swept delay mixed with
+// the dry) and Doubler (a slower, longer swept delay). `time` is the Flanger's and Doubler's
+// delay, ms.
+export const PHASER_MODES = ['phaser', 'flanger', 'doubler'];
 export const PHASER_POLES = [2, 4, 6, 8, 10, 12];
 export function phaserOf(x) {
   return {
@@ -1116,6 +1122,8 @@ export function phaserOf(x) {
     depth: clamp(num(x?.depth, 0.6), 0, 1),
     feedback: clamp(num(x?.feedback, 0.3), -0.95, 0.95),
     mix: clamp(num(x?.mix, 0.5), 0, 1),
+    mode: pick(PHASER_MODES, x?.mode, 'phaser'),
+    time: clamp(num(x?.time, 2.5), 0.1, 40),
   };
 }
 
@@ -5241,8 +5249,8 @@ Object.assign(DEVICE_KINDS, {
     floats: (x, ctx, v) => { if (ctx?.automated?.has('time')) v[1] = 0; return v; },
   },
   autoFilter: { code: 8, name: 'Auto Filter', role: 'audio', settings: (x) => autoFilterOf(x), layout: ['on', ['type', FILTER_TYPES], 'cutoff', 'resonance', 'drive', 'lfoAmount', ['lfoShape', LFO_SHAPES], 'lfoSync', 'lfoRate', 'lfoBeats', 'lfoStereo', 'envAmount', 'envAttack', 'envRelease', 'mix'] },
-  chorus: { code: 9, name: 'Chorus', role: 'audio', settings: (x) => chorusOf(x), layout: ['on', 'ensemble', 'rate', 'depth', 'feedback', 'mix'] },
-  phaser: { code: 10, name: 'Phaser', role: 'audio', settings: (x) => phaserOf(x), layout: ['on', 'poles', 'freq', 'rate', 'sync', 'beats', 'depth', 'feedback', 'mix'] },
+  chorus: { code: 9, name: 'Chorus', role: 'audio', settings: (x) => chorusOf(x), layout: ['on', 'ensemble', 'rate', 'depth', 'feedback', 'mix', 'vibrato'] },
+  phaser: { code: 10, name: 'Phaser', role: 'audio', settings: (x) => phaserOf(x), layout: ['on', 'poles', 'freq', 'rate', 'sync', 'beats', 'depth', 'feedback', 'mix', ['mode', PHASER_MODES], 'time'] },
   multiband: { code: 11, name: 'Multiband', role: 'audio', settings: (x) => multibandOf(x), layout: ['on', 'lowFreq', 'highFreq', 'amount', 'output', ...MB_FIELDS] },
   glue: { code: 12, name: 'Glue Compressor', role: 'audio', settings: (x) => glueOf(x), layout: ['on', 'threshold', 'ratio', 'attack', 'release', 'makeup', 'range', 'clip', 'mix'] },
   limiter: { code: 13, name: 'Limiter', role: 'audio', settings: (x) => trackLimiterOf(x), layout: ['on', 'gain', 'ceiling', 'release'] },

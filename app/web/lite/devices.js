@@ -1050,7 +1050,18 @@ export function createDevices({ root, song, engine, change, ui }) {
     const on = (s, a, b = '#5b6070') => (s.on ? a : b);
     // A modulator's Map list (devices4.js), for a module that is one (core/devices/midi-shaper.js).
     const mapList = mapLister({ h, param });
-    return { ...kit2(), group, buttons, card, on, L, mapList };
+    // The notes a device follows (Auto Shift's MIDI sidechain, M22): its track's MIDI From, one
+    // of the instrument tracks that can play into it (null on a return or the master).
+    const midiFromSelect = (t, label = 'Notes from') => {
+      if (!t || t.master || t.ret || t.group || !ui.tracks[t.lane]) return null;
+      const reach = L.routeReach(ui.tracks);
+      const choices = [[null, 'None'], ...ui.tracks.filter((x) => x.lane !== t.lane && x.instrument && reach.fits(t.lane, 'midiFrom', x.lane)).map((x) => [x.lane, `${x.lane + 1} ${x.name}`])];
+      const box = routeSelect(label, choices, ui.tracks[t.lane].midiFrom ?? null, (v) => change('MIDI From', (w, r) => L.setTrack(w, r, t.lane, { midiFrom: v })));
+      box.dataset.midiFrom = '';
+      box.title = 'The instrument track whose notes it follows (this track’s MIDI From)';
+      return box;
+    };
+    return { ...kit2(), group, buttons, card, on, L, mapList, midiFromSelect };
   };
   let synths4 = null;
   const synth4 = () => (synths4 ||= instrumentCards4(kit2()));
@@ -1134,7 +1145,8 @@ export function createDevices({ root, song, engine, change, ui }) {
       const { num, flag } = fxKit(x, live, commit, 'Chorus');
       const row = h('div', 'params');
       const mode = h('div', 'dev-buttons');
-      mode.append(flag('Ensemble', 'ensemble', 'Three voices a side, 120° apart: thicker, like a string ensemble'));
+      mode.append(flag('Ensemble', 'ensemble', 'Three voices a side, 120° apart: thicker, like a string ensemble'),
+        flag('Vibrato', 'vibrato', 'One voice a side, both in step and no feedback: the pitch wobbles'));
       row.append(
         num('Rate', 'rate', { min: 0.01, max: 20, step: 0.02, reset: 0.8, show: (v) => `${v.toFixed(2)} Hz`, log: true }),
         num('Depth', 'depth', { min: 0, max: 1, step: 0.005, reset: 0.5, show: pct }),
@@ -1148,22 +1160,26 @@ export function createDevices({ root, song, engine, change, ui }) {
 
     phaser(x, live, commit) {
       const d = device('Phaser', 'phaser', x.on, () => commit('Phaser on/off', 'on', !x.on));
-      const { num, flag, rate } = fxKit(x, live, commit, 'Phaser');
+      const { num, flag, rate, choice } = fxKit(x, live, commit, 'Phaser');
       const row = h('div', 'params');
+      const delayed = x.mode !== 'phaser';
       const sync = h('div', 'dev-buttons');
       sync.append(flag('Sync', 'sync', 'Follow the song’s tempo: the rate is a note value'));
-      row.append(
-        param('Poles', {
+      row.append(...[
+        choice('Mode', 'mode', L.PHASER_MODES, { phaser: 'Phaser', flanger: 'Flanger', doubler: 'Doubler' },
+          'Phaser: all-pass stages; Flanger: a short swept delay with feedback; Doubler: a longer swept delay, like a second take'),
+        delayed && num('Time', 'time', { min: 0.1, max: 40, step: 0.02, reset: 2.5, show: (v) => `${v.toFixed(1)} ms`, log: true }),
+        !delayed && param('Poles', {
           get: () => x.poles, set: (v) => live('poles', 2 * Math.round(v / 2)), commit: (v) => commit('Phaser', 'poles', 2 * Math.round(v / 2)),
           min: 2, max: 12, step: 0.05, reset: 4, show: (v) => String(2 * Math.round(v / 2)),
         }),
-        num('Freq', 'freq', { min: 20, max: 18000, step: 0.02, reset: 800, show: hz, log: true }),
+        !delayed && num('Freq', 'freq', { min: 20, max: 18000, step: 0.02, reset: 800, show: hz, log: true }),
         rate('Rate', 'rate', 'beats', x.sync, { reset: 0.5 }),
         sync,
         num('Depth', 'depth', { min: 0, max: 1, step: 0.005, reset: 0.6, show: pct }),
         num('Feedback', 'feedback', { min: -0.95, max: 0.95, step: 0.005, reset: 0.3, show: pct }),
         num('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 0.5, show: pct }),
-      );
+      ].filter(Boolean));
       d.append(row);
       return d;
     },

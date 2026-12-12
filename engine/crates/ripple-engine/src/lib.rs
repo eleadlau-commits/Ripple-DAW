@@ -6100,6 +6100,15 @@ fn render_lane(
             cpu::add(total, cpu::now().wrapping_sub(inst_from));
         }
     }
+    // Audio devices that follow notes (Auto Shift's MIDI sidechain) hear the track's notes: an
+    // instrument track's own (after its MIDI effects), an audio track's from its MIDI From.
+    if track.units.on && track.units.hears_notes() {
+        if !track.instrument {
+            w.events.clear();
+            rt.take_midi(ti, true, &mut w.events);
+        }
+        track.units.notes(&w.events);
+    }
     if monitoring && track.routed {
         // Audio From; resampling (the master) is recorded, not played on.
         let master = matches!(rt.from[ti], Some((Source::Master, _)));

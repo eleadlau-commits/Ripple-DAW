@@ -26,10 +26,10 @@ pub const KINDS: &[KindInfo] = &[
     KindInfo::new(8, "autoFilter", 15, Role::Audio, |_| {
         Box::<FxUnit<AutoFilter>>::default()
     }),
-    KindInfo::new(9, "chorus", 6, Role::Audio, |_| {
+    KindInfo::new(9, "chorus", 7, Role::Audio, |_| {
         Box::<FxUnit<Chorus>>::default()
     }),
-    KindInfo::new(10, "phaser", 9, Role::Audio, |_| {
+    KindInfo::new(10, "phaser", 11, Role::Audio, |_| {
         Box::<FxUnit<Phaser>>::default()
     }),
     KindInfo::new(11, "multiband", 26, Role::Audio, |_| {

@@ -21,7 +21,7 @@ const FS: f32 = SAMPLE_RATE as f32;
 /// Frames between control updates: LFOs, envelopes and filter coefficients move at this rate.
 const CTRL: usize = 16;
 /// Frames the inserts and the multiband work through at once (their dry copies live on the stack).
-const CHUNK: usize = 64;
+pub const CHUNK: usize = 64;
 
 /// Where the song is, for tempo-synced LFOs and delays.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -460,6 +460,9 @@ pub struct ChorusSettings {
     /// -0.9..0.9.
     pub feedback: f32,
     pub mix: f32,
+    /// Vibrato (Live 12's Chorus-Ensemble mode): one voice a side, both in step, no feedback;
+    /// the pitch wavers rather than thickening (all wet sounds as a pure vibrato).
+    pub vibrato: bool,
 }
 
 impl Default for ChorusSettings {
@@ -471,6 +474,7 @@ impl Default for ChorusSettings {
             depth: 0.5,
             feedback: 0.0,
             mix: 0.5,
+            vibrato: false,
         }
     }
 }
@@ -546,12 +550,19 @@ impl Chorus {
         let n = left.len();
         let w = std::f32::consts::TAU * s.rate.clamp(0.01, 20.0) / FS;
         let (cw, sw) = (w.cos(), w.sin());
-        let fb = s.feedback.clamp(-0.9, 0.9);
+        let fb = if s.vibrato {
+            0.0
+        } else {
+            s.feedback.clamp(-0.9, 0.9)
+        };
         let depth = s.depth.clamp(0.0, 1.0);
         // Each voice's phase (as cos, sin of its offset): one a channel, the right 90° on; or
         // three a channel 120° apart, the right 60° on.
         let deg = |d: f32| (d.to_radians().cos(), d.to_radians().sin());
-        let (voices, phases): (usize, [[(f32, f32); 3]; 2]) = if s.ensemble {
+        let (voices, phases): (usize, [[(f32, f32); 3]; 2]) = if s.vibrato {
+            // Both sides in step: the pitch moves, the image stays put.
+            (1, [[deg(0.0); 3]; 2])
+        } else if s.ensemble {
             (
                 3,
                 [
@@ -620,6 +631,33 @@ pub struct PhaserSettings {
     /// -0.95..0.95.
     pub feedback: f32,
     pub mix: f32,
+    /// Phaser, Flanger or Doubler (Live 12's Phaser-Flanger modes).
+    pub mode: PhaserMode,
+    /// Flanger and Doubler: the delay at the sweep's centre, ms (0.1..40).
+    pub time_ms: f32,
+}
+
+/// The Phaser-Flanger's modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhaserMode {
+    /// Allpass stages: notches spread through the spectrum.
+    #[default]
+    Phaser,
+    /// A short delay swept by the LFO, with feedback: notches in a comb, evenly spaced.
+    Flanger,
+    /// A longer delay (about 10 to 40 ms) gently swept, no feedback: a second player slightly
+    /// out of time and tune.
+    Doubler,
+}
+
+impl PhaserMode {
+    pub fn from_index(i: f32) -> Self {
+        match i.round() as i32 {
+            1 => PhaserMode::Flanger,
+            2 => PhaserMode::Doubler,
+            _ => PhaserMode::Phaser,
+        }
+    }
 }
 
 impl Default for PhaserSettings {
@@ -634,8 +672,23 @@ impl Default for PhaserSettings {
             depth: 0.6,
             feedback: 0.3,
             mix: 0.5,
+            mode: PhaserMode::Phaser,
+            time_ms: 2.5,
         }
     }
+}
+
+/// The Flanger's or Doubler's delay, frames, for the LFO at `lfo` (-1..1): the Flanger sweeps
+/// from almost nothing to twice its time, the Doubler ±3 ms around its time. Held inside the
+/// line ([`CHORUS_LEN`]).
+pub fn flanger_delay(mode: PhaserMode, time_ms: f32, depth: f32, lfo: f32) -> f32 {
+    let t = time_ms.clamp(0.1, 40.0);
+    let d = depth.clamp(0.0, 1.0);
+    let ms = match mode {
+        PhaserMode::Doubler => t.max(8.0) + 3.0 * d * lfo,
+        _ => t * (1.0 + 0.95 * d * lfo),
+    };
+    (ms * 0.001 * FS).clamp(1.0, (CHORUS_LEN - 4) as f32)
 }
 
 /// A first-order allpass's coefficient for a break frequency.
@@ -644,28 +697,103 @@ pub fn allpass_coef(freq: f32) -> f32 {
     (t - 1.0) / (t + 1.0)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone)]
 pub struct Phaser {
     s: PhaserSettings,
     z: [[f32; PHASER_POLES]; 2],
     last: [f32; 2],
     lfo: Lfo,
     mix: f32,
+    /// The Flanger's and Doubler's delay lines (made with the device) and where they write.
+    line: [Box<[f32]>; 2],
+    write: usize,
+}
+
+impl Default for Phaser {
+    fn default() -> Self {
+        Self {
+            s: PhaserSettings::default(),
+            z: [[0.0; PHASER_POLES]; 2],
+            last: [0.0; 2],
+            lfo: Lfo::default(),
+            mix: 0.0,
+            line: [
+                vec![0.0; CHORUS_LEN].into_boxed_slice(),
+                vec![0.0; CHORUS_LEN].into_boxed_slice(),
+            ],
+            write: 0,
+        }
+    }
 }
 
 impl Phaser {
     pub fn set(&mut self, s: &PhaserSettings) {
-        if s.on && !self.s.on {
-            let lfo = self.lfo;
-            *self = Phaser::default();
-            self.lfo = lfo;
-            self.mix = s.mix.clamp(0.0, 1.0);
+        if (s.on && !self.s.on) || s.mode != self.s.mode {
+            // Starts afresh (in place: nothing is allocated).
+            self.z = [[0.0; PHASER_POLES]; 2];
+            self.last = [0.0; 2];
+            for l in &mut self.line {
+                l.fill(0.0);
+            }
+            if s.on && !self.s.on {
+                self.mix = s.mix.clamp(0.0, 1.0);
+            }
         }
         self.s = *s;
     }
 
+    /// The Flanger and Doubler: a swept delay (the right side a quarter cycle on).
+    fn process_delay(&mut self, left: &mut [f32], right: &mut [f32], clock: &Clock) {
+        let s = self.s;
+        let n = left.len();
+        self.lfo.begin(s.sync, s.beats, clock);
+        let step = lfo_step(s.sync, s.rate, s.beats, clock.frames_per_beat);
+        let fb = if s.mode == PhaserMode::Doubler {
+            0.0
+        } else {
+            s.feedback.clamp(-0.95, 0.95)
+        };
+        let (mix_from, mix_to) = (self.mix, s.mix.clamp(0.0, 1.0));
+        let mask = CHORUS_LEN - 1;
+        let mut i = 0;
+        while i < n {
+            let end = (i + CTRL).min(n);
+            let lfo = self.lfo.tick(Shape::Sine, 0.25, step * (end - i) as f64);
+            let d = [
+                flanger_delay(s.mode, s.time_ms, s.depth, lfo[0]),
+                flanger_delay(s.mode, s.time_ms, s.depth, lfo[1]),
+            ];
+            for j in i..end {
+                let m = glide(mix_from, mix_to, j, n);
+                for (ch, x) in [&mut left[j], &mut right[j]].into_iter().enumerate() {
+                    let v = *x + fb * self.last[ch];
+                    self.line[ch][self.write] = if v.abs() < 1e-20 { 0.0 } else { v };
+                    let y = read_frac(&self.line[ch], self.write, d[ch]);
+                    self.last[ch] = y;
+                    // The Flanger sums dry and delayed (its notches); Dry/Wet blends towards it.
+                    let wet = if s.mode == PhaserMode::Flanger {
+                        0.5 * (*x + y)
+                    } else {
+                        y
+                    };
+                    *x += (wet - *x) * m;
+                }
+                self.write = (self.write + 1) & mask;
+            }
+            i = end;
+        }
+        self.mix = mix_to;
+        for l in &mut self.last {
+            flush(l);
+        }
+    }
+
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32], clock: &Clock) {
         if !self.s.on {
+            return;
+        }
+        if self.s.mode != PhaserMode::Phaser {
+            self.process_delay(left, right, clock);
             return;
         }
         let s = self.s;
@@ -1295,8 +1423,9 @@ impl Effect {
     /// * Auto Filter: on, kind (lp hp bp notch), cutoff, resonance, drive, LFO amount, LFO shape
     ///   (sine triangle saw-up saw-down square random), LFO sync, LFO rate (Hz), LFO beats, LFO
     ///   stereo (degrees), envelope amount, envelope attack, envelope release, mix.
-    /// * Chorus: on, ensemble, rate, depth, feedback, mix.
-    /// * Phaser: on, poles, freq, rate, sync, beats, depth, feedback, mix.
+    /// * Chorus: on, ensemble, rate, depth, feedback, mix, vibrato.
+    /// * Phaser: on, poles, freq, rate, sync, beats, depth, feedback, mix, mode (phaser flanger
+    ///   doubler), time (ms).
     /// * Reverb: on, size, damp, width, predelay, mix.
     /// * Delay: on, sync, beats, ms, feedback, ping-pong, tone, mix.
     /// * Multiband: on, low crossover, high crossover, amount, output, then per band (low, mid,
@@ -1350,6 +1479,8 @@ impl Effect {
                 depth: v[3],
                 feedback: v[4],
                 mix: v[5],
+                // Later numbers: older senders leave them out (or 0).
+                vibrato: v.get(6).is_some_and(|&x| x != 0.0),
             }),
             Device::Phaser => Effect::Phaser(PhaserSettings {
                 on: b(0),
@@ -1361,6 +1492,13 @@ impl Effect {
                 depth: v[6],
                 feedback: v[7],
                 mix: v[8],
+                mode: PhaserMode::from_index(v.get(9).copied().unwrap_or(0.0)),
+                time_ms: v
+                    .get(10)
+                    .copied()
+                    .filter(|t| *t > 0.0)
+                    .unwrap_or(2.5)
+                    .clamp(0.1, 40.0),
             }),
             Device::Reverb => Effect::Reverb(ReverbFxSettings {
                 on: b(0),
@@ -1759,6 +1897,7 @@ mod tests {
             depth: 1.0,
             rate: 5.0,
             mix: 0.5,
+            vibrato: false,
         });
         let x = sine(3000.0, 0.5, 48_000);
         let (mut l, mut r) = (x.clone(), x.clone());
@@ -1772,6 +1911,89 @@ mod tests {
         // Its delays stay inside the line.
         assert!(chorus_delay(1.0, 1.0) < (CHORUS_LEN - 2) as f32);
         assert!(chorus_delay(1.0, -1.0) >= 1.0);
+    }
+
+    #[test]
+    fn vibrato_moves_the_pitch_alike_on_both_sides() {
+        let mut c = Chorus::default();
+        c.set(&ChorusSettings {
+            on: true,
+            mix: 1.0,
+            vibrato: true,
+            depth: 1.0,
+            rate: 4.0,
+            feedback: 0.9,
+            ..Default::default()
+        });
+        let x = sine(440.0, 0.5, 48_000);
+        let (mut l, mut r) = (x.clone(), x.clone());
+        for (a, b) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            c.process(a, b);
+        }
+        // In step, and no feedback build-up: it is the input, delayed by a wavering amount.
+        assert!(l.iter().zip(&r).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert!(peak(&l) < 0.55);
+        assert!(l
+            .iter()
+            .zip(&x)
+            .skip(4800)
+            .any(|(a, b)| (a - b).abs() > 0.1));
+        assert_eq!(
+            Effect::from_floats(Device::Chorus, &[1.0, 0.0, 1.0, 0.5, 0.0, 1.0, 1.0]),
+            Some(Effect::Chorus(ChorusSettings {
+                on: true,
+                rate: 1.0,
+                mix: 1.0,
+                vibrato: true,
+                ..Default::default()
+            }))
+        );
+    }
+
+    #[test]
+    fn the_flanger_combs_and_the_doubler_delays() {
+        // Flanger, no sweep, 1 ms, all wet: a notch at 500 Hz (half a cycle late), a peak at 1 kHz.
+        let mut p = Phaser::default();
+        p.set(&PhaserSettings {
+            on: true,
+            mode: PhaserMode::Flanger,
+            time_ms: 1.0,
+            depth: 0.0,
+            feedback: 0.0,
+            mix: 1.0,
+            ..Default::default()
+        });
+        let clock = Clock::STOPPED;
+        let notch = through(500.0, |l, r| p.process(l, r, &clock));
+        let peak_ = through(1000.0, |l, r| p.process(l, r, &clock));
+        assert!(notch < 0.1 && peak_ > 0.9, "{notch} {peak_}");
+        // Doubler: a delayed copy at its level, the two sides differing as it sweeps.
+        let mut p = Phaser::default();
+        p.set(&PhaserSettings {
+            on: true,
+            mode: PhaserMode::Doubler,
+            time_ms: 20.0,
+            mix: 1.0,
+            depth: 1.0,
+            rate: 2.0,
+            ..Default::default()
+        });
+        let level = through(220.0, |l, r| p.process(l, r, &clock));
+        assert!((level - 1.0).abs() < 0.1, "{level}");
+        let f = flanger_delay(PhaserMode::Flanger, 40.0, 1.0, 1.0);
+        assert!(f < (CHORUS_LEN - 2) as f32);
+        assert_eq!(
+            Effect::from_floats(
+                Device::Phaser,
+                &[1.0, 4.0, 800.0, 0.5, 0.0, 4.0, 0.6, 0.3, 0.5, 2.0, 15.0]
+            ),
+            Some(Effect::Phaser(PhaserSettings {
+                on: true,
+                mode: PhaserMode::Doubler,
+                time_ms: 15.0,
+                ..Default::default()
+            }))
+        );
     }
 
     #[test]
