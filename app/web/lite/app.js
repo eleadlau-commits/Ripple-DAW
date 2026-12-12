@@ -2415,7 +2415,7 @@ function grid(factor) {
 
 let lastKey = null;
 const add = (c) => commands.add(c);
-add({ id: 'play', name: 'Play or stop', keys: ['Space'], run: playStop });
+add({ id: 'play', name: 'Play or stop', keys: ['Space'], run: () => playOrScene() });
 add({ id: 'home', name: 'Back to the start', keys: ['Home', 'Enter'], run: () => { seek(0); view.scrollX = 0; } });
 add({ id: 'end', name: 'Go to the end of the song', keys: ['End'], run: () => seek(L.endOf(ui.clips)) });
 add({ id: 'open', name: 'Open a song…', keys: ['Ctrl+O'], run: () => $('open-file').click() });
@@ -2736,7 +2736,7 @@ for (const [name, key] of [['mixer', 'M'], ['devices', 'D'], ['browser', 'B']]) 
   add({ id: `window-${name}`, name: `Open ${panelNames[name]} in its own window (again: back into this one)`, keys: [`Ctrl+Alt+Shift+${key}`], run: () => detach.toggle(name) });
 }
 
-$('play').onclick = playStop;
+$('play').onclick = () => playOrScene();
 $('tempo-lane-btn').onclick = () => commands.run('tempo-lane');
 $('rec').onclick = () => commands.run('record');
 $('capture').onclick = () => commands.run('capture-midi');
@@ -3043,8 +3043,22 @@ async function openTemplate(id, ask = false) {
   view.fit(L.endOf(song.clips()));
   view.scrollY = 0;
   if (!!tpl.session !== session.open) toggleSession();
-  toast(tpl.build ? `${tpl.name}: press Space to play` : 'New song');
+  // A Live set is all Session: it opens full, every scene and the mixer in view, and its first
+  // Space (or ▶) launches the first scene.
+  if (tpl.session) setSessionFull(true);
+  const first = tpl.session && L.sessionOf(song.room).scenes[0];
+  sceneOnPlay = first ? { room: song.room.id, scene: first.id } : null;
+  toast(tpl.hint || tpl.name);
   return true;
+}
+// { room, scene } while a template's first Space should launch a scene rather than play the
+// Arrangement; anything played or launched first takes its place.
+let sceneOnPlay = null;
+function playOrScene() {
+  const s = sceneOnPlay;
+  sceneOnPlay = null;
+  if (s && !ui.playing && song.room?.id === s.room && L.sessionOf(song.room).scenes.some((x) => x.id === s.scene)) return session.launchSceneOf(s.scene);
+  return playStop();
 }
 const firstRun = createFirstRun({ engine, midi, toast: (t) => toast(t), openTemplate });
 // The browser's chosen output, once its engine runs.
