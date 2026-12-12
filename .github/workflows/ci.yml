@@ -92,8 +92,14 @@ jobs:
       - name: Lint the browser build (the target that ships)
         working-directory: engine
         run: cargo clippy -p ripple-wasm -p ripple-mp3 --target wasm32-unknown-unknown -- -D warnings
+      - name: WASI toolchain for libpd in the browser (scripts/build-pd-wasm.sh)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32 >/dev/null
       - name: Build the engine for the browser
-        run: scripts/build-web.sh
+        # The runner's default clang is newer than the wasm32 builtins Ubuntu packages (18).
+        env:
+          CC_WASM: clang-18
+          WASM_LD: wasm-ld-18
+        run: scripts/build-web.sh && test -f app/web/ripple_pd.wasm
       - name: Worklet test
         run: node app/web/worklet.test.mjs
       - name: Song format tests (core)

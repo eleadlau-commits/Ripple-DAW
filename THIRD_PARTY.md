@@ -453,10 +453,33 @@ published sources below for how.
 | Color Limiter's look-ahead (a running minimum over the window, then a box average) | D. Lemire, "Streaming maximum-minimum filter using no more than three comparisons per element", Nordic Journal of Computing 13(4), 2006 |
 | Auto Shift's formants (linear prediction by autocorrelation and the Levinson-Durbin recursion; whitening and re-colouring with a stretched envelope) | J. Makhoul, "Linear prediction: a tutorial review", Proc. IEEE 63(4), 1975 |
 | The Phaser's Flanger and Doubler (a swept fractional delay, with feedback for the Flanger) | J. O. Smith, *Physical Audio Signal Processing* (CCRMA, 2010), "Flanging" and "Delay lines" |
+## The patch library (`app/web/patches`)
+
+Ripple's own patches, written for Ripple Workspace and dedicated to the public domain under
+CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/); each file says so. The
+algorithms are from the literature: Karplus and Strong, "Digital Synthesis of Plucked-String
+and Drum Timbres" (Computer Music Journal 7(2), 1983); Chowning, "The Synthesis of Complex Audio
+Spectra by Means of Frequency Modulation" (JAES 21(7), 1973); the logistic map (May, Nature 261,
+1976).
+
+## wasi-libc and compiler-rt (in `app/web/ripple_pd.wasm` only)
+
+The browser's build of libpd links wasi-libc (https://github.com/WebAssembly/wasi-libc: Apache
+2.0 with LLVM exception, MIT, and musl's MIT for most of the C library) and LLVM compiler-rt's
+wasm32 builtins (Apache 2.0 with LLVM exception), from the build machine's packages (Ubuntu
+`wasi-libc`, `libclang-rt-18-dev-wasm32`); nothing of them is vendored here. Their licences
+allow binary distribution without notice in the binary (the LLVM exception), and musl's MIT
+notice is: "Copyright © 2005-2020 Rich Felker, et al. Permission is hereby granted, free of
+charge, to any person obtaining a copy of this software ... The above copyright notice and this
+permission notice shall be included in all copies or substantial portions of the Software."
+(https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT). `engine/crates/ripple-pd/csrc/wasm/` is
+Ripple's own (stand-ins for the threads, sockets and signals WASI lacks).
+
 ## Pure Data and libpd (`engine/crates/ripple-pd/vendor/libpd`; the Patch devices)
 
-Vendored source, built by `engine/crates/ripple-pd/build.rs`; desktop only (not in the browser
-build). Pure Data 0.56.5 (https://github.com/pure-data/pure-data, commit
+Vendored source, built by `engine/crates/ripple-pd/build.rs` for the desktop and by
+`scripts/build-pd-wasm.sh` for the browser (`app/web/ripple_pd.wasm`, linked with wasi-libc and
+compiler-rt's builtins: see below). Pure Data 0.56.5 (https://github.com/pure-data/pure-data, commit
 f009fd8d7b537e209e09898d487fdf1bf547da2b): `src/` (the core, without `m_memory.c`, which
 `csrc/ripple_memory.c` replaces) and `extra/` (`bob~`, `bonk~`, `choice`, `fiddle~`, `loop~`,
 `lrshift~`, `pique`, `sigmund~`). libpd (https://github.com/libpd/libpd, commit
