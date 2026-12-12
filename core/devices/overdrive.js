@@ -22,12 +22,22 @@ export function overdriveOf(x) {
   };
 }
 
+const clip = (v) => Math.tanh(v + 0.12) - Math.tanh(0.12);
+// The level the make-up is matched at (overdrive.rs MAKEUP_REF).
+export const MAKEUP_REF = 0.3;
+
+// The make-up gain after the clipper (overdrive.rs makeup_gain): a peak of MAKEUP_REF comes back
+// out at its own level, so Output 0 dB is about as loud as the dry sound at any drive.
+export function overdriveMakeup(drive) {
+  const g = 10 ** ((46 * clamp(drive, 0, 1)) / 20);
+  return MAKEUP_REF / clip(g * MAKEUP_REF);
+}
+
 // The clipper's curve at the drive's gain (overdrive.rs clip and drive_gain; tanh for its
 // fast_tanh), its make-up included: what comes out for -1..1 in.
 export function overdriveCurve(drive, u) {
   const g = 10 ** ((46 * clamp(drive, 0, 1)) / 20);
-  const c = (v) => Math.tanh(v + 0.12) - Math.tanh(0.12);
-  return c(u * g) / Math.max(1, Math.sqrt(g));
+  return clip(u * g) * overdriveMakeup(drive);
 }
 
 function card(kit) {
@@ -41,7 +51,11 @@ function card(kit) {
       k.num('Dry/Wet', 'mix', { min: 0, max: 1, step: 0.005, reset: 1, show: pct })),
   ], {
     title: 'What comes out (up) for what goes in (across), at this drive',
-    draw: (c, s, kt) => drawCurve(c, kt, (fx) => 0.5 + 0.5 * overdriveCurve(s.drive, 2 * fx - 1) * 1.6, kt.on(s, '#ff7a45'), true),
+    // Its shape, scaled to fill the picture (the make-up keeps the level).
+    draw: (c, s, kt) => {
+      const top = Math.max(Math.abs(overdriveCurve(s.drive, 1)), Math.abs(overdriveCurve(s.drive, -1)));
+      drawCurve(c, kt, (fx) => 0.5 + (0.48 * overdriveCurve(s.drive, 2 * fx - 1)) / top, kt.on(s, '#ff7a45'), true);
+    },
   });
 }
 

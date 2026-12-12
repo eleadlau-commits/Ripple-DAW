@@ -3592,6 +3592,41 @@ const shot = process.argv[3];
       await q.evaluate(() => ripple.browser.endHot());
       await q.evaluate(() => ripple.commands.run('undo'));
       await q.waitForFunction((n) => ripple.song.tracks()[0].devices.length === n, devCount);
+      // From the mixer (Ctrl+Alt+M): a right-click on a slot opens Contextual Browsing on that
+      // device, by name (not the hot-swap bar); an empty strip's slot browses into its chain.
+      await q.evaluate(() => ripple.commands.run('mixer'));
+      await q.waitForSelector('#mixer .strip.track .mix-slot');
+      const slotDev = await q.evaluate(() => document.querySelector('#mixer .strip.track .mix-slot').dataset.device);
+      await q.click('#mixer .strip.track .mix-slot >> nth=0', { button: 'right' });
+      await q.waitForFunction(() => ripple.browser.context != null && document.activeElement?.classList.contains('br-list'), null, { timeout: 3000 });
+      assert.ok(await q.evaluate(() => document.querySelector('#browser .br-hot').hidden), 'no hot-swap bar');
+      const slotBar = await q.evaluate(() => document.querySelector('#browser .br-mode').textContent);
+      const slotName = await q.evaluate((id) => ripple.L.deviceName(ripple.song.tracks()[0].devices.find((d) => d.id === id)), slotDev);
+      assert.ok(!/undefined/.test(slotBar) && slotBar.includes(slotName), `the contextual bar names it: ${slotBar}`);
+      assert.equal(await q.evaluate(() => ripple.browser.rows[0]?.rank), 0, 'its own kind first');
+      await q.keyboard.press('Escape');
+      assert.equal(await q.evaluate(() => ripple.browser.context), null);
+      const nT = await q.evaluate(() => ripple.song.tracks().length);
+      const laneWas = await q.evaluate(() => ripple.ui.lane);
+      await q.evaluate(() => { ripple.ui.lane = ripple.song.tracks().length - 1; ripple.ui.lanes = new Set([ripple.ui.lane]); });
+      await q.evaluate(() => ripple.commands.run('insert-track'));
+      await q.waitForFunction((n) => ripple.song.tracks().length === n + 1, nT, { timeout: 3000 });
+      // A new track has the default EQ and compressor: take them out, for an empty chain.
+      await q.evaluate((n) => ripple.song.change('Empty the chain', (w, r) => { for (const d of ripple.L.tracksOf(w, r)[n].devices) ripple.L.removeDevice(w, r, n, d.id); return true; }), nT);
+      await q.waitForSelector('#mixer .strip.track .mix-slot.empty');
+      await q.click('#mixer .strip.track .mix-slot.empty', { button: 'right' });
+      await q.waitForFunction(() => ripple.browser.context?.side === 'audio' && ripple.browser.hot?.id === null && ripple.browser.hot?.index === 0, null, { timeout: 3000 });
+      assert.match(await q.evaluate(() => document.querySelector('#browser .br-mode').textContent), /^Into the empty slot on /);
+      await q.evaluate(() => ripple.browser.swapIn('dev-utility'));
+      await q.waitForFunction((n) => ripple.song.tracks()[n].devices.map((d) => d.kind).join() === 'utility', nT);
+      await q.keyboard.press('Escape');
+      for (let i = 0; i < 3; i++) await q.evaluate(() => ripple.commands.run('undo'));
+      await q.waitForFunction((n) => ripple.song.tracks().length === n, nT, { timeout: 3000 });
+      await q.evaluate(() => ripple.commands.run('mixer'));
+      await q.evaluate((l) => { ripple.ui.lane = l; ripple.ui.lanes = new Set([l]); }, laneWas);
+      await q.click(`.head[data-lane="${laneWas}"] .name`);
+      await q.waitForFunction((l) => ripple.ui.lane === l && document.querySelectorAll('#devices .device[data-device]').length > 0, laneWas);
+      await q.waitForFunction(() => getComputedStyle(document.getElementById('mixer')).display === 'none' || document.getElementById('mixer').hidden);
 
       // Show Similar (Live 12): the factory Kick, analysed in the ML worker; the list starts with
       // it, then the sounds most like it. Its features are kept in the library.
