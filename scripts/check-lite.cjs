@@ -655,6 +655,20 @@ const shot = process.argv[3];
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
     }
+    // The CV set (M23): CV LFO's output picked on its card reaches the engine (its number 13),
+    // the browser's card says CV needs the desktop app, and its board slot goes last.
+    {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="cvLfo"]');
+      await page.waitForSelector('#devices .device.cv-lfo [data-cv-channel="out"]');
+      assert.equal(await page.locator('#devices .device.cv-lfo [data-cv-note]').count(), 1, 'the browser says CV needs the desktop app');
+      await page.selectOption('#devices .device.cv-lfo [data-cv-channel="out"]', '3');
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'cvLfo')?.out === 3);
+      await page.waitForFunction(() => { const u = JSON.parse(ripple.engine.devicesKey.get(0)).units.find((x) => x.code === 114); return u && u.floats[13] === 3 && u.floats[14] > 0; }, null, { timeout: 3000 });
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'cvLfo'));
+    }
     // Clipper's Delta and the Transient Shaper's sidechain (Live 13's): the Delta button and a
     // sidechain source reach the engine; then both go again.
     {
@@ -690,6 +704,35 @@ const shot = process.argv[3];
       assert.ok(Math.abs(20 * Math.log10(Math.max(level, 1e-6) / plain)) < 1, `the patch passes the sound through: ${plain} → ${level}`);
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
+    }
+    // The External Audio Effect and External Instrument in the browser (no interface here): the
+    // effect's card says it needs the desktop app, Ping is off, Audio To and Audio From list the
+    // interface's channels and a choice is one undo step reaching the engine, and the sound
+    // passes through at its level; the instrument's card says it is silent here.
+    {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="externalFx"]');
+      await page.waitForSelector('#devices .device.external-fx .ext-desktop');
+      assert.match(await page.textContent('#devices .device.external-fx .ext-desktop'), /desktop app.*passes through/);
+      assert.ok(await page.locator('#devices .device.external-fx .ext-ping').isDisabled(), 'no Ping in the browser');
+      const opts = await page.$$eval('#devices .device.external-fx [data-route="audioTo"] option', (o) => o.map((x) => x.textContent));
+      assert.deepEqual(opts.slice(0, 2), ['None', '1/2'], opts.join());
+      const before = await page.evaluate(() => ripple.song.undos.length);
+      await page.selectOption('#devices .device.external-fx [data-route="audioTo"] select', '1/2');
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx')?.audioTo === '1/2');
+      assert.equal(await page.evaluate(() => ripple.song.undos.length), before + 1, 'Audio To is one undo step');
+      await page.waitForFunction(() => JSON.parse(ripple.engine.devicesKey.get(0)).units.find((u) => u.code === 69)?.floats[1] === 0, null, { timeout: 3000 });
+      const level = await levelOf();
+      assert.ok(Math.abs(20 * Math.log10(Math.max(level, 1e-6) / plain)) < 1, `the External Audio Effect passes the sound through: ${plain} → ${level}`);
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'externalFx'));
+      await page.evaluate(async () => { await ripple.song.change('External Instrument', (w, r) => ripple.L.setInstrument(w, r, 0, 'externalInstrument')); });
+      await page.waitForSelector('#devices .device.external-instrument .ext-desktop');
+      assert.match(await page.textContent('#devices .device.external-instrument .ext-desktop'), /silent/);
+      assert.equal(await page.locator('#devices .device.external-instrument [data-route="midiTo"] option').first().textContent(), 'None');
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => ripple.song.tracks()[0].instrumentKind !== 'externalInstrument' || !ripple.song.tracks()[0].instrument);
     }
     // Round four (devices4.js cards): each comes in from "+" with its card and picture, on and
     // last; the ones that colour the sound loudly change the level; then each goes again.
@@ -1324,6 +1367,19 @@ const shot = process.argv[3];
       if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${kind}.png`) });
       await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
       for (let i = 0; i < undos; i++) await page.keyboard.press('Control+z');
+      await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+    }
+    // CV Instrument and CV Triggers (M23): picked, their cards say they play in the desktop app
+    // (silent here, Calibrate off); an output picked reaches the engine's numbers.
+    for (const [kind, cls, field, at] of [['cvInstrument', 'cv-instrument', 'pitchOut', 0], ['cvTriggers', 'cv-triggers', 'out0', 8]]) {
+      await page.click(`#devices .inst-choice[data-kind="${kind}"]`);
+      await page.waitForSelector(`#devices .device.${cls} [data-cv-channel="${field}"]`, { timeout: 5000 });
+      assert.equal(await page.locator(`#devices .device.${cls} [data-cv-note]`).count(), 1, `${kind}: needs the desktop app`);
+      if (kind === 'cvInstrument') assert.ok(await page.isDisabled('#devices .device.cv-instrument [data-cv-calibrate]'), 'no calibration in the browser');
+      await page.selectOption(`#devices .device.${cls} [data-cv-channel="${field}"]`, '3');
+      await page.waitForFunction(([k, f, i]) => ripple.song.tracks()[5][k]?.[f] === 3 && ripple.engine.synth3s?.get(5)?.startsWith(`${k}:`) && ripple.engine.synth3s.get(5).slice(k.length + 1).split(',')[i] === '3', [kind, field, at], { timeout: 5000 });
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${kind}.png`) });
+      for (let i = 0; i < 2; i++) await page.keyboard.press('Control+z');
       await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
     }
     // The Granulator: picked, a sample loaded from its card (kept in the song as 48 kHz float
@@ -2883,6 +2939,24 @@ const shot = process.argv[3];
         }
         await m.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
         await m.waitForFunction((k) => !ripple.song.tracks()[5].devices.some((d) => d.kind === k || d.kind === 'utility'), key);
+      }
+      // MIDI Monitor (M23): from "+", before the instrument; notes played reach its list.
+      {
+        const mark = await m.evaluate(() => ripple.song.undos.length);
+        await m.click('#devices .add-device-btn');
+        await m.click('#devices [data-add-midi="midiMonitor"]');
+        await m.waitForSelector('#devices .device[data-midifx="midiMonitor"] [data-midi-monitor]', { timeout: 3000 });
+        // A played note reaches a track that listens: track 6 armed for it, and disarmed after if it was not.
+        assert.equal(await m.evaluate(() => ripple.ui.lane), 5);
+        const armed = await m.evaluate(() => ripple.ui.armed.has(5));
+        if (!armed) { await m.evaluate(() => ripple.commands.run('arm')); await m.waitForFunction(() => ripple.ui.armed.has(5)); }
+        await m.evaluate(() => ripple.midi.noteOn(60, 100));
+        await m.waitForFunction(() => /Note On/.test(document.querySelector('#devices [data-midi-monitor]')?.textContent || ''), null, { timeout: 5000 });
+        await m.evaluate(() => ripple.midi.noteOff(60));
+        assert.ok(/C3/.test(await m.textContent('#devices [data-midi-monitor]')), 'the note is named');
+        if (!armed) { await m.evaluate(() => ripple.commands.run('arm')); await m.waitForFunction(() => !ripple.ui.armed.has(5)); }
+        await m.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+        await m.waitForFunction(() => !ripple.song.tracks()[5].devices.some((d) => d.kind === 'midiMonitor'));
       }
       // Auto Shift's MIDI sidechain (M22): on an audio track with MIDI on, its card offers the
       // synth track as "Notes from", and picking it sets the track's MIDI From.

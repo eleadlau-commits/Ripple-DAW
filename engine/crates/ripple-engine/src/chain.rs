@@ -104,6 +104,9 @@ pub struct Ctx<'a> {
     /// The owner's row of CPU totals ([`crate::cpu::ROW`]), where each device's time adds up;
     /// `None` times nothing (offline renders).
     pub cpu: Option<&'a [AtomicU64]>,
+    /// Where the block falls on the audio interface's clock, for the devices that send to its
+    /// outputs or hear its inputs ([`crate::external`]); [`crate::external::Io::NONE`] off one.
+    pub io: crate::external::Io,
 }
 
 /// One device's processing. Made on the control side, run on the audio thread: nothing here
@@ -121,6 +124,16 @@ pub trait Unit: Send {
     /// Frames it makes the sound late (for delay compensation).
     fn latency(&self) -> usize {
         0
+    }
+    /// It hears the audio interface's inputs ([`crate::external`]), so its track must run
+    /// inside the callback, never a block ahead ([`crate::ahead`]).
+    fn live_only(&self) -> bool {
+        false
+    }
+    /// It sends to the interface whether or not the track sounds (a CV device's levels,
+    /// `kinds/cv_*.rs`): its track runs every block, silent or not.
+    fn always(&self) -> bool {
+        false
     }
     /// Its gain reduction now, dB (0 or below), for the meters.
     fn reduction(&self) -> f32 {
@@ -1397,6 +1410,22 @@ impl FreeChain {
         self.order.entries().iter().any(|&e| e >= INSERT_BASE)
     }
 
+    /// Whether a device here, on, sends to the interface every block ([`Unit::always`]).
+    pub fn always(&self) -> bool {
+        self.pool[..self.used.min(self.pool.len())]
+            .iter()
+            .flatten()
+            .any(|i| i.on && i.unit.always())
+    }
+
+    /// Whether a device here, on, must run inside the callback ([`Unit::live_only`]).
+    pub fn live_only(&self) -> bool {
+        self.pool[..self.used.min(self.pool.len())]
+            .iter()
+            .flatten()
+            .any(|i| i.on && i.unit.live_only())
+    }
+
     /// Whether any audio device it runs is on.
     pub fn any_on(&self) -> bool {
         self.top()
@@ -1803,6 +1832,7 @@ mod tests {
             keys: [None; SIDECHAINS],
             lookahead: false,
             cpu: None,
+            io: crate::external::Io::NONE,
         }
     }
 

@@ -95,6 +95,20 @@ export class NativeLink extends EngineLink {
     return got ? { bands: Float32Array.from(got.bands), pitch: got.pitch || [0, 0] } : null;
   }
 
+  // A CV device's or MIDI Monitor's board slot (1..32) as engine.js cvBoard() gives it: the
+  // status carries the slots asked for in the last two seconds.
+  async cvBoard(slot) {
+    if (!(slot > 0)) return null;
+    const now = performance.now();
+    this.cvAsked ||= new Map();
+    this.cvAsked.set(slot - 1, now);
+    for (const [i, t] of this.cvAsked) if (now - t > 2000) this.cvAsked.delete(i);
+    const ids = [...this.cvAsked.keys()].sort((a, b) => a - b);
+    if (ids.join(',') !== this.cvKey) { this.cvKey = ids.join(','); this.send({ type: 'cvboards', ids }); }
+    const got = (this.status.cvBoards || []).find((x) => x.id === slot - 1);
+    return got ? Float32Array.from(got.words) : null;
+  }
+
   // Whether the app opens the MIDI keyboards itself (so the page's Web MIDI stays out of it).
   nativeMidi() { return this.status.midi != null; }
 
@@ -213,10 +227,13 @@ export class NativeLink extends EngineLink {
       if (m.audio) this.status.audio = m.audio;
       this.status.spectrum = m.spectrum || null;
       this.status.probes = m.probes || [];
+      this.status.cvBoards = m.cvBoards || [];
       // Native MIDI input ({ devices }), or null where the app has none (Web MIDI then).
       this.status.midi = m.midi ?? null;
       // MIDI outputs, whether clock goes out, and Link ({ enabled, peers, bpm }).
       this.status.sync = m.sync ?? null;
+      // The External devices' meters and pings, and the interface's channels (external.rs).
+      this.status.external = m.external ?? null;
       for (const fn of this.listeners) fn(this.status);
       return;
     }

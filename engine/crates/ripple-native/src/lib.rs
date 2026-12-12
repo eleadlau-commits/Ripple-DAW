@@ -12,6 +12,7 @@ pub mod audio;
 pub mod clock;
 pub mod devices;
 pub mod export;
+pub mod external;
 pub mod files;
 pub mod link;
 pub mod midi;
@@ -1004,8 +1005,19 @@ pub enum Msg {
         slot: usize,
         sample: i64,
     },
+    /// Ping number `ping` for the External device with key `key` (its round trip, measured;
+    /// the result comes back in the status, [`external::status`]).
+    Externalping {
+        key: u32,
+        ping: u32,
+    },
     /// Which probes (Spectrum and Tuner devices, 0..`fx4::PROBES`) the status carries.
     Probes {
+        ids: Vec<usize>,
+    },
+    /// Which board slots (the CV devices' and MIDI Monitors', 0..`cv_io::BOARD_SLOTS`) the
+    /// status carries.
+    CvBoards {
         ids: Vec<usize>,
     },
     /// One Sampler zone (0..32), as `sampler`.
@@ -1358,6 +1370,8 @@ pub struct Backend {
     /// The probes the status carries (Spectrum and Tuner devices), and room to read one.
     probes: Vec<usize>,
     probe_frames: Vec<f32>,
+    /// The CV devices' and MIDI Monitors' board slots the status carries.
+    cv_boards: Vec<usize>,
     probe_an: Option<(Box<ripple_engine::master::Spectrum>, Vec<f32>)>,
     /// The free device chains as last sent.
     devices: devices::Devices,
@@ -1403,6 +1417,7 @@ impl Backend {
             spectrum: None,
             probes: Vec::new(),
             probe_frames: Vec::new(),
+            cv_boards: Vec::new(),
             probe_an: None,
             devices: Default::default(),
             ara: Default::default(),
@@ -1993,6 +2008,15 @@ impl Backend {
                 if let Some(s) = self.sample_of(sample) {
                     let _ = self.ctl.device_ir(track, slot, &s);
                 }
+            }
+            Msg::CvBoards { ids } => {
+                use ripple_engine::kinds::cv_io::BOARD_SLOTS;
+                self.cv_boards = ids.into_iter().filter(|&i| i < BOARD_SLOTS).collect();
+                self.cv_boards.truncate(BOARD_SLOTS);
+            }
+            Msg::Externalping { key, ping } => {
+                let ok = ripple_engine::external::bus().is_some_and(|b| b.ask_ping(key, ping));
+                return Some(serde_json::json!({ "type": "externalping", "key": key, "ok": ok }));
             }
             Msg::Probes { ids } => {
                 self.probes = ids
@@ -2671,8 +2695,19 @@ impl Backend {
                 })
                 .collect()
         };
+        // Each CV board slot asked for: its numbers.
+        let cv_boards: Vec<serde_json::Value> = self
+            .cv_boards
+            .iter()
+            .map(|&i| {
+                let mut words = [0.0f32; ripple_engine::kinds::cv_io::BOARD_WORDS];
+                ripple_engine::kinds::cv_io::board_read(i, &mut words);
+                json!({ "id": i, "words": words.to_vec() })
+            })
+            .collect();
         json!({
             "cpu": cpu,
+            "cvBoards": cv_boards,
             "probes": probes,
             "spectrum": spectrum,
             "type": "status",
@@ -2695,6 +2730,8 @@ impl Backend {
             "crashed": crashed,
             // What ARA plug-ins told so far: their edits (the song changed) and analyses.
             "ara": { "edits": self.ara_updates.edits, "analysed": self.ara_updates.analysed },
+            // The External devices' meters and pings, and the interface's channels.
+            "external": external::status(),
         })
     }
 }
