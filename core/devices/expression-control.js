@@ -52,6 +52,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'expressionControl',
+  about: 'Turns what you play into a value that moves other controls: velocity, mod wheel, pitch bend, pressure, the key, a random value per note, slide, expression or sustain. A curve shapes it and Min and Max hold it in range. It can also send a CC; the notes pass through.',
   kind: {
     code: 44, name: 'Expression Control', role: 'midi', modulator: true, settings: (x) => expressionControlOf(x),
     // ExprSettings::from_floats order.

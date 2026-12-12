@@ -12,6 +12,7 @@ const adsr = (p, label) => [
 
 export default registerInstrument({
   key: 'analog', name: 'Analog', code: 6, order: 4,
+  about: 'A subtractive synth: two oscillators and noise into two multimode filters, with two envelopes and two LFOs. The filters run in series, in parallel or split between the oscillators, and each can be driven. It plays polyphonic or mono with glide.',
   of: (x) => S4.analogOf(x),
   floats: (s) => S4.analogFloats(s),
   device: {

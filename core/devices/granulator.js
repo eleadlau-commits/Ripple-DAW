@@ -6,6 +6,7 @@ import * as G from '../granular.js';
 
 export default registerInstrument({
   key: 'granulator', name: 'Granulator', code: 10, order: 8,
+  about: 'Plays a sample of the song as clouds of small grains. Position picks where in the sample they come from, Size and Density how long and how many they are, and Spray how far they wander. Freeze holds the moment; Scan moves through the sample on its own.',
   of: (x) => G.granulatorOf(x),
   floats: (s) => G.granulatorFloats(s),
   media: true,

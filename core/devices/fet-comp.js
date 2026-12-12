@@ -71,6 +71,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'fetComp',
+  about: 'A fast, aggressive peak compressor. Input drives into a fixed threshold, and Output sets the level. Attack goes from 20 µs to 0.8 ms and release follows the music. Ratios run from 4 to 20, and Crush gives a steep curve that overshoots.',
   kind: {
     code: 124, name: 'FET Compressor', role: 'audio', settings: (x) => fetCompOf(x),
     // FetSettings::from_floats order; the ratio goes as its index.

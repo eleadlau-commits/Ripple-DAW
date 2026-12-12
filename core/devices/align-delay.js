@@ -63,6 +63,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'alignDelay',
+  about: 'Delays the left and right channels apart to line up sources that arrive at different times. Set the delay in milliseconds, in samples, or as a distance in metres or feet. With a distance the speed of sound follows the temperature you set.',
   kind: {
     code: 70, name: 'Align Delay', role: 'audio', settings: (x) => alignDelayOf(x),
     // AlignSettings::from_floats order; `feet` is the card's alone.

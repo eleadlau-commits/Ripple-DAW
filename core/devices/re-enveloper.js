@@ -66,6 +66,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'reEnveloper',
+  about: 'Reshapes the envelopes of three frequency bands on their own. Turn a band’s E/C above 0 to sharpen its attacks and shorten its tails; below 0 softens them and lets them ring longer. Attack, Release and Sensitivity set how it follows the sound.',
   kind: {
     code: 72, name: 'Re-Enveloper', role: 'audio', settings: (x) => reEnveloperOf(x),
     // ReEnvSettings::from_floats order.

@@ -39,6 +39,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'pitchHack',
+  about: 'A delay whose echoes are cut into grains and transposed. Random sometimes jumps an echo by an interval, and Reverse sometimes plays one backwards. Feedback turns a single note into a rising or falling trail.',
   kind: {
     code: 73, name: 'Pitch Hack', role: 'audio', settings: (x) => pitchHackOf(x),
     // PitchHackSettings::from_floats order.

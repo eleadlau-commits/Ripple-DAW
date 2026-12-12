@@ -363,6 +363,7 @@ export const MELD_PRESETS = [
 
 export default registerInstrument({
   key: 'meld', name: 'Meld', code: 14, order: 12,
+  about: 'Two macro oscillators, each one of seventeen sound engines with two macro knobs, into a resonant low pass with its own envelope. A scale keeps the oscillators in key. A four-slot matrix lets MPE pressure, slide and note bend, or LFOs and envelopes, move the sound.',
   of: (x) => meldOf(x),
   floats: (s) => meldFloats(s),
   deep: ['a', 'b'],

@@ -57,6 +57,7 @@ function card(kit) {
 
 export default registerDevice({
   key: 'mpeControl',
+  about: 'Reshapes each note’s own expression on its way to the instrument: a curve and a range for MPE pressure and slide, and a scale for each note’s bend. It is also a modulator: the latest note’s expression can move mapped controls or send a CC.',
   kind: {
     code: 43, name: 'MPE Control', role: 'midi', modulator: true, settings: (x) => mpeControlOf(x),
     // MpeSettings::from_floats order.
