@@ -2490,6 +2490,11 @@ add({
   id: 'save-clip', name: 'Save the selected clip to the browser (User Clips)', when: () => ui.sel.size === 1,
   run: () => browser.saveClip([...ui.sel][0]),
 });
+add({
+  id: 'show-similar', name: 'Show similar sounds: the selected clip\'s (or the browser\'s selected row\'s)',
+  when: () => ui.sel.size === 1 || !!browser.selected,
+  run: () => browser.showSimilar(ui.sel.size === 1 ? `sc-${[...ui.sel][0]}` : browser.selected.id),
+});
 add({ id: 'comp', name: 'Compressor on or off (selected track)', keys: ['Ctrl+Alt+C'], run: () => toggleFx('comp', 'Compressor on/off') });
 // Tempo map and warping.
 add({ id: 'tempo-lane', name: 'Tempo lane: show or hide the song\'s tempo changes and time signatures', keys: ['Alt+T'], run: () => setTempoLane(!ui.tempoLane) });

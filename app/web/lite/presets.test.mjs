@@ -255,3 +255,31 @@ test('Tension and the split racks: factory presets load as they were made', asyn
     assert.deepEqual(r.chains.map((c) => c.devices.map((d) => d.kind)), p.settings.chains.map((c) => c.devices.map((d) => d.kind)));
   }
 });
+
+test('built-in presets carry character tags for the browser\'s filters', async () => {
+  const P = await import('./presets.js');
+  const { TAG_GROUPS } = await import('./tags.js');
+  const known = new Set(TAG_GROUPS.flatMap((g) => g.tags));
+  const byName = (list, name) => P.presetCharacter(list.find((p) => p.name === name));
+  assert.ok(byName(P.FACTORY, 'Bass').includes('bass'));
+  assert.ok(byName(P.FACTORY, 'Sub Bass').includes('bass'));
+  const pad = byName(P.FACTORY, 'Pad');
+  assert.ok(pad.includes('pad') && pad.includes('evolving') && pad.includes('long'), pad.join());
+  assert.ok(byName(P.FACTORY, 'Pluck').includes('pluck') && byName(P.FACTORY, 'Pluck').includes('short'));
+  assert.ok(byName(P.FACTORY_FM, 'Bell').includes('metallic'));
+  assert.ok(byName(P.FACTORY_DRIFT, 'Warm Pad').includes('warm'));
+  assert.ok(byName(P.FACTORY_WAVETABLE, 'Supersaw').includes('wide'));
+  assert.ok(byName(P.FACTORY_FX4, 'Fuzz Wall').includes('dirty'));
+  assert.ok(byName(P.FACTORY_FX, 'Cathedral').includes('long'));
+  assert.ok(!byName(P.FACTORY_FX, 'Dub Delay').includes('bass'), 'an effect has no sound type');
+  assert.ok(P.presetCharacter(P.FACTORY_KIT).includes('drums'));
+  // Every tag is one of the filters', and most instrument presets get at least one.
+  let tagged = 0, all = 0;
+  for (const list of Object.values(P.FACTORY_INSTRUMENTS)) for (const p of list) {
+    const t = P.presetCharacter(p);
+    for (const x of t) assert.ok(known.has(x), `${p.name}: ${x}`);
+    all++;
+    if (t.length) tagged++;
+  }
+  assert.ok(tagged / all > 0.6, `${tagged} of ${all} instrument presets tagged`);
+});
