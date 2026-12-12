@@ -105,8 +105,10 @@ Then one line in `src/kinds.rs`:
   `KindInfo`, and `Unit::notes(&mut self, events)` gets the notes reaching its track each block
   before `process` (an instrument track's own, or on an audio track the notes of the track its
   MIDI From names). The page offers the source with `kit.midiFromSelect(t)`.
-- **Codes.** Taken: 1..45, 64..76, 78..111, 120..126 (122..126: Console EQ, Program EQ, FET, Opto
-  and Bus Compressor). Free: 46..47 for MIDI effects, 77, 112..119 and 127 on for anything. A collision fails
+- **Codes.** Taken: 1..46 (46: MIDI Monitor), 64..76 (69: External Audio Effect), 78..112 (112: the External
+  Instrument's holder), 113..119 (the CV set), 120..126 (122..126: Console EQ, Program EQ, FET, Opto and Bus
+  Compressor), 127 and 128 (CV Instrument's and CV Triggers' holders). Free: 47 for MIDI effects, 77 and
+  129 on for anything. A collision fails
   `kinds::tests::codes_and_names_are_unique` (and the page's `registry.test.js`) as soon as two
   branches meet: take the next free one.
 
@@ -141,8 +143,9 @@ it plays and `make` may allocate freely. The page picks it with `rl_instrument_k
 (desktop: `Msg::Synth3`). `analog.rs` and `electric.rs` are the examples. Instrument codes
 taken: 0..7 (the built-in kinds and `analog.rs`, `electric.rs`), 8 (`kinds/tension.rs`),
 10 (`kinds/granulator.rs`), 12 (`kinds/drum_synth.rs`), 13 (`kinds/modal.rs`), 14 (`kinds/meld.rs`),
-15 (`kinds/pd_instrument.rs`), 16 (`kinds/poli.rs`), 17 (`kinds/bass.rs`); 18 is reserved (External Instrument).
-Free: 9, 11, 19 and up.
+15 (`kinds/pd_instrument.rs`), 16 (`kinds/poli.rs`), 17 (`kinds/bass.rs`), 18
+(`kinds/external_instrument.rs`), 19 (`kinds/cv_instrument.rs`), 20 (`kinds/cv_triggers.rs`).
+Free: 9, 11, 21 and up.
 
 **Its parameters** (what automation, rack macros, clip envelopes and knob surfaces move): put
 `KindInfo::instrument_params(code, "mySynthParams", MY_CODE, MY_SYNTH_FLOATS)` in `KINDS` (at
@@ -154,7 +157,8 @@ page sends (`Builtin::set_params`). A `.bench(what, floats)` on it gives the ins
 `kinds/drum_synth.rs` and `kinds/modal.rs` (the Mallet) are the examples, and an instrument
 should always have one (`kinds::tests::every_registered_instrument_has_parameters`). Parameter
 holders taken: 96..101 (`instparams.rs`), 102 Analog, 103 Electric, 104 Granulator, 105 Tension,
-106 Looplet, 107 Collision, 108 Meld, 109 Patch Instrument, 110 Poli, 111 Bass, 120 Drum Synth, 121 Mallet.
+106 Looplet, 107 Collision, 108 Meld, 109 Patch Instrument, 110 Poli, 111 Bass, 112 External Instrument, 120 Drum Synth, 121 Mallet,
+127 CV Instrument, 128 CV Triggers.
 
 An instrument whose settings hold something the control side must prepare (a patch to load)
 puts a `.instrument_memory(Memory { .. })` on its holder: the `Controller` makes it off the
@@ -297,6 +301,77 @@ Pd instance.
   silent; the instrument and MIDI effect play), `realtime_safety.rs` `patches_never_allocate`
   (Pd's allocator counted too), bench rows for 16 patch instances, and
   `app/web/lite/pd-card.test.mjs` (the folder and file round trip).
+
+## The audio interface's own channels (`ripple_engine::external`, `ripple_native::external`)
+
+The **External Audio Effect** (`externalFx`, audio code 69) and the **External Instrument**
+(`externalInstrument`, instrument code 18, holder 112) reach the interface's inputs and outputs
+and its MIDI outputs, as Live's devices of the same names; any device can, the same way (the CV
+devices write DC to an output pair).
+
+- **In a device.** `ctx.io` (an instrument: `Instrument::block(io)`, called before each block's
+  first stretch) says where the block falls on the interface's clock: `io.frame` (the engine
+  frame of its first sample) and `io.on` (on an interface at all: false in the browser, offline
+  renders and exports). `io.write(channel, &block)` **adds** a block to an output channel
+  (0-based: a pair is `2k`, `2k + 1`), `io.read(channel, &mut block)` reads an input channel
+  (false and silence until it has arrived), `io.midi(offset, port, bytes, len)` queues MIDI for
+  the output whose name has key `external::port_key(name)`. Nothing allocates or locks: the bus
+  is rings of atomics indexed by engine frame, made once when an interface opens.
+- **Live only.** A device that reads inputs returns true from `Unit::live_only` (or
+  `Instrument::live_only`): its track then always runs inside the callback (never a block ahead)
+  and runs while the transport is stopped, as a monitored input does. One that only writes may
+  run ahead; its frames are kept until their callback takes them.
+- **The callback's end** (`ripple_native::external::Interface`, in `audio::OutputCallback`):
+  before the engine plays a callback the input channels devices asked for go onto the bus at the
+  callback's frames; after, what devices sent is added to each output channel. A thread
+  (`MidiSender`) sends queued MIDI as its frame is heard (the audio clock and the output latency).
+- **Meters and pings.** A device's settings carry a key (`external::key_of` its device's id; the
+  page's `keyOf` gives the same); `Bus::meter(key)` keeps its peaks and its last ping, which the
+  desktop status lists (`external.meters`). The page asks for a ping with the `externalping`
+  message (`Bus::ask_ping`); the effect sends a 63-frame m-sequence and finds its echo by
+  cross-correlation, the instrument plays a note and times its attack. The page saves the round
+  trip as the device's `latency`, which delay compensation counts on.
+- **Tests.** `tests/sim_external.rs` (the effect's ping on the simulated interface with a cable
+  through outboard gear, to the frame, and a click through the hardware cancelling its inverted
+  dry copy under delay compensation; the instrument's ping against a simulated synth and its
+  notes on their frames), `realtime_safety.rs` `external_devices_never_allocate`, the engine's
+  unit tests (`external.rs`, `kinds/external_*.rs`) and `app/web/lite/external.test.mjs`.
+
+## The CV set and MIDI Monitor (`kinds/cv_*.rs`, `kinds/midi_monitor.rs`, `core/devices/cv-*.js`)
+
+Max for Live's CV Tools, for a DC-coupled interface: **CV Utility** (113), **CV LFO** (114),
+**CV Shaper** (115), **CV Envelope Follower** (116), **CV In** (117), **CV Clock In** (118) and
+**CV Clock Out** (119) are audio-role modulators; **CV Instrument** (instrument 19, holder 127)
+and **CV Triggers** (instrument 20, holder 128) play notes out as voltages; **MIDI Monitor** (MIDI
+code 46) lists what reaches it.
+
+- **Volts.** A sample of 1.0 is 10 V (`cv_io::VOLTS_FULL_SCALE`); channels are numbered from 1 on
+  the page and in the floats (0: none), and `cv_io::send` / `cv_io::receive` (the one adapter to
+  `Io::write` / `Io::read`) take one off. A device writing CV adds into the channel as any device
+  does; it runs every block while it has a channel (`Unit::always`, so a silent track's CV keeps
+  going), and while it hears an input, as a live effect (`Unit::live_only`).
+- **Modulators.** Each also moves what it is mapped to (as the LFO and Shaper do), so in the
+  browser, with no interface, they still modulate. CV In turns an input into a modulation.
+- **CV Instrument.** Mono, last note; pitch at `volts_per_octave` per octave from `zero_note`,
+  glide, gate (a gap between notes unless legato), a mod output (velocity, mod wheel, pressure,
+  an ADSR or bend). **Calibrate** steps the pitch output through whole volts −2..+8, hears the
+  oscillator at `cal_in` (rising zero crossings), fits log2 Hz against volts (least squares,
+  residuals in cents by a parabola through the nearest three points) and the page stores `a`,
+  `b` and the eleven residuals in the song; notes then go out on that curve.
+- **The board.** Readings for the cards (volts, the clock's tempo and pulses, calibration
+  progress, the Monitor's list) go through a lock-free board of atomics (`cv_io`, 32 slots of
+  256 words): the page gives each device that shows one a slot (`cv-card.js` `boardSlot`, the
+  last float) and reads it with `engine.cvBoard(slot)` (worklet `cvboard`, desktop `cvboards`).
+- **Clock.** Clock Out sends 1..48 PPQN pulses from the song's position, a reset pulse at the
+  start and a run gate; Clock In measures pulses and, with Follow on, sets the song's tempo.
+- **Tests.** `ripple-native/tests/sim_cv.rs` (DC within 0.1 % through the simulated interface,
+  24 PPQN at 120 bpm, the instrument's pitch and gate), `cv_instrument` unit tests (the fit of a
+  known curve within a cent), `realtime_safety.rs` `cv_set_and_midi_monitor_never_allocate`,
+  `core/tests/cv.test.js`, and check-lite (a CV LFO's channel, MIDI Monitor's list, the
+  instruments' channels).
+- **Not yet.** A CV Instrument or CV Triggers inside an Instrument Rack gets no interface
+  channels (racks don't pass `Instrument::block`); calibration has been tested only against a
+  simulated oscillator, not on hardware.
 
 ## Not yet
 

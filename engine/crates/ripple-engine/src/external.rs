@@ -172,6 +172,9 @@ pub struct Meter {
     /// [`PING_FAILED`].
     pub ping: AtomicU32,
     pub result: AtomicI32,
+    /// The ping the page asked for last ([`Bus::ask_ping`]): a device starts one when it sees a
+    /// new number here.
+    pub want: AtomicU32,
 }
 
 /// A ping that heard nothing back.
@@ -195,6 +198,11 @@ impl Meter {
             let was = f32::from_bits(cell.load(Ordering::Relaxed));
             cell.store(fall(was, x).to_bits(), Ordering::Relaxed);
         }
+    }
+
+    /// The ping asked for last (0: none yet).
+    pub fn wanted(&self) -> u32 {
+        self.want.load(Ordering::Acquire)
     }
 
     /// A ping numbered `ping` finished with `result`.
@@ -296,6 +304,7 @@ impl Bus {
                     in_peak: AtomicU32::new(0),
                     ping: AtomicU32::new(0),
                     result: AtomicI32::new(0),
+                    want: AtomicU32::new(0),
                 })
                 .collect(),
         }
@@ -505,10 +514,23 @@ impl Bus {
                 m.in_peak.store(0, Ordering::Relaxed);
                 m.ping.store(0, Ordering::Relaxed);
                 m.result.store(0, Ordering::Relaxed);
+                m.want.store(0, Ordering::Relaxed);
                 return Some(m);
             }
         }
         None
+    }
+
+    /// The page asks the device with key `key` for ping number `ping` (control side). False
+    /// if no such device has played on the interface yet.
+    pub fn ask_ping(&self, key: u32, ping: u32) -> bool {
+        match self.find_meter(key) {
+            Some(m) => {
+                m.want.store(ping, Ordering::Release);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The meter of key `key`, if one holds it (control side, for the page's status).
@@ -683,6 +705,10 @@ mod tests {
             assert_eq!(floats_key(&key_floats(k)), k);
         }
         assert_eq!(floats_key(&[f32::NAN, 1.0]), 1);
+        // The page's keyOf (core/devices/external-fx.js) gives the same numbers.
+        assert_eq!(key_of("Moog"), 1_633_964_939);
+        assert_eq!(key_of("externalFx-1"), 2_274_726_398);
+        assert_eq!(key_of("Prophet Rev2 – MIDI"), 1_308_929_598);
         assert_eq!(floats_key(&[]), 0);
     }
 

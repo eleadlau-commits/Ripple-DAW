@@ -54,7 +54,9 @@ fn cv_utility_holds_a_dc_level_within_a_tenth_of_a_percent() {
     };
     // Input 1 holds 0.3 (3 V) the whole time.
     let out = play(
-        &[json!({ "type": "devices", "track": 0, "units": [{ "slot": 0, "code": cv_utility::CODE, "on": true, "floats": s.to_floats().to_vec() }], "order": [0] })],
+        &[
+            json!({ "type": "devices", "track": 0, "units": [{ "slot": 0, "code": cv_utility::CODE, "on": true, "floats": s.to_floats().to_vec() }], "order": [0] }),
+        ],
         vec![vec![0.3; 48_000]],
         24_000,
     );
@@ -132,11 +134,11 @@ fn cv_instrument_holds_a_notes_pitch_and_gate() {
     );
     let want = 1.0 / VOLTS_FULL_SCALE;
     assert!(
-        out[2][12_000..].iter().all(|&x| (x - want).abs() < want * 0.001),
+        out[2][12_000..]
+            .iter()
+            .all(|&x| (x - want).abs() < want * 0.001),
         "{:?}",
         &out[2][12_000..12_004]
     );
-    assert!(out[3][12_000..]
-        .iter()
-        .all(|&x| (x - 0.5).abs() < 1e-6));
+    assert!(out[3][12_000..].iter().all(|&x| (x - 0.5).abs() < 1e-6));
 }

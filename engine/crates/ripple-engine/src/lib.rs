@@ -5940,8 +5940,16 @@ fn render_lane(
         }
         None => false,
     };
+    // A device hearing the interface's inputs (an External Audio Effect) plays them like a
+    // monitored input: whenever its track is heard, rolling or not.
+    let live_fx = cx.io_on
+        && ((track.units.on && track.units.live_only())
+            || (track.instrument
+                && track.player.is_none()
+                && track.rack().is_none()
+                && track.inst.live_only()));
     // A return is always there to be heard; a track while it plays or sounds.
-    let active = ret.is_some() || rolling || monitoring || ringing || fed || always;
+    let active = ret.is_some() || rolling || monitoring || ringing || fed || live_fx || always;
     // Automation, read where the block ends: the ramps below run from its value at the
     // block's start, so a straight line is followed exactly.
     let end = from + n as u64;
@@ -6292,7 +6300,7 @@ fn render_lane(
         any = true;
     }
     // Effects keep running while the track is heard, so their tails ring out.
-    any |= inserts || tail || always;
+    any |= inserts || tail || live_fx || always;
     // A track's reverb, delay and modulation ring on for their tails, then stop (a
     // return's are `tail`).
     let fx_on = if track.units.on {

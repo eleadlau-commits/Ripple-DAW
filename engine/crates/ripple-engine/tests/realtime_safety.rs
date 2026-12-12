@@ -5334,6 +5334,191 @@ fn instruments_m22_never_allocate() {
     assert!(heard > 200, "they played ({heard} blocks)");
 }
 
+/// The External Audio Effect and External Instrument on an interface (M23): sending to
+/// outputs, hearing inputs, pings (the effect's correlation spread over blocks, the
+/// instrument's note and attack), MIDI out, meters, new settings every few blocks of odd
+/// sizes, the transport starting and stopping: never an allocation or a free inside `process`.
+/// The interface's bus is one for the process: the tests that attach it take turns.
+static BUS_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn external_devices_never_allocate() {
+    let _turn = BUS_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    use ripple_engine::chain::{DeviceParams, Order, SLOTS};
+    use ripple_engine::external::{self, key_of, port_key};
+    use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::kinds::external_fx::{self, ExternalFxSettings};
+    use ripple_engine::kinds::external_instrument::{self as ei, ExternalInstrumentSettings};
+    use ripple_engine::sampler::Kind;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 2,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 16_384,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    let bus = external::open();
+    bus.attach(4, 4);
+    engine.set_interface(true);
+    let fx = |mix: f32| ExternalFxSettings {
+        to: Some(2),
+        from: Some(2),
+        mix,
+        latency: 300,
+        key: key_of("rt-fx"),
+        ..Default::default()
+    };
+    let inst = |gain: f32| ExternalInstrumentSettings {
+        port: port_key("Rt Synth"),
+        channel: 1,
+        from: Some(0),
+        gain,
+        latency: 200,
+        key: key_of("rt-inst"),
+        ..Default::default()
+    };
+    let synth3 = |s: ExternalInstrumentSettings| {
+        let mut f = Box::new([0.0f32; SYNTH3_FLOATS]);
+        f[..ei::FLOATS].copy_from_slice(&s.to_floats());
+        f
+    };
+    for track in 0..2 {
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetInstrumentKind {
+        track: 1,
+        kind: Kind::named("externalInstrument"),
+    })
+    .unwrap();
+    ctl.send(Command::SetSynth3 {
+        track: 1,
+        kind: ei::CODE,
+        floats: synth3(inst(0.0)),
+    })
+    .unwrap();
+    let d = ctl.device(external_fx::CODE, true, &fx(1.0).to_floats());
+    ctl.send(Command::SetDevice {
+        track: 0,
+        slot: 0,
+        device: d,
+    })
+    .unwrap();
+    let holder = ctl.device(ei::PARAMS, true, &inst(0.0).to_floats());
+    ctl.send(Command::SetDevice {
+        track: 1,
+        slot: SLOTS,
+        device: holder,
+    })
+    .unwrap();
+    ctl.send(Command::SetDeviceOrder {
+        track: 0,
+        order: Order::new(&[0u16]),
+    })
+    .unwrap();
+    for track in 0..2 {
+        ctl.send(Command::AddMidiClip {
+            track,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: 48_000,
+                notes: Arc::new(Notes::new(
+                    (0..24)
+                        .map(|i| Note {
+                            start: i * 2000,
+                            len: 1500,
+                            pitch: 48 + (i % 12) as u8,
+                            velocity: 0.8,
+                        })
+                        .collect(),
+                )),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let input = vec![0.1f32; 4 * 256];
+    let mut outs = [vec![0.0f32; 256], vec![0.0f32; 256]];
+    let (mut total, mut midi, mut sent) = (0, 0, 0);
+    let mut pings = 0u32;
+    for round in 0..600u32 {
+        if round % 150 == 10 {
+            // The page asks each for a ping (they claimed their meters as they first played).
+            pings += 1;
+            assert!(bus.ask_ping(key_of("rt-fx"), pings));
+            assert!(bus.ask_ping(key_of("rt-inst"), pings));
+        }
+        if round.is_multiple_of(7) {
+            let share = (round % 10) as f32 / 10.0;
+            ctl.send(Command::SetDeviceParams {
+                track: 0,
+                slot: 0,
+                params: Box::new(DeviceParams::new(true, &fx(share).to_floats())),
+            })
+            .unwrap();
+            ctl.send(Command::SetSynth3 {
+                track: 1,
+                kind: ei::CODE,
+                floats: synth3(inst(-share)),
+            })
+            .unwrap();
+        }
+        if round % 200 == 120 {
+            ctl.send(Command::Stop).unwrap();
+        }
+        if round % 200 == 160 {
+            ctl.send(Command::Play).unwrap();
+        }
+        let n = [128, 64, 256, 1, 333][round as usize % 5].min(256);
+        let f0 = engine.clock();
+        for c in 0..4 {
+            bus.put_input(f0, c, &input[c * 256..c * 256 + n]);
+        }
+        bus.input_until(f0 + n as u64);
+        let ((), calls) = watched(|| {
+            engine.process_with_input(
+                Input {
+                    data: &input[..4 * n],
+                    channels: 4,
+                    frames: n,
+                },
+                &mut left[..n],
+                &mut right[..n],
+            )
+        });
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        for (c, o) in outs.iter_mut().enumerate() {
+            o[..n].fill(0.0);
+            bus.take_output(f0, 2 + c, &mut o[..n]);
+        }
+        sent += outs[0][..n].iter().any(|x| *x != 0.0) as u32;
+        while bus.pop_midi().is_some() {
+            midi += 1;
+        }
+        ctl.collect();
+    }
+    engine.set_interface(false);
+    bus.detach();
+    assert_eq!(total, 0, "an External device allocated on the audio thread");
+    assert!(sent > 100, "the effect sent ({sent} blocks)");
+    assert!(midi > 20, "the instrument played MIDI ({midi} messages)");
+    let done = |k: &str| bus.find_meter(key_of(k)).map(|m| m.last_ping().0);
+    assert_eq!(done("rt-fx"), Some(4), "the effect's pings finished");
+    assert_eq!(done("rt-inst"), Some(4), "the instrument's pings finished");
+}
+
 /// M23 (workstream 3): the CV set and MIDI Monitor on an interface (the bus of
 /// `ripple_engine::external` attached, inputs put in ahead of each block as the callback does):
 /// every CV effect writing its outputs and reading its inputs, the modulators moving a device,
@@ -5352,6 +5537,7 @@ fn cv_set_and_midi_monitor_never_allocate() {
     use ripple_engine::sampler::Kind;
 
     // The bus, made on the control side as the callback's end makes it.
+    let _turn = BUS_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let bus = external::open();
     bus.attach(4, 16);
     let (mut engine, mut ctl) = new(Config {
@@ -5403,7 +5589,10 @@ fn cv_set_and_midi_monitor_never_allocate() {
         let x = (round % 10) as f32 / 10.0;
         let flag = |k: u32| round.is_multiple_of(k);
         vec![
-            (midi_monitor::CODE, vec![(round % 11 != 5) as u32 as f32, 9.0]),
+            (
+                midi_monitor::CODE,
+                vec![(round % 11 != 5) as u32 as f32, 9.0],
+            ),
             (
                 cv_utility::CODE,
                 cv_utility::CvUtilitySettings {
@@ -5607,10 +5796,7 @@ fn cv_set_and_midi_monitor_never_allocate() {
                 }
             }
             let (cv, trig) = instrument(round);
-            for (track, code, v) in [
-                (1, cv_instrument::CODE, cv),
-                (2, cv_triggers::CODE, trig),
-            ] {
+            for (track, code, v) in [(1, cv_instrument::CODE, cv), (2, cv_triggers::CODE, trig)] {
                 let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
                 floats[..v.len()].copy_from_slice(&v);
                 ctl.send(Command::SetSynth3 {
@@ -5633,7 +5819,11 @@ fn cv_set_and_midi_monitor_never_allocate() {
         for i in 0..n {
             phase = (phase + 220.0 / 48_000.0).fract();
             input[0][i] = 0.3 * (2.0 * phase - 1.0);
-            input[1][i] = if (frame as usize + i) % 1000 < 500 { 0.5 } else { 0.0 };
+            input[1][i] = if (frame as usize + i) % 1000 < 500 {
+                0.5
+            } else {
+                0.0
+            };
             input[2][i] = 0.2;
         }
         let ((), calls) = watched(|| {
@@ -5651,6 +5841,9 @@ fn cv_set_and_midi_monitor_never_allocate() {
     assert_eq!(ctl.status().leaked(), 0);
     // It did its work: the MIDI Monitor listed notes, the clock heard a tempo.
     use ripple_engine::kinds::cv_io::board_get;
-    assert!(board_get(8, 0) > 0.0, "the MIDI Monitor listed the clip's notes");
+    assert!(
+        board_get(8, 0) > 0.0,
+        "the MIDI Monitor listed the clip's notes"
+    );
     drop(engine);
 }

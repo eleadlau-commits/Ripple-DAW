@@ -1005,6 +1005,12 @@ pub enum Msg {
         slot: usize,
         sample: i64,
     },
+    /// Ping number `ping` for the External device with key `key` (its round trip, measured;
+    /// the result comes back in the status, [`external::status`]).
+    Externalping {
+        key: u32,
+        ping: u32,
+    },
     /// Which probes (Spectrum and Tuner devices, 0..`fx4::PROBES`) the status carries.
     Probes {
         ids: Vec<usize>,
@@ -2007,6 +2013,10 @@ impl Backend {
                 use ripple_engine::kinds::cv_io::BOARD_SLOTS;
                 self.cv_boards = ids.into_iter().filter(|&i| i < BOARD_SLOTS).collect();
                 self.cv_boards.truncate(BOARD_SLOTS);
+            }
+            Msg::Externalping { key, ping } => {
+                let ok = ripple_engine::external::bus().is_some_and(|b| b.ask_ping(key, ping));
+                return Some(serde_json::json!({ "type": "externalping", "key": key, "ok": ok }));
             }
             Msg::Probes { ids } => {
                 self.probes = ids
