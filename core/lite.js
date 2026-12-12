@@ -2169,8 +2169,55 @@ export const FROZEN_WARP_MODE = 'complex';
 
 // Whether a track can be frozen: an audio or instrument track, or a group (its bus: what its
 // tracks play through its devices), not frozen already and not inside a frozen group (`tracks`,
-// when given, to tell).
-export const canFreeze = (t, tracks = null) => !!t && !t.frozen && !(tracks && frozenGroupAbove(tracks, t.lane) != null);
+// when given, to tell). In the browser (`desktop: false`) not one that plays hardware either
+// (playsHardware: it would freeze to silence or dry). freezeRefusal says why not, for the card
+// or the toast; canFreeze is whether it says nothing.
+export const canFreeze = (t, tracks = null, env = {}) => !freezeRefusal(t, tracks, env);
+export function freezeRefusal(t, tracks = null, { desktop = true } = {}) {
+  if (!t) return 'There is no track to freeze';
+  if (t.frozen) return `${t.name || 'The track'} is frozen already`;
+  const above = tracks ? frozenGroupAbove(tracks, t.lane) : null;
+  if (above != null) return `${t.name || 'The track'} is inside ${tracks[above]?.name || 'a group'}, which is frozen`;
+  const lanes = tracks ? [t.lane, ...groupMembers(tracks, t.lane)] : [t.lane];
+  if (!desktop && lanes.some((l) => playsHardware(tracks ? tracks[l] : t))) return HARDWARE_REFUSAL;
+  return null;
+}
+
+// ---- Hardware in renders (M23 referee bug 2) ----
+// A device that hears the audio interface (the engine's live_only) makes a sound that exists only
+// while the interface plays: an External Audio Effect or External Instrument, and CV In, CV Clock
+// In or CV Utility reading an input. An offline render (the browser's, or an export's engine)
+// would leave the hardware out, so the desktop app renders a song with one in real time through
+// the interface (ripple_native::export::render_realtime) and the browser refuses.
+export const HARDWARE_REFUSAL = 'This track plays hardware: render it in the desktop app';
+export const HARDWARE_EXPORT_REFUSAL = 'This song plays hardware: export it in the desktop app';
+export function hearsInterface(d) {
+  if (!d || d.on === false) return false;
+  switch (d.kind) {
+    case 'externalFx': case 'externalInstrument': return true;
+    case 'cvIn': case 'cvClockIn': return Number(d.input) > 0;
+    case 'cvUtility': return Number(d.inA) > 0 || Number(d.inB) > 0;
+    default: return false;
+  }
+}
+// Whether a track plays hardware: switched on, not frozen (its recording plays), with such a
+// device in its chain or as its instrument.
+export function playsHardware(t) {
+  if (!t || !isActive(t) || t.frozen) return false;
+  return flatDevices(t.devices).some(hearsInterface) || instrumentTargets(t).some((x) => !x.off && x.kind === 'externalInstrument');
+}
+// Whether a render hears hardware: of `lanes` (tracks, with a group's tracks; RETURN_LANE + r a
+// return) or, with none, of the whole mix: every track, the returns and the master. Tracks resting
+// in a frozen group make no sound.
+export function rendersHardware(room, tracks, lanes = null) {
+  const returns = returnsOf(room);
+  const ret = (l) => l >= RETURN_LANE && flatDevices(returns[l - RETURN_LANE]?.devices).some(hearsInterface);
+  const track = (l) => !!tracks[l] && frozenGroupAbove(tracks, l) == null && playsHardware(tracks[l]);
+  if (lanes == null) {
+    return tracks.some((t) => t && track(t.lane)) || returns.some((_, r) => ret(RETURN_LANE + r)) || flatDevices(masterOf(room).devices).some(hearsInterface);
+  }
+  return lanes.some((l) => ret(l) || [l, ...groupMembers(tracks, l)].some(track));
+}
 
 // The frozen group a track is inside (the outermost, if several), or null.
 export function frozenGroupAbove(tracks, lane) {

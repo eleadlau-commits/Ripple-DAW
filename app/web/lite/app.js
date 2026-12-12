@@ -619,7 +619,7 @@ async function freeze(lane = ui.lane) {
   const inside = L.frozenGroupAbove(ui.tracks, lane);
   if (inside != null) return toast(`${t.name} is inside ${ui.tracks[inside].name}, which is frozen`);
   if (t.frozen) return unfreeze(lane);
-  const block = L.groupFreezeBlock(song.world, song.roomId, lane);
+  const block = L.freezeRefusal(t, ui.tracks, { desktop: !!engine.native }) || L.groupFreezeBlock(song.world, song.roomId, lane);
   if (block) return toast(block);
   if (freezing != null) return toast('Still freezing another track');
   freezing = lane;
@@ -631,7 +631,7 @@ async function freeze(lane = ui.lane) {
     const how = sending ? `its bus; ${sending === 1 ? 'a track plays into its sends' : `${sending} tracks play into their sends`}, the rest rest` : 'its bus; its tracks rest';
     toast(f ? `Froze ${t.name}${t.group ? ` (${how})` : ''}` : `${t.name} has no clips to freeze`);
   } catch (err) {
-    toast(`Freeze failed: ${err.message}`);
+    toast(err.message === 'cancelled' ? 'Freeze cancelled' : `Freeze failed: ${err.message}`);
   } finally {
     freezing = null;
   }
@@ -656,7 +656,7 @@ song.onFrozenEdit = (lane) => {
 async function flatten(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
-  const block = !t.frozen && L.groupFreezeBlock(song.world, song.roomId, lane);
+  const block = !t.frozen && (L.freezeRefusal(t, ui.tracks, { desktop: !!engine.native }) || L.groupFreezeBlock(song.world, song.roomId, lane));
   if (block) return toast(block);
   if (freezing != null) return toast('Still freezing another track');
   freezing = lane;
@@ -665,7 +665,7 @@ async function flatten(lane = ui.lane) {
     const made = await flattenTrack(song, lane);
     toast(made ? `Flattened ${t.name}: it plays its recording as a clip${t.group ? '; its tracks are gone (undo brings them back)' : ''}` : `${t.name} has nothing to flatten`);
   } catch (err) {
-    toast(`Flatten failed: ${err.message}`);
+    toast(err.message === 'cancelled' ? 'Flatten cancelled' : `Flatten failed: ${err.message}`);
   } finally {
     freezing = null;
   }

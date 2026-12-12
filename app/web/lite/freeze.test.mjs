@@ -521,3 +521,55 @@ test('frozenOf keeps a group track\'s `sends` mark only with a recording', () =>
   assert.equal(L.sendsUsed({ sends: [0], automation: { sendB: [[0, 1]] } }), true);
   assert.equal(L.sendsUsed({ sends: [0], automation: { gain: [[0, 1]] } }), false);
 });
+
+test('a track that plays hardware is refused in the browser and freezes in real time on the desktop (M23 bug 2)', async () => {
+  const song = await songWithTwoTracks();
+  // Track 0 plays a hardware synth (External Instrument, its defaults); track 1 sends through an
+  // External Audio Effect, switched off at first.
+  L.setTrack(song.world, song.roomId, 0, { instrument: L.synthOf(null) });
+  L.setInstrument(song.world, song.roomId, 0, 'externalInstrument');
+  L.addMidiClip(song.world, song.roomId, { lane: 0, at: 0, len: 1 });
+  L.insertDevice(song.world, song.roomId, 1, 'externalFx');
+  const fx = song.tracks()[1].devices.find((d) => d.kind === 'externalFx');
+  L.setDevice(song.world, song.roomId, 1, fx.id, { ...fx, on: false });
+  await song.syncNow();
+  const tracks = song.tracks();
+  assert.equal(L.playsHardware(tracks[0]), true);
+  assert.equal(L.playsHardware(tracks[1]), false, 'an effect switched off plays nothing');
+  assert.equal(L.freezeRefusal(tracks[0], tracks, { desktop: false }), L.HARDWARE_REFUSAL);
+  assert.equal(L.canFreeze(tracks[0], tracks, { desktop: false }), false);
+  assert.equal(L.canFreeze(tracks[0], tracks), true, 'the desktop app renders it in real time');
+  assert.equal(L.canFreeze(tracks[1], tracks, { desktop: false }), true);
+  await assert.rejects(freezeTrack(song, 0), { message: 'This track plays hardware: render it in the desktop app' });
+  assert.ok(!song.tracks()[0].frozen, 'nothing frozen');
+  // The export's choice: the whole mix hears it, track 1's stem alone doesn't.
+  assert.equal(L.rendersHardware(song.room, song.tracks()), true);
+  assert.equal(L.rendersHardware(song.room, song.tracks(), [1]), false);
+  // CV In counts only reading an input.
+  L.insertDevice(song.world, song.roomId, 1, 'cvIn');
+  await song.syncNow();
+  assert.equal(L.playsHardware(song.tracks()[1]), false);
+  const cv = song.tracks()[1].devices.find((d) => d.kind === 'cvIn');
+  L.setDevice(song.world, song.roomId, 1, cv.id, { ...cv, input: 3 });
+  await song.syncNow();
+  assert.equal(L.rendersHardware(song.room, song.tracks(), [1]), true);
+  // Deactivated, it makes no sound, so nothing to refuse.
+  L.setTrack(song.world, song.roomId, 1, { active: false });
+  await song.syncNow();
+  assert.equal(L.rendersHardware(song.room, song.tracks(), [1]), false);
+
+  // In the desktop app the render goes through the interface in real time.
+  const asked = [];
+  song.engine = new Proxy({
+    native: true,
+    renderKeep: async (messages, start, frames, progress, stems, opts) => { asked.push({ stems, opts }); progress(1); return frames; },
+    stem: async () => ({ left: new Float32Array(48000).fill(0.1), right: new Float32Array(48000).fill(0.1) }),
+    transients: async () => [],
+    addSample: async () => 7,
+    bufferOf: async (l, r) => ({ numberOfChannels: 2, length: l.length, duration: l.length / 48000, getChannelData: (c) => (c ? r : l) }),
+  }, { get: (t, k) => (k in t ? t[k] : () => undefined) });
+  globalThis.fetch ??= async () => ({ ok: true });
+  const f = await freezeTrack(song, 0);
+  assert.ok(f?.media, 'frozen');
+  assert.deepEqual(asked.map((a) => a.opts), [{ realtime: true }]);
+});

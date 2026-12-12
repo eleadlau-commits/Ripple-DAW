@@ -146,7 +146,8 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
           buffer: m.type === 'buffer' ? { type: 'buffer', frames: (buffer = m.frames), error: null } : null,
-          render: { type: 'render', frames: m.frames },
+          // A real-time render (hardware) plays on until cancelled, or __rtAuto finishes it.
+          render: m.realtime && !window.__rtAuto ? null : { type: 'render', frames: m.frames },
           // Edit in Pd: the app opens the patch from the song's Patches folder.
           pdopen: m.type === 'pdopen' ? { type: 'pdopen', path: `C:\\Users\\me\\Documents\\Ripple Workspace\\${m.song}\\Patches\\${m.name}` } : null,
           // The browser's Places: one folder added by the picker, with a sub-folder and a file.
@@ -162,6 +163,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           const drive = m.chain.find((x) => x.type === 'masterfx')?.limiter?.gain ?? 0;
           setTimeout(() => window.__ripple({ type: 'masterpass', lufs: m.chain.length ? -20 + drive * 0.8 : null, truePeak: 0.5, peak: 0.45 }), 3);
         }
+        if (m.type === 'rendercancel') { window.__rtCancels = (window.__rtCancels || 0) + 1; setTimeout(() => window.__ripple({ type: 'render', error: 'cancelled' }), 5); }
         if (m.type === 'render') { window.__render = { ...m, renders: (window.__render?.renders || 0) + 1 }; setTimeout(() => window.__ripple({ type: 'renderprogress', p: 0.5 }), 2); }
         if (answer) setTimeout(() => window.__ripple(answer), 5);
       },
@@ -566,6 +568,44 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       await page.waitForFunction((l) => ripple.song.placed.has(`frozen-${l}`), lane, { timeout: 10000 });
       await page.evaluate((l) => ripple.freezing.unfreeze(l), lane);
       await page.waitForFunction((l) => !ripple.song.tracks()[l].frozen && !ripple.song.placed.has(`frozen-${l}`), lane, { timeout: 10000 });
+    }
+
+    // Hardware in renders (M23 bug 2): with an External Audio Effect on the track, Freeze and
+    // Export play through the interface in real time (the app's render asked with realtime), a
+    // panel showing how far it is with Cancel; Cancel stops it and freezes nothing.
+    {
+      const lane = want[0];
+      await page.evaluate((l) => ripple.song.change('Add device', (w, r) => ripple.L.insertDevice(w, r, l, 'externalFx')), lane);
+      await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
+      await page.waitForSelector('.hw-render', { timeout: 10000 });
+      assert.equal(await page.evaluate(() => window.__render.realtime), true, 'rendered in real time');
+      await page.waitForFunction(() => /Playing through the audio interface/.test(document.querySelector('.hw-render .hint')?.textContent || ''));
+      await page.click('.hw-render button');
+      await page.waitForFunction(() => !document.querySelector('.hw-render') && /Freeze cancelled/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
+      assert.equal(await page.evaluate(() => window.__rtCancels), 1);
+      assert.ok(await page.evaluate((l) => !ripple.song.tracks()[l].frozen, lane), 'nothing frozen');
+      // To its end, it freezes.
+      await page.evaluate(() => { window.__rtAuto = true; });
+      await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
+      await page.waitForFunction((l) => !!ripple.song.tracks()[l].frozen, lane, { timeout: 15000 });
+      assert.equal(await page.evaluate(() => window.__render.realtime), true);
+      assert.ok(await page.evaluate(() => !document.querySelector('.hw-render')), 'the panel goes');
+      await page.evaluate((l) => ripple.freezing.unfreeze(l), lane);
+      await page.waitForFunction((l) => !ripple.song.tracks()[l].frozen, lane, { timeout: 10000 });
+      // Export says so before it starts, and renders in real time; Cancel there stops it too.
+      await page.evaluate(() => { window.__rtAuto = false; });
+      await page.keyboard.press('Control+Shift+R');
+      await page.waitForSelector('#export-box:not([hidden]) .export-hw:not([hidden])', { timeout: 5000 });
+      assert.match(await page.evaluate(() => document.querySelector('.export-hw').textContent), /exports in real time/);
+      const renders = await page.evaluate(() => window.__render.renders);
+      await page.click('#export-go');
+      await page.waitForFunction((n) => window.__render.renders === n + 1, renders);
+      assert.equal(await page.evaluate(() => window.__render.realtime), true);
+      await page.click('#export-cancel');
+      await page.waitForFunction(() => window.__rtCancels === 2, null, { timeout: 5000 });
+      await page.evaluate(() => { window.__rtAuto = true; });
+      await page.evaluate((l) => ripple.song.change('Remove device', (w, r) => ripple.L.removeDevice(w, r, l, 'externalFx')), lane);
+      await page.waitForFunction((l) => !ripple.L.flatDevices(ripple.song.tracks()[l].devices).some((d) => d.kind === 'externalFx'), lane);
     }
 
     // Separate to Stems (the network mocked): the stems also go into the song's Stems folder.

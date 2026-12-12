@@ -8,13 +8,21 @@
 //! - **The instrument's ping**: a simulated hardware synth answers each note-on a set number of
 //!   frames later; the ping finds that time, and a clip's note goes out stamped with its frame.
 //!
+//! - **A real-time render** (Export and Freeze of a song with outboard gear): a second engine
+//!   played in step with the interface records the hardware's sound, lined up by its measured
+//!   latency, where an offline render passes the track dry; Cancel stops it, and with no
+//!   interface open it is refused.
+//!
 //! The bus is one per process, so the tests take turns (`sim::exclusive`).
 
 use ripple_engine::external::{self, key_floats, key_of, port_key, Io, PING_FAILED};
+use ripple_native::export::{render_export, render_realtime, OfflineBuild, RealtimeError};
 use ripple_native::external::Interface;
 use ripple_native::sim::{self, Cable, Loopback, Options};
 use ripple_native::{config, Backend, Msg};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 fn msg(v: Value) -> Msg {
     serde_json::from_value(v).expect("a message the page sends")
@@ -250,4 +258,171 @@ fn the_instruments_ping_times_the_attack_and_notes_go_out_on_their_frames() {
     assert_eq!(b.engine_status().latency(), delay as u32);
     drop(io);
     assert!(Io::at(0, true).bus().is_none(), "closed with the interface");
+}
+
+/// The interface of the render tests: outputs 3/4 through outboard gear (`gear` frames late,
+/// at `gain`) back into inputs 3/4, in real time (a cable carries what was captured: 20 s).
+fn gear_interface(gear: usize, gain: f32) -> Options {
+    let cable = |c| Cable {
+        out: c,
+        inp: c,
+        delay: gear,
+        gain,
+    };
+    Options {
+        block: 128,
+        in_latency: 128 + 37,
+        out_latency: 128 + 61,
+        out_channels: 4,
+        in_channels: 4,
+        real_time: true,
+        capture: 20 * 48_000,
+        cables: vec![cable(2), cable(3)],
+        ..Default::default()
+    }
+}
+
+/// The song of the render tests: a click at `click` on track 0, through an External Audio
+/// Effect (out and back on 3/4) with `latency` saved; and the same click dry on track 1 when
+/// `dry` is given.
+fn click_song(b: &mut Backend, click: u64, latency: usize, key: u32, dry: bool) -> Vec<Msg> {
+    let mut pos = vec![0.0f32; 4800];
+    pos[0] = 0.5;
+    let a = b.add_sample(pos.clone(), pos);
+    let mut out = vec![
+        json!({ "type": "clip", "track": 0, "clip": 1, "sample": a, "start": click, "len": 4800 }),
+        fx_message(0, fx_floats(latency, key)),
+    ];
+    if dry {
+        out.push(
+            json!({ "type": "clip", "track": 1, "clip": 2, "sample": a, "start": click, "len": 4800 }),
+        );
+    }
+    out.into_iter().map(msg).collect()
+}
+
+fn left(r: &ripple_native::export::Rendered) -> Vec<f32> {
+    let mut l = vec![0.0f32; r.frames()];
+    r.read(0, 0, &mut l);
+    l
+}
+
+#[test]
+fn a_realtime_render_records_the_hardware_at_its_measured_latency() {
+    let _one = sim::exclusive();
+    let (gear, gain) = (500usize, 0.5f32);
+    let latency = gear + (128 + 37) + (128 + 61); // what the card's Ping measures
+    let key = key_of("fx-render");
+    let click = 4800u64;
+    let frames = 24_000u64;
+    let (mut b, live) = Backend::new(config(512));
+    let dev = Loopback::start(live, gear_interface(gear, gain), vec![]);
+    dev.run_until(2048, || b.collect());
+
+    // Offline (as before, and as in the browser): the hardware isn't there, the track passes
+    // dry, on time by its latency.
+    let messages = click_song(&mut b, click, latency, key, false);
+    let (song, mut engine) = OfflineBuild::new(b.offline_parts(), messages, 0).finish();
+    let offline = left(&render_export(&mut engine, frames, |_| {}));
+    drop(engine);
+    drop(song);
+    let off_at = sim::onset(&offline, 0, 0.05).expect("the dry click");
+    assert_eq!(off_at as u64, click);
+
+    // In real time: played through the interface, with the hardware's sound (its gain), on
+    // the click's frame: the delay compensation of its measured latency lines it up.
+    // The live song's device of that key was pinged before: the render's own (a new device
+    // meeting the meter) must not run that ping again, or the click would go out as a ping.
+    let bus = external::bus().expect("the interface opened the bus");
+    assert!(bus.meter(key, 0).is_some());
+    assert!(bus.ask_ping(key, 5));
+    let messages = click_song(&mut b, click, latency, key, true);
+    let (song, engine) = OfflineBuild::new(b.offline_parts(), messages, 0)
+        .realtime()
+        .finish();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut seen = Vec::new();
+    let (out, _) = render_realtime(engine, frames, |p| seen.push(p), &cancel)
+        .expect("rendered through the interface");
+    drop(song);
+    let rt = left(&out);
+    assert_eq!(rt.len(), frames as usize);
+    let (_, cap, _) = dev.stop();
+    let at = sim::onset(&rt, 0, 0.05).expect("the hardware's click");
+    println!(
+        "offline at {off_at} ({}), real time at {at} ({})",
+        offline[off_at], rt[at]
+    );
+    // The dry track's click and the hardware's land on one frame: one click, the two summed.
+    assert_eq!(at as u64, click, "on the click's frame");
+    let want = offline[off_at] * (1.0 + gain);
+    assert!(
+        (rt[at] - want).abs() < 1e-3,
+        "dry {} plus the hardware's {} (got {})",
+        offline[off_at],
+        offline[off_at] * gain,
+        rt[at]
+    );
+    assert!(
+        rt[at + 1..].iter().all(|x| x.abs() < 1e-3),
+        "nothing else: no echo of the hardware"
+    );
+    assert!(seen.first() == Some(&0.0) && seen.last() == Some(&1.0));
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "progress only grows");
+    assert!(
+        cap.output[2].iter().any(|x| x.abs() > 0.4),
+        "the click went out to 3/4"
+    );
+}
+
+#[test]
+fn a_realtime_render_cancels_and_needs_an_interface() {
+    let _one = sim::exclusive();
+    let key = key_of("fx-cancel");
+    let (mut b, live) = Backend::new(config(512));
+    // No interface: refused at once.
+    let messages = click_song(&mut b, 0, 0, key, false);
+    let (song, engine) = OfflineBuild::new(b.offline_parts(), messages, 0)
+        .realtime()
+        .finish();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let r = render_realtime(engine, 48_000, |_| {}, &cancel);
+    assert_eq!(r.err(), Some(RealtimeError::NoInterface));
+    drop(song);
+
+    // Cancelled part way through a long one.
+    let dev = Loopback::start(live, gear_interface(0, 1.0), vec![]);
+    dev.run_until(1024, || b.collect());
+    let messages = click_song(&mut b, 0, 0, key, false);
+    let (song, engine) = OfflineBuild::new(b.offline_parts(), messages, 0)
+        .realtime()
+        .finish();
+    let stop = cancel.clone();
+    let t0 = std::time::Instant::now();
+    let r = render_realtime(
+        engine,
+        48_000 * 60,
+        move |p| {
+            if p > 0.0 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        },
+        &cancel,
+    );
+    assert_eq!(r.err(), Some(RealtimeError::Cancelled));
+    assert!(
+        t0.elapsed().as_secs() < 10,
+        "stopped long before its minute"
+    );
+    drop(song);
+    // The slot is free again: the next one plays.
+    cancel.store(false, Ordering::Relaxed);
+    let messages = click_song(&mut b, 0, 0, key, false);
+    let (song, engine) = OfflineBuild::new(b.offline_parts(), messages, 0)
+        .realtime()
+        .finish();
+    let (out, _) = render_realtime(engine, 4800, |_| {}, &cancel).expect("the next render");
+    assert_eq!(out.frames(), 4800);
+    drop(song);
+    dev.stop();
 }
