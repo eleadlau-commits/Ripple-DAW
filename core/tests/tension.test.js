@@ -40,9 +40,19 @@ test('splits: crossovers in order a third of an octave apart, names per branch',
   const ms = T.splitOf({ kind: 'midSide' });
   assert.equal(T.splitBranches(ms), 2);
   assert.deepEqual(T.splitNames(ms), ['Mid', 'Side']);
-  assert.deepEqual(T.splitFloats(ms), [2, 3, 250, 2500, 8000]);
+  assert.deepEqual(T.splitFloats(ms), [2, 3, 250, 2500, 8000, 0]);
   assert.deepEqual(T.splitFloats(s).slice(0, 2), [1, 4]);
-  assert.deepEqual(T.splitFloats(null), [0, 0, 0, 0, 0]);
+  assert.deepEqual(T.splitFloats(null), [0, 0, 0, 0, 0, 0]);
+});
+
+test('linear-phase splits: a Multiband option, saved only when on, sent last', () => {
+  const lin = T.splitOf({ kind: 'bands', bands: 3, linear: true });
+  assert.equal(lin.linear, true);
+  assert.equal(T.splitFloats(lin)[5], 1);
+  assert.equal('linear' in T.splitOf({ kind: 'bands', bands: 3 }), false);
+  assert.equal('linear' in T.splitOf({ kind: 'midSide', linear: true }), false);
+  assert.equal(T.splitOf({ ...lin, linear: false }).linear, undefined);
+  assert.equal(T.LINEAR_LATENCY, 2175);
 });
 
 test('tension presets are valid and named', () => {

@@ -320,6 +320,8 @@ button.ses-back.lit { background: #ffb547; border-color: #ffb547; color: #1a1205
 .slot.drop { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, #12141a); }
 .slot .clip-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .slot.midi .clip-name::before { content: '♪ '; color: var(--muted); }
+.slot.env .clip-name::before { content: '∿ '; color: var(--muted); }
+.slot.ret.empty { background: #0f1116; }
 .slot button.go { width: 20px; height: 20px; padding: 0; flex: none; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 10px; line-height: 20px; }
 .slot.empty button.go { opacity: 0; font-size: 8px; }
 .slot.empty:hover button.go, .slot.empty.sel button.go { opacity: 0.6; }
@@ -935,6 +937,19 @@ button.macro-shape.on { color: #c58cff; border-color: #c58cff; }
 .dev-cpu.busy { color: #e0b446; }
 .plug-slot .dev-cpu { margin-left: 6px; }
 
+/* Device slots in the mixer (mixslots.js): a row per device, under the strip's name. */
+.mix-slots { flex: none; display: flex; flex-direction: column; gap: 1px; margin: 2px 0 4px; max-height: 132px; overflow-y: auto; }
+.mix-slot { flex: none; height: 18px; line-height: 18px; padding: 0 6px; border-radius: 3px; background: #161922; border: 1px solid #222632; font-size: 11px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: grab; user-select: none; }
+.mix-slot:hover { border-color: color-mix(in srgb, var(--c, #46d1e0) 55%, #222632); }
+.mix-slot.off { color: var(--muted); text-decoration: line-through; }
+.mix-slot.fixed { cursor: pointer; background: #12141b; }
+.mix-slot.plug .n::before { content: '◇ '; color: var(--muted); }
+.mix-slot.empty { cursor: default; color: var(--muted); background: transparent; border-style: dashed; }
+.mix-slot.moving { opacity: 0.5; }
+.mix-slot.drop-before { box-shadow: 0 -2px 0 var(--accent); }
+.mix-slot.drop-after { box-shadow: 0 2px 0 var(--accent); }
+.device.flash { animation: device-flash 0.6s ease-out; }
+@keyframes device-flash { from { box-shadow: 0 0 0 2px var(--accent); } to { box-shadow: 0 0 0 2px transparent; } }
 /* Browser round three: the tag filters, Show Similar's and Contextual Browsing's bar. */
 .br-line { display: flex; gap: 6px; align-items: center; }
 .br-line .br-search { flex: 1; min-width: 0; }

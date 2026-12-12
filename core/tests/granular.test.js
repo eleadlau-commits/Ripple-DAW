@@ -44,8 +44,12 @@ test('the engine numbers come in from_floats order and length', () => {
   assert.deepEqual(c.slice(0, 2), [1, 0]);
   assert.equal(c[6], 4);
   const t = L.deviceFloats({ kind: 'transientShaper', ...T.transientOf({ lookahead: true }) });
-  assert.equal(t.length, T.TRANSIENT_FLOATS);
+  // Its settings, then the sidechain it hears (none: 0; M22).
+  assert.equal(t.length, T.TRANSIENT_FLOATS + 1);
   assert.equal(t[5], 1);
+  assert.equal(t[8], 0);
+  assert.equal(L.deviceFloats({ kind: 'transientShaper', ...T.transientOf({}) }, { key: 2 })[8], 2);
+  assert.equal(L.deviceFloats({ kind: 'clipper', ...C.clipperOf({ delta: true }) })[8], 1);
   assert.equal(L.deviceFloats({ kind: 'tape', ...P.tapeOf({}) }).length, P.TAPE_FLOATS);
   assert.equal(L.DEVICE_KINDS.clipper.code, 91);
   assert.equal(L.DEVICE_KINDS.transientShaper.code, 92);

@@ -4,7 +4,9 @@
 //! unevenly and adds even harmonics as a transistor or tube stage does (a DC blocker after it
 //! takes away the offset the bias leaves). The input gain drives the signal into the curve, the
 //! output gain sets the level after it, and `mix` blends the dry signal back in (delayed to
-//! match when the clipping runs oversampled).
+//! match when the clipping runs oversampled). **Delta** plays only what the clipping takes
+//! away (the driven input, delayed to line up, less the clipped signal), so what is being cut
+//! can be heard on its own while setting the ceiling.
 //!
 //! Sources (published descriptions; no code copied):
 //! * oversampling runs the curves at 2x or 4x through the Saturator's halfband filters
@@ -80,7 +82,7 @@ impl Unit for ClipperUnit {
 // ---- The DSP ----
 
 /// How many numbers [`ClipperSettings::from_floats`] reads.
-pub const CLIPPER_FLOATS: usize = 8;
+pub const CLIPPER_FLOATS: usize = 9;
 /// The dry delay's ring (a power of two above the longest oversampling latency).
 const DRY: usize = 64;
 /// The DC blocker's pole (about 5 Hz at 48 kHz).
@@ -129,6 +131,8 @@ pub struct ClipperSettings {
     pub oversample: u32,
     /// Dry 0 .. wet 1.
     pub mix: f32,
+    /// Plays only what the clipping takes away.
+    pub delta: bool,
 }
 
 impl Default for ClipperSettings {
@@ -142,12 +146,13 @@ impl Default for ClipperSettings {
             output_db: 0.0,
             oversample: 2,
             mix: 1.0,
+            delta: false,
         }
     }
 }
 
 impl ClipperSettings {
-    /// on, curve, softness, input (dB), ceiling (dB), output (dB), oversampling, mix.
+    /// on, curve, softness, input (dB), ceiling (dB), output (dB), oversampling, mix, delta.
     pub fn to_floats(&self) -> [f32; CLIPPER_FLOATS] {
         [
             if self.on { 1.0 } else { 0.0 },
@@ -158,6 +163,7 @@ impl ClipperSettings {
             self.output_db,
             self.oversample as f32,
             self.mix,
+            if self.delta { 1.0 } else { 0.0 },
         ]
     }
 
@@ -176,6 +182,7 @@ impl ClipperSettings {
                 _ => 4,
             },
             mix: at(7).clamp(0.0, 1.0),
+            delta: at(8) >= 0.5,
         }
     }
 }
@@ -206,6 +213,13 @@ pub fn clip_soft(u: f32, k: f32) -> f32 {
 #[inline]
 pub fn clip_analog(u: f32, b: f32, tb: f32) -> f32 {
     (fast_tanh(u + b) - tb) / (1.0 + tb)
+}
+
+/// What the clipping took away from a frame: the driven input (lined up with the clipped
+/// signal) less what came out of the curve. Zero while nothing is clipped (Hard and Soft).
+#[inline]
+pub fn clip_delta(driven: f32, clipped: f32) -> f32 {
+    driven - clipped
 }
 
 /// The analog curve's bias for a softness 0..1.
@@ -332,11 +346,20 @@ impl Clipper {
                 }
                 let ring = &mut self.dry[c];
                 let mut w = self.write;
-                for (v, y) in x.iter_mut().zip(buf.iter()) {
-                    ring[w] = *v;
-                    let dry = ring[(w + DRY - late) & (DRY - 1)];
-                    *v = dry + s.mix * (*y * output - dry);
-                    w = (w + 1) & (DRY - 1);
+                if s.delta {
+                    for (v, y) in x.iter_mut().zip(buf.iter()) {
+                        ring[w] = *v;
+                        let dry = ring[(w + DRY - late) & (DRY - 1)];
+                        *v = dry + s.mix * (clip_delta(dry * input, *y) * output - dry);
+                        w = (w + 1) & (DRY - 1);
+                    }
+                } else {
+                    for (v, y) in x.iter_mut().zip(buf.iter()) {
+                        ring[w] = *v;
+                        let dry = ring[(w + DRY - late) & (DRY - 1)];
+                        *v = dry + s.mix * (*y * output - dry);
+                        w = (w + 1) & (DRY - 1);
+                    }
                 }
             }
             self.write = (self.write + m) & (DRY - 1);
@@ -524,6 +547,44 @@ mod tests {
         for i in 1000..1100 {
             assert!((dry[i] - x[i - late]).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn delta_plays_only_what_is_cut_away() {
+        // Under the ceiling a hard clipper takes nothing: Delta is silent.
+        let quiet = sine(997.0, 0.25, 9600);
+        let s = ClipperSettings {
+            curve: ClipCurve::Hard,
+            oversample: 1,
+            delta: true,
+            ..ClipperSettings::default()
+        };
+        let (y, _) = run(s, &quiet);
+        assert!(peak(&y) < 1e-6, "{}", peak(&y));
+        // Over it, the clipped signal and Delta add back up to the driven input.
+        let x = sine(997.0, 1.0, 9600);
+        for (curve, oversample) in [(ClipCurve::Hard, 1), (ClipCurve::Soft, 1), (ClipCurve::Hard, 4)] {
+            let base = ClipperSettings {
+                curve,
+                oversample,
+                input_db: 6.0,
+                ceiling_db: -6.0,
+                ..ClipperSettings::default()
+            };
+            let (clipped, c) = run(base, &x);
+            let (delta, _) = run(ClipperSettings { delta: true, ..base }, &x);
+            let late = c.latency();
+            let drive = crate::fx::db_to_gain(6.0);
+            for i in 2000..2400 {
+                let want = x[i - late] * drive;
+                assert!((clipped[i] + delta[i] - want).abs() < 1e-4, "{curve:?} {oversample} {i}");
+            }
+            assert!(peak(&delta[2000..]) > 0.3);
+        }
+        assert_eq!(clip_delta(0.5, 0.5), 0.0);
+        let r = ClipperSettings::from_floats(&ClipperSettings { delta: true, ..ClipperSettings::default() }.to_floats());
+        assert!(r.delta);
+        assert!(!ClipperSettings::from_floats(&[1.0; 8]).delta);
     }
 
     #[test]

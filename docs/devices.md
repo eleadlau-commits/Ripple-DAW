@@ -105,8 +105,8 @@ Then one line in `src/kinds.rs`:
   `KindInfo`, and `Unit::notes(&mut self, events)` gets the notes reaching its track each block
   before `process` (an instrument track's own, or on an audio track the notes of the track its
   MIDI From names). The page offers the source with `kit.midiFromSelect(t)`.
-- **Codes.** Taken: 1..45, 64..76, 78..109, 120, 121. Free: 46..47 for MIDI effects, 77, and
-  110 on for anything. A collision fails
+- **Codes.** Taken: 1..45, 64..76, 78..109, 120..126 (122..126: Console EQ, Program EQ, FET, Opto
+  and Bus Compressor). Free: 46..47 for MIDI effects, 77, 110..119 and 127 on for anything. A collision fails
   `kinds::tests::codes_and_names_are_unique` (and the page's `registry.test.js`) as soon as two
   branches meet: take the next free one.
 

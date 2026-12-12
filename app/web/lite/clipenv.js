@@ -5,7 +5,8 @@
 // beats. Click to add a point, drag one, double-click one to delete it; Delete clears the
 // envelope; Esc closes.
 //
-// Session slots have them too (id 'slot:<lane>:<scene id>'): they loop with the slot's clip.
+// Session slots have them too (id 'slot:<lane>:<scene id>'): they loop with the slot's clip. A
+// return's envelope clip (lane RETURN_LANE + r) is nothing but envelopes, on beats.
 // Linked/Unlinked, as Live's: an unlinked envelope loops on its own length (in beats) from the
 // clip's start, whatever the clip's loop; the editor shows its loop and greys the repeats.
 
@@ -47,6 +48,8 @@ export function envText(key, v) {
 export function envKeys(c, track) {
   // Each device's parameters, by instance (dev:<id>:<field>).
   const dev = L.flatDevices(track?.devices || []).flatMap((d) => L.deviceParams(d).map((p) => L.devKey(d.id, p.field)).map((k) => [k, L.autoName(track, k)]));
+  // A return's envelope clip: its devices, its volume and pan.
+  if (c.env) return [...dev, ['gain', 'Return volume'], ['pan', 'Return pan']];
   if (!c.midi) return [['gain', 'Clip volume'], ['pan', 'Clip pan'], ...(c.slot ? dev : [])];
   const plugs = c.slot ? [] : (track?.plugins || []).flatMap((p) => Object.entries(p.names || {}).map(([id, name]) => [L.plugKey(p.slot, Number(id)), `${p.name}: ${name}`]));
   const sends = c.slot ? L.AUTOMATABLE.filter((a) => a.send != null && a.send < (track?.sends?.length ?? 2)).map((a) => [a.key, a.name]) : [];
@@ -61,6 +64,8 @@ export function slotAsClip(slot, id, lane, tempo) {
   const len = slot.loop * beat;
   const base = { id, lane, at: 0, len, name: slot.name, slot: true, envelopes: slot.envelopes || {}, envLoop: slot.envLoop || null };
   if (slot.kind === 'midi') return { ...base, midi: true, notes: slot.notes.map((n) => ({ ...n, t: n.t * beat, d: n.d * beat })), span: [0, slot.loop] };
+  // A return's envelope clip: on beats, as a MIDI clip's, with no notes.
+  if (slot.kind === 'env') return { ...base, midi: true, env: true, notes: [], span: [0, slot.loop] };
   const f = slot.warp?.on ? slot.warp.bpm / tempo.bpm : 1;
   return { ...base, media: slot.media, offset: slot.offset, raw: slot.seconds, map: [], span: [slot.offset, slot.offset + len / f], stretch: f };
 }
@@ -140,7 +145,7 @@ export function createClipEnv({ root, song, change, ui, onClose }) {
     loopLabel.hidden = !c?.envLoop;
     if (c?.envLoop) loopIn.value = String(c.envLoop);
   }
-  const track = (c) => song.tracks()[c.lane];
+  const track = (c) => (L.isReturnLane(c.lane) ? song.returns()[c.lane - L.RETURN_LANE] : song.tracks()[c.lane]);
   const saved = (c) => c?.envelopes?.[st.key] || [];
   const pts = () => st.points || saved(clip());
 

@@ -15,6 +15,11 @@
 //!   Gerzon, "Stereo shuffling: new approach, old technique", Studio Sound, July 1986), so with
 //!   nothing in either chain the output is the input, exactly.
 //!
+//! * Linear phase (an option of a Multiband Rack): FIR crossovers whose bands carry no phase
+//!   shift, only a delay ([`crate::linphase`]); the rack reports it for delay compensation
+//!   ([`split_latency`]). Its filters come to the rack with [`crate::chain::Memory`], made on
+//!   the control side when the option is first switched on ([`linear_memory`]).
+//!
 //! The band buffers are sized when the splitter is made (`max_frames` each); a longer block is
 //! cut short, so the caller sizes it to its own largest block. Crossover frequencies glide over a block in steps of
 //! [`STEP`] frames so moving one never clicks.
@@ -184,7 +189,7 @@ pub struct Branch {
     pub r: Box<[f32]>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Splitter {
     split: Split,
     /// Crossover frequencies in use (gliding) and where they go.
@@ -194,6 +199,9 @@ pub struct Splitter {
     z: [State; 2],
     branches: [Branch; MAX_BANDS],
     frames: usize,
+    /// Linear-phase crossovers: asked for, and the filters (once they have come).
+    linear_on: bool,
+    linear: Option<Box<crate::linphase::LinearBands>>,
 }
 
 impl Splitter {
@@ -210,7 +218,32 @@ impl Splitter {
                 r: vec![0.0; max_frames].into_boxed_slice(),
             }),
             frames: 0,
+            linear_on: false,
+            linear: None,
         }
+    }
+
+    /// Linear-phase crossovers on or off (a change starts the filters clean).
+    pub fn set_linear(&mut self, on: bool) {
+        if on != self.linear_on {
+            self.linear_on = on;
+            self.reset();
+        }
+    }
+
+    /// Takes linear-phase filters made on the control side, giving back the ones it had.
+    pub fn give_linear(
+        &mut self,
+        mut b: Box<crate::linphase::LinearBands>,
+    ) -> Option<Box<crate::linphase::LinearBands>> {
+        b.set(&self.to);
+        b.reset();
+        self.linear.replace(b)
+    }
+
+    /// Whether the bands run through the linear-phase filters now.
+    pub fn is_linear(&self) -> bool {
+        self.linear_on && self.linear.is_some() && matches!(self.split, Split::Bands(_))
     }
 
     pub fn split_kind(&self) -> Split {
@@ -224,6 +257,9 @@ impl Splitter {
             self.z = [State::default(); 2];
         }
         self.to = crossovers(freqs);
+        if let Some(b) = self.linear.as_deref_mut() {
+            b.set(&self.to);
+        }
     }
 
     /// Clears the filters (a transport jump).
@@ -231,6 +267,10 @@ impl Splitter {
         self.z = [State::default(); 2];
         self.freq = self.to;
         self.sec = self.to.map(Sections::at);
+        if let Some(b) = self.linear.as_deref_mut() {
+            b.set(&self.to);
+            b.reset();
+        }
     }
 
     /// Branch `k`'s audio from the last [`Splitter::split`], to run its chain over in place.
@@ -264,6 +304,12 @@ impl Splitter {
                     m.r[i] = mid;
                     s.l[i] = side;
                     s.r[i] = side;
+                }
+            }
+            Split::Bands(bands) if self.linear_on && self.linear.is_some() => {
+                let bands = (bands as usize).clamp(2, MAX_BANDS);
+                if let Some(b) = self.linear.as_deref_mut() {
+                    b.split(l, r, &mut self.branches, bands, n);
                 }
             }
             Split::Bands(bands) => {
@@ -371,8 +417,41 @@ impl Splitter {
 }
 
 /// How many numbers a split takes in a rack's numbers ([`crate::chain::SPLIT_AT`]): its kind
-/// (0 none, 1 bands, 2 mid and side), how many bands (2..4), the three crossovers (Hz).
-pub const SPLIT_FLOATS: usize = 5;
+/// (0 none, 1 bands, 2 mid and side), how many bands (2..4), the three crossovers (Hz), and
+/// linear phase (1 on).
+pub const SPLIT_FLOATS: usize = 6;
+/// Where linear phase is in a split's numbers.
+pub const LINEAR_AT: usize = 5;
+
+/// Whether a split's numbers ask for linear-phase bands (a Multiband split only).
+pub fn linear_of(v: &[f32]) -> bool {
+    matches!(split_of(v), Some((Split::Bands(_), _))) && v.get(LINEAR_AT).is_some_and(|x| *x >= 0.5)
+}
+
+/// Frames a split with these numbers makes the sound late: linear-phase bands' latency, or 0.
+pub fn split_latency(v: &[f32]) -> usize {
+    if linear_of(v) {
+        crate::linphase::LINEAR_LATENCY
+    } else {
+        0
+    }
+}
+
+/// A rack's [`crate::chain::Memory`] key: which filters its numbers need (0 none, 1
+/// linear-phase bands). Always some, so switching linear phase on later makes them.
+pub fn linear_memory_key(v: &[f32]) -> Option<u64> {
+    Some(linear_of(&v[crate::chain::SPLIT_AT.min(v.len())..]) as u64)
+}
+
+/// The linear-phase filters a rack's numbers need (made here: allocates), or none.
+pub fn linear_memory(v: &[f32]) -> Option<Box<dyn std::any::Any + Send>> {
+    let at = &v[crate::chain::SPLIT_AT.min(v.len())..];
+    if !linear_of(at) {
+        return None;
+    }
+    let f = split_of(at).map_or(DEFAULT_CROSSOVERS, |(_, f)| f);
+    Some(Box::new(crate::linphase::LinearBands::new(&f)))
+}
 
 /// The split a rack's numbers name (from `v[0]`, the kind), with its crossovers; `None` for a
 /// rack whose chains run in parallel. A crossover that is missing or not above 0 takes its
@@ -609,6 +688,86 @@ mod tests {
         assert!(jump < 0.2, "{jump}");
         assert!(b.iter().all(|v| v.is_finite() && v.abs() < 1.2));
         assert_eq!(sp.freq, sp.to);
+    }
+
+    fn linear(bands: u8, freqs: &[f32]) -> Splitter {
+        let mut sp = Splitter::new(Split::Bands(bands), freqs, 256);
+        let f = crossovers(freqs);
+        sp.give_linear(Box::new(crate::linphase::LinearBands::new(&f)));
+        sp.set_linear(true);
+        assert!(sp.is_linear());
+        sp
+    }
+
+    #[test]
+    fn linear_phase_bands_sum_to_the_input_delayed() {
+        use crate::linphase::LINEAR_LATENCY;
+        for bands in 2..=4u8 {
+            let mut sp = linear(bands, &[200.0, 1000.0, 5000.0]);
+            // Noise-like input: every band has something.
+            let mut seed = 1u32;
+            let x: Vec<f32> = (0..12_000)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                })
+                .collect();
+            let (l, r, _) = run(&mut sp, &x, &x);
+            let worst = l
+                .iter()
+                .zip(&r)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "{worst}");
+            for i in LINEAR_LATENCY..12_000 {
+                assert!((l[i] - x[i - LINEAR_LATENCY]).abs() < 1e-4, "{bands} {i}");
+            }
+            assert!(l[..LINEAR_LATENCY - 1].iter().all(|v| v.abs() < 1e-4));
+        }
+    }
+
+    #[test]
+    fn linear_phase_bands_each_take_their_own_range() {
+        let freqs = [200.0, 1000.0, 5000.0];
+        for f in [60.0, 500.0, 2500.0, 12_000.0] {
+            let mut sp = linear(4, &freqs);
+            let x = sine(f, 24_000);
+            let (_, _, parts) = run(&mut sp, &x, &x);
+            let home = freqs.iter().filter(|&&e| f > e).count();
+            let tail = 12_000..;
+            let all = rms(&x[tail.clone()]);
+            for (k, p) in parts.iter().enumerate() {
+                let g = rms(&p[tail.clone()]) / all;
+                if k == home {
+                    assert!((g - 1.0).abs() < 0.02, "{f} band {k}: {g}");
+                } else {
+                    assert!(g < 0.02, "{f} band {k}: {g}");
+                }
+            }
+        }
+        // The numbers ask for it; mid-side has none.
+        let mut v = [1.0, 3.0, 200.0, 2000.0, 8000.0, 1.0];
+        assert!(linear_of(&v));
+        assert_eq!(split_latency(&v), crate::linphase::LINEAR_LATENCY);
+        v[0] = 2.0;
+        assert!(!linear_of(&v));
+        assert_eq!(split_latency(&[1.0, 3.0, 200.0, 2000.0, 8000.0]), 0);
+    }
+
+    #[test]
+    fn linear_phase_crossovers_glide_without_a_click() {
+        let mut sp = linear(3, &[300.0, 3000.0]);
+        let x = sine(1000.0, 9600);
+        let (a, _, _) = run(&mut sp, &x, &x);
+        sp.set(Split::Bands(3), &[900.0, 1100.0]);
+        let (b, _, _) = run(&mut sp, &x, &x);
+        // The sum stays the delayed input while the bands move.
+        let late = crate::linphase::LINEAR_LATENCY;
+        let whole: Vec<f32> = a.iter().chain(b.iter()).copied().collect();
+        let xx: Vec<f32> = x.iter().chain(x.iter()).copied().collect();
+        for i in late..whole.len() {
+            assert!((whole[i] - xx[i - late]).abs() < 1e-3, "{i}");
+        }
     }
 
     #[test]

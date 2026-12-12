@@ -641,6 +641,8 @@ export class Song {
     const t = L.slotTiming(slot, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 });
     const len = Math.max(1, Math.round(t.loop * RATE));
     const env = this.slotEnvelopes(slot, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 }, lane);
+    // A return's envelope clip: its loop and its envelopes, nothing to play.
+    if (slot.kind === 'env') return { len, ...env };
     if (slot.kind === 'midi') {
       // A groove from the pool moves the slot's notes as an arrangement clip's (on its loop).
       const grooved = slot.groove ? L.slotTiming({ ...slot, notes: L.grooveNotes(slot.notes, slot.groove, L.groovePoolOf(this.room), 0) }, { ...tempo, bpm: Math.round(bpm * 1000) / 1000 }) : t;
@@ -667,7 +669,7 @@ export class Song {
   slotEnvelopes(slot, tempo, lane = null) {
     if (!slot.envelopes) return {};
     const { list, loop } = A.slotEnvelopeFrames(slot, tempo, RATE);
-    const track = lane != null ? this.tracks()[lane] : null;
+    const track = lane == null ? null : L.isReturnLane(lane) ? this.returns()[lane - L.RETURN_LANE] : this.tracks()[lane];
     const params = [];
     for (const { key, points } of list) {
       if (slot.kind === 'audio' && (key === 'gain' || key === 'pan')) { params.push([key === 'gain' ? 'clipGain' : 'clipPan', points]); continue; }

@@ -311,8 +311,13 @@ impl std::fmt::Debug for KindInfo {
 /// effects round six (instrument parameter kinds, [`crate::instparams`], take 96 on), 78..83 are effects round four
 /// ([`crate::fx4`]) and 84..86 the modulators ([`crate::modulators`]); new kinds take 87 on.
 pub const KINDS: &[KindInfo] = &[
+    // A Multiband Rack's linear-phase filters follow its numbers (crate::splitter).
     KindInfo::new(RACK, "rack", RACK_FLOATS, Role::Rack, |_| {
         Box::new(Passthrough)
+    })
+    .memory(Memory {
+        key: crate::splitter::linear_memory_key,
+        make: crate::splitter::linear_memory,
     }),
     KindInfo::new(
         INSTRUMENT_RACK,
@@ -408,9 +413,13 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
     let modulator = info.modulator;
     let mut unit = (info.make)(m);
     unit.set(&floats);
-    // Buffers that follow its settings (a Hybrid Reverb's impulse response) come with it.
-    if let Some(mem) = memory(code, &floats) {
-        drop(unit.give(mem));
+    // Buffers that follow its settings (a Hybrid Reverb's impulse response, a Multiband
+    // Rack's linear-phase filters) come with it.
+    let mut mem = memory(code, &floats);
+    if info.role != Role::Rack {
+        if let Some(mem) = mem.take() {
+            drop(unit.give(mem));
+        }
     }
     Some(Box::new(Instance {
         kind: code,
@@ -424,7 +433,13 @@ pub fn make(code: u16, on: bool, v: &[f32], m: &MakeCtx) -> Option<Box<Instance>
         unit,
         // Racks of every kind map macros (a rack of chains keeps no audio in its RackState).
         rack: match info.role {
-            Role::Rack => Some(Box::new(RackState::new(m.max_block))),
+            Role::Rack => {
+                let mut r = Box::new(RackState::new(m.max_block));
+                if let Some(mem) = mem {
+                    drop(r.give(mem));
+                }
+                Some(r)
+            }
             // A modulator maps its value as a rack maps a macro.
             _ if chained || modulator => Some(Box::new(RackState::new(0))),
             _ => None,
@@ -683,6 +698,18 @@ pub struct RackState {
 }
 
 impl RackState {
+    /// Takes buffers made for it on the control side (a Multiband Rack's linear-phase
+    /// filters), giving back what they replace; anything else comes straight back.
+    fn give(&mut self, m: Box<dyn std::any::Any + Send>) -> Option<Box<dyn std::any::Any + Send>> {
+        match m.downcast::<crate::linphase::LinearBands>() {
+            Ok(b) => self
+                .split
+                .give_linear(b)
+                .map(|old| old as Box<dyn std::any::Any + Send>),
+            Err(m) => Some(m),
+        }
+    }
+
     fn new(max_block: usize) -> Self {
         let buf = || [vec![0.0; max_block], vec![0.0; max_block]];
         Self {
@@ -901,6 +928,10 @@ impl FreeChain {
         m: Box<dyn std::any::Any + Send>,
     ) -> Result<Option<Box<dyn std::any::Any + Send>>, Box<dyn std::any::Any + Send>> {
         match self.pool.get_mut(slot).and_then(|s| s.as_deref_mut()) {
+            Some(inst) if inst.role == Role::Rack => match inst.rack.as_deref_mut() {
+                Some(r) => Ok(r.give(m)),
+                None => Ok(Some(m)),
+            },
             Some(inst) => Ok(inst.unit.give(m)),
             None => Err(m),
         }
@@ -1543,6 +1574,8 @@ fn run_rack(
     ir[..n].copy_from_slice(&right[..n]);
     if let Some((s, freqs)) = split {
         rack.split.set(s, &freqs);
+        rack.split
+            .set_linear(crate::splitter::linear_of(&v[SPLIT_AT..]));
         if !rack.splitting {
             rack.split.reset();
         }
@@ -1730,13 +1763,21 @@ pub(crate) fn latency_of(pool: &[Option<Box<Instance>>], list: &[u16], depth: us
             continue;
         }
         t += match &inst.rack {
-            Some(r) if depth < DEPTH => r
-                .layout
-                .chains()
-                .iter()
-                .map(|c| latency_of(pool, c.entries(), depth + 1))
-                .max()
-                .unwrap_or(0),
+            Some(r) if depth < DEPTH => {
+                // A Multiband Rack's linear-phase bands come late by their filters' delay.
+                let split = if inst.role == Role::Rack {
+                    crate::splitter::split_latency(&inst.eff[SPLIT_AT..])
+                } else {
+                    0
+                };
+                split
+                    + r.layout
+                        .chains()
+                        .iter()
+                        .map(|c| latency_of(pool, c.entries(), depth + 1))
+                        .max()
+                        .unwrap_or(0)
+            }
             _ => inst.unit.latency(),
         };
     }

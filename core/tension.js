@@ -104,7 +104,9 @@ export function splitOf(x) {
     crossovers.push(f);
     floor = Math.min(20000, f * THIRD);
   }
-  return { kind: x.kind, bands, crossovers };
+  // Linear-phase crossovers (Live 13's, a Multiband split only): absent when off, so older
+  // songs and readers see what they always did.
+  return { kind: x.kind, bands, crossovers, ...(x.kind === 'bands' && x.linear ? { linear: true } : {}) };
 }
 
 // How many chains a split feeds, and their names.
@@ -122,7 +124,10 @@ export const SPLIT_NAME = /^(Mid|Side|Low < \S+|High > \S+|\S+–\S+)$/;
 
 // The split's numbers for the engine (ripple_engine::splitter::split_of, at the rack's
 // chain::SPLIT_AT): kind (0 none, 1 bands, 2 mid and side), bands, three crossovers.
-export const splitFloats = (s) => (s ? [1 + SPLIT_KINDS.indexOf(s.kind), s.bands, ...s.crossovers] : [0, 0, 0, 0, 0]);
+// ripple_engine::splitter::split_of's numbers: kind, bands, three crossovers, linear phase.
+export const splitFloats = (s) => (s ? [1 + SPLIT_KINDS.indexOf(s.kind), s.bands, ...s.crossovers, s.linear ? 1 : 0] : [0, 0, 0, 0, 0, 0]);
+// The delay linear-phase bands add (ripple_engine::linphase::LINEAR_LATENCY), frames.
+export const LINEAR_LATENCY = 2175;
 
 // ---- Factory presets (each starts from the defaults) ----
 

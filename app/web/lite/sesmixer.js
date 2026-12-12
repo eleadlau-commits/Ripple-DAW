@@ -51,16 +51,17 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     return { el: box, covers };
   }
 
-  // The cell under a track's (or group's) column.
+  // The cell under a track's (or group's, or a return's) column.
   function trackCell(t, returns) {
-    const cell = h('div', `ses-mix${t.group ? ' group' : ''}`);
+    const cell = h('div', `ses-mix${t.group ? ' group' : ''}${t.ret ? ' ret' : ''}`);
     cell.style.setProperty('--c', t.color);
     cell.dataset.lane = t.lane;
-    cell.onpointerdown = (e) => { if (e.button === 0) actions.selectLane?.(t.lane); };
-    const set = (label, c) => change(label, (w, r) => L.setTrack(w, r, t.lane, c));
-    // Sends, a row per return.
+    cell.onpointerdown = (e) => { if (e.button === 0) { if (t.ret) actions.selectReturn?.(t.index); else actions.selectLane?.(t.lane); } };
+    const set = (label, c) => change(t.ret ? `Return ${label.toLowerCase()}` : label, (w, r) => (t.ret ? L.setReturn(w, r, t.index, c) : L.setTrack(w, r, t.lane, c)));
+    // Sends, a row per return (a return's only to the returns after it).
     const sends = h('div', 'sm-sends');
     for (const r of returns) {
+      if (t.ret && r.index <= t.index) continue;
       const k = h('span', 'knob sm-send');
       const i = r.index;
       const value = () => (t.sends[i] > 0 ? Math.max(-70, L.toDb(t.sends[i])) : -70);
@@ -84,9 +85,9 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     pan.title = 'Pan: drag left or right, double-click to centre';
     pan.dataset.map = `track:${t.lane}:pan`;
     const vol = volume(() => t.gain, (g) => engine.track(t.lane, { ...t, gain: g }), (g) => set('Volume', { gain: g }), `track:${t.lane}:gain`);
-    meters.push({ covers: vol.covers, peak: (st) => st.peaks?.[t.lane] || 0 });
+    meters.push({ covers: vol.covers, peak: t.ret ? (st) => st.returns?.[t.index] || 0 : (st) => st.peaks?.[t.lane] || 0 });
     const btns = h('div', 'sm-btns');
-    const act = h('button', `sm-act${t.mute ? '' : ' on'}`, String(t.lane + 1));
+    const act = h('button', `sm-act${t.mute ? '' : ' on'}`, t.ret ? t.key : String(t.lane + 1));
     act.title = t.mute ? 'Track off: click to turn it on' : 'Track on: click to turn it off (mute)';
     act.dataset.map = `track:${t.lane}:mute`;
     act.onpointerdown = stop;
@@ -97,7 +98,7 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
     solo.onpointerdown = stop;
     solo.onclick = () => set('Solo', { solo: !t.solo });
     btns.append(act, solo);
-    if (!t.group) {
+    if (!t.group && !t.ret) {
       const arm = h('button', `sm-arm${ui.armed?.has(t.lane) ? ' on' : ''}`, '●');
       arm.title = 'Arm for recording';
       arm.dataset.map = `track:${t.lane}:arm`;
@@ -107,7 +108,7 @@ export function createSessionMixer({ song, engine, change, ui, actions = {}, sto
       btns.append(arm);
     }
     const impact = impactMeter();
-    impacts.push({ set: impact.set, cpu: (st) => st.cpu?.tracks?.[t.lane] || 0 });
+    impacts.push({ set: impact.set, cpu: t.ret ? (st) => st.cpu?.returns?.[t.index] || 0 : (st) => st.cpu?.tracks?.[t.lane] || 0 });
     cell.append(sends, pan, vol.el, impact.el, btns);
     return cell;
   }

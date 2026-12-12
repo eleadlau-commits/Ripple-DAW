@@ -196,11 +196,12 @@ class RippleEngine extends AudioWorkletProcessor {
 // glue reduction, limiter reduction, momentary, short-term, integrated, the RETURNS returns'
 // peaks…, peaks…, reductions…, Drum Rack pads hit (bits)…, each track's session (SESSION_FIELDS
 // numbers)…, then the CPU meters: each track's Performance Impact…, its instrument's…, each
-// return's…, the master's, the watched lane's row (CPU_ROW), the watched lane (-1 none)] (engine.js readStatus).
+// return's…, the master's, the watched lane's row (CPU_ROW), the watched lane (-1 none), then
+// each return's session (SESSION_FIELDS numbers: its envelope clips)] (engine.js readStatus).
 const RETURNS = 8;
 const HEAD = 12 + RETURNS;
 const CPU_ROW = 70; // ripple_engine::cpu::ROW (cpumeter.js)
-const statusSize = (t) => HEAD + (5 + SESSION_FIELDS) * t + RETURNS + 2 + CPU_ROW;
+const statusSize = (t) => HEAD + (5 + SESSION_FIELDS) * t + RETURNS + 2 + CPU_ROW + RETURNS * SESSION_FIELDS;
 RippleEngine.prototype.postStatus = function (w) {
   const t = this.tracks;
   const s = (this.statusPool ||= []).pop() || new Float64Array(statusSize(t));
@@ -234,6 +235,12 @@ RippleEngine.prototype.postStatus = function (w) {
     if (this.cpuView?.buffer !== w.memory.buffer || this.cpuView.byteOffset !== ptr) this.cpuView = new Float32Array(w.memory.buffer, ptr, CPU_ROW);
     s.set(this.cpuView, c + 2 * t + RETURNS + 1);
     s[c + 2 * t + RETURNS + 1 + CPU_ROW] = this.cpuLane ?? -1;
+  }
+  // Each return's session (its envelope clips), at the end.
+  if (w.rl_return_session_ptr) {
+    const rp = w.rl_return_session_ptr(RETURNS);
+    if (this.retView?.buffer !== w.memory.buffer || this.retView.byteOffset !== rp) this.retView = new Float64Array(w.memory.buffer, rp, SESSION_FIELDS * RETURNS);
+    s.set(this.retView, statusSize(t) - RETURNS * SESSION_FIELDS);
   }
   this.port.postMessage({ type: 'status', s }, [s.buffer]);
 };
