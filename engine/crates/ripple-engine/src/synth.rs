@@ -271,6 +271,8 @@ impl Controls {
 #[derive(Debug, Clone, Copy)]
 struct Voice {
     note: u8,
+    /// The MPE channel it was played on, plus one (0: none); with `note`, which note it is.
+    ch: u8,
     velocity: f32,
     /// Held (no note-off yet).
     gate: bool,
@@ -291,6 +293,7 @@ struct Voice {
 impl Voice {
     const IDLE: Voice = Voice {
         note: 0,
+        ch: 0,
         velocity: 0.0,
         gate: false,
         pedal: false,
@@ -318,6 +321,9 @@ pub struct Synth {
     ratio2: f32,
     voices: [Voice; VOICES],
     clock: u64,
+    /// The channel of the note being played or moved now (MPE, plus one; 0: none), set
+    /// around each call ([`crate::instrument::Instrument::set_channel`]).
+    pub(crate) ch: u8,
     controls: Controls,
 }
 
@@ -331,6 +337,7 @@ impl Default for Synth {
             ratio2: 1.0,
             voices: [Voice::IDLE; VOICES],
             clock: 0,
+            ch: 0,
             controls: Controls::default(),
         };
         s.set(&SynthSettings::default());
@@ -363,7 +370,7 @@ impl Synth {
         let i = self
             .voices
             .iter()
-            .position(|v| v.active() && v.note == note)
+            .position(|v| v.active() && v.note == note && v.ch == self.ch)
             .or_else(|| self.voices.iter().position(|v| !v.active()))
             .or_else(|| {
                 self.voices
@@ -383,6 +390,7 @@ impl Synth {
         let v = &mut self.voices[i];
         let fresh = !v.active();
         v.note = note;
+        v.ch = self.ch;
         v.velocity = velocity.clamp(0.0, 1.0);
         v.gate = true;
         v.pedal = false;
@@ -411,7 +419,7 @@ impl Synth {
     pub fn note_off(&mut self, note: u8) {
         let held = self.controls.sustain;
         for v in &mut self.voices {
-            if v.gate && v.note == note {
+            if v.gate && v.note == note && v.ch == self.ch {
                 if held {
                     v.pedal = true;
                     continue;
@@ -429,7 +437,7 @@ impl Synth {
             for v in self
                 .voices
                 .iter_mut()
-                .filter(|v| v.active() && v.note == number)
+                .filter(|v| v.active() && v.note == number && v.ch == self.ch)
             {
                 v.x.set(kind, value);
             }

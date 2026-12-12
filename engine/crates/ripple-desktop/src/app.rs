@@ -57,6 +57,18 @@ fn projects_dir() -> PathBuf {
         .join("Ripple Workspace")
 }
 
+/// Opens a file with the program Windows opens its kind with (a `.pd` file: Pure Data).
+fn open_with_system(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+}
+
 /// The browser's Places: the folders the person added, as saved.
 fn saved_places() -> Vec<PathBuf> {
     read_settings()["places"]
@@ -575,6 +587,21 @@ pub fn run() -> Result<(), String> {
                         save_places(&list);
                         let _ = reply
                             .send_event(UserEvent::Reply(places_answer("places", &list, None)));
+                        return;
+                    }
+                    Some("pdopen") => {
+                        // A patch device's patch, opened in Pd (whatever opens .pd files)
+                        // from the song's Patches folder, for editing; the page reads it back.
+                        let song = v["song"].as_str().unwrap_or("");
+                        let name = v["name"].as_str().unwrap_or("");
+                        let answer = match project_path(&projects_dir(), song, "Patches", name) {
+                            Some(p) if p.is_file() => match open_with_system(&p) {
+                                Ok(()) => json!({ "type": "pdopen", "path": p.to_string_lossy() }),
+                                Err(e) => json!({ "type": "pdopen", "error": e.to_string() }),
+                            },
+                            _ => json!({ "type": "pdopen", "error": "the patch isn't in the song's Patches folder" }),
+                        };
+                        let _ = reply.send_event(UserEvent::Reply(answer));
                         return;
                     }
                     Some("addplace") => {

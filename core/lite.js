@@ -110,7 +110,10 @@
 //                so it follows the tempo, in Complex, starting afresh on its hits (hits: seconds
 //                of the recording where its notes and clips start, so attacks land exactly);
 //                a group freezes its bus (its tracks' sound through its devices) and its tracks
-//                rest while it is frozen (frozenAway);
+//                rest while it is frozen (frozenAway), except those that send to returns: each
+//                of those is frozen with it (sends: true), its own recording playing into its
+//                sends only (the group's holds what it gave the bus), so the returns hear what
+//                they did live (M21 referee bug 1);
 //                slots { [sceneId]: { media, len, bpm, key } }: each
 //                Session slot's loop rendered, played in its place while the slot is as it
 //                was (key: frozenSlotKey). Its clips, instrument, devices and plug-ins are
@@ -676,7 +679,10 @@ export function autoName(t, key) {
     const same = flatDevices(t.devices).filter((d) => d.kind === kind);
     const n = same.findIndex((d) => d.id === dk.id);
     const macro = a && isRackKind(kind) && /^macro\d+$/.test(dk.field) && findDevice(t.devices, dk.id)?.macros?.[Number(dk.field.slice(5))]?.name;
-    const name = macro ? `${findDevice(t.devices, dk.id).name}: ${macro}` : a?.name ?? key;
+    // A patch device's parameters are named by its patch (DEVICE_KINDS paramName).
+    const own = DEVICE_KINDS[kind]?.paramName?.(findDevice(t.devices, dk.id) || t[INSTRUMENTS[kind]?.field], dk.field);
+    const named = own ? `${DEVICE_KINDS[kind].name}: ${own}` : null;
+    const name = macro ? `${findDevice(t.devices, dk.id).name}: ${macro}` : named ?? a?.name ?? key;
     return same.length > 1 && n >= 0 && !macro ? `${name} ${n + 1}` : name;
   }
   const p = plugOfKey(key);
@@ -1916,8 +1922,18 @@ export function frozenOf(x) {
   const hits = media ? hitsOf(x.hits, out.len) : null;
   if (hits) out.hits = hits;
   if (slots) out.slots = slots;
+  if (media && x.sends === true) out.sends = true;
   return out;
 }
+
+// Whether a track plays into its sends only: a frozen group's track frozen with it because it
+// sends to returns (`frozen.sends`). The engine leaves its own output out
+// (Command::SetTrackSendsOnly).
+// A render job's track carries it as `sendsOnly: true`.
+export const sendsOnly = (t) => t?.sendsOnly === true || !!(t?.frozen?.sends && t.frozen.media);
+
+// Whether a track sends anything to a return: a send turned up, or automated.
+export const sendsUsed = (t) => (Array.isArray(t?.sends) && t.sends.some((v) => v > 0)) || Object.keys(t?.automation || {}).some(memberFreeKey);
 
 // A frozen recording's hits: seconds inside it, sorted, each once (to 10 µs), at most MAX_HITS.
 const MAX_HITS = 20000;
@@ -2063,6 +2079,7 @@ const afterFaderKey = (k) => /^(gain|pan|mute|send[A-Z])$/.test(k);
 // reach the group (their look, sends, arm and monitoring) can change.
 const MEMBER_FREE = new Set(['lane', 'name', 'color', 'solo', 'sends', 'sendsPre', 'folded', 'takeLanes', 'arm', 'monitor', 'input', 'xfade', 'extOut', 'frozen']);
 const memberFreeKey = (k) => /^send[A-Z]/.test(k);
+const MEMBER_LOCKED_SENDS = new Set([...MEMBER_FREE].filter((k) => k !== 'sends' && k !== 'sendsPre'));
 export function frozenSources(world, roomId) {
   const out = new Map();
   const frozen = frozenLanesOf(world, roomId);
@@ -2092,7 +2109,12 @@ export function frozenSources(world, roomId) {
     // A frozen group: its tracks, with what reaches it of each, are what it was made from.
     const members = t.group ? membersOf(lane) : [];
     const lanes = new Set([lane, ...members]);
-    const inner = members.map((l) => [l, ...settings(saved.get(l) || {}, MEMBER_FREE, memberFreeKey)]);
+    // A track frozen with it for its sends (frozen.sends) plays them live; any other's are
+    // locked (none of its sound is recorded for a return).
+    const inner = members.map((l) => {
+      const m = saved.get(l) || {};
+      return [l, ...(frozenOf(m.frozen)?.sends ? settings(m, MEMBER_FREE, memberFreeKey) : settings(m, MEMBER_LOCKED_SENDS, () => false))];
+    });
     const clips = items.filter((i) => lanes.has(Math.max(0, Math.round(num(i.lane, 0))))).sort((a, b) => (a.id < b.id ? -1 : 1)).map((i) => {
       const { at, updated: _u, ...rest } = i;
       // A recording that isn't warped stays in seconds through a tempo change.
@@ -2179,7 +2201,9 @@ export function restingLanes(tracks, except = null) {
   const out = new Set();
   for (const t of tracks) {
     if (!isActive(t)) { out.add(t.lane); continue; }
-    if (groupsOf(tracks, t.lane).some((g) => g !== except && (!isActive(tracks[g]) || tracks[g].frozen))) out.add(t.lane);
+    // A frozen group's track frozen with it for its sends plays them (sendsOnly).
+    const plays = sendsOnly(t);
+    if (groupsOf(tracks, t.lane).some((g) => g !== except && (!isActive(tracks[g]) || (tracks[g].frozen && !plays)))) out.add(t.lane);
   }
   return out;
 }
@@ -2212,8 +2236,16 @@ export function freezeSpan(clips, lane, tail = 4) {
   return [0, end + tail];
 }
 
-// Freezes track `lane` with its render `media` (`len` seconds from the song's start).
-export function setFrozen(world, roomId, lane, frozen) {
+// Freezes track `lane` with its render `media` (`len` seconds from the song's start). A group:
+// `members` { [lane]: recording } are its tracks frozen with it for their sends (frozen.sends);
+// unfreezing a group unfreezes those too.
+export function setFrozen(world, roomId, lane, frozen, members = {}) {
+  const tracks = tracksOf(world, roomId);
+  for (const l of groupMembers(tracks, lane)) {
+    const f = frozen ? members[l] : null;
+    if (f) setTrack(world, roomId, l, { frozen: frozenOf({ ...f, sends: true }) });
+    else if (tracks[l]?.frozen?.sends) setTrack(world, roomId, l, { frozen: null });
+  }
   return setTrack(world, roomId, lane, { frozen: frozen ? frozenOf(frozen) : null });
 }
 

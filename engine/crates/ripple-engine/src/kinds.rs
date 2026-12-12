@@ -59,6 +59,9 @@ registry! {
         meld,
         poli,
         bass,
+        pd_effect,
+        pd_midi,
+        pd_instrument,
     ],
 }
 

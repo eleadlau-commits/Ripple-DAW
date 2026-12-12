@@ -46,3 +46,24 @@ test('a search with #tags filters by them; collections filter too', () => {
   assert.deepEqual(filterIds(['c', 'b', 'a'], marks, { tags: ['warm'] }), ['b', 'a']);
   assert.deepEqual(filterIds(['c', 'b', 'a'], marks, { color: 1 }), ['a']);
 });
+
+test('tag filters: any within a group, every group', async () => {
+  const { TAG_GROUPS, groupOf, passesFilters, filterCounts } = await import('./tags.js');
+  assert.equal(groupOf('kick'), 'type');
+  assert.equal(groupOf('loop'), 'form');
+  assert.equal(groupOf('warm'), 'character');
+  assert.equal(groupOf('mine'), null);
+  assert.ok(TAG_GROUPS.every((g) => g.tags.length));
+  const kick = ['one-shot', 'kick'], loop = ['loop', 'drums'], bass = ['one-shot', 'bass', 'warm'];
+  assert.ok(passesFilters(kick, []));
+  assert.ok(passesFilters(kick, ['kick', 'snare']), 'kick or snare');
+  assert.ok(!passesFilters(loop, ['kick', 'snare']));
+  assert.ok(passesFilters(bass, new Set(['bass', 'one-shot'])), 'a bass and a one-shot');
+  assert.ok(!passesFilters(bass, ['bass', 'loop']));
+  assert.ok(!passesFilters(kick, ['bass', 'warm']));
+  assert.ok(passesFilters(['mine', 'kick'], ['mine']), 'your own tags filter too');
+  const counts = filterCounts([kick, loop, bass], ['one-shot']);
+  assert.equal(counts.get('kick'), 1);
+  assert.equal(counts.get('drums'), 0, 'a loop is not a one-shot');
+  assert.equal(counts.get('loop'), 1, 'its own group does not narrow it');
+});

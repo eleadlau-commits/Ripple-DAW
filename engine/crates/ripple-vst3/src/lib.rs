@@ -686,7 +686,8 @@ pub struct Processor {
     out_tx: rtrb::Producer<(ParamID, ParamValue)>,
     context: ProcessContext,
     /// Notes the plug-in may still be holding, so `release_all` can let them go.
-    held: [bool; 128],
+    /// Per pitch, the channels (bit `channel`: 0 none, else an MPE channel plus one) holding it.
+    held: [u32; 128],
     /// The parameter each MIDI controller moves, as the plug-in says (IMidiMapping): CCs 0..127,
     /// then channel pressure, then pitch bend ([`MIDI_MAP`]); `NONE` where it takes none.
     midi_map: [u32; MIDI_MAP],
@@ -784,8 +785,11 @@ impl Processor {
             if first && self.release {
                 self.release = false;
                 for pitch in 0..128u8 {
-                    if std::mem::take(&mut self.held[pitch as usize]) {
-                        self.events.push(note_event(0, false, pitch, 0.0));
+                    let mut chans = std::mem::take(&mut self.held[pitch as usize]);
+                    while chans != 0 {
+                        let ch = chans.trailing_zeros() as u8;
+                        chans &= chans - 1;
+                        self.events.push(note_event(0, false, pitch, 0.0, ch));
                     }
                 }
             }
@@ -796,23 +800,30 @@ impl Processor {
             {
                 if !e.is_note() {
                     // A note's own expression (MPE): VST3 note expression, to the note
-                    // whose id is its pitch.
+                    // whose id is its (channel, pitch) ([`note_id`]).
                     self.events.push(expression_event(
                         (e.at as usize - from) as i32,
                         e.kind,
                         e.pitch,
                         e.velocity,
+                        e.channel,
                     ));
                     continue;
                 }
                 if let Some(h) = self.held.get_mut(e.pitch as usize) {
-                    *h = e.on;
+                    let bit = 1u32 << (e.channel & 31);
+                    if e.on {
+                        *h |= bit;
+                    } else {
+                        *h &= !bit;
+                    }
                 }
                 self.events.push(note_event(
                     (e.at as usize - from) as i32,
                     e.on,
                     e.pitch,
                     e.velocity,
+                    e.channel,
                 ));
             }
             first = false;
@@ -887,7 +898,13 @@ fn fold_channels(mut ask: impl FnMut(i16, usize) -> Option<u32>) -> [u32; MIDI_M
     map
 }
 
-fn note_event(at: i32, on: bool, pitch: u8, velocity: f32) -> Event {
+/// A note's VST3 id: its pitch, and its MPE channel (plus one; 0: none) above it, so two
+/// fingers on one pitch are two notes, each with its own expression (M21 referee bug 3).
+pub fn note_id(pitch: u8, channel: u8) -> i32 {
+    pitch as i32 | (channel as i32) << 7
+}
+
+fn note_event(at: i32, on: bool, pitch: u8, velocity: f32, channel: u8) -> Event {
     // SAFETY: Event is plain data.
     let mut e: Event = unsafe { std::mem::zeroed() };
     e.sampleOffset = at;
@@ -899,8 +916,8 @@ fn note_event(at: i32, on: bool, pitch: u8, velocity: f32) -> Event {
             tuning: 0.0,
             velocity,
             length: 0,
-            // The pitch is the note's id, so its note expression can find it.
-            noteId: pitch as i32,
+            // The note's id, so its note expression can find it.
+            noteId: note_id(pitch, channel),
         };
     } else {
         e.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
@@ -908,7 +925,7 @@ fn note_event(at: i32, on: bool, pitch: u8, velocity: f32) -> Event {
             channel: 0,
             pitch: pitch as i16,
             velocity,
-            noteId: pitch as i32,
+            noteId: note_id(pitch, channel),
             tuning: 0.0,
         };
     }
@@ -916,8 +933,8 @@ fn note_event(at: i32, on: bool, pitch: u8, velocity: f32) -> Event {
 }
 
 /// A note's own expression as a VST3 event: its bend as tuning, its slide as brightness
-/// (MPE's timbre), its pressure as polyphonic pressure; the note's id is its pitch.
-fn expression_event(at: i32, kind: EventKind, pitch: u8, value: f32) -> Event {
+/// (MPE's timbre), its pressure as polyphonic pressure; to the note's id ([`note_id`]).
+fn expression_event(at: i32, kind: EventKind, pitch: u8, value: f32, channel: u8) -> Event {
     // SAFETY: Event is plain data.
     let mut e: Event = unsafe { std::mem::zeroed() };
     e.sampleOffset = at;
@@ -928,7 +945,7 @@ fn expression_event(at: i32, kind: EventKind, pitch: u8, value: f32) -> Event {
             channel: 0,
             pitch: pitch as i16,
             pressure: v as f32,
-            noteId: pitch as i32,
+            noteId: note_id(pitch, channel),
         };
     } else {
         e.r#type = Event_::EventTypes_::kNoteExpressionValueEvent as u16;
@@ -938,7 +955,7 @@ fn expression_event(at: i32, kind: EventKind, pitch: u8, value: f32) -> Event {
             } else {
                 NoteExpressionTypeIDs_::kBrightnessTypeID
             },
-            noteId: pitch as i32,
+            noteId: note_id(pitch, channel),
             value: v,
         };
     }
@@ -1268,7 +1285,7 @@ unsafe fn make(
         out_changes: ComWrapper::new(Changes::new()),
         out_tx,
         context: std::mem::zeroed(),
-        held: [false; 128],
+        held: [0; 128],
         midi_map: midi_map_of(core.controller.as_ref()),
         release: false,
         mode: mode.vst3(),
@@ -1311,9 +1328,15 @@ mod tests {
     fn a_notes_expression_goes_to_its_note() {
         // SAFETY: reading the union field each event's type says it holds.
         unsafe {
-            let on = note_event(5, true, 64, 0.8);
+            let on = note_event(5, true, 64, 0.8, 0);
             assert_eq!(on.__field0.noteOn.noteId, 64);
-            let bend = expression_event(9, EventKind::NoteBend, 64, 12.0);
+            // Two fingers on one pitch (MPE channels 4 and 5, plus one) are two notes.
+            let a = note_event(0, true, 64, 0.8, 5).__field0.noteOn.noteId;
+            let b = expression_event(0, EventKind::NoteBend, 64, 1.0, 6);
+            assert_eq!(a, note_id(64, 5));
+            assert_ne!(a, b.__field0.noteExpressionValue.noteId);
+            assert_eq!(b.__field0.noteExpressionValue.noteId, 64 + 6 * 128);
+            let bend = expression_event(9, EventKind::NoteBend, 64, 12.0, 0);
             assert_eq!(
                 bend.r#type,
                 Event_::EventTypes_::kNoteExpressionValueEvent as u16
@@ -1322,11 +1345,11 @@ mod tests {
             assert_eq!(x.typeId, NoteExpressionTypeIDs_::kTuningTypeID);
             assert_eq!((x.noteId, bend.sampleOffset), (64, 9));
             assert!((x.value - 0.55).abs() < 1e-9);
-            let slide = expression_event(0, EventKind::NoteSlide, 64, 0.25);
+            let slide = expression_event(0, EventKind::NoteSlide, 64, 0.25, 0);
             let x = slide.__field0.noteExpressionValue;
             assert_eq!(x.typeId, NoteExpressionTypeIDs_::kBrightnessTypeID);
             assert_eq!(x.value, 0.25);
-            let p = expression_event(0, EventKind::NotePressure, 61, 0.5);
+            let p = expression_event(0, EventKind::NotePressure, 61, 0.5, 0);
             assert_eq!(p.r#type, Event_::EventTypes_::kPolyPressureEvent as u16);
             assert_eq!(
                 (
