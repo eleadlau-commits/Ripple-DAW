@@ -9,10 +9,17 @@
 
 pub mod body;
 pub mod bowed;
+pub mod bowing;
+pub mod breath;
+pub mod expression;
+pub mod fingering;
 pub mod flute;
 pub mod friction;
+pub mod human;
 pub mod oboe;
+pub mod plan;
 pub mod reed;
+pub mod room;
 pub mod sax;
 pub mod section;
 pub mod wav;

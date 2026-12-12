@@ -193,6 +193,26 @@ pub const VIOLIN: [Mode; 30] = [
     },
 ];
 
+/// [`VIOLIN`] re-weighted towards a fuller tone: the low modes (A0, the B1 pair) and the
+/// 1 kHz hump up, the bridge hill and the top down, so a played phrase's long-term spectrum
+/// has its main peak at 400 to 500 Hz, a broad second region around 1 kHz, the dip near
+/// 1.5 kHz and the bridge hill a few dB under the main peak (as in long-term spectra of
+/// violin playing, e.g. Jansson's "Acoustics for violin and guitar makers", ch. 7). The bands'
+/// gains were set by measuring a rendered phrase.
+pub fn warm_violin() -> [Mode; 30] {
+    let mut m = VIOLIN;
+    for x in m.iter_mut() {
+        x.gain *= match x.hz {
+            h if h < 600.0 => 1.5,
+            h if h < 1150.0 => 2.5,
+            h if h < 1700.0 => 1.8,
+            h if h < 3300.0 => 0.5,
+            _ => 0.45,
+        };
+    }
+    m
+}
+
 /// The most modes a body holds (fixed, so processing never allocates).
 pub const MODES: usize = 32;
 

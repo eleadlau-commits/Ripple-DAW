@@ -25,6 +25,7 @@
 //! - Breath turbulence goes in at the jet and into the bore, inside the loop: the bore's
 //!   resonances shape it into the airy, pitched hiss of a real flute.
 
+use crate::breath::{Inhale, Mouth, Noise, Tongue};
 use crate::waveguide::{Delay, Loss};
 use crate::{BLOCK, SAMPLE_RATE};
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
@@ -82,6 +83,15 @@ pub struct FluteSpec {
     /// Breath turbulence (it grows as pressure^1.5): into the jet, and into the bore.
     pub noise_jet: f32,
     pub noise_bore: f32,
+    /// The puff of the tongue's release, a share of the breath behind it, into the jet.
+    pub puff: f32,
+    /// How much shorter the jet runs in the air just after a hard release, a share: the fast
+    /// first air leans the jet towards the octave for a moment (the chiff's upper flicker).
+    pub flicker: f32,
+    /// The air of the fingers moving under a running breath (a slur), as a share of a
+    /// tongue's release: a quick key change lets a little turbulence through. A cantabile
+    /// player keeps it small.
+    pub finger_air: f32,
 }
 
 impl FluteSpec {
@@ -95,6 +105,9 @@ impl FluteSpec {
             offset: 0.8,
             noise_jet: 0.1,
             noise_bore: 0.5,
+            puff: 0.6,
+            flicker: 0.25,
+            finger_air: 0.5,
         }
     }
 }
@@ -188,11 +201,10 @@ pub fn residual_cents(hz: f32, r: f32) -> f32 {
 /// The bore and jet run this many times faster than the output, for fine tuning.
 pub const OVERSAMPLE: usize = 2;
 const RATE: f32 = SAMPLE_RATE * OVERSAMPLE as f32;
-/// Breath smoothing, s; the tongue acts faster.
+/// Breath smoothing, s.
 const SMOOTH: f32 = 0.012;
-const TONGUE: f32 = 0.004;
-/// How long the chiff of a tongued attack lasts, s.
-const CHIFF: f32 = 0.035;
+/// A pitch change bigger than this (a share, about 30 cents) under a running breath is a slur.
+const SLUR: f32 = 0.0175;
 
 /// One flute voice. Made on the control side; [`Jet::process`] never allocates.
 pub struct Jet {
@@ -203,14 +215,14 @@ pub struct Jet {
     now: Breath,
     /// Bore length, samples, smoothed towards the block's target.
     length: f32,
-    tongue: f32,
-    chiff: f32,
+    /// The tongue; the air after its release is the chiff.
+    tongue: Tongue,
     /// The bore mode sounding (0 silent, 1 fundamental, 2 octave).
     mode: u8,
     /// The jet's lowpassed deflection.
     smear: f32,
     phase: f32,
-    noise: u32,
+    noise: Noise,
     /// Lowpassed turbulence (a breath is not white).
     hiss: f32,
     /// DC blocker on the output.
@@ -231,33 +243,34 @@ impl Jet {
                 ..Breath::default()
             },
             length: 0.0,
-            tongue: 1.0,
-            chiff: 0.0,
+            tongue: Tongue::new(),
             smear: 0.0,
             mode: 0,
             phase: 0.0,
-            noise: 0x2545_f491,
+            noise: Noise::new(0x2545_f491),
             hiss: 0.0,
             dc_x: 0.0,
             dc_y: 0.0,
         }
     }
 
-    fn white(&mut self) -> f32 {
-        self.noise ^= self.noise << 13;
-        self.noise ^= self.noise >> 17;
-        self.noise ^= self.noise << 5;
-        (self.noise as f32 / u32::MAX as f32) * 2.0 - 1.0
-    }
-
     /// Plays one block (at most [`BLOCK`] samples) towards `target`, writing the radiated sound
     /// into `out`.
     pub fn process(&mut self, target: &Breath, out: &mut [f32]) {
+        self.play(target, &Mouth::default(), out);
+    }
+
+    /// Plays one block towards `target` with the tongue as `mouth` has it too (the tongue is on
+    /// if either has it on; the inhale is the instrument's to add). The breath behind the
+    /// tongue rushes out when it comes off: a puff and a burst of turbulence into the jet and
+    /// the bore, the jet running fast and short for a moment (the chiff), the tone growing out
+    /// of that.
+    pub fn play(&mut self, target: &Breath, mouth: &Mouth, out: &mut [f32]) {
         debug_assert!(out.len() <= BLOCK);
         let spec = self.spec;
         let k = 1.0 - (-1.0 / (SMOOTH * RATE)).exp();
-        let kt = 1.0 - (-1.0 / (TONGUE * RATE)).exp();
-        let kc = (-1.0 / (CHIFF * RATE)).exp();
+        self.tongue.prepare(mouth.hardness, RATE);
+        let tongue_goal = target.tongue.max(mouth.tongue).clamp(0.0, 1.0);
         let max = self.bore.max();
         let hz = target.pitch_hz.clamp(20.0, RATE / 8.0);
         let w = TAU * hz / RATE;
@@ -267,7 +280,12 @@ impl Jet {
         let c = jet_pole(w, spec.jet_cutoff);
         let steady_jet = jet_delay(period, target.jet_ratio, p_target.max(0.1));
         let r = steady_jet / period;
-        self.mode = if self.now.pressure * (1.0 - self.tongue) < 0.05 {
+        let sounding = self.now.pressure * (1.0 - self.tongue.pos) >= 0.05;
+        // The fingers moving under a running breath: a slur's transition.
+        if sounding && (hz / self.now.pitch_hz.max(1.0)).ln().abs() > SLUR {
+            self.tongue.finger(spec.finger_air);
+        }
+        self.mode = if !sounding {
             mode(0, r)
         } else {
             mode(self.mode, r)
@@ -292,35 +310,35 @@ impl Jet {
                 n.vibrato_depth += k * (target.vibrato_depth - n.vibrato_depth);
                 n.vibrato_hz = target.vibrato_hz;
                 self.length += 4.0 * k * (goal - self.length);
-                let was = self.tongue;
-                self.tongue += kt * (target.tongue.clamp(0.0, 1.0) - self.tongue);
-                if was >= 0.5 && self.tongue < 0.5 {
-                    self.chiff = 1.0;
-                }
-                self.chiff *= kc;
+                let tongue = self.tongue.step(tongue_goal);
+                let (chiff, puff) = (self.tongue.air, self.tongue.puff);
                 self.phase += n.vibrato_hz / RATE;
                 self.phase -= self.phase.floor();
 
                 let n = self.now;
                 let vib = 1.0 + n.vibrato_depth * (TAU * self.phase).sin();
-                let p = (n.pressure * vib * (1.0 - self.tongue)).max(0.0);
+                let p = (n.pressure * vib * (1.0 - tongue)).max(0.0);
                 let period = RATE / n.pitch_hz;
-                // As jet_delay, sharing the one square root with the jet's reach below.
+                // As jet_delay, sharing the one square root with the jet's reach below; shorter
+                // in the chiff of a hard release.
                 let root = p.max(0.02).sqrt();
-                let jet_len = (n.jet_ratio * period * FRAC_1_SQRT_2 / root).clamp(1.0, max);
+                let flick = 1.0 - spec.flicker * self.tongue.hardness * chiff;
+                let jet_len = (n.jet_ratio * period * FRAC_1_SQRT_2 / root * flick).clamp(1.0, max);
 
                 // Turbulence: lowpassed white noise growing as pressure^1.5 (faster than the
                 // tone near the threshold, so soft notes are the breathiest), stronger in the
                 // chiff.
-                let white = self.white();
+                let white = self.noise.white();
                 self.hiss += 0.5 * (white - self.hiss);
-                let turb = 2.0 * self.hiss * p * root * (1.0 + 4.0 * self.chiff);
+                let turb = 2.0 * self.hiss * p * root * (1.0 + 4.0 * chiff);
+                // The release's puff: the air behind the tongue, broadband.
+                let puff = spec.puff * puff * n.pressure * white * (1.0 - tongue);
 
                 // The wave arriving at the open end, and what it reflects back, dulled.
                 let arrive = self.bore.read(self.length);
                 let back = self.end.step(arrive, spec.loss, spec.bright);
                 // The jet carries the bore's sound (and turbulence) across the mouth hole.
-                self.jet.write(back + spec.noise_jet * turb);
+                self.jet.write(back + spec.noise_jet * turb + puff);
                 self.smear += c * (self.jet.read(jet_len) - self.smear);
                 let deflect = self.smear;
                 // The jet's flow grows as the pressure; its reach across the edge as the
@@ -329,7 +347,7 @@ impl Jet {
                 let reach = spec.width * root;
                 let drive = spec.jet_gain * p * p * jet(deflect / reach, spec.offset);
                 self.bore
-                    .write(back + drive + spec.noise_bore * turb * (1.0 + 2.0 * self.chiff));
+                    .write(back + drive + spec.noise_bore * turb * (1.0 + 2.0 * chiff));
 
                 // What leaves the end: what it does not reflect (a highpass).
                 sum += arrive - back;
@@ -346,12 +364,15 @@ impl Jet {
 /// A concert flute in C: one jet voice. C4 (262 Hz) to C7 (2093 Hz).
 pub struct Flute {
     pub voice: Jet,
+    /// The player's inhale between phrases, heard dry.
+    pub inhale: Inhale,
 }
 
 impl Default for Flute {
     fn default() -> Self {
         Self {
             voice: Jet::new(FluteSpec::concert(), 250.0),
+            inhale: Inhale::new(0.05, 0xF1_07E1),
         }
     }
 }
@@ -362,6 +383,12 @@ impl Flute {
         self.voice.process(b, out);
     }
 
+    /// One block with the tongue and the inhale as `m` has them (see [`Jet::play`]).
+    pub fn play(&mut self, b: &Breath, m: &Mouth, out: &mut [f32]) {
+        self.voice.play(b, m, out);
+        self.inhale.add(m.inhale, out);
+    }
+
     /// Renders `seconds` with the breath `at(time)` read once a block. For tests and examples:
     /// it allocates its output.
     pub fn render(&mut self, seconds: f32, at: impl Fn(f32) -> Breath) -> Vec<f32> {
@@ -370,6 +397,17 @@ impl Flute {
         for (i, block) in out.chunks_mut(BLOCK).enumerate() {
             let t = (i * BLOCK) as f32 / SAMPLE_RATE;
             self.process(&at(t), block);
+        }
+        out
+    }
+
+    /// As [`Self::render`], with the mouth too (allocates its output).
+    pub fn render_with(&mut self, seconds: f32, at: impl Fn(f32) -> (Breath, Mouth)) -> Vec<f32> {
+        let n = (seconds * SAMPLE_RATE) as usize;
+        let mut out = vec![0.0; n];
+        for (i, block) in out.chunks_mut(BLOCK).enumerate() {
+            let (b, m) = at((i * BLOCK) as f32 / SAMPLE_RATE);
+            self.play(&b, &m, block);
         }
         out
     }
