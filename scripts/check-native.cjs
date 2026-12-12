@@ -287,6 +287,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       await page.click(`#devices .add-device-menu [data-add="${key}"]`);
     }
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'devices' && m.track === 0 && [8, 7].every((code) => m.units.some((u) => u.code === code && u.on && m.order.includes(u.slot)))));
+    await page.locator('#devices .device.autofilter .knob').first().scrollIntoViewIfNeeded(); // the card may have scrolled inside the panel
     const fk = await page.locator('#devices .device.autofilter .knob').first().boundingBox();
     await page.mouse.move(fk.x + fk.width / 2, fk.y + fk.height / 2);
     await page.mouse.down();
