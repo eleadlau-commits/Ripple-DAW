@@ -655,6 +655,20 @@ const shot = process.argv[3];
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
     }
+    // The CV set (M23): CV LFO's output picked on its card reaches the engine (its number 13),
+    // the browser's card says CV needs the desktop app, and its board slot goes last.
+    {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="cvLfo"]');
+      await page.waitForSelector('#devices .device.cv-lfo [data-cv-channel="out"]');
+      assert.equal(await page.locator('#devices .device.cv-lfo [data-cv-note]').count(), 1, 'the browser says CV needs the desktop app');
+      await page.selectOption('#devices .device.cv-lfo [data-cv-channel="out"]', '3');
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'cvLfo')?.out === 3);
+      await page.waitForFunction(() => { const u = JSON.parse(ripple.engine.devicesKey.get(0)).units.find((x) => x.code === 114); return u && u.floats[13] === 3 && u.floats[14] > 0; }, null, { timeout: 3000 });
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'cvLfo'));
+    }
     // Clipper's Delta and the Transient Shaper's sidechain (Live 13's): the Delta button and a
     // sidechain source reach the engine; then both go again.
     {
@@ -675,21 +689,71 @@ const shot = process.argv[3];
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'clipper' || d.kind === 'transientShaper'));
     }
-    // A Patch Effect in the browser (no Pd here): its card says the sound passes through, has a
-    // knob for each of its patch's parameters and no Edit in Pd, and the level stays as it was.
+    // A Patch Effect in the browser: Pure Data loads as a module of its own when the song first
+    // needs it (ripple_pd.wasm) and the patch plays: its gain parameter turned down is heard.
+    // The card has no Edit in Pd here; its views show the parameters' table and the console
+    // (no allocation warning for this patch); its Library menu loads a bundled patch as one
+    // undo step, with that patch's parameters.
     {
       const mark = await page.evaluate(() => ripple.song.undos.length);
       await page.click('#devices .add-device-btn');
       await page.click('#devices .add-device-menu [data-add="pdEffect"]');
-      await page.waitForSelector('#devices .device.pdpatch .pd-note');
-      assert.match(await page.textContent('#devices .device.pdpatch .pd-note'), /passes through/);
+      await page.waitForSelector('#devices .device.pdpatch .pd-load');
+      await page.waitForFunction(() => ['ready', 'missing'].includes(ripple.engine.pdStatus()), null, { timeout: 20000 });
+      assert.equal(await page.evaluate(() => ripple.engine.pdStatus()), 'ready', `Pd loads in the browser: ${await page.evaluate(() => ripple.engine.pdError)}`);
       assert.equal(await page.locator('#devices .device.pdpatch .pd-edit').count(), 0, 'no Edit in Pd in the browser');
-      assert.ok(await page.locator('#devices .device.pdpatch .pd-load').count() === 1, 'Load… is there');
       await page.waitForSelector('#devices .device.pdpatch .param >> text=gain');
-      const level = await levelOf();
-      assert.ok(Math.abs(20 * Math.log10(Math.max(level, 1e-6) / plain)) < 1, `the patch passes the sound through: ${plain} → ${level}`);
+      const id = await page.evaluate(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'pdEffect').id);
+      const unity = await levelOf();
+      assert.ok(Math.abs(20 * Math.log10(Math.max(unity, 1e-6) / plain)) < 1, `the Gain patch at 100 dB in Pd is unity: ${plain} → ${unity}`);
+      await page.evaluate(async (i) => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Patch gain', (w, r) => L.setDevice(w, r, 0, i, { p1: 0.5 })); // 76 dB in Pd: -24 dB
+      }, id);
+      const down = await levelOf();
+      assert.ok(20 * Math.log10(Math.max(down, 1e-6) / plain) < -12, `the patch plays in the browser: ${plain} → ${down}`);
+      await page.click('#devices .device.pdpatch .pd-tab >> text=Parameters');
+      await page.waitForSelector('#devices .device.pdpatch .pd-params .pd-recv >> text=[r param-gain]');
+      await page.click('#devices .device.pdpatch .pd-tab >> text=Console');
+      await page.waitForSelector('#devices .device.pdpatch .pd-alloc >> text=No allocation');
+      assert.equal(await page.locator('#devices .device.pdpatch .pd-warn:visible').count(), 0, 'no allocation warning');
+      await page.click('#devices .device.pdpatch .pd-tab >> text=Knobs');
+      const before = await page.evaluate(() => ripple.song.undos.length);
+      await page.selectOption('#devices .device.pdpatch .pd-library', { label: 'Ring Modulator' });
+      await page.waitForSelector('#devices .device.pdpatch .param >> text=freq');
+      assert.equal(await page.evaluate(() => ripple.song.undos.length), before + 1, 'the library patch is one undo step');
+      assert.equal(await page.textContent('#devices .device.pdpatch .pd-name'), 'Ring Modulator.pd');
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
+    }
+    // The External Audio Effect and External Instrument in the browser (no interface here): the
+    // effect's card says it needs the desktop app, Ping is off, Audio To and Audio From list the
+    // interface's channels and a choice is one undo step reaching the engine, and the sound
+    // passes through at its level; the instrument's card says it is silent here.
+    {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="externalFx"]');
+      await page.waitForSelector('#devices .device.external-fx .ext-desktop');
+      assert.match(await page.textContent('#devices .device.external-fx .ext-desktop'), /desktop app.*passes through/);
+      assert.ok(await page.locator('#devices .device.external-fx .ext-ping').isDisabled(), 'no Ping in the browser');
+      const opts = await page.$$eval('#devices .device.external-fx [data-route="audioTo"] option', (o) => o.map((x) => x.textContent));
+      assert.deepEqual(opts.slice(0, 2), ['None', '1/2'], opts.join());
+      const before = await page.evaluate(() => ripple.song.undos.length);
+      await page.selectOption('#devices .device.external-fx [data-route="audioTo"] select', '1/2');
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx')?.audioTo === '1/2');
+      assert.equal(await page.evaluate(() => ripple.song.undos.length), before + 1, 'Audio To is one undo step');
+      await page.waitForFunction(() => JSON.parse(ripple.engine.devicesKey.get(0)).units.find((u) => u.code === 69)?.floats[1] === 0, null, { timeout: 3000 });
+      const level = await levelOf();
+      assert.ok(Math.abs(20 * Math.log10(Math.max(level, 1e-6) / plain)) < 1, `the External Audio Effect passes the sound through: ${plain} → ${level}`);
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'externalFx'));
+      await page.evaluate(async () => { await ripple.song.change('External Instrument', (w, r) => ripple.L.setInstrument(w, r, 0, 'externalInstrument')); });
+      await page.waitForSelector('#devices .device.external-instrument .ext-desktop');
+      assert.match(await page.textContent('#devices .device.external-instrument .ext-desktop'), /silent/);
+      assert.equal(await page.locator('#devices .device.external-instrument [data-route="midiTo"] option').first().textContent(), 'None');
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => ripple.song.tracks()[0].instrumentKind !== 'externalInstrument' || !ripple.song.tracks()[0].instrument);
     }
     // Round four (devices4.js cards): each comes in from "+" with its card and picture, on and
     // last; the ones that colour the sound loudly change the level; then each goes again.
@@ -1324,6 +1388,19 @@ const shot = process.argv[3];
       if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${kind}.png`) });
       await page.evaluate(() => { for (const p of [48, 55, 60]) ripple.engine.audition(5, p, 0); });
       for (let i = 0; i < undos; i++) await page.keyboard.press('Control+z');
+      await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
+    }
+    // CV Instrument and CV Triggers (M23): picked, their cards say they play in the desktop app
+    // (silent here, Calibrate off); an output picked reaches the engine's numbers.
+    for (const [kind, cls, field, at] of [['cvInstrument', 'cv-instrument', 'pitchOut', 0], ['cvTriggers', 'cv-triggers', 'out0', 8]]) {
+      await page.click(`#devices .inst-choice[data-kind="${kind}"]`);
+      await page.waitForSelector(`#devices .device.${cls} [data-cv-channel="${field}"]`, { timeout: 5000 });
+      assert.equal(await page.locator(`#devices .device.${cls} [data-cv-note]`).count(), 1, `${kind}: needs the desktop app`);
+      if (kind === 'cvInstrument') assert.ok(await page.isDisabled('#devices .device.cv-instrument [data-cv-calibrate]'), 'no calibration in the browser');
+      await page.selectOption(`#devices .device.${cls} [data-cv-channel="${field}"]`, '3');
+      await page.waitForFunction(([k, f, i]) => ripple.song.tracks()[5][k]?.[f] === 3 && ripple.engine.synth3s?.get(5)?.startsWith(`${k}:`) && ripple.engine.synth3s.get(5).slice(k.length + 1).split(',')[i] === '3', [kind, field, at], { timeout: 5000 });
+      if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${kind}.png`) });
+      for (let i = 0; i < 2; i++) await page.keyboard.press('Control+z');
       await page.waitForFunction(() => !ripple.song.tracks()[5].instrument);
     }
     // The Granulator: picked, a sample loaded from its card (kept in the song as 48 kHz float
@@ -2884,6 +2961,24 @@ const shot = process.argv[3];
         await m.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
         await m.waitForFunction((k) => !ripple.song.tracks()[5].devices.some((d) => d.kind === k || d.kind === 'utility'), key);
       }
+      // MIDI Monitor (M23): from "+", before the instrument; notes played reach its list.
+      {
+        const mark = await m.evaluate(() => ripple.song.undos.length);
+        await m.click('#devices .add-device-btn');
+        await m.click('#devices [data-add-midi="midiMonitor"]');
+        await m.waitForSelector('#devices .device[data-midifx="midiMonitor"] [data-midi-monitor]', { timeout: 3000 });
+        // A played note reaches a track that listens: track 6 armed for it, and disarmed after if it was not.
+        assert.equal(await m.evaluate(() => ripple.ui.lane), 5);
+        const armed = await m.evaluate(() => ripple.ui.armed.has(5));
+        if (!armed) { await m.evaluate(() => ripple.commands.run('arm')); await m.waitForFunction(() => ripple.ui.armed.has(5)); }
+        await m.evaluate(() => ripple.midi.noteOn(60, 100));
+        await m.waitForFunction(() => /Note On/.test(document.querySelector('#devices [data-midi-monitor]')?.textContent || ''), null, { timeout: 5000 });
+        await m.evaluate(() => ripple.midi.noteOff(60));
+        assert.ok(/C3/.test(await m.textContent('#devices [data-midi-monitor]')), 'the note is named');
+        if (!armed) { await m.evaluate(() => ripple.commands.run('arm')); await m.waitForFunction(() => !ripple.ui.armed.has(5)); }
+        await m.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+        await m.waitForFunction(() => !ripple.song.tracks()[5].devices.some((d) => d.kind === 'midiMonitor'));
+      }
       // Auto Shift's MIDI sidechain (M22): on an audio track with MIDI on, its card offers the
       // synth track as "Notes from", and picking it sets the track's MIDI From.
       {
@@ -3686,6 +3781,41 @@ const shot = process.argv[3];
       await q.evaluate(() => ripple.browser.endHot());
       await q.evaluate(() => ripple.commands.run('undo'));
       await q.waitForFunction((n) => ripple.song.tracks()[0].devices.length === n, devCount);
+      // From the mixer (Ctrl+Alt+M): a right-click on a slot opens Contextual Browsing on that
+      // device, by name (not the hot-swap bar); an empty strip's slot browses into its chain.
+      await q.evaluate(() => ripple.commands.run('mixer'));
+      await q.waitForSelector('#mixer .strip.track .mix-slot');
+      const slotDev = await q.evaluate(() => document.querySelector('#mixer .strip.track .mix-slot').dataset.device);
+      await q.click('#mixer .strip.track .mix-slot >> nth=0', { button: 'right' });
+      await q.waitForFunction(() => ripple.browser.context != null && document.activeElement?.classList.contains('br-list'), null, { timeout: 3000 });
+      assert.ok(await q.evaluate(() => document.querySelector('#browser .br-hot').hidden), 'no hot-swap bar');
+      const slotBar = await q.evaluate(() => document.querySelector('#browser .br-mode').textContent);
+      const slotName = await q.evaluate((id) => ripple.L.deviceName(ripple.song.tracks()[0].devices.find((d) => d.id === id)), slotDev);
+      assert.ok(!/undefined/.test(slotBar) && slotBar.includes(slotName), `the contextual bar names it: ${slotBar}`);
+      assert.equal(await q.evaluate(() => ripple.browser.rows[0]?.rank), 0, 'its own kind first');
+      await q.keyboard.press('Escape');
+      assert.equal(await q.evaluate(() => ripple.browser.context), null);
+      const nT = await q.evaluate(() => ripple.song.tracks().length);
+      const laneWas = await q.evaluate(() => ripple.ui.lane);
+      await q.evaluate(() => { ripple.ui.lane = ripple.song.tracks().length - 1; ripple.ui.lanes = new Set([ripple.ui.lane]); });
+      await q.evaluate(() => ripple.commands.run('insert-track'));
+      await q.waitForFunction((n) => ripple.song.tracks().length === n + 1, nT, { timeout: 3000 });
+      // A new track has the default EQ and compressor: take them out, for an empty chain.
+      await q.evaluate((n) => ripple.song.change('Empty the chain', (w, r) => { for (const d of ripple.L.tracksOf(w, r)[n].devices) ripple.L.removeDevice(w, r, n, d.id); return true; }), nT);
+      await q.waitForSelector('#mixer .strip.track .mix-slot.empty');
+      await q.click('#mixer .strip.track .mix-slot.empty', { button: 'right' });
+      await q.waitForFunction(() => ripple.browser.context?.side === 'audio' && ripple.browser.hot?.id === null && ripple.browser.hot?.index === 0, null, { timeout: 3000 });
+      assert.match(await q.evaluate(() => document.querySelector('#browser .br-mode').textContent), /^Into the empty slot on /);
+      await q.evaluate(() => ripple.browser.swapIn('dev-utility'));
+      await q.waitForFunction((n) => ripple.song.tracks()[n].devices.map((d) => d.kind).join() === 'utility', nT);
+      await q.keyboard.press('Escape');
+      for (let i = 0; i < 3; i++) await q.evaluate(() => ripple.commands.run('undo'));
+      await q.waitForFunction((n) => ripple.song.tracks().length === n, nT, { timeout: 3000 });
+      await q.evaluate(() => ripple.commands.run('mixer'));
+      await q.evaluate((l) => { ripple.ui.lane = l; ripple.ui.lanes = new Set([l]); }, laneWas);
+      await q.click(`.head[data-lane="${laneWas}"] .name`);
+      await q.waitForFunction((l) => ripple.ui.lane === l && document.querySelectorAll('#devices .device[data-device]').length > 0, laneWas);
+      await q.waitForFunction(() => getComputedStyle(document.getElementById('mixer')).display === 'none' || document.getElementById('mixer').hidden);
 
       // Show Similar (Live 12): the factory Kick, analysed in the ML worker; the list starts with
       // it, then the sounds most like it. Its features are kept in the library.

@@ -453,10 +453,33 @@ published sources below for how.
 | Color Limiter's look-ahead (a running minimum over the window, then a box average) | D. Lemire, "Streaming maximum-minimum filter using no more than three comparisons per element", Nordic Journal of Computing 13(4), 2006 |
 | Auto Shift's formants (linear prediction by autocorrelation and the Levinson-Durbin recursion; whitening and re-colouring with a stretched envelope) | J. Makhoul, "Linear prediction: a tutorial review", Proc. IEEE 63(4), 1975 |
 | The Phaser's Flanger and Doubler (a swept fractional delay, with feedback for the Flanger) | J. O. Smith, *Physical Audio Signal Processing* (CCRMA, 2010), "Flanging" and "Delay lines" |
+## The patch library (`app/web/patches`)
+
+Ripple's own patches, written for Ripple Workspace and dedicated to the public domain under
+CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/); each file says so. The
+algorithms are from the literature: Karplus and Strong, "Digital Synthesis of Plucked-String
+and Drum Timbres" (Computer Music Journal 7(2), 1983); Chowning, "The Synthesis of Complex Audio
+Spectra by Means of Frequency Modulation" (JAES 21(7), 1973); the logistic map (May, Nature 261,
+1976).
+
+## wasi-libc and compiler-rt (in `app/web/ripple_pd.wasm` only)
+
+The browser's build of libpd links wasi-libc (https://github.com/WebAssembly/wasi-libc: Apache
+2.0 with LLVM exception, MIT, and musl's MIT for most of the C library) and LLVM compiler-rt's
+wasm32 builtins (Apache 2.0 with LLVM exception), from the build machine's packages (Ubuntu
+`wasi-libc`, `libclang-rt-18-dev-wasm32`); nothing of them is vendored here. Their licences
+allow binary distribution without notice in the binary (the LLVM exception), and musl's MIT
+notice is: "Copyright © 2005-2020 Rich Felker, et al. Permission is hereby granted, free of
+charge, to any person obtaining a copy of this software ... The above copyright notice and this
+permission notice shall be included in all copies or substantial portions of the Software."
+(https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT). `engine/crates/ripple-pd/csrc/wasm/` is
+Ripple's own (stand-ins for the threads, sockets and signals WASI lacks).
+
 ## Pure Data and libpd (`engine/crates/ripple-pd/vendor/libpd`; the Patch devices)
 
-Vendored source, built by `engine/crates/ripple-pd/build.rs`; desktop only (not in the browser
-build). Pure Data 0.56.5 (https://github.com/pure-data/pure-data, commit
+Vendored source, built by `engine/crates/ripple-pd/build.rs` for the desktop and by
+`scripts/build-pd-wasm.sh` for the browser (`app/web/ripple_pd.wasm`, linked with wasi-libc and
+compiler-rt's builtins: see below). Pure Data 0.56.5 (https://github.com/pure-data/pure-data, commit
 f009fd8d7b537e209e09898d487fdf1bf547da2b): `src/` (the core, without `m_memory.c`, which
 `csrc/ripple_memory.c` replaces) and `extra/` (`bob~`, `bonk~`, `choice`, `fiddle~`, `loop~`,
 `lrshift~`, `pique`, `sigmund~`). libpd (https://github.com/libpd/libpd, commit
@@ -507,3 +530,14 @@ THE POSSIBILITY OF SUCH DAMAGE.
 | The VST3 interfaces the wrapper implements (a single-component effect: `IComponent`, `IAudioProcessor`, `IEditController`, `IProcessContextRequirements`; `IPluginFactory2`) | The `vst3` crate's bindings (coupler-rs/vst3-rs, MIT or Apache-2.0) of Steinberg's VST 3 SDK headers (MIT since VST 3.8); the SDK's documentation for how a single-component plug-in, its parameters and its state behave. No SDK code |
 | The CLAP plug-in API (entry, plug-in factory, `params`, `state`, `audio-ports`, `latency`, `tail`) | The `clap-sys` crate (MIT or Apache-2.0), Rust bindings of free-audio/clap (MIT); the CLAP headers' documentation for threading and event rules |
 | The check run in CI | free-audio/clap-validator (MIT), downloaded by the workflow, not shipped |
+
+## Ripple Stems (M23 W5: `engine/crates/ripple-plugin-stems`; the desktop's Separate to Stems; `app/web/lite/stems-native.js`)
+
+| What | Source |
+|---|---|
+| Demucs v4 (htdemucs) and the processing around it, ported again to Rust (`demucs.rs`, `dsp.rs`) from the page's `demucs.js` and `spectral.js`, step for step | As in *Stem separation and audio to MIDI* above (Demucs 4.0.1, **MIT licence**, Meta Platforms, Inc.; the same published methods for the FFT, STFT and resampler). Checked against the same PyTorch fixture (`app/web/lite/fixtures/ml-reference.json`) |
+| Sharing the residual among the stems by their loudness (`share_residual`, `shareResidual`) | Ripple's own |
+| ONNX Runtime 1.31.1, Microsoft's release build (`onnxruntime.dll`, `libonnxruntime.so`), loaded at run time; shipped beside `ripple-workspace.exe` and inside the Ripple Stems bundle with its `LICENSE` and `ThirdPartyNotices.txt` (`scripts/onnxruntime.sh`) | https://github.com/microsoft/onnxruntime, **MIT licence**, Copyright (c) Microsoft Corporation |
+| The `ort` crate 2.0.0-rc.15 (Rust bindings of ONNX Runtime's C API, `load-dynamic`) | pykeio/ort, https://github.com/pykeio/ort, **MIT OR Apache-2.0** |
+| The ARA 2 plug-in side (document controller, playback renderer) | The ARA API headers (Celemony, **Apache-2.0**; `ripple-ara`), modelled on Ripple's own `ripple-testara` |
+| The tests' stand-in model (`tests/fixtures/tiny-demucs.onnx`, `tools/models/make_tiny_demucs.py`) | Ripple's own, made with the `onnx` Python package (Apache-2.0), not shipped |

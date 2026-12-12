@@ -9,3 +9,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ripple-engine = { path = "../ripple-engine" }
+ripple-pd = { path = "../ripple-pd" }

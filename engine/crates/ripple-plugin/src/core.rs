@@ -331,6 +331,7 @@ impl Dsp {
             keys: Default::default(),
             lookahead: false,
             cpu: None,
+            io: ripple_engine::external::Io::NONE,
         };
         for d in 0..self.units.len() {
             self.units[d].process(l, r, &ctx);
