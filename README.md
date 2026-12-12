@@ -36,6 +36,11 @@ used at once; exports and Freeze play the edits too. Session clips and the track
 through the plug-in unedited. ARA plug-ins always run in the app's own process (not in a
 sandbox). `crates/ripple-testara` is the small ARA plug-in the tests host on Linux and Windows.
 
+**Ripple's devices as plug-ins.** Ripple Spectral (Spectral Resonator into Spectral Time) is
+also a VST3 and a CLAP plug-in for other hosts, built from the engine's own devices by one
+wrapper (`engine/crates/ripple-plugin`) that can export any device; `ripple-plugins-windows.zip`
+in the latest release, or `scripts/bundle-plugins.sh`. See `docs/plugin.md`.
+
 The desktop app spreads the mix over every core but one: tracks that don't hear each other render
 side by side on a pool of audio workers (made at start; they wait without locks), then are summed
 in the same order as on one core, so the mix is bit-for-bit the same (`tests/multicore.rs`). While
@@ -303,6 +308,16 @@ Ctrl+Shift+F.
 On an armed track an empty slot's ● records into it (audio, or MIDI on an instrument track)
 from the next quantisation line; press it again and it ends on a line a whole number of lines
 later, then loops. **Session Record** does it for every armed track in the selected scene.
+**Record length** (Length in the Session bar: Free, or 1 to 16 bars) ends a slot recording after
+that many bars (Live's Fixed Length); with **Takes** on it goes round them until you stop it, and
+each pass is a **take** of the slot (audio or MIDI). The slot plays the last full pass; its clip
+properties show the takes as lanes under a **Comp** lane: drag across a take to comp that
+stretch (snapped to sixteenths; Alt: free), click a take to put it in the comp's stretch under
+the pointer, ▶ to audition a whole take in the slot (again: back to the comp). Takes meet with
+10 ms equal-power crossfades. **Consolidate comp** puts the comp in the next empty slot below as
+a clip of its own; **Comp to Arrangement** puts the takes onto the track from the bar the
+playhead is in, as take lanes whose main lane plays the comp (MIDI: a clip of the comp's notes).
+Each step is one undo.
 Slots have **clip envelopes** (Envelopes in the clip properties, or Alt+E): volume and pan of an
 audio clip, device parameters, volume, pan and sends of a MIDI clip, looping with the clip or
 unlinked on a length of their own. MIDI slots take a **groove** from the pool. **Capture MIDI**
