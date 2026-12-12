@@ -161,3 +161,20 @@ test('Capture MIDI\'s memory stays cheap once it is full', () => {
   m.message([0x90, 60, 100]);
   assert.equal(m.history.length, 1);
 });
+
+test('a note\'s pressure is offered first (a grid controller\'s pad), else it presses the held note', () => {
+  const sent = [];
+  const engine = { noteOn: (l, p, v) => sent.push(['on', l, p]), noteOff() {}, control: (l, k, n, v) => sent.push(['control', l, k, n, v]) };
+  const offered = [];
+  let take = true;
+  const m = createMidiInput({ engine, targets: () => [1], now: () => 0, onMessage: (x) => { offered.push(x); return x.type === 'pressure' && take; } });
+  m.message([0x90, 60, 100], 'Keys');
+  m.message([0xa0, 60, 64], 'Push');
+  assert.deepEqual(offered.at(-1), { type: 'pressure', channel: 0, number: 60, value: 64 / 127, device: 'Push' });
+  assert.ok(!sent.some((s) => s[0] === 'control'), 'taken: not played');
+  take = false;
+  m.message([0xa0, 60, 32], 'Keys');
+  assert.deepEqual(sent.at(-1), ['control', 1, 5, 60, 32 / 127], 'not taken: the held note\'s pressure');
+  m.expression('pressure', 60, 0.25);
+  assert.deepEqual(sent.at(-1), ['control', 1, 5, 60, 0.25], 'and from the app (a pad\'s note)');
+});

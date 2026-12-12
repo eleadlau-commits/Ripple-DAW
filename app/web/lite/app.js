@@ -17,7 +17,7 @@ import { createDevices } from './devices.js';
 import { syncPatchFolder } from './pd-card.js'; // also gives the patch devices their cards
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
-import { createMidiInput, notesFrom } from './midi-input.js';
+import { createMidiInput, notesFrom, EXPR_CODE } from './midi-input.js';
 import { exprInBeats } from './mpe.js';
 import { detectTempo, barsOf, passesOf, takeNotes, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
@@ -46,7 +46,7 @@ import { createFirstRun } from './firstrun.js';
 import { TEMPLATES, templateOf, buildTemplate } from './templates/index.js';
 import { createEmptyStates } from './empty.js';
 import * as A from '../../../core/arrange.js';
-import { Autosave, idbStore, memoryStore, holdSession, when, projectFolder } from './autosave.js';
+import { Autosave, idbStore, memoryStore, holdSession, when, projectFolder, recoveryPlan } from './autosave.js';
 import { pack } from '../../../core/bundle.js';
 import * as handoff from './handoff.js';
 import * as L from '../../../core/lite.js';
@@ -545,6 +545,11 @@ const padNotes = {
     padHeld.set(p, ui.lane);
     engine.noteOn(ui.lane, p, v / 127);
   },
+  // A pad's pressure (Push's polyphonic aftertouch) on the note it holds.
+  pressure(p, v) {
+    if (padHeld.has(p)) engine.control?.(padHeld.get(p), EXPR_CODE.pressure, p, v);
+    else midi.expression('pressure', p, v);
+  },
   off(p) {
     if (padHeld.has(p)) { engine.noteOff(padHeld.get(p), p); padHeld.delete(p); } else midi.noteOff(p);
   },
@@ -622,7 +627,7 @@ async function freeze(lane = ui.lane) {
   const inside = L.frozenGroupAbove(ui.tracks, lane);
   if (inside != null) return toast(`${t.name} is inside ${ui.tracks[inside].name}, which is frozen`);
   if (t.frozen) return unfreeze(lane);
-  const block = L.groupFreezeBlock(song.world, song.roomId, lane);
+  const block = L.freezeRefusal(t, ui.tracks, { desktop: !!engine.native }) || L.groupFreezeBlock(song.world, song.roomId, lane);
   if (block) return toast(block);
   if (freezing != null) return toast('Still freezing another track');
   freezing = lane;
@@ -634,7 +639,7 @@ async function freeze(lane = ui.lane) {
     const how = sending ? `its bus; ${sending === 1 ? 'a track plays into its sends' : `${sending} tracks play into their sends`}, the rest rest` : 'its bus; its tracks rest';
     toast(f ? `Froze ${t.name}${t.group ? ` (${how})` : ''}` : `${t.name} has no clips to freeze`);
   } catch (err) {
-    toast(`Freeze failed: ${err.message}`);
+    toast(err.message === 'cancelled' ? 'Freeze cancelled' : `Freeze failed: ${err.message}`);
   } finally {
     freezing = null;
   }
@@ -659,7 +664,7 @@ song.onFrozenEdit = (lane) => {
 async function flatten(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
-  const block = !t.frozen && L.groupFreezeBlock(song.world, song.roomId, lane);
+  const block = !t.frozen && (L.freezeRefusal(t, ui.tracks, { desktop: !!engine.native }) || L.groupFreezeBlock(song.world, song.roomId, lane));
   if (block) return toast(block);
   if (freezing != null) return toast('Still freezing another track');
   freezing = lane;
@@ -668,7 +673,7 @@ async function flatten(lane = ui.lane) {
     const made = await flattenTrack(song, lane);
     toast(made ? `Flattened ${t.name}: it plays its recording as a clip${t.group ? '; its tracks are gone (undo brings them back)' : ''}` : `${t.name} has nothing to flatten`);
   } catch (err) {
-    toast(`Flatten failed: ${err.message}`);
+    toast(err.message === 'cancelled' ? 'Flatten cancelled' : `Flatten failed: ${err.message}`);
   } finally {
     freezing = null;
   }
@@ -2861,23 +2866,61 @@ song.onChange(() => autosave.changed());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') autosave.flush(); });
 window.addEventListener('pagehide', () => autosave.flush());
 
-// Offers what a crashed (or closed) page kept: the newest first, one at a time.
+// What a crashed, killed or closed page kept, the newest first, one at a time. Opened empty,
+// the page brings it back at once with a "Recovered" note (Discard goes back to an empty
+// song); opened with a song of its own (?demo, Flowstate's), it offers it instead.
+const startQuery = new URLSearchParams(location.search);
+let recoveryAsked = false;
 async function offerRecovery() {
   const [r] = await autosave.pending().catch(() => []);
   const box = $('recover');
-  if (!r) { box.hidden = true; return; }
-  $('recover-text').textContent = `Recover unsaved changes to “${r.title}” from ${when(r.savedAt)}?`;
-  box.hidden = false;
-  $('recover-go').onclick = async () => {
-    if (song.dirty && !confirm('Recovering replaces the open song, which has unsaved changes. Recover anyway?')) return;
-    box.hidden = true;
+  const first = !recoveryAsked;
+  recoveryAsked = true;
+  const plan = recoveryPlan({
+    pending: r ? [r] : [],
+    opening: startQuery.has('demo') || startQuery.get('from') === 'flowstate',
+    untouched: first && !song.dirty && !song.undos.length && !song.clips().length,
+  });
+  if (plan === 'none') { box.hidden = true; return; }
+  // Opens the record's song as this page's: unsaved, kept by this page before the old copy goes.
+  const recover = async () => {
     const b = await autosave.load(r);
     await openText(pack({ room: b.room, items: b.items, links: b.links, comments: b.comments }, b.files), `recovered from ${when(r.savedAt)}`);
-    // Still not in a file: unsaved, and kept by this page from now on before the old copy goes.
+    if (!song.roomId || song.room?.id !== b.room?.id) return false;
     song.dirty = true;
     song.emit();
     await autosave.flush();
     await autosave.discard(r);
+    return true;
+  };
+  if (plan === 'restore') {
+    box.hidden = true;
+    if (!(await recover())) return offerRecovery();
+    box.classList.add('recovered');
+    $('recover-text').textContent = `Recovered “${song.room.title}” from ${when(r.savedAt)}. It isn't saved yet.`;
+    $('recover-go').textContent = 'OK';
+    $('recover-discard').textContent = 'Discard';
+    box.hidden = false;
+    $('recover-go').onclick = () => { box.hidden = true; box.classList.remove('recovered'); offerRecovery(); };
+    $('recover-discard').onclick = async () => {
+      if (!confirm(`Discard the recovered “${song.room.title}”? It can't be recovered after this.`)) return;
+      box.hidden = true;
+      box.classList.remove('recovered');
+      await autosave.saved();
+      song.newSong();
+      view.fit(0);
+      offerRecovery();
+    };
+    return;
+  }
+  $('recover-text').textContent = `Recover unsaved changes to “${r.title}” from ${when(r.savedAt)}?`;
+  $('recover-go').textContent = 'Recover';
+  $('recover-discard').textContent = 'Discard';
+  box.hidden = false;
+  $('recover-go').onclick = async () => {
+    if (song.dirty && !confirm('Recovering replaces the open song, which has unsaved changes. Recover anyway?')) return;
+    box.hidden = true;
+    await recover();
     offerRecovery();
   };
   $('recover-discard').onclick = async () => {

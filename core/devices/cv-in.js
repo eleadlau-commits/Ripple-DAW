@@ -34,7 +34,7 @@ function card(kit) {
       knob('Smooth', 'smooth', { min: 0, max: 2000, step: 0.03, reset: 0, show: ms, log: true }),
       knob('Range', 'range', { min: 0.1, max: 10, step: 0.01, reset: 5, show: volts }),
       kit.buttons(flag('Bipolar', 'bipolar', '±Range across the mappings, 0 V in the middle')),
-      reading(kit, boardSlot(x.id), (w) => `${volts(w[0])} · ${Math.round(cvInValue(x, w[0]) * 100)}%`));
+      reading(kit, boardSlot(x), (w) => `${volts(w[0])} · ${Math.round(cvInValue(x, w[0]) * 100)}%`));
     lay(kit, d, main, desktopNote(kit, 'It hears a DC-coupled interface’s input in the desktop app; here it holds its offset.'), kit.mapList(x, commit, t, 'CV In'));
     return d;
   };
@@ -47,7 +47,7 @@ export default registerDevice({
     // CvInSettings::from_floats order; the board slot last.
     layout: ['on', 'input', 'gain', 'offset', 'smooth', 'bipolar', 'range'],
     params: [kp('gain', 'CV In gain', -2, 2), kp('offset', 'CV In offset', -10, 10, 'V'), kp('smooth', 'CV In smooth', 0, 2000, 'ms'), kp('range', 'CV In range', 0.1, 10, 'V')],
-    floats: (d, _ctx, v) => [...v, boardSlot(d.id)],
+    floats: (d, _ctx, v) => [...v, boardSlot(d)],
   },
   card,
   check: { card: 'cv-in' },

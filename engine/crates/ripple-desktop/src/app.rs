@@ -1,12 +1,13 @@
 use ripple_native::export::{
-    list_project, project_path, render_export_stems, write_export, write_project, OfflineBuild,
-    Rendered,
+    list_project, project_path, render_export_stems, render_realtime, write_export, write_project,
+    OfflineBuild, Rendered,
 };
 use ripple_native::{audio, config, files as places, midi, sync, Backend, Msg};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tao::dpi::PhysicalSize;
@@ -189,8 +190,9 @@ enum UserEvent {
     MidiOff(Vec<String>),
     /// The page asked to add a folder to the browser's Places (the folder picker).
     AddPlace,
-    /// An export finished rendering: its frames (left then right) wait at GET /render.
-    Rendered(usize),
+    /// An export finished rendering: its frames (left then right) wait at GET /render; or why
+    /// it didn't (a real-time render cancelled, or without an interface).
+    Rendered(Result<usize, String>),
     /// An export's song is being built: the next few of its messages (plug-ins load here).
     OfflineStep,
 }
@@ -502,12 +504,17 @@ pub fn run() -> Result<(), String> {
     // keeps running while its plug-ins load), then the offline song (its plug-ins' control
     // halves stay on this thread until the render is done), and the render waiting for the
     // page's master passes and GET /render (see ripple_native::export).
-    type Build = std::rc::Rc<std::cell::RefCell<Option<(OfflineBuild, u64)>>>;
+    // (the song, its frames, whether it renders in real time through the interface)
+    type Build = std::rc::Rc<std::cell::RefCell<Option<(OfflineBuild, u64, bool)>>>;
     let building: Build = Default::default();
     let building_ipc = building.clone();
     let offline: std::rc::Rc<std::cell::RefCell<Option<Backend>>> = Default::default();
     let offline_ipc = offline.clone();
     let rendered: Arc<Mutex<Option<Rendered>>> = Default::default();
+    // Cancel for a real-time render (the page's "rendercancel").
+    let render_cancel: Arc<AtomicBool> = Default::default();
+    let cancel_ipc = render_cancel.clone();
+    let cancel_loop = render_cancel.clone();
     // An export's stems, rendered with it in one pass, each fetched once (GET /stem?i=k).
     let stems: Arc<Mutex<Vec<Option<Rendered>>>> = Default::default();
     let stems_proto = stems.clone();
@@ -724,6 +731,10 @@ pub fn run() -> Result<(), String> {
                     }
                     _ => {}
                 }
+                if v["type"] == "rendercancel" {
+                    cancel_ipc.store(true, Ordering::Relaxed);
+                    return;
+                }
                 if v["type"] == "render" {
                     // An export through this engine (with the plug-ins): built here, rendered
                     // on its own thread, then fetched from /render.
@@ -737,6 +748,9 @@ pub fn run() -> Result<(), String> {
                         })
                         .unwrap_or_default();
                     let start = v["start"].as_u64().unwrap_or(0);
+                    // A song with a device that hears the interface (External, CV In) plays
+                    // through it in real time (ripple_native::export::render_realtime).
+                    let realtime = v["realtime"].as_bool().unwrap_or(false);
                     let stem_lanes: Vec<usize> = v["stems"]
                         .as_array()
                         .map(|l| l.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect())
@@ -754,8 +768,10 @@ pub fn run() -> Result<(), String> {
                     let parts = b_ipc.lock().unwrap().offline_parts();
                     *rendered_ipc.lock().unwrap() = None;
                     stems_ipc.lock().unwrap().clear();
-                    *building_ipc.borrow_mut() =
-                        Some((OfflineBuild::new(parts, messages, start).with_stems(stem_lanes), frames));
+                    let build = OfflineBuild::new(parts, messages, start).with_stems(stem_lanes);
+                    let build = if realtime { build.realtime() } else { build };
+                    cancel_ipc.store(false, Ordering::Relaxed);
+                    *building_ipc.borrow_mut() = Some((build, frames, realtime));
                     let _ = reply.send_event(UserEvent::OfflineStep);
                     return;
                 }
@@ -1009,31 +1025,47 @@ pub fn run() -> Result<(), String> {
                 // A few milliseconds of the export's song a turn; status and the page's other
                 // messages go on in between.
                 let done = match building.borrow_mut().as_mut() {
-                    Some((b, _)) => b.step(Duration::from_millis(8)),
+                    Some((b, ..)) => b.step(Duration::from_millis(8)),
                     None => return,
                 };
                 if !done {
                     let _ = steps.send_event(UserEvent::OfflineStep);
                     return;
                 }
-                let Some((build, frames)) = building.borrow_mut().take() else {
+                let Some((build, frames, realtime)) = building.borrow_mut().take() else {
                     return;
                 };
                 let (song, mut engine) = build.finish();
                 *offline.borrow_mut() = Some(song);
-                let (proxy, out, stem_out) =
-                    (steps.clone(), rendered_loop.clone(), stems_loop.clone());
+                let (proxy, out, stem_out, cancel) = (
+                    steps.clone(),
+                    rendered_loop.clone(),
+                    stems_loop.clone(),
+                    cancel_loop.clone(),
+                );
                 std::thread::spawn(move || {
-                    let (r, s) = render_export_stems(&mut engine, frames, |p| {
+                    let progress = |p: f32| {
                         let _ = proxy.send_event(UserEvent::Reply(
                             json!({ "type": "renderprogress", "p": p }),
                         ));
+                    };
+                    let done = if realtime {
+                        // Played by the audio callback, beside the live song; the engine is
+                        // freed on this thread before the event below.
+                        render_realtime(engine, frames, progress, &cancel)
+                            .map_err(|e| e.message().to_string())
+                    } else {
+                        let r = render_export_stems(&mut engine, frames, progress);
+                        drop(engine); // its plug-ins' audio halves, before their control halves
+                        Ok(r)
+                    };
+                    let done = done.map(|(r, s)| {
+                        let n = r.frames();
+                        *out.lock().unwrap() = Some(r);
+                        *stem_out.lock().unwrap() = s.into_iter().map(Some).collect();
+                        n
                     });
-                    let n = r.frames();
-                    *out.lock().unwrap() = Some(r);
-                    *stem_out.lock().unwrap() = s.into_iter().map(Some).collect();
-                    drop(engine); // its plug-ins' audio halves, before their control halves
-                    let _ = proxy.send_event(UserEvent::Rendered(n));
+                    let _ = proxy.send_event(UserEvent::Rendered(done));
                 });
             }
             Event::UserEvent(UserEvent::AddPlace) => {
@@ -1047,9 +1079,12 @@ pub fn run() -> Result<(), String> {
                 let _ =
                     webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
             }
-            Event::UserEvent(UserEvent::Rendered(frames)) => {
+            Event::UserEvent(UserEvent::Rendered(done)) => {
                 offline.borrow_mut().take(); // the export's plug-ins, now their audio is gone
-                let v = json!({ "type": "render", "frames": frames });
+                let v = match done {
+                    Ok(frames) => json!({ "type": "render", "frames": frames }),
+                    Err(e) => json!({ "type": "render", "error": e }),
+                };
                 let _ =
                     webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
             }

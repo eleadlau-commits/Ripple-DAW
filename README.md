@@ -43,7 +43,12 @@ MIDI (an output and a channel) and hears it back. Each card's **Ping** measures 
 (the effect by a cross-correlated burst, the instrument by timing a note's attack) and saves it
 as the device's latency, so delay compensation lines the hardware up with every other track.
 Meters show what goes out and comes back. In the browser the effect passes its sound through
-and the instrument is silent. See `docs/devices.md` (the interface's own channels).
+and the instrument is silent. **Export, Freeze and Flatten** of a song (or track) with outboard
+gear (an External device, or CV In, CV Clock In or CV Utility reading an input) play it through
+the interface **in real time**, as Live does: a second engine runs in step with the live one in
+the audio callback, so the hardware is recorded at its measured latency; a bar shows the time
+left and Cancel stops it. The browser refuses such a render ("This track plays hardware: render
+it in the desktop app"). See `docs/devices.md` (the interface's own channels).
 
 **Ripple's devices as plug-ins.** Ripple Spectral (Spectral Resonator into Spectral Time) is
 also a VST3 and a CLAP plug-in for other hosts, built from the engine's own devices by one
@@ -308,9 +313,11 @@ its takes.
 
 **Autosave:** while the song has unsaved changes it is kept in the app's own storage
 (IndexedDB) about 30 s after each change and whenever the window is hidden. If Workspace
-crashes or is closed without saving, the next start offers **Recover unsaved changes** with
-the time they were kept. Nothing is replaced without asking, and saving the song (Ctrl+S)
-clears the kept copy.
+crashes, is killed or is closed without saving, the next start that opens empty brings the song
+back by itself with a **Recovered** note (OK keeps it, still unsaved; Discard goes back to an
+empty song); a start that opens another song (the demo, Flowstate's) offers **Recover unsaved
+changes** instead. Nothing is replaced without asking, and saving the song (Ctrl+S) clears the
+kept copy. A damaged song file is refused with a message and the open song stays as it was.
 
 **Session View:** Tab (or **Session** in the header) opens Ableton's clip-launch grid above the
 arrangement: a column per track, a row per scene, scene launch buttons on the right. Drag a clip
@@ -691,6 +698,14 @@ cd ..
 scripts/build-web.sh && node app/web/worklet.test.mjs
 node --test core/tests/*.test.js app/web/lite/*.test.mjs
 node scripts/check-lite.cjs                  # headless browser check; serve the repo root on :8765 first
+SOAK_MINUTES=30 node scripts/check-soak.cjs  # the soak (nightly in CI: .github/workflows/soak.yml)
 ```
+
+The robustness sweeps (M24) are seeded and bounded on every PR, and run longer on request:
+`FUZZ_RUNS=5000 node --test core/tests/fuzz.test.js` (damaged songs open or are refused cleanly),
+`PROPS_RUNS=200 node --test app/web/lite/props.test.mjs` (random edits undo and redo to the same
+song, and the engine holds what a fresh open does), `AHEAD_RANDOM_SEEDS=20 cargo test --release
+-p ripple-engine --test ahead_random` (tracks ahead and the worker threads under random arm and
+disarm, bit for bit).
 
 See `CLAUDE.md` for the standard setup and the rules.
