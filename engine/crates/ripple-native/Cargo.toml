@@ -29,3 +29,5 @@ libloading = "0.8"
 # MIDI keyboards straight into the engine (WinMM), not through the page.
 [target.'cfg(windows)'.dependencies]
 midir = "0.11"
+# Push 2's display over USB (push_display.rs): WinUSB and SetupAPI (MIT or Apache-2.0).
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Usb", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_IO", "Win32_Security"] }
