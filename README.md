@@ -36,6 +36,11 @@ used at once; exports and Freeze play the edits too. Session clips and the track
 through the plug-in unedited. ARA plug-ins always run in the app's own process (not in a
 sandbox). `crates/ripple-testara` is the small ARA plug-in the tests host on Linux and Windows.
 
+**Ripple's devices as plug-ins.** Ripple Spectral (Spectral Resonator into Spectral Time) is
+also a VST3 and a CLAP plug-in for other hosts, built from the engine's own devices by one
+wrapper (`engine/crates/ripple-plugin`) that can export any device; `ripple-plugins-windows.zip`
+in the latest release, or `scripts/bundle-plugins.sh`. See `docs/plugin.md`.
+
 The desktop app spreads the mix over every core but one: tracks that don't hear each other render
 side by side on a pool of audio workers (made at start; they wait without locks), then are summed
 in the same order as on one core, so the mix is bit-for-bit the same (`tests/multicore.rs`). While
