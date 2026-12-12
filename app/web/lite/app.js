@@ -14,6 +14,7 @@ import { knob, setKnobHook, dbText, panText } from './knob.js';
 import { createAutoRec } from './autorec.js';
 import { createAutoCapture, writePasses, CAPTURE_BARS } from './autocap.js';
 import { createDevices } from './devices.js';
+import { syncPatchFolder } from './pd-card.js'; // also gives the patch devices their cards
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom } from './midi-input.js';
@@ -2204,6 +2205,7 @@ async function openText(text, name = '') {
 async function saveFile() {
   await song.keepPluginStates();
   await song.keepAraArchives();
+  await syncPatchFolder(song).catch((e) => console.warn('patches:', e)); // the song's Patches folder
   const { name, text } = song.save();
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));

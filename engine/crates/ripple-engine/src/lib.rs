@@ -1290,6 +1290,15 @@ pub enum Command {
         index: u8,
         unit: Box<dyn instrument::Instrument>,
     },
+    /// Buffers for a track's (a rack chain's) registered instrument `code` that follow its
+    /// settings (a Patch Instrument's loaded patch: [`chain::instrument_memory`]), made on the
+    /// control side. Sent by the [`Controller`] on its own ahead of the [`Command::SetSynth3`]
+    /// that needs them; what it held goes back.
+    SetInstrumentMemory {
+        track: usize,
+        code: u8,
+        memory: Box<dyn std::any::Any + Send>,
+    },
     SetRackLayout {
         track: usize,
         slot: usize,
@@ -1856,6 +1865,9 @@ pub struct Controller {
     /// The registered instruments made for each lane's built-in instrument, by lane and place
     /// ([`Command::SetUnitInstrument`]).
     units_made: std::collections::HashSet<(usize, u8)>,
+    /// What each lane's registered instruments' buffers were made for
+    /// ([`Command::SetInstrumentMemory`]), by lane and instrument code.
+    unit_renewals: std::collections::HashMap<(usize, u8), u64>,
     /// Voices per instrument, for the chains' instruments.
     voices: usize,
     /// The most delay compensation a track can add ([`Config::max_latency`]): its rings' room.
@@ -1938,6 +1950,34 @@ impl Controller {
                     .commands
                     .push(Command::SetUnitInstrument { track, index, unit });
                 self.units_made.insert((track, index));
+                self.unit_renewals.retain(|&(lane, _), _| lane != track);
+            }
+        }
+        // A registered instrument's settings that need new buffers (a Patch Instrument's
+        // patch): made here, and sent ahead of the settings.
+        if let Command::SetSynth3 {
+            track,
+            kind,
+            floats,
+        } = &command
+        {
+            let (track, kind) = (*track, *kind);
+            let made = instrument::instrument_index(kind)
+                .is_some_and(|i| self.units_made.contains(&(track, i)));
+            let renew = chain::instrument_memory_key(kind, &floats[..])
+                .filter(|k| made && self.unit_renewals.get(&(track, kind)) != Some(k));
+            if let Some(key) = renew {
+                if self.commands.slots() < 2 {
+                    return Err(QueueFull(command));
+                }
+                if let Some(memory) = chain::instrument_memory(kind, &floats[..]) {
+                    let _ = self.commands.push(Command::SetInstrumentMemory {
+                        track,
+                        code: kind,
+                        memory,
+                    });
+                }
+                self.unit_renewals.insert((track, kind), key);
             }
         }
         let command = match command {
@@ -1948,6 +1988,7 @@ impl Controller {
                     None => {
                         self.chain_made.remove(&track);
                         self.units_made.retain(|&(lane, _)| lane != track);
+                        self.unit_renewals.retain(|&(lane, _), _| lane != track);
                         Command::SetChainInstrument { track, inst: None }
                     }
                     Some(s) => {
@@ -2189,6 +2230,7 @@ impl Controller {
             | C::SetChainLayout { track, .. }
             | C::SetChainInstrument { track, .. }
             | C::SetUnitInstrument { track, .. }
+            | C::SetInstrumentMemory { track, .. }
             | C::SetDeviceMemory { track, .. }
             | C::SetAutomation { track, .. }
             | C::SetSidechainSource { track, .. }
@@ -3248,6 +3290,7 @@ pub fn new(config: Config) -> (Engine, Controller) {
             renewals: std::collections::HashMap::new(),
             chain_made: std::collections::HashSet::new(),
             units_made: std::collections::HashSet::new(),
+            unit_renewals: std::collections::HashMap::new(),
             voices: config.voices,
             max_latency: config.max_latency,
             finished: Vec::new(),
@@ -4711,6 +4754,24 @@ impl Engine {
                     };
                     if let Some(old) = old {
                         self.discard(Garbage::Any(old));
+                    }
+                }
+                Command::SetInstrumentMemory {
+                    track,
+                    code,
+                    memory,
+                } => {
+                    let back = match self.builtin_mut(track) {
+                        Some(b) => b.give_unit(code, memory),
+                        None => Err(memory),
+                    };
+                    match back {
+                        Ok(Some(old)) => self.discard(Garbage::Any(old)),
+                        Ok(None) => {}
+                        Err(given) => {
+                            self.refuse();
+                            self.discard(Garbage::Any(given));
+                        }
                     }
                 }
                 Command::SetUnitInstrument { track, index, unit } => {

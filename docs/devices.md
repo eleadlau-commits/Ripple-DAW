@@ -101,8 +101,8 @@ Then one line in `src/kinds.rs`:
   kind, with `maps` in its settings and `kit.mapList` on its card): `kinds/midi_shaper.rs` and
   `core/devices/midi-shaper.js` are the example. The page shows a MIDI module's card among the
   MIDI effects (`midifx-ui.js`).
-- **Codes.** Taken: 1..38, 64..67, 78..94, 96..108, 120, 121. Free: 95 for audio effects and
-  modulators, 39..47 for MIDI effects, 109 on for anything. A collision fails
+- **Codes.** Taken: 1..39, 64..67, 78..109, 120, 121. Free: 40..47 for MIDI effects, 110 on for
+  anything. A collision fails
   `kinds::tests::codes_and_names_are_unique` (and the page's `registry.test.js`) as soon as two
   branches meet: take the next free one.
 
@@ -136,7 +136,8 @@ it plays and `make` may allocate freely. The page picks it with `rl_instrument_k
 `Msg::Instrument { kind: "mySynth" }`) and sends its settings with `rl_synth3(track, code)`
 (desktop: `Msg::Synth3`). `analog.rs` and `electric.rs` are the examples. Instrument codes
 taken: 0..7 (the built-in kinds and `analog.rs`, `electric.rs`), 8 (`kinds/tension.rs`),
-10 (`kinds/granulator.rs`), 12 (`kinds/drum_synth.rs`), 13 (`kinds/modal.rs`). Free: 9, 11, 14 and up.
+10 (`kinds/granulator.rs`), 12 (`kinds/drum_synth.rs`), 13 (`kinds/modal.rs`), 15
+(`kinds/pd_instrument.rs`). Free: 9, 11, 14, 16 and up.
 
 **Its parameters** (what automation, rack macros, clip envelopes and knob surfaces move): put
 `KindInfo::instrument_params(code, "mySynthParams", MY_CODE, MY_SYNTH_FLOATS)` in `KINDS` (at
@@ -148,7 +149,13 @@ page sends (`Builtin::set_params`). A `.bench(what, floats)` on it gives the ins
 `kinds/drum_synth.rs` and `kinds/modal.rs` (the Mallet) are the examples, and an instrument
 should always have one (`kinds::tests::every_registered_instrument_has_parameters`). Parameter
 holders taken: 96..101 (`instparams.rs`), 102 Analog, 103 Electric, 104 Granulator, 105 Tension,
-106 Looplet, 107 Collision, 108 Meld, 120 Drum Synth, 121 Mallet.
+106 Looplet, 107 Collision, 108 Meld, 109 Patch Instrument, 120 Drum Synth, 121 Mallet.
+
+An instrument whose settings hold something the control side must prepare (a patch to load)
+puts a `.instrument_memory(Memory { .. })` on its holder: the `Controller` makes it off the
+audio thread whenever its key changes and hands it over with `Command::SetInstrumentMemory`
+(`Instrument::give`); what it lets go of comes back to be freed. `kinds/pd_instrument.rs` is the
+example.
 
 ## 2. The page: `core/devices/<name>.js`
 
@@ -249,6 +256,42 @@ realtime-safety test of its own when its settings need particular values to reac
 
 Before handing over: run the bench on `main` and on your branch, interleaved (the machine is
 shared), and put the numbers in the PR.
+
+## Patches (Pure Data devices: `engine/crates/ripple-pd`, `kinds/pd_*.rs`, `core/devices/pd-*.js`)
+
+Three kinds run a Pure Data patch inside the engine, as Max for Live's devices do: **Patch
+Effect** (`pdEffect`, audio code 95), **Patch MIDI Effect** (`pdMidi`, MIDI code 39) and **Patch
+Instrument** (`pdInstrument`, instrument code 15, parameters' holder 109). `ripple-pd` builds
+libpd (vendored, BSD: `THIRD_PARTY.md`) as a multi-instance library; each device holds its own
+Pd instance.
+
+- **The patch.** Audio comes in through `[adc~ 1 2]` and goes out through `[dac~ 1 2]`; notes
+  and controllers through `[notein]`, `[ctlin]`, `[bendin]`, `[touchin]`, `[polytouchin]` and out
+  through `[noteout]`, `[ctlout]`, `[bendout]`, .... Each `[r param-NAME]` is a parameter (at
+  most 16, in the order they appear): `p1..p16` on the device, 0..1, automatable, mappable to
+  macros and modulatable as any device's. A comment `param NAME MIN MAX [DEFAULT [UNIT]]` gives
+  its range (the default 0..1); the receiver gets MIN + position × (MAX − MIN). Abstractions
+  and externals are not loaded (one folder per project, no outside references); Pd's own
+  objects and the `extra` ones (`bob~`, `bonk~`, `fiddle~`, `sigmund~`, ...) are there.
+- **Where it lives.** The song carries every patch's text (`patch: { name, text }`); in the
+  desktop app the project's `Patches/` folder mirrors them (on Save and Edit in Pd), and the
+  card's **Edit in Pd** opens the file in whatever opens `.pd` files. When the window comes back
+  to the front (or on **Reload**) edited patches are read back as one undo step, each parameter
+  keeping its position by name (`app/web/lite/pd-card.js`).
+- **The engine.** The page names a patch by its FNV-1a hash in four 16-bit numbers
+  (`patch0..patch3`); the desktop sends each patch's text first (`Msg::Pdpatch`). Loading and
+  parsing happen on the control side (`chain::Memory`, `Command::SetInstrumentMemory`); the audio
+  thread only runs 64-frame Pd ticks and passes parameters and MIDI through preallocated buffers.
+  The effect is 64 frames late (reported as its latency); Pd's timing inside a patch is
+  64-frame grained. Making a Pd instance renumbers the others, so instances are pooled and never
+  freed, and a tick while the pool grows plays silence.
+- **The browser** has no Pd (desktop only): an effect passes audio through, a MIDI effect
+  passes notes through, an instrument is silent, and the card says so.
+- **Tests.** `ripple-pd`'s own (`src/tests.rs`: loading, parameters, MIDI, the factory patches
+  in `core/devices/pd-patch.js`, threads), `tests/patches.rs` (a gain automated to 0 is
+  silent; the instrument and MIDI effect play), `realtime_safety.rs` `patches_never_allocate`
+  (Pd's allocator counted too), bench rows for 16 patch instances, and
+  `app/web/lite/pd-card.test.mjs` (the folder and file round trip).
 
 ## Not yet
 

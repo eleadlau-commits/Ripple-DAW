@@ -44,6 +44,15 @@ pub trait Instrument: Send {
     fn set_sample(&mut self, sample: Option<Arc<crate::Sample>>) -> Option<Arc<crate::Sample>> {
         sample
     }
+    /// Takes buffers made for it on the control side that follow its settings (a Patch
+    /// Instrument's loaded patch: [`crate::Command::SetInstrumentMemory`]), giving back the ones
+    /// they replace; buffers that aren't its kind's come straight back.
+    fn give(
+        &mut self,
+        memory: Box<dyn std::any::Any + Send>,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(memory)
+    }
 }
 
 /// One registered instrument: its code (the page's `rl_instrument_kind` and `rl_synth3` kind,
@@ -357,6 +366,20 @@ impl Builtin {
         }
     }
 
+    /// Gives registered instrument `code` its buffers ([`Instrument::give`]): what it held, or
+    /// the buffers back when it isn't made here.
+    #[allow(clippy::type_complexity)]
+    pub fn give_unit(
+        &mut self,
+        code: u8,
+        memory: Box<dyn std::any::Any + Send>,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>, Box<dyn std::any::Any + Send>> {
+        match instrument_index(code).and_then(|i| self.units.get_mut(i as usize)?.as_deref_mut()) {
+            Some(u) => Ok(u.give(memory)),
+            None => Err(memory),
+        }
+    }
+
     /// Whether registered instrument `i` ([`instruments`]) has been made here.
     pub fn has_unit(&self, i: u8) -> bool {
         self.units.get(i as usize).is_some_and(Option::is_some)
@@ -597,10 +620,11 @@ mod tests {
             late.set_kind(Kind::Unit(i));
             let heard = played(&mut early);
             assert!(heard == played(&mut late), "{info:?}");
-            // Every one sounds but the Granulator and Looplet, which have no sample here.
+            // Every one sounds but the Granulator and Looplet, which have no sample here, and
+            // the Patch Instrument, which has no patch.
             let loud = heard.iter().any(|&x| f32::from_bits(x).abs() > 1e-6);
             assert!(
-                loud || info.name == "granulator" || info.name == "looplet",
+                loud || ["granulator", "looplet", "pdInstrument"].contains(&info.name),
                 "{info:?} was silent"
             );
             // One never given settings starts as made.
