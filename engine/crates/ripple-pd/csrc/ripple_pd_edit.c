@@ -13,6 +13,7 @@
 #include "m_pd.h"
 #include "m_imp.h"
 #include "g_canvas.h"
+#include "z_libpd.h"
 #include "ripple_pd.h"
 
 struct rpd_instance
