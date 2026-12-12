@@ -14,6 +14,22 @@ import { changedRegion, splice } from './warp.js';
 import * as A from '../../../core/arrange.js';
 import { araLanes, araTracks } from './ara.js';
 import { pdJobOf } from './pd-web.js';
+import { tidyBundle } from '../../../core/tidy.js';
+
+// A new track as the engine plays it (Song.goneLanes), made once.
+let plainTrack = null;
+
+// Reads what a page draws and the engine is sent of a song (throws where it can't).
+function readable(world, roomId) {
+  const room = M.roomOf(world, roomId);
+  const tempo = L.tempoOf(room);
+  L.tracksOf(world, roomId);
+  L.returnsOf(room);
+  L.clipsOf(world, roomId);
+  L.midiViewsOf(world, roomId, tempo, L.groovePoolOf(room));
+  L.sessionOf(room);
+  M.mediaOf(world, roomId);
+}
 
 // How often a throttled live change redraws the page (Song.live).
 const LIVE_EMIT_MS = 50;
@@ -270,6 +286,16 @@ export class Song {
       return { ...r, solo: false, automation, active };
     });
   }
+  // Plain tracks (as a new track is) for the lanes past the song's tracks that the last sync
+  // still sent a track to; from now on the engine holds as many as the song has.
+  goneLanes() {
+    const count = this.tracks().length;
+    const was = this.lanesSynced ?? 0;
+    this.lanesSynced = count;
+    if (was <= count) return [];
+    plainTrack ||= (() => { const w = M.emptyWorld(); const r = M.makeRoom(w, { title: '' }); return L.engineActive(L.frozenTrack(L.tracksOf(w, r.id)[0]), true); })();
+    return Array.from({ length: was - count }, (_, i) => ({ ...plainTrack, lane: count + i }));
+  }
   // The lanes frozen now, with their recordings.
   // (Read from the saved tracks, without normalising them all: a sync asks for it twice.)
   frozenLanes() { return this.roomId ? L.frozenLanesOf(this.world, this.roomId) : new Map(); }
@@ -342,11 +368,21 @@ export class Song {
   }
 
   // Opens a .ripple file (or an older .briktion) (Flowstate's room file). Throws an Error with a message for people.
+  // The song open before stays open when a file is refused. A file whose song can't be read
+  // (damaged past what mending fixes) is refused with a message; `cause` says what went wrong.
   async open(text) {
-    const b = unpack(text);
-    this.world = M.mend({ format: b.format === 'briktion/1' ? 1 : 2, rooms: [b.room], items: b.items, links: b.links, comments: b.comments });
-    this.roomId = this.world.rooms[0]?.id;
-    if (!this.roomId) throw new Error('This file has no song in it.');
+    const b = tidyBundle(unpack(text));
+    let world;
+    try {
+      world = M.mend({ format: b.format === 'briktion/1' ? 1 : 2, rooms: [b.room], items: b.items, links: b.links, comments: b.comments });
+      const roomId = world.rooms[0]?.id;
+      if (roomId) readable(world, roomId);
+    } catch (cause) {
+      throw new Error('This song file is damaged, so it can\'t be opened.', { cause });
+    }
+    if (!world.rooms[0]?.id) throw new Error('This file has no song in it.');
+    this.world = world;
+    this.roomId = world.rooms[0].id;
     this.files = b.files;
     this.reset();
     await this.sync();
@@ -398,6 +434,7 @@ export class Song {
     this.undos = [];
     this.redos = [];
     this.dirty = false;
+    this.lanesSynced = 0;
     this.engine.clear();
     this.engine.backToArrangement?.();
     this.emit();
@@ -653,7 +690,7 @@ export class Song {
   async dropRenders(used) {
     const making = new Set(this.inflight.values());
     for (const key of [...this.audio.keys()]) {
-      if (!key.includes('|') || used.has(key) || making.has(key) || !this.ready.has(key)) continue;
+      if (!String(key).includes('|') || used.has(key) || making.has(key) || !this.ready.has(key)) continue;
       const a = this.ready.get(key);
       this.audio.delete(key);
       this.ready.delete(key);
@@ -841,7 +878,10 @@ export class Song {
     }
     // Routes: those that changed are first cleared, then all set, so a change that swaps two
     // groups never looks like a loop to the engine half way through.
-    const tracks = this.engineTracks();
+    // Lanes whose tracks were deleted since the last sync go back to a new track's settings (a
+    // deleted last track that was soloed, monitoring or routed would otherwise stay so in the
+    // engine: M24 W6, found by props.test.mjs).
+    const tracks = [...this.engineTracks(), ...this.goneLanes()];
     const midi = this.playedMidiClips(), tempoNow = this.tempo();
     const routeKeys = new Map(); // each track's, worked out once this sync
     const routeKey = (t) => { let k = routeKeys.get(t); if (k == null) routeKeys.set(t, (k = JSON.stringify([t.output, L.routeOf(t)]))); return k; };

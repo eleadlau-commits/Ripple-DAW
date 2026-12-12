@@ -3067,6 +3067,33 @@ const shot = process.argv[3];
         await m.waitForFunction(() => /Note On/.test(document.querySelector('#devices [data-midi-monitor]')?.textContent || ''), null, { timeout: 5000 });
         await m.evaluate(() => ripple.midi.noteOff(60));
         assert.ok(/C3/.test(await m.textContent('#devices [data-midi-monitor]')), 'the note is named');
+        // M24: a second track's MIDI Monitor (not armed, nothing played) lists only its own
+        // notes: none. Each device has a song-unique uid, and its own board slot.
+        {
+          const other = await m.evaluate(async () => {
+            const L = await import('/core/lite.js');
+            let t = ripple.song.tracks().find((x) => x.instrument && !x.group && x.lane !== 5 && !ripple.ui.armed.has(x.lane));
+            if (!t) {
+              const lane = ripple.song.tracks().find((x) => !x.group && x.lane !== 5 && !ripple.ui.armed.has(x.lane)).lane;
+              await ripple.song.change('Instrument', (w, r) => L.setTrack(w, r, lane, { instrument: L.synthOf(null) }));
+              t = ripple.song.tracks()[lane];
+            }
+            await ripple.song.change('MIDI Monitor', (w, r) => L.insertDevice(w, r, t.lane, 'midiMonitor'));
+            return t.lane;
+          });
+          const uids = await m.evaluate((lane) => [5, lane].map((l) => ripple.song.tracks()[l].devices.find((d) => d.kind === 'midiMonitor')), other);
+          assert.equal(uids[0].id, uids[1].id, 'the same id on both tracks');
+          assert.notEqual(uids[0].uid, uids[1].uid, 'but song-unique uids');
+          const slots = await m.evaluate(async (ds) => { const { boardSlot } = await import('/core/devices/cv-card.js'); return ds.map((d) => boardSlot(d)); }, uids);
+          assert.ok(slots[0] > 0 && slots[1] > 0 && slots[0] !== slots[1], `board slots ${slots}`);
+          await m.evaluate((lane) => { ripple.ui.master = false; ripple.ui.ret = null; ripple.ui.lane = lane; ripple.song.emit(); }, other);
+          await m.waitForFunction((lane) => ripple.ui.lane === lane && !!document.querySelector('#devices [data-midi-monitor]'), other, { timeout: 3000 });
+          await m.waitForTimeout(400);
+          const text = await m.textContent('#devices [data-midi-monitor]');
+          assert.ok(!/Note On/.test(text) && /Nothing yet/.test(text), `the other track's Monitor lists only its own notes: ${text}`);
+          await m.evaluate(() => { ripple.ui.lane = 5; ripple.song.emit(); });
+          await m.waitForFunction(() => /Note On/.test(document.querySelector('#devices [data-midi-monitor]')?.textContent || ''), null, { timeout: 3000 });
+        }
         if (!armed) { await m.evaluate(() => ripple.commands.run('arm')); await m.waitForFunction(() => !ripple.ui.armed.has(5)); }
         await m.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
         await m.waitForFunction(() => !ripple.song.tracks()[5].devices.some((d) => d.kind === 'midiMonitor'));
@@ -4120,6 +4147,28 @@ const shot = process.argv[3];
       assert.ok(await page.evaluate(() => !document.querySelector('.head.frozen')), 'no head shows frozen');
     }
 
+    // Hardware in renders (M23 bug 2): a track with an External Audio Effect can't be frozen
+    // or exported in the browser (its hardware isn't there): the refusal says so, the export
+    // dialog says it before Export, and nothing is frozen or rendered.
+    {
+      const lane = await page.evaluate(() => ripple.song.audioClips()[0].lane);
+      await page.evaluate((l) => ripple.song.change('Add device', (w, r) => ripple.L.insertDevice(w, r, l, 'externalFx')), lane);
+      await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('freeze'); }, lane);
+      await page.waitForFunction(() => /This track plays hardware: render it in the desktop app/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
+      await page.waitForTimeout(300);
+      assert.ok(await page.evaluate((l) => !ripple.song.tracks()[l].frozen, lane), 'not frozen');
+      await page.keyboard.press('Control+Shift+R');
+      await page.waitForSelector('#export-box:not([hidden]) .export-hw:not([hidden])', { timeout: 5000 });
+      assert.match(await page.evaluate(() => document.querySelector('.export-hw').textContent), /export it in the desktop app/);
+      const exported = await page.evaluate(() => ripple.lastExport);
+      await page.click('#export-go');
+      await page.waitForFunction(() => /This song plays hardware/.test(document.querySelector('#toast.show')?.textContent || ''), null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => ripple.lastExport), exported, 'nothing exported');
+      await page.click('#export-cancel');
+      await page.evaluate(() => ripple.song.undo());
+      await page.waitForFunction((l) => !ripple.L.flatDevices(ripple.song.tracks()[l].devices).some((d) => d.kind === 'externalFx'), lane);
+    }
+
     // Group freeze (M21): a group of one audio track freezes its bus; the track inside rests
     // (the engine skips it: its head is dimmed and its devices show the group's banner), and
     // Unfreeze brings it back. Then Deactivate: Ctrl+Alt+0 switches a track off (dimmed, ⏻ in
@@ -4516,8 +4565,15 @@ const shot = process.argv[3];
       if (mainPlayed) await page.evaluate(() => ripple.commands.run('play'));
     }
 
+    // Help (M24): the manual, the device reference and the shortcuts, in a page of its own.
+    await require('./check-lite-help.cjs')(browser, url, errors);
+
     // The controller surface (M23): a stand-in Push 2, in a page of its own.
     await require('./check-lite-surface.cjs')(browser, url, errors);
+
+    // The first run (M24): the flow, a template that plays, the tour skipped for good, empty
+    // states and the "+" menu's desktop-only devices, on a fresh profile of its own.
+    await require('./check-firstrun.cjs')(browser, url, errors);
 
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
     // and a page opened after this one is gone (crashed) offers it back.
@@ -4540,6 +4596,35 @@ const shot = process.argv[3];
     assert.ok(await again.evaluate(() => ripple.song.dirty), 'still unsaved');
     assert.ok(await again.evaluate(() => ripple.song.room.finished?.media && !!ripple.song.files[ripple.song.room.finished.media]), 'and its files');
     assert.ok(await again.evaluate(() => document.getElementById('recover').hidden), 'nothing more to recover');
+
+    // Crash recovery (M24): the app is killed with unsaved changes; opened again empty, it
+    // brings the song back by itself, with a "Recovered" note, unsaved and kept from then on.
+    await again.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'After the crash'; }));
+    await again.evaluate(() => ripple.autosave.flush());
+    await again.close({ runBeforeUnload: false });
+    const back = await ctx.newPage();
+    back.on('pageerror', (e) => errors.push(`recovered: ${e.message}`));
+    await back.goto(url);
+    await back.waitForSelector('#recover.recovered:not([hidden])', { timeout: 15000 });
+    assert.match(await back.textContent('#recover-text'), /^Recovered “After the crash” from today at .*It isn't saved yet\.$/);
+    assert.equal(await back.textContent('#recover-go'), 'OK');
+    assert.ok(await back.evaluate(() => ripple.song.room.title === 'After the crash' && ripple.song.dirty), 'opened, unsaved');
+    assert.equal(await back.evaluate(() => ripple.song.clips().length), keptClips, 'with every clip');
+    await back.waitForFunction(async () => (await ripple.autosave.pending()).length === 0 && (await ripple.autosave.store.records()).length === 1, null, { timeout: 10000 });
+    await back.click('#recover-go');
+    assert.ok(await back.evaluate(() => document.getElementById('recover').hidden), 'the note goes');
+    // Discard from the note goes back to an empty song and keeps nothing.
+    await back.evaluate(() => ripple.autosave.flush());
+    await back.close({ runBeforeUnload: false });
+    const fresh = await ctx.newPage();
+    fresh.on('pageerror', (e) => errors.push(`discard recovered: ${e.message}`));
+    await fresh.goto(url);
+    await fresh.waitForSelector('#recover.recovered:not([hidden])', { timeout: 15000 });
+    fresh.once('dialog', (d) => d.accept());
+    await fresh.click('#recover-discard');
+    await fresh.waitForFunction(async () => !ripple.song.dirty && ripple.song.clips().length === 0 && (await ripple.autosave.store.records()).length === 0, null, { timeout: 10000 });
+    assert.ok(await fresh.evaluate(() => document.getElementById('recover').hidden), 'nothing left to recover');
+    await fresh.close();
 
     // The engine's worker threads in the browser (M23), in a context of their own.
     await require('./check-threads.cjs').checkThreads(browser, url);

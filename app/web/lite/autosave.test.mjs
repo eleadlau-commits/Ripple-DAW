@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Autosave, memoryStore, EVERY } from './autosave.js';
+import { Autosave, memoryStore, EVERY, recoveryPlan } from './autosave.js';
 
 // A song stand-in, a clock and timers the test drives by hand.
 function rig(session = 'a', store = memoryStore(), live = async () => new Set()) {
@@ -146,4 +146,25 @@ test('versions keep named snapshots with their audio, list newest first, and res
   await a.deleteVersion(v2.id);
   assert.deepEqual(await store.fileKeys(), ['m1'], 'audio only the deleted version used goes');
   assert.equal((await a.versions()).length, 1);
+});
+
+test('after a crash, a page opened empty restores the kept song; one opening a song offers it', async () => {
+  // A page (session a) is killed with unsaved changes: its record stays.
+  const store = memoryStore();
+  const { a, song } = rig('a', store);
+  song.dirty = true;
+  await a.flush();
+  // The next page (session b) starts: a is not live any more.
+  const { a: b } = rig('b', store);
+  const pending = await b.pending();
+  assert.equal(pending.length, 1);
+  assert.equal(recoveryPlan({ pending }), 'restore');
+  assert.equal(recoveryPlan({ pending, opening: true }), 'offer', '?demo or a hand-off is opening a song');
+  assert.equal(recoveryPlan({ pending, untouched: false }), 'offer', 'the open song has been worked on');
+  assert.equal(recoveryPlan({ pending: [] }), 'none');
+  assert.equal(recoveryPlan(), 'none');
+  // Restored: the song comes back whole from the record.
+  const back = await b.load(pending[0]);
+  assert.equal(back.room.title, 'Night bus');
+  assert.deepEqual(Object.keys(back.files), ['m1']);
 });

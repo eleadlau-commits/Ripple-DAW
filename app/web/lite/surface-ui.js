@@ -6,6 +6,12 @@
 
 import * as L from '../../../core/lite.js';
 import { MODES } from './surface.js';
+import { REPEAT_RATES, push3Colours } from './surface-push.js';
+
+// Push 3 with Push 2's palette SysEx (surface-push.js push3Colours): this computer's choice.
+const P3_KEY = 'ripple-lite:push3-colours';
+const pref = () => { try { return localStorage.getItem(P3_KEY) === '1'; } catch { return false; } };
+push3Colours(pref());
 
 const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 export const noteName = (p) => (p == null ? '' : `${NAMES[p % 12]}${Math.floor(p / 12) - 1}`);
@@ -34,6 +40,10 @@ const CSS = `
 .surface-pads button.root { background: #234a5a; }
 .surface-pads button.sel { outline: 2px solid var(--accent); }
 .surface-pads button.empty { color: #555; }
+.surface-box .push-display { width: 100%; height: auto; aspect-ratio: 6; border-radius: 6px; background: #000; display: block; image-rendering: auto; }
+.surface-box .push-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.surface-box .push-row select { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 4px 6px; font: inherit; }
+.surface-box .push-row label { display: flex; gap: 4px; align-items: center; }
 `;
 
 // host: { song, change(label, fn), surfaces (surfaces/index.js), toast }.
@@ -130,6 +140,7 @@ export function createSurfacePanel({ song, change, surfaces, toast = () => {} })
       modes.append(b);
     }
     root.append(modes);
+    if (s?.grid?.layout === 'push' || !g.device) pushSection();
 
     root.append(el('h2', null, 'Custom Layouts'));
     const list = layouts();
@@ -182,13 +193,47 @@ export function createSurfacePanel({ song, change, surfaces, toast = () => {} })
     root.append(done);
   }
 
+  // Push: its display (as the Push 2 shows it), the touch strip, Repeat and Push 3's colours.
+  function pushSection() {
+    const d = surfaces.depth?.state;
+    const cv = surfaces.display?.canvas;
+    if (cv) { cv.className = 'push-display'; cv.setAttribute('aria-label', 'Push 2 display'); root.append(cv); }
+    if (!d) return;
+    const row = el('div', 'push-row');
+    const strip = el('button', 'small ghost push-strip', d.strip === 'mod' ? 'Strip: modulation' : 'Strip: pitch bend');
+    strip.title = 'The touch strip bends pitch (springs back) or moves the mod wheel (stays). On Push: Shift + touch.';
+    strip.onclick = () => { surfaces.depth.setStrip(d.strip === 'mod' ? 'bend' : 'mod'); render(); };
+    const rep = el('button', `small push-repeat${d.repeat ? ' on' : ' ghost'}`, d.repeat ? 'Repeat on' : 'Repeat off');
+    rep.title = 'Note repeat: held pads repeat at the rate (on Push: Repeat, and the scene buttons for the rate)';
+    rep.onclick = () => { surfaces.depth.setRepeat(!d.repeat); render(); };
+    const rate = el('select', 'push-rate');
+    REPEAT_RATES.forEach((r, i) => { const o = el('option', null, r.name); o.value = String(i); rate.append(o); });
+    rate.value = String(d.rate);
+    rate.onchange = () => { surfaces.depth.setRate(Number(rate.value)); render(); };
+    const p3 = el('label', 'push3-colours');
+    const box = el('input');
+    box.type = 'checkbox';
+    box.checked = pref();
+    box.onchange = () => {
+      try { localStorage.setItem(P3_KEY, box.checked ? '1' : '0'); } catch { /* private mode */ }
+      push3Colours(box.checked);
+      if (surfaces.state.surface?.id === 'push-3') surfaces.setDevice(surfaces.state.device);
+      toast(box.checked ? 'Push 3: full colours (turn off if pads show the wrong colours)' : 'Push 3: basic colours');
+    };
+    p3.title = "Lights Push 3's pads in any colour with Push 2's palette messages. Push 3's manual doesn't document them: turn this off if the colours look wrong.";
+    p3.append(box, document.createTextNode('Push 3: full colours'));
+    row.append(strip, rep, rate, p3);
+    root.append(row);
+  }
+
   function open() {
     if (!root) build();
+    surfaces.display?.setPreview(true);
     root.hidden = false;
     render();
     root.querySelector('button')?.focus();
   }
-  function close() { if (root) root.hidden = true; }
+  function close() { if (root) root.hidden = true; surfaces.display?.setPreview(false); }
 
   return {
     open,

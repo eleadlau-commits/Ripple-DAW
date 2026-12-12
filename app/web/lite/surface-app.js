@@ -8,12 +8,15 @@
 
 import * as L from '../../../core/lite.js';
 import { laneView, pressStep } from './surface-steps.js';
+import { quantize as quantizeNotes } from './notes.js';
 
 const RATE = 48000;
 
 // song (song.js), ui, change(label, fn), engine, roll (pianoroll.js), session, commands,
 // selectLane(lane), toast(text).
-export function createSurfaceHost({ song, ui, change, engine, roll = null, session = null, commands = null, selectLane = () => {}, toast = () => {} }) {
+// clock() in seconds (note repeat runs on it while the song is stopped); quantizeSettings() the
+// piano roll's Quantise settings ({ grid (0: a 16th), amount 0..100, start, end }).
+export function createSurfaceHost({ song, ui, change, engine, roll = null, session = null, commands = null, selectLane = () => {}, toast = () => {}, clock = () => performance.now() / 1000, quantizeSettings = readQuantize }) {
   const instrument = (lane) => !!ui.tracks[lane]?.instrument;
   // The track the pads play and the steps write: the first armed instrument track, else the
   // selected one if it is an instrument.
@@ -75,9 +78,16 @@ export function createSurfaceHost({ song, ui, change, engine, roll = null, sessi
   const mixer = {
     lanes: () => session?.gridCells?.()?.cols || ui.tracks.map((_, i) => i),
     color: (lane) => ui.tracks[lane]?.color,
+    name: (lane) => ui.tracks[lane]?.name || `${lane + 1}`,
     selected: () => ui.lane,
     select: (lane) => selectLane(lane),
     sends: () => (song.room ? L.returnsOf(song.room).length : 2),
+    // Push's Mute and Solo (surface.js): one track's, as one undo step; Master shows the master.
+    toggle: (lane, key) => change(key === 'mute' ? 'Mute (controller)' : 'Solo (controller)', (w, r) => {
+      const t = L.tracksOf(w, r)[lane];
+      return t ? L.setTrack(w, r, lane, { [key]: !t[key] }) : null;
+    }),
+    master: () => commands?.run('master'),
   };
 
   const transport = {
@@ -96,5 +106,128 @@ export function createSurfaceHost({ song, ui, change, engine, roll = null, sessi
     set: (device, pairs, tracks) => engine.surfacePads(device, pairs, tracks),
   };
 
-  return { target, stepClip, steps, mixer, transport, layouts, fast };
+  // ---- Push depth (surface-depth.js) ----
+
+  // The target track's clip: the slot playing in Session, else the arrangement clip the steps
+  // write into, else the slot selected in Session on that track. { kind: 'slot', lane, scene,
+  // slot } | { kind: 'arr', clip } | null.
+  function clipOf(lane = target() ?? ui.lane) {
+    if (lane == null || !song.room) return null;
+    const playing = session?.state?.get?.(lane)?.playing?.scene;
+    const slotAt = (scene) => (scene ? L.sessionSlot(song.room, lane, scene) : null);
+    if (slotAt(playing)) return { kind: 'slot', lane, scene: playing, slot: slotAt(playing) };
+    const c = stepClip(lane);
+    if (c) return { kind: 'arr', clip: c };
+    const sel = session?.sel;
+    const scenes = L.sessionOf(song.room).scenes;
+    const scene = sel && sel.lane === lane ? scenes[sel.scene]?.id : null;
+    return slotAt(scene) ? { kind: 'slot', lane, scene, slot: slotAt(scene) } : null;
+  }
+
+  // The next empty slot below `scene` on `lane`, or null.
+  function emptyBelow(lane, scene) {
+    const ses = L.sessionOf(song.room);
+    const i = ses.scenes.findIndex((s) => s.id === scene);
+    return ses.scenes.slice(i + 1).find((s) => !ses.slots[lane]?.[s.id])?.id || null;
+  }
+
+  function quantized(notes) {
+    const q = quantizeSettings() || {};
+    return quantizeNotes(notes, new Set(), { grid: q.grid > 0 ? q.grid : 0.25, amount: (q.amount ?? 100) / 100, start: q.start ?? true, end: !!q.end });
+  }
+  const same = (a, b) => a.length === b.length && a.every((n, i) => Math.abs(n.t - b[i].t) < 1e-9 && Math.abs(n.d - b[i].d) < 1e-9);
+
+  async function quantizeClip(c) {
+    if (!c) { toast('Quantize: no clip on the track'); return null; }
+    const notes = c.kind === 'slot' ? c.slot.notes : c.clip.notes;
+    if ((c.kind === 'slot' && c.slot.kind !== 'midi') || !notes) { toast('Quantize: MIDI clips only'); return null; }
+    const next = quantized(notes);
+    if (same(notes, next)) { toast('Quantize: already on the grid'); return null; }
+    const made = await change('Quantize (controller)', (w, r) => (c.kind === 'slot' ? L.updateSlot(w, r, c.lane, c.scene, { notes: next }) : L.updateMidi(w, c.clip.id, { notes: next })));
+    if (made) toast(`Quantized ${notes.length} note${notes.length === 1 ? '' : 's'}`);
+    return made;
+  }
+
+  async function copySlot(from, to) {
+    const made = await change('Duplicate clip (controller)', (w, r) => L.copySlot(w, r, from, to));
+    toast(made ? 'Duplicated the clip' : "Duplicate: that clip can't go there");
+    return made;
+  }
+
+  const depth = {
+    // The touch strip on the target tracks: armed ones hear it as a keyboard's (false: not taken
+    // here) unless `all`; else the selected instrument track.
+    strip(kind, value, all = false) {
+      const armed = [...ui.armed].filter(instrument);
+      if (armed.length && !all) return false;
+      const lanes = armed.length ? armed : target() != null ? [target()] : [];
+      if (!lanes.length) return false;
+      for (const lane of lanes) engine.control?.(lane, kind === 'bend' ? 1 : 0, kind === 'bend' ? 0 : 1, value);
+      return true;
+    },
+    // The beat now: the song's while it plays, else a free-running one at the song's tempo.
+    beat() {
+      if (ui.playing) return L.beatAt(tmap(), now());
+      const bpm = (song.tempo?.() || song.room?.tempo)?.bpm || 120;
+      return (clock() * bpm) / 60;
+    },
+    async duplicate() {
+      const c = clipOf();
+      if (!c) { toast('Duplicate: no clip on the track'); return null; }
+      if (c.kind === 'arr') {
+        const made = await change('Duplicate clip (controller)', (w) => L.copyClip(w, c.clip.id, { at: c.clip.at + c.clip.len }));
+        if (made) toast('Duplicated the clip after itself');
+        return made;
+      }
+      const to = emptyBelow(c.lane, c.scene);
+      if (!to) { toast('Duplicate: no empty slot below'); return null; }
+      const made = await copySlot({ lane: c.lane, scene: c.scene }, { lane: c.lane, scene: to });
+      if (made && session?.state?.get?.(c.lane)?.playing?.scene === c.scene) session.launchSlotOf?.(c.lane, to);
+      return made;
+    },
+    copySlot,
+    async duplicateScene(id) {
+      const made = await change('Duplicate scene', (w, r) => L.duplicateScene(w, r, id));
+      toast(made ? 'Duplicated the scene' : 'Duplicate: no room for another scene');
+      return made;
+    },
+    quantize: () => quantizeClip(clipOf()),
+    quantizeSlot(lane, scene) {
+      const slot = song.room ? L.sessionSlot(song.room, lane, scene) : null;
+      return quantizeClip(slot ? { kind: 'slot', lane, scene, slot } : null);
+    },
+    // The target track's clip as the display draws it: { name, color, notes, len (beats), at
+    // (the playhead, beats into it, or null) }.
+    clip() {
+      const lane = target() ?? ui.lane;
+      const c = clipOf(lane);
+      if (!c) return null;
+      const color = ui.tracks[lane]?.color || null;
+      if (c.kind === 'slot') {
+        const p = session?.state?.get?.(lane)?.playing;
+        const bpm = song.tempo?.()?.bpm || 120;
+        const at = ui.playing && p?.scene === c.scene ? ((engine.position() - p.at) / RATE) * (bpm / 60) : null;
+        return { name: c.slot.name, color, notes: c.slot.kind === 'midi' ? c.slot.notes : [], len: c.slot.loop, at };
+      }
+      const len = clipBeats(c.clip);
+      const t = now();
+      const at = ui.playing && t >= c.clip.at && t < c.clip.at + c.clip.len ? L.beatAt(tmap(), t) - L.beatAt(tmap(), c.clip.at) + (c.clip.offset || 0) : null;
+      return { name: c.clip.name || 'MIDI', color, notes: c.clip.notes || [], len: len + (c.clip.offset || 0), at };
+    },
+    // A frame for Push 2's display: the desktop app writes it over USB.
+    displayOut: engine.native && typeof engine.pushDisplay === 'function' ? (data) => engine.pushDisplay(data) : null,
+    recLength: () => session?.recLength?.bars || 0,
+    setRecLength(bars) {
+      if (!session?.setRecLength) return;
+      session.setRecLength(bars);
+      toast(bars ? `Fixed Length: ${bars} bar${bars === 1 ? '' : 's'}` : 'Fixed Length off');
+    },
+  };
+
+  return { target, stepClip, steps, mixer, transport, layouts, fast, depth, clipOf };
+}
+
+// The piano roll's Quantise settings, as it keeps them.
+function readQuantize() {
+  try { return JSON.parse(globalThis.localStorage?.getItem('ripple-lite:quantize') || '{}'); } catch { return {}; }
 }

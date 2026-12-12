@@ -20,6 +20,7 @@ export const pdInstrumentFloats = (s) => [...hashFloats(s.patch), ...PARAM_FIELD
 
 export default registerInstrument({
   key: 'pdInstrument', name: 'Patch Instrument', short: 'Patch', code: 15, order: 30,
+  about: 'A Pure Data patch as the track’s instrument. Notes and controllers go into the patch, and its audio output is the track’s sound. Its param receivers become the device’s knobs. It plays in the browser and the desktop app.',
   of: (x) => pdInstrumentOf(x),
   floats: (s) => pdInstrumentFloats(s),
   device: {

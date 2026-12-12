@@ -99,6 +99,7 @@ const lineLayout = (n) => [`on${n}`, `sync${n}`, `time${n}`, `ms${n}`, `feedback
 
 export default registerDevice({
   key: 'filterDelay',
+  about: 'Three delays, each behind its own band-pass filter. Line 1 hears the left input, line 2 both, and line 3 the right. Each line has its own time (on the beat or in ms), feedback through its filter, pan and level; the dry sound has its own level too.',
   kind: {
     code: 30, name: 'Filter Delay', role: 'audio', settings: (x) => filterDelayOf(x),
     // FilterDelaySettings::from_floats order: on, dry, then each line's nine.

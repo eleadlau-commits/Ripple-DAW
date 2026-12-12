@@ -131,6 +131,16 @@ default palette entries, from Ableton's "Ableton Push 2 MIDI and Display Interfa
 (github.com/Ableton/push-interface, published by Ableton for developers). Push 3's port names
 from Ableton's public "Push 3 MIDI FAQ". Nothing was taken from Live's control surface scripts.
 
+Push depth (`surface-depth.js`, `push-display.js`, `ripple-native/src/push_display.rs`), from the
+same manual: the Repeat, Duplicate, Quantize and Fixed Length button numbers and the scene
+buttons' rate labels (its `Push2-map.json`), the touch strip's touch note, its pitch bend and mod
+wheel messages and the Set Touch Strip Configuration SysEx (17h) with the manual's two example
+configurations, the Set Display Brightness SysEx (08h), and the display interface: the USB ids
+and bulk endpoint, the 16-byte frame header, 160 lines of 960 16-bit pixels plus 128 filler
+bytes, the pixel layout and the XOR signal-shaping pattern. The display is opened with WinUSB
+through Microsoft's `windows` crate (MIT or Apache-2.0); libusb (LGPL), which the manual's
+example uses, is not used.
+
 The Launchpad Pro MK3 and the other MK3s' RGB LED SysEx (03h, lighting type 03h) from
 `LPP3_prog_ref_guide_200415.pdf`; the first Launchpad Pro's layout select (2Ch, 03h Programmer)
 and RGB LED SysEx (0Bh) from Novation's "Launchpad Pro Programmers Reference Guide 1.01". Public

@@ -107,6 +107,7 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on,
 
 export default registerDevice({
   key: 'midiShaper',
+  about: 'A MIDI effect that draws a shape over time and uses it to move other controls. It runs free, starts again with each note, or plays once per note. Map it to any parameter on the track, or send it to the instrument as a MIDI CC. The notes pass through.',
   kind: {
     code: 38, name: 'MIDI Shaper', role: 'midi', modulator: true, settings: (x) => midiShaperOf(x),
     // MidiShaperSettings::from_floats order: the Shaper's (on, sync, rate, beats, amount,

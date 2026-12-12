@@ -571,6 +571,12 @@ impl State {
                 value,
                 channel: id,
             } => {
+                // A grid controller's pad held down (Push's pad pressure): the note it plays.
+                let pitch = self
+                    .pads
+                    .as_ref()
+                    .and_then(|p| p.held_note(device, pitch))
+                    .unwrap_or(pitch);
                 // To where the note went, whatever listens now.
                 for track in self.router.held(pitch).iter() {
                     live.send(LiveNote {
@@ -607,6 +613,10 @@ fn channel_message(msg: &[u8]) -> Option<(u8, u8)> {
 pub struct MidiInputs {
     state: Arc<Mutex<State>>,
     names: Vec<String>,
+    /// Every input there is (open or not), as last looked for.
+    all: Vec<String>,
+    /// The inputs switched off (the first-run flow's choice, kept by the app).
+    off: Vec<String>,
     #[cfg(windows)]
     conns: Vec<midir::MidiInputConnection<StampMap>>,
 }
@@ -637,9 +647,30 @@ impl MidiInputs {
                 pads: None,
             })),
             names: Vec::new(),
+            all: Vec::new(),
+            off: Vec::new(),
             #[cfg(windows)]
             conns: Vec::new(),
         }
+    }
+
+    /// Switches the inputs named in `off` off and every other on; they open again at the next
+    /// [`MidiInputs::refresh`].
+    pub fn set_off(&mut self, off: Vec<String>) {
+        if off != self.off {
+            self.off = off;
+            self.all.clear(); // the next refresh opens them afresh
+        }
+    }
+
+    /// Every input there is, open or not.
+    pub fn inputs(&self) -> &[String] {
+        &self.all
+    }
+
+    /// The inputs switched off.
+    pub fn off(&self) -> &[String] {
+        &self.off
     }
 
     /// Where MIDI clock from the inputs goes (it is not played).
@@ -677,7 +708,7 @@ impl MidiInputs {
         }
     }
 
-    /// Opens every MIDI input there is, again if the list changed (a keyboard plugged in or
+    /// Opens every MIDI input there is but those switched off, again if the list changed (a keyboard plugged in or
     /// out); returns how many are open, or an error if there is no MIDI at all. Call it now and
     /// then from the UI thread.
     #[cfg(windows)]
@@ -688,12 +719,14 @@ impl MidiInputs {
             .iter()
             .map(|p| probe.port_name(p).unwrap_or_default())
             .collect();
-        if names == self.names {
+        if names == self.all {
             return Ok(self.count());
         }
         self.conns.clear(); // closes them
         self.names.clear();
-        for (port, name) in ports.iter().zip(names) {
+        self.all = names.clone();
+        let open = wanted(&names, &self.off);
+        for (port, name) in ports.iter().zip(names).filter(|(_, n)| open.contains(n)) {
             let Ok(mut input) = midir::MidiInput::new("Ripple Workspace") else {
                 continue;
             };
@@ -726,6 +759,11 @@ impl MidiInputs {
     pub fn refresh(&mut self) -> Result<usize, String> {
         Err("native MIDI is Windows only".into())
     }
+}
+
+/// The inputs to open: every one there is but those switched off.
+pub fn wanted(all: &[String], off: &[String]) -> Vec<String> {
+    all.iter().filter(|n| !off.contains(n)).cloned().collect()
 }
 
 /// The MIDI outputs: a grid controller's lights go to one by name, and MIDI clock to those
@@ -828,6 +866,20 @@ impl crate::clock::MidiOut for MidiOutputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inputs_switched_off_stay_closed() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let all = s(&["Keys", "Pads", "Push 2"]);
+        assert_eq!(wanted(&all, &[]), all);
+        assert_eq!(wanted(&all, &s(&["Pads"])), s(&["Keys", "Push 2"]));
+        assert_eq!(
+            wanted(&all, &s(&["Gone"])),
+            all,
+            "a name not plugged in changes nothing"
+        );
+        assert!(wanted(&all, &all).is_empty());
+    }
 
     #[test]
     fn parses_notes_and_controllers() {
