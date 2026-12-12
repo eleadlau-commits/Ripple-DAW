@@ -85,7 +85,7 @@ module.exports = async function checkFirstRun(browser, url, errors) {
     // What's new, from the CHANGELOG; Esc closes it.
     await page.evaluate(() => ripple.commands.run('whats-new'));
     await page.waitForSelector('.fr-news .fr-release');
-    assert.match(await page.textContent('.fr-news .fr-release summary'), /^M24/);
+    assert.match(await page.textContent('.fr-news .fr-release summary'), /^M\d+ · /);
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('.fr-news').count(), 0);
 
