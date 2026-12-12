@@ -376,3 +376,85 @@ fn a_sandboxed_track_goes_ahead_and_sounds_the_same() {
     assert!(here == there, "the same sound, bit for bit");
     assert!(controls.iter().all(|c| c.late() == 0));
 }
+
+/// Waits for the plug-in to say (an edit of hidden parameter 9) that its window was attached
+/// (1) or removed (0).
+fn heard_view(ctl: &sandbox::SandboxControl, value: f64) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if ctl
+            .take_edits()
+            .iter()
+            .any(|e| e.id == 9 && e.value == value)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// M25 (bug 1 of the M24 referee): a sandboxed plug-in's own window opens in its sandbox (a
+/// real window on Windows; the test plug-in's headless view elsewhere), resizes both ways,
+/// comes to the front when asked again, closes, opens again, and goes with a crash while the
+/// host plays on.
+#[test]
+fn a_sandboxed_plugins_window_opens_resizes_and_closes_in_its_sandbox() {
+    let _one = serial();
+    sandbox::set_host_exe(env!("CARGO_BIN_EXE_ripple-plughost").into(), vec![]);
+    let path = bundle();
+    let module = Module::load(&path).expect("loads");
+    let info = module.classes().remove(0);
+    let (ctl, mut boxed) =
+        sandbox::spawn(&path, info.clone(), 256, Mode::Realtime).expect("starts");
+    assert!(ctl.has_editor(), "it has a window its sandbox can show");
+    assert_eq!(ctl.editor_size(), None, "none open yet");
+
+    // Open: the view is attached in the child, at its own size.
+    assert_eq!(ctl.open_editor(0, 0).expect("opens"), (320, 200));
+    assert!(heard_view(&ctl, 1.0), "the view was attached");
+    assert_eq!(ctl.editor_size(), Some((320, 200)));
+    // The plug-in asks for a size (hidden parameter 8): the window follows.
+    ctl.show_param(8, 0.5);
+    assert_eq!(ctl.editor_size(), Some((500, 250)));
+    // A person drags it smaller than the plug-in allows: it settles at its smallest.
+    assert_eq!(ctl.drag_editor(150, 80), Some((200, 100)));
+    assert_eq!(ctl.drag_editor(640, 360), Some((640, 360)));
+    // Asked again while open: the same window, to the front (no second view).
+    assert_eq!(ctl.open_editor(0, 0).expect("still open"), (640, 360));
+    assert!(!heard_view_soon(&ctl, 1.0), "not attached twice");
+    // Its sound goes on while the window is open.
+    ctl.set_param(0, 0.5);
+    let (l, _) = block(&mut boxed, 1.0, &[]);
+    assert!((l[127] - 0.5).abs() < 1e-6, "it plays: {}", l[127]);
+
+    // Closed: the view is removed; it opens again afterwards.
+    ctl.close_editor();
+    assert!(heard_view(&ctl, 0.0), "the view was removed");
+    assert_eq!(ctl.editor_size(), None);
+    assert_eq!(ctl.open_editor(0, 1).expect("opens again"), (320, 200));
+    assert!(heard_view(&ctl, 1.0));
+
+    // A crash with the window open takes only the sandbox (and its window) down.
+    ctl.set_param(5, 1.0);
+    let _ = block(&mut boxed, 1.0, &[]);
+    let until = Instant::now() + Duration::from_secs(5);
+    while !ctl.crashed() && Instant::now() < until {
+        let _ = block(&mut boxed, 1.0, &[]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ctl.crashed(), "it says it crashed");
+    assert!(
+        ctl.open_editor(0, 0).is_err(),
+        "no window from a crashed sandbox"
+    );
+    assert_eq!(ctl.editor_size(), None);
+}
+
+/// Whether the plug-in says so within a short while (for what must not happen).
+fn heard_view_soon(ctl: &sandbox::SandboxControl, value: f64) -> bool {
+    std::thread::sleep(Duration::from_millis(100));
+    ctl.take_edits()
+        .iter()
+        .any(|e| e.id == 9 && e.value == value)
+}

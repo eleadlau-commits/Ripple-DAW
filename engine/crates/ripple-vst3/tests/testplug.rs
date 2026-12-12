@@ -92,10 +92,35 @@ fn hosts_the_test_plugin() {
     assert!(!classes[0].is_instrument());
 
     let (ctl, mut proc) = module.instantiate(&classes[0].cid, 256).expect("makes");
-    assert!(
-        !ctl.has_editor(),
-        "the test plug-in has no window of its own"
-    );
+    // Its window (a headless stub) opens, asks for a new size and closes, in the app itself.
+    assert!(ctl.has_editor(), "the test plug-in has a window");
+    {
+        let asked = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+        let heard = asked.clone();
+        let (editor, size) = unsafe {
+            ctl.open_editor(
+                std::ptr::null_mut(),
+                Box::new(move |w, h| heard.set((w, h))),
+            )
+        }
+        .expect("its window opens");
+        assert_eq!(size, (320, 200));
+        let opened = ctl.take_edits();
+        assert!(
+            opened.iter().any(|e| e.id == 9 && e.value == 1.0),
+            "attached"
+        );
+        ctl.show_param(8, 0.5);
+        assert_eq!(asked.get(), (500, 250), "it asked for a new size");
+        assert!(editor.resizable());
+        assert_eq!(editor.resized(150, 80), (200, 100), "its smallest");
+        drop(editor);
+        let closed = ctl.take_edits();
+        assert!(
+            closed.iter().any(|e| e.id == 9 && e.value == 0.0),
+            "removed"
+        );
+    }
     let params = ctl.params();
     assert_eq!(params.len(), 1);
     assert_eq!(params[0].name, "Gain");

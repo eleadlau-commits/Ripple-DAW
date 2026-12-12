@@ -34,9 +34,10 @@
 //! changes) goes over the child's standard input and output as lines of text, on the control
 //! side. The child's output closing is how the host hears a crash.
 //!
-//! Plug-in windows stay with plug-ins run in the app itself: a sandboxed plug-in shows its
-//! parameters as knobs only. Plug-ins run in sandboxes by default (the desktop's setting, with
-//! a per-plug-in "run in the app"); see the README for the cost measured.
+//! A sandboxed plug-in's own window opens in its sandbox ([`view`]): the child makes the
+//! plug-in on a UI thread of its own, which pumps the window's messages and serves the control
+//! lines. Plug-ins run in sandboxes by default (the desktop's setting, with a per-plug-in "run
+//! in the app"); see the README for the cost measured.
 
 use crate::{ClassInfo, Edit, Error, Gesture, Mode, Module, Param};
 use ripple_engine::{EventKind, NoteEvent, Plugin, Transport};
@@ -50,6 +51,7 @@ use std::time::{Duration, Instant};
 /// Shared memory and the wake-up between two processes (also the desktop's isolated Pd
 /// patches').
 pub mod shm;
+pub mod view;
 pub mod wake;
 
 /// The most notes and parameter points one block carries across.
@@ -630,6 +632,8 @@ pub struct SandboxControl {
 
 /// How long a control request waits for the child's answer.
 const ASK: Duration = Duration::from_secs(5);
+/// How long opening the plug-in's window may take.
+const EDITOR_ASK: Duration = Duration::from_secs(30);
 
 impl SandboxControl {
     /// Whether the child is gone (crashed, or killed): the plug-in is silent until reloaded.
@@ -648,6 +652,10 @@ impl SandboxControl {
     }
 
     fn ask(&self, line: &str) -> Option<String> {
+        self.ask_for(line, ASK)
+    }
+
+    fn ask_for(&self, line: &str, wait: Duration) -> Option<String> {
         if self.crashed() {
             return None;
         }
@@ -658,7 +666,7 @@ impl SandboxControl {
             writeln!(w, "{line}").ok()?;
             w.flush().ok()?;
         }
-        rx.recv_timeout(ASK).ok()
+        rx.recv_timeout(wait).ok()
     }
 
     pub fn params(&self) -> Vec<Param> {
@@ -722,6 +730,45 @@ impl SandboxControl {
                 .map(|l| l.clone())
                 .unwrap_or_default(),
         }
+    }
+
+    /// Whether the plug-in has a window of its own that its sandbox can show (on Windows;
+    /// elsewhere only the test plug-in's headless one).
+    pub fn has_editor(&self) -> bool {
+        self.ask("haseditor").as_deref() == Some("1")
+    }
+
+    /// Opens the plug-in's window in its sandbox, owned by `owner` (the app's main window, an
+    /// HWND; 0: none) and placed over it, the `cascade`th opened; or brings it to the front if
+    /// open. Gives its size (client area, physical pixels).
+    pub fn open_editor(&self, owner: isize, cascade: u32) -> Result<(i32, i32), Error> {
+        view::allow_foreground(self.pid());
+        // A big plug-in's window can take a while to build.
+        match self.ask_for(&format!("editor {owner} {cascade}"), EDITOR_ASK) {
+            Some(a) => match a.strip_prefix("open ").and_then(view::parse_size) {
+                Some(s) => Ok(s),
+                None => Err(Error(a)),
+            },
+            None => Err(Error("the plug-in's sandbox didn't answer".into())),
+        }
+    }
+
+    /// The window's size while it is open.
+    pub fn editor_size(&self) -> Option<(i32, i32)> {
+        self.ask("editor?").as_deref().and_then(view::parse_size)
+    }
+
+    /// Resizes the open window as a person dragging its edge would; gives the size the
+    /// plug-in settled on.
+    pub fn drag_editor(&self, width: i32, height: i32) -> Option<(i32, i32)> {
+        self.ask(&format!("editorsize {width} {height}"))
+            .as_deref()
+            .and_then(view::parse_size)
+    }
+
+    /// Closes the window, if open.
+    pub fn close_editor(&self) {
+        let _ = self.ask("close");
     }
 
     pub fn set_state(&self, bytes: &[u8]) -> Result<(), Error> {
@@ -905,13 +952,7 @@ pub fn child_main(args: &[String]) -> ! {
             }
         }
     };
-    let fail = |msg: String| -> ! {
-        // The host's first request is "hello": answer it with why, then go.
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        say(&format!("= {}", msg.replace('\n', " ")));
-        std::process::exit(2)
-    };
+    let fail = |msg: String| -> ! { fail_with(&say, msg) };
     let [name, path, cid, max_block, mode] = args else {
         fail("bad arguments".into())
     };
@@ -943,30 +984,43 @@ pub fn child_main(args: &[String]) -> ! {
     if shared.head().magic.load(Ordering::Acquire) != MAGIC {
         fail("the shared memory isn't the host's".into());
     }
-    let module = match Module::load(Path::new(path)) {
-        Ok(m) => m,
-        Err(e) => fail(e.to_string()),
-    };
-    let (ctl, mut proc) = match module.instantiate_in(&cid, max_block, mode) {
-        Ok(x) => x,
-        Err(e) => fail(e.to_string()),
-    };
-    shared
-        .head()
-        .latency
-        .store(proc.latency(), Ordering::Relaxed);
-    shared.head().ready.store(1, Ordering::Release);
-
-    // The control side: requests on standard input, one a line; the plug-in's own edits and
-    // latency changes polled between them.
+    // The plug-in is made on its UI thread, which then serves the control side (requests on
+    // standard input, one a line; the plug-in's own edits and latency changes polled between
+    // them) and pumps its window's messages ([`view`]). Its audio half comes back here.
+    let (made, proc) = mpsc::sync_channel(1);
     {
         let say = say.clone();
         let shared = shared.clone();
+        let path = PathBuf::from(path);
         std::thread::Builder::new()
-            .name("ripple-sandbox-control".into())
-            .spawn(move || control(ctl, shared, say))
+            .name("ripple-sandbox-ui".into())
+            .spawn(move || {
+                view::ui_thread();
+                let module = match Module::load(&path) {
+                    Ok(m) => m,
+                    Err(e) => fail_with(&say, e.to_string()),
+                };
+                let (ctl, proc) = match module.instantiate_in(&cid, max_block, mode) {
+                    Ok(x) => x,
+                    Err(e) => fail_with(&say, e.to_string()),
+                };
+                shared
+                    .head()
+                    .latency
+                    .store(proc.latency(), Ordering::Relaxed);
+                let _ = made.send(proc);
+                // The module stays loaded: this never returns.
+                control(module, ctl, shared, say)
+            })
             .expect("a thread");
     }
+    // (If the plug-in can't be made, its UI thread ends the process with why.)
+    let Ok(mut proc) = proc.recv() else {
+        loop {
+            std::thread::park();
+        }
+    };
+    shared.head().ready.store(1, Ordering::Release);
 
     // The audio side: blocks as they come, on a thread raised as the host's audio thread is.
     audio_thread();
@@ -1150,8 +1204,26 @@ pub fn set_fifo(priority: i32) -> bool {
     unsafe { pthread_setschedparam(pthread_self(), SCHED_FIFO, &p) == 0 }
 }
 
-fn control(ctl: crate::Vst3, shared: Arc<Shared>, say: impl Fn(&str)) {
+/// Says why the child couldn't start, as the answer to the host's first request ("hello"),
+/// then ends.
+fn fail_with(say: &dyn Fn(&str), msg: String) -> ! {
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    say(&format!("= {}", msg.replace('\n', " ")));
+    std::process::exit(2)
+}
+
+/// The child's UI thread, for ever: the control lines (and the window's messages) as they
+/// come, and the plug-in's own edits and latency changes every 20 ms.
+fn control(
+    _module: Arc<Module>,
+    ctl: crate::Vst3,
+    shared: Arc<Shared>,
+    say: impl Fn(&str) + 'static,
+) -> ! {
+    let pump = view::Pump::new();
     let (tx, rx) = mpsc::channel::<Option<String>>();
+    let nudge = pump.nudger();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             match line {
@@ -1159,30 +1231,42 @@ fn control(ctl: crate::Vst3, shared: Arc<Shared>, say: impl Fn(&str)) {
                     if tx.send(Some(l)).is_err() {
                         return;
                     }
+                    nudge.nudge();
                 }
                 Err(_) => break,
             }
         }
         let _ = tx.send(None);
+        nudge.nudge();
     });
+    pump.run(move || serve(&ctl, &shared, &say, &rx))
+}
+
+/// One turn of the UI thread's service: the plug-in's own edits and latency changes, then
+/// every control line waiting.
+fn serve(
+    ctl: &crate::Vst3,
+    shared: &Shared,
+    say: &impl Fn(&str),
+    rx: &mpsc::Receiver<Option<String>>,
+) {
+    for e in ctl.take_edits() {
+        let g = match e.gesture {
+            Gesture::Begin => "begin",
+            Gesture::Move => "move",
+            Gesture::End => "end",
+        };
+        say(&format!("edit {} {} {g}", e.id, e.value));
+    }
+    if let Some(l) = ctl.refresh_latency() {
+        shared.head().latency.store(l, Ordering::Relaxed);
+        say("latency");
+    }
     loop {
-        // The plug-in's own edits and latency changes, every 20 ms.
-        for e in ctl.take_edits() {
-            let g = match e.gesture {
-                Gesture::Begin => "begin",
-                Gesture::Move => "move",
-                Gesture::End => "end",
-            };
-            say(&format!("edit {} {} {g}", e.id, e.value));
-        }
-        if let Some(l) = ctl.refresh_latency() {
-            shared.head().latency.store(l, Ordering::Relaxed);
-            say("latency");
-        }
-        let line = match rx.recv_timeout(Duration::from_millis(20)) {
+        let line = match rx.try_recv() {
             Ok(Some(l)) => l,
-            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => std::process::exit(0),
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => std::process::exit(0),
+            Err(mpsc::TryRecvError::Empty) => return,
         };
         let mut f = line.splitn(3, ' ');
         let cmd = f.next().unwrap_or("");
@@ -1224,7 +1308,25 @@ fn control(ctl: crate::Vst3, shared: Arc<Shared>, say: impl Fn(&str)) {
                 Some(Err(e)) => e.to_string(),
                 None => "bad state".into(),
             },
-            "quit" => std::process::exit(0),
+            "haseditor" => if ctl.has_editor() { "1" } else { "0" }.into(),
+            // The plug-in's window: "open W H", or why not.
+            "editor" => match view::open(ctl, a.parse().unwrap_or(0), b.parse().unwrap_or(0)) {
+                Ok((w, h)) => format!("open {w} {h}"),
+                Err(e) => e.replace('\n', " "),
+            },
+            "editor?" => view::size().map_or(String::new(), |(w, h)| format!("{w} {h}")),
+            "editorsize" => {
+                let (w, h) = view::parse_size(&format!("{a} {b}")).unwrap_or((0, 0));
+                view::drag_to(w, h).map_or(String::new(), |(w, h)| format!("{w} {h}"))
+            }
+            "close" => {
+                view::close();
+                String::new()
+            }
+            "quit" => {
+                view::close();
+                std::process::exit(0)
+            }
             _ => "unknown".into(),
         };
         if answer.is_empty() {
