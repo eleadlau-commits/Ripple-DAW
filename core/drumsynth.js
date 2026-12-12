@@ -2,7 +2,7 @@
 // held to range, the numbers each device sends the engine, the knobs each drum voice shows, and
 // the factory presets.
 //
-//   drumSynth   { voice: DRUM_VOICES, model: 0 | 1, tune (semitones -36..36), tone, decay, a, b,
+//   drumSynth   { voice: DRUM_VOICES, model (an index of DRUM_MODELS[voice]), tune (semitones -36..36), tone, decay, a, b,
 //               c (0..1, named per voice in DRUM_KNOBS), velocity, key (0..1), gain (dB) }
 //   mallet      { body: MODAL_BODIES, inharmonicity -1..1, material, brightness, decay,
 //               position, spread (0..1), modes (4..64), mallet, stiffness, malletNoise, noise,
@@ -17,20 +17,21 @@ const pick = (list, v, d) => (list.includes(v) ? v : d);
 
 export const DRUM_VOICES = ['kick', 'snare', 'hihat', 'clap', 'tom', 'cymbal', 'perc'];
 export const DRUM_VOICE_NAMES = { kick: 'Kick', snare: 'Snare', hihat: 'Hi-Hat', clap: 'Clap', tom: 'Tom', cymbal: 'Cymbal', perc: 'Perc' };
-// Each voice's two models (drumsynth.rs DrumSettings::model).
+// Each voice's models (drum_synth.rs DrumKind::models; saved as an index, so new ones go last):
+// 24 engines in all.
 export const DRUM_MODELS = {
-  kick: ['Analog', 'Synthetic'], snare: ['Analog', 'Synthetic'], hihat: ['Square', 'Ring'], clap: ['Analog', 'Bright'],
-  tom: ['Analog', 'Synthetic'], cymbal: ['Square', 'Ring'], perc: ['Cowbell', 'Rim'],
+  kick: ['Analog', 'Synthetic', 'FM'], snare: ['Analog', 'Synthetic', 'Noise'], hihat: ['Square', 'Ring', 'Noise'], clap: ['Analog', 'Bright'],
+  tom: ['Analog', 'Synthetic', 'Modal'], cymbal: ['Square', 'Ring', 'FM'], perc: ['Cowbell', 'Rim', 'Clave', 'Conga', 'Shaker', 'Clang', 'Zap'],
 };
 // What a, b and c do on each voice and model (null: the knob is not used there).
 export const DRUM_KNOBS = {
-  kick: [['Attack FM', 'Self FM', null], ['Dirt', 'FM Amount', 'FM Decay']],
-  snare: [['Snappy', null, null], ['Snappy', 'FM', null]],
-  hihat: [['Noise', null, null], ['Noise', null, null]],
+  kick: [['Attack FM', 'Self FM', null], ['Dirt', 'FM Amount', 'FM Decay'], ['Ratio', 'FM Amount', 'Pitch Env']],
+  snare: [['Snappy', null, null], ['Snappy', 'FM', null], ['Snappy', 'Body', null]],
+  hihat: [['Noise', null, null], ['Noise', null, null], ['Ring', null, null]],
   clap: [['Spread', 'Tail', 'Claps'], ['Spread', 'Tail', 'Claps']],
-  tom: [['Bend', 'Skin', null], ['Bend', 'Skin', null]],
-  cymbal: [['Noise', null, null], ['Noise', null, null]],
-  perc: [['Ratio', 'Focus', null], ['Ring', 'Drive', null]],
+  tom: [['Bend', 'Skin', null], ['Bend', 'Skin', null], ['Bend', 'Skin', null]],
+  cymbal: [['Noise', null, null], ['Noise', null, null], ['Noise', null, null]],
+  perc: [['Ratio', 'Focus', null], ['Ring', 'Drive', null], [null, null, null], ['Bend', 'Slap', null], ['Attack', 'Grain', null], ['Ratio', 'Ring', null], ['Sweep', 'Speed', null]],
 };
 // Each voice's starting point (drumsynth.rs DrumSettings::for_kind).
 const DRUM_DEFAULTS = {
@@ -49,7 +50,7 @@ export function drumSynthOf(x) {
   const u = (k) => clamp(num(x?.[k], d[k]), 0, 1);
   return {
     voice,
-    model: num(x?.model, d.model) >= 0.5 ? 1 : 0,
+    model: clamp(Math.round(num(x?.model, d.model)), 0, DRUM_MODELS[voice].length - 1),
     tune: clamp(num(x?.tune, d.tune), -36, 36),
     tone: u('tone'), decay: u('decay'), a: u('a'), b: u('b'), c: u('c'),
     velocity: u('velocity'), key: u('key'),
@@ -184,6 +185,23 @@ export const FACTORY_DRUM_SYNTH = [
   ['Ride', { voice: 'cymbal', model: 0, tune: 5, tone: 0.85, decay: 0.75, a: 0.1 }],
   ['Cowbell', { voice: 'perc', model: 0, decay: 0.3, a: 0.5, b: 0.4 }],
   ['Rimshot', { voice: 'perc', model: 1, tone: 0.6, decay: 0.2, a: 0.6, b: 0.5 }],
+  // M22: the new models (a Drum Synth of Live 13's breadth: 24 engines).
+  ['FM Kick', { voice: 'kick', model: 2, tone: 0.4, decay: 0.55, a: 0.15, b: 0.5, c: 0.5 }],
+  ['Boom FM', { voice: 'kick', model: 2, tune: -3, tone: 0.1, decay: 0.85, a: 0.3, b: 0.2, c: 0.3 }],
+  ['Noise Snare', { voice: 'snare', model: 2, tone: 0.55, decay: 0.45, a: 0.7, b: 0.5 }],
+  ['Brush Snare', { voice: 'snare', model: 2, tone: 0.35, decay: 0.6, a: 0.9, b: 0.15 }],
+  ['Noise Hat', { voice: 'hihat', model: 2, tone: 0.6, decay: 0.15, a: 0.2 }],
+  ['Open Noise Hat', { voice: 'hihat', model: 2, tone: 0.55, decay: 0.55, a: 0.35 }],
+  ['Modal Tom', { voice: 'tom', model: 2, tone: 0.5, decay: 0.6, a: 0.4, b: 0.2 }],
+  ['Hand Drum', { voice: 'tom', model: 2, tune: 7, tone: 0.8, decay: 0.4, a: 0.2, b: 0.4 }],
+  ['FM Crash', { voice: 'cymbal', model: 2, tone: 0.5, decay: 0.8, a: 0.3 }],
+  ['FM Ride', { voice: 'cymbal', model: 2, tune: -5, tone: 0.7, decay: 0.7, a: 0.05 }],
+  ['Clave', { voice: 'perc', model: 2, tone: 0.7, decay: 0.3 }],
+  ['Conga', { voice: 'perc', model: 3, decay: 0.45, a: 0.5, b: 0.3 }],
+  ['Low Conga', { voice: 'perc', model: 3, tune: -5, decay: 0.55, a: 0.4, b: 0.2 }],
+  ['Shaker', { voice: 'perc', model: 4, tone: 0.6, decay: 0.25, a: 0.3, b: 0.5 }],
+  ['Clang', { voice: 'perc', model: 5, tone: 0.6, decay: 0.45, a: 0.4, b: 0.5 }],
+  ['Laser Zap', { voice: 'perc', model: 6, tone: 0.2, decay: 0.3, a: 0.6, b: 0.4 }],
 ];
 // The Drum Synth Kit: pad note (C1 = 36 up, General MIDI places) to a FACTORY_DRUM_SYNTH name.
 export const DRUM_SYNTH_KIT = [[36, '808 Kick'], [37, 'Rimshot'], [38, '808 Snare'], [39, '808 Clap'], [41, 'Low Tom'], [42, 'Closed Hat'], [45, 'High Tom'], [46, 'Open Hat'], [49, 'Crash'], [51, 'Ride'], [56, 'Cowbell']];

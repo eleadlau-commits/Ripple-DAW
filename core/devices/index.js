@@ -24,5 +24,8 @@ import './midi-shaper.js';
 import './looplet.js';
 import './collision.js';
 import './meld.js';
+// Instruments and controllers (M22).
+import './poli.js';
+import './bass.js';
 
 export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS, registerDevice, registerInstrument, instrumentFloats } from './registry.js';

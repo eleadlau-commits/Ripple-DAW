@@ -75,7 +75,7 @@ test('Meld\'s settings: held to their ranges, in the engine\'s order', async () 
   assert.equal(L.layoutIndex('meld', 'b.level'), 11);
   assert.equal(L.layoutIndex('meld', 'cutoff'), 12);
   // The engine's engines in the engine's order.
-  const order = /pub const ALL: \[Engine; 5\] = \[([^\]]*)\]/.exec(src)[1].match(/Engine::(\w+)/g).map((e) => e.slice(8).toLowerCase());
+  const order = /pub const ALL: \[Engine; \d+\] = \[([^\]]*)\]/.exec(src)[1].match(/Engine::(\w+)/g).map((e) => e.slice(8).toLowerCase().replace('phasedist', 'pd'));
   assert.deepEqual(order, MELD_ENGINES);
   const h = harmonicLevels(0.5, 1);
   assert.ok(Math.abs(h.reduce((a, b) => a + b) - 1) < 1e-9 && h[1] === 0);

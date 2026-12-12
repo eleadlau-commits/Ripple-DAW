@@ -52,10 +52,10 @@ export function drumSynthCards(kit) {
       line(g, W, (fx) => Math.exp(-fx / tau), (v) => H - 3 - v * (H - 6), '#ff7a59');
     };
     const { x, num, choice } = instKit(t, 'drumSynth', D.drumSynthOf, 'Drum Synth', draw);
-    const knobs = D.DRUM_KNOBS[x.voice][x.model];
+    const knobs = D.DRUM_KNOBS[x.voice][x.model] || [null, null, null];
     const voice = group('Voice',
       choice('Voice', 'voice', D.DRUM_VOICES, D.DRUM_VOICE_NAMES, 'The drum: kick, snare, hi-hat, clap, tom, cymbal or perc', (v) => D.drumSynthOf({ voice: v, tune: x.tune, velocity: x.velocity, key: x.key, gain: x.gain })),
-      choice('Model', 'model', [0, 1], D.DRUM_MODELS[x.voice], 'How it is made'),
+      choice('Model', 'model', D.DRUM_MODELS[x.voice].map((_, i) => i), D.DRUM_MODELS[x.voice], 'How it is made'),
       num('Tune', 'tune', { min: -36, max: 36, step: 0.1, reset: 0, show: semis }),
     );
     const shape = group('Sound',

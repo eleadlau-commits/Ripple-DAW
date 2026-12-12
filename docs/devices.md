@@ -136,7 +136,8 @@ it plays and `make` may allocate freely. The page picks it with `rl_instrument_k
 `Msg::Instrument { kind: "mySynth" }`) and sends its settings with `rl_synth3(track, code)`
 (desktop: `Msg::Synth3`). `analog.rs` and `electric.rs` are the examples. Instrument codes
 taken: 0..7 (the built-in kinds and `analog.rs`, `electric.rs`), 8 (`kinds/tension.rs`),
-10 (`kinds/granulator.rs`), 12 (`kinds/drum_synth.rs`), 13 (`kinds/modal.rs`). Free: 9, 11, 14 and up.
+10 (`kinds/granulator.rs`), 12 (`kinds/drum_synth.rs`), 13 (`kinds/modal.rs`), 14 (`kinds/meld.rs`),
+16 (`kinds/poli.rs`), 17 (`kinds/bass.rs`); 15 and 18 are reserved (the Patch Instrument, External Instrument).
 
 **Its parameters** (what automation, rack macros, clip envelopes and knob surfaces move): put
 `KindInfo::instrument_params(code, "mySynthParams", MY_CODE, MY_SYNTH_FLOATS)` in `KINDS` (at
@@ -148,7 +149,7 @@ page sends (`Builtin::set_params`). A `.bench(what, floats)` on it gives the ins
 `kinds/drum_synth.rs` and `kinds/modal.rs` (the Mallet) are the examples, and an instrument
 should always have one (`kinds::tests::every_registered_instrument_has_parameters`). Parameter
 holders taken: 96..101 (`instparams.rs`), 102 Analog, 103 Electric, 104 Granulator, 105 Tension,
-106 Looplet, 107 Collision, 108 Meld, 120 Drum Synth, 121 Mallet.
+106 Looplet, 107 Collision, 108 Meld, 110 Poli, 111 Bass, 120 Drum Synth, 121 Mallet.
 
 ## 2. The page: `core/devices/<name>.js`
 

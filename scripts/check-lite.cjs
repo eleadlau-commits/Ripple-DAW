@@ -1112,6 +1112,9 @@ const shot = process.argv[3];
     await page.click('#devices .smp-flags [data-flag="loop"]');
     await page.waitForFunction(() => ripple.song.tracks()[5].sampler.loop);
     await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
+    // The picker's rows grew with the instruments (M22): the panel may have scrolled to the
+    // Sampler's button, so bring the card's play button into view first.
+    await page.locator('#devices .smp-play').scrollIntoViewIfNeeded();
     const play = await page.locator('#devices .smp-play').boundingBox();
     await page.mouse.move(play.x + 5, play.y + 5);
     await page.mouse.down();
@@ -1181,7 +1184,7 @@ const shot = process.argv[3];
 
     // Round four's instruments, Analog and Electric (and Tension): picked, held notes sound, a choice reaches
     // the engine; undo takes the track back to audio. And the Sampler's Simpler modes.
-    for (const kind of ['analog', 'electric', 'tension', 'collision', 'meld']) {
+    for (const kind of ['analog', 'electric', 'tension', 'collision', 'meld', 'poli', 'bass']) {
       await page.click(`#devices .inst-choice[data-kind="${kind}"]`);
       await page.waitForSelector(`#devices .device.${kind} canvas.fx-scope`, { timeout: 5000 });
       assert.equal(await page.evaluate(() => ripple.song.tracks()[5].instrumentKind), kind);
@@ -1208,13 +1211,43 @@ const shot = process.argv[3];
         undos = 2;
       }
       if (kind === 'meld') {
-        // Meld (M21): oscillator 1's engine steps from analog to FM, reaches the engine, and its
+        // Meld (M21): oscillator 1's engine picked from its menu (FM), reaches the engine, and its
         // macro knobs take the FM engine's names.
-        await page.click('#devices .device.meld [data-choice="a.engine"]');
+        await page.selectOption('#devices .device.meld [data-select="a.engine"]', '1');
         await page.waitForFunction(() => ripple.song.tracks()[5].meld.a.engine === 'fm' && ripple.engine.synth3s.get(5).startsWith('meld:1,'), null, { timeout: 5000 });
         await page.waitForFunction(() => /Ratio/.test(document.querySelector('#devices .device.meld .knob[data-field="a.macro1"]')?.closest('.param, label, .knob-wrap')?.textContent || document.querySelector('#devices .device.meld')?.textContent || ''), null, { timeout: 5000 });
         await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 60, 0.9); });
+        await page.waitForFunction(() => ripple.song.tracks()[5].meld.a.engine === 'fm' && ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
+        // M22: one of the seventeen (the string), the scale switched on, and a matrix slot
+        // given the LFO: each reaches the engine (its numbers 0, 24 and 35) and still sounds.
+        assert.equal(await page.evaluate(() => document.querySelectorAll('#devices .device.meld [data-select="b.engine"] option').length), 17);
+        await page.selectOption('#devices .device.meld [data-select="b.engine"]', '10');
+        await page.waitForFunction(() => ripple.song.tracks()[5].meld.b.engine === 'string' && ripple.engine.synth3s.get(5).split(',')[6] === '10', null, { timeout: 5000 });
+        await page.click('#devices .device.meld [data-flag="scale.on"]');
+        await page.waitForFunction(() => ripple.song.tracks()[5].meld.scale.on && ripple.engine.synth3s.get(5).split(',')[24] === '1', null, { timeout: 5000 });
+        await page.selectOption('#devices .device.meld [data-select="mods.2.source"]', '7');
+        await page.waitForFunction(() => ripple.song.tracks()[5].meld.mods[2].source === 'lfo' && ripple.engine.synth3s.get(5).split(',')[35] === '7', null, { timeout: 5000 });
+        const modAmount = await page.evaluate(() => document.querySelector('#devices .device.meld .knob[data-field="mods.2.amount"]')?.dataset.map || '');
+        assert.ok(/^track:5:dev:meld.*:mods\.2\.amount$/.test(modAmount), `a Meld matrix amount is automatable (${modAmount})`);
+        await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 60, 0.9); });
         await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
+        undos = 5;
+      }
+      if (kind === 'poli') {
+        // Poli (M22): the chorus steps from I to II and reaches the engine (its number 22).
+        await page.click('#devices .device.poli [data-choice="chorus"]');
+        await page.waitForFunction(() => ripple.song.tracks()[5].poli.chorus === 'II' && ripple.engine.synth3s.get(5).split(',')[22] === '2', null, { timeout: 5000 });
+        await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 60, 0.9); });
+        await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
+        undos = 2;
+      }
+      if (kind === 'bass') {
+        // Bass (M22): legato switched off reaches the engine (its number 14); one note at a time.
+        await page.click('#devices .device.bass [data-flag="legato"]');
+        await page.waitForFunction(() => ripple.song.tracks()[5].bass.legato === false && ripple.engine.synth3s.get(5).split(',')[14] === '0', null, { timeout: 5000 });
+        await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; ripple.engine.audition(5, 36, 0.9); });
+        await page.waitForFunction(() => ripple.engine.status.peaks[5] > 0.005, null, { timeout: 5000 });
+        await page.evaluate(() => ripple.engine.audition(5, 36, 0));
         undos = 2;
       }
       if (kind === 'tension') {

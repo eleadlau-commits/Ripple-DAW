@@ -57,6 +57,8 @@ registry! {
         looplet,
         collision,
         meld,
+        poli,
+        bass,
     ],
 }
 
