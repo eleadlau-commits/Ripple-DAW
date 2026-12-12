@@ -31,6 +31,8 @@
 //                play to the end), slicePoly, warp (slices follow the song's tempo), sampleBpm,
 //                slices: [starts as shares of the sample, in order] (up to MAX_SLICES) }
 
+import { DEVICE_KINDS } from './devices/registry.js';
+
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
 const pick = (list, v, d) => (list.includes(v) ? v : d);
@@ -128,7 +130,8 @@ export const meterOf = (x) => ({ on: x?.on !== false });
 
 export const MOD_MAPS = 32; // ripple_engine::chain::MACRO_MAPS
 export const MOD_KINDS = ['lfo', 'envFollower', 'shaper'];
-export const isModulator = (kind) => MOD_KINDS.includes(kind);
+// A device module (core/devices/) that is a modulator says so on its kind (the MIDI Shaper).
+export const isModulator = (kind) => MOD_KINDS.includes(kind) || !!DEVICE_KINDS[kind]?.modulator;
 export const LFO_WAVES = ['sine', 'triangle', 'sawUp', 'sawDown', 'square', 'random', 'smooth'];
 // Synced rates (beats per cycle) a modulator offers.
 export const MOD_BEATS = [[0.0625, '1/64'], [0.125, '1/32'], [0.25, '1/16'], [0.5, '1/8'], [1, '1/4'], [2, '1/2'], [4, '1 bar'], [8, '2 bars'], [16, '4 bars'], [32, '8 bars'], [64, '16 bars']];

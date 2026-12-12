@@ -3,7 +3,7 @@
 // these renders are for exports). The plain functions take a wasm instance so Node can test them;
 // createWarper runs them in warp-worker.js.
 
-const MODES = { beats: 0, tones: 1, complex: 2, repitch: 3, complexpro: 6 };
+const MODES = { beats: 0, tones: 1, complex: 2, repitch: 3, complexpro: 6, texture: 7 };
 
 function stage(w, left, right) {
   const n = left.length;
@@ -31,8 +31,8 @@ export function detectWith(w, left, right) {
 
 // Frames from..to of a warped clip's audio: `points` [[out, src], ...] in frames (the clip's
 // time map), `marks` the hits (frames), `mode` 'beats' | 'tones' | 'complex' | 'repitch' |
-// 'complexpro', `envelope` 0..1 (Beats), `transpose` semitones (Beats, Complex, Complex Pro),
-// `formants` 0..1 (Complex Pro). `staged`: the recording is already in the module.
+// 'complexpro' | 'texture', `envelope` 0..1 (Beats; Texture's grain size), `transpose` semitones
+// (Beats, Complex, Complex Pro, Texture), `formants` 0..1 (Complex Pro; Texture's flux). `staged`: the recording is already in the module.
 export function renderWith(w, left, right, { points, marks = [], mode = 'tones', from, to, envelope = 1, transpose = 0, formants = 1 }, staged = false) {
   if (!staged) stage(w, left, right);
   w.rl_warp_sound(transpose, formants);

@@ -460,8 +460,12 @@ fn sixty_four_clips_warped_in_the_engine_leave_headroom() {
     let _turn = turn();
     // 64 tracks each warped as it plays, the tempo moving every 50 blocks, on one thread (the
     // browser's): Complex (a phase vocoder frame per clip every 1024 frames) takes about 40%
-    // here; Beats a few percent.
-    for (mode, limit) in [(Mode::Complex, 0.9), (Mode::Beats, 0.2)] {
+    // here; Beats and Texture (two grains a frame) a few percent.
+    for (mode, limit) in [
+        (Mode::Complex, 0.9),
+        (Mode::Beats, 0.2),
+        (Mode::Texture, 0.3),
+    ] {
         let r = best_of(2, || bench::run_warped(64, 128, 1000, Some(mode)));
         println!(
             "{mode:?}: load {:.1}% worst {:.1}%",

@@ -45,52 +45,10 @@ export function pedalCurve(kind, gain, x) {
   return Math.tanh(u);
 }
 
-export function soundCards4(kit) {
-  const { h, device, fxKit, param, scope, grid, line, engine, change } = kit;
-  const xOfFreq = kit.xOfFreq || xOf;
-  const group = (title, ...els) => {
-    const g = h('div', 'params');
-    if (title) g.append(h('small', 'dev-group', title));
-    g.append(...els.filter(Boolean));
-    return g;
-  };
-  const buttons = (...els) => { const b = h('div', 'dev-buttons'); b.append(...els); return b; };
-  const card = (d, pic, first, ...rest) => {
-    const pics = h('div', 'fx-pics');
-    pics.append(pic, first);
-    const body = h('div', 'plug-body');
-    body.append(pics, ...rest);
-    d.append(body);
-    return d;
-  };
-  const on = (s, a, b = '#5b6070') => (s.on ? a : b);
-  // A band on a frequency picture: its centre and width in octaves.
-  const band = (g, W, H, f, octs, color) => {
-    const lo = xOfFreq(Math.max(20, f / 2 ** (octs / 2))) * W, hi = xOfFreq(Math.min(20000, f * 2 ** (octs / 2))) * W;
-    g.fillStyle = color;
-    g.fillRect(lo, 0, Math.max(devicePixelRatio, hi - lo), H);
-  };
-  const ownerLane = (t) => (t?.master ? L.MASTER_LANE : t?.lane);
-  // Redraws `fn` about 15 times a second while `el` is on the page.
-  const poll = (el, fn) => {
-    let seen = false, last = 0;
-    const tick = (now) => {
-      if (el.isConnected) seen = true;
-      else if (seen) return;
-      if (now - last > 66) { last = now; fn(); }
-      requestAnimationFrame(tick);
-    };
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(tick);
-  };
-  // What a meter's probe hears ({ bands, pitch } or null).
-  const probeOf = (t, x) => {
-    const slots = engine.slotsOf?.(ownerLane(t));
-    const p = slots ? L.probeOf(slots, x.id) : 0;
-    return engine.probe ? engine.probe(p) : Promise.resolve(null);
-  };
-
-  // A modulator's Map list (see the top).
-  function mapList(x, commit, t, title) {
+// A modulator's Map list (see the top): `kit` needs h and param. Also in devices.js's cardKit, for
+// a device module that is a modulator (core/devices/midi-shaper.js).
+export function mapLister({ h, param }) {
+  return function mapList(x, commit, t, title) {
     const wrap = h('div', 'params mod-maps');
     wrap.append(h('small', 'dev-group', 'Map'));
     const targets = [];
@@ -145,7 +103,54 @@ export function soundCards4(kit) {
     };
     wrap.append(add);
     return wrap;
-  }
+  };
+}
+
+export function soundCards4(kit) {
+  const { h, device, fxKit, param, scope, grid, line, engine, change } = kit;
+  const xOfFreq = kit.xOfFreq || xOf;
+  const group = (title, ...els) => {
+    const g = h('div', 'params');
+    if (title) g.append(h('small', 'dev-group', title));
+    g.append(...els.filter(Boolean));
+    return g;
+  };
+  const buttons = (...els) => { const b = h('div', 'dev-buttons'); b.append(...els); return b; };
+  const card = (d, pic, first, ...rest) => {
+    const pics = h('div', 'fx-pics');
+    pics.append(pic, first);
+    const body = h('div', 'plug-body');
+    body.append(pics, ...rest);
+    d.append(body);
+    return d;
+  };
+  const on = (s, a, b = '#5b6070') => (s.on ? a : b);
+  // A band on a frequency picture: its centre and width in octaves.
+  const band = (g, W, H, f, octs, color) => {
+    const lo = xOfFreq(Math.max(20, f / 2 ** (octs / 2))) * W, hi = xOfFreq(Math.min(20000, f * 2 ** (octs / 2))) * W;
+    g.fillStyle = color;
+    g.fillRect(lo, 0, Math.max(devicePixelRatio, hi - lo), H);
+  };
+  const ownerLane = (t) => (t?.master ? L.MASTER_LANE : t?.lane);
+  // Redraws `fn` about 15 times a second while `el` is on the page.
+  const poll = (el, fn) => {
+    let seen = false, last = 0;
+    const tick = (now) => {
+      if (el.isConnected) seen = true;
+      else if (seen) return;
+      if (now - last > 66) { last = now; fn(); }
+      requestAnimationFrame(tick);
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(tick);
+  };
+  // What a meter's probe hears ({ bands, pitch } or null).
+  const probeOf = (t, x) => {
+    const slots = engine.slotsOf?.(ownerLane(t));
+    const p = slots ? L.probeOf(slots, x.id) : 0;
+    return engine.probe ? engine.probe(p) : Promise.resolve(null);
+  };
+
+  const mapList = mapLister(kit);
   // A synced or free rate (a modulator's).
   const modRate = (x, live, commit, title, num) => (x.sync
     ? param('Rate', {

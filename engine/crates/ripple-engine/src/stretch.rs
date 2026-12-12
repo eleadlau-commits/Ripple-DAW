@@ -192,17 +192,23 @@ pub enum Mode {
     ComplexPro,
     /// Varispeed: the pitch follows the speed, like a tape.
     Repitch,
+    /// Grains (Live's Texture): overlapping windows read from where the map puts them, each
+    /// scattered a little at random by its flux; for textures, pads and noise, where a
+    /// smeared, cloudy stretch is wanted. Its grain size and flux are [`Sound`]'s `envelope`
+    /// and `formants` ([`texture_grain`]).
+    Texture,
 }
 
 impl Mode {
-    /// 0 Beats, 1 Tones, 2 Complex, 3 Re-Pitch, 6 Complex Pro (the codes across the wasm
-    /// boundary; 4 and 5 are a render's).
+    /// 0 Beats, 1 Tones, 2 Complex, 3 Re-Pitch, 6 Complex Pro, 7 Texture (the codes across
+    /// the wasm boundary; 4 and 5 are a render's).
     pub fn from_index(i: u32) -> Self {
         match i {
             0 => Mode::Beats,
             1 => Mode::Tones,
             3 => Mode::Repitch,
             6 => Mode::ComplexPro,
+            7 => Mode::Texture,
             _ => Mode::Complex,
         }
     }
@@ -373,6 +379,21 @@ pub fn render_sound(
     match mode {
         Mode::Repitch => repitch(left, right, map, from, to),
         Mode::Tones => wsola(left, right, map, from, to),
+        Mode::Texture => {
+            let n = to - from;
+            let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+            texture_fill(
+                left,
+                right,
+                from as i64,
+                0,
+                &mut l,
+                &mut r,
+                |f| map.src_at(f),
+                sound,
+            );
+            (l, r)
+        }
         Mode::Complex | Mode::ComplexPro => {
             let mut sorted = marks.to_vec();
             sorted.sort_by(f64::total_cmp);
@@ -774,6 +795,7 @@ enum Run {
     Tones(Box<Live>),
     Complex(Box<crate::pvoc::LiveVoc>),
     Beats,
+    Texture,
 }
 
 /// How a warped clip is played: from the page's render, or warped here as it plays.
@@ -845,6 +867,7 @@ impl ClipWarp {
             Mode::Tones => Run::Tones(Box::new(Live::new())),
             Mode::Complex | Mode::ComplexPro => Run::Complex(Box::default()),
             Mode::Beats => Run::Beats,
+            Mode::Texture => Run::Texture,
         };
         let mut w = Self {
             mode,
@@ -984,6 +1007,18 @@ impl ClipWarp {
                 Run::Beats => {
                     beats_run(map, beat0, &self.marks, self.sound, tl, t, src, bl, br);
                 }
+                Run::Texture => {
+                    texture_fill(
+                        &src.left,
+                        &src.right,
+                        t as i64,
+                        grid0 + stagger(clip.id),
+                        bl,
+                        br,
+                        |f| map.src_at(tl.beat_at(f) - beat0),
+                        self.sound,
+                    );
+                }
                 Run::Repitch | Run::None => {
                     // Re-Pitch: the source position, straight across each run of frames.
                     let s0 = match self.last {
@@ -999,6 +1034,98 @@ impl ClipWarp {
             t += k as u64;
         }
         true
+    }
+}
+
+// ---- Texture ----
+//
+// Granular time-stretching (C. Roads, *Microsound*, MIT Press 2001, ch. 3 and 5; B. Truax,
+// "Real-time granular synthesis with a digital signal processor", Computer Music Journal 12(2),
+// 1988): no code copied. Stateless, so a render and the engine's playback make the same grains.
+
+/// Texture's grain, frames, for a grain size of 0..1 ([`Sound::envelope`]): 10 ms to 250 ms on
+/// a log scale (0.4: about 36 ms).
+pub fn texture_grain(size: f32) -> usize {
+    let s = if size.is_finite() {
+        size.clamp(0.0, 1.0)
+    } else {
+        0.4
+    };
+    let ms = 10.0 * 25f64.powf(s as f64);
+    // Even, so a grain's halves are whole frames.
+    ((ms * 0.001 * crate::SAMPLE_RATE as f64) as usize / 2 * 2).max(32)
+}
+
+/// Grain `k`'s scatter, -1..1: fixed for the grain (a hash of its number), so a render and
+/// the engine's playback make the same grains.
+pub fn texture_jitter(k: i64) -> f32 {
+    let mut x = (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2545_f491_4f6c_dd1d;
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 29;
+    ((x >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+}
+
+/// Texture: fills output frames `t0..t0 + out.len()` with grains on a grid from `grid0`, each
+/// `texture_grain` long (Hann windows half a grain apart, which sum to one). A grain reads the
+/// source from where `src_at` puts its middle, transposed by `sound.ratio`, scattered by up to
+/// its flux (`sound.formants`, 0..1) of a grain either way. Allocates nothing.
+#[allow(clippy::too_many_arguments)]
+pub fn texture_fill(
+    left: &[f32],
+    right: &[f32],
+    t0: i64,
+    grid0: i64,
+    ol: &mut [f32],
+    or: &mut [f32],
+    src_at: impl Fn(f64) -> f64,
+    sound: Sound,
+) {
+    let g = texture_grain(sound.envelope) as i64;
+    let hop = g / 2;
+    let ratio = if sound.ratio.is_finite() && sound.ratio > 0.0 {
+        sound.ratio as f64
+    } else {
+        1.0
+    };
+    let flux = if sound.formants.is_finite() {
+        sound.formants.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // A grain's first source frame.
+    let start = |k: i64| -> f64 {
+        let o = grid0 + k * hop;
+        src_at((o + hop) as f64) - hop as f64 * ratio + (flux * texture_jitter(k)) as f64 * g as f64
+    };
+    let len = left.len().min(right.len());
+    let at = |x: &[f32], i: f64| -> f32 {
+        if i < 0.0 || i >= (len - 1).max(1) as f64 {
+            return 0.0;
+        }
+        let j = i as usize;
+        let f = (i - j as f64) as f32;
+        x[j] + (x[j + 1] - x[j]) * f
+    };
+    let n = ol.len().min(or.len());
+    let tau = std::f64::consts::TAU / g as f64;
+    let mut cached: [(i64, f64); 2] = [(i64::MIN, 0.0); 2];
+    for i in 0..n {
+        let t = t0 + i as i64;
+        let k = (t - grid0).div_euclid(hop);
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        for (c, kk) in [k, k - 1].into_iter().enumerate() {
+            if cached[c].0 != kk {
+                cached[c] = (kk, start(kk));
+            }
+            let j = (t - (grid0 + kk * hop)) as f64;
+            let w = (0.5 - 0.5 * (tau * j).cos()) as f32;
+            let p = cached[c].1 + j * ratio;
+            l += w * at(left, p);
+            r += w * at(right, p);
+        }
+        ol[i] = l;
+        or[i] = r;
     }
 }
 
@@ -1486,6 +1613,59 @@ mod tests {
         let period = 48_000.0 / 250.0;
         let d = (at - (6000 + HS as isize)) as f32 / period;
         assert!((d - d.round()).abs() < 0.05, "{at}: {d} periods");
+    }
+
+    #[test]
+    fn texture_grains_rebuild_the_sound_and_keep_its_pitch() {
+        assert_eq!(texture_grain(0.0), 480);
+        assert_eq!(texture_grain(1.0), 12_000);
+        assert!(texture_grain(f32::NAN) > 1000);
+        let j: Vec<f32> = (0..1000).map(texture_jitter).collect();
+        assert!(j.iter().all(|v| (-1.0..=1.0).contains(v)));
+        assert!(j.iter().sum::<f32>().abs() < 60.0);
+        // One to one, no flux: the grains sum back to the recording (Hann at half a grain).
+        let x = sine(330.0, 48_000);
+        let one = WarpMap::new(&[(0.0, 0.0), (48_000.0, 48_000.0)]);
+        let sound = Sound {
+            envelope: 0.4,
+            formants: 0.0,
+            ..Sound::default()
+        };
+        let (l, _) = render_sound(&x, &x, &one, Mode::Texture, 0, 48_000, &[], sound);
+        let e = worst(&l[4000..40_000], &x[4000..40_000]);
+        assert!(e < 1e-3, "{e}");
+        // Stretched to twice as long, with flux: the pitch stays (zero crossings of the sine).
+        let slow = WarpMap::new(&[(0.0, 0.0), (96_000.0, 48_000.0)]);
+        let sound = Sound {
+            formants: 0.5,
+            ..sound
+        };
+        let (l, _) = render_sound(&x, &x, &slow, Mode::Texture, 0, 96_000, &[], sound);
+        assert!(l.iter().all(|v| v.is_finite()));
+        let spectrum = |f: f32| {
+            let w = std::f32::consts::TAU * f / 48_000.0;
+            let (mut s1, mut s2) = (0.0f32, 0.0f32);
+            for v in &l[10_000..80_000] {
+                let s0 = v + 2.0 * w.cos() * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2
+        };
+        assert!(spectrum(330.0) > 20.0 * spectrum(165.0));
+        // The engine's live grains are the render's (same grid, same scatter).
+        let pts_beats = [(0.0, 0.0), (4.0, 48_000.0)];
+        let tl = Timeline::new(crate::dsp::Grid::new(60.0, 4, 0), None);
+        let map = WarpMap::new(&[(0.0, 0.0), (192_000.0, 48_000.0)]);
+        let (ol, _) = render_sound(&x, &x, &map, Mode::Texture, 0, 192_000, &[], sound);
+        let sample = Arc::new(crate::Sample::new(x.clone(), x.clone()));
+        let clip = crate::Clip::whole(1, 0, sample);
+        let mut w = ClipWarp::live(Mode::Texture, 0.0, &pts_beats, 0.0, 4.0).with_sound(sound);
+        let (ll, _) = play_live(&mut w, &clip, &tl, 0, 192_000);
+        let rms = |v: &[f32]| (v.iter().map(|y| y * y).sum::<f32>() / v.len() as f32).sqrt();
+        let (a, b) = (rms(&ll[20_000..180_000]), rms(&ol[20_000..180_000]));
+        assert!((a / b - 1.0).abs() < 0.1, "{a} {b}");
+        assert_eq!(Mode::from_index(7), Mode::Texture);
     }
 
     #[test]

@@ -557,12 +557,13 @@ fn warp() {
     warp_spectral();
 }
 
-/// 64 tracks warped in the engine as they play (M19): Complex, Complex Pro and Beats.
+/// 64 tracks warped in the engine as they play (M19): Complex, Complex Pro and Beats; and
+/// Texture (M21).
 fn warp_spectral() {
     use ripple_engine::stretch::Mode;
-    println!("the same warped tracks, warped in the engine as they play: Complex, Complex Pro, then Beats:");
+    println!("the same warped tracks, warped in the engine as they play: Complex, Complex Pro, Beats, then Texture:");
     for &block in &[64, 128] {
-        for mode in [Mode::Complex, Mode::ComplexPro, Mode::Beats] {
+        for mode in [Mode::Complex, Mode::ComplexPro, Mode::Beats, Mode::Texture] {
             print(bench::run_warped(64, block, 2000, Some(mode)));
         }
     }

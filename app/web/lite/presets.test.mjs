@@ -189,8 +189,10 @@ test('device modules\' factory presets (core/devices): each loads as a device of
   for (const [i, p] of FACTORY_DEVICES.entries()) {
     if (i % 16 === 0) w = world();
     assert.deepEqual(decodePreset(encodePreset(p)), p, p.name);
+    // A MIDI effect (the MIDI Shaper) goes on an instrument track.
+    if (L.isMidiKind(p.kind) && !L.ownerOf(w, 'r1', 1)?.instrument) L.setInstrument(w, 'r1', 1, 'synth');
     const t = applyPreset(w, 'r1', 1, p);
-    const { id, kind, ...settings } = t.devices.at(-1);
+    const { id, kind, ...settings } = t.devices.filter((d) => d.kind === p.kind).at(-1);
     assert.equal(kind, p.kind, p.name);
     assert.deepEqual(settings, p.settings, p.name);
   }

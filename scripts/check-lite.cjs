@@ -593,6 +593,7 @@ const shot = process.argv[3];
     });
     assert.ok(modules.some(([k]) => k === 'autoPan'), 'Auto Pan is a device module');
     for (const [key, cls, heard] of modules) {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
       await page.click('#devices .add-device-btn');
       await page.click(`#devices .add-device-menu [data-add="${key}"]`);
       await page.waitForSelector(`#devices .device.${cls}`);
@@ -608,7 +609,8 @@ const shot = process.argv[3];
         assert.ok(Math.abs(change) > 3, `${key} changes the level: ${plain} → ${level}`);
       }
       if (shot) await page.screenshot({ path: shot.replace(/\.png$/, `-${key}.png`) });
-      await page.click(`#devices .device.${cls} .dev-remove`);
+      // Undone, so the steps leave the (capped) undo list as it was, however many modules there are.
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
     }
     // Round four (devices4.js cards): each comes in from "+" with its card and picture, on and
@@ -1632,6 +1634,15 @@ const shot = process.argv[3];
     await page.waitForFunction((id) => { const p = ripple.song.placed.get(id); return p?.warp?.mode === 6 && p.warp.transpose === 3; }, warpId, { timeout: 5000 });
     await page.waitForSelector('#devices [data-warp-transpose]');
     assert.equal(await page.evaluate(() => document.querySelector('#devices [data-warp-mode]').dataset.warpMode), 'complexpro');
+    // Texture (M21): grains, with Grain and Flux on the Clip device; the engine plays mode 7.
+    await page.evaluate(async (id) => { const L = await import('/core/lite.js'); await ripple.song.change('Warp', (w) => L.setWarp(w, id, { mode: 'texture', grain: 70, flux: 40 })); }, warpId);
+    await page.waitForFunction((id) => { const p = ripple.song.placed.get(id); return p?.warp?.mode === 7 && Math.abs(p.warp.envelope - 0.7) < 1e-6 && Math.abs(p.warp.formants - 0.4) < 1e-6; }, warpId, { timeout: 15000 });
+    await page.waitForSelector('#devices [data-warp-grain]');
+    await page.waitForSelector('#devices [data-warp-flux]');
+    assert.equal(await page.evaluate(() => document.querySelector('#devices [data-warp-mode]').dataset.warpMode), 'texture');
+    // Undo it: the undo list is capped, and the session checks below undo back to a mark.
+    await page.evaluate(() => ripple.song.undo());
+    await page.waitForFunction((id) => ripple.song.placed.get(id)?.warp?.mode === 6, warpId, { timeout: 15000 });
     await page.evaluate(async (id) => { const L = await import('/core/lite.js'); await ripple.song.change('Warp', (w) => L.setWarp(w, id, { mode: 'complex', transpose: 0 })); }, warpId);
     await page.waitForFunction((id) => ripple.song.placed.get(id)?.warp?.mode === 2, warpId, { timeout: 5000 });
     // Keys: Alt+ArrowRight selects the next marker, ArrowLeft nudges it, Delete removes it.
@@ -2590,6 +2601,24 @@ const shot = process.argv[3];
       assert.ok(await m.isVisible('#devices [data-add-midi="midiChord"]'));
       await m.click('#devices [data-add-midi="midiChord"]');
       await m.waitForFunction(() => ripple.song.tracks()[5].midiChain.join() === 'midiArp,midiChord');
+      // The MIDI Shaper (M21): from "+", its own card with its shape and Map list, before the
+      // instrument; mapped to an EQ on the track it is a modulator (the engine runs its maps).
+      await m.click('#devices .add-device-btn');
+      await m.click('#devices [data-add-midi="midiShaper"]');
+      await m.waitForSelector('#devices .device[data-midifx="midiShaper"] canvas.fx-scope', { timeout: 3000 });
+      assert.ok(await m.evaluate(() => { const d = [...document.querySelectorAll('#devices .device')]; return d.findIndex((x) => x.dataset.midifx === 'midiShaper') < d.findIndex((x) => x.classList.contains('synth')); }), 'the MIDI Shaper sits before the synth');
+      await m.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('EQ', (w, r) => L.insertDevice(w, r, 5, 'channelEq'));
+      });
+      await m.waitForSelector('#devices .device.channel-eq');
+      await m.click('#devices .device[data-midifx="midiShaper"] [data-map-add]');
+      await m.waitForFunction(() => ripple.song.tracks()[5].devices.find((d) => d.kind === 'midiShaper')?.maps.length === 1, null, { timeout: 3000 });
+      await m.evaluate(async () => {
+        const L = await import('/core/lite.js');
+        await ripple.song.change('Tidy', (w, r) => { L.removeDevice(w, r, 5, 'midiShaper'); L.removeDevice(w, r, 5, 'channelEq'); });
+      });
+      await m.waitForFunction(() => !ripple.song.tracks()[5].devices.some((d) => d.kind === 'midiShaper' || d.kind === 'channelEq'));
 
       // A groove moves the off-beats as the clip plays (what goes to the engine), and Commit
       // writes it into the notes.

@@ -17,7 +17,7 @@ import { soundCards, synthCards } from './devices2.js';
 import { rackCards } from './racks-ui.js';
 import { macroPanel } from './macros-ui.js';
 import { soundCards3 } from './devices3.js';
-import { soundCards4, instrumentCards4, withUserIr } from './devices4.js';
+import { soundCards4, instrumentCards4, withUserIr, mapLister } from './devices4.js';
 import { granulatorCards } from './granular-cards.js';
 import { drumSynthCards } from './drumsynth-ui.js';
 import { tensionCard } from './devices-tension.js';
@@ -30,7 +30,7 @@ const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFi
 const pct = (v) => `${Math.round(v * 100)}%`;
 const sendText = (g) => (g <= 0 ? '-inf' : dbText(L.toDb(g)));
 
-const WARP_NAMES = { beats: 'Beats', tones: 'Tones', complex: 'Complex', repitch: 'Re-Pitch', complexpro: 'Complex Pro' };
+const WARP_NAMES = { beats: 'Beats', tones: 'Tones', complex: 'Complex', repitch: 'Re-Pitch', complexpro: 'Complex Pro', texture: 'Texture' };
 
 // Delay times, in beats of the song's tempo, as note lengths.
 export const DELAY_TIMES = [
@@ -282,7 +282,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     modeBox.append(h('small', null, 'Mode'));
     const mb = h('button', 'wave', WARP_NAMES[mode]);
     mb.dataset.warpMode = mode;
-    mb.title = 'Warp mode: Beats (drums, loops), Tones (one voice), Complex (whole mixes), Re-Pitch (like a tape), Complex Pro (keeps voices\' formants when transposed). Click for the next';
+    mb.title = 'Warp mode: Beats (drums, loops), Tones (one voice), Complex (whole mixes), Re-Pitch (like a tape), Complex Pro (keeps voices\' formants when transposed), Texture (grains: pads, noise, textures). Click for the next';
     mb.onclick = (e) => {
       e.stopPropagation();
       const next = L.WARP_MODES[(L.WARP_MODES.indexOf(mode) + 1) % L.WARP_MODES.length];
@@ -298,7 +298,23 @@ export function createDevices({ root, song, engine, change, ui }) {
     }
     // Transpose (Beats, Complex, Complex Pro: the engine shifts the pitch as it plays) and, in
     // Complex Pro, how much of the voice's formants stay where they were.
-    if (mode === 'beats' || mode === 'complex' || mode === 'complexpro') {
+    if (mode === 'texture') {
+      // Grain size (stretch.rs texture_grain: 10 ms at 0, 250 ms at 100) and flux (scatter).
+      const gs = param('Grain', {
+        get: () => c.warp.grain ?? 40, set: () => {}, commit: (v) => change('Grain size', (w) => L.setWarp(w, c.id, { grain: Math.round(v) })),
+        min: 0, max: 100, step: 1, reset: 40, show: (v) => `${Math.round(10 * 25 ** (v / 100))} ms`,
+      });
+      gs.dataset.warpGrain = '';
+      gs.title = 'Grain size: short grains keep detail, long ones smear into a cloud';
+      const fl = param('Flux', {
+        get: () => c.warp.flux ?? 0, set: () => {}, commit: (v) => change('Flux', (w) => L.setWarp(w, c.id, { flux: Math.round(v) })),
+        min: 0, max: 100, step: 1, reset: 0, show: (v) => `${Math.round(v)}%`,
+      });
+      fl.dataset.warpFlux = '';
+      fl.title = 'Flux: how far each grain is scattered at random';
+      row.append(gs, fl);
+    }
+    if (mode === 'beats' || mode === 'complex' || mode === 'complexpro' || mode === 'texture') {
       const tp = param('Transpose', {
         get: () => c.warp.transpose || 0, set: () => {}, commit: (v) => change('Clip transpose', (w) => L.setWarp(w, c.id, { transpose: Math.round(v) })),
         min: -48, max: 48, step: 1, reset: 0, show: (v) => `${v > 0 ? '+' : ''}${Math.round(v)} st`,
@@ -589,7 +605,9 @@ export function createDevices({ root, song, engine, change, ui }) {
 
   // MIDI effects' cards for `devices` (the top's, or a MIDI Effect Rack chain's).
   function midiCards(t, devices, kit, into) {
-    return midiFxCards({ ...t, devices }, { h, param, device, toggle, withAuto: kit.withAuto, controls: (el, d) => kit.controls(el, d, into) }, kit.live, kit.commit);
+    // A MIDI effect in a module of its own (core/devices/) brings its own card.
+    const own = (x) => EFFECT_CARDS[x.kind] && ((lv, cm) => EFFECT_CARDS[x.kind](x, lv, cm, t));
+    return midiFxCards({ ...t, devices }, { h, param, device, toggle, withAuto: kit.withAuto, controls: (el, d) => kit.controls(el, d, into), own }, kit.live, kit.commit);
   }
 
   let racks = null;
@@ -1029,7 +1047,9 @@ export function createDevices({ root, song, engine, change, ui }) {
       return d;
     };
     const on = (s, a, b = '#5b6070') => (s.on ? a : b);
-    return { ...kit2(), group, buttons, card, on, L };
+    // A modulator's Map list (devices4.js), for a module that is one (core/devices/midi-shaper.js).
+    const mapList = mapLister({ h, param });
+    return { ...kit2(), group, buttons, card, on, L, mapList };
   };
   let synths4 = null;
   const synth4 = () => (synths4 ||= instrumentCards4(kit2()));

@@ -114,14 +114,17 @@ export function createBrowser({ root, song, engine, change, ui, toast, actions, 
     add({ id: 'fx', name: 'Audio Effects', kind: 'cat', parent: null, children: [], unsearchable: true });
     // Every audio kind of the chain (core/lite.js DEVICE_KINDS), then the Audio Effect Rack.
     for (const k of [...L.AUDIO_KINDS, 'rack']) add({ id: `dev-${k}`, name: L.DEVICE_KINDS[k].name, kind: 'device', device: k, parent: 'fx', children: [], tags: k === 'rack' ? 'audio effect rack chains macros' : 'audio effect device' });
-    for (const p of [...FACTORY_FX, ...FACTORY_DEVICES, ...FACTORY_FX3, ...FACTORY_FX4]) add({ id: `fpx-${p.kind}-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: `dev-${p.kind}`, tags: `${KIND_NAMES[p.kind]} effect preset` });
+    for (const p of [...FACTORY_FX, ...FACTORY_DEVICES, ...FACTORY_FX3, ...FACTORY_FX4].filter((q) => !L.isMidiKind(q.kind))) add({ id: `fpx-${p.kind}-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: `dev-${p.kind}`, tags: `${KIND_NAMES[p.kind]} effect preset` });
     // Multiband and Mid-Side Racks: Audio Effect Racks split into bands, or into mid and side.
     for (const p of FACTORY_SPLIT_RACKS) add({ id: `fpx-rack-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: 'dev-rack', tags: 'audio effect rack multiband mid side split bands crossover preset' });
     add({ id: 'fx-vst', name: 'VST3 Effects', kind: 'folder', parent: 'fx', children: [], unsearchable: true });
 
-    // MIDI effects go before an instrument track's instrument (core/lite.js MIDI_FX).
+    // MIDI effects go before an instrument track's instrument (core/lite.js MIDI_KINDS, the
+    // registered modules' among them).
     add({ id: 'midifx', name: 'MIDI Effects', kind: 'cat', parent: null, children: [], unsearchable: true });
-    for (const d of L.MIDI_FX) add({ id: `mfx-${d.key}`, name: d.name, kind: 'midifx', device: d.key, parent: 'midifx', children: [], tags: 'midi effect device' });
+    for (const k of L.MIDI_KINDS) add({ id: `mfx-${k}`, name: L.DEVICE_KINDS[k].name, kind: 'midifx', device: k, parent: 'midifx', children: [], tags: 'midi effect device' });
+    // A MIDI effect module's own presets (the MIDI Shaper's), under it.
+    for (const p of FACTORY_DEVICES.filter((q) => L.isMidiKind(q.kind))) add({ id: `fpx-${p.kind}-${p.name}`, name: p.name, kind: 'preset', preset: p, parent: `mfx-${p.kind}`, tags: `${KIND_NAMES[p.kind] || L.DEVICE_KINDS[p.kind].name} midi effect preset` });
     add({ id: 'mfx-midiRack', name: 'MIDI Effect Rack', kind: 'midifx', device: 'midiRack', parent: 'midifx', children: [], tags: 'midi effect rack chains zones macros' });
 
     add({ id: 'plugins', name: 'Plug-ins', kind: 'cat', parent: null, children: [], unsearchable: true });

@@ -50,10 +50,22 @@ export function needsRender(c) {
 }
 
 // A warped clip's transposition in semitones, in the modes that have one (Beats, Complex,
-// Complex Pro; Tones and Re-Pitch play at their own pitch).
+// Complex Pro, Texture; Tones and Re-Pitch play at their own pitch).
 export function transposeOf(w) {
   const mode = L.warpMode(w);
-  return mode === 'beats' || mode === 'complex' || mode === 'complexpro' ? w.transpose || 0 : 0;
+  return mode === 'beats' || mode === 'complex' || mode === 'complexpro' || mode === 'texture' ? w.transpose || 0 : 0;
+}
+
+// How a warped clip sounds as the engine takes it (stretch.rs Sound): `envelope` 0..1 (Beats'
+// envelope; Texture's grain size), `transpose` (semitones) and `formants` 0..1 (Complex Pro's
+// formants; Texture's flux).
+export function warpSound(w) {
+  const texture = L.warpMode(w) === 'texture';
+  return {
+    envelope: (texture ? w.grain ?? 40 : w.envelope ?? 100) / 100,
+    transpose: transposeOf(w),
+    formants: (texture ? w.flux ?? 0 : w.formants ?? 100) / 100,
+  };
 }
 
 // The cuts a Beats clip slices at (frames): the hits, and its warp markers; with no hits at
@@ -101,7 +113,7 @@ export function engineClips(clips, tempo = null) {
 // the recording), and (Beats, Complex) its hits `marks` (frames) with its envelope,
 // transposition and formants. `offline` (an export): Beats, Complex and Complex Pro play the
 // page's render from the warp worker instead (mode 4). `e`: its engineClips entry.
-const MODE_CODES = { beats: 0, tones: 1, complex: 2, repitch: 3, complexpro: 6 };
+const MODE_CODES = { beats: 0, tones: 1, complex: 2, repitch: 3, complexpro: 6, texture: 7 };
 export function warpOf(c, e, tempo, { marks = null, offline = false } = {}) {
   if (!c.warp?.on || !c.map) return null;
   const mode = L.warpMode(c.warp);
@@ -123,9 +135,7 @@ export function warpOf(c, e, tempo, { marks = null, offline = false } = {}) {
   };
   if (spectral) {
     out.marks = marks ? Array.from(marks) : [];
-    out.envelope = (w.envelope ?? 100) / 100;
-    out.transpose = transposeOf(w);
-    out.formants = (w.formants ?? 100) / 100;
+    Object.assign(out, warpSound(w));
   }
   return out;
 }
@@ -474,7 +484,7 @@ export class Song {
   played(c) {
     if (!c.map) return this.stretched(c);
     if (!needsRender(c)) return this.media(c.media);
-    const mode = L.warpMode(c.warp), env = c.warp.envelope ?? 100;
+    const mode = L.warpMode(c.warp), env = warpSound(c.warp).envelope * 100;
     const pts = c.map.map(([o, s]) => [Math.round(o * RATE * 100) / 100, Math.round(s * RATE * 100) / 100]);
     const key = this.renderKey(c);
     if (!this.audio.has(key)) {
@@ -513,7 +523,8 @@ export class Song {
 
   renderKey(c) {
     const pts = c.map.map(([o, s]) => [Math.round(o * RATE * 100) / 100, Math.round(s * RATE * 100) / 100]);
-    return `${c.media}|${L.warpMode(c.warp)}|${c.warp.envelope ?? 100}|${transposeOf(c.warp)}|${c.warp.formants ?? 100}|${JSON.stringify(pts)}`;
+    const ws = warpSound(c.warp);
+    return `${c.media}|${L.warpMode(c.warp)}|${ws.envelope}|${ws.transpose}|${ws.formants}|${JSON.stringify(pts)}`;
   }
 
   // Renders a warped clip. When only its markers moved since its last render, only the part
@@ -525,7 +536,7 @@ export class Song {
     const left = b.getChannelData(0), right = b.numberOfChannels > 1 ? b.getChannelData(1) : left;
     const total = Math.max(1, Math.round(pts[pts.length - 1][0]));
     const marks = mode === 'beats' || mode === 'complex' || mode === 'complexpro' ? warpMarks(c, await this.transients(c.media), left.length) : [];
-    const transpose = transposeOf(c.warp), formants = (c.warp.formants ?? 100) / 100;
+    const { transpose, formants } = warpSound(c.warp);
     const prev = this.rendered.get(c.id);
     const same = prev && prev.media === c.media && prev.mode === mode && prev.env === env && prev.transpose === transpose && prev.formants === formants && prev.left.length === total;
     const region = same ? changedRegion(prev.pts, pts) : null;
