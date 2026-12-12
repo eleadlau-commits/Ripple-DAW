@@ -5,10 +5,12 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { render } from './render.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
 import { effectFloats } from './mixwasm.js';
-import { overdriveCurve } from '../../../core/devices/overdrive.js';
+import { overdriveCurve, overdriveMakeup } from '../../../core/devices/overdrive.js';
 import { alignDelayOf, alignFrames, soundSpeed } from '../../../core/devices/align-delay.js';
 import { haloSeconds } from '../../../core/devices/spectral-blur.js';
 import { reshapeGain, reEnveloperOf } from '../../../core/devices/re-enveloper.js';
@@ -171,4 +173,45 @@ test('Auto Shift keeps its new settings, and the track it follows is the track\'
   assert.deepEqual(L.deviceFloats(d).slice(12), [1, 3, 1]);
   L.setTrack(w, 'r1', 2, { midiFrom: 1 });
   assert.equal(L.tracksOf(w, 'r1')[2].midiFrom, 1);
+});
+
+// M22 referee bug 4: Overdrive at its defaults came out 8.5 dB down. Rendered in the browser
+// engine (build the wasm first: scripts/build-web.sh): the synth's default chord (C2-G2-C3-E3 at
+// velocity 100), as it plays and 5 dB hotter (a Utility before it), keeps its loudness (RMS)
+// within 2 dB with Overdrive at its defaults, and at no drive or full drive. Its peaks come down
+// more: clipping is what flattens them.
+test('Overdrive at its defaults is about as loud as the dry sound', () => {
+  const wasm = readFileSync(new URL('../ripple_wasm.wasm', import.meta.url));
+  const play = (gain, od) => {
+    const w = M.emptyWorld();
+    const room = M.makeRoom(w, { title: 'Overdrive' }, 1000);
+    M.updateRoom(w, room.id, { tracks: [{ lane: 0, instrument: {} }] });
+    L.setInstrument(w, room.id, 0, 'synth');
+    if (gain) L.insertDevice(w, room.id, 0, 'utility', { settings: { on: true, gain } });
+    if (od) L.insertDevice(w, room.id, 0, 'overdrive', { settings: od });
+    const t = L.tracksOf(w, room.id)[0];
+    assert.equal(t.devices.some((d) => d.kind === 'overdrive'), !!od);
+    const job = {
+      tracks: [{ lane: 0, gain: 1, pan: 0, mute: false, solo: false, devicesMsg: L.devicesMessage(t.devices, new L.DeviceSlots()) }],
+      clips: [], midi: [{ track: 0, start: 0, len: 96000, notes: [48, 55, 60, 64].map((p) => [0, 60000, p, 100 / 127]) }],
+      master: 1, start: 0, end: 96000, samples: [], instruments: [], pads: [], samplers: [],
+    };
+    for (const x of L.instrumentTargets(t)) if (!x.off) job.instruments.push({ track: x.lane, synth: x.synth, kind: x.kind, settings: x.settings });
+    const o = render(wasm, job);
+    let s = 0, n = 0, peak = 0;
+    for (const a of [o.left, o.right]) for (let i = 4800; i < 57600; i++) { s += a[i] * a[i]; n++; peak = Math.max(peak, Math.abs(a[i])); }
+    return { rms: Math.sqrt(s / n), peak };
+  };
+  for (const gain of [0, 5]) {
+    const dry = play(gain, null);
+    for (const od of [{}, { drive: 0 }, { drive: 1 }]) {
+      const wet = play(gain, od);
+      const db = 20 * Math.log10(wet.rms / dry.rms);
+      assert.ok(Math.abs(db) < 2, `${gain} dB in, ${JSON.stringify(od)}: ${db.toFixed(1)} dB`);
+      assert.ok(wet.peak < 1, `${wet.peak}`);
+    }
+  }
+  // The card's curve carries the same make-up as the engine.
+  assert.ok(Math.abs(overdriveMakeup(0) - 1) < 0.1);
+  assert.ok(Math.abs(overdriveCurve(0.5, 0.3) - 0.3) < 0.01, 'a peak at the matching level comes out at its own');
 });

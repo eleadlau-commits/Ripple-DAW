@@ -15,13 +15,16 @@
 // MIDI track below: Keys for harmony, Lead for melody, the Ripple Kit on a Drum Rack for drums
 // (kick C1, snare D1, hi-hat F#1); one undo step.
 //
-// The models are downloaded the first time (ml.js), after asking once with their size.
+// The models are downloaded the first time (ml.js), after asking once with their size. In the
+// desktop app the separation is the app's own (stems-native.js: the same Demucs, through ONNX
+// Runtime on the machine's cores, the model downloaded and kept by the app).
 
 import * as L from '../../../core/lite.js';
 import { fromBase64 } from '../../../core/bundle.js';
 import { FILES, NEEDS, missing, megabytes, modelBase, agreed, agree } from './ml.js';
 import { FACTORY, FACTORY_KIT, applyPreset } from './presets.js';
 import { SOUND_NAMES, soundWav, mediaId } from './kit.js';
+import { nativeMissing, separateNative } from './stems-native.js';
 
 export const STEMS = [['vocals', 'Vocals'], ['drums', 'Drums'], ['bass', 'Bass'], ['other', 'Other']]; // track order, top down
 const QUALITY_KEY = 'ripple:stems-quality';
@@ -65,7 +68,7 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
 
   // Resolves with { quality } or null (cancelled). `stems`: offers Fast / Best.
   async function ask(job, title, { stems = false } = {}) {
-    const need = await missing(job, base());
+    const need = job === 'separate' && song.engine.native ? await nativeMissing() : await missing(job, base());
     const bytes = need.reduce((a, k) => a + FILES[k].size, 0);
     if (!stems && (!need.length || agreed(job))) return { quality: 'fast' };
     return new Promise((resolve) => {
@@ -113,6 +116,18 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
     const cancel = el('button', 'ghost ml-cancel', 'Cancel');
     row.append(cancel);
     box.append(line, bar, row);
+    const show = (m) => {
+      line.textContent = m.phase === 'download' ? `Downloading the model… ${Math.round(m.share * 100)}%` : m.phase === 'load' ? 'Loading the model…' : `${title.replace(/…$/, '')}… ${Math.round(m.share * 100)}%`;
+      fill.style.width = `${Math.round(m.share * 100)}%`;
+    };
+    // The desktop app separates itself (stems-native.js).
+    if (msg.job === 'separate' && song.engine.native) {
+      const job = separateNative(msg, show);
+      busy = { box, native: job };
+      const end = () => { box.remove(); busy = null; };
+      cancel.onclick = () => job.cancel();
+      return job.promise.then((r) => { end(); return r; }, (e) => { end(); throw e; });
+    }
     const worker = new Worker(workerUrl, { type: 'module' });
     busy = { worker, box };
     return new Promise((resolve, reject) => {
@@ -120,10 +135,8 @@ export function createConvert({ song, change, ui, toast, selectLane, workerUrl =
       cancel.onclick = () => { end(); resolve(null); };
       worker.onmessage = (e) => {
         const m = e.data;
-        if (m.type === 'progress') {
-          line.textContent = m.phase === 'download' ? `Downloading the model… ${Math.round(m.share * 100)}%` : m.phase === 'load' ? 'Loading the model…' : `${title.replace(/…$/, '')}… ${Math.round(m.share * 100)}%`;
-          fill.style.width = `${Math.round(m.share * 100)}%`;
-        } else if (m.type === 'done') { end(); resolve(m.result); } else if (m.type === 'error') { end(); reject(new Error(m.message)); }
+        if (m.type === 'progress') show(m);
+        else if (m.type === 'done') { end(); resolve(m.result); } else if (m.type === 'error') { end(); reject(new Error(m.message)); }
       };
       worker.onerror = (e) => { end(); reject(new Error(e.message || 'the worker stopped')); };
       worker.postMessage({ ...msg, base: base(), mock: !!globalThis.__rippleMlMock });

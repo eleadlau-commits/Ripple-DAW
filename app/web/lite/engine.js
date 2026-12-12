@@ -10,6 +10,7 @@ import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER
 import { WASM_ENV } from './wasmenv.js';
 import { CPU_ROW } from './cpumeter.js';
 import { threadsOption, spawner } from './threads.js';
+import { installPd, patchTexts } from './pd-web.js';
 
 // The master, in the device and automation messages and as an Audio From
 // (ripple_engine::MASTER_TRACK): the song's MASTER_LANE.
@@ -50,6 +51,7 @@ export class EngineLink {
     this.threads = threads;
     this.spawn = spawner(base, threads);
     this.wasm = wasm; // kept for offline renders (exports)
+    this.base = base; // where ripple_pd.wasm is, when a song needs it (sendPatches)
     this.trackSentMap = new Map(); // a new engine has heard nothing yet
     this.generation = (this.generation || 0) + 1; // what song.js synced before was for another
     this.sendsSentMap = new Map();
@@ -75,12 +77,17 @@ export class EngineLink {
       this.scopeBuf = m.buf;
       this.scopeWait?.(m.buf);
       this.scopeWait = null;
+    } else if (m.type === 'cvboard') {
+      this.cvWait?.(m.buf);
+      this.cvWait = null;
     } else if (m.type === 'probe') {
       this.probeWait?.(m.buf);
       this.probeWait = null;
     } else if (m.type === 'sample') {
       this.waiting.get(m.ref)?.(m.id);
       this.waiting.delete(m.ref);
+    } else if (m.type === 'pdready' || m.type === 'pdconsole') {
+      this.pdReceive(m);
     } else if (m.type === 'status') {
       const st = readStatus(m.s);
       this.send({ type: 'status-back', s: m.s }, [m.s.buffer]);
@@ -112,7 +119,7 @@ export class EngineLink {
   // than the message). Order is kept: one that carries buffers goes after those waiting.
   send(m, transfer) {
     if (!this.node) return;
-    if (transfer?.length) {
+    if (transfer?.length && !this.pdHold) {
       this.flush();
       this.node.port.postMessage(m, transfer);
       return;
@@ -127,7 +134,7 @@ export class EngineLink {
   }
   flush() {
     const q = this.outbox;
-    if (!q?.length) return;
+    if (!q?.length || this.pdHold) return; // held while Pd loads (sendPatches)
     this.outbox = [];
     if (q.length === 1) { this.node?.port.postMessage(q[0]); return; }
     // Runs of plain messages as one text each (cloning thousands of small objects costs ten
@@ -261,6 +268,7 @@ export class EngineLink {
   synth3(track, kind, settings, bpm = 120) {
     const code = kind === 'simpler' ? 1 : INSTRUMENTS[kind]?.floats ? INSTRUMENTS[kind].code : null;
     if (!code) return;
+    if (kind === 'pdInstrument') this.sendPatches([INSTRUMENTS.pdInstrument.of(settings).patch.text]);
     const floats = kind === 'simpler' ? simplerFloats(settings, bpm) : instrumentFloats(kind, settings);
     const key = `${kind}:${floats.join(',')}`;
     this.synth3s ||= new Map();
@@ -288,6 +296,17 @@ export class EngineLink {
     const was = this.irs.get(track) || new Map();
     for (const [slot, sample] of irs) if (was.get(slot) !== sample) this.send({ type: 'deviceir', track, slot, sample });
     this.irs.set(track, irs);
+  }
+  // What a CV device or MIDI Monitor put on its board slot (1..BOARD_SLOTS, cv-card.js):
+  // BOARD_WORDS numbers, or null. One at a time.
+  cvBoard(slot) {
+    if (!this.ctx || !this.node || !(slot > 0)) return Promise.resolve(null);
+    this.cvChain = (this.cvChain || Promise.resolve()).then(() => new Promise((resolve) => {
+      this.cvWait = resolve;
+      const buf = new Float32Array(256);
+      this.node.port.postMessage({ type: 'cvboard', slot: slot - 1, buf }, [buf.buffer]);
+    }), () => null);
+    return this.cvChain;
   }
   // What a Spectrum or Tuner (its probe, 1..PROBES) hears: { bands (BANDS levels in dB, as
   // spectrum()), pitch: [Hz (0: none), clarity 0..1] }, or null. One at a time.
@@ -469,6 +488,7 @@ export class EngineLink {
     this.devicesKey ||= new Map();
     if (this.devicesKey.get(lane) === key) return;
     this.devicesKey.set(lane, key);
+    this.sendPatches(patchTexts(devices));
     this.sendDevices(lane, m, key);
   }
   // As its text (made above to compare anyway): a string crosses to the worklet far cheaper
@@ -659,3 +679,7 @@ export function clipShapeOf({ powerIn, powerOut, gainEnv, panEnv } = {}) {
   if (panEnv?.length) m.panEnv = panEnv;
   return m;
 }
+
+// Patch devices (Pure Data): loading the Pd module when a song first needs it, the patches'
+// texts ahead of the devices that name them, and their consoles (pd-web.js).
+installPd(EngineLink);

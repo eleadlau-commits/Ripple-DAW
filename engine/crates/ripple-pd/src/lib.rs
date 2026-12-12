@@ -5,18 +5,25 @@
 //!   ([`patch::hash`]); [`Loaded::load`] takes an instance from the pool, loads the patch into it
 //!   (parsing, `[array]` sizes, building its DSP) and finds its parameters' receivers. Dropping
 //!   a [`Loaded`] closes the patch and puts the instance back, also on the control side (the
-//!   engine hands it back as garbage).
+//!   engine hands it back as garbage). [`console::reports`] reads what each patch printed.
 //! - **Audio side** (nothing allocates, frees, locks or blocks): [`Loaded::tick`] runs 64 frames,
 //!   [`Loaded::set_param`] keeps a parameter's new value for the next tick (the preallocated
 //!   "ring" of messages is one slot per parameter: only the latest value matters),
 //!   [`Loaded::midi_in`] and [`Loaded::midi_out`] carry MIDI. [`Stream`] and [`Voice`] fit Pd's
-//!   64-frame ticks to blocks of any size.
+//!   64-frame ticks to blocks of any size. What a patch prints goes to its console, and a tick
+//!   in which the patch made Pd allocate (a message-rate object such as `[list]` or `[pipe]`,
+//!   which Ripple can't prevent) is counted there, so its card can warn.
 //!
 //! Patches are single files: their audio comes in through `[adc~ 1 2]` and goes out through
 //! `[dac~ 1 2]`, their parameters are `[r param-NAME]` (see [`patch`]), MIDI comes in through
 //! `[notein]`, `[ctlin]`, `[bendin]`, `[touchin]` and `[polytouchin]` and goes out through their
 //! `*out` objects. They can't load abstractions or externals: a patch has no folder of its own.
+//!
+//! The desktop links libpd; the browser's engine reaches libpd built for `wasm32-wasi` as a
+//! second module (scripts/build-pd-wasm.sh, app/web/lite/pd-bridge.js), loaded when a song
+//! first needs a patch. Both run the same Pd, so a patch sounds the same in both ([`probe`]).
 
+pub mod console;
 pub mod patch;
 mod pool;
 
@@ -24,7 +31,9 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub use console::Console;
 pub use patch::{Param, MAX_PARAMS};
+pub use pool::{counts as pool_counts, GROW, LOW};
 
 /// Frames in one Pd tick.
 pub const BLOCK: usize = 64;
@@ -42,13 +51,19 @@ mod ffi {
     }
 
     pub const EVENTS: usize = 256;
+    /// Bytes of Pd's log an instance keeps (csrc/ripple_pd.h RPD_LOG).
+    pub const LOG: usize = 2048;
 
     #[repr(C)]
     pub struct Instance {
         _private: [u8; 0],
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    // The desktop links libpd (build.rs); the browser's engine imports these from the page,
+    // which forwards them to libpd built as a module of its own (app/web/lite/pd-bridge.js,
+    // copying what the pointers point at between the two modules' memories). Until the page
+    // has loaded that module they answer "none": `rpd_init` 0, `rpd_new` null.
+    #[cfg_attr(target_arch = "wasm32", link(wasm_import_module = "env"))]
     extern "C" {
         pub fn rpd_init() -> c_int;
         pub fn rpd_new() -> *mut Instance;
@@ -61,64 +76,43 @@ mod ffi {
         ) -> *mut c_void;
         pub fn rpd_close(x: *mut Instance, canvas: *mut c_void);
         pub fn rpd_symbol(x: *mut Instance, name: *const c_char) -> *mut c_void;
-        pub fn rpd_log(x: *mut Instance) -> *const c_char;
         pub fn rpd_clear_log(x: *mut Instance);
+        pub fn rpd_log_take(x: *mut Instance, buf: *mut c_char, max: usize) -> usize;
         pub fn rpd_tick(x: *mut Instance, input: *const f32, output: *mut f32);
         pub fn rpd_float(x: *mut Instance, sym: *mut c_void, v: f32) -> c_int;
         pub fn rpd_midi_in(x: *mut Instance, kind: c_int, channel: c_int, a: c_int, b: c_int);
         pub fn rpd_midi_out(x: *mut Instance, out: *mut Event, max: c_int) -> c_int;
         pub fn rpd_allocations() -> usize;
+        pub fn rpd_defer_frees(on: c_int);
+        pub fn rpd_free_deferred();
     }
-
-    // The browser build has no libpd: no instance is ever made, so a patch never loads (its
-    // device passes its sound through) and nothing below is reached with one.
-    #[cfg(target_arch = "wasm32")]
-    mod none {
-        use super::*;
-        pub unsafe fn rpd_init() -> c_int {
-            0
-        }
-        pub unsafe fn rpd_new() -> *mut Instance {
-            std::ptr::null_mut()
-        }
-        pub unsafe fn rpd_open(
-            _: *mut Instance,
-            _: *const c_char,
-            _: usize,
-            _: *const c_char,
-            _: *const c_char,
-        ) -> *mut c_void {
-            std::ptr::null_mut()
-        }
-        pub unsafe fn rpd_close(_: *mut Instance, _: *mut c_void) {}
-        pub unsafe fn rpd_symbol(_: *mut Instance, _: *const c_char) -> *mut c_void {
-            std::ptr::null_mut()
-        }
-        pub unsafe fn rpd_log(_: *mut Instance) -> *const c_char {
-            c"".as_ptr()
-        }
-        pub unsafe fn rpd_clear_log(_: *mut Instance) {}
-        pub unsafe fn rpd_tick(_: *mut Instance, _: *const f32, _: *mut f32) {}
-        pub unsafe fn rpd_float(_: *mut Instance, _: *mut c_void, _: f32) -> c_int {
-            0
-        }
-        pub unsafe fn rpd_midi_in(_: *mut Instance, _: c_int, _: c_int, _: c_int, _: c_int) {}
-        pub unsafe fn rpd_midi_out(_: *mut Instance, _: *mut Event, _: c_int) -> c_int {
-            0
-        }
-        pub unsafe fn rpd_allocations() -> usize {
-            0
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    pub use none::*;
 }
 
-/// Whether this build plays patches (the desktop's; the browser's has no libpd).
-pub const AVAILABLE: bool = cfg!(not(target_arch = "wasm32"));
+/// Whether Pd can run here now: on the desktop always; in the browser once the page has
+/// loaded the Pd module (control side: sets Pd up the first time it can).
+pub fn available() -> bool {
+    let mut g = pool::control();
+    match pool::take(&mut g) {
+        Some(x) => {
+            pool::give(&mut g, x);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Patches loaded now, in every engine of this process ([`Loaded`]s alive).
+static LOADED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many patches are loaded now ([`Loaded`]s alive, wherever they are). In the browser Pd
+/// lives on the page's audio thread alone, so the engine keeps a song with a patch there
+/// (`ripple_engine`'s `pd_on_caller`). Real-time safe (one atomic load).
+pub fn loaded() -> usize {
+    LOADED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Pd's allocator calls made on this thread so far (the real-time tests check none happen
-/// while the engine processes).
+/// while the engine processes; a tick that makes some is counted on its patch's console).
 pub fn allocations() -> usize {
     // SAFETY: reads a thread-local counter.
     unsafe { ffi::rpd_allocations() }
@@ -192,6 +186,9 @@ pub struct Loaded {
     sent: [f32; MAX_PARAMS],
     errors: String,
     out: Box<[ffi::Event; ffi::EVENTS]>,
+    console: Arc<Console>,
+    /// Where what the patch printed is read into on the audio side.
+    printed: Box<[u8; console::CHUNK]>,
 }
 
 // SAFETY: an instance is only ever used by the one thread that holds its `Loaded`.
@@ -213,7 +210,7 @@ const NO_FOLDER: &str = "<no folder>";
 
 impl Loaded {
     /// The registered patch with this number, loaded (allocates; control side only). `None` if
-    /// no patch has that number or the pool can't grow.
+    /// no patch has that number or Pd can't run here (yet).
     pub fn load(hash: u64) -> Option<Loaded> {
         Self::load_text(&text_of(hash)?)
     }
@@ -237,9 +234,9 @@ impl Loaded {
                 name.as_ptr(),
                 dir.as_ptr(),
             );
-            let errors = std::ffi::CStr::from_ptr(ffi::rpd_log(inst))
-                .to_string_lossy()
-                .into_owned();
+            let mut log = vec![0u8; ffi::LOG];
+            let n = ffi::rpd_log_take(inst, log.as_mut_ptr() as *mut c_char, log.len());
+            let errors = String::from_utf8_lossy(&log[..n.min(log.len())]).into_owned();
             let mut syms = [std::ptr::null_mut(); MAX_PARAMS];
             for (s, p) in syms.iter_mut().zip(&params) {
                 if let Ok(n) = CString::new(format!("param-{}", p.name)) {
@@ -264,6 +261,9 @@ impl Loaded {
                 0.0
             };
         }
+        let console = Console::new(hash, errors.clone());
+        console::keep(&console);
+        LOADED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Some(Loaded {
             inst,
             canvas,
@@ -274,6 +274,8 @@ impl Loaded {
             sent: [f32::NAN; MAX_PARAMS],
             errors,
             out: Box::new([ffi::Event::default(); ffi::EVENTS]),
+            console,
+            printed: Box::new([0; console::CHUNK]),
         })
     }
 
@@ -291,6 +293,11 @@ impl Loaded {
         &self.errors
     }
 
+    /// The patch's console (what it printed while it played; ticks that allocated).
+    pub fn console(&self) -> &Arc<Console> {
+        &self.console
+    }
+
     /// Sets parameter `i` to a position 0..1 along its range; the patch hears it at the next
     /// tick (and only if it changed).
     pub fn set_param(&mut self, i: usize, share: f32) {
@@ -303,7 +310,7 @@ impl Loaded {
         }
     }
 
-    /// Delivers the parameters that changed. Audio side; inside [`pool::enter`].
+    /// Delivers the parameters that changed. Audio side; inside [`Self::inside`].
     fn send_params(&mut self) {
         for i in 0..self.params.len() {
             let w = self.want[i];
@@ -318,17 +325,39 @@ impl Loaded {
         }
     }
 
-    /// Runs one tick: `input` and `output` are two planar channels of [`BLOCK`] frames. False
-    /// (and silence) while the pool grows. Audio side.
-    pub fn tick(&mut self, input: &[f32; 2 * BLOCK], output: &mut [f32; 2 * BLOCK]) -> bool {
-        if !pool::enter() {
-            output.fill(0.0);
-            return false;
-        }
+    /// Runs `f` as an audio-side call into Pd: counted for the pool, its parameters delivered
+    /// first, and afterwards what it printed moved to the console and any allocation it made
+    /// Pd do counted there.
+    fn inside(&mut self, f: impl FnOnce(&mut Self)) {
+        pool::enter();
+        let before = allocations();
         self.send_params();
-        // SAFETY: as above; the buffers are the sizes rpd_tick reads and writes.
-        unsafe { ffi::rpd_tick(self.inst, input.as_ptr(), output.as_mut_ptr()) };
+        f(self);
+        // SAFETY: as above; `printed` holds CHUNK bytes.
+        let n = unsafe {
+            ffi::rpd_log_take(
+                self.inst,
+                self.printed.as_mut_ptr() as *mut c_char,
+                console::CHUNK,
+            )
+        };
+        if n > 0 {
+            self.console.print(&self.printed[..n.min(console::CHUNK)]);
+        }
+        if allocations() != before {
+            self.console.allocated();
+        }
         pool::leave();
+    }
+
+    /// Runs one tick: `input` and `output` are two planar channels of [`BLOCK`] frames. Audio
+    /// side. (Always true: the pool no longer stops the patches while it grows.)
+    pub fn tick(&mut self, input: &[f32; 2 * BLOCK], output: &mut [f32; 2 * BLOCK]) -> bool {
+        let inst = self.inst;
+        self.inside(|_| {
+            // SAFETY: as above; the buffers are the sizes rpd_tick reads and writes.
+            unsafe { ffi::rpd_tick(inst, input.as_ptr(), output.as_mut_ptr()) };
+        });
         true
     }
 
@@ -353,13 +382,11 @@ impl Loaded {
                 value,
             } => (4, channel, pitch as i32, value as i32),
         };
-        if !pool::enter() {
-            return;
-        }
-        self.send_params();
-        // SAFETY: as above.
-        unsafe { ffi::rpd_midi_in(self.inst, kind, ch as i32, a, b) };
-        pool::leave();
+        let inst = self.inst;
+        self.inside(|_| {
+            // SAFETY: as above.
+            unsafe { ffi::rpd_midi_in(inst, kind, ch as i32, a, b) };
+        });
     }
 
     /// The MIDI the patch sent since the last call, in order. Audio side.
@@ -409,6 +436,7 @@ impl Drop for Loaded {
             ffi::rpd_midi_out(self.inst, scratch.as_mut_ptr(), ffi::EVENTS as c_int);
         }
         pool::give(&mut g, self.inst);
+        LOADED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -525,6 +553,55 @@ impl Voice {
         }
         loud
     }
+}
+
+// ---- The same patch in both builds ----
+
+/// A patch played through a fixed program, the same on the desktop and in the browser (the
+/// browser's `rl_pd_probe`), so the two builds of Pd can be compared sample for sample:
+/// `ticks` ticks of a stereo input made by plain arithmetic (two saws, nothing a maths
+/// library could round differently), its parameters at their defaults, middle C played at
+/// velocity 100 from the first tick, let go at the middle and G above played, and a CC 1 at 64
+/// a quarter of the way in. The output's two planar channels, tick after tick; `None` if the
+/// patch doesn't load.
+pub fn probe(text: &str, ticks: usize) -> Option<Vec<f32>> {
+    let mut p = Loaded::load_text(text)?;
+    let mut out = Vec::with_capacity(ticks * 2 * BLOCK);
+    let mut input = [0.0f32; 2 * BLOCK];
+    let mut output = [0.0f32; 2 * BLOCK];
+    let note = |pitch, velocity| Midi::Note {
+        channel: 0,
+        pitch,
+        velocity,
+    };
+    for t in 0..ticks {
+        for (i, x) in input.iter_mut().enumerate() {
+            let n = t * BLOCK + i % BLOCK;
+            *x = if i < BLOCK {
+                ((n % 109) as f32 / 54.5 - 1.0) * 0.5
+            } else {
+                ((n % 173) as f32 / 86.5 - 1.0) * 0.25
+            };
+        }
+        if t == 0 {
+            p.midi_in(note(60, 100));
+        }
+        if t == ticks / 4 {
+            p.midi_in(Midi::Cc {
+                channel: 0,
+                number: 1,
+                value: 64,
+            });
+        }
+        if t == ticks / 2 {
+            p.midi_in(note(60, 0));
+            p.midi_in(note(67, 100));
+        }
+        p.tick(&input, &mut output);
+        p.midi_out(|_| {});
+        out.extend_from_slice(&output);
+    }
+    Some(out)
 }
 
 #[cfg(test)]

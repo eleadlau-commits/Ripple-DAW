@@ -1,7 +1,8 @@
 // The grid controller's layout, box and lights. node --test app/web/lite/grid.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { gridPress, padNote, sceneCc, moveBox, paletteOf, lightsFor, createGrid, looksLikeGrid } from './grid.js';
+import { gridPress, padNote, sceneCc, moveBox, paletteOf, lightsFor, looksLikeGrid } from './grid.js';
+import { createSurfaces } from './surfaces/index.js';
 
 test('programmer layout: pads from the bottom row up, scene buttons on the right, arrows on top', () => {
   assert.deepEqual(gridPress('note', 81), { kind: 'pad', col: 0, row: 0 });
@@ -44,7 +45,8 @@ test('a grid controller launches the slot under a pad and moves its box', () => 
     launchSceneOf: (id) => launched.push(['scene', id]),
     setBox: (b) => { box = b; },
   };
-  const g = createGrid({ session, send: (d, m) => sent.push(m) });
+  const g = createSurfaces({ session, send: (d, m) => sent.push(m) });
+  g.state.mode = 'session';
   assert.ok(looksLikeGrid('Launchpad X'));
   assert.equal(g.handle({ type: 'note', number: 72, value: 1, device: 'Keys' }), false, 'not a grid');
   assert.equal(g.handle({ type: 'note', number: 72, value: 1, device: 'Launchpad X' }), true);
@@ -54,5 +56,7 @@ test('a grid controller launches the slot under a pad and moves its box', () => 
   assert.deepEqual(box, { track: 1, scene: 0 });
   g.handle({ type: 'cc', number: 89, value: 1, device: 'Launchpad X' });
   assert.deepEqual(launched.at(-1), ['scene', 'a']);
-  assert.ok(sent.length >= 72, 'lights sent');
+  g.refresh();
+  assert.ok(sent.filter((m) => m[0] === 0x90).length >= 64, 'every pad lit');
+  assert.ok(sent.some((m) => m[0] === 0xf0 && m[6] === 0x03), 'the scene buttons in RGB (Launchpad X SysEx)');
 });

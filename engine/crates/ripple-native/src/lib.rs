@@ -12,6 +12,7 @@ pub mod audio;
 pub mod clock;
 pub mod devices;
 pub mod export;
+pub mod external;
 pub mod files;
 pub mod link;
 pub mod midi;
@@ -20,6 +21,7 @@ pub mod plugin;
 pub mod routing;
 #[cfg(feature = "sim")]
 pub mod sim;
+pub mod surface;
 pub mod sync;
 pub mod tap;
 pub mod tempo_follow;
@@ -998,14 +1000,28 @@ pub enum Msg {
     Pdpatch {
         text: String,
     },
+    /// Every loaded patch's console (what it printed, ticks it allocated in): answered as
+    /// `{ type: 'pdconsole', list }` (ripple_pd::console::reports).
+    Pdconsole,
     /// A Hybrid Reverb's own impulse response: the sample `sample` to the device in `slot`.
     Deviceir {
         track: usize,
         slot: usize,
         sample: i64,
     },
+    /// Ping number `ping` for the External device with key `key` (its round trip, measured;
+    /// the result comes back in the status, [`external::status`]).
+    Externalping {
+        key: u32,
+        ping: u32,
+    },
     /// Which probes (Spectrum and Tuner devices, 0..`fx4::PROBES`) the status carries.
     Probes {
+        ids: Vec<usize>,
+    },
+    /// Which board slots (the CV devices' and MIDI Monitors', 0..`cv_io::BOARD_SLOTS`) the
+    /// status carries.
+    CvBoards {
         ids: Vec<usize>,
     },
     /// One Sampler zone (0..32), as `sampler`.
@@ -1062,6 +1078,15 @@ pub enum Msg {
         notes: Vec<u8>,
         #[serde(default)]
         maps: Option<Vec<midi::MapEntry>>,
+    },
+    /// A grid controller's pads as notes, played by native MIDI ([`surface`]): (pad note, the
+    /// note it plays) pairs, on `tracks`; none: its pads play nothing here.
+    Surfacepads {
+        device: String,
+        #[serde(default)]
+        pads: Vec<(u8, u8)>,
+        #[serde(default)]
+        tracks: Vec<usize>,
     },
     /// MPE input on or off for every MIDI input (one that sends its MPE Configuration Message
     /// is MPE anyway): [`mpe`].
@@ -1349,6 +1374,8 @@ pub struct Backend {
     midi_targets: Arc<midi::SharedTracks>,
     /// The notes and CCs the page maps to its controls (`midimapped`).
     midi_mapped: Arc<midi::Mapped>,
+    /// Grid controllers' pads as notes (`surfacepads`).
+    surface_pads: Arc<surface::Pads>,
     /// Where plug-ins are looked for.
     pub folders: Vec<PathBuf>,
     takes: Vec<Recording>,
@@ -1358,6 +1385,8 @@ pub struct Backend {
     /// The probes the status carries (Spectrum and Tuner devices), and room to read one.
     probes: Vec<usize>,
     probe_frames: Vec<f32>,
+    /// The CV devices' and MIDI Monitors' board slots the status carries.
+    cv_boards: Vec<usize>,
     probe_an: Option<(Box<ripple_engine::master::Spectrum>, Vec<f32>)>,
     /// The free device chains as last sent.
     devices: devices::Devices,
@@ -1398,11 +1427,13 @@ impl Backend {
             mode: ripple_vst3::Mode::Realtime,
             midi_targets: Default::default(),
             midi_mapped: Default::default(),
+            surface_pads: Default::default(),
             folders: ripple_vst3::standard_folders(),
             takes: Vec::new(),
             spectrum: None,
             probes: Vec::new(),
             probe_frames: Vec::new(),
+            cv_boards: Vec::new(),
             probe_an: None,
             devices: Default::default(),
             ara: Default::default(),
@@ -1985,6 +2016,11 @@ impl Backend {
             Msg::Pdpatch { text } => {
                 ripple_engine::kinds::pd_effect::register(&text);
             }
+            Msg::Pdconsole => {
+                let list = ripple_engine::kinds::pd_effect::consoles_json();
+                let list: Value = serde_json::from_str(&list).unwrap_or_else(|_| json!([]));
+                return Some(json!({ "type": "pdconsole", "list": list }));
+            }
             Msg::Deviceir {
                 track,
                 slot,
@@ -1993,6 +2029,15 @@ impl Backend {
                 if let Some(s) = self.sample_of(sample) {
                     let _ = self.ctl.device_ir(track, slot, &s);
                 }
+            }
+            Msg::CvBoards { ids } => {
+                use ripple_engine::kinds::cv_io::BOARD_SLOTS;
+                self.cv_boards = ids.into_iter().filter(|&i| i < BOARD_SLOTS).collect();
+                self.cv_boards.truncate(BOARD_SLOTS);
+            }
+            Msg::Externalping { key, ping } => {
+                let ok = ripple_engine::external::bus().is_some_and(|b| b.ask_ping(key, ping));
+                return Some(serde_json::json!({ "type": "externalping", "key": key, "ok": ok }));
             }
             Msg::Probes { ids } => {
                 self.probes = ids
@@ -2152,6 +2197,11 @@ impl Backend {
                 .midi_mapped
                 .mpe
                 .store(on, std::sync::atomic::Ordering::Relaxed),
+            Msg::Surfacepads {
+                device,
+                pads,
+                tracks,
+            } => self.surface_pads.set(&device, &pads, &tracks),
             Msg::Midimapped { ccs, notes, maps } => match maps {
                 Some(list) => self.midi_mapped.set_entries(list),
                 None => self.midi_mapped.set(&ccs, &notes),
@@ -2550,6 +2600,12 @@ impl Backend {
         self.midi_mapped.clone()
     }
 
+    /// Grid controllers' pads as notes, as the page last said (`surfacepads`), for
+    /// [`midi::MidiInputs::set_pads`].
+    pub fn surface_pads(&self) -> Arc<surface::Pads> {
+        self.surface_pads.clone()
+    }
+
     /// How its plug-ins run: offline for an export's engine ([`Backend::offline`]).
     pub fn mode(&self) -> ripple_vst3::Mode {
         self.mode
@@ -2671,8 +2727,19 @@ impl Backend {
                 })
                 .collect()
         };
+        // Each CV board slot asked for: its numbers.
+        let cv_boards: Vec<serde_json::Value> = self
+            .cv_boards
+            .iter()
+            .map(|&i| {
+                let mut words = [0.0f32; ripple_engine::kinds::cv_io::BOARD_WORDS];
+                ripple_engine::kinds::cv_io::board_read(i, &mut words);
+                json!({ "id": i, "words": words.to_vec() })
+            })
+            .collect();
         json!({
             "cpu": cpu,
+            "cvBoards": cv_boards,
             "probes": probes,
             "spectrum": spectrum,
             "type": "status",
@@ -2695,6 +2762,8 @@ impl Backend {
             "crashed": crashed,
             // What ARA plug-ins told so far: their edits (the song changed) and analyses.
             "ara": { "edits": self.ara_updates.edits, "analysed": self.ara_updates.analysed },
+            // The External devices' meters and pings, and the interface's channels.
+            "external": external::status(),
         })
     }
 }

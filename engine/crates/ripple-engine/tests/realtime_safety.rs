@@ -5344,3 +5344,603 @@ fn instruments_m22_never_allocate() {
     );
     assert!(heard > 200, "they played ({heard} blocks)");
 }
+
+/// Bug 3 (M22 referee): eight patch devices play while another thread loads enough patches to
+/// make Pd's pool of instances grow several times (as adding patch devices during playback
+/// does). Growing never stops a patch: every block is the patches' steady sound, and nothing
+/// allocates on the audio thread, Pd included.
+#[test]
+fn patches_play_on_while_the_pool_grows() {
+    use ripple_engine::chain::Order;
+    use ripple_engine::kinds::pd_effect;
+    use ripple_pd::patch::hash_floats;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 4,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    let gain = hash_floats(ripple_pd::register(pd_effect::GAIN_PATCH));
+    let mut v = vec![0.0; pd_effect::FLOATS];
+    v[0] = 1.0;
+    v[1..5].copy_from_slice(&gain);
+    v[5] = 0.5; // unity
+    let sample = Arc::new(Sample::new(vec![0.25; 480_000], vec![0.25; 480_000]));
+    for track in 0..4 {
+        ctl.send(Command::AddClip {
+            track,
+            clip: Clip::whole(1, 0, sample.clone()),
+        })
+        .unwrap();
+        for slot in 0..2 {
+            let d = ctl.device(pd_effect::CODE, true, &v);
+            ctl.send(Command::SetDevice {
+                track,
+                slot,
+                device: d,
+            })
+            .unwrap();
+        }
+        ctl.send(Command::SetDeviceOrder {
+            track,
+            order: Order::new(&[0, 1]),
+        })
+        .unwrap();
+    }
+    ctl.send(Command::Play).unwrap();
+    let (mut left, mut right) = (vec![0.0f32; 128], vec![0.0f32; 128]);
+    for _ in 0..8 {
+        engine.process(&mut left, &mut right);
+        ctl.collect();
+    }
+    let steady = left[127];
+    assert!(steady > 0.1, "the patches play ({steady})");
+    let made = ripple_pd::pool_counts().1;
+    let loader = std::thread::spawn(|| {
+        (0..3 * ripple_pd::GROW)
+            .map(|_| ripple_pd::Loaded::load_text(pd_effect::GAIN_PATCH).unwrap())
+            .collect::<Vec<_>>()
+    });
+    let (mut calls, mut pd_calls, mut blocks) = (0, 0, 0);
+    while !loader.is_finished() || blocks < 50 {
+        let pd_before = ripple_pd::allocations();
+        let ((), c) = watched(|| engine.process(&mut left, &mut right));
+        pd_calls += ripple_pd::allocations() - pd_before;
+        calls += c;
+        blocks += 1;
+        for x in &left {
+            assert!(
+                (x - steady).abs() < 1e-5,
+                "block {blocks}: {x} (steady {steady})"
+            );
+        }
+    }
+    let more = loader.join().unwrap();
+    assert!(
+        ripple_pd::pool_counts().1 >= made + 2 * ripple_pd::GROW,
+        "the pool grew"
+    );
+    assert_eq!(calls, 0, "allocated on the audio thread");
+    assert_eq!(pd_calls, 0, "Pd allocated on the audio thread");
+    drop(more);
+}
+
+/// The External Audio Effect and External Instrument on an interface (M23): sending to
+/// outputs, hearing inputs, pings (the effect's correlation spread over blocks, the
+/// instrument's note and attack), MIDI out, meters, new settings every few blocks of odd
+/// sizes, the transport starting and stopping: never an allocation or a free inside `process`.
+/// The interface's bus is one for the process: the tests that attach it take turns.
+static BUS_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn external_devices_never_allocate() {
+    let _turn = BUS_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    use ripple_engine::chain::{DeviceParams, Order, SLOTS};
+    use ripple_engine::external::{self, key_of, port_key};
+    use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::kinds::external_fx::{self, ExternalFxSettings};
+    use ripple_engine::kinds::external_instrument::{self as ei, ExternalInstrumentSettings};
+    use ripple_engine::sampler::Kind;
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 256,
+        tracks: 2,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 16_384,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    let bus = external::open();
+    let opened = bus.attach(4, 4);
+    engine.set_interface(true);
+    let fx = |mix: f32| ExternalFxSettings {
+        to: Some(2),
+        from: Some(2),
+        mix,
+        latency: 300,
+        key: key_of("rt-fx"),
+        ..Default::default()
+    };
+    let inst = |gain: f32| ExternalInstrumentSettings {
+        port: port_key("Rt Synth"),
+        channel: 1,
+        from: Some(0),
+        gain,
+        latency: 200,
+        key: key_of("rt-inst"),
+        ..Default::default()
+    };
+    let synth3 = |s: ExternalInstrumentSettings| {
+        let mut f = Box::new([0.0f32; SYNTH3_FLOATS]);
+        f[..ei::FLOATS].copy_from_slice(&s.to_floats());
+        f
+    };
+    for track in 0..2 {
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetInstrumentKind {
+        track: 1,
+        kind: Kind::named("externalInstrument"),
+    })
+    .unwrap();
+    ctl.send(Command::SetSynth3 {
+        track: 1,
+        kind: ei::CODE,
+        floats: synth3(inst(0.0)),
+    })
+    .unwrap();
+    let d = ctl.device(external_fx::CODE, true, &fx(1.0).to_floats());
+    ctl.send(Command::SetDevice {
+        track: 0,
+        slot: 0,
+        device: d,
+    })
+    .unwrap();
+    let holder = ctl.device(ei::PARAMS, true, &inst(0.0).to_floats());
+    ctl.send(Command::SetDevice {
+        track: 1,
+        slot: SLOTS,
+        device: holder,
+    })
+    .unwrap();
+    ctl.send(Command::SetDeviceOrder {
+        track: 0,
+        order: Order::new(&[0u16]),
+    })
+    .unwrap();
+    for track in 0..2 {
+        ctl.send(Command::AddMidiClip {
+            track,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: 48_000,
+                notes: Arc::new(Notes::new(
+                    (0..24)
+                        .map(|i| Note {
+                            start: i * 2000,
+                            len: 1500,
+                            pitch: 48 + (i % 12) as u8,
+                            velocity: 0.8,
+                        })
+                        .collect(),
+                )),
+            },
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    ctl.send(Command::Play).unwrap();
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let input = vec![0.1f32; 4 * 256];
+    let mut outs = [vec![0.0f32; 256], vec![0.0f32; 256]];
+    let (mut total, mut midi, mut sent) = (0, 0, 0);
+    let mut pings = 0u32;
+    for round in 0..600u32 {
+        if round % 150 == 10 {
+            // The page asks each for a ping (they claimed their meters as they first played).
+            pings += 1;
+            assert!(bus.ask_ping(key_of("rt-fx"), pings));
+            assert!(bus.ask_ping(key_of("rt-inst"), pings));
+        }
+        if round.is_multiple_of(7) {
+            let share = (round % 10) as f32 / 10.0;
+            ctl.send(Command::SetDeviceParams {
+                track: 0,
+                slot: 0,
+                params: Box::new(DeviceParams::new(true, &fx(share).to_floats())),
+            })
+            .unwrap();
+            ctl.send(Command::SetSynth3 {
+                track: 1,
+                kind: ei::CODE,
+                floats: synth3(inst(-share)),
+            })
+            .unwrap();
+        }
+        if round % 200 == 120 {
+            ctl.send(Command::Stop).unwrap();
+        }
+        if round % 200 == 160 {
+            ctl.send(Command::Play).unwrap();
+        }
+        let n = [128, 64, 256, 1, 333][round as usize % 5].min(256);
+        let f0 = engine.clock();
+        for c in 0..4 {
+            bus.put_input(f0, c, &input[c * 256..c * 256 + n]);
+        }
+        bus.input_until(f0 + n as u64);
+        let ((), calls) = watched(|| {
+            engine.process_with_input(
+                Input {
+                    data: &input[..4 * n],
+                    channels: 4,
+                    frames: n,
+                },
+                &mut left[..n],
+                &mut right[..n],
+            )
+        });
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        for (c, o) in outs.iter_mut().enumerate() {
+            o[..n].fill(0.0);
+            bus.take_output(f0, 2 + c, &mut o[..n]);
+        }
+        sent += outs[0][..n].iter().any(|x| *x != 0.0) as u32;
+        while bus.pop_midi().is_some() {
+            midi += 1;
+        }
+        ctl.collect();
+    }
+    engine.set_interface(false);
+    bus.detach(opened);
+    assert_eq!(total, 0, "an External device allocated on the audio thread");
+    assert!(sent > 100, "the effect sent ({sent} blocks)");
+    assert!(midi > 20, "the instrument played MIDI ({midi} messages)");
+    let done = |k: &str| bus.find_meter(key_of(k)).map(|m| m.last_ping().0);
+    assert_eq!(done("rt-fx"), Some(4), "the effect's pings finished");
+    assert_eq!(done("rt-inst"), Some(4), "the instrument's pings finished");
+}
+
+/// M23 (workstream 3): the CV set and MIDI Monitor on an interface (the bus of
+/// `ripple_engine::external` attached, inputs put in ahead of each block as the callback does):
+/// every CV effect writing its outputs and reading its inputs, the modulators moving a device,
+/// the MIDI Monitor listing a clip's notes, CV Instrument playing and calibrating, CV Triggers
+/// firing; settings moving every few blocks, blocks of odd sizes.
+#[test]
+fn cv_set_and_midi_monitor_never_allocate() {
+    use ripple_engine::chain::{DeviceParams, MacroMap, Order, RackLayout};
+    use ripple_engine::external;
+    use ripple_engine::instrument::SYNTH3_FLOATS;
+    use ripple_engine::kinds::{
+        cv_clock, cv_follower, cv_in, cv_instrument, cv_lfo, cv_shaper, cv_triggers, cv_utility,
+        midi_monitor,
+    };
+    use ripple_engine::modulators::{FollowerSettings, LfoSettings};
+    use ripple_engine::sampler::Kind;
+
+    // The bus, made on the control side as the callback's end makes it.
+    let _turn = BUS_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let bus = external::open();
+    let opened = bus.attach(4, 16);
+    let (mut engine, mut ctl) = new(Config {
+        max_block: 512,
+        tracks: 3,
+        clips_per_track: 2,
+        queue: 2048,
+        record_buffer: 4096,
+        max_latency: 8192,
+        returns: RETURNS,
+        voices: 8,
+        workers: 0,
+    });
+    engine.set_interface(true);
+    for track in 0..3 {
+        ctl.send(Command::SetInstrument {
+            track,
+            synth: Some(SynthSettings::default()),
+        })
+        .unwrap();
+        let notes = (0..24)
+            .map(|i| Note {
+                start: i * 2000,
+                len: 1500 + (i % 3) * 1000,
+                pitch: 36 + (i % 12) as u8,
+                velocity: 0.8,
+            })
+            .collect();
+        ctl.send(Command::AddMidiClip {
+            track,
+            clip: MidiClip {
+                id: 1,
+                start: 0,
+                len: 48_000,
+                notes: Arc::new(Notes::new(notes)),
+            },
+        })
+        .unwrap();
+    }
+    for (track, code) in [(1, cv_instrument::CODE), (2, cv_triggers::CODE)] {
+        ctl.send(Command::SetInstrumentKind {
+            track,
+            kind: Kind::from_index(code as u32),
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    let settings = |round: u32| -> Vec<(u16, Vec<f32>)> {
+        let x = (round % 10) as f32 / 10.0;
+        let flag = |k: u32| round.is_multiple_of(k);
+        vec![
+            (
+                midi_monitor::CODE,
+                vec![(round % 11 != 5) as u32 as f32, 9.0],
+            ),
+            (
+                cv_utility::CODE,
+                cv_utility::CvUtilitySettings {
+                    in_a: 1,
+                    in_b: 2,
+                    gain_a: 2.0 * x - 1.0,
+                    offset_a: 10.0 * x - 5.0,
+                    mode: cv_utility::Mode::from_index(round % 6),
+                    mix: x,
+                    rise_ms: 100.0 * x,
+                    fall_ms: 50.0 * x,
+                    out_a: 3,
+                    out_b: 4,
+                    quantize: flag(2),
+                    slot: 10.0,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                cv_lfo::CODE,
+                cv_lfo::CvLfoSettings {
+                    lfo: LfoSettings {
+                        on: true,
+                        wave: round % 7,
+                        sync: flag(3),
+                        hz: 0.1 + 20.0 * x,
+                        jitter: x,
+                        smooth: x,
+                        ..Default::default()
+                    },
+                    bipolar: flag(2),
+                    out: 5,
+                    slot: 11.0,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (cv_shaper::CODE, {
+                let mut s = cv_shaper::CvShaperSettings {
+                    trigger: [
+                        cv_shaper::Trigger::Free,
+                        cv_shaper::Trigger::Retrigger,
+                        cv_shaper::Trigger::OneShot,
+                    ][(round % 3) as usize],
+                    out: 6,
+                    slot: 12.0,
+                    ..Default::default()
+                };
+                s.shape.sync = flag(2);
+                s.shape.smooth = x;
+                s.to_floats().to_vec()
+            }),
+            (
+                cv_follower::CODE,
+                cv_follower::CvFollowerSettings {
+                    follow: FollowerSettings {
+                        on: true,
+                        rise_ms: 1.0 + 50.0 * x,
+                        ..Default::default()
+                    },
+                    out: 7,
+                    slot: 13.0,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                cv_in::CODE,
+                cv_in::CvInSettings {
+                    input: 1,
+                    smooth_ms: 20.0 * x,
+                    bipolar: flag(2),
+                    slot: 14.0,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                cv_clock::CLOCK_IN,
+                cv_clock::ClockInSettings {
+                    input: 2,
+                    ppqn: cv_clock::PPQN[(round % 8) as usize / 4 * 6],
+                    slot: 15.0,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+            (
+                cv_clock::CLOCK_OUT,
+                cv_clock::ClockOutSettings {
+                    out: 8,
+                    ppqn: cv_clock::PPQN[(round % 8) as usize],
+                    width: 0.05 + 0.9 * x,
+                    reset: 9,
+                    run: 10,
+                    slot: 16.0,
+                    ..Default::default()
+                }
+                .to_floats()
+                .to_vec(),
+            ),
+        ]
+    };
+    let instrument = |round: u32| -> (Vec<f32>, Vec<f32>) {
+        let x = (round % 10) as f32 / 10.0;
+        let mut cv = cv_instrument::CvInstrumentSettings {
+            pitch_out: 11,
+            gate_out: 12,
+            mod_out: 13,
+            mod_source: [
+                cv_instrument::ModSource::Velocity,
+                cv_instrument::ModSource::Envelope,
+                cv_instrument::ModSource::Bend,
+            ][(round % 3) as usize],
+            glide_ms: 100.0 * x,
+            legato: round.is_multiple_of(2),
+            cal_in: 3,
+            // A calibration starts each time this moves.
+            cal_run: (round / 300) as f32,
+            slot: 17.0,
+            ..Default::default()
+        };
+        if round % 600 > 300 {
+            cv.calibration = Some(cv_instrument::Calibration {
+                a: 0.98,
+                b: 5.0,
+                cents: [x; cv_instrument::CAL_POINTS],
+            });
+        }
+        let mut trig = cv_triggers::CvTriggersSettings {
+            gate: round.is_multiple_of(2),
+            velocity: round.is_multiple_of(3),
+            slot: 18.0,
+            ..Default::default()
+        };
+        for (k, o) in trig.outs.iter_mut().enumerate() {
+            *o = 3 + k as u8;
+        }
+        (cv.to_floats().to_vec(), trig.to_floats().to_vec())
+    };
+    let mut left = vec![0.0f32; 512];
+    let mut right = vec![0.0f32; 512];
+    let mut input = [vec![0.0f32; 512], vec![0.0f32; 512], vec![0.0f32; 512]];
+    let mut total = 0;
+    let mut phase = 0.0f32;
+    for round in 0..1200u32 {
+        if round.is_multiple_of(3) {
+            let fresh = round.is_multiple_of(150);
+            let all = settings(round);
+            for (slot, (code, v)) in all.iter().enumerate() {
+                if fresh {
+                    let device = ctl.device(*code, true, v);
+                    assert!(device.is_some(), "kind {code}");
+                    ctl.send(Command::SetDevice {
+                        track: 0,
+                        slot,
+                        device,
+                    })
+                    .unwrap();
+                } else {
+                    ctl.send(Command::SetDeviceParams {
+                        track: 0,
+                        slot,
+                        params: Box::new(DeviceParams::new(round % 9 != 4, v)),
+                    })
+                    .unwrap();
+                }
+            }
+            if fresh {
+                let order: Vec<u16> = (0..all.len() as u16).collect();
+                ctl.send(Command::SetDeviceOrder {
+                    track: 0,
+                    order: Order::new(&order),
+                })
+                .unwrap();
+                // The CV modulators move the LFO's level.
+                for slot in [1usize, 3, 4, 5] {
+                    let mut maps = RackLayout::default();
+                    maps.maps[0] = MacroMap {
+                        macro_index: 0,
+                        target: 2,
+                        param: cv_lfo::FLOATS as u32 - 5,
+                        min: 0.0,
+                        max: 10.0,
+                        log: false,
+                        ..MacroMap::default()
+                    };
+                    maps.map_count = 1;
+                    ctl.send(Command::SetRackLayout {
+                        track: 0,
+                        slot,
+                        layout: Box::new(maps),
+                    })
+                    .unwrap();
+                }
+            }
+            let (cv, trig) = instrument(round);
+            for (track, code, v) in [(1, cv_instrument::CODE, cv), (2, cv_triggers::CODE, trig)] {
+                let mut floats = Box::new([0.0f32; SYNTH3_FLOATS]);
+                floats[..v.len()].copy_from_slice(&v);
+                ctl.send(Command::SetSynth3 {
+                    track,
+                    kind: code,
+                    floats,
+                })
+                .unwrap();
+            }
+        }
+        if round % 100 == 10 {
+            ctl.send(Command::Play).unwrap();
+        }
+        if round % 100 == 95 {
+            ctl.send(Command::Stop).unwrap();
+        }
+        let n = [128, 64, 512, 1, 333][round as usize % 5];
+        // The interface's inputs for this block: an oscillator, a clock and a level.
+        let frame = engine.clock();
+        for i in 0..n {
+            phase = (phase + 220.0 / 48_000.0).fract();
+            input[0][i] = 0.3 * (2.0 * phase - 1.0);
+            input[1][i] = if (frame as usize + i) % 1000 < 500 {
+                0.5
+            } else {
+                0.0
+            };
+            input[2][i] = 0.2;
+        }
+        let ((), calls) = watched(|| {
+            for (c, xs) in input.iter().enumerate() {
+                bus.put_input(frame, c, &xs[..n]);
+            }
+            bus.input_until(frame + n as u64);
+            engine.process(&mut left[..n], &mut right[..n]);
+        });
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        ctl.collect();
+    }
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert_eq!(ctl.status().leaked(), 0);
+    // It did its work: the MIDI Monitor listed notes, the clock heard a tempo.
+    use ripple_engine::kinds::cv_io::board_get;
+    assert!(
+        board_get(8, 0) > 0.0,
+        "the MIDI Monitor listed the clip's notes"
+    );
+    bus.detach(opened);
+    drop(engine);
+}

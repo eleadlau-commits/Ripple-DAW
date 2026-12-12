@@ -2,8 +2,12 @@
 // page's clock, the few WASI calls Rust's standard library makes (wasi_snapshot_preview1), and
 // `wasi.thread-spawn`, which starts one of the engine's worker threads as a Web Worker running
 // the same module on the same memory (engine-thread.js). Used on the AudioWorklet's thread, in
-// the Web Workers and in the Node tests alike, so it keeps to what all three have.
+// the Web Workers and in the Node tests alike, so it keeps to what all three have. Its patch
+// devices' calls into Pure Data (`rpd_*`) go to the AudioWorklet's PdBridge; a worker thread
+// has none (answers "no Pd"), and never makes them: the engine runs a song with a patch on the
+// AudioWorklet's thread alone.
 import { WASM_ENV } from './wasmenv.js';
+import { PD_NONE } from './pd-bridge.js';
 
 // The memory the page makes for it: 64 MB to start (the module asks for that much: engine
 // .cargo/config.toml), growing up to 2 GB (the module allows 4).
@@ -15,12 +19,12 @@ export function threadsMemory() {
 }
 
 // `spawn(startArg)` starts a thread and returns its id (above 0), or a negative number when it
-// can't.
-export function wasiImports(memory, spawn = () => -1) {
+// can't. `pd`: the PdBridge on the AudioWorklet's thread (none on a worker).
+export function wasiImports(memory, spawn = () => -1, pd = null) {
   const now = WASM_ENV.env.rl_now;
   const view = () => new DataView(memory.buffer);
   return {
-    env: { memory, rl_now: now },
+    env: { memory, rl_now: now, ...(pd ? pd.imports() : PD_NONE) },
     wasi: { 'thread-spawn': (arg) => spawn(arg) },
     wasi_snapshot_preview1: {
       // Hash seeds only (Rust's HashMap; the engine keeps its own random numbers).

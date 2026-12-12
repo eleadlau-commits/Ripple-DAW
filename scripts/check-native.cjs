@@ -75,6 +75,40 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     for (let i = 0; i < n; i++) b.writeFloatLE(0.5 * Math.sin((2 * Math.PI * 440 * i) / 48000), 44 + 4 * i);
     return route.fulfill({ contentType: 'application/octet-stream', body: b });
   });
+  // Separate to Stems, done by the app (ripple-plugin-stems's jobs): the model is not here
+  // yet (the app downloads it), the job goes download, run, done, and its stems are a quarter
+  // of the recording each.
+  const stemCalls = [];
+  let stemJob = null;
+  await page.route(/\/stems(\/model|\/result)?(\?.*)?$/, async (route) => {
+    const u = new URL(route.request().url());
+    const m = route.request().method();
+    stemCalls.push(`${m} ${u.pathname}${u.search}`);
+    const json = (v) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(v) });
+    if (u.pathname === '/stems/model') return json({ present: false, size: 174264731, name: 'htdemucs-v1.onnx' });
+    if (u.pathname === '/stems' && m === 'POST') {
+      const body = route.request().postDataBuffer();
+      const frames = body.readUInt32LE(0);
+      assert.equal(body.length, 4 + 8 * frames, 'the recording goes up as frames, left, right');
+      stemJob = { frames, body, polls: 0 };
+      return json({ job: 3 });
+    }
+    if (u.pathname === '/stems' && m === 'DELETE') return json({});
+    if (u.pathname === '/stems') {
+      const k = ++stemJob.polls;
+      return json(k === 1 ? { phase: 'download', share: 0.5 } : k === 2 ? { phase: 'run', share: 0.5 } : { phase: 'done', share: 1 });
+    }
+    if (u.pathname === '/stems/result') {
+      const { frames, body } = stemJob;
+      const b = Buffer.alloc(8 + 4 * 8 * frames);
+      b.writeUInt32LE(frames, 0); b.writeUInt32LE(4, 4);
+      for (let s = 0; s < 4; s++) for (let i = 0; i < 2 * frames; i++) b.writeFloatLE(body.readFloatLE(4 + 4 * i) / 4, 8 + 4 * (2 * frames * s + i));
+      return route.fulfill({ contentType: 'application/octet-stream', body: b });
+    }
+    return route.fulfill({ status: 404, body: 'no' });
+  });
+  const webModels = [];
+  page.on('request', (r) => { if (/htdemucs-v1\.onnx|ort\.webgpu|ort-wasm/.test(r.url())) webModels.push(r.url()); });
   await page.route('**/takes', (route) => {
     const n = 4800;
     const b = Buffer.alloc(4 + 16 + 8 * n);
@@ -137,7 +171,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, cpu: cpuOf(window.__cpuWatch ?? null) });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1 }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -307,6 +341,36 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => document.querySelector('#devices .device.tuner [data-tuner]')?.textContent.startsWith('A3 0c'), null, { timeout: 5000 });
     await page.evaluate(() => { window.__probes = []; });
     await page.click('#devices .device.tuner .dev-remove');
+    // The External Audio Effect on the interface (4 in, 4 out): Audio To and From, then Ping
+    // asks the app ('externalping', by the key of its id); the round trip the status brings is
+    // saved as its latency (one undo step), and its number reaches the engine.
+    {
+      await page.evaluate(() => { window.__external = { open: true, ins: 4, outs: 4, meters: [] }; });
+      await new Promise((r) => setTimeout(r, 300));
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="externalFx"]');
+      await page.waitForSelector('#devices .device.external-fx [data-route="audioTo"] select');
+      const outs = await page.$$eval('#devices .device.external-fx [data-route="audioTo"] option', (o) => o.map((x) => x.value));
+      assert.ok(outs.includes('3/4') && outs.includes('4'), outs.join());
+      await page.selectOption('#devices .device.external-fx [data-route="audioTo"] select', '3/4');
+      await page.waitForSelector('#devices .device.external-fx [data-route="audioFrom"] select');
+      await page.selectOption('#devices .device.external-fx [data-route="audioFrom"] select', '3/4');
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx')?.audioFrom === '3/4');
+      assert.ok(!(await page.locator('#devices .device.external-fx .ext-ping').isDisabled()), 'Ping works in the desktop app');
+      await page.click('#devices .device.external-fx .ext-ping');
+      const ask = await page.waitForFunction(() => window.__sent.findLast((m) => m.type === 'externalping'), null, { timeout: 5000 }).then((h) => h.jsonValue());
+      const want = await page.evaluate(async () => {
+        const { keyOf } = await import('/core/devices/external-fx.js');
+        return keyOf(ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx').id);
+      });
+      assert.equal(ask.key, want, 'the ping names the device by its key');
+      await page.evaluate((m) => { window.__external.meters = [{ key: m.key, out: 0.5, in: 0.25, ping: m.ping, result: 854 }]; }, ask);
+      await page.waitForFunction(() => ripple.song.tracks()[0].devices.find((d) => d.kind === 'externalFx')?.latency === 854, null, { timeout: 5000 });
+      await page.waitForFunction(() => window.__sent.some((m) => m.type === 'devices' && m.track === 0 && m.units.some((u) => u.code === 69 && u.floats[9] === 854)), null, { timeout: 5000 });
+      assert.match(await page.textContent('#devices .device.external-fx .ext-ping-note'), /Round trip 17\.79 ms/);
+      await page.click('#devices .device.external-fx .dev-remove');
+      await page.evaluate(() => { window.__external = null; });
+    }
     await page.click('.head >> nth=1 >> .name');
     await page.waitForFunction(() => ripple.ui.lane === 1);
     await page.click('#devices .inst-choice[data-kind="analog"]');
@@ -798,6 +862,64 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForSelector('#devices .device.pdpatch .param >> text=mix');
     await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, pdMark);
     await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
+
+    // Separate to Stems in the app: the app's own Demucs, not ONNX Runtime Web. The prompt
+    // says what the app downloads; the progress follows the app's job; four stem tracks that
+    // add up to the clip, kept in the song's Stems folder; one undo.
+    {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      const clips = await page.evaluate(() => ripple.song.clips().length);
+      const kept = written.filter((w) => w.folder === 'Stems').length;
+      await page.evaluate(() => { const c = ripple.song.clips().find((x) => x.name === 'Bass'); ripple.ui.sel = new Set([c.id]); ripple.convert.separateClips(); });
+      await page.waitForSelector('.ml-box .ml-go');
+      assert.match(await page.textContent('.ml-box'), /Demucs v4 \(htdemucs\) once \(174 MB\)/, 'the app downloads only the model');
+      await page.click('.ml-box .ml-go');
+      await page.waitForFunction((n) => ripple.song.clips().length === n + 4, clips, { timeout: 20000 });
+      const sep = await page.evaluate(async () => {
+        const stems = ripple.song.clips().filter((c) => / \((Vocals|Drums|Bass|Other)\)$/.test(c.name));
+        const src = ripple.song.clips().find((c) => c.name === 'Bass');
+        const a = (await ripple.song.media(src.media)).buffer.getChannelData(0);
+        const sum = new Float32Array(a.length);
+        for (const c of stems) { const x = (await ripple.song.media(c.media)).buffer.getChannelData(0); for (let i = 0; i < a.length; i++) sum[i] += x[i]; }
+        let worst = 0;
+        for (let i = 0; i < a.length; i++) worst = Math.max(worst, Math.abs(sum[i] - a[i]));
+        return { names: stems.map((c) => c.name), worst, label: ripple.song.undos.at(-1).label };
+      });
+      assert.deepEqual(sep.names.sort(), ['Bass (Bass)', 'Bass (Drums)', 'Bass (Other)', 'Bass (Vocals)']);
+      assert.ok(sep.worst < 1e-4, `the stems add up to the clip (${sep.worst})`);
+      assert.equal(sep.label, 'Separate to stems');
+      assert.ok(stemCalls.includes('POST /stems?quality=fast') && stemCalls.includes('GET /stems/result?job=3'), stemCalls.join(', '));
+      assert.deepEqual(webModels, [], 'ONNX Runtime Web and the model are not fetched by the page');
+      assert.equal(written.filter((w) => w.folder === 'Stems').length - kept, 4, "the stems are in the song's Stems folder");
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      assert.equal(await page.evaluate(() => ripple.song.clips().length), clips);
+    }
+
+    // The controller surface in the desktop app: Push 2's User port output appears in the
+    // status, it is put in User mode, its pads and buttons are taken (not played as themselves),
+    // and in Note mode the page hands the app the pads' notes (surfacepads), so the app plays a
+    // pad itself: the page then only lights it and doesn't play it again.
+    await page.evaluate(() => { window.__sent.length = 0; window.__midiOuts = ['Synth', 'MIDIOUT2 (Ableton Push 2)']; });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midiout' && m.device === 'MIDIOUT2 (Ableton Push 2)' && m.data.join() === '240,0,33,29,1,1,10,1,247'), null, { timeout: 5000 });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midimapped' && m.maps?.some((x) => x.device === 'MIDIIN2 (Ableton Push 2)' && x.type === 'note' && x.number === 36)), null, { timeout: 5000 });
+    await page.evaluate(() => {
+      window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 50, value: 1 });
+      window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 50, value: 0 });
+    });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'surfacepads' && m.device === 'MIDIOUT2 (Ableton Push 2)' && m.pads.length === 64 && m.pads.some((x) => x[0] === 36 && x[1] === 48)), null, { timeout: 5000 });
+    await page.evaluate(() => {
+      window.__sent.length = 0;
+      window.__ripple({ type: 'midiin', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, pitch: 36, velocity: 100, t: 0 });
+      window.__ripple({ type: 'midiin', device: 'MIDIIN2 (Ableton Push 2) (pads)', channel: 0, pitch: 48, velocity: 100, t: 0 });
+    });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'midiout' && m.device === 'MIDIOUT2 (Ableton Push 2)' && m.data[0] === 0x90 && m.data[1] === 36), null, { timeout: 5000 });
+    assert.ok(await page.evaluate(() => !window.__sent.some((m) => m.type === 'note')), 'the app played the pad: the page doesn\'t');
+    await page.evaluate(() => {
+      window.__ripple({ type: 'midiin', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, pitch: 36, velocity: 0, t: 0.1 });
+      window.__ripple({ type: 'midiin', device: 'MIDIIN2 (Ableton Push 2) (pads)', channel: 0, pitch: 48, velocity: 0, t: 0.1 });
+      window.__ripple({ type: 'midicc', device: 'MIDIIN2 (Ableton Push 2)', channel: 0, kind: 0, number: 51, value: 1 });
+    });
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'surfacepads' && m.pads.length === 0), null, { timeout: 5000 });
 
     assert.deepEqual(errors, []);
     console.log('native: ok');

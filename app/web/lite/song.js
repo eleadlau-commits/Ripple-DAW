@@ -13,6 +13,7 @@ import { parseWav } from './wavetables.js';
 import { changedRegion, splice } from './warp.js';
 import * as A from '../../../core/arrange.js';
 import { araLanes, araTracks } from './ara.js';
+import { pdJobOf } from './pd-web.js';
 
 // How often a throttled live change redraws the page (Song.live).
 const LIVE_EMIT_MS = 50;
@@ -1537,6 +1538,7 @@ export class Song {
       tempo: { bpm: tempo.bpm, beats: tempo.beats, unit: L.meterUnit(tempo.unit), offset: Math.round(tempo.startOffset * RATE) },
       tempoMap: tempoMapMessage(tempo),
       start: Math.round(start * RATE), end: Math.round(end * RATE),
+      pd: await pdJobOf(this.engine, this.world, this.roomId), // the song's patches (render.js)
     };
   }
 
