@@ -990,6 +990,12 @@ pub enum Msg {
         code: u8,
         sample: i64,
     },
+    /// A patch device's Pure Data patch (its text): kept by its number, which the device's
+    /// numbers name (`ripple_pd::register`), so a device made later loads it. Sent ahead of the
+    /// devices and instruments that name it.
+    Pdpatch {
+        text: String,
+    },
     /// A Hybrid Reverb's own impulse response: the sample `sample` to the device in `slot`.
     Deviceir {
         track: usize,
@@ -1973,6 +1979,9 @@ impl Backend {
                     code,
                     sample,
                 });
+            }
+            Msg::Pdpatch { text } => {
+                ripple_engine::kinds::pd_effect::register(&text);
             }
             Msg::Deviceir {
                 track,

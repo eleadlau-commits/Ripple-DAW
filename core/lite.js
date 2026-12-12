@@ -679,7 +679,10 @@ export function autoName(t, key) {
     const same = flatDevices(t.devices).filter((d) => d.kind === kind);
     const n = same.findIndex((d) => d.id === dk.id);
     const macro = a && isRackKind(kind) && /^macro\d+$/.test(dk.field) && findDevice(t.devices, dk.id)?.macros?.[Number(dk.field.slice(5))]?.name;
-    const name = macro ? `${findDevice(t.devices, dk.id).name}: ${macro}` : a?.name ?? key;
+    // A patch device's parameters are named by its patch (DEVICE_KINDS paramName).
+    const own = DEVICE_KINDS[kind]?.paramName?.(findDevice(t.devices, dk.id) || t[INSTRUMENTS[kind]?.field], dk.field);
+    const named = own ? `${DEVICE_KINDS[kind].name}: ${own}` : null;
+    const name = macro ? `${findDevice(t.devices, dk.id).name}: ${macro}` : named ?? a?.name ?? key;
     return same.length > 1 && n >= 0 && !macro ? `${name} ${n + 1}` : name;
   }
   const p = plugOfKey(key);

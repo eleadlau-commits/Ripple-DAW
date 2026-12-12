@@ -626,6 +626,22 @@ const shot = process.argv[3];
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
       await page.waitForFunction((k) => !ripple.song.tracks()[0].devices.some((d) => d.kind === k), key);
     }
+    // A Patch Effect in the browser (no Pd here): its card says the sound passes through, has a
+    // knob for each of its patch's parameters and no Edit in Pd, and the level stays as it was.
+    {
+      const mark = await page.evaluate(() => ripple.song.undos.length);
+      await page.click('#devices .add-device-btn');
+      await page.click('#devices .add-device-menu [data-add="pdEffect"]');
+      await page.waitForSelector('#devices .device.pdpatch .pd-note');
+      assert.match(await page.textContent('#devices .device.pdpatch .pd-note'), /passes through/);
+      assert.equal(await page.locator('#devices .device.pdpatch .pd-edit').count(), 0, 'no Edit in Pd in the browser');
+      assert.ok(await page.locator('#devices .device.pdpatch .pd-load').count() === 1, 'Load… is there');
+      await page.waitForSelector('#devices .device.pdpatch .param >> text=gain');
+      const level = await levelOf();
+      assert.ok(Math.abs(20 * Math.log10(Math.max(level, 1e-6) / plain)) < 1, `the patch passes the sound through: ${plain} → ${level}`);
+      await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
+      await page.waitForFunction(() => !ripple.song.tracks()[0].devices.some((d) => d.kind === 'pdEffect'));
+    }
     // Round four (devices4.js cards): each comes in from "+" with its card and picture, on and
     // last; the ones that colour the sound loudly change the level; then each goes again.
     const hard4 = {
@@ -1112,6 +1128,7 @@ const shot = process.argv[3];
     await page.click('#devices .smp-flags [data-flag="loop"]');
     await page.waitForFunction(() => ripple.song.tracks()[5].sampler.loop);
     await page.evaluate(() => { ripple.engine.status.peaks[5] = 0; });
+    await page.locator('#devices .smp-play').scrollIntoViewIfNeeded(); // the card may be taller than the panel
     const play = await page.locator('#devices .smp-play').boundingBox();
     await page.mouse.move(play.x + 5, play.y + 5);
     await page.mouse.down();
