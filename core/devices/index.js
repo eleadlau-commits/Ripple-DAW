@@ -54,3 +54,13 @@ export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS, registerDevice, registerInst
 import './pd-effect.js';
 import './pd-midi.js';
 import './pd-instrument.js';
+// The CV set (Max for Live's CV Tools' analogue) and MIDI Monitor (M23).
+import './cv-utility.js';
+import './cv-lfo.js';
+import './cv-shaper.js';
+import './cv-follower.js';
+import './cv-in.js';
+import './cv-clock.js';
+import './cv-instrument.js';
+import './cv-triggers.js';
+import './midi-monitor.js';

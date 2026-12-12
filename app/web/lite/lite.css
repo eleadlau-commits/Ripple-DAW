@@ -376,7 +376,7 @@ button.ses-rec.on, button.ses-arr-rec.on { background: #ff4d5e; border-color: #f
 .pp-field, .pp-check { display: flex; align-items: center; gap: 4px; color: var(--muted); }
 .pp-check input { accent-color: var(--accent); margin: 0; }
 /* ---- What a track plays; the Sampler and the Drum Rack ---- */
-.inst-pick { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3px; margin-top: 2px; }
+.inst-pick { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3px; margin-top: 2px; /* It scrolls in its column once the instruments outgrow the panel. */ flex: 0 1 auto; min-height: 0; overflow-y: auto; align-content: start; }
 button.inst-choice { padding: 2px 3px; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; text-align: center; border-radius: 5px; background: #0d0f14; color: var(--muted); border-color: transparent; }
 button.inst-choice:hover:not(:disabled) { color: var(--text); border-color: var(--line); }
 button.inst-choice.on { background: var(--accent); color: #031316; border-color: var(--accent); font-weight: 600; }
@@ -987,3 +987,14 @@ button.pt-aud { width: 22px; height: 22px; padding: 0; align-self: center; font-
 button.pt-aud.on { background: var(--c); border-color: var(--c); color: #0d0f14; }
 .pt-sel { position: absolute; background: rgba(255, 255, 255, 0.18); outline: 1px solid rgba(255, 255, 255, 0.6); pointer-events: none; border-radius: 2px; }
 .pt-ph { position: absolute; top: 0; bottom: 0; width: 1px; left: calc(var(--nw) + (100% - var(--nw)) * var(--ph, 0)); background: #fff; opacity: 0.8; pointer-events: none; }
+
+/* The CV set and MIDI Monitor (core/devices/cv-*.js, midi-monitor.js). */
+.cv-select { font-size: 11px; max-width: 84px; padding: 2px 4px; background: #0d0f14; color: var(--text); border: 1px solid var(--line); border-radius: 5px; }
+.cv-reading { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); align-self: center; white-space: nowrap; }
+.cv-note { font-size: 11px; color: var(--muted, #8a90a0); max-width: 260px; align-self: center; }
+.cv-triggers { display: grid; grid-template-columns: repeat(4, auto); gap: 4px 10px; }
+.cv-trigger { display: flex; gap: 4px; align-items: end; }
+.midi-monitor-list { display: flex; flex-direction: column; min-width: 380px; max-height: 220px; overflow-y: auto; font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.midi-monitor-row { display: grid; grid-template-columns: 150px 120px 60px 50px; gap: 6px; padding: 1px 4px; color: var(--text); }
+.midi-monitor-row:nth-child(odd) { background: rgba(255, 255, 255, 0.03); }
+.midi-monitor-row.empty { display: block; color: var(--muted, #8a90a0); }

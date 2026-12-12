@@ -126,6 +126,8 @@ const ZONE_SETTINGS: usize = 9;
 const PAD_SETTINGS: usize = 12;
 
 mod sound4;
+// The CV set's and MIDI Monitor's board (M23).
+mod cv;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
