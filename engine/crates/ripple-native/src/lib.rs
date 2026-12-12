@@ -20,6 +20,7 @@ pub mod plugin;
 pub mod routing;
 #[cfg(feature = "sim")]
 pub mod sim;
+pub mod surface;
 pub mod sync;
 pub mod tap;
 pub mod tempo_follow;
@@ -1063,6 +1064,15 @@ pub enum Msg {
         #[serde(default)]
         maps: Option<Vec<midi::MapEntry>>,
     },
+    /// A grid controller's pads as notes, played by native MIDI ([`surface`]): (pad note, the
+    /// note it plays) pairs, on `tracks`; none: its pads play nothing here.
+    Surfacepads {
+        device: String,
+        #[serde(default)]
+        pads: Vec<(u8, u8)>,
+        #[serde(default)]
+        tracks: Vec<usize>,
+    },
     /// MPE input on or off for every MIDI input (one that sends its MPE Configuration Message
     /// is MPE anyway): [`mpe`].
     Midimpe {
@@ -1349,6 +1359,8 @@ pub struct Backend {
     midi_targets: Arc<midi::SharedTracks>,
     /// The notes and CCs the page maps to its controls (`midimapped`).
     midi_mapped: Arc<midi::Mapped>,
+    /// Grid controllers' pads as notes (`surfacepads`).
+    surface_pads: Arc<surface::Pads>,
     /// Where plug-ins are looked for.
     pub folders: Vec<PathBuf>,
     takes: Vec<Recording>,
@@ -1398,6 +1410,7 @@ impl Backend {
             mode: ripple_vst3::Mode::Realtime,
             midi_targets: Default::default(),
             midi_mapped: Default::default(),
+            surface_pads: Default::default(),
             folders: ripple_vst3::standard_folders(),
             takes: Vec::new(),
             spectrum: None,
@@ -2152,6 +2165,11 @@ impl Backend {
                 .midi_mapped
                 .mpe
                 .store(on, std::sync::atomic::Ordering::Relaxed),
+            Msg::Surfacepads {
+                device,
+                pads,
+                tracks,
+            } => self.surface_pads.set(&device, &pads, &tracks),
             Msg::Midimapped { ccs, notes, maps } => match maps {
                 Some(list) => self.midi_mapped.set_entries(list),
                 None => self.midi_mapped.set(&ccs, &notes),
@@ -2548,6 +2566,12 @@ impl Backend {
     /// The notes and CCs the page maps to its controls, as it last said (`midimapped`).
     pub fn midi_mapped(&self) -> Arc<midi::Mapped> {
         self.midi_mapped.clone()
+    }
+
+    /// Grid controllers' pads as notes, as the page last said (`surfacepads`), for
+    /// [`midi::MidiInputs::set_pads`].
+    pub fn surface_pads(&self) -> Arc<surface::Pads> {
+        self.surface_pads.clone()
     }
 
     /// How its plug-ins run: offline for an export's engine ([`Backend::offline`]).

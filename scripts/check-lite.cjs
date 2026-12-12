@@ -4145,6 +4145,9 @@ const shot = process.argv[3];
       if (mainPlayed) await page.evaluate(() => ripple.commands.run('play'));
     }
 
+    // The controller surface (M23): a stand-in Push 2, in a page of its own.
+    await require('./check-lite-surface.cjs')(browser, url, errors);
+
     // Autosave: a change is kept within 30 s (the timer is set; flushed here instead of waiting),
     // and a page opened after this one is gone (crashed) offers it back.
     await page.evaluate(() => ripple.song.change('Rename song', (w, r) => { w.rooms.find((x) => x.id === r).title = 'Kept safe'; }));
