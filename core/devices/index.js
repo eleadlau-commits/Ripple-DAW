@@ -24,5 +24,11 @@ import './midi-shaper.js';
 import './looplet.js';
 import './collision.js';
 import './meld.js';
+// Classic dynamics and EQ (Live 13's Suite set, of Ripple's own design).
+import './console-eq.js';
+import './program-eq.js';
+import './fet-comp.js';
+import './opto-comp.js';
+import './bus-comp.js';
 
 export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS, registerDevice, registerInstrument, instrumentFloats } from './registry.js';

@@ -57,6 +57,11 @@ registry! {
         looplet,
         collision,
         meld,
+        console_eq,
+        program_eq,
+        fet_comp,
+        opto_comp,
+        bus_comp,
     ],
 }
 

@@ -101,8 +101,9 @@ Then one line in `src/kinds.rs`:
   kind, with `maps` in its settings and `kit.mapList` on its card): `kinds/midi_shaper.rs` and
   `core/devices/midi-shaper.js` are the example. The page shows a MIDI module's card among the
   MIDI effects (`midifx-ui.js`).
-- **Codes.** Taken: 1..38, 64..67, 78..94, 96..108, 120, 121. Free: 95 for audio effects and
-  modulators, 39..47 for MIDI effects, 109 on for anything. A collision fails
+- **Codes.** Taken: 1..38, 64..67, 78..94, 96..108, 120..126 (122..126: Console EQ, Program EQ,
+  FET, Opto and Bus Compressor). Free: 95 for audio effects and modulators, 39..47 for MIDI
+  effects, 109..119 and 127 on for anything. A collision fails
   `kinds::tests::codes_and_names_are_unique` (and the page's `registry.test.js`) as soon as two
   branches meet: take the next free one.
 

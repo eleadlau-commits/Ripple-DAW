@@ -2058,6 +2058,19 @@ pub fn run_split_rack(
     chains: usize,
     split: [f32; 5],
 ) -> Report {
+    run_split_rack_with(tracks, block, blocks, chains, split, false)
+}
+
+/// [`run_split_rack`], its bands cut by linear-phase crossovers when `linear`
+/// ([`crate::linphase`]).
+pub fn run_split_rack_with(
+    tracks: usize,
+    block: usize,
+    blocks: usize,
+    chains: usize,
+    split: [f32; 5],
+    linear: bool,
+) -> Report {
     use crate::chain::{rack_defaults, MacroMap, Order, RackLayout, FLOATS, RACK, SPLIT_AT};
     let chains = chains.clamp(1, crate::chain::RACK_CHAINS);
     let (mut engine, mut ctl) = new(Config {
@@ -2078,6 +2091,7 @@ pub fn run_split_rack(
     rack[0] = 0.4;
     rack[1] = 0.7;
     rack[SPLIT_AT..SPLIT_AT + 5].copy_from_slice(&split);
+    rack[SPLIT_AT + crate::splitter::LINEAR_AT] = if linear { 1.0 } else { 0.0 };
     for t in 0..tracks {
         ctl.send(Command::AddClip {
             track: t,

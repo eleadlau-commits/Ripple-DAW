@@ -1,6 +1,6 @@
 // Multiband and Mid-Side Racks (core/tension.js splitOf; engine splitter.rs): an Audio Effect
 // Rack's layout strip. Parallel (its chains all hear the rack's input), 2, 3 or 4 frequency bands
-// (Linkwitz-Riley crossovers: the bands sum back flat), or mid and side. Each band is the chain
+// (Linkwitz-Riley crossovers, or linear-phase ones: the bands sum back flat), or mid and side. Each band is the chain
 // at its place; the crossovers are knobs, heard while dragged, one undo step when let go, and
 // the strip under them shows where the bands meet on a log frequency scale.
 
@@ -68,6 +68,18 @@ export function splitStrip({ h, param, change, kit }, t, r) {
     knobs.append(knob);
   }
   drawStrip(s);
-  wrap.append(knobs, strip);
+  // Linear phase (Live 13's): FIR crossovers whose bands carry no phase shift, only a delay
+  // (about 45 ms, which delay compensation makes up).
+  const lin = h('button', `dev-on text${s.linear ? ' on' : ''}`, 'Linear Phase');
+  lin.dataset.splitLinear = '1';
+  lin.title = 'Linear-phase crossovers: the bands keep the sound’s shape exactly (no phase shift) at the cost of about 45 ms of latency, made up by delay compensation';
+  lin.onpointerdown = (e) => e.stopPropagation();
+  lin.onclick = (e) => {
+    e.stopPropagation();
+    change(s.linear ? 'Minimum-Phase Crossovers' : 'Linear-Phase Crossovers', (w, rr) => L.setRackSplit(w, rr, t.lane, r.id, { linear: !s.linear }));
+  };
+  const opts = h('div', 'dev-buttons rack-split-options');
+  opts.append(lin);
+  wrap.append(knobs, strip, opts);
   return wrap;
 }

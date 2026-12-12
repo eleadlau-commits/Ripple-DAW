@@ -222,7 +222,26 @@ const mixActions = {
   toggleArm: (lane) => toggleArm(lane),
   setMonitor: (lane, mode) => setMonitor(lane, mode),
   addReturn: () => addReturn(),
+  // The mixer's device slots (mixslots.js): one shown in the devices panel, and the browser
+  // opened on one (browser.js openContextual where it has it; else hot-swap).
+  showDevice: (lane, id) => showDevice(lane, id),
+  openContextual: (target) => (browser.openContextual ? browser.openContextual(target) : browser.hotSwap(target)),
 };
+// Shows a device of a track, return or the master in the devices panel, flashed into view.
+function showDevice(lane, id) {
+  if (L.isMasterLane(lane)) showMaster(true);
+  else if (L.isReturnLane(lane)) selectReturn(lane - L.RETURN_LANE);
+  else selectLane(lane);
+  if (document.body.classList.contains('no-devices')) toggleDevices();
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    const el = $('devices').querySelector(`.device[data-device="${CSS.escape(id)}"]`);
+    if (!el) return;
+    el.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    el.classList.remove('flash');
+    void el.offsetWidth;
+    el.classList.add('flash');
+  }));
+}
 // Return and master automation lanes, under their rows (automation mode).
 const retLanes = createRetLanes({ view, song, change, ui, autorec, toast: (t) => toast(t) });
 const returnRows = createReturnRows({ root: $('returns'), song, engine, change, ui, actions: mixActions, lanes: retLanes });

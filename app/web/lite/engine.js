@@ -89,6 +89,7 @@ export class EngineLink {
       this.status.loudness = st.loudness; // unmeasured: -Infinity
       this.status.counting = st.counting;
       this.status.session = st.session;
+      this.status.returnSession = st.returnSession; // each return's envelope clips
       this.status.retimed = st.retimed; // scene tempos that landed on their frames
       this.status.cpu = st.cpu; // cpumeter.js
       for (const fn of this.listeners) fn(this.status);
@@ -603,7 +604,8 @@ export function keepPads(status, pads) {
 }
 
 export function readStatus(s) {
-  const t = (s.length - HEAD - RETURNS - 2 - CPU_ROW) / (5 + SESSION_FIELDS);
+  const t = (s.length - HEAD - RETURNS - 2 - CPU_ROW - RETURNS * SESSION_FIELDS) / (5 + SESSION_FIELDS);
+  const rs = s.length - RETURNS * SESSION_FIELDS; // the returns' sessions (envelope clips)
   const ses = HEAD + 3 * t;
   const c = ses + SESSION_FIELDS * t;
   return {
@@ -617,6 +619,7 @@ export function readStatus(s) {
       watch: s[c + 2 * t + RETURNS + 1 + CPU_ROW] >= 0 ? s[c + 2 * t + RETURNS + 1 + CPU_ROW] : null,
     },
     session: Array.from({ length: t }, (_, i) => sessionView(s, ses + i * SESSION_FIELDS)),
+    returnSession: Array.from({ length: RETURNS }, (_, r) => sessionView(s, rs + r * SESSION_FIELDS)),
     position: s[0], master: [s[1], s[2]], counting: s[3], seq: s[4], retimed: s[5],
     masterReductions: [s[7], s[8]], loudness: [s[9], s[10], s[11]],
     returns: Float32Array.from(s.subarray(12, HEAD)),

@@ -79,6 +79,8 @@ struct State {
     slot_info: SlotInfo,
     /// Each track's session for `rl_session_ptr`, `SESSION_FIELDS` a track.
     session: Vec<f64>,
+    /// The returns' sessions (their envelope clips), as `session`.
+    ret_session: Vec<f64>,
     /// Settings for the next `rl_track_midifx`.
     midifx: [f32; MIDIFX_FLOATS],
     /// The next clip's shape (`rl_clip_fades`, `rl_clip_env`), taken by `rl_clip_add` or
@@ -280,6 +282,7 @@ pub extern "C" fn rl_init(
             pad: [0.0; PAD_SETTINGS],
             slot_info: SlotInfo::default(),
             session: Vec::new(),
+            ret_session: Vec::new(),
             midifx: [0.0; MIDIFX_FLOATS],
             shape: Default::default(),
             warp: None,
@@ -1462,6 +1465,22 @@ pub extern "C" fn rl_slot_midi(track: u32, scene: u32, len: f64, loop_len: f64) 
     })
 }
 
+/// Session view: slot `scene` of `track`'s table holds an envelope clip (Live 13's, on a
+/// return): no audio and no notes, only the clip envelopes just sent (`rl_slot_env`), looping
+/// every `loop_len` frames, with the settings of the last `rl_slot_info`.
+#[no_mangle]
+pub extern "C" fn rl_slot_envelope(track: u32, scene: u32, loop_len: f64) -> i32 {
+    with(|st| {
+        let clip = SessionClip {
+            audio: None,
+            midi: None,
+            len: loop_len.max(0.0) as u64,
+            origin: None,
+        };
+        set_slot(st, track, scene, Some(clip))
+    })
+}
+
 /// Session view: empties slot `scene` of `track`'s table.
 #[no_mangle]
 pub extern "C" fn rl_slot_clear(track: u32, scene: u32) -> i32 {
@@ -1602,29 +1621,51 @@ pub extern "C" fn rl_session_ptr(tracks: u32) -> usize {
         st.session.resize(tracks as usize * SESSION_FIELDS, 0.0);
         for t in 0..tracks as usize {
             let v = st.ctl.status().session(t);
-            let p = v.playing.unwrap_or_default();
-            let n = v.next.unwrap_or_default();
-            let flags = v.active as u32
-                | (v.playing.is_some() as u32) << 1
-                | (v.next.is_some() as u32) << 2
-                | (n.stop as u32) << 3
-                | (n.auto as u32) << 4
-                | (n.follow as u32) << 5;
-            let scene = |s: Option<u16>| s.map_or(-1.0, |s| s as f64);
-            st.session[t * SESSION_FIELDS..(t + 1) * SESSION_FIELDS].copy_from_slice(&[
-                flags as f64,
-                v.launches as f64,
-                scene(p.scene),
-                p.base as f64,
-                p.start as f64,
-                p.loop_start as f64,
-                p.loop_len as f64,
-                scene(n.scene),
-                n.at as f64,
-            ]);
+            st.session[t * SESSION_FIELDS..(t + 1) * SESSION_FIELDS]
+                .copy_from_slice(&session_numbers(&v));
         }
         st.session.as_ptr() as usize
     })
+}
+
+/// The first `returns` returns' sessions (their envelope clips, Live 13's), as
+/// `rl_session_ptr`'s numbers.
+#[no_mangle]
+pub extern "C" fn rl_return_session_ptr(returns: u32) -> usize {
+    with(|st| {
+        st.ret_session
+            .resize(returns as usize * SESSION_FIELDS, 0.0);
+        for r in 0..returns as usize {
+            let v = st.ctl.status().session(ripple_engine::RETURN_LANE + r);
+            st.ret_session[r * SESSION_FIELDS..(r + 1) * SESSION_FIELDS]
+                .copy_from_slice(&session_numbers(&v));
+        }
+        st.ret_session.as_ptr() as usize
+    })
+}
+
+/// One session view as `rl_session_ptr`'s numbers.
+fn session_numbers(v: &ripple_engine::SessionView) -> [f64; SESSION_FIELDS] {
+    let p = v.playing.unwrap_or_default();
+    let n = v.next.unwrap_or_default();
+    let flags = v.active as u32
+        | (v.playing.is_some() as u32) << 1
+        | (v.next.is_some() as u32) << 2
+        | (n.stop as u32) << 3
+        | (n.auto as u32) << 4
+        | (n.follow as u32) << 5;
+    let scene = |s: Option<u16>| s.map_or(-1.0, |s| s as f64);
+    [
+        flags as f64,
+        v.launches as f64,
+        scene(p.scene),
+        p.base as f64,
+        p.start as f64,
+        p.loop_start as f64,
+        p.loop_len as f64,
+        scene(n.scene),
+        n.at as f64,
+    ]
 }
 
 /// Session view: every track stops its clip and plays the arrangement again.

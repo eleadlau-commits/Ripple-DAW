@@ -280,3 +280,111 @@ fn the_masters_devices_and_fader_are_automated_by_slot() {
     run(&mut e, 128);
     assert!(c.status().refused() > before);
 }
+
+/// Live 13's envelope clips on return tracks: a return's slot with envelopes only moves its
+/// devices while it plays, and stops with it. A return's slot may not hold audio or notes.
+#[test]
+fn a_returns_envelope_clip_moves_its_devices_while_it_plays() {
+    use ripple_engine::RETURN_LANE;
+    let (mut e, mut c) = engine();
+    // Track 0 plays only into return A (its own fader down, a pre-fader send).
+    play_slot(&mut c, None);
+    c.send(Command::SetTrackGain {
+        track: 0,
+        gain: 0.0,
+    })
+    .unwrap();
+    c.send(Command::SetSendPre {
+        track: 0,
+        send: 0,
+        pre: true,
+    })
+    .unwrap();
+    c.send(Command::SetTrackSend {
+        track: 0,
+        send: 0,
+        amount: 1.0,
+    })
+    .unwrap();
+    let ret = RETURN_LANE;
+    utility(&mut c, ret, 0.0);
+    // Its envelope clip in scene 0 holds the Utility at -40 dB.
+    c.send(Command::SetSlot {
+        track: ret,
+        scene: 0,
+        slot: Some(Box::new(SlotEntry {
+            clip: SessionClip {
+                audio: None,
+                midi: None,
+                len: BEAT,
+                origin: None,
+            },
+            info: SlotInfo {
+                beats: 1.0,
+                ..Default::default()
+            },
+            env: Some(Arc::new(SlotEnv::new(
+                0,
+                None,
+                None,
+                vec![(UTIL_GAIN, Envelope::new(vec![(0, -40.0)]))],
+            ))),
+        })),
+    })
+    .unwrap();
+    c.send(Command::LaunchSlot {
+        track: ret,
+        scene: 0,
+        at: 0,
+        origin: None,
+    })
+    .unwrap();
+    let mut out = run(&mut e, BEAT as usize);
+    // The page sees what the return plays.
+    assert_eq!(
+        c.status().session(ret).playing.map(|p| p.scene),
+        Some(Some(0))
+    );
+    // Stopped on beat 2.
+    c.send(Command::Launch {
+        track: ret,
+        clip: None,
+        at: 2 * BEAT,
+    })
+    .unwrap();
+    out.extend(run(&mut e, 2 * BEAT as usize));
+    let playing = level(&out, 1000, 2 * BEAT - 1000);
+    let after = level(&out, 2 * BEAT + 1000, 3 * BEAT - 1000);
+    assert!(after > 0.2, "the return at 0 dB again ({after})");
+    assert!(
+        playing < after * 0.02,
+        "the clip's -40 dB ({playing} vs {after})"
+    );
+    assert!(c.status().session(ret).playing.is_none());
+    // Audio on a return's slot is refused.
+    let before = c.status().refused();
+    put_slot_on(&mut c, ret, 1);
+    run(&mut e, 128);
+    assert!(c.status().refused() > before);
+}
+
+/// The one-beat audio slot in scene `scene` of `track`, not launched.
+fn put_slot_on(c: &mut Controller, track: usize, scene: usize) {
+    let sample = Arc::new(Sample::new(vec![0.5; 1000], vec![0.5; 1000]));
+    let audio = Clip::whole(1, 0, sample);
+    c.send(Command::SetSlot {
+        track,
+        scene,
+        slot: Some(Box::new(SlotEntry {
+            clip: SessionClip {
+                audio: Some(audio),
+                midi: None,
+                len: BEAT,
+                origin: None,
+            },
+            info: SlotInfo::default(),
+            env: None,
+        })),
+    })
+    .unwrap();
+}

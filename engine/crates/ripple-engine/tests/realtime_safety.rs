@@ -1448,6 +1448,65 @@ fn check(workers: usize) {
             })
             .unwrap();
             let _ = ctl.status().session(2);
+            // M22: an envelope clip on return A (Live 13's): its fader and a send, launched
+            // and stopped; an audio slot there is refused (handed back).
+            let ret = ripple_engine::RETURN_LANE;
+            let env = |pts: &[(u64, f32)]| Envelope::new(pts.to_vec());
+            ctl.send(Command::SetSlot {
+                track: ret,
+                scene: 0,
+                slot: Some(Box::new(SlotEntry {
+                    env: Some(Arc::new(ripple_engine::session::SlotEnv::new(
+                        0,
+                        None,
+                        None,
+                        vec![
+                            (Param::Gain, env(&[(0, 0.3), (2000, 1.0)])),
+                            (Param::Send(1), env(&[(0, 0.0), (1000, 0.5)])),
+                        ],
+                    ))),
+                    clip: SessionClip {
+                        audio: None,
+                        midi: None,
+                        len: 2400,
+                        origin: None,
+                    },
+                    info: SlotInfo::default(),
+                })),
+            })
+            .unwrap();
+            ctl.send(Command::SetSlot {
+                track: ret,
+                scene: 1,
+                slot: Some(Box::new(SlotEntry {
+                    env: None,
+                    clip: SessionClip {
+                        audio: Some(audio.clone()),
+                        midi: None,
+                        len: 2400,
+                        origin: None,
+                    },
+                    info: SlotInfo::default(),
+                })),
+            })
+            .unwrap();
+            if round % 40 == 11 {
+                ctl.send(Command::LaunchSlot {
+                    track: ret,
+                    scene: 0,
+                    at: round as u64 * 512,
+                    origin: None,
+                })
+                .unwrap();
+            } else {
+                ctl.send(Command::Launch {
+                    track: ret,
+                    clip: None,
+                    at: round as u64 * 512 + 700,
+                })
+                .unwrap();
+            }
+            let _ = ctl.status().session(ret);
         }
         if round % 60 == 37 {
             ctl.send(Command::BackToArrangement).unwrap();
@@ -3295,6 +3354,15 @@ fn granulator_and_its_effects_never_allocate() {
                 })
                 .unwrap();
             }
+            // Track 0's sidechain 0 hears track 1 (the Transient Shaper's key).
+            ctl.send(Command::SetSidechainSource {
+                track: 0,
+                key: 0,
+                index: 0,
+                source: Some(1),
+                tap: ripple_engine::Tap::PostMixer,
+            })
+            .unwrap();
             ctl.send(Command::SetInstrumentSample {
                 track: 99, // no such track: refused, and handed back
                 code: granulator::CODE,
@@ -3312,6 +3380,8 @@ fn granulator_and_its_effects_never_allocate() {
                         oversample: os,
                         input_db: 18.0,
                         mix: 0.7,
+                        // M22: Delta, what the clipping takes away, now and then.
+                        delta: round % 90 == 30,
                         ..Default::default()
                     }
                     .to_floats()
@@ -3319,15 +3389,20 @@ fn granulator_and_its_effects_never_allocate() {
                 ),
                 (
                     transient_shaper::CODE,
-                    TransientSettings {
-                        attack: 0.8,
-                        sustain: -0.5,
-                        lookahead: round % 60 == 0,
-                        mix: 0.8,
-                        ..Default::default()
-                    }
-                    .to_floats()
-                    .to_vec(),
+                    // M22: keyed by the other track's sound half the time (its sidechain 0).
+                    {
+                        let mut v = TransientSettings {
+                            attack: 0.8,
+                            sustain: -0.5,
+                            lookahead: round % 60 == 0,
+                            mix: 0.8,
+                            ..Default::default()
+                        }
+                        .to_floats()
+                        .to_vec();
+                        v.push((round % 60 == 30) as u32 as f32);
+                        v
+                    },
                 ),
                 (
                     tape::CODE,
@@ -3667,20 +3742,23 @@ fn tension_and_split_racks_never_allocate() {
         .unwrap();
     }
     ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
-    // A split rack on each track: three bands, four, mid and side, a plain rack; each chain a
-    // Utility, one chain fewer than bands on track 2.
+    // A split rack on each track: three bands, four, mid and side, a plain rack, and three
+    // and four linear-phase bands (their filters made on the control side as the option comes
+    // on); each chain a Utility, one chain fewer than bands on track 2.
     let util = [1.0, -3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let splits: [[f32; 5]; 4] = [
-        [1.0, 3.0, 200.0, 2000.0, 8000.0],
-        [1.0, 4.0, 100.0, 600.0, 5000.0],
-        [2.0, 0.0, 0.0, 0.0, 0.0],
-        [0.0; 5],
+    let splits: [[f32; 6]; 6] = [
+        [1.0, 3.0, 200.0, 2000.0, 8000.0, 0.0],
+        [1.0, 4.0, 100.0, 600.0, 5000.0, 1.0],
+        [2.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0; 6],
+        [1.0, 3.0, 150.0, 1500.0, 8000.0, 1.0],
+        [1.0, 4.0, 100.0, 600.0, 5000.0, 0.0],
     ];
     let rack_floats = |round: u32, track: usize| {
         let mut v = [0.0f32; FLOATS];
         rack_defaults(&mut v);
-        let s = splits[(round as usize / 30 + track) % 4];
-        v[SPLIT_AT..SPLIT_AT + 5].copy_from_slice(&s);
+        let s = splits[(round as usize / 30 + track) % 6];
+        v[SPLIT_AT..SPLIT_AT + 6].copy_from_slice(&s);
         // The crossovers glide, a band mutes now and then.
         v[SPLIT_AT + 2] *= 1.0 + (round % 13) as f32 / 10.0;
         v[MACROS_AT + 4 * (round as usize % 4) + 2] = (round % 9 == 4) as u32 as f32;

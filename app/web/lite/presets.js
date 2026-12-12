@@ -44,7 +44,8 @@ export function settingsOf(kind, x) {
     return { ...rest, on: true };
   }
   if (L.DEVICE_SETTINGS[kind]) return { ...L.DEVICE_SETTINGS[kind](x), on: true };
-  if (DEVICE_KINDS.includes(kind)) return { ...L.DEVICE_KINDS[kind].settings(x || null, false), on: true };
+  // A device module that listens to a sidechain (Transient Shaper) keeps one, as on a track.
+  if (DEVICE_KINDS.includes(kind)) return { ...L.DEVICE_KINDS[kind].settings(x || null, false), on: true, ...(L.DEVICE_MODULES[kind]?.kind?.keyed ? { sidechain: L.sidechainOf(x?.sidechain) } : {}) };
   throw new Error(`Not a preset kind: ${kind}`);
 }
 
