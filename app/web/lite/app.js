@@ -2948,7 +2948,7 @@ async function offerRecovery() {
       view.fit(0);
       offerRecovery();
     };
-    return;
+    return 'restore';
   }
   $('recover-text').textContent = `Recover unsaved changes to “${r.title}” from ${when(r.savedAt)}?`;
   $('recover-go').textContent = 'Recover';
@@ -3068,6 +3068,6 @@ if (new URLSearchParams(location.search).has('demo')) {
 }
 // ?from=flowstate: Flowstate opened this window and hands its song over.
 handoff.listen(window, ({ text }) => openText(text, 'from Flowstate'));
-offerRecovery();
-firstRun.start();
+// A song brought back after a crash comes first: the first-run flow waits for another start.
+offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
 window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav, firstRun, emptyStates }; // for the console and the browser test
