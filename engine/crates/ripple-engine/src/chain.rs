@@ -31,10 +31,11 @@ pub const FLOATS: usize = 96;
 pub const ORDER: usize = 32;
 /// An entry at or past this in an [`Order`] is VST3 insert slot `entry - INSERT_BASE`.
 pub const INSERT_BASE: u16 = 0x8000;
-/// A rack's parallel chains, macros and macro mappings.
+/// A rack's parallel chains, macros and macro mappings. 32 macros (Live 13's; songs from
+/// before have 8, the page shows as many as a rack's `macroCount`).
 pub const RACK_CHAINS: usize = 8;
-pub const MACROS: usize = 8;
-pub const MACRO_MAPS: usize = 32;
+pub const MACROS: usize = 32;
+pub const MACRO_MAPS: usize = 64;
 /// The numbers of a rack: its macros (0..1), then per chain volume (a gain), pan, mute, solo,
 /// then its split ([`SPLIT_AT`]).
 pub const RACK_FLOATS: usize = SPLIT_AT + crate::splitter::SPLIT_FLOATS;
@@ -509,7 +510,8 @@ impl Order {
 }
 
 /// What a macro moves: a parameter of a device in a slot, or of a VST3 plug-in in an insert
-/// slot (normalised 0..1, by its id).
+/// slot (normalised 0..1, by its id). A mapping onto one of its own rack's macros (`target`
+/// the rack's slot, `param` below [`MACROS`]) is a modulation: it adds to that macro's value.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MacroMap {
     pub macro_index: u8,
@@ -522,6 +524,10 @@ pub struct MacroMap {
     pub min: f32,
     pub max: f32,
     pub log: bool,
+    /// Its curve, -1..1 (0 a straight line), a power curve or an S-curve
+    /// ([`dsp::macro_curve`]).
+    pub curve: f32,
+    pub s_curve: bool,
 }
 
 impl Default for MacroMap {
@@ -533,17 +539,15 @@ impl Default for MacroMap {
             min: 0.0,
             max: 1.0,
             log: false,
+            curve: 0.0,
+            s_curve: false,
         }
     }
 }
 
-/// The value of a mapping at macro position `m` (0..1).
+/// The value of a mapping at macro position `m` (0..1), through its curve.
 pub fn macro_value(map: &MacroMap, m: f32) -> f32 {
-    let m = if m.is_finite() {
-        m.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let m = dsp::macro_curve(m, map.curve, map.s_curve);
     if map.log && map.min > 0.0 && map.max > 0.0 {
         map.min * (map.max / map.min).powf(m)
     } else {
@@ -667,6 +671,9 @@ pub struct FreeChain {
     /// One past the last slot that holds a device: the per-block loops stop there (M20: the
     /// parameters' slots made the pool 3 times longer, and most of it is empty).
     used: usize,
+    /// It holds an Instrument, Drum or MIDI Effect Rack (whose chains' delays are kept until
+    /// something here changes: [`FreeChain::latency_moved`]).
+    chained: bool,
 }
 
 /// The instruments' parameter slots past the devices': the owner's instrument, then each of
@@ -687,6 +694,20 @@ impl FreeChain {
             macros: false,
             dirty: false,
             used: 0,
+            chained: false,
+        }
+    }
+
+    /// A device, its settings or its delay changed: the racks of chains here work their
+    /// chains' delays out again at their next block.
+    fn latency_moved(&mut self) {
+        if !self.chained {
+            return;
+        }
+        for inst in self.live().iter_mut().flatten() {
+            if let Some(c) = inst.chains.as_deref_mut() {
+                c.latency_moved();
+            }
         }
     }
 
@@ -764,6 +785,8 @@ impl FreeChain {
                 self.used -= 1;
             }
         }
+        self.chained = self.live().iter().flatten().any(|i| i.chains.is_some());
+        self.latency_moved();
         let mut i = 0;
         while i < self.auto_count {
             if self.autos[i].slot as usize == slot {
@@ -798,6 +821,7 @@ impl FreeChain {
         } else {
             self.dirty = true;
         }
+        self.latency_moved();
         true
     }
 
@@ -833,6 +857,7 @@ impl FreeChain {
         };
         let old = std::mem::replace(&mut rack.layout, layout);
         self.refresh();
+        self.latency_moved();
         Ok(old)
     }
 
@@ -1074,8 +1099,33 @@ impl FreeChain {
                         *m = if o.is_nan() { inst.base[k] } else { o };
                     }
                 }
-                let maps = *rack.layout;
-                for map in maps.maps() {
+                let count = rack.layout.maps().len();
+                // Macros as modulation sources: a mapping onto one of the rack's own macros
+                // adds to it (within 0..1) before that macro's own mappings read it. The
+                // sources are read as set, so one modulation never feeds another.
+                if !inst.modulator {
+                    let set = macro_at;
+                    for map in rack.layout.maps() {
+                        let k = map.param as usize;
+                        if map.target as usize == i && k < MACROS {
+                            let from = set[(map.macro_index as usize).min(MACROS - 1)];
+                            macro_at[k] = (macro_at[k] + macro_value(map, from)).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                for j in 0..count {
+                    // One mapping at a time (the rack's slot is borrowed again for each).
+                    let Some(map) = self.pool[i]
+                        .as_deref()
+                        .and_then(|x| x.rack.as_deref())
+                        .map(|r| r.layout.maps[j])
+                    else {
+                        break;
+                    };
+                    if map.target as usize == i && (map.param as usize) < MACROS {
+                        continue;
+                    }
+                    let map = &map;
                     let v = macro_value(map, macro_at[(map.macro_index as usize).min(MACROS - 1)]);
                     if map.target >= INSERT_BASE {
                         let slot = (map.target - INSERT_BASE) as usize;
@@ -1096,6 +1146,8 @@ impl FreeChain {
         }
         let all = std::mem::take(&mut self.dirty);
         let mut params_fresh = false;
+        let chained = self.chained;
+        let mut late = false;
         for inst in self.live().iter_mut().flatten() {
             if !inst.driven && !all && !over_all {
                 continue;
@@ -1110,7 +1162,10 @@ impl FreeChain {
             }
             if next != inst.eff {
                 inst.eff = next;
+                // A setting that moves a device's delay (where racks of chains line theirs up).
+                let was = if chained { inst.unit.latency() } else { 0 };
                 inst.unit.set(&inst.eff);
+                late |= chained && inst.unit.latency() != was;
                 if inst.role == Role::Params {
                     inst.fresh = true;
                     params_fresh = true;
@@ -1118,6 +1173,9 @@ impl FreeChain {
             }
         }
         self.params_fresh |= params_fresh;
+        if late {
+            self.latency_moved();
+        }
     }
 
     /// Runs the top level's audio devices (and plug-ins) over a block.
@@ -1675,6 +1733,7 @@ mod tests {
             min: 0.0,
             max: -12.0,
             log: false,
+            ..Default::default()
         };
         layout.maps[1] = MacroMap {
             macro_index: 0,
@@ -1683,6 +1742,7 @@ mod tests {
             min: 1.0,
             max: 0.0,
             log: false,
+            ..Default::default()
         };
         ch.set_layout(0, Box::new(layout)).unwrap();
         ch.set_order(Order::new(&[0]));

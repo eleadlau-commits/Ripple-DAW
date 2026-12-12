@@ -2054,6 +2054,7 @@ pub fn run_split_rack(
                 min: -12.0,
                 max: 6.0,
                 log: false,
+                ..Default::default()
             };
         }
         ctl.send(Command::SetRackLayout {
@@ -2877,6 +2878,7 @@ pub fn run_modulator(tracks: usize, block: usize, blocks: usize, which: usize) -
             min: 200.0,
             max: 8000.0,
             log: true,
+            ..Default::default()
         };
         layout.map_count = 1;
         ctl.send(Command::SetRackLayout {

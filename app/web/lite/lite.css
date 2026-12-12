@@ -888,3 +888,20 @@ body.panel-window > .mixer, body.panel-window > .devices, body.panel-window > .b
 body.panel-window > .browser { display: grid; }
 body.panel-window > .devices { border-top: 0; }
 body.panel-window > [hidden] { display: none; }
+
+/* Racks round three (macros-ui.js): − n +, grips to reorder, a macro's mappings with curves. */
+.macro-panel { display: flex; flex-direction: column; gap: 4px; }
+.macro-head { align-items: center; gap: 4px; }
+.macro-head .dev-btn { min-width: 20px; padding: 0 5px; }
+.macro-tools { display: flex; align-items: center; gap: 3px; }
+.macro-grip { cursor: grab; color: #8a8fa3; font-size: 11px; padding: 0 2px; user-select: none; }
+.macro-grip:hover { color: #e8eaf0; }
+.rack-macro.drop { outline: 1px dashed #c58cff; outline-offset: 2px; border-radius: 4px; }
+.knob.macro-modulated { box-shadow: 0 0 0 1px #c58cff, 0 0 6px rgba(197, 140, 255, 0.5); }
+.macro-maps { display: flex; flex-direction: column; gap: 3px; padding: 4px 6px; border-left: 2px solid #c58cff; background: rgba(197, 140, 255, 0.06); border-radius: 4px; }
+.macro-map-row { align-items: center; gap: 4px 8px; flex-wrap: nowrap; }
+.macro-map-name { min-width: 110px; max-width: 160px; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.macro-curve { width: 40px; height: 24px; flex: none; }
+.macro-curve path { fill: none; stroke: #c58cff; stroke-width: 1.5; }
+button.macro-shape.on { color: #c58cff; border-color: #c58cff; }
+.chain-rack .macro-panel .rack-macros { grid-template-columns: repeat(4, auto); }

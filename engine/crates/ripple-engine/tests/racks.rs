@@ -1,7 +1,9 @@
 //! Instrument Racks, Drum Racks and MIDI Effect Racks through the engine's commands: key zones
 //! route notes, velocity zones cross over, pads send to the rack's returns and choke each other,
 //! a MIDI Effect Rack's chains are merged, and a rack holding one instrument sounds as the
-//! track's own instrument does.
+//! track's own instrument does. Round three: Round Robin plays the chains in turn, the chains'
+//! delays follow a device switched off, and 32 macros, with curves, move parameters and each
+//! other.
 
 use ripple_engine::chain::{self, Order, RackLayout, DRUM_RACK, INSTRUMENT_RACK, MIDI_RACK};
 use ripple_engine::racks::{chain_lane, ChainLayout, Zone, PLAY_AS_IS};
@@ -494,4 +496,272 @@ fn a_rack_plays_an_auditioned_note_on_a_stopped_unarmed_track() {
         "a click on a key sounds: {}",
         rms(&l[1024..])
     );
+}
+
+/// Which of three chains (left, right, centred) a block of sound came from.
+fn which(l: &[f32], r: &[f32]) -> usize {
+    match (rms(l) > 0.01, rms(r) > 0.01) {
+        (true, false) => 0,
+        (false, true) => 1,
+        (true, true) => 2,
+        _ => 9,
+    }
+}
+
+#[test]
+fn round_robin_plays_the_chains_in_turn() {
+    let (mut e, mut c) = engine();
+    // A selector of 100, which would pick no chain by their chain-select zones.
+    let mut floats = [0.0; chain::CHAIN_RACK_FLOATS];
+    floats[chain::SELECTOR] = 100.0;
+    rack_track(&mut c, INSTRUMENT_RACK, &floats);
+    for k in 0..3 {
+        chain_synth(&mut c, k);
+    }
+    let mut l = ChainLayout {
+        count: 3,
+        round_robin: true,
+        ..Default::default()
+    };
+    for (k, pan) in [-1.0, 1.0, 0.0].into_iter().enumerate() {
+        l.chains[k].pan = pan;
+        l.chains[k].sel = Zone::new(0.0, 10.0, 0.0, 0.0);
+    }
+    layout(&mut c, l);
+    let mut got = vec![];
+    for _ in 0..5 {
+        note(&mut c, 60, 1.0);
+        let (a, b) = play(&mut e, 4096);
+        got.push(which(&a[1024..], &b[1024..]));
+        off(&mut c, 60);
+        play(&mut e, 8192);
+    }
+    assert_eq!(got, [0, 1, 2, 0, 1], "chains 1, 2, 3, 1, 2");
+    // Two notes at once go to two chains; a chain outside the note's key zone is passed over.
+    let mut l = ChainLayout {
+        count: 3,
+        round_robin: true,
+        ..Default::default()
+    };
+    for (k, pan) in [-1.0, 1.0, 0.0].into_iter().enumerate() {
+        l.chains[k].pan = pan;
+    }
+    l.chains[2].key = Zone::new(0.0, 40.0, 0.0, 0.0);
+    layout(&mut c, l);
+    note(&mut c, 60, 1.0);
+    note(&mut c, 64, 1.0);
+    let (a, b) = play(&mut e, 4096);
+    assert_eq!(which(&a[1024..], &b[1024..]), 2, "one note each side");
+    off(&mut c, 60);
+    off(&mut c, 64);
+    let (a, b) = play(&mut e, 8192);
+    assert!(
+        rms(&a[4096..]) < 1e-4 && rms(&b[4096..]) < 1e-4,
+        "both let go"
+    );
+}
+
+#[test]
+fn a_midi_effect_rack_plays_round_robin() {
+    let (mut e, mut c) = engine();
+    c.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(sine()),
+    })
+    .unwrap();
+    c.send(Command::SetTrackArm {
+        track: 0,
+        arm: true,
+    })
+    .unwrap();
+    // Chain 1 passes the note; chain 2 has a Chord adding a fifth.
+    let rack = c.device(MIDI_RACK, true, &[]);
+    c.send(Command::SetDevice {
+        track: 0,
+        slot: 0,
+        device: rack,
+    })
+    .unwrap();
+    let chord = c.device(33, true, &[1.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    c.send(Command::SetDevice {
+        track: 0,
+        slot: 1,
+        device: chord,
+    })
+    .unwrap();
+    c.send(Command::SetDeviceOrder {
+        track: 0,
+        order: Order::new(&[0]),
+    })
+    .unwrap();
+    let mut l = ChainLayout {
+        count: 2,
+        round_robin: true,
+        ..Default::default()
+    };
+    l.chains[1].order = Order::new(&[1]);
+    c.send(Command::SetChainLayout {
+        track: 0,
+        slot: 0,
+        layout: Box::new(l),
+    })
+    .unwrap();
+    let mut levels = vec![];
+    for _ in 0..4 {
+        note(&mut c, 60, 1.0);
+        let (l, _) = play(&mut e, 8192);
+        off(&mut c, 60);
+        play(&mut e, 8192);
+        levels.push(rms(&l[2048..]));
+    }
+    // One note, then the note and its fifth, then one again: never both chains at once.
+    assert!(
+        levels[1] > levels[0] * 1.3 && levels[3] > levels[2] * 1.3,
+        "{levels:?}"
+    );
+    assert!(
+        (levels[0] - levels[2]).abs() < levels[0] * 0.05,
+        "{levels:?}"
+    );
+}
+
+/// The first frame from `from` on that sounds.
+fn onset(x: &[f32]) -> usize {
+    x.iter().position(|v| v.abs() > 1e-4).unwrap_or(x.len())
+}
+
+#[test]
+fn chain_delays_follow_a_device_switched_off() {
+    // Room for delay compensation, so a Limiter looks ahead (64 frames).
+    let (mut e, mut c) = new(Config {
+        tracks: 4,
+        clips_per_track: 4,
+        max_block: 256,
+        max_latency: 4096,
+        ..Config::default()
+    });
+    rack_track(&mut c, INSTRUMENT_RACK, &[]);
+    chain_synth(&mut c, 0);
+    chain_synth(&mut c, 1);
+    let limiter = [1.0, 0.0, 0.0, 50.0];
+    let device = c.device(chain::LIMITER, true, &limiter);
+    c.send(Command::SetDevice {
+        track: 0,
+        slot: 1,
+        device,
+    })
+    .unwrap();
+    let mut l = split([Zone::default(); 2], [Zone::default(); 2]);
+    l.chains[0].order = Order::new(&[1]);
+    layout(&mut c, l);
+    let at = |e: &mut Engine, c: &mut Controller| {
+        play(e, 1024);
+        note(c, 60, 1.0);
+        let (a, b) = play(e, 1024);
+        off(c, 60);
+        play(e, 16384);
+        (onset(&a), onset(&b))
+    };
+    let (left, right) = at(&mut e, &mut c);
+    assert!(
+        right >= 60,
+        "the dry chain waits for the limiter's: {right}"
+    );
+    assert!(
+        (left as i64 - right as i64).abs() <= 2,
+        "aligned: {left} {right}"
+    );
+    // The limiter switched off: nothing waits any more.
+    c.send(Command::SetDeviceParams {
+        track: 0,
+        slot: 1,
+        params: Box::new(chain::DeviceParams::new(false, &limiter)),
+    })
+    .unwrap();
+    let (left, right) = at(&mut e, &mut c);
+    assert!(right < 8 && left < 8, "no delay now: {left} {right}");
+}
+
+#[test]
+fn thirty_two_macros_with_curves_move_parameters_and_each_other() {
+    use chain::{make, DeviceParams, FreeChain, MacroMap, MakeCtx, RACK, RACK_FLOATS};
+    use ripple_engine::Plugin;
+    let m = MakeCtx {
+        max_block: 64,
+        lookahead: false,
+    };
+    let utility = [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut ch = FreeChain::new(8);
+    let mut rv = [0.0; RACK_FLOATS];
+    chain::rack_defaults(&mut rv);
+    assert!(ch.set(0, make(RACK, true, &rv, &m), drop));
+    assert!(ch.set(1, make(5, true, &utility, &m), drop));
+    assert!(ch.set(2, make(5, true, &utility, &m), drop));
+    let mut layout = RackLayout {
+        count: 1,
+        map_count: 3,
+        ..Default::default()
+    };
+    layout.chains[0] = Order::new(&[1, 2]);
+    // Macro 32 moves the first utility's gain from 0 to -12 dB on a power curve.
+    layout.maps[0] = MacroMap {
+        macro_index: 31,
+        target: 1,
+        param: 1,
+        min: 0.0,
+        max: -12.0,
+        curve: 1.0 / 3.0, // an exponent of 2
+        ..Default::default()
+    };
+    // Macro 1 modulates macro 32, adding up to a half to it.
+    layout.maps[1] = MacroMap {
+        macro_index: 0,
+        target: 0,
+        param: 31,
+        min: 0.0,
+        max: 0.5,
+        ..Default::default()
+    };
+    // Macro 2 moves the second utility's gain on an S-curve.
+    layout.maps[2] = MacroMap {
+        macro_index: 1,
+        target: 2,
+        param: 1,
+        min: 0.0,
+        max: -12.0,
+        curve: 0.5,
+        s_curve: true,
+        ..Default::default()
+    };
+    ch.set_layout(0, Box::new(layout)).unwrap();
+    ch.set_order(Order::new(&[0]));
+    let mut inserts: [Option<Box<dyn Plugin>>; 0] = [];
+    let gain = |ch: &FreeChain, s: usize| ch.get(s).unwrap().values()[1];
+    rv[31] = 0.5;
+    rv[1] = 0.5;
+    ch.set_params(0, &DeviceParams::new(true, &rv));
+    ch.drive(0, &mut inserts);
+    assert!(
+        (gain(&ch, 1) + 3.0).abs() < 1e-4,
+        "0.5 squared: {}",
+        gain(&ch, 1)
+    );
+    assert!(
+        (gain(&ch, 2) + 6.0).abs() < 1e-4,
+        "an S-curve's middle stays"
+    );
+    // Macro 1 at full adds a half to macro 32: 1.0, all the way.
+    rv[0] = 1.0;
+    ch.set_params(0, &DeviceParams::new(true, &rv));
+    ch.drive(0, &mut inserts);
+    assert!((gain(&ch, 1) + 12.0).abs() < 1e-4, "{}", gain(&ch, 1));
+    // The rack's own macro keeps its set value (a modulation moves only what it reaches).
+    assert_eq!(ch.get(0).unwrap().values()[31], 0.5);
+    rv[0] = 0.0;
+    rv[31] = 0.0;
+    rv[1] = 0.25;
+    ch.set_params(0, &DeviceParams::new(true, &rv));
+    ch.drive(0, &mut inserts);
+    assert_eq!(gain(&ch, 1), 0.0);
+    assert!(gain(&ch, 2) > -3.0, "slow near the start: {}", gain(&ch, 2));
 }

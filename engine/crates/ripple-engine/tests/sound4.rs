@@ -80,6 +80,7 @@ fn an_lfo_moves_a_utilitys_gain_through_its_mapping() {
             min: -24.0,
             max: 6.0,
             log: false,
+            ..Default::default()
         };
         layout.map_count = 1;
         ctl.send(Command::SetRackLayout {

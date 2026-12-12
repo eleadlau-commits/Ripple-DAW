@@ -246,6 +246,7 @@ fn a_racks_macro_moves_a_chains_synth() {
         min: 0.0,
         max: -30.0,
         log: false,
+        ..Default::default()
     };
     maps.map_count = 1;
     c.send(Command::SetRackLayout {

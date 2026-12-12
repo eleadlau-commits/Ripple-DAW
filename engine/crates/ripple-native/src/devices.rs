@@ -18,14 +18,15 @@ pub struct UnitJson {
     pub floats: Vec<f32>,
 }
 
-/// A rack's chains (entries each) and macro mappings [macro, slot, index, min, max, log].
+/// A rack's chains (entries each) and macro mappings [macro, slot, index, min, max, log, curve,
+/// S-curve] (the last two may be absent).
 #[derive(Debug, Clone, Deserialize)]
 pub struct RackJson {
     pub slot: usize,
     #[serde(default)]
     pub chains: Vec<Vec<f64>>,
     #[serde(default)]
-    pub maps: Vec<[f64; 6]>,
+    pub maps: Vec<Vec<f64>>,
 }
 
 /// The chains of an Instrument, Drum or MIDI Effect Rack (core/lite.js `chainLayoutFloats`).
@@ -41,7 +42,7 @@ pub struct ChainsJson {
 }
 
 /// A rack's layout as last sent: its chains' entries and its macro mappings.
-type Layout = (Vec<Vec<f64>>, Vec<[f64; 6]>);
+type Layout = (Vec<Vec<f64>>, Vec<Vec<f64>>);
 
 #[derive(Default)]
 struct Owner {
@@ -63,7 +64,7 @@ fn entries(v: &[f64]) -> Order {
 }
 
 /// A rack's layout from the page's numbers.
-pub fn layout(chains: &[Vec<f64>], maps: &[[f64; 6]]) -> RackLayout {
+pub fn layout(chains: &[Vec<f64>], maps: &[Vec<f64>]) -> RackLayout {
     let mut l = RackLayout::default();
     let n = chains.len().min(RACK_CHAINS);
     for (c, e) in chains.iter().take(n).enumerate() {
@@ -72,13 +73,16 @@ pub fn layout(chains: &[Vec<f64>], maps: &[[f64; 6]]) -> RackLayout {
     l.count = n as u8;
     let m = maps.len().min(MACRO_MAPS);
     for (i, v) in maps.iter().take(m).enumerate() {
+        let g = |k: usize| v.get(k).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
         l.maps[i] = MacroMap {
-            macro_index: v[0].max(0.0) as u8,
-            target: v[1].max(0.0) as u16,
-            param: v[2].max(0.0) as u32,
-            min: v[3] as f32,
-            max: v[4] as f32,
-            log: v[5] != 0.0,
+            macro_index: g(0).max(0.0) as u8,
+            target: g(1).max(0.0) as u16,
+            param: g(2).max(0.0) as u32,
+            min: g(3) as f32,
+            max: g(4) as f32,
+            log: g(5) != 0.0,
+            curve: g(6).clamp(-1.0, 1.0) as f32,
+            s_curve: g(7) != 0.0,
         };
     }
     l.map_count = m as u8;
@@ -231,11 +235,16 @@ mod tests {
         );
         let l = layout(
             &[vec![1.0, 2.0], vec![32768.0]],
-            &[[0.0, 1.0, 5.0, -6.0, 6.0, 0.0]],
+            &[
+                vec![0.0, 1.0, 5.0, -6.0, 6.0, 0.0],
+                vec![1.0, 1.0, 6.0, 0.0, 1.0, 0.0, -0.5, 1.0],
+            ],
         );
         assert_eq!(l.chains().len(), 2);
         assert_eq!(l.chains[1].entries(), &[0x8000]);
         assert_eq!(l.maps()[0].min, -6.0);
+        assert_eq!((l.maps()[0].curve, l.maps()[0].s_curve), (0.0, false));
+        assert_eq!((l.maps()[1].curve, l.maps()[1].s_curve), (-0.5, true));
         // A rack's chains go once, and again only when they change.
         sent.clear();
         let rack = |vol: f32| ChainsJson {

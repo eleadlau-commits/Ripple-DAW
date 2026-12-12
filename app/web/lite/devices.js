@@ -15,6 +15,7 @@ import { midiFxCards } from './midifx-ui.js';
 import { builtinFrame, userFrame, framesIn, BUILTIN_FRAMES } from './wavetables.js';
 import { soundCards, synthCards } from './devices2.js';
 import { rackCards } from './racks-ui.js';
+import { macroPanel } from './macros-ui.js';
 import { soundCards3 } from './devices3.js';
 import { soundCards4, instrumentCards4, withUserIr } from './devices4.js';
 import { granulatorCards } from './granular-cards.js';
@@ -748,31 +749,13 @@ export function createDevices({ root, song, engine, change, ui }) {
   }
 
   // An Audio Effect Rack: its chains side by side in parallel (each with volume, pan, mute, solo
-  // and its own devices), summed; eight macros, each moving any parameters inside between a min
-  // and a max (Map: click the macro's Map, then the knobs it should move).
+  // and its own devices), summed; up to 32 macros, each moving any parameters inside between a
+  // min and a max on a curve (Map: click the macro's Map, then the knobs it should move).
   let mapping = null; // { lane, rack, macro } while a macro's Map is on
   function rackCard(t, r, kit) {
     const el = device(r.name, 'rack', r.on, () => change('Rack on/off', (w, rr) => L.setDevice(w, rr, t.lane, r.id, { on: !r.on })));
-    // Macros.
-    const macros = h('div', 'params rack-macros');
-    r.macros.forEach((m, i) => {
-      const set = (v) => r.macros.map((x, j) => (j === i ? { ...x, value: v } : x));
-      const cell = h('div', 'rack-macro');
-      const box = kit.withAuto(r, () => param(m.name, {
-        get: () => m.value, set: (v) => kit.live(r.id, 'macros', set(v)), commit: (v) => change(m.name, (w, rr) => L.setMacro(w, rr, t.lane, r.id, i, { value: v })),
-        min: 0, max: 1, step: 0.005, reset: 0, show: (v) => `${Math.round(v * 100)}%`, field: `macro${i}`,
-      }));
-      box.querySelector('.knob').dataset.macro = i;
-      const on = mapping && mapping.rack === r.id && mapping.macro === i;
-      const map = h('button', `toggle macro-map${on ? ' on' : ''}${m.maps.length ? ' mapped' : ''}`, m.maps.length ? `Map ${m.maps.length}` : 'Map');
-      map.title = on ? 'Click knobs inside the rack to map them to this macro; click Map again when done' : `Map this macro to parameters inside the rack${m.maps.length ? ` (moves ${m.maps.map((p) => L.autoName(t, L.devKey(p.device, p.field))).join(', ')})` : ''}`;
-      map.dataset.macroMap = i;
-      map.onpointerdown = (e) => e.stopPropagation();
-      map.onclick = (e) => { e.stopPropagation(); mapping = on ? null : { lane: t.lane, rack: r.id, macro: i }; render(); };
-      cell.append(box, map);
-      macros.append(cell);
-    });
-    el.append(macros);
+    // Macros (macros-ui.js): up to 32, reordered by dragging, with curves and modulation.
+    el.append(macroPanel({ h, param, change }, kit, { get: () => mapping, set: (v) => { mapping = v; } }, t, r, { render }));
     // Its layout: parallel chains, or a Multiband or Mid-Side Rack (a band a chain).
     el.append(splitStrip({ h, param, change, kit }, t, r));
     const fed = r.split ? L.splitBranches(r.split) : L.RACK_CHAINS;

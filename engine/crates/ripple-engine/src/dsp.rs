@@ -217,6 +217,38 @@ pub fn balance(pan: f32) -> [f32; 2] {
     [(1.0 - p).min(1.0), (1.0 + p).min(1.0)]
 }
 
+/// A macro mapping's curve (Live 13's mapping curves): where macro position `x` (0..1) puts
+/// the mapping between its min and max. `amount` -1..1 bends it: 0 is a straight line; a power
+/// curve is `x^e` with `e = 8^amount` (above 0 it starts slowly, below 0 it starts fast); an
+/// S-curve puts that bend on each half, mirrored about the middle (above 0 slow at both ends and
+/// steep in the middle, below 0 the reverse). Both keep 0 at 0 and 1 at 1.
+#[inline]
+pub fn macro_curve(x: f32, amount: f32, s: bool) -> f32 {
+    let x = if x.is_finite() {
+        x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if amount == 0.0 || !amount.is_finite() {
+        return x;
+    }
+    let e = macro_curve_exponent(amount);
+    if !s {
+        return x.powf(e);
+    }
+    if x < 0.5 {
+        0.5 * (2.0 * x).powf(e)
+    } else {
+        1.0 - 0.5 * (2.0 - 2.0 * x).powf(e)
+    }
+}
+
+/// The exponent a curve amount (-1..1) makes: 1/8 to 8.
+#[inline]
+fn macro_curve_exponent(amount: f32) -> f32 {
+    8f32.powf(amount.clamp(-1.0, 1.0))
+}
+
 /// The straight piece of an envelope that frame `frame` is on, as `v0 + dv * (f - f0) / span`
 /// (`inv` = 1 / span; a flat piece has `dv` 0): what [`envelope_curve_at`] gives between two
 /// straight points, before the first point and after the last. Also the frame it holds until
@@ -1147,6 +1179,63 @@ pub fn nudged(position: u64, step: i64, loop_range: Option<(u64, u64)>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::{curve_shape, envelope_at, envelope_curve_at};
+
+    #[test]
+    fn macro_curves_keep_their_ends_and_round_trip() {
+        use super::macro_curve;
+        /// The macro position that [`macro_curve`] takes to `y` (its inverse).
+        fn macro_curve_inverse(y: f32, amount: f32, s: bool) -> f32 {
+            let y = if y.is_finite() {
+                y.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if amount == 0.0 || !amount.is_finite() {
+                return y;
+            }
+            let e = 1.0 / super::macro_curve_exponent(amount);
+            if !s {
+                return y.powf(e);
+            }
+            if y < 0.5 {
+                0.5 * (2.0 * y).powf(e)
+            } else {
+                1.0 - 0.5 * (2.0 - 2.0 * y).powf(e)
+            }
+        }
+        for s in [false, true] {
+            for amount in [-1.0, -0.4, 0.0, 0.3, 1.0] {
+                assert_eq!(macro_curve(0.0, amount, s), 0.0);
+                assert!((macro_curve(1.0, amount, s) - 1.0).abs() < 1e-6);
+                let mut last = -1.0;
+                for i in 0..=100 {
+                    let x = i as f32 / 100.0;
+                    let y = macro_curve(x, amount, s);
+                    assert!(y >= last, "rising: {amount} {s} {x}");
+                    last = y;
+                    let back = macro_curve_inverse(y, amount, s);
+                    // Where the curve is flat, f32 can't tell nearby positions apart: then the
+                    // way back lands where the curve gives the same value.
+                    let same = (macro_curve(back, amount, s) - y).abs() < 1e-5;
+                    assert!(
+                        (back - x).abs() < 1e-4 || same,
+                        "{amount} {s}: {x} -> {y} -> {back}"
+                    );
+                }
+            }
+        }
+        // A power curve above 0 starts slowly; below 0, fast.
+        assert!((macro_curve(0.5, 1.0, false) - 0.5f32.powf(8.0)).abs() < 1e-7);
+        assert!(macro_curve(0.5, -1.0, false) > 0.9);
+        // An S-curve passes the middle unmoved, slow near the ends when bent up.
+        assert!((macro_curve(0.5, 0.7, true) - 0.5).abs() < 1e-6);
+        assert!(macro_curve(0.1, 0.7, true) < 0.1 && macro_curve(0.9, 0.7, true) > 0.9);
+        assert!(macro_curve(0.1, -0.7, true) > 0.1);
+        // Out of range and not numbers read as the ends and a straight line.
+        assert_eq!(macro_curve(2.0, 0.5, false), 1.0);
+        assert_eq!(macro_curve(f32::NAN, 0.5, true), 0.0);
+        assert_eq!(macro_curve(0.25, f32::NAN, true), 0.25);
+    }
 
     #[test]
     fn a_phase_nudge_slews_in_small_steps_and_jumps_when_large() {

@@ -627,7 +627,7 @@ export function autoName(t, key) {
     const kind = kindOfId(dk.id);
     const same = flatDevices(t.devices).filter((d) => d.kind === kind);
     const n = same.findIndex((d) => d.id === dk.id);
-    const macro = a && kind === 'rack' && findDevice(t.devices, dk.id)?.macros?.[Number(dk.field.slice(5))]?.name;
+    const macro = a && isRackKind(kind) && /^macro\d+$/.test(dk.field) && findDevice(t.devices, dk.id)?.macros?.[Number(dk.field.slice(5))]?.name;
     const name = macro ? `${findDevice(t.devices, dk.id).name}: ${macro}` : a?.name ?? key;
     return same.length > 1 && n >= 0 && !macro ? `${name} ${n + 1}` : name;
   }
@@ -813,7 +813,7 @@ export function staticValue(t, key) {
   if (a?.send != null) return t.sends[a.send] ?? 0;
   if (a?.devId) {
     const d = findDevice(t.devices, a.devId);
-    if (d?.kind === 'rack') return d.macros[Number(a.field.slice(5))]?.value ?? 0;
+    if (isRackKind(d?.kind) && /^macro\d+$/.test(a.field)) return d.macros[Number(a.field.slice(5))]?.value ?? 0;
     return (d && getPath(d, a.field)) ?? a.min;
   }
   return a ? t[a.device]?.[a.field] ?? a.min : 0;
@@ -828,7 +828,7 @@ export function autoText(key, v) {
   if (a.unit === 'ms') return `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`;
   if (a.unit === ':1') return `${v.toFixed(1)}:1`;
   if (a.unit === 'beats') return `${+v.toFixed(3)} beats`;
-  if (/^macro\d$/.test(a.field)) return `${Math.round(v * 100)}%`;
+  if (/^macro\d+$/.test(a.field)) return `${Math.round(v * 100)}%`;
   if (a.unit === 'st') return `${v > 0 ? '+' : ''}${v.toFixed(1)} st`;
   if (['mix', 'depth', 'amount', 'lfoAmount', 'feedback', 'envAmount', 'size', 'damp', 'resonance', 'chance', 'gate', 'low', 'high', 'random', 'wow', 'reverb', 'drive', 'crunch', 'boom', 'blend', 'transients'].includes(a.field)) return `${Math.round(v * 100)}%`;
   if (a.field === 'width') return `${Math.round(v * 100)}%`;
@@ -4862,8 +4862,12 @@ export function mergeNotes(old, notes) {
 //                of DEVICE_KINDS; the settings are that kind's (eqOf, compOf...), flat on the
 //                device. A VST3 insert is { id, kind: 'plugin', on, slot } (its plug-in in
 //                `plugins`). An Audio Effect Rack is { id, kind: 'rack', on, chains: [{ id, name,
-//                volume (gain 0..4), pan, mute, solo, devices: [...] }] (up to 8), macros: [8 ×
-//                { name, value 0..1, maps: [{ device (an id inside it), field, min, max }] }] }.
+//                volume (gain 0..4), pan, mute, solo, devices: [...] }] (up to 8), macros: [32 ×
+//                { name, value 0..1, maps: [{ device (an id inside it), field, min, max, curve?
+//                (-1..1, absent 0: a straight line), shape? ('s': an S-curve; absent: a power
+//                curve) }] }], macroCount? (the macros shown, 1..32; absent: 8, as every song
+//                from before had) }. A map onto one of the rack's own macros (device: the rack's
+//                id, field 'macro<k>') is a modulation: it adds min..max to that macro.
 //                Without `devices` (songs from before) the devices are read from the per-kind
 //                fields and `chain`/`midiChain`, with ids equal to their kinds; those fields
 //                are still written, from the first device of each kind, so older versions
@@ -4884,8 +4888,10 @@ export const DEVICE_FLOATS = 96;
 export const DEVICE_SLOTS = 64;
 export const UNIT_PARAMS_AT = 0x10000;
 export const RACK_CHAINS = 8;
-export const MACROS = 8;
-export const MACRO_MAPS = 32;
+export const MACROS = 32;
+export const MACRO_MAPS = 64;
+// The macros a rack shows when it doesn't say (racks from before Live 13's 32 had 8).
+export const DEFAULT_MACROS = 8;
 export const INSERT_BASE = 0x8000;
 const RACK_DEPTH = 3;
 
@@ -4901,9 +4907,11 @@ const RACK_DEPTH = 3;
 //                pan, mute, solo, key, vel, sel: zones { lo, hi, fadeLo, fadeHi } (0..127; a fade
 //                is how many steps in from its end the level takes to reach full), devices:
 //                [an instrument, ...audio devices] }] (up to INST_CHAINS), macros (as a rack's),
-//                selector 0..127, variations: [{ name, values: [8 macro values] }] } in the
-//                instrument's place: a note plays every chain whose key and velocity zones it falls
-//                in and whose chain-select zone holds the selector.
+//                selector 0..127, variations: [{ name, values: [up to 32 macro values] }] (a
+//                variation from before has 8: recalling it leaves the others), roundRobin? (true:
+//                each note goes to the next chain in turn that takes it, the selector left out) }
+//                in the instrument's place: a note plays every chain whose key and velocity zones
+//                it falls in and whose chain-select zone holds the selector.
 //                { id, kind: 'drumRack', on, name, chains (pads): [{ id, name, note (the note it
 //                receives), choke 0..16, volume, pan, mute, solo, sends: [DRUM_RETURNS × 0..1],
 //                devices: [an instrument (a 'drumSampler': padOf's settings), ...audio] }] (up to
@@ -5242,10 +5250,17 @@ export function kindParams(kind) {
   if (!k) return [];
   return k.params || AUTOMATABLE.filter((a) => a.device === kind).map(({ field, name, min, max, unit, log }) => ({ field, name, min, max, unit, log }));
 }
+// One device's automatable parameters: its kind's, a rack's macros cut to the ones it shows.
+export function deviceParams(d) {
+  const all = kindParams(d?.kind);
+  if (!isRackKind(d?.kind)) return all;
+  const n = macroCountOf(d);
+  return all.filter((p) => { const k = macroIndexOf(p.field); return k == null || k < n; });
+}
 // Where a setting sits in its kind's numbers (-1 if it isn't one); a rack's macro n is n.
 export function layoutIndex(kind, field) {
   if (CHAIN_RACKS.includes(kind) && field === 'selector') return MACROS;
-  if (isRackKind(kind)) { const m = /^macro(\d)$/.exec(field); return m ? Number(m[1]) : -1; }
+  if (isRackKind(kind)) { const m = /^macro(\d+)$/.exec(field); return m && Number(m[1]) < MACROS ? Number(m[1]) : -1; }
   return (DEVICE_KINDS[kind]?.layout || []).findIndex((e) => (Array.isArray(e) ? e[0] : e) === field);
 }
 // A device's settings as the numbers the engine reads (ripple_engine::chain::KINDS). ctx:
@@ -5295,9 +5310,25 @@ function macroOf(m, i) {
     name: nameOf(m?.name) || `Macro ${i + 1}`,
     value: clamp(num(m?.value, 0), 0, 1),
     maps: (Array.isArray(m?.maps) ? m.maps : []).filter((x) => typeof x?.device === 'string' && typeof x?.field === 'string')
-      .slice(0, MACRO_MAPS).map((x) => ({ device: x.device, field: x.field, min: num(x.min, 0), max: num(x.max, 1) })),
+      .slice(0, MACRO_MAPS).map(macroMapOf),
   };
 }
+// One macro mapping, made valid: its curve and shape only when they bend it.
+function macroMapOf(x) {
+  const out = { device: x.device, field: x.field, min: num(x.min, 0), max: num(x.max, 1) };
+  const curve = clamp(num(x.curve, 0), -1, 1);
+  if (curve) out.curve = curve;
+  if (x.shape === 's') out.shape = 's';
+  return out;
+}
+// A rack's macros as saved (up to 32; a song from before has 8), and how many it shows.
+const macrosOf = (d) => Array.from({ length: MACROS }, (_, i) => macroOf(Array.isArray(d.macros) ? d.macros[i] : null, i));
+export const macroCountOf = (r) => clamp(Math.round(num(r?.macroCount, DEFAULT_MACROS)), 1, MACROS);
+const withMacroCount = (out, d) => {
+  const n = macroCountOf(d);
+  if (n !== DEFAULT_MACROS) out.macroCount = n;
+  return out;
+};
 
 // One device as saved, made valid (null when it isn't one). `ids` collects the ids seen, so a
 // repeat is dropped; `wet`: a return's defaults (its reverb and delay all wet).
@@ -5310,7 +5341,7 @@ export function deviceOf(d, wet = false, ids = new Set(), depth = 0) {
   if (d.kind === 'rack') {
     if (depth >= RACK_DEPTH) return null;
     const chains = (Array.isArray(d.chains) ? d.chains : []).slice(0, RACK_CHAINS).map((c, i) => rackChainOf(c, i, wet, ids, depth));
-    const out = { id: d.id, kind: 'rack', on: d.on !== false, name: nameOf(d.name) || 'Audio Effect Rack', chains, macros: Array.from({ length: MACROS }, (_, i) => macroOf(Array.isArray(d.macros) ? d.macros[i] : null, i)) };
+    const out = withMacroCount({ id: d.id, kind: 'rack', on: d.on !== false, name: nameOf(d.name) || 'Audio Effect Rack', chains, macros: macrosOf(d) }, d);
     // A Multiband or Mid-Side Rack (core/tension.js splitOf); absent: its chains run in parallel.
     const split = TS.splitOf(d.split);
     if (split) out.split = split;
@@ -5353,10 +5384,12 @@ export function zoneRangeOf(z, lo = 0, hi = 127) {
   const a = k(z?.lo, lo), b = Math.max(a, k(z?.hi, hi));
   return { lo: a, hi: b, fadeLo: clamp(Math.round(num(z?.fadeLo, 0)), 0, b - a), fadeHi: clamp(Math.round(num(z?.fadeHi, 0)), 0, b - a) };
 }
+// Variations keep as many values as they were stored with (8 from before 32 macros; recalling
+// one leaves the macros past them as they are).
 function variationsOf(v) {
   return (Array.isArray(v) ? v : []).slice(0, MAX_VARIATIONS).map((x, i) => ({
     name: nameOf(x?.name) || `Variation ${i + 1}`,
-    values: Array.from({ length: MACROS }, (_, k) => clamp(num(Array.isArray(x?.values) ? x.values[k] : 0, 0), 0, 1)),
+    values: (Array.isArray(x?.values) ? x.values : []).slice(0, MACROS).map((y) => clamp(num(y, 0), 0, 1)),
   }));
 }
 const chainIdOf = (c, i) => (typeof c?.id === 'string' && ID.test(c.id) ? c.id : `chain${i + 1}`);
@@ -5387,12 +5420,13 @@ function chainRackOf(d, wet, ids, depth) {
   if (depth > 0) return null;
   const max = d.kind === 'drumRack' ? DRUM_CHAINS : d.kind === 'midiRack' ? MIDI_CHAINS : INST_CHAINS;
   const chains = (Array.isArray(d.chains) ? d.chains : []).slice(0, max).map((c, i) => rackChainOfKind(d.kind, c, i, wet, ids));
-  const out = {
+  const out = withMacroCount({
     id: d.id, kind: d.kind, on: d.on !== false, name: nameOf(d.name) || DEVICE_KINDS[d.kind].name, chains,
-    macros: Array.from({ length: MACROS }, (_, i) => macroOf(Array.isArray(d.macros) ? d.macros[i] : null, i)),
+    macros: macrosOf(d),
     selector: clamp(Math.round(num(d.selector, 0)), 0, 127),
     variations: variationsOf(d.variations),
-  };
+  }, d);
+  if (d.roundRobin === true && d.kind !== 'drumRack') out.roundRobin = true;
   if (d.kind === 'drumRack') {
     out.returns = (Array.isArray(d.returns) ? d.returns : []).slice(0, DRUM_RETURNS).map((r, i) => ({
       id: typeof r?.id === 'string' && ID.test(r.id) ? r.id : `return${i + 1}`, name: nameOf(r?.name) || `Return ${RETURN_KEYS[i]}`,
@@ -5552,6 +5586,8 @@ export function chainLayoutFloats(d, entries) {
     const fx = entries(r.devices);
     out.push(r.volume, r.pan, r.mute ? 1 : 0, fx.length, ...fx);
   }
+  // Round Robin (ChainLayout::round_robin).
+  out.push(d.roundRobin ? 1 : 0);
   return out;
 }
 
@@ -5988,9 +6024,11 @@ export function mapMacro(world, roomId, lane, rackId, m, device, field, range = 
   // A VST3 plug-in's parameter (`param:<id>`, normalised 0..1): one in the rack's chains, or any
   // of the track's plug-in inserts.
   const plug = /^param:\d+$/.test(field) && (allPlugins(inside).find((x) => x.id === device) || allPlugins(t.devices).find((x) => x.id === device));
+  // Another of the rack's own macros: this one modulates it (adds 0..1 to it by default).
+  const own = isRackKind(r?.kind) && device === rackId ? macroIndexOf(field) : null;
   const target = plug || (isRackKind(r?.kind) && findDevice(inside, device));
-  const p = plug ? { min: 0, max: 1 } : target && kindParams(target.kind).find((x) => x.field === field);
-  if (!p || !r.macros[m]) return null;
+  const p = plug || own != null ? { min: 0, max: 1 } : target && kindParams(target.kind).find((x) => x.field === field);
+  if (!p || !r.macros[m] || own === m || (own != null && !r.macros[own])) return null;
   const maps = [...r.macros[m].maps.filter((x) => !(x.device === device && x.field === field)), { device, field, min: range?.min ?? p.min, max: range?.max ?? p.max }];
   // A parameter follows one macro.
   const macros = r.macros.map((x, i) => (i === m ? { ...x, maps } : { ...x, maps: x.maps.filter((y) => !(y.device === device && y.field === field)) }));
@@ -6003,13 +6041,103 @@ export function unmapMacro(world, roomId, lane, rackId, m, device, field) {
   return setMacro(world, roomId, lane, rackId, m, { maps: r.macros[m].maps.filter((x) => !(x.device === device && x.field === field)) });
 }
 
-// What a parameter is set to on a device, as the rack's macros leave it: { value, macro } when
-// a macro moves it (value worked out from the macro), or null.
+// Which macro a field names ('macro<k>'), or null.
+export function macroIndexOf(field) {
+  const m = /^macro(\d+)$/.exec(field || '');
+  return m && Number(m[1]) < MACROS ? Number(m[1]) : null;
+}
+
+// A macro mapping's curve (Live 13), as ripple_engine::dsp::macro_curve: where macro position x
+// (0..1) puts the mapping between its min and max. `amount` -1..1 (0 a straight line) bends it
+// by an exponent 8^amount; an S-curve ('s') bends each half, mirrored about the middle.
+export function macroCurve(x, amount = 0, shape) {
+  const v = Number.isFinite(x) ? clamp(x, 0, 1) : 0;
+  if (!amount || !Number.isFinite(amount)) return v;
+  const e = 8 ** clamp(amount, -1, 1);
+  if (shape !== 's') return v ** e;
+  return v < 0.5 ? 0.5 * (2 * v) ** e : 1 - 0.5 * (2 - 2 * v) ** e;
+}
+// Its inverse: the macro position that puts the mapping at y (0..1 of its range).
+export function macroCurveInverse(y, amount = 0, shape) {
+  return macroCurve(y, amount ? -amount : 0, shape);
+}
+
+// What a parameter is set to on a device, as the rack's macros leave it: the mapping's value at
+// macro position v (through its curve).
 export function macroValue(map, v) {
   const p = kindParams(kindOfId(map.device)).find((x) => x.field === map.field);
-  const t = clamp(v, 0, 1);
+  const t = macroCurve(v, map.curve, map.shape);
   if (p?.log && map.min > 0 && map.max > 0) return map.min * (map.max / map.min) ** t;
   return map.min + (map.max - map.min) * t;
+}
+
+// A rack's macros as they move what they map: each one's set value plus what other macros add
+// to it (one level: a modulation reads its source as set), within 0..1 (the engine's drive_over).
+export function modulatedMacros(r) {
+  const set = r.macros.map((m) => m.value);
+  const out = set.slice();
+  r.macros.forEach((m, i) => {
+    for (const p of m.maps) {
+      const k = p.device === r.id ? macroIndexOf(p.field) : null;
+      if (k != null && k !== i && k < out.length) out[k] = clamp(out[k] + p.min + (p.max - p.min) * macroCurve(set[i], p.curve, p.shape), 0, 1);
+    }
+  });
+  return out;
+}
+
+// One mapping of macro `m` changed (min, max, curve, shape).
+export function setMacroMap(world, roomId, lane, rackId, m, device, field, changes) {
+  const r = findDevice(ownerOf(world, roomId, lane)?.devices, rackId);
+  if (!isRackKind(r?.kind) || !r.macros[m]?.maps.some((x) => x.device === device && x.field === field)) return null;
+  const maps = r.macros[m].maps.map((x) => (x.device === device && x.field === field ? macroMapOf({ ...x, ...changes }) : x));
+  return setMacro(world, roomId, lane, rackId, m, { maps });
+}
+
+// How many macros a rack shows (1..32; Live's + and - on the macros). The hidden ones keep their
+// values and mappings.
+export function setMacroCount(world, roomId, lane, rackId, n) {
+  const r = findDevice(ownerOf(world, roomId, lane)?.devices, rackId);
+  if (!isRackKind(r?.kind)) return null;
+  const count = clamp(Math.round(num(n, DEFAULT_MACROS)), 1, MACROS);
+  if (count === macroCountOf(r)) return null;
+  return setDevice(world, roomId, lane, rackId, { macroCount: count });
+}
+
+// Moves macro `from` to place `to` (Live 13's reordering): its name, value and mappings go with
+// it, and so does everything that names it by its number: the owner's automation, its clips'
+// and Session slots' envelopes, MIDI mappings, other macros' modulations of it, variations.
+export function moveMacro(world, roomId, lane, rackId, from, to) {
+  const t = ownerOf(world, roomId, lane);
+  const r = t && findDevice(t.devices, rackId);
+  if (!isRackKind(r?.kind) || from === to || !r.macros[from] || !r.macros[to]) return null;
+  const order = r.macros.map((_, i) => i);
+  order.splice(to, 0, ...order.splice(from, 1));
+  const where = new Map(order.map((old, now) => [old, now])); // old index → new index
+  const field = (f) => { const k = macroIndexOf(f); return k == null ? f : `macro${where.get(k)}`; };
+  const key = (k) => { const d = devOfKey(k); return d && d.id === rackId ? devKey(rackId, field(d.field)) : k; };
+  const rekey = (o) => (o && typeof o === 'object' && !Array.isArray(o) ? Object.fromEntries(Object.entries(o).map(([k, v]) => [key(k), v])) : o);
+  const macros = order.map((old) => ({ ...r.macros[old], maps: r.macros[old].maps.map((p) => (p.device === rackId ? { ...p, field: field(p.field) } : p)) }));
+  const variations = (r.variations || []).map((v) => ({ ...v, values: order.map((old) => v.values[old] ?? r.macros[old].value) }));
+  const changes = { macros, ...(r.variations ? { variations } : {}) };
+  const devices = mapDevices(t.devices, (d) => (d.id === rackId ? { ...d, ...changes, id: d.id, kind: d.kind } : d));
+  const extra = t.automation && !t.ret && !t.master ? { automation: rekey(t.automation) } : {};
+  const out = setDevices(world, roomId, lane, devices, extra);
+  if (!out) return null;
+  const room = roomOf(world, roomId);
+  if (Array.isArray(room.midi) && !isReturnLane(lane) && !isMasterLane(lane)) {
+    updateRoom(world, roomId, { midi: room.midi.map((c) => (c?.lane === lane && c.envelopes ? { ...c, envelopes: rekey(c.envelopes) } : c)) });
+  }
+  const row = room.session?.slots?.[lane];
+  if (row) {
+    const ses = sessionOf(room);
+    const slots = { ...ses.slots, [lane]: Object.fromEntries(Object.entries(ses.slots[lane] || {}).map(([id, x]) => [id, x?.envelopes ? { ...x, envelopes: rekey(x.envelopes) } : x])) };
+    updateRoom(world, roomId, { session: { ...ses, slots } });
+  }
+  if (Array.isArray(room.midiMap)) {
+    const pre = `track:${lane}:`;
+    updateRoom(world, roomId, { midiMap: midiMapOf(room).map((m) => (m.target?.startsWith(pre) ? { ...m, target: pre + key(m.target.slice(pre.length)) } : m)) });
+  }
+  return ownerOf(world, roomId, lane);
 }
 
 // Changes in the per-kind form (eq: {...}, chain: [...], midiChain: [...]) as changes to the
@@ -6045,7 +6173,7 @@ function legacyChanges(now, changes, merged, wet) {
 // The engine's message for an owner's devices (mixwasm.js applyDevices, the desktop's
 // 'devices'): every device with its slot (`slots`: a DeviceSlots), code, on and numbers; the
 // top's order and each rack's chains as slot numbers (a VST3 insert as INSERT_BASE + its slot);
-// each rack's macro mappings as [macro, target slot, float index, min, max, log]. ctx as
+// each rack's macro mappings as [macro, target slot, float index, min, max, log, curve, S-curve]. ctx as
 // deviceFloats takes it, with automated: Map of id → Set of fields.
 export function devicesMessage(devices, slots, ctx = {}) {
   // A built-in instrument's parameters' holder sits past the devices' slots (instrumentSlots);
@@ -6061,26 +6189,32 @@ export function devicesMessage(devices, slots, ctx = {}) {
   const units = flat.filter((d) => slots.slot(d.id) != null).map((d) => ({ slot: slots.slot(d.id), code: DEVICE_KINDS[d.kind].code, on: !!d.on, floats: deviceFloats(d, { ...ctx, automated: ctx.automated?.get(d.id), key: keyed.indexOf(d.id) + 1, probe: probes.get(d.id) ?? 0 }) }));
   const plugs = allPlugins(devices);
   // A mapping of macro `mi` to one parameter of a device among `inside` (a VST3's as
-  // `param:<n>`, 0..1, by its insert slot), as [macro, target slot, float index, min, max, log].
-  const mapping = (mi, p, inside) => {
+  // `param:<n>`, 0..1, by its insert slot), or to another of its rack `r`'s own macros (a
+  // modulation), as [macro, target slot, float index, min, max, log, curve, S-curve].
+  const mapping = (mi, p, inside, r = null) => {
+    const bend = [clamp(num(p.curve, 0), -1, 1), p.shape === 's' ? 1 : 0];
     const pm = /^param:(\d+)$/.exec(p.field);
     if (pm) {
       const plug = plugs.find((x) => x.id === p.device) || inside.find((x) => x.id === p.device && x.kind === 'plugin');
-      return plug ? [mi, INSERT_BASE + plug.slot, Number(pm[1]), clamp(p.min, 0, 1), clamp(p.max, 0, 1), 0] : null;
+      return plug ? [mi, INSERT_BASE + plug.slot, Number(pm[1]), clamp(p.min, 0, 1), clamp(p.max, 0, 1), 0, ...bend] : null;
+    }
+    if (r && p.device === r.id) {
+      const k = macroIndexOf(p.field);
+      return k == null || k === mi || slots.slot(r.id) == null ? null : [mi, slots.slot(r.id), k, clamp(p.min, -1, 1), clamp(p.max, -1, 1), 0, ...bend];
     }
     const target = findDevice(inside, p.device);
     const index = target ? layoutIndex(target.kind, p.field) : -1;
     const log = !!kindParams(target?.kind).find((x) => x.field === p.field)?.log;
     // A device without an engine slot (an instrument) can't be reached this way.
     const slot = target ? slots.slot(target.id) : null;
-    return index < 0 || slot == null ? null : [mi, slot, index, p.min, p.max, log ? 1 : 0];
+    return index < 0 || slot == null ? null : [mi, slot, index, p.min, p.max, log ? 1 : 0, ...bend];
   };
   const racks = flat.filter((d) => isRackKind(d.kind)).map((r) => {
     const inside = subChains(r).flatMap((c) => c.devices);
     return {
       slot: slots.slot(r.id),
       chains: r.kind === 'rack' ? r.chains.map((c) => order(c.devices)) : [],
-      maps: r.macros.flatMap((m, mi) => m.maps.map((p) => mapping(mi, p, inside)).filter(Boolean)).slice(0, MACRO_MAPS),
+      maps: r.macros.flatMap((m, mi) => m.maps.map((p) => mapping(mi, p, inside, r)).filter(Boolean)).slice(0, MACRO_MAPS),
     };
   });
   // Modulators (LFO, Envelope Follower, Shaper) run as racks without chains whose every macro

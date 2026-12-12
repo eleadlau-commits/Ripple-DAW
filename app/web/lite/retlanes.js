@@ -22,7 +22,7 @@ export function laneParams(owner, lane, returns = L.MAX_RETURNS) {
     groups.push(['Mixer', L.AUTOMATABLE.filter((a) => !a.device && (a.send == null || (a.send > r && a.send < Math.min(returns, owner.sends.length)))).map((a) => ({ key: a.key, name: a.name }))]);
   }
   for (const d of L.flatDevices(owner.devices || [])) {
-    const list = L.kindParams(d.kind).map((p) => L.devKey(d.id, p.field)).map((key) => ({ key, name: L.autoName(owner, key) }));
+    const list = L.deviceParams(d).map((p) => L.devKey(d.id, p.field)).map((key) => ({ key, name: L.autoName(owner, key) }));
     if (list.length) groups.push([L.deviceName(d), list]);
   }
   const gone = Object.keys(owner.automation || {}).filter((k) => L.devOfKey(k) && !L.findDevice(owner.devices || [], L.devOfKey(k).id));

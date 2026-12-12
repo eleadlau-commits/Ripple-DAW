@@ -46,7 +46,7 @@ export function envText(key, v) {
 // devices and sends too (the engine plays them while it plays).
 export function envKeys(c, track) {
   // Each device's parameters, by instance (dev:<id>:<field>).
-  const dev = L.flatDevices(track?.devices || []).flatMap((d) => L.kindParams(d.kind).map((p) => L.devKey(d.id, p.field)).map((k) => [k, L.autoName(track, k)]));
+  const dev = L.flatDevices(track?.devices || []).flatMap((d) => L.deviceParams(d).map((p) => L.devKey(d.id, p.field)).map((k) => [k, L.autoName(track, k)]));
   if (!c.midi) return [['gain', 'Clip volume'], ['pan', 'Clip pan'], ...(c.slot ? dev : [])];
   const plugs = c.slot ? [] : (track?.plugins || []).flatMap((p) => Object.entries(p.names || {}).map(([id, name]) => [L.plugKey(p.slot, Number(id)), `${p.name}: ${name}`]));
   const sends = c.slot ? L.AUTOMATABLE.filter((a) => a.send != null && a.send < (track?.sends?.length ?? 2)).map((a) => [a.key, a.name]) : [];
