@@ -73,13 +73,14 @@ const EQ8_TYPE = { lowCut48: 0, lowCut12: 1, lowShelf: 2, bell: 3, notch: 4, hig
 const FILTER_TYPE = { lowpass: 0, highpass: 1, bandpass: 2, notch: 3 };
 const LFO_SHAPE = { sine: 0, triangle: 1, sawUp: 2, sawDown: 3, square: 4, random: 5 };
 const b = (v) => (v ? 1 : 0);
+const PHASER_MODE = ['phaser', 'flanger', 'doubler'];
 // A device's settings (core/lite.js autoFilterOf and the rest) as the numbers the engine reads,
 // in ripple_engine::effects::Effect::from_floats's order.
 export function effectFloats(key, x) {
   switch (key) {
     case 'autoFilter': return [b(x.on), FILTER_TYPE[x.type] ?? 0, x.cutoff, x.resonance, x.drive, x.lfoAmount, LFO_SHAPE[x.lfoShape] ?? 0, b(x.lfoSync), x.lfoRate, x.lfoBeats, x.lfoStereo, x.envAmount, x.envAttack, x.envRelease, x.mix];
-    case 'chorus': return [b(x.on), b(x.ensemble), x.rate, x.depth, x.feedback, x.mix];
-    case 'phaser': return [b(x.on), x.poles, x.freq, x.rate, b(x.sync), x.beats, x.depth, x.feedback, x.mix];
+    case 'chorus': return [b(x.on), b(x.ensemble), x.rate, x.depth, x.feedback, x.mix, b(x.vibrato)];
+    case 'phaser': return [b(x.on), x.poles, x.freq, x.rate, b(x.sync), x.beats, x.depth, x.feedback, x.mix, Math.max(0, PHASER_MODE.indexOf(x.mode)), x.time ?? 2.5];
     case 'reverb': return [b(x.on), x.size, x.damp, x.width, x.predelay, x.mix];
     case 'delay': return [b(x.on), b(x.sync), x.beats, x.time, x.feedback, b(x.pingPong), x.tone, x.mix];
     case 'multiband': return [b(x.on), x.lowFreq, x.highFreq, x.amount, x.output,

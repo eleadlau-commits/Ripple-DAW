@@ -15,13 +15,15 @@ const SOUND4 = ['pedal', 'erosion', 'vinyl', 'resonators', 'spectrum', 'tuner', 
 // ripple_engine::chain::KINDS floats per kind (fx4.rs and modulators.rs *_N).
 const FLOATS = { pedal: 10, erosion: 5, vinyl: 11, resonators: 28, spectrum: 2, tuner: 2, lfo: 10, envFollower: 6, shaper: 40 };
 
-test('round four devices are chain kinds with codes 78..86 (68..77 kept for instruments), held to range', () => {
+test('round four devices are chain kinds with codes 78..86 (68..76 are effects round six), held to range', () => {
   const { w, room } = song();
   for (const k of SOUND4) assert.ok(L.insertDevice(w, room.id, 2, k), k);
   assert.deepEqual(SOUND4.map((k) => L.DEVICE_KINDS[k].code), [78, 79, 80, 81, 82, 83, 84, 85, 86]);
   const used = Object.values(L.DEVICE_KINDS).map((k) => k.code).filter((c) => c != null);
   assert.equal(new Set(used).size, used.length, 'codes are unique');
-  assert.ok(!used.some((c) => c >= 68 && c <= 77), 'the gap is kept');
+  // 68..76 went to effects round six (M22) once the instruments' holders moved to 96 on.
+  const six = ['overdrive', 'alignDelay', 'spectralBlur', 'reEnveloper', 'pitchHack', 'gatedDelay', 'colorLimiter', 'pitchLoop89'];
+  assert.ok(used.filter((c) => c >= 68 && c <= 77).every((c) => six.some((k) => L.DEVICE_KINDS[k].code === c)), 'only round six in 68..77');
   const set = {
     pedal: { type: 'fuzz', gain: 4, midFreq: 'bogus' }, erosion: { freq: 1, mode: 'wide' }, vinyl: { crackle: -1 },
     resonators: { note: 200, res: [{ semis: 99 }] }, lfo: { wave: 'smooth', rate: 1000 }, envFollower: { rise: 0 },
