@@ -1369,13 +1369,17 @@ impl FreeChain {
 
     /// Whether any device on it, on, hears the track's notes ([`KindInfo::notes`]).
     pub fn hears_notes(&self) -> bool {
-        self.pool.iter().flatten().any(|i| i.hears && i.on)
+        // Asked of every playing track every block: only the slots in use (M20's `used`).
+        self.pool[..self.used.min(self.pool.len())]
+            .iter()
+            .flatten()
+            .any(|i| i.hears && i.on)
     }
 
     /// Hands the block's notes to the devices that hear them (in racks too: they live in the
     /// same pool), before the audio runs.
     pub fn notes(&mut self, events: &[NoteEvent]) {
-        for inst in self.pool.iter_mut().flatten() {
+        for inst in self.live().iter_mut().flatten() {
             if inst.hears && inst.on {
                 inst.unit.notes(events);
             }

@@ -5217,6 +5217,18 @@ export function clipScaleOf(world, roomId, lane) {
   return null;
 }
 
+// clipScaleOf for every lane at once: lane → its clip scale (lanes without one left out).
+export function clipScalesOf(world, roomId) {
+  const out = new Map();
+  const raw = roomOf(world, roomId)?.midi;
+  for (const m of Array.isArray(raw) ? raw : []) {
+    if (!m?.id || !m.scale) continue;
+    const c = normMidi(m);
+    if (c.scale?.on && !out.has(c.lane)) out.set(c.lane, c.scale);
+  }
+  return out;
+}
+
 // A scale's notes as a 12-bit mask (bit 0 the root).
 export const scaleMask = (mode) => (SCALES[mode] || SCALES.major).steps.reduce((m, s) => m | (1 << s), 0);
 

@@ -740,20 +740,25 @@ function renderHeads() {
     }
     meters[t.lane] = undefined;
     heads[t.lane] = undefined;
-    const row = document.createElement('div');
+    const n = view.takesOf(t.lane);
+    // A row never filled in (out of view) and without take lanes holds nothing of its track
+    // but its lane: it is kept and set again, so renumbering 500 tracks makes only the rows on
+    // screen anew (and the page lays out those alone).
+    const bare = old && !old.filled() && old.els.length === 1 && !n;
+    const row = bare ? old.els[0] : document.createElement('div');
     row.className = `head${ui.lanes.has(t.lane) || t.lane === ui.lane ? ' sel' : ''}${t.group ? ' group' : ''}`;
+    if (bare) { row.style.paddingLeft = ''; row.style.removeProperty('--group'); }
     row.dataset.lane = t.lane;
     // Inside groups: indented, with the group's colour down the left; folded away: no row.
     const depth = L.groupsOf(ui.tracks, t.lane).length;
     if (depth) { row.style.paddingLeft = `${depth * 12}px`; row.style.setProperty('--group', ui.tracks[t.output].color); row.classList.add('in-group'); }
-    if (view.hidden(t.lane)) row.hidden = true;
+    row.hidden = view.hidden(t.lane);
     row.onpointerdown = (e) => { selectLane(t.lane, e.shiftKey || e.ctrlKey || e.metaKey); tracksUi.dragHead(e, t.lane); };
     const els = [row];
     let filled = false;
     const fill = () => { filled = true; fillHead(row, t); };
     headFill.set(t.lane, fill);
     // Its take lanes: a name each; a click selects that whole take (Enter puts it in the comp).
-    const n = view.takesOf(t.lane);
     if (n) {
       const g = ui.takeLanes.find((tl) => tl.lane === t.lane)?.groups[0];
       const box = document.createElement('div');
@@ -776,9 +781,18 @@ function renderHeads() {
     list.push(...els);
   }
   headRows = next;
-  // Put on the page only if the rows or their order changed.
+  // Put on the page only if the rows or their order changed: in place where each row is
+  // either where it was or new (an insert or a delete: the rows on screen made again, one more
+  // or fewer at the end), otherwise all at once.
   const have = rows.children;
-  if (have.length !== list.length || list.some((el, i) => have[i] !== el)) rows.replaceChildren(...list);
+  if (have.length !== list.length || list.some((el, i) => have[i] !== el)) {
+    if (list.every((el, i) => el === have[i] || !el.parentNode)) {
+      const tail = [];
+      list.forEach((el, i) => { if (i >= have.length) tail.push(el); else if (el !== have[i]) rows.replaceChild(el, have[i]); });
+      if (tail.length) rows.append(...tail);
+      while (have.length > list.length) have[have.length - 1].remove();
+    } else rows.replaceChildren(...list);
+  }
   fillHeads();
 }
 function fillHead(row, t) {
