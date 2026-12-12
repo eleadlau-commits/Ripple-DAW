@@ -155,6 +155,12 @@ class RippleEngine extends AudioWorkletProcessor {
         this.port.postMessage({ type: 'probe', buf: m.buf }, [m.buf.buffer]);
         break;
       }
+      case 'cvboard': {
+        // A CV device's or MIDI Monitor's board slot (core/devices/cv-*.js), as 'probe'.
+        if (w.rl_cv_board_ptr) m.buf.set(this.view(w.rl_cv_board_ptr(m.slot), m.buf.length));
+        this.port.postMessage({ type: 'cvboard', buf: m.buf }, [m.buf.buffer]);
+        break;
+      }
       case 'audition': w.rl_audition(m.track, m.pitch, m.velocity); break;
       case 'note':
         if (m.channel > 0) w.rl_played(m.track, 255, m.pitch, m.velocity, m.channel);
