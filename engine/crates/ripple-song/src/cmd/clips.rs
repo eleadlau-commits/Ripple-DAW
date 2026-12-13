@@ -77,7 +77,14 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Option<Result<Value, 
             resize_clip(tx, &id, edge, n("t"), now)
         }
         "setCrossfade" => set_crossfade(tx, &id, n("seconds"), now),
-        "addWarpMarker" => add_warp_marker(tx, &id, n("s"), now),
+        // With `b`: the new marker moved to that beat at once (a drag from a new marker).
+        "addWarpMarker" => add_warp_marker(tx, &id, n("s"), now).and_then(|i| match c.get("b") {
+            Some(b) if !b.is_null() => {
+                move_warp_marker(tx, &id, num(Some(&i), -1.0), Some(b), now)?;
+                Ok(i)
+            }
+            _ => Ok(i),
+        }),
         "moveWarpMarker" => move_warp_marker(tx, &id, n("i"), c.get("b"), now),
         "removeWarpMarker" => remove_warp_marker(tx, &id, n("i"), now),
         "setClipEnvelope" => {

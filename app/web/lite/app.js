@@ -228,6 +228,8 @@ async function loadWaveforms() {
 }
 
 const change = (label, fn) => song.change(label, fn);
+// A Rust command (or a list of them) as one undo step (docs/song.md).
+const command = (label, cmd) => song.command(label, cmd);
 const devices = createDevices({ root: $('devices'), song, engine, change, ui });
 // The return tracks under the arrangement, and the mixer (Ctrl+Alt+M).
 const mixActions = {
@@ -1353,8 +1355,8 @@ function startDrag(kind, c, x, y, e) {
       const moved = ui.clips.filter((k) => d.ids.has(k.id));
       // Lock Envelopes off (Live's default): the automation under the clips goes with them.
       const autoMoves = ui.lockEnvelopes ? [] : A.movedAutomation(ui.tracks, moved.map((k) => ({ lane: k.lane, at: k.at, len: k.len })), d.dt, d.dl);
-      change(d.ids.size > 1 ? 'Move clips' : 'Move clip', (w, r) => {
-        for (const k of moved) L.moveClip(w, k.id, { at: k.at + d.dt, lane: k.lane + d.dl });
+      const moves = moved.map((k) => ({ cmd: 'moveClip', id: k.id, at: k.at + d.dt, lane: k.lane + d.dl }));
+      song.commandAnd(d.ids.size > 1 ? 'Move clips' : 'Move clip', moves, (w, r) => {
         for (const [lane, key, points] of autoMoves) L.setAutomation(w, r, lane, key, points);
       });
       selectLane(c.lane + d.dl);
@@ -1367,7 +1369,7 @@ function startDrag(kind, c, x, y, e) {
     d.value = null;
     d.preview = (clips) => clips.map((k) => (k.id === b.id && d.value != null ? { ...k, xfade: d.value } : k));
     d.update = (x2) => { d.value = Math.max(0, Math.min(most, 2 * Math.abs(view.time(x2) - b.at))); };
-    d.finish = () => { if (d.value != null) change('Crossfade', (w) => A.setCrossfade(w, b.id, d.value)); };
+    d.finish = () => { if (d.value != null) command('Crossfade', { cmd: 'setCrossfade', id: b.id, seconds: d.value }); };
   } else if (kind === 'start' || kind === 'end' || kind === 'fadeIn' || kind === 'fadeOut') {
     d.clip = c;
     d.value = null;
@@ -1375,10 +1377,10 @@ function startDrag(kind, c, x, y, e) {
     d.update = (x2, _y, ev) => { d.value = kind.startsWith('fade') ? view.time(x2) : snapped(view.time(x2), ev); };
     d.finish = () => {
       if (d.value == null) return;
-      if (kind === 'start' || kind === 'end') change('Trim clip', (w) => L.resizeClip(w, c.id, kind, d.value));
+      if (kind === 'start' || kind === 'end') command('Trim clip', { cmd: 'resizeClip', id: c.id, edge: kind, t: d.value });
       else {
         const k = shape(c, kind, d.value);
-        change('Fade', (w) => L.fadeClip(w, c.id, { fadeIn: k.fadeIn, fadeOut: k.fadeOut }));
+        command('Fade', { cmd: 'fadeClip', id: c.id, fadeIn: k.fadeIn, fadeOut: k.fadeOut });
       }
     };
   } else if (kind === 'box') {
@@ -1606,10 +1608,7 @@ function startWarp(g, x, y, e) {
   const d = { kind: 'warp', x0: x, y0: y, moved: false, b: ms[i].b };
   d.update = (x2, _y, ev) => { d.b = Math.min(hi, Math.max(lo, L.beatAt(tm, snapped(view.time(x2), ev)) - beat0)); };
   d.preview = (clips) => clips.map((k) => (k.id === c.id ? L.clipOf({ ...pre, ...L.rewarp(pre, L.movedMarkers(w, i, d.b)) }, song.room) || k : k));
-  d.finish = () => change(made ? 'Add warp marker' : 'Move warp marker', (wd) => {
-    const at = made ? L.addWarpMarker(wd, c.id, g.s) : i;
-    L.moveWarpMarker(wd, c.id, at, d.b);
-  });
+  d.finish = () => command(made ? 'Add warp marker' : 'Move warp marker', made ? { cmd: 'addWarpMarker', id: c.id, s: g.s, b: d.b } : { cmd: 'moveWarpMarker', id: c.id, i, b: d.b });
   d.click = () => { if (made) addWarpAt(c, x); };
   ui.drag = d;
 }
@@ -1618,8 +1617,7 @@ async function addWarpAt(c, x) {
   const near = view.pps >= HIT_PPS ? warpAt(x, view.y(c.lane) + 20) : null;
   const s = near?.s ?? L.clipSource(c, c.offset + (view.time(x) - c.at));
   if (s <= 0 || s >= c.raw) return;
-  let i = null;
-  await change('Add warp marker', (w) => { i = L.addWarpMarker(w, c.id, s); });
+  const i = await command('Add warp marker', { cmd: 'addWarpMarker', id: c.id, s });
   selectOnly(c.id);
   if (i != null) ui.warpSel = { clip: c.id, i };
 }
@@ -1638,7 +1636,7 @@ function nudgeWarp(dir, e) {
   const unit = gridUnit(song.tempo(), view.pps, t, ui.gridPx);
   const step = e?.shiftKey ? L.barAt(tm, L.beatAt(tm, t)).beats : unit.beats ?? 1;
   const i = ui.warpSel.i;
-  change('Move warp marker', (w) => L.moveWarpMarker(w, c.id, i, m.b + dir * step));
+  command('Move warp marker', { cmd: 'moveWarpMarker', id: c.id, i, b: m.b + dir * step });
 }
 function selectWarp(dir) {
   const c = warpClip();
@@ -1788,7 +1786,7 @@ async function promoteTake() {
   const g = s && ui.takeGroups.find((x) => x.id === s.group);
   const take = g?.takes[s.take];
   if (!take) return;
-  await change('Comp', (w, r) => L.compRange(w, r, g.id, take.id, s.from, s.to));
+  await command('Comp', { cmd: 'compRange', group: g.id, take: take.id, from: s.from, to: s.to });
 }
 
 // ↑ ↓: the take above or below plays the selected range (a take lane's selection, or the
@@ -1991,7 +1989,7 @@ ink.addEventListener('pointerup', async (e) => {
   if (d.kind === 'move' && d.copy) {
     // Alt+Shift-drag: copies land where the drag ended; the originals stay.
     const src = ui.clips.filter((k) => d.ids.has(k.id));
-    const made = await change(src.length > 1 ? 'Copy clips' : 'Copy clip', (w) => src.map((k) => L.copyClip(w, k.id, { at: k.at + d.dt, lane: k.lane + d.dl })));
+    const made = await command(src.length > 1 ? 'Copy clips' : 'Copy clip', src.map((k) => ({ cmd: 'copyClip', id: k.id, at: k.at + d.dt, lane: k.lane + d.dl })));
     ui.sel = new Set((made || []).map((i) => i.id));
     return;
   }
@@ -2031,7 +2029,7 @@ stage.addEventListener('drop', async (e) => {
   const row = e.dataTransfer.getData(DRAG_TYPE);
   if (row) { selectLane(Math.min(lane, ui.tracks.length - 1)); return browser.load(row, { type: 'track', lane, at }); }
   const id = e.dataTransfer.getData('text/x-ripple-item');
-  if (id) return change('Place recording', (w) => L.moveClip(w, id, { at, lane }));
+  if (id) return command('Place recording', { cmd: 'moveClip', id, at, lane });
   const files = [...e.dataTransfer.files];
   const songFile = files.find((f) => /\.(ripple|briktion)$/i.test(f.name));
   if (songFile) return openText(await songFile.text(), songFile.name);
@@ -2408,7 +2406,7 @@ function nudge(dir, e) {
   const cs = selected();
   if (cs.length) {
     const dt = Math.max(dir * step, -Math.min(...cs.map((c) => c.at)));
-    return change('Nudge', (w) => { for (const c of cs) L.moveClip(w, c.id, { at: c.at + dt }); });
+    return command('Nudge', cs.map((c) => ({ cmd: 'moveClip', id: c.id, at: c.at + dt })));
   }
   seek(Math.max(0, now() + dir * step));
 }
@@ -2417,7 +2415,7 @@ function shiftLane(dir) {
   if (cs.length) {
     const dl = Math.max(dir, -Math.min(...cs.map((c) => c.lane)));
     selectLane(ui.lane + dl);
-    return change('Move to track', (w) => { for (const c of cs) L.moveClip(w, c.id, { lane: c.lane + dl }); });
+    return command('Move to track', cs.map((c) => ({ cmd: 'moveClip', id: c.id, lane: c.lane + dl })));
   }
   selectLane(ui.lane + dir);
 }
@@ -2429,9 +2427,8 @@ function split() {
   let cs = selected().filter((c) => t > c.at && t < c.at + c.len);
   if (!cs.length) cs = ui.clips.filter((c) => c.lane === ui.lane && t > c.at && t < c.at + c.len);
   if (!cs.length) return toast('Nothing under the playhead to split');
-  change('Split', (w) => {
-    const right = cs.map((c) => L.splitClip(w, c.id, t)).filter(Boolean);
-    ui.sel = new Set(right.map((i) => i.id));
+  command('Split', cs.map((c) => ({ cmd: 'splitClip', id: c.id, t }))).then((right) => {
+    if (right) ui.sel = new Set(right.filter(Boolean).map((i) => i.id));
   });
 }
 
@@ -2441,8 +2438,8 @@ async function duplicate() {
   if (!cs.length) return;
   const from = Math.min(...cs.map((c) => c.at));
   const span = Math.max(...cs.map((c) => c.at + c.len)) - from;
-  const made = await change('Duplicate', (w) => cs.map((c) => L.copyClip(w, c.id, { at: c.at + span })));
-  ui.sel = new Set(made.map((i) => i.id));
+  const made = await command('Duplicate', cs.map((c) => ({ cmd: 'copyClip', id: c.id, at: c.at + span })));
+  ui.sel = new Set((made || []).filter(Boolean).map((i) => i.id));
 }
 
 function copy() {
@@ -2461,8 +2458,8 @@ async function paste() {
   const clip = ui.clipboard?.filter((k) => ui.clips.some((c) => c.id === k.id) || song.world.items.some((i) => i.id === k.id));
   if (!clip?.length) return;
   const t = now();
-  const made = await change('Paste', (w) => clip.map((k) => L.copyClip(w, k.id, { at: t + k.dt, lane: ui.lane + k.dl })).filter(Boolean));
-  ui.sel = new Set(made.map((i) => i.id));
+  const made = await command('Paste', clip.map((k) => ({ cmd: 'copyClip', id: k.id, at: t + k.dt, lane: ui.lane + k.dl })));
+  ui.sel = new Set((made || []).filter(Boolean).map((i) => i.id));
 }
 
 function toggleLoop() {
@@ -2565,7 +2562,7 @@ add({
 });
 add({ id: 'mute', name: 'Mute the selected track', keys: ['M'], run: () => toggle(ui.lane, 'mute') });
 add({ id: 'solo', name: 'Solo the selected track', keys: ['S'], run: () => toggle(ui.lane, 'solo') });
-add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; change('Delete clips', (w) => { for (const id of ids) L.removeClip(w, id); }); } });
+add({ id: 'bin', name: 'Delete the selected clips (recordings go to the bin)', keys: ['Delete', 'Backspace'], when: hasSel, run: () => { const ids = [...ui.sel]; command('Delete clips', ids.map((id) => ({ cmd: 'removeClip', id }))); } });
 add({ id: 'deselect', name: 'Deselect', keys: ['Escape'], run: () => { ui.sel = new Set(); ui.range = null; ui.takeSel = null; ui.warpSel = null; ui.tempoSel = null; } });
 add({ id: 'select-all', name: 'Select every clip', keys: ['Ctrl+A'], run: () => { ui.sel = new Set(ui.clips.map((c) => c.id)); } });
 for (const c of tracksUi.commands) add(c);
@@ -2678,7 +2675,7 @@ add({ id: 'eq', name: 'EQ on or off (selected track)', keys: ['Ctrl+Alt+E'], run
 add({ id: 'warp', name: 'Warp on or off (selected audio clips)', keys: ['Ctrl+Alt+W'], when: () => ui.clips.some((c) => !c.midi && ui.sel.has(c.id)), run: () => {
   const cs = ui.clips.filter((c) => !c.midi && ui.sel.has(c.id));
   const on = !cs.every((c) => c.warp.on);
-  change(on ? 'Warp on' : 'Warp off', (w) => cs.forEach((c) => L.setWarp(w, c.id, { on })));
+  command(on ? 'Warp on' : 'Warp off', cs.map((c) => ({ cmd: 'setWarp', id: c.id, changes: { on } })));
   toast(on ? 'Warp on: follows the song tempo' : 'Warp off');
 } });
 add({ id: 'midi-map', name: 'MIDI map mode: map a controller to any control', keys: ['Ctrl+Alt+K'], run: () => midimap.toggle() });
@@ -2730,8 +2727,7 @@ add({
     const t = now();
     if (t <= c.at || t >= c.at + c.len) return toast('Put the playhead inside the clip to add a warp marker there');
     const s = L.clipSource(c, c.offset + (t - c.at));
-    let i = null;
-    await change('Add warp marker', (w) => { i = L.addWarpMarker(w, c.id, s); });
+    const i = await command('Add warp marker', { cmd: 'addWarpMarker', id: c.id, s });
     selectOnly(c.id);
     if (i != null) ui.warpSel = { clip: c.id, i };
   },
@@ -2740,14 +2736,14 @@ add({ id: 'warp-prev', name: 'Select the previous warp marker', keys: ['Alt+Arro
 add({ id: 'warp-next', name: 'Select the next warp marker', keys: ['Alt+ArrowRight'], when: () => !!warpClip(), run: () => selectWarp(1) });
 add({ id: 'warp-left', name: 'Move the selected warp marker a grid step earlier (Shift: a bar)', keys: ['ArrowLeft', 'Shift+ArrowLeft'], when: () => !!ui.warpSel, run: () => nudgeWarp(-1, lastKey) });
 add({ id: 'warp-right', name: 'Move the selected warp marker a grid step later (Shift: a bar)', keys: ['ArrowRight', 'Shift+ArrowRight'], when: () => !!ui.warpSel, run: () => nudgeWarp(1, lastKey) });
-add({ id: 'warp-delete', name: 'Delete the selected warp marker', keys: ['Delete', 'Backspace'], when: () => !!ui.warpSel, run: () => { const { clip, i } = ui.warpSel; ui.warpSel = null; change('Delete warp marker', (w) => L.removeWarpMarker(w, clip, i)); } });
+add({ id: 'warp-delete', name: 'Delete the selected warp marker', keys: ['Delete', 'Backspace'], when: () => !!ui.warpSel, run: () => { const { clip, i } = ui.warpSel; ui.warpSel = null; command('Delete warp marker', { cmd: 'removeWarpMarker', id: clip, i }); } });
 add({
   id: 'warp-mode', name: 'Warp mode: Beats, Tones, Complex or Re-Pitch (selected audio clips, the next one)',
   when: () => ui.clips.some((c) => !c.midi && ui.sel.has(c.id)),
   run: () => {
     const cs = ui.clips.filter((c) => !c.midi && ui.sel.has(c.id));
     const next = L.WARP_MODES[(L.WARP_MODES.indexOf(L.warpMode(cs[0].warp)) + 1) % L.WARP_MODES.length];
-    change('Warp mode', (w) => cs.forEach((c) => L.setWarp(w, c.id, { mode: next })));
+    command('Warp mode', cs.map((c) => ({ cmd: 'setWarp', id: c.id, changes: { mode: next } })));
     toast(`Warp mode: ${next}`);
   },
 });
