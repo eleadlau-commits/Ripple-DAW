@@ -225,3 +225,37 @@ test('adding 12,000 clips one at a time costs what one costs', async () => {
   assert.equal(song.world.items.length, 11800);
   inStep(song, 'undone');
 });
+
+// M28 integration: fields other M28 work added to core/lite.js (plugbuses, W1: a track's
+// Audio From plug-in output `input.out`, a plug-in entry's `sidechain`) go to Rust through the
+// generic set/unset path, survive saving and opening, and undo and redo exactly.
+test('M28 fields (a plug-in output, a plug-in\'s sidechain) survive save, open, undo and redo', async () => {
+  const song = new Song(quiet());
+  song.newSong('Buses');
+  await song.change('Kit', (w, r) => L.setTrack(w, r, 0, { name: 'Drums', instrument: L.synthOf(null), plugins: [{ slot: -1, path: 'C:/x/Kit.vst3', name: 'Kit', instrument: true }] }));
+  await song.change('Duck', (w, r) => L.setTrack(w, r, 1, { plugins: [{ slot: 0, path: 'C:/x/Duck.vst3', name: 'Duck' }], devices: [{ id: 'plug0', kind: 'plugin', on: true, slot: 0 }] }));
+  const plain = JSON.parse(song.save().text);
+  await song.change('Key', (w, r) => L.setDevice(w, r, 1, 'plug0', { sidechain: { from: [0], pre: true } }));
+  await song.change('Out', (w, r) => L.setTrack(w, r, 2, { input: { from: 0, out: 1 } }));
+  inStep(song, 'set');
+  const fields = (f) => [f.room.tracks[2].input?.out, f.room.tracks[1].devices?.find((d) => d.id === 'plug0')?.sidechain];
+  const saved = JSON.parse(song.save().text);
+  assert.deepEqual(fields(saved), [1, { from: [0], pre: true }], 'saved');
+  const again = new Song(quiet());
+  await again.open(JSON.stringify(saved));
+  inStep(again, 'opened');
+  assert.deepEqual(fields(JSON.parse(again.save().text)), [1, { from: [0], pre: true }], 'opened and saved again');
+  assert.equal(L.routeOf(again.tracks()[2]).out, 1, 'the route plays the output');
+  // Unset (Audio From picks another source): the field goes in Rust too.
+  await song.change('From', (w, r) => L.setTrack(w, r, 2, { input: { from: 1, out: null } }));
+  inStep(song, 'unset');
+  assert.equal(JSON.parse(song.save().text).room.tracks[2].input.out, undefined);
+  await song.undo(); await song.undo(); await song.undo();
+  inStep(song, 'undone');
+  const back = JSON.parse(song.save().text);
+  delete back.saved; delete plain.saved;
+  assert.deepEqual(back, plain, 'undone: as before either was set');
+  await song.redo(); await song.redo();
+  inStep(song, 'redone');
+  assert.deepEqual(fields(JSON.parse(song.save().text)), [1, { from: [0], pre: true }], 'redone');
+});
