@@ -444,8 +444,10 @@ code 46) lists what reaches it.
 ## Not yet
 
 - The fixed devices of the old chain (`eq`, `comp`, `saturator`, `gate`, `utility`, and the
-  round-one effects) keep their cards in `devices.js` and their kinds in `core/lite.js`; the
-  engine's are in `units.rs`. They can move to modules of their own one by one, as Auto Pan did.
+  round-one effects) keep their cards in `devices.js` and their kinds in `core/lite.js`. Their
+  engine sides are files of their own since M28 (`kinds/eq.rs` .. `kinds/redux.rs`, with the
+  MIDI effects `kinds/midi_*.rs`, the racks, the modulators and the instruments' parameters'
+  holders); the page's can move to modules of their own one by one, as Auto Pan's did.
 - The cards of the instruments made before the registry (Synth to Tension) stay in
   `app/web/lite/` (`devices.js` `INSTRUMENT_CARDS` names each by its key); a new instrument brings
   its card in its module.

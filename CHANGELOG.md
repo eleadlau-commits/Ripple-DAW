@@ -3,6 +3,10 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M28 · December 2026
+
+- Under the hood: EQ, Compressor, Saturator, Gate, Utility, Reverb, Delay, Auto Filter, Chorus, Phaser, Multiband, Glue, Limiter, EQ Eight, Redux, the MIDI effects and the modulators each live in a file of their own and follow the sample rate they run at, ready for plug-in hosts at 44.1 or 96 kHz. They sound exactly as before.
+
 ## M26 · December 2026
 
 - New instrument tracks play in the startup song, after New song and in every template alike.
