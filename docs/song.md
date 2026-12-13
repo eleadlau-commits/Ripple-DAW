@@ -110,6 +110,69 @@ command is ported):
 
 Reading: `Song::read({ target, path })` (also `"items"`, `"links"`, `"comments"` as targets).
 
+### Devices (M29)
+
+From `core/lite.js` (device chains; `engine/crates/ripple-song/src/devices/`). Every command takes
+`lane` (a track, `RETURN_LANE + r` a return, `MASTER_LANE` the master) and returns `{lane, id?}`
+(the device it made or moved), or null when it changes nothing (as the JS returned null or threw):
+
+`insertDevice {lane, kind, index?, into?: {rack, chain}, settings?, want?}` (`addDevice` the
+same) · `deleteDevice {lane, id}` · `removeDevice {lane, id}` (an id or a kind) ·
+`setDevice {lane, id, changes}` · `duplicateDevice {lane, id}` ·
+`placeDevice {lane, id, index, into?}` · `moveDevice {lane, id, index}` ·
+`groupDevices {lane, ids}` · `addRackChain {lane, rack, chain?}` ·
+`setRackChain {lane, rack, index, changes}` · `removeRackChain {lane, rack, index}` ·
+`setRackSplit {lane, rack, split}` · `setDrumPad {lane, rack, note, changes}` ·
+`addDrumReturn` / `setDrumReturn {.., index, changes}` / `removeDrumReturn {.., index}` ·
+`setChainPlugin {lane, rack, index, plugin}` · `setChainPluginState {lane, rack, index, state}` ·
+`setMacro {lane, rack, macro, changes}` · `mapMacro {lane, rack, macro, device, field, range?}` ·
+`unmapMacro` / `setMacroMap {.., changes}` · `setMacroCount {lane, rack, count}` ·
+`moveMacro {lane, rack, from, to}` · `storeVariation {lane, rack, name?}` ·
+`recallVariation` / `deleteVariation {.., index}` ·
+`randomizeMacros {lane, rack, random: [numbers 0..1]}` (the page's `Math.random()`s: a command
+is the same on every replay) · `setInstrumentDevice {lane, id, changes}` ·
+`setPlugin {lane, slot, plugin}` · `setPluginState {lane, slot, state}` ·
+`nameParam {lane, slot, param, name, value?}`
+
+**Who decides what.** Rust makes every decision lite.js made: where a device goes and its id, the
+uids, what a deletion takes with it (macro mappings, automation, a plug-in's slot), racks and
+chains made whole, the track's older fields written from its devices (`eq`, `comp`, ...,
+`chain`, `midiChain`, the instrument's field and `instrumentKind`, `drums`), sidechains and
+`syncSidechains`, the stored key order. What each *kind* holds is the device registry's: the
+embedder hands it in once (`devices::set_registry`). The page's (`core/song-devices.js`) is
+`deviceSchema()` (each kind's role, keyed or not, parameters with their ranges, the instruments
+and their fields, setTrack's key order: from the registry, whose manifest devices are the
+engine's generated data) and `deviceHook(q)` (a kind's settings made valid, an instrument's, a
+pad's, a split's), which Rust calls through the wasm import `env.song_device_ask`. Rust's tests
+and bench use `devices::simple::Simple`, a dozen kinds.
+
+**Trust.** Devices as saved are read as lite.js last wrote them: their leaf settings are not made
+valid again on every command (only racks are, and what the command changed), so a command costs
+the track it edits, not every device of the song.
+
+**Checked** by `core/tests/song-devices.test.js`: random sequences of every device command on
+four songs (an empty one; plain, instrument, Instrument Rack, Drum Rack and grouped tracks with
+macros, sidechains, plug-ins and automation; the same with returns' and the master's devices; a
+fuzzed rich song), with undo and redo, against the lite.js functions (kept as its oracle):
+byte-identical after every step (`SONG_RS_RUNS=40` ran 480 sequences of 150 steps clean).
+`engine/crates/ripple-song/tests/devices.rs` checks exact undo in Rust.
+
+**Where it differs from lite.js, on purpose or not yet:**
+
+- A sidechain that would make a routing loop is not let go (lite.js `fixRoutes` does on every
+  read): routing is `lite.rs`'s (songtracks); the page offers only routes that fit
+  (`routeReach`), and the differential test makes only those. A sidechain on itself or on a lane
+  that doesn't exist is let go, as in lite.js.
+- A device saved in a shape lite.js no longer writes (an older song's) is not made valid until a
+  command changes it; fields of a track no app here knows are kept.
+- `moveMacro` renumbers the session's and the MIDI map's macro keys without normalising the rest
+  of them (lite.js rewrote both whole).
+- Plug-in commands on the master return null (the master has no plug-in slots).
+- Not ported (still JS edits that go over as generic ones): `setInstrument` and `setPad` (a
+  track's own instrument, the legacy 16 pads), `slicesToDrumRack`, `addMidiFx`, instrument
+  presets (`presets.js applyPreset`'s instrument branch, Load a kit), a track's own instrument
+  card (`setTrack` of its settings), Pd patch reloads (`setPatch`).
+
 ## Undo
 
 Each command changes the song only through primitive edits (set or delete a field, set, insert
@@ -201,6 +264,12 @@ reads, as before.
 - **Rust commands from the page.** `addClip` (Add audio, imports, recordings: `song.addClip`,
   `song.addClips`) and the piano roll's note edits (`updateMidi`: the song's other MIDI clips are
   no longer rebuilt, and keep what this page doesn't know).
+  M29: the device panel's, racks', macros', the browser's, the mixer's slots' and the command
+  palette's device edits are the device commands (`song.command(label, {cmd: 'setDevice', ...})`;
+  a knob drag stays engine-only until it ends, then one command), and the plug-in settings read
+  before saving are quiet ones (`SongStore.applyQuiet`). Under the tracks, the returns and the
+  master, the copy is changed copy-on-write as it follows Rust (`SongStore.replay`), as lite.js's
+  own edits do: lite.js keeps its track readings by object.
 - **Undo is Rust's.** `undo`/`redo` are Rust's exact undo; `song.undos`/`song.redos` keep, step for
   step with Rust's history, each step's label and its track renumbering (`relane`). Undoing a
   deleted item brings back its comments and links (the page's snapshot held only the room and

@@ -12,11 +12,14 @@
 //! - `owner`: a track's, a return's or the master's devices read and written back with the
 //!   fields written from them (lite.js setTrack, setReturn, setMaster).
 //! - `cmd`: the commands.
+//! - `simple`: a small registry for Rust's own tests and benches.
 
 mod cmd;
 mod norm;
 mod owner;
 mod schema;
+#[doc(hidden)]
+pub mod simple;
 
 pub use cmd::{exec, is_command};
 pub use schema::{registry, set_registry, Registry, Schema};
