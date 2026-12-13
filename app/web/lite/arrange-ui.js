@@ -27,7 +27,7 @@ export function createArrange({ song, engine, change, ui, toast, now }) {
     const r = range();
     if (!r) return toast('Select a time range first: drag across empty space on the tracks');
     const len = r.end - r.start;
-    const made = await change(NAMES[kind], (w, roomId) => A.editTime(w, roomId, kind, r.start, r.end));
+    const made = await song.command(NAMES[kind], { cmd: 'editTime', kind, a: r.start, b: r.end });
     if (kind === 'duplicate') {
       ui.range = { ...r, start: r.end, end: r.end + len, fromClips: false };
       ui.sel = new Set((made || []).map((c) => c.id));
@@ -42,7 +42,7 @@ export function createArrange({ song, engine, change, ui, toast, now }) {
   async function cutTime() {
     const r = range();
     if (!r) return toast('Select a time range first: drag across empty space on the tracks');
-    timeClip = await change('Cut time', (w, roomId) => A.cutTime(w, roomId, r.start, r.end));
+    timeClip = await song.command('Cut time', { cmd: 'cutTime', a: r.start, b: r.end });
     ui.range = null;
     ui.sel = new Set();
     toast('Cut time: paste it back with Ctrl+Shift+V');
@@ -50,7 +50,7 @@ export function createArrange({ song, engine, change, ui, toast, now }) {
   async function pasteTime() {
     if (!timeClip) return;
     const at = now();
-    const made = await change('Paste time', (w, roomId) => A.pasteTime(w, roomId, at, timeClip));
+    const made = await song.command('Paste time', { cmd: 'pasteTime', at, snap: timeClip });
     ui.sel = new Set((made || []).map((c) => c.id));
   }
 
@@ -88,13 +88,13 @@ export function createArrange({ song, engine, change, ui, toast, now }) {
         audio.push({ lane, ids: [...ids], kept: await song.keepAudio(left, right), name: cs.find((c) => !c.midi).name });
       }
     }
-    await change('Consolidate', (w, roomId) => {
-      for (const lane of lanes) {
-        const midi = picked.filter((c) => c.lane === lane && c.midi).map((c) => c.id);
-        if (midi.length) made.push(A.consolidateMidi(w, roomId, midi, r.start, r.end));
-      }
-      for (const x of audio) made.push(A.placeConsolidated(w, roomId, x.ids, { lane: x.lane, at: r.start, ...x.kept, name: x.name }));
-    });
+    const cmds = [];
+    for (const lane of lanes) {
+      const midi = picked.filter((c) => c.lane === lane && c.midi).map((c) => c.id);
+      if (midi.length) cmds.push({ cmd: 'consolidateMidi', ids: midi, a: r.start, b: r.end });
+    }
+    for (const x of audio) cmds.push({ cmd: 'placeConsolidated', ids: x.ids, lane: x.lane, at: r.start, ...x.kept, name: x.name });
+    made.push(...((await song.command('Consolidate', cmds)) || []));
     ui.sel = new Set(made.filter(Boolean).map((c) => c.id));
     ui.range = null;
     toast(`Consolidated ${picked.length} clip${picked.length > 1 ? 's' : ''} into ${made.length}`);
@@ -109,7 +109,7 @@ export function createArrange({ song, engine, change, ui, toast, now }) {
     const targets = new Set(cs.filter((c) => n.has(c.id)).map((c) => c.id));
     for (const c of ui.clips) if (n.has(c.id) && cs.some((x) => x.id === n.get(c.id).id)) targets.add(c.id);
     if (!targets.size) return toast('Select audio clips that meet on a track to crossfade them');
-    await change('Crossfade', (w) => { for (const id of targets) { const c = ui.clips.find((x) => x.id === id); A.setCrossfade(w, id, c.xfade > 0 ? c.xfade : Math.min(XFADE, A.maxCrossfade(ui.clips, c))); } });
+    await song.command('Crossfade', [...targets].map((id) => { const c = ui.clips.find((x) => x.id === id); return { cmd: 'setCrossfade', id, seconds: c.xfade > 0 ? c.xfade : Math.min(XFADE, A.maxCrossfade(ui.clips, c)) }; }));
     toast(`Crossfaded ${targets.size} edit${targets.size > 1 ? 's' : ''}: drag the crossfade's handle to lengthen it`);
   }
 
@@ -127,7 +127,7 @@ export function createArrange({ song, engine, change, ui, toast, now }) {
       const l = A.reversed(b.getChannelData(0)), r = b.numberOfChannels > 1 ? A.reversed(b.getChannelData(1)) : l;
       done.set(c.media, await song.keepAudio(l, r));
     }
-    await change('Reverse', (w) => { for (const c of cs) if (done.has(c.media)) A.reverseAudio(w, c.id, done.get(c.media)); });
+    await song.command('Reverse', cs.filter((c) => done.has(c.media)).map((c) => ({ cmd: 'reverseAudio', id: c.id, ...done.get(c.media) })));
     toast(`Reversed ${cs.length} clip${cs.length > 1 ? 's' : ''}`);
   }
 
@@ -145,12 +145,7 @@ export function createArrange({ song, engine, change, ui, toast, now }) {
       const l = b.getChannelData(0).slice(s0, s1), r = (b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0)).slice(s0, s1);
       kept.set(c.id, await song.keepAudio(l, r));
     }
-    await change('Crop', (w) => {
-      for (const c of cs) {
-        if (c.midi) A.cropMidi(w, c.id);
-        else if (kept.has(c.id)) A.cropAudio(w, c.id, kept.get(c.id));
-      }
-    });
+    await song.command('Crop', cs.filter((c) => c.midi || kept.has(c.id)).map((c) => (c.midi ? { cmd: 'cropMidi', id: c.id } : { cmd: 'cropAudio', id: c.id, ...kept.get(c.id) })));
     toast(`Cropped ${cs.length} clip${cs.length > 1 ? 's' : ''}`);
   }
 

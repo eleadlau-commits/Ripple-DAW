@@ -27,3 +27,40 @@ fn generated_modules_are_up_to_date() {
         );
     }
 }
+
+#[test]
+fn every_kind_has_a_manifest() {
+    // M29: the 53 legacy kinds too (but a registered instrument's holder, whose instrument has it).
+    for k in ripple_engine::chain::kinds() {
+        if k.params_for.is_none() {
+            assert!(
+                k.manifest.is_some(),
+                "{} ({}) has no manifest",
+                k.name,
+                k.code
+            );
+        }
+    }
+}
+
+#[test]
+fn the_built_in_instruments_holders_fields_are_their_parameters() {
+    use ripple_engine::instparams as ip;
+    use ripple_engine::kinds;
+    let holders: [(&[&str], &ripple_engine::ripple_device_sdk::Manifest); 6] = [
+        (&ip::SYNTH_FIELDS, &kinds::synth_params::MANIFEST),
+        (&ip::SAMPLER_FIELDS, &kinds::sampler_params::MANIFEST),
+        (&ip::WAVETABLE_FIELDS, &kinds::wavetable_params::MANIFEST),
+        (&ip::DRIFT_FIELDS, &kinds::drift_params::MANIFEST),
+        (&ip::FM_FIELDS, &kinds::fm_params::MANIFEST),
+        (
+            &ip::DRUM_SAMPLER_FIELDS,
+            &kinds::drum_sampler_params::MANIFEST,
+        ),
+    ];
+    for (fields, m) in holders {
+        let keys: Vec<&str> = m.fields.iter().map(|f| f.key).collect();
+        assert_eq!(keys, fields, "{m:?}");
+        assert!(m.fields.iter().all(|f| f.param.is_some()), "{m:?}");
+    }
+}

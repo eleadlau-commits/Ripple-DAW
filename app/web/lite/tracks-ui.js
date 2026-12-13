@@ -2,7 +2,7 @@
 // selected one, Ctrl+Shift+T a MIDI track (Ctrl+Alt+T a return); Ctrl+Alt+Up/Down move the
 // selected tracks;
 // Ctrl+Delete deletes them (their recordings go to the bin); a track head dragged up or down
-// moves it there. Each is one undo step. The rules are core/lite.js's (insertTrack,
+// moves it there. Each is one undo step. The rules are Rust's (ripple-song tracks.rs: insertTrack,
 // moveTracks, deleteTracks).
 
 import * as L from '../../../core/lite.js';
@@ -10,7 +10,7 @@ import * as L from '../../../core/lite.js';
 // ui: the page's state (tracks, lane, lanes, autoKeys, armed). selectLane(lane, add).
 // disarmAll(). change(label, fn). toast(text). rows: the head rows' element; laneAtY(clientY)
 // → the lane under the pointer (or past the last).
-export function createTracks({ ui, change, toast, selectLane, disarmAll, rows, laneAtY }) {
+export function createTracks({ ui, song, change, toast, selectLane, disarmAll, rows, laneAtY }) {
   const picked = () => [...(ui.lanes.size ? ui.lanes : [ui.lane])].filter((l) => ui.tracks[l]).sort((a, b) => a - b);
 
   // Lane-keyed page state follows its tracks when they are renumbered (`to(old)` → new or null).
@@ -33,8 +33,11 @@ export function createTracks({ ui, change, toast, selectLane, disarmAll, rows, l
     let made = null;
     // Selected as it is made, so the page draws the new track's devices once (not the old
     // track's, then the new one's on the next frame).
+    // Rust's insertTrack (ripple-song tracks.rs); a MIDI track then gets the synth, in the
+    // same step.
     await change(midi ? 'Insert MIDI track' : 'Insert audio track', (w, r) => {
-      made = L.insertTrack(w, r, at, { midi, group });
+      made = song.rust({ cmd: 'insertTrack', lane: at, midi, ...(group !== undefined ? { group } : {}) });
+      if (made != null && midi) L.setInstrument(w, r, made, 'synth');
       if (made != null) { ui.lane = made; ui.lanes.clear(); ui.lanes.add(made); }
     });
     if (made == null) return toast(`No room for another track (${L.MAX_TRACKS} at most)`);
@@ -47,7 +50,7 @@ export function createTracks({ ui, change, toast, selectLane, disarmAll, rows, l
   async function moveTo(lanes, to) {
     const before = ui.tracks; // as they were: where each lane goes is worked out from them
     let now = null;
-    await change(lanes.length > 1 ? 'Move tracks' : 'Move track', (w, r) => { now = L.moveTracks(w, r, lanes, to); });
+    now = await song.command(lanes.length > 1 ? 'Move tracks' : 'Move track', { cmd: 'moveTracks', lanes, to });
     if (!now) return null;
     const block = L.withMembers(before, lanes);
     const inBlock = new Set(block);
@@ -87,7 +90,7 @@ export function createTracks({ ui, change, toast, selectLane, disarmAll, rows, l
     if (!lanes.length) return;
     const all = L.withMembers(ui.tracks, lanes);
     let n = 0;
-    await change(all.length > 1 ? 'Delete tracks' : 'Delete track', (w, r) => { n = L.deleteTracks(w, r, lanes); });
+    n = await song.command(all.length > 1 ? 'Delete tracks' : 'Delete track', { cmd: 'deleteTracks', lanes });
     if (!n) return;
     const gone = new Set(all);
     const keep = ui.tracks.map((t) => t.lane).filter((l) => !gone.has(l));

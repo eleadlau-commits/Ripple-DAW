@@ -5,6 +5,7 @@
 //! device's sample rate. The track's built-in chain runs the same [`Multiband`]
 //! (`crate::effects::Multiband`); Roar splits its bands with the same [`Crossover`].
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::devices::Device;
 use crate::effects::{effect_of, flush, Effect, CHUNK, CTRL};
@@ -19,12 +20,60 @@ pub const CODE: u16 = 11;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 26;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/multiband.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 11,
+    key: "multiband",
+    name: "Multiband",
+    role: Role::Audio,
+    about: "Multiband dynamics: three bands, each turned down above one threshold and brought up below another. Amount scales it all, from subtle to the heavy squashed sound often used on electronic music. Set where the bands split.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::log("lowFreq", "Low crossover", 30.0, 2000.0, 200.0, "Hz")
+            .param("Multiband low crossover"),
+        Field::log("highFreq", "High crossover", 400.0, 16000.0, 2500.0, "Hz")
+            .param("Multiband high crossover"),
+        Field::linear("amount", "Amount", 0.0, 1.0, 1.0, "")
+            .param("Multiband amount"),
+        Field::linear("output", "Output", -24.0, 24.0, 0.0, "dB")
+            .param("Multiband output"),
+        Field::linear("lowAbove", "Low above", -60.0, 0.0, -18.0, ""),
+        Field::linear("lowRatio", "Low ratio", 1.0, 100.0, 3.0, ""),
+        Field::linear("lowBelow", "Low below", -80.0, 0.0, -40.0, ""),
+        Field::linear("lowUp", "Low up", 1.0, 10.0, 1.0, ""),
+        Field::linear("lowAttack", "Low attack", 0.1, 300.0, 20.0, ""),
+        Field::linear("lowRelease", "Low release", 5.0, 3000.0, 150.0, ""),
+        Field::linear("lowGain", "Low gain", -24.0, 24.0, 0.0, "dB")
+            .param("Multiband low gain"),
+        Field::linear("midAbove", "Mid above", -60.0, 0.0, -18.0, ""),
+        Field::linear("midRatio", "Mid ratio", 1.0, 100.0, 3.0, ""),
+        Field::linear("midBelow", "Mid below", -80.0, 0.0, -40.0, ""),
+        Field::linear("midUp", "Mid up", 1.0, 10.0, 1.0, ""),
+        Field::linear("midAttack", "Mid attack", 0.1, 300.0, 10.0, ""),
+        Field::linear("midRelease", "Mid release", 5.0, 3000.0, 100.0, ""),
+        Field::linear("midGain", "Mid gain", -24.0, 24.0, 0.0, "dB")
+            .param("Multiband mid gain"),
+        Field::linear("highAbove", "High above", -60.0, 0.0, -18.0, ""),
+        Field::linear("highRatio", "High ratio", 1.0, 100.0, 3.0, ""),
+        Field::linear("highBelow", "High below", -80.0, 0.0, -40.0, ""),
+        Field::linear("highUp", "High up", 1.0, 10.0, 1.0, ""),
+        Field::linear("highAttack", "High attack", 0.1, 300.0, 5.0, ""),
+        Field::linear("highRelease", "High release", 5.0, 3000.0, 80.0, ""),
+        Field::linear("highGain", "High gain", -24.0, 24.0, 0.0, "dB")
+            .param("Multiband high gain"),
+    ],
+    param_order: &["lowFreq", "highFreq", "amount", "lowGain", "midGain", "highGain", "output"],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "multiband", FLOATS, Role::Audio, |m| {
     Box::new(MultibandUnit {
         dev: Multiband::at_rate(m.sample_rate),
         on: false,
     })
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

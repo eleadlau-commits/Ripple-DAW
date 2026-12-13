@@ -114,27 +114,7 @@ test('delete: clips to the bin, routes let go, a group with its tracks; the rest
   assert.equal(g2, 0);
 });
 
-test('a 500-track song: insert, move, group and delete stay quick in the model', () => {
-  const w = M.emptyWorld();
-  const room = M.makeRoom(w, { title: 'Huge' }, 1000);
-  for (let l = 0; l < 500; l++) {
-    L.setTrack(w, room.id, l, { name: `T${l}` });
-    M.makeItem(w, room.id, { kind: 'memo', media: `m${l}`, seconds: 2, at: l % 16, lane: l });
-  }
-  assert.ok(L.MAX_TRACKS >= 500, 'a song holds 500 tracks');
-  assert.equal(L.trackCount(w, room.id), 500);
-  L.tracksOf(w, room.id); // as opening the song does (each track normalised once, then kept)
-  const time = (f) => { const t = performance.now(); f(); return performance.now() - t; };
-  const took = [
-    time(() => L.insertTrack(w, room.id, 10)),
-    time(() => L.moveTracks(w, room.id, [3], 400)),
-    time(() => L.groupTracks(w, room.id, [20, 21, 22, 23, 24, 25, 26, 27, 28, 29])),
-    time(() => L.setTrack(w, room.id, 40, { output: 20 })),
-    time(() => L.deleteTracks(w, room.id, [100])),
-  ];
-  assert.equal(L.trackCount(w, room.id), 501);
-  for (const ms of took) assert.ok(ms < 50, `each under 50 ms in the model (${took.map((x) => x.toFixed(1))})`);
-});
+// (The 500-track timings are Rust's now: core/tests/lanes.test.js and check-lite.)
 
 test('routeReach answers as canRoute does, for every route of every track', () => {
   const w = M.emptyWorld();

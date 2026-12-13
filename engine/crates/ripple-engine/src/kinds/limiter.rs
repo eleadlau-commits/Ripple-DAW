@@ -5,6 +5,7 @@
 //! (1.33 ms at 48 kHz) at any rate. The track's built-in chain runs the same [`InsertLimiter`]
 //! (`crate::inserts::InsertLimiter`).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::devices::Device;
 use crate::effects::Effect;
@@ -18,11 +19,29 @@ pub const CODE: u16 = 13;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 4;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/limiter.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 13,
+    key: "limiter",
+    name: "Limiter",
+    role: Role::Audio,
+    about: "Holds peaks under a ceiling with look-ahead, so nothing goes over. Gain pushes the level up into it, and Release sets how quickly it lets go.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("gain", "Gain", 0.0, 24.0, 0.0, ""),
+        Field::linear("ceiling", "Ceiling", -24.0, 0.0, -0.3, ""),
+        Field::linear("release", "Release", 1.0, 1000.0, 100.0, ""),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "limiter", FLOATS, Role::Audio, |m| {
     Box::new(LimiterUnit {
         lim: InsertLimiter::at_rate(m.sample_rate, m.lookahead),
     })
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

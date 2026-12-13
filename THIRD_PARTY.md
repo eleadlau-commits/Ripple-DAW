@@ -613,3 +613,16 @@ SOFTWARE.
 | The `ort` crate 2.0.0-rc.15 (Rust bindings of ONNX Runtime's C API, `load-dynamic`) | pykeio/ort, https://github.com/pykeio/ort, **MIT OR Apache-2.0** |
 | The ARA 2 plug-in side (document controller, playback renderer) | The ARA API headers (Celemony, **Apache-2.0**; `ripple-ara`), modelled on Ripple's own `ripple-testara` |
 | The tests' stand-in model (`tests/fixtures/tiny-demucs.onnx`, `tools/models/make_tiny_demucs.py`) | Ripple's own, made with the `onnx` Python package (Apache-2.0), not shipped |
+
+## log1p and expm1 for tempo ramps (M29: `engine/crates/ripple-song/src/fdlibm.rs`)
+
+Translated into Rust from fdlibm as kept in FreeBSD's msun (`s_log1p.c`, `s_expm1.c`), the same
+code V8 uses for `Math.log1p` and `Math.expm1`, so a ramp's seconds and beats in ripple-song match
+the page's to the last bit. Licence:
+
+> Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+>
+> Developed at SunPro, a Sun Microsystems, Inc. business.
+> Permission to use, copy, modify, and distribute this
+> software is freely granted, provided that this notice
+> is preserved.

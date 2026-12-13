@@ -351,11 +351,11 @@ export async function bounceToNewTrack(song, sources, progress = () => {}) {
       const now = L.tracksOf(w, r);
       const members = L.groupMembers(now, d.s.lane);
       const last = members.length ? Math.max(...members) : d.s.lane;
-      const at = L.insertTracks(w, r, last, 1);
+      const at = song.rust({ cmd: 'insertTracks', lane: last, count: 1 });
       if (at == null) continue;
       L.setTrack(w, r, at, { ...mixerOf(d.t), output: d.t.output ?? null });
       placeSegments(w, r, { lane: at, kept: d.kept, start: d.s.start, segments: d.segments, warp: d.warp });
-      L.setTrack(w, r, d.s.lane, { active: false });
+      song.rust({ cmd: 'setTrack', lane: d.s.lane, changes: { active: false } });
       // Lanes made earlier (further down) moved down by one.
       for (let i = 0; i < lanes.length; i++) if (lanes[i] >= at) lanes[i]++;
       lanes.push(at);

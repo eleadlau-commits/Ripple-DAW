@@ -5,6 +5,7 @@
 //! worked out at the device's sample rate (the oversampler's halfbands are relative to the
 //! rate). The track's built-in chain runs the same [`Saturator`] (`crate::devices::Saturator`).
 
+use ripple_device_sdk::{Field, Manifest, Saved};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::devices::fast_tanh;
 use crate::fx::{db_to_gain, Biquad, Coefs};
@@ -17,9 +18,34 @@ pub const CODE: u16 = 3;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 7;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/saturator.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 3,
+    key: "saturator",
+    name: "Saturator",
+    role: Role::Audio,
+    about: "Adds warmth and grit by bending the wave. Pick a curve (warm, soft, hard, tape or fold), set Drive, and Tone to tilt it brighter or darker. Oversampling keeps it clean at high drive; Dry/Wet blends in the original.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("curve", "Curve", &["warm", "soft", "hard", "tape", "fold"], 0),
+        Field::linear("drive", "Drive", 0.0, 36.0, 6.0, "dB")
+            .param("Saturator drive"),
+        Field::linear("tone", "Tone", -12.0, 12.0, 0.0, "dB")
+            .param("Saturator tone"),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, "")
+            .param("Saturator dry/wet"),
+        Field::linear("output", "Output", -24.0, 12.0, 0.0, "dB")
+            .param("Saturator output"),
+        Field::int("oversample", "Oversample", 1.0, 4.0, 1.0).saved(Saved::Exactly(&[1.0, 2.0, 4.0])),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "saturator", FLOATS, Role::Audio, |m| {
     Box::new(SatUnit(Saturator::at_rate(m.sample_rate)))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
