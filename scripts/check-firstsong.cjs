@@ -350,12 +350,11 @@ async function walk(browser, url, errors, from) {
       await page.waitForFunction((n) => ripple.song.midiClips().length === n, n);
     }
     const end = await ev(() => Math.max(...ripple.song.midiClips().map((c) => c.at + c.len)));
-    // MIDI clips keep their start to the millisecond (core/lite.js normMidi), so each Ctrl+D at
-    // 124 bpm (1.93548… s a bar) can lose up to half of one: about 15 ms by bar 32. Held to
-    // 25 ms here and reported; a beat-based clip start would make it exact.
+    // Clip starts and lengths stay on the beat grid (core/lite.js gridTime), so Ctrl+D to 32
+    // bars at 124 bpm (1.93548… s a bar) ends on the bar line, not ~15 ms early as it did when
+    // clips were kept to the millisecond.
     const drift = end - 32 * BAR;
-    assert.ok(Math.abs(drift) < 0.025, `32 bars: ends at ${end.toFixed(3)} s, not ${(32 * BAR).toFixed(3)}`);
-    if (Math.abs(drift) > 0.001) console.log(`  note: after Ctrl+D to 32 bars the clips end ${(drift * 1000).toFixed(1)} ms off the bar line`);
+    assert.ok(Math.abs(drift) < 0.001, `32 bars: ends at ${end.toFixed(6)} s, ${(drift * 1000).toFixed(3)} ms off ${(32 * BAR).toFixed(6)}`);
 
     // Space from the start: the song.
     const song = await listen('the 32 bars', 3000);
