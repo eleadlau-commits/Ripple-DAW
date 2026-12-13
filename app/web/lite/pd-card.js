@@ -441,7 +441,7 @@ function patchBody(kit, x, { knob, load, entryOf, kind }) {
 
 // An effect's or MIDI effect's card: (x, live, commit, t) => element, as every module's.
 function effectCard(kit, kind) {
-  const { h, device, fxKit, change } = kit;
+  const { h, device, fxKit, song } = kit;
   const title = DEVICE_MODULES[kind].kind.name;
   return (x, live, commit, t) => {
     const d = device(title, `pdpatch ${kind}`, x.on, () => commit(`${title} on/off`, 'on', !x.on));
@@ -449,7 +449,7 @@ function effectCard(kit, kind) {
     const els = patchBody(kit, x, {
       kind,
       knob: (label, field, o) => num(label, field, o),
-      load: (s, label) => change(label, (w, r) => L.setDevice(w, r, t.lane, x.id, s)),
+      load: (s, label) => song.command(label, { cmd: 'setDevice', lane: t.lane, id: x.id, changes: s }),
       entryOf: () => ({ lane: t.lane, id: x.id, settings: x }),
     });
     const body = h('div', 'plug-body');

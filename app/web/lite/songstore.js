@@ -17,6 +17,7 @@ const str = (v) => (v === undefined ? undefined : JSON.stringify(v));
 // An entry of a list as JSON (undefined in a list is written as null).
 const el = (v) => (v === undefined || typeof v === 'function' ? 'null' : JSON.stringify(v));
 const LISTS = ['items', 'links', 'comments'];
+const OWNERS = new Set(['tracks', 'returns', 'master']);
 
 // A command as JSON text, its value given as JSON text already (no second stringify).
 const cmdText = (head, valueJson) => (valueJson === undefined ? JSON.stringify(head) : `${JSON.stringify(head).slice(0, -1)},"value":${valueJson}}`);
@@ -115,7 +116,11 @@ export class SongStore {
       return;
     }
     let o = room ? w.rooms[0] : w[op.r][op.i];
-    for (const s of op.path) o = o[s];
+    // Under the tracks, returns and master, what an op changes is made anew (copied on the way
+    // down, as lite.js's edits do): lite.js keeps their readings by the objects (tracksOf).
+    if (room && op.path.length && OWNERS.has(op.path[0])) {
+      for (const s of op.path) { const c = Array.isArray(o[s]) ? o[s].slice() : { ...o[s] }; o[s] = c; o = c; }
+    } else for (const s of op.path) o = o[s];
     switch (op.op) {
       case 'put': o[op.key] = op.value; break;
       case 'del': delete o[op.key]; break;
@@ -288,6 +293,15 @@ export class SongStore {
   apply(cmd) {
     try {
       return this.rs.apply(Array.isArray(cmd) ? { cmd: 'batch', cmds: cmd } : cmd);
+    } finally {
+      this.pull();
+    }
+  }
+  // A command (or list of them) that makes no undo step: what the song keeps without asking (a
+  // plug-in's settings read before saving).
+  applyQuiet(cmd) {
+    try {
+      return this.rs.applyQuiet(Array.isArray(cmd) ? { cmd: 'batch', cmds: cmd } : cmd);
     } finally {
       this.pull();
     }

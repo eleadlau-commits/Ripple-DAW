@@ -106,7 +106,7 @@ export function deviceSlots({ owner, lane, change, engine, song, actions = {} })
         rows.forEach((r) => r.classList.remove('moving', 'drop-before', 'drop-after'));
         if (!dragging) { actions.showDevice?.(lane, e.id); return; }
         const index = to == null ? null : slotMove(entries, e.id, to);
-        if (index != null) change('Move device', (w, r) => L.placeDevice(w, r, lane, e.id, index));
+        if (index != null) song.command('Move device', { cmd: 'placeDevice', lane, id: e.id, index });
       };
       window.addEventListener('pointermove', move);
       window.addEventListener('pointerup', up);

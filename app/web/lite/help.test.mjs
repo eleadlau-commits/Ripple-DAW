@@ -265,6 +265,7 @@ const MERGED = {
     ['fixes29 M28 referee bugs', /Configure Mixer's ticked sections can be read/],
     ['legacymf The legacy kinds\' manifests', /built-in instruments' parameters are written once/],
     ['songtracks Tracks, groups and routing in Rust', /Tracks, groups and routing now run in Rust/],
+    ['songdevices Device chains as song commands', /devices, racks, macros, Drum Rack pads and plug-in slots are now edits of the song in Rust/],
   ],
 };
 
