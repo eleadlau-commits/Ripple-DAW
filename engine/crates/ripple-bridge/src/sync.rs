@@ -1,0 +1,1927 @@
+//! The song brought to the engine: song.js `sync` (syncNow, syncClips, syncRest, sendTiming,
+//! relaneNow) and engine.js's memory of what it sent (track, fx, instrument, returns, relane),
+//! ported so every UI on ripple-song plays the song the same way. It reads the song only through
+//! ripple-song (its readers are the page's readers) and tells the engine only what changed
+//! since it last told it, through a [`Sink`] (the bridge).
+//!
+//! What it plays today (docs/bridge.md "What the sync covers"): tracks' faders, pan, mute, solo,
+//! activation (deactivated tracks and groups), Track Delay, sends, routing (Audio To, Audio
+//! From, MIDI From/To, crossfader side), Monitor, Ext. Out, the built-in synth, mixer
+//! automation; audio clips (trims, gain, fades, crossfades, clip gain and pan envelopes) and
+//! MIDI clips (notes with chance and velocity range, controller lanes); returns' mixers; the
+//! master fader and crossfader; the tempo, its map and time signatures; the loop and punch;
+//! VST3 plug-ins (desktop). Warped clips, frozen tracks, device chains, the other instruments,
+//! the Session view and ARA are reported in [`SongSync::skipped`] and not played yet.
+
+use crate::media::{self, Audio};
+use crate::msg::{EngineMsg, Synth};
+use crate::{SampleId, RATE};
+use ripple_song::cmd::clips::clip_of;
+use ripple_song::js::{clamp, finite, round, to_number, truthy};
+use ripple_song::json::{Obj, Value};
+use ripple_song::lite::{self, track_count, Lanes, FROM_OTHER};
+use ripple_song::song::{List, Op, Root};
+use ripple_song::tempo::TempoMap;
+use ripple_song::tracks::field_of;
+use ripple_song::Song;
+use std::collections::{HashMap, HashSet};
+
+/// A return's lane (ripple_engine::RETURN_LANE).
+pub const RETURN_LANE: usize = 0x1000;
+/// The master as an owner (ripple_engine::MASTER_TRACK).
+pub const MASTER_TRACK: usize = 0xffff;
+/// The most returns (ripple_engine::RETURNS).
+pub const RETURNS: usize = 8;
+/// A rack chain's first lane (core/lite.js CHAIN_LANE) and chains a track (CHAINS_PER_TRACK).
+const SIDECHAINS: usize = 2;
+const KEY_SOURCES: usize = 4;
+
+/// Where the sync's messages go: the bridge.
+pub trait Sink {
+    /// One message to the engine, in order.
+    fn send(&mut self, m: EngineMsg);
+    /// Audio for clips (48 kHz stereo); the id clip messages name.
+    fn add_sample(&mut self, audio: Audio) -> SampleId;
+    /// Renumbers the engine's tracks at once (lane i becomes `to[i]`); false where it can't
+    /// (the sync then sends the renumbered tracks again).
+    fn relane(&mut self, to: &[u32]) -> bool;
+    /// Whether the engine is the desktop's (plug-ins, Ext. Out).
+    fn native(&self) -> bool;
+}
+
+/// What changed in the song since the last sync: the ops `Song::take_log` gave (undo and redo
+/// included), and the renumberings the commands answered (`{ value, relanes }`), in order.
+#[derive(Clone, Debug, Default)]
+pub struct SongChange {
+    pub ops: Vec<Op>,
+    pub relanes: Vec<Value>,
+}
+
+impl SongChange {
+    /// A change of ops alone (no command renumbered tracks).
+    pub fn ops(ops: Vec<Op>) -> Self {
+        SongChange {
+            ops,
+            relanes: Vec::new(),
+        }
+    }
+    /// Gathers a command's answer's renumberings (`{ value, relanes }`; any other answer adds
+    /// none).
+    pub fn note_answer(&mut self, answer: &Value) {
+        if let Some(Value::Arr(l)) = answer.get("relanes") {
+            self.relanes.extend(l.iter().cloned());
+        }
+    }
+}
+
+/// A track's state as engine.js `track` remembers sending it.
+#[derive(Clone, Debug, PartialEq)]
+struct TrackSent {
+    gain: f32,
+    pan: f32,
+    mute: bool,
+    solo: bool,
+    on: bool,
+    delay: i32,
+}
+
+/// An audio clip as the engine holds it (song.js `placed`).
+#[derive(Clone, Debug, PartialEq)]
+struct Placed {
+    lane: usize,
+    /// Everything but its lane and place: the same key moves it, another sends it again.
+    key: ClipKey,
+    at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ClipKey {
+    sample: SampleId,
+    offset: u64,
+    len: u64,
+    gain: f32,
+    fade_in: u64,
+    fade_out: u64,
+    power_in: bool,
+    power_out: bool,
+    gain_env: Vec<(u64, f32)>,
+    pan_env: Vec<(u64, f32)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MidiPlaced {
+    lane: usize,
+    key: (u64, Vec<[f64; 4]>, Vec<[f64; 4]>),
+    at: u64,
+}
+
+/// A route as sent (`Route` message fields and the output).
+#[derive(Clone, Debug, PartialEq)]
+struct RouteKey {
+    output: i64,
+    from: i64,
+    tap: u32,
+    midi_from: i64,
+    midi_to: i64,
+    side: u32,
+}
+
+/// One track as the engine plays it (song.js engineTracks' fields the sync reads).
+#[derive(Clone, Debug, PartialEq)]
+struct TrackView {
+    lane: usize,
+    gain: f32,
+    pan: f32,
+    mute: bool,
+    solo: bool,
+    active: bool,
+    delay: i32,
+    sends: Vec<f32>,
+    sends_pre: Vec<bool>,
+    route: RouteKey,
+    monitor: String,
+    ext_out: u8,
+    instrument: Option<(Synth, String)>,
+    /// Mixer automation: (param, points in frames).
+    automation: Vec<(usize, Vec<[f64; 3]>)>,
+    plugins: Vec<PluginRef>,
+}
+
+/// A VST3 plug-in in a track's slot as the song keeps it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginRef {
+    pub slot: i32,
+    pub path: String,
+    pub cid: Option<String>,
+    pub state: Option<Vec<u8>>,
+    pub in_app: bool,
+}
+
+/// A return as engine.js `returns` compares it.
+#[derive(Clone, Debug, PartialEq)]
+struct ReturnView {
+    lane: usize,
+    gain: f32,
+    pan: f32,
+    mute: bool,
+    solo: bool,
+    delay: i32,
+    sends: Vec<f32>,
+    sends_pre: Vec<bool>,
+    side: u32,
+    ext_out: u8,
+    automation: Vec<(usize, Vec<[f64; 3]>)>,
+}
+
+/// The tempo as the engine takes it (song.js timingMessage), and what decides its beats.
+#[derive(Clone, Debug, PartialEq)]
+struct Timing {
+    bpm: f64,
+    beats: u32,
+    unit: u32,
+    offset: u64,
+    points: Vec<[f64; 3]>,
+    meters: Vec<[f64; 3]>,
+}
+
+/// What the sync knows of the engine: everything it sent, so the next sync sends only what
+/// changed. One per engine.
+#[derive(Default)]
+pub struct SongSync {
+    numbers: HashMap<String, u32>,
+    next_number: u32,
+    media: HashMap<String, Result<SampleId, String>>,
+    placed: HashMap<String, Placed>,
+    midi_placed: HashMap<String, MidiPlaced>,
+    track_sent: HashMap<usize, TrackSent>,
+    sends_sent: HashMap<usize, (Vec<f32>, Vec<bool>)>,
+    route_placed: HashMap<usize, RouteKey>,
+    monitor_placed: HashMap<usize, String>,
+    ext_placed: HashMap<usize, u8>,
+    instruments: HashMap<usize, Option<(Synth, String)>>,
+    auto_placed: HashMap<(usize, usize), Vec<[f64; 3]>>,
+    plugins_placed: HashMap<(usize, i32), String>,
+    return_sent: Vec<ReturnView>,
+    lanes_synced: usize,
+    master_gain: Option<f32>,
+    crossfader: Option<f32>,
+    timing: Option<Timing>,
+    timing_room: Option<Value>,
+    loop_sent: Option<(u64, u64)>,
+    punch_sent: Option<(i64, i64)>,
+    /// A preview changed the engine's loop or tempo: both go again at the next sync.
+    resend_transport: bool,
+    /// What the song has that the sync doesn't play yet, as of the last sync (one line each).
+    pub skipped: Vec<String>,
+}
+
+// ---- Small readers (core/lite.js's) ----
+
+fn num(v: Option<&Value>, d: f64) -> f64 {
+    finite(v, d)
+}
+fn frames(seconds: f64) -> u64 {
+    round(seconds.max(0.0) * RATE) as u64
+}
+fn f32s(v: &Value) -> Vec<f32> {
+    v.as_arr()
+        .map(|a| a.iter().map(|x| to_number(Some(x)) as f32).collect())
+        .unwrap_or_default()
+}
+fn bools(v: &Value) -> Vec<bool> {
+    v.as_arr()
+        .map(|a| a.iter().map(|x| truthy(Some(x))).collect())
+        .unwrap_or_default()
+}
+
+/// core/lite.js synthOf.
+pub fn synth_of(x: Option<&Value>) -> Synth {
+    let g = |k: &str| x.and_then(|x| x.get(k));
+    let wave = |k: &str| match g(k).and_then(Value::as_str) {
+        Some(w) if ["sine", "triangle", "saw", "square"].contains(&w) => w.to_string(),
+        _ => "saw".to_string(),
+    };
+    let adsr = |k: &str, d: [f64; 4]| {
+        let a = g(k);
+        let f = |n: &str| a.and_then(|a| a.get(n));
+        [
+            clamp(num(f("attack"), d[0]), 0.1, 10000.0),
+            clamp(num(f("decay"), d[1]), 1.0, 20000.0),
+            clamp(num(f("sustain"), d[2]), 0.0, 1.0),
+            clamp(num(f("release"), d[3]), 1.0, 20000.0),
+        ]
+    };
+    Synth {
+        osc1: wave("osc1"),
+        osc2: wave("osc2"),
+        semis: clamp(round(num(g("semis"), 0.0)), -24.0, 24.0),
+        cents: clamp(num(g("cents"), 7.0), -100.0, 100.0),
+        mix: clamp(num(g("mix"), 0.5), 0.0, 1.0),
+        sub: clamp(num(g("sub"), 0.0), 0.0, 1.0),
+        cutoff: clamp(num(g("cutoff"), 2400.0), 20.0, 20000.0),
+        resonance: clamp(num(g("resonance"), 0.2), 0.0, 0.98),
+        filter_env: clamp(num(g("filterEnv"), 2.0), -8.0, 8.0),
+        velocity_filter: clamp(num(g("velocityFilter"), 1.0), 0.0, 4.0),
+        amp: adsr("amp", [3.0, 300.0, 0.7, 250.0]),
+        filter: adsr("filter", [2.0, 400.0, 0.2, 300.0]),
+        gain: clamp(num(g("gain"), -12.0), -48.0, 12.0),
+    }
+}
+
+/// The mixer's automation keys and their engine params (core/lite.js AUTOMATABLE without the
+/// devices': gain 0, pan 1, sends A and B 2 and 3, C to H from MORE_SENDS_AT).
+const MIXER_PARAMS: [(&str, usize); 10] = [
+    ("gain", 0),
+    ("pan", 1),
+    ("sendA", 2),
+    ("sendB", 3),
+    ("sendC", 128),
+    ("sendD", 129),
+    ("sendE", 130),
+    ("sendF", 131),
+    ("sendG", 132),
+    ("sendH", 133),
+];
+
+/// An owner's mixer automation as the engine takes it: (param, [frame, value, curve]).
+fn mixer_automation(saved: Option<&Value>, master: bool) -> Vec<(usize, Vec<[f64; 3]>)> {
+    let auto = ripple_song::automation::automation_of(saved);
+    MIXER_PARAMS
+        .iter()
+        .filter(|(k, _)| !master || *k == "gain")
+        .filter_map(|(k, param)| {
+            let pts = auto.get(k)?.as_arr()?;
+            let out: Vec<[f64; 3]> = pts
+                .iter()
+                .filter_map(|p| {
+                    let a = p.as_arr()?;
+                    Some([
+                        round(to_number(a.first()) * RATE),
+                        to_number(a.get(1)),
+                        a.get(2).map(|c| to_number(Some(c))).unwrap_or(0.0),
+                    ])
+                })
+                .collect();
+            (!out.is_empty()).then_some((*param, out))
+        })
+        .collect()
+}
+
+/// core/lite.js trackDelayFrames.
+fn delay_frames(saved: Option<&Value>) -> i32 {
+    match saved.and_then(|s| s.get("trackDelay")) {
+        Some(Value::Num(v)) if v.is_finite() && *v != 0.0 => {
+            round(clamp(*v, -1000.0, 1000.0) * 48.0) as i32
+        }
+        _ => 0,
+    }
+}
+
+fn side_of(v: &Value) -> u32 {
+    match v.as_str() {
+        Some("A") => 1,
+        Some("B") => 2,
+        _ => 0,
+    }
+}
+
+/// The song's tempo as the engine takes it (song.js timingMessage, tempoMapMessage).
+fn timing_of(room: &Value) -> Timing {
+    let t = ripple_song::time::tempo_of(room.get("tempo"));
+    let n = |k: &str, d: f64| num(t.get(k), d);
+    let bpm = n("bpm", 120.0);
+    let beats = n("beats", 4.0) as u32;
+    let unit = n("unit", 4.0) as u32;
+    let offset = frames(n("startOffset", 0.0));
+    let pts = t
+        .get("points")
+        .and_then(Value::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    let sigs = t
+        .get("sigs")
+        .and_then(Value::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    if pts.is_empty() && sigs.is_empty() {
+        return Timing {
+            bpm,
+            beats,
+            unit,
+            offset,
+            points: Vec::new(),
+            meters: Vec::new(),
+        };
+    }
+    let ramp = |v: Option<&Value>| if truthy(v) { 1.0 } else { 0.0 };
+    let mut points = vec![[0.0, bpm, ramp(t.get("ramp"))]];
+    points.extend(pts.iter().map(|p| {
+        [
+            num(p.get("b"), 0.0),
+            num(p.get("bpm"), 120.0),
+            ramp(p.get("ramp")),
+        ]
+    }));
+    let mut meters = vec![[0.0, beats as f64, unit as f64]];
+    meters.extend(sigs.iter().map(|m| {
+        [
+            num(m.get("bar"), 2.0) - 1.0,
+            num(m.get("beats"), 4.0),
+            num(m.get("unit"), 4.0),
+        ]
+    }));
+    Timing {
+        bpm,
+        beats,
+        unit,
+        offset,
+        points,
+        meters,
+    }
+}
+
+/// What decides where the beats fall (core/lite.js tempoKey): a change of it keeps the beat.
+fn beats_key(t: &Timing) -> (u64, Vec<[u64; 3]>) {
+    let bits = |p: &[f64; 3]| [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
+    (t.bpm.to_bits(), t.points.iter().map(bits).collect())
+}
+
+/// core/lite.js laneInfo's kind and number for a controller lane key.
+fn lane_info(key: &str) -> Option<(f64, f64)> {
+    match key {
+        "bend" => Some((1.0, 0.0)),
+        "press" => Some((2.0, 0.0)),
+        _ => {
+            let n: f64 = key.strip_prefix("cc")?.parse().ok()?;
+            (n <= 127.0).then_some((0.0, n))
+        }
+    }
+}
+
+/// core/lite.js laneValueAt.
+fn lane_value_at(points: &[(f64, f64)], t: f64) -> f64 {
+    if t < points[0].0 {
+        return points[0].1;
+    }
+    let mut i = 0;
+    while i + 1 < points.len() && points[i + 1].0 <= t {
+        i += 1;
+    }
+    let (ta, va) = points[i];
+    match points.get(i + 1) {
+        None => va,
+        Some(&(tb, vb)) => va + ((vb - va) * (t - ta)) / (tb - ta),
+    }
+}
+
+/// core/lite.js controlSteps: a clip's controller lanes as steps [seconds from the clip's
+/// start, kind, number, value] in time order (`offset`, `len` in beats; `beat` seconds a beat).
+fn control_steps(cc: Option<&Value>, offset: f64, len: f64, beat: f64) -> Vec<[f64; 4]> {
+    let mut out: Vec<[f64; 4]> = Vec::new();
+    let Some(Value::Obj(cc)) = cc else {
+        return out;
+    };
+    for (key, list) in cc.iter() {
+        let Some((kind, number)) = lane_info(key) else {
+            continue;
+        };
+        let points: Vec<(f64, f64)> = list
+            .as_arr()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        Some((
+                            to_number(p.as_arr()?.first()),
+                            to_number(p.as_arr()?.get(1)),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if points.is_empty() {
+            continue;
+        }
+        let norm = |v: f64| {
+            if kind == 1.0 {
+                clamp(v / 8192.0, -1.0, 1.0)
+            } else {
+                clamp(v / 127.0, 0.0, 1.0)
+            }
+        };
+        let res = if kind == 1.0 { 32.0 } else { 1.0 };
+        let mut push = |t: f64, v: f64| {
+            if t >= 0.0 && t < len {
+                out.push([t * beat, kind, number, norm(v)]);
+            }
+        };
+        if points[0].0 < offset {
+            push(0.0, lane_value_at(&points, offset));
+        }
+        for i in 0..points.len() {
+            let (t, v) = points[i];
+            if t - offset >= len {
+                break;
+            }
+            push(t - offset, v);
+            let Some(&(nt0, nv)) = points.get(i + 1) else {
+                continue;
+            };
+            if nv == v || nt0 <= t {
+                continue;
+            }
+            if nt0 - offset <= 0.0 {
+                continue;
+            }
+            let span = (nt0 - t) * beat;
+            let n = ((nv - v).abs() / res)
+                .floor()
+                .clamp(1.0, 256.0)
+                .min((span / 0.005).round().max(1.0)) as usize;
+            for k in 1..n {
+                let tt = t + ((nt0 - t) * k as f64) / n as f64;
+                if tt - offset < 0.0 {
+                    continue;
+                }
+                push(tt - offset, round(v + ((nv - v) * k as f64) / n as f64));
+            }
+        }
+    }
+    out.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// core/lite.js notePitchCode.
+fn pitch_code(n: &Value) -> f64 {
+    let p = to_number(n.get("p"));
+    let lost = match n.get("chance") {
+        Some(c) if !c.is_null() => 100.0 - clamp(round(to_number(Some(c)) * 100.0), 0.0, 100.0),
+        _ => 0.0,
+    };
+    let r = clamp(round(finite(n.get("velRange"), 0.0)), -127.0, 127.0);
+    let zz = if r >= 0.0 { 2.0 * r } else { -2.0 * r - 1.0 };
+    p + 128.0 * (lost + 101.0 * zz)
+}
+
+/// One MIDI clip as the engine plays it (core/lite.js midiView without grooves and per-note
+/// expression; song.js noteFrames, controlFrames): (lane, at, len frames, notes, controls).
+type MidiClip = (String, usize, u64, u64, Vec<[f64; 4]>, Vec<[f64; 4]>);
+fn midi_clip(c: &Obj, tm: &TempoMap, steady_bpm: Option<f64>) -> MidiClip {
+    let g = |k: &str| c.get(k);
+    let at = num(g("at"), 0.0);
+    let len = num(g("len"), 2.0);
+    let offset = num(g("offset"), 0.0);
+    let lane = num(g("lane"), 0.0) as usize;
+    let mut notes = Vec::new();
+    let list = g("notes")
+        .and_then(Value::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    let note = |n: &Value, t: f64, d: f64| {
+        [
+            round(t * RATE),
+            round(d * RATE).max(1.0),
+            pitch_code(n),
+            to_number(n.get("v")) / 127.0,
+        ]
+    };
+    let controls = match steady_bpm {
+        Some(bpm) => {
+            let beat = 60.0 / bpm;
+            for n in &list {
+                let t = (to_number(n.get("t")) - offset) * beat;
+                if t < 0.0 || t >= len {
+                    continue;
+                }
+                let d = (to_number(n.get("d")) * beat).min(len - t);
+                notes.push(note(n, t, d));
+            }
+            control_steps(g("cc"), offset, len / beat, beat)
+        }
+        None => {
+            let b0 = tm.beat_at(at) - offset;
+            for n in &list {
+                let (nt, nd) = (to_number(n.get("t")), to_number(n.get("d")));
+                let t = tm.time_at(b0 + nt) - at;
+                if nt < offset || t >= len {
+                    continue;
+                }
+                let d = tm.time_at(b0 + nt + nd) - at - t;
+                notes.push(note(n, t.max(0.0), d.min(len - t)));
+            }
+            let a0 = tm.beat_at(at);
+            let span = tm.beat_at(at + len) - a0;
+            control_steps(g("cc"), offset, span, 1.0)
+                .into_iter()
+                .map(|[b, k, n, v]| [(tm.time_at(a0 + b) - at).max(0.0), k, n, v])
+                .collect()
+        }
+    };
+    let controls = controls
+        .into_iter()
+        .map(|[t, k, n, v]| [round(t * RATE), k, n, v])
+        .collect();
+    (
+        ripple_song::js::to_string(g("id")),
+        lane,
+        frames(at),
+        frames(len),
+        notes,
+        controls,
+    )
+}
+
+/// An audio clip read for the engine (lite.js clipOf's fields the sync needs), seconds.
+#[derive(Clone, Debug)]
+struct AudioClip {
+    id: String,
+    lane: usize,
+    at: f64,
+    offset: f64,
+    len: f64,
+    length: f64,
+    gain: f32,
+    fade_in: f64,
+    fade_out: f64,
+    xfade: f64,
+    media: String,
+    envelopes: Obj,
+}
+
+/// What the engine plays of a clip with its crossfades (core/arrange.js crossfaded's entry).
+#[derive(Clone, Debug)]
+struct Played {
+    at: f64,
+    offset: f64,
+    len: f64,
+    fade_in: f64,
+    fade_out: f64,
+    power_in: bool,
+    power_out: bool,
+}
+
+/// core/arrange.js crossfadeNeighbours: for each clip, the clip it meets on its track (the one
+/// starting before it that ends last).
+fn crossfade_neighbours(clips: &[AudioClip]) -> HashMap<usize, usize> {
+    let mut out = HashMap::new();
+    let mut lanes: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, c) in clips.iter().enumerate() {
+        lanes.entry(c.lane).or_default().push(i);
+    }
+    for list in lanes.values_mut() {
+        if list.len() < 2 {
+            continue;
+        }
+        list.sort_by(|&x, &y| {
+            clips[x]
+                .at
+                .partial_cmp(&clips[y].at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(x.cmp(&y))
+        });
+        let mut best: Option<usize> = None;
+        let mut k = 0;
+        for &ci in list.iter() {
+            let c = &clips[ci];
+            while k < list.len() && clips[list[k]].at < c.at - 0.0005 {
+                let di = list[k];
+                k += 1;
+                let d = &clips[di];
+                let e = d.at + d.len;
+                let better = match best {
+                    None => true,
+                    Some(b) => {
+                        let be = clips[b].at + clips[b].len;
+                        e > be || (e == be && di < b)
+                    }
+                };
+                if better {
+                    best = Some(di);
+                }
+            }
+            if let Some(b) = best {
+                if clips[b].at + clips[b].len >= c.at - 0.0005 {
+                    out.insert(ci, b);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// core/arrange.js crossfaded.
+fn crossfaded(clips: &[AudioClip]) -> Vec<Played> {
+    let mut out: Vec<Played> = clips
+        .iter()
+        .map(|c| Played {
+            at: c.at,
+            offset: c.offset,
+            len: c.len,
+            fade_in: c.fade_in,
+            fade_out: c.fade_out,
+            power_in: false,
+            power_out: false,
+        })
+        .collect();
+    let n = crossfade_neighbours(clips);
+    for (bi, b) in clips.iter().enumerate() {
+        if b.xfade <= 0.0 {
+            continue;
+        }
+        let Some(&ai) = n.get(&bi) else { continue };
+        let a = &clips[ai];
+        let p = b.at;
+        let half = b.xfade / 2.0;
+        let before = half.min(b.offset);
+        let a_end = a.at + a.len;
+        let after = if a_end > p {
+            half
+        } else {
+            half.min(a.length - (a.offset + a.len))
+        };
+        let (s, e) = (p - before, p + after.max(0.0));
+        if e <= s + 0.0005 {
+            continue;
+        }
+        let gb = out[bi].clone();
+        out[bi] = Played {
+            at: s,
+            offset: b.offset - before,
+            len: b.len + before,
+            fade_in: e - s,
+            power_in: true,
+            ..gb
+        };
+        let ga = out[ai].clone();
+        let alen = e - a.at;
+        out[ai] = Played {
+            len: alen,
+            fade_out: e - s,
+            power_out: true,
+            fade_in: ga.fade_in.min(alen - (e - s)),
+            ..ga
+        };
+    }
+    out
+}
+
+/// core/arrange.js clipEnvelopeFrames for an unwarped clip: [[frames from where the engine's
+/// clip starts, value]].
+fn envelope_frames(c: &AudioClip, key: &str, start: f64) -> Vec<(u64, f32)> {
+    let Some(Value::Arr(pts)) = c.envelopes.get(key) else {
+        return Vec::new();
+    };
+    pts.iter()
+        .filter_map(|p| {
+            let a = p.as_arr()?;
+            let t = to_number(a.first()) - c.offset + start;
+            Some((round(t * RATE).max(0.0) as u64, to_number(a.get(1)) as f32))
+        })
+        .collect()
+}
+
+/// lite.js relaneTable: the renumberings (`{ n, map }`, in order) as one permutation of lanes
+/// 0..D-1 (D the larger of the track counts before and after); None if it can't be made or
+/// moves nothing.
+pub fn relane_table(moves: &[Value], after: usize) -> Option<Vec<u32>> {
+    let first = moves.first()?;
+    let before = to_number(first.get("n")) as usize;
+    let d = before.max(after);
+    if d > lite::MAX_TRACKS as usize {
+        return None;
+    }
+    let mut cur: Vec<i64> = (0..d)
+        .map(|l| if l < before { l as i64 } else { -1 })
+        .collect();
+    for m in moves {
+        let n = to_number(m.get("n")) as i64;
+        let map = m.get("map").and_then(Value::as_arr)?;
+        for c in cur.iter_mut() {
+            if *c >= 0 {
+                *c = if *c < n {
+                    map.get(*c as usize)
+                        .map(|v| to_number(Some(v)) as i64)
+                        .unwrap_or(-1)
+                } else {
+                    -1
+                };
+            }
+        }
+    }
+    let mut hit = vec![false; d];
+    for &c in &cur {
+        if c < 0 {
+            continue;
+        }
+        if c as usize >= d || hit[c as usize] {
+            return None;
+        }
+        hit[c as usize] = true;
+    }
+    let mut free = (0..d).filter(|&l| !hit[l]);
+    let to: Vec<u32> = cur
+        .iter()
+        .map(|&c| {
+            if c >= 0 {
+                c as u32
+            } else {
+                free.next().unwrap_or(0) as u32
+            }
+        })
+        .collect();
+    (!to.iter().enumerate().all(|(l, &t)| t as usize == l)).then_some(to)
+}
+
+/// engine.js relaneLane: a lane after a renumbering (returns, the master and lanes past `to`
+/// stay; a rack chain's lane follows its track).
+pub fn relane_lane(to: &[u32], l: usize) -> usize {
+    const CHAIN_LANE: usize = 0x2000;
+    const CHAINS_PER_TRACK: usize = 16;
+    if let Some(&t) = to.get(l) {
+        return t as usize;
+    }
+    if l >= CHAIN_LANE {
+        let x = l - CHAIN_LANE;
+        let t = x / CHAINS_PER_TRACK;
+        if t < to.len() && t < 512 {
+            return CHAIN_LANE + to[t] as usize * CHAINS_PER_TRACK + x % CHAINS_PER_TRACK;
+        }
+    }
+    l
+}
+
+fn by_lane<V>(m: &mut HashMap<usize, V>, to: &[u32]) {
+    *m = m.drain().map(|(l, v)| (relane_lane(to, l), v)).collect();
+}
+
+impl SongSync {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The engine's number for a clip (song.js `number`).
+    fn number(&mut self, id: &str) -> u32 {
+        if let Some(&n) = self.numbers.get(id) {
+            return n;
+        }
+        self.next_number += 1;
+        self.numbers.insert(id.to_string(), self.next_number);
+        self.next_number
+    }
+
+    /// Audio a client decoded itself (a format the bridge doesn't read), for media `id`.
+    pub fn add_media(&mut self, sink: &mut dyn Sink, id: &str, audio: Audio) -> SampleId {
+        let s = sink.add_sample(audio);
+        self.media.insert(id.to_string(), Ok(s));
+        s
+    }
+
+    /// The engine's sample for a recording: decoded from the song's files the first time.
+    fn media(&mut self, song: &Song, sink: &mut dyn Sink, id: &str) -> Result<SampleId, String> {
+        if let Some(m) = self.media.get(id) {
+            return m.clone();
+        }
+        let Some(f) = song.files().get(id) else {
+            // Not there yet (the client keeps the files, or they come later): asked again.
+            return Err(format!("the recording {id} isn't in the song's files"));
+        };
+        let mime = f.get("mime").and_then(Value::as_str).unwrap_or("");
+        let got = f
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(media::base64)
+            .ok_or_else(|| format!("the recording {id} isn't base64"))
+            .and_then(|b| media::decode(&b, mime))
+            .map(|a| sink.add_sample(a));
+        self.media.insert(id.to_string(), got.clone());
+        got
+    }
+
+    /// A new song: every clip off, and everything else compared afresh (song.js openRoom then
+    /// sync). The engine keeps its lanes' settings; only what differs is sent.
+    pub fn open(&mut self, song: &Song, sink: &mut dyn Sink) {
+        sink.send(EngineMsg::Clear);
+        self.placed.clear();
+        self.midi_placed.clear();
+        self.numbers.clear();
+        self.timing_room = None;
+        self.sync_all(song, sink);
+    }
+
+    /// Brings the engine in line with the song after a change (song.js sync with the scope the
+    /// ops touched): renumberings first (the engine moves its tracks at once where it can),
+    /// then only the changed items' clips when only items changed, else everything compared.
+    pub fn sync(&mut self, song: &Song, change: &SongChange, sink: &mut dyn Sink) {
+        if !change.relanes.is_empty() {
+            if let Some(to) = relane_table(&change.relanes, track_count(song)) {
+                self.relane(&to, sink);
+            }
+        }
+        match items_only(song, &change.ops) {
+            // (A clip on a lane past the tracks makes a track: everything is compared then.)
+            Some(ids) if change.relanes.is_empty() && track_count(song) == self.lanes_synced => {
+                self.sync_clips(song, &ids, sink)
+            }
+            _ => self.sync_all(song, sink),
+        }
+    }
+
+    /// song.js relaneNow: the engine renumbers its tracks, and what this side remembers
+    /// sending each lane moves with them, so the sync after sends only what really changed.
+    /// False where the engine can't (everything renumbered is then sent again).
+    pub fn relane(&mut self, to: &[u32], sink: &mut dyn Sink) -> bool {
+        if !sink.relane(to) {
+            return false;
+        }
+        for p in self.placed.values_mut() {
+            p.lane = relane_lane(to, p.lane);
+        }
+        for p in self.midi_placed.values_mut() {
+            p.lane = relane_lane(to, p.lane);
+        }
+        by_lane(&mut self.track_sent, to);
+        by_lane(&mut self.sends_sent, to);
+        by_lane(&mut self.route_placed, to);
+        by_lane(&mut self.monitor_placed, to);
+        by_lane(&mut self.ext_placed, to);
+        by_lane(&mut self.instruments, to);
+        self.auto_placed = self
+            .auto_placed
+            .drain()
+            .map(|((l, p), v)| ((relane_lane(to, l), p), v))
+            .collect();
+        self.plugins_placed = self
+            .plugins_placed
+            .drain()
+            .map(|((l, s), v)| ((relane_lane(to, l), s), v))
+            .collect();
+        true
+    }
+
+    /// The audio clips of the room as clipOf reads them (warped ones listed as skipped).
+    fn audio_clips(&mut self, song: &Song, only: Option<&HashSet<String>>) -> Vec<AudioClip> {
+        let room = song.room();
+        let empty = Obj::new();
+        let room_obj = room.as_obj().unwrap_or(&empty);
+        let rid = song.room_id();
+        let mut out = Vec::new();
+        for it in song.items() {
+            if it.get("room") != Some(&rid) || truthy(it.get("binned")) {
+                continue;
+            }
+            let id = ripple_song::js::to_string(it.get("id"));
+            if only.is_some_and(|o| !o.contains(&id)) {
+                continue;
+            }
+            let Some(c) = clip_of(it, room_obj) else {
+                continue;
+            };
+            if c.warp.on {
+                self.skipped.push(format!("warped clip {id}"));
+                continue;
+            }
+            let media = ripple_song::cmd::clips::active_take(it)
+                .and_then(|t| t.get("media"))
+                .map(|m| ripple_song::js::to_string(Some(m)))
+                .unwrap_or_default();
+            out.push(AudioClip {
+                id,
+                lane: c.lane as usize,
+                at: c.at,
+                offset: c.offset,
+                len: c.len,
+                length: c.length,
+                gain: clamp(num(it.get("gain"), 1.0), 0.0, 4.0) as f32,
+                fade_in: c.fade_in,
+                fade_out: c.fade_out,
+                xfade: clamp(num(it.get("xfade"), 0.0), 0.0, 60.0),
+                media,
+                envelopes: lite::clip_envelopes_of(it.get("envelopes")),
+            });
+        }
+        out
+    }
+
+    /// Places clips (song.js placeClips for unwarped clips): sent where the engine doesn't
+    /// hold them as they are, moved where only their place changed.
+    fn place_clips(
+        &mut self,
+        song: &Song,
+        clips: &[AudioClip],
+        seen: &mut HashSet<String>,
+        sink: &mut dyn Sink,
+    ) {
+        let played = crossfaded(clips);
+        for (c, e) in clips.iter().zip(played) {
+            seen.insert(c.id.clone());
+            let sample = match self.media(song, sink, &c.media) {
+                Ok(s) => s,
+                Err(why) => {
+                    self.skipped.push(why);
+                    continue;
+                }
+            };
+            let start = c.at - e.at;
+            let key = ClipKey {
+                sample,
+                offset: frames(e.offset),
+                len: frames(e.len),
+                gain: c.gain,
+                fade_in: frames(e.fade_in),
+                fade_out: frames(e.fade_out),
+                power_in: e.power_in,
+                power_out: e.power_out,
+                gain_env: envelope_frames(c, "gain", start),
+                pan_env: envelope_frames(c, "pan", start),
+            };
+            let at = frames(e.at);
+            let n = self.number(&c.id);
+            let was = self.placed.get(&c.id).cloned();
+            match was {
+                Some(w) if w.key == key && w.lane == c.lane => {
+                    if w.at != at {
+                        sink.send(EngineMsg::Move {
+                            track: c.lane,
+                            clip: n,
+                            start: at,
+                        });
+                    }
+                }
+                _ => {
+                    if let Some(w) = &was {
+                        sink.send(EngineMsg::Remove {
+                            track: w.lane,
+                            clip: n,
+                        });
+                    }
+                    sink.send(EngineMsg::Clip {
+                        track: c.lane,
+                        clip: n,
+                        sample,
+                        start: at,
+                        offset: key.offset,
+                        len: key.len,
+                        gain: key.gain,
+                        fade_in: key.fade_in,
+                        fade_out: key.fade_out,
+                        power_in: key.power_in,
+                        power_out: key.power_out,
+                        gain_env: key.gain_env.clone(),
+                        pan_env: key.pan_env.clone(),
+                    });
+                }
+            }
+            self.placed.insert(
+                c.id.clone(),
+                Placed {
+                    lane: c.lane,
+                    key,
+                    at,
+                },
+            );
+        }
+    }
+
+    fn remove_clip(&mut self, id: &str, sink: &mut dyn Sink) {
+        if let Some(w) = self.placed.remove(id) {
+            let n = self.number(id);
+            sink.send(EngineMsg::Remove {
+                track: w.lane,
+                clip: n,
+            });
+        }
+    }
+
+    /// song.js syncClips: only the items `ids` changed; their tracks' clips brought in line (a
+    /// track with a crossfade compared whole).
+    pub fn sync_clips(&mut self, song: &Song, ids: &HashSet<String>, sink: &mut dyn Sink) {
+        self.skipped.clear();
+        let all = self.audio_clips(song, None);
+        let mut lanes: HashSet<usize> = all
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .map(|c| c.lane)
+            .collect();
+        lanes.extend(
+            ids.iter()
+                .filter_map(|id| self.placed.get(id).map(|p| p.lane)),
+        );
+        // A crossfade changes its neighbour: such tracks are compared whole.
+        let faded: HashSet<usize> = all
+            .iter()
+            .filter(|c| c.xfade > 0.0)
+            .map(|c| c.lane)
+            .collect();
+        let whole: HashSet<usize> = lanes.intersection(&faded).copied().collect();
+        // Crossfades are worked out per track, so each track's clips go together.
+        let clips: Vec<AudioClip> = all
+            .into_iter()
+            .filter(|c| ids.contains(&c.id) || whole.contains(&c.lane))
+            .collect();
+        let mut seen = HashSet::new();
+        self.place_clips(song, &clips, &mut seen, sink);
+        let gone: Vec<String> = self
+            .placed
+            .iter()
+            .filter(|(id, p)| !seen.contains(*id) && (ids.contains(*id) || whole.contains(&p.lane)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            self.remove_clip(&id, sink);
+        }
+        // MIDI clips live in the room: an items-only change has none to compare.
+    }
+
+    /// The tracks as the engine plays them (song.js engineTracks).
+    fn tracks(&mut self, song: &Song) -> Vec<TrackView> {
+        let room = song.room();
+        let n = track_count(song);
+        let lanes = Lanes::of_song(song);
+        let saved = lite::saved_tracks(room);
+        let mut out = Vec::with_capacity(n);
+        for lane in 0..n {
+            let s = saved.get(&lane).copied();
+            let f = |k: &str| field_of(s, lane, k);
+            if truthy(s.and_then(|s| s.get("frozen"))) {
+                self.skipped.push(format!("frozen track {}", lane + 1));
+            }
+            let r = lanes.t.get(lane).cloned().unwrap_or_default();
+            let on = f("active") != Value::Bool(false);
+            let resting = !on
+                || lanes
+                    .groups_of(lane)
+                    .iter()
+                    .any(|&g| field_of(saved.get(&g).copied(), g, "active") == Value::Bool(false));
+            // Audio From (lite.js audioFromLane): the master, Link Audio (none here), a lane.
+            let input = f("input");
+            let (from, tap) = match r.input {
+                -1 => (-1, 2),
+                x if x == FROM_OTHER => match input.get("from").and_then(Value::as_str) {
+                    Some("master") => (MASTER_TRACK as i64, tap_of(&input)),
+                    _ => (-1, 2),
+                },
+                l => (l, tap_of(&input)),
+            };
+            let group = r.group;
+            let instrument = (!group && truthy(s.and_then(|s| s.get("instrument"))))
+                .then(|| instrument_of(s.unwrap_or(&Value::Null)));
+            if let Some((_, k)) = &instrument {
+                if k != "synth" {
+                    self.skipped.push(format!("the {k} on track {}", lane + 1));
+                }
+            }
+            if s.and_then(|s| s.get("devices"))
+                .and_then(Value::as_arr)
+                .is_some_and(|d| !d.is_empty())
+            {
+                self.skipped.push(format!("devices on track {}", lane + 1));
+            }
+            out.push(TrackView {
+                lane,
+                gain: to_number(Some(&f("gain"))) as f32,
+                pan: to_number(Some(&f("pan"))) as f32,
+                mute: truthy(Some(&f("mute"))),
+                solo: truthy(Some(&f("solo"))),
+                active: !resting,
+                delay: delay_frames(s),
+                sends: f32s(&f("sends")),
+                sends_pre: bools(&f("sendsPre")),
+                route: RouteKey {
+                    output: r.output.map_or(-1, |o| o as i64),
+                    from,
+                    tap,
+                    midi_from: r.midi_from.map_or(-1, |o| o as i64),
+                    midi_to: r.midi_to.map_or(-1, |o| o as i64),
+                    side: side_of(&f("xfade")),
+                },
+                monitor: f("monitor").as_str().unwrap_or("auto").to_string(),
+                ext_out: to_number(Some(&f("extOut"))) as u8,
+                instrument,
+                automation: mixer_automation(s.and_then(|s| s.get("automation")), false),
+                plugins: plugins_of(s),
+            });
+        }
+        out
+    }
+
+    /// A lane past the song's tracks the last sync still sent a track to: back to a new
+    /// track's settings (song.js goneLanes).
+    fn plain(lane: usize) -> TrackView {
+        TrackView {
+            lane,
+            gain: 1.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            active: true,
+            delay: 0,
+            sends: vec![0.0; RETURNS],
+            sends_pre: vec![false; RETURNS],
+            route: RouteKey {
+                output: -1,
+                from: -1,
+                tap: 2,
+                midi_from: -1,
+                midi_to: -1,
+                side: 0,
+            },
+            monitor: "auto".into(),
+            ext_out: 0,
+            instrument: None,
+            automation: Vec::new(),
+            plugins: Vec::new(),
+        }
+    }
+
+    /// engine.js track: fader, pan, mute, solo, activation and Track Delay, only what changed.
+    fn send_track(&mut self, sink: &mut dyn Sink, lane: usize, t: &TrackSent) {
+        let was = self.track_sent.get(&lane);
+        if was.map(|w| w.gain) != Some(t.gain) {
+            sink.send(EngineMsg::Gain {
+                track: lane,
+                gain: t.gain,
+            });
+        }
+        if was.map(|w| w.pan) != Some(t.pan) {
+            sink.send(EngineMsg::Pan {
+                track: lane,
+                pan: t.pan,
+            });
+        }
+        if was.map(|w| w.mute) != Some(t.mute) {
+            sink.send(EngineMsg::Mute {
+                track: lane,
+                on: t.mute,
+            });
+        }
+        if was.map(|w| w.solo) != Some(t.solo) {
+            sink.send(EngineMsg::Solo {
+                track: lane,
+                on: t.solo,
+            });
+        }
+        if was.is_none_or(|w| w.on) != t.on {
+            sink.send(EngineMsg::Active {
+                track: lane,
+                on: t.on,
+            });
+        }
+        if was.map_or(0, |w| w.delay) != t.delay {
+            sink.send(EngineMsg::TrackDelay {
+                track: lane,
+                frames: t.delay,
+            });
+        }
+        self.track_sent.insert(lane, t.clone());
+    }
+
+    fn send_sends(&mut self, sink: &mut dyn Sink, lane: usize, sends: &[f32], pre: &[bool]) {
+        let now = (sends.to_vec(), pre.to_vec());
+        if self.sends_sent.get(&lane) != Some(&now) {
+            sink.send(EngineMsg::Sends {
+                track: lane,
+                sends: now.0.clone(),
+                sends_pre: now.1.clone(),
+            });
+            self.sends_sent.insert(lane, now);
+        }
+    }
+
+    /// One owner's automation brought in line (song.js syncRest's loop over targets): an
+    /// envelope sent when it changed, taken off when it went. Sending one makes the lane's own
+    /// settings go again at the next sync (engine.js automation).
+    fn send_automation(
+        &mut self,
+        sink: &mut dyn Sink,
+        lane: usize,
+        auto: &[(usize, Vec<[f64; 3]>)],
+    ) {
+        let mut params: Vec<usize> = self
+            .auto_placed
+            .keys()
+            .filter(|(l, _)| *l == lane)
+            .map(|(_, p)| *p)
+            .collect();
+        params.extend(auto.iter().map(|(p, _)| *p));
+        params.sort_unstable();
+        params.dedup();
+        for param in params {
+            let points = auto
+                .iter()
+                .find(|(p, _)| *p == param)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let was = self.auto_placed.get(&(lane, param));
+            if was.map_or(points.is_empty(), |w| *w == points) {
+                continue;
+            }
+            if points.is_empty() {
+                self.auto_placed.remove(&(lane, param));
+            } else {
+                self.auto_placed.insert((lane, param), points.clone());
+            }
+            self.track_sent.remove(&lane);
+            self.sends_sent.remove(&lane);
+            if lane == MASTER_TRACK {
+                self.master_gain = None;
+            }
+            // A return's own settings go again too.
+            if let Some(r) = lane
+                .checked_sub(RETURN_LANE)
+                .and_then(|i| self.return_sent.get_mut(i))
+            {
+                r.gain = f32::NAN;
+            }
+            sink.send(EngineMsg::Automation {
+                track: lane,
+                param,
+                points,
+            });
+        }
+    }
+
+    fn send_route(sink: &mut dyn Sink, lane: usize, r: Option<&RouteKey>) {
+        let none = RouteKey {
+            output: -1,
+            from: -1,
+            tap: 2,
+            midi_from: -1,
+            midi_to: -1,
+            side: 0,
+        };
+        let r = r.unwrap_or(&none);
+        sink.send(EngineMsg::Output {
+            track: lane,
+            output: r.output,
+        });
+        sink.send(EngineMsg::Route {
+            track: lane,
+            from: r.from,
+            tap: r.tap,
+            midi_from: r.midi_from,
+            midi_to: r.midi_to,
+            side: r.side,
+            keys: vec![vec![-1; KEY_SOURCES]; SIDECHAINS],
+            key_taps: vec![2; SIDECHAINS],
+        });
+    }
+
+    /// Everything compared (song.js syncNow + syncRest).
+    pub fn sync_all(&mut self, song: &Song, sink: &mut dyn Sink) {
+        self.skipped.clear();
+        let room = song.room();
+        // The tempo first: a keep-beat change moves the playhead before anything else.
+        self.send_timing(song, sink);
+        // Audio clips.
+        let clips = self.audio_clips(song, None);
+        let mut seen = HashSet::new();
+        self.place_clips(song, &clips, &mut seen, sink);
+        let gone: Vec<String> = self
+            .placed
+            .keys()
+            .filter(|id| !seen.contains(*id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.remove_clip(&id, sink);
+        }
+        // MIDI clips.
+        let tempo = ripple_song::time::tempo_of(room.get("tempo"));
+        let steady = !tempo.has("points") && !tempo.has("sigs");
+        let bpm = num(tempo.get("bpm"), 120.0);
+        let tm = TempoMap::of_room(room.as_obj().unwrap_or(&Obj::new()));
+        let mut seen_midi = HashSet::new();
+        let raw = room
+            .get("midi")
+            .and_then(Value::as_arr)
+            .cloned()
+            .unwrap_or_default();
+        for c in raw.iter().filter(|c| truthy(c.get("id"))) {
+            let c = lite::norm_midi(c);
+            if c.has("groove") {
+                self.skipped.push("a MIDI clip's groove".into());
+            }
+            let (id, lane, at, len, notes, controls) = midi_clip(&c, &tm, steady.then_some(bpm));
+            seen_midi.insert(id.clone());
+            let n = self.number(&id);
+            let key = (len, notes, controls);
+            match self.midi_placed.get(&id) {
+                Some(w) if w.key == key && w.lane == lane => {
+                    if w.at != at {
+                        sink.send(EngineMsg::MidiMove {
+                            track: lane,
+                            clip: n,
+                            start: at,
+                        });
+                    }
+                }
+                was => {
+                    if let Some(w) = was {
+                        sink.send(EngineMsg::MidiRemove {
+                            track: w.lane,
+                            clip: n,
+                        });
+                    }
+                    sink.send(EngineMsg::Midi {
+                        track: lane,
+                        clip: n,
+                        start: at,
+                        len,
+                        notes: key.1.clone(),
+                        controls: key.2.clone(),
+                    });
+                }
+            }
+            self.midi_placed.insert(id, MidiPlaced { lane, key, at });
+        }
+        let gone: Vec<String> = self
+            .midi_placed
+            .keys()
+            .filter(|id| !seen_midi.contains(*id))
+            .cloned()
+            .collect();
+        for id in gone {
+            let w = self.midi_placed.remove(&id).unwrap();
+            let n = self.number(&id);
+            sink.send(EngineMsg::MidiRemove {
+                track: w.lane,
+                clip: n,
+            });
+        }
+        // Tracks, and the lanes past them a sync still sent a track to.
+        let mut tracks = self.tracks(song);
+        let count = tracks.len();
+        let was = std::mem::replace(&mut self.lanes_synced, count);
+        tracks.extend((count..was).map(Self::plain));
+        // Routes: those that changed are first cleared, then all set, so a swap of two groups
+        // never looks like a loop to the engine half way.
+        let changed: Vec<usize> = tracks
+            .iter()
+            .filter(|t| self.route_placed.get(&t.lane) != Some(&t.route))
+            .map(|t| t.lane)
+            .collect();
+        for &l in &changed {
+            Self::send_route(sink, l, None);
+        }
+        for &l in &changed {
+            let r = tracks.iter().find(|t| t.lane == l).unwrap().route.clone();
+            Self::send_route(sink, l, Some(&r));
+            self.route_placed.insert(l, r);
+        }
+        let native = sink.native();
+        for t in &tracks {
+            if native && self.ext_placed.get(&t.lane).copied().unwrap_or(0) != t.ext_out {
+                sink.send(EngineMsg::ExtOut {
+                    track: t.lane,
+                    pair: t.ext_out,
+                });
+                self.ext_placed.insert(t.lane, t.ext_out);
+            }
+            if self.monitor_placed.get(&t.lane) != Some(&t.monitor) {
+                sink.send(EngineMsg::Monitor {
+                    track: t.lane,
+                    mode: t.monitor.clone(),
+                });
+                self.monitor_placed.insert(t.lane, t.monitor.clone());
+            }
+        }
+        for t in &tracks {
+            let sent = TrackSent {
+                gain: t.gain,
+                pan: t.pan,
+                mute: t.mute,
+                solo: t.solo,
+                on: t.active,
+                delay: t.delay,
+            };
+            // Automation first: an envelope sent (or taken off) leaves the engine's fader
+            // where the envelope had it, so the track's own settings go again right after.
+            self.send_automation(sink, t.lane, &t.automation);
+            self.send_track(sink, t.lane, &sent);
+            self.send_sends(sink, t.lane, &t.sends, &t.sends_pre);
+            let was = self.instruments.get(&t.lane).cloned().flatten();
+            if was != t.instrument {
+                let (synth, kind) = match &t.instrument {
+                    Some((s, k)) => (Some(s.clone()), k.clone()),
+                    None => (None, "synth".to_string()),
+                };
+                sink.send(EngineMsg::Instrument {
+                    track: t.lane,
+                    synth,
+                    kind,
+                });
+                self.instruments.insert(t.lane, t.instrument.clone());
+            }
+        }
+        // The lanes past the song are as a new track's now: forgotten, as a fresh engine's.
+        if was > count {
+            let gone = |l: &usize| *l >= count && *l < RETURN_LANE;
+            self.track_sent.retain(|l, _| !gone(l));
+            self.sends_sent.retain(|l, _| !gone(l));
+            self.route_placed.retain(|l, _| !gone(l));
+            self.monitor_placed.retain(|l, _| !gone(l));
+            self.ext_placed.retain(|l, _| !gone(l));
+            self.instruments.retain(|l, _| !gone(l));
+            self.auto_placed.retain(|(l, _), _| !gone(l));
+        }
+        if native {
+            self.sync_plugins(&tracks, sink);
+        } else if tracks.iter().any(|t| !t.plugins.is_empty()) {
+            self.skipped.push("VST3 plug-ins (desktop only)".into());
+        }
+        // Returns.
+        self.sync_returns(room, sink);
+        // The master.
+        let m = room.get("master");
+        let gain = clamp(num(m.and_then(|m| m.get("gain")), 1.0), 0.0, 4.0) as f32;
+        let auto = mixer_automation(m.and_then(|m| m.get("automation")), true);
+        self.send_automation(sink, MASTER_TRACK, &auto);
+        if self.master_gain != Some(gain) {
+            sink.send(EngineMsg::Master { gain });
+            self.master_gain = Some(gain);
+        }
+        let xf = clamp(num(m.and_then(|m| m.get("crossfader")), 0.0), -1.0, 1.0) as f32;
+        if self.crossfader != Some(xf) {
+            sink.send(EngineMsg::Crossfader { pos: xf });
+            self.crossfader = Some(xf);
+        }
+        // The loop and the punch.
+        let l = ripple_song::time::loop_of(room.as_obj().unwrap_or(&Obj::new()));
+        let (start, end) = (num(l.get("start"), 0.0), num(l.get("end"), 0.0));
+        let lp = if truthy(l.get("on")) {
+            (frames(start), frames(end))
+        } else {
+            (0, 0)
+        };
+        if self.loop_sent != Some(lp) || std::mem::take(&mut self.resend_transport) {
+            sink.send(EngineMsg::Loop {
+                start: lp.0,
+                end: lp.1,
+            });
+            self.loop_sent = Some(lp);
+        }
+        let punch = (
+            if truthy(l.get("punchIn")) {
+                frames(start) as i64
+            } else {
+                -1
+            },
+            if truthy(l.get("punchOut")) && end > start {
+                frames(end) as i64
+            } else {
+                -1
+            },
+        );
+        if self.punch_sent != Some(punch) {
+            sink.send(EngineMsg::Punch {
+                start: punch.0,
+                end: punch.1,
+            });
+            self.punch_sent = Some(punch);
+        }
+        if room.get("session").is_some_and(|s| truthy(s.get("slots"))) {
+            self.skipped.push("the Session view's slots".into());
+        }
+        self.skipped.sort();
+        self.skipped.dedup();
+    }
+
+    /// engine.js returns: each return that changed sent as the track it is (lane
+    /// `RETURN_LANE + r`); one taken away muted.
+    fn sync_returns(&mut self, room: &Value, sink: &mut dyn Sink) {
+        let saved: Vec<Value> = match room.get("returns") {
+            Some(Value::Arr(a)) => a.iter().take(RETURNS).cloned().collect(),
+            _ => vec![Value::Obj(Obj::new()), Value::Obj(Obj::new())],
+        };
+        let list: Vec<ReturnView> = saved
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let f = |k: &str| field_of(Some(x), 0, k);
+                let mut sends = f32s(&f("sends"));
+                for (j, v) in sends.iter_mut().enumerate() {
+                    if j <= i {
+                        *v = 0.0;
+                    }
+                }
+                ReturnView {
+                    lane: RETURN_LANE + i,
+                    gain: to_number(Some(&f("gain"))) as f32,
+                    pan: to_number(Some(&f("pan"))) as f32,
+                    mute: truthy(x.get("mute")),
+                    solo: truthy(x.get("solo")),
+                    delay: delay_frames(Some(x)),
+                    sends,
+                    sends_pre: bools(&f("sendsPre")),
+                    side: side_of(&f("xfade")),
+                    ext_out: to_number(Some(&f("extOut"))) as u8,
+                    automation: mixer_automation(x.get("automation"), false),
+                }
+            })
+            .collect();
+        let native = sink.native();
+        for (i, r) in list.iter().enumerate() {
+            self.send_automation(sink, r.lane, &r.automation);
+            if self.return_sent.get(i) != Some(r) {
+                let t = TrackSent {
+                    gain: r.gain,
+                    pan: r.pan,
+                    mute: r.mute,
+                    solo: r.solo,
+                    on: true,
+                    delay: r.delay,
+                };
+                self.send_track(sink, r.lane, &t);
+                self.send_sends(sink, r.lane, &r.sends, &r.sends_pre);
+                sink.send(EngineMsg::Side {
+                    track: r.lane,
+                    side: r.side,
+                });
+                if native && self.ext_placed.get(&r.lane).copied().unwrap_or(0) != r.ext_out {
+                    sink.send(EngineMsg::ExtOut {
+                        track: r.lane,
+                        pair: r.ext_out,
+                    });
+                    self.ext_placed.insert(r.lane, r.ext_out);
+                }
+            }
+        }
+        for i in list.len()..self.return_sent.len() {
+            let lane = RETURN_LANE + i;
+            let t = TrackSent {
+                gain: 1.0,
+                pan: 0.0,
+                mute: true,
+                solo: false,
+                on: true,
+                delay: 0,
+            };
+            self.send_track(sink, lane, &t);
+            self.send_automation(sink, lane, &[]);
+        }
+        if saved.iter().any(|x| {
+            x.get("devices")
+                .and_then(Value::as_arr)
+                .is_some_and(|d| !d.is_empty())
+        }) {
+            self.skipped.push("devices on returns".into());
+        }
+        self.return_sent = list;
+    }
+
+    /// song.js syncPlugins (the desktop): each slot's plug-in loaded when it changed, let go
+    /// of when it went.
+    fn sync_plugins(&mut self, tracks: &[TrackView], sink: &mut dyn Sink) {
+        let mut want: HashMap<(usize, i32), &PluginRef> = HashMap::new();
+        for t in tracks {
+            for p in &t.plugins {
+                want.insert((t.lane, p.slot), p);
+            }
+        }
+        let mut keys: Vec<_> = want.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            let p = want[&key];
+            let id = format!(
+                "{}|{}{}",
+                p.path,
+                p.cid.as_deref().unwrap_or(""),
+                if p.in_app { "|app" } else { "" }
+            );
+            if self.plugins_placed.get(&key) == Some(&id) {
+                continue;
+            }
+            self.plugins_placed.insert(key, id);
+            sink.send(EngineMsg::Plugin {
+                track: key.0,
+                slot: key.1,
+                path: Some(p.path.clone()),
+                cid: p.cid.clone(),
+                state: p.state.clone(),
+                in_app: p.in_app,
+            });
+        }
+        let gone: Vec<_> = self
+            .plugins_placed
+            .keys()
+            .filter(|k| !want.contains_key(k))
+            .copied()
+            .collect();
+        for k in gone {
+            self.plugins_placed.remove(&k);
+            sink.send(EngineMsg::Plugin {
+                track: k.0,
+                slot: k.1,
+                path: None,
+                cid: None,
+                state: None,
+                in_app: false,
+            });
+        }
+    }
+
+    /// song.js sendTiming: the tempo when it changed; a change that moves the beats keeps the
+    /// playhead on its beat (not across songs).
+    fn send_timing(&mut self, song: &Song, sink: &mut dyn Sink) {
+        let t = timing_of(song.room());
+        if self.timing.as_ref() == Some(&t) && !self.resend_transport {
+            return;
+        }
+        let rid = song.room_id();
+        let keep = self.timing_room.as_ref() == Some(&rid)
+            && self
+                .timing
+                .as_ref()
+                .is_some_and(|w| beats_key(w) != beats_key(&t));
+        sink.send(EngineMsg::Timing {
+            bpm: t.bpm,
+            beats: t.beats,
+            unit: t.unit,
+            offset: t.offset,
+            points: t.points.clone(),
+            meters: t.meters.clone(),
+            keep,
+            seq: None,
+        });
+        self.timing = Some(t);
+        self.timing_room = Some(rid);
+    }
+
+    /// The tracks the last full sync sent (the song's, or more while lanes past it were reset).
+    pub fn lanes(&self) -> usize {
+        self.lanes_synced
+    }
+
+    /// What the sync remembers sending each lane is forgotten (the engine was replaced, or a
+    /// live change put something else there): the next sync sends it again.
+    pub fn forget_lane(&mut self, lane: usize) {
+        self.track_sent.remove(&lane);
+        self.sends_sent.remove(&lane);
+    }
+
+    /// The master's fader and the crossfader are sent again at the next sync.
+    pub fn forget_master(&mut self) {
+        self.master_gain = None;
+        self.crossfader = None;
+    }
+
+    /// The loop and the tempo are sent again at the next sync (after a live preview).
+    pub fn forget_transport(&mut self) {
+        self.resend_transport = true;
+    }
+
+    /// The audio the other sync handed its engine (the same engine's samples, or an offline
+    /// copy sharing them): not decoded or sent again.
+    pub fn share_media(&mut self, other: &SongSync) {
+        self.media = other.media.clone();
+    }
+
+    /// A send moved live: the lane's sends as last sent with send `send` at `value` (none if
+    /// the lane's sends were never sent). The sync sends the song's again next time.
+    pub fn live_send(&mut self, lane: usize, send: usize, value: f32) -> Option<EngineMsg> {
+        let (mut sends, pre) = self.sends_sent.get(&lane)?.clone();
+        *sends.get_mut(send)? = value;
+        Some(EngineMsg::Sends {
+            track: lane,
+            sends,
+            sends_pre: pre,
+        })
+    }
+
+    /// What a live change moved is sent again at the next sync.
+    pub fn forget_live(&mut self, target: &crate::LiveTarget) {
+        use crate::LiveTarget::*;
+        match target {
+            Gain(l) | Pan(l) | Send { lane: l, .. } => self.forget_lane(*l),
+            MasterGain | Crossfader => self.forget_master(),
+            Plugin { lane, slot, .. } => {
+                // Its plug-in loaded again from the song's state would lose the window's edits:
+                // the song's automation (if any) moves it back instead.
+                let _ = (lane, slot);
+            }
+            Device { .. } => {}
+        }
+    }
+
+    /// The song's tempo with `bpm` in place of its own (a tempo dragged), keeping its meter,
+    /// bar one and the rest of its map.
+    pub fn preview_timing(&self, bpm: f64) -> EngineMsg {
+        let t = self.timing.clone().unwrap_or(Timing {
+            bpm: 120.0,
+            beats: 4,
+            unit: 4,
+            offset: 0,
+            points: Vec::new(),
+            meters: Vec::new(),
+        });
+        let mut points = t.points;
+        if let Some(p) = points.first_mut() {
+            p[1] = bpm;
+        }
+        EngineMsg::Timing {
+            bpm,
+            beats: t.beats,
+            unit: t.unit,
+            offset: t.offset,
+            points,
+            meters: t.meters,
+            keep: true,
+            seq: None,
+        }
+    }
+
+    /// Everything the sync remembers, as text (tests: an incremental sync's memory must equal a
+    /// fresh sync's).
+    pub fn memory(&self) -> String {
+        let mut placed: Vec<_> = self
+            .placed
+            .iter()
+            .map(|(id, p)| {
+                // (Not the sample's id: two engines number their samples as they come.)
+                let k = ClipKey {
+                    sample: 0,
+                    ..p.key.clone()
+                };
+                format!("{id}:{}@{}:{k:?}", p.lane, p.at)
+            })
+            .collect();
+        placed.sort();
+        let mut midi: Vec<_> = self
+            .midi_placed
+            .iter()
+            .map(|(id, p)| format!("{id}:{}@{}:{:?}", p.lane, p.at, p.key))
+            .collect();
+        midi.sort();
+        let sorted = |m: Vec<String>| {
+            let mut m = m;
+            m.sort();
+            m
+        };
+        format!(
+            "{placed:?}\n{midi:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?} {:?} {:?} {:?} {:?}",
+            sorted(self.track_sent.iter().map(|(l, t)| format!("{l}:{t:?}")).collect()),
+            sorted(self.sends_sent.iter().map(|(l, t)| format!("{l}:{t:?}")).collect()),
+            sorted(self.route_placed.iter().map(|(l, t)| format!("{l}:{t:?}")).collect()),
+            sorted(self.monitor_placed.iter().map(|(l, t)| format!("{l}:{t:?}")).collect()),
+            sorted(self.instruments.iter().filter(|(_, v)| v.is_some()).map(|(l, t)| format!("{l}:{t:?}")).collect()),
+            sorted(self.auto_placed.iter().map(|(l, t)| format!("{l:?}:{t:?}")).collect()),
+            self.return_sent,
+            self.lanes_synced,
+            self.timing,
+            self.master_gain,
+            self.crossfader,
+            self.loop_sent,
+            self.punch_sent,
+        )
+    }
+}
+
+fn tap_of(input: &Value) -> u32 {
+    match input.get("tap").and_then(Value::as_str) {
+        Some("pre") => 0,
+        Some("post") => 1,
+        _ => 2,
+    }
+}
+
+/// A track's built-in instrument (lite.js instrumentTargets for a track without racks): its
+/// first synth device's settings, or the track's own with its kind.
+fn instrument_of(s: &Value) -> (Synth, String) {
+    if let Some(d) = s.get("devices").and_then(Value::as_arr).and_then(|l| {
+        l.iter()
+            .find(|d| d.get("kind").and_then(Value::as_str) == Some("synth"))
+    }) {
+        return (synth_of(Some(d)), "synth".into());
+    }
+    let kind = s
+        .get("instrumentKind")
+        .and_then(Value::as_str)
+        .unwrap_or("synth")
+        .to_string();
+    (synth_of(s.get("instrument")), kind)
+}
+
+/// A saved track's VST3 plug-ins (lite.js pluginsOf: slot -1 the instrument, 0.. effects).
+fn plugins_of(s: Option<&Value>) -> Vec<PluginRef> {
+    let Some(Value::Arr(list)) = s.and_then(|s| s.get("plugins")) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|p| {
+            let path = p.get("path")?.as_str()?.to_string();
+            Some(PluginRef {
+                slot: num(p.get("slot"), 0.0) as i32,
+                path,
+                cid: p.get("cid").and_then(Value::as_str).map(String::from),
+                state: p
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .and_then(media::base64),
+                in_app: truthy(p.get("inApp")),
+            })
+        })
+        .collect()
+}
+
+/// The ids of the items the ops changed, when they touched only items (in place); None when
+/// they touched anything else (the room, the list of items, the files).
+fn items_only(song: &Song, ops: &[Op]) -> Option<HashSet<String>> {
+    // Item positions as the ops name them, moved along by later inserts so each names the
+    // item where it is now.
+    let mut at: Vec<usize> = Vec::new();
+    for op in ops {
+        let root = match op {
+            Op::Put { root, .. }
+            | Op::Del { root, .. }
+            | Op::PutAt { root, .. }
+            | Op::ArrSet { root, .. }
+            | Op::ArrIns { root, .. }
+            | Op::ArrDel { root, .. }
+            | Op::SetRoot { root, .. } => *root,
+            Op::ListIns {
+                list: List::Items,
+                idx,
+                ..
+            } => {
+                for a in at.iter_mut() {
+                    if *a >= *idx {
+                        *a += 1;
+                    }
+                }
+                at.push(*idx);
+                continue;
+            }
+            Op::ListIns { .. }
+            | Op::ListDel {
+                list: List::Links | List::Comments,
+                ..
+            } => continue,
+            Op::ListDel {
+                list: List::Items, ..
+            } => return None,
+        };
+        // Every edit stamps the room's `updated`: nothing the engine plays.
+        if let Op::Put {
+            root: Root::Room,
+            path,
+            key,
+            ..
+        } = op
+        {
+            if path.is_empty() && key == "updated" {
+                continue;
+            }
+        }
+        match root {
+            Root::Item(i) => at.push(i),
+            Root::Link(_) | Root::Comment(_) => {}
+            Root::Room | Root::Files | Root::Head => return None,
+        }
+    }
+    at.iter()
+        .map(|&i| {
+            song.items()
+                .get(i)
+                .map(|it| ripple_song::js::to_string(it.get("id")))
+        })
+        .collect()
+}

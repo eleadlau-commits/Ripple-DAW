@@ -58,6 +58,13 @@ pub struct Devices {
     owners: HashMap<usize, Owner>,
 }
 
+impl Devices {
+    /// The owners renumbered (`Backend::relane`): owner `l` becomes `lane(l)`.
+    pub fn relane(&mut self, lane: impl Fn(usize) -> usize) {
+        self.owners = self.owners.drain().map(|(l, o)| (lane(l), o)).collect();
+    }
+}
+
 fn entries(v: &[f64]) -> Order {
     let list: Vec<u16> = v.iter().map(|&x| x.max(0.0) as u16).collect();
     Order::new(&list)
