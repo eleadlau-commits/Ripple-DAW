@@ -1,0 +1,12 @@
+[package]
+name = "ripple-song-wasm"
+description = "ripple-song for the browser (and later Flowstate): plain C exports, its own small module, apart from the audio engine's."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ripple-song = { path = "../ripple-song" }

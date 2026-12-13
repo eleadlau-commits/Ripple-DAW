@@ -1,0 +1,62 @@
+// The song in Rust (engine/crates/ripple-song), as WebAssembly: ripple_song.wasm, its own small
+// module apart from the audio engine's. Phase 1 (M27): built, tested against model.js and
+// lite.js (core/tests/song-rs.test.js), not yet what the page edits. docs/song.md says how the
+// page switches over (phase 2) and what each command takes.
+//
+//   const lib = await loadSong(bytesOrResponse);
+//   const s = lib.open(text, Date.now());     // or lib.create('Untitled song', Date.now())
+//   s.apply({ cmd: 'addClip', lane: 0, at: 2, media: 'm-1', seconds: 3 });
+//   s.undo(); s.redo(); s.save(); s.snapshot(); s.read({ target: 'room', path: ['tempo'] });
+
+export async function loadSong(source) {
+  const { instance } = await WebAssembly.instantiate(source instanceof Response ? await source.arrayBuffer() : source, {});
+  const x = instance.exports;
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const put = (text) => {
+    const bytes = enc.encode(text);
+    const ptr = x.song_alloc(bytes.length);
+    new Uint8Array(x.memory.buffer, ptr, bytes.length).set(bytes);
+    return [ptr, bytes.length];
+  };
+  const out = () => dec.decode(new Uint8Array(x.memory.buffer, x.song_out_ptr(), x.song_out_len()));
+  const json = () => { const t = out(); return t === 'undefined' ? undefined : JSON.parse(t); };
+  const seed = () => Math.floor(Math.random() * 4294967296) >>> 0;
+
+  class RustSong {
+    constructor(h) { this.h = h; }
+    // Every command is stamped with `now` (Date.now() unless the command gives one).
+    apply(cmd) {
+      x.song_set_now(this.h, Date.now());
+      if (!x.song_apply(this.h, ...put(JSON.stringify(cmd)))) throw new Error(out());
+      return json();
+    }
+    read(query = {}) {
+      if (!x.song_read(this.h, ...put(JSON.stringify(query)))) throw new Error(out());
+      return json();
+    }
+    undo() { return x.song_undo(this.h) ? json() : null; }
+    redo() { return x.song_redo(this.h) ? json() : null; }
+    begin(label) { x.song_begin(this.h, ...put(label)); }
+    end() { x.song_end(this.h); }
+    history() { const n = x.song_history(this.h); return { undo: n >>> 16, redo: n & 0xffff }; }
+    save(saved = Date.now()) { x.song_save(this.h, saved); return out(); }
+    snapshot() { x.song_snapshot(this.h); return out(); }
+    seed(s, counter = 0) { x.song_seed(this.h, s >>> 0, counter); }
+    setNow(now) { x.song_set_now(this.h, now); }
+    close() { x.song_close(this.h); this.h = 0; }
+  }
+
+  return {
+    exports: x,
+    // A .ripple (or .briktion) file's text; throws an Error with a message for people.
+    // `s`, `counter`: new ids' generator (tests keep it in step with model.js newId).
+    open(text, now = Date.now(), s = seed(), counter = 0) {
+      const h = x.song_open(...put(text), now, s >>> 0, counter);
+      if (!h) throw new Error(out());
+      return new RustSong(h);
+    },
+    create(title = 'Untitled song', now = Date.now(), s = seed()) {
+      return new RustSong(x.song_new(...put(title), now, s));
+    },
+  };
+}
