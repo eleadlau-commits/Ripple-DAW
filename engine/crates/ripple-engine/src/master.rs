@@ -35,6 +35,9 @@ impl Default for LimiterSettings {
 /// gain is already down when a peak arrives and never overshoots the ceiling.
 #[derive(Debug, Clone, Copy)]
 pub struct Limiter {
+    /// The sample rate, Hz (the master's: the engine's; a Limiter device's: its context's).
+    /// The look-ahead stays [`LOOKAHEAD`] frames at any rate.
+    fs: f32,
     s: LimiterSettings,
     drive: f32,
     ceiling: f32,
@@ -53,7 +56,15 @@ pub struct Limiter {
 
 impl Default for Limiter {
     fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
+impl Limiter {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         let mut l = Self {
+            fs,
             s: LimiterSettings::default(),
             drive: 1.0,
             ceiling: 1.0,
@@ -69,14 +80,12 @@ impl Default for Limiter {
         l.set(&LimiterSettings::default());
         l
     }
-}
 
-impl Limiter {
     pub fn set(&mut self, s: &LimiterSettings) {
         self.s = *s;
         self.drive = db_to_gain(s.gain_db);
         self.ceiling = db_to_gain(s.ceiling_db.min(0.0));
-        let frames = (s.release_ms.max(1.0) * 0.001 * SAMPLE_RATE as f32).max(1.0);
+        let frames = (s.release_ms.max(1.0) * 0.001 * self.fs).max(1.0);
         self.release = 1.0 - (-1.0 / frames).exp();
     }
 
