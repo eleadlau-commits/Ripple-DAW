@@ -44,6 +44,7 @@ import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
 import { createConvert } from './convert.js';
 import { createFirstRun } from './firstrun.js';
+import { createReporter, captureConsole, log as pageLog } from './report.js';
 import { TEMPLATES, templateOf, buildTemplate } from './templates/index.js';
 import { createEmptyStates } from './empty.js';
 import * as A from '../../../core/arrange.js';
@@ -56,6 +57,7 @@ import * as M from '../../../core/model.js';
 import * as SB from './sandbox-mode.js';
 
 const $ = (id) => document.getElementById(id);
+captureConsole(window); // errors and warnings into the log a problem report keeps
 // The browser's AudioWorklet, or the native engine (ASIO, VST3) inside the desktop app.
 const engine = isNative() ? new NativeLink({ tracks: L.MAX_TRACKS }) : new EngineLink({ tracks: L.MAX_TRACKS });
 const song = new Song(engine);
@@ -2906,6 +2908,7 @@ $('palette-input').onblur = closePalette;
 let toastTimer;
 window.addEventListener('ripple:toast', (e) => toast(e.detail));
 function toast(text) {
+  pageLog.add('note', text); // what the person saw, for a problem report
   const t = $('toast');
   t.classList.remove('has-action');
   t.textContent = text;
@@ -3090,6 +3093,9 @@ engine.start = async (...a) => { await startEngine(...a); await firstRun.applyOu
 add({ id: 'tour', name: 'Take the tour', run: () => firstRun.tour() });
 add({ id: 'whats-new', name: 'What’s new', run: () => firstRun.news() });
 add({ id: 'audio-setup', name: engine.native ? 'Audio and MIDI setup…' : 'Audio output and MIDI…', run: () => firstRun.open({ only: 'audio' }) });
+// Report a problem (report.js): a zip of the logs, settings, plug-ins and song, saved here.
+const reporter = createReporter({ song, engine, midi, toast: (t) => toast(t) });
+add({ id: 'report-problem', name: 'Report a problem: save a zip of the logs, settings, plug-ins and song', run: () => reporter.run() });
 add({ id: 'new-from-template', name: 'New song from a template…', run: () => firstRun.open({ at: 'start' }) });
 for (const t of TEMPLATES) add({ id: `template-${t.id}`, name: `New song: ${t.name}`, run: () => openTemplate(t.id, true) });
 const emptyStates = createEmptyStates({ song, commands, stage: $('stage'), session: $('session'), devices: $('devices'), browser: $('browser') });
@@ -3112,5 +3118,5 @@ if (new URLSearchParams(location.search).has('demo')) {
 handoff.listen(window, ({ text }) => { barLayout.handoff(); openText(text, 'from Flowstate'); });
 // A song brought back after a crash comes first: the first-run flow waits for another start.
 offerRecovery().then((plan) => { if (plan !== 'restore') firstRun.start(); }, () => firstRun.start());
-window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav, firstRun, emptyStates }; // for the console and the browser test
+window.ripple = { song, engine, view, commands, keysEditor, tracks: tracksUi, detach, ui, roll, session, mixer, autosave, versions: { save: saveVersion, restore: restoreVersion, open: openVersions }, freezing: { freeze, unfreeze, flatten }, midi, midimap, browser, autorec, timeline, L, clipenv, arrange, convert, info, help, retLanes, chainNav, firstRun, emptyStates, reporter }; // for the console and the browser test
 window.ripple.layout = barLayout;

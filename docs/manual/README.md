@@ -11,5 +11,6 @@ This is the user manual for Ripple Workspace. The same pages open inside the app
 - [Controllers](controllers.md): MIDI keyboards, MIDI mapping, Push and Launchpad.
 - [The desktop app](desktop.md): Ripple Workspace for Windows, your audio interface, plug-ins and their sandboxes, and outboard gear.
 - [Device reference](device-reference.md): every device, what it does and its parameters.
+- [Testing on your hardware](testing.md): a checklist for the first sessions on a studio PC, and how to report a problem.
 
 The keyboard shortcut sheet is in the app (F1, then **Shortcuts**). It is made from the app's commands, so it shows the keys you have set.
