@@ -3,6 +3,7 @@
 //! [`pitch_of`] (YIN: A. de Cheveigné and H. Kawahara, "YIN, a fundamental frequency estimator
 //! for speech and music", JASA 111(4), 2002; no code copied).
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{KindInfo, Role};
 use crate::instrument::InstrumentInfo;
 use crate::kinds::spectrum::{ProbeUnit, PROBE_N};
@@ -14,10 +15,28 @@ use crate::SAMPLE_RATE;
 pub const CODE: u16 = 83;
 pub const FLOATS: usize = PROBE_N;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/tuner.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 83,
+    key: "tuner",
+    name: "Tuner",
+    role: Role::Audio,
+    about: "Shows the pitch of the sound at this point in the chain, the note and how many cents off it is. It changes nothing in the sound.",
+    fields: &[
+        Field::flag("on", "On", true),
+    ],
+    presets: &[
+        ("Tuner", &[]),
+    ],
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "tuner", FLOATS, Role::Audio, |_| {
     Box::<ProbeUnit>::default()
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

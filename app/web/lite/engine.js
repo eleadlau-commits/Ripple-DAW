@@ -6,7 +6,7 @@ import { createWarper } from './warp.js';
 import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats } from './mixwasm.js';
 import { simplerFloats } from '../../../core/sound4.js';
 import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
-import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE, CHAINS_PER_TRACK, sendsOnly } from '../../../core/lite.js';
+import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE, CHAINS_PER_TRACK, sendsOnly, trackDelayFrames } from '../../../core/lite.js';
 import { WASM_ENV } from './wasmenv.js';
 import { CPU_ROW } from './cpumeter.js';
 import { threadsOption, spawner } from './threads.js';
@@ -454,7 +454,11 @@ export class EngineLink {
     if (was?.solo !== solo) this.send({ type: 'solo', track: lane, on: solo });
     if ((was ? was.on : true) !== on) this.send({ type: 'active', track: lane, on });
     if (!!was?.only !== only) this.send({ type: 'sendsOnly', track: lane, on: only });
-    if (this.ready()) this.trackSent.set(lane, { gain, pan, mute, solo, on, only });
+    // Track Delay (M29 W1), in frames: later in the track's own line, earlier through delay
+    // compensation (ripple_engine::trackdelay).
+    const delay = trackDelayFrames(t);
+    if ((was?.delay || 0) !== delay) this.send({ type: 'trackDelay', track: lane, frames: delay });
+    if (this.ready()) this.trackSent.set(lane, { gain, pan, mute, solo, on, only, delay });
   }
   // Whether what is sent reaches an engine: always (before the worklet is made, send holds it).
   ready() { return true; }

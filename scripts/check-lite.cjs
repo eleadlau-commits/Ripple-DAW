@@ -5027,6 +5027,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // The mixer as Live 13 (M28 W5: Unsolo, sends as sliders, Configure Mixer) and at 1280 × 800.
     await require('./check-mixer.cjs')(browser, url, errors);
 
+    // Track Delay in the mixer (M29 W1) and the keyboard-automation focus across songs (M28 bug 2).
+    await require('./check-trackdelay.cjs')(browser, url, errors);
+
     // The Live user's first song (M26): the referee's task from the startup song and from Empty.
     await require('./check-firstsong.cjs')(browser, url, errors);
 

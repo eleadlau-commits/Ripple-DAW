@@ -68,6 +68,9 @@ pub enum Saved {
     /// One of these numbers (a Looper's bars: 0, 1, 2, 4, 8, 16), sent as itself; its default
     /// when it is any other.
     OneOf(&'static [f64]),
+    /// One of these numbers as it is saved (a number written as text is not one): its default
+    /// when it is any other (a Glue Compressor's ratio: 2, 4 or 10).
+    Exactly(&'static [f64]),
     /// A count of presses the engine acts on when it changes (a Looper's Clear): a whole
     /// number from 0 up, with no top (`max` is only for hosts).
     Counter,

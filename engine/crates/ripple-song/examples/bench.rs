@@ -73,6 +73,38 @@ fn main() {
             m.apply(c).unwrap();
         }
     });
+    // M29 W1: Track Delay on a 500-track song (every track named, as songs have them).
+    let mut d = Song::new_song("Bench", NOW, 1);
+    let named = (0..500)
+        .map(|l| format!(r#"{{"lane":{l},"name":"Track {l}","gain":0.8}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    d.apply(
+        &parse(&format!(
+            r#"{{"cmd":"updateRoom","changes":{{"tracks":[{named}]}}}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let delays: Vec<_> = (0..5_000)
+        .map(|i| {
+            parse(&format!(
+                r#"{{"cmd":"setTrackDelay","lane":{},"ms":{}}}"#,
+                (i * 37) % 500,
+                (i % 41) as f64 - 20.0
+            ))
+            .unwrap()
+        })
+        .collect();
+    time(
+        "set 5,000 Track Delays (500 tracks), a step each",
+        5_000,
+        || {
+            for c in &delays {
+                d.apply(c).unwrap();
+            }
+        },
+    );
     let mut text = String::new();
     time("save the 12,000-clip song", 1, || text = s.save(NOW));
     println!("  ({} bytes)", text.len());

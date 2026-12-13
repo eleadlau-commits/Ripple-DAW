@@ -9,6 +9,7 @@
 //! The frame and hop are the same number of frames at any rate ([`N`], [`HOP`]); the comb's
 //! partials, their rotors and the decay are worked out at the device's rate.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use crate::spectral::{Spectra, Stft, BINS, HOP, N};
@@ -21,6 +22,46 @@ pub const CODE: u16 = 28;
 /// How many numbers its settings take.
 pub const FLOATS: usize = SPECTRAL_RESONATOR_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/spectralResonator.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 28,
+    key: "spectralResonator",
+    name: "Spectral Resonator",
+    role: Role::Audio,
+    about: "Turns the sound into a chord of resonating harmonics at the pitch you set. Decay, Harmonics, Stretch and Shift shape the partials, and Unison detunes copies for width. Good for drones from drums or noise.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("pitch", "Pitch", 24.0, 108.0, 48.0, "st")
+            .param("Spectral Resonator pitch"),
+        Field::log("decay", "Decay", 10.0, 20000.0, 800.0, "ms")
+            .param("Spectral Resonator decay"),
+        Field::int("harmonics", "Harmonics", 1.0, 64.0, 24.0),
+        Field::linear("stretch", "Stretch", -1.0, 1.0, 0.0, "")
+            .param("Spectral Resonator stretch"),
+        Field::linear("shift", "Shift", -24.0, 24.0, 0.0, "st")
+            .param("Spectral Resonator shift"),
+        Field::linear("tilt", "Tilt", -1.0, 1.0, -0.3, ""),
+        Field::linear("sharpness", "Sharpness", 0.0, 1.0, 0.6, "%"),
+        Field::int("unison", "Unison", 1.0, 4.0, 1.0),
+        Field::linear("detune", "Detune", 0.0, 50.0, 12.0, "ct"),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.5, "%")
+            .param("Spectral Resonator dry/wet"),
+    ],
+    presets: &[
+        ("Harmonic Drone", &[("pitch", Value::Num(36.0)), ("decay", Value::Num(4000.0)), ("harmonics", Value::Num(32.0)), ("mix", Value::Num(0.6))]),
+        ("Bell Shimmer", &[("pitch", Value::Num(72.0)), ("stretch", Value::Num(0.6)), ("harmonics", Value::Num(16.0)), ("decay", Value::Num(2500.0))]),
+        ("Unison Choir", &[("pitch", Value::Num(48.0)), ("unison", Value::Num(4.0)), ("detune", Value::Num(20.0)), ("tilt", Value::Num(-0.5))]),
+        ("Metallic", &[("pitch", Value::Num(60.0)), ("stretch", Value::Num(-0.7)), ("sharpness", Value::Num(1.0))]),
+    ],
+    round_trip: Some(|v| {
+        SpectralResonatorSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(
     CODE,
@@ -28,7 +69,8 @@ pub const KINDS: &[KindInfo] = &[KindInfo::new(
     FLOATS,
     Role::Audio,
     |m| Box::new(SpectralResonatorUnit(Box::new(SpectralResonator::at_rate(m.sample_rate)))),
-)];
+)
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

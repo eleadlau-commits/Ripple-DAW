@@ -4,6 +4,7 @@
 //! [`crate::fx::gain_reduction`]. Its attack and releases are worked out at the device's sample
 //! rate. The track's built-in chain runs the same [`Glue`] (`crate::inserts::Glue`).
 
+use ripple_device_sdk::{Field, Manifest, Saved};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::devices::Device;
 use crate::effects::{effect_of, soft_clip, Effect};
@@ -18,12 +19,35 @@ pub const CODE: u16 = 12;
 /// How many numbers its settings take.
 pub const FLOATS: usize = 9;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/glue.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 12,
+    key: "glue",
+    name: "Glue Compressor",
+    role: Role::Audio,
+    about: "A bus compressor for gluing tracks together. Ratio is 2, 4 or 10; release 0 is Auto. Range limits how far it turns down, Clip soft-clips the output, and Dry/Wet allows parallel compression.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("threshold", "Threshold", -40.0, 0.0, -12.0, ""),
+        Field::int("ratio", "Ratio", 2.0, 10.0, 4.0).saved(Saved::Exactly(&[2.0, 4.0, 10.0])),
+        Field::linear("attack", "Attack", 0.01, 30.0, 3.0, ""),
+        Field::linear("release", "Release", 0.0, 1200.0, 0.0, ""),
+        Field::linear("makeup", "Makeup", 0.0, 24.0, 0.0, ""),
+        Field::linear("range", "Range", -70.0, 0.0, -40.0, ""),
+        Field::flag("clip", "Clip", false),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, ""),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "glue", FLOATS, Role::Audio, |m| {
     Box::new(GlueUnit {
         dev: Glue::at_rate(m.sample_rate),
         on: false,
     })
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

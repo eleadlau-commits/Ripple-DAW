@@ -183,6 +183,8 @@ import * as DS from './drumsynth.js';
 import * as TS from './tension.js';
 // The device registry: devices in modules of their own (core/devices/, docs/devices.md).
 import { DEVICE_KINDS, DEVICE_MODULES } from './devices/index.js';
+// The legacy kinds' generated modules, by key (their manifests: M29, docs/device-sdk.md).
+import { LEGACY } from './devices/legacy.js';
 import * as Lanes from './lanes.js';
 import { LFO_SHAPES, INSTRUMENTS, registerInstrument, instrumentKeys } from './devices/registry.js';
 export { DEVICE_KINDS, DEVICE_MODULES, INSTRUMENTS };
@@ -931,127 +933,51 @@ export const isMasterLane = (lane) => lane === MASTER_LANE;
 export const isMasterKey = (key) => key === 'gain' || DEV_KEY.test(key);
 const RETURN_COLORS = ['#7d8cff', '#5ee3a1', '#ffb547', '#ff7ac6', '#46d1e0', '#b77dff', '#ff6b6b', '#f5e663'];
 
-export function eqOf(e) {
-  return {
-    on: !!e?.on,
-    cut: clamp(num(e?.cut, 0), 0, 1000),
-    lowFreq: clamp(num(e?.lowFreq, 120), 20, 1000),
-    low: clamp(num(e?.low, 0), -24, 24),
-    midFreq: clamp(num(e?.midFreq, 1000), 50, 18000),
-    mid: clamp(num(e?.mid, 0), -24, 24),
-    midQ: clamp(num(e?.midQ, 0.9), 0.1, 18),
-    highFreq: clamp(num(e?.highFreq, 8000), 1000, 20000),
-    high: clamp(num(e?.high, 0), -24, 24),
-  };
+export function eqOf(x) {
+  return LEGACY.eq.settingsOf(x);
 }
 
-export function compOf(c) {
-  return {
-    on: !!c?.on,
-    threshold: clamp(num(c?.threshold, -18), -60, 0),
-    ratio: clamp(num(c?.ratio, 4), 1, 100),
-    attack: clamp(num(c?.attack, 10), 0.1, 300),
-    release: clamp(num(c?.release, 120), 5, 3000),
-    knee: clamp(num(c?.knee, 6), 0, 24),
-    makeup: clamp(num(c?.makeup, 0), -12, 36),
-  };
+export function compOf(x) {
+  return LEGACY.comp.settingsOf(x);
 }
 
 // Saturator curves (engine devices::Curve): tape is an arctangent, fold a sine wavefolder.
 // `oversample`: 1 (anti-aliased by its antiderivative), 2 or 4 times the rate (a little latency,
 // compensated).
-export const CURVES = ['warm', 'soft', 'hard', 'tape', 'fold'];
-export const OVERSAMPLE = [1, 2, 4];
+export const CURVES = LEGACY.saturator.LISTS.curve;
+export const OVERSAMPLE = LEGACY.saturator.LISTS.oversample;
 export function saturatorOf(x) {
-  return {
-    on: !!x?.on,
-    curve: CURVES.includes(x?.curve) ? x.curve : 'warm',
-    drive: clamp(num(x?.drive, 6), 0, 36),
-    tone: clamp(num(x?.tone, 0), -12, 12),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-    output: clamp(num(x?.output, 0), -24, 12),
-    oversample: OVERSAMPLE.includes(x?.oversample) ? x.oversample : 1,
-  };
+  return LEGACY.saturator.settingsOf(x);
 }
 
-export function gateOf(g) {
-  return {
-    on: !!g?.on,
-    threshold: clamp(num(g?.threshold, -40), -80, 0),
-    return: clamp(num(g?.return, 3), 0, 24),
-    range: clamp(num(g?.range, -80), -80, 0),
-    attack: clamp(num(g?.attack, 0.5), 0.02, 100),
-    hold: clamp(num(g?.hold, 20), 0, 1000),
-    release: clamp(num(g?.release, 100), 1, 3000),
-  };
+export function gateOf(x) {
+  return LEGACY.gate.settingsOf(x);
 }
 
-export function utilityOf(u) {
-  return {
-    on: !!u?.on,
-    gain: clamp(num(u?.gain, 0), -36, 36),
-    width: clamp(num(u?.width, 1), 0, 4),
-    mono: !!u?.mono,
-    bassMono: clamp(num(u?.bassMono, 0), 0, 500),
-    invertLeft: !!u?.invertLeft,
-    invertRight: !!u?.invertRight,
-    dc: !!u?.dc,
-  };
+export function utilityOf(x) {
+  return LEGACY.utility.settingsOf(x);
 }
 
 // Glue Compressor (a bus compressor): ratio 2, 4 or 10; `release` 0 is auto (a fast and a slow
 // release blended); `range` limits how far it turns down; `clip` soft-clips into 0 dBFS; `mix`
 // for parallel compression.
-export const GLUE_RATIOS = [2, 4, 10];
+export const GLUE_RATIOS = LEGACY.glue.LISTS.ratio;
 export function glueOf(x) {
-  return {
-    on: !!x?.on,
-    threshold: clamp(num(x?.threshold, -12), -40, 0),
-    ratio: GLUE_RATIOS.includes(x?.ratio) ? x.ratio : 4,
-    attack: clamp(num(x?.attack, 3), 0.01, 30),
-    release: clamp(num(x?.release, 0), 0, 1200),
-    makeup: clamp(num(x?.makeup, 0), 0, 24),
-    range: clamp(num(x?.range, -40), -70, 0),
-    clip: !!x?.clip,
-    mix: clamp(num(x?.mix, 1), 0, 1),
-  };
+  return LEGACY.glue.settingsOf(x);
 }
 
 // The Limiter on a track: the master's brickwall limiter (it looks ahead where the engine
 // compensates latency, the desktop app's).
 export function trackLimiterOf(x) {
-  return {
-    on: !!x?.on,
-    gain: clamp(num(x?.gain, 0), 0, 24),
-    ceiling: clamp(num(x?.ceiling, -0.3), -24, 0),
-    release: clamp(num(x?.release, 100), 1, 1000),
-  };
+  return LEGACY.limiter.settingsOf(x);
 }
 
 // EQ Eight: eight bands, each a type (engine inserts::BandKind order), frequency, gain and Q.
-export const EQ8_TYPES = ['lowCut48', 'lowCut12', 'lowShelf', 'bell', 'notch', 'highShelf', 'highCut12', 'highCut48'];
+export const EQ8_TYPES = LEGACY.eq8.LISTS['bands.0.type'];
 export const EQ8_BANDS = 8;
-const EQ8_DEFAULT = [
-  ['lowCut48', 30, false], ['lowShelf', 100, true], ['bell', 250, true], ['bell', 500, true],
-  ['bell', 1000, true], ['bell', 2500, true], ['highShelf', 6000, true], ['highCut12', 18000, false],
-];
-export function eq8BandOf(b, i) {
-  const [type, freq, on] = EQ8_DEFAULT[i] ?? EQ8_DEFAULT[4];
-  return {
-    on: b?.on == null ? on : !!b.on,
-    type: pick(EQ8_TYPES, b?.type, type),
-    freq: clamp(num(b?.freq, freq), 10, 22000),
-    gain: clamp(num(b?.gain, 0), -15, 15),
-    q: clamp(num(b?.q, 0.71), 0.1, 18),
-  };
-}
+
 export function eq8Of(x) {
-  const bands = Array.isArray(x?.bands) ? x.bands : [];
-  return {
-    on: !!x?.on,
-    output: clamp(num(x?.output, 0), -24, 24),
-    bands: Array.from({ length: EQ8_BANDS }, (_, i) => eq8BandOf(bands[i], i)),
-  };
+  return LEGACY.eq8.settingsOf(x);
 }
 
 // The gain of one EQ Eight band at `f` Hz, in dB (the Robert Bristow-Johnson cookbook, as the
@@ -1090,232 +1016,78 @@ export const eq8Db = (x, f) => x.output + x.bands.reduce((s, b) => s + eq8BandDb
 
 // Redux: bit depth (1..16) and the rate it samples at (Hz), with dry/wet.
 export function reduxOf(x) {
-  return {
-    on: !!x?.on,
-    bits: clamp(num(x?.bits, 8), 1, 16),
-    rate: clamp(num(x?.rate, 8000), 100, 48000),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-  };
+  return LEGACY.redux.settingsOf(x);
 }
 
 // Auto Filter: a state-variable filter whose cutoff an LFO (free in Hz, or synced to the tempo:
 // one cycle every `lfoBeats` beats) and the sound's own level move, in octaves.
-export const FILTER_TYPES = ['lowpass', 'highpass', 'bandpass', 'notch'];
+export const FILTER_TYPES = LEGACY.autoFilter.LISTS.type;
 export { LFO_SHAPES };
 const pick = (list, v, d) => (list.includes(v) ? v : d);
 export function autoFilterOf(x) {
-  return {
-    on: !!x?.on,
-    type: pick(FILTER_TYPES, x?.type, 'lowpass'),
-    cutoff: clamp(num(x?.cutoff, 2000), 20, 20000),
-    resonance: clamp(num(x?.resonance, 0.3), 0, 1),
-    drive: clamp(num(x?.drive, 0), 0, 24),
-    lfoAmount: clamp(num(x?.lfoAmount, 0), 0, 1),
-    lfoShape: pick(LFO_SHAPES, x?.lfoShape, 'sine'),
-    lfoSync: !!x?.lfoSync,
-    lfoRate: clamp(num(x?.lfoRate, 1), 0.01, 40),
-    lfoBeats: clamp(num(x?.lfoBeats, 1), 1 / 16, 16),
-    lfoStereo: clamp(num(x?.lfoStereo, 0), 0, 360),
-    envAmount: clamp(num(x?.envAmount, 0), -1, 1),
-    envAttack: clamp(num(x?.envAttack, 5), 0.1, 1000),
-    envRelease: clamp(num(x?.envRelease, 200), 1, 3000),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-  };
+  return LEGACY.autoFilter.settingsOf(x);
 }
 
 export function chorusOf(x) {
-  return {
-    on: !!x?.on,
-    ensemble: !!x?.ensemble,
-    rate: clamp(num(x?.rate, 0.8), 0.01, 20),
-    depth: clamp(num(x?.depth, 0.5), 0, 1),
-    feedback: clamp(num(x?.feedback, 0), -0.9, 0.9),
-    mix: clamp(num(x?.mix, 0.5), 0, 1),
-    // Vibrato (M22): one voice a side, both in step, no feedback: the pitch wobbles, unmixed.
-    vibrato: !!x?.vibrato,
-  };
+  return LEGACY.chorus.settingsOf(x);
 }
 
 // The Phaser's modes (M22): Phaser (all-pass stages), Flanger (a short swept delay mixed with
 // the dry) and Doubler (a slower, longer swept delay). `time` is the Flanger's and Doubler's
 // delay, ms.
-export const PHASER_MODES = ['phaser', 'flanger', 'doubler'];
-export const PHASER_POLES = [2, 4, 6, 8, 10, 12];
+export const PHASER_MODES = LEGACY.phaser.LISTS.mode;
+export const PHASER_POLES = LEGACY.phaser.LISTS.poles;
 export function phaserOf(x) {
-  return {
-    on: !!x?.on,
-    poles: pick(PHASER_POLES, num(x?.poles, 4), 4),
-    freq: clamp(num(x?.freq, 800), 20, 18000),
-    rate: clamp(num(x?.rate, 0.5), 0.01, 40),
-    sync: !!x?.sync,
-    beats: clamp(num(x?.beats, 4), 1 / 16, 16),
-    depth: clamp(num(x?.depth, 0.6), 0, 1),
-    feedback: clamp(num(x?.feedback, 0.3), -0.95, 0.95),
-    mix: clamp(num(x?.mix, 0.5), 0, 1),
-    mode: pick(PHASER_MODES, x?.mode, 'phaser'),
-    time: clamp(num(x?.time, 2.5), 0.1, 40),
-  };
+  return LEGACY.phaser.settingsOf(x);
 }
 
 // The Reverb and Delay: one device each, on tracks, groups and returns. `wet` gives a return's
 // defaults: on and all wet (`mix` 1), which is how older songs' returns A and B sounded (they
 // saved no `on` or `mix`); a track's start off at 30%. The rest as those returns had them.
 export function reverbOf(x, wet = false) {
-  return {
-    on: x?.on == null ? wet : !!x.on,
-    size: clamp(num(x?.size, 0.7), 0, 1),
-    damp: clamp(num(x?.damp, 0.4), 0, 1),
-    width: clamp(num(x?.width, 1), 0, 1),
-    predelay: clamp(num(x?.predelay, 20), 0, 200),
-    mix: clamp(num(x?.mix, wet ? 1 : 0.3), 0, 1),
-  };
+  const s = LEGACY.reverb.settingsOf(x);
+  return wet ? Object.assign(s, { on: x?.on == null ? true : !!x.on, mix: clamp(num(x?.mix, 1), 0, 1) }) : s;
 }
 
 // `sync`: the time is `beats` of the tempo (all older songs' returns had); otherwise `time` ms.
 export function delayOf(x, wet = false) {
-  return {
-    on: x?.on == null ? wet : !!x.on,
-    sync: x?.sync !== false,
-    beats: clamp(num(x?.beats, 0.75), 1 / 16, 4),
-    time: clamp(num(x?.time, 375), 1, 4000),
-    feedback: clamp(num(x?.feedback, 0.35), 0, 0.95),
-    pingPong: x?.pingPong !== false,
-    tone: clamp(num(x?.tone, 6000), 200, 20000),
-    mix: clamp(num(x?.mix, wet ? 1 : 0.3), 0, 1),
-  };
+  const s = LEGACY.delay.settingsOf(x);
+  return wet ? Object.assign(s, { on: x?.on == null ? true : !!x.on, mix: clamp(num(x?.mix, 1), 0, 1) }) : s;
 }
 
 // Multiband Dynamics: three bands split at `lowFreq` and `highFreq`; per band (low, mid, high)
 // turned down above `<band>Above` by `<band>Ratio` and brought up below `<band>Below` by
 // `<band>Up` (1: not at all), then `<band>Gain`. `amount` scales the dynamics, like OTT's depth.
 export const BANDS = ['low', 'mid', 'high'];
-const BAND_TIMES = { low: [20, 150], mid: [10, 100], high: [5, 80] };
 export function multibandOf(x) {
-  const out = {
-    on: !!x?.on,
-    lowFreq: clamp(num(x?.lowFreq, 200), 30, 2000),
-    highFreq: clamp(num(x?.highFreq, 2500), 400, 16000),
-    amount: clamp(num(x?.amount, 1), 0, 1),
-    output: clamp(num(x?.output, 0), -24, 24),
-  };
-  for (const b of BANDS) {
-    out[`${b}Above`] = clamp(num(x?.[`${b}Above`], -18), -60, 0);
-    out[`${b}Ratio`] = clamp(num(x?.[`${b}Ratio`], 3), 1, 100);
-    out[`${b}Below`] = clamp(num(x?.[`${b}Below`], -40), -80, 0);
-    out[`${b}Up`] = clamp(num(x?.[`${b}Up`], 1), 1, 10);
-    out[`${b}Attack`] = clamp(num(x?.[`${b}Attack`], BAND_TIMES[b][0]), 0.1, 300);
-    out[`${b}Release`] = clamp(num(x?.[`${b}Release`], BAND_TIMES[b][1]), 5, 3000);
-    out[`${b}Gain`] = clamp(num(x?.[`${b}Gain`], 0), -24, 24);
-  }
-  return out;
+  return LEGACY.multiband.settingsOf(x);
 }
 
 // ---- Round two devices: Echo, Drum Buss, Roar, Shifter, Vocoder, Hybrid Reverb ----
 // (engine echo.rs, drumbuss.rs, roar.rs, shifter.rs, vocoder.rs, hybrid.rs; mixwasm.js turns
 // each into the numbers its from_floats reads.) Every one starts off, at its defaults.
 
-export const ECHO_MODES = ['stereo', 'pingPong', 'midSide'];
+export const ECHO_MODES = LEGACY.echo.LISTS.mode;
 export function echoOf(x) {
-  return {
-    on: !!x?.on,
-    sync: x?.sync !== false,
-    beatsL: clamp(num(x?.beatsL, 0.75), 1 / 64, 8),
-    beatsR: clamp(num(x?.beatsR, 0.75), 1 / 64, 8),
-    timeL: clamp(num(x?.timeL, 375), 1, 5000),
-    timeR: clamp(num(x?.timeR, 375), 1, 5000),
-    link: x?.link !== false,
-    feedback: clamp(num(x?.feedback, 0.45), 0, 1.1),
-    input: clamp(num(x?.input, 0), -24, 24),
-    mode: pick(ECHO_MODES, x?.mode, 'stereo'),
-    highPass: clamp(num(x?.highPass, 80), 20, 4000),
-    lowPass: clamp(num(x?.lowPass, 8000), 200, 20000),
-    resonance: clamp(num(x?.resonance, 0.1), 0, 1),
-    wow: clamp(num(x?.wow, 0.15), 0, 1),
-    flutter: clamp(num(x?.flutter, 0.1), 0, 1),
-    rate: clamp(num(x?.rate, 0.6), 0.05, 10),
-    noise: clamp(num(x?.noise, 0), 0, 1),
-    reverb: clamp(num(x?.reverb, 0), 0, 1),
-    decay: clamp(num(x?.decay, 0.5), 0, 1),
-    reverbLoop: !!x?.reverbLoop,
-    duck: clamp(num(x?.duck, 0), 0, 1),
-    duckRelease: clamp(num(x?.duckRelease, 250), 10, 3000),
-    width: clamp(num(x?.width, 1), 0, 2),
-    mix: clamp(num(x?.mix, 0.35), 0, 1),
-    output: clamp(num(x?.output, 0), -36, 12),
-  };
+  return LEGACY.echo.settingsOf(x);
 }
 
-export const DRUM_BUSS_DRIVES = ['soft', 'medium', 'hard'];
+export const DRUM_BUSS_DRIVES = LEGACY.drumBuss.LISTS.driveType;
 export function drumBussOf(x) {
-  return {
-    on: !!x?.on,
-    trim: clamp(num(x?.trim, 0), -36, 12),
-    comp: x?.comp !== false,
-    drive: clamp(num(x?.drive, 0.2), 0, 1),
-    driveType: pick(DRUM_BUSS_DRIVES, x?.driveType, 'soft'),
-    crunch: clamp(num(x?.crunch, 0), 0, 1),
-    damp: clamp(num(x?.damp, 20000), 500, 20000),
-    transients: clamp(num(x?.transients, 0), -1, 1),
-    boom: clamp(num(x?.boom, 0), 0, 1),
-    boomFreq: clamp(num(x?.boomFreq, 55), 30, 120),
-    boomDecay: clamp(num(x?.boomDecay, 0.4), 0, 1),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-    output: clamp(num(x?.output, 0), -36, 12),
-  };
+  return LEGACY.drumBuss.settingsOf(x);
 }
 
 // Roar: three shaping stages (each `<setting><1..3>`), wired by `routing`, with feedback.
-export const ROAR_ROUTINGS = ['single', 'serial', 'parallel', 'midSide', 'multiband'];
-export const ROAR_SHAPES = ['soft', 'tube', 'diode', 'hard', 'fold', 'triFold', 'rectify', 'fractal', 'crush'];
-export const ROAR_FILTERS = ['off', 'lowpass', 'bandpass', 'highpass', 'notch'];
-const ROAR_STAGES = [{ shape: 'soft', drive: 12 }, { shape: 'tube', drive: 6 }, { shape: 'fold', drive: 3 }];
+export const ROAR_ROUTINGS = LEGACY.roar.LISTS.routing;
+export const ROAR_SHAPES = LEGACY.roar.LISTS.shape1;
+export const ROAR_FILTERS = LEGACY.roar.LISTS.filter1;
 export function roarOf(x) {
-  const out = {
-    on: !!x?.on,
-    routing: pick(ROAR_ROUTINGS, x?.routing, 'single'),
-    input: clamp(num(x?.input, 0), -24, 24),
-    oversample: pick([1, 2, 4], num(x?.oversample, 2), 2),
-  };
-  ROAR_STAGES.forEach((d, i) => {
-    const n = i + 1;
-    out[`on${n}`] = x?.[`on${n}`] !== false;
-    out[`shape${n}`] = pick(ROAR_SHAPES, x?.[`shape${n}`], d.shape);
-    out[`drive${n}`] = clamp(num(x?.[`drive${n}`], d.drive), -12, 48);
-    out[`bias${n}`] = clamp(num(x?.[`bias${n}`], 0), -1, 1);
-    out[`filter${n}`] = pick(ROAR_FILTERS, x?.[`filter${n}`], 'off');
-    out[`freq${n}`] = clamp(num(x?.[`freq${n}`], 2000), 20, 20000);
-    out[`res${n}`] = clamp(num(x?.[`res${n}`], 0.3), 0, 1);
-    out[`level${n}`] = clamp(num(x?.[`level${n}`], 0), -36, 12);
-  });
-  return Object.assign(out, {
-    feedback: clamp(num(x?.feedback, 0), 0, 1),
-    fbTime: clamp(num(x?.fbTime, 50), 2, 1000),
-    fbSync: !!x?.fbSync,
-    fbBeats: clamp(num(x?.fbBeats, 0.25), 1 / 64, 2),
-    fbFreq: clamp(num(x?.fbFreq, 1000), 20, 20000),
-    lowFreq: clamp(num(x?.lowFreq, 200), 30, 2000),
-    highFreq: clamp(num(x?.highFreq, 2500), 400, 16000),
-    comp: clamp(num(x?.comp, 0), 0, 1),
-    output: clamp(num(x?.output, 0), -36, 12),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-  });
+  return LEGACY.roar.settingsOf(x);
 }
 
-export const SHIFTER_MODES = ['pitch', 'frequency', 'ring'];
+export const SHIFTER_MODES = LEGACY.shifter.LISTS.mode;
 export function shifterOf(x) {
-  return {
-    on: !!x?.on,
-    mode: pick(SHIFTER_MODES, x?.mode, 'pitch'),
-    pitch: clamp(num(x?.pitch, 7), -24, 24),
-    fine: clamp(num(x?.fine, 0), -50, 50),
-    window: clamp(num(x?.window, 50), 10, 100),
-    freq: clamp(num(x?.freq, 100), -5000, 5000),
-    wide: !!x?.wide,
-    feedback: clamp(num(x?.feedback, 0), 0, 0.95),
-    lfoAmount: clamp(num(x?.lfoAmount, 0), 0, 1),
-    lfoRate: clamp(num(x?.lfoRate, 0.5), 0.01, 20),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-  };
+  return LEGACY.shifter.settingsOf(x);
 }
 
 // Vocoder: the track's sound (the modulator) shapes a carrier: noise, a saw at `pitch` (MIDI
@@ -1323,50 +1095,22 @@ export function shifterOf(x) {
 // own pitch ('tracking', looked for between `trackLow` and `trackHigh` Hz). `unvoiced` lets noise
 // through where the modulator is a hiss (`sensitivity`: how easily); `enhance` evens out the
 // carrier's spectrum.
-export const VOCODER_CARRIERS = ['noise', 'saw', 'external', 'modulator', 'tracking'];
+export const VOCODER_CARRIERS = LEGACY.vocoder.LISTS.carrier;
 export function vocoderOf(x) {
-  return {
-    on: !!x?.on,
-    carrier: pick(VOCODER_CARRIERS, x?.carrier, 'noise'),
-    bands: clamp(Math.round(num(x?.bands, 20)), 8, 40),
-    low: clamp(num(x?.low, 80), 20, 2000),
-    high: clamp(num(x?.high, 12000), 1000, 18000),
-    bandwidth: clamp(num(x?.bandwidth, 1), 0.25, 3),
-    formant: clamp(num(x?.formant, 0), -12, 12),
-    attack: clamp(num(x?.attack, 3), 0.1, 300),
-    release: clamp(num(x?.release, 80), 1, 3000),
-    pitch: clamp(num(x?.pitch, 48), 12, 108),
-    unvoiced: clamp(num(x?.unvoiced, 0), 0, 1),
-    depth: clamp(num(x?.depth, 1), 0, 1),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-    output: clamp(num(x?.output, 0), -36, 24),
-    sensitivity: clamp(num(x?.sensitivity, 0.5), 0, 1),
-    trackLow: clamp(num(x?.trackLow, 70), 50, 500),
-    trackHigh: clamp(num(x?.trackHigh, 800), clamp(num(x?.trackLow, 70), 50, 500) * 1.5, 1500),
-    enhance: !!x?.enhance,
-  };
+  const s = LEGACY.vocoder.settingsOf(x);
+  // By hand: the top of the tracking range follows its bottom (half an octave above it).
+  s.trackHigh = clamp(num(x?.trackHigh, 800), s.trackLow * 1.5, 1500);
+  return s;
 }
 
 // Hybrid Reverb: a convolution reverb (its impulse response made from `space`, `decay`, `size`
 // and `damp`) blended with the algorithmic Reverb (`blend` 1: all algorithmic).
 // 'user': an impulse response of the person's own (`ir`, a WAV of the song, its name `irName`).
-export const HYBRID_KINDS = ['hall', 'room', 'plate', 'chamber', 'cathedral', 'gated', 'user'];
+export const HYBRID_KINDS = LEGACY.hybrid.LISTS.space;
 export function hybridOf(x) {
-  return {
-    on: !!x?.on,
-    space: pick(HYBRID_KINDS, x?.space, 'hall'),
-    ...(mediaOf(x?.ir) ? { ir: mediaOf(x.ir), irName: nameOf(x?.irName) } : {}),
-    decay: clamp(num(x?.decay, 2.5), 0.2, 6),
-    size: clamp(num(x?.size, 0.6), 0, 1),
-    damp: clamp(num(x?.damp, 0.4), 0, 1),
-    predelay: clamp(num(x?.predelay, 10), 0, 300),
-    width: clamp(num(x?.width, 1), 0, 1.5),
-    lowCut: clamp(num(x?.lowCut, 80), 20, 2000),
-    highCut: clamp(num(x?.highCut, 16000), 1000, 20000),
-    blend: clamp(num(x?.blend, 0), 0, 1),
-    mix: clamp(num(x?.mix, 0.3), 0, 1),
-    output: clamp(num(x?.output, 0), -36, 12),
-  };
+  const { on, space, ...rest } = LEGACY.hybrid.settingsOf(x);
+  // By hand: a user's impulse response (a WAV of the song) and its name, when there is one.
+  return { on, space, ...(mediaOf(x?.ir) ? { ir: mediaOf(x.ir), irName: nameOf(x?.irName) } : {}), ...rest };
 }
 
 // ---- End of round two devices ----
@@ -1376,134 +1120,41 @@ export function hybridOf(x) {
 // (engine autopan.rs, beatrepeat.rs, graindelay.rs, amp.rs, corpus.rs, spectral.rs; their
 // layouts below are each from_floats order.) Every one starts off, at its defaults.
 
-export const REPEAT_MIXES = ['mix', 'insert', 'gate'];
+export const REPEAT_MIXES = LEGACY.beatRepeat.LISTS.mixMode;
 export function beatRepeatOf(x) {
-  return {
-    on: !!x?.on,
-    interval: clamp(num(x?.interval, 4), 0.125, 16),
-    offset: Math.round(clamp(num(x?.offset, 8), 0, 15)),
-    grid: clamp(num(x?.grid, 0.25), 0.125, 4),
-    variation: clamp(num(x?.variation, 0), 0, 10),
-    auto: !!x?.auto,
-    chance: clamp(num(x?.chance, 1), 0, 1),
-    gate: Math.round(clamp(num(x?.gate, 8), 1, 64)),
-    pitch: clamp(num(x?.pitch, 0), -48, 0),
-    pitchDecay: clamp(num(x?.pitchDecay, 0), 0, 1),
-    filter: !!x?.filter,
-    freq: clamp(num(x?.freq, 1000), 50, 18000),
-    width: clamp(num(x?.width, 5), 0.5, 9),
-    volume: clamp(num(x?.volume, 0), -36, 6),
-    decay: clamp(num(x?.decay, 0), 0, 1),
-    mixMode: pick(REPEAT_MIXES, x?.mixMode, 'mix'),
-    repeat: !!x?.repeat,
-  };
+  return LEGACY.beatRepeat.settingsOf(x);
 }
 
 export function grainDelayOf(x) {
-  return {
-    on: !!x?.on,
-    sync: !!x?.sync,
-    beats: clamp(num(x?.beats, 0.5), 0.125, 2),
-    time: clamp(num(x?.time, 100), 1, 2000),
-    freq: clamp(num(x?.freq, 60), 1, 150),
-    pitch: clamp(num(x?.pitch, 0), -36, 12),
-    random: clamp(num(x?.random, 0), 0, 1),
-    spray: clamp(num(x?.spray, 20), 0, 500),
-    feedback: clamp(num(x?.feedback, 0.3), 0, 0.95),
-    mix: clamp(num(x?.mix, 0.5), 0, 1),
-  };
+  return LEGACY.grainDelay.settingsOf(x);
 }
 
-export const AMP_MODELS = ['clean', 'boost', 'blues', 'rock', 'lead', 'heavy', 'bass'];
+export const AMP_MODELS = LEGACY.amp.LISTS.model;
 export function ampOf(x) {
-  const u = (k, d) => clamp(num(x?.[k], d), 0, 1);
-  return {
-    on: !!x?.on,
-    model: pick(AMP_MODELS, x?.model, 'clean'),
-    gain: u('gain', 0.5), bass: u('bass', 0.5), middle: u('middle', 0.5), treble: u('treble', 0.5),
-    presence: u('presence', 0.5), volume: u('volume', 0.5),
-    output: clamp(num(x?.output, 0), -36, 12),
-    mix: u('mix', 1),
-  };
+  return LEGACY.amp.settingsOf(x);
 }
 
-export const CABINET_SPEAKERS = ['1x12', '2x12', '4x12', '4x10', '4x10bass'];
-export const CABINET_MICS = ['dynamic', 'condenser'];
-export const CABINET_POSITIONS = ['near', 'offAxis', 'far'];
+export const CABINET_SPEAKERS = LEGACY.cabinet.LISTS.speaker;
+export const CABINET_MICS = LEGACY.cabinet.LISTS.mic;
+export const CABINET_POSITIONS = LEGACY.cabinet.LISTS.position;
 export function cabinetOf(x) {
-  return {
-    on: !!x?.on,
-    speaker: pick(CABINET_SPEAKERS, x?.speaker, '2x12'),
-    mic: pick(CABINET_MICS, x?.mic, 'dynamic'),
-    position: pick(CABINET_POSITIONS, x?.position, 'near'),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-    output: clamp(num(x?.output, 0), -36, 12),
-  };
+  return LEGACY.cabinet.settingsOf(x);
 }
 
-export const CORPUS_BODIES = ['beam', 'marimba', 'string', 'membrane', 'plate', 'pipe', 'tube'];
+export const CORPUS_BODIES = LEGACY.corpus.LISTS.body;
 // Corpus starts level-matched (E1): its wet sound 15 dB down, so a pad passes at about its own
 // level (corpus.rs CorpusSettings::default). Saved devices keep the gain they were saved with.
 export const CORPUS_GAIN = -15;
 export function corpusOf(x) {
-  const u = (k, d) => clamp(num(x?.[k], d), 0, 1);
-  return {
-    on: !!x?.on,
-    body: pick(CORPUS_BODIES, x?.body, 'beam'),
-    freq: clamp(num(x?.freq, 220), 20, 4000),
-    fine: clamp(num(x?.fine, 0), -50, 50),
-    decay: u('decay', 0.5),
-    material: u('material', 0.3),
-    inharmonic: clamp(num(x?.inharmonic, 0), -1, 1),
-    ratio: u('ratio', 0.5),
-    hit: u('hit', 0.3),
-    listenL: u('listenL', 0.2),
-    listenR: u('listenR', 0.7),
-    brightness: clamp(num(x?.brightness, 0), -1, 1),
-    bleed: u('bleed', 0),
-    filterFreq: clamp(num(x?.filterFreq, 1000), 50, 16000),
-    filterWidth: clamp(num(x?.filterWidth, 10), 0.5, 10),
-    gain: clamp(num(x?.gain, CORPUS_GAIN), -36, 24),
-    mix: u('mix', 0.5),
-  };
+  return LEGACY.corpus.settingsOf(x);
 }
 
 export function spectralResonatorOf(x) {
-  return {
-    on: !!x?.on,
-    pitch: clamp(num(x?.pitch, 48), 24, 108),
-    decay: clamp(num(x?.decay, 800), 10, 20000),
-    harmonics: Math.round(clamp(num(x?.harmonics, 24), 1, 64)),
-    stretch: clamp(num(x?.stretch, 0), -1, 1),
-    shift: clamp(num(x?.shift, 0), -24, 24),
-    tilt: clamp(num(x?.tilt, -0.3), -1, 1),
-    sharpness: clamp(num(x?.sharpness, 0.6), 0, 1),
-    unison: Math.round(clamp(num(x?.unison, 1), 1, 4)),
-    detune: clamp(num(x?.detune, 12), 0, 50),
-    mix: clamp(num(x?.mix, 0.5), 0, 1),
-  };
+  return LEGACY.spectralResonator.settingsOf(x);
 }
 
 export function spectralTimeOf(x) {
-  return {
-    on: !!x?.on,
-    freeze: !!x?.freeze,
-    retrigger: !!x?.retrigger,
-    freezeBeats: clamp(num(x?.freezeBeats, 1), 0.25, 16),
-    fade: clamp(num(x?.fade, 100), 0, 2000),
-    delay: x?.delay !== false,
-    sync: !!x?.sync,
-    beats: clamp(num(x?.beats, 0.5), 0.125, 4),
-    time: clamp(num(x?.time, 300), 20, 2000),
-    feedback: clamp(num(x?.feedback, 0.5), 0, 0.95),
-    tilt: clamp(num(x?.tilt, 0), -1, 1),
-    spray: clamp(num(x?.spray, 0), 0, 1),
-    mask: clamp(num(x?.mask, 0), -1, 1),
-    shift: clamp(num(x?.shift, 0), -1000, 1000),
-    stereo: clamp(num(x?.stereo, 0), 0, 1),
-    delayMix: clamp(num(x?.delayMix, 0.5), 0, 1),
-    mix: clamp(num(x?.mix, 0.5), 0, 1),
-  };
+  return LEGACY.spectralTime.settingsOf(x);
 }
 
 // ---- End of round three devices ----
@@ -2537,6 +2188,8 @@ function normTrackFields(saved, lane) {
     frozen: frozenOf(saved?.frozen),
     midiChain: midiChainOf(saved?.midiChain),
     ...Object.fromEntries(MIDI_FX.map((d) => [d.key, MIDI_FX_SETTINGS[d.key](saved?.[d.key])])),
+    // Track Delay (M29, as Live's mixer has it): ms, later (+) or earlier (-); 0 isn't stored.
+    trackDelay: trackDelayOf(saved?.trackDelay),
   };
 }
 
@@ -2941,7 +2594,7 @@ export function setTrack(world, roomId, lane, changes) {
   const next = normTrack(merged, lane);
   const base = normCached(null, lane);
   const stored = { lane };
-  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'active', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', ...INSTRUMENT_FIELDS, 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices']) if (!same(next[k], base[k])) stored[k] = next[k];
+  for (const k of ['name', 'color', 'gain', 'pan', 'mute', 'solo', 'active', 'sends', 'sendsPre', 'eq', 'comp', 'saturator', 'gate', 'utility', ...EFFECT_KEYS, 'chain', 'group', 'folded', 'output', 'extOut', 'sidechain', 'input', 'midiFrom', 'midiTo', 'xfade', 'monitor', 'instrument', 'instrumentKind', ...INSTRUMENT_FIELDS, 'plugins', 'automation', 'takeLanes', 'frozen', 'midiChain', ...MIDI_FX.map((d) => d.key), 'devices', 'trackDelay']) if (!same(next[k], base[k])) stored[k] = next[k];
   if (Object.keys(stored).length > 1) list.push(stored);
   list.sort((a, b) => a.lane - b.lane);
   updateRoom(world, roomId, { tracks: list });
@@ -5290,30 +4943,24 @@ export const MIDI_FX = [
   { key: 'midiRandom', name: 'Random' },
   { key: 'midiVelocity', name: 'Velocity' },
 ];
-export const ARP_STYLES = ['up', 'down', 'updown', 'random', 'played'];
+export const ARP_STYLES = LEGACY.midiArp.LISTS.style;
 // The arpeggiator's rates and Note Length's lengths, in beats, as note values.
 export const ARP_RATES = [[1 / 32, '1/128'], [1 / 16, '1/64'], [0.125, '1/32'], [1 / 6, '1/16T'], [0.25, '1/16'], [1 / 3, '1/8T'], [0.5, '1/8'], [2 / 3, '1/4T'], [1, '1/4'], [2, '1/2'], [4, '1 bar']];
 const MIDI_FX_KEYS = MIDI_FX.map((d) => d.key);
 const SHIFTS = 6;
+// A MIDI effect is on unless it says it is off, and off when there is none (`null`).
+const midiFxOf = (key, x) => ({ ...LEGACY[key].settingsOf(x), on: x?.on !== false && !!x });
 export const MIDI_FX_SETTINGS = {
-  midiArp: (x) => ({
-    on: x?.on !== false && !!x, style: pick(ARP_STYLES, x?.style, 'up'), rate: clamp(num(x?.rate, 0.25), 1 / 32, 4),
-    gate: clamp(num(x?.gate, 0.5), 0.05, 1), octaves: clamp(Math.round(num(x?.octaves, 1)), 1, 4), hold: !!x?.hold,
-  }),
+  midiArp: (x) => midiFxOf('midiArp', x),
   midiChord: (x) => ({
-    on: x?.on !== false && !!x,
+    ...midiFxOf('midiChord', x),
+    // By hand: a saved list's missing entry is 0 (only a missing list is a major triad).
     shifts: Array.from({ length: SHIFTS }, (_, i) => clamp(Math.round(num(Array.isArray(x?.shifts) ? x.shifts[i] : [4, 7][i] ?? 0, 0)), -36, 36)),
   }),
-  midiScale: (x) => ({ on: x?.on !== false && !!x, follow: x?.follow !== false, root: clamp(Math.round(num(x?.root, 0)), 0, 11), mode: Object.hasOwn(SCALES, x?.mode) ? x.mode : 'major' }),
-  midiLength: (x) => ({ on: x?.on !== false && !!x, beats: clamp(num(x?.beats, 0.25), 1 / 64, 16) }),
-  midiRandom: (x) => ({
-    on: x?.on !== false && !!x, chance: clamp(num(x?.chance, 0.5), 0, 1), choices: clamp(Math.round(num(x?.choices, 1)), 1, 24),
-    interval: clamp(Math.round(num(x?.interval, 12)), 1, 24), direction: clamp(Math.round(num(x?.direction, 0)), 0, 2),
-  }),
-  midiVelocity: (x) => ({
-    on: x?.on !== false && !!x, drive: clamp(num(x?.drive, 0), -1, 1), low: clamp(num(x?.low, 0), 0, 1),
-    high: clamp(num(x?.high, 1), 0, 1), random: clamp(num(x?.random, 0), 0, 1),
-  }),
+  midiScale: (x) => midiFxOf('midiScale', x),
+  midiLength: (x) => midiFxOf('midiLength', x),
+  midiRandom: (x) => midiFxOf('midiRandom', x),
+  midiVelocity: (x) => midiFxOf('midiVelocity', x),
 };
 export function midiChainOf(c) {
   const out = [];
@@ -5491,8 +5138,6 @@ export function mergeNotes(old, notes) {
 // (DEVICE_CARDS). Nothing else changes: chains, racks, macros, presets, automation and the
 // engine's messages are the same for every kind.
 
-const MB_FIELDS = BANDS.flatMap((b) => ['Above', 'Ratio', 'Below', 'Up', 'Attack', 'Release', 'Gain'].map((k) => `${b}${k}`));
-const EQ8_FIELDS = Array.from({ length: EQ8_BANDS }, (_, i) => [`bands.${i}.on`, [`bands.${i}.type`, EQ8_TYPES], `bands.${i}.freq`, `bands.${i}.gain`, `bands.${i}.q`]).flat();
 // The engine's numbers for the free chain (ripple_engine::chain): floats per device, slots per
 // owner, where device parameters' automation codes start, and racks' sizes.
 export const DEVICE_FLOATS = 96;
@@ -5557,22 +5202,24 @@ export const isInstrumentKind = (kind) => isPlainInstrument(kind) || kind === 'i
 // What runs before the instrument: MIDI effects, MIDI Effect Racks.
 export const isMidiSide = (kind) => DEVICE_KINDS[kind]?.role === 'midi' || kind === 'midiRack';
 
-// A rack of chains' kind: macros and the chain selector are its parameters.
-function chainRackKind(code, name, role) {
+// A rack's macros as parameters (by hand: a rack's numbers are its macros, chains and split, not
+// fields it saves; its manifest has none).
+const MACRO_PARAMS = Array.from({ length: MACROS }, (_, i) => ({ field: `macro${i}`, name: `Macro ${i + 1}`, min: 0, max: 1, unit: '' }));
+// A rack of chains' kind: macros and the chain selector are its parameters, the macros and the
+// selector its numbers. Its role is the page's (an Instrument or Drum Rack plays as the
+// instrument; the engine's role for it is Instrument).
+function chainRackKind(key, role) {
   return {
-    code, name, role, settings: (x) => ({ on: x?.on !== false }), layout: [],
-    params: [...Array.from({ length: MACROS }, (_, i) => ({ field: `macro${i}`, name: `Macro ${i + 1}`, min: 0, max: 1, unit: '' })), { field: 'selector', name: 'Chain Selector', min: 0, max: 127, unit: '' }],
+    ...LEGACY[key].default.kind, role,
+    params: [...MACRO_PARAMS, { field: 'selector', name: 'Chain Selector', min: 0, max: 127, unit: '' }],
     floats: (x) => [...x.macros.map((m) => m.value), x.selector],
   };
 }
-
-// An automatable parameter of a kind (DEVICE_KINDS `params`).
-const kp = (field, name, min, max, unit = '', log = false) => ({ field, name, min, max, unit, log });
-// Round four (core/sound4.js): a meter's second number is its probe (devicesMessage hands them
-// out); a Shaper's points go after its first eight numbers.
-const meterKind = (code, name) => ({ code, name, role: 'audio', settings: (x) => S4.meterOf(x), layout: ['on'], floats: (x, ctx) => [x.on ? 1 : 0, ctx?.probe ?? 0] });
-const RES_FIELDS = [0, 1, 2, 3].flatMap((i) => [`res.${i}.on`, `res.${i}.semis`, `res.${i}.cents`, `res.${i}.gain`]);
-const MOD_PARAMS = (name) => [kp('rate', `${name} rate`, 0.01, 40, 'Hz', true), kp('amount', `${name} amount`, 0, 1), kp('offset', `${name} offset`, 0, 1)];
+// A legacy kind as its manifest has it (core/devices/legacy.js), with what isn't data.
+const legacyKind = (key, more = {}) => ({ ...LEGACY[key].default.kind, ...more });
+// A modulator's mappings are its own (S4.modMapsOf); a meter's second number is its probe
+// (devicesMessage hands them out).
+const meterKind = (key) => legacyKind(key, { floats: (x, ctx) => [x.on ? 1 : 0, ctx?.probe ?? 0] });
 
 // ---- The built-in instruments' parameters (M19, referee gap G1) ----
 //
@@ -5580,214 +5227,81 @@ const MOD_PARAMS = (name) => [kp('rate', `${name} rate`, 0.01, 40, 'Hz', true), 
 // instruments. Each instrument has a holder of these numbers in its owner's engine chain
 // (ripple_engine::instparams: the same fields in the same order, checked by
 // core/tests/instparams.test.js) in a slot of its own past the devices' (instrumentSlots); the
-// engine lays them over the instrument's settings.
-const adsrParams = (path, label) => [
-  kp(`${path}.attack`, `${label} attack`, 0.1, 10000, 'ms', true), kp(`${path}.decay`, `${label} decay`, 1, 20000, 'ms', true),
-  kp(`${path}.sustain`, `${label} sustain`, 0, 1), kp(`${path}.release`, `${label} release`, 1, 20000, 'ms', true),
-];
-const INST_PARAMS = {
-  synth: [
-    kp('cutoff', 'Synth cutoff', 20, 20000, 'Hz', true), kp('resonance', 'Synth resonance', 0, 0.98), kp('filterEnv', 'Synth filter envelope', -8, 8, 'oct'),
-    kp('mix', 'Synth osc 2', 0, 1), kp('sub', 'Synth sub', 0, 1), kp('cents', 'Synth detune', -100, 100, 'ct'),
-    ...adsrParams('amp', 'Synth amp'), kp('filter.attack', 'Synth filter attack', 0.1, 10000, 'ms', true), kp('filter.decay', 'Synth filter decay', 1, 20000, 'ms', true),
-    kp('gain', 'Synth volume', -48, 12, 'dB'),
-  ],
-  sampler: [
-    kp('transpose', 'Sampler transpose', -48, 48, 'st'), kp('fine', 'Sampler fine', -100, 100, 'ct'), kp('start', 'Sampler start', 0, 1),
-    kp('cutoff', 'Sampler cutoff', 20, 20000, 'Hz', true), kp('resonance', 'Sampler resonance', 0, 0.98), kp('filterEnv', 'Sampler filter envelope', -8, 8, 'oct'),
-    ...adsrParams('amp', 'Sampler amp'), kp('gain', 'Sampler volume', -48, 12, 'dB'), kp('pan', 'Sampler pan', -1, 1),
-  ],
-  wavetable: [
-    kp('osc.0.position', 'Wavetable osc 1 position', 0, 1), kp('osc.1.position', 'Wavetable osc 2 position', 0, 1),
-    kp('osc.0.level', 'Wavetable osc 1 level', 0, 1), kp('osc.1.level', 'Wavetable osc 2 level', 0, 1), kp('osc.0.detune', 'Wavetable unison detune', 0, 1),
-    kp('sub', 'Wavetable sub', 0, 1), kp('noise', 'Wavetable noise', 0, 1),
-    kp('filter.0.cutoff', 'Wavetable filter 1 cutoff', 20, 20000, 'Hz', true), kp('filter.0.resonance', 'Wavetable filter 1 resonance', 0, 1),
-    kp('filter.0.env', 'Wavetable filter 1 envelope', -8, 8, 'oct'), kp('filter.0.drive', 'Wavetable filter 1 drive', 0, 24, 'dB'),
-    kp('filter.1.cutoff', 'Wavetable filter 2 cutoff', 20, 20000, 'Hz', true), kp('filter.1.resonance', 'Wavetable filter 2 resonance', 0, 1),
-    ...adsrParams('env.0', 'Wavetable amp'), kp('lfo.0.rate', 'Wavetable LFO 1 rate', 0.01, 40, 'Hz', true), kp('lfo.1.rate', 'Wavetable LFO 2 rate', 0.01, 40, 'Hz', true),
-    kp('mods.0.amount', 'Wavetable mod 1 amount', -1, 1), kp('mods.1.amount', 'Wavetable mod 2 amount', -1, 1), kp('gain', 'Wavetable volume', -48, 12, 'dB'),
-  ],
-  drift: [
-    kp('shape', 'Drift shape', 0, 1), kp('detune', 'Drift osc 2 detune', -12, 12, 'st'), kp('level1', 'Drift osc 1 level', 0, 1), kp('level2', 'Drift osc 2 level', 0, 1),
-    kp('noise', 'Drift noise', 0, 1), kp('cutoff', 'Drift cutoff', 20, 20000, 'Hz', true), kp('resonance', 'Drift resonance', 0, 1), kp('hp', 'Drift high pass', 10, 2000, 'Hz', true),
-    kp('envAmount', 'Drift filter envelope', -1, 1), kp('drift', 'Drift drift', 0, 1), kp('lfoRate', 'Drift LFO rate', 0.01, 40, 'Hz', true), kp('lfoAmount', 'Drift LFO amount', 0, 1),
-    kp('modAmount', 'Drift mod amount', -1, 1), ...adsrParams('amp', 'Drift amp'), kp('glide', 'Drift glide', 0, 5000, 'ms'), kp('spread', 'Drift spread', 0, 1),
-    kp('gain', 'Drift volume', -60, 12, 'dB'),
-  ],
-  fm: [
-    ...[0, 1, 2, 3].map((k) => kp(`ops.${k}.level`, `FM operator ${k + 1} level`, 0, 1)),
-    ...[1, 2, 3].map((k) => kp(`ops.${k}.ratio`, `FM operator ${k + 1} ratio`, 0.5, 48, '', true)),
-    kp('feedback', 'FM feedback', 0, 1), kp('cutoff', 'FM cutoff', 20, 20000, 'Hz', true), kp('resonance', 'FM resonance', 0, 1),
-    kp('filterEnv', 'FM filter envelope', -1, 1), kp('lfoRate', 'FM vibrato rate', 0.01, 40, 'Hz', true), kp('vibrato', 'FM vibrato', 0, 2, 'st'),
-    kp('glide', 'FM glide', 0, 5000, 'ms'), kp('gain', 'FM volume', -60, 12, 'dB'),
-  ],
-  drumSampler: [
-    kp('tune', 'Drum Sampler tune', -48, 48, 'st'), kp('gain', 'Drum Sampler volume', -48, 12, 'dB'), kp('pan', 'Drum Sampler pan', -1, 1),
-    kp('start', 'Drum Sampler start', 0, 1), ...adsrParams('amp', 'Drum Sampler amp'),
-  ],
-};
-// A built-in instrument's kind: its holder's code, and its parameters as its layout.
-function instrumentKind(code, name, settings, params) {
-  return { code, name, role: 'instrument', settings, layout: params.map((p) => p.field), params };
-}
+// engine lays them over the instrument's settings. The fields and parameters are the holders'
+// manifests (kinds/synth_params.rs and the five after it); the settings are the instrument's.
+const instrumentKind = (key, of) => legacyKind(key, { settings: (x) => ({ on: x?.on !== false, ...of(x) }) });
 
 // The built-in kinds (a device in a module of its own registers itself: core/devices/).
 Object.assign(DEVICE_KINDS, {
-  eq: { code: 1, name: 'EQ', role: 'audio', settings: (x) => eqOf(x), layout: ['on', 'cut', 'lowFreq', 'low', 'midFreq', 'mid', 'midQ', 'highFreq', 'high'] },
+  eq: legacyKind('eq'),
   // A compressor's and a gate's last number is the track sidechain it hears (1 + its index in
   // sidechainsOf), 0 for its own sound.
-  comp: { code: 2, name: 'Compressor', role: 'audio', settings: (x) => compOf(x), layout: ['on', 'threshold', 'ratio', 'attack', 'release', 'knee', 'makeup'], floats: (x, ctx, v) => [...v, ctx?.key ?? 0] },
-  saturator: { code: 3, name: 'Saturator', role: 'audio', settings: (x) => saturatorOf(x), layout: ['on', ['curve', CURVES], 'drive', 'tone', 'mix', 'output', 'oversample'] },
-  gate: { code: 4, name: 'Gate', role: 'audio', settings: (x) => gateOf(x), layout: ['on', 'threshold', 'return', 'range', 'attack', 'hold', 'release'], floats: (x, ctx, v) => [...v, ctx?.key ?? 0] },
-  utility: { code: 5, name: 'Utility', role: 'audio', settings: (x) => utilityOf(x), layout: ['on', 'gain', 'width', 'bassMono', 'mono', 'invertLeft', 'invertRight', 'dc'] },
-  reverb: { code: 6, name: 'Reverb', role: 'audio', settings: (x, wet) => reverbOf(x, wet), layout: ['on', 'size', 'damp', 'width', 'predelay', 'mix'] },
-  delay: {
-    code: 7, name: 'Delay', role: 'audio', settings: (x, wet) => delayOf(x, wet), layout: ['on', 'sync', 'beats', 'time', 'feedback', 'pingPong', 'tone', 'mix'],
+  comp: legacyKind('comp', { floats: (x, ctx, v) => [...v, ctx?.key ?? 0] }),
+  saturator: legacyKind('saturator'),
+  gate: legacyKind('gate', { floats: (x, ctx, v) => [...v, ctx?.key ?? 0] }),
+  utility: legacyKind('utility'),
+  // A return's Reverb and Delay start on and all wet (reverbOf, delayOf).
+  reverb: legacyKind('reverb', { settings: (x, wet) => reverbOf(x, wet) }),
+  delay: legacyKind('delay', {
+    settings: (x, wet) => delayOf(x, wet),
     // Automating the time takes it off the tempo, as the fixed device's automation did.
     floats: (x, ctx, v) => { if (ctx?.automated?.has('time')) v[1] = 0; return v; },
-  },
-  autoFilter: { code: 8, name: 'Auto Filter', role: 'audio', settings: (x) => autoFilterOf(x), layout: ['on', ['type', FILTER_TYPES], 'cutoff', 'resonance', 'drive', 'lfoAmount', ['lfoShape', LFO_SHAPES], 'lfoSync', 'lfoRate', 'lfoBeats', 'lfoStereo', 'envAmount', 'envAttack', 'envRelease', 'mix'] },
-  chorus: { code: 9, name: 'Chorus', role: 'audio', settings: (x) => chorusOf(x), layout: ['on', 'ensemble', 'rate', 'depth', 'feedback', 'mix', 'vibrato'] },
-  phaser: { code: 10, name: 'Phaser', role: 'audio', settings: (x) => phaserOf(x), layout: ['on', 'poles', 'freq', 'rate', 'sync', 'beats', 'depth', 'feedback', 'mix', ['mode', PHASER_MODES], 'time'] },
-  multiband: { code: 11, name: 'Multiband', role: 'audio', settings: (x) => multibandOf(x), layout: ['on', 'lowFreq', 'highFreq', 'amount', 'output', ...MB_FIELDS] },
-  glue: { code: 12, name: 'Glue Compressor', role: 'audio', settings: (x) => glueOf(x), layout: ['on', 'threshold', 'ratio', 'attack', 'release', 'makeup', 'range', 'clip', 'mix'] },
-  limiter: { code: 13, name: 'Limiter', role: 'audio', settings: (x) => trackLimiterOf(x), layout: ['on', 'gain', 'ceiling', 'release'] },
-  eq8: { code: 14, name: 'EQ Eight', role: 'audio', settings: (x) => eq8Of(x), layout: ['on', 'output', ...EQ8_FIELDS] },
-  redux: { code: 15, name: 'Redux', role: 'audio', settings: (x) => reduxOf(x), layout: ['on', 'bits', 'rate', 'mix'] },
-  // Effects round two (ripple_engine::fx2): each layout is its settings' from_floats order.
-  echo: {
-    code: 16, name: 'Echo', role: 'audio', settings: (x) => echoOf(x),
-    layout: ['on', 'sync', 'beatsL', 'beatsR', 'timeL', 'timeR', 'link', 'feedback', 'input', ['mode', ECHO_MODES], 'highPass', 'lowPass', 'resonance', 'wow', 'flutter', 'rate', 'noise', 'reverb', 'decay', 'reverbLoop', 'duck', 'duckRelease', 'width', 'mix', 'output'],
-    params: [
-      kp('feedback', 'Echo feedback', 0, 1.1), kp('lowPass', 'Echo low pass', 200, 20000, 'Hz', true), kp('highPass', 'Echo high pass', 20, 4000, 'Hz', true),
-      kp('wow', 'Echo wow', 0, 1), kp('reverb', 'Echo reverb', 0, 1), kp('mix', 'Echo dry/wet', 0, 1),
-    ],
-  },
-  drumBuss: {
-    code: 17, name: 'Drum Buss', role: 'audio', settings: (x) => drumBussOf(x),
-    layout: ['on', 'trim', 'comp', 'drive', ['driveType', DRUM_BUSS_DRIVES], 'crunch', 'damp', 'transients', 'boom', 'boomFreq', 'boomDecay', 'mix', 'output'],
-    params: [
-      kp('drive', 'Drum Buss drive', 0, 1), kp('crunch', 'Drum Buss crunch', 0, 1), kp('damp', 'Drum Buss damp', 500, 20000, 'Hz', true),
-      kp('transients', 'Drum Buss transients', -1, 1), kp('boom', 'Drum Buss boom', 0, 1), kp('mix', 'Drum Buss dry/wet', 0, 1),
-    ],
-  },
-  roar: {
-    code: 18, name: 'Roar', role: 'audio', settings: (x) => roarOf(x),
-    layout: ['on', ['routing', ROAR_ROUTINGS], 'input', 'oversample',
-      ...[1, 2, 3].flatMap((n) => [`on${n}`, [`shape${n}`, ROAR_SHAPES], `drive${n}`, `bias${n}`, [`filter${n}`, ROAR_FILTERS], `freq${n}`, `res${n}`, `level${n}`]),
-      'feedback', 'fbTime', 'fbSync', 'fbBeats', 'fbFreq', 'lowFreq', 'highFreq', 'comp', 'output', 'mix'],
-    params: [
-      kp('input', 'Roar input', -24, 24, 'dB'), kp('drive1', 'Roar drive', -12, 48, 'dB'), kp('freq1', 'Roar filter', 20, 20000, 'Hz', true),
-      kp('feedback', 'Roar feedback', 0, 1), kp('mix', 'Roar dry/wet', 0, 1),
-    ],
-  },
-  shifter: {
-    code: 19, name: 'Shifter', role: 'audio', settings: (x) => shifterOf(x),
-    layout: ['on', ['mode', SHIFTER_MODES], 'pitch', 'fine', 'window', 'freq', 'wide', 'feedback', 'lfoAmount', 'lfoRate', 'mix'],
-    params: [kp('pitch', 'Shifter pitch', -24, 24, 'st'), kp('freq', 'Shifter frequency', -5000, 5000, 'Hz'), kp('mix', 'Shifter dry/wet', 0, 1)],
-  },
-  vocoder: {
-    code: 20, name: 'Vocoder', role: 'audio', settings: (x) => vocoderOf(x),
-    layout: ['on', ['carrier', VOCODER_CARRIERS], 'bands', 'low', 'high', 'bandwidth', 'formant', 'attack', 'release', 'pitch', 'unvoiced', 'depth', 'mix', 'output', 'sensitivity', 'trackLow', 'trackHigh', 'enhance'],
-    params: [kp('formant', 'Vocoder formant', -12, 12, 'st'), kp('depth', 'Vocoder depth', 0, 1), kp('mix', 'Vocoder dry/wet', 0, 1), kp('unvoiced', 'Vocoder unvoiced', 0, 1), kp('sensitivity', 'Vocoder sensitivity', 0, 1)],
+  }),
+  autoFilter: legacyKind('autoFilter'),
+  chorus: legacyKind('chorus'),
+  phaser: legacyKind('phaser'),
+  multiband: legacyKind('multiband'),
+  glue: legacyKind('glue'),
+  limiter: legacyKind('limiter'),
+  eq8: legacyKind('eq8'),
+  redux: legacyKind('redux'),
+  // Effects round two (ripple_engine::kinds, codes 16..21).
+  echo: legacyKind('echo'),
+  drumBuss: legacyKind('drumBuss'),
+  roar: legacyKind('roar'),
+  shifter: legacyKind('shifter'),
+  vocoder: legacyKind('vocoder', {
+    settings: (x) => vocoderOf(x),
     // Then the track sidechain it hears as its carrier (1 + its index in sidechainsOf), 0 none.
     floats: (x, ctx, v) => [...v, ctx?.key ?? 0],
-  },
-  hybrid: {
-    code: 21, name: 'Hybrid Reverb', role: 'audio', settings: (x) => hybridOf(x),
-    layout: ['on', ['space', HYBRID_KINDS], 'decay', 'size', 'damp', 'predelay', 'width', 'lowCut', 'highCut', 'blend', 'mix', 'output'],
-    params: [kp('predelay', 'Hybrid pre-delay', 0, 300, 'ms'), kp('blend', 'Hybrid blend', 0, 1), kp('mix', 'Hybrid dry/wet', 0, 1)],
-  },
-  // Effects round three (ripple_engine::fx3, codes 22..29).
+  }),
+  hybrid: legacyKind('hybrid', { settings: (x) => hybridOf(x) }),
+  // Effects round three (codes 22..29).
   // autoPan: core/devices/auto-pan.js (the reference device module).
-  beatRepeat: {
-    code: 23, name: 'Beat Repeat', role: 'audio', settings: (x) => beatRepeatOf(x),
-    layout: ['on', 'interval', 'offset', 'grid', 'variation', 'auto', 'chance', 'gate', 'pitch', 'pitchDecay', 'filter', 'freq', 'width', 'volume', 'decay', ['mixMode', REPEAT_MIXES], 'repeat'],
-    params: [kp('chance', 'Beat Repeat chance', 0, 1), kp('variation', 'Beat Repeat variation', 0, 10), kp('pitch', 'Beat Repeat pitch', -48, 0, 'st'), kp('decay', 'Beat Repeat decay', 0, 1), kp('freq', 'Beat Repeat filter', 50, 18000, 'Hz', true), kp('volume', 'Beat Repeat volume', -36, 6, 'dB'), kp('repeat', 'Beat Repeat repeat', 0, 1)],
-  },
-  grainDelay: {
-    code: 24, name: 'Grain Delay', role: 'audio', settings: (x) => grainDelayOf(x),
-    layout: ['on', 'sync', 'beats', 'time', 'freq', 'pitch', 'random', 'spray', 'feedback', 'mix'],
-    params: [kp('time', 'Grain Delay time', 1, 2000, 'ms', true), kp('freq', 'Grain Delay frequency', 1, 150, 'Hz', true), kp('pitch', 'Grain Delay pitch', -36, 12, 'st'), kp('random', 'Grain Delay random pitch', 0, 1), kp('spray', 'Grain Delay spray', 0, 500, 'ms'), kp('feedback', 'Grain Delay feedback', 0, 0.95), kp('mix', 'Grain Delay dry/wet', 0, 1)],
-  },
-  amp: {
-    code: 25, name: 'Amp', role: 'audio', settings: (x) => ampOf(x),
-    layout: ['on', ['model', AMP_MODELS], 'gain', 'bass', 'middle', 'treble', 'presence', 'volume', 'output', 'mix'],
-    params: [kp('gain', 'Amp gain', 0, 1), kp('bass', 'Amp bass', 0, 1), kp('middle', 'Amp middle', 0, 1), kp('treble', 'Amp treble', 0, 1), kp('presence', 'Amp presence', 0, 1), kp('volume', 'Amp volume', 0, 1), kp('mix', 'Amp dry/wet', 0, 1)],
-  },
-  cabinet: {
-    code: 26, name: 'Cabinet', role: 'audio', settings: (x) => cabinetOf(x),
-    layout: ['on', ['speaker', CABINET_SPEAKERS], ['mic', CABINET_MICS], ['position', CABINET_POSITIONS], 'mix', 'output'],
-    params: [kp('mix', 'Cabinet dry/wet', 0, 1), kp('output', 'Cabinet output', -36, 12, 'dB')],
-  },
-  corpus: {
-    code: 27, name: 'Corpus', role: 'audio', settings: (x) => corpusOf(x),
-    layout: ['on', ['body', CORPUS_BODIES], 'freq', 'fine', 'decay', 'material', 'inharmonic', 'ratio', 'hit', 'listenL', 'listenR', 'brightness', 'bleed', 'filterFreq', 'filterWidth', 'gain', 'mix'],
-    params: [kp('freq', 'Corpus tune', 20, 4000, 'Hz', true), kp('decay', 'Corpus decay', 0, 1), kp('material', 'Corpus material', 0, 1), kp('hit', 'Corpus hit', 0, 1), kp('brightness', 'Corpus brightness', -1, 1), kp('inharmonic', 'Corpus inharmonics', -1, 1), kp('mix', 'Corpus dry/wet', 0, 1)],
-  },
-  spectralResonator: {
-    code: 28, name: 'Spectral Resonator', role: 'audio', settings: (x) => spectralResonatorOf(x),
-    layout: ['on', 'pitch', 'decay', 'harmonics', 'stretch', 'shift', 'tilt', 'sharpness', 'unison', 'detune', 'mix'],
-    params: [kp('pitch', 'Spectral Resonator pitch', 24, 108, 'st'), kp('decay', 'Spectral Resonator decay', 10, 20000, 'ms', true), kp('stretch', 'Spectral Resonator stretch', -1, 1), kp('shift', 'Spectral Resonator shift', -24, 24, 'st'), kp('mix', 'Spectral Resonator dry/wet', 0, 1)],
-  },
-  spectralTime: {
-    code: 29, name: 'Spectral Time', role: 'audio', settings: (x) => spectralTimeOf(x),
-    layout: ['on', 'freeze', 'retrigger', 'freezeBeats', 'fade', 'delay', 'sync', 'beats', 'time', 'feedback', 'tilt', 'spray', 'mask', 'shift', 'stereo', 'delayMix', 'mix'],
-    params: [kp('freeze', 'Spectral Time freeze', 0, 1), kp('time', 'Spectral Time delay', 20, 2000, 'ms', true), kp('feedback', 'Spectral Time feedback', 0, 0.95), kp('tilt', 'Spectral Time tilt', -1, 1), kp('spray', 'Spectral Time spray', 0, 1), kp('shift', 'Spectral Time shift', -1000, 1000, 'Hz'), kp('mix', 'Spectral Time dry/wet', 0, 1)],
-  },
-  // Round four (core/sound4.js; engine fx4.rs and modulators.rs, codes from 78: 68..77 are kept
-  // for instruments' kinds).
-  pedal: {
-    code: 78, name: 'Pedal', role: 'audio', settings: (x) => S4.pedalOf(x),
-    layout: ['on', ['type', S4.PEDAL_KINDS], 'gain', 'output', 'bass', 'mid', ['midFreq', S4.PEDAL_MIDS], 'treble', 'sub', 'mix'],
-    params: [kp('gain', 'Pedal gain', 0, 1), kp('output', 'Pedal output', -36, 12, 'dB'), kp('bass', 'Pedal bass', -1, 1), kp('mid', 'Pedal mid', -1, 1), kp('treble', 'Pedal treble', -1, 1), kp('mix', 'Pedal dry/wet', 0, 1)],
-  },
-  erosion: {
-    code: 79, name: 'Erosion', role: 'audio', settings: (x) => S4.erosionOf(x),
-    layout: ['on', ['mode', S4.EROSION_MODES], 'freq', 'width', 'amount'],
-    params: [kp('freq', 'Erosion frequency', 800, 18000, 'Hz', true), kp('width', 'Erosion width', 0.01, 1), kp('amount', 'Erosion amount', 0, 1)],
-  },
-  vinyl: {
-    code: 80, name: 'Vinyl Distortion', role: 'audio', settings: (x) => S4.vinylOf(x),
-    layout: ['on', 'traceDrive', 'traceFreq', 'traceWidth', 'pinchDrive', 'pinchFreq', 'pinchWidth', 'pinchSoft', 'pinchStereo', 'crackle', 'density'],
-    params: [kp('traceDrive', 'Vinyl tracing drive', 0, 1), kp('traceFreq', 'Vinyl tracing frequency', 50, 18000, 'Hz', true), kp('pinchDrive', 'Vinyl pinch drive', 0, 1), kp('pinchFreq', 'Vinyl pinch frequency', 50, 18000, 'Hz', true), kp('crackle', 'Vinyl crackle', 0, 1), kp('density', 'Vinyl crackle density', 0, 1)],
-  },
-  resonators: {
-    code: 81, name: 'Resonators', role: 'audio', settings: (x) => S4.resonatorsOf(x),
-    layout: ['on', ['filter', S4.RESONATOR_FILTERS], 'filterFreq', 'modeB', 'decay', 'color', 'width', 'note', 'fine', 'gain1', ...RES_FIELDS, 'mix', 'output'],
-    params: [kp('filterFreq', 'Resonators filter', 20, 18000, 'Hz', true), kp('decay', 'Resonators decay', 0, 1), kp('color', 'Resonators color', 0, 1), kp('width', 'Resonators width', 0, 1), kp('note', 'Resonators note', 24, 108, 'st'), kp('mix', 'Resonators dry/wet', 0, 1)],
-  },
-  spectrum: meterKind(82, 'Spectrum'),
-  tuner: meterKind(83, 'Tuner'),
-  lfo: {
-    code: 84, name: 'LFO', role: 'audio', settings: (x) => S4.lfoOf(x),
-    layout: ['on', ['wave', S4.LFO_WAVES], 'sync', 'rate', 'beats', 'amount', 'offset', 'jitter', 'smooth', 'invert'],
-    params: [...MOD_PARAMS('LFO'), kp('jitter', 'LFO jitter', 0, 1), kp('smooth', 'LFO smooth', 0, 1)],
-  },
-  envFollower: {
-    code: 85, name: 'Envelope Follower', role: 'audio', settings: (x) => S4.envFollowerOf(x),
-    layout: ['on', 'gain', 'rise', 'fall', 'amount', 'invert'],
-    params: [kp('gain', 'Envelope Follower gain', -24, 24, 'dB'), kp('rise', 'Envelope Follower rise', 0.1, 1000, 'ms', true), kp('fall', 'Envelope Follower fall', 1, 5000, 'ms', true), kp('amount', 'Envelope Follower amount', 0, 1)],
-  },
-  shaper: {
-    code: 86, name: 'Shaper', role: 'audio', settings: (x) => S4.shaperOf(x),
-    layout: ['on', 'sync', 'rate', 'beats', 'amount', 'offset', 'count', 'smooth'],
-    params: MOD_PARAMS('Shaper'),
+  beatRepeat: legacyKind('beatRepeat'),
+  grainDelay: legacyKind('grainDelay'),
+  amp: legacyKind('amp'),
+  cabinet: legacyKind('cabinet'),
+  corpus: legacyKind('corpus'),
+  spectralResonator: legacyKind('spectralResonator'),
+  spectralTime: legacyKind('spectralTime'),
+  // Round four (core/sound4.js; codes from 78: 68..77 are kept for instruments' kinds).
+  pedal: legacyKind('pedal'),
+  erosion: legacyKind('erosion'),
+  vinyl: legacyKind('vinyl'),
+  resonators: legacyKind('resonators'),
+  spectrum: meterKind('spectrum'),
+  tuner: meterKind('tuner'),
+  // The modulators: their mappings are by hand (lfoOf, envFollowerOf, shaperOf), and a Shaper's
+  // points go after its first eight numbers.
+  lfo: legacyKind('lfo', { settings: (x) => S4.lfoOf(x) }),
+  envFollower: legacyKind('envFollower', { settings: (x) => S4.envFollowerOf(x) }),
+  shaper: legacyKind('shaper', {
+    settings: (x) => S4.shaperOf(x),
     floats: (x, ctx, v) => [...v.slice(0, 6), x.points.length, x.smooth, ...x.points.flatMap((p) => [p.x, p.y]), ...new Array(2 * (S4.SHAPER_POINTS - x.points.length)).fill(0)],
-  },
-  midiArp: { code: 32, name: 'Arpeggiator', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiArp(x), layout: ['on', ['style', ARP_STYLES], 'rate', 'gate', 'octaves', 'hold'] },
-  midiChord: { code: 33, name: 'Chord', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiChord(x), layout: ['on', 'shifts.0', 'shifts.1', 'shifts.2', 'shifts.3', 'shifts.4', 'shifts.5'] },
-  midiScale: {
-    code: 34, name: 'Scale', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiScale(x), layout: ['on', 'root', 'mode'],
+  }),
+  midiArp: legacyKind('midiArp', { settings: (x) => MIDI_FX_SETTINGS.midiArp(x) }),
+  midiChord: legacyKind('midiChord', { settings: (x) => MIDI_FX_SETTINGS.midiChord(x) }),
+  midiScale: legacyKind('midiScale', {
+    settings: (x) => MIDI_FX_SETTINGS.midiScale(x),
     // A Scale that follows takes the track's clip scale (clipScaleOf); the mode goes as a mask.
     floats: (x, ctx) => { const key = x.follow && ctx?.clipScale ? ctx.clipScale : x; return [x.on ? 1 : 0, key.root, scaleMask(key.mode)]; },
-  },
-  midiLength: { code: 35, name: 'Note Length', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiLength(x), layout: ['on', 'beats'] },
-  midiRandom: { code: 36, name: 'Random', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiRandom(x), layout: ['on', 'chance', 'choices', 'interval', 'direction'] },
-  midiVelocity: { code: 37, name: 'Velocity', role: 'midi', settings: (x) => MIDI_FX_SETTINGS.midiVelocity(x), layout: ['on', 'drive', 'low', 'high', 'random'] },
-  rack: {
-    code: 64, name: 'Audio Effect Rack', role: 'rack', settings: (x) => ({ on: x?.on !== false }), layout: [],
-    params: Array.from({ length: MACROS }, (_, i) => ({ field: `macro${i}`, name: `Macro ${i + 1}`, min: 0, max: 1, unit: '' })),
+  }),
+  midiLength: legacyKind('midiLength', { settings: (x) => MIDI_FX_SETTINGS.midiLength(x) }),
+  midiRandom: legacyKind('midiRandom', { settings: (x) => MIDI_FX_SETTINGS.midiRandom(x) }),
+  midiVelocity: legacyKind('midiVelocity', { settings: (x) => MIDI_FX_SETTINGS.midiVelocity(x) }),
+  rack: legacyKind('rack', {
+    params: MACRO_PARAMS,
     // The macros, then per chain volume, pan, mute, solo, then the split
     // (ripple_engine::chain::RACK_FLOATS, SPLIT_AT).
     floats: (x) => [
@@ -5795,24 +5309,24 @@ Object.assign(DEVICE_KINDS, {
       ...Array.from({ length: RACK_CHAINS }, (_, i) => { const c = x.chains[i]; return c ? [c.volume, c.pan, c.mute ? 1 : 0, c.solo ? 1 : 0] : [1, 0, 0, 0]; }).flat(),
       ...TS.splitFloats(x.split),
     ],
-  },
+  }),
   // Racks of chains (core/lite.js "Racks of chains"; ripple_engine::racks): their numbers are
   // the macros, then the chain selector (ripple_engine::chain::CHAIN_RACK_FLOATS).
-  instrumentRack: chainRackKind(65, 'Instrument Rack', 'instrumentRack'),
-  drumRack: chainRackKind(66, 'Drum Rack', 'instrumentRack'),
-  midiRack: chainRackKind(67, 'MIDI Effect Rack', 'midiRack'),
+  instrumentRack: chainRackKind('instrumentRack', 'instrumentRack'),
+  drumRack: chainRackKind('drumRack', 'instrumentRack'),
+  midiRack: chainRackKind('midiRack', 'midiRack'),
   // The built-in instruments as devices (an instrument track's instrument, or one in a rack's
   // chain). The engine plays them as the track's instrument or a chain lane's
   // (instrumentTargets), with their per-kind settings; their code is their parameters' holder
   // (instrumentKind).
-  synth: instrumentKind(96, 'Synth', (x) => ({ on: x?.on !== false, ...synthOf(x) }), INST_PARAMS.synth),
-  sampler: instrumentKind(97, 'Sampler', (x) => ({ on: x?.on !== false, ...samplerOf(x) }), INST_PARAMS.sampler),
-  wavetable: instrumentKind(98, 'Wavetable', (x) => ({ on: x?.on !== false, ...wavetableOf(x) }), INST_PARAMS.wavetable),
-  drift: instrumentKind(99, 'Drift', (x) => ({ on: x?.on !== false, ...driftOf(x) }), INST_PARAMS.drift),
-  fm: instrumentKind(100, 'FM', (x) => ({ on: x?.on !== false, ...fmOf(x) }), INST_PARAMS.fm),
+  synth: instrumentKind('synth', synthOf),
+  sampler: instrumentKind('sampler', samplerOf),
+  wavetable: instrumentKind('wavetable', wavetableOf),
+  drift: instrumentKind('drift', driftOf),
+  fm: instrumentKind('fm', fmOf),
   // The registered instruments' (Analog, Electric, Drum Synth, ...) are written by their
   // modules (core/devices/registry.js registerInstrument).
-  drumSampler: instrumentKind(101, 'Drum Sampler', (x) => ({ on: x?.on !== false, ...drumSamplerOf(x) }), INST_PARAMS.drumSampler),
+  drumSampler: instrumentKind('drumSampler', drumSamplerOf),
   plugin: { code: null, name: 'Plug-in', role: 'plugin', settings: (x) => ({ on: x?.on !== false }), layout: [] },
 });
 export const isMidiKind = (kind) => DEVICE_KINDS[kind]?.role === 'midi';
@@ -7015,4 +6529,25 @@ export function araFileName(factory, bytes) {
   for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0;
   const safe = String(factory).replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 60) || 'ara';
   return `${safe}-${h.toString(16).padStart(8, '0')}.araarchive`;
+}
+
+// ---- Track Delay (M29; added here at the end, additively) ----
+
+// A track heard later (+) or earlier (-) than the rest, milliseconds, as Live's mixer has it:
+// the field `trackDelay` (not stored at 0). Set through ripple-song's `setTrackDelay` command
+// (engine/crates/ripple-song/src/cmd/trackdelay.rs); the engine takes it in frames
+// (ripple_engine::trackdelay: later in a line of the track's own, earlier through delay
+// compensation, so at most the compensation's room early). Not automatable, as in Live.
+export const TRACK_DELAY_MAX_MS = 1000;
+export function trackDelayOf(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v !== 0 ? clamp(v, -TRACK_DELAY_MAX_MS, TRACK_DELAY_MAX_MS) : 0;
+}
+// The delay in frames at 48 kHz (what the engine is sent), and back.
+export const trackDelayFrames = (t) => Math.round(trackDelayOf(t?.trackDelay) * 48);
+export const trackDelayMs = (frames) => frames / 48;
+// As the mixer shows it: in ms (two decimals) or, with the toggle, in samples.
+export function trackDelayText(ms, samples = false) {
+  const v = trackDelayOf(ms);
+  if (samples) return `${Math.round(v * 48)} smp`;
+  return `${(Math.round(v * 100) / 100).toFixed(2)} ms`;
 }

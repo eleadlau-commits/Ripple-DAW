@@ -93,6 +93,9 @@ a group track) · `moveClip {id, at?, lane?}` · `trimClip {id, start, end}` ·
 `fadeClip {id, fadeIn, fadeOut}` · `setWarp {id, changes}` · `removeClip {id}` ·
 `addMidiClip {lane, at, len?, name?, notes?, offset?}` (no `len`: a bar) · `updateMidi {id, changes}`
 
+Track families (`src/cmd/<family>.rs`, M29): `setTrackDelay {lane, ms}` (Track Delay: the
+track's `trackDelay`, ms within ±1000, later or earlier; not stored at 0; only that field of the
+track's entry is touched; checked against lite.js setTrack in `core/tests/trackdelay-rs.test.js`).
 From `core/lite.js` (Workspace's tracks, M29: `ripple-song/src/tracks.rs`):
 
 `setTrack {lane, changes}` (the mixer and routing fields only: name, color, gain, pan, mute, solo,

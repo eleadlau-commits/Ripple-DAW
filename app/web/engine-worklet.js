@@ -120,6 +120,7 @@ class RippleEngine extends AudioWorkletProcessor {
       case 'pan': w.rl_track_pan(m.track, m.pan); break;
       case 'mute': w.rl_track_mute(m.track, m.on ? 1 : 0); break;
       case 'sendsOnly': w.rl_track_sends_only(m.track, m.on ? 1 : 0); break;
+      case 'trackDelay': w.rl_track_delay(m.track, m.frames | 0); break;
       case 'solo': w.rl_track_solo(m.track, m.on ? 1 : 0); break;
       case 'active': w.rl_track_active(m.track, m.on ? 1 : 0); break;
       case 'input': w.rl_track_input(m.track, m.channel ?? -1, m.stereo ? 1 : 0); break;

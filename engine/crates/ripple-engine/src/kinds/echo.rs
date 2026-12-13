@@ -18,6 +18,7 @@
 //!   Välimäki, Bilbao, Smith, Abel, Pakarinen & Berners, "Virtual analog effects" (in DAFX, 2nd
 //!   ed., Wiley 2011), section 12.4.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::effects::{soft_clip, svf_k, Clock, FilterKind, Svf, SvfCoefs};
 use crate::fx::{db_to_gain, fast_db, fast_gain};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
@@ -34,10 +35,62 @@ pub const CODE: u16 = 16;
 /// How many numbers its settings take.
 pub const FLOATS: usize = ECHO_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/echo.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 16,
+    key: "echo",
+    name: "Echo",
+    role: Role::Audio,
+    about: "A tape-style delay: two times (on the beat or free), stereo, ping-pong or mid/side, with filters, wow, flutter and hiss in the loop. A reverb sits inside or after the echoes, ducking clears space while you play, and feedback past 100% saturates instead of running away.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::flag("sync", "Sync", true),
+        Field::linear("beatsL", "Beats l", 0.015625, 8.0, 0.75, ""),
+        Field::linear("beatsR", "Beats r", 0.015625, 8.0, 0.75, ""),
+        Field::linear("timeL", "Time l", 1.0, 5000.0, 375.0, ""),
+        Field::linear("timeR", "Time r", 1.0, 5000.0, 375.0, ""),
+        Field::flag("link", "Link", true),
+        Field::linear("feedback", "Feedback", 0.0, 1.1, 0.45, "")
+            .param("Echo feedback"),
+        Field::linear("input", "Input", -24.0, 24.0, 0.0, ""),
+        Field::choice("mode", "Mode", &["stereo", "pingPong", "midSide"], 0),
+        Field::log("highPass", "High pass", 20.0, 4000.0, 80.0, "Hz")
+            .param("Echo high pass"),
+        Field::log("lowPass", "Low pass", 200.0, 20000.0, 8000.0, "Hz")
+            .param("Echo low pass"),
+        Field::linear("resonance", "Resonance", 0.0, 1.0, 0.1, ""),
+        Field::linear("wow", "Wow", 0.0, 1.0, 0.15, "")
+            .param("Echo wow"),
+        Field::linear("flutter", "Flutter", 0.0, 1.0, 0.1, ""),
+        Field::linear("rate", "Rate", 0.05, 10.0, 0.6, ""),
+        Field::linear("noise", "Noise", 0.0, 1.0, 0.0, ""),
+        Field::linear("reverb", "Reverb", 0.0, 1.0, 0.0, "")
+            .param("Echo reverb"),
+        Field::linear("decay", "Decay", 0.0, 1.0, 0.5, ""),
+        Field::flag("reverbLoop", "Reverb loop", false),
+        Field::linear("duck", "Duck", 0.0, 1.0, 0.0, ""),
+        Field::linear("duckRelease", "Duck release", 10.0, 3000.0, 250.0, ""),
+        Field::linear("width", "Width", 0.0, 2.0, 1.0, ""),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.35, "")
+            .param("Echo dry/wet"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, ""),
+    ],
+    param_order: &["feedback", "lowPass", "highPass", "wow", "reverb", "mix"],
+    presets: &[
+        ("Tape Slap", &[("sync", Value::Flag(false)), ("timeL", Value::Num(110.0)), ("feedback", Value::Num(0.15)), ("wow", Value::Num(0.3)), ("flutter", Value::Num(0.25)), ("noise", Value::Num(0.1)), ("lowPass", Value::Num(5000.0)), ("mix", Value::Num(0.3))]),
+        ("Dub Delay", &[("beatsL", Value::Num(0.75)), ("feedback", Value::Num(0.8)), ("highPass", Value::Num(300.0)), ("lowPass", Value::Num(2500.0)), ("resonance", Value::Num(0.35)), ("reverb", Value::Num(0.3)), ("reverbLoop", Value::Flag(true)), ("mix", Value::Num(0.4))]),
+        ("Ping-Pong Eighths", &[("beatsL", Value::Num(0.5)), ("mode", Value::Name("pingPong")), ("feedback", Value::Num(0.5)), ("wow", Value::Num(0.05)), ("flutter", Value::Num(0.02)), ("mix", Value::Num(0.3))]),
+        ("Ducked Vocal Echo", &[("beatsL", Value::Num(0.75)), ("beatsR", Value::Num(1.0)), ("link", Value::Flag(false)), ("feedback", Value::Num(0.4)), ("duck", Value::Num(0.8)), ("mix", Value::Num(0.35))]),
+    ],
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "echo", FLOATS, Role::Audio, |m| {
     echo_unit_at(m.sample_rate)
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
