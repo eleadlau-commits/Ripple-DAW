@@ -23,7 +23,9 @@ fn main() {
     let mut stale = Vec::new();
     for (file, text) in &made {
         let path = dir.join(file);
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        // CRLF from a Windows checkout is the same module.
+        let on_disk = std::fs::read_to_string(&path).map(|t| t.replace("\r\n", "\n"));
+        if on_disk.ok().as_deref() != Some(text.as_str()) {
             stale.push(file.clone());
             if !check {
                 std::fs::write(&path, text).expect("a generated module");

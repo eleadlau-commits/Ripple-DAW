@@ -17,7 +17,10 @@ fn generated_modules_are_up_to_date() {
         .join("../../..")
         .join(FOLDER);
     for (file, text) in modules() {
-        let on_disk = std::fs::read_to_string(dir.join(&file)).unwrap_or_default();
+        // A checkout that writes CRLF (git on Windows) has the same module.
+        let on_disk = std::fs::read_to_string(dir.join(&file))
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
         assert!(
             on_disk == text,
             "{FOLDER}/{file} is out of date: run `cargo run -p ripple-engine --example manifests`"
