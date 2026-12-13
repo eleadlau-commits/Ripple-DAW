@@ -625,3 +625,26 @@ pub unsafe extern "C" fn song_groove(ptr: *mut u8, len: usize) -> u32 {
         }
     }
 }
+
+/// The device questions a view asks without a song (ripple_song::devices::query, JSON at ptr:
+/// a modulator's targets). 1 with the answer (JSON) in the out buffer, or 0 with why.
+///
+/// # Safety
+/// See `take_text`.
+#[no_mangle]
+pub unsafe extern "C" fn song_device_query(ptr: *mut u8, len: usize) -> u32 {
+    let text = take_text(ptr, len);
+    let r = json::parse(&text)
+        .map_err(|e| ripple_song::Error(format!("not JSON: {e}")))
+        .and_then(|q| ripple_song::devices::query(&q));
+    match r {
+        Ok(v) => {
+            answer(&v.to_json());
+            1
+        }
+        Err(e) => {
+            answer(&e.to_string());
+            0
+        }
+    }
+}

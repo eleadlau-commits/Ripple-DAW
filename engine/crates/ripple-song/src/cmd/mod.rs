@@ -2,7 +2,9 @@
 //! registered by a line in [`crate::command::exec`].
 
 pub mod clips;
+pub mod freeze;
 pub mod groove;
 pub mod rec;
+pub mod returns;
 pub mod time;
 pub mod trackdelay;

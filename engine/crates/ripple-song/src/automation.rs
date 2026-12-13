@@ -7,9 +7,8 @@
 //!
 //! Only the track's `automation` is written, in place: where lite.js setTrack rebuilds the
 //! whole track from its normal form, a track saved in that form (every track the page has
-//! written) comes out the same, and fields no app here knows are kept. Returns and the master
-//! (whose settings lite.js rebuilds whole on every edit) are not ported yet: the command
-//! refuses their lanes.
+//! written) comes out the same, and fields no app here knows are kept. A return's and the
+//! master's (M30) are written by cmd/returns.rs as lite.js setReturn and setMaster write them.
 
 use crate::autoparams::{AUTOMATABLE, KIND_PARAMS, TRACK_KEYS_AFTER_AUTOMATION};
 use crate::js::{clamp, max, round, to_number};
@@ -37,7 +36,7 @@ fn plug_key(key: &str) -> bool {
 }
 
 /// lite.js devOfKey: `dev:<device id>:<field>` → (id, field).
-fn dev_key(key: &str) -> Option<(&str, &str)> {
+pub(crate) fn dev_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix("dev:")?;
     let (id, field) = rest.split_once(':')?;
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -129,7 +128,7 @@ pub fn automation_of(saved: Option<&Value>) -> Obj {
 }
 
 /// lite.js migrateAutomation: older keys (eqLow...) as keys of the first device of their kind.
-fn migrate(auto: Obj, devices: &[Value]) -> Obj {
+pub(crate) fn migrate(auto: Obj, devices: &[Value]) -> Obj {
     let mut out = Obj::new();
     for (k, v) in auto.iter() {
         let a = AUTOMATABLE.iter().find(|a| a.0 == k && !a.3.is_empty());
@@ -161,12 +160,13 @@ pub fn set_automation(
     let Value::Num(lane) = *lane else {
         return Ok(Value::Null);
     };
-    if lane >= MAX_TRACKS {
-        return err("setAutomation: return tracks and the master are edited in the page for now");
-    }
     let Some(key) = key.as_str() else {
         return Ok(Value::Null);
     };
+    if lane >= MAX_TRACKS {
+        // A return's or the master's (M30): written as setReturn and setMaster write them.
+        return crate::cmd::returns::set_owner_automation(tx, lane, key, points, now);
+    }
     if lane.fract() != 0.0 || lane < 0.0 || lane as usize >= track_count(tx.song()) {
         return Ok(Value::Null);
     }

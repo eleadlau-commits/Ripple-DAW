@@ -113,9 +113,11 @@ fn main() {
     });
     tracks();
     devices();
+    instruments();
     clip_edits();
     time_family();
     groove_rows();
+    returns_family();
     rec_rows();
 }
 
@@ -578,6 +580,172 @@ fn groove_rows() {
     time("commit it", 1, || {
         s.apply(&parse(&format!(r#"{{"cmd":"commitGroove","id":"{id}"}}"#)).unwrap())
             .unwrap();
+    });
+}
+
+// A track's own instrument (src/devices/inst.rs, M30 songinst), with the small registry: 64
+// instrument tracks inserted (Insert MIDI track), their instruments switched, pads loaded,
+// presets and modulator maps, each its own step.
+fn instruments() {
+    ripple_song::devices::set_registry(std::rc::Rc::new(
+        ripple_song::devices::simple::Simple::default(),
+    ));
+    let mut d = Song::new_song("Bench", NOW, 1);
+    let cmds = |f: &dyn Fn(usize) -> String, n: usize| -> Vec<_> {
+        (0..n).map(|i| parse(&f(i)).unwrap()).collect()
+    };
+    let run = |d: &mut Song, label: &str, list: &[ripple_song::Value]| {
+        time(label, list.len(), || {
+            for c in list {
+                d.apply(c).unwrap();
+            }
+        });
+    };
+    let inserts = cmds(
+        &|i| format!(r#"{{"cmd":"insertTrack","lane":{i},"midi":true}}"#),
+        64,
+    );
+    run(
+        &mut d,
+        "Insert MIDI track 64 times (the synth with it), a step each",
+        &inserts,
+    );
+    const KINDS: [&str; 4] = ["drums", "instrumentRack", "synth", "drumRack"];
+    let switch = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"setInstrument","lane":{},"kind":"{}"}}"#,
+                i % 64,
+                KINDS[(i / 64) % 4]
+            )
+        },
+        256,
+    );
+    run(
+        &mut d,
+        "switch 256 tracks' instruments (synth, racks, pads)",
+        &switch,
+    );
+    let drums = cmds(
+        &|i| format!(r#"{{"cmd":"setInstrument","lane":{i},"kind":"drums"}}"#),
+        64,
+    );
+    for c in &drums {
+        d.apply(c).unwrap();
+    }
+    let pads = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"setPad","lane":{},"pad":{},"changes":{{"media":"m-{i}","name":"P{i}"}}}}"#,
+                i % 64,
+                (i / 64) % 16
+            )
+        },
+        1_024,
+    );
+    run(&mut d, "load 1,024 pads (Drum Racks' chains follow)", &pads);
+    let presets = cmds(
+        &|i| {
+            format!(
+                r#"{{"cmd":"applyPreset","lane":{},"preset":{{"kind":"synth","settings":{{"cutoff":{}}}}}}}"#,
+                i % 64,
+                200 + i
+            )
+        },
+        256,
+    );
+    run(&mut d, "load 256 instrument presets", &presets);
+    let lfos = cmds(
+        &|i| format!(r#"{{"cmd":"insertDevice","lane":{i},"kind":"lfo"}}"#),
+        64,
+    );
+    for c in &lfos {
+        d.apply(c).unwrap();
+    }
+    let maps = cmds(
+        &|i| format!(r#"{{"cmd":"addModMap","lane":{},"id":"lfo"}}"#, i % 64),
+        512,
+    );
+    run(&mut d, "map modulators 512 times", &maps);
+}
+
+/// Returns, the master, freeze and flatten (M30, cmd/returns.rs and cmd/freeze.rs) in a
+/// 500-track song whose tracks all send to the returns: mixer edits, envelopes, a return added
+/// and taken away (every track's sends renumbered), a track frozen, unfrozen and flattened.
+fn returns_family() {
+    ripple_song::devices::set_registry(std::rc::Rc::new(
+        ripple_song::devices::simple::Simple::default(),
+    ));
+    let mut s = Song::new_song("Returns", NOW, 1);
+    for l in 0..500 {
+        s.apply_json(&format!(
+            r#"{{"cmd":"setTrack","lane":{l},"changes":{{"sends":[0.2,0.3,0.4]}}}}"#
+        ))
+        .unwrap();
+    }
+    s.apply_json(r#"{"cmd":"addReturn","kind":"delay"}"#)
+        .unwrap();
+    let run = |s: &mut Song, name: &str, n: usize, f: &dyn Fn(usize) -> String| {
+        let cmds: Vec<_> = (0..n).map(|i| parse(&f(i)).unwrap()).collect();
+        time(name, n, || {
+            for c in &cmds {
+                s.apply(c).unwrap();
+            }
+        });
+    };
+    run(&mut s, "500 tracks: 1,000 return fader edits", 1000, &|i| {
+        format!(
+            r#"{{"cmd":"setReturn","index":{},"changes":{{"gain":{}}}}}"#,
+            i % 3,
+            0.5 + (i % 10) as f64 / 20.0
+        )
+    });
+    run(&mut s, "500 tracks: 1,000 master fader edits", 1000, &|i| {
+        format!(
+            r#"{{"cmd":"setMaster","changes":{{"gain":{}}}}}"#,
+            0.5 + (i % 10) as f64 / 20.0
+        )
+    });
+    run(&mut s, "500 tracks: 1,000 return envelopes", 1000, &|i| {
+        format!(
+            r#"{{"cmd":"setAutomation","lane":{},"key":"gain","points":[[0,1],[{},0.5]]}}"#,
+            4096 + i % 3,
+            1 + i % 9
+        )
+    });
+    run(
+        &mut s,
+        "500 tracks: add and remove a return x20",
+        40,
+        &|i| {
+            if i % 2 == 0 {
+                r#"{"cmd":"addReturn"}"#.into()
+            } else {
+                r#"{"cmd":"removeReturn","index":0}"#.into()
+            }
+        },
+    );
+    run(&mut s, "500 tracks: freeze and unfreeze x100", 200, &|i| {
+        if i % 2 == 0 {
+            format!(
+                r#"{{"cmd":"setFrozen","lane":{},"frozen":{{"media":"m-f","at":0,"len":8}}}}"#,
+                i % 500
+            )
+        } else {
+            format!(
+                r#"{{"cmd":"setFrozen","lane":{},"frozen":null}}"#,
+                (i - 1) % 500
+            )
+        }
+    });
+    for l in 0..100 {
+        s.apply_json(&format!(
+            r#"{{"cmd":"setFrozen","lane":{l},"frozen":{{"media":"m-f","at":0,"len":8}}}}"#
+        ))
+        .unwrap();
+    }
+    run(&mut s, "500 tracks: flatten 100 tracks", 100, &|l| {
+        format!(r#"{{"cmd":"flattenTrack","lane":{l}}}"#)
     });
 }
 

@@ -672,7 +672,7 @@ async function newMidiClip(lane = ui.lane, t = engine.position() / RATE) {
   const at = snap(t, tempo, view.pps, ui.gridPx);
   const len = L.barLength(L.tempoMap(tempo), Math.max(0, at));
   const made = await change('New MIDI clip', (w, r) => {
-    if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
+    if (!L.tracksOf(w, r)[lane]?.instrument) song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
     return L.addMidiClip(w, r, { lane, at: Math.max(0, at), len });
   });
   if (made) { selectOnly(made.id); openRoll(made.id); }
@@ -797,7 +797,7 @@ async function toggleActive(lane = ui.lane) {
 async function toggleInstrument(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
-  await change(t.instrument ? 'Audio track' : 'Instrument track', (w, r) => L.setTrack(w, r, lane, { instrument: t.instrument ? null : L.synthOf(null) }));
+  await song.command(t.instrument ? 'Audio track' : 'Instrument track', { cmd: 'setTrackInstrument', lane, changes: { instrument: t.instrument ? null : L.synthOf(null) } });
 }
 
 // ---- Layout ----
@@ -1137,8 +1137,7 @@ function selectReturn(i) {
   if (document.body.classList.contains('no-devices')) toggleDevices();
 }
 async function addReturn(kind = 'reverb') {
-  let made = null;
-  await change('Add return track', (w, r) => { made = L.addReturn(w, r, kind); });
+  const made = await song.addReturn(kind);
   if (made == null) { toast(`${L.MAX_RETURNS} return tracks is the most`); return; }
   selectReturn(made);
   toast(`Return ${L.RETURN_KEYS[made]} added: turn up its send on a track`);
@@ -1151,7 +1150,7 @@ $('master').title = 'The master chain: EQ, glue compressor, limiter and loudness
 
 knob($('master-vol'), {
   get: () => L.toDb(L.masterOf(song.room).gain), set: (db) => engine.master(L.fromDb(db)),
-  commit: (db) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: L.fromDb(db) })),
+  commit: (db) => song.setMaster('Master volume', { gain: L.fromDb(db) }),
   min: -70, max: 12, step: 0.25, reset: 0, show: dbText,
 });
 
@@ -2491,7 +2490,7 @@ add({ id: 'configure-mixer', name: 'Configure Mixer: show or hide the mixer\'s s
 add({ id: 'mixer-sends-sliders', name: 'Show the mixer\'s sends as sliders or as dials', run: () => setMixView(withSliders(mixView())) });
 add({ id: 'add-return', name: 'Insert a return track (reverb)', keys: ['Ctrl+Alt+T'], when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('reverb') });
 add({ id: 'add-return-delay', name: 'Insert a return track (delay)', when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('delay') });
-add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, i)); } });
+add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; song.removeReturn(i); } });
 add({ id: 'automation', name: 'Automation mode: draw volume, pan, sends and device settings (right-click a device knob to automate it)', keys: ['Shift+A'], run: toggleAutomation });
 // The lane the automation commands act on: the master or the return shown, else the selected
 // track.
@@ -2629,8 +2628,8 @@ add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', ke
 add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
 add({ id: 'take-up', name: 'Comp: the take above plays the selected range', keys: ['ArrowUp'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(-1) });
 add({ id: 'take-down', name: 'Comp: the take below plays the selected range', keys: ['ArrowDown'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(1) });
-add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => change('Sampler', (w, r) => L.setInstrument(w, r, ui.lane, 'sampler')) });
-add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => change('Drum Rack', (w, r) => L.setInstrument(w, r, ui.lane, 'drums')) });
+add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => song.command('Sampler', { cmd: 'setInstrument', lane: ui.lane, kind: 'sampler' }) });
+add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => song.command('Drum Rack', { cmd: 'setInstrument', lane: ui.lane, kind: 'drums' }) });
 add({ id: 'mpe-input', name: 'MPE input on or off (MIDI keyboards play each note\'s own bend, slide and pressure)', run: () => {
   const on = !midi.state.mpe;
   try { localStorage.setItem('ripple-lite:mpe', on ? '1' : '0'); } catch { /* private mode */ }
