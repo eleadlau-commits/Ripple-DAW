@@ -14,6 +14,7 @@
 // When every kind has a manifest (C2a), the native app answers both from the manifests alone.
 import * as L from './lite.js';
 import * as TS from './tension.js';
+import * as S4 from './sound4.js';
 
 const roleOf = (k) => L.DEVICE_KINDS[k].role;
 
@@ -24,9 +25,10 @@ export function deviceSchema() {
       role: roleOf(key),
       keyed: L.KEYED_KINDS.includes(key),
       params: L.kindParams(key).map((p) => [p.field, p.min, p.max, !!p.log]),
+      ...(S4.isModulator(key) ? { modulator: true } : {}),
     };
   }
-  const instruments = L.INSTRUMENT_KINDS.map((k) => ({ key: k, field: L.INSTRUMENTS[k].field, deep: L.INSTRUMENTS[k].deep || [], rack: !!L.INSTRUMENTS[k].rack }));
+  const instruments = L.INSTRUMENT_KINDS.map((k) => ({ key: k, field: L.INSTRUMENTS[k].field, deep: L.INSTRUMENTS[k].deep || [], rack: !!L.INSTRUMENTS[k].rack, media: !!L.INSTRUMENTS[k].media }));
   const instFields = instruments.map((i) => i.field).filter((f) => f !== 'instrument');
   const midiFx = L.MIDI_FX.map((d) => d.key);
   return {

@@ -82,7 +82,7 @@ pub fn default_settings(reg: &Reg, kind: &str, wet: bool) -> Result<Value, Error
 fn default_pad(reg: &Reg) -> Result<Value, Error> {
     cached("pad".into(), || reg.pad(None).map(Value::Obj))
 }
-fn default_instrument(reg: &Reg, kind: &str) -> Result<Value, Error> {
+pub(super) fn default_instrument(reg: &Reg, kind: &str) -> Result<Value, Error> {
     if kind == "drums" {
         return cached("drums".into(), || {
             let p = default_pad(reg)?;
@@ -272,7 +272,7 @@ fn drums_from_rack(reg: &Reg, rack: &Value) -> Result<Value, Error> {
 }
 
 /// lite.js instrumentFields.
-fn instrument_fields(reg: &Reg, d: Option<&Value>) -> Result<Vec<(String, Value)>, Error> {
+pub(super) fn instrument_fields(reg: &Reg, d: Option<&Value>) -> Result<Vec<(String, Value)>, Error> {
     let Some(d) = d else { return Ok(Vec::new()) };
     match kind_of(d) {
         "drumRack" => Ok(vec![
@@ -302,60 +302,7 @@ fn drum_rack_from_pads(
     pads: &[Value],
     used: &mut HashSet<String>,
 ) -> Result<Value, Error> {
-    let mut fresh = |kind: &str| {
-        let id = fresh_id(used, kind);
-        used.insert(id.clone());
-        id
-    };
-    let mut chains = Vec::new();
-    for (i, p) in pads.iter().enumerate() {
-        if !truthy(p.get("media")) {
-            continue;
-        }
-        let note = FIRST_PAD + i as f64;
-        let mut sampler = Obj::new();
-        sampler.insert("id", fresh("drumSampler"));
-        sampler.insert("kind", "drumSampler");
-        sampler.insert("on", true);
-        let pad = reg.pad(Some(p))?;
-        for (k, v) in pad.iter() {
-            if k != "choke" {
-                sampler.insert(k.clone(), v.clone());
-            }
-        }
-        let mut c = Obj::new();
-        c.insert("id", fresh("pad"));
-        let named = matches!(p.get("name"), Some(Value::Str(n)) if !n.is_empty());
-        c.insert(
-            "name",
-            if named {
-                p.get("name").cloned().unwrap_or_default()
-            } else {
-                s(&note_name(note))
-            },
-        );
-        c.insert("note", note);
-        c.insert("volume", 1.0);
-        c.insert("pan", 0.0);
-        c.insert("mute", false);
-        c.insert("solo", false);
-        c.insert("sends", Value::Arr(vec![Value::Num(0.0); DRUM_RETURNS]));
-        c.insert("devices", Value::Arr(vec![Value::Obj(sampler)]));
-        c.insert("choke", p.get("choke").cloned().unwrap_or_default());
-        chains.push(Value::Obj(c));
-    }
-    chains.truncate(DRUM_CHAINS);
-    let mut o = Obj::new();
-    o.insert("id", fresh("drumRack"));
-    o.insert("kind", "drumRack");
-    o.insert("on", true);
-    o.insert("name", "Drum Rack");
-    o.insert("macros", Value::Arr(Vec::new()));
-    o.insert("returns", Value::Arr(Vec::new()));
-    o.insert("selector", 0.0);
-    o.insert("variations", Value::Arr(Vec::new()));
-    o.insert("chains", Value::Arr(chains));
-    Ok(Value::Obj(o))
+    super::inst::drum_rack(reg, pads, None, used)
 }
 
 /// lite.js instrumentFix's first half: an instrument track's devices with its instrument in
@@ -635,7 +582,7 @@ fn read_track(tx: &Tx, reg: &Reg, lane: usize) -> Result<Option<Owner>, Error> {
 
 /// tracksOf's devices for one track.
 /// A saved track's devices as normTrack reads them (before tracksOf's routes and uids).
-fn saved_devices(reg: &Reg, saved: &Obj) -> Result<(Vec<Value>, Obj), Error> {
+pub(super) fn saved_devices(reg: &Reg, saved: &Obj) -> Result<(Vec<Value>, Obj), Error> {
     let midi = truthy(saved.get("instrument")) && !truthy(saved.get("group"));
     let plugins = plugins_of(saved.get("plugins"));
     let mut devices = match saved.get("devices") {
@@ -729,9 +676,32 @@ fn write_track(
     e: Edit,
     now: f64,
 ) -> Result<(), Error> {
+    write_track_as(tx, reg, lane, None, e, o.devices.clone(), now)
+}
+
+/// A track's saved entry (nothing saved: an empty one).
+pub(super) fn saved_track(tx: &Tx, lane: usize) -> Obj {
+    stored_tracks(tx)
+        .into_iter()
+        .find(|x| x.1 == lane as f64)
+        .map(|x| x.2)
+        .unwrap_or_default()
+}
+
+/// setTrack: the track written from `saved` (its saved entry when None; the instrument
+/// commands' merged one) and the edit, with `trusted` the devices the edit's were made from.
+pub(super) fn write_track_as(
+    tx: &mut Tx,
+    reg: &Reg,
+    lane: usize,
+    saved: Option<Obj>,
+    e: Edit,
+    trusted: Vec<Value>,
+    now: f64,
+) -> Result<(), Error> {
     let stored = stored_tracks(tx);
     let at = stored.iter().find(|x| x.1 == lane as f64);
-    let saved = at.map(|x| x.2.clone()).unwrap_or_default();
+    let saved = saved.unwrap_or_else(|| at.map(|x| x.2.clone()).unwrap_or_default());
     let sch = reg.s();
     let plugins = match &e.plugins {
         Some(p) => plugins_of(Some(&Value::Arr(p.clone()))),
@@ -740,7 +710,7 @@ fn write_track(
     let midi = truthy(saved.get("instrument")) && !truthy(saved.get("group"));
     // setTrack without new devices keeps the saved ones (normCached's: no uids filled in).
     let (list, trusted) = match e.devices.clone() {
-        Some(d) => (d, o.devices.clone()),
+        Some(d) => (d, trusted),
         None => {
             let d = saved_devices(reg, &saved)?.0;
             (d.clone(), d)
@@ -807,8 +777,8 @@ fn write_track(
             if *v != base(k)? {
                 next.insert(k.clone(), v.clone());
             }
-        } else if let Some(v) = saved.get(k) {
-            next.insert(k.clone(), v.clone());
+        } else if let Some(v) = crate::tracks::stored_field(k, &saved, lane) {
+            next.insert(k.clone(), v);
         }
     }
     // Fields a track doesn't know (a newer app's) are kept.

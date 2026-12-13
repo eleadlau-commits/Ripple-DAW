@@ -49,7 +49,7 @@ const COMMANDS: [&str; 33] = [
 
 /// Whether `name` is one of the device commands.
 pub fn is_command(name: &str) -> bool {
-    COMMANDS.contains(&name)
+    COMMANDS.contains(&name) || super::inst::is_command(name)
 }
 
 fn str_arg<'a>(c: &'a Obj, k: &str) -> &'a str {
@@ -194,16 +194,16 @@ fn copy_device(d: &Value, list: &[Value]) -> Value {
     .unwrap_or_default()
 }
 
-struct Ctx<'a> {
-    reg: &'a Reg,
-    now: f64,
+pub(super) struct Ctx<'a> {
+    pub(super) reg: &'a Reg,
+    pub(super) now: f64,
 }
 
 impl Ctx<'_> {
     fn write(&self, tx: &mut Tx, o: &Owner, e: Edit) -> Result<(), Error> {
         owner::write(tx, self.reg, o, e, self.now)
     }
-    fn devices(&self, tx: &mut Tx, o: &Owner, devices: Vec<Value>) -> Result<(), Error> {
+    pub(super) fn devices(&self, tx: &mut Tx, o: &Owner, devices: Vec<Value>) -> Result<(), Error> {
         self.write(
             tx,
             o,
@@ -214,7 +214,7 @@ impl Ctx<'_> {
         )
     }
     /// setDevice; Null when there is no such device.
-    fn set_device(&self, tx: &mut Tx, o: &Owner, id: &str, changes: &Obj) -> Result<Value, Error> {
+    pub(super) fn set_device(&self, tx: &mut Tx, o: &Owner, id: &str, changes: &Obj) -> Result<Value, Error> {
         match set_device_list(&o.devices, id, changes) {
             Some(l) => {
                 self.devices(tx, o, l)?;
@@ -229,7 +229,7 @@ impl Ctx<'_> {
 
     /// lite.js insertDevice.
     #[allow(clippy::too_many_arguments)]
-    fn insert(
+    pub(super) fn insert(
         &self,
         tx: &mut Tx,
         o: &Owner,
@@ -1231,7 +1231,7 @@ impl Ctx<'_> {
     }
 
     /// lite.js setPlugin.
-    fn set_plugin(
+    pub(super) fn set_plugin(
         &self,
         tx: &mut Tx,
         o: &Owner,
@@ -1363,6 +1363,9 @@ fn keep_maps(m: &Value, gone: &HashSet<String>) -> Value {
 pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> {
     let reg = Reg::get()?;
     let cx = Ctx { reg: &reg, now };
+    if super::inst::is_command(name) {
+        return super::inst::exec(&cx, tx, name, c);
+    }
     let lane = num_arg(c, "lane").unwrap_or(f64::NAN);
     let Some(o) = owner::read(tx, &reg, lane)? else {
         return Ok(Value::Null);
