@@ -262,6 +262,16 @@ fn ahead_check(workers: usize, depth: usize) {
         if let Some(c) = cmd {
             ctl.send(c).unwrap();
         }
+        // The tracks renumbered while they are ahead (M25 referee): a track inserted at 2,
+        // then moved back; the command waits for a callback with nothing ahead.
+        if round % 60 == 30 {
+            let to: Vec<u32> = if round % 120 == 30 {
+                vec![0, 1, 3, 4, 5, 6, 7, 2]
+            } else {
+                vec![0, 1, 7, 2, 3, 4, 5, 6]
+            };
+            assert!(ctl.relane(&to).unwrap());
+        }
         // Now and then a shorter callback than predicted; now and then a plug-in rendered
         // ahead misses a block, and the depth grows (M25).
         let n = if round % 97 == 50 { block / 2 } else { block };
@@ -2113,6 +2123,17 @@ fn check(workers: usize) {
                 })
                 .unwrap();
             }
+        }
+        // The tracks renumbered (M25 referee): routes, inputs, racks and plug-ins move with
+        // them; now and then a renumbering that isn't one (refused on this side).
+        if round % 17 == 9 {
+            let to: Vec<u32> = match (round / 17) % 3 {
+                0 => vec![1, 2, 3, 4, 5, 6, 7, 0],
+                1 => vec![7, 0, 1, 2, 3, 4, 5, 6],
+                _ => vec![2, 0, 1],
+            };
+            assert!(ctl.relane(&to).unwrap());
+            assert!(!ctl.relane(&[0, 0]).unwrap());
         }
         // Odd block sizes, including one larger than max_block.
         let n = [128, 64, 512, 1, 333][round as usize % 5];

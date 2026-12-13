@@ -152,6 +152,9 @@ export class NativeLink extends EngineLink {
     window.ipc.postMessage(JSON.stringify(m));
   }
   ready() { return true; }
+  // The desktop engine's side keeps plug-ins, ARA documents and devices by lane of its own: a
+  // renumbering resyncs every renumbered track there (as before M25's referee).
+  canRelane() { return false; }
   // Which lane's devices the status's CPU row is for (engine.js cpuWatch).
   cpuWatch(lane) {
     lane = lane ?? null;

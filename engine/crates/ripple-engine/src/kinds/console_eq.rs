@@ -288,11 +288,19 @@ impl ConsoleEq {
                 *r *= g;
             }
         } else {
-            let st = self.stage;
+            // The curve first, sample by sample with nothing carried over (so it runs in SIMD
+            // lanes), then the DC blocker, which carries its last values (M25 referee: one loop
+            // of both kept the curve from vectorising, 22% of the device).
+            let [g0, b0, bt, scale] = self.stage;
+            for side in [&mut *left, &mut *right] {
+                for v in side.iter_mut() {
+                    *v = (crate::devices::fast_tanh(g0 * *v + b0) - bt) * scale;
+                }
+            }
             let [[lx, ly], [rx, ry]] = &mut self.dc;
             for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
                 let g = ramp(i);
-                let (a, b) = (console_drive(*l, drive, &st), console_drive(*r, drive, &st));
+                let (a, b) = (*l, *r);
                 let (oa, ob) = (a - *lx + DC_POLE * *ly, b - *rx + DC_POLE * *ry);
                 (*lx, *ly, *rx, *ry) = (a, oa, b, ob);
                 *l = oa * g;

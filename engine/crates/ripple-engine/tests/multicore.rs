@@ -1334,3 +1334,491 @@ fn the_depth_grows_while_the_workers_fall_behind() {
     assert!(s.depth > 2, "{s:?}");
     assert!(s.depth as usize <= 2 + ripple_engine::ahead::ADAPT_EXTRA);
 }
+
+/// M25 referee: the depth that adapts never delays what is played live. With the depth grown
+/// to its most (two blocks asked, [`ripple_engine::ahead::ADAPT_EXTRA`] more), a live note on
+/// an armed, monitoring track is heard in the block it arrives before (such a track is never
+/// rendered ahead), and a fader on a track ahead in the block after next, as at any depth (the
+/// one rendered before it plays; the touched track then runs live).
+#[test]
+fn a_grown_depth_never_delays_a_live_note() {
+    let (mut e, mut ctl) = lone_track(true);
+    // Track 5: no clip, a synth, armed and monitoring, heard; the rest down.
+    ctl.send(Command::RemoveClip { track: 5, id: 1 }).unwrap();
+    ctl.send(Command::SetInstrument {
+        track: 5,
+        synth: Some(SynthSettings::default()),
+    })
+    .unwrap();
+    ctl.send(Command::SetTrackGain {
+        track: 5,
+        gain: 1.0,
+    })
+    .unwrap();
+    ctl.send(Command::SetTrackMonitor {
+        track: 5,
+        monitor: Monitor::In,
+    })
+    .unwrap();
+    ctl.send(Command::SetTrackArm {
+        track: 5,
+        arm: true,
+    })
+    .unwrap();
+    let mut live = ctl.live_input().unwrap();
+    e.set_anticipative_depth(2);
+    let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+    // Callbacks back to back: the workers fall behind, the depth grows to its most.
+    for _ in 0..(ripple_engine::ahead::HOLD as usize / 128 + 200) {
+        e.process(&mut l, &mut r);
+    }
+    let s = e.ahead_stats();
+    let most = 2 + ripple_engine::ahead::ADAPT_EXTRA as u64;
+    assert_eq!(s.depth, most, "the depth grew to its most: {s:?}");
+    assert!(s.tracks > 0, "the other tracks are ahead: {s:?}");
+    assert!(l.iter().all(|&x| x == 0.0), "nothing heard yet");
+    // A note played now is heard in the very next block.
+    for round in 0..5 {
+        let at = e.clock();
+        assert!(live.send(ripple_engine::LiveNote {
+            track: 5,
+            pitch: 60,
+            velocity: 0.8,
+            at,
+            kind: ripple_engine::EventKind::Note,
+            channel: 0,
+        }));
+        e.process(&mut l, &mut r);
+        assert!(
+            l.iter().any(|&x| x != 0.0),
+            "round {round}: the note is heard in the next block"
+        );
+        assert_eq!(e.ahead_stats().depth, most, "still grown");
+        live.send(ripple_engine::LiveNote {
+            track: 5,
+            pitch: 60,
+            velocity: 0.0,
+            at: e.clock(),
+            kind: ripple_engine::EventKind::Note,
+            channel: 0,
+        });
+        // Its release dies away.
+        for _ in 0..200 {
+            e.process(&mut l, &mut r);
+        }
+    }
+    // A fader on a track ahead: the block already rendered plays, the next has it.
+    ctl.send(Command::SetTrackGain {
+        track: 5,
+        gain: 0.0,
+    })
+    .unwrap();
+    for _ in 0..4 {
+        e.process(&mut l, &mut r);
+    }
+    ctl.send(Command::SetTrackGain {
+        track: 0,
+        gain: 1.0,
+    })
+    .unwrap();
+    let mut blocks = 0;
+    loop {
+        e.process(&mut l, &mut r);
+        blocks += 1;
+        if l.iter().any(|&x| x != 0.0) || blocks > 16 {
+            break;
+        }
+    }
+    assert_eq!(blocks, 2, "heard after {blocks} blocks, {most} deep");
+}
+
+/// M25 referee: a command with every lane it names renumbered by `to` (old lane → new; rack
+/// chains' lanes with their tracks; returns, the master and lanes past `to` stay), as the page
+/// would send the renumbered song from the start. Panics on a command the songs here don't use.
+fn renumber(c: Command, to: &[u32]) -> Command {
+    use ripple_engine::racks::chain_of;
+    let m = |l: usize| -> usize {
+        if let Some(&t) = to.get(l) {
+            return t as usize;
+        }
+        match chain_of(l) {
+            Some((t, k)) if t < to.len() => chain_lane(to[t] as usize, k),
+            _ => l,
+        }
+    };
+    use Command as C;
+    match c {
+        C::AddClip { track, clip } => C::AddClip {
+            track: m(track),
+            clip,
+        },
+        C::AddMidiClip { track, clip } => C::AddMidiClip {
+            track: m(track),
+            clip,
+        },
+        C::SetInstrumentKind { track, kind } => C::SetInstrumentKind {
+            track: m(track),
+            kind,
+        },
+        C::SetInstrument { track, synth } => C::SetInstrument {
+            track: m(track),
+            synth,
+        },
+        C::SetTrackOutput { track, output } => C::SetTrackOutput {
+            track: m(track),
+            output: output.map(m),
+        },
+        C::SetTrackPan { track, pan } => C::SetTrackPan {
+            track: m(track),
+            pan,
+        },
+        C::SetTrackGain { track, gain } => C::SetTrackGain {
+            track: m(track),
+            gain,
+        },
+        C::SetTrackMute { track, mute } => C::SetTrackMute {
+            track: m(track),
+            mute,
+        },
+        C::SetTrackSolo { track, solo } => C::SetTrackSolo {
+            track: m(track),
+            solo,
+        },
+        C::SetTrackEq { track, eq } => C::SetTrackEq {
+            track: m(track),
+            eq,
+        },
+        C::SetTrackComp { track, comp } => C::SetTrackComp {
+            track: m(track),
+            comp,
+        },
+        C::SetTrackGate { track, gate } => C::SetTrackGate {
+            track: m(track),
+            gate,
+        },
+        C::SetTrackSaturator { track, saturator } => C::SetTrackSaturator {
+            track: m(track),
+            saturator,
+        },
+        C::SetTrackSend {
+            track,
+            send,
+            amount,
+        } => C::SetTrackSend {
+            track: m(track),
+            send,
+            amount,
+        },
+        C::SetSendPre { track, send, pre } => C::SetSendPre {
+            track: m(track),
+            send,
+            pre,
+        },
+        C::SetSidechainSource {
+            track,
+            key,
+            index,
+            source,
+            tap,
+        } => C::SetSidechainSource {
+            track: m(track),
+            key,
+            index,
+            source: source.map(m),
+            tap,
+        },
+        C::SetSidechain {
+            track,
+            device,
+            source,
+            pre,
+        } => C::SetSidechain {
+            track: m(track),
+            device,
+            source: source.map(m),
+            pre,
+        },
+        C::SetPlugin {
+            track,
+            slot,
+            plugin,
+        } => C::SetPlugin {
+            track: m(track),
+            slot,
+            plugin,
+        },
+        C::SetAudioFrom { track, from } => C::SetAudioFrom {
+            track: m(track),
+            from: from.map(|(l, tap)| (m(l), tap)),
+        },
+        C::SetTrackMonitor { track, monitor } => C::SetTrackMonitor {
+            track: m(track),
+            monitor,
+        },
+        C::SetTrackArm { track, arm } => C::SetTrackArm {
+            track: m(track),
+            arm,
+        },
+        C::SetTrackInput { track, input } => C::SetTrackInput {
+            track: m(track),
+            input,
+        },
+        C::SetMidiFrom { track, from } => C::SetMidiFrom {
+            track: m(track),
+            from: from.map(m),
+        },
+        C::SetMidiTo { track, to: d } => C::SetMidiTo {
+            track: m(track),
+            to: d.map(m),
+        },
+        C::SetDevice {
+            track,
+            slot,
+            device,
+        } => C::SetDevice {
+            track: m(track),
+            slot,
+            device,
+        },
+        C::SetChainLayout {
+            track,
+            slot,
+            layout,
+        } => C::SetChainLayout {
+            track: m(track),
+            slot,
+            layout,
+        },
+        C::SetDeviceOrder { track, order } => C::SetDeviceOrder {
+            track: m(track),
+            order,
+        },
+        C::SetDrumPad {
+            track,
+            pad,
+            settings,
+        } => C::SetDrumPad {
+            track: m(track),
+            pad,
+            settings,
+        },
+        C::SetDrumPadSample { track, pad, sample } => C::SetDrumPadSample {
+            track: m(track),
+            pad,
+            sample,
+        },
+        C::SetTaps(Some(t)) => {
+            let lanes: Vec<usize> = (0..t.len()).map(|i| m(t.lane(i))).collect();
+            C::SetTaps(Some(Box::new(Taps::new(&lanes, 8192))))
+        }
+        c @ (C::Play | C::Seek(_) | C::SetRecording(_) | C::SetLoop(_) | C::SetTempoMap(_)) => c,
+        other => panic!("renumber doesn't know {other:?}"),
+    }
+}
+
+/// An engine of `RELANE_TRACKS` tracks (the song uses the first 42; the rest are free, as
+/// past a song's last track), with `workers` workers.
+const RELANE_TRACKS: usize = 48;
+fn relane_engine(workers: usize, max_block: usize) -> (Engine, ripple_engine::Controller) {
+    new(Config {
+        max_block,
+        tracks: RELANE_TRACKS,
+        clips_per_track: 4,
+        queue: 8192,
+        record_buffer: 1 << 16,
+        max_latency: 4096,
+        returns: ripple_engine::RETURNS,
+        voices: 8,
+        workers,
+    })
+}
+
+/// A track inserted at `at` (the first free lane, 42, comes in there), and lane `from` moved
+/// to `to` (as the page's renumberings are made: core/lite.js remapLanes).
+fn insert_at(at: usize) -> Vec<u32> {
+    (0..RELANE_TRACKS)
+        .map(|l| match l {
+            42 => at,
+            l if l >= at && l < 42 => l + 1,
+            l => l,
+        } as u32)
+        .collect()
+}
+fn move_lane(from: usize, to: usize) -> Vec<u32> {
+    let mut order: Vec<usize> = (0..RELANE_TRACKS).collect();
+    let x = order.remove(from);
+    order.insert(to, x);
+    let mut out = vec![0u32; RELANE_TRACKS];
+    for (new, &old) in order.iter().enumerate() {
+        out[old] = new as u32;
+    }
+    out
+}
+fn compose(a: &[u32], b: &[u32]) -> Vec<u32> {
+    a.iter().map(|&x| b[x as usize]).collect()
+}
+
+/// The song sent, a few silent blocks while stopped (`play`: the song's own Play held back),
+/// then `relane` (if any), then `blocks` blocks played with the interface's input; `remap`:
+/// the song sent already renumbered so (the full resync). Every frame and stem.
+fn play_relaned(
+    workers: usize,
+    relane: Option<&[u32]>,
+    remap: Option<&[u32]>,
+    blocks: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let (mut e, mut ctl) = relane_engine(workers, 256);
+    let mut held = Vec::new();
+    for cmd in song(&ctl) {
+        let cmd = match remap {
+            Some(to) => renumber(cmd, to),
+            None => cmd,
+        };
+        if matches!(cmd, Command::Play) {
+            held.push(cmd);
+            continue;
+        }
+        assert!(ctl.send(cmd).is_ok());
+    }
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    for _ in 0..3 {
+        e.process(&mut l, &mut r);
+        ctl.collect();
+    }
+    if let Some(to) = relane {
+        assert!(ctl.relane(to).unwrap());
+    }
+    for cmd in held {
+        assert!(ctl.send(cmd).is_ok());
+    }
+    let to = relane.or(remap);
+    let input: Vec<f32> = (0..2 * 1024)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.3)
+        .collect();
+    let (mut out, mut stems) = (Vec::new(), Vec::new());
+    let (mut l, mut r) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
+    for b in 0..blocks {
+        for cmd in change(b) {
+            let cmd = match to {
+                Some(to) => renumber(cmd, to),
+                None => cmd,
+            };
+            assert!(ctl.send(cmd).is_ok());
+        }
+        let n = [128, 64, 256, 37, 300, 1][b % 6];
+        let inp = Input {
+            data: &input[..2 * n],
+            channels: 2,
+            frames: n,
+        };
+        e.process_with_input(inp, &mut l[..n], &mut r[..n]);
+        out.extend_from_slice(&l[..n]);
+        out.extend_from_slice(&r[..n]);
+        if let Some(t) = e.taps() {
+            for k in 0..t.len() {
+                stems.extend_from_slice(t.channel(k, 0));
+                stems.extend_from_slice(t.channel(k, 1));
+            }
+        }
+        ctl.collect();
+    }
+    let _ = ctl.take_recordings();
+    assert_eq!(ctl.status().refused(), 0, "every command was taken");
+    (out, stems)
+}
+
+fn first_difference(a: &[f32], b: &[f32]) -> Option<usize> {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .position(|(x, y)| x.to_bits() != y.to_bits())
+}
+
+/// M25 referee: renumbering the tracks in one command ([`Command::Relane`]) leaves the engine
+/// exactly as sending the renumbered song from the start does: every frame of the mix and of
+/// the stems is the same, bit for bit, through groups, sidechains, sends, Audio From, MIDI
+/// From and To, plug-ins with latency, an Instrument and a Drum Rack (their chains' lanes),
+/// stems and the changes while it plays (sent with the new lanes). Insertions, moves of a
+/// track out of a group and into another, and every track's lane changed at once.
+#[test]
+fn renumbering_in_one_command_is_a_full_resync_bit_for_bit() {
+    let mut reversed: Vec<u32> = (0..42).rev().collect();
+    reversed.extend(42..RELANE_TRACKS as u32);
+    let cases = [
+        insert_at(0),
+        insert_at(10),
+        insert_at(31),
+        move_lane(3, 35),
+        move_lane(40, 1),
+        compose(&insert_at(5), &move_lane(20, 2)),
+        reversed,
+    ];
+    for workers in [0, 2] {
+        let (plain, _) = play_relaned(workers, None, None, 150);
+        assert!(plain.iter().any(|&x| x.abs() > 0.01), "the song sounds");
+        for to in &cases {
+            let (full, full_stems) = play_relaned(workers, None, Some(to), 150);
+            let (one, one_stems) = play_relaned(workers, Some(to), None, 150);
+            assert_eq!(
+                first_difference(&full, &one),
+                None,
+                "{workers} workers, {to:?}: the mix"
+            );
+            assert_eq!(
+                first_difference(&full_stems, &one_stems),
+                None,
+                "{workers} workers, {to:?}: the stems"
+            );
+        }
+    }
+}
+
+/// M25 referee: a renumbering while the song plays with the tracks rendered several blocks
+/// ahead waits for a callback with nothing ahead, and then the song plays on exactly as one
+/// sent renumbered from the start: an inserted track keeps every track in the same order,
+/// so the sums are made in the same order too, and the mix is the same bit for bit throughout.
+#[test]
+fn renumbering_while_tracks_are_ahead_plays_on_bit_for_bit() {
+    let block = 128;
+    let run = |relane: Option<&[u32]>, remap: Option<&[u32]>| {
+        let (mut e, mut ctl) = relane_engine(3, 256);
+        e.set_anticipative(true);
+        e.size_ahead(4, block);
+        for cmd in song(&ctl) {
+            if matches!(
+                cmd,
+                Command::SetTrackArm { .. } | Command::SetTrackMonitor { .. }
+            ) {
+                continue;
+            }
+            let cmd = match remap {
+                Some(to) => renumber(cmd, to),
+                None => cmd,
+            };
+            assert!(ctl.send(cmd).is_ok());
+        }
+        let (mut out, mut l, mut r) = (Vec::new(), vec![0.0f32; block], vec![0.0f32; block]);
+        let mut ahead_at_relane = 0;
+        for b in 0..ripple_engine::ahead::HOLD as usize / block + 200 {
+            if b == ripple_engine::ahead::HOLD as usize / block + 50 {
+                if let Some(to) = relane {
+                    ahead_at_relane = e.ahead_depth_now();
+                    assert!(ctl.relane(to).unwrap());
+                }
+            }
+            e.process(&mut l, &mut r);
+            out.extend_from_slice(&l);
+            out.extend_from_slice(&r);
+            ctl.collect();
+            std::thread::sleep(std::time::Duration::from_micros(600));
+        }
+        assert_eq!(ctl.status().refused(), 0);
+        (out, e.ahead_stats(), ahead_at_relane)
+    };
+    let to = insert_at(7);
+    let (full, _, _) = run(None, Some(&to));
+    let (one, s, depth) = run(Some(&to), None);
+    assert!(s.tracks > 300 && s.deepest > 1, "tracks went ahead: {s:?}");
+    assert!(depth > 0, "tracks were ahead when it was sent");
+    assert_eq!(first_difference(&full, &one), None);
+}

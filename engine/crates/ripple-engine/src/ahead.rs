@@ -79,7 +79,9 @@ pub fn touches(c: &Command) -> Touch {
         | C::SetReturnMute { .. }
         | C::SetTaps(_)
         | C::SeedSession(_)
-        | C::SetCrossfader(_) => Touch::Nothing,
+        | C::SetCrossfader(_)
+        // The tracks move as they are: nothing about one changes.
+        | C::Relane(_) => Touch::Nothing,
         // The transport's: they wait for a callback with nothing ahead ([`reshapes`]).
         C::Play
         | C::Stop
@@ -186,6 +188,8 @@ pub fn reshapes(c: &Command) -> bool {
             | C::LaunchSlot { .. }
             | C::BackToArrangement
             | C::RemoveAllClips
+            // The rings and jobs are per track: the tracks move once none is ahead.
+            | C::Relane(_)
     )
 }
 

@@ -6,7 +6,7 @@ import { createWarper } from './warp.js';
 import { sessionView, SESSION_FIELDS, wavetableFloats, wavetableTables, driftFloats, fmFloats } from './mixwasm.js';
 import { simplerFloats } from '../../../core/sound4.js';
 import { INSTRUMENTS, instrumentFloats } from '../../../core/devices/index.js';
-import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE, sendsOnly } from '../../../core/lite.js';
+import { DeviceSlots, devicesMessage, unitParam, kindOfId, masterDevices, MASTER_LANE, MASTER_TRACK, SIDECHAINS, KEY_SOURCES, CHAIN_LANE, CHAINS_PER_TRACK, sendsOnly } from '../../../core/lite.js';
 import { WASM_ENV } from './wasmenv.js';
 import { CPU_ROW } from './cpumeter.js';
 import { threadsOption, spawner } from './threads.js';
@@ -461,6 +461,27 @@ export class EngineLink {
     }
     if (t.devices) this.devices(lane, t.devices, t.devCtx);
   }
+  // Renumbers the tracks in the engine in one message (ripple_engine::Command::Relane, M25
+  // referee): lane i (i < to.length) becomes lane to[i], with everything the engine holds for
+  // it, and what this side remembers sending each lane moves with it, so the next sync sends
+  // only what really changed. False (nothing done) where the engine can't.
+  relane(to) {
+    if (!this.ready() || !this.canRelane(to)) return false;
+    const lane = (l) => relaneLane(to, l);
+    const moveKeys = (m) => { if (!m) return m; const out = new Map(); for (const [k, v] of m) out.set(lane(k), v); return out; };
+    for (const k of ['trackSentMap', 'sendsSentMap', 'sendsRefs', 'devicesMemoMap', 'deviceSlots', 'devicesKey', 'instruments', 'wavetables', 'synth2s', 'synth3s', 'instSamples', 'irs']) this[k] = moveKeys(this[k]);
+    if (this.sampled) {
+      const out = new Map();
+      for (const [k, v] of this.sampled) { const m = /^([a-z]+)(\d+)(.*)$/.exec(k); out.set(m ? `${m[1]}${lane(Number(m[2]))}${m[3]}` : k, v); }
+      this.sampled = out;
+    }
+    this.cpuWatched = undefined; // sent again for the lane the page watches now
+    this.send({ type: 'relane', to: Array.from(to) });
+    return true;
+  }
+  // Whether a renumbering of `to.length` lanes can go to the engine in one message.
+  canRelane(to) { return to.length <= this.tracks; }
+
   // Which lane's devices the CPU meters read (status.cpu.row; null: none): the device view's.
   cpuWatch(lane) {
     lane = lane ?? null;
@@ -683,3 +704,16 @@ export function clipShapeOf({ powerIn, powerOut, gainEnv, panEnv } = {}) {
 // Patch devices (Pure Data): loading the Pd module when a song first needs it, the patches'
 // texts ahead of the devices that name them, and their consoles (pd-web.js).
 installPd(EngineLink);
+
+// A lane's number after a renumbering `to` (lane i < to.length becomes to[i]): a rack chain's
+// lane follows its track (core/lite.js chainLane); returns, the master and lanes past `to`
+// stay (ripple_engine::relane::Relane::lane).
+export function relaneLane(to, l) {
+  if (!Number.isInteger(l) || l < 0) return l;
+  if (l < to.length) return to[l];
+  if (l >= CHAIN_LANE) {
+    const x = l - CHAIN_LANE, t = Math.floor(x / CHAINS_PER_TRACK);
+    if (t < to.length && t < 512) return CHAIN_LANE + to[t] * CHAINS_PER_TRACK + (x % CHAINS_PER_TRACK);
+  }
+  return l;
+}

@@ -45,6 +45,7 @@ pub mod mpe;
 pub mod odds;
 mod offline;
 pub mod racks;
+pub mod relane;
 pub mod rings;
 pub mod session;
 pub mod shifter;
@@ -1507,6 +1508,11 @@ pub enum Command {
     /// Where the cue (a browser preview) and the metronome play, as Live's Cue Out: 0 the main
     /// out, `k` the interface's pair `k` (see [`Command::SetTrackExtOut`]).
     SetCueOutput(u8),
+    /// Renumbers the tracks ([`relane`]): each moves, as it is, to its new lane, and every
+    /// route naming a lane follows. Sent by [`Controller::relane`], which renumbers the
+    /// control side's own bookkeeping with it. It waits for a callback with nothing rendered
+    /// ahead ([`ahead::reshapes`]).
+    Relane(Box<relane::Relane>),
 }
 
 /// Sizes fixed when the engine is made. Nothing grows while audio runs.
@@ -2051,6 +2057,38 @@ impl Controller {
             && (index as usize) < instrument::instruments().count()
             && !self.units_made.contains(&(track, index)))
         .then_some((track, index))
+    }
+
+    /// Renumbers the tracks: lane `i` (`i < to.len()`) becomes lane `to[i]`, with all it
+    /// holds ([`Command::Relane`], [`relane`]). `to` must be a permutation of `0..to.len()`
+    /// and no longer than the engine's tracks: otherwise nothing is sent and it returns
+    /// `Ok(false)`. This side's own per-lane bookkeeping (insert buffers handed over, rack
+    /// chains and registered instruments made, takes in progress) is renumbered with it.
+    #[allow(clippy::result_large_err)]
+    pub fn relane(&mut self, to: &[u32]) -> Result<bool, QueueFull> {
+        let Some(r) = relane::Relane::new(to).filter(|r| r.len() <= self.tracks) else {
+            return Ok(false);
+        };
+        if r.is_identity() {
+            return Ok(true);
+        }
+        self.send(Command::Relane(Box::new(r.clone())))?;
+        r.apply(&mut self.fx_memory[..self.tracks]);
+        r.apply(&mut self.takes[..]);
+        let lane = |l: usize| r.lane(l);
+        self.renewals = self
+            .renewals
+            .drain()
+            .map(|((t, s), v)| ((lane(t), s), v))
+            .collect();
+        self.chain_made = self.chain_made.drain().map(lane).collect();
+        self.units_made = self.units_made.drain().map(|(t, i)| (lane(t), i)).collect();
+        self.unit_renewals = self
+            .unit_renewals
+            .drain()
+            .map(|((t, i), v)| ((lane(t), i), v))
+            .collect();
+        Ok(true)
     }
 
     pub fn device(&self, code: u16, on: bool, floats: &[f32]) -> Option<Box<chain::Instance>> {
@@ -4431,6 +4469,37 @@ impl Engine {
         }
     }
 
+    /// Moves every track to its new lane ([`Command::Relane`]). With nothing rendered ahead
+    /// (the command waits for that): the tracks, their routing, and what rendering ahead keeps
+    /// per track. At most `len - 1` swaps per list; never allocates.
+    fn relane(&mut self, r: &relane::Relane) {
+        let n = self.config.tracks;
+        if r.len() > n {
+            self.refuse();
+            return;
+        }
+        if r.is_identity() {
+            return;
+        }
+        r.apply(&mut self.tracks[..n]);
+        self.routing.relane(r);
+        let a = &mut *self.ahead;
+        r.apply(&mut a.ready);
+        r.apply(&mut a.live_until);
+        r.apply(&mut a.shallow);
+        let done = &a.batch.done;
+        r.apply_with(done.len(), |x, y| {
+            let v = done[x].load(Ordering::Relaxed);
+            done[x].store(done[y].load(Ordering::Relaxed), Ordering::Relaxed);
+            done[y].store(v, Ordering::Relaxed);
+        });
+        if let Some(taps) = &mut self.taps {
+            taps.relane(r);
+        }
+        self.update_solo();
+        self.pdc_dirty = true;
+    }
+
     fn update_solo(&mut self) {
         let tracks = &self.tracks;
         self.routing.update_solo(|t| tracks[t].solo);
@@ -4723,6 +4792,10 @@ impl Engine {
                     None => self.refuse(),
                 },
                 Command::SetCueOutput(pair) => self.cue_out = pair.min(EXT_PAIRS as u8),
+                Command::Relane(r) => {
+                    self.relane(&r);
+                    self.discard(Garbage::Any(r));
+                }
                 Command::AddClip { track, clip } => {
                     let room = self
                         .tracks
