@@ -12,6 +12,7 @@
 //            the tape speeding up from a stop at each new note), stop ms (0..10000, slowing to a
 //            halt when let go), turn ms (0..2000, how long a change of direction takes) }
 import { registerInstrument, kp, num, clamp, pick } from './registry.js';
+import { noteName } from '../notes.js';
 
 export const LOOPLET_HEADS = 4;
 export const LOOPLET_MODES = ['tape', 'grain'];
@@ -99,8 +100,6 @@ const pct = (v) => `${Math.round(v * 100)}%`;
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
 const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
 const semis = (v) => `${v > 0 ? '+' : ''}${v.toFixed(Math.abs(v) < 10 ? 1 : 0)} st`;
-const NOTE = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-const noteName = (n) => { const r = Math.round(n); return `${NOTE[((r % 12) + 12) % 12]}${Math.floor(r / 12) - 2}`; };
 const offMs = (v) => (v < 0.5 ? 'Off' : ms(v));
 const panShow = (v) => (Math.abs(v) < 0.005 ? 'C' : `${Math.round(Math.abs(v) * 50)}${v < 0 ? 'L' : 'R'}`);
 

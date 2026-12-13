@@ -12,10 +12,9 @@
 // grid stay notes); To notes drops the pattern and keeps every note.
 
 import * as L from '../../../core/lite.js';
+import { noteName } from '../../../core/lite.js';
 import { snapToScale } from './notes.js';
 
-const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-const noteName = (p) => `${NAMES[p % 12]}${Math.floor(p / 12) - 1}`;
 // General MIDI drum names (what a Drum Rack's first pads play).
 const GM = { 35: 'Kick 2', 36: 'Kick', 37: 'Side Stick', 38: 'Snare', 39: 'Clap', 40: 'Snare 2', 41: 'Low Tom', 42: 'Closed Hat', 43: 'Tom', 44: 'Pedal Hat', 45: 'Tom 2', 46: 'Open Hat', 47: 'Mid Tom', 48: 'High Tom', 49: 'Crash', 50: 'High Tom 2', 51: 'Ride' };
 const RATE_NAMES = new Map([[0.125, '1/32'], [1 / 6, '1/16T'], [0.25, '1/16'], [1 / 3, '1/8T'], [0.5, '1/8'], [1, '1/4']]);

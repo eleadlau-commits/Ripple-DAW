@@ -141,7 +141,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
         if (m.type === 'play') playing = true;
         if (m.type === 'stop') playing = false;
         if (m.type === 'seek') position = m.frame;
-        if (m.type === 'plugin') window.__crashed = []; // a plug-in loaded again runs again
+        if (m.type === 'plugin') { window.__crashed = []; window.__late = []; } // a plug-in loaded again runs again
         if (m.type === 'midiinputs') window.__midiOff = m.off; // the first-run flow's MIDI inputs
         if (m.type === 'sandbox') (window.__sandboxSaid ||= []).push(m.on);
         if (m.type === 'pdrestart') window.__pdCrashed = (window.__pdCrashed || []).filter((h) => h !== m.hash);
@@ -191,7 +191,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], pdCrashed: window.__pdCrashed || [], audio: { buffer, frames: buffer, device: window.__device || 'Focusrite USB ASIO', inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1, inputs: ['Keys', 'MIDIIN2 (Ableton Push 2)'], off: window.__midiOff || [] }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], late: window.__late || [], pdCrashed: window.__pdCrashed || [], audio: { buffer, frames: buffer, device: window.__device || 'Focusrite USB ASIO', inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1, inputs: ['Keys', 'MIDIIN2 (Ableton Push 2)'], off: window.__midiOff || [] }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -300,6 +300,46 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, inAppMark);
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.path === 'C:/x/Verb.vst3' && !m.inApp));
     assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).inApp), undefined, 'undone');
+    // M26: a sandboxed plug-in that comes late often (the status's [track, slot, late, blocks])
+    // shows how often on a card under its slot, which offers Run in the app (one undo step); a
+    // few late blocks (a sandbox starting) show nothing, and the count updates in place. With
+    // "plug-ins marked stable run in the app" on, the card and the row offer the mark instead:
+    // kept on this computer, not in the song, it loads the plug-in in the app and back.
+    await page.evaluate(() => { window.__late = [[0, 1, 5, 900]]; });
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('#devices .plug-late').count(), 0, 'a few late blocks show nothing');
+    await page.evaluate(() => { window.__late = [[0, 1, 40, 4000]]; });
+    await page.waitForSelector('#devices .plug-late[data-slot="1"] .plug-late-go >> text=Run in the app');
+    assert.match(await page.locator('#devices .plug-late').innerText(), /^Late 40× \(1\.0%\)/);
+    await page.evaluate(() => { window.__late = [[0, 1, 80, 9000]]; });
+    await page.waitForFunction(() => /Late 80× \(0\.9%\)/.test(document.querySelector('#devices .plug-late')?.textContent));
+    const lateMark = await page.evaluate(() => ripple.song.undos.length);
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.click('#devices .plug-late[data-slot="1"] .plug-late-go');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.inApp === true));
+    assert.equal(await page.evaluate(() => ripple.song.undos.at(-1).label), 'Run plug-in in the app');
+    await page.waitForFunction(() => !document.querySelector('#devices .plug-late'));
+    await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, lateMark);
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && !m.inApp));
+    await page.evaluate(() => { window.__late = [[0, 1, 40, 4000]]; window.__sent.length = 0; });
+    await page.evaluate(() => ripple.commands.run('plugin-stable-in-app'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('ripple-lite:sandbox')), 'stable');
+    await page.waitForSelector('#devices .plug-late[data-slot="1"] .plug-late-go >> text=Mark stable');
+    await page.waitForSelector('#devices .plug-slot[data-slot="1"] .plug-stable:not(.on)');
+    assert.equal(await page.locator('#devices .plug-slot[data-slot="1"] .plug-inapp').count(), 0, 'the mark in place of In app');
+    await page.click('#devices .plug-late[data-slot="1"] .plug-late-go');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && m.inApp === true));
+    await page.waitForSelector('#devices .plug-slot[data-slot="1"] .plug-stable.on');
+    assert.equal(await page.locator('#devices .plug-late').count(), 0, 'in the app: no card');
+    assert.equal(await page.evaluate(() => ripple.song.tracks()[0].plugins.find((p) => p.slot === 1).inApp), undefined, 'not in the song');
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('ripple-lite:stable-plugins')).length), 1, 'kept on this computer');
+    await page.evaluate(() => { window.__sent.length = 0; });
+    await page.click('#devices .plug-slot[data-slot="1"] .plug-stable.on');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'plugin' && m.slot === 1 && !m.inApp));
+    await page.waitForSelector('#devices .plug-slot[data-slot="1"] .plug-stable:not(.on)');
+    await page.evaluate(() => ripple.commands.run('plugin-stable-in-app'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('ripple-lite:sandbox')), '1', 'every plug-in sandboxed again');
+    await page.waitForSelector('#devices .plug-slot[data-slot="1"] .plug-inapp');
     // Plug-in windows in the sandbox (M25): Edit shows on the sandboxed plug-in and asks the
     // engine for its window. If that window can't open in its sandbox, a card offers to run it
     // in the app: one undo step, and its window opens once it has loaded there.

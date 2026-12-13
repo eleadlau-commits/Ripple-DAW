@@ -44,7 +44,10 @@ fn test_plugin() -> (PathBuf, String) {
     } else {
         ("libripple_testplug.so", "x86_64-linux", "so")
     };
-    let dir = std::env::temp_dir().join(format!("ripple-isolate-test-{}", std::process::id()));
+    // A folder for each test (they run at once, and each removes its own).
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ripple-isolate-test-{}-{n}", std::process::id()));
     let contents = dir.join("Test Gain.vst3/Contents").join(arch);
     std::fs::create_dir_all(&contents).unwrap();
     let mut dest = contents.join("Test Gain");
@@ -163,6 +166,96 @@ fn a_plug_in_that_crashes_on_its_100th_block_is_bypassed_and_reported_and_the_so
         ))
         .unwrap();
     assert_eq!(here["sandboxed"], false, "{here}");
+    drop(engine);
+    drop(b);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// M26: a sandboxed plug-in that answers one block too late is stood in for with its own last
+/// sound, not bypassed: through a gain, the level holds (no jump to the dry level and back);
+/// the status names it with its late blocks, and it plays on.
+#[test]
+fn a_late_block_is_stood_in_for_with_the_plug_ins_own_sound_and_counted() {
+    let (dir, path) = test_plugin();
+    let (mut b, mut engine) = Backend::new(config(256));
+    let id = b.add_sample(vec![0.5; 4_800_000], vec![0.5; 4_800_000]);
+    b.handle(msg(
+        json!({ "type": "clip", "track": 0, "clip": 1, "sample": id, "start": 0, "offset": 0, "len": 4_800_000, "gain": 1, "fadeIn": 0, "fadeOut": 0 }),
+    ));
+    let loaded = b
+        .handle(msg(
+            json!({ "type": "plugin", "track": 0, "slot": 0, "path": path }),
+        ))
+        .unwrap();
+    assert_eq!(loaded["sandboxed"], true, "{loaded}");
+    b.handle(msg(
+        json!({ "type": "param", "track": 0, "slot": 0, "id": 0, "value": 0.5 }),
+    ));
+    b.handle(msg(json!({ "type": "play" })));
+    let centre = 0.5f32.sqrt();
+    let (wet, dry) = (0.25 * centre, 0.5 * centre);
+    assert!(
+        until(&mut engine, &mut b, 10, |x, _| (x - wet).abs() < 1e-4),
+        "through the sandbox"
+    );
+    // A few blocks more, so what it last played is the steady level (the gain ramps to 0.5).
+    let mut n = 0;
+    assert!(until(&mut engine, &mut b, 10, |_, _| {
+        n += 1;
+        n > 8
+    }));
+    // (Its first blocks may come late while its sandbox starts.)
+    let count = |v: &Value| v[0][2].as_i64().unwrap_or(0);
+    let before = count(&b.status()["late"]);
+    // Hidden parameter 7: the next block takes 8 ms (its limit is 6.3 ms; the stand-in holds
+    // for 10 ms before it fades to the dry input).
+    b.handle(msg(
+        json!({ "type": "param", "track": 0, "slot": 0, "id": 7, "value": 0.8 }),
+    ));
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let mut late = Value::Null;
+    // The largest step from frame to frame, and the stood-in block's farthest from the level.
+    let mut prev = wet;
+    let mut step = 0.0f32;
+    let mut steps = |l: &[f32], prev: &mut f32| {
+        for &x in l {
+            step = step.max((x - *prev).abs());
+            *prev = x;
+        }
+    };
+    let mut first = None;
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        engine.process(&mut l, &mut r);
+        b.collect();
+        steps(&l, &mut prev);
+        late = b.status()["late"].clone();
+        if count(&late) > before {
+            first = Some(l.iter().map(|x| (x - wet).abs()).fold(0.0f32, f32::max));
+            break;
+        }
+    }
+    assert_eq!(late[0][0], 0, "{late}");
+    assert_eq!(late[0][1], 0, "{late}");
+    assert!(
+        late[0][3].as_i64().unwrap() > count(&late),
+        "of its blocks: {late}"
+    );
+    // The late block plays the plug-in's own level (dry would be 0.354).
+    let first = first.expect("a late block");
+    assert!(first < 1e-4, "the stand-in held {wet}: off by {first}");
+    // A few more blocks: the plug-in again (crossfaded back; on a busy machine the block after
+    // may be late too, and the stand-in starts to fade to dry past 10 ms), with no step.
+    for _ in 0..20 {
+        engine.process(&mut l, &mut r);
+        b.collect();
+        steps(&l, &mut prev);
+    }
+    assert!(
+        step < 0.01,
+        "a step of {step} (dry is {dry}, {wet} the level)"
+    );
+    assert!((l[200] - wet).abs() < 1e-4, "it plays on");
     drop(engine);
     drop(b);
     let _ = std::fs::remove_dir_all(dir);

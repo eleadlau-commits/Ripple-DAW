@@ -6,6 +6,7 @@
 // picture of what it does, worked out by fx3curves.js from the engine's own arithmetic.
 
 import * as L from '../../../core/lite.js';
+import { noteName } from '../../../core/lite.js';
 import { freqAt } from './eqcurve.js';
 import {
   repeatSlices, repeatTriggers, stackDb, cabinetSections, cabinetDb, corpusModes, corpusT60,
@@ -18,8 +19,8 @@ const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFi
 const pct = (v) => `${Math.round(v * 100)}%`;
 const st = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} st`;
 const signed = (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`;
-const NOTE = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-const noteName = (n) => { const r = Math.round(n); const c = Math.round((n - r) * 100); return `${NOTE[((r % 12) + 12) % 12]}${Math.floor(r / 12) - 2}${c ? ` ${c > 0 ? '+' : ''}${c}c` : ''}`; };
+// A pitch with its cents: 'C3', 'A2 +25c'.
+const pitchName = (n) => { const r = Math.round(n); const c = Math.round((n - r) * 100); return `${noteName(r)}${c ? ` ${c > 0 ? '+' : ''}${c}c` : ''}`; };
 // A length in sixteenths: bars, beats or sixteenths, whichever is whole.
 const sixteenths = (v) => { const n = Math.round(v); return n % 16 === 0 ? `${n / 16} bar${n > 16 ? 's' : ''}` : n % 4 === 0 ? `${n / 4} beat${n > 4 ? 's' : ''}` : `${n}/16`; };
 const offsetShow = (v) => `${Math.round(v)}/16`;
@@ -295,7 +296,7 @@ export function soundCards3(kit) {
       };
       const { num } = fxKit(x, live, commit, 'Spectral Resonator', draw);
       const tune = group('Pitch',
-        num('Pitch', 'pitch', { min: 24, max: 108, step: 0.05, reset: 48, show: noteName }),
+        num('Pitch', 'pitch', { min: 24, max: 108, step: 0.05, reset: 48, show: pitchName }),
         num('Harmonics', 'harmonics', { min: 1, max: 64, step: 0.1, reset: 24, show: (v) => String(Math.round(v)) }),
         num('Stretch', 'stretch', { min: -1, max: 1, step: 0.005, reset: 0, show: signed }),
         num('Shift', 'shift', { min: -24, max: 24, step: 0.05, reset: 0, show: st }),

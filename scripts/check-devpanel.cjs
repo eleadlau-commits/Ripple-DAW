@@ -78,18 +78,31 @@ async function checkDevPanel(browser, url, shots) {
     // The splitter: dragged up 150 px the panel grows by as much, and the timeline gives it room.
     const panelH = () => page.evaluate(() => Math.round(document.getElementById('devices').getBoundingClientRect().height));
     const mainBottom = () => page.evaluate(() => Math.round(document.querySelector('main').getBoundingClientRect().bottom));
-    assert.equal(await panelH(), 190, 'the default height');
+    // The default (M26): fitted to the track's tallest device, never below 190 px, every card whole.
+    const fit = await panelH();
+    assert.ok(fit >= 190, `the default height (${fit})`);
+    const cutOff = () => page.evaluate(() => {
+      const p = document.getElementById('devices'), b = p.getBoundingClientRect().top + p.clientTop + p.clientHeight;
+      return [...p.children].filter((c) => c.matches('.device') && c.getBoundingClientRect().bottom > b + 0.5).map((c) => c.className);
+    });
+    assert.deepEqual(await cutOff(), [], 'no card is cut off at the bottom');
     const sb = await page.locator('#panel-split').boundingBox();
-    assert.ok(sb && Math.abs(sb.y + sb.height / 2 - (900 - 190)) <= 2, 'the splitter sits on the panel edge');
+    assert.ok(sb && Math.abs(sb.y + sb.height / 2 - (900 - fit)) <= 2, 'the splitter sits on the panel edge');
+    assert.ok(await page.evaluate(() => getComputedStyle(document.getElementById('panel-split'), '::after').opacity) > 0.5, 'its grip shows without a hover');
     await page.mouse.move(800, sb.y + sb.height / 2);
     await page.mouse.down();
     await page.mouse.move(800, sb.y + sb.height / 2 - 150, { steps: 6 });
     await page.mouse.up();
-    assert.equal(await panelH(), 340, 'dragged to 340 px');
-    assert.equal(await mainBottom(), 900 - 340, 'the arrangement ends above it');
-    if (shots) await page.screenshot({ path: `${shots}/panel-340.png` });
+    assert.equal(await panelH(), fit + 150, 'dragged 150 px up');
+    assert.equal(await mainBottom(), 900 - fit - 150, 'the arrangement ends above it');
+    if (shots) await page.screenshot({ path: `${shots}/panel-dragged.png` });
+    // A dragged height wins over the fitted one: another track keeps it.
+    await page.click('.head >> nth=1 >> .name');
+    await page.waitForTimeout(100);
+    assert.equal(await panelH(), fit + 150, 'the dragged height holds on another track');
+    await page.click('.head >> nth=0 >> .name');
     // It can't take the whole window.
-    await page.mouse.move(800, 900 - 340);
+    await page.mouse.move(800, 900 - fit - 150);
     await page.mouse.down();
     await page.mouse.move(800, 10, { steps: 4 });
     await page.mouse.up();
@@ -144,7 +157,10 @@ async function checkDevPanel(browser, url, shots) {
     assert.ok(pick.titled, 'every row has its full name');
     // Double-click resets to the default; at the default the list scrolls.
     await page.dblclick('#panel-split');
-    assert.equal(await panelH(), 190, 'double-click resets');
+    await page.waitForTimeout(100);
+    const reset = await panelH();
+    assert.ok(reset >= 190 && reset < 344, `double-click resets to the fitted default (${reset})`);
+    assert.deepEqual(await cutOff(), [], 'and every card is whole');
     assert.ok(await page.evaluate(() => { const b = document.querySelector('#devices .inst-pick'); return b.scrollHeight > b.clientHeight && getComputedStyle(b).overflowY === 'auto'; }), 'the list scrolls');
     if (shots) await page.screenshot({ path: `${shots}/panel-190.png` });
     // A label cut short shows its whole text on hover.

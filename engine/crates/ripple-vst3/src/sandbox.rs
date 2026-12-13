@@ -18,11 +18,19 @@
 //!   sandboxed plug-ins no longer keep their track live) waits its own time, and no longer than
 //!   the next callback's share once that starts. Past a short spin ([`YIELD_AFTER_NS`]) the
 //!   waiting thread yields its core at each check, so a child always finds one.
-//! - A block that gets no answer in time is skipped (the child's answer, if it comes later, is
-//!   dropped); an effect is bypassed through it (its input passes on, dry), an instrument is
-//!   silent. The next block waits for that late answer once, within its own limit, before it
-//!   goes; a child late again is stuck, and its blocks are skipped at once until it answers.
-//!   Every block is skipped once the child is gone.
+//! - A block that gets no answer in time is stood in for (M26, [`conceal`]; the child's answer,
+//!   if it comes later, is dropped): the plug-in's own last sound, mirrored from its last
+//!   frame, so there is no step; after 10 ms it fades to what the plug-in's absence sounds
+//!   like (an effect's input, dry; an instrument's silence), and the plug-in's next answer is
+//!   crossfaded back in. Until M26 an effect was bypassed through the block and an instrument
+//!   was silent: a step at each end, which a gain, an EQ or a held note clicked with.
+//! - Rendered ahead, the next block waits for that late answer once, within its own limit,
+//!   before it goes; a child late again is stuck, and its blocks are stood in for at once until
+//!   it answers. Inside a callback (M26) a child still on its last block is never waited for:
+//!   its block is stood in for at once. A wait begun ahead that the next callback finds still
+//!   going gives up [`AHEAD_GRACE`] of the block into it (that callback waits for the worker),
+//!   and while a callback waits for it the worker no longer yields its core. Every block is
+//!   stood in for once the child is gone (then bypassed, or silent).
 //! - The child's loop is an audio thread as the host's are ([`audio_thread`]: MMCSS on
 //!   Windows, denormals flushed). It spins briefly after each block for the next
 //!   ([`CHILD_SPIN`]: blocks come back to back when catching up or exporting), then sleeps on
@@ -55,6 +63,7 @@ use std::time::{Duration, Instant};
 
 /// Shared memory and the wake-up between two processes (also the desktop's isolated Pd
 /// patches').
+pub mod conceal;
 pub mod shm;
 pub mod view;
 pub mod wake;
@@ -67,6 +76,12 @@ const MAGIC: u32 = 0x5258_5342; // "RXSB"
 /// The share of a block's length (from the callback's start) that sandboxed plug-ins may take
 /// in all, waiting for their children: the rest is the engine's and the driver's.
 pub const CALLBACK_SHARE: f64 = 0.7;
+
+/// How long past a callback's start (a share of its block's length) a wait that began before
+/// it, on a worker rendering ahead, may still go on (M26): the callback waits for that worker
+/// ([`ripple_engine::pool::Pool::pause`]), and the wait has had the gap between callbacks
+/// already, so the block is stood in for ([`conceal`]) rather than the callback kept waiting.
+pub const AHEAD_GRACE: f64 = 0.1;
 
 /// The audio callback now running: its start and its block's length (ns since [`epoch`]).
 static CALLBACK_START: AtomicU64 = AtomicU64::new(0);
@@ -201,6 +216,44 @@ pub fn wait_limit_at(now: u64, own: u64, start: u64, end: u64, period: u64) -> u
         Some(share) => own.min(share),
         None => own,
     }
+}
+
+/// [`wait_limit_at`] for a wait that began at `began` (M26): one that began before the running
+/// callback's start (on a worker, rendering ahead) gives up no later than [`AHEAD_GRACE`] of
+/// the block past that start, since the callback waits for it.
+pub fn wait_limit_from(now: u64, began: u64, own: u64, start: u64, end: u64, period: u64) -> u64 {
+    match running_share(now, start, end, period) {
+        Some(share) if began < start => own
+            .min(share)
+            .min(start + (period as f64 * AHEAD_GRACE) as u64),
+        Some(share) => own.min(share),
+        None => own,
+    }
+}
+
+/// [`wait_limit_from`] now, for the callback marked last.
+fn limit_from(now: u64, began: u64, own: u64) -> u64 {
+    wait_limit_from(
+        now,
+        began,
+        own,
+        CALLBACK_START.load(Ordering::Acquire),
+        CALLBACK_END.load(Ordering::Acquire),
+        CALLBACK_PERIOD.load(Ordering::Relaxed),
+    )
+}
+
+/// Whether a callback runs now and began after `began`: it waits for this thread.
+fn callback_waits(now: u64, began: u64) -> bool {
+    let start = CALLBACK_START.load(Ordering::Acquire);
+    began < start
+        && running_share(
+            now,
+            start,
+            CALLBACK_END.load(Ordering::Acquire),
+            CALLBACK_PERIOD.load(Ordering::Relaxed),
+        )
+        .is_some()
 }
 
 /// [`wait_limit_at`] now, for the callback marked last.
@@ -468,8 +521,11 @@ fn host_exe() -> Result<Program, Error> {
 pub struct Sandboxed {
     shared: Arc<Shared>,
     crashed: Arc<AtomicBool>,
-    /// Blocks that got no answer in time (bypassed, or silent), for the status.
+    /// Blocks that got no answer in time (stood in for), for the status; and every block.
     late: Arc<AtomicU64>,
+    blocks: Arc<AtomicU64>,
+    /// What plays for a block without an answer, and the way back (M26).
+    conceal: conceal::Conceal,
     job: u32,
     /// Blocks in a row without an answer.
     missed: u32,
@@ -487,8 +543,9 @@ pub struct Sandboxed {
 
 impl Sandboxed {
     /// Spins until the child has answered job `self.job`, from `start` until its own limit
-    /// `own` (or the callback's share: [`wait_limit`]); whether it did. Past
-    /// [`YIELD_AFTER_NS`] it yields its core at each check.
+    /// `own` (or the callback's share, or soon after a callback's start if it began before:
+    /// [`wait_limit_from`]); whether it did. Past [`YIELD_AFTER_NS`] it yields its core at each
+    /// check, unless a callback waits for it.
     fn answer(&self, start: u64, own: u64) -> bool {
         let h = self.shared.head();
         let mut spins = 0u32;
@@ -503,15 +560,17 @@ impl Sandboxed {
                 let limit = if self.offline {
                     own
                 } else {
-                    wait_limit(now, own)
+                    limit_from(now, start, own)
                 };
                 if now > limit || self.crashed.load(Ordering::Relaxed) {
                     return false;
                 }
                 // Past a short spin, give the core to a thread ready on it: the child, when
                 // every core runs a host thread waiting for one (a yield with none ready
-                // returns at once; it neither blocks nor locks).
-                if self.share_core || now - start > YIELD_AFTER_NS {
+                // returns at once; it neither blocks nor locks). Not while a callback waits
+                // for this worker (M26): under load a yield can lose the core for a while.
+                if self.share_core || (now - start > YIELD_AFTER_NS && !callback_waits(now, start))
+                {
                     std::thread::yield_now();
                 }
             }
@@ -560,12 +619,27 @@ impl Sandboxed {
         h.forward.store(forward, Ordering::Relaxed);
     }
 
-    /// A block without the plug-in's answer: an effect is bypassed (its input passes on, still
-    /// in `left` and `right`), an instrument is silent.
-    fn silence(&self, left: &mut [f32], right: &mut [f32]) {
-        if self.instrument {
-            left.fill(0.0);
-            right.fill(0.0);
+    /// A block without the plug-in's answer (M26): its stand-in ([`conceal`]), the plug-in's
+    /// own last sound mirrored, fading after a while to its input (an effect, whose input is
+    /// still in `left` and `right`) or to silence (an instrument).
+    fn stand_in(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let effect = !self.instrument;
+        self.conceal.stand_in(left, right, effect);
+    }
+
+    /// A block the plug-in answered (its output in `left` and `right`): kept for a stand-in,
+    /// and after one crossfaded back in.
+    fn heard(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let effect = !self.instrument;
+        self.conceal.answered(left, right, effect);
+    }
+
+    /// A block it missed: counted, and the depth told if it was rendered ahead.
+    fn missed_one(&mut self, ahead: bool) {
+        self.missed = self.missed.saturating_add(1);
+        self.late.fetch_add(1, Ordering::Relaxed);
+        if ahead {
+            ripple_engine::ahead::note_late();
         }
     }
 }
@@ -579,11 +653,14 @@ impl Plugin for Sandboxed {
         right: &mut [f32],
     ) {
         let n = left.len().min(right.len());
-        let sh = &*self.shared;
+        let (left, right) = (&mut left[..n], &mut right[..n]);
+        self.blocks.fetch_add(1, Ordering::Relaxed);
+        let shared = self.shared.clone();
+        let sh = &*shared;
         let h = sh.head();
         if self.crashed.load(Ordering::Relaxed) || n > sh.max_block {
             self.npoints = 0;
-            return self.silence(left, right);
+            return self.stand_in(left, right);
         }
         // Its own limit: the block's length and a millisecond (a plug-in slower than that is
         // late anyway), two seconds in an export. Inside an audio callback, no later than the
@@ -601,21 +678,19 @@ impl Plugin for Sandboxed {
         } else {
             start + 1_000_000 + n as u64 * 1_000_000_000 / ripple_engine::SAMPLE_RATE as u64
         };
-        // The last block's answer never came: the child is still on it, or stuck. Once (the
-        // block after one that was late), wait for it within this block's limit: it is
-        // usually just late, and this block then needn't be lost too. A child late again is
-        // stuck: bypassed at once while it stays so.
+        // The last block's answer never came: the child is still on it, or stuck. Rendered
+        // ahead, once (the block after one that was late), wait for it within this block's
+        // limit: it is usually just late, and this block then needn't be lost too. Inside a
+        // callback (M26), or a child late again (stuck), stand in at once: the callback
+        // doesn't wait for a child that is behind.
         if h.done.load(Ordering::Acquire) != self.job
-            && (self.missed > 1 || !self.answer(start, own))
+            && (live || self.missed > 1 || !self.answer(start, own))
         {
             self.npoints = 0;
-            self.missed = self.missed.saturating_add(1);
-            self.late.fetch_add(1, Ordering::Relaxed);
-            if ahead {
-                ripple_engine::ahead::note_late();
-            }
-            return self.silence(left, right);
+            self.missed_one(ahead);
+            return self.stand_in(left, right);
         }
+        self.conceal.keep_input(left, right);
         // SAFETY: the child doesn't touch the block between its answer and the next job.
         unsafe {
             let (l, r) = sh.audio(n);
@@ -652,15 +727,12 @@ impl Plugin for Sandboxed {
             self.missed = 0;
             // SAFETY: the child has answered this job and waits for the next.
             let (l, r) = unsafe { sh.audio(n) };
-            left[..n].copy_from_slice(l);
-            right[..n].copy_from_slice(r);
+            left.copy_from_slice(l);
+            right.copy_from_slice(r);
+            self.heard(left, right);
         } else {
-            self.missed = self.missed.saturating_add(1);
-            self.late.fetch_add(1, Ordering::Relaxed);
-            if ahead {
-                ripple_engine::ahead::note_late();
-            }
-            self.silence(left, right);
+            self.missed_one(ahead);
+            self.stand_in(left, right);
         }
     }
 
@@ -789,7 +861,11 @@ impl Plugin for Sandboxed {
                 spins = spins.wrapping_add(1);
                 if spins.is_multiple_of(256) {
                     let now = now_ns();
-                    let limit = if offline { own } else { wait_limit(now, own) };
+                    let limit = if offline {
+                        own
+                    } else {
+                        limit_from(now, start, own)
+                    };
                     if now > limit
                         || m.iter()
                             .flatten()
@@ -797,16 +873,25 @@ impl Plugin for Sandboxed {
                     {
                         break false;
                     }
-                    if share_core || now - start > YIELD_AFTER_NS {
+                    if share_core || (now - start > YIELD_AFTER_NS && !callback_waits(now, start)) {
                         std::thread::yield_now();
                     }
                 }
             }
         };
+        for s in m.iter().flatten() {
+            s.blocks.fetch_add(1, Ordering::Relaxed);
+        }
         if answered {
             RUNS.fetch_add(1, Ordering::Relaxed);
+            // Each member's result is in its own memory (each hands on a copy): kept for its
+            // stand-in. Every member was playing (`ready_for_run`), so none crossfades back.
             for s in m.iter_mut().flatten() {
                 s.missed = 0;
+                let sh = s.shared.clone();
+                // SAFETY: the run has answered: every child waits for its next job.
+                let (l, r) = unsafe { sh.audio(n) };
+                s.conceal.keep(l, r);
             }
             let last = m[k - 1].as_deref().expect("a member");
             // SAFETY: the last child has answered and waits for its next job.
@@ -819,7 +904,8 @@ impl Plugin for Sandboxed {
         // last of them's result is in its own memory). From the first that hasn't, each is
         // late; at each, take back its hand-off if its child hasn't taken it yet: then the
         // ones after it never get this block (their job numbers go back), else go on to the
-        // next, which has it or will (late too).
+        // next, which has it or will (late too). Each late one stands in with its own last
+        // sound, so the run's last plays the run's last block's sound, mirrored (M26).
         let mut late = false;
         let mut cut = false;
         for s in m.iter_mut().flatten() {
@@ -832,6 +918,7 @@ impl Plugin for Sandboxed {
                 let (l, r) = unsafe { s.shared.audio(n) };
                 left[..n].copy_from_slice(l);
                 right[..n].copy_from_slice(r);
+                s.heard(&mut left[..n], &mut right[..n]);
                 continue;
             } else {
                 late = true;
@@ -839,7 +926,7 @@ impl Plugin for Sandboxed {
                 cut = h.forward.swap(0, Ordering::AcqRel) != 0;
             }
             s.late.fetch_add(1, Ordering::Relaxed);
-            s.silence(left, right);
+            s.stand_in(&mut left[..n], &mut right[..n]);
         }
         if !live && !offline {
             ripple_engine::ahead::note_late();
@@ -877,6 +964,7 @@ pub struct SandboxControl {
     shared: Arc<Shared>,
     crashed: Arc<AtomicBool>,
     late: Arc<AtomicU64>,
+    blocks: Arc<AtomicU64>,
     /// The last state read from (or given to) the plug-in: what a reload brings back.
     last_state: Mutex<Vec<u8>>,
     /// Its slot in the list [`prewake`] reads.
@@ -894,9 +982,14 @@ impl SandboxControl {
         self.crashed.load(Ordering::Relaxed)
     }
 
-    /// Blocks the audio half bypassed (or left silent) because no answer came in time.
+    /// Blocks the audio half stood in for ([`conceal`]) because no answer came in time.
     pub fn late(&self) -> u64 {
         self.late.load(Ordering::Relaxed)
+    }
+
+    /// Blocks the audio half has played (answered or not), for the share that came late.
+    pub fn blocks(&self) -> u64 {
+        self.blocks.load(Ordering::Relaxed)
     }
 
     /// The child's process id.
@@ -1161,6 +1254,7 @@ pub fn spawn(
         shared: shared.clone(),
         crashed: crashed.clone(),
         late: Arc::new(AtomicU64::new(0)),
+        blocks: Arc::new(AtomicU64::new(0)),
         last_state: Mutex::new(Vec::new()),
         slot: None,
     };
@@ -1177,6 +1271,9 @@ pub fn spawn(
         shared,
         crashed,
         late: ctl.late.clone(),
+        blocks: ctl.blocks.clone(),
+        // The last 5.3 ms at least (a block, if longer) to mirror.
+        conceal: conceal::Conceal::new(max_block.max(256)),
         job: 0,
         missed: 0,
         offline: mode == Mode::Offline,
@@ -1785,6 +1882,38 @@ mod tests {
         // Its end marked: its own limit again.
         assert_eq!(
             wait_limit_at(next + ms / 2, own, next, next + ms / 4, period),
+            own
+        );
+    }
+
+    /// M26: a wait begun ahead (on a worker) that the next callback finds still going gives
+    /// up soon after that callback's start, which waits for it; one begun inside the callback
+    /// keeps the share.
+    #[test]
+    fn a_wait_begun_ahead_gives_up_soon_after_the_next_callback_starts() {
+        let ms = 1_000_000;
+        let period = 64 * 1_000_000_000 / 48_000; // 1.33 ms
+        let (start, end) = (10 * ms, 10 * ms + ms / 5);
+        let began = end + ms / 10;
+        let own = began + ms + period;
+        // Between callbacks: its own limit.
+        assert_eq!(wait_limit_from(began, began, own, start, end, period), own);
+        let next = start + period;
+        let grace = next + (period as f64 * AHEAD_GRACE) as u64;
+        let share = next + (period as f64 * CALLBACK_SHARE) as u64;
+        assert_eq!(
+            wait_limit_from(next + 1, began, own, next, end, period),
+            grace
+        );
+        assert!(grace < share);
+        // Begun inside the callback: the share, as before.
+        assert_eq!(
+            wait_limit_from(next + 1, next + 1, own, next, end, period),
+            share.min(own)
+        );
+        // Its end marked: its own limit again.
+        assert_eq!(
+            wait_limit_from(next + ms / 2, began, own, next, next + ms / 4, period),
             own
         );
     }

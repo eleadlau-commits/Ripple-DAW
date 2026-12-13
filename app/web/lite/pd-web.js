@@ -69,7 +69,9 @@ export function installPd(cls) {
   p.sendPatches = function sendPatches(texts) {
     this.pdSent ||= new Set();
     const fresh = [...new Set(texts)].filter((t) => typeof t === 'string' && t && !this.pdSent.has(t));
-    if (!fresh.length || !this.node) return;
+    if (!fresh.length) return;
+    // Before the engine runs: sent when it starts, ahead of the devices that play them.
+    if (!this.node) { for (const t of fresh) (this.pdWaiting ||= new Set()).add(t); return; }
     if (!this.pdState) this.pdLoad();
     for (const text of fresh) {
       this.pdSent.add(text);
