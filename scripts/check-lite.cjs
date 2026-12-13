@@ -5012,6 +5012,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // The controller surface (M23): a stand-in Push 2, in a page of its own.
     await require('./check-lite-surface.cjs')(browser, url, errors);
 
+    // The song in Rust (M28): 12,000 clips added one at a time, in a page of its own.
+    await require('./check-lite-songswitch.cjs')(browser, url, errors);
+
     // The first run (M24): the flow, a template that plays, the tour skipped for good, empty
     // states and the "+" menu's desktop-only devices, on a fresh profile of its own.
     await require('./check-firstrun.cjs')(browser, url, errors);

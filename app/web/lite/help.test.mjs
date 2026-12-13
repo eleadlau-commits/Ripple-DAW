@@ -258,6 +258,7 @@ const MERGED = {
     ['W6 Export Tempo and Time Signatures', /Export Tempo and Time Signatures/],
     ['W3 Stem separation as in Live 12.4', /Separate Stems for Time Selection/],
     ['W2 The bounce family', /Bounce Track in Place/],
+    ['songswitch The song in Rust', /song is now held in Rust/],
   ],
 };
 

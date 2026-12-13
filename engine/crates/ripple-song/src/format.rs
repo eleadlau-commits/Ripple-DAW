@@ -188,6 +188,32 @@ impl Song {
         Value::Obj(o).to_json()
     }
 
+    /// [`Song::save`] with the files given as JSON text (the page keeps the song's files
+    /// itself: [`Song::take_files`]), written in their place as they are.
+    pub fn save_with_files(&self, saved: f64, files_json: &str) -> String {
+        let mut o = Obj::new();
+        o.insert("format", Value::from(FORMAT));
+        o.insert("saved", Value::Num(saved));
+        o.insert("room", self.room.clone());
+        o.insert("items", Value::Arr(self.items.clone()));
+        o.insert("links", Value::Arr(self.links.clone()));
+        o.insert("comments", Value::Arr(self.comments.clone()));
+        let mut out = Value::Obj(o).to_json();
+        out.pop(); // the closing brace
+        out.push_str(",\"files\":");
+        out.push_str(files_json);
+        for (k, v) in self.head.iter() {
+            if k != "format" && k != "saved" && k != "files" {
+                out.push(',');
+                out.push_str(&Value::from(k.as_str()).to_json());
+                out.push(':');
+                out.push_str(&v.to_json());
+            }
+        }
+        out.push('}');
+        out
+    }
+
     /// `{ room, items, links, comments }` as JSON (what undo compares; the tests' snapshot).
     pub fn snapshot(&self) -> String {
         let mut o = Obj::new();

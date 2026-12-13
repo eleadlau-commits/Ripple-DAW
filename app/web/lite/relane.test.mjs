@@ -117,7 +117,7 @@ test('tracks renumbered in one step leave the engine as a fresh open of the song
     const post = a.e.node.port.postMessage;
     a.e.node.port.postMessage = (m) => { if (m.type === 'relane' || (m.type === 'batch' && (m.json || '').includes('"relane"'))) sent++; post(m); };
     const song = new Song(a.e);
-    song.world = s.world;
+    song.adopt(s.world);
     song.roomId = s.roomId;
     song.files = { 'm-fuzz': NOISE };
     song.reset();
