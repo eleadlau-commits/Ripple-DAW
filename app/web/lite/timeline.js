@@ -509,7 +509,8 @@ export class Timeline {
   }
 
   // Each track's envelope for the parameter its lane shows: a line through its points, or a
-  // dashed line at the set value when it has none. scene.auto: { key(lane), points(track), hot }.
+  // dashed line at the set value when it has none. scene.auto: { key(lane), points(track), hot,
+  // focus: the lane the keys edit, { lane, at, sel } }.
   drawAutomation(s) {
     const g = this.text, v = s.view, a = s.auto;
     g.font = '600 10px system-ui, sans-serif';
@@ -560,7 +561,31 @@ export class Timeline {
           g.beginPath();
           g.arc(x, Y(pv), hot ? 4.5 : 3, 0, Math.PI * 2);
           g.fill();
+          // The breakpoint selected from the keyboard (autokeys.js): ringed.
+          if (a.focus?.lane === t.lane && a.focus.sel === i) {
+            g.save();
+            g.strokeStyle = '#ffffff';
+            g.lineWidth = 2;
+            g.beginPath();
+            g.arc(x, Y(pv), 6.5, 0, Math.PI * 2);
+            g.stroke();
+            g.restore();
+          }
         });
+      }
+      // The focused lane's insert marker (autokeys.js): a line across the lane.
+      if (a.focus?.lane === t.lane) {
+        const x = Math.round(v.x(a.focus.at)) + 0.5;
+        g.save();
+        g.strokeStyle = '#ffffff';
+        g.globalAlpha = 0.85;
+        g.lineWidth = 1;
+        g.setLineDash([3, 2]);
+        g.beginPath();
+        g.moveTo(x, y + 2);
+        g.lineTo(x, y + TRACK_H - 2);
+        g.stroke();
+        g.restore();
       }
       g.restore();
       g.fillStyle = 'rgba(255,140,150,0.8)';

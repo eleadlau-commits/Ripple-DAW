@@ -135,6 +135,7 @@
   </label>
   <label class="check"><input id="export-normalise" type="checkbox"> Normalize (peak at -0.3 dB)</label>
   <label class="check"><input id="export-draft" type="checkbox"> Make it the song's draft (Flowstate plays it on Home)</label>
+  <label class="check" title="A MIDI file with the tempo map and time signatures over the exported range (no notes), next to the audio: bring both into another DAW, the audio unwarped, and its bars line up"><input id="export-tempo" type="checkbox"> Export Tempo and Time Signatures (&lt;name&gt; tempo.mid)</label>
   <p class="hint">48 kHz, rendered by the same engine you hear, faster than real time. A LUFS target drives the master limiter and keeps true peak at or under -1 dBTP.</p>
   <div class="progress" hidden><i></i></div>
   <div class="row"><button id="export-cancel" class="ghost">Cancel</button><button id="export-go" class="on">Export</button></div>

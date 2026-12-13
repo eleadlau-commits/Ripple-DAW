@@ -19,8 +19,11 @@ import { toTargetNative } from './render.js';
 import { stemList, stemName, soloMessages } from './stems.js';
 import { zip } from './zip.js';
 import { renderMode, realtimeLink, timeLeft } from './hwrender.js';
+import { writeTempoSmf, tempoFileName } from './smf.js';
 
 const NAME_KEY = 'ripple-lite:export-name';
+// Export Tempo and Time Signatures (Live 13): on or off, as last used.
+const TEMPO_KEY = 'ripple-lite:export-tempo';
 
 export function createExporter({ $, song, engine, ui, toast, range, makeDraft }) {
   let exporting = null; // the worker of the export in progress
@@ -153,6 +156,7 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     if ($('export-range').selectedOptions[0]?.disabled) $('export-range').value = 'song';
     if (sel && ui.range) $('export-range').value = 'selection';
     showOptions();
+    $('export-tempo').checked = localStorage.getItem(TEMPO_KEY) === '1';
     $('export-box').hidden = false;
     $('export-box').querySelector('.progress').hidden = true;
     // One desktop render at a time: one still running (even after Cancel) holds the button.
@@ -179,6 +183,9 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
   }
 
   const title = () => (song.room?.title || 'Untitled').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Untitled';
+  const withTempo = () => $('export-tempo').checked;
+  // The tempo map of start..end (seconds) as a MIDI file, for "Export Tempo and Time Signatures".
+  const tempoFile = (base, start, end) => ({ name: tempoFileName(base), bytes: writeTempoSmf({ name: song.room?.title || 'Untitled', tempo: L.tempoOf(song.room), start, end }), mime: 'audio/midi' });
   const progressBar = () => $('export-box').querySelector('.progress');
   const setProgress = (p) => {
     progressBar().firstChild.style.width = `${Math.round(p * 100)}%`;
@@ -232,6 +239,7 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     if (mode === 'refuse') return toast(L.HARDWARE_EXPORT_REFUSAL);
     realtime = mode === 'realtime';
     began = performance.now();
+    localStorage.setItem(TEMPO_KEY, withTempo() ? '1' : '0');
     if (!mx && L.renderMatrixOf(song.room).on) { L.setRenderMatrix(song.world, song.roomId, { ...L.renderMatrixOf(song.room), on: false }); song.dirty = true; }
     $('export-go').disabled = true;
     progressBar().hidden = false;
@@ -279,6 +287,10 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     const loud = Number.isFinite(m.lufs) ? ` · ${m.lufs.toFixed(1)} LUFS, ${(20 * Math.log10(m.truePeak)).toFixed(1)} dBTP` : '';
     toast(`Exported ${where}${loud}${over}`);
     window.ripple.lastExport = { name, path: where, bytes: m.bytes.byteLength, peak: m.peak, lufs: m.lufs, truePeak: m.truePeak };
+    if (withTempo()) {
+      const tf = tempoFile(title(), start, end);
+      window.ripple.lastExport.tempo = { name: tf.name, path: await deliver(tf.name, tf.bytes, tf.mime), bytes: tf.bytes.byteLength };
+    }
     if (draft) makeDraft(m.bytes, m.mime, name, end - start);
   }
 
@@ -299,6 +311,9 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
     }
     if (!exporting) return;
     const sizes = files.map((f) => ({ name: f.name, bytes: f.bytes.byteLength, peak: f.peak }));
+    // The tempo map goes with them (into the .zip too).
+    const tf = withTempo() ? tempoFile(title(), start, end) : null;
+    if (tf) files.push(tf);
     let where;
     if (!engine.native && $('export-zip').checked) {
       const z = zip(files.map((f) => ({ name: f.name, bytes: f.bytes })));
@@ -310,7 +325,8 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
       for (const f of files) where.push(await deliver(f.name, f.bytes, f.mime));
       window.ripple.lastExport = { files: sizes, paths: where };
     }
-    toast(`Exported ${files.length} stem${files.length > 1 ? 's' : ''}${engine.native ? ' into the song\'s Exports folder' : ''}: ${where.join(', ')}`);
+    if (tf) window.ripple.lastExport.tempo = { name: tf.name, bytes: tf.bytes.byteLength };
+    toast(`Exported ${sizes.length} stem${sizes.length > 1 ? 's' : ''}${engine.native ? ' into the song\'s Exports folder' : ''}: ${where.join(', ')}`);
   }
 
   // Desktop stems: rendered by the app's engine (with the plug-ins): in one pass tapped after
@@ -378,6 +394,9 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
       files.push(...out.map((f) => ({ ...f, range: r.name })));
     }
     const sizes = files.map((f) => ({ name: f.name, range: f.range, bytes: f.bytes.byteLength, peak: f.peak }));
+    // A tempo map for each range (named by it when there are several), with the audio.
+    const tempos = withTempo() ? ranges.map((r) => ({ ...tempoFile(ranges.length > 1 ? `${title()} ${r.name}` : title(), r.start, r.end), range: r.name })) : [];
+    for (const tf of tempos) files.push({ ...tf, name: unique(tf.name) });
     let where;
     if (!engine.native && $('export-zip').checked && files.length > 1) {
       const z = zip(files.map((f) => ({ name: f.name, bytes: f.bytes })));
@@ -389,7 +408,8 @@ export function createExporter({ $, song, engine, ui, toast, range, makeDraft })
       for (const f of files) where.push(await deliver(f.name, f.bytes, f.mime));
       window.ripple.lastExport = { matrix: true, files: sizes, paths: where };
     }
-    toast(`Exported ${files.length} file${files.length > 1 ? 's' : ''} (${ranges.length} range${ranges.length > 1 ? 's' : ''} × ${per} track${per > 1 ? 's' : ''})${engine.native ? ' into the song\'s Exports folder' : ''}: ${where.join(', ')}`);
+    if (tempos.length) window.ripple.lastExport.tempo = files.slice(-tempos.length).map((f) => ({ name: f.name, range: f.range, bytes: f.bytes.byteLength }));
+    toast(`Exported ${sizes.length} file${sizes.length > 1 ? 's' : ''}${tempos.length ? ` and ${tempos.length} tempo map${tempos.length > 1 ? 's' : ''}` : ''} (${ranges.length} range${ranges.length > 1 ? 's' : ''} × ${per} track${per > 1 ? 's' : ''})${engine.native ? ' into the song\'s Exports folder' : ''}: ${where.join(', ')}`);
   }
 
   // One range of the matrix through the desktop engine: the master (if ticked) and the stems.

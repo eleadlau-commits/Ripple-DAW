@@ -11,6 +11,8 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 - Every device's settings, ranges, parameters and presets are now written once, in the engine, and the page's device data is made from them (nothing changes in your songs).
 - Plug-ins with a sidechain input can be keyed by any track, as the Compressor can, in the app or in a sandbox.
 - Instruments with more outputs play each pair on its own track: Audio From picks the track, then "Kit 3-4".
+- Automation from the keyboard, as in Live 12.2: click a lane, then arrows walk the grid, Enter makes or picks a point, Tab steps, typing sets its value.
+- Export Tempo and Time Signatures: Export adds `<name> tempo.mid` with the range's tempo map and meters, so the audio lines up in another DAW.
 
 ## M26 · December 2026
 
