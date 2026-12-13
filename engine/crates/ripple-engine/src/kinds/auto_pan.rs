@@ -15,6 +15,7 @@
 //! registry ([`crate::kinds`]) by one line. The page's side is one module too
 //! (`core/devices/auto-pan.js`). `docs/devices.md` walks through it.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::effects::{synced_phase, Clock, Shape};
 use ripple_dsp::lfo::lfo_step_at;
@@ -29,11 +30,51 @@ pub const CODE: u16 = 22;
 /// order).
 pub const FLOATS: usize = AUTO_PAN_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/autoPan.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 22,
+    key: "autoPan",
+    name: "Auto Pan",
+    role: crate::chain::Role::Audio,
+    about: "Moves the sound between left and right with two LFOs, one for each side. Amount sets how deep it goes, and Sync puts the rate on the song’s beat. Phase sets how far apart the two sides move: at 0 both move together, which makes a tremolo. Push squares the wave off for a harder switch.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("amount", "Amount", 0.0, 1.0, 0.5, "%")
+            .param("Auto Pan amount"),
+        Field::choice("shape", "Shape", &["sine", "triangle", "sawUp", "sawDown", "square", "random"], 0),
+        Field::flag("sync", "Sync", true),
+        Field::log("rate", "Rate", 0.01, 40.0, 1.0, "Hz")
+            .param("Auto Pan rate"),
+        Field::linear("beats", "Beats", 0.03125, 16.0, 1.0, ""),
+        Field::linear("phase", "Phase", 0.0, 360.0, 180.0, "°")
+            .param("Auto Pan phase"),
+        Field::linear("offset", "Offset", 0.0, 360.0, 0.0, "°")
+            .param("Auto Pan offset"),
+        Field::linear("push", "Push", 0.0, 1.0, 0.0, "%")
+            .param("Auto Pan shape"),
+        Field::flag("invert", "Invert", false),
+    ],
+    presets: &[
+        ("Eighth Note Pan", &[("beats", Value::Num(0.5)), ("amount", Value::Num(0.8))]),
+        ("Slow Wide Pan", &[("sync", Value::Flag(false)), ("rate", Value::Num(0.25)), ("amount", Value::Num(1.0))]),
+        ("Tremolo Sixteenths", &[("beats", Value::Num(0.25)), ("phase", Value::Num(0.0)), ("shape", Value::Name("square")), ("push", Value::Num(0.3)), ("amount", Value::Num(0.7))]),
+        ("Random Pan", &[("beats", Value::Num(0.25)), ("shape", Value::Name("random")), ("amount", Value::Num(0.6))]),
+    ],
+    check: Check {
+        card: "autopan",
+        heard: &[("amount", Value::Num(1.0)), ("sync", Value::Flag(false)), ("rate", Value::Num(0.01)), ("offset", Value::Num(270.0)), ("phase", Value::Num(0.0))],
+    },
+    round_trip: Some(|v| AutoPanSettings::from_floats(v).map(|s| s.to_floats().to_vec()).unwrap_or_default()),
+    ..Manifest::NONE
+};
+
 /// Its kind: code, the page's `kind` name, numbers, role, and how to make one (control side).
 /// With its row in the bench and the speed gate.
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "autoPan", FLOATS, Role::Audio, |m| {
     Box::new(AutoPanUnit(AutoPan::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Auto Pan (synced square, pushed)", || {
     AutoPanSettings {
         on: true,

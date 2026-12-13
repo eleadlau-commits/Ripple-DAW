@@ -6,7 +6,8 @@
 //
 //   pdMidi { patch: { name, text }, p1..p16 (0..1) }  (core/devices/pd-patch.js)
 import { registerDevice } from './registry.js';
-import { HASH_FIELDS, PARAM_FIELDS, PATCH_PARAMS, patchSettingsOf, hashFloats, factory, patchParamName, withPatch } from './pd-patch.js';
+import generated from './generated/pdMidi.js';
+import { patchSettingsOf, hashFloats, factory, patchParamName, withPatch } from './pd-patch.js';
 import { libraryFor } from './pd-library.js';
 
 // The bundled library's patches of this kind, as presets (app/web/patches).
@@ -17,12 +18,10 @@ const DEFAULT = factory('transpose');
 export const pdMidiOf = (x) => ({ on: x?.on !== false, ...patchSettingsOf(x, DEFAULT.patch) });
 
 export default registerDevice({
-  key: 'pdMidi',
-  about: 'A Pure Data patch among the MIDI effects. Notes and controllers go into the patch, and what it sends out plays on to the instrument. Its param receivers become the device’s knobs. It plays in the browser and the desktop app.',
+  ...generated,
   kind: {
-    code: 39, name: 'Patch MIDI Effect', role: 'midi', settings: (x) => pdMidiOf(x),
-    layout: ['on', ...HASH_FIELDS, ...PARAM_FIELDS],
-    params: PATCH_PARAMS,
+    ...generated.kind,
+    settings: (x) => pdMidiOf(x),
     paramName: patchParamName,
     floats: (d, _ctx, v) => { v.splice(1, 4, ...hashFloats(d.patch)); return v; },
   },

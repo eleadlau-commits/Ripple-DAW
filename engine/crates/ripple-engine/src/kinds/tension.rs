@@ -55,6 +55,7 @@
 //! the note, slides the bow along the string and presses it harder.
 
 const FS: f32 = crate::SAMPLE_RATE as f32;
+use ripple_device_sdk::{Field, Manifest};
 use ripple_dsp::smooth::rescale_pole;
 /// How many numbers [`TensionSettings::from_floats`] reads.
 pub const TENSION_FLOATS: usize = 31;
@@ -1210,14 +1211,86 @@ pub const CODE: u8 = 8;
 /// Its parameters' holder's code ([`crate::chain::KindInfo::instrument_params`]): the page's
 /// `tension` kind code.
 pub const PARAMS: u16 = 105;
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/tension.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 105,
+    key: "tension",
+    name: "Tension",
+    role: crate::chain::Role::Params,
+    about: "A modelled string that is bowed, struck by a hammer or plucked. The exciter, the string’s damping and stiffness, and a body (guitar, violin, cello or piano) shape the sound. Vibrato and sympathetic strings add life, and MPE pressure and slide can play into the string.",
+    tags: &["instrument", "tension", "string", "strings", "bowed", "plucked", "hammered", "physical", "model", "cello", "violin", "guitar"],
+    fields: &[
+        Field::choice("exciter", "Exciter", &["bow", "hammer", "plectrum"], 0),
+        Field::linear("position", "Excite position", 0.0, 1.0, 0.2, "%")
+            .param("Tension excite position"),
+        Field::linear("velocity", "Excite force", 0.0, 1.0, 0.6, "%")
+            .param("Tension excite force"),
+        Field::linear("bowPressure", "Bow pressure", 0.0, 1.0, 0.5, "%")
+            .param("Tension bow pressure"),
+        Field::linear("bowSpeed", "Bow speed", 0.0, 1.0, 0.5, "%")
+            .param("Tension bow speed"),
+        Field::linear("bowAttack", "Bow attack", 0.0, 1.0, 0.3, "%")
+            .param("Tension bow attack"),
+        Field::linear("hammerMass", "Hammer mass", 0.0, 1.0, 0.4, "%")
+            .param("Tension hammer mass"),
+        Field::linear("hammerStiffness", "Hammer stiffness", 0.0, 1.0, 0.5, "%")
+            .param("Tension hammer stiffness"),
+        Field::linear("pickProtrusion", "Pick protrusion", 0.0, 1.0, 0.5, "%")
+            .param("Tension pick protrusion"),
+        Field::linear("pickStiffness", "Pick stiffness", 0.0, 1.0, 0.5, "%")
+            .param("Tension pick stiffness"),
+        Field::linear("decay", "Decay", 0.0, 1.0, 0.5, "%")
+            .param("Tension decay"),
+        Field::linear("damping", "Damping", 0.0, 1.0, 0.4, "%")
+            .param("Tension damping"),
+        Field::linear("inharmonic", "Inharmonicity", 0.0, 1.0, 0.1, "%")
+            .param("Tension inharmonicity"),
+        Field::linear("termination", "Termination", 0.0, 1.0, 0.6, "%")
+            .param("Tension termination"),
+        Field::int("octave", "Octave", -3.0, 3.0, 0.0),
+        Field::linear("fine", "Fine tune", -100.0, 100.0, 0.0, "ct")
+            .param("Tension fine tune"),
+        Field::linear("pickup", "Pickup", 0.0, 1.0, 0.3, "%")
+            .param("Tension pickup"),
+        Field::linear("damper", "Damper", 0.0, 1.0, 0.5, "%")
+            .param("Tension damper"),
+        Field::linear("damperTone", "Damper tone", 0.0, 1.0, 0.5, "%")
+            .param("Tension damper tone"),
+        Field::choice("body", "Body", &["off", "guitar", "violin", "cello", "piano"], 1),
+        Field::linear("bodySize", "Body size", 0.0, 1.0, 0.5, "%")
+            .param("Tension body size"),
+        Field::linear("bodyDecay", "Body decay", 0.0, 1.0, 0.4, "%")
+            .param("Tension body decay"),
+        Field::linear("bodyMix", "Body mix", 0.0, 1.0, 0.4, "%")
+            .param("Tension body mix"),
+        Field::linear("vibRate", "Vibrato rate", 0.0, 12.0, 5.0, "Hz")
+            .param("Tension vibrato rate"),
+        Field::linear("vibDepth", "Vibrato depth", 0.0, 100.0, 0.0, "ct")
+            .param("Tension vibrato depth"),
+        Field::linear("vibDelay", "Vib Delay", 0.0, 2.0, 0.3, ""),
+        Field::linear("sympathetic", "Sympathetic", 0.0, 1.0, 0.0, "%")
+            .param("Tension sympathetic"),
+        Field::choice("symTuning", "Sym Tuning", &["open", "fifths"], 0),
+        Field::linear("mpePressure", "Mpe Pressure", 0.0, 1.0, 0.7, ""),
+        Field::linear("mpeSlide", "Mpe Slide", 0.0, 1.0, 0.5, ""),
+        Field::linear("gain", "Volume", -60.0, 12.0, -6.0, "dB")
+            .param("Tension volume"),
+    ],
+    round_trip: Some(|v| TensionSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[crate::chain::KindInfo] = &[crate::chain::KindInfo::instrument_params(
     PARAMS,
     "tensionParams",
     CODE,
     TENSION_FLOATS,
-)];
+)
+.manifest(&MANIFEST)];
 pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
     &[crate::instrument::InstrumentInfo {
+    manifest: Some(&MANIFEST),
         code: CODE,
         name: "tension",
         floats: TENSION_FLOATS,

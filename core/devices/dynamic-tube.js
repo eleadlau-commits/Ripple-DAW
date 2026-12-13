@@ -8,26 +8,14 @@
 // modeling vacuum-tube guitar amplifiers", Computer Music Journal 33(2), 2009; Yeh, Abel and
 // Smith, DAFx-07. See THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp, pick } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf, LISTS } from './generated/dynamicTube.js';
 
-export const TUBES = ['a', 'b', 'c'];
+export const TUBES = LISTS.tube;
 
 // ---- Settings ----
 
-export function dynamicTubeOf(x) {
-  return {
-    on: x?.on !== false,
-    drive: clamp(num(x?.drive, 6), -12, 36),
-    tube: pick(TUBES, x?.tube, 'a'),
-    bias: clamp(num(x?.bias, 0.3), 0, 1),
-    envelope: clamp(num(x?.envelope, 0), -3, 3),
-    attack: clamp(num(x?.attack, 10), 0.1, 1000),
-    release: clamp(num(x?.release, 200), 1, 3000),
-    tone: clamp(num(x?.tone, 0), -1, 1),
-    output: clamp(num(x?.output, 0), -36, 12),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-  };
-}
+export const dynamicTubeOf = settingsOf;
 
 // ---- Its picture as numbers ----
 
@@ -88,24 +76,6 @@ function card({ device, fxKit, scope, grid, line, group, card: lay, on }) {
 }
 
 export default registerDevice({
-  key: 'dynamicTube',
-  about: 'Tube-style saturation whose bias moves with the input level. Tube A stays clean until it is pushed hard, B bends sooner, C is rough. Bias pushes the curve off centre, Envelope makes the level move the bias, and Tone tilts the result brighter or darker.',
-  kind: {
-    code: 89, name: 'Dynamic Tube', role: 'audio', settings: (x) => dynamicTubeOf(x),
-    // TubeSettings::from_floats order; the tube goes as its index.
-    layout: ['on', 'drive', ['tube', TUBES], 'bias', 'envelope', 'attack', 'release', 'tone', 'output', 'mix'],
-    params: [
-      kp('drive', 'Dynamic Tube drive', -12, 36, 'dB'), kp('bias', 'Dynamic Tube bias', 0, 1), kp('envelope', 'Dynamic Tube envelope', -3, 3),
-      kp('tone', 'Dynamic Tube tone', -1, 1), kp('output', 'Dynamic Tube output', -36, 12, 'dB'), kp('mix', 'Dynamic Tube dry/wet', 0, 1),
-    ],
-  },
+  ...generated,
   card,
-  check: { card: 'dynamic-tube', heard: { drive: 36, tube: 'c', output: -24 } },
-  presets: [
-    ['Warm Glow', { tube: 'a', drive: 9, bias: 0.4, tone: -0.2 }],
-    ['Breathing Drums', { tube: 'b', drive: 12, bias: 0.1, envelope: 2, attack: 5, release: 120 }],
-    ['Rattle', { tube: 'c', drive: 18, bias: 0.7, output: -6 }],
-    ['Clean Until Loud', { tube: 'a', drive: 4, bias: 0, envelope: 1.5 }],
-    ['Parallel Grit', { tube: 'c', drive: 24, mix: 0.35, output: -6 }],
-  ],
 });

@@ -12,6 +12,7 @@
 //!
 //! As Max for Live's CV Clock In and Out (CV Tools, studied through Ableton's public pages only).
 
+use ripple_device_sdk::{Check, Field, Manifest, Saved, Value};
 use super::cv_io::{self, board_slot, board_write, in_channel, out_channel};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
@@ -28,10 +29,72 @@ const FS: f64 = crate::SAMPLE_RATE as f64;
 /// The pulses a quarter note either can use.
 pub const PPQN: [u32; 8] = [1, 2, 4, 8, 12, 16, 24, 48];
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/cvClockIn.js`) and the plug-in's fields come from it.
+pub const CLOCK_IN_MANIFEST: Manifest = Manifest {
+    code: 118,
+    key: "cvClockIn",
+    name: "CV Clock In",
+    role: crate::chain::Role::Audio,
+    about: "Listens to a clock pulse from a modular on an interface input. When it follows, the song’s tempo follows the clock. A rising edge past the threshold counts as a pulse. Desktop app only.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::int("input", "Input", 0.0, 32.0, 0.0),
+        Field::choice("ppqn", "Ppqn", &["1", "2", "4", "8", "12", "16", "24", "48"], 6).saved(Saved::NumericChoice),
+        Field::linear("threshold", "Threshold", 0.1, 10.0, 1.0, "V")
+            .param("CV Clock In threshold"),
+        Field::flag("follow", "Follow", true),
+    ],
+    presets: &[
+        ("24 PPQN", &[("input", Value::Num(1.0)), ("ppqn", Value::Num(24.0))]),
+        ("Quarter Notes", &[("input", Value::Num(1.0)), ("ppqn", Value::Num(1.0))]),
+        ("Sixteenths", &[("input", Value::Num(1.0)), ("ppqn", Value::Num(4.0))]),
+    ],
+    check: Check {
+        card: "cv-clock-in",
+        heard: &[],
+    },
+    round_trip: Some(|v| ClockInSettings::from_floats(v).map(|s| s.to_floats().to_vec()).unwrap_or_default()),
+    ..Manifest::NONE
+};
+
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/cvClockOut.js`) and the plug-in's fields come from it.
+pub const CLOCK_OUT_MANIFEST: Manifest = Manifest {
+    code: 119,
+    key: "cvClockOut",
+    name: "CV Clock Out",
+    role: crate::chain::Role::Audio,
+    about: "Sends the song’s beat to a modular as clock pulses on an interface output, with a reset pulse when playback starts and a run gate while it plays. Set the pulses per quarter note and their width. Desktop app only.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::int("out", "Out", 0.0, 32.0, 0.0),
+        Field::choice("ppqn", "Ppqn", &["1", "2", "4", "8", "12", "16", "24", "48"], 6).saved(Saved::NumericChoice),
+        Field::linear("width", "Width", 0.01, 0.99, 0.5, "")
+            .param("CV Clock Out width"),
+        Field::linear("level", "Level", 0.0, 10.0, 5.0, "V")
+            .param("CV Clock Out level"),
+        Field::int("reset", "Reset", 0.0, 32.0, 0.0),
+        Field::int("run", "Run", 0.0, 32.0, 0.0),
+    ],
+    presets: &[
+        ("24 PPQN Clock", &[("out", Value::Num(3.0)), ("ppqn", Value::Num(24.0))]),
+        ("Sixteenths, Reset and Run", &[("out", Value::Num(3.0)), ("ppqn", Value::Num(4.0)), ("reset", Value::Num(4.0)), ("run", Value::Num(5.0))]),
+        ("Quarter Note Triggers", &[("out", Value::Num(3.0)), ("ppqn", Value::Num(1.0)), ("width", Value::Num(0.05))]),
+    ],
+    check: Check {
+        card: "cv-clock-out",
+        heard: &[],
+    },
+    round_trip: Some(|v| ClockOutSettings::from_floats(v).map(|s| s.to_floats().to_vec()).unwrap_or_default()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[
     KindInfo::new(CLOCK_IN, "cvClockIn", IN_FLOATS, Role::Audio, |m| {
         Box::new(ClockInUnit::at_rate(m.max_block, m.sample_rate))
     })
+.manifest(&CLOCK_IN_MANIFEST)
     .bench("CV Clock In (24 PPQN)", || {
         ClockInSettings {
             input: 1,
@@ -43,6 +106,7 @@ pub const KINDS: &[KindInfo] = &[
     KindInfo::new(CLOCK_OUT, "cvClockOut", OUT_FLOATS, Role::Audio, |m| {
         Box::new(ClockOutUnit::new(m.max_block))
     })
+.manifest(&CLOCK_OUT_MANIFEST)
     .bench("CV Clock Out (24 PPQN, reset, run)", || {
         ClockOutSettings {
             out: 3,

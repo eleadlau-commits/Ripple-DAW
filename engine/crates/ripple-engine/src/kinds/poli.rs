@@ -13,6 +13,7 @@
 //! Every voice is a fixed-size struct and the chorus's line is made with the instrument: nothing
 //! allocates while it plays.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::KindInfo;
 use crate::drift::{pick_voice, poly_blep};
 use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
@@ -27,12 +28,89 @@ pub const CODE: u8 = 16;
 /// Its parameters' holder's code ([`KindInfo::instrument_params`]).
 pub const PARAMS: u16 = 110;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/poli.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 110,
+    key: "poli",
+    name: "Poli",
+    role: crate::chain::Role::Params,
+    about: "A polyphonic analogue-style synth: one oscillator per voice mixing saw, pulse, sub and noise. The sound goes through a high pass and a resonant 24 dB low pass with one envelope. A delayed LFO and a stereo chorus finish it.",
+    tags: &["instrument", "poli", "synth", "polyphonic", "analog", "juno", "pwm", "chorus", "pad", "strings", "brass"],
+    fields: &[
+        Field::linear("saw", "Saw", 0.0, 1.0, 0.8, "%")
+            .param("Poli saw"),
+        Field::linear("pulse", "Pulse", 0.0, 1.0, 0.0, "%")
+            .param("Poli pulse"),
+        Field::linear("width", "Pulse width", 0.0, 1.0, 0.3, "%")
+            .param("Poli pulse width"),
+        Field::linear("pwm", "PWM", 0.0, 1.0, 0.0, "%")
+            .param("Poli PWM"),
+        Field::linear("sub", "Sub", 0.0, 1.0, 0.3, "%")
+            .param("Poli sub"),
+        Field::linear("noise", "Noise", 0.0, 1.0, 0.0, "%")
+            .param("Poli noise"),
+        Field::int("octave", "Octave", -2.0, 2.0, 0.0),
+        Field::linear("detune", "Detune", 0.0, 50.0, 0.0, "ct")
+            .param("Poli detune"),
+        Field::linear("hpf", "High pass", 0.0, 1.0, 0.0, "%")
+            .param("Poli high pass"),
+        Field::log("cutoff", "Cutoff", 20.0, 20000.0, 2200.0, "Hz")
+            .param("Poli cutoff"),
+        Field::linear("resonance", "Resonance", 0.0, 1.0, 0.25, "%")
+            .param("Poli resonance"),
+        Field::linear("env", "Filter envelope", -1.0, 1.0, 0.3, "")
+            .param("Poli filter envelope"),
+        Field::linear("lfoFilter", "LFO to filter", 0.0, 1.0, 0.0, "%")
+            .param("Poli LFO to filter"),
+        Field::linear("key", "Key tracking", 0.0, 1.0, 0.5, "%")
+            .param("Poli key tracking"),
+        Field::log("attack", "Attack", 0.5, 20000.0, 5.0, "ms")
+            .param("Poli attack"),
+        Field::log("decay", "Decay", 1.0, 20000.0, 600.0, "ms")
+            .param("Poli decay"),
+        Field::linear("sustain", "Sustain", 0.0, 1.0, 0.6, "%")
+            .param("Poli sustain"),
+        Field::log("release", "Release", 1.0, 20000.0, 350.0, "ms")
+            .param("Poli release"),
+        Field::flag("gate", "Gate", false),
+        Field::log("lfoRate", "LFO rate", 0.1, 30.0, 3.0, "Hz")
+            .param("Poli LFO rate"),
+        Field::linear("lfoDelay", "LFO delay", 0.0, 5000.0, 300.0, "ms")
+            .param("Poli LFO delay"),
+        Field::linear("vibrato", "Vibrato", 0.0, 1.0, 0.0, "%")
+            .param("Poli vibrato"),
+        Field::choice("chorus", "Chorus", &["off", "I", "II", "I+II"], 1),
+        Field::linear("velocity", "Velocity", 0.0, 1.0, 0.5, "%")
+            .param("Poli velocity"),
+        Field::linear("glide", "Glide", 0.0, 2000.0, 0.0, "ms")
+            .param("Poli glide"),
+        Field::flag("mono", "Mono", false),
+        Field::linear("gain", "Volume", -60.0, 12.0, -12.0, "dB")
+            .param("Poli volume"),
+    ],
+    presets: &[
+        ("Poli Brass", &[]),
+        ("Juno Strings", &[("saw", Value::Num(0.8)), ("pulse", Value::Num(0.3)), ("pwm", Value::Num(0.4)), ("sub", Value::Num(0.0)), ("cutoff", Value::Num(3500.0)), ("resonance", Value::Num(0.1)), ("env", Value::Num(0.1)), ("attack", Value::Num(350.0)), ("decay", Value::Num(1500.0)), ("sustain", Value::Num(0.85)), ("release", Value::Num(1200.0)), ("chorus", Value::Name("I+II"))]),
+        ("PWM Pad", &[("saw", Value::Num(0.0)), ("pulse", Value::Num(0.9)), ("width", Value::Num(0.4)), ("pwm", Value::Num(0.7)), ("lfoRate", Value::Num(0.6)), ("lfoDelay", Value::Num(0.0)), ("sub", Value::Num(0.2)), ("cutoff", Value::Num(2400.0)), ("env", Value::Num(0.1)), ("attack", Value::Num(600.0)), ("sustain", Value::Num(0.9)), ("release", Value::Num(1500.0)), ("chorus", Value::Name("II"))]),
+        ("Hoover Stab", &[("saw", Value::Num(1.0)), ("pulse", Value::Num(0.5)), ("pwm", Value::Num(0.8)), ("lfoRate", Value::Num(6.0)), ("detune", Value::Num(25.0)), ("cutoff", Value::Num(6000.0)), ("env", Value::Num(-0.2)), ("attack", Value::Num(2.0)), ("decay", Value::Num(300.0)), ("sustain", Value::Num(0.7)), ("release", Value::Num(200.0)), ("glide", Value::Num(120.0)), ("chorus", Value::Name("I+II"))]),
+        ("Poly Bass", &[("saw", Value::Num(0.7)), ("sub", Value::Num(0.8)), ("octave", Value::Num(-1.0)), ("cutoff", Value::Num(500.0)), ("resonance", Value::Num(0.45)), ("env", Value::Num(0.5)), ("decay", Value::Num(250.0)), ("sustain", Value::Num(0.3)), ("release", Value::Num(120.0)), ("chorus", Value::Name("off"))]),
+        ("Soft Keys", &[("saw", Value::Num(0.0)), ("pulse", Value::Num(0.6)), ("width", Value::Num(0.1)), ("sub", Value::Num(0.3)), ("cutoff", Value::Num(1500.0)), ("env", Value::Num(0.45)), ("decay", Value::Num(900.0)), ("sustain", Value::Num(0.2)), ("release", Value::Num(500.0)), ("velocity", Value::Num(0.8)), ("chorus", Value::Name("I"))]),
+        ("Mono Lead", &[("saw", Value::Num(0.9)), ("pulse", Value::Num(0.3)), ("detune", Value::Num(12.0)), ("cutoff", Value::Num(3000.0)), ("resonance", Value::Num(0.35)), ("env", Value::Num(0.3)), ("vibrato", Value::Num(0.2)), ("lfoRate", Value::Num(5.5)), ("lfoDelay", Value::Num(500.0)), ("mono", Value::Flag(true)), ("glide", Value::Num(80.0)), ("chorus", Value::Name("off"))]),
+    ],
+    // The order the page writes its settings in.
+    saved_order: &["saw", "pulse", "width", "pwm", "sub", "noise", "octave", "detune", "hpf", "cutoff", "resonance", "env", "lfoFilter", "key", "attack", "decay", "sustain", "release", "lfoRate", "lfoDelay", "vibrato", "velocity", "glide", "gain", "gate", "mono", "chorus"],
+    round_trip: Some(|v| PoliSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     PARAMS,
     "poliParams",
     CODE,
     POLI_FLOATS,
 )
+.manifest(&MANIFEST)
 .bench(
     "Poli (saw, pulse with PWM, sub, chorus I + II, a hit every 1/16)",
     || {
@@ -46,6 +124,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     },
 )];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "poli",
     floats: POLI_FLOATS,

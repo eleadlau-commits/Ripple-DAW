@@ -9,6 +9,7 @@
 //! ([`crate::Command::SetInstrumentMemory`]); in the browser, until the page has loaded Pd (or if
 //! it isn't built), it is silent.
 
+use ripple_device_sdk::{Field, Manifest};
 use super::pd_effect::{load_at, patch_at, Held};
 use crate::chain::{KindInfo, Memory};
 use crate::instrument::{Instrument, InstrumentInfo};
@@ -24,12 +25,63 @@ pub const PARAMS: u16 = 109;
 /// The patch's number (four numbers of 16 bits), then each parameter's position 0..1.
 pub const FLOATS: usize = 4 + MAX_PARAMS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/pdInstrument.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 109,
+    key: "pdInstrument",
+    name: "Patch Instrument",
+    role: crate::chain::Role::Params,
+    about: "A Pure Data patch as the track’s instrument. Notes and controllers go into the patch, and its audio output is the track’s sound. Its param receivers become the device’s knobs. It plays in the browser and the desktop app.",
+    tags: &["instrument", "patch", "pure", "data", "pd", "max", "for", "live", "synth"],
+    fields: &[
+        Field::linear("patch0", "Patch 0", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("patch1", "Patch 1", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("patch2", "Patch 2", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("patch3", "Patch 3", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("p1", "Parameter 1", 0.0, 1.0, 0.03807615230460922, "%")
+            .param("Parameter 1"),
+        Field::linear("p2", "Parameter 2", 0.0, 1.0, 0.24050632911392406, "%")
+            .param("Parameter 2"),
+        Field::linear("p3", "Parameter 3", 0.0, 1.0, 0.5, "%")
+            .param("Parameter 3"),
+        Field::linear("p4", "Parameter 4", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 4"),
+        Field::linear("p5", "Parameter 5", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 5"),
+        Field::linear("p6", "Parameter 6", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 6"),
+        Field::linear("p7", "Parameter 7", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 7"),
+        Field::linear("p8", "Parameter 8", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 8"),
+        Field::linear("p9", "Parameter 9", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 9"),
+        Field::linear("p10", "Parameter 10", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 10"),
+        Field::linear("p11", "Parameter 11", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 11"),
+        Field::linear("p12", "Parameter 12", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 12"),
+        Field::linear("p13", "Parameter 13", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 13"),
+        Field::linear("p14", "Parameter 14", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 14"),
+        Field::linear("p15", "Parameter 15", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 15"),
+        Field::linear("p16", "Parameter 16", 0.0, 1.0, 0.0, "%")
+            .param("Parameter 16"),
+    ],
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     PARAMS,
     "pdInstrumentParams",
     CODE,
     FLOATS,
 )
+.manifest(&MANIFEST)
 .instrument_memory(Memory {
     key: |v| patch_at(v, 0),
     make: |v| load_at(v, 0),
@@ -41,6 +93,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     v
 })];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "pdInstrument",
     floats: FLOATS,

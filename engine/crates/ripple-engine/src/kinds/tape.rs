@@ -20,6 +20,7 @@
 //! are left out (the engine runs in float and flushes denormals instead). Nothing is
 //! allocated.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 #[cfg(test)]
@@ -32,10 +33,44 @@ use crate::SAMPLE_RATE;
 pub const CODE: u16 = 93;
 pub const FLOATS: usize = TAPE_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/tape.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 93,
+    key: "tape",
+    name: "Tape",
+    role: crate::chain::Role::Audio,
+    about: "Tape saturation, ported from Airwindows Tape. Slam drives the sound into a gentle tape curve with a low-end head bump and a soft clip at the top. Output sets the level and Dry/Wet blends in the clean sound.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("slam", "Slam", -12.0, 12.0, 0.0, "dB")
+            .param("Tape slam"),
+        Field::linear("bump", "Head bump", 0.0, 1.0, 0.5, "%")
+            .param("Tape head bump"),
+        Field::linear("output", "Output", -24.0, 12.0, 0.0, "dB")
+            .param("Tape output"),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("Tape dry/wet"),
+    ],
+    presets: &[
+        ("Gentle Glue", &[("slam", Value::Num(2.0)), ("bump", Value::Num(0.3))]),
+        ("Slammed", &[("slam", Value::Num(9.0)), ("bump", Value::Num(0.6)), ("output", Value::Num(-4.0))]),
+        ("Low Bump", &[("bump", Value::Num(1.0))]),
+        ("Parallel Tape", &[("slam", Value::Num(8.0)), ("mix", Value::Num(0.5))]),
+    ],
+    check: Check {
+        card: "tape",
+        heard: &[("output", Value::Num(-12.0))],
+    },
+    round_trip: Some(|v| TapeSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 /// Its kind, with its row in the bench and the speed gate.
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "tape", FLOATS, Role::Audio, |m| {
     Box::new(TapeUnit(Tape::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Tape (slammed +6 dB, head bump)", || {
     TapeSettings {
         slam_db: 6.0,

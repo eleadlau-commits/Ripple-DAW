@@ -14,6 +14,7 @@
 //!
 //! Nothing is allocated.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::devices::fast_tanh;
 use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
@@ -28,9 +29,49 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 68;
 pub const FLOATS: usize = OVERDRIVE_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/overdrive.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 68,
+    key: "overdrive",
+    name: "Overdrive",
+    role: crate::chain::Role::Audio,
+    about: "A pedal-style distortion. A band pass picks the part of the sound that breaks up (Freq and Width), and Drive pushes it into a soft clipper. Tone opens or darkens it, and Dynamics brings back the rise and fall of what you played.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::log("freq", "Freq", 50.0, 20000.0, 1000.0, "Hz")
+            .param("Overdrive freq"),
+        Field::linear("width", "Width", 0.5, 9.0, 6.0, "")
+            .param("Overdrive width"),
+        Field::linear("drive", "Drive", 0.0, 1.0, 0.5, "%")
+            .param("Overdrive drive"),
+        Field::linear("tone", "Tone", 0.0, 1.0, 0.5, "%")
+            .param("Overdrive tone"),
+        Field::linear("dynamics", "Dynamics", 0.0, 1.0, 0.5, "%")
+            .param("Overdrive dynamics"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, ""),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("Overdrive dry/wet"),
+    ],
+    presets: &[
+        ("Screamer", &[("freq", Value::Num(900.0)), ("width", Value::Num(3.0)), ("drive", Value::Num(0.6)), ("tone", Value::Num(0.55)), ("dynamics", Value::Num(0.3))]),
+        ("Bass Grit", &[("freq", Value::Num(300.0)), ("width", Value::Num(5.0)), ("drive", Value::Num(0.4)), ("tone", Value::Num(0.35)), ("mix", Value::Num(0.6))]),
+        ("Fuzzy Lead", &[("drive", Value::Num(1.0)), ("dynamics", Value::Num(0.0)), ("tone", Value::Num(0.7)), ("output", Value::Num(-6.0))]),
+        ("Edge of Breakup", &[("drive", Value::Num(0.25)), ("dynamics", Value::Num(0.9))]),
+        ("Telephone Crunch", &[("freq", Value::Num(1800.0)), ("width", Value::Num(1.0)), ("drive", Value::Num(0.7))]),
+    ],
+    check: Check {
+        card: "overdrive",
+        heard: &[("drive", Value::Num(1.0)), ("output", Value::Num(-24.0))],
+    },
+    round_trip: Some(|v| OverdriveSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "overdrive", FLOATS, Role::Audio, |m| {
     Box::new(OverdriveUnit(Overdrive::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Overdrive (full drive, dynamics)", || {
     OverdriveSettings {
         drive: 1.0,

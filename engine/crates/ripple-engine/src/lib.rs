@@ -39,6 +39,7 @@ pub mod instparams;
 pub mod instrument;
 pub mod kinds;
 pub mod linphase;
+pub mod manifests;
 pub mod master;
 pub mod midifx;
 pub mod mpe;

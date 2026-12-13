@@ -8,6 +8,7 @@
 //! code). Also holds [`sort_events`], the time order the engine keeps (shared by the other
 //! MIDI effects of this round).
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use crate::midifx::FxClock;
@@ -18,9 +19,41 @@ use crate::{EventKind, NoteEvent};
 pub const CODE: u16 = 41;
 pub const FLOATS: usize = PITCH_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/midiPitch.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 41,
+    key: "midiPitch",
+    name: "Pitch",
+    role: crate::chain::Role::Midi,
+    about: "Transposes notes by up to four octaves either way and keeps them inside a range. A note outside Lowest and Range is blocked, folded by octaves into the range, or held at its edge. Each note’s own expression goes with it.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::int("pitch", "Transpose", -48.0, 48.0, 0.0)
+            .with_unit("st")
+            .param("Pitch transpose"),
+        Field::int("lowest", "Lowest", 0.0, 127.0, 0.0),
+        Field::int("range", "Range", 0.0, 127.0, 127.0),
+        Field::choice("mode", "Mode", &["block", "fold", "limit"], 0),
+    ],
+    presets: &[
+        ("Octave Up", &[("pitch", Value::Num(12.0))]),
+        ("Octave Down", &[("pitch", Value::Num(-12.0))]),
+        ("Bass Range", &[("lowest", Value::Num(28.0)), ("range", Value::Num(24.0)), ("mode", Value::Name("fold"))]),
+        ("Fifth Up", &[("pitch", Value::Num(7.0))]),
+    ],
+    check: Check {
+        card: "midi-pitch",
+        heard: &[],
+    },
+    round_trip: Some(|v| PitchSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "midiPitch", FLOATS, Role::Midi, |_| {
     Box::<MidiPitchUnit>::default()
-})];
+})
+.manifest(&MANIFEST)];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
 pub const PITCH_FLOATS: usize = 5;

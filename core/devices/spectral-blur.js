@@ -8,21 +8,15 @@
 // Creative Extensions); Wishart, *Audible Design*; Zölzer (ed.), *DAFX*, ch. 7. See
 // THIRD_PARTY.md.
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf } from './generated/spectralBlur.js';
 import { cardOf, pct, db, hz, ms } from './kit6.js';
 
+// The manifest's fields, with the high band held above the low one (the page's own rule).
 export function spectralBlurOf(x) {
-  const low = clamp(num(x?.low, 200), 20, 20000);
-  return {
-    on: x?.on !== false,
-    low,
-    high: clamp(num(x?.high, 8000), low, 20000),
-    halo: clamp(num(x?.halo, 0.5), 0, 1),
-    residual: clamp(num(x?.residual, 0), 0, 1),
-    wet: clamp(num(x?.wet, 0), -24, 12),
-    freeze: !!x?.freeze,
-    mix: clamp(num(x?.mix, 0.5), 0, 1),
-  };
+  const s = settingsOf(x);
+  s.high = clamp(num(x?.high, 8000), s.low, 20000);
+  return s;
 }
 
 // The blur's time constant, seconds (spectral_blur.rs halo_seconds).
@@ -51,23 +45,10 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'spectralBlur',
-  about: 'Smears a band of the spectrum, from Freq 1 to Freq 2, over time into a reverb-like cloud at the sound’s own pitches. Halo sets how long it holds, from 50 ms to 20 s. Residual keeps some of the band’s own sound, and Freeze holds the cloud.',
+  ...generated,
   kind: {
-    code: 71, name: 'Spectral Blur', role: 'audio', settings: (x) => spectralBlurOf(x),
-    // BlurSettings::from_floats order.
-    layout: ['on', 'low', 'high', 'halo', 'residual', 'wet', 'freeze', 'mix'],
-    params: [
-      kp('low', 'Spectral Blur freq 1', 20, 20000, 'Hz', true), kp('high', 'Spectral Blur freq 2', 20, 20000, 'Hz', true),
-      kp('halo', 'Spectral Blur halo', 0, 1), kp('residual', 'Spectral Blur residual', 0, 1), kp('mix', 'Spectral Blur dry/wet', 0, 1),
-    ],
+    ...generated.kind,
+    settings: (x) => spectralBlurOf(x),
   },
   card,
-  check: { card: 'spectral-blur', heard: { mix: 1, wet: -24 } },
-  presets: [
-    ['Shimmer Wash', { low: 1500, high: 16000, halo: 0.7, mix: 0.4 }],
-    ['Endless Pad', { halo: 0.95, mix: 0.6 }],
-    ['Low Smear', { low: 40, high: 400, halo: 0.6, residual: 0.5 }],
-    ['Vocal Halo', { low: 300, high: 6000, halo: 0.45, mix: 0.3 }],
-  ],
 });

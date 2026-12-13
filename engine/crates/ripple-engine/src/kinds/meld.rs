@@ -52,6 +52,7 @@
 //! [`crate::effects`] (Andrew Simper's). Every voice is a fixed-size struct, and the strings'
 //! delay lines are made with the instrument: nothing allocates while it plays.
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::KindInfo;
 use crate::drift::{pick_voice, poly_blep};
 use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
@@ -69,8 +70,92 @@ pub const CODE: u8 = 14;
 /// Its parameters' holder's code ([`KindInfo::instrument_params`]): the page's `meld` kind code.
 pub const PARAMS: u16 = 108;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/meld.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 108,
+    key: "meld",
+    name: "Meld",
+    role: crate::chain::Role::Params,
+    about: "Two macro oscillators, each one of seventeen sound engines with two macro knobs, into a resonant low pass with its own envelope. A scale keeps the oscillators in key. A four-slot matrix lets MPE pressure, slide and note bend, or LFOs and envelopes, move the sound.",
+    tags: &["instrument", "meld", "synth", "macro", "oscillator", "fm", "fold", "wavefolder", "harmonic", "additive", "noise", "swarm", "supersaw", "sync", "phase", "distortion", "formant", "vowel", "chord", "string", "pluck", "modal", "bell", "particle", "bit", "crush", "ring", "sub", "shapes", "scale", "mpe", "matrix"],
+    fields: &[
+        Field::choice("a.engine", "Engine", &["analog", "fm", "fold", "harmonic", "noise", "swarm", "sync", "pd", "formant", "chord", "string", "modal", "particle", "bit", "ring", "sub", "shapes"], 0),
+        Field::linear("a.macro1", "Osc 1 macro 1", 0.0, 1.0, 0.3, "%")
+            .param("Meld osc 1 macro 1"),
+        Field::linear("a.macro2", "Osc 1 macro 2", 0.0, 1.0, 0.5, "%")
+            .param("Meld osc 1 macro 2"),
+        Field::linear("a.tune", "Osc 1 tune", -24.0, 24.0, 0.0, "st")
+            .param("Meld osc 1 tune"),
+        Field::linear("a.fine", "Osc 1 fine", -100.0, 100.0, 0.0, "ct")
+            .param("Meld osc 1 fine"),
+        Field::linear("a.level", "Osc 1 level", 0.0, 1.0, 0.8, "%")
+            .param("Meld osc 1 level"),
+        Field::choice("b.engine", "Engine", &["analog", "fm", "fold", "harmonic", "noise", "swarm", "sync", "pd", "formant", "chord", "string", "modal", "particle", "bit", "ring", "sub", "shapes"], 3),
+        Field::linear("b.macro1", "Osc 2 macro 1", 0.0, 1.0, 0.5, "%")
+            .param("Meld osc 2 macro 1"),
+        Field::linear("b.macro2", "Osc 2 macro 2", 0.0, 1.0, 0.3, "%")
+            .param("Meld osc 2 macro 2"),
+        Field::linear("b.tune", "Osc 2 tune", -24.0, 24.0, 12.0, "st")
+            .param("Meld osc 2 tune"),
+        Field::linear("b.fine", "Osc 2 fine", -100.0, 100.0, 4.0, "ct")
+            .param("Meld osc 2 fine"),
+        Field::linear("b.level", "Osc 2 level", 0.0, 1.0, 0.4, "%")
+            .param("Meld osc 2 level"),
+        Field::log("cutoff", "Cutoff", 20.0, 20000.0, 2500.0, "Hz")
+            .param("Meld cutoff"),
+        Field::linear("resonance", "Resonance", 0.0, 1.0, 0.2, "%")
+            .param("Meld resonance"),
+        Field::linear("filterEnv", "Filter envelope", -8.0, 8.0, 2.0, "oct")
+            .param("Meld filter envelope"),
+        Field::linear("key", "Key tracking", 0.0, 1.0, 0.5, "%")
+            .param("Meld key tracking"),
+        Field::log("attack", "Attack", 0.1, 20000.0, 5.0, "ms")
+            .param("Meld attack"),
+        Field::log("decay", "Decay", 1.0, 20000.0, 400.0, "ms")
+            .param("Meld decay"),
+        Field::linear("sustain", "Sustain", 0.0, 1.0, 0.7, "%")
+            .param("Meld sustain"),
+        Field::log("release", "Release", 1.0, 20000.0, 400.0, "ms")
+            .param("Meld release"),
+        Field::log("fAttack", "Filter attack", 0.1, 20000.0, 2.0, "ms")
+            .param("Meld filter attack"),
+        Field::log("fDecay", "Filter decay", 1.0, 20000.0, 400.0, "ms")
+            .param("Meld filter decay"),
+        Field::linear("velocity", "Velocity", 0.0, 1.0, 0.5, "%")
+            .param("Meld velocity"),
+        Field::linear("gain", "Volume", -60.0, 12.0, -12.0, "dB")
+            .param("Meld volume"),
+        Field::flag("scale.on", "On", false),
+        Field::int("scale.root", "Root", 0.0, 11.0, 0.0),
+        Field::choice("scale.mode", "Mode", &["major", "minor", "dorian", "phrygian", "lydian", "mixolydian", "locrian", "harmonic-minor", "melodic-minor", "major-pentatonic", "minor-pentatonic", "blues", "whole-tone", "diminished"], 0),
+        Field::log("lfo.rate", "LFO rate", 0.01, 40.0, 4.0, "Hz")
+            .param("Meld LFO rate"),
+        Field::choice("lfo.shape", "Shape", &["sine", "triangle", "saw", "square", "random"], 0),
+        Field::choice("mods.0.source", "Source", &["none", "velocity", "key", "pressure", "slide", "bend", "wheel", "lfo", "filterEnv", "random"], 4),
+        Field::choice("mods.0.target", "Target", &["none", "a.macro1", "a.macro2", "b.macro1", "b.macro2", "a.level", "b.level", "cutoff", "resonance", "pitch", "b.pitch", "amp"], 7),
+        Field::linear("mods.0.amount", "Mod 1 amount", -1.0, 1.0, 0.5, "")
+            .param("Meld mod 1 amount"),
+        Field::choice("mods.1.source", "Source", &["none", "velocity", "key", "pressure", "slide", "bend", "wheel", "lfo", "filterEnv", "random"], 3),
+        Field::choice("mods.1.target", "Target", &["none", "a.macro1", "a.macro2", "b.macro1", "b.macro2", "a.level", "b.level", "cutoff", "resonance", "pitch", "b.pitch", "amp"], 2),
+        Field::linear("mods.1.amount", "Mod 2 amount", -1.0, 1.0, 0.3, "")
+            .param("Meld mod 2 amount"),
+        Field::choice("mods.2.source", "Source", &["none", "velocity", "key", "pressure", "slide", "bend", "wheel", "lfo", "filterEnv", "random"], 0),
+        Field::choice("mods.2.target", "Target", &["none", "a.macro1", "a.macro2", "b.macro1", "b.macro2", "a.level", "b.level", "cutoff", "resonance", "pitch", "b.pitch", "amp"], 0),
+        Field::linear("mods.2.amount", "Mod 3 amount", -1.0, 1.0, 0.0, "")
+            .param("Meld mod 3 amount"),
+        Field::choice("mods.3.source", "Source", &["none", "velocity", "key", "pressure", "slide", "bend", "wheel", "lfo", "filterEnv", "random"], 0),
+        Field::choice("mods.3.target", "Target", &["none", "a.macro1", "a.macro2", "b.macro1", "b.macro2", "a.level", "b.level", "cutoff", "resonance", "pitch", "b.pitch", "amp"], 0),
+        Field::linear("mods.3.amount", "Mod 4 amount", -1.0, 1.0, 0.0, "")
+            .param("Meld mod 4 amount"),
+    ],
+    round_trip: Some(|v| MeldSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[
-    KindInfo::instrument_params(PARAMS, "meldParams", CODE, MELD_FLOATS).bench(
+    KindInfo::instrument_params(PARAMS, "meldParams", CODE, MELD_FLOATS)
+.manifest(&MANIFEST).bench(
         "Meld (FM into harmonic, filter envelope, a hit every 1/16)",
         || {
             let mut s = MeldSettings::default();
@@ -81,6 +166,7 @@ pub const KINDS: &[KindInfo] = &[
     ),
 ];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "meld",
     floats: MELD_FLOATS,
