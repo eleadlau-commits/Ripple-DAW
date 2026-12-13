@@ -10,6 +10,9 @@
 
 #[cfg(windows)]
 mod app;
+// A problem report's native part (the log, the measured buffer, where it is saved).
+#[cfg(any(windows, test))]
+mod report;
 
 #[cfg(windows)]
 fn main() {

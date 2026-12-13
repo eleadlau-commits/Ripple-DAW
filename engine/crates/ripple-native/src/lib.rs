@@ -20,6 +20,7 @@ pub mod mpe;
 pub mod pd_host;
 pub mod plugin;
 pub mod push_display;
+pub mod report;
 pub mod routing;
 #[cfg(feature = "sim")]
 pub mod sim;

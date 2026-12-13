@@ -120,6 +120,13 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     for (let i = 0; i < 2 * n; i++) b.writeFloatLE(0.1 * Math.sin(i / 10), 20 + 4 * i);
     return route.fulfill({ contentType: 'application/octet-stream', body: b });
   });
+  // A problem report, saved by the app in its Problem reports folder (Report a problem).
+  const reports = [];
+  await page.route('**/report?*', async (route) => {
+    const name = new URL(route.request().url()).searchParams.get('name');
+    reports.push({ name, bytes: route.request().postDataBuffer() });
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ path: `C:\\Users\\me\\Documents\\Ripple Workspace\\Problem reports\\${name}` }) });
+  });
   await page.addInitScript(() => {
     window.__RIPPLE_NATIVE__ = { buffer: 128, buffers: [32, 64, 128, 256, 512], devices: ['Focusrite USB ASIO', 'ASIO4ALL v2'], device: 'Focusrite USB ASIO' };
     let buffer = 128;
@@ -150,10 +157,13 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
           param: { type: 'param', track: m.track, slot: m.slot, id: m.id, text: `${Math.round(m.value * 100)}%` },
           state: { type: 'state', track: m.track, slot: m.slot, state: [1, 2, 3] },
           // Another ASIO driver (the first-run flow): one that won't open keeps the old one.
-          audiodevice: m.type === 'audiodevice' ? (m.name === 'ASIO4ALL v2' ? { type: 'audiodevice', name: m.name, error: null } : { type: 'audiodevice', name: 'Focusrite USB ASIO', error: 'no such driver' }) : null,
+          audiodevice: m.type === 'audiodevice' ? (m.name === 'ASIO4ALL v2' ? { type: 'audiodevice', name: (window.__device = m.name), error: null } : { type: 'audiodevice', name: 'Focusrite USB ASIO', error: 'no such driver' }) : null,
           pdisolate: { type: 'pdisolate', on: m.on, failed: [] },
           pdrestart: { type: 'pdrestart', hash: m.hash, restarted: 1 },
           buffer: m.type === 'buffer' ? { type: 'buffer', frames: (buffer = m.frames), error: null } : null,
+          // Report a problem: the app's log, the driver as it runs, and each plug-in in the song
+          // with its sandbox and late blocks (ripple-native report.rs).
+          report: m.type === 'report' ? { type: 'report', version: '0.1.0', log: ['[    0.010] audio: opened Focusrite USB ASIO at 128 frames, with inputs'], audio: { driver: 'Focusrite USB ASIO', drivers: ['Focusrite USB ASIO', 'ASIO4ALL v2'], rate: 48000, buffer, measuredFrames: buffer, dropouts: 3, resets: 0 }, midi: { inputs: ['Keys'], off: [], mpe: false, listed: true }, sync: null, settings: { buffer }, plugins: { sandbox: true, list: window.ripple.song.tracks().flatMap((t) => t.plugins.map((p) => ({ track: t.lane, slot: p.slot, name: p.name, vendor: 'V', sandboxed: !p.inApp, crashed: false, late: 5 }))) } } : null,
           // A real-time render (hardware) plays on until cancelled, or __rtAuto finishes it.
           render: m.realtime && !window.__rtAuto ? null : { type: 'render', frames: m.frames },
           // Edit in Pd: the app opens the patch from the song's Patches folder.
@@ -181,7 +191,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     const cpuOf = (watch) => ({ load: 0.42, tracks: new Array(64).fill(0.03), inst: new Array(64).fill(0), returns: new Array(8).fill(0.01), master: 0.02, watch, row: watch == null ? null : Object.assign(new Array(70).fill(0), { 0: 0.03, [2 + 64 + 1]: 0.07 }) });
     setInterval(() => {
       if (playing) position += 1600;
-      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], pdCrashed: window.__pdCrashed || [], audio: { buffer, inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1, inputs: ['Keys', 'MIDIIN2 (Ableton Push 2)'], off: window.__midiOff || [] }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
+      window.__ripple?.({ type: 'status', position, playing, counting: 0, seq: window.__seq || 0, master: [0.3, 0.3], peaks: new Array(64).fill(0.2), reductions: new Array(64).fill(0), pads: Object.assign(new Array(64).fill(0), { 6: window.__padBits || 0 }), returns: [0, 0], crashed: window.__crashed || [], pdCrashed: window.__pdCrashed || [], audio: { buffer, frames: buffer, device: window.__device || 'Focusrite USB ASIO', inMs: 2.1, outMs: 3.4, late: 0, outputs: window.__outputs || 2 }, midi: { devices: 1, inputs: ['Keys', 'MIDIIN2 (Ableton Push 2)'], off: window.__midiOff || [] }, probes: window.__probes || [], sync: { outputs: window.__midiOuts || ['Synth'], clock: false, link: { enabled: false, peers: window.__linkPeers || 0, bpm: 120, audio: window.__linkAudio || null }, follow: window.__follow || null }, external: window.__external || null, cpu: cpuOf(window.__cpuWatch ?? null) });
     }, 33);
   });
   try {
@@ -1077,11 +1087,16 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     // ASIO drivers to pick from, a pick that opens, and the MIDI inputs switched on or off.
     await page.evaluate(() => { window.__sent.length = 0; ripple.commands.run('audio-setup'); });
     await page.waitForSelector('.fr-flow .fr-driver');
+    // The line that says what actually plays: the driver and the buffer it runs at.
+    await page.waitForSelector('.fr-flow .fr-inuse');
+    const inUse = await page.evaluate(() => ({ text: document.querySelector('.fr-flow .fr-inuse').textContent, buffer: ripple.engine.status.audio.buffer }));
+    assert.equal(inUse.text, `In use: Focusrite USB ASIO, ${inUse.buffer} frames (${(inUse.buffer / 48).toFixed(1)} ms) at 48 kHz, 3.4 ms out.`);
     assert.deepEqual(await page.$$eval('.fr-flow .fr-driver option', (o) => o.map((x) => x.value)), ['Focusrite USB ASIO', 'ASIO4ALL v2']);
     assert.equal(await page.inputValue('.fr-flow .fr-driver'), 'Focusrite USB ASIO', 'the driver open now');
     await page.selectOption('.fr-flow .fr-driver', 'ASIO4ALL v2');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'audiodevice' && m.name === 'ASIO4ALL v2'));
     await page.waitForSelector('.fr-flow .fr-note:has-text("ASIO4ALL v2 is open")');
+    await page.waitForSelector(`.fr-flow .fr-inuse:has-text("In use: ASIO4ALL v2, ${inUse.buffer} frames")`);
     assert.equal(await page.locator('.fr-flow .fr-output').count(), 0, 'no browser output picker in the app');
     await page.waitForSelector('.fr-flow input[data-input="Keys"]');
     assert.equal(await page.locator('.fr-flow input[data-input]').count(), 2, 'every MIDI input');
@@ -1094,6 +1109,41 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.click('#devices .add-device-btn');
     assert.equal(await page.locator('#devices .add-device-menu .desktop-only').count(), 0, 'the desktop app plays every device');
     await page.click('#devices .add-device-btn');
+
+    // Report a problem: the page asks the app for its part, zips it with its own and the song,
+    // and the app saves it (nothing is sent anywhere). Its contents are checked file by file.
+    await page.evaluate(() => ripple.song.change('Add plug-in', (w, r) => ripple.L.setPlugin(w, r, 0, 2, { name: 'Verb', path: 'C:/x/Verb.vst3', cid: '00'.repeat(16) })));
+    await page.evaluate(() => { window.__sent.length = 0; console.warn('a warning for the report'); ripple.commands.run('report-problem'); });
+    await page.waitForFunction(() => window.ripple.lastReport, null, { timeout: 10000 });
+    assert.ok(await page.evaluate(() => window.__sent.some((m) => m.type === 'report')), 'the app was asked for its part');
+    assert.equal(reports.length, 1, 'saved by the app');
+    assert.match(reports[0].name, /^Ripple report \d{4}-\d\d-\d\d \d\d\.\d\d .*\.zip$/);
+    assert.match(await page.evaluate(() => ripple.lastReport.where), /Problem reports/);
+    {
+      const { unzip } = await import('../app/web/lite/zip.js');
+      const files = unzip(new Uint8Array(reports[0].bytes));
+      const text = (n) => { const f = files.find((x) => x.name === n); assert.ok(f, `${n} is in the report (${files.map((x) => x.name)})`); return Buffer.from(f.bytes).toString('utf8'); };
+      assert.match(text('README.txt'), /Nothing in this file was sent anywhere/);
+      const about = JSON.parse(text('about.json'));
+      assert.equal(about.build, 'desktop');
+      assert.equal(about.desktopApp, '0.1.0');
+      assert.ok(about.page, 'the page\'s version from the CHANGELOG');
+      assert.match(text('log.txt'), /warn\s+a warning for the report/);
+      assert.match(text('app-log.txt'), /audio: opened Focusrite USB ASIO at 128 frames/);
+      const am = JSON.parse(text('audio-midi.json'));
+      assert.equal(am.audio.driver, 'Focusrite USB ASIO');
+      assert.equal(am.audio.measuredFrames, inUse.buffer, 'the buffer the driver runs');
+      assert.equal(am.audio.dropouts, 3);
+      assert.deepEqual(am.midi.app.inputs, ['Keys']);
+      const plugins = JSON.parse(text('plugins.json'));
+      const inSong = await page.evaluate(() => ripple.song.tracks().reduce((n, t) => n + t.plugins.length, 0));
+      assert.ok(inSong > 0 && plugins.length === inSong, `every plug-in in the song (${plugins.length} of ${inSong})`);
+      assert.ok(plugins.every((p) => p.late === 5 && (p.runs === 'sandbox' || p.runs === 'app')), JSON.stringify(plugins));
+      assert.match(text('plugins.txt'), /runs: (sandbox|app) · late blocks: 5/);
+      assert.equal(JSON.parse(text('settings.json')).pluginSandboxes, true);
+      const songFile = files.find((x) => /\.(ripple|briktion)$/.test(x.name));
+      assert.ok(songFile && JSON.parse(Buffer.from(songFile.bytes).toString('utf8')), 'the song, as Save writes it');
+    }
 
     assert.deepEqual(errors, []);
     console.log('native: ok');
