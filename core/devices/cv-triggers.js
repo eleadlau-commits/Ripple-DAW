@@ -8,7 +8,8 @@
 //   cvTriggers { note0..note7, out0..out7 (outputs, 0 none), gate, length (ms), level (V),
 //     velocity }
 import { registerInstrument, kp, num, clamp } from './registry.js';
-import { channelOf, channelPick, volts, ms, desktopNote, lay, noteName } from './cv-card.js';
+import { channelOf, channelPick, volts, ms, desktopNote, lay } from './cv-card.js';
+import { noteName } from '../notes.js';
 
 export const TRIGGERS = 8;
 const NOTES = Array.from({ length: TRIGGERS }, (_, k) => `note${k}`);

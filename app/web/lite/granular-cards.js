@@ -8,13 +8,12 @@
 //   a proxy of it for a Granulator in a rack's chain.
 
 import * as G from '../../../core/granular.js';
+import { noteName } from '../../../core/lite.js';
 
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
 const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
 const pct = (v) => `${Math.round(v * 100)}%`;
 const semis = (v) => `${v > 0 ? '+' : ''}${v.toFixed(Math.abs(v) < 10 ? 1 : 0)} st`;
-const NOTE = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-const noteName = (n) => { const r = Math.round(n); return `${NOTE[((r % 12) + 12) % 12]}${Math.floor(r / 12) - 2}`; };
 
 export const GRAIN_MODE_NAMES = { classic: 'Classic', cloud: 'Cloud' };
 

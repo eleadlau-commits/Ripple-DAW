@@ -51,7 +51,7 @@ Open the app with `?demo` at the end of its address to load a small sample song.
 ## Make a track
 
 - **Ctrl+T** inserts an audio track after the selected one.
-- **Ctrl+Alt+Shift+T** inserts a MIDI track. It plays the built-in synth until you choose another instrument.
+- **Ctrl+Shift+T** inserts a MIDI track, as in Live. It plays the built-in synth until you choose another instrument.
 - Drop audio files on a track, or press **Ctrl+I** to add them at the playhead. Ripple copies them into the song.
 - **Ctrl+Shift+M** makes a new one-bar MIDI clip at the playhead. Double-click it to open the piano roll.
 

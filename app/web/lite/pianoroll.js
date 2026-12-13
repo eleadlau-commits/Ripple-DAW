@@ -30,6 +30,7 @@
 // the groove are one clip's at a time (open that clip alone).
 
 import * as L from '../../../core/lite.js';
+import { noteName } from '../../../core/lite.js';
 import * as N from './notes.js';
 import * as G from './notegen.js';
 import { Commands, keyName } from './commands.js';
@@ -47,7 +48,6 @@ const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const GRIDS = [4, 2, 1, 0.5, 0.25, 0.125, 0.0625, 1 / 3, 1 / 6, 1 / 12];
 const Q_KEY = 'ripple-lite:quantize';
 
-export const noteName = (p) => `${NAMES[p % 12]}${Math.floor(p / 12) - 1}`;
 export { snapBeat, shift } from './notes.js';
 
 // "1/16", "1/8T", "1 bar" for a grid in beats.

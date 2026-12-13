@@ -5,6 +5,7 @@
 // edit is one undo step and is saved with the song (core/surface.js).
 
 import * as L from '../../../core/lite.js';
+import { noteName, parseNote } from '../../../core/lite.js';
 import { MODES } from './surface.js';
 import { REPEAT_RATES, push3Colours } from './surface-push.js';
 
@@ -13,20 +14,6 @@ const P3_KEY = 'ripple-lite:push3-colours';
 const pref = () => { try { return localStorage.getItem(P3_KEY) === '1'; } catch { return false; } };
 push3Colours(pref());
 
-const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-export const noteName = (p) => (p == null ? '' : `${NAMES[p % 12]}${Math.floor(p / 12) - 1}`);
-
-// A note from what was typed: "C3", "f#2", "Db4", "60"; null for nothing or nonsense.
-export function parseNote(text) {
-  const t = String(text || '').trim();
-  if (!t) return null;
-  if (/^\d+$/.test(t)) { const n = Number(t); return n <= 127 ? n : null; }
-  const m = /^([a-g])([#b]?)(-?\d)$/i.exec(t);
-  if (!m) return null;
-  const base = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 }[m[1].toLowerCase()];
-  const p = base + (m[2] === '#' ? 1 : m[2] === 'b' ? -1 : 0) + 12 * (Number(m[3]) + 1);
-  return p >= 0 && p <= 127 ? p : null;
-}
 
 const CSS = `
 .surface-box { width: 460px; box-sizing: border-box; overflow-x: hidden; }

@@ -7,11 +7,10 @@
 
 import { registerDevice, kp, num, clamp, pick } from './registry.js';
 import { cardOf, st } from './kit6.js';
+import { noteName } from '../notes.js';
 
 export const PITCH_MODES = ['block', 'fold', 'limit'];
 const MODE_NAMES = { block: 'Block', fold: 'Fold', limit: 'Limit' };
-const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-export const noteName = (p) => `${NAMES[Math.round(p) % 12]}${Math.floor(Math.round(p) / 12) - 2}`;
 
 export function midiPitchOf(x) {
   return {
