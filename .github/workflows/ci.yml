@@ -146,6 +146,98 @@ jobs:
             core/samples/
             docs/manual/
 
+  native-ui:
+    # The native UI (engine/crates/ripple-ui, egui on wgpu; docs/native-ui.md): its own cargo
+    # workspace, so the engine's jobs never build the UI toolkit.
+    name: Native UI (egui; Linux, wasm32)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engine/crates/ripple-ui
+    steps:
+      - uses: actions/checkout@v4
+      - name: Software Vulkan (llvmpipe) for the frame-time bench and screenshots
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine/crates/ripple-ui -> ../../target
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint (Linux and the browser build)
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown --lib --bins -- -D warnings
+      - name: Tests (egui_kittest on the AccessKit tree, the mirror, the commands)
+        run: cargo test
+      - name: Frame-time gate (500 tracks, release, llvmpipe)
+        run: |
+          RIPPLE_UI_BENCH_OUT=bench-linux.json cargo test --release --test frame_bench -- --nocapture
+          echo '## Native UI frame time (500 tracks, CI, llvmpipe)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat bench-linux.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Screenshots
+        run: cargo run --example screenshot -- shots
+      - name: Browser build (wasm32, wasm-bindgen)
+        working-directory: .
+        run: scripts/build-native-web.sh
+      - name: Browser check (headless Chromium)
+        working-directory: .
+        run: |
+          npm install --no-save --no-package-lock playwright@1
+          npx playwright install --with-deps chromium
+          python3 -m http.server 8766 >/dev/null 2>&1 &
+          sleep 1
+          node scripts/check-native-ui.cjs http://localhost:8766/app/web/native/ engine/crates/ripple-ui/shots/native-web.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-ui-linux
+          path: |
+            engine/crates/ripple-ui/bench-linux.json
+            engine/crates/ripple-ui/shots/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ripple-workspace-native-web
+          path: app/web/native/
+
+  native-ui-windows:
+    name: Native UI (Windows, DX12)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: engine/crates/ripple-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine/crates/ripple-ui -> ../../target
+      - name: Tests
+        run: cargo test
+      - name: Build ripple-workspace-native.exe (release)
+        run: cargo build --release --bin ripple-workspace-native
+      - name: Frame-time bench, offscreen on DX12 (WARP on the runner; a report, not a gate)
+        shell: bash
+        run: |
+          ../../target/release/ripple-workspace-native.exe --bench-headless --out bench-windows.json \
+            || ../../target/release/ripple-workspace-native.exe --bench-headless --no-render --out bench-windows.json
+          cat bench-windows.json
+          echo '## Native UI frame time (500 tracks, Windows runner)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat bench-windows.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          # Run on a real Windows machine: ripple-workspace-native.exe --bench --out bench.json
+          name: ripple-workspace-native-windows
+          path: |
+            engine/target/release/ripple-workspace-native.exe
+            engine/crates/ripple-ui/bench-windows.json
+
   plugins:
     # Ripple's plug-ins (docs/plugin.md): built and bundled as .vst3 and .clap, and the .clap
     # checked by clap-validator (free-audio, MIT).

@@ -1345,6 +1345,11 @@ pub fn field_of(saved: Option<&Value>, lane: usize, k: &str) -> Value {
     }
 }
 
+/// The same as [`field_of`], under the name the native UI's track list uses.
+pub fn track_field(saved: Option<&Value>, lane: usize, k: &str) -> Value {
+    field_of(saved, lane, k)
+}
+
 /// Track `lane`'s mixer or routing field `k` (one of [`MIXER_KEYS`]) as lite.js tracksOf reads
 /// it from the saved track (M30 songimport: what a bounce copies to its new track).
 pub fn mixer_field(tx: &Tx, lane: usize, k: &str) -> Value {

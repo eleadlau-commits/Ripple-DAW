@@ -440,6 +440,12 @@ impl Song {
     pub fn take_log(&mut self) -> Vec<Op> {
         coalesce(self.log.as_mut().map(std::mem::take).unwrap_or_default())
     }
+    /// Applies one op another song logged (see [`Song::take_log`]) to this copy of it: how a
+    /// native client's mirror follows the song (docs/song.md "The API a native client uses").
+    /// Not an undo step, never logged; an op that doesn't apply changes nothing.
+    pub fn replay(&mut self, op: Op) -> Result<(), Error> {
+        self.apply_op_now(op).map(|_| ())
+    }
     /// The files, taken out of the song (the page keeps them; see [`Song::save_with_files`]).
     pub fn take_files(&mut self) -> Value {
         std::mem::replace(&mut self.files, Value::Obj(Obj::new()))

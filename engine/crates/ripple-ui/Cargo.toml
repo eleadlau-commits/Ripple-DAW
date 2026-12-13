@@ -1,0 +1,44 @@
+[package]
+name = "ripple-ui"
+description = "Ripple Workspace's native UI (egui on wgpu): one UI for the desktop app (ripple-workspace-native, DX12) and the browser (wasm32). Talks only to ripple-song and an engine bridge."
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+# Its own workspace, so the engine's workspace (its lock file and CI jobs) never builds the UI
+# toolkit; it shares the engine's target folder (.cargo/config.toml).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "ripple-workspace-native"
+path = "src/main.rs"
+
+[dependencies]
+ripple-song = { path = "../ripple-song" }
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "clipboard", "x11", "wayland", "web_screen_reader"] }
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.18", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Foundation"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlCanvasElement"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false

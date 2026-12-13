@@ -1,0 +1,20 @@
+//! Ripple Workspace's native UI: one egui app (on wgpu) for the desktop
+//! (`ripple-workspace-native`, DX12 on Windows) and the browser (wasm32, WebGPU or WebGL2).
+//!
+//! It talks only to ripple-song (commands, queries, the op log: docs/song.md "The API a native
+//! client uses") and to the engine through [`bridge::EngineBridge`]. Every widget draws with
+//! one set of design tokens ([`tokens`]) and has an AccessKit name, so the tests
+//! (`tests/ui.rs`, egui_kittest) find controls the way a screen reader does.
+
+pub mod app;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bench;
+pub mod bridge;
+pub mod commands;
+pub mod mirror;
+pub mod open;
+pub mod tokens;
+#[cfg(target_arch = "wasm32")]
+mod web;
+
+pub use app::{App, Workspace};
