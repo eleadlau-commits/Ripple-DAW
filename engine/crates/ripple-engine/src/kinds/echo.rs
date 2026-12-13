@@ -18,12 +18,93 @@
 //!   Välimäki, Bilbao, Smith, Abel, Pakarinen & Berners, "Virtual analog effects" (in DAFX, 2nd
 //!   ed., Wiley 2011), section 12.4.
 
-use crate::effects::{soft_clip, svf_g, svf_k, Clock, FilterKind, Svf, SvfCoefs};
+use crate::effects::{soft_clip, svf_k, Clock, FilterKind, Svf, SvfCoefs};
 use crate::fx::{db_to_gain, fast_db, fast_gain};
-use crate::fx2::{flush, read_ring, Noise};
+use crate::chain::{Ctx, KindInfo, Role, Unit};
+use crate::fx2::{flush, frames_at, read_ring, rescale_step, Noise};
+use crate::instrument::InstrumentInfo;
 use crate::SAMPLE_RATE;
+use ripple_dsp::interp::{ring_for, scale_frames};
+use ripple_dsp::svf::svf_g_at;
 
-const FS: f32 = SAMPLE_RATE as f32;
+// ---- The device as the registry sees it ----
+
+/// Its code: saved in songs. Never change it.
+pub const CODE: u16 = 16;
+/// How many numbers its settings take.
+pub const FLOATS: usize = ECHO_FLOATS;
+
+/// Its kind (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "echo", FLOATS, Role::Audio, |m| {
+    echo_unit_at(m.sample_rate)
+})];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// Echo: its tape made with it.
+pub struct EchoUnit(Echo);
+
+/// A new Echo at the standard rate (made on the control side: its tape is allocated here).
+pub fn echo_unit() -> Box<dyn Unit> {
+    echo_unit_at(SAMPLE_RATE as f32)
+}
+
+/// A new Echo at sample rate `fs` (control side: allocates).
+pub fn echo_unit_at(fs: f32) -> Box<dyn Unit> {
+    let mut e = Echo::at_rate(fs);
+    let _ = e.give(Box::new(EchoTape::at_rate(fs)));
+    Box::new(EchoUnit(e))
+}
+
+impl Unit for EchoUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = EchoSettings::from_floats(&crate::chain::clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], ctx: &Ctx) {
+        self.0.process(l, r, &ctx.clock);
+    }
+    fn tail(&self, frames_per_beat: f64) -> u64 {
+        self.0.tail(frames_per_beat)
+    }
+}
+
+/// The numbers the kind reads for these settings (the inverse of `from_floats`), for tests, the
+/// benchmarks and anything that builds a device from settings.
+pub fn echo_floats(s: &EchoSettings) -> [f32; FLOATS] {
+    let b = |x: bool| x as u32 as f32;
+    [
+        b(s.on),
+        b(s.sync),
+        s.beats_l,
+        s.beats_r,
+        s.ms_l,
+        s.ms_r,
+        b(s.link),
+        s.feedback,
+        s.input_db,
+        s.mode as f32,
+        s.hp,
+        s.lp,
+        s.res,
+        s.wow,
+        s.flutter,
+        s.rate,
+        s.noise,
+        s.reverb,
+        s.decay,
+        b(s.reverb_loop),
+        s.duck,
+        s.duck_release,
+        s.width,
+        s.mix,
+        s.output_db,
+    ]
+}
+
+// ---- The DSP ----
+
 /// The tape: a power of two, a little over five seconds.
 pub const TAPE: usize = 1 << 18;
 /// The longest delay time, frames (room left for the wow and flutter).
@@ -141,15 +222,22 @@ impl EchoSettings {
         })
     }
 
-    /// The left and right delay times, frames, at this tempo (`frames_per_beat`).
+    /// The left and right delay times, frames, at this tempo (`frames_per_beat`), at the
+    /// standard rate.
     pub fn times(&self, frames_per_beat: f64) -> [f32; 2] {
+        self.times_at(frames_per_beat, SAMPLE_RATE as f32)
+    }
+
+    /// [`EchoSettings::times`] at sample rate `fs` (the longest is [`ECHO_MAX`]'s time).
+    pub fn times_at(&self, frames_per_beat: f64, fs: f32) -> [f32; 2] {
+        let most = scale_frames(ECHO_MAX as f64, fs) as f32;
         let one = |beats: f32, ms: f32| {
             let f = if self.sync {
                 beats as f64 * frames_per_beat
             } else {
-                ms as f64 * 0.001 * FS as f64
+                ms as f64 * 0.001 * fs as f64
             };
-            (f as f32).clamp(8.0, ECHO_MAX)
+            (f as f32).clamp(8.0, most)
         };
         let l = one(self.beats_l, self.ms_l);
         let r = if self.link {
@@ -162,15 +250,20 @@ impl EchoSettings {
 }
 
 /// How many frames the echoes take to fall 60 dB with this feedback and delay time (the first
-/// echo's delay at least; capped at a minute when the tape holds them).
+/// echo's delay at least; capped at a minute when the tape holds them), at the standard rate.
 pub fn echo_tail(feedback: f32, delay: f32) -> u64 {
+    echo_tail_at(feedback, delay, SAMPLE_RATE as f32)
+}
+
+/// [`echo_tail`] at sample rate `fs`.
+pub fn echo_tail_at(feedback: f32, delay: f32, fs: f32) -> u64 {
     let fb = feedback.clamp(0.0, 0.999) as f64;
     let repeats = if fb < 1e-3 {
         1.0
     } else {
         1.0 + (1e-3f64).ln() / fb.ln()
     };
-    ((repeats * delay as f64) as u64).min(60 * SAMPLE_RATE as u64)
+    ((repeats * delay as f64) as u64).min(60 * fs as u64)
 }
 
 /// How much ducking turns the echoes down for a dry level (linear peak): from -40 dBFS up to
@@ -200,28 +293,44 @@ const AP_LEN: usize = 512;
 /// A small FDN reverb, all wet, for the echoes.
 #[derive(Debug, Clone)]
 pub struct EchoVerb {
-    lines: Vec<[f32; VERB_LEN]>,
-    ap: Vec<[f32; AP_LEN]>,
+    /// The sample rate, Hz.
+    fs: f32,
+    /// The lines' and allpasses' lengths (frames) and their rings (powers of two).
+    lens: [usize; 4],
+    ap_lens: [usize; 2],
+    lines: Vec<Vec<f32>>,
+    ap: Vec<Vec<f32>>,
     pos: usize,
     ap_pos: usize,
     lp: [f32; 4],
+    /// The damping low pass's step.
+    damp: f32,
     gains: [f32; 4],
 }
 
 impl Default for EchoVerb {
     fn default() -> Self {
-        Self {
-            lines: vec![[0.0; VERB_LEN]; 4],
-            ap: vec![[0.0; AP_LEN]; 2],
-            pos: 0,
-            ap_pos: 0,
-            lp: [0.0; 4],
-            gains: [0.0; 4],
-        }
+        Self::at_rate(SAMPLE_RATE as f32)
     }
 }
 
 impl EchoVerb {
+    /// Its lines for sample rate `fs` (the same times as at the standard rate; allocates).
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            lens: VERB_LINES.map(|l| frames_at(l, fs)),
+            ap_lens: VERB_AP.map(|l| frames_at(l, fs)),
+            lines: vec![vec![0.0; ring_for(VERB_LEN, fs)]; 4],
+            ap: vec![vec![0.0; ring_for(AP_LEN, fs)]; 2],
+            pos: 0,
+            ap_pos: 0,
+            lp: [0.0; 4],
+            damp: rescale_step(0.45, fs),
+            gains: [0.0; 4],
+        }
+    }
+
     /// The decay (0..1) as a reverb time from 0.3 to 6 s.
     pub fn rt60(decay: f32) -> f32 {
         0.3 * 20f32.powf(decay.clamp(0.0, 1.0))
@@ -229,8 +338,8 @@ impl EchoVerb {
 
     fn set(&mut self, decay: f32) {
         let rt = Self::rt60(decay);
-        for (g, &len) in self.gains.iter_mut().zip(VERB_LINES.iter()) {
-            *g = 10f32.powf(-3.0 * len as f32 / (rt * FS));
+        for (g, &len) in self.gains.iter_mut().zip(self.lens.iter()) {
+            *g = 10f32.powf(-3.0 * len as f32 / (rt * self.fs));
         }
     }
 
@@ -239,19 +348,21 @@ impl EchoVerb {
     fn tick(&mut self, x: f32) -> (f32, f32) {
         // Diffusion: two Schroeder allpasses (g 0.6).
         let mut v = x;
-        for (k, &len) in VERB_AP.iter().enumerate() {
+        let ap_mask = self.ap[0].len() - 1;
+        for (k, &len) in self.ap_lens.iter().enumerate() {
             let buf = &mut self.ap[k];
-            let d = buf[(self.ap_pos + AP_LEN - len) & (AP_LEN - 1)];
+            let d = buf[(self.ap_pos + ap_mask + 1 - len) & ap_mask];
             let w = v + 0.6 * d;
             buf[self.ap_pos] = w;
             v = d - 0.6 * w;
         }
-        self.ap_pos = (self.ap_pos + 1) & (AP_LEN - 1);
+        self.ap_pos = (self.ap_pos + 1) & ap_mask;
+        let mask = self.lines[0].len() - 1;
         let mut out = [0.0f32; 4];
-        for (k, &len) in VERB_LINES.iter().enumerate() {
-            let o = self.lines[k][(self.pos + VERB_LEN - len) & (VERB_LEN - 1)];
+        for (k, &len) in self.lens.iter().enumerate() {
+            let o = self.lines[k][(self.pos + mask + 1 - len) & mask];
             // Damping: a gentle low pass in each line.
-            self.lp[k] += 0.45 * (o - self.lp[k]);
+            self.lp[k] += self.damp * (o - self.lp[k]);
             out[k] = self.lp[k] * self.gains[k];
         }
         // Householder: each line gets every other line, mixed losslessly.
@@ -259,7 +370,7 @@ impl EchoVerb {
         for (k, o) in out.iter().enumerate() {
             self.lines[k][self.pos] = o - sum + v;
         }
-        self.pos = (self.pos + 1) & (VERB_LEN - 1);
+        self.pos = (self.pos + 1) & mask;
         for l in &mut self.lp {
             flush(l);
         }
@@ -276,15 +387,25 @@ pub struct EchoTape {
 
 impl Default for EchoTape {
     fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
+impl EchoTape {
+    /// The tape and reverb for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let len = ring_for(TAPE, fs);
         Self {
-            tape: [vec![0.0; TAPE], vec![0.0; TAPE]],
-            verb: EchoVerb::default(),
+            tape: [vec![0.0; len], vec![0.0; len]],
+            verb: EchoVerb::at_rate(fs),
         }
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Echo {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: EchoSettings,
     mem: Option<Box<EchoTape>>,
     write: usize,
@@ -301,7 +422,32 @@ pub struct Echo {
     fresh: bool,
 }
 
+impl Default for Echo {
+    fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
 impl Echo {
+    /// An Echo for sample rate `fs` (its tape comes with [`Echo::give`]).
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            s: EchoSettings::default(),
+            mem: None,
+            write: 0,
+            time: [0.0; 2],
+            gains: [0.0; 3],
+            hp: Default::default(),
+            lp: Default::default(),
+            phase: [0.0; 2],
+            jitter: [0.0; 2],
+            noise: Noise::default(),
+            env: 0.0,
+            fresh: false,
+        }
+    }
+
     pub fn on(&self) -> bool {
         self.s.on
     }
@@ -335,13 +481,13 @@ impl Echo {
         if !self.s.on || self.mem.is_none() || self.s.mix <= 0.0 {
             return 0;
         }
-        let [l, r] = self.s.times(frames_per_beat);
+        let [l, r] = self.s.times_at(frames_per_beat, self.fs);
         let verb = if self.s.reverb > 0.0 {
-            (EchoVerb::rt60(self.s.decay) * FS) as u64
+            (EchoVerb::rt60(self.s.decay) * self.fs) as u64
         } else {
             0
         };
-        echo_tail(self.s.feedback, l.max(r)) + verb
+        echo_tail_at(self.s.feedback, l.max(r), self.fs) + verb
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32], clock: &Clock) {
@@ -351,7 +497,8 @@ impl Echo {
         }
         let s = self.s;
         let n = left.len();
-        let target = s.times(clock.frames_per_beat);
+        let fs = self.fs;
+        let target = s.times_at(clock.frames_per_beat, fs);
         if self.fresh {
             self.time = target;
             self.fresh = false;
@@ -359,21 +506,23 @@ impl Echo {
         let to = Self::gains(&s);
         let from = self.gains;
         // Coefficients for the block: the loop filters are fixed while it runs.
-        let hp = SvfCoefs::new(svf_g(s.hp), svf_k(0.0));
-        let lp = SvfCoefs::new(svf_g(s.lp), svf_k(s.res * 0.85));
+        let hp = SvfCoefs::new(svf_g_at(s.hp, fs), svf_k(0.0));
+        let lp = SvfCoefs::new(svf_g_at(s.lp, fs), svf_k(s.res * 0.85));
         // A changed time glides over about 150 ms: the tape speeds up or slows down.
-        let glide = 1.0 / (0.15 * FS);
-        let wow_depth = s.wow * 0.0025 * FS; // up to 2.5 ms
-        let flutter_depth = s.flutter * 0.0003 * FS; // up to 0.3 ms
-        let wow_step = s.rate / FS;
-        let flutter_step = (s.rate * 7.3 + 4.0).min(14.0) / FS;
+        let glide = 1.0 / (0.15 * fs);
+        let wow_depth = s.wow * 0.0025 * fs; // up to 2.5 ms
+        let flutter_depth = s.flutter * 0.0003 * fs; // up to 0.3 ms
+        let wow_step = s.rate / fs;
+        let flutter_step = (s.rate * 7.3 + 4.0).min(14.0) / fs;
         let hiss = s.noise * 0.004;
-        let duck_rel = (-1.0 / (s.duck_release * 0.001 * FS)).exp();
+        let duck_rel = (-1.0 / (s.duck_release * 0.001 * fs)).exp();
+        let jitter_step = rescale_step(0.002, fs);
         let feedback = s.feedback;
         let verb_amt = s.reverb;
-        let mask = TAPE - 1;
         let EchoTape { tape, verb } = &mut **m;
         let [tl, tr] = tape;
+        let len = tl.len();
+        let mask = len - 1;
         for i in 0..n {
             let t = (i + 1) as f32 / n as f32;
             let g = |k: usize| from[k] + (to[k] - from[k]) * t;
@@ -397,13 +546,13 @@ impl Echo {
                 let w = lfo_sine(self.phase[0] + 0.25 * c as f32);
                 let f = lfo_sine(self.phase[1] + 0.31 * c as f32);
                 if flutter_depth > 0.0 {
-                    self.jitter[c] += 0.002 * (self.noise.sample() - self.jitter[c]);
+                    self.jitter[c] += jitter_step * (self.noise.sample() - self.jitter[c]);
                 }
                 let d = self.time[c]
                     + wow_depth * (1.0 + w)
                     + flutter_depth * (1.0 + f + 4.0 * self.jitter[c]);
                 let buf = if c == 0 { &*tl } else { &*tr };
-                heads[c] = read_ring(buf, self.write, d.clamp(4.0, (TAPE - 8) as f32));
+                heads[c] = read_ring(buf, self.write, d.clamp(4.0, (len - 8) as f32));
             }
             self.phase[0] = (self.phase[0] + wow_step).fract();
             self.phase[1] = (self.phase[1] + flutter_step).fract();
@@ -618,5 +767,16 @@ mod tests {
         let s = EchoSettings::from_floats(&v).unwrap();
         assert!(s.on && s.feedback == 1.1 && s.mode == 2 && s.beats_l == 1.0 / 64.0);
         assert!(EchoSettings::from_floats(&v[..10]).is_none());
+    }
+
+    #[test]
+    fn the_numbers_come_back_as_its_settings() {
+        let e = EchoSettings {
+            on: true,
+            mode: 2,
+            feedback: 0.8,
+            ..Default::default()
+        };
+        assert_eq!(EchoSettings::from_floats(&echo_floats(&e)), Some(e));
     }
 }

@@ -3,6 +3,10 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M28 · December 2026
+
+- Nineteen effects (Echo to Tuner) each have a file of their own in the engine and follow the sample rate they run at. They sound exactly as before at 48 kHz.
+
 ## M26 · December 2026
 
 - New instrument tracks play in the startup song, after New song and in every template alike.

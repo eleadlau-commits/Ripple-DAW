@@ -14,12 +14,80 @@
 //!   Two-Pole Resonator"), its pole radius set from the decay time: r = 10^(-3 / (T60 fs)).
 
 use crate::devices::Curve;
-use crate::effects::{svf_g, svf_k, FilterKind, Svf, SvfCoefs};
+use crate::effects::{svf_k, FilterKind, Svf, SvfCoefs};
 use crate::fx::{db_to_gain, fast_db, fast_gain, gain_reduction};
-use crate::fx2::{flush, one_pole};
+use crate::chain::{Ctx, KindInfo, Role, Unit};
+use crate::fx2::flush;
+use crate::instrument::InstrumentInfo;
 use crate::SAMPLE_RATE;
+use ripple_dsp::smooth::one_pole_at;
+use ripple_dsp::svf::svf_g_at;
 
+// ---- The device as the registry sees it ----
+
+/// Its code: saved in songs. Never change it.
+pub const CODE: u16 = 17;
+/// How many numbers its settings take.
+pub const FLOATS: usize = DRUM_BUSS_FLOATS;
+
+/// Its kind (listed in the device registry, [`crate::kinds`]).
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "drumBuss", FLOATS, Role::Audio, |m| {
+    Box::new(DrumBussUnit(DrumBuss::at_rate(m.sample_rate)))
+})];
+/// No instruments here.
+pub const INSTRUMENTS: &[InstrumentInfo] = &[];
+
+/// What it rings on for, seconds.
+const SHORT_TAIL_S: f32 = 0.5;
+
+/// Drum Buss as the free chain runs it.
+#[derive(Default)]
+pub struct DrumBussUnit(DrumBuss);
+
+impl Unit for DrumBussUnit {
+    fn set(&mut self, v: &[f32]) {
+        if let Some(s) = DrumBussSettings::from_floats(&crate::chain::clean::<FLOATS>(v)) {
+            self.0.set(&s);
+        }
+    }
+    fn process(&mut self, l: &mut [f32], r: &mut [f32], _ctx: &Ctx) {
+        self.0.process(l, r);
+    }
+    fn tail(&self, _frames_per_beat: f64) -> u64 {
+        if self.0.on() {
+            (SHORT_TAIL_S * self.0.fs) as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// The numbers the kind reads for these settings (the inverse of `from_floats`).
+pub fn drum_buss_floats(s: &DrumBussSettings) -> [f32; FLOATS] {
+    let b = |x: bool| x as u32 as f32;
+    [
+        b(s.on),
+        s.trim_db,
+        b(s.comp),
+        s.drive,
+        s.drive_type as f32,
+        s.crunch,
+        s.damp,
+        s.transients,
+        s.boom,
+        s.boom_freq,
+        s.boom_decay,
+        s.mix,
+        s.output_db,
+    ]
+}
+
+// ---- The DSP ----
+
+/// The standard rate, for the tests.
+#[cfg(test)]
 const FS: f32 = SAMPLE_RATE as f32;
+
 pub const DRUM_BUSS_FLOATS: usize = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,10 +174,16 @@ pub fn drive_gains(curve: Curve, drive: f32) -> (f32, f32) {
     (g, probe / curve.shape(probe * g).abs().max(1e-3))
 }
 
-/// The resonator's pole radius for a decay 0..1 (T60 from 50 ms to 1.5 s).
+/// The resonator's pole radius for a decay 0..1 (T60 from 50 ms to 1.5 s), at the standard
+/// rate.
 pub fn boom_radius(decay: f32) -> f32 {
+    boom_radius_at(decay, SAMPLE_RATE as f32)
+}
+
+/// [`boom_radius`] at sample rate `fs`.
+pub fn boom_radius_at(decay: f32, fs: f32) -> f32 {
     let t60 = 0.05 + 1.45 * decay.clamp(0.0, 1.0);
-    10f32.powf(-3.0 / (t60 * FS))
+    10f32.powf(-3.0 / (t60 * fs))
 }
 
 /// The transient shaper's gain from its fast and slow envelopes.
@@ -123,8 +197,10 @@ pub fn transient_gain(amount: f32, fast: f32, slow: f32) -> f32 {
     crate::fx::fast_gain(1.5 * amount * crate::fx::fast_db(ratio)).clamp(0.125, 4.0)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct DrumBuss {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: DrumBussSettings,
     comp_env: f32,
     /// The low band split at 100 Hz, per channel; transient envelopes (fast, slow).
@@ -141,7 +217,31 @@ pub struct DrumBuss {
     gains: [f32; 2],
 }
 
+impl Default for DrumBuss {
+    fn default() -> Self {
+        Self::at_rate(SAMPLE_RATE as f32)
+    }
+}
+
 impl DrumBuss {
+    /// A Drum Buss for sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            s: DrumBussSettings::default(),
+            comp_env: 0.0,
+            split: [0.0; 2],
+            fast: [0.0; 2],
+            slow: [0.0; 2],
+            crunch_lp: [0.0; 2],
+            last: [0.0; 2],
+            damp: Default::default(),
+            ex: [0.0; 2],
+            res: [0.0; 2],
+            gains: [0.0; 2],
+        }
+    }
+
     pub fn on(&self) -> bool {
         self.s.on
     }
@@ -153,7 +253,7 @@ impl DrumBuss {
 
     pub fn set(&mut self, s: &DrumBussSettings) {
         if s.on && !self.s.on {
-            *self = DrumBuss::default();
+            *self = DrumBuss::at_rate(self.fs);
             self.gains = Self::gains(s);
         }
         self.s = *s;
@@ -168,7 +268,9 @@ impl DrumBuss {
         let trim = db_to_gain(s.trim_db);
         let curve = s.curve();
         let (drive, makeup) = drive_gains(curve, s.drive);
-        let damp = SvfCoefs::new(svf_g(s.damp), svf_k(0.3));
+        let fs = self.fs;
+        let one_pole = |f: f32| one_pole_at(f, fs);
+        let damp = SvfCoefs::new(svf_g_at(s.damp, fs), svf_k(0.3));
         let damp_on = s.damp < 19_900.0;
         let a_split = one_pole(100.0);
         let a_crunch = one_pole(1500.0);
@@ -176,8 +278,8 @@ impl DrumBuss {
         let (sa, sr) = (one_pole(60.0), one_pole(8.0));
         let comp_a = one_pole(400.0);
         let comp_r = one_pole(6.0);
-        let w = std::f32::consts::TAU * s.boom_freq / FS;
-        let r = boom_radius(s.boom_decay);
+        let w = std::f32::consts::TAU * s.boom_freq / fs;
+        let r = boom_radius_at(s.boom_decay, fs);
         let (b1, b2) = (2.0 * r * w.cos(), -r * r);
         // A hit's low end (its area, frames x level) sets the ring's level: an impulse of area A
         // rings at about A b_in / sin w, so scaling by w² makes a kick ring at about its own
@@ -410,5 +512,18 @@ mod tests {
         v[0] = 1.0;
         v[9] = 500.0;
         assert_eq!(DrumBussSettings::from_floats(&v).unwrap().boom_freq, 120.0);
+    }
+
+    #[test]
+    fn the_numbers_come_back_as_its_settings() {
+        let d = DrumBussSettings {
+            on: true,
+            drive_type: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            DrumBussSettings::from_floats(&drum_buss_floats(&d)),
+            Some(d)
+        );
     }
 }

@@ -48,7 +48,7 @@ commercial product. Each is also credited in a comment where it is used.
 | Loop crossfade (blending the end of the loop with the material one loop length earlier) | The standard equal-gain loop crossfade that sampler manuals and texts describe (for example C. Roads, *The Computer Music Tutorial*, MIT Press, 1996, "Sampling") |
 | Slicing by transients | Ripple's own onset detector (`stretch::transients`) |
 
-## Round two devices (`engine/crates/ripple-engine/src/echo.rs`, `drumbuss.rs`, `roar.rs`, `shifter.rs`, `vocoder.rs`, `convolution.rs`, `hybrid.rs`, `drift.rs`, `fm.rs`, `fx2.rs`)
+## Round two devices (`engine/crates/ripple-engine/src/kinds/echo.rs`, `kinds/drum_buss.rs`, `kinds/roar.rs`, `kinds/shifter.rs`, `kinds/vocoder.rs`, `kinds/hybrid.rs`, `convolution.rs`, `drift.rs`, `fm.rs`, `fx2.rs`)
 
 | What | Source |
 |---|---|
@@ -145,7 +145,7 @@ The Launchpad Pro MK3 and the other MK3s' RGB LED SysEx (03h, lighting type 03h)
 `LPP3_prog_ref_guide_200415.pdf`; the first Launchpad Pro's layout select (2Ch, 03h Programmer)
 and RGB LED SysEx (0Bh) from Novation's "Launchpad Pro Programmers Reference Guide 1.01". Public
 documentation published by Focusrite/Novation; only the facts they document were used.
-## Round three devices (`engine/crates/ripple-engine/src/autopan.rs`, `beatrepeat.rs`, `graindelay.rs`, `amp.rs`, `corpus.rs`, `spectral.rs`, `fx3.rs`; their pictures in `app/web/lite/fx3curves.js`)
+## Round three devices (`engine/crates/ripple-engine/src/kinds/auto_pan.rs`, `kinds/beat_repeat.rs`, `kinds/grain_delay.rs`, `kinds/amp.rs`, `kinds/cabinet.rs`, `kinds/corpus.rs`, `kinds/spectral_resonator.rs`, `kinds/spectral_time.rs`, `spectral.rs`; their pictures in `app/web/lite/fx3curves.js`)
 
 All written for Ripple from the published descriptions below; no code was copied, and nothing
 was taken from Ableton's devices or any other product (the device names and controls follow
@@ -179,7 +179,7 @@ modelled with filters.
 | Arctangent polynomial | M. Abramowitz and I. A. Stegun, *Handbook of Mathematical Functions*, 1964, formula 4.4.47 |
 | Auto-warp beat tracking | D. P. W. Ellis, "Beat Tracking by Dynamic Programming", Journal of New Music Research 36(1), 2007 |
 
-## Round four sound (`engine/crates/ripple-engine/src/fx4.rs`, `modulators.rs`, `analog.rs`, `electric.rs`, the Simpler modes in `sampler.rs`, the user impulse response in `hybrid.rs`; `core/sound4.js`, `app/web/lite/devices4.js`)
+## Round four sound (`engine/crates/ripple-engine/src/kinds/pedal.rs`, `kinds/erosion.rs`, `kinds/vinyl.rs`, `kinds/resonators.rs`, `kinds/spectrum.rs`, `kinds/tuner.rs`, `modulators.rs`, `analog.rs`, `electric.rs`, the Simpler modes in `sampler.rs`, the user impulse response in `kinds/hybrid.rs`; `core/sound4.js`, `app/web/lite/devices4.js`)
 
 All written for Ripple from the published descriptions below; no code was copied, and nothing
 was taken from Ableton's devices or any other product (device names and controls follow the

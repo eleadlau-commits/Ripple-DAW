@@ -601,8 +601,8 @@ impl AutoShift {
 
     /// Makes its rings for sample rate `fs` (allocates: control side).
     pub fn at_rate(fs: f32) -> Self {
-        let mut shifter = Shifter::default();
-        drop(shifter.give(Box::new(ShifterLines::default())));
+        let mut shifter = Shifter::at_rate(fs);
+        drop(shifter.give(Box::new(ShifterLines::at_rate(fs))));
         let mut a = Self {
             fs,
             s: AutoShiftSettings::default(),

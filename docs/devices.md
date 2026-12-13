@@ -101,7 +101,7 @@ Then one line in `src/kinds.rs`:
 - **Options on the kind**: `.bench(what, floats)` gives it a row in the bench and in the speed
   gate; `.modulator()` makes its unit's value drive its mappings like a rack macro (see
   `modulators.rs`); `.memory(Memory { key, make })` for buffers that follow its settings (a
-  Hybrid Reverb's impulse response: `fx2::HYBRID_MEMORY`).
+  Hybrid Reverb's impulse response: `kinds::hybrid::MEMORY`).
 - **A MIDI effect**: `Role::Midi`, and implement `Unit::midi` (events in place, in time order,
   with `spare`/`scratch` already sized), `midi_active`, `midi_busy`, `midi_reset`.
   A MIDI effect can be a modulator too (`.modulator()`, and `modulator: true` on the page's
