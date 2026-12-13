@@ -856,6 +856,7 @@ button.br-tag.on { color: #031316; background: var(--accent); border-color: var(
 .br-menu .br-mi { text-align: left; padding: 4px 8px; border: 0; background: transparent; font-size: 12px; }
 .br-menu .br-mi:hover { background: var(--panel-2); }
 .br-menu .br-mi.sub { padding-left: 16px; color: var(--muted); }
+.br-menu .br-mi.on { color: var(--text); }
 .br-mcols { display: flex; gap: 4px; padding: 4px; }
 .br-mcol { width: 16px; height: 16px; padding: 0; border-radius: 50%; background: var(--dot); border: 2px solid transparent; }
 .br-mcol.on { border-color: #fff; }

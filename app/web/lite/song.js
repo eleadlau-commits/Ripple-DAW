@@ -414,6 +414,7 @@ export class Song {
 
   // The song from now on: `store`'s (its copy is `world`).
   useStore(store) {
+    this.replaced = (this.replaced || 0) + 1; // what's focused in the old song isn't in this one
     this.store?.close();
     this.store = store;
     this.world = store.world;
@@ -1915,6 +1916,7 @@ export class Song {
   async restoreVersion(v) {
     if (!v?.room || v.room.id !== this.roomId) return null;
     for (const [id, f] of Object.entries(v.files || {})) if (!this.files[id]) this.files[id] = f;
+    this.replaced = (this.replaced || 0) + 1;
     return this.change(`Restore version "${v.name || 'Version'}"`, (w, roomId) => {
       const room = structuredClone(v.room);
       w.rooms = w.rooms.map((r) => (r.id === roomId ? room : r));
