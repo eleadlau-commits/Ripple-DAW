@@ -14,6 +14,7 @@ import { monitorSwitch, canMonitor } from './monitor.js';
 import { laneParams } from './retlanes.js';
 import { impactMeter } from './cpumeter.js';
 import { deviceSlots } from './mixslots.js';
+import { mixView, sectionShown, viewKey, openMixMenu, anySolo, unsoloAll } from './mixview.js';
 
 function h(tag, cls, text) {
   const e = document.createElement(tag);
@@ -37,6 +38,21 @@ function ioSelect(choices, value, onChange, title) {
 
 const sendShort = (db) => (db <= -70 ? '-inf' : db.toFixed(1));
 const stop = (e) => e.stopPropagation();
+// The shortest fader the strips shrink to before the mixer scrolls instead (bug 2 of the M26
+// referee: the track buttons were cut off at 1280 × 800 with the device panel open).
+const MIN_TRAVEL = 60;
+// A send as Live 13's slider: a bar you drag left or right on the fader's law (fader.js), its
+// level shown as the bar's fill. `o`: the knob's get/set/commit in dB, as for the dial.
+const SEND_TOP = faderPos(0);
+export function sendSlider(el, { get, set, commit }) {
+  el.classList.add('slider');
+  const fill = (db) => el.style.setProperty('--fill', `${Math.round((faderPos(db) / SEND_TOP) * 100)}%`);
+  fill(get());
+  knob(el, {
+    get: () => faderPos(get()), set: (p) => { fill(faderDb(p)); set(faderDb(p)); }, commit: (p) => { fill(faderDb(p)); commit(faderDb(p)); },
+    min: 0, max: SEND_TOP, step: 1 / 160, reset: 0, show: (p) => sendShort(faderDb(p)), horizontal: true, toParam: (p) => gainOf(faderDb(p)),
+  });
+}
 // A fader's or send's dB as the gain automation writes (the bottom is silence).
 const gainOf = (db) => (db <= -70 ? 0 : L.fromDb(db));
 const setTransform = (el, t) => { if (el.style.transform !== t) el.style.transform = t; };
@@ -144,12 +160,18 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     name.append(h('span', 'swatch'), h('span', 'label', o.name));
     name.title = `${o.name}: click to show its devices`;
     s.append(name);
+    // Right-click: Configure Mixer (and Hide Section on a section), as Live 13.
+    const view = mixView();
+    const shows = (id) => sectionShown(view, id);
+    const section = (el, id) => { el.dataset.section = id; el.addEventListener('contextmenu', (e) => openMixMenu(e, { section: id, sends: id === 'sends' })); return el; };
+    s.oncontextmenu = (e) => openMixMenu(e);
     // Performance Impact: how much of the audio deadline it takes (cpumeter.js).
     const impact = impactMeter();
-    s.append(impact.el);
+    if (shows('impact')) s.append(section(impact.el, 'impact'));
     // Its devices, a slot each (mixslots.js).
-    if (o.owner) s.append(deviceSlots({ owner: o.owner, lane: o.lane ?? L.MASTER_LANE, change, engine, song, actions }));
+    if (o.owner && shows('slots')) s.append(section(deviceSlots({ owner: o.owner, lane: o.lane ?? L.MASTER_LANE, change, engine, song, actions }), 'slots'));
     s.onpointerdown = (e) => { if (e.button === 0) o.select(); };
+    if (o.lane != null) s.dataset.lane = o.lane;
 
     // Input and output.
     const io = h('div', 'strip-io');
@@ -197,7 +219,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       row.append(h('small', null, 'To'), ioSelect(o.midiTos, o.midiTo, o.setMidiTo, 'MIDI To: where its notes go (its own instrument, or another instrument track while that is armed)'));
       io.append(row);
     }
-    s.append(io);
+    if (shows('io')) s.append(section(io, 'io'));
 
     // Sends: a row per return, so the rows line up across strips.
     const sends = h('div', 'strip-sends');
@@ -209,11 +231,14 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       const k = h('span', 'knob');
       const value = () => (o.sends[i] > 0 ? Math.max(-70, L.toDb(o.sends[i])) : -70);
       const set = (db) => o.sends.map((v, j) => (j === i ? L.fromDb(db) : v));
-      knob(k, {
-        get: value, set: (db) => o.liveSends(set(db)), commit: (db) => o.setSends(set(db)),
-        min: -70, max: 0, step: 0.25, reset: -70, show: sendShort, toParam: gainOf,
-      });
-      k.title = `Send to ${r.key} ${r.name}: drag up or down, double-click for none`;
+      if (view.sendsSliders) sendSlider(k, { get: value, set: (db) => o.liveSends(set(db)), commit: (db) => o.setSends(set(db)) });
+      else {
+        knob(k, {
+          get: value, set: (db) => o.liveSends(set(db)), commit: (db) => o.setSends(set(db)),
+          min: -70, max: 0, step: 0.25, reset: -70, show: sendShort, toParam: gainOf,
+        });
+      }
+      k.title = `Send to ${r.key} ${r.name}: drag ${view.sendsSliders ? 'left or right' : 'up or down'}, double-click for none (right-click: dials or sliders)`;
       mapEl(k, L.AUTOMATABLE.find((x) => x.send === i)?.key);
       if (o.autoSend?.(i)) { k.classList.add('auto'); k.title = `Send ${r.key} is automated: moving it overrides the automation (Re-enable Automation plays it again)`; }
       const pre = h('button', `pre${o.sendsPre[i] ? ' on' : ''}`, 'P');
@@ -223,7 +248,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       row.append(k, pre);
       sends.append(row);
     }
-    s.append(sends);
+    if (shows('sends') && o.returns.length) s.append(section(sends, 'sends'));
 
     // Pan.
     const pan = h('span', 'knob pan');
@@ -280,9 +305,18 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
         btns.append(arm);
       }
     }
+    // The master's Unsolo (Live 13): every solo off at once, lit while something is soloed.
+    if (o.unsolo) {
+      const u = h('button', `unsolo${o.soloed ? ' on' : ''}`, 'Unsolo');
+      u.title = o.soloed ? 'Unsolo all: take every track’s and return’s solo off (one undo step)' : 'Unsolo all: nothing is soloed';
+      u.disabled = !o.soloed;
+      u.onpointerdown = stop;
+      u.onclick = o.unsolo;
+      btns.append(u);
+    }
     s.append(btns);
     // The crossfader assignment, as Live's A and B buttons.
-    if (o.setSide) {
+    if (o.setSide && shows('xfade')) {
       const xf = h('div', 'strip-xf');
       for (const side of L.XFADE_SIDES) {
         const b = h('button', `xf${o.side === side ? ' on' : ''}`, side);
@@ -291,10 +325,10 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
         b.onclick = () => o.setSide(o.side === side ? null : side);
         xf.append(b);
       }
-      s.append(xf);
+      s.append(section(xf, 'xfade'));
     }
     // The master's crossfader.
-    if (o.crossfader != null) {
+    if (o.crossfader != null && shows('xfade')) {
       const xf = h('div', 'strip-xfader');
       const range = h('input');
       Object.assign(range, { type: 'range', min: '-1', max: '1', step: '0.01', value: String(o.crossfader) });
@@ -305,7 +339,7 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       range.onchange = () => o.setCrossfader(Number(range.value));
       range.ondblclick = () => { range.value = '0'; o.setCrossfader(0); };
       xf.append(h('small', null, 'A'), range, h('small', null, 'B'));
-      s.append(xf);
+      s.append(section(xf, 'xfade'));
     }
     strips.push({ el: s, bars: f.bars, place: f.place, vol, arm, lane: o.lane, sel: o.selKey, peak: o.peak, gainAuto: o.gainAuto, impact: impact.set, cpu: o.cpu });
     return s;
@@ -319,6 +353,18 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
     const named = ui.tracks.map((x) => [x.lane, `${x.lane + 1} ${x.name}`]);
     menus = { tracks: ui.tracks, named, instruments: named.filter((_, i) => ui.tracks[i].instrument), groups: ui.tracks.filter((g) => g.group) };
     return menus;
+  }
+
+  // W1: the extra outputs of the instrument plug-in on the track an Audio From names, as
+  // choices beside its taps ("Kontakt 3-4"); the one chosen stays listed while its plug-in
+  // hasn't said what it has (not loaded yet, or the browser build).
+  function plugOuts(input) {
+    const src = ui.tracks.find((x) => x.lane === input.from);
+    const p = src?.plugins?.find((x) => x.slot === -1);
+    const outs = song?.pluginBuses?.get(`${input.from}:-1`)?.outs || [];
+    const ks = outs.map((_, k) => k);
+    if (input.out != null && !ks.includes(input.out)) ks.push(input.out);
+    return p || input.out != null ? ks.map((k) => [`out:${k}`, L.plugOutName(p?.name, outs, k)]) : [];
   }
 
   function trackStrip(t, returns, hidden) {
@@ -336,9 +382,11 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       input: 'Its tracks',
       inputs: t.group ? null : t.instrument ? midiFroms : audioFroms,
       inputValue: t.instrument ? t.midiFrom : t.input.from,
-      setInput: t.instrument ? (v) => set('MIDI From', { midiFrom: v }) : (v) => Promise.resolve(set('Audio From', { input: { from: v } })).then(() => actions.inputChanged?.(t.lane)),
-      taps: !t.group && !t.instrument && t.input.from != null && t.input.from !== 'master' && t.input.from !== 'link' ? L.TAPS : null,
-      tap: t.input.tap, setTap: (tap) => set('Audio From tap', { input: { tap } }),
+      setInput: t.instrument ? (v) => set('MIDI From', { midiFrom: v }) : (v) => Promise.resolve(set('Audio From', { input: { from: v, out: null } })).then(() => actions.inputChanged?.(t.lane)),
+      // Where on that track it listens, or (W1) one of its instrument plug-in's other outputs.
+      taps: !t.group && !t.instrument && t.input.from != null && t.input.from !== 'master' && t.input.from !== 'link' ? [...L.TAPS, ...plugOuts(t.input)] : null,
+      tap: t.input.out != null ? `out:${t.input.out}` : t.input.tap,
+      setTap: (v) => (String(v).startsWith('out:') ? set('Audio From', { input: { out: Number(v.slice(4)) } }) : set('Audio From tap', { input: { tap: v, out: null } })),
       midiTos: t.instrument ? midiTos : null, midiTo: t.midiTo, setMidiTo: (v) => set('MIDI To', { midiTo: v }),
       side: t.xfade, setSide: (xfade) => set('Crossfade assign', { xfade }),
       monitor: t.monitor, setMonitor: canMonitor(t) ? (m) => actions.setMonitor(t.lane, m) : null,
@@ -398,24 +446,50 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       set: (c) => change('Master volume', (w, r) => L.setMaster(w, r, { gain: c.gain })),
       crossfader: m.crossfader, liveCrossfader: (v) => engine.crossfader(v),
       setCrossfader: (crossfader) => change('Crossfader', (w, r) => L.setMaster(w, r, { crossfader })),
+      unsolo: () => change('Unsolo all', (w, r) => unsoloAll(w, r)), soloed: anySolo(ui.tracks, returns),
       select: () => actions.showMaster(), selKey: 'm',
       peak: (st, ch) => st.master?.[ch] || 0,
       cpu: (st) => st.cpu?.master || 0,
     });
   }
 
+  // What the strips' content past the fader took, per layout (the window's height, the view, the
+  // sends, the longest chain): the fader is shortened by it once, then kept for that layout.
+  const overByLayout = new Map();
   function render() {
     built = false;
     if (!open) return;
     built = true;
-    strips = [];
-    selKey = '';
     const returns = song.room ? L.returnsOf(song.room) : [];
+    const view = mixView();
     // The faders take the height the rest of the strip leaves (one read, when the strips are built).
     // The device slots above take up to the longest chain's rows (mixslots.js, at most 132 px).
-    const chainRows = Math.max(1, ...[...ui.tracks, ...returns].map((t) => t.devices?.length || 0));
+    const chainRows = sectionShown(view, 'slots') ? Math.max(1, ...[...ui.tracks, ...returns].map((t) => t.devices?.length || 0)) : 0;
     if (!height) height = root.clientHeight;
-    travel = Math.max(110, Math.min(420, height - 300 - returns.length * 22 - Math.min(136, chainRows * 19 + 6)));
+    const sendRows = sectionShown(view, 'sends') ? returns.length : 0;
+    const guess = Math.min(420, height - 300 - sendRows * 22 - (chainRows ? Math.min(136, chainRows * 19 + 6) : 0) + (sectionShown(view, 'io') ? 0 : 60));
+    const layout = `${height}|${viewKey(view)}|${sendRows}|${chainRows}|${ui.tracks.length > 0}`;
+    travel = Math.max(MIN_TRAVEL, guess - (overByLayout.get(layout) || 0));
+    build(returns, view);
+    // A strip whose content runs past its bottom (an instrument track's MIDI To row, a short
+    // window) hides its buttons: measured once per layout, the faders shorten by what is over.
+    if (!overByLayout.has(layout)) {
+      const over = Math.max(0, ...strips.map((x) => (x.el.isConnected ? x.el.scrollHeight - x.el.clientHeight : 0)));
+      overByLayout.set(layout, over);
+      if (over > 0 && travel > MIN_TRAVEL) {
+        travel = Math.max(MIN_TRAVEL, guess - over);
+        build(returns, view);
+      }
+    }
+    // Still over at the shortest fader (a very short window): every strip as tall as the
+    // tallest one's content, and the mixer scrolls to its buttons.
+    root.style.removeProperty('--strip-h');
+    if (travel <= MIN_TRAVEL) root.style.setProperty('--strip-h', `${Math.max(0, ...strips.map((x) => (x.el.isConnected ? x.el.scrollHeight + x.el.offsetHeight - x.el.clientHeight : 0)))}px`);
+  }
+
+  function build(returns, view) {
+    strips = [];
+    selKey = '';
     const hidden = L.hiddenLanes(ui.tracks);
     const lane = h('div', 'mix-tracks');
     // Past a screenful, each track's strip is a blank of its width until it scrolls near (a
@@ -438,15 +512,20 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
       lazy.observe(blank);
     }
     const rets = h('div', 'mix-returns');
-    for (const r of returns) rets.append(returnStrip(r, returns));
-    if (returns.length < L.MAX_RETURNS) {
-      const add = h('button', 'mix-add', '+');
-      add.title = 'Add a return track (Ctrl+Alt+T)';
-      add.onclick = () => actions.addReturn();
-      rets.append(add);
-    }
+    if (sectionShown(view, 'returns')) {
+      for (const r of returns) rets.append(returnStrip(r, returns));
+      if (returns.length < L.MAX_RETURNS) {
+        const add = h('button', 'mix-add', '+');
+        add.title = 'Add a return track (Ctrl+Alt+T)';
+        add.onclick = () => actions.addReturn();
+        rets.append(add);
+      }
+    } else rets.hidden = true;
+    rets.dataset.section = 'returns';
     root.style.setProperty('--sends', String(returns.length));
     root.replaceChildren(lane, rets, h('div', 'spacer'), masterStrip(returns));
+    // Still over at the shortest fader (a very short window): the mixer scrolls.
+    root.classList.toggle('mix-scroll', travel <= MIN_TRAVEL);
   }
 
   function setOpen(on = !open) {
@@ -485,6 +564,13 @@ export function createMixer({ root, song, engine, change, ui, actions }) {
   }
 
   return { get open() { return open; }, setOpen, render, frame };
+}
+
+// Unsolo all (Live 13's button in the Main track), one undo step; false when nothing was soloed.
+export function unsoloCommand(song, change) {
+  if (!song.room || !anySolo(song.tracks(), L.returnsOf(song.room))) return false;
+  change('Unsolo all', (w, r) => unsoloAll(w, r));
+  return true;
 }
 
 // The automation lane's parameter picker in a return's or the master's header (automation

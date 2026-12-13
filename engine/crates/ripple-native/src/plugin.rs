@@ -43,6 +43,14 @@ impl Control {
         }
     }
 
+    /// Its sidechain input and extra outputs (W1).
+    pub fn buses(&self) -> ripple_vst3::Buses {
+        match self {
+            Control::Local(p) => p.buses(),
+            Control::Sandboxed(p) => p.buses(),
+        }
+    }
+
     pub fn params(&self) -> Vec<Param> {
         match self {
             Control::Local(p) => p.params(),

@@ -6,24 +6,14 @@
 // their hits. Its kind, card and factory presets
 // (docs/devices.md), registered by one line in index.js.
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice, num, clamp } from './registry.js';
+import generated, { settingsOf } from './generated/transientShaper.js';
 
 export const TRANSIENT_FLOATS = 8;
 
 // ---- Settings ----
 
-export function transientOf(x) {
-  return {
-    on: x?.on !== false,
-    attack: clamp(num(x?.attack, 0), -1, 1),
-    sustain: clamp(num(x?.sustain, 0), -1, 1),
-    speed: clamp(num(x?.speed, 20), 1, 100),
-    length: clamp(num(x?.length, 300), 20, 2000),
-    lookahead: !!x?.lookahead,
-    output: clamp(num(x?.output, 0), -24, 24),
-    mix: clamp(num(x?.mix, 1), 0, 1),
-  };
-}
+export const transientOf = settingsOf;
 
 // ---- Its picture as numbers ----
 
@@ -79,25 +69,13 @@ function card({ device, fxKit, scope, grid, line, group, buttons, card: lay, on,
 }
 
 export default registerDevice({
-  key: 'transientShaper',
-  about: 'Makes attacks sharper or softer, and the sustain after them longer or shorter, whatever the level. A 2 ms lookahead lets it catch the very start of a hit. With a sidechain it listens to other tracks and shapes this one by their hits.',
+  ...generated,
   kind: {
-    code: 92, name: 'Transient Shaper', role: 'audio', settings: (x) => transientOf(x),
-    // TransientSettings::from_floats order.
-    layout: ['on', 'attack', 'sustain', 'speed', 'length', 'lookahead', 'output', 'mix'],
+    ...generated.kind,
     // It can listen to other tracks (core/lite.js KEYED_KINDS): then the track sidechain it
     // hears (1 + its index in sidechainsOf), 0 its own sound.
     keyed: true,
     floats: (x, ctx, v) => [...v, ctx?.key ?? 0],
-    params: [kp('attack', 'Transient attack', -1, 1), kp('sustain', 'Transient sustain', -1, 1), kp('speed', 'Transient speed', 1, 100, 'ms', true), kp('length', 'Transient length', 20, 2000, 'ms', true), kp('output', 'Transient output', -24, 24, 'dB'), kp('mix', 'Transient dry/wet', 0, 1)],
   },
   card,
-  check: { card: 'transient', heard: { attack: -1, sustain: -1, output: -12 } },
-  presets: [
-    ['Punchy Drums', { attack: 0.6, sustain: -0.2 }],
-    ['Tight Room', { sustain: -0.7, length: 200 }],
-    ['Soft Attack', { attack: -0.6, speed: 30 }],
-    ['Long Sustain', { sustain: 0.6, length: 800 }],
-    ['Snap (lookahead)', { attack: 0.8, speed: 10, lookahead: true }],
-  ],
 });

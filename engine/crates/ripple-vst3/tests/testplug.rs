@@ -87,7 +87,8 @@ fn hosts_the_test_plugin() {
     assert_eq!(found.len(), 1, "{found:?}");
     let module = Module::load(&found[0]).expect("loads");
     let classes = module.classes();
-    assert_eq!(classes.len(), 1);
+    // The gain, then the W1 ducker and multi-output instrument (tests/buses.rs).
+    assert_eq!(classes.len(), 3);
     assert_eq!(classes[0].name, "Ripple Test Gain");
     assert!(!classes[0].is_instrument());
 

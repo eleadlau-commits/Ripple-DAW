@@ -8,61 +8,19 @@
 //             structure: COLLISION_STRUCTURES, mix 0..1 (a .. b), mallet, stiffness, malletNoise,
 //             noise, noiseColor, noiseAttack, noiseDecay, release (0..1), tune st, gain dB }
 import { registerInstrument, kp, num, clamp, pick } from './registry.js';
+import generated, { settingsOf, layout, floatsOf, params, LISTS } from './generated/collision.js';
 import * as D from '../drumsynth.js';
 
-export const COLLISION_STRUCTURES = ['parallel', 'series'];
+export const COLLISION_STRUCTURES = LISTS.structure;
 export const COLLISION_STRUCTURE_NAMES = { parallel: '1 + 2', series: '1 > 2' };
-const BANK_A = { body: 'beam', inharmonicity: 0, material: 0.3, brightness: 0.6, decay: 0.5, position: 0.3, spread: 0.4, modes: 32 };
-const BANK_B = { ...BANK_A, body: 'membrane', decay: 0.35, material: 0.5, position: 0.2 };
-const EXCITE = { mallet: 1, stiffness: 0.5, malletNoise: 0.1, noise: 0, noiseColor: 0.5, noiseAttack: 0.1, noiseDecay: 0.3, release: 0.6 };
-
-function bankOf(x, d) {
-  const u = (k) => clamp(num(x?.[k], d[k]), 0, 1);
-  return {
-    body: pick(D.MODAL_BODIES, x?.body, d.body),
-    inharmonicity: clamp(num(x?.inharmonicity, d.inharmonicity), -1, 1),
-    material: u('material'), brightness: u('brightness'), decay: u('decay'), position: u('position'), spread: u('spread'),
-    modes: Math.round(clamp(num(x?.modes, d.modes), 4, 64)),
-  };
-}
-
-export function collisionOf(x) {
-  const out = {
-    a: bankOf(x?.a, BANK_A),
-    b: bankOf(x?.b, BANK_B),
-    tuneA: clamp(num(x?.tuneA, 0), -48, 48),
-    tuneB: clamp(num(x?.tuneB, 0), -48, 48),
-    structure: pick(COLLISION_STRUCTURES, x?.structure, 'parallel'),
-    mix: clamp(num(x?.mix, 0.5), 0, 1),
-  };
-  for (const [k, d] of Object.entries(EXCITE)) out[k] = clamp(num(x?.[k], d), 0, 1);
-  out.tune = clamp(num(x?.tune, 0), -48, 48);
-  out.gain = clamp(num(x?.gain, -6), -60, 12);
-  return out;
-}
-
-const BANK_FIELDS = ['inharmonicity', 'material', 'brightness', 'decay', 'position', 'spread', 'modes'];
+// Its settings, numbers, parameters and presets are its manifest's (engine src/kinds/collision.rs).
+export const collisionOf = settingsOf;
 // collision.rs CollisionSettings::from_floats, and the same numbers as the device kind's layout.
-export const COLLISION_LAYOUT = [
-  ...['a', 'b'].flatMap((r) => [[`${r}.body`, D.MODAL_BODIES], ...BANK_FIELDS.map((k) => `${r}.${k}`)]),
-  'tuneA', 'tuneB', ['structure', COLLISION_STRUCTURES], 'mix', ...Object.keys(EXCITE), 'tune', 'gain',
-];
-const bankFloats = (b) => [D.MODAL_BODIES.indexOf(b.body), ...BANK_FIELDS.map((k) => b[k])];
-export const collisionFloats = (s) => [
-  ...bankFloats(s.a), ...bankFloats(s.b), s.tuneA, s.tuneB, COLLISION_STRUCTURES.indexOf(s.structure), s.mix,
-  ...Object.keys(EXCITE).map((k) => s[k]), s.tune, s.gain,
-];
-const EXCITE_NAMES = { mallet: 'mallet level', stiffness: 'stiffness', malletNoise: 'mallet noise', noise: 'noise level', noiseColor: 'noise color', noiseAttack: 'noise attack', noiseDecay: 'noise decay', release: 'release' };
-export const COLLISION_PARAMS = [
-  ...['a', 'b'].flatMap((r, i) => [
-    kp(`${r}.inharmonicity`, `Collision ${i + 1} inharmonicity`, -1, 1), kp(`${r}.material`, `Collision ${i + 1} material`, 0, 1),
-    kp(`${r}.brightness`, `Collision ${i + 1} brightness`, 0, 1), kp(`${r}.decay`, `Collision ${i + 1} decay`, 0, 1),
-    kp(`${r}.position`, `Collision ${i + 1} position`, 0, 1), kp(`${r}.spread`, `Collision ${i + 1} spread`, 0, 1),
-  ]),
-  kp('tuneA', 'Collision 1 tune', -48, 48, 'st'), kp('tuneB', 'Collision 2 tune', -48, 48, 'st'), kp('mix', 'Collision mix', 0, 1),
-  ...Object.keys(EXCITE).map((k) => kp(k, `Collision ${EXCITE_NAMES[k]}`, 0, 1)),
-  kp('tune', 'Collision tune', -48, 48, 'st'), kp('gain', 'Collision volume', -60, 12, 'dB'),
-];
+export const COLLISION_LAYOUT = layout;
+export const collisionFloats = floatsOf;
+export const COLLISION_PARAMS = params;
+// The defaults, for the knobs' resets.
+const { a: BANK_A, b: BANK_B } = settingsOf({});
 
 const pct = (v) => `${Math.round(v * 100)}%`;
 const signed = (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`;
@@ -132,13 +90,11 @@ export const COLLISION_PRESETS = [
 ];
 
 export default registerInstrument({
-  key: 'collision', name: 'Collision', code: 11, order: 11,
-  about: 'A mallet and a noise source strike two modelled resonators: a string, beam, marimba bar, membrane, plate or pipe. The two can sound side by side, or the first can drive the second. Good for mallets, bells and metallic percussion.',
-  of: (x) => collisionOf(x),
-  floats: (s) => collisionFloats(s),
+  ...generated,
+  order: 11,
   deep: ['a', 'b'],
-  device: { code: 107, layout: COLLISION_LAYOUT, params: COLLISION_PARAMS },
   card,
   presets: COLLISION_PRESETS,
-  tags: 'instrument collision modal physical model mallet resonator marimba bell drum percussion', presetId: 'fpc', presetTags: 'collision modal preset',
+  presetId: 'fpc',
+  presetTags: 'collision modal preset',
 });

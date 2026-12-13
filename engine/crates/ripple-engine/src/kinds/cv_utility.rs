@@ -8,6 +8,7 @@
 //! As Max for Live's CV Utility (CV Tools, studied through Ableton's public pages only); the
 //! arithmetic is plain.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use super::cv_io::{self, board_slot, board_write, in_channel, out_channel, slew_step_at};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
@@ -16,9 +17,56 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 113;
 pub const FLOATS: usize = 15;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/cvUtility.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 113,
+    key: "cvUtility",
+    name: "CV Utility",
+    role: crate::chain::Role::Audio,
+    about: "Takes two control voltages from interface inputs (or just their offsets), scales and offsets them, and combines them: mix, add, multiply, min, max or A minus B. It can slew and quantise the result to semitones. The result goes to interface outputs and can move mapped controls. Desktop app only.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::int("inA", "In A", 0.0, 32.0, 0.0),
+        Field::int("inB", "In B", 0.0, 32.0, 0.0),
+        Field::linear("gainA", "Gain A", -2.0, 2.0, 1.0, "")
+            .param("CV Utility gain A"),
+        Field::linear("offsetA", "Offset A", -10.0, 10.0, 0.0, "V")
+            .param("CV Utility offset A"),
+        Field::linear("gainB", "Gain B", -2.0, 2.0, 1.0, "")
+            .param("CV Utility gain B"),
+        Field::linear("offsetB", "Offset B", -10.0, 10.0, 0.0, "V")
+            .param("CV Utility offset B"),
+        Field::choice("mode", "Mode", &["mix", "add", "multiply", "min", "max", "difference"], 0),
+        Field::linear("mix", "Mix", 0.0, 1.0, 0.0, "%")
+            .param("CV Utility mix"),
+        Field::linear("rise", "Rise", 0.0, 5000.0, 0.0, "ms")
+            .param("CV Utility rise"),
+        Field::linear("fall", "Fall", 0.0, 5000.0, 0.0, "ms")
+            .param("CV Utility fall"),
+        Field::int("outA", "Out A", 0.0, 32.0, 0.0),
+        Field::int("outB", "Out B", 0.0, 32.0, 0.0),
+        Field::flag("quantize", "Quantize", false),
+    ],
+    presets: &[
+        ("Automation to CV", &[("offsetA", Value::Num(0.0)), ("outA", Value::Num(3.0))]),
+        ("VCA (A × B)", &[("mode", Value::Name("multiply")), ("inA", Value::Num(1.0)), ("inB", Value::Num(2.0)), ("outA", Value::Num(3.0))]),
+        ("Slew Limiter", &[("inA", Value::Num(1.0)), ("rise", Value::Num(200.0)), ("fall", Value::Num(200.0)), ("outA", Value::Num(3.0))]),
+        ("Pitch Quantizer", &[("inA", Value::Num(1.0)), ("quantize", Value::Flag(true)), ("outA", Value::Num(3.0))]),
+        ("Crossfade A to B", &[("mode", Value::Name("mix")), ("inA", Value::Num(1.0)), ("inB", Value::Num(2.0)), ("mix", Value::Num(0.5)), ("outA", Value::Num(3.0))]),
+    ],
+    check: Check {
+        card: "cv-utility",
+        heard: &[],
+    },
+    round_trip: Some(|v| CvUtilitySettings::from_floats(v).map(|s| s.to_floats().to_vec()).unwrap_or_default()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "cvUtility", FLOATS, Role::Audio, |m| {
     Box::new(CvUtilityUnit::at_rate(m.max_block, m.sample_rate))
 })
+.manifest(&MANIFEST)
 .modulator()
 .bench("CV Utility (A × B, slewed)", || {
     CvUtilitySettings {

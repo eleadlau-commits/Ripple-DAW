@@ -23,6 +23,7 @@
 //! highs ring as long as the lows or longer), as Ableton's Collision manual describes its
 //! Material control; nothing is taken from Ableton beyond that public description.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use super::drum_synth::{semis, tan_fast};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx2::Noise;
@@ -40,6 +41,102 @@ pub const FX_CODE: u16 = 94;
 /// The Mallet's parameters' holder's code ([`KindInfo::instrument_params`]).
 pub const MALLET_PARAMS: u16 = 121;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/modalFx.js`) and the plug-in's fields come from it.
+pub const MODAL_FX_MANIFEST: Manifest = Manifest {
+    code: 94,
+    key: "modalFx",
+    name: "Modal Resonator",
+    role: crate::chain::Role::Audio,
+    about: "Lets any sound strike a bank of up to 64 resonating modes, shaped like a string, a beam, a marimba bar, a membrane, a plate or a pipe. Tune it to a note and drums or noise ring like a pitched instrument. Odd and even modes are spread to the left and right.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("note", "Note", 12.0, 108.0, 48.0, "st")
+            .param("Modal Resonator note"),
+        Field::choice("body", "Body", &["string", "beam", "marimba", "membrane", "plate", "pipe"], 0),
+        Field::linear("inharmonicity", "Inharmonicity", -1.0, 1.0, 0.0, "")
+            .param("Modal Resonator inharmonicity"),
+        Field::linear("material", "Material", 0.0, 1.0, 0.3, "%")
+            .param("Modal Resonator material"),
+        Field::linear("brightness", "Brightness", 0.0, 1.0, 0.6, "%")
+            .param("Modal Resonator brightness"),
+        Field::linear("decay", "Decay", 0.0, 1.0, 0.45, "%")
+            .param("Modal Resonator decay"),
+        Field::linear("position", "Position", 0.0, 1.0, 0.3, "%")
+            .param("Modal Resonator position"),
+        Field::linear("spread", "Spread", 0.0, 1.0, 0.4, "%")
+            .param("Modal Resonator spread"),
+        Field::int("modes", "Modes", 4.0, 64.0, 32.0),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 0.5, "%")
+            .param("Modal Resonator dry/wet"),
+        Field::linear("gain", "Gain", -60.0, 24.0, 0.0, "dB")
+            .param("Modal Resonator gain"),
+    ],
+    presets: &[
+        ("String Body", &[("body", Value::Name("string")), ("note", Value::Num(48.0)), ("decay", Value::Num(0.5)), ("mix", Value::Num(0.4))]),
+        ("Metal Plate", &[("body", Value::Name("plate")), ("note", Value::Num(43.0)), ("material", Value::Num(0.9)), ("decay", Value::Num(0.7)), ("mix", Value::Num(0.35))]),
+        ("Drum Shell", &[("body", Value::Name("membrane")), ("note", Value::Num(40.0)), ("material", Value::Num(0.3)), ("decay", Value::Num(0.35)), ("mix", Value::Num(0.3))]),
+        ("Tuned Pipes", &[("body", Value::Name("pipe")), ("note", Value::Num(55.0)), ("material", Value::Num(0.6)), ("decay", Value::Num(0.6)), ("brightness", Value::Num(0.4)), ("mix", Value::Num(0.5))]),
+    ],
+    check: Check {
+        card: "modalfx",
+        heard: &[("mix", Value::Num(1.0)), ("gain", Value::Num(-24.0))],
+    },
+    round_trip: Some(|v| ModalFxSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/mallet.js`) and the plug-in's fields come from it.
+pub const MALLET_MANIFEST: Manifest = Manifest {
+    code: 121,
+    key: "mallet",
+    name: "Mallet",
+    role: crate::chain::Role::Params,
+    about: "A mallet and a burst of noise strike a bank of resonating modes: a string, a beam, a marimba bar, a membrane, a plate or a pipe. Material and Brightness shape the tone, Decay how long it rings. Good for bells, marimbas and tuned percussion.",
+    tags: &["instrument", "mallet", "modal", "physical", "model", "marimba", "vibraphone", "bell"],
+    fields: &[
+        Field::choice("body", "Body", &["string", "beam", "marimba", "membrane", "plate", "pipe"], 2),
+        Field::linear("inharmonicity", "Inharmonicity", -1.0, 1.0, 0.0, "")
+            .param("Mallet inharmonicity"),
+        Field::linear("material", "Material", 0.0, 1.0, 0.3, "%")
+            .param("Mallet material"),
+        Field::linear("brightness", "Brightness", 0.0, 1.0, 0.6, "%")
+            .param("Mallet brightness"),
+        Field::linear("decay", "Decay", 0.0, 1.0, 0.5, "%")
+            .param("Mallet decay"),
+        Field::linear("position", "Position", 0.0, 1.0, 0.3, "%")
+            .param("Mallet position"),
+        Field::linear("spread", "Spread", 0.0, 1.0, 0.4, "%")
+            .param("Mallet spread"),
+        Field::int("modes", "Modes", 4.0, 64.0, 32.0),
+        Field::linear("mallet", "Mallet level", 0.0, 1.0, 1.0, "%")
+            .param("Mallet mallet level"),
+        Field::linear("stiffness", "Stiffness", 0.0, 1.0, 0.5, "%")
+            .param("Mallet stiffness"),
+        Field::linear("malletNoise", "Mallet noise", 0.0, 1.0, 0.1, "%")
+            .param("Mallet mallet noise"),
+        Field::linear("noise", "Noise level", 0.0, 1.0, 0.0, "%")
+            .param("Mallet noise level"),
+        Field::linear("noiseColor", "Noise color", 0.0, 1.0, 0.5, "%")
+            .param("Mallet noise color"),
+        Field::linear("noiseAttack", "Noise attack", 0.0, 1.0, 0.1, "%")
+            .param("Mallet noise attack"),
+        Field::linear("noiseDecay", "Noise decay", 0.0, 1.0, 0.3, "%")
+            .param("Mallet noise decay"),
+        Field::linear("release", "Release", 0.0, 1.0, 0.6, "%")
+            .param("Mallet release"),
+        Field::linear("sympathetic", "Sympathetic", 0.0, 1.0, 0.0, "%")
+            .param("Mallet sympathetic"),
+        Field::linear("tune", "Tune", -48.0, 48.0, 0.0, "st")
+            .param("Mallet tune"),
+        Field::linear("gain", "Volume", -60.0, 12.0, -6.0, "dB")
+            .param("Mallet volume"),
+    ],
+    round_trip: Some(|v| MalletSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(
     FX_CODE,
     "modalFx",
@@ -47,6 +144,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::new(
     Role::Audio,
     |m| Box::new(ModalFx::at_rate(m.sample_rate)),
 )
+.manifest(&MODAL_FX_MANIFEST)
 .bench("Modal Resonator (plate, 64 modes, long)", || {
     ModalFxSettings {
         bank: BankSettings {
@@ -63,6 +161,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::new(
 // The Mallet's parameters' holder: its settings' numbers, for automation, macros and clip
 // envelopes (the page's `mallet` kind code).
 KindInfo::instrument_params(MALLET_PARAMS, "malletParams", MALLET_CODE, MALLET_FLOATS)
+.manifest(&MALLET_MANIFEST)
 .bench("Mallet (plate, 64 modes, long, a hit every 1/16)", || {
     MalletSettings {
         bank: BankSettings {
@@ -77,6 +176,7 @@ KindInfo::instrument_params(MALLET_PARAMS, "malletParams", MALLET_CODE, MALLET_F
     .to_vec()
 })];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MALLET_MANIFEST),
     code: MALLET_CODE,
     name: "mallet",
     floats: MALLET_FLOATS,

@@ -10,6 +10,7 @@
 //! public documentation describes it (no code). Also holds [`ModOut`], the smoothing and
 //! controller-out shared with Envelope MIDI and MPE Control.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, KindInfo, Role, Unit};
 use crate::fx2::Noise;
 use crate::instrument::InstrumentInfo;
@@ -22,9 +23,44 @@ use crate::{EventKind, NoteEvent};
 pub const CODE: u16 = 44;
 pub const FLOATS: usize = EXPR_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/expressionControl.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 44,
+    key: "expressionControl",
+    name: "Expression Control",
+    role: crate::chain::Role::Midi,
+    about: "Turns what you play into a value that moves other controls: velocity, mod wheel, pitch bend, pressure, the key, a random value per note, slide, expression or sustain. A curve shapes it and Min and Max hold it in range. It can also send a CC; the notes pass through.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::choice("source", "Source", &["velocity", "modwheel", "bend", "pressure", "key", "random", "slide", "expression", "sustain"], 0),
+        Field::linear("curve", "Curve", -1.0, 1.0, 0.0, "")
+            .param("Expression Control curve"),
+        Field::linear("min", "Min", 0.0, 1.0, 0.0, "%")
+            .param("Expression Control min"),
+        Field::linear("max", "Max", 0.0, 1.0, 1.0, "%")
+            .param("Expression Control max"),
+        Field::linear("smooth", "Smooth", 0.0, 2000.0, 20.0, ""),
+        Field::int("cc", "Cc", 0.0, 127.0, 0.0),
+    ],
+    presets: &[
+        ("Velocity to Brightness", &[("source", Value::Name("velocity")), ("curve", Value::Num(0.3))]),
+        ("Mod Wheel Soft", &[("source", Value::Name("modwheel")), ("curve", Value::Num(-0.4)), ("smooth", Value::Num(60.0))]),
+        ("Random Per Note", &[("source", Value::Name("random")), ("min", Value::Num(0.2)), ("max", Value::Num(0.8))]),
+        ("Key Tracking", &[("source", Value::Name("key"))]),
+    ],
+    check: Check {
+        card: "expression-control",
+        heard: &[],
+    },
+    round_trip: Some(|v| ExprSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "expressionControl", FLOATS, Role::Midi, |m| {
     Box::new(ExpressionControlUnit::at_rate(m.sample_rate))
 })
+.manifest(&MANIFEST)
 .modulator()];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

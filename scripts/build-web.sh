@@ -2,6 +2,8 @@
 # Builds the engine for the browser and puts it next to the page.
 set -euo pipefail
 cd "$(dirname "$0")/../engine"
+# The page's device modules from the registry's manifests (core/devices/generated, docs/device-sdk.md).
+cargo run -q -p ripple-engine --example manifests
 cargo build --release -p ripple-wasm -p ripple-mp3 --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/ripple_wasm.wasm ../app/web/ripple_wasm.wasm
 cp target/wasm32-unknown-unknown/release/ripple_mp3.wasm ../app/web/ripple_mp3.wasm

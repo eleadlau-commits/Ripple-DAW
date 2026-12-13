@@ -15,6 +15,7 @@
 //!
 //! Its rings are made with the device; nothing is allocated after.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx2::{flush, read_ring, Noise};
 use ripple_dsp::smooth::one_pole_at;
@@ -25,9 +26,58 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 76;
 pub const FLOATS: usize = PITCH_LOOP_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/pitchLoop89.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 76,
+    key: "pitchLoop89",
+    name: "PitchLoop89",
+    role: crate::chain::Role::Audio,
+    about: "Two pitch-shifting delays, one left and one right, after the early digital delays that could transpose their loop. Each voice has its own time, pitch and feedback. Cross feeds each into the other, Flutter wobbles the time, Lo-Fi darkens and crushes, and Freeze holds the loop.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::flag("sync", "Sync", true),
+        Field::linear("beatsL", "Beats L", 0.03125, 4.0, 0.5, ""),
+        Field::linear("beatsR", "Beats R", 0.03125, 4.0, 0.75, ""),
+        Field::linear("msL", "Ms L", 5.0, 2000.0, 250.0, ""),
+        Field::linear("msR", "Ms R", 5.0, 2000.0, 375.0, ""),
+        Field::linear("pitchL", "Left pitch", -24.0, 24.0, 12.0, "st")
+            .param("PitchLoop89 left pitch"),
+        Field::linear("pitchR", "Right pitch", -24.0, 24.0, 7.0, "st")
+            .param("PitchLoop89 right pitch"),
+        Field::linear("feedbackL", "Left feedback", 0.0, 0.98, 0.4, "")
+            .param("PitchLoop89 left feedback"),
+        Field::linear("feedbackR", "Right feedback", 0.0, 0.98, 0.4, "")
+            .param("PitchLoop89 right feedback"),
+        Field::linear("cross", "Cross", 0.0, 0.9, 0.0, "")
+            .param("PitchLoop89 cross"),
+        Field::linear("flutter", "Flutter", 0.0, 1.0, 0.1, "%")
+            .param("PitchLoop89 flutter"),
+        Field::linear("lofi", "Lo-fi", 0.0, 1.0, 0.0, "%")
+            .param("PitchLoop89 lo-fi"),
+        Field::flag("freeze", "Freeze", false),
+        Field::linear("window", "Window", 20.0, 200.0, 60.0, ""),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 0.4, "%")
+            .param("PitchLoop89 dry/wet"),
+    ],
+    presets: &[
+        ("Octave Cascade", &[("pitchL", Value::Num(12.0)), ("pitchR", Value::Num(12.0)), ("feedbackL", Value::Num(0.6)), ("feedbackR", Value::Num(0.6))]),
+        ("Falling Fifths", &[("pitchL", Value::Num(-7.0)), ("pitchR", Value::Num(-5.0)), ("feedbackL", Value::Num(0.55)), ("feedbackR", Value::Num(0.5)), ("cross", Value::Num(0.3))]),
+        ("Warped Tape", &[("pitchL", Value::Num(0.3)), ("pitchR", Value::Num(-0.3)), ("flutter", Value::Num(0.6)), ("lofi", Value::Num(0.5))]),
+        ("Shimmer Loop", &[("pitchL", Value::Num(12.0)), ("pitchR", Value::Num(19.0)), ("feedbackL", Value::Num(0.7)), ("feedbackR", Value::Num(0.7)), ("mix", Value::Num(0.3))]),
+    ],
+    check: Check {
+        card: "pitch-loop",
+        heard: &[("mix", Value::Num(1.0)), ("msL", Value::Num(2000.0)), ("msR", Value::Num(2000.0)), ("sync", Value::Flag(false))],
+    },
+    round_trip: Some(|v| PitchLoopSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "pitchLoop89", FLOATS, Role::Audio, |m| {
     Box::new(PitchLoopUnit(PitchLoop::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("PitchLoop89 (+7 / -5, feedback, lo-fi)", || {
     PitchLoopSettings {
         pitch: [7.0, -5.0],

@@ -75,10 +75,11 @@ const mockPitch = async (input, n) => {
 };
 
 // Runs one job: { job, left, right, quality, base, mock }. Resolves with its result.
-export async function runJob({ job, left, right = null, quality = 'fast', base, mock = false }, progress = () => {}, cancelled = () => false) {
+// For separate, `keep` [a, b) cuts the stems to that part (demucs.js contextRange).
+export async function runJob({ job, left, right = null, quality = 'fast', base, mock = false, keep = null }, progress = () => {}, cancelled = () => false) {
   if (job === 'separate') {
     const run = mock ? mockDemucs : demucsRun(await session('htdemucs', base, progress));
-    return separate(left, right || left, run, { quality, progress: (share) => progress({ phase: 'run', share }), cancelled });
+    return separate(left, right || left, run, { quality, keep, progress: (share) => progress({ phase: 'run', share }), cancelled });
   }
   if (job === 'harmony') {
     const run = mock ? mockPitch : pitchRun(await session('basicPitch', base, progress));

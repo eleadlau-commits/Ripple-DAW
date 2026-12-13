@@ -46,44 +46,13 @@ pub const SPLIT_AT: usize = MACROS + 4 * RACK_CHAINS;
 pub const UNIT_AUTOS: usize = 64;
 /// How deep racks nest (a rack in a rack's chain counts one more).
 pub const DEPTH: usize = 4;
-/// The racks' kinds (every other kind lives with its device and is listed in
-/// [`crate::kinds`], the device registry). Codes 1..15 are the round-one devices
-/// ([`crate::units`]); 16..21 are effects round two ([`crate::fx2`]), 22..29 effects round three
-/// ([`crate::fx3`], [`crate::kinds::auto_pan`]), 30 and 31 are free for new audio effects,
-/// 32..47 are MIDI effects, 64 the Audio Effect Rack, 65..67 the racks of chains; 68..76 are
-/// effects round six (instrument parameter kinds, [`crate::instparams`], take 96 on), 78..83 are effects round four
-/// ([`crate::fx4`]) and 84..86 the modulators ([`crate::modulators`]); new kinds take 87 on.
-pub const KINDS: &[KindInfo] = &[
-    // A Multiband Rack's linear-phase filters follow its numbers (crate::splitter).
-    KindInfo::new(RACK, "rack", RACK_FLOATS, Role::Rack, |_| {
-        Box::new(Passthrough)
-    })
-    .memory(Memory {
-        key: crate::splitter::linear_memory_key,
-        make: crate::splitter::linear_memory,
-    }),
-    KindInfo::new(
-        INSTRUMENT_RACK,
-        "instrumentRack",
-        CHAIN_RACK_FLOATS,
-        Role::Instrument,
-        |_| Box::new(Passthrough),
-    ),
-    KindInfo::new(
-        DRUM_RACK,
-        "drumRack",
-        CHAIN_RACK_FLOATS,
-        Role::Instrument,
-        |_| Box::new(Passthrough),
-    ),
-    KindInfo::new(
-        MIDI_RACK,
-        "midiRack",
-        CHAIN_RACK_FLOATS,
-        Role::MidiRack,
-        |_| Box::new(Passthrough),
-    ),
-];
+// Every kind lives with its device and is listed in [`crate::kinds`], the device registry.
+// Codes 1..15 are the round-one devices (`crate::kinds::eq` ..); 16..21 are effects round two
+// (`crate::kinds::echo` ..), 22..29 effects round three (`crate::kinds::amp` .., [`crate::kinds::auto_pan`]), 30
+// and 31 are free for new audio effects, 32..47 are MIDI effects, 64 the Audio Effect Rack
+// (`crate::kinds::audio_rack`), 65..67 the racks of chains; 68..76 are effects round six
+// (instrument parameter kinds, [`crate::instparams`], take 96 on), 78..83 are effects round four
+// (`crate::kinds::pedal` ..) and 84..86 the modulators (`crate::kinds::lfo` ..); new kinds take 87 on.
 
 /// The Instrument Rack's, the Drum Rack's and the MIDI Effect Rack's codes.
 pub const INSTRUMENT_RACK: u16 = 65;

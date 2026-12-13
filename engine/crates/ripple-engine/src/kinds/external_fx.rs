@@ -16,6 +16,7 @@
 //! The device hears the interface's inputs, so its track always runs inside the audio callback
 //! ([`Unit::live_only`]), never a block ahead.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, MakeCtx, Role, Unit};
 use crate::external::{self, Meter, MAX_LATENCY, PING_LEN};
 use crate::instrument::InstrumentInfo;
@@ -29,9 +30,48 @@ pub const CODE: u16 = 69;
 /// page, [`external::Bus::meter`]).
 pub const FLOATS: usize = 12;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/externalFx.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 69,
+    key: "externalFx",
+    name: "External Audio Effect",
+    role: crate::chain::Role::Audio,
+    about: "Sends the track’s sound out of your audio interface to a hardware effect and brings it back through the interface’s inputs. Set the gain each way, Dry/Wet and phase. Ping measures the round trip so delay compensation keeps the hardware in time. It works in the desktop app; in the browser the sound passes through.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("audioTo", "Audio To", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("audioTo", "Audio To", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("audioFrom", "Audio From", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("audioFrom", "Audio From", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("gainOut", "Gain out", -70.0, 24.0, 0.0, "dB")
+            .param("External Audio Effect gain out"),
+        Field::linear("gainIn", "Gain in", -70.0, 24.0, 0.0, "dB")
+            .param("External Audio Effect gain in"),
+        Field::linear("mix", "Dry/wet", 0.0, 1.0, 1.0, "%")
+            .param("External Audio Effect dry/wet"),
+        Field::flag("invert", "Invert", false),
+        Field::int("latency", "Latency", 0.0, 9600.0, 0.0),
+        Field::linear("id", "Id", 0.0, 1.0, 0.0, "").computed(),
+        Field::linear("id", "Id", 0.0, 1.0, 0.0, "").computed(),
+    ],
+    presets: &[
+        ("Outboard Compressor (3/4)", &[("audioTo", Value::Name("3/4")), ("audioFrom", Value::Name("3/4"))]),
+        ("Guitar Pedal (mono 3)", &[("audioTo", Value::Name("3")), ("audioFrom", Value::Name("3")), ("gainOut", Value::Num(-12.0)), ("gainIn", Value::Num(6.0))]),
+        ("Spring Reverb Send (50%)", &[("audioTo", Value::Name("3/4")), ("audioFrom", Value::Name("3/4")), ("mix", Value::Num(0.5))]),
+    ],
+    check: Check {
+        card: "external-fx",
+        heard: &[],
+    },
+    round_trip: Some(|v| ExternalFxSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "externalFx", FLOATS, Role::Audio, |m| {
     Box::new(ExternalFx::new(m))
 })
+.manifest(&MANIFEST)
 .bench("External Audio Effect (off an interface: through, 5 ms late)", || {
     ExternalFxSettings {
         latency: 240,

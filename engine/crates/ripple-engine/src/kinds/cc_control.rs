@@ -7,6 +7,7 @@
 //! Sources: the behaviour follows the "CC Control" section of Ableton's public Live 12 manual
 //! (no code).
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use crate::kinds::midi_pitch::push;
@@ -18,9 +19,67 @@ use crate::{EventKind, NoteEvent};
 pub const CODE: u16 = 40;
 pub const FLOATS: usize = CC_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/ccControl.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 40,
+    key: "ccControl",
+    name: "CC Control",
+    role: crate::chain::Role::Midi,
+    about: "Sends MIDI controller values to the instrument from knobs you can automate: Mod Wheel, Pitch Bend, Pressure, Expression, Sustain and eight controllers of your choosing. It sends a value only when it changes.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::linear("modwheel", "Mod wheel", 0.0, 1.0, 0.0, "%")
+            .param("CC Control mod wheel"),
+        Field::linear("bend", "Pitch bend", -1.0, 1.0, 0.0, "")
+            .param("CC Control pitch bend"),
+        Field::linear("pressure", "Pressure", 0.0, 1.0, 0.0, "%")
+            .param("CC Control pressure"),
+        Field::linear("expression", "Expression", 0.0, 1.0, 1.0, "%")
+            .param("CC Control expression"),
+        Field::flag("sustain", "Sustain", false),
+        Field::int("cc0", "Cc 0", 0.0, 127.0, 0.0),
+        Field::linear("value0", "Custom 1", 0.0, 1.0, 0.0, "%")
+            .param("CC Control custom 1"),
+        Field::int("cc1", "Cc 1", 0.0, 127.0, 0.0),
+        Field::linear("value1", "Custom 2", 0.0, 1.0, 0.0, "%")
+            .param("CC Control custom 2"),
+        Field::int("cc2", "Cc 2", 0.0, 127.0, 0.0),
+        Field::linear("value2", "Custom 3", 0.0, 1.0, 0.0, "%")
+            .param("CC Control custom 3"),
+        Field::int("cc3", "Cc 3", 0.0, 127.0, 0.0),
+        Field::linear("value3", "Custom 4", 0.0, 1.0, 0.0, "%")
+            .param("CC Control custom 4"),
+        Field::int("cc4", "Cc 4", 0.0, 127.0, 0.0),
+        Field::linear("value4", "Custom 5", 0.0, 1.0, 0.0, "%")
+            .param("CC Control custom 5"),
+        Field::int("cc5", "Cc 5", 0.0, 127.0, 0.0),
+        Field::linear("value5", "Custom 6", 0.0, 1.0, 0.0, "%")
+            .param("CC Control custom 6"),
+        Field::int("cc6", "Cc 6", 0.0, 127.0, 0.0),
+        Field::linear("value6", "Custom 7", 0.0, 1.0, 0.0, "%")
+            .param("CC Control custom 7"),
+        Field::int("cc7", "Cc 7", 0.0, 127.0, 0.0),
+        Field::linear("value7", "Custom 8", 0.0, 1.0, 0.0, "%")
+            .param("CC Control custom 8"),
+    ],
+    presets: &[
+        ("Mod Wheel Half", &[("modwheel", Value::Num(0.5))]),
+        ("Brightness and Resonance", &[("cc0", Value::Num(74.0)), ("value0", Value::Num(0.7)), ("cc1", Value::Num(71.0)), ("value1", Value::Num(0.3))]),
+        ("Sustain Down", &[("sustain", Value::Flag(true))]),
+    ],
+    check: Check {
+        card: "cc-control",
+        heard: &[],
+    },
+    round_trip: Some(|v| CcSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "ccControl", FLOATS, Role::Midi, |_| {
     Box::<CcControlUnit>::default()
-})];
+})
+.manifest(&MANIFEST)];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
 /// The custom controllers.

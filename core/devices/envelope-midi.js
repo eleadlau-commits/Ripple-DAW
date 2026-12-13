@@ -6,23 +6,13 @@
 //
 // Sources: the "Envelope MIDI" section of Ableton's public Live 12 manual (no code).
 
-import { registerDevice, kp, num, clamp } from './registry.js';
+import { registerDevice } from './registry.js';
+import generated, { settingsOf } from './generated/envelopeMidi.js';
 import { modMapsOf } from '../sound4.js';
 import { cardOf, pct, ms, ccName } from './kit6.js';
 
-export function envelopeMidiOf(x) {
-  return {
-    on: x?.on !== false,
-    attack: clamp(num(x?.attack, 10), 0, 20000),
-    decay: clamp(num(x?.decay, 300), 1, 20000),
-    sustain: clamp(num(x?.sustain, 0.5), 0, 1),
-    release: clamp(num(x?.release, 400), 1, 20000),
-    velocity: clamp(num(x?.velocity, 0), 0, 1),
-    retrigger: x?.retrigger !== false,
-    cc: Math.round(clamp(num(x?.cc, 0), 0, 127)),
-    maps: modMapsOf(x?.maps),
-  };
-}
+// The manifest's fields, and the modulator's mappings (the page's own list).
+export const envelopeMidiOf = (x) => ({ ...settingsOf(x), maps: modMapsOf(x?.maps) });
 
 // The envelope at `t` ms after a note starts, held for `hold` ms (envelope_midi.rs's Adsr: a
 // straight attack, then decay and release falling as exponentials, to within 1% over their time: e^-4.6).
@@ -60,23 +50,10 @@ function card(kit) {
 }
 
 export default registerDevice({
-  key: 'envelopeMidi',
-  about: 'An ADSR envelope that the notes start and release, used to move other controls. Map it to any parameter on the track, or send it as a CC. Velocity scales it by how hard a note is played, and Retrigger starts it again on every note. The notes pass through.',
+  ...generated,
   kind: {
-    code: 45, name: 'Envelope MIDI', role: 'midi', modulator: true, settings: (x) => envelopeMidiOf(x),
-    // EnvSettings::from_floats order.
-    layout: ['on', 'attack', 'decay', 'sustain', 'release', 'velocity', 'retrigger', 'cc'],
-    params: [
-      kp('attack', 'Envelope MIDI attack', 0, 20000, 'ms', true), kp('decay', 'Envelope MIDI decay', 1, 20000, 'ms', true),
-      kp('sustain', 'Envelope MIDI sustain', 0, 1), kp('release', 'Envelope MIDI release', 1, 20000, 'ms', true),
-    ],
+    ...generated.kind,
+    settings: (x) => envelopeMidiOf(x),
   },
   card,
-  check: { card: 'envelope-midi' },
-  presets: [
-    ['Pluck', { attack: 1, decay: 200, sustain: 0, release: 150 }],
-    ['Swell', { attack: 800, decay: 500, sustain: 1, release: 1200 }],
-    ['Velocity Pluck', { attack: 1, decay: 350, sustain: 0.1, velocity: 1 }],
-    ['Slow Fade', { attack: 2000, sustain: 1, release: 4000 }],
-  ],
 });

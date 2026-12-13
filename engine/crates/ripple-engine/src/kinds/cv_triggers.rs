@@ -6,6 +6,7 @@
 //!
 //! As Max for Live's CV Triggers (CV Tools, studied through Ableton's public pages only).
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use super::cv_io::{self, board_slot, board_write, out_channel};
 use crate::chain::KindInfo;
 use crate::instrument::{Instrument, InstrumentInfo};
@@ -17,9 +18,61 @@ pub const PARAMS: u16 = 128;
 pub const TRIGGERS: usize = 8;
 pub const FLOATS: usize = 2 * TRIGGERS + 5;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/cvTriggers.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 128,
+    key: "cvTriggers",
+    name: "CV Triggers",
+    role: crate::chain::Role::Params,
+    about: "Plays modular drum modules from the track’s notes. Each of eight triggers answers one note with a pulse on an interface output: a short trigger, or a gate held as long as the note, at a level that can follow velocity. Desktop app only.",
+    tags: &["instrument", "cv", "modular", "eurorack", "trigger", "gate", "drums", "tools"],
+    fields: &[
+        Field::int("note0", "Note 1", 0.0, 127.0, 36.0)
+            .param("CV Triggers note 1"),
+        Field::int("note1", "Note 2", 0.0, 127.0, 37.0)
+            .param("CV Triggers note 2"),
+        Field::int("note2", "Note 3", 0.0, 127.0, 38.0)
+            .param("CV Triggers note 3"),
+        Field::int("note3", "Note 4", 0.0, 127.0, 39.0)
+            .param("CV Triggers note 4"),
+        Field::int("note4", "Note 5", 0.0, 127.0, 40.0)
+            .param("CV Triggers note 5"),
+        Field::int("note5", "Note 6", 0.0, 127.0, 41.0)
+            .param("CV Triggers note 6"),
+        Field::int("note6", "Note 7", 0.0, 127.0, 42.0)
+            .param("CV Triggers note 7"),
+        Field::int("note7", "Note 8", 0.0, 127.0, 43.0)
+            .param("CV Triggers note 8"),
+        Field::int("out0", "Out 0", 0.0, 32.0, 0.0),
+        Field::int("out1", "Out 1", 0.0, 32.0, 0.0),
+        Field::int("out2", "Out 2", 0.0, 32.0, 0.0),
+        Field::int("out3", "Out 3", 0.0, 32.0, 0.0),
+        Field::int("out4", "Out 4", 0.0, 32.0, 0.0),
+        Field::int("out5", "Out 5", 0.0, 32.0, 0.0),
+        Field::int("out6", "Out 6", 0.0, 32.0, 0.0),
+        Field::int("out7", "Out 7", 0.0, 32.0, 0.0),
+        Field::flag("gate", "Gate", false),
+        Field::linear("length", "Length", 1.0, 200.0, 10.0, "ms")
+            .param("CV Triggers length"),
+        Field::linear("level", "Level", 0.0, 10.0, 5.0, "V")
+            .param("CV Triggers level"),
+        Field::flag("velocity", "Velocity", false),
+        Field::linear("slot", "Slot", 0.0, 1.0, 0.0, "").computed(),
+    ],
+    presets: &[
+        ("Eight Triggers", &[("out0", Value::Num(3.0)), ("out1", Value::Num(4.0)), ("out2", Value::Num(5.0)), ("out3", Value::Num(6.0)), ("out4", Value::Num(7.0)), ("out5", Value::Num(8.0)), ("out6", Value::Num(9.0)), ("out7", Value::Num(10.0))]),
+        ("Three Drum Modules", &[("out0", Value::Num(3.0)), ("note1", Value::Num(38.0)), ("out1", Value::Num(4.0)), ("note2", Value::Num(42.0)), ("out2", Value::Num(5.0))]),
+        ("Gates", &[("gate", Value::Flag(true)), ("out0", Value::Num(3.0)), ("out1", Value::Num(4.0)), ("out2", Value::Num(5.0)), ("out3", Value::Num(6.0))]),
+    ],
+    round_trip: Some(|v| CvTriggersSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] =
     &[
-        KindInfo::instrument_params(PARAMS, "cvTriggersParams", CODE, FLOATS).bench(
+        KindInfo::instrument_params(PARAMS, "cvTriggersParams", CODE, FLOATS)
+.manifest(&MANIFEST).bench(
             "CV Triggers (8 outputs)",
             || {
                 let mut s = CvTriggersSettings::default();
@@ -31,6 +84,7 @@ pub const KINDS: &[KindInfo] =
         ),
     ];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "cvTriggers",
     floats: FLOATS,

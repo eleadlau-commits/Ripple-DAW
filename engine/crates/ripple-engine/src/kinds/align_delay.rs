@@ -11,6 +11,7 @@
 //!
 //! Its rings are made with the device; nothing is allocated after.
 
+use ripple_device_sdk::{Check, Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::fx2::read_ring;
 use crate::instrument::InstrumentInfo;
@@ -20,9 +21,51 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 70;
 pub const FLOATS: usize = ALIGN_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/alignDelay.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 70,
+    key: "alignDelay",
+    name: "Align Delay",
+    role: crate::chain::Role::Audio,
+    about: "Delays the left and right channels apart to line up sources that arrive at different times. Set the delay in milliseconds, in samples, or as a distance in metres or feet. With a distance the speed of sound follows the temperature you set.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::choice("mode", "Mode", &["time", "samples", "distance"], 0),
+        Field::flag("link", "Link", false),
+        Field::linear("celsius", "Celsius", -20.0, 50.0, 20.0, ""),
+        Field::linear("leftMs", "Left", 0.0, 1000.0, 0.0, "ms")
+            .param("Align Delay left"),
+        Field::linear("rightMs", "Right", 0.0, 1000.0, 0.0, "ms")
+            .param("Align Delay right"),
+        Field::int("leftSamples", "Left Samples", 0.0, 48000.0, 0.0),
+        Field::int("rightSamples", "Right Samples", 0.0, 48000.0, 0.0),
+        Field::linear("leftDist", "Left distance", 0.0, 300.0, 0.0, "m")
+            .param("Align Delay left distance"),
+        Field::linear("rightDist", "Right distance", 0.0, 300.0, 0.0, "m")
+            .param("Align Delay right distance"),
+    ],
+    extra: &[
+        Field::flag("feet", "Feet", false),
+    ],
+    presets: &[
+        ("Haas Widen", &[("leftMs", Value::Num(0.0)), ("rightMs", Value::Num(15.0))]),
+        ("Sub to Mains 3 m", &[("mode", Value::Name("distance")), ("link", Value::Flag(true)), ("leftDist", Value::Num(3.0)), ("rightDist", Value::Num(3.0))]),
+        ("Delay Tower 25 m", &[("mode", Value::Name("distance")), ("link", Value::Flag(true)), ("leftDist", Value::Num(25.0)), ("rightDist", Value::Num(25.0))]),
+        ("Mic Spill Fix", &[("mode", Value::Name("samples")), ("leftSamples", Value::Num(0.0)), ("rightSamples", Value::Num(42.0))]),
+    ],
+    check: Check {
+        card: "align-delay",
+        heard: &[("leftMs", Value::Num(1000.0)), ("rightMs", Value::Num(1000.0))],
+    },
+    round_trip: Some(|v| AlignSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "alignDelay", FLOATS, Role::Audio, |m| {
     Box::new(AlignDelayUnit(AlignDelay::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Align Delay (12.5 m against 3 ms)", || {
     AlignSettings {
         mode: AlignMode::Distance,
