@@ -11,6 +11,7 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 - Tracks, groups and routing now run in Rust: insert, move, delete, group and ungroup, the mixer's fields and Audio To/From are each one quick step, also in a 500-track song.
 - Under the hood: adding, moving, copying and setting devices, racks, macros, Drum Rack pads and plug-in slots are now edits of the song in Rust (your songs are unchanged).
 - Clip edits run in Rust: split, copy, trim, fades, crossfades, warp markers, clip envelopes, crop, reverse, consolidate, comping and Insert/Delete/Duplicate/Cut/Paste Time.
+- Tempo, time signatures, sections, the loop, Session View and track automation now edit the song in Rust: an automation edit in a 500-track song is hundreds of times faster.
 
 ## M28 · December 2026
 

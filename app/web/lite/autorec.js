@@ -164,7 +164,8 @@ export function createAutoRec({ song, engine, writing, now, onChange = () => {},
     const write = tc.clip ? tc.clip.write(points) : (w, r) => L.setAutomation(w, r, tc.lane, tc.key, points);
     // A controller's glide may have an undo step under way (its own value moving): one step.
     if (song.liveStep) { song.liveStep.label = 'Record automation'; song.live('Record automation', write); song.settle(); }
-    else song.change('Record automation', write);
+    else if (tc.clip) song.change('Record automation', write);
+    else song.writeAutomation('Record automation', [[tc.lane, tc.key, points]]);
     onChange({ wrote: tc });
     return true;
   }

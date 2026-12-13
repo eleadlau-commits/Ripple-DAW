@@ -74,6 +74,13 @@ impl Obj {
             return self.0.len();
         }
         let n: u64 = key.parse().unwrap_or(0);
+        // Keys put in ascending order (a session's lanes): after the last, which is an index
+        // below n (index keys come first, so they all are).
+        if let Some((k, _)) = self.0.last() {
+            if is_index_key(k) && k.parse::<u64>().unwrap_or(0) < n {
+                return self.0.len();
+            }
+        }
         self.0
             .iter()
             .position(|(k, _)| !is_index_key(k) || k.parse::<u64>().unwrap_or(0) > n)

@@ -267,6 +267,7 @@ const MERGED = {
     ['songtracks Tracks, groups and routing in Rust', /Tracks, groups and routing now run in Rust/],
     ['songdevices Device chains as song commands', /devices, racks, macros, Drum Rack pads and plug-in slots are now edits of the song in Rust/],
     ['songclips Clip edits in Rust', /Clip edits run in Rust/],
+    ['songtime Time, Session View and automation in Rust', /Session View and track automation now edit the song in Rust/],
   ],
 };
 

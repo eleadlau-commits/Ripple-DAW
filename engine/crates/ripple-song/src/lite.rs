@@ -1568,6 +1568,37 @@ pub fn env_loop(v: Option<&Value>) -> Option<f64> {
     env_loop_of(v)
 }
 
+// ---- For the other command families (added by M29 songtime; additive) ----
+
+/// How many return tracks the song has (lite.js returnsOf's length).
+pub fn return_count(room: &Obj) -> usize {
+    match room.get("returns") {
+        Some(Value::Arr(a)) => a.len().min(MAX_RETURNS as usize),
+        _ => 2,
+    }
+}
+/// What lite.js fitsTrack asks of the track or return on `lane` (slotOwner): None if there is
+/// none; else (return track, group track, instrument track).
+pub fn lane_kind(tx: &Tx, lane: f64) -> Option<(bool, bool, bool)> {
+    if is_return_lane(Some(&Value::Num(lane))) {
+        let r = (lane - RETURN_LANE) as usize;
+        return (r < return_count(tx.room())).then_some((true, false, false));
+    }
+    if !(lane.fract() == 0.0 && lane >= 0.0 && (lane as usize) < track_count(tx.song())) {
+        return None;
+    }
+    // The last saved entry for the lane wins (tracksOf's Map).
+    let saved = match tx.room().get("tracks") {
+        Some(Value::Arr(ts)) => ts
+            .iter()
+            .rev()
+            .find(|t| t.get("lane") == Some(&Value::Num(lane))),
+        _ => None,
+    };
+    let group = saved.is_some_and(|t| truthy(t.get("group")));
+    let instrument = saved.is_some_and(|t| truthy(t.get("instrument")));
+    Some((false, group, instrument))
+}
 /// lite.js ccLanesOf.
 pub fn cc_lanes(cc: Option<&Value>) -> Obj {
     cc_lanes_of(cc)
@@ -1576,4 +1607,12 @@ pub fn cc_lanes(cc: Option<&Value>) -> Obj {
 /// The index of MIDI clip `id` in room.midi.
 pub fn midi_index(tx: &Tx, id: &Value) -> Option<usize> {
     midi_pos(tx, id)
+}
+/// Whether `v` is one of lite.js GROOVES' ids.
+pub fn groove_id(v: Option<&Value>) -> bool {
+    is_groove(v)
+}
+/// lite.js seqOf (`keep`: fields it doesn't know kept).
+pub fn seq(x: Option<&Value>, keep: bool) -> Option<Value> {
+    seq_of(x, keep)
 }

@@ -1612,6 +1612,29 @@ export class Song {
     });
   }
 
+  // An edit in JS (`fn`, as change() takes; may be null) and then Rust commands, as one undoable
+  // step. Returns what `fn` returns, or (with no `fn`) what the commands return.
+  async edit(label, fn, cmds) {
+    if (!cmds.length) return fn ? this.change(label, fn) : null;
+    return this.step1(label, true, () => {
+      const out = fn ? fn(this.world, this.roomId) : undefined;
+      if (fn) this.store.push();
+      const result = this.store.apply(cmds.map((c) => ({ ...c, label })));
+      return { result: fn ? out : cmds.length === 1 ? result[0] : result, changed: true };
+    });
+  }
+
+  // Envelopes written ([[lane, key, points], ...], core/lite.js setAutomation) as one undoable
+  // step, after `fn` (an edit in JS, or null) and the Rust commands `cmds` (e.g. the clips'
+  // moves the envelopes follow). A track's is ripple-song's setAutomation (M29); a return's or the
+  // master's still edits the page's copy (not ported yet).
+  async writeAutomation(label, writes, fn = null, cmds = []) {
+    const track = (l) => Number.isInteger(l) && l >= 0 && l < L.MAX_TRACKS;
+    const page = writes.filter(([l]) => !track(l));
+    const both = page.length ? (w, r) => { const out = fn?.(w, r); for (const [l, k, p] of page) L.setAutomation(w, r, l, k, p); return out; } : fn;
+    return this.edit(label, both, [...cmds, ...writes.filter(([l]) => track(l)).map(([lane, key, points]) => ({ cmd: 'setAutomation', lane, key, points }))]);
+  }
+
   // One step: `run` makes it (in Rust, the copy in step) → { result, changed }. Refused (a
   // frozen track's edit, the beats moved while recording), it is taken back.
   // Edits made on the copy outside any step before it (`lists`: in the lists too) go to Rust

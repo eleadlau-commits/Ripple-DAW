@@ -321,6 +321,10 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         "addMidiClip" => lite::add_midi_clip(tx, c, now)?,
         "updateMidi" => lite::update_midi(tx, id, obj_arg(c, "changes"), now)?,
         "setTrackDelay" => crate::cmd::trackdelay::set_track_delay(tx, c, now)?,
+        // M29: the song's time (time.rs), Session View (session.rs), automation (automation.rs).
+        n if crate::time::NAMES.contains(&n) => crate::time::exec(tx, n, c, now)?,
+        n if crate::session::NAMES.contains(&n) => crate::session::exec(tx, n, c, now)?,
+        n if crate::automation::NAMES.contains(&n) => crate::automation::exec(tx, n, c, now)?,
         // Generic, exact edits.
         "set" | "unset" => {
             let root = target(tx, val(c, "target"))?;

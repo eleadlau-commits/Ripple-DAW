@@ -70,14 +70,14 @@ pub fn ramp_seconds(bpm: f64, k: f64, x: f64) -> f64 {
     if k.abs() < 1e-12 {
         return (x * 60.0) / bpm;
     }
-    (60.0 / k) * max(1e-6 / bpm - 1.0, (k * x) / bpm).ln_1p()
+    (60.0 / k) * crate::fdlibm::log1p(max(1e-6 / bpm - 1.0, (k * x) / bpm))
 }
 /// lite.js rampBeats: beats in `sec` seconds from `bpm`, changing by `k` bpm a beat.
 pub fn ramp_beats(bpm: f64, k: f64, sec: f64) -> f64 {
     if k.abs() < 1e-12 {
         return (sec * bpm) / 60.0;
     }
-    (bpm / k) * ((k * sec) / 60.0).exp_m1()
+    (bpm / k) * crate::fdlibm::expm1((k * sec) / 60.0)
 }
 
 impl TempoMap {

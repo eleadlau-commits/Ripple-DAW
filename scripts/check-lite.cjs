@@ -5008,6 +5008,8 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
         // Clip and time edits as Rust commands (M29 songclips): a split, and Insert Time across all.
         split: await timed((r) => r.song.command('Split', { cmd: 'splitClip', id: r.song.room.midi.find((c) => c.lane === 1).id, t: 2 })),
         insertTime: await timed((r) => r.song.command('Insert time', { cmd: 'editTime', kind: 'insert', a: 4, b: 6 })),
+        // M29 songtime: an envelope drawn on a track (ripple-song's setAutomation).
+        auto: await timed((r) => r.song.writeAutomation('Draw automation', [[7, 'gain', [[0, 1], [2, 0.5, 0.3], [4, 0.8]]]])),
       };
       console.log(`  500 tracks: this machine ${calib.toFixed(1)} ms for the reference copy (${REF_MS} ms on the reference machine), gate ${gate.toFixed(1)} ms`);
       console.log(`  500 tracks (ms, median of 11${Object.values(tries).some((t) => t.length > 1) ? '; tries' : ''}): ${Object.entries(tries).map(([k, v]) => `${k} ${v.map((x) => x.toFixed(1)).join(' / ')}`).join(', ')}`);
@@ -5028,6 +5030,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
     // The song in Rust (M28): 12,000 clips added one at a time, in a page of its own.
     await require('./check-lite-songswitch.cjs')(browser, url, errors);
+
+    // M29 songtime: tempo, sections, the loop, Session View and automation as Rust commands.
+    await require('./check-lite-songtime.cjs')(browser, url, errors);
 
     // The first run (M24): the flow, a template that plays, the tour skipped for good, empty
     // states and the "+" menu's desktop-only devices, on a fresh profile of its own.

@@ -418,7 +418,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     };
     const follow = h('button', 'dev-btn', 'Song tempo');
     follow.title = 'Set the song’s tempo to this clip’s';
-    follow.onclick = (e) => { e.stopPropagation(); song.commandAnd('Tempo from clip', { cmd: 'setWarp', id: c.id, changes: { on: true } }, (w, r) => L.setTempo(w, r, { bpm: c.warp.bpm })); };
+    follow.onclick = (e) => { e.stopPropagation(); song.command('Tempo from clip', [{ cmd: 'setWarp', id: c.id, changes: { on: true } }, { cmd: 'setTempo', changes: { bpm: c.warp.bpm } }]); };
     const buttons = h('div', 'dev-buttons');
     buttons.append(detect, follow);
     row.append(buttons);
