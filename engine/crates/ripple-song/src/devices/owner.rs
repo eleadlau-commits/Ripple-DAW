@@ -75,7 +75,9 @@ fn cached(key: String, make: impl FnOnce() -> Result<Value, Error>) -> Result<Va
 }
 /// A kind's settings at their defaults.
 pub fn default_settings(reg: &Reg, kind: &str, wet: bool) -> Result<Value, Error> {
-    cached(format!("s|{kind}|{wet}"), || reg.settings(kind, None, wet).map(Value::Obj))
+    cached(format!("s|{kind}|{wet}"), || {
+        reg.settings(kind, None, wet).map(Value::Obj)
+    })
 }
 fn default_pad(reg: &Reg) -> Result<Value, Error> {
     cached("pad".into(), || reg.pad(None).map(Value::Obj))
@@ -108,7 +110,10 @@ fn strip(d: &Value, drop: &[&str]) -> Value {
 fn chain_of(reg: &Reg, c: Option<&Value>, ret: Option<usize>) -> Vec<String> {
     let Some(Value::Arr(c)) = c else {
         return match ret {
-            Some(i) => vec!["plugins".into(), if i % 2 == 0 { "reverb" } else { "delay" }.into()],
+            Some(i) => vec![
+                "plugins".into(),
+                if i % 2 == 0 { "reverb" } else { "delay" }.into(),
+            ],
             None => vec!["plugins".into(), "eq".into(), "comp".into()],
         };
     };
@@ -141,7 +146,14 @@ fn strs(v: &[String]) -> Value {
 }
 
 /// lite.js devicesOf for a song from before devices[] (its per-kind fields).
-fn legacy_devices(reg: &Reg, saved: &Obj, wet: bool, midi: bool, ret: Option<usize>, plugins: &[Value]) -> Result<Vec<Value>, Error> {
+fn legacy_devices(
+    reg: &Reg,
+    saved: &Obj,
+    wet: bool,
+    midi: bool,
+    ret: Option<usize>,
+    plugins: &[Value],
+) -> Result<Vec<Value>, Error> {
     let mut out = Vec::new();
     let one = |k: &str| -> Result<Value, Error> {
         let st = reg.settings(k, saved.get(k), wet)?;
@@ -179,7 +191,12 @@ fn legacy_devices(reg: &Reg, saved: &Obj, wet: bool, midi: bool, ret: Option<usi
 // ---- Fields written from the devices ----
 
 /// lite.js legacyOf: the per-kind fields, `chain` and `midiChain` from the devices.
-fn legacy_of(reg: &Reg, devices: &[Value], saved: &Obj, wet: bool) -> Result<Vec<(String, Value)>, Error> {
+fn legacy_of(
+    reg: &Reg,
+    devices: &[Value],
+    saved: &Obj,
+    wet: bool,
+) -> Result<Vec<(String, Value)>, Error> {
     let sch = reg.s();
     let top: Vec<&Value> = devices
         .iter()
@@ -198,13 +215,20 @@ fn legacy_of(reg: &Reg, devices: &[Value], saved: &Obj, wet: bool) -> Result<Vec
     }
     let mut chain: Vec<Value> = Vec::new();
     for d in &top {
-        let k = if kind_of(d) == "plugin" { "plugins" } else { kind_of(d) };
+        let k = if kind_of(d) == "plugin" {
+            "plugins"
+        } else {
+            kind_of(d)
+        };
         if !sch.is_midi(k) && !chain.contains(&s(k)) {
             chain.push(s(k));
         }
     }
     let kinds: Vec<Value> = top.iter().map(|d| s(kind_of(d))).collect();
-    out.push(("chain".into(), strs(&chain_of(reg, Some(&Value::Arr(chain)), None))));
+    out.push((
+        "chain".into(),
+        strs(&chain_of(reg, Some(&Value::Arr(chain)), None)),
+    ));
     out.push(("midiChain".into(), strs(&midi_chain_of(reg, &kinds))));
     Ok(out)
 }
@@ -217,7 +241,9 @@ pub fn top_instrument<'v>(reg: &Reg, devices: &'v [Value]) -> Option<&'v Value> 
 }
 /// lite.js chainInstrument.
 pub fn chain_instrument<'v>(reg: &Reg, c: &'v Value) -> Option<&'v Value> {
-    arr(c.get("devices")).first().filter(|d| reg.s().is_plain(kind_of(d)))
+    arr(c.get("devices"))
+        .first()
+        .filter(|d| reg.s().is_plain(kind_of(d)))
 }
 
 /// lite.js drumsFromRack.
@@ -227,7 +253,12 @@ fn drums_from_rack(reg: &Reg, rack: &Value) -> Result<Value, Error> {
     for c in arr(rack.get("chains")) {
         let i = num(c.get("note"), f64::NAN) - FIRST_PAD;
         let inst = chain_instrument(reg, c);
-        if i >= 0.0 && i < PADS as f64 && i.fract() == 0.0 && inst.is_some_and(|x| kind_of(x) == "drumSampler") && !loaded[i as usize] {
+        if i >= 0.0
+            && i < PADS as f64
+            && i.fract() == 0.0
+            && inst.is_some_and(|x| kind_of(x) == "drumSampler")
+            && !loaded[i as usize]
+        {
             let mut x = obj(inst.unwrap_or(&Value::Null));
             x.insert("choke", c.get("choke").cloned().unwrap_or_default());
             let p = reg.pad(Some(&Value::Obj(x)))?;
@@ -244,7 +275,10 @@ fn drums_from_rack(reg: &Reg, rack: &Value) -> Result<Value, Error> {
 fn instrument_fields(reg: &Reg, d: Option<&Value>) -> Result<Vec<(String, Value)>, Error> {
     let Some(d) = d else { return Ok(Vec::new()) };
     match kind_of(d) {
-        "drumRack" => Ok(vec![("instrumentKind".into(), s("drums")), ("drums".into(), drums_from_rack(reg, d)?)]),
+        "drumRack" => Ok(vec![
+            ("instrumentKind".into(), s("drums")),
+            ("drums".into(), drums_from_rack(reg, d)?),
+        ]),
         "instrumentRack" => {
             let inner = arr(d.get("chains"))
                 .iter()
@@ -253,14 +287,21 @@ fn instrument_fields(reg: &Reg, d: Option<&Value>) -> Result<Vec<(String, Value)
             instrument_fields(reg, inner)
         }
         k => match reg.s().inst_field(k) {
-            Some(f) => Ok(vec![("instrumentKind".into(), s(k)), (f.to_string(), strip(d, &["id", "kind", "uid", "on"]))]),
+            Some(f) => Ok(vec![
+                ("instrumentKind".into(), s(k)),
+                (f.to_string(), strip(d, &["id", "kind", "uid", "on"])),
+            ]),
             None => Ok(Vec::new()),
         },
     }
 }
 
 /// lite.js drumRackFromPads (a new rack).
-fn drum_rack_from_pads(reg: &Reg, pads: &[Value], used: &mut HashSet<String>) -> Result<Value, Error> {
+fn drum_rack_from_pads(
+    reg: &Reg,
+    pads: &[Value],
+    used: &mut HashSet<String>,
+) -> Result<Value, Error> {
     let mut fresh = |kind: &str| {
         let id = fresh_id(used, kind);
         used.insert(id.clone());
@@ -285,7 +326,14 @@ fn drum_rack_from_pads(reg: &Reg, pads: &[Value], used: &mut HashSet<String>) ->
         let mut c = Obj::new();
         c.insert("id", fresh("pad"));
         let named = matches!(p.get("name"), Some(Value::Str(n)) if !n.is_empty());
-        c.insert("name", if named { p.get("name").cloned().unwrap_or_default() } else { s(&note_name(note)) });
+        c.insert(
+            "name",
+            if named {
+                p.get("name").cloned().unwrap_or_default()
+            } else {
+                s(&note_name(note))
+            },
+        );
         c.insert("note", note);
         c.insert("volume", 1.0);
         c.insert("pan", 0.0);
@@ -316,11 +364,17 @@ fn with_instrument(reg: &Reg, mut devices: Vec<Value>, saved: &Obj) -> Result<Ve
     if top_instrument(reg, &devices).is_some() {
         return Ok(devices);
     }
-    let kind = saved.get("instrumentKind").and_then(Value::as_str).unwrap_or("synth").to_string();
+    let kind = saved
+        .get("instrumentKind")
+        .and_then(Value::as_str)
+        .unwrap_or("synth")
+        .to_string();
     let mut used = all_ids(&devices);
     let inst = if kind == "drums" {
         let pads: Vec<Value> = match at(saved.get("drums"), "pads") {
-            Some(Value::Arr(p)) => (0..PADS).map(|i| p.get(i).cloned().unwrap_or_default()).collect(),
+            Some(Value::Arr(p)) => (0..PADS)
+                .map(|i| p.get(i).cloned().unwrap_or_default())
+                .collect(),
             _ => vec![Value::Null; PADS],
         };
         let mut norm = Vec::new();
@@ -329,7 +383,11 @@ fn with_instrument(reg: &Reg, mut devices: Vec<Value>, saved: &Obj) -> Result<Ve
         }
         drum_rack_from_pads(reg, &norm, &mut used)?
     } else {
-        let k = if reg.s().inst_field(&kind).is_some() { kind } else { "synth".into() };
+        let k = if reg.s().inst_field(&kind).is_some() {
+            kind
+        } else {
+            "synth".into()
+        };
         let field = reg.s().inst_field(&k).unwrap_or("instrument").to_string();
         let st = reg.instrument(&k, saved.get(&field))?;
         let mut o = Obj::new();
@@ -341,7 +399,10 @@ fn with_instrument(reg: &Reg, mut devices: Vec<Value>, saved: &Obj) -> Result<Ve
         }
         Value::Obj(o)
     };
-    let end = devices.iter().filter(|d| reg.s().is_midi_side(kind_of(d))).count();
+    let end = devices
+        .iter()
+        .filter(|d| reg.s().is_midi_side(kind_of(d)))
+        .count();
     devices.insert(end, inst);
     Ok(devices)
 }
@@ -349,12 +410,22 @@ fn with_instrument(reg: &Reg, mut devices: Vec<Value>, saved: &Obj) -> Result<Ve
 // ---- Sidechains ----
 
 fn also_of(v: Option<&Value>) -> Value {
-    Value::Arr(arr(v).iter().filter_map(|l| lane_or_null(Some(l)).map(Value::Num)).take(2).collect())
+    Value::Arr(
+        arr(v)
+            .iter()
+            .filter_map(|l| lane_or_null(Some(l)).map(Value::Num))
+            .take(2)
+            .collect(),
+    )
 }
 /// The track-level sidechain, normalised (lite.js normTrackFields).
 fn track_sidechain(v: Option<&Value>) -> Obj {
     let mut o = Obj::new();
-    let lane = |k: &str| lane_or_null(at(v, k)).map(Value::Num).unwrap_or(Value::Null);
+    let lane = |k: &str| {
+        lane_or_null(at(v, k))
+            .map(Value::Num)
+            .unwrap_or(Value::Null)
+    };
     o.insert("comp", lane("comp"));
     o.insert("gate", lane("gate"));
     o.insert("compPre", truthy(at(v, "compPre")));
@@ -366,7 +437,9 @@ fn track_sidechain(v: Option<&Value>) -> Obj {
 /// lite.js syncSidechains (changes both).
 fn sync_sidechains(devices: &mut [Value], sc: &mut Obj) {
     for k in ["comp", "gate"] {
-        let Some(d) = devices.iter_mut().find(|x| kind_of(x) == k) else { continue };
+        let Some(d) = devices.iter_mut().find(|x| kind_of(x) == k) else {
+            continue;
+        };
         let Value::Obj(d) = d else { continue };
         if !truthy(d.get("sidechain")) {
             let mut from: Vec<Value> = Vec::new();
@@ -376,13 +449,22 @@ fn sync_sidechains(devices: &mut [Value], sc: &mut Obj) {
             from.extend(arr(sc.get(&format!("{k}Also"))).iter().cloned());
             let mut x = Obj::new();
             x.insert("from", Value::Arr(from));
-            x.insert("pre", sc.get(&format!("{k}Pre")).cloned().unwrap_or_default());
+            x.insert(
+                "pre",
+                sc.get(&format!("{k}Pre")).cloned().unwrap_or_default(),
+            );
             d.insert("sidechain", sidechain_of(Some(&Value::Obj(x))));
         }
         let from = arr(at(d.get("sidechain"), "from")).to_vec();
         sc.insert(k, from.first().cloned().unwrap_or(Value::Null));
-        sc.insert(format!("{k}Also"), Value::Arr(from.iter().skip(1).cloned().collect()));
-        sc.insert(format!("{k}Pre"), at(d.get("sidechain"), "pre").cloned().unwrap_or_default());
+        sc.insert(
+            format!("{k}Also"),
+            Value::Arr(from.iter().skip(1).cloned().collect()),
+        );
+        sc.insert(
+            format!("{k}Pre"),
+            at(d.get("sidechain"), "pre").cloned().unwrap_or_default(),
+        );
     }
 }
 
@@ -413,18 +495,35 @@ fn fix_keys(reg: &Reg, devices: &[Value], lane: f64, count: usize) -> Vec<Value>
 // ---- Automation ----
 
 fn is_dev_key(reg: &Reg, k: &str) -> bool {
-    let Some(rest) = k.strip_prefix("dev:") else { return false };
-    let Some((id, field)) = rest.rsplit_once(':') else { return false };
-    if !is_id(Some(&s(id))) || field.is_empty() || field.len() > 32 || !field.as_bytes()[0].is_ascii_alphabetic() || !field.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') {
+    let Some(rest) = k.strip_prefix("dev:") else {
+        return false;
+    };
+    let Some((id, field)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    if !is_id(Some(&s(id)))
+        || field.is_empty()
+        || field.len() > 32
+        || !field.as_bytes()[0].is_ascii_alphabetic()
+        || !field
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
+    {
         return false;
     }
     let kind = id.split('-').next().unwrap_or("");
     reg.s().param(kind, field).is_some()
 }
 fn is_plug_key(k: &str) -> bool {
-    let Some(rest) = k.strip_prefix("plug:") else { return false };
-    let Some((slot, id)) = rest.split_once(':') else { return false };
-    (slot == "-1" || (slot.len() == 1 && slot.as_bytes()[0].is_ascii_digit())) && !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())
+    let Some(rest) = k.strip_prefix("plug:") else {
+        return false;
+    };
+    let Some((slot, id)) = rest.split_once(':') else {
+        return false;
+    };
+    (slot == "-1" || (slot.len() == 1 && slot.as_bytes()[0].is_ascii_digit()))
+        && !id.is_empty()
+        && id.bytes().all(|c| c.is_ascii_digit())
 }
 /// lite.js automationOf (the points trusted) then migrateAutomation.
 pub fn automation_of(reg: &Reg, saved: &Obj, devices: &[Value]) -> Obj {
@@ -483,7 +582,9 @@ pub fn who(lane: f64) -> Option<Who> {
     if lane >= RETURN_LANE && lane < RETURN_LANE + MAX_RETURNS as f64 {
         return Some(Who::Return((lane - RETURN_LANE) as usize));
     }
-    (0.0..MAX_TRACKS).contains(&lane).then_some(Who::Track(lane as usize))
+    (0.0..MAX_TRACKS)
+        .contains(&lane)
+        .then_some(Who::Track(lane as usize))
 }
 
 /// lite.js ownerOf: the owner on `lane`, None when there is none.
@@ -502,16 +603,32 @@ fn read_track(tx: &Tx, reg: &Reg, lane: usize) -> Result<Option<Owner>, Error> {
         return Ok(None);
     }
     let stored = stored_tracks(tx);
-    let saved = stored.iter().find(|x| x.1 == lane as f64).map(|x| x.2.clone()).unwrap_or_default();
+    let saved = stored
+        .iter()
+        .find(|x| x.1 == lane as f64)
+        .map(|x| x.2.clone())
+        .unwrap_or_default();
     let devices = track_devices(tx, reg, lane, count, &saved, &stored)?;
-    let automation = automation_of(reg, &saved.get("automation").and_then(Value::as_obj).cloned().unwrap_or_default(), &devices);
+    let automation = automation_of(
+        reg,
+        &saved
+            .get("automation")
+            .and_then(Value::as_obj)
+            .cloned()
+            .unwrap_or_default(),
+        &devices,
+    );
     Ok(Some(Owner {
         who: Who::Track(lane),
         lane: lane as f64,
         devices,
         plugins: plugins_of(saved.get("plugins")),
         automation,
-        instrument: if truthy(saved.get("instrument")) { saved.get("instrument").cloned().unwrap_or_default() } else { Value::Null },
+        instrument: if truthy(saved.get("instrument")) {
+            saved.get("instrument").cloned().unwrap_or_default()
+        } else {
+            Value::Null
+        },
         group: truthy(saved.get("group")),
     }))
 }
@@ -535,12 +652,20 @@ fn saved_devices(reg: &Reg, saved: &Obj) -> Result<(Vec<Value>, Obj), Error> {
     Ok((devices, sc))
 }
 
-fn track_devices(tx: &Tx, reg: &Reg, lane: usize, count: usize, saved: &Obj, stored: &[(usize, f64, Obj)]) -> Result<Vec<Value>, Error> {
+fn track_devices(
+    tx: &Tx,
+    reg: &Reg,
+    lane: usize,
+    count: usize,
+    saved: &Obj,
+    stored: &[(usize, f64, Obj)],
+) -> Result<Vec<Value>, Error> {
     let (devices, mut sc) = saved_devices(reg, saved)?;
     let mut devices = fix_keys(reg, &devices, lane as f64, count);
     sync_sidechains(&mut devices, &mut sc);
     // Song-unique uids (uidsFix over the tracks, in lane order).
-    let mut sorted: Vec<&(usize, f64, Obj)> = stored.iter().filter(|x| x.1 < count as f64).collect();
+    let mut sorted: Vec<&(usize, f64, Obj)> =
+        stored.iter().filter(|x| x.1 < count as f64).collect();
     sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut seen = HashSet::new();
     let mut mine = Vec::new();
@@ -576,7 +701,14 @@ fn base_devices(reg: &Reg) -> Result<Vec<Value>, Error> {
 
 /// Normalises a new devices list as setTrack does (listOf, chainFix), trusting the devices it
 /// was made from.
-pub fn norm_devices(reg: &Reg, list: &[Value], wet: bool, midi: bool, plugins: &[Value], trusted: &[Value]) -> Result<Vec<Value>, Error> {
+pub fn norm_devices(
+    reg: &Reg,
+    list: &[Value],
+    wet: bool,
+    midi: bool,
+    plugins: &[Value],
+    trusted: &[Value],
+) -> Result<Vec<Value>, Error> {
     let mut n = Norm::new(reg, wet);
     let mut leaves = HashSet::new();
     for d in flat_devices(trusted) {
@@ -589,7 +721,14 @@ pub fn norm_devices(reg: &Reg, list: &[Value], wet: bool, midi: bool, plugins: &
     Ok(chain_fix(reg, out, midi, plugins))
 }
 
-fn write_track(tx: &mut Tx, reg: &Reg, o: &Owner, lane: usize, e: Edit, now: f64) -> Result<(), Error> {
+fn write_track(
+    tx: &mut Tx,
+    reg: &Reg,
+    o: &Owner,
+    lane: usize,
+    e: Edit,
+    now: f64,
+) -> Result<(), Error> {
     let stored = stored_tracks(tx);
     let at = stored.iter().find(|x| x.1 == lane as f64);
     let saved = at.map(|x| x.2.clone()).unwrap_or_default();
@@ -609,7 +748,11 @@ fn write_track(tx: &mut Tx, reg: &Reg, o: &Owner, lane: usize, e: Edit, now: f64
     };
     let mut devices = norm_devices(reg, &list, false, midi, &plugins, &trusted)?;
     let mut derived: Vec<(String, Value)> = legacy_of(reg, &devices, &saved, false)?;
-    let mut instrument = if truthy(saved.get("instrument")) { saved.get("instrument").cloned().unwrap_or_default() } else { Value::Null };
+    let mut instrument = if truthy(saved.get("instrument")) {
+        saved.get("instrument").cloned().unwrap_or_default()
+    } else {
+        Value::Null
+    };
     if midi {
         devices = with_instrument(reg, devices, &saved)?;
         let f = instrument_fields(reg, top_instrument(reg, &devices))?;
@@ -622,8 +765,17 @@ fn write_track(tx: &mut Tx, reg: &Reg, o: &Owner, lane: usize, e: Edit, now: f64
         }
     }
     derived.push(("instrument".into(), instrument));
-    let auto = e.automation.clone().unwrap_or_else(|| saved.get("automation").and_then(Value::as_obj).cloned().unwrap_or_default());
-    derived.push(("automation".into(), Value::Obj(automation_of(reg, &auto, &devices))));
+    let auto = e.automation.clone().unwrap_or_else(|| {
+        saved
+            .get("automation")
+            .and_then(Value::as_obj)
+            .cloned()
+            .unwrap_or_default()
+    });
+    derived.push((
+        "automation".into(),
+        Value::Obj(automation_of(reg, &auto, &devices)),
+    ));
     let mut sc = track_sidechain(saved.get("sidechain"));
     sync_sidechains(&mut devices, &mut sc);
     derived.push(("sidechain".into(), Value::Obj(sc)));
@@ -639,7 +791,9 @@ fn write_track(tx: &mut Tx, reg: &Reg, o: &Owner, lane: usize, e: Edit, now: f64
             "instrument" => Value::Null,
             "instrumentKind" => s("synth"),
             "devices" => Value::Arr(base_devices(reg)?),
-            k if sch.legacy.iter().any(|x| x == k) || sch.midi_fx.iter().any(|x| x == k) => default_settings(reg, k, false)?,
+            k if sch.legacy.iter().any(|x| x == k) || sch.midi_fx.iter().any(|x| x == k) => {
+                default_settings(reg, k, false)?
+            }
             k => match sch.instruments.iter().find(|i| i.field == k) {
                 Some(i) => default_instrument(reg, &i.key)?,
                 None => Value::Null,
@@ -675,14 +829,24 @@ fn put_track(tx: &mut Tx, lane: usize, at: Option<usize>, next: Obj) -> Result<(
     let path: Vec<Seg> = vec!["tracks".into()];
     if !matches!(tx.room().get("tracks"), Some(Value::Arr(_))) {
         if !empty {
-            tx.put(Root::Room, &[], "tracks", Value::Arr(vec![Value::Obj(next)]))?;
+            tx.put(
+                Root::Room,
+                &[],
+                "tracks",
+                Value::Arr(vec![Value::Obj(next)]),
+            )?;
         } else {
             tx.put(Root::Room, &[], "tracks", Value::Arr(Vec::new()))?;
         }
         return Ok(());
     }
-    let dup = tracks.iter().filter(|t| t.get("lane") == Some(&Value::Num(lane as f64))).count();
-    let sorted = tracks.windows(2).all(|w| num(w[0].get("lane"), f64::NAN) <= num(w[1].get("lane"), f64::NAN));
+    let dup = tracks
+        .iter()
+        .filter(|t| t.get("lane") == Some(&Value::Num(lane as f64)))
+        .count();
+    let sorted = tracks
+        .windows(2)
+        .all(|w| num(w[0].get("lane"), f64::NAN) <= num(w[1].get("lane"), f64::NAN));
     if dup <= 1 && sorted {
         match (at, empty) {
             (Some(i), true) => tx.arr_del(Root::Room, &path, i)?,
@@ -693,14 +857,20 @@ fn put_track(tx: &mut Tx, lane: usize, at: Option<usize>, next: Obj) -> Result<(
             }
             (None, true) => {}
             (None, false) => {
-                let i = tracks.iter().position(|t| num(t.get("lane"), f64::NAN) > lane as f64).unwrap_or(tracks.len());
+                let i = tracks
+                    .iter()
+                    .position(|t| num(t.get("lane"), f64::NAN) > lane as f64)
+                    .unwrap_or(tracks.len());
                 tx.arr_ins(Root::Room, &path, i, Value::Obj(next))?;
             }
         }
         return Ok(());
     }
     // As setTrack writes it: the others, this one, sorted by lane.
-    let mut list: Vec<Value> = tracks.into_iter().filter(|t| t.get("lane") != Some(&Value::Num(lane as f64))).collect();
+    let mut list: Vec<Value> = tracks
+        .into_iter()
+        .filter(|t| t.get("lane") != Some(&Value::Num(lane as f64)))
+        .collect();
     if !empty {
         list.push(Value::Obj(next));
     }
@@ -713,7 +883,13 @@ fn put_track(tx: &mut Tx, lane: usize, at: Option<usize>, next: Obj) -> Result<(
 
 /// Makes the value at root/path `new` in as few edits as it takes (each field or entry that
 /// changed; a whole value where keys moved).
-pub fn sync_value(tx: &mut Tx, root: Root, path: &[Seg], old: &Value, new: &Value) -> Result<(), Error> {
+pub fn sync_value(
+    tx: &mut Tx,
+    root: Root,
+    path: &[Seg],
+    old: &Value,
+    new: &Value,
+) -> Result<(), Error> {
     if old == new {
         return Ok(());
     }
@@ -763,9 +939,25 @@ pub fn sync_value(tx: &mut Tx, root: Root, path: &[Seg], old: &Value, new: &Valu
 // ---- Returns ----
 
 const RETURN_FIELDS: [&str; 15] = [
-    "eq", "comp", "saturator", "gate", "utility", "reverb", "delay", "autoFilter", "chorus", "phaser", "multiband", "glue", "limiter", "eq8", "redux",
+    "eq",
+    "comp",
+    "saturator",
+    "gate",
+    "utility",
+    "reverb",
+    "delay",
+    "autoFilter",
+    "chorus",
+    "phaser",
+    "multiband",
+    "glue",
+    "limiter",
+    "eq8",
+    "redux",
 ];
-const RETURN_COLORS: [&str; 8] = ["#7d8cff", "#5ee3a1", "#ffb547", "#ff7ac6", "#46d1e0", "#b77dff", "#ff6b6b", "#f5e663"];
+const RETURN_COLORS: [&str; 8] = [
+    "#7d8cff", "#5ee3a1", "#ffb547", "#ff7ac6", "#46d1e0", "#b77dff", "#ff6b6b", "#f5e663",
+];
 
 pub struct Ret {
     pub owner: Owner,
@@ -796,7 +988,10 @@ pub fn returns(tx: &Tx, reg: &Reg) -> Result<Vec<Ret>, Error> {
             "delay" => Some("Delay"),
             _ => None,
         });
-        f.insert("name", trimmed(xo.get("name")).unwrap_or_else(|| fx.unwrap_or("Return").into()));
+        f.insert(
+            "name",
+            trimmed(xo.get("name")).unwrap_or_else(|| fx.unwrap_or("Return").into()),
+        );
         f.insert(
             "color",
             match xo.get("color") {
@@ -814,14 +1009,28 @@ pub fn returns(tx: &Tx, reg: &Reg) -> Result<Vec<Ret>, Error> {
             Value::Arr(
                 (0..keys.len())
                     .map(|j| {
-                        let v = clamp(num(Some(sends.and_then(|a| a.get(j)).unwrap_or(&Value::Num(0.0))), 0.0), 0.0, 1.0);
+                        let v = clamp(
+                            num(
+                                Some(sends.and_then(|a| a.get(j)).unwrap_or(&Value::Num(0.0))),
+                                0.0,
+                            ),
+                            0.0,
+                            1.0,
+                        );
                         Value::Num(if j > i { v } else { 0.0 })
                     })
                     .collect(),
             ),
         );
         let pres = xo.get("sendsPre").and_then(Value::as_arr);
-        f.insert("sendsPre", Value::Arr((0..keys.len()).map(|j| Value::Bool(truthy(pres.and_then(|a| a.get(j))))).collect()));
+        f.insert(
+            "sendsPre",
+            Value::Arr(
+                (0..keys.len())
+                    .map(|j| Value::Bool(truthy(pres.and_then(|a| a.get(j)))))
+                    .collect(),
+            ),
+        );
         for k in RETURN_FIELDS {
             let v = match xo.get(k) {
                 Some(x) if !x.is_null() => Value::Obj(reg.settings(k, Some(x), true)?),
@@ -837,7 +1046,12 @@ pub fn returns(tx: &Tx, reg: &Reg) -> Result<Vec<Ret>, Error> {
             _ => Value::Null,
         };
         f.insert("xfade", xfade);
-        f.insert("extOut", is_int(xo.get("extOut")).filter(|v| *v >= 1.0 && *v <= 8.0).unwrap_or(0.0));
+        f.insert(
+            "extOut",
+            is_int(xo.get("extOut"))
+                .filter(|v| *v >= 1.0 && *v <= 8.0)
+                .unwrap_or(0.0),
+        );
         let devices = match xo.get("devices") {
             Some(Value::Arr(d)) => d.clone(),
             _ => legacy_devices(reg, &xo, true, false, Some(i), &plugins)?,
@@ -847,7 +1061,14 @@ pub fn returns(tx: &Tx, reg: &Reg) -> Result<Vec<Ret>, Error> {
                 f.insert(k, v);
             }
         }
-        let automation = automation_of(reg, &xo.get("automation").and_then(Value::as_obj).cloned().unwrap_or_default(), &devices);
+        let automation = automation_of(
+            reg,
+            &xo.get("automation")
+                .and_then(Value::as_obj)
+                .cloned()
+                .unwrap_or_default(),
+            &devices,
+        );
         out.push(Ret {
             owner: Owner {
                 who: Who::Return(i),
@@ -862,7 +1083,10 @@ pub fn returns(tx: &Tx, reg: &Reg) -> Result<Vec<Ret>, Error> {
         });
     }
     let mut seen = HashSet::new();
-    let ks: Vec<Vec<bool>> = out.iter().map(|r| keeps(&r.owner.devices, &mut seen)).collect();
+    let ks: Vec<Vec<bool>> = out
+        .iter()
+        .map(|r| keeps(&r.owner.devices, &mut seen))
+        .collect();
     for (i, r) in out.iter_mut().enumerate() {
         r.owner.devices = fill_uids(&r.owner.devices, &format!("r{i}."), &ks[i], &mut seen);
     }
@@ -876,7 +1100,9 @@ fn stored_return(reg: &Reg, r: &Ret) -> Result<Value, Error> {
         match k.as_str() {
             "xfade" if v.is_null() => {}
             "extOut" if !truthy(Some(v)) => {}
-            "autoFilter" | "chorus" | "phaser" | "multiband" | "glue" | "limiter" | "eq8" | "redux" if *v == default_settings(reg, k, false)? => {}
+            "autoFilter" | "chorus" | "phaser" | "multiband" | "glue" | "limiter" | "eq8"
+            | "redux"
+                if *v == default_settings(reg, k, false)? => {}
             _ => {
                 o.insert(k.clone(), v.clone());
             }
@@ -889,9 +1115,18 @@ fn stored_return(reg: &Reg, r: &Ret) -> Result<Value, Error> {
     Ok(Value::Obj(o))
 }
 
-fn write_return(tx: &mut Tx, reg: &Reg, o: &Owner, index: usize, e: Edit, now: f64) -> Result<(), Error> {
+fn write_return(
+    tx: &mut Tx,
+    reg: &Reg,
+    o: &Owner,
+    index: usize,
+    e: Edit,
+    now: f64,
+) -> Result<(), Error> {
     let mut list = returns(tx, reg)?;
-    let Some(r) = list.get_mut(index) else { return Ok(()) };
+    let Some(r) = list.get_mut(index) else {
+        return Ok(());
+    };
     let devices = e.devices.clone().unwrap_or_else(|| o.devices.clone());
     let plugins = match &e.plugins {
         Some(p) => plugins_of(Some(&Value::Arr(p.clone()))),
@@ -906,10 +1141,16 @@ fn write_return(tx: &mut Tx, reg: &Reg, o: &Owner, index: usize, e: Edit, now: f
     }
     r.fields.insert("plugins", Value::Arr(plugins.clone()));
     r.owner.plugins = plugins;
-    let auto = e.automation.clone().unwrap_or_else(|| r.owner.automation.clone());
+    let auto = e
+        .automation
+        .clone()
+        .unwrap_or_else(|| r.owner.automation.clone());
     r.owner.automation = automation_of(reg, &auto, &devices);
     r.owner.devices = devices;
-    let out: Vec<Value> = list.iter().map(|r| stored_return(reg, r)).collect::<Result<_, _>>()?;
+    let out: Vec<Value> = list
+        .iter()
+        .map(|r| stored_return(reg, r))
+        .collect::<Result<_, _>>()?;
     let new = Value::Arr(out);
     match tx.room().get("returns").cloned() {
         Some(old) => sync_value(tx, Root::Room, &["returns".into()], &old, &new)?,
@@ -936,12 +1177,24 @@ fn limiter_of(l: Option<&Value>) -> Value {
 }
 
 pub fn master(tx: &Tx, reg: &Reg) -> Result<Master, Error> {
-    let saved = tx.room().get("master").and_then(Value::as_obj).cloned().unwrap_or_default();
+    let saved = tx
+        .room()
+        .get("master")
+        .and_then(Value::as_obj)
+        .cloned()
+        .unwrap_or_default();
     let devices = match saved.get("devices") {
         Some(Value::Arr(d)) => d.clone(),
         _ => {
             let mut glue = Obj::new();
-            for (k, v) in [("threshold", -12.0), ("ratio", 2.0), ("attack", 10.0), ("release", 200.0), ("knee", 6.0), ("makeup", 0.0)] {
+            for (k, v) in [
+                ("threshold", -12.0),
+                ("ratio", 2.0),
+                ("attack", 10.0),
+                ("release", 200.0),
+                ("knee", 6.0),
+                ("makeup", 0.0),
+            ] {
                 glue.insert(k, v);
             }
             if let Some(Value::Obj(c)) = saved.get("comp") {
@@ -960,7 +1213,10 @@ pub fn master(tx: &Tx, reg: &Reg) -> Result<Master, Error> {
             };
             vec![
                 mk("eq", reg.settings("eq", saved.get("eq"), false)?),
-                mk("comp", reg.settings("comp", Some(&Value::Obj(glue)), false)?),
+                mk(
+                    "comp",
+                    reg.settings("comp", Some(&Value::Obj(glue)), false)?,
+                ),
                 mk("limiter", obj(&limiter_of(saved.get("limiter")))),
             ]
         }
@@ -990,7 +1246,11 @@ fn write_master(tx: &mut Tx, reg: &Reg, o: &Owner, e: Edit, now: f64) -> Result<
     next.insert("devices", Value::Arr(devices.clone()));
     for k in ["eq", "comp", "limiter"] {
         if let Some(d) = devices.iter().find(|d| kind_of(d) == k) {
-            let v = if k == "limiter" { limiter_of(Some(d)) } else { strip(d, &["id", "kind", "uid", "sidechain"]) };
+            let v = if k == "limiter" {
+                limiter_of(Some(d))
+            } else {
+                strip(d, &["id", "kind", "uid", "sidechain"])
+            };
             next.insert(k, v);
         }
     }

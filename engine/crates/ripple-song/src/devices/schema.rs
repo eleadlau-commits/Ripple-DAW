@@ -64,7 +64,12 @@ impl Schema {
             return Err(Error("a device schema is an object".into()));
         };
         let mut kinds = HashMap::new();
-        for (k, x) in o.get("kinds").and_then(Value::as_obj).into_iter().flat_map(Obj::iter) {
+        for (k, x) in o
+            .get("kinds")
+            .and_then(Value::as_obj)
+            .into_iter()
+            .flat_map(Obj::iter)
+        {
             let params = x
                 .get("params")
                 .and_then(Value::as_arr)
@@ -219,7 +224,13 @@ impl Reg {
     pub fn s(&self) -> &Schema {
         self.0.schema()
     }
-    fn ask(&self, what: &str, kind: Option<&str>, value: Option<&Value>, wet: bool) -> Result<Value, Error> {
+    fn ask(
+        &self,
+        what: &str,
+        kind: Option<&str>,
+        value: Option<&Value>,
+        wet: bool,
+    ) -> Result<Value, Error> {
         let mut q = Obj::new();
         q.insert("what", what);
         if let Some(k) = kind {
@@ -255,7 +266,12 @@ impl Reg {
     }
     /// The names of a split's chains (tension.js splitNames).
     pub fn split_names(&self, value: &Value) -> Result<Vec<String>, Error> {
-        Ok(strings(Some(&self.ask("splitNames", None, Some(value), false)?)))
+        Ok(strings(Some(&self.ask(
+            "splitNames",
+            None,
+            Some(value),
+            false,
+        )?)))
     }
     /// Whether a chain's name is one a split gives (tension.js SPLIT_NAME).
     pub fn split_name(&self, name: &str) -> Result<bool, Error> {

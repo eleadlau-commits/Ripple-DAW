@@ -396,10 +396,14 @@ impl ripple_song::devices::Registry for PageRegistry {
         // song_device_answer's buffer.
         let ok = unsafe { song_device_ask(q.as_ptr(), q.len()) };
         if ok == 0 {
-            return Err(ripple_song::Error("the device registry gave no answer".into()));
+            return Err(ripple_song::Error(
+                "the device registry gave no answer".into(),
+            ));
         }
         let text = ANSWER.with(|a| String::from_utf8(a.borrow().clone()).unwrap_or_default());
-        json::parse(&text).map_err(|e| ripple_song::Error(format!("the device registry's answer isn't JSON: {e}")))
+        json::parse(&text).map_err(|e| {
+            ripple_song::Error(format!("the device registry's answer isn't JSON: {e}"))
+        })
     }
 }
 

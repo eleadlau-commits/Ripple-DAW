@@ -54,19 +54,32 @@ pub struct Simple {
 impl Default for Simple {
     fn default() -> Self {
         let schema = Schema::from_value(&parse(SCHEMA).expect("schema")).expect("schema");
-        let defaults = parse(DEFAULTS).expect("defaults").as_obj().cloned().unwrap_or_default();
+        let defaults = parse(DEFAULTS)
+            .expect("defaults")
+            .as_obj()
+            .cloned()
+            .unwrap_or_default();
         Simple { schema, defaults }
     }
 }
 
 fn same_type(a: &Value, b: &Value) -> bool {
-    matches!((a, b), (Value::Num(_), Value::Num(_)) | (Value::Bool(_), Value::Bool(_)) | (Value::Str(_), Value::Str(_)))
-        || (a.is_null() && (b.is_null() || matches!(b, Value::Str(_))))
+    matches!(
+        (a, b),
+        (Value::Num(_), Value::Num(_))
+            | (Value::Bool(_), Value::Bool(_))
+            | (Value::Str(_), Value::Str(_))
+    ) || (a.is_null() && (b.is_null() || matches!(b, Value::Str(_))))
 }
 
 impl Simple {
     fn merged(&self, kind: &str, value: Option<&Value>) -> Value {
-        let mut out = self.defaults.get(kind).and_then(Value::as_obj).cloned().unwrap_or_default();
+        let mut out = self
+            .defaults
+            .get(kind)
+            .and_then(Value::as_obj)
+            .cloned()
+            .unwrap_or_default();
         if let Some(v) = value.and_then(Value::as_obj) {
             for (k, d) in out.clone().iter() {
                 if let Some(x) = v.get(k) {

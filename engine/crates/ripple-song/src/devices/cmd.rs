@@ -12,11 +12,39 @@ use crate::json::{Obj, Value};
 use crate::song::{err, Error, Root, Seg, Tx};
 
 const COMMANDS: [&str; 33] = [
-    "insertDevice", "addDevice", "deleteDevice", "removeDevice", "setDevice", "duplicateDevice", "placeDevice", "moveDevice",
-    "groupDevices", "addRackChain", "setRackChain", "removeRackChain", "setRackSplit", "setDrumPad", "addDrumReturn",
-    "setDrumReturn", "removeDrumReturn", "setChainPlugin", "setChainPluginState", "setMacro", "mapMacro", "unmapMacro",
-    "setMacroMap", "setMacroCount", "moveMacro", "storeVariation", "recallVariation", "deleteVariation", "randomizeMacros",
-    "setInstrumentDevice", "setPlugin", "setPluginState", "nameParam",
+    "insertDevice",
+    "addDevice",
+    "deleteDevice",
+    "removeDevice",
+    "setDevice",
+    "duplicateDevice",
+    "placeDevice",
+    "moveDevice",
+    "groupDevices",
+    "addRackChain",
+    "setRackChain",
+    "removeRackChain",
+    "setRackSplit",
+    "setDrumPad",
+    "addDrumReturn",
+    "setDrumReturn",
+    "removeDrumReturn",
+    "setChainPlugin",
+    "setChainPluginState",
+    "setMacro",
+    "mapMacro",
+    "unmapMacro",
+    "setMacroMap",
+    "setMacroCount",
+    "moveMacro",
+    "storeVariation",
+    "recallVariation",
+    "deleteVariation",
+    "randomizeMacros",
+    "setInstrumentDevice",
+    "setPlugin",
+    "setPluginState",
+    "nameParam",
 ];
 
 /// Whether `name` is one of the device commands.
@@ -31,13 +59,22 @@ fn num_arg(c: &Obj, k: &str) -> Option<f64> {
     c.get(k).and_then(Value::as_f64)
 }
 fn obj_arg(c: &Obj, k: &str) -> Obj {
-    c.get(k).and_then(Value::as_obj).cloned().unwrap_or_default()
+    c.get(k)
+        .and_then(Value::as_obj)
+        .cloned()
+        .unwrap_or_default()
 }
 fn into_arg(c: &Obj) -> Option<(String, usize)> {
     let i = c.get("into")?.as_obj()?;
     Some((
-        i.get("rack").and_then(Value::as_str).unwrap_or("").to_string(),
-        i.get("chain").and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as usize,
+        i.get("rack")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        i.get("chain")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as usize,
     ))
 }
 fn done(o: &Owner, id: Option<&str>) -> Value {
@@ -80,7 +117,13 @@ use super::schema;
 /// lite.js setDevice's list: one device's settings merged, anywhere in the chain.
 fn set_device_list(list: &[Value], id: &str, changes: &Obj) -> Option<Vec<Value>> {
     find_device(list, id)?;
-    Some(map_devices(list, &mut |d| Some(if id_of(d) == id { merge(d, changes) } else { d.clone() })))
+    Some(map_devices(list, &mut |d| {
+        Some(if id_of(d) == id {
+            merge(d, changes)
+        } else {
+            d.clone()
+        })
+    }))
 }
 
 /// lite.js copyDevice: a copy (racks with copies of what they hold), new ids throughout, no
@@ -89,7 +132,11 @@ fn copy_device(d: &Value, list: &[Value]) -> Value {
     let mut taken = all_ids(list);
     let mut map: Vec<(String, String)> = Vec::new();
     fn walk(x: &Value, taken: &mut HashSet<String>, map: &mut Vec<(String, String)>) -> Value {
-        let k = if kind_of(x) == "plugin" { "plug" } else { kind_of(x) };
+        let k = if kind_of(x) == "plugin" {
+            "plug"
+        } else {
+            kind_of(x)
+        };
         let id = fresh_id(taken, k);
         taken.insert(id.clone());
         map.push((id_of(x).to_string(), id.clone()));
@@ -102,7 +149,10 @@ fn copy_device(d: &Value, list: &[Value]) -> Value {
             .map(|c| {
                 let cid = fresh_id(taken, "chain");
                 taken.insert(cid.clone());
-                let devices: Vec<Value> = arr(c.get("devices")).iter().map(|y| walk(y, taken, map)).collect();
+                let devices: Vec<Value> = arr(c.get("devices"))
+                    .iter()
+                    .map(|y| walk(y, taken, map))
+                    .collect();
                 let mut c2 = obj(c);
                 c2.insert("id", cid);
                 c2.insert("devices", Value::Arr(devices));
@@ -154,7 +204,14 @@ impl Ctx<'_> {
         owner::write(tx, self.reg, o, e, self.now)
     }
     fn devices(&self, tx: &mut Tx, o: &Owner, devices: Vec<Value>) -> Result<(), Error> {
-        self.write(tx, o, Edit { devices: Some(devices), ..Edit::default() })
+        self.write(
+            tx,
+            o,
+            Edit {
+                devices: Some(devices),
+                ..Edit::default()
+            },
+        )
     }
     /// setDevice; Null when there is no such device.
     fn set_device(&self, tx: &mut Tx, o: &Owner, id: &str, changes: &Obj) -> Result<Value, Error> {
@@ -172,12 +229,24 @@ impl Ctx<'_> {
 
     /// lite.js insertDevice.
     #[allow(clippy::too_many_arguments)]
-    fn insert(&self, tx: &mut Tx, o: &Owner, kind: &str, index: Option<f64>, into: Option<(String, usize)>, settings: Option<&Value>, want: Option<&str>) -> Result<Value, Error> {
+    fn insert(
+        &self,
+        tx: &mut Tx,
+        o: &Owner,
+        kind: &str,
+        index: Option<f64>,
+        into: Option<(String, usize)>,
+        settings: Option<&Value>,
+        want: Option<&str>,
+    ) -> Result<Value, Error> {
         let sch = self.reg.s();
         if !sch.known(kind) || kind == "plugin" {
             return Ok(Value::Null);
         }
-        let host = into.as_ref().and_then(|(r, _)| find_device(&o.devices, r)).cloned();
+        let host = into
+            .as_ref()
+            .and_then(|(r, _)| find_device(&o.devices, r))
+            .cloned();
         if into.is_some() && !is_rack(host.as_ref()) {
             return Ok(Value::Null);
         }
@@ -185,11 +254,15 @@ impl Ctx<'_> {
         let role = sch.role(kind);
         let refused = match hk.as_deref() {
             Some("midiRack") => role != "midi",
-            Some(h) => role == "midi" || sch.is_chain_rack(kind) || (sch.is_plain(kind) && h == "rack"),
+            Some(h) => {
+                role == "midi" || sch.is_chain_rack(kind) || (sch.is_plain(kind) && h == "rack")
+            }
             None => false,
         };
         if refused
-            || (hk.is_none() && (sch.is_midi_side(kind) || sch.is_instrument(kind)) && !o.inst_track())
+            || (hk.is_none()
+                && (sch.is_midi_side(kind) || sch.is_instrument(kind))
+                && !o.inst_track())
             || (hk.is_none() && kind == "drumSampler")
             || (hk.as_deref() == Some("instrumentRack") && kind == "drumSampler")
             || flat_devices(&o.devices).len() >= DEVICE_SLOTS
@@ -218,7 +291,12 @@ impl Ctx<'_> {
             let st = settings.clone().unwrap_or(Value::Obj(Obj::new()));
             let fresh = if truthy(at(Some(&st), "chains")) {
                 let fix = |v: Option<&Value>| -> Value {
-                    Value::Arr(arr(v).iter().map(|c| with(c, "devices", Value::Arr(arr(c.get("devices")).to_vec()))).collect())
+                    Value::Arr(
+                        arr(v)
+                            .iter()
+                            .map(|c| with(c, "devices", Value::Arr(arr(c.get("devices")).to_vec())))
+                            .collect(),
+                    )
                 };
                 let mut x = obj(&st);
                 x.insert("id", id.as_str());
@@ -235,7 +313,14 @@ impl Ctx<'_> {
                     syn.insert("id", fresh_id(&all_ids(&with_id), "synth"));
                     syn.insert("kind", "synth");
                     syn.insert("on", true);
-                    for (k, v) in self.reg.instrument("synth", None)?.as_obj().cloned().unwrap_or_default().iter() {
+                    for (k, v) in self
+                        .reg
+                        .instrument("synth", None)?
+                        .as_obj()
+                        .cloned()
+                        .unwrap_or_default()
+                        .iter()
+                    {
                         syn.insert(k.clone(), v.clone());
                     }
                     let mut c = Obj::new();
@@ -254,9 +339,26 @@ impl Ctx<'_> {
             b.insert("id", id.as_str());
             b.insert("kind", kind);
             b.insert("on", true);
-            b.insert("chains", fresh.as_ref().and_then(|f| f.get("chains").cloned()).unwrap_or(Value::Arr(first)));
-            b.insert("returns", fresh.as_ref().and_then(|f| f.get("returns").cloned()).unwrap_or(Value::Arr(Vec::new())));
-            match fresh.as_ref().and_then(|f| f.get("macros")).filter(|m| !m.is_null()).or_else(|| st.get("macros")) {
+            b.insert(
+                "chains",
+                fresh
+                    .as_ref()
+                    .and_then(|f| f.get("chains").cloned())
+                    .unwrap_or(Value::Arr(first)),
+            );
+            b.insert(
+                "returns",
+                fresh
+                    .as_ref()
+                    .and_then(|f| f.get("returns").cloned())
+                    .unwrap_or(Value::Arr(Vec::new())),
+            );
+            match fresh
+                .as_ref()
+                .and_then(|f| f.get("macros"))
+                .filter(|m| !m.is_null())
+                .or_else(|| st.get("macros"))
+            {
                 Some(m) => {
                     b.insert("macros", m.clone());
                 }
@@ -276,7 +378,10 @@ impl Ctx<'_> {
             b.insert("kind", kind);
             b.insert("on", true);
             if sch.keyed(kind) && !o.ret() && !o.master() {
-                b.insert("sidechain", sidechain_of(at(settings.as_ref(), "sidechain")));
+                b.insert(
+                    "sidechain",
+                    sidechain_of(at(settings.as_ref(), "sidechain")),
+                );
             }
             Value::Obj(b)
         };
@@ -287,11 +392,31 @@ impl Ctx<'_> {
         };
         let devices = if hk.is_none() && sch.is_instrument(kind) {
             match top_instrument(self.reg, &o.devices).map(id_of) {
-                Some(top) => o.devices.iter().map(|x| if id_of(x) == top { d.clone() } else { x.clone() }).collect(),
+                Some(top) => o
+                    .devices
+                    .iter()
+                    .map(|x| {
+                        if id_of(x) == top {
+                            d.clone()
+                        } else {
+                            x.clone()
+                        }
+                    })
+                    .collect(),
                 None => {
-                    let mut l: Vec<Value> = o.devices.iter().filter(|x| sch.is_midi_side(kind_of(x))).cloned().collect();
+                    let mut l: Vec<Value> = o
+                        .devices
+                        .iter()
+                        .filter(|x| sch.is_midi_side(kind_of(x)))
+                        .cloned()
+                        .collect();
                     l.push(d.clone());
-                    l.extend(o.devices.iter().filter(|x| !sch.is_midi_side(kind_of(x))).cloned());
+                    l.extend(
+                        o.devices
+                            .iter()
+                            .filter(|x| !sch.is_midi_side(kind_of(x)))
+                            .cloned(),
+                    );
                     l
                 }
             }
@@ -307,7 +432,10 @@ impl Ctx<'_> {
                     out.extend(l.iter().filter(|x| !sch.is_plain(kind_of(x))).cloned());
                     return out;
                 }
-                let midi_end = l.iter().filter(|x| sch.is_midi_side(kind_of(x)) || sch.is_instrument(kind_of(x))).count();
+                let midi_end = l
+                    .iter()
+                    .filter(|x| sch.is_midi_side(kind_of(x)) || sch.is_instrument(kind_of(x)))
+                    .count();
                 let inst_end = l.iter().filter(|x| sch.is_plain(kind_of(x))).count();
                 let (lo, hi) = if sch.is_midi_side(kind) {
                     (0, l.iter().filter(|x| sch.is_midi_side(kind_of(x))).count())
@@ -327,7 +455,9 @@ impl Ctx<'_> {
 
     /// lite.js deleteDevice.
     fn delete(&self, tx: &mut Tx, o: &Owner, id: &str) -> Result<Value, Error> {
-        let Some(d) = find_device(&o.devices, id) else { return Ok(Value::Null) };
+        let Some(d) = find_device(&o.devices, id) else {
+            return Ok(Value::Null);
+        };
         if kind_of(d) == "plugin" {
             return Ok(Value::Null);
         }
@@ -336,7 +466,10 @@ impl Ctx<'_> {
         }
         let mut gone: HashSet<String> = HashSet::from([id.to_string()]);
         if is_rack(Some(d)) {
-            let inner: Vec<Value> = sub_chains(d).into_iter().flat_map(|c| arr(c.get("devices")).to_vec()).collect();
+            let inner: Vec<Value> = sub_chains(d)
+                .into_iter()
+                .flat_map(|c| arr(c.get("devices")).to_vec())
+                .collect();
             for x in flat_devices(&inner) {
                 gone.insert(id_of(x).to_string());
             }
@@ -348,7 +481,16 @@ impl Ctx<'_> {
             if !is_rack(Some(x)) {
                 return Some(x.clone());
             }
-            Some(with(x, "macros", Value::Arr(arr(x.get("macros")).iter().map(|m| keep_maps(m, &gone)).collect())))
+            Some(with(
+                x,
+                "macros",
+                Value::Arr(
+                    arr(x.get("macros"))
+                        .iter()
+                        .map(|m| keep_maps(m, &gone))
+                        .collect(),
+                ),
+            ))
         });
         let automation = if o.ret() || o.master() {
             None
@@ -361,16 +503,29 @@ impl Ctx<'_> {
             }
             Some(a)
         };
-        self.write(tx, o, Edit { devices: Some(devices), automation, ..Edit::default() })?;
+        self.write(
+            tx,
+            o,
+            Edit {
+                devices: Some(devices),
+                automation,
+                ..Edit::default()
+            },
+        )?;
         Ok(done(o, None))
     }
 
     /// lite.js duplicateDevice.
     fn duplicate(&self, tx: &mut Tx, o: &Owner, id: &str) -> Result<Value, Error> {
-        let Some(at) = place_of(&o.devices, id) else { return Ok(Value::Null) };
+        let Some(at) = place_of(&o.devices, id) else {
+            return Ok(Value::Null);
+        };
         let list = list_at(&o.devices, at.rack.as_deref(), at.chain).unwrap_or(&[]);
         let d = list[at.index].clone();
-        if kind_of(&d) == "plugin" || flat_devices(&o.devices).len() + flat_devices(std::slice::from_ref(&d)).len() > DEVICE_SLOTS {
+        if kind_of(&d) == "plugin"
+            || flat_devices(&o.devices).len() + flat_devices(std::slice::from_ref(&d)).len()
+                > DEVICE_SLOTS
+        {
             return Ok(Value::Null);
         }
         let copy = copy_device(&d, &o.devices);
@@ -385,24 +540,46 @@ impl Ctx<'_> {
     }
 
     /// lite.js placeDevice.
-    fn place(&self, tx: &mut Tx, o: &Owner, id: &str, index: Option<f64>, into: Option<(String, usize)>) -> Result<Value, Error> {
+    fn place(
+        &self,
+        tx: &mut Tx,
+        o: &Owner,
+        id: &str,
+        index: Option<f64>,
+        into: Option<(String, usize)>,
+    ) -> Result<Value, Error> {
         let sch = self.reg.s();
-        let Some(at) = place_of(&o.devices, id) else { return Ok(Value::Null) };
+        let Some(at) = place_of(&o.devices, id) else {
+            return Ok(Value::Null);
+        };
         let d = list_at(&o.devices, at.rack.as_deref(), at.chain).unwrap_or(&[])[at.index].clone();
         let dk = kind_of(&d).to_string();
-        let host = into.as_ref().and_then(|(r, _)| find_device(&o.devices, r)).cloned();
+        let host = into
+            .as_ref()
+            .and_then(|(r, _)| find_device(&o.devices, r))
+            .cloned();
         if let Some((r, _)) = &into {
-            if host.is_none() || id_of(&d) == r || (sch.is_rack(&dk) && find_device(std::slice::from_ref(&d), r).is_some()) {
+            if host.is_none()
+                || id_of(&d) == r
+                || (sch.is_rack(&dk) && find_device(std::slice::from_ref(&d), r).is_some())
+            {
                 return Ok(Value::Null);
             }
         }
         let hk = host.as_ref().map(|h| kind_of(h).to_string());
         let refused = match hk.as_deref() {
             Some("midiRack") => !sch.is_midi(&dk),
-            Some(h) => sch.is_midi_side(&dk) || sch.is_chain_rack(&dk) || (dk == "plugin" && h == "rack") || (sch.is_plain(&dk) && h == "rack"),
+            Some(h) => {
+                sch.is_midi_side(&dk)
+                    || sch.is_chain_rack(&dk)
+                    || (dk == "plugin" && h == "rack")
+                    || (sch.is_plain(&dk) && h == "rack")
+            }
             None => false,
         };
-        if refused || (into.is_none() && at.rack.is_some() && (sch.is_midi(&dk) || sch.is_plain(&dk))) {
+        if refused
+            || (into.is_none() && at.rack.is_some() && (sch.is_midi(&dk) || sch.is_plain(&dk)))
+        {
             return Ok(Value::Null);
         }
         if into.is_some() && top_instrument(self.reg, &o.devices).map(id_of) == Some(id) {
@@ -412,14 +589,18 @@ impl Ctx<'_> {
         if sch.is_plain(&dk) {
             if let (Some((_, c)), Some(h)) = (&into, &host) {
                 let subs = sub_chains(h);
-                let Some(target) = subs.get(*c) else { return Ok(Value::Null) };
+                let Some(target) = subs.get(*c) else {
+                    return Ok(Value::Null);
+                };
                 if chain_instrument(self.reg, target).is_some_and(|x| id_of(x) != id) {
                     return Ok(Value::Null);
                 }
                 index = Some(0.0);
             }
         }
-        let devices = with_list(&o.devices, at.rack.as_deref(), at.chain, |l| l.iter().filter(|x| id_of(x) != id).cloned().collect());
+        let devices = with_list(&o.devices, at.rack.as_deref(), at.chain, |l| {
+            l.iter().filter(|x| id_of(x) != id).cloned().collect()
+        });
         let (rack, chain) = match &into {
             Some((r, c)) => (Some(r.clone()), *c),
             None => (None, 0),
@@ -445,7 +626,11 @@ impl Ctx<'_> {
         let picked: Vec<&Value> = o
             .devices
             .iter()
-            .filter(|d| ids.iter().any(|i| i == id_of(d)) && !sch.is_midi(kind_of(d)) && kind_of(d) != "plugin")
+            .filter(|d| {
+                ids.iter().any(|i| i == id_of(d))
+                    && !sch.is_midi(kind_of(d))
+                    && kind_of(d) != "plugin"
+            })
             .collect();
         if picked.is_empty() || flat_devices(&o.devices).len() >= DEVICE_SLOTS {
             return Ok(Value::Null);
@@ -456,15 +641,24 @@ impl Ctx<'_> {
         let mut chain = Obj::new();
         chain.insert("id", cid.as_str());
         chain.insert("name", "Chain 1");
-        chain.insert("devices", Value::Arr(picked.iter().map(|d| (*d).clone()).collect()));
+        chain.insert(
+            "devices",
+            Value::Arr(picked.iter().map(|d| (*d).clone()).collect()),
+        );
         let mut r = Obj::new();
         r.insert("id", id.as_str());
         r.insert("kind", "rack");
         r.insert("on", true);
         r.insert("chains", Value::Arr(vec![Value::Obj(chain)]));
         let mut n = Norm::new(self.reg, o.ret());
-        let Some(rack) = n.device(&Value::Obj(r), 0)? else { return Ok(Value::Null) };
-        let first = o.devices.iter().position(|d| std::ptr::eq(d, picked[0])).unwrap_or(0);
+        let Some(rack) = n.device(&Value::Obj(r), 0)? else {
+            return Ok(Value::Null);
+        };
+        let first = o
+            .devices
+            .iter()
+            .position(|d| std::ptr::eq(d, picked[0]))
+            .unwrap_or(0);
         let devices: Vec<Value> = o
             .devices
             .iter()
@@ -489,7 +683,9 @@ impl Ctx<'_> {
 
     /// lite.js addRackChain.
     fn add_chain(&self, tx: &mut Tx, o: &Owner, rack: &str, chain: &Obj) -> Result<Value, Error> {
-        let Some(r) = self.rack(o, rack) else { return Ok(Value::Null) };
+        let Some(r) = self.rack(o, rack) else {
+            return Ok(Value::Null);
+        };
         let most = match kind_of(r) {
             "rack" => RACK_CHAINS,
             "instrumentRack" => INST_CHAINS,
@@ -527,11 +723,24 @@ impl Ctx<'_> {
     }
 
     /// lite.js setDrumPad.
-    fn drum_pad(&self, tx: &mut Tx, o: &Owner, rack: &str, note: Option<f64>, changes: &Obj) -> Result<Value, Error> {
-        let Some(r) = find_device(&o.devices, rack).filter(|r| kind_of(r) == "drumRack") else { return Ok(Value::Null) };
-        let Some(note) = note.filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= 127.0) else { return Ok(Value::Null) };
+    fn drum_pad(
+        &self,
+        tx: &mut Tx,
+        o: &Owner,
+        rack: &str,
+        note: Option<f64>,
+        changes: &Obj,
+    ) -> Result<Value, Error> {
+        let Some(r) = find_device(&o.devices, rack).filter(|r| kind_of(r) == "drumRack") else {
+            return Ok(Value::Null);
+        };
+        let Some(note) = note.filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= 127.0) else {
+            return Ok(Value::Null);
+        };
         let chains = Self::chains_of(r);
-        let at = chains.iter().position(|c| c.get("note") == Some(&Value::Num(note)));
+        let at = chains
+            .iter()
+            .position(|c| c.get("note") == Some(&Value::Num(note)));
         let mut used = ids_of(&o.devices);
         let mut fresh = |kind: &str| {
             let id = fresh_id(&used, kind);
@@ -560,7 +769,11 @@ impl Ctx<'_> {
                 c.insert("id", pid);
                 c.insert(
                     "name",
-                    if truthy(changes.get("name")) { changes.get("name").cloned().unwrap_or_default() } else { s(&note_name(note)) },
+                    if truthy(changes.get("name")) {
+                        changes.get("name").cloned().unwrap_or_default()
+                    } else {
+                        s(&note_name(note))
+                    },
                 );
                 c.insert("note", note);
                 c.insert("devices", Value::Arr(vec![new_sampler(sid, self)?]));
@@ -601,7 +814,12 @@ impl Ctx<'_> {
                             y.insert("name", changes.get("name").cloned().unwrap_or_default());
                         }
                         let mut devs = vec![sampler.clone()];
-                        devs.extend(arr(x.get("devices")).iter().filter(|d| !sch.is_plain(kind_of(d))).cloned());
+                        devs.extend(
+                            arr(x.get("devices"))
+                                .iter()
+                                .filter(|d| !sch.is_plain(kind_of(d)))
+                                .cloned(),
+                        );
                         y.insert("devices", Value::Arr(devs));
                         Value::Obj(y)
                     })
@@ -614,8 +832,16 @@ impl Ctx<'_> {
     }
 
     /// lite.js setRackSplit.
-    fn split(&self, tx: &mut Tx, o: &Owner, rack: &str, split: Option<&Value>) -> Result<Value, Error> {
-        let Some(r) = find_device(&o.devices, rack).filter(|r| kind_of(r) == "rack") else { return Ok(Value::Null) };
+    fn split(
+        &self,
+        tx: &mut Tx,
+        o: &Owner,
+        rack: &str,
+        split: Option<&Value>,
+    ) -> Result<Value, Error> {
+        let Some(r) = find_device(&o.devices, rack).filter(|r| kind_of(r) == "rack") else {
+            return Ok(Value::Null);
+        };
         let next = if truthy(split) {
             let mut x = obj(r.get("split").unwrap_or(&Value::Null));
             for (k, v) in obj(split.unwrap_or(&Value::Null)).iter() {
@@ -628,7 +854,11 @@ impl Ctx<'_> {
         let names = self.reg.split_names(&next)?;
         let mut chains = Vec::new();
         for (i, c) in Self::chains_of(r).into_iter().enumerate() {
-            let name = c.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let name = c
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let auto = is_chain_n(&name) || self.reg.split_name(&name)?;
             chains.push(match names.get(i) {
                 Some(n) if !n.is_empty() && auto => with(&c, "name", s(n)),
@@ -663,28 +893,61 @@ impl Ctx<'_> {
 
     /// lite.js mapMacro.
     #[allow(clippy::too_many_arguments)]
-    fn map_macro(&self, tx: &mut Tx, o: &Owner, rack: &str, m: usize, device: &str, field: &str, range: Option<&Value>) -> Result<Value, Error> {
+    fn map_macro(
+        &self,
+        tx: &mut Tx,
+        o: &Owner,
+        rack: &str,
+        m: usize,
+        device: &str,
+        field: &str,
+        range: Option<&Value>,
+    ) -> Result<Value, Error> {
         let r = find_device(&o.devices, rack);
         let rk = is_rack(r);
-        let inside: Vec<Value> = if rk { sub_chains(r.unwrap_or(&Value::Null)).into_iter().flat_map(|c| arr(c.get("devices")).to_vec()).collect() } else { Vec::new() };
-        let is_param = field.strip_prefix("param:").is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
-        let plug = is_param && (all_plugins(&inside).iter().any(|x| id_of(x) == device) || all_plugins(&o.devices).iter().any(|x| id_of(x) == device));
-        let own = if rk && device == rack { macro_index_of(field) } else { None };
+        let inside: Vec<Value> = if rk {
+            sub_chains(r.unwrap_or(&Value::Null))
+                .into_iter()
+                .flat_map(|c| arr(c.get("devices")).to_vec())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let is_param = field
+            .strip_prefix("param:")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+        let plug = is_param
+            && (all_plugins(&inside).iter().any(|x| id_of(x) == device)
+                || all_plugins(&o.devices).iter().any(|x| id_of(x) == device));
+        let own = if rk && device == rack {
+            macro_index_of(field)
+        } else {
+            None
+        };
         let p = if plug || own.is_some() {
             Some((0.0, 1.0))
         } else if rk {
-            find_device(&inside, device).and_then(|t| self.reg.s().param(kind_of(t), field)).map(|p| (p.0, p.1))
+            find_device(&inside, device)
+                .and_then(|t| self.reg.s().param(kind_of(t), field))
+                .map(|p| (p.0, p.1))
         } else {
             None
         };
         let Some(p) = p else { return Ok(Value::Null) };
-        let Some(r) = r.filter(|_| rk) else { return Ok(Value::Null) };
+        let Some(r) = r.filter(|_| rk) else {
+            return Ok(Value::Null);
+        };
         let macros = arr(r.get("macros"));
         if m >= macros.len() || own == Some(m) || own.is_some_and(|k| k >= macros.len()) {
             return Ok(Value::Null);
         }
-        let not_this = |x: &Value| !(x.get("device") == Some(&s(device)) && x.get("field") == Some(&s(field)));
-        let mut maps: Vec<Value> = arr(macros[m].get("maps")).iter().filter(|x| not_this(x)).cloned().collect();
+        let not_this =
+            |x: &Value| !(x.get("device") == Some(&s(device)) && x.get("field") == Some(&s(field)));
+        let mut maps: Vec<Value> = arr(macros[m].get("maps"))
+            .iter()
+            .filter(|x| not_this(x))
+            .cloned()
+            .collect();
         let mut nm = Obj::new();
         nm.insert("device", device);
         nm.insert("field", field);
@@ -702,7 +965,17 @@ impl Ctx<'_> {
                 if i == m {
                     with(x, "maps", Value::Arr(maps.clone()))
                 } else {
-                    with(x, "maps", Value::Arr(arr(x.get("maps")).iter().filter(|y| not_this(y)).cloned().collect()))
+                    with(
+                        x,
+                        "maps",
+                        Value::Arr(
+                            arr(x.get("maps"))
+                                .iter()
+                                .filter(|y| not_this(y))
+                                .cloned()
+                                .collect(),
+                        ),
+                    )
                 }
             })
             .collect();
@@ -712,21 +985,49 @@ impl Ctx<'_> {
     }
 
     /// One macro changed (setMacro).
-    fn set_macro(&self, tx: &mut Tx, o: &Owner, rack: &str, m: usize, changes: &Obj) -> Result<Value, Error> {
-        let Some(r) = self.rack(o, rack) else { return Ok(Value::Null) };
+    fn set_macro(
+        &self,
+        tx: &mut Tx,
+        o: &Owner,
+        rack: &str,
+        m: usize,
+        changes: &Obj,
+    ) -> Result<Value, Error> {
+        let Some(r) = self.rack(o, rack) else {
+            return Ok(Value::Null);
+        };
         let macros = arr(r.get("macros"));
         if m >= macros.len() {
             return Ok(Value::Null);
         }
-        let list: Vec<Value> = macros.iter().enumerate().map(|(i, x)| if i == m { spread(x, changes) } else { x.clone() }).collect();
+        let list: Vec<Value> = macros
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                if i == m {
+                    spread(x, changes)
+                } else {
+                    x.clone()
+                }
+            })
+            .collect();
         let mut c = Obj::new();
         c.insert("macros", Value::Arr(list));
         self.set_device(tx, o, rack, &c)
     }
 
     /// lite.js moveMacro.
-    fn move_macro(&self, tx: &mut Tx, o: &Owner, rack: &str, from: usize, to: usize) -> Result<Value, Error> {
-        let Some(r) = self.rack(o, rack).cloned() else { return Ok(Value::Null) };
+    fn move_macro(
+        &self,
+        tx: &mut Tx,
+        o: &Owner,
+        rack: &str,
+        from: usize,
+        to: usize,
+    ) -> Result<Value, Error> {
+        let Some(r) = self.rack(o, rack).cloned() else {
+            return Ok(Value::Null);
+        };
         let macros = arr(r.get("macros")).to_vec();
         if from == to || from >= macros.len() || to >= macros.len() {
             return Ok(Value::Null);
@@ -766,7 +1067,11 @@ impl Ctx<'_> {
                     .iter()
                     .map(|p| {
                         if p.get("device") == Some(&s(rack)) {
-                            with(p, "field", s(&field(p.get("field").and_then(Value::as_str).unwrap_or(""))))
+                            with(
+                                p,
+                                "field",
+                                s(&field(p.get("field").and_then(Value::as_str).unwrap_or(""))),
+                            )
                         } else {
                             p.clone()
                         }
@@ -794,12 +1099,27 @@ impl Ctx<'_> {
                 .collect();
             changes.insert("variations", Value::Arr(vars));
         }
-        let devices = map_devices(&o.devices, &mut |d| Some(if id_of(d) == rack { merge(d, &changes) } else { d.clone() }));
-        let automation = (!o.ret() && !o.master()).then(|| match rekey(&Value::Obj(o.automation.clone())) {
-            Value::Obj(a) => a,
-            _ => Obj::new(),
+        let devices = map_devices(&o.devices, &mut |d| {
+            Some(if id_of(d) == rack {
+                merge(d, &changes)
+            } else {
+                d.clone()
+            })
         });
-        self.write(tx, o, Edit { devices: Some(devices), automation, ..Edit::default() })?;
+        let automation =
+            (!o.ret() && !o.master()).then(|| match rekey(&Value::Obj(o.automation.clone())) {
+                Value::Obj(a) => a,
+                _ => Obj::new(),
+            });
+        self.write(
+            tx,
+            o,
+            Edit {
+                devices: Some(devices),
+                automation,
+                ..Edit::default()
+            },
+        )?;
         // What names the macros by number elsewhere: clip envelopes, Session slots', MIDI
         // mappings.
         let lane = o.lane;
@@ -816,11 +1136,24 @@ impl Ctx<'_> {
             }
         }
         let lk = crate::json::num_to_string(lane);
-        if let Some(Value::Obj(row)) = at(at(tx.room().get("session"), "slots"), &lk).cloned().as_ref() {
+        if let Some(Value::Obj(row)) = at(at(tx.room().get("session"), "slots"), &lk)
+            .cloned()
+            .as_ref()
+        {
             for (id, x) in row.iter() {
                 if truthy(x.get("envelopes")) {
                     let e = rekey(x.get("envelopes").unwrap_or(&Value::Null));
-                    tx.put(Root::Room, &["session".into(), "slots".into(), Seg::Key(lk.clone()), Seg::Key(id.clone())], "envelopes", e)?;
+                    tx.put(
+                        Root::Room,
+                        &[
+                            "session".into(),
+                            "slots".into(),
+                            Seg::Key(lk.clone()),
+                            Seg::Key(id.clone()),
+                        ],
+                        "envelopes",
+                        e,
+                    )?;
                 }
             }
             tx.touch(self.now)?;
@@ -830,7 +1163,12 @@ impl Ctx<'_> {
             for (i, m) in maps.iter().enumerate() {
                 if let Some(t) = m.get("target").and_then(Value::as_str) {
                     if let Some(rest) = t.strip_prefix(&pre) {
-                        tx.put(Root::Room, &["midiMap".into(), Seg::Idx(i)], "target", Value::Str(format!("{pre}{}", key(rest))))?;
+                        tx.put(
+                            Root::Room,
+                            &["midiMap".into(), Seg::Idx(i)],
+                            "target",
+                            Value::Str(format!("{pre}{}", key(rest))),
+                        )?;
                     }
                 }
             }
@@ -840,8 +1178,16 @@ impl Ctx<'_> {
     }
 
     /// lite.js setInstrumentDevice.
-    fn instrument_device(&self, tx: &mut Tx, o: &Owner, id: &str, changes: &Obj) -> Result<Value, Error> {
-        let Some(d) = find_device(&o.devices, id).cloned() else { return Ok(Value::Null) };
+    fn instrument_device(
+        &self,
+        tx: &mut Tx,
+        o: &Owner,
+        id: &str,
+        changes: &Obj,
+    ) -> Result<Value, Error> {
+        let Some(d) = find_device(&o.devices, id).cloned() else {
+            return Ok(Value::Null);
+        };
         let kind = kind_of(&d).to_string();
         if !self.reg.s().is_plain(&kind) {
             return Ok(Value::Null);
@@ -849,7 +1195,10 @@ impl Ctx<'_> {
         let mut next = d.clone();
         if kind == "synth" && truthy(changes.get("instrument")) {
             let now = self.reg.instrument("synth", Some(&d))?;
-            let merged = spread(&now, &obj(changes.get("instrument").unwrap_or(&Value::Null)));
+            let merged = spread(
+                &now,
+                &obj(changes.get("instrument").unwrap_or(&Value::Null)),
+            );
             next = spread(&d, &obj(&self.reg.instrument("synth", Some(&merged))?));
         }
         if let Some(inst) = self.reg.s().instrument(&kind).cloned() {
@@ -882,12 +1231,26 @@ impl Ctx<'_> {
     }
 
     /// lite.js setPlugin.
-    fn set_plugin(&self, tx: &mut Tx, o: &Owner, slot: f64, plugin: Option<&Value>) -> Result<Value, Error> {
+    fn set_plugin(
+        &self,
+        tx: &mut Tx,
+        o: &Owner,
+        slot: f64,
+        plugin: Option<&Value>,
+    ) -> Result<Value, Error> {
         if o.master() {
             return Ok(Value::Null);
         }
-        let rest: Vec<Value> = o.plugins.iter().filter(|p| p.get("slot") != Some(&Value::Num(slot))).cloned().collect();
-        let was = o.plugins.iter().find(|p| p.get("slot") == Some(&Value::Num(slot)));
+        let rest: Vec<Value> = o
+            .plugins
+            .iter()
+            .filter(|p| p.get("slot") != Some(&Value::Num(slot)))
+            .cloned()
+            .collect();
+        let was = o
+            .plugins
+            .iter()
+            .find(|p| p.get("slot") == Some(&Value::Num(slot)));
         let next = match plugin.filter(|p| truthy(Some(p))) {
             Some(p) => plugin_of(Some(&with(p, "slot", Value::Num(slot)))),
             None => None,
@@ -896,7 +1259,11 @@ impl Ctx<'_> {
         let automation = if same {
             o.automation.clone()
         } else {
-            o.automation.iter().filter(|(k, _)| plug_slot(k) != Some(slot)).map(|(k, v)| (k.clone(), v.clone())).collect()
+            o.automation
+                .iter()
+                .filter(|(k, _)| plug_slot(k) != Some(slot))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
         };
         let mut plugins = rest;
         if let Some(n) = next {
@@ -910,7 +1277,15 @@ impl Ctx<'_> {
                 n
             });
         }
-        self.write(tx, o, Edit { devices: None, automation: Some(automation), plugins: Some(plugins) })?;
+        self.write(
+            tx,
+            o,
+            Edit {
+                devices: None,
+                automation: Some(automation),
+                plugins: Some(plugins),
+            },
+        )?;
         Ok(done(o, None))
     }
 
@@ -918,13 +1293,22 @@ impl Ctx<'_> {
         if o.master() {
             return Ok(Value::Null);
         }
-        self.write(tx, o, Edit { devices: None, automation: None, plugins: Some(plugins) })?;
+        self.write(
+            tx,
+            o,
+            Edit {
+                devices: None,
+                automation: None,
+                plugins: Some(plugins),
+            },
+        )?;
         Ok(done(o, None))
     }
 }
 
 fn is_chain_n(name: &str) -> bool {
-    name.strip_prefix("Chain ").is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    name.strip_prefix("Chain ")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 /// lite.js macroIndexOf.
 fn macro_index_of(field: &str) -> Option<usize> {
@@ -939,7 +1323,12 @@ fn dev_parts(k: &str) -> Option<(&str, &str)> {
     let rest = k.strip_prefix("dev:")?;
     let (id, field) = rest.split_once(':')?;
     let fb = field.as_bytes();
-    let ok_field = !fb.is_empty() && fb.len() <= 32 && fb[0].is_ascii_alphabetic() && fb.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'.');
+    let ok_field = !fb.is_empty()
+        && fb.len() <= 32
+        && fb[0].is_ascii_alphabetic()
+        && fb
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'.');
     (is_id(Some(&s(id))) && ok_field).then_some((id, field))
 }
 fn dev_id(k: &str) -> Option<&str> {
@@ -949,14 +1338,24 @@ fn dev_id(k: &str) -> Option<&str> {
 fn plug_slot(k: &str) -> Option<f64> {
     let rest = k.strip_prefix("plug:")?;
     let (slot, id) = rest.split_once(':')?;
-    let ok = (slot == "-1" || (slot.len() == 1 && slot.as_bytes()[0].is_ascii_digit())) && !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit());
+    let ok = (slot == "-1" || (slot.len() == 1 && slot.as_bytes()[0].is_ascii_digit()))
+        && !id.is_empty()
+        && id.bytes().all(|c| c.is_ascii_digit());
     ok.then(|| slot.parse::<f64>().unwrap_or(0.0))
 }
 fn keep_maps(m: &Value, gone: &HashSet<String>) -> Value {
     with(
         m,
         "maps",
-        Value::Arr(arr(m.get("maps")).iter().filter(|p| !gone.contains(p.get("device").and_then(Value::as_str).unwrap_or("\u{0}"))).cloned().collect()),
+        Value::Arr(
+            arr(m.get("maps"))
+                .iter()
+                .filter(|p| {
+                    !gone.contains(p.get("device").and_then(Value::as_str).unwrap_or("\u{0}"))
+                })
+                .cloned()
+                .collect(),
+        ),
     )
 }
 
@@ -971,18 +1370,31 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
     let id = str_arg(c, "id");
     let rack = str_arg(c, "rack");
     let index = num_arg(c, "index");
-    let idx = index.filter(|i| *i >= 0.0 && i.fract() == 0.0).map(|i| i as usize).unwrap_or(usize::MAX);
+    let idx = index
+        .filter(|i| *i >= 0.0 && i.fract() == 0.0)
+        .map(|i| i as usize)
+        .unwrap_or(usize::MAX);
     let changes = obj_arg(c, "changes");
-    let r = || find_device(&o.devices, rack).filter(|r| is_rack(Some(r))).cloned();
+    let r = || {
+        find_device(&o.devices, rack)
+            .filter(|r| is_rack(Some(r)))
+            .cloned()
+    };
     let pick = || -> Option<String> {
         find_device(&o.devices, id)
             .or_else(|| o.devices.iter().find(|d| kind_of(d) == id))
             .map(|d| id_of(d).to_string())
     };
     Ok(match name {
-        "insertDevice" | "addDevice" => {
-            cx.insert(tx, &o, str_arg(c, "kind"), index, into_arg(c), c.get("settings"), c.get("want").and_then(Value::as_str))?
-        }
+        "insertDevice" | "addDevice" => cx.insert(
+            tx,
+            &o,
+            str_arg(c, "kind"),
+            index,
+            into_arg(c),
+            c.get("settings"),
+            c.get("want").and_then(Value::as_str),
+        )?,
         "deleteDevice" => cx.delete(tx, &o, id)?,
         "removeDevice" => match pick() {
             Some(i) => cx.delete(tx, &o, &i)?,
@@ -996,13 +1408,26 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
             None => Value::Null,
         },
         "groupDevices" => {
-            let ids: Vec<String> = arr(c.get("ids")).iter().filter_map(|x| x.as_str().map(String::from)).collect();
+            let ids: Vec<String> = arr(c.get("ids"))
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
             cx.group(tx, &o, &ids)?
         }
         "addRackChain" => cx.add_chain(tx, &o, rack, &obj_arg(c, "chain"))?,
         "setRackChain" => match r() {
             Some(rv) if idx < arr(rv.get("chains")).len() => {
-                let chains: Vec<Value> = arr(rv.get("chains")).iter().enumerate().map(|(i, x)| if i == idx { spread(x, &changes) } else { x.clone() }).collect();
+                let chains: Vec<Value> = arr(rv.get("chains"))
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        if i == idx {
+                            spread(x, &changes)
+                        } else {
+                            x.clone()
+                        }
+                    })
+                    .collect();
                 let mut ch = Obj::new();
                 ch.insert("chains", Value::Arr(chains));
                 cx.set_device(tx, &o, rack, &ch)?
@@ -1012,10 +1437,31 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
         "removeRackChain" => match r() {
             Some(rv) if idx < arr(rv.get("chains")).len() => {
                 let chains = arr(rv.get("chains"));
-                let gone: HashSet<String> = flat_devices(arr(chains[idx].get("devices"))).iter().map(|d| id_of(d).to_string()).collect();
+                let gone: HashSet<String> = flat_devices(arr(chains[idx].get("devices")))
+                    .iter()
+                    .map(|d| id_of(d).to_string())
+                    .collect();
                 let mut ch = Obj::new();
-                ch.insert("chains", Value::Arr(chains.iter().enumerate().filter(|(i, _)| *i != idx).map(|(_, x)| x.clone()).collect()));
-                ch.insert("macros", Value::Arr(arr(rv.get("macros")).iter().map(|m| keep_maps(m, &gone)).collect()));
+                ch.insert(
+                    "chains",
+                    Value::Arr(
+                        chains
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != idx)
+                            .map(|(_, x)| x.clone())
+                            .collect(),
+                    ),
+                );
+                ch.insert(
+                    "macros",
+                    Value::Arr(
+                        arr(rv.get("macros"))
+                            .iter()
+                            .map(|m| keep_maps(m, &gone))
+                            .collect(),
+                    ),
+                );
                 cx.set_device(tx, &o, rack, &ch)?
             }
             _ => Value::Null,
@@ -1032,7 +1478,12 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
                     rid = format!("return{n}");
                     n += 1;
                 }
-                let key = reg.s().return_keys.get(rets.len()).cloned().unwrap_or_default();
+                let key = reg
+                    .s()
+                    .return_keys
+                    .get(rets.len())
+                    .cloned()
+                    .unwrap_or_default();
                 let mut x = Obj::new();
                 x.insert("id", rid);
                 x.insert("name", format!("Return {key}"));
@@ -1046,7 +1497,17 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
         },
         "setDrumReturn" => match r().filter(|x| kind_of(x) == "drumRack") {
             Some(rv) if idx < arr(rv.get("returns")).len() => {
-                let rets: Vec<Value> = arr(rv.get("returns")).iter().enumerate().map(|(i, x)| if i == idx { spread(x, &changes) } else { x.clone() }).collect();
+                let rets: Vec<Value> = arr(rv.get("returns"))
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        if i == idx {
+                            spread(x, &changes)
+                        } else {
+                            x.clone()
+                        }
+                    })
+                    .collect();
                 let mut ch = Obj::new();
                 ch.insert("returns", Value::Arr(rets));
                 cx.set_device(tx, &o, rack, &ch)?
@@ -1056,9 +1517,21 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
         "removeDrumReturn" => match r().filter(|x| kind_of(x) == "drumRack") {
             Some(rv) if idx < arr(rv.get("returns")).len() => {
                 let rets = arr(rv.get("returns"));
-                let gone: HashSet<String> = flat_devices(arr(rets[idx].get("devices"))).iter().map(|d| id_of(d).to_string()).collect();
+                let gone: HashSet<String> = flat_devices(arr(rets[idx].get("devices")))
+                    .iter()
+                    .map(|d| id_of(d).to_string())
+                    .collect();
                 let mut ch = Obj::new();
-                ch.insert("returns", Value::Arr(rets.iter().enumerate().filter(|(i, _)| *i != idx).map(|(_, x)| x.clone()).collect()));
+                ch.insert(
+                    "returns",
+                    Value::Arr(
+                        rets.iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != idx)
+                            .map(|(_, x)| x.clone())
+                            .collect(),
+                    ),
+                );
                 let chains: Vec<Value> = arr(rv.get("chains"))
                     .iter()
                     .map(|c| {
@@ -1070,13 +1543,24 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
                     })
                     .collect();
                 ch.insert("chains", Value::Arr(chains));
-                ch.insert("macros", Value::Arr(arr(rv.get("macros")).iter().map(|m| keep_maps(m, &gone)).collect()));
+                ch.insert(
+                    "macros",
+                    Value::Arr(
+                        arr(rv.get("macros"))
+                            .iter()
+                            .map(|m| keep_maps(m, &gone))
+                            .collect(),
+                    ),
+                );
                 cx.set_device(tx, &o, rack, &ch)?
             }
             _ => Value::Null,
         },
         "setChainPlugin" => match find_device(&o.devices, rack).cloned() {
-            Some(rv) if matches!(kind_of(&rv), "instrumentRack" | "drumRack") && idx < arr(rv.get("chains")).len() => {
+            Some(rv)
+                if matches!(kind_of(&rv), "instrumentRack" | "drumRack")
+                    && idx < arr(rv.get("chains")).len() =>
+            {
                 let plugin = c.get("plugin").filter(|p| truthy(Some(p)));
                 let next = plugin.and_then(|p| {
                     let mut x = obj(p);
@@ -1098,7 +1582,11 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
                             rest.remove("plugin");
                             match &next {
                                 Some(n) => {
-                                    let devs: Vec<Value> = arr(x.get("devices")).iter().filter(|d| !reg.s().is_plain(kind_of(d))).cloned().collect();
+                                    let devs: Vec<Value> = arr(x.get("devices"))
+                                        .iter()
+                                        .filter(|d| !reg.s().is_plain(kind_of(d)))
+                                        .cloned()
+                                        .collect();
                                     rest.insert("devices", Value::Arr(devs));
                                     rest.insert("plugin", n.clone());
                                     Value::Obj(rest)
@@ -1124,7 +1612,21 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
                     let chains: Vec<Value> = arr(rv.get("chains"))
                         .iter()
                         .enumerate()
-                        .map(|(i, x)| if i == idx { with(x, "plugin", with(x.get("plugin").unwrap_or(&Value::Null), "state", state.clone())) } else { x.clone() })
+                        .map(|(i, x)| {
+                            if i == idx {
+                                with(
+                                    x,
+                                    "plugin",
+                                    with(
+                                        x.get("plugin").unwrap_or(&Value::Null),
+                                        "state",
+                                        state.clone(),
+                                    ),
+                                )
+                            } else {
+                                x.clone()
+                            }
+                        })
                         .collect();
                     let mut ch = Obj::new();
                     ch.insert("chains", Value::Arr(chains));
@@ -1133,29 +1635,58 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
             }
             _ => Value::Null,
         },
-        "setMacro" => cx.set_macro(tx, &o, rack, num_arg(c, "macro").filter(|m| *m >= 0.0).map(|m| m as usize).unwrap_or(usize::MAX), &changes)?,
+        "setMacro" => cx.set_macro(
+            tx,
+            &o,
+            rack,
+            num_arg(c, "macro")
+                .filter(|m| *m >= 0.0)
+                .map(|m| m as usize)
+                .unwrap_or(usize::MAX),
+            &changes,
+        )?,
         "mapMacro" => cx.map_macro(
             tx,
             &o,
             rack,
-            num_arg(c, "macro").filter(|m| *m >= 0.0).map(|m| m as usize).unwrap_or(usize::MAX),
+            num_arg(c, "macro")
+                .filter(|m| *m >= 0.0)
+                .map(|m| m as usize)
+                .unwrap_or(usize::MAX),
             str_arg(c, "device"),
             str_arg(c, "field"),
             c.get("range").filter(|r| !r.is_null()),
         )?,
         "unmapMacro" | "setMacroMap" => {
-            let m = num_arg(c, "macro").filter(|m| *m >= 0.0).map(|m| m as usize).unwrap_or(usize::MAX);
+            let m = num_arg(c, "macro")
+                .filter(|m| *m >= 0.0)
+                .map(|m| m as usize)
+                .unwrap_or(usize::MAX);
             let (dev, field) = (str_arg(c, "device"), str_arg(c, "field"));
             match r() {
                 Some(rv) if m < arr(rv.get("macros")).len() => {
                     let maps = arr(arr(rv.get("macros"))[m].get("maps"));
-                    let this = |x: &Value| x.get("device") == Some(&s(dev)) && x.get("field") == Some(&s(field));
+                    let this = |x: &Value| {
+                        x.get("device") == Some(&s(dev)) && x.get("field") == Some(&s(field))
+                    };
                     if name == "unmapMacro" {
                         let mut ch = Obj::new();
-                        ch.insert("maps", Value::Arr(maps.iter().filter(|x| !this(x)).cloned().collect()));
+                        ch.insert(
+                            "maps",
+                            Value::Arr(maps.iter().filter(|x| !this(x)).cloned().collect()),
+                        );
                         cx.set_macro(tx, &o, rack, m, &ch)?
                     } else if maps.iter().any(this) {
-                        let list: Vec<Value> = maps.iter().map(|x| if this(x) { macro_map_of(&spread(x, &changes)) } else { x.clone() }).collect();
+                        let list: Vec<Value> = maps
+                            .iter()
+                            .map(|x| {
+                                if this(x) {
+                                    macro_map_of(&spread(x, &changes))
+                                } else {
+                                    x.clone()
+                                }
+                            })
+                            .collect();
                         let mut ch = Obj::new();
                         ch.insert("maps", Value::Arr(list));
                         cx.set_macro(tx, &o, rack, m, &ch)?
@@ -1168,7 +1699,11 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
         }
         "setMacroCount" => match r() {
             Some(rv) => {
-                let n = clamp(round(num(c.get("count"), DEFAULT_MACROS)), 1.0, MACROS as f64);
+                let n = clamp(
+                    round(num(c.get("count"), DEFAULT_MACROS)),
+                    1.0,
+                    MACROS as f64,
+                );
                 if n == macro_count_of(&rv) {
                     Value::Null
                 } else {
@@ -1180,7 +1715,12 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
             None => Value::Null,
         },
         "moveMacro" => {
-            let n = |k: &str| num_arg(c, k).filter(|m| *m >= 0.0 && m.fract() == 0.0).map(|m| m as usize).unwrap_or(usize::MAX);
+            let n = |k: &str| {
+                num_arg(c, k)
+                    .filter(|m| *m >= 0.0 && m.fract() == 0.0)
+                    .map(|m| m as usize)
+                    .unwrap_or(usize::MAX)
+            };
             cx.move_macro(tx, &o, rack, n("from"), n("to"))?
         }
         "storeVariation" => match r() {
@@ -1189,9 +1729,21 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
                 let mut v = Obj::new();
                 v.insert(
                     "name",
-                    if truthy(c.get("name")) { c.get("name").cloned().unwrap_or_default() } else { Value::Str(format!("Variation {}", list.len() + 1)) },
+                    if truthy(c.get("name")) {
+                        c.get("name").cloned().unwrap_or_default()
+                    } else {
+                        Value::Str(format!("Variation {}", list.len() + 1))
+                    },
                 );
-                v.insert("values", Value::Arr(arr(rv.get("macros")).iter().map(|m| m.get("value").cloned().unwrap_or_default()).collect()));
+                v.insert(
+                    "values",
+                    Value::Arr(
+                        arr(rv.get("macros"))
+                            .iter()
+                            .map(|m| m.get("value").cloned().unwrap_or_default())
+                            .collect(),
+                    ),
+                );
                 list.push(Value::Obj(v));
                 let mut ch = Obj::new();
                 ch.insert("variations", Value::Arr(list));
@@ -1218,7 +1770,12 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
         },
         "deleteVariation" => match find_device(&o.devices, rack).cloned() {
             Some(rv) if idx < arr(rv.get("variations")).len() => {
-                let list: Vec<Value> = arr(rv.get("variations")).iter().enumerate().filter(|(i, _)| *i != idx).map(|(_, v)| v.clone()).collect();
+                let list: Vec<Value> = arr(rv.get("variations"))
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != idx)
+                    .map(|(_, v)| v.clone())
+                    .collect();
                 let mut ch = Obj::new();
                 ch.insert("variations", Value::Arr(list));
                 cx.set_device(tx, &o, rack, &ch)?
@@ -1227,7 +1784,11 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
         },
         "randomizeMacros" => match r() {
             Some(rv) => {
-                let mut rnd = arr(c.get("random")).iter().map(|v| num(Some(v), 0.5)).collect::<Vec<f64>>().into_iter();
+                let mut rnd = arr(c.get("random"))
+                    .iter()
+                    .map(|v| num(Some(v), 0.5))
+                    .collect::<Vec<f64>>()
+                    .into_iter();
                 let mut rng = crate::js::Rng::new(now as u32);
                 let macros: Vec<Value> = arr(rv.get("macros"))
                     .iter()
@@ -1246,13 +1807,32 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
             None => Value::Null,
         },
         "setInstrumentDevice" => cx.instrument_device(tx, &o, id, &changes)?,
-        "setPlugin" => cx.set_plugin(tx, &o, num_arg(c, "slot").unwrap_or(f64::NAN), c.get("plugin"))?,
+        "setPlugin" => cx.set_plugin(
+            tx,
+            &o,
+            num_arg(c, "slot").unwrap_or(f64::NAN),
+            c.get("plugin"),
+        )?,
         "setPluginState" => {
             let slot = num_arg(c, "slot").unwrap_or(f64::NAN);
             let state = c.get("state").cloned().unwrap_or_default();
-            match o.plugins.iter().find(|p| p.get("slot") == Some(&Value::Num(slot))) {
+            match o
+                .plugins
+                .iter()
+                .find(|p| p.get("slot") == Some(&Value::Num(slot)))
+            {
                 Some(p) if p.get("state") != Some(&state) => {
-                    let list = o.plugins.iter().map(|x| if x.get("slot") == Some(&Value::Num(slot)) { with(x, "state", state.clone()) } else { x.clone() }).collect();
+                    let list = o
+                        .plugins
+                        .iter()
+                        .map(|x| {
+                            if x.get("slot") == Some(&Value::Num(slot)) {
+                                with(x, "state", state.clone())
+                            } else {
+                                x.clone()
+                            }
+                        })
+                        .collect();
                     cx.plugins(tx, &o, list)?
                 }
                 _ => Value::Null,
@@ -1261,7 +1841,12 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
         "nameParam" => {
             let slot = num_arg(c, "slot").unwrap_or(f64::NAN);
             let pid = crate::js::to_string(c.get("param"));
-            match o.plugins.iter().find(|p| p.get("slot") == Some(&Value::Num(slot))).cloned() {
+            match o
+                .plugins
+                .iter()
+                .find(|p| p.get("slot") == Some(&Value::Num(slot)))
+                .cloned()
+            {
                 Some(p) => {
                     let mut names = obj(p.get("names").unwrap_or(&Value::Null));
                     names.insert(pid.clone(), c.get("name").cloned().unwrap_or_default());
@@ -1271,7 +1856,17 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Result<Value, Error> 
                         values.insert(pid, v.clone());
                         next = with(&next, "values", Value::Obj(values));
                     }
-                    let list = o.plugins.iter().map(|x| if x.get("slot") == Some(&Value::Num(slot)) { next.clone() } else { x.clone() }).collect();
+                    let list = o
+                        .plugins
+                        .iter()
+                        .map(|x| {
+                            if x.get("slot") == Some(&Value::Num(slot)) {
+                                next.clone()
+                            } else {
+                                x.clone()
+                            }
+                        })
+                        .collect();
                     cx.plugins(tx, &o, list)?
                 }
                 None => Value::Null,

@@ -91,7 +91,11 @@ pub fn note_name(n: f64) -> String {
     ];
     let r = round(n);
     let i = (((r % 12.0) + 12.0) % 12.0) as usize;
-    format!("{}{}", NAMES[i], crate::json::num_to_string((r / 12.0).floor() - 2.0))
+    format!(
+        "{}{}",
+        NAMES[i],
+        crate::json::num_to_string((r / 12.0).floor() - 2.0)
+    )
 }
 pub fn obj(v: &Value) -> Obj {
     v.as_obj().cloned().unwrap_or_default()
@@ -101,7 +105,10 @@ pub fn obj(v: &Value) -> Obj {
 
 /// lite.js sidechainOf.
 pub fn sidechain_of(x: Option<&Value>) -> Value {
-    let mapped: Vec<Option<f64>> = arr(at(x, "from")).iter().map(|l| lane_or_null(Some(l))).collect();
+    let mapped: Vec<Option<f64>> = arr(at(x, "from"))
+        .iter()
+        .map(|l| lane_or_null(Some(l)))
+        .collect();
     let mut from = Vec::new();
     for (i, l) in mapped.iter().enumerate() {
         if let Some(l) = l {
@@ -121,7 +128,11 @@ fn id_map(o: Option<&Value>, f: impl Fn(&Value) -> Option<Value>) -> Value {
     let mut out = Obj::new();
     let entries: Vec<(String, Value)> = match o {
         Some(Value::Obj(m)) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        Some(Value::Arr(a)) => a.iter().enumerate().map(|(i, v)| (i.to_string(), v.clone())).collect(),
+        Some(Value::Arr(a)) => a
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v.clone()))
+            .collect(),
         _ => Vec::new(),
     };
     for (k, v) in entries {
@@ -143,7 +154,13 @@ pub fn plugin_of(p: Option<&Value>) -> Option<Value> {
     };
     let slot = is_int(at(p, "slot")).filter(|s| *s >= -1.0 && *s < INSERTS)?;
     let cid = match at(p, "cid") {
-        Some(Value::Str(c)) if c.len() == 32 && c.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => s(c),
+        Some(Value::Str(c))
+            if c.len() == 32
+                && c.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            s(c)
+        }
         _ => Value::Null,
     };
     let name = match at(p, "name") {
@@ -218,8 +235,14 @@ pub fn zone_range_of(z: Option<&Value>, lo: f64, hi: f64) -> Value {
     let mut o = Obj::new();
     o.insert("lo", a);
     o.insert("hi", b);
-    o.insert("fadeLo", clamp(round(num(at(z, "fadeLo"), 0.0)), 0.0, b - a));
-    o.insert("fadeHi", clamp(round(num(at(z, "fadeHi"), 0.0)), 0.0, b - a));
+    o.insert(
+        "fadeLo",
+        clamp(round(num(at(z, "fadeLo"), 0.0)), 0.0, b - a),
+    );
+    o.insert(
+        "fadeHi",
+        clamp(round(num(at(z, "fadeHi"), 0.0)), 0.0, b - a),
+    );
     Value::Obj(o)
 }
 
@@ -243,12 +266,18 @@ pub fn macro_map_of(x: &Value) -> Value {
 fn macro_of(m: Option<&Value>, i: usize) -> Value {
     let maps: Vec<Value> = arr(at(m, "maps"))
         .iter()
-        .filter(|x| matches!(x.get("device"), Some(Value::Str(_))) && matches!(x.get("field"), Some(Value::Str(_))))
+        .filter(|x| {
+            matches!(x.get("device"), Some(Value::Str(_)))
+                && matches!(x.get("field"), Some(Value::Str(_)))
+        })
         .take(MACRO_MAPS)
         .map(macro_map_of)
         .collect();
     let mut o = Obj::new();
-    o.insert("name", name_or(at(m, "name"), || format!("Macro {}", i + 1)));
+    o.insert(
+        "name",
+        name_or(at(m, "name"), || format!("Macro {}", i + 1)),
+    );
     o.insert("value", clamp(num(at(m, "value"), 0.0), 0.0, 1.0));
     o.insert("maps", Value::Arr(maps));
     Value::Obj(o)
@@ -256,12 +285,20 @@ fn macro_of(m: Option<&Value>, i: usize) -> Value {
 
 fn macros_of(d: &Value) -> Value {
     let list = d.get("macros").and_then(Value::as_arr);
-    Value::Arr((0..MACROS).map(|i| macro_of(list.and_then(|l| l.get(i)), i)).collect())
+    Value::Arr(
+        (0..MACROS)
+            .map(|i| macro_of(list.and_then(|l| l.get(i)), i))
+            .collect(),
+    )
 }
 
 /// lite.js macroCountOf.
 pub fn macro_count_of(r: &Value) -> f64 {
-    clamp(round(num(r.get("macroCount"), DEFAULT_MACROS)), 1.0, MACROS as f64)
+    clamp(
+        round(num(r.get("macroCount"), DEFAULT_MACROS)),
+        1.0,
+        MACROS as f64,
+    )
 }
 
 fn with_macro_count(mut out: Obj, d: &Value) -> Obj {
@@ -280,7 +317,10 @@ fn variations_of(v: Option<&Value>) -> Value {
             .enumerate()
             .map(|(i, x)| {
                 let mut o = Obj::new();
-                o.insert("name", name_or(x.get("name"), || format!("Variation {}", i + 1)));
+                o.insert(
+                    "name",
+                    name_or(x.get("name"), || format!("Variation {}", i + 1)),
+                );
                 o.insert(
                     "values",
                     Value::Arr(
@@ -309,7 +349,12 @@ pub struct Norm<'a> {
 
 impl<'a> Norm<'a> {
     pub fn new(reg: &'a Reg, wet: bool) -> Self {
-        Norm { reg, wet, ids: HashSet::new(), trusted: HashSet::new() }
+        Norm {
+            reg,
+            wet,
+            ids: HashSet::new(),
+            trusted: HashSet::new(),
+        }
     }
 
     /// lite.js listOf.
@@ -338,7 +383,12 @@ impl<'a> Norm<'a> {
 
     fn body(&mut self, d: &Value, depth: usize) -> Result<Option<Value>, Error> {
         let kind = kind_of(d).to_string();
-        if !d.as_obj().is_some() || !self.reg.s().known(&kind) || !matches!(d.get("id"), Some(Value::Str(_))) || !is_id(d.get("id")) || self.ids.contains(id_of(d)) {
+        if !d.as_obj().is_some()
+            || !self.reg.s().known(&kind)
+            || !matches!(d.get("id"), Some(Value::Str(_)))
+            || !is_id(d.get("id"))
+            || self.ids.contains(id_of(d))
+        {
             return Ok(None);
         }
         self.ids.insert(id_of(d).to_string());
@@ -348,7 +398,10 @@ impl<'a> Norm<'a> {
             o.insert("id", id);
             o.insert("kind", "plugin");
             o.insert("on", d.get("on") != Some(&Value::Bool(false)));
-            o.insert("slot", clamp(round(num(d.get("slot"), 0.0)), 0.0, INSERTS - 1.0));
+            o.insert(
+                "slot",
+                clamp(round(num(d.get("slot"), 0.0)), 0.0, INSERTS - 1.0),
+            );
             if is_object(d.get("sidechain")) {
                 o.insert("sidechain", sidechain_of(d.get("sidechain")));
             }
@@ -369,7 +422,10 @@ impl<'a> Norm<'a> {
             o.insert("id", id);
             o.insert("kind", "rack");
             o.insert("on", d.get("on") != Some(&Value::Bool(false)));
-            o.insert("name", name_or(d.get("name"), || "Audio Effect Rack".into()));
+            o.insert(
+                "name",
+                name_or(d.get("name"), || "Audio Effect Rack".into()),
+            );
             o.insert("chains", Value::Arr(chains));
             o.insert("macros", macros_of(d));
             let mut o = with_macro_count(o, d);
@@ -422,7 +478,10 @@ impl<'a> Norm<'a> {
         let c = Some(c).filter(|c| c.as_obj().is_some());
         let mut o = Obj::new();
         o.insert("id", Self::chain_id(c, i, "chain"));
-        o.insert("name", name_or(at(c, "name"), || format!("Chain {}", i + 1)));
+        o.insert(
+            "name",
+            name_or(at(c, "name"), || format!("Chain {}", i + 1)),
+        );
         o.insert("volume", clamp(num(at(c, "volume"), 1.0), 0.0, 4.0));
         o.insert("pan", clamp(num(at(c, "pan"), 0.0), -1.0, 1.0));
         o.insert("mute", truthy(at(c, "mute")));
@@ -431,7 +490,11 @@ impl<'a> Norm<'a> {
         let s = self.reg.s();
         o.insert(
             "devices",
-            Value::Arr(all.into_iter().filter(|d| kind_of(d) != "plugin" && !s.is_midi(kind_of(d))).collect()),
+            Value::Arr(
+                all.into_iter()
+                    .filter(|d| kind_of(d) != "plugin" && !s.is_midi(kind_of(d)))
+                    .collect(),
+            ),
         );
         Ok(Value::Obj(o))
     }
@@ -449,7 +512,13 @@ impl<'a> Norm<'a> {
         base.insert("id", Self::chain_id(c, i, "chain"));
         base.insert(
             "name",
-            name_or(at(c, "name"), || if drum { note_name(note) } else { format!("Chain {}", i + 1) }),
+            name_or(at(c, "name"), || {
+                if drum {
+                    note_name(note)
+                } else {
+                    format!("Chain {}", i + 1)
+                }
+            }),
         );
         base.insert("volume", clamp(num(at(c, "volume"), 1.0), 0.0, 4.0));
         base.insert("pan", clamp(num(at(c, "pan"), 0.0), -1.0, 1.0));
@@ -461,7 +530,14 @@ impl<'a> Norm<'a> {
             base.insert("key", zone_range_of(at(c, "key"), 0.0, 127.0));
             base.insert("vel", zone_range_of(at(c, "vel"), 1.0, 127.0));
             base.insert("sel", zone_range_of(at(c, "sel"), 0.0, 127.0));
-            base.insert("devices", Value::Arr(all.into_iter().filter(|d| sch.is_midi(kind_of(d))).collect()));
+            base.insert(
+                "devices",
+                Value::Arr(
+                    all.into_iter()
+                        .filter(|d| sch.is_midi(kind_of(d)))
+                        .collect(),
+                ),
+            );
             return Ok(Value::Obj(base));
         }
         let inst = all
@@ -471,7 +547,10 @@ impl<'a> Norm<'a> {
         let mut devices: Vec<Value> = inst.into_iter().collect();
         devices.extend(all.into_iter().filter(|d| self.fx_role(d)));
         if truthy(at(c, "plugin")) {
-            let mut p = at(c, "plugin").and_then(Value::as_obj).cloned().unwrap_or_default();
+            let mut p = at(c, "plugin")
+                .and_then(Value::as_obj)
+                .cloned()
+                .unwrap_or_default();
             p.insert("slot", -1.0);
             p.insert("instrument", true);
             if let Some(plug) = plugin_of(Some(&Value::Obj(p))) {
@@ -486,7 +565,12 @@ impl<'a> Norm<'a> {
                 "sends",
                 Value::Arr(
                     (0..DRUM_RETURNS)
-                        .map(|r| Value::Num(share(Some(sends.and_then(|a| a.get(r)).unwrap_or(&Value::Num(0.0))), 0.0)))
+                        .map(|r| {
+                            Value::Num(share(
+                                Some(sends.and_then(|a| a.get(r)).unwrap_or(&Value::Num(0.0))),
+                                0.0,
+                            ))
+                        })
                         .collect(),
                 ),
             );
@@ -526,7 +610,10 @@ impl<'a> Norm<'a> {
         o.insert("name", name_or(d.get("name"), || name.into()));
         o.insert("chains", Value::Arr(chains));
         o.insert("macros", macros_of(d));
-        o.insert("selector", clamp(round(num(d.get("selector"), 0.0)), 0.0, 127.0));
+        o.insert(
+            "selector",
+            clamp(round(num(d.get("selector"), 0.0)), 0.0, 127.0),
+        );
         o.insert("variations", variations_of(d.get("variations")));
         let mut o = with_macro_count(o, d);
         if d.get("roundRobin") == Some(&Value::Bool(true)) && kind != "drumRack" {
@@ -541,13 +628,18 @@ impl<'a> Norm<'a> {
                 x.insert("id", Self::chain_id(r, i, "return"));
                 x.insert(
                     "name",
-                    name_or(at(r, "name"), || format!("Return {}", keys.get(i).map(String::as_str).unwrap_or(""))),
+                    name_or(at(r, "name"), || {
+                        format!("Return {}", keys.get(i).map(String::as_str).unwrap_or(""))
+                    }),
                 );
                 x.insert("volume", clamp(num(at(r, "volume"), 1.0), 0.0, 4.0));
                 x.insert("pan", clamp(num(at(r, "pan"), 0.0), -1.0, 1.0));
                 x.insert("mute", truthy(at(r, "mute")));
                 let all = self.list(at(r, "devices"), 1)?;
-                x.insert("devices", Value::Arr(all.into_iter().filter(|d| self.fx_role(d)).collect()));
+                x.insert(
+                    "devices",
+                    Value::Arr(all.into_iter().filter(|d| self.fx_role(d)).collect()),
+                );
                 rets.push(Value::Obj(x));
             }
             o.insert("returns", Value::Arr(rets));
@@ -630,7 +722,12 @@ pub fn all_ids(list: &[Value]) -> HashSet<String> {
     for d in fl {
         if super::schema::RACKS.contains(&kind_of(d)) {
             for c in sub_chains(d) {
-                out.insert(c.get("id").and_then(Value::as_str).unwrap_or("").to_string());
+                out.insert(
+                    c.get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                );
             }
         }
     }
@@ -679,7 +776,11 @@ pub struct Place {
 pub fn place_of(list: &[Value], id: &str) -> Option<Place> {
     fn walk(l: &[Value], id: &str, rack: Option<&str>, chain: usize) -> Option<Place> {
         if let Some(i) = l.iter().position(|d| id_of(d) == id) {
-            return Some(Place { rack: rack.map(String::from), chain, index: i });
+            return Some(Place {
+                rack: rack.map(String::from),
+                chain,
+                index: i,
+            });
         }
         for d in l {
             if super::schema::RACKS.contains(&kind_of(d)) {
@@ -698,11 +799,17 @@ pub fn place_of(list: &[Value], id: &str) -> Option<Place> {
 pub fn list_at<'v>(list: &'v [Value], rack: Option<&str>, chain: usize) -> Option<&'v [Value]> {
     match rack {
         None => Some(list),
-        Some(r) => find_device(list, r).and_then(|d| sub_chains(d).get(chain).map(|c| arr(c.get("devices")))),
+        Some(r) => find_device(list, r)
+            .and_then(|d| sub_chains(d).get(chain).map(|c| arr(c.get("devices")))),
     }
 }
 /// lite.js withList: the list at a place replaced by `f`'s.
-pub fn with_list(list: &[Value], rack: Option<&str>, chain: usize, f: impl FnOnce(&[Value]) -> Vec<Value>) -> Vec<Value> {
+pub fn with_list(
+    list: &[Value],
+    rack: Option<&str>,
+    chain: usize,
+    f: impl FnOnce(&[Value]) -> Vec<Value>,
+) -> Vec<Value> {
     let Some(r) = rack else {
         return f(list);
     };
@@ -737,14 +844,30 @@ pub fn chain_fix(reg: &Reg, list: Vec<Value>, midi: bool, plugins: &[Value]) -> 
     let sch = reg.s();
     let out: Vec<Value> = list
         .into_iter()
-        .filter(|d| if sch.is_midi_side(kind_of(d)) || sch.is_instrument(kind_of(d)) { midi } else { true })
+        .filter(|d| {
+            if sch.is_midi_side(kind_of(d)) || sch.is_instrument(kind_of(d)) {
+                midi
+            } else {
+                true
+            }
+        })
         .collect();
-    let inst = out.iter().position(|d| sch.is_instrument(kind_of(d)) && kind_of(d) != "drumSampler");
-    let mut ordered: Vec<Value> = out.iter().filter(|d| sch.is_midi_side(kind_of(d))).cloned().collect();
+    let inst = out
+        .iter()
+        .position(|d| sch.is_instrument(kind_of(d)) && kind_of(d) != "drumSampler");
+    let mut ordered: Vec<Value> = out
+        .iter()
+        .filter(|d| sch.is_midi_side(kind_of(d)))
+        .cloned()
+        .collect();
     if let Some(i) = inst {
         ordered.push(out[i].clone());
     }
-    ordered.extend(out.iter().filter(|d| !sch.is_midi_side(kind_of(d)) && !sch.is_instrument(kind_of(d))).cloned());
+    ordered.extend(
+        out.iter()
+            .filter(|d| !sch.is_midi_side(kind_of(d)) && !sch.is_instrument(kind_of(d)))
+            .cloned(),
+    );
     let mut slots: Vec<f64> = Vec::new();
     for p in plugins {
         let sl = p.get("slot").and_then(Value::as_f64).unwrap_or(-1.0);
@@ -776,7 +899,10 @@ pub fn chain_fix(reg: &Reg, list: Vec<Value>, midi: bool, plugins: &[Value]) -> 
                         .into_iter()
                         .map(|c| {
                             let mut c2 = obj(c);
-                            c2.insert("devices", Value::Arr(nest(sch, arr(c.get("devices")).to_vec(), slots, seen)));
+                            c2.insert(
+                                "devices",
+                                Value::Arr(nest(sch, arr(c.get("devices")).to_vec(), slots, seen)),
+                            );
                             Value::Obj(c2)
                         })
                         .collect();
@@ -792,7 +918,10 @@ pub fn chain_fix(reg: &Reg, list: Vec<Value>, midi: bool, plugins: &[Value]) -> 
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     for sl in sorted {
         if !seen.contains(&sl) {
-            let id = fresh_id(&all_ids(&out), &format!("plug{}", crate::json::num_to_string(sl)));
+            let id = fresh_id(
+                &all_ids(&out),
+                &format!("plug{}", crate::json::num_to_string(sl)),
+            );
             let mut o = Obj::new();
             o.insert("id", id);
             o.insert("kind", "plugin");
@@ -846,7 +975,12 @@ pub fn chain_fix(reg: &Reg, list: Vec<Value>, midi: bool, plugins: &[Value]) -> 
 /// lite.js uidsFix for one owner: `seen` holds the uids kept song-wide (and those filled before
 /// this owner); a device whose uid is missing or not its own gets `${prefix}${id}` (~2, ~3...).
 /// `keep`: per flat device (flatDevices order), whether it keeps its uid.
-pub fn fill_uids(devices: &[Value], prefix: &str, keep: &[bool], seen: &mut HashSet<String>) -> Vec<Value> {
+pub fn fill_uids(
+    devices: &[Value],
+    prefix: &str,
+    keep: &[bool],
+    seen: &mut HashSet<String>,
+) -> Vec<Value> {
     if keep.iter().all(|k| *k) {
         return devices.to_vec();
     }
@@ -883,7 +1017,11 @@ pub fn keeps(devices: &[Value], seen: &mut HashSet<String>) -> Vec<bool> {
             if !is_uid(d.get("uid")) {
                 return false;
             }
-            let u = d.get("uid").and_then(Value::as_str).unwrap_or("").to_string();
+            let u = d
+                .get("uid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             seen.insert(u)
         })
         .collect()
