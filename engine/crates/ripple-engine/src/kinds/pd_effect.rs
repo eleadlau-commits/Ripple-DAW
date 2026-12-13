@@ -27,8 +27,8 @@ pub const CODE: u16 = 95;
 /// On, the patch's number (four numbers of 16 bits), then each parameter's position 0..1.
 pub const FLOATS: usize = 1 + 4 + MAX_PARAMS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "pdEffect", FLOATS, Role::Audio, |_| {
-    Box::<PdEffectUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "pdEffect", FLOATS, Role::Audio, |m| {
+    Box::new(PdEffectUnit::at_rate(m.sample_rate))
 })
 .memory(Memory {
     key: |v| patch_at(v, 1),
@@ -133,10 +133,32 @@ impl Held {
     }
 }
 
-#[derive(Default)]
 pub struct PdEffectUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     held: Held,
     stream: Stream,
+}
+
+impl PdEffectUnit {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
+}
+
+impl Default for PdEffectUnit {
+    fn default() -> Self {
+        Self {
+            fs: crate::SAMPLE_RATE as f32,
+            held: Default::default(),
+            stream: Default::default(),
+        }
+    }
 }
 
 impl Unit for PdEffectUnit {
@@ -151,7 +173,7 @@ impl Unit for PdEffectUnit {
         Stream::LATENCY
     }
     fn tail(&self, _frames_per_beat: f64) -> u64 {
-        TAIL_SECONDS * crate::SAMPLE_RATE as u64
+        TAIL_SECONDS * self.fs as u64
     }
     fn give(&mut self, m: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
         self.held.give(m)

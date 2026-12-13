@@ -14,7 +14,7 @@ use crate::chain::{clean, KindInfo, Role, Unit};
 use crate::effects::synced_phase;
 use crate::instrument::InstrumentInfo;
 use crate::midifx::FxClock;
-use crate::modulators::{shape_at, smoothing, ShaperSettings, SHAPER_N};
+use crate::modulators::{shape_at, smoothing_at, ShaperSettings, SHAPER_N};
 use crate::{EventKind, NoteEvent};
 
 /// Its code: saved by the page in songs (`core/devices/midi-shaper.js` has the same). Never
@@ -22,15 +22,14 @@ use crate::{EventKind, NoteEvent};
 pub const CODE: u16 = 38;
 pub const FLOATS: usize = MIDI_SHAPER_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "midiShaper", FLOATS, Role::Midi, |_| {
-    Box::<MidiShaperUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "midiShaper", FLOATS, Role::Midi, |m| {
+    Box::new(MidiShaperUnit::at_rate(m.sample_rate))
 })
 .modulator()];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
 /// The Shaper's numbers, then the trigger and the CC number.
 pub const MIDI_SHAPER_FLOATS: usize = SHAPER_N + 2;
-const FS: f64 = crate::SAMPLE_RATE as f64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Trigger {
@@ -91,10 +90,15 @@ impl MidiShaperSettings {
 /// How far along a cycle one frame moves it: `hz` free, or one cycle in `beats` quarters of
 /// `beat` frames when synced.
 pub fn cycle_step(sync: bool, hz: f32, beats: f32, beat: f64) -> f64 {
+    cycle_step_at(sync, hz, beats, beat, crate::SAMPLE_RATE as f64)
+}
+
+/// [`cycle_step`] at sample rate `fs`.
+pub fn cycle_step_at(sync: bool, hz: f32, beats: f32, beat: f64, fs: f64) -> f64 {
     if sync {
         1.0 / (beats.max(1.0 / 64.0) as f64 * beat.max(1.0))
     } else {
-        hz.max(0.0) as f64 / FS
+        hz.max(0.0) as f64 / fs
     }
 }
 
@@ -107,6 +111,8 @@ pub fn shaper_value(s: &ShaperSettings, phase: f64) -> f32 {
 
 #[derive(Debug, Clone)]
 pub struct MidiShaperUnit {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: MidiShaperSettings,
     /// Where in its cycle it is (a one-shot past 1 has finished).
     phase: f64,
@@ -118,6 +124,7 @@ pub struct MidiShaperUnit {
 impl Default for MidiShaperUnit {
     fn default() -> Self {
         Self {
+            fs: crate::SAMPLE_RATE as f32,
             s: MidiShaperSettings::default(),
             phase: 0.0,
             value: 0.5,
@@ -127,11 +134,19 @@ impl Default for MidiShaperUnit {
 }
 
 impl MidiShaperUnit {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     /// Moves on by one block of `clock.frames`, restarting at the notes in `events`.
     fn step(&mut self, events: &[NoteEvent], clock: &FxClock) {
         let s = self.s;
         let n = clock.frames;
-        let step = cycle_step(s.shape.sync, s.shape.hz, s.shape.beats, clock.beat);
+        let step = cycle_step_at(s.shape.sync, s.shape.hz, s.shape.beats, clock.beat, self.fs as f64);
         let last_on = events
             .iter()
             .filter(|e| e.on && e.kind == EventKind::Note)
@@ -159,7 +174,7 @@ impl MidiShaperUnit {
             self.phase.min(1.0)
         };
         let target = shaper_value(&s.shape, p);
-        self.value += (target - self.value) * smoothing(500.0 * s.shape.smooth, n);
+        self.value += (target - self.value) * smoothing_at(500.0 * s.shape.smooth, n, self.fs);
     }
 }
 

@@ -13,7 +13,8 @@
 
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::effects::Clock;
-use crate::fx2::{flush, one_pole, read_ring};
+use crate::fx2::{flush, read_ring};
+use ripple_dsp::smooth::one_pole_at;
 use crate::instrument::InstrumentInfo;
 
 /// Its code: saved by the page in songs (`core/devices/gated-delay.js` has the same). Never
@@ -21,8 +22,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 74;
 pub const FLOATS: usize = GATED_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "gatedDelay", FLOATS, Role::Audio, |_| {
-    Box::new(GatedDelayUnit(GatedDelay::new()))
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "gatedDelay", FLOATS, Role::Audio, |m| {
+    Box::new(GatedDelayUnit(GatedDelay::at_rate(m.sample_rate)))
 })
 .bench("Gated Delay (3/16, 16 steps, feedback)", || {
     GatedSettings {
@@ -47,18 +48,18 @@ impl Unit for GatedDelayUnit {
         if !self.0.s.on {
             return 0;
         }
-        let d = self.0.s.delay_frames(frames_per_beat) as f64;
+        let fs = self.0.fs;
+        let d = self.0.s.delay_frames(frames_per_beat, fs) as f64;
         let fb = self.0.s.feedback.clamp(0.0, 0.95) as f64;
         // Until the echoes are 60 dB down.
         let repeats = if fb > 0.001 { (-3.0 / fb.log10()).ceil() } else { 1.0 };
-        (d * (repeats + 1.0)).min(48_000.0 * 30.0) as u64
+        (d * (repeats + 1.0)).min(fs as f64 * 30.0) as u64
     }
 }
 
 // ---- Settings ----
 
 pub const GATED_FLOATS: usize = 10;
-const FS: f32 = crate::SAMPLE_RATE as f32;
 const RING: usize = 131_072;
 /// The longest delay, frames (2.5 s).
 const MOST: f32 = 120_000.0;
@@ -133,14 +134,14 @@ impl GatedSettings {
         }
     }
 
-    /// The delay, frames, at a beat of `frames_per_beat`.
-    pub fn delay_frames(&self, frames_per_beat: f64) -> f32 {
+    /// The delay, frames, at a beat of `frames_per_beat` and sample rate `fs`.
+    pub fn delay_frames(&self, frames_per_beat: f64, fs: f32) -> f32 {
         let d = if self.sync {
             self.beats * frames_per_beat as f32
         } else {
-            self.ms * 0.001 * FS
+            self.ms * 0.001 * fs
         };
-        d.clamp(1.0, MOST)
+        d.clamp(1.0, MOST * fs / crate::SAMPLE_RATE as f32)
     }
 }
 
@@ -155,6 +156,8 @@ pub fn step_open(pattern: u32, steps: u32, rate: f32, quarters: f64) -> bool {
 // ---- The DSP ----
 
 pub struct GatedDelay {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: GatedSettings,
     ring: [Box<[f32]>; 2],
     write: usize,
@@ -166,11 +169,18 @@ pub struct GatedDelay {
 }
 
 impl GatedDelay {
-    /// Makes its rings (allocates: control side).
+    /// Makes its rings at the standard rate (allocates: control side).
     pub fn new() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+
+    /// Makes its rings for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let ring = ripple_dsp::interp::ring_for(RING, fs);
         Self {
+            fs,
             s: GatedSettings::default(),
-            ring: [vec![0.0; RING].into_boxed_slice(), vec![0.0; RING].into_boxed_slice()],
+            ring: [vec![0.0; ring].into_boxed_slice(), vec![0.0; ring].into_boxed_slice()],
             write: 0,
             gate: 0.0,
             lp: [0.0; 2],
@@ -198,11 +208,11 @@ impl GatedDelay {
         let n = left.len().min(right.len());
         let fpb = clock.frames_per_beat.max(1.0);
         let start = if clock.playing { clock.quarters } else { self.free };
-        let to = s.delay_frames(fpb);
+        let to = s.delay_frames(fpb, self.fs);
         let from = if self.delay > 0.0 { self.delay } else { to };
-        let fade = one_pole(1000.0 / (std::f32::consts::TAU * s.fade_ms));
-        let tone = one_pole(9000.0);
-        let mask = RING - 1;
+        let fade = one_pole_at(1000.0 / (std::f32::consts::TAU * s.fade_ms), self.fs);
+        let tone = one_pole_at(9000.0, self.fs);
+        let mask = self.ring[0].len() - 1;
         for i in 0..n {
             let q = start + i as f64 / fpb;
             let open = step_open(s.pattern, s.steps, s.rate, q);

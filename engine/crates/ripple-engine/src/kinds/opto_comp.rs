@@ -27,7 +27,8 @@
 //! Nothing is allocated.
 
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
-use crate::fx::{coef_ms, db_to_gain, fast_db, fast_gain, gain_reduction, Coefs};
+use crate::fx::{db_to_gain, fast_db, fast_gain, gain_reduction, Coefs};
+use ripple_dsp::smooth::coef_ms_at;
 use crate::instrument::InstrumentInfo;
 
 /// Its code: saved by the page in songs (`core/devices/opto-comp.js` has the same). Never
@@ -35,8 +36,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 125;
 pub const FLOATS: usize = OPTO_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "optoComp", FLOATS, Role::Audio, |_| {
-    Box::<OptoUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "optoComp", FLOATS, Role::Audio, |m| {
+    Box::new(OptoUnit(OptoComp::at_rate(m.sample_rate)))
 })
 .bench("Opto Compressor (peak reduction 70, emphasis)", || {
     OptoSettings {
@@ -163,9 +164,6 @@ pub fn opto_tube(x: f32) -> f32 {
     x + TUBE_EVEN * c * c
 }
 
-/// The DC blocker's pole after the tube stage (about 5 Hz).
-const DC_POLE: f32 = 0.999_35;
-
 // ---- The DSP ----
 
 /// The cell's attack, ms.
@@ -173,6 +171,8 @@ const ATTACK_MS: f32 = 10.0;
 
 #[derive(Debug, Clone)]
 pub struct OptoComp {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: OptoSettings,
     threshold: f32,
     gain: f32,
@@ -195,6 +195,7 @@ pub struct OptoComp {
 impl Default for OptoComp {
     fn default() -> Self {
         Self {
+            fs: crate::SAMPLE_RATE as f32,
             s: Default::default(),
             threshold: Default::default(),
             gain: Default::default(),
@@ -214,21 +215,32 @@ impl Default for OptoComp {
 }
 
 impl OptoComp {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     pub fn set(&mut self, s: &OptoSettings) {
         self.s = *s;
         self.threshold = opto_threshold(s.reduction);
         self.gain = db_to_gain(s.gain_db);
-        self.att = coef_ms(ATTACK_MS);
-        self.fast = coef_ms(opto_release_ms(6.0, 0.0));
-        self.up = coef_ms(1000.0);
-        self.down = coef_ms(5000.0);
-        self.emph = Coefs::high_shelf(2500.0, 12.0 * s.emphasis);
+        let fs = self.fs;
+        self.att = coef_ms_at(ATTACK_MS, fs);
+        self.fast = coef_ms_at(opto_release_ms(6.0, 0.0), fs);
+        self.up = coef_ms_at(1000.0, fs);
+        self.down = coef_ms_at(5000.0, fs);
+        self.emph = Coefs::high_shelf_at(2500.0, 12.0 * s.emphasis, fs as f64);
         if self.last == 0.0 {
             self.last = 1.0;
         }
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        // The DC blocker after the drive (about 5 Hz).
+        let dc_pole = ripple_dsp::smooth::dc_pole(self.fs);
         if !self.s.on {
             (self.env, self.charge, self.last, self.reduction) = (0.0, 0.0, 1.0, 0.0);
             self.dc = [[0.0; 2]; 2];
@@ -246,7 +258,7 @@ impl OptoComp {
         let (up, down) = (self.up, self.down);
         // The release's two stages (the slow one as the memory stands at the block's start).
         let fast = self.fast;
-        let slow = coef_ms(opto_release_ms(0.0, self.charge));
+        let slow = coef_ms_at(opto_release_ms(0.0, self.charge), self.fs);
         let mut deepest = 0.0f32;
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             // The detector: the mid of the output so far, with its emphasis.
@@ -276,7 +288,7 @@ impl OptoComp {
             for (c, v) in [&mut *l, &mut *r].into_iter().enumerate() {
                 let [x1, y1] = &mut self.dc[c];
                 let y = opto_tube(*v * g * gain);
-                let wet = y - *x1 + DC_POLE * *y1;
+                let wet = y - *x1 + dc_pole * *y1;
                 *x1 = y;
                 *y1 = if wet.abs() < 1e-20 { 0.0 } else { wet };
                 *v += mix * (wet - *v);

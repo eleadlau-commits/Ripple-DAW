@@ -158,18 +158,23 @@ pub(crate) struct Rates {
     pub(crate) sustain: f32,
 }
 
-fn pole(ms: f32) -> f32 {
+fn pole(ms: f32, fs: f32) -> f32 {
     // Reaches about -60 dB in `ms`.
-    let frames = (ms.max(0.1) * 0.001 * FS).max(1.0);
+    let frames = (ms.max(0.1) * 0.001 * fs).max(1.0);
     (-6.9 / frames).exp()
 }
 
 impl Rates {
     pub(crate) fn of(a: &Adsr) -> Rates {
+        Self::at(a, FS)
+    }
+
+    /// The steps of `a` at sample rate `fs`.
+    pub(crate) fn at(a: &Adsr, fs: f32) -> Rates {
         Rates {
-            attack: 1.0 / (a.attack_ms.max(0.1) * 0.001 * FS),
-            decay: pole(a.decay_ms),
-            release: pole(a.release_ms),
+            attack: 1.0 / (a.attack_ms.max(0.1) * 0.001 * fs),
+            decay: pole(a.decay_ms, fs),
+            release: pole(a.release_ms, fs),
             sustain: a.sustain.clamp(0.0, 1.0),
         }
     }
@@ -259,9 +264,14 @@ impl Controls {
     /// The pitch ratio for the next `n` frames (at most [`SWAY`] while the vibrato sways),
     /// moving the vibrato on.
     pub fn ratio(&mut self, n: usize) -> f32 {
+        self.ratio_at(n, FS)
+    }
+
+    /// [`Controls::ratio`] at sample rate `fs`.
+    pub fn ratio_at(&mut self, n: usize, fs: f32) -> f32 {
         let semis = crate::dsp::bend_semitones(self.bend, self.modulation, self.phase);
         if self.modulation > 0.0 {
-            self.phase += n as f32 * crate::dsp::VIBRATO_HZ / FS;
+            self.phase += n as f32 * crate::dsp::VIBRATO_HZ / fs;
             self.phase -= self.phase.floor();
         }
         crate::dsp::semitone_ratio(semis)

@@ -18,7 +18,8 @@
 //! Nothing is allocated.
 
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
-use crate::fx::{coef_ms, db_to_gain, fast_db, fast_gain, gain_reduction, Coefs};
+use crate::fx::{db_to_gain, fast_db, fast_gain, gain_reduction, Coefs};
+use ripple_dsp::smooth::coef_ms_at;
 use crate::instrument::InstrumentInfo;
 
 /// Its code: saved by the page in songs (`core/devices/bus-comp.js` has the same). Never
@@ -26,8 +27,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 126;
 pub const FLOATS: usize = BUS_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "busComp", FLOATS, Role::Audio, |_| {
-    Box::<BusUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "busComp", FLOATS, Role::Audio, |m| {
+    Box::new(BusUnit(BusComp::at_rate(m.sample_rate)))
 })
 .bench("Bus Compressor (4:1, auto release, detector high pass)", || {
     BusSettings {
@@ -153,6 +154,8 @@ pub fn auto_release(paths: &mut [f32; 2], target: f32, att: f32, coefs: &[f32; 3
 
 #[derive(Debug, Clone)]
 pub struct BusComp {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: BusSettings,
     makeup: f32,
     att: f32,
@@ -169,6 +172,7 @@ pub struct BusComp {
 impl Default for BusComp {
     fn default() -> Self {
         Self {
+            fs: crate::SAMPLE_RATE as f32,
             s: Default::default(),
             makeup: Default::default(),
             att: Default::default(),
@@ -184,14 +188,27 @@ impl Default for BusComp {
 }
 
 impl BusComp {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     pub fn set(&mut self, s: &BusSettings) {
         self.s = *s;
         self.makeup = db_to_gain(s.makeup_db);
-        self.att = coef_ms(ATTACKS_MS[s.attack]);
-        self.rel = coef_ms(RELEASES_MS[s.release.min(RELEASES_MS.len() - 1)]);
-        self.auto = [coef_ms(150.0), coef_ms(400.0), coef_ms(2000.0)];
+        let fs = self.fs;
+        self.att = coef_ms_at(ATTACKS_MS[s.attack], fs);
+        self.rel = coef_ms_at(RELEASES_MS[s.release.min(RELEASES_MS.len() - 1)], fs);
+        self.auto = [
+            coef_ms_at(150.0, fs),
+            coef_ms_at(400.0, fs),
+            coef_ms_at(2000.0, fs),
+        ];
         self.hp = if s.sc_hpf > 20.5 {
-            Coefs::high_pass(s.sc_hpf)
+            Coefs::high_pass_at(s.sc_hpf, fs as f64)
         } else {
             Coefs::IDENTITY
         };
@@ -235,6 +252,9 @@ impl BusComp {
         self.reduction = deepest;
     }
 }
+
+#[cfg(test)]
+use crate::fx::coef_ms;
 
 #[cfg(test)]
 mod tests {

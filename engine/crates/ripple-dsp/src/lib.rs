@@ -9,6 +9,7 @@
 pub mod biquad;
 pub mod convolution;
 pub mod gain;
+pub mod interp;
 pub mod lfo;
 pub mod mix;
 pub mod oversample;

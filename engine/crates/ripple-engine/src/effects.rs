@@ -934,7 +934,12 @@ pub fn band_gain_db(x_db: f32, above: f32, ratio: f32, below: f32, below_ratio: 
 /// A second-order allpass with a Butterworth pair of poles at `freq`: what a Linkwitz-Riley
 /// crossover's two halves add up to, so the low band can be put in phase with the other two.
 pub fn all_pass(freq: f32) -> Coefs {
-    let w = 2.0 * std::f64::consts::PI * freq as f64 / SAMPLE_RATE as f64;
+    all_pass_at(freq, SAMPLE_RATE as f64)
+}
+
+/// [`all_pass`] at sample rate `fs`.
+pub fn all_pass_at(freq: f32, fs: f64) -> Coefs {
+    let w = 2.0 * std::f64::consts::PI * freq as f64 / fs;
     let (c, s) = (w.cos(), w.sin());
     let alpha = s / std::f64::consts::SQRT_2;
     let a0 = 1.0 + alpha;
@@ -1002,13 +1007,18 @@ fn lerp_coefs(a: &Coefs, b: &Coefs, t: f32) -> Coefs {
 impl Crossover {
     /// New crossovers, glided to across the next block (or at once, with `snap`).
     pub fn set(&mut self, low: f32, high: f32, snap: bool) {
+        self.set_at(low, high, snap, SAMPLE_RATE as f64);
+    }
+
+    /// [`Crossover::set`] at sample rate `fs`.
+    pub fn set_at(&mut self, low: f32, high: f32, snap: bool, fs: f64) {
         let (low, high) = crossovers(low, high);
         self.to = [
-            Coefs::low_pass(low),
-            Coefs::high_pass(low),
-            Coefs::low_pass(high),
-            Coefs::high_pass(high),
-            all_pass(high),
+            Coefs::low_pass_at(low, fs),
+            Coefs::high_pass_at(low, fs),
+            Coefs::low_pass_at(high, fs),
+            Coefs::high_pass_at(high, fs),
+            all_pass_at(high, fs),
         ];
         if snap {
             self.c = self.to;

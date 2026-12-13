@@ -16,7 +16,8 @@
 //! Its rings are made with the device; nothing is allocated after.
 
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
-use crate::fx2::{flush, one_pole, read_ring, Noise};
+use crate::fx2::{flush, read_ring, Noise};
+use ripple_dsp::smooth::one_pole_at;
 use crate::instrument::InstrumentInfo;
 
 /// Its code: saved by the page in songs (`core/devices/pitch-loop.js` has the same). Never
@@ -24,8 +25,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 76;
 pub const FLOATS: usize = PITCH_LOOP_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "pitchLoop89", FLOATS, Role::Audio, |_| {
-    Box::new(PitchLoopUnit(PitchLoop::new()))
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "pitchLoop89", FLOATS, Role::Audio, |m| {
+    Box::new(PitchLoopUnit(PitchLoop::at_rate(m.sample_rate)))
 })
 .bench("PitchLoop89 (+7 / -5, feedback, lo-fi)", || {
     PitchLoopSettings {
@@ -54,23 +55,25 @@ impl Unit for PitchLoopUnit {
         if !s.on {
             return 0;
         }
+        let fs = self.0.fs;
         if s.freeze {
             // Loops for as long as it is frozen.
-            return 48_000 * 60;
+            return fs as u64 * 60;
         }
-        let d = s.delay_frames(0, frames_per_beat).max(s.delay_frames(1, frames_per_beat)) as f64;
+        let d = s
+            .delay_frames(0, frames_per_beat, fs)
+            .max(s.delay_frames(1, frames_per_beat, fs)) as f64;
         let fb = (s.feedback[0].max(s.feedback[1]) + s.cross).min(0.98) as f64;
         let repeats = if fb > 0.001 { (-3.0 / fb.log10()).ceil() } else { 1.0 };
-        (d * (repeats + 1.0)).min(48_000.0 * 60.0) as u64
+        (d * (repeats + 1.0)).min(fs as f64 * 60.0) as u64
     }
 }
 
 // ---- Settings ----
 
 pub const PITCH_LOOP_FLOATS: usize = 16;
-const FS: f32 = crate::SAMPLE_RATE as f32;
 const RING: usize = 131_072;
-/// The longest delay, frames (2 s).
+/// The longest delay, frames at the standard rate (2 s).
 const MOST: f32 = 96_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -159,14 +162,15 @@ impl PitchLoopSettings {
         }
     }
 
-    /// Voice `v`'s delay, frames.
-    pub fn delay_frames(&self, v: usize, frames_per_beat: f64) -> f32 {
+    /// Voice `v`'s delay, frames at sample rate `fs`.
+    pub fn delay_frames(&self, v: usize, frames_per_beat: f64, fs: f32) -> f32 {
         let d = if self.sync {
             self.beats[v] * frames_per_beat as f32
         } else {
-            self.ms[v] * 0.001 * FS
+            self.ms[v] * 0.001 * fs
         };
-        d.clamp(48.0, MOST)
+        let scale = fs / crate::SAMPLE_RATE as f32;
+        d.clamp(48.0 * scale, MOST * scale)
     }
 }
 
@@ -217,6 +221,8 @@ impl Sweep {
 // ---- The DSP ----
 
 pub struct PitchLoop {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: PitchLoopSettings,
     ring: [Box<[f32]>; 2],
     write: usize,
@@ -233,11 +239,18 @@ pub struct PitchLoop {
 }
 
 impl PitchLoop {
-    /// Makes its rings (allocates: control side).
+    /// Makes its rings at the standard rate (allocates: control side).
     pub fn new() -> Self {
+        Self::at_rate(crate::SAMPLE_RATE as f32)
+    }
+
+    /// Makes its rings for sample rate `fs` (allocates: control side).
+    pub fn at_rate(fs: f32) -> Self {
+        let ring = ripple_dsp::interp::ring_for(RING, fs);
         Self {
+            fs,
             s: PitchLoopSettings::default(),
-            ring: [vec![0.0; RING].into_boxed_slice(), vec![0.0; RING].into_boxed_slice()],
+            ring: [vec![0.0; ring].into_boxed_slice(), vec![0.0; ring].into_boxed_slice()],
             write: 0,
             sweep: [Sweep::default(), Sweep { phase: 0.25 }],
             delay: [0.0; 2],
@@ -267,18 +280,22 @@ impl PitchLoop {
         }
         let s = self.s;
         let n = left.len().min(right.len());
-        let w = s.window_ms * 0.001 * FS;
+        let fs = self.fs;
+        let w = s.window_ms * 0.001 * fs;
         let r = [ratio(s.pitch[0]), ratio(s.pitch[1])];
-        let to = [s.delay_frames(0, frames_per_beat), s.delay_frames(1, frames_per_beat)];
+        let to = [
+            s.delay_frames(0, frames_per_beat, fs),
+            s.delay_frames(1, frames_per_beat, fs),
+        ];
         let from: [f32; 2] = std::array::from_fn(|v| if self.delay[v] > 0.0 { self.delay[v] } else { to[v] });
         // Lo-fi: the loop's rate (48 kHz down to 6 kHz), bits (24 down to 6) and a low pass.
-        let hold = 1.0 + 7.0 * s.lofi;
+        let hold = (1.0 + 7.0 * s.lofi) * (fs / crate::SAMPLE_RATE as f32);
         let bits = (2.0f32).powf(24.0 - 18.0 * s.lofi);
-        let tone = one_pole(18_000.0 * (1.0 - 0.8 * s.lofi));
-        let smooth = one_pole(4.0);
+        let tone = one_pole_at(18_000.0 * (1.0 - 0.8 * s.lofi), fs);
+        let smooth = one_pole_at(4.0, fs);
         let fb = if s.freeze { [1.0, 1.0] } else { s.feedback };
         let cross = if s.freeze { 0.0 } else { s.cross };
-        let mask = RING - 1;
+        let mask = self.ring[0].len() - 1;
         for i in 0..n {
             let t = (i + 1) as f32 / n as f32;
             self.wobble += smooth * (self.noise.sample() - self.wobble);
@@ -322,6 +339,9 @@ impl Default for PitchLoop {
         Self::new()
     }
 }
+
+#[cfg(test)]
+const FS: f32 = crate::SAMPLE_RATE as f32;
 
 #[cfg(test)]
 mod tests {

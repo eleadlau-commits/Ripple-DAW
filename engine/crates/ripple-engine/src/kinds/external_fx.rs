@@ -251,6 +251,8 @@ impl Line {
 }
 
 pub struct ExternalFx {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: ExternalFxSettings,
     line: Line,
     /// The send and the return for a block.
@@ -269,6 +271,7 @@ impl ExternalFx {
         let n = m.max_block.max(1);
         let buf = || vec![0.0f32; n].into_boxed_slice();
         Self {
+            fs: m.sample_rate,
             s: ExternalFxSettings::default(),
             line: Line::new(),
             send: [buf(), buf()],
@@ -418,7 +421,7 @@ impl Unit for ExternalFx {
     fn tail(&self, _frames_per_beat: f64) -> u64 {
         // The hardware may ring (a spring, a tape echo): heard back for 5 s after the sound.
         if self.s.on {
-            self.s.latency as u64 + 5 * crate::SAMPLE_RATE as u64
+            self.s.latency as u64 + 5 * self.fs as u64
         } else {
             0
         }

@@ -26,8 +26,8 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 123;
 pub const FLOATS: usize = PROGRAM_EQ_FLOATS;
 
-pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "programEq", FLOATS, Role::Audio, |_| {
-    Box::<ProgramEqUnit>::default()
+pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "programEq", FLOATS, Role::Audio, |m| {
+    Box::new(ProgramEqUnit(ProgramEq::at_rate(m.sample_rate)))
 })
 .bench("Program EQ (low boost and cut, high bell, warmth)", || {
     ProgramEqSettings {
@@ -142,10 +142,14 @@ impl ProgramEqSettings {
 
 /// A gentle shelf (slope `s` < 1: broader than the cookbook's slope-1 shelf), low or high.
 pub fn gentle_shelf(low: bool, freq: f32, db: f32, slope: f64) -> Coefs {
+    gentle_shelf_at(low, freq, db, slope, crate::SAMPLE_RATE as f64)
+}
+
+/// [`gentle_shelf`] at sample rate `fs`.
+pub fn gentle_shelf_at(low: bool, freq: f32, db: f32, slope: f64, fs: f64) -> Coefs {
     if db == 0.0 {
         return Coefs::IDENTITY;
     }
-    let fs = crate::SAMPLE_RATE as f64;
     let a = 10f64.powf(db as f64 / 40.0);
     let w = std::f64::consts::TAU * (freq as f64).clamp(10.0, fs * 0.45) / fs;
     let (c, sn) = (w.cos(), w.sin());
@@ -174,13 +178,18 @@ pub fn gentle_shelf(low: bool, freq: f32, db: f32, slope: f64) -> Coefs {
 /// The sections for `s`: the low boost, the low cut (a little higher and steeper, so the two
 /// together leave a dip above the boost), the high bell, the high cut.
 pub fn sections(s: &ProgramEqSettings) -> [Coefs; 4] {
+    sections_at(s, crate::SAMPLE_RATE as f64)
+}
+
+/// [`sections`] at sample rate `fs`.
+pub fn sections_at(s: &ProgramEqSettings, fs: f64) -> [Coefs; 4] {
     let lf = LOW_FREQS[s.low_freq];
     let hf = HIGH_FREQS[s.high_freq];
     [
-        gentle_shelf(true, lf * 1.2, 1.5 * s.low_boost, 0.5),
-        gentle_shelf(true, lf * 3.0, -s.low_cut, 0.8),
-        Coefs::peak(hf, 1.6 * s.high_boost, 2.4 - 2.0 * s.high_width),
-        gentle_shelf(false, CUT_FREQS[s.cut_freq], -1.6 * s.high_cut, 0.6),
+        gentle_shelf_at(true, lf * 1.2, 1.5 * s.low_boost, 0.5, fs),
+        gentle_shelf_at(true, lf * 3.0, -s.low_cut, 0.8, fs),
+        Coefs::peak_at(hf, 1.6 * s.high_boost, 2.4 - 2.0 * s.high_width, fs),
+        gentle_shelf_at(false, CUT_FREQS[s.cut_freq], -1.6 * s.high_cut, 0.6, fs),
     ]
 }
 
@@ -204,11 +213,10 @@ pub fn warm(x: f32, drive: f32, bias: f32, bias_tanh: f32) -> f32 {
 
 // ---- The DSP ----
 
-/// The DC blocker's pole (about 5 Hz).
-const DC_POLE: f32 = 0.999_35;
-
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ProgramEq {
+    /// The sample rate, Hz (from the device's context).
+    fs: f32,
     s: ProgramEqSettings,
     filters: [Biquad; 4],
     gain: f32,
@@ -218,9 +226,32 @@ pub struct ProgramEq {
     dc: [[f32; 2]; 2],
 }
 
+impl Default for ProgramEq {
+    fn default() -> Self {
+        Self {
+            fs: crate::SAMPLE_RATE as f32,
+            s: Default::default(),
+            filters: Default::default(),
+            gain: Default::default(),
+            target: Default::default(),
+            bias: Default::default(),
+            bias_tanh: Default::default(),
+            dc: Default::default(),
+        }
+    }
+}
+
 impl ProgramEq {
+    /// One running at sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
+        Self {
+            fs,
+            ..Self::default()
+        }
+    }
+
     pub fn set(&mut self, s: &ProgramEqSettings) {
-        for (f, c) in self.filters.iter_mut().zip(sections(s)) {
+        for (f, c) in self.filters.iter_mut().zip(sections_at(s, self.fs as f64)) {
             f.set(c);
         }
         self.target = db_to_gain(s.output_db);
@@ -233,6 +264,8 @@ impl ProgramEq {
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        // The DC blocker after the drive (about 5 Hz).
+        let dc_pole = ripple_dsp::smooth::dc_pole(self.fs);
         if !self.s.on {
             self.gain = self.target;
             return;
@@ -251,7 +284,7 @@ impl ProgramEq {
                 };
                 let mut y = warm(*v, drive, b, tb);
                 if drive > 0.0 {
-                    let out = y - *x1 + DC_POLE * *y1;
+                    let out = y - *x1 + dc_pole * *y1;
                     *x1 = y;
                     *y1 = if out.abs() < 1e-20 { 0.0 } else { out };
                     y = out;
