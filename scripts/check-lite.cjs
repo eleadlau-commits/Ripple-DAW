@@ -5031,6 +5031,8 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       const mainPlayed = await page.evaluate(() => { const p = !!ripple.ui.playing; if (p) ripple.commands.run('play'); return p; });
       const tries = {
         insert: await timed((r) => { r.ui.lane = 3; r.ui.lanes = new Set([3]); return r.commands.get('insert-track').run(); }),
+        // M30 songinst: Insert MIDI track, the track and its synth one Rust command.
+        insertMidi: await timed((r) => { r.ui.lane = 3; r.ui.lanes = new Set([3]); return r.commands.get('insert-midi-track').run(); }),
         move: await timed((r) => r.tracks.moveTo([2], 20)),
         // (Ctrl+G and Audio To as the page makes them: Rust's groupTracks and setTrack, M29.)
         group10: await timed((r) => { r.ui.lanes = new Set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]); return r.song.command('Group', { cmd: 'groupTracks', lanes: [...r.ui.lanes] }); }),
@@ -5063,6 +5065,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
 
     // M29 songtime: tempo, sections, the loop, Session View and automation as Rust commands.
     await require('./check-lite-songtime.cjs')(browser, url, errors);
+
+    // M30 songinst: a track's own instrument, pads, presets and modulator maps as Rust commands.
+    await require('./check-lite-songinst.cjs')(browser, url, errors);
 
     // The first run (M24): the flow, a template that plays, the tour skipped for good, empty
     // states and the "+" menu's desktop-only devices, on a fresh profile of its own.

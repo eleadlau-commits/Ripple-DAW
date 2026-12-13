@@ -11,6 +11,7 @@
 import * as L from '../../../core/lite.js';
 import { noteName } from '../../../core/lite.js';
 import { xOfFreq as xOf } from './eqcurve.js';
+import { songLib } from '../../../core/song-lib.js';
 
 const hz = (f) => (Math.abs(f) >= 1000 ? `${(f / 1000).toFixed(Math.abs(f) >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -44,18 +45,22 @@ export function pedalCurve(kind, gain, x) {
   return Math.tanh(u);
 }
 
-// A modulator's Map list (see the top): `kit` needs h and param. Also in devices.js's cardKit, for
-// a device module that is a modulator (core/devices/midi-shaper.js).
-export function mapLister({ h, param }) {
-  return function mapList(x, commit, t, title) {
+// A modulator's Map list (see the top): `kit` needs h, param and song. Also in devices.js's
+// cardKit, for a device module that is a modulator (core/devices/midi-shaper.js). What it can
+// move and each edit are the song's (ripple-song devices/inst.rs: the modTargets question,
+// addModMap, setModMap, removeModMap); this draws them.
+export function mapLister({ h, param, song }) {
+  return function mapList(x, _commit, t, title) {
     const wrap = h('div', 'params mod-maps');
     wrap.append(h('small', 'dev-group', 'Map'));
-    const targets = [];
-    for (const d of L.flatDevices(t?.devices || [])) {
-      if (d.id === x.id || L.isRackKind(d.kind) || d.kind === 'plugin') continue;
-      for (const p of L.kindParams(d.kind)) targets.push({ device: d.id, field: p.field, p, label: `${L.deviceName(d)}: ${p.name}` });
-    }
-    const set = (maps) => commit(`${title} map`, 'maps', maps);
+    const lane = t?.master ? L.MASTER_LANE : t?.lane;
+    const devs = L.flatDevices(t?.devices || []);
+    const targets = (t ? songLib.deviceQuery({ what: 'modTargets', devices: t.devices, id: x.id }) : []).map((q) => {
+      const d = devs.find((y) => y.id === q.device);
+      const p = L.kindParams(d.kind).find((y) => y.field === q.field);
+      return { device: q.device, field: q.field, p, label: `${L.deviceName(d)}: ${p.name}` };
+    });
+    const run = (cmd) => song.command(`${title} map`, { ...cmd, lane, id: x.id });
     x.maps.forEach((m, i) => {
       const row = h('div', 'mod-map');
       row.dataset.map = i;
@@ -72,14 +77,14 @@ export function mapLister({ h, param }) {
       sel.onpointerdown = (e) => e.stopPropagation();
       sel.onchange = () => {
         const q = targets[Number(sel.value)];
-        if (q) set(x.maps.map((y, j) => (j === i ? { device: q.device, field: q.field, min: q.p.min, max: q.p.max } : y)));
+        if (q) run({ cmd: 'setModMap', index: i, device: q.device, field: q.field });
       };
       row.append(sel);
       if (here) {
         const p = here.p;
         const show = (v) => (p.unit === 'Hz' ? hz(v) : p.unit === 'dB' ? db(v) : p.unit === 'ms' ? ms(v) : p.unit ? `${v.toFixed(1)} ${p.unit}` : v.toFixed(2));
         const end = (label, k) => param(label, {
-          get: () => m[k], set: () => {}, commit: (v) => set(x.maps.map((y, j) => (j === i ? { ...y, [k]: v } : y))),
+          get: () => m[k], set: () => {}, commit: (v) => run({ cmd: 'setModMap', index: i, [k]: v }),
           min: p.min, max: p.max, step: (p.max - p.min) / 400, reset: k === 'min' ? p.min : p.max, show, log: p.log,
         });
         row.append(end('Min', 'min'), end('Max', 'max'));
@@ -87,7 +92,7 @@ export function mapLister({ h, param }) {
       const rm = h('button', 'dev-btn', '×');
       rm.title = 'Take this mapping away';
       rm.dataset.mapRemove = i;
-      rm.onclick = (e) => { e.stopPropagation(); set(x.maps.filter((_, j) => j !== i)); };
+      rm.onclick = (e) => { e.stopPropagation(); run({ cmd: 'removeModMap', index: i }); };
       row.append(rm);
       wrap.append(row);
     });
@@ -95,11 +100,7 @@ export function mapLister({ h, param }) {
     add.dataset.mapAdd = '';
     add.title = targets.length ? 'Move another parameter on this track' : 'Add a device to this track to map it';
     add.disabled = !targets.length || x.maps.length >= L.MOD_MAPS;
-    add.onclick = (e) => {
-      e.stopPropagation();
-      const free = targets.find((q) => !x.maps.some((m) => m.device === q.device && m.field === q.field)) || targets[0];
-      if (free) set([...x.maps, { device: free.device, field: free.field, min: free.p.min, max: free.p.max }]);
-    };
+    add.onclick = (e) => { e.stopPropagation(); run({ cmd: 'addModMap' }); };
     wrap.append(add);
     return wrap;
   };

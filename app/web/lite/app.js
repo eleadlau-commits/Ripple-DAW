@@ -672,7 +672,7 @@ async function newMidiClip(lane = ui.lane, t = engine.position() / RATE) {
   const at = snap(t, tempo, view.pps, ui.gridPx);
   const len = L.barLength(L.tempoMap(tempo), Math.max(0, at));
   const made = await change('New MIDI clip', (w, r) => {
-    if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
+    if (!L.tracksOf(w, r)[lane]?.instrument) song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
     return L.addMidiClip(w, r, { lane, at: Math.max(0, at), len });
   });
   if (made) { selectOnly(made.id); openRoll(made.id); }
@@ -797,7 +797,7 @@ async function toggleActive(lane = ui.lane) {
 async function toggleInstrument(lane = ui.lane) {
   const t = ui.tracks[lane];
   if (!t) return;
-  await change(t.instrument ? 'Audio track' : 'Instrument track', (w, r) => L.setTrack(w, r, lane, { instrument: t.instrument ? null : L.synthOf(null) }));
+  await song.command(t.instrument ? 'Audio track' : 'Instrument track', { cmd: 'setTrackInstrument', lane, changes: { instrument: t.instrument ? null : L.synthOf(null) } });
 }
 
 // ---- Layout ----
@@ -2295,7 +2295,7 @@ async function captureMidi() {
       return;
     }
     made = await change('Capture MIDI', (w, r) => lanes.map((lane) => {
-      if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
+      if (!L.tracksOf(w, r)[lane]?.instrument) song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
       const under = ui.overdub && L.midiClipsOf(w, r).find((c) => c.lane === lane && c.at < range[1] - 1e-6 && c.at + c.len > range[0] + 1e-6);
       if (under) return mergeIntoClip(w, under, notes, range, tm, grid);
       return L.addMidiClip(w, r, { lane, at: range[0], len: range[1] - range[0], name: 'Captured', notes: clipNotes(notes, range[0], tm, grid) });
@@ -2329,7 +2329,7 @@ async function captureMidi() {
       const at = L.timeAt(tm, bar.b0);
       const end = L.timeAt(tm, bar.b0 + bars * bar.beats);
       const list = lanes.map((lane) => {
-        if (!L.tracksOf(w, r)[lane]?.instrument) L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
+        if (!L.tracksOf(w, r)[lane]?.instrument) song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
         return L.addMidiClip(w, r, { lane, at, len: end - at, name: 'Captured', notes });
       });
       // A new loop over it, as Live makes one.
@@ -2667,8 +2667,8 @@ add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', ke
 add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
 add({ id: 'take-up', name: 'Comp: the take above plays the selected range', keys: ['ArrowUp'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(-1) });
 add({ id: 'take-down', name: 'Comp: the take below plays the selected range', keys: ['ArrowDown'], when: () => !!ui.takeSel || !!compSegment(), run: () => stepTake(1) });
-add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => change('Sampler', (w, r) => L.setInstrument(w, r, ui.lane, 'sampler')) });
-add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => change('Drum Rack', (w, r) => L.setInstrument(w, r, ui.lane, 'drums')) });
+add({ id: 'sampler', name: 'Play the selected track with the Sampler', keys: [], run: () => song.command('Sampler', { cmd: 'setInstrument', lane: ui.lane, kind: 'sampler' }) });
+add({ id: 'drum-rack', name: 'Play the selected track with a Drum Rack', keys: [], run: () => song.command('Drum Rack', { cmd: 'setInstrument', lane: ui.lane, kind: 'drums' }) });
 add({ id: 'mpe-input', name: 'MPE input on or off (MIDI keyboards play each note\'s own bend, slide and pressure)', run: () => {
   const on = !midi.state.mpe;
   try { localStorage.setItem('ripple-lite:mpe', on ? '1' : '0'); } catch { /* private mode */ }
