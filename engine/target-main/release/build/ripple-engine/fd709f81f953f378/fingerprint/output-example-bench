@@ -1,1 +1,0 @@
-{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["ripple_device_sdk","ripple_dsp","ripple_pd","rtrb"]}
