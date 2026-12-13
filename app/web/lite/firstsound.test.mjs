@@ -60,12 +60,12 @@ for (const how of ['instrument track (Ctrl+Alt+I)', 'insert MIDI track', 'drum s
     song.newSong();
     await song.sync();
     let lane = 1;
-    await song.change(how, (w, r) => {
-      if (how === 'insert MIDI track') lane = L.insertTrack(w, r, 1, { midi: true }) ?? 1;
-      else L.setTrack(w, r, lane, { instrument: L.synthOf(null) });
-      if (how === 'drum synth') L.setInstrument(w, r, lane, 'drumSynth');
+    await song.change(how, () => {
+      if (how === 'insert MIDI track') lane = song.rust({ cmd: 'insertTrack', lane: 1, midi: true }) ?? 1;
+      else song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
+      if (how === 'drum synth') song.rust({ cmd: 'setInstrument', lane, kind: 'drumSynth' });
     });
-    await song.change('Clip', (w, r) => L.addMidiClip(w, r, { lane, at: 0, len: 2, notes: NOTES }));
+    await song.command('Clip', { cmd: 'addMidiClip', ...{ lane, at: 0, len: 2, notes: NOTES } });
     await settle(song);
     assert.equal(e.node, null, 'nothing has started the engine yet');
     assert.ok(e.held?.some((m) => m[0].type === 'instrument' && m[0].track === lane && m[0].synth), 'the instrument is held for the engine');
@@ -83,8 +83,8 @@ test('an engine started before the song is synced hears the same', { skip: !exis
   await e.start();
   const song = new Song(e);
   song.newSong();
-  await song.change('Instrument', (w, r) => L.setTrack(w, r, 1, { instrument: L.synthOf(null) }));
-  await song.change('Clip', (w, r) => L.addMidiClip(w, r, { lane: 1, at: 0, len: 2, notes: NOTES }));
+  await song.command('Instrument', { cmd: 'setTrackInstrument', lane: 1, changes: { instrument: L.synthOf(null) } });
+  await song.command('Clip', { cmd: 'addMidiClip', ...{ lane: 1, at: 0, len: 2, notes: NOTES } });
   await settle(song);
   assert.ok(loudest(e, proc()) > 0.01);
 });

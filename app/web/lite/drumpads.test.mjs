@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as L from '../../../core/lite.js';
 import { Song } from './song.js';
+import { setUp } from './songsetup.mjs';
 import { Tree, buildIndex, search } from './browser-index.js';
 import { FACTORY_KIT, FACTORY_DRUM_SYNTH_KIT, FACTORY_FX, KIND_NAMES } from './presets.js';
 import { drumRackOf, padRows, padLabel, kickPad, selectionFit, fitPenalty, loadKit } from './drumpads.js';
@@ -12,7 +13,7 @@ const engine = () => new Proxy({ native: false }, { get: (t, k) => (k in t ? t[k
 function drumSong() {
   const song = new Song(engine());
   song.newSong('Drums');
-  L.setInstrument(song.world, song.roomId, 0, 'drums');
+  setUp(song, (w, r) => L.setInstrument(w, r, 0, 'drums'));
   return song;
 }
 const change = (song) => async (label, fn) => song.change(label, fn);
@@ -29,7 +30,7 @@ test('an empty Drum Rack shows its first 16 pads, lowest at the bottom, named by
   assert.equal(padLabel(rack, 36), 'C1');
   assert.equal(kickPad(rack), 36);
   // Another instrument is no rack.
-  L.setInstrument(song.world, song.roomId, 1, 'synth');
+  setUp(song, (w, r) => L.setInstrument(w, r, 1, 'synth'));
   assert.equal(drumRackOf(song.tracks()[1]), null);
   assert.equal(drumRackOf(null), null);
 });
@@ -89,6 +90,6 @@ test('the browser ranks Ripple Kit first for "kit" with an empty rack', async ()
   assert.equal(fitPenalty(tree.get('smp-kick'), 'rack'), 0);
   assert.equal(fitPenalty(tree.get('fpx-drumBuss-Punchy Kit'), 'rack'), 4);
   // A synth track: no preference.
-  L.setInstrument(song.world, song.roomId, 1, 'synth');
+  setUp(song, (w, r) => L.setInstrument(w, r, 1, 'synth'));
   assert.equal(selectionFit(song.tracks()[1]), null);
 });

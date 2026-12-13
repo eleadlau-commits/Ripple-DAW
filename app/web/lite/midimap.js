@@ -71,7 +71,7 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
     const sig = `${target}|${type}|${channel}|${number}|${device}`;
     if (learning === sig) return; // a knob turning sends many: one mapping
     learning = sig;
-    const made = await change('MIDI map', (w, r) => L.addMapping(w, r, { type, channel, number, target, device: device || undefined }));
+    const made = await song.command('MIDI map', { cmd: 'addMapping', mapping: { type, channel, number, target, ...(device ? { device } : {}) } });
     if (made) toast(`${L.messageName(made)}${made.device ? ` (${made.device})` : ''} → ${L.targetName(target, song.room)}`);
   }
 
@@ -191,7 +191,7 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
     if (e.key === 'Escape') { setOn(false); return true; }
     if ((e.key === 'Delete' || e.key === 'Backspace') && st.sel) {
       const target = st.sel;
-      change('Remove MIDI mapping', (w, r) => L.unmapTarget(w, r, target));
+      song.command('Remove MIDI mapping', { cmd: 'unmapTarget', target });
       return true;
     }
     return false;
@@ -228,14 +228,14 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
           input.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') input.blur(); };
           input.onchange = () => {
             const v = Math.max(0, Math.min(100, Number(input.value) || 0)) / 100;
-            change('MIDI map range', (w, r) => L.updateMapping(w, r, i, { [k]: v }));
+            song.command('MIDI map range', { cmd: 'updateMapping', index: i, changes: { [k]: v } });
           };
           box.append(input, el('small', null, control.text(m.target, m[k]) || '%'));
           return box;
         };
         const x = el('button', 'mm-del', '×');
         x.title = 'Remove this mapping';
-        x.onclick = () => change('Remove MIDI mapping', (w, r) => L.updateMapping(w, r, i, null));
+        x.onclick = () => song.command('Remove MIDI mapping', { cmd: 'updateMapping', index: i, changes: null });
         // Takeover (or a relative encoder's kind, for a CC): a select each.
         const mode = el('span', 'mm-mode');
         if (continuous && m.type !== 'note') {
@@ -245,7 +245,7 @@ export function createMidiMap({ song, change, root, control, toast = () => {}, o
             sel.value = value;
             sel.title = title;
             sel.onkeydown = (e) => e.stopPropagation();
-            sel.onchange = () => { change('MIDI map mode', (w, r) => L.updateMapping(w, r, i, set(sel.value))); sel.blur(); };
+            sel.onchange = () => { song.command('MIDI map mode', { cmd: 'updateMapping', index: i, changes: set(sel.value) }); sel.blur(); };
             return sel;
           };
           if (!m.encoder) mode.append(pick(L.TAKEOVERS, m.takeover || 'none', 'Takeover: what a knob that doesn\'t match the control does', (v) => ({ takeover: v })));

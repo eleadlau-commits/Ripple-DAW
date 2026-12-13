@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import * as L from '../../../core/lite.js';
 import { Song } from './song.js';
+import { setUp, jsEdit, randomEdit } from './songsetup.mjs';
 import { EngineLink } from './engine.js';
 import { parseWav } from './wavetables.js';
 import { wavFloat32 } from './wav.js';
@@ -123,7 +124,7 @@ test('tracks renumbered in one step leave the engine as a fresh open of the song
     song.reset();
     // Every third track with a fader envelope of its own from the start (what the page placed for
     // each lane must follow its track through every renumbering: cleared at the end).
-    await song.change('Envelopes', (w, r) => {
+    await jsEdit(song, 'Envelopes', (w, r) => {
       for (const t of L.tracksOf(w, r)) if (t.lane % 3 === 0) L.setAutomation(w, r, t.lane, 'gain', [[0, 0.2 + 0.05 * t.lane], [2 + (t.lane % 5), 1.2]]);
     });
     if (process.env.RELANE_DEBUG) console.log('synced');
@@ -136,7 +137,7 @@ test('tracks renumbered in one step leave the engine as a fresh open of the song
         // Mostly renumberings, among other edits.
         const pool = R() < 0.7 ? EDITS.filter((e) => renumbering.has(e[0])) : EDITS;
         const edit = R.pick(pool);
-        await song.change(edit[0], (w, r) => edit[1](w, r, R));
+        await randomEdit(song, edit, R);
         log.push(edit[0]);
       }
       if (process.env.RELANE_DEBUG) console.log(i, log.at(-1), song.tracks().length);
@@ -147,7 +148,7 @@ test('tracks renumbered in one step leave the engine as a fresh open of the song
     // (what the processor last gave each chain must be the track's own), and the fader's and
     // pan's envelopes cleared (what the page placed must be on the track's lane).
     for (const pass of [0, 1]) {
-      await song.change('Touch every track', (w, r) => {
+      await jsEdit(song, 'Touch every track', (w, r) => {
         for (const t of L.tracksOf(w, r)) {
           for (const d of L.flatDevices(t.devices)) L.setDevice(w, r, t.lane, d.id, { on: !d.on });
           if (!pass) continue;

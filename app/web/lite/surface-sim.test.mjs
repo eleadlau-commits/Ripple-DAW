@@ -11,6 +11,7 @@ import * as L from '../../../core/lite.js';
 import { createSurfaces, surfaceFor } from './surfaces/index.js';
 import { createSurfaceHost } from './surface-app.js';
 import { Song } from './song.js';
+import { setUp } from './songsetup.mjs';
 
 const quiet = () => new Proxy({ native: false, timing: undefined, pluginAutomation: undefined }, { get: (t, k) => (k in t ? t[k] : () => undefined) });
 import { createSurface, encoderDelta } from './surface.js';
@@ -27,8 +28,8 @@ function app() {
   const song = new Song(quiet());
   song.newSong('Surface');
   const room = { id: song.roomId };
-  L.setTrack(song.world, room.id, 0, { instrument: L.synthOf(null) });
-  L.setTrack(song.world, room.id, 1, { instrument: L.synthOf(null) });
+  setUp(song, (w, r) => L.setTrack(w, r, 0, { instrument: L.synthOf(null) }));
+  setUp(song, (w, r) => L.setTrack(w, r, 1, { instrument: L.synthOf(null) }));
   Object.defineProperty(song, 'labels', { get: () => song.undos.map((u) => u.label) });
   const world = song.world;
   const ui = { tracks: L.tracksOf(world, room.id), armed: new Set([0]), lane: 0, playing: false, recording: null, metronome: false };
@@ -265,7 +266,7 @@ test('Push 2 encoders: Device moves the selected device eight a bank, Mix the bo
 
 test('a Custom Layout plays its own notes; Launchpad Pro MK3 lights in RGB', () => {
   const a = app();
-  const lay = L.addSurfaceLayout(a.world, a.room.id, { name: 'Fingers', pads: L.padsFromRows([[], [], [], [], [], [], [], [36, 38, 42, 46, 60, 64, 67, 72]]) });
+  const lay = setUp(a.song, (w, r) => L.addSurfaceLayout(w, r, { name: 'Fingers', pads: L.padsFromRows([[], [], [], [], [], [], [], [36, 38, 42, 46, 60, 64, 67, 72]]) }));
   assert.ok(lay);
   a.hub.refresh();
   a.cc(50);

@@ -136,7 +136,7 @@ async function captureAutomation() {
     return { g, auto: [g.lane, g.key, pts] };
   }).filter(Boolean);
   // Clip envelopes through Rust's setSlotEnvelope, with the automation, as one step.
-  const done = await song.writeAutomation('Capture automation', writes.filter((x) => x.auto).map((x) => x.auto), null, writes.filter((x) => x.write).map((x) => x.write));
+  const done = await song.writeAutomation('Capture automation', writes.filter((x) => x.auto).map((x) => x.auto), writes.filter((x) => x.write).map((x) => x.write));
   if (done == null) return;
   for (const { g } of writes) if (!g.clip) { autorec.release(g.lane, g.key); ui.autoKeys.set(g.lane, g.key); }
   const clips = writes.filter((x) => x.g.clip).length, lanes = writes.length - clips;
@@ -529,19 +529,19 @@ midimap = createMidiMap({
       const label = `MIDI: ${L.targetName(target, song.room)}`;
       if (p.master && p.key === 'crossfader') {
         const crossfader = pos * 2 - 1;
-        song.live(label, (w, r) => L.setMaster(w, r, { crossfader }), () => engine.crossfader(crossfader), !last);
+        song.live(label, { cmd: 'setMaster', changes: { crossfader } }, () => engine.crossfader(crossfader), !last);
         return;
       }
       if (p.master) {
         const gain = valueOf('gain', pos);
-        song.live(label, (w, r) => L.setMaster(w, r, { gain }), () => engine.master(gain), !last);
+        song.live(label, { cmd: 'setMaster', changes: { gain } }, () => engine.master(gain), !last);
         return;
       }
       const plug = L.plugOfKey(p.key);
       if (plug) { engine.param?.(p.lane, plug.slot, plug.id, pos); autorec.move(p.lane, p.key, pos); return; }
       const v = valueOf(p.key, pos);
       autorec.move(p.lane, p.key, v); // written while recording, else overrides automation
-      song.live(label, (w, r) => L.setStaticValue(w, r, p.lane, p.key, v), () => pushLane(p.lane), !last);
+      song.live(label, { cmd: 'setStaticValue', lane: p.lane, key: p.key, value: v }, () => pushLane(p.lane), !last);
     },
     press(target) {
       const p = L.targetParts(target);
@@ -1111,7 +1111,7 @@ function toggleDevices() {
 
 function toggleFx(part, label) {
   const t = ui.tracks[ui.lane];
-  if (t) change(label, (w, r) => L.setTrack(w, r, t.lane, { [part]: { on: !t[part].on } }));
+  if (t) song.setTrack(label, t.lane, { [part]: { on: !t[part].on } });
 }
 
 // ---- Master volume and chain ----
@@ -1357,7 +1357,7 @@ function startDrag(kind, c, x, y, e) {
       // Lock Envelopes off (Live's default): the automation under the clips goes with them.
       const autoMoves = ui.lockEnvelopes ? [] : A.movedAutomation(ui.tracks, moved.map((k) => ({ lane: k.lane, at: k.at, len: k.len })), d.dt, d.dl);
       const moves = moved.map((k) => ({ cmd: 'moveClip', id: k.id, at: k.at + d.dt, lane: k.lane + d.dl }));
-      song.writeAutomation(d.ids.size > 1 ? 'Move clips' : 'Move clip', autoMoves, null, moves);
+      song.writeAutomation(d.ids.size > 1 ? 'Move clips' : 'Move clip', autoMoves, moves);
       selectLane(c.lane + d.dl);
     };
   } else if ((kind === 'fadeIn' || kind === 'fadeOut') && xfadeTarget(c, kind)) {
@@ -2318,7 +2318,7 @@ const openExport = () => exporter.open();
 // The export becomes the song's draft: Flowstate's "finished track", played from its pane on Home.
 async function makeDraft(bytes, mime, name, seconds) {
   const media = await song.addFile(bytes, mime);
-  await change('Make the draft', (w, r) => L.setDraft(w, r, { media, mime, seconds, name }));
+  await song.command('Make the draft', { cmd: 'setDraft', media, mime, seconds, name });
 }
 
 
@@ -2354,7 +2354,7 @@ async function saveFile() {
 $('open-file').onchange = async (e) => { const f = e.target.files[0]; if (f) await openText(await f.text(), f.name); e.target.value = ''; };
 $('add-file').onchange = async (e) => { await addFiles([...e.target.files], ui.lane, engine.position() / RATE); e.target.value = ''; };
 $('midi-file').onchange = async (e) => { const f = e.target.files[0]; if (f) { try { await addMidiFile(f); } catch (err) { toast(err.message); } } e.target.value = ''; };
-$('title').onchange = (e) => change('Rename song', (w, r) => M.updateRoom(w, r, { title: e.target.value }));
+$('title').onchange = (e) => song.command('Rename song', { cmd: 'updateRoom', changes: { title: e.target.value } });
 $('bpm').onchange = (e) => { const bpm = Number(e.target.value); if (Number.isFinite(bpm)) command('Tempo', { cmd: 'setTempo', changes: { bpm } }); };
 for (const el of [$('title'), $('bpm')]) el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') el.blur(); e.stopPropagation(); });
 

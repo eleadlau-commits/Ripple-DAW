@@ -538,7 +538,7 @@ export function createDevices({ root, song, engine, change, ui }) {
     // Live: what you hear while dragging. Commit: one undo step.
     const whole = (part) => part === 'sends' || part === 'sendsPre';
     const live = (part, k, v) => engine.fx(t.lane, { ...t, [part]: whole(part) ? v : { ...t[part], [k]: v } });
-    const commit = (label, part, k, v) => change(label, (w, r) => L.setTrack(w, r, t.lane, { [part]: whole(part) ? v : { [k]: v } }));
+    const commit = (label, part, k, v) => song.setTrack(label, t.lane, { [part]: whole(part) ? v : { [k]: v } });
     const out = [];
     const returns = L.returnsOf(song.room);
 

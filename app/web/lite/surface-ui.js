@@ -64,7 +64,7 @@ export function createSurfacePanel({ song, change, surfaces, toast = () => {} })
   async function setPad(i, note) {
     const l = current();
     if (!l) return;
-    await change('Custom Layout pad', (w, r) => L.updateSurfaceLayout(w, r, l.id, { pad: i, note }));
+    await song.command('Custom Layout pad', { cmd: 'updateSurfaceLayout', id: l.id, changes: { pad: i, note } });
     render();
   }
 
@@ -81,7 +81,7 @@ export function createSurfacePanel({ song, change, surfaces, toast = () => {} })
 
   async function add(fromNow) {
     const n = layouts().length + 1;
-    const made = await change('New Custom Layout', (w, r) => L.addSurfaceLayout(w, r, { name: `Custom ${n}`, pads: fromNow ? padsNow() : [] }));
+    const made = await song.command('New Custom Layout', { cmd: 'addSurfaceLayout', name: `Custom ${n}`, pads: fromNow ? padsNow() : [] });
     if (made) { st.layout = made.id; toast(`Custom Layout “${made.name}”: click a pad and type a note`); }
     else toast(`At most ${L.SURFACE_LAYOUTS_MAX} Custom Layouts`);
     render();
@@ -90,7 +90,7 @@ export function createSurfacePanel({ song, change, surfaces, toast = () => {} })
   async function remove() {
     const l = current();
     if (!l) return;
-    await change('Delete Custom Layout', (w, r) => L.removeSurfaceLayout(w, r, l.id));
+    await song.command('Delete Custom Layout', { cmd: 'removeSurfaceLayout', id: l.id });
     st.layout = null;
     render();
   }
@@ -152,7 +152,7 @@ export function createSurfacePanel({ song, change, surfaces, toast = () => {} })
       const nameRow = el('div', 'layout-row');
       const name = el('input', 'surface-layout-name');
       name.value = l.name;
-      name.onchange = () => change('Rename Custom Layout', (w, r) => L.updateSurfaceLayout(w, r, l.id, { name: name.value })).then(render);
+      name.onchange = () => song.command('Rename Custom Layout', { cmd: 'updateSurfaceLayout', id: l.id, changes: { name: name.value } }).then(render);
       const note = el('input', 'surface-pad-note');
       note.placeholder = 'Note (C3, 60)';
       note.value = noteName(l.pads[st.pad]);
