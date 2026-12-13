@@ -4867,6 +4867,9 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
     // "⋯" menu, the Bin hidden while empty, the folded Plug-ins card.
     await require('./check-layout.cjs')(browser, url, errors);
 
+    // The mixer as Live 13 (M28 W5: Unsolo, sends as sliders, Configure Mixer) and at 1280 × 800.
+    await require('./check-mixer.cjs')(browser, url, errors);
+
     // The Live user's first song (M26): the referee's task from the startup song and from Empty.
     await require('./check-firstsong.cjs')(browser, url, errors);
 

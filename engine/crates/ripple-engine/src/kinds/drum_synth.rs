@@ -25,6 +25,7 @@
 //! Every voice is a fixed-size `Copy` struct, so the instrument's voices are sized when it is
 //! made and nothing allocates while it plays.
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::KindInfo;
 use crate::fx2::Noise;
 use crate::instrument::{Instrument, InstrumentInfo};
@@ -41,12 +42,48 @@ pub const CODE: u8 = 12;
 /// settings' numbers; [`KindInfo::instrument_params`]). The page's `drumSynth` kind code.
 pub const PARAMS: u16 = 120;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/drumSynth.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 120,
+    key: "drumSynth",
+    name: "Drum Synth",
+    role: crate::chain::Role::Params,
+    about: "Synthesized drums with no samples: nine kinds of drum (kick, snare, rimshot, hi-hat, clap, tom, percussion, cymbal and FX) and 42 models, from classic drum machines to acoustic and physical ones. Tune, Tone and Decay work on every voice; three more knobs change with the model. Velocity, the pitch wheel and MPE play it: a note’s slide brightens it. Put one on each pad of a Drum Rack to build a kit.",
+    tags: &["instrument", "drum", "synth", "kick", "snare", "rim", "rimshot", "hihat", "clap", "tom", "cymbal", "perc", "percussion", "fx", "808", "909", "bongo", "timpani", "guiro", "marbles", "laser", "drip"],
+    fields: &[
+        Field::choice("voice", "Voice", &["kick", "snare", "hihat", "clap", "tom", "cymbal", "perc", "rim", "fx"], 0),
+        Field::int("model", "Model", 0.0, 3.0, 0.0),
+        Field::linear("tune", "Tune", -36.0, 36.0, 0.0, "st")
+            .param("Drum Synth tune"),
+        Field::linear("tone", "Tone", 0.0, 1.0, 0.4, "%")
+            .param("Drum Synth tone"),
+        Field::linear("decay", "Decay", 0.0, 1.0, 0.5, "%")
+            .param("Drum Synth decay"),
+        Field::linear("a", "Knob A", 0.0, 1.0, 0.6, "%")
+            .param("Drum Synth knob A"),
+        Field::linear("b", "Knob B", 0.0, 1.0, 0.3, "%")
+            .param("Drum Synth knob B"),
+        Field::linear("c", "Knob C", 0.0, 1.0, 0.5, "%")
+            .param("Drum Synth knob C"),
+        Field::linear("velocity", "Velocity", 0.0, 1.0, 0.7, "%")
+            .param("Drum Synth velocity"),
+        Field::linear("key", "Key track", 0.0, 1.0, 0.0, "%")
+            .param("Drum Synth key track"),
+        Field::linear("gain", "Volume", -60.0, 12.0, -7.0, "dB")
+            .param("Drum Synth volume"),
+    ],
+    round_trip: Some(|v| DrumSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     PARAMS,
     "drumSynthParams",
     CODE,
     DRUM_FLOATS,
 )
+.manifest(&MANIFEST)
 .bench("Drum Synth (analog tom, long decay, a hit every 1/16)", || {
     DrumSettings {
         decay: 1.0,
@@ -56,6 +93,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     .to_vec()
 })];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "drumSynth",
     floats: DRUM_FLOATS,

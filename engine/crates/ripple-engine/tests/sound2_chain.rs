@@ -4,8 +4,8 @@
 
 use ripple_engine::chain::{DeviceParams, Order};
 use ripple_engine::echo::EchoSettings;
-use ripple_engine::fx2;
 use ripple_engine::hybrid::HybridSettings;
+use ripple_engine::kinds::{drum_buss, echo, hybrid, roar, shifter, vocoder};
 use ripple_engine::vocoder::{Carrier, VocoderSettings};
 use ripple_engine::{new, Clip, Command, Config, Controller, Engine, Sample, Tap};
 use std::sync::Arc;
@@ -77,35 +77,35 @@ fn clip(c: &mut Controller, track: usize, sample: Arc<Sample>) {
 fn every_kind_runs_from_the_chain() {
     let kinds: [(u16, Vec<f32>); 6] = [
         (
-            fx2::ECHO,
-            fx2::echo_floats(&EchoSettings {
+            echo::CODE,
+            echo::echo_floats(&EchoSettings {
                 on: true,
                 ..Default::default()
             })
             .to_vec(),
         ),
-        (fx2::DRUM_BUSS, {
-            let mut v = fx2::drum_buss_floats(&Default::default());
+        (drum_buss::CODE, {
+            let mut v = drum_buss::drum_buss_floats(&Default::default());
             v[0] = 1.0;
             v.to_vec()
         }),
-        (fx2::ROAR, {
-            let mut v = fx2::roar_floats(&Default::default());
+        (roar::CODE, {
+            let mut v = roar::roar_floats(&Default::default());
             v[0] = 1.0;
             v.to_vec()
         }),
-        (fx2::SHIFTER, {
-            let mut v = fx2::shifter_floats(&Default::default());
+        (shifter::CODE, {
+            let mut v = shifter::shifter_floats(&Default::default());
             v[0] = 1.0;
             v.to_vec()
         }),
-        (fx2::VOCODER, {
-            let mut v = fx2::vocoder_floats(&Default::default(), None);
+        (vocoder::CODE, {
+            let mut v = vocoder::vocoder_floats(&Default::default(), None);
             v[0] = 1.0;
             v.to_vec()
         }),
-        (fx2::HYBRID, {
-            let mut v = fx2::hybrid_floats(&Default::default());
+        (hybrid::CODE, {
+            let mut v = hybrid::hybrid_floats(&Default::default());
             v[0] = 1.0;
             v.to_vec()
         }),
@@ -126,7 +126,7 @@ fn every_kind_runs_from_the_chain() {
 
 /// A Vocoder's numbers with an external carrier, all wet: sidechain `key`.
 fn vocoder(key: Option<usize>) -> Vec<f32> {
-    fx2::vocoder_floats(
+    vocoder::vocoder_floats(
         &VocoderSettings {
             on: true,
             carrier: Carrier::External,
@@ -156,7 +156,7 @@ fn vocoded(keys: &[Option<usize>]) -> f32 {
         .unwrap();
     }
     for (i, k) in keys.iter().enumerate() {
-        put(&mut c, 0, i, fx2::VOCODER, &vocoder(*k));
+        put(&mut c, 0, i, vocoder::CODE, &vocoder(*k));
     }
     order(&mut c, 0, &(0..keys.len() as u16).collect::<Vec<_>>());
     c.send(Command::Play).unwrap();
@@ -196,14 +196,14 @@ fn ring(first: f32, then: f32) -> f32 {
     let (mut e, mut c) = engine();
     clip(&mut c, 0, noise(2_400, 0.3));
     let h = |decay| {
-        fx2::hybrid_floats(&HybridSettings {
+        hybrid::hybrid_floats(&HybridSettings {
             on: true,
             decay,
             mix: 1.0,
             ..Default::default()
         })
     };
-    put(&mut c, 0, 0, fx2::HYBRID, &h(first));
+    put(&mut c, 0, 0, hybrid::CODE, &h(first));
     order(&mut c, 0, &[0]);
     play(&mut e, 512);
     c.send(Command::SetDeviceParams {

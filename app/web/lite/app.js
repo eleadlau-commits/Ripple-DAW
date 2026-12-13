@@ -28,7 +28,8 @@ import { createSurfacePanel } from './surface-ui.js';
 import { createSync } from './sync.js';
 import { faderPos, faderDb } from './fader.js';
 import { createSession } from './session.js';
-import { createMixer, createReturnRows } from './mixer.js';
+import { createMixer, createReturnRows, unsoloCommand } from './mixer.js';
+import { mixView, setMixView, withSliders, onMixView, openMixMenu } from './mixview.js';
 import { cpuMeter } from './cpumeter.js';
 import { createSessionMixer } from './sesmixer.js';
 import { createBrowser, DRAG_TYPE } from './browser.js';
@@ -288,6 +289,8 @@ function closeClipEnv() {
 }
 // The mixer section under the Session grid (sesmixer.js).
 const sesMixer = createSessionMixer({ song, engine, change, ui, actions: mixActions });
+// The mixers' look on this computer (mixview.js: Configure Mixer, sends as sliders) changed.
+onMixView(() => { mixer.render(); session.render(); });
 const session = createSession({
   mixer: sesMixer,
   root: $('session'), song, engine, change, ui, toast: (t) => toast(t), openRoll: (id, src) => openRoll(id, src), openEnv: (id) => openClipEnv(id),
@@ -2477,6 +2480,9 @@ add({ id: 'arm', name: 'Arm the selected track for recording', keys: ['A'], run:
 add({ id: 'add-section', name: 'Add a section at the playhead (Flowstate\'s sections; double-click the strip under the bar numbers)', run: () => addSection(snap(engine.position() / RATE, song.tempo(), view.pps, ui.gridPx)) });
 add({ id: 'master', name: 'Show the master chain (EQ, glue compressor, limiter, loudness)', keys: ['Ctrl+M'], run: () => showMaster() });
 add({ id: 'mixer', name: 'Mixer: every track, group, return and the master as channel strips', keys: ['Ctrl+Alt+M', 'Alt+M'], run: () => detach.focus('mixer') || toggleMixer() });
+add({ id: 'unsolo-all', name: 'Unsolo all: every track\'s and return\'s solo off (the master strip\'s Unsolo)', when: () => !!song.room, run: () => { if (!unsoloCommand(song, change)) toast('Nothing is soloed'); } });
+add({ id: 'configure-mixer', name: 'Configure Mixer: show or hide the mixer\'s sections (Device Slots, Performance Impact, In/Out, Sends, Returns, Crossfader)', run: () => openMixMenu({ preventDefault() {}, stopPropagation() {}, clientX: innerWidth / 2 - 100, clientY: 120 }) });
+add({ id: 'mixer-sends-sliders', name: 'Show the mixer\'s sends as sliders or as dials', run: () => setMixView(withSliders(mixView())) });
 add({ id: 'add-return', name: 'Insert a return track (reverb)', keys: ['Ctrl+Alt+T'], when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('reverb') });
 add({ id: 'add-return-delay', name: 'Insert a return track (delay)', when: () => L.returnsOf(song.room).length < L.MAX_RETURNS, run: () => addReturn('delay') });
 add({ id: 'remove-return', name: 'Delete the selected return track', when: () => ui.ret != null && !ui.master, run: () => { const i = ui.ret; ui.ret = null; change('Remove return', (w, r) => L.removeReturn(w, r, i)); } });

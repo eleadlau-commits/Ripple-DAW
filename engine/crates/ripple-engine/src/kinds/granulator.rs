@@ -27,6 +27,7 @@
 //! allocated after [`Granulator::new`]: the voices and their grains are made up front, and the
 //! sample arrives shared (`Arc`), the replaced one handed back to be freed on the control side.
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::KindInfo;
 use crate::drift::pick_voice;
 use crate::instrument::InstrumentInfo;
@@ -38,13 +39,65 @@ pub const CODE: u8 = 10;
 /// Its parameters' holder's code ([`KindInfo::instrument_params`]): the page's `granulator`
 /// kind code.
 pub const PARAMS: u16 = 104;
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/granulator.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 104,
+    key: "granulator",
+    name: "Granulator",
+    role: crate::chain::Role::Params,
+    about: "Plays a sample of the song as clouds of small grains. Position picks where in the sample they come from, Size and Density how long and how many they are, and Spray how far they wander. Freeze holds the moment; Scan moves through the sample on its own.",
+    tags: &["instrument", "granular", "granulator", "grains", "sample", "cloud", "texture"],
+    fields: &[
+        Field::choice("mode", "Mode", &["classic", "cloud"], 0),
+        Field::linear("position", "Position", 0.0, 1.0, 0.25, "%")
+            .param("Granulator position"),
+        Field::linear("spray", "Spray", 0.0, 2000.0, 20.0, "ms")
+            .param("Granulator spray"),
+        Field::log("size", "Grain size", 5.0, 1000.0, 80.0, "ms")
+            .param("Granulator grain size"),
+        Field::log("density", "Density", 1.0, 200.0, 30.0, "/s")
+            .param("Granulator density"),
+        Field::linear("pitch", "Pitch", -48.0, 48.0, 0.0, "st")
+            .param("Granulator pitch"),
+        Field::linear("variation", "Pitch variation", 0.0, 24.0, 0.0, "st")
+            .param("Granulator pitch variation"),
+        Field::linear("shape", "Grain shape", 0.0, 1.0, 0.75, "%")
+            .param("Granulator grain shape"),
+        Field::linear("scan", "Scan", -4.0, 4.0, 0.0, "")
+            .param("Granulator scan"),
+        Field::flag("freeze", "Freeze", false),
+        Field::linear("spread", "Spread", 0.0, 1.0, 0.3, "%")
+            .param("Granulator spread"),
+        Field::int("root", "Root", 0.0, 127.0, 60.0),
+        Field::linear("amp.attack", "Attack", 0.0, 20000.0, 10.0, "ms")
+            .param("Granulator attack"),
+        Field::log("amp.decay", "Decay", 1.0, 20000.0, 300.0, "ms")
+            .param("Granulator decay"),
+        Field::linear("amp.sustain", "Sustain", 0.0, 1.0, 1.0, "%")
+            .param("Granulator sustain"),
+        Field::log("amp.release", "Release", 1.0, 20000.0, 400.0, "ms")
+            .param("Granulator release"),
+        Field::linear("velocity", "Velocity", 0.0, 1.0, 0.5, "%")
+            .param("Granulator velocity"),
+        Field::linear("reverse", "Reverse", 0.0, 1.0, 0.0, "%")
+            .param("Granulator reverse"),
+        Field::linear("gain", "Volume", -60.0, 12.0, -6.0, "dB")
+            .param("Granulator volume"),
+    ],
+    round_trip: Some(|v| GranulatorSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::instrument_params(
     PARAMS,
     "granulatorParams",
     CODE,
     GRANULATOR_FLOATS,
-)];
+)
+.manifest(&MANIFEST)];
 pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
+    manifest: Some(&MANIFEST),
     code: CODE,
     name: "granulator",
     floats: GRANULATOR_FLOATS,

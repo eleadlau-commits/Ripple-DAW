@@ -12,78 +12,26 @@
 //            the tape speeding up from a stop at each new note), stop ms (0..10000, slowing to a
 //            halt when let go), turn ms (0..2000, how long a change of direction takes) }
 import { registerInstrument, kp, num, clamp, pick } from './registry.js';
+import generated, { settingsOf, layout, floatsOf, params, LISTS } from './generated/looplet.js';
 import { noteName } from '../notes.js';
 
 export const LOOPLET_HEADS = 4;
-export const LOOPLET_MODES = ['tape', 'grain'];
+export const LOOPLET_MODES = LISTS['heads.0.mode'];
 export const LOOPLET_MODE_NAMES = { tape: 'Tape', grain: 'Grain' };
-const HEAD_DEFAULTS = [
-  { on: true, start: 0, length: 1, speed: 1, pitch: 0, reverse: false, pingpong: false, mode: 'tape', level: 1, pan: 0 },
-  { on: false, start: 0.25, length: 0.25, speed: 1, pitch: 12, reverse: false, pingpong: false, mode: 'grain', level: 0.7, pan: -0.5 },
-  { on: false, start: 0.5, length: 0.125, speed: 0.5, pitch: 0, reverse: true, pingpong: false, mode: 'tape', level: 0.7, pan: 0.5 },
-  { on: false, start: 0.75, length: 0.0625, speed: 2, pitch: -12, reverse: false, pingpong: false, mode: 'grain', level: 0.5, pan: 0 },
-];
+// Its settings, numbers and parameters are its manifest's (engine src/kinds/looplet.rs); the
+// sample it plays (a media id and its name) is the page's own.
+const HEAD_DEFAULTS = settingsOf({}).heads;
 const str = (v) => (typeof v === 'string' ? v : null);
-
-export function loopletOf(x) {
-  const heads = Array.isArray(x?.heads) ? x.heads : [];
-  return {
-    media: str(x?.media),
-    name: typeof x?.name === 'string' ? x.name.slice(0, 200) : '',
-    root: clamp(Math.round(num(x?.root, 60)), 0, 127),
-    gain: clamp(num(x?.gain, -6), -60, 12),
-    attack: clamp(num(x?.attack, 5), 0, 20000),
-    decay: clamp(num(x?.decay, 300), 1, 20000),
-    sustain: clamp(num(x?.sustain, 1), 0, 1),
-    release: clamp(num(x?.release, 300), 1, 20000),
-    velocity: clamp(num(x?.velocity, 0.5), 0, 1),
-    grain: clamp(num(x?.grain, 80), 10, 500),
-    spin: clamp(num(x?.spin, 0), 0, 5000),
-    stop: clamp(num(x?.stop, 0), 0, 10000),
-    turn: clamp(num(x?.turn, 0), 0, 2000),
-    heads: HEAD_DEFAULTS.map((d, i) => {
-      const h = heads[i];
-      return {
-        on: h?.on == null ? d.on : !!h.on,
-        start: clamp(num(h?.start, d.start), 0, 1),
-        length: clamp(num(h?.length, d.length), 0.001, 1),
-        speed: clamp(num(h?.speed, d.speed), 0, 4),
-        pitch: clamp(num(h?.pitch, d.pitch), -24, 24),
-        reverse: h?.reverse == null ? d.reverse : !!h.reverse,
-        pingpong: h?.pingpong == null ? d.pingpong : !!h.pingpong,
-        mode: pick(LOOPLET_MODES, h?.mode, d.mode),
-        level: clamp(num(h?.level, d.level), 0, 1),
-        pan: clamp(num(h?.pan, d.pan), -1, 1),
-      };
-    }),
-  };
-}
-
+export const loopletOf = (x) => ({
+  media: str(x?.media),
+  name: typeof x?.name === 'string' ? x.name.slice(0, 200) : '',
+  ...settingsOf(x),
+});
 // The engine's numbers (looplet.rs LoopletSettings::from_floats), and the same numbers as the
 // device kind's layout. M25's numbers go after the heads, so the older ones keep their places.
-export const LOOPLET_LAYOUT = [
-  'root', 'gain', 'attack', 'decay', 'sustain', 'release', 'velocity', 'grain',
-  ...Array.from({ length: LOOPLET_HEADS }, (_, i) => [
-    `heads.${i}.on`, `heads.${i}.start`, `heads.${i}.length`, `heads.${i}.speed`, `heads.${i}.pitch`,
-    `heads.${i}.reverse`, [`heads.${i}.mode`, LOOPLET_MODES], `heads.${i}.level`, `heads.${i}.pan`,
-  ]).flat(),
-  'spin', 'stop', 'turn', ...Array.from({ length: LOOPLET_HEADS }, (_, i) => `heads.${i}.pingpong`),
-];
-export const loopletFloats = (s) => [
-  s.root, s.gain, s.attack, s.decay, s.sustain, s.release, s.velocity, s.grain,
-  ...s.heads.flatMap((h) => [h.on ? 1 : 0, h.start, h.length, h.speed, h.pitch, h.reverse ? 1 : 0, LOOPLET_MODES.indexOf(h.mode), h.level, h.pan]),
-  s.spin, s.stop, s.turn, ...s.heads.map((h) => (h.pingpong ? 1 : 0)),
-];
-export const LOOPLET_PARAMS = [
-  kp('gain', 'Looplet volume', -60, 12, 'dB'), kp('attack', 'Looplet attack', 0, 20000, 'ms'), kp('decay', 'Looplet decay', 1, 20000, 'ms', true),
-  kp('sustain', 'Looplet sustain', 0, 1), kp('release', 'Looplet release', 1, 20000, 'ms', true), kp('grain', 'Looplet grain size', 10, 500, 'ms', true),
-  kp('spin', 'Looplet spin up', 0, 5000, 'ms'), kp('stop', 'Looplet tape stop', 0, 10000, 'ms'), kp('turn', 'Looplet turn', 0, 2000, 'ms'),
-  ...Array.from({ length: LOOPLET_HEADS }, (_, i) => [
-    kp(`heads.${i}.start`, `Looplet head ${i + 1} start`, 0, 1), kp(`heads.${i}.length`, `Looplet head ${i + 1} length`, 0.001, 1, '', true),
-    kp(`heads.${i}.speed`, `Looplet head ${i + 1} speed`, 0, 4), kp(`heads.${i}.pitch`, `Looplet head ${i + 1} pitch`, -24, 24, 'st'),
-    kp(`heads.${i}.level`, `Looplet head ${i + 1} level`, 0, 1), kp(`heads.${i}.pan`, `Looplet head ${i + 1} pan`, -1, 1),
-  ]).flat(),
-];
+export const LOOPLET_LAYOUT = layout;
+export const loopletFloats = floatsOf;
+export const LOOPLET_PARAMS = params;
 
 // Where each head's loop lies on the sample (shares 0..1), for the picture: [{ from, to, on,
 // reverse, mode }], a loop past the end going on from the start as a second piece ({ from: 0 }).
@@ -206,13 +154,12 @@ export const LOOPLET_PRESETS = [
 ];
 
 export default registerInstrument({
-  key: 'looplet', name: 'Looplet', code: 9, order: 10,
-  about: 'Plays one sample with four playheads at once. Each loops its own part of the sample at its own speed and pitch, forwards, backwards or back and forth, as tape or as grains. The tape motor spins up, stops and turns round with the pitch dips real tape makes. Layering the heads turns a short sound into a moving texture.',
+  ...generated,
+  order: 10,
   of: (x) => loopletOf(x),
-  floats: (s) => loopletFloats(s),
   media: true,
-  device: { code: 106, layout: LOOPLET_LAYOUT, params: LOOPLET_PARAMS },
   card,
   presets: LOOPLET_PRESETS,
-  tags: 'instrument looplet loop loops sample playheads tape grain granular stutter ping-pong pingpong tape stop reverse', presetId: 'fpl', presetTags: 'looplet loop sample preset',
+  presetId: 'fpl',
+  presetTags: 'looplet loop sample preset',
 });

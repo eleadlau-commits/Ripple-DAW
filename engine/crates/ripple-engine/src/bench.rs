@@ -1832,7 +1832,7 @@ pub fn run_taps(tracks: usize, block: usize, blocks: usize, tapped: bool) -> Rep
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
 
-// ---- Effects round two and instruments round three (crate::fx2, drift.rs, fm.rs) ----
+// ---- Effects round two and instruments round three (crate::kinds, drift.rs, fm.rs) ----
 
 /// What [`run_fx2`] puts on every track, by `which`.
 pub const FX2_ROWS: [&str; 9] = [
@@ -1850,7 +1850,7 @@ pub const FX2_ROWS: [&str; 9] = [
 /// One round-two effect on every track over noise, in its free chain (`which` indexes
 /// [`FX2_ROWS`]).
 pub fn run_fx2(tracks: usize, block: usize, blocks: usize, which: u32) -> Report {
-    use crate::fx2;
+    use crate::kinds::{drum_buss, echo, hybrid, roar, shifter, vocoder};
     let (mut engine, mut ctl) = new(Config {
         max_block: block,
         tracks,
@@ -1875,7 +1875,7 @@ pub fn run_fx2(tracks: usize, block: usize, blocks: usize, which: u32) -> Report
         (0..frames).map(|_| noise()).collect(),
     ));
     let effect = match which {
-        0 => fx2::echo_floats(&crate::echo::EchoSettings {
+        0 => echo::echo_floats(&crate::echo::EchoSettings {
             on: true,
             wow: 0.5,
             flutter: 0.5,
@@ -1886,7 +1886,7 @@ pub fn run_fx2(tracks: usize, block: usize, blocks: usize, which: u32) -> Report
             ..Default::default()
         })
         .to_vec(),
-        1 => fx2::drum_buss_floats(&crate::drumbuss::DrumBussSettings {
+        1 => drum_buss::drum_buss_floats(&crate::drumbuss::DrumBussSettings {
             on: true,
             drive: 0.6,
             drive_type: 2,
@@ -1897,7 +1897,7 @@ pub fn run_fx2(tracks: usize, block: usize, blocks: usize, which: u32) -> Report
             ..Default::default()
         })
         .to_vec(),
-        2 | 3 => fx2::roar_floats(&crate::roar::RoarSettings {
+        2 | 3 => roar::roar_floats(&crate::roar::RoarSettings {
             on: true,
             routing: if which == 2 {
                 crate::roar::Routing::Serial
@@ -1909,7 +1909,7 @@ pub fn run_fx2(tracks: usize, block: usize, blocks: usize, which: u32) -> Report
             ..Default::default()
         })
         .to_vec(),
-        4 | 5 => fx2::shifter_floats(&crate::shifter::ShifterSettings {
+        4 | 5 => shifter::shifter_floats(&crate::shifter::ShifterSettings {
             on: true,
             mode: if which == 4 {
                 crate::shifter::ShiftMode::Pitch
@@ -1921,7 +1921,7 @@ pub fn run_fx2(tracks: usize, block: usize, blocks: usize, which: u32) -> Report
             ..Default::default()
         })
         .to_vec(),
-        6 => fx2::vocoder_floats(
+        6 => vocoder::vocoder_floats(
             &crate::vocoder::VocoderSettings {
                 on: true,
                 bands: 40,
@@ -1931,7 +1931,7 @@ pub fn run_fx2(tracks: usize, block: usize, blocks: usize, which: u32) -> Report
             None,
         )
         .to_vec(),
-        _ => fx2::hybrid_floats(&crate::hybrid::HybridSettings {
+        _ => hybrid::hybrid_floats(&crate::hybrid::HybridSettings {
             on: true,
             decay: 2.5,
             blend: if which == 8 { 0.5 } else { 0.0 },
@@ -1941,15 +1941,15 @@ pub fn run_fx2(tracks: usize, block: usize, blocks: usize, which: u32) -> Report
         .to_vec(),
     };
     let code = [
-        fx2::ECHO,
-        fx2::DRUM_BUSS,
-        fx2::ROAR,
-        fx2::ROAR,
-        fx2::SHIFTER,
-        fx2::SHIFTER,
-        fx2::VOCODER,
-        fx2::HYBRID,
-        fx2::HYBRID,
+        echo::CODE,
+        drum_buss::CODE,
+        roar::CODE,
+        roar::CODE,
+        shifter::CODE,
+        shifter::CODE,
+        vocoder::CODE,
+        hybrid::CODE,
+        hybrid::CODE,
     ][(which as usize).min(8)];
     for t in 0..tracks {
         let clip = Clip::whole(1, 0, sample.clone());
@@ -2519,7 +2519,7 @@ fn mix_with_sends(tracks: usize, block: usize, seed: u32) -> (Engine, crate::Con
     (engine, ctl)
 }
 
-// ---- Effects round three (crate::fx3) ----
+// ---- Effects round three (crate::kinds) ----
 
 /// What [`run_fx3`] puts on every track, by `which`, with its kind and numbers.
 /// Every registered kind that has a bench row ([`crate::chain::KindInfo::bench`]): what it is
@@ -2625,11 +2625,11 @@ pub fn run_instrument(
 }
 
 pub fn fx3_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
-    use crate::fx3;
+    use crate::kinds;
     vec![
         (
             "Beat Repeat (every beat, 1/16 grid, variation, pitch decay, filter)",
-            fx3::BEAT_REPEAT,
+            kinds::beat_repeat::CODE,
             crate::beatrepeat::BeatRepeatSettings {
                 on: true,
                 interval: 1.0,
@@ -2648,7 +2648,7 @@ pub fn fx3_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
         ),
         (
             "Grain Delay (60 Hz grains, spray, random pitch, feedback)",
-            fx3::GRAIN_DELAY,
+            kinds::grain_delay::CODE,
             crate::graindelay::GrainDelaySettings {
                 on: true,
                 pitch: 7.0,
@@ -2662,7 +2662,7 @@ pub fn fx3_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
         ),
         (
             "Amp (Heavy: three stages, tone stack, power stage)",
-            fx3::AMP,
+            kinds::amp::CODE,
             crate::amp::AmpSettings {
                 on: true,
                 model: crate::amp::AmpModel::Heavy,
@@ -2674,11 +2674,11 @@ pub fn fx3_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
         ),
         (
             "Cabinet (4x12, far: nine sections and the room)",
-            fx3::CABINET,
-            crate::amp::CabinetSettings {
+            kinds::cabinet::CODE,
+            crate::kinds::cabinet::CabinetSettings {
                 on: true,
-                speaker: crate::amp::Speaker::FourByTwelve,
-                position: crate::amp::MicPosition::Far,
+                speaker: crate::kinds::cabinet::Speaker::FourByTwelve,
+                position: crate::kinds::cabinet::MicPosition::Far,
                 ..Default::default()
             }
             .to_floats()
@@ -2686,7 +2686,7 @@ pub fn fx3_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
         ),
         (
             "Corpus (plate, 24 modes, filtered input)",
-            fx3::CORPUS,
+            kinds::corpus::CODE,
             crate::corpus::CorpusSettings {
                 on: true,
                 body: crate::corpus::Body::Plate,
@@ -2699,7 +2699,7 @@ pub fn fx3_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
         ),
         (
             "Spectral Resonator (24 partials, unison 4)",
-            fx3::SPECTRAL_RESONATOR,
+            kinds::spectral_resonator::CODE,
             crate::spectral::SpectralResonatorSettings {
                 on: true,
                 unison: 4.0,
@@ -2710,7 +2710,7 @@ pub fn fx3_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
         ),
         (
             "Spectral Time (frozen, delay with feedback, tilt, spray, shift)",
-            fx3::SPECTRAL_TIME,
+            kinds::spectral_time::CODE,
             crate::spectral::SpectralTimeSettings {
                 on: true,
                 freeze: true,
@@ -2809,16 +2809,20 @@ pub fn run_device_auto(
     time(&mut engine, tracks, block, blocks, &mut left, &mut right)
 }
 
-// ---- Round four (crate::fx4, crate::modulators, analog.rs, electric.rs, Simpler modes) ----
+// ---- Round four (crate::kinds, crate::modulators, analog.rs, electric.rs, Simpler modes) ----
 
 /// What [`run_fx4`] puts on every track, by `which`, with its kind and numbers: the round-four
 /// effects, then the modulators (each mapped to a device after it: see [`run_modulator`]).
 pub fn fx4_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
-    use crate::fx4::*;
+    use crate::kinds::erosion::*;
+    use crate::kinds::pedal::*;
+    use crate::kinds::resonators::*;
+    use crate::kinds::vinyl::*;
+    use crate::kinds::{erosion, pedal, resonators, spectrum, vinyl};
     vec![
         (
             "Pedal (fuzz, full gain, tone stack, sub)",
-            PEDAL,
+            pedal::CODE,
             PedalSettings {
                 on: true,
                 kind: PedalKind::Fuzz,
@@ -2834,7 +2838,7 @@ pub fn fx4_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
         ),
         (
             "Erosion (wide noise)",
-            EROSION,
+            erosion::CODE,
             ErosionSettings {
                 on: true,
                 mode: ErosionMode::WideNoise,
@@ -2846,7 +2850,7 @@ pub fn fx4_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
         ),
         (
             "Vinyl Distortion (tracing, pinch, crackle)",
-            VINYL,
+            vinyl::CODE,
             VinylSettings {
                 on: true,
                 pinch_drive: 0.6,
@@ -2859,7 +2863,7 @@ pub fn fx4_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
         ),
         (
             "Resonators (five, filtered input)",
-            RESONATORS,
+            resonators::CODE,
             ResonatorsSettings {
                 on: true,
                 filter: 2,
@@ -2868,7 +2872,7 @@ pub fn fx4_rows() -> Vec<(&'static str, u16, Vec<f32>)> {
             .to_floats()
             .to_vec(),
         ),
-        ("Spectrum (probe)", SPECTRUM, vec![1.0, 1.0]),
+        ("Spectrum (probe)", spectrum::CODE, vec![1.0, 1.0]),
     ]
 }
 

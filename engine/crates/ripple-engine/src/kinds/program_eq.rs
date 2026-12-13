@@ -16,6 +16,7 @@
 //!
 //! Nothing is allocated.
 
+use ripple_device_sdk::{Check, Field, Manifest, Saved, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::devices::fast_tanh;
 use crate::fx::{db_to_gain, Biquad, Coefs};
@@ -26,9 +27,54 @@ use crate::instrument::InstrumentInfo;
 pub const CODE: u16 = 123;
 pub const FLOATS: usize = PROGRAM_EQ_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/programEq.js`) and the plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 123,
+    key: "programEq",
+    name: "Program EQ",
+    role: crate::chain::Role::Audio,
+    about: "A broad, gentle EQ of the passive kind. Boost and cut the lows at the same frequency to lift the deep end and scoop just above it. A high bell with a width, a high cut and a warm output stage finish it.",
+    fields: &[
+        Field::flag("on", "On", true),
+        Field::choice("lowFreq", "Low Freq", &["20", "30", "60", "100"], 2).saved(Saved::NumericChoice),
+        Field::linear("lowBoost", "Low boost", 0.0, 10.0, 0.0, "")
+            .param("Program EQ low boost"),
+        Field::linear("lowCut", "Low cut", 0.0, 10.0, 0.0, "")
+            .param("Program EQ low cut"),
+        Field::choice("highFreq", "High Freq", &["3000", "4000", "5000", "8000", "10000", "12000", "16000"], 3).saved(Saved::NumericChoice),
+        Field::linear("highBoost", "High boost", 0.0, 10.0, 0.0, "")
+            .param("Program EQ high boost"),
+        Field::linear("highWidth", "High width", 0.0, 1.0, 0.5, "%")
+            .param("Program EQ high width"),
+        Field::choice("cutFreq", "Cut Freq", &["5000", "10000", "20000"], 1).saved(Saved::NumericChoice),
+        Field::linear("highCut", "High cut", 0.0, 10.0, 0.0, "")
+            .param("Program EQ high cut"),
+        Field::linear("drive", "Warmth", 0.0, 1.0, 0.0, "%")
+            .param("Program EQ warmth"),
+        Field::linear("output", "Output", -18.0, 18.0, 0.0, "dB")
+            .param("Program EQ output"),
+    ],
+    presets: &[
+        ("Low End Trick", &[("lowFreq", Value::Num(60.0)), ("lowBoost", Value::Num(5.0)), ("lowCut", Value::Num(4.0))]),
+        ("Kick Thump", &[("lowFreq", Value::Num(30.0)), ("lowBoost", Value::Num(6.0)), ("highFreq", Value::Num(4000.0)), ("highBoost", Value::Num(2.0))]),
+        ("Vocal Air", &[("highFreq", Value::Num(12000.0)), ("highBoost", Value::Num(4.0)), ("highWidth", Value::Num(0.8)), ("drive", Value::Num(0.2))]),
+        ("Silky Top", &[("highFreq", Value::Num(10000.0)), ("highBoost", Value::Num(3.0)), ("highWidth", Value::Num(1.0)), ("cutFreq", Value::Num(20000.0)), ("highCut", Value::Num(2.0))]),
+        ("Warm Master", &[("lowFreq", Value::Num(30.0)), ("lowBoost", Value::Num(2.0)), ("highFreq", Value::Num(16000.0)), ("highBoost", Value::Num(2.0)), ("highWidth", Value::Num(1.0)), ("drive", Value::Num(0.35))]),
+        ("Vintage Dull", &[("cutFreq", Value::Num(5000.0)), ("highCut", Value::Num(6.0)), ("drive", Value::Num(0.6))]),
+    ],
+    check: Check {
+        card: "program-eq",
+        heard: &[("output", Value::Num(-18.0))],
+    },
+    round_trip: Some(|v| ProgramEqSettings::from_floats(v).to_floats().to_vec()),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "programEq", FLOATS, Role::Audio, |m| {
     Box::new(ProgramEqUnit(ProgramEq::at_rate(m.sample_rate)))
 })
+.manifest(&MANIFEST)
 .bench("Program EQ (low boost and cut, high bell, warmth)", || {
     ProgramEqSettings {
         low_boost: 6.0,
