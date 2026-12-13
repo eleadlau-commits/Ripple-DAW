@@ -138,8 +138,7 @@ impl Net {
             }
             sent.extend(out.into_iter().map(|o| (to, o)));
         }
-        for i in 0..n {
-            let node = &mut self.nodes[i];
+        for (i, node) in self.nodes.iter_mut().enumerate() {
             if node.gone {
                 continue;
             }
@@ -294,8 +293,8 @@ fn tempo_1_tempo_changes_cross_both_ways_before_and_after_playback_starts() {
     for (who, bpm) in [(0, 140.0), (1, 96.5), (0, 120.0)] {
         net.set_tempo(who, bpm);
         net.run(300 * MS);
-        for i in 0..2 {
-            assert!(same(net.nodes[i].app.bpm, bpm), "Ripple {i} at {bpm}");
+        for (i, n) in net.nodes.iter().enumerate() {
+            assert!(same(n.app.bpm, bpm), "Ripple {i} at {bpm}");
         }
         let d = net.apart_ms(0, 1, 4.0);
         assert!(d.abs() < 1.0, "{d} ms apart after {bpm} bpm");
