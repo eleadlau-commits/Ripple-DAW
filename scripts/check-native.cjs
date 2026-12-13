@@ -12,6 +12,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
 
 (async () => {
   const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  require('./strict-song.cjs')(browser);
   const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));

@@ -513,6 +513,12 @@ follow), an instrument preset 620-670 µs, a modulator mapping 130 µs. M30 also
 device command's write cheaper (only the track it changes is copied): a device set 55 → 26-30
 µs, a move 56 → 28-31 µs.
 
+M31's families (`--example bench`, a 500-track song with an EQ and a compressor on every track):
+a MIDI-mapped fader 10 µs, a mapping added 64-68 µs, a Custom Layout pad 47-57 µs, a
+1,000-value crossfader glide as one live step 7 ms (undone and redone in 0.1 ms); a mapped EQ
+gain or a compressor field 440-620 µs, which is setDevice's own cost in a song that long (it
+reads the track's devices and the song's uids; 25-30 µs with 64 tracks).
+
 Undo of 200 steps takes under 0.1 ms. Opening and saving the 12,000-clip song (4 MB) take about
 80 and 45 ms.
 
