@@ -56,7 +56,13 @@ Double-click the waveform to add a warp marker, then drag its handle to stretch 
 
 ## MIDI clips and the piano roll
 
-Double-click a MIDI clip (or press **Ctrl+Shift+E**) to open it in the piano roll. Double-click to add or remove a note, drag notes to move them, drag their right edge to change their length, and Alt-drag to change velocity. **B** turns on Draw mode. **Ctrl+U** quantises. The velocity lane underneath edits how hard notes are played, and the controller lane edits pitch bend, the mod wheel and any CC. **Esc** closes it.
+Double-click a MIDI clip (or select it and press **Ctrl+Shift+E**) to open it in the piano roll. Double-click to add or remove a note, drag notes to move them, drag their right edge to change their length, and Alt-drag to change velocity. **B** turns on Draw mode. **Ctrl+U** quantises. The velocity lane underneath edits how hard notes are played, and the controller lane edits pitch bend, the mod wheel and any CC. **Esc** closes it. When the window is narrow, the toolbar's last buttons move into its **⋯** menu.
+
+Notes are named as in Live: middle C (note 60) is C3, so a kick on note 36 is C1. The roll, the step sequencer, the Drum Rack and every device card use the same names.
+
+### Drum clips
+
+A clip on a Drum Rack (or a Drum Synth kit) opens folded to the rack's pads: one row per pad, named after its sound, the lowest pad at the bottom. Draw on a row and that pad plays. The generators, such as Euclid, start on the kick pad. **Alt+F** folds any clip to the rows that hold notes.
 
 The step sequencer (**Steps** in the piano roll, or **Alt+S**) shows a clip as a grid of steps, a lane per drum or one melodic lane.
 

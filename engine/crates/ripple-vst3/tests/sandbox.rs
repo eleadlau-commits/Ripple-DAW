@@ -170,9 +170,11 @@ fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
     assert_eq!(CALLS.with(|c| c.get()), 0, "the audio half allocated");
 
     // A plug-in that stalls once (8 ms, hidden parameter 7) inside a callback: that block is
-    // bypassed at its limit (256 frames and a millisecond: 6.3 ms; the callback's share is
-    // longer here), and the next waits for the late answer and then plays, rather than being
-    // lost too. Nothing allocates.
+    // stood in for at its limit (256 frames and a millisecond: 6.3 ms; the callback's share is
+    // longer here) with its own last sound, not its dry input (M26). The next, inside a
+    // callback while the child is still on the late block, is stood in for at once: the
+    // callback doesn't wait for it. Once the child is back, the block after plays (crossfaded
+    // in from the stand-in). Nothing allocates.
     let late = ctl.late();
     let x = vec![0.5f32; 256];
     let y: Vec<f32> = x.iter().map(|v| -v).collect();
@@ -187,25 +189,48 @@ fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
     let [_, expect] = expect;
     let (mut l2, mut r2) = (x.clone(), y.clone());
     let (mut l3, mut r3) = (x.clone(), y.clone());
+    let (mut l4, mut r4) = (x.clone(), y.clone());
+    // What it played last (0.5 through the gain at 0.5, as set above).
+    let last = l[127];
     WATCHING.with(|w| w.set(true));
     sandbox::begin_callback(1024);
     let start = Instant::now();
     boxed.process(&t, &[], &mut l2, &mut r2);
     let first = start.elapsed();
     sandbox::end_callback();
-    let dry = l2 == x;
     sandbox::begin_callback(1024);
+    let start = Instant::now();
     boxed.process(&t, &[], &mut l3, &mut r3);
+    let second = start.elapsed();
+    sandbox::end_callback();
+    WATCHING.with(|w| w.set(false));
+    std::thread::sleep(Duration::from_millis(10));
+    WATCHING.with(|w| w.set(true));
+    sandbox::begin_callback(1024);
+    boxed.process(&t, &[], &mut l4, &mut r4);
     sandbox::end_callback();
     WATCHING.with(|w| w.set(false));
     assert_eq!(CALLS.with(|c| c.get()), 0, "the audio half allocated");
-    assert!(dry, "the stalled block is bypassed ({first:?})");
     assert!(
         first < Duration::from_millis(8),
         "within its limit: {first:?}"
     );
-    assert_eq!(ctl.late(), late + 1, "only the stalled block is lost");
-    assert_eq!((l3, r3), expect, "the next block plays");
+    assert!(
+        l2.iter().all(|v| (v - last).abs() < 1e-6),
+        "the stalled block is its last sound, not dry ({:?} against {last})",
+        &l2[..4]
+    );
+    assert!(
+        second < Duration::from_millis(1),
+        "the callback doesn't wait for a child that is behind: {second:?}"
+    );
+    assert_eq!(ctl.late(), late + 2, "the stalled block and the one after");
+    let x = sandbox::conceal::XFADE;
+    assert_eq!(
+        (&l4[x..], &r4[x..]),
+        (&expect.0[x..], &expect.1[x..]),
+        "then it plays"
+    );
 
     // How long a block takes there and back, against the plug-in in the app itself.
     let mut time = |p: &mut dyn Plugin| {
@@ -221,7 +246,7 @@ fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
     };
     let (a, b) = (time(&mut local), time(&mut boxed));
     println!("a 128-frame block: {a:?} in the app, {b:?} in a sandbox");
-    assert_eq!(ctl.late(), late + 1, "no other block went unanswered");
+    assert_eq!(ctl.late(), late + 2, "no other block went unanswered");
     // And paced as the audio interface paces it (a block every 2.7 ms: the child has gone to
     // sleep by the next one, so this counts waking it).
     let mut worst = Duration::ZERO;
@@ -240,25 +265,26 @@ fn a_sandboxed_plugin_sounds_the_same_and_survives_its_crash() {
         ctl.late()
     );
 
-    // It crashes: the host goes on, the effect is bypassed (its input passes on), and the
-    // control half says so.
+    // It crashes: the host goes on, the effect is stood in for and then bypassed (its input
+    // passes on, M26: after the stand-in's hold and fade), and the control half says so.
     ctl.set_param(5, 1.0);
     let start = Instant::now();
-    let (l, r) = block(&mut boxed, 1.0, &[]);
-    assert!(
-        l.iter().all(|x| *x == 1.0) && r.iter().all(|x| *x == -1.0),
-        "bypassed"
-    );
+    block(&mut boxed, 1.0, &[]);
     assert!(start.elapsed() < Duration::from_millis(50), "bounded wait");
     let until = Instant::now() + Duration::from_secs(5);
     while !ctl.crashed() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(ctl.crashed(), "it says it crashed");
-    for _ in 0..10 {
+    for i in 0..10 {
         let start = Instant::now();
-        let (l, _) = block(&mut boxed, 1.0, &[]);
-        assert!(l.iter().all(|x| *x == 1.0));
+        let (l, r) = block(&mut boxed, 1.0, &[]);
+        if (i + 1) * 128 >= sandbox::conceal::HOLD + sandbox::conceal::FADE {
+            assert!(
+                l.iter().all(|x| *x == 1.0) && r.iter().all(|x| *x == -1.0),
+                "bypassed"
+            );
+        }
         assert!(
             start.elapsed() < Duration::from_millis(5),
             "no wait once it's gone"
@@ -572,7 +598,8 @@ fn a_run_of_sandboxes_hands_the_block_on_and_sounds_the_same() {
     let before: Vec<u64> = ctls.iter().map(|c| c.late()).collect();
 
     // The middle one stalls (8 ms): the first is heard, the middle is late and the last
-    // never gets the block; both bypassed (gains: the first's result passes on).
+    // never gets the block; both stand in with their own last sound (M26), so the run plays
+    // its last block's sound on from where it was, not the first's result.
     boxed[1].set_param_at(7, 0, 0.8);
     let (mut l, mut r) = (x.clone(), y.clone());
     let start = Instant::now();
@@ -591,7 +618,20 @@ fn a_run_of_sandboxes_hands_the_block_on_and_sounds_the_same() {
         drop(c);
         (l, r)
     };
-    assert_eq!((l, r), first, "the first's result");
+    assert_ne!((&l, &r), (&first.0, &first.1), "not the first's result");
+    // The run's last block (in real time: the input times the three gains) mirrored at its
+    // end: it goes on from its last frame.
+    let heard: Vec<f32> = x.iter().map(|v| v * 0.3 * 0.7 * 0.45).collect();
+    let slope = (heard[n - 1] - heard[n - 2]).abs();
+    assert!(
+        (l[0] - heard[n - 1]).abs() <= 2.0 * slope + 1e-4,
+        "{} goes on from {}",
+        l[0],
+        heard[n - 1]
+    );
+    let lost_at = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let (a, b) = (lost_at(&l), lost_at(&heard));
+    assert!((a / b - 1.0).abs() < 0.5, "its level: {a} against {b}");
     let late: Vec<u64> = ctls.iter().map(|c| c.late()).collect();
     let lost: Vec<u64> = late.iter().zip(&before).map(|(a, b)| a - b).collect();
     assert_eq!(lost, [0, 1, 1], "the middle late, the last never asked");
@@ -604,10 +644,20 @@ fn a_run_of_sandboxes_hands_the_block_on_and_sounds_the_same() {
         let (mut l, mut r) = (x.clone(), y.clone());
         if play(&mut boxed, &mut l, &mut r) {
             again += 1;
-            assert!(l
+            let bad = l
                 .iter()
                 .zip(&x)
-                .all(|(a, b)| (a - b * 0.3 * 0.7 * 0.45).abs() < 1e-3));
+                .position(|(a, b)| (a - b * 0.3 * 0.7 * 0.45).abs() >= 1e-3);
+            assert!(
+                bad.is_none(),
+                "frame {bad:?}: {:?} against {:?}, late {:?}",
+                &l[..6],
+                x[..6]
+                    .iter()
+                    .map(|v| v * 0.3 * 0.7 * 0.45)
+                    .collect::<Vec<_>>(),
+                ctls.iter().map(|c| c.late()).collect::<Vec<_>>()
+            );
         }
         std::thread::sleep(Duration::from_millis(3));
     }

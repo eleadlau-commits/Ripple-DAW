@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as L from '../../../core/lite.js';
 import { referenceMarkdown } from '../../../core/devices/about.js';
-import { PAGES, parseBlocks, inline, linksOf, resolveLink, anchorsOf, search, shortcutsMarkdown, plain, slug } from './manual.js';
+import { PAGES, parseBlocks, inline, linksOf, resolveLink, anchorsOf, search, shortcutsMarkdown, plain, slug, LIVE_KEYS } from './manual.js';
 import { shortcutGroup } from './help.js';
 import { keyLabel } from './keymap.js';
 import { parseChangelog } from './firstrun.js';
@@ -101,6 +101,7 @@ test('the shortcut sheet lists the commands that have keys, grouped, with their 
   assert.match(md, /## Piano roll\n\n- `Ctrl\+U`: Piano roll: Quantise/);
   assert.match(md, /- `↑`, `Shift\+↑`: Tempo up/);
   assert.ok(!md.includes('Flatten'));
+  assert.ok(md.includes(LIVE_KEYS), 'the sheet has the Live keys note');
   assert.equal(shortcutGroup({ id: 'session-full' }), 'Session View');
   assert.equal(shortcutGroup({ id: 'help' }), 'Views and panels');
   assert.equal(shortcutGroup({ id: 'save' }), 'Song and files');
@@ -173,6 +174,23 @@ test('every key the manual names in bold is a command\'s default key, or one a v
   assert.ok(KEY.test('Ctrl+Shift+Delete') && KEY.test('?') && KEY.test('←') && !KEY.test('Mix') && !KEY.test('+'));
 });
 
+// Live's keys, from its manual's Live Keyboard Shortcuts (Windows): the command each is on here,
+// as the shortcut sheet's note says.
+const LIVE = { 'Ctrl+T': 'insert-track', 'Ctrl+Shift+T': 'insert-midi-track', 'Ctrl+Alt+T': 'add-return', 'Ctrl+N': 'new', 'Ctrl+Alt+U': 'take-lanes' };
+
+test('Live\'s keys do what they do in Live, and the sheet\'s note names only those', () => {
+  for (const [key, id] of Object.entries(LIVE)) {
+    const on = COMMANDS.filter((c) => c.keys.includes(key)).map((c) => c.id);
+    assert.deepEqual(on, [id], `${key} is ${id}, as in Live`);
+    assert.equal(COMMANDS.find((c) => c.id === id).keys[0], key, `${id} shows Live's key first`);
+  }
+  const named = inline(LIVE_KEYS).filter((r) => r.b != null && KEY.test(r.b)).map((r) => r.b);
+  assert.deepEqual(named.sort(), Object.keys(LIVE).sort());
+  // The old keys stay where they are free.
+  assert.deepEqual(COMMANDS.find((c) => c.id === 'new').keys, ['Ctrl+N', 'Alt+N']);
+  assert.deepEqual(COMMANDS.find((c) => c.id === 'insert-midi-track').keys, ['Ctrl+Shift+T', 'Ctrl+Alt+Shift+T']);
+});
+
 test('every command the manual sends you to the palette for exists', () => {
   // A bold name followed by "(palette)" or "(in the palette)", or "run **Name**": a command whose
   // name starts with it (its id is what the palette runs).
@@ -219,6 +237,16 @@ const MERGED = {
     ['W6 Docs that stay current', /manual is up to date/],
     ['W7 Sandbox cost', /play as a run/],
     ['W8 Live 13\'s small gaps', /Drum Synth gets Rimshot/],
+  ],
+  M26: [
+    ['W1 Sound from the first song', /play in the startup song/],
+    ['W2 Drum programming', /folded to its pads/],
+    ['W3 One octave convention and Live\'s keys', /middle C is C3/],
+    ['W4 A device panel that fits', /Patch editor floats inside the window/],
+    ['W5 Sandboxes under load', /late sandbox no longer holds up the song/],
+    ['W6 A hardware-test kit', /Report a problem saves a zip/],
+    ['W7 The Live user\'s first song as a check', /Drum Synth's default level/],
+    ['W8 Docs and lessons', /lesson, Beat from Empty/],
   ],
 };
 

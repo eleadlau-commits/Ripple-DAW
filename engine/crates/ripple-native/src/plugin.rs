@@ -34,6 +34,15 @@ impl Control {
         }
     }
 
+    /// Blocks its sandbox answered too late (stood in for), and every block it played: (0, 0)
+    /// in the app.
+    pub fn late(&self) -> (u64, u64) {
+        match self {
+            Control::Local(_) => (0, 0),
+            Control::Sandboxed(p) => (p.late(), p.blocks()),
+        }
+    }
+
     pub fn params(&self) -> Vec<Param> {
         match self {
             Control::Local(p) => p.params(),

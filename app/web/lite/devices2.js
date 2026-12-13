@@ -4,6 +4,7 @@
 // is a number box you drag, which sounds while you drag and makes one undo step when let go.
 
 import * as L from '../../../core/lite.js';
+import { noteName } from '../../../core/lite.js';
 
 const hz = (f) => (Math.abs(f) >= 1000 ? `${(f / 1000).toFixed(Math.abs(f) >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -11,8 +12,6 @@ const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFi
 const pct = (v) => `${Math.round(v * 100)}%`;
 const st = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} st`;
 const signed = (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`;
-const NOTE = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-const noteName = (n) => `${NOTE[Math.round(n) % 12]}${Math.floor(Math.round(n) / 12) - 2}`;
 
 // Echo times in beats, as note values (T triplet, . dotted).
 export const ECHO_TIMES = [

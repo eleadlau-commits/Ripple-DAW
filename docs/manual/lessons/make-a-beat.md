@@ -4,7 +4,7 @@ Add drum hits to the Beat template in the piano roll.
 
 ## Open the drum clip
 
-Double-click the Beat clip on the Drums track. The piano roll opens below, one row per drum.
+Click the Beat clip on the Drums track and press **Ctrl+Shift+E**, or double-click it. The piano roll opens below, one named row per pad.
 
 ## Add hits
 

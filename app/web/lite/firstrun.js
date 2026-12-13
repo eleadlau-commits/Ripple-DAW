@@ -8,6 +8,7 @@
 // shows it anyway. The check scripts open ?demo, so they never meet it.
 
 import { TEMPLATES } from './templates/index.js';
+import { audioInUse } from './report.js';
 
 export const KEYS = { done: 'ripple-lite:firstrun', tour: 'ripple-lite:tour', seen: 'ripple-lite:news-seen', sink: 'ripple-lite:sink' };
 
@@ -166,6 +167,7 @@ export function createFirstRun({ engine, midi, openTemplate, toast, store = glob
     const body = el('div', 'fr-body');
     c.append(body);
     if (native) { driverPicker(body); midiInputs(body); } else { outputPicker(body); webMidi(body); }
+    inUse(body);
     const row = el('div', 'fr-row');
     if (flow.dataset.only) row.append(button('Done', 'on fr-next', closeFlow));
     else row.append(button('Skip setup', 'ghost fr-skip', skipFlow), button('Next', 'on fr-next', startStep));
@@ -200,6 +202,22 @@ export function createFirstRun({ engine, midi, openTemplate, toast, store = glob
     };
     field.append(sel, note);
     body.append(field);
+  }
+
+  // The line that says what actually plays: the driver and the buffer it runs at (the desktop
+  // app measures it), or the browser's output and its latency. Kept current while it shows.
+  function inUse(body) {
+    const line = el('small', 'fr-note fr-inuse');
+    body.prepend(line);
+    const fill = () => {
+      if (!line.isConnected && line.dataset.filled) return;
+      line.dataset.filled = '1';
+      const sel = flow?.querySelector('.fr-output');
+      const output = sel && sel.value ? sel.selectedOptions[0]?.textContent : '';
+      line.textContent = audioInUse({ native: !!engine.native, info: globalThis.__RIPPLE_NATIVE__ || {}, audio: engine.status?.audio, ctx: engine.native ? null : engine.ctx, output });
+      setTimeout(fill, 500);
+    };
+    fill();
   }
 
   // The desktop app's MIDI inputs, each on or off (the app keeps the choice).

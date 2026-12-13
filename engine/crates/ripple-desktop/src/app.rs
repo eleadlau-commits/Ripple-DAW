@@ -1,3 +1,4 @@
+use crate::report::{self, FrameMeter, Log};
 use ripple_native::export::{
     list_project, project_path, render_export_stems, render_realtime, write_export, write_project,
     OfflineBuild, Rendered,
@@ -56,6 +57,14 @@ fn projects_dir() -> PathBuf {
         .map(|h| PathBuf::from(h).join("Documents"))
         .unwrap_or_else(std::env::temp_dir)
         .join("Ripple Workspace")
+}
+
+/// Shows a file selected in an Explorer window (a problem report, just saved).
+fn show_in_explorer(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn();
 }
 
 /// Opens a file with the program Windows opens its kind with (a `.pd` file: Pure Data).
@@ -195,6 +204,8 @@ enum UserEvent {
     Rendered(Result<usize, String>),
     /// An export's song is being built: the next few of its messages (plug-ins load here).
     OfflineStep,
+    /// The page's Report a problem asked for the app's part (report.rs).
+    Report,
     /// The UI benchmark finished (`RIPPLE_BENCH_UI`): close the app.
     Quit,
 }
@@ -365,6 +376,14 @@ pub fn run() -> Result<(), String> {
     let (backend, engine) = Backend::new(config(4096));
     let backend = Arc::new(Mutex::new(backend));
     let buffer = saved_buffer();
+    // What the app does with the interface, MIDI and plug-ins, for a problem report.
+    let log = Arc::new(Log::default());
+    log.add(format!(
+        "Ripple Workspace {} starting ({} {})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
 
     // The interface: the driver chosen last time (the first-run flow), else the default;
     // inputs too where there are any.
@@ -379,6 +398,8 @@ pub fn run() -> Result<(), String> {
     }
     tries.extend([(None, true), (None, false)]);
     let mut opened = Err(String::new());
+    // Why a driver didn't open, for the first-run line and the report.
+    let mut open_errors: Vec<String> = Vec::new();
     for (name, record) in tries {
         // An engine that went into a failed attempt is gone with it: a fresh one.
         let e = engine.take().unwrap_or_else(|| {
@@ -387,8 +408,24 @@ pub fn run() -> Result<(), String> {
             e
         });
         opened = audio::Audio::start(name, audio::Options { buffer, record }, e);
-        if opened.is_ok() {
-            break;
+        let which = name.unwrap_or("the default driver");
+        let how = if record {
+            "with inputs"
+        } else {
+            "outputs only"
+        };
+        match &opened {
+            Ok(a) => {
+                log.add(format!(
+                    "audio: opened {} at {buffer} frames, {how}",
+                    a.device_name()
+                ));
+                break;
+            }
+            Err(e) => {
+                log.add(format!("audio: {which} ({how}) didn't open: {e}"));
+                open_errors.push(format!("{which} ({how}): {e}"));
+            }
         }
     }
     let audio = opened.map_err(|e| format!("The audio interface could not be opened: {e}"))?;
@@ -447,6 +484,11 @@ pub fn run() -> Result<(), String> {
         m.set_off(names_of(&read_settings()["midiOff"]));
     }
     let mut midi_ok = midi_in.as_mut().is_some_and(|m| m.refresh().is_ok());
+    match midi_in.as_ref() {
+        Some(m) if midi_ok => log.add(format!("midi: inputs {:?}", m.inputs())),
+        Some(_) => log.add("midi: the inputs couldn't be listed"),
+        None => log.add("midi: no native MIDI; the page's Web MIDI takes over"),
+    }
     // MIDI clock in: to the page, which follows it (midiclock.js).
     // Each message carries the beat the engine was heard on at its stamp (`beat`, while the
     // transport rolls), so the page's phase lock compares the two at one instant.
@@ -527,6 +569,7 @@ pub fn run() -> Result<(), String> {
     let rendered_loop = rendered.clone();
     // Separate to Stems: Demucs through ONNX Runtime on this machine, a job per recording.
     let stem_jobs = Arc::new(ripple_plugin_stems::jobs::Jobs::default());
+    let log_proto = log.clone();
     let webview = WebViewBuilder::new()
         .with_initialization_script(format!(
             "window.__RIPPLE_NATIVE__ = {};{}",
@@ -536,6 +579,10 @@ pub fn run() -> Result<(), String> {
                 // The ASIO drivers there are and the one open (the first-run flow picks).
                 "devices": audio::device_names().unwrap_or_default(),
                 "device": audio.lock().unwrap().device_name(),
+                // The driver asked for (last time's), and why any didn't open: the first-run
+                // line says so when another is in use.
+                "wanted": saved_device,
+                "openErrors": open_errors,
             }),
             // The UI benchmark (app/web/lite/bench-ui.js), when started with RIPPLE_BENCH_UI.
             if std::env::var_os("RIPPLE_BENCH_UI").is_some() { "window.__RIPPLE_BENCH__ = true;" } else { "" }
@@ -644,6 +691,30 @@ pub fn run() -> Result<(), String> {
                 (method, "/stems" | "/stems/model" | "/stems/result") => {
                     stems_route(&stem_jobs, method, &path, req.uri().query().unwrap_or(""), req.body())
                 }
+                ("POST", "/report") => {
+                    // A problem report the page made (report.js): saved in Documents\Ripple
+                    // Workspace\Problem reports and shown in Explorer. Nothing is sent anywhere.
+                    let name = req
+                        .uri()
+                        .query()
+                        .and_then(|q| places::query_param(q, "name"))
+                        .unwrap_or_default();
+                    let written = report::report_path(&projects_dir(), &name)
+                        .ok_or_else(|| "a report needs a name".to_string())
+                        .and_then(|p| write_export(&p, req.body()).map_err(|e| e.to_string()));
+                    match written {
+                        Ok(p) => {
+                            log_proto.add(format!("report: saved {}", p.display()));
+                            show_in_explorer(&p);
+                            respond(
+                                StatusCode::OK,
+                                "application/json",
+                                json!({ "path": p.to_string_lossy() }).to_string().into_bytes(),
+                            )
+                        }
+                        Err(e) => respond(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", e.into_bytes()),
+                    }
+                }
                 ("GET", "/takes") => {
                     let takes = b_proto.lock().unwrap().take_takes();
                     respond(
@@ -742,6 +813,10 @@ pub fn run() -> Result<(), String> {
                         return;
                     }
                     _ => {}
+                }
+                if v["type"] == "report" {
+                    let _ = reply.send_event(UserEvent::Report);
+                    return;
                 }
                 if v["type"] == "rendercancel" {
                     cancel_ipc.store(true, Ordering::Relaxed);
@@ -871,6 +946,10 @@ pub fn run() -> Result<(), String> {
     let resize = event_loop.create_proxy();
     let steps = event_loop.create_proxy();
     let mut editors: HashMap<WindowId, EditorWindow> = HashMap::new();
+    // The buffer the driver actually runs at, measured from its callbacks.
+    let mut meter = FrameMeter::default();
+    // The driver's dropouts and resets as last logged, so the log says when they grow.
+    let (mut logged_late, mut logged_resets) = (0u64, 0u64);
     event_loop.run(move |event, target, flow| {
         *flow = ControlFlow::Wait;
         match event {
@@ -884,6 +963,7 @@ pub fn run() -> Result<(), String> {
                     .open_sandboxed_editor(track, slot, main_hwnd);
                 if let Some(opened) = sandboxed {
                     if let Err(e) = opened {
+                        log.add(format!("plug-in {track}:{slot}: window failed in its sandbox: {e}"));
                         let _ = webview.evaluate_script(&format!(
                             "window.__ripple && window.__ripple({})",
                             json!({ "type": "editorfailed", "track": track, "slot": slot, "message": e })
@@ -932,6 +1012,7 @@ pub fn run() -> Result<(), String> {
                         );
                     }
                     Err(e) => {
+                        log.add(format!("plug-in {track}:{slot}: window failed: {e}"));
                         drop(win);
                         let _ = webview.evaluate_script(&format!(
                             "window.__ripple && window.__ripple({})",
@@ -946,11 +1027,17 @@ pub fn run() -> Result<(), String> {
                 if result.is_ok() {
                     write_setting("device", json!(now));
                 }
+                meter.restart();
+                log.add(match &result {
+                    Ok(()) => format!("audio: switched to {now}"),
+                    Err(e) => format!("audio: {name} didn't open ({e}); {now} stays"),
+                });
                 let answer = json!({ "type": "audiodevice", "name": now, "error": result.err() });
                 let _ = webview
                     .evaluate_script(&format!("window.__ripple && window.__ripple({answer})"));
             }
             Event::UserEvent(UserEvent::MidiOff(off)) => {
+                log.add(format!("midi: inputs off {off:?}"));
                 write_setting("midiOff", json!(off));
                 if let Some(m) = midi_in.as_mut() {
                     m.set_off(off);
@@ -963,6 +1050,11 @@ pub fn run() -> Result<(), String> {
                 if result.is_ok() {
                     write_setting("buffer", json!(frames));
                 }
+                meter.restart();
+                log.add(match &result {
+                    Ok(()) => format!("audio: buffer {now} frames"),
+                    Err(e) => format!("audio: {frames} frames refused ({e}); {now} stays"),
+                });
                 let answer = json!({ "type": "buffer", "frames": now, "error": result.err() });
                 let _ = webview
                     .evaluate_script(&format!("window.__ripple && window.__ripple({answer})"));
@@ -1010,8 +1102,23 @@ pub fn run() -> Result<(), String> {
                 if let Ok(mut a) = audio.lock() {
                     let sh = &a.shared;
                     let ms = |ns: u64| ns as f64 / 1e6;
+                    let frames = meter.update(
+                        std::time::Instant::now(),
+                        sh.callbacks.load(Ordering::Relaxed),
+                    );
+                    let (late, resets) = (
+                        sh.late.load(Ordering::Relaxed),
+                        sh.resets.load(Ordering::Relaxed),
+                    );
+                    if late > logged_late || resets > logged_resets {
+                        log.add(format!("audio: {late} dropouts, {resets} driver resets so far"));
+                        (logged_late, logged_resets) = (late, resets);
+                    }
                     status["audio"] = json!({
                         "buffer": a.options.buffer,
+                        // Frames per callback as measured (the driver's own buffer).
+                        "frames": frames,
+                        "device": a.device_name(),
                         "inMs": ms(sh.in_latency_ns.load(std::sync::atomic::Ordering::Relaxed)),
                         "outMs": ms(sh.out_latency_ns.load(std::sync::atomic::Ordering::Relaxed)),
                         "late": sh.late.load(std::sync::atomic::Ordering::Relaxed),
@@ -1022,6 +1129,7 @@ pub fn run() -> Result<(), String> {
                         .unwrap()
                         .set_record_offset(a.shared.record_offset());
                     if let Err(e) = a.poll() {
+                        log.add(format!("audio: reopening after a driver reset failed: {e}"));
                         let _ = webview.evaluate_script(&format!(
                             "window.__ripple && window.__ripple({})",
                             json!({ "type": "error", "message": e })
@@ -1111,12 +1219,57 @@ pub fn run() -> Result<(), String> {
                 offline.borrow_mut().take(); // the export's plug-ins, now their audio is gone
                 let v = match done {
                     Ok(frames) => json!({ "type": "render", "frames": frames }),
-                    Err(e) => json!({ "type": "render", "error": e }),
+                    Err(e) => {
+                        log.add(format!("export: {e}"));
+                        json!({ "type": "render", "error": e })
+                    }
                 };
                 let _ =
                     webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
             }
             Event::UserEvent(UserEvent::Quit) => *flow = ControlFlow::Exit,
+            Event::UserEvent(UserEvent::Report) => {
+                // The app's part of a problem report: its log, the interface as it runs, MIDI,
+                // the plug-ins with their sandboxes and late blocks, and its settings.
+                let audio_now = audio.lock().map(|a| {
+                    let sh = &a.shared;
+                    let n = |x: &std::sync::atomic::AtomicU64| x.load(Ordering::Relaxed);
+                    let callbacks = n(&sh.callbacks);
+                    json!({
+                        "driver": a.device_name(),
+                        "drivers": audio::device_names().unwrap_or_default(),
+                        "rate": 48_000,
+                        "buffer": a.options.buffer,
+                        "measuredFrames": meter.frames,
+                        "inputs": a.options.record,
+                        "inChannels": sh.in_channels.load(Ordering::Relaxed),
+                        "outChannels": sh.out_channels.load(Ordering::Relaxed),
+                        "inMs": n(&sh.in_latency_ns) as f64 / 1e6,
+                        "outMs": n(&sh.out_latency_ns) as f64 / 1e6,
+                        "callbacks": callbacks,
+                        "meanCallbackMs": n(&sh.busy_ns) as f64 / 1e6 / callbacks.max(1) as f64,
+                        "worstCallbackMs": n(&sh.worst_ns) as f64 / 1e6,
+                        "dropouts": n(&sh.late),
+                        "resets": n(&sh.resets),
+                        "inputGaps": n(&sh.input_gaps),
+                    })
+                });
+                let midi_now = midi_in.as_ref().map(|m| {
+                    json!({ "inputs": m.inputs(), "off": m.off(), "mpe": m.mpe(), "listed": midi_ok })
+                });
+                let v = json!({
+                    "type": "report",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "log": log.lines(),
+                    "audio": audio_now.unwrap_or(Value::Null),
+                    "midi": midi_now,
+                    "sync": sync.lock().map(|s| s.status()).unwrap_or(Value::Null),
+                    "plugins": backend.lock().unwrap().plugin_report(),
+                    "settings": read_settings(),
+                });
+                let _ =
+                    webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));
+            }
             Event::UserEvent(UserEvent::Reply(v)) => {
                 let _ =
                     webview.evaluate_script(&format!("window.__ripple && window.__ripple({v})"));

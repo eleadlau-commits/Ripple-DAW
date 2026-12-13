@@ -14,6 +14,7 @@ export const PAGES = [
   ['controllers', 'controllers.md', 'Controllers'],
   ['desktop', 'desktop.md', 'The desktop app'],
   ['device-reference', 'device-reference.md', 'Device reference'],
+  ['testing', 'testing.md', 'Testing on your hardware'],
 ];
 // The panel's own page, made from the commands.
 export const SHORTCUTS = 'shortcuts';
@@ -131,6 +132,10 @@ export const plain = (text) => inline(text).map((r) => r.text ?? r.b ?? r.code ?
 // The shortcut sheet, in Markdown, from the app's commands ([{ id, name, keys }]): a section per
 // group, a line per command that has keys, its keys as they are now. `label(key)` shows a key
 // (keymap.js keyLabel). Commands without keys are left out: the palette (Ctrl+K) finds them.
+// The shortcut sheet's note for people who know Ableton Live: the keys are Live's where Live has
+// them (its manual's Live Keyboard Shortcuts), and notes are named as Live names them.
+export const LIVE_KEYS = '**Live keys:** where Live has a key for something, it is the same here: **Ctrl+T** audio track, **Ctrl+Shift+T** MIDI track, **Ctrl+Alt+T** return track, **Ctrl+N** new song, **Ctrl+Alt+U** take lanes. Notes are named as in Live: middle C (60) is C3.';
+
 export function shortcutsMarkdown(list, label = (k) => k, groupOf = () => 'General') {
   const groups = new Map();
   for (const c of list) {
@@ -139,7 +144,7 @@ export function shortcutsMarkdown(list, label = (k) => k, groupOf = () => 'Gener
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g).push(c);
   }
-  const out = ['# Keyboard shortcuts', '', 'Every command that has keys, on the keys it has now. Change them with **Ctrl+,** (Keyboard shortcuts). The command palette (**Ctrl+K**) finds every command, with keys or without.'];
+  const out = ['# Keyboard shortcuts', '', 'Every command that has keys, on the keys it has now. Change them with **Ctrl+,** (Keyboard shortcuts). The command palette (**Ctrl+K**) finds every command, with keys or without.', '', LIVE_KEYS];
   for (const [g, cs] of groups) {
     out.push('', `## ${g}`, '');
     for (const c of cs) out.push(`- ${c.keys.map((k) => `\`${label(k)}\``).join(', ')}: ${c.name}`);

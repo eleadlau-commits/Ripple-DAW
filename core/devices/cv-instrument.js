@@ -12,7 +12,8 @@
 //     legato, attack, decay (ms), sustain, release (ms), calIn (input), calRun, slot,
 //     calibrated, calA (octaves a volt), calB (log2 Hz at 0 V), cal0..cal10 (cents) }
 import { registerInstrument, kp, num, clamp, pick } from './registry.js';
-import { channelOf, channelPick, volts, ms, pct, desktopNote, poll, lay, noteName, calibrationOf, claimSlot, reserveSlot, boardSlot, CAL_POINTS } from './cv-card.js';
+import { channelOf, channelPick, volts, ms, pct, desktopNote, poll, lay, calibrationOf, claimSlot, reserveSlot, boardSlot, CAL_POINTS } from './cv-card.js';
+import { noteName } from '../notes.js';
 
 export const CV_MOD_SOURCES = ['velocity', 'modWheel', 'pressure', 'envelope', 'bend'];
 const MOD_NAMES = { velocity: 'Velocity', modWheel: 'Mod Wheel', pressure: 'Pressure', envelope: 'Envelope', bend: 'Pitch Bend' };

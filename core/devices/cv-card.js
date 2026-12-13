@@ -8,6 +8,7 @@
 // interface such as an ES-8). Channels are 1-based (0: none); outputs 1/2 are the main pair.
 
 import { num, clamp } from './registry.js';
+import { noteName } from '../notes.js';
 
 export const VOLTS_FULL_SCALE = 10;
 export const CHANNELS = 32; // ripple_engine::external::CHANNELS
@@ -21,9 +22,6 @@ export const volts = (v) => `${v > 0 ? '+' : ''}${v.toFixed(2)} V`;
 export const voltsKnob = (lo = -10, hi = 10) => ({ min: lo, max: hi, step: 0.01, show: volts });
 export const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
 export const pct = (v) => `${Math.round(v * 100)}%`;
-const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-// A note's name as Live writes it (C3 = 60).
-export const noteName = (n) => `${NOTE_NAMES[((Math.round(n) % 12) + 12) % 12]}${Math.floor(Math.round(n) / 12) - 2}`;
 
 // ---- Board slots: one per device that shows a reading, by its song-unique key ----
 //
