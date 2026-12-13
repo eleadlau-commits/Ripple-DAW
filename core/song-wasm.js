@@ -7,23 +7,42 @@
 //   const s = lib.open(text, Date.now());     // or lib.create('Untitled song', Date.now())
 //   s.apply({ cmd: 'addClip', lane: 0, at: 2, media: 'm-1', seconds: 3 });
 //   s.undo(); s.redo(); s.save(); s.snapshot(); s.read({ target: 'room', path: ['tempo'] });
+//   lib.useDevices(deviceSchema(), deviceHook);   // Workspace's device commands (core/song-devices.js)
 
 // A Response is compiled as it downloads (the page waits on this module at startup: M28
 // performance referee); served without the wasm MIME type it is read whole first.
-async function instantiate(source) {
-  if (!(source instanceof Response)) return WebAssembly.instantiate(source, {});
+async function instantiate(source, imports) {
+  if (!(source instanceof Response)) return WebAssembly.instantiate(source, imports);
   if (WebAssembly.instantiateStreaming && /application\/wasm/.test(source.headers.get('content-type') || '')) {
     try {
-      return await WebAssembly.instantiateStreaming(source.clone(), {});
+      return await WebAssembly.instantiateStreaming(source.clone(), imports);
     } catch { /* read whole below */ }
   }
-  return WebAssembly.instantiate(await source.arrayBuffer(), {});
+  return WebAssembly.instantiate(await source.arrayBuffer(), imports);
 }
 
 export async function loadSong(source) {
-  const { instance } = await instantiate(source);
-  const x = instance.exports;
   const enc = new TextEncoder(), dec = new TextDecoder();
+  // The device registry's answers while a device command runs (useDevices; M29).
+  let hook = null;
+  let x = null;
+  const env = {
+    song_device_ask(ptr, len) {
+      if (!hook) return 0;
+      let a;
+      try {
+        a = hook(JSON.parse(dec.decode(new Uint8Array(x.memory.buffer, ptr, len))));
+      } catch {
+        return 0;
+      }
+      const bytes = enc.encode(JSON.stringify(a ?? null));
+      const p = x.song_device_answer(bytes.length);
+      new Uint8Array(x.memory.buffer, p, bytes.length).set(bytes);
+      return 1;
+    },
+  };
+  const { instance } = await instantiate(source, { env });
+  x = instance.exports;
   const put = (text) => {
     const bytes = enc.encode(text);
     const ptr = x.song_alloc(bytes.length);
@@ -77,6 +96,12 @@ export async function loadSong(source) {
 
   return {
     exports: x,
+    // The device registry the device commands ask (core/song-devices.js: its deviceSchema()
+    // and deviceHook), once: Workspace's page hands in its own.
+    useDevices(schema, ask) {
+      if (!x.song_devices(...put(JSON.stringify(schema)))) throw new Error(out());
+      hook = ask;
+    },
     // A .ripple (or .briktion) file's text; throws an Error with a message for people.
     // `s`, `counter`: new ids' generator (tests keep it in step with model.js newId).
     open(text, now = Date.now(), s = seed(), counter = 0) {

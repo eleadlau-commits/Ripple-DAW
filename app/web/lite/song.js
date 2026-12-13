@@ -20,12 +20,15 @@ import { pdJobOf } from './pd-web.js';
 import { runsInApp } from './sandbox-mode.js';
 import { loadSong } from '../../../core/song-wasm.js';
 import { SongStore } from './songstore.js';
+import { deviceSchema, deviceHook } from '../../../core/song-devices.js';
 
 // The song's Rust module (app/web/ripple_song.wasm), loaded once.
 const SONG_WASM = new URL('../ripple_song.wasm', import.meta.url);
 const songLib = await loadSong(globalThis.process?.versions?.node
   ? (await import('node:fs')).readFileSync(SONG_WASM)
   : await fetch(SONG_WASM).then((r) => { if (!r.ok) throw new Error('Build the song module first: scripts/build-web.sh'); return r; }));
+// The device commands ask the page's device registry what each kind holds (core/song-devices.js).
+songLib.useDevices(deviceSchema(), deviceHook);
 
 // A new track as the engine plays it (Song.goneLanes), made once.
 let plainTrack = null;

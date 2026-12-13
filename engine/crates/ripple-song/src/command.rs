@@ -400,6 +400,8 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
             }
             Value::Arr(out)
         }
+        // Device chains (devices/: M29 songdevices).
+        d if crate::devices::is_command(d) => crate::devices::exec(tx, d, c, now)?,
         other => return err(format!("unknown command {other:?}")),
     })
 }
