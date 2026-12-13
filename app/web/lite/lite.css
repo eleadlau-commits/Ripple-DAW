@@ -642,8 +642,9 @@ button.br-cat.br-add:hover { color: var(--accent); }
 .k-sample .br-ic { background: #ff7ac6; border-radius: 50%; }
 .k-clip .br-ic { background: #f5e663; }
 .k-note .br-ic { visibility: hidden; }
-.br-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.br-hint { flex: none; max-width: 48%; overflow: hidden; text-overflow: ellipsis; color: #5b6070; font-size: 11px; }
+.br-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Names take the width before paths: the path gets what is left, and gives way first. */
+.br-hint { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #5b6070; font-size: 11px; }
 input.br-rename { width: 100%; padding: 1px 4px; font-size: 12px; }
 .br-foot { display: flex; align-items: center; gap: 6px; padding: 7px 8px; border-top: 1px solid var(--line); }
 .br-foot button { font-size: 11px; padding: 3px 8px; }

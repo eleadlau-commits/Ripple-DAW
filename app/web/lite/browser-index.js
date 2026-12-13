@@ -167,7 +167,8 @@ export function score(name, hay, words, whole) {
 }
 
 // The ids that match `query`, best first (then shorter names, then by name), at most `limit`.
-export function search(index, query, limit = 2000) {
+// `bias(id)`, when given, is added to each hit's score: what fits the selection ranks higher.
+export function search(index, query, limit = 2000, bias = null) {
   const whole = fold(query).trim().replace(/\s+/g, ' ');
   if (!whole) return [];
   const words = whole.split(' ');
@@ -175,7 +176,7 @@ export function search(index, query, limit = 2000) {
   const { ids, names, hays } = index;
   for (let i = 0; i < ids.length; i++) {
     const s = score(names[i], hays[i], words, whole);
-    if (s >= 0) hits.push([s, i]);
+    if (s >= 0) hits.push([bias ? s + bias(ids[i]) : s, i]);
   }
   hits.sort((a, b) => a[0] - b[0] || names[a[1]].length - names[b[1]].length || (names[a[1]] < names[b[1]] ? -1 : names[a[1]] > names[b[1]] ? 1 : 0));
   return hits.slice(0, limit).map(([, i]) => ids[i]);
