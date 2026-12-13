@@ -30,6 +30,7 @@ import { cardMeters } from './cpumeter.js';
 import { openContextual, chainEndTarget } from './contextual.js';
 import { swapButtons } from './swap.js';
 import { desktopReason } from './desktop-only.js';
+import { sandboxMode, runsInApp, isStable, LATE_SHOWN, lateText } from './sandbox-mode.js';
 
 const hz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 1 : 2)} kHz` : `${Math.round(f)} Hz`);
 const db = (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`;
@@ -125,10 +126,24 @@ export function createDevices({ root, song, engine, change, ui }) {
   const windowFailed = new Map();
   let openOnLoad = null;
   engine.onEditorFailed = (m) => { windowFailed.set(`${m.track}:${m.slot}`, m.message); render(); };
+  // Sandboxed plug-ins that came late (M26, the engine's status): `${lane}:${slot}` → [late,
+  // blocks], for those at LATE_SHOWN or more and not crashed, on the lanes in `lanes`.
+  function lateRows(lanes) {
+    const out = new Map();
+    for (const [lane, slot, late, blocks] of engine.pluginLate || []) {
+      const key = `${lane}:${slot}`;
+      if (late >= LATE_SHOWN && lanes.has(lane) && !song.pluginCrashed?.has(key)) out.set(key, [late, blocks]);
+    }
+    return out;
+  }
+  let lateLanes = new Set(); // the lanes whose Plug-ins card is shown
+  let lateShown = null; // the late plug-ins rendered (their keys), so a new one renders the panel
 
   // The plug-ins a track holds, one row per slot; the open one shows its parameters as knobs.
   function pluginsDevice(t) {
     const native = !!engine.native;
+    lateLanes.add(t.lane);
+    const late = native ? lateRows(new Set([t.lane])) : new Map();
     // The browser build with no plug-ins in the song: folded to one line, as Live folds a device.
     if (!native && !t.plugins.length && !pluginsUnfolded) {
       const f = h('button', 'device plugins folded');
@@ -182,8 +197,18 @@ export function createDevices({ root, song, engine, change, ui }) {
         re.onclick = (e) => { e.stopPropagation(); song.reloadPlugin(t.lane, slot); };
         card.append(re);
       }
-      // Its own opt-out of the sandbox (ARA plug-ins always run in the app).
-      if (p && native && !song.pluginAra?.has(key)) {
+      // Its own opt-out of the sandbox (ARA plug-ins always run in the app). M26: with "plug-ins
+      // marked stable run in the app" on, the mark instead (for this plug-in in every song).
+      const stableMode = p && native && sandboxMode() === 'stable' && !p.inApp;
+      if (stableMode && !song.pluginAra?.has(key)) {
+        const on = isStable(p);
+        const st = h('button', `dev-btn plug-stable${on ? ' on' : ''}`, 'Stable');
+        st.title = on
+          ? `${p.name} is marked stable: it runs in the app on this computer, in every song. Click to sandbox it again`
+          : `Mark ${p.name} stable: it runs in the app on this computer, in every song (no sandbox cost; a crash can close the app)`;
+        st.onclick = (e) => { e.stopPropagation(); song.setPluginStable?.(p, !on); };
+        row.append(st);
+      } else if (p && native && !song.pluginAra?.has(key)) {
         const app = h('button', `dev-btn plug-inapp${p.inApp ? ' on' : ''}`, 'In app');
         app.title = p.inApp
           ? `${p.name} runs in the app: its own window opens, but a crash can close the app. Click to sandbox it`
@@ -194,6 +219,27 @@ export function createDevices({ root, song, engine, change, ui }) {
           change(p.inApp ? 'Sandbox plug-in' : 'Run plug-in in the app', (w, r) => L.setPlugin(w, r, t.lane, slot, { ...p, inApp: !p.inApp }));
         };
         row.append(app);
+      }
+      // M26: late often (its sandbox can't keep up): how often, and a way into the app.
+      if (p && !card && late.has(key) && !runsInApp(p)) {
+        const [n, of] = late.get(key);
+        card = h('div', 'plug-crash plug-late');
+        card.dataset.slot = slot;
+        card.dataset.key = key;
+        card.title = `${p.name}'s sandbox didn't answer in time ${n} times in ${of} blocks. Each was filled in from its own last sound, so it is rarely heard. In the app it costs nothing to reach`;
+        card.append(h('span', null, lateText(n, of)));
+        const stable = sandboxMode() === 'stable';
+        const go = h('button', 'dev-btn plug-late-go', stable ? 'Mark stable' : 'Run in the app');
+        go.title = stable
+          ? `Run ${p.name} in the app on this computer, in every song (a crash can then close the app)`
+          : `Run ${p.name} in the app in this song (a crash can then close the app)`;
+        go.onclick = async (e) => {
+          e.stopPropagation();
+          if (stable) return song.setPluginStable?.(p, true);
+          await song.keepPluginStates?.();
+          change('Run plug-in in the app', (w, r) => L.setPlugin(w, r, t.lane, slot, { ...p, inApp: true }));
+        };
+        card.append(go);
       }
       if (p) {
         label.onclick = (e) => { e.stopPropagation(); open = open === key ? null : key; render(); };
@@ -2488,6 +2534,8 @@ export function createDevices({ root, song, engine, change, ui }) {
   const shownKey = () => (ui.master ? 'master' : ui.ret != null ? `ret${ui.ret}` : `${ui.lane}|${ui.sel?.size === 1 ? [...ui.sel][0] : ''}|${ui.tracks[ui.lane]?.frozen ? 'frozen' : ''}|${ui.tracks[ui.lane] ? L.frozenGroupAbove(ui.tracks, ui.lane) ?? '' : ''}`);
   function render() {
     cards = null; // the CPU readings' places (cpumeter.js), found again on the next frame
+    lateLanes = new Set();
+    lateShown = null; // what the late cards show is read on the next frame
     root.replaceChildren();
     root.classList.remove('frozen');
     padEls = null;
@@ -2538,6 +2586,20 @@ export function createDevices({ root, song, engine, change, ui }) {
   // Called every frame: follows the selected track however it was selected, and moves the meters.
   let specIdle = 0;
   let cards = null;
+  // The plug-ins' late cards (M26): a new one (or one gone) renders the panel; else their counts.
+  function lateCards() {
+    const rows = lateRows(lateLanes);
+    const now = [...rows.keys()].sort().join(',');
+    if (lateShown == null) lateShown = now;
+    if (now !== lateShown) { if (ui.drag?.kind !== 'move') render(); return; }
+    if (!now) return;
+    for (const card of root.querySelectorAll('.plug-late[data-key]')) {
+      const r = rows.get(card.dataset.key);
+      const text = r && lateText(r[0], r[1]);
+      if (text && card.firstChild.textContent !== text) card.firstChild.textContent = text;
+    }
+  }
+
   function cpuCards(status) {
     const lane = ui.master ? L.MASTER_LANE : ui.ret != null ? L.RETURN_LANE + ui.ret : ui.lane;
     engine.cpuWatch?.(lane);
@@ -2555,6 +2617,7 @@ export function createDevices({ root, song, engine, change, ui }) {
   function meter(status) {
     // Not while a clip is dragged: it may be on its way to a Sampler or a pad here.
     if (shown !== shownKey() && ui.drag?.kind !== 'move') render();
+    else if (engine.native) lateCards();
     cpuCards(status);
     lightPads(status);
     if (grMeter) grMeter.style.transform = `scaleX(${Math.min(1, (ui.ret != null ? 0 : status.reductions?.[ui.lane] || 0) / 24)})`;

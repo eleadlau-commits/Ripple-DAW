@@ -53,6 +53,7 @@ import * as handoff from './handoff.js';
 import { createLayout } from './layout.js';
 import * as L from '../../../core/lite.js';
 import * as M from '../../../core/model.js';
+import * as SB from './sandbox-mode.js';
 
 const $ = (id) => document.getElementById(id);
 // The browser's AudioWorklet, or the native engine (ASIO, VST3) inside the desktop app.
@@ -430,14 +431,32 @@ if (engine.native) {
 }
 
 // Plug-in sandboxes on (the default) or off: every plug-in is loaded again, keeping its settings.
-function sandboxOn() { return localStorage.getItem('ripple-lite:sandbox') !== '0'; }
+// M26: or on for every plug-in but those marked stable (sandbox-mode.js).
+function sandboxOn() { return SB.sandboxesOn(); }
 async function togglePluginSandbox() {
   const on = !sandboxOn();
-  localStorage.setItem('ripple-lite:sandbox', on ? '1' : '0');
+  SB.setSandboxMode(on ? 'all' : 'off');
   engine.sandbox(on);
   await song.reloadPlugins();
   toast(on ? 'Plug-ins run in sandboxes: one that crashes is bypassed and the song plays on' : 'Plug-ins run in the app: a crashing plug-in can close it');
 }
+// The default for plug-ins marked stable: in a sandbox like every other, or in the app.
+async function toggleStableInApp() {
+  const stable = SB.sandboxMode() !== 'stable';
+  SB.setSandboxMode(stable ? 'stable' : 'all');
+  engine.sandbox(true);
+  await song.keepPluginStates();
+  await song.syncPlugins();
+  toast(stable ? 'Plug-ins marked stable run in the app; the rest in sandboxes. Mark one from its card' : 'Every plug-in runs in a sandbox, stable or not');
+  devices.render();
+}
+// Marks a plug-in stable (or not) on this computer: loaded again where that moves it.
+song.setPluginStable = async (p, on) => {
+  SB.setStable(p, on);
+  await song.keepPluginStates();
+  await song.syncPlugins();
+  devices.render();
+};
 
 // Isolated patches on or off (desktop): every patch moves while it plays, at the same latency.
 function patchesIsolated() { return localStorage.getItem('ripple-lite:pdisolate') === '1'; }
@@ -2567,6 +2586,7 @@ add({ id: 'midi-clip', name: 'New MIDI clip at the playhead (one bar)', keys: ['
 add({ id: 'instrument', name: 'Instrument track or audio track (selected track)', keys: ['Ctrl+Alt+I'], run: () => toggleInstrument() });
 add({ id: 'freeze', name: 'Freeze or unfreeze the selected track or group (its sound as a recording; its instrument, devices and a group\'s tracks bypassed)', keys: ['Ctrl+Alt+Shift+F'], run: () => freeze() });
 add({ id: 'plugin-sandbox', name: 'Run plug-ins in sandboxes on or off (on: a crashing plug-in is bypassed instead of closing the app)', when: () => !!engine.native, run: () => togglePluginSandbox() });
+add({ id: 'plugin-stable-in-app', name: 'Run plug-ins marked stable in the app, or sandbox every plug-in', when: () => !!engine.native, run: () => toggleStableInApp() });
 add({ id: 'pd-isolate', name: 'Isolate patches on or off (each Pd patch in a process of its own: a crashing patch is bypassed)', when: () => !!engine.native, run: () => togglePatchIsolation() });
 add({ id: 'flatten', name: 'Flatten the selected track (freeze it, then make the recording its clip; a group becomes one audio track)', run: () => flatten() });
 add({ id: 'deactivate', name: 'Switch the selected tracks off or on (off: no sound and no cost, its voices let go; a group takes its tracks with it)', keys: ['Ctrl+Alt+0'], run: () => toggleActive() });

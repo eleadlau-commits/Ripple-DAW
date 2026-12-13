@@ -15,6 +15,7 @@ import * as A from '../../../core/arrange.js';
 import { araLanes, araTracks } from './ara.js';
 import { pdJobOf } from './pd-web.js';
 import { tidyBundle } from '../../../core/tidy.js';
+import { runsInApp } from './sandbox-mode.js';
 
 // A new track as the engine plays it (Song.goneLanes), made once.
 let plainTrack = null;
@@ -1104,11 +1105,13 @@ export class Song {
     // Racks' chains' VST3 instruments, on their chains' lanes.
     for (const t of this.engineTracks()) for (const c of L.chainPlugins(t)) want.set(`${c.lane}:-1`, c.plugin);
     for (const [key, p] of want) {
-      const id = `${p.path}|${p.cid || ''}${p.inApp ? '|app' : ''}`;
+      // In the app: its own "In app", or marked stable while that mode is on (sandbox-mode.js).
+      const inApp = runsInApp(p);
+      const id = `${p.path}|${p.cid || ''}${inApp ? '|app' : ''}`;
       if (this.pluginPlaced.get(key) === id) continue;
       const [lane, slot] = key.split(':').map(Number);
       this.pluginPlaced.set(key, id);
-      const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, p.state ? fromBase64(p.state) : null, !!p.inApp);
+      const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, p.state ? fromBase64(p.state) : null, inApp);
       if (r?.error) this.pluginErrors.set(key, r.error);
       else this.pluginErrors.delete(key);
       // An export's recorder answers nothing: it keeps the live engine's ARA tracks.
@@ -1155,7 +1158,7 @@ export class Song {
     if (!p) return false;
     const kept = await this.engine.pluginState?.(lane, slot);
     const state = kept?.length ? kept : p.state ? fromBase64(p.state) : null;
-    const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, state, !!p.inApp);
+    const r = await this.engine.setPlugin(lane, slot, p.path, p.cid, state, runsInApp(p));
     this.pluginCrashed.delete(key);
     if (r?.error) this.pluginErrors.set(key, r.error);
     else this.pluginErrors.delete(key);
