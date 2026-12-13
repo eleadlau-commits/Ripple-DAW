@@ -4558,41 +4558,95 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       assert.match(await q.textContent('.ml-box'), /MB/, 'the download size is shown');
       await q.click('.ml-box button:has-text("Cancel")');
       assert.equal(await q.evaluate(() => document.querySelector('.ml-box')), null);
+      // Only what the clip plays is separated: trim it to its middle first.
+      await q.evaluate(() => ripple.song.change('Trim', (w) => ripple.L.trimClip(w, ripple.song.clips().find((c) => c.name === 'Bass').id, { start: 0.5, end: 3.5 })));
+      const trimmed = await q.evaluate(() => ripple.song.snapshot());
       // Separate (Best: two passes).
       await menu('Bass', 'Separate to Stems');
       await q.selectOption('.ml-box .ml-quality', 'best');
       await q.click('.ml-box .ml-go');
       await q.waitForFunction(() => ripple.song.clips().length === 7, null, { timeout: 60000 });
+      // Heard, not just placed: the stems' tracks rendered together against the original's
+      // track alone over the clip (its mute lifted for the render).
+      const heard = (lanes, a, b) => q.evaluate(async ([lanes, a, b]) => {
+        const { render } = await import('./lite/render.js');
+        const job = await ripple.song.renderJob(a, b);
+        for (const t of job.tracks) t.mute = !lanes.includes(t.lane);
+        return Array.from(render(ripple.engine.wasm, job).left);
+      }, [lanes, a, b]);
       const sep = await q.evaluate(async () => {
         const tracks = ripple.song.tracks();
         const stems = ripple.song.clips().filter((c) => / \((Vocals|Drums|Bass|Other)\)$/.test(c.name));
         const src = ripple.song.clips().find((c) => c.name === 'Bass');
-        const a = (await ripple.song.media(src.media)).buffer.getChannelData(0);
-        const sum = new Float32Array(a.length);
-        for (const c of stems) {
-          const b = (await ripple.song.media(c.media)).buffer;
-          const x = b.getChannelData(0);
-          for (let i = 0; i < a.length; i++) sum[i] += x[i];
-        }
-        let worst = 0;
-        for (let i = 2000; i < a.length - 2000; i++) worst = Math.max(worst, Math.abs(sum[i] - a[i]));
+        const media = (await ripple.song.media(stems[0].media)).buffer.length;
         const wav = ripple.song.files[stems[0].media];
         return {
           lanes: stems.map((c) => [c.name, c.lane, c.at, c.len]), names: tracks.slice(2, 6).map((t) => t.name), muted: tracks[1].mute,
-          pad: ripple.song.clips().find((c) => c.name === 'Pad').lane, worst, src: [src.at, src.len], wav: wav.mime, label: ripple.song.undos.at(-1).label,
+          pad: ripple.song.clips().find((c) => c.name === 'Pad').lane, src: [src.at, src.len], wav: wav.mime, label: ripple.song.undos.at(-1).label,
+          media, part: Math.round((src.src[1] - src.src[0]) * 48000),
         };
       });
+      assert.ok(Math.abs(sep.media - sep.part) <= 2, `only the audible part is separated (${sep.media} frames for ${sep.part})`);
+      {
+        const [a, b] = [sep.src[0], sep.src[0] + sep.src[1]];
+        const orig = await heard([1], a, b), stems = await heard([2, 3, 4, 5], a, b);
+        let e = 0, p = 0;
+        for (let i = 0; i < orig.length; i++) { e += (stems[i] - orig[i]) ** 2; p += orig[i] ** 2; }
+        assert.ok(p > 1 && 10 * Math.log10(e / p) < -40, `the stems played add up to the clip played (${(10 * Math.log10(e / p)).toFixed(1)} dB)`);
+      }
       assert.deepEqual(sep.lanes.map((x) => x[1]), [2, 3, 4, 5]);
       assert.deepEqual(sep.lanes.map((x) => x[0]), ['Bass (Vocals)', 'Bass (Drums)', 'Bass (Bass)', 'Bass (Other)']);
       for (const x of sep.lanes) assert.deepEqual(x.slice(2), sep.src, 'each stem lines up with the clip');
       assert.ok(sep.names.every((n) => / (Vocals|Drums|Bass|Other)$/.test(n)), `stem tracks named (${sep.names})`);
       assert.ok(sep.muted, 'the original track is muted');
       assert.equal(sep.pad, 6, 'the tracks below moved down');
-      assert.ok(sep.worst < 0.01, `the stems add up to the clip (${sep.worst})`);
       assert.equal(sep.wav, 'audio/wav');
       assert.equal(sep.label, 'Separate to stems');
       await q.evaluate(() => ripple.song.undo());
-      assert.equal(await q.evaluate(() => ripple.song.snapshot()), before, 'one undo takes it all back');
+      assert.equal(await q.evaluate(() => ripple.song.snapshot()), trimmed, 'one undo takes it all back');
+      // Separate Stems for Time Selection (Live 12.4), three stems merged to one track: only
+      // the selected part is separated, the merged clip plays three quarters of it (the mocked
+      // network gives each stem a quarter), the original's part falls silent and the rest of it
+      // plays on, on a track that isn't muted.
+      {
+        const src = await q.evaluate(() => { const c = ripple.song.clips().find((x) => x.name === 'Bass'); return { at: c.at, len: c.len, lane: c.lane }; });
+        const r = { start: src.at + src.len * 0.25, end: src.at + src.len * 0.6 };
+        const whole = await heard([1], src.at, src.at + src.len);
+        await q.evaluate(([r, lane]) => { ripple.ui.range = { ...r, lanes: new Set([lane]) }; }, [r, src.lane]);
+        await menu('Bass', 'Separate Stems for Time Selection');
+        await q.waitForSelector('.ml-box .ml-stem');
+        assert.ok(await q.isDisabled('.ml-box .ml-merge'), 'Merge needs two or three stems');
+        await q.uncheck('.ml-box .ml-stem[data-stem="vocals"]');
+        assert.ok(!(await q.isDisabled('.ml-box .ml-merge')));
+        await q.check('.ml-box .ml-merge');
+        await q.click('.ml-box .ml-go');
+        await q.waitForFunction(() => ripple.song.undos.at(-1)?.label === 'Separate stems for time selection', null, { timeout: 60000 });
+        const got = await q.evaluate(() => {
+          const t = ripple.song.tracks();
+          const m = ripple.song.clips().filter((c) => c.lane === 2);
+          return { names: t.slice(1, 4).map((x) => x.name), mute: t[1].mute, merged: m.map((c) => [c.name, c.at, c.len]), bass: ripple.song.clips().filter((c) => c.lane === 1).length };
+        });
+        assert.match(got.names[1], / Drums \+ Bass \+ Other$/, `one merged track (${got.names})`);
+        assert.equal(got.merged.length, 1);
+        assert.ok(Math.abs(got.merged[0][1] - r.start) < 1e-4 && Math.abs(got.merged[0][2] - (r.end - r.start)) < 1e-3, `over the selection only (${got.merged[0]})`);
+        assert.ok(!got.mute, 'the original track still plays');
+        assert.equal(got.bass, 3, 'the original split around the selection');
+        const after = await heard([1], src.at, src.at + src.len), merged = await heard([2], src.at, src.at + src.len);
+        const i0 = Math.ceil((r.start - src.at) * 48000) + 200, i1 = Math.floor((r.end - src.at) * 48000) - 200;
+        let e = 0, p = 0, inside = 0, outside = 0, base = 0, mergedOut = 0;
+        for (let i = 0; i < whole.length; i++) {
+          if (i >= i0 && i < i1) { e += (merged[i] - 0.75 * whole[i]) ** 2; p += (0.75 * whole[i]) ** 2; inside = Math.max(inside, Math.abs(after[i])); }
+          else if (i < i0 - 400 || i >= i1 + 400) { outside += (after[i] - whole[i]) ** 2; base += whole[i] ** 2; mergedOut = Math.max(mergedOut, Math.abs(merged[i])); }
+        }
+        assert.ok(p > 0.1 && 10 * Math.log10(e / p) < -40, `the merged stems are three quarters of the part (${(10 * Math.log10(e / p)).toFixed(1)} dB)`);
+        assert.ok(inside < 1e-4, `the original's part is silent (${inside})`);
+        assert.ok(base > 0.1 && outside / base < 1e-6, `the rest of the original plays as before (${outside / base})`);
+        assert.ok(mergedOut < 1e-4, `the merged track is silent outside the selection (${mergedOut})`);
+        await q.evaluate(() => { ripple.song.undo(); ripple.ui.range = null; });
+        assert.equal(await q.evaluate(() => ripple.song.snapshot()), trimmed, 'one undo takes it back');
+        await q.evaluate(() => ripple.song.undo()); // the trim
+        assert.equal(await q.evaluate(() => ripple.song.snapshot()), before);
+      }
       // Cancel while it runs.
       await menu('Bass', 'Separate to Stems');
       await q.click('.ml-box .ml-go');

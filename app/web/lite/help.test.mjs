@@ -256,6 +256,7 @@ const MERGED = {
     ['plugbuses (referee W1) Plug-in sidechains and outputs', /sidechain input can be keyed by any track/],
     ['W6 Automation from the keyboard', /Automation from the keyboard/],
     ['W6 Export Tempo and Time Signatures', /Export Tempo and Time Signatures/],
+    ['W3 Stem separation as in Live 12.4', /Separate Stems for Time Selection/],
   ],
 };
 

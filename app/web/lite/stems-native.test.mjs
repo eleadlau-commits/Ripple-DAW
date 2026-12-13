@@ -7,7 +7,7 @@ import { separateNative, unpackStems, nativeMissing } from './stems-native.js';
 
 // The stand-in app: a job that reports load, run 50%, then done with stem s = (s + 1) / 10 of
 // the recording's left side and its right side.
-function app({ fail = false } = {}) {
+function app({ fail = false, part = false } = {}) {
   const calls = [];
   let polls = 0, frames = 0, left = null, cancelled = false;
   const get = async (url, opts = {}) => {
@@ -19,6 +19,8 @@ function app({ fail = false } = {}) {
       const b = opts.body;
       frames = new DataView(b).getUint32(0, true);
       left = new Float32Array(b, 4, frames).slice();
+      const from = Number(u.searchParams.get('from')), to = Number(u.searchParams.get('to'));
+      if (part && to > from) { left = left.slice(from, to); frames = to - from; }
       return json({ job: 7 });
     }
     if (u.pathname === '/stems' && opts.method === 'DELETE') { cancelled = true; return json({}); }
@@ -69,4 +71,17 @@ test('the model is missing until the app has it; stems come back whole or not at
   assert.deepEqual(await nativeMissing(app().get), ['htdemucs']);
   assert.deepEqual(await nativeMissing(async () => ({ json: async () => ({ present: true }) })), []);
   assert.throws(() => unpackStems(new Uint32Array([10, 4]).buffer), /whole/);
+});
+
+test('a part: the app is asked for frames from..to and must hand back just that many', async () => {
+  const { get, calls } = app();
+  const left = Float32Array.from({ length: 100 }, (_, i) => Math.sin(i));
+  // The stand-in app ignores the part, so what comes back is the whole: refused.
+  await assert.rejects(separateNative({ left, right: left, keep: [10, 60] }, () => {}, { get, every: 1 }).promise, /part/);
+  assert.equal(calls[0], 'POST /stems?quality=fast&from=10&to=60');
+  // One that honours it: the part's frames, the stems the part's shares.
+  const cut = app({ part: true });
+  const out = await separateNative({ left, right: left, keep: [10, 60] }, () => {}, { get: cut.get, every: 1 }).promise;
+  assert.equal(out.vocals.left.length, 50);
+  assert.ok(Math.abs(out.vocals.left[0] - left[10] * 0.4) < 1e-6);
 });

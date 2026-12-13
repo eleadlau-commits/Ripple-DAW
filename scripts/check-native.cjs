@@ -91,7 +91,9 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       const body = route.request().postDataBuffer();
       const frames = body.readUInt32LE(0);
       assert.equal(body.length, 4 + 8 * frames, 'the recording goes up as frames, left, right');
-      stemJob = { frames, body, polls: 0 };
+      // from/to (frames): only that part of the stems comes back (the rest was context).
+      const from = Number(u.searchParams.get('from') ?? 0), to = Number(u.searchParams.get('to') ?? frames);
+      stemJob = { frames, body, polls: 0, from, to };
       return json({ job: 3 });
     }
     if (u.pathname === '/stems' && m === 'DELETE') return json({});
@@ -100,10 +102,12 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       return json(k === 1 ? { phase: 'download', share: 0.5 } : k === 2 ? { phase: 'run', share: 0.5 } : { phase: 'done', share: 1 });
     }
     if (u.pathname === '/stems/result') {
-      const { frames, body } = stemJob;
+      const { frames: all, body, from, to } = stemJob;
+      const frames = to - from;
       const b = Buffer.alloc(8 + 4 * 8 * frames);
       b.writeUInt32LE(frames, 0); b.writeUInt32LE(4, 4);
-      for (let s = 0; s < 4; s++) for (let i = 0; i < 2 * frames; i++) b.writeFloatLE(body.readFloatLE(4 + 4 * i) / 4, 8 + 4 * (2 * frames * s + i));
+      // Left, then right, each cut to [from, to).
+      for (let s = 0; s < 4; s++) for (let c = 0; c < 2; c++) for (let i = 0; i < frames; i++) b.writeFloatLE(body.readFloatLE(4 + 4 * (c * all + from + i)) / 4, 8 + 4 * (2 * frames * s + c * frames + i));
       return route.fulfill({ contentType: 'application/octet-stream', body: b });
     }
     return route.fulfill({ status: 404, body: 'no' });
@@ -1116,7 +1120,7 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
       assert.deepEqual(sep.names.sort(), ['Bass (Bass)', 'Bass (Drums)', 'Bass (Other)', 'Bass (Vocals)']);
       assert.ok(sep.worst < 1e-4, `the stems add up to the clip (${sep.worst})`);
       assert.equal(sep.label, 'Separate to stems');
-      assert.ok(stemCalls.includes('POST /stems?quality=fast') && stemCalls.includes('GET /stems/result?job=3'), stemCalls.join(', '));
+      assert.ok(stemCalls.some((c) => /^POST \/stems\?quality=fast&from=\d+&to=\d+$/.test(c)) && stemCalls.includes('GET /stems/result?job=3'), `the clip's audible part asked for: ${stemCalls.join(', ')}`);
       assert.deepEqual(webModels, [], 'ONNX Runtime Web and the model are not fetched by the page');
       assert.equal(written.filter((w) => w.folder === 'Stems').length - kept, 4, "the stems are in the song's Stems folder");
       await page.evaluate(async (n) => { while (ripple.song.undos.length > n) await ripple.song.undo(); }, mark);
