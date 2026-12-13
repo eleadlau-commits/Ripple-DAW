@@ -9,9 +9,8 @@
 // engine, and the export's peak is read from the file.
 //
 // Steps that wait on another workstream's fix are flagged PENDING_W<n>: until it merges, a
-// failure there is a warning (and the walk takes the old way on) instead of an error. Set the
-// flag to false once the fix is in main, or run with FIRSTSONG_STRICT=1 to make every step
-// strict.
+// failure there is a warning (and the walk takes the old way on) instead of an error. All three
+// are in (M26), so the flags are false and every step is strict; FIRSTSONG_STRICT=1 does the same.
 //
 // Called from check-lite.cjs; or on its own (serve the repo root first):
 //   node scripts/check-firstsong.cjs [http://localhost:8765/app/web/]
@@ -21,12 +20,12 @@ const fs = require('node:fs');
 const STRICT = process.env.FIRSTSONG_STRICT === '1';
 // Bug 1: the startup song (and Ctrl+N/Alt+N before any template) plays new instrument tracks
 // in silence.
-const PENDING_W1 = !STRICT && 'PENDING_W1';
+const PENDING_W1 = false; // merged in M26
 // Bug 2: a Drum Rack clip opens on piano keys (hits land on no pad), the Euclid generator
 // defaults to C1 or the selection rather than the kick pad; bug 5: "kit" ranks Drum Buss first.
-const PENDING_W2 = !STRICT && 'PENDING_W2';
+const PENDING_W2 = false; // merged in M26
 // Bug 6: Live's keys, Ctrl+Shift+T inserts a MIDI track and Ctrl+N starts a new song.
-const PENDING_W3 = !STRICT && 'PENDING_W3';
+const PENDING_W3 = false; // merged in M26
 
 const BPM = 124;
 const BAR = (4 * 60) / BPM; // seconds
@@ -122,13 +121,15 @@ async function walk(browser, url, errors, from) {
     // row may show only in part (the roll says where a note is only once its row is whole): then
     // undo it and take the row above, which is whole.
     let y0 = bottom - 4;
-    await page.mouse.click(box.x + 70, y0 - rowsUp(0) * 11);
+    // Just right of the keys (a Drum Rack's pad names are wider than the piano keys).
+    const x0 = (await ev(() => ripple.roll.rowsShown()[0]?.x)) ?? box.x + 52;
+    await page.mouse.click(x0 + 18, y0 - rowsUp(0) * 11);
     await page.waitForFunction(() => ripple.roll.notes().length === 1);
     if (!(await ev(() => ripple.roll.noteAt(0)))) {
       await page.keyboard.press('Control+z');
       await page.waitForFunction(() => ripple.roll.notes().length === 0);
       y0 -= 11;
-      await page.mouse.click(box.x + 70, y0 - rowsUp(0) * 11);
+      await page.mouse.click(x0 + 18, y0 - rowsUp(0) * 11);
       await page.waitForFunction(() => ripple.roll.notes().length === 1);
     }
     const n0 = await ev(() => ({ ...ripple.roll.noteAt(0), t: ripple.roll.notes()[0].t }));
@@ -240,7 +241,11 @@ async function walk(browser, url, errors, from) {
     heard = await listen('four hits');
     if (onPads) expect(both(W1, false), heard.tracks[DR] > 0.05, `the four hits sound (drums ${heard.tracks[DR].toFixed(3)})`, warnings);
     const gen = page.locator('#roll select.roll-select', { has: page.locator('option[value="gen-euclid"]') });
+    // On a narrow roll the generators give way into the bar's "⋯" menu (rollbar.js).
+    const inMore = !(await gen.isVisible());
+    if (inMore) await page.click('#roll .roll-overflow');
     await gen.selectOption('gen-euclid');
+    if (inMore) await page.click('#roll .roll-overflow');
     await page.waitForFunction(() => ripple.roll.notes().length > 4);
     const euclid = (await ev(() => ripple.roll.notes().map((n) => n.p))).slice(4);
     expect(PENDING_W2, euclid.every((p) => p === pads[0]), `Euclid lands on the kick pad (${pads[0]}): ${[...new Set(euclid)]}`, warnings);
