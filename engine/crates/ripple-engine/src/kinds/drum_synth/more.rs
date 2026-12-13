@@ -27,9 +27,11 @@
 //! Every engine is a fixed-size `Copy` struct; nothing allocates.
 
 use super::{
-    decay_per_frame, flush, sine, soft_clip, tan_fast, uniform, DrumKind, DrumParams,
-    OnePole, Svf, FS,
+    decay_per_frame_at, flush, sine, soft_clip, tan_fast, uniform, DrumKind, DrumParams,
+    OnePole, Svf,
 };
+#[cfg(test)]
+use super::FS;
 use crate::fx2::Noise;
 use std::f32::consts::TAU;
 
@@ -67,11 +69,11 @@ pub enum More {
 
 impl More {
     /// A new hit of `kind`'s `model` (one [`handles`] takes), `accent` 0..1.
-    pub fn start(kind: DrumKind, model: u8, accent: f32, noise: &mut Noise) -> More {
+    pub fn start(kind: DrumKind, model: u8, accent: f32, noise: &mut Noise, fs: f32) -> More {
         let level = 0.4 + 0.6 * accent;
         match (kind, model) {
             (DrumKind::Kick, _) => More::VintageKick(VintageKick::new(level)),
-            (DrumKind::Snare, 3) => More::AcousticSnare(AcousticSnare::new(level)),
+            (DrumKind::Snare, 3) => More::AcousticSnare(AcousticSnare::new(level, fs)),
             (DrumKind::Snare, _) => More::Struck(Struck::new(Body::Snare, level)),
             (DrumKind::Rim, _) => More::Struck(Struck::new(Body::Rim, level)),
             (DrumKind::HiHat, 3) => More::Digital(Digital::new(level, false)),
@@ -82,7 +84,7 @@ impl More {
             (DrumKind::Perc, 7) => More::Struck(Struck::new(Body::Bongo, level)),
             (DrumKind::Perc, 8) => More::Struck(Struck::new(Body::Timpani, level)),
             (DrumKind::Perc, _) => More::SimpleDrum(SimpleDrum::new(level)),
-            (DrumKind::Fx, 1) => More::Liquid(Liquid::new(level, noise)),
+            (DrumKind::Fx, 1) => More::Liquid(Liquid::new(level, noise, fs)),
             (DrumKind::Fx, 2) => More::Struck(Struck::new(Body::Metal, level)),
             (DrumKind::Fx, 3) => More::Laser(Laser::new(level)),
             (DrumKind::Fx, 4) => More::NoiseSweep(NoiseSweep::new(level)),
@@ -90,20 +92,20 @@ impl More {
         }
     }
 
-    pub fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32]) {
+    pub fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32], fs: f32) {
         match self {
-            More::VintageKick(k) => k.render(p, out),
-            More::AcousticSnare(k) => k.render(p, noise, out),
-            More::Struck(k) => k.render(p, noise, out),
-            More::Digital(k) => k.render(p, noise, out),
-            More::Spark(k) => k.render(p, noise, out),
-            More::Scrape(k) => k.render(p, noise, out),
-            More::Bounce(k) => k.render(p, noise, out),
-            More::SimpleDrum(k) => k.render(p, noise, out),
-            More::FmTone(k) => k.render(p, out),
-            More::Liquid(k) => k.render(p, out),
-            More::Laser(k) => k.render(p, out),
-            More::NoiseSweep(k) => k.render(p, noise, out),
+            More::VintageKick(k) => k.render(p, out, fs),
+            More::AcousticSnare(k) => k.render(p, noise, out, fs),
+            More::Struck(k) => k.render(p, noise, out, fs),
+            More::Digital(k) => k.render(p, noise, out, fs),
+            More::Spark(k) => k.render(p, noise, out, fs),
+            More::Scrape(k) => k.render(p, noise, out, fs),
+            More::Bounce(k) => k.render(p, noise, out, fs),
+            More::SimpleDrum(k) => k.render(p, noise, out, fs),
+            More::FmTone(k) => k.render(p, out, fs),
+            More::Liquid(k) => k.render(p, out, fs),
+            More::Laser(k) => k.render(p, out, fs),
+            More::NoiseSweep(k) => k.render(p, noise, out, fs),
         }
     }
 }
@@ -123,14 +125,21 @@ pub struct Ring {
 
 impl Ring {
     /// Its pitch (cycles a frame) and T60 (seconds). Above 0.45 it is silenced (no aliasing).
+    #[cfg(test)]
     #[inline]
     pub fn set(&mut self, f: f32, t60: f32) {
+        self.set_at(f, t60, FS)
+    }
+
+    /// [`Ring::set`] at the sample rate `fs`.
+    #[inline]
+    pub fn set_at(&mut self, f: f32, t60: f32, fs: f32) {
         if !(f > 0.0 && f < 0.45) {
             self.cr = 0.0;
             self.ci = 0.0;
             return;
         }
-        let r = decay_per_frame(t60);
+        let r = decay_per_frame_at(t60, fs);
         let w = TAU * f;
         self.cr = r * w.cos();
         self.ci = r * w.sin();
@@ -198,12 +207,12 @@ impl VintageKick {
         }
     }
 
-    fn render(&mut self, p: &DrumParams, out: &mut [f32]) {
+    fn render(&mut self, p: &DrumParams, out: &mut [f32], fs: f32) {
         let f = p.f0 * (0.5 * p.b * self.sweep).exp2();
-        self.body.set(f, 0.08 + 1.2 * p.decay * p.decay);
+        self.body.set_at(f, 0.08 + 1.2 * p.decay * p.decay, fs);
         self.lp
-            .set_g(tan_fast((200.0 * 25f32.powf(p.tone) / FS).min(0.45)));
-        let width = ((0.0003 + 0.0027 * p.a) * FS).max(2.0);
+            .set_g(tan_fast((200.0 * 25f32.powf(p.tone) / fs).min(0.45)));
+        let width = ((0.0003 + 0.0027 * p.a) * fs).max(2.0);
         if self.t == 0 {
             self.body.strike(self.level);
         }
@@ -218,7 +227,7 @@ impl VintageKick {
             let y = self.body.tick() + 0.35 * pulse;
             *o = soft_clip(1.4 * self.lp.lp(y));
         }
-        self.sweep *= decay_per_frame(0.02).powi(out.len() as i32);
+        self.sweep *= decay_per_frame_at(0.02, fs).powi(out.len() as i32);
         self.body.tidy();
         flush(&mut [&mut self.sweep]);
     }
@@ -242,18 +251,18 @@ pub struct AcousticSnare {
 }
 
 impl AcousticSnare {
-    fn new(level: f32) -> Self {
+    fn new(level: f32, fs: f32) -> Self {
         AcousticSnare {
             level,
-            click: (0.0008 * FS) as u32,
+            click: (0.0008 * fs) as u32,
             ..Default::default()
         }
     }
 
-    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32]) {
+    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32], fs: f32) {
         let t60 = 0.06 + 0.35 * p.decay * p.decay;
         for (k, m) in self.shell.iter_mut().enumerate() {
-            m.set(p.f0 * MEMBRANE8[k], t60 / (1.0 + k as f32 * (1.0 - p.c)));
+            m.set_at(p.f0 * MEMBRANE8[k], t60 / (1.0 + k as f32 * (1.0 - p.c)), fs);
         }
         if !self.struck {
             self.struck = true;
@@ -263,9 +272,9 @@ impl AcousticSnare {
             self.wires = self.level;
         }
         let bright = 1500.0 * 4f32.powf(p.tone) * (0.8 + 0.6 * p.b);
-        self.hp.set_g_q(tan_fast((bright / FS).min(0.45)), 0.7);
-        let wire_d = decay_per_frame((0.08 + 0.5 * p.decay) * (1.3 - p.b));
-        let follow_d = decay_per_frame(0.01);
+        self.hp.set_g_q(tan_fast((bright / fs).min(0.45)), 0.7);
+        let wire_d = decay_per_frame_at((0.08 + 0.5 * p.decay) * (1.3 - p.b), fs);
+        let follow_d = decay_per_frame_at(0.01, fs);
         for o in out.iter_mut() {
             let mut shell = 0.0;
             for m in self.shell.iter_mut() {
@@ -376,12 +385,12 @@ impl Struck {
         }
     }
 
-    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32]) {
+    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32], fs: f32) {
         // The pitch now: a bongo's bend falls away, a timpani's pedal moves over its ring.
         let f0 = match self.body {
             Body::Bongo => p.f0 * (0.5 * p.a * self.glide).exp2(),
             Body::Timpani => {
-                let ring = (0.3 + 3.5 * p.decay * p.decay) * FS;
+                let ring = (0.3 + 3.5 * p.decay * p.decay) * fs;
                 let k = (self.t as f32 / ring).min(1.0);
                 p.f0 * ((p.a - 0.5) * 4.0 * k / 12.0).exp2()
             }
@@ -391,7 +400,7 @@ impl Struck {
         let mut sum = 0.0;
         for (k, l) in levels.iter_mut().enumerate() {
             let (r, t60, level) = self.mode(p, k);
-            self.modes[k].set(f0 * r, t60);
+            self.modes[k].set_at(f0 * r, t60, fs);
             *l = level;
             sum += level;
         }
@@ -409,8 +418,8 @@ impl Struck {
             Body::Bongo => (0.7 * p.b, 0.012, 2500.0),
             _ => (0.0, 0.01, 1000.0),
         };
-        self.band.set_g_q(tan_fast((centre / FS).min(0.45)), 0.9);
-        let burst_d = decay_per_frame(burst_t);
+        self.band.set_g_q(tan_fast((centre / fs).min(0.45)), 0.9);
+        let burst_d = decay_per_frame_at(burst_t, fs);
         let growl = if self.body == Body::Metal { p.b } else { 0.0 };
         let growl_inc = (p.f0 * 0.11).min(0.45);
         for o in out.iter_mut() {
@@ -429,7 +438,7 @@ impl Struck {
             *o = y;
         }
         self.t = self.t.saturating_add(out.len() as u32);
-        self.glide *= decay_per_frame(0.03).powi(out.len() as i32);
+        self.glide *= decay_per_frame_at(0.03, fs).powi(out.len() as i32);
         for m in self.modes.iter_mut() {
             m.tidy();
         }
@@ -462,21 +471,21 @@ impl Digital {
         }
     }
 
-    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32]) {
+    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32], fs: f32) {
         const RATIOS: [f32; 6] = [1.0, 1.304, 1.466, 1.787, 1.932, 2.536];
         let mut inc = [0u32; 6];
         for (k, i) in inc.iter_mut().enumerate() {
             *i = ((2.0 * p.f0 * RATIOS[k]).min(0.499) * 4_294_967_296.0) as u32;
         }
         let d = if self.long {
-            decay_per_frame(0.2 + 3.8 * p.decay * p.decay)
+            decay_per_frame_at(0.2 + 3.8 * p.decay * p.decay, fs)
         } else {
-            decay_per_frame(0.02 + 0.9 * p.decay * p.decay)
+            decay_per_frame_at(0.02 + 0.9 * p.decay * p.decay, fs)
         };
-        let rate = 40_000.0 * (6.0f32 / 40.0).powf(p.b) / FS;
+        let rate = 40_000.0 * (6.0f32 / 40.0).powf(p.b) / fs;
         let steps = (12.0 - 9.0 * p.a).exp2() * 0.5;
         self.hp.set_g_q(
-            tan_fast((2500.0 * 4f32.powf(p.tone) / FS).min(0.45)),
+            tan_fast((2500.0 * 4f32.powf(p.tone) / fs).min(0.45)),
             0.7,
         );
         for o in out.iter_mut() {
@@ -517,11 +526,11 @@ impl Spark {
         }
     }
 
-    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32]) {
-        let chance = 300.0 * 30f32.powf(p.a) / FS;
-        let d = decay_per_frame(0.02 + 0.8 * p.decay * p.decay);
+    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32], fs: f32) {
+        let chance = 300.0 * 30f32.powf(p.a) / fs;
+        let d = decay_per_frame_at(0.02 + 0.8 * p.decay * p.decay, fs);
         self.band.set_g_q(
-            tan_fast((2000.0 * 4f32.powf(p.tone) / FS).min(0.45)),
+            tan_fast((2000.0 * 4f32.powf(p.tone) / fs).min(0.45)),
             3.0,
         );
         for o in out.iter_mut() {
@@ -562,12 +571,12 @@ impl Scrape {
         }
     }
 
-    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32]) {
-        let gesture = (0.05 + 0.75 * p.decay) * FS;
-        let rate = (20.0 + 100.0 * p.a) / FS;
-        let tick_d = decay_per_frame(0.004);
+    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32], fs: f32) {
+        let gesture = (0.05 + 0.75 * p.decay) * fs;
+        let rate = (20.0 + 100.0 * p.a) / fs;
+        let tick_d = decay_per_frame_at(0.004, fs);
         self.band.set_g_q(
-            tan_fast((800.0 * 8f32.powf(p.tone) / FS).min(0.45)),
+            tan_fast((800.0 * 8f32.powf(p.tone) / fs).min(0.45)),
             3.0 + 3.0 * (1.0 - p.c),
         );
         for o in out.iter_mut() {
@@ -615,22 +624,22 @@ impl Bounce {
         }
     }
 
-    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32]) {
+    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32], fs: f32) {
         let e = 0.55 + 0.4 * p.a;
         for (k, m) in self.modes.iter_mut().enumerate() {
             let r = if k == 0 { 1.0 } else { 2.76 };
-            m.set(p.f0 * r * (1.0 + self.scatter[k]), 0.05 + 0.1 * p.tone);
+            m.set_at(p.f0 * r * (1.0 + self.scatter[k]), 0.05 + 0.1 * p.tone, fs);
         }
         for o in out.iter_mut() {
             if self.to_tap <= 0.0 && self.taps < 40 && self.level > 1e-3 {
                 if self.taps == 0 {
-                    self.gap = (0.05 + 0.35 * p.decay) * FS;
+                    self.gap = (0.05 + 0.35 * p.decay) * fs;
                 } else {
                     self.gap *= e;
                     self.level *= e.sqrt();
                 }
                 self.taps += 1;
-                self.to_tap = if self.gap < 0.002 * FS {
+                self.to_tap = if self.gap < 0.002 * fs {
                     f32::MAX
                 } else {
                     self.gap
@@ -673,10 +682,10 @@ impl SimpleDrum {
         }
     }
 
-    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32]) {
-        let amp_d = decay_per_frame(0.05 + 1.0 * p.decay * p.decay);
-        let pitch_d = decay_per_frame(0.03);
-        let burst_d = decay_per_frame(0.02);
+    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32], fs: f32) {
+        let amp_d = decay_per_frame_at(0.05 + 1.0 * p.decay * p.decay, fs);
+        let pitch_d = decay_per_frame_at(0.03, fs);
+        let burst_d = decay_per_frame_at(0.02, fs);
         self.band
             .set_g_q(tan_fast((2.0 * p.f0).min(0.45)), 1.2);
         let drive = 1.0 + 4.0 * p.tone;
@@ -718,13 +727,13 @@ impl FmTone {
         }
     }
 
-    fn render(&mut self, p: &DrumParams, out: &mut [f32]) {
-        let amp_d = decay_per_frame(0.05 + 2.5 * p.decay * p.decay);
-        let index_d = decay_per_frame(0.03 + 1.2 * p.decay * p.decay);
+    fn render(&mut self, p: &DrumParams, out: &mut [f32], fs: f32) {
+        let amp_d = decay_per_frame_at(0.05 + 2.5 * p.decay * p.decay, fs);
+        let index_d = decay_per_frame_at(0.03 + 1.2 * p.decay * p.decay, fs);
         let ratio = 0.5 * 16f32.powf(p.a);
         let depth = 6.0 * p.b * (0.3 + 0.7 * p.tone);
-        let vib_inc = 5.5 / FS;
-        let onset = 0.15 * FS;
+        let vib_inc = 5.5 / fs;
+        let onset = 0.15 * fs;
         for o in out.iter_mut() {
             let vib = p.c * (self.t as f32 / onset).min(1.0) * sine(self.vib_phase);
             self.t = self.t.saturating_add(1);
@@ -763,7 +772,7 @@ struct Bubble {
 }
 
 impl Liquid {
-    fn new(level: f32, noise: &mut Noise) -> Self {
+    fn new(level: f32, noise: &mut Noise, fs: f32) -> Self {
         let mut l = Liquid {
             level,
             ..Default::default()
@@ -772,7 +781,7 @@ impl Liquid {
             b.at = if k == 0 {
                 0
             } else {
-                (uniform(noise) * 0.25 * FS) as u32
+                (uniform(noise) * 0.25 * fs) as u32
             };
             // A bubble's pitch over the first's: a log-uniform spread, set with the tone.
             b.size = if k == 0 { 0.0 } else { noise.sample() };
@@ -780,7 +789,7 @@ impl Liquid {
         l
     }
 
-    fn render(&mut self, p: &DrumParams, out: &mut [f32]) {
+    fn render(&mut self, p: &DrumParams, out: &mut [f32], fs: f32) {
         let extra = (p.b * 4.0).round() as usize;
         if !self.started {
             self.started = true;
@@ -790,8 +799,8 @@ impl Liquid {
             }
         }
         let life = 0.01 + 0.3 * p.decay;
-        let d = decay_per_frame(life);
-        let rise = (0.1 + 3.0 * p.a) / (life * FS);
+        let d = decay_per_frame_at(life, fs);
+        let rise = (0.1 + 3.0 * p.a) / (life * fs);
         for o in out.iter_mut() {
             let mut y = 0.0;
             for b in self.bubbles.iter_mut().filter(|b| b.on) {
@@ -832,9 +841,9 @@ impl Laser {
         }
     }
 
-    fn render(&mut self, p: &DrumParams, out: &mut [f32]) {
-        let amp_d = decay_per_frame(0.05 + 1.0 * p.decay * p.decay);
-        let sweep_d = decay_per_frame(0.005 + 0.2 * p.b);
+    fn render(&mut self, p: &DrumParams, out: &mut [f32], fs: f32) {
+        let amp_d = decay_per_frame_at(0.05 + 1.0 * p.decay * p.decay, fs);
+        let sweep_d = decay_per_frame_at(0.005 + 0.2 * p.b, fs);
         let reach = 6.0 * p.a;
         let drive = 1.0 + 3.0 * p.tone;
         for o in out.iter_mut() {
@@ -869,14 +878,14 @@ impl NoiseSweep {
         }
     }
 
-    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32]) {
+    fn render(&mut self, p: &DrumParams, noise: &mut Noise, out: &mut [f32], fs: f32) {
         let life = 0.1 + 2.9 * p.decay * p.decay;
-        let k = (self.t as f32 / (life * FS)).min(1.0);
-        let f = (p.f0 * ((p.a - 0.5) * 8.0 * k).exp2()).clamp(20.0 / FS, 0.45);
+        let k = (self.t as f32 / (life * fs)).min(1.0);
+        let f = (p.f0 * ((p.a - 0.5) * 8.0 * k).exp2()).clamp(20.0 / fs, 0.45);
         let q = 1.0 + 15.0 * p.b;
         self.band.set_g_q(tan_fast(f), q);
-        let attack = 0.005 * FS;
-        let d = decay_per_frame(life);
+        let attack = 0.005 * fs;
+        let d = decay_per_frame_at(life, fs);
         for o in out.iter_mut() {
             let rise = (self.t as f32 / attack).min(1.0);
             self.t = self.t.saturating_add(1);

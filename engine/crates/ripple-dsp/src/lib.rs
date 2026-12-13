@@ -14,6 +14,9 @@ pub mod lfo;
 pub mod mix;
 pub mod oversample;
 pub mod pvoc;
+// The lanes name their arithmetic `add`, `mul`, ... on purpose: they are not `std::ops`, each
+// is one instruction, spelled out where it runs.
+#[allow(clippy::should_implement_trait)]
 pub mod simd;
 pub mod smooth;
 pub mod svf;

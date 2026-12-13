@@ -54,7 +54,8 @@
 //! while it plays. Settings arrive whole ([`Tension::set`]); per-note expression (MPE) bends
 //! the note, slides the bow along the string and presses it harder.
 
-const FS: f32 = 48_000.0;
+const FS: f32 = crate::SAMPLE_RATE as f32;
+use ripple_dsp::smooth::rescale_pole;
 /// How many numbers [`TensionSettings::from_floats`] reads.
 pub const TENSION_FLOATS: usize = 31;
 /// One delay line's length (a power of two): room for a round trip at the lowest pitch.
@@ -427,8 +428,13 @@ pub fn dispersion_coef(inharmonic: f32, period: f32, w: f32) -> f32 {
 
 /// A two-pole resonator at `freq` ringing `t60` seconds: `(2R cos ω, R², noise-normalised gain)`.
 pub fn resonator(freq: f32, t60: f32) -> (f32, f32, f32) {
-    let w = std::f32::consts::TAU * freq / FS;
-    let r = (10f32).powf(-3.0 / (t60.max(1e-3) * FS));
+    resonator_at(freq, t60, FS)
+}
+
+/// [`resonator`] at the sample rate `fs`.
+pub fn resonator_at(freq: f32, t60: f32, fs: f32) -> (f32, f32, f32) {
+    let w = std::f32::consts::TAU * freq / fs;
+    let r = (10f32).powf(-3.0 / (t60.max(1e-3) * fs));
     let gain = (2.0 * (1.0 - r * r)).sqrt() * w.sin();
     (2.0 * r * w.cos(), r * r, gain)
 }
@@ -615,6 +621,7 @@ pub struct Tension {
     tail: u32,
     /// Scratch for one block's dry sum (sized up front).
     dry: Box<[f32]>,
+    fs: f32,
 }
 
 /// The most voices an instrument plays (a physical model's polyphony).
@@ -632,6 +639,11 @@ impl Default for Tension {
 impl Tension {
     /// Made with at most [`MAX_VOICES`] voices (each string's lines are 16 KB).
     pub fn new(voices: usize) -> Self {
+        Self::at_rate(voices, FS)
+    }
+
+    /// [`Tension::new`] at the sample rate `fs`.
+    pub fn at_rate(voices: usize, fs: f32) -> Self {
         let n = voices.clamp(1, MAX_VOICES);
         let mut t = Self {
             s: TensionSettings::default(),
@@ -656,6 +668,7 @@ impl Tension {
             sym_lines: vec![0.0; SYMPATHETIC * SYM_LINE].into_boxed_slice(),
             tail: 0,
             dry: vec![0.0; MAX_BLOCK].into_boxed_slice(),
+            fs,
         };
         t.set(&TensionSettings::default());
         t
@@ -673,9 +686,9 @@ impl Tension {
         let scale = (2.0 * (0.5 - s.body_size)).exp2();
         let t60 = 0.03 + 0.5 * s.body_decay * s.body_decay;
         for (k, &(f, level)) in s.body.modes().iter().enumerate() {
-            let f = (f * scale).min(0.45 * FS);
+            let f = (f * scale).min(0.45 * self.fs);
             // Higher modes ring a little shorter.
-            let (c1, c2, g) = resonator(f, t60 * (1.0 - 0.05 * k as f32));
+            let (c1, c2, g) = resonator_at(f, t60 * (1.0 - 0.05 * k as f32), self.fs);
             self.bc1[k] = c1;
             self.bc2[k] = c2;
             self.bb[k] = g * level;
@@ -691,8 +704,8 @@ impl Tension {
         for (k, st) in self.sym.iter_mut().enumerate() {
             let f = note_hz(tuning[k]);
             let damp = 0.3;
-            let w = std::f32::consts::TAU * f / FS;
-            st.len = (FS / f - lowpass_delay(damp, w)).clamp(2.0, (SYM_LINE - 4) as f32);
+            let w = std::f32::consts::TAU * f / self.fs;
+            st.len = (self.fs / f - lowpass_delay(damp, w)).clamp(2.0, (SYM_LINE - 4) as f32);
             st.g = (10f32).powf(-3.0 / (4.0 * f)) / lowpass_gain(damp, w);
         }
         for v in self.voices.iter_mut().filter(|v| v.active()) {
@@ -823,16 +836,16 @@ impl Tension {
                 v.vh = 0.004 + 0.03 * amt;
                 // A harder, stiffer pick lets go more sharply (300 Hz to 12 kHz).
                 let fc = 300.0 * (40.0f32).powf(0.5 * amt + 0.5 * s.pick_stiffness);
-                v.tip_c = 1.0 - (-std::f32::consts::TAU * fc.min(0.4 * FS) / FS).exp();
+                v.tip_c = 1.0 - (-std::f32::consts::TAU * fc.min(0.4 * self.fs) / self.fs).exp();
                 v.tip = 0.0;
                 v.touching = true;
             }
         }
-        Self::retune(&s, v, self.wheel, 0.0);
+        Self::retune(&s, v, self.wheel, 0.0, self.fs);
         v.g = v.g_to;
         v.p = v.p_to;
         v.level = 1.0;
-        v.quiet = (0.1 * FS) as u32;
+        v.quiet = (0.1 * self.fs) as u32;
     }
 
     /// The key comes up: the bow lifts; the damper comes down at the next retune.
@@ -882,11 +895,11 @@ impl Tension {
     }
 
     /// Works out a voice's lengths and losses for its pitch now (`sway` semitones of vibrato).
-    fn retune(s: &TensionSettings, v: &mut Voice, wheel: f32, sway: f32) {
+    fn retune(s: &TensionSettings, v: &mut Voice, wheel: f32, sway: f32, fs: f32) {
         let note = Self::pitch(s, v, wheel) + sway;
         let f = note_hz(note).clamp(LOWEST, HIGHEST);
-        let period = FS / f;
-        let w = std::f32::consts::TAU * f / FS;
+        let period = fs / f;
+        let w = std::f32::consts::TAU * f / fs;
         let released = !v.gate && !v.pedal;
         let damped = released && s.damper > 0.0;
         // The bridge's low pass: stronger when damped.
@@ -936,18 +949,22 @@ impl Tension {
     fn block(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len();
         let s = self.s;
+        let fs = self.fs;
+        // Per-frame constants tuned at the standard rate, as the same times at this one.
+        let relax = rescale_pole(0.9995, fs);
+        let dc_pole = rescale_pole(0.995, fs);
         let dry = &mut self.dry[..n];
         dry.fill(0.0);
         let mut any = false;
-        let vib_rate = s.vib_rate / FS;
+        let vib_rate = s.vib_rate / fs;
         let vib_depth = s.vib_depth / 100.0 + 0.5 * self.modwheel;
-        let delay = (s.vib_delay * FS) as u32;
-        let fade = (0.3 * FS).max(1.0);
+        let delay = (s.vib_delay * fs) as u32;
+        let fade = (0.3 * fs).max(1.0);
         // Pickup position (fraction of the string from the bridge).
         let pick = 0.01 + 0.98 * s.pickup;
-        let attack = (0.002 + 1.0 * s.bow_attack * s.bow_attack) * FS;
+        let attack = (0.002 + 1.0 * s.bow_attack * s.bow_attack) * fs;
         let bow_up = 1.0 / attack;
-        let bow_down = 1.0 / (0.03 * FS);
+        let bow_down = 1.0 / (0.03 * fs);
         // Felt stiffness and hammer mass in the string's units (its wave impedance is 1 each
         // way, so a heavy hammer is tens to hundreds of samples' worth of string).
         let hammer_k = 0.001 * (1000.0f32).powf(s.hammer_stiffness);
@@ -975,7 +992,7 @@ impl Tension {
                     0.0
                 };
                 let (neck0, bridge0) = (v.neck, v.bridge);
-                Self::retune(&s, v, self.wheel, sway);
+                Self::retune(&s, v, self.wheel, sway, fs);
                 let steps = (end - i) as f32;
                 let dn = (v.neck - neck0) / steps;
                 let db = (v.bridge - bridge0) / steps;
@@ -1042,7 +1059,7 @@ impl Tension {
                                 if v.contact > 64 && c < 0.0 && v.vh < 0.0 {
                                     v.touching = false;
                                 }
-                                if v.contact > (0.05 * FS) as u32 {
+                                if v.contact > (0.05 * fs) as u32 {
                                     v.touching = false;
                                 }
                                 0.5 * f
@@ -1055,7 +1072,7 @@ impl Tension {
                                 v.yp += v.vh;
                                 let f = pick_k * (v.yp - v.ys);
                                 v.contact += 1;
-                                if f >= v.hold || v.contact > (0.1 * FS) as u32 {
+                                if f >= v.hold || v.contact > (0.1 * fs) as u32 {
                                     // It slips past: let go.
                                     v.touching = false;
                                     0.0
@@ -1072,7 +1089,7 @@ impl Tension {
                     let vel = incoming + inject;
                     v.ys += vel;
                     // The string's displacement at the junction relaxes (its far ends hold it).
-                    v.ys *= 0.9995;
+                    v.ys *= relax;
                     neck_buf[w & MASK] = bridge_ref + inject;
                     bridge_buf[w & MASK] = nut_ref + inject;
                     v.w = w.wrapping_add(1);
@@ -1090,7 +1107,7 @@ impl Tension {
                             - read_linear(neck_buf, v.w, (neck - p).max(1.0), MASK)
                     };
                     // DC blocker.
-                    let y = out - v.dc[0] + 0.995 * v.dc[1];
+                    let y = out - v.dc[0] + dc_pole * v.dc[1];
                     v.dc[0] = out;
                     v.dc[1] = y;
                     let o = y * level;
@@ -1132,7 +1149,7 @@ impl Tension {
         }
         self.vib_phase = (phase0 + n as f32 * vib_rate).fract();
         if any {
-            self.tail = (1.5 * FS) as u32;
+            self.tail = (1.5 * fs) as u32;
         }
         // Sympathetic strings, driven by the played ones.
         let amount = s.sympathetic;
@@ -1204,7 +1221,7 @@ pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
         code: CODE,
         name: "tension",
         floats: TENSION_FLOATS,
-        make: |m| Box::new(Tension::new(m.voices)),
+        make: |m| Box::new(Tension::at_rate(m.voices, m.sample_rate)),
     }];
 
 impl crate::instrument::Instrument for Tension {

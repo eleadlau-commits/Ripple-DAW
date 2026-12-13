@@ -53,7 +53,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "collision",
     floats: COLLISION_FLOATS,
-    make: |m| Box::new(Collision::new(m.voices.min(VOICES))),
+    make: |m| Box::new(Collision::at_rate(m.voices.min(VOICES), m.sample_rate)),
 }];
 
 impl Instrument for Collision {
@@ -221,8 +221,13 @@ impl CollisionSettings {
 
     /// The mallet's contact, frames, for a velocity 0..1: 0.1 ms (hard) to 8 ms (soft).
     pub fn contact(&self, velocity: f32) -> f32 {
+        self.contact_at(velocity, FS)
+    }
+
+    /// [`CollisionSettings::contact`] at the sample rate `fs`.
+    pub fn contact_at(&self, velocity: f32, fs: f32) -> f32 {
         let hard = (self.stiffness + 0.3 * velocity).clamp(0.0, 1.0);
-        0.008 * (0.1f32 / 8.0).powf(hard) * FS
+        0.008 * (0.1f32 / 8.0).powf(hard) * fs
     }
 
     /// The share of a bank's full ring left after a key is let go.
@@ -290,6 +295,7 @@ pub struct Collision {
     clock: u64,
     noise: Noise,
     controls: crate::synth::Controls,
+    fs: f32,
 }
 
 impl Default for Collision {
@@ -300,6 +306,11 @@ impl Default for Collision {
 
 impl Collision {
     pub fn new(voices: usize) -> Self {
+        Self::at_rate(voices, FS)
+    }
+
+    /// A Collision with `voices` voices at the sample rate `fs`.
+    pub fn at_rate(voices: usize, fs: f32) -> Self {
         let mut c = Collision {
             s: CollisionSettings::default(),
             gain: 0.0,
@@ -307,6 +318,7 @@ impl Collision {
             clock: 0,
             noise: Noise(0x2468_ace1),
             controls: crate::synth::Controls::default(),
+            fs,
         };
         c.set(&CollisionSettings::default());
         c
@@ -338,11 +350,12 @@ impl Collision {
     /// A note's fundamental for a bank tuned `tune` semitones from it, with the pitch bend
     /// (two semitones), cycles per sample.
     fn f0(&self, note: u8, tune: f32) -> f32 {
-        crate::fx2::note_hz(note as f32 + self.s.tune + tune + 2.0 * self.controls.bend) / FS
+        crate::fx2::note_hz(note as f32 + self.s.tune + tune + 2.0 * self.controls.bend) / self.fs
     }
 
     fn retune(&mut self, i: usize) {
         let s = self.s;
+        let fs = self.fs;
         let note = self.voices[i].note;
         let (fa, fb) = (self.f0(note, s.tune_a), self.f0(note, s.tune_b));
         let v = &mut self.voices[i];
@@ -351,13 +364,13 @@ impl Collision {
         } else {
             (s.damped(&s.a), s.damped(&s.b))
         };
-        v.a.tune(fa, &s.a, da, Drive::Strike);
+        v.a.tune_at(fa, &s.a, da, Drive::Strike, fs);
         let drive_b = if s.series {
             Drive::Continuous
         } else {
             Drive::Strike
         };
-        v.b.tune(fb, &s.b, db, drive_b);
+        v.b.tune_at(fb, &s.b, db, drive_b, fs);
     }
 
     pub fn note_on(&mut self, note: u8, velocity: f32) {
@@ -392,7 +405,7 @@ impl Collision {
         v.pedal = false;
         v.age = self.clock;
         v.hit = 0.0;
-        v.contact = s.contact(vel).max(2.0);
+        v.contact = s.contact_at(vel, self.fs).max(2.0);
         v.force = vel * vel * s.mallet;
         v.env = if s.noise_attack <= 0.0 { vel } else { 0.0 };
         v.attack = true;
@@ -455,10 +468,11 @@ impl Collision {
         let gain = self.gain;
         let (ga, gb) = mix_gains(s.mix);
         let pi = std::f32::consts::PI;
-        let color_a = crate::fx2::one_pole(200.0 * semis(s.noise_color * 84.0));
-        let bright_a = crate::fx2::one_pole(400.0 * semis(s.a.brightness * 72.0));
-        let rise = 1.0 / ((0.001 + 0.5 * s.noise_attack * s.noise_attack) * FS);
-        let fall = (-1.0 / ((0.005 + 2.0 * s.noise_decay * s.noise_decay) * FS)).exp();
+        let fs = self.fs;
+        let color_a = ripple_dsp::smooth::one_pole_at(200.0 * semis(s.noise_color * 84.0), fs);
+        let bright_a = ripple_dsp::smooth::one_pole_at(400.0 * semis(s.a.brightness * 72.0), fs);
+        let rise = 1.0 / ((0.001 + 0.5 * s.noise_attack * s.noise_attack) * fs);
+        let fall = (-1.0 / ((0.005 + 2.0 * s.noise_decay * s.noise_decay) * fs)).exp();
         let mut start = 0;
         while start < n {
             let len = (n - start).min(CHUNK);

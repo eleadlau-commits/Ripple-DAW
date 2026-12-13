@@ -51,7 +51,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "looplet",
     floats: LOOPLET_FLOATS,
-    make: |m| Box::new(Looplet::new(m.voices.min(VOICES))),
+    make: |m| Box::new(Looplet::at_rate(m.voices.min(VOICES), m.sample_rate)),
 }];
 
 impl Instrument for Looplet {
@@ -334,10 +334,16 @@ pub fn splice_gain(p: f64, n: f64) -> f32 {
 /// `ms`; 0 ms (or less) is there at once.
 #[inline]
 pub fn ramp_toward(x: f32, target: f32, full: f32, ms: f32) -> f32 {
+    ramp_toward_at(x, target, full, ms, FS)
+}
+
+/// [`ramp_toward`] at the sample rate `fs`.
+#[inline]
+pub fn ramp_toward_at(x: f32, target: f32, full: f32, ms: f32, fs: f32) -> f32 {
     if ms <= 0.0 {
         return target;
     }
-    let step = full / (ms * 0.001 * FS);
+    let step = full / (ms * 0.001 * fs);
     if x < target {
         (x + step).min(target)
     } else {
@@ -363,7 +369,13 @@ pub fn bounce(pos: f64, n: f64, forward: bool) -> (f64, bool) {
 /// its turn that far from the end, so it turns inside its loop.
 #[inline]
 pub fn brake_frames(rate: f64, dir: f32, turn_ms: f32) -> f64 {
-    let step = 2.0 / (turn_ms.max(1e-3) as f64 * 0.001 * FS as f64);
+    brake_frames_at(rate, dir, turn_ms, FS)
+}
+
+/// [`brake_frames`] at the sample rate `fs`.
+#[inline]
+pub fn brake_frames_at(rate: f64, dir: f32, turn_ms: f32, fs: f32) -> f64 {
+    let step = 2.0 / (turn_ms.max(1e-3) as f64 * 0.001 * fs as f64);
     rate * (dir * dir) as f64 / (2.0 * step)
 }
 
@@ -500,6 +512,7 @@ pub struct Looplet {
     voices: Box<[Voice]>,
     clock: u64,
     controls: Controls,
+    fs: f32,
 }
 
 impl Default for Looplet {
@@ -511,6 +524,11 @@ impl Default for Looplet {
 impl Looplet {
     /// A Looplet with `voices` voices (made here).
     pub fn new(voices: usize) -> Self {
+        Self::at_rate(voices, FS)
+    }
+
+    /// A Looplet with `voices` voices at the sample rate `fs`.
+    pub fn at_rate(voices: usize, fs: f32) -> Self {
         let mut l = Looplet {
             s: LoopletSettings::default(),
             amp: Rates::default(),
@@ -519,6 +537,7 @@ impl Looplet {
             voices: vec![Voice::IDLE; voices.max(1)].into_boxed_slice(),
             clock: 0,
             controls: Controls::default(),
+            fs,
         };
         l.set(&LoopletSettings::default());
         l
@@ -526,12 +545,15 @@ impl Looplet {
 
     pub fn set(&mut self, s: &LoopletSettings) {
         self.s = *s;
-        self.amp = Rates::of(&Adsr {
-            attack_ms: s.attack_ms,
-            decay_ms: s.decay_ms,
-            sustain: s.sustain,
-            release_ms: s.release_ms,
-        });
+        self.amp = Rates::at(
+            &Adsr {
+                attack_ms: s.attack_ms,
+                decay_ms: s.decay_ms,
+                sustain: s.sustain,
+                release_ms: s.release_ms,
+            },
+            self.fs,
+        );
         self.gain = crate::fx::db_to_gain(s.gain_db);
     }
 
@@ -629,6 +651,7 @@ impl Looplet {
         }
         let n = left.len().min(right.len());
         let amp = self.amp;
+        let fs = self.fs;
         let Some(sample) = self.sample.as_deref() else {
             // No sample: the envelopes still run, so notes end as they should.
             for v in self.voices.iter_mut().filter(|v| v.active()) {
@@ -649,7 +672,7 @@ impl Looplet {
         let (sl, sr) = (&sample.left[..len], &sample.right[..len]);
         let s = self.s;
         let bend = crate::dsp::bend_semitones(self.controls.bend, 0.0, 0.0);
-        let grain_frames = (s.grain_ms * 0.001 * FS).max(16.0);
+        let grain_frames = (s.grain_ms * 0.001 * fs).max(16.0);
         let grain_inc = 1.0 / grain_frames;
         let lenf = len as f64;
         for v in self.voices.iter_mut().filter(|v| v.active()) {
@@ -665,13 +688,13 @@ impl Looplet {
                     // The motor: up to speed while the note is held, down to a halt once a
                     // tape stop lets it go; then the envelope's release.
                     if v.stopping {
-                        v.motor = ramp_toward(v.motor, 0.0, 1.0, s.stop_ms);
+                        v.motor = ramp_toward_at(v.motor, 0.0, 1.0, s.stop_ms, fs);
                         if v.motor <= 0.0 {
                             v.stopping = false;
                             v.amp.stage = Stage::Release;
                         }
                     } else if v.motor < 1.0 {
-                        v.motor = ramp_toward(v.motor, 1.0, 1.0, s.spin_ms);
+                        v.motor = ramp_toward_at(v.motor, 1.0, 1.0, s.spin_ms, fs);
                     }
                     *mo = v.motor;
                     flat &= v.motor == 1.0;
@@ -688,7 +711,7 @@ impl Looplet {
                     let (gl, gr) = (gl * h.level, gr * h.level);
                     // A turn takes at most half a pass through the loop, so a short loop
                     // still turns inside itself.
-                    let pass_ms = (span / (h.speed.max(MIN_TAPE) as f64 * ratio) / FS as f64
+                    let pass_ms = (span / (h.speed.max(MIN_TAPE) as f64 * ratio) / fs as f64
                         * 1000.0) as f32;
                     let turn_ms = s.turn_ms.min(0.5 * pass_ms);
                     let reflect = turn_ms <= 0.0;
@@ -715,7 +738,7 @@ impl Looplet {
                             } else {
                                 let aim = target(p);
                                 if p.dir != aim {
-                                    p.dir = ramp_toward(p.dir, aim, 2.0, turn_ms);
+                                    p.dir = ramp_toward_at(p.dir, aim, 2.0, turn_ms, fs);
                                 }
                                 (h.speed as f64 * (p.dir * motor[i]) as f64, ratio * aim as f64)
                             };
@@ -771,7 +794,7 @@ impl Looplet {
                         for i in 0..m {
                             let aim = target(p);
                             if p.dir != aim {
-                                p.dir = ramp_toward(p.dir, aim, 2.0, turn_ms);
+                                p.dir = ramp_toward_at(p.dir, aim, 2.0, turn_ms, fs);
                             }
                             let moving = p.dir * motor[i];
                             let at = wrap(lo + p.pos, lenf);
@@ -789,7 +812,7 @@ impl Looplet {
                             } else if h.pingpong {
                                 // Turn early enough to stop at the end.
                                 p.pos = next;
-                                let brake = brake_frames(rate, p.dir, turn_ms);
+                                let brake = brake_frames_at(rate, p.dir, turn_ms, fs);
                                 if p.forward && p.pos + brake >= span {
                                     p.forward = false;
                                 } else if !p.forward && p.pos - brake <= 0.0 {

@@ -48,7 +48,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     code: CODE,
     name: "granulator",
     floats: GRANULATOR_FLOATS,
-    make: |m| Box::new(Granulator::new(m.voices.min(VOICES))),
+    make: |m| Box::new(Granulator::at_rate(m.voices.min(VOICES), m.sample_rate)),
 }];
 
 impl crate::instrument::Instrument for Granulator {
@@ -466,6 +466,7 @@ pub struct Granulator {
     pub(crate) ch: u8,
     controls: Controls,
     table: [f32; TABLE + 1],
+    fs: f32,
 }
 
 impl Default for Granulator {
@@ -477,6 +478,11 @@ impl Default for Granulator {
 impl Granulator {
     /// A Granulator with `voices` voices (made here, with all their grains).
     pub fn new(voices: usize) -> Self {
+        Self::at_rate(voices, FS)
+    }
+
+    /// A Granulator with `voices` voices at the sample rate `fs`.
+    pub fn at_rate(voices: usize, fs: f32) -> Self {
         let mut table = [0.0; TABLE + 1];
         for (i, t) in table.iter_mut().enumerate() {
             *t = 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / TABLE as f32).cos();
@@ -493,6 +499,7 @@ impl Granulator {
             ch: 0,
             controls: Controls::default(),
             table,
+            fs,
         };
         g.set(&GranulatorSettings::default());
         g
@@ -502,16 +509,19 @@ impl Granulator {
         self.s = *s;
         let (slope, smooth) = window_params(s.shape);
         self.d = Derived {
-            amp: Rates::of(&Adsr {
-                attack_ms: s.attack_ms,
-                decay_ms: s.decay_ms,
-                sustain: s.sustain,
-                release_ms: s.release_ms,
-            }),
+            amp: Rates::at(
+                &Adsr {
+                    attack_ms: s.attack_ms,
+                    decay_ms: s.decay_ms,
+                    sustain: s.sustain,
+                    release_ms: s.release_ms,
+                },
+                self.fs,
+            ),
             gain: crate::fx::db_to_gain(s.gain_db),
-            gap: FS / s.density.max(1.0),
-            size: (s.size_ms * 0.001 * FS).max(16.0),
-            spray: s.spray_ms * 0.001 * FS,
+            gap: self.fs / s.density.max(1.0),
+            size: (s.size_ms * 0.001 * self.fs).max(16.0),
+            spray: s.spray_ms * 0.001 * self.fs,
             slope,
             smooth,
             norm: cloud_gain(s.density, s.size_ms * 0.001, s.shape),

@@ -18,11 +18,12 @@
 //!   F. Pfeifle and R. Bader, "Real-time finite-difference physical models of musical
 //!   instruments on a FPGA", DAFx-12, describe the Rhodes pickup this way).
 
-use crate::corpus::resonator;
+use crate::corpus::resonator_at;
 use crate::drift::pick_voice;
-use crate::fx2::{note_hz, one_pole, Noise};
+use crate::fx2::{note_hz, Noise};
 use crate::synth::Controls;
 use crate::SAMPLE_RATE;
+use ripple_dsp::smooth::one_pole_at;
 
 const FS: f32 = SAMPLE_RATE as f32;
 /// How many numbers [`ElectricSettings::from_floats`] reads.
@@ -121,8 +122,13 @@ impl ElectricSettings {
 
     /// The hammer's contact, frames, for a velocity 0..1: 0.4 ms (hard, loud) to 5 ms.
     pub fn contact(&self, velocity: f32) -> f32 {
+        self.contact_at(velocity, FS)
+    }
+
+    /// [`ElectricSettings::contact`] at the sample rate `fs`.
+    pub fn contact_at(&self, velocity: f32, fs: f32) -> f32 {
         let hard = (self.stiffness + 0.6 * self.force * velocity).clamp(0.0, 1.0);
-        (0.005 * (0.4f32 / 5.0).powf(hard)) * FS
+        (0.005 * (0.4f32 / 5.0).powf(hard)) * fs
     }
 }
 
@@ -194,6 +200,7 @@ pub struct Electric {
     clock: u64,
     controls: Controls,
     noise: Noise,
+    fs: f32,
 }
 
 impl Default for Electric {
@@ -204,6 +211,11 @@ impl Default for Electric {
 
 impl Electric {
     pub fn new(voices: usize) -> Self {
+        Self::at_rate(voices, FS)
+    }
+
+    /// [`Electric::new`] at the sample rate `fs`.
+    pub fn at_rate(voices: usize, fs: f32) -> Self {
         let mut e = Self {
             s: ElectricSettings::default(),
             gain: 0.0,
@@ -211,6 +223,7 @@ impl Electric {
             clock: 0,
             controls: Controls::default(),
             noise: Noise(0x6c07_8965),
+            fs,
         };
         e.set(&ElectricSettings::default());
         e
@@ -230,7 +243,7 @@ impl Electric {
     }
 
     /// The modes' coefficients for a note, ringing (`damped` false) or being stopped.
-    fn tune(s: &ElectricSettings, v: &mut Voice, damped: bool) {
+    fn tune(s: &ElectricSettings, v: &mut Voice, damped: bool, fs: f32) {
         let note = v.note as f32;
         let f0 = note_hz(note);
         let t = s.t60(note);
@@ -239,20 +252,20 @@ impl Electric {
         let t60s = [t, (t * 0.08).min(0.4), t * (0.5 + 1.5 * s.bar_decay)];
         let levels = [1.0, s.color * 0.5, s.bar * 0.6];
         for k in 0..MODES {
-            if freqs[k] > 0.45 * FS {
+            if freqs[k] > 0.45 * fs {
                 v.b[k] = 0.0;
                 v.c1[k] = 0.0;
                 v.c2[k] = 0.0;
                 continue;
             }
             let t60 = if damped { t60s[k].min(stop) } else { t60s[k] };
-            let (c1, c2, g) = resonator(freqs[k], t60);
+            let (c1, c2, g) = resonator_at(freqs[k], t60, fs);
             v.c1[k] = c1;
             v.c2[k] = c2;
             if !damped {
                 // Excited by force, not noise: gain for a pulse, not the noise normalisation.
                 v.b[k] =
-                    levels[k] * g / (std::f32::consts::TAU * freqs[k] / FS).sin().max(1e-4) * 0.02;
+                    levels[k] * g / (std::f32::consts::TAU * freqs[k] / fs).sin().max(1e-4) * 0.02;
             }
         }
     }
@@ -282,19 +295,19 @@ impl Electric {
         v.gate = true;
         v.pedal = false;
         v.age = self.clock;
-        Self::tune(&s, v, false);
+        Self::tune(&s, v, false, self.fs);
         v.hit = 0.0;
-        v.contact = s.contact(vel).max(2.0);
+        v.contact = s.contact_at(vel, self.fs).max(2.0);
         v.force = vel.powf(1.0 + s.force);
         v.knock = s.noise * v.force;
         v.level = 1.0;
-        v.quiet = (0.05 * FS) as u32;
+        v.quiet = (0.05 * self.fs) as u32;
     }
 
-    fn release(s: &ElectricSettings, v: &mut Voice) {
+    fn release(s: &ElectricSettings, v: &mut Voice, fs: f32) {
         v.gate = false;
         v.pedal = false;
-        Self::tune(s, v, true);
+        Self::tune(s, v, true, fs);
         v.thump = s.damper_noise * 0.3;
     }
 
@@ -306,7 +319,7 @@ impl Electric {
                 if held {
                     v.pedal = true;
                 } else {
-                    Self::release(&s, v);
+                    Self::release(&s, v, self.fs);
                 }
             }
         }
@@ -316,7 +329,7 @@ impl Electric {
         if self.controls.set(kind, number, value) {
             let s = self.s;
             for v in self.voices.iter_mut().filter(|v| v.gate && v.pedal) {
-                Self::release(&s, v);
+                Self::release(&s, v, self.fs);
             }
         }
     }
@@ -328,20 +341,21 @@ impl Electric {
     pub fn release_all(&mut self) {
         let s = self.s;
         for v in self.voices.iter_mut().filter(|v| v.active() && v.gate) {
-            Self::release(&s, v);
+            Self::release(&s, v, self.fs);
         }
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        let fs = self.fs;
         if !self.active() {
             return false;
         }
         let s = self.s;
         let a = 0.3 + 4.0 * s.distance;
         let off = 0.6 * s.symmetry;
-        let knock_pole = (-1.0 / (0.004 * FS)).exp();
-        let thump_pole = (-1.0 / (0.02 * FS)).exp();
-        let tone_a = one_pole(1200.0);
+        let knock_pole = (-1.0 / (0.004 * fs)).exp();
+        let thump_pole = (-1.0 / (0.02 * fs)).exp();
+        let tone_a = one_pole_at(1200.0, fs);
         let n = left.len().min(right.len());
         let pi = std::f32::consts::PI;
         for v in self.voices.iter_mut().filter(|v| v.active()) {
@@ -412,7 +426,7 @@ pub const INSTRUMENTS: &[crate::instrument::InstrumentInfo] =
         code: 7,
         name: "electric",
         floats: ELECTRIC_FLOATS,
-        make: |m| Box::new(Electric::new(m.voices)),
+        make: |m| Box::new(Electric::at_rate(m.voices, m.sample_rate)),
     }];
 
 impl crate::instrument::Instrument for Electric {

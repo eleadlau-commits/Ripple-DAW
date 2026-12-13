@@ -29,6 +29,7 @@ use crate::fx2::Noise;
 use crate::instrument::{Instrument, InstrumentInfo};
 use crate::simd::F4;
 use crate::SAMPLE_RATE;
+use ripple_dsp::smooth::one_pole_at;
 
 // ---- In the device registry ([`crate::kinds`]) ----
 
@@ -44,7 +45,7 @@ pub const KINDS: &[KindInfo] = &[KindInfo::new(
     "modalFx",
     MODAL_FX_FLOATS,
     Role::Audio,
-    |_| Box::<ModalFx>::default(),
+    |m| Box::new(ModalFx::at_rate(m.sample_rate)),
 )
 .bench("Modal Resonator (plate, 64 modes, long)", || {
     ModalFxSettings {
@@ -80,7 +81,7 @@ pub const INSTRUMENTS: &[InstrumentInfo] = &[InstrumentInfo {
     name: "mallet",
     floats: MALLET_FLOATS,
     // Eight ringing bars of up to 64 modes each is a full vibraphone.
-    make: |m| Box::new(Mallet::new(m.voices.min(8))),
+    make: |m| Box::new(Mallet::at_rate(m.voices.min(8), m.sample_rate)),
 }];
 
 impl Unit for ModalFx {
@@ -218,7 +219,13 @@ pub fn stretched_ratio(kind: ModalKind, k: usize, inharmonicity: f32) -> f32 {
 /// The Q of a band pass at `f` cycles per sample that rings for `t60` seconds.
 #[inline]
 pub fn q_for_t60(f: f32, t60: f32) -> f32 {
-    (std::f32::consts::PI * f * t60 * FS / LN_1000).max(0.5)
+    q_for_t60_at(f, t60, FS)
+}
+
+/// [`q_for_t60`] at the sample rate `fs`.
+#[inline]
+pub fn q_for_t60_at(f: f32, t60: f32, fs: f32) -> f32 {
+    (std::f32::consts::PI * f * t60 * fs / LN_1000).max(0.5)
 }
 
 /// Mode `k`'s decay over the fundamental's, for a material 0 (wood) .. 1 (metal).
@@ -335,6 +342,18 @@ impl ModalBank {
     /// Lays the modes out for a fundamental `f0` (cycles per sample). `t60_scale` shortens
     /// or lengthens every mode's ring (a damper). Returns how many modes sound.
     pub fn tune(&mut self, f0: f32, s: &BankSettings, t60_scale: f32, drive: Drive) -> usize {
+        self.tune_at(f0, s, t60_scale, drive, FS)
+    }
+
+    /// [`ModalBank::tune`] at the sample rate `fs`.
+    pub fn tune_at(
+        &mut self,
+        f0: f32,
+        s: &BankSettings,
+        t60_scale: f32,
+        drive: Drive,
+        fs: f32,
+    ) -> usize {
         let wanted = s.modes.clamp(4, MAX_MODES);
         let t60 = s.t60() * t60_scale;
         let tilt = (1.0 - s.brightness) * 1.5;
@@ -347,12 +366,12 @@ impl ModalBank {
                 break;
             }
             let t = (t60 * material_decay(ratio, s.material)).min(60.0);
-            let q = q_for_t60(f, t);
+            let q = q_for_t60_at(f, t, fs);
             let mut amp = (std::f32::consts::TAU * pos * k as f32).cos() * ratio.powf(-tilt);
             amp *= match drive {
                 // A pulse's response grows with g (about pi f): even it out, so every note
                 // and every mode is struck alike (the tilt above shapes the spectrum).
-                Drive::Strike => 3.0 * (261.6 / FS) / tan_fast(f).max(1e-4),
+                Drive::Strike => 3.0 * (261.6 / fs) / tan_fast(f).max(1e-4),
                 Drive::Continuous => 3.0 * (1.0 / q).sqrt(),
             };
             let side = if k % 2 == 0 { 1.0 } else { -1.0 } * s.spread;
@@ -553,8 +572,13 @@ impl MalletSettings {
 
     /// The mallet's contact, frames, for a velocity 0..1: 0.1 ms (hard) to 8 ms (soft).
     pub fn contact(&self, velocity: f32) -> f32 {
+        self.contact_at(velocity, FS)
+    }
+
+    /// [`MalletSettings::contact`] at the sample rate `fs`.
+    pub fn contact_at(&self, velocity: f32, fs: f32) -> f32 {
         let hard = (self.stiffness + 0.3 * velocity).clamp(0.0, 1.0);
-        0.008 * (0.1f32 / 8.0).powf(hard) * FS
+        0.008 * (0.1f32 / 8.0).powf(hard) * fs
     }
 }
 
@@ -641,6 +665,7 @@ pub struct Mallet {
     clock: u64,
     noise: Noise,
     controls: crate::synth::Controls,
+    fs: f32,
 }
 
 impl Default for Mallet {
@@ -652,6 +677,11 @@ impl Default for Mallet {
 impl Mallet {
     /// `voices` up to 16 (the sympathetic bank keeps four modes for each).
     pub fn new(voices: usize) -> Self {
+        Self::at_rate(voices, FS)
+    }
+
+    /// A Mallet with `voices` voices at the sample rate `fs`.
+    pub fn at_rate(voices: usize, fs: f32) -> Self {
         let mut m = Mallet {
             s: MalletSettings::default(),
             gain: 0.0,
@@ -662,6 +692,7 @@ impl Mallet {
             clock: 0,
             noise: Noise(0x1234_5679),
             controls: crate::synth::Controls::default(),
+            fs,
         };
         m.set(&MalletSettings::default());
         m
@@ -689,21 +720,22 @@ impl Mallet {
     /// A note's fundamental, with the tune and the pitch bend (two semitones), cycles per
     /// sample.
     fn f0(&self, note: u8) -> f32 {
-        crate::fx2::note_hz(note as f32 + self.s.tune + 2.0 * self.controls.bend) / FS
+        crate::fx2::note_hz(note as f32 + self.s.tune + 2.0 * self.controls.bend) / self.fs
     }
 
     fn retune(&mut self, i: usize) {
         let s = self.s;
+        let fs = self.fs;
         let f0 = self.f0(self.voices[i].note);
         let v = &mut self.voices[i];
         let scale = if v.gate { 1.0 } else { Self::damped(&s) };
-        v.bank.tune(f0, &s.bank, scale, Drive::Strike);
+        v.bank.tune_at(f0, &s.bank, scale, Drive::Strike, fs);
         // This voice's sympathetic modes: the note's first four harmonics.
         for k in 0..SYM_PARTIALS {
             let f = f0 * (k + 1) as f32;
             let idx = i * SYM_PARTIALS + k;
             if f < 0.45 {
-                let q = q_for_t60(f, 4.0 + 4.0 * s.bank.decay);
+                let q = q_for_t60_at(f, 4.0 + 4.0 * s.bank.decay, fs);
                 let a = 0.02 / (k + 1) as f32;
                 self.sym.set_mode(idx, f, q, a, a);
             } else {
@@ -750,7 +782,7 @@ impl Mallet {
         v.pedal = false;
         v.age = self.clock;
         v.hit = 0.0;
-        v.contact = s.contact(vel).max(2.0);
+        v.contact = s.contact_at(vel, self.fs).max(2.0);
         v.force = vel * vel * s.mallet;
         v.env = if s.noise_attack <= 0.0 { vel } else { 0.0 };
         v.attack = true;
@@ -817,10 +849,11 @@ impl Mallet {
         let s = self.s;
         let gain = self.gain;
         let pi = std::f32::consts::PI;
-        let color_a = crate::fx2::one_pole(200.0 * semis(s.noise_color * 84.0));
-        let bright_a = crate::fx2::one_pole(400.0 * semis(s.bank.brightness * 72.0));
-        let rise = 1.0 / ((0.001 + 0.5 * s.noise_attack * s.noise_attack) * FS);
-        let fall = (-1.0 / ((0.005 + 2.0 * s.noise_decay * s.noise_decay) * FS)).exp();
+        let fs = self.fs;
+        let color_a = one_pole_at(200.0 * semis(s.noise_color * 84.0), fs);
+        let bright_a = one_pole_at(400.0 * semis(s.bank.brightness * 72.0), fs);
+        let rise = 1.0 / ((0.001 + 0.5 * s.noise_attack * s.noise_attack) * fs);
+        let fall = (-1.0 / ((0.005 + 2.0 * s.noise_decay * s.noise_decay) * fs)).exp();
         let mut start = 0;
         while start < n {
             let len = (n - start).min(CHUNK);
@@ -979,6 +1012,7 @@ pub struct ModalFx {
     lp: f32,
     bright_a: f32,
     quiet: u32,
+    fs: f32,
 }
 
 impl Default for ModalFx {
@@ -989,6 +1023,11 @@ impl Default for ModalFx {
 
 impl ModalFx {
     pub fn new() -> Self {
+        Self::at_rate(FS)
+    }
+
+    /// A Modal Resonator at the sample rate `fs`.
+    pub fn at_rate(fs: f32) -> Self {
         let mut m = ModalFx {
             s: ModalFxSettings::default(),
             bank: ModalBank::default(),
@@ -996,6 +1035,7 @@ impl ModalFx {
             lp: 0.0,
             bright_a: 1.0,
             quiet: 0,
+            fs,
         };
         m.set(&ModalFxSettings::default());
         m
@@ -1007,14 +1047,15 @@ impl ModalFx {
 
     pub fn set(&mut self, s: &ModalFxSettings) {
         self.s = *s;
-        self.bank.tune(
-            crate::fx2::note_hz(s.note) / FS,
+        self.bank.tune_at(
+            crate::fx2::note_hz(s.note) / self.fs,
             &s.bank,
             1.0,
             Drive::Continuous,
+            self.fs,
         );
         self.gain = crate::fx::db_to_gain(s.gain_db);
-        self.bright_a = crate::fx2::one_pole(400.0 * semis(s.bank.brightness * 72.0));
+        self.bright_a = one_pole_at(400.0 * semis(s.bank.brightness * 72.0), self.fs);
     }
 
     /// Lets the ring stop (the transport's stop, or the effect switched off).
@@ -1025,7 +1066,7 @@ impl ModalFx {
 
     /// The tail lasts the fundamental's T60 (frames), for the chain to keep running it.
     pub fn tail_frames(&self) -> usize {
-        (self.s.bank.t60().min(60.0) * FS) as usize
+        (self.s.bank.t60().min(60.0) * self.fs) as usize
     }
 
     /// In place, both sides. Switched off it passes the sound and lets its ring go.
