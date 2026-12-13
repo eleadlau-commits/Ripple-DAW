@@ -19,6 +19,7 @@
 //! the kind, decay, size or damping makes a new one. Pre-delay, the blend, the wet EQ, width and
 //! mix change at once.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Memory, Role, Unit};
 use crate::convolution::{Convolver, HOP};
 use crate::fx::{db_to_gain, Biquad, Coefs, Reverb, ReverbSettings};
@@ -37,12 +38,49 @@ pub const CODE: u16 = 21;
 /// How many numbers its settings take.
 pub const FLOATS: usize = HYBRID_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/hybrid.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 21,
+    key: "hybrid",
+    name: "Hybrid Reverb",
+    role: Role::Audio,
+    about: "A convolution reverb blended with the algorithmic one. Pick a space (hall, room, plate, chamber, cathedral or gated) and its decay, size and damping, or load your own impulse response. Blend sets the mix of the two.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("space", "Space", &["hall", "room", "plate", "chamber", "cathedral", "gated", "user"], 0),
+        Field::linear("decay", "Decay", 0.2, 6.0, 2.5, ""),
+        Field::linear("size", "Size", 0.0, 1.0, 0.6, ""),
+        Field::linear("damp", "Damp", 0.0, 1.0, 0.4, ""),
+        Field::linear("predelay", "Hybrid pre-delay", 0.0, 300.0, 10.0, "ms")
+            .param("Hybrid pre-delay"),
+        Field::linear("width", "Width", 0.0, 1.5, 1.0, ""),
+        Field::linear("lowCut", "Low cut", 20.0, 2000.0, 80.0, ""),
+        Field::linear("highCut", "High cut", 1000.0, 20000.0, 16000.0, ""),
+        Field::linear("blend", "Hybrid blend", 0.0, 1.0, 0.0, "")
+            .param("Hybrid blend"),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 0.3, "")
+            .param("Hybrid dry/wet"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, ""),
+    ],
+    presets: &[
+        ("Concert Hall", &[("space", Value::Name("hall")), ("decay", Value::Num(2.8)), ("size", Value::Num(0.75)), ("predelay", Value::Num(25.0)), ("mix", Value::Num(0.3))]),
+        ("Small Room", &[("space", Value::Name("room")), ("decay", Value::Num(0.7)), ("size", Value::Num(0.3)), ("damp", Value::Num(0.5)), ("mix", Value::Num(0.25))]),
+        ("Bright Plate", &[("space", Value::Name("plate")), ("decay", Value::Num(1.8)), ("damp", Value::Num(0.15)), ("mix", Value::Num(0.3))]),
+        ("Cathedral", &[("space", Value::Name("cathedral")), ("decay", Value::Num(5.5)), ("size", Value::Num(1.0)), ("predelay", Value::Num(60.0)), ("blend", Value::Num(0.3)), ("mix", Value::Num(0.35))]),
+        ("Gated Drums", &[("space", Value::Name("gated")), ("decay", Value::Num(1.0)), ("size", Value::Num(0.5)), ("mix", Value::Num(0.4))]),
+        ("Your Own Space", &[("space", Value::Name("user")), ("decay", Value::Num(2.0)), ("mix", Value::Num(0.3))]),
+    ],
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]). Its impulse response follows its
 /// settings ([`MEMORY`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "hybrid", FLOATS, Role::Audio, |m| {
     Box::new(HybridUnit(Hybrid::at_rate(m.sample_rate)))
 })
-.memory(MEMORY)];
+.memory(MEMORY)
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

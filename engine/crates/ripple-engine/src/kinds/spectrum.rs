@@ -3,6 +3,7 @@
 //! another probe. Neither works out anything at the device's rate: the page reads the probe's
 //! frames at the engine's.
 
+use ripple_device_sdk::{Field, Manifest};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::instrument::InstrumentInfo;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -15,10 +16,28 @@ pub const CODE: u16 = 82;
 pub const PROBE_N: usize = 2;
 pub const FLOATS: usize = PROBE_N;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/spectrum.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 82,
+    key: "spectrum",
+    name: "Spectrum",
+    role: Role::Audio,
+    about: "Shows the track’s spectrum at this point in the chain. It changes nothing in the sound.",
+    fields: &[
+        Field::flag("on", "On", true),
+    ],
+    presets: &[
+        ("Spectrum", &[]),
+    ],
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "spectrum", FLOATS, Role::Audio, |_| {
     Box::<ProbeUnit>::default()
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

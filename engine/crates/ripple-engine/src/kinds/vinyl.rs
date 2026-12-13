@@ -4,6 +4,7 @@
 //! record-playback literature generally; the crackle is a Poisson train of short clicks (no code
 //! copied).
 
+use ripple_device_sdk::{Field, Manifest, Saved, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::effects::{FilterKind, Svf, SvfCoefs};
 use crate::fx2::{flush, rescale_step, Noise};
@@ -20,10 +21,51 @@ pub const CODE: u16 = 80;
 pub const FLOATS: usize = VINYL_N;
 pub const VINYL_N: usize = 11;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/vinyl.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 80,
+    key: "vinyl",
+    name: "Vinyl Distortion",
+    role: Role::Audio,
+    about: "The faults of a record. Tracing adds warm distortion in one band, Pinch adds a stereo distortion that comes and goes, and Crackle adds dust and clicks at the density you set.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::linear("traceDrive", "Vinyl tracing drive", 0.0, 1.0, 0.4, "")
+            .param("Vinyl tracing drive"),
+        Field::log("traceFreq", "Vinyl tracing frequency", 50.0, 18000.0, 4000.0, "Hz")
+            .param("Vinyl tracing frequency"),
+        Field::linear("traceWidth", "Trace width", 0.1, 4.0, 2.0, ""),
+        Field::linear("pinchDrive", "Vinyl pinch drive", 0.0, 1.0, 0.0, "")
+            .param("Vinyl pinch drive"),
+        Field::log("pinchFreq", "Vinyl pinch frequency", 50.0, 18000.0, 2000.0, "Hz")
+            .param("Vinyl pinch frequency"),
+        Field::linear("pinchWidth", "Pinch width", 0.1, 4.0, 1.0, ""),
+        Field::flag("pinchSoft", "Pinch soft", true).saved(Saved::Truthy),
+        Field::flag("pinchStereo", "Pinch stereo", true).saved(Saved::Truthy),
+        Field::linear("crackle", "Vinyl crackle", 0.0, 1.0, 0.2, "")
+            .param("Vinyl crackle"),
+        Field::linear("density", "Vinyl crackle density", 0.0, 1.0, 0.3, "")
+            .param("Vinyl crackle density"),
+    ],
+    presets: &[
+        ("Old Record", &[("traceDrive", Value::Num(0.5)), ("crackle", Value::Num(0.35)), ("density", Value::Num(0.4))]),
+        ("Dusty Loop", &[("traceDrive", Value::Num(0.3)), ("pinchDrive", Value::Num(0.25)), ("crackle", Value::Num(0.5)), ("density", Value::Num(0.6))]),
+        ("Pinched Mids", &[("traceDrive", Value::Num(0.0)), ("pinchDrive", Value::Num(0.6)), ("pinchFreq", Value::Num(1500.0)), ("crackle", Value::Num(0.0))]),
+    ],
+    round_trip: Some(|v| {
+        VinylSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "vinyl", FLOATS, Role::Audio, |m| {
     Box::new(VinylUnit(Vinyl::at_rate(m.sample_rate)))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

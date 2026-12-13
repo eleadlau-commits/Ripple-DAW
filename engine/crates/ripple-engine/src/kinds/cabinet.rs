@@ -10,6 +10,7 @@
 //! measurements summarised in e.g. J. Pakarinen and D. T. Yeh, "A Review of Digital Techniques
 //! for Modeling Vacuum-Tube Guitar Amplifiers", Computer Music Journal 33(2), 2009, section 5.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{Ctx, KindInfo, Role, Unit};
 use crate::fx::{db_to_gain, Biquad, Coefs};
 use crate::fx2::{flush, frames_at, rescale_step};
@@ -24,10 +25,43 @@ pub const CODE: u16 = 26;
 /// How many numbers its settings take.
 pub const FLOATS: usize = CABINET_FLOATS;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/cabinet.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 26,
+    key: "cabinet",
+    name: "Cabinet",
+    role: Role::Audio,
+    about: "A guitar speaker cabinet and the microphone in front of it. Pick the speaker (1×12 up to 4×12, or a bass 4×10), a dynamic or condenser mic, and where it sits.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("speaker", "Speaker", &["1x12", "2x12", "4x12", "4x10", "4x10bass"], 1),
+        Field::choice("mic", "Mic", &["dynamic", "condenser"], 0),
+        Field::choice("position", "Position", &["near", "offAxis", "far"], 0),
+        Field::linear("mix", "Dry/Wet", 0.0, 1.0, 1.0, "")
+            .param("Cabinet dry/wet"),
+        Field::linear("output", "Output", -36.0, 12.0, 0.0, "dB")
+            .param("Cabinet output"),
+    ],
+    presets: &[
+        ("4x12 Close", &[("speaker", Value::Name("4x12"))]),
+        ("2x12 Room", &[("speaker", Value::Name("2x12")), ("mic", Value::Name("condenser")), ("position", Value::Name("far"))]),
+        ("1x12 Off Axis", &[("speaker", Value::Name("1x12")), ("position", Value::Name("offAxis"))]),
+        ("Bass 4x10", &[("speaker", Value::Name("4x10bass"))]),
+    ],
+    round_trip: Some(|v| {
+        CabinetSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 /// Its kind (listed in the device registry, [`crate::kinds`]).
 pub const KINDS: &[KindInfo] = &[KindInfo::new(CODE, "cabinet", FLOATS, Role::Audio, |m| {
     Box::new(CabinetUnit(Cabinet::at_rate(m.sample_rate)))
-})];
+})
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 

@@ -3,6 +3,7 @@
 //! drives its mappings as a rack's macro does ([`crate::modulators`]). Its rate and smoothing
 //! read the sample rate from the context each block.
 
+use ripple_device_sdk::{Field, Manifest, Value};
 use crate::chain::{clean, Ctx, KindInfo, Role, Unit};
 use crate::effects::Shape;
 use crate::fx2::Noise;
@@ -16,10 +17,49 @@ pub const LFO: u16 = 84;
 /// How many numbers its settings take.
 pub const LFO_N: usize = 10;
 
+/// Its data, written once (docs/device-sdk.md): the page's module
+/// (`core/devices/generated/lfo.js`) and a plug-in's fields come from it.
+pub const MANIFEST: Manifest = Manifest {
+    code: 84,
+    key: "lfo",
+    name: "LFO",
+    role: Role::Audio,
+    about: "An LFO that moves other controls. Pick a wave, a rate (free or on the beat) and an amount, then map it to any parameter on the track or a plug-in’s. Jitter and Smooth roughen or soften it.",
+    fields: &[
+        Field::flag("on", "On", false),
+        Field::choice("wave", "Wave", &["sine", "triangle", "sawUp", "sawDown", "square", "random", "smooth"], 0),
+        Field::flag("sync", "Sync", false),
+        Field::log("rate", "Rate", 0.01, 40.0, 1.0, "Hz")
+            .param("LFO rate"),
+        Field::linear("beats", "Beats", 0.0625, 64.0, 1.0, ""),
+        Field::linear("amount", "Amount", 0.0, 1.0, 1.0, "")
+            .param("LFO amount"),
+        Field::linear("offset", "Offset", 0.0, 1.0, 0.0, "")
+            .param("LFO offset"),
+        Field::linear("jitter", "Jitter", 0.0, 1.0, 0.0, "")
+            .param("LFO jitter"),
+        Field::linear("smooth", "Smooth", 0.0, 1.0, 0.0, "")
+            .param("LFO smooth"),
+        Field::flag("invert", "Invert", false),
+    ],
+    presets: &[
+        ("Slow Sine", &[("wave", Value::Name("sine")), ("rate", Value::Num(0.25)), ("amount", Value::Num(1.0))]),
+        ("Eighth Square", &[("wave", Value::Name("square")), ("sync", Value::Flag(true)), ("beats", Value::Num(0.5)), ("amount", Value::Num(0.8))]),
+        ("Random Steps", &[("wave", Value::Name("random")), ("sync", Value::Flag(true)), ("beats", Value::Num(0.25)), ("smooth", Value::Num(0.2))]),
+    ],
+    round_trip: Some(|v| {
+        LfoSettings::from_floats(v)
+            .map(|s| s.to_floats().to_vec())
+            .unwrap_or_default()
+    }),
+    ..Manifest::NONE
+};
+
 pub const KINDS: &[KindInfo] = &[KindInfo::new(LFO, "lfo", LFO_N, Role::Audio, |_| {
     Box::<LfoUnit>::default()
 })
-.modulator()];
+.modulator()
+.manifest(&MANIFEST)];
 /// No instruments here.
 pub const INSTRUMENTS: &[InstrumentInfo] = &[];
 
