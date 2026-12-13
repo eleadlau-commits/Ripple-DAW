@@ -14,6 +14,7 @@ export const PAGES = [
   ['controllers', 'controllers.md', 'Controllers'],
   ['desktop', 'desktop.md', 'The desktop app'],
   ['device-reference', 'device-reference.md', 'Device reference'],
+  ['testing', 'testing.md', 'Testing on your hardware'],
 ];
 // The panel's own page, made from the commands.
 export const SHORTCUTS = 'shortcuts';
