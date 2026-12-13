@@ -48,6 +48,7 @@ pub fn label_of(cmd: &str) -> &str {
         "removeClip" => "Delete clip",
         "addMidiClip" => "Add MIDI clip",
         "updateMidi" => "Edit MIDI clip",
+        "setTrackDelay" => "Track Delay",
         "makeItem" => "Add",
         "removeItem" => "Delete",
         "addMarker" => "Add section",
@@ -306,6 +307,7 @@ pub fn exec(tx: &mut Tx, c: &Obj) -> Result<Value, Error> {
         "removeClip" => lite::remove_clip(tx, id, now)?,
         "addMidiClip" => lite::add_midi_clip(tx, c, now)?,
         "updateMidi" => lite::update_midi(tx, id, obj_arg(c, "changes"), now)?,
+        "setTrackDelay" => crate::cmd::trackdelay::set_track_delay(tx, c, now)?,
         // Generic, exact edits.
         "set" | "unset" => {
             let root = target(tx, val(c, "target"))?;

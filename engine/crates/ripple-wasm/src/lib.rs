@@ -551,6 +551,22 @@ pub extern "C" fn rl_track_sends_only(track: u32, on: u32) -> i32 {
     })
 }
 
+/// Track Delay ([`ripple_engine::trackdelay`]): the track heard `frames` later (negative:
+/// earlier, through delay compensation).
+#[no_mangle]
+pub extern "C" fn rl_track_delay(track: u32, frames: i32) -> i32 {
+    with(|st| {
+        send(
+            st,
+            Command::SetTrackDelay {
+                track: track as usize,
+                frames,
+                line: None,
+            },
+        )
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn rl_track_mute(track: u32, mute: u32) -> i32 {
     with(|st| {
