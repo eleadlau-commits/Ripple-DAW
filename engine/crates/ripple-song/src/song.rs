@@ -975,6 +975,11 @@ impl Tx<'_> {
         self.ops.push(back);
         Ok(())
     }
+    /// The ops that take back what this change made since it had made `n` (M30 songrec,
+    /// additive): no longer part of the change (the caller makes them, or drops them).
+    pub(crate) fn take_since(&mut self, n: usize) -> Vec<Op> {
+        self.ops.split_off(n.min(self.ops.len()))
+    }
     /// How many ops this change has made so far.
     pub fn len(&self) -> usize {
         self.ops.len()

@@ -118,6 +118,7 @@ fn main() {
     time_family();
     groove_rows();
     returns_family();
+    rec_rows();
 }
 
 /// The track family (M29 songtracks) in a 500-track song: each a step of its own.
@@ -746,4 +747,105 @@ fn returns_family() {
     run(&mut s, "500 tracks: flatten 100 tracks", 100, &|l| {
         format!(r#"{{"cmd":"flattenTrack","lane":{l}}}"#)
     });
+}
+
+/// Recording and capture (M30 songrec) in a 500-track song with 2,000 MIDI clips: a take
+/// (32 notes, overdub into the clip under it every other take), a capture into a slot, a
+/// MIDI slot recording of four passes, each a step of its own.
+fn rec_rows() {
+    let mut s = Song::new_song("Bench", NOW, 1);
+    let tracks = (0..500)
+        .map(|l| {
+            if l % 2 == 1 {
+                format!(r#"{{"lane":{l},"name":"Keys {l}","instrument":{{}}}}"#)
+            } else {
+                format!(r#"{{"lane":{l},"name":"Track {l}"}}"#)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    s.apply(
+        &parse(&format!(
+            r#"{{"cmd":"updateRoom","changes":{{"tracks":[{tracks}]}}}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    for i in 0..2_000 {
+        let c = format!(
+            r#"{{"cmd":"addMidiClip","lane":{},"at":{},"len":4,"notes":[{{"p":60,"t":0,"d":1}}]}}"#,
+            1 + 2 * (i % 250),
+            (i / 250) * 8
+        );
+        s.apply(&parse(&c).unwrap()).unwrap();
+    }
+    let notes = |at: f64| {
+        (0..32)
+            .map(|k| {
+                format!(
+                    r#"{{"p":{},"t":{},"d":0.1,"v":90}}"#,
+                    48 + k % 24,
+                    at + f64::from(k) * 0.12
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let takes: Vec<_> = (0..500)
+        .map(|i| {
+            let at = f64::from(i % 60);
+            parse(&format!(
+                r#"{{"cmd":"recordMidi","lanes":[{}],"from":{at},"to":{},"notes":[{}],"grid":0.25,"merge":{},"cc":{{"cc1":[[0,1],[2,100]]}}}}"#,
+                1 + 2 * (i % 250),
+                at + 4.0,
+                notes(at),
+                i % 2 == 0
+            ))
+            .unwrap()
+        })
+        .collect();
+    time(
+        "record 500 MIDI takes (32 notes; 500 tracks, 2,000 clips), a step each",
+        500,
+        || {
+            for c in &takes {
+                s.apply(c).unwrap();
+            }
+        },
+    );
+    let caps: Vec<_> = (0..500)
+        .map(|i| {
+            parse(&format!(
+                r#"{{"cmd":"captureSlots","lanes":[{}],"notes":[{}],"at":0,"to":4,"grid":0.25}}"#,
+                1 + 2 * (i % 250),
+                notes(0.0)
+            ))
+            .unwrap()
+        })
+        .collect();
+    time("capture into 500 slots, a step each", 500, || {
+        for c in &caps {
+            s.apply(c).unwrap();
+        }
+    });
+    let passes = r#"[{"from":0,"to":96000},{"from":96000,"to":192000},{"from":192000,"to":288000},{"from":288000,"to":384000}]"#;
+    let slots: Vec<_> = (0..200)
+        .map(|i| {
+            parse(&format!(
+                r#"{{"cmd":"recordSlot","lane":{},"scene":"scene-1","at":0,"end":384000,"rate":48000,"notes":[{}],"passes":{passes},"pass":96000,"take":3}}"#,
+                1 + 2 * (i % 250),
+                notes(0.0)
+            ))
+            .unwrap()
+        })
+        .collect();
+    time(
+        "land 200 loop-recorded MIDI slots (4 takes), a step each",
+        200,
+        || {
+            for c in &slots {
+                s.apply(c).unwrap();
+            }
+        },
+    );
 }

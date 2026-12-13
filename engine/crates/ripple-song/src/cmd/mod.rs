@@ -4,6 +4,7 @@
 pub mod clips;
 pub mod freeze;
 pub mod groove;
+pub mod rec;
 pub mod returns;
 pub mod time;
 pub mod trackdelay;

@@ -1442,14 +1442,16 @@ export class Song {
     return result;
   }
 
-  // A live change's edits (made on the page's copy) handed to Rust as one undo step.
-  settle() {
+  // A live change's edits (made on the page's copy) handed to Rust as one undo step, with the
+  // Rust commands `cmds` (what the gesture wrote when it ended: a recorded pass) in it.
+  settle(cmds = null) {
     const s = this.liveStep;
     this.liveStep = null;
     if (!s || !this.store) return;
     this.store.begin(s.label);
     try {
       this.store.push();
+      if (cmds?.length) this.store.apply(cmds.map((c) => ({ ...c, label: s.label })));
     } finally {
       if (this.store.end()) {
         this.keepStep({ label: s.label });
@@ -1504,8 +1506,9 @@ export class Song {
     this.followHeld = null;
     this.settle();
     this.following ||= { label, bpm: was.bpm };
-    L.setTempo(this.world, this.roomId, { bpm: Math.round(bpm * 1000) / 1000 });
-    this.store?.push({ quiet: true });
+    // Rust's setTempo without a step (no compare of the copy: the copy follows its ops).
+    const changes = { bpm: Math.round(bpm * 1000) / 1000 };
+    if (this.store) { this.keepQuiet({ lists: false }); this.store.applyQuiet({ cmd: 'setTempo', changes }); } else L.setTempo(this.world, this.roomId, changes);
     this.dirty = true;
     this.liveEmit ||= setTimeout(() => { this.liveEmit = 0; this.emit(); }, LIVE_EMIT_MS);
     // The tempo now (the playhead keeps its beat); the clips that moved with their beats soon.
@@ -1530,13 +1533,10 @@ export class Song {
     this.followHeld = null;
     if (!f || !this.roomId || Math.abs(this.tempo().bpm - f.bpm) < 0.005) return false;
     this.settle();
-    const now = this.snapshot();
-    // Rust goes to the song at the old tempo without a step, then back to now as one.
-    L.setTempo(this.world, this.roomId, { bpm: f.bpm });
-    this.store.push({ quiet: true });
-    this.restore(now);
+    this.keepQuiet();
+    // Rust's endFollow: one step from the song at the old tempo to the song as it is.
     this.store.begin(f.label);
-    this.store.push();
+    this.store.apply({ cmd: 'endFollow', bpm: f.bpm, label: f.label });
     if (this.store.end()) this.keepStep({ label: f.label });
     this.emit();
     return true;
@@ -1680,13 +1680,40 @@ export class Song {
     });
   }
 
+  // An edit in JS (`fn`, of a family not yet in Rust) and then a Rust command `cmd`, as one
+  // undoable step. Returns what the command returns.
+  async editThen(label, fn, cmd) {
+    return this.step1(label, true, () => {
+      fn(this.world, this.roomId);
+      this.store.push();
+      return { result: this.trackAnswer(this.store.apply({ ...cmd, label })), changed: true };
+    });
+  }
+
   // Envelopes written ([[lane, key, points], ...], core/lite.js setAutomation) as one undoable
   // step, after `fn` (an edit in JS, or null) and the Rust commands `cmds` (e.g. the clips'
   // moves the envelopes follow): ripple-song's setAutomation, a track's (M29), a return's or the
   // master's (M30).
   async writeAutomation(label, writes, fn = null, cmds = []) {
     if (!this.store) return this.change(label, (w, r) => { const out = fn?.(w, r); for (const [l, k, p] of writes) L.setAutomation(w, r, l, k, p); return out; });
-    return this.edit(label, fn, [...cmds, ...writes.map(([lane, key, points]) => ({ cmd: 'setAutomation', lane, key, points }))]);
+    const all = [...cmds, ...writes.map(([lane, key, points]) => ({ cmd: 'setAutomation', lane, key, points }))];
+    // A pass recorded while a controller's glide is under way joins its live step.
+    if (this.liveStep) {
+      this.liveStep.label = label;
+      if (fn) this.live(label, fn);
+      this.settle(all);
+      return null;
+    }
+    return this.edit(label, fn, all);
+  }
+
+  // A Rust command written as a gesture ends (a recorded pass): its own undo step, or, while a
+  // live change is under way (a controller's glide), part of that one, named `label`.
+  commandLive(label, cmd) {
+    if (!this.liveStep || !this.store) return this.command(label, cmd);
+    this.liveStep.label = label;
+    this.settle(Array.isArray(cmd) ? cmd : [cmd]);
+    return Promise.resolve(null);
   }
 
   // One step: `run` makes it (in Rust, the copy in step) → { result, changed }. Refused (a
@@ -1926,9 +1953,8 @@ export class Song {
       })),
       ...looped.map((g, i) => ({ cmd: 'addTakeGroup', lane: g.lane, at: g.at, takes: g.takes, text: `Recording ${count + placed.length + i + 1}`, bpm })),
     ];
-    return this.commandAnd('Loop record', cmds, () => {
-      for (const g of looped) this.rust({ cmd: 'setTrack', lane: g.lane, changes: { takeLanes: true } });
-    });
+    const made = await this.command('Loop record', [...cmds, ...looped.map((g) => ({ cmd: 'setTrack', lane: g.lane, changes: { takeLanes: true } }))]);
+    return made?.slice(0, cmds.length);
   }
 
   // What an export renders: every clip with its audio, the tracks' settings and the master,

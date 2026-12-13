@@ -19,7 +19,6 @@ import { createAutoKeys } from './autokeys.js';
 import { grabAuto, addPoint, movePoint, moveSegment, valueAtY, band, SHAPES, shapePoints, insertShape, paintStep } from './automation.js';
 import { createPianoRoll } from './pianoroll.js';
 import { createMidiInput, notesFrom, EXPR_CODE } from './midi-input.js';
-import { exprInBeats } from './mpe.js';
 import { detectTempo, barsOf, passesOf, takeNotes, quantizeBeats, capturedSpan } from './capture.js';
 import { createMidiMap } from './midimap.js';
 import { createSurfaces } from './surfaces/index.js';
@@ -135,8 +134,9 @@ async function captureAutomation() {
     const pts = writePasses(ownerOfLane(g.lane)?.automation?.[g.key] || [], g.passes, g.key, g.before);
     return { g, auto: [g.lane, g.key, pts] };
   }).filter(Boolean);
-  const done = await song.writeAutomation('Capture automation', writes.filter((x) => x.auto).map((x) => x.auto), (w, r) => writes.filter((x) => x.write).map((x) => x.write(w, r)));
-  if (!done) return;
+  // Clip envelopes through Rust's setSlotEnvelope, with the automation, as one step.
+  const done = await song.writeAutomation('Capture automation', writes.filter((x) => x.auto).map((x) => x.auto), null, writes.filter((x) => x.write).map((x) => x.write));
+  if (done == null) return;
   for (const { g } of writes) if (!g.clip) { autorec.release(g.lane, g.key); ui.autoKeys.set(g.lane, g.key); }
   const clips = writes.filter((x) => x.g.clip).length, lanes = writes.length - clips;
   const what = [lanes ? 'as automation' : '', clips ? `into ${clips === 1 ? 'a Session clip' : `${clips} Session clips`} as envelopes` : ''].filter(Boolean).join(' and ');
@@ -2217,12 +2217,11 @@ async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
   const cc = looped ? {} : midi.recordedLanes(range[0], (t) => L.beatAt(tm, t) - b0);
   if (!notes.length && !Object.keys(cc).length) return;
   if (!(range[1] > range[0])) return;
-  const made = await change(looped ? 'Loop record MIDI' : 'Record MIDI', (w, r) => lanes.map((lane) => {
-    const under = (ui.overdub || looped) && L.midiClipsOf(w, r).find((c) => c.lane === lane && c.at < range[1] - 1e-6 && c.at + c.len > range[0] + 1e-6);
-    if (under) return mergeIntoClip(w, under, notes, range, tm, grid, cc);
-    const c = L.addMidiClip(w, r, { lane, at: range[0], len: range[1] - range[0], name: 'Recorded', notes: clipNotes(notes, range[0], tm, grid) });
-    return c && L.updateMidi(w, c.id, { cc });
-  }));
+  // Rust's recordMidi (ripple-song cmd/rec.rs): the notes in beats on the grid, into a clip on
+  // each lane or (overdub, or loop passes) into the clip under them; one undo step.
+  const made = await command(looped ? 'Loop record MIDI' : 'Record MIDI', {
+    cmd: 'recordMidi', lanes, from: range[0], to: range[1], notes, grid, merge: ui.overdub || looped, name: 'Recorded', cc,
+  });
   if (made?.length) {
     ui.sel = new Set(made.filter(Boolean).map((c) => c.id));
     toast(looped ? `Recorded ${passes.length} passes, ${notes.length} notes, into one clip` : ui.overdub && made.some((c) => c && c.name !== 'Recorded') ? `Overdubbed ${notes.length} notes` : `Recorded ${notes.length} notes`);
@@ -2232,31 +2231,12 @@ async function recordMidi(from, to, loop, punch = [-Infinity, Infinity]) {
 // The record quantisation's grid in beats (0: as played).
 const recGrid = () => L.REC_QUANTS.find(([n]) => n === ui.recQuant)?.[1] || 0;
 
-// Notes in song seconds ({ p, t, d, v }) as a clip starting at `at` has them: beats from its
-// start, starts on the record quantisation's grid of the song.
-function clipNotes(list, at, tm, grid = 0) {
-  const b0 = L.beatAt(tm, at);
-  const out = list.map((n) => {
-    const b = L.beatAt(tm, n.t);
-    return { p: n.p, t: b - b0, d: Math.max(1 / 64, L.beatAt(tm, n.t + n.d) - b), v: n.v, ...exprInBeats(n, (s) => L.beatAt(tm, n.t + s) - b) };
-  });
-  return quantizeBeats(out, grid, b0).filter((n) => n.t >= -1e-6);
-}
-
-// Overdub: notes (song seconds) played over `range` go into clip `c`, which grows to hold them.
-function mergeIntoClip(w, c, notes, range, tm, grid, cc = {}) {
-  let { at, len } = c;
-  let old = c.notes;
-  if (range[0] < at - 1e-6) {
-    const shift = L.beatAt(tm, at) - L.beatAt(tm, range[0]);
-    old = old.map((n) => ({ ...n, t: n.t + shift }));
-    len += at - range[0];
-    at = range[0];
-  }
-  if (range[1] > at + len) len = range[1] - at;
-  const add = clipNotes(notes, at, tm, grid).map((n) => ({ ...n, t: n.t + c.offset }));
-  const lanes = Object.keys(cc).length ? L.mergeLanes(c.cc || {}, cc) : undefined;
-  return L.updateMidi(w, c.id, { at, len, notes: L.mergeNotes(old, add), cc: lanes });
+// A step that gives the lanes without an instrument one (lite.js setTrack: a track's instrument
+// isn't a ripple-song command yet) and then runs Rust's `cmd`: one undo step.
+function withInstruments(label, lanes, cmd) {
+  const bare = lanes.filter((l) => !ui.tracks[l]?.instrument);
+  if (!bare.length) return command(label, cmd);
+  return song.editThen(label, (w, r) => { for (const lane of bare) L.setTrack(w, r, lane, { instrument: L.synthOf(null) }); }, cmd);
 }
 
 // Capture MIDI (Ctrl+Shift+C): what was just played on the armed tracks becomes a clip, without
@@ -2287,18 +2267,12 @@ async function captureMidi() {
     const grid = recGrid();
     // Session View: into the armed tracks' selected slots (Live's Capture there), launched.
     if (session.open) {
-      const beats = L.beatAt(tm, range[1]) - L.beatAt(tm, range[0]);
-      const slots = await session.captureInto(lanes, clipNotes(notes, range[0], tm, grid), Math.max(0.25, beats));
+      const slots = await session.captureInto(lanes, { notes, at: range[0], to: range[1], grid });
       if (slots.length) toast(`Captured ${notes.length} notes into ${slots.length === 1 ? 'a slot' : `${slots.length} slots`}`);
       else toast('Capture into a slot needs an instrument track');
       return;
     }
-    made = await change('Capture MIDI', (w, r) => lanes.map((lane) => {
-      if (!L.tracksOf(w, r)[lane]?.instrument) song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
-      const under = ui.overdub && L.midiClipsOf(w, r).find((c) => c.lane === lane && c.at < range[1] - 1e-6 && c.at + c.len > range[0] + 1e-6);
-      if (under) return mergeIntoClip(w, under, notes, range, tm, grid);
-      return L.addMidiClip(w, r, { lane, at: range[0], len: range[1] - range[0], name: 'Captured', notes: clipNotes(notes, range[0], tm, grid) });
-    }));
+    made = await withInstruments('Capture MIDI', lanes, { cmd: 'recordMidi', lanes, from: range[0], to: range[1], notes, grid, merge: ui.overdub, name: 'Captured' });
     if (made?.length) toast(`Captured ${notes.length} notes`);
   } else {
     // Stopped: the phrase's own timing (a steady clock), its tempo found from it.
@@ -2316,25 +2290,13 @@ async function captureMidi() {
     const bars = found && empty ? found.bars : barsOf((lastOn + iois) * beat, bpm, L.barQuarters(tempo));
     if (session.open) {
       if (empty && found) await command('Capture tempo', { cmd: 'setTempo', changes: { bpm } });
-      const slots = await session.captureInto(lanes, notes, bars * L.barQuarters(tempo));
+      const slots = await session.captureInto(lanes, { notes, beats: bars * L.barQuarters(tempo) });
       if (slots.length) toast(`Captured ${notes.length} notes into ${slots.length === 1 ? 'a slot' : `${slots.length} slots`}, ${bars} bar${bars > 1 ? 's' : ''}`);
       return;
     }
-    made = await change('Capture MIDI', (w, r) => {
-      if (empty && found) L.setTempo(w, r, { bpm });
-      const tm = L.tempoMapOf(M.roomOf(w, r));
-      const b = L.beatAt(tm, engine.position() / RATE);
-      const bar = L.barAt(tm, b + 1e-6);
-      const at = L.timeAt(tm, bar.b0);
-      const end = L.timeAt(tm, bar.b0 + bars * bar.beats);
-      const list = lanes.map((lane) => {
-        if (!L.tracksOf(w, r)[lane]?.instrument) song.rust({ cmd: 'setTrackInstrument', lane, changes: { instrument: L.synthOf(null) } });
-        return L.addMidiClip(w, r, { lane, at, len: end - at, name: 'Captured', notes });
-      });
-      // A new loop over it, as Live makes one.
-      L.setLoop(w, r, { start: at, end, on: true });
-      return list;
-    });
+    // Rust's captureLoop: the tempo (when found), a clip of `bars` bars from the bar the
+    // playhead is in on each lane, and a new loop over it, as Live makes one.
+    made = await withInstruments('Capture MIDI', lanes, { cmd: 'captureLoop', lanes, at: engine.position() / RATE, bars, notes, ...(empty && found ? { bpm } : {}) });
     if (made?.length) toast(empty && found ? `Captured ${notes.length} notes at ${bpm} bpm, ${bars} bar${bars > 1 ? 's' : ''}` : `Captured ${notes.length} notes, ${bars} bar${bars > 1 ? 's' : ''}`);
   }
   if (made?.length) ui.sel = new Set(made.filter(Boolean).map((c) => c.id));
