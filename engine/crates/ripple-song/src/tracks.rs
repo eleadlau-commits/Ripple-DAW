@@ -20,21 +20,97 @@ use crate::song::{err, Error, Root, Seg, Tx};
 /// The fields setTrack takes here: the mixer's and the routes'. (The devices, instruments,
 /// sidechains and the rest still go through the page's setTrack.)
 pub const MIXER_KEYS: [&str; 18] = [
-    "name", "color", "gain", "pan", "mute", "solo", "active", "sends", "sendsPre", "folded",
-    "output", "extOut", "input", "midiFrom", "midiTo", "xfade", "monitor", "takeLanes",
+    "name",
+    "color",
+    "gain",
+    "pan",
+    "mute",
+    "solo",
+    "active",
+    "sends",
+    "sendsPre",
+    "folded",
+    "output",
+    "extOut",
+    "input",
+    "midiFrom",
+    "midiTo",
+    "xfade",
+    "monitor",
+    "takeLanes",
 ];
 
 /// The order setTrack writes a saved track's fields in (lite.js setTrack's list).
 const ORDER: &[&str] = &[
-    "name", "color", "gain", "pan", "mute", "solo", "active", "sends", "sendsPre", "eq", "comp",
-    "saturator", "gate", "utility", "autoFilter", "chorus", "phaser", "reverb", "delay",
-    "multiband", "glue", "limiter", "eq8", "redux", "chain", "group", "folded", "output",
-    "extOut", "sidechain", "input", "midiFrom", "midiTo", "xfade", "monitor", "instrument",
-    "instrumentKind", "sampler", "drums", "wavetable", "drift", "fm", "analog", "electric",
-    "drumSynth", "mallet", "granulator", "tension", "looplet", "collision", "meld", "poli",
-    "bass", "pdInstrument", "externalInstrument", "cvInstrument", "cvTriggers", "plugins",
-    "automation", "takeLanes", "frozen", "midiChain", "midiArp", "midiChord", "midiScale",
-    "midiLength", "midiRandom", "midiVelocity", "devices",
+    "name",
+    "color",
+    "gain",
+    "pan",
+    "mute",
+    "solo",
+    "active",
+    "sends",
+    "sendsPre",
+    "eq",
+    "comp",
+    "saturator",
+    "gate",
+    "utility",
+    "autoFilter",
+    "chorus",
+    "phaser",
+    "reverb",
+    "delay",
+    "multiband",
+    "glue",
+    "limiter",
+    "eq8",
+    "redux",
+    "chain",
+    "group",
+    "folded",
+    "output",
+    "extOut",
+    "sidechain",
+    "input",
+    "midiFrom",
+    "midiTo",
+    "xfade",
+    "monitor",
+    "instrument",
+    "instrumentKind",
+    "sampler",
+    "drums",
+    "wavetable",
+    "drift",
+    "fm",
+    "analog",
+    "electric",
+    "drumSynth",
+    "mallet",
+    "granulator",
+    "tension",
+    "looplet",
+    "collision",
+    "meld",
+    "poli",
+    "bass",
+    "pdInstrument",
+    "externalInstrument",
+    "cvInstrument",
+    "cvTriggers",
+    "plugins",
+    "automation",
+    "takeLanes",
+    "frozen",
+    "midiChain",
+    "midiArp",
+    "midiChord",
+    "midiScale",
+    "midiLength",
+    "midiRandom",
+    "midiVelocity",
+    "devices",
 ];
 const RETURN_KEYS: usize = 8;
 const TAPS: [&str; 3] = ["pre", "post", "mixer"];
@@ -269,7 +345,7 @@ fn relane_of(n: usize, to: &dyn Fn(f64) -> Option<f64>) -> Value {
     let map: Vec<Value> = (0..n)
         .map(|l| {
             Value::Num(match to(l as f64) {
-                Some(t) if is_int(t) && t >= 0.0 && t < MAX_TRACKS => t,
+                Some(t) if is_int(t) && (0.0..MAX_TRACKS).contains(&t) => t,
                 _ => -1.0,
             })
         })
@@ -280,7 +356,9 @@ fn relane_of(n: usize, to: &dyn Fn(f64) -> Option<f64>) -> Value {
 /// lite.js remapLanes' `move`: a track's lane renumbered (None: gone); anything else as it is.
 fn move_lane(v: Option<&Value>, to: &dyn Fn(f64) -> Option<f64>) -> Option<Value> {
     match v {
-        Some(Value::Num(l)) if is_int(*l) && *l >= 0.0 && *l < RETURN_LANE => to(*l).map(Value::Num),
+        Some(Value::Num(l)) if is_int(*l) && *l >= 0.0 && *l < RETURN_LANE => {
+            to(*l).map(Value::Num)
+        }
         Some(v) => Some(v.clone()),
         None => None,
     }
@@ -309,14 +387,21 @@ fn map_devices(list: &[Value], f: &dyn Fn(&Value) -> Value) -> Vec<Value> {
                         Value::Obj(o) => o.clone(),
                         _ => Obj::new(),
                     };
-                    let inner = c.get("devices").and_then(Value::as_arr).cloned().unwrap_or_default();
+                    let inner = c
+                        .get("devices")
+                        .and_then(Value::as_arr)
+                        .cloned()
+                        .unwrap_or_default();
                     c.insert("devices", map_devices(&inner, f));
                     Value::Obj(c)
                 })
                 .collect();
             let mut o = n.as_obj().cloned().unwrap_or_default();
             if n.get("kind") == Some(&s("drumRack")) {
-                let k = n.get("chains").and_then(Value::as_arr).map_or(0, |a| a.len());
+                let k = n
+                    .get("chains")
+                    .and_then(Value::as_arr)
+                    .map_or(0, |a| a.len());
                 o.insert("chains", chains[..k].to_vec());
                 o.insert("returns", chains[k..].to_vec());
             } else {
@@ -329,13 +414,15 @@ fn map_devices(list: &[Value], f: &dyn Fn(&Value) -> Value) -> Vec<Value> {
 
 fn any_sidechain_list(list: &[Value]) -> bool {
     list.iter().any(|d| {
-        matches!(d.get("sidechain").and_then(|x| x.get("from")), Some(Value::Arr(_)))
-            || (is_rack(d)
-                && sub_chains(d).into_iter().any(|c| {
-                    c.get("devices")
-                        .and_then(Value::as_arr)
-                        .is_some_and(|l| any_sidechain_list(l))
-                }))
+        matches!(
+            d.get("sidechain").and_then(|x| x.get("from")),
+            Some(Value::Arr(_))
+        ) || (is_rack(d)
+            && sub_chains(d).into_iter().any(|c| {
+                c.get("devices")
+                    .and_then(Value::as_arr)
+                    .is_some_and(|l| any_sidechain_list(l))
+            }))
     })
 }
 
@@ -346,7 +433,11 @@ fn routes(t: &Obj, to: &dyn Fn(f64) -> Option<f64>) -> Obj {
         n.insert("output", move_or_null(t.get("output"), to));
     }
     if truthy(t.get("sidechain")) {
-        let was = t.get("sidechain").and_then(Value::as_obj).cloned().unwrap_or_default();
+        let was = t
+            .get("sidechain")
+            .and_then(Value::as_obj)
+            .cloned()
+            .unwrap_or_default();
         let mut sc = was.clone();
         sc.insert("comp", move_or_null(was.get("comp"), to));
         sc.insert("gate", move_or_null(was.get("gate"), to));
@@ -363,7 +454,11 @@ fn routes(t: &Obj, to: &dyn Fn(f64) -> Option<f64>) -> Obj {
         if is_int(*f) {
             let from = move_or_null(Some(&Value::Num(*f)), to);
             if from != Value::Num(*f) {
-                let mut i = t.get("input").and_then(Value::as_obj).cloned().unwrap_or_default();
+                let mut i = t
+                    .get("input")
+                    .and_then(Value::as_obj)
+                    .cloned()
+                    .unwrap_or_default();
                 i.insert("from", from);
                 n.insert("input", i);
             }
@@ -380,7 +475,11 @@ fn routes(t: &Obj, to: &dyn Fn(f64) -> Option<f64>) -> Obj {
                 match d.get("sidechain").and_then(|x| x.get("from")) {
                     Some(Value::Arr(from)) => {
                         let mut o = d.as_obj().cloned().unwrap_or_default();
-                        let mut sc = d.get("sidechain").and_then(Value::as_obj).cloned().unwrap_or_default();
+                        let mut sc = d
+                            .get("sidechain")
+                            .and_then(Value::as_obj)
+                            .cloned()
+                            .unwrap_or_default();
                         sc.insert("from", move_list(from, to));
                         o.insert("sidechain", sc);
                         Value::Obj(o)
@@ -484,11 +583,11 @@ fn remap(tx: &mut Tx, to: &dyn Fn(f64) -> Option<f64>, now: f64) -> Result<Value
                     return Some(m.clone());
                 }
                 let l = str_to_number(p[1]);
-                if !(is_int(l) && l >= 0.0 && l < MAX_TRACKS) {
+                if !(is_int(l) && (0.0..MAX_TRACKS).contains(&l)) {
                     return Some(m.clone());
                 }
                 let n = to(l)?;
-                if !(n >= 0.0 && n < MAX_TRACKS) {
+                if !(0.0..MAX_TRACKS).contains(&n) {
                     return None;
                 }
                 let mut o = m.as_obj().cloned().unwrap_or_default();
@@ -505,7 +604,7 @@ fn remap(tx: &mut Tx, to: &dyn Fn(f64) -> Option<f64>, now: f64) -> Result<Value
             let l = str_to_number(k);
             let n = if is_return_lane(Some(&Value::Num(l))) {
                 Some(l)
-            } else if is_int(l) && l >= 0.0 && l < RETURN_LANE {
+            } else if is_int(l) && (0.0..RETURN_LANE).contains(&l) {
                 to(l)
             } else {
                 Some(l)
@@ -517,7 +616,11 @@ fn remap(tx: &mut Tx, to: &dyn Fn(f64) -> Option<f64>, now: f64) -> Result<Value
                 next.insert(crate::json::num_to_string(n), row.clone());
             }
         }
-        let mut ses = room.get("session").and_then(Value::as_obj).cloned().unwrap_or_default();
+        let mut ses = room
+            .get("session")
+            .and_then(Value::as_obj)
+            .cloned()
+            .unwrap_or_default();
         ses.insert("slots", next);
         tx.room_put("session", ses)?;
         tx.touch(now)?;
@@ -638,7 +741,11 @@ pub fn insert_track(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let relane = shift(tx, at as f64, 1.0, now)?;
     let name = match c.get("name") {
         n if truthy(n) => n.cloned().unwrap_or_default(),
-        _ => s(if truthy(c.get("midi")) { "MIDI" } else { "Audio" }),
+        _ => s(if truthy(c.get("midi")) {
+            "MIDI"
+        } else {
+            "Audio"
+        }),
     };
     let mut fresh = obj![("name", name)];
     if let Some(g) = group {
@@ -718,7 +825,11 @@ pub fn delete_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
                 && i.get("at").is_some_and(|a| !a.is_null())
                 && {
                     let l = i.get("lane");
-                    is_gone(Some(&if truthy(l) { l.cloned().unwrap_or_default() } else { Value::Num(0.0) }))
+                    is_gone(Some(&if truthy(l) {
+                        l.cloned().unwrap_or_default()
+                    } else {
+                        Value::Num(0.0)
+                    }))
                 }
         })
         .map(|i| i.get("id").cloned().unwrap_or_default())
@@ -728,7 +839,11 @@ pub fn delete_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     }
     let room = tx.song().room().clone();
     if let Some(Value::Arr(ms)) = room.get("midi") {
-        let keep: Vec<Value> = ms.iter().filter(|c| !is_gone(c.get("lane"))).cloned().collect();
+        let keep: Vec<Value> = ms
+            .iter()
+            .filter(|c| !is_gone(c.get("lane")))
+            .cloned()
+            .collect();
         tx.room_put("midi", keep)?;
         tx.touch(now)?;
     }
@@ -739,7 +854,11 @@ pub fn delete_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
                 .filter(|(k, _)| !is_gone(Some(&Value::Num(str_to_number(k)))))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            let mut ses = room.get("session").and_then(Value::as_obj).cloned().unwrap_or_default();
+            let mut ses = room
+                .get("session")
+                .and_then(Value::as_obj)
+                .cloned()
+                .unwrap_or_default();
             ses.insert("slots", next);
             tx.room_put("session", ses)?;
             tx.touch(now)?;
@@ -760,7 +879,11 @@ pub fn delete_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     }
     keep_looks(
         tx,
-        &keep.iter().copied().filter(|l| where_[*l] != Some(*l)).collect::<Vec<_>>(),
+        &keep
+            .iter()
+            .copied()
+            .filter(|l| where_[*l] != Some(*l))
+            .collect::<Vec<_>>(),
         now,
     )?;
     let relane = remap(
@@ -821,7 +944,13 @@ pub fn move_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let w = where_.clone();
     let relane = remap(
         tx,
-        &move |l| Some(if l < n as f64 { w[l as usize] as f64 } else { l }),
+        &move |l| {
+            Some(if l < n as f64 {
+                w[l as usize] as f64
+            } else {
+                l
+            })
+        },
         now,
     )?;
     let now_t = Lanes::of_song(tx.song());
@@ -836,7 +965,10 @@ pub fn move_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
             set_track(tx, lane, &obj![("output", lane_value(into))], now)?;
         }
     }
-    let lanes: Vec<Value> = picked.iter().map(|l| Value::Num(where_[*l] as f64)).collect();
+    let lanes: Vec<Value> = picked
+        .iter()
+        .map(|l| Value::Num(where_[*l] as f64))
+        .collect();
     Ok(answer(Value::Arr(lanes), vec![relane]))
 }
 
@@ -857,11 +989,18 @@ pub fn group_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     }
     let at = picked[0];
     let outs: Vec<Option<usize>> = picked.iter().map(|l| before.t[*l].output).collect();
-    let parent = if outs.iter().all(|o| *o == outs[0]) { outs[0] } else { None };
+    let parent = if outs.iter().all(|o| *o == outs[0]) {
+        outs[0]
+    } else {
+        None
+    };
     let saved = lite::saved_tracks(tx.song().room());
     let color = norm(
         "color",
-        saved.get(&at).and_then(|t| t.as_obj()).unwrap_or(&Obj::new()),
+        saved
+            .get(&at)
+            .and_then(|t| t.as_obj())
+            .unwrap_or(&Obj::new()),
         at,
     );
     keep_looks(tx, &(at..n).collect::<Vec<_>>(), now)?;
@@ -871,7 +1010,12 @@ pub fn group_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     set_track(
         tx,
         at,
-        &obj![("name", name), ("color", color), ("group", true), ("output", output)],
+        &obj![
+            ("name", name),
+            ("color", color),
+            ("group", true),
+            ("output", output)
+        ],
         now,
     )?;
     for l in picked {
@@ -884,7 +1028,8 @@ pub fn group_tracks(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
 /// Whether it was a group.
 pub fn ungroup(tx: &mut Tx, c: &Obj, now: f64) -> Result<Value, Error> {
     let tracks = Lanes::of_song(tx.song());
-    let Some(lane) = lane_arg(c.get("lane")).filter(|l| tracks.t.get(*l).is_some_and(|t| t.group)) else {
+    let Some(lane) = lane_arg(c.get("lane")).filter(|l| tracks.t.get(*l).is_some_and(|t| t.group))
+    else {
         return Ok(answer(Value::Bool(false), Vec::new()));
     };
     let up = tracks.t[lane].output;
@@ -926,7 +1071,10 @@ fn drop_sidechain(tx: &mut Tx, lane: usize, gone: usize, now: f64) -> Result<(),
     }) else {
         return Ok(());
     };
-    let mut t = saved_list(tx).unwrap()[i].as_obj().cloned().unwrap_or_default();
+    let mut t = saved_list(tx).unwrap()[i]
+        .as_obj()
+        .cloned()
+        .unwrap_or_default();
     let g = Value::Num(gone as f64);
     let not_gone = |l: f64| -> Option<f64> { (l != gone as f64).then_some(l) };
     if let Some(Value::Arr(list)) = t.get("devices").cloned() {
@@ -934,7 +1082,11 @@ fn drop_sidechain(tx: &mut Tx, lane: usize, gone: usize, now: f64) -> Result<(),
             match d.get("sidechain").and_then(|x| x.get("from")) {
                 Some(Value::Arr(from)) if from.contains(&g) => {
                     let mut o = d.as_obj().cloned().unwrap_or_default();
-                    let mut sc = d.get("sidechain").and_then(Value::as_obj).cloned().unwrap_or_default();
+                    let mut sc = d
+                        .get("sidechain")
+                        .and_then(Value::as_obj)
+                        .cloned()
+                        .unwrap_or_default();
                     sc.insert("from", move_list(from, &not_gone));
                     o.insert("sidechain", sc);
                     Value::Obj(o)
@@ -954,9 +1106,16 @@ fn drop_sidechain(tx: &mut Tx, lane: usize, gone: usize, now: f64) -> Result<(),
                 .and_then(|d| d.get("sidechain"))
                 .cloned();
             if let Some(d) = dev.filter(|d| truthy(Some(d))) {
-                let from = d.get("from").and_then(Value::as_arr).cloned().unwrap_or_default();
+                let from = d
+                    .get("from")
+                    .and_then(Value::as_arr)
+                    .cloned()
+                    .unwrap_or_default();
                 sc.insert(k, from.first().cloned().unwrap_or(Value::Null));
-                sc.insert(format!("{k}Also"), from.get(1..).map(|x| x.to_vec()).unwrap_or_default());
+                sc.insert(
+                    format!("{k}Also"),
+                    from.get(1..).map(|x| x.to_vec()).unwrap_or_default(),
+                );
                 sc.insert(format!("{k}Pre"), Value::Bool(truthy(d.get("pre"))));
             } else {
                 if sc.get(k) == Some(&g) {
@@ -982,9 +1141,15 @@ pub fn exec(tx: &mut Tx, name: &str, c: &Obj, now: f64) -> Option<Result<Value, 
             let Some(lane) = lane_arg(c.get("lane")) else {
                 return err("setTrack: a track's lane (returns and the master: the page's setReturn, setMaster)");
             };
-            let changes = c.get("changes").and_then(Value::as_obj).cloned().unwrap_or_default();
+            let changes = c
+                .get("changes")
+                .and_then(Value::as_obj)
+                .cloned()
+                .unwrap_or_default();
             if let Some(k) = changes.keys().find(|k| !MIXER_KEYS.contains(&k.as_str())) {
-                return err(format!("setTrack takes the mixer and routing fields, not {k:?}"));
+                return err(format!(
+                    "setTrack takes the mixer and routing fields, not {k:?}"
+                ));
             }
             set_track(tx, lane, &changes, now)
         })(),

@@ -416,7 +416,9 @@ pub unsafe extern "C" fn lanes_load(ptr: *mut i32, n: usize) -> u32 {
     }
 }
 
-fn with_lanes<R>(f: impl FnOnce(&mut ripple_song::lite::Lanes, &mut std::collections::HashMap<usize, Reach>) -> R) -> R {
+fn with_lanes<R>(
+    f: impl FnOnce(&mut ripple_song::lite::Lanes, &mut std::collections::HashMap<usize, Reach>) -> R,
+) -> R {
     LANES.with(|x| {
         let mut x = x.borrow_mut();
         let (l, r) = &mut *x;
@@ -448,8 +450,13 @@ pub extern "C" fn lanes_fits(lane: i32, into: u32, x: i32) -> u32 {
     with_lanes(|l, cache| {
         let x = (x >= 0).then_some(x as i64);
         let n = l.len() as i32;
-        let reach = if lane >= 0 && lane < n && x.is_some_and(|x| x < n as i64 && x != lane as i64) {
-            Some(&*cache.entry(lane as usize).or_insert_with(|| l.reach(lane as usize)))
+        let reach = if lane >= 0 && lane < n && x.is_some_and(|x| x < n as i64 && x != lane as i64)
+        {
+            Some(
+                &*cache
+                    .entry(lane as usize)
+                    .or_insert_with(|| l.reach(lane as usize)),
+            )
         } else {
             None
         };
@@ -511,8 +518,5 @@ pub extern "C" fn lanes_group_above(lane: u32) -> i32 {
 /// clipLane (-1: nowhere).
 #[no_mangle]
 pub extern "C" fn lanes_clip_lane(lane: i32) -> i32 {
-    with_lanes(|l, _| {
-        l.clip_lane(lane as f64)
-            .map_or(-1, |x| x as i32)
-    })
+    with_lanes(|l, _| l.clip_lane(lane as f64).map_or(-1, |x| x as i32))
 }

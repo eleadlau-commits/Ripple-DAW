@@ -102,10 +102,40 @@ fn tracks() {
             }
         });
     };
-    run(&mut t, "500 tracks: Volume (setTrack), and undo", r#"{"cmd":"setTrack","lane":40,"changes":{"gain":0.5}}"#, 100);
-    run(&mut t, "500 tracks: Audio To a group, and undo", r#"{"cmd":"setTrack","lane":40,"changes":{"output":20}}"#, 100);
-    run(&mut t, "500 tracks: insert a track, and undo", r#"{"cmd":"insertTrack","lane":10}"#, 20);
-    run(&mut t, "500 tracks: move a track, and undo", r#"{"cmd":"moveTracks","lanes":[3],"to":400}"#, 20);
-    run(&mut t, "500 tracks: group 10, and undo", r#"{"cmd":"groupTracks","lanes":[20,21,22,23,24,25,26,27,28,29]}"#, 20);
-    run(&mut t, "500 tracks: delete a track, and undo", r#"{"cmd":"deleteTracks","lanes":[100]}"#, 20);
+    run(
+        &mut t,
+        "500 tracks: Volume (setTrack), and undo",
+        r#"{"cmd":"setTrack","lane":40,"changes":{"gain":0.5}}"#,
+        100,
+    );
+    run(
+        &mut t,
+        "500 tracks: Audio To a group, and undo",
+        r#"{"cmd":"setTrack","lane":40,"changes":{"output":20}}"#,
+        100,
+    );
+    run(
+        &mut t,
+        "500 tracks: insert a track, and undo",
+        r#"{"cmd":"insertTrack","lane":10}"#,
+        20,
+    );
+    run(
+        &mut t,
+        "500 tracks: move a track, and undo",
+        r#"{"cmd":"moveTracks","lanes":[3],"to":400}"#,
+        20,
+    );
+    run(
+        &mut t,
+        "500 tracks: group 10, and undo",
+        r#"{"cmd":"groupTracks","lanes":[20,21,22,23,24,25,26,27,28,29]}"#,
+        20,
+    );
+    run(
+        &mut t,
+        "500 tracks: delete a track, and undo",
+        r#"{"cmd":"deleteTracks","lanes":[100]}"#,
+        20,
+    );
 }

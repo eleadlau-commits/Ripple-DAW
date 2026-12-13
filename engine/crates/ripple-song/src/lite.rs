@@ -219,7 +219,11 @@ pub fn lane_value(l: Option<usize>) -> Value {
 /// lite.js alsoOf: up to two more lanes.
 fn also_of(v: Option<&Value>) -> Vec<usize> {
     match v {
-        Some(Value::Arr(a)) => a.iter().filter_map(|x| lane_or_null(Some(x))).take(2).collect(),
+        Some(Value::Arr(a)) => a
+            .iter()
+            .filter_map(|x| lane_or_null(Some(x)))
+            .take(2)
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -397,7 +401,10 @@ impl Route {
                         out.truncate(KEY_SOURCES);
                         has[i] = true;
                         extra.extend(out.iter().copied());
-                        holders.push(Holder { listens: true, from: out });
+                        holders.push(Holder {
+                            listens: true,
+                            from: out,
+                        });
                     }
                 }
             }
@@ -538,7 +545,8 @@ impl Lanes {
             }
             let i = self.t[lane].input;
             if i >= 0
-                && (i as usize == lane || (!is_return_lane(Some(&Value::Num(i as f64))) && i as usize >= n))
+                && (i as usize == lane
+                    || (!is_return_lane(Some(&Value::Num(i as f64))) && i as usize >= n))
             {
                 self.t[lane].input = -1;
             }
@@ -690,7 +698,13 @@ impl Lanes {
     /// lite.js routeReach's fits: whether `lane` can take route `x` without a loop. `into`:
     /// a route from the track into x (Audio To, MIDI To); otherwise one from x into the track
     /// (Audio From, MIDI From, a sidechain). `reach`: [`Lanes::reach`] of `lane`.
-    pub fn fits(&self, lane: i64, into: bool, x: Option<i64>, reach: Option<&(Vec<bool>, Vec<bool>)>) -> bool {
+    pub fn fits(
+        &self,
+        lane: i64,
+        into: bool,
+        x: Option<i64>,
+        reach: Option<&(Vec<bool>, Vec<bool>)>,
+    ) -> bool {
         let Some(x) = x else { return true };
         if x == lane {
             return false;
@@ -775,8 +789,7 @@ impl Lanes {
     pub fn frozen_group_above(&self, lane: usize) -> Option<usize> {
         self.groups_of(lane)
             .into_iter()
-            .filter(|g| self.t[*g].frozen)
-            .last()
+            .rfind(|g| self.t[*g].frozen)
     }
 
     /// lite.js groupAbove: the group a new or moved track at `lane` lands in, from the track
@@ -793,7 +806,8 @@ impl Lanes {
     /// lite.js clipLane: where a clip aimed at `lane` goes (never onto a group: its first
     /// track, or the first ordinary track below it); None if nowhere.
     pub fn clip_lane(&self, lane: f64) -> Option<f64> {
-        let group = is_int(lane) && lane >= 0.0 && self.t.get(lane as usize).is_some_and(|t| t.group);
+        let group =
+            is_int(lane) && lane >= 0.0 && self.t.get(lane as usize).is_some_and(|t| t.group);
         if !group {
             return Some(lane);
         }
@@ -880,7 +894,11 @@ impl Lanes {
 
 /// lite.js isGroupLane, from the saved tracks (worked out only when the lane is saved as one).
 fn is_group_lane(tx: &Tx, lane: f64) -> bool {
-    group_lane_saved(tx, lane) && Lanes::of_song(tx.song()).t.get(lane as usize).is_some_and(|t| t.group)
+    group_lane_saved(tx, lane)
+        && Lanes::of_song(tx.song())
+            .t
+            .get(lane as usize)
+            .is_some_and(|t| t.group)
 }
 
 fn group_lane_saved(tx: &Tx, lane: f64) -> bool {
