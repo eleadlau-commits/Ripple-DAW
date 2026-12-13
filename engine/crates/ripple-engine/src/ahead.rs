@@ -155,6 +155,8 @@ pub fn touches(c: &Command) -> Touch {
         | C::SetRackLayout { track, .. }
         | C::SetAutomation { track, .. }
         | C::SetSidechainSource { track, .. }
+        | C::SetPluginKey { track, .. }
+        | C::SetPluginOut { track, .. }
         | C::SetAudioFrom { track, .. }
         | C::SetMidiFrom { track, .. }
         | C::SetMidiTo { track, .. }

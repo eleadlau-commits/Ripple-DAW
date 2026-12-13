@@ -253,6 +253,7 @@ const MERGED = {
     ['legacy-b Effects rounds two to four on any rate', /Nineteen effects \(Echo to Tuner\)/],
     ['legacy-a Legacy kinds in files of their own', /MIDI effects, racks and modulators each live in a file of their own/],
     ['manifests', /written once, in the engine/],
+    ['plugbuses (referee W1) Plug-in sidechains and outputs', /sidechain input can be keyed by any track/],
   ],
 };
 

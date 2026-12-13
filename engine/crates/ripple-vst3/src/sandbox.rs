@@ -53,7 +53,7 @@
 //! in the app"); see the README for the cost measured.
 
 use crate::{ClassInfo, Edit, Error, Gesture, Mode, Module, Param};
-use ripple_engine::{EventKind, NoteEvent, Plugin, Transport};
+use ripple_engine::{EventKind, NoteEvent, Plugin, Transport, PLUGIN_OUTS};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -336,6 +336,11 @@ struct Head {
     /// host that gives up on the run takes it back first, and then the block isn't handed on.
     forward: AtomicU32,
     fwd_job: AtomicU32,
+    /// W1: this block's sidechain key is in the key part (else the plug-in hears silence), and
+    /// how many extra outputs the child's plug-in has (written once it is made), each in the
+    /// outputs part after its answer.
+    keyed: AtomicU32,
+    outs: AtomicU32,
 }
 
 /// One note or controller of a block, as it crosses.
@@ -361,6 +366,10 @@ struct RawPoint {
 /// Where each part sits in the shared memory.
 struct Layout {
     audio: usize,
+    /// W1: the sidechain key (two channels), then the extra outputs (two channels each, up to
+    /// [`PLUGIN_OUTS`]).
+    key: usize,
+    outs: usize,
     events: usize,
     points: usize,
     len: usize,
@@ -369,11 +378,15 @@ struct Layout {
 fn layout(max_block: usize) -> Layout {
     let align = |x: usize| x.div_ceil(64) * 64;
     let audio = align(std::mem::size_of::<Head>());
-    let events = align(audio + 2 * max_block * 4);
+    let key = align(audio + 2 * max_block * 4);
+    let outs = align(key + 2 * max_block * 4);
+    let events = align(outs + 2 * PLUGIN_OUTS * max_block * 4);
     let points = align(events + EVENTS * std::mem::size_of::<RawEvent>());
     let len = align(points + POINTS * std::mem::size_of::<RawPoint>());
     Layout {
         audio,
+        key,
+        outs,
         events,
         points,
         len,
@@ -441,6 +454,29 @@ impl Shared {
     unsafe fn audio(&self, n: usize) -> (&mut [f32], &mut [f32]) {
         let n = n.min(self.max_block);
         let p = self.map.ptr().add(self.lay.audio) as *mut f32;
+        (
+            std::slice::from_raw_parts_mut(p, n),
+            std::slice::from_raw_parts_mut(p.add(self.max_block), n),
+        )
+    }
+
+    /// The block's sidechain key, left and right (W1).
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn key(&self, n: usize) -> (&mut [f32], &mut [f32]) {
+        let n = n.min(self.max_block);
+        let p = self.map.ptr().add(self.lay.key) as *mut f32;
+        (
+            std::slice::from_raw_parts_mut(p, n),
+            std::slice::from_raw_parts_mut(p.add(self.max_block), n),
+        )
+    }
+
+    /// Extra output `k`'s left and right (W1; `k` below [`PLUGIN_OUTS`]).
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn out(&self, k: usize, n: usize) -> (&mut [f32], &mut [f32]) {
+        let n = n.min(self.max_block);
+        let k = k.min(PLUGIN_OUTS - 1);
+        let p = (self.map.ptr().add(self.lay.outs) as *mut f32).add(k * 2 * self.max_block);
         (
             std::slice::from_raw_parts_mut(p, n),
             std::slice::from_raw_parts_mut(p.add(self.max_block), n),
@@ -539,9 +575,30 @@ pub struct Sandboxed {
     points: [RawPoint; POINTS],
     npoints: usize,
     release: bool,
+    /// W1: the key for the next block ([`Plugin::set_key`]), written into the shared memory
+    /// as the block goes; and whether the last block's extra outputs are there to read (it
+    /// answered), and how many frames.
+    key: [Vec<f32>; 2],
+    keyed: bool,
+    outs_ok: bool,
+    outs_n: usize,
 }
 
 impl Sandboxed {
+    /// Writes the key set for this block into the shared memory (the child is idle), or says
+    /// there is none; the next block hears none unless set again.
+    fn stage_key(&mut self, n: usize) {
+        let sh = &*self.shared;
+        let keyed = std::mem::take(&mut self.keyed);
+        if keyed {
+            // SAFETY: the child has answered its last job and waits for the next.
+            let (l, r) = unsafe { sh.key(n) };
+            l.copy_from_slice(&self.key[0][..l.len()]);
+            r.copy_from_slice(&self.key[1][..r.len()]);
+        }
+        sh.head().keyed.store(keyed as u32, Ordering::Relaxed);
+    }
+
     /// Spins until the child has answered job `self.job`, from `start` until its own limit
     /// `own` (or the callback's share, or soon after a callback's start if it began before:
     /// [`wait_limit_from`]); whether it did. Past [`YIELD_AFTER_NS`] it yields its core at each
@@ -617,12 +674,15 @@ impl Sandboxed {
         sh.set_transport(transport);
         h.fwd_job.store(fwd_job, Ordering::Relaxed);
         h.forward.store(forward, Ordering::Relaxed);
+        self.outs_ok = false;
+        self.stage_key(n);
     }
 
     /// A block without the plug-in's answer (M26): its stand-in ([`conceal`]), the plug-in's
     /// own last sound mirrored, fading after a while to its input (an effect, whose input is
     /// still in `left` and `right`) or to silence (an instrument).
     fn stand_in(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.keyed = false;
         let effect = !self.instrument;
         self.conceal.stand_in(left, right, effect);
     }
@@ -655,6 +715,7 @@ impl Plugin for Sandboxed {
         let n = left.len().min(right.len());
         let (left, right) = (&mut left[..n], &mut right[..n]);
         self.blocks.fetch_add(1, Ordering::Relaxed);
+        self.outs_ok = false;
         let shared = self.shared.clone();
         let sh = &*shared;
         let h = sh.head();
@@ -711,6 +772,7 @@ impl Plugin for Sandboxed {
             sh.points()[..self.npoints].copy_from_slice(&self.points[..self.npoints]);
             h.events.store(ne as u32, Ordering::Relaxed);
         }
+        self.stage_key(n);
         h.points.store(self.npoints as u32, Ordering::Relaxed);
         self.npoints = 0;
         h.frames.store(n as u32, Ordering::Relaxed);
@@ -730,6 +792,8 @@ impl Plugin for Sandboxed {
             left.copy_from_slice(l);
             right.copy_from_slice(r);
             self.heard(left, right);
+            self.outs_ok = true;
+            self.outs_n = n;
         } else {
             self.missed_one(ahead);
             self.stand_in(left, right);
@@ -753,6 +817,31 @@ impl Plugin for Sandboxed {
 
     fn release_all(&mut self) {
         self.release = true;
+    }
+
+    fn set_key(&mut self, key: Option<(&[f32], &[f32])>) {
+        self.keyed = key.is_some();
+        if let Some((l, r)) = key {
+            let n = l.len().min(r.len()).min(self.shared.max_block);
+            self.key[0][..n].copy_from_slice(&l[..n]);
+            self.key[1][..n].copy_from_slice(&r[..n]);
+            self.key[0][n..].fill(0.0);
+            self.key[1][n..].fill(0.0);
+        }
+    }
+
+    fn extra_outs(&self) -> usize {
+        (self.shared.head().outs.load(Ordering::Relaxed) as usize).min(PLUGIN_OUTS)
+    }
+
+    fn extra_out(&self, k: usize, n: usize) -> Option<(&[f32], &[f32])> {
+        if !self.outs_ok || k >= self.extra_outs() {
+            return None;
+        }
+        // SAFETY: the child answered the last block and doesn't touch the memory until the
+        // next job; the engine reads this right after `process`.
+        let (l, r) = unsafe { self.shared.out(k, n.min(self.outs_n)) };
+        Some((&*l, &*r))
     }
 
     fn sounding(&self) -> bool {
@@ -1078,6 +1167,13 @@ impl SandboxControl {
         }
     }
 
+    /// Its sidechain input and extra outputs (W1), as its sandbox read them.
+    pub fn buses(&self) -> crate::Buses {
+        self.ask("buses")
+            .map(|a| decode_buses(&a))
+            .unwrap_or_default()
+    }
+
     /// Whether the plug-in has a window of its own that its sandbox can show (on Windows;
     /// elsewhere only the test plug-in's headless one).
     pub fn has_editor(&self) -> bool {
@@ -1282,6 +1378,10 @@ pub fn spawn(
         points: [RawPoint::default(); POINTS],
         npoints: 0,
         release: false,
+        key: [vec![0.0; max_block], vec![0.0; max_block]],
+        keyed: false,
+        outs_ok: false,
+        outs_n: 0,
     };
     Ok((ctl, proc))
 }
@@ -1362,6 +1462,10 @@ pub fn child_main(args: &[String]) -> ! {
                     .head()
                     .latency
                     .store(proc.latency(), Ordering::Relaxed);
+                shared
+                    .head()
+                    .outs
+                    .store(proc.extra_outs().min(PLUGIN_OUTS) as u32, Ordering::Relaxed);
                 let _ = made.send(proc);
                 // The module stays loaded: this never returns.
                 control(module, ctl, shared, name, say)
@@ -1409,8 +1513,21 @@ pub fn child_main(args: &[String]) -> ! {
                 proc.release_all();
             }
             let t = shared.transport();
+            if h.keyed.load(Ordering::Relaxed) != 0 {
+                let (kl, kr) = shared.key(n);
+                proc.set_key(Some((kl, kr)));
+            }
             let (l, r) = shared.audio(n);
             proc.process(&t, &events, l, r);
+            // Its extra outputs, for the host to hand on (W1).
+            let outs = (h.outs.load(Ordering::Relaxed) as usize).min(PLUGIN_OUTS);
+            for k in 0..outs {
+                if let Some((xl, xr)) = proc.extra_out(k, n) {
+                    let (ol, or) = shared.out(k, xl.len().min(xr.len()));
+                    ol.copy_from_slice(&xl[..ol.len()]);
+                    or.copy_from_slice(&xr[..or.len()]);
+                }
+            }
         }
         h.sounding.store(proc.sounding() as u32, Ordering::Relaxed);
         h.latency.store(proc.latency(), Ordering::Relaxed);
@@ -1768,6 +1885,7 @@ fn serve(
                 None => "bad state".into(),
             },
             "haseditor" => if ctl.has_editor() { "1" } else { "0" }.into(),
+            "buses" => encode_buses(&ctl.buses()),
             // The plug-in's window: "open W H", or why not.
             "editor" => match view::open(ctl, a.parse().unwrap_or(0), b.parse().unwrap_or(0)) {
                 Ok((w, h)) => format!("open {w} {h}"),
@@ -1796,6 +1914,42 @@ fn serve(
     }
 }
 
+/// A plug-in's buses as a control line's answer: records split by 0x1e, fields by 0x1f; `k`
+/// and its sidechain's name, then `o`, name, channels and first channel per extra output.
+fn encode_buses(b: &crate::Buses) -> String {
+    let clean = |s: &str| s.replace(['\u{1e}', '\u{1f}', '\n', '\r'], " ");
+    let mut out = String::new();
+    if let Some(k) = &b.key {
+        out += &format!("k\u{1f}{}\u{1e}", clean(k));
+    }
+    for o in &b.outs {
+        out += &format!(
+            "o\u{1f}{}\u{1f}{}\u{1f}{}\u{1e}",
+            clean(&o.name),
+            o.channels,
+            o.first
+        );
+    }
+    out
+}
+
+fn decode_buses(a: &str) -> crate::Buses {
+    let mut b = crate::Buses::default();
+    for r in a.split('\u{1e}').filter(|r| !r.is_empty()) {
+        let f: Vec<&str> = r.split('\u{1f}').collect();
+        match f.first() {
+            Some(&"k") => b.key = Some(f.get(1).unwrap_or(&"").to_string()),
+            Some(&"o") => b.outs.push(crate::OutBus {
+                name: f.get(1).unwrap_or(&"").to_string(),
+                channels: f.get(2).and_then(|x| x.parse().ok()).unwrap_or(2),
+                first: f.get(3).and_then(|x| x.parse().ok()).unwrap_or(3),
+            }),
+            _ => {}
+        }
+    }
+    b
+}
+
 /// Bytes as hex digits (the control lines carry states and patches so).
 pub fn to_hex(b: &[u8]) -> String {
     const D: &[u8; 16] = b"0123456789abcdef";
@@ -1821,6 +1975,30 @@ pub fn from_hex(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buses_cross_the_control_line() {
+        let b = crate::Buses {
+            key: Some("Side\u{1f}chain".into()),
+            outs: vec![
+                crate::OutBus {
+                    name: "Drums".into(),
+                    channels: 2,
+                    first: 3,
+                },
+                crate::OutBus {
+                    name: "Click".into(),
+                    channels: 1,
+                    first: 5,
+                },
+            ],
+        };
+        let back = decode_buses(&encode_buses(&b));
+        assert_eq!(back.key.as_deref(), Some("Side chain"));
+        assert_eq!(back.outs, b.outs);
+        assert_eq!(back.outs[1].label(), "5");
+        assert_eq!(decode_buses(""), crate::Buses::default());
+    }
 
     #[test]
     fn hex_goes_both_ways() {
@@ -2015,7 +2193,10 @@ mod tests {
     fn the_parts_fit_and_line_up() {
         let l = layout(1024);
         assert!(l.audio >= std::mem::size_of::<Head>());
-        assert!(l.events >= l.audio + 2 * 1024 * 4);
+        assert!(l.key >= l.audio + 2 * 1024 * 4);
+        assert!(l.outs >= l.key + 2 * 1024 * 4);
+        assert!(l.events >= l.outs + 2 * PLUGIN_OUTS * 1024 * 4);
+        assert_eq!((l.key % 64, l.outs % 64), (0, 0));
         assert!(l.len >= l.points + POINTS * std::mem::size_of::<RawPoint>());
         assert_eq!(l.audio % 64, 0);
     }

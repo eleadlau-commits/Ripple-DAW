@@ -6,7 +6,8 @@
 //! maps MIDI CC 7 to the Gain (IMidiMapping). A hidden parameter (id 6) makes it a tempo-synced
 //! look-ahead: it then really delays its audio by a sixty-fourth note at the tempo it is played
 //! at, and reports that as its latency without telling the host (as such plug-ins often don't).
-//! Its window is a headless stub (`StubView`), for the host's window plumbing.
+//! Its window is a headless stub (`StubView`), for the host's window plumbing. Two more classes
+//! (W1, `buses`): a ducker with a sidechain input and an instrument with extra outputs.
 //! Not shipped.
 
 #![allow(non_upper_case_globals)]
@@ -23,6 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{ptr, slice};
 
 use vst3::{uid, Class, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
+
+mod buses;
+use buses::{BusPlug, Kind};
 
 fn copy_cstring(src: &str, dst: &mut [c_char]) {
     let c_string = CString::new(src).unwrap_or_else(|_| CString::default());
@@ -850,7 +854,37 @@ impl IEditControllerTrait for GainController {
 struct Factory {}
 
 impl Class for Factory {
-    type Interfaces = (IPluginFactory,);
+    type Interfaces = (IPluginFactory2,);
+}
+
+/// The audio classes past the gain (W1): index 2 the ducker, 3 the multi-output instrument.
+fn bus_class(index: i32) -> Option<(TUID, &'static str, &'static str)> {
+    match index {
+        2 => Some((BusPlug::DUCKER, "Ripple Test Ducker", "Fx|Dynamics")),
+        3 => Some((BusPlug::MULTI, "Ripple Test Multi", "Instrument|Synth")),
+        _ => None,
+    }
+}
+
+impl IPluginFactory2Trait for Factory {
+    unsafe fn getClassInfo2(&self, index: i32, info: *mut PClassInfo2) -> tresult {
+        let mut base: PClassInfo = std::mem::zeroed();
+        if self.getClassInfo(index, &mut base) != kResultOk {
+            return kInvalidArgument;
+        }
+        let info = &mut *info;
+        info.cid = base.cid;
+        info.cardinality = base.cardinality;
+        info.category = base.category;
+        info.name = base.name;
+        info.classFlags = 0;
+        let sub = bus_class(index).map_or("Fx", |c| c.2);
+        copy_cstring(sub, &mut info.subCategories);
+        copy_cstring("Vendor", &mut info.vendor);
+        copy_cstring("1.0.0", &mut info.version);
+        copy_cstring("VST 3.7", &mut info.sdkVersion);
+        kResultOk
+    }
 }
 
 impl IPluginFactoryTrait for Factory {
@@ -866,7 +900,7 @@ impl IPluginFactoryTrait for Factory {
     }
 
     unsafe fn countClasses(&self) -> i32 {
-        2
+        4
     }
 
     unsafe fn getClassInfo(&self, index: i32, info: *mut PClassInfo) -> tresult {
@@ -889,7 +923,17 @@ impl IPluginFactoryTrait for Factory {
 
                 kResultOk
             }
-            _ => kInvalidArgument,
+            i => match bus_class(i) {
+                Some((cid, name, _)) => {
+                    let info = &mut *info;
+                    info.cid = cid;
+                    info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as int32;
+                    copy_cstring("Audio Module Class", &mut info.category);
+                    copy_cstring(name, &mut info.name);
+                    kResultOk
+                }
+                None => kInvalidArgument,
+            },
         }
     }
 
@@ -909,6 +953,17 @@ impl IPluginFactoryTrait for Factory {
                 ComWrapper::new(GainController::new())
                     .to_com_ptr::<FUnknown>()
                     .unwrap(),
+            ),
+            BusPlug::DUCKER | BusPlug::MULTI => Some(
+                ComWrapper::new(BusPlug {
+                    kind: if *(cid as *const TUID) == BusPlug::MULTI {
+                        Kind::Multi
+                    } else {
+                        Kind::Ducker
+                    },
+                })
+                .to_com_ptr::<FUnknown>()
+                .unwrap(),
             ),
             _ => None,
         };

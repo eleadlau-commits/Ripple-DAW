@@ -6036,3 +6036,173 @@ fn cv_set_and_midi_monitor_never_allocate() {
     bus.detach(opened);
     drop(engine);
 }
+
+/// W1: a plug-in's sidechain input and a multi-output instrument's extra outputs, as the
+/// commands that key, route and unroute them come and go: no allocation.
+struct KeyedMulti {
+    key: Vec<f32>,
+    outs: Vec<[Vec<f32>; 2]>,
+    n: usize,
+}
+
+impl Plugin for KeyedMulti {
+    fn process(&mut self, _: &Transport, _: &[NoteEvent], left: &mut [f32], right: &mut [f32]) {
+        self.n = left.len();
+        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            *l = 0.5 * *l * (1.0 - self.key[i].abs().min(1.0)) + 0.01;
+            *r = 0.5 * *r + 0.01;
+        }
+        for (k, [l, r]) in self.outs.iter_mut().enumerate() {
+            l[..self.n].fill(0.1 * k as f32);
+            r[..self.n].fill(-0.1 * k as f32);
+        }
+        self.key.fill(0.0);
+    }
+    fn set_key(&mut self, key: Option<(&[f32], &[f32])>) {
+        if let Some((l, _)) = key {
+            let n = l.len().min(self.key.len());
+            self.key[..n].copy_from_slice(&l[..n]);
+        }
+    }
+    fn extra_outs(&self) -> usize {
+        self.outs.len()
+    }
+    fn extra_out(&self, k: usize, n: usize) -> Option<(&[f32], &[f32])> {
+        let [l, r] = self.outs.get(k)?;
+        let n = n.min(self.n);
+        Some((&l[..n], &r[..n]))
+    }
+}
+
+fn keyed_multi(max_block: usize) -> Box<dyn Plugin> {
+    Box::new(KeyedMulti {
+        key: vec![0.0; max_block],
+        outs: (0..3)
+            .map(|_| [vec![0.0; max_block], vec![0.0; max_block]])
+            .collect(),
+        n: 0,
+    })
+}
+
+#[test]
+fn plugin_buses_never_allocate() {
+    for workers in [0, 2] {
+        plugin_buses_check(workers);
+    }
+}
+
+fn plugin_buses_check(workers: usize) {
+    let max_block = 256;
+    let (mut engine, mut ctl) = new(Config {
+        max_block,
+        tracks: 6,
+        clips_per_track: 2,
+        queue: 1024,
+        record_buffer: 4096,
+        max_latency: 0,
+        returns: RETURNS,
+        voices: 8,
+        workers,
+    });
+    let constant = |v: f32| Arc::new(Sample::new(vec![v; 48_000], vec![v; 48_000]));
+    for track in 0..6 {
+        ctl.send(Command::AddClip {
+            track,
+            clip: Clip::whole(track as u32 + 1, 0, constant(0.2)),
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetInstrument {
+        track: 0,
+        synth: Some(SynthSettings::default()),
+    })
+    .unwrap();
+    ctl.send(Command::SetPlugin {
+        track: 0,
+        slot: Slot::Instrument,
+        plugin: Some(keyed_multi(max_block)),
+    })
+    .unwrap();
+    for track in 1..4 {
+        ctl.send(Command::SetPlugin {
+            track,
+            slot: Slot::Insert(track - 1),
+            plugin: Some(keyed_multi(max_block)),
+        })
+        .unwrap();
+    }
+    ctl.send(Command::SetLoop(Some((0, 48_000)))).unwrap();
+    ctl.send(Command::Play).unwrap();
+    let (mut left, mut right) = (vec![0.0; max_block], vec![0.0; max_block]);
+    let mut total = 0;
+    for round in 0..240u32 {
+        let r = round as usize;
+        // Tracks 4 and 5 hear track 0's extra outputs (one past them: silence; one past
+        // PLUGIN_OUTS: refused), or the track itself, or nothing.
+        for listener in [4usize, 5] {
+            if round % 7 == listener as u32 % 7 {
+                ctl.send(Command::SetAudioFrom {
+                    track: listener,
+                    from: (!r.is_multiple_of(5)).then_some((0, Tap::PostMixer)),
+                })
+                .unwrap();
+                ctl.send(Command::SetTrackMonitor {
+                    track: listener,
+                    monitor: if r.is_multiple_of(3) {
+                        Monitor::Auto
+                    } else {
+                        Monitor::In
+                    },
+                })
+                .unwrap();
+            }
+            ctl.send(Command::SetPluginOut {
+                track: listener,
+                out: [
+                    None,
+                    Some(0),
+                    Some(2),
+                    Some(3),
+                    Some(ripple_engine::PLUGIN_OUTS),
+                ][(r + listener) % 5],
+            })
+            .unwrap();
+        }
+        // The inserts hear sidechains (one past them: refused), fed by other tracks.
+        ctl.send(Command::SetSidechainSource {
+            track: 1 + r % 3,
+            key: r % 4,
+            index: 0,
+            source: (!r.is_multiple_of(6)).then_some([0, 4, 5][r % 3]),
+            tap: if r.is_multiple_of(2) {
+                Tap::PostFx
+            } else {
+                Tap::PostMixer
+            },
+        })
+        .unwrap();
+        ctl.send(Command::SetPluginKey {
+            track: 1 + (r / 3) % 3,
+            slot: (r / 3) % 3 + r.is_multiple_of(11) as usize * 4,
+            key: (!r.is_multiple_of(5)).then_some(r % 5),
+        })
+        .unwrap();
+        if round % 40 == 39 {
+            // The instrument replaced: its outs go quiet for a block, then come back.
+            ctl.send(Command::SetPlugin {
+                track: 0,
+                slot: Slot::Instrument,
+                plugin: Some(keyed_multi(max_block)),
+            })
+            .unwrap();
+        }
+        let n = [max_block, 64, 128, 1][r % 4];
+        let ((), calls) = watched(|| engine.process(&mut left[..n], &mut right[..n]));
+        total += calls;
+        assert!(left[..n].iter().all(|x| x.is_finite()), "round {round}");
+        ctl.collect();
+    }
+    assert_eq!(total, 0, "process touched the allocator {total} times");
+    assert_eq!(ctl.status().leaked(), 0);
+    assert!(ctl.status().refused() > 0, "the bad routes were refused");
+}

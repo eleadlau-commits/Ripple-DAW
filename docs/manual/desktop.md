@@ -24,6 +24,8 @@ Ripple finds VST3 plug-ins in `C:\Program Files\Common Files\VST3`.
 - Click a plug-in's name for its parameters. **Edit** opens the plug-in's own window, sandboxed or not. It opens over the app (each new one a step down and to the right), stays above it, and can be resized from its edge or by the plug-in. **Edit** again brings it to the front. A sandboxed plug-in's window belongs to its sandbox: if the plug-in crashes, only its window closes.
 - If a sandboxed plug-in's window can't open, a card offers **Run in the app**: it moves the plug-in into the app (one undo step) and opens its window there.
 - Plug-ins are saved in the song with their settings.
+- **Sidechain.** An effect with a sidechain input (a compressor, a ducker, a vocoder) shows a **Sidechain** menu under its row: pick the tracks it listens to, as with the Compressor's sidechain. **Pre** listens before their faders, so a muted ghost kick still keys it.
+- **More outputs.** An instrument with more than two outputs (a drum sampler's kit pieces, say) lists them under its row. To play one on its own track, set an audio track's **Audio From** in the mixer to the instrument's track, then pick the output (such as "Kit 3-4") where the taps are, and turn its Monitor to In. The row says which track plays each output.
 
 **ARA plug-ins**, such as Melodyne, work on audio tracks: they play the track's clips and let you edit them in their window. Their edits are saved with the song.
 
