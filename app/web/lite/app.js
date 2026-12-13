@@ -44,6 +44,7 @@ import { createChainNav } from './chainnav.js';
 import { createInfo } from './info.js';
 import { createHelp } from './help.js';
 import { freezeTrack, unfreezeTrack, flattenTrack } from './freeze.js';
+import { bounceInPlace, bounceToNewTrack, newTrackSources, pasteBounced, lostSends } from './bounce.js';
 import { createConvert } from './convert.js';
 import { createFirstRun } from './firstrun.js';
 import { createReporter, captureConsole, log as pageLog } from './report.js';
@@ -729,6 +730,49 @@ async function flatten(lane = ui.lane) {
   } finally {
     freezing = null;
   }
+}
+
+// ---- Bounce (bounce.js: Live 12.2 and 12.3's bounce commands) ----
+// One render at a time, as freezes: `freezing` holds the lane being rendered.
+async function bouncing(lane, what, run) {
+  if (freezing != null) return toast('Still rendering another track');
+  freezing = lane;
+  toast(`${what}…`);
+  try {
+    await engine.start();
+    return await run();
+  } catch (err) {
+    toast(err.message === 'cancelled' ? 'Bounce cancelled' : `${what} failed: ${err.message}`);
+    return undefined; // (null: there was nothing to bounce)
+  } finally {
+    freezing = null;
+  }
+}
+async function bounceHere(lane = ui.lane) {
+  const t = ui.tracks[lane];
+  if (!t) return;
+  const lost = lostSends(ui.tracks, lane);
+  const made = await bouncing(lane, `Bouncing ${t.name} in place`, () => bounceInPlace(song, lane));
+  const sends = lost.length ? `; the sends of ${lost.join(', ')} to the returns went with ${lost.length > 1 ? 'them' : 'it'}` : '';
+  if (made) toast(t.group ? `${t.name} is an audio track playing its bus; its tracks are gone${sends} (undo brings them back)` : `${t.name} plays its bounce; its devices are kept, switched off`);
+  else if (made === null) toast(`${t.name} has nothing to bounce`);
+}
+async function bounceNew() {
+  const sources = newTrackSources(ui.tracks, { range: ui.range, clips: ui.range ? [] : selected() });
+  if (!sources.length) return toast('Select clips or a time selection to bounce');
+  const lanes = await bouncing(sources[0].lane, 'Bouncing to a new track', () => bounceToNewTrack(song, sources));
+  if (lanes?.length) {
+    selectLane(lanes[0]);
+    toast(`${lanes.map((l) => ui.tracks[l]?.name).join(', ')}: the original${lanes.length > 1 ? 's are' : ' is'} kept, switched off`);
+  }
+}
+async function pasteBounce() {
+  const copied = ui.clipboard ? { ids: ui.clipboard.map((k) => k.id), range: ui.clipboard.range || null } : null;
+  if (!copied) return toast('Copy clips first');
+  const take = ui.takeSel;
+  const made = await bouncing(ui.lane, 'Pasting bounced audio', () => pasteBounced(song, { copied, lane: take ? take.lane : ui.lane, at: take ? take.from : now(), takeGroup: take?.group ?? null }));
+  if (made && !take) ui.sel = new Set(made.map((i) => i.id));
+  if (made) toast(take ? `${made.name}: a new take` : 'Pasted bounced audio');
 }
 
 // Deactivate (Bitwig's, and Live's device switch for a whole track): a track switched off makes
@@ -2407,6 +2451,8 @@ function copy() {
   const from = Math.min(...cs.map((c) => c.at));
   const top = Math.min(...cs.map((c) => c.lane));
   ui.clipboard = cs.map((c) => ({ id: c.id, dt: c.at - from, dl: c.lane - top }));
+  // The time selection it was copied with, for Paste Bounced Audio (bounce.js).
+  ui.clipboard.range = ui.range ? { start: ui.range.start, end: ui.range.end, lanes: new Set(ui.range.lanes) } : null;
   toast(cs.length > 1 ? `Copied ${cs.length} clips` : 'Copied a clip');
 }
 
@@ -2610,6 +2656,9 @@ add({ id: 'plugin-sandbox', name: 'Run plug-ins in sandboxes on or off (on: a cr
 add({ id: 'plugin-stable-in-app', name: 'Run plug-ins marked stable in the app, or sandbox every plug-in', when: () => !!engine.native, run: () => toggleStableInApp() });
 add({ id: 'pd-isolate', name: 'Isolate patches on or off (each Pd patch in a process of its own: a crashing patch is bypassed)', when: () => !!engine.native, run: () => togglePatchIsolation() });
 add({ id: 'flatten', name: 'Flatten the selected track (freeze it, then make the recording its clip; a group becomes one audio track)', run: () => flatten() });
+add({ id: 'bounce-in-place', name: 'Bounce Track in Place: the selected track (or group) becomes an audio track playing its sound; its devices kept, switched off', run: () => bounceHere() });
+add({ id: 'bounce-new', name: 'Bounce to New Track: the selected clips or time selection (a group\'s too) to a new audio track; the original kept, switched off', keys: ['Ctrl+B'], when: () => hasSel() || !!ui.range, run: bounceNew });
+add({ id: 'paste-bounced', name: 'Paste Bounced Audio: what was copied, as it sounds now, as audio at the playhead (or as a new take of the selected take lane)', keys: ['Ctrl+Alt+Shift+V'], when: () => !!ui.clipboard, run: pasteBounce });
 add({ id: 'deactivate', name: 'Switch the selected tracks off or on (off: no sound and no cost, its voices let go; a group takes its tracks with it)', keys: ['Ctrl+Alt+0'], run: () => toggleActive() });
 add({ id: 'take-lanes', name: 'Show or hide the take lanes (selected track)', keys: ['Ctrl+Alt+U'], run: () => toggleTakeLanes() });
 add({ id: 'take-promote', name: 'Comp: the selected take range plays in the main lane', keys: ['Enter'], when: () => !!ui.takeSel, run: promoteTake });
