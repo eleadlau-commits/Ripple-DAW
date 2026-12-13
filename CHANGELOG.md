@@ -3,6 +3,10 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M28 · December 2026
+
+- Bounce as in Live 12: Bounce Track in Place, Bounce to New Track (Ctrl+B), group bounces and Paste Bounced Audio. Bounces sound exactly as the song did.
+
 ## M26 · December 2026
 
 - New instrument tracks play in the startup song, after New song and in every template alike.

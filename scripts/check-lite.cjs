@@ -4377,6 +4377,101 @@ async function trackPeak(page, lane, at = 0, ms = 2000) {
       await page.evaluate(() => { ripple.song.undo(); ripple.song.undo(); });
     }
 
+    // Bounce (bounce.js, Live 12.2 and 12.3's): an effect track bounced in place, a group bounced
+    // in place, clips to a new track (Ctrl+B) and Paste Bounced Audio (Ctrl+Alt+Shift+V). Each
+    // one undo step, and the song renders as it did live (the offline render null-tested; the
+    // track's meter while playing reads as it did).
+    {
+      const undoAt = await page.evaluate(() => ripple.song.undos.length);
+      const lane = await page.evaluate(() => ripple.song.audioClips()[0].lane);
+      // An effect on it (a delay, whose tail must stay), and no Session clips (a group of a
+      // track with some isn't bounced whole, as it isn't frozen).
+      await page.evaluate((l) => ripple.song.change('Bounce setup', (w, r) => {
+        for (const id of Object.keys(ripple.L.sessionOf(ripple.song.room).slots[l] || {})) ripple.L.clearSlot(w, r, l, id);
+        ripple.L.insertDevice(w, r, l, 'delay');
+      }), lane);
+      const mixNow = () => page.evaluate(async () => {
+        const { render } = await import('./lite/render.js');
+        const r = render(ripple.engine.wasm, await ripple.song.renderJob(0, 8));
+        window.__bounceMix = r;
+        let peak = 0;
+        for (let i = 0; i < r.left.length; i++) peak = Math.max(peak, Math.abs(r.left[i]), Math.abs(r.right[i]));
+        return peak;
+      });
+      const against = () => page.evaluate(async () => {
+        const was = window.__bounceMix;
+        const { render } = await import('./lite/render.js');
+        const r = render(ripple.engine.wasm, await ripple.song.renderJob(0, 8));
+        let diff = 0, peak = 0;
+        for (let i = 0; i < r.left.length; i++) {
+          diff = Math.max(diff, Math.abs(r.left[i] - was.left[i]), Math.abs(r.right[i] - was.right[i]));
+          peak = Math.max(peak, Math.abs(r.left[i]), Math.abs(r.right[i]));
+        }
+        return { diff, peak };
+      });
+      const livePeak = await mixNow();
+      assert.ok(livePeak > 0.02, `the song sounds (${livePeak})`);
+      const meterLive = await trackPeak(page, lane, 0, 1500);
+      const ran = (id, label) => page.waitForFunction(([label]) => ripple.song.undos.at(-1)?.label === label, [label], { timeout: 30000 })
+        .catch(async (e) => { throw new Error(`${id}: ${await page.evaluate(() => document.querySelector('#toast').textContent)} (${e.message})`); });
+      await page.evaluate((l) => { ripple.ui.lane = l; ripple.commands.run('bounce-in-place'); }, lane);
+      await ran('bounce-in-place', 'Bounce track in place');
+      const t = await page.evaluate((l) => ripple.song.tracks()[l], lane);
+      assert.ok(t.devices.some((d) => d.kind === 'delay' && d.on === false) && !t.frozen, 'its delay is kept, switched off');
+      assert.ok(await page.evaluate((l) => ripple.song.audioClips().filter((c) => c.lane === l).every((c) => /\(Bounce\)$/.test(c.name)), lane), 'its clips are named (Bounce)');
+      let cmp = await against();
+      assert.ok(cmp.diff < 1e-4 && Math.abs(cmp.peak - livePeak) < 1e-4, `an effect track bounced in place sounds as it did: ${JSON.stringify(cmp)}`);
+      const meterBounced = await trackPeak(page, lane, 0, 1500);
+      assert.ok(meterBounced > meterLive * 0.7 && meterBounced < meterLive * 1.4, `its meter reads as it did live (${meterLive} → ${meterBounced})`);
+      await page.evaluate(() => ripple.song.undo());
+      await page.waitForFunction((l) => ripple.song.tracks()[l].devices.some((d) => d.kind === 'delay' && d.on !== false), lane);
+
+      // A group of it, with a saturator: bounced in place, its bus is one audio track.
+      const g = await page.evaluate((l) => ripple.song.change('Group', (w, r) => {
+        const g = ripple.L.groupTracks(w, r, [l], 'Bounce Bus');
+        ripple.L.insertDevice(w, r, g, 'saturator');
+        return g;
+      }), lane);
+      await mixNow();
+      await page.evaluate((x) => { ripple.ui.lane = x; ripple.commands.run('bounce-in-place'); }, g);
+      await ran('bounce-in-place (group)', 'Bounce group in place');
+      assert.ok(await page.evaluate((x) => { const t = ripple.song.tracks()[x]; return t.name === 'Bounce Bus' && !t.group; }, g), 'the group is an audio track');
+      cmp = await against();
+      assert.ok(cmp.diff < 1e-4 && cmp.peak > 0.02, `a group bounced in place sounds as it did: ${JSON.stringify(cmp)}`);
+      await page.evaluate(() => ripple.song.undo());
+      await page.waitForFunction((x) => ripple.song.tracks()[x]?.group, g);
+      // (The group goes too: through its saturator the float noise of any two renders of the
+      // same sound grows past the null test's -80 dB.)
+      await page.evaluate(() => ripple.song.undo());
+      await page.waitForFunction(() => !ripple.song.tracks().some((t) => t.name === 'Bounce Bus'));
+
+      // Its clips to a new track (Ctrl+B): the original kept, switched off.
+      const member = lane;
+      const out0 = await page.evaluate((l) => ripple.song.tracks()[l].output ?? null, lane);
+      await mixNow();
+      await page.evaluate((m) => { ripple.ui.range = null; ripple.ui.sel = new Set(ripple.song.audioClips().filter((c) => c.lane === m).map((c) => c.id)); ripple.ui.lane = m; }, member);
+      await page.keyboard.press('Control+b');
+      await ran('bounce-new', 'Bounce to new track');
+      const made = await page.evaluate((m) => ({ t: ripple.song.tracks()[m + 1], src: ripple.song.tracks()[m] }), member);
+      assert.match(made.t.name, /\(Bounce\)$/);
+      assert.equal(made.t.output ?? null, out0, 'where the original plays');
+      assert.equal(made.src.active, false, 'the original is switched off');
+      cmp = await against();
+      assert.ok(cmp.diff < 1e-4 && cmp.peak > 0.02, `bounced to a new track, the song sounds as it did: ${JSON.stringify(cmp)}`);
+
+      // Paste Bounced Audio: a copied clip pasted onto an empty audio track as audio.
+      const empty = await page.evaluate(() => { const used = new Set(ripple.song.clips().map((c) => c.lane)); return ripple.song.tracks().find((t) => !used.has(t.lane) && !t.instrument && !t.group && !ripple.L.groupsOf(ripple.song.tracks(), t.lane).length)?.lane; });
+      assert.ok(empty != null, 'an empty audio track');
+      await page.evaluate((m) => { ripple.ui.sel = new Set([ripple.song.audioClips().find((c) => c.lane === m).id]); ripple.ui.range = null; }, member + 1);
+      await page.keyboard.press('Control+c');
+      await page.evaluate((e) => { ripple.ui.lane = e; ripple.ui.takeSel = null; }, empty);
+      await page.keyboard.press('Control+Alt+Shift+V');
+      await ran('paste-bounced', 'Paste bounced audio');
+      assert.ok(await page.evaluate((e) => ripple.song.audioClips().some((c) => c.lane === e && /\(Bounce\) \(Bounce\)$/.test(c.name)), empty), 'pasted as audio');
+      for (let i = 0; i < 8 && (await page.evaluate(() => ripple.song.undos.length)) > undoAt; i++) await page.evaluate(() => ripple.song.undo());
+      assert.ok(await page.evaluate(() => !ripple.song.tracks().some((t) => t.name === 'Bounce Bus')), 'all undone');
+    }
+
     // Project versions: save a named one, change the song, restore it from the list (one undo
     // step), and Undo brings the change back.
     {

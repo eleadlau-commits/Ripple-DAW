@@ -84,6 +84,17 @@ To record automation, turn on the Automation Arm (**Alt+A**) and record. Every c
 
 A track that plays outboard gear freezes in real time, through the audio interface. See [The desktop app](desktop.md#outboard-gear).
 
+## Bounce
+
+Bouncing commits a track, a group, some clips or a time selection to audio, as in Live 12. Each bounce sounds exactly as the song did, and each is one undo step.
+
+- **Bounce Track in Place** (in the palette) turns the selected track into an audio track that plays its own sound. Its instrument, MIDI effects and devices are rendered into the clips, and its fader, pan and sends stay as they were. The clips keep the layout the old clips had and are named "… (Bounce)". A reverb or delay tail stays on its clip. The track's audio effects and plug-ins are kept but switched off, so you can switch them back on. Session clips are bounced too. A frozen track is simply flattened.
+- On a group, the same command (**Bounce Group in Place**) turns the group into one audio track that plays its bus. Its tracks are removed. Undo brings them back.
+- **Ctrl+B** (**Bounce to New Track**) bounces the selected clips, or the time selection, to a new audio track just below. One new track is made for each track. The new track copies the original's colour, fader, pan, sends and routing, and their automation. The original is kept, switched off. With a time selection on a group, the group's bus is bounced (**Bounce Group to New Track**), and the new track goes after the group's tracks.
+- **Ctrl+Alt+Shift+V** (**Paste Bounced Audio**) renders what you copied, as it sounds now, and pastes it as audio at the playhead. It can go onto an audio track or an empty MIDI track, which becomes an audio track. If a take lane's range is selected, the bounce becomes a new take of that lane instead. If you copied with a time selection, everything in the selection is rendered.
+
+Bounces render through the track's own chain: the instrument and devices before its fader. In the desktop app the files also go into the song's Bounce folder. A track that plays outboard gear bounces in real time, as a freeze does.
+
 ## Groups
 
 **Ctrl+G** groups the selected tracks, **Ctrl+Shift+G** ungroups them, and **Alt+Enter** folds a group.

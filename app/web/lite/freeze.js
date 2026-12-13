@@ -61,15 +61,32 @@ const freezeLanes = (song, lane) => new Set([lane, ...L.groupMembers(song.tracks
 export const freezeMode = (song, lane) => renderMode(L.rendersHardware(song.room, song.tracks(), [lane]), !!song.engine.native);
 
 // The track's sound for a freeze, from the song's start: { left, right, seconds }.
+// A tail still sounding at the render's end (a long reverb, a delay's echoes) is rendered again,
+// twice as long, up to MAX_TAIL seconds past the last clip, so it is kept whole (not a render in
+// real time through the interface: that one plays once).
 export async function renderFreeze(song, lane, progress = () => {}) {
-  const span = L.freezeSpan(song.clips(), freezeLanes(song, lane));
-  if (!span) return null;
-  return renderSpan(song, lane, span[0], span[1], null, progress);
+  const once = freezeMode(song, lane) === 'realtime';
+  for (let tail = 4; ; tail *= 2) {
+    const span = L.freezeSpan(song.clips(), freezeLanes(song, lane), tail);
+    if (!span) return null;
+    const r = await renderSpan(song, lane, span[0], span[1], null, progress);
+    if (once || tail >= MAX_TAIL || ringsOut(r)) return r;
+  }
+}
+
+// Seconds past the last clip a freeze or bounce renders at most, for a tail to ring out.
+export const MAX_TAIL = 32;
+
+// Whether a render has rung out: its last `frames` (100 ms) are silence (under -100 dBFS).
+export function ringsOut(r, frames = Math.round(RATE / 10), floor = 1e-5) {
+  for (let i = Math.max(0, r.left.length - frames); i < r.left.length; i++) if (Math.abs(r.left[i]) > floor || Math.abs(r.right[i]) > floor) return false;
+  return true;
 }
 
 // Track `lane` rendered at unity from `start` to `end` seconds of `world` (the song's own
 // when null): { left, right, seconds }. Through the interface in real time when it plays hardware.
-async function renderSpan(song, lane, start, end, world, progress) {
+// Shared with bounce.js (Live's bounce commands), which renders spans of tracks and groups.
+export async function renderSpan(song, lane, start, end, world, progress) {
   const engine = song.engine;
   const mode = freezeMode(song, lane);
   if (mode === 'refuse') throw new Error(L.HARDWARE_REFUSAL);
@@ -134,53 +151,68 @@ export const frozenName = (t) => `${(t.name || `Track ${t.lane + 1}`).replace(/[
 // only Session clips freezes too. Resolves with the track's `frozen` field, or null when there
 // was nothing to freeze.
 export async function freezeTrack(song, lane, progress = () => {}) {
+  const made = await renderFrozen(song, lane, progress);
+  if (!made) return null;
+  await song.change('Freeze track', (w, roomId) => L.setFrozen(w, roomId, lane, made.frozen, made.members));
+  return song.tracks()[lane].frozen;
+}
+
+// The render a freeze of track `lane` keeps, without changing the song (bounce.js's Bounce
+// Track in Place makes it a clip in the same undo step): { frozen (the track's `frozen`
+// field), members (a group's tracks frozen with it for their sends), render ({ left, right,
+// seconds }: the arrangement's, or null) }, or null when there is nothing to freeze. Hardware
+// plays in real time, with a panel (`title`) that shows how far it is and Cancel. In the desktop
+// app the recordings go into the song's `folder`, named by `name(track)`.
+export async function renderFrozen(song, lane, progress = () => {}, { title = 'Freezing', folder = 'Frozen', name = frozenName } = {}) {
   const t = song.tracks()[lane];
   const why = L.freezeRefusal(t, song.tracks(), { desktop: !!song.engine.native });
   if (why === L.HARDWARE_REFUSAL) throw new Error(why);
   if (why || L.groupFreezeBlock(song.world, song.roomId, lane)) return null;
-  // Hardware plays in real time: a panel shows how far it is, and Cancel stops it.
   if (freezeMode(song, lane) === 'realtime' && typeof document !== 'undefined') {
-    const panel = realtimePanel({ title: `Freezing ${t.name || `Track ${lane + 1}`}`, onCancel: () => song.engine.cancelRender?.() });
+    const panel = realtimePanel({ title: `${title} ${t.name || `Track ${lane + 1}`}`, onCancel: () => song.engine.cancelRender?.() });
     try {
-      return await freezeRendered(song, lane, t, (p) => { panel.progress(p); progress(p); });
+      return await freezeRendered(song, lane, t, (p) => { panel.progress(p); progress(p); }, folder, name);
     } finally {
       panel.close();
     }
   }
-  return freezeRendered(song, lane, t, progress);
+  return freezeRendered(song, lane, t, progress, folder, name);
 }
 
-async function freezeRendered(song, lane, t, progress) {
+async function freezeRendered(song, lane, t, progress, folder = 'Frozen', fileName = frozenName) {
   const tempo = song.tempo();
   const hasSlots = Object.keys(L.sessionOf(song.room).slots[lane] || {}).length > 0;
   const r = await renderFreeze(song, lane, hasSlots ? (p) => progress(p / 2) : progress);
   const slots = hasSlots ? await renderSlots(song, lane, (p) => progress(0.5 + p / 2)) : {};
   const frozen = {};
-  const save = async (media, name) => {
-    if (!song.engine.native) return;
-    try {
-      const title = song.room?.title || 'Untitled';
-      await fetch(`/export?song=${encodeURIComponent(title)}&folder=Frozen&name=${encodeURIComponent(name)}`, { method: 'POST', body: fromBase64(song.files[media].data) });
-    } catch { /* the song keeps the recording either way */ }
-  };
+  const save = (media, name) => saveToFolder(song, media, folder, name);
   // A group's tracks that send to returns: each one's own sound, for its sends.
   const senders = t.group ? L.groupMembers(song.tracks(), lane).filter((l) => L.sendsUsed(song.tracks()[l])) : [];
   const members = {};
   for (const l of senders) {
     const m = await renderFreeze(song, l);
-    if (m?.left.length) members[l] = await keepRecording(song, l, m, tempo, (media) => save(media, frozenName(song.tracks()[l])));
+    if (m?.left.length) members[l] = await keepRecording(song, l, m, tempo, (media) => save(media, fileName(song.tracks()[l])));
   }
-  if (r?.left.length) Object.assign(frozen, await keepRecording(song, lane, r, tempo, (media) => save(media, frozenName(t))));
+  if (r?.left.length) Object.assign(frozen, await keepRecording(song, lane, r, tempo, (media) => save(media, fileName(t))));
   const scenes = L.sessionOf(song.room).scenes;
   for (const [id, x] of Object.entries(slots)) {
     const kept = await song.keepAudio(x.left, x.right);
     const n = scenes.findIndex((sc) => sc.id === id) + 1;
-    await save(kept.media, frozenName(t).replace(/ \(frozen\)\.wav$/, ` scene ${n} (frozen).wav`));
+    await save(kept.media, fileName(t).replace(/ \((frozen|Bounce)\)\.wav$/, ` scene ${n} ($1).wav`));
     (frozen.slots ||= {})[id] = { media: kept.media, len: x.seconds, bpm: x.bpm, key: x.key };
   }
   if (!frozen.media && !frozen.slots) return null;
-  await song.change('Freeze track', (w, roomId) => L.setFrozen(w, roomId, lane, frozen, members));
-  return song.tracks()[lane].frozen;
+  return { frozen, members, render: r?.left.length ? r : null };
+}
+
+// In the desktop app, a recording kept with the song (`media`) also goes into a folder of the
+// song's (Frozen, Bounce) as `name`. The song keeps it either way.
+export async function saveToFolder(song, media, folder, name) {
+  if (!song.engine.native) return;
+  try {
+    const title = song.room?.title || 'Untitled';
+    await fetch(`/export?song=${encodeURIComponent(title)}&folder=${encodeURIComponent(folder)}&name=${encodeURIComponent(name)}`, { method: 'POST', body: fromBase64(song.files[media].data) });
+  } catch { /* the song keeps the recording either way */ }
 }
 
 // A freeze's render `r` of track `lane` kept with the song (and saved, `save(media)`), with its
