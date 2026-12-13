@@ -946,3 +946,63 @@ fn seq_of(x: Option<&Value>, keep: bool) -> Option<Value> {
     }
     Some(Value::Obj(seq))
 }
+
+// ---- For the other command families (added by M29 songtime; additive) ----
+
+/// lite.js RETURN_LANE: return r is lane RETURN_LANE + r.
+pub const RETURN_LANE: f64 = 4096.0;
+/// lite.js MAX_RETURNS.
+pub const MAX_RETURNS: f64 = 8.0;
+/// lite.js isReturnLane.
+pub fn is_return_lane(lane: f64) -> bool {
+    lane.fract() == 0.0 && lane >= RETURN_LANE && lane < RETURN_LANE + MAX_RETURNS
+}
+/// How many tracks the song shows (lite.js tracksOf's length).
+pub fn track_count(tx: &Tx) -> usize {
+    routes(tx).0
+}
+/// How many return tracks the song has (lite.js returnsOf's length).
+pub fn return_count(room: &Obj) -> usize {
+    match room.get("returns") {
+        Some(Value::Arr(a)) => a.len().min(MAX_RETURNS as usize),
+        _ => 2,
+    }
+}
+/// What lite.js fitsTrack asks of the track or return on `lane` (slotOwner): None if there is
+/// none; else (return track, group track, instrument track).
+pub fn lane_kind(tx: &Tx, lane: f64) -> Option<(bool, bool, bool)> {
+    if is_return_lane(lane) {
+        let r = (lane - RETURN_LANE) as usize;
+        return (r < return_count(tx.room())).then_some((true, false, false));
+    }
+    if !(lane.fract() == 0.0 && lane >= 0.0 && (lane as usize) < track_count(tx)) {
+        return None;
+    }
+    // The last saved entry for the lane wins (tracksOf's Map).
+    let saved = match tx.room().get("tracks") {
+        Some(Value::Arr(ts)) => ts
+            .iter()
+            .rev()
+            .find(|t| t.get("lane") == Some(&Value::Num(lane))),
+        _ => None,
+    };
+    let group = saved.is_some_and(|t| truthy(t.get("group")));
+    let instrument = saved.is_some_and(|t| truthy(t.get("instrument")));
+    Some((false, group, instrument))
+}
+/// lite.js ccLanesOf.
+pub fn cc_lanes(cc: Option<&Value>) -> Obj {
+    cc_lanes_of(cc)
+}
+/// Whether `v` is one of lite.js GROOVES' ids.
+pub fn groove_id(v: Option<&Value>) -> bool {
+    is_groove(v)
+}
+/// lite.js seqOf (`keep`: fields it doesn't know kept).
+pub fn seq(x: Option<&Value>, keep: bool) -> Option<Value> {
+    seq_of(x, keep)
+}
+/// lite.js envLoopOf.
+pub fn env_loop(v: Option<&Value>) -> Option<f64> {
+    env_loop_of(v)
+}
