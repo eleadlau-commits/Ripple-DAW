@@ -238,6 +238,16 @@ const MERGED = {
     ['W7 Sandbox cost', /play as a run/],
     ['W8 Live 13\'s small gaps', /Drum Synth gets Rimshot/],
   ],
+  M26: [
+    ['W1 Sound from the first song', /play in the startup song/],
+    ['W2 Drum programming', /folded to its pads/],
+    ['W3 One octave convention and Live\'s keys', /middle C is C3/],
+    ['W4 A device panel that fits', /Patch editor floats inside the window/],
+    ['W5 Sandboxes under load', /late sandbox no longer holds up the song/],
+    ['W6 A hardware-test kit', /Report a problem saves a zip/],
+    ['W7 The Live user\'s first song as a check', /Drum Synth's default level/],
+    ['W8 Docs and lessons', /lesson, Beat from Empty/],
+  ],
 };
 
 test('What\'s new names every workstream merged in each milestone', () => {

@@ -1,4 +1,4 @@
-// Lessons (Help → Lessons): five short hands-on lessons, each on a template song. A lesson opens
+// Lessons (Help → Lessons): six short hands-on lessons, each on a template song (or Empty). A lesson opens
 // its template, then shows one step at a time on a small card with a ring round the part of the
 // window the step is about. The app is not blocked: the person does the step themselves (keys,
 // clicks, drags), and the lesson watches the song's state and moves on when the step is done.
@@ -45,6 +45,8 @@ export function snapshot(r, doc = globalThis.document) {
     solos: tracks.map((t) => (t.solo ? 1 : 0)).join(''),
     computer: !!r?.midi?.state?.computer,
     exporting: !!box && !box.hidden,
+    drums: tracks.filter((t) => t.instrumentKind === 'drums').length,
+    pads: tracks.reduce((n, t) => n + (t.instrumentKind === 'drums' ? (t.drums?.pads || []).filter((p) => p?.media).length : 0), 0),
   };
 }
 
@@ -54,6 +56,13 @@ export function laneNamed(r, name) {
   try { tracks = r?.song?.tracks?.() || []; } catch { /* no song */ }
   const t = tracks.find((x) => x.name === name) || tracks.find((x) => x.instrument) || tracks[0];
   return t?.lane ?? 0;
+}
+
+// The lane of the first Drum Rack track (else the selected track's).
+export function drumLane(r) {
+  let tracks = [];
+  try { tracks = r?.song?.tracks?.() || []; } catch { /* no song */ }
+  return tracks.find((t) => t.instrumentKind === 'drums')?.lane ?? r?.ui?.lane ?? 0;
 }
 
 // ---- The lessons ----
@@ -95,6 +104,26 @@ export const LESSONS = [
         id: 'solo-the-drums', at: ['#heads'], cmd: 'solo', done: changed('solos'),
         show: (r, cmds) => { r.ui.lane = laneNamed(r, 'Drums'); cmds.run('solo'); },
       },
+      { id: 'stop', at: ['#play'], cmd: 'play', done: (s) => !s.playing },
+    ],
+  },
+  {
+    id: 'beat-from-empty', template: 'empty',
+    steps: [
+      {
+        id: 'add-a-drum-rack', at: ['#heads'], cmd: 'drum-rack', done: (s) => s.drums > 0,
+        show: (r, cmds) => { r.ui.lane = r.ui.lane ?? r.song.tracks()[0]?.lane ?? 0; cmds.run('drum-rack'); },
+      },
+      {
+        id: 'load-a-kit', at: ['#devices'], cmd: 'browser', done: (s) => s.pads > 0,
+        show: (r) => { const lane = drumLane(r); r.ui.lane = lane; return r.browser.load('fp-kit', { type: 'track', lane }); },
+      },
+      {
+        id: 'make-a-clip', at: ['#stage'], cmd: 'midi-clip', done: (s, a) => s.roll && s.clips > a.clips,
+        show: (r, cmds) => { r.ui.lane = drumLane(r); cmds.run('midi-clip'); },
+      },
+      { id: 'add-hits', at: ['#roll canvas', '#roll'], cmd: 'roll-gen-euclid', done: (s, a) => s.notes > a.notes },
+      { id: 'hear-it', at: ['#play'], cmd: 'play', done: (s) => s.playing },
       { id: 'stop', at: ['#play'], cmd: 'play', done: (s) => !s.playing },
     ],
   },
