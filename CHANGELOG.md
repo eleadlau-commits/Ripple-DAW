@@ -5,6 +5,7 @@ The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this f
 
 ## M28 · December 2026
 
+- The mixer as Live 13: Unsolo on the master clears every solo, sends can be sliders, and Configure Mixer hides sections.
 - Nineteen effects (Echo to Tuner) follow the sample rate they run at, and sound exactly as before at 48 kHz.
 
 ## M26 · December 2026
