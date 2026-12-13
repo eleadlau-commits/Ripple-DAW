@@ -248,6 +248,9 @@ const MERGED = {
     ['W7 The Live user\'s first song as a check', /Drum Synth's default level/],
     ['W8 Docs and lessons', /lesson, Beat from Empty/],
   ],
+  M28: [
+    ['legacy-b Effects rounds two to four on any rate', /Nineteen effects \(Echo to Tuner\)/],
+  ],
 };
 
 test('What\'s new names every workstream merged in each milestone', () => {
