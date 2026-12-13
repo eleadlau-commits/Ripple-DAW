@@ -74,3 +74,6 @@ In the Control surface panel, a Custom Layout is an 8 by 8 grid of pads, each a 
 
 - **Follow MIDI clock** (palette) takes tempo, start and stop from a MIDI input.
 - In the desktop app Ripple can send MIDI clock and join **Ableton Link** to share tempo and start and stop with other apps on the network.
+- Link's boxes are in the Audio box. Untick **Link Start Stop Sync** to share only the tempo and the beat (Live 13's Tempo Only).
+- **Link Follow Only** follows the session's tempo and transport but never changes them. The tempo field, Play and Record wait while it is on.
+- A song opened while others are in the session takes the session's tempo.

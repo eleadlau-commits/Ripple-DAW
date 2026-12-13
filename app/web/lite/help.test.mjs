@@ -260,6 +260,9 @@ const MERGED = {
     ['W2 The bounce family', /Bounce Track in Place/],
     ['songswitch The song in Rust', /song is now held in Rust/],
   ],
+  M29: [
+    ['linksync Link to the test plan, Follow Only', /Link Follow Only/],
+  ],
 };
 
 test('What\'s new names every workstream merged in each milestone', () => {

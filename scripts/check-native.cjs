@@ -993,6 +993,10 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.check('#link-arrange');
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.arrange === true));
     assert.match(await page.textContent('#link-arrange-note'), /between copies of Ripple Workspace/, 'the Arrangement Sync label');
+    // M29: Start Stop Sync shows ticked and fixed under Arrangement Sync; Follow Only goes to the app.
+    assert.ok(await page.isChecked('#link-startstop') && await page.isDisabled('#link-startstop'), 'Arrangement Sync includes Start Stop Sync');
+    await page.check('#link-follow-only');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.followOnly === true && m.startStop === true));
     // Link Audio: send the master as a named channel; play a peer's channel (listed from the
     // app's status).
     await page.evaluate(() => { window.__linkAudio = { channels: [{ id: '0011223344556677', name: 'Peer Keys', inSession: true }], listeners: 1, channel: 2, lateMs: 12, lost: 0 }; });
@@ -1026,7 +1030,19 @@ const url = process.argv[2] || 'http://localhost:8765/app/web/';
     await page.waitForFunction(() => window.__sent.some((m) => m.type === 'input' && m.track === 3 && m.channel === 2 && m.stereo === true), null, { timeout: 5000 });
     await page.locator('.head[data-lane="3"] .mon-auto').click();
     await page.evaluate(() => { window.__sent.length = 0; ripple.commands.run('link'); });
-    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.link === true && m.arrange === true));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'sync' && m.link === true && m.arrange === true && m.followOnly === true));
+    // Follow Only with Link on: the tempo field is held and Space doesn't start the transport;
+    // the session's start still does.
+    await page.waitForFunction(() => document.getElementById('bpm').disabled, null, { timeout: 5000 });
+    await page.evaluate(() => { window.__sent.length = 0; ripple.commands.run('play'); });
+    await page.waitForTimeout(200);
+    assert.ok(!(await page.evaluate(() => ripple.ui.playing || window.__sent.some((m) => m.type === 'play'))), 'Follow Only: Play waits for the session');
+    await page.evaluate(() => window.__ripple({ type: 'link', playing: true }));
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'play'), null, { timeout: 5000 });
+    await page.evaluate(() => window.__ripple({ type: 'link', playing: false }));
+    await page.waitForFunction(() => !ripple.ui.playing, null, { timeout: 5000 });
+    await page.evaluate(() => ripple.commands.run('link-follow-only'));
+    await page.waitForFunction(() => !document.getElementById('bpm').disabled && window.__sent.some((m) => m.type === 'sync' && m.followOnly === false), null, { timeout: 5000 });
     const bar5 = await page.evaluate(() => Math.round(ripple.L.timeAt(ripple.L.tempoMapOf(ripple.song.room), 16) * 48000));
     await page.evaluate(() => { window.__sent.length = 0; window.__ripple({ type: 'link', locate: 16 }); });
     await page.waitForFunction((f) => window.__sent.some((m) => m.type === 'seek' && m.frame === f), bar5, { timeout: 5000 });

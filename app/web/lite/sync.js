@@ -2,7 +2,12 @@
 // (the desktop app, to every MIDI output, with a sync delay), and Ableton Link (the desktop app;
 // engine/crates/ripple-native/src/link.rs keeps the beat in phase at the quantum; with Link
 // Arrangement Sync on, as Live 13's, a start or jump in one app plays the others from the same
-// bar: the desktop app tells the session ours and sends `locate` for theirs). Not saved
+// bar: the desktop app tells the session ours and sends `locate` for theirs). Start Stop Sync
+// off is Live 13's Tempo Only mode (starts and stops neither sent nor followed); Follow Only, as
+// Live 13's, follows the session and never changes it: the tempo field, Play and Record are
+// held while it is on, and the song's tempo is kept at the session's. Loading a song while in
+// a session with others takes the session's tempo rather than sending the song's (Link's test
+// plan, TEMPO-3). Not saved
 // with the song: the delay and the quantum are this computer's settings (localStorage), set in
 // the Audio box.
 //
@@ -27,7 +32,8 @@ export const SYNC_KEY = 'ripple.sync';
 export const QUANTA = [1, 2, 4, 8];
 
 // The saved settings: { clockDelay (ms, -500..500), quantum (1, 2, 4 or 8 beats), arrange
-// (Link Arrangement Sync; off unless set), audioName (Link Audio's channel name), followChannel
+// (Link Arrangement Sync; off unless set), startStop (Link Start Stop Sync; on unless set),
+// followOnly (Link Follow Only; off unless set), audioName (Link Audio's channel name), followChannel
 // (the Tempo Follower's input, 0 for input 1) }.
 export const AUDIO_NAME = 'Ripple Workspace';
 export const FOLLOW_INPUTS = 8;
@@ -40,6 +46,8 @@ export function syncSettings(text) {
     clockDelay: Number.isFinite(d) ? Math.max(-500, Math.min(500, Math.round(d * 10) / 10)) : 0,
     quantum: QUANTA.includes(Number(v.quantum)) ? Number(v.quantum) : 4,
     arrange: v.arrange === true,
+    startStop: v.startStop !== false,
+    followOnly: v.followOnly === true,
     audioName: typeof v.audioName === 'string' && v.audioName.trim() ? v.audioName.trim().slice(0, 40) : AUDIO_NAME,
     followChannel: Number.isInteger(v.followChannel) ? Math.max(0, Math.min(FOLLOW_INPUTS - 1, v.followChannel)) : 0,
   };
@@ -48,6 +56,8 @@ export function syncSettings(text) {
 // The label on Arrangement Sync: it is Ripple's own entry in Link's session.
 export const ARRANGE_NOTE = 'Arrangement Sync works between copies of Ripple Workspace (Live 13’s format isn’t published).';
 // Link Audio likewise: Ripple's own format.
+// Follow Only, as Live 13's.
+export const FOLLOW_NOTE = 'Follow Only: this app follows the Link session’s tempo, and its starts and stops as the boxes above say, but never changes them; its tempo, Play and Record wait while it is on.';
 export const AUDIO_NOTE = 'Link Audio works between copies of Ripple Workspace: it sends the master as a channel, and plays one of theirs as the Audio From “Link Audio”.';
 
 // The Link Audio channels on offer (status.sync.link.audio.channels) as select choices:
@@ -65,7 +75,7 @@ export function locateTime(tempo, beat) {
 // engine, song, ui ({ playing }), playStop(), seek(seconds), toast(text), connect() (opens MIDI
 // inputs), storage (localStorage).
 export function createSync({ engine, song, ui, playStop, seek, toast = () => {}, connect = async () => {}, storage = globalThis.localStorage }) {
-  const st = { clockIn: false, clockOut: false, link: false, sentBpm: null, audioSend: false, audioFrom: '', follow: false, ...syncSettings(storage?.getItem?.(SYNC_KEY)) };
+  const st = { clockIn: false, clockOut: false, link: false, sentBpm: null, sessionBpm: null, room: null, audioSend: false, audioFrom: '', follow: false, ...syncSettings(storage?.getItem?.(SYNC_KEY)) };
 
   function follow(bpm, label) {
     if (song.followTempo(bpm, label)) st.sentBpm = song.tempo().bpm;
@@ -99,13 +109,24 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
       clockDelay: st.clockDelay,
       quantum: st.quantum,
       arrange: st.arrange,
+      // Arrangement Sync shares starts and stops too (Live 13's Arrangement mode).
+      startStop: st.startStop || st.arrange,
+      followOnly: st.followOnly,
       linkAudio: { send: st.audioSend, name: st.audioName, from: st.audioFrom },
     });
     globalThis.document?.getElementById('link-btn')?.classList.toggle('on', st.link);
   }
 
   function save() {
-    try { storage?.setItem?.(SYNC_KEY, JSON.stringify({ clockDelay: st.clockDelay, quantum: st.quantum, arrange: st.arrange, audioName: st.audioName, followChannel: st.followChannel })); } catch { /* private mode */ }
+    try { storage?.setItem?.(SYNC_KEY, JSON.stringify({ clockDelay: st.clockDelay, quantum: st.quantum, arrange: st.arrange, startStop: st.startStop, followOnly: st.followOnly, audioName: st.audioName, followChannel: st.followChannel })); } catch { /* private mode */ }
+  }
+
+  // Start Stop Sync shows ticked (and fixed) while Arrangement Sync is on, which includes it.
+  function showModes() {
+    const box = globalThis.document?.getElementById('link-startstop');
+    if (!box) return;
+    box.checked = st.startStop || st.arrange;
+    box.disabled = st.arrange;
   }
 
   function sendFollow() {
@@ -157,7 +178,10 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
     wrap.innerHTML = `<h3>Sync</h3>
       <label>MIDI clock out sync delay <input id="sync-delay" type="number" min="-500" max="500" step="0.5"> ms</label>
       <label>Link quantum <select id="link-quantum">${QUANTA.map((q) => `<option value="${q}">${q} beat${q === 1 ? '' : 's'}</option>`).join('')}</select></label>
+      <label><input id="link-startstop" type="checkbox"> Link Start Stop Sync</label>
       <label><input id="link-arrange" type="checkbox"> Link Arrangement Sync</label>
+      <label><input id="link-follow-only" type="checkbox"> Link Follow Only</label>
+      <p class="hint" id="link-follow-note">${FOLLOW_NOTE}</p>
       <p class="hint" id="link-arrange-note">${ARRANGE_NOTE}</p>
       <label><input id="link-audio-send" type="checkbox"> Link Audio: send the master as <input id="link-audio-name" type="text" maxlength="40" size="16"></label>
       <label>Link Audio in <select id="link-audio-from"></select> <small id="link-audio-info"></small></label>
@@ -170,7 +194,12 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
     delay.value = st.clockDelay;
     quantum.value = String(st.quantum);
     arrange.checked = st.arrange;
-    arrange.onchange = () => { st.arrange = arrange.checked; save(); send(); };
+    arrange.onchange = () => api.setArrange(arrange.checked);
+    const startStop = wrap.querySelector('#link-startstop'), followOnly = wrap.querySelector('#link-follow-only');
+    startStop.onchange = () => api.setStartStop(startStop.checked);
+    followOnly.checked = st.followOnly;
+    followOnly.onchange = () => api.setFollowOnly(followOnly.checked);
+    showModes();
     delay.onchange = () => { st.clockDelay = syncSettings(JSON.stringify({ clockDelay: delay.value })).clockDelay; delay.value = st.clockDelay; save(); send(); };
     quantum.onchange = () => { st.quantum = syncSettings(JSON.stringify({ quantum: quantum.value })).quantum; save(); send(); };
     const aSend = wrap.querySelector('#link-audio-send'), aName = wrap.querySelector('#link-audio-name'), aFrom = wrap.querySelector('#link-audio-from');
@@ -199,7 +228,7 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
     // arrangement plays from, which comes before a start it goes with.
     link(m) {
       if (!st.link) return;
-      if (m.bpm) follow(m.bpm, 'Tempo (Link)');
+      if (m.bpm) { st.sessionBpm = Math.round(m.bpm * 1000) / 1000; follow(m.bpm, 'Tempo (Link)'); }
       if (m.locate != null && st.arrange && song.room) seek(locateTime(song.tempo(), m.locate));
       if (m.playing != null && m.playing !== ui.playing) playStop();
     },
@@ -211,7 +240,8 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
     setClockOut(on) { st.clockOut = on; send(); },
     setLink(on) {
       st.link = on;
-      if (on) { st.sentBpm = song.tempo().bpm; engine.linkTempo?.(st.sentBpm); }
+      st.room = song.room?.id;
+      if (on) { st.sentBpm = st.sessionBpm = song.tempo().bpm; engine.linkTempo?.(st.sentBpm); }
       else if (!st.clockIn && !st.follow) song.endFollow();
       send();
     },
@@ -237,13 +267,45 @@ export function createSync({ engine, song, ui, playStop, seek, toast = () => {},
       st.arrange = !!on;
       const box = globalThis.document?.getElementById('link-arrange');
       if (box) box.checked = st.arrange;
+      showModes();
       save();
       send();
     },
+    // Link Start Stop Sync (off: Tempo Only).
+    setStartStop(on) { st.startStop = !!on; showModes(); save(); send(); },
+    // Link Follow Only: the session leads; the desktop app brings us to it.
+    setFollowOnly(on) {
+      st.followOnly = !!on;
+      const box = globalThis.document?.getElementById('link-follow-only');
+      if (box) box.checked = st.followOnly;
+      save();
+      send();
+    },
+    // Whether the session leads this app now (Link on with Follow Only): its tempo, Play and
+    // Record wait.
+    following() { return st.link && st.followOnly; },
     // Every frame: the song's tempo to Link, and a tempo held through a recording once it ends.
     frame() {
       if (song.followHeld) song.releaseFollow();
-      if (st.link && song.room && song.tempo().bpm !== st.sentBpm) { st.sentBpm = song.tempo().bpm; engine.linkTempo?.(st.sentBpm); }
+      if (st.link && song.room) {
+        const t = song.tempo();
+        const session = st.sessionBpm;
+        // A song opened while others are in the session takes its tempo (TEMPO-3); with
+        // Follow Only the song keeps the session's tempo whatever is edited.
+        const opened = song.room.id !== st.room && (engine.status?.sync?.link?.peers || 0) > 0;
+        st.room = song.room.id;
+        if ((opened || st.followOnly) && session > 0) {
+          if (t.bpm !== session || t.points?.length) {
+            if (song.followTempo(session, 'Tempo (Link)')) st.sentBpm = song.tempo().bpm;
+            else st.room = null; // held while recording: again later
+          }
+        } else if (t.bpm !== st.sentBpm) { st.sentBpm = st.sessionBpm = t.bpm; engine.linkTempo?.(st.sentBpm); }
+      }
+      const bpm = globalThis.document?.getElementById('bpm');
+      if (bpm && bpm.disabled !== api.following()) {
+        bpm.disabled = api.following();
+        bpm.title = bpm.disabled ? 'Link Follow Only: the session sets the tempo' : 'Tempo (beats per minute)';
+      }
       if (++frames % 15 === 0) refresh();
     },
   };

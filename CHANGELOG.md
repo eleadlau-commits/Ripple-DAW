@@ -3,6 +3,10 @@
 The newest first. The app's What's new panel (Ctrl+K, "What's new") shows this file: each
 `## ` heading is a release, each `- ` line a change. Keep them short and plain.
 
+## M29 · December 2026
+
+- Link Follow Only, as in Live 13: follow the session's tempo and transport without changing them. Untick Link Start Stop Sync to share only the tempo.
+
 ## M28 · December 2026
 
 - The mixer as Live 13: Unsolo on the master clears every solo, sends can be sliders, and Configure Mixer hides sections.
